@@ -113,9 +113,12 @@ import {
 import {
     DEFAULT_GLOBAL_RULES_TEMPLATE,
     GLOBAL_RULES_MAX_BYTES,
+    getGlobalRulesActionMetadata,
     getGlobalRulesPath,
+    getMaskedGlobalRulesPath,
     readGlobalRulesStatus,
     validateGlobalRulesRevealTarget,
+    withGlobalRulesDisplayPath,
     writeGlobalRulesFile,
     type GlobalRulesStatus,
 } from './global-rules';
@@ -2000,6 +2003,7 @@ export function showMonitorPanel(p: PanelPayload): void {
         dismissed?: boolean;
         requestId?: number;
         createOnly?: boolean;
+        expectedRulesPath?: unknown;
     }) => {
         if (msg.command === 'panelReady') {
             if (!isPaused) { postCurrentTabs(); }
@@ -2959,8 +2963,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 postSettingsControlSync();
             }
         } else if (msg.command === 'readGlobalRulesFile') {
-            const raw = readGlobalRulesStatus({ includeContent: true });
-            const safePath = panelPrivacyMasked ? '~/.gemini/GEMINI.md' : raw.path;
+            const raw = withGlobalRulesDisplayPath(readGlobalRulesStatus({ includeContent: true }), panelPrivacyMasked);
             if (raw.error) {
                 const isSymlink = raw.error === 'SYMLINK_ESCAPE';
                 const errMsg = isSymlink
@@ -2977,7 +2980,8 @@ export function showMonitorPanel(p: PanelPayload): void {
                     ok: false,
                     error: errMsg,
                     errorCode: raw.error,
-                    path: safePath,
+                    path: raw.path,
+                    maskedPath: raw.maskedPath,
                     exists: isSymlink ? false : raw.exists,
                     sizeBytes: isSymlink ? 0 : raw.sizeBytes,
                     tooLarge: false,
@@ -2989,14 +2993,16 @@ export function showMonitorPanel(p: PanelPayload): void {
                     command: 'globalRulesFileContent',
                     ok: true,
                     ...raw,
-                    path: safePath,
                 });
             }
         } else if (msg.command === 'saveGlobalRulesFile') {
-            const safePath = panelPrivacyMasked ? '~/.gemini/GEMINI.md' : getGlobalRulesPath();
+            const rulesPath = getGlobalRulesPath();
+            const maskedPath = getMaskedGlobalRulesPath(rulesPath);
+            const safePath = panelPrivacyMasked ? maskedPath : rulesPath;
+            const expectedPath = typeof msg.expectedRulesPath === 'string' ? msg.expectedRulesPath : undefined;
             if (typeof msg.content !== 'string') {
                 const errMsg = tBi('Global rules content must be a string.', '全局规则内容必须为字符串。');
-                safePostMessage({ command: 'globalRulesSaveResult', ok: false, error: errMsg, path: safePath });
+                safePostMessage({ command: 'globalRulesSaveResult', ok: false, error: errMsg, path: safePath, maskedPath });
             } else {
                 const byteLen = Buffer.byteLength(msg.content, 'utf8');
                 if (byteLen > GLOBAL_RULES_MAX_BYTES) {
@@ -3014,148 +3020,100 @@ export function showMonitorPanel(p: PanelPayload): void {
                         sizeBytes: byteLen,
                         tooLarge: true,
                         path: safePath,
+                        maskedPath,
                     });
                     void vscode.window.showErrorMessage?.(errMsg);
                 } else {
                     try {
-                        const saved = writeGlobalRulesFile(msg.content, undefined, { createOnly: msg.createOnly === true });
-                        const outPath = panelPrivacyMasked ? '~/.gemini/GEMINI.md' : saved.path;
+                        const saved = writeGlobalRulesFile(msg.content, undefined, { createOnly: msg.createOnly === true, expectedPath });
                         safePostMessage({
                             command: 'globalRulesSaveResult',
                             ok: true,
-                            path: outPath,
-                            exists: saved.exists,
-                            sizeBytes: saved.sizeBytes,
-                            tooLarge: saved.tooLarge,
-                            content: '',
+                            ...withGlobalRulesDisplayPath({ ...saved, content: '' }, panelPrivacyMasked),
                         });
                     } catch (err) {
                         const rawMsg = err instanceof Error ? err.message : String(err);
-                        const isConflict = (err as NodeJS.ErrnoException)?.code === 'EEXIST';
+                        const code = (err as NodeJS.ErrnoException)?.code;
+                        const isConflict = code === 'EEXIST';
+                        const isChanged = code === 'ESTALE';
                         const isSymlink = /symlink|outside ~\/\.gemini/i.test(rawMsg);
-                        const errMsg = isConflict
-                            ? tBi('Global rules file was created externally. Click Load & Edit before saving.', '全局规则文件已由外部创建，请先点击「加载并编辑」再保存。')
-                            : isSymlink
-                                ? tBi('Refused to save global rules: symlink points outside ~/.gemini/.', '已拒绝保存全局规则：符号链接指向 ~/.gemini/ 目录之外。')
-                                : tBi('Failed to save global rules file.', '保存全局规则文件失败。');
+                        const errMsg = isChanged
+                            ? tBi('Global rules file changed. Reload it before continuing.', '全局规则文件已变化，请重新加载后再继续。')
+                            : isConflict
+                                ? tBi('Global rules file was created externally. Click Load & Edit before saving.', '全局规则文件已由外部创建，请先点击「加载并编辑」再保存。')
+                                : isSymlink
+                                    ? tBi('Refused to save global rules: symlink target rejected.', '已拒绝保存全局规则：不允许符号链接目标。')
+                                    : tBi('Failed to save global rules file.', '保存全局规则文件失败。');
                         safePostMessage({
                             command: 'globalRulesSaveResult',
                             ok: false,
-                            error: errMsg,
+                            path: safePath,
+                            maskedPath,
+                            ...(isChanged ? {
+                                ...withGlobalRulesDisplayPath(readGlobalRulesStatus({ includeContent: false }), panelPrivacyMasked),
+                                errorCode: 'TARGET_CHANGED',
+                            } : {}),
                             ...(isConflict ? { errorCode: 'ALREADY_EXISTS', exists: true } : {}),
                             ...(isSymlink ? { errorCode: 'SYMLINK_ESCAPE' } : {}),
-                            path: safePath,
+                            error: errMsg,
                         });
                         void vscode.window.showErrorMessage?.(errMsg);
                     }
                 }
             }
-        } else if (msg.command === 'openGlobalRulesFile') {
-            const safePath = panelPrivacyMasked ? '~/.gemini/GEMINI.md' : getGlobalRulesPath();
-            const preCheck = validateGlobalRulesRevealTarget();
-            if (!preCheck.ok && preCheck.statusCode === 403) {
-                const errMsg = tBi(
-                    'Refused to open global rules: symlink points outside ~/.gemini/.',
-                    '已拒绝打开全局规则：符号链接指向 ~/.gemini/ 目录之外。',
-                );
+        } else if (msg.command === 'openGlobalRulesFile' || msg.command === 'revealGlobalRulesFile') {
+            const isOpen = msg.command === 'openGlobalRulesFile';
+            const action = isOpen ? 'open' : 'reveal';
+            const expectedPath = typeof msg.expectedRulesPath === 'string' ? msg.expectedRulesPath : undefined;
+            let check = validateGlobalRulesRevealTarget({ expectedPath });
+            const reportError = (errorCode?: string, error?: string) => {
+                const errMsg = errorCode === 'TARGET_CHANGED'
+                    ? tBi('Global rules file changed. Reload it before continuing.', '全局规则文件已变化，请重新加载后再继续。')
+                    : errorCode === 'SYMLINK_ESCAPE'
+                        ? tBi('Refused: global rules symlink rejected.', '已拒绝全局规则操作：不允许符号链接目标。')
+                        : (error || tBi('Global rules path is not accessible or is not a regular file.', '全局规则路径无法访问或并非常规文件。'));
                 safePostMessage({
                     command: 'globalRulesActionResult',
-                    action: 'open',
+                    action,
                     ok: false,
+                    ...getGlobalRulesActionMetadata(check, panelPrivacyMasked),
                     error: errMsg,
-                    errorCode: 'SYMLINK_ESCAPE',
-                    exists: false,
-                    path: safePath,
+                    errorCode,
                 });
-                void vscode.window.showErrorMessage?.(errMsg);
-            } else {
-                try {
-                    if (!preCheck.exists) {
-                        try {
-                            writeGlobalRulesFile(DEFAULT_GLOBAL_RULES_TEMPLATE, undefined, { createOnly: true });
-                        } catch (initErr) {
-                            if ((initErr as NodeJS.ErrnoException)?.code !== 'EEXIST') { throw initErr; }
-                        }
+                if (check.statusCode === 404) { void vscode.window.showWarningMessage?.(errMsg); }
+                else { void vscode.window.showErrorMessage?.(errMsg); }
+            };
+            try {
+                if (isOpen && !check.exists && (check.ok || check.statusCode === 404)) {
+                    const pinnedPath = getMaskedGlobalRulesPath(check.rulesPath);
+                    try {
+                        writeGlobalRulesFile(DEFAULT_GLOBAL_RULES_TEMPLATE, undefined, { createOnly: true, expectedPath: pinnedPath });
+                    } catch (initErr) {
+                        if ((initErr as NodeJS.ErrnoException)?.code !== 'EEXIST') { throw initErr; }
                     }
-                    const check = validateGlobalRulesRevealTarget();
-                    if (!check.ok || !check.resolvedPath || check.isDirectory) {
-                        throw new Error(check.error || 'Global rules file could not be validated');
-                    }
+                    check = validateGlobalRulesRevealTarget({ expectedPath: pinnedPath });
+                }
+                if (!check.ok || !check.resolvedPath || (isOpen && check.isDirectory)) {
+                    reportError(check.errorCode, check.statusCode === 404 ? tBi('Global rules directory does not exist yet.', '全局规则目录尚未创建。') : undefined);
+                    return;
+                }
+                if (isOpen) {
                     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(check.resolvedPath));
                     await vscode.window.showTextDocument(doc, { preview: false });
-                    const updatedMeta = readGlobalRulesStatus({ includeContent: false });
-                    safePostMessage({
-                        command: 'globalRulesActionResult',
-                        action: 'open',
-                        ok: true,
-                        ...updatedMeta,
-                        path: panelPrivacyMasked ? '~/.gemini/GEMINI.md' : updatedMeta.path,
-                        content: '',
-                    });
-                } catch (err) {
-                    const rawMsg = err instanceof Error ? err.message : String(err);
-                    const isSymlink = /symlink|outside ~\/\.gemini/i.test(rawMsg);
-                    const errMsg = isSymlink
-                        ? tBi('Refused to open global rules: symlink points outside ~/.gemini/.', '已拒绝打开全局规则：符号链接指向 ~/.gemini/ 目录之外。')
-                        : tBi('Failed to open global rules file.', '打开全局规则文件失败。');
-                    safePostMessage({
-                        command: 'globalRulesActionResult',
-                        action: 'open',
-                        ok: false,
-                        error: errMsg,
-                        ...(isSymlink ? { errorCode: 'SYMLINK_ESCAPE' } : {}),
-                        path: safePath,
-                    });
-                    void vscode.window.showErrorMessage?.(errMsg);
-                }
-            }
-        } else if (msg.command === 'revealGlobalRulesFile') {
-            const safePath = panelPrivacyMasked ? '~/.gemini/GEMINI.md' : getGlobalRulesPath();
-            const check = validateGlobalRulesRevealTarget();
-            if (!check.ok || !check.resolvedPath) {
-                const isForbidden = check.statusCode === 403;
-                const errMsg = isForbidden
-                    ? tBi('Refused to reveal global rules: symlink points outside ~/.gemini/.', '已拒绝定位全局规则：符号链接指向 ~/.gemini/ 目录之外。')
-                    : tBi('Global rules directory (~/.gemini/) does not exist yet.', '全局规则目录（~/.gemini/）尚未创建。');
-                safePostMessage({
-                    command: 'globalRulesActionResult',
-                    action: 'reveal',
-                    ok: false,
-                    error: errMsg,
-                    ...(isForbidden ? { errorCode: 'SYMLINK_ESCAPE' } : {}),
-                    exists: false,
-                    path: safePath,
-                });
-                if (isForbidden) {
-                    void vscode.window.showErrorMessage?.(errMsg);
                 } else {
-                    void vscode.window.showWarningMessage?.(errMsg);
-                }
-            } else {
-                try {
                     await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(check.resolvedPath));
-                    const meta = readGlobalRulesStatus({ includeContent: false });
-                    safePostMessage({
-                        command: 'globalRulesActionResult',
-                        action: 'reveal',
-                        ok: true,
-                        isDirectory: Boolean(check.isDirectory),
-                        ...meta,
-                        path: panelPrivacyMasked ? '~/.gemini/GEMINI.md' : meta.path,
-                        content: '',
-                    });
-                } catch {
-                    const errMsg = tBi('Failed to reveal global rules file in file manager.', '在文件管理器中定位全局规则文件失败。');
-                    safePostMessage({
-                        command: 'globalRulesActionResult',
-                        action: 'reveal',
-                        ok: false,
-                        error: errMsg,
-                        exists: Boolean(check.exists),
-                        path: safePath,
-                    });
-                    void vscode.window.showErrorMessage?.(errMsg);
                 }
+                safePostMessage({
+                    command: 'globalRulesActionResult', action, ok: true,
+                    ...(isOpen ? {} : { isDirectory: Boolean(check.isDirectory) }),
+                    ...getGlobalRulesActionMetadata(check, panelPrivacyMasked),
+                });
+            } catch (err) {
+                const errorCode = (err as NodeJS.ErrnoException)?.code === 'ESTALE' ? 'TARGET_CHANGED'
+                    : /symlink/i.test(err instanceof Error ? err.message : String(err)) ? 'SYMLINK_ESCAPE' : undefined;
+                reportError(errorCode, isOpen
+                    ? tBi('Failed to open global rules file.', '打开全局规则文件失败。')
+                    : tBi('Failed to reveal global rules file in file manager.', '在文件管理器中定位全局规则文件失败。'));
             }
         }
     });
@@ -3491,15 +3449,8 @@ function makeDocumentParams(
     };
 
     const rawGlobalRules = readGlobalRulesStatus({ includeContent: false });
-    const unmaskedGlobalRulesMeta: GlobalRulesStatus = {
-        ...rawGlobalRules,
-        content: '',
-    };
-    const maskedGlobalRulesMeta: GlobalRulesStatus = {
-        ...rawGlobalRules,
-        path: '~/.gemini/GEMINI.md',
-        content: '',
-    };
+    const unmaskedGlobalRulesMeta = withGlobalRulesDisplayPath(rawGlobalRules, false);
+    const maskedGlobalRulesMeta = withGlobalRulesDisplayPath(rawGlobalRules, true);
     const ideHostNonceBootstrapHtml = panelHostNonce
         ? `<script>(function(){var n=${JSON.stringify(panelHostNonce)},s=document.currentScript;window.__ACM_CONSUME_HOST_NONCE__=function(){var v=n;n='';try{delete window.__ACM_CONSUME_HOST_NONCE__;}catch(_){window.__ACM_CONSUME_HOST_NONCE__=undefined;}return v;};if(s&&s.parentNode){s.parentNode.removeChild(s);}})();</script>`
         : undefined;

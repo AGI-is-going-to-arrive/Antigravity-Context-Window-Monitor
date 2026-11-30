@@ -1418,8 +1418,8 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
         key: 'nav:tab:settings',
         title: tBi('Settings', '设置'),
         body: tBi(
-            'Overlays & CDP setup, display language & currency, telemetry thresholds, ~/.gemini/GEMINI.md Global Rules, and updates.',
-            '配置悬浮层与 CDP 启动器、界面语言与币种、遥测阈值、~/.gemini/GEMINI.md 全局规则与版本更新。',
+            'Overlays & CDP setup, display language & currency, telemetry thresholds, Global Rules, and updates.',
+            '配置悬浮层与 CDP 启动器、界面语言与币种、遥测阈值、全局规则与版本更新。',
         ),
     });
     const mainTabSpecs: ReadonlyArray<{ id: CanonicalMainTabId; color: string; labelHtml: string; extraAttrs?: string }> = [

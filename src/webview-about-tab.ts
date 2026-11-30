@@ -38,7 +38,7 @@ gm\tnav.modelCalls\tModel call analytics from runtime call telemetry (Generator 
 sessions\tnav.sessions\tBrowse conversations & Swarm trees with local session records (Brain), conversation archives (.pb / Protobuf), and workspace links.\t浏览会话与多智能体树，访问本地会话记录（Brain）、会话存档（.pb / Protobuf）与工作区目录。
 calendar\tnav.usageCost\tDaily heatmap, workspace leaderboard, USD & 10-currency API reference pricing, Swarm group costs, and Markdown/CSV/JSON exports.\t活动热力图、工作区项目榜、官方 USD 与 10 币种参考费用、多智能体组费用与 Markdown/CSV/JSON 导出。
 models\tnav.modelsQuotas\tAccount status with privacy mask, 5h/7d quota pools, weekly active-hours forecast, orchestrator settings, and zero-day model specs.\t账号隐私遮罩、5h/7d 配额池、周活跃时长节奏预测、编排设置与零日新模型参数。
-settings\tnav.settings\tDisplay & language, telemetry modes, 10-currency pricing, opt-in CDP overlays & launcher, ~/.gemini/GEMINI.md Global Rules editor, and allowlisted JSON backup/diagnostics.\t显示与语言、遥测口径、10 币种费用、可选 CDP 悬浮层与启动器、~/.gemini/GEMINI.md 全局规则编辑，以及白名单设置备份与脱敏诊断包。`;
+settings\tnav.settings\tDisplay & language, telemetry modes, 10-currency pricing, opt-in CDP overlays & launcher, Global Rules editor, and allowlisted JSON backup/diagnostics.\t显示与语言、遥测口径、10 币种费用、可选 CDP 悬浮层与启动器、全局规则编辑，以及白名单设置备份与脱敏诊断包。`;
 
 function getFeatureCards(): FeatureCard[] {
     const iconByTab: Record<string, string> = {

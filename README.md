@@ -2,7 +2,7 @@
 
 See how much context a conversation has left in Antigravity App and IDE. Inspect individual model calls, follow swarm members, compare cache usage and reference costs, and check when your 5-hour and weekly quotas reset. You can also show context usage in the `agy` CLI status line.
 
-[中文文档](readme_CN.md) · [Install](#3-step-install--upgrade) · [AI agent instructions](AGENTS.md) · [Interface gallery](#interface-gallery) · [v1.18.2 release notes](docs/releases/1.18.2.md) · [Changelog](CHANGELOG.md)
+[中文文档](readme_CN.md) · [Install](#3-step-install--upgrade) · [AI agent instructions](AGENTS.md) · [Interface gallery](#interface-gallery) · [v1.18.3 release notes](docs/releases/1.18.3.md) · [Changelog](CHANGELOG.md)
 
 **English walkthrough · 54 seconds**
 
@@ -19,7 +19,7 @@ https://github.com/user-attachments/assets/2a84844d-1f4a-4b27-b5b8-ffdc964f80cb
 | **Unified Observation & 3-Field Root Lock** | Yes (App + Native HUD + CDP parity) | Yes (Panel + Status Bar parity) | Shares context & currency contract |
 | **Swarm / Subagent Live Tracking** | Yes (20+ members, Inspect / Back to Main) | Yes (read-only topology + group cost) | Active subagent count (`sub:N`) |
 | **Native HUD / Opt-In CDP Overlays** | Native HUD (`on`) + Opt-In CDP (`off`) | Native HUD (`off`) + Status Bar | Terminal status line (`NO_COLOR` safe) |
-| **Global Rules & Bidirectional Hot Sync** | `~/.gemini/GEMINI.md` editor + `state-v1.json` | `~/.gemini/GEMINI.md` editor + `state-v1.json` | Local CLI logs read in **Usage & Cost** |
+| **Global Rules & Bidirectional Hot Sync** | Global rules editor + `state-v1.json` | Global rules editor + `state-v1.json` | Local CLI logs read in **Usage & Cost** |
 | **Runtime Dependencies / Host Patching** | Zero npm deps / Zero `app.asar` patches | Zero npm deps / Standard VSIX API | Zero npm deps / Read-only stdin |
 
 ## 3-Step Install & Upgrade
@@ -57,11 +57,11 @@ Reload the IDE window (`Developer: Reload Window`). Open the panel anytime with 
 - **Persistent CDP Overlays (App, default `OFF`):** Core Sidecar and Native HUD work without CDP. First-open Overview displays a dismissible **Overlays & CDP Quick Setup** banner, and **Settings → Overlays & CDP** provides 1-click **Create Persistent Launcher** (or run `node scripts/install-app-plugin.mjs --setup-cdp-launcher`). See [docs/cdp-overlays.md](docs/cdp-overlays.md).
 - **Opt-In `agy` CLI `statusLine`:** Point `~/.gemini/antigravity-cli/settings.json` at `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`. See [docs/telemetry-and-pricing.md](docs/telemetry-and-pricing.md).
 
-## Highlights in v1.18.2
+## Highlights in v1.18.3
 
-**Models & Quotas** now shows one set of quota cards in both the App and IDE. Select **View model quota above** in the account section to return to those cards. AI credits and their expiry reminder stay with the account.
+**Recent Activity** resumes from the latest steps when a long session exceeds the RPC response limit. The **Global Rules** editor detects all four standalone global rules locations and asks you to reload if the selected file changes before you save. Shared quotas remain visible when the model picker has no entries for them.
 
-For post-compaction readings, swarm refresh and reference cost fixes, see the [v1.18.1 release notes](docs/releases/1.18.1.md).
+See [v1.18.2](docs/releases/1.18.2.md) for the single set of shared quota cards, and [v1.18.1](docs/releases/1.18.1.md) for post-compaction readings, swarm refresh and reference cost fixes.
 
 ## Interface gallery
 
@@ -131,7 +131,7 @@ Open the context ring or the quota indicator for details while you work in the c
 | Boundary | Technical Fact |
 | --- | --- |
 | **Host Binaries & `app.asar`** | Zero modification, unpacking, patching, or code-signing of `app.asar`, `Info.plist`, `language_server`, or `agy` |
-| **Telemetry & Global Rules Access** | The monitor processes local language-server RPC data, which can include prompt metadata, text snippets and checkpoint summaries. It reads CLI logs for usage and the swarm manifests `members.json` and `swarm.json` for membership. The Global Rules editor saves user edits only to `~/.gemini/GEMINI.md`, rejects symbolic links and enforces a 200 KiB limit. |
+| **Telemetry & Global Rules Access** | The monitor processes local language-server RPC data, which can include prompt metadata, text snippets and checkpoint summaries. It reads CLI logs for usage and the swarm manifests `members.json` and `swarm.json` for membership. The editor checks `~/.gemini/config/` before `~/.gemini/`, and `AGENTS.md` before `GEMINI.md` in each directory. It edits only the displayed file; other [global rules](https://antigravity.google/docs/rules/#directory-scoped-rules) still apply. It rejects symbolic links and enforces a 200 KiB limit. |
 | **Credentials & Network** | Never extracts CloudCode/Google OAuth tokens, switches accounts, sends synthetic wake-up requests, or uploads telemetry; only optional outbound traffic is ETag-throttled HTTPS `443` GitHub Releases checks |
 | **Opt-In CDP Overlays** | Default `OFF`; mounts read-only Trusted-Types-safe Shadow DOM widgets only when explicitly launched with CDP; per-target Origin-bound credentials revoked on navigation/detach |
 | **Runtime Dependencies & License** | Zero external runtime npm dependencies (pure Node.js built-ins + bundled `esbuild` artifacts); independent clean-room **MIT** codebase |
@@ -143,5 +143,7 @@ Maintained by **AGI-is-going-to-arrive**. [Architecture](docs/architecture.md) �
 ## Acknowledgments
 
 Thank you to @gitstq for the Global Rules editor and to @GHTGXL for documenting the Windows crashes and update failures in large sessions. [PR #78](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/78) · [Issue #79](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/79)
+
+Thanks to @orangeezhu for tracing stalled Recent Activity and contributing the late-discovery regression case, and to @gitstq for identifying the missing Global Rules locations and proposing four-path detection. [Issue #86](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/86) · [PR #87](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/87) · [PR #85](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/85)
 
 Thank you to the [LINUX DO community](https://linux.do/).

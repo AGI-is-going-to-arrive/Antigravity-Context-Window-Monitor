@@ -2125,12 +2125,13 @@ export function buildOverviewTabContent(
             nowMs: now,
         });
         const modeTagHtml = `<span class="ov-quota-mode-tag" data-quota-win-tag="${esc(proj.effectiveWindow ?? 'unknown')}" data-quota-dir-tag="${quotaDirectionMode}">${tBiHtml(proj.metricLabelEn, proj.metricLabelZh)}</span>`;
-        const band = proj.displayPct !== null && (quotaDirectionMode === 'used' || quotaWindowMode !== '5h')
-            ? `${proj.displayPct}%`
+        const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
+        const band = proj.displayPct !== null && hasDualWindow
+            ? formatQuotaWindowPercent(proj.displayPct / 100)
+            : proj.displayPct !== null && (quotaDirectionMode === 'used' || quotaWindowMode !== '5h') ? `${proj.displayPct}%`
             : quotaPercentage(group);
         const unknownQuota = proj.isUnavailable;
         const partial = (group.missingQuota && group.minimum !== null) || (group.missingReset && group.resetTime);
-        const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
         const poolRoleTag = activeRoute?.isCrossPool && group.pool
             ? (activeRoute.plannerPool === group.pool
                 ? ` <span class="orch-route-badge"${richTipAttrs({
@@ -2164,9 +2165,12 @@ export function buildOverviewTabContent(
         const poolHeadingTip = richTipAttrs({
             key: `overview:quota-pool:${poolKey}`,
             title: group.label,
-            body: tBi(
+            body: group.members.length ? tBi(
                 `Shared quota pool grouping ${group.members.length === 1 ? '1 model' : `${group.members.length} models`} under one allowance (${unknownQuota ? 'remaining unavailable' : `${band} ${proj.directionLabelEn.toLowerCase()}`}).`,
                 `共享配额池，共包含 ${group.members.length} 个模型，共用同一配额（${unknownQuota ? '暂无剩余数据' : `${proj.directionLabelZh} ${band}`}）。`,
+            ) : tBi(
+                'Shared quota pool reported by Antigravity.',
+                '由 Antigravity 上报的共享配额池。',
             ),
             meta: tBi(
                 'Models in the same pool share the same rate-limit allowance and reset timer.',
@@ -2176,10 +2180,10 @@ export function buildOverviewTabContent(
         });
         return `<li class="overview-quota-row" data-pool-key="${esc(poolKey)}">
             <div class="overview-quota-heading">
-                <div${poolHeadingTip}><h3>${esc(group.label)}${poolRoleTag}</h3><span class="overview-meta">${modelFamilyCountHtml(group.members.length)}</span></div>
+                <div${poolHeadingTip}><h3>${esc(group.label)}${poolRoleTag}</h3>${group.members.length ? `<span class="overview-meta">${modelFamilyCountHtml(group.members.length)}</span>` : ''}</div>
                 <div class="overview-quota-reading">${modeTagHtml}
                 ${hasDualWindow
-                    ? (proj.displayPct !== null ? `<strong>${esc(`${proj.displayPct}%`)}</strong>` : '')
+                    ? (proj.displayPct !== null ? `<strong>${esc(band)}</strong>` : '')
                     : (unknownQuota
                         ? `<strong class="overview-quota-unknown">${tBiHtml('Unknown', '未知')}</strong>`
                         : `<strong>${esc(band)}</strong>`)}
@@ -2187,7 +2191,7 @@ export function buildOverviewTabContent(
             </div>
             ${dualHtml}
             ${runwayHtml}
-            ${group.pool ? `<p class="overview-model-families">${group.members.map(member => esc(member.label)).join(' · ')}</p>` : ''}
+            ${group.pool && group.members.length ? `<p class="overview-model-families">${group.members.map(member => esc(member.label)).join(' · ')}</p>` : ''}
         </li>`;
     }).join('');
 

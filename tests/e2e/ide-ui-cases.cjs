@@ -1559,7 +1559,9 @@ async function runScreenshotExport(args, panel, configs, fixtures, browserSessio
     console.log(JSON.stringify({ mode: 'screenshots', lang: screenshotLang, themes, width: shotWidth, height: shotHeight, count: saved.length, output }, null, 2));
 }
 
-function checkAccountQuotaShortcut(browserSession, { empty = false, custom = false } = {}) {
+function checkAccountQuotaShortcut(browserSession, { quota = 'models-and-summary', custom = false } = {}) {
+    const empty = quota === 'none';
+    assert.equal(browserSession.evaluate("!!document.querySelector('#tab-overview .overview-quotas [data-pool-key]')"), !empty);
     browserSession.selectTab('models');
     assert.equal(browserSession.evaluate("document.querySelectorAll('#tab-models .model-quota-section').length"), 1);
     assert.equal(browserSession.evaluate("document.querySelectorAll('#slot-profile [data-quota-family]').length"), 0);
@@ -1579,6 +1581,34 @@ function checkAccountQuotaShortcut(browserSession, { empty = false, custom = fal
     })()`), true);
     if (custom) {
         assert.equal(browserSession.evaluate("document.getElementById('models-custom-model-pools').open"), true);
+    }
+    if (!empty) {
+        assert.deepEqual(browserSession.evaluate(`['gemini', 'premium'].map(pool => {
+            const card = document.querySelector('#slot-models [data-quota-family="pool:' + pool + '"]');
+            return [...(card?.querySelectorAll('.quota-dual-pct-val') ?? [])].map(node => node.textContent);
+        })`), [['52%', '84%'], ['91%', '96%']]);
+        assert.equal(browserSession.evaluate("!!document.querySelector('#slot-models .model-quota-members li')"), quota === 'models-and-summary');
+    }
+}
+
+async function runAccountQuotaFixtures(panel, browserSession, fixture, configs, runCase) {
+    for (const [surface, width, lang, quota, custom] of [
+        ['ide', 1280, 'zh', 'models-and-summary', false], ['app-sidecar', 320, 'both', 'models-and-summary', true],
+        ['ide', 320, 'en', 'summary-only', false], ['app-sidecar', 1280, 'zh', 'summary-only', true],
+        ['ide', 320, 'en', 'none', false], ['app-sidecar', 1280, 'zh', 'none', true],
+    ]) {
+        const html = await panel.renderDocument(lang, {
+            ...fixture,
+            surface,
+            modelConfigs: quota === 'models-and-summary' ? configs : [],
+            quotaSummary: quota === 'none' ? null : fixture.quotaSummary,
+            isCustomModelActive: custom,
+        });
+        const openQuotaFixture = () => browserSession.open(browserFixture(html, 'vscode-light', THEME_TOKENS['vscode-light']), width);
+        openQuotaFixture();
+        runCase(`Account quota shortcut ${surface} ${width}px quota=${quota} custom=${custom}`, () => {
+            checkAccountQuotaShortcut(browserSession, { quota, custom });
+        }, openQuotaFixture);
     }
 }
 
@@ -1779,19 +1809,7 @@ async function runBrowserMatrix(args, packageJSON, installedDir) {
                 assert.equal(browserSession.evaluate("testState.messages.some(m => m.command === 'setAccountBillingDay')"), false);
             }, reopenRich);
 
-            for (const [surface, width, lang, empty, custom] of [
-                ['ide', 1280, 'zh', false, false], ['app-sidecar', 320, 'both', false, true],
-                ['ide', 320, 'en', true, false], ['app-sidecar', 1280, 'zh', true, true],
-            ]) {
-                const html = await panel.renderDocument(lang, {
-                    ...fixtures.populated, surface, modelConfigs: empty ? [] : configs, isCustomModelActive: custom, data: activeUsage,
-                });
-                const openQuotaFixture = () => browserSession.open(browserFixture(html, 'vscode-light', THEME_TOKENS['vscode-light']), width);
-                openQuotaFixture();
-                runCase(`Account quota shortcut ${surface} ${width}px empty=${empty} custom=${custom}`, () => {
-                    checkAccountQuotaShortcut(browserSession, { empty, custom });
-                }, openQuotaFixture);
-            }
+            await runAccountQuotaFixtures(panel, browserSession, { ...fixtures.populated, data: activeUsage }, configs, runCase);
             reopenRich();
 
             runCase('Account popover & Profile privacy toggle with opaque accountHandle (SEC-04)', () => {
@@ -1890,6 +1908,7 @@ async function runBrowserMatrix(args, packageJSON, installedDir) {
 
 module.exports = {
     checkAccountQuotaShortcut,
+    runAccountQuotaFixtures,
     buildEditorialFixtures,
     buildModelCatalogFixture,
     editorialReadings,

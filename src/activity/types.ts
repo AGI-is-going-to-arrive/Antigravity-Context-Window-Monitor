@@ -167,8 +167,10 @@ export interface ActivityTrackerState {
         stepCount: number;
         processedIndex: number;
         dominantModel?: string;
+        lastStatus?: string;
         requestedModel?: string;
         generatorModel?: string;
+        stepGaps?: { start: number; end: number }[];
     }>;
     warmedUp: boolean;
     archives?: ActivityArchive[];

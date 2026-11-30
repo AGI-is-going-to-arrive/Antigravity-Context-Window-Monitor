@@ -8,6 +8,7 @@ import {
     GLOBAL_RULES_MAX_BYTES,
     getGlobalRulesDir,
     getGlobalRulesPath,
+    getMaskedGlobalRulesPath,
     readGlobalRulesStatus,
     validateGlobalRulesRevealTarget,
     writeGlobalRulesFile,
@@ -22,7 +23,7 @@ import {
     SDK_ONLY_ACTION_COMMANDS,
 } from '../src/app/sidecar-server';
 
-describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
+describe('global-rules manager', () => {
     const tmpDirs: string[] = [];
     const providers: SidecarRuntimeProvider[] = [];
 
@@ -62,6 +63,68 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
             tooLarge: false,
         });
         expect(fs.existsSync(path.join(home, '.gemini'))).toBe(false);
+    });
+
+    it('detects existing rules in all four locations with a deterministic editor order', () => {
+        const home = makeTmpHome();
+        const geminiDir = getGlobalRulesDir(home);
+        fs.mkdirSync(path.join(geminiDir, 'config'), { recursive: true });
+        for (const relative of ['GEMINI.md', 'AGENTS.md', 'config/GEMINI.md', 'config/AGENTS.md']) {
+            const target = path.join(geminiDir, relative);
+            fs.writeFileSync(target, relative, 'utf8');
+            expect(readGlobalRulesStatus({ homedir: home })).toMatchObject({ path: target, content: relative, exists: true });
+            expect(validateGlobalRulesRevealTarget({ homedir: home })).toMatchObject({ ok: true, rulesPath: target, isDirectory: false });
+        }
+        expect(getMaskedGlobalRulesPath('C:\\Users\\Someone\\.gemini\\config\\AGENTS.md')).toBe('~/.gemini/config/AGENTS.md');
+    });
+
+    it('uses the existing unified config directory to reveal and create a new AGENTS.md', () => {
+        const home = makeTmpHome();
+        const configDir = path.join(getGlobalRulesDir(home), 'config');
+        const target = path.join(configDir, 'AGENTS.md');
+        fs.mkdirSync(configDir, { recursive: true });
+        expect(readGlobalRulesStatus({ homedir: home })).toMatchObject({ path: target, exists: false });
+        expect(validateGlobalRulesRevealTarget({ homedir: home })).toMatchObject({
+            resolvedPath: fs.realpathSync.native(configDir), isDirectory: true, exists: false,
+        });
+        const pathAlias = '~/.gemini/config/AGENTS.md';
+        const saved = writeGlobalRulesFile('# 中文 Rules', home, { createOnly: true, expectedPath: pathAlias });
+        expect(saved).toMatchObject({ path: target, sizeBytes: Buffer.byteLength('# 中文 Rules') });
+        expect(() => writeGlobalRulesFile('conflict', home, { createOnly: true, expectedPath: pathAlias })).toThrow(/already exists/);
+        expect(fs.readFileSync(target, 'utf8')).toBe('# 中文 Rules');
+        expect(fs.readdirSync(configDir)).toEqual(['AGENTS.md']);
+    });
+
+    it('rejects stale edits and stale creation when the detected rules path or existence changes', () => {
+        const home = makeTmpHome();
+        const legacy = getGlobalRulesPath(home);
+        const legacyAlias = '~/.gemini/GEMINI.md';
+        const configDir = path.join(getGlobalRulesDir(home), 'config');
+        fs.mkdirSync(configDir, { recursive: true });
+        expect(() => writeGlobalRulesFile('stale draft', home, { createOnly: true, expectedPath: legacyAlias })).toThrow(/target changed/);
+        expect(fs.readdirSync(configDir)).toEqual([]);
+        fs.writeFileSync(legacy, 'legacy');
+        const target = path.join(configDir, 'AGENTS.md');
+        fs.writeFileSync(target, 'new rule');
+        expect(() => writeGlobalRulesFile('stale edit', home, { expectedPath: legacyAlias })).toThrow(/target changed/);
+        expect(validateGlobalRulesRevealTarget({ homedir: home, expectedPath: legacyAlias })).toMatchObject({ ok: false, statusCode: 409, errorCode: 'TARGET_CHANGED' });
+        expect(fs.readFileSync(target, 'utf8')).toBe('new rule');
+        expect(fs.readFileSync(legacy, 'utf8')).toBe('legacy');
+        fs.unlinkSync(target);
+        fs.unlinkSync(legacy);
+        expect(() => writeGlobalRulesFile('stale edit', home, { expectedPath: '~/.gemini/config/AGENTS.md' })).toThrow(/target changed/);
+        expect(fs.readdirSync(configDir)).toEqual([]);
+    });
+
+    it('reports a non-file priority candidate instead of editing a different rules file', () => {
+        const home = makeTmpHome();
+        const geminiDir = getGlobalRulesDir(home);
+        const preferred = path.join(geminiDir, 'config', 'AGENTS.md');
+        fs.mkdirSync(preferred, { recursive: true });
+        fs.writeFileSync(path.join(geminiDir, 'GEMINI.md'), 'legacy');
+        expect(readGlobalRulesStatus({ homedir: home })).toMatchObject({ path: preferred, error: 'NOT_FILE', exists: false });
+        expect(validateGlobalRulesRevealTarget({ homedir: home })).toMatchObject({ ok: false, errorCode: 'NOT_FILE' });
+        expect(() => writeGlobalRulesFile('update', home)).toThrow(/not a regular file/);
     });
 
     it('writes atomically, creates ~/.gemini, reads round-trip, and leaves no temp files', () => {
@@ -111,7 +174,7 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         expect(st.sizeBytes).toBe(GLOBAL_RULES_MAX_BYTES + 128);
     });
 
-    it('rejects escaping symlinks, dangling symlinks, and non-file targets on read/write/reveal', () => {
+    it('rejects escaping symlinks, dangling symlinks, and non-file targets on read/write/reveal', ({ skip }) => {
         const home = makeTmpHome();
         const outsideDir = makeTmpHome('acm-outside-');
         const secretFile = path.join(outsideDir, 'secret.txt');
@@ -122,7 +185,13 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         const rulesPath = getGlobalRulesPath(home);
 
         // 1. Escaping symlink
-        fs.symlinkSync(secretFile, rulesPath);
+        try {
+            fs.symlinkSync(secretFile, rulesPath);
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException)?.code;
+            if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) { skip(); return; }
+            throw error;
+        }
         const readEsc = readGlobalRulesStatus({ homedir: home, includeContent: true });
         expect(readEsc.exists).toBe(false);
         expect(readEsc.content).toBe('');
@@ -203,7 +272,10 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         const opened: string[] = [];
         let capturedDocParams: SidecarDocumentParams | null = null;
 
-        writeGlobalRulesFile('PRIVATE_GEMINI_RULES_SECRET_LINE', home);
+        const configDir = path.join(getGlobalRulesDir(home), 'config');
+        fs.mkdirSync(configDir, { recursive: true });
+        const maskedPath = '~/.gemini/config/AGENTS.md';
+        writeGlobalRulesFile('PRIVATE_GEMINI_RULES_SECRET_LINE', home, { createOnly: true, expectedPath: maskedPath });
 
         const provider = createSidecarRuntimeProvider({
             statePath,
@@ -227,24 +299,26 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         await provider.renderHtml({ viewMode: 'aux' });
         expect(capturedDocParams).not.toBeNull();
         expect(capturedDocParams!.globalRules).toMatchObject({
-            path: '~/.gemini/GEMINI.md',
+            path: maskedPath,
+            maskedPath,
             exists: true,
             tooLarge: false,
             content: '',
         });
         const snap = await provider.getSnapshot({ viewMode: 'aux' });
         expect((snap.data as Record<string, unknown>).globalRules).toMatchObject({
-            path: '~/.gemini/GEMINI.md',
+            path: maskedPath,
             exists: true,
             content: '',
         });
         expect(JSON.stringify(snap)).not.toContain('PRIVATE_GEMINI_RULES_SECRET_LINE');
+        expect(JSON.stringify(snap)).not.toContain(home);
 
         // Explicit readGlobalRulesFile loads content on demand (redacting path while masked)
         const readRes = await provider.handleAction({ command: 'readGlobalRulesFile' });
         expect(readRes.ok).toBe(true);
         expect(readRes.result).toMatchObject({
-            path: '~/.gemini/GEMINI.md',
+            path: maskedPath,
             exists: true,
             content: 'PRIVATE_GEMINI_RULES_SECRET_LINE',
         });
@@ -262,9 +336,17 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         expect(bigRes.ok).toBe(false);
         expect(bigRes.statusCode).toBe(413);
 
+        const staleRes = await provider.handleAction({
+            command: 'saveGlobalRulesFile', expectedRulesPath: '~/.gemini/GEMINI.md', content: 'stale edit',
+        });
+        expect(staleRes.statusCode).toBe(409);
+        expect(staleRes.result).toMatchObject({ errorCode: 'TARGET_CHANGED', path: maskedPath });
+        expect(fs.readFileSync(getGlobalRulesPath(home), 'utf8')).toBe('PRIVATE_GEMINI_RULES_SECRET_LINE');
+
         // Valid save commits atomically
         const saveRes = await provider.handleAction({
             command: 'saveGlobalRulesFile',
+            expectedRulesPath: maskedPath,
             content: '# Updated Rules\n',
         });
         expect(saveRes.ok).toBe(true);
@@ -272,27 +354,30 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         expect(saveRes.messages?.[0]).toMatchObject({
             command: 'globalRulesSaveResult',
             ok: true,
+            path: maskedPath,
             exists: true,
             content: '',
         });
 
         // Reveal existing file
-        const revealRes = await provider.handleAction({ command: 'revealGlobalRulesFile' });
+        const revealRes = await provider.handleAction({ command: 'revealGlobalRulesFile', expectedRulesPath: maskedPath });
         expect(revealRes.ok).toBe(true);
+        expect(revealRes.result).toMatchObject({ path: maskedPath, revealed: maskedPath });
         expect(revealed).toHaveLength(1);
         expect(revealed[0].isDir).toBe(false);
         expect(revealed[0].target).toBe(fs.realpathSync.native(getGlobalRulesPath(home)));
 
         // Remove GEMINI.md -> openGlobalRulesFile creates starter template & opens it
         fs.unlinkSync(getGlobalRulesPath(home));
-        const revealDirRes = await provider.handleAction({ command: 'revealGlobalRulesFile' });
+        const revealDirRes = await provider.handleAction({ command: 'revealGlobalRulesFile', expectedRulesPath: maskedPath });
         expect(revealDirRes.ok).toBe(true);
+        expect(revealDirRes.result).toMatchObject({ path: maskedPath, revealed: '~/.gemini/config/' });
         expect(revealed[1]).toEqual({
-            target: fs.realpathSync.native(getGlobalRulesDir(home)),
+            target: fs.realpathSync.native(configDir),
             isDir: true,
         });
 
-        const openRes = await provider.handleAction({ command: 'openGlobalRulesFile', windowId: 'win-gr' });
+        const openRes = await provider.handleAction({ command: 'openGlobalRulesFile', windowId: 'win-gr', expectedRulesPath: maskedPath });
         expect(openRes.ok).toBe(true);
         expect((openRes.result as { ok?: boolean }).ok).toBe(true);
         expect(fs.readFileSync(getGlobalRulesPath(home), 'utf8')).toBe(DEFAULT_GLOBAL_RULES_TEMPLATE);
@@ -305,6 +390,6 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         expect((unmaskedRead.result as { path: string }).path).toBe(getGlobalRulesPath(home));
         const noWinRead = await provider.handleAction({ command: 'readGlobalRulesFile' });
         expect(noWinRead.ok).toBe(true);
-        expect((noWinRead.result as { path: string }).path).toBe('~/.gemini/GEMINI.md');
+        expect((noWinRead.result as { path: string }).path).toBe(maskedPath);
     });
 });

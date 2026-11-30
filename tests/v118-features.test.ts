@@ -374,6 +374,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     });
 
     it('2. Ingestion-time workspace attribution attributes each chat once without smearing unrelated chats', () => {
+        const callTimestamp = (minutes: number) => new Date(2026, 10, 27, 10, minutes).toISOString();
         const trajectories = [
             { cascadeId: 'chat-a', workspaceUris: ['file:///Users/dev/project-alpha'] },
             { cascadeId: 'chat-b', workspaceUris: ['vscode-remote://ssh-remote%2Bprod-box/srv/app'] },
@@ -393,7 +394,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                     cacheCreationTokens: 0,
                     thinkingTokens: 0,
                     credits: 1,
-                    createdAt: '2026-11-27T10:00:00.000Z',
+                    createdAt: callTimestamp(0),
                     accountEmail: 'alice@example.com',
                 },
             },
@@ -410,7 +411,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                     cacheCreationTokens: 0,
                     thinkingTokens: 0,
                     credits: 2,
-                    createdAt: '2026-11-27T10:05:00.000Z',
+                    createdAt: callTimestamp(5),
                 },
             },
             {
@@ -426,7 +427,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                     cacheCreationTokens: 0,
                     thinkingTokens: 0,
                     credits: 0,
-                    createdAt: '2026-11-27T10:10:00.000Z',
+                    createdAt: callTimestamp(10),
                 },
             },
         ];
@@ -449,8 +450,14 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(enriched[2].workspace).toBeUndefined();
 
         const ledger = new DailyLedger('2026-11-27');
-        const rec = ledger.recordCallsDetailed(enriched as Parameters<DailyLedger['recordCallsDetailed']>[0], 'app');
-        expect(rec.added).toBe(3);
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.setSystemTime(new Date(2026, 10, 27, 12));
+            const rec = ledger.recordCallsDetailed(enriched as Parameters<DailyLedger['recordCallsDetailed']>[0], 'app');
+            expect(rec.added).toBe(3);
+        } finally {
+            vi.useRealTimers();
+        }
 
         const leaderboard = aggregateWorkspaceLeaderboard({ ledger });
         const keys = leaderboard.rows.map(e => e.workspaceKey);

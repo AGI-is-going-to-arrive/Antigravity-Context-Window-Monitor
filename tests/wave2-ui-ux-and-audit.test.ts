@@ -604,7 +604,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
                 const settingsTip = html.match(/id="tabBtn-settings"[^>]*data-tip-title="([^"]+)"[^>]*data-tip-body="([^"]+)"/);
                 expect(settingsTip, `missing rich tip on #tabBtn-settings for ${lang}`).not.toBeNull();
                 expect(settingsTip![1]).not.toBe(settingsTip![2]);
-                expect(settingsTip![2]).toContain('GEMINI.md');
+                expect(settingsTip![2]).toMatch(/Global Rules|全局规则/);
             }
 
             const editorial = getEditorialStyles();
@@ -688,7 +688,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
         it('places Overlays & CDP at TOP of Settings on app-sidecar and renders hardened metadata-only Global Rules card on both surfaces', () => {
             setLanguageInMemory('both');
             const secretRules: GlobalRulesStatus = {
-                path: '/Users/alice/.gemini/GEMINI.md',
+                path: '/Users/alice/.gemini/config/AGENTS.md',
                 exists: true,
                 sizeBytes: 420,
                 tooLarge: false,
@@ -711,8 +711,8 @@ describe('[wave2-ui-ux-and-audit]', () => {
                     globalRules: secretRules,
                 });
                 expect(html).toContain('id="globalRulesCard"');
-                expect(html).toContain('~/.gemini/GEMINI.md');
-                expect(html).not.toContain('/Users/alice/.gemini/GEMINI.md');
+                expect(html).toContain('~/.gemini/config/AGENTS.md');
+                expect(html).not.toContain('/Users/alice/.gemini/config/AGENTS.md');
                 expect(html).not.toContain('TOP_SECRET_NEVER_INLINE_IN_SSR');
                 expect(html).toContain('data-gr-loaded="false"');
                 expect(html).toContain('data-gr-save-locked="true"');
@@ -724,7 +724,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
         it('blocks Save before Load when file exists, loads/saves/opens/reveals, handles 403 standalone, and scrubs editor on privacy re-mask', async () => {
             let readResponse: any = {
                 ok: true,
-                result: { ok: true, path: '/Users/alice/.gemini/GEMINI.md', exists: true, sizeBytes: 24, tooLarge: false, content: '# My Global Rules\nBe concise.' },
+                result: { ok: true, path: '/Users/alice/.gemini/config/AGENTS.md', maskedPath: '~/.gemini/config/AGENTS.md', exists: true, sizeBytes: 24, tooLarge: false, content: '# My Global Rules\nBe concise.' },
             };
             const env = createWave2Vm({
                 surface: 'app-sidecar',
@@ -765,6 +765,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
             expect(env.bridgeActions).toContainEqual({
                 command: 'saveGlobalRulesFile',
                 content: '# Updated Global Rules\nAlways run tests.',
+                expectedRulesPath: '~/.gemini/config/AGENTS.md',
             });
 
             // 4. Open & Reveal actions dispatch cleanly
@@ -777,7 +778,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
             // 5. Privacy re-mask scrubs editor content, masks path, and re-locks Save
             env.doc.getElementById('privacyToggle')!.dispatch('click');
             expect(editor.value).toBe('');
-            expect(env.doc.getElementById('globalRulesPathText')!.textContent).toBe('~/.gemini/GEMINI.md');
+            expect(env.doc.getElementById('globalRulesPathText')!.textContent).toBe('~/.gemini/config/AGENTS.md');
             expect(saveBtn.disabled).toBe(true);
             expect(saveBtn.getAttribute('data-gr-save-locked')).toBe('true');
 
@@ -786,6 +787,41 @@ describe('[wave2-ui-ux-and-audit]', () => {
             env.doc.getElementById('globalRulesReloadBtn')!.dispatch('click');
             await flushMicrotasks();
             expect(env.doc.getElementById('globalRulesFeedback')!.textContent).toMatch(/standalone|独立预览/i);
+        });
+
+        it('requires a fresh load after a save reports a changed rules target', async () => {
+            const legacyPath = '~/.gemini/GEMINI.md';
+            const preferredPath = '~/.gemini/config/AGENTS.md';
+            let currentPath = legacyPath;
+            const env = createWave2Vm({
+                surface: 'app-sidecar',
+                privacyMasked: true,
+                globalRulesExists: true,
+                bridgeSendAction: async (action) => {
+                    if (action.command === 'readGlobalRulesFile') {
+                        return { ok: true, result: { ok: true, path: currentPath, maskedPath: currentPath, exists: true, content: `Rules at ${currentPath}` } };
+                    }
+                    return { ok: false, result: { ok: false, path: currentPath, maskedPath: currentPath, exists: true, errorCode: 'TARGET_CHANGED' } };
+                },
+            });
+            const saveBtn = env.doc.getElementById('globalRulesSaveBtn')!;
+            const reloadBtn = env.doc.getElementById('globalRulesReloadBtn')!;
+            const editor = env.doc.getElementById('globalRulesEditor')!;
+            reloadBtn.dispatch('click');
+            await flushMicrotasks();
+            expect(saveBtn.disabled).toBe(false);
+            editor.value = 'Draft for earlier rules file';
+            currentPath = preferredPath;
+            saveBtn.dispatch('click');
+            await flushMicrotasks();
+            expect(env.bridgeActions).toContainEqual({ command: 'saveGlobalRulesFile', content: editor.value, expectedRulesPath: legacyPath });
+            expect(env.doc.getElementById('globalRulesPathText')!.textContent).toBe(preferredPath);
+            expect(saveBtn.disabled).toBe(true);
+            expect(editor.readOnly).toBe(true);
+            reloadBtn.dispatch('click');
+            await flushMicrotasks();
+            expect(editor.value).toBe(`Rules at ${preferredPath}`);
+            expect(saveBtn.disabled).toBe(false);
         });
     });
 

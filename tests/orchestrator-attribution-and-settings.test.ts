@@ -1893,6 +1893,36 @@ describe('[webview-orchestrator-ui]', () => {
 
 
     describe('Overview tab: active Orchestrator route, Session/Today cost & Dual-window quota', () => {
+        it.each(['en', 'zh', 'both'] as Language[])('uses live shared quota when the model picker has no entries in %s', async lang => {
+            await setLanguageToState(lang, memState);
+            const summary = SAMPLE_QUOTA_SUMMARY;
+            const groups = groupModelQuotas([], summary);
+            expect(groups.map(group => [group.key, group.members.length])).toEqual([
+                ['pool:gemini', 0],
+                ['pool:premium', 0],
+            ]);
+            const partialGroups = groupModelQuotas([makeConfig('MODEL_PLACEHOLDER_M535')], summary);
+            expect(partialGroups.find(group => group.pool === 'gemini')?.members).toHaveLength(1);
+            expect(partialGroups.find(group => group.pool === 'premium')?.members).toHaveLength(0);
+            const overview = buildOverviewTabContent(null, [], null, 0, { state: 'idle' }, NOW, { quotaSummary: summary });
+            const models = buildModelQuotaGrid([], { quotaSummary: summary });
+            for (const panel of [overview, models]) {
+                expect(panel).not.toMatch(/Waiting for (?:model )?quota data|等待(?:模型)?配额数据/);
+                expect(panel).toContain('99.3%');
+                expect(panel).toContain('72%');
+                expect(panel).not.toMatch(/0 models|0 个模型|<ul class="model-quota-members"><\/ul>/);
+            }
+        });
+
+        it('uses live 5-hour percentage in the Overview quota tooltip when picker samples differ', async () => {
+            await setLanguageToState('en', memState);
+            const html = buildOverviewTabContent(null, [makeConfig('MODEL_PLACEHOLDER_M535')], null, 0, { state: 'idle' }, NOW, {
+                quotaSummary: SAMPLE_QUOTA_SUMMARY,
+                quotaWindowMode: '5h',
+            });
+            expect(html).toMatch(/data-tip-body="[^"]*under one allowance \(99\.3% remaining\)/);
+        });
+
         it.each(['en', 'zh', 'both'] as Language[])('shows active cross-pool Orchestrator route, USD cost, and 5h + Weekly meters in %s', async lang => {
             await setLanguageToState(lang, memState);
             const route = resolveActiveOrchestratorRoute(makeUsage());
