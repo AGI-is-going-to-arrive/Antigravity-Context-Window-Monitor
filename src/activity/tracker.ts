@@ -48,6 +48,26 @@ export interface ActivityTrackerConfig {
 
 const DEFAULT_MAX_RECENT_STEPS = 100;
 const DEFAULT_MAX_ARCHIVES = 20;
+const ACTIVITY_TAIL_OVERLAP = 20;
+const ACTIVITY_TAIL_FALLBACK_WINDOWS = [160, 80, 40, 20, 10] as const;
+
+function isRpcResponseSizeLimitError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /RPC response exceeded \d+ bytes/i.test(msg);
+}
+
+function tagMissingStepIndices(
+    steps: Record<string, unknown>[],
+    baseOffset: number,
+): Record<string, unknown>[] {
+    return steps.map((step, idx) => (
+        typeof step?.stepIndex === 'number'
+        && Number.isSafeInteger(step.stepIndex)
+        && step.stepIndex >= 0
+            ? step
+            : { ...step, stepIndex: baseOffset + idx }
+    ));
+}
 
 function normalizeClampedInt(value: unknown, min: number, max: number, fallback: number): number {
     return typeof value === 'number' && Number.isFinite(value) && value > 0
@@ -170,6 +190,72 @@ export class ActivityTracker {
      *   stats reflect the FULL usage within this quota cycle.
      * - When quota resets, archiveAndReset() snapshots everything and clears.
      */
+    /**
+     * Fetch trajectory steps using incremental `stepOffset` when prior progress exists,
+     * and fall back to progressively smaller tail windows when a full-history read
+     * exceeds the single-RPC response size cap (50 MiB).
+     */
+    private async _fetchStepsWindow(
+        ls: LSInfo,
+        cascadeId: string,
+        endIndex: number,
+        fromIndex: number,
+        signal?: AbortSignal,
+    ): Promise<{ steps: Record<string, unknown>[]; baseOffset: number | null }> {
+        const startOffset = fromIndex > 0 && endIndex > ACTIVITY_TAIL_OVERLAP
+            ? Math.max(0, Math.min(fromIndex, endIndex - ACTIVITY_TAIL_OVERLAP))
+            : 0;
+        const payload = startOffset > 0
+            ? { cascadeId, stepOffset: startOffset, startIndex: startOffset, endIndex }
+            : { cascadeId, startIndex: 0, endIndex };
+
+        try {
+            const sr = await rpcCall(
+                ls,
+                'GetCascadeTrajectorySteps',
+                payload,
+                15000,
+                signal,
+            ) as Record<string, unknown>;
+            const rawSteps = (sr.steps || []) as Record<string, unknown>[];
+            if (startOffset > 0) {
+                return { steps: tagMissingStepIndices(rawSteps, startOffset), baseOffset: startOffset };
+            }
+            return { steps: rawSteps, baseOffset: null };
+        } catch (err) {
+            if (signal?.aborted || !isRpcResponseSizeLimitError(err) || endIndex <= 1) {
+                throw err;
+            }
+
+            let lastErr: unknown = err;
+            for (const win of ACTIVITY_TAIL_FALLBACK_WINDOWS) {
+                const winStart = Math.max(0, endIndex - win);
+                if (winStart === 0 || (startOffset > 0 && winStart <= startOffset)) {
+                    continue;
+                }
+                try {
+                    const sr = await rpcCall(
+                        ls,
+                        'GetCascadeTrajectorySteps',
+                        { cascadeId, stepOffset: winStart, startIndex: winStart, endIndex },
+                        15000,
+                        signal,
+                    ) as Record<string, unknown>;
+                    const rawSteps = (sr.steps || []) as Record<string, unknown>[];
+                    if (rawSteps.length > 0) {
+                        return { steps: tagMissingStepIndices(rawSteps, winStart), baseOffset: winStart };
+                    }
+                } catch (fallbackErr) {
+                    if (signal?.aborted || !isRpcResponseSizeLimitError(fallbackErr)) {
+                        throw fallbackErr;
+                    }
+                    lastErr = fallbackErr;
+                }
+            }
+            throw lastErr;
+        }
+    }
+
     async processTrajectories(
         ls: LSInfo,
         trajectories: {
@@ -202,7 +288,7 @@ export class ActivityTracker {
             // Collect ALL conversations' steps for post-warm-up timeline injection
             // BUG FIX: previously only RUNNING conversations got timeline events,
             // causing IDLE conversations' history to be permanently lost.
-            const allConvSteps: { cascadeId: string; steps: Record<string, unknown>[]; totalSteps: number }[] = [];
+            const allConvSteps: { cascadeId: string; steps: Record<string, unknown>[]; totalSteps: number; baseOffset: number | null }[] = [];
             let warmUpSucceeded = false;
 
             for (const [id, info] of trajMap) {
@@ -220,19 +306,21 @@ export class ActivityTracker {
                     continue;
                 }
                 try {
-                    const sr = await rpcCall(ls, 'GetCascadeTrajectorySteps',
-                        { cascadeId: id, startIndex: 0, endIndex: sc },
-                        15000, signal) as Record<string, unknown>;
-                    const allSteps = (sr.steps || []) as Record<string, unknown>[];
+                    const { steps: allSteps, baseOffset } = await this._fetchStepsWindow(ls, id, sc, 0, signal);
                     const detectedModel = this._detectDominantModel(allSteps);
                     for (const step of allSteps) {
                         this._processStep(step, false, undefined, detectedModel, id);
                     }
-                    const isShortPrefix = allSteps.length > 0 && allSteps.length < sc
+                    const isShortPrefix = baseOffset === null
+                        && allSteps.length > 0
+                        && allSteps.length < sc
                         && (typeof allSteps[0]?.stepIndex !== 'number' || allSteps[0].stepIndex === 0);
+                    const coveredSteps = baseOffset !== null
+                        ? Math.min(sc, baseOffset + allSteps.length)
+                        : (isShortPrefix ? allSteps.length : sc);
                     this._trajectories.set(id, {
-                        stepCount: isShortPrefix ? allSteps.length : sc,
-                        processedIndex: allSteps.length,
+                        stepCount: coveredSteps,
+                        processedIndex: baseOffset !== null ? coveredSteps : allSteps.length,
                         dominantModel: this._detectDominantModel(allSteps),
                         lastStatus: info.status,
                         requestedModel: info.requestedModel,
@@ -245,7 +333,7 @@ export class ActivityTracker {
 
                     // Collect steps from ALL conversations for timeline injection
                     if (allSteps.length > 0) {
-                        allConvSteps.push({ cascadeId: id, steps: allSteps, totalSteps: isShortPrefix ? allSteps.length : sc });
+                        allConvSteps.push({ cascadeId: id, steps: allSteps, totalSteps: coveredSteps, baseOffset });
                     }
                 } catch (err) {
                     if (signal?.aborted) { throw err; }
@@ -272,7 +360,7 @@ export class ActivityTracker {
                 const id = conv.cascadeId;
                 const ts = conv.totalSteps;
                 const steps = conv.steps;
-                const offset = ts - steps.length; // absolute index offset
+                const offset = conv.baseOffset !== null ? conv.baseOffset : (ts - steps.length); // absolute index offset
                 for (let i = 0; i < steps.length; i++) {
                     const step = steps[i];
                     const meta = (step.metadata || {}) as Record<string, unknown>;
@@ -352,20 +440,18 @@ export class ActivityTracker {
             }
 
             try {
-                // LS API returns the EARLIEST ~500 steps (fixed window, NOT sliding).
-                // Steps beyond this window are not accessible via API.
-                // Strategy: process returned steps once, then use stepCount delta for new steps.
+                // LS API returns the EARLIEST ~500 steps (fixed window, NOT sliding) on legacy hubs,
+                // or all remaining steps from stepOffset on v2.34+ hubs.
+                // Strategy: process returned steps once, use incremental stepOffset when possible,
+                // and fall back to tail windows when full-history reads exceed the 50 MiB RPC limit.
 
                 let verifiedStepCoverage = entry.stepCount;
                 if (entry.processedIndex === 0) {
-                    // FIRST TIME: fetch and process all available steps
-                    const sr = await rpcCall(ls, 'GetCascadeTrajectorySteps',
-                        { cascadeId: id, startIndex: 0, endIndex: currSteps },
-                        15000, signal) as Record<string, unknown>;
-                    const steps = (sr.steps || []) as Record<string, unknown>[];
+                    // FIRST TIME: fetch and process all available steps (or tail window if >50 MiB)
+                    const { steps, baseOffset } = await this._fetchStepsWindow(ls, id, currSteps, 0, signal);
                     const firstIdx = typeof steps[0]?.stepIndex === 'number' && Number.isSafeInteger(steps[0].stepIndex) && steps[0].stepIndex >= 0
                         ? steps[0].stepIndex
-                        : null;
+                        : baseOffset;
                     const absOffset = firstIdx !== null ? firstIdx : (steps.length < currSteps ? 0 : currSteps - steps.length);
                     verifiedStepCoverage = Math.min(currSteps, steps.length + absOffset);
 
@@ -374,7 +460,7 @@ export class ActivityTracker {
                         this._processStep(steps[si], this._warmedUp, si + absOffset, ctxModel, id);
                     }
                     hasChanges = steps.length > 0;
-                    entry.processedIndex = steps.length;
+                    entry.processedIndex = baseOffset !== null ? verifiedStepCoverage : steps.length;
                     entry.dominantModel = this._detectDominantModel(steps);
                     this._updateConversationBreakdown(id, steps);
                     if (this._refreshTimelineTail(steps, absOffset, id)) {
@@ -382,28 +468,34 @@ export class ActivityTracker {
                     }
                     this._tailRefreshQueue.delete(id);
                 } else {
-                    // INCREMENTAL: re-fetch steps to capture new ones precisely.
-                    // API returns earliest ~500 steps; any beyond that use estimation.
-                    const sr = await rpcCall(ls, 'GetCascadeTrajectorySteps',
-                        { cascadeId: id, startIndex: 0, endIndex: currSteps },
-                        15000, signal) as Record<string, unknown>;
-                    const fetchedSteps = (sr.steps || []) as Record<string, unknown>[];
+                    // INCREMENTAL: fetch from incremental stepOffset (or tail window on >50 MiB).
+                    const { steps: fetchedSteps, baseOffset } = await this._fetchStepsWindow(
+                        ls,
+                        id,
+                        currSteps,
+                        entry.processedIndex,
+                        signal,
+                    );
 
                     // Process individually any NEW steps within API window
                     // stepIndex uses ABSOLUTE index (offset-based) to align with GM stepIndices
                     const firstIdx = typeof fetchedSteps[0]?.stepIndex === 'number' && Number.isSafeInteger(fetchedSteps[0].stepIndex) && fetchedSteps[0].stepIndex >= 0
                         ? fetchedSteps[0].stepIndex
-                        : null;
+                        : baseOffset;
                     const incOffset = firstIdx !== null ? firstIdx : (fetchedSteps.length < currSteps ? 0 : currSteps - fetchedSteps.length);
                     verifiedStepCoverage = Math.min(currSteps, fetchedSteps.length + incOffset);
                     const previousProcessedIndex = entry.processedIndex;
-                    if (fetchedSteps.length > entry.processedIndex) {
+                    const nextProcessedEnd = baseOffset !== null ? verifiedStepCoverage : fetchedSteps.length;
+                    if (nextProcessedEnd > entry.processedIndex) {
                         const incModel = entry.dominantModel || this._detectDominantModel(fetchedSteps);
-                        for (let i = entry.processedIndex; i < fetchedSteps.length; i++) {
+                        const startLocalIdx = baseOffset !== null
+                            ? Math.max(0, entry.processedIndex - incOffset)
+                            : entry.processedIndex;
+                        for (let i = startLocalIdx; i < fetchedSteps.length; i++) {
                             this._processStep(fetchedSteps[i], true, i + incOffset, incModel, id);
                         }
                         hasChanges = true;
-                        entry.processedIndex = fetchedSteps.length;
+                        entry.processedIndex = nextProcessedEnd;
                         entry.dominantModel = this._detectDominantModel(fetchedSteps);
                     } else if (statusChanged && fetchedSteps.length > 0) {
                         // Conversation switched/resumed: inject recent timeline events

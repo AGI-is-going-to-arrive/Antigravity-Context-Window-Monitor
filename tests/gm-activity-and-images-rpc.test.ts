@@ -661,6 +661,109 @@ describe('[activity-recent-steps]', () => {
             const lastCallPayload = rpcCallMock.mock.calls[rpcCallMock.mock.calls.length - 1][2] as Record<string, unknown>;
             expect(lastCallPayload).toMatchObject({ cascadeId: 'conv-retry', startIndex: 0, endIndex: 5 });
         });
+
+        it('#86: falls back to tail stepOffset windows on 50 MiB RPC limit during warm-up and uses incremental stepOffset afterwards', async () => {
+            const tracker = new ActivityTracker();
+            const makeBareUserStep = (absIdx: number) => ({
+                type: 'CORTEX_STEP_TYPE_USER_INPUT',
+                metadata: {
+                    generatorModel: 'MODEL_CLAUDE_4_SONNET',
+                    createdAt: new Date(1_760_000_000_000 + absIdx * 1000).toISOString(),
+                },
+                userInput: { items: [{ text: `turn-${absIdx}` }] },
+            });
+
+            // 1. Warm-up on a 2,800-step cascade: [0..2800] and [2640..2800] exceed 50 MiB; [2720..2800] succeeds
+            rpcCallMock.mockImplementation(async (_ls, _method, params: Record<string, unknown>) => {
+                const start = Number(params.stepOffset ?? params.startIndex ?? 0);
+                const end = Number(params.endIndex ?? 0);
+                if (start === 0 || end - start >= 160) {
+                    throw new Error('RPC response exceeded 52428800 bytes');
+                }
+                const steps = Array.from({ length: end - start }, (_, idx) => makeBareUserStep(start + idx));
+                return { steps };
+            });
+
+            const warmChanged = await tracker.processTrajectories(
+                {} as any,
+                [{ cascadeId: 'conv-large', stepCount: 2800, status: 'CASCADE_RUN_STATUS_IDLE' }],
+            );
+            expect(warmChanged).toBe(true);
+            expect(rpcCallMock.mock.calls.map(c => c[2])).toEqual([
+                { cascadeId: 'conv-large', startIndex: 0, endIndex: 2800 },
+                { cascadeId: 'conv-large', stepOffset: 2640, startIndex: 2640, endIndex: 2800 },
+                { cascadeId: 'conv-large', stepOffset: 2720, startIndex: 2720, endIndex: 2800 },
+            ]);
+            expect(tracker.serialize().trajectoryBaselines['conv-large']).toMatchObject({
+                stepCount: 2800,
+                processedIndex: 2800,
+            });
+            const warmRecent = tracker.getSummary().recentSteps;
+            expect(warmRecent).toHaveLength(80);
+            expect(warmRecent[0]?.stepIndex).toBe(2720);
+            expect(warmRecent[79]?.stepIndex).toBe(2799);
+            const userInputsBefore = tracker.getSummary().totalUserInputs;
+            expect(userInputsBefore).toBe(80);
+
+            // 2. Incremental growth 2800 -> 2805 must request stepOffset=2785 (20-step overlap) and only count 5 new steps
+            rpcCallMock.mockClear();
+            const incChanged = await tracker.processTrajectories(
+                {} as any,
+                [{ cascadeId: 'conv-large', stepCount: 2805, status: 'CASCADE_RUN_STATUS_RUNNING' }],
+            );
+            expect(incChanged).toBe(true);
+            expect(rpcCallMock).toHaveBeenCalledTimes(1);
+            expect(rpcCallMock.mock.calls[0][2]).toEqual({
+                cascadeId: 'conv-large',
+                stepOffset: 2785,
+                startIndex: 2785,
+                endIndex: 2805,
+            });
+            expect(tracker.getSummary().totalUserInputs).toBe(userInputsBefore + 5);
+            expect(tracker.serialize().trajectoryBaselines['conv-large']).toMatchObject({
+                stepCount: 2805,
+                processedIndex: 2805,
+            });
+            const incRecent = tracker.getSummary().recentSteps;
+            expect(incRecent[incRecent.length - 1]?.stepIndex).toBe(2804);
+        });
+
+        it('#86: recovers via tail stepOffset when a large cascade first appears after warm-up (processedIndex === 0)', async () => {
+            const tracker = new ActivityTracker();
+            // Complete warm-up with an empty list
+            await tracker.processTrajectories({} as any, []);
+
+            rpcCallMock.mockImplementation(async (_ls, _method, params: Record<string, unknown>) => {
+                const start = Number(params.stepOffset ?? params.startIndex ?? 0);
+                const end = Number(params.endIndex ?? 0);
+                if (start === 0) {
+                    throw new Error('RPC response exceeded 52428800 bytes');
+                }
+                const steps = Array.from({ length: end - start }, (_, idx) => ({
+                    type: 'CORTEX_STEP_TYPE_USER_INPUT',
+                    metadata: { createdAt: new Date(1_760_000_000_000 + (start + idx) * 1000).toISOString() },
+                    userInput: { items: [{ text: `post-warmup-${start + idx}` }] },
+                }));
+                return { steps };
+            });
+
+            const changed = await tracker.processTrajectories(
+                {} as any,
+                [{ cascadeId: 'conv-post-warmup-large', stepCount: 2500, status: 'CASCADE_RUN_STATUS_RUNNING' }],
+            );
+            expect(changed).toBe(true);
+            expect(rpcCallMock.mock.calls.map(c => c[2])).toEqual([
+                { cascadeId: 'conv-post-warmup-large', startIndex: 0, endIndex: 2500 },
+                { cascadeId: 'conv-post-warmup-large', stepOffset: 2340, startIndex: 2340, endIndex: 2500 },
+            ]);
+            expect(tracker.serialize().trajectoryBaselines['conv-post-warmup-large']).toMatchObject({
+                stepCount: 2500,
+                processedIndex: 2500,
+            });
+            const recent = tracker.getSummary().recentSteps;
+            expect(recent[0]?.stepIndex).toBe(2340);
+            expect(recent[recent.length - 1]?.stepIndex).toBe(2499);
+        });
     });
 
 
