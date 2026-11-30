@@ -77,7 +77,6 @@ import {
     quotaPercentage,
     quotaResetLabel,
     resetCountdown,
-    selectMonitorQuotaGroups,
     usableCount,
     type MonitorState,
     type MonitorStatus,
@@ -982,17 +981,18 @@ export class StatusBarManager {
         let quota = '';
         let reset = '';
         const activeBarKeys = new Set<string>();
+        const canonicalPool = id ? getQuotaPoolKey(id) : undefined;
+        const sharedPool = canonicalPool !== id && (canonicalPool === 'gemini' || canonicalPool === 'premium')
+            ? canonicalPool : undefined;
         const matchedGroup = id
-            ? this.selectQuotaGroupsWithWindows(id).find(g => g.readings.some(r => r.model === id))
+            ? this.selectQuotaGroupsWithWindows(id).find(group => sharedPool ? group.pool === sharedPool : group.readings.some(reading => reading.model === id))
             : undefined;
-        const projInput5h = config && usableCount(config.quotaInfo?.remainingFraction) && config.quotaInfo!.remainingFraction! <= 1
-            ? { remainingFraction: config.quotaInfo!.remainingFraction!, resetTimeMs: validResetTimestamp(config.quotaInfo?.resetTime) }
-            : (matchedGroup && validQuotaFraction(matchedGroup.fiveHourQuota?.remainingFraction ?? matchedGroup.minimum) !== null
-                ? {
-                    remainingFraction: validQuotaFraction(matchedGroup.fiveHourQuota?.remainingFraction ?? matchedGroup.minimum)!,
-                    resetTimeMs: validResetTimestamp(matchedGroup.fiveHourQuota?.resetTime ?? matchedGroup.resetTime),
-                }
-                : null);
+        const liveFiveHour = validQuotaFraction(matchedGroup?.fiveHourQuota?.remainingFraction);
+        const fallbackFiveHour = validQuotaFraction(config?.quotaInfo?.remainingFraction) ?? matchedGroup?.minimum ?? null;
+        const fallbackReset = config?.quotaInfo?.resetTime || (matchedGroup?.resetDiffers ? undefined : matchedGroup?.resetTime ?? undefined);
+        const projInput5h = liveFiveHour !== null
+            ? { remainingFraction: liveFiveHour, resetTimeMs: validResetTimestamp(matchedGroup?.fiveHourQuota?.resetTime) }
+            : (fallbackFiveHour !== null ? { remainingFraction: fallbackFiveHour, resetTimeMs: validResetTimestamp(fallbackReset) } : null);
         const projInput7d = matchedGroup && validQuotaFraction(matchedGroup.weeklyQuota?.remainingFraction) !== null
             ? {
                 remainingFraction: validQuotaFraction(matchedGroup.weeklyQuota?.remainingFraction)!,
@@ -1009,55 +1009,20 @@ export class StatusBarManager {
             })
             : null;
 
-        const formatProjectedBarQuota = (fallbackPct: string): string => {
-            if (!quotaProj || quotaProj.displayPct === null) {
-                if (this.quotaWindowMode === '7d') { return ''; }
-                return `$(layers) ${fallbackPct}`;
-            }
+        if (this.displayPrefs.showQuota && quotaProj && quotaProj.displayPct !== null) {
             const pctStr = `${Math.round(quotaProj.displayPct)}%`;
-            if (this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining') {
-                return `$(layers) ${pctStr}`;
-            }
-            return `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} ${pctStr}`;
-        };
-
-        if (config) {
-            const fraction = config.quotaInfo?.remainingFraction;
-            if (this.displayPrefs.showQuota) {
-                if (quotaProj && quotaProj.displayPct !== null) {
-                    quota = formatProjectedBarQuota(`${Math.round(quotaProj.displayPct)}%`);
-                } else if (this.quotaWindowMode !== '7d' && usableCount(fraction) && fraction <= 1) {
-                    quota = `$(layers) ${Math.round(fraction * 100)}%`;
-                }
-            }
-            if (this.displayPrefs.showResetCountdown) {
-                const poolKey = getQuotaPoolKey(config.model) || config.model;
-                const barKey = `bar:${poolKey}`;
-                const targetResetIso = quotaProj?.resetTimeMs
-                    ? new Date(quotaProj.resetTimeMs).toISOString()
-                    : config.quotaInfo?.resetTime;
-                reset = this.formatResetCountdown(targetResetIso, nowMs, barKey);
-                if (reset) { activeBarKeys.add(barKey); }
-            }
-        } else if (id) {
-            const canonicalPool = getQuotaPoolKey(id);
-            const poolKey = canonicalPool !== id && (canonicalPool === 'gemini' || canonicalPool === 'premium')
-                ? canonicalPool : undefined;
-            const group = matchedGroup
-                ?? (poolKey ? selectMonitorQuotaGroups(this.cachedConfigs, id).find(g => g.pool === poolKey) : undefined);
-            if (group) {
-                if (this.displayPrefs.showQuota && (group.minimum !== null || (quotaProj && quotaProj.displayPct !== null))) {
-                    quota = formatProjectedBarQuota(quotaPercentage(group));
-                }
-                if (this.displayPrefs.showResetCountdown && (!group.resetDiffers && group.resetTime || quotaProj?.resetTimeMs)) {
-                    const barKey = `bar:${group.pool || group.key}`;
-                    const targetResetIso = quotaProj?.resetTimeMs
-                        ? new Date(quotaProj.resetTimeMs).toISOString()
-                        : (group.resetTime ?? undefined);
-                    reset = this.formatResetCountdown(targetResetIso, nowMs, barKey);
-                    if (reset) { activeBarKeys.add(barKey); }
-                }
-            }
+            quota = this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
+                ? `$(layers) ${pctStr}`
+                : `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} ${pctStr}`;
+        }
+        if (this.displayPrefs.showResetCountdown && id) {
+            const weeklySelected = quotaProj?.effectiveWindow === '7d' || this.quotaWindowMode === '7d';
+            const targetResetIso = quotaProj?.resetTimeMs
+                ? new Date(quotaProj.resetTimeMs).toISOString()
+                : weeklySelected ? matchedGroup?.weeklyQuota?.resetTime ?? undefined : matchedGroup?.fiveHourQuota?.resetTime ?? fallbackReset;
+            const barKey = `bar:${sharedPool ?? id}`;
+            reset = this.formatResetCountdown(targetResetIso, nowMs, barKey);
+            if (reset) { activeBarKeys.add(barKey); }
         }
         this.pruneStabilizedResetKeys('bar:', activeBarKeys);
         const credits = this.displayPrefs.showAiCredits && this.cachedCreditsTotal !== null
@@ -1140,7 +1105,7 @@ export class StatusBarManager {
     private selectQuotaGroupsWithWindows(currentModel: string | undefined): ModelQuotaGroup[] {
         const id = currentModel ? resolveModelId(currentModel) || currentModel : '';
         return groupModelQuotas(this.cachedConfigs, this.cachedQuotaSummary)
-            .filter(g => g.minimum !== null || g.resetTime || g.resetDiffers || g.weeklyQuota !== undefined)
+            .filter(g => g.minimum !== null || g.resetTime || g.resetDiffers || g.fiveHourQuota || g.weeklyQuota)
             .sort((a, b) => {
                 const active = (group: ModelQuotaGroup) => id !== '' && group.readings.some(reading => reading.model === id);
                 return Number(active(b)) - Number(active(a))

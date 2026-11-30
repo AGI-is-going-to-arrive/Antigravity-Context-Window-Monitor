@@ -1075,6 +1075,41 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
         manager.dispose();
     });
 
+    it('shows authoritative shared quota for the active model across picker refreshes', async () => {
+        await setLanguage('en', makeCtx());
+        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
+        const manager = new StatusBarManager();
+        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const model = 'MODEL_PLACEHOLDER_M535';
+        try {
+            manager.setDisplayPrefs({ showQuota: true });
+            manager.setQuotaSummary({
+                groups: [{
+                    pool: 'gemini',
+                    displayName: 'Gemini Models',
+                    fiveHour: { bucketId: 'gemini-5h', window: '5h', displayName: '5h', remainingFraction: 0.39, resetTime: null, resetAt: null },
+                    buckets: [],
+                }],
+            });
+            manager.showNoConversation('512k', model);
+            expect(item.text).toContain('$(layers) 39%');
+            expect((item.tooltip as vscode.MarkdownString).value).toContain('**39%**');
+
+            manager.setModelConfigs([{
+                model, label: 'Gemini 4 Neon (XHigh)', supportsImages: false,
+                allowedTiers: [], mimeTypeCount: 0, supportedMimeTypes: [], isRecommended: true,
+                quotaInfo: { remainingFraction: 0.65, resetTime: '' },
+            }]);
+            manager.showNoConversation('512k', model);
+            expect(item.text).toContain('$(layers) 39%');
+            manager.setQuotaSummary(null);
+            manager.showNoConversation('512k', model);
+            expect(item.text).toContain('$(layers) 65%');
+        } finally {
+            manager.dispose();
+        }
+    });
+
     it('renders Orchestrator cross-pool route, split, dual-window 5h+weekly quota, USD costs, smart alerts, and 1-click footer', async () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-11-22T00:00:00Z'));

@@ -1,20 +1,19 @@
 // ─── Antigravity Global Rules File Manager ───────────────────────────────────
 // Pure Node/TypeScript reader/writer/validator for Antigravity's machine-global
-// rules file (`~/.gemini/GEMINI.md`) shared by the Antigravity IDE extension,
+// rules files shared by the Antigravity IDE extension,
 // the App Sidecar runtime, and unit tests. ZERO `vscode` imports.
 //
 // Security & Reliability Invariants:
 //   - Hard 200 KiB cap (`GLOBAL_RULES_MAX_BYTES = 200 * 1024`) consistent across
 //     IDE and App Sidecar `/api/action` (256 KiB JSON body limit).
-//   - Symlink-escape rejection: refuses to read, write, open, or reveal when
-//     `~/.gemini/GEMINI.md` is a symlink escaping `~/.gemini/` or a broken symlink.
+//   - Rejects symlinks at the selected rules file or its configuration directories.
 //   - Capped FD reads: never buffers more than `GLOBAL_RULES_MAX_BYTES + 1` bytes
 //     even under TOCTOU file growth.
 //   - Atomic writes: validates byte limit and symlink safety BEFORE any disk
-//     mutation, writes to a unique temp file inside `~/.gemini/`, and renames
+//     mutation, writes to a unique temp file in the target directory, and renames
 //     atomically (with Windows `EPERM`/`EBUSY` fallback & guaranteed temp cleanup).
-//   - Exact reveal validator: permits ONLY `~/.gemini/GEMINI.md` (verified inside
-//     `~/.gemini/`) OR `~/.gemini/` itself ONLY when `GEMINI.md` does not exist yet.
+//   - Exact reveal validator: permits the selected rules file or its exact parent
+//     directory when the file does not exist yet.
 //     NEVER widens reveal allowlists to arbitrary sibling files under `~/.gemini/`.
 
 import * as crypto from 'crypto';
@@ -28,6 +27,9 @@ export const GLOBAL_RULES_MAX_BYTES = 200 * 1024;
 /** Filename of Antigravity's machine-global rules file inside `~/.gemini/`. */
 export const GLOBAL_RULES_FILE_NAME = 'GEMINI.md';
 
+const GLOBAL_RULES_RELATIVE_PATHS = ['config/AGENTS.md', 'config/GEMINI.md', 'AGENTS.md', GLOBAL_RULES_FILE_NAME] as const;
+export const DEFAULT_MASKED_GLOBAL_RULES_PATH = `~/.gemini/${GLOBAL_RULES_FILE_NAME}`;
+
 /** Bilingual starter template written when the rules file does not exist yet on Open File. */
 export const DEFAULT_GLOBAL_RULES_TEMPLATE = [
     '# Global Rules',
@@ -39,8 +41,9 @@ export const DEFAULT_GLOBAL_RULES_TEMPLATE = [
 
 /** Read/write snapshot of the global rules file exposed to the Settings tab. */
 export interface GlobalRulesStatus {
-    /** Absolute path (or redacted `~/.gemini/GEMINI.md` when privacy-masked by host). */
+    /** Absolute path, or a home-relative alias when privacy-masked by the host. */
     path: string;
+    maskedPath?: string;
     /** Whether the file currently exists as a valid regular file inside `~/.gemini/`. */
     exists: boolean;
     /** Byte size of the file on disk (`0` when missing or rejected). */
@@ -53,13 +56,16 @@ export interface GlobalRulesStatus {
     error?: string;
 }
 
-/** Exact validation outcome for revealing/opening `~/.gemini/GEMINI.md` (or `~/.gemini/` when missing). */
+/** Exact validation outcome for revealing or opening the selected rules path. */
 export interface GlobalRulesRevealValidation {
     ok: boolean;
+    rulesPath: string;
     resolvedPath?: string;
     isDirectory?: boolean;
     exists?: boolean;
+    sizeBytes?: number;
     statusCode?: number;
+    errorCode?: string;
     error?: string;
 }
 
@@ -74,9 +80,19 @@ export function getGlobalRulesDir(homedir?: string): string {
     return path.join(resolveHomeDir(homedir), '.gemini');
 }
 
-/** Resolve the absolute path of Antigravity's global rules file (`~/.gemini/GEMINI.md`). */
 export function getGlobalRulesPath(homedir?: string): string {
-    return path.join(getGlobalRulesDir(homedir), GLOBAL_RULES_FILE_NAME);
+    return inspectGlobalRulesTarget(homedir).rulesPath;
+}
+
+export function getMaskedGlobalRulesPath(rulesPath: string): string {
+    const normalized = rulesPath.replace(/\\/g, '/');
+    const relativePath = GLOBAL_RULES_RELATIVE_PATHS.find((candidate) => normalized.endsWith(`/.gemini/${candidate}`));
+    return relativePath ? `~/.gemini/${relativePath}` : DEFAULT_MASKED_GLOBAL_RULES_PATH;
+}
+
+export function withGlobalRulesDisplayPath(status: GlobalRulesStatus, privacyMasked: boolean): GlobalRulesStatus {
+    const maskedPath = getMaskedGlobalRulesPath(status.path);
+    return { ...status, path: privacyMasked ? maskedPath : status.path, maskedPath };
 }
 
 function stripWindowsExtendedPrefix(p: string): string {
@@ -89,37 +105,9 @@ function stripWindowsExtendedPrefix(p: string): string {
     return p;
 }
 
-function extractWindowsAnchor(p: string): string | null {
-    const normalized = stripWindowsExtendedPrefix(p).replace(/\//g, '\\');
-    const unc = normalized.match(/^\\\\([^\\]+)\\([^\\]+)/);
-    if (unc) {
-        return `\\\\${unc[1].toLowerCase()}\\${unc[2].toLowerCase()}`;
-    }
-    const drive = normalized.match(/^([a-zA-Z]:)\\/);
-    if (drive) {
-        return `${drive[1].toLowerCase()}\\`;
-    }
-    return null;
-}
-
-function isCanonicalPathInsideDir(
-    realTarget: string,
-    realDir: string,
-    platform: NodeJS.Platform = process.platform,
-): boolean {
-    if (platform === 'win32') {
-        const cleanTarget = stripWindowsExtendedPrefix(realTarget);
-        const cleanDir = stripWindowsExtendedPrefix(realDir);
-        const targetAnchor = extractWindowsAnchor(cleanTarget);
-        const dirAnchor = extractWindowsAnchor(cleanDir);
-        if (!targetAnchor || !dirAnchor || targetAnchor !== dirAnchor) {
-            return false;
-        }
-        const rel = path.win32.relative(cleanDir.toLowerCase(), cleanTarget.toLowerCase());
-        return rel === '' || (!rel.startsWith('..') && !path.win32.isAbsolute(rel));
-    }
-    const rel = path.relative(realDir, realTarget);
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+function sameCanonicalPath(target: string, expected: string): boolean {
+    const normalize = (candidate: string) => path.win32.normalize(stripWindowsExtendedPrefix(candidate)).toLowerCase();
+    return process.platform === 'win32' ? normalize(target) === normalize(expected) : target === expected;
 }
 
 function safeRealpath(targetPath: string): string {
@@ -128,72 +116,65 @@ function safeRealpath(targetPath: string): string {
         : fs.realpathSync(targetPath);
 }
 
-type TargetInspection =
-    | { kind: 'missing'; geminiDir: string; rulesPath: string }
-    | { kind: 'symlink_escape'; geminiDir: string; rulesPath: string }
-    | { kind: 'not_file'; geminiDir: string; rulesPath: string }
-    | { kind: 'unreadable'; geminiDir: string; rulesPath: string }
-    | { kind: 'file'; geminiDir: string; rulesPath: string; realGeminiDir: string; realPath: string; stat: fs.Stats };
+type PathFailure = 'missing' | 'symlink_escape' | 'not_file' | 'unreadable';
+type TargetInspection = { rulesPath: string } & (
+    | { kind: 'missing'; realParentDir?: string }
+    | { kind: Exclude<PathFailure, 'missing'> }
+    | { kind: 'file'; realParentDir: string; realPath: string; stat: fs.Stats }
+);
+
+function probeRulesPath(target: string, expectedCanonicalPath: string, directory: boolean):
+    { kind: PathFailure } | { kind: 'valid'; realPath: string; stat: fs.Stats } {
+    let stat: fs.Stats;
+    try {
+        stat = fs.lstatSync(target);
+    } catch (err) {
+        return { kind: (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'unreadable' };
+    }
+    try {
+        if (stat.isSymbolicLink()) { return { kind: 'symlink_escape' }; }
+        if (directory ? !stat.isDirectory() : !stat.isFile()) { return { kind: 'not_file' }; }
+        const realPath = safeRealpath(target);
+        if (!sameCanonicalPath(realPath, expectedCanonicalPath)) { return { kind: 'symlink_escape' }; }
+        return { kind: 'valid', realPath, stat };
+    } catch {
+        return { kind: 'unreadable' };
+    }
+}
 
 function inspectGlobalRulesTarget(homedir?: string): TargetInspection {
     const geminiDir = getGlobalRulesDir(homedir);
-    const rulesPath = getGlobalRulesPath(homedir);
-
-    let dirLstat: fs.Stats | null = null;
+    const legacyPath = path.join(geminiDir, GLOBAL_RULES_FILE_NAME);
+    let realHome: string;
     try {
-        dirLstat = fs.lstatSync(geminiDir);
-    } catch (err) {
-        const code = (err as NodeJS.ErrnoException | undefined)?.code;
-        if (code === 'ENOENT' || code === 'ENOTDIR') {
-            return { kind: 'missing', geminiDir, rulesPath };
-        }
-        return { kind: 'unreadable', geminiDir, rulesPath };
-    }
-    if (dirLstat.isSymbolicLink()) {
-        return { kind: 'symlink_escape', geminiDir, rulesPath };
-    }
-    if (!dirLstat.isDirectory()) {
-        return { kind: 'not_file', geminiDir, rulesPath };
-    }
-
-    let lstat: fs.Stats;
-    try {
-        lstat = fs.lstatSync(rulesPath);
-    } catch (err) {
-        const code = (err as NodeJS.ErrnoException | undefined)?.code;
-        if (code === 'ENOENT' || code === 'ENOTDIR') {
-            return { kind: 'missing', geminiDir, rulesPath };
-        }
-        return { kind: 'unreadable', geminiDir, rulesPath };
-    }
-
-    // Reject ANY symlink at ~/.gemini/GEMINI.md (including sibling symlinks like config.json).
-    if (lstat.isSymbolicLink()) {
-        return { kind: 'symlink_escape', geminiDir, rulesPath };
-    }
-    if (!lstat.isFile()) {
-        return { kind: 'not_file', geminiDir, rulesPath };
-    }
-
-    let realGeminiDir: string;
-    let realTarget: string;
-    try {
-        realGeminiDir = safeRealpath(geminiDir);
-        realTarget = safeRealpath(rulesPath);
+        realHome = safeRealpath(path.dirname(geminiDir));
     } catch {
-        return { kind: 'unreadable', geminiDir, rulesPath };
+        return { kind: 'unreadable', rulesPath: legacyPath };
     }
-    if (!isCanonicalPathInsideDir(realTarget, realGeminiDir)) {
-        return { kind: 'symlink_escape', geminiDir, rulesPath };
+    const root = probeRulesPath(geminiDir, path.join(realHome, '.gemini'), true);
+    if (root.kind !== 'valid') {
+        return { kind: root.kind, rulesPath: legacyPath };
     }
-    const expectedExact = path.join(realGeminiDir, GLOBAL_RULES_FILE_NAME);
-    const exactMatch = process.platform === 'win32'
-        ? realTarget.toLowerCase() === expectedExact.toLowerCase()
-        : realTarget === expectedExact;
-    if (!exactMatch) {
-        return { kind: 'symlink_escape', geminiDir, rulesPath };
+    const preferredPath = path.join(geminiDir, GLOBAL_RULES_RELATIVE_PATHS[0]);
+    const config = probeRulesPath(path.join(geminiDir, 'config'), path.join(root.realPath, 'config'), true);
+    if (config.kind !== 'valid' && config.kind !== 'missing') {
+        return { kind: config.kind, rulesPath: preferredPath };
     }
-    return { kind: 'file', geminiDir, rulesPath, realGeminiDir, realPath: realTarget, stat: lstat };
+    for (const relativePath of GLOBAL_RULES_RELATIVE_PATHS) {
+        const parent = relativePath.startsWith('config/') ? config : root;
+        if (parent.kind !== 'valid') { continue; }
+        const rulesPath = path.join(geminiDir, relativePath);
+        const candidate = probeRulesPath(rulesPath, path.join(root.realPath, relativePath), false);
+        if (candidate.kind === 'valid') {
+            return { kind: 'file', rulesPath, realParentDir: parent.realPath, realPath: candidate.realPath, stat: candidate.stat };
+        }
+        if (candidate.kind !== 'missing') {
+            return { kind: candidate.kind, rulesPath };
+        }
+    }
+    return config.kind === 'valid'
+        ? { kind: 'missing', rulesPath: preferredPath, realParentDir: config.realPath }
+        : { kind: 'missing', rulesPath: legacyPath, realParentDir: root.realPath };
 }
 
 function readFileCappedUtf8(
@@ -262,14 +243,14 @@ export function readGlobalRulesStatus(options?: { homedir?: string; includeConte
             error: 'SYMLINK_ESCAPE',
         };
     }
-    if (inspected.kind === 'unreadable') {
+    if (inspected.kind === 'unreadable' || inspected.kind === 'not_file') {
         return {
             path: inspected.rulesPath,
-            exists: true,
+            exists: inspected.kind === 'unreadable',
             sizeBytes: 0,
             content: '',
             tooLarge: false,
-            error: 'READ_FAILED',
+            error: inspected.kind === 'not_file' ? 'NOT_FILE' : 'READ_FAILED',
         };
     }
     if (inspected.kind !== 'file') {
@@ -322,7 +303,7 @@ function isWindowsTransientRenameError(err: unknown): boolean {
     return process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES');
 }
 
-function atomicReplaceFile(tmpPath: string, targetPath: string): void {
+function atomicReplaceFile(tmpPath: string, targetPath: string, verifyUnchanged: () => void): void {
     try {
         fs.renameSync(tmpPath, targetPath);
         return;
@@ -332,6 +313,7 @@ function atomicReplaceFile(tmpPath: string, targetPath: string): void {
         }
         let lastErr: unknown = firstErr;
         for (let attempt = 0; attempt < 5; attempt++) {
+            verifyUnchanged();
             try {
                 fs.renameSync(tmpPath, targetPath);
                 return;
@@ -347,19 +329,19 @@ function atomicReplaceFile(tmpPath: string, targetPath: string): void {
 }
 
 /**
- * Atomically write `~/.gemini/GEMINI.md` (UTF-8), creating `~/.gemini/` when needed.
+ * Atomically write the discovered global rules file, creating `~/.gemini/` when needed.
  *
  * Security & atomicity guarantees:
  * - Validates UTF-8 byte length <= `GLOBAL_RULES_MAX_BYTES` BEFORE any disk mutation.
- * - Rejects existing symlinks escaping `~/.gemini/` (including broken symlinks)
+ * - Rejects existing symlinks (including broken symlinks)
  *   and non-file targets BEFORE any disk mutation.
- * - Writes to a unique temp file inside `~/.gemini/` and atomically renames into
+ * - Writes to a unique temp file in the same directory and atomically renames into
  *   place, with Windows `EPERM`/`EBUSY` safe fallback and guaranteed temp cleanup.
  */
 export function writeGlobalRulesFile(
     content: string,
     homedir?: string,
-    options?: { createOnly?: boolean },
+    options?: { createOnly?: boolean; expectedPath?: string },
 ): GlobalRulesStatus {
     if (typeof content !== 'string') {
         throw new Error('Global rules content must be a string');
@@ -370,72 +352,58 @@ export function writeGlobalRulesFile(
     }
 
     const createOnly = options?.createOnly === true;
-    const inspected = inspectGlobalRulesTarget(homedir);
-    if (inspected.kind === 'symlink_escape') {
-        throw new Error('Refusing to write global rules: symlink target escapes ~/.gemini/');
-    }
-    if (inspected.kind === 'not_file') {
-        throw new Error('Refusing to write global rules: target path is not a regular file');
-    }
-    if (createOnly && inspected.kind === 'file') {
-        throw Object.assign(new Error('Global rules file already exists'), { code: 'EEXIST' });
-    }
+    const expectedPath = options?.expectedPath;
+    const targetChanged = () => Object.assign(new Error('Global rules target changed'), { code: 'ESTALE' });
+    const inspectForWrite = (pinnedPath?: string) => {
+        const inspected = inspectGlobalRulesTarget(homedir);
+        if (pinnedPath !== undefined && getMaskedGlobalRulesPath(inspected.rulesPath) !== pinnedPath) { throw targetChanged(); }
+        if (inspected.kind === 'symlink_escape') { throw new Error('Refusing to write global rules: symlink target rejected'); }
+        if (inspected.kind === 'not_file') { throw new Error('Refusing to write global rules: target path is not a regular file'); }
+        if (inspected.kind !== 'file' && inspected.kind !== 'missing') { throw new Error('Global rules target is not accessible'); }
+        if (createOnly && inspected.kind === 'file') {
+            throw Object.assign(new Error('Global rules file already exists'), { code: 'EEXIST' });
+        }
+        if (!createOnly && expectedPath !== undefined && inspected.kind === 'missing') { throw targetChanged(); }
+        return inspected;
+    };
 
-    const geminiDir = inspected.geminiDir;
+    let inspected = inspectForWrite(expectedPath);
     const rulesPath = inspected.rulesPath;
-    fs.mkdirSync(geminiDir, { recursive: true });
-
-    // Re-verify post-mkdir in case directory or target changed concurrently.
-    const postCheck = inspectGlobalRulesTarget(homedir);
-    if (postCheck.kind === 'symlink_escape') {
-        throw new Error('Refusing to write global rules: symlink target escapes ~/.gemini/');
+    const pinnedPath = getMaskedGlobalRulesPath(rulesPath);
+    if (!inspected.realParentDir) {
+        fs.mkdirSync(path.dirname(rulesPath), { recursive: true });
+        inspected = inspectForWrite(pinnedPath);
     }
-    if (postCheck.kind === 'not_file') {
-        throw new Error('Refusing to write global rules: target path is not a regular file');
-    }
-    if (createOnly && postCheck.kind === 'file') {
-        throw Object.assign(new Error('Global rules file already exists'), { code: 'EEXIST' });
-    }
-
-    const realGeminiDir = safeRealpath(geminiDir);
-    const targetWritePath = postCheck.kind === 'file'
-        ? postCheck.realPath
-        : path.join(realGeminiDir, GLOBAL_RULES_FILE_NAME);
-
-    if (!isCanonicalPathInsideDir(targetWritePath, realGeminiDir)) {
-        throw new Error('Refusing to write global rules: target path resolves outside ~/.gemini/');
-    }
+    const realParentDir = inspected.realParentDir;
+    if (!realParentDir) { throw targetChanged(); }
+    const targetWritePath = inspected.kind === 'file' ? inspected.realPath : path.join(realParentDir, path.basename(rulesPath));
+    const verifyUnchanged = () => {
+        const latest = inspectForWrite(pinnedPath);
+        if (latest.kind !== inspected.kind || !latest.realParentDir || !sameCanonicalPath(latest.realParentDir, realParentDir)) {
+            throw targetChanged();
+        }
+    };
 
     const writeOpts: fs.WriteFileOptions = process.platform === 'win32'
         ? { encoding: 'utf8' }
         : { encoding: 'utf8', mode: 0o600 };
 
-    if (createOnly) {
-        const nonce = crypto.randomBytes(6).toString('hex');
-        const tmpPath = path.join(realGeminiDir, `.${GLOBAL_RULES_FILE_NAME}.${process.pid}.${Date.now()}.${nonce}.tmp`);
-        let linked = false;
-        if (process.platform !== 'win32') {
+    const nonce = crypto.randomBytes(6).toString('hex');
+    const tmpPath = path.join(realParentDir, `.${path.basename(rulesPath)}.${process.pid}.${Date.now()}.${nonce}.tmp`);
+    try {
+        fs.writeFileSync(tmpPath, content, { ...writeOpts, flag: 'wx' });
+        verifyUnchanged();
+        if (createOnly) {
             try {
-                fs.writeFileSync(tmpPath, content, writeOpts);
                 fs.linkSync(tmpPath, targetWritePath);
-                linked = true;
             } catch (err) {
                 if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') { throw err; }
-            } finally {
-                try { if (fs.existsSync(tmpPath)) { fs.unlinkSync(tmpPath); } } catch { /* ignore */ }
+                verifyUnchanged();
+                fs.writeFileSync(targetWritePath, content, { ...writeOpts, flag: 'wx' });
             }
+        } else {
+            atomicReplaceFile(tmpPath, targetWritePath, verifyUnchanged);
         }
-        if (!linked) {
-            fs.writeFileSync(targetWritePath, content, { ...writeOpts, flag: 'wx' });
-        }
-        return { path: rulesPath, exists: true, sizeBytes, content, tooLarge: false };
-    }
-
-    const nonce = crypto.randomBytes(6).toString('hex');
-    const tmpPath = path.join(realGeminiDir, `.${GLOBAL_RULES_FILE_NAME}.${process.pid}.${Date.now()}.${nonce}.tmp`);
-    try {
-        fs.writeFileSync(tmpPath, content, writeOpts);
-        atomicReplaceFile(tmpPath, targetWritePath);
     } finally {
         try {
             if (fs.existsSync(tmpPath)) {
@@ -459,64 +427,60 @@ export function writeGlobalRulesFile(
  * Dedicated exact reveal validator for Global Rules.
  *
  * Strictly permits ONLY:
- *   1. `~/.gemini/GEMINI.md` (verified via realpath inside `~/.gemini/`, regular file), OR
- *   2. `~/.gemini/` directory itself ONLY when `GEMINI.md` does not exist yet.
+ *   1. The selected regular file verified via realpath, or
+ *   2. Its exact parent directory when the file does not exist yet.
  *
  * Never accepts arbitrary caller paths and never permits revealing sibling files in `~/.gemini/`.
  */
-export function validateGlobalRulesRevealTarget(options?: { homedir?: string }): GlobalRulesRevealValidation {
+export function validateGlobalRulesRevealTarget(options?: { homedir?: string; expectedPath?: string }): GlobalRulesRevealValidation {
     const inspected = inspectGlobalRulesTarget(options?.homedir);
+    const rulesPath = inspected.rulesPath;
+    if (options?.expectedPath !== undefined && options.expectedPath !== getMaskedGlobalRulesPath(rulesPath)) {
+        return { ok: false, rulesPath, statusCode: 409, errorCode: 'TARGET_CHANGED', error: 'Global rules target changed' };
+    }
 
     if (inspected.kind === 'symlink_escape') {
         return {
             ok: false,
+            rulesPath,
             statusCode: 403,
             exists: false,
-            error: 'Global rules symlink escapes ~/.gemini/',
+            errorCode: 'SYMLINK_ESCAPE',
+            error: 'Global rules symlink rejected',
         };
     }
 
     if (inspected.kind === 'file') {
         return {
             ok: true,
+            rulesPath,
             resolvedPath: inspected.realPath,
             isDirectory: false,
             exists: true,
+            sizeBytes: inspected.stat.size,
         };
     }
 
     if (inspected.kind === 'missing') {
-        try {
-            const realGeminiDir = safeRealpath(inspected.geminiDir);
-            const dirStat = fs.statSync(realGeminiDir);
-            if (!dirStat.isDirectory()) {
-                return {
-                    ok: false,
-                    statusCode: 404,
-                    exists: false,
-                    error: 'Global rules directory is not accessible',
-                };
-            }
-            return {
-                ok: true,
-                resolvedPath: realGeminiDir,
-                isDirectory: true,
-                exists: false,
-            };
-        } catch {
-            return {
-                ok: false,
-                statusCode: 404,
-                exists: false,
-                error: 'Global rules directory does not exist yet',
-            };
-        }
+        return inspected.realParentDir
+            ? { ok: true, rulesPath, resolvedPath: inspected.realParentDir, isDirectory: true, exists: false }
+            : { ok: false, rulesPath, statusCode: 404, exists: false, error: 'Global rules directory does not exist yet' };
     }
 
     return {
         ok: false,
+        rulesPath,
         statusCode: 403,
         exists: false,
-        error: 'Global rules path is not a regular file',
+        errorCode: inspected.kind === 'not_file' ? 'NOT_FILE' : 'READ_FAILED',
+        error: inspected.kind === 'not_file' ? 'Global rules path is not a regular file' : 'Global rules path is not accessible',
     };
+}
+
+export function getGlobalRulesActionMetadata(check: GlobalRulesRevealValidation, privacyMasked: boolean): GlobalRulesStatus {
+    const sizeBytes = check.sizeBytes ?? 0;
+    return withGlobalRulesDisplayPath({
+        path: check.rulesPath, exists: Boolean(check.exists), sizeBytes,
+        tooLarge: sizeBytes > GLOBAL_RULES_MAX_BYTES, content: '',
+    }, privacyMasked);
 }

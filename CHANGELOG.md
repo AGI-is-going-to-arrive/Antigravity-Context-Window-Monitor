@@ -4,6 +4,28 @@
 >
 > **v1.17.11 及更早版本**的完整历史记录已归档保留于 [docs/CHANGELOG_ARCHIVE.md](docs/CHANGELOG_ARCHIVE.md)。
 
+## [1.18.3] - 2026-11-30
+
+### English
+
+- Recent Activity requests new steps with an overlap. If a large conversation exceeds the RPC response limit, the monitor can resume from a smaller tail without renumbering steps. Thanks to @orangeezhu for reporting the stall and contributing a late-discovery regression case. [Issue #86](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/86) · [PR #87](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/87)
+- The Global Rules editor recognizes `AGENTS.md` and `GEMINI.md` in both `~/.gemini/config/` and `~/.gemini/`. It edits the displayed file and requires a reload if the selected path changes before save. Thanks to @gitstq for the four-path detection proposal. [PR #85](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/85)
+- Overview, Models & Quotas and the IDE status bar now show the host's shared quotas even when the model picker is empty or incomplete. The status bar and Overview prefer live pool readings over older model-level values.
+- Fixed a Windows build failure where the bundler treated drive-letter and UNC entry paths as external packages. Runtime dependency checks still apply to imports.
+
+[Release notes](docs/releases/1.18.3.md)
+
+<a id="1183-中文"></a>
+
+### 中文
+
+- 「最近操作」增量读取新步骤，并回读少量旧步骤以更新状态。长会话超过 RPC 响应上限时，可缩小窗口从尾部恢复，保留原始步骤编号。感谢 @orangeezhu 报告停更问题，并补充预热后首次发现长会话的回归场景。[Issue #86](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/86) · [PR #87](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/87)
+- 全局规则编辑器可识别 `~/.gemini/config/` 和 `~/.gemini/` 中的 `AGENTS.md`、`GEMINI.md`。编辑器只写入卡片显示的文件，保存前如果路径发生变化，会要求重新加载。感谢 @gitstq 提出四路径探测方案。[PR #85](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/85)
+- 即使模型列表为空或不完整，概览、模型与配额页和 IDE 状态栏也会显示宿主已上报的共享配额。状态栏与概览优先显示共享配额的实时读数，而不是模型列表中的旧值。
+- 修复 Windows 构建时将盘符及 UNC 入口路径误判为外部 npm 包的问题；实际导入仍执行运行时依赖检查。
+
+[中文发布说明](docs/releases/1.18.3.md#中文)
+
 ## [1.18.2] - 2026-11-29
 
 ### English

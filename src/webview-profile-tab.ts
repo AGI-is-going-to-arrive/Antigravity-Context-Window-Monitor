@@ -467,7 +467,7 @@ export function buildModelQuotaGrid(
                 `当前可用档位：${listZh} · 各档位共用该配额池配额。`,
             );
         };
-        const members = group.pool ? `<ul class="model-quota-members">${group.members.map((member, mIdx) => {
+        const members = group.pool && group.members.length ? `<ul class="model-quota-members">${group.members.map((member, mIdx) => {
             const memberSlug = `${groupSlug}-m${mIdx}-${slugKey(member.key)}`;
             const memberTag = member.tagTitle ? formatModelTagTitle(member.tagTitle) : null;
             const memberTagCls = member.tagTitle === 'Notice' ? 'model-tag-badge tag-notice' : 'model-tag-badge';

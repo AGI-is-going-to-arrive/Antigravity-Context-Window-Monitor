@@ -2055,21 +2055,26 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     let globalRulesExists = initGrCard?.getAttribute('data-gr-exists') === 'true';
     let globalRulesTooLarge = initGrCard?.getAttribute('data-gr-too-large') === 'true';
     let globalRulesErr = byId('globalRulesState')?.getAttribute('data-gr-error') || '';
+    let globalRulesMaskedPath = byId('globalRulesPathText')?.getAttribute('data-masked-path') || '~/.gemini/GEMINI.md';
+    let globalRulesNeedsReload = false;
 
-    function applyGlobalRulesUiState(o: { path?: string; exists?: boolean; sizeBytes?: number; tooLarge?: boolean; error?: string; loaded?: boolean; content?: string; setEditorValue?: boolean }): void {
+    function applyGlobalRulesUiState(o: { path?: string; maskedPath?: string; exists?: boolean; sizeBytes?: number; tooLarge?: boolean; error?: string; loaded?: boolean; content?: string; setEditorValue?: boolean; needsReload?: boolean }): void {
         const prevExists = globalRulesExists;
+        const pathChanged = Boolean(o.maskedPath && o.maskedPath !== globalRulesMaskedPath);
+        if (o.maskedPath) { globalRulesMaskedPath = o.maskedPath; }
         if (typeof o.exists === 'boolean') { globalRulesExists = o.exists; }
         if (typeof o.tooLarge === 'boolean') { globalRulesTooLarge = o.tooLarge; }
         if (typeof o.loaded === 'boolean') {
             globalRulesLoaded = o.loaded;
-        } else if (!prevExists && globalRulesExists) {
-            // File appeared externally or via Open File before content was loaded: lock Save so it can never wipe GEMINI.md.
+        } else if (pathChanged || prevExists !== globalRulesExists) {
             globalRulesLoaded = false;
         }
+        if (o.loaded) { globalRulesNeedsReload = false; }
+        else if (o.needsReload || pathChanged || (prevExists && !globalRulesExists)) { globalRulesNeedsReload = true; }
         if (o.error !== undefined) { globalRulesErr = o.error || ''; }
         const isSymlinkErr = globalRulesErr === 'SYMLINK_ESCAPE';
         const hasErr = Boolean(globalRulesErr);
-        const blocked = globalRulesTooLarge || isSymlinkErr;
+        const blocked = globalRulesTooLarge || hasErr;
         const card = byId('globalRulesCard');
         if (card) {
             attrBool(card, 'data-gr-loaded', globalRulesLoaded);
@@ -2078,9 +2083,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         const pe = byId('globalRulesPathText');
         if (pe) {
+            pe.setAttribute('data-masked-path', globalRulesMaskedPath);
             pe.textContent = isAccountMasked()
-                ? (pe.getAttribute('data-masked-path') || '~/.gemini/GEMINI.md')
-                : (o.path?.trim() || pe.textContent || '~/.gemini/GEMINI.md');
+                ? globalRulesMaskedPath
+                : (o.path?.trim() || pe.textContent || globalRulesMaskedPath);
         }
         const se = byId('globalRulesState');
         if (se) {
@@ -2104,20 +2110,20 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (ed) {
             if (o.setEditorValue) { ed.value = o.content || ''; }
             ed.disabled = blocked;
-            ed.readOnly = !globalRulesLoaded && globalRulesExists && !blocked;
+            ed.readOnly = (globalRulesNeedsReload || (!globalRulesLoaded && globalRulesExists)) && !blocked;
             ed.placeholder = isSymlinkErr ? grSymlinkErrLbl
                 : globalRulesTooLarge ? strings.grTooLargeText
-                    : ((!globalRulesLoaded && globalRulesExists) ? strings.grUnloadedPlaceholderText : strings.grEditablePlaceholderText);
+                    : (ed.readOnly ? strings.grUnloadedPlaceholderText : strings.grEditablePlaceholderText);
         }
         const rb = byId('globalRulesReloadBtn') as HTMLButtonElement | null;
         if (rb) {
-            const needsLoad = globalRulesExists && !globalRulesLoaded && !blocked;
+            const needsLoad = (globalRulesNeedsReload || (globalRulesExists && !globalRulesLoaded)) && !blocked;
             rb.classList.toggle('stg-btn-primary', needsLoad);
             setBtnLabel(rb, needsLoad ? strings.grLoadEditBtnText : strings.grReloadBtnText);
         }
         const sb = byId('globalRulesSaveBtn') as HTMLButtonElement | null;
         if (sb) {
-            const canSave = !blocked && !hasErr && (!globalRulesExists || globalRulesLoaded);
+            const canSave = !blocked && !globalRulesNeedsReload && (!globalRulesExists || globalRulesLoaded);
             sb.disabled = !canSave;
             attrBool(sb, 'aria-disabled', !canSave);
             sb.classList.toggle('stg-btn-primary', canSave);
@@ -2136,17 +2142,19 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
     function handleGlobalRulesReply(kind: 'read' | 'save' | 'action', p: Record<string, unknown> | null, fallbackAct?: string): void {
         setGlobalRulesBusy(false);
-        if (!p || isStandaloneBlockedError(p)) {
+        const validationError = p && ['SYMLINK_ESCAPE', 'NOT_FILE', 'READ_FAILED'].includes(String(p.errorCode));
+        if (!p || (!validationError && isStandaloneBlockedError(p))) {
             flashFeedback('globalRulesFeedback', p ? strings.grStandaloneBlockedText : strings.grFailedText, 4500);
             return;
         }
         const path = typeof p.path === 'string' ? p.path : undefined;
+        const maskedPath = typeof p.maskedPath === 'string' ? p.maskedPath : undefined;
         const sizeBytes = typeof p.sizeBytes === 'number' ? p.sizeBytes : undefined;
         const isSymlink = p.errorCode === 'SYMLINK_ESCAPE' || p.error === 'SYMLINK_ESCAPE';
         if (kind === 'read') {
             const ok = !p.tooLarge && !isSymlink && p.ok !== false && !p.error;
             applyGlobalRulesUiState({
-                path, sizeBytes,
+                path, maskedPath, sizeBytes,
                 exists: typeof p.exists === 'boolean' ? p.exists : globalRulesExists,
                 tooLarge: !!p.tooLarge,
                 error: ok ? '' : (isSymlink ? 'SYMLINK_ESCAPE' : String(p.errorCode || p.error || (p.tooLarge ? '' : 'READ_FAILED'))),
@@ -2158,14 +2166,15 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             flashFeedback('globalRulesFeedback', readMsg, ok ? 2500 : 4500);
         } else if (kind === 'save') {
             const isAlreadyExists = p.errorCode === 'ALREADY_EXISTS';
+            const isTargetChanged = p.errorCode === 'TARGET_CHANGED';
             const saveFailed = p.ok === false || isSymlink || Boolean(p.tooLarge);
             const msg = saveFailed ? (isSymlink ? grSymlinkErrLbl : (p.tooLarge ? strings.grTooLargeText : String(p.error || strings.grFailedText))) : strings.savedText;
             if (!saveFailed) {
-                applyGlobalRulesUiState({ path, exists: typeof p.exists === 'boolean' ? p.exists : true, sizeBytes, tooLarge: false, error: '', loaded: true });
-            } else if (isAlreadyExists) {
-                applyGlobalRulesUiState({ path, exists: true, sizeBytes, tooLarge: false, error: '', loaded: false });
+                applyGlobalRulesUiState({ path, maskedPath, exists: typeof p.exists === 'boolean' ? p.exists : true, sizeBytes, tooLarge: false, error: '', loaded: true });
+            } else if (isAlreadyExists || isTargetChanged) {
+                applyGlobalRulesUiState({ path, maskedPath, exists: isAlreadyExists ? true : typeof p.exists === 'boolean' ? p.exists : undefined, sizeBytes, tooLarge: !!p.tooLarge, error: '', loaded: false, needsReload: true });
             } else if (isSymlink || p.tooLarge) {
-                applyGlobalRulesUiState({ path, sizeBytes, tooLarge: !!p.tooLarge, error: isSymlink ? 'SYMLINK_ESCAPE' : '', loaded: false });
+                applyGlobalRulesUiState({ path, maskedPath, sizeBytes, tooLarge: !!p.tooLarge, error: isSymlink ? 'SYMLINK_ESCAPE' : '', loaded: false });
             }
             flashFeedback('globalRulesFeedback', msg, saveFailed ? 4500 : 2800);
             announcePolite(saveFailed ? msg : (a11yStrings.settingsSaved || msg));
@@ -2174,10 +2183,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const actionOk = p.ok === true || (p.ok !== false && !p.error && !p.errorCode && p.opened !== false && p.revealed !== false);
             if (typeof p.exists === 'boolean' || typeof p.sizeBytes === 'number' || typeof p.tooLarge === 'boolean' || path || isSymlink) {
                 applyGlobalRulesUiState({
-                    path, sizeBytes,
+                    path, maskedPath, sizeBytes,
                     exists: typeof p.exists === 'boolean' ? p.exists : undefined,
                     tooLarge: typeof p.tooLarge === 'boolean' ? p.tooLarge : undefined,
                     error: isSymlink ? 'SYMLINK_ESCAPE' : (actionOk ? '' : (typeof p.errorCode === 'string' ? p.errorCode : undefined)),
+                    needsReload: p.errorCode === 'TARGET_CHANGED',
                     setEditorValue: false,
                 });
             }
@@ -2285,8 +2295,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const rawJsonEl = byId('rawJsonContent');
         if (rawJsonEl) { rawJsonEl.textContent = ''; }
         applyGlobalRulesUiState({
-            path: '~/.gemini/GEMINI.md',
-            loaded: !globalRulesExists && !globalRulesTooLarge && !globalRulesErr,
+            path: globalRulesMaskedPath,
+            loaded: !globalRulesExists && !globalRulesTooLarge && !globalRulesErr && !globalRulesNeedsReload,
             setEditorValue: true,
             content: '',
         });
@@ -3438,14 +3448,15 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return;
         }
 
-        // ── Hardened Antigravity Global Rules (~/.gemini/GEMINI.md) Actions ──
+        // ── Antigravity Global Rules Actions ──
         const grBtn = target.closest('[data-action="readGlobalRulesFile"], [data-action="saveGlobalRulesFile"], [data-action="openGlobalRulesFile"], [data-action="revealGlobalRulesFile"]');
         if (grBtn) {
             const cmd = grBtn.getAttribute('data-action') || '';
             const payload: Record<string, unknown> = { command: cmd };
+            if (cmd !== 'readGlobalRulesFile') { payload.expectedRulesPath = globalRulesMaskedPath; }
             if (cmd === 'saveGlobalRulesFile') {
                 const sb = byId('globalRulesSaveBtn') as HTMLButtonElement | null;
-                if ((sb && sb.disabled) || (globalRulesExists && !globalRulesLoaded) || globalRulesTooLarge || Boolean(globalRulesErr)) { return; }
+                if ((sb && sb.disabled) || globalRulesNeedsReload || (globalRulesExists && !globalRulesLoaded) || globalRulesTooLarge || Boolean(globalRulesErr)) { return; }
                 const content = (byId('globalRulesEditor') as HTMLTextAreaElement | null)?.value || '';
                 const maxB = Number(byId('globalRulesCard')?.getAttribute('data-gr-max-bytes')) || (200 * 1024);
                 const byteLen = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(content).length : content.length * 3;
@@ -4193,6 +4204,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (lgr && typeof lgr === 'object') {
             applyGlobalRulesUiState({
                 path: typeof lgr.path === 'string' ? lgr.path : undefined,
+                maskedPath: typeof lgr.maskedPath === 'string' ? lgr.maskedPath : undefined,
                 exists: typeof lgr.exists === 'boolean' ? lgr.exists : undefined,
                 sizeBytes: typeof lgr.sizeBytes === 'number' ? lgr.sizeBytes : undefined,
                 tooLarge: typeof lgr.tooLarge === 'boolean' ? lgr.tooLarge : undefined,

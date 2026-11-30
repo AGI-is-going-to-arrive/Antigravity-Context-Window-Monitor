@@ -170,9 +170,12 @@ import {
 import {
     DEFAULT_GLOBAL_RULES_TEMPLATE,
     GLOBAL_RULES_MAX_BYTES,
+    getGlobalRulesActionMetadata,
     getGlobalRulesPath,
+    getMaskedGlobalRulesPath,
     readGlobalRulesStatus,
     validateGlobalRulesRevealTarget,
+    withGlobalRulesDisplayPath,
     writeGlobalRulesFile,
     type GlobalRulesStatus,
 } from '../global-rules';
@@ -4601,12 +4604,9 @@ export function createSidecarRuntimeProvider(
                 lang,
             })
             : null;
-        const outGlobalRulesRaw = readGlobalRulesStatus({ homedir: deps.homedir(), includeContent: false });
-        const outGlobalRules: GlobalRulesStatus = {
-            ...outGlobalRulesRaw,
-            path: effectivePrivacyMasked ? '~/.gemini/GEMINI.md' : outGlobalRulesRaw.path,
-            content: '',
-        };
+        const outGlobalRules = withGlobalRulesDisplayPath(
+            readGlobalRulesStatus({ homedir: deps.homedir(), includeContent: false }), effectivePrivacyMasked,
+        );
         const extras: MonitorDocumentV1175Extras = {
             surface: 'app-sidecar',
             version,
@@ -6357,23 +6357,27 @@ export function createSidecarRuntimeProvider(
             case 'openGlobalRulesFile':
             case 'revealGlobalRulesFile': {
                 const home = deps.homedir();
-                const safePath = reqMasked ? '~/.gemini/GEMINI.md' : getGlobalRulesPath(home);
+                const rulesPath = getGlobalRulesPath(home);
+                const maskedPath = getMaskedGlobalRulesPath(rulesPath);
+                const expectedPath = typeof action.expectedRulesPath === 'string' ? action.expectedRulesPath : undefined;
                 const grSymErr = tBi('Refused: global rules symlink rejected.', '已拒绝全局规则操作：不允许符号链接目标。');
+                const grTargetChanged = tBi('Global rules file changed. Reload it before continuing.', '全局规则文件已变化，请重新加载后再继续。');
+                const grInvalid = tBi('Global rules path is not accessible or is not a regular file.', '全局规则路径无法访问或并非常规文件。');
                 const mkGrErr = (command: string, statusCode: number, error: string, extra?: Record<string, unknown>): SidecarActionHttpBody => {
-                    const p = { command, ok: false, error, path: safePath, ...extra };
+                    const p = { command, ok: false, error, path: reqMasked ? maskedPath : rulesPath, maskedPath, ...extra };
                     return { ok: false, statusCode, error, result: p, messages: [p] };
                 };
                 if (action.command === 'readGlobalRulesFile') {
-                    const raw = readGlobalRulesStatus({ homedir: home, includeContent: true });
-                    const pPath = reqMasked ? '~/.gemini/GEMINI.md' : raw.path;
-                    if (raw.error) {
-                        const isSym = raw.error === 'SYMLINK_ESCAPE';
-                        return mkGrErr('globalRulesFileContent', isSym ? 403 : 500, isSym ? grSymErr : tBi('Failed to read global rules file.', '读取全局规则文件失败。'), {
-                            errorCode: raw.error, path: pPath, exists: isSym ? false : raw.exists, sizeBytes: isSym ? 0 : raw.sizeBytes, tooLarge: false, content: '',
+                    const status = withGlobalRulesDisplayPath(readGlobalRulesStatus({ homedir: home, includeContent: true }), reqMasked);
+                    if (status.error) {
+                        const isSym = status.error === 'SYMLINK_ESCAPE';
+                        const isInvalid = status.error === 'NOT_FILE';
+                        return mkGrErr('globalRulesFileContent', isSym || isInvalid ? 403 : 500, isSym ? grSymErr : grInvalid, {
+                            path: status.path, maskedPath: status.maskedPath, exists: status.exists, sizeBytes: status.sizeBytes,
+                            tooLarge: false, content: '', errorCode: status.error,
                         });
                     }
-                    const s: GlobalRulesStatus = { ...raw, path: pPath };
-                    return { ok: true, result: { ok: true, ...s }, messages: [{ command: 'globalRulesFileContent', ok: true, ...s }] };
+                    return { ok: true, result: { ok: true, ...status }, messages: [{ command: 'globalRulesFileContent', ok: true, ...status }] };
                 }
                 if (action.command === 'saveGlobalRulesFile') {
                     if (typeof action.content !== 'string') {
@@ -6387,14 +6391,19 @@ export function createSidecarRuntimeProvider(
                         });
                     }
                     try {
-                        const saved = writeGlobalRulesFile(action.content, home, { createOnly: action.createOnly === true });
-                        const meta: GlobalRulesStatus = { path: reqMasked ? '~/.gemini/GEMINI.md' : saved.path, exists: saved.exists, sizeBytes: saved.sizeBytes, tooLarge: saved.tooLarge, content: '' };
+                        const saved = writeGlobalRulesFile(action.content, home, { createOnly: action.createOnly === true, expectedPath });
+                        const meta = withGlobalRulesDisplayPath({ ...saved, content: '' }, reqMasked);
                         dataRevision++;
                         bumpStateRevision();
                         return { ok: true, result: { ok: true, ...meta }, messages: [{ command: 'globalRulesSaveResult', ok: true, ...meta }], snapshot: actionSnapshot() };
                     } catch (err) {
                         const m = err instanceof Error ? err.message : String(err);
-                        const isConflict = (err as NodeJS.ErrnoException)?.code === 'EEXIST';
+                        const writeCode = (err as NodeJS.ErrnoException)?.code;
+                        if (writeCode === 'ESTALE') {
+                            const state = withGlobalRulesDisplayPath(readGlobalRulesStatus({ homedir: home, includeContent: false }), reqMasked);
+                            return mkGrErr('globalRulesSaveResult', 409, grTargetChanged, { ...state, error: grTargetChanged, errorCode: 'TARGET_CHANGED' });
+                        }
+                        const isConflict = writeCode === 'EEXIST';
                         if (isConflict) {
                             return mkGrErr('globalRulesSaveResult', 409, tBi('Global rules file was created externally. Click Load & Edit before saving.', '全局规则文件已由外部创建，请先点击「加载并编辑」再保存。'), {
                                 errorCode: 'ALREADY_EXISTS', exists: true,
@@ -6408,17 +6417,24 @@ export function createSidecarRuntimeProvider(
                 }
                 const isOpen = action.command === 'openGlobalRulesFile';
                 const actName = isOpen ? 'open' : 'reveal';
-                const pre = validateGlobalRulesRevealTarget({ homedir: home });
-                if (!pre.ok && (isOpen ? pre.statusCode === 403 : true)) {
-                    const code = pre.statusCode ?? (isOpen ? 403 : 404);
-                    return mkGrErr('globalRulesActionResult', code, code === 403 ? grSymErr : tBi('Global rules directory (~/.gemini/) does not exist yet.', '全局规则目录（~/.gemini/）尚未创建。'), {
-                        action: actName, exists: false, ...(code === 403 ? { errorCode: 'SYMLINK_ESCAPE' } : {}),
+                const validationError = (check: ReturnType<typeof validateGlobalRulesRevealTarget>) => {
+                    const error = check.errorCode === 'TARGET_CHANGED' ? grTargetChanged
+                        : check.errorCode === 'SYMLINK_ESCAPE' ? grSymErr
+                            : check.statusCode === 404 ? tBi('Global rules directory does not exist yet.', '全局规则目录尚未创建。') : grInvalid;
+                    return mkGrErr('globalRulesActionResult', check.statusCode ?? 403, error, {
+                        action: actName, ...getGlobalRulesActionMetadata(check, reqMasked), errorCode: check.errorCode,
                     });
-                }
+                };
+                const pre = validateGlobalRulesRevealTarget({ homedir: home, expectedPath });
+                if (!pre.ok && (!isOpen || pre.statusCode !== 404)) { return validationError(pre); }
+                const pinnedPath = getMaskedGlobalRulesPath(pre.rulesPath);
                 if (isOpen && !pre.exists) {
                     try {
-                        writeGlobalRulesFile(DEFAULT_GLOBAL_RULES_TEMPLATE, home, { createOnly: true });
+                        writeGlobalRulesFile(DEFAULT_GLOBAL_RULES_TEMPLATE, home, { createOnly: true, expectedPath: pinnedPath });
                     } catch (err) {
+                        if ((err as NodeJS.ErrnoException)?.code === 'ESTALE') {
+                            return mkGrErr('globalRulesActionResult', 409, grTargetChanged, { action: 'open', errorCode: 'TARGET_CHANGED' });
+                        }
                         if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
                             const isSym = /symlink|outside ~\/\.gemini/i.test(err instanceof Error ? err.message : String(err));
                             return mkGrErr('globalRulesActionResult', isSym ? 403 : 500, isSym ? grSymErr : tBi('Failed to initialize global rules file.', '初始化全局规则文件失败。'), {
@@ -6427,9 +6443,9 @@ export function createSidecarRuntimeProvider(
                         }
                     }
                 }
-                const check = isOpen ? validateGlobalRulesRevealTarget({ homedir: home }) : pre;
+                const check = isOpen ? validateGlobalRulesRevealTarget({ homedir: home, expectedPath: pinnedPath }) : pre;
                 if (!check.ok || !check.resolvedPath || (isOpen && check.isDirectory)) {
-                    return mkGrErr('globalRulesActionResult', check.statusCode ?? 403, tBi('Global rules path validation failed.', '无法验证全局规则文件路径。'), { action: actName, exists: false });
+                    return validationError(check);
                 }
                 try {
                     if (isOpen) { await (deps.openFileInOs ?? defaultOpenFileInOs)(check.resolvedPath); }
@@ -6439,12 +6455,11 @@ export function createSidecarRuntimeProvider(
                         action: actName, exists: Boolean(check.exists),
                     });
                 }
-                const rawMeta = readGlobalRulesStatus({ homedir: home, includeContent: false });
-                const meta: GlobalRulesStatus = { ...rawMeta, path: reqMasked ? '~/.gemini/GEMINI.md' : rawMeta.path, content: '' };
+                const meta = getGlobalRulesActionMetadata(check, reqMasked);
                 if (isOpen) { dataRevision++; bumpStateRevision(); }
                 const extra = isOpen
                     ? { opened: meta.path }
-                    : { revealed: reqMasked ? (check.isDirectory ? '~/.gemini/' : '~/.gemini/GEMINI.md') : check.resolvedPath, isDirectory: Boolean(check.isDirectory) };
+                    : { revealed: reqMasked && check.isDirectory ? meta.path.slice(0, meta.path.lastIndexOf('/') + 1) : reqMasked ? meta.path : check.resolvedPath, isDirectory: Boolean(check.isDirectory) };
                 const okMsg = { command: 'globalRulesActionResult', action: actName, ok: true, ...(isOpen ? {} : { isDirectory: Boolean(check.isDirectory) }), ...meta };
                 return { ok: true, result: { ok: true, action: actName, ...extra, ...meta }, messages: [okMsg], ...(isOpen ? { snapshot: actionSnapshot() } : {}) };
             }

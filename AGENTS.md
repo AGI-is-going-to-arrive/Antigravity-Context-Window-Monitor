@@ -66,7 +66,7 @@ Add `--json` for structured agent parsing. Confirm:
 - `appPlugin.installed === true`, `appPlugin.version` matches the target release, and `appPlugin.buildId` matches the expected bundle hash.
 - `appPlugin.enabled === true` (and `agy plugin list --json` shows `antigravity-context-monitor` enabled when `agy` CLI is installed).
 - If `sidecar.reloadRequired === true` (on-disk version or `buildId` differs from the running sidecar), **do NOT kill Antigravity** — report the version/`buildId` change and hand the user `[Antigravity Context Monitor](customization://antigravity-context-monitor)` so they can toggle it **Off → On** safely.
-- Once the sidecar is active, provide `[Context Monitor](sidecar://antigravity-context-monitor/context_monitor/)` to open the side pane (`AUX_PANE`), or remind the user they can open **Plugins → Context Monitor** in the left sidebar (`SIDEBAR`) for the 6-tab dashboard (**Overview · Model Calls · Sessions · Usage & Cost · Models & Quotas · Settings** + topbar `ⓘ`). First-open App Overview also displays a dismissible **Overlays & CDP Quick Setup** banner, and the **Settings** tab opens with **Version & Updates** and includes **Overlays & CDP** alongside the hardened `~/.gemini/GEMINI.md` **Antigravity Global Rules** editor.
+- Once the sidecar is active, provide `[Context Monitor](sidecar://antigravity-context-monitor/context_monitor/)` to open the side pane (`AUX_PANE`), or remind the user they can open **Plugins → Context Monitor** in the left sidebar (`SIDEBAR`) for the 6-tab dashboard (**Overview · Model Calls · Sessions · Usage & Cost · Models & Quotas · Settings** + topbar `ⓘ`). First-open App Overview also displays a dismissible **Overlays & CDP Quick Setup** banner, and the **Settings** tab opens with **Version & Updates** and includes **Overlays & CDP** alongside the **Antigravity Global Rules** editor. Check the path shown on the card before editing; the editor handles one global rules file at a time.
 
 #### (d) Antigravity IDE (VSIX Extension) Install / Upgrade Path
 
@@ -152,7 +152,7 @@ node scripts/install-app-plugin.mjs --status --check-remote
 - `appPlugin.installed === true`、`appPlugin.version` 与目标版本一致且 `appPlugin.buildId` 与预期构建标识一致；
 - `appPlugin.enabled === true`（存在 `agy` 时也可用 `agy plugin list --json` 复核）；
 - 若 `sidecar.reloadRequired === true`（磁盘版本或 `buildId` 与运行中 Sidecar 不同），**切勿强杀 Antigravity**，请向用户提供 `[Antigravity Context Monitor](customization://antigravity-context-monitor)` 让其安全关闭再重新开启插件；
-- Sidecar 就绪后，可提供 `[Context Monitor](sidecar://antigravity-context-monitor/context_monitor/)` 一键打开侧栏视图（`AUX_PANE`），或提示用户在左侧导航 **Plugins → Context Monitor** 打开 6 主标签宽屏视图（**概览 · 模型调用 · 会话 · 用量与费用 · 模型与配额 · 设置** + 顶栏 `ⓘ`）。App 端首次打开概览页会显示可关闭的**悬浮层与 CDP 引导**横幅，**设置**页首项为**版本与更新**，另有**悬浮层与 CDP**卡片和安全加固的 `~/.gemini/GEMINI.md` **Antigravity 全局规则**编辑器。
+- Sidecar 就绪后，可提供 `[Context Monitor](sidecar://antigravity-context-monitor/context_monitor/)` 一键打开侧栏视图（`AUX_PANE`），或提示用户在左侧导航 **Plugins → Context Monitor** 打开 6 主标签宽屏视图（**概览 · 模型调用 · 会话 · 用量与费用 · 模型与配额 · 设置** + 顶栏 `ⓘ`）。App 端首次打开概览页会显示可关闭的**悬浮层与 CDP 引导**横幅，**设置**页首项为**版本与更新**，另有**悬浮层与 CDP**卡片和 **Antigravity 全局规则**编辑器。编辑前请核对卡片显示的路径；编辑器每次只处理一个全局规则文件。
 
 #### (d) Antigravity IDE（VSIX 扩展）安装 / 升级
 

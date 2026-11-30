@@ -107,13 +107,14 @@ function ensureExecutable(filePath) {
     }
 }
 
-function createZeroRuntimeDepsPlugin(allowedExternals, targetLabel, options = {}) {
+export function createZeroRuntimeDepsPlugin(allowedExternals, targetLabel, options = {}) {
     const allowed = new Set(allowedExternals);
     const allowLazyVscodeRequire = Boolean(options.allowLazyVscodeRequire);
     return {
         name: `zero-runtime-deps-${targetLabel}`,
         setup(build) {
             build.onResolve({ filter: /^[^./]/ }, (args) => {
+                if (args.kind === 'entry-point') { return; }
                 if (args.path.startsWith('node:')) {
                     if (NODE_BUILTINS.has(args.path)) {
                         return { path: args.path, external: true };

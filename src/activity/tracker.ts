@@ -4,6 +4,9 @@
 
 import { LSInfo } from '../discovery';
 import { rpcCall } from '../rpc-client';
+import { MAX_TRAJECTORY_STEPS } from '../constants';
+import { getTrajectoryPollBudgetSnapshot } from '../core/swarm-registry';
+import { parseGeneratorStepIndex } from '../gm/types';
 import { normalizeModelDisplayName } from '../models';
 import { tBi } from '../i18n-core';
 import type { GMSummary, GMModelStats } from '../gm-tracker';
@@ -73,6 +76,103 @@ function formatStatusBarParts(reasoning: number, toolCalls: number, estSteps: nu
 const STEP_TAIL_REFRESH_WINDOW = 12;
 const STEP_TAIL_RESTORE_WINDOW = 64;
 const MAX_PENDING_PLANNER_REFRESH_ATTEMPTS = 6;
+const STEP_FETCH_OVERLAP = 20;
+const STEP_FETCH_FALLBACK_WINDOWS = [80, 40, 20, 10, 1];
+const STEP_FETCH_MAX_BYTES = 8 * 1024 * 1024;
+
+type StepGap = { start: number; end: number };
+type TrajectoryProgress = {
+    stepCount: number;
+    processedIndex: number;
+    dominantModel: string;
+    lastStatus: string;
+    requestedModel: string;
+    generatorModel: string;
+    stepGaps?: StepGap[];
+    retryWindow?: number;
+    shortPage?: boolean;
+};
+type StepPage = { offset: number; steps: Record<string, unknown>[] };
+
+function hasObservedStep(progress: TrajectoryProgress | undefined, index: number): boolean {
+    return !!progress && index < progress.processedIndex
+        && !progress.stepGaps?.some(gap => index >= gap.start && index < gap.end);
+}
+
+async function fetchActivitySteps(
+    ls: LSInfo,
+    cascadeId: string,
+    stepCount: number,
+    offset: number,
+    progress: TrajectoryProgress,
+    signal?: AbortSignal,
+): Promise<StepPage | null> {
+    const readPage = async (startIndex: number, hasFallback: boolean): Promise<StepPage | null> => {
+        signal?.throwIfAborted();
+        const budget = getTrajectoryPollBudgetSnapshot();
+        if (budget && (budget.effectiveRequestsLeft <= 0 || budget.effectiveBytesLeft <= 0 || budget.remainingMs <= 0)) {
+            return null;
+        }
+        const reserve = hasFallback && budget && budget.effectiveRequestsLeft > 1 ? 2 : 1;
+        const maxResponseBytes = budget
+            ? Math.min(STEP_FETCH_MAX_BYTES, Math.max(1, Math.floor(budget.effectiveBytesLeft / reserve)))
+            : STEP_FETCH_MAX_BYTES;
+        const timeoutMs = budget ? Math.min(15000, budget.remainingMs / reserve) : 15000;
+        const response = await rpcCall(ls, 'GetCascadeTrajectorySteps', {
+            cascadeId, startIndex, endIndex: stepCount, stepOffset: startIndex,
+        }, timeoutMs, signal, { maxResponseBytes });
+        signal?.throwIfAborted();
+        const steps: unknown = response?.steps;
+        if (!Array.isArray(steps) || steps.length === 0 || steps.length > stepCount - startIndex) { return null; }
+        const valid = steps.every((step, index) => !!step && typeof step === 'object' && !Array.isArray(step)
+            && (step.stepIndex === undefined || parseGeneratorStepIndex(step.stepIndex) === startIndex + index));
+        return valid ? { offset: startIndex, steps } : null;
+    };
+
+    const budget = getTrajectoryPollBudgetSnapshot();
+    const processedIndex = progress.processedIndex;
+    let defaultWindow = stepCount - offset;
+    if (budget?.effectiveRequestsLeft === 1) {
+        if (progress.shortPage && processedIndex < stepCount) { defaultWindow = stepCount - processedIndex; }
+        if (defaultWindow > STEP_FETCH_FALLBACK_WINDOWS[0]) { defaultWindow = STEP_FETCH_OVERLAP; }
+    }
+    const initialOffset = stepCount - Math.min(defaultWindow, progress.retryWindow ?? defaultWindow);
+    const fallbackOffsets = STEP_FETCH_FALLBACK_WINDOWS.map(window => stepCount - window).filter(start => start > initialOffset);
+    const rememberSmallerWindow = (error: unknown, start: number): boolean => {
+        if (!(error instanceof Error) || !/^(?:RPC response exceeded \d+ bytes|RPC timeout)$/i.test(error.message)) {
+            return false;
+        }
+        progress.retryWindow = STEP_FETCH_FALLBACK_WINDOWS.find(window => window < stepCount - start) ?? 1;
+        return true;
+    };
+    let attemptedStart = initialOffset;
+    let page: StepPage | null = null;
+    try {
+        page = await readPage(initialOffset, fallbackOffsets.length > 0);
+        if (page && page.offset + page.steps.length <= processedIndex && processedIndex < stepCount && processedIndex > initialOffset) {
+            attemptedStart = processedIndex;
+            return await readPage(attemptedStart, fallbackOffsets.length > 0) ?? page;
+        }
+        return page;
+    } catch (error) {
+        if (signal?.aborted) { throw error; }
+        if (!rememberSmallerWindow(error, attemptedStart)) { return page; }
+    }
+
+    for (const [index, start] of fallbackOffsets.entries()) {
+        if (page && start <= processedIndex) { continue; }
+        const requestsLeft = getTrajectoryPollBudgetSnapshot()?.effectiveRequestsLeft;
+        if (requestsLeft !== undefined && requestsLeft <= fallbackOffsets.length - index - 1) { continue; }
+        try {
+            const tail = await readPage(start, index + 1 < fallbackOffsets.length);
+            if (tail && tail.offset + tail.steps.length === stepCount) { return tail; }
+        } catch (error) {
+            if (signal?.aborted) { throw error; }
+            if (!rememberSmallerWindow(error, start)) { break; }
+        }
+    }
+    return page;
+}
 
 export class ActivityTracker {
     private _maxRecentSteps: number;
@@ -98,14 +198,7 @@ export class ActivityTracker {
     private _sampleTotal = 0;  // total sampled steps
 
     // Trajectory baselines — dominantModel is detected from sampled steps
-    private _trajectories = new Map<string, {
-        stepCount: number;
-        processedIndex: number;
-        dominantModel: string;
-        lastStatus: string;
-        requestedModel: string;
-        generatorModel: string;
-    }>();
+    private _trajectories = new Map<string, TrajectoryProgress>();
     private _warmedUp = false;
 
     // Recent steps (ring buffer)
@@ -197,111 +290,17 @@ export class ActivityTracker {
             });
         }
 
-        // Warm-up: process ALL conversations' steps for full quota-cycle stats
-        if (!this._warmedUp) {
-            // Collect ALL conversations' steps for post-warm-up timeline injection
-            // BUG FIX: previously only RUNNING conversations got timeline events,
-            // causing IDLE conversations' history to be permanently lost.
-            const allConvSteps: { cascadeId: string; steps: Record<string, unknown>[]; totalSteps: number }[] = [];
-            let warmUpSucceeded = false;
-
-            for (const [id, info] of trajMap) {
-                const sc = info.stepCount || 0;
-                if (sc === 0) {
-                    this._trajectories.set(id, {
-                        stepCount: 0,
-                        processedIndex: 0,
-                        dominantModel: '',
-                        lastStatus: info.status,
-                        requestedModel: info.requestedModel,
-                        generatorModel: info.generatorModel,
-                    });
-                    warmUpSucceeded = true;
-                    continue;
-                }
-                try {
-                    const sr = await rpcCall(ls, 'GetCascadeTrajectorySteps',
-                        { cascadeId: id, startIndex: 0, endIndex: sc },
-                        15000, signal) as Record<string, unknown>;
-                    const allSteps = (sr.steps || []) as Record<string, unknown>[];
-                    const detectedModel = this._detectDominantModel(allSteps);
-                    for (const step of allSteps) {
-                        this._processStep(step, false, undefined, detectedModel, id);
-                    }
-                    const isShortPrefix = allSteps.length > 0 && allSteps.length < sc
-                        && (typeof allSteps[0]?.stepIndex !== 'number' || allSteps[0].stepIndex === 0);
-                    this._trajectories.set(id, {
-                        stepCount: isShortPrefix ? allSteps.length : sc,
-                        processedIndex: allSteps.length,
-                        dominantModel: this._detectDominantModel(allSteps),
-                        lastStatus: info.status,
-                        requestedModel: info.requestedModel,
-                        generatorModel: info.generatorModel,
-                    });
-                    warmUpSucceeded = true;
-
-                    // Track per-conversation breakdown
-                    this._updateConversationBreakdown(id, allSteps);
-
-                    // Collect steps from ALL conversations for timeline injection
-                    if (allSteps.length > 0) {
-                        allConvSteps.push({ cascadeId: id, steps: allSteps, totalSteps: isShortPrefix ? allSteps.length : sc });
-                    }
-                } catch (err) {
-                    if (signal?.aborted) { throw err; }
-                    // Do NOT advance stepCount on failed/budget-rejected reads so the conversation
-                    // retries cleanly on subsequent polls instead of being permanently skipped.
-                    this._trajectories.set(id, {
-                        stepCount: 0,
-                        processedIndex: 0,
-                        dominantModel: '',
-                        lastStatus: '',
-                        requestedModel: info.requestedModel,
-                        generatorModel: info.generatorModel,
-                    });
-                }
-            }
-            this._warmedUp = true;
-
-            // Post-warm-up: inject recent timeline events from ALL conversations
-            // Stats already counted above — this only creates StepEvent objects.
-            // stepIndex uses ABSOLUTE index (offset-based) to align with GM stepIndices.
-            // Collect all candidate events, then sort chronologically.
-            const candidateEvents: { step: Record<string, unknown>; absIdx: number; createdAt: string; cascadeId?: string }[] = [];
-            for (const conv of allConvSteps) {
-                const id = conv.cascadeId;
-                const ts = conv.totalSteps;
-                const steps = conv.steps;
-                const offset = ts - steps.length; // absolute index offset
-                for (let i = 0; i < steps.length; i++) {
-                    const step = steps[i];
-                    const meta = (step.metadata || {}) as Record<string, unknown>;
-                    const createdAt = (meta.createdAt as string) || '';
-                    candidateEvents.push({ step, absIdx: i + offset, createdAt, cascadeId: id });
-                }
-            }
-            // Sort by timestamp descending, then replay oldest-first for stable chronology.
-            candidateEvents.sort((a, b) => {
-                if (!a.createdAt || !b.createdAt) { return 0; }
-                return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-            });
-            const toInject = candidateEvents.reverse(); // oldest first for chronological order
-            for (const { step, absIdx, cascadeId } of toInject) {
-                this._injectTimelineEvent(step, absIdx, cascadeId);
-            }
-
-            return warmUpSucceeded;
-        }
-
-        // Incremental update
+        const warmingUp = !this._warmedUp;
+        this._warmedUp = true;
         let hasChanges = false;
-        for (const [id, info] of trajMap) {
-            const currSteps = info.stepCount || 0;
-            let entry = this._trajectories.get(id);
 
+        for (const [id, info] of trajMap) {
+            signal?.throwIfAborted();
+            const currSteps = info.stepCount;
+            if (!Number.isSafeInteger(currSteps) || currSteps < 0 || currSteps > MAX_TRAJECTORY_STEPS) { continue; }
+            let entry = this._trajectories.get(id);
             if (!entry) {
-                // New conversation with no steps yet — don't create entry, wait for steps
-                if (currSteps === 0) { continue; }
+                if (!warmingUp && currSteps === 0) { continue; }
                 entry = {
                     stepCount: 0,
                     processedIndex: 0,
@@ -312,138 +311,88 @@ export class ActivityTracker {
                 };
                 this._trajectories.set(id, entry);
             }
-
-            // Detect status transition FIRST (before any skip logic)
-            const prevLastStatus = entry.lastStatus;
-            const statusChanged = info.status === 'CASCADE_RUN_STATUS_RUNNING' && entry.lastStatus !== 'CASCADE_RUN_STATUS_RUNNING';
-            entry.lastStatus = info.status;
+            const statusChanged = info.status === 'CASCADE_RUN_STATUS_RUNNING' && entry.lastStatus !== info.status;
             entry.requestedModel = info.requestedModel;
             entry.generatorModel = info.generatorModel;
 
-            // Detect rollback/resend: stepCount decreased = steps were replaced
             if (currSteps < entry.stepCount) {
+                entry.stepCount = currSteps;
                 entry.processedIndex = Math.min(entry.processedIndex, currSteps);
+                entry.retryWindow = undefined;
+                entry.shortPage = undefined;
+                entry.stepGaps = entry.stepGaps?.filter(gap => gap.start < currSteps)
+                    .map(gap => ({ start: gap.start, end: Math.min(gap.end, currSteps) }));
                 this._clearWindowOutsideAttribution(id);
                 this._clearPendingPlannerStepsFrom(id, currSteps);
-                this._recentSteps = this._recentSteps.filter(ev =>
-                    ev.cascadeId !== id || ev.stepIndex === undefined || ev.stepIndex < currSteps
+                this._recentSteps = this._recentSteps.filter(event =>
+                    event.cascadeId !== id || event.stepIndex === undefined || event.stepIndex < currSteps
                 );
+                this._tailRefreshQueue.add(id);
+                hasChanges = true;
             }
 
-            const hasPendingPlannerSteps = this._hasPendingPlannerSteps(id);
-            const needsTailRefresh = this._tailRefreshQueue.has(id);
-
-            // Skip if no new steps AND no status change
-            if (currSteps <= entry.processedIndex && !statusChanged && !hasPendingPlannerSteps && !needsTailRefresh) {
-                entry.stepCount = currSteps;
+            if (currSteps === 0) {
+                entry.lastStatus = info.status;
+                this._tailRefreshQueue.delete(id);
+                hasChanges ||= warmingUp;
                 continue;
             }
 
-            // Skip IDLE conversations only if stepCount hasn't changed.
-            if (
-                entry.processedIndex > 0
-                && info.status !== 'CASCADE_RUN_STATUS_RUNNING'
-                && currSteps <= entry.stepCount
-                && !statusChanged
-                && !hasPendingPlannerSteps
-                && !needsTailRefresh
-            ) {
-                continue;
-            }
-
-            try {
-                // LS API returns the EARLIEST ~500 steps (fixed window, NOT sliding).
-                // Steps beyond this window are not accessible via API.
-                // Strategy: process returned steps once, then use stepCount delta for new steps.
-
-                let verifiedStepCoverage = entry.stepCount;
-                if (entry.processedIndex === 0) {
-                    // FIRST TIME: fetch and process all available steps
-                    const sr = await rpcCall(ls, 'GetCascadeTrajectorySteps',
-                        { cascadeId: id, startIndex: 0, endIndex: currSteps },
-                        15000, signal) as Record<string, unknown>;
-                    const steps = (sr.steps || []) as Record<string, unknown>[];
-                    const firstIdx = typeof steps[0]?.stepIndex === 'number' && Number.isSafeInteger(steps[0].stepIndex) && steps[0].stepIndex >= 0
-                        ? steps[0].stepIndex
-                        : null;
-                    const absOffset = firstIdx !== null ? firstIdx : (steps.length < currSteps ? 0 : currSteps - steps.length);
-                    verifiedStepCoverage = Math.min(currSteps, steps.length + absOffset);
-
-                    const ctxModel = this._detectDominantModel(steps);
-                    for (let si = 0; si < steps.length; si++) {
-                        this._processStep(steps[si], this._warmedUp, si + absOffset, ctxModel, id);
-                    }
-                    hasChanges = steps.length > 0;
-                    entry.processedIndex = steps.length;
-                    entry.dominantModel = this._detectDominantModel(steps);
-                    this._updateConversationBreakdown(id, steps);
-                    if (this._refreshTimelineTail(steps, absOffset, id)) {
-                        hasChanges = true;
-                    }
-                    this._tailRefreshQueue.delete(id);
-                } else {
-                    // INCREMENTAL: re-fetch steps to capture new ones precisely.
-                    // API returns earliest ~500 steps; any beyond that use estimation.
-                    const sr = await rpcCall(ls, 'GetCascadeTrajectorySteps',
-                        { cascadeId: id, startIndex: 0, endIndex: currSteps },
-                        15000, signal) as Record<string, unknown>;
-                    const fetchedSteps = (sr.steps || []) as Record<string, unknown>[];
-
-                    // Process individually any NEW steps within API window
-                    // stepIndex uses ABSOLUTE index (offset-based) to align with GM stepIndices
-                    const firstIdx = typeof fetchedSteps[0]?.stepIndex === 'number' && Number.isSafeInteger(fetchedSteps[0].stepIndex) && fetchedSteps[0].stepIndex >= 0
-                        ? fetchedSteps[0].stepIndex
-                        : null;
-                    const incOffset = firstIdx !== null ? firstIdx : (fetchedSteps.length < currSteps ? 0 : currSteps - fetchedSteps.length);
-                    verifiedStepCoverage = Math.min(currSteps, fetchedSteps.length + incOffset);
-                    const previousProcessedIndex = entry.processedIndex;
-                    if (fetchedSteps.length > entry.processedIndex) {
-                        const incModel = entry.dominantModel || this._detectDominantModel(fetchedSteps);
-                        for (let i = entry.processedIndex; i < fetchedSteps.length; i++) {
-                            this._processStep(fetchedSteps[i], true, i + incOffset, incModel, id);
-                        }
-                        hasChanges = true;
-                        entry.processedIndex = fetchedSteps.length;
-                        entry.dominantModel = this._detectDominantModel(fetchedSteps);
-                    } else if (statusChanged && fetchedSteps.length > 0) {
-                        // Conversation switched/resumed: inject recent timeline events
-                        // even if processedIndex hasn't changed (covers resend scenarios)
-                        const tail = fetchedSteps.slice(-20);
-                        const startIdx = fetchedSteps.length - tail.length;
-                        for (let i = 0; i < tail.length; i++) {
-                            this._injectTimelineEvent(tail[i], startIdx + i + incOffset, id);
-                        }
-                        hasChanges = true;
-                    }
-
-                    if (
-                        fetchedSteps.length > 0
-                        && (
-                            previousProcessedIndex !== entry.processedIndex
-                            || statusChanged
-                            || hasPendingPlannerSteps
-                            || needsTailRefresh
-                        )
-                    ) {
-                        if (this._refreshTimelineTail(fetchedSteps, incOffset, id)) {
-                            hasChanges = true;
-                        }
-                    }
-                    this._tailRefreshQueue.delete(id);
-
-                    // Beyond-API-window steps are now handled purely by GM virtual events.
-                    // No estimated events created — GM is the single source of truth.
+            const pending = this._pendingPlannerSteps.get(id);
+            const tailFloor = Math.max(0, currSteps - STEP_TAIL_RESTORE_WINDOW);
+            let start = Math.min(entry.processedIndex, Math.max(0, currSteps - STEP_FETCH_OVERLAP));
+            if (pending) {
+                for (const stepIndex of pending.keys()) {
+                    if (stepIndex < tailFloor) { pending.delete(stepIndex); }
+                    else { start = Math.min(start, stepIndex); }
                 }
-
-                entry.stepCount = Math.min(currSteps, Math.max(verifiedStepCoverage, entry.processedIndex));
-            } catch (err) {
-                // Preserve prior stepCount & status on failed/budget-rejected reads so the
-                // idle-skip guard never permanently skips missed steps on subsequent polls.
-                entry.lastStatus = prevLastStatus;
-                if (signal?.aborted) { throw err; }
+                if (pending.size === 0) { this._pendingPlannerSteps.delete(id); }
             }
-        }
 
+            if (currSteps <= entry.processedIndex && !statusChanged
+                && !pending?.size && !this._tailRefreshQueue.has(id)) {
+                entry.lastStatus = info.status;
+                continue;
+            }
+
+            const page = await fetchActivitySteps(ls, id, currSteps, start, entry, signal);
+            if (!page) { continue; }
+            signal?.throwIfAborted();
+            const { steps, offset } = page;
+            const covered = offset + steps.length;
+            entry.shortPage = covered < currSteps;
+            const previousProcessedIndex = entry.processedIndex;
+            if (covered > previousProcessedIndex) {
+                entry.retryWindow = undefined;
+                const detectedModel = this._detectDominantModel(steps);
+                const model = entry.dominantModel || detectedModel;
+                const firstNew = Math.max(0, previousProcessedIndex - offset);
+                for (let index = firstNew; index < steps.length; index++) {
+                    this._processStep(steps[index], !warmingUp, offset + index, model, id);
+                    if (warmingUp) { this._injectTimelineEvent(steps[index], offset + index, id); }
+                }
+                if (offset > previousProcessedIndex) {
+                    entry.stepGaps = [...(entry.stepGaps ?? []), { start: previousProcessedIndex, end: offset }];
+                }
+                entry.processedIndex = covered;
+                entry.dominantModel = detectedModel || entry.dominantModel;
+                this._updateConversationBreakdown(id, firstNew ? steps.slice(firstNew) : steps, covered);
+                hasChanges = true;
+            } else if (statusChanged) {
+                for (let index = Math.max(0, steps.length - STEP_FETCH_OVERLAP); index < steps.length; index++) {
+                    this._injectTimelineEvent(steps[index], offset + index, id);
+                }
+                hasChanges = true;
+            }
+
+            if (!warmingUp && this._refreshTimelineTail(steps, offset, id)) { hasChanges = true; }
+            if (covered >= currSteps) {
+                entry.retryWindow = undefined;
+                this._tailRefreshQueue.delete(id);
+            }
+            entry.stepCount = entry.processedIndex;
+            entry.lastStatus = info.status;
+        }
         return hasChanges;
     }
 
@@ -602,12 +551,13 @@ export class ActivityTracker {
         if (cls.category === 'reasoning') {
             const pr = step.plannerResponse as Record<string, unknown> | undefined;
             const toolCalls = pr?.toolCalls as unknown[] | undefined;
-            let detail = Array.isArray(toolCalls) && toolCalls.length > 0 ? `→ ${toolCalls.length} ${toolCalls.length === 1 ? 'tool' : 'tools'}` : '';
+            let detail = Array.isArray(toolCalls) && toolCalls.length > 0
+                ? `→ ${toolCalls.length} ${tBi(toolCalls.length === 1 ? 'tool' : 'tools', '工具')}` : '';
             const tdStr = pr?.thinkingDuration as string | undefined;
             let aiResp = ((pr?.modifiedResponse || pr?.response || '') as string);
             const notifyMsg = extractNotifyMessage(toolCalls);
             if (!aiResp && notifyMsg) { aiResp = notifyMsg; detail = ''; }
-            if (!aiResp && tdStr) { aiResp = '正在思考'; }
+            if (!aiResp && tdStr) { aiResp = tBi('Thinking', '正在思考'); }
             if (!aiResp && !(Array.isArray(toolCalls) && toolCalls.length > 0)) { return null; }
             return { ...base, icon: cls.icon, category: 'reasoning', model, detail, durationMs: 0, aiResponse: aiResp ? truncate(aiResp, 80) : undefined, fullAiResponse: aiResp && aiResp.length > 80 ? truncate(aiResp, 2000) : undefined };
         }
@@ -811,10 +761,6 @@ export class ActivityTracker {
         return this._recentSteps.length !== before;
     }
 
-    private _hasPendingPlannerSteps(cascadeId: string): boolean {
-        return (this._pendingPlannerSteps.get(cascadeId)?.size || 0) > 0;
-    }
-
     private _markPendingPlannerStep(cascadeId?: string, stepIndex?: number): boolean {
         if (!cascadeId || stepIndex === undefined) { return false; }
         let pending = this._pendingPlannerSteps.get(cascadeId);
@@ -894,10 +840,12 @@ export class ActivityTracker {
     }
 
     /** Update per-conversation breakdown from fetched steps */
-    private _updateConversationBreakdown(cascadeId: string, steps: Record<string, unknown>[]): void {
+    private _updateConversationBreakdown(cascadeId: string, steps: Record<string, unknown>[], covered: number): void {
         // CHECKPOINT modelUsage.inputTokens/outputTokens are CUMULATIVE snapshots,
         // so we just take the LAST checkpoint's values as the conversation total.
-        let lastIn = 0, lastOut = 0;
+        const previous = this._conversationBreakdown.get(cascadeId);
+        let lastIn = previous?.inputTokens ?? 0;
+        let lastOut = previous?.outputTokens ?? 0;
         for (const step of steps) {
             const meta = (step.metadata || {}) as Record<string, unknown>;
             const type = (step.type as string) || '';
@@ -913,7 +861,7 @@ export class ActivityTracker {
         }
         this._conversationBreakdown.set(cascadeId, {
             id: cascadeId.slice(0, 8),
-            steps: steps.length,
+            steps: Math.max(covered, previous?.steps ?? 0),
             inputTokens: lastIn,
             outputTokens: lastOut,
         });
@@ -969,7 +917,6 @@ export class ActivityTracker {
 
         for (const conv of gmSummary.conversations) {
             const trajEntry = this._trajectories.get(conv.cascadeId);
-            const visibleStepCount = trajEntry?.processedIndex || 0;
 
             // All GM calls with valid step indices → virtual events
             const allCallsForVirtual = conv.calls.filter(call =>
@@ -977,7 +924,7 @@ export class ActivityTracker {
             );
             // Outside-window calls only (for category counting & attribution)
             const outsideCalls = allCallsForVirtual.filter(call =>
-                call.stepIndices.every(idx => idx >= visibleStepCount)
+                call.stepIndices.every(idx => !hasObservedStep(trajEntry, idx))
             );
 
             const sortedOutsideCalls = [...outsideCalls].sort((a, b) => {
@@ -1000,7 +947,7 @@ export class ActivityTracker {
                 categoriesByModel[mn].toolCalls += Math.max(0, call.stepIndices.length - 1);
                 if (call.hasError) { categoriesByModel[mn].errors++; }
                 for (const anchor of call.userMessageAnchors) {
-                    if (anchor.stepIndex < visibleStepCount) { continue; }
+                    if (hasObservedStep(trajEntry, anchor.stepIndex)) { continue; }
                     const uKey = `${conv.cascadeId}:${anchor.stepIndex}`;
                     if (seenOutsideUsers.has(uKey)) { continue; }
                     seenOutsideUsers.add(uKey);
@@ -1009,6 +956,8 @@ export class ActivityTracker {
             }
             if (Object.keys(recoveredStepsByModel).length > 0) {
                 this._reconcileWindowOutsideAttribution(conv.cascadeId, 'gm_recovered', recoveredStepsByModel, categoriesByModel);
+            } else if (allCallsForVirtual.length > 0) {
+                this._clearWindowOutsideAttribution(conv.cascadeId);
             }
 
             // Collect ALL user anchors from ALL GM calls (not just outside-window)
@@ -1205,7 +1154,6 @@ export class ActivityTracker {
         for (const conv of gmSummary.conversations) {
             // Determine the CP processing window boundary for this conversation
             const trajEntry = this._trajectories.get(conv.cascadeId);
-            const visibleStepCount = trajEntry?.processedIndex || 0;
 
             // Determine dominant model: prefer trajectory cache, fall back to GM frequency
             let dominantModel = trajEntry?.requestedModel || trajEntry?.generatorModel || trajEntry?.dominantModel || '';
@@ -1225,7 +1173,7 @@ export class ActivityTracker {
             for (const call of conv.calls) {
                 // Skip calls within the CP processing window (already captured by _processStep)
                 const allInsideWindow = call.stepIndices.length > 0
-                    && call.stepIndices.every(idx => idx < visibleStepCount);
+                    && call.stepIndices.every(idx => hasObservedStep(trajEntry, idx));
                 if (allInsideWindow) { continue; }
 
                 // Skip if this is the main model (not a sub-agent)
@@ -1499,15 +1447,11 @@ export class ActivityTracker {
     // ─── Serialization ───────────────────────────────────────────────────
 
     serialize(): ActivityTrackerState {
-        const baselines: Record<string, {
-            stepCount: number;
-            processedIndex: number;
-            dominantModel: string;
-            lastStatus: string;
-            requestedModel: string;
-            generatorModel: string;
-        }> = {};
-        for (const [k, v] of this._trajectories) { baselines[k] = { ...v }; }
+        const baselines: ActivityTrackerState['trajectoryBaselines'] = {};
+        for (const [id, progress] of this._trajectories) {
+            const { retryWindow: _retryWindow, shortPage: _shortPage, ...baseline } = progress;
+            baselines[id] = { ...baseline, stepGaps: progress.stepGaps?.map(gap => ({ ...gap })) };
+        }
         const windowOutsideAttribution: Record<string, {
             basis: 'estimated' | 'gm_recovered';
             stepsByModel: Record<string, number>;
@@ -1647,9 +1591,13 @@ export class ActivityTracker {
                     stepCount: baseline.stepCount,
                     processedIndex: baseline.processedIndex,
                     dominantModel: (baseline as { dominantModel?: string }).dominantModel || '',
-                    lastStatus: (baseline as { lastStatus?: string }).lastStatus || '',
+                    lastStatus: baseline.lastStatus || '',
                     requestedModel: (baseline as { requestedModel?: string }).requestedModel || '',
                     generatorModel: (baseline as { generatorModel?: string }).generatorModel || '',
+                    stepGaps: Array.isArray(baseline.stepGaps) ? baseline.stepGaps.filter(gap =>
+                        gap && Number.isSafeInteger(gap.start) && Number.isSafeInteger(gap.end)
+                        && gap.start >= 0 && gap.start < gap.end && gap.end <= baseline.processedIndex
+                    ).map(gap => ({ ...gap })) : undefined,
                 });
             }
         }
@@ -1674,7 +1622,7 @@ export class ActivityTracker {
         if (needsSubAgentMigration || needsHistoryMigration || needsGMMigration) {
             tracker._clearActiveState({ clearSampleDist: true });
             for (const [id, t] of tracker._trajectories) {
-                tracker._trajectories.set(id, { ...t, processedIndex: 0 });
+                tracker._trajectories.set(id, { ...t, processedIndex: 0, stepGaps: undefined });
             }
             tracker._warmedUp = false; // force full re-warm-up
         } else if (Object.keys(data.trajectoryBaselines || {}).length > 0) {

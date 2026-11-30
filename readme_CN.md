@@ -2,7 +2,7 @@
 
 在 Antigravity App 和 IDE 中查看当前会话还剩多少上下文。你可以逐次查看模型调用、跟踪子智能体、核对缓存与参考费用，也可以查看 5 小时和每周配额的重置时间。`agy` CLI 用户还可以在终端状态行查看上下文用量。
 
-[English](README.md) · [安装与升级](#三步安装与升级) · [AI 安装指引](AGENTS.md#中文) · [界面实景](#界面实景) · [v1.18.2 发布说明](docs/releases/1.18.2.md#中文) · [变更日志](CHANGELOG.md#1182-中文)
+[English](README.md) · [安装与升级](#三步安装与升级) · [AI 安装指引](AGENTS.md#中文) · [界面实景](#界面实景) · [v1.18.3 发布说明](docs/releases/1.18.3.md#中文) · [变更日志](CHANGELOG.md#1183-中文)
 
 **中文演示 · 54 秒**
 
@@ -19,7 +19,7 @@ https://github.com/user-attachments/assets/ec0e1ff2-88bd-43d3-8eda-c61b3712a47c
 | **统一不可变观测与三字段根锁定** | 概览 / 原生 HUD / CDP 全端同源一致 | 面板与状态栏同源一致 | 共享上下文与 10 币种契约 |
 | **Swarm / 子智能体实时跟踪** | 支持 20+ 成员公平轮转与一键查看/返回 | 只读拓扑树与直属/整组费用分列 | 显示活跃子智能体数（`sub:N`） |
 | **原生 HUD / 可选 CDP 悬浮层** | 原生 HUD（默认开）+ 可选 CDP（默认关） | 原生 HUD（默认关）+ 状态栏 | 单行安全清洗输出 |
-| **全局规则与双向热同步** | `~/.gemini/GEMINI.md` 编辑器 + `state-v1.json` | `~/.gemini/GEMINI.md` 编辑器 + `state-v1.json` | 「用量与费用」只读汇总本地 CLI 日志 |
+| **全局规则与双向热同步** | 全局规则编辑器 + `state-v1.json` | 全局规则编辑器 + `state-v1.json` | 「用量与费用」只读汇总本地 CLI 日志 |
 | **运行时依赖 / 宿主修改** | 零外部 npm 依赖 / 零 `app.asar` 修改 | 零外部 npm 依赖 / 标准 VSIX API | 零外部 npm 依赖 / 纯只读 stdin |
 
 ## 三步安装与升级
@@ -57,11 +57,11 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 - **持久化 CDP 悬浮层（App 端，默认关闭）：** 核心侧边面板与原生 HUD 完全无需 CDP。App 首次打开概览页会展示可关闭的**悬浮层与 CDP 引导**横幅，且 App 端**设置 → 悬浮层与 CDP** 提供**一键生成持久化启动器**（或运行 `node scripts/install-app-plugin.mjs --setup-cdp-launcher`），详见 [CDP 悬浮层指南](docs/zh/cdp-overlays.md)。
 - **可选只读 `agy` CLI `statusLine`：** 在 `~/.gemini/antigravity-cli/settings.json` 中指向 `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`，详见 [CLI 状态行与遥测指南](docs/zh/telemetry-and-pricing.md)。
 
-## v1.18.2 更新亮点
+## v1.18.3 更新亮点
 
-App 和 IDE 的**模型与配额**页现在只显示一组配额卡。点击账号区的**查看上方模型配额**即可跳回卡片；AI 积分和到期提醒仍在账号区。
+长会话超过 RPC 响应上限时，**最近操作**从最新步骤恢复更新。**全局规则**编辑器识别四个独立规则文件位置。如果保存前选中的文件发生变化，编辑器会提示重新加载。模型列表缺失时，仍可查看宿主提供的共享配额。
 
-压缩后的上下文读数、子成员刷新和参考费用修复，详见 [v1.18.1 发布说明](docs/releases/1.18.1.md#中文)。
+共享配额卡去重见 [v1.18.2](docs/releases/1.18.2.md#中文)。压缩后的上下文读数、子成员刷新和参考费用修复见 [v1.18.1](docs/releases/1.18.1.md#中文)。
 
 ## 界面实景
 
@@ -131,7 +131,7 @@ App 和 IDE 的**模型与配额**页现在只显示一组配额卡。点击账�
 | 维度 | 客观技术事实 |
 | --- | --- |
 | **宿主二进制与 `app.asar`** | 零修改、零解包、零补丁、零重签名 `app.asar`、`Info.plist`、`language_server` 或 `agy` |
-| **只读遥测与全局规则边界** | 插件在本机处理语言服务器通过 RPC 返回的数据，其中可能包含提示词元数据、文本片段和检查点摘要。CLI 日志用于统计用量，`members.json` 和 `swarm.json` 用于识别成员关系。全局规则编辑器只向 `~/.gemini/GEMINI.md` 保存用户的修改，拒绝符号链接，文件大小上限为 200 KiB。 |
+| **只读遥测与全局规则边界** | 插件在本机处理语言服务器通过 RPC 返回的数据，其中可能包含提示词元数据、文本片段和检查点摘要。CLI 日志用于统计用量，`members.json` 和 `swarm.json` 用于识别成员关系。编辑器先检查 `~/.gemini/config/`，再检查 `~/.gemini/`；同一目录先查 `AGENTS.md`，再查 `GEMINI.md`。它只编辑卡片显示的文件，其他[全局规则](https://antigravity.google/docs/rules/#directory-scoped-rules)仍然生效。拒绝符号链接，文件大小上限为 200 KiB。 |
 | **凭据与网络边界** | 不提取 CloudCode/Google OAuth Token、不切换账号、不发合成唤醒请求、不外传遥测；唯一可选外网请求为带 ETag 节流的 HTTPS `443` GitHub Releases 更新检查 |
 | **可选 CDP 悬浮层** | 默认关闭；仅在用户显式开启并带 CDP 启动时挂载只读 Trusted-Types 安全 Shadow DOM 组件；按窗口绑定 Origin 与最小权限凭据，导航/断开即吊销 |
 | **运行时依赖与开源协议** | 零外部运行时 npm 依赖（纯 Node.js 内置模块 + `esbuild` 打包产物）；采用 **MIT** 许可证的开源项目 |
@@ -143,5 +143,7 @@ App 和 IDE 的**模型与配额**页现在只显示一组配额卡。点击账�
 ## 致谢
 
 感谢 @gitstq 贡献全局规则编辑器，也感谢 @GHTGXL 提供 Windows 超大会话崩溃和更新目录被占用的排查记录。[PR #78](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/78) · [Issue #79](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/79)
+
+感谢 @orangeezhu 定位长会话「最近操作」停更，并补充了预热后首次发现长会话的回归场景。感谢 @gitstq 指出遗漏的全局规则路径，并提出四路径探测方案。[Issue #86](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/86) · [PR #87](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/87) · [PR #85](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/85)
 
 感谢 [LINUX DO 社区](https://linux.do/)。

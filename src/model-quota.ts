@@ -47,6 +47,14 @@ export interface ModelQuotaGroup extends ModelQuotaMember, QuotaReadingSummary {
     weeklyQuota?: QuotaWindowSummary;
 }
 
+function makeQuotaGroup(key: string, label: string, pool?: ModelQuotaGroup['pool'], tagTitle?: string): ModelQuotaGroup {
+    return { key, label, pool, tagTitle, members: [], efforts: [], readings: [], ...summarizeQuotaReadings([]) };
+}
+
+function sharedPoolLabel(pool: NonNullable<ModelQuotaGroup['pool']>): string {
+    return pool === 'gemini' ? 'Gemini' : 'Claude / GPT';
+}
+
 export function summarizeQuotaReadings(readings: readonly ModelQuotaReading[]): QuotaReadingSummary {
     const remaining = readings.flatMap(reading => reading.remaining === null ? [] : [reading.remaining]);
     const resets = readings.flatMap(reading => reading.resetAt === null ? [] : [reading.resetAt]);
@@ -173,9 +181,7 @@ export function groupModelQuotas(
         seenReadings.add(sampleKey);
         let group = groups.get(key);
         if (!group) {
-            group = { key, pool, label: pool === 'gemini' ? 'Gemini' : pool === 'premium' ? 'Claude / GPT' : memberLabel,
-                tagTitle: pool ? undefined : config.tagTitle, members: [], efforts: [], readings: [], minimum: null, maximum: null,
-                quotaDiffers: false, resetDiffers: false, missingQuota: false, missingReset: false, resetTime: null };
+            group = makeQuotaGroup(key, pool ? sharedPoolLabel(pool) : memberLabel, pool, pool ? undefined : config.tagTitle);
             groups.set(key, group);
         } else if (!group.pool && !group.tagTitle && config.tagTitle) {
             group.tagTitle = config.tagTitle;
@@ -189,15 +195,13 @@ export function groupModelQuotas(
         }
         member.readings.push(reading);
     }
-    const summaryByPool = new Map<'gemini' | 'premium', { fiveHour?: QuotaWindowSummary; weekly?: QuotaWindowSummary }>();
-    if (quotaSummary?.groups) {
-        for (const summaryGroup of quotaSummary.groups) {
-            if (summaryGroup.pool !== 'gemini' && summaryGroup.pool !== 'premium') { continue; }
-            const existing = summaryByPool.get(summaryGroup.pool) || {};
-            if (summaryGroup.fiveHour && !existing.fiveHour) { existing.fiveHour = summaryGroup.fiveHour; }
-            if (summaryGroup.weekly && !existing.weekly) { existing.weekly = summaryGroup.weekly; }
-            summaryByPool.set(summaryGroup.pool, existing);
-        }
+    for (const { pool, fiveHour, weekly } of quotaSummary?.groups ?? []) {
+        if ((pool !== 'gemini' && pool !== 'premium') || (!fiveHour && !weekly)) { continue; }
+        const key = `pool:${pool}`;
+        const group = groups.get(key) ?? makeQuotaGroup(key, sharedPoolLabel(pool), pool);
+        if (fiveHour && !group.fiveHourQuota) { group.fiveHourQuota = fiveHour; }
+        if (weekly && !group.weeklyQuota) { group.weeklyQuota = weekly; }
+        groups.set(key, group);
     }
     for (const group of groups.values()) {
         for (const member of group.members) {
@@ -207,11 +211,6 @@ export function groupModelQuotas(
         group.readings = group.members.flatMap(member => member.readings);
         group.efforts = EFFORTS.filter(effort => group.readings.some(reading => reading.effort === effort));
         Object.assign(group, summarizeQuotaReadings(group.readings));
-        if (group.pool) {
-            const windows = summaryByPool.get(group.pool);
-            if (windows?.fiveHour) { group.fiveHourQuota = windows.fiveHour; }
-            if (windows?.weekly) { group.weeklyQuota = windows.weekly; }
-        }
     }
     return [...groups.values()];
 }

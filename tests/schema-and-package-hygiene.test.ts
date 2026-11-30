@@ -1512,6 +1512,38 @@ describe('[client-bundle-and-packaging]', () => {
             expect(editorialCss).not.toMatch(/body\s+\.tab-pane\s+\.stg-card\s*\{/);
         });
 
+        it.each(['C:\\work\\src\\entry.ts', 'C:/work/src/entry.ts', '\\\\server\\share\\entry.ts'])(
+            'allows the Windows bundle entry %s without allowing its external dependencies', async (entryPath) => {
+                const { createZeroRuntimeDepsPlugin } = await import(BUNDLER_PATH);
+                const { build } = await import('esbuild');
+                let source = 'import fs from "node:fs"; export const output = typeof fs.readFileSync;';
+                const buildEntry = () => build({
+                    entryPoints: [entryPath],
+                    bundle: true,
+                    platform: 'node',
+                    logLevel: 'silent',
+                    write: false,
+                    plugins: [
+                        createZeroRuntimeDepsPlugin([], 'test-entry'),
+                        {
+                            name: 'test-windows-entry',
+                            setup(buildApi) {
+                                buildApi.onResolve({ filter: /.*/ }, (args) => args.kind === 'entry-point'
+                                    ? { path: args.path, namespace: 'test-windows-entry' }
+                                    : undefined);
+                                buildApi.onLoad({ filter: /.*/, namespace: 'test-windows-entry' }, () => ({ contents: source }));
+                            },
+                        },
+                    ],
+                });
+
+                expect((await buildEntry()).outputFiles?.[0].text).toContain('node:fs');
+
+                source = 'import "optional-runtime-package";';
+                await expect(buildEntry()).rejects.toThrow('Forbidden external dependency "optional-runtime-package"');
+            },
+        );
+
         it('round-trips pooled UTF-8 resources, template substitutions, object keys and tagged raw escapes', async () => {
             const { packStaticText, sanitizeInlineScriptBundle } = await import(BUNDLER_PATH);
             const value = '监控面板 – '.repeat(24);
