@@ -390,9 +390,9 @@ grReloadBtnText\tReload\t重新加载
 grTooLargeText\tExceeds 200 KiB limit — use Open File.\t超过 200 KiB 上限，请点「打开文件」。
 grTooLargePillText\tToo Large\t超出上限
 grInvalidPathText\tInvalid Path\t路径异常
-grSymlinkErrorText\tRefused: ~/.gemini/GEMINI.md cannot be a symlink.\t已拒绝：~/.gemini/GEMINI.md 不能为符号链接。
+grSymlinkErrorText\tRefused: the global rules file cannot be a symlink.\t已拒绝：全局规则文件不能为符号链接。
 grMissingText\tMissing\t不存在
-grUnloadedPlaceholderText\tClick "Load / Edit" to load ~/.gemini/GEMINI.md on demand.\t点击「加载并编辑」按需加载 ~/.gemini/GEMINI.md。
+grUnloadedPlaceholderText\tClick "Load / Edit" to load the global rules file on demand.\t点击「加载并编辑」按需加载全局规则文件。
 grEditablePlaceholderText\tWrite global rules, then click Save…\t输入全局规则后点击「保存」…`;
 
 export const STG_SHARED_PAIRS: Readonly<Record<string, readonly [string, string]>> = Object.fromEntries(
@@ -700,7 +700,7 @@ function buildGlobalRulesCardHtml(
     return `<details class="stg-card stg-group" id="globalRulesCard" data-settings-group="global-rules" data-accent="rules" data-gr-loaded="${loaded}" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}" data-gr-max-bytes="${GLOBAL_RULES_MAX_BYTES}">
         <summary class="stg-header"><span class="stg-header-icon">${ICON.file}</span><span class="stg-group-label">${tBiHtml('Antigravity Global Rules', 'Antigravity 全局规则')}</span></summary>
         <span class="storage-path-state ${stateClass}" id="globalRulesState" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}"${hasErr ? ` data-gr-error="${esc(gr.error!)}"` : ''}><span>${stateLabelHtml}</span></span>
-        <p class="raw-desc">${tBiHtml('User-global instructions in ~/.gemini/GEMINI.md (never modifies workspace rules).', '全局指令文件 ~/.gemini/GEMINI.md（跨全部工作区生效，绝不修改工作区规则）。')}</p>
+        <p class="raw-desc">${tBiHtml('User-global instructions, auto-detected among ~/.gemini/config/AGENTS.md, ~/.gemini/config/GEMINI.md, ~/.gemini/AGENTS.md and ~/.gemini/GEMINI.md (never modifies workspace rules).', '全局指令文件，自动探测 ~/.gemini/config/AGENTS.md、~/.gemini/config/GEMINI.md、~/.gemini/AGENTS.md 与 ~/.gemini/GEMINI.md（跨全部工作区生效，绝不修改工作区规则）。')}</p>
         <div class="storage-path-box"><code class="storage-path-text" id="globalRulesPathText" data-masked-path="~/.gemini/GEMINI.md">${esc(displayPath)}</code></div>
         <div class="storage-actions stg-globalrules-actions">
             <button type="button" class="action-btn${loadPrimary ? ' stg-btn-primary' : ''}" id="globalRulesReloadBtn" data-action="readGlobalRulesFile">${ICON.refresh} <span>${loadPrimary ? sHtml('grLoadEditBtnText') : sHtml('grReloadBtnText')}</span></button>

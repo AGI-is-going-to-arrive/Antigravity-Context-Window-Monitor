@@ -1,20 +1,33 @@
 // ─── Antigravity Global Rules File Manager ───────────────────────────────────
 // Pure Node/TypeScript reader/writer/validator for Antigravity's machine-global
-// rules file (`~/.gemini/GEMINI.md`) shared by the Antigravity IDE extension,
-// the App Sidecar runtime, and unit tests. ZERO `vscode` imports.
+// rules file shared by the Antigravity IDE extension, the App Sidecar runtime,
+// and unit tests. ZERO `vscode` imports.
+//
+// Per the official Antigravity Rules guide (https://antigravity.google/docs/rules/),
+// a standalone machine-global rules file may live at ANY of four locations
+// (all always active): `~/.gemini/config/AGENTS.md`, `~/.gemini/config/GEMINI.md`,
+// `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md`. This module auto-detects the
+// first existing candidate in that priority order (see
+// `GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS`); when none exists, new files are
+// created in `~/.gemini/config/` if that unified config directory is present
+// (the Antigravity 2.0 layout), otherwise at the legacy `~/.gemini/GEMINI.md`.
 //
 // Security & Reliability Invariants:
 //   - Hard 200 KiB cap (`GLOBAL_RULES_MAX_BYTES = 200 * 1024`) consistent across
 //     IDE and App Sidecar `/api/action` (256 KiB JSON body limit).
 //   - Symlink-escape rejection: refuses to read, write, open, or reveal when
-//     `~/.gemini/GEMINI.md` is a symlink escaping `~/.gemini/` or a broken symlink.
+//     the resolved rules file is a symlink (even to a sibling), when
+//     `~/.gemini/` or `~/.gemini/config/` is a symlinked directory, or for
+//     broken symlinks.
 //   - Capped FD reads: never buffers more than `GLOBAL_RULES_MAX_BYTES + 1` bytes
 //     even under TOCTOU file growth.
 //   - Atomic writes: validates byte limit and symlink safety BEFORE any disk
-//     mutation, writes to a unique temp file inside `~/.gemini/`, and renames
-//     atomically (with Windows `EPERM`/`EBUSY` fallback & guaranteed temp cleanup).
-//   - Exact reveal validator: permits ONLY `~/.gemini/GEMINI.md` (verified inside
-//     `~/.gemini/`) OR `~/.gemini/` itself ONLY when `GEMINI.md` does not exist yet.
+//     mutation, writes to a unique temp file inside the target's parent
+//     directory, and renames atomically (with Windows `EPERM`/`EBUSY` fallback
+//     & guaranteed temp cleanup).
+//   - Exact reveal validator: permits ONLY the resolved global rules file
+//     (verified inside `~/.gemini/`) OR its parent directory (`~/.gemini/` or
+//     `~/.gemini/config/`) ONLY when the rules file does not exist yet.
 //     NEVER widens reveal allowlists to arbitrary sibling files under `~/.gemini/`.
 
 import * as crypto from 'crypto';
@@ -25,8 +38,24 @@ import * as path from 'path';
 /** Hard cap (bytes) for reading/writing the global rules file inline (200 KiB). */
 export const GLOBAL_RULES_MAX_BYTES = 200 * 1024;
 
-/** Filename of Antigravity's machine-global rules file inside `~/.gemini/`. */
+/** Legacy default filename of Antigravity's machine-global rules file inside `~/.gemini/`. */
 export const GLOBAL_RULES_FILE_NAME = 'GEMINI.md';
+
+/**
+ * Ordered candidate locations (relative to the user's home directory) for
+ * Antigravity's standalone machine-global rules file, per the official Rules
+ * guide (https://antigravity.google/docs/rules/). The first EXISTING entry
+ * wins (symlink/dir entries are surfaced to the security inspector, never
+ * silently skipped); when none exists, new files are created in
+ * `~/.gemini/config/` if that unified config directory is present, otherwise
+ * at the legacy `~/.gemini/GEMINI.md`.
+ */
+export const GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS: readonly string[] = [
+    path.join('.gemini', 'config', 'AGENTS.md'),
+    path.join('.gemini', 'config', GLOBAL_RULES_FILE_NAME),
+    path.join('.gemini', 'AGENTS.md'),
+    path.join('.gemini', GLOBAL_RULES_FILE_NAME),
+];
 
 /** Bilingual starter template written when the rules file does not exist yet on Open File. */
 export const DEFAULT_GLOBAL_RULES_TEMPLATE = [
@@ -74,8 +103,33 @@ export function getGlobalRulesDir(homedir?: string): string {
     return path.join(resolveHomeDir(homedir), '.gemini');
 }
 
-/** Resolve the absolute path of Antigravity's global rules file (`~/.gemini/GEMINI.md`). */
+/**
+ * Resolve the absolute path of Antigravity's global rules file: the first
+ * existing candidate among the four official standalone locations, or the
+ * creation default (`~/.gemini/config/AGENTS.md` when the unified config dir
+ * exists as a real directory, legacy `~/.gemini/GEMINI.md` otherwise).
+ */
 export function getGlobalRulesPath(homedir?: string): string {
+    const home = resolveHomeDir(homedir);
+    for (const rel of GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS) {
+        const candidate = path.join(home, rel);
+        try {
+            // lstat (not stat): dangling symlinks and non-file entries must be
+            // selected too so the inspector can reject them fail-closed.
+            fs.lstatSync(candidate);
+            return candidate;
+        } catch {
+            // Candidate missing — keep scanning.
+        }
+    }
+    const configDir = path.join(getGlobalRulesDir(homedir), 'config');
+    try {
+        if (fs.lstatSync(configDir).isDirectory()) {
+            return path.join(home, GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS[0]);
+        }
+    } catch {
+        // No unified config directory — fall through to the legacy default.
+    }
     return path.join(getGlobalRulesDir(homedir), GLOBAL_RULES_FILE_NAME);
 }
 
@@ -156,6 +210,25 @@ function inspectGlobalRulesTarget(homedir?: string): TargetInspection {
         return { kind: 'not_file', geminiDir, rulesPath };
     }
 
+    // Candidates inside the unified config dir require the config dir itself
+    // to be a real directory: a symlinked `~/.gemini/config/` could redirect
+    // reads/writes outside `~/.gemini/` even when the leaf is a regular file.
+    const configDir = path.join(geminiDir, 'config');
+    if (path.dirname(rulesPath) === configDir) {
+        let configLstat: fs.Stats;
+        try {
+            configLstat = fs.lstatSync(configDir);
+        } catch {
+            return { kind: 'missing', geminiDir, rulesPath };
+        }
+        if (configLstat.isSymbolicLink()) {
+            return { kind: 'symlink_escape', geminiDir, rulesPath };
+        }
+        if (!configLstat.isDirectory()) {
+            return { kind: 'not_file', geminiDir, rulesPath };
+        }
+    }
+
     let lstat: fs.Stats;
     try {
         lstat = fs.lstatSync(rulesPath);
@@ -186,7 +259,9 @@ function inspectGlobalRulesTarget(homedir?: string): TargetInspection {
     if (!isCanonicalPathInsideDir(realTarget, realGeminiDir)) {
         return { kind: 'symlink_escape', geminiDir, rulesPath };
     }
-    const expectedExact = path.join(realGeminiDir, GLOBAL_RULES_FILE_NAME);
+    // Exact-match the resolved candidate (e.g. `GEMINI.md` or `config/AGENTS.md`)
+    // relative to the real ~/.gemini/ — never accept arbitrary siblings.
+    const expectedExact = path.join(realGeminiDir, path.relative(geminiDir, rulesPath));
     const exactMatch = process.platform === 'win32'
         ? realTarget.toLowerCase() === expectedExact.toLowerCase()
         : realTarget === expectedExact;
@@ -347,14 +422,16 @@ function atomicReplaceFile(tmpPath: string, targetPath: string): void {
 }
 
 /**
- * Atomically write `~/.gemini/GEMINI.md` (UTF-8), creating `~/.gemini/` when needed.
+ * Atomically write the resolved global rules file (UTF-8), creating its parent
+ * directory (`~/.gemini/` or `~/.gemini/config/`) when needed.
  *
  * Security & atomicity guarantees:
  * - Validates UTF-8 byte length <= `GLOBAL_RULES_MAX_BYTES` BEFORE any disk mutation.
- * - Rejects existing symlinks escaping `~/.gemini/` (including broken symlinks)
- *   and non-file targets BEFORE any disk mutation.
- * - Writes to a unique temp file inside `~/.gemini/` and atomically renames into
- *   place, with Windows `EPERM`/`EBUSY` safe fallback and guaranteed temp cleanup.
+ * - Rejects existing symlinks (including broken symlinks and symlinked parent
+ *   directories) and non-file targets BEFORE any disk mutation.
+ * - Writes to a unique temp file inside the target's parent directory and
+ *   atomically renames into place, with Windows `EPERM`/`EBUSY` safe fallback
+ *   and guaranteed temp cleanup.
  */
 export function writeGlobalRulesFile(
     content: string,
@@ -383,7 +460,8 @@ export function writeGlobalRulesFile(
 
     const geminiDir = inspected.geminiDir;
     const rulesPath = inspected.rulesPath;
-    fs.mkdirSync(geminiDir, { recursive: true });
+    const parentDir = path.dirname(rulesPath);
+    fs.mkdirSync(parentDir, { recursive: true });
 
     // Re-verify post-mkdir in case directory or target changed concurrently.
     const postCheck = inspectGlobalRulesTarget(homedir);
@@ -398,9 +476,10 @@ export function writeGlobalRulesFile(
     }
 
     const realGeminiDir = safeRealpath(geminiDir);
+    const realParentDir = safeRealpath(parentDir);
     const targetWritePath = postCheck.kind === 'file'
         ? postCheck.realPath
-        : path.join(realGeminiDir, GLOBAL_RULES_FILE_NAME);
+        : path.join(realParentDir, path.basename(rulesPath));
 
     if (!isCanonicalPathInsideDir(targetWritePath, realGeminiDir)) {
         throw new Error('Refusing to write global rules: target path resolves outside ~/.gemini/');
@@ -412,7 +491,7 @@ export function writeGlobalRulesFile(
 
     if (createOnly) {
         const nonce = crypto.randomBytes(6).toString('hex');
-        const tmpPath = path.join(realGeminiDir, `.${GLOBAL_RULES_FILE_NAME}.${process.pid}.${Date.now()}.${nonce}.tmp`);
+        const tmpPath = path.join(realParentDir, `.${path.basename(rulesPath)}.${process.pid}.${Date.now()}.${nonce}.tmp`);
         let linked = false;
         if (process.platform !== 'win32') {
             try {
@@ -432,7 +511,7 @@ export function writeGlobalRulesFile(
     }
 
     const nonce = crypto.randomBytes(6).toString('hex');
-    const tmpPath = path.join(realGeminiDir, `.${GLOBAL_RULES_FILE_NAME}.${process.pid}.${Date.now()}.${nonce}.tmp`);
+    const tmpPath = path.join(realParentDir, `.${path.basename(rulesPath)}.${process.pid}.${Date.now()}.${nonce}.tmp`);
     try {
         fs.writeFileSync(tmpPath, content, writeOpts);
         atomicReplaceFile(tmpPath, targetWritePath);
@@ -459,8 +538,11 @@ export function writeGlobalRulesFile(
  * Dedicated exact reveal validator for Global Rules.
  *
  * Strictly permits ONLY:
- *   1. `~/.gemini/GEMINI.md` (verified via realpath inside `~/.gemini/`, regular file), OR
- *   2. `~/.gemini/` directory itself ONLY when `GEMINI.md` does not exist yet.
+ *   1. The resolved global rules file (verified via realpath inside `~/.gemini/`,
+ *      regular file), OR
+ *   2. Its parent directory (`~/.gemini/` or `~/.gemini/config/`, verified
+ *      inside-or-equal the real `~/.gemini/`) ONLY when the rules file does
+ *      not exist yet.
  *
  * Never accepts arbitrary caller paths and never permits revealing sibling files in `~/.gemini/`.
  */
@@ -488,7 +570,16 @@ export function validateGlobalRulesRevealTarget(options?: { homedir?: string }):
     if (inspected.kind === 'missing') {
         try {
             const realGeminiDir = safeRealpath(inspected.geminiDir);
-            const dirStat = fs.statSync(realGeminiDir);
+            const realParentDir = safeRealpath(path.dirname(inspected.rulesPath));
+            if (!isCanonicalPathInsideDir(realParentDir, realGeminiDir)) {
+                return {
+                    ok: false,
+                    statusCode: 403,
+                    exists: false,
+                    error: 'Global rules directory escapes ~/.gemini/',
+                };
+            }
+            const dirStat = fs.statSync(realParentDir);
             if (!dirStat.isDirectory()) {
                 return {
                     ok: false,
@@ -499,7 +590,7 @@ export function validateGlobalRulesRevealTarget(options?: { homedir?: string }):
             }
             return {
                 ok: true,
-                resolvedPath: realGeminiDir,
+                resolvedPath: realParentDir,
                 isDirectory: true,
                 exists: false,
             };

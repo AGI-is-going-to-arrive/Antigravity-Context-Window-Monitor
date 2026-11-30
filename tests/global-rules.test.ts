@@ -307,4 +307,129 @@ describe('global-rules manager (~/.gemini/GEMINI.md)', () => {
         expect(noWinRead.ok).toBe(true);
         expect((noWinRead.result as { path: string }).path).toBe('~/.gemini/GEMINI.md');
     });
+
+    // ── Multi-location auto-detection (official Antigravity Rules guide) ──────
+
+    it('detects ~/.gemini/config/AGENTS.md (Antigravity 2.0 unified config layout)', () => {
+        const home = makeTmpHome();
+        const target = path.join(home, '.gemini', 'config', 'AGENTS.md');
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, '# config agents rules\n', 'utf8');
+        expect(getGlobalRulesPath(home)).toBe(target);
+        const st = readGlobalRulesStatus({ homedir: home });
+        expect(st.exists).toBe(true);
+        expect(st.path).toBe(target);
+        expect(st.content).toBe('# config agents rules\n');
+        expect(st.tooLarge).toBe(false);
+    });
+
+    it('detects all four official locations with documented priority', () => {
+        const home = makeTmpHome();
+        const legacy = path.join(home, '.gemini', 'GEMINI.md');
+        fs.mkdirSync(path.dirname(legacy), { recursive: true });
+        fs.writeFileSync(legacy, 'legacy', 'utf8');
+        expect(getGlobalRulesPath(home)).toBe(legacy);
+
+        const rootAgents = path.join(home, '.gemini', 'AGENTS.md');
+        fs.writeFileSync(rootAgents, 'root agents', 'utf8');
+        expect(getGlobalRulesPath(home)).toBe(rootAgents);
+
+        const configGemini = path.join(home, '.gemini', 'config', 'GEMINI.md');
+        fs.mkdirSync(path.dirname(configGemini), { recursive: true });
+        fs.writeFileSync(configGemini, 'config gemini', 'utf8');
+        expect(getGlobalRulesPath(home)).toBe(configGemini);
+
+        const configAgents = path.join(home, '.gemini', 'config', 'AGENTS.md');
+        fs.writeFileSync(configAgents, 'config agents', 'utf8');
+        expect(getGlobalRulesPath(home)).toBe(configAgents);
+        expect(readGlobalRulesStatus({ homedir: home }).content).toBe('config agents');
+    });
+
+    it('creates new rules in ~/.gemini/config/AGENTS.md when the unified config dir exists', () => {
+        const home = makeTmpHome();
+        fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+        const target = path.join(home, '.gemini', 'config', 'AGENTS.md');
+        expect(getGlobalRulesPath(home)).toBe(target);
+        const written = writeGlobalRulesFile(DEFAULT_GLOBAL_RULES_TEMPLATE, home);
+        expect(written.path).toBe(target);
+        expect(fs.readFileSync(target, 'utf8')).toBe(DEFAULT_GLOBAL_RULES_TEMPLATE);
+        expect(fs.existsSync(path.join(home, '.gemini', 'GEMINI.md'))).toBe(false);
+        // Atomic write leaves no temp files behind in the config dir.
+        expect(fs.readdirSync(path.dirname(target))).toEqual(['AGENTS.md']);
+        const rev = validateGlobalRulesRevealTarget({ homedir: home });
+        expect(rev.ok).toBe(true);
+        expect(rev.isDirectory).toBe(false);
+        expect(rev.resolvedPath).toBe(fs.realpathSync.native(target));
+    });
+
+    it('saves back into the detected config/AGENTS.md atomically without touching legacy paths', () => {
+        const home = makeTmpHome();
+        const target = path.join(home, '.gemini', 'config', 'AGENTS.md');
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, 'original', 'utf8');
+        const saved = writeGlobalRulesFile('# Updated Rules\n', home);
+        expect(saved.path).toBe(target);
+        expect(fs.readFileSync(target, 'utf8')).toBe('# Updated Rules\n');
+        expect(fs.existsSync(path.join(home, '.gemini', 'GEMINI.md'))).toBe(false);
+        expect(fs.readdirSync(path.dirname(target))).toEqual(['AGENTS.md']);
+        expect(readGlobalRulesStatus({ homedir: home }).content).toBe('# Updated Rules\n');
+    });
+
+    it('reveals ~/.gemini/config/ ONLY when the detected config target is missing', () => {
+        const home = makeTmpHome();
+        const configDir = path.join(home, '.gemini', 'config');
+        fs.mkdirSync(configDir, { recursive: true });
+        const rev = validateGlobalRulesRevealTarget({ homedir: home });
+        expect(rev.ok).toBe(true);
+        expect(rev.isDirectory).toBe(true);
+        expect(rev.exists).toBe(false);
+        expect(rev.resolvedPath).toBe(fs.realpathSync.native(configDir));
+    });
+
+    // Symlink creation needs privileges on Windows (EPERM without Developer
+    // Mode); probe once and skip the symlink-specific cases when unsupported.
+    const symlinkSupported = (() => {
+        const probe = makeTmpHome('acm-symlink-probe-');
+        try {
+            fs.writeFileSync(path.join(probe, 'target.md'), 'x', 'utf8');
+            fs.symlinkSync(path.join(probe, 'target.md'), path.join(probe, 'link.md'));
+            return true;
+        } catch {
+            return false;
+        }
+    })();
+
+    (symlinkSupported ? it : it.skip)('rejects symlinks at config/AGENTS.md fail-closed on read/write/reveal', () => {
+        const home = makeTmpHome();
+        const outside = makeTmpHome('acm-outside-');
+        const secret = path.join(outside, 'secret.md');
+        fs.writeFileSync(secret, 'TOP_SECRET_DATA', 'utf8');
+        const configDir = path.join(home, '.gemini', 'config');
+        fs.mkdirSync(configDir, { recursive: true });
+        fs.symlinkSync(secret, path.join(configDir, 'AGENTS.md'));
+
+        const st = readGlobalRulesStatus({ homedir: home, includeContent: true });
+        expect(st.exists).toBe(false);
+        expect(st.content).toBe('');
+        expect(st.error).toBe('SYMLINK_ESCAPE');
+        expect(() => writeGlobalRulesFile('overwrite attempt', home)).toThrow(/symlink/i);
+        expect(fs.readFileSync(secret, 'utf8')).toBe('TOP_SECRET_DATA');
+        expect(validateGlobalRulesRevealTarget({ homedir: home }).statusCode).toBe(403);
+    });
+
+    (symlinkSupported ? it : it.skip)('rejects a symlinked ~/.gemini/config directory', () => {
+        const home = makeTmpHome();
+        const outside = makeTmpHome('acm-outside-');
+        fs.writeFileSync(path.join(outside, 'AGENTS.md'), 'OUTSIDE_RULES', 'utf8');
+        fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
+        fs.symlinkSync(outside, path.join(home, '.gemini', 'config'), 'dir');
+
+        const st = readGlobalRulesStatus({ homedir: home, includeContent: true });
+        expect(st.exists).toBe(false);
+        expect(st.content).toBe('');
+        expect(st.error).toBe('SYMLINK_ESCAPE');
+        expect(() => writeGlobalRulesFile('overwrite attempt', home)).toThrow(/symlink/i);
+        expect(fs.readFileSync(path.join(outside, 'AGENTS.md'), 'utf8')).toBe('OUTSIDE_RULES');
+        expect(validateGlobalRulesRevealTarget({ homedir: home }).ok).toBe(false);
+    });
 });
