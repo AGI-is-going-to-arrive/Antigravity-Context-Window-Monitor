@@ -1,19 +1,25 @@
 // ─── Antigravity Global Rules File Manager ───────────────────────────────────
 // Pure Node/TypeScript reader/writer for Antigravity's global rules file
-// (`~/.gemini/GEMINI.md`) shared by the Antigravity IDE extension, the App
-// Sidecar runtime and unit tests. ZERO `vscode` imports.
+// shared by the Antigravity IDE extension, the App Sidecar runtime and unit
+// tests. ZERO `vscode` imports.
 //
-// Antigravity inherits the Gemini CLI convention: the global rules Markdown
-// file lives at `<homedir>/.gemini/GEMINI.md` and applies to every agent
-// conversation across all workspaces. This module gives the Settings tab a
-// safe, size-capped inline editor for that file:
+// Per the official Antigravity Rules guide (https://antigravity.google/docs/rules/),
+// a standalone machine-global rules file may live at ANY of these locations
+// (all always active, applied to every agent conversation across workspaces):
+//   - `~/.gemini/config/AGENTS.md`  (Antigravity 2.0 unified config directory)
+//   - `~/.gemini/config/GEMINI.md`
+//   - `~/.gemini/AGENTS.md`
+//   - `~/.gemini/GEMINI.md`         (legacy Gemini CLI convention)
+// This module auto-detects the first existing file in that priority order and
+// gives the Settings tab a safe, size-capped inline editor for it:
 //   - `readGlobalRulesStatus()`  — stat + capped content read (never throws for
 //     "missing"; callers render a Missing pill and offer template creation).
 //   - `writeGlobalRulesFile()`   — parent-dir auto-creation + UTF-8 write with
 //     a hard `GLOBAL_RULES_MAX_BYTES` cap (rejected BEFORE touching disk).
 //
-// Note: workspace-scoped rules (`.gemini/GEMINI.md`, `.agent/rules/`) are out
-// of scope here — this card manages only the machine-global file.
+// Note: workspace-scoped rules (`.gemini/GEMINI.md`, `.agent/rules/`) and
+// modular global rules (`~/.gemini/config/rules/*.md`, frontmatter required)
+// are out of scope here — this card manages only ONE machine-global file.
 
 import * as fs from 'fs';
 import * as os from 'os';
@@ -22,8 +28,22 @@ import * as path from 'path';
 /** Hard cap (bytes) for reading/writing the global rules file inline. */
 export const GLOBAL_RULES_MAX_BYTES = 1024 * 1024; // 1 MiB
 
-/** Default filename of Antigravity's global rules file inside `~/.gemini/`. */
+/** Legacy default filename of Antigravity's global rules file inside `~/.gemini/`. */
 export const GLOBAL_RULES_FILE_NAME = 'GEMINI.md';
+
+/**
+ * Ordered candidate locations (relative to the user's home directory) for
+ * Antigravity's standalone machine-global rules file, per the official Rules
+ * guide. The first EXISTING file wins; when none exists, new files are created
+ * in `~/.gemini/config/` if that unified config directory is present (the
+ * Antigravity 2.0 layout), otherwise at the legacy `~/.gemini/GEMINI.md`.
+ */
+export const GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS: readonly string[] = [
+    path.join('.gemini', 'config', 'AGENTS.md'),
+    path.join('.gemini', 'config', GLOBAL_RULES_FILE_NAME),
+    path.join('.gemini', 'AGENTS.md'),
+    path.join('.gemini', GLOBAL_RULES_FILE_NAME),
+];
 
 /** Bilingual starter template written when the rules file does not exist yet. */
 export const DEFAULT_GLOBAL_RULES_TEMPLATE = [
@@ -36,7 +56,7 @@ export const DEFAULT_GLOBAL_RULES_TEMPLATE = [
 
 /** Read/write snapshot of the global rules file exposed to the Settings tab. */
 export interface GlobalRulesStatus {
-    /** Absolute path of the global rules file (`~/.gemini/GEMINI.md`). */
+    /** Absolute path of the resolved global rules file (first existing candidate, or the creation default). */
     path: string;
     /** Whether the file currently exists on disk. */
     exists: boolean;
@@ -48,11 +68,40 @@ export interface GlobalRulesStatus {
     tooLarge: boolean;
 }
 
-/** Resolve the absolute path of Antigravity's global rules file. */
+/**
+ * Resolve the absolute path of Antigravity's global rules file.
+ *
+ * Antigravity reads standalone global rules from four locations (see
+ * `GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS`); scanning only the legacy
+ * `~/.gemini/GEMINI.md` misses users whose rules live at
+ * `~/.gemini/config/AGENTS.md` (the Antigravity 2.0 unified config layout).
+ * Resolution order:
+ *   1. First candidate that exists as a regular file (priority order above).
+ *   2. No file yet + `~/.gemini/config/` directory exists → create target is
+ *      `~/.gemini/config/AGENTS.md` (current Antigravity convention).
+ *   3. Otherwise → legacy `~/.gemini/GEMINI.md` (backward compatible default).
+ */
 export function getGlobalRulesPath(homedir?: string): string {
     const home = typeof homedir === 'string' && homedir.trim()
         ? homedir.trim()
         : os.homedir();
+    const candidates = GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS.map((rel) => path.join(home, rel));
+    for (const candidate of candidates) {
+        try {
+            if (fs.statSync(candidate).isFile()) {
+                return candidate;
+            }
+        } catch {
+            // Missing/inaccessible candidate — keep scanning.
+        }
+    }
+    try {
+        if (fs.statSync(path.join(home, '.gemini', 'config')).isDirectory()) {
+            return candidates[0];
+        }
+    } catch {
+        // No unified config directory — fall through to the legacy default.
+    }
     return path.join(home, '.gemini', GLOBAL_RULES_FILE_NAME);
 }
 
@@ -87,9 +136,10 @@ export function readGlobalRulesStatus(options?: { homedir?: string; includeConte
 }
 
 /**
- * Write the global rules file (UTF-8), creating `~/.gemini/` when needed.
- * Content exceeding `GLOBAL_RULES_MAX_BYTES` is rejected with an Error BEFORE
- * any disk mutation so oversized textarea payloads can never truncate the file.
+ * Write the global rules file (UTF-8) at the resolved path, creating its parent
+ * directory when needed. Content exceeding `GLOBAL_RULES_MAX_BYTES` is rejected
+ * with an Error BEFORE any disk mutation so oversized textarea payloads can
+ * never truncate the file.
  */
 export function writeGlobalRulesFile(content: string, homedir?: string): GlobalRulesStatus {
     const rulesPath = getGlobalRulesPath(homedir);

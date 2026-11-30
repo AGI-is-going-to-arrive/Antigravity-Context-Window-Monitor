@@ -4,6 +4,7 @@ import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
     DEFAULT_GLOBAL_RULES_TEMPLATE,
+    GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS,
     GLOBAL_RULES_FILE_NAME,
     GLOBAL_RULES_MAX_BYTES,
     getGlobalRulesPath,
@@ -25,12 +26,77 @@ afterEach(() => {
 });
 
 describe('getGlobalRulesPath', () => {
-    it('joins ~/.gemini/GEMINI.md under the supplied homedir', () => {
+    it('defaults to legacy ~/.gemini/GEMINI.md when nothing exists under the supplied homedir', () => {
         expect(getGlobalRulesPath(tempHome)).toBe(path.join(tempHome, '.gemini', GLOBAL_RULES_FILE_NAME));
     });
 
     it('falls back to os.homedir() without an argument', () => {
-        expect(getGlobalRulesPath()).toBe(path.join(os.homedir(), '.gemini', GLOBAL_RULES_FILE_NAME));
+        const resolved = getGlobalRulesPath();
+        const candidates = GLOBAL_RULES_CANDIDATE_RELATIVE_PATHS.map((rel) => path.join(os.homedir(), rel));
+        expect(candidates).toContain(resolved);
+    });
+});
+
+describe('global rules location auto-detection', () => {
+    function writeRules(rel: string, content: string): string {
+        const abs = path.join(tempHome, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, 'utf8');
+        return abs;
+    }
+
+    it('detects ~/.gemini/config/AGENTS.md (Antigravity 2.0 unified config layout)', () => {
+        const abs = writeRules(path.join('.gemini', 'config', 'AGENTS.md'), '# config agents rules\n');
+        expect(getGlobalRulesPath(tempHome)).toBe(abs);
+        const status = readGlobalRulesStatus({ homedir: tempHome });
+        expect(status.exists).toBe(true);
+        expect(status.path).toBe(abs);
+        expect(status.content).toBe('# config agents rules\n');
+    });
+
+    it('detects ~/.gemini/config/GEMINI.md', () => {
+        const abs = writeRules(path.join('.gemini', 'config', 'GEMINI.md'), '# config gemini rules\n');
+        expect(getGlobalRulesPath(tempHome)).toBe(abs);
+        expect(readGlobalRulesStatus({ homedir: tempHome }).exists).toBe(true);
+    });
+
+    it('detects ~/.gemini/AGENTS.md', () => {
+        const abs = writeRules(path.join('.gemini', 'AGENTS.md'), '# root agents rules\n');
+        expect(getGlobalRulesPath(tempHome)).toBe(abs);
+        expect(readGlobalRulesStatus({ homedir: tempHome }).exists).toBe(true);
+    });
+
+    it('still detects legacy ~/.gemini/GEMINI.md', () => {
+        const abs = writeRules(path.join('.gemini', 'GEMINI.md'), '# legacy rules\n');
+        expect(getGlobalRulesPath(tempHome)).toBe(abs);
+        expect(readGlobalRulesStatus({ homedir: tempHome }).content).toBe('# legacy rules\n');
+    });
+
+    it('prefers config/AGENTS.md over the other candidates when several exist', () => {
+        writeRules(path.join('.gemini', 'GEMINI.md'), 'legacy');
+        writeRules(path.join('.gemini', 'AGENTS.md'), 'root agents');
+        writeRules(path.join('.gemini', 'config', 'GEMINI.md'), 'config gemini');
+        const winner = writeRules(path.join('.gemini', 'config', 'AGENTS.md'), 'config agents');
+        expect(getGlobalRulesPath(tempHome)).toBe(winner);
+        expect(readGlobalRulesStatus({ homedir: tempHome }).content).toBe('config agents');
+    });
+
+    it('creates new rules in ~/.gemini/config/AGENTS.md when the unified config dir exists', () => {
+        fs.mkdirSync(path.join(tempHome, '.gemini', 'config'), { recursive: true });
+        const expected = path.join(tempHome, '.gemini', 'config', 'AGENTS.md');
+        expect(getGlobalRulesPath(tempHome)).toBe(expected);
+        const status = writeGlobalRulesFile(DEFAULT_GLOBAL_RULES_TEMPLATE, tempHome);
+        expect(status.path).toBe(expected);
+        expect(fs.existsSync(expected)).toBe(true);
+        expect(fs.existsSync(path.join(tempHome, '.gemini', 'GEMINI.md'))).toBe(false);
+    });
+
+    it('saves back into the detected config/AGENTS.md instead of creating a legacy file', () => {
+        const abs = writeRules(path.join('.gemini', 'config', 'AGENTS.md'), 'original');
+        const status = writeGlobalRulesFile('updated rules', tempHome);
+        expect(status.path).toBe(abs);
+        expect(fs.readFileSync(abs, 'utf8')).toBe('updated rules');
+        expect(fs.existsSync(path.join(tempHome, '.gemini', 'GEMINI.md'))).toBe(false);
     });
 });
 

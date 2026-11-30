@@ -1,6 +1,6 @@
 // ─── Settings Tab Content Builder ────────────────────────────────────────────
 // Builds HTML for the "Settings" tab: storage diagnostics, Antigravity global
-// rules (`~/.gemini/GEMINI.md`) inline editor, App Ambient Overlays
+// rules (auto-detected global `AGENTS.md`/`GEMINI.md`) inline editor, App Ambient Overlays
 // (Opt-In CDP), Updates & Release Checks, Cost/Currency/History, quota threshold,
 // polling, collapsible IDE status bar toggles, advanced display, zoom, and panel prefs.
 //
@@ -513,7 +513,7 @@ function buildUpdateStatusPillHtml(
     };
 }
 
-// ─── Antigravity Global Rules Card (~/.gemini/GEMINI.md) ─────────────────────
+// ─── Antigravity Global Rules Card (auto-detected global AGENTS.md/GEMINI.md) ─
 
 function buildGlobalRulesCardHtml(gr: GlobalRulesStatus): string {
     const sizeLabel = formatFileSize(gr.sizeBytes);
@@ -532,8 +532,8 @@ function buildGlobalRulesCardHtml(gr: GlobalRulesStatus): string {
                 <h2>${tBiHtml('Antigravity Global Rules', 'Antigravity 全局规则')}</h2>
             </div>
             <p class="raw-desc">${tBiHtml(
-        `Manage the machine-global rules file (~/.gemini/GEMINI.md) that Antigravity applies to every agent conversation across all workspaces. Edit inline below and click Save, or open the file in your editor of choice.`,
-        `管理 Antigravity 的机器级全局规则文件（~/.gemini/GEMINI.md），对所有工作区的所有智能体会话生效。可直接在下方文本框编辑后点击「保存」，也可以点击「打开文件」用外部编辑器修改。`,
+        `Manage the machine-global rules file that Antigravity applies to every agent conversation across all workspaces. Auto-detected among ~/.gemini/config/AGENTS.md, ~/.gemini/config/GEMINI.md, ~/.gemini/AGENTS.md and ~/.gemini/GEMINI.md (resolved path shown below). Edit inline and click Save, or open the file in your editor of choice.`,
+        `管理 Antigravity 的机器级全局规则文件，对所有工作区的所有智能体会话生效。自动探测 ~/.gemini/config/AGENTS.md、~/.gemini/config/GEMINI.md、~/.gemini/AGENTS.md 与 ~/.gemini/GEMINI.md（实际解析路径见下方）。可直接在下方文本框编辑后点击「保存」，也可以点击「打开文件」用外部编辑器修改。`,
     )}</p>
             <div class="storage-path-box">
                 <code class="storage-path-text" id="globalRulesPathText">${esc(gr.path)}</code>
@@ -554,8 +554,8 @@ function buildGlobalRulesCardHtml(gr: GlobalRulesStatus): string {
                 <div class="storage-stat"><span class="storage-stat-val">${tBiHtml('All workspaces', '全部工作区')}</span><span class="storage-stat-label">${tBiHtml('Applies to every conversation', '对所有会话生效')}</span></div>
             </div>
             <p class="stg-hint-note">${tBiHtml(
-        `Saving writes ${maxLabel} max and only touches ~/.gemini/GEMINI.md — workspace rules are never modified.`,
-        `保存上限为 ${maxLabel}，且只写入 ~/.gemini/GEMINI.md，绝不会修改任何工作区规则。`,
+        `Saving writes ${maxLabel} max and only touches the resolved global rules file shown above — workspace rules are never modified.`,
+        `保存上限为 ${maxLabel}，且只写入上方解析出的全局规则文件，绝不会修改任何工作区规则。`,
     )}</p>
         </section>`;
 }
@@ -618,8 +618,9 @@ export function buildSettingsContent(
     const stateFileSizeLabel = storage ? formatFileSize(storage.stateFileSizeBytes) : '0 B';
     const ideOnlyDisabledAttr = isAppSidecar ? ' disabled aria-disabled="true"' : '';
 
-    // Antigravity global rules (~/.gemini/GEMINI.md): lazy pure-Node read when
-    // the host did not supply a snapshot; explicit `null` hides the card.
+    // Antigravity global rules (auto-detected, see src/global-rules.ts): lazy
+    // pure-Node read when the host did not supply a snapshot; explicit `null`
+    // hides the card.
     const globalRulesStatus = options?.globalRules !== undefined
         ? options.globalRules
         : readGlobalRulesStatus({ includeContent: true });
