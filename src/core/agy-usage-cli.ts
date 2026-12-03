@@ -1,0 +1,779 @@
+/**
+ * Official `agy usage --json` Cross-Platform CLI Adapter (v1.18.4 — A3).
+ *
+ * Pure Node.js built-ins only (`child_process`, `fs`, `os`, `path`), zero `vscode`
+ * or external npm dependencies.
+ *
+ * Safety & Performance Guarantees:
+ * - Zero shell injection: executes `execFile` with fixed argument vector `['usage', '--json']`
+ *   (and validated metacharacter-free `cmd.exe /d /s /c` wrapper strictly when Windows only has `agy.cmd`).
+ * - Cross-platform `agy` binary discovery across `darwin`, `linux`, and `win32`
+ *   (`~/.local/bin/agy`, `~/.gemini/bin/agy`, `%LOCALAPPDATA%`, `%USERPROFILE%\.local\bin`,
+ *   and `PATH` entries while rejecting relative/CWD `.` hijacking on Windows).
+ * - Single-flight deduplication: concurrent callers share one in-flight execution (~8s runtime)
+ *   instead of spawning parallel `agy` processes.
+ * - Dual cooldowns: `5 min` automatic fallback cooldown (`trigger: 'auto_fallback'`) and
+ *   `10 sec` manual calibration cooldown (`trigger: 'manual'`), `15_000 ms` hard timeout.
+ * - Explicit multi-account isolation: `agy usage --json` omits account email/handle, so
+ *   `accountVerified` defaults to `false` (`estimatorAccountKey: 'unverified_cli'`) unless
+ *   verified against a single active account or explicit caller verification.
+ */
+
+import { execFile, type ExecFileException } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import type { UserQuotaSummary } from '../models';
+import { parseUserQuotaSummary } from '../tracker';
+import { normalizeQuotaCapAccount } from './quota-cap-estimator';
+
+// ─── Public Constants ────────────────────────────────────────────────────────
+
+export const DEFAULT_AGY_USAGE_TIMEOUT_MS = 15_000;
+export const AGY_USAGE_AUTO_COOLDOWN_MS = 5 * 60 * 1000;
+export const AGY_USAGE_MANUAL_COOLDOWN_MS = 10 * 1000;
+export const AGY_USAGE_MAX_BUFFER_BYTES = 1024 * 1024;
+export const UNVERIFIED_CLI_ACCOUNT_KEY = 'unverified_cli';
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+
+export type AgyUsageTrigger = 'auto_fallback' | 'manual';
+
+export type AgyUsageStatusCode =
+    | 'ok'
+    | 'binary_not_found'
+    | 'cooldown'
+    | 'timeout'
+    | 'nonzero_exit'
+    | 'invalid_json'
+    | 'unrecognized_schema'
+    | 'aborted'
+    | 'spawn_error';
+
+export type AgyUsageAccountScopeKind =
+    | 'caller_verified'
+    | 'single_known_account'
+    | 'unverified_cli';
+
+export interface AgyUsageAccountContext {
+    activeAccountEmail?: string | null;
+    knownAccountCount?: number;
+    /** Explicit caller attestation that CLI auth matches `activeAccountEmail`. */
+    accountVerified?: boolean;
+}
+
+export interface ResolvedAgyAccountScope {
+    accountVerified: boolean;
+    accountScope: AgyUsageAccountScopeKind;
+    estimatorAccountKey: string;
+}
+
+export interface ResolvedAgyCliBinary {
+    binaryPath: string;
+    source: 'explicit' | 'standard_dir' | 'path_env';
+    isWindowsCmdShim: boolean;
+}
+
+export interface AgyCliResolveOptions {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    homedir?: string;
+    explicitBinaryPath?: string | null;
+    existsSync?: (candidatePath: string) => boolean;
+    isExecutableFile?: (candidatePath: string, platform: NodeJS.Platform) => boolean;
+}
+
+export interface AgyExecFileResult {
+    stdout: string;
+    stderr: string;
+}
+
+export type AgyExecFileLike = (
+    file: string,
+    args: readonly string[],
+    options: {
+        timeout?: number;
+        maxBuffer?: number;
+        windowsHide?: boolean;
+        windowsVerbatimArguments?: boolean;
+        env?: NodeJS.ProcessEnv;
+        signal?: AbortSignal;
+    },
+    callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
+) => void;
+
+export interface AgyUsageRunOptions extends AgyCliResolveOptions, AgyUsageAccountContext {
+    trigger?: AgyUsageTrigger;
+    timeoutMs?: number;
+    nowMs?: number;
+    signal?: AbortSignal;
+    execFileImpl?: AgyExecFileLike;
+}
+
+export interface AgyUsageRunResult {
+    ok: boolean;
+    status: AgyUsageStatusCode;
+    trigger: AgyUsageTrigger;
+    summary: UserQuotaSummary | null;
+    binaryPath: string | null;
+    durationMs: number;
+    completedAtMs: number;
+    cooldownRemainingMs: number;
+    cachedFromAtMs: number | null;
+    accountVerified: boolean;
+    accountScope: AgyUsageAccountScopeKind;
+    estimatorAccountKey: string;
+    errorMessage?: string;
+}
+
+export interface AgyUsageRunnerStatus {
+    inFlight: boolean;
+    lastSuccessAtMs: number | null;
+    lastAutoAttemptAtMs: number | null;
+    lastManualAttemptAtMs: number | null;
+    autoCooldownRemainingMs: number;
+    manualCooldownRemainingMs: number;
+    lastStatus: AgyUsageStatusCode | null;
+    lastErrorMessage?: string;
+    lastBinaryPath: string | null;
+}
+
+export interface AgyUsageRunnerConfig extends AgyCliResolveOptions {
+    timeoutMs?: number;
+    autoCooldownMs?: number;
+    manualCooldownMs?: number;
+    now?: () => number;
+    execFileImpl?: AgyExecFileLike;
+}
+
+// ─── Path Safety & Redaction Helpers ─────────────────────────────────────────
+
+const UNSAFE_WIN_CMD_CHARS_RE = /[&|<>^%!()"\r\n\0]/;
+const CONTROL_CHARS_RE = /[\0\r\n]/;
+const EMAIL_REDACT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const BEARER_TOKEN_REDACT_RE = /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,})/gi;
+
+export function redactCliDiagnosticText(raw: string | undefined | null, maxLen = 240): string {
+    if (typeof raw !== 'string' || !raw.trim()) {
+        return '';
+    }
+    const cleaned = raw
+        .replace(EMAIL_REDACT_RE, '<redacted-email>')
+        .replace(BEARER_TOKEN_REDACT_RE, '<redacted-token>')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+export function isSafeAgyBinaryPath(candidatePath: string, platform: NodeJS.Platform): boolean {
+    if (typeof candidatePath !== 'string') { return false; }
+    const trimmed = candidatePath.trim();
+    if (!trimmed || trimmed.startsWith('-') || CONTROL_CHARS_RE.test(trimmed)) {
+        return false;
+    }
+    if (platform === 'win32' && trimmed.toLowerCase().endsWith('.cmd')) {
+        if (UNSAFE_WIN_CMD_CHARS_RE.test(trimmed)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function defaultIsExecutableFile(candidatePath: string, platform: NodeJS.Platform): boolean {
+    try {
+        const st = fs.statSync(candidatePath);
+        if (!st.isFile()) {
+            return false;
+        }
+        if (platform !== 'win32') {
+            fs.accessSync(candidatePath, fs.constants.X_OK);
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function resolveUserHomeDir(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, explicitHome?: string): string {
+    if (typeof explicitHome === 'string' && explicitHome.trim()) {
+        return explicitHome.trim();
+    }
+    if (platform === 'win32') {
+        const winHome = env.USERPROFILE || (env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}` : '') || env.HOME;
+        if (winHome && winHome.trim()) {
+            return winHome.trim();
+        }
+    } else if (env.HOME && env.HOME.trim()) {
+        return env.HOME.trim();
+    }
+    try {
+        return os.homedir();
+    } catch {
+        return '';
+    }
+}
+
+function getEnvPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+    if (platform === 'win32') {
+        for (const [k, v] of Object.entries(env)) {
+            if (k.toUpperCase() === 'PATH' && typeof v === 'string') {
+                return v;
+            }
+        }
+        return '';
+    }
+    return typeof env.PATH === 'string' ? env.PATH : '';
+}
+
+/**
+ * Enumerate ordered candidate paths for the official `agy` CLI across `darwin`, `linux`, and `win32`.
+ * Never includes relative CWD (`.`) entries so untrusted workspace folders cannot hijack `agy` on Windows.
+ */
+export function buildAgyCliCandidatePaths(options: AgyCliResolveOptions = {}): Array<{
+    path: string;
+    source: 'standard_dir' | 'path_env';
+}> {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const pathMod = platform === 'win32' ? path.win32 : path.posix;
+    const home = resolveUserHomeDir(env, platform, options.homedir);
+    const seen = new Set<string>();
+    const candidates: Array<{ path: string; source: 'standard_dir' | 'path_env' }> = [];
+
+    const addCandidate = (p: string, source: 'standard_dir' | 'path_env') => {
+        if (!p || !isSafeAgyBinaryPath(p, platform)) { return; }
+        const dedupKey = platform === 'win32' ? p.toLowerCase() : p;
+        if (seen.has(dedupKey)) { return; }
+        seen.add(dedupKey);
+        candidates.push({ path: p, source });
+    };
+
+    if (platform === 'win32') {
+        const localAppData = (env.LOCALAPPDATA || (home ? pathMod.join(home, 'AppData', 'Local') : '')).trim();
+        const winDirs: string[] = [];
+        if (home) {
+            winDirs.push(pathMod.join(home, '.local', 'bin'));
+            winDirs.push(pathMod.join(home, '.gemini', 'bin'));
+        }
+        if (localAppData) {
+            winDirs.push(pathMod.join(localAppData, 'Programs', 'Antigravity', 'bin'));
+            winDirs.push(pathMod.join(localAppData, 'Programs', 'Antigravity CLI', 'bin'));
+            winDirs.push(pathMod.join(localAppData, 'Antigravity', 'bin'));
+            winDirs.push(pathMod.join(localAppData, 'Microsoft', 'WinGet', 'Links'));
+        }
+        for (const dir of winDirs) {
+            if (!pathMod.isAbsolute(dir)) { continue; }
+            addCandidate(pathMod.join(dir, 'agy.exe'), 'standard_dir');
+            addCandidate(pathMod.join(dir, 'agy.cmd'), 'standard_dir');
+        }
+
+        const rawPath = getEnvPathValue(env, platform);
+        for (const rawSeg of rawPath.split(';')) {
+            const seg = rawSeg.trim().replace(/^"+|"+$/g, '').trim();
+            if (!seg || seg === '.' || seg === '..' || !pathMod.isAbsolute(seg)) {
+                continue;
+            }
+            addCandidate(pathMod.join(seg, 'agy.exe'), 'path_env');
+            addCandidate(pathMod.join(seg, 'agy.cmd'), 'path_env');
+        }
+    } else {
+        if (home && pathMod.isAbsolute(home)) {
+            addCandidate(pathMod.join(home, '.local', 'bin', 'agy'), 'standard_dir');
+            addCandidate(pathMod.join(home, '.gemini', 'bin', 'agy'), 'standard_dir');
+        }
+        if (platform === 'darwin') {
+            addCandidate('/opt/homebrew/bin/agy', 'standard_dir');
+            addCandidate('/usr/local/bin/agy', 'standard_dir');
+        } else {
+            addCandidate('/usr/local/bin/agy', 'standard_dir');
+            addCandidate('/usr/bin/agy', 'standard_dir');
+        }
+
+        const rawPath = getEnvPathValue(env, platform);
+        for (const rawSeg of rawPath.split(':')) {
+            const seg = rawSeg.trim();
+            if (!seg || seg === '.' || seg === '..' || !pathMod.isAbsolute(seg)) {
+                continue;
+            }
+            addCandidate(pathMod.join(seg, 'agy'), 'path_env');
+        }
+    }
+
+    return candidates;
+}
+
+/**
+ * Resolve the `agy` CLI executable path safely across macOS, Linux, and Windows.
+ */
+export function resolveAgyCliBinary(options: AgyCliResolveOptions = {}): ResolvedAgyCliBinary | null {
+    const platform = options.platform ?? process.platform;
+    const pathMod = platform === 'win32' ? path.win32 : path.posix;
+    const checkExists = options.existsSync
+        ? (p: string) => options.existsSync!(p)
+        : (options.isExecutableFile
+            ? (p: string) => options.isExecutableFile!(p, platform)
+            : (p: string) => defaultIsExecutableFile(p, platform));
+    const checkExec = options.isExecutableFile
+        ? (p: string) => options.isExecutableFile!(p, platform)
+        : (options.existsSync
+            ? (p: string) => options.existsSync!(p)
+            : (p: string) => defaultIsExecutableFile(p, platform));
+
+    if (options.explicitBinaryPath !== undefined && options.explicitBinaryPath !== null) {
+        const explicit = options.explicitBinaryPath.trim();
+        if (
+            !explicit
+            || !pathMod.isAbsolute(explicit)
+            || !isSafeAgyBinaryPath(explicit, platform)
+            || !checkExists(explicit)
+            || !checkExec(explicit)
+        ) {
+            return null;
+        }
+        return {
+            binaryPath: explicit,
+            source: 'explicit',
+            isWindowsCmdShim: platform === 'win32' && explicit.toLowerCase().endsWith('.cmd'),
+        };
+    }
+
+    const candidates = buildAgyCliCandidatePaths(options);
+    for (const candidate of candidates) {
+        if (checkExists(candidate.path) && checkExec(candidate.path)) {
+            return {
+                binaryPath: candidate.path,
+                source: candidate.source,
+                isWindowsCmdShim: platform === 'win32' && candidate.path.toLowerCase().endsWith('.cmd'),
+            };
+        }
+    }
+    return null;
+}
+
+function resolveWindowsComSpec(env: NodeJS.ProcessEnv): string {
+    for (const [k, v] of Object.entries(env)) {
+        if (k.toUpperCase() === 'COMSPEC' && typeof v === 'string' && v.trim()) {
+            const trimmed = v.trim();
+            if (path.win32.isAbsolute(trimmed) && !CONTROL_CHARS_RE.test(trimmed)) {
+                return trimmed;
+            }
+        }
+    }
+    const sysRoot = (env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows').trim();
+    return path.win32.join(sysRoot, 'System32', 'cmd.exe');
+}
+
+// ─── Account Scope Safety ────────────────────────────────────────────────────
+
+export function resolveAgyUsageAccountScope(context: AgyUsageAccountContext = {}): ResolvedAgyAccountScope {
+    const cleanEmail = typeof context.activeAccountEmail === 'string' ? context.activeAccountEmail.trim() : '';
+    if (context.accountVerified === false) {
+        return {
+            accountVerified: false,
+            accountScope: 'unverified_cli',
+            estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+        };
+    }
+    if (context.accountVerified === true) {
+        return {
+            accountVerified: true,
+            accountScope: 'caller_verified',
+            estimatorAccountKey: cleanEmail ? normalizeQuotaCapAccount(cleanEmail) : 'default',
+        };
+    }
+    if (context.knownAccountCount === 1 && cleanEmail) {
+        return {
+            accountVerified: true,
+            accountScope: 'single_known_account',
+            estimatorAccountKey: normalizeQuotaCapAccount(cleanEmail),
+        };
+    }
+    return {
+        accountVerified: false,
+        accountScope: 'unverified_cli',
+        estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+    };
+}
+
+// ─── One-Shot Safe Subprocess Execution ──────────────────────────────────────
+
+function runAgySubprocessOnce(params: {
+    resolvedBinary: ResolvedAgyCliBinary;
+    platform: NodeJS.Platform;
+    env: NodeJS.ProcessEnv;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    execFileImpl: AgyExecFileLike;
+}): Promise<{
+    status: 'ok' | 'timeout' | 'nonzero_exit' | 'aborted' | 'spawn_error';
+    stdout: string;
+    stderr: string;
+    errorMessage?: string;
+}> {
+    const { resolvedBinary, platform, env, timeoutMs, signal, execFileImpl } = params;
+
+    if (signal?.aborted) {
+        return Promise.resolve({
+            status: 'aborted',
+            stdout: '',
+            stderr: '',
+            errorMessage: 'Aborted before launching agy usage.',
+        });
+    }
+
+    return new Promise((resolve) => {
+        const callback = (err: ExecFileException | null, stdout: string, stderr: string) => {
+            const safeStdout = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+            const safeStderr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+
+            if (!err) {
+                resolve({ status: 'ok', stdout: safeStdout, stderr: safeStderr });
+                return;
+            }
+
+            if (signal?.aborted || err.name === 'AbortError' || (err as { code?: string }).code === 'ABORT_ERR') {
+                resolve({
+                    status: 'aborted',
+                    stdout: safeStdout,
+                    stderr: safeStderr,
+                    errorMessage: 'agy usage invocation was aborted.',
+                });
+                return;
+            }
+
+            if (err.killed || (err as { signal?: string }).signal === 'SIGTERM' || /timed?\s*out|ETIMEDOUT/i.test(err.message || '')) {
+                resolve({
+                    status: 'timeout',
+                    stdout: safeStdout,
+                    stderr: safeStderr,
+                    errorMessage: `agy usage timed out after ${timeoutMs}ms.`,
+                });
+                return;
+            }
+
+            if (typeof err.code === 'number') {
+                resolve({
+                    status: 'nonzero_exit',
+                    stdout: safeStdout,
+                    stderr: safeStderr,
+                    errorMessage: redactCliDiagnosticText(safeStderr || err.message || `agy usage exited with code ${err.code}`),
+                });
+                return;
+            }
+
+            resolve({
+                status: 'spawn_error',
+                stdout: safeStdout,
+                stderr: safeStderr,
+                errorMessage: redactCliDiagnosticText(err.message || 'Failed to execute agy usage.'),
+            });
+        };
+
+        if (platform === 'win32' && resolvedBinary.isWindowsCmdShim) {
+            if (!isSafeAgyBinaryPath(resolvedBinary.binaryPath, 'win32')) {
+                resolve({
+                    status: 'spawn_error',
+                    stdout: '',
+                    stderr: '',
+                    errorMessage: 'Rejected unsafe Windows .cmd path.',
+                });
+                return;
+            }
+            const comSpec = resolveWindowsComSpec(env);
+            const quotedCommand = `""${resolvedBinary.binaryPath}" usage --json"`;
+            execFileImpl(
+                comSpec,
+                ['/d', '/s', '/c', quotedCommand],
+                {
+                    timeout: timeoutMs,
+                    maxBuffer: AGY_USAGE_MAX_BUFFER_BYTES,
+                    windowsHide: true,
+                    windowsVerbatimArguments: true,
+                    env,
+                    ...(signal ? { signal } : {}),
+                },
+                callback,
+            );
+            return;
+        }
+
+        execFileImpl(
+            resolvedBinary.binaryPath,
+            ['usage', '--json'],
+            {
+                timeout: timeoutMs,
+                maxBuffer: AGY_USAGE_MAX_BUFFER_BYTES,
+                windowsHide: true,
+                env,
+                ...(signal ? { signal } : {}),
+            },
+            callback,
+        );
+    });
+}
+
+/**
+ * Stateless single execution of `agy usage --json` (use `createAgyUsageCliRunner` for
+ * stateful single-flight deduplication and 5m / 10s cooldown enforcement).
+ */
+export async function runAgyUsageOnce(options: AgyUsageRunOptions = {}): Promise<AgyUsageRunResult> {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const trigger: AgyUsageTrigger = options.trigger === 'manual' ? 'manual' : 'auto_fallback';
+    const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? Math.round(options.timeoutMs)
+        : DEFAULT_AGY_USAGE_TIMEOUT_MS;
+    const startedAtMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+        ? Math.round(options.nowMs)
+        : Date.now();
+    const scope = resolveAgyUsageAccountScope(options);
+
+    const resolvedBinary = resolveAgyCliBinary(options);
+    if (!resolvedBinary) {
+        return {
+            ok: false,
+            status: 'binary_not_found',
+            trigger,
+            summary: null,
+            binaryPath: null,
+            durationMs: 0,
+            completedAtMs: startedAtMs,
+            cooldownRemainingMs: 0,
+            cachedFromAtMs: null,
+            ...scope,
+            errorMessage: 'agy CLI executable was not found.',
+        };
+    }
+
+    const execImpl: AgyExecFileLike = options.execFileImpl ?? ((file, args, opts, cb) => {
+        execFile(file, [...args], opts, (err, stdout, stderr) => {
+            cb(err, String(stdout ?? ''), String(stderr ?? ''));
+        });
+    });
+
+    const realStart = Date.now();
+    const procRes = await runAgySubprocessOnce({
+        resolvedBinary,
+        platform,
+        env,
+        timeoutMs,
+        signal: options.signal,
+        execFileImpl: execImpl,
+    });
+    const elapsedMs = Math.max(0, Date.now() - realStart);
+    const completedAtMs = startedAtMs + elapsedMs;
+
+    if (procRes.status !== 'ok') {
+        return {
+            ok: false,
+            status: procRes.status,
+            trigger,
+            summary: null,
+            binaryPath: resolvedBinary.binaryPath,
+            durationMs: elapsedMs,
+            completedAtMs,
+            cooldownRemainingMs: 0,
+            cachedFromAtMs: null,
+            ...scope,
+            ...(procRes.errorMessage ? { errorMessage: procRes.errorMessage } : {}),
+        };
+    }
+
+    let parsedJson: unknown;
+    try {
+        parsedJson = JSON.parse(procRes.stdout);
+    } catch {
+        return {
+            ok: false,
+            status: 'invalid_json',
+            trigger,
+            summary: null,
+            binaryPath: resolvedBinary.binaryPath,
+            durationMs: elapsedMs,
+            completedAtMs,
+            cooldownRemainingMs: 0,
+            cachedFromAtMs: null,
+            ...scope,
+            errorMessage: 'agy usage output was not valid JSON.',
+        };
+    }
+
+    const summary = parseUserQuotaSummary(parsedJson);
+    if (!summary) {
+        return {
+            ok: false,
+            status: 'unrecognized_schema',
+            trigger,
+            summary: null,
+            binaryPath: resolvedBinary.binaryPath,
+            durationMs: elapsedMs,
+            completedAtMs,
+            cooldownRemainingMs: 0,
+            cachedFromAtMs: null,
+            ...scope,
+            errorMessage: 'agy usage JSON did not contain recognizable quota groups.',
+        };
+    }
+
+    return {
+        ok: true,
+        status: 'ok',
+        trigger,
+        summary,
+        binaryPath: resolvedBinary.binaryPath,
+        durationMs: elapsedMs,
+        completedAtMs,
+        cooldownRemainingMs: 0,
+        cachedFromAtMs: completedAtMs,
+        ...scope,
+    };
+}
+
+// ─── Stateful Single-Flight Runner with Cooldowns ────────────────────────────
+
+export class AgyUsageCliRunner {
+    private readonly baseConfig: AgyUsageRunnerConfig;
+    private inFlightPromise: Promise<AgyUsageRunResult> | null = null;
+    private lastAutoAttemptAtMs: number | null = null;
+    private lastManualAttemptAtMs: number | null = null;
+    private lastSuccessAtMs: number | null = null;
+    private lastSuccessSummary: UserQuotaSummary | null = null;
+    private lastStatus: AgyUsageStatusCode | null = null;
+    private lastErrorMessage: string | undefined;
+    private lastBinaryPath: string | null = null;
+
+    constructor(config: AgyUsageRunnerConfig = {}) {
+        this.baseConfig = { ...config };
+    }
+
+    isRunning(): boolean {
+        return this.inFlightPromise !== null;
+    }
+
+    getStatus(nowMs?: number): AgyUsageRunnerStatus {
+        const now = typeof nowMs === 'number' && Number.isFinite(nowMs)
+            ? Math.round(nowMs)
+            : (this.baseConfig.now ? this.baseConfig.now() : Date.now());
+        const autoCooldownMs = this.resolveAutoCooldownMs();
+        const manualCooldownMs = this.resolveManualCooldownMs();
+
+        const autoRef = maxTimestamp(this.lastAutoAttemptAtMs, this.lastSuccessAtMs);
+        const autoRemaining = autoRef !== null ? Math.max(0, autoCooldownMs - (now - autoRef)) : 0;
+        const manualRemaining = this.lastManualAttemptAtMs !== null
+            ? Math.max(0, manualCooldownMs - (now - this.lastManualAttemptAtMs))
+            : 0;
+
+        return {
+            inFlight: this.inFlightPromise !== null,
+            lastSuccessAtMs: this.lastSuccessAtMs,
+            lastAutoAttemptAtMs: this.lastAutoAttemptAtMs,
+            lastManualAttemptAtMs: this.lastManualAttemptAtMs,
+            autoCooldownRemainingMs: autoRemaining,
+            manualCooldownRemainingMs: manualRemaining,
+            lastStatus: this.lastStatus,
+            ...(this.lastErrorMessage ? { lastErrorMessage: this.lastErrorMessage } : {}),
+            lastBinaryPath: this.lastBinaryPath,
+        };
+    }
+
+    async run(options: AgyUsageRunOptions = {}): Promise<AgyUsageRunResult> {
+        const trigger: AgyUsageTrigger = options.trigger === 'manual' ? 'manual' : 'auto_fallback';
+        const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+            ? Math.round(options.nowMs)
+            : (this.baseConfig.now ? this.baseConfig.now() : Date.now());
+        const scope = resolveAgyUsageAccountScope(options);
+
+        // Single-flight deduplication: share active child process across concurrent callers
+        if (this.inFlightPromise) {
+            const shared = await this.inFlightPromise;
+            return {
+                ...shared,
+                trigger,
+                ...scope,
+            };
+        }
+
+        // Cooldown enforcement before spawning `agy`
+        const statusSnapshot = this.getStatus(nowMs);
+        const activeCooldownRemaining = trigger === 'manual'
+            ? statusSnapshot.manualCooldownRemainingMs
+            : statusSnapshot.autoCooldownRemainingMs;
+
+        if (activeCooldownRemaining > 0) {
+            this.lastStatus = 'cooldown';
+            return {
+                ok: false,
+                status: 'cooldown',
+                trigger,
+                summary: this.lastSuccessSummary,
+                binaryPath: this.lastBinaryPath,
+                durationMs: 0,
+                completedAtMs: nowMs,
+                cooldownRemainingMs: activeCooldownRemaining,
+                cachedFromAtMs: this.lastSuccessAtMs,
+                ...scope,
+            };
+        }
+
+        if (trigger === 'manual') {
+            this.lastManualAttemptAtMs = nowMs;
+        } else {
+            this.lastAutoAttemptAtMs = nowMs;
+        }
+
+        const mergedOptions: AgyUsageRunOptions = {
+            ...this.baseConfig,
+            ...options,
+            trigger,
+            nowMs,
+            timeoutMs: options.timeoutMs ?? this.baseConfig.timeoutMs ?? DEFAULT_AGY_USAGE_TIMEOUT_MS,
+            execFileImpl: options.execFileImpl ?? this.baseConfig.execFileImpl,
+        };
+
+        const runPromise = runAgyUsageOnce(mergedOptions).finally(() => {
+            this.inFlightPromise = null;
+        });
+        this.inFlightPromise = runPromise;
+
+        const res = await runPromise;
+        this.lastStatus = res.status;
+        this.lastErrorMessage = res.errorMessage;
+        if (res.binaryPath) {
+            this.lastBinaryPath = res.binaryPath;
+        }
+        if (res.ok && res.summary) {
+            this.lastSuccessAtMs = res.completedAtMs;
+            this.lastSuccessSummary = res.summary;
+        }
+        return res;
+    }
+
+    resetCooldowns(): void {
+        this.lastAutoAttemptAtMs = null;
+        this.lastManualAttemptAtMs = null;
+    }
+
+    private resolveAutoCooldownMs(): number {
+        const raw = this.baseConfig.autoCooldownMs;
+        return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+            ? Math.round(raw)
+            : AGY_USAGE_AUTO_COOLDOWN_MS;
+    }
+
+    private resolveManualCooldownMs(): number {
+        const raw = this.baseConfig.manualCooldownMs;
+        return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+            ? Math.round(raw)
+            : AGY_USAGE_MANUAL_COOLDOWN_MS;
+    }
+}
+
+export function createAgyUsageCliRunner(config: AgyUsageRunnerConfig = {}): AgyUsageCliRunner {
+    return new AgyUsageCliRunner(config);
+}
+
+function maxTimestamp(a: number | null, b: number | null): number | null {
+    if (a === null) { return b; }
+    if (b === null) { return a; }
+    return Math.max(a, b);
+}

@@ -1,4 +1,10 @@
 import type { StateBucket } from './durable-state';
+import type {
+    QuotaCapBaselineComparison,
+    QuotaCapConfidence,
+    QuotaCapProjection,
+    QuotaCapProvenance,
+} from './core/quota-cap-estimator';
 
 // ─── Language & Preference Types ──────────────────────────────────────────────
 
@@ -400,7 +406,79 @@ a11y.settingsSaved\tSettings saved\t设置已保存
 a11y.settingsSaveFailed\tFailed to save settings\t设置保存失败
 a11y.popoverDismissHint\tPress Escape to close details\t按 Esc 关闭详情浮层
 a11y.privacyMasked\tPrivacy mask enabled; account details hidden\t已开启隐私遮罩，账号与路径已隐藏
-a11y.privacyRevealed\tPrivacy mask disabled\t已关闭隐私遮罩`);
+a11y.privacyRevealed\tPrivacy mask disabled\t已关闭隐私遮罩
+quota.estApiEqvCap\tEst. API-Eqv Cap\t估算 API 等效配额
+quota.estRemainingValue\tEst. Remaining Value\t估算剩余等效配额
+quota.estUsedValue\tEst. Used Value\t估算已用等效配额
+quota.capDisclaimer\tAPI-equivalent estimate from local token rates — not an official Google dollar cap or actual bill.\t基于本地 Token 单价推算的 API 等效配额参考，并非 Google 官方美元上限或实际账单。
+quota.provenance.live\tCurrent Cycle\t当前周期实测
+quota.provenance.preliminary\tPreliminary (<5% used)\t初步估算（已用 <5%）
+quota.provenance.historical\tHistorical Ref\t历史参考
+quota.provenance.pinned\tPinned Baseline\t已固定基线
+quota.provenance.calibrating\tCalibrating\t待采样
+quota.cycleHistoryTitle\tCycle Quota History\t配额周期历史记录
+quota.partialUnpricedNote\tIncludes unpriced model calls; excluded from baseline median.\t含未定价模型调用，已排除出基线中位数统计。
+quota.overageFrozenNote\tFrozen at 0% remaining so AI Credit overages do not inflate cap.\t剩余 0% 时已冻结累计，避免超量 AI 积分拉高估算配额上限。
+quota.baseline.shrunk\tLower vs Baseline\t低于基线（疑似缩水）
+quota.baseline.expanded\tHigher vs Baseline\t高于基线（配额提升）
+quota.baseline.stable\tOn Baseline\t与基线一致
+quota.baseline.mixShift\tWorkload Mix Shift\t调用结构变化
+quota.baseline.mixCacheNote\tPrompt cache hit rate shifted >=20% vs baseline; API-equivalent value per quota point varies with cache reuse.\t提示词缓存命中率较基线变化 >=20%，单位配额对应的 API 等效费用随缓存复用率波动。
+quota.baseline.mixModelNote\tDominant model changed vs baseline; internal pool weights can differ from public API list rates.\t主力模型调用较基线发生变化，池内不同模型的配额折算权重可能与公开 API 标价不同。
+quota.baseline.rollingMedian\tRolling Median\t滚动中位数基线
+quota.action.pinBaseline\tPin Baseline\t固定为基线
+quota.action.unpinBaseline\tUnpin Baseline\t取消固定基线
+quota.agyUsage.calibrate\tCalibrate via agy usage\t通过 agy usage 校准配额
+quota.agyUsage.calibrating\tRunning agy usage…\t正在运行 agy usage…
+quota.agyUsage.calibrated\tSynced fresh server quota via agy usage\t已通过 agy usage 同步最新服务端配额
+quota.agyUsage.notFound\tagy CLI not found on this machine\t本机未检测到 agy CLI
+quota.agyUsage.cooldown\tPlease wait before running agy usage again\t请稍候再重新运行 agy usage
+quota.agyUsage.unverifiedAccount\tCLI account unverified — isolated from multi-account history\tCLI 账号未核验，已与多账号历史隔离
+settings.showQuotaValue\tShow Estimated Quota Value (~$)\t显示估算等效配额价值（~$）
+settings.showQuotaValueHint\tDisplay API-equivalent remaining/cap values on status bar, HUD, and quota bars once calibrated.\t校准完成后在状态栏、HUD 与配额条上显示 API 等效剩余/总配额参考值。
+modelCalls.scopeCurrentCycle\tCurrent Cycle / Today\t当前周期 / 今日
+modelCalls.scopeActiveSession\tActive Session\t当前活跃会话
+modelCalls.scopeAllRetained\tAll Retained History\t全部留存记录
+modelCalls.subagentBadge\tSubagent\t子智能体
+modelCalls.historicalDayBadge\tPrior Day\t历史日期`);
+
+/** Explicit set of v1.18.4 quota-cap, `agy usage`, and call-log scope keys. */
+export const V1184_TRANSLATION_KEYS: ReadonlySet<string> = new Set([
+    'quota.estApiEqvCap',
+    'quota.estRemainingValue',
+    'quota.estUsedValue',
+    'quota.capDisclaimer',
+    'quota.provenance.live',
+    'quota.provenance.preliminary',
+    'quota.provenance.historical',
+    'quota.provenance.pinned',
+    'quota.provenance.calibrating',
+    'quota.cycleHistoryTitle',
+    'quota.partialUnpricedNote',
+    'quota.overageFrozenNote',
+    'quota.baseline.shrunk',
+    'quota.baseline.expanded',
+    'quota.baseline.stable',
+    'quota.baseline.mixShift',
+    'quota.baseline.mixCacheNote',
+    'quota.baseline.mixModelNote',
+    'quota.baseline.rollingMedian',
+    'quota.action.pinBaseline',
+    'quota.action.unpinBaseline',
+    'quota.agyUsage.calibrate',
+    'quota.agyUsage.calibrating',
+    'quota.agyUsage.calibrated',
+    'quota.agyUsage.notFound',
+    'quota.agyUsage.cooldown',
+    'quota.agyUsage.unverifiedAccount',
+    'settings.showQuotaValue',
+    'settings.showQuotaValueHint',
+    'modelCalls.scopeCurrentCycle',
+    'modelCalls.scopeActiveSession',
+    'modelCalls.scopeAllRetained',
+    'modelCalls.subagentBadge',
+    'modelCalls.historicalDayBadge',
+]);
 
 /** Explicit set of Phase 3 Wave 3B catalog keys for programmatic dead-key audits. */
 export const PHASE3_WAVE3B_KEYS: ReadonlySet<string> = new Set(Object.keys(PHASE3_TRANSLATIONS));
@@ -642,4 +720,156 @@ export function formatClockTime(date: Date, lang: Language = currentLanguage): s
     });
     // Guard older ICU builds that occasionally emit "24:MM:SS" for midnight.
     return formatted.startsWith('24:') ? `00:${formatted.slice(3)}` : formatted;
+}
+
+// ─── v1.18.4 Quota Cap, Baseline & Call-Log Scope Formatters ─────────────────
+
+export type RecentCallsScopeMode = 'current_cycle' | 'active_session' | 'all_retained';
+
+export interface QuotaCapTextFormatOptions extends PerViewLanguageOptions {
+    lang?: LanguagePreference | Language | null;
+    /** Render compact numeric pair (`~$31.20 / ~$45.00`) for HUD / StatusBar / narrow chips. */
+    compact?: boolean;
+}
+
+/**
+ * Resolve effective display language for v1.18.4 formatters, honoring per-view responsive
+ * compacting (`viewportWidthPx <= 480` compacts `'both'` to primary `'en' | 'zh'`).
+ */
+export function resolveEffectiveQuotaLanguage(
+    langOrPref?: LanguagePreference | Language | null,
+    viewOptions: PerViewLanguageOptions = {},
+): EffectiveDisplayLanguage {
+    const raw = langOrPref ?? currentLanguage;
+    if (raw === 'en' || raw === 'zh') {
+        return raw;
+    }
+    const sources = getRuntimeLocaleSources(viewOptions);
+    return resolvePerViewEffectiveLanguage(raw === 'auto' ? 'auto' : 'both', {
+        ...sources,
+        viewportWidthPx: viewOptions.viewportWidthPx,
+        compactBreakpointPx: viewOptions.compactBreakpointPx,
+    });
+}
+
+/**
+ * Format an implied quota cap & remaining/used value projection into EN, ZH, or Bilingual text.
+ */
+export function formatQuotaCapValueText(
+    projection: Pick<
+        QuotaCapProjection,
+        'isEstimated' | 'provenance' | 'directionMode' | 'formattedPrimary' | 'formattedCap'
+    >,
+    options: QuotaCapTextFormatOptions = {},
+): string {
+    const effLang = resolveEffectiveQuotaLanguage(options.lang, options);
+    if (projection.provenance === 'custom_model_isolated') {
+        return t('quota.customModelIsolated', effLang);
+    }
+    if (!projection.isEstimated) {
+        return t('quota.provenance.calibrating', effLang);
+    }
+    if (options.compact) {
+        return `${projection.formattedPrimary} / ${projection.formattedCap}`;
+    }
+
+    const cleanPrimaryNoTilde = projection.formattedPrimary.startsWith('~')
+        ? projection.formattedPrimary.slice(1)
+        : projection.formattedPrimary;
+
+    if (projection.directionMode === 'used') {
+        const en = `${projection.formattedPrimary} used / ${projection.formattedCap} est.`;
+        const zh = `约用 ${cleanPrimaryNoTilde} / 总配额 ${projection.formattedCap}`;
+        return tBi(en, zh, ' · ', effLang);
+    }
+
+    const en = `${projection.formattedPrimary} left / ${projection.formattedCap} est.`;
+    const zh = `约剩 ${cleanPrimaryNoTilde} / 总配额 ${projection.formattedCap}`;
+    return tBi(en, zh, ' · ', effLang);
+}
+
+/**
+ * Format localized provenance badge label (`Current Cycle`, `Preliminary (<5% used)`,
+ * `Historical Ref`, `Pinned Baseline`, `Calibrating`, or `Custom Model Isolated`).
+ */
+export function formatQuotaCapProvenanceLabel(
+    provenance: QuotaCapProvenance,
+    confidence: QuotaCapConfidence = 'calibrated',
+    lang: Language = currentLanguage,
+): string {
+    switch (provenance) {
+        case 'custom_model_isolated':
+            return t('quota.customModelIsolated', lang);
+        case 'live_cycle':
+            return confidence === 'preliminary'
+                ? t('quota.provenance.preliminary', lang)
+                : t('quota.provenance.live', lang);
+        case 'historical_median':
+            return t('quota.provenance.historical', lang);
+        case 'pinned_baseline':
+            return t('quota.provenance.pinned', lang);
+        case 'calibrating':
+        default:
+            return t('quota.provenance.calibrating', lang);
+    }
+}
+
+/**
+ * Format baseline comparison status badge (`Lower vs Baseline -25%`, `Workload Mix Shift`, etc.).
+ */
+export function formatQuotaCapBaselineBadge(
+    comparison: Pick<QuotaCapBaselineComparison, 'status' | 'deltaPct'>,
+    lang: Language = currentLanguage,
+): string {
+    const pctSuffix = typeof comparison.deltaPct === 'number' && Number.isFinite(comparison.deltaPct)
+        ? ` (${comparison.deltaPct >= 0 ? '+' : ''}${Math.round(comparison.deltaPct * 100)}%)`
+        : '';
+
+    switch (comparison.status) {
+        case 'shrunk':
+            return `${t('quota.baseline.shrunk', lang)}${pctSuffix}`;
+        case 'expanded':
+            return `${t('quota.baseline.expanded', lang)}${pctSuffix}`;
+        case 'mix_shift_likely':
+            return `${t('quota.baseline.mixShift', lang)}${pctSuffix}`;
+        case 'stable':
+            return t('quota.baseline.stable', lang);
+        case 'insufficient_history':
+        default:
+            return t('quota.insufficientHistory', lang);
+    }
+}
+
+/**
+ * Return localized workload-mix explanation when `status === 'mix_shift_likely'`.
+ */
+export function formatQuotaCapMixShiftNote(
+    comparison: Pick<QuotaCapBaselineComparison, 'status' | 'mixNoteReason'>,
+    lang: Language = currentLanguage,
+): string {
+    if (comparison.status !== 'mix_shift_likely') {
+        return '';
+    }
+    if (comparison.mixNoteReason === 'model_shift') {
+        return t('quota.baseline.mixModelNote', lang);
+    }
+    return t('quota.baseline.mixCacheNote', lang);
+}
+
+/**
+ * Format localized Recent Calls scope filter label (`current_cycle`, `active_session`, `all_retained`).
+ */
+export function formatRecentCallsScopeLabel(
+    scope: RecentCallsScopeMode,
+    lang: Language = currentLanguage,
+): string {
+    switch (scope) {
+        case 'active_session':
+            return t('modelCalls.scopeActiveSession', lang);
+        case 'all_retained':
+            return t('modelCalls.scopeAllRetained', lang);
+        case 'current_cycle':
+        default:
+            return t('modelCalls.scopeCurrentCycle', lang);
+    }
 }

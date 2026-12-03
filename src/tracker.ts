@@ -2740,16 +2740,20 @@ function parseWindowResetTimestamp(raw: unknown): { resetTime: string | null; re
 }
 
 function parseQuotaWindowRemaining(bucket: Record<string, unknown>, parsedResetMs: number | null): number | null {
-    if (bucket.remainingFraction != null) {
-        const raw = typeof bucket.remainingFraction === 'string' && bucket.remainingFraction.trim() !== ''
-            ? Number(bucket.remainingFraction) : bucket.remainingFraction;
+    const rawRemaining = bucket.remainingFraction !== undefined
+        ? bucket.remainingFraction
+        : bucket.remaining_fraction;
+    if (rawRemaining != null) {
+        const raw = typeof rawRemaining === 'string' && rawRemaining.trim() !== ''
+            ? Number(rawRemaining) : rawRemaining;
         return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : null;
     }
     // Proto3 omits float 0.0: untouched quota has no/epoch resetTime → 1.0,
     // exhausted quota has a valid future/non-epoch resetTime → 0.0.
-    if (bucket.resetTime == null) { return 1; }
-    if (typeof bucket.resetTime !== 'string') { return null; }
-    if (!bucket.resetTime.trim()) { return 1; }
+    const rawReset = bucket.resetTime !== undefined ? bucket.resetTime : bucket.reset_time;
+    if (rawReset == null) { return 1; }
+    if (typeof rawReset !== 'string') { return null; }
+    if (!rawReset.trim()) { return 1; }
     if (parsedResetMs === null || parsedResetMs < 0) { return null; }
     return parsedResetMs === 0 ? 1 : 0;
 }
@@ -2766,19 +2770,39 @@ function inferQuotaSummaryPool(displayName: string, buckets: readonly QuotaWindo
     return undefined;
 }
 
-/** Parse RetrieveUserQuotaSummary response into canonical dual-window pool summaries. */
+/**
+ * Parse RetrieveUserQuotaSummary (LS Connect-RPC camelCase) OR official `agy usage --json`
+ * (`command.data.groups[].buckets[]` snake_case) into canonical dual-window pool summaries.
+ */
 export function parseUserQuotaSummary(raw: unknown): UserQuotaSummary | null {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { return null; }
     const root = raw as Record<string, unknown>;
-    const payload = (root.response && typeof root.response === 'object' && !Array.isArray(root.response))
-        ? root.response as Record<string, unknown> : root;
+    if (typeof root.status === 'string') {
+        const normStatus = root.status.trim().toUpperCase();
+        if (normStatus && normStatus !== 'SUCCESS' && normStatus !== 'OK') {
+            return null;
+        }
+    }
+    const commandObj = (root.command && typeof root.command === 'object' && !Array.isArray(root.command))
+        ? root.command as Record<string, unknown> : null;
+    const commandData = (commandObj && commandObj.data && typeof commandObj.data === 'object' && !Array.isArray(commandObj.data))
+        ? commandObj.data as Record<string, unknown> : null;
+    const payload = commandData
+        ?? ((root.response && typeof root.response === 'object' && !Array.isArray(root.response))
+            ? root.response as Record<string, unknown>
+            : ((root.data && typeof root.data === 'object' && !Array.isArray(root.data) && Array.isArray((root.data as Record<string, unknown>).groups))
+                ? root.data as Record<string, unknown>
+                : root));
     const rawGroups = Array.isArray(payload.groups) ? payload.groups : [];
     const groups: QuotaPoolSummary[] = [];
 
     for (const item of rawGroups) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) { continue; }
         const rec = item as Record<string, unknown>;
-        const displayName = typeof rec.displayName === 'string' ? rec.displayName.trim() : '';
+        const rawGroupName = typeof rec.displayName === 'string' && rec.displayName.trim()
+            ? rec.displayName
+            : (typeof rec.name === 'string' ? rec.name : '');
+        const displayName = rawGroupName.trim();
         const description = typeof rec.description === 'string' && rec.description.trim()
             ? rec.description.trim() : undefined;
         const rawBuckets = Array.isArray(rec.buckets) ? rec.buckets : [];
@@ -2787,15 +2811,27 @@ export function parseUserQuotaSummary(raw: unknown): UserQuotaSummary | null {
         for (const rawBucket of rawBuckets) {
             if (!rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) { continue; }
             const b = rawBucket as Record<string, unknown>;
-            const bucketId = typeof b.bucketId === 'string' ? b.bucketId.trim() : '';
+            const rawBucketId = typeof b.bucketId === 'string' && b.bucketId.trim()
+                ? b.bucketId
+                : (typeof b.bucket_id === 'string' && b.bucket_id.trim()
+                    ? b.bucket_id
+                    : (typeof b.id === 'string' ? b.id : ''));
+            const bucketId = rawBucketId.trim();
             const rawWindow = typeof b.window === 'string' ? b.window.trim().toLowerCase() : '';
-            const window = rawWindow
+            const normalizedRawWindow = rawWindow === '7d' ? 'weekly' : rawWindow;
+            const window = normalizedRawWindow
                 || (bucketId.toLowerCase().endsWith('-weekly') ? 'weekly'
                     : bucketId.toLowerCase().endsWith('-5h') ? '5h' : '');
             if (!bucketId && !window) { continue; }
-            const { resetTime, resetAt, parsedMs } = parseWindowResetTimestamp(b.resetTime);
+            const rawResetInput = b.resetTime !== undefined ? b.resetTime : b.reset_time;
+            const { resetTime, resetAt, parsedMs } = parseWindowResetTimestamp(rawResetInput);
             const remainingFraction = parseQuotaWindowRemaining(b, parsedMs);
-            const bucketDisplayName = typeof b.displayName === 'string' ? b.displayName.trim() : '';
+            const rawBucketName = typeof b.displayName === 'string' && b.displayName.trim()
+                ? b.displayName
+                : (typeof b.display_name === 'string' && b.display_name.trim()
+                    ? b.display_name
+                    : (typeof b.name === 'string' ? b.name : ''));
+            const bucketDisplayName = rawBucketName.trim();
             const bucketDescription = typeof b.description === 'string' && b.description.trim()
                 ? b.description.trim() : undefined;
             buckets.push({

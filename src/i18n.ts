@@ -10,6 +10,7 @@ import {
     getRuntimeLocaleSources,
     isLanguage,
     isLanguagePreference,
+    resolvePerViewEffectiveLanguage,
     resolveStoredLanguagePreference,
     setDefaultHostLocaleHints,
     setLanguageInMemory,
@@ -193,4 +194,19 @@ export async function showLanguagePicker(context: vscode.ExtensionContext, state
     }
     await setLanguage(lang, context);
     await context.globalState.update('languagePreference', lang);
+}
+
+/**
+ * Resolve IDE per-view effective display language with `vscode.env.language`-prioritized
+ * locale sources and narrow-pane (`<=480px`) bilingual compacting.
+ */
+export function resolveIdePerViewLanguage(
+    viewportWidthPx?: number | null,
+    overrides: HostLocaleSources = {},
+): EffectiveDisplayLanguage {
+    const sources = getIdeLocaleSources(overrides);
+    return resolvePerViewEffectiveLanguage(getLanguagePreference(), {
+        ...sources,
+        viewportWidthPx,
+    });
 }
