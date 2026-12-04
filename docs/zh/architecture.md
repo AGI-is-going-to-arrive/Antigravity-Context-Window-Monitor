@@ -12,6 +12,8 @@ Antigravity App 通过原生 Sidecar 加载插件，Antigravity IDE 通过 VSIX 
 | `src/core/swarm-registry.ts` | 读取成员清单、解析父子关系、调度成员轮询，按逻辑调用标识汇总整组费用。 |
 | `src/core/gm-context-fallback.ts` | 按时间、步骤和调用顺序选择生成元数据，排除早于压缩或回退边界的读数。 |
 | `src/core/currency.ts` | 定义十种货币的符号、小数位、微额费用与自定义汇率，合计后再舍入。 |
+| `src/core/quota-cap-estimator.ts`、`quota-cap-runtime.ts` | 被动推算 5 小时与每周估算 API 等效配额，执行六重防失真守卫、固定基线对比、调用结构归因与跨端三方合并。 |
+| `src/core/agy-usage-cli.ts` | 在语言服务器配额不可达时安全调用 `agy usage --json`（`>=5m` 低频兜底与 `10s` 手动校准），并对多账号做 `unverified_cli` 隔离。 |
 | `src/core/model-catalog-sync.ts`、`pricing-validation.ts` | 归一化宿主模型目录，校验自定义单价与套餐设置。 |
 | `src/core/release-security.ts`、`version.ts` | 校验 GitHub 发布资产、SHA-256、解包路径和版本来源。 |
 | `src/core/cdp-launcher-core.ts`、`external-url.ts` | 处理平台启动器路径、参数引用和允许打开的外部链接。 |
@@ -40,6 +42,6 @@ Antigravity App 通过原生 Sidecar 加载插件，Antigravity IDE 通过 VSIX 
 ## 构建、隐私与持久化
 
 - 浏览器端代码独立类型检查，再由 `esbuild` 打包。浏览器包内的内容哈希 `buildId` 用于识别同版本的不同构建。开发依赖在打包阶段使用，插件运行时使用 Node 内置模块。
-- IDE 的 VSIX 包含扩展入口、清单、图标和许可文件。App 的 ZIP/TAR.GZ 包含 Sidecar、兼容入口、技能说明和可选状态栏脚本。发布校验清单为 `dist/SHA256SUMS.txt`。当前打包脚本对 VSIX 设置 573,440 字节压缩上限和 1,625,292 字节解压上限，App ZIP 上限为 576,716 字节。
+- IDE 的 VSIX 包含扩展入口、清单、图标和许可文件。App 的 ZIP/TAR.GZ 包含 Sidecar、兼容入口、技能说明和可选状态栏脚本。发布校验清单为 `dist/SHA256SUMS.txt`。当前打包脚本对 VSIX 设置 696,320 字节（`680 KiB`）压缩上限和 1,887,436 字节（`1.80 MiB`）解压上限，App ZIP 上限为 713,031 字节（`0.68 MiB`）。
 - 独立 Sidecar 先配对，再校验本机回环地址、请求来源、内容类型、凭据和请求体大小。隐私模式在序列化前遮蔽账号和路径；「在文件管理器中显示」只接受宿主已注册的工作区。
-- 使用同一本地文件系统和进程命名空间时，App 和 IDE 通过排他文件锁、三方合并和写入回执共享状态；跨机器或网络文件系统同步不在支持范围内。[可选 CDP 悬浮层](cdp-overlays.md)
+- 使用同一本地文件系统和进程命名空间时，App 和 IDE 通过排他文件锁、三方合并（含 `quotaCapState` 配额周期历史及 `exec:<id>|step:<minStep>` 跨版本步骤去重）和写入回执共享状态；跨机器或网络文件系统同步不在支持范围内。[可选 CDP 悬浮层](cdp-overlays.md)

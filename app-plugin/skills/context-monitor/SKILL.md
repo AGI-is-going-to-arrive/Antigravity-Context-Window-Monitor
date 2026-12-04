@@ -4,9 +4,10 @@ description: >-
   Open the Antigravity Context Monitor sidecar panel to inspect real-time
   context window utilization, Swarm/subagent live tracking, token category
   breakdown, prompt cache 5m TTL diagnostics, model-call Decode/E2E speed,
-  10-currency session/workspace costs, and 5h/7d quota runway. Use when the
-  user asks about context usage, token limits, Swarm workers, quota remaining,
-  cache efficiency, or wants to open the Context Monitor panel.
+  10-currency session/workspace costs, passive 5h/7d implied quota caps, and
+  quota runway. Use when the user asks about context usage, token limits, Swarm
+  workers, quota remaining or implied quota caps, cache efficiency, or wants to
+  open the Context Monitor panel.
 ---
 
 # Antigravity Context Monitor
@@ -37,14 +38,14 @@ Instead, guide the user to enable the plugin and sidecar in Customizations:
 3. Once active, open **Context Monitor** from the side panel **`+`** menu or
    **Plugins** in the left sidebar.
 
-## Six dashboard tabs in v1.18.3
+## Six dashboard tabs in v1.18.4
 
-1. **Overview (`overview`):** Single immutable observation (`PublishedMonitorObservation`) with dual-cap context limits (compaction vs native), interactive 9-category Bar/Dot-Matrix breakdown, live **Swarm / Subagent Tracking Strip** (20+ workers via read-only allowlisted `members.json`/`swarm.json`, one-click **Inspect** + pinned banner + **Back to Main** preserving `lockedRootId`), **3-Field Root Lock** resisting subagent/new-chat hijacks, **Handoff v2** (allowlisted previewable continuation prompt), read-only **Compaction Recovery Brief**, `5h`/`7d` quota pools, and AI credits.
-2. **Model Calls (`gm`):** Model-call **Decode vs E2E** speed (`output / (TTFT + streaming)`), local 5-minute **Prompt Cache Idle TTL** heuristic (`180s` warn / `300s` expire) + possible miss causes, anomaly filters (`Slow TTFT`, `Cache Miss`, `High Cost`, `High Context`, `Errors/Retries`), Orchestrator Split, Recent Calls Ledger, and activity timeline.
-3. **Sessions (`sessions`):** Searchable conversation & Swarm hierarchy grouped by workspace with positive workspace-root OS Reveal links (Brain, `.pb` archive, workspace folder).
-4. **Usage & Cost (`calendar`):** 52-week multi-source (`All / App / IDE / CLI`) heatmap, ingestion-time **Workspace Leaderboard** (`Unattributed` for legacy rows), **10-currency** API-equivalent pricing (incl. **`CAD`** `CA$`), direct vs deduplicated Swarm group costs, collapsible **Advanced Plan ROI** (API reference ratio, not actual billing), and unified **Markdown / CSV / JSON** exports.
-5. **Models & Quotas (`models`):** Shared model quotas appear once. The account section links back to them and keeps AI credits separate. Includes `5h`/`7d`/`tightest` & `remaining`/`used` quota controls, **Weekly Active-Hours Forecast**, Orchestrator Settings, and zero-day model specifications.
-6. **Settings:** Open Version & Updates, configure display, telemetry, currency and overlays, or manage settings backups and diagnostics. About opens from the top bar. All 18 historical tab aliases remain supported.
+1. **Overview (`overview`):** Single immutable observation (`PublishedMonitorObservation`) with dual-cap context limits (compaction vs native), interactive 9-category Bar/Dot-Matrix breakdown, live **Swarm / Subagent Tracking Strip** (20+ workers via read-only allowlisted `members.json`/`swarm.json`, one-click **Inspect** + pinned banner + **Back to Main** preserving `lockedRootId`), **3-Field Root Lock** resisting subagent/new-chat hijacks, **Handoff v2** (allowlisted previewable continuation prompt), read-only **Compaction Recovery Brief**, `5h`/`7d` quota pools with passive **Est. API-Eqv Cap** readouts, and AI credits.
+2. **Model Calls (`gm`):** Model-call **Decode vs E2E** speed (`output / (TTFT + streaming)`), local 5-minute **Prompt Cache Idle TTL** heuristic (`180s` warn / `300s` expire) + possible miss causes, anomaly filters (`Slow TTFT`, `Cache Miss`, `High Cost`, `High Context`, `Errors/Retries`), Orchestrator Split, Recent Calls Ledger with full `YYYY-MM-DD HH:mm:ss` timestamps and **Current Cycle / Today** vs **All Retained History** scope toggle, and activity timeline.
+3. **Sessions (`sessions`):** Searchable conversation & Swarm hierarchy grouped by workspace with normalized model names, full `YYYY-MM-DD HH:mm:ss` timestamps, and positive workspace-root OS Reveal links (Brain, `.pb` archive, workspace folder).
+4. **Usage & Cost (`calendar`):** 52-week multi-source (`All / App / IDE / CLI`) heatmap with step-anchored multi-step call accounting (`exec:<id>|step:<minStep>`), ingestion-time **Workspace Leaderboard** (`Unattributed` for legacy rows), **10-currency** API-equivalent pricing (incl. **`CAD`** `CA$`), direct vs deduplicated Swarm group costs, collapsible **Advanced Plan ROI** with implied `5h`/`7d` pool caps (API reference ratio, not actual billing), and unified **Markdown / CSV / JSON** exports.
+5. **Models & Quotas (`models`):** Shared model quotas appear once with passive `5h` and `7d` **Est. API-Eqv Cap** projections, 1-click **Pin / Unpin Baseline**, cache/model **Workload Mix Shift** notes, collapsible **Cycle Quota History**, and official **`agy usage --json`** low-frequency fallback + 1-click **Calibrate via `agy usage`**. Includes `5h`/`7d`/`tightest` & `remaining`/`used` quota controls, **Weekly Active-Hours Forecast**, Orchestrator Settings, zero-day model specifications, and separate AI credits.
+6. **Settings:** Open Version & Updates, configure display (including optional `showQuotaValue` / `statusBar.showQuotaValue` badges), telemetry, currency, overlays, and the four-path Global Rules editor, or manage settings backups and diagnostics. About opens from the top bar. All 18 historical tab aliases remain supported.
 
 ## Checking Status, Upgrading & Opt-In CLI `statusLine`
 
@@ -54,7 +55,7 @@ Instead, guide the user to enable the plugin and sidecar in Customizations:
   - Upgrade from GitHub Releases: `node scripts/install-app-plugin.mjs --upgrade`
   - Explicit local install (zero silent remote fallback): `node scripts/install-app-plugin.mjs --install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`
 - **Safe reload rule:** Never force-quit or kill the running Antigravity App process during an active session. After upgrading files on disk, guide the user to open [Antigravity Context Monitor](customization://antigravity-context-monitor) and toggle the plugin **Off → On**.
-- **Opt-in read-only `agy` CLI `statusLine`:** Point `~/.gemini/antigravity-cli/settings.json` at `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs` (`--currency <10 codes>`, `--basis <compaction|native>`, `--no-color`).
+- **Opt-in read-only `agy` CLI `statusLine`:** Point `~/.gemini/antigravity-cli/settings.json` at `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs` (`--currency <10 codes>`, `--basis <compaction|native>`, `--show-quota-value`, `--no-color`).
 
 ## Optional CDP Desktop Overlays (Strictly Opt-In, Zero Binary Patching)
 

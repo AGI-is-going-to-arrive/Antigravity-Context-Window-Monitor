@@ -1,4 +1,4 @@
-# Opt-In Zero-Patch CDP Overlays & Persistent Launchers (`v1.18.1`)
+# Opt-In Zero-Patch CDP Overlays & Persistent Launchers (`v1.18.4`)
 
 [简体中文](zh/cdp-overlays.md)
 
@@ -41,9 +41,10 @@ Always **quit Antigravity App completely first** (never kill an active session f
   ```
 Then open **Settings → Overlays & CDP** and click **Recheck CDP**.
 
-## 3. v1.18.0 Overlay UX & Stability Upgrades
+## 3. v1.18.x Overlay UX, Implied Quota Caps & Stability Upgrades
 
 - **Unified Observation Parity (D9):** Both the Composer Context Ring and Top-Right Status Bar render from the exact same `PublishedMonitorObservation` as Overview and Native HUD (matching `subjectCascadeId`, `dataRevision`, denominator basis, overflow text, and Swarm member summary inside the Context popover).
+- **Passive Implied Quota Cap Readouts (`v1.18.4`):** Keeps the compact 4-pill Top-Bar layout intact by default (D4), appending ` · ~$…` on the `Quota` pill only when `antigravityContextMonitor.showQuotaValue` is enabled. Inside the `Quota`, `Total`, and Composer Ring popovers, displays `5h` and `7d` implied API-equivalent remaining/cap values (`Est. Quota Cap` / `估算等效配额`), provenance and baseline comparison badges, and workload-mix shift notes strictly via Trusted-Types-safe `textContent`.
 - **Split-Pane Focus Preservation (`?focused=` / `%2B`):** Explicitly parses `?focused=` and encoded `%2B` split-pane parameters via a single unified `isInsideUnfocusedPane` helper, and guards overlay trigger `mousedown` with `e.preventDefault()` so clicking pills or rings never steals focus from the active chat composer.
 - **Zero Streaming Reflow Churn:** Narrows `MutationObserver` scope to skip streaming assistant message body mutations; uses `250ms` hover-intent before opening popovers and `350ms` sibling grace for instant cross-pill switching across the 4 TopBar views (`Quota`, `Context`, `Speed`, `Total`).
 - **Layout, Accessibility & Presets:** Top Layer popovers (`popover="manual"`) escape host stacking contexts; inline Windows WCO `computeWcoInsetPx(false) === 0` avoids blank gaps; adds `compact` / `normal` / `large` font-size presets (`cdpOverlayFontSize`), high-contrast palette toggle (`cdpOverlayHighContrast`), localized `aria-label` attributes, and honest `0%` / `—` rendering (never mislabeling unknown readings as `Healthy`).

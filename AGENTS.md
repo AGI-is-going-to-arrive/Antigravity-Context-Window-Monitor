@@ -83,7 +83,7 @@ If the user also uses **Antigravity IDE**:
 #### (e) Optional Commands (Uninstall, `agy` CLI `statusLine` & Opt-In CDP Launcher)
 
 - **Uninstall App Plugin:** `node scripts/install-app-plugin.mjs --uninstall`
-- **Opt-In Read-Only `agy` CLI `statusLine`:** Configure `~/.gemini/antigravity-cli/settings.json` to run `node ~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs` (supports `--currency <10 codes incl. CAD>`, `--basis <compaction|native>`, `--no-color`, `--max-width`). Pure stdin reader (`64 KB` / `1500 ms` caps); never falls back to unrelated App sessions.
+- **Opt-In Read-Only `agy` CLI `statusLine`:** Configure `~/.gemini/antigravity-cli/settings.json` to run `node ~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs` (supports `--currency <10 codes incl. CAD>`, `--basis <compaction|native>`, `--show-quota-value`, `--no-color`, `--max-width`). Pure stdin reader (`64 KB` / `1500 ms` caps); never falls back to unrelated App sessions.
 - **1-Click Zero-Patch Persistent CDP Launcher (strictly opt-in, auto-update proof):** `node scripts/install-app-plugin.mjs --setup-cdp-launcher` (remove via `--remove-cdp-launcher`; also in **Settings → Overlays & CDP** alongside **Reveal in Finder / Explorer / Folder**). Zero modifications to `/Applications/Antigravity.app` or `app.asar`:
   - **macOS:** `/Applications/Antigravity (CDP).app` (falls back to `~/Applications/Antigravity (CDP).app` and cleans up stale duplicates), `CDP`-badged native `.icns`, foreground-activated confirmation dialog with **`Cancel` as the default button**, Automation TCC fallback alert, and race-free 15s teardown wait *(drag `Antigravity (CDP).app` from Finder onto the Dock — do NOT click "Options → Keep in Dock" on the running Antigravity icon)*.
   - **Windows:** OneDrive-aware Desktop & Start Menu direct `.lnk` shortcuts pointing to `Antigravity.exe --remote-debugging-port=0` with a `CDP`-badged `.ico` (native Pin to Taskbar, zero CMD flash, auto-cleaning legacy `launch-antigravity-cdp.cmd`).
@@ -167,7 +167,7 @@ node scripts/install-app-plugin.mjs --status --check-remote
 #### (e) 卸载、可选 `agy` CLI `statusLine` 与可选 CDP 启动器
 
 - **卸载 App 插件：** `node scripts/install-app-plugin.mjs --uninstall`
-- **可选只读 `agy` CLI `statusLine`：** 在 `~/.gemini/antigravity-cli/settings.json` 中配置执行 `node ~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`（支持 `--currency <含 CAD 共 10 币种>`、`--basis <compaction|native>`、`--no-color`、`--max-width`；严格 64 KB / 1500 ms 只读 stdin，绝不回退无关 App 会话）。
+- **可选只读 `agy` CLI `statusLine`：** 在 `~/.gemini/antigravity-cli/settings.json` 中配置执行 `node ~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`（支持 `--currency <含 CAD 共 10 币种>`、`--basis <compaction|native>`、`--show-quota-value`、`--no-color`、`--max-width`；严格 64 KB / 1500 ms 只读 stdin，绝不回退无关 App 会话）。
 - **一键零魔改持久化 CDP 启动器（严格按需开启，免疫自动更新丢参）：** `node scripts/install-app-plugin.mjs --setup-cdp-launcher`（移除可用 `--remove-cdp-launcher`，也可在**设置 → 悬浮层与 CDP** 一键生成与定位）。零修改 `/Applications/Antigravity.app` 与 `app.asar`：
   - **macOS：** 优先生成 `/Applications/Antigravity (CDP).app`（无写权限时回退 `~/Applications/Antigravity (CDP).app` 并清理另一目录旧副本），附带原生 `CDP` 图标角标、前台激活确认框且**默认按钮为「取消（`Cancel`）」**（防止误按回车）、自动化权限回退提示及 15 秒无竞态退出等待*（如需固定到程序坞，请从访达将 `Antigravity (CDP).app` 拖入程序坞，切勿对运行中的原图标点「选项 → 在程序坞中保留」）*。
   - **Windows：** 适配 OneDrive 的桌面与开始菜单直连 `.lnk` 快捷方式（直接指向 `Antigravity.exe --remote-debugging-port=0` 与 `CDP` 角标 `.ico`，原生固定任务栏、零 CMD 黑框，自动清理旧 `.cmd`）。

@@ -1,8 +1,8 @@
 # Antigravity Context Window Monitor
 
-See how much context a conversation has left in Antigravity App and IDE. Inspect individual model calls, follow swarm members, compare cache usage and reference costs, and check when your 5-hour and weekly quotas reset. You can also show context usage in the `agy` CLI status line.
+See how much context a conversation has left in Antigravity App and IDE. Inspect individual model calls, follow swarm members, compare cache usage and reference costs, and check 5-hour and weekly quota reset times alongside passive API-equivalent quota cap estimates (`Est. API-Eqv Cap`). You can also show context and quota usage in the `agy` CLI status line.
 
-[中文文档](readme_CN.md) · [Install](#3-step-install--upgrade) · [AI agent instructions](AGENTS.md) · [Interface gallery](#interface-gallery) · [v1.18.3 release notes](docs/releases/1.18.3.md) · [Changelog](CHANGELOG.md)
+[中文文档](readme_CN.md) · [Install](#3-step-install--upgrade) · [AI agent instructions](AGENTS.md) · [Interface gallery](#interface-gallery) · [v1.18.4 release notes](docs/releases/1.18.4.md) · [Changelog](CHANGELOG.md)
 
 **English walkthrough · 54 seconds**
 
@@ -55,13 +55,13 @@ Reload the IDE window (`Developer: Reload Window`). Open the panel anytime with 
 ### 3. Optional Opt-In Enhancements (Zero Binary Patching)
 
 - **Persistent CDP Overlays (App, default `OFF`):** Core Sidecar and Native HUD work without CDP. First-open Overview displays a dismissible **Overlays & CDP Quick Setup** banner, and **Settings → Overlays & CDP** provides 1-click **Create Persistent Launcher** (or run `node scripts/install-app-plugin.mjs --setup-cdp-launcher`). See [docs/cdp-overlays.md](docs/cdp-overlays.md).
-- **Opt-In `agy` CLI `statusLine`:** Point `~/.gemini/antigravity-cli/settings.json` at `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`. See [docs/telemetry-and-pricing.md](docs/telemetry-and-pricing.md).
+- **Opt-In `agy` CLI `statusLine`:** Point `~/.gemini/antigravity-cli/settings.json` at `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs` (pass `--show-quota-value` for implied quota values). See [docs/telemetry-and-pricing.md](docs/telemetry-and-pricing.md).
 
-## Highlights in v1.18.3
+## Highlights in v1.18.4
 
-**Recent Activity** resumes from the latest steps when a long session exceeds the RPC response limit. The **Global Rules** editor detects all four standalone global rules locations and asks you to reload if the selected file changes before you save. Shared quotas remain visible when the model picker has no entries for them.
+**Models & Quotas**, **Overview**, **Usage & Cost** (**Plan ROI**), ambient HUD/CDP overlays, and the IDE status bar now estimate each shared pool's passive 5-hour and weekly API-equivalent capacity (`Est. API-Eqv Cap`) from local token rates and IEEE-754 quota float burn, with rolling historical medians, 1-click **Pin / Unpin Baseline**, cache/model **Workload Mix Shift** notes, optional `~$` badges (`showQuotaValue` / `statusBar.showQuotaValue`), and official **`agy usage --json`** (`agy >= 1.5.23`) fallback + 1-click calibration. Multi-step tool-use turns now count every LLM call accurately ([Issue #89](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/89)), and **Model Calls** fixes 7-day subagent reset leaks, normalizes raw model slugs, shows full `YYYY-MM-DD HH:mm:ss` timestamps, and adds a **Current Cycle / Today** scope toggle.
 
-See [v1.18.2](docs/releases/1.18.2.md) for the single set of shared quota cards, and [v1.18.1](docs/releases/1.18.1.md) for post-compaction readings, swarm refresh and reference cost fixes.
+See [v1.18.3](docs/releases/1.18.3.md) for Recent Activity tail recovery and four-path Global Rules detection, and [v1.18.0](docs/releases/1.18.0.md) for Swarm live tracking and the 6-tab shell.
 
 ## Interface gallery
 
@@ -121,7 +121,7 @@ Open the context ring or the quota indicator for details while you work in the c
 | --- | --- | --- |
 | **Context Pressure** | Healthy `<65%` · Elevated `65%–79%` · High `>=80%` · Overflow `>100%` | Use **Handoff v2** or `/compact`; `200k` tick is a standard API reference marker, not an extra subscription fee |
 | **Prompt Cache / 5m TTL** | Measured: Warm `>=70%` · Partial `10%–69%` · Cold `<10%`; TTL warn `>=180s`, expire `>=300s` | Local TTL is an idle-timer heuristic; check possible miss causes (model switch, idle gap, compaction) |
-| **Model Quota Pools** | Healthy `>=50%` · Caution `20%–49%` · Critical `<20%` (alert threshold default `20%`) | Switch `5h` / `7d` / **Lower remaining quota** and `remaining` / `used`; weekly forecast requires `>=2` active hours across `>=2` days |
+| **Model Quota Pools** | Healthy `>=50%` · Caution `20%–49%` · Critical `<20%`; `Est. API-Eqv Cap` preliminary at `>=1%` burn, calibrated at `>=5%` | Switch `5h` / `7d` / **Lower remaining quota** and `remaining` / `used`, pin a baseline, or click **Calibrate via `agy usage`** |
 | **`reloadRequired` After Upgrade** | On-disk plugin version/buildId differs from running Sidecar | Open `customization://antigravity-context-monitor` and toggle **Off → On** (never force-quit Antigravity) |
 | **`CDP Inactive` / `host_missing_flag`** | Opt-in CDP overlays enabled without `--remote-debugging-port` | Use **Create Persistent Launcher** in **Settings → Overlays & CDP**, quit cleanly (`Cmd+Q` + ~5s wait on macOS), relaunch, click **Recheck CDP** |
 | **Huge Session / `Unattributed`** | `>50 MB` / `>1,200`-step conversations or pre-v1.18 rows without workspace tags | The monitor reads a bounded tail of oversized histories. **Unattributed** groups older calls that have no workspace tag. |

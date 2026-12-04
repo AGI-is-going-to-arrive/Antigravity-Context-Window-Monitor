@@ -1,8 +1,8 @@
 # Antigravity 上下文窗口监控
 
-在 Antigravity App 和 IDE 中查看当前会话还剩多少上下文。你可以逐次查看模型调用、跟踪子智能体、核对缓存与参考费用，也可以查看 5 小时和每周配额的重置时间。`agy` CLI 用户还可以在终端状态行查看上下文用量。
+在 Antigravity App 和 IDE 中查看当前会话还剩多少上下文。你可以逐次查看模型调用、跟踪子智能体、核对缓存与参考费用，并查看 5 小时和每周配额的重置时间与被动推算的**估算 API 等效配额**（`Est. API-Eqv Cap`）。`agy` CLI 用户还可以在终端状态行查看上下文与配额读数。
 
-[English](README.md) · [安装与升级](#三步安装与升级) · [AI 安装指引](AGENTS.md#中文) · [界面实景](#界面实景) · [v1.18.3 发布说明](docs/releases/1.18.3.md#中文) · [变更日志](CHANGELOG.md#1183-中文)
+[English](README.md) · [安装与升级](#三步安装与升级) · [AI 安装指引](AGENTS.md#中文) · [界面实景](#界面实景) · [v1.18.4 发布说明](docs/releases/1.18.4.md#中文) · [变更日志](CHANGELOG.md#1184-中文)
 
 **中文演示 · 54 秒**
 
@@ -55,13 +55,13 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 ### 3. 按需开启的可选增强（零二进制修改）
 
 - **持久化 CDP 悬浮层（App 端，默认关闭）：** 核心侧边面板与原生 HUD 完全无需 CDP。App 首次打开概览页会展示可关闭的**悬浮层与 CDP 引导**横幅，且 App 端**设置 → 悬浮层与 CDP** 提供**一键生成持久化启动器**（或运行 `node scripts/install-app-plugin.mjs --setup-cdp-launcher`），详见 [CDP 悬浮层指南](docs/zh/cdp-overlays.md)。
-- **可选只读 `agy` CLI `statusLine`：** 在 `~/.gemini/antigravity-cli/settings.json` 中指向 `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`，详见 [CLI 状态行与遥测指南](docs/zh/telemetry-and-pricing.md)。
+- **可选只读 `agy` CLI `statusLine`：** 在 `~/.gemini/antigravity-cli/settings.json` 中指向 `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`（可附加 `--show-quota-value` 显示等效配额值），详见 [CLI 状态行与遥测指南](docs/zh/telemetry-and-pricing.md)。
 
-## v1.18.3 更新亮点
+## v1.18.4 更新亮点
 
-长会话超过 RPC 响应上限时，**最近操作**从最新步骤恢复更新。**全局规则**编辑器识别四个独立规则文件位置。如果保存前选中的文件发生变化，编辑器会提示重新加载。模型列表缺失时，仍可查看宿主提供的共享配额。
+**模型与配额**、**概览**、**用量与费用**（**套餐回本对比**）、原生 HUD / CDP 悬浮层与 IDE 状态栏现支持按本地 Token 参考单价与 IEEE-754 浮点配额消耗被动推算 5 小时与每周**估算 API 等效配额**，内置滚动历史中位数、一键**固定 / 取消固定基线**、缓存/模型**调用结构变化**归因、可选精简金额显示（`showQuotaValue` / `statusBar.showQuotaValue`）以及官方 **`agy usage --json`**（`agy >= 1.5.23`）低频兜底与一键校准。同时修复多步工具调用漏计（[Issue #89](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/89)），并在**模型调用**页解决 7 天子智能体旧记录残留、归一化原始模型名称、统一 `YYYY-MM-DD HH:mm:ss` 完整时间戳及新增**当前周期 / 今日**范围筛选。
 
-共享配额卡去重见 [v1.18.2](docs/releases/1.18.2.md#中文)。压缩后的上下文读数、子成员刷新和参考费用修复见 [v1.18.1](docs/releases/1.18.1.md#中文)。
+长会话「最近操作」恢复与四路径全局规则探测见 [v1.18.3](docs/releases/1.18.3.md#中文)，多智能体实时跟踪与 6 主标签页见 [v1.18.0](docs/releases/1.18.0.md#中文)。
 
 ## 界面实景
 
@@ -121,7 +121,7 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 | --- | --- | --- |
 | **上下文压力** | 正常 `<65%` · 偏高 `65%–79%` · 高压 `>=80%` · 溢出 `>100%` | 使用**交接指令 v2** 或 `/compact`；`200k` 刻度仅为标准 API 参考线，非订阅额外扣费 |
 | **提示词缓存 / 5m TTL** | 实测：热缓存 `>=70%` · 部分 `10%–69%` · 冷启动 `<10%`；TTL 预警 `>=180s`、过期 `>=300s` | 本地 TTL 属空闲计时启发式；结合模型切换、空闲间隔或压缩排查可能未命中原因 |
-| **模型配额池** | 充裕 `>=50%` · 偏低 `20%–49%` · 紧张 `<20%`（默认预警阈值 `20%`） | 可切换 `5h`/`7d`/**按剩余较少的窗口** 与 `剩余`/`已用`；周活跃预测需跨 `>=2` 天且累计 `>=2` 活跃小时 |
+| **模型配额池** | 充裕 `>=50%` · 偏低 `20%–49%` · 紧张 `<20%`；估算等效配额在消耗 `>=1%` 起初步显示、`>=5%` 实测校准 | 可切换 `5h`/`7d`/**按剩余较少的窗口** 与 `剩余`/`已用`，固定参考基线或点击**通过 `agy usage` 校准配额** |
 | **升级后提示 `reloadRequired`** | 磁盘已安装版本/buildId 与运行中 Sidecar 不同 | 打开 `customization://antigravity-context-monitor` 将插件**关闭再重新开启**（严禁强杀宿主） |
 | **`CDP 未就绪` / `host_missing_flag`** | 已开启可选 CDP 悬浮层但宿主未带 `--remote-debugging-port` | 在**设置 → 悬浮层与 CDP** 一键生成持久化启动器，完全退出宿主（macOS `Cmd+Q` 后等约 5 秒）重启并点击「重新检测」 |
 | **超大对话 / `未归属`** | `>50 MB` 或 `>1,200` 步超长对话，或 v1.18 前缺少工作区归属记录 | 插件会读取超大会话末尾的一段记录。缺少工作区标记的历史调用列在**未归属**中。 |

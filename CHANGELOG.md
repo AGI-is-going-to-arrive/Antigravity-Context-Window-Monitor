@@ -4,6 +4,28 @@
 >
 > **v1.17.11 及更早版本**的完整历史记录已归档保留于 [docs/CHANGELOG_ARCHIVE.md](docs/CHANGELOG_ARCHIVE.md)。
 
+## [1.18.4] - 2026-12-04
+
+### English
+
+- **Passive 5h & Weekly Implied Quota Cap Estimation (`Est. API-Eqv Cap`):** Estimates each shared pool's API-equivalent capacity and remaining/used value from local token rates and IEEE-754 `RetrieveUserQuotaSummary` float burn (`>=1%` preliminary, `>=5%` calibrated, with automatic historical-median and pinned-baseline fallback at `100%`), guarded against `100%` plateaus, `0%` AI Credit overages, offline/multi-device drops, and BYOK/unpriced calls. Includes 1-click **Pin / Unpin Baseline**, cache/model **Workload Mix Shift** attribution, 10-currency + custom FX + privacy mask support, and optional `~$` readouts across Overview, Models & Quotas (**Cycle Quota History**), Usage & Cost (**Plan ROI**), Account Popover, `/context`, Native HUD (`showQuotaValue`), CDP Overlays, IDE Status Bar (`statusBar.showQuotaValue`), and `agy-statusline.mjs` (`--show-quota-value`).
+- **Official `agy usage --json` (`agy >= 1.5.23`) Integration:** Shared camelCase/snake_case quota parser, non-blocking low-frequency (`>=5m`) automatic fallback when no Language Server quota summary is reachable, and 1-click **Calibrate via `agy usage`** (`10s` cooldown) with `unverified_cli` multi-account isolation.
+- **Multi-Step Tool-Use Ledger Fix ([Issue #89](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/89)):** Replaced bare `executionId` deduplication across `GMTracker`, `DailyLedger`, `DailyStore`, `DurableState` 3-way merge, and `CliUsageScanner` (`.db`/`.jsonl`) with step-anchor keys (`exec:<id>|step:<minStep>`) and zero-double-count `v1.18.3 -> v1.18.4` upgrade migration so Today's Ledger, Recorded Local Total, Today/Cumulative Cost, Subscription Plan ROI, and Calendar count every step call accurately.
+- **Call-Log Reset Archival, Friendly Model Names & Full Timestamps:** Fixed 7-day subagent call leaks after pool resets (`M530` `gemini-4-hydrogen-tiered-high` `/teamwork` calls, restored `lifetimeCalls` baselines, and undated call bounds), normalized raw `responseModel` slugs across Recent Model Calls / Sessions / Status Bar, expanded catalog specs (`M50`, `M198`, `M530`/`M531`, `M578`, `M322`, `GEMINI_2_5_FLASH*`, `claude-opus-4-6`, `gpt-oss-120b`), standardized timestamps to `YYYY-MM-DD HH:mm:ss`, and added the **Current Cycle / Today** vs **All Retained History** scope toggle.
+
+[Release notes](docs/releases/1.18.4.md)
+
+<a id="1184-中文"></a>
+
+### 中文
+
+- **被动 5 小时与每周估算 API 等效配额（`估算 API 等效配额`）：** 基于本地 Token 参考单价与 `RetrieveUserQuotaSummary` IEEE-754 浮点配额消耗被动推算共享配额池总等效配额与剩余/已用价值（已用 `>=1%` 显示初步估算、`>=5%` 显示当前周期实测，`100%` 未消耗时自动回退滚动历史中位数或固定基线），内置 `100%` 平台期、`0%` 超量积分冻结、离线/多设备扣减与 BYOK/未定价调用守卫。支持一键**固定 / 取消固定基线**、缓存与模型**调用结构变化**归因、10 币种 + 自定义汇率 + 隐私遮罩，覆盖概览、模型与配额（可折叠**配额周期历史记录**）、用量与费用（**套餐回本对比**）、顶栏账号浮层、`/context` 报告、原生 HUD（`showQuotaValue`）、CDP 悬浮层、IDE 状态栏（`statusBar.showQuotaValue`）及 `agy-statusline.mjs`（`--show-quota-value`）。
+- **官方 `agy usage --json`（`agy >= 1.5.23`）集成：** 共享驼峰/下划线配额解析器，在语言服务器配额不可达时提供非阻塞低频（`>=5m`）自动兜底，并支持 `10s` 冷却的一键**通过 `agy usage` 校准配额**与多账号 `unverified_cli` 隔离。
+- **多步工具调用账本漏计修复（[Issue #89](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/89)）：** 将 `GMTracker`、`DailyLedger`、`DailyStore`、`DurableState` 三方合并与 `CliUsageScanner`（`.db`/`.jsonl`）的去重键升级为步骤锚点键（`exec:<id>|step:<minStep>`），配合 `v1.18.3 -> v1.18.4` 零重复计数平滑迁移，确保今日账本、本地已记录总计、今日/累计费用、套餐回本与日历完整统计多步调用。
+- **模型调用 7 天残留修复、友好模型名与完整时间戳：** 修复目录专属模型（如 `M530` `/teamwork` 子智能体调用）、恢复态 `lifetimeCalls` 基线与无日期调用边界在配额重置后的残留问题；统一将原始 `responseModel` 标识归一化为友好名称并补齐 `M50`、`M198`、`M530`/`M531`、`M578`、`M322`、`GEMINI_2_5_FLASH*`、`claude-opus-4-6`、`gpt-oss-120b` 目录规格；全局时间戳统一为 `YYYY-MM-DD HH:mm:ss`（窄栏双行自适应），并新增**当前周期 / 今日**与**全部留存记录**范围切换。
+
+[中文发布说明](docs/releases/1.18.4.md#中文)
+
 ## [1.18.3] - 2026-11-30
 
 ### English
@@ -110,27 +132,6 @@
   - 修复压缩桥接/脚本注入中的 `$&`/`$$` 替换破坏；彻底校准 Light / Dark / HC / HC-Light 主题极性（含 `oklch`/`hsl`/`color()` 与 SDK 仅传主题名事件）；新增 IDE 面板级 24 字节加密 Nonce IPC（`__ACM_CONSUME_HOST_NONCE__` 一次性自销毁 `<script>`），彻底修复悬停摘要重复点击二级标签跳转失效。
   - 加固 Standalone 一次性配对鉴权、按窗口 fail-closed 隐私遮罩与 App/IDE 模型调用 `[Redacted]` 对齐（含 `sessionStorage` 重载续遮罩）、日历原型污染与遮罩 Swarm HMAC 对齐、`DurableState.flush()` 并发保留与崩溃空锁回收、PID 归属回环发现（`::1`/`127.0.0.1`）、零运行时依赖 `esbuild` + Brotli-11 静态文本压缩、`256×256` `assets/icon.png` 与中英 WebP 界面画廊。详见 [docs/releases/1.18.0.md#中文](docs/releases/1.18.0.md#中文)。
 
-## [1.17.11] - 2026-11-27
-
-- **Three-Platform Badged Persistent CDP Launcher:** macOS `/Applications/Antigravity (CDP).app` priority with stale cleanup & centered native `CDP` icon badge; Windows OneDrive-aware direct `.lnk` shortcuts + `.ico` badge (zero CMD flash, native Taskbar pin); Linux standard/Snap/AppImage detection, non-killing conflict notice, and `CDP` SVG badge.
-- **Cross-Session Context Jump Fix & Unified Rich Popover Engine:** Clean `0%` brand-new conversation startup (`hostPending`), Swarm worktree isolation, atomic `telemetryRefreshSeq`, Hub `focusConversation` sync, body-level `#acmRichTipPopover` retiring clipped CSS `[data-tooltip]::after`, and interactive Context Breakdown Top-3 drawer + 4-theme palette.
-- Details: [docs/releases/1.17.11.md](docs/releases/1.17.11.md) · [Archive](docs/CHANGELOG_ARCHIVE.md#11711---2026-11-27)
-
-## [1.17.10] - 2026-11-26
-
-- Fixed Windows Antigravity 2.35.2 inline TopBar WCO ~146px blank gap (`computeWcoInsetPx(false) === 0`), hardened `fixed` WCO boundary guards & `geometrychange` tracking, row-accurate inline right-chrome budgeting, empty Row-1 WCO cutout fallthrough, and idempotent `anchor.before` normalization (thanks `@Number444`, Issue #77).
-- Details: [docs/releases/1.17.10.md](docs/releases/1.17.10.md) · [Archive](docs/CHANGELOG_ARCHIVE.md#11710---2026-11-26)
-
-## [1.17.9] - 2026-11-25
-
-- Rebuilt Top-Right Status Bar 4-tier anchoring, promoted overlay popovers to Chromium Top Layer (`popover="manual"`) with live sidebar-safe clamping, anchored Composer Context Ring strictly left of `Turbo` (blacklisting `This Computer` metadata bar), and prevented HTTPS Hub self-exclusion.
-- Details: [docs/releases/1.17.9.md](docs/releases/1.17.9.md) · [Archive](docs/CHANGELOG_ARCHIVE.md#1179---2026-11-25)
-
-## [1.17.8] - 2026-11-25
-
-- Added Top-Right Status Bar dedicated 4-view popover (`Quota` / `Context` / `Speed` / `Total`) with 8 live telemetry fields, local `HH:MM:SS` clock, context-aware `Open Panel` routing, macOS foreground dialog + TCC fallback, and one-click `Reveal in Finder / Explorer / Folder`.
-- Details: [docs/releases/1.17.8.md](docs/releases/1.17.8.md) · [Archive](docs/CHANGELOG_ARCHIVE.md#1178---2026-11-25)
-
 ---
 
-*For **v1.17.7 through v1.0.0** (idle-backoff & ETag fixes, 52-week multi-source Calendar, App Sidecar debut, Orchestrator attribution, and IDE history), see [docs/CHANGELOG_ARCHIVE.md](docs/CHANGELOG_ARCHIVE.md).*
+*For **v1.17.11 through v1.0.0** (3-platform badged persistent CDP launchers, Top Layer 4-view popovers, Windows WCO fixes, idle-backoff & ETag caching, 52-week multi-source Calendar, App Sidecar debut, Orchestrator attribution, and IDE history), see [docs/CHANGELOG_ARCHIVE.md](docs/CHANGELOG_ARCHIVE.md).*

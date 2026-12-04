@@ -2,15 +2,15 @@
 
 本文档说明 Antigravity Context Window Monitor 的源码组织方式、模块职责以及依赖关系。
 
-1.18.1 的 App 和 IDE 共用监控面板、轨迹采集与计价引擎。下表列出近期修复涉及的主要模块。后文保留早期版本的实现背景与历史验证结果。[架构](zh/architecture.md) · [产品规格](zh/product.md) · [设计规范](zh/design.md)
+1.18.4 的 App 和 IDE 共用监控面板、轨迹采集、计价账本与被动等效配额估算引擎。下表列出近期新增与修复涉及的主要模块。后文保留早期版本的实现背景与历史验证结果。[架构](zh/architecture.md) · [产品规格](zh/product.md) · [设计规范](zh/design.md)
 
 | 模块 | 作用 |
 | --- | --- |
-| `src/tracker.ts`、`src/context-breakdown.ts` | 区分主模型用量和摘要模型用量，识别压缩后等待实测的上下文，支持仅取到轨迹末尾时的估算。 |
-| `src/gm/tracker.ts`、`src/gm/parser.ts` | 按轨迹修订重读 IDLE 会话，在有限步骤范围内核对缺少时间的成员调用，并保留未能确定的时间。 |
-| `src/extension.ts`、`src/app/sidecar-runtime.ts` | 分别为 IDE 与 App 发布当前窗口所选对象的读数、成员信息与今日费用。 |
-| `src/pricing-store.ts`、`src/pricing-panel.ts` | 按模型实际用量和账本日期重算费用，处理严格计价、自定义单价与旧格式已结算记录。 |
-| `src/webview-document.ts` | 构建两端共享的六标签面板及关于页，将真实账本日期传给费用视图。 |
+| `src/core/quota-cap-estimator.ts`、`src/core/quota-cap-runtime.ts` | 纯本地被动推算 5 小时与每周估算 API 等效配额（`Est. API-Eqv Cap`），内置六重防失真守卫、固定基线对比、缓存/模型调用结构归因与跨端三方合并。 |
+| `src/core/agy-usage-cli.ts`、`src/tracker.ts` | 兼容语言服务器驼峰与官方 `agy usage --json`（`agy >= 1.5.23`）下划线配额格式，提供 `>=5m` 低频自动兜底、`10s` 手动校准与多账号 `unverified_cli` 隔离。 |
+| `src/gm/tracker.ts`、`src/daily-ledger.ts`、`src/durable-state.ts` | 采用步骤锚点键 `exec:<id>\|step:<minStep>` 与 `v1.18.3 -> v1.18.4` 零重复认领迁移修复多步工具调用漏计（#89），并修复目录专属模型配额重置归档与无日期调用时间边界。 |
+| `src/models.ts`、`src/activity-panel.ts`、`src/webview-helpers.ts` | 归一化原始 `responseModel` 显示名称，补齐 `M50`/`M198`/`M530`/`M531`/`M578`/`M322` 等规格与别名，统一 `YYYY-MM-DD HH:mm:ss` 时间戳并提供当前周期 / 全部留存记录切换。 |
+| `src/extension.ts`、`src/app/sidecar-runtime.ts`、`src/webview-document.ts` | 分别为 IDE 与 App 发布当前窗口所选对象的观测读数、估算等效配额汇总、成员信息与今日费用，构建两端共享的六标签面板及关于页。 |
 
 ---
 
@@ -596,7 +596,7 @@ npm run test:watch
 npm run package
 ```
 
-在 Antigravity IDE 命令面板中执行 `Extensions: Install from VSIX...`，选择 `dist/antigravity-context-monitor-1.18.3.vsix` 后重载窗口（命令行：`antigravity-ide --install-extension dist/antigravity-context-monitor-1.18.3.vsix --force`）。对于 Antigravity App 插件，可运行 `node scripts/package-app-plugin.mjs --app-only && node scripts/install-app-plugin.mjs --install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`（或使用 `AGENTS.md` 中的 `--from-github` / `--upgrade` 一键命令）。命令面板快捷键为 Windows/Linux 的 `Ctrl+Shift+P`、macOS 的 `Cmd+Shift+P`。
+在 Antigravity IDE 命令面板中执行 `Extensions: Install from VSIX...`，选择 `dist/antigravity-context-monitor-1.18.4.vsix` 后重载窗口（命令行：`antigravity-ide --install-extension dist/antigravity-context-monitor-1.18.4.vsix --force`）。对于 Antigravity App 插件，可运行 `node scripts/package-app-plugin.mjs --app-only && node scripts/install-app-plugin.mjs --install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`（或使用 `AGENTS.md` 中的 `--from-github` / `--upgrade` 一键命令）。命令面板快捷键为 Windows/Linux 的 `Ctrl+Shift+P`、macOS 的 `Cmd+Shift+P`。
 
 测试文件位于 `tests/`，仅供 Vitest 与本地浏览器/原生验收使用，不会被打包到 VSIX 或 App 插件包中。
 
