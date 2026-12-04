@@ -190,11 +190,12 @@ function shouldDeferInFlightTrailingCall(call: GMCallEntry): boolean {
     if (call.outputTokens <= 0 && call.thinkingTokens <= 0 && call.responseTokens <= 0) {
         return true;
     }
-    // Defer `nostep` execution calls while RUNNING because `computeGMCallFingerprint` embeds
-    // token counts and would trigger a false BRANCH REWIND once `stepIndices` or final tokens arrive.
+    // Defer missing-`executionId` (`archive|...`) and `nostep` (`exec:<id>|nostep|...`) calls while
+    // RUNNING because `computeGMCallFingerprint` embeds mutable token counts and would trigger a false
+    // BRANCH REWIND / duplicate row once `stepIndices` or final streaming tokens arrive (#39.3).
     // Step-qualified `exec:<id>|step:<s>` calls carry a stable identity and reconcile upward deltas via
     // `DailyLedger.reconcileRecordedCalls`.
-    if (call.executionId && extractValidStepAnchor(call.stepIndices) === null) {
+    if (!call.executionId || extractValidStepAnchor(call.stepIndices) === null) {
         return true;
     }
     return false;
@@ -428,6 +429,12 @@ export class GMTracker {
     #currentAccountEmail = '';
     /** Persistent map: executionId -> accountEmail. Survives cache overwrites from re-fetches. */
     #callAccountMap = new Map<string, string>();
+    /** Multi-account provenance tracking so post-switch historical hydrations are flagged `accountInferred` (#39.8). */
+    #hasSwitchedAccount = false;
+    #accountSwitchedAtMs = 0;
+    #preSwitchMaxCallMs = 0;
+    #preSwitchStepCounts = new Map<string, number>();
+    #runningUnderCurrentAccount = new Set<string>();
     /** Per-account+model ISO cutoffs: key="email|normalizedModel" — calls before cutoff are excluded */
     private _archivedAccountModelCutoffs = new Map<string, string>();
     /** Per-account+model exact archival coverage: when present, prefer archivedCallIds
@@ -613,6 +620,9 @@ export class GMTracker {
             const wasRunning = this._lastRunningStatus.get(t.cascadeId) === true;
             const isRunning = t.status === 'CASCADE_RUN_STATUS_RUNNING';
             this._lastRunningStatus.set(t.cascadeId, isRunning);
+            if (isRunning && this.#currentAccountEmail) {
+                this.#runningUnderCurrentAccount.add(t.cascadeId);
+            }
             const justBecameIdle = wasRunning && !isRunning;
 
             const revision = `${t.trajectoryId || ''}|${t.lastModifiedTime || ''}`;
@@ -722,6 +732,7 @@ export class GMTracker {
                 // v1.17.6: changed from cascadeId:arrayIndex to identity-based keys
                 // to prevent stale account tags after extension restart when the
                 // API returns the same calls at different array positions.
+                const willBeStartupBaselined = this.#pendingStartupBaselines.has(t.cascadeId);
                 for (let i = 0; i < calls.length; i++) {
                     const c = calls[i];
                     const key = c.executionId
@@ -736,14 +747,34 @@ export class GMTracker {
                     if (known) {
                         // Already tracked — restore original account
                         c.accountEmail = known;
+                        c.accountInferred = false;
                         // Migrate legacy key to new step-qualified key
                         if (!this.#callAccountMap.has(key)) {
                             this.#callAccountMap.set(key, known);
                         }
                     } else if (this.#currentAccountEmail) {
-                        // New call — tag with current active account
+                        // Tag with current active account, flagging post-switch historical hydrations (#39.8)
+                        const callMs = c.createdAt && isValidCallTimestamp(c.createdAt)
+                            ? Date.parse(c.createdAt)
+                            : NaN;
+                        const preSwitchSteps = this.#preSwitchStepCounts.get(t.cascadeId);
+                        const isSyntheticClockLiveTurn = this.#preSwitchMaxCallMs > 0
+                            && this.#accountSwitchedAtMs - this.#preSwitchMaxCallMs > 86_400_000
+                            && Number.isFinite(callMs)
+                            && callMs > this.#preSwitchMaxCallMs
+                            && (isRunning || justBecameIdle || this.#runningUnderCurrentAccount.has(t.cascadeId));
+                        const inferredPostSwitch = this.#hasSwitchedAccount && (
+                            !Number.isFinite(callMs)
+                            || willBeStartupBaselined
+                            || (preSwitchSteps !== undefined && t.stepCount <= preSwitchSteps)
+                            || (this.#accountSwitchedAtMs > 0 && callMs < this.#accountSwitchedAtMs && !isSyntheticClockLiveTurn)
+                            || (this.#accountSwitchedAtMs === 0 && !isRunning && !justBecameIdle && !this.#runningUnderCurrentAccount.has(t.cascadeId))
+                        );
                         c.accountEmail = this.#currentAccountEmail;
-                        this.#callAccountMap.set(key, this.#currentAccountEmail);
+                        c.accountInferred = inferredPostSwitch;
+                        if (!inferredPostSwitch) {
+                            this.#callAccountMap.set(key, this.#currentAccountEmail);
+                        }
                     }
                 }
 
@@ -804,6 +835,7 @@ export class GMTracker {
                     totalSteps: t.stepCount,
                     calls,
                     lifetimeCalls: calls.length,
+                    hydrated: true,
                     coveredSteps,
                     coverageRate: t.stepCount > 0 ? coveredSteps / t.stepCount : 0,
                     checkpointSummaries: finalCPs,
@@ -839,6 +871,7 @@ export class GMTracker {
                         totalSteps: t.stepCount,
                         calls: [],
                         lifetimeCalls: 0,
+                        hydrated: false,
                         coveredSteps: 0,
                         coverageRate: 0,
                         checkpointSummaries: [],
@@ -1615,6 +1648,34 @@ export class GMTracker {
                 knownIdentities = this.#ledgerCallIdentities.get(id) || knownIdentities;
             }
 
+            // Clamp stale `_callBaselines` when a hydrated conversation rewound below `baseline`
+            // (including empty rewinds to `0` calls where `lastRecorded` was already `0`, #39.19).
+            const isHydratedConv = conv.hydrated === true || conv.calls.length > 0;
+            if (isHydratedConv && !this.#pendingStartupBaselines.has(id) && baseline > conv.calls.length) {
+                debug.push(`${id.substring(0, 8)}: BASELINE CLAMP bl=${baseline} → ${conv.calls.length}`);
+                baseline = conv.calls.length;
+                conv.lifetimeCalls = conv.calls.length;
+                if (baseline > 0) {
+                    this._callBaselines.set(id, baseline);
+                } else {
+                    this._callBaselines.delete(id);
+                }
+                if (knownIdentities.length > conv.calls.length) {
+                    knownIdentities = knownIdentities.slice(0, conv.calls.length);
+                    this.#ledgerCallIdentities.set(id, knownIdentities);
+                    const surviving = new Set<string>();
+                    for (const ident of knownIdentities) {
+                        if (ident && !isLegacyExecOnlyIdentity(ident)) { surviving.add(ident); }
+                    }
+                    if (surviving.size > 0) {
+                        this.#ledgerAcknowledgedIds.set(id, surviving);
+                    } else {
+                        this.#ledgerAcknowledgedIds.delete(id);
+                    }
+                }
+                revertedSet.add(id);
+            }
+
             if (conv.calls.length === 0) { continue; }
             // Start from whichever is higher: baseline or last recorded position
             let start = Math.max(baseline, lastRecorded);
@@ -2115,26 +2176,24 @@ export class GMTracker {
     }
 
     reset(): void {
-        // Record call baselines: hydrated conversations (`conv.calls.length > 0`) use their current
-        // live call count so a pre-rewind `lifetimeCalls` high-water mark never hides post-midnight calls (#9);
-        // `lifetimeCalls` is ONLY consulted for stripped stubs (`conv.calls.length === 0`).
-        for (const [, conv] of this._cache) {
-            const effectiveCallCount = conv.calls.length > 0
+        // Record call baselines: hydrated conversations (`conv.hydrated === true || conv.calls.length > 0`)
+        // use their current live call count so a pre-rewind `lifetimeCalls` high-water mark or empty
+        // rewind (`calls.length === 0`) never retains stale `_callBaselines` (#9 / #39.19);
+        // `lifetimeCalls` is ONLY consulted for unhydrated stripped stubs (`!isHydrated`).
+        for (const [id, conv] of this._cache) {
+            const isHydrated = conv.hydrated === true || conv.calls.length > 0;
+            const effectiveCallCount = isHydrated
                 ? conv.calls.length
                 : (conv.lifetimeCalls ?? 0);
             if (effectiveCallCount > 0) {
                 this._callBaselines.set(conv.cascadeId, effectiveCallCount);
+            } else if (isHydrated) {
+                this._callBaselines.delete(conv.cascadeId);
             }
-        }
-        // Keep cache entries with stepCount so fetchAll() skips unchanged IDLE
-        // conversations, but clear calls to save memory.
-        for (const [id, conv] of this._cache) {
-            const effectiveCallCount = conv.calls.length > 0
-                ? conv.calls.length
-                : (conv.lifetimeCalls ?? 0);
             this._cache.set(id, {
                 ...conv,
                 calls: [],
+                hydrated: false,
                 lifetimeCalls: effectiveCallCount,
                 coveredSteps: 0,
                 coverageRate: 0,
@@ -2497,6 +2556,7 @@ export class GMTracker {
                 totalSteps: stepCount,
                 calls: savedConv?.calls ? [...savedConv.calls] : [],
                 lifetimeCalls: savedConv?.lifetimeCalls ?? 0,
+                hydrated: Boolean(savedConv?.calls && savedConv.calls.length > 0),
                 coveredSteps: savedConv?.coveredSteps ?? 0,
                 coverageRate: savedConv?.coverageRate ?? 0,
                 checkpointSummaries: savedConv?.checkpointSummaries || [],
@@ -2545,6 +2605,15 @@ export class GMTracker {
             for (const [execId, email] of Object.entries(data.callAccountMap)) {
                 if (typeof email === 'string') {
                     tracker.#callAccountMap.set(execId, email);
+                }
+            }
+        }
+        if (tracker.#currentAccountEmail) {
+            const curNorm = tracker.#currentAccountEmail.trim().toLowerCase();
+            for (const mapped of tracker.#callAccountMap.values()) {
+                if (mapped && mapped.trim().toLowerCase() !== curNorm) {
+                    tracker.#hasSwitchedAccount = true;
+                    break;
                 }
             }
         }
@@ -2677,7 +2746,40 @@ export class GMTracker {
     }
 
     /** Set the current account email. New calls will be tagged with this. */
-    setCurrentAccount(email: string): void {
+    setCurrentAccount(email: string, switchedAtMs?: number): void {
+        const prevNorm = this.#currentAccountEmail.trim().toLowerCase();
+        const nextNorm = (email || '').trim().toLowerCase();
+        let hasDifferentMapped = false;
+        if (nextNorm) {
+            for (const mapped of this.#callAccountMap.values()) {
+                if (mapped && mapped.trim().toLowerCase() !== nextNorm) {
+                    hasDifferentMapped = true;
+                    break;
+                }
+            }
+        }
+        if (nextNorm && ((prevNorm && prevNorm !== nextNorm) || (!prevNorm && hasDifferentMapped))) {
+            this.#hasSwitchedAccount = true;
+            this.#accountSwitchedAtMs = typeof switchedAtMs === 'number' && Number.isFinite(switchedAtMs)
+                ? switchedAtMs
+                : Date.now();
+            let maxCallMs = 0;
+            const stepSnapshot = new Map<string, number>();
+            for (const [cid, conv] of this._cache) {
+                stepSnapshot.set(cid, conv.totalSteps);
+                for (const call of conv.calls) {
+                    if (call.createdAt && isValidCallTimestamp(call.createdAt)) {
+                        const ms = Date.parse(call.createdAt);
+                        if (Number.isFinite(ms) && ms > maxCallMs) {
+                            maxCallMs = ms;
+                        }
+                    }
+                }
+            }
+            this.#preSwitchMaxCallMs = maxCallMs;
+            this.#preSwitchStepCounts = stepSnapshot;
+            this.#runningUnderCurrentAccount.clear();
+        }
         this.#currentAccountEmail = email;
     }
 

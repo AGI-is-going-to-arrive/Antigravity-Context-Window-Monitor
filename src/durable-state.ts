@@ -8,6 +8,7 @@ import {
     addWorkspaceStats,
     addCallToWorkspaceBreakdown,
     collapseLegacyExecRecordedCalls,
+    extractStepAnchorFromCallId,
     isLegacyExecOnlyDedupId,
     legacyRecordedCallMatchesIncoming,
     normalizeWorkspaceKey,
@@ -823,6 +824,9 @@ function toLegacyMatchableRecord(
         cacheReadTokens: toFiniteNumber(call.cacheReadTokens, 0),
         cacheCreationTokens: toFiniteNumber(call.cacheCreationTokens, 0),
         ...(typeof call.createdAt === 'string' ? { createdAt: call.createdAt } : {}),
+        ...(typeof call.execStepOrdinal === 'number' && Number.isSafeInteger(call.execStepOrdinal) && call.execStepOrdinal >= 0
+            ? { execStepOrdinal: call.execStepOrdinal }
+            : {}),
     };
 }
 
@@ -838,19 +842,36 @@ function collapseCrossVersionLedgerCalls(calls: Array<Record<string, unknown>>):
     if (!parsed.some(p => p?.isLegacyExecOnly) || !parsed.some(p => p && !p.isLegacyExecOnly)) {
         return calls;
     }
+    const stepAnchors = normalized.map(c => extractStepAnchorFromCallId(c.callId));
     const claimedTargets = new Set<number>();
     for (let i = 0; i < normalized.length; i++) {
         const lp = parsed[i];
         if (!lp?.isLegacyExecOnly) { continue; }
         let matchIdx = -1;
+        let bestScopeRank = Infinity;
+        let bestOrdRank = Infinity;
+        let bestAnchorRank = Infinity;
         for (let j = 0; j < normalized.length; j++) {
             if (i === j || claimedTargets.has(j)) { continue; }
             const sp = parsed[j];
             if (!sp || sp.isLegacyExecOnly || lp.execId !== sp.execId) { continue; }
             if (lp.scope !== sp.scope && lp.scope !== '' && sp.scope !== '') { continue; }
+            const candOrd = normalized[j].execStepOrdinal;
+            if (typeof candOrd === 'number' && candOrd > 0) { continue; }
             if (legacyRecordedCallMatchesIncoming(normalized[i], normalized[j])) {
-                matchIdx = j;
-                if (lp.scope === sp.scope) { break; }
+                const scopeRank = lp.scope === sp.scope ? 0 : 1;
+                const ordRank = typeof candOrd === 'number' && candOrd >= 0 ? candOrd : Infinity;
+                const anchorRank = stepAnchors[j] ?? Infinity;
+                if (
+                    scopeRank < bestScopeRank
+                    || (scopeRank === bestScopeRank && ordRank < bestOrdRank)
+                    || (scopeRank === bestScopeRank && ordRank === bestOrdRank && anchorRank < bestAnchorRank)
+                ) {
+                    matchIdx = j;
+                    bestScopeRank = scopeRank;
+                    bestOrdRank = ordRank;
+                    bestAnchorRank = anchorRank;
+                }
             }
         }
         if (matchIdx >= 0) {
@@ -1215,6 +1236,26 @@ function chooseRicherRecordedCall(
     localCall: Record<string, unknown>,
 ): Record<string, unknown> {
     const merged = deepClone(diskCall);
+    const tokenKeys = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens'] as const;
+    const dTokens = tokenKeys.map(k => toFiniteNumber(diskCall[k], 0));
+    const lTokens = tokenKeys.map(k => toFiniteNumber(localCall[k], 0));
+    const dCredits = toFiniteNumber(diskCall.credits, 0);
+    const lCredits = toFiniteNumber(localCall.credits, 0);
+    const localDominates = lTokens.every((v, idx) => v >= dTokens[idx]) && lCredits >= dCredits
+        && (lTokens.some((v, idx) => v > dTokens[idx]) || lCredits > dCredits);
+    const diskDominates = dTokens.every((v, idx) => v >= lTokens[idx]) && dCredits >= lCredits
+        && (dTokens.some((v, idx) => v > lTokens[idx]) || dCredits > lCredits);
+    const dTotalTokens = dTokens.reduce((s, v) => s + v, 0);
+    const lTotalTokens = lTokens.reduce((s, v) => s + v, 0);
+    if (localDominates || (!diskDominates && lTotalTokens > dTotalTokens)) {
+        for (let idx = 0; idx < tokenKeys.length; idx++) {
+            merged[tokenKeys[idx]] = lTokens[idx];
+        }
+        merged.credits = Math.max(dCredits, lCredits);
+    } else if (!diskDominates && lCredits > dCredits) {
+        merged.credits = lCredits;
+    }
+
     const diskHasTs = typeof diskCall.createdAt === 'string' && !Number.isNaN(Date.parse(diskCall.createdAt));
     const localHasTs = typeof localCall.createdAt === 'string' && !Number.isNaN(Date.parse(localCall.createdAt));
     if (!diskHasTs && localHasTs) {
@@ -1225,24 +1266,42 @@ function chooseRicherRecordedCall(
     }
     const diskCost = toFiniteNumber(diskCall.estimatedCost, 0);
     const localCost = toFiniteNumber(localCall.estimatedCost, 0);
-    if (diskCost <= 0 && localCost > 0) {
-        merged.estimatedCost = localCost;
+    const maxCost = Math.max(diskCost, localCost);
+    if (maxCost > 0) {
+        merged.estimatedCost = maxCost;
     }
-    if ((typeof merged.ttftSeconds !== 'number' || merged.ttftSeconds <= 0)
-        && typeof localCall.ttftSeconds === 'number' && localCall.ttftSeconds > 0) {
-        merged.ttftSeconds = localCall.ttftSeconds;
+    const diskPriced = diskCost > 0 || diskCall.unpriced !== true;
+    const localPriced = localCost > 0 || localCall.unpriced !== true;
+    if (maxCost > 0 || (diskPriced && localPriced) || (diskCall.unpriced === true && localCall.unpriced !== true && localCost >= diskCost)) {
+        delete merged.unpriced;
+    } else if (diskCall.unpriced === true && localCall.unpriced === true) {
+        merged.unpriced = true;
     }
-    if ((typeof merged.streamingSeconds !== 'number' || merged.streamingSeconds <= 0)
-        && typeof localCall.streamingSeconds === 'number' && localCall.streamingSeconds > 0) {
-        merged.streamingSeconds = localCall.streamingSeconds;
+    const dTtft = typeof merged.ttftSeconds === 'number' && Number.isFinite(merged.ttftSeconds) && merged.ttftSeconds > 0 ? merged.ttftSeconds : 0;
+    const lTtft = typeof localCall.ttftSeconds === 'number' && Number.isFinite(localCall.ttftSeconds) && localCall.ttftSeconds > 0 ? localCall.ttftSeconds : 0;
+    if (Math.max(dTtft, lTtft) > 0) {
+        merged.ttftSeconds = Math.max(dTtft, lTtft);
+    }
+    const dStream = typeof merged.streamingSeconds === 'number' && Number.isFinite(merged.streamingSeconds) && merged.streamingSeconds > 0 ? merged.streamingSeconds : 0;
+    const lStream = typeof localCall.streamingSeconds === 'number' && Number.isFinite(localCall.streamingSeconds) && localCall.streamingSeconds > 0 ? localCall.streamingSeconds : 0;
+    if (Math.max(dStream, lStream) > 0) {
+        merged.streamingSeconds = Math.max(dStream, lStream);
     }
     if ((!merged.surface || merged.surface === 'unknown') && typeof localCall.surface === 'string' && localCall.surface !== 'unknown') {
+        merged.surface = localCall.surface;
+    } else if (!merged.surface && typeof localCall.surface === 'string') {
         merged.surface = localCall.surface;
     }
     if ((!merged.workspace || merged.workspace === UNATTRIBUTED_WORKSPACE_KEY) &&
         typeof localCall.workspace === 'string' && localCall.workspace !== UNATTRIBUTED_WORKSPACE_KEY) {
         merged.workspace = localCall.workspace;
         merged.authority = localCall.authority;
+    }
+    if (typeof merged.execStepOrdinal !== 'number'
+        && typeof localCall.execStepOrdinal === 'number'
+        && Number.isSafeInteger(localCall.execStepOrdinal)
+        && localCall.execStepOrdinal >= 0) {
+        merged.execStepOrdinal = localCall.execStepOrdinal;
     }
     return merged;
 }
@@ -1413,6 +1472,7 @@ function mergeLedgerAccountBucket3Way(
             const bp = parseExecDedupIdentity(bId);
             if (!bp || bp.isLegacyExecOnly || bp.execId !== lp.execId) { continue; }
             if (lp.scope !== bp.scope && lp.scope !== '' && bp.scope !== '') { continue; }
+            if (typeof bCall.execStepOrdinal === 'number' && bCall.execStepOrdinal > 0) { continue; }
             if (legacyRecordedCallMatchesIncoming(candMatch, toLegacyMatchableRecord(bCall))) {
                 return true;
             }
@@ -1539,6 +1599,7 @@ function preserveRolloverCalls(
     const matchesBaseLegacyOnce = (call: Record<string, unknown>): boolean => {
         const p = parseExecDedupIdentity(String(call.callId || ''));
         if (!p || p.isLegacyExecOnly || unclaimedBaseLegacyCalls.length === 0) { return false; }
+        if (typeof call.execStepOrdinal === 'number' && call.execStepOrdinal > 0) { return false; }
         const cand = toLegacyMatchableRecord(call);
         const idx = unclaimedBaseLegacyCalls.findIndex(b => {
             const bp = parseExecDedupIdentity(b.callId);
@@ -1645,9 +1706,22 @@ export function mergeDailyLedgerState3Way(
             }
             settledCallsByAccount.set(account, sCalls);
 
-            // Track aggregate-only settled entries whose `recordedCallIds` hold unclaimed bare `exec:<id>` (#8d)
-            if (extractedCalls.length === 0 && Array.isArray(entry.recordedCallIds)) {
-                const localStepGroups = new Set<string>();
+            // Index bare `exec:<id>` IDs in `entry.recordedCallIds` per ID whenever that `rid` lacks
+            // a matching detail row in `extractedCalls` and has no step-qualified sibling (#8d / #39.7).
+            if (Array.isArray(entry.recordedCallIds)) {
+                const detailedLegacyGroups = new Set<string>();
+                const detailedStepGroups = new Set<string>();
+                const detailedCanonIds = new Set<string>();
+                for (const sc of extractedCalls) {
+                    const scId = typeof sc.callId === 'string' ? sc.callId : '';
+                    if (!scId) { continue; }
+                    detailedCanonIds.add(canonicalLedgerCallId(scId));
+                    const sp = parseExecDedupIdentity(scId);
+                    if (!sp) { continue; }
+                    if (sp.isLegacyExecOnly) { detailedLegacyGroups.add(sp.groupKey); }
+                    else { detailedStepGroups.add(sp.groupKey); }
+                }
+                const localStepGroups = new Set<string>(detailedStepGroups);
                 for (const rid of entry.recordedCallIds) {
                     const p = parseExecDedupIdentity(typeof rid === 'string' ? rid : '');
                     if (p && !p.isLegacyExecOnly) { localStepGroups.add(p.groupKey); }
@@ -1656,8 +1730,11 @@ export function mergeDailyLedgerState3Way(
                     ? entry.settledCutoffTime
                     : undefined;
                 for (const rid of entry.recordedCallIds) {
-                    const p = parseExecDedupIdentity(typeof rid === 'string' ? rid : '');
-                    if (p?.isLegacyExecOnly && !localStepGroups.has(p.groupKey)) {
+                    if (typeof rid !== 'string' || !rid) { continue; }
+                    const canonRid = canonicalLedgerCallId(rid);
+                    if (detailedCanonIds.has(canonRid)) { continue; }
+                    const p = parseExecDedupIdentity(rid);
+                    if (p?.isLegacyExecOnly && !detailedLegacyGroups.has(p.groupKey) && !localStepGroups.has(p.groupKey)) {
                         const list = idOnlySettledLegacyByAccount.get(account) ?? [];
                         list.push({ entry, scope: p.scope, execId: p.execId, groupKey: p.groupKey, cutoffMs });
                         idOnlySettledLegacyByAccount.set(account, list);
@@ -1709,7 +1786,11 @@ export function mergeDailyLedgerState3Way(
                         return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
                             && legacyRecordedCallMatchesIncoming(cand, sc));
                     });
-                    const matchedAggregateStepId = settledStepCalls.length === 0 && [...ids].some(sid => {
+                    const hasDetailedStepForExec = settledStepCalls.some(sc => {
+                        const sp = parseExecDedupIdentity(sc.callId);
+                        return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope));
+                    });
+                    const matchedAggregateStepId = !hasDetailedStepForExec && [...ids].some(sid => {
                         const sp = parseExecDedupIdentity(sid);
                         return Boolean(sp && !sp.isLegacyExecOnly && sp.execId === p.execId
                             && (p.scope === '' || sp.scope === '' || p.scope === sp.scope));
@@ -2825,6 +2906,58 @@ export class DurableState {
         state: QuotaCapPersistedState | Record<string, unknown>,
     ): Promise<{ state: QuotaCapPersistedState; receipt: DurableStateCommitReceipt }> {
         const normalized = normalizeQuotaCapPersistedState(state);
+        if (!this._unseenExternalGlobal.has('quotaCapState') && this._dirtyGlobalKeys.has('quotaCapState')) {
+            const baseNorm = normalizeQuotaCapPersistedState(
+                isPlainObject(this._baseData.global.quotaCapState)
+                    ? this._baseData.global.quotaCapState
+                    : null,
+            );
+            if (deepEqual(normalized, baseNorm)) {
+                if (hasOwn(this._baseData.global, 'quotaCapState')) {
+                    this._data.global.quotaCapState = deepClone(this._baseData.global.quotaCapState);
+                } else {
+                    delete this._data.global.quotaCapState;
+                }
+                this._dirtyGlobalKeys.delete('quotaCapState');
+                const hasRemainingDirty = this._dirtyGlobalKeys.size > 0
+                    || this._seededGlobalKeys.size > 0
+                    || [...this._dirtyWorkspaceKeys.values()].some(m => m.size > 0)
+                    || [...this._seededWorkspaceKeys.values()].some(m => m.size > 0);
+                if (!hasRemainingDirty && !this._flushInFlight) {
+                    if (this._saveTimer) {
+                        clearTimeout(this._saveTimer);
+                        this._saveTimer = undefined;
+                    }
+                    if (this._retryTimer) {
+                        clearTimeout(this._retryTimer);
+                        this._retryTimer = undefined;
+                    }
+                    this._consecutiveFailures = 0;
+                    if (this._waiters.size > 0) {
+                        this._resolveWaitersUpTo(this._pendingVersion, {
+                            committed: false,
+                            revision: this._writtenVersion,
+                            pendingRevision: this._writtenVersion,
+                            status: 'failed',
+                            ...(this._lastError ? { error: this._lastError } : {}),
+                            ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
+                            retryScheduled: false,
+                        });
+                    }
+                    this._pendingVersion = this._writtenVersion;
+                }
+                return {
+                    state: this.getQuotaCapState(),
+                    receipt: {
+                        committed: true,
+                        revision: this._writtenVersion,
+                        pendingRevision: this._pendingVersion,
+                        status: 'committed',
+                        retryScheduled: false,
+                    },
+                };
+            }
+        }
         const receipt = await this.updateGlobalWithReceipt('quotaCapState', normalized);
         return { state: this.getQuotaCapState(), receipt };
     }

@@ -19,6 +19,7 @@ vi.mock('vscode', () => ({
 }));
 
 import {
+    LIVENESS_HEARTBEAT_INTERVAL_MS,
     QuotaCapEstimator,
     mergeQuotaCapState3Way,
     normalizePersistedState,
@@ -28,6 +29,7 @@ import {
     collectPoolCallsForQuotaCap,
     formatCalibrateAgyUsageActionPayload,
     observeQuotaCapFromTelemetry,
+    redactQuotaCapSummaryForPrivacy,
     resolveQuotaCapPoolForCall,
 } from '../src/core/quota-cap-runtime';
 import {
@@ -64,6 +66,8 @@ import {
     type DailyMergedLateCall,
     type DailyStoreState,
 } from '../src/daily-store';
+import { flushLateDaysToDailyStoreAsync } from '../src/daily-archival';
+import { buildQuotaCapUiSummary } from '../src/monitor-overview';
 import {
     DurableState,
     mergeDailyLedgerState3Way,
@@ -187,6 +191,7 @@ function makeGMCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
         checkpointSummaries: [],
         systemContextItems: [],
         accountEmail: overrides.accountEmail !== undefined ? overrides.accountEmail : 'alice@corp.com',
+        ...(overrides.accountInferred !== undefined ? { accountInferred: overrides.accountInferred } : {}),
         toolCallsByStep: overrides.toolCallsByStep ?? {},
         toolCallCounts: {},
         contextWindowCapacity: overrides.contextWindowCapacity ?? 512_000,
@@ -212,6 +217,8 @@ function makeLedgerRecordedCall(overrides: Partial<LedgerRecordedCall> & { callI
         cacheCreationTokens: overrides.cacheCreationTokens ?? 0,
         credits: overrides.credits ?? 0,
         estimatedCost: overrides.estimatedCost ?? 0.10,
+        ...(overrides.ttftSeconds !== undefined ? { ttftSeconds: overrides.ttftSeconds } : {}),
+        ...(overrides.streamingSeconds !== undefined ? { streamingSeconds: overrides.streamingSeconds } : {}),
         ...(overrides.account !== undefined ? { account: overrides.account } : { account: 'alice@corp.com' }),
         ...(overrides.surface !== undefined ? { surface: overrides.surface } : {}),
         ...(overrides.workspace !== undefined ? { workspace: overrides.workspace } : {}),
@@ -1526,6 +1533,912 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const settledCycle = normalized.settledCycles['a@b.com|gemini|5h'][0];
             expect(() => new Date(settledCycle.settledAtMs).toISOString()).not.toThrow();
             expect(settledCycle.settledAtMs).toBe(t0 + 5 * 3600_000);
+        });
+    });
+
+    // ─── Round-2 Adversarial Delta Regression Suite (#39.1 .. #39.25) ─────────
+
+    describe('Round-2 Codex Adversarial Delta Suite (#39.1 .. #39.25)', () => {
+        it('#39.1 & #39.13: disjoint/overlapping peer __rollup__ merges union folded spend accurately (501 + 501 -> $1,002) and equal-ms sibling IDs survive compaction', () => {
+            const t0 = Date.parse('2026-12-04T08:00:00.000Z');
+            const resetIso = new Date(t0 + 5 * 3600_000).toISOString();
+            const key = { account: 'alice@corp.com', pool: 'gemini', window: '5h' as const };
+
+            const hostA = new QuotaCapEstimator();
+            const hostB = new QuotaCapEstimator();
+            hostA.observe({ ...key, remainingFraction: 1.0, resetTime: resetIso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            hostB.observe({ ...key, remainingFraction: 1.0, resetTime: resetIso, isFreshReset: true, observedAtMs: t0, calls: [] });
+
+            // Host A pairs 501 distinct $1 calls; Host B pairs 501 completely disjoint $1 calls (from empty base)
+            const callsA = Array.from({ length: 501 }, (_, i) => ({
+                callId: `host-a-call-${i}`,
+                costUsd: 1.0,
+                isPriced: true,
+                timestampMs: t0 + 10_000, // all at equal ms to exercise #39.13!
+            }));
+            const callsB = Array.from({ length: 501 }, (_, i) => ({
+                callId: `host-b-call-${i}`,
+                costUsd: 1.0,
+                isPriced: true,
+                timestampMs: t0 + 10_000,
+            }));
+
+            hostA.observe({ ...key, remainingFraction: 0.50, resetTime: resetIso, observedAtMs: t0 + 20_000, calls: callsA });
+            hostB.observe({ ...key, remainingFraction: 0.50, resetTime: resetIso, observedAtMs: t0 + 20_000, calls: callsB });
+
+            // #39.13: Equal-ms unseen sibling call arriving AFTER >500 compaction must NOT be dropped by watermark!
+            hostA.observe({
+                ...key,
+                remainingFraction: 0.49,
+                resetTime: resetIso,
+                observedAtMs: t0 + 25_000,
+                calls: [...callsA, { callId: 'host-a-sibling-same-ms', costUsd: 1.0, isPriced: true, timestampMs: t0 + 10_000 }],
+            });
+            expect(hostA.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(502, 6);
+
+            // #39.1: Merge 502 (Host A) + 501 disjoint (Host B) from empty base -> $1,003!
+            const mergedDisjoint = QuotaCapEstimator.deserialize(
+                mergeQuotaCapState3Way(undefined, hostA.serialize(), hostB.serialize()),
+            );
+            expect(mergedDisjoint.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(1003, 5);
+
+            // Partial overlap: Host C shares 100 calls with Host B + 401 distinct calls -> 501 + 401 = $902
+            const hostC = new QuotaCapEstimator();
+            hostC.observe({ ...key, remainingFraction: 1.0, resetTime: resetIso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            const callsC = [
+                ...callsB.slice(0, 100),
+                ...Array.from({ length: 401 }, (_, i) => ({
+                    callId: `host-c-call-${i}`,
+                    costUsd: 1.0,
+                    isPriced: true,
+                    timestampMs: t0 + 12_000,
+                })),
+            ];
+            hostC.observe({ ...key, remainingFraction: 0.50, resetTime: resetIso, observedAtMs: t0 + 20_000, calls: callsC });
+            const mergedPartial = QuotaCapEstimator.deserialize(
+                mergeQuotaCapState3Way(undefined, hostB.serialize(), hostC.serialize()),
+            );
+            expect(mergedPartial.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(902, 5);
+        });
+
+        it('#39.2: settled-cycle >500-call partial-overlap merge unions per-ID callCosts ($1,001) and callIdsTruncated blocks false strictlyDisjoint summing', () => {
+            const t0 = Date.parse('2026-12-04T08:00:00.000Z');
+            const reset1Iso = new Date(t0 + 5 * 3600_000).toISOString();
+            const reset2Iso = new Date(t0 + 10 * 3600_000).toISOString();
+            const key = { account: 'alice@corp.com', pool: 'premium', window: '5h' as const };
+
+            const hostA = new QuotaCapEstimator();
+            const hostB = new QuotaCapEstimator();
+            hostA.observe({ ...key, remainingFraction: 1.0, resetTime: reset1Iso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            hostB.observe({ ...key, remainingFraction: 1.0, resetTime: reset1Iso, isFreshReset: true, observedAtMs: t0, calls: [] });
+
+            const sharedCall = { callId: 'shared-0', costUsd: 1.0, isPriced: true, timestampMs: t0 + 1_000 };
+            const callsA = [
+                sharedCall,
+                ...Array.from({ length: 500 }, (_, i) => ({
+                    callId: `settled-a-${i}`,
+                    costUsd: 1.0,
+                    isPriced: true,
+                    timestampMs: t0 + 2_000 + i,
+                })),
+            ];
+            const callsB = [
+                sharedCall,
+                ...Array.from({ length: 500 }, (_, i) => ({
+                    callId: `settled-b-${i}`,
+                    costUsd: 1.0,
+                    isPriced: true,
+                    timestampMs: t0 + 3_000 + i,
+                })),
+            ];
+
+            hostA.observe({ ...key, remainingFraction: 0.50, resetTime: reset1Iso, observedAtMs: t0 + 20_000, calls: callsA });
+            hostB.observe({ ...key, remainingFraction: 0.50, resetTime: reset1Iso, observedAtMs: t0 + 20_000, calls: callsB });
+            hostA.observe({ ...key, remainingFraction: 1.0, resetTime: reset2Iso, observedAtMs: t0 + 60_000, calls: [] });
+            hostB.observe({ ...key, remainingFraction: 1.0, resetTime: reset2Iso, observedAtMs: t0 + 60_000, calls: [] });
+
+            const merged = QuotaCapEstimator.deserialize(
+                mergeQuotaCapState3Way(undefined, hostA.serialize(), hostB.serialize()),
+            );
+            const settled = merged.getSettledHistory(key);
+            expect(settled).toHaveLength(1);
+            expect(settled[0].pairedCostUsd).toBeCloseTo(1001, 5);
+
+            // Truncated settled cycles without callCosts must NEVER sum via strictlyDisjoint
+            const sA = hostA.serialize();
+            const sB = hostB.serialize();
+            const cA = sA.settledCycles['alice@corp.com|premium|5h'][0];
+            const cB = sB.settledCycles['alice@corp.com|premium|5h'][0];
+            delete cA.callCosts;
+            delete cB.callCosts;
+            cA.callIds = ['tail-a-1'];
+            cB.callIds = ['tail-b-1'];
+            cA.callIdsTruncated = true;
+            cB.callIdsTruncated = true;
+            const mergedTrunc = mergeQuotaCapState3Way(undefined, sA, sB);
+            expect(mergedTrunc.settledCycles['alice@corp.com|premium|5h'][0].pairedCostUsd).toBeCloseTo(501, 5);
+        });
+
+        it('#39.3: GMTracker defers RUNNING trailing calls without executionId so mutable archive fingerprints never double-count', () => {
+            const tracker = new GMTracker() as unknown as {
+                _cache: Map<string, GMConversationData>;
+                _lastRunningStatus: Map<string, boolean>;
+                getNewCallsSinceLastRecord: GMTracker['getNewCallsSinceLastRecord'];
+                markLedgerEntriesRecorded: GMTracker['markLedgerEntriesRecorded'];
+            };
+            const nowIso = new Date().toISOString();
+            const partialNoExec = makeGMCall({
+                executionId: '',
+                stepIndices: [1],
+                inputTokens: 2_000,
+                outputTokens: 25,
+                thinkingTokens: 0,
+                streamingSeconds: 0,
+                stopReason: '',
+                createdAt: nowIso,
+            });
+            tracker._cache.set('conv-no-exec', makeConversationData('conv-no-exec', [partialNoExec]));
+            tracker._lastRunningStatus.set('conv-no-exec', true);
+
+            expect(tracker.getNewCallsSinceLastRecord().entries).toHaveLength(0);
+
+            const finalizedNoExec = makeGMCall({
+                ...partialNoExec,
+                outputTokens: 420,
+                streamingSeconds: 3.1,
+                stopReason: 'STOP_REASON_END_TURN',
+            });
+            tracker._cache.set('conv-no-exec', makeConversationData('conv-no-exec', [finalizedNoExec]));
+            const res = tracker.getNewCallsSinceLastRecord();
+            expect(res.entries).toHaveLength(1);
+            expect(res.entries[0].call.outputTokens).toBe(420);
+            tracker.markLedgerEntriesRecorded(res.entries);
+            expect(tracker.getNewCallsSinceLastRecord().entries).toHaveLength(0);
+        });
+
+        it('#39.4: mergeDailyLedgerState3Way preserves finalized streaming tokens/cost over stale partial peer snapshots', () => {
+            const partialCall = makeLedgerRecordedCall({
+                callId: 'c1|exec%3Astream-1%7Cstep%3A2',
+                inputTokens: 4_000,
+                outputTokens: 100,
+                thinkingTokens: 20,
+                credits: 1,
+                estimatedCost: 0.05,
+                streamingSeconds: 0.8,
+            });
+            const finalizedCall = makeLedgerRecordedCall({
+                callId: 'c1|exec%3Astream-1%7Cstep%3A2',
+                inputTokens: 4_000,
+                outputTokens: 1_000,
+                thinkingTokens: 200,
+                credits: 5,
+                estimatedCost: 0.50,
+                streamingSeconds: 3.6,
+            });
+            const peerExtraCall = makeLedgerRecordedCall({
+                callId: 'c2|exec%3Aother-1%7Cstep%3A1',
+                inputTokens: 1_000,
+                outputTokens: 200,
+                thinkingTokens: 0,
+                estimatedCost: 0.10,
+            });
+
+            const makeState = (calls: LedgerRecordedCall[]): Record<string, unknown> => ({
+                version: 1,
+                dateKey: '2026-12-04',
+                accounts: {
+                    'alice@corp.com': {
+                        accountEmail: 'alice@corp.com',
+                        totalCalls: calls.length,
+                        totalInputTokens: calls.reduce((s, c) => s + c.inputTokens, 0),
+                        totalOutputTokens: calls.reduce((s, c) => s + c.outputTokens, 0),
+                        totalThinkingTokens: calls.reduce((s, c) => s + c.thinkingTokens, 0),
+                        totalCacheRead: 0,
+                        totalCacheCreation: 0,
+                        totalCredits: calls.reduce((s, c) => s + c.credits, 0),
+                        totalEstimatedCost: calls.reduce((s, c) => s + c.estimatedCost, 0),
+                        modelStats: {},
+                        recordedCallIds: calls.map(c => c.callId),
+                        recordedCalls: calls,
+                    },
+                },
+                settled: [],
+            });
+
+            const base = makeState([partialCall]);
+            const diskStaleWithExtra = makeState([partialCall, peerExtraCall]);
+            const localFinalized = makeState([finalizedCall]);
+
+            const merged1 = mergeDailyLedgerState3Way(base, diskStaleWithExtra, localFinalized) as unknown as DailyLedgerState;
+            const merged2 = mergeDailyLedgerState3Way(base, localFinalized, diskStaleWithExtra) as unknown as DailyLedgerState;
+
+            for (const m of [merged1, merged2]) {
+                const bucket = m.accounts['alice@corp.com'];
+                expect(bucket.totalCalls).toBe(2);
+                expect(bucket.totalOutputTokens).toBe(1_200);
+                expect(bucket.totalCredits).toBe(5);
+                expect(bucket.totalEstimatedCost).toBeCloseTo(0.60, 6);
+                const target = bucket.recordedCalls.find(c => c.callId === finalizedCall.callId)!;
+                expect(target.outputTokens).toBe(1_000);
+                expect(target.estimatedCost).toBeCloseTo(0.50, 6);
+                expect(target.streamingSeconds).toBeCloseTo(3.6, 6);
+            }
+        });
+
+        it('#39.5, #39.6, #39.7 & #39.18: execStepOrdinal > 0 never steals bare exec:E across restore, late archival, or mixed settled entries, and breakdowns rebuild cleanly', async () => {
+            // 1. #39.5: bare exec:E (Call #1) + qualified exec:E|step:5 (Call #2, execStepOrdinal: 1) with equal tokens -> BOTH survive!
+            const bareCall1 = makeLedgerRecordedCall({
+                callId: 'c1|exec%3Aord-test',
+                inputTokens: 2_000,
+                outputTokens: 300,
+                estimatedCost: 0.10,
+            });
+            const stepCall2 = makeLedgerRecordedCall({
+                callId: 'c1|exec%3Aord-test%7Cstep%3A5',
+                inputTokens: 2_000,
+                outputTokens: 300,
+                estimatedCost: 0.10,
+                execStepOrdinal: 1,
+            });
+            const restored = DailyLedger.restore({
+                version: 1,
+                dateKey: '2026-12-04',
+                accounts: {
+                    'alice@corp.com': {
+                        accountEmail: 'alice@corp.com',
+                        totalCalls: 2,
+                        totalInputTokens: 4_000,
+                        totalOutputTokens: 600,
+                        totalThinkingTokens: 200,
+                        totalCacheRead: 0,
+                        totalCacheCreation: 0,
+                        totalCredits: 0,
+                        totalEstimatedCost: 0.20,
+                        modelStats: {},
+                        recordedCallIds: [bareCall1.callId, stepCall2.callId],
+                        recordedCalls: [bareCall1, stepCall2],
+                    },
+                },
+                settled: [],
+            });
+            expect(restored.getLiveDaySnapshot().accounts['alice@corp.com'].totalCalls).toBe(2);
+
+            // 2. #39.18: collapsing $1 bare legacy into $0 unpriced step:1 survivor preserves $1 in surfaceBreakdown & workspaceBreakdown
+            const unpricedStep1: LedgerRecordedCall = {
+                ...makeLedgerRecordedCall({
+                    callId: 'c1|exec%3Aenrich-bd%7Cstep%3A1',
+                    estimatedCost: 0,
+                    surface: 'app',
+                    workspace: '/ws/proj',
+                }),
+                unpriced: true,
+            };
+            const pricedLegacy1 = makeLedgerRecordedCall({
+                callId: 'c1|exec%3Aenrich-bd',
+                estimatedCost: 1.0,
+                surface: 'app',
+                workspace: '/ws/proj',
+            });
+            const bdRestored = DailyLedger.restore({
+                version: 1,
+                dateKey: '2026-12-04',
+                accounts: {
+                    'alice@corp.com': {
+                        accountEmail: 'alice@corp.com',
+                        surface: 'app',
+                        totalCalls: 2,
+                        totalInputTokens: 4_000,
+                        totalOutputTokens: 800,
+                        totalThinkingTokens: 200,
+                        totalCacheRead: 0,
+                        totalCacheCreation: 0,
+                        totalCredits: 0,
+                        totalEstimatedCost: 1.0,
+                        modelStats: {
+                            'Gemini 4 Neon (High)': {
+                                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
+                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 1.0,
+                            },
+                        },
+                        surfaceBreakdown: {
+                            app: {
+                                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
+                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 1.0,
+                            },
+                        },
+                        workspaceBreakdown: {
+                            '/ws/proj': {
+                                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
+                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0,
+                                knownCostUsd: 1.0, unpricedCalls: 1,
+                                bySurface: {
+                                    app: {
+                                        calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
+                                        cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 1.0,
+                                    },
+                                },
+                            },
+                        },
+                        recordedCallIds: [unpricedStep1.callId, pricedLegacy1.callId],
+                        recordedCalls: [unpricedStep1, pricedLegacy1],
+                    },
+                },
+                settled: [],
+            });
+            const bdBucket = bdRestored.getLiveDaySnapshot().accounts['alice@corp.com'];
+            expect(bdBucket.totalCalls).toBe(1);
+            expect(bdBucket.totalEstimatedCost).toBeCloseTo(1.0, 6);
+            expect(bdBucket.surfaceBreakdown?.app?.estimatedCost).toBeCloseTo(1.0, 6);
+            expect(bdBucket.workspaceBreakdown?.['/ws/proj']?.knownCostUsd).toBeCloseTo(1.0, 6);
+            expect(bdBucket.workspaceBreakdown?.['/ws/proj']?.unpricedCalls).toBe(0);
+
+            // 3. #39.6: Late archival threads execStepOrdinal: 1 into DailyStore so late Call #2 appends to yesterday's bare exec:E
+            let storeData: DailyStoreState = {
+                version: 1,
+                records: {
+                    '2026-12-03': {
+                        date: '2026-12-03',
+                        cycles: [{
+                            startTime: '2026-12-03T10:00:00.000Z',
+                            endTime: '2026-12-03T15:00:00.000Z',
+                            totalReasoning: 1,
+                            totalToolCalls: 0,
+                            totalErrors: 0,
+                            totalInputTokens: 2_000,
+                            totalOutputTokens: 400,
+                            estSteps: 1,
+                            modelNames: ['Gemini 4 Neon (High)'],
+                            gmTotalCalls: 1,
+                            gmTotalTokens: 2_400,
+                            gmTotalAllTokens: 2_400,
+                            estimatedCost: 0.05,
+                            accountEmail: 'alice@corp.com',
+                            recordedCallIds: ['conv-y|exec%3Ayesterday-turn'],
+                        }],
+                    },
+                },
+            };
+            const store = new DailyStore();
+            store.init({
+                get: <T>(_k: string, def: T): T => (storeData as unknown as T) ?? def,
+                update: async (_k: string, v: unknown) => { storeData = JSON.parse(JSON.stringify(v)) as DailyStoreState; },
+            });
+            const yesterdayLocalEndMs = new Date(2026, 11, 3, 23, 59, 30).getTime();
+            const todayLocalAfterMidnightMs = new Date(2026, 11, 4, 0, 2, 0).getTime();
+            vi.useFakeTimers();
+            try {
+                vi.setSystemTime(todayLocalAfterMidnightMs);
+                const todayLedger = new DailyLedger('2026-12-04', 'app');
+                const lateCall2 = makeGMCall({
+                    executionId: 'yesterday-turn',
+                    stepIndices: [5],
+                    inputTokens: 2_000,
+                    outputTokens: 400,
+                    createdAt: new Date(yesterdayLocalEndMs).toISOString(),
+                    accountEmail: 'alice@corp.com',
+                });
+                todayLedger.recordCallsDetailed([{
+                    call: lateCall2,
+                    dedupKey: ledgerDedupKey('conv-y', lateCall2),
+                    cascadeId: 'conv-y',
+                    execStepOrdinal: 1,
+                }]);
+                const flushed = await flushLateDaysToDailyStoreAsync(todayLedger, store);
+                expect(flushed).toBe(1);
+                expect(store.getRecord('2026-12-03')!.cycles[0].gmTotalCalls).toBe(2);
+            } finally {
+                vi.useRealTimers();
+            }
+
+            // 4. #39.7: Mixed settled entry (has detailed X + ID-only bare exec:E) still deduplicates active Call #1 (exec:E|step:1)
+            const detailedX = makeLedgerRecordedCall({ callId: 'c-x|exec%3Aother-x%7Cstep%3A1' });
+            const activeCall1 = makeLedgerRecordedCall({ callId: 'c-e|exec%3Amixed-e%7Cstep%3A1', execStepOrdinal: 0, createdAt: '2026-12-04T09:00:00.000Z' });
+            const activeCall2 = makeLedgerRecordedCall({ callId: 'c-e|exec%3Amixed-e%7Cstep%3A2', execStepOrdinal: 1, createdAt: '2026-12-04T09:00:05.000Z' });
+            const mixedMerged = mergeDailyLedgerState3Way(
+                undefined,
+                {
+                    version: 1,
+                    dateKey: '2026-12-04',
+                    accounts: { 'alice@corp.com': { accountEmail: 'alice@corp.com', totalCalls: 0, modelStats: {}, recordedCallIds: [], recordedCalls: [] } },
+                    settled: [{
+                        settledAt: '2026-12-04T09:30:00.000Z',
+                        settledCutoffTime: Date.parse('2026-12-04T09:30:00.000Z'),
+                        accountEmail: 'alice@corp.com',
+                        poolModelIds: ['MODEL_PLACEHOLDER_M532'],
+                        poolModelLabels: ['Gemini 4 Neon (High)'],
+                        totalCalls: 2,
+                        totalInputTokens: 4_000,
+                        totalOutputTokens: 800,
+                        totalThinkingTokens: 200,
+                        totalCacheRead: 0,
+                        totalCacheCreation: 0,
+                        totalCredits: 0,
+                        totalEstimatedCost: 0.20,
+                        modelCalls: { 'Gemini 4 Neon (High)': 2 },
+                        settledCalls: [detailedX],
+                        recordedCallIds: [detailedX.callId, 'c-e|exec%3Amixed-e'],
+                    }],
+                },
+                {
+                    version: 1,
+                    dateKey: '2026-12-04',
+                    accounts: {
+                        'alice@corp.com': {
+                            accountEmail: 'alice@corp.com',
+                            totalCalls: 2,
+                            totalInputTokens: 4_000,
+                            totalOutputTokens: 800,
+                            totalThinkingTokens: 200,
+                            totalCacheRead: 0,
+                            totalCacheCreation: 0,
+                            totalCredits: 0,
+                            totalEstimatedCost: 0.20,
+                            modelStats: {},
+                            recordedCallIds: [activeCall1.callId, activeCall2.callId],
+                            recordedCalls: [activeCall1, activeCall2],
+                        },
+                    },
+                    settled: [],
+                },
+            ) as unknown as DailyLedgerState;
+            expect(mixedMerged.accounts['alice@corp.com'].recordedCalls.map(c => c.callId)).toEqual([activeCall2.callId]);
+        });
+
+        it('#39.8: post-switch historical GM hydrations are flagged accountInferred and excluded from named-account quota-cap pairing', async () => {
+            const tracker = new GMTracker();
+            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            const dummyLs = { pid: 1, port: 1, csrfToken: 't', useTls: false };
+
+            // Seed initial baseline under Alice, then switch to Bob at t0 + 60s
+            await tracker.fetchAll(dummyLs, []);
+            tracker.setCurrentAccount('alice@corp.com', t0);
+            tracker.setCurrentAccount('bob@corp.com', t0 + 60_000);
+            (tracker as unknown as { _callBaselines: Map<string, number> })._callBaselines.set('conv-hist', 0);
+            (tracker as unknown as { _callBaselines: Map<string, number> })._callBaselines.set('conv-live', 0);
+
+            const fetchedSummary = await tracker.fetchAll(
+                dummyLs,
+                [
+                    { cascadeId: 'conv-hist', title: 'Historical', stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE', manifestMember: true },
+                    { cascadeId: 'conv-live', title: 'Live Bob', stepCount: 2, status: 'CASCADE_RUN_STATUS_RUNNING', manifestMember: true },
+                ],
+                undefined,
+                undefined,
+                async (cid) => cid === 'conv-hist'
+                    ? [{
+                        executionId: 'hist-alice-unmapped',
+                        stepIndices: [1],
+                        chatModel: {
+                            model: 'MODEL_PLACEHOLDER_M532',
+                            responseModel: 'gemini-4-neon-high',
+                            usage: { inputTokens: 2_000, outputTokens: 400 },
+                            chatStartMetadata: { createdAt: new Date(t0 + 30_000).toISOString() },
+                        },
+                    }]
+                    : [{
+                        executionId: 'live-bob-verified',
+                        stepIndices: [1],
+                        chatModel: {
+                            model: 'MODEL_PLACEHOLDER_M532',
+                            responseModel: 'gemini-4-neon-high',
+                            usage: { inputTokens: 2_000, outputTokens: 400 },
+                            chatStartMetadata: { createdAt: new Date(t0 + 90_000).toISOString() },
+                        },
+                    }],
+            );
+
+            const histConv = fetchedSummary.conversations.find(c => c.cascadeId === 'conv-hist')!;
+            const liveConv = fetchedSummary.conversations.find(c => c.cascadeId === 'conv-live')!;
+            expect(histConv.calls[0].accountEmail).toBe('bob@corp.com');
+            expect(histConv.calls[0].accountInferred).toBe(true);
+            expect(liveConv.calls[0].accountEmail).toBe('bob@corp.com');
+            expect(liveConv.calls[0].accountInferred).toBe(false);
+
+            const bobCalls = collectPoolCallsForQuotaCap({
+                accountEmail: 'bob@corp.com',
+                gmSummary: fetchedSummary,
+                activeCycleStartedAtByPool: { gemini: t0 },
+                nowMs: t0 + 100_000,
+            }).get('gemini') ?? [];
+            expect(bobCalls).toHaveLength(1);
+            expect(bobCalls[0].callId).toContain('live-bob-verified');
+        });
+
+        it('#39.12b: redactQuotaCapSummaryForPrivacy scrubs pinnedBaseline.label across projections and UI windows', () => {
+            const est = new QuotaCapEstimator();
+            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            est.pinBaseline(
+                { account: 'alice@secret.org', pool: 'gemini', window: '5h' },
+                {
+                    impliedCapUsd: 50,
+                    dominantModel: 'alice@secret.org-custom',
+                    label: 'Pinned by alice@secret.org on corp-ws',
+                },
+                t0,
+            );
+            const rawSummary = buildQuotaCapUiSummary(est, {
+                account: 'alice@secret.org',
+                privacyMasked: false,
+            });
+            const redacted = redactQuotaCapSummaryForPrivacy(rawSummary, {
+                redactFn: (s: string) => s.replace(/alice@secret\.org/g, '<masked>'),
+            });
+            expect(redacted.pools.gemini.fiveHour.projection.pinnedBaseline?.label).toBe('Pinned by <masked> on corp-ws');
+            expect(redacted.pools.gemini.fiveHour.projection.pinnedBaseline?.dominantModel).toBe('<masked>-custom');
+        });
+
+        it('#39.14, #39.15, #39.16, #39.20 & #39.22: frozenAtZero projection clamp, plateau promotion, pre-upgrade interval seed, rollover seenCallIds carryover, and >10m call skip', () => {
+            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            const reset1Iso = new Date(t0 + 5 * 3600_000).toISOString();
+            const reset2Iso = new Date(t0 + 10 * 3600_000).toISOString();
+            const key = { account: 'alice@corp.com', pool: 'gemini', window: '5h' as const };
+
+            // 1. #39.14: Frozen cycle projects $0 remaining even when passed stale remainingFraction > 0 override
+            const estFrozen = new QuotaCapEstimator();
+            estFrozen.observe({ ...key, remainingFraction: 1.0, resetTime: reset1Iso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            estFrozen.observe({
+                ...key, remainingFraction: 0.50, resetTime: reset1Iso, observedAtMs: t0 + 5_000,
+                calls: [{ callId: 'burn-half', costUsd: 12.5, isPriced: true, timestampMs: t0 + 3_000 }],
+            });
+            estFrozen.observe({
+                ...key, remainingFraction: 0.0, resetTime: reset1Iso, observedAtMs: t0 + 10_000,
+                calls: [{ callId: 'burn-overage', costUsd: 25, isPriced: true, timestampMs: t0 + 8_000 }],
+            });
+            const frozenProj = estFrozen.project(key, { remainingFraction: 0.08 });
+            expect(frozenProj.impliedCapUsd).toBeCloseTo(25, 5);
+            expect(frozenProj.remainingFraction).toBe(0);
+            expect(frozenProj.impliedRemainingUsd).toBe(0);
+
+            // 2. #39.15: Plateau promotion on 3-way merge transfers [0.90, 1.0] drop from unattributedIntervals to pairedIntervals
+            const platA = new QuotaCapEstimator();
+            const platB = new QuotaCapEstimator();
+            platA.observe({ ...key, remainingFraction: 1.0, resetTime: reset1Iso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            platB.observe({ ...key, remainingFraction: 1.0, resetTime: reset1Iso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            platA.observe({
+                ...key, remainingFraction: 1.0, resetTime: reset1Iso, observedAtMs: t0 + 5_000,
+                calls: [{ callId: 'plat-call', costUsd: 1.0, isPriced: true, timestampMs: t0 + 4_000 }],
+            });
+            platB.observe({ ...key, remainingFraction: 0.90, resetTime: reset1Iso, observedAtMs: t0 + 10_000, calls: [] });
+            const platMerged = QuotaCapEstimator.deserialize(
+                mergeQuotaCapState3Way(undefined, platA.serialize(), platB.serialize()),
+            );
+            const platProj = platMerged.project(key);
+            expect(platProj.pairedCostUsd).toBeCloseTo(1.0, 6);
+            expect(platProj.pairedBurnFraction).toBeCloseTo(0.10, 6);
+            expect(platProj.impliedCapUsd).toBeCloseTo(10.0, 5);
+
+            // 3. #39.16: Pre-upgrade active cycle lacking pairedIntervals preserves legacy scalar burn on subsequent drops
+            const legacyRaw = platMerged.serialize();
+            const rawActive = legacyRaw.activeCycles['alice@corp.com|gemini|5h'] as unknown as Record<string, unknown>;
+            delete rawActive.pairedIntervals;
+            delete rawActive.unattributedIntervals;
+            const upgradedEst = QuotaCapEstimator.deserialize(legacyRaw);
+            upgradedEst.observe({
+                ...key, remainingFraction: 0.80, resetTime: reset1Iso, observedAtMs: t0 + 20_000,
+                calls: [{ callId: 'post-upgrade-call', costUsd: 1.0, isPriced: true, timestampMs: t0 + 18_000 }],
+            });
+            expect(upgradedEst.project(key).pairedBurnFraction).toBeCloseTo(0.20, 6);
+            expect(upgradedEst.project(key).impliedCapUsd).toBeCloseTo(10.0, 5);
+
+            // 4. #39.20: Rollover seeds seenCallIds so pre-reset call within 60s grace is NOT paired again!
+            const rollTime = t0 + 30_000;
+            const preResetCall = { callId: 'pre-reset-18s', costUsd: 5.0, isPriced: true, timestampMs: rollTime - 10_000 };
+            upgradedEst.observe({
+                ...key, remainingFraction: 0.70, resetTime: reset1Iso, observedAtMs: rollTime - 5_000,
+                calls: [preResetCall],
+            });
+            upgradedEst.observe({
+                ...key, remainingFraction: 0.95, resetTime: reset2Iso, observedAtMs: rollTime,
+                calls: [preResetCall],
+            });
+            expect(upgradedEst.getActiveCycle(key)!.pairedCostUsd).toBe(0);
+
+            // 5. #39.22: Newly arriving >10m-old stale call in steady-state is skipped and marked seen
+            const steadyNow = rollTime + 20 * 60_000;
+            upgradedEst.observe({
+                ...key, remainingFraction: 0.90, resetTime: reset2Iso, observedAtMs: steadyNow,
+                calls: [{ callId: 'stale-15m-call', costUsd: 9.0, isPriced: true, timestampMs: steadyNow - 15 * 60_000 }],
+            });
+            expect(upgradedEst.getActiveCycle(key)!.pairedCostUsd).toBe(0);
+        });
+
+        it('#39.17: strict orchestrator pricing ignores stale frozen cost, estimator updates upward call cost, and DailyLedger reconciles streamingSum & settled/undated steps', () => {
+            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            const resetIso = new Date(t0 + 5 * 3600_000).toISOString();
+
+            // 1. #39.17a: strict orchestrator pricing mode must NOT use stale rc.estimatedCost on unmapped placeholder
+            const unmappedOrch = makeLedgerRecordedCall({
+                callId: 'c-orch|exec%3Aorch-1%7Cstep%3A1',
+                modelId: 'MODEL_PLACEHOLDER_ORCHESTRATOR',
+                modelKey: 'Agent Orchestrator',
+                estimatedCost: 0.42,
+                createdAt: new Date(t0 + 5_000).toISOString(),
+                createdAtMs: t0 + 5_000,
+            });
+            const strictCollected = collectPoolCallsForQuotaCap({
+                accountEmail: 'alice@corp.com',
+                orchestratorPricingMode: 'strict',
+                dailyLedger: {
+                    active: [{
+                        accountEmail: 'alice@corp.com',
+                        totalCalls: 1, totalInputTokens: 2000, totalOutputTokens: 400, totalThinkingTokens: 0,
+                        totalCacheRead: 0, totalCacheCreation: 0, totalCredits: 0, totalEstimatedCost: 0.42,
+                        modelStats: {}, recordedCallIds: [unmappedOrch.callId], recordedCalls: [unmappedOrch],
+                    }],
+                    settled: [],
+                },
+                nowMs: t0 + 10_000,
+            });
+            const allStrict = [...strictCollected.values()].flat();
+            for (const c of allStrict) {
+                expect(c.isPriced).toBe(false);
+                expect(c.costUsd).toBeNull();
+            }
+
+            // 2. #39.17b: Estimator updates active.ledgerEntries['call:' + id] upward when streaming cost grows
+            const est = new QuotaCapEstimator();
+            const key = { account: 'alice@corp.com', pool: 'gemini', window: '5h' as const };
+            est.observe({ ...key, remainingFraction: 1.0, resetTime: resetIso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            est.observe({
+                ...key, remainingFraction: 0.90, resetTime: resetIso, observedAtMs: t0 + 10_000,
+                calls: [{ callId: 'stream-grow', costUsd: 0.10, isPriced: true, outputTokens: 50, timestampMs: t0 + 5_000 }],
+            });
+            est.observe({
+                ...key, remainingFraction: 0.90, resetTime: resetIso, observedAtMs: t0 + 15_000,
+                calls: [{ callId: 'stream-grow', costUsd: 0.50, isPriced: true, outputTokens: 500, timestampMs: t0 + 5_000 }],
+            });
+            expect(est.project(key).pairedCostUsd).toBeCloseTo(0.50, 6);
+            expect(est.project(key).impliedCapUsd).toBeCloseTo(5.0, 5);
+
+            // 3. #39.17c: DailyLedger explicit surface:'unknown', streamingSum delta, undated & settled step reconciliation
+            const ledger = new DailyLedger('2026-12-04', 'unknown');
+            const cUnknown = makeGMCall({
+                executionId: 'u-step',
+                stepIndices: [1],
+                outputTokens: 100,
+                streamingSeconds: 1.5,
+                createdAt: '', // undated worker call
+                accountEmail: 'alice@corp.com',
+            });
+            ledger.recordCallsDetailed([{
+                call: cUnknown,
+                dedupKey: ledgerDedupKey('conv-u', cUnknown),
+                cascadeId: 'conv-u',
+            }]);
+            expect(ledger.getLiveDaySnapshot().accounts['alice@corp.com'].recordedCalls[0].surface).toBe('unknown');
+
+            // Grow undated active call (100 -> 300 outputTokens, 1.5s -> 4.0s streamingSeconds)
+            const cUnknownGrown = makeGMCall({ ...cUnknown, outputTokens: 300, streamingSeconds: 4.0 });
+            expect(ledger.reconcileRecordedCalls([{ call: cUnknownGrown, dedupKey: ledgerDedupKey('conv-u', cUnknownGrown) }])).toBe(1);
+            expect(ledger.getLiveDaySnapshot().accounts['alice@corp.com'].modelStats['Gemini 4 Neon (High)'].streamingSum).toBeCloseTo(4.0, 6);
+
+            // Settle pool, then grow settled call further (300 -> 600 outputTokens)
+            ledger.settleForQuotaReset(['MODEL_PLACEHOLDER_M532'], 'alice@corp.com');
+            const cSettledGrown = makeGMCall({ ...cUnknown, outputTokens: 600, streamingSeconds: 6.0 });
+            expect(ledger.reconcileRecordedCalls([{ call: cSettledGrown, dedupKey: ledgerDedupKey('conv-u', cSettledGrown) }])).toBe(1);
+            expect(ledger.getLiveDaySnapshot().settled[0].totalOutputTokens).toBe(600);
+        });
+
+        it('#39.19: empty rewind (calls -> []) on hydrated conversation clears stale _callBaselines across getNewCallsSinceLastRecord and reset()', () => {
+            const tracker = new GMTracker() as unknown as {
+                _cache: Map<string, GMConversationData>;
+                _callBaselines: Map<string, number>;
+                getNewCallsSinceLastRecord: GMTracker['getNewCallsSinceLastRecord'];
+                reset: GMTracker['reset'];
+            };
+            const initialCalls = [
+                makeGMCall({ executionId: 'e1', stepIndices: [1] }),
+                makeGMCall({ executionId: 'e2', stepIndices: [2] }),
+                makeGMCall({ executionId: 'e3', stepIndices: [3] }),
+            ];
+            tracker._cache.set('conv-rw', { ...makeConversationData('conv-rw', initialCalls, 3), hydrated: true });
+            tracker.reset();
+            expect(tracker._callBaselines.get('conv-rw')).toBe(3);
+
+            // Hydrate empty rewind (0 calls, hydrated: true) -> reset() must delete stale baseline 3!
+            tracker._cache.set('conv-rw', { ...makeConversationData('conv-rw', [], 0), hydrated: true });
+            expect(tracker.getNewCallsSinceLastRecord().entries).toHaveLength(0);
+            expect(tracker._callBaselines.has('conv-rw')).toBe(false);
+            tracker.reset();
+            expect(tracker._callBaselines.has('conv-rw')).toBe(false);
+
+            // Next live call is immediately captured (not hidden behind stale baseline 3!)
+            const freshCall = makeGMCall({ executionId: 'e-fresh', stepIndices: [1], createdAt: new Date().toISOString() });
+            tracker._cache.set('conv-rw', { ...makeConversationData('conv-rw', [freshCall], 1), hydrated: true });
+            expect(tracker.getNewCallsSinceLastRecord().entries).toHaveLength(1);
+        });
+
+        it('#39.21 & #39.30: coordinator stays write-free on 5s idle polls, checkpoints liveness at 30m / shutdown, and rolls back cleanly on failed flush', async () => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-r2-liveness-'));
+            tmpDirs.push(dir);
+            const stateFile = path.join(dir, 'durable-state.json');
+            const ds = new DurableState(stateFile, { debounceMs: 5 });
+            const coord = new QuotaCapStateCoordinator(ds);
+
+            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            const resetIso = new Date(t0 + 5 * 3600_000).toISOString();
+            const key = { account: 'alice@corp.com', pool: 'gemini', window: '5h' as const };
+
+            // Initial anchor persists
+            coord.estimator.observe({ ...key, remainingFraction: 0.90, resetTime: resetIso, observedAtMs: t0, calls: [] });
+            const w0 = coord.persistIfDirty(ds);
+            expect(w0).toBe(true);
+            await ds.flush();
+
+            // 5s idle polls do NOT write to disk
+            coord.estimator.observe({ ...key, remainingFraction: 0.90, resetTime: resetIso, observedAtMs: t0 + 5_000, calls: [] });
+            expect(coord.persistIfDirty(ds)).toBe(false);
+
+            // 30m heartbeat DOES checkpoint liveness so restarts after >2h idle polling don't trigger false offline gap
+            coord.estimator.observe({
+                ...key, remainingFraction: 0.90, resetTime: resetIso,
+                observedAtMs: t0 + LIVENESS_HEARTBEAT_INTERVAL_MS + 5_000, calls: [],
+            });
+            expect(coord.persistIfDirty(ds)).toBe(true);
+            await ds.flush();
+
+            // Advance runtime liveness by 10m and verify checkpointForShutdown flushes it
+            coord.estimator.observe({
+                ...key, remainingFraction: 0.90, resetTime: resetIso,
+                observedAtMs: t0 + LIVENESS_HEARTBEAT_INTERVAL_MS + 10 * 60_000, calls: [],
+            });
+            expect(coord.checkpointForShutdown(ds)).toBe(true);
+            await ds.flush();
+            expect(ds.getQuotaCapState().activeCycles['alice@corp.com|gemini|5h'].lastObservedAtMs)
+                .toBe(t0 + LIVENESS_HEARTBEAT_INTERVAL_MS + 10 * 60_000);
+
+            // Simulate failed flush on pinBaseline -> rolls back BOTH estimator and DurableState without hanging!
+            const flushSpy = vi.spyOn(ds, 'flush').mockResolvedValueOnce({
+                committed: false,
+                revision: 1,
+                pendingRevision: 2,
+                status: 'failed',
+                error: 'Simulated EACCES',
+                errorCode: 'EACCES',
+                retryScheduled: false,
+            });
+            coord.pinBaseline({
+                ...key,
+                impliedCapUsd: 99,
+                nowMs: t0 + 100_000,
+            });
+            const failRes = await coord.persistAndFlush(ds);
+            expect(failRes.committed).toBe(false);
+            expect(coord.estimator.getPinnedBaseline(key)).toBeNull();
+            expect(ds.getQuotaCapState().pinnedBaselines['alice@corp.com|gemini|5h']).toBeUndefined();
+            flushSpy.mockRestore();
+            ds.dispose();
+        });
+
+        it('#39.23a, #39.24 & #39.25: single-flight context isolation, CLI .db/.jsonl 1-to-1 & non-conflicting exec dedup, URL userinfo scrub order, and window validation', async () => {
+            // 1. #39.25a: URL userinfo with `@`-like suffix (`p4ss!ret@host.com`) is scrubbed before EMAIL_REDACT_RE
+            const scrubbed = redactCliDiagnosticText('Proxy failed: https://admin:p4ss!ret@proxy.corp.io:8443/v1');
+            expect(scrubbed).not.toContain('p4ss');
+            expect(scrubbed).not.toContain('admin');
+            expect(scrubbed).toContain('https://<redacted-secret>@proxy.corp.io:8443/v1');
+
+            // 2. #39.25b: parseUserQuotaSummary & runAgyUsageOnce reject groups lacking 5h/weekly window fractions
+            const monthlyOnlyPayload = {
+                groups: [{
+                    displayName: 'Gemini Models',
+                    buckets: [{ bucketId: 'gemini-monthly', window: 'monthly', remainingFraction: 0.75 }],
+                }],
+            };
+            expect(parseUserQuotaSummary(monthlyOnlyPayload)).toBeNull();
+
+            // 3. #39.23a: Single-flight runner isolates distinct authEnv contexts AND refuses cross-account attestation on join
+            let spawnCount = 0;
+            const slowExec: AgyExecFileLike = (_f, _a, _o, cb) => {
+                spawnCount++;
+                setTimeout(() => {
+                    cb(null, JSON.stringify({
+                        groups: [{
+                            displayName: 'Gemini Models',
+                            buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.80 }],
+                        }],
+                    }), '');
+                }, 15);
+            };
+            const runner = createAgyUsageCliRunner({
+                platform: 'darwin',
+                explicitBinaryPath: '/usr/local/bin/agy',
+                existsSync: () => true,
+                isExecutableFile: () => true,
+                execFileImpl: slowExec,
+            });
+
+            // Same env, Alice launches (verified) while Bob joins mid-flight -> 1 spawn, Bob downgraded to unverified_cli!
+            const [resAlice, resBobJoin] = await Promise.all([
+                runner.run({
+                    trigger: 'manual',
+                    env: { AGY_ACCOUNT: 'default' },
+                    activeAccountEmail: 'alice@corp.com',
+                    accountVerified: true,
+                    nowMs: 1_000,
+                }),
+                runner.run({
+                    trigger: 'manual',
+                    env: { AGY_ACCOUNT: 'default' },
+                    activeAccountEmail: 'bob@corp.com',
+                    accountVerified: true,
+                    nowMs: 1_005,
+                }),
+            ]);
+            expect(spawnCount).toBe(1);
+            expect(resAlice.accountVerified).toBe(true);
+            expect(resAlice.estimatorAccountKey).toBe('alice@corp.com');
+            expect(resBobJoin.accountVerified).toBe(false);
+            expect(resBobJoin.estimatorAccountKey).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
+
+            // Distinct AGY_ACCOUNT env spawns separate subprocess
+            runner.resetCooldowns();
+            await Promise.all([
+                runner.run({ trigger: 'manual', env: { AGY_ACCOUNT: 'work' }, nowMs: 20_000 }),
+                runner.run({ trigger: 'manual', env: { AGY_ACCOUNT: 'personal' }, nowMs: 20_000 }),
+            ]);
+            expect(spawnCount).toBe(3);
+
+            // 4. #39.24: CliUsageScanner matches stepless .db <-> step-qualified .jsonl 1-to-1 AND keeps conflicting non-empty rawExecutionIds
+            const cliDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-r2-cli-'));
+            tmpDirs.push(cliDir);
+            fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+            fs.mkdirSync(path.join(cliDir, 'sessions'), { recursive: true });
+            const sec = Math.floor(Date.parse('2026-12-04T10:00:00.000Z') / 1000);
+            const iso = new Date(sec * 1000).toISOString();
+
+            // Session s1: .db has stepless exec-A (100/50) + stepless exec-E1 (200/80)
+            const blobA = buildGenMetadataBlob({
+                executionId: 'exec-A',
+                stepIndices: [],
+                inputTokens: 100,
+                outputTokens: 50,
+                createdAtSec: sec,
+            });
+            const blobE1 = buildGenMetadataBlob({
+                executionId: 'exec-E1',
+                stepIndices: [],
+                inputTokens: 200,
+                outputTokens: 80,
+                createdAtSec: sec,
+            });
+            fs.writeFileSync(path.join(cliDir, 'conversations', 's1.db'), 'SQLite format 3\0');
+            // .jsonl has step-qualified exec-A step 1 (matches stepless .db 1-to-1!), exec-A step 2 (kept!), AND stepless exec-E2 with identical 200/80 tokens at same sec (conflicting execId -> kept!)
+            fs.writeFileSync(
+                path.join(cliDir, 'sessions', 's1.jsonl'),
+                [
+                    JSON.stringify({ execution_id: 'exec-A', step_indices: [1], model: 'gemini-4-neon-high', created_at: iso, usage: { input_tokens: 100, output_tokens: 50 } }),
+                    JSON.stringify({ execution_id: 'exec-A', step_indices: [2], model: 'gemini-4-neon-high', created_at: iso, usage: { input_tokens: 150, output_tokens: 60 } }),
+                    JSON.stringify({ execution_id: 'exec-E2', step_indices: [], model: 'gemini-4-neon-high', created_at: iso, usage: { input_tokens: 200, output_tokens: 80 } }),
+                ].join('\n') + '\n',
+            );
+
+            const scanner = new CliUsageScanner();
+            const sqliteMock = () => ({
+                prepare: (sql: string) => ({
+                    all: () => (sql.includes('gen_metadata')
+                        ? [{ idx: 0, data: blobA }, { idx: 1, data: blobE1 }]
+                        : []),
+                }),
+                close: () => {},
+            });
+            const syncRes = scanner.scan({
+                cliRootDir: cliDir,
+                now: new Date(sec * 1000 + 5_000),
+                sqliteOpen: sqliteMock as never,
+            });
+            scanner.clearCache();
+            const asyncRes = await scanner.scanAsync({
+                cliRootDir: cliDir,
+                now: new Date(sec * 1000 + 5_000),
+                sqliteOpen: sqliteMock as never,
+            });
+            // Expected calls: exec-A step 1 (1x), exec-A step 2 (1x), exec-E1 (1x), exec-E2 (1x) = 4 calls total!
+            expect(syncRes.days).toHaveLength(1);
+            expect(syncRes.days[0].calls).toBe(4);
+            expect(syncRes.days[0].inputTokens).toBe(100 + 150 + 200 + 200);
+            expect(asyncRes.days).toHaveLength(1);
+            expect(asyncRes.days[0].calls).toBe(4);
+            expect(asyncRes.days[0].inputTokens).toBe(100 + 150 + 200 + 200);
         });
     });
 });

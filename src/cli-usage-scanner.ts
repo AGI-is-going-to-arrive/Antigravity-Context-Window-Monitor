@@ -1581,6 +1581,118 @@ function buildCliCallContentFingerprint(c: CliParsedCall): string {
     return `${c.sessionId}|${sec}|${c.modelKey}|${c.inputTokens}|${c.outputTokens}|${c.cacheReadTokens}|${c.cacheCreationTokens}`;
 }
 
+interface DbTrackedCrossFormatRow {
+    effectiveKey: string;
+    sessionId: string;
+    rawExecutionId: string;
+    stepAnchor?: number;
+    sec: number;
+    fp: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    claimedByJsonl: boolean;
+}
+
+function createCliCrossFormatCallCollector(allCalls: CliParsedCall[]): (calls: CliParsedCall[], source: 'db' | 'jsonl') => void {
+    const seenDbKeys = new Set<string>();
+    const seenJsonlKeys = new Set<string>();
+    const dbByEffectiveKey = new Map<string, DbTrackedCrossFormatRow>();
+    const dbRowsBySessionExec = new Map<string, DbTrackedCrossFormatRow[]>();
+    const dbRowsByFp = new Map<string, DbTrackedCrossFormatRow[]>();
+
+    return (calls: CliParsedCall[], source: 'db' | 'jsonl'): void => {
+        for (const c of calls) {
+            const effectiveKey = c.dedupKey || c.callId;
+            const sec = Math.floor(c.createdAtMs / 1000);
+            const fp = buildCliCallContentFingerprint(c);
+            const rawExec = c.rawExecutionId || '';
+
+            if (source === 'db') {
+                if (seenDbKeys.has(effectiveKey)) { continue; }
+                seenDbKeys.add(effectiveKey);
+                const row: DbTrackedCrossFormatRow = {
+                    effectiveKey,
+                    sessionId: c.sessionId,
+                    rawExecutionId: rawExec,
+                    stepAnchor: c.stepAnchor,
+                    sec,
+                    fp,
+                    inputTokens: c.inputTokens,
+                    outputTokens: c.outputTokens,
+                    cacheReadTokens: c.cacheReadTokens,
+                    cacheCreationTokens: c.cacheCreationTokens,
+                    claimedByJsonl: false,
+                };
+                dbByEffectiveKey.set(effectiveKey, row);
+                if (rawExec) {
+                    const execKey = `${c.sessionId}|${rawExec}`;
+                    const list = dbRowsBySessionExec.get(execKey);
+                    if (list) { list.push(row); } else { dbRowsBySessionExec.set(execKey, [row]); }
+                }
+                const fpList = dbRowsByFp.get(fp);
+                if (fpList) { fpList.push(row); } else { dbRowsByFp.set(fp, [row]); }
+                allCalls.push(c);
+                continue;
+            }
+
+            if (seenJsonlKeys.has(effectiveKey)) { continue; }
+            const exactDb = dbByEffectiveKey.get(effectiveKey);
+            if (exactDb) {
+                exactDb.claimedByJsonl = true;
+                seenJsonlKeys.add(effectiveKey);
+                continue;
+            }
+
+            // 1-to-1 cross-format match by `(sessionId, rawExecutionId)` before content fallback (#39.24):
+            // reconciles stepless `.db` <-> step-qualified `.jsonl` (and vice versa) without dropping distinct steps.
+            if (rawExec) {
+                const execCandidates = dbRowsBySessionExec.get(`${c.sessionId}|${rawExec}`);
+                if (execCandidates && execCandidates.length > 0) {
+                    const compatible = execCandidates.filter(r =>
+                        !r.claimedByJsonl && (c.stepAnchor === undefined || r.stepAnchor === undefined),
+                    );
+                    const matched =
+                        compatible.find(r => r.fp === fp)
+                        ?? compatible.find(r =>
+                            r.inputTokens === c.inputTokens
+                            && r.outputTokens === c.outputTokens
+                            && r.cacheReadTokens === c.cacheReadTokens
+                            && r.cacheCreationTokens === c.cacheCreationTokens,
+                        )
+                        ?? compatible.find(r => r.sec === sec);
+                    if (matched) {
+                        matched.claimedByJsonl = true;
+                        seenJsonlKeys.add(effectiveKey);
+                        continue;
+                    }
+                }
+            }
+
+            // Content-fingerprint 1-to-1 fallback for stepless `.jsonl` rows lacking explicit call IDs,
+            // strictly refusing to match rows with conflicting non-empty `rawExecutionId`s (#39.24).
+            const isSteplessWithoutExplicitCallId =
+                c.stepAnchor === undefined
+                && (!rawExec || c.callId === rawExec || c.callId.startsWith('cli-json:'));
+            if (isSteplessWithoutExplicitCallId) {
+                const fpCandidates = dbRowsByFp.get(fp);
+                const fpMatch = fpCandidates?.find(r =>
+                    !r.claimedByJsonl && !(rawExec && r.rawExecutionId && rawExec !== r.rawExecutionId),
+                );
+                if (fpMatch) {
+                    fpMatch.claimedByJsonl = true;
+                    seenJsonlKeys.add(effectiveKey);
+                    continue;
+                }
+            }
+
+            seenJsonlKeys.add(effectiveKey);
+            allCalls.push(c);
+        }
+    };
+}
+
 function yieldEventLoop(): Promise<void> {
     return new Promise((resolve) => setImmediate(resolve));
 }
@@ -1806,10 +1918,8 @@ export class CliUsageScanner {
             firstReason: undefined as string | undefined,
         };
 
-        const seenCallIds = new Set<string>();
-        const seenDbContentFingerprints = new Set<string>();
-        const unclaimedDbExecAtSec = new Map<string, number>();
         const allCalls: CliParsedCall[] = [];
+        const addCalls = createCliCrossFormatCallCollector(allCalls);
 
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
             if (outcome.status === 'ok') { return; }
@@ -1876,46 +1986,6 @@ export class CliUsageScanner {
                 this.#setCache(filePath, { signature, calls: outcome.calls });
             }
             return outcome.calls;
-        };
-
-        const addCalls = (calls: CliParsedCall[], source: 'db' | 'jsonl'): void => {
-            for (const c of calls) {
-                const effectiveKey = c.dedupKey || c.callId;
-                if (seenCallIds.has(effectiveKey)) { continue; }
-                const fp = buildCliCallContentFingerprint(c);
-                const execSecKey = c.rawExecutionId
-                    ? `${c.sessionId}|${c.rawExecutionId}|${Math.floor(c.createdAtMs / 1000)}`
-                    : '';
-                if (source === 'jsonl') {
-                    const isSteplessWithoutExplicitCallId =
-                        c.stepAnchor === undefined
-                        && (!c.rawExecutionId || c.callId === c.rawExecutionId || c.callId.startsWith('cli-json:'));
-                    if (isSteplessWithoutExplicitCallId) {
-                        if (seenDbContentFingerprints.has(fp)) {
-                            if (execSecKey) {
-                                const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
-                                if (prev > 0) { unclaimedDbExecAtSec.set(execSecKey, prev - 1); }
-                            }
-                            continue;
-                        }
-                        if (execSecKey) {
-                            const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
-                            if (prev > 0) {
-                                unclaimedDbExecAtSec.set(execSecKey, prev - 1);
-                                continue;
-                            }
-                        }
-                    }
-                }
-                seenCallIds.add(effectiveKey);
-                if (source === 'db') {
-                    seenDbContentFingerprints.add(fp);
-                    if (execSecKey) {
-                        unclaimedDbExecAtSec.set(execSecKey, (unclaimedDbExecAtSec.get(execSecKey) || 0) + 1);
-                    }
-                }
-                allCalls.push(c);
-            }
         };
 
         // 1. Scan conversations/*.db (exact protobuf gen_metadata telemetry)
@@ -2042,10 +2112,8 @@ export class CliUsageScanner {
             firstReason: undefined as string | undefined,
         };
 
-        const seenCallIds = new Set<string>();
-        const seenDbContentFingerprints = new Set<string>();
-        const unclaimedDbExecAtSec = new Map<string, number>();
         const allCalls: CliParsedCall[] = [];
+        const addCalls = createCliCrossFormatCallCollector(allCalls);
 
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
             if (outcome.status === 'ok') { return; }
@@ -2110,46 +2178,6 @@ export class CliUsageScanner {
                 this.#setCache(filePath, { signature, calls: outcome.calls });
             }
             return outcome.calls;
-        };
-
-        const addCalls = (calls: CliParsedCall[], source: 'db' | 'jsonl'): void => {
-            for (const c of calls) {
-                const effectiveKey = c.dedupKey || c.callId;
-                if (seenCallIds.has(effectiveKey)) { continue; }
-                const fp = buildCliCallContentFingerprint(c);
-                const execSecKey = c.rawExecutionId
-                    ? `${c.sessionId}|${c.rawExecutionId}|${Math.floor(c.createdAtMs / 1000)}`
-                    : '';
-                if (source === 'jsonl') {
-                    const isSteplessWithoutExplicitCallId =
-                        c.stepAnchor === undefined
-                        && (!c.rawExecutionId || c.callId === c.rawExecutionId || c.callId.startsWith('cli-json:'));
-                    if (isSteplessWithoutExplicitCallId) {
-                        if (seenDbContentFingerprints.has(fp)) {
-                            if (execSecKey) {
-                                const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
-                                if (prev > 0) { unclaimedDbExecAtSec.set(execSecKey, prev - 1); }
-                            }
-                            continue;
-                        }
-                        if (execSecKey) {
-                            const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
-                            if (prev > 0) {
-                                unclaimedDbExecAtSec.set(execSecKey, prev - 1);
-                                continue;
-                            }
-                        }
-                    }
-                }
-                seenCallIds.add(effectiveKey);
-                if (source === 'db') {
-                    seenDbContentFingerprints.add(fp);
-                    if (execSecKey) {
-                        unclaimedDbExecAtSec.set(execSecKey, (unclaimedDbExecAtSec.get(execSecKey) || 0) + 1);
-                    }
-                }
-                allCalls.push(c);
-            }
         };
 
         // 1. Scan conversations/*.db (exact protobuf gen_metadata telemetry)

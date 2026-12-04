@@ -471,6 +471,16 @@ export interface LegacyMatchableCall {
     cacheReadTokens: number;
     cacheCreationTokens: number;
     createdAt?: string;
+    execStepOrdinal?: number;
+}
+
+export function extractStepAnchorFromCallId(rawCallId: string): number | null {
+    if (!rawCallId) { return null; }
+    const canon = canonicalLogicalCallId(rawCallId);
+    let dec = canon;
+    try { dec = decodeURIComponent(canon); } catch { /* ignore */ }
+    const m = dec.match(/\|step:(\d+)(?:\||$)/);
+    return m ? Number(m[1]) : null;
 }
 
 export function legacyRecordedCallMatchesIncoming(
@@ -500,6 +510,7 @@ export function collapseLegacyExecRecordedCalls<T extends LegacyMatchableCall & 
         return [...calls];
     }
     const cloned = calls.map(c => ({ ...c }));
+    const stepAnchors = cloned.map(c => extractStepAnchorFromCallId(c?.callId || ''));
     const claimed = new Set<number>();
     const dropped = new Set<number>();
 
@@ -507,14 +518,30 @@ export function collapseLegacyExecRecordedCalls<T extends LegacyMatchableCall & 
         const lp = parsedList[i];
         if (!lp?.isLegacyExecOnly) { continue; }
         let matchIdx = -1;
+        let bestScopeRank = Infinity;
+        let bestOrdRank = Infinity;
+        let bestAnchorRank = Infinity;
         for (let j = 0; j < cloned.length; j++) {
             if (i === j || claimed.has(j)) { continue; }
             const sp = parsedList[j];
             if (!sp || sp.isLegacyExecOnly || lp.execId !== sp.execId) { continue; }
             if (lp.scope !== sp.scope && lp.scope !== '' && sp.scope !== '') { continue; }
+            const candOrd = cloned[j].execStepOrdinal;
+            if (typeof candOrd === 'number' && candOrd > 0) { continue; }
             if (legacyRecordedCallMatchesIncoming(cloned[i], cloned[j])) {
-                matchIdx = j;
-                if (lp.scope === sp.scope) { break; }
+                const scopeRank = lp.scope === sp.scope ? 0 : 1;
+                const ordRank = typeof candOrd === 'number' && candOrd >= 0 ? candOrd : Infinity;
+                const anchorRank = stepAnchors[j] ?? Infinity;
+                if (
+                    scopeRank < bestScopeRank
+                    || (scopeRank === bestScopeRank && ordRank < bestOrdRank)
+                    || (scopeRank === bestScopeRank && ordRank === bestOrdRank && anchorRank < bestAnchorRank)
+                ) {
+                    matchIdx = j;
+                    bestScopeRank = scopeRank;
+                    bestOrdRank = ordRank;
+                    bestAnchorRank = anchorRank;
+                }
             }
         }
         if (matchIdx >= 0) {
@@ -1390,7 +1417,13 @@ export class DailyLedger {
         );
 
         if (callSurface !== 'unknown' && !bucket.surfaceBreakdown && bucket.totalCalls > 0) {
-            bucket.surfaceBreakdown = { [normalizeUsageSurface(bucket.surface)]: bucketToSurfaceStats(bucket) };
+            const priorSurf = normalizeUsageSurface(bucket.surface);
+            bucket.surfaceBreakdown = { [priorSurf]: bucketToSurfaceStats(bucket) };
+            for (const prev of bucket.recordedCalls) {
+                if (!prev.surface) {
+                    prev.surface = priorSurf;
+                }
+            }
         }
 
         if (hasExplicitAttribution && !bucket.workspaceBreakdown && bucket.totalCalls > 0) {
@@ -1499,9 +1532,7 @@ export class DailyLedger {
         if (typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0) {
             recordedCall.streamingSeconds = call.streamingSeconds;
         }
-        if (callSurface !== 'unknown') {
-            recordedCall.surface = callSurface;
-        }
+        recordedCall.surface = callSurface;
         if (email) {
             recordedCall.account = email;
         }
@@ -1547,273 +1578,423 @@ export class DailyLedger {
         const tokenFields = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens'] as const;
         for (const entry of entries) {
             const call = entry.call;
-            if (!isValidCallTimestamp(call.createdAt)) { continue; }
-            const callTime = Date.parse(call.createdAt);
-            if ((start > 0 && callTime < start) || (end > 0 && callTime >= end)) { continue; }
-            const bucket = this.#accounts.get(call.accountEmail || '');
-            if (!bucket) { continue; }
-            let index = indexes.get(bucket);
-            if (!index) {
-                index = new Map();
-                for (const recorded of bucket.recordedCalls || []) {
-                    const matches = index.get(recorded.callId) || [];
-                    matches.push(recorded); index.set(recorded.callId, matches);
-                }
-                indexes.set(bucket, index);
-            }
+            const rawCreatedAt = typeof call.createdAt === 'string' ? call.createdAt.trim() : '';
+            const hasValidIncomingTs = isValidCallTimestamp(rawCreatedAt);
+            if (rawCreatedAt !== '' && !hasValidIncomingTs) { continue; }
+            const callTime = hasValidIncomingTs ? Date.parse(rawCreatedAt) : NaN;
+            if (hasValidIncomingTs && ((start > 0 && callTime < start) || (end > 0 && callTime >= end))) { continue; }
             const id = entry.dedupKey || fallbackCallId(call);
-            const matches = index.get(id)
-                || bucket.recordedCalls.filter(recorded => recordedCallIdentityMatches(recorded.callId, entry));
-            // Never guess which of several historical records a refreshed call belongs to.
-            if (matches.length !== 1) { continue; }
-            const recorded = matches[0];
-            const modelId = resolveCallModelId(call, resolveModelKeyForLedger(call));
-            if ((resolveModelId(recorded.modelId) || recorded.modelId) !== modelId) { continue; }
-            if (isValidCallTimestamp(recorded.createdAt) && Date.parse(recorded.createdAt) !== callTime) { continue; }
-
-            const parsedRecordedExec = parseExecDedupIdentity(recorded.callId);
-            const parsedIncomingExec = parseExecDedupIdentity(id);
-            if (
-                parsedRecordedExec?.isLegacyExecOnly
-                && parsedIncomingExec
-                && !parsedIncomingExec.isLegacyExecOnly
-                && typeof entry.execStepOrdinal === 'number'
-                && entry.execStepOrdinal > 0
-            ) {
-                continue;
-            }
-
-            const tokensIdentical = tokenFields.every(field => recorded[field] === call[field]);
+            const canonicalIncomingId = canonicalLogicalCallId(id);
             const decodedCanonId = (() => {
-                const canon = canonicalLogicalCallId(id);
-                try { return decodeURIComponent(canon); } catch { return canon; }
+                try { return decodeURIComponent(canonicalIncomingId); } catch { return canonicalIncomingId; }
             })();
-            const isExactStepQualifiedExec =
-                Boolean(parsedRecordedExec && parsedIncomingExec && !parsedRecordedExec.isLegacyExecOnly && !parsedIncomingExec.isLegacyExecOnly)
-                && canonicalLogicalCallId(recorded.callId) === canonicalLogicalCallId(id)
-                && decodedCanonId.includes('|step:');
-            const isMonotonicNonDecreasing =
-                tokenFields.every(field => call[field] >= recorded[field])
-                && (call.credits || 0) >= (recorded.credits || 0);
+            const parsedIncomingExec = parseExecDedupIdentity(id);
+            const modelId = resolveCallModelId(call, resolveModelKeyForLedger(call));
+            const emailKey = call.accountEmail || '';
 
-            if (!tokensIdentical && !(isExactStepQualifiedExec && isMonotonicNonDecreasing)) {
-                continue;
-            }
-
-            let updated = false;
-            if (!isValidCallTimestamp(recorded.createdAt)) {
-                recorded.createdAt = call.createdAt;
-                recorded.createdAtMs = callTime;
-                updated = true;
-            }
-            if (
-                parsedRecordedExec?.isLegacyExecOnly
-                && parsedIncomingExec
-                && !parsedIncomingExec.isLegacyExecOnly
-                && tokensIdentical
-                && (typeof entry.execStepOrdinal !== 'number' || entry.execStepOrdinal === 0)
-            ) {
-                const oldCanon = canonicalLogicalCallId(recorded.callId);
-                recorded.callId = id;
-                const pos = bucket.recordedCallIds.findIndex(x => canonicalLogicalCallId(x) === oldCanon);
-                if (pos >= 0) { bucket.recordedCallIds[pos] = id; }
-                else if (!bucket.recordedCallIds.includes(id)) { bucket.recordedCallIds.push(id); }
-                this.#allRecordedIds.add(id);
-                this.#allRecordedIds.add(canonicalLogicalCallId(id));
-                for (const [gKey, list] of this.#unclaimedLegacyExecCalls.entries()) {
-                    const rmIdx = list.indexOf(recorded);
-                    if (rmIdx >= 0) {
-                        list.splice(rmIdx, 1);
-                        if (list.length === 0) { this.#unclaimedLegacyExecCalls.delete(gKey); }
+            const bucket = this.#accounts.get(emailKey);
+            let matchedActive = false;
+            if (bucket) {
+                let index = indexes.get(bucket);
+                if (!index) {
+                    index = new Map();
+                    for (const recorded of bucket.recordedCalls || []) {
+                        const matches = index.get(recorded.callId) || [];
+                        matches.push(recorded); index.set(recorded.callId, matches);
                     }
+                    indexes.set(bucket, index);
                 }
-                updated = true;
-            }
+                const matches = index.get(id)
+                    || bucket.recordedCalls.filter(recorded => recordedCallIdentityMatches(recorded.callId, entry));
+                if (matches.length === 1) {
+                    matchedActive = true;
+                    const recorded = matches[0];
+                    if ((resolveModelId(recorded.modelId) || recorded.modelId) !== modelId) { continue; }
+                    if (hasValidIncomingTs && isValidCallTimestamp(recorded.createdAt) && Date.parse(recorded.createdAt) !== callTime) { continue; }
 
-            const hasTokenOrCreditGrowth =
-                !tokensIdentical
-                || (isExactStepQualifiedExec && (call.credits || 0) > (recorded.credits || 0));
-            if (hasTokenOrCreditGrowth && isExactStepQualifiedExec && isMonotonicNonDecreasing) {
-                const dIn = call.inputTokens - recorded.inputTokens;
-                const dOut = call.outputTokens - recorded.outputTokens;
-                const dThink = call.thinkingTokens - recorded.thinkingTokens;
-                const dCr = call.cacheReadTokens - recorded.cacheReadTokens;
-                const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
-                const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
-
-                const prevTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
-                const prevStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
-                const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
-                const prevCacheHit = recorded.cacheReadTokens > 0;
-                const wasUnpriced = Boolean(recorded.unpriced);
-
-                const nextCostDetail = estimateCallCostDetail(call, this.#dateKey);
-                const prevCost = recorded.estimatedCost || 0;
-                const nextCost = nextCostDetail.priced ? Math.max(prevCost, nextCostDetail.cost) : prevCost;
-                const dCost = Math.max(0, nextCost - prevCost);
-
-                recorded.inputTokens = call.inputTokens;
-                recorded.outputTokens = call.outputTokens;
-                recorded.thinkingTokens = call.thinkingTokens;
-                recorded.cacheReadTokens = call.cacheReadTokens;
-                recorded.cacheCreationTokens = call.cacheCreationTokens;
-                recorded.credits = Math.max(recorded.credits || 0, call.credits || 0);
-                recorded.estimatedCost = nextCost;
-                if (nextCostDetail.priced && recorded.unpriced) {
-                    delete recorded.unpriced;
-                }
-                if (typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0) {
-                    recorded.ttftSeconds = call.ttftSeconds;
-                }
-                if (typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0) {
-                    recorded.streamingSeconds = call.streamingSeconds;
-                }
-
-                bucket.totalInputTokens += dIn;
-                bucket.totalOutputTokens += dOut;
-                bucket.totalThinkingTokens += dThink;
-                bucket.totalCacheRead += dCr;
-                bucket.totalCacheCreation += dCc;
-                bucket.totalCredits += dCred;
-                bucket.totalEstimatedCost += dCost;
-
-                if (Object.prototype.hasOwnProperty.call(bucket.modelStats, recorded.modelKey)) {
-                    const stats = bucket.modelStats[recorded.modelKey];
-                    stats.inputTokens += dIn;
-                    stats.outputTokens += dOut;
-                    stats.thinkingTokens += dThink;
-                    stats.cacheReadTokens += dCr;
-                    stats.cacheCreationTokens += dCc;
-                    stats.credits += dCred;
-                    stats.estimatedCost += dCost;
-
-                    const nextTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
-                    if (prevTtft <= 0 && nextTtft > 0) {
-                        stats.ttftSum = (stats.ttftSum || 0) + nextTtft;
-                        stats.ttftCount = (stats.ttftCount || 0) + 1;
-                        stats.minTTFT = stats.minTTFT && stats.minTTFT > 0 ? Math.min(stats.minTTFT, nextTtft) : nextTtft;
-                        stats.maxTTFT = Math.max(stats.maxTTFT || 0, nextTtft);
+                    const parsedRecordedExec = parseExecDedupIdentity(recorded.callId);
+                    if (
+                        parsedRecordedExec?.isLegacyExecOnly
+                        && parsedIncomingExec
+                        && !parsedIncomingExec.isLegacyExecOnly
+                        && typeof entry.execStepOrdinal === 'number'
+                        && entry.execStepOrdinal > 0
+                    ) {
+                        continue;
                     }
-                    const nextStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
-                    if (prevStream <= 0 && nextStream > 0) {
-                        stats.streamingSum = (stats.streamingSum || 0) + nextStream;
-                        stats.streamingCount = (stats.streamingCount || 0) + 1;
-                    }
-                    const nextSpeedValid = nextStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
-                    if (!prevSpeedValid && nextSpeedValid) {
-                        stats.timedOutputTokens = (stats.timedOutputTokens || 0) + recorded.outputTokens;
-                        stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + nextStream;
-                    } else if (prevSpeedValid && nextSpeedValid) {
-                        stats.timedOutputTokens = (stats.timedOutputTokens || 0) + dOut;
-                        stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + Math.max(0, nextStream - prevStream);
-                    }
-                    if (!prevCacheHit && recorded.cacheReadTokens > 0) {
-                        stats.cacheHitCalls = (stats.cacheHitCalls || 0) + 1;
-                    }
-                }
 
-                if (bucket.surfaceBreakdown) {
-                    const surf = normalizeUsageSurface(recorded.surface ?? bucket.surface);
-                    if (bucket.surfaceBreakdown[surf]) {
-                        addSurfaceStats(
-                            bucket.surfaceBreakdown[surf]!,
-                            callToSurfaceStats(
-                                {
-                                    inputTokens: dIn,
-                                    outputTokens: dOut,
-                                    thinkingTokens: dThink,
-                                    cacheReadTokens: dCr,
-                                    cacheCreationTokens: dCc,
-                                    credits: dCred,
-                                },
-                                dCost,
-                                0,
-                            ),
-                        );
+                    const tokensIdentical = tokenFields.every(field => recorded[field] === call[field]);
+                    const isExactStepQualifiedExec =
+                        Boolean(parsedRecordedExec && parsedIncomingExec && !parsedRecordedExec.isLegacyExecOnly && !parsedIncomingExec.isLegacyExecOnly)
+                        && canonicalLogicalCallId(recorded.callId) === canonicalIncomingId
+                        && decodedCanonId.includes('|step:');
+                    const isMonotonicNonDecreasing =
+                        tokenFields.every(field => call[field] >= recorded[field])
+                        && (call.credits || 0) >= (recorded.credits || 0);
+
+                    if (!tokensIdentical && !(isExactStepQualifiedExec && isMonotonicNonDecreasing)) {
+                        continue;
                     }
-                }
-                if (bucket.workspaceBreakdown) {
-                    const wsKey = normalizeWorkspaceKey(recorded.workspace, recorded.authority);
-                    const wsEntry = bucket.workspaceBreakdown[wsKey];
-                    if (wsEntry) {
-                        wsEntry.inputTokens += dIn;
-                        wsEntry.outputTokens += dOut;
-                        wsEntry.thinkingTokens += dThink;
-                        wsEntry.cacheReadTokens += dCr;
-                        wsEntry.cacheCreationTokens += dCc;
-                        wsEntry.credits += dCred;
-                        wsEntry.knownCostUsd += dCost;
-                        if (wasUnpriced && !recorded.unpriced) {
-                            wsEntry.unpricedCalls = Math.max(0, wsEntry.unpricedCalls - 1);
+                    if (!hasValidIncomingTs && tokensIdentical) {
+                        continue;
+                    }
+
+                    let updated = false;
+                    if (hasValidIncomingTs && !isValidCallTimestamp(recorded.createdAt)) {
+                        recorded.createdAt = call.createdAt;
+                        recorded.createdAtMs = callTime;
+                        updated = true;
+                    }
+                    if (
+                        parsedRecordedExec?.isLegacyExecOnly
+                        && parsedIncomingExec
+                        && !parsedIncomingExec.isLegacyExecOnly
+                        && tokensIdentical
+                        && (typeof entry.execStepOrdinal !== 'number' || entry.execStepOrdinal === 0)
+                    ) {
+                        const oldCanon = canonicalLogicalCallId(recorded.callId);
+                        recorded.callId = id;
+                        const pos = bucket.recordedCallIds.findIndex(x => canonicalLogicalCallId(x) === oldCanon);
+                        if (pos >= 0) { bucket.recordedCallIds[pos] = id; }
+                        else if (!bucket.recordedCallIds.includes(id)) { bucket.recordedCallIds.push(id); }
+                        this.#allRecordedIds.add(id);
+                        this.#allRecordedIds.add(canonicalIncomingId);
+                        for (const [gKey, list] of this.#unclaimedLegacyExecCalls.entries()) {
+                            const rmIdx = list.indexOf(recorded);
+                            if (rmIdx >= 0) {
+                                list.splice(rmIdx, 1);
+                                if (list.length === 0) { this.#unclaimedLegacyExecCalls.delete(gKey); }
+                            }
                         }
-                        const surf = normalizeUsageSurface(recorded.surface ?? bucket.surface);
-                        if (wsEntry.bySurface?.[surf]) {
-                            addSurfaceStats(
-                                wsEntry.bySurface[surf]!,
-                                callToSurfaceStats(
-                                    {
-                                        inputTokens: dIn,
-                                        outputTokens: dOut,
-                                        thinkingTokens: dThink,
-                                        cacheReadTokens: dCr,
-                                        cacheCreationTokens: dCc,
-                                        credits: dCred,
-                                    },
-                                    dCost,
-                                    0,
-                                ),
-                            );
-                        }
+                        updated = true;
                     }
-                }
-                updated = true;
-            } else if ((recorded.estimatedCost === 0 || recorded.estimatedCost === undefined)
-                && Object.prototype.hasOwnProperty.call(bucket.modelStats, recorded.modelKey)) {
-                const stats = bucket.modelStats[recorded.modelKey];
-                const modelCalls = bucket.recordedCalls.filter(item => item.modelKey === recorded.modelKey);
-                const representedCost = modelCalls.reduce((sum, item) => sum + (item.estimatedCost || 0), 0);
-                const bucketCost = Object.values(bucket.modelStats).reduce((sum, item) => sum + item.estimatedCost, 0);
-                // An unexplained positive aggregate might already include the
-                // missing per-call amount. Only add a gap when totals reconcile.
-                const fullyRepresented = modelCalls.length === stats.calls
-                    && tokenFields.every(field => modelCalls.reduce((sum, item) => sum + item[field], 0) === stats[field])
-                    && sameAmount(stats.estimatedCost, representedCost)
-                    && sameAmount(bucket.totalEstimatedCost, bucketCost);
-                if (fullyRepresented) {
-                    const price = findPricingForDate(recorded.modelId || recorded.modelKey, {}, recorded.createdAt);
-                    const cost = price ? costFromTokens(recorded, price) : 0;
-                    if (Number.isFinite(cost) && cost > 0) {
-                        recorded.estimatedCost = cost;
-                        stats.estimatedCost += cost;
-                        bucket.totalEstimatedCost += cost;
+
+                    const hasTokenOrCreditGrowth =
+                        !tokensIdentical
+                        || (isExactStepQualifiedExec && (call.credits || 0) > (recorded.credits || 0));
+                    if (hasTokenOrCreditGrowth && isExactStepQualifiedExec && isMonotonicNonDecreasing) {
+                        const dIn = call.inputTokens - recorded.inputTokens;
+                        const dOut = call.outputTokens - recorded.outputTokens;
+                        const dThink = call.thinkingTokens - recorded.thinkingTokens;
+                        const dCr = call.cacheReadTokens - recorded.cacheReadTokens;
+                        const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
+                        const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
+
+                        const prevTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
+                        const prevStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
+                        const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                        const prevCacheHit = recorded.cacheReadTokens > 0;
+                        const wasUnpriced = Boolean(recorded.unpriced);
+
+                        const nextCostDetail = estimateCallCostDetail(call, this.#dateKey);
+                        const prevCost = recorded.estimatedCost || 0;
+                        const nextCost = nextCostDetail.priced ? Math.max(prevCost, nextCostDetail.cost) : prevCost;
+                        const dCost = Math.max(0, nextCost - prevCost);
+
+                        recorded.inputTokens = call.inputTokens;
+                        recorded.outputTokens = call.outputTokens;
+                        recorded.thinkingTokens = call.thinkingTokens;
+                        recorded.cacheReadTokens = call.cacheReadTokens;
+                        recorded.cacheCreationTokens = call.cacheCreationTokens;
+                        recorded.credits = Math.max(recorded.credits || 0, call.credits || 0);
+                        recorded.estimatedCost = nextCost;
+                        if (nextCostDetail.priced && recorded.unpriced) {
+                            delete recorded.unpriced;
+                        }
+                        if (typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0) {
+                            recorded.ttftSeconds = call.ttftSeconds;
+                        }
+                        if (typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0) {
+                            recorded.streamingSeconds = call.streamingSeconds;
+                        }
+
+                        bucket.totalInputTokens += dIn;
+                        bucket.totalOutputTokens += dOut;
+                        bucket.totalThinkingTokens += dThink;
+                        bucket.totalCacheRead += dCr;
+                        bucket.totalCacheCreation += dCc;
+                        bucket.totalCredits += dCred;
+                        bucket.totalEstimatedCost += dCost;
+
+                        if (Object.prototype.hasOwnProperty.call(bucket.modelStats, recorded.modelKey)) {
+                            const stats = bucket.modelStats[recorded.modelKey];
+                            stats.inputTokens += dIn;
+                            stats.outputTokens += dOut;
+                            stats.thinkingTokens += dThink;
+                            stats.cacheReadTokens += dCr;
+                            stats.cacheCreationTokens += dCc;
+                            stats.credits += dCred;
+                            stats.estimatedCost += dCost;
+
+                            const nextTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
+                            if (prevTtft <= 0 && nextTtft > 0) {
+                                stats.ttftSum = (stats.ttftSum || 0) + nextTtft;
+                                stats.ttftCount = (stats.ttftCount || 0) + 1;
+                                stats.minTTFT = stats.minTTFT && stats.minTTFT > 0 ? Math.min(stats.minTTFT, nextTtft) : nextTtft;
+                                stats.maxTTFT = Math.max(stats.maxTTFT || 0, nextTtft);
+                            }
+                            const nextStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
+                            if (prevStream <= 0 && nextStream > 0) {
+                                stats.streamingSum = (stats.streamingSum || 0) + nextStream;
+                                stats.streamingCount = (stats.streamingCount || 0) + 1;
+                            } else if (prevStream > 0 && nextStream > prevStream) {
+                                stats.streamingSum = (stats.streamingSum || 0) + (nextStream - prevStream);
+                            }
+                            const nextSpeedValid = nextStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                            if (!prevSpeedValid && nextSpeedValid) {
+                                stats.timedOutputTokens = (stats.timedOutputTokens || 0) + recorded.outputTokens;
+                                stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + nextStream;
+                            } else if (prevSpeedValid && nextSpeedValid) {
+                                stats.timedOutputTokens = (stats.timedOutputTokens || 0) + dOut;
+                                stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + Math.max(0, nextStream - prevStream);
+                            }
+                            if (!prevCacheHit && recorded.cacheReadTokens > 0) {
+                                stats.cacheHitCalls = (stats.cacheHitCalls || 0) + 1;
+                            }
+                        }
+
                         if (bucket.surfaceBreakdown) {
                             const surf = normalizeUsageSurface(recorded.surface ?? bucket.surface);
                             if (bucket.surfaceBreakdown[surf]) {
-                                bucket.surfaceBreakdown[surf]!.estimatedCost += cost;
+                                addSurfaceStats(
+                                    bucket.surfaceBreakdown[surf]!,
+                                    callToSurfaceStats(
+                                        {
+                                            inputTokens: dIn,
+                                            outputTokens: dOut,
+                                            thinkingTokens: dThink,
+                                            cacheReadTokens: dCr,
+                                            cacheCreationTokens: dCc,
+                                            credits: dCred,
+                                        },
+                                        dCost,
+                                        0,
+                                    ),
+                                );
                             }
                         }
                         if (bucket.workspaceBreakdown) {
                             const wsKey = normalizeWorkspaceKey(recorded.workspace, recorded.authority);
                             const wsEntry = bucket.workspaceBreakdown[wsKey];
                             if (wsEntry) {
-                                wsEntry.knownCostUsd += cost;
-                                if (recorded.unpriced) {
+                                wsEntry.inputTokens += dIn;
+                                wsEntry.outputTokens += dOut;
+                                wsEntry.thinkingTokens += dThink;
+                                wsEntry.cacheReadTokens += dCr;
+                                wsEntry.cacheCreationTokens += dCc;
+                                wsEntry.credits += dCred;
+                                wsEntry.knownCostUsd += dCost;
+                                if (wasUnpriced && !recorded.unpriced) {
                                     wsEntry.unpricedCalls = Math.max(0, wsEntry.unpricedCalls - 1);
                                 }
                                 const surf = normalizeUsageSurface(recorded.surface ?? bucket.surface);
                                 if (wsEntry.bySurface?.[surf]) {
-                                    wsEntry.bySurface[surf]!.estimatedCost += cost;
+                                    addSurfaceStats(
+                                        wsEntry.bySurface[surf]!,
+                                        callToSurfaceStats(
+                                            {
+                                                inputTokens: dIn,
+                                                outputTokens: dOut,
+                                                thinkingTokens: dThink,
+                                                cacheReadTokens: dCr,
+                                                cacheCreationTokens: dCc,
+                                                credits: dCred,
+                                            },
+                                            dCost,
+                                            0,
+                                        ),
+                                    );
                                 }
                             }
                         }
-                        if (recorded.unpriced) {
-                            delete recorded.unpriced;
-                        }
                         updated = true;
+                    } else if (hasValidIncomingTs && (recorded.estimatedCost === 0 || recorded.estimatedCost === undefined)
+                        && Object.prototype.hasOwnProperty.call(bucket.modelStats, recorded.modelKey)) {
+                        const stats = bucket.modelStats[recorded.modelKey];
+                        const modelCalls = bucket.recordedCalls.filter(item => item.modelKey === recorded.modelKey);
+                        const representedCost = modelCalls.reduce((sum, item) => sum + (item.estimatedCost || 0), 0);
+                        const bucketCost = Object.values(bucket.modelStats).reduce((sum, item) => sum + item.estimatedCost, 0);
+                        // An unexplained positive aggregate might already include the
+                        // missing per-call amount. Only add a gap when totals reconcile.
+                        const fullyRepresented = modelCalls.length === stats.calls
+                            && tokenFields.every(field => modelCalls.reduce((sum, item) => sum + item[field], 0) === stats[field])
+                            && sameAmount(stats.estimatedCost, representedCost)
+                            && sameAmount(bucket.totalEstimatedCost, bucketCost);
+                        if (fullyRepresented) {
+                            const price = findPricingForDate(recorded.modelId || recorded.modelKey, {}, recorded.createdAt);
+                            const cost = price ? costFromTokens(recorded, price) : 0;
+                            if (Number.isFinite(cost) && cost > 0) {
+                                recorded.estimatedCost = cost;
+                                stats.estimatedCost += cost;
+                                bucket.totalEstimatedCost += cost;
+                                if (bucket.surfaceBreakdown) {
+                                    const surf = normalizeUsageSurface(recorded.surface ?? bucket.surface);
+                                    if (bucket.surfaceBreakdown[surf]) {
+                                        bucket.surfaceBreakdown[surf]!.estimatedCost += cost;
+                                    }
+                                }
+                                if (bucket.workspaceBreakdown) {
+                                    const wsKey = normalizeWorkspaceKey(recorded.workspace, recorded.authority);
+                                    const wsEntry = bucket.workspaceBreakdown[wsKey];
+                                    if (wsEntry) {
+                                        wsEntry.knownCostUsd += cost;
+                                        if (recorded.unpriced) {
+                                            wsEntry.unpricedCalls = Math.max(0, wsEntry.unpricedCalls - 1);
+                                        }
+                                        const surf = normalizeUsageSurface(recorded.surface ?? bucket.surface);
+                                        if (wsEntry.bySurface?.[surf]) {
+                                            wsEntry.bySurface[surf]!.estimatedCost += cost;
+                                        }
+                                    }
+                                }
+                                if (recorded.unpriced) {
+                                    delete recorded.unpriced;
+                                }
+                                updated = true;
+                            }
+                        }
                     }
+                    if (updated) { changed++; }
                 }
             }
-            if (updated) { changed++; }
+
+            // Reconcile settled exact step-qualified calls if finalized tokens arrive right after quota-reset settlement (#39.17c)
+            if (!matchedActive && parsedIncomingExec && !parsedIncomingExec.isLegacyExecOnly && decodedCanonId.includes('|step:')) {
+                for (const s of this.#settled) {
+                    if ((s.accountEmail || '') !== emailKey || !Array.isArray(s.settledCalls)) { continue; }
+                    const sMatches = s.settledCalls.filter(rc => canonicalLogicalCallId(rc.callId) === canonicalIncomingId);
+                    if (sMatches.length !== 1) { continue; }
+                    const recorded = sMatches[0];
+                    if ((resolveModelId(recorded.modelId) || recorded.modelId) !== modelId) { continue; }
+                    if (hasValidIncomingTs && isValidCallTimestamp(recorded.createdAt) && Date.parse(recorded.createdAt) !== callTime) { continue; }
+                    const tokensIdentical = tokenFields.every(field => recorded[field] === call[field]);
+                    const isMonotonic =
+                        tokenFields.every(field => call[field] >= recorded[field])
+                        && (call.credits || 0) >= (recorded.credits || 0);
+                    const hasGrowth = !tokensIdentical || (call.credits || 0) > (recorded.credits || 0);
+                    if (!hasGrowth || !isMonotonic) { continue; }
+
+                    const dIn = call.inputTokens - recorded.inputTokens;
+                    const dOut = call.outputTokens - recorded.outputTokens;
+                    const dThink = call.thinkingTokens - recorded.thinkingTokens;
+                    const dCr = call.cacheReadTokens - recorded.cacheReadTokens;
+                    const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
+                    const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
+                    const prevStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
+                    const prevTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
+                    const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                    const prevCacheHit = recorded.cacheReadTokens > 0;
+                    const wasUnpriced = Boolean(recorded.unpriced);
+                    const nextCostDetail = estimateCallCostDetail(call, this.#dateKey);
+                    const prevCost = recorded.estimatedCost || 0;
+                    const nextCost = nextCostDetail.priced ? Math.max(prevCost, nextCostDetail.cost) : prevCost;
+                    const dCost = Math.max(0, nextCost - prevCost);
+
+                    if (hasValidIncomingTs && !isValidCallTimestamp(recorded.createdAt)) {
+                        recorded.createdAt = call.createdAt;
+                        recorded.createdAtMs = callTime;
+                    }
+                    recorded.inputTokens = call.inputTokens;
+                    recorded.outputTokens = call.outputTokens;
+                    recorded.thinkingTokens = call.thinkingTokens;
+                    recorded.cacheReadTokens = call.cacheReadTokens;
+                    recorded.cacheCreationTokens = call.cacheCreationTokens;
+                    recorded.credits = Math.max(recorded.credits || 0, call.credits || 0);
+                    recorded.estimatedCost = nextCost;
+                    if (nextCostDetail.priced && recorded.unpriced) { delete recorded.unpriced; }
+                    if (typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0) {
+                        recorded.ttftSeconds = call.ttftSeconds;
+                    }
+                    if (typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0) {
+                        recorded.streamingSeconds = call.streamingSeconds;
+                    }
+
+                    s.totalInputTokens += dIn;
+                    s.totalOutputTokens += dOut;
+                    s.totalThinkingTokens = (s.totalThinkingTokens || 0) + dThink;
+                    s.totalCacheRead += dCr;
+                    s.totalCacheCreation = (s.totalCacheCreation || 0) + dCc;
+                    s.totalCredits += dCred;
+                    s.totalEstimatedCost += dCost;
+                    if (s.modelStats && Object.prototype.hasOwnProperty.call(s.modelStats, recorded.modelKey)) {
+                        const stats = s.modelStats[recorded.modelKey];
+                        stats.inputTokens += dIn;
+                        stats.outputTokens += dOut;
+                        stats.thinkingTokens += dThink;
+                        stats.cacheReadTokens += dCr;
+                        stats.cacheCreationTokens += dCc;
+                        stats.credits += dCred;
+                        stats.estimatedCost += dCost;
+                        const nextTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
+                        if (prevTtft <= 0 && nextTtft > 0) {
+                            stats.ttftSum = (stats.ttftSum || 0) + nextTtft;
+                            stats.ttftCount = (stats.ttftCount || 0) + 1;
+                            stats.minTTFT = stats.minTTFT && stats.minTTFT > 0 ? Math.min(stats.minTTFT, nextTtft) : nextTtft;
+                            stats.maxTTFT = Math.max(stats.maxTTFT || 0, nextTtft);
+                        }
+                        const nextStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
+                        if (prevStream <= 0 && nextStream > 0) {
+                            stats.streamingSum = (stats.streamingSum || 0) + nextStream;
+                            stats.streamingCount = (stats.streamingCount || 0) + 1;
+                        } else if (prevStream > 0 && nextStream > prevStream) {
+                            stats.streamingSum = (stats.streamingSum || 0) + (nextStream - prevStream);
+                        }
+                        const nextSpeedValid = nextStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                        if (!prevSpeedValid && nextSpeedValid) {
+                            stats.timedOutputTokens = (stats.timedOutputTokens || 0) + recorded.outputTokens;
+                            stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + nextStream;
+                        } else if (prevSpeedValid && nextSpeedValid) {
+                            stats.timedOutputTokens = (stats.timedOutputTokens || 0) + dOut;
+                            stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + Math.max(0, nextStream - prevStream);
+                        }
+                        if (!prevCacheHit && recorded.cacheReadTokens > 0) {
+                            stats.cacheHitCalls = (stats.cacheHitCalls || 0) + 1;
+                        }
+                    }
+                    if (s.surfaceBreakdown) {
+                        const surf = normalizeUsageSurface(recorded.surface ?? s.surface);
+                        if (s.surfaceBreakdown[surf]) {
+                            addSurfaceStats(
+                                s.surfaceBreakdown[surf]!,
+                                callToSurfaceStats(
+                                    { inputTokens: dIn, outputTokens: dOut, thinkingTokens: dThink, cacheReadTokens: dCr, cacheCreationTokens: dCc, credits: dCred },
+                                    dCost,
+                                    0,
+                                ),
+                            );
+                        }
+                    }
+                    if (s.workspaceBreakdown) {
+                        const wsKey = normalizeWorkspaceKey(recorded.workspace, recorded.authority);
+                        const wsEntry = s.workspaceBreakdown[wsKey];
+                        if (wsEntry) {
+                            wsEntry.inputTokens += dIn;
+                            wsEntry.outputTokens += dOut;
+                            wsEntry.thinkingTokens += dThink;
+                            wsEntry.cacheReadTokens += dCr;
+                            wsEntry.cacheCreationTokens += dCc;
+                            wsEntry.credits += dCred;
+                            wsEntry.knownCostUsd += dCost;
+                            if (wasUnpriced && !recorded.unpriced) {
+                                wsEntry.unpricedCalls = Math.max(0, wsEntry.unpricedCalls - 1);
+                            }
+                            const surf = normalizeUsageSurface(recorded.surface ?? s.surface);
+                            if (wsEntry.bySurface?.[surf]) {
+                                addSurfaceStats(
+                                    wsEntry.bySurface[surf]!,
+                                    callToSurfaceStats(
+                                        { inputTokens: dIn, outputTokens: dOut, thinkingTokens: dThink, cacheReadTokens: dCr, cacheCreationTokens: dCc, credits: dCred },
+                                        dCost,
+                                        0,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    changed++;
+                    break;
+                }
+            }
         }
         return changed;
     }
@@ -2428,6 +2609,70 @@ export class DailyLedger {
         }
     }
 
+    static #rebuildSurfaceBreakdownFromCollapsedCalls(
+        existingSb: Partial<Record<UsageSurface, SurfaceUsageStats>> | undefined,
+        beforeCalls: readonly LedgerRecordedCall[],
+        collapsedCalls: readonly LedgerRecordedCall[],
+        fallbackSurface?: UsageSurface,
+    ): Partial<Record<UsageSurface, SurfaceUsageStats>> | undefined {
+        if (!existingSb) { return undefined; }
+        const residualSb = cloneSurfaceBreakdown(existingSb) ?? {};
+        for (const c of beforeCalls) {
+            const surf = normalizeUsageSurface(c.surface ?? fallbackSurface);
+            const cur = residualSb[surf];
+            if (cur) {
+                subtractSurfaceStats(cur, callToSurfaceStats(c, c.estimatedCost || 0, 1));
+                if (!hasSurfaceStatsData(cur)) { delete residualSb[surf]; }
+            }
+        }
+        const rebuilt: Partial<Record<UsageSurface, SurfaceUsageStats>> = residualSb;
+        for (const c of collapsedCalls) {
+            const surf = normalizeUsageSurface(c.surface ?? fallbackSurface);
+            const cur = rebuilt[surf] || emptySurfaceStats();
+            addSurfaceStats(cur, callToSurfaceStats(c, c.estimatedCost || 0, 1));
+            rebuilt[surf] = cur;
+        }
+        for (const [k, v] of Object.entries(rebuilt)) {
+            if (!v || !hasSurfaceStatsData(v)) { delete rebuilt[k as UsageSurface]; }
+        }
+        return Object.keys(rebuilt).length > 0 ? rebuilt : undefined;
+    }
+
+    static #rebuildWorkspaceBreakdownFromCollapsedCalls(
+        existingWb: Record<string, WorkspaceUsageStats> | undefined,
+        beforeCalls: readonly LedgerRecordedCall[],
+        collapsedCalls: readonly LedgerRecordedCall[],
+        fallbackSurface?: UsageSurface,
+    ): Record<string, WorkspaceUsageStats> | undefined {
+        if (!existingWb) { return undefined; }
+        const residualWb = cloneWorkspaceBreakdown(existingWb) ?? {};
+        for (const c of beforeCalls) {
+            const wsKey = normalizeWorkspaceKey(c.workspace, c.authority);
+            const cur = residualWb[wsKey];
+            if (cur) {
+                const surf = normalizeUsageSurface(c.surface ?? fallbackSurface);
+                const knownCost = c.unpriced ? 0 : (c.estimatedCost || 0);
+                subtractWorkspaceStats(cur, {
+                    calls: 1, inputTokens: c.inputTokens, outputTokens: c.outputTokens,
+                    thinkingTokens: c.thinkingTokens, cacheReadTokens: c.cacheReadTokens,
+                    cacheCreationTokens: c.cacheCreationTokens, credits: c.credits,
+                    knownCostUsd: knownCost, unpricedCalls: c.unpriced ? 1 : 0,
+                    bySurface: { [surf]: callToSurfaceStats(c, knownCost, 1) },
+                });
+                if (!hasWorkspaceStatsData(cur)) { delete residualWb[wsKey]; }
+            }
+        }
+        const rebuilt: Record<string, WorkspaceUsageStats> = residualWb;
+        for (const c of collapsedCalls) {
+            const wsKey = normalizeWorkspaceKey(c.workspace, c.authority);
+            addCallToWorkspaceBreakdown(rebuilt, wsKey, c, normalizeUsageSurface(c.surface ?? fallbackSurface));
+        }
+        for (const [k, v] of Object.entries(rebuilt)) {
+            if (!v || !hasWorkspaceStatsData(v)) { delete rebuilt[k]; }
+        }
+        return Object.keys(rebuilt).length > 0 ? rebuilt : undefined;
+    }
+
     static #reconcileRestoredBucketLegacyExec(bucket: LedgerAccountBucket): void {
         if (!Array.isArray(bucket.recordedCalls) || bucket.recordedCalls.length === 0) {
             return;
@@ -2453,9 +2698,6 @@ export class DailyLedger {
                 residuals[mk] = diff;
             }
         }
-
-        const survivingSet = new Set(collapsed.map(c => canonicalLogicalCallId(c.callId)));
-        const droppedCalls = beforeCalls.filter(c => !survivingSet.has(canonicalLogicalCallId(c.callId)));
 
         bucket.recordedCalls = collapsed;
         const rebuiltStats: Record<string, LedgerModelStats> = {};
@@ -2491,36 +2733,25 @@ export class DailyLedger {
         bucket.totalCredits = totalCred;
         bucket.totalEstimatedCost = totalCost;
 
-        if (bucket.surfaceBreakdown && droppedCalls.length > 0) {
-            for (const dc of droppedCalls) {
-                const surf = normalizeUsageSurface(dc.surface ?? bucket.surface);
-                const cur = bucket.surfaceBreakdown[surf];
-                if (cur) {
-                    subtractSurfaceStats(cur, callToSurfaceStats(dc, dc.estimatedCost || 0, 1));
-                    if (!hasSurfaceStatsData(cur)) { delete bucket.surfaceBreakdown[surf]; }
-                }
-            }
-            if (Object.keys(bucket.surfaceBreakdown).length === 0) { delete bucket.surfaceBreakdown; }
+        if (bucket.surfaceBreakdown) {
+            const rebuiltSb = DailyLedger.#rebuildSurfaceBreakdownFromCollapsedCalls(
+                bucket.surfaceBreakdown,
+                beforeCalls,
+                collapsed,
+                bucket.surface,
+            );
+            if (rebuiltSb) { bucket.surfaceBreakdown = rebuiltSb; }
+            else { delete bucket.surfaceBreakdown; }
         }
-        if (bucket.workspaceBreakdown && droppedCalls.length > 0) {
-            for (const dc of droppedCalls) {
-                const wsKey = normalizeWorkspaceKey(dc.workspace, dc.authority);
-                const cur = bucket.workspaceBreakdown[wsKey];
-                if (cur) {
-                    const surf = normalizeUsageSurface(dc.surface ?? bucket.surface);
-                    const surfSnap = callToSurfaceStats(dc, dc.unpriced ? 0 : (dc.estimatedCost || 0), 1);
-                    subtractWorkspaceStats(cur, {
-                        calls: 1, inputTokens: dc.inputTokens, outputTokens: dc.outputTokens,
-                        thinkingTokens: dc.thinkingTokens, cacheReadTokens: dc.cacheReadTokens,
-                        cacheCreationTokens: dc.cacheCreationTokens, credits: dc.credits,
-                        knownCostUsd: dc.unpriced ? 0 : (dc.estimatedCost || 0),
-                        unpricedCalls: dc.unpriced ? 1 : 0,
-                        bySurface: { [surf]: surfSnap },
-                    });
-                    if (!hasWorkspaceStatsData(cur)) { delete bucket.workspaceBreakdown[wsKey]; }
-                }
-            }
-            if (Object.keys(bucket.workspaceBreakdown).length === 0) { delete bucket.workspaceBreakdown; }
+        if (bucket.workspaceBreakdown) {
+            const rebuiltWb = DailyLedger.#rebuildWorkspaceBreakdownFromCollapsedCalls(
+                bucket.workspaceBreakdown,
+                beforeCalls,
+                collapsed,
+                bucket.surface,
+            );
+            if (rebuiltWb) { bucket.workspaceBreakdown = rebuiltWb; }
+            else { delete bucket.workspaceBreakdown; }
         }
     }
 
@@ -2551,9 +2782,6 @@ export class DailyLedger {
                 residuals[mk] = diff;
             }
         }
-
-        const survivingSet = new Set(collapsed.map(c => canonicalLogicalCallId(c.callId)));
-        const droppedCalls = beforeCalls.filter(c => !survivingSet.has(canonicalLogicalCallId(c.callId)));
 
         entry.settledCalls = collapsed;
         const rebuiltStats: Record<string, LedgerModelStats> = {};
@@ -2591,36 +2819,25 @@ export class DailyLedger {
         entry.totalCredits = totalCred;
         entry.totalEstimatedCost = totalCost;
 
-        if (entry.surfaceBreakdown && droppedCalls.length > 0) {
-            for (const dc of droppedCalls) {
-                const surf = normalizeUsageSurface(dc.surface ?? entry.surface);
-                const cur = entry.surfaceBreakdown[surf];
-                if (cur) {
-                    subtractSurfaceStats(cur, callToSurfaceStats(dc, dc.estimatedCost || 0, 1));
-                    if (!hasSurfaceStatsData(cur)) { delete entry.surfaceBreakdown[surf]; }
-                }
-            }
-            if (Object.keys(entry.surfaceBreakdown).length === 0) { delete entry.surfaceBreakdown; }
+        if (entry.surfaceBreakdown) {
+            const rebuiltSb = DailyLedger.#rebuildSurfaceBreakdownFromCollapsedCalls(
+                entry.surfaceBreakdown,
+                beforeCalls,
+                collapsed,
+                entry.surface,
+            );
+            if (rebuiltSb) { entry.surfaceBreakdown = rebuiltSb; }
+            else { delete entry.surfaceBreakdown; }
         }
-        if (entry.workspaceBreakdown && droppedCalls.length > 0) {
-            for (const dc of droppedCalls) {
-                const wsKey = normalizeWorkspaceKey(dc.workspace, dc.authority);
-                const cur = entry.workspaceBreakdown[wsKey];
-                if (cur) {
-                    const surf = normalizeUsageSurface(dc.surface ?? entry.surface);
-                    const surfSnap = callToSurfaceStats(dc, dc.unpriced ? 0 : (dc.estimatedCost || 0), 1);
-                    subtractWorkspaceStats(cur, {
-                        calls: 1, inputTokens: dc.inputTokens, outputTokens: dc.outputTokens,
-                        thinkingTokens: dc.thinkingTokens, cacheReadTokens: dc.cacheReadTokens,
-                        cacheCreationTokens: dc.cacheCreationTokens, credits: dc.credits,
-                        knownCostUsd: dc.unpriced ? 0 : (dc.estimatedCost || 0),
-                        unpricedCalls: dc.unpriced ? 1 : 0,
-                        bySurface: { [surf]: surfSnap },
-                    });
-                    if (!hasWorkspaceStatsData(cur)) { delete entry.workspaceBreakdown[wsKey]; }
-                }
-            }
-            if (Object.keys(entry.workspaceBreakdown).length === 0) { delete entry.workspaceBreakdown; }
+        if (entry.workspaceBreakdown) {
+            const rebuiltWb = DailyLedger.#rebuildWorkspaceBreakdownFromCollapsedCalls(
+                entry.workspaceBreakdown,
+                beforeCalls,
+                collapsed,
+                entry.surface,
+            );
+            if (rebuiltWb) { entry.workspaceBreakdown = rebuiltWb; }
+            else { delete entry.workspaceBreakdown; }
         }
     }
 

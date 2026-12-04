@@ -168,6 +168,8 @@ export interface GMCallEntry {
     systemContextItems: GMSystemContextItem[];
     /** Account email that triggered this call (for multi-account isolation) */
     accountEmail?: string;
+    /** True when accountEmail was fallback-stamped on post-switch/historical hydration rather than verified live ownership. */
+    accountInferred?: boolean;
     /** Per-step AI tool invocations: stepIdx → tool names invoked at that step.
      *  Extracted from messagePrompts SYSTEM entries' toolCalls[]. */
     toolCallsByStep: Record<number, string[]>;
@@ -238,6 +240,8 @@ export interface GMConversationData {
     calls: GMCallEntry[];
     /** Max calls observed for this conversation across rewinds/reloads. */
     lifetimeCalls?: number;
+    /** True when `calls` reflects a live GM fetch rather than a stripped stub after `reset()` / `restore()`. */
+    hydrated?: boolean;
     coveredSteps: number;
     coverageRate: number;   // coveredSteps / totalSteps
     /** Deduplicated checkpoint summaries across all calls in this conversation */

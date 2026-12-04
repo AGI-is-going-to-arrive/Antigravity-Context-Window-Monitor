@@ -2846,9 +2846,13 @@ export function parseUserQuotaSummary(raw: unknown): UserQuotaSummary | null {
         }
 
         if (buckets.length === 0) { continue; }
+        const isFiniteWindowFraction = (v: unknown): v is number =>
+            typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
         const pool = inferQuotaSummaryPool(displayName, buckets);
-        const fiveHour = buckets.find(b => b.window === '5h');
-        const weekly = buckets.find(b => b.window === 'weekly');
+        const fiveHour = buckets.find(b => b.window === '5h' && isFiniteWindowFraction(b.remainingFraction))
+            ?? buckets.find(b => b.window === '5h');
+        const weekly = buckets.find(b => b.window === 'weekly' && isFiniteWindowFraction(b.remainingFraction))
+            ?? buckets.find(b => b.window === 'weekly');
         groups.push({
             ...(pool ? { pool } : {}),
             displayName: displayName || (pool === 'gemini' ? 'Gemini Models' : pool === 'premium' ? 'Claude and GPT models' : 'Models'),
@@ -2860,12 +2864,14 @@ export function parseUserQuotaSummary(raw: unknown): UserQuotaSummary | null {
     }
 
     const hasValidWindowFraction = groups.some(g =>
-        g.buckets.some(b =>
-            typeof b.remainingFraction === 'number'
-            && Number.isFinite(b.remainingFraction)
-            && b.remainingFraction >= 0
-            && b.remainingFraction <= 1,
-        ),
+        (typeof g.fiveHour?.remainingFraction === 'number'
+            && Number.isFinite(g.fiveHour.remainingFraction)
+            && g.fiveHour.remainingFraction >= 0
+            && g.fiveHour.remainingFraction <= 1)
+        || (typeof g.weekly?.remainingFraction === 'number'
+            && Number.isFinite(g.weekly.remainingFraction)
+            && g.weekly.remainingFraction >= 0
+            && g.weekly.remainingFraction <= 1),
     );
     if (groups.length === 0 || !hasValidWindowFraction) { return null; }
     const description = typeof payload.description === 'string' && payload.description.trim()

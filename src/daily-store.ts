@@ -621,6 +621,27 @@ export function mergeLateCallsIntoCycle(
         }
     }
 
+    const extractStepAnchor = (canonId: string): number | null => {
+        let dec = canonId;
+        try { dec = decodeURIComponent(canonId); } catch { /* ignore */ }
+        const m = dec.match(/\|step:(\d+)(?:\||$)/);
+        return m ? Number(m[1]) : null;
+    };
+    const minIncomingStepAnchorByExec = new Map<string, number>();
+    for (const rawCall of calls) {
+        if (!rawCall || !rawCall.callId) { continue; }
+        const canon = canonicalLogicalCallId(rawCall.callId);
+        const p = parseExecDedupIdentity(canon);
+        if (!p || p.isLegacyExecOnly) { continue; }
+        const anc = extractStepAnchor(canon);
+        if (anc !== null) {
+            const prev = minIncomingStepAnchorByExec.get(p.execId);
+            if (prev === undefined || anc < prev) {
+                minIncomingStepAnchorByExec.set(p.execId, anc);
+            }
+        }
+    }
+
     const upgradedLegacyPairs: Array<{ oldKey: string; newCanonicalId: string }> = [];
     const toApply: Array<{ canonicalId: string; call: DailyMergedLateCall }> = [];
     for (const rawCall of calls) {
@@ -631,7 +652,12 @@ export function mergeLateCallsIntoCycle(
         }
 
         const parsedExec = parseExecDedupIdentity(canonicalId);
-        const canClaimLegacySlot = !(typeof rawCall.execStepOrdinal === 'number' && rawCall.execStepOrdinal > 0);
+        const explicitOrd = typeof rawCall.execStepOrdinal === 'number' ? rawCall.execStepOrdinal : undefined;
+        const stepAnc = parsedExec && !parsedExec.isLegacyExecOnly ? extractStepAnchor(canonicalId) : null;
+        const minAnc = parsedExec ? minIncomingStepAnchorByExec.get(parsedExec.execId) : undefined;
+        const canClaimLegacySlot =
+            (explicitOrd === undefined || explicitOrd === 0)
+            && (explicitOrd === 0 || stepAnc === null || minAnc === undefined || stepAnc <= minAnc);
         if (parsedExec && !parsedExec.isLegacyExecOnly && canClaimLegacySlot) {
             const candidateKeys = parsedExec.scope
                 ? [parsedExec.groupKey, `exec:${parsedExec.execId}`]
@@ -1123,6 +1149,9 @@ function sanitizeImportedCycleEntry(raw: unknown, dateKey: string): DailyCycleEn
                 ...(typeof r.authority === 'string' ? { authority: r.authority } : {}),
                 ...(r.unpriced === true ? { unpriced: true } : {}),
                 ...(r.fromDaySnapshot === true ? { fromDaySnapshot: true } : {}),
+                ...(typeof r.execStepOrdinal === 'number' && Number.isSafeInteger(r.execStepOrdinal) && r.execStepOrdinal >= 0
+                    ? { execStepOrdinal: r.execStepOrdinal }
+                    : {}),
             };
         }
         if (Object.keys(lmc).length > 0) { sanitized.lateMergedCalls = lmc; }

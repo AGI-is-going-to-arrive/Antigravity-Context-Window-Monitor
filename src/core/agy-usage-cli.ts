@@ -171,12 +171,12 @@ export function redactCliDiagnosticText(raw: string | undefined | null, maxLen =
         return '';
     }
     const cleaned = raw
+        .replace(URL_USERINFO_REDACT_RE, '$1<redacted-secret>@')
         .replace(EMAIL_REDACT_RE, '<redacted-email>')
         .replace(BEARER_TOKEN_REDACT_RE, '<redacted-token>')
         .replace(JSON_SECRET_FIELD_RE, '$1"<redacted-secret>"')
         .replace(KV_SECRET_REDACT_RE, '$1<redacted-secret>')
         .replace(QUERY_SECRET_REDACT_RE, '$1<redacted-secret>')
-        .replace(URL_USERINFO_REDACT_RE, '$1<redacted-secret>@')
         .replace(/[\x00-\x1F\x7F]+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
@@ -493,18 +493,17 @@ function extractCliAccountEmail(raw: unknown): string | null {
     return null;
 }
 
+function isFiniteUnitFraction(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
 function hasValidQuotaSummaryWindowFraction(summary: UserQuotaSummary | null | undefined): boolean {
     if (!summary || !Array.isArray(summary.groups) || summary.groups.length === 0) {
         return false;
     }
     return summary.groups.some((group) =>
-        Array.isArray(group.buckets)
-        && group.buckets.some((bucket) =>
-            typeof bucket.remainingFraction === 'number'
-            && Number.isFinite(bucket.remainingFraction)
-            && bucket.remainingFraction >= 0
-            && bucket.remainingFraction <= 1,
-        ),
+        isFiniteUnitFraction(group.fiveHour?.remainingFraction)
+        || isFiniteUnitFraction(group.weekly?.remainingFraction),
     );
 }
 
@@ -790,14 +789,78 @@ export async function runAgyUsageOnce(options: AgyUsageRunOptions = {}): Promise
 
 // ─── Stateful Single-Flight Runner with Cooldowns ────────────────────────────
 
+const AUTH_ENV_SCOPE_KEYS = [
+    'AGY_ACCOUNT',
+    'AGY_CONFIG_DIR',
+    'AGY_HOME',
+    'ANTIGRAVITY_CONFIG_DIR',
+    'ANTIGRAVITY_HOME',
+    'GEMINI_CONFIG_DIR',
+    'HOME',
+    'USERPROFILE',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'XDG_CONFIG_HOME',
+    'PATH',
+] as const;
+
+let nextExecImplId = 1;
+const execImplIds = new WeakMap<AgyExecFileLike, number>();
+
+function getExecImplIdentity(fn: AgyExecFileLike | undefined): number {
+    if (!fn) { return 0; }
+    let id = execImplIds.get(fn);
+    if (id === undefined) {
+        id = nextExecImplId++;
+        execImplIds.set(fn, id);
+    }
+    return id;
+}
+
+function normalizeScopeEmail(raw: string | null | undefined): string {
+    return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+function buildSingleFlightContextKey(options: AgyUsageRunOptions): string {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const resolvedBinary = resolveAgyCliBinary(options);
+    const binId = resolvedBinary?.binaryPath ?? (options.explicitBinaryPath ? options.explicitBinaryPath.trim() : '');
+    const homeId = options.homedir ? options.homedir.trim() : '';
+    const envParts: string[] = [];
+    for (const k of AUTH_ENV_SCOPE_KEYS) {
+        const val = env?.[k];
+        if (typeof val === 'string' && val.length > 0) {
+            envParts.push(`${k}=${val}`);
+        }
+    }
+    const execId = getExecImplIdentity(options.execFileImpl);
+    return `${platform}|${binId}|${homeId}|exec:${execId}|${envParts.join(';')}`;
+}
+
+interface ActiveAgyFlightEntry {
+    promise: Promise<InternalAgyRunOutcome>;
+    launchEmail: string;
+    launchAccountVerified: boolean;
+}
+
+interface ContextCooldownRecord {
+    lastAutoAttemptAtMs: number | null;
+    lastManualAttemptAtMs: number | null;
+    lastSuccessAtMs: number | null;
+}
+
 export class AgyUsageCliRunner {
     private readonly baseConfig: AgyUsageRunnerConfig;
-    private inFlightPromise: Promise<InternalAgyRunOutcome> | null = null;
+    private readonly inFlightByContext = new Map<string, ActiveAgyFlightEntry>();
+    private readonly cooldownByContext = new Map<string, ContextCooldownRecord>();
     private lastAutoAttemptAtMs: number | null = null;
     private lastManualAttemptAtMs: number | null = null;
     private lastSuccessAtMs: number | null = null;
     private lastSuccessSummary: UserQuotaSummary | null = null;
     private lastSuccessCliEmail: string | null = null;
+    private lastSuccessContextKey: string | null = null;
+    private lastSuccessEmail: string | null = null;
     private lastStatus: AgyUsageStatusCode | null = null;
     private lastErrorMessage: string | undefined;
     private lastBinaryPath: string | null = null;
@@ -807,7 +870,7 @@ export class AgyUsageCliRunner {
     }
 
     isRunning(): boolean {
-        return this.inFlightPromise !== null;
+        return this.inFlightByContext.size > 0;
     }
 
     getStatus(nowMs?: number): AgyUsageRunnerStatus {
@@ -824,7 +887,7 @@ export class AgyUsageCliRunner {
             : 0;
 
         return {
-            inFlight: this.inFlightPromise !== null,
+            inFlight: this.inFlightByContext.size > 0,
             lastSuccessAtMs: this.lastSuccessAtMs,
             lastAutoAttemptAtMs: this.lastAutoAttemptAtMs,
             lastManualAttemptAtMs: this.lastManualAttemptAtMs,
@@ -842,45 +905,6 @@ export class AgyUsageCliRunner {
             ? Math.round(options.nowMs)
             : (this.baseConfig.now ? this.baseConfig.now() : Date.now());
 
-        // Single-flight deduplication: share active child process across concurrent callers
-        // while computing each caller's own isolated account scope on a fresh cloned summary.
-        if (this.inFlightPromise) {
-            const sharedOutcome = await this.inFlightPromise;
-            return buildCallerScopedRunResult(sharedOutcome, trigger, options);
-        }
-
-        // Cooldown enforcement before spawning `agy`
-        const statusSnapshot = this.getStatus(nowMs);
-        const activeCooldownRemaining = trigger === 'manual'
-            ? statusSnapshot.manualCooldownRemainingMs
-            : statusSnapshot.autoCooldownRemainingMs;
-
-        if (activeCooldownRemaining > 0) {
-            this.lastStatus = 'cooldown';
-            const scope = resolveAgyUsageAccountScope({
-                ...options,
-                cliAccountEmail: this.lastSuccessCliEmail ?? options.cliAccountEmail,
-            });
-            return {
-                ok: false,
-                status: 'cooldown',
-                trigger,
-                summary: cloneUserQuotaSummary(this.lastSuccessSummary),
-                binaryPath: this.lastBinaryPath,
-                durationMs: 0,
-                completedAtMs: nowMs,
-                cooldownRemainingMs: activeCooldownRemaining,
-                cachedFromAtMs: this.lastSuccessAtMs,
-                ...scope,
-            };
-        }
-
-        if (trigger === 'manual') {
-            this.lastManualAttemptAtMs = nowMs;
-        } else {
-            this.lastAutoAttemptAtMs = nowMs;
-        }
-
         const mergedOptions: AgyUsageRunOptions = {
             ...this.baseConfig,
             ...options,
@@ -889,11 +913,91 @@ export class AgyUsageCliRunner {
             timeoutMs: options.timeoutMs ?? this.baseConfig.timeoutMs ?? DEFAULT_AGY_USAGE_TIMEOUT_MS,
             execFileImpl: options.execFileImpl ?? this.baseConfig.execFileImpl,
         };
+        const contextKey = buildSingleFlightContextKey(mergedOptions);
+        const callerEmail = normalizeScopeEmail(options.activeAccountEmail);
+
+        // Single-flight deduplication scoped by `(platform, resolvedBinaryPath, homedir, authEnv)` (#39.23a):
+        // never re-attest caller-supplied `accountVerified: true` across distinct account contexts when CLI omits email.
+        const existingFlight = this.inFlightByContext.get(contextKey);
+        if (existingFlight) {
+            const sharedOutcome = await existingFlight.promise;
+            const conflictingLaunchAccount = Boolean(
+                existingFlight.launchEmail && callerEmail && callerEmail !== existingFlight.launchEmail,
+            );
+            const allowCallerAttestation = Boolean(
+                options.accountVerified === true && !conflictingLaunchAccount,
+            );
+            return buildCallerScopedRunResult(sharedOutcome, trigger, {
+                ...options,
+                accountVerified: allowCallerAttestation,
+            });
+        }
+
+        // Cooldown enforcement before spawning `agy` (scoped per contextKey so distinct auth/binary contexts never block each other)
+        const ctxCooldown = this.cooldownByContext.get(contextKey);
+        const autoCooldownMs = this.resolveAutoCooldownMs();
+        const manualCooldownMs = this.resolveManualCooldownMs();
+        const ctxAutoRef = maxTimestamp(ctxCooldown?.lastAutoAttemptAtMs ?? null, ctxCooldown?.lastSuccessAtMs ?? null);
+        const ctxAutoRemaining = ctxAutoRef !== null ? Math.max(0, autoCooldownMs - (nowMs - ctxAutoRef)) : 0;
+        const ctxManualRemaining = ctxCooldown?.lastManualAttemptAtMs !== null && ctxCooldown?.lastManualAttemptAtMs !== undefined
+            ? Math.max(0, manualCooldownMs - (nowMs - ctxCooldown.lastManualAttemptAtMs))
+            : 0;
+        const activeCooldownRemaining = trigger === 'manual'
+            ? ctxManualRemaining
+            : ctxAutoRemaining;
+
+        if (activeCooldownRemaining > 0) {
+            this.lastStatus = 'cooldown';
+            const conflictingCachedAccount = Boolean(
+                this.lastSuccessEmail && callerEmail && callerEmail !== this.lastSuccessEmail,
+            );
+            const sameVerifiedCachedContext = Boolean(
+                options.accountVerified === true
+                && this.lastSuccessContextKey === contextKey
+                && !conflictingCachedAccount,
+            );
+            const scope = resolveAgyUsageAccountScope({
+                ...options,
+                accountVerified: sameVerifiedCachedContext,
+                cliAccountEmail: this.lastSuccessCliEmail ?? options.cliAccountEmail,
+            });
+            const canReuseCachedSummary = this.lastSuccessContextKey === contextKey;
+            return {
+                ok: false,
+                status: 'cooldown',
+                trigger,
+                summary: canReuseCachedSummary ? cloneUserQuotaSummary(this.lastSuccessSummary) : null,
+                binaryPath: this.lastBinaryPath,
+                durationMs: 0,
+                completedAtMs: nowMs,
+                cooldownRemainingMs: activeCooldownRemaining,
+                cachedFromAtMs: canReuseCachedSummary ? this.lastSuccessAtMs : null,
+                ...scope,
+            };
+        }
+
+        const nextCtxCooldown: ContextCooldownRecord = {
+            lastAutoAttemptAtMs: ctxCooldown?.lastAutoAttemptAtMs ?? null,
+            lastManualAttemptAtMs: ctxCooldown?.lastManualAttemptAtMs ?? null,
+            lastSuccessAtMs: ctxCooldown?.lastSuccessAtMs ?? null,
+        };
+        if (trigger === 'manual') {
+            this.lastManualAttemptAtMs = nowMs;
+            nextCtxCooldown.lastManualAttemptAtMs = nowMs;
+        } else {
+            this.lastAutoAttemptAtMs = nowMs;
+            nextCtxCooldown.lastAutoAttemptAtMs = nowMs;
+        }
+        this.cooldownByContext.set(contextKey, nextCtxCooldown);
 
         const runPromise = executeAgyUsageCore(mergedOptions).finally(() => {
-            this.inFlightPromise = null;
+            this.inFlightByContext.delete(contextKey);
         });
-        this.inFlightPromise = runPromise;
+        this.inFlightByContext.set(contextKey, {
+            promise: runPromise,
+            launchEmail: callerEmail,
+            launchAccountVerified: options.accountVerified === true,
+        });
 
         const outcome = await runPromise;
         this.lastStatus = outcome.status;
@@ -905,6 +1009,12 @@ export class AgyUsageCliRunner {
             this.lastSuccessAtMs = outcome.completedAtMs;
             this.lastSuccessSummary = cloneUserQuotaSummary(outcome.summary);
             this.lastSuccessCliEmail = outcome.cliAccountEmail;
+            this.lastSuccessContextKey = contextKey;
+            this.lastSuccessEmail = callerEmail || null;
+            const latestCtx = this.cooldownByContext.get(contextKey);
+            if (latestCtx) {
+                latestCtx.lastSuccessAtMs = outcome.completedAtMs;
+            }
         }
         return buildCallerScopedRunResult(outcome, trigger, options);
     }
@@ -912,6 +1022,7 @@ export class AgyUsageCliRunner {
     resetCooldowns(): void {
         this.lastAutoAttemptAtMs = null;
         this.lastManualAttemptAtMs = null;
+        this.cooldownByContext.clear();
     }
 
     private resolveAutoCooldownMs(): number {

@@ -542,6 +542,9 @@ function buildLateMergedCallsFromDayData(
                 ...(rc.cascadeId ? { cascadeId: rc.cascadeId } : {}),
                 ...(rc.workspace ? { workspace: rc.workspace } : {}),
                 ...(isUnpriced ? { unpriced: true } : {}),
+                ...(typeof rc.execStepOrdinal === 'number' && Number.isSafeInteger(rc.execStepOrdinal) && rc.execStepOrdinal >= 0
+                    ? { execStepOrdinal: rc.execStepOrdinal }
+                    : {}),
             });
             rawCallIds.push(rc.callId);
         }

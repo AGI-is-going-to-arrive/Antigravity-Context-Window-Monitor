@@ -47,6 +47,7 @@ import {
 } from './agy-usage-cli';
 import {
     isCustomModelForQuotaCap,
+    LIVENESS_HEARTBEAT_INTERVAL_MS,
     mergeQuotaCapState3Way,
     normalizeQuotaCapAccount,
     QuotaCapEstimator,
@@ -228,7 +229,13 @@ function recordedCallToQuotaCapInput(
     if (pricing) {
         costUsd = costFromTokens(rc, pricing);
         isPriced = true;
-    } else if (!rc.unpriced && typeof rc.estimatedCost === 'number' && Number.isFinite(rc.estimatedCost) && rc.estimatedCost > 0) {
+    } else if (
+        orchestratorPricingMode !== 'strict'
+        && !rc.unpriced
+        && typeof rc.estimatedCost === 'number'
+        && Number.isFinite(rc.estimatedCost)
+        && rc.estimatedCost > 0
+    ) {
         costUsd = rc.estimatedCost;
         isPriced = true;
     }
@@ -331,6 +338,10 @@ export function collectPoolCallsForQuotaCap(params: {
             for (let i = 0; i < conv.calls.length; i++) {
                 const call = conv.calls[i];
                 if (!call || isZeroUsageInFlightCall(call)) { continue; }
+                const cleanTarget = targetEmail.trim().toLowerCase();
+                if (call.accountInferred && cleanTarget && cleanTarget !== 'default' && cleanTarget !== UNVERIFIED_CLI_ACCOUNT_KEY) {
+                    continue;
+                }
                 if (!accountMatchesTarget(call.accountEmail, targetEmail)) { continue; }
 
                 let provenTs = extractProvenTimestampMs(call.createdAt, null);
@@ -593,7 +604,7 @@ export class QuotaCapStateCoordinator {
         return mergedJson !== prevLocalJson;
     }
 
-    /** Persist `estimator.serialize()` to `durableState` when materially dirty (non-blocking). */
+    /** Persist `estimator.serialize()` to `durableState` when materially dirty or 30m liveness heartbeat is due (non-blocking). */
     persistIfDirty(durableState?: DurableState | null): boolean {
         const current = this.estimator.serialize();
         const currentJson = JSON.stringify(current);
@@ -601,7 +612,11 @@ export class QuotaCapStateCoordinator {
             return false;
         }
         const currentMaterial = buildMaterialStateSignature(current);
-        if (currentMaterial === this.lastMaterialSignature) {
+        const heartbeatAdvanced = Object.entries(current.activeCycles || {}).some(([k, cyc]) => {
+            const prevSyncedObs = this.lastSyncedState.activeCycles?.[k]?.lastObservedAtMs ?? 0;
+            return (cyc.lastObservedAtMs - prevSyncedObs) >= LIVENESS_HEARTBEAT_INTERVAL_MS;
+        });
+        if (currentMaterial === this.lastMaterialSignature && !heartbeatAdvanced) {
             return false;
         }
         this.lastSyncedState = current;
@@ -621,6 +636,23 @@ export class QuotaCapStateCoordinator {
         return true;
     }
 
+    /** Flush in-memory poll liveness timestamps and persist before clean shutdown (#39.21). */
+    checkpointForShutdown(durableState?: DurableState | null): boolean {
+        this.estimator.flushRuntimeLiveness();
+        const current = this.estimator.serialize();
+        const currentJson = JSON.stringify(current);
+        if (currentJson === this.lastSyncedJson) {
+            return false;
+        }
+        this.lastSyncedState = current;
+        this.lastSyncedJson = currentJson;
+        this.lastMaterialSignature = buildMaterialStateSignature(current);
+        if (durableState) {
+            void durableState.updateQuotaCapState(current).catch(() => {});
+        }
+        return true;
+    }
+
     /** Persist & flush immediately with commit receipt (used for user pin/unpin actions). */
     async persistAndFlush(durableState: DurableState): Promise<DurableStateCommitReceipt> {
         const current = this.estimator.serialize();
@@ -632,6 +664,10 @@ export class QuotaCapStateCoordinator {
             this.lastSyncedState = this.estimator.serialize();
             this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
             this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
+        } else {
+            // Roll back both in-memory estimator and staged DurableState key so failed pin/unpin never sticks (#39.30)
+            this.estimator.restore(this.lastSyncedState);
+            await durableState.updateQuotaCapState(this.lastSyncedState);
         }
         return flushReceipt;
     }
@@ -921,6 +957,15 @@ export function redactQuotaCapSummaryForPrivacy(
         ? redactText(options.displayAccount)
         : redactText(summary.displayAccount);
 
+    const redactPin = (pin: PinnedQuotaCapBaseline | null | undefined): PinnedQuotaCapBaseline | null => {
+        if (!pin) { return null; }
+        return {
+            ...pin,
+            ...(pin.dominantModel ? { dominantModel: redactText(pin.dominantModel) } : {}),
+            ...(pin.label ? { label: redactText(pin.label) } : {}),
+        };
+    };
+
     const redactWin = (w: QuotaCapWindowUiSummary): QuotaCapWindowUiSummary => {
         const proj = w.projection;
         const safeProj = {
@@ -928,12 +973,14 @@ export function redactQuotaCapSummaryForPrivacy(
             account: safeAccount,
             displayAccount: safeDisplay,
             seriesKey: `${safeAccount}|${proj.pool}|${proj.window}`,
+            pinnedBaseline: redactPin(proj.pinnedBaseline),
         };
         const safeActive = w.activeCycle
             ? {
                 ...w.activeCycle,
                 seenCallIds: [],
                 compactedCallIds: [],
+                compactedCallMeta: undefined,
                 ledgerEntries: {},
                 dominantModelHint: w.activeCycle.dominantModelHint
                     ? redactText(w.activeCycle.dominantModelHint)
@@ -947,9 +994,12 @@ export function redactQuotaCapSummaryForPrivacy(
             ...w,
             projection: safeProj,
             activeCycle: safeActive,
+            ...('pinnedBaseline' in w ? { pinnedBaseline: redactPin((w as { pinnedBaseline?: PinnedQuotaCapBaseline | null }).pinnedBaseline) } : {}),
             activeDominantModelLabel: w.activeDominantModelLabel ? redactText(w.activeDominantModelLabel) : null,
             settledCycles: (w.settledCycles || []).map(sc => ({
                 ...sc,
+                callIds: undefined,
+                callCosts: undefined,
                 dominantModel: sc.dominantModel ? redactText(sc.dominantModel) : null,
                 dominantModelLabel: redactText(sc.dominantModelLabel),
             })),
