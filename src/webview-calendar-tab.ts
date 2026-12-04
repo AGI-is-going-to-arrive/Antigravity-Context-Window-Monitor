@@ -56,6 +56,12 @@ import {
     type CurrencyConfig,
     type CurrencyInput,
 } from './core/currency';
+import {
+    QUOTA_CAP_DISCLAIMER_EN,
+    type QuotaCapEstimator,
+    type QuotaCapPersistedState,
+} from './core/quota-cap-estimator';
+import { buildQuotaCapUiSummary, type QuotaCapUiSummary } from './monitor-overview';
 import type { ModelPricing } from './pricing-store';
 import { ICON } from './webview-icons';
 import { esc, formatShortTime, richTipAttrs, slugKey } from './webview-helpers';
@@ -129,6 +135,12 @@ export interface CalendarRenderOptions {
     timezone?: string;
     /** Optional week-start convention (`1` Monday ISO default, `0` Sunday). */
     weekStartsOn?: 0 | 1;
+    /** v1.18.4: Optional pre-projected per-pool `5h` & `7d` implied quota cap summary. */
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    /** v1.18.4: Optional raw `QuotaCapEstimator` or persisted state for active `5h`/`7d` pool caps. */
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    /** v1.18.4: Optional active account key for quota cap projection. */
+    account?: string | null;
 }
 
 export interface CalendarExportBundle {
@@ -865,12 +877,76 @@ export function buildCalendarExportData(
         subscription: options.subscription ?? null,
     };
 
+    const resolvedCapSummary: QuotaCapUiSummary | null = options.quotaCapSummary !== undefined
+        ? options.quotaCapSummary
+        : (options.quotaCapEstimator !== undefined && options.quotaCapEstimator !== null
+            ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
+                account: options.account,
+                displayCurrency: options.currency ?? 'USD',
+                privacyMask: options.privacyMasked,
+                language: options.language,
+            })
+            : null);
+
+    let json = buildCalendarExportJson(rows, meta);
+    let markdown = buildCalendarExportMarkdown(rows, meta);
+    if (resolvedCapSummary && Object.keys(resolvedCapSummary.pools).length > 0) {
+        const poolCapsRecord: Record<string, unknown> = {};
+        const mdCapLines: string[] = ['', '## Estimated Quota Pool Caps', ''];
+        for (const [poolKey, pool] of Object.entries(resolvedCapSummary.pools)) {
+            const p5 = pool.fiveHour.projection;
+            const p7 = pool.weekly.projection;
+            poolCapsRecord[poolKey] = {
+                label: pool.label,
+                fiveHour: {
+                    impliedCapUsd: p5.impliedCapUsd,
+                    impliedRemainingUsd: p5.impliedRemainingUsd,
+                    impliedUsedUsd: p5.impliedUsedUsd,
+                    formattedCap: p5.formattedCap,
+                    formattedRemaining: p5.formattedRemaining,
+                    formattedUsed: p5.formattedUsed,
+                    provenance: p5.provenance,
+                    confidence: p5.confidence,
+                    baselineStatus: p5.comparison.status,
+                    deltaPct: p5.comparison.deltaPct,
+                },
+                weekly: {
+                    impliedCapUsd: p7.impliedCapUsd,
+                    impliedRemainingUsd: p7.impliedRemainingUsd,
+                    impliedUsedUsd: p7.impliedUsedUsd,
+                    formattedCap: p7.formattedCap,
+                    formattedRemaining: p7.formattedRemaining,
+                    formattedUsed: p7.formattedUsed,
+                    provenance: p7.provenance,
+                    confidence: p7.confidence,
+                    baselineStatus: p7.comparison.status,
+                    deltaPct: p7.comparison.deltaPct,
+                },
+                disclaimer: QUOTA_CAP_DISCLAIMER_EN,
+            };
+            mdCapLines.push(
+                `- **${pool.label}**: 5h \`${p5.isEstimated ? p5.formattedCap : pool.fiveHour.provenanceLabel}\` (${pool.fiveHour.provenanceLabel}) · 7d \`${p7.isEstimated ? p7.formattedCap : pool.weekly.provenanceLabel}\` (${pool.weekly.provenanceLabel})`,
+            );
+        }
+        mdCapLines.push('', `> ${QUOTA_CAP_DISCLAIMER_EN}`);
+        try {
+            const parsed = JSON.parse(json) as Record<string, unknown>;
+            if (parsed && typeof parsed.summary === 'object' && parsed.summary !== null) {
+                (parsed.summary as Record<string, unknown>).quotaPoolCaps = poolCapsRecord;
+            }
+            json = JSON.stringify(parsed, null, 2);
+        } catch {
+            // Keep base JSON intact on unexpected parse failure
+        }
+        markdown = `${markdown}\n${mdCapLines.join('\n')}`;
+    }
+
     return {
         rows,
         meta,
-        json: buildCalendarExportJson(rows, meta),
+        json,
         csv: buildCalendarExportCsv(rows, meta),
-        markdown: buildCalendarExportMarkdown(rows, meta),
+        markdown,
     };
 }
 
@@ -989,7 +1065,17 @@ export function buildCalendarTabContent(
         vizParts.push(buildAllTimeStripSection(filteredDays, metricMode, currency, todayKey, bi, biHtml));
     }
 
-    // Range Summary Footer (with active day avg, calendar daily avg, streak & collapsible Plan ROI)
+    // Range Summary Footer (with active day avg, calendar daily avg, streak & collapsible Plan ROI + Quota Caps)
+    const resolvedCapSummary: QuotaCapUiSummary | null = options.quotaCapSummary !== undefined
+        ? options.quotaCapSummary
+        : (options.quotaCapEstimator !== undefined && options.quotaCapEstimator !== null
+            ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
+                account: options.account,
+                displayCurrency: currency,
+                privacyMask: options.privacyMasked,
+                language: lang,
+            })
+            : null);
     vizParts.push(buildRangeSummaryFooter(
         range.days,
         range.spanDays,
@@ -999,6 +1085,7 @@ export function buildCalendarTabContent(
         lang,
         bi,
         biHtml,
+        resolvedCapSummary,
     ));
 
     // Day Detail Drawers:
@@ -2010,6 +2097,7 @@ function buildRangeSummaryFooter(
     lang: Language,
     bi: (en: string, zh: string) => string,
     biHtml: (en: string, zh: string) => string,
+    quotaCapSummary?: QuotaCapUiSummary | null,
 ): string {
     let totalTokens = 0;
     let totalCostUsd = 0;
@@ -2046,20 +2134,28 @@ function buildRangeSummaryFooter(
         `Formula: API reference value ÷ (monthly fee × ${safeSpan}d ÷ 30d).`,
         `计算公式：API 参考估值 ÷（月费 × ${safeSpan} 天 ÷ 30 天）。`,
     );
-    const roiHtml = roi ? `
+    const capPools = quotaCapSummary ? Object.values(quotaCapSummary.pools) : [];
+    const hasCapData = capPools.some(p => p.fiveHour.projection.isEstimated || p.weekly.projection.isEstimated);
+    const quotaCapsHtml = capPools.length > 0 ? `<div class="cal-quota-caps-row" data-cal-quota-caps="true">
+                <span class="cal-quota-caps-label">${tHtml('quota.estApiEqvCap', lang)}:</span>
+                ${capPools.map(p => `<span class="cal-quota-cap-chip" data-cal-pool="${esc(p.pool)}"><strong>${esc(p.label)}</strong> · 5h ${esc(p.fiveHour.projection.isEstimated ? p.fiveHour.projection.formattedCap : p.fiveHour.provenanceLabel)} · 7d ${esc(p.weekly.projection.isEstimated ? p.weekly.projection.formattedCap : p.weekly.provenanceLabel)}</span>`).join('')}
+                <span class="cal-roi-note" data-quota-cap-disclaimer="true">${tHtml('quota.capDisclaimer', lang)}</span>
+            </div>` : '';
+    const roiHtml = (roi || hasCapData) ? `
         <details class="cal-roi-advanced" id="calPlanRoiAdvanced" data-cal-roi-advanced="true" data-state-key="cal-plan-roi-advanced">
             <summary class="cal-roi-advanced-summary">
-                <span>${biHtml('Advanced', '高级')} · ${tHtml('usage.planRoiTitle', lang)}</span>
-                <span class="cal-roi-summary-pill">${roi.roiMultiple !== null ? `${roi.roiMultiple.toFixed(2)}×` : '—'}</span>
+                <span>${biHtml('Advanced', '高级')} · ${roi ? tHtml('usage.planRoiTitle', lang) : tHtml('quota.estApiEqvCap', lang)}${roi && capPools.length > 0 ? ` · ${tHtml('quota.estApiEqvCap', lang)}` : ''}</span>
+                <span class="cal-roi-summary-pill">${roi ? (roi.roiMultiple !== null ? `${roi.roiMultiple.toFixed(2)}×` : '—') : esc(capPools.find(p => p.primary.projection.isEstimated)?.primary.projection.formattedCap || '—')}</span>
             </summary>
-            <div class="cal-roi-banner" data-cal-roi="true"${roiTip}>
+            ${roi ? `<div class="cal-roi-banner" data-cal-roi="true"${roiTip}>
                 <span class="cal-roi-badge">
                     <strong>${esc(bi(roi.planLabelEn, roi.planLabelZh))} ROI:</strong>
                     ${roi.roiMultiple !== null ? `${roi.roiMultiple.toFixed(2)}×` : '—'}
                     (${esc(formatCurrencyAmount(roi.apiReferenceValueUsd, currency))} / ${esc(formatCurrencyAmount(roi.proratedFeeUsd, currency))})
                 </span>
                 <span class="cal-roi-note" data-roi-disclaimer="true">${biHtml('API Equivalent Reference Ratio, Not Actual Bill', 'API 等效参考比，非实际账单')}</span>
-            </div>
+            </div>` : ''}
+            ${quotaCapsHtml}
         </details>` : '';
 
     const rangeCostTip = calRichTipAttrs(
@@ -4025,6 +4121,9 @@ export function getCalendarTabStyles(): string {
 .cal-roi-advanced-summary::-webkit-details-marker{display:none}
 .cal-roi-summary-pill{font-family:var(--ed-mono);font-size:11px;padding:1px 7px;border-radius:var(--ed-radius-pill);background:var(--ed-surface);border:1px solid var(--ed-border);color:var(--ed-ink)}
 .cal-roi-advanced .cal-roi-banner{margin:0;border:none;border-top:1px solid var(--ed-border);border-radius:0 0 var(--ed-radius-sm) var(--ed-radius-sm)}
+.cal-quota-caps-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:7px 10px;border-top:1px solid var(--ed-border);font-size:11.5px;color:var(--ed-ink-secondary)}
+.cal-quota-caps-label{font-weight:600;color:var(--ed-ink)}
+.cal-quota-cap-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:var(--ed-radius-pill);background:var(--ed-surface);border:1px solid var(--ed-border);color:var(--ed-ink);font-variant-numeric:tabular-nums}
 .cal-ws-card-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
 .cal-ws-list,.cal-swarm-groups,.cal-swarm-members{display:flex;flex-direction:column;gap:8px}
 .cal-ws-row{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border:1px solid var(--ed-border);border-radius:var(--ed-radius-sm);background:var(--ed-surface-well)}

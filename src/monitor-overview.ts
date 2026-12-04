@@ -3,9 +3,46 @@ import {
     type PublishedMonitorObservation,
     type SurfaceObservationProjection,
 } from './core/context-display';
-import { formatCurrencyAmount, resolveCurrencyConfig, type CurrencyInput } from './core/currency';
+import {
+    classifyCurrencyAmount,
+    convertUsdToCurrency,
+    formatCurrencyAmount,
+    normalizeCurrencyCode,
+    resolveCurrencyConfig,
+    type CurrencyCode,
+    type CurrencyInput,
+} from './core/currency';
+import type { AgyUsageRunnerStatus, AgyUsageStatusCode } from './core/agy-usage-cli';
+import {
+    maskQuotaCapAccountLabel,
+    normalizeQuotaCapAccount,
+    parseQuotaCapSeriesKey,
+    QUOTA_CAP_DISCLAIMER_EN,
+    QUOTA_CAP_DISCLAIMER_ZH,
+    QuotaCapEstimator,
+    type PinnedQuotaCapBaseline,
+    type QuotaCapActiveCycle,
+    type QuotaCapBaselineComparison,
+    type QuotaCapPersistedState,
+    type QuotaCapProjection,
+    type QuotaCapSettledCycle,
+    type QuotaCapWindow,
+} from './core/quota-cap-estimator';
 import type { GMSummary } from './gm/types';
-import { getLanguage, t, tBi } from './i18n';
+import {
+    formatQuotaCapBaselineBadge,
+    formatQuotaCapMixShiftNote,
+    formatQuotaCapProvenanceLabel,
+    formatQuotaCapValueText,
+    getLanguage,
+    resolveEffectiveQuotaLanguage,
+    t,
+    tBi,
+    type EffectiveDisplayLanguage,
+    type Language,
+    type LanguagePreference,
+    type PrimaryLanguage,
+} from './i18n-core';
 import { groupModelQuotas, type QuotaEffort, type QuotaReadingSummary, type ModelQuotaGroup } from './model-quota';
 import {
     getQuotaPoolKey,
@@ -17,6 +54,7 @@ import {
     type UserQuotaSummary,
 } from './models';
 import { formatUsdCost, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
+import type { QuotaDirectionMode, QuotaWindowMode } from './quota-runway';
 import { formatResetAbsolute } from './reset-time';
 import {
     computeTelemetrySummary,
@@ -24,6 +62,7 @@ import {
     type TelemetryAggregate,
 } from './telemetry-metrics';
 import type { ContextUsage } from './tracker';
+import { formatFullDateMinute } from './webview-helpers';
 
 export type MonitorState = 'connecting' | 'disconnected' | 'empty' | 'idle' | 'active';
 
@@ -323,4 +362,548 @@ export function formatOverviewCost(
     }
     const formatted = formatUsdCost(usd, { precision: 'standard' });
     return formatted === '—' ? null : formatted;
+}
+
+// ─── v1.18.4 Shared Quota Cap UI Projection View-Model ───────────────────────
+
+export interface AgyUsageCliUiStatus {
+    lastRunAtMs: number | null;
+    lastSuccessAtMs: number | null;
+    inFlight: boolean;
+    cooldownRemainingMs: number;
+    lastStatus?: AgyUsageStatusCode | string | null;
+    lastError?: string | null;
+    source?: 'manual' | 'auto_fallback' | string | null;
+    accountVerified?: boolean;
+    statusText?: string;
+}
+
+export interface QuotaCapCycleHistoryItem {
+    resetEpoch: number;
+    settledAtMs: number;
+    settledTimeText: string;
+    pairedCostUsd: number;
+    pairedBurnFraction: number;
+    burnPctText: string;
+    impliedCapUsd: number;
+    formattedCap: string;
+    formattedPairedCost: string;
+    confidence: 'preliminary' | 'calibrated';
+    cacheHitPct: number | null;
+    cacheHitText: string;
+    outputSharePct: number | null;
+    dominantModel: string | null;
+    dominantModelLabel: string;
+    contaminated: 'partial_unpriced' | null;
+}
+
+export interface QuotaCapWindowUiSummary {
+    window: QuotaCapWindow;
+    projection: QuotaCapProjection;
+    activeCycle: QuotaCapActiveCycle | null;
+    valueText: string;
+    compactValueText: string;
+    compactChipValueText: string;
+    provenanceLabel: string;
+    provenanceTone: 'good' | 'warn' | 'accent' | 'muted';
+    baselineBadgeText: string;
+    compactBaselineBadgeText: string;
+    baselineTone: 'good' | 'warn' | 'danger' | 'neutral';
+    mixShiftNote: string;
+    isPinned: boolean;
+    canPin: boolean;
+    pinnedBaseline: PinnedQuotaCapBaseline | null;
+    pinnedBaselineFormatted: string | null;
+    rollingMedianFormatted: string | null;
+    pairedCostFormatted: string;
+    pairedBurnPctText: string;
+    activeCacheHitPct: number | null;
+    activeCacheHitText: string | null;
+    activeDominantModelLabel: string | null;
+    partialUnpricedNote: string;
+    overageFrozenNote: string;
+    settledCycles: QuotaCapCycleHistoryItem[];
+}
+
+export interface QuotaCapPoolUiSummary {
+    pool: string;
+    label: string;
+    fiveHour: QuotaCapWindowUiSummary;
+    weekly: QuotaCapWindowUiSummary;
+    primaryWindow: QuotaCapWindow;
+    primary: QuotaCapWindowUiSummary;
+    disclaimerText: string;
+    fullDisclaimerText: string;
+}
+
+export interface QuotaCapUiSummary {
+    account: string;
+    displayAccount: string;
+    effectiveLanguage: EffectiveDisplayLanguage;
+    isNarrow360: boolean;
+    currency: CurrencyCode;
+    currencyInput: CurrencyInput;
+    fxRatePerUsd: number;
+    isCustomFxRate: boolean;
+    quotaWindowMode: QuotaWindowMode;
+    quotaDirectionMode: QuotaDirectionMode;
+    privacyMasked: boolean;
+    showQuotaValue: boolean;
+    isCustomModelActive: boolean;
+    pools: Record<string, QuotaCapPoolUiSummary>;
+    tightestPool: QuotaCapPoolUiSummary | null;
+    agyUsageCliStatus: AgyUsageCliUiStatus | null;
+    disclaimerText: string;
+    fullDisclaimerText: string;
+}
+
+export interface BuildQuotaCapUiSummaryOptions {
+    account?: string | null;
+    pools?: readonly string[];
+    poolFractions?: Readonly<Record<string, { fiveHour?: number | null; weekly?: number | null }>>;
+    configs?: readonly ModelConfig[];
+    quotaSummary?: UserQuotaSummary | null;
+    quotaGroups?: readonly ModelQuotaGroup[];
+    displayCurrency?: CurrencyInput;
+    customFxRate?: number | null;
+    customFxCurrency?: CurrencyCode | string | null;
+    quotaWindowMode?: QuotaWindowMode;
+    quotaDirectionMode?: QuotaDirectionMode;
+    privacyMask?: boolean;
+    privacyMasked?: boolean;
+    showQuotaValue?: boolean;
+    isCustomModelActive?: boolean;
+    language?: LanguagePreference | Language | null;
+    primaryCompactLang?: PrimaryLanguage;
+    viewportWidthPx?: number | null;
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | AgyUsageRunnerStatus | null;
+}
+
+function formatApproxAmount(usd: number | null | undefined, currency: CurrencyInput): string {
+    if (usd === null || usd === undefined || !Number.isFinite(usd)) { return '—'; }
+    const classified = classifyCurrencyAmount(usd, currency, { mode: 'standard' });
+    if (classified.kind === 'unknown') { return '—'; }
+    const base = formatCurrencyAmount(usd, currency, { mode: 'standard' });
+    if (base === '—' || base.startsWith('<') || base.startsWith('>') || base.startsWith('~')) {
+        return base;
+    }
+    return `~${base}`;
+}
+
+export function formatCompactQuotaChipValue(
+    usd: number | null | undefined,
+    currency?: CurrencyInput,
+): string {
+    if (usd === null || usd === undefined || !Number.isFinite(usd) || usd < 0) {
+        return '';
+    }
+    const classified = classifyCurrencyAmount(usd, currency, { mode: 'compact' });
+    if (classified.kind === 'unknown') {
+        return '';
+    }
+    if (classified.kind === 'micro_positive' || classified.kind === 'zero') {
+        const micro = formatCurrencyAmount(usd, currency, { mode: 'compact' });
+        if (micro === '—') { return ''; }
+        return micro.startsWith('<') || micro.startsWith('~') ? micro : `~${micro}`;
+    }
+    const { preset } = resolveCurrencyConfig(currency);
+    const converted = convertUsdToCurrency(usd, currency);
+    if (Number.isFinite(converted) && Math.abs(converted) >= 10) {
+        const rounded = Math.round(converted);
+        return `~${preset.symbol}${rounded.toLocaleString('en-US')}`;
+    }
+    const compact = formatCurrencyAmount(usd, currency, { mode: 'compact' });
+    if (compact === '—') { return ''; }
+    return compact.startsWith('<') || compact.startsWith('~') ? compact : `~${compact}`;
+}
+
+function deriveActiveMix(active: QuotaCapActiveCycle | null, comparison: QuotaCapBaselineComparison): {
+    cacheHitPct: number | null;
+    dominantModel: string | null;
+} {
+    let cacheHitPct: number | null = comparison.subjectCacheHitPct;
+    let dominantModel: string | null = comparison.subjectDominantModel;
+    if (active) {
+        const promptTok = active.inputTokens + active.cacheReadTokens + active.cacheCreationTokens;
+        if (cacheHitPct === null) {
+            if (active.explicitCacheHitPct !== null) {
+                cacheHitPct = active.explicitCacheHitPct;
+            } else if (promptTok > 0) {
+                cacheHitPct = active.cacheReadTokens / promptTok;
+            }
+        }
+        if (!dominantModel) {
+            let bestScore = -1;
+            for (const [m, c] of Object.entries(active.modelCosts)) {
+                if (m && Number.isFinite(c) && c > bestScore) {
+                    bestScore = c;
+                    dominantModel = m;
+                }
+            }
+            if (!dominantModel && active.dominantModelHint) {
+                dominantModel = active.dominantModelHint;
+            }
+        }
+    }
+    return { cacheHitPct, dominantModel };
+}
+
+function normalizeAgyUsageCliUiStatus(
+    raw: Partial<AgyUsageCliUiStatus> | AgyUsageRunnerStatus | null | undefined,
+    lang: EffectiveDisplayLanguage,
+): AgyUsageCliUiStatus | null {
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+    const asRunner = raw as Partial<AgyUsageRunnerStatus>;
+    const asUi = raw as Partial<AgyUsageCliUiStatus>;
+    const inFlight = Boolean(raw.inFlight);
+    const lastSuccessAtMs = typeof raw.lastSuccessAtMs === 'number' && Number.isFinite(raw.lastSuccessAtMs)
+        ? raw.lastSuccessAtMs
+        : null;
+    const lastRunAtMs = typeof asUi.lastRunAtMs === 'number' && Number.isFinite(asUi.lastRunAtMs)
+        ? asUi.lastRunAtMs
+        : Math.max(asRunner.lastManualAttemptAtMs ?? 0, asRunner.lastAutoAttemptAtMs ?? 0) || lastSuccessAtMs;
+    const cooldownRemainingMs = typeof asUi.cooldownRemainingMs === 'number' && Number.isFinite(asUi.cooldownRemainingMs)
+        ? Math.max(0, Math.round(asUi.cooldownRemainingMs))
+        : Math.max(0, Math.round(asRunner.manualCooldownRemainingMs ?? 0));
+    const lastStatus = (asUi.lastStatus ?? asRunner.lastStatus ?? null) as AgyUsageStatusCode | string | null;
+    const lastError = typeof asUi.lastError === 'string'
+        ? asUi.lastError
+        : (typeof asRunner.lastErrorMessage === 'string' ? asRunner.lastErrorMessage : null);
+    const source = asUi.source ?? (asRunner.lastManualAttemptAtMs && (!asRunner.lastAutoAttemptAtMs || asRunner.lastManualAttemptAtMs >= asRunner.lastAutoAttemptAtMs) ? 'manual' : (asRunner.lastAutoAttemptAtMs ? 'auto_fallback' : null));
+    const accountVerified = asUi.accountVerified;
+
+    let statusText = asUi.statusText || '';
+    if (!statusText) {
+        if (inFlight) {
+            statusText = t('quota.agyUsage.calibrating', lang);
+        } else if (lastStatus === 'binary_not_found') {
+            statusText = t('quota.agyUsage.notFound', lang);
+        } else if (lastStatus === 'cooldown' || cooldownRemainingMs > 0) {
+            const sec = Math.max(1, Math.ceil(cooldownRemainingMs / 1000));
+            statusText = `${t('quota.agyUsage.cooldown', lang)}${cooldownRemainingMs > 0 ? ` (${sec}s)` : ''}`;
+        } else if (lastStatus === 'ok' || lastSuccessAtMs !== null) {
+            statusText = accountVerified === false
+                ? `${t('quota.agyUsage.calibrated', lang)} · ${t('quota.agyUsage.unverifiedAccount', lang)}`
+                : t('quota.agyUsage.calibrated', lang);
+        } else if (lastError) {
+            statusText = lastError;
+        }
+    }
+
+    return {
+        lastRunAtMs: lastRunAtMs || null,
+        lastSuccessAtMs,
+        inFlight,
+        cooldownRemainingMs,
+        lastStatus,
+        lastError,
+        source,
+        accountVerified,
+        statusText,
+    };
+}
+
+function poolDisplayName(pool: string, groupLabel?: string): string {
+    if (groupLabel && groupLabel.trim()) { return groupLabel.trim(); }
+    const norm = pool.trim().toLowerCase();
+    if (norm === 'gemini') { return 'Gemini'; }
+    if (norm === 'premium') { return 'Claude / GPT'; }
+    return pool;
+}
+
+export function buildQuotaCapUiSummary(
+    estimatorInput?: QuotaCapEstimator | QuotaCapPersistedState | Record<string, unknown> | null,
+    options: BuildQuotaCapUiSummaryOptions = {},
+): QuotaCapUiSummary {
+    const estimator = estimatorInput instanceof QuotaCapEstimator
+        ? estimatorInput
+        : QuotaCapEstimator.deserialize(estimatorInput ?? undefined);
+
+    const effLang = resolveEffectiveQuotaLanguage(options.language, {
+        ...(options.primaryCompactLang ? { hostLocale: options.primaryCompactLang === 'zh' ? 'zh-CN' : 'en-US' } : {}),
+        viewportWidthPx: options.viewportWidthPx,
+    });
+    const isNarrow360 = typeof options.viewportWidthPx === 'number'
+        && Number.isFinite(options.viewportWidthPx)
+        && options.viewportWidthPx > 0
+        && options.viewportWidthPx <= 360;
+
+    let currencyInput: CurrencyInput = options.displayCurrency;
+    if (options.customFxRate !== undefined || Object.prototype.hasOwnProperty.call(options, 'customFxCurrency')) {
+        const baseCode = typeof options.displayCurrency === 'object' && options.displayCurrency !== null && options.displayCurrency.code
+            ? normalizeCurrencyCode(options.displayCurrency.code, 'USD')
+            : normalizeCurrencyCode(options.displayCurrency, 'USD');
+        currencyInput = {
+            code: baseCode,
+            customRatePerUsd: options.customFxRate ?? (typeof options.displayCurrency === 'object' && options.displayCurrency !== null ? options.displayCurrency.customRatePerUsd : null),
+            ...(Object.prototype.hasOwnProperty.call(options, 'customFxCurrency') && options.customFxCurrency !== undefined
+                ? { customFxCurrency: options.customFxCurrency }
+                : (typeof options.displayCurrency === 'object' && options.displayCurrency !== null && options.displayCurrency.customFxCurrency !== undefined
+                    ? { customFxCurrency: options.displayCurrency.customFxCurrency }
+                    : {})),
+        };
+    }
+    const resolvedCurrency = resolveCurrencyConfig(currencyInput);
+    const account = normalizeQuotaCapAccount(options.account ?? 'default');
+    const privacyMasked = options.privacyMask !== undefined
+        ? Boolean(options.privacyMask)
+        : (options.privacyMasked !== false);
+    const displayAccount = maskQuotaCapAccountLabel(account, privacyMasked);
+    const quotaWindowMode: QuotaWindowMode = options.quotaWindowMode === '7d' || options.quotaWindowMode === 'tightest'
+        ? options.quotaWindowMode
+        : '5h';
+    const quotaDirectionMode: QuotaDirectionMode = options.quotaDirectionMode === 'used' ? 'used' : 'remaining';
+    const isCustomModelActive = Boolean(options.isCustomModelActive);
+    const showQuotaValue = Boolean(options.showQuotaValue);
+
+    const groups = options.quotaGroups
+        ?? ((options.configs && options.configs.length > 0) || options.quotaSummary
+            ? selectMonitorQuotaGroups(options.configs ?? [], '', options.quotaSummary)
+            : []);
+
+    const fractionsByPool = new Map<string, { fiveHour?: number | null; weekly?: number | null; label?: string }>();
+    for (const g of groups) {
+        const pKey = (g.pool || g.key || '').trim().toLowerCase();
+        if (!pKey) { continue; }
+        fractionsByPool.set(pKey, {
+            fiveHour: g.fiveHourQuota ? g.fiveHourQuota.remainingFraction : g.minimum,
+            weekly: g.weeklyQuota ? g.weeklyQuota.remainingFraction : undefined,
+            label: g.label,
+        });
+    }
+    if (options.poolFractions) {
+        for (const [rawPool, fracs] of Object.entries(options.poolFractions)) {
+            const pKey = rawPool.trim().toLowerCase();
+            if (!pKey) { continue; }
+            const prev = fractionsByPool.get(pKey);
+            fractionsByPool.set(pKey, {
+                fiveHour: fracs.fiveHour !== undefined ? fracs.fiveHour : prev?.fiveHour,
+                weekly: fracs.weekly !== undefined ? fracs.weekly : prev?.weekly,
+                label: prev?.label,
+            });
+        }
+    }
+
+    const orderedPools: string[] = [];
+    const addPool = (raw: string) => {
+        const clean = raw.trim().toLowerCase();
+        if (clean && !orderedPools.includes(clean)) {
+            orderedPools.push(clean);
+        }
+    };
+    if (options.pools && options.pools.length > 0) {
+        for (const p of options.pools) { addPool(p); }
+    }
+    for (const p of fractionsByPool.keys()) { addPool(p); }
+    const serialized = estimator.serialize();
+    for (const seriesKey of [
+        ...Object.keys(serialized.activeCycles),
+        ...Object.keys(serialized.settledCycles),
+        ...Object.keys(serialized.pinnedBaselines),
+    ]) {
+        const parsed = parseQuotaCapSeriesKey(seriesKey);
+        if (parsed && parsed.account === account) {
+            addPool(parsed.pool);
+        }
+    }
+    if (orderedPools.length === 0) {
+        addPool('gemini');
+        addPool('premium');
+    }
+
+    const disclaimerText = t('quota.capDisclaimer', effLang);
+    const fullDisclaimerText = tBi(QUOTA_CAP_DISCLAIMER_EN, QUOTA_CAP_DISCLAIMER_ZH, ' / ', effLang);
+
+    const buildWindowSummary = (pool: string, win: QuotaCapWindow, overrideFrac: number | null | undefined): QuotaCapWindowUiSummary => {
+        const projection = estimator.project(
+            { account, pool, window: win },
+            {
+                ...(overrideFrac !== undefined ? { remainingFraction: overrideFrac } : {}),
+                quotaDirectionMode,
+                currency: currencyInput,
+                privacyMasked,
+                isCustomModelActive,
+            },
+        );
+        const activeCycle = estimator.getActiveCycle({ account, pool, window: win });
+        const rawHistory: QuotaCapSettledCycle[] = estimator.getSettledHistory({ account, pool, window: win });
+
+        const valueText = formatQuotaCapValueText(projection, {
+            lang: effLang,
+            viewportWidthPx: options.viewportWidthPx,
+            compact: isNarrow360,
+        });
+        const compactValueText = formatQuotaCapValueText(projection, {
+            lang: effLang,
+            viewportWidthPx: options.viewportWidthPx,
+            compact: true,
+        });
+        const compactChipValueText = projection.isEstimated
+            ? formatCompactQuotaChipValue(projection.primaryDirectionUsd, currencyInput)
+            : '';
+
+        const provenanceLabel = formatQuotaCapProvenanceLabel(projection.provenance, projection.confidence, effLang);
+        const provenanceTone: QuotaCapWindowUiSummary['provenanceTone'] = projection.provenance === 'live_cycle'
+            ? (projection.confidence === 'preliminary' ? 'warn' : 'good')
+            : (projection.provenance === 'pinned_baseline' ? 'accent' : 'muted');
+
+        const comp = projection.comparison;
+        const baselineBadgeText = comp.status === 'insufficient_history'
+            ? ''
+            : formatQuotaCapBaselineBadge(comp, effLang);
+        const pctNum = typeof comp.deltaPct === 'number' && Number.isFinite(comp.deltaPct)
+            ? Math.round(comp.deltaPct * 100)
+            : null;
+        let compactBaselineBadgeText = '';
+        if (comp.status === 'shrunk') {
+            compactBaselineBadgeText = pctNum !== null ? `${pctNum}% ↓` : t('quota.baseline.shrunk', effLang);
+        } else if (comp.status === 'expanded') {
+            compactBaselineBadgeText = pctNum !== null ? `+${pctNum}% ↑` : t('quota.baseline.expanded', effLang);
+        } else if (comp.status === 'mix_shift_likely') {
+            compactBaselineBadgeText = t('quota.baseline.mixShift', effLang);
+        } else if (comp.status === 'stable') {
+            compactBaselineBadgeText = t('quota.baseline.stable', effLang);
+        }
+        const baselineTone: QuotaCapWindowUiSummary['baselineTone'] = comp.status === 'shrunk'
+            ? 'danger'
+            : (comp.status === 'expanded'
+                ? 'good'
+                : (comp.status === 'mix_shift_likely' ? 'warn' : 'neutral'));
+
+        const mixShiftNote = formatQuotaCapMixShiftNote(comp, effLang);
+        const activeMix = deriveActiveMix(activeCycle, comp);
+        const activeCacheHitText = activeMix.cacheHitPct !== null
+            ? `${(activeMix.cacheHitPct * 100).toFixed(0)}%`
+            : null;
+        const activeDominantModelLabel = activeMix.dominantModel
+            ? (normalizeModelDisplayName(activeMix.dominantModel) || activeMix.dominantModel)
+            : null;
+
+        const settledCycles: QuotaCapCycleHistoryItem[] = [...rawHistory]
+            .reverse()
+            .slice(0, 12)
+            .map((c) => {
+                const tsMs = c.settledAtMs > 0 ? c.settledAtMs : c.resetEpoch;
+                const settledTimeText = tsMs > 0
+                    ? (formatFullDateMinute(new Date(tsMs).toISOString()) || '—')
+                    : '—';
+                const domLabel = c.dominantModel
+                    ? (normalizeModelDisplayName(c.dominantModel) || c.dominantModel)
+                    : '—';
+                return {
+                    resetEpoch: c.resetEpoch,
+                    settledAtMs: c.settledAtMs,
+                    settledTimeText,
+                    pairedCostUsd: c.pairedCostUsd,
+                    pairedBurnFraction: c.pairedBurnFraction,
+                    burnPctText: `${(c.pairedBurnFraction * 100).toFixed(1)}%`,
+                    impliedCapUsd: c.impliedCapUsd,
+                    formattedCap: formatApproxAmount(c.impliedCapUsd, currencyInput),
+                    formattedPairedCost: formatCurrencyAmount(c.pairedCostUsd, currencyInput, { mode: 'standard' }),
+                    confidence: c.confidence,
+                    cacheHitPct: c.cacheHitPct,
+                    cacheHitText: c.cacheHitPct !== null ? `${Math.round(c.cacheHitPct * 100)}%` : '—',
+                    outputSharePct: c.outputSharePct,
+                    dominantModel: c.dominantModel,
+                    dominantModelLabel: domLabel,
+                    contaminated: c.contaminated,
+                };
+            });
+
+        return {
+            window: win,
+            projection,
+            activeCycle,
+            valueText,
+            compactValueText,
+            compactChipValueText,
+            provenanceLabel,
+            provenanceTone,
+            baselineBadgeText,
+            compactBaselineBadgeText,
+            baselineTone,
+            mixShiftNote,
+            isPinned: projection.pinnedBaseline !== null,
+            canPin: Boolean(projection.isEstimated && projection.impliedCapUsd !== null && projection.impliedCapUsd > 0),
+            pinnedBaseline: projection.pinnedBaseline,
+            pinnedBaselineFormatted: projection.pinnedBaseline
+                ? formatApproxAmount(projection.pinnedBaseline.impliedCapUsd, currencyInput)
+                : null,
+            rollingMedianFormatted: projection.rollingMedianCapUsd !== null
+                ? formatApproxAmount(projection.rollingMedianCapUsd, currencyInput)
+                : null,
+            pairedCostFormatted: formatCurrencyAmount(projection.pairedCostUsd, currencyInput, { mode: 'standard' }),
+            pairedBurnPctText: `${(projection.pairedBurnFraction * 100).toFixed(1)}%`,
+            activeCacheHitPct: activeMix.cacheHitPct,
+            activeCacheHitText,
+            activeDominantModelLabel,
+            partialUnpricedNote: projection.contaminated === 'partial_unpriced' ? t('quota.partialUnpricedNote', effLang) : '',
+            overageFrozenNote: projection.frozenAtZero ? t('quota.overageFrozenNote', effLang) : '',
+            settledCycles,
+        };
+    };
+
+    const pools: Record<string, QuotaCapPoolUiSummary> = {};
+    let tightestPool: QuotaCapPoolUiSummary | null = null;
+    let tightestRem = Infinity;
+
+    for (const pool of orderedPools) {
+        const fracEntry = fractionsByPool.get(pool);
+        const fiveHour = buildWindowSummary(pool, '5h', fracEntry?.fiveHour);
+        const weekly = buildWindowSummary(pool, '7d', fracEntry?.weekly);
+
+        let primaryWindow: QuotaCapWindow = '5h';
+        if (quotaWindowMode === '7d') {
+            primaryWindow = '7d';
+        } else if (quotaWindowMode === 'tightest') {
+            const r5 = fiveHour.projection.remainingFraction;
+            const r7 = weekly.projection.remainingFraction;
+            if (r7 !== null && (r5 === null || r7 < r5)) {
+                primaryWindow = '7d';
+            }
+        }
+        const primary = primaryWindow === '7d' ? weekly : fiveHour;
+        const poolSummary: QuotaCapPoolUiSummary = {
+            pool,
+            label: poolDisplayName(pool, fracEntry?.label),
+            fiveHour,
+            weekly,
+            primaryWindow,
+            primary,
+            disclaimerText,
+            fullDisclaimerText,
+        };
+        pools[pool] = poolSummary;
+
+        const candidateRem = primary.projection.remainingFraction;
+        if (candidateRem !== null && candidateRem < tightestRem) {
+            tightestRem = candidateRem;
+            tightestPool = poolSummary;
+        } else if (tightestPool === null && (fiveHour.projection.isEstimated || weekly.projection.isEstimated)) {
+            tightestPool = poolSummary;
+        }
+    }
+
+    return {
+        account,
+        displayAccount,
+        effectiveLanguage: effLang,
+        isNarrow360,
+        currency: resolvedCurrency.preset.code,
+        currencyInput,
+        fxRatePerUsd: resolvedCurrency.ratePerUsd,
+        isCustomFxRate: resolvedCurrency.isCustomRate,
+        quotaWindowMode,
+        quotaDirectionMode,
+        privacyMasked,
+        showQuotaValue,
+        isCustomModelActive,
+        pools,
+        tightestPool,
+        agyUsageCliStatus: normalizeAgyUsageCliUiStatus(options.agyUsageCliStatus, effLang),
+        disclaimerText,
+        fullDisclaimerText,
+    };
 }

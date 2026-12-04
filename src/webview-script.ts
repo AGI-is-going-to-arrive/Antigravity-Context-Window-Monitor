@@ -109,6 +109,15 @@ function buildWebviewClientConfig(buildIdOverride?: string): WebviewClientConfig
     stringsMap.cdpDiagEvalErrorTpl = tBi(d.evalErrorEn, d.evalErrorZh);
     stringsMap.cdpDiagConnectedTpl = tBi(d.connectedEn, d.connectedZh);
     stringsMap.emptyAccountPopoverHtml = `<p class="empty-msg">${tBi('No account data yet.', '暂无账号数据。')}</p>`;
+    stringsMap.pinBaselineText = t('quota.action.pinBaseline');
+    stringsMap.unpinBaselineText = t('quota.action.unpinBaseline');
+    stringsMap.baselinePinnedText = `✓ ${t('quota.provenance.pinned')}`;
+    stringsMap.baselineUnpinnedText = `✓ ${t('quota.action.unpinBaseline')}`;
+    stringsMap.agyCalibrateBtnText = t('quota.agyUsage.calibrate');
+    stringsMap.agyCalibratingText = t('quota.agyUsage.calibrating');
+    stringsMap.agyCalibratedText = t('quota.agyUsage.calibrated');
+    stringsMap.agyNotFoundText = t('quota.agyUsage.notFound');
+    stringsMap.agyCooldownText = t('quota.agyUsage.cooldown');
     return {
         buildId: buildIdOverride || WEBVIEW_CLIENT_BUILD_ID,
         subscriptionPlanPlaceholders: SUBSCRIPTION_PLAN_PLACEHOLDERS,

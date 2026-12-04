@@ -1,8 +1,17 @@
 // ─── Profile Tab Content Builder ─────────────────────────────────────────────
 
 import { currentAICredits } from './account-credits';
-import { formatNumber, getLanguage, tBi, tHtml } from './i18n-core';
-import { formatQuotaWindowPercent } from './monitor-overview';
+import type { CurrencyCode, CurrencyInput } from './core/currency';
+import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
+import { formatNumber, getLanguage, t, tBi, tHtml } from './i18n-core';
+import {
+    buildQuotaCapUiSummary,
+    formatQuotaWindowPercent,
+    type AgyUsageCliUiStatus,
+    type QuotaCapPoolUiSummary,
+    type QuotaCapUiSummary,
+    type QuotaCapWindowUiSummary,
+} from './monitor-overview';
 import { ModelConfig, UserStatusInfo, resolveModelId, type QuotaWindowSummary, type UserQuotaSummary } from './models';
 import {
     projectQuotaDisplay,
@@ -21,6 +30,21 @@ export interface ModelQuotaGridOptions {
     quotaWindowMode?: QuotaWindowMode;
     /** Active quota display direction (`'remaining' | 'used'`). Default: `'remaining'`. */
     quotaDirectionMode?: QuotaDirectionMode;
+    /** v1.18.4: Optional pre-projected per-pool `5h` & `7d` implied quota cap summary. */
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    /** v1.18.4: Optional raw `QuotaCapEstimator` or persisted state (auto-projected when `quotaCapSummary` omitted). */
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    /** v1.18.4: Optional `agy usage` CLI calibration status. */
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
+    displayCurrency?: CurrencyInput;
+    customFxRate?: number | null;
+    customFxCurrency?: CurrencyCode | string | null;
+    privacyMasked?: boolean;
+    account?: string | null;
+    isCustomModelActive?: boolean;
+    viewportWidthPx?: number | null;
+    /** Render the 1-click `Calibrate via agy usage` action bar on the quota section header. */
+    showAgyCalibrate?: boolean;
 }
 
 export interface ProfileContentOptions {
@@ -327,6 +351,90 @@ function formatProjectedPct(pct: number | null): string {
     return formatQuotaWindowPercent(Math.max(0, Math.min(1, pct / 100)));
 }
 
+function renderQuotaCapBarControlsHtml(
+    poolKey: string,
+    horizon: '5h' | '7d',
+    winCap: QuotaCapWindowUiSummary | undefined,
+): string {
+    if (!winCap) { return ''; }
+    const pinBtnHtml = winCap.isPinned
+        ? `<button type="button" class="action-btn quota-cap-pin-btn is-pinned" data-action="unpinQuotaCapBaseline" data-pool="${esc(poolKey)}" data-window="${horizon}" aria-pressed="true"><span>${tHtml('quota.action.unpinBaseline')}</span></button>`
+        : `<button type="button" class="action-btn quota-cap-pin-btn" data-action="pinQuotaCapBaseline" data-pool="${esc(poolKey)}" data-window="${horizon}" aria-pressed="false"${winCap.canPin ? '' : ' disabled'}><span>${tHtml('quota.action.pinBaseline')}</span></button>`;
+    const deltaHtml = winCap.baselineBadgeText
+        ? `<span class="quota-cap-delta-badge is-${winCap.baselineTone}" data-quota-cap-baseline="${esc(winCap.projection.comparison.status)}">${esc(winCap.compactBaselineBadgeText || winCap.baselineBadgeText)}</span>`
+        : '';
+    const notes = [winCap.mixShiftNote, winCap.partialUnpricedNote, winCap.overageFrozenNote].filter(Boolean);
+    const notesHtml = notes.length > 0
+        ? `<p class="quota-cap-subnote" data-quota-cap-note="${horizon}">${esc(notes.join(' · '))}</p>`
+        : '';
+    return `<div class="quota-cap-bar-meta" data-quota-cap-window="${horizon}">
+            <span class="quota-cap-value" data-quota-cap-value="${horizon}">${esc(winCap.valueText)}</span>
+            <span class="quota-cap-badges">
+                <span class="quota-cap-prov-pill is-${winCap.provenanceTone}" data-quota-cap-provenance="${esc(winCap.projection.provenance)}" data-quota-cap-confidence="${esc(winCap.projection.confidence)}">${esc(winCap.provenanceLabel)}</span>
+                ${deltaHtml}
+                ${pinBtnHtml}
+            </span>
+        </div>${notesHtml}`;
+}
+
+function renderPoolCycleHistoryDetailsHtml(poolKey: string, poolCap: QuotaCapPoolUiSummary | undefined): string {
+    if (!poolCap) { return ''; }
+    const h5 = poolCap.fiveHour;
+    const h7 = poolCap.weekly;
+    const combinedCycles = [
+        ...h5.settledCycles.map(c => ({ ...c, winLabel: '5h' as const })),
+        ...h7.settledCycles.map(c => ({ ...c, winLabel: '7d' as const })),
+    ].sort((a, b) => (b.settledAtMs || b.resetEpoch) - (a.settledAtMs || a.resetEpoch)).slice(0, 12);
+
+    const refItems: string[] = [
+        `<span class="quota-cycle-ref-chip"><strong>${tHtml('quota.baseline.rollingMedian')}:</strong> 5h ${esc(h5.rollingMedianFormatted ?? '—')} · 7d ${esc(h7.rollingMedianFormatted ?? '—')}</span>`,
+    ];
+    if (h5.pinnedBaselineFormatted || h7.pinnedBaselineFormatted) {
+        refItems.push(`<span class="quota-cycle-ref-chip is-pinned"><strong>${tHtml('quota.provenance.pinned')}:</strong> 5h ${esc(h5.pinnedBaselineFormatted ?? '—')} · 7d ${esc(h7.pinnedBaselineFormatted ?? '—')}</span>`);
+    }
+    const trends = [
+        h5.baselineBadgeText ? `5h: ${h5.baselineBadgeText}` : '',
+        h7.baselineBadgeText ? `7d: ${h7.baselineBadgeText}` : '',
+    ].filter(Boolean);
+    if (trends.length > 0) {
+        refItems.push(`<span class="quota-cycle-ref-chip">${esc(trends.join(' · '))}</span>`);
+    }
+    const mixNote = h5.mixShiftNote || h7.mixShiftNote;
+    const mixHtml = mixNote ? `<p class="quota-cap-mix-note" data-quota-mix-note="true">${esc(mixNote)}</p>` : '';
+
+    const tableHtml = combinedCycles.length > 0
+        ? `<div class="quota-cycle-table-wrap"><table class="quota-cycle-table">
+            <thead><tr>
+                <th>${tBiHtml('Settled At', '结算时间')}</th>
+                <th>${tBiHtml('Win', '窗口')}</th>
+                <th>${tHtml('quota.estApiEqvCap')}</th>
+                <th>${tBiHtml('Burn', '消耗')}</th>
+                <th>${tBiHtml('Cache Hit', '缓存命中')}</th>
+                <th>${tBiHtml('Dominant Model', '主力模型')}</th>
+            </tr></thead>
+            <tbody>${combinedCycles.map(c => `<tr data-cycle-window="${c.winLabel}"${c.contaminated ? ' data-cycle-contaminated="true"' : ''}>
+                <td class="quota-cycle-mono">${esc(c.settledTimeText)}</td>
+                <td class="quota-cycle-mono">${c.winLabel}</td>
+                <td class="quota-cycle-mono"><strong>${esc(c.formattedCap)}</strong></td>
+                <td class="quota-cycle-mono">${esc(c.burnPctText)}</td>
+                <td class="quota-cycle-mono">${esc(c.cacheHitText)}</td>
+                <td>${esc(c.dominantModelLabel)}</td>
+            </tr>`).join('')}</tbody>
+        </table></div>`
+        : `<p class="quota-cycle-empty">${tHtml('quota.insufficientHistory')}</p>`;
+
+    return `
+        <details class="model-quota-details quota-cycle-history-details" id="quota-cycle-history-${esc(slugKey(poolKey))}" data-state-key="quota-cycle-history:${esc(poolKey)}" data-pool="${esc(poolKey)}">
+            <summary><span>${tHtml('quota.cycleHistoryTitle')}</span></summary>
+            <div class="quota-cycle-history-body">
+                <div class="quota-cycle-ref-row">${refItems.join('')}</div>
+                ${mixHtml}
+                ${tableHtml}
+                <p class="quota-cap-disclaimer">${tHtml('quota.capDisclaimer')}</p>
+            </div>
+        </details>`;
+}
+
 function renderDualWindowBar(
     groupKey: string,
     groupLabel: string,
@@ -335,6 +443,9 @@ function renderDualWindowBar(
     scopePrefix: string,
     directionMode: QuotaDirectionMode = 'remaining',
     isActiveFocusWindow = false,
+    rawPoolKey = groupKey,
+    winCap?: QuotaCapWindowUiSummary,
+    poolCap?: QuotaCapPoolUiSummary,
 ): string {
     const horizon: '5h' | '7d' = kind === '5h' ? '5h' : '7d';
     const proj = projectQuotaDisplay({
@@ -361,17 +472,26 @@ function renderDualWindowBar(
     const resetHtml = win.resetTime && Number.isFinite(parsedReset) && parsedReset > 0
         ? `${tBiHtml('Reset', '重置')} ${esc(quotaResetLabel(win.resetTime))}`
         : tBiHtml('Reset time unavailable', '暂无重置时间');
-    const bothWinEn = 'Both 5h and 7d rolling windows apply; whichever hits 0% remaining pauses this pool.';
-    const bothWinZh = '5h 与 7d 双窗口同时生效，任一归零即暂停。';
+    const bothWinEn = poolCap
+        ? `Both 5h and 7d rolling windows apply. ${poolCap.fullDisclaimerText}`
+        : 'Both 5h and 7d rolling windows apply; whichever hits 0% remaining pauses this pool.';
+    const bothWinZh = poolCap
+        ? `5h 与 7d 双窗口同时生效。${poolCap.fullDisclaimerText}`
+        : '5h 与 7d 双窗口同时生效，任一归零即暂停。';
+    const capSuffixEn = winCap
+        ? ` · ${winCap.valueText} (${winCap.provenanceLabel}${winCap.projection.pairedBurnFraction > 0 ? `, Δ ${winCap.pairedCostFormatted}/${winCap.pairedBurnPctText}` : ''})`
+        : '';
+    const capSuffixZh = capSuffixEn;
     const winTip = richTipAttrs(
         `${scopePrefix}-win-${slugKey(groupKey)}-${kind === '5h' ? '5h' : 'weekly'}`,
         `${groupLabel} · ${horizon} (${proj.directionLabelEn})`,
         `${groupLabel} · ${horizon} 配额窗口（${proj.directionLabelZh}）`,
-        `${kind === '5h' ? 'Short-term 5h' : 'Weekly 7d'} shared quota (${pctPlain}) for ${groupLabel}.`,
-        `${groupLabel} 配额池共用的 ${horizon} 配额（${pctPlain}）。`,
+        `${kind === '5h' ? 'Short-term 5h' : 'Weekly 7d'} shared quota (${pctPlain}) for ${groupLabel}.${capSuffixEn}`,
+        `${groupLabel} 配额池共用的 ${horizon} 配额（${pctPlain}）。${capSuffixZh}`,
         bothWinEn,
         bothWinZh,
     );
+    const capControlsHtml = renderQuotaCapBarControlsHtml(rawPoolKey, horizon, winCap);
     return `
         <div class="quota-dual-item${isActiveFocusWindow ? ' is-primary-window' : ''}" data-quota-window="${kind}" data-quota-horizon="${horizon}" data-quota-direction="${directionMode}"${winTip}>
             <div class="quota-dual-head">
@@ -382,6 +502,7 @@ function renderDualWindowBar(
                 aria-valuemin="0" aria-valuemax="100"${dispPct === null ? '' : ` aria-valuenow="${dispPct}"`} aria-valuetext="${esc(pctPlain)}">
                 ${dispPct === null ? '' : `<div class="quota-bar ${barTone}" style="width:${dispPct}%;background:${barColor}"></div>`}
             </div>
+            ${capControlsHtml}
             <div class="model-card-meta"><span class="model-card-reset">${resetHtml}</span></div>
         </div>`;
 }
@@ -394,6 +515,28 @@ export function buildModelQuotaGrid(
     const scopePrefix = 'models-quota';
     const windowMode: QuotaWindowMode = options.quotaWindowMode ?? 'tightest';
     const directionMode: QuotaDirectionMode = options.quotaDirectionMode ?? 'remaining';
+    const resolvedCapSummary: QuotaCapUiSummary | null = options.quotaCapSummary !== undefined
+        ? options.quotaCapSummary
+        : (options.quotaCapEstimator !== undefined && options.quotaCapEstimator !== null
+            ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
+                account: options.account,
+                quotaGroups: groups,
+                displayCurrency: options.displayCurrency,
+                customFxRate: options.customFxRate,
+                ...(Object.prototype.hasOwnProperty.call(options, 'customFxCurrency') ? { customFxCurrency: options.customFxCurrency } : {}),
+                quotaWindowMode: windowMode,
+                quotaDirectionMode: directionMode,
+                privacyMask: options.privacyMasked,
+                isCustomModelActive: options.isCustomModelActive,
+                viewportWidthPx: options.viewportWidthPx,
+                agyUsageCliStatus: options.agyUsageCliStatus,
+            })
+            : null);
+    const cliStatus = resolvedCapSummary?.agyUsageCliStatus
+        ?? (options.agyUsageCliStatus
+            ? buildQuotaCapUiSummary(null, { agyUsageCliStatus: options.agyUsageCliStatus, viewportWidthPx: options.viewportWidthPx }).agyUsageCliStatus
+            : null);
+    const showCalibrateBar = Boolean(options.showAgyCalibrate || resolvedCapSummary || options.agyUsageCliStatus !== undefined);
 
     // Index live tagDescription from raw ModelConfigs so Notice / catalog badges
     // surface the real backend note rather than repeating the badge text.
@@ -524,22 +667,29 @@ export function buildModelQuotaGrid(
             names ? `Included models: ${names}` : undefined,
             names ? `包含模型：${names}` : undefined,
         );
+        const rawPoolKey = (group.pool || group.key).toLowerCase();
+        const poolCap = resolvedCapSummary?.pools[rawPoolKey];
         const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
         const dualHeaderSummary = hasDualWindow
             ? `<span class="model-card-pct${primaryProj.isUnavailable ? ' is-unknown' : ''}" data-quota-projected="true">${winBadgeHtml}${primaryProj.isUnavailable ? '' : ` <span class="model-card-pct-val">${esc(formatProjectedPct(primaryProj.displayPct))}</span>`}</span>`
             : `<span class="model-card-pct${pct === null ? ' is-unknown' : ''}">${percentageHtml}</span>`;
+        const singleBarCapControls = !hasDualWindow && poolCap
+            ? renderQuotaCapBarControlsHtml(rawPoolKey, poolCap.primaryWindow, poolCap.primary)
+            : '';
         const metersHtml = hasDualWindow
             ? `<div class="quota-dual-row">
-                    ${group.fiveHourQuota ? renderDualWindowBar(groupSlug, group.label, '5h', group.fiveHourQuota, scopePrefix, directionMode, primaryProj.effectiveWindow === '5h') : ''}
-                    ${group.weeklyQuota ? renderDualWindowBar(groupSlug, group.label, 'weekly', group.weeklyQuota, scopePrefix, directionMode, primaryProj.effectiveWindow === '7d') : ''}
+                    ${group.fiveHourQuota ? renderDualWindowBar(groupSlug, group.label, '5h', group.fiveHourQuota, scopePrefix, directionMode, primaryProj.effectiveWindow === '5h', rawPoolKey, poolCap?.fiveHour, poolCap) : ''}
+                    ${group.weeklyQuota ? renderDualWindowBar(groupSlug, group.label, 'weekly', group.weeklyQuota, scopePrefix, directionMode, primaryProj.effectiveWindow === '7d', rawPoolKey, poolCap?.weekly, poolCap) : ''}
                 </div>`
             : `<div class="quota-bar-wrap${pct === null ? ' is-unknown' : ''}" role="progressbar" aria-label="${esc(`${group.label} ${tBi(primaryProj.windowLabelEn, primaryProj.windowLabelZh)} ${tBi(primaryProj.directionLabelEn, primaryProj.directionLabelZh)}`)}"
                     aria-valuemin="0" aria-valuemax="100"${pct === null ? '' : ` aria-valuenow="${pct}"`} aria-valuetext="${esc(`${percentagePlain} ${tBi(primaryProj.directionLabelEn, primaryProj.directionLabelZh)}`)}">
                     ${pct === null ? '' : `<div class="quota-bar ${barTone}" style="width:${pct}%;background:${barColor}"></div>`}
                 </div>
+                ${singleBarCapControls}
                 <div class="model-card-meta"><span class="model-card-reset">${resetLabelHtml}</span></div>`;
+        const cycleHistoryHtml = renderPoolCycleHistoryDetailsHtml(rawPoolKey, poolCap);
         return `
-            <div class="model-card" data-quota-family="${esc(group.key)}" data-quota-window-mode="${esc(windowMode)}" data-quota-direction="${esc(directionMode)}">
+            <div class="model-card" data-quota-family="${esc(group.key)}" data-quota-pool="${esc(rawPoolKey)}" data-quota-window-mode="${esc(windowMode)}" data-quota-direction="${esc(directionMode)}">
                 <div class="model-card-header">
                     <span class="model-card-name">
                         <span class="model-card-name-text"${groupNameTip}>${esc(group.label)}</span>${tagBadge}
@@ -549,12 +699,39 @@ export function buildModelQuotaGrid(
                 ${members}
                 ${metersHtml}
                 ${details}
+                ${cycleHistoryHtml}
             </div>`;
     }).join('');
 
+    const cliInFlight = Boolean(cliStatus?.inFlight);
+    const cliCooldown = Boolean(cliStatus && cliStatus.cooldownRemainingMs > 0);
+    const cliDisabledAttr = cliInFlight || cliCooldown
+        ? ` disabled${cliInFlight ? ' aria-busy="true"' : ''}`
+        : '';
+    const cliStatusTone = cliStatus?.lastStatus === 'ok'
+        ? ' is-good'
+        : (cliStatus?.lastStatus === 'binary_not_found' || cliStatus?.lastError
+            ? ' is-warn'
+            : '');
+    const calibrateBarHtml = showCalibrateBar
+        ? `<div class="model-quota-calibrate-bar" data-agy-calibrate-bar="true">
+                <button type="button" class="action-btn quota-calibrate-btn${cliInFlight ? ' is-busy' : ''}" id="calibrateAgyUsageBtn" data-action="calibrateAgyUsage"${cliDisabledAttr}${richTipAttrs(
+                    'models-quota-agy-calibrate',
+                    'Calibrate via agy usage',
+                    '通过 agy usage 校准配额',
+                    'Runs official agy usage --json locally (single-flight, 15s cap) to sync exact 5h & 7d server quota fractions.',
+                    '在本机运行官方 agy usage --json（单并发防抖，15 秒超时），同步精确的 5h 与 7d 服务端配额比例。',
+                )}>${ICON.refresh} <span>${cliInFlight ? tHtml('quota.agyUsage.calibrating') : tHtml('quota.agyUsage.calibrate')}</span></button>
+                <span id="agyUsageCalibrateStatus" class="quota-cli-status${cliStatusTone}" role="status" data-agy-cli-status="${esc(String(cliStatus?.lastStatus ?? (cliInFlight ? 'running' : 'idle')))}">${cliStatus?.statusText ? esc(cliStatus.statusText) : ''}</span>
+            </div>`
+        : '';
+
     return `
         <section class="card model-quota-section" data-quota-window-mode="${esc(windowMode)}" data-quota-direction="${esc(directionMode)}">
-            <h2 id="model-quota-heading" tabindex="-1">${ICON.bolt} <span>${tBiHtml('Model Quota', '模型配额')}</span></h2>
+            <div class="model-quota-section-head">
+                <h2 id="model-quota-heading" tabindex="-1">${ICON.bolt} <span>${tBiHtml('Model Quota', '模型配额')}</span></h2>
+                ${calibrateBarHtml}
+            </div>
             ${cards ? `<div class="model-grid">${cards}</div>` : `<p class="empty-msg">${tBiHtml('Waiting for model quota data.', '等待模型配额数据。')}</p>`}
         </section>`;
 }

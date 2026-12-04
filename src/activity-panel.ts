@@ -14,6 +14,9 @@ import { currentAICredits, formatCreditTypeLabel } from './account-credits';
 import { localizePickerEffortLabel, normalizeModelDisplayName, resolveModelId } from './models';
 import { findPricingWithCustom, findPricingForDate, resolvePricingDetail, costFromTokens, selectPricingModel, formatUsdCost, type ModelPricing } from './pricing-store';
 import { formatCurrencyAmount, resolveCurrencyConfig, type CurrencyInput } from './core/currency';
+import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
+import { buildQuotaCapUiSummary, type QuotaCapUiSummary } from './monitor-overview';
+import type { QuotaDirectionMode, QuotaWindowMode } from './quota-runway';
 import { toLocalDateKey, type LedgerAccountBucket, type LedgerSettledEntry } from './daily-ledger';
 import { formatResetCountdown, parseResetDate } from './reset-time';
 import { getDaysUntilBillingDay } from './billing-day';
@@ -590,6 +593,10 @@ export interface ResetPool {
     hasUsage?: boolean;
     /** Minimum remaining quota percentage across all models in this pool (0–100). undefined = unknown */
     remainingPercent?: number;
+    /** Optional canonical pool key (`'gemini' | 'premium'`). */
+    pool?: string;
+    /** Optional preformatted implied `$` value text for this pool. */
+    impliedQuotaValueText?: string;
 }
 
 /** Snapshot of an account's key status, cached per-email for multi-account display. */
@@ -616,11 +623,20 @@ export interface AccountSnapshot {
     lastSeen: string;
     /** Available credit balances (e.g. Google One AI credits) */
     credits?: { creditType: string; creditAmount: number | null }[];
+    /** Optional per-pool implied quota value summary keyed by pool (`gemini`, `premium`). */
+    quotaCapsByPool?: Record<string, string>;
 }
 
 export interface AccountStatusPanelOptions {
     /** When true, mask account names/emails, use opaque popover keys, and never emit plaintext `data-email`. */
     privacyMasked?: boolean;
+    /** v1.18.4: Optional pre-projected implied quota cap summary for the active account. */
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    /** v1.18.4: Optional raw `QuotaCapEstimator` or persisted state for per-account pool cap lookup. */
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    displayCurrency?: CurrencyInput;
+    quotaWindowMode?: QuotaWindowMode;
+    quotaDirectionMode?: QuotaDirectionMode;
 }
 
 export type GmAnomalyFilterSelection = 'all' | 'any' | GmAnomalyKind;
@@ -6062,6 +6078,41 @@ export function buildAccountStatusPanel(
         }
         const expiryRow = expiryChip ? actTpl(167, expiryChip) : '';
 
+        // v1.18.4: Concise implied pool quota `$` summary when available
+        let quotaCapRow = '';
+        const acctCapSummary = snap.isActive && options?.quotaCapSummary
+            ? options.quotaCapSummary
+            : (options?.quotaCapEstimator
+                ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
+                    account: snap.email || snap.accountHandle || 'default',
+                    displayCurrency: options.displayCurrency,
+                    quotaWindowMode: options.quotaWindowMode,
+                    quotaDirectionMode: options.quotaDirectionMode,
+                    privacyMask: privacyMasked,
+                })
+                : null);
+        const capChipItems: string[] = [];
+        if (acctCapSummary) {
+            for (const p of Object.values(acctCapSummary.pools)) {
+                if (p.primary.projection.isEstimated) {
+                    capChipItems.push(
+                        `<span class="acct-credit-chip acct-quota-cap-chip" data-acct-quota-pool="${esc(p.pool)}"><span>${esc(p.label)} (${p.primaryWindow})</span> <b>${esc(p.primary.compactValueText)}</b></span>`,
+                    );
+                }
+            }
+        } else if (snap.quotaCapsByPool) {
+            for (const [poolName, valText] of Object.entries(snap.quotaCapsByPool)) {
+                if (valText) {
+                    capChipItems.push(
+                        `<span class="acct-credit-chip acct-quota-cap-chip" data-acct-quota-pool="${esc(poolName)}"><span>${esc(poolName)}</span> <b>${esc(valText)}</b></span>`,
+                    );
+                }
+            }
+        }
+        if (capChipItems.length > 0) {
+            quotaCapRow = `<div class="acct-credits acct-quota-caps" data-acct-quota-caps="true">${capChipItems.join('')}</div>`;
+        }
+
         const displayedName = privacyMasked ? maskActivityName(snap.name, si) : (snap.name || '—');
         const displayedEmail = privacyMasked ? maskActivityEmail(snap.email) : snap.email;
 
@@ -6072,6 +6123,7 @@ export function buildAccountStatusPanel(
                 <span class="acct-email">${esc(displayedEmail)}</span>
                 <span class="acct-plan ${planClass}">${planLabelHtml}</span>
                 ${creditsRow}
+                ${quotaCapRow}
                 ${expiryRow}
             </div>
             ${resetHtml}

@@ -27,11 +27,13 @@ import {
     type ContextMeasurementState,
 } from './context-breakdown';
 import type { GMCallEntry, GMConversationData } from './gm/types';
+import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
 import {
-    extractOverviewTelemetry, formatCompactTokens, formatOverviewCost, formatOverviewSavings,
+    buildQuotaCapUiSummary, extractOverviewTelemetry, formatCompactTokens, formatOverviewCost, formatOverviewSavings,
     formatQuotaWindowPercent, getContextReading, getContextRemaining, quotaPercentage,
     resolveActiveOrchestratorRoute, selectMonitorQuotaGroups, usableCount,
-    type MonitorStatus, type OverviewTelemetryInput, type OverviewTelemetrySnapshot,
+    type AgyUsageCliUiStatus, type MonitorStatus, type OverviewTelemetryInput, type OverviewTelemetrySnapshot,
+    type QuotaCapPoolUiSummary, type QuotaCapUiSummary, type QuotaCapWindowUiSummary,
 } from './monitor-overview';
 import type { ModelQuotaGroup } from './model-quota';
 import {
@@ -261,6 +263,20 @@ export interface OverviewExtras extends OverviewTelemetryInput {
     appTopBarEnabled?: boolean;
     /** v1.18.1: Whether App Composer Context Ring CDP overlay is enabled. */
     appComposerRingEnabled?: boolean;
+    /** v1.18.4: Optional pre-projected per-pool `5h` & `7d` implied quota cap summary. */
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    /** v1.18.4: Optional raw `QuotaCapEstimator` or persisted state (auto-projected when `quotaCapSummary` omitted). */
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    /** v1.18.4: Optional `agy usage` CLI calibration status. */
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
+    /** v1.18.4: Optional viewport width in CSS px (`<=360px` triggers narrow compact layout). */
+    viewportWidthPx?: number | null;
+    /** v1.18.4: Optional privacy mask flag (defaults to `true`). */
+    privacyMasked?: boolean;
+    /** v1.18.4: Optional active account key for quota cap series lookup. */
+    account?: string | null;
+    /** v1.18.4: Whether compact bars/pills display estimated quota value. */
+    showQuotaValue?: boolean;
 }
 
 export function formatRunwayDurationHtml(ms: number): string {
@@ -993,6 +1009,42 @@ function quotaResetHtml(group: Pick<ModelQuotaGroup, 'resetDiffers' | 'resetTime
     return formatResetDurationHtml(group.resetTime, now);
 }
 
+function buildQuotaCapTipDetails(
+    winCap: QuotaCapWindowUiSummary,
+    poolCap: QuotaCapPoolUiSummary,
+): { bodyLines: string[]; disclaimer: string } {
+    const bodyLines: string[] = [
+        `${winCap.projection.directionMode === 'used' ? t('quota.estUsedValue') : t('quota.estRemainingValue')}: ${winCap.projection.isEstimated ? winCap.projection.formattedPrimaryDual : winCap.valueText}`,
+        `${t('quota.estApiEqvCap')}: ${winCap.projection.isEstimated ? winCap.projection.formattedCapDual : winCap.provenanceLabel} (${winCap.provenanceLabel})`,
+    ];
+    if (winCap.projection.pairedBurnFraction > 0) {
+        bodyLines.push(`Δcost / Δquota: ${winCap.pairedCostFormatted} / ${winCap.pairedBurnPctText}`);
+    }
+    const mixItems = [
+        winCap.activeDominantModelLabel ? `${tBi('Dominant model', '主力模型')}: ${winCap.activeDominantModelLabel}` : '',
+        winCap.activeCacheHitText ? `${tBi('Cache hit', '缓存命中')}: ${winCap.activeCacheHitText}` : '',
+    ].filter(Boolean);
+    if (mixItems.length > 0) {
+        bodyLines.push(mixItems.join(' · '));
+    }
+    if (winCap.baselineBadgeText) {
+        bodyLines.push(winCap.baselineBadgeText);
+    }
+    if (winCap.mixShiftNote) {
+        bodyLines.push(winCap.mixShiftNote);
+    }
+    if (winCap.partialUnpricedNote) {
+        bodyLines.push(winCap.partialUnpricedNote);
+    }
+    if (winCap.overageFrozenNote) {
+        bodyLines.push(winCap.overageFrozenNote);
+    }
+    return {
+        bodyLines,
+        disclaimer: poolCap.fullDisclaimerText,
+    };
+}
+
 function dualQuotaWindowHtml(
     groupLabel: string,
     poolKey: string,
@@ -1000,7 +1052,11 @@ function dualQuotaWindowHtml(
     win: QuotaWindowSummary,
     now: number,
     direction: QuotaDirectionMode,
+    winCap?: QuotaCapWindowUiSummary,
+    poolCap?: QuotaCapPoolUiSummary,
+    isNarrow360 = false,
 ): string {
+    const horizon = kind === '5h' ? '5h' : '7d';
     const labelHtml = kind === '5h' ? tBiHtml('5-Hour', '5 小时') : tBiHtml('Weekly', '每周');
     const labelPlain = kind === '5h' ? tBi('5-Hour', '5 小时') : tBi('Weekly', '每周');
     const rawFrac = win.remainingFraction;
@@ -1012,19 +1068,28 @@ function dualQuotaWindowHtml(
     const meterHtml = displayFrac === null || validFrac === null
         ? '<div class="overview-meter is-unknown" aria-hidden="true"></div>'
         : meter(`${groupLabel} · ${labelPlain}`, displayFrac * 100, pctText, quotaMeterTone(validFrac * 100));
+
+    const baseBody = `${labelPlain} · ${direction === 'used' ? tBi('Used', '已用') : tBi('Remaining', '剩余')} ${pctText}`;
+    const capTip = winCap && poolCap ? buildQuotaCapTipDetails(winCap, poolCap) : null;
+    const resetMeta = win.resetTime ? `${tBi('Reset', '重置')}: ${formatResetAbsolute(win.resetTime)}` : '';
+    const combinedMeta = [resetMeta, capTip?.disclaimer || ''].filter(Boolean).join(' · ') || undefined;
     const winTipAttrs = richTipAttrs({
         key: `overview:quota-win:${poolKey}:${kind}`,
         title: `${groupLabel} · ${labelPlain}`,
-        body: `${labelPlain} · ${direction === 'used' ? tBi('Used', '已用') : tBi('Remaining', '剩余')} ${pctText}`,
-        meta: win.resetTime ? `${tBi('Reset', '重置')}: ${formatResetAbsolute(win.resetTime)}` : undefined,
+        body: capTip ? [baseBody, ...capTip.bodyLines].join('\n') : baseBody,
+        meta: combinedMeta,
         focusable: true,
     });
+    const capRowHtml = winCap
+        ? `<div class="quota-cap-inline-row" data-quota-cap-window="${horizon}" data-quota-cap-provenance="${esc(winCap.projection.provenance)}"><span class="quota-cap-value">${esc(winCap.valueText)}</span>${winCap.baselineBadgeText ? `<span class="quota-cap-delta-badge is-${winCap.baselineTone}${isNarrow360 ? ' is-compact' : ''}" data-quota-cap-baseline="${esc(winCap.projection.comparison.status)}">${esc(isNarrow360 ? winCap.compactBaselineBadgeText : winCap.baselineBadgeText)}</span>` : ''}</div>`
+        : '';
     return `<div class="quota-dual-item" data-quota-window="${kind}"${winTipAttrs}>
         <div class="quota-dual-head">
             <span class="quota-dual-label">${labelHtml}</span>
             <span class="quota-dual-pct">${pctHtml}</span>
         </div>
         ${meterHtml}
+        ${capRowHtml}
         <p class="overview-meta quota-dual-reset">${formatResetDurationHtml(win.resetTime, now)}</p>
     </div>`;
 }
@@ -1939,6 +2004,188 @@ function action(tab: 'models' | 'gm' | 'gmdata' | 'settings', labelHtml: string,
     return `<button type="button" class="overview-action" data-overview-target="${tab}" data-overview-focus="${esc(anchor || tab)}"${anchor ? ` data-overview-anchor="${esc(anchor)}"` : ''}><span>${labelHtml}</span> ${arrow}</button>`;
 }
 
+export interface QuotaCardRenderOptions {
+    quotaWindowMode?: QuotaWindowMode;
+    quotaDirectionMode?: QuotaDirectionMode;
+    quotaRunways?: Record<string, QuotaRunwayEstimate>;
+    activeRoute?: ReturnType<typeof resolveActiveOrchestratorRoute>;
+    isCustomModelActive?: boolean;
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    displayCurrency?: CurrencyInput;
+    privacyMasked?: boolean;
+    account?: string | null;
+    viewportWidthPx?: number | null;
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
+    now?: number;
+}
+
+export function buildQuotaCard(
+    groups: readonly ModelQuotaGroup[],
+    options: QuotaCardRenderOptions = {},
+): string {
+    const now = options.now ?? Date.now();
+    const quotaWindowMode: QuotaWindowMode = options.quotaWindowMode === '7d' || options.quotaWindowMode === 'tightest'
+        ? options.quotaWindowMode
+        : '5h';
+    const quotaDirectionMode: QuotaDirectionMode = options.quotaDirectionMode === 'used' ? 'used' : 'remaining';
+    const isCustomModelActive = Boolean(options.isCustomModelActive);
+    const activeRoute = options.activeRoute ?? null;
+    const runways = options.quotaRunways;
+
+    const resolvedCapSummary: QuotaCapUiSummary | null = options.quotaCapSummary !== undefined
+        ? options.quotaCapSummary
+        : (options.quotaCapEstimator !== undefined && options.quotaCapEstimator !== null
+            ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
+                account: options.account,
+                quotaGroups: groups,
+                displayCurrency: options.displayCurrency,
+                quotaWindowMode,
+                quotaDirectionMode,
+                privacyMask: options.privacyMasked,
+                isCustomModelActive,
+                viewportWidthPx: options.viewportWidthPx,
+                agyUsageCliStatus: options.agyUsageCliStatus,
+            })
+            : null);
+    const isNarrow360 = Boolean(
+        resolvedCapSummary?.isNarrow360
+        || (typeof options.viewportWidthPx === 'number' && options.viewportWidthPx > 0 && options.viewportWidthPx <= 360),
+    );
+
+    const quotaTitlePlain = quotaDirectionMode === 'used' ? t('quota.directionUsed') : t('quota.directionRemaining');
+    const quotaTitleHtml = quotaDirectionMode === 'used' ? tHtml('quota.directionUsed') : tHtml('quota.directionRemaining');
+    const quotaControlsHtml = `<div class="ov-quota-controls" data-quota-window-mode="${quotaWindowMode}" data-quota-direction-mode="${quotaDirectionMode}">${ovSegSwitch('quotaWindowMode', quotaWindowMode, tBi('Quota window', '配额窗口'), [
+        { val: '5h', labelHtml: tHtml('quota.window5h') },
+        { val: '7d', labelHtml: tHtml('quota.window7d') },
+        { val: 'tightest', labelHtml: tHtml('quota.windowTightest') },
+    ])}${ovSegSwitch('quotaDirectionMode', quotaDirectionMode, t('quota.directionRemaining'), [
+        { val: 'remaining', labelHtml: tHtml('quota.directionRemaining') },
+        { val: 'used', labelHtml: tHtml('quota.directionUsed') },
+    ])}</div>`;
+
+    const quotaRows = groups.map(group => {
+        const poolKey = group.pool || group.key;
+        const poolCap = resolvedCapSummary?.pools[poolKey.toLowerCase()];
+        const proj = projectQuotaDisplay({
+            windowMode: quotaWindowMode,
+            directionMode: quotaDirectionMode,
+            window5h: group.fiveHourQuota
+                ? {
+                    remainingFraction: group.fiveHourQuota.remainingFraction,
+                    resetTimeMs: group.fiveHourQuota.resetTime ? Date.parse(group.fiveHourQuota.resetTime) : null,
+                }
+                : (group.minimum !== null ? { remainingFraction: group.minimum, resetTimeMs: group.resetTime ? Date.parse(group.resetTime) : null } : null),
+            window7d: group.weeklyQuota
+                ? {
+                    remainingFraction: group.weeklyQuota.remainingFraction,
+                    resetTimeMs: group.weeklyQuota.resetTime ? Date.parse(group.weeklyQuota.resetTime) : null,
+                }
+                : null,
+            nowMs: now,
+        });
+        const modeTagHtml = `<span class="ov-quota-mode-tag" data-quota-win-tag="${esc(proj.effectiveWindow ?? 'unknown')}" data-quota-dir-tag="${quotaDirectionMode}">${tBiHtml(proj.metricLabelEn, proj.metricLabelZh)}</span>`;
+        const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
+        const band = proj.displayPct !== null && hasDualWindow
+            ? formatQuotaWindowPercent(proj.displayPct / 100)
+            : proj.displayPct !== null && (quotaDirectionMode === 'used' || quotaWindowMode !== '5h') ? `${proj.displayPct}%`
+            : quotaPercentage(group);
+        const unknownQuota = proj.isUnavailable;
+        const partial = (group.missingQuota && group.minimum !== null) || (group.missingReset && group.resetTime);
+        const poolRoleTag = activeRoute?.isCrossPool && group.pool
+            ? (activeRoute.plannerPool === group.pool
+                ? ` <span class="orch-route-badge"${richTipAttrs({
+                    key: `overview:quota-role:${poolKey}`,
+                    title: tBi('Planner Role Pool', '规划角色配额池'),
+                    body: tBi('Your active Orchestrator Planner model draws quota from this shared pool.', '当前活跃会话的「规划（编排）」模型正在消耗该配额池的配额。'),
+                    focusable: true,
+                })}>${tBiHtml('Planner', '规划')}</span>`
+                : activeRoute.executorPool === group.pool
+                    ? ` <span class="orch-route-badge"${richTipAttrs({
+                        key: `overview:quota-role:${poolKey}`,
+                        title: tBi('Executor Role Pool', '执行角色配额池'),
+                        body: tBi('Your active Orchestrator Executor model draws quota from this shared pool.', '当前活跃会话的「执行」模型正在消耗该配额池的配额。'),
+                        focusable: true,
+                    })}>${tBiHtml('Executor', '执行')}</span>`
+                    : '')
+            : '';
+        const runwayEstimate = runways
+            ? ((group.pool && runways[group.pool]) || runways[group.key])
+            : undefined;
+        const runwayHtml = isCustomModelActive ? '' : formatRunwayBadgeHtml(runwayEstimate, 'overview');
+
+        const singleCapHtml = !hasDualWindow && poolCap
+            ? `<div class="quota-cap-inline-row" data-quota-cap-window="${poolCap.primaryWindow}" data-quota-cap-provenance="${esc(poolCap.primary.projection.provenance)}"><span class="quota-cap-value">${esc(poolCap.primary.valueText)}</span>${poolCap.primary.baselineBadgeText ? `<span class="quota-cap-delta-badge is-${poolCap.primary.baselineTone}${isNarrow360 ? ' is-compact' : ''}" data-quota-cap-baseline="${esc(poolCap.primary.projection.comparison.status)}">${esc(isNarrow360 ? poolCap.primary.compactBaselineBadgeText : poolCap.primary.baselineBadgeText)}</span>` : ''}</div>`
+            : '';
+        const dualHtml = hasDualWindow
+            ? `<div class="quota-dual-row">
+                ${group.fiveHourQuota ? dualQuotaWindowHtml(group.label, poolKey, '5h', group.fiveHourQuota, now, quotaDirectionMode, poolCap?.fiveHour, poolCap, isNarrow360) : ''}
+                ${group.weeklyQuota ? dualQuotaWindowHtml(group.label, poolKey, 'weekly', group.weeklyQuota, now, quotaDirectionMode, poolCap?.weekly, poolCap, isNarrow360) : ''}
+            </div>`
+            : `${unknownQuota
+                ? '<div class="overview-meter is-unknown" aria-hidden="true"></div>'
+                : meter(`${group.label} · ${quotaTitlePlain}`, (proj.displayPct ?? (group.minimum! * 100)), band, quotaMeterTone((proj.remainingPct ?? (group.minimum! * 100))))}
+            ${singleCapHtml}
+            <p class="overview-meta">${quotaResetHtml(group, now)}${partial ? ` · ${tBiHtml('Partial data', '数据不完整')}` : ''}</p>`;
+
+        const primaryCapTip = poolCap ? buildQuotaCapTipDetails(poolCap.primary, poolCap) : null;
+        const basePoolBody = group.members.length ? tBi(
+            `Shared quota pool grouping ${group.members.length === 1 ? '1 model' : `${group.members.length} models`} under one allowance (${unknownQuota ? 'remaining unavailable' : `${band} ${proj.directionLabelEn.toLowerCase()}`}).`,
+            `共享配额池，共包含 ${group.members.length} 个模型，共用同一配额（${unknownQuota ? '暂无剩余数据' : `${proj.directionLabelZh} ${band}`}）。`,
+        ) : tBi(
+            'Shared quota pool reported by Antigravity.',
+            '由 Antigravity 上报的共享配额池。',
+        );
+        const basePoolMeta = tBi(
+            'Models in the same pool share the same rate-limit allowance and reset timer.',
+            '同一配额池内的模型共享相同的可用配额与重置倒计时。',
+        );
+        const poolHeadingTip = richTipAttrs({
+            key: `overview:quota-pool:${poolKey}`,
+            title: group.label,
+            body: primaryCapTip ? [basePoolBody, ...primaryCapTip.bodyLines].join('\n') : basePoolBody,
+            meta: primaryCapTip ? `${basePoolMeta} · ${primaryCapTip.disclaimer}` : basePoolMeta,
+            focusable: true,
+        });
+        const headingCapPill = hasDualWindow && poolCap && poolCap.primary.projection.isEstimated && !isNarrow360
+            ? `<span class="ov-quota-cap-secondary" data-quota-cap-primary="${poolCap.primaryWindow}">${esc(poolCap.primary.compactValueText)}</span>`
+            : '';
+        return `<li class="overview-quota-row${isNarrow360 ? ' is-narrow-360' : ''}" data-pool-key="${esc(poolKey)}">
+            <div class="overview-quota-heading">
+                <div${poolHeadingTip}><h3>${esc(group.label)}${poolRoleTag}</h3>${group.members.length && !isNarrow360 ? `<span class="overview-meta ov-quota-secondary">${modelFamilyCountHtml(group.members.length)}</span>` : ''}</div>
+                <div class="overview-quota-reading">${modeTagHtml}${headingCapPill}
+                ${hasDualWindow
+                    ? (proj.displayPct !== null ? `<strong>${esc(band)}</strong>` : '')
+                    : (unknownQuota
+                        ? `<strong class="overview-quota-unknown">${tBiHtml('Unknown', '未知')}</strong>`
+                        : `<strong>${esc(band)}</strong>`)}
+                </div>
+            </div>
+            ${dualHtml}
+            ${runwayHtml}
+            ${group.pool && group.members.length && !isNarrow360 ? `<p class="overview-model-families ov-quota-secondary">${group.members.map(member => esc(member.label)).join(' · ')}</p>` : ''}
+        </li>`;
+    }).join('');
+
+    const quotaBodyHtml = isCustomModelActive
+        ? `${buildCustomModelBannerHtml('overview')}${quotaRows ? `<details id="overview-custom-model-pools" class="custom-model-pools-collapse" data-state-key="overview-custom-model-pools">
+            <summary><span>${tBiHtml('Google Quota Pools (Paused for Custom Model)', 'Google 配额池（自定义模型已隔离）')}</span></summary>
+            <ul class="overview-quotas">${quotaRows}</ul>
+        </details>` : ''}`
+        : (quotaRows
+            ? `<ul class="overview-quotas">${quotaRows}</ul>`
+            : `<p class="overview-empty">${tBiHtml('Waiting for quota data.', '等待配额数据。')}</p>`);
+
+    return `<section class="overview-quota${isNarrow360 ? ' is-narrow-360' : ''}" aria-labelledby="overview-quota-heading">
+                <div class="overview-quota-top">
+                    <h3 id="overview-quota-heading" class="overview-section-heading"><span>${quotaTitleHtml}</span></h3>
+                    ${quotaControlsHtml}
+                </div>
+                ${quotaBodyHtml}
+                ${action('models', tBiHtml('View models', '查看模型'))}
+            </section>`;
+}
+
 export function buildOverviewTabContent(
     usage: ContextUsage | null,
     configs: readonly ModelConfig[],
@@ -2093,116 +2340,23 @@ export function buildOverviewTabContent(
     const credits = aiCreditTotal(userInfo?.availableCredits || []);
     const expiryHtml = creditExpiryHtml(getDaysUntilBillingDay(billingDay, new Date(now)));
     const plan = userInfo ? [...new Set([userInfo.planName, userInfo.userTierName].filter(Boolean))].join(' · ') : '';
-    const quotaTitlePlain = quotaDirectionMode === 'used' ? t('quota.directionUsed') : t('quota.directionRemaining');
-    const quotaTitleHtml = quotaDirectionMode === 'used' ? tHtml('quota.directionUsed') : tHtml('quota.directionRemaining');
-    const quotaControlsHtml = `<div class="ov-quota-controls" data-quota-window-mode="${quotaWindowMode}" data-quota-direction-mode="${quotaDirectionMode}">${ovSegSwitch('quotaWindowMode', quotaWindowMode, tBi('Quota window', '配额窗口'), [
-        { val: '5h', labelHtml: tHtml('quota.window5h') },
-        { val: '7d', labelHtml: tHtml('quota.window7d') },
-        { val: 'tightest', labelHtml: tHtml('quota.windowTightest') },
-    ])}${ovSegSwitch('quotaDirectionMode', quotaDirectionMode, t('quota.directionRemaining'), [
-        { val: 'remaining', labelHtml: tHtml('quota.directionRemaining') },
-        { val: 'used', labelHtml: tHtml('quota.directionUsed') },
-    ])}</div>`;
-    const runways = telemetry?.quotaRunways;
-
-    const quotaRows = groups.map(group => {
-        const poolKey = group.pool || group.key;
-        const proj = projectQuotaDisplay({
-            windowMode: quotaWindowMode,
-            directionMode: quotaDirectionMode,
-            window5h: group.fiveHourQuota
-                ? {
-                    remainingFraction: group.fiveHourQuota.remainingFraction,
-                    resetTimeMs: group.fiveHourQuota.resetTime ? Date.parse(group.fiveHourQuota.resetTime) : null,
-                }
-                : (group.minimum !== null ? { remainingFraction: group.minimum, resetTimeMs: group.resetTime ? Date.parse(group.resetTime) : null } : null),
-            window7d: group.weeklyQuota
-                ? {
-                    remainingFraction: group.weeklyQuota.remainingFraction,
-                    resetTimeMs: group.weeklyQuota.resetTime ? Date.parse(group.weeklyQuota.resetTime) : null,
-                }
-                : null,
-            nowMs: now,
-        });
-        const modeTagHtml = `<span class="ov-quota-mode-tag" data-quota-win-tag="${esc(proj.effectiveWindow ?? 'unknown')}" data-quota-dir-tag="${quotaDirectionMode}">${tBiHtml(proj.metricLabelEn, proj.metricLabelZh)}</span>`;
-        const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
-        const band = proj.displayPct !== null && hasDualWindow
-            ? formatQuotaWindowPercent(proj.displayPct / 100)
-            : proj.displayPct !== null && (quotaDirectionMode === 'used' || quotaWindowMode !== '5h') ? `${proj.displayPct}%`
-            : quotaPercentage(group);
-        const unknownQuota = proj.isUnavailable;
-        const partial = (group.missingQuota && group.minimum !== null) || (group.missingReset && group.resetTime);
-        const poolRoleTag = activeRoute?.isCrossPool && group.pool
-            ? (activeRoute.plannerPool === group.pool
-                ? ` <span class="orch-route-badge"${richTipAttrs({
-                    key: `overview:quota-role:${poolKey}`,
-                    title: tBi('Planner Role Pool', '规划角色配额池'),
-                    body: tBi('Your active Orchestrator Planner model draws quota from this shared pool.', '当前活跃会话的「规划（编排）」模型正在消耗该配额池的配额。'),
-                    focusable: true,
-                })}>${tBiHtml('Planner', '规划')}</span>`
-                : activeRoute.executorPool === group.pool
-                    ? ` <span class="orch-route-badge"${richTipAttrs({
-                        key: `overview:quota-role:${poolKey}`,
-                        title: tBi('Executor Role Pool', '执行角色配额池'),
-                        body: tBi('Your active Orchestrator Executor model draws quota from this shared pool.', '当前活跃会话的「执行」模型正在消耗该配额池的配额。'),
-                        focusable: true,
-                    })}>${tBiHtml('Executor', '执行')}</span>`
-                    : '')
-            : '';
-        const runwayEstimate = runways
-            ? ((group.pool && runways[group.pool]) || runways[group.key])
-            : undefined;
-        const runwayHtml = isCustomModelActive ? '' : formatRunwayBadgeHtml(runwayEstimate, 'overview');
-        const dualHtml = hasDualWindow
-            ? `<div class="quota-dual-row">
-                ${group.fiveHourQuota ? dualQuotaWindowHtml(group.label, poolKey, '5h', group.fiveHourQuota, now, quotaDirectionMode) : ''}
-                ${group.weeklyQuota ? dualQuotaWindowHtml(group.label, poolKey, 'weekly', group.weeklyQuota, now, quotaDirectionMode) : ''}
-            </div>`
-            : `${unknownQuota
-                ? '<div class="overview-meter is-unknown" aria-hidden="true"></div>'
-                : meter(`${group.label} · ${quotaTitlePlain}`, (proj.displayPct ?? (group.minimum! * 100)), band, quotaMeterTone((proj.remainingPct ?? (group.minimum! * 100))))}
-            <p class="overview-meta">${quotaResetHtml(group, now)}${partial ? ` · ${tBiHtml('Partial data', '数据不完整')}` : ''}</p>`;
-        const poolHeadingTip = richTipAttrs({
-            key: `overview:quota-pool:${poolKey}`,
-            title: group.label,
-            body: group.members.length ? tBi(
-                `Shared quota pool grouping ${group.members.length === 1 ? '1 model' : `${group.members.length} models`} under one allowance (${unknownQuota ? 'remaining unavailable' : `${band} ${proj.directionLabelEn.toLowerCase()}`}).`,
-                `共享配额池，共包含 ${group.members.length} 个模型，共用同一配额（${unknownQuota ? '暂无剩余数据' : `${proj.directionLabelZh} ${band}`}）。`,
-            ) : tBi(
-                'Shared quota pool reported by Antigravity.',
-                '由 Antigravity 上报的共享配额池。',
-            ),
-            meta: tBi(
-                'Models in the same pool share the same rate-limit allowance and reset timer.',
-                '同一配额池内的模型共享相同的可用配额与重置倒计时。',
-            ),
-            focusable: true,
-        });
-        return `<li class="overview-quota-row" data-pool-key="${esc(poolKey)}">
-            <div class="overview-quota-heading">
-                <div${poolHeadingTip}><h3>${esc(group.label)}${poolRoleTag}</h3>${group.members.length ? `<span class="overview-meta">${modelFamilyCountHtml(group.members.length)}</span>` : ''}</div>
-                <div class="overview-quota-reading">${modeTagHtml}
-                ${hasDualWindow
-                    ? (proj.displayPct !== null ? `<strong>${esc(band)}</strong>` : '')
-                    : (unknownQuota
-                        ? `<strong class="overview-quota-unknown">${tBiHtml('Unknown', '未知')}</strong>`
-                        : `<strong>${esc(band)}</strong>`)}
-                </div>
-            </div>
-            ${dualHtml}
-            ${runwayHtml}
-            ${group.pool && group.members.length ? `<p class="overview-model-families">${group.members.map(member => esc(member.label)).join(' · ')}</p>` : ''}
-        </li>`;
-    }).join('');
-
-    const quotaBodyHtml = isCustomModelActive
-        ? `${buildCustomModelBannerHtml('overview')}${quotaRows ? `<details id="overview-custom-model-pools" class="custom-model-pools-collapse" data-state-key="overview-custom-model-pools">
-            <summary><span>${tBiHtml('Google Quota Pools (Paused for Custom Model)', 'Google 配额池（自定义模型已隔离）')}</span></summary>
-            <ul class="overview-quotas">${quotaRows}</ul>
-        </details>` : ''}`
-        : (quotaRows
-            ? `<ul class="overview-quotas">${quotaRows}</ul>`
-            : `<p class="overview-empty">${tBiHtml('Waiting for quota data.', '等待配额数据。')}</p>`);
+    const quotaCardHtml = connected
+        ? buildQuotaCard(groups, {
+            quotaWindowMode,
+            quotaDirectionMode,
+            quotaRunways: telemetry?.quotaRunways,
+            activeRoute,
+            isCustomModelActive,
+            quotaCapSummary: telemetry?.quotaCapSummary,
+            quotaCapEstimator: telemetry?.quotaCapEstimator,
+            displayCurrency: telemetry?.displayCurrency,
+            privacyMasked: telemetry?.privacyMasked,
+            account: telemetry?.account ?? userInfo?.email,
+            viewportWidthPx: telemetry?.viewportWidthPx,
+            agyUsageCliStatus: telemetry?.agyUsageCliStatus,
+            now,
+        })
+        : '';
 
     const emptyContextHtml = telemetry?.inspectedMemberId ? tHtml('swarm.readUnavailable') : status.state === 'idle'
         ? tBiHtml('No context measurement for this conversation yet.', '当前会话暂无上下文计量。')
@@ -2253,14 +2407,7 @@ export function buildOverviewTabContent(
                 ${active ? sessionDetails(active, { watermarks: resolvedWatermarks, turnCacheHtml, orchestratorSplitHtml, observationProjection: obsProjection, contextPctBasis, cacheTtlHtml, handoffV2Html, subjectBadgeHtml }) : `${emptyObservationHtml || `<p class="overview-empty">${emptyContextHtml}</p>`}${cacheTtlHtml}${turnCacheHtml}${handoffV2Html}${orchestratorSplitHtml}`}
                 ${breakdownHtml}
             </section>
-            <section class="overview-quota" aria-labelledby="overview-quota-heading">
-                <div class="overview-quota-top">
-                    <h3 id="overview-quota-heading" class="overview-section-heading"><span>${quotaTitleHtml}</span></h3>
-                    ${quotaControlsHtml}
-                </div>
-                ${quotaBodyHtml}
-                ${action('models', tBiHtml('View models', '查看模型'))}
-            </section>
+            ${quotaCardHtml}
         </div>
         ${telemetryHtml}
         ${action('gm', tHtml('nav.modelCalls'))}
@@ -2441,6 +2588,13 @@ export function getOverviewStyles(): string {
         .overview-quota-reading { display: flex; flex-wrap: wrap; justify-content: end; align-items: baseline; gap: 4px 7px; }
         body .overview-quota-reading .ov-quota-mode-tag { white-space: normal; }
         .overview-quota-heading strong { flex: 0 0 auto; font-weight: 650; font-size: 1rem; }
+        .quota-cap-inline-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 6px; margin: 2px 0 3px; font-size: .72rem; color: var(--overview-muted); min-width: 0; }
+        .quota-cap-value { font-variant-numeric: tabular-nums lining-nums; overflow-wrap: anywhere; min-width: 0; }
+        .ov-quota-cap-secondary { font-size: .72rem; color: var(--overview-muted); font-variant-numeric: tabular-nums lining-nums; }
+        .quota-cap-delta-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--ed-radius-pill, 9999px); border: 1px solid var(--overview-rule); font-size: .68rem; font-weight: 600; line-height: 1.3; max-width: 100%; overflow-wrap: anywhere; }
+        .quota-cap-delta-badge.is-danger { color: var(--ed-danger, var(--overview-attention)); border-color: var(--ed-danger-border, currentColor); background: var(--ed-danger-tint, transparent); }
+        .quota-cap-delta-badge.is-good { color: var(--ed-good, var(--overview-good)); border-color: var(--ed-good-border, currentColor); background: var(--ed-good-tint, transparent); }
+        .quota-cap-delta-badge.is-warn { color: var(--ed-warn, var(--overview-warn)); border-color: var(--ed-warn-border, currentColor); background: var(--ed-warn-tint, transparent); }
         .monitor-overview .overview-model-families { margin-top: 6px; color: var(--overview-muted); font-size: .75rem; }
         .overview-details { margin: 15px 0 9px; border-block: 1px solid var(--overview-rule); padding: 0; }
         .overview-details summary { padding-block: 8px; cursor: pointer; font-weight: 550; }
@@ -2464,6 +2618,12 @@ export function getOverviewStyles(): string {
         }
         @media (max-width: 420px) {
             .overview-telemetry-strip { padding: 10px; gap: 10px; }
+        }
+        @media (max-width: 360px) {
+            .overview-quota { padding: 12px 12px; }
+            .ov-quota-secondary, .ov-quota-cap-secondary { display: none; }
+            .overview-quota-top, .ov-quota-controls { gap: 4px; }
+            .quota-cap-inline-row { font-size: .68rem; gap: 2px 4px; }
         }
         :is(.vscode-high-contrast, .vscode-high-contrast-light, [data-acm-theme="hc"], [data-acm-theme="hc-light"]) .overview-action { border-color: var(--overview-rule); margin-inline-start: 0; }
         :is(.vscode-high-contrast, .vscode-high-contrast-light, [data-acm-theme="hc"], [data-acm-theme="hc-light"]) .overview-meter { outline: 1px solid var(--overview-rule); }
