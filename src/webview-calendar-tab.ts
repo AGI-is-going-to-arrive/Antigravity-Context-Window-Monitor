@@ -728,8 +728,8 @@ function filterDaysForRange(
         if ((rawStart && !validStart) || (rawEnd && !validEnd) || (validStart && validEnd && validStart > validEnd)) {
             return { days: [], rangeStart: validStart, rangeEnd: validEnd, spanDays: 0 };
         }
-        const effRangeStart = validStart || (validEnd ? '' : '');
-        const effRangeEnd = validEnd || (validStart ? '' : '');
+        const effRangeStart = validStart || validEnd;
+        const effRangeEnd = validEnd || validStart;
         const validSet = new Set(
             explicitSelection.selectedDates
                 .map(d => (d || '').trim())

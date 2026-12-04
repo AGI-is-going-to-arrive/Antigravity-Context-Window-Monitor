@@ -678,14 +678,18 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
 
             if (validFrac !== null) {
                 const pct = Math.round(validFrac * 100);
+                // Never display `0%` with positive remaining dollars!
+                const safeBucketRem = pct === 0
+                    ? (bCapUsd !== null ? 0 : null)
+                    : derivedBucketRem;
                 const tiePrefersCurrentUsd = validFrac === tightestFrac
                     && tightestBucketRemUsd === null
                     && tightestBucketCapUsd === null
-                    && (derivedBucketRem !== null || bCapUsd !== null);
+                    && (safeBucketRem !== null || bCapUsd !== null);
                 if (tightestFrac === null || validFrac < tightestFrac || tiePrefersCurrentUsd) {
                     tightestFrac = validFrac;
                     tightestPct = pct;
-                    tightestBucketRemUsd = derivedBucketRem;
+                    tightestBucketRemUsd = safeBucketRem;
                     tightestBucketCapUsd = bCapUsd;
                 }
             }
@@ -705,7 +709,7 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
 
     const topHasConflict = topFrac !== null
         && topPctValid !== null
-        && Math.abs(topPctValid / 100 - topFrac) >= 0.015;
+        && (Math.abs(topPctValid / 100 - topFrac) >= 0.015 || Math.round(topPctValid) !== Math.round(topFrac * 100));
 
     // When a `payload.quota` bucket won `tightestFrac`, bind `$` strictly to THAT bucket
     // (never stealing another bucket's `$` or mismatched top-level `$`).
@@ -713,15 +717,21 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
         let capUsd = tightestBucketCapUsd;
         let remainingUsd = tightestBucketRemUsd;
         const topMatchesBucket = !topHasConflict
-            && (topFrac === null || Math.abs(topFrac - tightestFrac) < 0.015)
-            && (topPctValid === null || Math.abs(topPctValid / 100 - tightestFrac) < 0.015);
+            && (topFrac === null || (Math.abs(topFrac - tightestFrac) < 0.015 && Math.round(topFrac * 100) === tightestPct))
+            && (topPctValid === null || (Math.abs(topPctValid / 100 - tightestFrac) < 0.015 && Math.round(topPctValid) === tightestPct));
         const canUseSingleBucketTopLevelUsd = activeBucketCount === 1
             && capUsd === null
             && remainingUsd === null
             && topMatchesBucket;
         if (canUseSingleBucketTopLevelUsd) {
             capUsd = topCapUsd;
-            remainingUsd = topRemUsd ?? (capUsd !== null ? tightestFrac * capUsd : null);
+            const rawRem = topRemUsd ?? (capUsd !== null ? tightestFrac * capUsd : null);
+            remainingUsd = tightestPct === 0
+                ? (capUsd !== null && topRemUsd === null ? 0 : (topRemUsd === 0 ? 0 : null))
+                : rawRem;
+            if (tightestPct === 0 && remainingUsd === null) {
+                capUsd = null;
+            }
         }
         return {
             pct: tightestPct,
@@ -732,18 +742,22 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
         };
     }
 
-    const effectiveFraction = topPctValid !== null && topHasConflict
-        ? topPctValid / 100
-        : (topFrac ?? (topPctValid !== null ? topPctValid / 100 : null));
+    const effectiveFraction = topFrac !== null && !topHasConflict
+        ? topFrac
+        : (topPctValid !== null ? topPctValid / 100 : topFrac);
     const effectivePct = topPctValid !== null
         ? Math.round(topPctValid)
         : (topFrac !== null ? Math.round(topFrac * 100) : null);
 
     if (effectivePct !== null) {
-        const capUsd = topHasConflict ? null : topCapUsd;
-        const remainingUsd = topHasConflict
+        const zeroPctHasPositiveExplicitRem = effectivePct === 0 && topRemUsd !== null && topRemUsd > 0;
+        const suppressUsd = topHasConflict || zeroPctHasPositiveExplicitRem;
+        const capUsd = suppressUsd ? null : topCapUsd;
+        const remainingUsd = suppressUsd
             ? null
-            : (topRemUsd ?? (capUsd !== null && effectiveFraction !== null ? effectiveFraction * capUsd : null));
+            : (effectivePct === 0
+                ? (topRemUsd === 0 || capUsd !== null ? 0 : null)
+                : (topRemUsd ?? (capUsd !== null && effectiveFraction !== null ? effectiveFraction * capUsd : null)));
         return {
             pct: effectivePct,
             fraction: effectiveFraction,
