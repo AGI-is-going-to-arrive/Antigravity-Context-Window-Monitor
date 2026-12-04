@@ -6084,7 +6084,19 @@ export function buildAccountStatusPanel(
             options?.quotaCapEstimator
             && (!privacyMasked || (!snap.quotaCapsByPool && snap.email && snap.email !== '****@redacted' && !snap.email.startsWith('acct_'))),
         );
-        const acctCapSummary = snap.isActive && options?.quotaCapSummary
+        const summaryAcct = (options?.quotaCapSummary?.account || '').trim().toLowerCase();
+        const snapEmailLower = (snap.email || '').trim().toLowerCase();
+        const snapHandleLower = (snap.accountHandle || '').trim().toLowerCase();
+        const snapMatchesSummary = Boolean(
+            options?.quotaCapSummary
+            && summaryAcct
+            && (
+                (snapEmailLower && snapEmailLower !== '****@redacted' && snapEmailLower === summaryAcct)
+                || (snapHandleLower && snapHandleLower === summaryAcct)
+                || (summaryAcct === 'default' && snap.isActive)
+            ),
+        );
+        const acctCapSummary = snapMatchesSummary && options?.quotaCapSummary
             ? options.quotaCapSummary
             : (canLookupEstimatorDirectly && options?.quotaCapEstimator
                 ? buildQuotaCapUiSummary(options.quotaCapEstimator, {

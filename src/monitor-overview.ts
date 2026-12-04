@@ -376,6 +376,38 @@ export interface AgyUsageCliUiStatus {
     source?: 'manual' | 'auto_fallback' | string | null;
     accountVerified?: boolean;
     statusText?: string;
+    /** Concise isolated CLI quota reading (e.g. `Gemini 5h 84% · 7d 92%`) when `accountVerified === false`. */
+    isolatedQuotaText?: string | null;
+}
+
+export function formatIsolatedAgyQuotaSummaryText(
+    summary: UserQuotaSummary | null | undefined,
+    directionMode: QuotaDirectionMode = 'remaining',
+): string | null {
+    if (!summary || !Array.isArray(summary.groups) || summary.groups.length === 0) {
+        return null;
+    }
+    const groupParts: string[] = [];
+    for (const grp of summary.groups.slice(0, 3)) {
+        const winParts: string[] = [];
+        const f5 = grp.fiveHour?.remainingFraction;
+        if (typeof f5 === 'number' && Number.isFinite(f5) && f5 >= 0 && f5 <= 1) {
+            const pct5 = Math.round((directionMode === 'used' ? 1 - f5 : f5) * 100);
+            winParts.push(`5h ${pct5}%`);
+        }
+        const f7 = grp.weekly?.remainingFraction;
+        if (typeof f7 === 'number' && Number.isFinite(f7) && f7 >= 0 && f7 <= 1) {
+            const pct7 = Math.round((directionMode === 'used' ? 1 - f7 : f7) * 100);
+            winParts.push(`7d ${pct7}%`);
+        }
+        if (winParts.length > 0) {
+            const name = grp.pool === 'gemini'
+                ? 'Gemini'
+                : (grp.pool === 'premium' ? 'Claude / GPT' : (grp.displayName || grp.pool || 'Quota'));
+            groupParts.push(`${name} ${winParts.join(' · ')}`);
+        }
+    }
+    return groupParts.length > 0 ? groupParts.join(' | ') : null;
 }
 
 export interface QuotaCapCycleHistoryItem {
@@ -592,6 +624,10 @@ function normalizeAgyUsageCliUiStatus(
         }
     }
 
+    const isolatedQuotaText = typeof asUi.isolatedQuotaText === 'string' && asUi.isolatedQuotaText.trim()
+        ? asUi.isolatedQuotaText.trim()
+        : null;
+
     return {
         lastRunAtMs: lastRunAtMs || null,
         lastSuccessAtMs,
@@ -602,6 +638,7 @@ function normalizeAgyUsageCliUiStatus(
         source,
         accountVerified,
         statusText,
+        ...(isolatedQuotaText ? { isolatedQuotaText } : {}),
     };
 }
 
@@ -717,17 +754,20 @@ export function buildQuotaCapUiSummary(
     const fullDisclaimerText = tBi(QUOTA_CAP_DISCLAIMER_EN, QUOTA_CAP_DISCLAIMER_ZH, ' / ', effLang);
 
     const buildWindowSummary = (pool: string, win: QuotaCapWindow, overrideFrac: number | null | undefined): QuotaCapWindowUiSummary => {
+        const activeCycle = estimator.getActiveCycle({ account, pool, window: win });
+        const effectiveOverrideFrac = activeCycle?.frozenAtZero
+            ? 0
+            : overrideFrac;
         const projection = estimator.project(
             { account, pool, window: win },
             {
-                ...(overrideFrac !== undefined ? { remainingFraction: overrideFrac } : {}),
+                ...(effectiveOverrideFrac !== undefined ? { remainingFraction: effectiveOverrideFrac } : {}),
                 quotaDirectionMode,
                 currency: currencyInput,
                 privacyMasked,
                 isCustomModelActive,
             },
         );
-        const activeCycle = estimator.getActiveCycle({ account, pool, window: win });
         const rawHistory: QuotaCapSettledCycle[] = estimator.getSettledHistory({ account, pool, window: win });
 
         const valueText = formatQuotaCapValueText(projection, {

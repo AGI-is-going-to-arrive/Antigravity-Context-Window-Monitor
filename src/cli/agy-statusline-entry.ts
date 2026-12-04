@@ -703,16 +703,22 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
     const topRemUsd = finiteNonNeg(payload.quota_remaining_usd);
     const topCapUsd = finitePositive(payload.quota_cap_usd) ?? finitePositive(payload.implied_cap_usd);
 
+    const topHasConflict = topFrac !== null
+        && topPctValid !== null
+        && Math.abs(topPctValid / 100 - topFrac) >= 0.015;
+
     // When a `payload.quota` bucket won `tightestFrac`, bind `$` strictly to THAT bucket
     // (never stealing another bucket's `$` or mismatched top-level `$`).
     if (tightestFrac !== null) {
         let capUsd = tightestBucketCapUsd;
         let remainingUsd = tightestBucketRemUsd;
-        const topEffectiveFrac = topFrac ?? (topPctValid !== null ? topPctValid / 100 : null);
+        const topMatchesBucket = !topHasConflict
+            && (topFrac === null || Math.abs(topFrac - tightestFrac) < 0.015)
+            && (topPctValid === null || Math.abs(topPctValid / 100 - tightestFrac) < 0.015);
         const canUseSingleBucketTopLevelUsd = activeBucketCount === 1
             && capUsd === null
             && remainingUsd === null
-            && (topEffectiveFrac === null || Math.abs(topEffectiveFrac - tightestFrac) < 0.015);
+            && topMatchesBucket;
         if (canUseSingleBucketTopLevelUsd) {
             capUsd = topCapUsd;
             remainingUsd = topRemUsd ?? (capUsd !== null ? tightestFrac * capUsd : null);
@@ -726,14 +732,18 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
         };
     }
 
-    const effectiveFraction = topFrac ?? (topPctValid !== null ? topPctValid / 100 : null);
+    const effectiveFraction = topPctValid !== null && topHasConflict
+        ? topPctValid / 100
+        : (topFrac ?? (topPctValid !== null ? topPctValid / 100 : null));
     const effectivePct = topPctValid !== null
         ? Math.round(topPctValid)
         : (topFrac !== null ? Math.round(topFrac * 100) : null);
 
     if (effectivePct !== null) {
-        const capUsd = topCapUsd;
-        const remainingUsd = topRemUsd ?? (capUsd !== null && effectiveFraction !== null ? effectiveFraction * capUsd : null);
+        const capUsd = topHasConflict ? null : topCapUsd;
+        const remainingUsd = topHasConflict
+            ? null
+            : (topRemUsd ?? (capUsd !== null && effectiveFraction !== null ? effectiveFraction * capUsd : null));
         return {
             pct: effectivePct,
             fraction: effectiveFraction,

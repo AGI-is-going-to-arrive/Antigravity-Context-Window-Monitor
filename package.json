@@ -99,6 +99,7 @@
         },
         "antigravityContextMonitor.statusBar.showQuotaValue": {
           "type": "boolean",
+          "scope": "resource",
           "default": false,
           "description": "Show compact estimated remaining or used quota value alongside quota percentage in the IDE status bar / 在 IDE 状态栏的配额百分比旁显示精简估算剩余或已用等效配额金额"
         },

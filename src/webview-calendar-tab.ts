@@ -718,12 +718,26 @@ function filterDaysForRange(
     const todayKey = toLocalDateKey(todayDate);
     const allSorted = [...filteredDays.values()].sort((a, b) => a.date.localeCompare(b.date));
 
-    // Explicit multi-date selection array: empty array MUST export strictly empty!
+    // Explicit multi-date selection array: empty array MUST export strictly empty,
+    // and when explicit `rangeStart`/`rangeEnd` are also provided, intersect with the range!
     if (explicitSelection?.selectedDates !== undefined) {
+        const rawStart = (explicitSelection.rangeStart || '').trim();
+        const rawEnd = (explicitSelection.rangeEnd || '').trim();
+        const validStart = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : '';
+        const validEnd = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) ? rawEnd : '';
+        if ((rawStart && !validStart) || (rawEnd && !validEnd) || (validStart && validEnd && validStart > validEnd)) {
+            return { days: [], rangeStart: validStart, rangeEnd: validEnd, spanDays: 0 };
+        }
+        const effRangeStart = validStart || (validEnd ? '' : '');
+        const effRangeEnd = validEnd || (validStart ? '' : '');
         const validSet = new Set(
             explicitSelection.selectedDates
                 .map(d => (d || '').trim())
-                .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)),
+                .filter(d => (
+                    /^\d{4}-\d{2}-\d{2}$/.test(d)
+                    && (!effRangeStart || d >= effRangeStart)
+                    && (!effRangeEnd || d <= effRangeEnd)
+                )),
         );
         if (validSet.size === 0) {
             return { days: [], rangeStart: '', rangeEnd: '', spanDays: 0 };

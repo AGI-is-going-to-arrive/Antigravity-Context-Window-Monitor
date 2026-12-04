@@ -58,6 +58,8 @@ export interface ModelQuotaGridOptions {
     viewportWidthPx?: number | null;
     /** Render the 1-click `Calibrate via agy usage` action bar on the quota section header. */
     showAgyCalibrate?: boolean;
+    /** Optional reference epoch ms for deterministic `data-agy-cooldown-until` rendering. */
+    nowMs?: number;
 }
 
 export interface ProfileContentOptions {
@@ -738,15 +740,25 @@ export function buildModelQuotaGrid(
     }).join('');
 
     const cliInFlight = Boolean(cliStatus?.inFlight);
-    const cliCooldown = Boolean(cliStatus && cliStatus.cooldownRemainingMs > 0);
+    const cooldownMs = cliStatus && typeof cliStatus.cooldownRemainingMs === 'number' && Number.isFinite(cliStatus.cooldownRemainingMs)
+        ? Math.max(0, Math.round(cliStatus.cooldownRemainingMs))
+        : 0;
+    const cliCooldown = cooldownMs > 0;
+    const refNowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const cooldownDataAttrs = cliCooldown
+        ? ` data-agy-cooldown-ms="${cooldownMs}" data-agy-cooldown-until="${Math.round(refNowMs + cooldownMs)}"`
+        : '';
     const cliDisabledAttr = cliInFlight || cliCooldown
-        ? ` disabled${cliInFlight ? ' aria-busy="true"' : ''}`
+        ? ` disabled${cliInFlight ? ' aria-busy="true"' : ''}${cooldownDataAttrs}`
         : '';
     const cliStatusTone = cliStatus?.lastStatus === 'ok'
         ? ' is-good'
         : (cliStatus?.lastStatus === 'binary_not_found' || cliStatus?.lastError
             ? ' is-warn'
             : '');
+    const isolatedQuotaHtml = cliStatus?.isolatedQuotaText
+        ? `<span id="agyUsageIsolatedReading" class="quota-cli-isolated" data-agy-isolated-quota="true">${tBiHtml(`CLI: ${cliStatus.isolatedQuotaText}`, `CLI 读数：${cliStatus.isolatedQuotaText}`)}</span>`
+        : '';
     const calibrateBarHtml = showCalibrateBar
         ? `<div class="model-quota-calibrate-bar" data-agy-calibrate-bar="true">
                 <button type="button" class="action-btn quota-calibrate-btn${cliInFlight ? ' is-busy' : ''}" id="calibrateAgyUsageBtn" data-action="calibrateAgyUsage"${cliDisabledAttr}${richTipAttrs(
@@ -756,7 +768,7 @@ export function buildModelQuotaGrid(
                     'Runs official agy usage --json locally (single-flight, 15s cap) to sync exact 5h & 7d server quota fractions.',
                     '在本机运行官方 agy usage --json（单并发防抖，15 秒超时），同步精确的 5h 与 7d 服务端配额比例。',
                 )}>${ICON.refresh} <span>${cliInFlight ? tHtml('quota.agyUsage.calibrating') : tHtml('quota.agyUsage.calibrate')}</span></button>
-                <span id="agyUsageCalibrateStatus" class="quota-cli-status${cliStatusTone}" role="status" data-agy-cli-status="${esc(String(cliStatus?.lastStatus ?? (cliInFlight ? 'running' : 'idle')))}">${cliStatus?.statusText ? esc(cliStatus.statusText) : ''}</span>
+                <span id="agyUsageCalibrateStatus" class="quota-cli-status${cliStatusTone}" role="status" data-agy-cli-status="${esc(String(cliStatus?.lastStatus ?? (cliInFlight ? 'running' : 'idle')))}">${cliStatus?.statusText ? esc(cliStatus.statusText) : ''}</span>${isolatedQuotaHtml}
             </div>`
         : '';
 

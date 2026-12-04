@@ -95,6 +95,7 @@ import { aiCreditTotal, currentAICredits } from './account-credits';
 import { groupModelQuotas } from './model-quota';
 import {
     buildQuotaCapUiSummary,
+    formatIsolatedAgyQuotaSummaryText,
     MONITOR_COMMAND,
     type AgyUsageCliUiStatus,
     type QuotaCapUiSummary,
@@ -980,11 +981,24 @@ function mirrorVscodeKeysFromAppSettings(
     if (typeof cfg.update !== 'function') { return; }
 
     const updates: Array<[string, unknown]> = [];
+    const hasExplicitUserConfig = (key: string): boolean => {
+        if (typeof cfg.inspect !== 'function') { return false; }
+        const info = cfg.inspect(key);
+        return Boolean(
+            info && (
+                info.globalValue !== undefined
+                || info.workspaceValue !== undefined
+                || info.workspaceFolderValue !== undefined
+            ),
+        );
+    };
     for (const { vscodeKey, appKey } of VSCODE_TO_APP_SETTING_MAP) {
         const shouldMirror = prev
             ? prev[appKey] !== next[appKey]
             : Boolean(initialDiskKeys && initialDiskKeys.has(appKey));
         if (!shouldMirror) { continue; }
+        // On passive startup hydration (`prev === null`), never overwrite an explicit user/workspace VS Code setting!
+        if (!prev && hasExplicitUserConfig(vscodeKey)) { continue; }
         const currentVal = cfg.get(vscodeKey);
         if (currentVal !== next[appKey]) {
             updates.push([vscodeKey, next[appKey]]);
@@ -993,7 +1007,7 @@ function mirrorVscodeKeysFromAppSettings(
     const shouldMirrorPlan = prev
         ? prevPlan !== nextPlan
         : Boolean(initialDiskKeys && initialDiskKeys.has('subscriptionPlan'));
-    if (shouldMirrorPlan && cfg.get('subscriptionPlan') !== nextPlan) {
+    if (shouldMirrorPlan && (prev || !hasExplicitUserConfig('subscriptionPlan')) && cfg.get('subscriptionPlan') !== nextPlan) {
         updates.push(['subscriptionPlan', nextPlan]);
     }
     if (updates.length === 0) { return; }
@@ -2381,7 +2395,7 @@ function bindIdePanelHostBridge(): void {
         calibrateAgyUsage: calibrateIdeAgyUsage,
         getQuotaCapSummary: (opts) => (disposed ? null : getIdeQuotaCapSummary(opts)),
         getAgyUsageCliStatus: (opts) => buildIdeAgyUsageCliUiStatus(Date.now(), opts?.privacyMasked ?? true),
-        getLatestQuotaSummary: () => cachedQuotaSummary ?? (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable ? unverifiedIdeCliQuotaSummary : null),
+        getLatestQuotaSummary: () => resolveIdeDisplayQuotaSummary(),
     });
     registerIdeV118HostHooks({
         getWeeklyQuotaRunways: () => ({ ...lastWeeklyQuotaRunways }),
@@ -3086,11 +3100,20 @@ function getIdeKnownAccountCount(): number {
     });
 }
 
+let isIdeAccountSwitchInProgress = false;
+let inFlightIdeAgyLaunchMeta: { launchAccount: string; lsGeneration: number } | null = null;
+
+function resolveIdeDisplayQuotaSummary(): UserQuotaSummary | null {
+    return cachedQuotaSummary ?? (!lsQuotaSummaryAvailable ? unverifiedIdeCliQuotaSummary : null);
+}
+
 export function resolveIdeEffectiveShowQuotaValue(): {
     panelShowQuotaValue: boolean;
     statusBarShowQuotaValue: boolean;
 } {
-    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+    const activeEditorUri = (vscode.window as unknown as { activeTextEditor?: { document?: { uri?: vscode.Uri } } }).activeTextEditor?.document?.uri;
+    const resourceUri = activeEditorUri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
+    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor', resourceUri);
     const panelVal = Boolean(sharedAppSettings.showQuotaValue || cfg.get<boolean>('showQuotaValue', false));
     const barInspect = typeof cfg.inspect === 'function'
         ? cfg.inspect<boolean>('statusBar.showQuotaValue')
@@ -3138,14 +3161,19 @@ function buildIdeAgyUsageCliUiStatus(nowMs = Date.now(), privacyMasked = true): 
         accountVerified: lastIdeAgyAccountVerified,
         source: lastIdeAgySource,
     });
+    const rawIsolated = formatIsolatedAgyQuotaSummaryText(
+        unverifiedIdeCliQuotaSummary,
+        sharedAppSettings.quotaDirectionMode ?? 'remaining',
+    );
     if (!privacyMasked) {
-        return raw;
+        return rawIsolated ? { ...raw, isolatedQuotaText: rawIsolated } : raw;
     }
     return {
         ...raw,
         lastError: typeof raw.lastError === 'string' && raw.lastError
             ? redactIdeTextForPrivacy(raw.lastError)
             : raw.lastError,
+        ...(rawIsolated ? { isolatedQuotaText: redactIdeTextForPrivacy(rawIsolated) } : {}),
     };
 }
 
@@ -3158,7 +3186,12 @@ export function resolveIdeQuotaCapAccountKey(explicitAccount?: string | null): s
     if (activeEmail) {
         return activeEmail;
     }
-    if (getIdeKnownAccountCount() === 0 && (lastIdeAgyAccountVerified === false || unverifiedIdeCliQuotaSummary !== null)) {
+    if (
+        getIdeKnownAccountCount() === 0
+        && !lsQuotaSummaryAvailable
+        && cachedModelConfigs.length === 0
+        && unverifiedIdeCliQuotaSummary !== null
+    ) {
         return UNVERIFIED_CLI_ACCOUNT_KEY;
     }
     return 'default';
@@ -3213,7 +3246,7 @@ export function getIdeQuotaCapSummary(options?: {
     const built = buildQuotaCapUiSummary(quotaCapCoordinator.estimator, {
         account,
         configs: isUnverifiedCli ? [] : cachedModelConfigs,
-        quotaSummary: isUnverifiedCli ? unverifiedIdeCliQuotaSummary : cachedQuotaSummary,
+        quotaSummary: isUnverifiedCli ? unverifiedIdeCliQuotaSummary : resolveIdeDisplayQuotaSummary(),
         displayCurrency: {
             code: sharedAppSettings.displayCurrency,
             ...(sharedAppSettings.customFxRate !== null && sharedAppSettings.customFxRate > 0
@@ -3297,8 +3330,10 @@ function applyIdeAgyUsageResult(
             }
         } else {
             // Keep unverified CLI quota strictly separate from verified LS `cachedQuotaSummary`
+            // (never feeding `res.summary` into a named account's estimator), while surfacing
+            // display fallback when LS quota RPC is unavailable!
             unverifiedIdeCliQuotaSummary = res.summary;
-            if (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable && typeof statusBar !== 'undefined') {
+            if (!lsQuotaSummaryAvailable && typeof statusBar !== 'undefined') {
                 statusBar.setQuotaSummary(res.summary);
             }
             observeIdeQuotaCaps(nowMs, {
@@ -3312,6 +3347,8 @@ function applyIdeAgyUsageResult(
         if (isMonitorPanelVisible()) {
             updateMonitorPanel(makePanelPayload());
         }
+    } else if (isMonitorPanelVisible()) {
+        updateMonitorPanel(makePanelPayload());
     }
     return true;
 }
@@ -3328,6 +3365,8 @@ function maybeTriggerIdeAutoAgyUsageFallback(nowMs = Date.now()): void {
     }
     const launchAccount = (cachedUserInfo?.email || currentAccountEmail || '').trim();
     const lsGeneration = modelMetadataGeneration;
+    const flightMeta = { launchAccount, lsGeneration };
+    inFlightIdeAgyLaunchMeta = flightMeta;
     void ideAgyUsageRunner.run({
         trigger: 'auto_fallback',
         nowMs,
@@ -3335,10 +3374,17 @@ function maybeTriggerIdeAutoAgyUsageFallback(nowMs = Date.now()): void {
         knownAccountCount: getIdeKnownAccountCount(),
         signal: abortController.signal,
     }).then((res) => {
-        if (!disposed) {
-            applyIdeAgyUsageResult(res, Date.now(), { launchAccount, lsGeneration });
+        if (!ideAgyUsageRunner.isRunning() && inFlightIdeAgyLaunchMeta === flightMeta) {
+            inFlightIdeAgyLaunchMeta = null;
         }
-    }).catch(() => {});
+        if (!disposed) {
+            applyIdeAgyUsageResult(res, Date.now(), flightMeta);
+        }
+    }).catch(() => {
+        if (!ideAgyUsageRunner.isRunning() && inFlightIdeAgyLaunchMeta === flightMeta) {
+            inFlightIdeAgyLaunchMeta = null;
+        }
+    });
 }
 
 export async function calibrateIdeAgyUsage(options?: {
@@ -3347,16 +3393,30 @@ export async function calibrateIdeAgyUsage(options?: {
     redactFn?: (text: string) => string;
 }): Promise<CalibrateAgyUsageActionPayload> {
     const nowMs = Date.now();
-    const launchAccount = (cachedUserInfo?.email || currentAccountEmail || '').trim();
-    const lsGeneration = modelMetadataGeneration;
-    const res = await ideAgyUsageRunner.run({
-        trigger: 'manual',
-        nowMs,
-        activeAccountEmail: launchAccount || null,
-        knownAccountCount: getIdeKnownAccountCount(),
-        signal: abortController.signal,
-    });
-    const applied = applyIdeAgyUsageResult(res, Date.now(), { launchAccount, lsGeneration });
+    const callerAccount = (cachedUserInfo?.email || currentAccountEmail || '').trim();
+    const callerGeneration = modelMetadataGeneration;
+    // Bind `(launchAccount, lsGeneration)` strictly to the spawned flight (never post-coalesce caller state!)
+    const flightMeta = ideAgyUsageRunner.isRunning() && inFlightIdeAgyLaunchMeta
+        ? inFlightIdeAgyLaunchMeta
+        : { launchAccount: callerAccount, lsGeneration: callerGeneration };
+    if (!ideAgyUsageRunner.isRunning() || !inFlightIdeAgyLaunchMeta) {
+        inFlightIdeAgyLaunchMeta = flightMeta;
+    }
+    let res: AgyUsageRunResult;
+    try {
+        res = await ideAgyUsageRunner.run({
+            trigger: 'manual',
+            nowMs,
+            activeAccountEmail: callerAccount || null,
+            knownAccountCount: getIdeKnownAccountCount(),
+            signal: abortController.signal,
+        });
+    } finally {
+        if (!ideAgyUsageRunner.isRunning() && inFlightIdeAgyLaunchMeta === flightMeta) {
+            inFlightIdeAgyLaunchMeta = null;
+        }
+    }
+    const applied = applyIdeAgyUsageResult(res, Date.now(), flightMeta);
     const effectiveRes: AgyUsageRunResult = applied
         ? res
         : {
@@ -3390,6 +3450,8 @@ export async function pinIdeQuotaCapBaseline(
     const nowMs = Date.now();
     const account = resolveIdeQuotaCapAccountKey();
     observeIdeQuotaCaps(nowMs, { account });
+    const prevEstimatorState = quotaCapCoordinator.estimator.serialize();
+    const prevDiskState = durableState ? durableState.getQuotaCapState() : null;
     const pinned = quotaCapCoordinator.pinBaseline({
         account,
         pool: cleanPool,
@@ -3403,6 +3465,10 @@ export async function pinIdeQuotaCapBaseline(
     if (durableState) {
         const receipt = await quotaCapCoordinator.persistAndFlush(durableState);
         if (!receipt.committed) {
+            quotaCapCoordinator.estimator.restore(prevEstimatorState);
+            if (prevDiskState) {
+                durableState.updateQuotaCapState(prevDiskState);
+            }
             return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline' };
         }
     }
@@ -3418,6 +3484,8 @@ export async function unpinIdeQuotaCapBaseline(
     if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
     const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
     const account = resolveIdeQuotaCapAccountKey();
+    const prevEstimatorState = quotaCapCoordinator.estimator.serialize();
+    const prevDiskState = durableState ? durableState.getQuotaCapState() : null;
     quotaCapCoordinator.unpinBaseline({
         account,
         pool: cleanPool,
@@ -3427,6 +3495,10 @@ export async function unpinIdeQuotaCapBaseline(
     if (durableState) {
         const receipt = await quotaCapCoordinator.persistAndFlush(durableState);
         if (!receipt.committed) {
+            quotaCapCoordinator.estimator.restore(prevEstimatorState);
+            if (prevDiskState) {
+                durableState.updateQuotaCapState(prevDiskState);
+            }
             return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline removal' };
         }
     }
@@ -3487,7 +3559,7 @@ function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
         customPricing: pricingStore.getCustom(),
         ledgerSettled: dailyLedger.getSettledEntries(),
         orchestratorSettings: cachedOrchestratorSettings,
-        quotaSummary: cachedQuotaSummary ?? (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable ? unverifiedIdeCliQuotaSummary : null),
+        quotaSummary: resolveIdeDisplayQuotaSummary(),
         todayCostUsd: costs.todayCostUsd > 0 ? costs.todayCostUsd : undefined,
         sessionCostUsd: costs.sessionCostUsd > 0 ? costs.sessionCostUsd : undefined,
         contextBreakdown: lastContextBreakdown,
@@ -3627,10 +3699,18 @@ export function applyLiveModelStatus(
     if (fullStatus.ok === false) { return false; }
     if (fullStatus.configs.length === 0 && !fullStatus.userInfo) { return false; }
     updateModelDisplayNames(fullStatus.configs, { authoritative: true });
-    handlers.replaceConfigs(fullStatus.configs);
-    if (fullStatus.userInfo?.email) { handlers.switchAccount(fullStatus.userInfo.email); }
+    // Update `cachedUserInfo` and complete `switchAccount` + `replaceConfigs` BEFORE any
+    // `observeIdeQuotaCaps` runs so `baselineExpiredPoolsForAccount -> syncStatusBarTelemetry`
+    // never writes Account B's configs into Account A's estimator series!
     if (fullStatus.userInfo) {
         cachedUserInfo = fullStatus.userInfo;
+    }
+    isIdeAccountSwitchInProgress = true;
+    try {
+        if (fullStatus.userInfo?.email) { handlers.switchAccount(fullStatus.userInfo.email); }
+        handlers.replaceConfigs(fullStatus.configs);
+    } finally {
+        isIdeAccountSwitchInProgress = false;
     }
     handlers.updateQuota(fullStatus.configs, fullStatus.userInfo?.email);
     return true;
@@ -4827,9 +4907,18 @@ export async function deactivate(): Promise<void> {
         pendingUpdates.push(durableGlobalState.update('gmTrackerState', gmTracker.serialize()));
     }
     persistIdeQuotaRunwaysIfDue(Date.now(), true);
-    quotaCapCoordinator.persistIfDirty(durableState);
     if (durableState) {
+        const coordWithShutdown = quotaCapCoordinator as QuotaCapStateCoordinator & {
+            checkpointForShutdown?: (ds: DurableState) => void;
+        };
+        if (typeof coordWithShutdown.checkpointForShutdown === 'function') {
+            coordWithShutdown.checkpointForShutdown(durableState);
+        } else {
+            durableState.updateQuotaCapState(quotaCapCoordinator.estimator.serialize());
+        }
         await durableState.flush();
+    } else {
+        quotaCapCoordinator.persistIfDirty(durableState);
     }
     if (pendingUpdates.length > 0) {
         await Promise.allSettled(pendingUpdates);
@@ -4837,6 +4926,8 @@ export async function deactivate(): Promise<void> {
     cachedUserInfo = null;
     cachedModelConfigs = [];
     currentAccountEmail = '';
+    isIdeAccountSwitchInProgress = false;
+    inFlightIdeAgyLaunchMeta = null;
     unverifiedIdeCliQuotaSummary = null;
     accountSnapshots.clear();
     billingDaysMap = {};
@@ -4922,7 +5013,9 @@ function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string 
         : (activeCascadeOverride ?? currentUsage?.cascadeId ?? trackedCascadeId ?? undefined);
     const customPricing = pricingStore?.getCustom();
     statusBar.setTelemetry(summary, activeCascadeId, customPricing);
-    observeIdeQuotaCaps();
+    if (!isIdeAccountSwitchInProgress) {
+        observeIdeQuotaCaps();
+    }
     statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
     const costs = computeLiveCostSnapshot(summary, activeCascadeId);
     statusBar.setCostSnapshot({
