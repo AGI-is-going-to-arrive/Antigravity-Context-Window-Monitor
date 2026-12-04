@@ -2,7 +2,10 @@
 // Centralizes model-related information: default model, personal model quota,
 // and official model configurations and limit parameters without GM data contamination.
 
+import type { CurrencyCode, CurrencyInput } from './core/currency';
+import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
 import { formatNumber, getLanguage, tBi, tHtml } from './i18n-core';
+import type { AgyUsageCliUiStatus, QuotaCapUiSummary } from './monitor-overview';
 import {
     DEFAULT_CONTEXT_LIMITS,
     ModelConfig,
@@ -53,6 +56,18 @@ export interface ModelsTabOptions {
     zeroDayModelIds?: readonly string[] | ReadonlySet<string>;
     isCustomModelActive?: boolean;
     staleState?: MonitorStaleState | null;
+    /** v1.18.4: Optional pre-projected per-pool `5h` & `7d` implied quota cap summary. */
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    /** v1.18.4: Optional raw `QuotaCapEstimator` or persisted state. */
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    /** v1.18.4: Optional `agy usage` CLI calibration status. */
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
+    displayCurrency?: CurrencyInput;
+    customFxRate?: number | null;
+    customFxCurrency?: CurrencyCode | string | null;
+    privacyMasked?: boolean;
+    account?: string | null;
+    viewportWidthPx?: number | null;
 }
 
 const ORCH_ICON_SVG = '<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15.5"/><path d="M15.5 7.5 13 15.5"/></svg>';
@@ -897,6 +912,17 @@ export function buildModelsTabContent(
         quotaSummary: options.quotaSummary,
         quotaWindowMode: options.quotaWindowMode,
         quotaDirectionMode: options.quotaDirectionMode,
+        quotaCapSummary: options.quotaCapSummary,
+        quotaCapEstimator: options.quotaCapEstimator,
+        agyUsageCliStatus: options.agyUsageCliStatus,
+        displayCurrency: options.displayCurrency,
+        customFxRate: options.customFxRate,
+        ...(Object.prototype.hasOwnProperty.call(options, 'customFxCurrency') ? { customFxCurrency: options.customFxCurrency } : {}),
+        privacyMasked: options.privacyMasked,
+        account: options.account ?? userInfo?.email,
+        isCustomModelActive: options.isCustomModelActive,
+        viewportWidthPx: options.viewportWidthPx,
+        showAgyCalibrate: true,
     });
     if (options.isCustomModelActive) {
         parts.push(buildCustomModelBannerHtml());

@@ -86,6 +86,7 @@ import type { ContextDisplayBasis } from './core/context-display';
 import { projectQuotaDisplay, type QuotaDirectionMode, type QuotaRunwayEstimate, type QuotaWindowMode, type WeeklyQuotaRunwayEstimate } from './quota-runway';
 import type { PromptCacheTtlEvaluation, SpeedMetricMode } from './telemetry-metrics';
 import {
+    buildQuotaCapUiSummary,
     extractOverviewTelemetry,
     formatCompactTokens,
     formatQuotaWindowPercent,
@@ -93,9 +94,12 @@ import {
     resetCountdown,
     resolveActiveOrchestratorRoute,
     selectMonitorQuotaGroups,
+    type AgyUsageCliUiStatus,
     type MonitorStatus,
     type OverviewDestination,
+    type QuotaCapUiSummary,
 } from './monitor-overview';
+import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
 import type { ContextBreakdownSnapshot } from './context-breakdown';
 import type { TurnDiagnosticsSummary } from './turn-diagnostics';
 import type { ConversationOption } from './conversation-selector';
@@ -278,6 +282,11 @@ export interface MonitorDocumentV1175Extras {
     globalRules?: GlobalRulesStatus | null;
     /** Optional per-response CSP script nonce (emitted only when caller supplies a nonce compatible with all head/body scripts). */
     cspNonce?: string;
+    // v1.18.4 optional quota cap & CLI calibration extras
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
+    showQuotaValue?: boolean;
 }
 
 export interface MonitorDocumentBuildParams extends MonitorDocumentV1175Extras {
@@ -392,6 +401,16 @@ export interface NativeHudBuildInput {
     /** v1.18 D9: Single frozen observation projected into Native HUD for 100% surface parity. */
     observation?: PublishedMonitorObservation | null;
     now?: number;
+    /** v1.18.4: Optional pre-projected per-pool `5h` & `7d` implied quota cap summary. */
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    /** v1.18.4: Optional raw `QuotaCapEstimator` or persisted state. */
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    /** v1.18.4: When true on wide viewports, append compact primary `$` (`· ~$39`) on the Quota chip. */
+    showQuotaValue?: boolean;
+    /** v1.18.4: Viewport width in CSS px (`<=480` suppresses compact `$` on HUD chip). */
+    viewportWidthPx?: number | null;
+    privacyMasked?: boolean;
+    account?: string | null;
 }
 
 // ─── Internal Helpers ────────────────────────────────────────────────────────
@@ -462,6 +481,12 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
         quotaDirectionMode: pick('quotaDirectionMode') ?? appS?.quotaDirectionMode,
         globalRules: pick('globalRules'),
         cspNonce: pick('cspNonce'),
+        quotaCapSummary: pick('quotaCapSummary'),
+        quotaCapEstimator: pick('quotaCapEstimator'),
+        agyUsageCliStatus: pick('agyUsageCliStatus'),
+        showQuotaValue: pick('showQuotaValue')
+            ?? (appS as Record<string, unknown> | undefined)?.showQuotaValue as boolean | undefined
+            ?? params.settings?.showQuotaValue,
     };
 }
 
@@ -783,8 +808,26 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         focusable: true,
     });
 
-    // Tightest Quota % + reset tag
+    // Tightest Quota % + reset tag + optional v1.18.4 implied `$` value
     const quotaGroups = selectMonitorQuotaGroups(input.modelConfigs, input.usage?.model, input.quotaSummary);
+    const resolvedHudCapSummary: QuotaCapUiSummary | null = input.quotaCapSummary !== undefined
+        ? input.quotaCapSummary
+        : (input.quotaCapEstimator !== undefined && input.quotaCapEstimator !== null
+            ? buildQuotaCapUiSummary(input.quotaCapEstimator, {
+                account: input.account,
+                quotaGroups,
+                displayCurrency: input.displayCurrency,
+                quotaWindowMode: input.quotaWindowMode,
+                quotaDirectionMode: input.quotaDirectionMode,
+                privacyMask: input.privacyMasked,
+                isCustomModelActive: input.isCustomModelActive,
+                showQuotaValue: input.showQuotaValue,
+                viewportWidthPx: input.viewportWidthPx,
+            })
+            : null);
+    const isWideHudViewport = input.viewportWidthPx === undefined || input.viewportWidthPx === null || input.viewportWidthPx > 480;
+    const showHudChipQuotaValue = Boolean((input.showQuotaValue ?? resolvedHudCapSummary?.showQuotaValue) && isWideHudViewport);
+
     const quotaRows = quotaGroups.map(group => {
         const fiveHour = group.fiveHourQuota;
         const weekly = group.weeklyQuota;
@@ -796,7 +839,9 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         });
         const reset = quota.effectiveWindow === '7d' ? weekly?.resetTime : fiveHour?.resetTime ?? group.resetTime;
         const label = quota.displayPct === null ? '—' : `${tBi(quota.metricLabelEn, quota.metricLabelZh)} ${formatQuotaWindowPercent(quota.displayPct / 100)}`;
-        return { group, quota, reset, label };
+        const poolKey = (group.pool || group.key || '').toLowerCase();
+        const poolCap = resolvedHudCapSummary?.pools[poolKey];
+        return { group, quota, reset, label, poolKey, poolCap };
     });
     let tightestQuotaHtml = '—';
     let tightestQuotaCls = ' is-muted';
@@ -811,9 +856,14 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         if (lowest) {
             const remaining = lowest.quota.remainingPct!;
             const reset = lowest.reset ? resetCountdown(Date.parse(lowest.reset), now) : '';
-            tightestQuotaHtml = esc(lowest.label);
+            const activeWinCap = lowest.quota.effectiveWindow === '7d' ? lowest.poolCap?.weekly : lowest.poolCap?.fiveHour;
+            const chipVal = showHudChipQuotaValue && activeWinCap?.compactChipValueText
+                ? `<span class="native-hud-chip-cap" data-hud-quota-value="true"> · ${esc(activeWinCap.compactChipValueText)}</span>`
+                : '';
+            tightestQuotaHtml = `${esc(lowest.label)}${chipVal}`;
             tightestQuotaCls = remaining <= 20 ? ' is-danger' : remaining < 50 ? ' is-warn' : ' is-good';
-            tightestQuotaTip = `${lowest.group.label}: ${lowest.label}${reset ? ` · ${reset}` : ''}`;
+            const capTipSuffix = activeWinCap?.projection.isEstimated ? ` · ${activeWinCap.valueText}` : '';
+            tightestQuotaTip = `${lowest.group.label}: ${lowest.label}${capTipSuffix}${reset ? ` · ${reset}` : ''}`;
         }
     }
     const quotaTipAttr = docRichTipAttrs({
@@ -882,6 +932,11 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         : quotaRows.length > 0
             ? quotaRows.slice(0, 3).map(row => `${row.group.label} ${row.label}`).join(' · ')
             : '—';
+    const hudDrawerCapsText = !input.isCustomModelActive && resolvedHudCapSummary
+        ? Object.values(resolvedHudCapSummary.pools)
+            .map(p => `${p.label}: 5h ${p.fiveHour.compactValueText} · 7d ${p.weekly.compactValueText}`)
+            .join(' | ')
+        : '';
 
     const hudObsAttrs = obsProj
         ? ` data-observation-subject="${esc(obsProj.subjectCascadeId ?? '')}" data-observation-data-rev="${obsProj.dataRevision}" data-observation-pct="${esc(obsProj.primaryPctText)}" data-observation-denom="${obsProj.denominatorTokens ?? ''}" data-observation-basis="${esc(obsProj.actualBasis)}" data-observation-health="${esc(obsProj.healthStatus)}" data-observation-fill="${obsProj.geometryFillPct}" data-compaction-warning="${esc(obsProj.compactionWarningActive ? obsProj.compactionWarningLevel : 'none')}"`
@@ -953,6 +1008,7 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                     <span class="native-hud-card-label">${tBiHtml('Cost & Quotas', '费用与配额')}</span>
                     <span class="native-hud-card-val">${esc(sessionCostDisplay || costDisplay)}${todayCostDisplay && sessionCostDisplay ? ` (${tBi('Today', '今日')} ${esc(todayCostDisplay)})` : ''}</span>
                     <span class="native-hud-card-sub">${esc(quotaSummaryText)}</span>
+                    ${hudDrawerCapsText ? `<span class="native-hud-card-sub native-hud-quota-caps" data-hud-quota-caps="true">${esc(hudDrawerCapsText)}</span>` : ''}
                 </div>
             </div>
         </div>
@@ -1147,6 +1203,26 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
     const swarmOverview = extras.swarmOverview ?? deriveSwarmOverviewFromTopology(
         extras.swarmTopology, resolvedActiveCascadeId, extras.inspectedMemberId, extras.lockedRootId, extras.swarmGroupCost,
     );
+    const activeAccountKey = userInfo?.email || accountSnapshots.find(s => s.isActive)?.email || extras.accountHandle || 'default';
+    const resolvedQuotaCapSummary: QuotaCapUiSummary | null = extras.quotaCapSummary !== undefined
+        ? extras.quotaCapSummary
+        : (extras.quotaCapEstimator !== undefined && extras.quotaCapEstimator !== null
+            ? buildQuotaCapUiSummary(extras.quotaCapEstimator, {
+                account: activeAccountKey,
+                configs: modelConfigs,
+                quotaSummary: params.quotaSummary,
+                displayCurrency,
+                quotaWindowMode: extras.quotaWindowMode,
+                quotaDirectionMode: extras.quotaDirectionMode,
+                privacyMask: privacyMasked,
+                isCustomModelActive: extras.isCustomModelActive,
+                showQuotaValue: extras.showQuotaValue,
+                language: extras.languagePreference,
+                primaryCompactLang: extras.primaryCompactLang,
+                viewportWidthPx: extras.viewportWidthPx,
+                agyUsageCliStatus: extras.agyUsageCliStatus,
+            })
+            : null);
     const overviewHtml = buildOverviewTabContent(
         usage,
         modelConfigs,
@@ -1201,6 +1277,12 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             cdpStatus: extras.cdpStatus,
             appTopBarEnabled: extras.appSettings?.appTopBarEnabled ?? params.settings?.appTopBarEnabled,
             appComposerRingEnabled: extras.appSettings?.appComposerRingEnabled ?? params.settings?.appComposerRingEnabled,
+            quotaCapSummary: resolvedQuotaCapSummary,
+            agyUsageCliStatus: extras.agyUsageCliStatus,
+            viewportWidthPx: extras.viewportWidthPx,
+            privacyMasked,
+            account: activeAccountKey,
+            showQuotaValue: extras.showQuotaValue,
         },
     );
 
@@ -1267,6 +1349,12 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         quotaDirectionMode: extras.quotaDirectionMode,
         isCustomModelActive: extras.isCustomModelActive,
         staleState: extras.staleState,
+        quotaCapSummary: resolvedQuotaCapSummary,
+        agyUsageCliStatus: extras.agyUsageCliStatus,
+        displayCurrency,
+        privacyMasked,
+        account: activeAccountKey,
+        viewportWidthPx: extras.viewportWidthPx,
     });
 
     const hasLiveLedgerData = todayLedgerActive.length > 0 || ledgerSettled.length > 0;
@@ -1300,6 +1388,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         swarmTopology: privacyMasked ? undefined : extras.swarmTopology ?? undefined,
         ...(derivedSwarmGroups ? { swarmGroups: derivedSwarmGroups } : {}),
         ...(derivedSwarmGroupCosts ? { swarmGroupCosts: derivedSwarmGroupCosts } : {}),
+        ...(resolvedQuotaCapSummary ? { quotaCapSummary: resolvedQuotaCapSummary } : {}),
         now,
     };
     const mergedCalendarOptions: CalendarRenderOptions = extras.calendarOptions
@@ -1347,8 +1436,22 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             orchestratorPricingMode,
             observation: extras.observation,
             now,
+            quotaCapSummary: resolvedQuotaCapSummary,
+            showQuotaValue: extras.showQuotaValue,
+            viewportWidthPx: extras.viewportWidthPx,
+            privacyMasked,
+            account: activeAccountKey,
         })
         : '';
+
+    const accountPanelOpts = {
+        privacyMasked,
+        quotaCapSummary: resolvedQuotaCapSummary,
+        quotaCapEstimator: extras.quotaCapEstimator,
+        displayCurrency,
+        quotaWindowMode: extras.quotaWindowMode,
+        quotaDirectionMode: extras.quotaDirectionMode,
+    };
 
     return {
         overview: overviewHtml + eoc,
@@ -1361,7 +1464,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         calendar: calendarHtml,
         profile: profileHtml,
         about: aboutHtml + eoc,
-        accountPopover: accountSnapshots.length > 0 ? buildAccountStatusPanel(accountSnapshots, billingDays, { privacyMasked }) : '',
+        accountPopover: accountSnapshots.length > 0 ? buildAccountStatusPanel(accountSnapshots, billingDays, accountPanelOpts) : '',
         accountPopoverHasReady: accountSnapshots.length > 0 ? hasAccountReadyPool(accountSnapshots) : false,
         mastheadControls: buildMonitorMastheadControlsHtml(extras),
         nativeHud: nativeHudHtml,
@@ -1537,7 +1640,13 @@ ${extras.extraHeadHtml || ''}
 
     <div class="acct-popover-dropdown" id="acctPopoverPanel" hidden>
         <div class="acct-popover-body" id="acctPopoverBody">
-            ${accountSnapshots.length > 0 ? buildAccountStatusPanel(accountSnapshots, billingDays, { privacyMasked }) : `<p class="empty-msg">${tBiHtml('No account data yet.', '暂无账号数据。')}</p>`}
+            ${tabs.accountPopover || (accountSnapshots.length > 0 ? buildAccountStatusPanel(accountSnapshots, billingDays, {
+                privacyMasked,
+                quotaCapSummary: extras.quotaCapSummary,
+                quotaCapEstimator: extras.quotaCapEstimator,
+                quotaWindowMode: extras.quotaWindowMode,
+                quotaDirectionMode: extras.quotaDirectionMode,
+            }) : `<p class="empty-msg">${tBiHtml('No account data yet.', '暂无账号数据。')}</p>`)}
         </div>
     </div>
     </div>

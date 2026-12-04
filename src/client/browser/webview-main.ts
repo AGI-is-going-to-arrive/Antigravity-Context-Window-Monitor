@@ -92,6 +92,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
     const byId = (id: string): HTMLElement | null => document.getElementById(id);
     const strings = config.strings;
+    const extraStrings = (config.strings || {}) as unknown as Record<string, string | undefined>;
     const a11yStrings = (config.a11y || {}) as Partial<NonNullable<WebviewClientBootstrapConfigV118['a11y']>>;
     const subscriptionPlanPlaceholders = config.subscriptionPlanPlaceholders || {};
     const defaultSubscriptionFeePlaceholder = config.defaultSubscriptionFeePlaceholder || '';
@@ -1737,7 +1738,17 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (cardsGrid) { cardsGrid.classList.add('model-stats-show-errors'); }
     }
 
-    // ─── Model Calls Anomaly Filter Bar (persists across incremental morphs) ───
+    // ─── Model Calls Anomaly Filter & Recent Calls Scope (persist across morphs) ───
+    function resolveActiveRecentCallsScope(scopeOverride?: string): 'today' | 'all' {
+        if (scopeOverride === 'all' || scopeOverride === 'today') { return scopeOverride; }
+        const st = vscode.getState() || {};
+        if (st.recentCallsScope === 'all' || st.recentCallsScope === 'today') {
+            return st.recentCallsScope as 'today' | 'all';
+        }
+        const ledger = byId('recentCallsLedger');
+        return ledger && ledger.getAttribute('data-rc-scope') === 'all' ? 'all' : 'today';
+    }
+
     function applyGmAnomalyFilter(kind?: string): void {
         const st = vscode.getState() || {};
         const bar = document.querySelector<HTMLElement>('.gm-anomaly-bar, [data-gm-anomaly-bar]');
@@ -1746,6 +1757,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             : (typeof st.gmAnomalyFilter === 'string' && st.gmAnomalyFilter
                 ? st.gmAnomalyFilter
                 : (bar && bar.getAttribute('data-active-anomaly-filter')) || 'all')) || 'all';
+        const activeRcScope = resolveActiveRecentCallsScope();
         const cards = document.querySelectorAll<HTMLElement>('.recent-calls-card');
         const scopes: Array<HTMLElement | Document> = cards.length > 0 ? Array.from(cards) : [document];
         for (let si = 0; si < scopes.length; si++) {
@@ -1758,7 +1770,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 pills[pi].classList.toggle('is-active', isAct);
                 pills[pi].setAttribute('aria-pressed', isAct ? 'true' : 'false');
             }
-            const rows = scope.querySelectorAll<HTMLElement>('tr[data-gm-anomalies]');
+            const rows = scope.querySelectorAll<HTMLElement>('tr[data-gm-anomalies], tr[data-rc-scope-row]');
             for (let ri = 0; ri < rows.length; ri++) {
                 const row = rows[ri];
                 let vis = true;
@@ -1767,12 +1779,80 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     const raw = row.getAttribute('data-gm-anomalies') || '';
                     vis = raw ? raw.split(/[\s,]+/).indexOf(active) !== -1 : false;
                 }
+                if (vis && activeRcScope === 'today' && row.getAttribute('data-rc-scope-row') === 'cross-day') {
+                    vis = false;
+                }
                 row.hidden = !vis;
                 if (vis) { row.removeAttribute('hidden'); } else { row.setAttribute('hidden', ''); }
             }
         }
     }
-    applyGmAnomalyFilter();
+
+    function applyRecentCallsScope(scopeOverride?: string): void {
+        const activeScope = resolveActiveRecentCallsScope(scopeOverride);
+        const ledger = byId('recentCallsLedger');
+        if (ledger) { ledger.setAttribute('data-rc-scope', activeScope); }
+        const todayRadio = byId('rcScopeTodayRadio') as HTMLInputElement | null;
+        const allRadio = byId('rcScopeAllRadio') as HTMLInputElement | null;
+        if (todayRadio) { todayRadio.checked = activeScope === 'today'; }
+        if (allRadio) { allRadio.checked = activeScope === 'all'; }
+        const scopeBtns = document.querySelectorAll<HTMLElement>('[data-action="toggleRecentCallsScope"]');
+        for (let sb = 0; sb < scopeBtns.length; sb++) {
+            const btnVal = scopeBtns[sb].getAttribute('data-rc-scope-value');
+            if (btnVal === 'today' || btnVal === 'all') {
+                const isMatch = btnVal === activeScope;
+                scopeBtns[sb].classList.toggle('is-active', isMatch);
+                scopeBtns[sb].setAttribute('aria-pressed', String(isMatch));
+            }
+        }
+        const emptyBanners = document.querySelectorAll<HTMLElement>('.rc-empty-today-banner, [data-rc-empty-today]');
+        for (let eb = 0; eb < emptyBanners.length; eb++) {
+            const hideEmpty = activeScope === 'all';
+            emptyBanners[eb].hidden = hideEmpty;
+            if (hideEmpty) { emptyBanners[eb].setAttribute('hidden', ''); }
+            else { emptyBanners[eb].removeAttribute('hidden'); }
+        }
+        applyGmAnomalyFilter();
+    }
+
+    function applyAgyCalibrateReply(payload: Record<string, unknown> | null): void {
+        const btn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
+        const statusEl = byId('agyUsageCalibrateStatus');
+        const stCode = typeof payload?.status === 'string' ? payload.status : (payload?.ok === false ? 'error' : 'ok');
+        const cooldownMs = typeof payload?.cooldownRemainingMs === 'number' && isFinite(payload.cooldownRemainingMs)
+            ? Math.max(0, Math.round(payload.cooldownRemainingMs))
+            : 0;
+        if (btn) {
+            btn.disabled = cooldownMs > 0;
+            btn.removeAttribute('aria-busy');
+            btn.classList.remove('is-busy');
+            setBtnLabel(btn, extraStrings.agyCalibrateBtnText || 'Calibrate via agy usage');
+            if (cooldownMs > 0) {
+                scheduleTimeout(() => {
+                    const latestBtn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
+                    if (latestBtn && latestBtn.getAttribute('aria-busy') !== 'true') {
+                        latestBtn.disabled = false;
+                    }
+                }, Math.min(cooldownMs + 150, 30000));
+            }
+        }
+        const locMsg = pickLocalizedText(payload?.messageEn as string | undefined, payload?.messageZh as string | undefined);
+        let msgText = locMsg;
+        if (!msgText) {
+            if (stCode === 'binary_not_found') { msgText = extraStrings.agyNotFoundText || 'agy CLI not found'; }
+            else if (stCode === 'cooldown') { msgText = extraStrings.agyCooldownText || 'Cooldown active'; }
+            else if (payload && payload.ok === false) { msgText = String(payload.error || payload.errorMessage || strings.grFailedText || 'Calibration failed'); }
+            else { msgText = extraStrings.agyCalibratedText || strings.savedText || 'Calibrated'; }
+        }
+        if (statusEl) {
+            statusEl.textContent = msgText;
+            statusEl.setAttribute('data-agy-cli-status', stCode);
+            statusEl.className = 'quota-cli-status' + (stCode === 'ok' ? ' is-good' : (payload?.ok === false ? ' is-warn' : ''));
+        }
+        announcePolite(msgText);
+    }
+
+    applyRecentCallsScope();
 
     // ─── Scroll Shadow on TopBar ───
     const topbar = document.querySelector<HTMLElement>('.panel-topbar');
@@ -2045,7 +2125,6 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         || /^(?:STANDALONE_)?FORBIDDEN$|^HTTP_403$/.test(String(p?.errorCode || ''))
         || /403|standalone|forbidden/i.test(String(p?.error || (err instanceof Error ? err.message : err) || ''));
 
-    const extraStrings = strings as unknown as Record<string, string | undefined>;
     const grInvalidPathLbl = extraStrings.grInvalidPathText || 'Invalid Path';
     const grTooLargePillLbl = extraStrings.grTooLargePillText || 'Too Large';
     const grSymlinkErrLbl = extraStrings.grSymlinkErrorText || strings.grFailedText;
@@ -2471,7 +2550,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             flashFeedback('updatesFeedback', applyMsg, 4500);
         }
         if (msg.command === 'syncSettingsControls') {
-            for (const p of 'toggleContext:showContext,toggleQuota:showQuota,toggleCountdown:showResetCountdown,toggleAiCredits:showAiCredits,toggleSpeed:showSpeed,toggleCacheHit:showCacheHit,toggleSessionCost:showSessionCost,toggleModelInternalId:showModelInternalId,toggleAppComposerRing:appComposerRingEnabled,toggleAppTopBar:appTopBarEnabled,toggleNativeHudBar:showNativeHudBar,toggleAppNativeHudBar:appShowNativeHudBar,toggleIdeNativeHudBar:ideShowNativeHudBar,toggleNativeHudAutoHide:nativeHudAutoHideOnOverview,toggleCdpHighContrast:cdpOverlayHighContrast,toggleCdpOverlayHighContrast:cdpOverlayHighContrast,toggleAutoCheckUpdates:autoCheckUpdates'.split(',')) {
+            for (const p of 'toggleContext:showContext,toggleQuota:showQuota,toggleCountdown:showResetCountdown,toggleAiCredits:showAiCredits,toggleSpeed:showSpeed,toggleCacheHit:showCacheHit,toggleSessionCost:showSessionCost,toggleModelInternalId:showModelInternalId,toggleAppComposerRing:appComposerRingEnabled,toggleAppTopBar:appTopBarEnabled,toggleNativeHudBar:showNativeHudBar,toggleAppNativeHudBar:appShowNativeHudBar,toggleIdeNativeHudBar:ideShowNativeHudBar,toggleNativeHudAutoHide:nativeHudAutoHideOnOverview,toggleCdpHighContrast:cdpOverlayHighContrast,toggleCdpOverlayHighContrast:cdpOverlayHighContrast,toggleAutoCheckUpdates:autoCheckUpdates,toggleShowQuotaValue:showQuotaValue'.split(',')) {
                 const [id, k] = p.split(':');
                 if (typeof msg[k] === 'boolean') { const cbEl = byId(id) as HTMLInputElement | null; if (cbEl) { cbEl.checked = msg[k] as boolean; } }
             }
@@ -2543,6 +2622,9 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     : null;
                 flashCopyButton(actionBtn);
             }
+        }
+        if (msg.command === 'calibrateAgyUsageResult' || msg.command === 'agyUsageResult' || msg.type === 'calibrateAgyUsageResult') {
+            applyAgyCalibrateReply(msg);
         }
         if (msg.command === 'stateFileActionResult') {
             let text = '';
@@ -2655,7 +2737,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 value = raw;
             }
         }
-        vscode.postMessage({ command: 'setAppSetting', key, value });
+        if (key === 'showQuotaValue') {
+            sendBridgeOrPost({ command: 'setAppSetting', type: 'updateSetting', key, value }, () => {});
+        } else {
+            vscode.postMessage({ command: 'setAppSetting', key, value });
+        }
         if (fbId) { flashFeedback(fbId, strings.savedText, 2000); }
     }
 
@@ -2700,6 +2786,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             } else {
                 target.value = '';
             }
+            return;
+        }
+        if (target && (target.id === 'rcScopeTodayRadio' || target.id === 'rcScopeAllRadio')) {
+            const nextRcScope = target.id === 'rcScopeAllRadio' ? 'all' : 'today';
+            const st = vscode.getState() || {};
+            st.recentCallsScope = nextRcScope;
+            vscode.setState(st);
+            applyRecentCallsScope(nextRcScope);
             return;
         }
         if (target && typeof target.getAttribute === 'function' && target.getAttribute('data-app-setting')) {
@@ -3789,6 +3883,79 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return;
         }
 
+        // ── Model Calls Scope Toggle (Today/Cycle vs All Retained) ──
+        const rcScopeBtn = target.closest('[data-action="toggleRecentCallsScope"]');
+        if (rcScopeBtn) {
+            e.preventDefault();
+            const nextScope = rcScopeBtn.getAttribute('data-rc-scope-value') === 'all' ? 'all' : 'today';
+            const st = vscode.getState() || {};
+            st.recentCallsScope = nextScope;
+            vscode.setState(st);
+            applyRecentCallsScope(nextScope);
+            return;
+        }
+
+        // ── Quota Cap Pin / Unpin Baseline & agy usage Calibration ──
+        const pinCapBtn = target.closest<HTMLButtonElement>('[data-action="pinQuotaCapBaseline"], [data-action="unpinQuotaCapBaseline"]');
+        if (pinCapBtn) {
+            if (pinCapBtn.disabled) { return; }
+            const cmd = pinCapBtn.getAttribute('data-action') === 'unpinQuotaCapBaseline'
+                ? 'unpinQuotaCapBaseline'
+                : 'pinQuotaCapBaseline';
+            const pool = pinCapBtn.getAttribute('data-pool') || '';
+            const winAttr = pinCapBtn.getAttribute('data-window') === '7d' ? '7d' : '5h';
+            if (!pool) { return; }
+            pinCapBtn.disabled = true;
+            const nextPinned = cmd === 'pinQuotaCapBaseline';
+            const applyPinDone = (ok: boolean) => {
+                pinCapBtn.disabled = false;
+                if (!ok) { return; }
+                pinCapBtn.setAttribute('data-action', nextPinned ? 'unpinQuotaCapBaseline' : 'pinQuotaCapBaseline');
+                pinCapBtn.setAttribute('aria-pressed', String(nextPinned));
+                pinCapBtn.classList.toggle('is-pinned', nextPinned);
+                setBtnLabel(pinCapBtn, nextPinned ? (extraStrings.unpinBaselineText || 'Unpin Baseline') : (extraStrings.pinBaselineText || 'Pin Baseline'));
+                announcePolite(nextPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText));
+            };
+            sendBridgeOrPost({ command: cmd, type: cmd, pool, window: winAttr }, (payload) => {
+                applyPinDone(!payload || payload.ok !== false);
+            }, () => {
+                pinCapBtn.disabled = false;
+            }, () => {
+                applyPinDone(true);
+            });
+            return;
+        }
+
+        const calibrateAgyBtn = target.closest<HTMLButtonElement>('[data-action="calibrateAgyUsage"]');
+        if (calibrateAgyBtn) {
+            if (calibrateAgyBtn.disabled) { return; }
+            calibrateAgyBtn.disabled = true;
+            calibrateAgyBtn.setAttribute('aria-busy', 'true');
+            calibrateAgyBtn.classList.add('is-busy');
+            setBtnLabel(calibrateAgyBtn, extraStrings.agyCalibratingText || 'Running agy usage…');
+            const statusEl = byId('agyUsageCalibrateStatus');
+            if (statusEl) {
+                statusEl.textContent = extraStrings.agyCalibratingText || 'Running agy usage…';
+                statusEl.setAttribute('data-agy-cli-status', 'running');
+            }
+            sendBridgeOrPost({ command: 'calibrateAgyUsage', type: 'calibrateAgyUsage' }, (payload) => {
+                applyAgyCalibrateReply(payload);
+            }, () => {
+                applyAgyCalibrateReply({ ok: false, status: 'spawn_error' });
+            }, () => {
+                scheduleTimeout(() => {
+                    const b = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
+                    if (b && b.getAttribute('aria-busy') === 'true') {
+                        b.disabled = false;
+                        b.removeAttribute('aria-busy');
+                        b.classList.remove('is-busy');
+                        setBtnLabel(b, extraStrings.agyCalibrateBtnText || 'Calibrate via agy usage');
+                    }
+                }, 15500);
+            });
+            return;
+        }
+
         // ── Model Calls Anomaly Filter Bar ──
         const gmAnomBtn = target.closest('[data-action="gmFilterAnomaly"]');
         if (gmAnomBtn) {
@@ -3978,11 +4145,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const privacyFocused = isProfileSlot && document.activeElement && document.activeElement.id === 'privacyToggle';
             // Native toggle events are queued. Snapshot the actual disclosure before replacing
             // its node, even when polling wins the race with that event.
-            const swarmDetails = pane.querySelectorAll<HTMLDetailsElement>('.swarm-member-details[id], .ses-swarm-group[id], .swarm-ended[id]');
+            const swarmDetails = pane.querySelectorAll<HTMLDetailsElement>('.swarm-member-details[id], .ses-swarm-group[id], .swarm-ended[id], .quota-cycle-history-details[id]');
             if (swarmDetails.length) {
                 const detailsState = vscode.getState() || {};
                 const open = detailsState.detailsOpen || {};
-                for (const detail of Array.from(swarmDetails)) { open[detail.id] = detail.open; }
+                for (const detail of Array.from(swarmDetails)) {
+                    const dKey = (detail.dataset && detail.dataset.stateKey) || detail.id;
+                    if (dKey) { open[dKey] = detail.open; }
+                }
                 detailsState.detailsOpen = open;
                 vscode.setState(detailsState);
             }
@@ -4242,7 +4412,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             if (errToggle2) { errToggle2.classList.add('is-off'); }
             if (cardsGrid2) { cardsGrid2.classList.remove('model-stats-show-errors'); }
         }
-        applyGmAnomalyFilter();
+        applyRecentCallsScope();
     }
 
     // ─── Listen for verified extension & host-bridge tab/pricing messages ───

@@ -389,6 +389,18 @@ export interface ContextQuotaSummaryLine {
     remainingPct: number;
     resetCountdown?: string;
     runwayLabel?: string;
+    /** v1.18.4: Concise implied remaining/used & total cap `$` string (e.g. `~$38.80 left / ~$40.00 est.`). */
+    impliedValueLabel?: string;
+    /** v1.18.4: Optional baseline comparison badge text (e.g. `Lower vs Baseline (-22%)`). */
+    baselineLabel?: string;
+}
+
+export interface ContextQuotaCapSummaryLine {
+    poolName: string;
+    fiveHourText?: string;
+    weeklyText?: string;
+    provenanceLabel?: string;
+    baselineLabel?: string;
 }
 
 export interface ContextTextReportInput {
@@ -399,6 +411,8 @@ export interface ContextTextReportInput {
     cacheHitPct?: number | null;
     turnStartKind?: 'cold' | 'partial' | 'warm' | 'unknown';
     quotaSummary?: ReadonlyArray<ContextQuotaSummaryLine>;
+    /** v1.18.4: Optional standalone implied pool quota `$` summary lines when available. */
+    quotaCapSummary?: ReadonlyArray<ContextQuotaCapSummaryLine>;
 }
 
 export interface HandoffPromptInput {
@@ -2163,9 +2177,26 @@ export function formatContextTextReport(
         for (const q of input.quotaSummary) {
             const pctStr = Number.isFinite(q.remainingPct) ? `${Math.round(q.remainingPct)}%` : 'N/A';
             const parts = [pctStr];
+            if (q.impliedValueLabel) { parts.push(q.impliedValueLabel); }
+            if (q.baselineLabel) { parts.push(q.baselineLabel); }
             if (q.resetCountdown) { parts.push(`${biText('resets in', '重置倒计时', lang)} ${q.resetCountdown}`); }
             if (q.runwayLabel) { parts.push(q.runwayLabel); }
             lines.push(`  - ${q.poolName}: ${parts.join(' | ')}`);
+        }
+    }
+    if (input.quotaCapSummary && input.quotaCapSummary.length > 0) {
+        lines.push('');
+        lines.push(`${biText('Est. API-Eqv Quota Caps', '估算 API 等效配额', lang)}:`);
+        for (const qc of input.quotaCapSummary) {
+            const winParts = [
+                qc.fiveHourText ? `5h ${qc.fiveHourText}` : '',
+                qc.weeklyText ? `7d ${qc.weeklyText}` : '',
+                qc.provenanceLabel || '',
+                qc.baselineLabel || '',
+            ].filter(Boolean);
+            if (winParts.length > 0) {
+                lines.push(`  - ${qc.poolName}: ${winParts.join(' | ')}`);
+            }
         }
     }
 

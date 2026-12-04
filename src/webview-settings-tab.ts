@@ -104,6 +104,8 @@ export interface MonitorDocumentSettings {
     cdpOverlayFontSize?: 'compact' | 'normal' | 'large';
     cdpOverlayHighContrast?: boolean;
     appOnboardingDismissed?: boolean;
+    // v1.18.4 optional settings
+    showQuotaValue?: boolean;
 }
 
 export type MonitorDocumentSettingsInput = Partial<Omit<MonitorDocumentSettings, 'displayCurrency' | 'subscriptionCurrency'>> & {
@@ -151,6 +153,7 @@ export const DEFAULT_MONITOR_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     autoCheckUpdates: true,
     activityMaxRecentSteps: 100,
     activityMaxArchives: 20,
+    showQuotaValue: false,
 };
 
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
@@ -269,6 +272,9 @@ export function normalizeMonitorDocumentSettings(
             : {}),
         ...(typeof src.appOnboardingDismissed === 'boolean'
             ? { appOnboardingDismissed: src.appOnboardingDismissed }
+            : {}),
+        ...(typeof src.showQuotaValue === 'boolean'
+            ? { showQuotaValue: src.showQuotaValue }
             : {}),
     };
 }
@@ -762,6 +768,10 @@ export function buildSettingsContent(
     const speedMetricMode: SpeedDisplayMode = resolved.speedMetricMode === 'e2e' ? 'e2e' : 'decode';
     const quotaWindowMode: QuotaWindowMode = resolved.quotaWindowMode ?? '5h';
     const quotaDirectionMode: QuotaDirectionMode = resolved.quotaDirectionMode === 'used' ? 'used' : 'remaining';
+    const showQuotaValue = Boolean(
+        resolved.showQuotaValue
+        ?? (options?.appSettings as Record<string, unknown> | undefined)?.showQuotaValue,
+    );
     const cdpOverlayFontSize = resolved.cdpOverlayFontSize ?? 'normal';
     const cdpOverlayHighContrast = !!resolved.cdpOverlayHighContrast;
     const appOnboardingDismissed = Boolean(resolved.appOnboardingDismissed);
@@ -973,6 +983,10 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                 ${renderSelectField('quotaWindowModeSelect', 'quotaWindowMode', 'telemetryMetricsFeedback', tBiHtml('Quota Window', '配额窗口'), [['5h', t('quota.window5h')], ['7d', t('quota.window7d')], ['tightest', t('quota.windowTightest')]], quotaWindowMode)}
                 ${renderSelectField('quotaDirectionModeSelect', 'quotaDirectionMode', 'telemetryMetricsFeedback', tBiHtml('Quota Direction', '配额显示方向'), [['remaining', tBi('Remaining %', '剩余配额 %')], ['used', tBi('Used %', '已用配额 %')]], quotaDirectionMode)}
             </div>
+            <div class="toggle-group" style="margin-top:8px">
+                ${renderToggleRow('toggleShowQuotaValue', showQuotaValue, tHtml('settings.showQuotaValue'), ' data-app-setting="showQuotaValue" data-feedback-id="telemetryMetricsFeedback"', stgRichTipAttrs('settings-tip-show-quota-value', t('settings.showQuotaValue', 'en'), t('settings.showQuotaValue', 'zh'), t('settings.showQuotaValueHint', 'en'), t('settings.showQuotaValueHint', 'zh')))}
+            </div>
+            <p class="stg-hint-note">${tHtml('settings.showQuotaValueHint')}</p>
             <span id="telemetryMetricsFeedback" class="threshold-feedback" role="status"></span>
 
             <div class="stg-divider"></div>
