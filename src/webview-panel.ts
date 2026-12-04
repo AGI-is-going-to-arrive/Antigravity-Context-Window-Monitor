@@ -2592,39 +2592,46 @@ export function showMonitorPanel(p: PanelPayload): void {
                 });
                 return;
             }
-            const privacyCtx = panelPrivacyMasked ? collectSensitiveContext() : null;
+            const preAwaitMasked = panelPrivacyMasked;
+            const preAwaitCtx = preAwaitMasked ? collectSensitiveContext() : null;
             const calibrateInvoke = bridge.calibrateAgyUsage as (opts?: {
                 privacyMasked?: boolean;
                 accountHandle?: string;
                 redactFn?: (text: string) => string;
             }) => Promise<CalibrateAgyUsageActionPayload>;
             const calRes = await calibrateInvoke({
-                privacyMasked: panelPrivacyMasked,
-                ...(panelPrivacyMasked && lastUserInfo?.email
+                privacyMasked: preAwaitMasked,
+                ...(preAwaitMasked && lastUserInfo?.email
                     ? { accountHandle: getOpaqueAccountHandle(lastUserInfo.email) }
                     : {}),
-                ...(privacyCtx ? { redactFn: (s: string) => scrubSensitiveText(s, privacyCtx) } : {}),
+                ...(preAwaitCtx ? { redactFn: (s: string) => scrubSensitiveText(s, preAwaitCtx) } : {}),
             });
-            const maskedEstKey = panelPrivacyMasked
+            // Re-check live `panelPrivacyMasked` & fresh `collectSensitiveContext()` AFTER `await`
+            // so enabling Privacy Mode mid-flight never leaks an unmasked calibration reply!
+            const postAwaitMasked = panelPrivacyMasked;
+            const postAwaitCtx = postAwaitMasked ? collectSensitiveContext() : null;
+            const maskedEstKey = postAwaitMasked
                 && calRes.estimatorAccountKey
                 && calRes.estimatorAccountKey !== 'default'
                 && calRes.estimatorAccountKey !== UNVERIFIED_CLI_ACCOUNT_KEY
-                ? (getOpaqueAccountHandle(calRes.estimatorAccountKey) || '****@redacted')
+                ? (calRes.estimatorAccountKey.startsWith('acct_')
+                    ? calRes.estimatorAccountKey
+                    : (getOpaqueAccountHandle(calRes.estimatorAccountKey) || '****@redacted'))
                 : calRes.estimatorAccountKey;
-            const outRes = privacyCtx
+            const outRes = postAwaitCtx
                 ? {
                     ...calRes,
                     estimatorAccountKey: maskedEstKey,
-                    messageEn: scrubSensitiveText(calRes.messageEn, privacyCtx),
-                    messageZh: scrubSensitiveText(calRes.messageZh, privacyCtx),
-                    ...(calRes.error ? { error: scrubSensitiveText(calRes.error, privacyCtx) } : {}),
+                    messageEn: scrubSensitiveText(calRes.messageEn, postAwaitCtx),
+                    messageZh: scrubSensitiveText(calRes.messageZh, postAwaitCtx),
+                    ...(calRes.error ? { error: scrubSensitiveText(calRes.error, postAwaitCtx) } : {}),
                 }
                 : calRes;
             const latestQuota = bridge.getLatestQuotaSummary?.();
             if (latestQuota) { lastQuotaSummary = latestQuota; }
-            const latestCap = bridge.getQuotaCapSummary?.({ privacyMasked: panelPrivacyMasked });
+            const latestCap = bridge.getQuotaCapSummary?.({ privacyMasked: postAwaitMasked });
             if (latestCap !== undefined) { lastQuotaCapSummary = latestCap; }
-            const latestCli = bridge.getAgyUsageCliStatus?.({ privacyMasked: panelPrivacyMasked });
+            const latestCli = bridge.getAgyUsageCliStatus?.({ privacyMasked: postAwaitMasked });
             if (latestCli !== undefined) { lastAgyUsageCliStatus = latestCli; }
             safePostMessage(outRes);
             if (panel) {
@@ -3103,17 +3110,38 @@ export function showMonitorPanel(p: PanelPayload): void {
             if (explicitEmptyDates) {
                 content = fmt === 'json' ? '[]' : '';
             } else {
+                const scrubJsonValuesOnly = (node: unknown): unknown => {
+                    if (typeof node === 'string') {
+                        return privacyCtx ? scrubSensitiveText(node, privacyCtx) : node;
+                    }
+                    if (Array.isArray(node)) {
+                        return node.map(scrubJsonValuesOnly);
+                    }
+                    if (node && typeof node === 'object') {
+                        const out: Record<string, unknown> = {};
+                        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+                            out[k] = scrubJsonValuesOnly(v);
+                        }
+                        return out;
+                    }
+                    return node;
+                };
                 const bundle = buildCalendarExportData(exportStore, calendarYear, calendarMonth, exportOpts);
                 rowCount = bundle.rows.length;
-                let rawContent: string;
                 if (fmt === 'markdown') {
-                    rawContent = bundle.rows.length === 0 ? '' : bundle.markdown;
+                    const rawMd = bundle.rows.length === 0 ? '' : bundle.markdown;
+                    content = privacyCtx && rawMd ? scrubSensitiveText(rawMd, privacyCtx) : rawMd;
                 } else if (fmt === 'csv') {
-                    rawContent = bundle.csv;
+                    content = privacyCtx && bundle.csv ? scrubSensitiveText(bundle.csv, privacyCtx) : bundle.csv;
+                } else if (privacyCtx && bundle.json) {
+                    try {
+                        content = JSON.stringify(scrubJsonValuesOnly(JSON.parse(bundle.json)), null, 2);
+                    } catch {
+                        content = scrubSensitiveText(bundle.json, privacyCtx);
+                    }
                 } else {
-                    rawContent = bundle.json;
+                    content = bundle.json;
                 }
-                content = privacyCtx && rawContent ? scrubSensitiveText(rawContent, privacyCtx) : rawContent;
             }
             safePostMessage({
                 command: 'calendarExportResult',
@@ -3779,30 +3807,46 @@ function makeDocumentParams(
         }
         : null;
     const buildSnapshotQuotaCaps = (snap: AccountSnapshot): Record<string, string> | undefined => {
-        if (snap.quotaCapsByPool && Object.keys(snap.quotaCapsByPool).length > 0) {
-            return snap.quotaCapsByPool;
-        }
+        const scrubCapMap = (src: Record<string, string>): Record<string, string> | undefined => {
+            const cleaned: Record<string, string> = {};
+            for (const [rawPool, rawVal] of Object.entries(src)) {
+                if (!rawVal) { continue; }
+                const safePool = scrubSensitiveText(rawPool, privacyCtx);
+                const safeVal = scrubSensitiveText(rawVal, privacyCtx);
+                if (safePool && safeVal) {
+                    cleaned[safePool] = safeVal;
+                }
+            }
+            return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+        };
+        // Never forward pre-cached unmasked `snap.quotaCapsByPool` when `lastQuotaCapEstimator` is available;
+        // always rebuild freshly with `privacyMasked: true` and scrub fallback maps via `privacyCtx`!
         const estimatorSource = lastQuotaCapEstimator;
-        if (!estimatorSource || !snap.email) {
-            return undefined;
-        }
-        const capSum = buildQuotaCapUiSummary(estimatorSource, {
-            account: snap.email,
-            displayCurrency: buildIdeCurrencyConfig(docSettings),
-            quotaWindowMode: effectiveAppSettings.quotaWindowMode ?? '5h',
-            quotaDirectionMode: effectiveAppSettings.quotaDirectionMode ?? 'remaining',
-            privacyMask: true,
-            privacyMasked: true,
-            language: effectiveAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
-            primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
-        });
-        const map: Record<string, string> = {};
-        for (const p of Object.values(capSum.pools)) {
-            if (p.primary.projection.isEstimated && p.primary.compactValueText) {
-                map[p.pool] = p.primary.compactValueText;
+        if (estimatorSource && snap.email) {
+            const capSum = buildQuotaCapUiSummary(estimatorSource, {
+                account: snap.email,
+                displayCurrency: buildIdeCurrencyConfig(docSettings),
+                quotaWindowMode: effectiveAppSettings.quotaWindowMode ?? '5h',
+                quotaDirectionMode: effectiveAppSettings.quotaDirectionMode ?? 'remaining',
+                privacyMask: true,
+                privacyMasked: true,
+                language: effectiveAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
+                primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
+            });
+            const map: Record<string, string> = {};
+            for (const p of Object.values(capSum.pools)) {
+                if (p.primary.projection.isEstimated && p.primary.compactValueText) {
+                    map[p.pool] = p.primary.compactValueText;
+                }
+            }
+            if (Object.keys(map).length > 0) {
+                return scrubCapMap(map);
             }
         }
-        return Object.keys(map).length > 0 ? map : undefined;
+        if (snap.quotaCapsByPool && Object.keys(snap.quotaCapsByPool).length > 0) {
+            return scrubCapMap(snap.quotaCapsByPool);
+        }
+        return undefined;
     };
     const redactedSnapshots: AccountSnapshot[] = lastAccountSnapshots.map(snap => {
         const quotaCapsByPool = buildSnapshotQuotaCaps(snap);

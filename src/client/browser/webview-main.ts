@@ -1854,6 +1854,63 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
     }
 
+    let agyCooldownTimerArmedForUntil = 0;
+
+    function armAgyCooldownButtonTimer(explicitCooldownMs?: number): void {
+        const btn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
+        if (!btn) { return; }
+        if (btn.getAttribute('aria-busy') === 'true') { return; }
+
+        let remainingMs = typeof explicitCooldownMs === 'number' && isFinite(explicitCooldownMs)
+            ? Math.max(0, Math.round(explicitCooldownMs))
+            : -1;
+        let targetUntilMs = 0;
+        if (remainingMs < 0) {
+            const rawUntil = Number(btn.getAttribute('data-agy-cooldown-until') || '');
+            const rawCooldown = Number(btn.getAttribute('data-agy-cooldown-ms') || '');
+            if (isFinite(rawUntil) && rawUntil > 0) {
+                targetUntilMs = Math.round(rawUntil);
+                remainingMs = Math.max(0, targetUntilMs - Date.now());
+            } else if (isFinite(rawCooldown) && rawCooldown > 0) {
+                remainingMs = Math.round(rawCooldown);
+                targetUntilMs = Date.now() + remainingMs;
+            } else {
+                return;
+            }
+        } else if (remainingMs > 0) {
+            targetUntilMs = Date.now() + remainingMs;
+            btn.setAttribute('data-agy-cooldown-ms', String(remainingMs));
+            btn.setAttribute('data-agy-cooldown-until', String(targetUntilMs));
+        }
+
+        if (remainingMs <= 0) {
+            btn.disabled = false;
+            btn.removeAttribute('data-agy-cooldown-ms');
+            btn.removeAttribute('data-agy-cooldown-until');
+            agyCooldownTimerArmedForUntil = 0;
+            return;
+        }
+        btn.disabled = true;
+        if (targetUntilMs > 0 && Math.abs(targetUntilMs - agyCooldownTimerArmedForUntil) < 50) {
+            return;
+        }
+        agyCooldownTimerArmedForUntil = targetUntilMs;
+        scheduleTimeout(() => {
+            agyCooldownTimerArmedForUntil = 0;
+            const latestBtn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
+            if (latestBtn && latestBtn.getAttribute('aria-busy') !== 'true') {
+                const latestUntil = Number(latestBtn.getAttribute('data-agy-cooldown-until') || '');
+                if (isFinite(latestUntil) && latestUntil > Date.now() + 50) {
+                    armAgyCooldownButtonTimer();
+                    return;
+                }
+                latestBtn.disabled = false;
+                latestBtn.removeAttribute('data-agy-cooldown-ms');
+                latestBtn.removeAttribute('data-agy-cooldown-until');
+            }
+        }, Math.min(remainingMs + 150, 30000));
+    }
+
     function applyAgyCalibrateReply(payload: Record<string, unknown> | null): void {
         const btn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
         const statusEl = byId('agyUsageCalibrateStatus');
@@ -1862,18 +1919,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             ? Math.max(0, Math.round(payload.cooldownRemainingMs))
             : 0;
         if (btn) {
-            btn.disabled = cooldownMs > 0;
             btn.removeAttribute('aria-busy');
             btn.classList.remove('is-busy');
             setBtnLabel(btn, extraStrings.agyCalibrateBtnText || 'Calibrate via agy usage');
-            if (cooldownMs > 0) {
-                scheduleTimeout(() => {
-                    const latestBtn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
-                    if (latestBtn && latestBtn.getAttribute('aria-busy') !== 'true') {
-                        latestBtn.disabled = false;
-                    }
-                }, Math.min(cooldownMs + 150, 30000));
-            }
+            armAgyCooldownButtonTimer(cooldownMs);
         }
         const locMsg = pickLocalizedText(payload?.messageEn as string | undefined, payload?.messageZh as string | undefined);
         let msgText = locMsg;
@@ -1892,6 +1941,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     applyRecentCallsScope();
+    armAgyCooldownButtonTimer();
 
     // ─── Scroll Shadow on TopBar ───
     const topbar = document.querySelector<HTMLElement>('.panel-topbar');
@@ -4289,6 +4339,9 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             privacyRemaskState = '';
             privacyOpSeq++;
         }
+        if (changedTabKeys.indexOf('models') >= 0) {
+            armAgyCooldownButtonTimer();
+        }
 
         // Patch masthead context controls without disrupting an open <select> dropdown.
         const nextMasthead = typeof tabs.mastheadControls === 'string'
@@ -4465,6 +4518,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             if (cardsGrid2) { cardsGrid2.classList.remove('model-stats-show-errors'); }
         }
         applyRecentCallsScope();
+    armAgyCooldownButtonTimer();
     }
 
     // ─── Listen for verified extension & host-bridge tab/pricing messages ───
