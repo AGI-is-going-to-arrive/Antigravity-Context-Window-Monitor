@@ -52,7 +52,7 @@ antigravity-context-monitor/
 │   ├── webview-document.ts       # 纯 Node 零 vscode 依赖 9 页 Studio Telemetry Ledger 文档与增量标签构建器（IDE 与 App Sidecar 共用）
 │   ├── extension.ts              # IDE 扩展入口：激活/停用、轮询调度、非阻塞辅助元数据刷新、命令注册、实时费用快照、会话固定/锁定与状态恢复
 │   ├── daily-archival.ts         # 每日归档核心逻辑（可测试纯函数，依赖注入）
-│   ├── daily-ledger.ts           # 实时增量账本（按日期+账号分桶，去重记录，额度重置结算，零费用补账，午夜归档数据源）
+│   ├── daily-ledger.ts           # 实时增量账本（按日期+账号分桶，去重记录，配额重置结算，零费用补账，午夜归档数据源）
 │   ├── discovery.ts              # agy hub 与旧版 Language Server 进程发现（多端点 CSRF 探测、daemon/hub_<port>.json 兜底、跨平台/IPv6 加固）
 │   ├── backend-connection.ts     # 从当前 IDE 已激活的内置扩展读取连接提示，完整连接标识比对（isSameBackendConnection）与实例隔离
 │   ├── rpc-client.ts             # Connect-RPC 通用调用器（含 rpcStreamFirstFrame / decodeConnectFirstFrame 服务端流首帧解析）

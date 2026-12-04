@@ -331,7 +331,7 @@ Since v1.11.2, the plugin tracks real-time activity data per model (reasoning ca
   - **Layer 3（Fraction 层）**: `fraction < 1.0` → 立即进入追踪，同样使用 `resetTime − maxTimeToResetMs` 回溯 `startTime`。
     `fraction < 1.0` → immediate tracking, also backdating `startTime` via `resetTime − maxTimeToResetMs`.
 
-  **验证 / Verification**: 经 5 小时完整额度周期实机验证：Claude 组（Sonnet/Opus/GPT-OSS）通过 Layer 3 检测（fraction = 80%）→ 回溯到 09:23 → 14:22 重置归档（4h59m）✅；Flash 通过 Layer 1 检测（`elapsedInCycle = 1h01m`）→ 回溯到 10:46 → 15:46 重置归档（4h59m）✅。
+  **验证 / Verification**: 经 5 小时完整配额周期实机验证：Claude 组（Sonnet/Opus/GPT-OSS）通过 Layer 3 检测（fraction = 80%）→ 回溯到 09:23 → 14:22 重置归档（4h59m）✅；Flash 通过 Layer 1 检测（`elapsedInCycle = 1h01m`）→ 回溯到 10:46 → 15:46 重置归档（4h59m）✅。
   Verified over a full 5-hour quota cycle: Claude group (Sonnet/Opus/GPT-OSS) detected via Layer 3 (fraction=80%) → backdated to 09:23 → archived at 14:22 (4h59m) ✅; Flash detected via Layer 1 (`elapsedInCycle=1h01m`) → backdated to 10:46 → archived at 15:46 (4h59m) ✅.
 
 * **持久化 / Persistence**: 活动数据通过 `globalState` 序列化存储，30 秒节流写入（自 v1.14.5 起仅在 `activityChanged`/`gmChanged`/`timelineChanged` 时触发）。恢复时强制 warm-up 重校准实际计数。

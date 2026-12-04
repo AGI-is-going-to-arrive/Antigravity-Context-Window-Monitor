@@ -527,7 +527,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         let cliCalls = 0;
         let cli5h = 0.84;
         let cli7d = 0.92;
-        let cliEmail: string | undefined = 'alice@example.com';
+        // Real `agy usage --json` omits `email`; start undefined to verify #39.10c end-to-end!
+        let cliEmail: string | undefined = undefined;
 
         const agyRunner = createAgyUsageCliRunner({
             now: () => clockMs,
@@ -577,11 +578,24 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         activeRuntimes.push(runtime);
         const handler = createSidecarHandler(runtime, { isSidecarEnv: true, version: '1.18.4' });
 
-        // 1. LS quota summary missing -> triggers 1 async auto_fallback CLI call
+        // 1. LS quota summary missing -> triggers 1 async auto_fallback CLI call (real email-less JSON)
+        //    Surfaces read-only display fallback quotaSummary while keeping accountVerified === false!
         await runtime.pollNow(true);
         await new Promise(r => setTimeout(r, 20));
         expect(cliCalls).toBe(1);
+        expect(runtime.getState().agyUsageCliStatus?.accountVerified).toBe(false);
         expect(runtime.getState().quotaSummary?.groups[0]?.weekly?.remainingFraction).toBeCloseTo(0.92, 5);
+        // Unverified CLI 7d reading MUST NOT write into Alice's verified 7d estimator series
+        expect(runtime.getQuotaCapEstimator().getActiveCycle({
+            account: 'alice@example.com',
+            pool: 'gemini',
+            window: '7d',
+        })).toBeNull();
+        expect(runtime.getQuotaCapEstimator().getActiveCycle({
+            account: UNVERIFIED_CLI_ACCOUNT_KEY,
+            pool: 'gemini',
+            window: '7d',
+        })?.monotonicFraction).toBeCloseTo(0.92, 5);
 
         // 2. Subsequent poll 60s later (still < 5m auto cooldown) -> zero extra CLI spawns
         clockMs += 60_000;
@@ -589,7 +603,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         await new Promise(r => setTimeout(r, 20));
         expect(cliCalls).toBe(1);
 
-        // 3. Manual calibrateAgyUsage action -> runs immediately, then enforces 10s manual cooldown
+        // 3. Manual calibrateAgyUsage action (real email-less JSON) -> updates display fallback & enforces 10s cooldown
         cli5h = 0.80;
         cli7d = 0.90;
         const calOk = await handler.handleActionPayload(
@@ -600,8 +614,10 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(calOk.body.ok).toBe(true);
         const calResult = calOk.body.result as Record<string, unknown>;
         expect(calResult.status).toBe('ok');
-        expect(calResult.accountVerified).toBe(true);
+        expect(calResult.accountVerified).toBe(false);
+        expect(calResult.estimatorAccountKey).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
         expect(FORBIDDEN_GLOSSARY_RE.test(String(calResult.messageZh || ''))).toBe(false);
+        expect(runtime.getState().quotaSummary?.groups[0]?.weekly?.remainingFraction).toBeCloseTo(0.90, 5);
         expect(cliCalls).toBe(2);
 
         // Retry 3s later -> hits 10s manual cooldown without spawning subprocess
@@ -617,7 +633,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(Number(cdResult.cooldownRemainingMs)).toBeGreaterThan(0);
         expect(cliCalls).toBe(2);
 
-        // 4. Multi-account / unverified CLI isolation: email-less & mismatched CLI outputs isolate to unverified_cli
+        // 4. LS quota recovers -> email-less CLI stays out of LS quotaSummary & Alice's series,
+        //    yet visibly surfaces isolated CLI bucket reading on Models & Quotas!
         clockMs += 15_000;
         await runtime.getDurableState().globalBucket().update('accountBillingDays', {
             'alice@example.com': 1,
@@ -638,8 +655,12 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(multiRes.ok).toBe(true);
         expect(multiRes.accountVerified).toBe(false);
         expect(multiRes.estimatorAccountKey).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
+        expect(runtime.getState().quotaSummary?.groups[0]?.fiveHour?.remainingFraction).toBeCloseTo(0.79, 5);
+        expect(runtime.getState().agyUsageCliStatus?.isolatedQuotaText).toContain('50%');
+        const profileHtml = await handler.renderPage('sidebar', '/full', 'win-cli', 'sdk', true);
+        expect(profileHtml.body).toContain('id="agyUsageIsolatedReading"');
 
-        // Even if CLI explicitly reports Bob's email while Alice is active, it still isolates to unverified_cli!
+        // Mismatched Bob email also isolates to unverified_cli, while matching Alice email verifies cleanly
         clockMs += 15_000;
         cliEmail = 'bob@example.com';
         cli5h = 0.40;
@@ -652,13 +673,25 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(mismatchRes.ok).toBe(true);
         expect(mismatchRes.accountVerified).toBe(false);
         expect(mismatchRes.estimatorAccountKey).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
-        // Alice's verified active cycle fraction (0.79) is NOT contaminated by unverified CLI 0.50 or 0.40!
         const aliceActive = runtime.getQuotaCapEstimator().getActiveCycle({
             account: 'alice@example.com',
             pool: 'gemini',
             window: '5h',
         });
         expect(aliceActive?.monotonicFraction).toBeCloseTo(0.79, 5);
+
+        clockMs += 15_000;
+        cliEmail = 'alice@example.com';
+        cli5h = 0.76;
+        cli7d = 0.88;
+        const verifiedCal = await handler.handleActionPayload(
+            { command: 'calibrateAgyUsage' },
+            { authScope: 'sdk', transport: 'sdk' },
+        );
+        const verifiedRes = verifiedCal.body.result as Record<string, unknown>;
+        expect(verifiedRes.ok).toBe(true);
+        expect(verifiedRes.accountVerified).toBe(true);
+        expect(String(verifiedRes.estimatorAccountKey)).toMatch(/^acct_/);
     });
 
     it('wires IDE Extension + MonitorPanel + StatusBarManager with bidirectional state-v1.json sync against App Sidecar', async () => {

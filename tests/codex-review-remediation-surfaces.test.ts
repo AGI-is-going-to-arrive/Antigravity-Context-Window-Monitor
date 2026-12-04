@@ -665,12 +665,12 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
     const origStateEnv = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
 
     afterEach(async () => {
+        vi.unstubAllGlobals();
         for (const disposePanel of panelDisposers.splice(0, panelDisposers.length)) {
             try { disposePanel(); } catch { /* ignore */ }
         }
         try { await deactivate(); } catch { /* ignore if not active */ }
         setIdeAgyUsageRunnerForTesting(null, undefined);
-        vi.unstubAllGlobals();
         vi.restoreAllMocks();
         setLanguageInMemory('en');
         if (origStateEnv === undefined) {
@@ -1843,6 +1843,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(liveRegion.textContent).toContain('No estimated quota cap available to pin yet');
 
         handle.unmount();
+        vi.unstubAllGlobals();
 
         // Also verify `MonitorPanel` host handler actually posts `pinQuotaCapBaselineResult` (`ok: false`) when no estimate exists
         let hostReceiver: ((msg: Record<string, unknown>) => Promise<void>) | null = null;
@@ -2403,6 +2404,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(calBtn.disabled).toBe(false);
         expect(calBtn.hasAttribute('data-agy-cooldown-until')).toBe(false);
         handle.unmount();
+        vi.unstubAllGlobals();
 
         // Also verify `dispose()` checkpoints estimator `lastObservedAtMs` to disk
         const tmp = makeTempDir();
