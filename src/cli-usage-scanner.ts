@@ -1603,15 +1603,15 @@ function createCliCrossFormatCallCollector(allCalls: CliParsedCall[]): (calls: C
     const dbRowsByFp = new Map<string, DbTrackedCrossFormatRow[]>();
 
     return (calls: CliParsedCall[], source: 'db' | 'jsonl'): void => {
-        for (const c of calls) {
-            const effectiveKey = c.dedupKey || c.callId;
-            const sec = Math.floor(c.createdAtMs / 1000);
-            const fp = buildCliCallContentFingerprint(c);
-            const rawExec = c.rawExecutionId || '';
-
-            if (source === 'db') {
-                if (seenDbKeys.has(effectiveKey)) { continue; }
-                seenDbKeys.add(effectiveKey);
+        if (source === 'db') {
+            for (const c of calls) {
+                const effectiveKey = c.dedupKey || c.callId;
+                const scopedKey = `${c.sessionId}|${effectiveKey}`;
+                if (seenDbKeys.has(scopedKey)) { continue; }
+                seenDbKeys.add(scopedKey);
+                const sec = Math.floor(c.createdAtMs / 1000);
+                const fp = buildCliCallContentFingerprint(c);
+                const rawExec = c.rawExecutionId || '';
                 const row: DbTrackedCrossFormatRow = {
                     effectiveKey,
                     sessionId: c.sessionId,
@@ -1625,7 +1625,7 @@ function createCliCrossFormatCallCollector(allCalls: CliParsedCall[]): (calls: C
                     cacheCreationTokens: c.cacheCreationTokens,
                     claimedByJsonl: false,
                 };
-                dbByEffectiveKey.set(effectiveKey, row);
+                dbByEffectiveKey.set(scopedKey, row);
                 if (rawExec) {
                     const execKey = `${c.sessionId}|${rawExec}`;
                     const list = dbRowsBySessionExec.get(execKey);
@@ -1634,16 +1634,48 @@ function createCliCrossFormatCallCollector(allCalls: CliParsedCall[]): (calls: C
                 const fpList = dbRowsByFp.get(fp);
                 if (fpList) { fpList.push(row); } else { dbRowsByFp.set(fp, [row]); }
                 allCalls.push(c);
+            }
+            return;
+        }
+
+        // Pass 1 (#R3.19): Reserve exact `(sessionId, effectiveKey)` `.db` matches upfront so an
+        // earlier stepless `.jsonl` row cannot heuristically steal a `.db` row that belongs to a
+        // later exact-matching `.jsonl` row in the same batch.
+        const exactReservedIndices = new Set<number>();
+        const pass1SeenJsonlKeys = new Set<string>(seenJsonlKeys);
+        for (let i = 0; i < calls.length; i++) {
+            const c = calls[i];
+            const effectiveKey = c.dedupKey || c.callId;
+            const scopedKey = `${c.sessionId}|${effectiveKey}`;
+            if (pass1SeenJsonlKeys.has(scopedKey)) { continue; }
+            const exactDb = dbByEffectiveKey.get(scopedKey);
+            if (exactDb && !exactDb.claimedByJsonl) {
+                exactDb.claimedByJsonl = true;
+                pass1SeenJsonlKeys.add(scopedKey);
+                exactReservedIndices.add(i);
+            }
+        }
+
+        // Pass 2: Reconcile remaining `.jsonl` rows in order.
+        for (let i = 0; i < calls.length; i++) {
+            const c = calls[i];
+            const effectiveKey = c.dedupKey || c.callId;
+            const scopedKey = `${c.sessionId}|${effectiveKey}`;
+            if (exactReservedIndices.has(i)) {
+                seenJsonlKeys.add(scopedKey);
+                continue;
+            }
+            if (seenJsonlKeys.has(scopedKey)) { continue; }
+            const exactDb = dbByEffectiveKey.get(scopedKey);
+            if (exactDb && !exactDb.claimedByJsonl) {
+                exactDb.claimedByJsonl = true;
+                seenJsonlKeys.add(scopedKey);
                 continue;
             }
 
-            if (seenJsonlKeys.has(effectiveKey)) { continue; }
-            const exactDb = dbByEffectiveKey.get(effectiveKey);
-            if (exactDb) {
-                exactDb.claimedByJsonl = true;
-                seenJsonlKeys.add(effectiveKey);
-                continue;
-            }
+            const sec = Math.floor(c.createdAtMs / 1000);
+            const fp = buildCliCallContentFingerprint(c);
+            const rawExec = c.rawExecutionId || '';
 
             // 1-to-1 cross-format match by `(sessionId, rawExecutionId)` before content fallback (#39.24):
             // reconciles stepless `.db` <-> step-qualified `.jsonl` (and vice versa) without dropping distinct steps.
@@ -1664,7 +1696,7 @@ function createCliCrossFormatCallCollector(allCalls: CliParsedCall[]): (calls: C
                         ?? compatible.find(r => r.sec === sec);
                     if (matched) {
                         matched.claimedByJsonl = true;
-                        seenJsonlKeys.add(effectiveKey);
+                        seenJsonlKeys.add(scopedKey);
                         continue;
                     }
                 }
@@ -1682,12 +1714,12 @@ function createCliCrossFormatCallCollector(allCalls: CliParsedCall[]): (calls: C
                 );
                 if (fpMatch) {
                     fpMatch.claimedByJsonl = true;
-                    seenJsonlKeys.add(effectiveKey);
+                    seenJsonlKeys.add(scopedKey);
                     continue;
                 }
             }
 
-            seenJsonlKeys.add(effectiveKey);
+            seenJsonlKeys.add(scopedKey);
             allCalls.push(c);
         }
     };

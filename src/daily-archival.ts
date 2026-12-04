@@ -1057,16 +1057,17 @@ export function buildGMSummaryFromLedger(
 
         if (entry.modelStats && Object.keys(entry.modelStats).length > 0) {
             for (const [modelKey, ms] of Object.entries(entry.modelStats)) {
-                const telemetry: LedgerModelTelemetry = entry.modelTelemetry?.[modelKey] || {
-                    ttftSum: ms.ttftSum || 0,
-                    ttftCount: ms.ttftCount || 0,
-                    minTTFT: ms.minTTFT || 0,
-                    maxTTFT: ms.maxTTFT || 0,
-                    streamingSum: ms.streamingSum || 0,
-                    streamingCount: ms.streamingCount || 0,
-                    timedOutputTokens: ms.timedOutputTokens || 0,
-                    timedStreamingSeconds: ms.timedStreamingSeconds || 0,
-                    cacheHitCalls: ms.cacheHitCalls || 0,
+                const tm = entry.modelTelemetry?.[modelKey];
+                const telemetry: LedgerModelTelemetry = {
+                    ttftSum: Math.max(ms.ttftSum || 0, tm?.ttftSum || 0),
+                    ttftCount: Math.max(ms.ttftCount || 0, tm?.ttftCount || 0),
+                    minTTFT: ms.minTTFT && tm?.minTTFT ? Math.min(ms.minTTFT, tm.minTTFT) : (ms.minTTFT || tm?.minTTFT || 0),
+                    maxTTFT: Math.max(ms.maxTTFT || 0, tm?.maxTTFT || 0),
+                    streamingSum: Math.max(ms.streamingSum || 0, tm?.streamingSum || 0),
+                    streamingCount: Math.max(ms.streamingCount || 0, tm?.streamingCount || 0),
+                    timedOutputTokens: Math.max(ms.timedOutputTokens || 0, tm?.timedOutputTokens || 0),
+                    timedStreamingSeconds: Math.max(ms.timedStreamingSeconds || 0, tm?.timedStreamingSeconds || 0),
+                    cacheHitCalls: Math.max(ms.cacheHitCalls || 0, tm?.cacheHitCalls || 0),
                 };
                 mergeModelIntoBreakdown(modelBreakdown, telemetryByModel, modelKey, ms.calls,
                     ms.inputTokens, ms.outputTokens, ms.thinkingTokens,

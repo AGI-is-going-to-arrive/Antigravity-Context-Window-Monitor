@@ -205,6 +205,8 @@ export interface LedgerRecordedCall {
     unpriced?: boolean;
     /** Optional 0-based ordinal of this step within the same `executionId` in its conversation (`0` = first occurrence). */
     execStepOrdinal?: number;
+    /** True when `account` was fallback-stamped on post-switch/historical GM hydration rather than verified live ownership (#R3.6a). */
+    accountInferred?: boolean;
 }
 
 /** A single account bucket within a day */
@@ -373,6 +375,8 @@ export interface LedgerCallEntry {
     workspace?: string;
     /** Optional 0-based ordinal of this step within the same `executionId` in its conversation (`0` = first occurrence). */
     execStepOrdinal?: number;
+    /** True when `account` was fallback-stamped on post-switch/historical GM hydration rather than verified live ownership (#R3.6a). */
+    accountInferred?: boolean;
 }
 
 function extractCallValidStepAnchor(stepIndices: readonly number[] | undefined | null): number | null {
@@ -557,6 +561,10 @@ export function collapseLegacyExecRecordedCalls<T extends LegacyMatchableCall & 
                 && typeof source.estimatedCost === 'number' && source.estimatedCost > 0) {
                 target.estimatedCost = source.estimatedCost;
                 delete target.unpriced;
+            }
+            if ((!target.surface || target.surface === 'unknown')
+                && typeof source.surface === 'string' && source.surface !== 'unknown') {
+                target.surface = source.surface;
             }
             for (const k of ['ttftSeconds', 'streamingSeconds', 'surface', 'account', 'authority', 'cascadeId', 'workspace']) {
                 if (target[k] === undefined && source[k] !== undefined) { target[k] = source[k]; }
@@ -1386,9 +1394,13 @@ export class DailyLedger {
             return 'duplicate';
         }
 
+        const callSurface = normalizeUsageSurface(
+            entry.surface ?? (call as { surface?: string }).surface ?? fallbackSurface,
+        );
+
         const parsedExec = parseExecDedupIdentity(canonicalId);
         if (parsedExec && !parsedExec.isLegacyExecOnly) {
-            if (this.#tryClaimLegacyExecCall(parsedExec, call, id, canonicalId, isLateDay, entry.execStepOrdinal)) {
+            if (this.#tryClaimLegacyExecCall(parsedExec, call, id, canonicalId, isLateDay, entry.execStepOrdinal, callSurface)) {
                 return 'duplicate';
             }
         } else if (parsedExec?.isLegacyExecOnly) {
@@ -1404,9 +1416,6 @@ export class DailyLedger {
             accountMap.set(email, bucket);
         }
 
-        const callSurface = normalizeUsageSurface(
-            entry.surface ?? (call as { surface?: string }).surface ?? fallbackSurface,
-        );
         const callAuthority = normalizeAuthorityTag(entry.authority);
         const callCascadeId = resolveCallCascadeId(entry);
         const callWorkspace = normalizeWorkspaceKey(entry.workspace, callAuthority);
@@ -1536,6 +1545,9 @@ export class DailyLedger {
         if (email) {
             recordedCall.account = email;
         }
+        if (call.accountInferred === true) {
+            recordedCall.accountInferred = true;
+        }
         if (callAuthority) {
             recordedCall.authority = callAuthority;
         }
@@ -1635,7 +1647,13 @@ export class DailyLedger {
                     if (!tokensIdentical && !(isExactStepQualifiedExec && isMonotonicNonDecreasing)) {
                         continue;
                     }
-                    if (!hasValidIncomingTs && tokensIdentical) {
+                    const prevTtftCheck = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
+                    const nextTtftCheck = typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0 ? call.ttftSeconds : 0;
+                    const prevStreamCheck = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
+                    const nextStreamCheck = typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0 ? call.streamingSeconds : 0;
+                    const hasTimingGrowth = isExactStepQualifiedExec
+                        && (nextStreamCheck > prevStreamCheck || (prevTtftCheck <= 0 && nextTtftCheck > 0));
+                    if (!hasValidIncomingTs && tokensIdentical && !hasTimingGrowth) {
                         continue;
                     }
 
@@ -1672,7 +1690,7 @@ export class DailyLedger {
                     const hasTokenOrCreditGrowth =
                         !tokensIdentical
                         || (isExactStepQualifiedExec && (call.credits || 0) > (recorded.credits || 0));
-                    if (hasTokenOrCreditGrowth && isExactStepQualifiedExec && isMonotonicNonDecreasing) {
+                    if ((hasTokenOrCreditGrowth || hasTimingGrowth) && isExactStepQualifiedExec && isMonotonicNonDecreasing) {
                         const dIn = call.inputTokens - recorded.inputTokens;
                         const dOut = call.outputTokens - recorded.outputTokens;
                         const dThink = call.thinkingTokens - recorded.thinkingTokens;
@@ -1871,8 +1889,13 @@ export class DailyLedger {
                     const isMonotonic =
                         tokenFields.every(field => call[field] >= recorded[field])
                         && (call.credits || 0) >= (recorded.credits || 0);
+                    const prevStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
+                    const prevTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
+                    const incStream = typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0 ? call.streamingSeconds : 0;
+                    const incTtft = typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0 ? call.ttftSeconds : 0;
+                    const hasTimingGrowth = incStream > prevStream || (prevTtft <= 0 && incTtft > 0);
                     const hasGrowth = !tokensIdentical || (call.credits || 0) > (recorded.credits || 0);
-                    if (!hasGrowth || !isMonotonic) { continue; }
+                    if (!(hasGrowth || hasTimingGrowth) || !isMonotonic) { continue; }
 
                     const dIn = call.inputTokens - recorded.inputTokens;
                     const dOut = call.outputTokens - recorded.outputTokens;
@@ -1880,8 +1903,6 @@ export class DailyLedger {
                     const dCr = call.cacheReadTokens - recorded.cacheReadTokens;
                     const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
                     const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
-                    const prevStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
-                    const prevTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
                     const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
                     const prevCacheHit = recorded.cacheReadTokens > 0;
                     const wasUnpriced = Boolean(recorded.unpriced);
@@ -1949,6 +1970,20 @@ export class DailyLedger {
                         }
                         if (!prevCacheHit && recorded.cacheReadTokens > 0) {
                             stats.cacheHitCalls = (stats.cacheHitCalls || 0) + 1;
+                        }
+                        if ((stats.ttftCount || 0) > 0 || (stats.streamingCount || 0) > 0 || (stats.timedStreamingSeconds || 0) > 0 || (stats.cacheHitCalls || 0) > 0) {
+                            s.modelTelemetry = s.modelTelemetry ?? {};
+                            s.modelTelemetry[recorded.modelKey] = {
+                                ttftSum: stats.ttftSum || 0,
+                                ttftCount: stats.ttftCount || 0,
+                                ...(stats.minTTFT && stats.minTTFT > 0 ? { minTTFT: stats.minTTFT } : {}),
+                                ...(stats.maxTTFT && stats.maxTTFT > 0 ? { maxTTFT: stats.maxTTFT } : {}),
+                                streamingSum: stats.streamingSum || 0,
+                                streamingCount: stats.streamingCount || 0,
+                                timedOutputTokens: stats.timedOutputTokens || 0,
+                                timedStreamingSeconds: stats.timedStreamingSeconds || 0,
+                                cacheHitCalls: stats.cacheHitCalls || 0,
+                            };
                         }
                     }
                     if (s.surfaceBreakdown) {
@@ -2572,13 +2607,13 @@ export class DailyLedger {
         if (list) { list.push(recordedCall); } else { this.#unclaimedLegacyExecCalls.set(groupKey, [recordedCall]); }
     }
 
-    #allCallContainers(): Array<{ calls?: LedgerRecordedCall[]; ids?: string[] }> {
-        const out: Array<{ calls?: LedgerRecordedCall[]; ids?: string[] }> = [];
-        for (const b of this.#accounts.values()) { out.push({ calls: b.recordedCalls, ids: b.recordedCallIds }); }
+    #allCallContainers(): Array<{ calls?: LedgerRecordedCall[]; ids?: string[]; holder: LedgerAccountBucket | LedgerSettledEntry }> {
+        const out: Array<{ calls?: LedgerRecordedCall[]; ids?: string[]; holder: LedgerAccountBucket | LedgerSettledEntry }> = [];
+        for (const b of this.#accounts.values()) { out.push({ calls: b.recordedCalls, ids: b.recordedCallIds, holder: b }); }
         for (const m of this.#lateDays.values()) {
-            for (const b of m.values()) { out.push({ calls: b.recordedCalls, ids: b.recordedCallIds }); }
+            for (const b of m.values()) { out.push({ calls: b.recordedCalls, ids: b.recordedCallIds, holder: b }); }
         }
-        for (const s of this.#settled) { out.push({ calls: s.settledCalls, ids: s.recordedCallIds }); }
+        for (const s of this.#settled) { out.push({ calls: s.settledCalls, ids: s.recordedCallIds, holder: s }); }
         return out;
     }
 
@@ -2594,15 +2629,22 @@ export class DailyLedger {
             }
         }
         for (const s of this.#settled) {
-            if ((s.settledCalls && s.settledCalls.length > 0) || !Array.isArray(s.recordedCallIds)) { continue; }
+            if (!Array.isArray(s.recordedCallIds)) { continue; }
+            const detailedLegacyGroups = new Set<string>();
             const localStep = new Set<string>();
+            for (const sc of s.settledCalls || []) {
+                const sp = parseExecDedupIdentity(sc?.callId || '');
+                if (!sp) { continue; }
+                if (sp.isLegacyExecOnly) { detailedLegacyGroups.add(sp.groupKey); }
+                else { localStep.add(sp.groupKey); }
+            }
             for (const id of s.recordedCallIds) {
                 const p = parseExecDedupIdentity(id);
                 if (p && !p.isLegacyExecOnly) { localStep.add(p.groupKey); }
             }
             for (const id of s.recordedCallIds) {
                 const p = parseExecDedupIdentity(id);
-                if (p?.isLegacyExecOnly && !localStep.has(p.groupKey) && !stepGroups.has(p.groupKey)) {
+                if (p?.isLegacyExecOnly && !detailedLegacyGroups.has(p.groupKey) && !localStep.has(p.groupKey) && !stepGroups.has(p.groupKey)) {
                     this.#unclaimedLegacyExecCounts.set(p.groupKey, (this.#unclaimedLegacyExecCounts.get(p.groupKey) || 0) + 1);
                 }
             }
@@ -2848,6 +2890,7 @@ export class DailyLedger {
         canonicalId: string,
         isLateDay: boolean,
         execStepOrdinal?: number,
+        incomingSurface?: UsageSurface,
     ): boolean {
         // Pre-v1.18.4 bare `exec:<id>` keys could ONLY ever record the first occurrence (`execStepOrdinal === 0`)
         // of an `executionId` in a conversation; subsequent steps (`execStepOrdinal > 0`) were dropped by v1.18.3
@@ -2874,10 +2917,56 @@ export class DailyLedger {
                     matchedRc.createdAt = incomingCall.createdAt;
                     matchedRc.createdAtMs = parseCallCreatedAtMs(incomingCall.createdAt);
                 }
-                for (const { calls, ids } of this.#allCallContainers()) {
-                    if (!calls?.includes(matchedRc) || !Array.isArray(ids)) { continue; }
-                    const pos = ids.findIndex(x => canonicalLogicalCallId(x) === oldCanon);
-                    if (pos >= 0) { ids[pos] = newId; } else if (!ids.includes(newId)) { ids.push(newId); }
+                const upgradedSurface =
+                    (!matchedRc.surface || matchedRc.surface === 'unknown')
+                    && incomingSurface
+                    && incomingSurface !== 'unknown';
+                if (upgradedSurface) {
+                    matchedRc.surface = incomingSurface;
+                }
+                for (const { calls, ids, holder } of this.#allCallContainers()) {
+                    if (!calls?.includes(matchedRc)) { continue; }
+                    if (Array.isArray(ids)) {
+                        const pos = ids.findIndex(x => canonicalLogicalCallId(x) === oldCanon);
+                        if (pos >= 0) { ids[pos] = newId; } else if (!ids.includes(newId)) { ids.push(newId); }
+                    }
+                    if (upgradedSurface && incomingSurface) {
+                        if (!holder.surface || holder.surface === 'unknown') {
+                            holder.surface = incomingSurface;
+                        }
+                        if (holder.surfaceBreakdown) {
+                            const prevUnknown = holder.surfaceBreakdown.unknown;
+                            if (prevUnknown && prevUnknown.calls > 0) {
+                                prevUnknown.calls = Math.max(0, prevUnknown.calls - 1);
+                                prevUnknown.inputTokens = Math.max(0, prevUnknown.inputTokens - matchedRc.inputTokens);
+                                prevUnknown.outputTokens = Math.max(0, prevUnknown.outputTokens - matchedRc.outputTokens);
+                                prevUnknown.thinkingTokens = Math.max(0, prevUnknown.thinkingTokens - matchedRc.thinkingTokens);
+                                prevUnknown.cacheReadTokens = Math.max(0, prevUnknown.cacheReadTokens - matchedRc.cacheReadTokens);
+                                prevUnknown.cacheCreationTokens = Math.max(0, prevUnknown.cacheCreationTokens - matchedRc.cacheCreationTokens);
+                                prevUnknown.credits = Math.max(0, prevUnknown.credits - matchedRc.credits);
+                                prevUnknown.estimatedCost = Math.max(0, prevUnknown.estimatedCost - matchedRc.estimatedCost);
+                                if (prevUnknown.calls === 0) {
+                                    delete holder.surfaceBreakdown.unknown;
+                                }
+                            }
+                            const targetStats = holder.surfaceBreakdown[incomingSurface] || emptySurfaceStats();
+                            addSurfaceStats(targetStats, {
+                                calls: 1,
+                                inputTokens: matchedRc.inputTokens,
+                                outputTokens: matchedRc.outputTokens,
+                                thinkingTokens: matchedRc.thinkingTokens,
+                                cacheReadTokens: matchedRc.cacheReadTokens,
+                                cacheCreationTokens: matchedRc.cacheCreationTokens,
+                                credits: matchedRc.credits,
+                                estimatedCost: matchedRc.estimatedCost,
+                            });
+                            holder.surfaceBreakdown[incomingSurface] = targetStats;
+                            const dominant = dominantUsageSurface(holder.surfaceBreakdown, incomingSurface);
+                            if (dominant) {
+                                holder.surface = dominant;
+                            }
+                        }
+                    }
                 }
                 return markSeen();
             }
@@ -2901,6 +2990,7 @@ export class DailyLedger {
     #hasMatchingStepQualifiedCall(parsedLegacy: ParsedExecDedupIdentity, incomingCall: GMCallEntry): boolean {
         return this.#allCallContainers().some(({ calls }) =>
             (calls || []).some(rc => {
+                if (typeof rc.execStepOrdinal === 'number' && rc.execStepOrdinal > 0) { return false; }
                 const p = parseExecDedupIdentity(rc.callId);
                 return Boolean(p && !p.isLegacyExecOnly && p.execId === parsedLegacy.execId
                     && (parsedLegacy.scope === '' || p.scope === '' || parsedLegacy.scope === p.scope)

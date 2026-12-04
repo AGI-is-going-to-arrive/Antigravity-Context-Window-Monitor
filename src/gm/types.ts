@@ -242,6 +242,8 @@ export interface GMConversationData {
     lifetimeCalls?: number;
     /** True when `calls` reflects a live GM fetch rather than a stripped stub after `reset()` / `restore()`. */
     hydrated?: boolean;
+    /** True when the trajectory is currently actively running (`CASCADE_RUN_STATUS_RUNNING`). */
+    isRunning?: boolean;
     coveredSteps: number;
     coverageRate: number;   // coveredSteps / totalSteps
     /** Deduplicated checkpoint summaries across all calls in this conversation */
@@ -483,6 +485,7 @@ export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
         checkpointSummaries: [],
         systemContextItems: [],
         accountEmail: call.accountEmail,
+        ...(call.accountInferred ? { accountInferred: true } : {}),
         toolCallsByStep: {},
         contextWindowCapacity: call.contextWindowCapacity,
         ...(call.executionModel ? { executionModel: call.executionModel } : {}),

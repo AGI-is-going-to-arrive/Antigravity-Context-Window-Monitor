@@ -174,7 +174,7 @@ function isIncompleteInFlightCallStub(call: GMCallEntry): boolean {
  * is still streaming in-flight and lacks completion signals (`stopReason` / `streamingSeconds` / `hasError`),
  * preventing `nostep` fingerprint rewinds or premature partial-token snapshots (Issue #89 / #7).
  */
-function shouldDeferInFlightTrailingCall(call: GMCallEntry): boolean {
+export function shouldDeferInFlightTrailingCall(call: GMCallEntry): boolean {
     if (isIncompleteInFlightCallStub(call)) {
         return true;
     }
@@ -429,12 +429,13 @@ export class GMTracker {
     #currentAccountEmail = '';
     /** Persistent map: executionId -> accountEmail. Survives cache overwrites from re-fetches. */
     #callAccountMap = new Map<string, string>();
-    /** Multi-account provenance tracking so post-switch historical hydrations are flagged `accountInferred` (#39.8). */
+    /** Multi-account provenance tracking so post-switch historical hydrations are flagged `accountInferred` (#39.8 / #R3.6c). */
     #hasSwitchedAccount = false;
     #accountSwitchedAtMs = 0;
-    #preSwitchMaxCallMs = 0;
     #preSwitchStepCounts = new Map<string, number>();
     #runningUnderCurrentAccount = new Set<string>();
+    #postStartupPendingMembers = new Set<string>();
+    #now: () => number;
     /** Per-account+model ISO cutoffs: key="email|normalizedModel" — calls before cutoff are excluded */
     private _archivedAccountModelCutoffs = new Map<string, string>();
     /** Per-account+model exact archival coverage: when present, prefer archivedCallIds
@@ -487,7 +488,11 @@ export class GMTracker {
      *  should use _lastSummary (persisted snapshot) instead of rebuilding. */
     private _hasFetchedCalls = true;
 
-    #purgeUnusableArchiveCutoffs(nowMs = Date.now()): void {
+    constructor(options?: { now?: () => number }) {
+        this.#now = options?.now ?? Date.now;
+    }
+
+    #purgeUnusableArchiveCutoffs(nowMs = this.#now()): void {
         for (const [key, cutoff] of this._archivedAccountModelCutoffs) {
             if (isUsableArchiveCutoff(cutoff, nowMs)) { continue; }
             this._archivedAccountModelCutoffs.delete(key);
@@ -563,7 +568,7 @@ export class GMTracker {
         }
 
         const meta = { metadata: { ideName: 'antigravity', extensionName: 'antigravity' } };
-        const nowMs = Date.now();
+        const nowMs = this.#now();
 
         // Deduplicate by cascadeId preserving input order, and clear cached state for stepCount === 0.
         const seenIds = new Set<string>();
@@ -575,6 +580,7 @@ export class GMTracker {
                 this.#clearConversationForZeroSteps(t.cascadeId);
                 if (t.manifestMember) {
                     this.#pendingStartupBaselines.delete(t.cascadeId);
+                    this.#postStartupPendingMembers.delete(t.cascadeId);
                     this._callBaselines.set(t.cascadeId, 0);
                 }
                 continue;
@@ -585,20 +591,41 @@ export class GMTracker {
             if (t.manifestMember && !this._callBaselines.has(t.cascadeId)
                 && !this._ledgerPositions.has(t.cascadeId) && !this.#ledgerCallIdentities.has(t.cascadeId)) {
                 this.#pendingStartupBaselines.add(t.cascadeId);
+                if (!this.#needsBaselineInit) {
+                    this.#postStartupPendingMembers.add(t.cascadeId);
+                }
             }
             toProcess.push(t);
         }
 
         if (this.#needsBaselineInit) {
             for (const t of toProcess) {
-                if (!this._callBaselines.has(t.cascadeId)) { this.#pendingStartupBaselines.add(t.cascadeId); }
+                if (!this._callBaselines.has(t.cascadeId)) {
+                    this.#pendingStartupBaselines.add(t.cascadeId);
+                    this.#postStartupPendingMembers.delete(t.cascadeId);
+                }
             }
             this.#needsBaselineInit = false;
         }
         const baselineIfPending = (id: string, calls: GMCallEntry[]) => {
             if (this.#pendingStartupBaselines.delete(id)) {
-                this._callBaselines.set(id, calls.length);
-                this.#rememberLedgerCallIdentities(id, calls, calls.length);
+                const wasPostStartupMember = this.#postStartupPendingMembers.delete(id);
+                let baselineLen = calls.length;
+                // Do NOT startup-baseline post-switch live worker calls created at/after `accountSwitchedAtMs` (#R3.6c)
+                if (wasPostStartupMember && this.#hasSwitchedAccount && this.#accountSwitchedAtMs > 0) {
+                    for (let idx = 0; idx < calls.length; idx++) {
+                        const rawTs = calls[idx].createdAt;
+                        const ms = rawTs && isValidCallTimestamp(rawTs) ? Date.parse(rawTs) : NaN;
+                        if (Number.isFinite(ms) && ms >= this.#accountSwitchedAtMs) {
+                            baselineLen = idx;
+                            break;
+                        }
+                    }
+                }
+                this._callBaselines.set(id, baselineLen);
+                if (baselineLen > 0) {
+                    this.#rememberLedgerCallIdentities(id, calls, baselineLen);
+                }
             }
         };
 
@@ -753,21 +780,19 @@ export class GMTracker {
                             this.#callAccountMap.set(key, known);
                         }
                     } else if (this.#currentAccountEmail) {
-                        // Tag with current active account, flagging post-switch historical hydrations (#39.8)
+                        // Tag with current active account, flagging post-switch historical hydrations (#39.8 / #R3.6c)
                         const callMs = c.createdAt && isValidCallTimestamp(c.createdAt)
                             ? Date.parse(c.createdAt)
                             : NaN;
                         const preSwitchSteps = this.#preSwitchStepCounts.get(t.cascadeId);
-                        const isSyntheticClockLiveTurn = this.#preSwitchMaxCallMs > 0
-                            && this.#accountSwitchedAtMs - this.#preSwitchMaxCallMs > 86_400_000
+                        const isPostSwitchLiveCall = this.#accountSwitchedAtMs > 0
                             && Number.isFinite(callMs)
-                            && callMs > this.#preSwitchMaxCallMs
-                            && (isRunning || justBecameIdle || this.#runningUnderCurrentAccount.has(t.cascadeId));
+                            && callMs >= this.#accountSwitchedAtMs;
                         const inferredPostSwitch = this.#hasSwitchedAccount && (
                             !Number.isFinite(callMs)
-                            || willBeStartupBaselined
+                            || (willBeStartupBaselined && !isPostSwitchLiveCall)
                             || (preSwitchSteps !== undefined && t.stepCount <= preSwitchSteps)
-                            || (this.#accountSwitchedAtMs > 0 && callMs < this.#accountSwitchedAtMs && !isSyntheticClockLiveTurn)
+                            || (this.#accountSwitchedAtMs > 0 && callMs < this.#accountSwitchedAtMs)
                             || (this.#accountSwitchedAtMs === 0 && !isRunning && !justBecameIdle && !this.#runningUnderCurrentAccount.has(t.cascadeId))
                         );
                         c.accountEmail = this.#currentAccountEmail;
@@ -836,6 +861,7 @@ export class GMTracker {
                     calls,
                     lifetimeCalls: calls.length,
                     hydrated: true,
+                    isRunning,
                     coveredSteps,
                     coverageRate: t.stepCount > 0 ? coveredSteps / t.stepCount : 0,
                     checkpointSummaries: finalCPs,
@@ -1571,7 +1597,7 @@ export class GMTracker {
         const revertedSet = new Set<string>(this.#pendingRevertedCascadeIds);
         this.#pendingRevertedCascadeIds.clear();
 
-        const nowMs = Date.now();
+        const nowMs = this.#now();
         const todayKey = toLocalDateKey(new Date(nowMs));
         const dayStartMs = dateKeyToStartOfDayMs(todayKey);
         const minEligibleMs = dayStartMs > 0
@@ -1628,7 +1654,7 @@ export class GMTracker {
                     this.#ledgerAcknowledgedIds.delete(id);
                 }
                 revertedSet.add(id);
-            } else if (lastRecorded > conv.calls.length) {
+            } else if ((conv.hydrated !== false || conv.calls.length > 0) && lastRecorded > conv.calls.length) {
                 // Conversation revert: user went back to an earlier step, shrinking
                 // the calls array. Clamp position down so new calls from the
                 // reverted point onwards get captured. Signal caller to clear
@@ -1650,7 +1676,7 @@ export class GMTracker {
 
             // Clamp stale `_callBaselines` when a hydrated conversation rewound below `baseline`
             // (including empty rewinds to `0` calls where `lastRecorded` was already `0`, #39.19).
-            const isHydratedConv = conv.hydrated === true || conv.calls.length > 0;
+            const isHydratedConv = conv.hydrated !== false || conv.calls.length > 0;
             if (isHydratedConv && !this.#pendingStartupBaselines.has(id) && baseline > conv.calls.length) {
                 debug.push(`${id.substring(0, 8)}: BASELINE CLAMP bl=${baseline} → ${conv.calls.length}`);
                 baseline = conv.calls.length;
@@ -1858,7 +1884,7 @@ export class GMTracker {
             }
         }
 
-        const nowMs = Date.now();
+        const nowMs = this.#now();
         const todayKey = toLocalDateKey(new Date(nowMs));
         const dayStartMs = dateKeyToStartOfDayMs(todayKey);
         const minEligibleMs = dayStartMs > 0
@@ -2535,8 +2561,8 @@ export class GMTracker {
     }
 
     /** Restore from persisted state. Cache is empty — API will backfill. */
-    static restore(data: GMTrackerState): GMTracker {
-        const tracker = new GMTracker();
+    static restore(data: GMTrackerState, options?: { now?: () => number }): GMTracker {
+        const tracker = new GMTracker(options);
         if (!data || data.version !== 1) { return tracker; }
 
         tracker.#needsBaselineInit = data.needsStartupBaseline === true;
@@ -2762,21 +2788,11 @@ export class GMTracker {
             this.#hasSwitchedAccount = true;
             this.#accountSwitchedAtMs = typeof switchedAtMs === 'number' && Number.isFinite(switchedAtMs)
                 ? switchedAtMs
-                : Date.now();
-            let maxCallMs = 0;
+                : this.#now();
             const stepSnapshot = new Map<string, number>();
             for (const [cid, conv] of this._cache) {
                 stepSnapshot.set(cid, conv.totalSteps);
-                for (const call of conv.calls) {
-                    if (call.createdAt && isValidCallTimestamp(call.createdAt)) {
-                        const ms = Date.parse(call.createdAt);
-                        if (Number.isFinite(ms) && ms > maxCallMs) {
-                            maxCallMs = ms;
-                        }
-                    }
-                }
             }
-            this.#preSwitchMaxCallMs = maxCallMs;
             this.#preSwitchStepCounts = stepSnapshot;
             this.#runningUnderCurrentAccount.clear();
         }

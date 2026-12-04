@@ -1247,7 +1247,9 @@ function chooseRicherRecordedCall(
         && (dTokens.some((v, idx) => v > lTokens[idx]) || dCredits > lCredits);
     const dTotalTokens = dTokens.reduce((s, v) => s + v, 0);
     const lTotalTokens = lTokens.reduce((s, v) => s + v, 0);
-    if (localDominates || (!diskDominates && lTotalTokens > dTotalTokens)) {
+    const localWinsTokens = localDominates || (!diskDominates && lTotalTokens > dTotalTokens);
+    const diskWinsTokens = diskDominates || (!localDominates && dTotalTokens > lTotalTokens);
+    if (localWinsTokens) {
         for (let idx = 0; idx < tokenKeys.length; idx++) {
             merged[tokenKeys[idx]] = lTokens[idx];
         }
@@ -1269,13 +1271,30 @@ function chooseRicherRecordedCall(
     const maxCost = Math.max(diskCost, localCost);
     if (maxCost > 0) {
         merged.estimatedCost = maxCost;
-    }
-    const diskPriced = diskCost > 0 || diskCall.unpriced !== true;
-    const localPriced = localCost > 0 || localCall.unpriced !== true;
-    if (maxCost > 0 || (diskPriced && localPriced) || (diskCall.unpriced === true && localCall.unpriced !== true && localCost >= diskCost)) {
         delete merged.unpriced;
+    } else if (localWinsTokens) {
+        if (localCall.unpriced === true) {
+            merged.unpriced = true;
+        } else {
+            delete merged.unpriced;
+        }
+    } else if (diskWinsTokens) {
+        if (diskCall.unpriced === true) {
+            merged.unpriced = true;
+        } else {
+            delete merged.unpriced;
+        }
     } else if (diskCall.unpriced === true && localCall.unpriced === true) {
         merged.unpriced = true;
+    } else {
+        delete merged.unpriced;
+    }
+    if (
+        (diskCall.accountInferred === true || localCall.accountInferred === true)
+        && diskCall.accountInferred !== false
+        && localCall.accountInferred !== false
+    ) {
+        merged.accountInferred = true;
     }
     const dTtft = typeof merged.ttftSeconds === 'number' && Number.isFinite(merged.ttftSeconds) && merged.ttftSeconds > 0 ? merged.ttftSeconds : 0;
     const lTtft = typeof localCall.ttftSeconds === 'number' && Number.isFinite(localCall.ttftSeconds) && localCall.ttftSeconds > 0 ? localCall.ttftSeconds : 0;
@@ -1683,10 +1702,106 @@ export function mergeDailyLedgerState3Way(
 
     // A call first observed after the shared base may already have settled on
     // the other host (including cross-version v1.18.3 bare `exec:` <-> v1.18.4 `exec:|step:` Call #1).
-    // Keep its dedup ID in `settled` while never counting it as active as well.
+    // Keep its dedup ID in `settled` (enriching any partial settled snapshot with finalized active
+    // tokens/cost/telemetry via `chooseRicherRecordedCall` first — #R3.9) while never counting it as active too.
     if (Array.isArray(merged.settled) && isPlainObject(merged.accounts)) {
+        interface SettledCallUpgradeRef {
+            entryIdx: number;
+            callIdx: number;
+            matchable: LegacyMatchableCall & { callId: string } & Record<string, unknown>;
+            claimedLegacy: boolean;
+        }
+        interface SettledEntryUpgradeState {
+            entry: Record<string, unknown>;
+            origCalls: Array<Record<string, unknown>>;
+            workingCalls: Array<Record<string, unknown>>;
+            dirty: boolean;
+        }
+        const rebuildSettledEntryAfterCallUpgrades = (
+            entry: Record<string, unknown>,
+            origCalls: Array<Record<string, unknown>>,
+            upgradedCallsRaw: Array<Record<string, unknown>>,
+        ): Record<string, unknown> => {
+            const mergedCalls = collapseCrossVersionLedgerCalls(upgradedCallsRaw);
+            const modelStats: Record<string, Record<string, number>> = {};
+            const residuals = computeLegacyModelResiduals(entry, origCalls);
+            for (const [mk, r] of Object.entries(residuals)) {
+                if (r.calls > 0) { modelStats[mk] = { ...r }; }
+            }
+            let hasSurface = Boolean(entry.surfaceBreakdown || entry.surface);
+            const fallbackSurf = (typeof entry.surface === 'string' && entry.surface) || 'unknown';
+            for (const call of mergedCalls) {
+                const mk = typeof call.modelKey === 'string' && call.modelKey ? call.modelKey : 'Unknown';
+                addCallToMergedModelStats(modelStats[mk] ??= createEmptyMergedModelStats(), call);
+                const rawSurf = typeof call.surface === 'string' && call.surface ? call.surface : '';
+                if (rawSurf && rawSurf !== 'unknown') { hasSurface = true; }
+            }
+            const { surfaceBreakdown, dominantSurface } = buildSurfaceSummaryFromCalls(mergedCalls, fallbackSurf, hasSurface);
+            if (isPlainObject(entry.surfaceBreakdown) && origCalls.length < toFiniteNumber(entry.totalCalls, 0)) {
+                const origSb = buildSurfaceSummaryFromCalls(origCalls, fallbackSurf, hasSurface).surfaceBreakdown;
+                for (const [surf, rawSb] of Object.entries(entry.surfaceBreakdown)) {
+                    if (!isPlainObject(rawSb)) { continue; }
+                    const baseSb = origSb[surf] ?? emptySurfaceStatsObj();
+                    const remCalls = Math.max(0, toFiniteNumber(rawSb.calls, 0) - baseSb.calls);
+                    if (remCalls <= 0) { continue; }
+                    const targetSb = surfaceBreakdown[surf] ??= emptySurfaceStatsObj();
+                    targetSb.calls += remCalls;
+                    targetSb.inputTokens += Math.max(0, toFiniteNumber(rawSb.inputTokens, 0) - baseSb.inputTokens);
+                    targetSb.outputTokens += Math.max(0, toFiniteNumber(rawSb.outputTokens, 0) - baseSb.outputTokens);
+                    targetSb.thinkingTokens += Math.max(0, toFiniteNumber(rawSb.thinkingTokens, 0) - baseSb.thinkingTokens);
+                    targetSb.cacheReadTokens += Math.max(0, toFiniteNumber(rawSb.cacheReadTokens, 0) - baseSb.cacheReadTokens);
+                    targetSb.cacheCreationTokens += Math.max(0, toFiniteNumber(rawSb.cacheCreationTokens, 0) - baseSb.cacheCreationTokens);
+                    targetSb.credits += Math.max(0, toFiniteNumber(rawSb.credits, 0) - baseSb.credits);
+                    targetSb.estimatedCost += Math.max(0, toFiniteNumber(rawSb.estimatedCost, 0) - baseSb.estimatedCost);
+                }
+            }
+            const totals = sumModelStatsTotals(modelStats);
+            const modelCalls: Record<string, number> = {};
+            const modelTelemetry: Record<string, Record<string, number>> = {};
+            for (const [mk, ms] of Object.entries(modelStats)) {
+                modelCalls[mk] = ms.calls;
+                if (ms.ttftCount > 0 || ms.streamingCount > 0 || ms.timedStreamingSeconds > 0 || ms.cacheHitCalls > 0) {
+                    modelTelemetry[mk] = {
+                        ttftSum: ms.ttftSum, ttftCount: ms.ttftCount,
+                        ...(ms.minTTFT > 0 ? { minTTFT: ms.minTTFT } : {}),
+                        ...(ms.maxTTFT > 0 ? { maxTTFT: ms.maxTTFT } : {}),
+                        streamingSum: ms.streamingSum, streamingCount: ms.streamingCount,
+                        timedOutputTokens: ms.timedOutputTokens, timedStreamingSeconds: ms.timedStreamingSeconds, cacheHitCalls: ms.cacheHitCalls,
+                    };
+                }
+            }
+            const mergedCallIds = pruneCollapsedLegacyRecordedCallIds(
+                mergeCanonicalCallIds(entry.recordedCallIds, undefined, mergedCalls),
+                mergedCalls as Array<{ callId: string }>,
+            );
+            const poolModelLabels = unionStringArrayCaseInsensitive(entry.poolModelLabels, Object.keys(modelStats));
+            const updatedEntry: Record<string, unknown> = {
+                ...deepClone(entry),
+                poolModelLabels,
+                ...totals,
+                modelCalls,
+                modelStats,
+                settledCalls: mergedCalls,
+                ...(mergedCallIds.length > 0 ? { recordedCallIds: mergedCallIds } : {}),
+            };
+            if (Object.keys(modelTelemetry).length > 0) {
+                updatedEntry.modelTelemetry = modelTelemetry;
+            } else {
+                delete updatedEntry.modelTelemetry;
+            }
+            if (dominantSurface) {
+                updatedEntry.surface = dominantSurface;
+            }
+            if (Object.keys(surfaceBreakdown).length > 0) {
+                updatedEntry.surfaceBreakdown = surfaceBreakdown;
+            }
+            return { ...updatedEntry, ...mergedWorkspaceAttribution(mergedCalls, updatedEntry) };
+        };
+
         const settledByAccount = new Map<string, Set<string>>();
-        const settledCallsByAccount = new Map<string, Array<LegacyMatchableCall & { callId: string }>>();
+        const settledEntryStateByIdx = new Map<number, SettledEntryUpgradeState>();
+        const settledCallRefsByAccount = new Map<string, SettledCallUpgradeRef[]>();
+        const settledCallRefsByAccountAndCanon = new Map<string, Map<string, SettledCallUpgradeRef>>();
         const idOnlySettledLegacyByAccount = new Map<string, Array<{
             entry: Record<string, unknown>;
             scope: string;
@@ -1694,17 +1809,40 @@ export function mergeDailyLedgerState3Way(
             groupKey: string;
             cutoffMs?: number;
         }>>();
-        for (const entry of merged.settled.filter(isPlainObject)) {
+        for (let entryIdx = 0; entryIdx < merged.settled.length; entryIdx++) {
+            const rawEntry = merged.settled[entryIdx];
+            if (!isPlainObject(rawEntry)) { continue; }
+            const entry = rawEntry;
             const account = typeof entry.accountEmail === 'string' ? entry.accountEmail : '';
             const ids = settledByAccount.get(account) ?? new Set<string>();
             for (const id of extractRecordedCallIdSet(entry)) { ids.add(id); }
             settledByAccount.set(account, ids);
             const extractedCalls = extractSettledCallsFromEntry(entry);
-            const sCalls = settledCallsByAccount.get(account) ?? [];
-            for (const sc of extractedCalls) {
-                sCalls.push(toLegacyMatchableRecord(sc));
+            settledEntryStateByIdx.set(entryIdx, {
+                entry,
+                origCalls: extractedCalls,
+                workingCalls: extractedCalls.map(sc => deepClone(sc)),
+                dirty: false,
+            });
+            const sRefs = settledCallRefsByAccount.get(account) ?? [];
+            const canonMap = settledCallRefsByAccountAndCanon.get(account) ?? new Map<string, SettledCallUpgradeRef>();
+            for (let callIdx = 0; callIdx < extractedCalls.length; callIdx++) {
+                const sc = extractedCalls[callIdx];
+                const matchable = toLegacyMatchableRecord(sc);
+                const ref: SettledCallUpgradeRef = {
+                    entryIdx,
+                    callIdx,
+                    matchable,
+                    claimedLegacy: false,
+                };
+                sRefs.push(ref);
+                const canonSc = canonicalLedgerCallId(matchable.callId);
+                if (canonSc && !canonMap.has(canonSc)) {
+                    canonMap.set(canonSc, ref);
+                }
             }
-            settledCallsByAccount.set(account, sCalls);
+            settledCallRefsByAccount.set(account, sRefs);
+            settledCallRefsByAccountAndCanon.set(account, canonMap);
 
             // Index bare `exec:<id>` IDs in `entry.recordedCallIds` per ID whenever that `rid` lacks
             // a matching detail row in `extractedCalls` and has no step-qualified sibling (#8d / #39.7).
@@ -1742,6 +1880,24 @@ export function mergeDailyLedgerState3Way(
                 }
             }
         }
+        const upgradeSettledRef = (
+            ref: SettledCallUpgradeRef,
+            activeCall: Record<string, unknown>,
+            preferCallId?: string,
+        ): void => {
+            const st = settledEntryStateByIdx.get(ref.entryIdx);
+            if (!st) { return; }
+            const prev = st.workingCalls[ref.callIdx];
+            const upgraded = chooseRicherRecordedCall(prev, activeCall);
+            if (preferCallId) {
+                upgraded.callId = preferCallId;
+            }
+            if (!deepEqual(upgraded, prev)) {
+                st.workingCalls[ref.callIdx] = upgraded;
+                ref.matchable = toLegacyMatchableRecord(upgraded);
+                st.dirty = true;
+            }
+        };
         const extractStepAnchor = (canonId: string): number | null => {
             let dec = canonId;
             try { dec = decodeURIComponent(canonId); } catch { /* ignore */ }
@@ -1752,11 +1908,12 @@ export function mergeDailyLedgerState3Way(
             const ids = settledByAccount.get(email);
             if (!ids?.size || !isPlainObject(bucket) || !Array.isArray(bucket.recordedCalls)) { continue; }
             const toRemove = new Set<string>(ids);
-            const settledCalls = settledCallsByAccount.get(email) ?? [];
-            const unclaimedSettledLegacy = settledCalls.filter(sc => isLegacyExecOnlyDedupId(sc.callId));
+            const settledRefs = settledCallRefsByAccount.get(email) ?? [];
+            const canonRefMap = settledCallRefsByAccountAndCanon.get(email);
+            const unclaimedSettledLegacy = settledRefs.filter(ref => !ref.claimedLegacy && isLegacyExecOnlyDedupId(ref.matchable.callId));
             const unclaimedIdOnlySettled = idOnlySettledLegacyByAccount.get(email) ?? [];
-            const settledStepCalls = settledCalls.filter(sc => {
-                const p = parseExecDedupIdentity(sc.callId);
+            const settledStepRefs = settledRefs.filter(ref => {
+                const p = parseExecDedupIdentity(ref.matchable.callId);
                 return Boolean(p && !p.isLegacyExecOnly);
             });
             const minStepAnchorByExec = new Map<string, number>();
@@ -1776,18 +1933,31 @@ export function mergeDailyLedgerState3Way(
             for (const c of bucket.recordedCalls) {
                 if (!isLedgerRecordedCallObject(c)) { continue; }
                 const canon = canonicalLedgerCallId(c.callId as string);
+                const exactRef = canonRefMap?.get(canon);
+                if (exactRef) {
+                    upgradeSettledRef(exactRef, c);
+                }
                 if (toRemove.has(canon)) { continue; }
                 const p = parseExecDedupIdentity(canon);
                 if (!p) { continue; }
                 const cand = toLegacyMatchableRecord(c);
                 if (p.isLegacyExecOnly) {
-                    const matchedStep = settledStepCalls.some(sc => {
+                    const matchedStepRef = settledStepRefs.find(ref => {
+                        const sc = ref.matchable;
                         const sp = parseExecDedupIdentity(sc.callId);
-                        return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
-                            && legacyRecordedCallMatchesIncoming(cand, sc));
+                        return Boolean(
+                            sp
+                            && sp.execId === p.execId
+                            && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
+                            && !(typeof sc.execStepOrdinal === 'number' && sc.execStepOrdinal > 0)
+                            && legacyRecordedCallMatchesIncoming(cand, sc),
+                        );
                     });
-                    const hasDetailedStepForExec = settledStepCalls.some(sc => {
-                        const sp = parseExecDedupIdentity(sc.callId);
+                    if (matchedStepRef) {
+                        upgradeSettledRef(matchedStepRef, c, matchedStepRef.matchable.callId);
+                    }
+                    const hasDetailedStepForExec = settledStepRefs.some(ref => {
+                        const sp = parseExecDedupIdentity(ref.matchable.callId);
                         return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope));
                     });
                     const matchedAggregateStepId = !hasDetailedStepForExec && [...ids].some(sid => {
@@ -1795,7 +1965,7 @@ export function mergeDailyLedgerState3Way(
                         return Boolean(sp && !sp.isLegacyExecOnly && sp.execId === p.execId
                             && (p.scope === '' || sp.scope === '' || p.scope === sp.scope));
                     });
-                    if (matchedStep || matchedAggregateStepId) {
+                    if (matchedStepRef || matchedAggregateStepId) {
                         toRemove.add(canon);
                     }
                 } else {
@@ -1807,13 +1977,18 @@ export function mergeDailyLedgerState3Way(
                         && (stepAnc === null || minAnc === undefined || stepAnc <= minAnc);
                     if (!canClaimFirstSlot) { continue; }
 
-                    const idx = unclaimedSettledLegacy.findIndex(sc => {
+                    const idx = unclaimedSettledLegacy.findIndex(ref => {
+                        const sc = ref.matchable;
                         const sp = parseExecDedupIdentity(sc.callId);
                         return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
                             && legacyRecordedCallMatchesIncoming(sc, cand));
                     });
                     if (idx >= 0) {
-                        unclaimedSettledLegacy.splice(idx, 1);
+                        const [claimedRef] = unclaimedSettledLegacy.splice(idx, 1);
+                        claimedRef.claimedLegacy = true;
+                        upgradeSettledRef(claimedRef, c, String(c.callId));
+                        canonRefMap?.set(canon, claimedRef);
+                        ids.add(canon);
                         toRemove.add(canon);
                     } else if (unclaimedIdOnlySettled.length > 0) {
                         const rawCreatedMs = typeof c.createdAtMs === 'number' && Number.isFinite(c.createdAtMs) && c.createdAtMs > 0
@@ -1840,6 +2015,11 @@ export function mergeDailyLedgerState3Way(
             }
             if (bucket.recordedCalls.some(c => isLedgerRecordedCallObject(c) && toRemove.has(canonicalLedgerCallId(c.callId as string)))) {
                 merged.accounts[email] = mergeLedgerAccountBucket3Way(undefined, bucket, bucket, toRemove);
+            }
+        }
+        for (const [entryIdx, st] of settledEntryStateByIdx.entries()) {
+            if (st.dirty) {
+                merged.settled[entryIdx] = rebuildSettledEntryAfterCallUpgrades(st.entry, st.origCalls, st.workingCalls);
             }
         }
     }
@@ -2913,49 +3093,58 @@ export class DurableState {
                     : null,
             );
             if (deepEqual(normalized, baseNorm)) {
-                if (hasOwn(this._baseData.global, 'quotaCapState')) {
-                    this._data.global.quotaCapState = deepClone(this._baseData.global.quotaCapState);
-                } else {
-                    delete this._data.global.quotaCapState;
-                }
-                this._dirtyGlobalKeys.delete('quotaCapState');
-                const hasRemainingDirty = this._dirtyGlobalKeys.size > 0
-                    || this._seededGlobalKeys.size > 0
-                    || [...this._dirtyWorkspaceKeys.values()].some(m => m.size > 0)
-                    || [...this._seededWorkspaceKeys.values()].some(m => m.size > 0);
-                if (!hasRemainingDirty && !this._flushInFlight) {
-                    if (this._saveTimer) {
-                        clearTimeout(this._saveTimer);
-                        this._saveTimer = undefined;
+                // Fast non-writing dirty-clear rollback is ONLY safe when no in-flight flush has
+                // already snapshotted the dirty revision (#R3.11a).
+                if (!this._flushInFlight) {
+                    if (hasOwn(this._baseData.global, 'quotaCapState')) {
+                        this._data.global.quotaCapState = deepClone(this._baseData.global.quotaCapState);
+                    } else {
+                        delete this._data.global.quotaCapState;
                     }
-                    if (this._retryTimer) {
-                        clearTimeout(this._retryTimer);
-                        this._retryTimer = undefined;
+                    this._dirtyGlobalKeys.delete('quotaCapState');
+                    const hasRemainingDirty = this._dirtyGlobalKeys.size > 0
+                        || this._seededGlobalKeys.size > 0
+                        || [...this._dirtyWorkspaceKeys.values()].some(m => m.size > 0)
+                        || [...this._seededWorkspaceKeys.values()].some(m => m.size > 0);
+                    if (!hasRemainingDirty) {
+                        if (this._saveTimer) {
+                            clearTimeout(this._saveTimer);
+                            this._saveTimer = undefined;
+                        }
+                        if (this._retryTimer) {
+                            clearTimeout(this._retryTimer);
+                            this._retryTimer = undefined;
+                        }
+                        this._consecutiveFailures = 0;
+                        if (this._waiters.size > 0) {
+                            this._resolveWaitersUpTo(this._pendingVersion, {
+                                committed: false,
+                                revision: this._writtenVersion,
+                                pendingRevision: this._writtenVersion,
+                                status: 'failed',
+                                ...(this._lastError ? { error: this._lastError } : {}),
+                                ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
+                                retryScheduled: false,
+                            });
+                        }
+                        this._pendingVersion = this._writtenVersion;
                     }
-                    this._consecutiveFailures = 0;
-                    if (this._waiters.size > 0) {
-                        this._resolveWaitersUpTo(this._pendingVersion, {
-                            committed: false,
+                    return {
+                        state: this.getQuotaCapState(),
+                        receipt: {
+                            committed: true,
                             revision: this._writtenVersion,
-                            pendingRevision: this._writtenVersion,
-                            status: 'failed',
-                            ...(this._lastError ? { error: this._lastError } : {}),
-                            ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
+                            pendingRevision: this._pendingVersion,
+                            status: 'committed',
                             retryScheduled: false,
-                        });
-                    }
-                    this._pendingVersion = this._writtenVersion;
+                        },
+                    };
                 }
-                return {
-                    state: this.getQuotaCapState(),
-                    receipt: {
-                        committed: true,
-                        revision: this._writtenVersion,
-                        pendingRevision: this._pendingVersion,
-                        status: 'committed',
-                        retryScheduled: false,
-                    },
-                };
+                // An in-flight flush already snapshotted the dirty revision: stage the restored state
+                // as a newer revision and flush immediately so disk never retains the rolled-back value (#R3.11a).
+                void this.updateGlobalWithReceipt('quotaCapState', normalized);
+                const flushed = await this.flush();
+                return { state: this.getQuotaCapState(), receipt: flushed };
             }
         }
         const receipt = await this.updateGlobalWithReceipt('quotaCapState', normalized);

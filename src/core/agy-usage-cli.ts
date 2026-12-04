@@ -757,6 +757,7 @@ function buildCallerScopedRunResult(
     outcome: InternalAgyRunOutcome,
     trigger: AgyUsageTrigger,
     options: AgyUsageAccountContext,
+    cooldownRemainingMs = 0,
 ): AgyUsageRunResult {
     const scope = resolveAgyUsageAccountScope({
         ...options,
@@ -770,7 +771,7 @@ function buildCallerScopedRunResult(
         binaryPath: outcome.binaryPath,
         durationMs: outcome.durationMs,
         completedAtMs: outcome.completedAtMs,
-        cooldownRemainingMs: 0,
+        cooldownRemainingMs,
         cachedFromAtMs: outcome.cachedFromAtMs,
         ...scope,
         ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
@@ -861,6 +862,7 @@ export class AgyUsageCliRunner {
     private lastSuccessCliEmail: string | null = null;
     private lastSuccessContextKey: string | null = null;
     private lastSuccessEmail: string | null = null;
+    private lastSuccessAccountVerified = false;
     private lastStatus: AgyUsageStatusCode | null = null;
     private lastErrorMessage: string | undefined;
     private lastBinaryPath: string | null = null;
@@ -924,13 +926,26 @@ export class AgyUsageCliRunner {
             const conflictingLaunchAccount = Boolean(
                 existingFlight.launchEmail && callerEmail && callerEmail !== existingFlight.launchEmail,
             );
-            const allowCallerAttestation = Boolean(
-                options.accountVerified === true && !conflictingLaunchAccount,
+            const joinedAccountVerified: boolean | undefined = conflictingLaunchAccount
+                ? false
+                : (options.accountVerified === true
+                    && ((existingFlight.launchEmail && existingFlight.launchEmail === callerEmail)
+                        || (!existingFlight.launchEmail && !callerEmail && existingFlight.launchAccountVerified))
+                    ? true
+                    : undefined);
+            const postJoinCooldown = this.cooldownByContext.get(contextKey);
+            const joinedCooldownMs = trigger === 'manual' && postJoinCooldown?.lastManualAttemptAtMs != null
+                ? Math.max(0, this.resolveManualCooldownMs() - Math.max(0, sharedOutcome.completedAtMs - postJoinCooldown.lastManualAttemptAtMs))
+                : 0;
+            return buildCallerScopedRunResult(
+                sharedOutcome,
+                trigger,
+                {
+                    ...options,
+                    accountVerified: joinedAccountVerified,
+                },
+                joinedCooldownMs,
             );
-            return buildCallerScopedRunResult(sharedOutcome, trigger, {
-                ...options,
-                accountVerified: allowCallerAttestation,
-            });
         }
 
         // Cooldown enforcement before spawning `agy` (scoped per contextKey so distinct auth/binary contexts never block each other)
@@ -948,20 +963,25 @@ export class AgyUsageCliRunner {
 
         if (activeCooldownRemaining > 0) {
             this.lastStatus = 'cooldown';
+            const canReuseCachedSummary = this.lastSuccessContextKey === contextKey;
             const conflictingCachedAccount = Boolean(
                 this.lastSuccessEmail && callerEmail && callerEmail !== this.lastSuccessEmail,
             );
-            const sameVerifiedCachedContext = Boolean(
-                options.accountVerified === true
-                && this.lastSuccessContextKey === contextKey
-                && !conflictingCachedAccount,
-            );
+            const cachedAccountVerified: boolean | undefined = conflictingCachedAccount
+                ? false
+                : (options.accountVerified === true
+                    && canReuseCachedSummary
+                    && ((this.lastSuccessEmail && this.lastSuccessEmail === callerEmail)
+                        || (!this.lastSuccessEmail && !callerEmail && this.lastSuccessAccountVerified))
+                    ? true
+                    : undefined);
             const scope = resolveAgyUsageAccountScope({
                 ...options,
-                accountVerified: sameVerifiedCachedContext,
-                cliAccountEmail: this.lastSuccessCliEmail ?? options.cliAccountEmail,
+                accountVerified: cachedAccountVerified,
+                cliAccountEmail: canReuseCachedSummary
+                    ? (this.lastSuccessCliEmail ?? options.cliAccountEmail)
+                    : options.cliAccountEmail,
             });
-            const canReuseCachedSummary = this.lastSuccessContextKey === contextKey;
             return {
                 ok: false,
                 status: 'cooldown',
@@ -1011,12 +1031,16 @@ export class AgyUsageCliRunner {
             this.lastSuccessCliEmail = outcome.cliAccountEmail;
             this.lastSuccessContextKey = contextKey;
             this.lastSuccessEmail = callerEmail || null;
+            this.lastSuccessAccountVerified = options.accountVerified === true;
             const latestCtx = this.cooldownByContext.get(contextKey);
             if (latestCtx) {
                 latestCtx.lastSuccessAtMs = outcome.completedAtMs;
             }
         }
-        return buildCallerScopedRunResult(outcome, trigger, options);
+        const freshCooldownRemainingMs = trigger === 'manual'
+            ? Math.max(0, manualCooldownMs - Math.max(0, outcome.completedAtMs - nowMs))
+            : 0;
+        return buildCallerScopedRunResult(outcome, trigger, options, freshCooldownRemainingMs);
     }
 
     resetCooldowns(): void {

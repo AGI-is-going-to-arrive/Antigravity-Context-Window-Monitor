@@ -18,7 +18,7 @@ import {
 } from '../daily-ledger';
 import type { DurableState, DurableStateCommitReceipt } from '../durable-state';
 import { isValidCallTimestamp } from '../gm/parser';
-import { computeSuffixMinValidTimestamps, ledgerDedupKey } from '../gm/tracker';
+import { computeSuffixMinValidTimestamps, ledgerDedupKey, shouldDeferInFlightTrailingCall } from '../gm/tracker';
 import type { GMCallEntry, GMSummary } from '../gm/types';
 import { groupModelQuotas, type ModelQuotaGroup } from '../model-quota';
 import { getQuotaPoolKey, resolveModelId, type ModelConfig, type UserQuotaSummary } from '../models';
@@ -271,8 +271,15 @@ export function collectPoolCallsForQuotaCap(params: {
     orchestratorPricingMode?: OrchestratorPricingMode;
     nowMs?: number;
     minTimestampMs?: number;
+    activeCycleStartedAtByPool?: Readonly<Record<string, number | undefined>>;
+    runningCascadeIds?: ReadonlySet<string> | readonly string[];
 }): Map<string, QuotaCapCallInput[]> {
     const targetEmail = (params.accountEmail || '').trim();
+    const cleanTarget = targetEmail.toLowerCase();
+    const isNamedTarget = Boolean(cleanTarget && cleanTarget !== 'default' && cleanTarget !== UNVERIFIED_CLI_ACCOUNT_KEY);
+    const runningSet = params.runningCascadeIds
+        ? (params.runningCascadeIds instanceof Set ? params.runningCascadeIds : new Set(params.runningCascadeIds))
+        : null;
     const customPricing = params.customPricing ?? {};
     const orchMode = params.orchestratorPricingMode;
     const minTs = typeof params.minTimestampMs === 'number' && Number.isFinite(params.minTimestampMs)
@@ -314,17 +321,31 @@ export function collectPoolCallsForQuotaCap(params: {
         for (const bucket of activeBuckets || []) {
             if (!accountMatchesTarget(bucket.accountEmail, targetEmail)) { continue; }
             for (const rc of bucket.recordedCalls || []) {
+                if (isNamedTarget && rc.accountInferred === true) { continue; }
                 if (!accountMatchesTarget(rc.account || bucket.accountEmail, targetEmail)) { continue; }
                 const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
-                if (built) { putItem(built.pool, built.item); }
+                if (built) {
+                    const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
+                    if (poolStart !== undefined && (built.item.timestampMs ?? 0) < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
+                        continue;
+                    }
+                    putItem(built.pool, built.item);
+                }
             }
         }
         for (const settled of settledEntries || []) {
             if (!accountMatchesTarget(settled.accountEmail, targetEmail)) { continue; }
             for (const rc of settled.settledCalls || []) {
+                if (isNamedTarget && rc.accountInferred === true) { continue; }
                 if (!accountMatchesTarget(rc.account || settled.accountEmail, targetEmail)) { continue; }
                 const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
-                if (built) { putItem(built.pool, built.item); }
+                if (built) {
+                    const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
+                    if (poolStart !== undefined && (built.item.timestampMs ?? 0) < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
+                        continue;
+                    }
+                    putItem(built.pool, built.item);
+                }
             }
         }
     }
@@ -334,12 +355,18 @@ export function collectPoolCallsForQuotaCap(params: {
             if (!conv?.cascadeId || !Array.isArray(conv.calls) || conv.calls.length === 0) { continue; }
             const suffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
             const prefixMaxMs = computePrefixMaxValidTimestamps(conv.calls);
+            const isConvRunning = conv.isRunning === true || Boolean(runningSet?.has(conv.cascadeId));
+            let effectiveEnd = conv.calls.length;
+            if (isConvRunning || conv.isRunning === undefined) {
+                while (effectiveEnd > 0 && shouldDeferInFlightTrailingCall(conv.calls[effectiveEnd - 1])) {
+                    effectiveEnd--;
+                }
+            }
 
-            for (let i = 0; i < conv.calls.length; i++) {
+            for (let i = 0; i < effectiveEnd; i++) {
                 const call = conv.calls[i];
                 if (!call || isZeroUsageInFlightCall(call)) { continue; }
-                const cleanTarget = targetEmail.trim().toLowerCase();
-                if (call.accountInferred && cleanTarget && cleanTarget !== 'default' && cleanTarget !== UNVERIFIED_CLI_ACCOUNT_KEY) {
+                if (call.accountInferred && isNamedTarget) {
                     continue;
                 }
                 if (!accountMatchesTarget(call.accountEmail, targetEmail)) { continue; }
@@ -365,6 +392,10 @@ export function collectPoolCallsForQuotaCap(params: {
 
                 const pool = resolveQuotaCapPoolForCall(call.model, call.responseModel, call.modelDisplay);
                 if (!pool) { continue; }
+                const poolStart = params.activeCycleStartedAtByPool?.[pool];
+                if (poolStart !== undefined && provenTs < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
+                    continue;
+                }
                 const safeCall = Array.isArray(call.stepIndices)
                     ? call
                     : { ...call, stepIndices: [] };
@@ -581,6 +612,12 @@ export class QuotaCapStateCoordinator {
     private lastSyncedState: QuotaCapPersistedState;
     private lastSyncedJson: string;
     private lastMaterialSignature: string;
+    private mutationQueue: Promise<unknown> = Promise.resolve();
+    private lastPinSnapshot: {
+        seriesKey: string;
+        prevPin: PinnedQuotaCapBaseline | null;
+        prevTombstone?: number;
+    } | null = null;
 
     constructor(durableState?: DurableState | null) {
         const initial = durableState ? durableState.getQuotaCapState() : undefined;
@@ -653,23 +690,67 @@ export class QuotaCapStateCoordinator {
         return true;
     }
 
-    /** Persist & flush immediately with commit receipt (used for user pin/unpin actions). */
-    async persistAndFlush(durableState: DurableState): Promise<DurableStateCommitReceipt> {
-        const current = this.estimator.serialize();
-        const pUpdate = durableState.updateQuotaCapStateWithReceipt(current);
-        const flushReceipt = await durableState.flush();
-        if (flushReceipt.committed) {
-            const { state: merged } = await pUpdate;
-            this.estimator.restore(merged);
-            this.lastSyncedState = this.estimator.serialize();
-            this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
-            this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
-        } else {
-            // Roll back both in-memory estimator and staged DurableState key so failed pin/unpin never sticks (#39.30)
-            this.estimator.restore(this.lastSyncedState);
-            await durableState.updateQuotaCapState(this.lastSyncedState);
-        }
-        return flushReceipt;
+    /** Serialize async pin/unpin operations so concurrent actions never interleave or clobber each other (#R3.11). */
+    enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
+        const next = this.mutationQueue.then(task, task);
+        this.mutationQueue = next.then(() => undefined, () => undefined);
+        return next;
+    }
+
+    /** Persist & flush immediately with commit receipt, rolling back ONLY the target series on failure (#R3.11). */
+    async persistAndFlush(
+        durableState: DurableState,
+        rollbackTarget?: {
+            seriesKey: string;
+            prevPin: PinnedQuotaCapBaseline | null;
+            prevTombstone?: number;
+        },
+    ): Promise<DurableStateCommitReceipt> {
+        const effectiveRollback = rollbackTarget ?? this.lastPinSnapshot ?? undefined;
+        this.lastPinSnapshot = null;
+        return this.enqueueMutation(async () => {
+            const current = this.estimator.serialize();
+            const pUpdate = durableState.updateQuotaCapStateWithReceipt(current);
+            const flushReceipt = await durableState.flush();
+            if (flushReceipt.committed) {
+                const { state: merged } = await pUpdate;
+                this.estimator.restore(merged);
+                this.lastSyncedState = this.estimator.serialize();
+                this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
+                this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
+            } else {
+                if (effectiveRollback) {
+                    // Roll back ONLY the target `seriesKey` so concurrent pins/active cycles are NEVER clobbered (#R3.11)
+                    this.estimator.restorePinSnapshot(effectiveRollback);
+                    const rollbackDurableState: QuotaCapPersistedState = {
+                        ...this.lastSyncedState,
+                        pinnedBaselines: { ...this.lastSyncedState.pinnedBaselines },
+                        ...(this.lastSyncedState.unpinnedTombstones
+                            ? { unpinnedTombstones: { ...this.lastSyncedState.unpinnedTombstones } }
+                            : {}),
+                    };
+                    if (effectiveRollback.prevPin) {
+                        rollbackDurableState.pinnedBaselines[effectiveRollback.seriesKey] = { ...effectiveRollback.prevPin };
+                    } else {
+                        delete rollbackDurableState.pinnedBaselines[effectiveRollback.seriesKey];
+                    }
+                    if (effectiveRollback.prevTombstone !== undefined && effectiveRollback.prevTombstone > 0) {
+                        rollbackDurableState.unpinnedTombstones = rollbackDurableState.unpinnedTombstones ?? {};
+                        rollbackDurableState.unpinnedTombstones[effectiveRollback.seriesKey] = effectiveRollback.prevTombstone;
+                    } else if (rollbackDurableState.unpinnedTombstones) {
+                        delete rollbackDurableState.unpinnedTombstones[effectiveRollback.seriesKey];
+                        if (Object.keys(rollbackDurableState.unpinnedTombstones).length === 0) {
+                            delete rollbackDurableState.unpinnedTombstones;
+                        }
+                    }
+                    await durableState.updateQuotaCapState(rollbackDurableState);
+                } else {
+                    this.estimator.restore(this.lastSyncedState);
+                    await durableState.updateQuotaCapState(this.lastSyncedState);
+                }
+            }
+            return flushReceipt;
+        });
     }
 
     pinBaseline(params: {
@@ -680,11 +761,13 @@ export class QuotaCapStateCoordinator {
         nowMs?: number;
     }): PinnedQuotaCapBaseline | null {
         const account = normalizeQuotaCapAccount(params.account ?? 'default');
+        const key = { account, pool: params.pool, window: params.window };
+        this.lastPinSnapshot = this.estimator.getPinSnapshot(key);
         const source = typeof params.impliedCapUsd === 'number' && Number.isFinite(params.impliedCapUsd) && params.impliedCapUsd > 0
             ? { impliedCapUsd: params.impliedCapUsd }
             : undefined;
         return this.estimator.pinBaseline(
-            { account, pool: params.pool, window: params.window },
+            key,
             source,
             params.nowMs,
         );
@@ -697,8 +780,10 @@ export class QuotaCapStateCoordinator {
         nowMs?: number;
     }): boolean {
         const account = normalizeQuotaCapAccount(params.account ?? 'default');
+        const key = { account, pool: params.pool, window: params.window };
+        this.lastPinSnapshot = this.estimator.getPinSnapshot(key);
         return this.estimator.unpinBaseline(
-            { account, pool: params.pool, window: params.window },
+            key,
             params.nowMs,
         );
     }
@@ -968,12 +1053,24 @@ export function redactQuotaCapSummaryForPrivacy(
 
     const redactWin = (w: QuotaCapWindowUiSummary): QuotaCapWindowUiSummary => {
         const proj = w.projection;
+        const safeComparison = proj.comparison
+            ? {
+                ...proj.comparison,
+                baselineDominantModel: proj.comparison.baselineDominantModel
+                    ? redactText(proj.comparison.baselineDominantModel)
+                    : null,
+                subjectDominantModel: proj.comparison.subjectDominantModel
+                    ? redactText(proj.comparison.subjectDominantModel)
+                    : null,
+            }
+            : proj.comparison;
         const safeProj = {
             ...proj,
             account: safeAccount,
             displayAccount: safeDisplay,
             seriesKey: `${safeAccount}|${proj.pool}|${proj.window}`,
             pinnedBaseline: redactPin(proj.pinnedBaseline),
+            comparison: safeComparison,
         };
         const safeActive = w.activeCycle
             ? {
@@ -995,6 +1092,7 @@ export function redactQuotaCapSummaryForPrivacy(
             projection: safeProj,
             activeCycle: safeActive,
             ...('pinnedBaseline' in w ? { pinnedBaseline: redactPin((w as { pinnedBaseline?: PinnedQuotaCapBaseline | null }).pinnedBaseline) } : {}),
+            mixShiftNote: w.mixShiftNote ? redactText(w.mixShiftNote) : '',
             activeDominantModelLabel: w.activeDominantModelLabel ? redactText(w.activeDominantModelLabel) : null,
             settledCycles: (w.settledCycles || []).map(sc => ({
                 ...sc,
@@ -1013,6 +1111,7 @@ export function redactQuotaCapSummaryForPrivacy(
         const primary = pool.primaryWindow === '7d' ? weekly : fiveHour;
         redactedPools[poolKey] = {
             ...pool,
+            label: redactText(pool.label),
             fiveHour,
             weekly,
             primary,
@@ -1025,6 +1124,7 @@ export function redactQuotaCapSummaryForPrivacy(
             ...cli,
             lastError: cli.lastError ? redactText(cli.lastError) : null,
             ...(cli.statusText ? { statusText: redactText(cli.statusText) } : {}),
+            ...(cli.isolatedQuotaText ? { isolatedQuotaText: redactText(cli.isolatedQuotaText) } : {}),
         }
         : null;
 

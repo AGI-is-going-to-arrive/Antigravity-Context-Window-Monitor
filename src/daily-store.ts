@@ -696,7 +696,8 @@ export function mergeLateCallsIntoCycle(
             // merged in the cycle and an older v1.18.3 peer replays the bare `exec:` key, skip it!
             const stepCandidates = stepQualifiedCallsByExecId.get(parsedExec.execId) || [];
             const matchesExistingStep = stepCandidates.some(item =>
-                (parsedExec.scope === '' || item.scope === '' || parsedExec.scope === item.scope)
+                !(typeof item.call.execStepOrdinal === 'number' && item.call.execStepOrdinal > 0)
+                && (parsedExec.scope === '' || item.scope === '' || parsedExec.scope === item.scope)
                 && legacyRecordedCallMatchesIncoming(rawCall, item.call),
             );
             if (matchesExistingStep || (stepCandidates.length === 0 && stepGroupsAlreadyPresent.has(parsedExec.groupKey))) {
