@@ -60,6 +60,8 @@ export interface AgyUsageAccountContext {
     knownAccountCount?: number;
     /** Explicit caller attestation that CLI auth matches `activeAccountEmail`. */
     accountVerified?: boolean;
+    /** Optional account email extracted from CLI output when present. */
+    cliAccountEmail?: string | null;
 }
 
 export interface ResolvedAgyAccountScope {
@@ -148,10 +150,21 @@ export interface AgyUsageRunnerConfig extends AgyCliResolveOptions {
 
 // ─── Path Safety & Redaction Helpers ─────────────────────────────────────────
 
-const UNSAFE_WIN_CMD_CHARS_RE = /[&|<>^%!()"\r\n\0]/;
+// Allow safe `(` and `)` in Windows paths (`C:\Program Files (x86)\...`, `Users\Name (Corp)\...`)
+// while blocking cmd.exe command separators, redirection, quoting breakouts, and variable expansion.
+const UNSAFE_WIN_CMD_CHARS_RE = /[&|;<>^%!"`\r\n\0]/;
+const WIN_BATCH_SHIM_RE = /\.(?:cmd|bat)$/i;
 const CONTROL_CHARS_RE = /[\0\r\n]/;
 const EMAIL_REDACT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const BEARER_TOKEN_REDACT_RE = /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,})/gi;
+const BEARER_TOKEN_REDACT_RE =
+    /\b(?:(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,})/gi;
+const JSON_SECRET_FIELD_RE =
+    /("(?:x-codeium-csrf-token|x-csrf-token|csrf[_-]?token|csrfToken|authorization|proxy-authorization|x-api-key|api[_-]?key|apiKey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|auth[_-]?token|authToken|client[_-]?secret|clientSecret|password|passwd|secret|private[_-]?key|privateKey)"\s*:\s*)(?:"(?:\\.|[^"\\])*"|[^,\s}\]]+)/gi;
+const KV_SECRET_REDACT_RE =
+    /(\b(?:x-codeium-csrf-token|x-csrf-token|csrf[_-]?token|csrfToken|authorization|proxy-authorization|x-api-key|api[_-]?key|apiKey|apikey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|auth[_-]?token|authToken|client[_-]?secret|clientSecret|password|passwd|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;}\]]+)/gi;
+const QUERY_SECRET_REDACT_RE =
+    /([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|key|secret|client_secret|csrf|csrf_token|auth|password|session)=)[^&\s"'<>]+/gi;
+const URL_USERINFO_REDACT_RE = /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi;
 
 export function redactCliDiagnosticText(raw: string | undefined | null, maxLen = 240): string {
     if (typeof raw !== 'string' || !raw.trim()) {
@@ -160,9 +173,29 @@ export function redactCliDiagnosticText(raw: string | undefined | null, maxLen =
     const cleaned = raw
         .replace(EMAIL_REDACT_RE, '<redacted-email>')
         .replace(BEARER_TOKEN_REDACT_RE, '<redacted-token>')
+        .replace(JSON_SECRET_FIELD_RE, '$1"<redacted-secret>"')
+        .replace(KV_SECRET_REDACT_RE, '$1<redacted-secret>')
+        .replace(QUERY_SECRET_REDACT_RE, '$1<redacted-secret>')
+        .replace(URL_USERINFO_REDACT_RE, '$1<redacted-secret>@')
+        .replace(/[\x00-\x1F\x7F]+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
-    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+    if (cleaned.length <= maxLen) {
+        return cleaned;
+    }
+    let cut = Math.max(1, maxLen - 1);
+    const openMarker = cleaned.lastIndexOf('<redacted-', cut);
+    if (openMarker > 0) {
+        const closeMarker = cleaned.indexOf('>', openMarker);
+        if (closeMarker >= cut) {
+            cut = openMarker;
+        }
+    }
+    return `${cleaned.slice(0, cut).trimEnd()}…`;
+}
+
+function isWindowsBatchShim(candidatePath: string): boolean {
+    return WIN_BATCH_SHIM_RE.test(candidatePath.trim());
 }
 
 export function isSafeAgyBinaryPath(candidatePath: string, platform: NodeJS.Platform): boolean {
@@ -171,7 +204,7 @@ export function isSafeAgyBinaryPath(candidatePath: string, platform: NodeJS.Plat
     if (!trimmed || trimmed.startsWith('-') || CONTROL_CHARS_RE.test(trimmed)) {
         return false;
     }
-    if (platform === 'win32' && trimmed.toLowerCase().endsWith('.cmd')) {
+    if (platform === 'win32' && isWindowsBatchShim(trimmed)) {
         if (UNSAFE_WIN_CMD_CHARS_RE.test(trimmed)) {
             return false;
         }
@@ -250,6 +283,8 @@ export function buildAgyCliCandidatePaths(options: AgyCliResolveOptions = {}): A
 
     if (platform === 'win32') {
         const localAppData = (env.LOCALAPPDATA || (home ? pathMod.join(home, 'AppData', 'Local') : '')).trim();
+        const programFiles = (env.ProgramFiles || env.PROGRAMFILES || '').trim();
+        const programFilesX86 = (env['ProgramFiles(x86)'] || env['PROGRAMFILES(X86)'] || '').trim();
         const winDirs: string[] = [];
         if (home) {
             winDirs.push(pathMod.join(home, '.local', 'bin'));
@@ -261,10 +296,19 @@ export function buildAgyCliCandidatePaths(options: AgyCliResolveOptions = {}): A
             winDirs.push(pathMod.join(localAppData, 'Antigravity', 'bin'));
             winDirs.push(pathMod.join(localAppData, 'Microsoft', 'WinGet', 'Links'));
         }
+        if (programFiles) {
+            winDirs.push(pathMod.join(programFiles, 'Antigravity', 'bin'));
+            winDirs.push(pathMod.join(programFiles, 'Antigravity CLI', 'bin'));
+        }
+        if (programFilesX86) {
+            winDirs.push(pathMod.join(programFilesX86, 'Antigravity', 'bin'));
+            winDirs.push(pathMod.join(programFilesX86, 'Antigravity CLI', 'bin'));
+        }
         for (const dir of winDirs) {
             if (!pathMod.isAbsolute(dir)) { continue; }
             addCandidate(pathMod.join(dir, 'agy.exe'), 'standard_dir');
             addCandidate(pathMod.join(dir, 'agy.cmd'), 'standard_dir');
+            addCandidate(pathMod.join(dir, 'agy.bat'), 'standard_dir');
         }
 
         const rawPath = getEnvPathValue(env, platform);
@@ -275,6 +319,7 @@ export function buildAgyCliCandidatePaths(options: AgyCliResolveOptions = {}): A
             }
             addCandidate(pathMod.join(seg, 'agy.exe'), 'path_env');
             addCandidate(pathMod.join(seg, 'agy.cmd'), 'path_env');
+            addCandidate(pathMod.join(seg, 'agy.bat'), 'path_env');
         }
     } else {
         if (home && pathMod.isAbsolute(home)) {
@@ -333,7 +378,7 @@ export function resolveAgyCliBinary(options: AgyCliResolveOptions = {}): Resolve
         return {
             binaryPath: explicit,
             source: 'explicit',
-            isWindowsCmdShim: platform === 'win32' && explicit.toLowerCase().endsWith('.cmd'),
+            isWindowsCmdShim: platform === 'win32' && isWindowsBatchShim(explicit),
         };
     }
 
@@ -343,7 +388,7 @@ export function resolveAgyCliBinary(options: AgyCliResolveOptions = {}): Resolve
             return {
                 binaryPath: candidate.path,
                 source: candidate.source,
-                isWindowsCmdShim: platform === 'win32' && candidate.path.toLowerCase().endsWith('.cmd'),
+                isWindowsCmdShim: platform === 'win32' && isWindowsBatchShim(candidate.path),
             };
         }
     }
@@ -367,6 +412,7 @@ function resolveWindowsComSpec(env: NodeJS.ProcessEnv): string {
 
 export function resolveAgyUsageAccountScope(context: AgyUsageAccountContext = {}): ResolvedAgyAccountScope {
     const cleanEmail = typeof context.activeAccountEmail === 'string' ? context.activeAccountEmail.trim() : '';
+    const cleanCliEmail = typeof context.cliAccountEmail === 'string' ? context.cliAccountEmail.trim() : '';
     if (context.accountVerified === false) {
         return {
             accountVerified: false,
@@ -375,23 +421,105 @@ export function resolveAgyUsageAccountScope(context: AgyUsageAccountContext = {}
         };
     }
     if (context.accountVerified === true) {
+        if (
+            cleanCliEmail
+            && cleanEmail
+            && normalizeQuotaCapAccount(cleanCliEmail) !== normalizeQuotaCapAccount(cleanEmail)
+        ) {
+            return {
+                accountVerified: false,
+                accountScope: 'unverified_cli',
+                estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+            };
+        }
+        const targetEmail = cleanEmail || cleanCliEmail;
         return {
             accountVerified: true,
             accountScope: 'caller_verified',
-            estimatorAccountKey: cleanEmail ? normalizeQuotaCapAccount(cleanEmail) : 'default',
+            estimatorAccountKey: targetEmail ? normalizeQuotaCapAccount(targetEmail) : 'default',
         };
     }
-    if (context.knownAccountCount === 1 && cleanEmail) {
+    if (
+        cleanCliEmail
+        && cleanEmail
+        && normalizeQuotaCapAccount(cleanCliEmail) === normalizeQuotaCapAccount(cleanEmail)
+    ) {
         return {
             accountVerified: true,
-            accountScope: 'single_known_account',
+            accountScope: context.knownAccountCount === 1 ? 'single_known_account' : 'caller_verified',
             estimatorAccountKey: normalizeQuotaCapAccount(cleanEmail),
         };
     }
+    // Email-less CLI output MUST NOT auto-verify solely from `knownAccountCount === 1`,
+    // because `agy` CLI may be authenticated to a different account than the App/IDE host.
     return {
         accountVerified: false,
         accountScope: 'unverified_cli',
         estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+    };
+}
+
+function extractCliAccountEmail(raw: unknown): string | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return null;
+    }
+    const root = raw as Record<string, unknown>;
+    const candidates: unknown[] = [
+        root.email,
+        root.account_email,
+        root.accountEmail,
+        (root.user as Record<string, unknown> | undefined)?.email,
+        (root.account as Record<string, unknown> | undefined)?.email,
+    ];
+    if (root.command && typeof root.command === 'object') {
+        const cmd = root.command as Record<string, unknown>;
+        candidates.push(cmd.email, cmd.account_email, cmd.accountEmail);
+        if (cmd.data && typeof cmd.data === 'object') {
+            const data = cmd.data as Record<string, unknown>;
+            candidates.push(
+                data.email,
+                data.account_email,
+                data.accountEmail,
+                (data.user as Record<string, unknown> | undefined)?.email,
+                (data.account as Record<string, unknown> | undefined)?.email,
+            );
+        }
+    }
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.includes('@') && candidate.trim()) {
+            return candidate.trim();
+        }
+    }
+    return null;
+}
+
+function hasValidQuotaSummaryWindowFraction(summary: UserQuotaSummary | null | undefined): boolean {
+    if (!summary || !Array.isArray(summary.groups) || summary.groups.length === 0) {
+        return false;
+    }
+    return summary.groups.some((group) =>
+        Array.isArray(group.buckets)
+        && group.buckets.some((bucket) =>
+            typeof bucket.remainingFraction === 'number'
+            && Number.isFinite(bucket.remainingFraction)
+            && bucket.remainingFraction >= 0
+            && bucket.remainingFraction <= 1,
+        ),
+    );
+}
+
+function cloneUserQuotaSummary(summary: UserQuotaSummary | null): UserQuotaSummary | null {
+    if (!summary) {
+        return null;
+    }
+    return {
+        ...(summary.description !== undefined ? { description: summary.description } : {}),
+        groups: summary.groups.map((group) => ({
+            ...group,
+            ...(group.fiveHour ? { fiveHour: { ...group.fiveHour } } : {}),
+            ...(group.weekly ? { weekly: { ...group.weekly } } : {}),
+            buckets: group.buckets.map((b) => ({ ...b })),
+        })),
     };
 }
 
@@ -512,35 +640,39 @@ function runAgySubprocessOnce(params: {
     });
 }
 
-/**
- * Stateless single execution of `agy usage --json` (use `createAgyUsageCliRunner` for
- * stateful single-flight deduplication and 5m / 10s cooldown enforcement).
- */
-export async function runAgyUsageOnce(options: AgyUsageRunOptions = {}): Promise<AgyUsageRunResult> {
+interface InternalAgyRunOutcome {
+    ok: boolean;
+    status: AgyUsageStatusCode;
+    summary: UserQuotaSummary | null;
+    binaryPath: string | null;
+    durationMs: number;
+    completedAtMs: number;
+    cachedFromAtMs: number | null;
+    cliAccountEmail: string | null;
+    errorMessage?: string;
+}
+
+async function executeAgyUsageCore(options: AgyUsageRunOptions = {}): Promise<InternalAgyRunOutcome> {
     const platform = options.platform ?? process.platform;
     const env = options.env ?? process.env;
-    const trigger: AgyUsageTrigger = options.trigger === 'manual' ? 'manual' : 'auto_fallback';
     const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
         ? Math.round(options.timeoutMs)
         : DEFAULT_AGY_USAGE_TIMEOUT_MS;
     const startedAtMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
         ? Math.round(options.nowMs)
         : Date.now();
-    const scope = resolveAgyUsageAccountScope(options);
 
     const resolvedBinary = resolveAgyCliBinary(options);
     if (!resolvedBinary) {
         return {
             ok: false,
             status: 'binary_not_found',
-            trigger,
             summary: null,
             binaryPath: null,
             durationMs: 0,
             completedAtMs: startedAtMs,
-            cooldownRemainingMs: 0,
             cachedFromAtMs: null,
-            ...scope,
+            cliAccountEmail: null,
             errorMessage: 'agy CLI executable was not found.',
         };
     }
@@ -567,14 +699,12 @@ export async function runAgyUsageOnce(options: AgyUsageRunOptions = {}): Promise
         return {
             ok: false,
             status: procRes.status,
-            trigger,
             summary: null,
             binaryPath: resolvedBinary.binaryPath,
             durationMs: elapsedMs,
             completedAtMs,
-            cooldownRemainingMs: 0,
             cachedFromAtMs: null,
-            ...scope,
+            cliAccountEmail: null,
             ...(procRes.errorMessage ? { errorMessage: procRes.errorMessage } : {}),
         };
     }
@@ -586,31 +716,28 @@ export async function runAgyUsageOnce(options: AgyUsageRunOptions = {}): Promise
         return {
             ok: false,
             status: 'invalid_json',
-            trigger,
             summary: null,
             binaryPath: resolvedBinary.binaryPath,
             durationMs: elapsedMs,
             completedAtMs,
-            cooldownRemainingMs: 0,
             cachedFromAtMs: null,
-            ...scope,
+            cliAccountEmail: null,
             errorMessage: 'agy usage output was not valid JSON.',
         };
     }
 
+    const cliAccountEmail = extractCliAccountEmail(parsedJson);
     const summary = parseUserQuotaSummary(parsedJson);
-    if (!summary) {
+    if (!summary || !hasValidQuotaSummaryWindowFraction(summary)) {
         return {
             ok: false,
             status: 'unrecognized_schema',
-            trigger,
             summary: null,
             binaryPath: resolvedBinary.binaryPath,
             durationMs: elapsedMs,
             completedAtMs,
-            cooldownRemainingMs: 0,
             cachedFromAtMs: null,
-            ...scope,
+            cliAccountEmail,
             errorMessage: 'agy usage JSON did not contain recognizable quota groups.',
         };
     }
@@ -618,26 +745,59 @@ export async function runAgyUsageOnce(options: AgyUsageRunOptions = {}): Promise
     return {
         ok: true,
         status: 'ok',
-        trigger,
         summary,
         binaryPath: resolvedBinary.binaryPath,
         durationMs: elapsedMs,
         completedAtMs,
-        cooldownRemainingMs: 0,
         cachedFromAtMs: completedAtMs,
-        ...scope,
+        cliAccountEmail,
     };
+}
+
+function buildCallerScopedRunResult(
+    outcome: InternalAgyRunOutcome,
+    trigger: AgyUsageTrigger,
+    options: AgyUsageAccountContext,
+): AgyUsageRunResult {
+    const scope = resolveAgyUsageAccountScope({
+        ...options,
+        cliAccountEmail: outcome.cliAccountEmail ?? options.cliAccountEmail,
+    });
+    return {
+        ok: outcome.ok,
+        status: outcome.status,
+        trigger,
+        summary: cloneUserQuotaSummary(outcome.summary),
+        binaryPath: outcome.binaryPath,
+        durationMs: outcome.durationMs,
+        completedAtMs: outcome.completedAtMs,
+        cooldownRemainingMs: 0,
+        cachedFromAtMs: outcome.cachedFromAtMs,
+        ...scope,
+        ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+    };
+}
+
+/**
+ * Stateless single execution of `agy usage --json` (use `createAgyUsageCliRunner` for
+ * stateful single-flight deduplication and 5m / 10s cooldown enforcement).
+ */
+export async function runAgyUsageOnce(options: AgyUsageRunOptions = {}): Promise<AgyUsageRunResult> {
+    const trigger: AgyUsageTrigger = options.trigger === 'manual' ? 'manual' : 'auto_fallback';
+    const outcome = await executeAgyUsageCore(options);
+    return buildCallerScopedRunResult(outcome, trigger, options);
 }
 
 // ─── Stateful Single-Flight Runner with Cooldowns ────────────────────────────
 
 export class AgyUsageCliRunner {
     private readonly baseConfig: AgyUsageRunnerConfig;
-    private inFlightPromise: Promise<AgyUsageRunResult> | null = null;
+    private inFlightPromise: Promise<InternalAgyRunOutcome> | null = null;
     private lastAutoAttemptAtMs: number | null = null;
     private lastManualAttemptAtMs: number | null = null;
     private lastSuccessAtMs: number | null = null;
     private lastSuccessSummary: UserQuotaSummary | null = null;
+    private lastSuccessCliEmail: string | null = null;
     private lastStatus: AgyUsageStatusCode | null = null;
     private lastErrorMessage: string | undefined;
     private lastBinaryPath: string | null = null;
@@ -681,16 +841,12 @@ export class AgyUsageCliRunner {
         const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
             ? Math.round(options.nowMs)
             : (this.baseConfig.now ? this.baseConfig.now() : Date.now());
-        const scope = resolveAgyUsageAccountScope(options);
 
         // Single-flight deduplication: share active child process across concurrent callers
+        // while computing each caller's own isolated account scope on a fresh cloned summary.
         if (this.inFlightPromise) {
-            const shared = await this.inFlightPromise;
-            return {
-                ...shared,
-                trigger,
-                ...scope,
-            };
+            const sharedOutcome = await this.inFlightPromise;
+            return buildCallerScopedRunResult(sharedOutcome, trigger, options);
         }
 
         // Cooldown enforcement before spawning `agy`
@@ -701,11 +857,15 @@ export class AgyUsageCliRunner {
 
         if (activeCooldownRemaining > 0) {
             this.lastStatus = 'cooldown';
+            const scope = resolveAgyUsageAccountScope({
+                ...options,
+                cliAccountEmail: this.lastSuccessCliEmail ?? options.cliAccountEmail,
+            });
             return {
                 ok: false,
                 status: 'cooldown',
                 trigger,
-                summary: this.lastSuccessSummary,
+                summary: cloneUserQuotaSummary(this.lastSuccessSummary),
                 binaryPath: this.lastBinaryPath,
                 durationMs: 0,
                 completedAtMs: nowMs,
@@ -730,22 +890,23 @@ export class AgyUsageCliRunner {
             execFileImpl: options.execFileImpl ?? this.baseConfig.execFileImpl,
         };
 
-        const runPromise = runAgyUsageOnce(mergedOptions).finally(() => {
+        const runPromise = executeAgyUsageCore(mergedOptions).finally(() => {
             this.inFlightPromise = null;
         });
         this.inFlightPromise = runPromise;
 
-        const res = await runPromise;
-        this.lastStatus = res.status;
-        this.lastErrorMessage = res.errorMessage;
-        if (res.binaryPath) {
-            this.lastBinaryPath = res.binaryPath;
+        const outcome = await runPromise;
+        this.lastStatus = outcome.status;
+        this.lastErrorMessage = outcome.errorMessage;
+        if (outcome.binaryPath) {
+            this.lastBinaryPath = outcome.binaryPath;
         }
-        if (res.ok && res.summary) {
-            this.lastSuccessAtMs = res.completedAtMs;
-            this.lastSuccessSummary = res.summary;
+        if (outcome.ok && outcome.summary) {
+            this.lastSuccessAtMs = outcome.completedAtMs;
+            this.lastSuccessSummary = cloneUserQuotaSummary(outcome.summary);
+            this.lastSuccessCliEmail = outcome.cliAccountEmail;
         }
-        return res;
+        return buildCallerScopedRunResult(outcome, trigger, options);
     }
 
     resetCooldowns(): void {

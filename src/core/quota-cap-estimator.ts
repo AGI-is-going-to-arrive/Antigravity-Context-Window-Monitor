@@ -92,10 +92,19 @@ export const BASELINE_CHANGE_THRESHOLD_PCT = 0.15;
 export const CACHE_SHIFT_THRESHOLD = 0.20;
 
 /** Maximum deduplicated call IDs retained on an in-progress active cycle. */
-const MAX_ACTIVE_SEEN_CALL_IDS = 500;
+export const MAX_ACTIVE_SEEN_CALL_IDS = 10_000;
 
 /** Maximum compact ledger entries retained on an in-progress active cycle for 3-way merge idempotency. */
 const MAX_ACTIVE_LEDGER_ENTRIES = 500;
+
+/** Maximum folded call/entry IDs retained across `__rollup__` compactions on an active cycle. */
+const MAX_COMPACTED_CALL_IDS = 20_000;
+
+/** Maximum call IDs retained on a settled cycle for cross-host disjoint-drop settlement merge. */
+const MAX_SETTLED_CALL_IDS = 2_000;
+
+/** Maximum valid ECMAScript `Date` epoch timestamp (`±8.64e15` ms). */
+const MAX_VALID_DATE_EPOCH_MS = 8_640_000_000_000_000;
 
 export const QUOTA_CAP_DISCLAIMER_EN =
     'Reference API-equivalent estimate only: derived from local public/custom token rates divided by observed quota fraction burn; Google internal model/cache weights, dynamic capacity adjustments, or uncaptured multi-device usage may differ — not an official dollar limit or actual bill.';
@@ -156,6 +165,12 @@ export interface QuotaCapSettledCycle {
     outputSharePct: number | null;
     dominantModel: string | null;
     contaminated: QuotaCapContamination;
+    /** Normalized `[lowFrac, highFrac]` paired burn intervals for lossless cross-host disjoint merge. */
+    pairedIntervals?: Array<[number, number]>;
+    /** Deduplicated paired call/entry IDs retained for cross-host settlement deduplication. */
+    callIds?: string[];
+    /** Per-entry paired USD cost map for exact partial/disjoint cross-host settled merges. */
+    callCosts?: Record<string, number>;
 }
 
 export interface PinnedQuotaCapBaseline {
@@ -215,6 +230,16 @@ export interface QuotaCapActiveCycle {
     seenCallIds: string[];
     ledgerEntries: Record<string, QuotaCapLedgerEntry>;
     nextSeq: number;
+    /** Normalized `[lowFrac, highFrac]` quota intervals paired with local spend on this cycle. */
+    pairedIntervals?: Array<[number, number]>;
+    /** Normalized `[lowFrac, highFrac]` quota intervals attributed to offline/other-device/0%-freeze drops. */
+    unattributedIntervals?: Array<[number, number]>;
+    /** Deduplicated call/entry IDs folded into `ledgerEntries.__rollup__` so full-day replays never re-pair. */
+    compactedCallIds?: string[];
+    /** Highest `timestampMs` folded into `ledgerEntries.__rollup__`. */
+    compactedMaxTimestampMs?: number;
+    /** Watermark timestamp when `seenCallIds` or `compactedCallIds` exceeds bounded retention. */
+    evictedCallTimestampWatermarkMs?: number;
 }
 
 export interface QuotaCapPersistedState {
@@ -476,12 +501,24 @@ export function maskQuotaCapAccountLabel(account: string, privacyMasked = true):
     return `${trimmed.slice(0, 2)}***${trimmed.slice(-2)}`;
 }
 
+function sanitizeValidTimestampMs(value: unknown, fallback = 0): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return fallback;
+    }
+    const rounded = Math.round(value);
+    if (rounded <= 0 || rounded > MAX_VALID_DATE_EPOCH_MS) {
+        return fallback;
+    }
+    return Number.isNaN(new Date(rounded).getTime()) ? fallback : rounded;
+}
+
 export function parsePositiveResetEpochMs(
     resetTime?: string | null,
     resetEpoch?: number | null,
 ): number | null {
     if (typeof resetEpoch === 'number' && Number.isFinite(resetEpoch) && resetEpoch > 0) {
-        return Math.round(resetEpoch);
+        const validEpoch = sanitizeValidTimestampMs(resetEpoch, 0);
+        return validEpoch > 0 ? validEpoch : null;
     }
     if (typeof resetTime !== 'string') {
         return null;
@@ -491,10 +528,8 @@ export function parsePositiveResetEpochMs(
         return null;
     }
     const parsed = Date.parse(trimmed);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-        return null;
-    }
-    return Math.round(parsed);
+    const validParsed = sanitizeValidTimestampMs(parsed, 0);
+    return validParsed > 0 ? validParsed : null;
 }
 
 function clamp01(value: number): number {
@@ -502,6 +537,106 @@ function clamp01(value: number): number {
     if (value <= 0) { return 0; }
     if (value >= 1) { return 1; }
     return value;
+}
+
+function mergeBurnIntervals(
+    intervals: ReadonlyArray<readonly [number, number]>,
+): Array<[number, number]> {
+    const cleaned: Array<[number, number]> = [];
+    for (const item of intervals) {
+        if (!Array.isArray(item) || item.length < 2) { continue; }
+        const a = item[0];
+        const b = item[1];
+        if (typeof a !== 'number' || typeof b !== 'number' || !Number.isFinite(a) || !Number.isFinite(b)) {
+            continue;
+        }
+        const lo = clamp01(Math.min(a, b));
+        const hi = clamp01(Math.max(a, b));
+        if (hi - lo > 1e-12) {
+            cleaned.push([normalizeZero(lo), normalizeZero(hi)]);
+        }
+    }
+    if (cleaned.length <= 1) {
+        return cleaned;
+    }
+    cleaned.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const out: Array<[number, number]> = [cleaned[0]];
+    for (let i = 1; i < cleaned.length; i++) {
+        const cur = out[out.length - 1];
+        const next = cleaned[i];
+        if (next[0] <= cur[1] + 1e-12) {
+            cur[1] = normalizeZero(Math.max(cur[1], next[1]));
+        } else {
+            out.push([next[0], next[1]]);
+        }
+    }
+    return out;
+}
+
+function subtractBurnIntervals(
+    source: ReadonlyArray<readonly [number, number]>,
+    subtract: ReadonlyArray<readonly [number, number]>,
+): Array<[number, number]> {
+    let remaining = mergeBurnIntervals(source);
+    const cuts = mergeBurnIntervals(subtract);
+    if (remaining.length === 0 || cuts.length === 0) {
+        return remaining;
+    }
+    for (const [cutLo, cutHi] of cuts) {
+        const next: Array<[number, number]> = [];
+        for (const [lo, hi] of remaining) {
+            if (cutHi <= lo + 1e-12 || cutLo >= hi - 1e-12) {
+                next.push([lo, hi]);
+                continue;
+            }
+            if (cutLo > lo + 1e-12) {
+                next.push([lo, normalizeZero(cutLo)]);
+            }
+            if (cutHi < hi - 1e-12) {
+                next.push([normalizeZero(cutHi), hi]);
+            }
+        }
+        remaining = next;
+        if (remaining.length === 0) { break; }
+    }
+    return mergeBurnIntervals(remaining);
+}
+
+function sumBurnIntervals(intervals: ReadonlyArray<readonly [number, number]>): number {
+    let sum = 0;
+    for (const [lo, hi] of mergeBurnIntervals(intervals)) {
+        if (hi > lo) {
+            sum += hi - lo;
+        }
+    }
+    return clamp01(normalizeZero(sum));
+}
+
+function normalizeBurnIntervalsField(raw: unknown): Array<[number, number]> | undefined {
+    if (!Array.isArray(raw)) {
+        return undefined;
+    }
+    const tuples: Array<[number, number]> = [];
+    for (const item of raw) {
+        if (Array.isArray(item) && item.length >= 2 && typeof item[0] === 'number' && typeof item[1] === 'number') {
+            tuples.push([item[0], item[1]]);
+        }
+    }
+    return mergeBurnIntervals(tuples);
+}
+
+function appendPairedBurnInterval(active: QuotaCapActiveCycle, fromFrac: number, toFrac: number): void {
+    const lo = clamp01(Math.min(fromFrac, toFrac));
+    const hi = clamp01(Math.max(fromFrac, toFrac));
+    if (hi - lo <= 1e-12) { return; }
+    active.pairedIntervals = mergeBurnIntervals([...(active.pairedIntervals ?? []), [lo, hi]]);
+}
+
+function appendUnattributedBurnInterval(active: QuotaCapActiveCycle, fromFrac: number, toFrac: number): void {
+    const lo = clamp01(Math.min(fromFrac, toFrac));
+    const hi = clamp01(Math.max(fromFrac, toFrac));
+    if (hi - lo <= 1e-12) { return; }
+    active.unattributedIntervals = mergeBurnIntervals([...(active.unattributedIntervals ?? []), [lo, hi]]);
 }
 
 function normalizeRatio01(value: number | null | undefined): number | null {
@@ -731,12 +866,26 @@ function sumLedgerEntriesByPhase(
     };
 }
 
-function clearLedgerPhase(active: QuotaCapActiveCycle, phase: 'pending' | 'plateau'): void {
+function clearLedgerPhase(active: QuotaCapActiveCycle, phase: 'pending' | 'plateau'): boolean {
+    let removed = false;
     for (const [id, entry] of Object.entries(active.ledgerEntries)) {
         if (entry.phase === phase) {
             delete active.ledgerEntries[id];
+            removed = true;
         }
     }
+    return removed;
+}
+
+function expireStalePendingEntries(active: QuotaCapActiveCycle, nowMs: number): boolean {
+    let expiredAny = false;
+    for (const [id, entry] of Object.entries(active.ledgerEntries)) {
+        if (entry.phase === 'pending' && (nowMs - entry.timestampMs) > LS_CACHE_LAG_GRACE_MS) {
+            delete active.ledgerEntries[id];
+            expiredAny = true;
+        }
+    }
+    return expiredAny;
 }
 
 function promoteLedgerPhaseToPaired(active: QuotaCapActiveCycle, phase: 'pending' | 'plateau'): void {
@@ -747,6 +896,36 @@ function promoteLedgerPhaseToPaired(active: QuotaCapActiveCycle, phase: 'pending
     }
 }
 
+function normalizeFoldedEntryKey(entryKey: string): string {
+    return entryKey.startsWith('call:') ? entryKey.slice(5) : entryKey;
+}
+
+function recordCompactedIds(active: QuotaCapActiveCycle, foldedKeys: readonly string[], maxFoldedTs: number): void {
+    if (foldedKeys.length === 0) { return; }
+    const existing = active.compactedCallIds ?? [];
+    const set = new Set<string>(existing);
+    for (const rawKey of foldedKeys) {
+        const clean = normalizeFoldedEntryKey(rawKey).trim();
+        if (clean) {
+            set.add(clean);
+        }
+    }
+    let next = [...set];
+    if (maxFoldedTs > 0) {
+        active.compactedMaxTimestampMs = Math.max(active.compactedMaxTimestampMs ?? 0, maxFoldedTs);
+    }
+    if (next.length > MAX_COMPACTED_CALL_IDS) {
+        next = next.slice(next.length - MAX_COMPACTED_CALL_IDS);
+        if (maxFoldedTs > 0) {
+            active.evictedCallTimestampWatermarkMs = Math.max(
+                active.evictedCallTimestampWatermarkMs ?? 0,
+                maxFoldedTs,
+            );
+        }
+    }
+    active.compactedCallIds = next;
+}
+
 function compactLedgerIfNeeded(active: QuotaCapActiveCycle): void {
     const keys = Object.keys(active.ledgerEntries);
     if (keys.length <= MAX_ACTIVE_LEDGER_ENTRIES) {
@@ -754,7 +933,7 @@ function compactLedgerIfNeeded(active: QuotaCapActiveCycle): void {
     }
     const pairedKeys = keys
         .filter(k => active.ledgerEntries[k]?.phase === 'paired' && k !== '__rollup__')
-        .sort((a, b) => (active.ledgerEntries[a].timestampMs - active.ledgerEntries[b].timestampMs));
+        .sort((a, b) => (active.ledgerEntries[a].timestampMs - active.ledgerEntries[b].timestampMs) || a.localeCompare(b));
     const excess = keys.length - MAX_ACTIVE_LEDGER_ENTRIES + 1;
     const toFold = pairedKeys.slice(0, Math.max(0, excess));
     if (toFold.length === 0) {
@@ -774,8 +953,10 @@ function compactLedgerIfNeeded(active: QuotaCapActiveCycle): void {
         phase: 'paired',
     };
     rollup.modelCosts = rollup.modelCosts ?? {};
+    let maxFoldedTs = 0;
     for (const k of toFold) {
         const e = active.ledgerEntries[k];
+        maxFoldedTs = Math.max(maxFoldedTs, e.timestampMs);
         rollup.timestampMs = Math.max(rollup.timestampMs, e.timestampMs);
         rollup.costUsd = normalizeZero(rollup.costUsd + e.costUsd);
         rollup.pricedCalls += e.pricedCalls;
@@ -795,16 +976,71 @@ function compactLedgerIfNeeded(active: QuotaCapActiveCycle): void {
         delete active.ledgerEntries[k];
     }
     active.ledgerEntries.__rollup__ = rollup;
+    recordCompactedIds(active, toFold, maxFoldedTs);
 }
 
-function appendSeenCallId(active: QuotaCapActiveCycle, callId: string): void {
-    if (!callId || active.seenCallIds.includes(callId)) {
-        return;
+function appendSeenCallId(
+    active: QuotaCapActiveCycle,
+    callId: string,
+    seenLookup?: Set<string>,
+    timestampMs?: number,
+): boolean {
+    const clean = callId.trim();
+    if (!clean) {
+        return false;
     }
-    active.seenCallIds.push(callId);
+    if (seenLookup ? seenLookup.has(clean) : active.seenCallIds.includes(clean)) {
+        return false;
+    }
+    active.seenCallIds.push(clean);
+    seenLookup?.add(clean);
     if (active.seenCallIds.length > MAX_ACTIVE_SEEN_CALL_IDS) {
         active.seenCallIds.splice(0, active.seenCallIds.length - MAX_ACTIVE_SEEN_CALL_IDS);
+        if (typeof timestampMs === 'number' && Number.isFinite(timestampMs) && timestampMs > 0) {
+            active.evictedCallTimestampWatermarkMs = Math.max(
+                active.evictedCallTimestampWatermarkMs ?? 0,
+                Math.min(Math.round(timestampMs), active.compactedMaxTimestampMs ?? Math.round(timestampMs)),
+            );
+        }
     }
+    return true;
+}
+
+function collectSettledCallMetadata(active: QuotaCapActiveCycle): {
+    pairedIntervals?: Array<[number, number]>;
+    callIds?: string[];
+    callCosts?: Record<string, number>;
+} {
+    const pairedIntervals = active.pairedIntervals && active.pairedIntervals.length > 0
+        ? mergeBurnIntervals(active.pairedIntervals)
+        : undefined;
+    const callIdsSet = new Set<string>();
+    const callCosts: Record<string, number> = {};
+    for (const id of active.compactedCallIds ?? []) {
+        if (id) { callIdsSet.add(id); }
+    }
+    for (const [entryKey, entry] of Object.entries(active.ledgerEntries)) {
+        if (entry.phase !== 'paired') { continue; }
+        if (entryKey === '__rollup__') {
+            if (entry.costUsd > 0) {
+                callCosts.__rollup__ = normalizeZero(entry.costUsd);
+            }
+            continue;
+        }
+        const normId = normalizeFoldedEntryKey(entryKey);
+        if (normId) {
+            callIdsSet.add(normId);
+            if (Object.keys(callCosts).length < MAX_SETTLED_CALL_IDS) {
+                callCosts[normId] = normalizeZero(entry.costUsd);
+            }
+        }
+    }
+    const callIds = [...callIdsSet].slice(-MAX_SETTLED_CALL_IDS);
+    return {
+        ...(pairedIntervals && pairedIntervals.length > 0 ? { pairedIntervals } : {}),
+        ...(callIds.length > 0 ? { callIds } : {}),
+        ...(Object.keys(callCosts).length > 0 ? { callCosts } : {}),
+    };
 }
 
 function buildSettledCycleFromActive(
@@ -823,12 +1059,21 @@ function buildSettledCycleFromActive(
     if (!Number.isFinite(impliedCapUsd) || impliedCapUsd <= 0) {
         return null;
     }
+    const safeSettledAt = sanitizeValidTimestampMs(
+        settledAtMs,
+        sanitizeValidTimestampMs(active.lastObservedAtMs, sanitizeValidTimestampMs(active.startedAtMs, Date.now())),
+    );
+    const safeResetEpoch = sanitizeValidTimestampMs(active.resetEpoch, safeSettledAt);
+    if (safeResetEpoch <= 0) {
+        return null;
+    }
     const mix = computeCycleMixMetrics(active);
     const confidence: 'preliminary' | 'calibrated' =
         active.pairedBurnFraction >= CALIBRATED_BURN_THRESHOLD ? 'calibrated' : 'preliminary';
+    const meta = collectSettledCallMetadata(active);
     return {
-        resetEpoch: active.resetEpoch ?? settledAtMs,
-        settledAtMs,
+        resetEpoch: safeResetEpoch,
+        settledAtMs: safeSettledAt,
         pairedCostUsd: normalizeZero(active.pairedCostUsd),
         pairedBurnFraction: normalizeZero(active.pairedBurnFraction),
         impliedCapUsd,
@@ -837,11 +1082,88 @@ function buildSettledCycleFromActive(
         outputSharePct: mix.outputSharePct,
         dominantModel: mix.dominantModel,
         contaminated: active.contaminated,
+        ...meta,
     };
 }
 
 function getHistoryLimitForWindow(window: QuotaCapWindow): number {
     return window === '7d' ? MAX_7D_CYCLE_HISTORY : MAX_5H_CYCLE_HISTORY;
+}
+
+function mergeTwoSameEpochSettledCycles(
+    prev: QuotaCapSettledCycle,
+    cand: QuotaCapSettledCycle,
+): QuotaCapSettledCycle {
+    if (JSON.stringify(prev) === JSON.stringify(cand)) {
+        return cloneSettledCycle(prev);
+    }
+    const prevIntervals = prev.pairedIntervals && prev.pairedIntervals.length > 0 ? prev.pairedIntervals : null;
+    const candIntervals = cand.pairedIntervals && cand.pairedIntervals.length > 0 ? cand.pairedIntervals : null;
+    const prevIds = prev.callIds && prev.callIds.length > 0 ? prev.callIds : null;
+    const candIds = cand.callIds && cand.callIds.length > 0 ? cand.callIds : null;
+
+    if (prevIntervals && candIntervals && prevIds && candIds) {
+        const unionIntervals = mergeBurnIntervals([...prevIntervals, ...candIntervals]);
+        const unionBurn = sumBurnIntervals(unionIntervals);
+        const prevSet = new Set(prevIds);
+        const candSet = new Set(candIds);
+        const allIds = [...new Set([...prevIds, ...candIds])];
+        const strictlyDisjoint = prevIds.every(id => !candSet.has(id));
+
+        let mergedCostUsd: number | null = null;
+        let mergedCosts: Record<string, number> | undefined;
+        if (prev.callCosts && cand.callCosts && !prev.callCosts.__rollup__ && !cand.callCosts.__rollup__) {
+            mergedCosts = {};
+            let sum = 0;
+            for (const id of allIds) {
+                const c = Math.max(prev.callCosts[id] ?? 0, cand.callCosts[id] ?? 0);
+                if (Object.keys(mergedCosts).length < MAX_SETTLED_CALL_IDS) {
+                    mergedCosts[id] = normalizeZero(c);
+                }
+                sum += c;
+            }
+            mergedCostUsd = normalizeZero(sum);
+        } else if (strictlyDisjoint) {
+            mergedCostUsd = normalizeZero(prev.pairedCostUsd + cand.pairedCostUsd);
+        } else if (prevIds.every(id => candSet.has(id))) {
+            mergedCostUsd = normalizeZero(cand.pairedCostUsd);
+            mergedCosts = cand.callCosts ? { ...cand.callCosts } : undefined;
+        } else if (candIds.every(id => prevSet.has(id))) {
+            mergedCostUsd = normalizeZero(prev.pairedCostUsd);
+            mergedCosts = prev.callCosts ? { ...prev.callCosts } : undefined;
+        }
+
+        if (mergedCostUsd !== null && mergedCostUsd > 0 && unionBurn >= PRELIMINARY_BURN_THRESHOLD) {
+            const impliedCapUsd = normalizeZero(mergedCostUsd / unionBurn);
+            if (Number.isFinite(impliedCapUsd) && impliedCapUsd > 0) {
+                const primary = cand.pairedCostUsd >= prev.pairedCostUsd ? cand : prev;
+                const secondary = primary === cand ? prev : cand;
+                return cloneSettledCycle({
+                    resetEpoch: Math.max(prev.resetEpoch, cand.resetEpoch),
+                    settledAtMs: Math.max(prev.settledAtMs, cand.settledAtMs),
+                    pairedCostUsd: mergedCostUsd,
+                    pairedBurnFraction: unionBurn,
+                    impliedCapUsd,
+                    confidence: unionBurn >= CALIBRATED_BURN_THRESHOLD ? 'calibrated' : 'preliminary',
+                    cacheHitPct: primary.cacheHitPct ?? secondary.cacheHitPct,
+                    outputSharePct: primary.outputSharePct ?? secondary.outputSharePct,
+                    dominantModel: primary.dominantModel ?? secondary.dominantModel,
+                    contaminated: prev.contaminated || cand.contaminated,
+                    pairedIntervals: unionIntervals,
+                    callIds: allIds.slice(-MAX_SETTLED_CALL_IDS),
+                    ...(mergedCosts ? { callCosts: mergedCosts } : {}),
+                });
+            }
+        }
+    }
+
+    const preferCandidate =
+        cand.pairedBurnFraction > prev.pairedBurnFraction
+        || (cand.pairedBurnFraction === prev.pairedBurnFraction && cand.pairedCostUsd > prev.pairedCostUsd)
+        || (cand.pairedBurnFraction === prev.pairedBurnFraction
+            && cand.pairedCostUsd === prev.pairedCostUsd
+            && cand.settledAtMs > prev.settledAtMs);
+    return cloneSettledCycle(preferCandidate ? cand : prev);
 }
 
 function mergeAndBoundSettledCycles(
@@ -850,10 +1172,11 @@ function mergeAndBoundSettledCycles(
 ): QuotaCapSettledCycle[] {
     const byEpoch = new Map<number, QuotaCapSettledCycle>();
     for (const c of cycles) {
+        if (!c) { continue; }
+        const safeEpoch = sanitizeValidTimestampMs(c.resetEpoch, 0);
+        const safeSettledAt = sanitizeValidTimestampMs(c.settledAtMs, safeEpoch);
         if (
-            !c
-            || typeof c.resetEpoch !== 'number'
-            || !Number.isFinite(c.resetEpoch)
+            safeEpoch <= 0
             || typeof c.pairedBurnFraction !== 'number'
             || c.pairedBurnFraction < PRELIMINARY_BURN_THRESHOLD
             || typeof c.pairedCostUsd !== 'number'
@@ -864,20 +1187,30 @@ function mergeAndBoundSettledCycles(
         ) {
             continue;
         }
-        const prev = byEpoch.get(c.resetEpoch);
-        if (!prev) {
-            byEpoch.set(c.resetEpoch, cloneSettledCycle(c));
+        const normalizedCand: QuotaCapSettledCycle = {
+            ...c,
+            resetEpoch: safeEpoch,
+            settledAtMs: safeSettledAt,
+        };
+        let matchedKey: number | null = byEpoch.has(safeEpoch) ? safeEpoch : null;
+        if (matchedKey === null) {
+            for (const existingEpoch of byEpoch.keys()) {
+                if (Math.abs(existingEpoch - safeEpoch) <= RESET_EPOCH_JITTER_TOLERANCE_MS) {
+                    matchedKey = existingEpoch;
+                    break;
+                }
+            }
+        }
+        if (matchedKey === null) {
+            byEpoch.set(safeEpoch, cloneSettledCycle(normalizedCand));
             continue;
         }
-        const preferCandidate =
-            c.pairedBurnFraction > prev.pairedBurnFraction
-            || (c.pairedBurnFraction === prev.pairedBurnFraction && c.pairedCostUsd > prev.pairedCostUsd)
-            || (c.pairedBurnFraction === prev.pairedBurnFraction
-                && c.pairedCostUsd === prev.pairedCostUsd
-                && c.settledAtMs > prev.settledAtMs);
-        if (preferCandidate) {
-            byEpoch.set(c.resetEpoch, cloneSettledCycle(c));
+        const prev = byEpoch.get(matchedKey)!;
+        const merged = mergeTwoSameEpochSettledCycles(prev, normalizedCand);
+        if (merged.resetEpoch !== matchedKey) {
+            byEpoch.delete(matchedKey);
         }
+        byEpoch.set(merged.resetEpoch, merged);
     }
     const sorted = [...byEpoch.values()].sort(
         (a, b) => a.resetEpoch - b.resetEpoch || a.settledAtMs - b.settledAtMs,
@@ -1140,6 +1473,7 @@ interface ExtractedIntervalActivity {
     pricedCalls: number;
     unpricedCalls: number;
     totalLocalCalls: number;
+    stateMutated: boolean;
 }
 
 function createFreshActiveCycle(params: {
@@ -1180,6 +1514,8 @@ function createFreshActiveCycle(params: {
         seenCallIds: [],
         ledgerEntries: {},
         nextSeq: 1,
+        pairedIntervals: [],
+        unattributedIntervals: [],
     };
 }
 
@@ -1188,6 +1524,8 @@ export class QuotaCapEstimator {
     private settledCycles = new Map<string, QuotaCapSettledCycle[]>();
     private pinnedBaselines = new Map<string, PinnedQuotaCapBaseline>();
     private unpinnedTombstones = new Map<string, number>();
+    /** In-memory live observation watermark per series so no-op 5s polls never dirty persisted state. */
+    private runtimeLastObservedAtMs = new Map<string, number>();
 
     constructor(initialState?: QuotaCapPersistedState | Record<string, unknown> | null) {
         if (initialState) {
@@ -1210,9 +1548,10 @@ export class QuotaCapEstimator {
             window: input.window,
         });
         const { seriesKey, window } = resolvedKey;
-        const nowMs = typeof input.observedAtMs === 'number' && Number.isFinite(input.observedAtMs)
+        const rawNowMs = typeof input.observedAtMs === 'number' && Number.isFinite(input.observedAtMs)
             ? Math.round(input.observedAtMs)
             : Date.now();
+        const nowMs = sanitizeValidTimestampMs(rawNowMs, Date.now());
 
         if (
             typeof input.remainingFraction !== 'number'
@@ -1229,12 +1568,24 @@ export class QuotaCapEstimator {
 
         // Guard #6: Detect quota window reset rollover before extracting new-cycle calls
         if (active) {
+            // Ignore out-of-order observations belonging to an already-superseded older reset epoch
+            if (
+                resetEpoch !== null
+                && active.resetEpoch !== null
+                && (active.resetEpoch - resetEpoch) > RESET_EPOCH_JITTER_TOLERANCE_MS
+            ) {
+                return active;
+            }
+
             const resetAdvanced =
                 resetEpoch !== null
                 && active.resetEpoch !== null
                 && (resetEpoch - active.resetEpoch) > RESET_EPOCH_JITTER_TOLERANCE_MS;
+            // Gate `fractionJumpedUp` strictly on missing `resetEpoch` on at least one side so a stale
+            // peer LS reading with the SAME `resetEpoch` never settles the active cycle or unfreezes 0%.
             const fractionJumpedUp =
-                (observedFraction - active.monotonicFraction) >= RESET_RECOVERY_JUMP_THRESHOLD;
+                (resetEpoch === null || active.resetEpoch === null)
+                && (observedFraction - active.monotonicFraction) >= RESET_RECOVERY_JUMP_THRESHOLD;
             const returnedToUntouchedPreWindow =
                 active.monotonicFraction < 1
                 && observedFraction === 1
@@ -1242,6 +1593,8 @@ export class QuotaCapEstimator {
                 && active.resetEpoch !== null;
 
             if (resetAdvanced || fractionJumpedUp || returnedToUntouchedPreWindow) {
+                const prevLiveObs = this.runtimeLastObservedAtMs.get(seriesKey) ?? active.lastObservedAtMs;
+                const rolloverGapMs = nowMs - prevLiveObs;
                 this.settleActiveCycleInternal(seriesKey, window, active, nowMs);
                 active = undefined;
                 return this.initializeCycleOnObservation({
@@ -1250,7 +1603,8 @@ export class QuotaCapEstimator {
                     resetEpoch,
                     nowMs,
                     input,
-                    knownFreshResetTransition: true,
+                    // Do not pair `1 - observedFraction` across a >2h offline sleep spanning a rollover
+                    knownFreshResetTransition: rolloverGapMs <= OFFLINE_GAP_MS,
                 });
             }
         }
@@ -1266,25 +1620,37 @@ export class QuotaCapEstimator {
             });
         }
 
+        const prevLiveObs = this.runtimeLastObservedAtMs.get(seriesKey) ?? active.lastObservedAtMs;
+        const gapMs = nowMs - prevLiveObs;
+        this.runtimeLastObservedAtMs.set(seriesKey, Math.max(prevLiveObs, nowMs));
+
+        let epochMutated = false;
         // Update resetEpoch when an untouched 1.0 window starts ticking or experiences tiny (<60s) server jitter
         if (resetEpoch !== null) {
             if (active.resetEpoch === null) {
                 active.resetEpoch = resetEpoch;
-            } else if (Math.abs(resetEpoch - active.resetEpoch) <= RESET_EPOCH_JITTER_TOLERANCE_MS) {
-                active.resetEpoch = Math.max(active.resetEpoch, resetEpoch);
+                epochMutated = true;
+            } else if (
+                Math.abs(resetEpoch - active.resetEpoch) <= RESET_EPOCH_JITTER_TOLERANCE_MS
+                && resetEpoch > active.resetEpoch
+            ) {
+                active.resetEpoch = resetEpoch;
+                epochMutated = true;
             }
         }
 
-        const gapMs = nowMs - active.lastObservedAtMs;
-        active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
-
         // Guard #4a: Offline gap (> 2h) — re-anchor watermark and discard pre-gap pending buffers
         if (gapMs > OFFLINE_GAP_MS) {
-            const nextMonotonic = Math.min(active.monotonicFraction, observedFraction);
-            const gapDrop = Math.max(0, active.monotonicFraction - nextMonotonic);
-            active.unattributedBurnFraction = normalizeZero(active.unattributedBurnFraction + gapDrop);
+            const prevMonotonic = active.monotonicFraction;
+            const nextMonotonic = Math.min(prevMonotonic, observedFraction);
+            const gapDrop = Math.max(0, prevMonotonic - nextMonotonic);
+            if (gapDrop > 0) {
+                active.unattributedBurnFraction = clamp01(normalizeZero(active.unattributedBurnFraction + gapDrop));
+                appendUnattributedBurnInterval(active, nextMonotonic, prevMonotonic);
+            }
             active.monotonicFraction = nextMonotonic;
             active.offlineGapCount += 1;
+            active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
             clearLedgerPhase(active, 'pending');
             clearLedgerPhase(active, 'plateau');
             if (nextMonotonic <= 0) {
@@ -1292,42 +1658,62 @@ export class QuotaCapEstimator {
             }
             // Record call IDs seen on the wakeup tick so they aren't re-processed later, without mis-pairing across >2h gap
             if (Array.isArray(input.calls)) {
+                const seenSet = new Set<string>(active.seenCallIds);
                 for (const c of input.calls) {
-                    if (c.callId) { appendSeenCallId(active, c.callId); }
+                    if (c?.callId) { appendSeenCallId(active, c.callId, seenSet, c.timestampMs); }
                 }
             }
             return active;
         }
 
         const activity = this.extractActivityForActive(active, input, nowMs);
-        if (activity.totalLocalCalls > 0 || activity.totalCostUsd > 0) {
+        const hasNewLocalActivity = activity.totalLocalCalls > 0 || activity.totalCostUsd > 0;
+        if (hasNewLocalActivity) {
             active.lastLocalActivityAtMs = nowMs;
         }
 
         // Guard #3: 0% AI-Credit Overage Hard Freeze — freeze immediately when remainingFraction <= 0
         if (active.frozenAtZero || observedFraction <= 0) {
+            const wasFrozen = active.frozenAtZero;
+            if (!wasFrozen && active.monotonicFraction > 0) {
+                const unpaidZeroDrop = normalizeZero(active.monotonicFraction);
+                active.unattributedBurnFraction = clamp01(normalizeZero(active.unattributedBurnFraction + unpaidZeroDrop));
+                appendUnattributedBurnInterval(active, 0, active.monotonicFraction);
+            }
             active.monotonicFraction = 0;
             active.frozenAtZero = true;
-            clearLedgerPhase(active, 'pending');
-            clearLedgerPhase(active, 'plateau');
-            active.overageIgnoredCostUsd = normalizeZero(active.overageIgnoredCostUsd + activity.totalCostUsd);
+            const clearedPending = clearLedgerPhase(active, 'pending');
+            const clearedPlateau = clearLedgerPhase(active, 'plateau');
+            if (activity.totalCostUsd > 0) {
+                active.overageIgnoredCostUsd = normalizeZero(active.overageIgnoredCostUsd + activity.totalCostUsd);
+            }
+            if (!wasFrozen || epochMutated || activity.stateMutated || hasNewLocalActivity || clearedPending || clearedPlateau) {
+                active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
+            }
             return active;
         }
 
         // Guard #1: Monotonic min(remainingFraction) within (account, pool, window, resetEpoch)
-        const effectiveFraction = Math.min(active.monotonicFraction, observedFraction);
-        const rawDrop = normalizeZero(Math.max(0, active.monotonicFraction - effectiveFraction));
+        const prevMonotonic = active.monotonicFraction;
+        const effectiveFraction = Math.min(prevMonotonic, observedFraction);
+        const rawDrop = normalizeZero(Math.max(0, prevMonotonic - effectiveFraction));
 
         // Guard #2: 100% Initial Plateau handling
-        if (active.monotonicFraction === 1 && !active.postPlateauAnchored) {
+        if (prevMonotonic === 1 && !active.postPlateauAnchored) {
             if (effectiveFraction === 1) {
-                if (active.anchoredFromFreshReset) {
+                let insertedAny = false;
+                if (active.anchoredFromFreshReset && activity.entries.length > 0) {
                     this.insertLedgerEntries(active, activity.entries, 'plateau');
+                    insertedAny = true;
+                }
+                if (epochMutated || activity.stateMutated || hasNewLocalActivity || insertedAny) {
+                    active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
                 }
                 return active;
             }
 
             // Leaving 1.0 plateau (`effectiveFraction < 1`)
+            active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
             if (active.anchoredFromFreshReset) {
                 const plateau = sumLedgerEntriesByPhase(active, 'plateau');
                 const combinedCost = normalizeZero(plateau.costUsd + activity.totalCostUsd);
@@ -1337,7 +1723,8 @@ export class QuotaCapEstimator {
                     // Guard #4b: Unattributed drop from 1.0 with zero local activity
                     active.monotonicFraction = effectiveFraction;
                     if (rawDrop >= OTHER_DEVICE_DROP_THRESHOLD) {
-                        active.unattributedBurnFraction = normalizeZero(active.unattributedBurnFraction + rawDrop);
+                        active.unattributedBurnFraction = clamp01(normalizeZero(active.unattributedBurnFraction + rawDrop));
+                        appendUnattributedBurnInterval(active, effectiveFraction, 1);
                     }
                     return active;
                 }
@@ -1345,7 +1732,8 @@ export class QuotaCapEstimator {
                 promoteLedgerPhaseToPaired(active, 'plateau');
                 this.insertLedgerEntries(active, activity.entries, 'paired');
                 active.monotonicFraction = effectiveFraction;
-                active.pairedBurnFraction = normalizeZero(active.pairedBurnFraction + rawDrop);
+                appendPairedBurnInterval(active, effectiveFraction, 1);
+                active.pairedBurnFraction = clamp01(normalizeZero(active.pairedBurnFraction + rawDrop));
                 active.lastPairedAtMs = nowMs;
                 recomputeActiveAggregatesFromLedger(active);
                 return active;
@@ -1361,16 +1749,18 @@ export class QuotaCapEstimator {
         }
 
         // Steady-state active window (`0 < monotonicFraction < 1` or `postPlateauAnchored`)
+        const expiredPending = expireStalePendingEntries(active, nowMs);
         if (rawDrop === 0) {
-            this.insertLedgerEntries(active, activity.entries, 'pending');
+            if (activity.entries.length > 0) {
+                this.insertLedgerEntries(active, activity.entries, 'pending');
+            }
+            if (epochMutated || activity.stateMutated || hasNewLocalActivity || expiredPending || activity.entries.length > 0) {
+                active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
+            }
             return active;
         }
 
-        // `rawDrop > 0`: expire stale pending buffer if older than LS_CACHE_LAG_GRACE_MS
-        const pendingBefore = sumLedgerEntriesByPhase(active, 'pending');
-        if (pendingBefore.latestTs !== null && (nowMs - pendingBefore.latestTs) > LS_CACHE_LAG_GRACE_MS) {
-            clearLedgerPhase(active, 'pending');
-        }
+        active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
         const pending = sumLedgerEntriesByPhase(active, 'pending');
         const combinedCost = normalizeZero(pending.costUsd + activity.totalCostUsd);
         const combinedCalls = pending.totalCalls + activity.totalLocalCalls;
@@ -1385,9 +1775,11 @@ export class QuotaCapEstimator {
 
             active.monotonicFraction = effectiveFraction;
             if (withinLocalTailSettle) {
-                active.pairedBurnFraction = normalizeZero(active.pairedBurnFraction + rawDrop);
+                appendPairedBurnInterval(active, effectiveFraction, prevMonotonic);
+                active.pairedBurnFraction = clamp01(normalizeZero(active.pairedBurnFraction + rawDrop));
             } else {
-                active.unattributedBurnFraction = normalizeZero(active.unattributedBurnFraction + rawDrop);
+                appendUnattributedBurnInterval(active, effectiveFraction, prevMonotonic);
+                active.unattributedBurnFraction = clamp01(normalizeZero(active.unattributedBurnFraction + rawDrop));
             }
             return active;
         }
@@ -1395,7 +1787,8 @@ export class QuotaCapEstimator {
         promoteLedgerPhaseToPaired(active, 'pending');
         this.insertLedgerEntries(active, activity.entries, 'paired');
         active.monotonicFraction = effectiveFraction;
-        active.pairedBurnFraction = normalizeZero(active.pairedBurnFraction + rawDrop);
+        appendPairedBurnInterval(active, effectiveFraction, prevMonotonic);
+        active.pairedBurnFraction = clamp01(normalizeZero(active.pairedBurnFraction + rawDrop));
         active.lastPairedAtMs = nowMs;
         recomputeActiveAggregatesFromLedger(active);
         return active;
@@ -1412,6 +1805,7 @@ export class QuotaCapEstimator {
         }
         const settled = this.settleActiveCycleInternal(seriesKey, window, active, settledAtMs);
         this.activeCycles.delete(seriesKey);
+        this.runtimeLastObservedAtMs.delete(seriesKey);
         return settled;
     }
 
@@ -1743,9 +2137,11 @@ export class QuotaCapEstimator {
         this.settledCycles.clear();
         this.pinnedBaselines.clear();
         this.unpinnedTombstones.clear();
+        this.runtimeLastObservedAtMs.clear();
         const normalized = normalizePersistedState(raw);
         for (const [k, v] of Object.entries(normalized.activeCycles)) {
             this.activeCycles.set(k, v);
+            this.runtimeLastObservedAtMs.set(k, v.lastObservedAtMs);
         }
         for (const [k, list] of Object.entries(normalized.settledCycles)) {
             if (list.length > 0) {
@@ -1773,6 +2169,7 @@ export class QuotaCapEstimator {
         knownFreshResetTransition: boolean;
     }): QuotaCapActiveCycle {
         const { seriesKey, observedFraction, resetEpoch, nowMs, input, knownFreshResetTransition } = params;
+        this.runtimeLastObservedAtMs.set(seriesKey, nowMs);
 
         // Guard #3: Attached at <= 0 -> immediate freeze
         if (observedFraction <= 0) {
@@ -1833,11 +2230,13 @@ export class QuotaCapEstimator {
             const initialDrop = normalizeZero(1 - observedFraction);
             if (act.totalLocalCalls > 0 || act.totalCostUsd > 0) {
                 this.insertLedgerEntries(cycle, act.entries, 'paired');
+                appendPairedBurnInterval(cycle, observedFraction, 1);
                 cycle.pairedBurnFraction = initialDrop;
                 cycle.lastPairedAtMs = nowMs;
                 recomputeActiveAggregatesFromLedger(cycle);
             } else if (initialDrop >= OTHER_DEVICE_DROP_THRESHOLD) {
                 cycle.anchorFraction = observedFraction;
+                appendUnattributedBurnInterval(cycle, observedFraction, 1);
                 cycle.unattributedBurnFraction = initialDrop;
             }
         }
@@ -1867,8 +2266,12 @@ export class QuotaCapEstimator {
         entries: readonly QuotaCapLedgerEntry[],
         phase: 'paired' | 'pending' | 'plateau',
     ): void {
+        const compactedSet = active.compactedCallIds && active.compactedCallIds.length > 0
+            ? new Set(active.compactedCallIds)
+            : null;
         for (const entry of entries) {
-            if (active.ledgerEntries[entry.id]) {
+            const normKey = normalizeFoldedEntryKey(entry.id);
+            if (active.ledgerEntries[entry.id] || compactedSet?.has(normKey) || compactedSet?.has(entry.id)) {
                 continue;
             }
             active.ledgerEntries[entry.id] = {
@@ -1884,14 +2287,20 @@ export class QuotaCapEstimator {
         input: QuotaCapObservationInput,
         nowMs: number,
     ): ExtractedIntervalActivity {
+        const seenLookup = new Set<string>(active.seenCallIds);
+        const compactedLookup = new Set<string>(active.compactedCallIds ?? []);
+        let stateMutated = false;
+
         // Guard #5: Whole-interval BYOK / custom model exclusion
         if (input.isCustomModel || isCustomModelForQuotaCap(input.dominantModelHint)) {
             if (Array.isArray(input.calls)) {
                 for (const c of input.calls) {
-                    if (c.callId) { appendSeenCallId(active, c.callId); }
+                    if (c?.callId && appendSeenCallId(active, c.callId, seenLookup, c.timestampMs)) {
+                        stateMutated = true;
+                    }
                 }
             }
-            return { entries: [], totalCostUsd: 0, pricedCalls: 0, unpricedCalls: 0, totalLocalCalls: 0 };
+            return { entries: [], totalCostUsd: 0, pricedCalls: 0, unpricedCalls: 0, totalLocalCalls: 0, stateMutated };
         }
 
         const entries: QuotaCapLedgerEntry[] = [];
@@ -1899,26 +2308,41 @@ export class QuotaCapEstimator {
         let pricedCalls = 0;
         let unpricedCalls = 0;
 
-        // 1. Per-call items (idempotently deduplicated via `callId`)
+        // 1. Per-call items (idempotently deduplicated via `callId` + compactedCallIds + eviction watermark)
         if (Array.isArray(input.calls)) {
             for (let i = 0; i < input.calls.length; i++) {
                 const call = input.calls[i];
                 if (!call) { continue; }
                 if (call.isCustomModel || isCustomModelForQuotaCap(call.model, call.label)) {
-                    if (call.callId) { appendSeenCallId(active, call.callId); }
+                    if (call.callId && appendSeenCallId(active, call.callId, seenLookup, call.timestampMs)) {
+                        stateMutated = true;
+                    }
                     continue;
                 }
-                if (typeof call.timestampMs === 'number' && Number.isFinite(call.timestampMs)) {
-                    if (call.timestampMs < active.startedAtMs - RESET_EPOCH_JITTER_TOLERANCE_MS) {
+                const hasValidCallTs = typeof call.timestampMs === 'number' && Number.isFinite(call.timestampMs);
+                if (hasValidCallTs) {
+                    if (call.timestampMs! < active.startedAtMs - RESET_EPOCH_JITTER_TOLERANCE_MS) {
+                        continue;
+                    }
+                    if (
+                        active.evictedCallTimestampWatermarkMs !== undefined
+                        && call.timestampMs! <= active.evictedCallTimestampWatermarkMs
+                    ) {
                         continue;
                     }
                 }
                 const cleanCallId = typeof call.callId === 'string' ? call.callId.trim() : '';
                 if (cleanCallId) {
-                    if (active.seenCallIds.includes(cleanCallId) || active.ledgerEntries[`call:${cleanCallId}`]) {
+                    if (
+                        seenLookup.has(cleanCallId)
+                        || compactedLookup.has(cleanCallId)
+                        || active.ledgerEntries[`call:${cleanCallId}`]
+                    ) {
                         continue;
                     }
-                    appendSeenCallId(active, cleanCallId);
+                    if (appendSeenCallId(active, cleanCallId, seenLookup, call.timestampMs)) {
+                        stateMutated = true;
+                    }
                 }
 
                 const hasFiniteCost = typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0;
@@ -1935,9 +2359,7 @@ export class QuotaCapEstimator {
 
                 entries.push({
                     id: entryId,
-                    timestampMs: typeof call.timestampMs === 'number' && Number.isFinite(call.timestampMs)
-                        ? Math.round(call.timestampMs)
-                        : nowMs,
+                    timestampMs: hasValidCallTs ? Math.round(call.timestampMs!) : nowMs,
                     costUsd: cost,
                     pricedCalls: pCalls,
                     unpricedCalls: uCalls,
@@ -1951,6 +2373,7 @@ export class QuotaCapEstimator {
                 totalCostUsd += cost;
                 pricedCalls += pCalls;
                 unpricedCalls += uCalls;
+                stateMutated = true;
             }
         }
 
@@ -1986,7 +2409,7 @@ export class QuotaCapEstimator {
             const obsId = typeof input.observationId === 'string' && input.observationId.trim()
                 ? `obs:${input.observationId.trim()}`
                 : `int:${nowMs}:${active.nextSeq++}`;
-            if (!active.ledgerEntries[obsId]) {
+            if (!active.ledgerEntries[obsId] && !compactedLookup.has(obsId)) {
                 const modelCosts: Record<string, number> = {};
                 if (input.modelCostsDelta) {
                     for (const [m, c] of Object.entries(input.modelCostsDelta)) {
@@ -2016,12 +2439,22 @@ export class QuotaCapEstimator {
                 totalCostUsd += rawDeltaCost;
                 pricedCalls += derivedPricedCalls;
                 unpricedCalls += rawUnpriced;
+                stateMutated = true;
             }
         } else {
             // Still record standalone mix hints if passed on an observation without separate spend delta
-            if (cacheHint !== null) { active.explicitCacheHitPct = cacheHint; }
-            if (outputHint !== null) { active.explicitOutputSharePct = outputHint; }
-            if (modelHint) { active.dominantModelHint = modelHint; }
+            if (cacheHint !== null && active.explicitCacheHitPct !== cacheHint) {
+                active.explicitCacheHitPct = cacheHint;
+                stateMutated = true;
+            }
+            if (outputHint !== null && active.explicitOutputSharePct !== outputHint) {
+                active.explicitOutputSharePct = outputHint;
+                stateMutated = true;
+            }
+            if (modelHint && active.dominantModelHint !== modelHint) {
+                active.dominantModelHint = modelHint;
+                stateMutated = true;
+            }
         }
 
         return {
@@ -2030,6 +2463,7 @@ export class QuotaCapEstimator {
             pricedCalls,
             unpricedCalls,
             totalLocalCalls: pricedCalls + unpricedCalls,
+            stateMutated,
         };
     }
 }
@@ -2049,9 +2483,29 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function cloneSettledCycle(c: QuotaCapSettledCycle): QuotaCapSettledCycle {
+    const safeEpoch = sanitizeValidTimestampMs(c.resetEpoch, 0);
+    const safeSettledAt = sanitizeValidTimestampMs(c.settledAtMs, safeEpoch);
+    const pairedIntervals = c.pairedIntervals && c.pairedIntervals.length > 0
+        ? mergeBurnIntervals(c.pairedIntervals)
+        : undefined;
+    const callIds = Array.isArray(c.callIds) && c.callIds.length > 0
+        ? c.callIds.filter((s): s is string => typeof s === 'string' && s.length > 0).slice(-MAX_SETTLED_CALL_IDS)
+        : undefined;
+    let callCosts: Record<string, number> | undefined;
+    if (isPlainObject(c.callCosts)) {
+        const cleaned: Record<string, number> = {};
+        for (const [id, val] of Object.entries(c.callCosts)) {
+            if (id && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+                cleaned[id] = normalizeZero(val);
+            }
+        }
+        if (Object.keys(cleaned).length > 0) {
+            callCosts = cleaned;
+        }
+    }
     return {
-        resetEpoch: c.resetEpoch,
-        settledAtMs: c.settledAtMs,
+        resetEpoch: safeEpoch,
+        settledAtMs: safeSettledAt,
         pairedCostUsd: normalizeZero(c.pairedCostUsd),
         pairedBurnFraction: normalizeZero(c.pairedBurnFraction),
         impliedCapUsd: normalizeZero(c.impliedCapUsd),
@@ -2060,6 +2514,9 @@ function cloneSettledCycle(c: QuotaCapSettledCycle): QuotaCapSettledCycle {
         outputSharePct: normalizeRatio01(c.outputSharePct),
         dominantModel: typeof c.dominantModel === 'string' && c.dominantModel.trim() ? c.dominantModel.trim() : null,
         contaminated: c.contaminated === 'partial_unpriced' ? 'partial_unpriced' : null,
+        ...(pairedIntervals && pairedIntervals.length > 0 ? { pairedIntervals } : {}),
+        ...(callIds && callIds.length > 0 ? { callIds } : {}),
+        ...(callCosts ? { callCosts } : {}),
     };
 }
 
@@ -2076,6 +2533,9 @@ function cloneActiveCycle(a: QuotaCapActiveCycle): QuotaCapActiveCycle {
         modelCosts: { ...(a.modelCosts ?? {}) },
         seenCallIds: [...(a.seenCallIds ?? [])],
         ledgerEntries,
+        ...(a.pairedIntervals ? { pairedIntervals: a.pairedIntervals.map(([lo, hi]): [number, number] => [lo, hi]) } : {}),
+        ...(a.unattributedIntervals ? { unattributedIntervals: a.unattributedIntervals.map(([lo, hi]): [number, number] => [lo, hi]) } : {}),
+        ...(a.compactedCallIds && a.compactedCallIds.length > 0 ? { compactedCallIds: [...a.compactedCallIds] } : {}),
     };
 }
 
@@ -2087,15 +2547,10 @@ function normalizeActiveCycleRecord(raw: unknown): QuotaCapActiveCycle | null {
     const monotonic = typeof raw.monotonicFraction === 'number' && Number.isFinite(raw.monotonicFraction)
         ? clamp01(raw.monotonicFraction)
         : anchor;
-    const resetEpoch = typeof raw.resetEpoch === 'number' && Number.isFinite(raw.resetEpoch) && raw.resetEpoch > 0
-        ? Math.round(raw.resetEpoch)
-        : null;
-    const startedAtMs = typeof raw.startedAtMs === 'number' && Number.isFinite(raw.startedAtMs)
-        ? Math.round(raw.startedAtMs)
-        : 0;
-    const lastObservedAtMs = typeof raw.lastObservedAtMs === 'number' && Number.isFinite(raw.lastObservedAtMs)
-        ? Math.round(raw.lastObservedAtMs)
-        : startedAtMs;
+    const rawEpoch = typeof raw.resetEpoch === 'number' ? sanitizeValidTimestampMs(raw.resetEpoch, 0) : 0;
+    const resetEpoch = rawEpoch > 0 ? rawEpoch : null;
+    const startedAtMs = sanitizeValidTimestampMs(raw.startedAtMs, 0);
+    const lastObservedAtMs = sanitizeValidTimestampMs(raw.lastObservedAtMs, startedAtMs);
 
     const ledgerEntries: Record<string, QuotaCapLedgerEntry> = {};
     if (isPlainObject(raw.ledgerEntries)) {
@@ -2112,7 +2567,7 @@ function normalizeActiveCycleRecord(raw: unknown): QuotaCapActiveCycle | null {
             }
             ledgerEntries[id] = {
                 id,
-                timestampMs: typeof val.timestampMs === 'number' && Number.isFinite(val.timestampMs) ? Math.round(val.timestampMs) : startedAtMs,
+                timestampMs: sanitizeValidTimestampMs(val.timestampMs, startedAtMs),
                 costUsd: safeNonNegFloat(val.costUsd),
                 pricedCalls: safeNonNegInt(val.pricedCalls),
                 unpricedCalls: safeNonNegInt(val.unpricedCalls),
@@ -2141,17 +2596,23 @@ function normalizeActiveCycleRecord(raw: unknown): QuotaCapActiveCycle | null {
     const seenCallIds = Array.isArray(raw.seenCallIds)
         ? raw.seenCallIds.filter((s): s is string => typeof s === 'string' && s.length > 0).slice(-MAX_ACTIVE_SEEN_CALL_IDS)
         : [];
+    const compactedCallIds = Array.isArray(raw.compactedCallIds)
+        ? [...new Set(raw.compactedCallIds.filter((s): s is string => typeof s === 'string' && s.length > 0))].slice(-MAX_COMPACTED_CALL_IDS)
+        : undefined;
+    const compactedMaxTs = sanitizeValidTimestampMs(raw.compactedMaxTimestampMs, 0);
+    const evictedWatermarkTs = sanitizeValidTimestampMs(raw.evictedCallTimestampWatermarkMs, 0);
+    const pairedIntervals = normalizeBurnIntervalsField(raw.pairedIntervals);
+    const unattributedIntervals = normalizeBurnIntervalsField(raw.unattributedIntervals);
+
+    const localActTs = sanitizeValidTimestampMs(raw.lastLocalActivityAtMs, -1);
+    const pairedAtTs = sanitizeValidTimestampMs(raw.lastPairedAtMs, -1);
 
     const cycle: QuotaCapActiveCycle = {
         resetEpoch,
         startedAtMs,
         lastObservedAtMs,
-        lastLocalActivityAtMs: typeof raw.lastLocalActivityAtMs === 'number' && Number.isFinite(raw.lastLocalActivityAtMs)
-            ? Math.round(raw.lastLocalActivityAtMs)
-            : null,
-        lastPairedAtMs: typeof raw.lastPairedAtMs === 'number' && Number.isFinite(raw.lastPairedAtMs)
-            ? Math.round(raw.lastPairedAtMs)
-            : null,
+        lastLocalActivityAtMs: localActTs > 0 ? localActTs : null,
+        lastPairedAtMs: pairedAtTs > 0 ? pairedAtTs : null,
         anchorFraction: anchor,
         monotonicFraction: monotonic,
         anchoredFromFreshReset: Boolean(raw.anchoredFromFreshReset),
@@ -2176,6 +2637,11 @@ function normalizeActiveCycleRecord(raw: unknown): QuotaCapActiveCycle | null {
         seenCallIds,
         ledgerEntries,
         nextSeq: Math.max(1, safeNonNegInt(raw.nextSeq) || 1),
+        ...(pairedIntervals !== undefined ? { pairedIntervals } : {}),
+        ...(unattributedIntervals !== undefined ? { unattributedIntervals } : {}),
+        ...(compactedCallIds && compactedCallIds.length > 0 ? { compactedCallIds } : {}),
+        ...(compactedMaxTs > 0 ? { compactedMaxTimestampMs: compactedMaxTs } : {}),
+        ...(evictedWatermarkTs > 0 ? { evictedCallTimestampWatermarkMs: evictedWatermarkTs } : {}),
     };
 
     if (Object.keys(ledgerEntries).length > 0) {
@@ -2189,13 +2655,12 @@ function normalizePinnedBaselineRecord(raw: unknown): PinnedQuotaCapBaseline | n
     if (typeof raw.impliedCapUsd !== 'number' || !Number.isFinite(raw.impliedCapUsd) || raw.impliedCapUsd <= 0) {
         return null;
     }
-    const pinnedAtMs = typeof raw.pinnedAtMs === 'number' && Number.isFinite(raw.pinnedAtMs)
-        ? Math.round(raw.pinnedAtMs)
-        : 0;
+    const pinnedAtMs = sanitizeValidTimestampMs(raw.pinnedAtMs, 0);
+    const resetEpochVal = sanitizeValidTimestampMs(raw.resetEpoch, 0);
     return {
         impliedCapUsd: normalizeZero(raw.impliedCapUsd),
         pinnedAtMs,
-        ...(typeof raw.resetEpoch === 'number' && Number.isFinite(raw.resetEpoch) ? { resetEpoch: Math.round(raw.resetEpoch) } : {}),
+        ...(resetEpochVal > 0 ? { resetEpoch: resetEpochVal } : {}),
         ...(raw.cacheHitPct != null ? { cacheHitPct: normalizeRatio01(raw.cacheHitPct as number) } : {}),
         ...(raw.outputSharePct != null ? { outputSharePct: normalizeRatio01(raw.outputSharePct as number) } : {}),
         ...(typeof raw.dominantModel === 'string' && raw.dominantModel.trim() ? { dominantModel: raw.dominantModel.trim() } : {}),
@@ -2232,18 +2697,38 @@ export function normalizePersistedState(
             if (!parsedKey || !Array.isArray(list)) { continue; }
             const validList = list
                 .filter(isPlainObject)
-                .map((item): QuotaCapSettledCycle => ({
-                    resetEpoch: typeof item.resetEpoch === 'number' && Number.isFinite(item.resetEpoch) ? Math.round(item.resetEpoch) : 0,
-                    settledAtMs: typeof item.settledAtMs === 'number' && Number.isFinite(item.settledAtMs) ? Math.round(item.settledAtMs) : 0,
-                    pairedCostUsd: safeNonNegFloat(item.pairedCostUsd),
-                    pairedBurnFraction: safeNonNegFloat(item.pairedBurnFraction),
-                    impliedCapUsd: safeNonNegFloat(item.impliedCapUsd),
-                    confidence: item.confidence === 'calibrated' ? 'calibrated' : 'preliminary',
-                    cacheHitPct: normalizeRatio01(item.cacheHitPct as number | null | undefined),
-                    outputSharePct: normalizeRatio01(item.outputSharePct as number | null | undefined),
-                    dominantModel: typeof item.dominantModel === 'string' && item.dominantModel.trim() ? item.dominantModel.trim() : null,
-                    contaminated: item.contaminated === 'partial_unpriced' ? 'partial_unpriced' : null,
-                }));
+                .map((item): QuotaCapSettledCycle => {
+                    const pairedIntervals = normalizeBurnIntervalsField(item.pairedIntervals);
+                    const callIds = Array.isArray(item.callIds)
+                        ? item.callIds.filter((s): s is string => typeof s === 'string' && s.length > 0).slice(-MAX_SETTLED_CALL_IDS)
+                        : undefined;
+                    let callCosts: Record<string, number> | undefined;
+                    if (isPlainObject(item.callCosts)) {
+                        const cleaned: Record<string, number> = {};
+                        for (const [cid, cv] of Object.entries(item.callCosts)) {
+                            if (cid && typeof cv === 'number' && Number.isFinite(cv) && cv >= 0) {
+                                cleaned[cid] = normalizeZero(cv);
+                            }
+                        }
+                        if (Object.keys(cleaned).length > 0) { callCosts = cleaned; }
+                    }
+                    const safeEpoch = sanitizeValidTimestampMs(item.resetEpoch, 0);
+                    return {
+                        resetEpoch: safeEpoch,
+                        settledAtMs: sanitizeValidTimestampMs(item.settledAtMs, safeEpoch),
+                        pairedCostUsd: safeNonNegFloat(item.pairedCostUsd),
+                        pairedBurnFraction: safeNonNegFloat(item.pairedBurnFraction),
+                        impliedCapUsd: safeNonNegFloat(item.impliedCapUsd),
+                        confidence: item.confidence === 'calibrated' ? 'calibrated' : 'preliminary',
+                        cacheHitPct: normalizeRatio01(item.cacheHitPct as number | null | undefined),
+                        outputSharePct: normalizeRatio01(item.outputSharePct as number | null | undefined),
+                        dominantModel: typeof item.dominantModel === 'string' && item.dominantModel.trim() ? item.dominantModel.trim() : null,
+                        contaminated: item.contaminated === 'partial_unpriced' ? 'partial_unpriced' : null,
+                        ...(pairedIntervals && pairedIntervals.length > 0 ? { pairedIntervals } : {}),
+                        ...(callIds && callIds.length > 0 ? { callIds } : {}),
+                        ...(callCosts ? { callCosts } : {}),
+                    };
+                });
             const bounded = mergeAndBoundSettledCycles(validList, parsedKey.window);
             if (bounded.length > 0) {
                 settledCycles[parsedKey.seriesKey] = bounded;
@@ -2266,8 +2751,9 @@ export function normalizePersistedState(
     if (isPlainObject(raw.unpinnedTombstones)) {
         for (const [k, ts] of Object.entries(raw.unpinnedTombstones)) {
             const parsedKey = parseQuotaCapSeriesKey(k);
-            if (parsedKey && typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
-                unpinnedTombstones[parsedKey.seriesKey] = Math.round(ts);
+            const validTomb = sanitizeValidTimestampMs(ts, 0);
+            if (parsedKey && validTomb > 0) {
+                unpinnedTombstones[parsedKey.seriesKey] = validTomb;
             }
         }
     }
@@ -2302,18 +2788,106 @@ function mergeSameEpochActiveCycles(
     ours: QuotaCapActiveCycle,
     theirs: QuotaCapActiveCycle,
 ): QuotaCapActiveCycle {
+    if (deepEqualJson(ours, theirs)) {
+        return cloneActiveCycle(ours);
+    }
+    if (base && deepEqualJson(base, ours)) {
+        return cloneActiveCycle(theirs);
+    }
+    if (base && deepEqualJson(base, theirs)) {
+        return cloneActiveCycle(ours);
+    }
+
     const frozenAtZero = ours.frozenAtZero || theirs.frozenAtZero || Math.min(ours.monotonicFraction, theirs.monotonicFraction) <= 0;
     const monotonicFraction = frozenAtZero ? 0 : Math.min(ours.monotonicFraction, theirs.monotonicFraction);
     const anchorFraction = (ours.anchoredFromFreshReset || theirs.anchoredFromFreshReset)
         ? Math.max(ours.anchorFraction, theirs.anchorFraction)
         : Math.min(ours.anchorFraction, theirs.anchorFraction);
 
+    // Reconcile `__rollup__` + `compactedCallIds` before merging `ledgerEntries` so compacted
+    // entries on one host are NEVER double-counted alongside uncompacted `call:<id>` rows on a peer!
+    const oCompacted = new Set<string>(ours.compactedCallIds ?? []);
+    const tCompacted = new Set<string>(theirs.compactedCallIds ?? []);
+    const oRollup = ours.ledgerEntries.__rollup__;
+    const tRollup = theirs.ledgerEntries.__rollup__;
+    const mergedCompactedSet = new Set<string>();
     const mergedLedger: Record<string, QuotaCapLedgerEntry> = {};
+
+    if (oRollup && tRollup) {
+        const oTotalCalls = oRollup.pricedCalls + oRollup.unpricedCalls;
+        const tTotalCalls = tRollup.pricedCalls + tRollup.unpricedCalls;
+        const [winAct, winRollup, winFolded, otherAct, otherRollup, otherFolded] =
+            (oTotalCalls > tTotalCalls || (oTotalCalls === tTotalCalls && oRollup.costUsd >= tRollup.costUsd))
+                ? [ours, oRollup, oCompacted, theirs, tRollup, tCompacted]
+                : [theirs, tRollup, tCompacted, ours, oRollup, oCompacted];
+
+        const rollupCopy: QuotaCapLedgerEntry = {
+            ...winRollup,
+            ...(winRollup.modelCosts ? { modelCosts: { ...winRollup.modelCosts } } : {}),
+        };
+        for (const fid of winFolded) { mergedCompactedSet.add(fid); }
+
+        // Check for any IDs folded only in `otherFolded` that `winAct` doesn't still hold in `ledgerEntries`
+        const extraOnlyInOtherRollup = [...otherFolded].filter(fid =>
+            !mergedCompactedSet.has(fid)
+            && !winAct.ledgerEntries[`call:${fid}`]
+            && !winAct.ledgerEntries[fid],
+        );
+        if (extraOnlyInOtherRollup.length > 0) {
+            const bRollup = base?.ledgerEntries.__rollup__;
+            const bFolded = new Set<string>(base?.compactedCallIds ?? []);
+            const otherMinusExtraMatchesBase = bRollup
+                && bFolded.size > 0
+                && [...otherFolded].filter(fid => !extraOnlyInOtherRollup.includes(fid)).every(fid => bFolded.has(fid))
+                && [...bFolded].every(fid => otherFolded.has(fid) && !extraOnlyInOtherRollup.includes(fid));
+            if (otherMinusExtraMatchesBase && bRollup) {
+                rollupCopy.costUsd = normalizeZero(rollupCopy.costUsd + Math.max(0, otherRollup.costUsd - bRollup.costUsd));
+                rollupCopy.pricedCalls += Math.max(0, otherRollup.pricedCalls - bRollup.pricedCalls);
+                rollupCopy.unpricedCalls += Math.max(0, otherRollup.unpricedCalls - bRollup.unpricedCalls);
+                rollupCopy.inputTokens += Math.max(0, otherRollup.inputTokens - bRollup.inputTokens);
+                rollupCopy.outputTokens += Math.max(0, otherRollup.outputTokens - bRollup.outputTokens);
+                rollupCopy.cacheReadTokens += Math.max(0, otherRollup.cacheReadTokens - bRollup.cacheReadTokens);
+                rollupCopy.cacheCreationTokens += Math.max(0, otherRollup.cacheCreationTokens - bRollup.cacheCreationTokens);
+                rollupCopy.timestampMs = Math.max(rollupCopy.timestampMs, otherRollup.timestampMs);
+                for (const fid of extraOnlyInOtherRollup) { mergedCompactedSet.add(fid); }
+            } else {
+                // Recover from `base.ledgerEntries` if available
+                for (const fid of extraOnlyInOtherRollup) {
+                    const fromBase = base?.ledgerEntries[`call:${fid}`] ?? base?.ledgerEntries[fid];
+                    if (fromBase && fromBase.phase === 'paired') {
+                        rollupCopy.costUsd = normalizeZero(rollupCopy.costUsd + fromBase.costUsd);
+                        rollupCopy.pricedCalls += fromBase.pricedCalls;
+                        rollupCopy.unpricedCalls += fromBase.unpricedCalls;
+                        rollupCopy.inputTokens += fromBase.inputTokens;
+                        rollupCopy.outputTokens += fromBase.outputTokens;
+                        rollupCopy.cacheReadTokens += fromBase.cacheReadTokens;
+                        rollupCopy.cacheCreationTokens += fromBase.cacheCreationTokens;
+                        rollupCopy.timestampMs = Math.max(rollupCopy.timestampMs, fromBase.timestampMs);
+                        mergedCompactedSet.add(fid);
+                    }
+                }
+            }
+        }
+        mergedLedger.__rollup__ = rollupCopy;
+        void otherAct;
+    } else if (oRollup) {
+        mergedLedger.__rollup__ = { ...oRollup, ...(oRollup.modelCosts ? { modelCosts: { ...oRollup.modelCosts } } : {}) };
+        for (const fid of oCompacted) { mergedCompactedSet.add(fid); }
+    } else if (tRollup) {
+        mergedLedger.__rollup__ = { ...tRollup, ...(tRollup.modelCosts ? { modelCosts: { ...tRollup.modelCosts } } : {}) };
+        for (const fid of tCompacted) { mergedCompactedSet.add(fid); }
+    }
+
     const allEntryIds = new Set([
         ...Object.keys(ours.ledgerEntries),
         ...Object.keys(theirs.ledgerEntries),
     ]);
     for (const id of allEntryIds) {
+        if (id === '__rollup__') { continue; }
+        const normFoldKey = normalizeFoldedEntryKey(id);
+        if (mergedCompactedSet.has(normFoldKey) || mergedCompactedSet.has(id)) {
+            continue;
+        }
         const oEntry = ours.ledgerEntries[id];
         const tEntry = theirs.ledgerEntries[id];
         const bEntry = base?.ledgerEntries[id];
@@ -2361,25 +2935,50 @@ function mergeSameEpochActiveCycles(
 
     const seenSet = new Set<string>([...ours.seenCallIds, ...theirs.seenCallIds]);
     const seenCallIds = [...seenSet].slice(-MAX_ACTIVE_SEEN_CALL_IDS);
-
-    // Compute pairedBurnFraction & unattributedBurnFraction with exact conservation:
-    // Proven paired burn on an active host (e.g. App) always supersedes unattributed burn
-    // recorded by a concurrent idle sibling host (e.g. idle IDE) for the same quota drop.
-    const totalDropFromAnchor = Math.max(0, normalizeZero(anchorFraction - monotonicFraction));
-    const maxUnattributed = Math.max(ours.unattributedBurnFraction, theirs.unattributedBurnFraction);
-    const maxPairedBurn = Math.max(ours.pairedCostUsd > 0 || ours.pricedCallCount > 0 || ours.unpricedCallCount > 0 ? ours.pairedBurnFraction : 0,
-        theirs.pairedCostUsd > 0 || theirs.pricedCallCount > 0 || theirs.unpricedCallCount > 0 ? theirs.pairedBurnFraction : 0,
-        ours.pairedBurnFraction,
-        theirs.pairedBurnFraction);
-    const conservedUnattributed = clamp01(Math.min(maxUnattributed, Math.max(0, totalDropFromAnchor - maxPairedBurn)));
-    const mergedPairedBurn = clamp01(
-        Math.max(
-            maxPairedBurn,
-            (ours.pairedCostUsd > 0 && theirs.pairedCostUsd > 0)
-                ? Math.max(0, totalDropFromAnchor - conservedUnattributed)
-                : maxPairedBurn,
-        ),
+    const mergedCompactedList = [...mergedCompactedSet].slice(-MAX_COMPACTED_CALL_IDS);
+    const mergedCompactedMaxTs = Math.max(ours.compactedMaxTimestampMs ?? 0, theirs.compactedMaxTimestampMs ?? 0);
+    const mergedEvictedWatermarkTs = Math.max(
+        ours.evictedCallTimestampWatermarkMs ?? 0,
+        theirs.evictedCallTimestampWatermarkMs ?? 0,
     );
+
+    // Compute pairedBurnFraction & unattributedBurnFraction with exact interval conservation:
+    // - When interval histories are present, union `pairedIntervals` across hosts so cross-host
+    //   disjoint drops (e.g. App 90%->80%, IDE 80%->70%) sum to exact 20% paired burn, while
+    //   proven paired burn on any host subtracts out idle unattributed burn for that slice.
+    const totalDropFromAnchor = Math.max(0, normalizeZero(anchorFraction - monotonicFraction));
+    let mergedPairedIntervals: Array<[number, number]> | undefined;
+    let mergedUnattributedIntervals: Array<[number, number]> | undefined;
+    let mergedPairedBurn: number;
+    let mergedUnattributedBurn: number;
+
+    if (ours.pairedIntervals !== undefined && theirs.pairedIntervals !== undefined) {
+        mergedPairedIntervals = mergeBurnIntervals([...ours.pairedIntervals, ...theirs.pairedIntervals]);
+        const rawUnattrib = mergeBurnIntervals([
+            ...(ours.unattributedIntervals ?? []),
+            ...(theirs.unattributedIntervals ?? []),
+        ]);
+        mergedUnattributedIntervals = subtractBurnIntervals(rawUnattrib, mergedPairedIntervals);
+        mergedPairedBurn = sumBurnIntervals(mergedPairedIntervals);
+        mergedUnattributedBurn = sumBurnIntervals(mergedUnattributedIntervals);
+    } else {
+        const maxUnattributed = Math.max(ours.unattributedBurnFraction, theirs.unattributedBurnFraction);
+        const maxPairedBurn = Math.max(
+            ours.pairedBurnFraction,
+            theirs.pairedBurnFraction,
+        );
+        const canInferDisjointFromTotal = !frozenAtZero && ours.pairedCostUsd > 0 && theirs.pairedCostUsd > 0;
+        const conservedUnattributed = clamp01(Math.min(maxUnattributed, Math.max(0, totalDropFromAnchor - maxPairedBurn)));
+        mergedPairedBurn = clamp01(
+            Math.max(
+                maxPairedBurn,
+                canInferDisjointFromTotal
+                    ? Math.max(0, totalDropFromAnchor - conservedUnattributed)
+                    : maxPairedBurn,
+            ),
+        );
+        mergedUnattributedBurn = clamp01(Math.min(maxUnattributed, Math.max(0, totalDropFromAnchor - mergedPairedBurn)));
+    }
 
     const merged: QuotaCapActiveCycle = {
         resetEpoch: ours.resetEpoch !== null && theirs.resetEpoch !== null
@@ -2396,7 +2995,7 @@ function mergeSameEpochActiveCycles(
         frozenAtZero,
         pairedCostUsd: Math.max(ours.pairedCostUsd, theirs.pairedCostUsd),
         pairedBurnFraction: mergedPairedBurn,
-        unattributedBurnFraction: clamp01(Math.min(maxUnattributed, Math.max(0, totalDropFromAnchor - mergedPairedBurn))),
+        unattributedBurnFraction: mergedUnattributedBurn,
         offlineGapCount: Math.max(ours.offlineGapCount, theirs.offlineGapCount),
         overageIgnoredCostUsd: Math.max(ours.overageIgnoredCostUsd, theirs.overageIgnoredCostUsd),
         pricedCallCount: Math.max(ours.pricedCallCount, theirs.pricedCallCount),
@@ -2419,6 +3018,11 @@ function mergeSameEpochActiveCycles(
         seenCallIds,
         ledgerEntries: mergedLedger,
         nextSeq: Math.max(ours.nextSeq, theirs.nextSeq),
+        ...(mergedPairedIntervals !== undefined ? { pairedIntervals: mergedPairedIntervals } : {}),
+        ...(mergedUnattributedIntervals !== undefined ? { unattributedIntervals: mergedUnattributedIntervals } : {}),
+        ...(mergedCompactedList.length > 0 ? { compactedCallIds: mergedCompactedList } : {}),
+        ...(mergedCompactedMaxTs > 0 ? { compactedMaxTimestampMs: mergedCompactedMaxTs } : {}),
+        ...(mergedEvictedWatermarkTs > 0 ? { evictedCallTimestampWatermarkMs: mergedEvictedWatermarkTs } : {}),
     };
 
     if (Object.keys(mergedLedger).length > 0) {
@@ -2450,6 +3054,10 @@ export function mergeQuotaCapState3Way(
     const bState = base ? normalizePersistedState(base) : undefined;
     const oState = normalizePersistedState(ours);
     const tState = normalizePersistedState(theirs);
+
+    if (deepEqualJson(oState, tState)) {
+        return oState;
+    }
 
     const mergedSettled: Record<string, QuotaCapSettledCycle[]> = {};
     const mergedActive: Record<string, QuotaCapActiveCycle> = {};

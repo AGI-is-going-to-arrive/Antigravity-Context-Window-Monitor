@@ -170,6 +170,37 @@ function isIncompleteInFlightCallStub(call: GMCallEntry): boolean {
 }
 
 /**
+ * Detect whether the trailing call on an actively running (`CASCADE_RUN_STATUS_RUNNING`) conversation
+ * is still streaming in-flight and lacks completion signals (`stopReason` / `streamingSeconds` / `hasError`),
+ * preventing `nostep` fingerprint rewinds or premature partial-token snapshots (Issue #89 / #7).
+ */
+function shouldDeferInFlightTrailingCall(call: GMCallEntry): boolean {
+    if (isIncompleteInFlightCallStub(call)) {
+        return true;
+    }
+    if (call.hasError) {
+        return false;
+    }
+    const rawStop = typeof call.stopReason === 'string' ? call.stopReason.trim() : '';
+    const hasFinalStopReason = Boolean(rawStop) && !/UNSPECIFIED/i.test(rawStop);
+    if (hasFinalStopReason || (call.streamingSeconds || 0) > 0) {
+        return false;
+    }
+    // Defer input-only prefill frames where output tokens have not begun streaming yet
+    if (call.outputTokens <= 0 && call.thinkingTokens <= 0 && call.responseTokens <= 0) {
+        return true;
+    }
+    // Defer `nostep` execution calls while RUNNING because `computeGMCallFingerprint` embeds
+    // token counts and would trigger a false BRANCH REWIND once `stepIndices` or final tokens arrive.
+    // Step-qualified `exec:<id>|step:<s>` calls carry a stable identity and reconcile upward deltas via
+    // `DailyLedger.reconcileRecordedCalls`.
+    if (call.executionId && extractValidStepAnchor(call.stepIndices) === null) {
+        return true;
+    }
+    return false;
+}
+
+/**
  * Compute right-to-left minimum valid `createdAt` timestamp (ms) across `calls`.
  * Undated calls (`createdAt === ''`) cannot have occurred after a later dated call in the
  * same conversation, preventing week-old undated calls from leaking into today's ledger/summary.
@@ -772,7 +803,7 @@ export class GMTracker {
                     trajectoryId: t.trajectoryId,
                     totalSteps: t.stepCount,
                     calls,
-                    lifetimeCalls: Math.max(cached?.lifetimeCalls ?? cached?.calls.length ?? 0, calls.length),
+                    lifetimeCalls: calls.length,
                     coveredSteps,
                     coverageRate: t.stepCount > 0 ? coveredSteps / t.stepCount : 0,
                     checkpointSummaries: finalCPs,
@@ -1448,16 +1479,23 @@ export class GMTracker {
         return result;
     }
 
-    /** Authoritative observations can fill metadata/price gaps in already-recorded calls. */
+    /** Authoritative observations can fill metadata/price/streaming gaps in already-recorded calls. */
     getLedgerReconciliationEntries(): LedgerCallEntry[] {
         const entries: LedgerCallEntry[] = [];
         for (const [id, conversation] of this._cache) {
+            const execCounts = new Map<string, number>();
             conversation.calls.forEach((call, index) => {
+                let execStepOrdinal: number | undefined;
+                if (call.executionId) {
+                    execStepOrdinal = execCounts.get(call.executionId) ?? 0;
+                    execCounts.set(call.executionId, execStepOrdinal + 1);
+                }
                 entries.push({
                     call,
                     dedupKey: ledgerDedupKey(id, call),
                     cascadeId: id,
                     callIndex: index,
+                    ...(execStepOrdinal !== undefined ? { execStepOrdinal } : {}),
                 });
             });
         }
@@ -1537,6 +1575,7 @@ export class GMTracker {
 
             if (divergedAt >= 0) {
                 debug.push(`${id.substring(0, 8)}: BRANCH REWIND pos=${lastRecorded} → ${divergedAt} (len=${conv.calls.length})`);
+                conv.lifetimeCalls = conv.calls.length;
                 lastRecorded = divergedAt;
                 this._ledgerPositions.set(id, divergedAt);
                 if (baseline > divergedAt) {
@@ -1563,6 +1602,7 @@ export class GMTracker {
                 // stale dedup IDs for this conversation, while preserving
                 // knownIdentities so unchanged calls returning later are not double-counted.
                 debug.push(`${id.substring(0, 8)}: REVERT pos=${lastRecorded} → ${conv.calls.length}`);
+                conv.lifetimeCalls = conv.calls.length;
                 lastRecorded = conv.calls.length;
                 this._ledgerPositions.set(id, lastRecorded);
                 if (baseline > conv.calls.length) {
@@ -1602,11 +1642,11 @@ export class GMTracker {
                 }
             }
 
-            // Defer trailing all-zero usage stubs while CASCADE_RUN_STATUS_RUNNING so in-flight
-            // LLM calls wait until token counts populate or status transitions RUNNING -> IDLE.
+            // Defer trailing in-flight calls while CASCADE_RUN_STATUS_RUNNING so streaming LLM calls
+            // wait until completion (`stopReason` / `streamingSeconds` / `hasError`) or RUNNING -> IDLE.
             let effectiveEnd = conv.calls.length;
             if (this._lastRunningStatus.get(id) === true) {
-                while (effectiveEnd > start && isIncompleteInFlightCallStub(conv.calls[effectiveEnd - 1])) {
+                while (effectiveEnd > start && shouldDeferInFlightTrailingCall(conv.calls[effectiveEnd - 1])) {
                     effectiveEnd--;
                 }
             }
@@ -1614,6 +1654,21 @@ export class GMTracker {
             const delta = effectiveEnd - start;
             if (delta > 0) {
                 debug.push(`${id.substring(0, 8)}: bl=${baseline} pos=${lastRecorded} len=${conv.calls.length} → +${delta}`);
+            }
+
+            const execOrdinalByIdx = new Int32Array(effectiveEnd);
+            if (effectiveEnd > 0) {
+                const execCounts = new Map<string, number>();
+                for (let j = 0; j < effectiveEnd; j++) {
+                    const eid = conv.calls[j].executionId;
+                    if (eid) {
+                        const ord = execCounts.get(eid) ?? 0;
+                        execOrdinalByIdx[j] = ord;
+                        execCounts.set(eid, ord + 1);
+                    } else {
+                        execOrdinalByIdx[j] = -1;
+                    }
+                }
             }
 
             const suffixMinValidMs = computeSuffixMinValidTimestamps(conv.calls);
@@ -1643,11 +1698,13 @@ export class GMTracker {
                 if (this.#isCallAcknowledged(id, identity)) {
                     continue;
                 }
+                const execStepOrdinal = execOrdinalByIdx[i];
                 entries.push({
                     call,
                     dedupKey: ledgerDedupKey(id, call),
                     cascadeId: id,
                     callIndex: i,
+                    ...(execStepOrdinal >= 0 ? { execStepOrdinal } : {}),
                 });
             }
         }
@@ -2058,10 +2115,13 @@ export class GMTracker {
     }
 
     reset(): void {
-        // Record call baselines: include restored serialized stubs whose calls[] was
-        // stripped to [] while lifetimeCalls preserved the known call count (#10 Finding 1).
+        // Record call baselines: hydrated conversations (`conv.calls.length > 0`) use their current
+        // live call count so a pre-rewind `lifetimeCalls` high-water mark never hides post-midnight calls (#9);
+        // `lifetimeCalls` is ONLY consulted for stripped stubs (`conv.calls.length === 0`).
         for (const [, conv] of this._cache) {
-            const effectiveCallCount = Math.max(conv.calls.length, conv.lifetimeCalls ?? 0);
+            const effectiveCallCount = conv.calls.length > 0
+                ? conv.calls.length
+                : (conv.lifetimeCalls ?? 0);
             if (effectiveCallCount > 0) {
                 this._callBaselines.set(conv.cascadeId, effectiveCallCount);
             }
@@ -2069,10 +2129,13 @@ export class GMTracker {
         // Keep cache entries with stepCount so fetchAll() skips unchanged IDLE
         // conversations, but clear calls to save memory.
         for (const [id, conv] of this._cache) {
+            const effectiveCallCount = conv.calls.length > 0
+                ? conv.calls.length
+                : (conv.lifetimeCalls ?? 0);
             this._cache.set(id, {
                 ...conv,
                 calls: [],
-                lifetimeCalls: conv.lifetimeCalls ?? conv.calls.length,
+                lifetimeCalls: effectiveCallCount,
                 coveredSteps: 0,
                 coverageRate: 0,
                 checkpointSummaries: conv.checkpointSummaries || [],
@@ -2563,21 +2626,27 @@ export class GMTracker {
                     //   - Bare `exec:<id>` strings are NEVER added to `_ledgerAcknowledgedIds`.
                     const aligned = identities.map(item => (typeof item === 'string' ? item : ''));
                     const baseline = tracker._callBaselines.get(id) || 0;
-                    const seenLegacyPostBaseline = new Set<string>();
+                    const seenLegacyAny = new Set<string>();
+                    let hasPostBaselineLegacy = false;
                     let firstClearedPostBaselineIdx = -1;
                     const ackSet = new Set<string>();
                     for (let idx = 0; idx < aligned.length; idx++) {
                         const ident = aligned[idx];
                         if (!ident) { continue; }
                         if (isLegacyExecOnlyIdentity(ident)) {
-                            if (idx >= baseline) {
-                                if (seenLegacyPostBaseline.has(ident)) {
+                            if (idx < baseline) {
+                                // Pre-baseline slots stay intact, AND mark `ident` as already seen so a
+                                // baseline-straddling multi-step turn clears post-baseline duplicate `exec:<id>` (#8c)!
+                                seenLegacyAny.add(ident);
+                            } else {
+                                hasPostBaselineLegacy = true;
+                                if (seenLegacyAny.has(ident)) {
                                     aligned[idx] = '';
                                     if (firstClearedPostBaselineIdx < 0) {
                                         firstClearedPostBaselineIdx = idx;
                                     }
                                 } else {
-                                    seenLegacyPostBaseline.add(ident);
+                                    seenLegacyAny.add(ident);
                                 }
                             }
                         } else {
@@ -2593,7 +2662,7 @@ export class GMTracker {
                         let clampedPos = existingPos;
                         if (firstClearedPostBaselineIdx >= 0 && clampedPos > firstClearedPostBaselineIdx) {
                             clampedPos = Math.max(baseline, firstClearedPostBaselineIdx);
-                        } else if (seenLegacyPostBaseline.size > 0 && clampedPos > aligned.length) {
+                        } else if (hasPostBaselineLegacy && clampedPos > aligned.length) {
                             clampedPos = Math.max(baseline, aligned.length);
                         }
                         if (clampedPos !== existingPos) {

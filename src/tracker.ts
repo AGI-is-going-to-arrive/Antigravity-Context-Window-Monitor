@@ -2845,7 +2845,7 @@ export function parseUserQuotaSummary(raw: unknown): UserQuotaSummary | null {
             });
         }
 
-        if (!displayName && buckets.length === 0) { continue; }
+        if (buckets.length === 0) { continue; }
         const pool = inferQuotaSummaryPool(displayName, buckets);
         const fiveHour = buckets.find(b => b.window === '5h');
         const weekly = buckets.find(b => b.window === 'weekly');
@@ -2859,7 +2859,15 @@ export function parseUserQuotaSummary(raw: unknown): UserQuotaSummary | null {
         });
     }
 
-    if (groups.length === 0) { return null; }
+    const hasValidWindowFraction = groups.some(g =>
+        g.buckets.some(b =>
+            typeof b.remainingFraction === 'number'
+            && Number.isFinite(b.remainingFraction)
+            && b.remainingFraction >= 0
+            && b.remainingFraction <= 1,
+        ),
+    );
+    if (groups.length === 0 || !hasValidWindowFraction) { return null; }
     const description = typeof payload.description === 'string' && payload.description.trim()
         ? payload.description.trim() : undefined;
     return { groups, ...(description ? { description } : {}) };

@@ -527,8 +527,10 @@ export function decodeCliGenMetadataBlob(
         const validSteps = stepIndices.filter(n => Number.isSafeInteger(n) && n >= 0);
         const stepAnchor = validSteps.length > 0 ? Math.min(...validSteps) : undefined;
         const baseCallId = executionId || `cli-db:${sessionId}:${rowIdx}`;
-        const dedupKey = executionId && stepAnchor !== undefined
-            ? `exec:${executionId}|step:${stepAnchor}`
+        const dedupKey = executionId
+            ? (stepAnchor !== undefined
+                ? `exec:${executionId}|step:${stepAnchor}`
+                : `exec:${executionId}|row:${rowIdx}`)
             : baseCallId;
 
         return {
@@ -730,23 +732,34 @@ function parseJsonRecordToCliCall(
         || (cm ? readStringField(cm, ['executionId', 'execution_id']) : '');
 
     let stepAnchor: number | undefined;
+    const parseValidStepIndex = (raw: unknown): number | null => {
+        if (typeof raw === 'number') {
+            return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+        }
+        if (typeof raw === 'string') {
+            const trimmed = raw.trim();
+            if (!/^\d+$/.test(trimmed)) { return null; }
+            const parsed = Number(trimmed);
+            return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+        }
+        return null;
+    };
     const rawStepList = Array.isArray(obj.stepIndices)
         ? obj.stepIndices
         : (Array.isArray(obj.step_indices) ? obj.step_indices : null);
     if (rawStepList && rawStepList.length > 0) {
-        const valid = rawStepList
-            .map(v => (typeof v === 'number' ? v : Number(v)))
-            .filter(n => Number.isSafeInteger(n) && n >= 0);
+        const valid: number[] = [];
+        for (const v of rawStepList) {
+            const parsed = parseValidStepIndex(v);
+            if (parsed !== null) { valid.push(parsed); }
+        }
         if (valid.length > 0) {
             stepAnchor = Math.min(...valid);
         }
     } else {
-        const rawSingleStep = obj.stepIndex ?? obj.step_index;
-        const singleNum = typeof rawSingleStep === 'number'
-            ? rawSingleStep
-            : (typeof rawSingleStep === 'string' && rawSingleStep.trim() !== '' ? Number(rawSingleStep) : NaN);
-        if (Number.isSafeInteger(singleNum) && singleNum >= 0) {
-            stepAnchor = singleNum;
+        const singleParsed = parseValidStepIndex(obj.stepIndex ?? obj.step_index);
+        if (singleParsed !== null) {
+            stepAnchor = singleParsed;
         }
     }
 
@@ -1795,7 +1808,7 @@ export class CliUsageScanner {
 
         const seenCallIds = new Set<string>();
         const seenDbContentFingerprints = new Set<string>();
-        const seenDbExecIds = new Set<string>();
+        const unclaimedDbExecAtSec = new Map<string, number>();
         const allCalls: CliParsedCall[] = [];
 
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
@@ -1870,19 +1883,35 @@ export class CliUsageScanner {
                 const effectiveKey = c.dedupKey || c.callId;
                 if (seenCallIds.has(effectiveKey)) { continue; }
                 const fp = buildCliCallContentFingerprint(c);
+                const execSecKey = c.rawExecutionId
+                    ? `${c.sessionId}|${c.rawExecutionId}|${Math.floor(c.createdAtMs / 1000)}`
+                    : '';
                 if (source === 'jsonl') {
-                    if (c.rawExecutionId && seenDbExecIds.has(c.rawExecutionId)) {
-                        continue;
-                    }
-                    if ((c.callId.startsWith('cli-json:') || effectiveKey.includes('|jsonl:')) && seenDbContentFingerprints.has(fp)) {
-                        continue;
+                    const isSteplessWithoutExplicitCallId =
+                        c.stepAnchor === undefined
+                        && (!c.rawExecutionId || c.callId === c.rawExecutionId || c.callId.startsWith('cli-json:'));
+                    if (isSteplessWithoutExplicitCallId) {
+                        if (seenDbContentFingerprints.has(fp)) {
+                            if (execSecKey) {
+                                const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
+                                if (prev > 0) { unclaimedDbExecAtSec.set(execSecKey, prev - 1); }
+                            }
+                            continue;
+                        }
+                        if (execSecKey) {
+                            const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
+                            if (prev > 0) {
+                                unclaimedDbExecAtSec.set(execSecKey, prev - 1);
+                                continue;
+                            }
+                        }
                     }
                 }
                 seenCallIds.add(effectiveKey);
                 if (source === 'db') {
                     seenDbContentFingerprints.add(fp);
-                    if (c.rawExecutionId) {
-                        seenDbExecIds.add(c.rawExecutionId);
+                    if (execSecKey) {
+                        unclaimedDbExecAtSec.set(execSecKey, (unclaimedDbExecAtSec.get(execSecKey) || 0) + 1);
                     }
                 }
                 allCalls.push(c);
@@ -2015,7 +2044,7 @@ export class CliUsageScanner {
 
         const seenCallIds = new Set<string>();
         const seenDbContentFingerprints = new Set<string>();
-        const seenDbExecIds = new Set<string>();
+        const unclaimedDbExecAtSec = new Map<string, number>();
         const allCalls: CliParsedCall[] = [];
 
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
@@ -2088,19 +2117,35 @@ export class CliUsageScanner {
                 const effectiveKey = c.dedupKey || c.callId;
                 if (seenCallIds.has(effectiveKey)) { continue; }
                 const fp = buildCliCallContentFingerprint(c);
+                const execSecKey = c.rawExecutionId
+                    ? `${c.sessionId}|${c.rawExecutionId}|${Math.floor(c.createdAtMs / 1000)}`
+                    : '';
                 if (source === 'jsonl') {
-                    if (c.rawExecutionId && seenDbExecIds.has(c.rawExecutionId)) {
-                        continue;
-                    }
-                    if ((c.callId.startsWith('cli-json:') || effectiveKey.includes('|jsonl:')) && seenDbContentFingerprints.has(fp)) {
-                        continue;
+                    const isSteplessWithoutExplicitCallId =
+                        c.stepAnchor === undefined
+                        && (!c.rawExecutionId || c.callId === c.rawExecutionId || c.callId.startsWith('cli-json:'));
+                    if (isSteplessWithoutExplicitCallId) {
+                        if (seenDbContentFingerprints.has(fp)) {
+                            if (execSecKey) {
+                                const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
+                                if (prev > 0) { unclaimedDbExecAtSec.set(execSecKey, prev - 1); }
+                            }
+                            continue;
+                        }
+                        if (execSecKey) {
+                            const prev = unclaimedDbExecAtSec.get(execSecKey) || 0;
+                            if (prev > 0) {
+                                unclaimedDbExecAtSec.set(execSecKey, prev - 1);
+                                continue;
+                            }
+                        }
                     }
                 }
                 seenCallIds.add(effectiveKey);
                 if (source === 'db') {
                     seenDbContentFingerprints.add(fp);
-                    if (c.rawExecutionId) {
-                        seenDbExecIds.add(c.rawExecutionId);
+                    if (execSecKey) {
+                        unclaimedDbExecAtSec.set(execSecKey, (unclaimedDbExecAtSec.get(execSecKey) || 0) + 1);
                     }
                 }
                 allCalls.push(c);

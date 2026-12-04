@@ -96,6 +96,8 @@ export interface DailyMergedLateCall {
     workspace?: string;
     /** True when the call's model had no resolved pricing. */
     unpriced?: boolean;
+    /** Optional 0-based ordinal of this step within the same `executionId` in its conversation (`0` = first occurrence). */
+    execStepOrdinal?: number;
 }
 
 /** A single quota-cycle snapshot within a day */
@@ -629,7 +631,8 @@ export function mergeLateCallsIntoCycle(
         }
 
         const parsedExec = parseExecDedupIdentity(canonicalId);
-        if (parsedExec && !parsedExec.isLegacyExecOnly) {
+        const canClaimLegacySlot = !(typeof rawCall.execStepOrdinal === 'number' && rawCall.execStepOrdinal > 0);
+        if (parsedExec && !parsedExec.isLegacyExecOnly && canClaimLegacySlot) {
             const candidateKeys = parsedExec.scope
                 ? [parsedExec.groupKey, `exec:${parsedExec.execId}`]
                 : [parsedExec.groupKey];
@@ -687,6 +690,14 @@ export function mergeLateCallsIntoCycle(
         if (!target.recordedCallIds) { target.recordedCallIds = []; }
         for (const { oldKey, newCanonicalId } of upgradedLegacyPairs) {
             if (!target.recordedCallIds.includes(newCanonicalId)) { target.recordedCallIds.push(newCanonicalId); }
+            const parsedNew = parseExecDedupIdentity(newCanonicalId);
+            if (parsedNew && !parsedNew.isLegacyExecOnly) {
+                target.recordedCallIds = target.recordedCallIds.filter(rid => {
+                    const p = parseExecDedupIdentity(rid);
+                    if (!p?.isLegacyExecOnly) { return true; }
+                    return !(p.groupKey === parsedNew.groupKey || (p.scope === '' && p.execId === parsedNew.execId));
+                });
+            }
             if (oldKey && target.lateMergedCalls?.[oldKey]) {
                 const prev = target.lateMergedCalls[oldKey];
                 delete target.lateMergedCalls[oldKey];
@@ -1463,8 +1474,11 @@ export class DailyStore {
             externalSeenIds: recordSeenIds,
         });
 
-        if (appliedIds.length === 0) {
-            // Replay of already-archived calls — zero change!
+        // Persist `mergedCycle` whenever alias upgrades mutated the cycle (`mergedCycle !== baseCycle`),
+        // even if `appliedIds.length === 0`, so Call #1's bare `exec:<id>` -> `exec:<id>|step:<s>` upgrade
+        // is saved before Call #2 arrives (#8b)!
+        if (appliedIds.length === 0 && mergedCycle === baseCycle) {
+            // Replay of already-archived calls with zero alias upgrades — zero change!
             if (!backupRecord) {
                 this._records.delete(dateKey);
             }

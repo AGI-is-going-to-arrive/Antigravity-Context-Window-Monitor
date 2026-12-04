@@ -164,11 +164,12 @@ describe('[agy-usage-cli] Cross-platform agy usage --json adapter & parseUserQuo
                 isWindowsCmdShim: true,
             });
 
-            // Rejects flag injection, control chars, and Windows cmd metacharacters
+            // Rejects flag injection, control chars, and Windows cmd metacharacters while permitting safe (x86) paths
             expect(isSafeAgyBinaryPath('-malicious', 'linux')).toBe(false);
             expect(isSafeAgyBinaryPath('/usr/bin/agy\nwhoami', 'linux')).toBe(false);
             expect(isSafeAgyBinaryPath('C:\\bad&calc\\agy.cmd', 'win32')).toBe(false);
-            expect(isSafeAgyBinaryPath('C:\\Program Files (x86)\\agy.cmd', 'win32')).toBe(false);
+            expect(isSafeAgyBinaryPath('C:\\Program Files (x86)\\agy.cmd', 'win32')).toBe(true);
+            expect(isSafeAgyBinaryPath('C:\\Program Files (x86)\\agy.bat', 'win32')).toBe(true);
             expect(isSafeAgyBinaryPath('C:\\Program Files (x86)\\agy.exe', 'win32')).toBe(true);
         });
 
@@ -179,7 +180,7 @@ describe('[agy-usage-cli] Cross-platform agy usage --json adapter & parseUserQuo
                 cb(null, JSON.stringify(SAMPLE_AGY_USAGE_JSON), '');
             };
 
-            // 1. macOS direct execFile
+            // 1. macOS direct execFile (with explicit caller verification)
             const macRes = await runAgyUsageOnce({
                 platform: 'darwin',
                 explicitBinaryPath: '/Users/alice/.local/bin/agy',
@@ -187,6 +188,7 @@ describe('[agy-usage-cli] Cross-platform agy usage --json adapter & parseUserQuo
                 isExecutableFile: () => true,
                 execFileImpl: mockExec,
                 knownAccountCount: 1,
+                accountVerified: true,
                 activeAccountEmail: 'Alice@Example.com',
             });
             expect(macRes.ok).toBe(true);
@@ -342,7 +344,9 @@ describe('[agy-usage-cli] Cross-platform agy usage --json adapter & parseUserQuo
 
             expect(resolveAgyUsageAccountScope({ knownAccountCount: 0 }).accountVerified).toBe(false);
             expect(resolveAgyUsageAccountScope({ knownAccountCount: 3, activeAccountEmail: 'a@b.com' }).accountVerified).toBe(false);
-            expect(resolveAgyUsageAccountScope({ knownAccountCount: 1, activeAccountEmail: 'a@b.com' }).accountVerified).toBe(true);
+            expect(resolveAgyUsageAccountScope({ knownAccountCount: 1, activeAccountEmail: 'a@b.com' }).accountVerified).toBe(false);
+            expect(resolveAgyUsageAccountScope({ knownAccountCount: 1, activeAccountEmail: 'a@b.com', accountVerified: true }).accountVerified).toBe(true);
+            expect(resolveAgyUsageAccountScope({ knownAccountCount: 1, activeAccountEmail: 'a@b.com', cliAccountEmail: 'a@b.com' }).accountVerified).toBe(true);
         });
     });
 });

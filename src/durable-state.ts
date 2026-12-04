@@ -41,6 +41,7 @@ import {
     normalizePersistedState as normalizeQuotaCapPersistedState,
     type QuotaCapPersistedState,
 } from './core/quota-cap-estimator';
+import { expandKnownQuotaPoolModelIds, getQuotaPoolKey } from './models';
 import { isNewerVersion, parseSemver } from './core/release-security';
 
 export {
@@ -593,9 +594,23 @@ function getSettledEventTimestampMs(entry: Record<string, unknown>): number | nu
 
 function getSettledPoolSignature(entry: Record<string, unknown>): string {
     const email = typeof entry.accountEmail === 'string' ? entry.accountEmail.trim().toLowerCase() : '';
-    const poolIds = Array.isArray(entry.poolModelIds)
-        ? [...new Set(entry.poolModelIds.map(id => String(id || '').trim().toLowerCase()).filter(Boolean))].sort().join(',')
-        : '';
+    const rawPoolIds = Array.isArray(entry.poolModelIds)
+        ? entry.poolModelIds.map(id => String(id || '').trim()).filter(Boolean)
+        : [];
+    const { modelIds: expandedSet, sharedPools } = expandKnownQuotaPoolModelIds(rawPoolIds);
+    if (sharedPools.size === 0 && isPlainObject(entry.modelCalls)) {
+        for (const label of Object.keys(entry.modelCalls)) {
+            const pk = getQuotaPoolKey(label);
+            if (pk === 'gemini' || pk === 'premium') {
+                sharedPools.add(pk);
+            }
+        }
+    }
+    if (sharedPools.size === 1) {
+        const [canonicalPool] = sharedPools;
+        return `${email}|pool:${canonicalPool}`;
+    }
+    const poolIds = [...new Set([...rawPoolIds, ...expandedSet].map(id => id.toLowerCase()).filter(Boolean))].sort().join(',');
     return `${email}|${poolIds}`;
 }
 
@@ -1611,27 +1626,76 @@ export function mergeDailyLedgerState3Way(
     if (Array.isArray(merged.settled) && isPlainObject(merged.accounts)) {
         const settledByAccount = new Map<string, Set<string>>();
         const settledCallsByAccount = new Map<string, Array<LegacyMatchableCall & { callId: string }>>();
+        const idOnlySettledLegacyByAccount = new Map<string, Array<{
+            entry: Record<string, unknown>;
+            scope: string;
+            execId: string;
+            groupKey: string;
+            cutoffMs?: number;
+        }>>();
         for (const entry of merged.settled.filter(isPlainObject)) {
             const account = typeof entry.accountEmail === 'string' ? entry.accountEmail : '';
             const ids = settledByAccount.get(account) ?? new Set<string>();
             for (const id of extractRecordedCallIdSet(entry)) { ids.add(id); }
             settledByAccount.set(account, ids);
+            const extractedCalls = extractSettledCallsFromEntry(entry);
             const sCalls = settledCallsByAccount.get(account) ?? [];
-            for (const sc of extractSettledCallsFromEntry(entry)) {
+            for (const sc of extractedCalls) {
                 sCalls.push(toLegacyMatchableRecord(sc));
             }
             settledCallsByAccount.set(account, sCalls);
+
+            // Track aggregate-only settled entries whose `recordedCallIds` hold unclaimed bare `exec:<id>` (#8d)
+            if (extractedCalls.length === 0 && Array.isArray(entry.recordedCallIds)) {
+                const localStepGroups = new Set<string>();
+                for (const rid of entry.recordedCallIds) {
+                    const p = parseExecDedupIdentity(typeof rid === 'string' ? rid : '');
+                    if (p && !p.isLegacyExecOnly) { localStepGroups.add(p.groupKey); }
+                }
+                const cutoffMs = typeof entry.settledCutoffTime === 'number' && Number.isFinite(entry.settledCutoffTime)
+                    ? entry.settledCutoffTime
+                    : undefined;
+                for (const rid of entry.recordedCallIds) {
+                    const p = parseExecDedupIdentity(typeof rid === 'string' ? rid : '');
+                    if (p?.isLegacyExecOnly && !localStepGroups.has(p.groupKey)) {
+                        const list = idOnlySettledLegacyByAccount.get(account) ?? [];
+                        list.push({ entry, scope: p.scope, execId: p.execId, groupKey: p.groupKey, cutoffMs });
+                        idOnlySettledLegacyByAccount.set(account, list);
+                    }
+                }
+            }
         }
+        const extractStepAnchor = (canonId: string): number | null => {
+            let dec = canonId;
+            try { dec = decodeURIComponent(canonId); } catch { /* ignore */ }
+            const m = dec.match(/\|step:(\d+)(?:\||$)/);
+            return m ? Number(m[1]) : null;
+        };
         for (const [email, bucket] of Object.entries(merged.accounts)) {
             const ids = settledByAccount.get(email);
             if (!ids?.size || !isPlainObject(bucket) || !Array.isArray(bucket.recordedCalls)) { continue; }
             const toRemove = new Set<string>(ids);
             const settledCalls = settledCallsByAccount.get(email) ?? [];
             const unclaimedSettledLegacy = settledCalls.filter(sc => isLegacyExecOnlyDedupId(sc.callId));
+            const unclaimedIdOnlySettled = idOnlySettledLegacyByAccount.get(email) ?? [];
             const settledStepCalls = settledCalls.filter(sc => {
                 const p = parseExecDedupIdentity(sc.callId);
                 return Boolean(p && !p.isLegacyExecOnly);
             });
+            const minStepAnchorByExec = new Map<string, number>();
+            for (const c of bucket.recordedCalls) {
+                if (!isLedgerRecordedCallObject(c)) { continue; }
+                const canon = canonicalLedgerCallId(c.callId as string);
+                const p = parseExecDedupIdentity(canon);
+                if (!p || p.isLegacyExecOnly) { continue; }
+                const anc = extractStepAnchor(canon);
+                if (anc !== null) {
+                    const prev = minStepAnchorByExec.get(p.execId);
+                    if (prev === undefined || anc < prev) {
+                        minStepAnchorByExec.set(p.execId, anc);
+                    }
+                }
+            }
             for (const c of bucket.recordedCalls) {
                 if (!isLedgerRecordedCallObject(c)) { continue; }
                 const canon = canonicalLedgerCallId(c.callId as string);
@@ -1654,6 +1718,14 @@ export function mergeDailyLedgerState3Way(
                         toRemove.add(canon);
                     }
                 } else {
+                    const explicitOrd = typeof c.execStepOrdinal === 'number' ? c.execStepOrdinal : undefined;
+                    const stepAnc = extractStepAnchor(canon);
+                    const minAnc = minStepAnchorByExec.get(p.execId);
+                    const canClaimFirstSlot =
+                        (explicitOrd === undefined || explicitOrd === 0)
+                        && (stepAnc === null || minAnc === undefined || stepAnc <= minAnc);
+                    if (!canClaimFirstSlot) { continue; }
+
                     const idx = unclaimedSettledLegacy.findIndex(sc => {
                         const sp = parseExecDedupIdentity(sc.callId);
                         return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
@@ -1662,6 +1734,26 @@ export function mergeDailyLedgerState3Way(
                     if (idx >= 0) {
                         unclaimedSettledLegacy.splice(idx, 1);
                         toRemove.add(canon);
+                    } else if (unclaimedIdOnlySettled.length > 0) {
+                        const rawCreatedMs = typeof c.createdAtMs === 'number' && Number.isFinite(c.createdAtMs) && c.createdAtMs > 0
+                            ? c.createdAtMs
+                            : (typeof c.createdAt === 'string' && c.createdAt.trim() ? Date.parse(c.createdAt) : NaN);
+                        const idIdx = unclaimedIdOnlySettled.findIndex(item =>
+                            item.execId === p.execId
+                            && (p.scope === '' || item.scope === '' || p.scope === item.scope)
+                            && (item.cutoffMs === undefined || !Number.isFinite(rawCreatedMs) || rawCreatedMs <= item.cutoffMs),
+                        );
+                        if (idIdx >= 0) {
+                            const [claimed] = unclaimedIdOnlySettled.splice(idIdx, 1);
+                            if (Array.isArray(claimed.entry.recordedCallIds)) {
+                                claimed.entry.recordedCallIds = pruneSupersededBareExecIds([
+                                    ...(claimed.entry.recordedCallIds as string[]),
+                                    canon,
+                                ]);
+                            }
+                            ids.add(canon);
+                            toRemove.add(canon);
+                        }
                     }
                 }
             }
@@ -2030,6 +2122,9 @@ function mergeConcurrentValue(
         );
     }
     if (key === 'quotaCapState' && (isPlainObject(diskVal) || isPlainObject(localVal))) {
+        if (deepEqual(diskVal, localVal)) {
+            return deepClone(localVal);
+        }
         return mergeQuotaCapState3Way(
             isPlainObject(baseVal) ? baseVal : undefined,
             isPlainObject(localVal) ? localVal : undefined,
