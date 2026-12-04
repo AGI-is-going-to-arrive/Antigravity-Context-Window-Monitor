@@ -68,7 +68,7 @@ antigravity-context-monitor/
 │   ├── durable-state.ts          # 扩展外部持久化：JSON 文件 + VS Code state 镜像
 │   ├── monitor-store.ts          # 监控页持久化：按对话保存 ContextUsage + GM 会话快照
 │   ├── pool-utils.ts             # 配额池工具：按稳定 pool key 分组 / 扩池 / 查找最近 quota session
-│   ├── quota-tracker.ts          # 模型额度消费时间线追踪后端（per-account 隔离 + GMTracker 辅助检测 + 稳定池代表；独立 UI 已移除）
+│   ├── quota-tracker.ts          # 模型配额消费时间线追踪后端（per-account 隔离 + GMTracker 辅助检测 + 稳定池代表；独立 UI 已移除）
 │   ├── reset-time.ts             # 重置时间格式化工具（倒计时 + 绝对日期时间）
 │   ├── billing-day.ts            # 到期日计算（DST 安全的日历日差计算 helper）
 │   ├── activity-tracker.ts       # 活动追踪 re-export shim（向后兼容，实际代码在 activity/）
@@ -83,7 +83,7 @@ antigravity-context-monitor/
 │   │   ├── types.ts              #   所有 GM 类型定义 + clone 工具 + 持久化 slim 函数（含 GMModelStats 有效耗时样本计数与动态编排器元字段）
 │   │   ├── parser.ts             #   解析器 + 提取器 + 匹配/合并/增强 + trajectory 模型提示回填 + 动态编排器计划/执行模型识别 + 检查点摘要/工具调用/系统上下文提取
 │   │   ├── summary.ts            #   汇总构建 + 过滤 + 标准化（按有效样本加权合并 TTFT/流耗时，含 toolCallCounts 透传）
-│   │   └── tracker.ts            #   GMTracker 类核心（fetch/reset/serialize + live UI summary + 额度重置过滤 + toolCallCounts 聚合 + toolCatalog 持久化/清空）
+│   │   └── tracker.ts            #   GMTracker 类核心（fetch/reset/serialize + live UI summary + 配额重置过滤 + toolCallCounts 聚合 + toolCatalog 持久化/清空）
 │   ├── pricing-store.ts          # 定价数据层：内置官方费率（含 Gemini 4 Neon 官方价、Sonnet 5.5 $0.10 缓存读校正、Flash 3.6 有界优惠期、定时调价提醒 helper）、纯 USD 格式化 helper（formatUsdCost/Savings/PerMillion）+ 用户自定义持久化 + 费用计算
 │   ├── model-dna-store.ts        # 模型信息持久化：跨周期保留静态模型 DNA
 │   ├── daily-store.ts            # 日历数据层：按日聚合 Activity / GM / Cost（每日单快照，含 v1 兼容耗时/速度/缓存 token 归档字段）
@@ -190,7 +190,7 @@ antigravity-context-monitor/
 │   ├── daily-ledger-regressions.test.ts # DailyLedger/DailyArchival/DailyStore 耗时与缓存持久化 v1 兼容回归测试
 │   ├── legacy-migration.test.ts  # 旧版 Antigravity state.vscdb 迁移路径回归测试
 │   ├── reset-time-turnover.test.ts # resetTime 漂移与真实周期切换判定测试
-│   ├── gm-quota-reset-filter.test.ts # GM 额度重置精确归档与 cutoff 清理测试
+│   ├── gm-quota-reset-filter.test.ts # GM 配额重置精确归档与 cutoff 清理测试
 │   ├── gm-model-capture.test.ts  # GM 模型身份捕捉、trajectory 回填与 responseModel 冲突测试
 │   ├── gm-summary-change.test.ts # GM 细节字段变更判定回归测试
 │   ├── gm-tracker-restore-fetch.test.ts # GM 恢复态 idle stub 自动补拉回归测试
@@ -220,7 +220,7 @@ antigravity-context-monitor/
 
 ### extension.ts -- 入口 + 轮询调度
 
-扩展生命周期管理中心：初始化子系统、注册命令（`MONITOR_COMMAND` 支持直达 `overview` / `gmdata` / `pricing` / `models` / `settings`）、轮询调度（默认 5s）、非阻塞辅助元数据刷新（`triggerLiveAuxiliaryMetadataRefresh` 带并发防重入、代际守卫、结构化变更去重 `hasAuxiliaryMetadataChanged()` 与失败退避，拉取 `OrchestratorSettings` 与 `UserQuotaSummary`）、单阶段压缩检测（先检测再刷新状态栏）、断连退避防闪烁（保留手动刷新 `Initializing` 反馈）、实时费用快照（`computeLiveCostSnapshot`）、会话选择（RUNNING 优先 + 跨工作区 RUNNING 追踪）、连接变更快速重连（`doesConnectionMatchActiveHint` + `isSameBackendConnection`）、工作区切换检测、每日归档委托、多账号快照管理（按 UTC 毫秒 `comparePoolResetTimes()` 排序与 `parsePositivePoolResetMs()` 纪元零值防护）、额度重置归档与持久化协调。启动时将文件态 `gmDetailedSummary` 回灌到 `GMTracker`，并对零费用历史调用触发幂等补账；每日归档检查前置到轮询前半段，避免被提前 return 跳过。
+扩展生命周期管理中心：初始化子系统、注册命令（`MONITOR_COMMAND` 支持直达 `overview` / `gmdata` / `pricing` / `models` / `settings`）、轮询调度（默认 5s）、非阻塞辅助元数据刷新（`triggerLiveAuxiliaryMetadataRefresh` 带并发防重入、代际守卫、结构化变更去重 `hasAuxiliaryMetadataChanged()` 与失败退避，拉取 `OrchestratorSettings` 与 `UserQuotaSummary`）、单阶段压缩检测（先检测再刷新状态栏）、断连退避防闪烁（保留手动刷新 `Initializing` 反馈）、实时费用快照（`computeLiveCostSnapshot`）、会话选择（RUNNING 优先 + 跨工作区 RUNNING 追踪）、连接变更快速重连（`doesConnectionMatchActiveHint` + `isSameBackendConnection`）、工作区切换检测、每日归档委托、多账号快照管理（按 UTC 毫秒 `comparePoolResetTimes()` 排序与 `parsePositivePoolResetMs()` 纪元零值防护）、配额重置归档与持久化协调。启动时将文件态 `gmDetailedSummary` 回灌到 `GMTracker`，并对零费用历史调用触发幂等补账；每日归档检查前置到轮询前半段，避免被提前 return 跳过。
 
 ---
 
@@ -250,7 +250,7 @@ antigravity-context-monitor/
 
 ### models.ts -- 模型配置与归一化
 
-模型上下文限额、显示名称（i18n 感知）、核心接口定义（`ModelConfig`、`UserStatusInfo`、`OrchestratorSettings`、`UserQuotaSummary`、`QuotaWindowSummary`）。提供 `normalizeModelDisplayName()` / `resolveModelId()` / `getQuotaPoolKey()` / `localizePickerEffortLabel()` 跨模块归一化锚点。`KNOWN_QUOTA_POOLS` 明确划分 `gemini` 与 `premium`（Claude / GPT）两大共享配额池；未知模型与图片身份保留独立额度。
+模型上下文限额、显示名称（i18n 感知）、核心接口定义（`ModelConfig`、`UserStatusInfo`、`OrchestratorSettings`、`UserQuotaSummary`、`QuotaWindowSummary`）。提供 `normalizeModelDisplayName()` / `resolveModelId()` / `getQuotaPoolKey()` / `localizePickerEffortLabel()` 跨模块归一化锚点。`KNOWN_QUOTA_POOLS` 明确划分 `gemini` 与 `premium`（Claude / GPT）两大共享配额池；未知模型与图片身份保留独立配额。
 
 1.17.3 同步 Antigravity IDE v1.5.14（LS 2.34.0）最新模型目录与编排架构：
 - **512K Gemini 4 / 编排模型统一校准**：全部 Gemini 4（Neon、Hydrogen、Carbon、Argon）及服务端编排器/执行模型（`M537`/`M667`/`M681`/`M669`/`M530`/`M531`）的静态兜底更新为 `511,000`（实时压缩上限 `512,000`，检查点阈值 `50,000`）。
@@ -311,7 +311,7 @@ antigravity-context-monitor/
 
 ### monitor-store.ts -- Monitor 快照存储
 
-按对话保存 `ContextUsage` 与 `GMConversationData`，最多 200 个快照，独立于额度归档。GM 会话快照比较不仅看 `calls.length`，还包含 latest call 标识、最新模型、积分与时间，避免 Sessions 标签页在调用数不变时停留旧值。
+按对话保存 `ContextUsage` 与 `GMConversationData`，最多 200 个快照，独立于配额归档。GM 会话快照比较不仅看 `calls.length`，还包含 latest call 标识、最新模型、积分与时间，避免 Sessions 标签页在调用数不变时停留旧值。
 
 ---
 
@@ -321,9 +321,9 @@ antigravity-context-monitor/
 
 ---
 
-### quota-tracker.ts -- 额度消费追踪
+### quota-tracker.ts -- 配额消费追踪
 
-状态机追踪 per-model 额度消费（`idle->tracking->(archive)->idle`），per-account 隔离，GMTracker 辅助使用检测。虽然前端不再暴露独立的 `Quota Tracking` 标签页，但这个后端模块仍参与额度重置结算、缓存账号过期归档，以及启动阶段的 GM 摘要修复。
+状态机追踪 per-model 配额消费（`idle->tracking->(archive)->idle`），per-account 隔离，GMTracker 辅助使用检测。虽然前端不再暴露独立的 `Quota Tracking` 标签页，但这个后端模块仍参与配额重置结算、缓存账号过期归档，以及启动阶段的 GM 摘要修复。
 
 ---
 
@@ -335,7 +335,7 @@ antigravity-context-monitor/
 
 ### gm-tracker.ts -- Generator Metadata 数据层
 
-调用 GM API 获取 per-LLM-call 精确数据，聚合为 `GMSummary`。智能缓存（仅在 `calls` 已 hydrate 后复用 IDLE 会话，恢复态空 stub 会自动补拉）、额度周期基线化、按账号过滤、错误码聚合与持久化、工具调用统计与目录。模型身份以 `chatModel.model` 为最高可信来源；当轻量 GM 只有低可信 `responseModel` 或缺失模型时，完整 trajectory 增强路径会用 step metadata / planner requestedModel 回填。UI summary 路径等待实时 GM hydrate，不把恢复态旧摘要当实时数据；额度重置过滤优先使用精确 call ID，并清理遗留未来 cutoff。`clearToolCatalog()` 只清空工具目录，不影响工具调用排行；full-summary/archival-summary 路径不会把旧目录写回持久化桶。
+调用 GM API 获取 per-LLM-call 精确数据，聚合为 `GMSummary`。智能缓存（仅在 `calls` 已 hydrate 后复用 IDLE 会话，恢复态空 stub 会自动补拉）、配额周期基线化、按账号过滤、错误码聚合与持久化、工具调用统计与目录。模型身份以 `chatModel.model` 为最高可信来源；当轻量 GM 只有低可信 `responseModel` 或缺失模型时，完整 trajectory 增强路径会用 step metadata / planner requestedModel 回填。UI summary 路径等待实时 GM hydrate，不把恢复态旧摘要当实时数据；配额重置过滤优先使用精确 call ID，并清理遗留未来 cutoff。`clearToolCatalog()` 只清空工具目录，不影响工具调用排行；full-summary/archival-summary 路径不会把旧目录写回持久化桶。
 
 ---
 ### activity-panel.ts -- GM Data 统一面板渲染与全局账号面板
@@ -384,9 +384,9 @@ GM 数据页接入 `telemetry-metrics.ts` 与 `pricing-store.ts`，在按账号�
 
 `reconcileRecordedCalls()` 在正常新增游标之外校对已记录调用，严格匹配身份、账号、模型、Token 与可信日期后补充元数据和零费用缺口。已有正费用及调用/Token 数量不变，重复执行不会累计费用；对应回归位于 `tests/ledger-cost-reconciliation.test.ts`。
 
-不依赖 LS 对话缓存生命周期的独立调用记录模块。按日期+账号分桶，每次轮询后通过 `GMTracker.getNewCallsSinceLastRecord()` 提取增量写入，调用数据一旦记录就不会丢失。在保持 `DailyLedgerState.version = 1` 完全向后兼容的前提下，于 `LedgerModelStats`、`LedgerRecordedCall` 与 `LedgerSettledEntry.modelTelemetry` 中新增可选增量遥测字段（`ttftSum`/`ttftCount`/`minTTFT`/`maxTTFT`/`streamingSum`/`streamingCount`/`timedOutputTokens`/`timedStreamingSeconds`/`cacheHitCalls` 及逐调用 `ttftSeconds`/`streamingSeconds`），旧版 v1 持久化数据恢复时自动按缺省安全兼容。额度重置结算由上游 resetTime 周期切换判定驱动，不因小幅 resetTime 漂移直接触发。核心方法：
+不依赖 LS 对话缓存生命周期的独立调用记录模块。按日期+账号分桶，每次轮询后通过 `GMTracker.getNewCallsSinceLastRecord()` 提取增量写入，调用数据一旦记录就不会丢失。在保持 `DailyLedgerState.version = 1` 完全向后兼容的前提下，于 `LedgerModelStats`、`LedgerRecordedCall` 与 `LedgerSettledEntry.modelTelemetry` 中新增可选增量遥测字段（`ttftSum`/`ttftCount`/`minTTFT`/`maxTTFT`/`streamingSum`/`streamingCount`/`timedOutputTokens`/`timedStreamingSeconds`/`cacheHitCalls` 及逐调用 `ttftSeconds`/`streamingSeconds`），旧版 v1 持久化数据恢复时自动按缺省安全兼容。配额重置结算由上游 resetTime 周期切换判定驱动，不因小幅 resetTime 漂移直接触发。核心方法：
 - `recordCalls(entries)` — 增量录入 + `dedupKey` 去重
-- `settleForQuotaReset(email, poolModels)` — 额度重置时将活跃桶数据冻结到已结算区（保留 `modelTelemetry`）
+- `settleForQuotaReset(email, poolModels)` — 配额重置时将活跃桶数据冻结到已结算区（保留 `modelTelemetry`）
 - `rollover(dateKey)` — 午夜日结，返回完整日数据并清零
 - `clearRecordedIdsForConversation(cascadeId)` — 对话回退时清除旧 dedup 索引
 - `serialize()` / `restore()` — 持久化到 `globalState`
@@ -448,7 +448,7 @@ GM 数据页接入 `telemetry-metrics.ts` 与 `pricing-store.ts`，在按账号�
 
 ```text
 extension.ts (入口 + 调度)
-├── daily-ledger.ts       ← 实时增量账本（轮询录入 + 额度结算 + 耗时/缓存累加 + 午夜归档数据源）
+├── daily-ledger.ts       ← 实时增量账本（轮询录入 + 配额结算 + 耗时/缓存累加 + 午夜归档数据源）
 │   └── telemetry-metrics.ts ← 速度有效门限常量
 ├── daily-archival.ts     ← 每日归档核心逻辑（纯函数）
 │   ├── activity-tracker.ts
@@ -489,7 +489,7 @@ extension.ts (入口 + 调度)
 │   ├── tooltip-budget.ts
 │   └── i18n.ts
 ├── i18n.ts               ← 语言偏好 / 翻译 / tBiHtml / formatNumber
-├── quota-tracker.ts      ← 额度追踪后端
+├── quota-tracker.ts      ← 配额追踪后端
 ├── activity-tracker.ts   ← 活动追踪
 │   ├── gm-tracker.ts (types)
 │   ├── rpc-client.ts

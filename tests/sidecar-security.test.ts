@@ -67,16 +67,20 @@ describe('[sidecar-security]', () => {
             if (options.chunked) {
                 headers['Transfer-Encoding'] = 'chunked';
             }
+            let settled = false;
             const req = http.request({
                 hostname: url.hostname,
                 port: url.port,
                 path: url.pathname + url.search,
                 method,
                 headers,
+                agent: false,
             }, (res) => {
                 const chunks: Buffer[] = [];
                 res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
                 res.on('end', () => {
+                    if (settled) { return; }
+                    settled = true;
                     const text = Buffer.concat(chunks).toString('utf8');
                     resolve({
                         status: res.statusCode || 0,
@@ -86,7 +90,21 @@ describe('[sidecar-security]', () => {
                     });
                 });
             });
-            req.on('error', reject);
+            req.on('error', (err: NodeJS.ErrnoException) => {
+                if (settled) { return; }
+                if (err.code === 'EPIPE' || err.code === 'ECONNRESET') {
+                    const t = setTimeout(() => {
+                        if (!settled) {
+                            settled = true;
+                            reject(err);
+                        }
+                    }, 1000);
+                    t.unref?.();
+                    return;
+                }
+                settled = true;
+                reject(err);
+            });
             if (body !== undefined) {
                 if (options.chunked) {
                     const chunkSize = 8192;
@@ -1658,16 +1676,20 @@ describe('[app-sidecar-server]', () => {
             if (body !== undefined && !headers['Content-Length']) {
                 headers['Content-Length'] = String(Buffer.byteLength(body, 'utf8'));
             }
+            let settled = false;
             const req = http.request({
                 hostname: url.hostname,
                 port: url.port,
                 path: url.pathname + url.search,
                 method,
                 headers,
+                agent: false,
             }, (res) => {
                 const chunks: Buffer[] = [];
                 res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
                 res.on('end', () => {
+                    if (settled) { return; }
+                    settled = true;
                     const text = Buffer.concat(chunks).toString('utf8');
                     resolve({
                         status: res.statusCode || 0,
@@ -1677,7 +1699,21 @@ describe('[app-sidecar-server]', () => {
                     });
                 });
             });
-            req.on('error', reject);
+            req.on('error', (err: NodeJS.ErrnoException) => {
+                if (settled) { return; }
+                if (err.code === 'EPIPE' || err.code === 'ECONNRESET') {
+                    const t = setTimeout(() => {
+                        if (!settled) {
+                            settled = true;
+                            reject(err);
+                        }
+                    }, 1000);
+                    t.unref?.();
+                    return;
+                }
+                settled = true;
+                reject(err);
+            });
             if (body !== undefined) {
                 req.write(body);
             }

@@ -372,7 +372,7 @@ Since v1.11.2, the plugin tracks real-time activity data per model (reasoning ca
 * **模型平台阈值 / Model Platform Thresholds**: `models.ts` 中的 `DEFAULT_CONTEXT_LIMITS` 记录 Antigravity 平台截断阈值，而不是模型原生窗口。v1.16.8 将 Gemini 3.1 Pro 调整为 128K，Gemini 3 Flash M133/M132/M84/M47 调整为 128K，GPT-OSS 120B 调整为 80K，Claude Thinking 保持 160K。启动迁移会清除旧版保存下来的 1M、120K/160K/128K 过期默认 override，让新的内置默认值生效。v1.16.14 依据活体探测新增 Gemini 3.6 Flash 三档 M264/M265/M266（另含仅目录可见的 M196）静态兜底 255K（活体 checkpointer 256K/140K，−1K 偏移用于识别活体覆盖是否生效），并把 3.5 Flash M84/M20/M187 过期的 127K 校正为 255K；M133/M132/M47 平台侧已退役，仅保留用于归档数据解析。placeholder ID 的家族推导（`guessContextLimitSpec`）改为按 M 编号精确匹配，杜绝 M264 含 `m26` 子串被误判为 Claude 系的碰撞。v1.16.15 依据活体探测新增 Gemini 3.7 Flash 三档 M298/M299/M300（静态兜底同为 255K，活体 checkpointer 256K/140K），并处理平台对 3.6 Flash 的**改号**：M264/M265/M266 已被平台迁移到 M71/M72/M73，别名与反查一律指向活跃编号，旧编号降级为已退役 ID 仅用于解析归档数据。v1.16.17 对两个运行中的 Antigravity IDE language server 实例互证后新增 Gemini 3.8 Flash M318/M319/M320 与目录内 M322；三档静态兜底 255K、活体 256K/140K，IDE 报告的模型上下文 1,048,576、输出 65,536，思考预算为动态/4,000/1,000。M318 在当时成为状态栏默认配额池代表；中英文别名、计价与 2027 年历史回填边界共享同一身份归一化链路。1.16.19 对当前 3.8 picker 的 50K 触发阈值、思考力度和动态代表选择的更新见下一节。
   `DEFAULT_CONTEXT_LIMITS` stores Antigravity platform truncation thresholds, not model-native windows. v1.16.8 sets Gemini 3.1 Pro to 128K, Gemini 3 Flash M133/M132/M84/M47 to 128K, GPT-OSS 120B to 80K, while Claude Thinking remains 160K. Startup migration clears stale explicit default overrides from older releases so the corrected built-in defaults can take effect. v1.16.14 adds live-probed Gemini 3.6 Flash tiers M264/M265/M266 (plus catalog-only M196) with 255K static fallbacks (live checkpointer 256K/140K; the −1K offset marks fallback vs live capture), corrects the stale 127K fallbacks of 3.5 Flash M84/M20/M187 to 255K, and retires M133/M132/M47 platform-side (kept for archived-data resolution only). Placeholder-ID family inference (`guessContextLimitSpec`) now matches exact M-numbers, eliminating the substring collision where M264 (containing `m26`) was misjudged as a Claude-series model. v1.16.15 adds live-probed Gemini 3.7 Flash tiers M298/M299/M300 and absorbs the platform's 3.6 renumbering to M71/M72/M73. v1.16.17 cross-verifies two running Antigravity IDE language-server instances and adds Gemini 3.8 Flash M318/M319/M320 plus catalog-only M322: 255K static fallback, live 256K/140K checkpointer, 1,048,576 IDE-reported model context, 65,536 output, and dynamic/4,000/1,000 thinking budgets. M318 became the status-bar default pool representative at that time; English/Chinese aliases, pricing, and the 2027 historical backfill boundary share the same normalized identity path. The next section documents the 1.16.19 update to the current 3.8 picker's 50K trigger, thinking levels, and live representative selection.
 
-* **上下文上限来源 / Context Limit Source**: 上下文上限采用本地语言服务器同步的实时参数；实时数据到达前使用注册值或家族推导值兜底。当前设置页提供低额度警告、轮询和显示偏好；旧版本的手动上下文上限覆盖和恢复按钮不属于当前界面。
+* **上下文上限来源 / Context Limit Source**: 上下文上限采用本地语言服务器同步的实时参数；实时数据到达前使用注册值或家族推导值兜底。当前设置页提供低配额警告、轮询和显示偏好；旧版本的手动上下文上限覆盖和恢复按钮不属于当前界面。
   Context limits use live parameters synchronized from the local language server, with registered or inferred fallbacks before live data arrives. The current Settings tab configures quota warnings, polling, and display preferences; the former manual context-limit override and restore controls are no longer part of the interface.
 
 ---
@@ -417,7 +417,7 @@ Version 1.17.2 introduces a pure, zero-VS Code/DOM telemetry metrics engine (`sr
   - Keeping `DailyLedgerState.version = 1` and `DailyStore` v1 schemas 100% backward-compatible, optional additive fields (`LedgerModelTelemetry`, `LedgerModelStats.{ttftSum, ttftCount, minTTFT, maxTTFT, streamingSum, streamingCount, timedOutputTokens, timedStreamingSeconds, cacheHitCalls}`, `LedgerRecordedCall.{ttftSeconds, streamingSeconds}`, `LedgerSettledEntry.modelTelemetry`, and `GMModelCycleStats.{cacheReadTokens, cacheCreationTokens, avgStreaming, avgGenTokPerSec, tokenCacheHitRate}`) persist timing and cache metrics across quota-reset settlements and midnight rollovers without bloating call arrays. `buildGMSummaryFromLedger()` populates real TTFT/streaming/speed/cache values instead of hardcoded zeros, `DailyStore.backfillMissingCosts()` uses preserved `cacheReadTokens`, and Calendar merges archived multi-cycle speeds by time weighting while gracefully falling back to legacy `cacheHitRate` on pre-1.17.2 records.
 
   - `GMModelStats`（`src/gm/types.ts`）新增可选字段 `ttftSampleCount`、`streamingSampleCount`、`timedOutputTokens`、`timedStreamingSeconds` 与 `cacheHitCalls`；`src/gm/summary.ts` 中的 `filterGMSummaryByModels()`、`mergeGMModelStats()` 与 `buildSummaryFromConversations()` 改为按有效耗时样本加权合并（修复零 TTFT/零流耗时稀释均值缺陷），`src/activity/helpers.ts` 的 `mergeGMStats()` 统一委托 `mergeGMModelStats()`；`StepEvent` 补齐并持久化 `gmResponseTokens` 与 `gmCacheCreationTokens`。
-  - 在保持 `DailyLedgerState.version = 1` 与 `DailyStore` v1 架构 100% 向后兼容的前提下，通过可选增量字段（`LedgerModelTelemetry`、`LedgerModelStats` 的耗时/速度/命中累加字段、`LedgerRecordedCall` 的 `ttftSeconds`/`streamingSeconds`、`LedgerSettledEntry.modelTelemetry` 与 `GMModelCycleStats` 的 `cacheReadTokens`/`cacheCreationTokens`/`avgStreaming`/`avgGenTokPerSec`/`tokenCacheHitRate`）跨额度结算与午夜日结持久化耗时与缓存数据，避免存储膨胀。`buildGMSummaryFromLedger()` 还原真实 TTFT/流耗时/速度/缓存指标，`DailyStore.backfillMissingCosts()` 利用保留的 `cacheReadTokens`，日历页跨周期按时间加权合并归档速度，并在读取 1.17.2 之前旧记录时平滑回退至 `cacheHitRate`。
+  - 在保持 `DailyLedgerState.version = 1` 与 `DailyStore` v1 架构 100% 向后兼容的前提下，通过可选增量字段（`LedgerModelTelemetry`、`LedgerModelStats` 的耗时/速度/命中累加字段、`LedgerRecordedCall` 的 `ttftSeconds`/`streamingSeconds`、`LedgerSettledEntry.modelTelemetry` 与 `GMModelCycleStats` 的 `cacheReadTokens`/`cacheCreationTokens`/`avgStreaming`/`avgGenTokPerSec`/`tokenCacheHitRate`）跨配额结算与午夜日结持久化耗时与缓存数据，避免存储膨胀。`buildGMSummaryFromLedger()` 还原真实 TTFT/流耗时/速度/缓存指标，`DailyStore.backfillMissingCosts()` 利用保留的 `cacheReadTokens`，日历页跨周期按时间加权合并归档速度，并在读取 1.17.2 之前旧记录时平滑回退至 `cacheHitRate`。
 
 ---
 
@@ -473,7 +473,7 @@ The actual Orchestrator workflow reuses one execution ID for several planner cal
 
 实时 IDE 的可选协调模型为 Orchestrator (Carbon) `MODEL_PLACEHOLDER_M667` / `gemini-pro-orchestrator` 和 Orchestrator (Argon) `MODEL_PLACEHOLDER_M681` / `gemini-pro-orchestrator-argon`，目录中的隐藏执行模型为 `MODEL_PLACEHOLDER_M669` / `gemini-flash-worker-agy`。三者均报告上下文 1,048,576、思考力度 3，以及 256,000 / 50,000 压缩参数；Carbon/执行模型最大输出 262,144，Argon 为 65,536；启动兜底为 255,000。最小思考预算 128 / 32 不是固定请求预算。`ModelSpec.executionModelId` 保存经验证的 `plan-execute-config.executionModel` 关系；完整元数据不再含关系时清除，部分/异常数据保留已验证关系。界面说明关系，不额外制造选择器档位或调用。
 
-实测 Orchestrator 在多个 planner 调用中复用 execution ID，因此时间恢复同时匹配 execution 与步骤，嵌入调用补全按步骤关联，仅保留唯一旧数据兜底并拒绝歧义。上下文下降判断同时比较实测模型 `lastModelUsage.model` 与显示模型，避免委派误报压缩。M667/M681/M669 使用明确的 Gemini 额度键，与 Gemini 共享额度，同时保留独立调用身份。计数和费用由实际调用决定，不由配置关系决定；独立费率尚未核实，支持分别自定义（包括无历史调用时）。旧 `Orchestrator` 费率仅归 Carbon；计价匹配不能把 `(Carbon)` / `(Argon)` 身份后缀当作思考力度删除。
+实测 Orchestrator 在多个 planner 调用中复用 execution ID，因此时间恢复同时匹配 execution 与步骤，嵌入调用补全按步骤关联，仅保留唯一旧数据兜底并拒绝歧义。上下文下降判断同时比较实测模型 `lastModelUsage.model` 与显示模型，避免委派误报压缩。M667/M681/M669 使用明确的 Gemini 配额键，与 Gemini 共享配额，同时保留独立调用身份。计数和费用由实际调用决定，不由配置关系决定；独立费率尚未核实，支持分别自定义（包括无历史调用时）。旧 `Orchestrator` 费率仅归 Carbon；计价匹配不能把 `(Carbon)` / `(Argon)` 身份后缀当作思考力度删除。
 
 ### Gemini 4 Hydrogen (v1.17.0)
 
@@ -495,7 +495,7 @@ The account checked for 1.17.1 exposed 22 chat entries, including 15 in the Gemi
 
 2026-11-13 核实的 [Hydrogen Standard API 价格](https://aistudio.google.com/docs/pricing#gemini-4-hydrogen) 对四档均为每百万 token 输入 $1.50 / 含思考输出 $7.50 / 隐式缓存读取 $0.075。Hydrogen 使用独立固定参考费率，不继承 Carbon/Argon 的 12 月调价。账号更改已知模型显示名时，`findPricing()` 在精确/自定义显示名匹配后恢复 catalog 身份；placeholder 与 catalog 身份须一致，避免陈旧或重新编号元数据错误套价；不支持显式缓存。自定义家族/档位覆盖及已有归档费用优先，参考估算与 Antigravity 订阅收费分开。
 
-1.17.1 核对的账号提供 22 个聊天条目，其中 15 个属于 Gemini 池。M667、M681、M669 明确属于 Gemini 额度。其他未注册模型的动态推断仍须同时满足明确档位的家族 catalog ID 与匹配提供商。可用列表由账号实时目录决定，包括空目录和部分档位。[1.17.1 验证](releases/1.17.1.md#验证)
+1.17.1 核对的账号提供 22 个聊天条目，其中 15 个属于 Gemini 池。M667、M681、M669 明确属于 Gemini 配额。其他未注册模型的动态推断仍须同时满足明确档位的家族 catalog ID 与匹配提供商。可用列表由账号实时目录决定，包括空目录和部分档位。[1.17.1 验证](releases/1.17.1.md#验证)
 
 ### Gemini 4 Carbon (v1.16.20)
 
@@ -537,7 +537,7 @@ Quota fractions are not summed or averaged across members. Inconsistent values u
 
 在 1.16.20 验证快照中，模型配额将 16 个聊天档位合并为两个已知共享池：Gemini 包含 Carbon、Argon、Flash，共九档；Claude / GPT 包含 Opus、Sonnet、GPT-OSS，共七档。1.17.0 目录将 Hydrogen 与 Orchestrator 纳入 Gemini，详见上节。实时状态显示每个池内的 fraction/reset 值一致；每张卡片仍列出实际可用的家族与思考档位。未知模型和图片生成身份独立，不推断归入任何聊天池。模型信息 spec、GM 调用、历史模型统计、Token 记账和价格继续按档位保留。
 
-成员配额比例不求和、不取平均。不一致值展示范围并提供逐模型明细；缺失配额/重置数据明确显示未知，不制造综合额度。不同账号和空目录仍按实际可用列表处理。原生 IDE 已在英文、中文、双语模式核实两池、六行家族、三张 Carbon 信息卡片，以及 About 说明（插件 1.16.20 / IDE 2.6.0 / 2026-11-11）。
+成员配额比例不求和、不取平均。不一致值展示范围并提供逐模型明细；缺失配额/重置数据明确显示未知，不制造综合配额。不同账号和空目录仍按实际可用列表处理。原生 IDE 已在英文、中文、双语模式核实两池、六行家族、三张 Carbon 信息卡片，以及 About 说明（插件 1.16.20 / IDE 2.6.0 / 2026-11-11）。
 
 ### Gemini 4 Argon (v1.16.19)
 
@@ -589,7 +589,7 @@ Image steps use `CORTEX_STEP_TYPE_GENERATE_IMAGE` and the `generateImage` payloa
 
 2026-11-11 元数据核对覆盖实时聊天列表全部 16 档：Carbon、Argon、Flash 3.8、Opus 5.5、Sonnet 5.5 各三档，以及 GPT-OSS 120B Medium。完整精简字段表见[发布说明](releases/1.16.20.md#当前目录)。Carbon 模型上下文/输出为 1,048,576 / 262,144，Argon 与 Flash 为 1,048,576 / 65,536，Claude 为 1,000,000 / 128,000；GPT-OSS 为 131,072 / 32,768，压缩上限 80,000、检查点阈值 50,000、思考预算 8,192。这些是 IDE 目录值，不是所有公开 API 的统一上限。
 
-`imageGenerationModelIds` 是图片生成能力依据，`supportsImages` 只表示图片输入，不能据此将所有多模态聊天模型归为图片生成模型。当前图片条目为 `MODEL_PLACEHOLDER_M21` / `gemini-3.1-flash-image`，即 Gemini 3.1 Flash Image（Nano Banana 2），IDE 模型上下文/输出均为 65,536，无聊天 checkpointer。`ModelSpec.isImageGeneration` 区分能力，`setAvailableImageModelIds()` 保存当前可用子集，`getAvailableImageModelSpecs()` 提供独立图片区域；实时空列表会清除该区域，历史注册不代表当前可用。图片配额使用独立身份，不归入共享聊天 Gemini 池，因为后端未返回独立图片额度。
+`imageGenerationModelIds` 是图片生成能力依据，`supportsImages` 只表示图片输入，不能据此将所有多模态聊天模型归为图片生成模型。当前图片条目为 `MODEL_PLACEHOLDER_M21` / `gemini-3.1-flash-image`，即 Gemini 3.1 Flash Image（Nano Banana 2），IDE 模型上下文/输出均为 65,536，无聊天 checkpointer。`ModelSpec.isImageGeneration` 区分能力，`setAvailableImageModelIds()` 保存当前可用子集，`getAvailableImageModelSpecs()` 提供独立图片区域；实时空列表会清除该区域，历史注册不代表当前可用。图片配额使用独立身份，不归入共享聊天 Gemini 池，因为后端未返回独立图片配额。
 
 模型元数据同步有代际守卫。账号/工作区切换、重新连接和手动刷新会使实时图片列表及重试状态失效；旧代响应不能重新填入当前账号目录。完整图片元数据不含 checkpointer 时会清除旧聊天压缩字段；卡片将压缩上限/阈值显示为**不适用**，不显示为零，也不套用猜测的聊天限额。
 
@@ -626,7 +626,7 @@ v1.16.18 注册表依据 2026-10-03 对运行中 Antigravity IDE 的元数据探
 
 六个条目均使用 `ANTHROPIC_VERTEX`，IDE 报告的模型上下文为 1,000,000 token，最大输出为 128,000 token。实时 checkpointer 上限为 **256,000**，独立的 `tokenThreshold` 参数为 **50,000**。`DEFAULT_CONTEXT_LIMITS` 沿用 255,000 静态兜底的注册表约定，以区分实时同步与兜底数据。`supportsAdaptiveThinking` 为 true，Low / Medium / High 的 `thinkingLevel` 分别为 1 / 2 / 3。API 未提供固定 `thinkingBudget`，不能将其显示为不支持思考或预算为零。
 
-身份归一化连接 placeholder、catalog ID、英文名称与中文档位名称。即使响应只报告 `claude-opus-5-5` 这样的家族名，六个档位的身份仍保持独立：家族名可以确定计价家族及共享 `premium` 配额池，却不能证明请求采用了哪一档思考力度。Claude 4.6（`M26` / `M35`）继续注册，用于仍提供这些模型的账号和历史用量解析。模型卡片与额度行只展示当前账号的实时 picker，不按计划名或日期硬编码权限，兼容付费账号的 5.5、仍保留 4.6 的非付费账号及仅有 Gemini 的账号。
+身份归一化连接 placeholder、catalog ID、英文名称与中文档位名称。即使响应只报告 `claude-opus-5-5` 这样的家族名，六个档位的身份仍保持独立：家族名可以确定计价家族及共享 `premium` 配额池，却不能证明请求采用了哪一档思考力度。Claude 4.6（`M26` / `M35`）继续注册，用于仍提供这些模型的账号和历史用量解析。模型卡片与配额行只展示当前账号的实时 picker，不按计划名或日期硬编码权限，兼容付费账号的 5.5、仍保留 4.6 的非付费账号及仅有 Gemini 的账号。
 
 `webview-models-tab.ts` 将模型信息与历史 GM 数据分开渲染。卡片使用语义化标题和描述列表呈现压缩上限、IDE 报告的模型上下文及思考状态；提供商名称易读，完整模型 ID 可换行，API 标签经过转义。`webview-styles.ts` 使用 IDE 主题颜色和边框对比度；压缩上限改为数据行，移除彩色光晕徽标。网格可适应窄面板。中文、英文和双语标签使用 `tBi`，数字格式跟随所选界面语言，不依赖宿主操作系统地区设置。缺失数值信息显示为暂无数据。
 

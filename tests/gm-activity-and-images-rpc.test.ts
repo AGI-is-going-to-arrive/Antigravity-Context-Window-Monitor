@@ -187,6 +187,7 @@ describe('[gm-timestamps]', () => {
             tracker.markLedgerEntriesRecorded(initial);
             const restored = GMTracker.restore(tracker.serialize());
             const restoredLedger = DailyLedger.restore(ledger.serialize());
+            cacheOf(restored).set('timestamp-fixture', { ...cacheOf(restored).get('timestamp-fixture')!, hydrated: true });
             expect(restored.getNewCallsSinceLastRecord().revertedCascadeIds).toEqual(['timestamp-fixture']);
             const [enriched] = applyTrajectoryModelHints([original], [planner(1, { startedAt: '2026-10-31T09:00:00.000Z' })]);
             cacheOf(restored).set('timestamp-fixture', conversation(enriched));
@@ -204,6 +205,7 @@ describe('[gm-timestamps]', () => {
             cacheOf(tracker).set('timestamp-fixture', conversation(original));
             tracker.markLedgerEntriesRecorded(tracker.getNewCallsSinceLastRecord().entries);
             const restored = GMTracker.restore(tracker.serialize());
+            cacheOf(restored).set('timestamp-fixture', { ...cacheOf(restored).get('timestamp-fixture')!, hydrated: true });
             restored.getNewCallsSinceLastRecord();
             cacheOf(restored).set('timestamp-fixture', conversation({ ...original, createdAt: '2026-10-31T09:00:00.000Z' }));
             expect(restored.getNewCallsSinceLastRecord().entries).toHaveLength(1);

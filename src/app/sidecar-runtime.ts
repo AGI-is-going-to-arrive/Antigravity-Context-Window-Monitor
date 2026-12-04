@@ -6332,7 +6332,7 @@ export function createSidecarRuntimeProvider(
                         activeConversationId: winId === activeWindowId ? lastResolution.cascadeId : (winResolved.inspectedMemberId ?? winResolved.lockedRootId ?? winResolved.observedHostFocus?.cascadeId ?? null),
                         hostPending: winId === activeWindowId ? Boolean(lastResolution.hostPending) : false,
                     },
-                    snapshot: buildSnapshotPayload(viewMode, undefined, false, { windowId: winId, privacyMasked: isPrivacyMaskedForWindow(winId) }),
+                    snapshot: buildSnapshotPayload(viewMode, undefined, false, { windowId: winId, privacyMasked: getLiveReqMasked() }),
                 };
             }
 
