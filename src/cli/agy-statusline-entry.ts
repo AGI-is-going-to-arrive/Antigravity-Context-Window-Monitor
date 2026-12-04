@@ -678,19 +678,22 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
 
             if (validFrac !== null) {
                 const pct = Math.round(validFrac * 100);
-                // Never display `0%` with positive remaining dollars!
-                const safeBucketRem = pct === 0
-                    ? (bCapUsd !== null ? 0 : null)
-                    : derivedBucketRem;
+                // When `0 < validFrac < 0.005` rounds to `0%`, suppress `$` completely rather than
+                // fabricating `$0.00/$1,000.00` or printing conflicting `0% (~$4.00)`!
+                const hasSubHalfPctRemainder = pct === 0 && (validFrac > 0 || (bRemUsd !== null && bRemUsd > 0));
+                const safeBucketRem = hasSubHalfPctRemainder
+                    ? null
+                    : (pct === 0 ? (bCapUsd !== null || bRemUsd === 0 ? 0 : null) : derivedBucketRem);
+                const safeBucketCap = hasSubHalfPctRemainder ? null : bCapUsd;
                 const tiePrefersCurrentUsd = validFrac === tightestFrac
                     && tightestBucketRemUsd === null
                     && tightestBucketCapUsd === null
-                    && (safeBucketRem !== null || bCapUsd !== null);
+                    && (safeBucketRem !== null || safeBucketCap !== null);
                 if (tightestFrac === null || validFrac < tightestFrac || tiePrefersCurrentUsd) {
                     tightestFrac = validFrac;
                     tightestPct = pct;
                     tightestBucketRemUsd = safeBucketRem;
-                    tightestBucketCapUsd = bCapUsd;
+                    tightestBucketCapUsd = safeBucketCap;
                 }
             }
         }
@@ -722,7 +725,8 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
         const canUseSingleBucketTopLevelUsd = activeBucketCount === 1
             && capUsd === null
             && remainingUsd === null
-            && topMatchesBucket;
+            && topMatchesBucket
+            && !(tightestPct === 0 && (tightestFrac > 0 || (topRemUsd !== null && topRemUsd > 0)));
         if (canUseSingleBucketTopLevelUsd) {
             capUsd = topCapUsd;
             const rawRem = topRemUsd ?? (capUsd !== null ? tightestFrac * capUsd : null);
@@ -750,8 +754,12 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
         : (topFrac !== null ? Math.round(topFrac * 100) : null);
 
     if (effectivePct !== null) {
-        const zeroPctHasPositiveExplicitRem = effectivePct === 0 && topRemUsd !== null && topRemUsd > 0;
-        const suppressUsd = topHasConflict || zeroPctHasPositiveExplicitRem;
+        const zeroPctHasNonZeroRemainder = effectivePct === 0 && (
+            (topRemUsd !== null && topRemUsd > 0)
+            || (topFrac !== null && topFrac > 0)
+            || (topPctValid !== null && topPctValid > 0)
+        );
+        const suppressUsd = topHasConflict || zeroPctHasNonZeroRemainder;
         const capUsd = suppressUsd ? null : topCapUsd;
         const remainingUsd = suppressUsd
             ? null

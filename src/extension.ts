@@ -3584,10 +3584,15 @@ export async function pinIdeQuotaCapBaseline(
     const cleanPool = pool.trim().toLowerCase();
     if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
     const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
+    // Capture caller's active account BEFORE entering `idePinActionQueue` so a mid-flight account switch
+    // while an earlier pin flushes never pins the newly switched account!
+    const account = resolveIdeQuotaCapAccountKey();
+    observeIdeQuotaCaps(Date.now(), { account });
     const task = idePinActionQueue.then(async (): Promise<{ ok: boolean; error?: string }> => {
         const nowMs = Date.now();
-        const account = resolveIdeQuotaCapAccountKey();
-        observeIdeQuotaCaps(nowMs, { account });
+        if (normalizeQuotaCapAccount(resolveIdeQuotaCapAccountKey()) === normalizeQuotaCapAccount(account)) {
+            observeIdeQuotaCaps(nowMs, { account });
+        }
         const { seriesKey } = resolveQuotaCapSeriesKey({ account, pool: cleanPool, window: win });
         const beforeSnap = quotaCapCoordinator.estimator.serialize();
         const prevPin: PinnedQuotaCapBaseline | null = beforeSnap.pinnedBaselines[seriesKey]
@@ -3636,8 +3641,8 @@ export async function unpinIdeQuotaCapBaseline(
     const cleanPool = pool.trim().toLowerCase();
     if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
     const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
+    const account = resolveIdeQuotaCapAccountKey();
     const task = idePinActionQueue.then(async (): Promise<{ ok: boolean; error?: string }> => {
-        const account = resolveIdeQuotaCapAccountKey();
         const { seriesKey } = resolveQuotaCapSeriesKey({ account, pool: cleanPool, window: win });
         const beforeSnap = quotaCapCoordinator.estimator.serialize();
         const prevPin: PinnedQuotaCapBaseline | null = beforeSnap.pinnedBaselines[seriesKey]
@@ -3858,7 +3863,9 @@ export function applyLiveModelStatus(
         switchAccount: handleAccountSwitchIfNeeded,
         updateQuota: (configs, email) => {
             const hasVerifiedEmail = Boolean(email?.trim());
-            quotaTracker.processUpdate(configs, buildUsedModelIds(email), email);
+            if (hasVerifiedEmail || !(cachedUserInfo?.email || currentAccountEmail)) {
+                quotaTracker.processUpdate(configs, buildUsedModelIds(email), email);
+            }
             if (hasVerifiedEmail || !(cachedUserInfo?.email || currentAccountEmail)) {
                 recordQuotaRunwaysFromState(configs, cachedQuotaSummary);
             }
@@ -3874,7 +3881,10 @@ export function applyLiveModelStatus(
     },
 ): boolean {
     if (fullStatus.ok === false) { return false; }
-    if (fullStatus.configs.length === 0 && !fullStatus.userInfo) { return false; }
+    if (fullStatus.configs.length === 0 && !fullStatus.userInfo) {
+        userInfoVerifiedGeneration = -1;
+        return false;
+    }
     updateModelDisplayNames(fullStatus.configs, { authoritative: true });
     // Update `cachedUserInfo` and complete `switchAccount` + `replaceConfigs` BEFORE any
     // `observeIdeQuotaCaps` runs so `baselineExpiredPoolsForAccount -> syncStatusBarTelemetry`

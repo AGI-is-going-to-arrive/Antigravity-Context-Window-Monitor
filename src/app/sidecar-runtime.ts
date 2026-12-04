@@ -2693,14 +2693,26 @@ export function createSidecarRuntimeProvider(
             ? resolveDisplayQuotaSummary(overlayEmail)
             : null;
         const effOverlayConfigs = !isOverlayInactiveSelected ? cachedModelConfigs : [];
+        const overlayAccountKey = resolveRuntimeQuotaCapAccountKey(overlayEmail);
+        const isNamedOverlayAccount = overlayAccountKey !== 'default' && overlayAccountKey !== UNVERIFIED_CLI_ACCOUNT_KEY;
+        const isOverlayUsingUnverifiedCliSummary = Boolean(
+            isNamedOverlayAccount
+            && effOverlayQuotaSummary !== null
+            && effOverlayQuotaSummary === unverifiedCliQuotaSummary,
+        );
         let sessionCapPool: QuotaCapPoolUiSummary | null = (activePoolKey && overlayCapSummary.pools[activePoolKey]) || null;
+        let sessionAllow5hUsd = !isOverlayUsingUnverifiedCliSummary && !hasUnverifiedBackendConfigs;
+        let sessionAllow7dUsd = !isOverlayUsingUnverifiedCliSummary;
         let tightestCapPool: QuotaCapPoolUiSummary | null = null;
+        let tightestAllowUsd = !isOverlayUsingUnverifiedCliSummary;
         let lowest5hPct: number | null = null;
         let lowest5hCapPool: QuotaCapPoolUiSummary | null = null;
         let lowest5hPoolKey: string | undefined;
+        let lowest5hAllowUsd = !isOverlayUsingUnverifiedCliSummary && !hasUnverifiedBackendConfigs;
         let lowest7dPct: number | null = null;
         let lowest7dCapPool: QuotaCapPoolUiSummary | null = null;
         let lowest7dPoolKey: string | undefined;
+        let lowest7dAllowUsd = !isOverlayUsingUnverifiedCliSummary;
         let sessionResolvedPoolKey: string | undefined = activePoolKey || undefined;
         if (!isCustomModelActive && (effOverlayConfigs.length > 0 || effOverlayQuotaSummary)) {
             const activeModelId = activeModelRaw ? (resolveModelId(activeModelRaw) || activeModelRaw) : '';
@@ -2723,6 +2735,15 @@ export function createSidecarRuntimeProvider(
                 if (isAct) {
                     assignedCurrentSessionPool = true;
                 }
+                const hasVerified5hConfigReading = !hasUnverifiedBackendConfigs && g.minimum !== null && g.readings.length > 0;
+                const hasUnverified5hOverride = isOverlayUsingUnverifiedCliSummary
+                    && typeof g.fiveHourQuota?.remainingFraction === 'number'
+                    && Number.isFinite(g.fiveHourQuota.remainingFraction);
+                // Never pair unverified CLI `%` with a named account's `$` cap/remaining on overlay pills!
+                const allow5hUsd = !isOverlayUsingUnverifiedCliSummary
+                    ? (!isNamedOverlayAccount || !hasUnverifiedBackendConfigs)
+                    : (!hasUnverified5hOverride && hasVerified5hConfigReading);
+                const allow7dUsd = !isOverlayUsingUnverifiedCliSummary;
                 const f5 = g.fiveHourQuota?.remainingFraction ?? g.minimum;
                 const p5 = typeof f5 === 'number' && f5 >= 0 && f5 <= 1 ? f5 * 100 : null;
                 const r5Iso = g.fiveHourQuota?.resetTime ?? g.resetTime ?? undefined;
@@ -2735,19 +2756,22 @@ export function createSidecarRuntimeProvider(
                 const wTag = pw !== null && (p5 === null || pw < p5) ? '7d' : (p5 !== null ? '5h' : undefined);
                 if (p5 !== null && (lowest5hPct === null || p5 < lowest5hPct)) {
                     lowest5hPct = p5;
-                    lowest5hCapPool = capPool ?? null;
+                    lowest5hCapPool = allow5hUsd ? (capPool ?? null) : null;
                     lowest5hPoolKey = normPoolKey;
+                    lowest5hAllowUsd = allow5hUsd;
                 }
                 if (pw !== null && (lowest7dPct === null || pw < lowest7dPct)) {
                     lowest7dPct = pw;
-                    lowest7dCapPool = capPool ?? null;
+                    lowest7dCapPool = allow7dUsd ? (capPool ?? null) : null;
                     lowest7dPoolKey = normPoolKey;
+                    lowest7dAllowUsd = allow7dUsd;
                 }
                 if (effPct !== null && (tightestQuotaPct === null || effPct < tightestQuotaPct)) {
                     tightestQuotaPct = effPct;
                     tightestQuotaWindowTag = wTag;
                     tightestQuotaPoolKey = normPoolKey;
-                    tightestCapPool = capPool ?? null;
+                    tightestAllowUsd = wTag === '7d' ? allow7dUsd : allow5hUsd;
+                    tightestCapPool = tightestAllowUsd ? (capPool ?? null) : null;
                 }
                 if (isAct) {
                     sessionQuota5hPct = p5;
@@ -2755,30 +2779,36 @@ export function createSidecarRuntimeProvider(
                     sessionQuotaWeeklyPct = pw;
                     sessionQuotaWeeklyReset = rwCd;
                     sessionCapPool = capPool ?? null;
+                    sessionAllow5hUsd = allow5hUsd;
+                    sessionAllow7dUsd = allow7dUsd;
                     sessionResolvedPoolKey = normPoolKey;
                 }
-                const anyPoolEst = Boolean(capPool && (capPool.fiveHour.projection.isEstimated || capPool.weekly.projection.isEstimated));
+                const allowPrimaryUsd = capPool?.primaryWindow === '7d' ? allow7dUsd : allow5hUsd;
+                const anyPoolEst = Boolean(
+                    capPool
+                    && ((allow5hUsd && capPool.fiveHour.projection.isEstimated) || (allow7dUsd && capPool.weekly.projection.isEstimated)),
+                );
                 quotaPools.push({
                     poolKey, label: g.label, modelChips: g.members.map(m => m.label).filter(Boolean),
                     remainingPct: p5, windowTag: g.fiveHourQuota ? '5h' : undefined, resetCountdown: r5Cd, resetAtIso: r5Iso,
                     weeklyRemainingPct: pw, weeklyResetCountdown: rwCd, isCurrentSessionModel: isAct,
                     health: effPct === null ? 'unknown' : effPct <= 20 ? 'danger' : effPct < 50 ? 'warn' : 'good',
-                    ...(capPool?.fiveHour.projection.isEstimated ? { fiveHourValueText: capPool.fiveHour.valueText } : {}),
-                    ...(capPool?.weekly.projection.isEstimated ? { weeklyValueText: capPool.weekly.valueText } : {}),
-                    ...(capPool?.fiveHour.compactChipValueText ? { fiveHourCompactValueText: capPool.fiveHour.compactChipValueText } : {}),
-                    ...(capPool?.weekly.compactChipValueText ? { weeklyCompactValueText: capPool.weekly.compactChipValueText } : {}),
+                    ...(allow5hUsd && capPool?.fiveHour.projection.isEstimated ? { fiveHourValueText: capPool.fiveHour.valueText } : {}),
+                    ...(allow7dUsd && capPool?.weekly.projection.isEstimated ? { weeklyValueText: capPool.weekly.valueText } : {}),
+                    ...(allow5hUsd && capPool?.fiveHour.compactChipValueText ? { fiveHourCompactValueText: capPool.fiveHour.compactChipValueText } : {}),
+                    ...(allow7dUsd && capPool?.weekly.compactChipValueText ? { weeklyCompactValueText: capPool.weekly.compactChipValueText } : {}),
                     ...(capPool ? { primaryWindow: capPool.primaryWindow } : {}),
-                    ...(capPool?.primary.compactChipValueText ? { primaryCompactValueText: capPool.primary.compactChipValueText } : {}),
+                    ...(allowPrimaryUsd && capPool?.primary.compactChipValueText ? { primaryCompactValueText: capPool.primary.compactChipValueText } : {}),
                     ...(anyPoolEst && capPool?.primary.provenanceLabel ? { provenanceText: capPool.primary.provenanceLabel } : {}),
-                    ...(capPool?.primary.baselineBadgeText ? {
+                    ...(allowPrimaryUsd && capPool?.primary.baselineBadgeText ? {
                         baselineBadgeText: capPool.primary.baselineBadgeText,
                         baselineTone: capPool.primary.baselineTone,
                     } : {}),
-                    ...(capPool?.primary.mixShiftNote ? { mixNoteText: capPool.primary.mixShiftNote } : {}),
+                    ...(allowPrimaryUsd && capPool?.primary.mixShiftNote ? { mixNoteText: capPool.primary.mixShiftNote } : {}),
                 });
             }
         }
-        const effectiveSessionCapPool = !isCustomModelActive ? (sessionCapPool ?? tightestCapPool ?? overlayCapSummary.tightestPool) : null;
+        const effectiveSessionCapPool = !isCustomModelActive ? (sessionCapPool ?? tightestCapPool ?? (isOverlayUsingUnverifiedCliSummary ? null : overlayCapSummary.tightestPool)) : null;
         const wMode = appSettings.quotaWindowMode ?? '5h';
         let primaryCompactValueText: string | undefined;
         let primaryCompactPoolKey: string | undefined;
@@ -2787,53 +2817,60 @@ export function createSidecarRuntimeProvider(
             if (wMode === 'tightest' && tightestQuotaPct !== null && (tightestQuotaWindowTag === '5h' || tightestQuotaWindowTag === '7d')) {
                 primaryCompactWindow = tightestQuotaWindowTag;
                 primaryCompactPoolKey = tightestQuotaPoolKey;
-                primaryCompactValueText = (tightestQuotaWindowTag === '7d'
-                    ? tightestCapPool?.weekly.compactChipValueText
-                    : tightestCapPool?.fiveHour.compactChipValueText) || undefined;
+                primaryCompactValueText = tightestAllowUsd
+                    ? ((tightestQuotaWindowTag === '7d'
+                        ? tightestCapPool?.weekly.compactChipValueText
+                        : tightestCapPool?.fiveHour.compactChipValueText) || undefined)
+                    : undefined;
             } else if (wMode === '7d') {
                 if (sessionQuotaWeeklyPct !== null) {
                     primaryCompactWindow = '7d';
                     primaryCompactPoolKey = sessionResolvedPoolKey;
-                    primaryCompactValueText = sessionCapPool?.weekly.compactChipValueText || undefined;
+                    primaryCompactValueText = sessionAllow7dUsd ? (sessionCapPool?.weekly.compactChipValueText || undefined) : undefined;
                 } else if (lowest7dPct !== null) {
                     primaryCompactWindow = '7d';
                     primaryCompactPoolKey = lowest7dPoolKey;
-                    primaryCompactValueText = lowest7dCapPool?.weekly.compactChipValueText || undefined;
+                    primaryCompactValueText = lowest7dAllowUsd ? (lowest7dCapPool?.weekly.compactChipValueText || undefined) : undefined;
                 } else if (sessionQuota5hPct !== null) {
                     primaryCompactWindow = '5h';
                     primaryCompactPoolKey = sessionResolvedPoolKey;
-                    primaryCompactValueText = sessionCapPool?.fiveHour.compactChipValueText || undefined;
+                    primaryCompactValueText = sessionAllow5hUsd ? (sessionCapPool?.fiveHour.compactChipValueText || undefined) : undefined;
                 } else if (lowest5hPct !== null) {
                     primaryCompactWindow = '5h';
                     primaryCompactPoolKey = lowest5hPoolKey;
-                    primaryCompactValueText = lowest5hCapPool?.fiveHour.compactChipValueText || undefined;
+                    primaryCompactValueText = lowest5hAllowUsd ? (lowest5hCapPool?.fiveHour.compactChipValueText || undefined) : undefined;
                 }
             } else {
                 if (sessionQuota5hPct !== null) {
                     primaryCompactWindow = '5h';
                     primaryCompactPoolKey = sessionResolvedPoolKey;
-                    primaryCompactValueText = sessionCapPool?.fiveHour.compactChipValueText || undefined;
+                    primaryCompactValueText = sessionAllow5hUsd ? (sessionCapPool?.fiveHour.compactChipValueText || undefined) : undefined;
                 } else if (lowest5hPct !== null) {
                     primaryCompactWindow = '5h';
                     primaryCompactPoolKey = lowest5hPoolKey;
-                    primaryCompactValueText = lowest5hCapPool?.fiveHour.compactChipValueText || undefined;
+                    primaryCompactValueText = lowest5hAllowUsd ? (lowest5hCapPool?.fiveHour.compactChipValueText || undefined) : undefined;
                 } else if (sessionQuotaWeeklyPct !== null) {
                     primaryCompactWindow = '7d';
                     primaryCompactPoolKey = sessionResolvedPoolKey;
-                    primaryCompactValueText = sessionCapPool?.weekly.compactChipValueText || undefined;
+                    primaryCompactValueText = sessionAllow7dUsd ? (sessionCapPool?.weekly.compactChipValueText || undefined) : undefined;
                 } else if (lowest7dPct !== null) {
                     primaryCompactWindow = '7d';
                     primaryCompactPoolKey = lowest7dPoolKey;
-                    primaryCompactValueText = lowest7dCapPool?.weekly.compactChipValueText || undefined;
+                    primaryCompactValueText = lowest7dAllowUsd ? (lowest7dCapPool?.weekly.compactChipValueText || undefined) : undefined;
                 }
             }
         }
-        const estQuotaCapSummary = !isCustomModelActive
+        const canExposeSessionCapSummary = !isCustomModelActive && (sessionAllow5hUsd || sessionAllow7dUsd);
+        const estQuotaCapSummary = canExposeSessionCapSummary
             ? buildConciseOverlayQuotaCapSummary(overlayCapSummary, effectiveSessionCapPool)
             : undefined;
-        const sessionAnyEst = Boolean(effectiveSessionCapPool && (effectiveSessionCapPool.fiveHour.projection.isEstimated || effectiveSessionCapPool.weekly.projection.isEstimated));
-        const session5hVal = effectiveSessionCapPool?.fiveHour.projection.isEstimated ? effectiveSessionCapPool.fiveHour.valueText : undefined;
-        const sessionWeeklyVal = effectiveSessionCapPool?.weekly.projection.isEstimated ? effectiveSessionCapPool.weekly.valueText : undefined;
+        const sessionAnyEst = Boolean(
+            effectiveSessionCapPool
+            && ((sessionAllow5hUsd && effectiveSessionCapPool.fiveHour.projection.isEstimated)
+                || (sessionAllow7dUsd && effectiveSessionCapPool.weekly.projection.isEstimated)),
+        );
+        const session5hVal = sessionAllow5hUsd && effectiveSessionCapPool?.fiveHour.projection.isEstimated ? effectiveSessionCapPool.fiveHour.valueText : undefined;
+        const sessionWeeklyVal = sessionAllow7dUsd && effectiveSessionCapPool?.weekly.projection.isEstimated ? effectiveSessionCapPool.weekly.valueText : undefined;
         const sessionProv = sessionAnyEst ? (effectiveSessionCapPool?.primary.provenanceLabel || undefined) : undefined;
         const sessionBaseBadge = effectiveSessionCapPool?.primary.baselineBadgeText || undefined;
         const sessionBaseTone = sessionBaseBadge ? effectiveSessionCapPool?.primary.baselineTone : undefined;
@@ -3543,6 +3580,7 @@ export function createSidecarRuntimeProvider(
 
     function applyFullUserStatus(fullStatus: FullUserStatus, nowMs: number): boolean {
         if (fullStatus.configs.length === 0 && !fullStatus.userInfo) {
+            userInfoVerifiedGeneration = -1;
             return false;
         }
         updateModelDisplayNames(fullStatus.configs, { authoritative: true });
@@ -3565,8 +3603,8 @@ export function createSidecarRuntimeProvider(
             userInfoVerifiedGeneration = -1;
             hasUnverifiedBackendConfigs = fullStatus.configs.length > 0;
         }
-        quotaTracker.processUpdate(fullStatus.configs, buildUsedModelIds(verifiedEmail || undefined), verifiedEmail || undefined);
         if (verifiedEmail || !(cachedUserInfo?.email || currentAccountEmail)) {
+            quotaTracker.processUpdate(fullStatus.configs, buildUsedModelIds(verifiedEmail || undefined), verifiedEmail || undefined);
             recordQuotaRunways(fullStatus.configs, nowMs);
         }
         return true;
@@ -4476,6 +4514,7 @@ export function createSidecarRuntimeProvider(
             isCustomModelActive,
             allTrajectories.map(tr => `${tr.cascadeId}:${tr.status}:${tr.stepCount}:${tr.summary || ''}:${tr.lastModifiedTime || ''}`),
             cachedUserInfo ? `${cachedUserInfo.email}:${cachedUserInfo.name}:${cachedUserInfo.planName}:${cachedUserInfo.userTierName}:${(cachedUserInfo.availableCredits || []).map(c => `${c.creditType}=${c.creditAmount}`).join(',')}` : '',
+            selectedAccountKey,
             selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '',
             [...accountSnapshots.values()].map(s => `${s.email}:${s.isActive ? 1 : 0}:${s.planName}:${s.tierName}:${s.earliestResetTime}:${(s.credits || []).map(c => `${c.creditType}=${c.creditAmount}`).join(',')}:${(s.resetPools || []).map(p => `${p.resetTime}=${p.remainingPercent ?? ''}:${p.hasUsage ? 1 : 0}`).join(';')}`),
             cachedModelConfigs.map(c => `${c.model}:${c.label}:${c.quotaInfo?.remainingFraction ?? ''}:${c.quotaInfo?.resetTime ?? ''}`),
@@ -5596,7 +5635,7 @@ export function createSidecarRuntimeProvider(
         const effectiveIncludeHtml = Boolean(snapshotOpts?.includeHtml);
         const effectivePollIntervalMs = computeNextPollDelayMs();
         // Keep countdown ticks client-side: no minuteBucket churn in cacheKey!
-        const cacheKey = `${stateRevision}|${dataRevision}|${selectionRevision}|${viewMode}|${effectiveLang}|${effectivePrivacyMasked ? 1 : 0}|${effectiveAuthScope}|${effectiveWindowId}|${effectiveIncludeHtml ? 1 : 0}|${effectivePollIntervalMs}`;
+        const cacheKey = `${stateRevision}|${dataRevision}|${selectionRevision}|${selectedAccountKey}|${viewMode}|${effectiveLang}|${effectivePrivacyMasked ? 1 : 0}|${effectiveAuthScope}|${effectiveWindowId}|${effectiveIncludeHtml ? 1 : 0}|${effectivePollIntervalMs}`;
 
         const cachedPayload = useCache ? snapshotCache.get(cacheKey) : undefined;
         if (cachedPayload) {
@@ -7044,10 +7083,18 @@ export function createSidecarRuntimeProvider(
                         }
                     }
                 };
+                // Capture caller's target account BEFORE entering `pinActionQueue` so switching accounts
+                // while an earlier pin flushes never pins/unpins the newly switched account!
+                const account = resolveRuntimeQuotaCapAccountKey(selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '');
+                if (action.command === 'pinQuotaCapBaseline') {
+                    observeAndPersistQuotaCaps(deps.now(), { account });
+                }
                 const runQueuedPinAction = pinActionQueue.then(async (): Promise<Awaited<ReturnType<typeof handleAction>>> => {
                     const nowMs = deps.now();
-                    const account = resolveRuntimeQuotaCapAccountKey(selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '');
-                    observeAndPersistQuotaCaps(nowMs, { account });
+                    const liveQueueAcct = resolveRuntimeQuotaCapAccountKey(selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '');
+                    if (normalizeQuotaCapAccount(liveQueueAcct) === normalizeQuotaCapAccount(account)) {
+                        observeAndPersistQuotaCaps(nowMs, { account });
+                    }
                     const { seriesKey } = resolveQuotaCapSeriesKey({ account, pool: rawPool, window: win });
                     const beforeSnap = quotaCapEstimator.serialize();
                     const prevPin: PinnedQuotaCapBaseline | null = beforeSnap.pinnedBaselines[seriesKey]
@@ -7213,6 +7260,7 @@ export function createSidecarRuntimeProvider(
             }
 
             case 'selectAccount': {
+                const prevSelected = selectedAccountKey;
                 const rawAccount = action.accountHandle ?? action.accountKey ?? action.email;
                 if (rawAccount === null || rawAccount === undefined || rawAccount === '') { selectedAccountKey = ''; }
                 else if (typeof rawAccount === 'string') {
@@ -7222,6 +7270,12 @@ export function createSidecarRuntimeProvider(
                     }
                     selectedAccountKey = resolvedEmail;
                 } else { return fail(400, 'Invalid account identifier'); }
+                if (selectedAccountKey !== prevSelected) {
+                    selectionRevision++;
+                    lastDataSignature = computeDataSignature();
+                }
+                bumpStateRevision();
+                pushOverlayPayloadAsync();
                 const effectiveEmail = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '';
                 const effectiveHandle = effectiveEmail ? getAccountHandle(effectiveEmail) : '';
                 return { ok: true, result: { activeAccountKey: reqMasked ? effectiveHandle : effectiveEmail, accountHandle: effectiveHandle }, snapshot: actionSnapshot() };
@@ -7246,6 +7300,8 @@ export function createSidecarRuntimeProvider(
                     return makeCommitFailureResponse('accountSnapshots', commitReceipt, getLiveReqMasked());
                 }
                 await pAcc;
+                lastDataSignature = computeDataSignature();
+                bumpStateRevision();
                 const liveMasked = getLiveReqMasked();
                 return { ok: true, result: { removed: liveMasked ? removedHandle : email, removedHandle, accountSnapshots: formatAccountSnaps(liveMasked), committed: true }, snapshot: actionSnapshot() };
             }
@@ -7265,6 +7321,8 @@ export function createSidecarRuntimeProvider(
                     return makeCommitFailureResponse('accountBillingDay', commitReceipt, getLiveReqMasked());
                 }
                 await pBill;
+                lastDataSignature = computeDataSignature();
+                bumpStateRevision();
                 const handle = getAccountHandle(email);
                 const liveMasked = getLiveReqMasked();
                 return {
