@@ -15,8 +15,8 @@
  *   - Emits single canonical `dist/SHA256SUMS.txt` covering all 3 release
  *     artifacts (`.vsix`, `-app.zip`, `-app.tar.gz`) — hard-failing when
  *     `--require-all` / `{ requireAll: true }` is set and any artifact is missing.
- *   - Enforces hard size ceilings (VSIX uncompressed <= 1.55 MB, VSIX compressed
- *     <= 560 KB for v1.18+, App ZIP < 0.55 MB) and logs target vs ceiling metrics.
+ *   - Enforces hard size ceilings (VSIX uncompressed <= 1.80 MB, VSIX compressed
+ *     <= 680 KB for v1.18.4+, App ZIP <= 0.68 MB) and logs target vs ceiling metrics.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -66,29 +66,29 @@ export const APP_BUNDLED_RUNTIME_FILES = Object.freeze([
     'sidecar-runtime.js',
 ]);
 
-// Calibrated default hard artifact size ceilings (App ZIP < 0.55 MB ALWAYS enforced as hard error).
+// Calibrated default hard artifact size ceilings (App ZIP <= 0.68 MB ALWAYS enforced as hard error).
 // Pre-README-trim default allows <= 520 KB comp / <= 1.78 MB raw; automatically tightens to
 // POST_README_TRIM_SIZE_CEILINGS (<= 515 KB comp / <= 1.75 MB raw, plus allowlisted icon.png bytes
 // when present) once Phase 4 README trim (<= 20 KB) + CHANGELOG.md + Marketplace icon land.
 export const ARTIFACT_SIZE_CEILINGS = Object.freeze({
-    vsixUncompressedMaxBytes: 1_866_465,  // <= 1.78 MB pre-README-trim hard ceiling
-    vsixCompressedMaxBytes: 532_480,      // <= 520 KB pre-README-trim hard ceiling
-    appZipMaxBytes: 576_716,              // < 0.55 MB (563.2 KB) hard ceiling ALWAYS enforced
+    vsixUncompressedMaxBytes: 1_866_465,                  // <= 1.78 MB pre-README-trim hard ceiling
+    vsixCompressedMaxBytes: 532_480,                      // <= 520 KB pre-README-trim hard ceiling
+    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),       // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
 });
 
 export const POST_README_TRIM_SIZE_CEILINGS = Object.freeze({
-    vsixUncompressedMaxBytes: 1_835_008,  // <= 1.75 MB post-README-trim (+changelog) base ceiling
-    vsixCompressedMaxBytes: 527_360,      // <= 515 KB post-README-trim (+changelog) base ceiling
-    appZipMaxBytes: 576_716,              // < 0.55 MB (563.2 KB) hard ceiling ALWAYS enforced
+    vsixUncompressedMaxBytes: 1_835_008,                  // <= 1.75 MB post-README-trim (+changelog) base ceiling
+    vsixCompressedMaxBytes: 527_360,                      // <= 515 KB post-README-trim (+changelog) base ceiling
+    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),       // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
 });
 
-// Calibrated v1.18.0+ release limits, mandatory for candidates from 1.18 onward.
-// Captures the verified 75-module Plan C + D9 + Marketplace icon floor (~533.1 KB comp / ~1.44 MB raw)
-// while keeping App Sidecar ZIP < 0.55 MB (563.2 KB) strictly unchanged.
+// Calibrated v1.18.4+ release limits, mandatory for candidates from 1.18 onward.
+// Accommodates dual-track QuotaCapEstimator + agy usage CLI adapter + Issue #89 ledger dedup
+// while keeping the strict 10-file allowlist and anti-bloat hygiene gates intact.
 export const RELEASE_STRICT_SIZE_CEILINGS = Object.freeze({
-    vsixUncompressedMaxBytes: 1_625_292,  // <= 1.55 MB calibrated v1.18.0+ release ceiling
-    vsixCompressedMaxBytes: 573_440,      // <= 560 KB calibrated v1.18.0+ release ceiling
-    appZipMaxBytes: 576_716,              // < 0.55 MB (563.2 KB) hard ceiling ALWAYS enforced
+    vsixUncompressedMaxBytes: Math.floor(1.80 * 1024 * 1024), // <= 1.80 MB calibrated v1.18.4+ release ceiling
+    vsixCompressedMaxBytes: 680 * 1024,                       // <= 680 KB calibrated v1.18.4+ release ceiling
+    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),           // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
 });
 
 // Pre-Plan-C §4.3 blueprint VSIX estimate retained for transparent console comparison.
@@ -1096,7 +1096,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         } else {
             console.log(`[package-app-plugin] Packaged v${result.version} (${result.entryCount} files, mode=${result.runtimeMode}, buildId=${result.buildId})`);
             console.log(`  Stage dir : ${result.stageDir}`);
-            console.log(`  ZIP       : ${result.zipPath} — ${formatBytesMb(result.sizes.appZipBytes)} (hard ceiling < 0.55 MB / 563.2 KB; headroom ${((result.sizes.ceilings.appZipMaxBytes - result.sizes.appZipBytes) / 1024).toFixed(1)} KB)`);
+            console.log(`  ZIP       : ${result.zipPath} — ${formatBytesMb(result.sizes.appZipBytes)} (hard ceiling <= ${(result.sizes.ceilings.appZipMaxBytes / (1024 * 1024)).toFixed(2)} MB / ${(result.sizes.ceilings.appZipMaxBytes / 1024).toFixed(1)} KB; headroom ${((result.sizes.ceilings.appZipMaxBytes - result.sizes.appZipBytes) / 1024).toFixed(1)} KB)`);
             console.log(`  TAR.GZ    : ${result.tarGzPath} — ${formatBytesMb(result.sizes.appTarGzBytes)}`);
             console.log(`  App raw   : ${formatBytesMb(result.sizes.appUncompressedBytes)} (${result.entryCount} allowlisted files, 0 legacy PNGs)`);
             if (result.mainMjsStats) {

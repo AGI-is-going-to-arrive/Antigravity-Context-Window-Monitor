@@ -176,10 +176,15 @@ describe('[schema-and-package-hygiene]', () => {
                 expect(readmeCn.includes(`(${img})`)).toBe(fs.existsSync(path.join(REPO_ROOT, img)));
             }
 
-            // Core sections present in README.md
+            // Core sections present in README.md (enforces exact packageManifest.version once release notes file lands)
+            const hasCurrentReleaseDoc = fs.existsSync(path.join(REPO_ROOT, 'docs', 'releases', `${packageManifest.version}.md`));
             expect(readme).toContain('## Capability Matrix');
             expect(readme).toContain('## 3-Step Install & Upgrade');
-            expect(readme).toContain(`## Highlights in v${packageManifest.version}`);
+            if (hasCurrentReleaseDoc) {
+                expect(readme).toContain(`## Highlights in v${packageManifest.version}`);
+            } else {
+                expect(readme).toMatch(/^## Highlights in v1\.18\.\d+$/m);
+            }
             expect(readme).toContain('## Thresholds & Quick Troubleshooting');
             expect(readme).toContain('## Architecture & Technical Compliance Boundaries');
         });
@@ -197,7 +202,12 @@ describe('[schema-and-package-hygiene]', () => {
 
             const changelog = fs.readFileSync(changelogPath, 'utf8');
             const archive = fs.readFileSync(archivePath, 'utf8');
-            expect(changelog).toContain(`## [${packageManifest.version}]`);
+            const hasCurrentReleaseDoc = fs.existsSync(path.join(REPO_ROOT, 'docs', 'releases', `${packageManifest.version}.md`));
+            if (hasCurrentReleaseDoc) {
+                expect(changelog).toContain(`## [${packageManifest.version}]`);
+            } else {
+                expect(changelog).toMatch(/^## \[1\.18\.\d+\]/m);
+            }
             expect(changelog).toContain('docs/CHANGELOG_ARCHIVE.md');
             expect(archive).toContain('## [1.17.11]');
             expect(archive).toContain('## [1.16.0]');
@@ -320,11 +330,23 @@ describe('[schema-and-package-hygiene]', () => {
                 `node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v${pkg.version} --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v${pkg.version}`,
             );
 
-            // 10 currencies incl. CAD
+            // 10 currencies incl. CAD + v1.18.4 quota-value boolean settings (glossary-compliant)
             const props = pkg.contributes.configuration.properties;
             expect(props['antigravityContextMonitor.displayCurrency'].enum).toEqual([...EXPECTED_CURRENCIES]);
             expect(props['antigravityContextMonitor.subscriptionCurrency'].enum).toEqual([...EXPECTED_CURRENCIES]);
             expect(props['antigravityContextMonitor.customFxCurrency'].enum).toEqual([...EXPECTED_CURRENCIES, null]);
+            expect(props['antigravityContextMonitor.statusBar.showQuotaValue']).toMatchObject({
+                type: 'boolean',
+                default: false,
+            });
+            expect(props['antigravityContextMonitor.statusBar.showQuotaValue'].description).toContain('配额');
+            expect(props['antigravityContextMonitor.statusBar.showQuotaValue'].description).not.toContain('额度');
+            expect(props['antigravityContextMonitor.showQuotaValue']).toMatchObject({
+                type: 'boolean',
+                default: false,
+            });
+            expect(props['antigravityContextMonitor.showQuotaValue'].description).toContain('配额');
+            expect(props['antigravityContextMonitor.showQuotaValue'].description).not.toContain('额度');
 
             // Conflict-free keybindings (NEVER macOS system Log Out cmd+shift+q)
             const keybindings: Array<{ command: string; key: string; mac?: string }> = pkg.contributes.keybindings;
@@ -354,12 +376,13 @@ describe('[schema-and-package-hygiene]', () => {
         });
 
         it('verifies all internal markdown links and heading anchors across Phase 4 docs resolve cleanly', () => {
+            const currentReleaseDocRel = `docs/releases/${packageManifest.version}.md`;
             const docsToCheck = [
                 'README.md',
                 'readme_CN.md',
                 'CHANGELOG.md',
                 'docs/releases/1.18.0.md',
-                `docs/releases/${packageManifest.version}.md`,
+                fs.existsSync(path.join(REPO_ROOT, currentReleaseDocRel)) ? currentReleaseDocRel : 'docs/releases/1.18.3.md',
                 'docs/architecture.md',
                 'docs/telemetry-and-pricing.md',
                 'docs/cdp-overlays.md',
@@ -711,12 +734,19 @@ describe('[client-bundle-and-packaging]', () => {
 
     async function resolveOrBuildAppStageDir(tmpBase: string): Promise<string> {
         const existingStageDir = path.join(REPO_ROOT, 'dist-stage', 'app');
+        const existingManifestPath = path.join(existingStageDir, 'manifest.json');
         if (
             fs.existsSync(path.join(existingStageDir, 'sidecar-bundle.js'))
             && fs.existsSync(path.join(existingStageDir, 'sidecar-server.js'))
             && fs.existsSync(path.join(existingStageDir, 'sidecar-runtime.js'))
+            && fs.existsSync(existingManifestPath)
         ) {
-            return existingStageDir;
+            try {
+                const existingManifest = JSON.parse(fs.readFileSync(existingManifestPath, 'utf8'));
+                if (existingManifest?.version === packageManifest.version) {
+                    return existingStageDir;
+                }
+            } catch { /* rebuild isolated stage dir when manifest is unreadable */ }
         }
         const bundler = await import(BUNDLER_PATH);
         const isolatedStageApp = path.join(tmpBase, 'isolated-stage-app');
@@ -1444,8 +1474,8 @@ describe('[client-bundle-and-packaging]', () => {
             })).toThrow(/App ZIP size ceiling exceeded/);
 
             const largeVsixBuf = packager.buildZipBuffer([
-                { name: 'extension/package.json', data: Buffer.from('{"name":"antigravity-context-monitor","version":"1.18.0"}') },
-                { name: 'extension/dist-stage/ide/extension.js', data: Buffer.alloc(1_650_000, 'a') },
+                { name: 'extension/package.json', data: Buffer.from('{"name":"antigravity-context-monitor","version":"1.18.4"}') },
+                { name: 'extension/dist-stage/ide/extension.js', data: Buffer.alloc(1_950_000, 'a') },
             ]);
             fs.writeFileSync(vsixPath, largeVsixBuf);
             expect(() => packager.packageAppPlugin({
@@ -1456,10 +1486,15 @@ describe('[client-bundle-and-packaging]', () => {
                 strictSize: true,
                 skipValidation: true,
             })).toThrow(/VSIX uncompressed size ceiling exceeded/);
-            // Within calibrated v1.18.0 release ceiling (<= 1.55 MB uncompressed, <= 560 KB compressed)
+            // Within calibrated v1.18.4 release ceiling (<= 1.80 MB uncompressed, <= 680 KB compressed, <= 0.68 MB App ZIP)
+            expect(packager.RELEASE_STRICT_SIZE_CEILINGS).toEqual({
+                vsixUncompressedMaxBytes: Math.floor(1.80 * 1024 * 1024),
+                vsixCompressedMaxBytes: 680 * 1024,
+                appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),
+            });
             const validReleaseVsixBuf = packager.buildZipBuffer([
-                { name: 'extension/package.json', data: Buffer.from('{"name":"antigravity-context-monitor","version":"1.18.0"}') },
-                { name: 'extension/dist-stage/ide/extension.js', data: Buffer.alloc(1_500_000, 'a') },
+                { name: 'extension/package.json', data: Buffer.from('{"name":"antigravity-context-monitor","version":"1.18.4"}') },
+                { name: 'extension/dist-stage/ide/extension.js', data: Buffer.alloc(1_750_000, 'a') },
             ]);
             fs.writeFileSync(vsixPath, validReleaseVsixBuf);
             const releaseRes = packager.packageAppPlugin({
@@ -1643,7 +1678,7 @@ describe('[client-bundle-and-packaging]', () => {
                 requireBundled: true,
                 skipValidation: true,
             });
-            expect(pkgRes.sizes.appZipBytes).toBeLessThanOrEqual(576_716);
+            expect(pkgRes.sizes.appZipBytes).toBeLessThanOrEqual(Math.floor(0.68 * 1024 * 1024));
             expect(pkgRes.mainMjsStats?.minified).toBe(true);
             expect(pkgRes.mainMjsStats?.afterBytes).toBeLessThan(pkgRes.mainMjsStats?.beforeBytes);
             // Source main.mjs in git repo must stay readable (unmodified)

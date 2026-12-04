@@ -8,7 +8,7 @@ import {
     shouldEnrichConversation,
 } from '../src/gm/parser';
 import { resolveModelId } from '../src/models';
-import { costFromTokens, findPricing } from '../src/pricing-store';
+import { costFromTokens, findPricing, findPricingForDate } from '../src/pricing-store';
 import { hasGMSummaryChanged, hasSameUsageInputs, measuredContextDrop, persistClearedToolCatalog } from '../src/extension';
 import {
     buildSummaryFromConversations,
@@ -47,7 +47,13 @@ describe('[gm-agent-hub]', () => {
                 contextWindowCapacity: 256000, contextTokensUsed: 18324,
                 retries: 0, retryTokensIn: 0, retryTokensOut: 0, retryCredits: 0, retryErrors: [], hasError: false });
             expect(resolveModelId('gemini-4-argon')).toBeUndefined();
-            expect(findPricing(call.model)).toMatchObject({ input: 2, output: 10, cacheRead: 0.1 });
+            expect(findPricingForDate(call.model, {}, '2026-10-31T00:00:00Z')).toMatchObject({ input: 2, output: 10, cacheRead: 0.1 });
+            expect(findPricingForDate(call.model, {}, '2026-12-01T00:00:00Z')).toMatchObject({ input: 4, output: 20, cacheRead: 0.2 });
+            expect(findPricing(call.model)).toMatchObject(
+                Date.now() < Date.parse('2026-12-01T00:00:00Z')
+                    ? { input: 2, output: 10, cacheRead: 0.1 }
+                    : { input: 4, output: 20, cacheRead: 0.2 },
+            );
             // With a synthetic user price, only the primary usage is billed once.
             expect(costFromTokens(call, { input: 1, output: 1, thinking: 1, cacheRead: 0, cacheWrite: 0 })).toBe(0.01291);
         });

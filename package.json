@@ -2,7 +2,7 @@
   "name": "antigravity-context-monitor",
   "displayName": "Antigravity Context Window Monitor",
   "description": "Real-time context window usage monitor for Antigravity (实时显示 Antigravity 当前会话的上下文窗口使用量和剩余量)",
-  "version": "1.18.3",
+  "version": "1.18.4",
   "publisher": "AGI-is-going-to-arrive",
   "license": "MIT",
   "icon": "assets/icon.png",
@@ -96,6 +96,16 @@
           "type": "boolean",
           "default": true,
           "description": "Show the current model's remaining quota percentage in the status bar / 在状态栏显示当前模型的剩余配额百分比"
+        },
+        "antigravityContextMonitor.statusBar.showQuotaValue": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show compact estimated remaining or used quota value alongside quota percentage in the IDE status bar / 在 IDE 状态栏的配额百分比旁显示精简估算剩余或已用等效配额金额"
+        },
+        "antigravityContextMonitor.showQuotaValue": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show compact estimated quota value on ambient HUD chips and CDP top-bar quota pill / 在原生精简 HUD 状态条与桌面悬浮层顶栏配额胶囊上显示精简估算等效配额金额"
         },
         "antigravityContextMonitor.statusBar.showResetCountdown": {
           "type": "boolean",
@@ -352,7 +362,7 @@
     "test:all": "npm test && npm run test:integration",
     "test:watch": "vitest",
     "test:dist": "node scripts/test-dist.mjs",
-    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v1.18.3 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v1.18.3"
+    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v1.18.4 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v1.18.4"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
