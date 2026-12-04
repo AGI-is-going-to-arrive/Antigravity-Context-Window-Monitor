@@ -1577,9 +1577,9 @@ describe('[w1a-ledger-gates]', () => {
                 systemContextItems: [],
             });
 
-            // Durable logical call ID is independent of mutable array index
-            expect(ledgerDedupKey('conv-win', lateWithin48h)).toBe('conv-win|exec%3Alate-36h');
-            expect(canonicalLogicalCallId('conv-win:7|exec%3Alate-36h')).toBe('conv-win|exec%3Alate-36h');
+            // Durable logical call ID is independent of mutable array index and qualified by step anchor
+            expect(ledgerDedupKey('conv-win', lateWithin48h)).toBe('conv-win|exec%3Alate-36h%7Cstep%3A1');
+            expect(canonicalLogicalCallId('conv-win:7|exec%3Alate-36h%7Cstep%3A1')).toBe('conv-win|exec%3Alate-36h%7Cstep%3A1');
 
             const extracted = tracker.getNewCallsSinceLastRecord();
             // baselinedOldCall (index 0) is NEVER emitted; lateWithin48h (index 1) & todayCall (index 3) ARE emitted!

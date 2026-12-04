@@ -157,6 +157,43 @@ export function richTipBiAttrs(
 
 // ─── Time & Size Formatters ──────────────────────────────────────────────────
 
+export interface FormattedDateTimeParts {
+    /** Local calendar date (`YYYY-MM-DD`). */
+    date: string;
+    /** Local wall-clock time (`HH:mm:ss`). */
+    time: string;
+    /** Full local timestamp (`YYYY-MM-DD HH:mm:ss`). */
+    full: string;
+}
+
+/** Parse ISO timestamp into local `YYYY-MM-DD` and `HH:mm:ss` parts (`null` when empty or invalid). */
+export function formatDateTimeParts(iso: string): FormattedDateTimeParts | null {
+    if (!iso) { return null; }
+    try {
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) { return null; }
+        const p = (n: number) => n.toString().padStart(2, '0');
+        const date = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+        const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+        return { date, time, full: `${date} ${time}` };
+    } catch {
+        return null;
+    }
+}
+
+/** Format ISO timestamp to full `YYYY-MM-DD HH:mm:ss` (local timezone). */
+export function formatFullDateTime(iso: string): string {
+    if (!iso) { return '—'; }
+    const parts = formatDateTimeParts(iso);
+    return parts ? parts.full : esc(iso);
+}
+
+/** Format ISO timestamp to `YYYY-MM-DD HH:mm` (local timezone, empty string on empty/invalid). */
+export function formatFullDateMinute(iso: string): string {
+    const parts = formatDateTimeParts(iso);
+    return parts ? `${parts.date} ${parts.time.slice(0, 5)}` : '';
+}
+
 /** Format ISO timestamp to locale short date+time (local timezone). */
 export function formatTime(iso: string): string {
     if (!iso) { return '—'; }

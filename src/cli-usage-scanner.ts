@@ -180,6 +180,12 @@ export function estimateSubscriptionRoi(
 
 export interface CliParsedCall {
     callId: string;
+    /** Step-qualified deduplication key (`exec:<id>|step:<minStep>`) so multi-step turns sharing one `executionId` never drop calls #2..N. */
+    dedupKey?: string;
+    /** Minimum valid non-negative step index when reported by SQLite/JSONL telemetry. */
+    stepAnchor?: number;
+    /** Raw backend `executionId` (when present) for cross-source DB <-> JSONL deduplication. */
+    rawExecutionId?: string;
     sessionId: string;
     dateKey: string;
     createdAtMs: number;
@@ -518,8 +524,18 @@ export function decodeCliGenMetadataBlob(
         }
         if (!Number.isFinite(createdAtMs) || createdAtMs <= 0) { return null; }
 
+        const validSteps = stepIndices.filter(n => Number.isSafeInteger(n) && n >= 0);
+        const stepAnchor = validSteps.length > 0 ? Math.min(...validSteps) : undefined;
+        const baseCallId = executionId || `cli-db:${sessionId}:${rowIdx}`;
+        const dedupKey = executionId && stepAnchor !== undefined
+            ? `exec:${executionId}|step:${stepAnchor}`
+            : baseCallId;
+
         return {
-            callId: executionId || `cli-db:${sessionId}:${rowIdx}`,
+            callId: baseCallId,
+            dedupKey,
+            ...(stepAnchor !== undefined ? { stepAnchor } : {}),
+            ...(executionId ? { rawExecutionId: executionId } : {}),
             sessionId,
             dateKey: toLocalDateKey(new Date(createdAtMs)),
             createdAtMs,
@@ -709,9 +725,45 @@ function parseJsonRecordToCliCall(
     const streamingSeconds = readNonNegFloat(obj, ['streamingSeconds', 'streaming_seconds'])
         || (cm ? readNonNegFloat(cm, ['streamingDuration', 'streamingSeconds']) : 0);
 
-    const execId = readStringField(obj, ['executionId', 'execution_id', 'callId', 'call_id', 'id']);
+    const explicitCallId = readStringField(obj, ['callId', 'call_id', 'id']);
+    const execId = readStringField(obj, ['executionId', 'execution_id'])
+        || (cm ? readStringField(cm, ['executionId', 'execution_id']) : '');
+
+    let stepAnchor: number | undefined;
+    const rawStepList = Array.isArray(obj.stepIndices)
+        ? obj.stepIndices
+        : (Array.isArray(obj.step_indices) ? obj.step_indices : null);
+    if (rawStepList && rawStepList.length > 0) {
+        const valid = rawStepList
+            .map(v => (typeof v === 'number' ? v : Number(v)))
+            .filter(n => Number.isSafeInteger(n) && n >= 0);
+        if (valid.length > 0) {
+            stepAnchor = Math.min(...valid);
+        }
+    } else {
+        const rawSingleStep = obj.stepIndex ?? obj.step_index;
+        const singleNum = typeof rawSingleStep === 'number'
+            ? rawSingleStep
+            : (typeof rawSingleStep === 'string' && rawSingleStep.trim() !== '' ? Number(rawSingleStep) : NaN);
+        if (Number.isSafeInteger(singleNum) && singleNum >= 0) {
+            stepAnchor = singleNum;
+        }
+    }
+
+    const baseCallId = explicitCallId || execId || `cli-json:${sessionId}:${lineIdx}`;
+    const dedupKey = explicitCallId
+        ? explicitCallId
+        : execId
+            ? (stepAnchor !== undefined
+                ? `exec:${execId}|step:${stepAnchor}`
+                : `exec:${execId}|jsonl:${createdAtMs}:${inputTokens}:${outputTokens}`)
+            : baseCallId;
+
     return {
-        callId: execId || `cli-json:${sessionId}:${lineIdx}`,
+        callId: baseCallId,
+        dedupKey,
+        ...(stepAnchor !== undefined ? { stepAnchor } : {}),
+        ...(execId ? { rawExecutionId: execId } : {}),
         sessionId,
         dateKey: toLocalDateKey(new Date(createdAtMs)),
         createdAtMs,
@@ -1522,15 +1574,15 @@ function yieldEventLoop(): Promise<void> {
 
 export class CliUsageScanner {
     private _cache = new Map<string, FileCacheEntry>();
-    private _cacheLimit: number;
-    private _lastScanResult: CliScanResult | null = null;
-    private _lastScanAtMs = 0;
-    private _lastScanKey = '';
-    private _lastCompleteDaysByKey = new Map<string, CliDailyUsageRecord[]>();
-    private _scanInFlight = new Map<string, Promise<CliScanResult>>();
+    #cacheLimit: number;
+    #lastScanResult: CliScanResult | null = null;
+    #lastScanAtMs = 0;
+    #lastScanKey = '';
+    #lastCompleteDaysByKey = new Map<string, CliDailyUsageRecord[]>();
+    #scanInFlight = new Map<string, Promise<CliScanResult>>();
 
     constructor(cacheLimit = DEFAULT_CACHE_LIMIT) {
-        this._cacheLimit = Math.max(50, Math.floor(cacheLimit));
+        this.#cacheLimit = Math.max(50, Math.floor(cacheLimit));
     }
 
     /** Current number of cached file entries. */
@@ -1539,13 +1591,13 @@ export class CliUsageScanner {
     /** Clear in-memory mtime+size cache and last cached scan snapshot. */
     clearCache(): void {
         this._cache.clear();
-        this._lastScanResult = null;
-        this._lastScanAtMs = 0;
-        this._lastScanKey = '';
-        this._lastCompleteDaysByKey.clear();
+        this.#lastScanResult = null;
+        this.#lastScanAtMs = 0;
+        this.#lastScanKey = '';
+        this.#lastCompleteDaysByKey.clear();
     }
 
-    private _buildScanCacheKey(options: CliScanOptions): string {
+    #buildScanCacheKey(options: CliScanOptions): string {
         const rootDir = options.cliRootDir ? path.resolve(options.cliRootDir) : resolveDefaultCliDataDir();
         const maxAgeDays = options.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS;
         const disableSqlite = Boolean(options.disableSqlite);
@@ -1559,7 +1611,7 @@ export class CliUsageScanner {
      * when uncached or older than `maxAgeMs`.
      */
     getCachedScan(options: CliCachedScanOptions = {}): CliScanResult | null {
-        const key = this._buildScanCacheKey(options);
+        const key = this.#buildScanCacheKey(options);
         const nowMs = options.now instanceof Date
             ? options.now.getTime()
             : (typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now());
@@ -1568,12 +1620,12 @@ export class CliUsageScanner {
             : DEFAULT_CACHED_SCAN_TTL_MS;
         const triggerRefresh = options.triggerRefresh !== false;
 
-        const hasMatch = this._lastScanResult !== null && this._lastScanKey === key;
-        const isFresh = hasMatch && (nowMs - this._lastScanAtMs) <= maxAgeMs;
-        if (!isFresh && triggerRefresh && !this._scanInFlight.has(key)) {
+        const hasMatch = this.#lastScanResult !== null && this.#lastScanKey === key;
+        const isFresh = hasMatch && (nowMs - this.#lastScanAtMs) <= maxAgeMs;
+        if (!isFresh && triggerRefresh && !this.#scanInFlight.has(key)) {
             void this.scanAsync(options).catch(() => {});
         }
-        return hasMatch ? this._lastScanResult : null;
+        return hasMatch ? this.#lastScanResult : null;
     }
 
     /**
@@ -1582,22 +1634,22 @@ export class CliUsageScanner {
      * Concurrent scans with matching options are coalesced onto a single in-flight Promise.
      */
     async scanAsync(options: CliScanOptions = {}): Promise<CliScanResult> {
-        const cacheKey = this._buildScanCacheKey(options);
-        const inFlight = this._scanInFlight.get(cacheKey);
+        const cacheKey = this.#buildScanCacheKey(options);
+        const inFlight = this.#scanInFlight.get(cacheKey);
         if (inFlight) {
             return await inFlight;
         }
 
-        const runPromise = this._scanAsyncImpl(options, cacheKey).finally(() => {
-            if (this._scanInFlight.get(cacheKey) === runPromise) {
-                this._scanInFlight.delete(cacheKey);
+        const runPromise = this.#scanAsyncImpl(options, cacheKey).finally(() => {
+            if (this.#scanInFlight.get(cacheKey) === runPromise) {
+                this.#scanInFlight.delete(cacheKey);
             }
         });
-        this._scanInFlight.set(cacheKey, runPromise);
+        this.#scanInFlight.set(cacheKey, runPromise);
         return await runPromise;
     }
 
-    private _buildFinalResult(
+    #buildFinalResult(
         cacheKey: string,
         nowMs: number,
         nowDate: Date,
@@ -1656,9 +1708,9 @@ export class CliUsageScanner {
         let days = freshDays;
         let preservedLastComplete = false;
         if (!isDegraded) {
-            this._lastCompleteDaysByKey.set(cacheKey, cloneDailyUsageRecords(freshDays));
+            this.#lastCompleteDaysByKey.set(cacheKey, cloneDailyUsageRecords(freshDays));
         } else {
-            const prevComplete = this._lastCompleteDaysByKey.get(cacheKey);
+            const prevComplete = this.#lastCompleteDaysByKey.get(cacheKey);
             if (prevComplete) {
                 days = cloneDailyUsageRecords(prevComplete);
                 preservedLastComplete = true;
@@ -1682,14 +1734,14 @@ export class CliUsageScanner {
             errorsSkipped: counters.errorsSkipped,
             scannedAt: nowDate.toISOString(),
         };
-        this._lastScanResult = result;
-        this._lastScanAtMs = nowMs;
-        this._lastScanKey = cacheKey;
+        this.#lastScanResult = result;
+        this.#lastScanAtMs = nowMs;
+        this.#lastScanKey = cacheKey;
         return result;
     }
 
-    private _unavailableRoot(cacheKey: string, rootDir: string, nowDate: Date, budget: ScanBudgetState): CliScanResult {
-        const previous = this._lastCompleteDaysByKey.get(cacheKey);
+    #unavailableRoot(cacheKey: string, rootDir: string, nowDate: Date, budget: ScanBudgetState): CliScanResult {
+        const previous = this.#lastCompleteDaysByKey.get(cacheKey);
         const unavailableRes: CliScanResult = {
             available: false,
             status: 'unavailable',
@@ -1707,13 +1759,13 @@ export class CliUsageScanner {
             errorsSkipped: 0,
             scannedAt: nowDate.toISOString(),
         };
-        this._lastScanResult = unavailableRes;
-        this._lastScanAtMs = nowDate.getTime();
-        this._lastScanKey = cacheKey;
+        this.#lastScanResult = unavailableRes;
+        this.#lastScanAtMs = nowDate.getTime();
+        this.#lastScanKey = cacheKey;
         return unavailableRes;
     }
 
-    private async _scanAsyncImpl(options: CliScanOptions, cacheKey: string): Promise<CliScanResult> {
+    async #scanAsyncImpl(options: CliScanOptions, cacheKey: string): Promise<CliScanResult> {
         const nowDate = options.now instanceof Date
             ? options.now
             : (typeof options.now === 'number' && Number.isFinite(options.now) ? new Date(options.now) : new Date());
@@ -1726,7 +1778,7 @@ export class CliUsageScanner {
 
         const rootStat = await safeStatAsync(rootDir);
         if (!rootStat || !rootStat.isDirectory()) {
-            return this._unavailableRoot(cacheKey, rootDir, nowDate, budget);
+            return this.#unavailableRoot(cacheKey, rootDir, nowDate, budget);
         }
 
         const counters = {
@@ -1743,6 +1795,7 @@ export class CliUsageScanner {
 
         const seenCallIds = new Set<string>();
         const seenDbContentFingerprints = new Set<string>();
+        const seenDbExecIds = new Set<string>();
         const allCalls: CliParsedCall[] = [];
 
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
@@ -1799,7 +1852,7 @@ export class CliUsageScanner {
                 );
                 recordOutcomeStatus(outcome);
                 if (outcome.cacheable) {
-                    this._setCache(filePath, { signature, calls: outcome.calls });
+                    this.#setCache(filePath, { signature, calls: outcome.calls });
                 }
                 return outcome.calls;
             }
@@ -1807,21 +1860,30 @@ export class CliUsageScanner {
             const outcome = await parseJsonlFileBoundedAsync(filePath, stat, sessionId, 0, budget);
             recordOutcomeStatus(outcome);
             if (outcome.cacheable) {
-                this._setCache(filePath, { signature, calls: outcome.calls });
+                this.#setCache(filePath, { signature, calls: outcome.calls });
             }
             return outcome.calls;
         };
 
         const addCalls = (calls: CliParsedCall[], source: 'db' | 'jsonl'): void => {
             for (const c of calls) {
-                if (seenCallIds.has(c.callId)) { continue; }
+                const effectiveKey = c.dedupKey || c.callId;
+                if (seenCallIds.has(effectiveKey)) { continue; }
                 const fp = buildCliCallContentFingerprint(c);
-                if (source === 'jsonl' && c.callId.startsWith('cli-json:') && seenDbContentFingerprints.has(fp)) {
-                    continue;
+                if (source === 'jsonl') {
+                    if (c.rawExecutionId && seenDbExecIds.has(c.rawExecutionId)) {
+                        continue;
+                    }
+                    if ((c.callId.startsWith('cli-json:') || effectiveKey.includes('|jsonl:')) && seenDbContentFingerprints.has(fp)) {
+                        continue;
+                    }
                 }
-                seenCallIds.add(c.callId);
+                seenCallIds.add(effectiveKey);
                 if (source === 'db') {
                     seenDbContentFingerprints.add(fp);
+                    if (c.rawExecutionId) {
+                        seenDbExecIds.add(c.rawExecutionId);
+                    }
                 }
                 allCalls.push(c);
             }
@@ -1913,7 +1975,7 @@ export class CliUsageScanner {
             }
         }
 
-        return this._buildFinalResult(
+        return this.#buildFinalResult(
             cacheKey, nowMs, nowDate, rootDir, allCalls, options.customPricing || {}, budget, counters,
         );
     }
@@ -1931,12 +1993,12 @@ export class CliUsageScanner {
         const maxFiles = Math.max(1, Math.floor(options.maxFiles ?? DEFAULT_MAX_FILES));
         const maxAgeDays = options.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS;
         const minMtimeMs = maxAgeDays > 0 ? nowMs - maxAgeDays * 86_400_000 : 0;
-        const cacheKey = this._buildScanCacheKey(options);
+        const cacheKey = this.#buildScanCacheKey(options);
         const budget = createScanBudgetState(options, maxFiles);
 
         const rootStat = safeStat(rootDir);
         if (!rootStat || !rootStat.isDirectory()) {
-            return this._unavailableRoot(cacheKey, rootDir, nowDate, budget);
+            return this.#unavailableRoot(cacheKey, rootDir, nowDate, budget);
         }
 
         const counters = {
@@ -1953,6 +2015,7 @@ export class CliUsageScanner {
 
         const seenCallIds = new Set<string>();
         const seenDbContentFingerprints = new Set<string>();
+        const seenDbExecIds = new Set<string>();
         const allCalls: CliParsedCall[] = [];
 
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
@@ -2007,7 +2070,7 @@ export class CliUsageScanner {
                 );
                 recordOutcomeStatus(outcome);
                 if (outcome.cacheable) {
-                    this._setCache(filePath, { signature, calls: outcome.calls });
+                    this.#setCache(filePath, { signature, calls: outcome.calls });
                 }
                 return outcome.calls;
             }
@@ -2015,21 +2078,30 @@ export class CliUsageScanner {
             const outcome = parseJsonlFileBoundedSync(filePath, stat, sessionId, 0, budget);
             recordOutcomeStatus(outcome);
             if (outcome.cacheable) {
-                this._setCache(filePath, { signature, calls: outcome.calls });
+                this.#setCache(filePath, { signature, calls: outcome.calls });
             }
             return outcome.calls;
         };
 
         const addCalls = (calls: CliParsedCall[], source: 'db' | 'jsonl'): void => {
             for (const c of calls) {
-                if (seenCallIds.has(c.callId)) { continue; }
+                const effectiveKey = c.dedupKey || c.callId;
+                if (seenCallIds.has(effectiveKey)) { continue; }
                 const fp = buildCliCallContentFingerprint(c);
-                if (source === 'jsonl' && c.callId.startsWith('cli-json:') && seenDbContentFingerprints.has(fp)) {
-                    continue;
+                if (source === 'jsonl') {
+                    if (c.rawExecutionId && seenDbExecIds.has(c.rawExecutionId)) {
+                        continue;
+                    }
+                    if ((c.callId.startsWith('cli-json:') || effectiveKey.includes('|jsonl:')) && seenDbContentFingerprints.has(fp)) {
+                        continue;
+                    }
                 }
-                seenCallIds.add(c.callId);
+                seenCallIds.add(effectiveKey);
                 if (source === 'db') {
                     seenDbContentFingerprints.add(fp);
+                    if (c.rawExecutionId) {
+                        seenDbExecIds.add(c.rawExecutionId);
+                    }
                 }
                 allCalls.push(c);
             }
@@ -2119,15 +2191,15 @@ export class CliUsageScanner {
             }
         }
 
-        return this._buildFinalResult(
+        return this.#buildFinalResult(
             cacheKey, nowMs, nowDate, rootDir, allCalls, options.customPricing || {}, budget, counters,
         );
     }
 
-    private _setCache(key: string, value: FileCacheEntry): void {
+    #setCache(key: string, value: FileCacheEntry): void {
         if (this._cache.has(key)) {
             this._cache.delete(key);
-        } else if (this._cache.size >= this._cacheLimit) {
+        } else if (this._cache.size >= this.#cacheLimit) {
             const oldestKey = this._cache.keys().next().value;
             if (oldestKey !== undefined) {
                 this._cache.delete(oldestKey);

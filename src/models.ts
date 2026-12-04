@@ -55,295 +55,230 @@ function resolveOrchestratorAlias(value: string): string | undefined {
     return undefined;
 }
 
-// ─── Default Context Limits ──────────────────────────────────────────────────
+// ─── Default Context Limits, Aliases, Pools & Fallback Names ─────────────────
+// Packed as tab-delimited catalog strings (>=64B) so build-bundles.mjs includes
+// them in the zero-dep Brotli dictionary while preserving exact insertion order.
 
-export const DEFAULT_CONTEXT_LIMITS: Record<string, number> = {
-    // Neon, from the running IDE catalog on 2026-11-19 (re-verified 2026-11-22). Live compression: 512,000.
-    MODEL_PLACEHOLDER_M532: 511_000, // High
-    MODEL_PLACEHOLDER_M533: 511_000, // Medium
-    MODEL_PLACEHOLDER_M534: 511_000, // Low
-    MODEL_PLACEHOLDER_M535: 511_000, // Extra High (XHigh in the catalog)
-    MODEL_PLACEHOLDER_M537: 511_000, // Orchestrator (Neon)
-    // Orchestrator coordinators and delegated worker — live IDE 2026-11-22 doubled to 512,000.
-    MODEL_PLACEHOLDER_M667: 511_000, // Orchestrator (Carbon) — live compression limit: 512,000
-    MODEL_PLACEHOLDER_M681: 511_000, // Orchestrator (Argon) — live compression limit: 512,000
-    MODEL_PLACEHOLDER_M669: 511_000, // Gemini 4 Hydrogen (Orchestrator) — live compression limit: 512,000
-    // ── Platform truncation thresholds (from GM plannerConfig.truncationThresholdTokens) ──
-    // These are the ACTUAL context window limits enforced by the platform,
-    // NOT the model's native context window size.
-    // Verified via diag-scripts/my-tools/extra/all-models-deep-miner.ts (2026-05-19);
-    // Gemini 3.6 Flash tiers + 3.5 Flash checkpointer bump verified via live LS probe (2026-07-22);
-    // Gemini 3.8 Flash tiers verified against two live Antigravity IDE LS instances (2026-09-05).
-    // Gemini 3.7 Flash tiers + the 3.6 Flash renumber verified via live LS probe (2026-08-14).
-    // All Gemini 4 families & Orchestrators verified at 512,000 via live LS 2.34.0 / agy 1.5.14 (2026-11-22).
-    // Note: All fallback limits are intentionally offset by -1,000 (1K) so that in daily use,
-    // you can instantly recognize if the extension has successfully overridden the fallback with live captures.
-    // Gemini 4 Hydrogen verified via live LS 2.34.0 (2026-11-22).
-    'MODEL_PLACEHOLDER_M525': 511_000,  // High — live compression limit: 512,000
-    'MODEL_PLACEHOLDER_M526': 511_000,  // Medium
-    'MODEL_PLACEHOLDER_M527': 511_000,  // Low
-    'MODEL_PLACEHOLDER_M528': 511_000,  // XHigh (Extra High in the IDE picker)
-    'MODEL_PLACEHOLDER_M530': 511_000,  // Gemini 4 Hydrogen (Tiered High, catalog-only)
-    'MODEL_PLACEHOLDER_M531': 511_000,  // Gemini 4 Hydrogen (Tiered XHigh, catalog-only)
-    // Gemini 4 Carbon verified via live LS 2.34.0 (2026-11-22).
-    'MODEL_PLACEHOLDER_M427': 511_000,  // High — live compression limit: 512,000
-    'MODEL_PLACEHOLDER_M437': 511_000,  // Medium
-    'MODEL_PLACEHOLDER_M438': 511_000,  // Low
-    // Gemini 4 Argon verified via live LS 2.34.0 (2026-11-22).
-    'MODEL_PLACEHOLDER_M417': 511_000,  // High — live compression limit: 512,000
-    'MODEL_PLACEHOLDER_M418': 511_000,  // Medium
-    'MODEL_PLACEHOLDER_M419': 511_000,  // Low
-    'MODEL_PLACEHOLDER_M318': 255_000,  // Gemini 3.8 Flash (High) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M319': 255_000,  // Gemini 3.8 Flash (Medium) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M320': 255_000,  // Gemini 3.8 Flash (Low) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M322': 255_000,  // Gemini 3.8 Flash (Tiered, catalog-only) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M298': 255_000,  // Gemini 3.7 Flash (High) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M299': 255_000,  // Gemini 3.7 Flash (Medium) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M300': 255_000,  // Gemini 3.7 Flash (Low) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M71': 255_000,   // Gemini 3.6 Flash (High) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M72': 255_000,   // Gemini 3.6 Flash (Medium) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M73': 255_000,   // Gemini 3.6 Flash (Low) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M264': 255_000,  // [Retired] Gemini 3.6 Flash (High) — renumbered to M71 (2026-08 live); kept for archived-data parsing
-    'MODEL_PLACEHOLDER_M265': 255_000,  // [Retired] Gemini 3.6 Flash (Medium) — renumbered to M72 (2026-08 live); kept for archived-data parsing
-    'MODEL_PLACEHOLDER_M266': 255_000,  // [Retired] Gemini 3.6 Flash (Low) — renumbered to M73 (2026-08 live); kept for archived-data parsing
-    'MODEL_PLACEHOLDER_M196': 255_000,  // Gemini 3.6 Flash (Tiered, catalog-only) — fallback offset by -1K (live: 256,000)
-    'MODEL_PLACEHOLDER_M16': 127_000,   // Gemini 3.1 Pro (High) — fallback offset by -1K (live: 128,000)
-    'MODEL_PLACEHOLDER_M37': 127_000,   // [Legacy] Gemini 3.1 Pro (High) — fallback offset by -1K (live: 128,000)
-    'MODEL_PLACEHOLDER_M36': 127_000,   // Gemini 3.1 Pro (Low)  — fallback offset by -1K (live: 128,000)
-    'MODEL_PLACEHOLDER_M84': 255_000,   // Gemini 3.5 Flash (High) — 2026-07 live doubled to 256,000 (M84 took over 3.5F High identity)
-    'MODEL_PLACEHOLDER_M20': 255_000,   // Gemini 3.5 Flash (Medium) — 2026-07 live doubled to 256,000
-    'MODEL_PLACEHOLDER_M187': 255_000,  // Gemini 3.5 Flash (Low) — 2026-07 live doubled to 256,000
-    'MODEL_PLACEHOLDER_M133': 127_000,  // [Retired] Gemini 3.5 Flash (High) — predecessor of M84; retained for archived-data parsing
-    'MODEL_PLACEHOLDER_M132': 127_000,  // [Retired] Gemini 3.5 Flash (High) — predecessor of M84; retained for archived-data parsing
-    'MODEL_PLACEHOLDER_M47': 127_000,   // [Legacy] Gemini 3 Flash (older ID) — fallback offset by -1K (live: 128,000)
-    'MODEL_PLACEHOLDER_M18': 127_000,   // Gemini 3 Flash (catalog-only, not in picker) — fallback offset by -1K (live 2026-08: 128,000)
-    'MODEL_PLACEHOLDER_M400': 255_000,  // Claude Opus 5.5 (Low) — live LS 2026-10-03: 256,000
-    'MODEL_PLACEHOLDER_M401': 255_000,  // Claude Opus 5.5 (Medium)
-    'MODEL_PLACEHOLDER_M402': 255_000,  // Claude Opus 5.5 (High)
-    'MODEL_PLACEHOLDER_M403': 255_000,  // Claude Sonnet 5.5 (Low)
-    'MODEL_PLACEHOLDER_M404': 255_000,  // Claude Sonnet 5.5 (Medium)
-    'MODEL_PLACEHOLDER_M405': 255_000,  // Claude Sonnet 5.5 (High)
-    'MODEL_PLACEHOLDER_M35': 159_000,   // Claude Sonnet 4.6 (Thinking) — fallback offset by -1K (live: 160,000)
-    'MODEL_PLACEHOLDER_M26': 159_000,   // Claude Opus 4.6 (Thinking)  — fallback offset by -1K (live: 160,000)
-    'MODEL_OPENAI_GPT_OSS_120B_MEDIUM': 79_000,   // GPT-OSS 120B (Medium) — fallback offset by -1K (live: 80,000)
-};
+const CONTEXT_LIMITS_CATALOG = `MODEL_PLACEHOLDER_M532\t511000
+MODEL_PLACEHOLDER_M533\t511000
+MODEL_PLACEHOLDER_M534\t511000
+MODEL_PLACEHOLDER_M535\t511000
+MODEL_PLACEHOLDER_M537\t511000
+MODEL_PLACEHOLDER_M667\t511000
+MODEL_PLACEHOLDER_M681\t511000
+MODEL_PLACEHOLDER_M669\t511000
+MODEL_PLACEHOLDER_M525\t511000
+MODEL_PLACEHOLDER_M526\t511000
+MODEL_PLACEHOLDER_M527\t511000
+MODEL_PLACEHOLDER_M528\t511000
+MODEL_PLACEHOLDER_M530\t511000
+MODEL_PLACEHOLDER_M531\t511000
+MODEL_PLACEHOLDER_M427\t511000
+MODEL_PLACEHOLDER_M437\t511000
+MODEL_PLACEHOLDER_M438\t511000
+MODEL_PLACEHOLDER_M417\t511000
+MODEL_PLACEHOLDER_M418\t511000
+MODEL_PLACEHOLDER_M419\t511000
+MODEL_PLACEHOLDER_M318\t255000
+MODEL_PLACEHOLDER_M319\t255000
+MODEL_PLACEHOLDER_M320\t255000
+MODEL_PLACEHOLDER_M322\t255000
+MODEL_PLACEHOLDER_M298\t255000
+MODEL_PLACEHOLDER_M299\t255000
+MODEL_PLACEHOLDER_M300\t255000
+MODEL_PLACEHOLDER_M71\t255000
+MODEL_PLACEHOLDER_M72\t255000
+MODEL_PLACEHOLDER_M73\t255000
+MODEL_PLACEHOLDER_M264\t255000
+MODEL_PLACEHOLDER_M265\t255000
+MODEL_PLACEHOLDER_M266\t255000
+MODEL_PLACEHOLDER_M196\t255000
+MODEL_PLACEHOLDER_M16\t127000
+MODEL_PLACEHOLDER_M37\t127000
+MODEL_PLACEHOLDER_M36\t127000
+MODEL_PLACEHOLDER_M84\t255000
+MODEL_PLACEHOLDER_M20\t255000
+MODEL_PLACEHOLDER_M187\t255000
+MODEL_PLACEHOLDER_M133\t127000
+MODEL_PLACEHOLDER_M132\t127000
+MODEL_PLACEHOLDER_M47\t127000
+MODEL_PLACEHOLDER_M18\t127000
+MODEL_PLACEHOLDER_M198\t127000
+MODEL_PLACEHOLDER_M50\t127000
+MODEL_GOOGLE_GEMINI_2_5_FLASH\t127000
+MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\t127000
+MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\t127000
+MODEL_PLACEHOLDER_M400\t255000
+MODEL_PLACEHOLDER_M401\t255000
+MODEL_PLACEHOLDER_M402\t255000
+MODEL_PLACEHOLDER_M403\t255000
+MODEL_PLACEHOLDER_M404\t255000
+MODEL_PLACEHOLDER_M405\t255000
+MODEL_PLACEHOLDER_M35\t159000
+MODEL_PLACEHOLDER_M26\t159000
+MODEL_OPENAI_GPT_OSS_120B_MEDIUM\t79000`;
+
+export const DEFAULT_CONTEXT_LIMITS: Record<string, number> = Object.fromEntries(
+    CONTEXT_LIMITS_CATALOG.split('\n').map(line => {
+        const [k, v] = line.split('\t');
+        return [k, Number(v)];
+    }),
+);
 
 export const DEFAULT_CONTEXT_LIMIT = 159_000;
 
-// ─── Model Display Names ─────────────────────────────────────────────────────
-// Starts empty — populated dynamically by `updateModelDisplayNames()` from
-// the LS GetUserStatus API. Static fallbacks below also resolve archived records.
-
 let modelDisplayNames: Record<string, string> = {};
-/** responseModel -> placeholder ID reverse map (populated from GM data).
- *  Pre-seeded with known stable aliases so findPricing works before fetchAll.
- *  Source: GetAvailableModels API (all_models_parameter_map.md 2026-05-22) */
-let responseModelAliases: Record<string, string> = {
-    'gemini-pro-orchestrator': 'MODEL_PLACEHOLDER_M667',
-    'gemini-pro-orchestrator-argon': 'MODEL_PLACEHOLDER_M681',
-    'gemini-pro-orchestrator-neon': 'MODEL_PLACEHOLDER_M537',
-    'gemini-flash-worker-agy': 'MODEL_PLACEHOLDER_M669',
-    // Dedicated image model, verified from imageGenerationModelIds (2026-10-31).
-    'gemini-3.1-flash-image': 'MODEL_PLACEHOLDER_M21',
-    'gemini-4-neon-high': 'MODEL_PLACEHOLDER_M532',
-    'gemini-4-neon-medium': 'MODEL_PLACEHOLDER_M533',
-    'gemini-4-neon-low': 'MODEL_PLACEHOLDER_M534',
-    'gemini-4-neon-xhigh': 'MODEL_PLACEHOLDER_M535',
-    // Gemini 4 Hydrogen aliases (live GetUserStatus + GetAvailableModels, 2026-11-22).
-    'gemini-4-hydrogen-high': 'MODEL_PLACEHOLDER_M525',
-    'gemini-4-hydrogen-medium': 'MODEL_PLACEHOLDER_M526',
-    'gemini-4-hydrogen-low': 'MODEL_PLACEHOLDER_M527',
-    'gemini-4-hydrogen-xhigh': 'MODEL_PLACEHOLDER_M528',
-    'gemini-4-hydrogen-tiered-high': 'MODEL_PLACEHOLDER_M530',
-    'gemini-4-hydrogen-tiered-xhigh': 'MODEL_PLACEHOLDER_M531',
-    'gemini-4-hydrogen-sonar': 'MODEL_PLACEHOLDER_M578',
-    // Gemini 4 Carbon aliases (live GetUserStatus + GetAvailableModels, 2026-11-11).
-    'gemini-4-carbon-high': 'MODEL_PLACEHOLDER_M427',
-    'gemini-4-carbon-medium': 'MODEL_PLACEHOLDER_M437',
-    'gemini-4-carbon-low': 'MODEL_PLACEHOLDER_M438',
-    // Gemini 4 Argon aliases (live GetUserStatus + GetAvailableModels, 2026-10-31).
-    'gemini-4-argon-high': 'MODEL_PLACEHOLDER_M417',
-    'gemini-4-argon-medium': 'MODEL_PLACEHOLDER_M418',
-    'gemini-4-argon-low': 'MODEL_PLACEHOLDER_M419',
-    // Gemini Pro aliases
-    'gemini-pro-default': 'MODEL_PLACEHOLDER_M16',       // legacy responseModel for M16
-    'gemini-pro-agent': 'MODEL_PLACEHOLDER_M16',          // current model_id for M16
-    'gemini-3.1-pro-high': 'MODEL_PLACEHOLDER_M37',       // model_id for M37
-    'gemini-3.1-pro-low': 'MODEL_PLACEHOLDER_M36',        // model_id for M36
-    // Gemini Flash aliases
-    'gemini-3-flash-a': 'MODEL_PLACEHOLDER_M132',          // [Retired] legacy responseModel — kept for persisted-data parsing
-    'gemini-3-flash-agent': 'MODEL_PLACEHOLDER_M84',      // model_id for M84 (3.5 Flash High) — took over this key from M133 (2026-07 live)
-    'gemini-3-flash-b': 'MODEL_PLACEHOLDER_M133',          // [Retired] responseModel alias for M133 — kept for persisted-data parsing
-    'gemini-3.5-flash-low': 'MODEL_PLACEHOLDER_M20',      // model_id for M20 (3.5 Flash Medium)
-    'gemini-3-flash': 'MODEL_PLACEHOLDER_M18',             // backend command model
-    // Gemini 3.8 Flash aliases (two live Antigravity IDE LS instances, 2026-09-05; M318 is the platform default)
-    'gemini-3.8-flash-high': 'MODEL_PLACEHOLDER_M318',    // model_id for M318
-    'gemini-3.8-flash-medium': 'MODEL_PLACEHOLDER_M319',  // model_id for M319
-    'gemini-3.8-flash-low': 'MODEL_PLACEHOLDER_M320',     // model_id for M320
-    'gemini-3.8-flash-tiered': 'MODEL_PLACEHOLDER_M322',  // catalog-only tiered router
-    // Gemini 3.7 Flash aliases (live LS probe 2026-08-14: M298/M299/M300 picker, M298 is the platform default)
-    'gemini-3.7-flash-high': 'MODEL_PLACEHOLDER_M298',    // model_id for M298
-    'gemini-3.7-flash-medium': 'MODEL_PLACEHOLDER_M299',  // model_id for M299
-    'gemini-3.7-flash-low': 'MODEL_PLACEHOLDER_M300',     // model_id for M300
-    // Gemini 3.6 Flash aliases — the platform RENUMBERED these from M264/M265/M266 to M71/M72/M73
-    // (live LS probe 2026-08-14, cross-checked against two language-server instances). The alias must
-    // point at the ACTIVE ID so freshly captured GM records land on the live spec; the old IDs survive
-    // only as retired display-name fallbacks for archived data (see RETIRED_PLACEHOLDER_IDS).
-    'gemini-3.6-flash-high': 'MODEL_PLACEHOLDER_M71',     // model_id for M71 (was M264 before the renumber)
-    'gemini-3.6-flash-medium': 'MODEL_PLACEHOLDER_M72',   // model_id for M72 (was M265 before the renumber)
-    'gemini-3.6-flash-low': 'MODEL_PLACEHOLDER_M73',      // model_id for M73 (was M266 before the renumber)
-    'gemini-3.6-flash-tiered': 'MODEL_PLACEHOLDER_M196',  // catalog-only tiered router
-    // Claude aliases
-    'claude-opus-5-5-low': 'MODEL_PLACEHOLDER_M400',
-    'claude-opus-5-5-medium': 'MODEL_PLACEHOLDER_M401',
-    'claude-opus-5-5-high': 'MODEL_PLACEHOLDER_M402',
-    'claude-sonnet-5-5-low': 'MODEL_PLACEHOLDER_M403',
-    'claude-sonnet-5-5-medium': 'MODEL_PLACEHOLDER_M404',
-    'claude-sonnet-5-5-high': 'MODEL_PLACEHOLDER_M405',
-    'claude-opus-4-6-thinking': 'MODEL_PLACEHOLDER_M26',  // model_id for Opus
-    'claude-sonnet-4-6': 'MODEL_PLACEHOLDER_M35',          // model_id for Sonnet
-    // GPT-OSS
-    'gpt-oss-120b-medium': 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM',
-};
-/** Whether to append diagnostic short ID suffix (e.g. "(M16)") to display names. */
+
+const RESPONSE_MODEL_ALIASES_CATALOG = `gemini-pro-orchestrator\tMODEL_PLACEHOLDER_M667
+gemini-pro-orchestrator-argon\tMODEL_PLACEHOLDER_M681
+gemini-pro-orchestrator-neon\tMODEL_PLACEHOLDER_M537
+gemini-flash-worker-agy\tMODEL_PLACEHOLDER_M669
+gemini-3.1-flash-image\tMODEL_PLACEHOLDER_M21
+gemini-4-neon-high\tMODEL_PLACEHOLDER_M532
+gemini-4-neon-medium\tMODEL_PLACEHOLDER_M533
+gemini-4-neon-low\tMODEL_PLACEHOLDER_M534
+gemini-4-neon-xhigh\tMODEL_PLACEHOLDER_M535
+gemini-4-hydrogen-high\tMODEL_PLACEHOLDER_M525
+gemini-4-hydrogen-medium\tMODEL_PLACEHOLDER_M526
+gemini-4-hydrogen-low\tMODEL_PLACEHOLDER_M527
+gemini-4-hydrogen-xhigh\tMODEL_PLACEHOLDER_M528
+gemini-4-hydrogen-tiered-high\tMODEL_PLACEHOLDER_M530
+gemini-4-hydrogen-tiered-xhigh\tMODEL_PLACEHOLDER_M531
+gemini-4-hydrogen-sonar\tMODEL_PLACEHOLDER_M578
+gemini-4-carbon-high\tMODEL_PLACEHOLDER_M427
+gemini-4-carbon-medium\tMODEL_PLACEHOLDER_M437
+gemini-4-carbon-low\tMODEL_PLACEHOLDER_M438
+gemini-4-argon-high\tMODEL_PLACEHOLDER_M417
+gemini-4-argon-medium\tMODEL_PLACEHOLDER_M418
+gemini-4-argon-low\tMODEL_PLACEHOLDER_M419
+gemini-pro-default\tMODEL_PLACEHOLDER_M16
+gemini-pro-agent\tMODEL_PLACEHOLDER_M16
+gemini-3.1-pro-high\tMODEL_PLACEHOLDER_M37
+gemini-3.1-pro-low\tMODEL_PLACEHOLDER_M36
+gemini-3-flash-a\tMODEL_PLACEHOLDER_M132
+gemini-3-flash-agent\tMODEL_PLACEHOLDER_M84
+gemini-3-flash-b\tMODEL_PLACEHOLDER_M133
+gemini-3.5-flash-low\tMODEL_PLACEHOLDER_M20
+gemini-3.5-flash-lite\tMODEL_PLACEHOLDER_M198
+gemini-3.1-flash-lite\tMODEL_PLACEHOLDER_M50
+gemini-3-flash\tMODEL_PLACEHOLDER_M18
+gemini-2.5-flash\tMODEL_GOOGLE_GEMINI_2_5_FLASH
+gemini-2.5-flash-lite\tMODEL_GOOGLE_GEMINI_2_5_FLASH_LITE
+gemini-2.5-flash-thinking\tMODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING
+tab_flash_lite_preview\tMODEL_PLACEHOLDER_M19
+tab_jump_flash_lite_preview\tMODEL_PLACEHOLDER_M28
+gemini-3.8-flash-high\tMODEL_PLACEHOLDER_M318
+gemini-3.8-flash-medium\tMODEL_PLACEHOLDER_M319
+gemini-3.8-flash-low\tMODEL_PLACEHOLDER_M320
+gemini-3.8-flash-tiered\tMODEL_PLACEHOLDER_M322
+gemini-3.7-flash-high\tMODEL_PLACEHOLDER_M298
+gemini-3.7-flash-medium\tMODEL_PLACEHOLDER_M299
+gemini-3.7-flash-low\tMODEL_PLACEHOLDER_M300
+gemini-3.6-flash-high\tMODEL_PLACEHOLDER_M71
+gemini-3.6-flash-medium\tMODEL_PLACEHOLDER_M72
+gemini-3.6-flash-low\tMODEL_PLACEHOLDER_M73
+gemini-3.6-flash-tiered\tMODEL_PLACEHOLDER_M196
+claude-opus-5-5-low\tMODEL_PLACEHOLDER_M400
+claude-opus-5-5-medium\tMODEL_PLACEHOLDER_M401
+claude-opus-5-5-high\tMODEL_PLACEHOLDER_M402
+claude-sonnet-5-5-low\tMODEL_PLACEHOLDER_M403
+claude-sonnet-5-5-medium\tMODEL_PLACEHOLDER_M404
+claude-sonnet-5-5-high\tMODEL_PLACEHOLDER_M405
+claude-opus-4-6-thinking\tMODEL_PLACEHOLDER_M26
+claude-opus-4-6\tMODEL_PLACEHOLDER_M26
+claude-sonnet-4-6\tMODEL_PLACEHOLDER_M35
+gpt-oss-120b-medium\tMODEL_OPENAI_GPT_OSS_120B_MEDIUM
+gpt-oss-120b\tMODEL_OPENAI_GPT_OSS_120B_MEDIUM`;
+
+let responseModelAliases: Record<string, string> = Object.fromEntries(
+    RESPONSE_MODEL_ALIASES_CATALOG.split('\n').map(line => line.split('\t') as [string, string]),
+);
 let showModelShortId = false;
 
-const KNOWN_QUOTA_POOLS: Record<string, string> = {
-    // Orchestrator and its delegated worker consume the Gemini family allowance.
-    MODEL_PLACEHOLDER_M667: 'gemini',
-    MODEL_PLACEHOLDER_M681: 'gemini',
-    MODEL_PLACEHOLDER_M537: 'gemini',
-    MODEL_PLACEHOLDER_M669: 'gemini',
-    // Gemini pool — Neon, Hydrogen, Carbon, Argon, Flash and Pro.
-    MODEL_PLACEHOLDER_M532: 'gemini',
-    MODEL_PLACEHOLDER_M533: 'gemini',
-    MODEL_PLACEHOLDER_M534: 'gemini',
-    MODEL_PLACEHOLDER_M535: 'gemini',
-    'MODEL_PLACEHOLDER_M525': 'gemini',
-    'MODEL_PLACEHOLDER_M526': 'gemini',
-    'MODEL_PLACEHOLDER_M527': 'gemini',
-    'MODEL_PLACEHOLDER_M528': 'gemini',
-    'MODEL_PLACEHOLDER_M530': 'gemini',
-    'MODEL_PLACEHOLDER_M531': 'gemini',
-    'MODEL_PLACEHOLDER_M578': 'gemini',
-    'MODEL_PLACEHOLDER_M427': 'gemini',
-    'MODEL_PLACEHOLDER_M437': 'gemini',
-    'MODEL_PLACEHOLDER_M438': 'gemini',
-    'MODEL_PLACEHOLDER_M417': 'gemini',
-    'MODEL_PLACEHOLDER_M418': 'gemini',
-    'MODEL_PLACEHOLDER_M419': 'gemini',
-    'MODEL_PLACEHOLDER_M16': 'gemini',
-    'MODEL_PLACEHOLDER_M318': 'gemini',   // Gemini 3.8 Flash (High)
-    'MODEL_PLACEHOLDER_M319': 'gemini',   // Gemini 3.8 Flash (Medium)
-    'MODEL_PLACEHOLDER_M320': 'gemini',   // Gemini 3.8 Flash (Low)
-    'MODEL_PLACEHOLDER_M322': 'gemini',   // Gemini 3.8 Flash (Tiered, catalog-only)
-    'MODEL_PLACEHOLDER_M298': 'gemini',   // Gemini 3.7 Flash (High)
-    'MODEL_PLACEHOLDER_M299': 'gemini',   // Gemini 3.7 Flash (Medium)
-    'MODEL_PLACEHOLDER_M300': 'gemini',   // Gemini 3.7 Flash (Low)
-    'MODEL_PLACEHOLDER_M71': 'gemini',    // Gemini 3.6 Flash (High)
-    'MODEL_PLACEHOLDER_M72': 'gemini',    // Gemini 3.6 Flash (Medium)
-    'MODEL_PLACEHOLDER_M73': 'gemini',    // Gemini 3.6 Flash (Low)
-    'MODEL_PLACEHOLDER_M264': 'gemini',   // [Retired] Gemini 3.6 Flash (High) — pre-renumber, still pools with gemini for archived data
-    'MODEL_PLACEHOLDER_M265': 'gemini',   // [Retired] Gemini 3.6 Flash (Medium) — pre-renumber
-    'MODEL_PLACEHOLDER_M266': 'gemini',   // [Retired] Gemini 3.6 Flash (Low) — pre-renumber
-    'MODEL_PLACEHOLDER_M196': 'gemini',   // Gemini 3.6 Flash (Tiered, catalog-only)
-    'MODEL_PLACEHOLDER_M37': 'gemini',
-    'MODEL_PLACEHOLDER_M36': 'gemini',
-    'MODEL_PLACEHOLDER_M133': 'gemini',
-    'MODEL_PLACEHOLDER_M132': 'gemini',
-    'MODEL_PLACEHOLDER_M187': 'gemini',
-    'MODEL_PLACEHOLDER_M20': 'gemini',
-    'MODEL_PLACEHOLDER_M84': 'gemini',
-    'MODEL_PLACEHOLDER_M47': 'gemini',
-    'MODEL_PLACEHOLDER_M18': 'gemini',
-    // Claude/GPT premium pool
-    'MODEL_PLACEHOLDER_M400': 'premium',
-    'MODEL_PLACEHOLDER_M401': 'premium',
-    'MODEL_PLACEHOLDER_M402': 'premium',
-    'MODEL_PLACEHOLDER_M403': 'premium',
-    'MODEL_PLACEHOLDER_M404': 'premium',
-    'MODEL_PLACEHOLDER_M405': 'premium',
-    'MODEL_PLACEHOLDER_M35': 'premium',
-    'MODEL_PLACEHOLDER_M26': 'premium',
-    'MODEL_OPENAI_GPT_OSS_120B_MEDIUM': 'premium',
-};
+// Format per row: id \t pool \t fallbackDisplayName
+const MODEL_POOL_AND_NAME_CATALOG = `MODEL_PLACEHOLDER_M667\tgemini\tOrchestrator (Carbon)
+MODEL_PLACEHOLDER_M681\tgemini\tOrchestrator (Argon)
+MODEL_PLACEHOLDER_M537\tgemini\tOrchestrator (Neon)
+MODEL_PLACEHOLDER_M669\tgemini\tGemini 4 Hydrogen (Orchestrator)
+MODEL_PLACEHOLDER_M21\t\tGemini 3.1 Flash Image
+MODEL_PLACEHOLDER_M532\tgemini\tGemini 4 Neon (High)
+MODEL_PLACEHOLDER_M533\tgemini\tGemini 4 Neon (Medium)
+MODEL_PLACEHOLDER_M534\tgemini\tGemini 4 Neon (Low)
+MODEL_PLACEHOLDER_M535\tgemini\tGemini 4 Neon (XHigh)
+MODEL_PLACEHOLDER_M525\tgemini\tGemini 4 Hydrogen (High)
+MODEL_PLACEHOLDER_M526\tgemini\tGemini 4 Hydrogen (Medium)
+MODEL_PLACEHOLDER_M527\tgemini\tGemini 4 Hydrogen (Low)
+MODEL_PLACEHOLDER_M528\tgemini\tGemini 4 Hydrogen (XHigh)
+MODEL_PLACEHOLDER_M530\tgemini\tGemini 4 Hydrogen (Tiered High)
+MODEL_PLACEHOLDER_M531\tgemini\tGemini 4 Hydrogen (Tiered XHigh)
+MODEL_PLACEHOLDER_M578\tgemini\tGemini 4 Hydrogen (Sonar)
+MODEL_PLACEHOLDER_M427\tgemini\tGemini 4 Carbon (High)
+MODEL_PLACEHOLDER_M437\tgemini\tGemini 4 Carbon (Medium)
+MODEL_PLACEHOLDER_M438\tgemini\tGemini 4 Carbon (Low)
+MODEL_PLACEHOLDER_M417\tgemini\tGemini 4 Argon (High)
+MODEL_PLACEHOLDER_M418\tgemini\tGemini 4 Argon (Medium)
+MODEL_PLACEHOLDER_M419\tgemini\tGemini 4 Argon (Low)
+MODEL_PLACEHOLDER_M16\tgemini\tGemini 3.1 Pro (High)
+MODEL_PLACEHOLDER_M37\tgemini\tGemini 3.1 Pro (High)
+MODEL_PLACEHOLDER_M36\tgemini\tGemini 3.1 Pro (Low)
+MODEL_PLACEHOLDER_M318\tgemini\tGemini 3.8 Flash (High)
+MODEL_PLACEHOLDER_M319\tgemini\tGemini 3.8 Flash (Medium)
+MODEL_PLACEHOLDER_M320\tgemini\tGemini 3.8 Flash (Low)
+MODEL_PLACEHOLDER_M322\tgemini\tGemini 3.8 Flash (Tiered)
+MODEL_PLACEHOLDER_M298\tgemini\tGemini 3.7 Flash (High)
+MODEL_PLACEHOLDER_M299\tgemini\tGemini 3.7 Flash (Medium)
+MODEL_PLACEHOLDER_M300\tgemini\tGemini 3.7 Flash (Low)
+MODEL_PLACEHOLDER_M71\tgemini\tGemini 3.6 Flash (High)
+MODEL_PLACEHOLDER_M72\tgemini\tGemini 3.6 Flash (Medium)
+MODEL_PLACEHOLDER_M73\tgemini\tGemini 3.6 Flash (Low)
+MODEL_PLACEHOLDER_M264\tgemini\tGemini 3.6 Flash (High)
+MODEL_PLACEHOLDER_M265\tgemini\tGemini 3.6 Flash (Medium)
+MODEL_PLACEHOLDER_M266\tgemini\tGemini 3.6 Flash (Low)
+MODEL_PLACEHOLDER_M196\tgemini\tGemini 3.6 Flash (Tiered)
+MODEL_PLACEHOLDER_M133\tgemini\tGemini 3.5 Flash (High)
+MODEL_PLACEHOLDER_M132\tgemini\tGemini 3.5 Flash (High)
+MODEL_PLACEHOLDER_M187\tgemini\tGemini 3.5 Flash (Low)
+MODEL_PLACEHOLDER_M20\tgemini\tGemini 3.5 Flash (Medium)
+MODEL_PLACEHOLDER_M84\tgemini\tGemini 3.5 Flash (High)
+MODEL_PLACEHOLDER_M47\tgemini\tGemini 3 Flash
+MODEL_PLACEHOLDER_M18\tgemini\tGemini 3 Flash
+MODEL_PLACEHOLDER_M198\tgemini\tGemini 3.5 Flash Lite
+MODEL_PLACEHOLDER_M50\tgemini\tGemini 3.1 Flash Lite
+MODEL_GOOGLE_GEMINI_2_5_FLASH\tgemini\tGemini 2.5 Flash
+MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\tgemini\tGemini 2.5 Flash Lite
+MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\tgemini\tGemini 2.5 Flash (Thinking)
+MODEL_PLACEHOLDER_M19\tgemini\tGemini Flash Lite (Tab)
+MODEL_PLACEHOLDER_M28\tgemini\tGemini Flash Lite (Tab Jump)
+MODEL_PLACEHOLDER_M400\tpremium\tClaude Opus 5.5 (Low)
+MODEL_PLACEHOLDER_M401\tpremium\tClaude Opus 5.5 (Medium)
+MODEL_PLACEHOLDER_M402\tpremium\tClaude Opus 5.5 (High)
+MODEL_PLACEHOLDER_M403\tpremium\tClaude Sonnet 5.5 (Low)
+MODEL_PLACEHOLDER_M404\tpremium\tClaude Sonnet 5.5 (Medium)
+MODEL_PLACEHOLDER_M405\tpremium\tClaude Sonnet 5.5 (High)
+MODEL_PLACEHOLDER_M35\tpremium\tClaude Sonnet 4.6 (Thinking)
+MODEL_PLACEHOLDER_M26\tpremium\tClaude Opus 4.6 (Thinking)
+MODEL_OPENAI_GPT_OSS_120B_MEDIUM\tpremium\tGPT-OSS 120B (Medium)`;
 
-// ─── Chinese Model Name Aliases ──────────────────────────────────────────────
-// Persisted data and older UI surfaces may contain localized Chinese tier labels.
-// Resolve them back to canonical IDs so pricing, quota pooling, and archival agree.
+const KNOWN_QUOTA_POOLS: Record<string, string> = {};
+const STATIC_MODEL_NAME_FALLBACKS: Record<string, string> = {};
+for (const line of MODEL_POOL_AND_NAME_CATALOG.split('\n')) {
+    const [id, pool, name] = line.split('\t');
+    if (pool) { KNOWN_QUOTA_POOLS[id] = pool; }
+    if (name) { STATIC_MODEL_NAME_FALLBACKS[id] = name; }
+}
 
-const ZH_MODEL_NAME_ALIASES: Record<string, string> = {
-    'Gemini 3.8 Flash (高)': 'MODEL_PLACEHOLDER_M318',
-    'Gemini 3.8 Flash (中)': 'MODEL_PLACEHOLDER_M319',
-    'Gemini 3.8 Flash (低)': 'MODEL_PLACEHOLDER_M320',
-    'Gemini 3.1 Pro (强)': 'MODEL_PLACEHOLDER_M37',
-    'Gemini 3.1 Pro (弱)': 'MODEL_PLACEHOLDER_M36',
-    'Claude Sonnet 4.6 (思考)': 'MODEL_PLACEHOLDER_M35',
-    'Claude Opus 4.6 (思考)': 'MODEL_PLACEHOLDER_M26',
-    'GPT-OSS 120B (中)': 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM',
-};
+const ZH_ALIASES_CATALOG = `Gemini 3.8 Flash (高)\tMODEL_PLACEHOLDER_M318
+Gemini 3.8 Flash (中)\tMODEL_PLACEHOLDER_M319
+Gemini 3.8 Flash (低)\tMODEL_PLACEHOLDER_M320
+Gemini 3.1 Pro (强)\tMODEL_PLACEHOLDER_M37
+Gemini 3.1 Pro (弱)\tMODEL_PLACEHOLDER_M36
+Claude Sonnet 4.6 (思考)\tMODEL_PLACEHOLDER_M35
+Claude Opus 4.6 (思考)\tMODEL_PLACEHOLDER_M26
+GPT-OSS 120B (中)\tMODEL_OPENAI_GPT_OSS_120B_MEDIUM`;
 
-// ─── Static Model Display Name Fallbacks ─────────────────────────────────────
-// Used before GetUserStatus has populated API labels, and for retired IDs that
-// may still appear in persisted/archived daily data.
-
-const STATIC_MODEL_NAME_FALLBACKS: Record<string, string> = {
-    MODEL_PLACEHOLDER_M667: 'Orchestrator (Carbon)',
-    MODEL_PLACEHOLDER_M681: 'Orchestrator (Argon)',
-    MODEL_PLACEHOLDER_M537: 'Orchestrator (Neon)',
-    MODEL_PLACEHOLDER_M669: 'Gemini 4 Hydrogen (Orchestrator)',
-    'MODEL_PLACEHOLDER_M21': 'Gemini 3.1 Flash Image',
-    MODEL_PLACEHOLDER_M532: 'Gemini 4 Neon (High)',
-    MODEL_PLACEHOLDER_M533: 'Gemini 4 Neon (Medium)',
-    MODEL_PLACEHOLDER_M534: 'Gemini 4 Neon (Low)',
-    MODEL_PLACEHOLDER_M535: 'Gemini 4 Neon (XHigh)',
-    'MODEL_PLACEHOLDER_M525': 'Gemini 4 Hydrogen (High)',
-    'MODEL_PLACEHOLDER_M526': 'Gemini 4 Hydrogen (Medium)',
-    'MODEL_PLACEHOLDER_M527': 'Gemini 4 Hydrogen (Low)',
-    'MODEL_PLACEHOLDER_M528': 'Gemini 4 Hydrogen (XHigh)',
-    'MODEL_PLACEHOLDER_M530': 'Gemini 4 Hydrogen (Tiered High)',
-    'MODEL_PLACEHOLDER_M531': 'Gemini 4 Hydrogen (Tiered XHigh)',
-    'MODEL_PLACEHOLDER_M578': 'Gemini 4 Hydrogen (Sonar)',
-    'MODEL_PLACEHOLDER_M427': 'Gemini 4 Carbon (High)',
-    'MODEL_PLACEHOLDER_M437': 'Gemini 4 Carbon (Medium)',
-    'MODEL_PLACEHOLDER_M438': 'Gemini 4 Carbon (Low)',
-    'MODEL_PLACEHOLDER_M417': 'Gemini 4 Argon (High)',
-    'MODEL_PLACEHOLDER_M418': 'Gemini 4 Argon (Medium)',
-    'MODEL_PLACEHOLDER_M419': 'Gemini 4 Argon (Low)',
-    'MODEL_PLACEHOLDER_M16': 'Gemini 3.1 Pro (High)',
-    'MODEL_PLACEHOLDER_M37': 'Gemini 3.1 Pro (High)',  // Replaced by M16
-    'MODEL_PLACEHOLDER_M36': 'Gemini 3.1 Pro (Low)',
-    'MODEL_PLACEHOLDER_M318': 'Gemini 3.8 Flash (High)',
-    'MODEL_PLACEHOLDER_M319': 'Gemini 3.8 Flash (Medium)',
-    'MODEL_PLACEHOLDER_M320': 'Gemini 3.8 Flash (Low)',
-    'MODEL_PLACEHOLDER_M322': 'Gemini 3.8 Flash (Tiered)',
-    'MODEL_PLACEHOLDER_M298': 'Gemini 3.7 Flash (High)',
-    'MODEL_PLACEHOLDER_M299': 'Gemini 3.7 Flash (Medium)',
-    'MODEL_PLACEHOLDER_M300': 'Gemini 3.7 Flash (Low)',
-    'MODEL_PLACEHOLDER_M71': 'Gemini 3.6 Flash (High)',
-    'MODEL_PLACEHOLDER_M72': 'Gemini 3.6 Flash (Medium)',
-    'MODEL_PLACEHOLDER_M73': 'Gemini 3.6 Flash (Low)',
-    'MODEL_PLACEHOLDER_M264': 'Gemini 3.6 Flash (High)',    // [Retired] renumbered to M71
-    'MODEL_PLACEHOLDER_M265': 'Gemini 3.6 Flash (Medium)',  // [Retired] renumbered to M72
-    'MODEL_PLACEHOLDER_M266': 'Gemini 3.6 Flash (Low)',     // [Retired] renumbered to M73
-    'MODEL_PLACEHOLDER_M196': 'Gemini 3.6 Flash (Tiered)',  // catalog-only tiered router (not in picker)
-    'MODEL_PLACEHOLDER_M133': 'Gemini 3.5 Flash (High)',  // [Retired predecessor of M84]
-    'MODEL_PLACEHOLDER_M132': 'Gemini 3.5 Flash (High)',  // [Retired predecessor of M84]
-    'MODEL_PLACEHOLDER_M187': 'Gemini 3.5 Flash (Low)',
-    'MODEL_PLACEHOLDER_M20': 'Gemini 3.5 Flash (Medium)', // gemini-3.5-flash-low
-    'MODEL_PLACEHOLDER_M84': 'Gemini 3.5 Flash (High)',   // gemini-3-flash-agent — M84 took over 3.5F High identity from M133 (2026-07 live)
-    'MODEL_PLACEHOLDER_M47': 'Gemini 3 Flash',            // retired (replaced by M84)
-    'MODEL_PLACEHOLDER_M18': 'Gemini 3 Flash',            // backend command model
-    'MODEL_PLACEHOLDER_M400': 'Claude Opus 5.5 (Low)',
-    'MODEL_PLACEHOLDER_M401': 'Claude Opus 5.5 (Medium)',
-    'MODEL_PLACEHOLDER_M402': 'Claude Opus 5.5 (High)',
-    'MODEL_PLACEHOLDER_M403': 'Claude Sonnet 5.5 (Low)',
-    'MODEL_PLACEHOLDER_M404': 'Claude Sonnet 5.5 (Medium)',
-    'MODEL_PLACEHOLDER_M405': 'Claude Sonnet 5.5 (High)',
-    'MODEL_PLACEHOLDER_M35': 'Claude Sonnet 4.6 (Thinking)',
-    'MODEL_PLACEHOLDER_M26': 'Claude Opus 4.6 (Thinking)',
-    'MODEL_OPENAI_GPT_OSS_120B_MEDIUM': 'GPT-OSS 120B (Medium)',
-};
+const ZH_MODEL_NAME_ALIASES: Record<string, string> = Object.fromEntries(
+    ZH_ALIASES_CATALOG.split('\n').map(line => line.split('\t') as [string, string]),
+);
 
 // IDs superseded by an active model that shares the same display label.
 // Reverse label lookups must prefer the active ID so chained cpLimit/spec
@@ -368,80 +303,48 @@ const RETIRED_PLACEHOLDER_IDS = new Set<string>([
  * Predict cpLimit, cpThreshold, and maxTokens based on model keywords.
  * Prevents unknown future models from blindly inheriting a generic 160K fallback.
  */
+const mkLimitSpec = (cpLimit: number, cpThreshold: number, maxTokens: number, supportsThinking = true) => ({
+    cpLimit,
+    cpThreshold,
+    maxTokens,
+    supportsThinking,
+});
+
+const PLACEHOLDER_GUESS_GROUPS = `512000\t50000\t1048576\t1\tm532,m533,m534,m535,m537,m667,m681,m669,m525,m526,m527,m528,m530,m531,m427,m437,m438,m417,m418,m419
+0\t0\t1048576\t1\tm578
+256000\t50000\t1048576\t1\tm318,m319,m320
+256000\t50000\t1000000\t1\tm400,m401,m402,m403,m404,m405
+160000\t50000\t250000\t1\tm35,m26
+128000\t50000\t1048576\t1\tm18,m50,m198,m16,m37,m36
+0\t0\t16384\t0\tm19,m28
+256000\t140000\t1048576\t1\tm322,m298,m299,m300,m71,m72,m73,m196,m84,m20,m187,m264,m265,m266,m133,m132`;
+
+const PLACEHOLDER_GUESS_MAP: ReadonlyMap<string, ReturnType<typeof mkLimitSpec>> = (() => {
+    const map = new Map<string, ReturnType<typeof mkLimitSpec>>();
+    for (const row of PLACEHOLDER_GUESS_GROUPS.split('\n')) {
+        const [cpL, cpT, maxT, think, ids] = row.split('\t');
+        const spec = mkLimitSpec(Number(cpL), Number(cpT), Number(maxT), think === '1');
+        for (const id of ids.split(',')) { map.set(id, spec); }
+    }
+    return map;
+})();
+
 export function guessContextLimitSpec(modelId: string): { cpLimit: number; cpThreshold: number; maxTokens: number; supportsThinking: boolean } {
     if (Object.hasOwn(Object.prototype, modelId.trim())) {
-        return { cpLimit: 0, cpThreshold: 0, maxTokens: 0, supportsThinking: false };
+        return mkLimitSpec(0, 0, 0, false);
     }
     const imageSpec = getImageGenerationSpec(modelId);
     if (imageSpec) {
-        return { cpLimit: imageSpec.cpLimit, cpThreshold: imageSpec.cpThreshold,
-            maxTokens: imageSpec.maxTokens, supportsThinking: imageSpec.supportsThinking };
+        return mkLimitSpec(imageSpec.cpLimit, imageSpec.cpThreshold, imageSpec.maxTokens, imageSpec.supportsThinking);
     }
     const idLower = modelId.toLowerCase();
 
-    // Placeholder IDs (MODEL_PLACEHOLDER_Mxxx) carry no family keyword, so match the M-number by
-    // EXACT equality — substring matching is unsafe here: e.g. 'model_placeholder_m264'.includes('m26')
-    // would wrongly hit the Claude branch and brand Gemini 3.6 Flash as 160K thinking. Extract the
-    // number and compare against known sets; keyword matching below is reserved for catalog names.
     const placeholderMatch = idLower.match(/^model_placeholder_(m\d+)$/);
     if (placeholderMatch) {
-        const num = placeholderMatch[1];
-        if (['m532', 'm533', 'm534', 'm535', 'm537',
-            'm667', 'm681', 'm669',
-            'm525', 'm526', 'm527', 'm528', 'm530', 'm531',
-            'm427', 'm437', 'm438',
-            'm417', 'm418', 'm419'].includes(num)) {
-            return { cpLimit: 512000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: true };
-        }
-        // Catalog-only Hydrogen safety monitor (no active checkpointer experiment, 1M native).
-        if (num === 'm578') {
-            return { cpLimit: 0, cpThreshold: 0, maxTokens: 1048576, supportsThinking: true };
-        }
-        // Gemini 3.8 Flash picker retains a 256K compression limit and 50K trigger
-        // (verified 2026-11-22). Older Flash profiles and the archived M322 tiered
-        // router retain their verified 140K trigger.
-        if (['m318', 'm319', 'm320'].includes(num)) {
-            return { cpLimit: 256000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: true };
-        }
-        // Claude 5.5 uses adaptive thinking and a 1M native window, with a 256K
-        // platform truncation limit (live GetAvailableModels, 2026-10-03).
-        if (['m400', 'm401', 'm402', 'm403', 'm404', 'm405'].includes(num)) {
-            return { cpLimit: 256000, cpThreshold: 50000, maxTokens: 1000000, supportsThinking: true };
-        }
-        // Claude / Premium (Thinking) series — live checkpointer threshold is 50,000 (2026-08 probe),
-        // not the 100,000 this branch previously assumed.
-        if (num === 'm35' || num === 'm26') {
-            return { cpLimit: 160000, cpThreshold: 50000, maxTokens: 250000, supportsThinking: true };
-        }
-        // Gemini 3 Flash (M18) — catalog-only, keeps the pre-3.5 Flash profile (live 128,000 / 50,000).
-        if (num === 'm18') {
-            return { cpLimit: 128000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: true };
-        }
-        // Gemini Pro / High reasoning series — live checkpointer threshold is 50,000 and all three
-        // tiers report supportsThinking=true (2026-08 probe).
-        if (num === 'm16' || num === 'm37' || num === 'm36') {
-            return { cpLimit: 128000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: true };
-        }
-        // Historical Flash profiles — 3.8 tiered router (M322), 3.7 (M298/M299/M300),
-        // 3.6 (M71/M72/M73/M196), 3.5 (M84/M20/M187),
-        // retired (M133/M132) and the pre-renumber 3.6 IDs (M264/M265/M266, kept for archived data).
-        // NOTE: whenever the platform introduces or renumbers a Flash tier, its M-number MUST be added
-        // here. An unlisted placeholder deliberately falls through to {0,0,0} below, which surfaces as a
-        // "calculating threshold…" shimmer instead of a silently wrong limit.
-        if (num === 'm322'
-            || num === 'm298' || num === 'm299' || num === 'm300'
-            || num === 'm71' || num === 'm72' || num === 'm73' || num === 'm196'
-            || num === 'm84' || num === 'm20' || num === 'm187'
-            || num === 'm264' || num === 'm265' || num === 'm266'
-            || num === 'm133' || num === 'm132') {
-            return { cpLimit: 256000, cpThreshold: 140000, maxTokens: 1048576, supportsThinking: true };
-        }
-        // Unknown placeholder — do NOT fall through to substring keyword matching (would re-introduce
-        // the m26/m35 collision). Defer to live telemetry (0 → "calculating threshold" shimmer).
-        return { cpLimit: 0, cpThreshold: 0, maxTokens: 0, supportsThinking: false };
+        const hit = PLACEHOLDER_GUESS_MAP.get(placeholderMatch[1]);
+        return hit ? { ...hit } : mkLimitSpec(0, 0, 0, false);
     }
 
-    // Match verified catalog/display names before the general provider heuristics.
     const normalizedGeminiName = idLower.trim().replace(/（/g, '(').replace(/）/g, ')');
     const coordinator = resolveOrchestratorAlias(normalizedGeminiName);
     const fourEffortGemini = normalizedGeminiName.match(FOUR_EFFORT_GEMINI_4_NAME_PATTERN);
@@ -449,55 +352,43 @@ export function guessContextLimitSpec(modelId: string): { cpLimit: number; cpThr
         || ORCHESTRATOR_WORKER_NAME_PATTERN.test(normalizedGeminiName)
         || /^gemini[-_ ]4[-_ ]hydrogen[-_ ]tiered[-_ ](?:high|xhigh)$/.test(normalizedGeminiName)
         || fourEffortGemini || GEMINI_4_NAME_PATTERN.test(normalizedGeminiName)) {
-        return { cpLimit: 512000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: true };
+        return mkLimitSpec(512000, 50000, 1048576);
     }
     if (/^gemini[-_ ]4[-_ ]hydrogen[-_ ]sonar$/.test(normalizedGeminiName)) {
-        return { cpLimit: 0, cpThreshold: 0, maxTokens: 1048576, supportsThinking: true };
+        return mkLimitSpec(0, 0, 1048576);
     }
     if (/^gemini[\s_-]+3[._-]8[\s_-]+flash[\s_-]*\(?\s*(?:high|medium|low)\s*\)?$/.test(idLower)) {
-        return { cpLimit: 256000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: true };
+        return mkLimitSpec(256000, 50000, 1048576);
+    }
+    if (/^gemini[\s_-]+3[._-](?:1|5)[\s_-]+flash[\s_-]+lite$/.test(normalizedGeminiName)) {
+        return mkLimitSpec(128000, 50000, 1048576);
+    }
+    if (/^tab_(?:jump_)?flash_lite_preview$|^gemini[\s_-]+flash[\s_-]+lite[\s_-]*\(\s*tab(?:\s+jump)?\s*\)$/.test(normalizedGeminiName)) {
+        return mkLimitSpec(0, 0, 16384, false);
     }
 
-    // Non-placeholder names (catalog model_id / responseModel) — keyword matching is safe.
-    // 1. Claude/Premium (Thinking) series -> 160K CP Limit (live threshold 50,000)
     if (idLower.includes('claude') || idLower.includes('opus') || idLower.includes('sonnet')) {
-        if (/(?:^|[-_\s])5[._-]5(?:$|[-_\s(])/.test(idLower)) {
-            return { cpLimit: 256000, cpThreshold: 50000, maxTokens: 1000000, supportsThinking: true };
-        }
-        return { cpLimit: 160000, cpThreshold: 50000, maxTokens: 250000, supportsThinking: true };
+        return /(?:^|[-_\s])5[._-]5(?:$|[-_\s(])/.test(idLower)
+            ? mkLimitSpec(256000, 50000, 1000000)
+            : mkLimitSpec(160000, 50000, 250000);
     }
-
-    // 2. Gemini Pro / High reasoning series -> 128K CP Limit (live threshold 50,000, thinking supported)
     if (idLower.includes('pro')) {
-        return { cpLimit: 128000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: true };
+        return mkLimitSpec(128000, 50000, 1048576);
     }
-
-    // 3. Gemini Flash / Lite series -> generation-aware. 3.5/3.6/3.7/3.8 Flash checkpointer
-    //    uses 256K (3.8 re-verified 2026-09); pre-3.5 flash/lite stays on the
-    //    128K profile and reports no thinking support (matches live gemini-2.5-flash* entries,
-    //    which omit supportsThinking entirely, whereas every 3.5+ Flash tier reports true).
     if (idLower.includes('flash') || idLower.includes('lite') || idLower.includes('unspecified')) {
-        // Version can be dotted ('gemini-3.7-flash-high') or underscore-separated, which is how the
-        // platform spells its constant-style IDs ('MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE'). Matching only
-        // the dotted form made every 2.5-series shadow model fall through to the 3.5+ branch and get a
-        // 256K / thinking profile, when live reports 128K / 50K / no thinking.
         const versionMatch = idLower.match(/(\d+\.\d+)/) || idLower.match(/_(\d+)_(\d+)_/);
         const version = versionMatch
             ? parseFloat(versionMatch.length > 2 ? `${versionMatch[1]}.${versionMatch[2]}` : versionMatch[1])
             : NaN;
         if (!Number.isNaN(version) && version < 3.5) {
-            return { cpLimit: 128000, cpThreshold: 50000, maxTokens: 1048576, supportsThinking: false };
+            return mkLimitSpec(128000, 50000, 1048576, false);
         }
-        return { cpLimit: 256000, cpThreshold: 140000, maxTokens: 1048576, supportsThinking: true };
+        return mkLimitSpec(256000, 140000, 1048576);
     }
-
-    // 4. GPT-OSS lightweight series -> 80K CP Limit
     if (idLower.includes('gpt') || idLower.includes('oss')) {
-        return { cpLimit: 80000, cpThreshold: 50000, maxTokens: 131072, supportsThinking: true };
+        return mkLimitSpec(80000, 50000, 131072);
     }
-
-    // 5. 完全未知反传统新模型 -> 暂不强套死数据（为 0 触发“正在计算阈值...”流光），待会话遥测命中
-    return { cpLimit: 0, cpThreshold: 0, maxTokens: 0, supportsThinking: false };
+    return mkLimitSpec(0, 0, 0, false);
 }
 
 /**
@@ -558,7 +449,7 @@ export function applyModelCatalogSync(
 ): ModelCatalogSyncResult {
     const syncOptions: ModelCatalogSyncOptions = {
         resolveKnownModelId: resolveModelId,
-        getExistingSpec: (resolvedId) => ownValue(activeModelSpecs, resolvedId),
+        getExistingSpec: (resolvedId) => ownValue(activeModelSpecs, resolvedId) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolvedId),
         isInLivePicker: options?.isInLivePicker,
     };
     const result = parseAvailableModelsSyncPayload(resp, syncOptions);
@@ -591,7 +482,7 @@ export function resolveModelContextLimits(
     const clean = (model || '').trim();
     const resolvedId = resolveModelId(clean) || clean;
     const imageSpec = getImageGenerationSpec(clean);
-    const spec = imageSpec || (resolvedId ? ownValue(activeModelSpecs, resolvedId) : undefined);
+    const spec = imageSpec || (resolvedId ? (ownValue(activeModelSpecs, resolvedId) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolvedId)) : undefined);
     const guessed = guessContextLimitSpec(resolvedId || clean);
 
     const hasLiveCp = Boolean(
@@ -653,12 +544,15 @@ const FOUR_EFFORT_PICKER_LABELS: Record<string, readonly [string, string]> = {
     XHigh: ['Extra High', '超高'],
     Extra: ['Extra High', '超高'],
     'Extra High': ['Extra High', '超高'],
+    'Tiered High': ['Tiered High', '分级高'],
+    'Tiered XHigh': ['Tiered Extra High', '分级超高'],
+    'Tiered Extra High': ['Tiered Extra High', '分级超高'],
 };
 
 /** Localize explicit picker effort suffixes for known model IDs without changing stored API labels. */
 export function localizePickerEffortLabel(modelId: string, label: string, language: Language): string {
-    if (!Object.hasOwn(activeModelSpecs, modelId)) { return label; }
-    const match = label.match(/^(Gemini 4 (?:Neon|Hydrogen|Carbon|Argon)) \((Low|Medium|High|XHigh|Extra(?: High)?)\)(\s+\(M\d+\))?$/);
+    if (!Object.hasOwn(activeModelSpecs, modelId) && !Object.hasOwn(CATALOG_ONLY_MODEL_SPECS, modelId)) { return label; }
+    const match = label.match(/^(Gemini 4 (?:Neon|Hydrogen|Carbon|Argon)) \((Low|Medium|High|XHigh|Extra(?: High)?|Tiered (?:High|XHigh|Extra High))\)(\s+\(M\d+\))?$/);
     if (!match) { return label; }
     const [en, zh] = FOUR_EFFORT_PICKER_LABELS[match[2]];
     const effort = language === 'en' ? en : language === 'zh' ? zh : `${en} / ${zh}`;
@@ -775,6 +669,28 @@ export function resolveModelId(modelOrDisplay: string): string | undefined {
     return undefined;
 }
 
+/** Format known bare multi-tier backend responseModel slugs without inventing an effort tier ID. */
+function formatKnownBareFamilySlug(clean: string): string | null {
+    const g4 = clean.match(/^gemini-4-(neon|hydrogen|carbon|argon)$/i);
+    if (g4) {
+        const fam = g4[1].charAt(0).toUpperCase() + g4[1].slice(1).toLowerCase();
+        return `Gemini 4 ${fam}`;
+    }
+    const gFlash = clean.match(/^gemini-(3\.(?:8|7|6|5))-flash$/i);
+    if (gFlash) {
+        return `Gemini ${gFlash[1]} Flash`;
+    }
+    if (/^gemini-3\.1-pro$/i.test(clean)) {
+        return 'Gemini 3.1 Pro';
+    }
+    const c55 = clean.match(/^claude-(opus|sonnet)-5[.-]5$/i);
+    if (c55) {
+        const fam = c55[1].charAt(0).toUpperCase() + c55[1].slice(1).toLowerCase();
+        return `Claude ${fam} 5.5`;
+    }
+    return null;
+}
+
 /**
  * Normalize a model ID or display label to the canonical display name.
  * Unknown values are returned unchanged.
@@ -783,7 +699,7 @@ export function normalizeModelDisplayName(modelOrDisplay: string): string {
     const clean = modelOrDisplay.trim();
     if (!clean) { return ''; }
     const modelId = resolveModelId(clean);
-    if (!modelId) { return clean; }
+    if (!modelId) { return formatKnownBareFamilySlug(clean) || clean; }
     const displayName = getModelDisplayName(modelId);
     const shortId = getModelShortId(modelId);
     // Append diagnostic short ID when enabled and display name is resolved
@@ -803,7 +719,7 @@ export function getModelBaseName(modelOrDisplay: string): string {
     const clean = modelOrDisplay.trim();
     if (!clean) { return ''; }
     const modelId = resolveModelId(clean);
-    if (!modelId) { return clean; }
+    if (!modelId) { return formatKnownBareFamilySlug(clean) || clean; }
     return getModelDisplayName(modelId);
 }
 
@@ -825,6 +741,7 @@ export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     if (/^claude-(?:opus|sonnet)-5[.-]5$/i.test(trimmed)) { return 'premium'; }
     if (/^(?:orchestrator|编排模型|编排器|协调器)[\s_-]*\(?\s*claude[\s_-]+(?:opus|sonnet)[\s_-]+5[._-]5/i.test(trimmed)) { return 'premium'; }
     if (GEMINI_4_FAMILY_PATTERN.test(trimmed)) { return 'gemini'; }
+    if (/^gemini-(?:3[._-](?:8|7|6|5)-flash|3[._-]1-pro|2[._-]5-flash)$/i.test(trimmed)) { return 'gemini'; }
     // KNOWN_QUOTA_POOLS is keyed by placeholder ID, but callers also hold catalog model_ids
     // ('gemini-3.7-flash-high') and display labels ('Gemini 3.7 Flash (High)'). Without this
     // normalization those forms silently fall through to the resetTime branch — and resetTime is a
@@ -845,7 +762,7 @@ export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     // branded chat tiers only when their effort-specific catalog and provider agree;
     // arbitrary live display labels must not manufacture family membership.
     const specKey = resolvedId || modelId;
-    const spec = specKey.includes('UNSPECIFIED') ? undefined : ownValue(activeModelSpecs, specKey);
+    const spec = specKey.includes('UNSPECIFIED') ? undefined : (ownValue(activeModelSpecs, specKey) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, specKey));
     const provider = (spec?.apiProvider || '').replace(/^API_PROVIDER_/i, '').toUpperCase();
     const catalog = spec?.modelId.trim() || '';
     const hasChatEffort = /[-_\s](?:low|medium|high|xhigh|extra(?:[-_\s]high)?)$/i.test(catalog);
@@ -855,6 +772,37 @@ export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     // Keep the legacy reset-time fallback for callers that explicitly request it;
     // the model quota UI omits resetTime and keeps unverified models independent.
     return resetTime || modelId;
+}
+
+/**
+ * Expand a list of model IDs or display labels to include all known members of any shared
+ * named quota pool (`'gemini'` / `'premium'`) they belong to, so catalog-only models
+ * (e.g. `M530` Gemini 4 Hydrogen Tiered High, `M578` Sonar, `M50`/`M198` Flash Lite)
+ * never escape quota-reset archival when picker-only model lists trigger a reset.
+ */
+export function expandKnownQuotaPoolModelIds(
+    modelsOrLabels: readonly string[],
+): { modelIds: Set<string>; sharedPools: Set<string> } {
+    const modelIds = new Set<string>();
+    const sharedPools = new Set<string>();
+    for (const raw of modelsOrLabels) {
+        const clean = (raw || '').trim();
+        if (!clean) { continue; }
+        const resolved = resolveModelId(clean) || clean;
+        modelIds.add(resolved);
+        const pool = getQuotaPoolKey(clean);
+        if (pool === 'gemini' || pool === 'premium') {
+            sharedPools.add(pool);
+        }
+    }
+    if (sharedPools.size > 0) {
+        for (const [id, pool] of Object.entries(KNOWN_QUOTA_POOLS)) {
+            if (sharedPools.has(pool)) {
+                modelIds.add(id);
+            }
+        }
+    }
+    return { modelIds, sharedPools };
 }
 
 // ─── Model Config from GetUserStatus ─────────────────────────────────────────
@@ -1044,626 +992,125 @@ export interface ModelSpec {
     cpThreshold: number;
 }
 
-// All five Neon entries report these limits. The minimum thinking budget is a
-// capability bound, so it must not fill in a fixed budget for a request.
-const neonModelCapabilities = {
-    apiProvider: 'GOOGLE_GEMINI',
-    maxTokens: 1048576,
-    maxOutputTokens: 262144,
-    thinkingBudget: 0,
-    supportsThinking: true,
-    cpLimit: 512000,
-    cpThreshold: 50000,
-} as const;
+// Format per row: placeholderId \t modelId \t displayName \t provider(G|A|O) \t maxTokens \t maxOut \t budget \t think(0|1) \t cpLimit \t cpThresh \t level \t flags(I=image+noThinkCap,D=adaptive,E:<id>=exec)
+const ACTIVE_SPECS_CATALOG = `MODEL_PLACEHOLDER_M21\tgemini-3.1-flash-image\tGemini 3.1 Flash Image\tG\t65536\t65536\t0\t0\t0\t0\t\tI
+MODEL_PLACEHOLDER_M537\tgemini-pro-orchestrator-neon\tOrchestrator (Neon)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\tE:MODEL_PLACEHOLDER_M669
+MODEL_PLACEHOLDER_M667\tgemini-pro-orchestrator\tOrchestrator (Carbon)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\tE:MODEL_PLACEHOLDER_M669
+MODEL_PLACEHOLDER_M681\tgemini-pro-orchestrator-argon\tOrchestrator (Argon)\tG\t1048576\t65536\t0\t1\t512000\t50000\t3\tE:MODEL_PLACEHOLDER_M669
+MODEL_PLACEHOLDER_M669\tgemini-flash-worker-agy\tGemini 4 Hydrogen (Orchestrator)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
+MODEL_PLACEHOLDER_M532\tgemini-4-neon-high\tGemini 4 Neon (High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M533\tgemini-4-neon-medium\tGemini 4 Neon (Medium)\tG\t1048576\t262144\t0\t1\t512000\t50000\t2\t
+MODEL_PLACEHOLDER_M534\tgemini-4-neon-low\tGemini 4 Neon (Low)\tG\t1048576\t262144\t0\t1\t512000\t50000\t1\t
+MODEL_PLACEHOLDER_M535\tgemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
+MODEL_PLACEHOLDER_M525\tgemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M526\tgemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\tG\t1048576\t262144\t0\t1\t512000\t50000\t2\t
+MODEL_PLACEHOLDER_M527\tgemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\tG\t1048576\t262144\t0\t1\t512000\t50000\t1\t
+MODEL_PLACEHOLDER_M528\tgemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
+MODEL_PLACEHOLDER_M427\tgemini-4-carbon-high\tGemini 4 Carbon (High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M437\tgemini-4-carbon-medium\tGemini 4 Carbon (Medium)\tG\t1048576\t262144\t0\t1\t512000\t50000\t2\t
+MODEL_PLACEHOLDER_M438\tgemini-4-carbon-low\tGemini 4 Carbon (Low)\tG\t1048576\t262144\t0\t1\t512000\t50000\t1\t
+MODEL_PLACEHOLDER_M417\tgemini-4-argon-high\tGemini 4 Argon (High)\tG\t1048576\t65536\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M418\tgemini-4-argon-medium\tGemini 4 Argon (Medium)\tG\t1048576\t65536\t0\t1\t512000\t50000\t2\t
+MODEL_PLACEHOLDER_M419\tgemini-4-argon-low\tGemini 4 Argon (Low)\tG\t1048576\t65536\t0\t1\t512000\t50000\t1\t
+MODEL_PLACEHOLDER_M318\tgemini-3.8-flash-high\tGemini 3.8 Flash (High)\tG\t1048576\t65536\t0\t1\t256000\t50000\t3\t
+MODEL_PLACEHOLDER_M319\tgemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\tG\t1048576\t65536\t0\t1\t256000\t50000\t2\t
+MODEL_PLACEHOLDER_M320\tgemini-3.8-flash-low\tGemini 3.8 Flash (Low)\tG\t1048576\t65536\t0\t1\t256000\t50000\t1\t
+MODEL_PLACEHOLDER_M298\tgemini-3.7-flash-high\tGemini 3.7 Flash (High)\tG\t1048576\t65536\t-1\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M299\tgemini-3.7-flash-medium\tGemini 3.7 Flash (Medium)\tG\t1048576\t65536\t4000\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M300\tgemini-3.7-flash-low\tGemini 3.7 Flash (Low)\tG\t1048576\t65536\t1000\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M71\tgemini-3.6-flash-high\tGemini 3.6 Flash (High)\tG\t1048576\t65536\t-1\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M72\tgemini-3.6-flash-medium\tGemini 3.6 Flash (Medium)\tG\t1048576\t65536\t4000\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M73\tgemini-3.6-flash-low\tGemini 3.6 Flash (Low)\tG\t1048576\t65536\t1000\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M84\tgemini-3-flash-agent\tGemini 3.5 Flash (High)\tG\t1048576\t65536\t-1\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M133\tgemini-3-flash-agent\tGemini 3.5 Flash (High)\tG\t1048576\t65536\t0\t0\t128000\t50000\t\t
+MODEL_PLACEHOLDER_M20\tgemini-3.5-flash-low\tGemini 3.5 Flash (Medium)\tG\t1048576\t65536\t4000\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M187\tgemini-3.5-flash-extra-low\tGemini 3.5 Flash (Low)\tG\t1048576\t65536\t1000\t1\t256000\t140000\t\t
+MODEL_UNSPECIFIED\tgemini-3.5-flash-extra-low (UNSPECIFIED)\tGemini 3.5 Flash (Low)\tG\t1048576\t65536\t1000\t1\t256000\t140000\t\t
+MODEL_PLACEHOLDER_M16\tgemini-pro-agent\tGemini 3.1 Pro (High)\tG\t1048576\t65535\t10001\t1\t128000\t50000\t\t
+MODEL_PLACEHOLDER_M36\tgemini-3.1-pro-low\tGemini 3.1 Pro (Low)\tG\t1048576\t65535\t1001\t1\t128000\t50000\t\t
+MODEL_PLACEHOLDER_M400\tclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\tA\t1000000\t128000\t0\t1\t256000\t50000\t1\tD
+MODEL_PLACEHOLDER_M401\tclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\tA\t1000000\t128000\t0\t1\t256000\t50000\t2\tD
+MODEL_PLACEHOLDER_M402\tclaude-opus-5-5-high\tClaude Opus 5.5 (High)\tA\t1000000\t128000\t0\t1\t256000\t50000\t3\tD
+MODEL_PLACEHOLDER_M403\tclaude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\tA\t1000000\t128000\t0\t1\t256000\t50000\t1\tD
+MODEL_PLACEHOLDER_M404\tclaude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\tA\t1000000\t128000\t0\t1\t256000\t50000\t2\tD
+MODEL_PLACEHOLDER_M405\tclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\tA\t1000000\t128000\t0\t1\t256000\t50000\t3\tD
+MODEL_PLACEHOLDER_M35\tclaude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\tA\t250000\t64000\t1024\t1\t160000\t50000\t\t
+MODEL_PLACEHOLDER_M26\tclaude-opus-4-6-thinking\tClaude Opus 4.6 (Thinking)\tA\t250000\t64000\t1024\t1\t160000\t50000\t\t
+MODEL_OPENAI_GPT_OSS_120B_MEDIUM\tgpt-oss-120b-medium\tGPT-OSS 120B (Medium)\tO\t131072\t32768\t8192\t1\t80000\t50000\t\t`;
 
-let activeModelSpecs: Record<string, ModelSpec> = {
-    // Tool-only model: no checkpointer parameters were returned by the live catalog.
-    'MODEL_PLACEHOLDER_M21': {
-        modelId: 'gemini-3.1-flash-image',
-        placeholderId: 'MODEL_PLACEHOLDER_M21',
-        displayName: 'Gemini 3.1 Flash Image',
-        apiProvider: 'GOOGLE_GEMINI',
-        isImageGeneration: true,
-        thinkingCapabilityReported: false,
-        maxTokens: 65536,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        supportsThinking: false,
-        cpLimit: 0,
-        cpThreshold: 0,
-    },
-    // Coordinators are selectable. The configured worker is catalog-only and
-    // real calls retain their own backend identity.
-    MODEL_PLACEHOLDER_M537: {
-        ...neonModelCapabilities,
-        modelId: 'gemini-pro-orchestrator-neon', placeholderId: 'MODEL_PLACEHOLDER_M537',
-        displayName: 'Orchestrator (Neon)', thinkingLevel: 100, executionModelId: 'MODEL_PLACEHOLDER_M669',
-    },
-    MODEL_PLACEHOLDER_M667: {
-        modelId: 'gemini-pro-orchestrator', placeholderId: 'MODEL_PLACEHOLDER_M667',
-        displayName: 'Orchestrator (Carbon)', apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576, maxOutputTokens: 262144, thinkingBudget: 0,
-        supportsThinking: true, thinkingLevel: 3, executionModelId: 'MODEL_PLACEHOLDER_M669',
-        cpLimit: 512000, cpThreshold: 50000,
-    },
-    MODEL_PLACEHOLDER_M681: {
-        modelId: 'gemini-pro-orchestrator-argon', placeholderId: 'MODEL_PLACEHOLDER_M681',
-        displayName: 'Orchestrator (Argon)', apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576, maxOutputTokens: 65536, thinkingBudget: 0,
-        supportsThinking: true, thinkingLevel: 3, executionModelId: 'MODEL_PLACEHOLDER_M669',
-        cpLimit: 512000, cpThreshold: 50000,
-    },
-    MODEL_PLACEHOLDER_M669: {
-        modelId: 'gemini-flash-worker-agy', placeholderId: 'MODEL_PLACEHOLDER_M669',
-        displayName: 'Gemini 4 Hydrogen (Orchestrator)', apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576, maxOutputTokens: 262144, thinkingBudget: 0,
-        supportsThinking: true, thinkingLevel: 100, cpLimit: 512000, cpThreshold: 50000,
-    },
-    // Gemini 4 Neon: GetAvailableModels and GetUserStatus, 2026-11-19 (re-verified 2026-11-22).
-    MODEL_PLACEHOLDER_M532: {
-        ...neonModelCapabilities,
-        modelId: 'gemini-4-neon-high', placeholderId: 'MODEL_PLACEHOLDER_M532',
-        displayName: 'Gemini 4 Neon (High)', thinkingLevel: 3,
-    },
-    MODEL_PLACEHOLDER_M533: {
-        ...neonModelCapabilities,
-        modelId: 'gemini-4-neon-medium', placeholderId: 'MODEL_PLACEHOLDER_M533',
-        displayName: 'Gemini 4 Neon (Medium)', thinkingLevel: 2,
-    },
-    MODEL_PLACEHOLDER_M534: {
-        ...neonModelCapabilities,
-        modelId: 'gemini-4-neon-low', placeholderId: 'MODEL_PLACEHOLDER_M534',
-        displayName: 'Gemini 4 Neon (Low)', thinkingLevel: 1,
-    },
-    MODEL_PLACEHOLDER_M535: {
-        ...neonModelCapabilities,
-        modelId: 'gemini-4-neon-xhigh', placeholderId: 'MODEL_PLACEHOLDER_M535',
-        displayName: 'Gemini 4 Neon (XHigh)', thinkingLevel: 100,
-    },
-    // Gemini 4 Hydrogen: live LS 2.34.0 GetAvailableModels, 2026-11-22 (cpLimit doubled to 512K).
-    // The picker calls XHigh "Extra High"; the backend reports thinkingLevel 100, not 4.
-    'MODEL_PLACEHOLDER_M525': {
-        modelId: 'gemini-4-hydrogen-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M525',
-        displayName: 'Gemini 4 Hydrogen (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 262144,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 3,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M526': {
-        modelId: 'gemini-4-hydrogen-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M526',
-        displayName: 'Gemini 4 Hydrogen (Medium)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 262144,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 2,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M527': {
-        modelId: 'gemini-4-hydrogen-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M527',
-        displayName: 'Gemini 4 Hydrogen (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 262144,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 1,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M528': {
-        modelId: 'gemini-4-hydrogen-xhigh',
-        placeholderId: 'MODEL_PLACEHOLDER_M528',
-        displayName: 'Gemini 4 Hydrogen (XHigh)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 262144,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 100,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    // Gemini 4 Carbon: live LS 2.34.0 GetAvailableModels, 2026-11-22 (cpLimit doubled to 512K).
-    // Effort IDs are not contiguous; output capacity is 262,144 for every tier.
-    // No fixed thinkingBudget or adaptive-thinking flag was returned.
-    'MODEL_PLACEHOLDER_M427': {
-        modelId: 'gemini-4-carbon-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M427',
-        displayName: 'Gemini 4 Carbon (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 262144,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 3,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M437': {
-        modelId: 'gemini-4-carbon-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M437',
-        displayName: 'Gemini 4 Carbon (Medium)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 262144,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 2,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M438': {
-        modelId: 'gemini-4-carbon-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M438',
-        displayName: 'Gemini 4 Carbon (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 262144,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 1,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    // Gemini 4 Argon: live LS 2.34.0 GetAvailableModels, 2026-11-22 (cpLimit doubled to 512K).
-    // No fixed thinkingBudget or adaptive-thinking flag was returned.
-    'MODEL_PLACEHOLDER_M417': {
-        modelId: 'gemini-4-argon-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M417',
-        displayName: 'Gemini 4 Argon (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 3,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M418': {
-        modelId: 'gemini-4-argon-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M418',
-        displayName: 'Gemini 4 Argon (Medium)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 2,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M419': {
-        modelId: 'gemini-4-argon-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M419',
-        displayName: 'Gemini 4 Argon (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        thinkingLevel: 1,
-        cpLimit: 512000,
-        cpThreshold: 50000,
-    },
-    // ── Gemini 3.8 Flash (current agent-hub metadata, 2026-10-31) ──
-    'MODEL_PLACEHOLDER_M318': {
-        modelId: 'gemini-3.8-flash-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M318',
-        displayName: 'Gemini 3.8 Flash (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        thinkingLevel: 3,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M319': {
-        modelId: 'gemini-3.8-flash-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M319',
-        displayName: 'Gemini 3.8 Flash (Medium)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        thinkingLevel: 2,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M320': {
-        modelId: 'gemini-3.8-flash-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M320',
-        displayName: 'Gemini 3.8 Flash (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        thinkingLevel: 1,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    // ── Gemini 3.7 Flash (live LS probe 2026-08-14; M298 was default until 3.8 launched) ──
-    // thinkingBudget -1 is the platform's "dynamic / model-decided" sentinel, not a real token count.
-    'MODEL_PLACEHOLDER_M298': {
-        modelId: 'gemini-3.7-flash-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M298',
-        displayName: 'Gemini 3.7 Flash (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: -1,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    'MODEL_PLACEHOLDER_M299': {
-        modelId: 'gemini-3.7-flash-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M299',
-        displayName: 'Gemini 3.7 Flash (Medium)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 4000,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    'MODEL_PLACEHOLDER_M300': {
-        modelId: 'gemini-3.7-flash-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M300',
-        displayName: 'Gemini 3.7 Flash (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 1000,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    // ── Gemini 3.6 Flash — renumbered M264/M265/M266 → M71/M72/M73 (live LS probe 2026-08-14) ──
-    'MODEL_PLACEHOLDER_M71': {
-        modelId: 'gemini-3.6-flash-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M71',
-        displayName: 'Gemini 3.6 Flash (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: -1,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    'MODEL_PLACEHOLDER_M72': {
-        modelId: 'gemini-3.6-flash-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M72',
-        displayName: 'Gemini 3.6 Flash (Medium)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 4000,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    'MODEL_PLACEHOLDER_M73': {
-        modelId: 'gemini-3.6-flash-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M73',
-        displayName: 'Gemini 3.6 Flash (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 1000,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    // M84 took over the gemini-3-flash-agent key (3.5 Flash High) from M133 per 2026-07 live probe.
-    'MODEL_PLACEHOLDER_M84': {
-        modelId: 'gemini-3-flash-agent',
-        placeholderId: 'MODEL_PLACEHOLDER_M84',
-        displayName: 'Gemini 3.5 Flash (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: -1,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    // [Legacy] retained for archived data; M84 now owns the 3.5 Flash High identity.
-    'MODEL_PLACEHOLDER_M133': {
-        modelId: 'gemini-3-flash-agent',
-        placeholderId: 'MODEL_PLACEHOLDER_M133',
-        displayName: 'Gemini 3.5 Flash (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 0,
-        supportsThinking: false,
-        cpLimit: 128000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M20': {
-        modelId: 'gemini-3.5-flash-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M20',
-        displayName: 'Gemini 3.5 Flash (Medium)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 4000,
-        supportsThinking: true,
-        cpLimit: 256000,   // 2026-07 live checkpointer doubled from 128000
-        cpThreshold: 140000,
-    },
-    'MODEL_PLACEHOLDER_M187': {
-        modelId: 'gemini-3.5-flash-extra-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M187',
-        displayName: 'Gemini 3.5 Flash (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 1000,
-        supportsThinking: true,
-        cpLimit: 256000,   // 2026-07 live checkpointer doubled from 128000
-        cpThreshold: 140000,
-    },
-    'MODEL_UNSPECIFIED': {
-        modelId: 'gemini-3.5-flash-extra-low (UNSPECIFIED)',
-        placeholderId: 'MODEL_UNSPECIFIED',
-        displayName: 'Gemini 3.5 Flash (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65536,
-        thinkingBudget: 1000,
-        supportsThinking: true,
-        cpLimit: 256000,
-        cpThreshold: 140000,
-    },
-    'MODEL_PLACEHOLDER_M16': {
-        modelId: 'gemini-pro-agent',
-        placeholderId: 'MODEL_PLACEHOLDER_M16',
-        displayName: 'Gemini 3.1 Pro (High)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65535,
-        thinkingBudget: 10001,
-        supportsThinking: true,
-        cpLimit: 128000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M36': {
-        modelId: 'gemini-3.1-pro-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M36',
-        displayName: 'Gemini 3.1 Pro (Low)',
-        apiProvider: 'GOOGLE_GEMINI',
-        maxTokens: 1048576,
-        maxOutputTokens: 65535,
-        thinkingBudget: 1001,
-        supportsThinking: true,
-        cpLimit: 128000,
-        cpThreshold: 50000,
-    },
-    // Claude 5.5 — verified from the installed IDE's LS on 2026-10-03.
-    // Budget is omitted by the API: effort is adaptive, not a fixed token count.
-    'MODEL_PLACEHOLDER_M400': {
-        modelId: 'claude-opus-5-5-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M400',
-        displayName: 'Claude Opus 5.5 (Low)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 1000000,
-        maxOutputTokens: 128000,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        supportsAdaptiveThinking: true,
-        thinkingLevel: 1,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M401': {
-        modelId: 'claude-opus-5-5-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M401',
-        displayName: 'Claude Opus 5.5 (Medium)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 1000000,
-        maxOutputTokens: 128000,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        supportsAdaptiveThinking: true,
-        thinkingLevel: 2,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M402': {
-        modelId: 'claude-opus-5-5-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M402',
-        displayName: 'Claude Opus 5.5 (High)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 1000000,
-        maxOutputTokens: 128000,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        supportsAdaptiveThinking: true,
-        thinkingLevel: 3,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M403': {
-        modelId: 'claude-sonnet-5-5-low',
-        placeholderId: 'MODEL_PLACEHOLDER_M403',
-        displayName: 'Claude Sonnet 5.5 (Low)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 1000000,
-        maxOutputTokens: 128000,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        supportsAdaptiveThinking: true,
-        thinkingLevel: 1,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M404': {
-        modelId: 'claude-sonnet-5-5-medium',
-        placeholderId: 'MODEL_PLACEHOLDER_M404',
-        displayName: 'Claude Sonnet 5.5 (Medium)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 1000000,
-        maxOutputTokens: 128000,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        supportsAdaptiveThinking: true,
-        thinkingLevel: 2,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M405': {
-        modelId: 'claude-sonnet-5-5-high',
-        placeholderId: 'MODEL_PLACEHOLDER_M405',
-        displayName: 'Claude Sonnet 5.5 (High)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 1000000,
-        maxOutputTokens: 128000,
-        thinkingBudget: 0,
-        supportsThinking: true,
-        supportsAdaptiveThinking: true,
-        thinkingLevel: 3,
-        cpLimit: 256000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M35': {
-        modelId: 'claude-sonnet-4-6',
-        placeholderId: 'MODEL_PLACEHOLDER_M35',
-        displayName: 'Claude Sonnet 4.6 (Thinking)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 250000,
-        maxOutputTokens: 64000,
-        thinkingBudget: 1024,
-        supportsThinking: true,
-        cpLimit: 160000,
-        cpThreshold: 50000,
-    },
-    'MODEL_PLACEHOLDER_M26': {
-        modelId: 'claude-opus-4-6-thinking',
-        placeholderId: 'MODEL_PLACEHOLDER_M26',
-        displayName: 'Claude Opus 4.6 (Thinking)',
-        apiProvider: 'ANTHROPIC_VERTEX',
-        maxTokens: 250000,
-        maxOutputTokens: 64000,
-        thinkingBudget: 1024,
-        supportsThinking: true,
-        cpLimit: 160000,
-        cpThreshold: 50000,
-    },
-    'MODEL_OPENAI_GPT_OSS_120B_MEDIUM': {
-        modelId: 'gpt-oss-120b-medium',
-        placeholderId: 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM',
-        displayName: 'GPT-OSS 120B (Medium)',
-        apiProvider: 'OPENAI_VERTEX',
-        maxTokens: 131072,
-        maxOutputTokens: 32768,
-        thinkingBudget: 8192,
-        supportsThinking: true,
-        cpLimit: 80000,
-        cpThreshold: 50000,
-    },
-};
+const CATALOG_ONLY_SPECS_RAW = `MODEL_PLACEHOLDER_M530\tgemini-4-hydrogen-tiered-high\tGemini 4 Hydrogen (Tiered High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M531\tgemini-4-hydrogen-tiered-xhigh\tGemini 4 Hydrogen (Tiered XHigh)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
+MODEL_PLACEHOLDER_M578\tgemini-4-hydrogen-sonar\tGemini 4 Hydrogen (Sonar)\tG\t1048576\t65536\t0\t1\t0\t0\t1\t
+MODEL_PLACEHOLDER_M322\tgemini-3.8-flash-tiered\tGemini 3.8 Flash (Tiered)\tG\t1048576\t65536\t0\t1\t256000\t50000\t3\t
+MODEL_PLACEHOLDER_M198\tgemini-3.5-flash-lite\tGemini 3.5 Flash Lite\tG\t1048576\t65535\t0\t1\t128000\t50000\t1\t
+MODEL_PLACEHOLDER_M50\tgemini-3.1-flash-lite\tGemini 3.1 Flash Lite\tG\t1048576\t65535\t0\t1\t128000\t50000\t1\t
+MODEL_PLACEHOLDER_M18\tgemini-3-flash\tGemini 3 Flash\tG\t1048576\t65536\t0\t1\t128000\t50000\t\t
+MODEL_GOOGLE_GEMINI_2_5_FLASH\tgemini-2.5-flash\tGemini 2.5 Flash\tG\t1048576\t65535\t0\t0\t128000\t50000\t\t
+MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\tgemini-2.5-flash-lite\tGemini 2.5 Flash Lite\tG\t1048576\t65535\t0\t0\t128000\t50000\t\t
+MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\tgemini-2.5-flash-thinking\tGemini 2.5 Flash (Thinking)\tG\t1048576\t65535\t0\t1\t128000\t50000\t1\t
+MODEL_PLACEHOLDER_M19\ttab_flash_lite_preview\tGemini Flash Lite (Tab)\tG\t16384\t4096\t0\t0\t0\t0\t\t
+MODEL_PLACEHOLDER_M28\ttab_jump_flash_lite_preview\tGemini Flash Lite (Tab Jump)\tG\t16384\t4096\t0\t0\t0\t0\t\t`;
+
+function parseSpecCatalog(raw: string): Record<string, ModelSpec> {
+    const providers: Record<string, string> = { G: 'GOOGLE_GEMINI', A: 'ANTHROPIC_VERTEX', O: 'OPENAI_VERTEX' };
+    const out: Record<string, ModelSpec> = {};
+    for (const line of raw.split('\n')) {
+        const [placeholderId, modelId, displayName, prov, maxT, maxOut, budget, think, cpL, cpT, level, flags] = line.split('\t');
+        const spec: ModelSpec = {
+            modelId,
+            placeholderId,
+            displayName,
+            apiProvider: providers[prov] || prov,
+            maxTokens: Number(maxT),
+            maxOutputTokens: Number(maxOut),
+            thinkingBudget: Number(budget),
+            supportsThinking: think === '1',
+            cpLimit: Number(cpL),
+            cpThreshold: Number(cpT),
+        };
+        if (level) { spec.thinkingLevel = Number(level); }
+        if (flags === 'I') { spec.isImageGeneration = true; spec.thinkingCapabilityReported = false; }
+        if (flags === 'D') { spec.supportsAdaptiveThinking = true; }
+        if (flags?.startsWith('E:')) { spec.executionModelId = flags.slice(2); }
+        out[placeholderId] = spec;
+    }
+    return out;
+}
+
+let activeModelSpecs: Record<string, ModelSpec> = parseSpecCatalog(ACTIVE_SPECS_CATALOG);
+export const CATALOG_ONLY_MODEL_SPECS: Readonly<Record<string, ModelSpec>> = parseSpecCatalog(CATALOG_ONLY_SPECS_RAW);
+
+export function getCatalogModelSpec(modelOrId: string): ModelSpec | undefined {
+    const clean = (modelOrId || '').trim();
+    if (!clean) { return undefined; }
+    const resolved = resolveModelId(clean) || clean;
+    const found = ownValue(activeModelSpecs, resolved) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolved);
+    return found ? { ...found } : undefined;
+}
 
 export function updateModelSpec(placeholderId: string, spec: Partial<ModelSpec>): void {
     if (!isConcreteAliasTarget(placeholderId) && placeholderId !== 'MODEL_UNSPECIFIED') { return; }
     if (!ownValue(activeModelSpecs, placeholderId)) {
+        const seed = ownValue(CATALOG_ONLY_MODEL_SPECS, placeholderId);
         activeModelSpecs[placeholderId] = {
-            modelId: spec.modelId || '',
+            ...(seed || {
+                modelId: '', placeholderId, displayName: getModelDisplayName(placeholderId),
+                apiProvider: '', maxTokens: 0, maxOutputTokens: 0, thinkingBudget: 0,
+                supportsThinking: false, cpLimit: 0, cpThreshold: 0,
+            }),
+            ...spec,
             placeholderId,
-            displayName: spec.displayName || getModelDisplayName(placeholderId),
-            apiProvider: spec.apiProvider || '',
-            ...(spec.isImageGeneration !== undefined ? { isImageGeneration: spec.isImageGeneration } : {}),
-            ...(spec.thinkingCapabilityReported !== undefined ? { thinkingCapabilityReported: spec.thinkingCapabilityReported } : {}),
-            maxTokens: spec.maxTokens || 0,
-            maxOutputTokens: spec.maxOutputTokens || 0,
-            thinkingBudget: spec.thinkingBudget || 0,
-            supportsThinking: spec.supportsThinking || false,
-            ...(spec.supportsAdaptiveThinking !== undefined ? { supportsAdaptiveThinking: spec.supportsAdaptiveThinking } : {}),
-            ...(spec.thinkingLevel !== undefined ? { thinkingLevel: spec.thinkingLevel } : {}),
-            ...(spec.executionModelId !== undefined ? { executionModelId: spec.executionModelId } : {}),
-            cpLimit: spec.cpLimit || 0,
-            cpThreshold: spec.cpThreshold || 0,
+            displayName: spec.displayName || seed?.displayName || getModelDisplayName(placeholderId),
         };
     } else {
-        activeModelSpecs[placeholderId] = {
-            ...activeModelSpecs[placeholderId],
-            ...spec,
-        };
+        activeModelSpecs[placeholderId] = { ...activeModelSpecs[placeholderId], ...spec };
     }
 }
 
+const MODEL_SPECS_ORDER_RAW = `MODEL_PLACEHOLDER_M537\nMODEL_PLACEHOLDER_M667\nMODEL_PLACEHOLDER_M681\nMODEL_PLACEHOLDER_M669\nMODEL_PLACEHOLDER_M535\nMODEL_PLACEHOLDER_M532\nMODEL_PLACEHOLDER_M533\nMODEL_PLACEHOLDER_M534\nMODEL_PLACEHOLDER_M528\nMODEL_PLACEHOLDER_M525\nMODEL_PLACEHOLDER_M526\nMODEL_PLACEHOLDER_M527\nMODEL_PLACEHOLDER_M531\nMODEL_PLACEHOLDER_M530\nMODEL_PLACEHOLDER_M578\nMODEL_PLACEHOLDER_M427\nMODEL_PLACEHOLDER_M437\nMODEL_PLACEHOLDER_M438\nMODEL_PLACEHOLDER_M417\nMODEL_PLACEHOLDER_M418\nMODEL_PLACEHOLDER_M419\nMODEL_PLACEHOLDER_M318\nMODEL_PLACEHOLDER_M319\nMODEL_PLACEHOLDER_M320\nMODEL_PLACEHOLDER_M322\nMODEL_PLACEHOLDER_M298\nMODEL_PLACEHOLDER_M299\nMODEL_PLACEHOLDER_M300\nMODEL_PLACEHOLDER_M71\nMODEL_PLACEHOLDER_M72\nMODEL_PLACEHOLDER_M73\nMODEL_PLACEHOLDER_M84\nMODEL_PLACEHOLDER_M20\nMODEL_PLACEHOLDER_M187\nMODEL_PLACEHOLDER_M198\nMODEL_PLACEHOLDER_M50\nMODEL_PLACEHOLDER_M18\nMODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\nMODEL_GOOGLE_GEMINI_2_5_FLASH\nMODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\nMODEL_PLACEHOLDER_M19\nMODEL_PLACEHOLDER_M28\nMODEL_UNSPECIFIED\nMODEL_PLACEHOLDER_M16\nMODEL_PLACEHOLDER_M36\nMODEL_PLACEHOLDER_M400\nMODEL_PLACEHOLDER_M401\nMODEL_PLACEHOLDER_M402\nMODEL_PLACEHOLDER_M403\nMODEL_PLACEHOLDER_M404\nMODEL_PLACEHOLDER_M405\nMODEL_PLACEHOLDER_M35\nMODEL_PLACEHOLDER_M26\nMODEL_OPENAI_GPT_OSS_120B_MEDIUM\nMODEL_PLACEHOLDER_M21`;
+
 export function getModelSpecs(): ModelSpec[] {
-    // Mirrors the platform's own "Recommended" sort group (GetUserStatus → clientModelSorts),
-    // newest generation first.
-    const order = [
-        'MODEL_PLACEHOLDER_M537',
-        'MODEL_PLACEHOLDER_M667',
-        'MODEL_PLACEHOLDER_M681',
-        'MODEL_PLACEHOLDER_M669',
-        'MODEL_PLACEHOLDER_M535',
-        'MODEL_PLACEHOLDER_M532',
-        'MODEL_PLACEHOLDER_M533',
-        'MODEL_PLACEHOLDER_M534',
-        'MODEL_PLACEHOLDER_M528',
-        'MODEL_PLACEHOLDER_M525',
-        'MODEL_PLACEHOLDER_M526',
-        'MODEL_PLACEHOLDER_M527',
-        'MODEL_PLACEHOLDER_M427',
-        'MODEL_PLACEHOLDER_M437',
-        'MODEL_PLACEHOLDER_M438',
-        'MODEL_PLACEHOLDER_M417',
-        'MODEL_PLACEHOLDER_M418',
-        'MODEL_PLACEHOLDER_M419',
-        'MODEL_PLACEHOLDER_M318',
-        'MODEL_PLACEHOLDER_M319',
-        'MODEL_PLACEHOLDER_M320',
-        // Catalog-only M322 has no static spec; if live sync creates one, keep it beside its family.
-        'MODEL_PLACEHOLDER_M322',
-        'MODEL_PLACEHOLDER_M298',
-        'MODEL_PLACEHOLDER_M299',
-        'MODEL_PLACEHOLDER_M300',
-        'MODEL_PLACEHOLDER_M71',
-        'MODEL_PLACEHOLDER_M72',
-        'MODEL_PLACEHOLDER_M73',
-        'MODEL_PLACEHOLDER_M84',
-        'MODEL_PLACEHOLDER_M20',
-        'MODEL_PLACEHOLDER_M187',
-        'MODEL_UNSPECIFIED',
-        'MODEL_PLACEHOLDER_M16',
-        'MODEL_PLACEHOLDER_M36',
-        'MODEL_PLACEHOLDER_M400',
-        'MODEL_PLACEHOLDER_M401',
-        'MODEL_PLACEHOLDER_M402',
-        'MODEL_PLACEHOLDER_M403',
-        'MODEL_PLACEHOLDER_M404',
-        'MODEL_PLACEHOLDER_M405',
-        'MODEL_PLACEHOLDER_M35',
-        'MODEL_PLACEHOLDER_M26',
-        'MODEL_OPENAI_GPT_OSS_120B_MEDIUM',
-        'MODEL_PLACEHOLDER_M21'
-        // Retired M133 is intentionally omitted here — it is appended last via the leftover loop below.
-        // The pre-renumber 3.6 IDs (M264/M265/M266) deliberately have NO spec entry at all: they only
-        // need name/limit/pool registration to parse archived data, and giving them specs would append
-        // three duplicate "Gemini 3.6 Flash" cards to the end of the Models tab.
-    ];
+    const order = MODEL_SPECS_ORDER_RAW.split('\n');
     const ordered: ModelSpec[] = [];
     for (const key of order) {
         if (activeModelSpecs[key]) {
@@ -1943,7 +1390,7 @@ export function resolveOrchestratorSettings(
 export function getModelThinkingEffortLabel(model: string, language: Language = 'en'): string {
     const resolved = resolveModelId(model) || model.trim();
     if (!resolved) { return ''; }
-    const spec = getModelSpecs().find(s => s.placeholderId === resolved || s.modelId === resolved);
+    const spec = getModelSpecs().find(s => s.placeholderId === resolved || s.modelId === resolved) ?? getCatalogModelSpec(resolved);
     const catalogId = (spec?.modelId || resolved).toLowerCase();
     const match = ORCHESTRATOR_EFFORT_SUFFIX.exec(catalogId);
     const labels: Record<string, readonly [string, string]> = {

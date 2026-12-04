@@ -371,11 +371,36 @@ export interface LedgerCallEntry {
     workspace?: string;
 }
 
-/** Fallback: build a high-entropy dedup key from call fields when neither dedupKey nor executionId is available.
- *  Includes cache, thinking, credits, context, timing, stop reason, and account fields so calls across
- *  same-day deleted and newly created conversations do not collide accidentally. */
+function extractCallValidStepAnchor(stepIndices: readonly number[] | undefined | null): number | null {
+    if (!Array.isArray(stepIndices) || stepIndices.length === 0) { return null; }
+    let anchor = Infinity;
+    for (const s of stepIndices) {
+        if (Number.isSafeInteger(s) && s >= 0 && s < anchor) {
+            anchor = s;
+        }
+    }
+    return Number.isFinite(anchor) ? anchor : null;
+}
+
+/** Fallback: build a high-entropy dedup key from call fields when dedupKey is not provided.
+ *  Qualifies `executionId` with the minimum valid step index so multi-step turns sharing one
+ *  `executionId` never collapse calls #2..N onto call #1 (Issue #89). */
 function fallbackCallId(call: GMCallEntry): string {
-    if (call.executionId) { return call.executionId; }
+    if (call.executionId) {
+        const anchorStep = extractCallValidStepAnchor(call.stepIndices);
+        if (anchorStep !== null) {
+            return `exec:${call.executionId}|step:${anchorStep}`;
+        }
+        return [
+            `exec:${call.executionId}`,
+            'nostep',
+            `created:${call.createdAt || ''}`,
+            `in:${call.inputTokens}`,
+            `out:${call.outputTokens}`,
+            `think:${call.thinkingTokens}`,
+            `cache:${call.cacheReadTokens}`,
+        ].join('|');
+    }
     const base = buildGMArchiveKey(call);
     const ttft = typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0
         ? call.ttftSeconds.toFixed(3)
@@ -384,6 +409,151 @@ function fallbackCallId(call: GMCallEntry): string {
         ? call.streamingSeconds.toFixed(3)
         : '0';
     return `${base}|in:${call.inputTokens}|out:${call.outputTokens}|th:${call.thinkingTokens}|cr:${call.cacheReadTokens}|cc:${call.cacheCreationTokens}|cred:${call.credits}|ssi:${call.startStepIndex}|ctx:${call.contextTokensUsed || 0}|sr:${call.stopReason || ''}|ttft:${ttft}|st:${stream}|acct:${call.accountEmail || ''}`;
+}
+
+/** Parsed logical `executionId` identity across legacy v1.18.3 (`exec:<id>`) and v1.18.4 (`exec:<id>|step:<s>`) keys. */
+export interface ParsedExecDedupIdentity {
+    /** Conversation / cascade scope (`''` when unscoped). */
+    scope: string;
+    /** Raw backend `executionId` without `exec:` prefix or `|step:...` suffix. */
+    execId: string;
+    /** True when the ID is a pre-v1.18.4 bare `exec`-only key lacking `|step:` / `|nostep|`. */
+    isLegacyExecOnly: boolean;
+    /** Canonical legacy group key (`${scope}|exec:${execId}` when scoped, `exec:${execId}` when unscoped). */
+    groupKey: string;
+}
+
+/**
+ * Parse either a pre-v1.18.4 bare `exec`-only dedup key (`<cascadeId>|exec%3A<id>`, `exec:<id>`, or `<id>`)
+ * or a v1.18.4 step-qualified key (`<cascadeId>|exec%3A<id>%7Cstep%3A<s>`, `exec:<id>|step:<s>`) into a
+ * normalized {@link ParsedExecDedupIdentity}. Returns `null` for `archive|...`, `cli-db:...`, `cli-json:...`,
+ * or legacy `<cascadeId>:<index>` keys.
+ */
+export function parseExecDedupIdentity(rawId: string): ParsedExecDedupIdentity | null {
+    const canon = canonicalLogicalCallId((rawId || '').trim());
+    if (!canon || canon.startsWith('archive|') || canon.startsWith('cli-db:') || canon.startsWith('cli-json:')) {
+        return null;
+    }
+    const build = (scope: string, rest: string): ParsedExecDedupIdentity | null => {
+        if (!rest) { return null; }
+        const sub = rest.indexOf('|');
+        const execId = sub < 0 ? rest : rest.slice(0, sub);
+        if (!execId) { return null; }
+        return { scope, execId, isLegacyExecOnly: sub < 0, groupKey: scope ? `${scope}|exec:${execId}` : `exec:${execId}` };
+    };
+    if (canon.startsWith('exec:')) {
+        return build('', canon.slice(5));
+    }
+    const pipeIdx = canon.indexOf('|');
+    if (pipeIdx > 0) {
+        try {
+            const dec = decodeURIComponent(canon.slice(pipeIdx + 1));
+            return dec.startsWith('exec:') ? build(canon.slice(0, pipeIdx), dec.slice(5)) : null;
+        } catch {
+            return null;
+        }
+    }
+    return /:\d+$/.test(canon) ? null : { scope: '', execId: canon, isLegacyExecOnly: true, groupKey: `exec:${canon}` };
+}
+
+export function isLegacyExecOnlyDedupId(rawId: string): boolean {
+    return Boolean(parseExecDedupIdentity(rawId)?.isLegacyExecOnly);
+}
+
+export interface LegacyMatchableCall {
+    inputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    createdAt?: string;
+}
+
+export function legacyRecordedCallMatchesIncoming(
+    legacyCall: LegacyMatchableCall,
+    incomingCall: LegacyMatchableCall,
+): boolean {
+    if (
+        legacyCall.inputTokens !== incomingCall.inputTokens
+        || legacyCall.outputTokens !== incomingCall.outputTokens
+        || legacyCall.thinkingTokens !== incomingCall.thinkingTokens
+        || legacyCall.cacheReadTokens !== incomingCall.cacheReadTokens
+        || legacyCall.cacheCreationTokens !== incomingCall.cacheCreationTokens
+    ) {
+        return false;
+    }
+    const oldDate = legacyCall.createdAt || '';
+    const newDate = incomingCall.createdAt || '';
+    return !(isValidCallTimestamp(oldDate) && isValidCallTimestamp(newDate)) || Date.parse(oldDate) === Date.parse(newDate);
+}
+
+export function collapseLegacyExecRecordedCalls<T extends LegacyMatchableCall & { callId: string }>(
+    calls: readonly T[],
+): T[] {
+    if (calls.length <= 1) { return [...calls]; }
+    const parsedList = calls.map(c => parseExecDedupIdentity(c?.callId || ''));
+    if (!parsedList.some(p => p?.isLegacyExecOnly) || !parsedList.some(p => p && !p.isLegacyExecOnly)) {
+        return [...calls];
+    }
+    const cloned = calls.map(c => ({ ...c }));
+    const claimed = new Set<number>();
+    const dropped = new Set<number>();
+
+    for (let i = 0; i < cloned.length; i++) {
+        const lp = parsedList[i];
+        if (!lp?.isLegacyExecOnly) { continue; }
+        let matchIdx = -1;
+        for (let j = 0; j < cloned.length; j++) {
+            if (i === j || claimed.has(j)) { continue; }
+            const sp = parsedList[j];
+            if (!sp || sp.isLegacyExecOnly || lp.execId !== sp.execId) { continue; }
+            if (lp.scope !== sp.scope && lp.scope !== '' && sp.scope !== '') { continue; }
+            if (legacyRecordedCallMatchesIncoming(cloned[i], cloned[j])) {
+                matchIdx = j;
+                if (lp.scope === sp.scope) { break; }
+            }
+        }
+        if (matchIdx >= 0) {
+            claimed.add(matchIdx);
+            dropped.add(i);
+            const target = cloned[matchIdx] as Record<string, unknown>;
+            const source = cloned[i] as Record<string, unknown>;
+            if (!isValidCallTimestamp(String(target.createdAt || '')) && isValidCallTimestamp(String(source.createdAt || ''))) {
+                target.createdAt = source.createdAt;
+                if (typeof source.createdAtMs === 'number' && source.createdAtMs > 0) { target.createdAtMs = source.createdAtMs; }
+            }
+            if ((typeof target.estimatedCost !== 'number' || target.estimatedCost <= 0)
+                && typeof source.estimatedCost === 'number' && source.estimatedCost > 0) {
+                target.estimatedCost = source.estimatedCost;
+                delete target.unpriced;
+            }
+            for (const k of ['ttftSeconds', 'streamingSeconds', 'surface', 'account', 'authority', 'cascadeId', 'workspace']) {
+                if (target[k] === undefined && source[k] !== undefined) { target[k] = source[k]; }
+            }
+        }
+    }
+    return dropped.size === 0 ? cloned : cloned.filter((_, idx) => !dropped.has(idx));
+}
+
+export function pruneCollapsedLegacyRecordedCallIds(
+    recordedCallIds: readonly string[],
+    collapsedCalls: readonly { callId: string }[],
+): string[] {
+    const legGroups = new Set<string>();
+    const stepGroups = new Set<string>();
+    const stepExecs = new Set<string>();
+    for (const c of collapsedCalls) {
+        const p = parseExecDedupIdentity(c?.callId || '');
+        if (!p) { continue; }
+        if (p.isLegacyExecOnly) { legGroups.add(p.groupKey); }
+        else { stepGroups.add(p.groupKey); stepExecs.add(p.execId); }
+    }
+    if (stepGroups.size === 0) { return [...recordedCallIds]; }
+    return recordedCallIds.filter(rawId => {
+        const p = parseExecDedupIdentity(rawId);
+        if (!p?.isLegacyExecOnly || legGroups.has(p.groupKey)) { return true; }
+        return !(stepGroups.has(p.groupKey) || (p.scope === '' && stepExecs.has(p.execId)));
+    });
 }
 
 /**
@@ -425,31 +595,47 @@ function normalizeAuthorityTag(authority?: string | null): string | undefined {
     return clean || undefined;
 }
 
-/** A timestamp enrichment changes an archive key, but not the underlying call. */
+/** A timestamp enrichment changes an archive/nostep key, or upgrades a legacy bare exec key, without changing the underlying call. */
 function recordedCallIdentityMatches(recordedId: string, entry: LedgerCallEntry): boolean {
     const nextId = entry.dedupKey || fallbackCallId(entry.call);
     if (recordedId === nextId || canonicalLogicalCallId(recordedId) === canonicalLogicalCallId(nextId)) {
         return true;
     }
-    if (entry.call.executionId) {
-        return recordedId === entry.call.executionId
-            || recordedId.endsWith(`|${encodeURIComponent(`exec:${entry.call.executionId}`)}`);
+    const recordedExec = parseExecDedupIdentity(recordedId);
+    if (recordedExec?.isLegacyExecOnly && entry.call.executionId && recordedExec.execId === entry.call.executionId) {
+        const nextExec = parseExecDedupIdentity(nextId);
+        if (!nextExec || recordedExec.scope === '' || nextExec.scope === '' || recordedExec.scope === nextExec.scope) {
+            return true;
+        }
     }
-    const archiveIdentity = (id: string): { scope: string; key: string; date: string } | null => {
-        const split = id.indexOf('|');
-        if (split < 0) { return null; }
-        try {
-            const identity = decodeURIComponent(id.slice(split + 1));
-            if (!identity.startsWith('archive|')) { return null; }
-            const start = identity.lastIndexOf('|created:');
-            const end = identity.indexOf('|in:', start);
-            if (start < 0 || end < 0) { return null; }
-            return { scope: id.slice(0, split).replace(/:\d+$/, ''), key: identity.slice(0, start) + identity.slice(end),
-                date: identity.slice(start + '|created:'.length, end) };
-        } catch { return null; }
+    const datelessIdentity = (id: string): { scope: string; key: string; date: string } | null => {
+        const canon = canonicalLogicalCallId(id);
+        let scope = '';
+        let identity = canon;
+        if (!canon.startsWith('exec:') && !canon.startsWith('archive|')) {
+            const split = canon.indexOf('|');
+            if (split < 0) { return null; }
+            scope = canon.slice(0, split);
+            try {
+                identity = decodeURIComponent(canon.slice(split + 1));
+            } catch {
+                return null;
+            }
+        }
+        const isArchive = identity.startsWith('archive|');
+        const isNoStepExec = !isArchive && identity.startsWith('exec:') && identity.includes('|nostep|');
+        if (!isArchive && !isNoStepExec) { return null; }
+        const start = identity.lastIndexOf('|created:');
+        const end = identity.indexOf('|in:', start);
+        if (start < 0 || end < 0) { return null; }
+        return {
+            scope,
+            key: identity.slice(0, start) + identity.slice(end),
+            date: identity.slice(start + '|created:'.length, end),
+        };
     };
-    const before = archiveIdentity(recordedId);
-    const after = archiveIdentity(nextId);
+    const before = datelessIdentity(recordedId);
+    const after = datelessIdentity(nextId);
     return !!before && !!after && before.scope === after.scope && before.key === after.key
         && !isValidCallTimestamp(before.date) && isValidCallTimestamp(after.date);
 }
@@ -872,37 +1058,41 @@ function emptyBucket(email: string): LedgerAccountBucket {
 // ─── DailyLedger Class ──────────────────────────────────────────────────────
 
 export class DailyLedger {
-    private _dateKey: string;
-    private _defaultSurface?: UsageSurface;
+    #dateKey: string;
+    #defaultSurface?: UsageSurface;
     /** Per-account active buckets (key = accountEmail or '' for unknown) */
-    private _accounts = new Map<string, LedgerAccountBucket>();
+    #accounts = new Map<string, LedgerAccountBucket>();
     /** Settled entries from quota resets (waiting for midnight flush) */
-    private _settled: LedgerSettledEntry[] = [];
+    #settled: LedgerSettledEntry[] = [];
     /** Late-arriving cross-midnight calls keyed by true local dateKey -> accountEmail -> bucket */
-    private _lateDays = new Map<string, Map<string, LedgerAccountBucket>>();
+    #lateDays = new Map<string, Map<string, LedgerAccountBucket>>();
     /** Fast lookup set for deduplication (union of all bucket + late-day recordedCallIds) */
-    private _allRecordedIds = new Set<string>();
+    #allRecordedIds = new Set<string>();
     /** Recorded IDs from drained late-day calls retained for in-session dedup */
-    private _lateRecordedIds = new Set<string>();
+    #lateRecordedIds = new Set<string>();
+    /** Unclaimed pre-v1.18.4 bare `exec`-only recorded calls (keyed by `groupKey`) for 1-to-1 upgrade claim */
+    #unclaimedLegacyExecCalls = new Map<string, LedgerRecordedCall[]>();
+    /** Unclaimed pre-v1.18.4 bare `exec`-only ID counts from settled entries lacking `settledCalls` */
+    #unclaimedLegacyExecCounts = new Map<string, number>();
 
     constructor(dateKey?: string, surface?: UsageSurface) {
-        this._dateKey = dateKey || toLocalDateKey();
+        this.#dateKey = dateKey || toLocalDateKey();
         const normalized = normalizeUsageSurface(surface);
         if (normalized !== 'unknown') {
-            this._defaultSurface = normalized;
+            this.#defaultSurface = normalized;
         }
     }
 
     /** Current date key */
-    get dateKey(): string { return this._dateKey; }
+    get dateKey(): string { return this.#dateKey; }
 
     /** Default surface tag applied to calls without an explicit per-call surface */
-    get surface(): UsageSurface { return this._defaultSurface || 'unknown'; }
+    get surface(): UsageSurface { return this.#defaultSurface || 'unknown'; }
 
     /** Configure default surface tag ('app' | 'ide' | 'cli' | 'unknown') */
     setSurface(surface?: UsageSurface): void {
         const normalized = normalizeUsageSurface(surface);
-        this._defaultSurface = normalized === 'unknown' ? undefined : normalized;
+        this.#defaultSurface = normalized === 'unknown' ? undefined : normalized;
     }
 
     /**
@@ -910,8 +1100,8 @@ export class DailyLedger {
      * Data-bearing ledgers must wait for performDailyArchival() to rollover.
      */
     normalizeIfStaleEmpty(todayKey = toLocalDateKey()): boolean {
-        if (this._dateKey === todayKey || this.hasData) { return false; }
-        this._resetForNewDay(todayKey);
+        if (this.#dateKey === todayKey || this.hasData) { return false; }
+        this.#resetForNewDay(todayKey);
         return true;
     }
 
@@ -928,12 +1118,12 @@ export class DailyLedger {
             return /^\d+$/.test(id.slice(prefix.length));
         };
         const toRemove: string[] = [];
-        for (const id of this._allRecordedIds) {
+        for (const id of this.#allRecordedIds) {
             if (isLegacyIndexOnlyId(id)) { toRemove.push(id); }
         }
-        for (const id of toRemove) { this._allRecordedIds.delete(id); }
+        for (const id of toRemove) { this.#allRecordedIds.delete(id); }
         // Also clean legacy per-account bucket recordedCallIds
-        for (const bucket of this._accounts.values()) {
+        for (const bucket of this.#accounts.values()) {
             bucket.recordedCallIds = bucket.recordedCallIds.filter(id => !isLegacyIndexOnlyId(id));
         }
     }
@@ -958,7 +1148,7 @@ export class DailyLedger {
         const cutoffMs = typeof cutoffTime === 'number' && !Number.isNaN(cutoffTime)
             ? cutoffTime
             : undefined;
-        for (const entry of this._settled) {
+        for (const entry of this.#settled) {
             const matchEmail = !email || entry.accountEmail === email;
             if (!matchEmail) { continue; }
             // Compare by poolModelIds (raw model IDs), not modelCalls (display names)
@@ -982,7 +1172,7 @@ export class DailyLedger {
      */
     hasActiveCallsForPool(poolModelIds: string[], email?: string): boolean {
         const acctEmail = email || '';
-        const bucket = this._accounts.get(acctEmail);
+        const bucket = this.#accounts.get(acctEmail);
         if (!bucket || bucket.totalCalls === 0) { return false; }
 
         const poolIdSet = new Set(poolModelIds.map(id => id.toLowerCase()));
@@ -1015,21 +1205,21 @@ export class DailyLedger {
         const statuses: RecordCallStatus[] = [];
         let added = 0;
         const todayKey = toLocalDateKey();
-        const fallbackSurface = normalizeUsageSurface(defaultSurface ?? this._defaultSurface);
+        const fallbackSurface = normalizeUsageSurface(defaultSurface ?? this.#defaultSurface);
 
         // If the date has rolled over, empty stale ledgers have nothing to flush so normalize immediately.
         // Data-bearing stale ledgers must wait for performDailyArchival() before recording new-day calls,
-        // though late calls timestamped for `this._dateKey` itself can still be captured before rollover.
-        if (todayKey !== this._dateKey) {
+        // though late calls timestamped for `this.#dateKey` itself can still be captured before rollover.
+        if (todayKey !== this.#dateKey) {
             this.normalizeIfStaleEmpty(todayKey);
         }
-        const isStaleWaitingForRollover = todayKey !== this._dateKey;
+        const isStaleWaitingForRollover = todayKey !== this.#dateKey;
 
-        const dayStartMs = dateKeyToStartOfDayMs(this._dateKey);
-        const nextDayStartMs = dateKeyToNextDayStartMs(this._dateKey);
+        const dayStartMs = dateKeyToStartOfDayMs(this.#dateKey);
+        const nextDayStartMs = dateKeyToNextDayStartMs(this.#dateKey);
         const nowMs = Date.now();
         const isWithinLateWindow = (callMs: number, callDateKey: string): boolean => {
-            if (!callDateKey || callDateKey >= this._dateKey) { return false; }
+            if (!callDateKey || callDateKey >= this.#dateKey) { return false; }
             const refMs = Math.max(nowMs, dayStartMs);
             return (refMs - callMs) <= LATE_CROSS_MIDNIGHT_WINDOW_MS;
         };
@@ -1042,9 +1232,9 @@ export class DailyLedger {
             if (isStaleWaitingForRollover) {
                 if (hasValidTs && dayStartMs > 0 && callMs >= dayStartMs && (nextDayStartMs <= 0 || callMs < nextDayStartMs)) {
                     // Late pre-midnight call belonging to the un-rolled-over ledger day: accept into _accounts.
-                    const st = this._recordIntoAccountMap(
-                        this._accounts,
-                        this._dateKey,
+                    const st = this.#recordIntoAccountMap(
+                        this.#accounts,
+                        this.#dateKey,
                         entry,
                         fallbackSurface,
                         false,
@@ -1056,7 +1246,7 @@ export class DailyLedger {
                 if (hasValidTs && dayStartMs > 0 && callMs < dayStartMs) {
                     const callDateKey = toLocalDateKey(new Date(callMs));
                     if (isWithinLateWindow(callMs, callDateKey)) {
-                        const st = this._recordIntoLateDay(callDateKey, entry, fallbackSurface);
+                        const st = this.#recordIntoLateDay(callDateKey, entry, fallbackSurface);
                         statuses.push(st);
                         if (st === 'added') { added++; }
                     } else {
@@ -1077,7 +1267,7 @@ export class DailyLedger {
                 if (callMs < dayStartMs) {
                     const callDateKey = toLocalDateKey(new Date(callMs));
                     if (isWithinLateWindow(callMs, callDateKey)) {
-                        const st = this._recordIntoLateDay(callDateKey, entry, fallbackSurface);
+                        const st = this.#recordIntoLateDay(callDateKey, entry, fallbackSurface);
                         statuses.push(st);
                         if (st === 'added') { added++; }
                     } else {
@@ -1087,9 +1277,9 @@ export class DailyLedger {
                 }
             }
 
-            const st = this._recordIntoAccountMap(
-                this._accounts,
-                this._dateKey,
+            const st = this.#recordIntoAccountMap(
+                this.#accounts,
+                this.#dateKey,
                 entry,
                 fallbackSurface,
                 false,
@@ -1119,20 +1309,20 @@ export class DailyLedger {
         return this.recordCallsDetailed(entries, defaultSurface).added;
     }
 
-    private _recordIntoLateDay(
+    #recordIntoLateDay(
         targetDateKey: string,
         entry: LedgerCallEntry,
         fallbackSurface: UsageSurface,
     ): 'added' | 'duplicate' {
-        let dayMap = this._lateDays.get(targetDateKey);
+        let dayMap = this.#lateDays.get(targetDateKey);
         if (!dayMap) {
             dayMap = new Map<string, LedgerAccountBucket>();
-            this._lateDays.set(targetDateKey, dayMap);
+            this.#lateDays.set(targetDateKey, dayMap);
         }
-        return this._recordIntoAccountMap(dayMap, targetDateKey, entry, fallbackSurface, true);
+        return this.#recordIntoAccountMap(dayMap, targetDateKey, entry, fallbackSurface, true);
     }
 
-    private _recordIntoAccountMap(
+    #recordIntoAccountMap(
         accountMap: Map<string, LedgerAccountBucket>,
         effectiveDateKey: string,
         entry: LedgerCallEntry,
@@ -1143,11 +1333,22 @@ export class DailyLedger {
         const id = entry.dedupKey || fallbackCallId(call);
         const canonicalId = canonicalLogicalCallId(id);
         if (
-            this._allRecordedIds.has(id)
-            || this._allRecordedIds.has(canonicalId)
-            || (isLateDay && (this._lateRecordedIds.has(id) || this._lateRecordedIds.has(canonicalId)))
+            this.#allRecordedIds.has(id)
+            || this.#allRecordedIds.has(canonicalId)
+            || (isLateDay && (this.#lateRecordedIds.has(id) || this.#lateRecordedIds.has(canonicalId)))
         ) {
             return 'duplicate';
+        }
+
+        const parsedExec = parseExecDedupIdentity(canonicalId);
+        if (parsedExec && !parsedExec.isLegacyExecOnly) {
+            if (this.#tryClaimLegacyExecCall(parsedExec, call, id, canonicalId, isLateDay)) {
+                return 'duplicate';
+            }
+        } else if (parsedExec?.isLegacyExecOnly) {
+            if (this.#hasMatchingStepQualifiedCall(parsedExec, call)) {
+                return 'duplicate';
+            }
         }
 
         const email = (entry.account ?? entry.accountEmail ?? call.accountEmail ?? '').trim();
@@ -1298,11 +1499,14 @@ export class DailyLedger {
             recordedCall.unpriced = true;
         }
         bucket.recordedCalls.push(recordedCall);
-        this._allRecordedIds.add(id);
-        this._allRecordedIds.add(canonicalId);
+        if (parsedExec?.isLegacyExecOnly) {
+            this.#registerUnclaimedLegacyCall(parsedExec.groupKey, recordedCall);
+        }
+        this.#allRecordedIds.add(id);
+        this.#allRecordedIds.add(canonicalId);
         if (isLateDay) {
-            this._lateRecordedIds.add(id);
-            this._lateRecordedIds.add(canonicalId);
+            this.#lateRecordedIds.add(id);
+            this.#lateRecordedIds.add(canonicalId);
         }
         return 'added';
     }
@@ -1315,8 +1519,8 @@ export class DailyLedger {
      */
     reconcileRecordedCalls(entries: readonly LedgerCallEntry[]): number {
         let changed = 0;
-        const start = dateKeyToStartOfDayMs(this._dateKey);
-        const end = dateKeyToNextDayStartMs(this._dateKey);
+        const start = dateKeyToStartOfDayMs(this.#dateKey);
+        const end = dateKeyToNextDayStartMs(this.#dateKey);
         const indexes = new Map<LedgerAccountBucket, Map<string, LedgerRecordedCall[]>>();
         const tokenFields = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens'] as const;
         for (const entry of entries) {
@@ -1324,7 +1528,7 @@ export class DailyLedger {
             if (!isValidCallTimestamp(call.createdAt)) { continue; }
             const callTime = Date.parse(call.createdAt);
             if ((start > 0 && callTime < start) || (end > 0 && callTime >= end)) { continue; }
-            const bucket = this._accounts.get(call.accountEmail || '');
+            const bucket = this.#accounts.get(call.accountEmail || '');
             if (!bucket) { continue; }
             let index = indexes.get(bucket);
             if (!index) {
@@ -1415,7 +1619,7 @@ export class DailyLedger {
      */
     settleForQuotaReset(poolModelIds: string[], accountEmail?: string, cutoffTime?: number): LedgerSettledEntry | null {
         const email = accountEmail || '';
-        const bucket = this._accounts.get(email);
+        const bucket = this.#accounts.get(email);
         if (!bucket || bucket.totalCalls === 0) { return null; }
         const cutoffMs = typeof cutoffTime === 'number' && !Number.isNaN(cutoffTime)
             ? cutoffTime
@@ -1603,7 +1807,7 @@ export class DailyLedger {
             ...(settledCallIds.length > 0 ? { recordedCallIds: settledCallIds } : {}),
         };
 
-        this._settled.push(entry);
+        this.#settled.push(entry);
         return entry;
     }
 
@@ -1612,12 +1816,12 @@ export class DailyLedger {
      * live Calendar rendering and diagnostics without resetting state.
      */
     getLiveDaySnapshot(dateKeyOverride?: string): LedgerDayData {
-        const dateKey = dateKeyOverride || this._dateKey;
+        const dateKey = dateKeyOverride || this.#dateKey;
         const accounts: Record<string, LedgerAccountBucket> = {};
-        for (const [email, bucket] of this._accounts) {
-            accounts[email] = this._cloneBucket(bucket);
+        for (const [email, bucket] of this.#accounts) {
+            accounts[email] = this.#cloneBucket(bucket);
         }
-        return { dateKey, accounts, settled: this._settled.map(s => DailyLedger._cloneSettled(s, true)) };
+        return { dateKey, accounts, settled: this.#settled.map(s => DailyLedger.#cloneSettled(s, true)) };
     }
 
     /**
@@ -1625,12 +1829,12 @@ export class DailyLedger {
      */
     getLateDaySnapshots(): LedgerDayData[] {
         const out: LedgerDayData[] = [];
-        for (const [dateKey, acctMap] of [...this._lateDays.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        for (const [dateKey, acctMap] of [...this.#lateDays.entries()].sort(([a], [b]) => a.localeCompare(b))) {
             const accounts: Record<string, LedgerAccountBucket> = {};
             let hasCalls = false;
             for (const [email, bucket] of acctMap) {
                 if (bucket.totalCalls > 0) {
-                    accounts[email] = this._cloneBucket(bucket);
+                    accounts[email] = this.#cloneBucket(bucket);
                     hasCalls = true;
                 }
             }
@@ -1651,7 +1855,7 @@ export class DailyLedger {
      * Returns the number of acknowledged calls removed from the pending queue.
      */
     acknowledgeLateDayCalls(dateKey: string, callIds?: readonly string[]): number {
-        const acctMap = this._lateDays.get(dateKey);
+        const acctMap = this.#lateDays.get(dateKey);
         if (!acctMap) { return 0; }
 
         if (!callIds) {
@@ -1660,13 +1864,13 @@ export class DailyLedger {
                 removed += bucket.totalCalls;
                 for (const id of bucket.recordedCallIds) {
                     const canon = canonicalLogicalCallId(id);
-                    this._lateRecordedIds.add(id);
-                    this._lateRecordedIds.add(canon);
-                    this._allRecordedIds.add(id);
-                    this._allRecordedIds.add(canon);
+                    this.#lateRecordedIds.add(id);
+                    this.#lateRecordedIds.add(canon);
+                    this.#allRecordedIds.add(id);
+                    this.#allRecordedIds.add(canon);
                 }
             }
-            this._lateDays.delete(dateKey);
+            this.#lateDays.delete(dateKey);
             return removed;
         }
 
@@ -1676,10 +1880,10 @@ export class DailyLedger {
             const canon = canonicalLogicalCallId(id);
             ackCanonSet.add(id);
             ackCanonSet.add(canon);
-            this._lateRecordedIds.add(id);
-            this._lateRecordedIds.add(canon);
-            this._allRecordedIds.add(id);
-            this._allRecordedIds.add(canon);
+            this.#lateRecordedIds.add(id);
+            this.#lateRecordedIds.add(canon);
+            this.#allRecordedIds.add(id);
+            this.#allRecordedIds.add(canon);
         }
         if (ackCanonSet.size === 0) { return 0; }
 
@@ -1742,7 +1946,7 @@ export class DailyLedger {
         }
 
         if (acctMap.size === 0) {
-            this._lateDays.delete(dateKey);
+            this.#lateDays.delete(dateKey);
         }
         return removed;
     }
@@ -1761,7 +1965,7 @@ export class DailyLedger {
 
     /** Inspect a pending late-day account bucket by local dateKey and email. */
     getLateDayBucket(dateKey: string, email: string): LedgerAccountBucket | null {
-        return this._lateDays.get(dateKey)?.get(email) || null;
+        return this.#lateDays.get(dateKey)?.get(email) || null;
     }
 
     /**
@@ -1769,27 +1973,27 @@ export class DailyLedger {
      * Returns combined active + settled data for the day.
      */
     rollover(archiveDateKey?: string): LedgerDayData {
-        const result = this.getLiveDaySnapshot(archiveDateKey || this._dateKey);
+        const result = this.getLiveDaySnapshot(archiveDateKey || this.#dateKey);
 
         // Reset for new day
-        this._resetForNewDay(toLocalDateKey());
+        this.#resetForNewDay(toLocalDateKey());
 
         return result;
     }
 
     /** Get active (unsettled) data for all accounts */
     getTodayActive(): LedgerAccountBucket[] {
-        return [...this._accounts.values()].filter(b => b.totalCalls > 0);
+        return [...this.#accounts.values()].filter(b => b.totalCalls > 0);
     }
 
     /** Get active data for a specific account */
     getAccountActive(email: string): LedgerAccountBucket | null {
-        return this._accounts.get(email) || null;
+        return this.#accounts.get(email) || null;
     }
 
     /** Get settled entries (from quota resets, waiting for midnight flush) */
     getSettledEntries(): LedgerSettledEntry[] {
-        return [...this._settled];
+        return [...this.#settled];
     }
 
     /** Get combined totals (active + settled) for today */
@@ -1819,7 +2023,7 @@ export class DailyLedger {
         let totalCacheRead = 0;
         let totalCacheCreation = 0;
 
-        for (const bucket of this._accounts.values()) {
+        for (const bucket of this.#accounts.values()) {
             totalCalls += bucket.totalCalls;
             totalCost += bucket.totalEstimatedCost;
             totalCredits += bucket.totalCredits;
@@ -1829,7 +2033,7 @@ export class DailyLedger {
             totalCacheRead += bucket.totalCacheRead;
             totalCacheCreation += bucket.totalCacheCreation;
         }
-        for (const entry of this._settled) {
+        for (const entry of this.#settled) {
             totalCalls += entry.totalCalls;
             totalCost += entry.totalEstimatedCost;
             totalCredits += entry.totalCredits;
@@ -1855,11 +2059,11 @@ export class DailyLedger {
 
     /** Check if ledger has any data (active, settled, or pending late prior-day calls) */
     get hasData(): boolean {
-        for (const bucket of this._accounts.values()) {
+        for (const bucket of this.#accounts.values()) {
             if (bucket.totalCalls > 0) { return true; }
         }
-        if (this._settled.length > 0) { return true; }
-        for (const acctMap of this._lateDays.values()) {
+        if (this.#settled.length > 0) { return true; }
+        for (const acctMap of this.#lateDays.values()) {
             for (const bucket of acctMap.values()) {
                 if (bucket.totalCalls > 0) { return true; }
             }
@@ -1870,7 +2074,7 @@ export class DailyLedger {
     // ─── Serialization ───────────────────────────────────────────────────
 
     serialize(): DailyLedgerState {
-        const snapshot = this.getLiveDaySnapshot(this._dateKey);
+        const snapshot = this.getLiveDaySnapshot(this.#dateKey);
         const lateDays: Record<string, Record<string, LedgerAccountBucket>> = {};
         for (const late of this.getLateDaySnapshots()) {
             lateDays[late.dateKey] = late.accounts;
@@ -1884,7 +2088,7 @@ export class DailyLedger {
         };
     }
 
-    private static _cloneSettled(s: LedgerSettledEntry, forSnapshot: boolean): LedgerSettledEntry {
+    static #cloneSettled(s: LedgerSettledEntry, forSnapshot: boolean): LedgerSettledEntry {
         const { surfaceBreakdown: rawSb, workspaceBreakdown: rawWb, ...rest } = s;
         const clonedBreakdown = cloneSurfaceBreakdown(rawSb);
         const clonedWorkspaceBreakdown = cloneWorkspaceBreakdown(rawWb);
@@ -1908,18 +2112,18 @@ export class DailyLedger {
         const ledger = new DailyLedger();
         if (!data || data.version !== 1) { return ledger; }
 
-        ledger._dateKey = data.dateKey;
-        ledger._settled = Array.isArray(data.settled)
+        ledger.#dateKey = data.dateKey;
+        ledger.#settled = Array.isArray(data.settled)
             ? data.settled.map(s => {
-                const cloned = DailyLedger._cloneSettled(s, false);
+                const cloned = DailyLedger.#cloneSettled(s, false);
                 for (const id of cloned.recordedCallIds || []) {
-                    ledger._allRecordedIds.add(id);
-                    ledger._allRecordedIds.add(canonicalLogicalCallId(id));
+                    ledger.#allRecordedIds.add(id);
+                    ledger.#allRecordedIds.add(canonicalLogicalCallId(id));
                 }
                 for (const c of cloned.settledCalls || []) {
                     if (c.callId) {
-                        ledger._allRecordedIds.add(c.callId);
-                        ledger._allRecordedIds.add(canonicalLogicalCallId(c.callId));
+                        ledger.#allRecordedIds.add(c.callId);
+                        ledger.#allRecordedIds.add(canonicalLogicalCallId(c.callId));
                     }
                 }
                 return cloned;
@@ -1928,11 +2132,11 @@ export class DailyLedger {
 
         if (data.accounts && typeof data.accounts === 'object') {
             for (const [email, bucket] of Object.entries(data.accounts)) {
-                const restored = ledger._cloneBucket(bucket);
-                ledger._accounts.set(email, restored);
+                const restored = ledger.#cloneBucket(bucket);
+                ledger.#accounts.set(email, restored);
                 for (const id of restored.recordedCallIds) {
-                    ledger._allRecordedIds.add(id);
-                    ledger._allRecordedIds.add(canonicalLogicalCallId(id));
+                    ledger.#allRecordedIds.add(id);
+                    ledger.#allRecordedIds.add(canonicalLogicalCallId(id));
                 }
             }
         }
@@ -1942,22 +2146,23 @@ export class DailyLedger {
                 if (!acctObj || typeof acctObj !== 'object') { continue; }
                 const acctMap = new Map<string, LedgerAccountBucket>();
                 for (const [email, bucket] of Object.entries(acctObj)) {
-                    const restored = ledger._cloneBucket(bucket);
+                    const restored = ledger.#cloneBucket(bucket);
                     acctMap.set(email, restored);
                     for (const id of restored.recordedCallIds) {
                         const canon = canonicalLogicalCallId(id);
-                        ledger._allRecordedIds.add(id);
-                        ledger._allRecordedIds.add(canon);
-                        ledger._lateRecordedIds.add(id);
-                        ledger._lateRecordedIds.add(canon);
+                        ledger.#allRecordedIds.add(id);
+                        ledger.#allRecordedIds.add(canon);
+                        ledger.#lateRecordedIds.add(id);
+                        ledger.#lateRecordedIds.add(canon);
                     }
                 }
                 if (acctMap.size > 0) {
-                    ledger._lateDays.set(dateKey, acctMap);
+                    ledger.#lateDays.set(dateKey, acctMap);
                 }
             }
         }
 
+        ledger.#indexLegacyExecState();
         ledger.normalizeIfStaleEmpty();
 
         return ledger;
@@ -1965,7 +2170,106 @@ export class DailyLedger {
 
     // ─── Internal ────────────────────────────────────────────────────────
 
-    private _cloneBucket(bucket: LedgerAccountBucket): LedgerAccountBucket {
+    #registerUnclaimedLegacyCall(groupKey: string, recordedCall: LedgerRecordedCall): void {
+        const list = this.#unclaimedLegacyExecCalls.get(groupKey);
+        if (list) { list.push(recordedCall); } else { this.#unclaimedLegacyExecCalls.set(groupKey, [recordedCall]); }
+    }
+
+    #allCallContainers(): Array<{ calls?: LedgerRecordedCall[]; ids?: string[] }> {
+        const out: Array<{ calls?: LedgerRecordedCall[]; ids?: string[] }> = [];
+        for (const b of this.#accounts.values()) { out.push({ calls: b.recordedCalls, ids: b.recordedCallIds }); }
+        for (const m of this.#lateDays.values()) {
+            for (const b of m.values()) { out.push({ calls: b.recordedCalls, ids: b.recordedCallIds }); }
+        }
+        for (const s of this.#settled) { out.push({ calls: s.settledCalls, ids: s.recordedCallIds }); }
+        return out;
+    }
+
+    #indexLegacyExecState(): void {
+        this.#unclaimedLegacyExecCalls.clear();
+        this.#unclaimedLegacyExecCounts.clear();
+        const stepGroups = new Set<string>();
+        for (const { calls } of this.#allCallContainers()) {
+            for (const c of calls || []) {
+                const p = parseExecDedupIdentity(c?.callId || '');
+                if (!p) { continue; }
+                if (p.isLegacyExecOnly) { this.#registerUnclaimedLegacyCall(p.groupKey, c); } else { stepGroups.add(p.groupKey); }
+            }
+        }
+        for (const s of this.#settled) {
+            if ((s.settledCalls && s.settledCalls.length > 0) || !Array.isArray(s.recordedCallIds)) { continue; }
+            const localStep = new Set<string>();
+            for (const id of s.recordedCallIds) {
+                const p = parseExecDedupIdentity(id);
+                if (p && !p.isLegacyExecOnly) { localStep.add(p.groupKey); }
+            }
+            for (const id of s.recordedCallIds) {
+                const p = parseExecDedupIdentity(id);
+                if (p?.isLegacyExecOnly && !localStep.has(p.groupKey) && !stepGroups.has(p.groupKey)) {
+                    this.#unclaimedLegacyExecCounts.set(p.groupKey, (this.#unclaimedLegacyExecCounts.get(p.groupKey) || 0) + 1);
+                }
+            }
+        }
+    }
+
+    #tryClaimLegacyExecCall(
+        parsedExec: ParsedExecDedupIdentity, incomingCall: GMCallEntry, newId: string, canonicalId: string, isLateDay: boolean,
+    ): boolean {
+        const keys = parsedExec.scope ? [parsedExec.groupKey, `exec:${parsedExec.execId}`] : [parsedExec.groupKey];
+        const markSeen = (): true => {
+            this.#allRecordedIds.add(newId);
+            this.#allRecordedIds.add(canonicalId);
+            if (isLateDay) { this.#lateRecordedIds.add(newId); this.#lateRecordedIds.add(canonicalId); }
+            return true;
+        };
+        for (const gKey of keys) {
+            const list = this.#unclaimedLegacyExecCalls.get(gKey);
+            const idx = list ? list.findIndex(rc => legacyRecordedCallMatchesIncoming(rc, incomingCall)) : -1;
+            if (list && idx >= 0) {
+                const [matchedRc] = list.splice(idx, 1);
+                if (list.length === 0) { this.#unclaimedLegacyExecCalls.delete(gKey); }
+                const oldCanon = canonicalLogicalCallId(matchedRc.callId);
+                matchedRc.callId = newId;
+                if (!isValidCallTimestamp(matchedRc.createdAt) && isValidCallTimestamp(incomingCall.createdAt)) {
+                    matchedRc.createdAt = incomingCall.createdAt;
+                    matchedRc.createdAtMs = parseCallCreatedAtMs(incomingCall.createdAt);
+                }
+                for (const { calls, ids } of this.#allCallContainers()) {
+                    if (!calls?.includes(matchedRc) || !Array.isArray(ids)) { continue; }
+                    const pos = ids.findIndex(x => canonicalLogicalCallId(x) === oldCanon);
+                    if (pos >= 0) { ids[pos] = newId; } else if (!ids.includes(newId)) { ids.push(newId); }
+                }
+                return markSeen();
+            }
+        }
+        for (const gKey of keys) {
+            const count = this.#unclaimedLegacyExecCounts.get(gKey) || 0;
+            if (count > 0) {
+                if (count <= 1) { this.#unclaimedLegacyExecCounts.delete(gKey); } else { this.#unclaimedLegacyExecCounts.set(gKey, count - 1); }
+                for (const s of this.#settled) {
+                    if (s.recordedCallIds?.some(rid => parseExecDedupIdentity(rid)?.groupKey === gKey)) {
+                        if (!s.recordedCallIds.includes(newId)) { s.recordedCallIds.push(newId); }
+                        break;
+                    }
+                }
+                return markSeen();
+            }
+        }
+        return false;
+    }
+
+    #hasMatchingStepQualifiedCall(parsedLegacy: ParsedExecDedupIdentity, incomingCall: GMCallEntry): boolean {
+        return this.#allCallContainers().some(({ calls }) =>
+            (calls || []).some(rc => {
+                const p = parseExecDedupIdentity(rc.callId);
+                return Boolean(p && !p.isLegacyExecOnly && p.execId === parsedLegacy.execId
+                    && (parsedLegacy.scope === '' || p.scope === '' || parsedLegacy.scope === p.scope)
+                    && legacyRecordedCallMatchesIncoming(rc, incomingCall));
+            }),
+        );
+    }
+
+    #cloneBucket(bucket: LedgerAccountBucket): LedgerAccountBucket {
         const { surfaceBreakdown: rawSb, workspaceBreakdown: rawWb, ...rest } = bucket;
         const clonedBreakdown = cloneSurfaceBreakdown(rawSb);
         const clonedWorkspaceBreakdown = cloneWorkspaceBreakdown(rawWb);
@@ -1981,13 +2285,15 @@ export class DailyLedger {
         };
     }
 
-    private _resetForNewDay(newDateKey: string): void {
-        this._dateKey = newDateKey;
-        this._accounts.clear();
-        this._settled = [];
-        this._allRecordedIds.clear();
-        for (const id of this._lateRecordedIds) {
-            this._allRecordedIds.add(id);
+    #resetForNewDay(newDateKey: string): void {
+        this.#dateKey = newDateKey;
+        this.#accounts.clear();
+        this.#settled = [];
+        this.#unclaimedLegacyExecCalls.clear();
+        this.#unclaimedLegacyExecCounts.clear();
+        this.#allRecordedIds.clear();
+        for (const id of this.#lateRecordedIds) {
+            this.#allRecordedIds.add(id);
         }
     }
 }
