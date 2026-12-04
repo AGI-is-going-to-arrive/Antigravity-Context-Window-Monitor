@@ -3381,4 +3381,315 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(reportText).not.toContain('88%');
         await sidecar.dispose();
     });
+
+    it('#53.12..#53.16 (P2 closeout): resets verified generation on empty GetUserStatus, captures pin account before queue, omits named $ on unverified CLI overlay %, suppresses sub-0.5% fabricated $0 in statusline, and invalidates cached snapshot on selectAccount', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+
+        // 1. #53.15: `0 < validFrac < 0.005` (`0.004` on `$1,000` cap -> `$4.00`, rounds to `0%`) suppresses `$` completely
+        // (neither `$0` nor `$4`), whereas exact `0` (`0.0` on `$1,000` cap) still renders `$0` cleanly!
+        const subHalfPctBucketLine = formatStatusLine(
+            {
+                model: 'Claude Sonnet 4.6',
+                context_used: 20_000,
+                context_window_size: 200_000,
+                quota: {
+                    premium_5h: {
+                        remaining_fraction: 0.004,
+                        cap_usd: 1000,
+                    },
+                },
+            } as AgyStatusLinePayload,
+            { showQuotaValue: true, noColor: true, maxWidth: 120 },
+        );
+        expect(subHalfPctBucketLine).toContain('Q 0%');
+        expect(subHalfPctBucketLine).not.toContain('$');
+
+        const subHalfPctTopLine = formatStatusLine(
+            {
+                model: 'Claude Sonnet 4.6',
+                context_used: 20_000,
+                context_window_size: 200_000,
+                quota_remaining_fraction: 0.004,
+                quota_cap_usd: 1000,
+            } as AgyStatusLinePayload,
+            { showQuotaValue: true, noColor: true, maxWidth: 120 },
+        );
+        expect(subHalfPctTopLine).toContain('Q 0%');
+        expect(subHalfPctTopLine).not.toContain('$');
+
+        const exactZeroBucketLine = formatStatusLine(
+            {
+                model: 'Claude Sonnet 4.6',
+                context_used: 20_000,
+                context_window_size: 200_000,
+                quota: {
+                    premium_5h: {
+                        remaining_fraction: 0,
+                        cap_usd: 1000,
+                    },
+                },
+            } as AgyStatusLinePayload,
+            { showQuotaValue: true, noColor: true, maxWidth: 120 },
+        );
+        expect(exactZeroBucketLine).toContain('Q 0%');
+        expect(exactZeroBucketLine).toContain('$0');
+
+        // 2. #53.12, #53.13, #53.14 & #53.16 in App Sidecar
+        const statePath = path.join(tmp, 'r4-sidecar-closeout.json');
+        const seed = new DurableState(statePath);
+        await seed.globalBucket().update('accountSnapshots', [{
+            email: 'bob@corp.example',
+            name: 'Bob Cached',
+            planName: 'Ultra Plan',
+            tierName: 'Ultra Tier',
+            earliestResetTime: RESET_5H,
+            allResetTimes: [RESET_5H],
+            resetPools: [],
+            isActive: false,
+            lastSeen: '2026-12-04T04:00:00.000Z',
+        }]);
+        await seed.flush();
+        await seed.dispose();
+
+        let clockMs = REF_NOW;
+        let currentFullStatus: FullUserStatus = {
+            ok: true,
+            configs: makeModelConfigs(0.90, 0.90),
+            userInfo: {
+                email: 'alice@corp.example',
+                name: 'Alice Live',
+                planName: 'Pro Plan',
+                userTierName: 'Pro Tier',
+                availableCredits: [],
+            } as unknown as UserStatusInfo,
+        };
+        let lsQuota: UserQuotaSummary | null = makeQuotaSummary(0.90, 0.95);
+        let cliQuota: UserQuotaSummary = makeQuotaSummary(0.20, 0.25);
+        const ls: LSInfo = { pid: 205, port: 50205, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+
+        const sidecar = createSidecarRuntimeProvider({
+            statePath,
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => clockMs,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => currentFullStatus,
+                fetchUserQuotaSummary: async () => lsQuota,
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [],
+                agyUsageRunner: {
+                    isRunning: () => false,
+                    getStatus: () => ({
+                        inFlight: false,
+                        lastSuccessAtMs: clockMs,
+                        lastAutoAttemptAtMs: null,
+                        lastManualAttemptAtMs: clockMs,
+                        autoCooldownRemainingMs: 0,
+                        manualCooldownRemainingMs: 0,
+                        lastStatus: 'ok',
+                        lastBinaryPath: '/usr/local/bin/agy',
+                    }),
+                    run: async (): Promise<AgyUsageRunResult> => ({
+                        ok: true,
+                        status: 'ok',
+                        trigger: 'manual',
+                        summary: cliQuota,
+                        binaryPath: '/usr/local/bin/agy',
+                        durationMs: 10,
+                        completedAtMs: clockMs,
+                        cooldownRemainingMs: 10_000,
+                        cachedFromAtMs: clockMs,
+                        accountVerified: false,
+                        accountScope: 'unverified_cli',
+                        estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+                    }),
+                },
+            },
+        });
+
+        seedCalibratedAccount(sidecar.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
+        sidecar.getQuotaCapEstimator().observe({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '7d',
+            remainingFraction: 1.0,
+            resetEpoch: Date.parse(RESET_7D),
+            isFreshReset: true,
+            observedAtMs: REF_NOW - 1_800_000,
+        });
+        sidecar.getQuotaCapEstimator().observe({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '7d',
+            remainingFraction: 0.95,
+            resetEpoch: Date.parse(RESET_7D),
+            observedAtMs: REF_NOW - 600_000,
+            costUsdDelta: 5,
+            localCallCount: 5,
+            inputTokensDelta: 20_000,
+            cacheReadTokensDelta: 80_000,
+            outputTokensDelta: 4_000,
+            dominantModelHint: 'gemini-4-neon',
+        });
+        await sidecar.pollNow(true);
+        await sidecar.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true, quotaWindowMode: '7d' } });
+
+        // #53.16: Warm `snapshotCache` with Alice BEFORE `selectAccount('bob@corp.example')`, then verify post-select `getSnapshot()`
+        // immediately returns Bob's snapshot and distinct `dataSignatureHash` (never stale cached Alice)!
+        const preSelectSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
+        expect((preSelectSnap.data as { userInfo: UserStatusInfo | null }).userInfo?.email).toBe('alice@corp.example');
+        await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
+        const postSelectSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
+        expect((postSelectSnap.data as { userInfo: UserStatusInfo | null }).userInfo?.email).toBe('bob@corp.example');
+        expect((postSelectSnap.meta as { dataSignatureHash: string }).dataSignatureHash)
+            .not.toBe((preSelectSnap.meta as { dataSignatureHash: string }).dataSignatureHash);
+        await sidecar.handleAction({ command: 'selectAccount', email: '' });
+
+        // #53.14: When LS quota RPC is unavailable and unverified CLI provides `20%` (5h) / `25%` (7d) for named Alice,
+        // CDP overlay NEVER pairs unverified `25%` / `20%` with Alice's `~$95` / `~$90`!
+        lsQuota = null;
+        clockMs += 30_000;
+        await sidecar.pollNow(true);
+        await sidecar.handleAction({ command: 'calibrateAgyUsage' });
+        const unverifiedOverlay = sidecar.buildOverlayPayload(clockMs);
+        const gemPoolBothUnverified = unverifiedOverlay.quotaPools.find(p => p.poolKey.includes('gemini'));
+        expect(gemPoolBothUnverified?.weeklyRemainingPct).toBeCloseTo(25, 5);
+        expect(gemPoolBothUnverified?.weeklyValueText).toBeUndefined();
+        expect(gemPoolBothUnverified?.weeklyCompactValueText).toBeUndefined();
+        expect(gemPoolBothUnverified?.fiveHourValueText).toBeUndefined();
+        expect(gemPoolBothUnverified?.fiveHourCompactValueText).toBeUndefined();
+        expect(gemPoolBothUnverified?.primaryCompactValueText).toBeUndefined();
+        expect(unverifiedOverlay.primaryCompactValueText).toBeUndefined();
+
+        // When unverified CLI only supplies 7d (`fiveHour: undefined`) while `effOverlayConfigs` has verified 5h (`90%`),
+        // verified 5h `$` (`~$90`) remains allowed while unverified 7d `$` remains omitted!
+        cliQuota = {
+            groups: [{
+                pool: 'gemini',
+                displayName: 'Gemini Models',
+                weekly: {
+                    bucketId: 'gemini-7d',
+                    window: 'weekly',
+                    displayName: 'Weekly',
+                    remainingFraction: 0.25,
+                    resetTime: RESET_7D,
+                    resetAt: Date.parse(RESET_7D),
+                },
+                buckets: [],
+            }],
+        };
+        clockMs += 15_000;
+        await sidecar.handleAction({ command: 'calibrateAgyUsage' });
+        const mixedOverlay = sidecar.buildOverlayPayload(clockMs);
+        const gemPoolMixed = mixedOverlay.quotaPools.find(p => p.poolKey.includes('gemini'));
+        expect(gemPoolMixed?.remainingPct).toBeCloseTo(90, 5);
+        expect(gemPoolMixed?.fiveHourCompactValueText).toContain('$90');
+        expect(gemPoolMixed?.weeklyCompactValueText).toBeUndefined();
+
+        // #53.12 (App Sidecar): Empty `GetUserStatus` (`configs: [], userInfo: null`) resets `userInfoVerifiedGeneration = -1`
+        // so a subsequent `fetchUserQuotaSummary` (`0.11`) is NOT attributed to retained Alice!
+        currentFullStatus = { ok: true, configs: [], userInfo: null };
+        lsQuota = makeQuotaSummary(0.11, 0.11);
+        clockMs += 30_000;
+        await sidecar.pollNow(true);
+        expect(sidecar.getQuotaCapEstimator().getActiveCycle({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.monotonicFraction).toBeCloseTo(0.90, 5);
+
+        // #53.13 (App Sidecar): Switching `selectedAccountKey` to Bob while Alice's first pin flushes still pins Alice (not Bob) on queued pin #2!
+        currentFullStatus = {
+            ok: true,
+            configs: makeModelConfigs(0.90, 0.90),
+            userInfo: { email: 'alice@corp.example', name: 'Alice Live', planName: 'Pro', userTierName: 'Pro', availableCredits: [] } as unknown as UserStatusInfo,
+        };
+        lsQuota = makeQuotaSummary(0.90, 0.95);
+        clockMs += 10_000;
+        await sidecar.pollNow(true);
+
+        let releaseSidecarPin1!: () => void;
+        let sidecarFlushEntered!: () => void;
+        const sidecarFlushGateReady = new Promise<void>(r => { sidecarFlushEntered = r; });
+        const realSidecarFlush = sidecar.getDurableState().flush.bind(sidecar.getDurableState());
+        const gatePinSpy = vi.spyOn(sidecar.getDurableState(), 'flush').mockImplementationOnce(async () => {
+            sidecarFlushEntered();
+            await new Promise<void>(r => { releaseSidecarPin1 = r; });
+            return realSidecarFlush();
+        });
+        const pPin1 = sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '5h', impliedCapUsd: 100 });
+        const pPin2 = sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'premium', window: '5h', impliedCapUsd: 140 });
+        await sidecarFlushGateReady;
+        // Switch selected account to Bob WHILE `pPin1` is still awaiting flush and `pPin2` is queued behind it!
+        await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
+        releaseSidecarPin1();
+        const [rPin1, rPin2] = await Promise.all([pPin1, pPin2]);
+        gatePinSpy.mockRestore();
+        expect(rPin1.ok).toBe(true);
+        expect(rPin2.ok).toBe(true);
+        expect(sidecar.getQuotaCapEstimator().getPinnedBaseline({
+            account: 'alice@corp.example',
+            pool: 'premium',
+            window: '5h',
+        })?.impliedCapUsd).toBe(140);
+        expect(sidecar.getQuotaCapEstimator().getPinnedBaseline({
+            account: 'bob@corp.example',
+            pool: 'premium',
+            window: '5h',
+        })).toBeNull();
+        await sidecar.dispose();
+
+        // 3. #53.12 & #53.13 in IDE (`extension.ts`)
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'r4-ide-closeout.json');
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
+        await activate(makeVscodeContext());
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.88, 0.88),
+            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        });
+        // Empty `GetUserStatus` (`ok: true, configs: [], userInfo: null`) returns `false` AND resets `userInfoVerifiedGeneration = -1`!
+        expect(applyLiveModelStatus({ ok: true, configs: [], userInfo: null })).toBe(false);
+
+        // Re-verify Alice, queue two IDE pins on Alice, switch to Bob mid-flush -> both pins land on Alice, NEVER Bob!
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.88, 0.88),
+            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        });
+        let releaseIdePin1!: () => void;
+        let ideFlushEntered!: () => void;
+        const ideFlushGateReady = new Promise<void>(r => { ideFlushEntered = r; });
+        const origFlush = DurableState.prototype.flush;
+        const ideGateSpy = vi.spyOn(DurableState.prototype, 'flush').mockImplementationOnce(async function (this: DurableState) {
+            ideFlushEntered();
+            await new Promise<void>(r => { releaseIdePin1 = r; });
+            return origFlush.call(this);
+        });
+        const ideP1 = pinIdeQuotaCapBaseline('gemini', '5h', 75);
+        const ideP2 = pinIdeQuotaCapBaseline('premium', '5h', 150);
+        await ideFlushGateReady;
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.82, 0.82),
+            userInfo: { email: 'bob@corp.example', name: 'Bob', planName: 'Ultra', userTierName: 'Ultra' } as UserStatusInfo,
+        });
+        releaseIdePin1();
+        const [ideR1, ideR2] = await Promise.all([ideP1, ideP2]);
+        ideGateSpy.mockRestore();
+        expect(ideR1.ok).toBe(true);
+        expect(ideR2.ok).toBe(true);
+        expect(getIdeQuotaCapEstimator().getPinnedBaseline({
+            account: 'alice@corp.example',
+            pool: 'premium',
+            window: '5h',
+        })?.impliedCapUsd).toBe(150);
+        expect(getIdeQuotaCapEstimator().getPinnedBaseline({
+            account: 'bob@corp.example',
+            pool: 'premium',
+            window: '5h',
+        })).toBeNull();
+    });
 });
