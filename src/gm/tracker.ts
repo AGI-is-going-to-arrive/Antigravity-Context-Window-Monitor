@@ -4,7 +4,7 @@
 import { LSInfo } from '../discovery';
 import { rpcCall } from '../rpc-client';
 import { fetchTrajectoryGeneratorMetadataResult, requireGeneratorMetadata, validateStepsPageResponse, type RawGeneratorMetadataEntry } from '../tracker';
-import { normalizeModelDisplayName, getQuotaPoolKey, resolveModelId, type ModelConfig } from '../models';
+import { normalizeModelDisplayName, getQuotaPoolKey, resolveModelId, expandKnownQuotaPoolModelIds, type ModelConfig } from '../models';
 import type { QuotaSession } from '../quota-tracker';
 import type {
     GMCallEntry,
@@ -70,10 +70,41 @@ function isUsableArchiveCutoff(cutoff: string, nowMs = Date.now()): boolean {
         && cutoffMs <= nowMs + ARCHIVE_CUTOFF_FUTURE_TOLERANCE_MS;
 }
 
-/** Stable call fingerprint (`executionId` or composite of createdAt + model + inputTokens/usage). */
+/** Extract the minimum valid non-negative integer step index as a streaming-stable call anchor. */
+export function extractValidStepAnchor(stepIndices: readonly number[] | undefined | null): number | null {
+    if (!Array.isArray(stepIndices) || stepIndices.length === 0) { return null; }
+    let anchor = Infinity;
+    for (const s of stepIndices) {
+        if (Number.isSafeInteger(s) && s >= 0 && s < anchor) {
+            anchor = s;
+        }
+    }
+    return Number.isFinite(anchor) ? anchor : null;
+}
+
+/**
+ * Stable per-LLM-call fingerprint (`exec:<executionId>|step:<anchorStep>` for multi-step turns,
+ * `exec:<executionId>|nostep|...` when `stepIndices` is empty, or `archive|...` when `executionId` is absent).
+ *
+ * One Antigravity turn shares a single `executionId` across sequential model -> tool -> model calls,
+ * each owning strictly disjoint `stepIndices`. Qualifying by `Math.min(...validStepIndices)` prevents
+ * dropping calls #2..N as false duplicates while remaining invariant as parallel tool steps append.
+ */
 export function computeGMCallFingerprint(call: GMCallEntry): string {
     if (call.executionId) {
-        return `exec:${call.executionId}`;
+        const anchorStep = extractValidStepAnchor(call.stepIndices);
+        if (anchorStep !== null) {
+            return `exec:${call.executionId}|step:${anchorStep}`;
+        }
+        return [
+            `exec:${call.executionId}`,
+            'nostep',
+            `created:${call.createdAt || ''}`,
+            `in:${call.inputTokens}`,
+            `out:${call.outputTokens}`,
+            `think:${call.thinkingTokens}`,
+            `cache:${call.cacheReadTokens}`,
+        ].join('|');
     }
     return [
         'archive',
@@ -90,11 +121,18 @@ function ledgerCallIdentity(call: GMCallEntry): string {
     return computeGMCallFingerprint(call);
 }
 
+/** Whether a persisted identity is a pre-v1.18.4 bare `exec:<executionId>` without step qualification. */
+function isLegacyExecOnlyIdentity(identity: string): boolean {
+    return Boolean(identity) && identity.startsWith('exec:') && !identity.includes('|');
+}
+
 /** Enriching a missing timestamp must not turn an already recorded call into a new one. */
 function sameLedgerCallIdentity(previous: string, current: string): boolean {
     if (previous === current) { return true; }
     const withoutDate = (identity: string): { key: string; date: string } | null => {
-        if (!identity.startsWith('archive|')) { return null; }
+        const isArchive = identity.startsWith('archive|');
+        const isNoStepExec = !isArchive && identity.startsWith('exec:') && identity.includes('|nostep|');
+        if (!isArchive && !isNoStepExec) { return null; }
         const start = identity.lastIndexOf('|created:');
         const end = identity.indexOf('|in:', start);
         if (start < 0 || end < 0) { return null; }
@@ -105,6 +143,52 @@ function sameLedgerCallIdentity(previous: string, current: string): boolean {
     if (!old || !next || old.key !== next.key) { return false; }
     return !isValidCallTimestamp(old.date) || !isValidCallTimestamp(next.date)
         || Date.parse(old.date) === Date.parse(next.date);
+}
+
+/**
+ * Prefix comparison for rewind detection and single-slot legacy migration:
+ * allows a pre-v1.18.4 `exec:<id>` slot to upgrade in-place to `exec:<id>|step:<s>`
+ * without triggering a false branch rewind or wiping `callBaselines`.
+ */
+function samePrefixCallIdentity(expected: string, actual: string): boolean {
+    if (sameLedgerCallIdentity(expected, actual)) { return true; }
+    return isLegacyExecOnlyIdentity(expected) && actual.startsWith(`${expected}|`);
+}
+
+/** Detect an incomplete in-flight trailing call stub (all token/credit/timing counters still zero). */
+function isIncompleteInFlightCallStub(call: GMCallEntry): boolean {
+    return call.inputTokens === 0
+        && call.outputTokens === 0
+        && call.thinkingTokens === 0
+        && call.cacheReadTokens === 0
+        && call.cacheCreationTokens === 0
+        && call.responseTokens === 0
+        && call.credits === 0
+        && (call.ttftSeconds || 0) <= 0
+        && (call.streamingSeconds || 0) <= 0
+        && !call.hasError;
+}
+
+/**
+ * Compute right-to-left minimum valid `createdAt` timestamp (ms) across `calls`.
+ * Undated calls (`createdAt === ''`) cannot have occurred after a later dated call in the
+ * same conversation, preventing week-old undated calls from leaking into today's ledger/summary.
+ */
+export function computeSuffixMinValidTimestamps(calls: readonly Pick<GMCallEntry, 'createdAt'>[]): Float64Array {
+    const n = calls.length;
+    const suffixMin = new Float64Array(n);
+    let currentMin = Infinity;
+    for (let i = n - 1; i >= 0; i--) {
+        const raw = calls[i].createdAt;
+        if (raw && isValidCallTimestamp(raw)) {
+            const parsed = Date.parse(raw);
+            if (!Number.isNaN(parsed) && parsed < currentMin) {
+                currentMin = parsed;
+            }
+        }
+        suffixMin[i] = currentMin;
+    }
+    return suffixMin;
 }
 
 /**
@@ -297,56 +381,56 @@ function inheritEnrichedCallFields(calls: GMCallEntry[], cachedCalls: GMCallEntr
 
 export class GMTracker {
     private _cache = new Map<string, GMConversationData>();
-    private _lastFetchedAt = '';
+    #lastFetchedAt = '';
     /** Cached summary for instant access after restore */
     private _lastSummary: GMSummary | null = null;
     /** Per-conversation baseline call counts — calls[0..baseline-1] are from prior cycles */
     private _callBaselines = new Map<string, number>();
     /** When true, first fetchAll() baselines all existing API data before counting new calls. */
-    private _needsBaselineInit = true;
-    private _pendingStartupBaselines = new Set<string>();
+    #needsBaselineInit = true;
+    #pendingStartupBaselines = new Set<string>();
     /** executionIds of calls already archived by per-pool resets — excluded from _buildSummary() */
-    private _archivedCallIds = new Set<string>();
+    #archivedCallIds = new Set<string>();
     /** Model ID → ISO cutoff: calls with createdAt ≤ cutoff are excluded — survives empty _cache.calls */
-    private _archivedModelCutoffs = new Map<string, string>();
+    #archivedModelCutoffs = new Map<string, string>();
     /** Current active account email — stamped onto newly fetched GM calls */
-    private _currentAccountEmail = '';
+    #currentAccountEmail = '';
     /** Persistent map: executionId -> accountEmail. Survives cache overwrites from re-fetches. */
-    private _callAccountMap = new Map<string, string>();
+    #callAccountMap = new Map<string, string>();
     /** Per-account+model ISO cutoffs: key="email|normalizedModel" — calls before cutoff are excluded */
     private _archivedAccountModelCutoffs = new Map<string, string>();
     /** Per-account+model exact archival coverage: when present, prefer archivedCallIds
      *  over cutoff-time filtering so later same-model calls are not hidden by stale timestamps. */
-    private _exactArchivedAccountModels = new Set<string>();
+    #exactArchivedAccountModels = new Set<string>();
     /** Persisted tool call counts — survives restarts via serialize/restore.
      *  Merged with freshly computed counts (max-wins) since API re-fetch
      *  may not return messagePrompts for all conversations. */
-    private _persistedToolCounts: Record<string, number> = {};
+    #persistedToolCounts: Record<string, number> = {};
     /** Persisted per-conversation tool call counts — same semantics. */
-    private _persistedToolCountsByConv: Record<string, Record<string, number>> = {};
+    #persistedToolCountsByConv: Record<string, Record<string, number>> = {};
     /** Persisted recent error messages — survives restarts and reinstalls. */
-    private _persistedRecentErrors: string[] = [];
+    #persistedRecentErrors: string[] = [];
     /** Persisted error code frequency — survives restarts and reinstalls. */
-    private _persistedRetryErrorCodes: Record<string, number> = {};
+    #persistedRetryErrorCodes: Record<string, number> = {};
     /** Per-account persisted error code counts: email → { code → count }.
      *  Survives account switches — each account retains its own error history. */
-    private _persistedRetryErrorCodesByAccount: Record<string, Record<string, number>> = {};
+    #persistedRetryErrorCodesByAccount: Record<string, Record<string, number>> = {};
     /** Per-account persisted recent error messages: email → string[]. */
-    private _persistedRecentErrorsByAccount: Record<string, string[]> = {};
+    #persistedRecentErrorsByAccount: Record<string, string[]> = {};
     /** Per-account deduplicated unique errors: email → { errorCode → { message, firstSeen } }.
      *  Only the first occurrence of each error code is kept. */
-    private _persistedUniqueErrorsByAccount: Record<string, Record<string, { message: string; firstSeen: string }>> = {};
+    #persistedUniqueErrorsByAccount: Record<string, Record<string, { message: string; firstSeen: string }>> = {};
     /** Per-account tool catalog: email → { toolName → { firstSeen, description? } }.
      *  Tracks the first usage of each tool for building a persistent inventory. */
-    private _persistedToolCatalogByAccount: Record<string, Record<string, { firstSeen: string; description?: string }>> = {};
+    #persistedToolCatalogByAccount: Record<string, Record<string, { firstSeen: string; description?: string }>> = {};
     /** Tracks per-conversation RUNNING status to detect RUNNING→IDLE transition. */
     private _lastRunningStatus = new Map<string, boolean>();
     /** In-memory only: non-running conversations settled at stepCount (not serialized). */
-    private _settledIdle = new Map<string, { stepCount: number; revision: string; fetchedAt: number }>();
+    #settledIdle = new Map<string, { stepCount: number; revision: string; fetchedAt: number }>();
     /** In-memory only: latest stepCount:callCount snapshot already enriched via GetCascadeTrajectory. */
-    private _enrichedSnapshots = new Map<string, string>();
+    #enrichedSnapshots = new Map<string, string>();
     /** In-memory only: bounded exponential backoff for idle RPC failures. */
-    private _errorBackoffByCascade = new Map<string, { stepCount: number; revision: string; attempts: number; nextRetryAt: number }>();
+    #errorBackoffByCascade = new Map<string, { stepCount: number; revision: string; attempts: number; nextRetryAt: number }>();
     /** Per-conversation call position already submitted to DailyLedger.
      *  Key = cascadeId, Value = number of calls already recorded.
      *  Used by getNewCallsSinceLastRecord() to extract incremental diff. */
@@ -354,33 +438,33 @@ export class GMTracker {
     /** Per-conversation submitted call identities by calls[] index.
      *  Lets reverted conversations skip unchanged calls that later return
      *  and detects equal-length or longer branch rewinds via prefix comparison. */
-    private _ledgerCallIdentities = new Map<string, string[]>();
+    #ledgerCallIdentities = new Map<string, string[]>();
     /** Per-conversation set of durably acknowledged logical call identities (handles out-of-order persistence without cursor skipping). */
-    private _ledgerAcknowledgedIds = new Map<string, Set<string>>();
+    #ledgerAcknowledgedIds = new Map<string, Set<string>>();
     /** Conversations reverted all the way to stepCount === 0 since the last getNewCallsSinceLastRecord() call. */
-    private _pendingRevertedCascadeIds = new Set<string>();
+    #pendingRevertedCascadeIds = new Set<string>();
     /** Whether fetchAll() has successfully repopulated calls[] since restore.
      *  When false, _cache.calls is empty (stripped during serialize) and
      *  _buildSummary() would return totalCalls=0. In that state, getters
      *  should use _lastSummary (persisted snapshot) instead of rebuilding. */
     private _hasFetchedCalls = true;
 
-    private _purgeUnusableArchiveCutoffs(nowMs = Date.now()): void {
+    #purgeUnusableArchiveCutoffs(nowMs = Date.now()): void {
         for (const [key, cutoff] of this._archivedAccountModelCutoffs) {
             if (isUsableArchiveCutoff(cutoff, nowMs)) { continue; }
             this._archivedAccountModelCutoffs.delete(key);
-            this._exactArchivedAccountModels.delete(key);
+            this.#exactArchivedAccountModels.delete(key);
         }
     }
 
-    private _recordIdleErrorBackoff(cascadeId: string, stepCount: number, revision: string, nowMs: number): void {
-        const prev = this._errorBackoffByCascade.get(cascadeId);
+    #recordIdleErrorBackoff(cascadeId: string, stepCount: number, revision: string, nowMs: number): void {
+        const prev = this.#errorBackoffByCascade.get(cascadeId);
         const attempts = prev && prev.stepCount === stepCount && prev.revision === revision ? prev.attempts + 1 : 1;
         const delayMs = Math.min(
             IDLE_ERROR_BACKOFF_MAX_MS,
             IDLE_ERROR_BACKOFF_BASE_MS * Math.pow(2, attempts - 1),
         );
-        this._errorBackoffByCascade.set(cascadeId, {
+        this.#errorBackoffByCascade.set(cascadeId, {
             stepCount,
             revision,
             attempts,
@@ -394,11 +478,11 @@ export class GMTracker {
      */
     clearErrorBackoff(activeCascadeId?: string): void {
         if (activeCascadeId) {
-            this._settledIdle.delete(activeCascadeId);
-            this._enrichedSnapshots.delete(activeCascadeId);
+            this.#settledIdle.delete(activeCascadeId);
+            this.#enrichedSnapshots.delete(activeCascadeId);
         }
-        for (const [cascadeId, entry] of this._errorBackoffByCascade.entries()) {
-            this._errorBackoffByCascade.set(cascadeId, {
+        for (const [cascadeId, entry] of this.#errorBackoffByCascade.entries()) {
+            this.#errorBackoffByCascade.set(cascadeId, {
                 ...entry,
                 attempts: 0,
                 nextRetryAt: 0,
@@ -407,18 +491,18 @@ export class GMTracker {
     }
 
     /** Clear cached GM state for a conversation that was reset/rewound to 0 steps. */
-    private _clearConversationForZeroSteps(cascadeId: string): void {
+    #clearConversationForZeroSteps(cascadeId: string): void {
         const hadCached = this._cache.delete(cascadeId);
-        this._settledIdle.delete(cascadeId);
-        this._enrichedSnapshots.delete(cascadeId);
-        this._errorBackoffByCascade.delete(cascadeId);
+        this.#settledIdle.delete(cascadeId);
+        this.#enrichedSnapshots.delete(cascadeId);
+        this.#errorBackoffByCascade.delete(cascadeId);
         this._lastRunningStatus.delete(cascadeId);
         this._callBaselines.delete(cascadeId);
-        this._pendingStartupBaselines.delete(cascadeId);
+        this.#pendingStartupBaselines.delete(cascadeId);
         const prevPos = this._ledgerPositions.get(cascadeId) || 0;
         if (prevPos > 0) {
             this._ledgerPositions.set(cascadeId, 0);
-            this._pendingRevertedCascadeIds.add(cascadeId);
+            this.#pendingRevertedCascadeIds.add(cascadeId);
         } else if (hadCached) {
             this._ledgerPositions.delete(cascadeId);
         }
@@ -450,9 +534,9 @@ export class GMTracker {
             if (!t.cascadeId || seenIds.has(t.cascadeId)) { continue; }
             seenIds.add(t.cascadeId);
             if (t.stepCount === 0) {
-                this._clearConversationForZeroSteps(t.cascadeId);
+                this.#clearConversationForZeroSteps(t.cascadeId);
                 if (t.manifestMember) {
-                    this._pendingStartupBaselines.delete(t.cascadeId);
+                    this.#pendingStartupBaselines.delete(t.cascadeId);
                     this._callBaselines.set(t.cascadeId, 0);
                 }
                 continue;
@@ -461,22 +545,22 @@ export class GMTracker {
             // its full call history for inspection, and start recording deltas only
             // after a successful read. Preserve existing member cursors on restore.
             if (t.manifestMember && !this._callBaselines.has(t.cascadeId)
-                && !this._ledgerPositions.has(t.cascadeId) && !this._ledgerCallIdentities.has(t.cascadeId)) {
-                this._pendingStartupBaselines.add(t.cascadeId);
+                && !this._ledgerPositions.has(t.cascadeId) && !this.#ledgerCallIdentities.has(t.cascadeId)) {
+                this.#pendingStartupBaselines.add(t.cascadeId);
             }
             toProcess.push(t);
         }
 
-        if (this._needsBaselineInit) {
+        if (this.#needsBaselineInit) {
             for (const t of toProcess) {
-                if (!this._callBaselines.has(t.cascadeId)) { this._pendingStartupBaselines.add(t.cascadeId); }
+                if (!this._callBaselines.has(t.cascadeId)) { this.#pendingStartupBaselines.add(t.cascadeId); }
             }
-            this._needsBaselineInit = false;
+            this.#needsBaselineInit = false;
         }
         const baselineIfPending = (id: string, calls: GMCallEntry[]) => {
-            if (this._pendingStartupBaselines.delete(id)) {
+            if (this.#pendingStartupBaselines.delete(id)) {
                 this._callBaselines.set(id, calls.length);
-                this._rememberLedgerCallIdentities(id, calls, calls.length);
+                this.#rememberLedgerCallIdentities(id, calls, calls.length);
             }
         };
 
@@ -501,19 +585,19 @@ export class GMTracker {
             const justBecameIdle = wasRunning && !isRunning;
 
             const revision = `${t.trajectoryId || ''}|${t.lastModifiedTime || ''}`;
-            const settled = this._settledIdle.get(t.cascadeId);
+            const settled = this.#settledIdle.get(t.cascadeId);
             const revisionChanged = !!settled && settled.revision !== revision;
             const trajectoryReplaced = !!t.trajectoryId && !!cached?.trajectoryId && cached.trajectoryId !== t.trajectoryId;
             if (justBecameIdle || revisionChanged || trajectoryReplaced || (cached && t.stepCount < cached.totalSteps)) {
-                this._enrichedSnapshots.delete(t.cascadeId);
-                this._settledIdle.delete(t.cascadeId);
+                this.#enrichedSnapshots.delete(t.cascadeId);
+                this.#settledIdle.delete(t.cascadeId);
             }
 
             let retryingAfterBackoff = false;
-            const existingBackoff = this._errorBackoffByCascade.get(t.cascadeId);
+            const existingBackoff = this.#errorBackoffByCascade.get(t.cascadeId);
             if (existingBackoff) {
                 if (isRunning || justBecameIdle || existingBackoff.stepCount !== t.stepCount || existingBackoff.revision !== revision) {
-                    this._errorBackoffByCascade.delete(t.cascadeId);
+                    this.#errorBackoffByCascade.delete(t.cascadeId);
                 } else if (nowMs < existingBackoff.nextRetryAt) {
                     return;
                 } else {
@@ -559,13 +643,13 @@ export class GMTracker {
                     recentWorkerCalls.length ? buildGMMatchKey(recentWorkerCalls[recentWorkerCalls.length - 1]) : ''].join(':');
                 const skipCachedEnrichment = !isRunning
                     && !justBecameIdle
-                    && this._enrichedSnapshots.get(t.cascadeId) === enrichKey;
+                    && this.#enrichedSnapshots.get(t.cascadeId) === enrichKey;
                 let trajectorySteps: any[] = [];
                 let enrichmentFailed = false;
                 if (t.manifestMember && !skipCachedEnrichment && recentWorkerCalls.some(c => !isValidCallTimestamp(c.createdAt))) {
                     try {
                         calls = await dateRecentMemberCalls(ls, t.cascadeId, t.stepCount, calls, signal);
-                        if (!isRunning) { this._enrichedSnapshots.set(t.cascadeId, enrichKey); }
+                        if (!isRunning) { this.#enrichedSnapshots.set(t.cascadeId, enrichKey); }
                     } catch (err) {
                         if (signal?.aborted) { throw err; }
                         enrichmentFailed = true;
@@ -588,7 +672,7 @@ export class GMTracker {
                         }
                         calls = applyTrajectoryModelHints(calls, trajectorySteps);
                         if (!isRunning) {
-                            this._enrichedSnapshots.set(t.cascadeId, enrichKey);
+                            this.#enrichedSnapshots.set(t.cascadeId, enrichKey);
                         }
                     } catch (enrichErr) {
                         if (signal?.aborted) {
@@ -610,23 +694,25 @@ export class GMTracker {
                 for (let i = 0; i < calls.length; i++) {
                     const c = calls[i];
                     const key = c.executionId
-                        ? `exec:${c.executionId}`
+                        ? computeGMCallFingerprint(c)
                         : `${t.cascadeId}:${c.stepIndices.join(',')}:${c.model}`;
-                    // Also check legacy index-based key for migration
+                    const legacyExecKey = c.executionId ? `exec:${c.executionId}` : '';
+                    // Also check legacy exec-only and index-based keys for migration
                     const legacyKey = `${t.cascadeId}:${i}`;
-                    const known = this._callAccountMap.get(key)
-                        || this._callAccountMap.get(legacyKey);
+                    const known = this.#callAccountMap.get(key)
+                        || (legacyExecKey ? this.#callAccountMap.get(legacyExecKey) : undefined)
+                        || this.#callAccountMap.get(legacyKey);
                     if (known) {
                         // Already tracked — restore original account
                         c.accountEmail = known;
-                        // Migrate legacy key to new identity-based key
-                        if (!this._callAccountMap.has(key)) {
-                            this._callAccountMap.set(key, known);
+                        // Migrate legacy key to new step-qualified key
+                        if (!this.#callAccountMap.has(key)) {
+                            this.#callAccountMap.set(key, known);
                         }
-                    } else if (this._currentAccountEmail) {
+                    } else if (this.#currentAccountEmail) {
                         // New call — tag with current active account
-                        c.accountEmail = this._currentAccountEmail;
-                        this._callAccountMap.set(key, this._currentAccountEmail);
+                        c.accountEmail = this.#currentAccountEmail;
+                        this.#callAccountMap.set(key, this.#currentAccountEmail);
                     }
                 }
 
@@ -694,14 +780,14 @@ export class GMTracker {
                 });
                 baselineIfPending(t.cascadeId, calls);
                 if (enrichmentFailed && !isRunning) {
-                    this._settledIdle.delete(t.cascadeId);
-                    this._recordIdleErrorBackoff(t.cascadeId, t.stepCount, revision, nowMs);
+                    this.#settledIdle.delete(t.cascadeId);
+                    this.#recordIdleErrorBackoff(t.cascadeId, t.stepCount, revision, nowMs);
                 } else {
-                    this._errorBackoffByCascade.delete(t.cascadeId);
+                    this.#errorBackoffByCascade.delete(t.cascadeId);
                     if (!isRunning) {
-                        this._settledIdle.set(t.cascadeId, { stepCount: t.stepCount, revision, fetchedAt: nowMs });
+                        this.#settledIdle.set(t.cascadeId, { stepCount: t.stepCount, revision, fetchedAt: nowMs });
                     } else {
-                        this._settledIdle.delete(t.cascadeId);
+                        this.#settledIdle.delete(t.cascadeId);
                     }
                 }
             } catch (err) {
@@ -712,7 +798,7 @@ export class GMTracker {
                 // Leave deferred members eligible for the next fair polling round.
                 if (t.manifestMember && /Trajectory poll (?:byte )?budget exhausted/i.test(String(err))) { return; }
                 if (!isRunning) {
-                    this._recordIdleErrorBackoff(t.cascadeId, t.stepCount, revision, nowMs);
+                    this.#recordIdleErrorBackoff(t.cascadeId, t.stepCount, revision, nowMs);
                 }
                 // Keep stale cache on error
                 if (!cached) {
@@ -760,7 +846,7 @@ export class GMTracker {
             throw new Error('RPC aborted');
         }
 
-        this._lastFetchedAt = new Date().toISOString();
+        this.#lastFetchedAt = new Date().toISOString();
 
         this._hasFetchedCalls = true;
         // _lastSummary stores the FULL cross-account summary so that
@@ -774,7 +860,7 @@ export class GMTracker {
     /** Build aggregated summary from cached data */
     private _buildSummary(skipAccountFilter = false, skipArchivalFilter = false): GMSummary {
         if (!skipArchivalFilter) {
-            this._purgeUnusableArchiveCutoffs();
+            this.#purgeUnusableArchiveCutoffs();
         }
 
         const conversations: GMConversationData[] = [];
@@ -823,6 +909,24 @@ export class GMTracker {
         const dayStartMs = dateKeyToStartOfDayMs(todayKey);
 
         for (const [, conv] of this._cache) {
+            const convSuffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
+            const suffixMinByCall = new Map<GMCallEntry, number>();
+            for (let ci = 0; ci < conv.calls.length; ci++) {
+                suffixMinByCall.set(conv.calls[ci], convSuffixMinMs[ci]);
+            }
+            const isCallEligibleForToday = (c: GMCallEntry): boolean => {
+                if (dayStartMs <= 0) { return true; }
+                if (c.createdAt && isValidCallTimestamp(c.createdAt)) {
+                    const callMs = Date.parse(c.createdAt);
+                    return Number.isNaN(callMs) || callMs >= dayStartMs;
+                }
+                const boundMs = suffixMinByCall.get(c);
+                if (boundMs !== undefined && Number.isFinite(boundMs) && boundMs < dayStartMs) {
+                    return false;
+                }
+                return true;
+            };
+
             // Only aggregate calls from the current cycle (after baseline)
             const baseline = this._callBaselines.get(conv.cascadeId) || 0;
             const sliced = baseline > 0 ? conv.calls.slice(baseline) : conv.calls;
@@ -830,14 +934,19 @@ export class GMTracker {
             // Filter out calls already archived by per-pool resets
             // skipArchivalFilter: used by getArchivalSummary() for midnight archival
             // — includes both pending-archive and active calls for DailyStore.
-            const hasCallFilter = !skipArchivalFilter && this._archivedCallIds.size > 0;
+            const hasCallFilter = !skipArchivalFilter && this.#archivedCallIds.size > 0;
             const hasAccountModelFilter = !skipArchivalFilter && this._archivedAccountModelCutoffs.size > 0;
             const activeCalls = (hasCallFilter || hasAccountModelFilter)
                 ? sliced.filter(c => {
                     const archiveKey = buildGMArchiveKey(c);
+                    const callFp = computeGMCallFingerprint(c);
+                    const legacyExecArchived = Boolean(c.executionId)
+                        && extractValidStepAnchor(c.stepIndices) === null
+                        && this.#archivedCallIds.has(c.executionId);
                     const exactArchived = hasCallFilter
-                        && (this._archivedCallIds.has(c.executionId)
-                            || this._archivedCallIds.has(archiveKey));
+                        && (this.#archivedCallIds.has(callFp)
+                            || this.#archivedCallIds.has(archiveKey)
+                            || legacyExecArchived);
                     if (exactArchived) {
                         return false;
                     }
@@ -846,7 +955,7 @@ export class GMTracker {
                     if (hasAccountModelFilter && c.accountEmail) {
                         const amKey = `${c.accountEmail}|${c.model}`;
                         const amCutoff = this._archivedAccountModelCutoffs.get(amKey);
-                        if (amCutoff && !this._exactArchivedAccountModels.has(amKey)) {
+                        if (amCutoff && !this.#exactArchivedAccountModels.has(amKey)) {
                             if (!isUsableArchiveCutoff(amCutoff)) {
                                 return true;
                             }
@@ -863,11 +972,7 @@ export class GMTracker {
 
             // Prevent history data pollution: only count calls from today in active metrics (global totals & breakdown)
             const todayFilteredCalls = dayStartMs > 0
-                ? activeCalls.filter(c => {
-                    if (!c.createdAt) { return true; }
-                    const callMs = Date.parse(c.createdAt);
-                    return isNaN(callMs) || callMs >= dayStartMs;
-                })
+                ? activeCalls.filter(isCallEligibleForToday)
                 : activeCalls;
 
             // ── Account-level filtering for model statistics ──
@@ -876,9 +981,9 @@ export class GMTracker {
             // global totals only count calls belonging to the current online account.
             // Calls with empty accountEmail (legacy / pre-tagging data) are included
             // as a migration courtesy — they'll be tagged on next re-fetch.
-            const accountFilteredCalls = (this._currentAccountEmail && !skipAccountFilter)
+            const accountFilteredCalls = (this.#currentAccountEmail && !skipAccountFilter)
                 ? todayFilteredCalls.filter(c =>
-                    !c.accountEmail || c.accountEmail === this._currentAccountEmail)
+                    !c.accountEmail || c.accountEmail === this.#currentAccountEmail)
                 : todayFilteredCalls;
 
             // conversations array keeps activeCalls (NO dayStartMs filtering) so timeline shows full history!
@@ -900,11 +1005,7 @@ export class GMTracker {
             const countedToolSteps = new Set<number>();
             const convToolCounts: Record<string, number> = {};
             const todayFilteredSliced = dayStartMs > 0
-                ? sliced.filter(c => {
-                    if (!c.createdAt) { return true; }
-                    const callMs = Date.parse(c.createdAt);
-                    return isNaN(callMs) || callMs >= dayStartMs;
-                })
+                ? sliced.filter(isCallEligibleForToday)
                 : sliced;
             for (const c of todayFilteredSliced) {
                 const callTime = c.createdAt || '';
@@ -1116,7 +1217,7 @@ export class GMTracker {
             totalCacheCreation: totalCacheCreation,
             totalThinkingTokens: totalThinking,
             contextGrowth,
-            fetchedAt: this._lastFetchedAt,
+            fetchedAt: this.#lastFetchedAt,
             totalRetryTokens,
             totalRetryCredits,
             totalRetryCount,
@@ -1168,8 +1269,8 @@ export class GMTracker {
         const allErrorEntries: RecentErrorEntry[] = [];
         for (const conv of conversations) {
             for (const c of conv.calls) {
-                if (this._currentAccountEmail && !skipAccountFilter
-                    && c.accountEmail && c.accountEmail !== this._currentAccountEmail) {
+                if (this.#currentAccountEmail && !skipAccountFilter
+                    && c.accountEmail && c.accountEmail !== this.#currentAccountEmail) {
                     continue;
                 }
                 const callTime = c.createdAt || '';
@@ -1189,7 +1290,7 @@ export class GMTracker {
         // ── Merge tool catalog with persisted data (globally shared across all accounts) ──
         // Tool catalog is a permanent, cross-account inventory — merge ALL per-account
         // buckets so switching accounts never loses previously discovered tools.
-        for (const [, acctCatalog] of Object.entries(this._persistedToolCatalogByAccount)) {
+        for (const [, acctCatalog] of Object.entries(this.#persistedToolCatalogByAccount)) {
             for (const [name, persisted] of Object.entries(acctCatalog)) {
                 const fresh = toolCatalogMap.get(name);
                 if (!fresh) {
@@ -1216,19 +1317,19 @@ export class GMTracker {
                 catalogPersist[entry.name] = { firstSeen: entry.firstSeen };
                 if (entry.description) { catalogPersist[entry.name].description = entry.description; }
             }
-            this._persistedToolCatalogByAccount = { '__shared__': catalogPersist };
+            this.#persistedToolCatalogByAccount = { '__shared__': catalogPersist };
         }
 
         // Merge persisted baselines with fresh data (max-wins per tool)
         // This ensures tool counts survive restarts even if the API doesn't
         // return messagePrompts (which contains toolCallsByStep) for all calls.
-        for (const [name, count] of Object.entries(this._persistedToolCounts)) {
+        for (const [name, count] of Object.entries(this.#persistedToolCounts)) {
             if (!result.toolCallCounts[name] || result.toolCallCounts[name] < count) {
                 result.toolCallCounts[name] = count;
             }
         }
         if (result.toolCallCountsByConv) {
-            for (const [convId, counts] of Object.entries(this._persistedToolCountsByConv)) {
+            for (const [convId, counts] of Object.entries(this.#persistedToolCountsByConv)) {
                 if (!result.toolCallCountsByConv[convId]) {
                     result.toolCallCountsByConv[convId] = { ...counts };
                 } else {
@@ -1243,8 +1344,8 @@ export class GMTracker {
         }
 
         // Update persisted baseline to current merged state
-        this._persistedToolCounts = { ...result.toolCallCounts };
-        this._persistedToolCountsByConv = JSON.parse(JSON.stringify(result.toolCallCountsByConv || {}));
+        this.#persistedToolCounts = { ...result.toolCallCounts };
+        this.#persistedToolCountsByConv = JSON.parse(JSON.stringify(result.toolCallCountsByConv || {}));
 
         // Merge persisted error data — per-account scoped (v1.17.2+)
         // Each account's errors are stored independently, so switching accounts
@@ -1258,11 +1359,11 @@ export class GMTracker {
         // NOT as an unconditional max-wins inflate. This prevents cross-account
         // error contamination and ensures error totals stay in sync with actual
         // calls — matching the behavior of totalCalls/totalCredits.
-        const accountKey = this._currentAccountEmail || '__global__';
+        const accountKey = this.#currentAccountEmail || '__global__';
         const freshErrorTotal = Object.values(result.retryErrorCodes).reduce((a, b) => a + b, 0);
         if (freshErrorTotal === 0) {
             // API hasn't repopulated — use persisted data as fallback
-            const acctCodes = this._persistedRetryErrorCodesByAccount[accountKey] || {};
+            const acctCodes = this.#persistedRetryErrorCodesByAccount[accountKey] || {};
             for (const [code, count] of Object.entries(acctCodes)) {
                 result.retryErrorCodes[code] = count;
             }
@@ -1272,31 +1373,31 @@ export class GMTracker {
 
             // Legacy global persisted data fallback (migration from v1.17.1)
             if (Object.keys(result.retryErrorCodes).length === 0) {
-                for (const [code, count] of Object.entries(this._persistedRetryErrorCodes)) {
+                for (const [code, count] of Object.entries(this.#persistedRetryErrorCodes)) {
                     result.retryErrorCodes[code] = count;
                 }
             }
         }
         // Persisted recent errors: use fresh data when available, persisted as fallback
-        const acctRecentErrors = this._persistedRecentErrorsByAccount[accountKey] || [];
+        const acctRecentErrors = this.#persistedRecentErrorsByAccount[accountKey] || [];
         if (result.recentErrors.length === 0 && acctRecentErrors.length > 0) {
             result.recentErrors = [...acctRecentErrors];
-        } else if (result.recentErrors.length === 0 && this._persistedRecentErrors.length > 0) {
+        } else if (result.recentErrors.length === 0 && this.#persistedRecentErrors.length > 0) {
             // Legacy fallback
-            result.recentErrors = [...this._persistedRecentErrors];
+            result.recentErrors = [...this.#persistedRecentErrors];
         }
 
         // Update per-account persisted baselines (only when we have fresh data)
         if (freshErrorTotal > 0) {
             // Fresh data exists — persist directly (no inflation)
-            this._persistedRetryErrorCodesByAccount[accountKey] = { ...result.retryErrorCodes };
+            this.#persistedRetryErrorCodesByAccount[accountKey] = { ...result.retryErrorCodes };
         }
         if (result.recentErrors.length > 0) {
-            this._persistedRecentErrorsByAccount[accountKey] = [...result.recentErrors];
+            this.#persistedRecentErrorsByAccount[accountKey] = [...result.recentErrors];
         }
         // Clear legacy global fields — migrated to per-account
-        this._persistedRetryErrorCodes = {};
-        this._persistedRecentErrors = [];
+        this.#persistedRetryErrorCodes = {};
+        this.#persistedRecentErrors = [];
 
         // ── Merge persisted unique errors (globally shared across all accounts) ──
         // Unique error catalog is a permanent, cross-account inventory — merge ALL
@@ -1304,7 +1405,7 @@ export class GMTracker {
         // Migration: re-key ALL persisted entries through normalizeErrorMessage()
         // to collapse old errorCode-keyed entries into the new format.
         const mergedUniqueErrors: Record<string, { message: string; firstSeen: string }> = {};
-        for (const [, acctUE] of Object.entries(this._persistedUniqueErrorsByAccount)) {
+        for (const [, acctUE] of Object.entries(this.#persistedUniqueErrorsByAccount)) {
             for (const [, value] of Object.entries(acctUE)) {
                 if (!value.message) { continue; } // skip corrupt entries
                 const normKey = normalizeErrorMessage(value.message);
@@ -1341,7 +1442,7 @@ export class GMTracker {
                 .map(([, { message, firstSeen }]) => ({ code: parseErrorCode(message), message, firstSeen }))
                 .sort((a, b) => a.firstSeen.localeCompare(b.firstSeen));
             // Persist back to a single shared bucket, consolidating all per-account data
-            this._persistedUniqueErrorsByAccount = { '__shared__': cleanedUniqueErrors };
+            this.#persistedUniqueErrorsByAccount = { '__shared__': cleanedUniqueErrors };
         }
 
         return result;
@@ -1363,8 +1464,8 @@ export class GMTracker {
         return entries;
     }
 
-    private _isCallAcknowledged(conversationId: string, identity: string): boolean {
-        const acked = this._ledgerAcknowledgedIds.get(conversationId);
+    #isCallAcknowledged(conversationId: string, identity: string): boolean {
+        const acked = this.#ledgerAcknowledgedIds.get(conversationId);
         if (!acked || acked.size === 0) { return false; }
         if (acked.has(identity)) { return true; }
         for (const prev of acked) {
@@ -1375,12 +1476,12 @@ export class GMTracker {
         return false;
     }
 
-    private _recordAcknowledgedIdentity(conversationId: string, identity: string): void {
+    #recordAcknowledgedIdentity(conversationId: string, identity: string): void {
         if (!identity) { return; }
-        let acked = this._ledgerAcknowledgedIds.get(conversationId);
+        let acked = this.#ledgerAcknowledgedIds.get(conversationId);
         if (!acked) {
             acked = new Set<string>();
-            this._ledgerAcknowledgedIds.set(conversationId, acked);
+            this.#ledgerAcknowledgedIds.set(conversationId, acked);
         }
         acked.add(identity);
     }
@@ -1396,8 +1497,8 @@ export class GMTracker {
     getNewCallsSinceLastRecord(): { entries: LedgerCallEntry[]; debug: string[]; revertedCascadeIds: string[] } {
         const entries: LedgerCallEntry[] = [];
         const debug: string[] = [];
-        const revertedSet = new Set<string>(this._pendingRevertedCascadeIds);
-        this._pendingRevertedCascadeIds.clear();
+        const revertedSet = new Set<string>(this.#pendingRevertedCascadeIds);
+        this.#pendingRevertedCascadeIds.clear();
 
         const nowMs = Date.now();
         const todayKey = toLocalDateKey(new Date(nowMs));
@@ -1409,20 +1510,29 @@ export class GMTracker {
         for (const [id, conv] of this._cache) {
             let baseline = this._callBaselines.get(id) || 0;
             let lastRecorded = this._ledgerPositions.get(id) || 0;
-            let knownIdentities = this._ledgerCallIdentities.get(id) || [];
+            let knownIdentities = this.#ledgerCallIdentities.get(id) || [];
 
             // Compare stable fingerprints across the recorded/baselined prefix `0..limit-1`
             // so equal-length or longer branch rewinds are detected and never skipped.
             const prefixEnd = Math.min(Math.max(baseline, lastRecorded), conv.calls.length, knownIdentities.length);
             let divergedAt = -1;
+            let upgradedLegacyPrefix = false;
             for (let i = 0; i < prefixEnd; i++) {
                 const expectedIdentity = knownIdentities[i];
                 if (!expectedIdentity) { continue; }
                 const actualIdentity = ledgerCallIdentity(conv.calls[i]);
-                if (!sameLedgerCallIdentity(expectedIdentity, actualIdentity)) {
+                if (!samePrefixCallIdentity(expectedIdentity, actualIdentity)) {
                     divergedAt = i;
                     break;
                 }
+                if (expectedIdentity !== actualIdentity) {
+                    knownIdentities[i] = actualIdentity;
+                    this.#recordAcknowledgedIdentity(id, actualIdentity);
+                    upgradedLegacyPrefix = true;
+                }
+            }
+            if (upgradedLegacyPrefix && divergedAt < 0) {
+                this.#ledgerCallIdentities.set(id, knownIdentities);
             }
 
             if (divergedAt >= 0) {
@@ -1434,16 +1544,16 @@ export class GMTracker {
                     this._callBaselines.set(id, divergedAt);
                 }
                 knownIdentities = knownIdentities.slice(0, divergedAt);
-                this._ledgerCallIdentities.set(id, knownIdentities);
-                // Rebuild acknowledged set strictly from the surviving prefix
+                this.#ledgerCallIdentities.set(id, knownIdentities);
+                // Rebuild acknowledged set strictly from the surviving prefix (excluding bare legacy exec:<id>)
                 const surviving = new Set<string>();
                 for (const ident of knownIdentities) {
-                    if (ident) { surviving.add(ident); }
+                    if (ident && !isLegacyExecOnlyIdentity(ident)) { surviving.add(ident); }
                 }
                 if (surviving.size > 0) {
-                    this._ledgerAcknowledgedIds.set(id, surviving);
+                    this.#ledgerAcknowledgedIds.set(id, surviving);
                 } else {
-                    this._ledgerAcknowledgedIds.delete(id);
+                    this.#ledgerAcknowledgedIds.delete(id);
                 }
                 revertedSet.add(id);
             } else if (lastRecorded > conv.calls.length) {
@@ -1461,18 +1571,28 @@ export class GMTracker {
                 }
                 revertedSet.add(id);
             } else if (lastRecorded > 0 && lastRecorded <= conv.calls.length) {
-                this._rememberLedgerCallIdentities(id, conv.calls, lastRecorded);
-                knownIdentities = this._ledgerCallIdentities.get(id) || knownIdentities;
+                this.#rememberLedgerCallIdentities(id, conv.calls, lastRecorded);
+                knownIdentities = this.#ledgerCallIdentities.get(id) || knownIdentities;
             }
 
             if (conv.calls.length === 0) { continue; }
             // Start from whichever is higher: baseline or last recorded position
             let start = Math.max(baseline, lastRecorded);
             const originalStart = start;
+            let upgradedAtStart = false;
             while (start < conv.calls.length
                 && knownIdentities[start]
-                && sameLedgerCallIdentity(knownIdentities[start], ledgerCallIdentity(conv.calls[start]))) {
+                && samePrefixCallIdentity(knownIdentities[start], ledgerCallIdentity(conv.calls[start]))) {
+                const actualAtStart = ledgerCallIdentity(conv.calls[start]);
+                if (knownIdentities[start] !== actualAtStart) {
+                    knownIdentities[start] = actualAtStart;
+                    upgradedAtStart = true;
+                }
+                this.#recordAcknowledgedIdentity(id, actualAtStart);
                 start++;
+            }
+            if (upgradedAtStart) {
+                this.#ledgerCallIdentities.set(id, knownIdentities);
             }
             if (start > originalStart) {
                 debug.push(`${id.substring(0, 8)}: skipped ${start - originalStart} unchanged returned calls`);
@@ -1481,23 +1601,46 @@ export class GMTracker {
                     this._ledgerPositions.set(id, start);
                 }
             }
-            const delta = conv.calls.length - start;
+
+            // Defer trailing all-zero usage stubs while CASCADE_RUN_STATUS_RUNNING so in-flight
+            // LLM calls wait until token counts populate or status transitions RUNNING -> IDLE.
+            let effectiveEnd = conv.calls.length;
+            if (this._lastRunningStatus.get(id) === true) {
+                while (effectiveEnd > start && isIncompleteInFlightCallStub(conv.calls[effectiveEnd - 1])) {
+                    effectiveEnd--;
+                }
+            }
+
+            const delta = effectiveEnd - start;
             if (delta > 0) {
                 debug.push(`${id.substring(0, 8)}: bl=${baseline} pos=${lastRecorded} len=${conv.calls.length} → +${delta}`);
             }
 
-            for (let i = start; i < conv.calls.length; i++) {
+            const suffixMinValidMs = computeSuffixMinValidTimestamps(conv.calls);
+            for (let i = start; i < effectiveEnd; i++) {
                 const call = conv.calls[i];
                 // Bounded cross-midnight window: allow late calls within the last 48h to reach
-                // DailyLedger's true local date bucket while excluding ancient multi-day history.
-                if (minEligibleMs > 0 && call.createdAt) {
-                    const callMs = Date.parse(call.createdAt);
-                    if (!isNaN(callMs) && callMs < minEligibleMs) {
+                // DailyLedger's true local date bucket while excluding ancient multi-day history
+                // (including undated calls bounded by later dated calls in the same conversation).
+                if (minEligibleMs > 0) {
+                    const effectiveCallMs = call.createdAt && isValidCallTimestamp(call.createdAt)
+                        ? Date.parse(call.createdAt)
+                        : suffixMinValidMs[i];
+                    if (Number.isFinite(effectiveCallMs) && effectiveCallMs < minEligibleMs) {
                         continue;
                     }
                 }
                 const identity = ledgerCallIdentity(call);
-                if (this._isCallAcknowledged(id, identity)) {
+                const expectedAtSlot = knownIdentities[i];
+                if (expectedAtSlot && samePrefixCallIdentity(expectedAtSlot, identity)) {
+                    if (expectedAtSlot !== identity) {
+                        knownIdentities[i] = identity;
+                        this.#ledgerCallIdentities.set(id, knownIdentities);
+                    }
+                    this.#recordAcknowledgedIdentity(id, identity);
+                    continue;
+                }
+                if (this.#isCallAcknowledged(id, identity)) {
                     continue;
                 }
                 entries.push({
@@ -1511,20 +1654,20 @@ export class GMTracker {
         return { entries, debug, revertedCascadeIds: [...revertedSet] };
     }
 
-    private _rememberLedgerCallIdentities(conversationId: string, calls: GMCallEntry[], submittedCount: number): void {
+    #rememberLedgerCallIdentities(conversationId: string, calls: GMCallEntry[], submittedCount: number): void {
         const limit = Math.min(submittedCount, calls.length);
         if (limit <= 0) { return; }
-        const identities = this._ledgerCallIdentities.get(conversationId) || [];
+        const identities = this.#ledgerCallIdentities.get(conversationId) || [];
         let changed = false;
         for (let i = 0; i < limit; i++) {
             if (identities[i]) { continue; }
             const ident = ledgerCallIdentity(calls[i]);
             identities[i] = ident;
-            this._recordAcknowledgedIdentity(conversationId, ident);
+            this.#recordAcknowledgedIdentity(conversationId, ident);
             changed = true;
         }
         if (changed) {
-            this._ledgerCallIdentities.set(conversationId, identities);
+            this.#ledgerCallIdentities.set(conversationId, identities);
         }
     }
 
@@ -1553,7 +1696,7 @@ export class GMTracker {
             if (!conversationId) { continue; }
 
             const identity = ledgerCallIdentity(entry.call);
-            this._recordAcknowledgedIdentity(conversationId, identity);
+            this.#recordAcknowledgedIdentity(conversationId, identity);
             touchedConversations.add(conversationId);
 
             let resolvedIndex: number | undefined = typeof entry.callIndex === 'number' && Number.isInteger(entry.callIndex) && entry.callIndex >= 0
@@ -1585,9 +1728,9 @@ export class GMTracker {
             }
 
             if (resolvedIndex !== undefined) {
-                const identities = this._ledgerCallIdentities.get(conversationId) || [];
+                const identities = this.#ledgerCallIdentities.get(conversationId) || [];
                 identities[resolvedIndex] = identity;
-                this._ledgerCallIdentities.set(conversationId, identities);
+                this.#ledgerCallIdentities.set(conversationId, identities);
                 let set = ackedIndicesByConversation.get(conversationId);
                 if (!set) {
                     set = new Set<number>();
@@ -1609,6 +1752,7 @@ export class GMTracker {
             const existingPos = this._ledgerPositions.get(conversationId) || 0;
             const ackedIndices = ackedIndicesByConversation.get(conversationId) || new Set<number>();
             const cachedConv = this._cache.get(conversationId);
+            const suffixMinValidMs = cachedConv ? computeSuffixMinValidTimestamps(cachedConv.calls) : null;
             const maxAckedIndex = ackedIndices.size > 0 ? Math.max(...ackedIndices) : -1;
 
             let cursor = Math.max(baseline, existingPos);
@@ -1620,20 +1764,25 @@ export class GMTracker {
                 if (cachedConv && cursor < cachedConv.calls.length) {
                     const call = cachedConv.calls[cursor];
                     const ident = ledgerCallIdentity(call);
-                    if (this._isCallAcknowledged(conversationId, ident)) {
-                        const identities = this._ledgerCallIdentities.get(conversationId) || [];
-                        if (!identities[cursor]) {
+                    const identities = this.#ledgerCallIdentities.get(conversationId) || [];
+                    const slotIdent = identities[cursor];
+                    if (this.#isCallAcknowledged(conversationId, ident)
+                        || (slotIdent && samePrefixCallIdentity(slotIdent, ident))) {
+                        if (identities[cursor] !== ident) {
                             identities[cursor] = ident;
-                            this._ledgerCallIdentities.set(conversationId, identities);
+                            this.#ledgerCallIdentities.set(conversationId, identities);
                         }
+                        this.#recordAcknowledgedIdentity(conversationId, ident);
                         cursor++;
                         continue;
                     }
                     // Only step past an unacknowledged slot if it is permanently outside the 48h window
                     // AND a later call in the same conversation was already acknowledged.
-                    if (cursor < maxAckedIndex && minEligibleMs > 0 && call.createdAt) {
-                        const callMs = Date.parse(call.createdAt);
-                        if (!isNaN(callMs) && callMs < minEligibleMs) {
+                    if (cursor < maxAckedIndex && minEligibleMs > 0 && suffixMinValidMs) {
+                        const effectiveCallMs = call.createdAt && isValidCallTimestamp(call.createdAt)
+                            ? Date.parse(call.createdAt)
+                            : suffixMinValidMs[cursor];
+                        if (Number.isFinite(effectiveCallMs) && effectiveCallMs < minEligibleMs) {
                             cursor++;
                             continue;
                         }
@@ -1661,28 +1810,44 @@ export class GMTracker {
      * @returns number of calls baselined
      */
     baselineForQuotaReset(targetEmail?: string, poolModelFilter?: string[], cutoffTime?: string): number {
-        const email = targetEmail || this._currentAccountEmail;
+        const email = targetEmail || this.#currentAccountEmail;
         const cutoff = cutoffTime || new Date().toISOString();
         const cutoffMs = Date.parse(cutoff);
 
-        // Build a set of model IDs for pool matching.
-        // poolModelFilter can contain model IDs ("MODEL_PLACEHOLDER_M26")
-        // or display labels ("Claude Opus 4.6 (Thinking)" / "Claude Opus 4.6 (思考)").
-        // Resolve everything to model IDs for stable, language-independent matching.
-        const poolModelIds = poolModelFilter && poolModelFilter.length > 0
-            ? new Set(poolModelFilter.map(m => resolveModelId(m) || m))
-            : null; // null = all models
+        // Build a set of model IDs for pool matching, expanding shared named quota pools
+        // ('gemini' / 'premium') to include all KNOWN_QUOTA_POOLS members so catalog-only
+        // models (e.g. M530 Gemini 4 Hydrogen Tiered High, M578 Sonar, M50/M198 Flash Lite)
+        // never escape quota-reset archival when picker-only model lists trigger a reset.
+        const expandedPool = poolModelFilter && poolModelFilter.length > 0
+            ? expandKnownQuotaPoolModelIds(poolModelFilter)
+            : null;
+        const poolModelIds = expandedPool ? expandedPool.modelIds : null; // null = all models
+        const targetSharedPools = expandedPool ? expandedPool.sharedPools : null;
 
-        // Helper: check if a call belongs to the target pool (by model ID or label fuzzy fallback)
+        // Helper: check if a call belongs to the target pool (by model ID, shared pool, or label fallback)
         const callMatchesPool = (call: GMCallEntry): boolean => {
             if (!poolModelIds) { return true; }
             
             // 1. Direct Model ID match (Highest priority & 100% precise)
-            if (poolModelIds.has(call.model) || (call.responseModel && poolModelIds.has(call.responseModel))) {
+            const resolvedCallModel = resolveModelId(call.model || call.responseModel || call.modelDisplay || '');
+            if (poolModelIds.has(call.model)
+                || (call.responseModel && poolModelIds.has(call.responseModel))
+                || (resolvedCallModel && poolModelIds.has(resolvedCallModel))) {
                 return true;
             }
+
+            // 2. Shared named quota-pool match ('gemini' / 'premium') for bare responseModel slugs & catalog models
+            if (targetSharedPools && targetSharedPools.size > 0) {
+                for (const candidate of [call.model, call.responseModel, call.modelDisplay]) {
+                    if (!candidate) { continue; }
+                    const poolKey = getQuotaPoolKey(candidate);
+                    if (targetSharedPools.has(poolKey)) {
+                        return true;
+                    }
+                }
+            }
             
-            // 2. Display Name fuzzy fallback (Backward compatibility for legacy snapshots or translation mismatches)
+            // 3. Display Name fuzzy fallback (Backward compatibility for legacy snapshots or translation mismatches)
             const callDisplay = normalizeModelDisplayName(call.modelDisplay || call.model) || call.responseModel || call.model;
             const callDisplayLower = callDisplay.toLowerCase();
             
@@ -1691,13 +1856,6 @@ export class GMTracker {
                 if (call.model.toLowerCase() === itemLower) {
                     return true;
                 }
-                // Compare DISPLAY LABELS, never raw IDs. Two reasons:
-                //  - it bridges a platform renumber: an archived call can carry the retired M264 while
-                //    the pool is expressed with the live M71, and only their shared label matches;
-                //  - M-numbers are plain decimal and therefore prefix-collide, so substring-matching
-                //    raw IDs would put 'model_placeholder_m187' in M18's pool and 'm298' in M29's.
-                // normalizeModelDisplayName() returns the input unchanged when it resolves nothing,
-                // so anything still ID-shaped after normalization is skipped rather than guessed at.
                 const itemLabel = (normalizeModelDisplayName(item) || item).toLowerCase();
                 if (isRawModelId(itemLabel) || isRawModelId(callDisplayLower)) {
                     continue;
@@ -1757,27 +1915,31 @@ export class GMTracker {
         const dayStartMs = dateKeyToStartOfDayMs(todayKey);
 
         for (const [, conv] of this._cache) {
+            const convSuffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
             const baseline = this._callBaselines.get(conv.cascadeId) || 0;
-            const activeCalls = baseline > 0 ? conv.calls.slice(baseline) : conv.calls;
-            for (const call of activeCalls) {
+            for (let idx = baseline; idx < conv.calls.length; idx++) {
+                const call = conv.calls[idx];
                 if (email && call.accountEmail && call.accountEmail !== email) { continue; }
                 if (!callMatchesPool(call)) { continue; }
                 if (!shouldArchiveByCutoff(call)) { continue; }
                 
                 // Prevent history data pollution
-                if (dayStartMs > 0 && call.createdAt) {
-                    const callMs = Date.parse(call.createdAt);
-                    if (!isNaN(callMs) && callMs < dayStartMs) {
+                if (dayStartMs > 0) {
+                    const effectiveCallMs = call.createdAt && isValidCallTimestamp(call.createdAt)
+                        ? Date.parse(call.createdAt)
+                        : convSuffixMinMs[idx];
+                    if (Number.isFinite(effectiveCallMs) && effectiveCallMs < dayStartMs) {
                         continue;
                     }
                 }
 
                 const archKey = buildGMArchiveKey(call);
-                if (this._archivedCallIds.has(call.executionId) || this._archivedCallIds.has(archKey)) { continue; }
-                if (call.executionId) { this._archivedCallIds.add(call.executionId); }
-                this._archivedCallIds.add(archKey);
+                const callFp = computeGMCallFingerprint(call);
+                if (this.#archivedCallIds.has(callFp) || this.#archivedCallIds.has(archKey)) { continue; }
+                this.#archivedCallIds.add(callFp);
+                this.#archivedCallIds.add(archKey);
                 if (email && call.model) {
-                    this._exactArchivedAccountModels.add(`${email}|${call.model}`);
+                    this.#exactArchivedAccountModels.add(`${email}|${call.model}`);
                 }
                 cacheCount++;
                 archivedModelIds.add(call.model); // also capture from cache path
@@ -1793,10 +1955,10 @@ export class GMTracker {
         // merge must recalculate from actual remaining calls instead of restoring
         // stale totals that included now-archived data.
         // Note: unique error catalog and tool catalog are permanent — NOT cleared here.
-        this._persistedRetryErrorCodesByAccount = {};
-        this._persistedRecentErrorsByAccount = {};
-        this._persistedRetryErrorCodes = {};
-        this._persistedRecentErrors = [];
+        this.#persistedRetryErrorCodesByAccount = {};
+        this.#persistedRecentErrorsByAccount = {};
+        this.#persistedRetryErrorCodes = {};
+        this.#persistedRecentErrors = [];
 
         // Rebuild _lastSummary from remaining active calls.
         // CRITICAL: do NOT null this — if extension restarts before next fetchAll,
@@ -1813,7 +1975,7 @@ export class GMTracker {
      * previous quota cycle from blocking new archival.
      */
     isPoolArchived(email: string, modelLabels: string[]): boolean {
-        this._purgeUnusableArchiveCutoffs();
+        this.#purgeUnusableArchiveCutoffs();
         if (this._archivedAccountModelCutoffs.size === 0) { return false; }
 
         // Supports both model ID and model label matching. Keep the ORIGINAL casing alongside the
@@ -1845,8 +2007,10 @@ export class GMTracker {
         });
         if (!hasCutoff) { return false; }
 
-        // Check if there are any un-archived calls for this account+pool
-        const resolvedFilterIds = new Set(modelLabels.map(l => resolveModelId(l) || l));
+        // Check if there are any un-archived calls for this account+pool (including shared pool members)
+        const expandedFilter = expandKnownQuotaPoolModelIds(modelLabels);
+        const resolvedFilterIds = expandedFilter.modelIds;
+        const targetSharedPools = expandedFilter.sharedPools;
         
         for (const [, conv] of this._cache) {
             const baseline = this._callBaselines.get(conv.cascadeId) || 0;
@@ -1855,19 +2019,23 @@ export class GMTracker {
                 if (call.accountEmail && call.accountEmail !== email) { continue; }
                 if (!call.accountEmail && email) { continue; }
                 
-                // Check if call belongs to this pool (with display name fallback)
+                // Check if call belongs to this pool (with shared quota pool + display name fallback)
+                const resolvedCallId = resolveModelId(call.model || call.responseModel || call.modelDisplay || '');
                 let matchesPool = resolvedFilterIds.has(call.model)
-                    || (call.responseModel && resolvedFilterIds.has(call.responseModel));
+                    || Boolean(call.responseModel && resolvedFilterIds.has(call.responseModel))
+                    || Boolean(resolvedCallId && resolvedFilterIds.has(resolvedCallId));
+                if (!matchesPool && targetSharedPools.size > 0) {
+                    for (const candidate of [call.model, call.responseModel, call.modelDisplay]) {
+                        if (!candidate) { continue; }
+                        if (targetSharedPools.has(getQuotaPoolKey(candidate))) {
+                            matchesPool = true;
+                            break;
+                        }
+                    }
+                }
                 if (!matchesPool) {
                     const callDisplay = normalizeModelDisplayName(call.modelDisplay || call.model) || call.responseModel || call.model;
                     const callDisplayLower = callDisplay.toLowerCase();
-                    // Labels only, never raw IDs (see isRawModelId), both sides normalized so a
-                    // retired placeholder still matches its renumbered replacement. Treating an
-                    // unresolved raw ID as fuzzy-matchable would let one model be counted as archived
-                    // under another's pool, zeroing today's running total for a model still in use.
-                    // filterLabels is normalized from the ORIGINAL casing — normalizing an
-                    // already-lower-cased identifier resolves nothing (resolveModelId is
-                    // case-sensitive) and the bridge would be dead code.
                     matchesPool = !isRawModelId(callDisplayLower) && filterLabels.some(itemLabel =>
                         !isRawModelId(itemLabel)
                         && (callDisplayLower.includes(itemLabel) || itemLabel.includes(callDisplayLower)),
@@ -1877,7 +2045,11 @@ export class GMTracker {
                 
                 // Check if this call is already archived
                 const archKey = buildGMArchiveKey(call);
-                if (!this._archivedCallIds.has(call.executionId) && !this._archivedCallIds.has(archKey)) {
+                const callFp = computeGMCallFingerprint(call);
+                const legacyExecArchived = Boolean(call.executionId)
+                    && extractValidStepAnchor(call.stepIndices) === null
+                    && this.#archivedCallIds.has(call.executionId);
+                if (!this.#archivedCallIds.has(callFp) && !this.#archivedCallIds.has(archKey) && !legacyExecArchived) {
                     return false; // Found an un-archived call → pool NOT fully archived
                 }
             }
@@ -1886,12 +2058,12 @@ export class GMTracker {
     }
 
     reset(): void {
-        // Record call baselines: for conversations that were fetched from API
-        // (calls.length > 0), set baseline to their absolute call count.
-        // Stubs (calls=[]) keep their existing baseline from previous reset.
+        // Record call baselines: include restored serialized stubs whose calls[] was
+        // stripped to [] while lifetimeCalls preserved the known call count (#10 Finding 1).
         for (const [, conv] of this._cache) {
-            if (conv.calls.length > 0) {
-                this._callBaselines.set(conv.cascadeId, conv.calls.length);
+            const effectiveCallCount = Math.max(conv.calls.length, conv.lifetimeCalls ?? 0);
+            if (effectiveCallCount > 0) {
+                this._callBaselines.set(conv.cascadeId, effectiveCallCount);
             }
         }
         // Keep cache entries with stepCount so fetchAll() skips unchanged IDLE
@@ -1906,30 +2078,30 @@ export class GMTracker {
                 checkpointSummaries: conv.checkpointSummaries || [],
             });
         }
-        this._archivedCallIds.clear();
-        this._archivedModelCutoffs.clear();
+        this.#archivedCallIds.clear();
+        this.#archivedModelCutoffs.clear();
         this._archivedAccountModelCutoffs.clear();
-        this._exactArchivedAccountModels.clear();
-        this._callAccountMap.clear();
+        this.#exactArchivedAccountModels.clear();
+        this.#callAccountMap.clear();
         this._ledgerPositions.clear();
-        this._ledgerCallIdentities.clear();
-        this._ledgerAcknowledgedIds.clear();
-        this._pendingRevertedCascadeIds.clear();
-        this._persistedToolCounts = {};
-        this._persistedToolCountsByConv = {};
-        this._persistedRecentErrors = [];
-        this._persistedRetryErrorCodes = {};
-        this._persistedRetryErrorCodesByAccount = {};
-        this._persistedRecentErrorsByAccount = {};
+        this.#ledgerCallIdentities.clear();
+        this.#ledgerAcknowledgedIds.clear();
+        this.#pendingRevertedCascadeIds.clear();
+        this.#persistedToolCounts = {};
+        this.#persistedToolCountsByConv = {};
+        this.#persistedRecentErrors = [];
+        this.#persistedRetryErrorCodes = {};
+        this.#persistedRetryErrorCodesByAccount = {};
+        this.#persistedRecentErrorsByAccount = {};
         // Note: _persistedUniqueErrorsByAccount is NOT cleared here — unique error
         // catalog is permanent, recording all error kinds ever encountered (never reset).
         // Note: _persistedToolCatalogByAccount is NOT cleared here — tool catalog
         // is permanent and accumulates across all days (never reset).
         this._lastSummary = null;
-        this._lastFetchedAt = '';
-        this._settledIdle.clear();
-        this._enrichedSnapshots.clear();
-        this._errorBackoffByCascade.clear();
+        this.#lastFetchedAt = '';
+        this.#settledIdle.clear();
+        this.#enrichedSnapshots.clear();
+        this.#errorBackoffByCascade.clear();
     }
 
     /**
@@ -1940,31 +2112,31 @@ export class GMTracker {
     fullReset(): void {
         this._cache.clear();
         this._callBaselines.clear();
-        this._pendingStartupBaselines.clear();
-        this._archivedCallIds.clear();
-        this._archivedModelCutoffs.clear();
+        this.#pendingStartupBaselines.clear();
+        this.#archivedCallIds.clear();
+        this.#archivedModelCutoffs.clear();
         this._archivedAccountModelCutoffs.clear();
-        this._exactArchivedAccountModels.clear();
-        this._callAccountMap.clear();
+        this.#exactArchivedAccountModels.clear();
+        this.#callAccountMap.clear();
         this._ledgerPositions.clear();
-        this._ledgerCallIdentities.clear();
-        this._ledgerAcknowledgedIds.clear();
-        this._pendingRevertedCascadeIds.clear();
-        this._persistedToolCounts = {};
-        this._persistedToolCountsByConv = {};
-        this._persistedRecentErrors = [];
-        this._persistedRetryErrorCodes = {};
-        this._persistedRetryErrorCodesByAccount = {};
-        this._persistedRecentErrorsByAccount = {};
-        this._persistedUniqueErrorsByAccount = {};
-        this._persistedToolCatalogByAccount = {};
+        this.#ledgerCallIdentities.clear();
+        this.#ledgerAcknowledgedIds.clear();
+        this.#pendingRevertedCascadeIds.clear();
+        this.#persistedToolCounts = {};
+        this.#persistedToolCountsByConv = {};
+        this.#persistedRecentErrors = [];
+        this.#persistedRetryErrorCodes = {};
+        this.#persistedRetryErrorCodesByAccount = {};
+        this.#persistedRecentErrorsByAccount = {};
+        this.#persistedUniqueErrorsByAccount = {};
+        this.#persistedToolCatalogByAccount = {};
         this._lastSummary = null;
-        this._lastFetchedAt = '';
+        this.#lastFetchedAt = '';
         this._lastRunningStatus.clear();
-        this._settledIdle.clear();
-        this._enrichedSnapshots.clear();
-        this._errorBackoffByCascade.clear();
-        this._needsBaselineInit = true;
+        this.#settledIdle.clear();
+        this.#enrichedSnapshots.clear();
+        this.#errorBackoffByCascade.clear();
+        this.#needsBaselineInit = true;
     }
 
     /**
@@ -1973,7 +2145,7 @@ export class GMTracker {
      * Use this to clean up stale tools that are no longer in use.
      */
     clearToolCatalog(): void {
-        this._persistedToolCatalogByAccount = {};
+        this.#persistedToolCatalogByAccount = {};
         // Patch the cached summary's toolCatalog to empty instead of nulling _lastSummary.
         // Nulling would force serialize() → _buildSummary() → repopulate from cached calls,
         // instantly undoing the clear. Patching preserves the summary for serialize()
@@ -2036,10 +2208,8 @@ export class GMTracker {
                 const poolEndMs = contaminatedCutoffByModelId.get(call.model) || 0;
                 const createdMs = Date.parse(call.createdAt || '');
                 const shouldArchive = poolEndMs > 0 && !Number.isNaN(createdMs) && createdMs <= poolEndMs;
-                if (shouldArchive && call.executionId) {
-                    removedIds.add(call.executionId);
-                }
                 if (shouldArchive) {
+                    removedIds.add(computeGMCallFingerprint(call));
                     removedIds.add(buildGMArchiveKey(call));
                 }
                 return !shouldArchive;
@@ -2057,7 +2227,7 @@ export class GMTracker {
         }
 
         for (const id of removedIds) {
-            this._archivedCallIds.add(id);
+            this.#archivedCallIds.add(id);
         }
 
         const rebuilt = buildSummaryFromConversations(keptConversations, detailedSummary.fetchedAt);
@@ -2163,8 +2333,8 @@ export class GMTracker {
         for (const cascadeId of new Set(memberIds)) {
             const conversation = this._cache.get(cascadeId);
             if (!conversation) { continue; }
-            const calls = this._currentAccountEmail
-                ? conversation.calls.filter(call => !call.accountEmail || call.accountEmail === this._currentAccountEmail)
+            const calls = this.#currentAccountEmail
+                ? conversation.calls.filter(call => !call.accountEmail || call.accountEmail === this.#currentAccountEmail)
                 : conversation.calls;
             conversations.push({ cascadeId, calls });
         }
@@ -2185,12 +2355,12 @@ export class GMTracker {
     /** Replace the cached summary used for UI restore / dev snapshot rollback. */
     setDetailedSummary(summary: GMSummary | null): void {
         this._lastSummary = summary ? normalizeGMSummary(summary) : null;
-        this._lastFetchedAt = this._lastSummary?.fetchedAt || '';
+        this.#lastFetchedAt = this._lastSummary?.fetchedAt || '';
     }
 
     /** Export state for globalState persistence */
     serialize(): GMTrackerState {
-        this._purgeUnusableArchiveCutoffs();
+        this.#purgeUnusableArchiveCutoffs();
         const baselines: Record<string, number> = {};
         for (const [id, conv] of this._cache) {
             baselines[id] = conv.totalSteps;
@@ -2214,26 +2384,26 @@ export class GMTracker {
         };
         return {
             version: 1, summary: slim, baselines, callBaselines,
-            ...(this._needsBaselineInit ? { needsStartupBaseline: true } : {}),
-            ...(this._pendingStartupBaselines.size ? { pendingStartupBaselines: [...this._pendingStartupBaselines] } : {}),
-            archivedCallIds: this._archivedCallIds.size > 0 ? [...this._archivedCallIds] : undefined,
-            archivedModelCutoffs: this._archivedModelCutoffs.size > 0 ? Object.fromEntries(this._archivedModelCutoffs) : undefined,
-            currentAccountEmail: this._currentAccountEmail || undefined,
-            callAccountMap: this._callAccountMap.size > 0 ? Object.fromEntries(this._callAccountMap) : undefined,
+            ...(this.#needsBaselineInit ? { needsStartupBaseline: true } : {}),
+            ...(this.#pendingStartupBaselines.size ? { pendingStartupBaselines: [...this.#pendingStartupBaselines] } : {}),
+            archivedCallIds: this.#archivedCallIds.size > 0 ? [...this.#archivedCallIds] : undefined,
+            archivedModelCutoffs: this.#archivedModelCutoffs.size > 0 ? Object.fromEntries(this.#archivedModelCutoffs) : undefined,
+            currentAccountEmail: this.#currentAccountEmail || undefined,
+            callAccountMap: this.#callAccountMap.size > 0 ? Object.fromEntries(this.#callAccountMap) : undefined,
             archivedAccountModelCutoffs: this._archivedAccountModelCutoffs.size > 0 ? Object.fromEntries(this._archivedAccountModelCutoffs) : undefined,
-            exactArchivedAccountModels: this._exactArchivedAccountModels.size > 0 ? [...this._exactArchivedAccountModels] : undefined,
-            persistedToolCallCounts: Object.keys(this._persistedToolCounts).length > 0 ? this._persistedToolCounts : undefined,
-            persistedToolCallCountsByConv: Object.keys(this._persistedToolCountsByConv).length > 0 ? this._persistedToolCountsByConv : undefined,
-            persistedRecentErrors: this._persistedRecentErrors.length > 0 ? this._persistedRecentErrors : undefined,
-            persistedRetryErrorCodes: Object.keys(this._persistedRetryErrorCodes).length > 0 ? this._persistedRetryErrorCodes : undefined,
-            persistedRetryErrorCodesByAccount: Object.keys(this._persistedRetryErrorCodesByAccount).length > 0 ? this._persistedRetryErrorCodesByAccount : undefined,
-            persistedRecentErrorsByAccount: Object.keys(this._persistedRecentErrorsByAccount).length > 0 ? this._persistedRecentErrorsByAccount : undefined,
-            persistedUniqueErrorsByAccount: Object.keys(this._persistedUniqueErrorsByAccount).length > 0 ? this._persistedUniqueErrorsByAccount : undefined,
-            persistedToolCatalogByAccount: Object.keys(this._persistedToolCatalogByAccount).length > 0 ? this._persistedToolCatalogByAccount : undefined,
+            exactArchivedAccountModels: this.#exactArchivedAccountModels.size > 0 ? [...this.#exactArchivedAccountModels] : undefined,
+            persistedToolCallCounts: Object.keys(this.#persistedToolCounts).length > 0 ? this.#persistedToolCounts : undefined,
+            persistedToolCallCountsByConv: Object.keys(this.#persistedToolCountsByConv).length > 0 ? this.#persistedToolCountsByConv : undefined,
+            persistedRecentErrors: this.#persistedRecentErrors.length > 0 ? this.#persistedRecentErrors : undefined,
+            persistedRetryErrorCodes: Object.keys(this.#persistedRetryErrorCodes).length > 0 ? this.#persistedRetryErrorCodes : undefined,
+            persistedRetryErrorCodesByAccount: Object.keys(this.#persistedRetryErrorCodesByAccount).length > 0 ? this.#persistedRetryErrorCodesByAccount : undefined,
+            persistedRecentErrorsByAccount: Object.keys(this.#persistedRecentErrorsByAccount).length > 0 ? this.#persistedRecentErrorsByAccount : undefined,
+            persistedUniqueErrorsByAccount: Object.keys(this.#persistedUniqueErrorsByAccount).length > 0 ? this.#persistedUniqueErrorsByAccount : undefined,
+            persistedToolCatalogByAccount: Object.keys(this.#persistedToolCatalogByAccount).length > 0 ? this.#persistedToolCatalogByAccount : undefined,
             ledgerPositions: this._ledgerPositions.size > 0 ? Object.fromEntries(this._ledgerPositions) : undefined,
-            ledgerCallIdentities: this._ledgerCallIdentities.size > 0
+            ledgerCallIdentities: this.#ledgerCallIdentities.size > 0
                 ? Object.fromEntries(
-                    [...this._ledgerCallIdentities.entries()].map(([cid, list]) => [
+                    [...this.#ledgerCallIdentities.entries()].map(([cid, list]) => [
                         cid,
                         Array.from(list, item => (typeof item === 'string' ? item : '')),
                     ]),
@@ -2247,13 +2417,13 @@ export class GMTracker {
         const tracker = new GMTracker();
         if (!data || data.version !== 1) { return tracker; }
 
-        tracker._needsBaselineInit = data.needsStartupBaseline === true;
+        tracker.#needsBaselineInit = data.needsStartupBaseline === true;
         if (Array.isArray(data.pendingStartupBaselines)) {
-            tracker._pendingStartupBaselines = new Set(data.pendingStartupBaselines.filter(id => typeof id === 'string' && id));
+            tracker.#pendingStartupBaselines = new Set(data.pendingStartupBaselines.filter(id => typeof id === 'string' && id));
         }
         tracker._hasFetchedCalls = false;    // calls[] stripped — don't rebuild from empty cache
         tracker._lastSummary = normalizeGMSummary(data.summary);
-        tracker._lastFetchedAt = tracker._lastSummary.fetchedAt || '';
+        tracker.#lastFetchedAt = tracker._lastSummary.fetchedAt || '';
 
         // Seed baseline stubs so fetchAll() skips unchanged IDLE conversations
         for (const [id, stepCount] of Object.entries(data.baselines)) {
@@ -2278,13 +2448,13 @@ export class GMTracker {
             }
         } else {
             // Migrating from pre-callBaselines version: no cycle boundary info.
-            tracker._needsBaselineInit = true;
+            tracker.#needsBaselineInit = true;
         }
 
         // Restore archived call IDs from per-pool resets
         if (Array.isArray(data.archivedCallIds)) {
             for (const id of data.archivedCallIds) {
-                tracker._archivedCallIds.add(id);
+                tracker.#archivedCallIds.add(id);
             }
         }
         // Restore model-level cutoff timestamps (legacy v1.14.0 – v1.15.x)
@@ -2295,7 +2465,7 @@ export class GMTracker {
             if (data.archivedModelCutoffs && typeof data.archivedModelCutoffs === 'object') {
                 for (const [id, cutoff] of Object.entries(data.archivedModelCutoffs)) {
                     if (typeof cutoff === 'string') {
-                        tracker._archivedModelCutoffs.set(id, cutoff);
+                        tracker.#archivedModelCutoffs.set(id, cutoff);
                     }
                 }
             }
@@ -2304,14 +2474,14 @@ export class GMTracker {
 
         // Restore current account email
         if (typeof (data as any).currentAccountEmail === 'string') {
-            tracker._currentAccountEmail = (data as any).currentAccountEmail;
+            tracker.#currentAccountEmail = (data as any).currentAccountEmail;
         }
 
         // Restore executionId → accountEmail map
         if (data.callAccountMap && typeof data.callAccountMap === 'object') {
             for (const [execId, email] of Object.entries(data.callAccountMap)) {
                 if (typeof email === 'string') {
-                    tracker._callAccountMap.set(execId, email);
+                    tracker.#callAccountMap.set(execId, email);
                 }
             }
         }
@@ -2327,50 +2497,50 @@ export class GMTracker {
         if (Array.isArray(data.exactArchivedAccountModels)) {
             for (const key of data.exactArchivedAccountModels) {
                 if (typeof key === 'string' && key.length > 0) {
-                    tracker._exactArchivedAccountModels.add(key);
+                    tracker.#exactArchivedAccountModels.add(key);
                 }
             }
         }
         // Restore persisted tool call counts (added v1.17.0)
         if (data.persistedToolCallCounts && typeof data.persistedToolCallCounts === 'object') {
-            tracker._persistedToolCounts = { ...data.persistedToolCallCounts };
+            tracker.#persistedToolCounts = { ...data.persistedToolCallCounts };
         }
         if (data.persistedToolCallCountsByConv && typeof data.persistedToolCallCountsByConv === 'object') {
-            tracker._persistedToolCountsByConv = JSON.parse(JSON.stringify(data.persistedToolCallCountsByConv));
+            tracker.#persistedToolCountsByConv = JSON.parse(JSON.stringify(data.persistedToolCallCountsByConv));
         }
         // Restore persisted error data (added v1.17.1)
         if (Array.isArray(data.persistedRecentErrors)) {
-            tracker._persistedRecentErrors = [...data.persistedRecentErrors];
+            tracker.#persistedRecentErrors = [...data.persistedRecentErrors];
         }
         if (data.persistedRetryErrorCodes && typeof data.persistedRetryErrorCodes === 'object') {
-            tracker._persistedRetryErrorCodes = { ...data.persistedRetryErrorCodes };
+            tracker.#persistedRetryErrorCodes = { ...data.persistedRetryErrorCodes };
         }
         // Restore per-account error data (added v1.17.2)
         if (data.persistedRetryErrorCodesByAccount && typeof data.persistedRetryErrorCodesByAccount === 'object') {
-            tracker._persistedRetryErrorCodesByAccount = JSON.parse(JSON.stringify(data.persistedRetryErrorCodesByAccount));
+            tracker.#persistedRetryErrorCodesByAccount = JSON.parse(JSON.stringify(data.persistedRetryErrorCodesByAccount));
         }
         if (data.persistedRecentErrorsByAccount && typeof data.persistedRecentErrorsByAccount === 'object') {
-            tracker._persistedRecentErrorsByAccount = JSON.parse(JSON.stringify(data.persistedRecentErrorsByAccount));
+            tracker.#persistedRecentErrorsByAccount = JSON.parse(JSON.stringify(data.persistedRecentErrorsByAccount));
         }
         // Migration: if legacy global error data exists but no per-account data,
         // attribute it to the current account (if known)
-        if (Object.keys(tracker._persistedRetryErrorCodesByAccount).length === 0
-            && Object.keys(tracker._persistedRetryErrorCodes).length > 0
-            && tracker._currentAccountEmail) {
-            tracker._persistedRetryErrorCodesByAccount[tracker._currentAccountEmail] = { ...tracker._persistedRetryErrorCodes };
+        if (Object.keys(tracker.#persistedRetryErrorCodesByAccount).length === 0
+            && Object.keys(tracker.#persistedRetryErrorCodes).length > 0
+            && tracker.#currentAccountEmail) {
+            tracker.#persistedRetryErrorCodesByAccount[tracker.#currentAccountEmail] = { ...tracker.#persistedRetryErrorCodes };
         }
-        if (Object.keys(tracker._persistedRecentErrorsByAccount).length === 0
-            && tracker._persistedRecentErrors.length > 0
-            && tracker._currentAccountEmail) {
-            tracker._persistedRecentErrorsByAccount[tracker._currentAccountEmail] = [...tracker._persistedRecentErrors];
+        if (Object.keys(tracker.#persistedRecentErrorsByAccount).length === 0
+            && tracker.#persistedRecentErrors.length > 0
+            && tracker.#currentAccountEmail) {
+            tracker.#persistedRecentErrorsByAccount[tracker.#currentAccountEmail] = [...tracker.#persistedRecentErrors];
         }
         // Restore per-account unique errors (added v1.17.x)
         if (data.persistedUniqueErrorsByAccount && typeof data.persistedUniqueErrorsByAccount === 'object') {
-            tracker._persistedUniqueErrorsByAccount = JSON.parse(JSON.stringify(data.persistedUniqueErrorsByAccount));
+            tracker.#persistedUniqueErrorsByAccount = JSON.parse(JSON.stringify(data.persistedUniqueErrorsByAccount));
         }
         // Restore per-account tool catalog (added v1.17.x)
         if (data.persistedToolCatalogByAccount && typeof data.persistedToolCatalogByAccount === 'object') {
-            tracker._persistedToolCatalogByAccount = JSON.parse(JSON.stringify(data.persistedToolCatalogByAccount));
+            tracker.#persistedToolCatalogByAccount = JSON.parse(JSON.stringify(data.persistedToolCatalogByAccount));
         }
         // Restore DailyLedger positions (added v1.18.0)
         if (data.ledgerPositions && typeof data.ledgerPositions === 'object') {
@@ -2383,15 +2553,52 @@ export class GMTracker {
         if (data.ledgerCallIdentities && typeof data.ledgerCallIdentities === 'object') {
             for (const [id, identities] of Object.entries(data.ledgerCallIdentities)) {
                 if (Array.isArray(identities)) {
-                    // Preserve positional alignment across sparse holes (serialized as '' or null)
+                    // Preserve positional alignment across sparse holes (serialized as '' or null).
+                    // Upgrade migration (v1.18.3 -> v1.18.4, Issue #89):
+                    //   - Pre-baseline slots (`0 .. baseline-1`) stay intact so pre-cycle history never rescans.
+                    //   - Post-baseline bare `exec:<id>` slots keep only their FIRST occurrence (Call #1 that
+                    //     was already recorded in v1.18.3) while clearing duplicate occurrences (`#2..N` that
+                    //     were dropped as false duplicates) and clamping `_ledgerPositions[id]` down so today's
+                    //     buried multi-step calls recover automatically on reload.
+                    //   - Bare `exec:<id>` strings are NEVER added to `_ledgerAcknowledgedIds`.
                     const aligned = identities.map(item => (typeof item === 'string' ? item : ''));
-                    tracker._ledgerCallIdentities.set(id, aligned);
+                    const baseline = tracker._callBaselines.get(id) || 0;
+                    const seenLegacyPostBaseline = new Set<string>();
+                    let firstClearedPostBaselineIdx = -1;
                     const ackSet = new Set<string>();
-                    for (const ident of aligned) {
-                        if (ident) { ackSet.add(ident); }
+                    for (let idx = 0; idx < aligned.length; idx++) {
+                        const ident = aligned[idx];
+                        if (!ident) { continue; }
+                        if (isLegacyExecOnlyIdentity(ident)) {
+                            if (idx >= baseline) {
+                                if (seenLegacyPostBaseline.has(ident)) {
+                                    aligned[idx] = '';
+                                    if (firstClearedPostBaselineIdx < 0) {
+                                        firstClearedPostBaselineIdx = idx;
+                                    }
+                                } else {
+                                    seenLegacyPostBaseline.add(ident);
+                                }
+                            }
+                        } else {
+                            ackSet.add(ident);
+                        }
                     }
+                    tracker.#ledgerCallIdentities.set(id, aligned);
                     if (ackSet.size > 0) {
-                        tracker._ledgerAcknowledgedIds.set(id, ackSet);
+                        tracker.#ledgerAcknowledgedIds.set(id, ackSet);
+                    }
+                    const existingPos = tracker._ledgerPositions.get(id);
+                    if (typeof existingPos === 'number') {
+                        let clampedPos = existingPos;
+                        if (firstClearedPostBaselineIdx >= 0 && clampedPos > firstClearedPostBaselineIdx) {
+                            clampedPos = Math.max(baseline, firstClearedPostBaselineIdx);
+                        } else if (seenLegacyPostBaseline.size > 0 && clampedPos > aligned.length) {
+                            clampedPos = Math.max(baseline, aligned.length);
+                        }
+                        if (clampedPos !== existingPos) {
+                            tracker._ledgerPositions.set(id, clampedPos);
+                        }
                     }
                 }
             }
@@ -2402,12 +2609,12 @@ export class GMTracker {
 
     /** Set the current account email. New calls will be tagged with this. */
     setCurrentAccount(email: string): void {
-        this._currentAccountEmail = email;
+        this.#currentAccountEmail = email;
     }
 
     /** Get the current account email. */
     getCurrentAccount(): string {
-        return this._currentAccountEmail;
+        return this.#currentAccountEmail;
     }
 
     /** Account-filtered and archive-filtered summary for active UI display. */

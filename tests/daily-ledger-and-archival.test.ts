@@ -1976,5 +1976,53 @@ describe('[multi-account-archival]', () => {
             expect(archivalSummary.totalInputTokens).toBe(350 * 1000); // 1000 per call
             expect(archivalSummary.totalOutputTokens).toBe(350 * 500);  // 500 per call
         });
+
+        it('v1.18.4 Issue #89: DailyLedger 1-to-1 legacy exec claim upgrades Call #1 without double-counting and records Calls #2..N', () => {
+            const todayIso1 = new Date().toISOString();
+            const call1 = makeCall({
+                model: 'MODEL_PLACEHOLDER_M26',
+                modelDisplay: 'Claude Opus 4.6 (Thinking)',
+                accountEmail: 'alice@example.com',
+                executionId: 'turn-exec-shared',
+                inputTokens: 1200,
+                outputTokens: 300,
+                createdAt: todayIso1,
+            });
+            call1.stepIndices = [4];
+            const call2 = {
+                ...call1,
+                stepIndices: [7, 8],
+                inputTokens: 4800,
+                outputTokens: 650,
+            };
+
+            const legacyLedger = new DailyLedger();
+            // Simulate v1.18.3 recording Call #1 under bare `conv-1|exec%3Aturn-exec-shared`
+            expect(legacyLedger.recordCalls([{
+                call: call1,
+                dedupKey: `conv-1|${encodeURIComponent('exec:turn-exec-shared')}`,
+                cascadeId: 'conv-1',
+            }])).toBe(1);
+
+            const restored = DailyLedger.restore(legacyLedger.serialize());
+            const res = restored.recordCallsDetailed([
+                {
+                    call: call1,
+                    dedupKey: `conv-1|${encodeURIComponent('exec:turn-exec-shared|step:4')}`,
+                    cascadeId: 'conv-1',
+                },
+                {
+                    call: call2,
+                    dedupKey: `conv-1|${encodeURIComponent('exec:turn-exec-shared|step:7')}`,
+                    cascadeId: 'conv-1',
+                },
+            ]);
+            expect(res.statuses).toEqual(['duplicate', 'added']);
+            expect(res.added).toBe(1);
+            const totals = restored.getTodayDetailedTotals();
+            expect(totals.totalCalls).toBe(2);
+            expect(totals.totalInputTokens).toBe(1200 + 4800);
+            expect(totals.totalOutputTokens).toBe(300 + 650);
+        });
     });
 });

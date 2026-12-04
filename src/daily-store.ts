@@ -13,8 +13,10 @@ import {
     cloneSurfaceBreakdown,
     cloneWorkspaceBreakdown,
     dominantUsageSurface,
+    legacyRecordedCallMatchesIncoming,
     normalizeUsageSurface,
     normalizeWorkspaceKey,
+    parseExecDedupIdentity,
     type SurfaceUsageStats,
     type UsageSurface,
     type WorkspaceUsageStats,
@@ -571,6 +573,53 @@ export function mergeLateCallsIntoCycle(
         }
     }
 
+    // One-to-one legacy `exec:` upgrade bridge (v1.18.3 -> v1.18.4, Issue #89):
+    // When an archived 48h cycle recorded Call #1 under a bare `exec:<id>` key, claim that
+    // legacy record at most once for the matching Call #1 so Call #1 is never double-counted
+    // while Calls #2..N (`exec:<id>|step:...`) merge into the cycle cleanly.
+    const unclaimedLegacyCalls = new Map<string, Array<{ oldKey: string; call: DailyMergedLateCall }>>();
+    const stepGroupsAlreadyPresent = new Set<string>();
+    const legacyGroupsWithCallObj = new Set<string>();
+    const stepQualifiedCallsByExecId = new Map<string, Array<{ scope: string; call: DailyMergedLateCall }>>();
+    if (existingCycle.lateMergedCalls && typeof existingCycle.lateMergedCalls === 'object') {
+        for (const [k, lc] of Object.entries(existingCycle.lateMergedCalls)) {
+            if (!lc) { continue; }
+            const p = parseExecDedupIdentity(lc.callId || k);
+            if (!p) { continue; }
+            if (p.isLegacyExecOnly) {
+                legacyGroupsWithCallObj.add(p.groupKey);
+                let list = unclaimedLegacyCalls.get(p.groupKey);
+                if (!list) {
+                    list = [];
+                    unclaimedLegacyCalls.set(p.groupKey, list);
+                }
+                list.push({ oldKey: k, call: lc });
+            } else {
+                stepGroupsAlreadyPresent.add(p.groupKey);
+                let sList = stepQualifiedCallsByExecId.get(p.execId);
+                if (!sList) {
+                    sList = [];
+                    stepQualifiedCallsByExecId.set(p.execId, sList);
+                }
+                sList.push({ scope: p.scope, call: lc });
+            }
+        }
+    }
+    const unclaimedLegacyCounts = new Map<string, number>();
+    for (const rid of existingCycle.recordedCallIds || []) {
+        const p = parseExecDedupIdentity(rid);
+        if (p && !p.isLegacyExecOnly) {
+            stepGroupsAlreadyPresent.add(p.groupKey);
+        }
+    }
+    for (const rid of existingCycle.recordedCallIds || []) {
+        const p = parseExecDedupIdentity(rid);
+        if (p?.isLegacyExecOnly && !legacyGroupsWithCallObj.has(p.groupKey) && !stepGroupsAlreadyPresent.has(p.groupKey)) {
+            unclaimedLegacyCounts.set(p.groupKey, (unclaimedLegacyCounts.get(p.groupKey) || 0) + 1);
+        }
+    }
+
+    const upgradedLegacyPairs: Array<{ oldKey: string; newCanonicalId: string }> = [];
     const toApply: Array<{ canonicalId: string; call: DailyMergedLateCall }> = [];
     for (const rawCall of calls) {
         if (!rawCall || !rawCall.callId) { continue; }
@@ -578,16 +627,83 @@ export function mergeLateCallsIntoCycle(
         if (!canonicalId || knownIds.has(rawCall.callId) || knownIds.has(canonicalId)) {
             continue;
         }
+
+        const parsedExec = parseExecDedupIdentity(canonicalId);
+        if (parsedExec && !parsedExec.isLegacyExecOnly) {
+            const candidateKeys = parsedExec.scope
+                ? [parsedExec.groupKey, `exec:${parsedExec.execId}`]
+                : [parsedExec.groupKey];
+            let claimed = false;
+            for (const gKey of candidateKeys) {
+                const list = unclaimedLegacyCalls.get(gKey);
+                if (!list || list.length === 0) { continue; }
+                const idx = list.findIndex(item => legacyRecordedCallMatchesIncoming(item.call, rawCall));
+                if (idx >= 0) {
+                    const [matched] = list.splice(idx, 1);
+                    if (list.length === 0) { unclaimedLegacyCalls.delete(gKey); }
+                    upgradedLegacyPairs.push({ oldKey: matched.oldKey, newCanonicalId: canonicalId });
+                    knownIds.add(rawCall.callId);
+                    knownIds.add(canonicalId);
+                    claimed = true;
+                    break;
+                }
+            }
+            if (!claimed) {
+                for (const gKey of candidateKeys) {
+                    const cnt = unclaimedLegacyCounts.get(gKey) || 0;
+                    if (cnt > 0) {
+                        if (cnt <= 1) { unclaimedLegacyCounts.delete(gKey); } else { unclaimedLegacyCounts.set(gKey, cnt - 1); }
+                        upgradedLegacyPairs.push({ oldKey: '', newCanonicalId: canonicalId });
+                        knownIds.add(rawCall.callId);
+                        knownIds.add(canonicalId);
+                        claimed = true;
+                        break;
+                    }
+                }
+            }
+            if (claimed) { continue; }
+        } else if (parsedExec?.isLegacyExecOnly) {
+            // Reverse upgrade guard: if a step-qualified call for this (scope, execId) is already
+            // merged in the cycle and an older v1.18.3 peer replays the bare `exec:` key, skip it!
+            const stepCandidates = stepQualifiedCallsByExecId.get(parsedExec.execId) || [];
+            const matchesExistingStep = stepCandidates.some(item =>
+                (parsedExec.scope === '' || item.scope === '' || parsedExec.scope === item.scope)
+                && legacyRecordedCallMatchesIncoming(rawCall, item.call),
+            );
+            if (matchesExistingStep || (stepCandidates.length === 0 && stepGroupsAlreadyPresent.has(parsedExec.groupKey))) {
+                knownIds.add(rawCall.callId);
+                knownIds.add(canonicalId);
+                continue;
+            }
+        }
+
         knownIds.add(rawCall.callId);
         knownIds.add(canonicalId);
         toApply.push({ canonicalId, call: rawCall });
     }
 
+    const applyUpgradedPairs = (target: DailyCycleEntry): DailyCycleEntry => {
+        if (upgradedLegacyPairs.length === 0) { return target; }
+        if (!target.recordedCallIds) { target.recordedCallIds = []; }
+        for (const { oldKey, newCanonicalId } of upgradedLegacyPairs) {
+            if (!target.recordedCallIds.includes(newCanonicalId)) { target.recordedCallIds.push(newCanonicalId); }
+            if (oldKey && target.lateMergedCalls?.[oldKey]) {
+                const prev = target.lateMergedCalls[oldKey];
+                delete target.lateMergedCalls[oldKey];
+                target.lateMergedCalls[newCanonicalId] = { ...prev, callId: newCanonicalId };
+            }
+        }
+        return target;
+    };
+
     if (toApply.length === 0) {
-        return { cycle: existingCycle, appliedIds: [] };
+        return {
+            cycle: upgradedLegacyPairs.length === 0 ? existingCycle : applyUpgradedPairs(cloneDailyCycleEntry(existingCycle)),
+            appliedIds: [],
+        };
     }
 
-    const next = cloneDailyCycleEntry(existingCycle);
+    const next = applyUpgradedPairs(cloneDailyCycleEntry(existingCycle));
     const fallbackSurface = normalizeUsageSurface(options?.defaultSurface);
 
     const priorGmCalls = safeNonNeg(next.gmTotalCalls);
@@ -1048,25 +1164,25 @@ function populateCycleGmFields(
 
 export class DailyStore {
     private _records = new Map<string, DailyRecord>();
-    private _maxDays = DEFAULT_MAX_DAYS;
-    private _lateWrite: Promise<void> = Promise.resolve();
+    #maxDays = DEFAULT_MAX_DAYS;
+    #lateWrite: Promise<void> = Promise.resolve();
     get hasBackingStore(): boolean { return this._globalState !== null; }
     private _globalState: { get<T>(k: string, d: T): T; update(k: string, v: unknown): PromiseLike<void> } | null = null;
 
     constructor(maxDays?: number) {
-        this._maxDays = normalizeMaxDays(maxDays);
+        this.#maxDays = normalizeMaxDays(maxDays);
     }
 
     /** Current configured maximum number of days retained. */
-    get maxDays(): number { return this._maxDays; }
+    get maxDays(): number { return this.#maxDays; }
 
     /** Update maximum retention days (clamped to 7–3650) and trim excess oldest records. */
     setMaxDays(days: number): void {
         const next = normalizeMaxDays(days);
-        if (next === this._maxDays) { return; }
-        this._maxDays = next;
+        if (next === this.#maxDays) { return; }
+        this.#maxDays = next;
         const sizeBefore = this._records.size;
-        this._trimOld();
+        this.#trimOld();
         if (this._records.size !== sizeBefore) {
             this._persist();
         }
@@ -1079,7 +1195,7 @@ export class DailyStore {
     ): void {
         this._globalState = globalState;
         if (options?.maxDays !== undefined) {
-            this._maxDays = normalizeMaxDays(options.maxDays);
+            this.#maxDays = normalizeMaxDays(options.maxDays);
         }
         const saved = globalState.get<DailyStoreState | null>(STORAGE_KEY, null);
         if (saved && saved.version === 1 && saved.records && typeof saved.records === 'object') {
@@ -1090,7 +1206,7 @@ export class DailyStore {
                 }
             }
         }
-        this._trimOld();
+        this.#trimOld();
     }
 
     /**
@@ -1112,7 +1228,7 @@ export class DailyStore {
             }
         }
         if (added > 0) {
-            this._trimOld();
+            this.#trimOld();
             this._persist();
         }
         return added;
@@ -1269,7 +1385,7 @@ export class DailyStore {
                 if (!Object.keys(c.lateMergedCalls).length) { delete c.lateMergedCalls; }
             }
         }
-        this._trimOld();
+        this.#trimOld();
         this._persist();
     }
 
@@ -1279,7 +1395,7 @@ export class DailyStore {
      * - Deduplicates strictly by durable canonical logical call ID (NEVER double-counts on replay).
      * - Rolls back in-memory mutation if synchronous persistence throws.
      */
-    private _mergeLateDayCallsInternal(
+    #mergeLateDayCallsInternal(
         dateKey: string,
         calls: readonly DailyMergedLateCall[],
         options?: {
@@ -1382,8 +1498,8 @@ export class DailyStore {
             }
         };
 
-        this._trimOld();
-        const persistOutcome = this._persistWithOutcome();
+        this.#trimOld();
+        const persistOutcome = this.#persistWithOutcome();
         if (!persistOutcome.syncOk) {
             rollback();
             return {
@@ -1416,7 +1532,7 @@ export class DailyStore {
             accountEmail?: string;
         },
     ): MergeLateDayCallsResult {
-        return this._mergeLateDayCallsInternal(dateKey, calls, options).result;
+        return this.#mergeLateDayCallsInternal(dateKey, calls, options).result;
     }
 
     /**
@@ -1435,23 +1551,23 @@ export class DailyStore {
     ): Promise<MergeLateDayCallsAsyncResult> {
         // Wait for the previous optimistic change to commit or roll back before
         // checking duplicate IDs against the in-memory archive.
-        const previous = this._lateWrite;
+        const previous = this.#lateWrite;
         let release!: () => void;
-        this._lateWrite = new Promise<void>(resolve => { release = resolve; });
+        this.#lateWrite = new Promise<void>(resolve => { release = resolve; });
         await previous;
         try {
-            return await this._commitLateDayCalls(dateKey, calls, options);
+            return await this.#commitLateDayCalls(dateKey, calls, options);
         } finally {
             release();
         }
     }
 
-    private async _commitLateDayCalls(
+    async #commitLateDayCalls(
         dateKey: string,
         calls: readonly DailyMergedLateCall[],
         options?: { defaultSurface?: UsageSurface; accountEmail?: string; confirmPersist?: () => boolean | Promise<boolean> },
     ): Promise<MergeLateDayCallsAsyncResult> {
-        const { result: res, rollback } = this._mergeLateDayCallsInternal(dateKey, calls, options);
+        const { result: res, rollback } = this.#mergeLateDayCallsInternal(dateKey, calls, options);
         if (!res.persisted) {
             return { appliedCalls: 0, appliedCallIds: [], committed: false };
         }
@@ -1517,7 +1633,7 @@ export class DailyStore {
         if (normSurface !== 'unknown') { cycle.surface = normSurface; }
 
         record.cycles.push(cycle);
-        this._trimOld();
+        this.#trimOld();
         this._persist();
     }
 
@@ -1669,23 +1785,23 @@ export class DailyStore {
                 }
             }
         }
-        this._trimOld();
+        this.#trimOld();
         this._persist();
     }
 
     // ─── Internal ────────────────────────────────────────────────────────
 
     /** Remove records older than _maxDays */
-    private _trimOld(): void {
-        if (this._records.size <= this._maxDays) { return; }
+    #trimOld(): void {
+        if (this._records.size <= this.#maxDays) { return; }
         const sorted = [...this._records.keys()].sort();
-        const excess = sorted.length - this._maxDays;
+        const excess = sorted.length - this.#maxDays;
         for (let i = 0; i < excess; i++) {
             this._records.delete(sorted[i]);
         }
     }
 
-    private _persistWithOutcome(): { syncOk: boolean; promise: Promise<boolean> } {
+    #persistWithOutcome(): { syncOk: boolean; promise: Promise<boolean> } {
         if (!this._globalState) {
             return { syncOk: true, promise: Promise.resolve(true) };
         }

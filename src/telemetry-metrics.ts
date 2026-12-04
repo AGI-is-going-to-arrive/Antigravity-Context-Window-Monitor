@@ -422,6 +422,8 @@ export interface GmAnomalyFilterResult<T extends TelemetryCallInput = TelemetryC
 
 export interface CallTelemetryPoint {
     callId: string;
+    /** Step-qualified unique call key (`exec:<executionId>|step:<minStep>`) distinguishing multi-step calls within one turn. */
+    uniqueCallKey?: string;
     cascadeId: string;
     model: string;
     createdAt: string;
@@ -1150,10 +1152,17 @@ export function computeCallTelemetry(
     const cascadeId = cascadeIdOverride ?? call.cascadeId ?? '';
     const model = resolveModelLabel(call);
     const createdAt = call.createdAt || '';
+    const validSteps = Array.isArray(call.stepIndices)
+        ? call.stepIndices.filter(n => Number.isSafeInteger(n) && n >= 0)
+        : [];
+    const stepAnchor = validSteps.length > 0 ? Math.min(...validSteps) : null;
     const callId = call.executionId
-        || (Array.isArray(call.stepIndices) && call.stepIndices.length > 0
-            ? `${cascadeId || 'call'}:${call.stepIndices.join(',')}`
+        || (validSteps.length > 0
+            ? `${cascadeId || 'call'}:${validSteps.join(',')}`
             : `${cascadeId || 'call'}:${createdAt || model || 'unknown'}`);
+    const uniqueCallKey = call.executionId
+        ? (stepAnchor !== null ? `exec:${call.executionId}|step:${stepAnchor}` : `exec:${call.executionId}`)
+        : callId;
 
     const ttftSeconds = positiveOrNull(call.ttftSeconds);
     const streamingSeconds = positiveOrNull(call.streamingSeconds);
@@ -1222,6 +1231,7 @@ export function computeCallTelemetry(
 
     return {
         callId,
+        uniqueCallKey,
         cascadeId,
         model,
         createdAt,

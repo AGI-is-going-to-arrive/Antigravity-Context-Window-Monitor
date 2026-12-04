@@ -544,7 +544,7 @@ describe('[gm-tracker-restore-fetch]', () => {
             expect(tracker.getNewCallsSinceLastRecord().entries).toEqual([]);
             expect(tracker.getLedgerReconciliationEntries()).toEqual(observations);
             expect(observations[0].call.createdAt).not.toBe('');
-            expect(observations[0].dedupKey).toBe('reconcile-only|exec%3Areconcile-exec');
+            expect(observations[0].dedupKey).toBe('reconcile-only|exec%3Areconcile-exec%7Cstep%3A1');
             expect(observations[0].cascadeId).toBe('reconcile-only');
             expect(observations[0].callIndex).toBe(0);
         });
