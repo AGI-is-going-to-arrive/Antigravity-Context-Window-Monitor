@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vm from 'vm';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     CDP_COMPOSER_HOST_ID,
     CDP_TOPBAR_HOST_ID,
@@ -565,7 +565,15 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
         return path.join(makeTempDir('acm-d9-state-'), 'state-v1.json');
     }
 
+    beforeEach(() => {
+        // Isolate synthetic runtime tests from ambient agent-shell conversation/brain env vars.
+        vi.stubEnv('ANTIGRAVITY_CONVERSATION_ID', '');
+        vi.stubEnv('ANTIGRAVITY_BRAIN_DIR', '');
+        vi.stubEnv('ANTIGRAVITY_DATA_DIR', '');
+    });
+
     afterEach(async () => {
+        vi.unstubAllEnvs();
         vi.restoreAllMocks();
         while (providers.length > 0) {
             const p = providers.pop();
@@ -944,19 +952,22 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             const brainDir = makeTempDir('acm-member-inventory-');
             const root = 'root-inspect', worker = 'worker-inspect', killed = 'worker-killed';
             const rootManifest = path.join(brainDir, root, '.system_generated', 'swarm', 'members.json');
+            let now = Date.parse('2026-11-27T10:05:00Z');
             const writeGroup = (rootId: string, members: Record<string, object>) => {
                 const dir = path.join(brainDir, rootId, '.system_generated', 'swarm');
                 fs.mkdirSync(dir, { recursive: true });
-                fs.writeFileSync(path.join(dir, 'members.json'), JSON.stringify({ members: {
+                const manifestFile = path.join(dir, 'members.json');
+                fs.writeFileSync(manifestFile, JSON.stringify({ members: {
                     coordinator: { conversation_id: rootId, role: 'coordinator' }, ...members,
                 } }));
+                const tsSec = now / 1000;
+                fs.utimesSync(manifestFile, tsSec, tsSec);
             };
             writeGroup(root, {
                 builder: { conversation_id: worker, role: 'worker', phase: 'RUNNING' },
                 completed: { conversation_id: killed, role: 'worker', killed: true, phase: 'KILLED' },
             });
             writeGroup('unrelated', { unknown: { conversation_id: 'unrelated-worker', role: 'worker' } });
-            let now = Date.parse('2026-11-27T10:05:00Z');
             let fail = false;
             let workerIndexed = false;
             const queried: string[] = [];

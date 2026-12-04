@@ -395,3 +395,68 @@ export function normalizeSubscriptionSettings(raw: {
         subscriptionCurrency: currency,
     };
 }
+
+// ─── Quota-Value Display Preferences Validation (v1.18.4) ────────────────────
+
+export interface NormalizedQuotaValueDisplaySettings {
+    showQuotaValue: boolean;
+    statusBarShowQuotaValue: boolean;
+    statusbarShowQuotaValue: boolean;
+}
+
+export function validateBooleanSetting(
+    value: unknown,
+    fieldName = 'booleanSetting',
+): ValidationResult<boolean> {
+    if (typeof value !== 'boolean') {
+        return { ok: false, error: `Invalid ${fieldName} (expected boolean)` };
+    }
+    return { ok: true, value };
+}
+
+export function normalizeBooleanSetting(
+    value: unknown,
+    fallback = false,
+): boolean {
+    return typeof value === 'boolean' ? value : fallback;
+}
+
+export function validateShowQuotaValue(value: unknown): ValidationResult<boolean> {
+    return validateBooleanSetting(value, 'showQuotaValue');
+}
+
+export function validateStatusBarShowQuotaValue(value: unknown): ValidationResult<boolean> {
+    return validateBooleanSetting(value, 'statusBarShowQuotaValue');
+}
+
+/**
+ * Normalize `{ showQuotaValue, statusBarShowQuotaValue, statusbarShowQuotaValue }`
+ * with backward-compatible `false` defaults and synchronized status-bar alias fields.
+ */
+export function normalizeQuotaValueDisplaySettings(
+    raw?: {
+        showQuotaValue?: unknown;
+        statusBarShowQuotaValue?: unknown;
+        statusbarShowQuotaValue?: unknown;
+    } | null,
+    defaults?: {
+        showQuotaValue?: boolean;
+        statusBarShowQuotaValue?: boolean;
+    },
+): NormalizedQuotaValueDisplaySettings {
+    const showQuotaValue = normalizeBooleanSetting(
+        raw?.showQuotaValue,
+        defaults?.showQuotaValue ?? false,
+    );
+    const statusBarShowQuotaValue = typeof raw?.statusBarShowQuotaValue === 'boolean'
+        ? raw.statusBarShowQuotaValue
+        : normalizeBooleanSetting(
+            raw?.statusbarShowQuotaValue,
+            defaults?.statusBarShowQuotaValue ?? false,
+        );
+    return {
+        showQuotaValue,
+        statusBarShowQuotaValue,
+        statusbarShowQuotaValue: statusBarShowQuotaValue,
+    };
+}

@@ -61,23 +61,23 @@ const REPO_ROOT = resolve(__dirname, '..');
 const PLUGIN_NAME = 'antigravity-context-monitor';
 
 const PRE_README_TRIM_SIZE_CEILINGS = {
-    vsixUncompressedMaxBytes: 1_866_465, // <= 1.78 MB pre-README-trim ceiling
-    vsixCompressedMaxBytes: 532_480,     // <= 520 KB pre-README-trim ceiling
-    appZipMaxBytes: 576_716,             // < 0.55 MB (563.2 KB) hard ceiling ALWAYS enforced
+    vsixUncompressedMaxBytes: 1_866_465,                 // <= 1.78 MB pre-README-trim ceiling
+    vsixCompressedMaxBytes: 532_480,                     // <= 520 KB pre-README-trim ceiling
+    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),      // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
 };
 
 const POST_README_TRIM_SIZE_CEILINGS = {
-    vsixUncompressedMaxBytes: 1_835_008, // <= 1.75 MB post-README-trim (+changelog) base ceiling
-    vsixCompressedMaxBytes: 527_360,     // <= 515 KB post-README-trim (+changelog) base ceiling
-    appZipMaxBytes: 576_716,             // < 0.55 MB (563.2 KB) hard ceiling ALWAYS enforced
+    vsixUncompressedMaxBytes: 1_835_008,                 // <= 1.75 MB post-README-trim (+changelog) base ceiling
+    vsixCompressedMaxBytes: 527_360,                     // <= 515 KB post-README-trim (+changelog) base ceiling
+    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),      // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
 };
 
-// Calibrated v1.18.0+ release limits (75-module Plan C + D9 + Marketplace icon floor);
-// App Sidecar ZIP < 0.55 MB (563.2 KB) stays strictly unchanged.
+// Calibrated v1.18.4+ release limits (accommodating QuotaCapEstimator + agy usage CLI + Issue #89 dedup);
+// strict 10-file App Sidecar allowlist and anti-bloat hygiene checks stay strictly enforced.
 const STRICT_RELEASE_SIZE_CEILINGS = {
-    vsixUncompressedMaxBytes: 1_625_292, // <= 1.55 MB calibrated v1.18.0+ release ceiling
-    vsixCompressedMaxBytes: 573_440,     // <= 560 KB calibrated v1.18.0+ release ceiling
-    appZipMaxBytes: 576_716,             // < 0.55 MB (563.2 KB) hard ceiling ALWAYS enforced
+    vsixUncompressedMaxBytes: Math.floor(1.80 * 1024 * 1024), // <= 1.80 MB calibrated v1.18.4+ release ceiling
+    vsixCompressedMaxBytes: 680 * 1024,                       // <= 680 KB calibrated v1.18.4+ release ceiling
+    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),           // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
 };
 
 const BLUEPRINT_VSIX_ESTIMATE_BYTES = {
@@ -1308,13 +1308,13 @@ registerHooks({
         const iconEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/assets/icon.png') || null;
         const stretchCompDeltaKb = ((vsixExtracted.compressedBytes - BLUEPRINT_VSIX_ESTIMATE_BYTES.vsixCompressedBytes) / 1024).toFixed(1);
         const stretchRawDeltaKb = ((vsixExtracted.uncompressedBytes - BLUEPRINT_VSIX_ESTIMATE_BYTES.vsixUncompressedBytes) / 1024).toFixed(1);
-        console.log(`  IDE VSIX             : compressed ${formatKb(vsixExtracted.compressedBytes)}, uncompressed ${formatKb(vsixExtracted.uncompressedBytes)} (${(vsixExtracted.uncompressedBytes / (1024 * 1024)).toFixed(2)} MB; release ceiling <= 560 KB / <= 1.55 MB)`);
+        console.log(`  IDE VSIX             : compressed ${formatKb(vsixExtracted.compressedBytes)}, uncompressed ${formatKb(vsixExtracted.uncompressedBytes)} (${(vsixExtracted.uncompressedBytes / (1024 * 1024)).toFixed(2)} MB; release ceiling <= ${(STRICT_RELEASE_SIZE_CEILINGS.vsixCompressedMaxBytes / 1024).toFixed(0)} KB / <= ${(STRICT_RELEASE_SIZE_CEILINGS.vsixUncompressedMaxBytes / (1024 * 1024)).toFixed(2)} MB)`);
         if (extJsEntry) {
             const readmePart = readmeEntry ? `, readme.md=${formatKb(readmeEntry.size)} raw / ${formatKb(readmeEntry.compressedSize)} deflated` : '';
             const iconPart = iconEntry ? `, icon.png=${formatKb(iconEntry.size)}` : '';
             console.log(`  IDE VSIX floor       : extension.js=${formatKb(extJsEntry.size)} raw / ${formatKb(extJsEntry.compressedSize)} deflated${readmePart}${iconPart} | vs pre-Plan-C §4.3 blueprint estimate (400 KB / 1.00 MB): ${Number(stretchCompDeltaKb) >= 0 ? '+' : ''}${stretchCompDeltaKb} KB comp, ${Number(stretchRawDeltaKb) >= 0 ? '+' : ''}${stretchRawDeltaKb} KB raw`);
         }
-        console.log(`  App Sidecar ZIP      : ${formatKb(appZipExtracted.compressedBytes)} (${appZipExtracted.entries.length} files; hard ceiling < 563.2 KB / 0.55 MB)`);
+        console.log(`  App Sidecar ZIP      : ${formatKb(appZipExtracted.compressedBytes)} (${appZipExtracted.entries.length} files; hard ceiling <= ${(STRICT_RELEASE_SIZE_CEILINGS.appZipMaxBytes / 1024).toFixed(1)} KB / ${(STRICT_RELEASE_SIZE_CEILINGS.appZipMaxBytes / (1024 * 1024)).toFixed(2)} MB)`);
         console.log(`  App Sidecar TAR.GZ   : ${formatKb(appTarGzExtracted.compressedBytes)} (${appTarGzExtracted.entries.length} files)`);
         console.log(`  install-app-plugin   : ${formatKb(statSync(installerSrcPath).size)}`);
         console.log(`  agy-statusline.mjs   : ${formatKb(statSync(statuslineSrcPath).size)}`);
