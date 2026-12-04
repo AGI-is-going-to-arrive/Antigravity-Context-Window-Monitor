@@ -16,11 +16,13 @@ import {
     type ModelPricing,
 } from './pricing-store';
 import {
+    classifyCurrencyAmount,
     formatCurrencyAmount,
     resolveCurrencyConfig,
     type CurrencyConfig,
     type CurrencyInput,
 } from './core/currency';
+import type { QuotaCapProjection } from './core/quota-cap-estimator';
 import {
     projectForIdeStatusBar,
     type ContextHealthStatus,
@@ -37,7 +39,16 @@ import {
     type OrchestratorSettings,
     type UserQuotaSummary,
 } from './models';
-import { t, tBi, getLanguage, formatNumber } from './i18n';
+import {
+    t,
+    tBi,
+    getLanguage,
+    formatNumber,
+    formatQuotaCapBaselineBadge,
+    formatQuotaCapMixShiftNote,
+    formatQuotaCapProvenanceLabel,
+    formatQuotaCapValueText,
+} from './i18n';
 import { groupModelQuotas, type ModelQuotaGroup } from './model-quota';
 import { formatResetCountdownFromMs } from './reset-time';
 import { getDaysUntilBillingDay } from './billing-day';
@@ -57,14 +68,20 @@ import {
 } from './telemetry-metrics';
 import {
     applySectionBudget,
+    budgetTooltipSections,
     getMaxQuotaRows,
     getSectionLineBudget,
     parseTooltipDensity,
     renderHoverSections,
     resolveEffectiveMode,
+    SECTION_FULL_MAX_LINES,
+    TOOLTIP_MAX_CHARS,
+    TOOLTIP_MAX_LINES,
     truncateByDisplayWidth,
     type EffectiveMode,
     type HoverSection,
+    type TooltipBudgetOptions,
+    type TooltipBudgetRenderedResult,
     type TooltipDensity,
 } from './tooltip-budget';
 import {
@@ -110,6 +127,7 @@ export {
     truncateByDisplayWidth,
     getSectionLineBudget,
     applySectionBudget,
+    budgetTooltipSections,
     renderHoverSections,
     COMPACT_MAX_QUOTA_ROWS,
     NORMAL_MAX_QUOTA_ROWS,
@@ -118,8 +136,17 @@ export {
     SECTION_COMPACT_MAX_LINES,
     SECTION_NORMAL_MAX_LINES,
     SECTION_FULL_MAX_LINES,
+    TOOLTIP_MAX_LINES,
+    TOOLTIP_MAX_CHARS,
 } from './tooltip-budget';
-export type { TooltipDensity, EffectiveMode, QuotaSelectable, HoverSection } from './tooltip-budget';
+export type {
+    TooltipDensity,
+    EffectiveMode,
+    QuotaSelectable,
+    HoverSection,
+    TooltipBudgetOptions,
+    TooltipBudgetRenderedResult,
+} from './tooltip-budget';
 
 const REFRESH_COMMAND = 'antigravity-context-monitor.refresh';
 type HoverDestination = OverviewDestination | 'gmdata' | 'pricing';
@@ -129,6 +156,7 @@ type HoverDestination = OverviewDestination | 'gmdata' | 'pricing';
 export interface LatestCallSnapshot {
     modelLabel: string;
     rawModel: string;
+    responseModel?: string;
     inputTokens: number;
     outputTokens: number;
     thinkingTokens: number;
@@ -142,6 +170,19 @@ export interface LatestCallSnapshot {
     speedTokPerSec: number | null;
     status: 'ok' | 'retried' | 'error';
     retries: number;
+}
+
+export interface StatusBarPoolQuotaCapInput {
+    fiveHour?: QuotaCapProjection | null;
+    weekly?: QuotaCapProjection | null;
+    fiveHourValueText?: string;
+    weeklyValueText?: string;
+    compact5hValue?: string;
+    compact7dValue?: string;
+    primaryCompactValueText?: string;
+    provenanceText?: string;
+    baselineBadgeText?: string;
+    mixNoteText?: string;
 }
 
 export interface RetryWasteSummary {
@@ -280,13 +321,20 @@ function formatCacheWarmthShort(state: CacheState): string {
     }
 }
 
-function buildLatestCallSnapshot(
+export function buildLatestCallSnapshot(
     call: GMCallEntry,
-    customPricing: Record<string, ModelPricing>,
+    customPricing: Record<string, ModelPricing> = {},
 ): LatestCallSnapshot {
-    const modelLabel = call.responseModel
-        || normalizeModelDisplayName(call.modelDisplay || call.model)
+    const normalizedPrimary = normalizeModelDisplayName(call.modelDisplay || call.model);
+    const normalizedResponse = call.responseModel ? normalizeModelDisplayName(call.responseModel) : '';
+    const isRawPlaceholder = (s: string) => /^MODEL_PLACEHOLDER_M\d+$/i.test(s.trim());
+    const modelLabel = (normalizedPrimary && !isRawPlaceholder(normalizedPrimary) ? normalizedPrimary : '')
+        || (normalizedResponse && !isRawPlaceholder(normalizedResponse) ? normalizedResponse : '')
+        || normalizedPrimary
+        || normalizedResponse
+        || call.modelDisplay
         || call.model
+        || call.responseModel
         || '—';
     const rawModel = call.model || call.responseModel || call.modelDisplay || '';
     const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, customPricing);
@@ -309,6 +357,7 @@ function buildLatestCallSnapshot(
     return {
         modelLabel,
         rawModel,
+        ...(call.responseModel ? { responseModel: call.responseModel } : {}),
         inputTokens: Math.max(0, call.inputTokens || 0),
         outputTokens: Math.max(0, call.outputTokens || 0),
         thinkingTokens: Math.max(0, call.thinkingTokens || 0),
@@ -522,7 +571,11 @@ export class StatusBarManager {
         showSpeed: false,
         showCacheHit: false,
         showSessionCost: false,
+        showQuotaValue: false,
     };
+    private explicitShowQuotaValue: boolean | undefined;
+    private pinnedQuotaPool: string | null = null;
+    private cachedQuotaCapProjections: Record<string, StatusBarPoolQuotaCapInput> = {};
     private cachedCreditsTotal: number | null = null;
     private cachedBillingDay: number = 0;
     private cachedTelemetry: SessionTelemetrySummary | null = null;
@@ -614,11 +667,21 @@ export class StatusBarManager {
         this.cachedPromptCacheTtl = ttl ?? null;
     }
 
-    /** Configure v1.18 quota window (`5h`/`7d`/`tightest`), direction (`remaining`/`used`), and speed mode (`decode`/`e2e`). */
+    /** Record optional v1.18.4 per-pool/model implied quota cap projections & baseline comparisons. */
+    setQuotaCapProjections(projections: Record<string, StatusBarPoolQuotaCapInput> | null): void {
+        this.cachedQuotaCapProjections = projections ? { ...projections } : {};
+    }
+
+    getQuotaCapProjections(): Record<string, StatusBarPoolQuotaCapInput> {
+        return { ...this.cachedQuotaCapProjections };
+    }
+
+    /** Configure v1.18 quota window (`5h`/`7d`/`tightest`), direction (`remaining`/`used`), speed mode (`decode`/`e2e`), and optional `showQuotaValue`. */
     setQuotaDisplayModes(opts: {
         quotaWindowMode?: QuotaWindowMode;
         quotaDirectionMode?: QuotaDirectionMode;
         speedMetricMode?: SpeedMetricMode;
+        showQuotaValue?: boolean;
     }): void {
         if (opts.quotaWindowMode === '5h' || opts.quotaWindowMode === '7d' || opts.quotaWindowMode === 'tightest') {
             this.quotaWindowMode = opts.quotaWindowMode;
@@ -628,6 +691,10 @@ export class StatusBarManager {
         }
         if (opts.speedMetricMode === 'decode' || opts.speedMetricMode === 'e2e') {
             this.speedMetricMode = opts.speedMetricMode;
+        }
+        if (opts.showQuotaValue !== undefined) {
+            this.explicitShowQuotaValue = opts.showQuotaValue;
+            this.displayPrefs.showQuotaValue = opts.showQuotaValue;
         }
     }
 
@@ -794,6 +861,8 @@ export class StatusBarManager {
         showSpeed?: boolean;
         showCacheHit?: boolean;
         showSessionCost?: boolean;
+        showQuotaValue?: boolean;
+        pinnedQuotaPool?: string | null;
     }): void {
         if (prefs.showContext !== undefined) { this.displayPrefs.showContext = prefs.showContext; }
         if (prefs.showQuota !== undefined) { this.displayPrefs.showQuota = prefs.showQuota; }
@@ -802,6 +871,103 @@ export class StatusBarManager {
         if (prefs.showSpeed !== undefined) { this.displayPrefs.showSpeed = prefs.showSpeed; }
         if (prefs.showCacheHit !== undefined) { this.displayPrefs.showCacheHit = prefs.showCacheHit; }
         if (prefs.showSessionCost !== undefined) { this.displayPrefs.showSessionCost = prefs.showSessionCost; }
+        if (prefs.showQuotaValue !== undefined) {
+            this.explicitShowQuotaValue = prefs.showQuotaValue;
+            this.displayPrefs.showQuotaValue = prefs.showQuotaValue;
+        }
+        if (prefs.pinnedQuotaPool !== undefined) {
+            this.pinnedQuotaPool = prefs.pinnedQuotaPool ? prefs.pinnedQuotaPool.trim() || null : null;
+        }
+    }
+
+    private isShowQuotaValueEnabled(): boolean {
+        if (this.explicitShowQuotaValue !== undefined) {
+            return this.explicitShowQuotaValue;
+        }
+        const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+        const barSetting = cfg.get<boolean | undefined>('statusBar.showQuotaValue', undefined);
+        if (typeof barSetting === 'boolean') {
+            return barSetting;
+        }
+        const rootSetting = cfg.get<boolean | undefined>('showQuotaValue', undefined);
+        if (typeof rootSetting === 'boolean') {
+            return rootSetting;
+        }
+        return this.displayPrefs.showQuotaValue;
+    }
+
+    private formatApproxCurrencyValue(usd: number | null | undefined, mode: 'standard' | 'compact' = 'compact'): string {
+        if (usd === null || usd === undefined || !Number.isFinite(usd)) {
+            return '—';
+        }
+        const classified = classifyCurrencyAmount(usd, this.cachedCurrency, { mode });
+        if (classified.kind === 'unknown') {
+            return '—';
+        }
+        const formatted = formatCurrencyAmount(usd, this.cachedCurrency, { mode });
+        if (formatted === '—' || formatted.startsWith('<') || formatted.startsWith('>') || formatted.startsWith('~')) {
+            return formatted;
+        }
+        return `~${formatted}`;
+    }
+
+    private findQuotaCapEntryForGroup(
+        group: ModelQuotaGroup | undefined,
+        fallbackKey?: string,
+    ): StatusBarPoolQuotaCapInput | undefined {
+        if (group?.pool && this.cachedQuotaCapProjections[group.pool]) {
+            return this.cachedQuotaCapProjections[group.pool];
+        }
+        if (group?.key && this.cachedQuotaCapProjections[group.key]) {
+            return this.cachedQuotaCapProjections[group.key];
+        }
+        if (fallbackKey && this.cachedQuotaCapProjections[fallbackKey]) {
+            return this.cachedQuotaCapProjections[fallbackKey];
+        }
+        if (group?.readings) {
+            for (const reading of group.readings) {
+                if (this.cachedQuotaCapProjections[reading.model]) {
+                    return this.cachedQuotaCapProjections[reading.model];
+                }
+            }
+        }
+        return undefined;
+    }
+
+    private resolveCompactBarQuotaValue(
+        group: ModelQuotaGroup | undefined,
+        fallbackKey: string | undefined,
+        effectiveWindow: '5h' | '7d' | null,
+        remainingFraction: number | null,
+    ): string {
+        const entry = this.findQuotaCapEntryForGroup(group, fallbackKey);
+        if (!entry) { return ''; }
+        const explicit = effectiveWindow === '7d'
+            ? (entry.compact7dValue || entry.primaryCompactValueText)
+            : (entry.compact5hValue || entry.primaryCompactValueText);
+        if (typeof explicit === 'string' && explicit.trim()) {
+            return explicit.trim();
+        }
+        const proj = effectiveWindow === '7d'
+            ? (entry.weekly ?? entry.fiveHour)
+            : (entry.fiveHour ?? entry.weekly);
+        if (!proj || !proj.isEstimated) {
+            return '';
+        }
+        const capUsd = proj.impliedCapUsd;
+        const frac = remainingFraction !== null
+            ? remainingFraction
+            : proj.remainingFraction;
+        if (capUsd !== null && Number.isFinite(capUsd) && capUsd > 0 && frac !== null && Number.isFinite(frac)) {
+            const clampedFrac = Math.max(0, Math.min(1, frac));
+            const targetUsd = this.quotaDirectionMode === 'used'
+                ? (1 - clampedFrac) * capUsd
+                : clampedFrac * capUsd;
+            const formatted = this.formatApproxCurrencyValue(targetUsd, 'compact');
+            return formatted !== '—' ? formatted : '';
+        }
+        const fallbackPrimary = proj.formattedPrimary;
+        return fallbackPrimary && fallbackPrimary !== '—' ? fallbackPrimary : '';
     }
 
     setCredits(total: number | null): void {
@@ -984,9 +1150,12 @@ export class StatusBarManager {
         const canonicalPool = id ? getQuotaPoolKey(id) : undefined;
         const sharedPool = canonicalPool !== id && (canonicalPool === 'gemini' || canonicalPool === 'premium')
             ? canonicalPool : undefined;
-        const matchedGroup = id
-            ? this.selectQuotaGroupsWithWindows(id).find(group => sharedPool ? group.pool === sharedPool : group.readings.some(reading => reading.model === id))
-            : undefined;
+        const allGroups = (id || this.pinnedQuotaPool) ? this.selectQuotaGroupsWithWindows(id) : [];
+        const matchedGroup = this.pinnedQuotaPool
+            ? (allGroups.find(group => group.pool === this.pinnedQuotaPool || group.key === this.pinnedQuotaPool) ?? allGroups[0])
+            : (id
+                ? allGroups.find(group => sharedPool ? group.pool === sharedPool : group.readings.some(reading => reading.model === id))
+                : undefined);
         const liveFiveHour = validQuotaFraction(matchedGroup?.fiveHourQuota?.remainingFraction);
         const fallbackFiveHour = validQuotaFraction(config?.quotaInfo?.remainingFraction) ?? matchedGroup?.minimum ?? null;
         const fallbackReset = config?.quotaInfo?.resetTime || (matchedGroup?.resetDiffers ? undefined : matchedGroup?.resetTime ?? undefined);
@@ -1011,9 +1180,19 @@ export class StatusBarManager {
 
         if (this.displayPrefs.showQuota && quotaProj && quotaProj.displayPct !== null) {
             const pctStr = `${Math.round(quotaProj.displayPct)}%`;
-            quota = this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
-                ? `$(layers) ${pctStr}`
-                : `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} ${pctStr}`;
+            const remFrac = quotaProj.remainingPct !== null ? quotaProj.remainingPct / 100 : null;
+            const compactVal = this.isShowQuotaValueEnabled()
+                ? this.resolveCompactBarQuotaValue(matchedGroup, sharedPool ?? id, quotaProj.effectiveWindow, remFrac)
+                : '';
+            if (compactVal) {
+                quota = this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
+                    ? `$(layers) Q${pctStr}·${compactVal}`
+                    : `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} Q${pctStr}·${compactVal}`;
+            } else {
+                quota = this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
+                    ? `$(layers) ${pctStr}`
+                    : `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} ${pctStr}`;
+            }
         }
         if (this.displayPrefs.showResetCountdown && id) {
             const weeklySelected = quotaProj?.effectiveWindow === '7d' || this.quotaWindowMode === '7d';
@@ -1114,6 +1293,11 @@ export class StatusBarManager {
             });
     }
 
+    /** Render the budgeted Markdown hover tooltip (<= 20 content lines, <= 3500 chars). */
+    buildRichTooltip(nowMs: number = Date.now()): string {
+        return this.buildHoverMarkdown(nowMs);
+    }
+
     private buildHoverMarkdown(nowMs: number): string {
         const status = this.monitorStatus;
         const usage = this.lastRender.kind === 'update' ? this.lastRender.usage : null;
@@ -1190,8 +1374,12 @@ export class StatusBarManager {
         sections.push(this.buildFooterSection(mode));
 
         const budget = getSectionLineBudget(density, mode, zoom);
-        const budgeted = applySectionBudget(sections, budget);
-        return renderHoverSections(budgeted.sections);
+        const budgeted = budgetTooltipSections(sections, {
+            lineBudget: budget,
+            maxContentLines: full ? SECTION_FULL_MAX_LINES : TOOLTIP_MAX_LINES,
+            maxChars: TOOLTIP_MAX_CHARS,
+        });
+        return budgeted.markdown;
     }
 
     private buildHeaderSection(
@@ -1368,13 +1556,20 @@ export class StatusBarManager {
         const latest = this.cachedExtras?.latestCall;
         if (!latest || mode === 'compact') { return null; }
 
+        const lang = getLanguage();
+        const canonicalId = resolveModelId(latest.rawModel) || latest.rawModel;
+        const localizedModelLabel = localizePickerEffortLabel(canonicalId, latest.modelLabel, lang);
+        const rawSlugSuffix = full && latest.responseModel && latest.responseModel !== latest.modelLabel
+            ? ` *(${formatInlineCode(latest.responseModel, 32)})*`
+            : '';
+
         const statusBadge = latest.status === 'error'
             ? `$(error) ${tBi('Error', '失败')}`
             : latest.status === 'retried'
                 ? `$(warning) ${tBi(`Retry ×${latest.retries}`, `重试 ×${latest.retries}`)}`
                 : `$(pass-filled) ${tBi('OK', '成功')}`;
 
-        const header = `$(history) **${t('telemetry.latestCall')}** · ${formatInlineCode(latest.modelLabel, 28)} · ${statusBadge}`;
+        const header = `$(history) **${t('telemetry.latestCall')}** · ${formatInlineCode(localizedModelLabel, 44)}${rawSlugSuffix} · ${statusBadge}`;
         const thinkSuffix = latest.thinkingTokens > 0
             ? ` *(${tBi('think', '思考')} ${formatTokenCount(latest.thinkingTokens)})*`
             : '';
@@ -1391,7 +1586,7 @@ export class StatusBarManager {
         const timingSpeedCell = `${ttftStr} / ${totalStr} · ${speedStr}`;
 
         const compactStatus = latest.status !== 'ok' ? ` · ${statusBadge}` : '';
-        const compactLine = `$(history) **${t('telemetry.latestCall')}** · ${formatInlineCode(latest.modelLabel, 28)}${compactStatus} · ${cacheCell} · ${costCell} · ${timingSpeedCell}`;
+        const compactLine = `$(history) **${t('telemetry.latestCall')}** · ${formatInlineCode(localizedModelLabel, 44)}${compactStatus} · ${cacheCell} · ${costCell} · ${timingSpeedCell}`;
 
         if (!full) {
             return {
@@ -1655,16 +1850,72 @@ export class StatusBarManager {
         };
 
         const hasWeekly = shown.some(g => g.weeklyQuota !== undefined);
+        const lang = getLanguage();
         const compactListLines: string[] = [title];
         const singleLineItems: string[] = [];
         const tableRows: string[] = [];
         const activeQuotaKeys = new Set<string>();
 
+        const formatProjectedWindowValue = (
+            proj: QuotaCapProjection | null | undefined,
+            explicitText: string | undefined,
+            liveRemFraction: number | null,
+            compactValue: boolean,
+        ): string => {
+            if (typeof explicitText === 'string' && explicitText.trim()) {
+                return formatHoverText(explicitText.trim(), compactValue ? 28 : 48);
+            }
+            if (!proj) {
+                return '';
+            }
+            if (!proj.isEstimated) {
+                if (proj.provenance === 'custom_model_isolated') {
+                    return formatHoverText(formatQuotaCapValueText(proj, { lang, compact: compactValue }), 36);
+                }
+                return '';
+            }
+            const capUsd = proj.impliedCapUsd;
+            const frac = liveRemFraction !== null ? liveRemFraction : proj.remainingFraction;
+            const formattedCap = capUsd !== null
+                ? this.formatApproxCurrencyValue(capUsd, 'standard')
+                : proj.formattedCap;
+            let formattedPrimary = proj.formattedPrimary;
+            if (capUsd !== null && Number.isFinite(capUsd) && capUsd > 0 && frac !== null && Number.isFinite(frac)) {
+                const clampedFrac = Math.max(0, Math.min(1, frac));
+                const dirUsd = isUsedDir ? (1 - clampedFrac) * capUsd : clampedFrac * capUsd;
+                formattedPrimary = this.formatApproxCurrencyValue(dirUsd, 'standard');
+            }
+            const rendered = formatQuotaCapValueText({
+                isEstimated: proj.isEstimated,
+                provenance: proj.provenance,
+                directionMode: isUsedDir ? 'used' : 'remaining',
+                formattedPrimary,
+                formattedCap,
+            }, { lang, compact: compactValue });
+            return formatHoverText(rendered, compactValue ? 28 : 54);
+        };
+
         for (const group of shown) {
             const label = formatHoverText(group.label, mode === 'compact' ? 20 : 24);
             const role = roleSuffix(group);
             const isHighlighted = role.length > 0;
-            const poolCell = `${isHighlighted ? `**${label}**` : label}${role}`;
+            const capEntry = this.findQuotaCapEntryForGroup(group, group.pool || group.key);
+            const activeProj = this.quotaWindowMode === '7d'
+                ? (capEntry?.weekly ?? capEntry?.fiveHour)
+                : (capEntry?.fiveHour ?? capEntry?.weekly);
+            const rawProvText = capEntry?.provenanceText?.trim()
+                || (activeProj
+                    ? formatQuotaCapProvenanceLabel(activeProj.provenance, activeProj.confidence, lang)
+                    : '');
+            const rawBaseBadge = capEntry?.baselineBadgeText?.trim()
+                || (activeProj && activeProj.comparison.status !== 'insufficient_history'
+                    ? formatQuotaCapBaselineBadge(activeProj.comparison, lang)
+                    : '');
+            const rawMixNote = capEntry?.mixNoteText?.trim()
+                || (activeProj ? formatQuotaCapMixShiftNote(activeProj.comparison, lang) : '');
+            const provSuffix = rawProvText ? ` · ${formatInlineCode(rawProvText, 44)}` : '';
+            const baseSuffix = rawBaseBadge ? ` · ${formatInlineCode(rawBaseBadge, 56)}` : '';
+            const poolCell = `${isHighlighted ? `**${label}**` : label}${role}${provSuffix}${baseSuffix}`;
             const fiveHourValid = validQuotaFraction(group.fiveHourQuota?.remainingFraction);
             const fallbackMin = validQuotaFraction(group.minimum);
             const fiveHourFraction = fiveHourValid ?? fallbackMin;
@@ -1705,10 +1956,22 @@ export class StatusBarManager {
             const weeklyDisplayNum = weeklyValid !== null
                 ? Math.round((isUsedDir ? (1 - weeklyValid) : weeklyValid) * 100)
                 : null;
+            const tableCompactVal = lang === 'both' && !full;
+            const val5hTable = formatProjectedWindowValue(capEntry?.fiveHour, capEntry?.fiveHourValueText, fiveHourFraction, tableCompactVal);
+            const val7dTable = formatProjectedWindowValue(capEntry?.weekly, capEntry?.weeklyValueText, weeklyValid, tableCompactVal);
+            const val5hCompact = formatProjectedWindowValue(capEntry?.fiveHour, capEntry?.fiveHourValueText, fiveHourFraction, true);
+            const val7dCompact = formatProjectedWindowValue(capEntry?.weekly, capEntry?.weeklyValueText, weeklyValid, true);
             const shortLabel = formatHoverText(group.label, 14);
-            const shortWeekly = hasWeekly && weeklyDisplayNum !== null ? ` (${t('quota.weekly')} ${weeklyDisplayNum}%)` : '';
+            const short5hVal = val5hCompact ? ` (${val5hCompact})` : '';
+            const shortWeekly = hasWeekly && weeklyDisplayNum !== null
+                ? ` (${t('quota.weekly')} ${weeklyDisplayNum}%${val7dCompact ? ` ${val7dCompact}` : ''})`
+                : '';
             const shortReset = shown.length <= 2 && reset5h ? ` · ${reset5h}` : '';
-            singleLineItems.push(`${isHighlighted ? `**${shortLabel}**` : shortLabel} **${fiveHourPct}**${shortWeekly}${shortReset}`);
+            singleLineItems.push(`${isHighlighted ? `**${shortLabel}**` : shortLabel} **${fiveHourPct}**${short5hVal}${shortWeekly}${shortReset}`);
+
+            const mixCellSuffix = rawMixNote && full
+                ? ` · *${formatHoverText(rawMixNote, 42)}*`
+                : '';
 
             if (hasWeekly) {
                 const weeklyPct = weeklyDisplayNum !== null
@@ -1721,14 +1984,17 @@ export class StatusBarManager {
                     activeQuotaKeys.add(keyWk);
                     weeklyReset = this.formatStabilizedQuotaCountdown(keyWk, weeklyResetTs, nowMs);
                 }
-                const resetCell = weeklyReset
+                const resetCell = (weeklyReset
                     ? `${t('quota.fiveHour')}: ${reset5h} · ${t('quota.weekly')}: ${weeklyReset}`
-                    : reset5h;
-                tableRows.push(`| ${poolCell} | ${gauge}**${fiveHourPct}** | ${weeklyPct} | ${resetCell} |`);
-                compactListLines.push(`$(layers) ${poolCell} · ${t('quota.fiveHour')} **${fiveHourPct}**${weeklyValid !== null ? ` · ${t('quota.weekly')} ${weeklyPct}` : ''} · ${reset5h}`);
+                    : reset5h) + mixCellSuffix;
+                const cell5h = `${gauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
+                const cell7d = `${weeklyPct}${val7dTable ? ` *(${val7dTable})*` : ''}`;
+                tableRows.push(`| ${poolCell} | ${cell5h} | ${cell7d} | ${resetCell} |`);
+                compactListLines.push(`$(layers) ${poolCell} · ${t('quota.fiveHour')} **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''}${weeklyValid !== null ? ` · ${t('quota.weekly')} ${weeklyPct}${val7dCompact ? ` (${val7dCompact})` : ''}` : ''} · ${reset5h}`);
             } else {
-                tableRows.push(`| ${poolCell} | ${gauge}**${fiveHourPct}** | ${reset5h} |`);
-                compactListLines.push(`$(layers) ${poolCell} · **${fiveHourPct}** · ${reset5h}`);
+                const cell5h = `${gauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
+                tableRows.push(`| ${poolCell} | ${cell5h} | ${reset5h}${mixCellSuffix} |`);
+                compactListLines.push(`$(layers) ${poolCell} · **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''} · ${reset5h}`);
             }
         }
 
@@ -1755,7 +2021,7 @@ export class StatusBarManager {
             };
         }
 
-        const firstColHeader = full ? tBi('Pool', '额度池') : title;
+        const firstColHeader = full ? tBi('Pool', '配额池') : title;
         const headerRow = hasWeekly
             ? `| ${firstColHeader} | ${t('quota.fiveHour')} | ${t('quota.weekly')} | ${tBi('Reset', '重置')} |`
             : `| ${firstColHeader} | ${isUsedDir ? tBi('Used', '已用') : tBi('Remaining', '剩余')} | ${tBi('Reset', '重置')} |`;

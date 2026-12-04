@@ -3,6 +3,7 @@
  */
 
 export type CdpOverlayFontSizePreset = 'compact' | 'normal' | 'large';
+export type CdpOverlayBaselineTone = 'good' | 'warn' | 'danger' | 'neutral';
 
 export interface CdpOverlaySwarmMemberItem {
     name: string;
@@ -29,15 +30,26 @@ export interface CdpOverlayQuotaPoolItem {
     weeklyResetCountdown?: string;
     isCurrentSessionModel?: boolean;
     modelChips?: string[];
+    fiveHourValueText?: string;
+    weeklyValueText?: string;
+    primaryCompactValueText?: string;
+    provenanceText?: string;
+    baselineBadgeText?: string;
+    baselineTone?: CdpOverlayBaselineTone;
+    mixNoteText?: string;
 }
 
 export interface CdpOverlayRuntimePayload {
     language?: 'en' | 'zh' | 'both' | string;
     theme?: 'light' | 'dark' | string;
     overlayFontSize?: CdpOverlayFontSizePreset | string;
+    cdpOverlayFontSize?: CdpOverlayFontSizePreset | string;
     fontSizePreset?: CdpOverlayFontSizePreset | string;
     highContrast?: boolean | 'auto' | 'high' | 'normal' | string;
     overlayHighContrast?: boolean | 'auto' | 'high' | 'normal' | string;
+    cdpOverlayHighContrast?: boolean | 'auto' | 'high' | 'normal' | string;
+    privacyMask?: boolean;
+    privacyMasked?: boolean;
     accountLabel?: string | null;
     modelName?: string;
     contextPct?: number;
@@ -75,15 +87,30 @@ export interface CdpOverlayRuntimePayload {
     recordedDaysCount?: number | null;
     sessionCount?: number | null;
     recentCallCount?: number | null;
-    subscriptionRoiSummary?: string;
+    subscriptionRoiSummary?: string | null;
+    estQuotaCapSummary?: string;
+    showQuotaValue?: boolean;
+    primaryCompactValueText?: string;
+    fiveHourValueText?: string;
+    weeklyValueText?: string;
+    provenanceText?: string;
+    baselineBadgeText?: string;
+    baselineTone?: CdpOverlayBaselineTone;
+    mixNoteText?: string;
     tightestQuotaPct?: number | null;
     tightestQuotaWindowTag?: string;
     quotaWindowMode?: 'tightest' | '5h' | '7d' | string;
     quotaDirectionMode?: 'remaining' | 'used' | string;
     sessionQuota5hPct?: number | null;
     sessionQuota5hReset?: string;
+    sessionQuota5hValueText?: string;
     sessionQuotaWeeklyPct?: number | null;
     sessionQuotaWeeklyReset?: string;
+    sessionQuotaWeeklyValueText?: string;
+    sessionQuotaProvenanceText?: string;
+    sessionQuotaBaselineBadgeText?: string;
+    sessionQuotaBaselineTone?: CdpOverlayBaselineTone;
+    sessionQuotaMixNoteText?: string;
     quotaPools?: CdpOverlayQuotaPoolItem[];
     swarmSummary?: CdpOverlaySwarmSummary | null;
     updatedAt?: string | number | null;
@@ -91,6 +118,8 @@ export interface CdpOverlayRuntimePayload {
     bridgeUrl?: string;
     bridgeToken?: string;
 }
+
+export type CdpOverlayPayload = CdpOverlayRuntimePayload;
 
 export interface CdpOverlayRuntimeToggles {
     appComposerRingEnabled?: boolean;

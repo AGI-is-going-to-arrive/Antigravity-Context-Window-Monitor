@@ -84,6 +84,11 @@ export interface AgyStatusLineContextWindow {
 export interface AgyStatusLineQuotaBucket {
     remaining_fraction?: number | null;
     remaining_amount?: number | null;
+    quota_remaining_usd?: number | null;
+    remaining_usd?: number | null;
+    quota_cap_usd?: number | null;
+    implied_cap_usd?: number | null;
+    cap_usd?: number | null;
     reset_time?: string | null;
     reset_in_seconds?: number | null;
     disabled?: boolean | null;
@@ -115,6 +120,11 @@ export interface AgyStatusLinePayload {
     agent?: { name?: string | null } | null;
     product?: string | null;
     quota?: Record<string, AgyStatusLineQuotaBucket | null | undefined> | null;
+    quota_pct?: number | null;
+    quota_remaining_fraction?: number | null;
+    quota_remaining_usd?: number | null;
+    quota_cap_usd?: number | null;
+    implied_cap_usd?: number | null;
     agent_state?: string | null;
     vcs?: { type?: string | null } | null;
     cycle_mode?: string | null;
@@ -141,6 +151,8 @@ export interface StatusLineCliOptions {
     maxStdinBytes: number;
     timeoutMs: number;
     showTitle: boolean;
+    showQuotaValue: boolean;
+    showQuotaValueExplicit?: boolean;
     help: boolean;
     version: boolean;
 }
@@ -151,6 +163,7 @@ export interface StatusLineFormatOptions {
     color?: boolean;
     maxWidth?: number;
     showTitle?: boolean;
+    showQuotaValue?: boolean;
     truncatedInput?: boolean;
 }
 
@@ -275,6 +288,10 @@ export function parseStatusLineArgs(
         && env.FORCE_COLOR !== ''
         && env.FORCE_COLOR !== '0';
 
+    const envQuotaValRaw = (env.ACM_SHOW_QUOTA_VALUE || '').trim().toLowerCase();
+    const hasEnvQuotaVal = envQuotaValRaw === '1' || envQuotaValRaw === 'true' || envQuotaValRaw === '0' || envQuotaValRaw === 'false';
+    const envShowQuotaVal = envQuotaValRaw === '1' || envQuotaValRaw === 'true';
+
     const opts: StatusLineCliOptions = {
         currency: envCurrency ? normalizeCurrencyCode(envCurrency, 'USD') : 'USD',
         customFxRate: isValidCustomFxRate(envFx) ? envFx : null,
@@ -285,6 +302,8 @@ export function parseStatusLineArgs(
         maxStdinBytes: MAX_STDIN_BYTES,
         timeoutMs: DEFAULT_STDIN_TIMEOUT_MS,
         showTitle: false,
+        showQuotaValue: envShowQuotaVal,
+        ...(hasEnvQuotaVal ? { showQuotaValueExplicit: true } : {}),
         help: false,
         version: false,
     };
@@ -303,6 +322,12 @@ export function parseStatusLineArgs(
             opts.noColor = false;
         } else if (arg === '--show-title') {
             opts.showTitle = true;
+        } else if (arg === '--show-quota-value') {
+            opts.showQuotaValue = true;
+            opts.showQuotaValueExplicit = true;
+        } else if (arg === '--no-show-quota-value') {
+            opts.showQuotaValue = false;
+            opts.showQuotaValueExplicit = true;
         } else if (arg === '--currency' && i + 1 < argv.length) {
             opts.currency = normalizeCurrencyCode(argv[++i], 'USD');
         } else if (arg.startsWith('--currency=')) {
@@ -611,24 +636,116 @@ export function formatCompactTokenCount(tokens: number | null): string {
     return String(Math.round(tokens));
 }
 
-function extractTightestQuotaPct(payload: AgyStatusLinePayload | null): number | null {
-    if (!payload?.quota || typeof payload.quota !== 'object') {
-        return null;
+interface CliQuotaSnapshot {
+    pct: number | null;
+    fraction: number | null;
+    remainingUsd: number | null;
+    capUsd: number | null;
+    hasExplicitUsd: boolean;
+}
+
+function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuotaSnapshot {
+    if (!payload) {
+        return { pct: null, fraction: null, remainingUsd: null, capUsd: null, hasExplicitUsd: false };
     }
-    let minPct: number | null = null;
-    for (const bucket of Object.values(payload.quota)) {
-        if (!bucket || typeof bucket !== 'object' || bucket.disabled === true) {
-            continue;
-        }
-        const frac = bucket.remaining_fraction;
-        if (typeof frac === 'number' && Number.isFinite(frac) && frac >= 0 && frac <= 1) {
-            const pct = Math.round(frac * 100);
-            if (minPct === null || pct < minPct) {
-                minPct = pct;
+
+    let tightestFrac: number | null = null;
+    let tightestPct: number | null = null;
+    let tightestBucketRemUsd: number | null = null;
+    let tightestBucketCapUsd: number | null = null;
+    let fallbackBucketRemUsd: number | null = null;
+    let fallbackBucketCapUsd: number | null = null;
+
+    if (payload.quota && typeof payload.quota === 'object') {
+        for (const bucket of Object.values(payload.quota)) {
+            if (!bucket || typeof bucket !== 'object' || bucket.disabled === true) {
+                continue;
+            }
+            const bRemUsd = finiteNonNeg(bucket.quota_remaining_usd) ?? finiteNonNeg(bucket.remaining_usd);
+            const bCapUsd = finitePositive(bucket.quota_cap_usd)
+                ?? finitePositive(bucket.implied_cap_usd)
+                ?? finitePositive(bucket.cap_usd);
+            const frac = bucket.remaining_fraction;
+            const validFrac = typeof frac === 'number' && Number.isFinite(frac) && frac >= 0 && frac <= 1
+                ? frac
+                : null;
+            const derivedBucketRem = bRemUsd ?? (bCapUsd !== null && validFrac !== null ? validFrac * bCapUsd : null);
+
+            if (fallbackBucketRemUsd === null && derivedBucketRem !== null) {
+                fallbackBucketRemUsd = derivedBucketRem;
+            }
+            if (fallbackBucketCapUsd === null && bCapUsd !== null) {
+                fallbackBucketCapUsd = bCapUsd;
+            }
+
+            if (validFrac !== null) {
+                const pct = Math.round(validFrac * 100);
+                if (
+                    tightestFrac === null
+                    || validFrac < tightestFrac
+                    || (validFrac === tightestFrac && tightestBucketRemUsd === null && derivedBucketRem !== null)
+                ) {
+                    tightestFrac = validFrac;
+                    tightestPct = pct;
+                    tightestBucketRemUsd = derivedBucketRem;
+                    tightestBucketCapUsd = bCapUsd;
+                }
             }
         }
     }
-    return minPct;
+
+    const topFracRaw = payload.quota_remaining_fraction;
+    const topFrac = typeof topFracRaw === 'number' && Number.isFinite(topFracRaw) && topFracRaw >= 0 && topFracRaw <= 1
+        ? topFracRaw
+        : null;
+    const topPctRaw = payload.quota_pct;
+    const topPctValid = typeof topPctRaw === 'number' && Number.isFinite(topPctRaw) && topPctRaw >= 0 && topPctRaw <= 100
+        ? topPctRaw
+        : null;
+
+    const effectiveFraction = tightestFrac ?? topFrac ?? (topPctValid !== null ? topPctValid / 100 : null);
+    const effectivePct = tightestPct
+        ?? (topPctValid !== null ? Math.round(topPctValid) : (topFrac !== null ? Math.round(topFrac * 100) : null));
+
+    const topRemUsd = finiteNonNeg(payload.quota_remaining_usd);
+    const topCapUsd = finitePositive(payload.quota_cap_usd) ?? finitePositive(payload.implied_cap_usd);
+
+    const bucketRemUsd = tightestBucketRemUsd ?? fallbackBucketRemUsd;
+    const bucketCapUsd = tightestBucketCapUsd ?? fallbackBucketCapUsd;
+
+    const capUsd = topCapUsd ?? bucketCapUsd;
+    const remainingUsd = topRemUsd
+        ?? bucketRemUsd
+        ?? (capUsd !== null && effectiveFraction !== null ? effectiveFraction * capUsd : null);
+    const hasExplicitUsd = topRemUsd !== null
+        || topCapUsd !== null
+        || bucketRemUsd !== null
+        || bucketCapUsd !== null;
+
+    return {
+        pct: effectivePct,
+        fraction: effectiveFraction,
+        remainingUsd,
+        capUsd,
+        hasExplicitUsd,
+    };
+}
+
+function formatApproxCliCurrency(
+    usd: number | null,
+    currencyInput: CurrencyCode | CurrencyConfig,
+): string {
+    if (usd === null || !Number.isFinite(usd) || usd < 0) {
+        return '';
+    }
+    const formatted = formatCurrencyAmount(usd, currencyInput, { mode: 'compact' });
+    if (!formatted || formatted === UNAVAILABLE_MARKER) {
+        return '';
+    }
+    if (formatted.startsWith('<') || formatted.startsWith('>') || formatted.startsWith('~')) {
+        return formatted;
+    }
+    return `~${formatted}`;
 }
 
 function extractWorkspaceName(payload: AgyStatusLinePayload | null): string {
@@ -700,7 +817,16 @@ export function formatStatusLine(
     const title = options.showTitle ? sanitizeTerminalText(payload?.conversation_title || '', 28) : '';
     const agentState = sanitizeTerminalText(payload?.agent_state || '', 16).toLowerCase();
     const runningSubagents = countRunningSubagents(payload);
-    const quotaPct = extractTightestQuotaPct(payload);
+    const quotaSnap = extractCliQuotaSnapshot(payload);
+    const quotaPct = quotaSnap.pct;
+    const shouldRenderQuotaValue = options.showQuotaValue === true
+        || (options.showQuotaValue !== false && quotaSnap.hasExplicitUsd);
+    const quotaRemStr = shouldRenderQuotaValue
+        ? formatApproxCliCurrency(quotaSnap.remainingUsd, currencyInput)
+        : '';
+    const quotaCapStr = shouldRenderQuotaValue
+        ? formatApproxCliCurrency(quotaSnap.capUsd, currencyInput)
+        : '';
 
     // Context segment (always explicit `—` when missing/incomplete)
     const pctText = formatObservationPrimaryPct(obs);
@@ -730,9 +856,33 @@ export function formatStatusLine(
     segments.push(paint(ctxSegment, healthColorCode(obs.healthStatus), color));
     segments.push(paint(costSegment, rawCostUsd !== null ? ANSI_CYAN : ANSI_DIM, color));
 
+    let quotaSegmentIdx = -1;
+    let quotaColor = ANSI_GREEN;
+    const quotaVariants: string[] = [];
     if (quotaPct !== null) {
-        const qColor = quotaPct <= 20 ? ANSI_RED : (quotaPct <= 40 ? ANSI_YELLOW : ANSI_GREEN);
-        segments.push(paint(`Q ${quotaPct}%`, qColor, color));
+        quotaColor = quotaPct <= 20 ? ANSI_RED : (quotaPct <= 40 ? ANSI_YELLOW : ANSI_GREEN);
+        if (quotaRemStr && quotaCapStr) {
+            quotaVariants.push(`Q ${quotaPct}% (${quotaRemStr}/${quotaCapStr})`);
+            quotaVariants.push(`Q ${quotaPct}% · ${quotaRemStr}`);
+        } else if (quotaRemStr) {
+            quotaVariants.push(`Q ${quotaPct}% · ${quotaRemStr}`);
+        } else if (quotaCapStr) {
+            quotaVariants.push(`Q ${quotaPct}% (Cap ${quotaCapStr})`);
+        }
+        quotaVariants.push(`Q ${quotaPct}%`);
+        quotaSegmentIdx = segments.length;
+        segments.push(paint(quotaVariants[0], quotaColor, color));
+    } else if (quotaRemStr || quotaCapStr) {
+        if (quotaRemStr && quotaCapStr) {
+            quotaVariants.push(`Q ${quotaRemStr}/${quotaCapStr}`);
+            quotaVariants.push(`Q ${quotaRemStr}`);
+        } else if (quotaRemStr) {
+            quotaVariants.push(`Q ${quotaRemStr}`);
+        } else {
+            quotaVariants.push(`Q Cap ${quotaCapStr}`);
+        }
+        quotaSegmentIdx = segments.length;
+        segments.push(paint(quotaVariants[0], ANSI_GREEN, color));
     }
 
     if (payload?.exceeds_200k_tokens === true) {
@@ -764,7 +914,7 @@ export function formatStatusLine(
     const sep = paint(' | ', ANSI_DIM, color);
     let line = segments.join(sep);
 
-    // Respect optional maxWidth (only trim trailing optional segments cleanly; never corrupt ANSI escapes)
+    // Respect optional maxWidth (compact quota variants, drop trailing segments, and hard-clamp ANSI-safely)
     const effectiveMaxWidth = typeof options.maxWidth === 'number' && Number.isFinite(options.maxWidth) && options.maxWidth >= 32
         ? Math.floor(options.maxWidth)
         : (typeof payload?.terminal_width === 'number' && Number.isFinite(payload.terminal_width) && payload.terminal_width >= 32
@@ -774,10 +924,28 @@ export function formatStatusLine(
     if (effectiveMaxWidth !== undefined) {
         const visibleLen = (s: string) => s.replace(CSI_RE, '').length;
         const active = [...segments];
+        const minBeforeQuotaCompact = quotaSegmentIdx >= 0 ? quotaSegmentIdx + 1 : 3;
+        while (active.length > minBeforeQuotaCompact && visibleLen(active.join(sep)) > effectiveMaxWidth) {
+            active.pop();
+        }
+        // Step down quota segment verbosity before dropping it
+        if (quotaSegmentIdx >= 0 && quotaSegmentIdx < active.length && quotaVariants.length > 1) {
+            for (let vi = 1; vi < quotaVariants.length && visibleLen(active.join(sep)) > effectiveMaxWidth; vi++) {
+                active[quotaSegmentIdx] = paint(quotaVariants[vi], quotaColor, color);
+            }
+        }
         while (active.length > 3 && visibleLen(active.join(sep)) > effectiveMaxWidth) {
             active.pop();
         }
+        while (active.length > 1 && visibleLen(active.join(sep)) > effectiveMaxWidth) {
+            active.pop();
+        }
         line = active.join(sep);
+        if (visibleLen(line) > effectiveMaxWidth) {
+            const plain = line.replace(CSI_RE, '');
+            const clipped = `${plain.slice(0, Math.max(1, effectiveMaxWidth - 1)).trimEnd()}…`;
+            line = paint(clipped, ANSI_BOLD, color);
+        }
     }
 
     // Hard final single-line invariant: never emit embedded CR/LF
@@ -790,8 +958,8 @@ function formatHelpText(): string {
         '',
         'Usage:',
         '  agy-statusline.mjs [--currency <USD|CNY|EUR|JPY|GBP|KRW|HKD|TWD|CAD|AUD>] [--fx-rate <n>]',
-        '                     [--basis <compaction|native>] [--no-color | --color] [--show-title]',
-        '                     [--max-width <cols>] [--timeout-ms <ms>] [--version] [--help]',
+        '                     [--basis <compaction|native>] [--show-quota-value] [--no-color | --color]',
+        '                     [--show-title] [--max-width <cols>] [--timeout-ms <ms>] [--version] [--help]',
         '',
         'Reads official `agy` CLI statusLine JSON from stdin (64 KB cap, 1500 ms timeout) and',
         'prints strictly one sanitized status line. Configure in ~/.gemini/antigravity-cli/settings.json.',
@@ -880,6 +1048,7 @@ export async function runStatusLineCli(options: {
         color: shouldUseColor(cliOpts, env),
         maxWidth: cliOpts.maxWidth,
         showTitle: cliOpts.showTitle,
+        showQuotaValue: cliOpts.showQuotaValueExplicit ? cliOpts.showQuotaValue : undefined,
         truncatedInput: input.truncated,
     });
 

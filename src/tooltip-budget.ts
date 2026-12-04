@@ -847,3 +847,172 @@ export function renderHoverSections(
         .map(s => joinHoverSectionLines(s.lines))
         .join(divider);
 }
+
+/** Default physical content-line ceiling (<= 20 lines across non-empty sections). */
+export const TOOLTIP_MAX_LINES = 20;
+/** Hard character ceiling on rendered VS Code MarkdownString hover tooltips. */
+export const TOOLTIP_MAX_CHARS = 3500;
+
+export interface TooltipBudgetOptions {
+    /** Visual line budget including inter-section dividers (defaults to `SECTION_NORMAL_MAX_LINES`). */
+    lineBudget?: number;
+    /** Hard cap on physical content lines excluding dividers (defaults to `TOOLTIP_MAX_LINES` = 20). */
+    maxContentLines?: number;
+    /** Hard cap on rendered Markdown character length (defaults to `TOOLTIP_MAX_CHARS` = 3500). */
+    maxChars?: number;
+    separatorCost?: number;
+    divider?: string;
+}
+
+export interface TooltipBudgetRenderedResult extends SectionBudgetResult {
+    markdown: string;
+    contentLines: number;
+    charCount: number;
+    maxContentLines: number;
+    maxChars: number;
+}
+
+/**
+ * Budget and render hover sections while enforcing BOTH the physical line budget
+ * (`<= 20` content lines by default) and character ceiling (`<= 3500` chars across
+ * `'en'`, `'zh'`, and `'both'`), never dropping `pinBottom` CTA links.
+ */
+export function budgetTooltipSections(
+    sections: readonly HoverSection[],
+    options: TooltipBudgetOptions = {},
+): TooltipBudgetRenderedResult {
+    const separatorCost = options.separatorCost ?? 1;
+    const divider = options.divider ?? '\n\n---\n\n';
+    const initialBudget = options.lineBudget ?? SECTION_NORMAL_MAX_LINES;
+    const maxContentLines = options.maxContentLines ?? TOOLTIP_MAX_LINES;
+    const maxChars = options.maxChars ?? TOOLTIP_MAX_CHARS;
+
+    let current = applySectionBudget(sections, initialBudget, separatorCost);
+    const mergedDropped = new Set<string>(current.droppedIds);
+    const mergedCompacted = new Set<string>(current.compactedIds);
+
+    const recordTransitions = (next: SectionBudgetResult) => {
+        for (const id of next.droppedIds) {
+            mergedDropped.add(id);
+            mergedCompacted.delete(id);
+        }
+        for (const id of next.compactedIds) {
+            if (!mergedDropped.has(id)) {
+                mergedCompacted.add(id);
+            }
+        }
+    };
+
+    // Enforce physical content-line cap (<= maxContentLines)
+    if (Number.isFinite(maxContentLines) && maxContentLines > 0) {
+        let stepBudget = Math.min(
+            Number.isFinite(initialBudget) ? initialBudget : countSectionLines(current.sections, separatorCost),
+            maxContentLines + Math.max(0, current.sections.length - 1) * separatorCost,
+        );
+        while (countSectionLines(current.sections, 0) > maxContentLines && stepBudget > 1) {
+            stepBudget -= 1;
+            const tighter = applySectionBudget(sections, stepBudget, separatorCost);
+            recordTransitions(tighter);
+            current = tighter;
+        }
+        // Safeguard if protected P0 sections alone still exceed maxContentLines
+        if (countSectionLines(current.sections, 0) > maxContentLines) {
+            const trimmed = current.sections.map(s => ({ ...s, lines: [...s.lines] }));
+            while (countSectionLines(trimmed, 0) > maxContentLines) {
+                let candidateIdx = -1;
+                let maxLen = 1;
+                for (let i = trimmed.length - 1; i >= 0; i--) {
+                    if (trimmed[i].pinBottom) { continue; }
+                    // Preserve GFM table header+align+1 row (>=3 lines) before trimming down to 1 line
+                    if (trimmed[i].lines.length > maxLen) {
+                        maxLen = trimmed[i].lines.length;
+                        candidateIdx = i;
+                    }
+                }
+                if (candidateIdx < 0) { break; }
+                const target = trimmed[candidateIdx];
+                if (target.lines.length === 3 && isMarkdownTableLine(target.lines[1])) {
+                    // Collapse 2-line GFM header+align to first line rather than leaving orphan separator
+                    target.lines = [target.lines[0]];
+                } else {
+                    target.lines.pop();
+                }
+                mergedCompacted.add(target.id);
+            }
+            current = {
+                ...current,
+                sections: trimmed,
+                totalLines: countSectionLines(trimmed, separatorCost),
+            };
+        }
+    }
+
+    let markdown = renderHoverSections(current.sections, divider);
+
+    // Enforce hard character ceiling (<= maxChars) across en / zh / both
+    if (Number.isFinite(maxChars) && maxChars > 0 && markdown.length > maxChars) {
+        let charStepBudget = countSectionLines(current.sections, separatorCost);
+        while (markdown.length > maxChars && charStepBudget > 1) {
+            charStepBudget -= 1;
+            const tighter = applySectionBudget(current.sections, charStepBudget, separatorCost);
+            recordTransitions(tighter);
+            current = tighter;
+            markdown = renderHoverSections(current.sections, divider);
+        }
+
+        if (markdown.length > maxChars) {
+            const trimmed = current.sections.map(s => ({ ...s, lines: [...s.lines] }));
+            while (renderHoverSections(trimmed, divider).length > maxChars) {
+                let candidateIdx = -1;
+                let maxLen = 1;
+                for (let i = trimmed.length - 1; i >= 0; i--) {
+                    if (trimmed[i].pinBottom) { continue; }
+                    if (trimmed[i].lines.length > maxLen) {
+                        maxLen = trimmed[i].lines.length;
+                        candidateIdx = i;
+                    }
+                }
+                if (candidateIdx < 0) { break; }
+                const target = trimmed[candidateIdx];
+                if (target.lines.length === 3 && isMarkdownTableLine(target.lines[1])) {
+                    target.lines = [target.lines[0]];
+                } else {
+                    target.lines.pop();
+                }
+                mergedCompacted.add(target.id);
+            }
+            // Final line-width clamp on non-pinned lines if single-line P0 sections are still oversized
+            let widthCap = 96;
+            while (renderHoverSections(trimmed, divider).length > maxChars && widthCap >= 24) {
+                for (const sec of trimmed) {
+                    if (sec.pinBottom) { continue; }
+                    sec.lines = sec.lines.map(l => truncateByDisplayWidth(l, widthCap));
+                }
+                widthCap -= 16;
+            }
+            current = {
+                ...current,
+                sections: trimmed,
+                totalLines: countSectionLines(trimmed, separatorCost),
+            };
+            markdown = renderHoverSections(current.sections, divider);
+            if (markdown.length > maxChars) {
+                markdown = `${markdown.slice(0, Math.max(1, maxChars - 1))}…`;
+            }
+        }
+    }
+
+    const contentLines = countSectionLines(current.sections, 0);
+    return {
+        sections: current.sections,
+        droppedIds: [...mergedDropped],
+        compactedIds: [...mergedCompacted],
+        totalLines: countSectionLines(current.sections, separatorCost),
+        budget: initialBudget,
+        markdown,
+        contentLines,
+        charCount: markdown.length,
+        maxContentLines,
+        maxChars,
+    };
+}
