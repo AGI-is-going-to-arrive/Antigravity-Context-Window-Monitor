@@ -3668,6 +3668,114 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         })).toBeNull();
         await sidecar.dispose();
 
+        // #71.2: Active Gemini session (`5h: 60%` `Current Cycle` + `7d: 80%` `Pinned Baseline`, so `gemini.primaryWindow === '5h'`)
+        // while Claude/GPT has `7d: 20%` in `quotaWindowMode: 'tightest'` (`displayedOverlayWin === '7d'`):
+        // `sidecar71.buildOverlayPayload` exposes `7d`'s `Pinned Baseline` provenance, AND `cdp-overlay-main` never leaks `fallbackPool`'s `5h` provenance/badge!
+        const activeGemTraj = {
+            cascadeId: 'conv-gem-71',
+            title: 'Active Gemini Session',
+            stepCount: 4,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            requestedModel: 'MODEL_PLACEHOLDER_M535',
+            createdTime: '2026-12-04T05:50:00.000Z',
+            lastModifiedTime: '2026-12-04T05:55:00.000Z',
+        };
+        const activeGemUsage: ContextUsage = {
+            cascadeId: 'conv-gem-71',
+            title: 'Active Gemini Session',
+            model: 'MODEL_PLACEHOLDER_M535',
+            modelDisplayName: 'Gemini 4 Neon (XHigh)',
+            contextUsed: 48_000,
+            contextLimit: 512_000,
+            usagePercent: (48_000 / 512_000) * 100,
+            stepCount: 4,
+            lastModifiedTime: '2026-12-04T05:55:00.000Z',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            isEstimated: false,
+            totalOutputTokens: 1_200,
+            totalToolCallOutputTokens: 400,
+            imageGenStepCount: 0,
+            compressionDetected: false,
+            checkpointCompressionDrop: 0,
+            hasGaps: false,
+            createdTime: '2026-12-04T05:50:00.000Z',
+        };
+        const sidecar71 = createSidecarRuntimeProvider({
+            statePath: path.join(tmp, 'r71-cross-pool-tightest.json'),
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => clockMs,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => ({
+                    ok: true,
+                    configs: makeModelConfigs(0.60, 0.85),
+                    userInfo: { email: 'alice@corp.example', name: 'Alice Live', planName: 'Pro Plan', userTierName: 'Pro Tier', availableCredits: [] } as unknown as UserStatusInfo,
+                }),
+                fetchUserQuotaSummary: async () => ({
+                    groups: [
+                        {
+                            pool: 'gemini',
+                            displayName: 'Gemini Models',
+                            fiveHour: { bucketId: 'g-5h', window: 'five_hour', displayName: '5h', remainingFraction: 0.60, resetTime: RESET_5H, resetAt: Date.parse(RESET_5H) },
+                            weekly: { bucketId: 'g-7d', window: 'weekly', displayName: '7d', remainingFraction: 0.80, resetTime: RESET_7D, resetAt: Date.parse(RESET_7D) },
+                            buckets: [],
+                        },
+                        {
+                            pool: 'premium',
+                            displayName: 'Claude / GPT',
+                            fiveHour: { bucketId: 'p-5h', window: 'five_hour', displayName: '5h', remainingFraction: 0.85, resetTime: RESET_5H, resetAt: Date.parse(RESET_5H) },
+                            weekly: { bucketId: 'p-7d', window: 'weekly', displayName: '7d', remainingFraction: 0.20, resetTime: RESET_7D, resetAt: Date.parse(RESET_7D) },
+                            buckets: [],
+                        },
+                    ],
+                }),
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [activeGemTraj],
+                getContextUsage: async () => ({ ...activeGemUsage }),
+                fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
+                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
+                processActivity: async () => false,
+                fetchGM: async () => null,
+            },
+        });
+        seedCalibratedAccount(sidecar71.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
+        await sidecar71.pollNow(true);
+        await sidecar71.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '7d', impliedCapUsd: 250 });
+        await sidecar71.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true, quotaWindowMode: 'tightest' } });
+        const crossPoolTightest = sidecar71.buildOverlayPayload(clockMs);
+        expect(crossPoolTightest.tightestQuotaWindowTag).toBe('7d');
+        expect(crossPoolTightest.sessionQuotaProvenanceText).toContain('Pinned');
+        mixedHarness.handle.applyState(
+            {
+                ...crossPoolTightest,
+                estQuotaCapSummary: undefined,
+                sessionQuotaProvenanceText: undefined,
+                provenanceText: undefined,
+                sessionQuotaBaselineBadgeText: undefined,
+                baselineBadgeText: undefined,
+                quotaPools: [{
+                    poolKey: 'gemini',
+                    label: 'Gemini',
+                    remainingPct: 60,
+                    weeklyRemainingPct: 80,
+                    isCurrentSessionModel: true,
+                    primaryWindow: '5h',
+                    fiveHourValueText: '~$60.00 left / ~$100.00 est.',
+                    weeklyValueText: '~$200.00 left / ~$250.00 est.',
+                    provenanceText: 'Current Cycle',
+                    baselineBadgeText: 'Lower vs Baseline (-20%)',
+                }],
+            },
+            { appTopBarEnabled: true, appComposerRingEnabled: false },
+        );
+        const crossPoolCapRow = findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')[0];
+        expect(crossPoolCapRow).toBeDefined();
+        expect(crossPoolCapRow.textContent).toContain('~$200.00 left / ~$250.00 est.');
+        expect(crossPoolCapRow.textContent).not.toContain('Current Cycle');
+        expect(crossPoolCapRow.textContent).not.toContain('Lower vs Baseline');
+        await sidecar71.dispose();
+
         // 3. #53.12 & #53.13 in IDE (`extension.ts`)
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'r4-ide-closeout.json');
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);

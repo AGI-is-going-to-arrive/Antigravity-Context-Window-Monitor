@@ -4413,6 +4413,24 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 expect(rehyd.getActiveCycle(key)!.outputTokens).toBe(1_000);
             }
 
+            // Timestamp-only advance `#71.1`: equal tokens (`100 === 100`) on strict `$0` compacted `fold-target` with newer `timestampMs` (`t0 + 9_999`)
+            const hostBNewerTsSameTokens = QuotaCapEstimator.deserialize(baseMapped);
+            hostBNewerTsSameTokens.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 21_500,
+                calls: [{ callId: 'fold-target', costUsd: 0, isPriced: false, outputTokens: 100, timestampMs: t0 + 9_999, model: 'Gemini 4 Neon' }],
+            });
+            // Force `ledgerEntries['call:fold-target'].timestampMs = t0 + 9_999` on peer copy to verify timestamp-only delta into `__rollup__`
+            const rawNewerTs = hostBNewerTsSameTokens.serialize();
+            rawNewerTs.activeCycles['alice@corp.com|gemini|5h'].ledgerEntries['call:fold-target'].timestampMs = t0 + 9_999;
+            const mergedTsOnly = QuotaCapEstimator.deserialize(
+                mergeQuotaCapState3Way(baseMapped, hostAFoldedStrict.serialize(), rawNewerTs),
+            );
+            expect(mergedTsOnly.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.timestampMs).toBe(t0 + 9_999);
+            expect(mergedTsOnly.getActiveCycle(key)!.ledgerEntries.__rollup__?.timestampMs).toBeGreaterThanOrEqual(t0 + 9_999);
+
             // Both-folded `#69.1`: Host B ALSO compacts `fold-target` at `$18` + `1,000` outputTokens -> merge still keeps `$505` + `1,000` outputTokens!
             const hostBFoldedMapped = QuotaCapEstimator.deserialize(baseMapped);
             hostBFoldedMapped.observe({

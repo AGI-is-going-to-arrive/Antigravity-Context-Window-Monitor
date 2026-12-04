@@ -2877,17 +2877,17 @@ export function createSidecarRuntimeProvider(
         const estQuotaCapSummary = canExposeSessionCapSummary
             ? buildConciseOverlayQuotaCapSummary(overlayCapSummary, effectiveSessionCapPool)
             : undefined;
-        const sessionAnyEst = Boolean(
-            effectiveSessionCapPool
-            && ((sessionAllow5hUsd && effectiveSessionCapPool.fiveHour.projection.isEstimated)
-                || (sessionAllow7dUsd && effectiveSessionCapPool.weekly.projection.isEstimated)),
-        );
+        const selectedOverlayWinSummary = displayedOverlayWin === '7d'
+            ? effectiveSessionCapPool?.weekly
+            : effectiveSessionCapPool?.fiveHour;
+        const allowSelectedWinUsd = displayedOverlayWin === '7d' ? sessionAllow7dUsd : sessionAllow5hUsd;
+        const canExposeSelectedWinMeta = Boolean(allowSelectedWinUsd && selectedOverlayWinSummary?.projection.isEstimated);
         const session5hVal = sessionAllow5hUsd && effectiveSessionCapPool?.fiveHour.projection.isEstimated ? effectiveSessionCapPool.fiveHour.valueText : undefined;
         const sessionWeeklyVal = sessionAllow7dUsd && effectiveSessionCapPool?.weekly.projection.isEstimated ? effectiveSessionCapPool.weekly.valueText : undefined;
-        const sessionProv = sessionPrimaryAllowUsd && sessionAnyEst ? (effectiveSessionCapPool?.primary.provenanceLabel || undefined) : undefined;
-        const sessionBaseBadge = sessionPrimaryAllowUsd ? (effectiveSessionCapPool?.primary.baselineBadgeText || undefined) : undefined;
-        const sessionBaseTone = sessionBaseBadge ? effectiveSessionCapPool?.primary.baselineTone : undefined;
-        const sessionMixNote = sessionPrimaryAllowUsd ? (effectiveSessionCapPool?.primary.mixShiftNote || undefined) : undefined;
+        const sessionProv = canExposeSelectedWinMeta ? (selectedOverlayWinSummary?.provenanceLabel || undefined) : undefined;
+        const sessionBaseBadge = canExposeSelectedWinMeta ? (selectedOverlayWinSummary?.baselineBadgeText || undefined) : undefined;
+        const sessionBaseTone = sessionBaseBadge ? selectedOverlayWinSummary?.baselineTone : undefined;
+        const sessionMixNote = canExposeSelectedWinMeta ? (selectedOverlayWinSummary?.mixShiftNote || undefined) : undefined;
         const fontSizePreset = normalizeCdpOverlayFontSize(appSettings.cdpOverlayFontSize);
         const highContrast: boolean | 'auto' = appSettings.cdpOverlayHighContrast ? true : 'auto';
         const overlayDisplayLanguage: 'en' | 'zh' | 'both' = appSettings.languagePreference === 'both' ? 'both' : lang;

@@ -1041,7 +1041,7 @@ function applyMonotonicDeltaToCompactedCall(
     const dCr = Math.max(0, cand.cacheReadTokens - prev.cacheReadTokens);
     const dCw = Math.max(0, cand.cacheCreationTokens - prev.cacheCreationTokens);
     const upgradeUnpriced = prev.pricedCalls === 0 && cand.pricedCalls > 0;
-    if (dCost <= 0 && dIn <= 0 && dOut <= 0 && dCr <= 0 && dCw <= 0 && !upgradeUnpriced) {
+    if (dCost <= 0 && dIn <= 0 && dOut <= 0 && dCr <= 0 && dCw <= 0 && !upgradeUnpriced && cand.timestampMs <= prev.timestampMs) {
         return false;
     }
     prev.costUsd = Math.max(prev.costUsd, normalizeZero(cand.costUsd));
@@ -2812,7 +2812,7 @@ export class QuotaCapEstimator {
                                 outputTokens: outTok,
                                 cacheReadTokens: crTok,
                                 cacheCreationTokens: cwTok,
-                                timestampMs: hasValidCallTs ? Math.round(call.timestampMs!) : nowMs,
+                                timestampMs: hasValidCallTs ? Math.round(call.timestampMs!) : 0,
                                 dominantModel: modelName,
                             },
                         )) {

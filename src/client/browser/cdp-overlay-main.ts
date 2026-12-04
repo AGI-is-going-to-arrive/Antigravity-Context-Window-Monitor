@@ -675,23 +675,6 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const currentPool = findCurrentSessionPool(p);
         const pools = Array.isArray(p.quotaPools) ? (p.quotaPools as CdpOverlayQuotaPoolWithWindows[]) : [];
         const fallbackPool = currentPool || (pools.length > 0 ? pools[0] : null);
-        const prov = cleanNonEmptyText(p.sessionQuotaProvenanceText)
-            || cleanNonEmptyText(p.provenanceText)
-            || cleanNonEmptyText(fallbackPool && fallbackPool.provenanceText);
-        const baseBadge = cleanNonEmptyText(p.sessionQuotaBaselineBadgeText)
-            || cleanNonEmptyText(p.baselineBadgeText)
-            || cleanNonEmptyText(fallbackPool && fallbackPool.baselineBadgeText);
-        const subParts: string[] = [];
-        if (prov) { subParts.push(prov); }
-        if (baseBadge) { subParts.push(baseBadge); }
-        const subText = subParts.join(' · ');
-
-        const sess5h = cleanNonEmptyText(p.sessionQuota5hValueText)
-            || cleanNonEmptyText(p.fiveHourValueText)
-            || cleanNonEmptyText(fallbackPool && fallbackPool.fiveHourValueText);
-        const sess7d = cleanNonEmptyText(p.sessionQuotaWeeklyValueText)
-            || cleanNonEmptyText(p.weeklyValueText)
-            || cleanNonEmptyText(fallbackPool && fallbackPool.weeklyValueText);
         const rawWin = typeof p.quotaWindowMode === 'string' ? p.quotaWindowMode.trim().toLowerCase() : '';
         const effWin = rawWin === '7d'
             ? '7d'
@@ -704,6 +687,27 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                             ? '5h'
                             : ''))
                     : ''));
+        const fallbackWinMatches = !effWin
+            || !fallbackPool
+            || !fallbackPool.primaryWindow
+            || fallbackPool.primaryWindow === effWin;
+        const prov = cleanNonEmptyText(p.sessionQuotaProvenanceText)
+            || cleanNonEmptyText(p.provenanceText)
+            || (fallbackWinMatches ? cleanNonEmptyText(fallbackPool && fallbackPool.provenanceText) : '');
+        const baseBadge = cleanNonEmptyText(p.sessionQuotaBaselineBadgeText)
+            || cleanNonEmptyText(p.baselineBadgeText)
+            || (fallbackWinMatches ? cleanNonEmptyText(fallbackPool && fallbackPool.baselineBadgeText) : '');
+        const subParts: string[] = [];
+        if (prov) { subParts.push(prov); }
+        if (baseBadge) { subParts.push(baseBadge); }
+        const subText = subParts.join(' · ');
+
+        const sess5h = cleanNonEmptyText(p.sessionQuota5hValueText)
+            || cleanNonEmptyText(p.fiveHourValueText)
+            || cleanNonEmptyText(fallbackPool && fallbackPool.fiveHourValueText);
+        const sess7d = cleanNonEmptyText(p.sessionQuotaWeeklyValueText)
+            || cleanNonEmptyText(p.weeklyValueText)
+            || cleanNonEmptyText(fallbackPool && fallbackPool.weeklyValueText);
         const hasWeeklyReading = typeof p.sessionQuotaWeeklyPct === 'number'
             || pools.some(q => q && typeof q.weeklyRemainingPct === 'number');
         const has5hReading = typeof p.sessionQuota5hPct === 'number'
