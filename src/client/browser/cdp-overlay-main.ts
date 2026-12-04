@@ -39,7 +39,16 @@ interface CdpOverlayD9Marker {
     exceeded: boolean;
 }
 
+interface CdpOverlayQuotaPoolWithWindows extends CdpOverlayQuotaPoolItem {
+    fiveHourCompactValueText?: string;
+    weeklyCompactValueText?: string;
+    primaryWindow?: '5h' | '7d' | string;
+}
+
 interface CdpOverlayD9Payload extends CdpOverlayRuntimePayload {
+    tightestQuotaPoolKey?: string;
+    primaryCompactPoolKey?: string;
+    primaryCompactWindow?: '5h' | '7d' | string;
     cascadeId?: string | null;
     selectionRevision?: number;
     dataRevision?: number;
@@ -586,48 +595,79 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return badge;
     }
 
-    function findCurrentSessionPool(p: CdpOverlayRuntimePayload): CdpOverlayQuotaPoolItem | null {
+    function findCurrentSessionPool(p: CdpOverlayRuntimePayload): CdpOverlayQuotaPoolWithWindows | null {
         const pools = Array.isArray(p.quotaPools) ? p.quotaPools : [];
         for (let i = 0; i < pools.length; i++) {
             if (pools[i] && pools[i].isCurrentSessionModel) {
-                return pools[i];
+                return pools[i] as CdpOverlayQuotaPoolWithWindows;
             }
         }
         return null;
     }
 
+    function normalizeOverlayPoolKey(raw?: string): string {
+        return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    }
+
     function resolvePrimaryCompactQuotaValue(
-        p: CdpOverlayRuntimePayload,
+        p: CdpOverlayD9Payload,
+        selectedPool: CdpOverlayQuotaPoolWithWindows | null,
         effectiveWindow: '5h' | '7d' | null,
     ): string {
-        const direct = cleanNonEmptyText(p.primaryCompactValueText);
-        if (direct) { return direct; }
-        const currentPool = findCurrentSessionPool(p);
-        if (currentPool) {
-            const poolPrimary = cleanNonEmptyText(currentPool.primaryCompactValueText);
-            if (poolPrimary) { return poolPrimary; }
+        if (!effectiveWindow) {
+            return '';
         }
-        const pools = Array.isArray(p.quotaPools) ? p.quotaPools : [];
-        let bestPct: number | null = null;
-        let bestVal = '';
-        for (let i = 0; i < pools.length; i++) {
-            const pool = pools[i];
-            if (!pool) { continue; }
-            const cand = cleanNonEmptyText(pool.primaryCompactValueText);
-            if (!cand) { continue; }
-            const pct = effectiveWindow === '7d'
-                ? (typeof pool.weeklyRemainingPct === 'number' ? pool.weeklyRemainingPct : pool.remainingPct)
-                : (typeof pool.remainingPct === 'number' ? pool.remainingPct : pool.weeklyRemainingPct);
-            if (typeof pct === 'number' && Number.isFinite(pct)) {
-                if (bestPct === null || pct < bestPct) {
-                    bestPct = pct;
-                    bestVal = cand;
+        const pools = Array.isArray(p.quotaPools) ? (p.quotaPools as CdpOverlayQuotaPoolWithWindows[]) : [];
+        if (selectedPool) {
+            const exactWindowCompact = effectiveWindow === '7d'
+                ? cleanNonEmptyText(selectedPool.weeklyCompactValueText)
+                : cleanNonEmptyText(selectedPool.fiveHourCompactValueText);
+            if (exactWindowCompact) {
+                return exactWindowCompact;
+            }
+            const has5hDetail = Boolean(cleanNonEmptyText(selectedPool.fiveHourValueText) || cleanNonEmptyText(selectedPool.fiveHourCompactValueText));
+            const has7dDetail = Boolean(cleanNonEmptyText(selectedPool.weeklyValueText) || cleanNonEmptyText(selectedPool.weeklyCompactValueText));
+            const windowContradicted = (effectiveWindow === '7d' && has5hDetail && !has7dDetail)
+                || (effectiveWindow === '5h' && has7dDetail && !has5hDetail);
+            const poolPrimaryWin = selectedPool.primaryWindow === '7d'
+                ? '7d'
+                : (selectedPool.primaryWindow === '5h' ? '5h' : null);
+            if (!windowContradicted && (!poolPrimaryWin || poolPrimaryWin === effectiveWindow)) {
+                const poolPrimary = cleanNonEmptyText(selectedPool.primaryCompactValueText);
+                if (poolPrimary) {
+                    return poolPrimary;
                 }
-            } else if (!bestVal) {
-                bestVal = cand;
+            }
+            const direct = cleanNonEmptyText(p.primaryCompactValueText);
+            if (direct && !windowContradicted) {
+                const topPoolKey = normalizeOverlayPoolKey(p.primaryCompactPoolKey);
+                const selPoolKey = normalizeOverlayPoolKey(selectedPool.poolKey);
+                const topWin = p.primaryCompactWindow === '7d'
+                    ? '7d'
+                    : (p.primaryCompactWindow === '5h' ? '5h' : null);
+                if (topPoolKey) {
+                    if (topPoolKey === selPoolKey && (!topWin || topWin === effectiveWindow)) {
+                        return direct;
+                    }
+                } else if (
+                    (!topWin || topWin === effectiveWindow)
+                    && (pools.length <= 1 || selectedPool === findCurrentSessionPool(p))
+                ) {
+                    return direct;
+                }
+            }
+            // Strictly bound to selectedPool + effectiveWindow — NEVER fall back to another pool's $!
+            return '';
+        }
+        if (pools.length === 0) {
+            const topWin = p.primaryCompactWindow === '7d'
+                ? '7d'
+                : (p.primaryCompactWindow === '5h' ? '5h' : null);
+            if (!topWin || topWin === effectiveWindow) {
+                return cleanNonEmptyText(p.primaryCompactValueText);
             }
         }
-        return bestVal;
+        return '';
     }
 
     function resolveConciseQuotaCapSummary(p: CdpOverlayRuntimePayload): { valueText: string; subText: string } {
@@ -4095,33 +4135,74 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         applyObservationAttrs(state.topBarHost, ctxView, compactInfo.state);
 
         // Select active quota percentage & window tag honoring `quotaWindowMode` (5h / 7d / tightest) & `quotaDirectionMode` (remaining / used)
-        const sessionAndPools = (current: number | null | undefined, weekly: boolean): number | null => {
-            const valid = (pct: unknown): pct is number => typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct <= 100;
-            if (valid(current)) { return current; }
-            let lowest: number | null = null;
-            for (const pool of p.quotaPools || []) {
-                const pct = weekly ? pool.weeklyRemainingPct : pool.remainingPct;
-                if (valid(pct) && (lowest === null || pct < lowest)) { lowest = pct; }
+        const validPct = (pct: unknown): pct is number => typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct <= 100;
+        const currentSessionPool = findCurrentSessionPool(p);
+        const sessionAndPoolsWithOwner = (
+            current: number | null | undefined,
+            weekly: boolean,
+        ): { pct: number | null; pool: CdpOverlayQuotaPoolWithWindows | null } => {
+            if (validPct(current)) {
+                return { pct: current, pool: currentSessionPool };
             }
-            return lowest;
+            let lowest: number | null = null;
+            let lowestPool: CdpOverlayQuotaPoolWithWindows | null = null;
+            for (const rawPool of (p.quotaPools || []) as CdpOverlayQuotaPoolWithWindows[]) {
+                const pct = weekly ? rawPool.weeklyRemainingPct : rawPool.remainingPct;
+                if (validPct(pct) && (lowest === null || pct < lowest)) {
+                    lowest = pct;
+                    lowestPool = rawPool;
+                }
+            }
+            return { pct: lowest, pool: lowestPool };
+        };
+        const findAggregateTightestPool = (weekly: boolean): CdpOverlayQuotaPoolWithWindows | null => {
+            const pools = (p.quotaPools || []) as CdpOverlayQuotaPoolWithWindows[];
+            const explicitKey = normalizeOverlayPoolKey(p.tightestQuotaPoolKey);
+            if (explicitKey) {
+                for (let i = 0; i < pools.length; i++) {
+                    if (pools[i] && normalizeOverlayPoolKey(pools[i].poolKey) === explicitKey) {
+                        return pools[i];
+                    }
+                }
+            }
+            let bestPct: number | null = null;
+            let bestPool: CdpOverlayQuotaPoolWithWindows | null = null;
+            for (let i = 0; i < pools.length; i++) {
+                const pool = pools[i];
+                if (!pool) { continue; }
+                const pct = weekly ? pool.weeklyRemainingPct : pool.remainingPct;
+                if (validPct(pct) && (bestPct === null || pct < bestPct)) {
+                    bestPct = pct;
+                    bestPool = pool;
+                }
+            }
+            return bestPool;
         };
         const weeklyTag = p.tightestQuotaWindowTag === '7d' || p.tightestQuotaWindowTag === 'wk';
         const hasTaggedAggregate = typeof p.tightestQuotaPct === 'number' &&
             (weeklyTag || p.tightestQuotaWindowTag === '5h');
         const aggregateMode = qCfg.windowMode === 'tightest' && hasTaggedAggregate;
-        const p5 = aggregateMode ? (weeklyTag ? null : p.tightestQuotaPct)
-            : sessionAndPools(p.sessionQuota5hPct, false);
-        const p7 = aggregateMode ? (weeklyTag ? p.tightestQuotaPct : null)
-            : sessionAndPools(p.sessionQuotaWeeklyPct, true);
+        const aggPool = aggregateMode ? findAggregateTightestPool(weeklyTag) : null;
+        const cand5h = aggregateMode
+            ? { pct: weeklyTag ? null : p.tightestQuotaPct!, pool: weeklyTag ? null : aggPool }
+            : sessionAndPoolsWithOwner(p.sessionQuota5hPct, false);
+        const cand7d = aggregateMode
+            ? { pct: weeklyTag ? p.tightestQuotaPct! : null, pool: weeklyTag ? aggPool : null }
+            : sessionAndPoolsWithOwner(p.sessionQuotaWeeklyPct, true);
+        const p5 = cand5h.pct;
+        const p7 = cand7d.pct;
         const selectedQuota = projectQuotaDisplay({
             windowMode: qCfg.windowMode, directionMode: qCfg.directionMode,
             window5h: { remainingFraction: typeof p5 === 'number' ? p5 / 100 : null },
             window7d: { remainingFraction: typeof p7 === 'number' ? p7 / 100 : null },
         });
+        const selectedPool = selectedQuota.effectiveWindow === '7d'
+            ? cand7d.pool
+            : (selectedQuota.effectiveWindow === '5h' ? cand5h.pool : null);
         const selectedRemPct = selectedQuota.remainingPct;
         const displayQuotaPct = selectedQuota.displayPct;
         const compactQuotaVal = p.showQuotaValue === true
-            ? resolvePrimaryCompactQuotaValue(p, selectedQuota.effectiveWindow)
+            ? resolvePrimaryCompactQuotaValue(p, selectedPool, selectedQuota.effectiveWindow)
             : '';
         if (selectedRemPct !== null && displayQuotaPct !== null) {
             r.qRing.arc.setAttribute('stroke-dashoffset', (MINI_CIRC * (1 - displayQuotaPct / 100)).toFixed(2));

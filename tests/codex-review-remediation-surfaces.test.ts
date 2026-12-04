@@ -1,0 +1,1931 @@
+/**
+ * Codex Adversarial Review Remediation — Surfaces Regression Suite
+ *
+ * Covers every assigned P1 & P2 surface finding from board post #31:
+ *  - #4  (P1): IDE Account Switch writes Account B's quota into Account B's series (never Account A's)
+ *  - #5  (P1): SEC-04 privacy redaction across `calibrateIdeAgyUsage`, IDE Webview calibration replies,
+ *              pre-populated `snap.quotaCapsByPool` before masking `AccountSnapshot.email`, and omitting
+ *              raw `lastQuotaCapEstimator` from masked panel state
+ *  - #11 (P1): `agy usage` `(launchAccount, lsGeneration)` race guard + `unverified_cli` end-to-end scope
+ *              + Pin/Unpin baseline scope parity + separate unverified CLI quota summary
+ *  - #12 (P2): Sidecar `computeDataSignature` idle 5s poll stability (`304` / `unchanged: true`, zero `dataRevision` thrash)
+ *  - #14 (P2): Calendar JSON & Markdown exports include `quotaPoolCaps` (including `selectedDates` paths)
+ *  - #18 (P2): Settings backup allowlist (`showQuotaValue`, `statusBarShowQuotaValue`) + `cfg.inspect`
+ *              honoring explicit `statusBar.showQuotaValue = false`
+ *  - #19 (P2): CDP Overlay `quotaPill` & `agy-statusline` bind `$` strictly to the same pool & window (`5h` vs `7d`)
+ *  - #20 (P2): IDE StatusBar tooltip enforces `<= 20` total Markdown lines (counting `---` dividers & blank lines)
+ *              across `compact`, `auto`, and `full` densities and `'en' | 'zh' | 'both'`
+ *  - #21 (P2): Out-of-range `settledAtMs` (`1e20`, `Infinity`, `NaN`) never throws `RangeError`
+ *  - #22 (P2): App Sidecar inactive account selection never mixes active live `configs`/`quotaSummary` +
+ *              IDE Webview explicit `pinQuotaCapBaselineResult` rollback on failed pin
+ *  - #23 (P2): Epoch-0 / pre-2000 timestamps rejected as `'—'`/`null`, single-escaped invalid ISO in rich
+ *              tooltips, non-duplicated `'both'` bilingual rich-tip slots, and `配额` glossary compliance
+ */
+
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as vscode from 'vscode';
+
+import { buildAccountStatusPanel, type AccountSnapshot } from '../src/activity-panel';
+import {
+    CDP_COMPOSER_HOST_ID,
+    CDP_RUNTIME_GLOBAL_KEY,
+    CDP_TOPBAR_HOST_ID,
+    getComposerOverlayCss,
+    getTopBarOverlayCss,
+} from '../src/app/cdp-overlay-assets';
+import { createSidecarRuntimeProvider } from '../src/app/sidecar-runtime';
+import { createSidecarHandler } from '../src/app/sidecar-server';
+import {
+    buildSettingsBackupJson,
+    parseAndValidateSettingsBackup,
+    PORTABLE_SETTINGS_ALLOWLIST,
+} from '../src/app/sidecar-types';
+import * as backendConnection from '../src/backend-connection';
+import { formatStatusLine, type AgyStatusLinePayload } from '../src/cli/agy-statusline-entry';
+import { mountCdpOverlayRuntime } from '../src/client/browser/cdp-overlay-main';
+import type {
+    CdpOverlayGlobalHandle,
+    CdpOverlayRuntimePayload,
+} from '../src/client/browser/cdp-overlay-types';
+import { mountWebviewClient } from '../src/client/browser/webview-main';
+import {
+    createAgyUsageCliRunner,
+    UNVERIFIED_CLI_ACCOUNT_KEY,
+    type AgyUsageCliRunner,
+    type AgyUsageRunOptions,
+    type AgyUsageRunResult,
+} from '../src/core/agy-usage-cli';
+import {
+    QUOTA_CAP_DISCLAIMER_EN,
+    QUOTA_CAP_DISCLAIMER_ZH,
+    QuotaCapEstimator,
+    type QuotaCapPersistedState,
+} from '../src/core/quota-cap-estimator';
+import { DailyStore, type DailyStoreState } from '../src/daily-store';
+import type { LSInfo } from '../src/discovery';
+import { DurableState } from '../src/durable-state';
+import {
+    activate,
+    applyLiveModelStatus,
+    calibrateIdeAgyUsage,
+    deactivate,
+    getIdeQuotaCapEstimator,
+    getIdeQuotaCapSummary,
+    pinIdeQuotaCapBaseline,
+    resolveIdeEffectiveShowQuotaValue,
+    resolveIdeQuotaCapAccountKey,
+    setIdeAgyUsageRunnerForTesting,
+    unpinIdeQuotaCapBaseline,
+} from '../src/extension';
+import type { GMCallEntry, GMConversationData, GMSummary } from '../src/gm/types';
+import { setLanguage, setLanguageInMemory } from '../src/i18n';
+import type { FullUserStatus, ModelConfig, UserQuotaSummary, UserStatusInfo } from '../src/models';
+import { buildQuotaCapUiSummary } from '../src/monitor-overview';
+import { StatusBarManager, TOOLTIP_MAX_CHARS, TOOLTIP_MAX_LINES } from '../src/statusbar';
+import * as trackerModule from '../src/tracker';
+import type { ContextUsage, TrajectorySummary } from '../src/tracker';
+import { buildChatHistoryTabContent } from '../src/webview-chat-history-tab';
+import { CANONICAL_MAIN_TABS } from '../src/webview-document';
+import {
+    formatDateTimeParts,
+    formatFullDateMinute,
+    formatFullDateTime,
+    formatShortTime,
+    formatTime,
+} from '../src/webview-helpers';
+import { showMonitorPanel, updateMonitorPanel } from '../src/webview-panel';
+import { buildModelQuotaGrid } from '../src/webview-profile-tab';
+import { getScript } from '../src/webview-script';
+
+// ─── Shared Fixtures & Helpers ───────────────────────────────────────────────
+
+const REF_NOW = Date.parse('2026-12-04T06:00:00.000Z');
+const RESET_5H = '2026-12-04T10:00:00.000Z';
+const RESET_7D = '2026-12-10T06:00:00.000Z';
+
+function makeTempDir(): string {
+    return fs.mkdtempSync(path.join(os.tmpdir(), 'acm-codex-surfaces-'));
+}
+
+function makeVscodeContext(): vscode.ExtensionContext {
+    (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
+    const gs = new Map<string, unknown>();
+    const ws = new Map<string, unknown>();
+    return {
+        subscriptions: [],
+        extensionPath: path.resolve(__dirname, '..'),
+        extensionUri: vscode.Uri.file(path.resolve(__dirname, '..')),
+        globalState: {
+            get: <T>(k: string, d?: T) => (gs.has(k) ? gs.get(k) : d) as T,
+            update: async (k: string, v: unknown) => { gs.set(k, v); },
+            keys: () => [...gs.keys()],
+        },
+        workspaceState: {
+            get: <T>(k: string, d?: T) => (ws.has(k) ? ws.get(k) : d) as T,
+            update: async (k: string, v: unknown) => { ws.set(k, v); },
+            keys: () => [...ws.keys()],
+        },
+    } as unknown as vscode.ExtensionContext;
+}
+
+function makeAgyUsageCliStdout(gemini5h: number, gemini7d = 0.90, premium5h?: number, premium7d?: number): string {
+    const groups: Array<Record<string, unknown>> = [
+        {
+            name: 'Gemini Models',
+            buckets: [
+                {
+                    id: 'gemini-5h',
+                    name: 'Five Hour Limit Remaining',
+                    window: '5h',
+                    remaining_fraction: gemini5h,
+                    reset_time: gemini5h === 1 ? '1970-01-01T00:00:00Z' : RESET_5H,
+                },
+                {
+                    id: 'gemini-weekly',
+                    name: 'Weekly Limit Remaining',
+                    window: 'weekly',
+                    remaining_fraction: gemini7d,
+                    reset_time: gemini7d === 1 ? '1970-01-01T00:00:00Z' : RESET_7D,
+                },
+            ],
+        },
+    ];
+    if (premium5h !== undefined || premium7d !== undefined) {
+        const p5 = premium5h ?? 0.90;
+        const p7 = premium7d ?? 0.88;
+        groups.push({
+            name: 'Claude and GPT models',
+            buckets: [
+                {
+                    id: '3p-5h',
+                    name: 'Five Hour Limit Remaining',
+                    window: '5h',
+                    remaining_fraction: p5,
+                    reset_time: p5 === 1 ? '1970-01-01T00:00:00Z' : RESET_5H,
+                },
+                {
+                    id: '3p-7d',
+                    name: 'Weekly Limit Remaining',
+                    window: 'weekly',
+                    remaining_fraction: p7,
+                    reset_time: p7 === 1 ? '1970-01-01T00:00:00Z' : RESET_7D,
+                },
+            ],
+        });
+    }
+    return JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+            name: 'usage',
+            data: { groups },
+        },
+    });
+}
+
+function makeSeededDailyStoreState(days: string[], accountEmail: string, surface: 'app' | 'ide'): DailyStoreState {
+    const records: DailyStoreState['records'] = {};
+    for (const day of days) {
+        records[day] = {
+            date: day,
+            cycles: [{
+                startTime: `${day}T08:00:00.000Z`,
+                endTime: `${day}T13:00:00.000Z`,
+                totalReasoning: 4,
+                totalToolCalls: 8,
+                totalErrors: 0,
+                totalInputTokens: 10_000,
+                totalOutputTokens: 2_000,
+                estSteps: 12,
+                modelNames: ['Gemini 4 Neon'],
+                gmTotalCalls: 4,
+                gmTotalCredits: 0,
+                gmTotalTokens: 12_000,
+                gmTotalAllTokens: 42_000,
+                gmTotalCacheRead: 30_000,
+                estimatedCost: 1.25,
+                accountEmail,
+                surface,
+            }],
+        };
+    }
+    return { version: 1, records };
+}
+
+function makeModelConfigs(geminiFrac = 0.85, premiumFrac = 0.90): ModelConfig[] {
+    return [
+        {
+            model: 'MODEL_PLACEHOLDER_M535',
+            modelId: 'gemini-4-neon',
+            label: 'Gemini 4 Neon (XHigh)',
+            supportsImages: true,
+            allowedTiers: ['TEAMS_TIER_PRO'],
+            quotaInfo: { remainingFraction: geminiFrac, resetTime: RESET_5H },
+        },
+        {
+            model: 'MODEL_PLACEHOLDER_M401',
+            modelId: 'claude-opus-5-5',
+            label: 'Claude Opus 5.5 (Medium)',
+            supportsImages: true,
+            allowedTiers: ['TEAMS_TIER_PRO'],
+            quotaInfo: { remainingFraction: premiumFrac, resetTime: RESET_5H },
+        },
+    ];
+}
+
+function makeQuotaSummary(gemini5h = 0.85, gemini7d = 0.92, premium5h = 0.90, premium7d = 0.88): UserQuotaSummary {
+    return {
+        groups: [
+            {
+                pool: 'gemini',
+                displayName: 'Gemini Models',
+                fiveHour: {
+                    bucketId: 'gemini-5h',
+                    window: '5h',
+                    displayName: '5-Hour',
+                    remainingFraction: gemini5h,
+                    resetTime: RESET_5H,
+                    resetAt: Date.parse(RESET_5H),
+                },
+                weekly: {
+                    bucketId: 'gemini-7d',
+                    window: 'weekly',
+                    displayName: 'Weekly',
+                    remainingFraction: gemini7d,
+                    resetTime: RESET_7D,
+                    resetAt: Date.parse(RESET_7D),
+                },
+                buckets: [],
+            },
+            {
+                pool: 'premium',
+                displayName: 'Claude and GPT models',
+                fiveHour: {
+                    bucketId: '3p-5h',
+                    window: '5h',
+                    displayName: '5-Hour',
+                    remainingFraction: premium5h,
+                    resetTime: RESET_5H,
+                    resetAt: Date.parse(RESET_5H),
+                },
+                weekly: {
+                    bucketId: '3p-7d',
+                    window: 'weekly',
+                    displayName: 'Weekly',
+                    remainingFraction: premium7d,
+                    resetTime: RESET_7D,
+                    resetAt: Date.parse(RESET_7D),
+                },
+                buckets: [],
+            },
+        ],
+    };
+}
+
+function seedCalibratedAccount(est: QuotaCapEstimator, account: string, pool: string, capUsd: number): void {
+    const ep = Date.parse(RESET_5H);
+    est.observe({
+        account,
+        pool,
+        window: '5h',
+        remainingFraction: 1.0,
+        resetEpoch: ep,
+        isFreshReset: true,
+        observedAtMs: REF_NOW - 1_800_000,
+    });
+    est.observe({
+        account,
+        pool,
+        window: '5h',
+        remainingFraction: 0.90,
+        resetEpoch: ep,
+        observedAtMs: REF_NOW - 600_000,
+        costUsdDelta: capUsd * 0.10,
+        localCallCount: 5,
+        inputTokensDelta: 20_000,
+        cacheReadTokensDelta: 80_000,
+        outputTokensDelta: 4_000,
+        dominantModelHint: 'gemini-4-neon',
+    });
+}
+
+// ─── Minimal Trusted-Types DOM Harness for CDP Overlay ───────────────────────
+
+type RectLike = { top: number; left: number; right: number; bottom: number; width: number; height: number };
+
+class SafeOverlayEl {
+    readonly nodeType = 1;
+    readonly tagName: string;
+    id = '';
+    className = '';
+    private _text = '';
+    parentNode: SafeOverlayEl | null = null;
+    childNodes: Array<SafeOverlayEl | SafeOverlayText> = [];
+    shadowRoot: SafeOverlayEl | null = null;
+    attributes = new Map<string, string>();
+    style: Record<string, string> = {};
+    listeners = new Map<string, Array<(ev: unknown) => void>>();
+    type = '';
+    hidden = false;
+    offsetWidth = 420;
+    offsetHeight = 320;
+    _rect: RectLike | null = null;
+    _popoverOpen = false;
+
+    constructor(tag: string) { this.tagName = tag.toUpperCase(); }
+    get textContent(): string {
+        return this.childNodes.length === 0 ? this._text : this.childNodes.map(n => n.textContent).join('');
+    }
+    set textContent(v: string) { this.childNodes = []; this._text = v == null ? '' : String(v); }
+    get parentElement() { return this.parentNode; }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get firstElementChild(): SafeOverlayEl | null {
+        for (const n of this.childNodes) { if (n.nodeType === 1) { return n as SafeOverlayEl; } }
+        return null;
+    }
+    get nextSibling() {
+        if (!this.parentNode) { return null; }
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+    }
+    get isConnected(): boolean {
+        let cur: SafeOverlayEl | null = this;
+        while (cur) { if (cur.tagName === 'BODY' || cur.tagName === 'HTML') { return true; } cur = cur.parentNode; }
+        return false;
+    }
+    get classList() {
+        const self = this;
+        const list = () => self.className.split(/\s+/).filter(Boolean);
+        return {
+            add: (...ns: string[]) => { const s = new Set(list()); for (const n of ns) { if (n) { s.add(n); } } self.className = [...s].join(' '); },
+            remove: (...ns: string[]) => { const s = new Set(list()); for (const n of ns) { s.delete(n); } self.className = [...s].join(' '); },
+            toggle: (n: string, f?: boolean) => { const s = new Set(list()); const nx = f !== undefined ? f : !s.has(n); if (nx) { s.add(n); } else { s.delete(n); } self.className = [...s].join(' '); return nx; },
+            contains: (n: string) => list().includes(n),
+        };
+    }
+    appendChild<T extends SafeOverlayEl | SafeOverlayText>(c: T): T {
+        if (c.parentNode) { c.parentNode.removeChild(c); }
+        this._text = ''; c.parentNode = this; this.childNodes.push(c); return c;
+    }
+    insertBefore<T extends SafeOverlayEl | SafeOverlayText>(c: T, ref: SafeOverlayEl | SafeOverlayText | null): T {
+        if (c.parentNode) { c.parentNode.removeChild(c); }
+        this._text = ''; c.parentNode = this;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx < 0) { this.childNodes.push(c); } else { this.childNodes.splice(idx, 0, c); }
+        return c;
+    }
+    removeChild<T extends SafeOverlayEl | SafeOverlayText>(c: T): T {
+        const idx = this.childNodes.indexOf(c);
+        if (idx >= 0) { this.childNodes.splice(idx, 1); }
+        c.parentNode = null; return c;
+    }
+    setAttribute(n: string, v: string) {
+        if (n === 'id') { this.id = v; }
+        if (n === 'class') { this.className = v; }
+        this.attributes.set(n, String(v));
+    }
+    getAttribute(n: string) {
+        if (n === 'id') { return this.id || null; }
+        if (n === 'class') { return this.className || null; }
+        return this.attributes.get(n) ?? null;
+    }
+    removeAttribute(n: string) {
+        if (n === 'id') { this.id = ''; }
+        if (n === 'class') { this.className = ''; }
+        this.attributes.delete(n);
+    }
+    attachShadow() { this.shadowRoot = new SafeOverlayEl('#shadow-root'); return this.shadowRoot; }
+    showPopover() { this._popoverOpen = true; }
+    hidePopover() { this._popoverOpen = false; }
+    matches(sel: string) { return sel === ':popover-open' ? this._popoverOpen : false; }
+    addEventListener(t: string, fn: (ev: unknown) => void) { const a = this.listeners.get(t) ?? []; a.push(fn); this.listeners.set(t, a); }
+    removeEventListener(t: string, fn: (ev: unknown) => void) {
+        const a = this.listeners.get(t);
+        if (a) { const i = a.indexOf(fn); if (i >= 0) { a.splice(i, 1); } }
+    }
+    getBoundingClientRect(): RectLike { return this._rect ?? { top: 8, left: 900, right: 1180, bottom: 32, width: 280, height: 24 }; }
+    contains(other: SafeOverlayEl | SafeOverlayText | null): boolean {
+        let cur: SafeOverlayEl | SafeOverlayText | null = other;
+        while (cur) { if (cur === this) { return true; } cur = cur.parentNode; }
+        return false;
+    }
+}
+
+class SafeOverlayText {
+    readonly nodeType = 3;
+    parentNode: SafeOverlayEl | null = null;
+    textContent: string;
+    constructor(t: string) { this.textContent = String(t); }
+}
+
+function findOverlayEls(root: SafeOverlayEl | null, pred: (el: SafeOverlayEl) => boolean): SafeOverlayEl[] {
+    const out: SafeOverlayEl[] = [];
+    const walk = (n: SafeOverlayEl | null) => {
+        if (!n) { return; }
+        if (pred(n)) { out.push(n); }
+        for (const c of n.childNodes) { if (c.nodeType === 1) { walk(c as SafeOverlayEl); } }
+    };
+    walk(root);
+    return out;
+}
+
+function createOverlayHarness() {
+    const html = new SafeOverlayEl('html');
+    const body = new SafeOverlayEl('body');
+    html.appendChild(body);
+    const topToolbar = new SafeOverlayEl('div');
+    topToolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+    topToolbar._rect = { top: 6, left: 180, right: 1400, bottom: 34, width: 1220, height: 28 };
+    body.appendChild(topToolbar);
+
+    const matchSingle = (el: SafeOverlayEl, sel: string): boolean => {
+        const s = sel.trim();
+        const attrM = s.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
+        if (attrM) { const v = el.getAttribute(attrM[1]); return attrM[2] !== undefined ? v === attrM[2] : v !== null; }
+        if (s.startsWith('.')) { return el.classList.contains(s.slice(1)); }
+        if (s.startsWith('#')) { return el.id === s.slice(1); }
+        return el.tagName === s.toUpperCase();
+    };
+    const queryAll = (root: SafeOverlayEl, sel: string) => {
+        const parts = sel.split(',').map(p => p.trim()).filter(Boolean);
+        return findOverlayEls(root, el => el !== root && parts.some(p => matchSingle(el, p)));
+    };
+    const doc = {
+        documentElement: html,
+        body,
+        activeElement: body,
+        createElement: (t: string) => new SafeOverlayEl(t),
+        createElementNS: (_ns: string, t: string) => new SafeOverlayEl(t),
+        createTextNode: (t: string) => new SafeOverlayText(t),
+        getElementById: (id: string) => findOverlayEls(html, el => el.id === id)[0] ?? null,
+        querySelector: (s: string) => queryAll(html, s)[0] ?? null,
+        querySelectorAll: (s: string) => queryAll(html, s),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    };
+    const win: Record<string, unknown> = {
+        innerWidth: 1440,
+        innerHeight: 900,
+        location: { origin: 'vscode-file://vscode-app', href: 'vscode-file://vscode-app/index.html' },
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', backgroundColor: 'rgb(18, 20, 26)' }),
+        matchMedia: () => ({ matches: false }),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    };
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0', platform: 'MacIntel' });
+
+    mountCdpOverlayRuntime({
+        globalKey: CDP_RUNTIME_GLOBAL_KEY,
+        scriptVersion: '1.18.4',
+        buildId: 'test-surfaces-remediation',
+        composerHostId: CDP_COMPOSER_HOST_ID,
+        topBarHostId: CDP_TOPBAR_HOST_ID,
+        composerCss: getComposerOverlayCss(),
+        topBarCss: getTopBarOverlayCss(),
+    });
+    return {
+        doc,
+        handle: win[CDP_RUNTIME_GLOBAL_KEY] as CdpOverlayGlobalHandle,
+        getQuotaPill: () => {
+            const topHost = doc.getElementById(CDP_TOPBAR_HOST_ID)!;
+            return findOverlayEls(topHost.shadowRoot, el => el.getAttribute('data-view') === 'quota')[0];
+        },
+    };
+}
+
+// ─── Minimal Webview Client DOM Harness ──────────────────────────────────────
+
+class MiniWebviewEl {
+    tagName: string;
+    attrs = new Map<string, string>();
+    dataset: Record<string, string> = {};
+    children: MiniWebviewEl[] = [];
+    parentElement: MiniWebviewEl | null = null;
+    listeners = new Map<string, Array<(e: any) => void>>();
+    style: Record<string, any> = { setProperty: () => {} };
+    hidden = false;
+    disabled = false;
+    checked = false;
+    open = false;
+    value = '';
+    defaultValue = '';
+    type = '';
+    scrollTop = 0;
+    scrollWidth = 100;
+    clientWidth = 100;
+    offsetHeight = 48;
+    private _text = '';
+    private _html = '';
+
+    constructor(tag: string, public doc: MiniWebviewDoc) { this.tagName = tag.toUpperCase(); }
+    get id() { return this.attrs.get('id') || ''; }
+    set id(v: string) { this.setAttribute('id', v); }
+    get className() { return this.attrs.get('class') || ''; }
+    set className(v: string) { this.setAttribute('class', v); }
+    get textContent(): string {
+        return this.children.length > 0 ? this.children.map(c => c.textContent).join('') : this._text;
+    }
+    set textContent(v: string) { this._text = String(v ?? ''); this.children = []; }
+    get innerHTML() { return this._html; }
+    set innerHTML(v: string) { this._html = String(v ?? ''); this.children = []; }
+    get classList() {
+        const self = this;
+        const set = () => new Set((self.getAttribute('class') || '').split(/\s+/).filter(Boolean));
+        const write = (s: Set<string>) => self.setAttribute('class', [...s].join(' '));
+        return {
+            add: (...ts: string[]) => { const s = set(); for (const t of ts) { if (t) { s.add(t); } } write(s); },
+            remove: (...ts: string[]) => { const s = set(); for (const t of ts) { s.delete(t); } write(s); },
+            contains: (t: string) => set().has(t),
+            toggle: (t: string, f?: boolean) => { const s = set(); const nx = f !== undefined ? f : !s.has(t); if (nx) { s.add(t); } else { s.delete(t); } write(s); return nx; },
+        };
+    }
+    setAttribute(k: string, v: string) {
+        const s = String(v);
+        this.attrs.set(k, s);
+        if (k === 'hidden') { this.hidden = true; }
+        if (k === 'disabled') { this.disabled = true; }
+        if (k.startsWith('data-')) {
+            this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = s;
+        }
+    }
+    getAttribute(k: string) { return this.attrs.has(k) ? this.attrs.get(k)! : null; }
+    hasAttribute(k: string) { return this.attrs.has(k); }
+    removeAttribute(k: string) {
+        this.attrs.delete(k);
+        if (k === 'hidden') { this.hidden = false; }
+        if (k === 'disabled') { this.disabled = false; }
+    }
+    appendChild(c: MiniWebviewEl) { c.parentElement = this; this.children.push(c); return c; }
+    removeChild(c: MiniWebviewEl) {
+        const i = this.children.indexOf(c);
+        if (i >= 0) { this.children.splice(i, 1); c.parentElement = null; }
+        return c;
+    }
+    remove() { this.parentElement?.removeChild(this); }
+    contains(o: MiniWebviewEl | null): boolean {
+        let cur = o;
+        while (cur) { if (cur === this) { return true; } cur = cur.parentElement; }
+        return false;
+    }
+    focus() { this.doc.activeElement = this; }
+    scrollIntoView() {}
+    addEventListener(t: string, fn: (e: any) => void) { const a = this.listeners.get(t) || []; a.push(fn); this.listeners.set(t, a); }
+    removeEventListener(t: string, fn: (e: any) => void) {
+        const a = this.listeners.get(t);
+        if (a) { const i = a.indexOf(fn); if (i >= 0) { a.splice(i, 1); } }
+    }
+    matches(selector: string): boolean {
+        return selector.split(',').map(s => s.trim()).filter(Boolean).some(part => this.matchSimple(part));
+    }
+    private matchSimple(sel: string): boolean {
+        let rest = sel.trim();
+        const tagM = /^([a-z0-9]+)/i.exec(rest);
+        if (tagM) { if (this.tagName !== tagM[1].toUpperCase()) { return false; } rest = rest.slice(tagM[0].length); }
+        while (rest.length > 0) {
+            if (rest.startsWith('#')) {
+                const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
+                if (!m || this.id !== m[1]) { return false; }
+                rest = rest.slice(m[0].length);
+            } else if (rest.startsWith('.')) {
+                const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+                if (!m || !this.classList.contains(m[1])) { return false; }
+                rest = rest.slice(m[0].length);
+            } else if (rest.startsWith('[')) {
+                const m = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/.exec(rest);
+                if (!m) { return false; }
+                const v = this.getAttribute(m[1]);
+                if (m[2] !== undefined ? v !== m[2] : v === null) { return false; }
+                rest = rest.slice(m[0].length);
+            } else { return false; }
+        }
+        return true;
+    }
+    closest(s: string): MiniWebviewEl | null {
+        let cur: MiniWebviewEl | null = this;
+        while (cur) { if (cur.matches(s)) { return cur; } cur = cur.parentElement; }
+        return null;
+    }
+    querySelectorAll(s: string): MiniWebviewEl[] {
+        const out: MiniWebviewEl[] = [];
+        const walk = (n: MiniWebviewEl) => {
+            for (const c of n.children) { if (c.matches(s)) { out.push(c); } walk(c); }
+        };
+        walk(this);
+        return out;
+    }
+    querySelector(s: string): MiniWebviewEl | null { return this.querySelectorAll(s)[0] || null; }
+    dispatch(type: string): void {
+        const ev = { type, target: this, preventDefault: () => {}, stopPropagation: () => {} };
+        let cur: MiniWebviewEl | null = this;
+        while (cur) {
+            for (const fn of cur.listeners.get(type) || []) { fn(ev); }
+            cur = cur.parentElement;
+        }
+        for (const fn of this.doc.listeners.get(type) || []) { fn(ev); }
+    }
+}
+
+class MiniWebviewDoc {
+    documentElement: MiniWebviewEl;
+    body: MiniWebviewEl;
+    activeElement: MiniWebviewEl | null = null;
+    listeners = new Map<string, Array<(e: any) => void>>();
+    constructor() {
+        this.documentElement = new MiniWebviewEl('html', this);
+        this.body = new MiniWebviewEl('body', this);
+        this.documentElement.appendChild(this.body);
+    }
+    createElement(tag: string) { return new MiniWebviewEl(tag, this); }
+    getElementById(id: string) { return this.documentElement.querySelector(`#${id}`); }
+    querySelector(s: string) { return this.documentElement.querySelector(s); }
+    querySelectorAll(s: string) { return this.documentElement.querySelectorAll(s); }
+    addEventListener(t: string, fn: (e: any) => void) { const a = this.listeners.get(t) || []; a.push(fn); this.listeners.set(t, a); }
+    removeEventListener(t: string, fn: (e: any) => void) {
+        const a = this.listeners.get(t);
+        if (a) { const i = a.indexOf(fn); if (i >= 0) { a.splice(i, 1); } }
+    }
+}
+
+// ─── Regression Tests ────────────────────────────────────────────────────────
+
+describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #14, #18, #19, #20, #21, #22, #23)', () => {
+    const tmpDirs: string[] = [];
+    const panelDisposers: Array<() => void> = [];
+    const origStateEnv = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
+
+    afterEach(async () => {
+        for (const disposePanel of panelDisposers.splice(0, panelDisposers.length)) {
+            try { disposePanel(); } catch { /* ignore */ }
+        }
+        try { await deactivate(); } catch { /* ignore if not active */ }
+        setIdeAgyUsageRunnerForTesting(null, undefined);
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        setLanguageInMemory('en');
+        if (origStateEnv === undefined) {
+            delete process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
+        } else {
+            process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = origStateEnv;
+        }
+        for (const dir of tmpDirs.splice(0, tmpDirs.length)) {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+    });
+
+    it('#4 (P1): IDE account switch updates cachedUserInfo before observing quota caps and never writes Account B into Account A series', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'state-v1.json');
+
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
+        await activate(makeVscodeContext());
+
+        // Account A observed at 90%
+        expect(applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.90, 0.95),
+            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        })).toBe(true);
+
+        const aliceBeforeSwitch = getIdeQuotaCapEstimator().getActiveCycle({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        });
+        expect(aliceBeforeSwitch?.monotonicFraction).toBeCloseTo(0.90, 5);
+
+        // Switch immediately to Account B at 35% -> must record into Bob's series, NEVER Alice's!
+        expect(applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.35, 0.40),
+            userInfo: { email: 'bob@corp.example', name: 'Bob', planName: 'Ultra', userTierName: 'Ultra' } as UserStatusInfo,
+        })).toBe(true);
+
+        const aliceAfterSwitch = getIdeQuotaCapEstimator().getActiveCycle({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        });
+        const bobAfterSwitch = getIdeQuotaCapEstimator().getActiveCycle({
+            account: 'bob@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        });
+        expect(aliceAfterSwitch?.monotonicFraction).toBeCloseTo(0.90, 5);
+        expect(bobAfterSwitch?.monotonicFraction).toBeCloseTo(0.35, 5);
+    });
+
+    it('#5 (P1 — SEC-04): masks estimatorAccountKey in calibrateIdeAgyUsage + IDE Webview replies and renders cached account caps without leaking raw emails', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'state-sec04.json');
+
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
+        const runner = createAgyUsageCliRunner({
+            binaryPath: '/usr/local/bin/agy',
+            execFileImpl: (_f, _a, _o, cb) => {
+                cb(null, makeAgyUsageCliStdout(0.80, 0.90), '');
+            },
+        });
+        setIdeAgyUsageRunnerForTesting(runner, false);
+        await activate(makeVscodeContext());
+
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.85, 0.90),
+            userInfo: { email: 'alice.secret@corp.example', name: 'Alice Secret', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        });
+
+        // Direct call to calibrateIdeAgyUsage() defaults fail-closed (`privacyMasked: true`)
+        const directCal = await calibrateIdeAgyUsage();
+        expect(directCal.ok).toBe(true);
+        expect(directCal.accountVerified).toBe(true);
+        expect(directCal.estimatorAccountKey).not.toContain('alice.secret@corp.example');
+        expect(directCal.estimatorAccountKey).toMatch(/^acct_/);
+
+        // Open IDE MonitorPanel (privacyMasked defaults to true) and test both cached account caps & calibrateAgyUsage message
+        let messageReceiver: ((msg: Record<string, unknown>) => Promise<void>) | null = null;
+        const postedMessages: Array<Record<string, unknown>> = [];
+        let lastHtml = '';
+        vi.spyOn(vscode.window, 'createWebviewPanel').mockImplementation(() => {
+            const fakePanel = {
+                webview: {
+                    get html() { return lastHtml; },
+                    set html(v: string) { lastHtml = v; },
+                    postMessage: async (msg: Record<string, unknown>) => { postedMessages.push(msg); return true; },
+                    onDidReceiveMessage: (cb: (msg: Record<string, unknown>) => Promise<void>) => {
+                        messageReceiver = cb;
+                        return { dispose: () => {} };
+                    },
+                    asWebviewUri: (u: vscode.Uri) => u,
+                    cspSource: 'vscode-webview://test',
+                },
+                reveal: () => {},
+                onDidDispose: (cb: () => void) => { panelDisposers.push(cb); return { dispose: () => {} }; },
+                onDidChangeViewState: () => ({ dispose: () => {} }),
+                visible: true,
+            };
+            return fakePanel as unknown as vscode.WebviewPanel;
+        });
+
+        const est = getIdeQuotaCapEstimator();
+        seedCalibratedAccount(est, 'alice.secret@corp.example', 'gemini', 40);
+        seedCalibratedAccount(est, 'bob.cached@corp.example', 'gemini', 60);
+
+        const cachedSnapshots: AccountSnapshot[] = [
+            {
+                email: 'alice.secret@corp.example',
+                name: 'Alice Secret',
+                planName: 'Pro',
+                tierName: 'Pro',
+                earliestResetTime: RESET_5H,
+                allResetTimes: [RESET_5H],
+                resetPools: [],
+                isActive: true,
+                lastSeen: '2026-12-04T05:59:00.000Z',
+            },
+            {
+                email: 'bob.cached@corp.example',
+                name: 'Bob Cached',
+                planName: 'Ultra',
+                tierName: 'Ultra',
+                earliestResetTime: RESET_5H,
+                allResetTimes: [RESET_5H],
+                resetPools: [],
+                isActive: false,
+                lastSeen: '2026-12-04T05:30:00.000Z',
+            },
+        ];
+
+        showMonitorPanel({
+            currentUsage: null,
+            allTrajectoryUsages: [],
+            modelConfigs: makeModelConfigs(0.80, 0.90),
+            userInfo: { email: 'alice.secret@corp.example', name: 'Alice Secret', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+            accountSnapshots: cachedSnapshots,
+            quotaCapSummary: getIdeQuotaCapSummary({ privacyMasked: true }),
+            quotaCapEstimator: est,
+        });
+
+        // Masked HTML must NEVER contain raw emails or names, yet MUST render Bob's cached account quota cap chip (`~$54.00 / ~$60.00`)!
+        expect(lastHtml).not.toContain('alice.secret@corp.example');
+        expect(lastHtml).not.toContain('bob.cached@corp.example');
+        expect(lastHtml).not.toContain('Alice Secret');
+        expect(lastHtml).not.toContain('Bob Cached');
+        expect(lastHtml).toContain('~$60.00');
+
+        // Also verify `buildAccountStatusPanel` directly with pre-populated `quotaCapsByPool` and omitted `quotaCapEstimator`
+        const acctPanelHtml = buildAccountStatusPanel(
+            [{
+                ...cachedSnapshots[1],
+                email: 'acct_redacted_bob',
+                name: '',
+                quotaCapsByPool: { gemini: '~$54.00 / ~$60.00' },
+            }],
+            {},
+            { privacyMasked: true, quotaCapSummary: getIdeQuotaCapSummary({ privacyMasked: true }) },
+        );
+        expect(acctPanelHtml).toContain('acct-quota-cap-chip');
+        expect(acctPanelHtml).toContain('Gemini');
+        expect(acctPanelHtml).toContain('~$54.00 / ~$60.00');
+        expect(acctPanelHtml).not.toContain('bob.cached@corp.example');
+
+        // Webview `calibrateAgyUsage` reply must also mask `estimatorAccountKey` even if bridge returned raw email
+        postedMessages.length = 0;
+        await messageReceiver!({ command: 'calibrateAgyUsage' });
+        const calReply = postedMessages.find(m => m.command === 'calibrateAgyUsageResult');
+        expect(calReply).toBeDefined();
+        expect(JSON.stringify(calReply)).not.toContain('alice.secret@corp.example');
+    });
+
+    it('#11 (P1): activates unverified_cli end-to-end when 0 accounts exist, aligns pin/unpin scope, isolates unverified CLI quota, and discards mid-flight stale CLI runs', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        const sidecarStatePath = path.join(tmp, 'sidecar-unverified.json');
+
+        let clockMs = REF_NOW;
+        const sidecar = createSidecarRuntimeProvider({
+            statePath: sidecarStatePath,
+            autoStart: false,
+            disableCliScan: true,
+            enableAgyUsageAutoFallback: true,
+            deps: {
+                now: () => clockMs,
+                discoverLS: async () => null,
+                agyUsageExecFile: (_f, _a, _o, cb) => {
+                    cb(null, makeAgyUsageCliStdout(0.75, 0.90), '');
+                },
+                agyUsageRunner: createAgyUsageCliRunner({
+                    now: () => clockMs,
+                    binaryPath: '/usr/local/bin/agy',
+                    execFileImpl: (_f, _a, _o, cb) => {
+                        cb(null, makeAgyUsageCliStdout(0.75, 0.90), '');
+                    },
+                }),
+            },
+        });
+
+        // 1. Manual calibrateAgyUsage with 0 known accounts -> observed under `unverified_cli`, NOT `'default'`
+        const calRes = await sidecar.handleAction({ command: 'calibrateAgyUsage' });
+        expect(calRes.ok).toBe(true);
+        expect(sidecar.getQuotaCapEstimator().getActiveCycle({
+            account: UNVERIFIED_CLI_ACCOUNT_KEY,
+            pool: 'gemini',
+            window: '5h',
+        })?.monotonicFraction).toBeCloseTo(0.75, 5);
+        expect(sidecar.getQuotaCapEstimator().getActiveCycle({
+            account: 'default',
+            pool: 'gemini',
+            window: '5h',
+        })).toBeNull();
+
+        // Subsequent poll does NOT copy unverified CLI quota onto `'default'`!
+        clockMs += 5_000;
+        await sidecar.pollNow(false);
+        expect(sidecar.getQuotaCapEstimator().getActiveCycle({
+            account: 'default',
+            pool: 'gemini',
+            window: '5h',
+        })).toBeNull();
+
+        // `getState().quotaCapSummary` & `getSnapshot` resolve `unverified_cli` (not dead `'default'`)
+        expect(sidecar.getState().quotaCapSummary?.account).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
+        const unmaskedSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
+        expect((unmaskedSnap.quotaCapSummary as { account: string }).account).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
+
+        // Pin & unpin baseline target `unverified_cli` cleanly
+        const pinAction = await sidecar.handleAction({
+            command: 'pinQuotaCapBaseline',
+            pool: 'gemini',
+            window: '5h',
+            impliedCapUsd: 45,
+        });
+        expect(pinAction.ok).toBe(true);
+        expect(sidecar.getQuotaCapEstimator().getPinnedBaseline({
+            account: UNVERIFIED_CLI_ACCOUNT_KEY,
+            pool: 'gemini',
+            window: '5h',
+        })?.impliedCapUsd).toBe(45);
+
+        const unpinAction = await sidecar.handleAction({
+            command: 'unpinQuotaCapBaseline',
+            pool: 'gemini',
+            window: '5h',
+        });
+        expect(unpinAction.ok).toBe(true);
+        expect(sidecar.getQuotaCapEstimator().getPinnedBaseline({
+            account: UNVERIFIED_CLI_ACCOUNT_KEY,
+            pool: 'gemini',
+            window: '5h',
+        })).toBeNull();
+        await sidecar.dispose();
+
+        // 2. IDE parity: 0 known accounts + pin/unpin scope + mid-flight account switch race discard
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'ide-race.json');
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
+
+        let pendingResolve: ((res: AgyUsageRunResult) => void) | null = null;
+        const slowRunner = {
+            isRunning: () => pendingResolve !== null,
+            getStatus: () => ({
+                inFlight: pendingResolve !== null,
+                lastSuccessAtMs: null,
+                lastAutoAttemptAtMs: null,
+                lastManualAttemptAtMs: null,
+                autoCooldownRemainingMs: 0,
+                manualCooldownRemainingMs: 0,
+                lastStatus: null,
+                lastBinaryPath: '/usr/local/bin/agy',
+            }),
+            run: (_opts?: AgyUsageRunOptions) => new Promise<AgyUsageRunResult>((resolve) => {
+                pendingResolve = resolve;
+            }),
+        } as unknown as AgyUsageCliRunner;
+
+        setIdeAgyUsageRunnerForTesting(slowRunner, false);
+        await activate(makeVscodeContext());
+
+        // Start manual CLI calibration while 0 accounts are active
+        const firstCalPromise = calibrateIdeAgyUsage({ privacyMasked: false });
+        pendingResolve!({
+            ok: true,
+            status: 'ok',
+            trigger: 'manual',
+            summary: makeQuotaSummary(0.70, 0.88),
+            binaryPath: '/usr/local/bin/agy',
+            durationMs: 25,
+            completedAtMs: REF_NOW,
+            cooldownRemainingMs: 0,
+            cachedFromAtMs: REF_NOW,
+            accountVerified: false,
+            accountScope: 'unverified_cli',
+            estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+        });
+        const firstCalRes = await firstCalPromise;
+        pendingResolve = null;
+        expect(firstCalRes.ok).toBe(true);
+        expect(resolveIdeQuotaCapAccountKey()).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
+
+        const idePin = await pinIdeQuotaCapBaseline('gemini', '5h', 50);
+        expect(idePin.ok).toBe(true);
+        expect(getIdeQuotaCapEstimator().getPinnedBaseline({
+            account: UNVERIFIED_CLI_ACCOUNT_KEY,
+            pool: 'gemini',
+            window: '5h',
+        })?.impliedCapUsd).toBe(50);
+        const ideUnpin = await unpinIdeQuotaCapBaseline('gemini', '5h');
+        expect(ideUnpin.ok).toBe(true);
+        expect(getIdeQuotaCapEstimator().getPinnedBaseline({
+            account: UNVERIFIED_CLI_ACCOUNT_KEY,
+            pool: 'gemini',
+            window: '5h',
+        })).toBeNull();
+
+        // Now attach Account A (`alice@corp.example` at 0.90), launch slow CLI for Alice, and switch to Account B (`bob@corp.example` at 0.85) mid-flight!
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.90, 0.90),
+            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        });
+        const racedCalPromise = calibrateIdeAgyUsage({ privacyMasked: false });
+        // Mid-flight switch to Account B!
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.85, 0.85),
+            userInfo: { email: 'bob@corp.example', name: 'Bob', planName: 'Ultra', userTierName: 'Ultra' } as UserStatusInfo,
+        });
+        // Resolve stale Alice CLI output at 0.15 -> MUST be discarded (`aborted`), NEVER overwriting Bob's 0.85!
+        pendingResolve!({
+            ok: true,
+            status: 'ok',
+            trigger: 'manual',
+            summary: makeQuotaSummary(0.15, 0.20),
+            binaryPath: '/usr/local/bin/agy',
+            durationMs: 120,
+            completedAtMs: REF_NOW + 120,
+            cooldownRemainingMs: 0,
+            cachedFromAtMs: REF_NOW + 120,
+            accountVerified: true,
+            accountScope: 'single_known_account',
+            estimatorAccountKey: 'alice@corp.example',
+        });
+        const racedCalRes = await racedCalPromise;
+        expect(racedCalRes.ok).toBe(false);
+        expect(racedCalRes.status).toBe('aborted');
+        expect(getIdeQuotaCapEstimator().getActiveCycle({
+            account: 'bob@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.monotonicFraction).toBeCloseTo(0.85, 5);
+        expect(getIdeQuotaCapEstimator().getActiveCycle({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.monotonicFraction).toBeCloseTo(0.90, 5);
+    });
+
+    it('#12 (P2): Sidecar computeDataSignature stays unchanged across idle 5s polls (304 / unchanged: true)', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        let clockMs = REF_NOW;
+        const ls: LSInfo = { pid: 4242, port: 51234, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+        const traj: TrajectorySummary = {
+            cascadeId: 'conv-idle-1',
+            trajectoryId: 'traj-idle-1',
+            summary: 'Idle Poll Check',
+            stepCount: 4,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastModifiedTime: '2026-12-04T05:55:00.000Z',
+        };
+        const usage: ContextUsage = {
+            cascadeId: 'conv-idle-1',
+            title: 'Idle Poll Check',
+            model: 'MODEL_PLACEHOLDER_M535',
+            modelDisplayName: 'Gemini 4 Neon (XHigh)',
+            contextUsed: 48_000,
+            contextLimit: 512_000,
+            usagePercent: (48_000 / 512_000) * 100,
+            stepCount: 4,
+            lastModifiedTime: '2026-12-04T05:55:00.000Z',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            isEstimated: false,
+            totalOutputTokens: 1200,
+            totalToolCallOutputTokens: 400,
+            imageGenStepCount: 0,
+            compressionDetected: false,
+            checkpointCompressionDrop: 0,
+            hasGaps: false,
+            createdTime: '2026-12-04T05:50:00.000Z',
+        };
+
+        const runtime = createSidecarRuntimeProvider({
+            statePath: path.join(tmp, 'idle-sig.json'),
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => clockMs,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => ({
+                    ok: true,
+                    configs: makeModelConfigs(0.88, 0.92),
+                    userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+                } as FullUserStatus),
+                fetchUserQuotaSummary: async () => makeQuotaSummary(0.88, 0.94),
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [traj],
+                getContextUsage: async () => ({ ...usage }),
+                fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
+                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
+                processActivity: async () => false,
+                fetchGM: async () => null,
+                agyUsageRunner: createAgyUsageCliRunner({
+                    now: () => clockMs,
+                    binaryPath: '/usr/local/bin/agy',
+                    execFileImpl: (_f, _a, _o, cb) => {
+                        cb(null, makeAgyUsageCliStdout(0.88, 0.94, 0.90, 0.88), '');
+                    },
+                }),
+            },
+        });
+        const handler = createSidecarHandler(runtime, { isSidecarEnv: true });
+
+        // Settle QuotaRunwayTracker (>=10s span), then trigger manual agy usage calibration (10s cooldown)
+        // so manualCooldownRemainingMs actively ticks (9000ms -> 4000ms -> 0ms) across subsequent 5s idle polls!
+        await runtime.pollNow(true);
+        clockMs += 15_000;
+        await runtime.pollNow(true);
+        await runtime.handleAction({ command: 'calibrateAgyUsage' });
+        clockMs += 1_000;
+        await runtime.pollNow(true);
+
+        const snap1 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, undefined, { transport: 'sdk' });
+        expect(snap1.status).toBe(200);
+        expect(snap1.body && !snap1.body.unchanged).toBe(true);
+        const etag1 = (snap1.body as { hash: string }).hash;
+        const dataRev1 = runtime.getLatestObservation()?.dataRevision;
+
+        // Idle background poll #1 (+5s: cooldownRemainingMs ticks by -5000ms and estimator observes unchanged fractions)
+        clockMs += 5_000;
+        await runtime.pollNow(false);
+        expect(runtime.getLatestObservation()?.dataRevision).toBe(dataRev1);
+
+        const sdkSnap2 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, { transport: 'sdk' });
+        expect(sdkSnap2.status).toBe(200);
+        expect(sdkSnap2.body).toEqual({ unchanged: true, hash: etag1 });
+
+        const httpSnap2 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, `"${etag1}"`, { transport: 'http' });
+        expect(httpSnap2.status).toBe(304);
+        expect(httpSnap2.body).toBeNull();
+
+        // Idle background poll #2 (+5s: crosses STATUS_REFRESH_INTERVAL = 2, refreshing LS user status + quota summary)
+        clockMs += 5_000;
+        await runtime.pollNow(false);
+        expect(runtime.getLatestObservation()?.dataRevision).toBe(dataRev1);
+        const sdkSnap3 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, { transport: 'sdk' });
+        expect(sdkSnap3.body).toEqual({ unchanged: true, hash: etag1 });
+        const httpSnap3 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, `"${etag1}"`, { transport: 'http' });
+        expect(httpSnap3.status).toBe(304);
+
+        await runtime.dispose();
+    });
+
+    it('#14 (P2): Calendar JSON & Markdown exports include quotaPoolCaps across full and selectedDates exports in both App Sidecar & IDE', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        const statePath = path.join(tmp, 'cal-export.json');
+
+        // Seed DurableState cleanly on disk before creating SidecarRuntimeProvider
+        const seedDurable = new DurableState(statePath);
+        await seedDurable.globalBucket().update(
+            'dailyStoreState',
+            makeSeededDailyStoreState(['2026-12-01', '2026-12-02', '2026-12-03'], 'alice@corp.example', 'app'),
+        );
+        await seedDurable.flush();
+        await seedDurable.dispose();
+
+        const runtime = createSidecarRuntimeProvider({
+            statePath,
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => REF_NOW,
+                discoverLS: async () => null,
+            },
+        });
+        seedCalibratedAccount(runtime.getQuotaCapEstimator(), 'default', 'gemini', 45);
+
+        // Sidecar full & non-contiguous `selectedDates` JSON & Markdown exports
+        const sidecarFullJsonRes = await runtime.handleAction({ command: 'calendarExportJson' });
+        expect(sidecarFullJsonRes.ok).toBe(true);
+        const parsedFullSidecarJson = JSON.parse(String(sidecarFullJsonRes.content));
+        expect(parsedFullSidecarJson.summary.activeDays).toBe(3);
+        expect(parsedFullSidecarJson.summary.quotaPoolCaps.gemini.fiveHour.impliedCapUsd).toBeCloseTo(45, 4);
+
+        const sidecarJsonRes = await runtime.handleAction({
+            command: 'calendarExportJson',
+            selectedDates: ['2026-12-01', '2026-12-03'],
+        });
+        expect(sidecarJsonRes.ok).toBe(true);
+        const parsedSidecarJson = JSON.parse(String(sidecarJsonRes.content));
+        expect(parsedSidecarJson.summary.activeDays).toBe(2);
+        expect(parsedSidecarJson.summary.quotaPoolCaps).toBeDefined();
+        expect(parsedSidecarJson.summary.quotaPoolCaps.gemini.fiveHour.impliedCapUsd).toBeCloseTo(45, 4);
+
+        const sidecarMdRes = await runtime.handleAction({
+            command: 'calendarExportMarkdown',
+            selectedDates: ['2026-12-01', '2026-12-03'],
+        });
+        expect(sidecarMdRes.ok).toBe(true);
+        expect(String(sidecarMdRes.content)).toContain('## Estimated Quota Pool Caps');
+        expect(String(sidecarMdRes.content)).toContain('~$45.00');
+        await runtime.dispose();
+
+        // IDE MonitorPanel `calendarExportJson` & `calendarExportMarkdown` with non-contiguous `selectedDates`
+        let panelReceiver: ((msg: Record<string, unknown>) => Promise<void>) | null = null;
+        const posted: Array<Record<string, unknown>> = [];
+        vi.spyOn(vscode.window, 'createWebviewPanel').mockImplementation(() => ({
+            webview: {
+                html: '',
+                postMessage: async (msg: Record<string, unknown>) => { posted.push(msg); return true; },
+                onDidReceiveMessage: (cb: (msg: Record<string, unknown>) => Promise<void>) => {
+                    panelReceiver = cb;
+                    return { dispose: () => {} };
+                },
+                asWebviewUri: (u: vscode.Uri) => u,
+                cspSource: 'vscode-webview://test',
+            },
+            reveal: () => {},
+            onDidDispose: (cb: () => void) => { panelDisposers.push(cb); return { dispose: () => {} }; },
+            onDidChangeViewState: () => ({ dispose: () => {} }),
+            visible: true,
+        } as unknown as vscode.WebviewPanel));
+        (vscode.window as unknown as Record<string, unknown>).showSaveDialog = async () => undefined;
+
+        const ideEst = new QuotaCapEstimator();
+        seedCalibratedAccount(ideEst, 'alice@corp.example', 'gemini', 50);
+        const ideDailyStore = new DailyStore();
+        ideDailyStore.restoreSnapshot(
+            makeSeededDailyStoreState(['2026-12-01', '2026-12-02', '2026-12-03'], 'alice@corp.example', 'ide'),
+        );
+
+        showMonitorPanel({
+            currentUsage: null,
+            allTrajectoryUsages: [],
+            modelConfigs: makeModelConfigs(0.90, 0.90),
+            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+            dailyStore: ideDailyStore,
+            quotaCapEstimator: ideEst,
+        });
+
+        posted.length = 0;
+        await panelReceiver!({
+            command: 'calendarExportJson',
+            selectedDates: ['2026-12-01', '2026-12-03'],
+        });
+        const ideJsonReply = posted.find(m => m.command === 'calendarExportResult' && m.format === 'json');
+        expect(ideJsonReply).toBeDefined();
+        const parsedIdeJson = JSON.parse(String(ideJsonReply!.content));
+        expect(parsedIdeJson.summary.activeDays).toBe(2);
+        expect(parsedIdeJson.summary.quotaPoolCaps.gemini.fiveHour.impliedCapUsd).toBeCloseTo(50, 4);
+
+        posted.length = 0;
+        await panelReceiver!({
+            command: 'calendarExportMarkdown',
+            selectedDates: ['2026-12-01', '2026-12-03'],
+        });
+        const ideMdReply = posted.find(m => m.command === 'calendarExportResult' && m.format === 'markdown');
+        expect(ideMdReply).toBeDefined();
+        expect(String(ideMdReply!.content)).toContain('## Estimated Quota Pool Caps');
+        expect(String(ideMdReply!.content)).toContain('~$50.00');
+    });
+
+    it('#18 (P2): preserves showQuotaValue & statusBarShowQuotaValue in settings backup and honors explicit statusBar.showQuotaValue = false via cfg.inspect', async () => {
+        expect(PORTABLE_SETTINGS_ALLOWLIST).toContain('showQuotaValue');
+        expect(PORTABLE_SETTINGS_ALLOWLIST).toContain('statusBarShowQuotaValue');
+
+        const backup = buildSettingsBackupJson({
+            showQuotaValue: true,
+            statusBarShowQuotaValue: false,
+            displayCurrency: 'CAD',
+        });
+        expect(backup.payload.settings.showQuotaValue).toBe(true);
+        expect(backup.payload.settings.statusBarShowQuotaValue).toBe(false);
+
+        const parsed = parseAndValidateSettingsBackup(backup.json);
+        expect(parsed.ok).toBe(true);
+        if (parsed.ok) {
+            expect(parsed.settingsPatch.showQuotaValue).toBe(true);
+            expect(parsed.settingsPatch.statusBarShowQuotaValue).toBe(false);
+        }
+
+        // Verify `cfg.inspect('statusBar.showQuotaValue')` precedence
+        let explicitBarGlobal: boolean | undefined = false;
+        vi.spyOn(vscode.workspace, 'getConfiguration').mockImplementation(() => ({
+            get: <T>(key: string, fallback?: T) => {
+                if (key === 'showQuotaValue') { return true as T; }
+                if (key === 'statusBar.showQuotaValue') { return (explicitBarGlobal ?? false) as T; }
+                return fallback as T;
+            },
+            inspect: <T>(key: string) => {
+                if (key === 'statusBar.showQuotaValue') {
+                    return {
+                        key,
+                        defaultValue: false as unknown as T,
+                        globalValue: explicitBarGlobal as unknown as T,
+                    };
+                }
+                return undefined;
+            },
+            update: async () => {},
+        } as unknown as vscode.WorkspaceConfiguration));
+
+        // Explicit `statusBar.showQuotaValue: false` in user settings overrides `showQuotaValue: true`
+        expect(resolveIdeEffectiveShowQuotaValue()).toEqual({
+            panelShowQuotaValue: true,
+            statusBarShowQuotaValue: false,
+        });
+
+        // When `statusBar.showQuotaValue` is NOT explicitly configured (`globalValue === undefined`), inherits `showQuotaValue: true`
+        explicitBarGlobal = undefined;
+        expect(resolveIdeEffectiveShowQuotaValue()).toEqual({
+            panelShowQuotaValue: true,
+            statusBarShowQuotaValue: true,
+        });
+    });
+
+    it('#19 (P2): CDP quotaPill and agy-statusline bind $ strictly to the same pool and window (5h vs 7d), never mixing pools/buckets', () => {
+        // 1. CDP Overlay `quotaPill`
+        const overlay = createOverlayHarness();
+        const basePayload: CdpOverlayRuntimePayload = {
+            language: 'en',
+            theme: 'dark',
+            modelName: 'Claude Opus 5.5 (Medium)',
+            contextPct: 20,
+            contextUsedTokens: 40_000,
+            contextEffectiveLimit: 200_000,
+            outputSpeedTps: 90,
+            avgOutputSpeedTps: 90,
+            ttftMs: 500,
+            recentCacheHitPct: 80,
+            avgCacheHitPct: 80,
+            turnCacheState: 'warm',
+            estCostUsd: 0.5,
+            inputTokens: 10_000,
+            outputTokens: 1_000,
+            cacheReadTokens: 40_000,
+            totalTokens: 51_000,
+            cumulativeRecordedTokens: 51_000,
+            showQuotaValue: true,
+            // Pool A (`gemini`) is tightest at 20% and has NO `$` estimate!
+            // Pool B (`premium`) is at 85% and HAS `~$30` estimate!
+            quotaWindowMode: 'tightest',
+            quotaDirectionMode: 'remaining',
+            tightestQuotaPct: 20,
+            tightestQuotaWindowTag: '5h',
+            sessionQuota5hPct: 85,
+            sessionQuotaWeeklyPct: 90,
+            quotaPools: [
+                {
+                    poolKey: 'gemini',
+                    label: 'Gemini',
+                    remainingPct: 20,
+                    weeklyRemainingPct: 60,
+                    isCurrentSessionModel: false,
+                },
+                {
+                    poolKey: 'premium',
+                    label: 'Claude / GPT',
+                    remainingPct: 85,
+                    weeklyRemainingPct: 90,
+                    isCurrentSessionModel: true,
+                    fiveHourValueText: '~$25.50 left / ~$30.00 est.',
+                    primaryCompactValueText: '~$26',
+                },
+            ],
+        };
+
+        overlay.handle.applyState(basePayload, { appTopBarEnabled: true, appComposerRingEnabled: false });
+        const pill = overlay.getQuotaPill();
+        expect(pill.textContent).toContain('20%');
+        expect(pill.textContent).not.toContain('~$26');
+
+        // Same pool (`premium`) with `5h` estimated (`~$26`) and `7d` UNESTIMATED -> `quotaWindowMode: '7d'` shows `90%` ONLY (never 5h's `~$26`!)
+        overlay.handle.applyState({
+            ...basePayload,
+            quotaWindowMode: '7d',
+        }, { appTopBarEnabled: true, appComposerRingEnabled: false });
+        expect(pill.textContent).toContain('90%');
+        expect(pill.textContent).not.toContain('~$26');
+
+        // Also verify `sidecar-runtime` `buildOverlayPayload()` when tightest pool is unestimated while another pool is estimated
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        const runtime = createSidecarRuntimeProvider({
+            statePath: path.join(tmp, 'overlay-align.json'),
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => REF_NOW,
+                discoverLS: async () => null,
+            },
+        });
+        // Calibrate ONLY `premium` ($30 cap), leave `gemini` uncalibrated, and make `gemini` tighter (25% vs 90%)
+        seedCalibratedAccount(runtime.getQuotaCapEstimator(), 'alice@corp.example', 'premium', 30);
+        // Seed live status via poll
+        const ls: LSInfo = { pid: 1, port: 9999, csrfToken: 't', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+        const rt2 = createSidecarRuntimeProvider({
+            statePath: path.join(tmp, 'overlay-align-live.json'),
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => REF_NOW,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => ({
+                    ok: true,
+                    configs: makeModelConfigs(0.25, 0.90),
+                    userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+                } as FullUserStatus),
+                fetchUserQuotaSummary: async () => makeQuotaSummary(0.25, 0.70, 0.90, 0.95),
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [],
+            },
+        });
+        seedCalibratedAccount(rt2.getQuotaCapEstimator(), 'alice@corp.example', 'premium', 30);
+
+        // 2. CLI `agy-statusline` multi-bucket strict alignment
+        const mixedBucketsPayload: AgyStatusLinePayload = {
+            model: { display_name: 'Gemini 4 Neon' },
+            context_window: { context_window_size: 200_000, used_tokens: 20_000 },
+            cost: { total_usd: 0.4 },
+            quota: {
+                'gemini-5h': { remaining_fraction: 0.25 },
+                'claude-7d': { remaining_fraction: 0.90, implied_cap_usd: 100 },
+            },
+        };
+        const lineUnestWinner = formatStatusLine(mixedBucketsPayload, { showQuotaValue: true, color: false });
+        expect(lineUnestWinner).toContain('Q 25%');
+        expect(lineUnestWinner).not.toContain('$90');
+        expect(lineUnestWinner).not.toContain('$100');
+
+        const bothEstPayload: AgyStatusLinePayload = {
+            model: { display_name: 'Claude Opus 5.5' },
+            context_window: { context_window_size: 200_000, used_tokens: 20_000 },
+            cost: { total_usd: 0.4 },
+            quota: {
+                'gemini-5h': { remaining_fraction: 0.90, implied_cap_usd: 100 },
+                'claude-5h': { remaining_fraction: 0.40, implied_cap_usd: 50 },
+            },
+        };
+        const lineEstWinner = formatStatusLine(bothEstPayload, { showQuotaValue: true, color: false, maxWidth: 120 });
+        expect(lineEstWinner).toContain('Q 40% (~$20.00/~$50.00)');
+        expect(lineEstWinner).not.toContain('$100');
+
+        void runtime.dispose();
+        void rt2.dispose();
+    });
+
+    it('#20 (P2): enforces <= 20 total Markdown lines (counting --- dividers and blank lines) across compact, auto, and full densities in en, zh, and both', async () => {
+        let activeDensity: 'compact' | 'auto' | 'full' = 'full';
+        vi.spyOn(vscode.workspace, 'getConfiguration').mockImplementation((section?: string) => ({
+            get: <T>(key: string, fallback?: T) => {
+                if (section === 'antigravityContextMonitor' && key === 'statusBar.tooltipDensity') {
+                    return activeDensity as unknown as T;
+                }
+                if (section === 'window' && key === 'zoomLevel') {
+                    return 0 as unknown as T;
+                }
+                return fallback as T;
+            },
+        } as unknown as vscode.WorkspaceConfiguration));
+
+        const createSpy = vi.spyOn(vscode.window, 'createStatusBarItem');
+        const manager = new StatusBarManager();
+        const item = createSpy.mock.results[0].value as vscode.StatusBarItem;
+
+        manager.setPlanName('Ultra', 'Google AI Ultra');
+        manager.setCredits(25_000);
+        manager.setModelConfigs([
+            ...makeModelConfigs(0.65, 0.80),
+            {
+                model: 'MODEL_PLACEHOLDER_M21',
+                label: 'Gemini 3.1 Flash Image',
+                supportsImages: true,
+                allowedTiers: [],
+                quotaInfo: { remainingFraction: 0.50, resetTime: RESET_5H },
+            },
+        ]);
+        manager.setQuotaSummary(makeQuotaSummary(0.65, 0.82, 0.80, 0.94));
+
+        const calls: GMCallEntry[] = [
+            {
+                executionId: 'p1',
+                stepIndices: [1],
+                model: 'MODEL_PLACEHOLDER_M401',
+                modelDisplay: 'Claude Opus 5.5 (Medium)',
+                responseModel: 'claude-opus-5-5',
+                modelAccuracy: 'exact',
+                inputTokens: 15_000,
+                outputTokens: 600,
+                responseTokens: 400,
+                thinkingTokens: 200,
+                cacheReadTokens: 85_000,
+                cacheCreationTokens: 5_000,
+                credits: 0,
+                ttftSeconds: 1.2,
+                streamingSeconds: 4.0,
+                retries: 0,
+                retryTokensIn: 0,
+                retryTokensOut: 0,
+                hasError: false,
+                errorMessages: [],
+                stopReason: 'STOP',
+                userMessageAnchors: [],
+                createdAt: '2026-12-04T05:58:00.000Z',
+            },
+            {
+                executionId: 'e1',
+                stepIndices: [2],
+                model: 'MODEL_PLACEHOLDER_M535',
+                modelDisplay: 'Gemini 4 Neon (XHigh)',
+                responseModel: 'gemini-4-neon',
+                modelAccuracy: 'exact',
+                inputTokens: 12_000,
+                outputTokens: 900,
+                responseTokens: 700,
+                thinkingTokens: 200,
+                cacheReadTokens: 120_000,
+                cacheCreationTokens: 0,
+                credits: 0,
+                ttftSeconds: 0.8,
+                streamingSeconds: 5.0,
+                retries: 2,
+                retryTokensIn: 8_000,
+                retryTokensOut: 0,
+                hasError: false,
+                errorMessages: [],
+                stopReason: 'STOP',
+                userMessageAnchors: [],
+                createdAt: '2026-12-04T05:59:00.000Z',
+            },
+        ];
+        const conv: GMConversationData = {
+            cascadeId: 'conv-full-budget',
+            title: 'Full Density Budget Verification',
+            totalSteps: 8,
+            coveredSteps: 2,
+            lifetimeCalls: 2,
+            calls,
+            modelBreakdown: {},
+            checkpointSummaries: [],
+            systemContextItems: [],
+        };
+        const gmSummary: GMSummary = {
+            conversations: [conv],
+            totalCalls: 2,
+            totalSteps: 8,
+            totalCredits: 0,
+            totalInputTokens: 27_000,
+            totalOutputTokens: 1_500,
+            totalCacheRead: 205_000,
+            totalCacheCreation: 5_000,
+            totalThinkingTokens: 400,
+            totalResponseTokens: 1_100,
+            modelBreakdown: {},
+            fetchedAt: new Date(REF_NOW).toISOString(),
+            totalRetryCount: 2,
+            totalRetryTokens: 8_000,
+            totalRetryCredits: 0,
+            retryErrorCodes: { '429': 2 },
+            exactCallCount: 2,
+            placeholderOnlyCalls: 0,
+            toolCallCounts: {},
+            toolCatalog: [],
+            uniqueErrors: [],
+        };
+        manager.setTelemetry(gmSummary, 'conv-full-budget');
+        manager.setCostSnapshot({ sessionCostUsd: 1.45, todayCostUsd: 6.80 });
+
+        const usage: ContextUsage = {
+            cascadeId: 'conv-full-budget',
+            title: 'Full Density Budget Verification',
+            model: 'MODEL_PLACEHOLDER_M401',
+            modelDisplayName: 'Claude Opus 5.5 (Medium)',
+            orchestratorConfig: {
+                planModel: 'MODEL_PLACEHOLDER_M401',
+                executionModel: 'MODEL_PLACEHOLDER_M535',
+            },
+            contextUsed: 64_000,
+            contextLimit: 200_000,
+            usagePercent: 32,
+            stepCount: 8,
+            lastModifiedTime: '2026-12-04T05:59:00.000Z',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            isEstimated: false,
+            totalOutputTokens: 1_500,
+            totalToolCallOutputTokens: 800,
+            imageGenStepCount: 0,
+            compressionDetected: false,
+            checkpointCompressionDrop: 0,
+            hasGaps: false,
+            createdTime: '2026-12-04T05:50:00.000Z',
+        };
+
+        const ctx = makeVscodeContext();
+        for (const density of ['compact', 'auto', 'full'] as const) {
+            activeDensity = density;
+            for (const lang of ['en', 'zh', 'both'] as const) {
+                await setLanguage(lang, ctx);
+                manager.update(usage);
+                const md = (item.tooltip as vscode.MarkdownString).value;
+                const totalMarkdownLines = md.split('\n').length;
+                expect(
+                    totalMarkdownLines,
+                    `total Markdown lines (incl. dividers/blank) in density=${density} lang=${lang}:\n${md}`,
+                ).toBeLessThanOrEqual(TOOLTIP_MAX_LINES);
+                expect(md.length).toBeLessThanOrEqual(TOOLTIP_MAX_CHARS);
+                expect(md).toContain('command:antigravity-context-monitor.refresh');
+            }
+        }
+        manager.dispose();
+    });
+
+    it('#21 (P2): guards out-of-range settledAtMs / resetEpoch without throwing RangeError: Invalid time value', () => {
+        const corruptedState: QuotaCapPersistedState = {
+            version: 1,
+            activeCycles: {},
+            settledCycles: {
+                'alice@corp.example|gemini|5h': [
+                    {
+                        resetEpoch: 1e25,
+                        settledAtMs: 1e25,
+                        pairedCostUsd: 4,
+                        pairedBurnFraction: 0.1,
+                        impliedCapUsd: 40,
+                        confidence: 'calibrated',
+                        cacheHitPct: 0.8,
+                        outputSharePct: 0.1,
+                        dominantModel: 'gemini-4-neon',
+                        contaminated: null,
+                    },
+                    {
+                        resetEpoch: Number.POSITIVE_INFINITY,
+                        settledAtMs: Number.POSITIVE_INFINITY,
+                        pairedCostUsd: 5,
+                        pairedBurnFraction: 0.1,
+                        impliedCapUsd: 50,
+                        confidence: 'calibrated',
+                        cacheHitPct: null,
+                        outputSharePct: null,
+                        dominantModel: null,
+                        contaminated: null,
+                    },
+                ],
+            },
+            pinnedBaselines: {},
+        };
+
+        expect(() => buildQuotaCapUiSummary(corruptedState, {
+            account: 'alice@corp.example',
+            nowMs: REF_NOW,
+        })).not.toThrow();
+
+        const summary = buildQuotaCapUiSummary(corruptedState, {
+            account: 'alice@corp.example',
+            nowMs: REF_NOW,
+        });
+        expect(summary.pools.gemini.fiveHour.settledCycles.every(c => c.settledTimeText === '—')).toBe(true);
+    });
+
+    it('#22 (P2): isolates inactive selected account in App Sidecar from active live quota and rolls back failed IDE Pin button via pinQuotaCapBaselineResult', async () => {
+        // Part A: App Sidecar inactive account selection
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        const inactiveStatePath = path.join(tmp, 'inactive-acct.json');
+        const ls: LSInfo = { pid: 100, port: 54321, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+
+        // Seed cached snapshot for inactive `bob@corp.example` on disk before runtime boots
+        const seedInactive = new DurableState(inactiveStatePath);
+        await seedInactive.globalBucket().update('accountSnapshots', [
+            {
+                email: 'bob@corp.example',
+                name: 'Bob',
+                planName: 'Ultra',
+                tierName: 'Ultra',
+                earliestResetTime: RESET_5H,
+                allResetTimes: [RESET_5H],
+                resetPools: [],
+                isActive: false,
+                lastSeen: '2026-12-04T05:00:00.000Z',
+            },
+        ]);
+        await seedInactive.flush();
+        await seedInactive.dispose();
+
+        const runtime = createSidecarRuntimeProvider({
+            statePath: inactiveStatePath,
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => REF_NOW,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => ({
+                    ok: true,
+                    configs: makeModelConfigs(0.50, 0.50),
+                    userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+                } as FullUserStatus),
+                fetchUserQuotaSummary: async () => makeQuotaSummary(0.50, 0.50, 0.50, 0.50),
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [],
+            },
+        });
+
+        runtime.getQuotaCapEstimator().pinBaseline(
+            { account: 'bob@corp.example', pool: 'gemini', window: '5h' },
+            { impliedCapUsd: 80 },
+            REF_NOW,
+        );
+
+        // Poll live Alice (`50%` remaining)
+        await runtime.pollNow(true);
+
+        // Select inactive cached account `bob@corp.example`
+        const selRes = await runtime.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
+        expect(selRes.ok).toBe(true);
+
+        const bobCapSummary = runtime.getState().quotaCapSummary!.pools.gemini.fiveHour.projection;
+        expect(bobCapSummary.impliedCapUsd).toBe(80);
+        // Bob has NO active cycle, and MUST NOT inherit Alice's live `0.50` remainingFraction (`$40` remaining)!
+        expect(bobCapSummary.remainingFraction).toBeNull();
+        expect(bobCapSummary.impliedRemainingUsd).toBeNull();
+        await runtime.dispose();
+
+        // Part B: IDE Webview client rolls back optimistic pin flip when `pinQuotaCapBaselineResult` reports `ok: false`
+        const doc = new MiniWebviewDoc();
+        doc.body.setAttribute('data-acm-surface', 'ide');
+        doc.body.setAttribute('data-lang', 'en');
+        doc.body.setAttribute('data-primary-lang', 'en');
+        doc.body.setAttribute('data-view-lang', 'en');
+        doc.body.setAttribute('data-active-tab', 'models');
+        doc.body.setAttribute('data-privacy-default', 'true');
+        doc.body.setAttribute('data-privacy-masked', 'true');
+
+        const topbar = doc.createElement('div');
+        topbar.className = 'panel-topbar';
+        const tabBar = doc.createElement('nav');
+        tabBar.setAttribute('id', 'tabBar');
+        for (const id of CANONICAL_MAIN_TABS) {
+            const b = doc.createElement('button');
+            b.setAttribute('id', `tabBtn-${id}`);
+            b.setAttribute('data-tab', id);
+            tabBar.appendChild(b);
+        }
+        topbar.appendChild(tabBar);
+        doc.body.appendChild(topbar);
+
+        const main = doc.createElement('main');
+        main.setAttribute('id', 'monitor-content');
+        const modelsPane = doc.createElement('div');
+        modelsPane.setAttribute('id', 'tab-models');
+        const pinBtn = doc.createElement('button');
+        pinBtn.setAttribute('id', 'pinGemini5hBtn');
+        pinBtn.setAttribute('data-action', 'pinQuotaCapBaseline');
+        pinBtn.setAttribute('data-pool', 'gemini');
+        pinBtn.setAttribute('data-window', '5h');
+        pinBtn.setAttribute('aria-pressed', 'false');
+        const pinSpan = doc.createElement('span');
+        pinSpan.textContent = 'Pin Baseline';
+        pinBtn.appendChild(pinSpan);
+        modelsPane.appendChild(pinBtn);
+        main.appendChild(modelsPane);
+        doc.body.appendChild(main);
+        const liveRegion = doc.createElement('div');
+        liveRegion.setAttribute('id', 'acmLiveRegion');
+        doc.body.appendChild(liveRegion);
+
+        const postedToHost: Array<Record<string, unknown>> = [];
+        const winListeners = new Map<string, Array<(e: any) => void>>();
+        let stateObj: Record<string, unknown> = {};
+        const win: Record<string, any> = {
+            document: doc,
+            Element: MiniWebviewEl,
+            Node: MiniWebviewEl,
+            innerWidth: 960,
+            innerHeight: 720,
+            scrollY: 0,
+            scrollTo: () => {},
+            location: { origin: 'vscode-webview://test', href: 'vscode-webview://test/index.html', search: '', hash: '' },
+            navigator: { clipboard: { writeText: async () => {} } },
+            requestAnimationFrame: (cb: () => void) => cb(),
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            acquireVsCodeApi: () => ({
+                getState: () => stateObj,
+                setState: (n: Record<string, unknown>) => { stateObj = n; },
+                postMessage: (m: Record<string, unknown>) => { postedToHost.push(m); },
+            }),
+            addEventListener: (t: string, fn: (e: any) => void) => {
+                const a = winListeners.get(t) || [];
+                a.push(fn);
+                winListeners.set(t, a);
+            },
+            removeEventListener: () => {},
+            dispatchHostMessage: (data: Record<string, unknown>) => {
+                for (const fn of winListeners.get('message') || []) {
+                    fn({ type: 'message', data });
+                }
+            },
+        };
+        win.window = win;
+
+        vi.stubGlobal('window', win);
+        vi.stubGlobal('document', doc);
+        vi.stubGlobal('Element', MiniWebviewEl);
+        vi.stubGlobal('Node', MiniWebviewEl);
+
+        const script = getScript({ buildId: 'test-pin-rollback' });
+        const marker = 'mountWebviewClient(';
+        const cfgJson = script.slice(script.lastIndexOf(marker) + marker.length, script.lastIndexOf(');})();'));
+        const handle = mountWebviewClient(JSON.parse(cfgJson));
+
+        pinBtn.dispatch('click');
+        expect(postedToHost).toContainEqual({
+            command: 'pinQuotaCapBaseline',
+            type: 'pinQuotaCapBaseline',
+            pool: 'gemini',
+            window: '5h',
+        });
+
+        // Host rejects persistence -> dispatches `pinQuotaCapBaselineResult` with `ok: false, pinned: false`
+        win.dispatchHostMessage({
+            command: 'pinQuotaCapBaselineResult',
+            type: 'pinQuotaCapBaselineResult',
+            action: 'pinQuotaCapBaseline',
+            pool: 'gemini',
+            window: '5h',
+            ok: false,
+            pinned: false,
+            error: 'No estimated quota cap available to pin yet',
+        });
+
+        expect(pinBtn.getAttribute('data-action')).toBe('pinQuotaCapBaseline');
+        expect(pinBtn.getAttribute('aria-pressed')).toBe('false');
+        expect(pinBtn.classList.contains('is-pinned')).toBe(false);
+        expect(pinBtn.hasAttribute('data-pin-pending')).toBe(false);
+        expect(liveRegion.textContent).toContain('No estimated quota cap available to pin yet');
+
+        handle.unmount();
+
+        // Also verify `MonitorPanel` host handler actually posts `pinQuotaCapBaselineResult` (`ok: false`) when no estimate exists
+        let hostReceiver: ((msg: Record<string, unknown>) => Promise<void>) | null = null;
+        const hostReplies: Array<Record<string, unknown>> = [];
+        vi.spyOn(vscode.window, 'createWebviewPanel').mockImplementation(() => ({
+            webview: {
+                html: '',
+                postMessage: async (msg: Record<string, unknown>) => { hostReplies.push(msg); return true; },
+                onDidReceiveMessage: (cb: (msg: Record<string, unknown>) => Promise<void>) => {
+                    hostReceiver = cb;
+                    return { dispose: () => {} };
+                },
+                asWebviewUri: (u: vscode.Uri) => u,
+                cspSource: 'vscode-webview://test',
+            },
+            reveal: () => {},
+            onDidDispose: (cb: () => void) => { panelDisposers.push(cb); return { dispose: () => {} }; },
+            onDidChangeViewState: () => ({ dispose: () => {} }),
+            visible: true,
+        } as unknown as vscode.WebviewPanel));
+
+        showMonitorPanel({
+            currentUsage: null,
+            allTrajectoryUsages: [],
+            modelConfigs: [],
+            userInfo: null,
+            quotaCapEstimator: new QuotaCapEstimator(),
+        });
+        updateMonitorPanel({
+            currentUsage: null,
+            allTrajectoryUsages: [],
+            modelConfigs: [],
+            userInfo: null,
+            quotaCapEstimator: new QuotaCapEstimator(),
+        });
+
+        hostReplies.length = 0;
+        await hostReceiver!({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '5h' });
+        const pinResultMsg = hostReplies.find(m => m.command === 'pinQuotaCapBaselineResult');
+        expect(pinResultMsg).toMatchObject({
+            command: 'pinQuotaCapBaselineResult',
+            action: 'pinQuotaCapBaseline',
+            pool: 'gemini',
+            window: '5h',
+            ok: false,
+            pinned: false,
+        });
+    });
+
+    it('#23 (P2): rejects epoch-0/pre-2000 timestamps, avoids double-escaping invalid ISO in rich tooltips, prevents duplicate bilingual strings in both mode, and enforces 配额 glossary', () => {
+        // 1. Epoch-0 & pre-2000 timestamps rejected cleanly
+        expect(formatDateTimeParts('1970-01-01T00:00:00Z')).toBeNull();
+        expect(formatDateTimeParts('1999-12-31T23:59:59Z')).toBeNull();
+        expect(formatFullDateTime('1970-01-01T00:00:00Z')).toBe('—');
+        expect(formatFullDateMinute('1970-01-01T00:00:00Z')).toBe('');
+        expect(formatTime('1970-01-01T00:00:00Z')).toBe('—');
+        expect(formatShortTime('1970-01-01T00:00:00Z')).toBe('—');
+
+        // Default HTML sink escapes invalid strings once, while plain-text `{ escapeInvalid: false }` returns raw string
+        expect(formatFullDateTime('<bad>')).toBe('&lt;bad&gt;');
+        expect(formatFullDateTime('<bad>', { escapeInvalid: false })).toBe('<bad>');
+
+        // 2. `buildChatHistoryTabContent` escapes invalid `createdTime` ONCE in `data-tip-body` (never `&amp;lt;`)
+        const sessionsHtml = buildChatHistoryTabContent(
+            [{
+                cascadeId: 'conv-escape-check',
+                trajectoryId: 'traj-escape-check',
+                summary: 'Session Tooltip Escape Check',
+                stepCount: 3,
+                status: 'CASCADE_RUN_STATUS_IDLE',
+                createdTime: 'corrupt<tag>',
+                lastModifiedTime: '2026-12-04T05:30:00.000Z',
+            }],
+            null,
+            null,
+            undefined,
+            undefined,
+            undefined,
+            { privacyMasked: false },
+        );
+        expect(sessionsHtml).toContain('corrupt&lt;tag&gt;');
+        expect(sessionsHtml).not.toContain('&amp;lt;');
+
+        // 3. `buildModelQuotaGrid` in `'both'` mode never duplicates EN/ZH disclaimers or values in `data-tip-*`
+        setLanguageInMemory('both');
+        const est = new QuotaCapEstimator();
+        seedCalibratedAccount(est, 'alice@corp.example', 'gemini', 40);
+        const gridHtml = buildModelQuotaGrid(makeModelConfigs(0.90, 0.90), {
+            quotaSummary: makeQuotaSummary(0.90, 0.95, 0.90, 0.95),
+            quotaCapEstimator: est,
+            account: 'alice@corp.example',
+            privacyMasked: false,
+        });
+
+        const countOccurrences = (haystack: string, needle: string): number =>
+            haystack.split(needle).length - 1;
+
+        const firstDualItemMatch = gridHtml.match(/<div class="quota-dual-item[^"]*"[^>]*>/);
+        expect(firstDualItemMatch).not.toBeNull();
+        const dualAttrs = firstDualItemMatch![0];
+        expect(countOccurrences(dualAttrs, QUOTA_CAP_DISCLAIMER_EN)).toBe(1);
+        expect(countOccurrences(dualAttrs, QUOTA_CAP_DISCLAIMER_ZH)).toBe(1);
+        expect(countOccurrences(dualAttrs, 'Current Cycle')).toBe(1);
+        expect(countOccurrences(dualAttrs, '当前周期')).toBe(1);
+
+        // 4. `src/extension.ts` contains zero forbidden `额度` glossary strings
+        const extSource = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'extension.ts'), 'utf8');
+        expect(extSource).not.toContain('额度');
+        void trackerModule;
+    });
+});

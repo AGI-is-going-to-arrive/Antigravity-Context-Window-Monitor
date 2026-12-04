@@ -628,13 +628,15 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
         const timeStr = created && modified && created !== modified
             ? `${created} → ${modified}`
             : (modified || created);
-        const createdFull = entry.createdTime ? formatFullDateTime(entry.createdTime) : '—';
-        const modifiedFull = entry.lastModifiedTime ? formatFullDateTime(entry.lastModifiedTime) : '—';
+        const createdFull = entry.createdTime ? formatFullDateTime(entry.createdTime, { escapeInvalid: false }) : '—';
+        const modifiedFull = entry.lastModifiedTime ? formatFullDateTime(entry.lastModifiedTime, { escapeInvalid: false }) : '—';
+        const rawMetaIso = (entry.lastModifiedTime && fmtCompactDate(entry.lastModifiedTime) ? entry.lastModifiedTime : '')
+            || (entry.createdTime && fmtCompactDate(entry.createdTime) ? entry.createdTime : '');
         const timeTip = richTipAttrs({
             key: `ses-time-${safeId}`,
             title: sesBi(31),
             body: sesBi(65, createdFull, modifiedFull),
-            meta: entry.lastModifiedTime || entry.createdTime || undefined,
+            meta: rawMetaIso || undefined,
         });
         chips.push(`<span class="ses-chip ses-chip-time" ${timeTip} tabindex="0">${IC.clock} ${esc(timeStr)}</span>`);
     }

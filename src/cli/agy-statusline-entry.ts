@@ -649,18 +649,19 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
         return { pct: null, fraction: null, remainingUsd: null, capUsd: null, hasExplicitUsd: false };
     }
 
+    let activeBucketCount = 0;
     let tightestFrac: number | null = null;
     let tightestPct: number | null = null;
     let tightestBucketRemUsd: number | null = null;
     let tightestBucketCapUsd: number | null = null;
-    let fallbackBucketRemUsd: number | null = null;
-    let fallbackBucketCapUsd: number | null = null;
+    let usdOnlyBucket: { remUsd: number | null; capUsd: number | null } | null = null;
 
     if (payload.quota && typeof payload.quota === 'object') {
         for (const bucket of Object.values(payload.quota)) {
             if (!bucket || typeof bucket !== 'object' || bucket.disabled === true) {
                 continue;
             }
+            activeBucketCount += 1;
             const bRemUsd = finiteNonNeg(bucket.quota_remaining_usd) ?? finiteNonNeg(bucket.remaining_usd);
             const bCapUsd = finitePositive(bucket.quota_cap_usd)
                 ?? finitePositive(bucket.implied_cap_usd)
@@ -671,20 +672,17 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
                 : null;
             const derivedBucketRem = bRemUsd ?? (bCapUsd !== null && validFrac !== null ? validFrac * bCapUsd : null);
 
-            if (fallbackBucketRemUsd === null && derivedBucketRem !== null) {
-                fallbackBucketRemUsd = derivedBucketRem;
-            }
-            if (fallbackBucketCapUsd === null && bCapUsd !== null) {
-                fallbackBucketCapUsd = bCapUsd;
+            if (validFrac === null && usdOnlyBucket === null && (derivedBucketRem !== null || bCapUsd !== null)) {
+                usdOnlyBucket = { remUsd: derivedBucketRem, capUsd: bCapUsd };
             }
 
             if (validFrac !== null) {
                 const pct = Math.round(validFrac * 100);
-                if (
-                    tightestFrac === null
-                    || validFrac < tightestFrac
-                    || (validFrac === tightestFrac && tightestBucketRemUsd === null && derivedBucketRem !== null)
-                ) {
+                const tiePrefersCurrentUsd = validFrac === tightestFrac
+                    && tightestBucketRemUsd === null
+                    && tightestBucketCapUsd === null
+                    && (derivedBucketRem !== null || bCapUsd !== null);
+                if (tightestFrac === null || validFrac < tightestFrac || tiePrefersCurrentUsd) {
                     tightestFrac = validFrac;
                     tightestPct = pct;
                     tightestBucketRemUsd = derivedBucketRem;
@@ -702,32 +700,57 @@ function extractCliQuotaSnapshot(payload: AgyStatusLinePayload | null): CliQuota
     const topPctValid = typeof topPctRaw === 'number' && Number.isFinite(topPctRaw) && topPctRaw >= 0 && topPctRaw <= 100
         ? topPctRaw
         : null;
-
-    const effectiveFraction = tightestFrac ?? topFrac ?? (topPctValid !== null ? topPctValid / 100 : null);
-    const effectivePct = tightestPct
-        ?? (topPctValid !== null ? Math.round(topPctValid) : (topFrac !== null ? Math.round(topFrac * 100) : null));
-
     const topRemUsd = finiteNonNeg(payload.quota_remaining_usd);
     const topCapUsd = finitePositive(payload.quota_cap_usd) ?? finitePositive(payload.implied_cap_usd);
 
-    const bucketRemUsd = tightestBucketRemUsd ?? fallbackBucketRemUsd;
-    const bucketCapUsd = tightestBucketCapUsd ?? fallbackBucketCapUsd;
+    // When a `payload.quota` bucket won `tightestFrac`, bind `$` strictly to THAT bucket
+    // (never stealing another bucket's `$` or mismatched top-level `$`).
+    if (tightestFrac !== null) {
+        let capUsd = tightestBucketCapUsd;
+        let remainingUsd = tightestBucketRemUsd;
+        const topEffectiveFrac = topFrac ?? (topPctValid !== null ? topPctValid / 100 : null);
+        const canUseSingleBucketTopLevelUsd = activeBucketCount === 1
+            && capUsd === null
+            && remainingUsd === null
+            && (topEffectiveFrac === null || Math.abs(topEffectiveFrac - tightestFrac) < 0.015);
+        if (canUseSingleBucketTopLevelUsd) {
+            capUsd = topCapUsd;
+            remainingUsd = topRemUsd ?? (capUsd !== null ? tightestFrac * capUsd : null);
+        }
+        return {
+            pct: tightestPct,
+            fraction: tightestFrac,
+            remainingUsd,
+            capUsd,
+            hasExplicitUsd: remainingUsd !== null || capUsd !== null,
+        };
+    }
 
-    const capUsd = topCapUsd ?? bucketCapUsd;
-    const remainingUsd = topRemUsd
-        ?? bucketRemUsd
-        ?? (capUsd !== null && effectiveFraction !== null ? effectiveFraction * capUsd : null);
-    const hasExplicitUsd = topRemUsd !== null
-        || topCapUsd !== null
-        || bucketRemUsd !== null
-        || bucketCapUsd !== null;
+    const effectiveFraction = topFrac ?? (topPctValid !== null ? topPctValid / 100 : null);
+    const effectivePct = topPctValid !== null
+        ? Math.round(topPctValid)
+        : (topFrac !== null ? Math.round(topFrac * 100) : null);
 
+    if (effectivePct !== null) {
+        const capUsd = topCapUsd;
+        const remainingUsd = topRemUsd ?? (capUsd !== null && effectiveFraction !== null ? effectiveFraction * capUsd : null);
+        return {
+            pct: effectivePct,
+            fraction: effectiveFraction,
+            remainingUsd,
+            capUsd,
+            hasExplicitUsd: remainingUsd !== null || capUsd !== null,
+        };
+    }
+
+    const capUsd = topCapUsd ?? (activeBucketCount === 1 && usdOnlyBucket ? usdOnlyBucket.capUsd : null);
+    const remainingUsd = topRemUsd ?? (activeBucketCount === 1 && usdOnlyBucket ? usdOnlyBucket.remUsd : null);
     return {
-        pct: effectivePct,
-        fraction: effectiveFraction,
+        pct: null,
+        fraction: null,
         remainingUsd,
         capUsd,
-        hasExplicitUsd,
+        hasExplicitUsd: remainingUsd !== null || capUsd !== null,
     };
 }
 

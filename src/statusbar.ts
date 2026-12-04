@@ -1326,19 +1326,15 @@ export class StatusBarManager {
             });
         } else if (usage) {
             const contextSection = this.buildContextSection(usage, mode, full);
-            if (full) {
-                sections.push(headerSection, contextSection);
-            } else {
-                sections.push({
-                    id: 'hero',
-                    priority: 0,
-                    lines: [...headerSection.lines, ...contextSection.lines],
-                    compactLines: [
-                        headerSection.lines[0],
-                        ...(contextSection.compactLines ?? contextSection.lines),
-                    ],
-                });
-            }
+            sections.push({
+                id: 'hero',
+                priority: 0,
+                lines: [...headerSection.lines, ...contextSection.lines],
+                compactLines: [
+                    headerSection.lines[0],
+                    ...(contextSection.compactLines ?? contextSection.lines),
+                ],
+            });
         } else {
             sections.push(headerSection);
         }
@@ -1376,7 +1372,7 @@ export class StatusBarManager {
         const budget = getSectionLineBudget(density, mode, zoom);
         const budgeted = budgetTooltipSections(sections, {
             lineBudget: budget,
-            maxContentLines: full ? SECTION_FULL_MAX_LINES : TOOLTIP_MAX_LINES,
+            maxContentLines: TOOLTIP_MAX_LINES,
             maxChars: TOOLTIP_MAX_CHARS,
         });
         return budgeted.markdown;
@@ -1417,15 +1413,7 @@ export class StatusBarManager {
             ? ` · ${formatNumber(usage.stepCount)} ${tBi(usage.stepCount === 1 ? 'step' : 'steps', '步')}`
             : '';
 
-        const lines: string[] = full
-            ? [
-                `**${t('statusBar.name')}**${planBadge}`,
-                `**${title}** · ${stateIcon} ${stateLabel}${stepsSuffix}`,
-            ]
-            : [
-                `**${title}** · ${stateIcon} ${stateLabel}${stepsSuffix}${planBadge}`,
-            ];
-
+        let modelOrOrchSegment: string;
         const orch = usage.orchestratorConfig;
         if (orch?.planModel && orch?.executionModel) {
             const planId = resolveModelId(orch.planModel) || orch.planModel;
@@ -1434,14 +1422,23 @@ export class StatusBarManager {
             const execName = localizePickerEffortLabel(execId, getModelDisplayName(execId), lang);
             const isCrossPool = getQuotaPoolKey(planId) !== getQuotaPoolKey(execId);
             const crossBadge = isCrossPool ? ` *(${t('orchestrator.crossPool')})*` : '';
-            lines.push(`$(git-branch) **${tBi('Orchestrator', '编排')}** · ${formatInlineCode(planName, 34)} → ${formatInlineCode(execName, 34)}${crossBadge}`);
+            modelOrOrchSegment = `$(git-branch) **${tBi('Orchestrator', '编排')}** · ${formatInlineCode(planName, 34)} → ${formatInlineCode(execName, 34)}${crossBadge}`;
         } else {
             const id = resolveModelId(usage.model) || usage.model;
             const name = localizePickerEffortLabel(id, usage.modelDisplayName, lang);
             const model = formatHoverText(name, mode === 'compact' ? 32 : 46);
             const accuracy = usage.isEstimated ? tBi('Estimated', '估算') : tBi('Measured', '实测');
-            lines.push(`$(hubot) ${model} · ${accuracy}`);
+            modelOrOrchSegment = `$(hubot) ${model} · ${accuracy}`;
         }
+
+        const lines: string[] = mode === 'compact'
+            ? [
+                `**${title}** · ${stateIcon} ${stateLabel}${stepsSuffix}${planBadge}`,
+                modelOrOrchSegment,
+            ]
+            : [
+                `**${title}** · ${stateIcon} ${stateLabel}${stepsSuffix}${planBadge} · ${modelOrOrchSegment}`,
+            ];
 
         return {
             id: 'header',
@@ -1494,11 +1491,9 @@ export class StatusBarManager {
                         : '';
                     lines.push(`${lead}${remInline}${nearWarn}`);
                 } else {
-                    lines.push(lead);
+                    const subParts: string[] = [lead];
                     if (remaining) {
-                        const subParts: string[] = [
-                            `${tBi('Remaining', '剩余')} **${number(remaining.tokens)}** (${remaining.percent.toFixed(1)}%)`,
-                        ];
+                        subParts.push(`· ${tBi('Remaining', '剩余')} **${number(remaining.tokens)}** (${remaining.percent.toFixed(1)}%)`);
                         const detailParts: string[] = [];
                         if (usableCount(usage.totalOutputTokens) && usage.totalOutputTokens > 0) {
                             detailParts.push(`${t('tooltip.modelOutput')} ${formatTokenCount(usage.totalOutputTokens)}`);
@@ -1512,8 +1507,8 @@ export class StatusBarManager {
                         if (detailParts.length > 0) {
                             subParts.push(`*(${detailParts.join(' · ')})*`);
                         }
-                        lines.push(`${subParts.join(' ')}${nearWarn}`);
                     }
+                    lines.push(`${subParts.join(' ')}${nearWarn}`);
                 }
             }
         } else {
@@ -1586,7 +1581,7 @@ export class StatusBarManager {
         const timingSpeedCell = `${ttftStr} / ${totalStr} · ${speedStr}`;
 
         const compactStatus = latest.status !== 'ok' ? ` · ${statusBadge}` : '';
-        const compactLine = `$(history) **${t('telemetry.latestCall')}** · ${formatInlineCode(localizedModelLabel, 44)}${compactStatus} · ${cacheCell} · ${costCell} · ${timingSpeedCell}`;
+        const compactLine = `$(history) **${t('telemetry.latestCall')}** · ${formatInlineCode(localizedModelLabel, 44)}${rawSlugSuffix}${compactStatus} · ${cacheCell} · ${costCell} · ${timingSpeedCell}`;
 
         if (!full) {
             return {
@@ -1598,7 +1593,7 @@ export class StatusBarManager {
 
         return {
             id: 'latest-call',
-            priority: 3,
+            priority: full ? 1 : 3,
             lines: [
                 header,
                 `| ${tBi('In / Out', '输入 / 输出')} | ${tBi('Cache', '缓存命中')} | ${t('telemetry.cost')} | ${tBi('TTFT / Total · Speed', '首字 / 总耗时 · 速度')} |`,
@@ -1761,14 +1756,7 @@ export class StatusBarManager {
 
         if (rows.length === 0) { return null; }
 
-        const lines: string[] = [
-            title,
-            `| ${tBi('Metric', '指标')} | ${t('telemetry.sessionCost')} | ${tBi('Today / Ratio', '今日 / 占比')} | ${tBi('Detail', '详情')} |`,
-            '| :--- | ---: | ---: | :--- |',
-            ...rows,
-        ];
-
-        // Optional 1-line Orchestrator Planner vs Executor Split
+        // Optional Orchestrator Planner vs Executor Split (as a GFM table row so zero extra blank lines are emitted)
         if (this.cachedExtras && this.cachedExtras.primaryCalls.length > 0) {
             const split = computeOrchestratorSplit(
                 this.cachedExtras.primaryCalls,
@@ -1785,12 +1773,23 @@ export class StatusBarManager {
                 const execCost = split.executorCostUsd !== null
                     ? ` **${this.formatDisplayCost(split.executorCostUsd)}**`
                     : '';
-                const coldHint = split.coldCacheSwitchCount > 0
-                    ? ` · ${split.coldCacheSwitchCount}× ${tBi('cold switch', '切换冷启动')}`
-                    : '';
-                lines.push(`$(git-branch) **${tBi('Split', '编排拆分')}** · ${t('orchestrator.planner')} ${formatHoverText(split.plannerLabel, 32)} ${split.plannerCalls}×${planCost} ｜ ${t('orchestrator.worker')} ${formatHoverText(split.executorLabel, 32)} ${split.executorCalls}×${execCost}${coldHint}`);
+                const coldCell = split.coldCacheSwitchCount > 0
+                    ? `${split.coldCacheSwitchCount}× ${tBi('cold switch', '切换冷启动')}`
+                    : '—';
+                const planSummary = `${t('orchestrator.planner')} ${formatHoverText(split.plannerLabel, 32)} ${split.plannerCalls}×${planCost}`;
+                const execSummary = `${t('orchestrator.worker')} ${formatHoverText(split.executorLabel, 32)} ${split.executorCalls}×${execCost}`;
+                rows.push(`| $(git-branch) **${tBi('Split', '编排拆分')}** | ${planSummary} | ${execSummary} | ${coldCell} |`);
+                if (compactLines.length > 0) {
+                    compactLines[0] = `${compactLines[0]} · $(git-branch) **${tBi('Split', '编排拆分')}** ${planSummary} ｜ ${execSummary}`;
+                }
             }
         }
+
+        const lines: string[] = [
+            `| ${title} | ${t('telemetry.sessionCost')} | ${tBi('Today / Ratio', '今日 / 占比')} | ${tBi('Detail', '详情')} |`,
+            '| :--- | ---: | ---: | :--- |',
+            ...rows,
+        ];
 
         return {
             id: 'session-kpi',
@@ -1826,7 +1825,7 @@ export class StatusBarManager {
             return {
                 id: 'quota',
                 priority: 0,
-                lines: [title, tBi('Waiting for quota data', '等待配额数据')],
+                lines: [`${title} · ${tBi('Waiting for quota data', '等待配额数据')}`],
                 compactLines: [`${title} · ${tBi('Waiting for quota data', '等待配额数据')}`],
             };
         }
@@ -2027,9 +2026,7 @@ export class StatusBarManager {
             : `| ${firstColHeader} | ${isUsedDir ? tBi('Used', '已用') : tBi('Remaining', '剩余')} | ${tBi('Reset', '重置')} |`;
         const alignRow = hasWeekly ? '| :--- | :--- | ---: | :--- |' : '| :--- | :--- | :--- |';
 
-        const lines = full
-            ? [title, headerRow, alignRow, ...tableRows]
-            : [headerRow, alignRow, ...tableRows];
+        const lines = [headerRow, alignRow, ...tableRows];
         if (extraNote) { lines.push(extraNote); }
 
         return {
@@ -2121,6 +2118,7 @@ export class StatusBarManager {
             lines.push(`$(warning) **${t('telemetry.retryWaste')}** · ${retry.retryCount}× · ${formatTokenCount(retry.retryTokens)} tokens${wasteCostStr}${codeStr}`);
         }
 
+        const hasActionableAlert = lines.length > 0;
         // 4. AI Credits balance & billing cycle countdown
         if (this.cachedCreditsTotal !== null) {
             const expiry = mode === 'compact' ? '' : ` · ${formatCreditExpiry(this.getDaysUntilRefresh(nowMs))}`;
@@ -2132,7 +2130,7 @@ export class StatusBarManager {
         if (lines.length === 0) { return null; }
         return {
             id: 'alerts',
-            priority: 4,
+            priority: hasActionableAlert ? 1 : 4,
             lines,
             compactLines: [lines.slice(0, 2).join(' ｜ ')],
         };

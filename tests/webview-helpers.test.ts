@@ -560,14 +560,14 @@ describe('[tooltip-budget]', () => {
             expect(getSectionLineBudget('auto', 'compact', 0)).toBe(SECTION_COMPACT_MAX_LINES);
             expect(getSectionLineBudget('full', 'normal', 0)).toBe(SECTION_FULL_MAX_LINES);
             expect(SECTION_COMPACT_MAX_LINES).toBeLessThanOrEqual(14);
-            expect(SECTION_NORMAL_MAX_LINES).toBeLessThanOrEqual(22);
-            expect(SECTION_FULL_MAX_LINES).toBeLessThanOrEqual(32);
+            expect(SECTION_NORMAL_MAX_LINES).toBeLessThanOrEqual(20);
+            expect(SECTION_FULL_MAX_LINES).toBeLessThanOrEqual(20);
 
             // Positive zoom tightens the budget, clamped to safe floors
-            expect(getSectionLineBudget('auto', 'normal', 1)).toBe(20);
-            expect(getSectionLineBudget('auto', 'normal', 5)).toBe(16);
+            expect(getSectionLineBudget('auto', 'normal', 1)).toBe(18);
+            expect(getSectionLineBudget('auto', 'normal', 5)).toBe(14);
             expect(getSectionLineBudget('compact', 'compact', 5)).toBe(10);
-            expect(getSectionLineBudget('full', 'normal', 5)).toBe(24);
+            expect(getSectionLineBudget('full', 'normal', 5)).toBe(16);
             // Negative / non-finite zoom does not penalize
             expect(getSectionLineBudget('auto', 'normal', -1)).toBe(SECTION_NORMAL_MAX_LINES);
             expect(getSectionLineBudget('auto', 'normal', Number.NaN)).toBe(SECTION_NORMAL_MAX_LINES);

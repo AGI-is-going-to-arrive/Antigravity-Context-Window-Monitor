@@ -6080,9 +6080,13 @@ export function buildAccountStatusPanel(
 
         // v1.18.4: Concise implied pool quota `$` summary when available
         let quotaCapRow = '';
+        const canLookupEstimatorDirectly = Boolean(
+            options?.quotaCapEstimator
+            && (!privacyMasked || (!snap.quotaCapsByPool && snap.email && snap.email !== '****@redacted' && !snap.email.startsWith('acct_'))),
+        );
         const acctCapSummary = snap.isActive && options?.quotaCapSummary
             ? options.quotaCapSummary
-            : (options?.quotaCapEstimator
+            : (canLookupEstimatorDirectly && options?.quotaCapEstimator
                 ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
                     account: snap.email || snap.accountHandle || 'default',
                     displayCurrency: options.displayCurrency,
@@ -6100,11 +6104,16 @@ export function buildAccountStatusPanel(
                     );
                 }
             }
-        } else if (snap.quotaCapsByPool) {
+        }
+        if (capChipItems.length === 0 && snap.quotaCapsByPool) {
             for (const [poolName, valText] of Object.entries(snap.quotaCapsByPool)) {
                 if (valText) {
+                    const cleanKey = poolName.trim().toLowerCase();
+                    const displayLabel = cleanKey === 'gemini'
+                        ? 'Gemini'
+                        : (cleanKey === 'premium' ? 'Claude / GPT' : poolName);
                     capChipItems.push(
-                        `<span class="acct-credit-chip acct-quota-cap-chip" data-acct-quota-pool="${esc(poolName)}"><span>${esc(poolName)}</span> <b>${esc(valText)}</b></span>`,
+                        `<span class="acct-credit-chip acct-quota-cap-chip" data-acct-quota-pool="${esc(poolName)}"><span>${esc(displayLabel)}</span> <b>${esc(valText)}</b></span>`,
                     );
                 }
             }

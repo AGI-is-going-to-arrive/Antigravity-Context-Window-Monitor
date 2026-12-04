@@ -785,10 +785,16 @@ export function buildQuotaCapUiSummary(
             .reverse()
             .slice(0, 12)
             .map((c) => {
-                const tsMs = c.settledAtMs > 0 ? c.settledAtMs : c.resetEpoch;
-                const settledTimeText = tsMs > 0
-                    ? (formatFullDateMinute(new Date(tsMs).toISOString()) || '—')
-                    : '—';
+                const tsMs = Number.isFinite(c.settledAtMs) && c.settledAtMs > 0
+                    ? c.settledAtMs
+                    : (Number.isFinite(c.resetEpoch) && c.resetEpoch > 0 ? c.resetEpoch : 0);
+                let settledTimeText = '—';
+                if (Number.isFinite(tsMs) && tsMs > 0) {
+                    const d = new Date(tsMs);
+                    if (!Number.isNaN(d.getTime())) {
+                        settledTimeText = formatFullDateMinute(d.toISOString()) || '—';
+                    }
+                }
                 const domLabel = c.dominantModel
                     ? (normalizeModelDisplayName(c.dominantModel) || c.dominantModel)
                     : '—';
