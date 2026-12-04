@@ -131,7 +131,13 @@ function makeVscodeContext(): vscode.ExtensionContext {
     } as unknown as vscode.ExtensionContext;
 }
 
-function makeAgyUsageCliStdout(gemini5h: number, gemini7d = 0.90, premium5h?: number, premium7d?: number): string {
+function makeAgyUsageCliStdout(
+    gemini5h: number,
+    gemini7d = 0.90,
+    premium5h?: number,
+    premium7d?: number,
+    email?: string,
+): string {
     const groups: Array<Record<string, unknown>> = [
         {
             name: 'Gemini Models',
@@ -178,6 +184,7 @@ function makeAgyUsageCliStdout(gemini5h: number, gemini7d = 0.90, premium5h?: nu
     }
     return JSON.stringify({
         status: 'SUCCESS',
+        ...(email ? { email } : {}),
         command: {
             name: 'usage',
             data: { groups },
@@ -728,7 +735,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const runner = createAgyUsageCliRunner({
             binaryPath: '/usr/local/bin/agy',
             execFileImpl: (_f, _a, _o, cb) => {
-                cb(null, makeAgyUsageCliStdout(0.80, 0.90), '');
+                cb(null, makeAgyUsageCliStdout(0.80, 0.90, undefined, undefined, 'alice.secret@corp.example'), '');
             },
         });
         setIdeAgyUsageRunnerForTesting(runner, false);

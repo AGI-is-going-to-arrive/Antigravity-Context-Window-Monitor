@@ -1162,7 +1162,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         it('performs zero disk updates on unchanged 5s polls and still detects >2h offline gaps', async () => {
             const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-cap-thrash-'));
             tmpDirs.push(dir);
-            const durable = new DurableState({ stateFilePath: path.join(dir, 'state-v1.json') });
+            const durable = new DurableState(path.join(dir, 'state-v1.json'));
             const coordinator = new QuotaCapStateCoordinator(durable);
 
             const t0 = Date.parse('2026-12-04T10:00:00.000Z');

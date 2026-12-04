@@ -143,9 +143,10 @@ function makeQuotaSummary(opts: {
     };
 }
 
-function makeAgyUsageCliStdout(gemini5h: number, gemini7d: number): string {
+function makeAgyUsageCliStdout(gemini5h: number, gemini7d: number, email?: string): string {
     return JSON.stringify({
         status: 'SUCCESS',
+        ...(email ? { email } : {}),
         command: {
             name: 'usage',
             data: {
@@ -526,6 +527,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         let cliCalls = 0;
         let cli5h = 0.84;
         let cli7d = 0.92;
+        let cliEmail: string | undefined = 'alice@example.com';
 
         const agyRunner = createAgyUsageCliRunner({
             now: () => clockMs,
@@ -534,7 +536,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             isExecutableFile: () => true,
             execFileImpl: ((_f, _a, _o, cb) => {
                 cliCalls++;
-                cb(null, makeAgyUsageCliStdout(cli5h, cli7d), '');
+                cb(null, makeAgyUsageCliStdout(cli5h, cli7d, cliEmail), '');
             }) as AgyExecFileLike,
         });
 
@@ -615,7 +617,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(Number(cdResult.cooldownRemainingMs)).toBeGreaterThan(0);
         expect(cliCalls).toBe(2);
 
-        // 4. Multi-account isolation: seed a second account in billingDays -> manual CLI isolates to unverified_cli
+        // 4. Multi-account / unverified CLI isolation: email-less & mismatched CLI outputs isolate to unverified_cli
         clockMs += 15_000;
         await runtime.getDurableState().globalBucket().update('accountBillingDays', {
             'alice@example.com': 1,
@@ -627,6 +629,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
 
         cli5h = 0.50;
         cli7d = 0.50;
+        cliEmail = undefined;
         const multiCal = await handler.handleActionPayload(
             { command: 'calibrateAgyUsage' },
             { authScope: 'sdk', transport: 'sdk' },
@@ -635,7 +638,21 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(multiRes.ok).toBe(true);
         expect(multiRes.accountVerified).toBe(false);
         expect(multiRes.estimatorAccountKey).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
-        // Alice's verified active cycle fraction (0.79) is NOT contaminated by unverified CLI 0.50!
+
+        // Even if CLI explicitly reports Bob's email while Alice is active, it still isolates to unverified_cli!
+        clockMs += 15_000;
+        cliEmail = 'bob@example.com';
+        cli5h = 0.40;
+        cli7d = 0.40;
+        const mismatchCal = await handler.handleActionPayload(
+            { command: 'calibrateAgyUsage' },
+            { authScope: 'sdk', transport: 'sdk' },
+        );
+        const mismatchRes = mismatchCal.body.result as Record<string, unknown>;
+        expect(mismatchRes.ok).toBe(true);
+        expect(mismatchRes.accountVerified).toBe(false);
+        expect(mismatchRes.estimatorAccountKey).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
+        // Alice's verified active cycle fraction (0.79) is NOT contaminated by unverified CLI 0.50 or 0.40!
         const aliceActive = runtime.getQuotaCapEstimator().getActiveCycle({
             account: 'alice@example.com',
             pool: 'gemini',
