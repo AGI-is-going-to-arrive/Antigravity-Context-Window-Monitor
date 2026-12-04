@@ -2960,7 +2960,8 @@ export class DailyLedger {
                                     sb[priorSurf] = residual;
                                 }
                                 for (const c of calls) {
-                                    const cSurf = normalizeUsageSurface(c.surface ?? priorSurf);
+                                    if (c.surface === undefined) { c.surface = priorSurf; }
+                                    const cSurf = normalizeUsageSurface(c.surface);
                                     const cur = sb[cSurf] || emptySurfaceStats();
                                     addSurfaceStats(cur, callToSurfaceStats(c, c.estimatedCost || 0, 1));
                                     sb[cSurf] = cur;

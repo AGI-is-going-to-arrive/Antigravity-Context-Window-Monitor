@@ -2652,6 +2652,7 @@ const MAX_AUX_METADATA_FAILURES = 3;
 let modelMetadataGeneration = 0;
 let userInfoVerifiedGeneration = -1;
 let hasUnverifiedIdeBackendConfigs = false;
+let cachedIdeQuotaSummaryFromVerifiedCli = false;
 let lastIdeLsQuotaAtMs = 0;
 let lastIdeUnverifiedCliAtMs = 0;
 let idePinActionQueue: Promise<unknown> = Promise.resolve();
@@ -2661,6 +2662,7 @@ export function invalidateLiveModelMetadata(): void {
     backendEpoch++;
     modelMetadataGeneration++;
     userInfoVerifiedGeneration = -1;
+    cachedIdeQuotaSummaryFromVerifiedCli = false;
     lastIdeLsQuotaAtMs = 0;
     lastIdeUnverifiedCliAtMs = 0;
     clearLiveModelSyncProvenance();
@@ -3268,14 +3270,16 @@ export function getIdeQuotaCapSummary(options?: {
     const account = resolveIdeQuotaCapAccountKey();
     const isUnverifiedCli = account === UNVERIFIED_CLI_ACCOUNT_KEY;
     const isRealAcct = account !== 'default' && !isUnverifiedCli;
-    const suppressUnverifiedBackendLiveFractions = isRealAcct && hasUnverifiedIdeBackendConfigs;
+    const ideBackendVerified = userInfoVerifiedGeneration === modelMetadataGeneration;
+    const allowLiveConfigs = !isUnverifiedCli && (!isRealAcct || (ideBackendVerified && !hasUnverifiedIdeBackendConfigs));
+    const allowLiveQuotaSummary = !isRealAcct || (ideBackendVerified && !hasUnverifiedIdeBackendConfigs) || cachedIdeQuotaSummaryFromVerifiedCli;
     const built = buildQuotaCapUiSummary(quotaCapCoordinator.estimator, {
         account,
-        configs: isUnverifiedCli || suppressUnverifiedBackendLiveFractions ? [] : cachedModelConfigs,
-        // Strictly pass verified `cachedQuotaSummary` ONLY for named accounts — never unverified CLI!
+        configs: allowLiveConfigs ? cachedModelConfigs : [],
+        // Strictly pass verified `cachedQuotaSummary` ONLY for named accounts — never unverified CLI or unidentified backend!
         quotaSummary: isUnverifiedCli
             ? unverifiedIdeCliQuotaSummary
-            : (suppressUnverifiedBackendLiveFractions ? null : cachedQuotaSummary),
+            : (allowLiveQuotaSummary ? cachedQuotaSummary : null),
         displayCurrency: {
             code: sharedAppSettings.displayCurrency,
             ...(sharedAppSettings.customFxRate !== null && sharedAppSettings.customFxRate > 0
@@ -3375,6 +3379,7 @@ function applyIdeAgyUsageResult(
         if (res.accountVerified) {
             if (!lsQuotaSummaryAvailable || res.trigger === 'manual') {
                 cachedQuotaSummary = res.summary;
+                cachedIdeQuotaSummaryFromVerifiedCli = true;
                 lastIdeLsQuotaAtMs = nowMs;
                 if (typeof statusBar !== 'undefined') {
                     statusBar.setQuotaSummary(res.summary);
@@ -3810,6 +3815,7 @@ function triggerLiveAuxiliaryMetadataRefresh(
             if (gotQuota) {
                 const quotaChanged = hasAuxiliaryMetadataChanged(cachedQuotaSummary, quotaRes.value);
                 cachedQuotaSummary = quotaRes.value;
+                cachedIdeQuotaSummaryFromVerifiedCli = false;
                 lastIdeLsQuotaAtMs = Date.now();
                 if (userInfoVerifiedGeneration === modelMetadataGeneration || !(cachedUserInfo?.email || currentAccountEmail)) {
                     recordQuotaRunwaysFromState(cachedModelConfigs, cachedQuotaSummary);
@@ -4512,6 +4518,7 @@ export function activate(context: vscode.ExtensionContext): void {
     unverifiedIdeCliQuotaSummary = null;
     userInfoVerifiedGeneration = -1;
     hasUnverifiedIdeBackendConfigs = false;
+    cachedIdeQuotaSummaryFromVerifiedCli = false;
     lastIdeLsQuotaAtMs = 0;
     lastIdeUnverifiedCliAtMs = 0;
     idePinActionQueue = Promise.resolve();
@@ -5131,6 +5138,7 @@ export async function deactivate(): Promise<void> {
     unverifiedIdeCliQuotaSummary = null;
     userInfoVerifiedGeneration = -1;
     hasUnverifiedIdeBackendConfigs = false;
+    cachedIdeQuotaSummaryFromVerifiedCli = false;
     lastIdeLsQuotaAtMs = 0;
     lastIdeUnverifiedCliAtMs = 0;
     idePinActionQueue = Promise.resolve();

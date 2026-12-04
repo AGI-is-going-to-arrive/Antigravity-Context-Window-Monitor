@@ -1806,6 +1806,7 @@ export function createSidecarRuntimeProvider(
     let modelMetadataGeneration = 0;
     let userInfoVerifiedGeneration = -1;
     let hasUnverifiedBackendConfigs = false;
+    let cachedQuotaSummaryFromVerifiedCli = false;
     let lastLsQuotaAtMs = 0;
     let lastUnverifiedCliAtMs = 0;
     let pinActionQueue: Promise<unknown> = Promise.resolve();
@@ -2860,7 +2861,12 @@ export function createSidecarRuntimeProvider(
                 }
             }
         }
-        const canExposeSessionCapSummary = !isCustomModelActive && (sessionAllow5hUsd || sessionAllow7dUsd);
+        const sessionPrimaryAllowUsd = effectiveSessionCapPool?.primaryWindow === '7d'
+            ? sessionAllow7dUsd
+            : sessionAllow5hUsd;
+        const canExposeSessionCapSummary = !isCustomModelActive
+            && Boolean(effectiveSessionCapPool?.primary.projection.isEstimated)
+            && sessionPrimaryAllowUsd;
         const estQuotaCapSummary = canExposeSessionCapSummary
             ? buildConciseOverlayQuotaCapSummary(overlayCapSummary, effectiveSessionCapPool)
             : undefined;
@@ -2871,10 +2877,10 @@ export function createSidecarRuntimeProvider(
         );
         const session5hVal = sessionAllow5hUsd && effectiveSessionCapPool?.fiveHour.projection.isEstimated ? effectiveSessionCapPool.fiveHour.valueText : undefined;
         const sessionWeeklyVal = sessionAllow7dUsd && effectiveSessionCapPool?.weekly.projection.isEstimated ? effectiveSessionCapPool.weekly.valueText : undefined;
-        const sessionProv = sessionAnyEst ? (effectiveSessionCapPool?.primary.provenanceLabel || undefined) : undefined;
-        const sessionBaseBadge = effectiveSessionCapPool?.primary.baselineBadgeText || undefined;
+        const sessionProv = sessionPrimaryAllowUsd && sessionAnyEst ? (effectiveSessionCapPool?.primary.provenanceLabel || undefined) : undefined;
+        const sessionBaseBadge = sessionPrimaryAllowUsd ? (effectiveSessionCapPool?.primary.baselineBadgeText || undefined) : undefined;
         const sessionBaseTone = sessionBaseBadge ? effectiveSessionCapPool?.primary.baselineTone : undefined;
-        const sessionMixNote = effectiveSessionCapPool?.primary.mixShiftNote || undefined;
+        const sessionMixNote = sessionPrimaryAllowUsd ? (effectiveSessionCapPool?.primary.mixShiftNote || undefined) : undefined;
         const fontSizePreset = normalizeCdpOverlayFontSize(appSettings.cdpOverlayFontSize);
         const highContrast: boolean | 'auto' = appSettings.cdpOverlayHighContrast ? true : 'auto';
         const overlayDisplayLanguage: 'en' | 'zh' | 'both' = appSettings.languagePreference === 'both' ? 'both' : lang;
@@ -3090,6 +3096,7 @@ export function createSidecarRuntimeProvider(
     function invalidateLiveModelMetadata(): void {
         modelMetadataGeneration++;
         userInfoVerifiedGeneration = -1;
+        cachedQuotaSummaryFromVerifiedCli = false;
         lastLsQuotaAtMs = 0;
         lastUnverifiedCliAtMs = 0;
         resetImageWorkflowCache();
@@ -3237,15 +3244,17 @@ export function createSidecarRuntimeProvider(
         const isUnverifiedCli = fallbackAcct === UNVERIFIED_CLI_ACCOUNT_KEY;
         const isInactive = isInactiveCachedAccount(fallbackAcct);
         const isRealAcct = fallbackAcct !== 'default' && !isUnverifiedCli;
-        const suppressUnverifiedBackend = isRealAcct && hasUnverifiedBackendConfigs;
+        const backendVerified = userInfoVerifiedGeneration === modelMetadataGeneration;
+        const allowLiveConfigs = !isUnverifiedCli && !isInactive && (!isRealAcct || (backendVerified && !hasUnverifiedBackendConfigs));
+        const allowLiveQuotaSummary = !isInactive && (!isRealAcct || (backendVerified && !hasUnverifiedBackendConfigs) || cachedQuotaSummaryFromVerifiedCli);
         const effectiveLangPref: LanguagePreference | Language = params.lang ?? (appSettings.languagePreference === 'both' ? 'both' : getLanguage());
         const built = buildQuotaCapUiSummary(quotaCapEstimator, {
             account: fallbackAcct,
-            configs: isUnverifiedCli || isInactive || suppressUnverifiedBackend ? [] : cachedModelConfigs,
-            // Strictly pass verified `cachedQuotaSummary` ONLY for named accounts — never unverified CLI!
-            quotaSummary: isInactive || suppressUnverifiedBackend
-                ? null
-                : (isUnverifiedCli ? unverifiedCliQuotaSummary : cachedQuotaSummary),
+            configs: allowLiveConfigs ? cachedModelConfigs : [],
+            // Strictly pass verified `cachedQuotaSummary` ONLY for named accounts — never unverified CLI or unidentified backend!
+            quotaSummary: isUnverifiedCli
+                ? unverifiedCliQuotaSummary
+                : (allowLiveQuotaSummary ? cachedQuotaSummary : null),
             displayCurrency: buildCurrencyConfig(),
             customFxRate: appSettings.customFxRate,
             customFxCurrency: appSettings.customFxCurrency,
@@ -3338,6 +3347,7 @@ export function createSidecarRuntimeProvider(
             if (res.accountVerified) {
                 if (!lsQuotaSummaryAvailable || res.trigger === 'manual') {
                     cachedQuotaSummary = res.summary;
+                    cachedQuotaSummaryFromVerifiedCli = true;
                     lastLsQuotaAtMs = nowMs;
                 }
                 observeAndPersistQuotaCaps(nowMs, {
@@ -3706,6 +3716,7 @@ export function createSidecarRuntimeProvider(
             if (gotOrch) { cachedOrchestratorSettings = orchRes.value; }
             if (gotQuota) {
                 cachedQuotaSummary = quotaRes.value;
+                cachedQuotaSummaryFromVerifiedCli = false;
                 lastLsQuotaAtMs = deps.now();
                 if (
                     cachedModelConfigs.length > 0

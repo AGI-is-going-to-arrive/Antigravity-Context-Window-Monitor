@@ -3472,9 +3472,7 @@ function mergeSameEpochActiveCycles(
         const bEntry = base?.ledgerEntries[id];
         if (oEntry && tEntry) {
             const bestPhase = phaseRank(oEntry.phase) >= phaseRank(tEntry.phase) ? oEntry.phase : tEntry.phase;
-            const strictEntry = bestPhase !== 'paired'
-                ? (oEntry.strictUnpriced ? oEntry : (tEntry.strictUnpriced ? tEntry : null))
-                : null;
+            const strictEntry = oEntry.strictUnpriced ? oEntry : (tEntry.strictUnpriced ? tEntry : null);
             if (strictEntry) {
                 mergedLedger[id] = {
                     ...strictEntry,
@@ -3626,12 +3624,16 @@ function mergeSameEpochActiveCycles(
     }
 
     const mergedUnattributedIntervals = subtractBurnIntervals(rawUnattrib, mergedPairedIntervals);
-    const oImplicitFloor = ours.pairedBurnFraction > sumBurnIntervals(oPairedEff) + 1e-9 ? ours.pairedBurnFraction : 0;
-    const tImplicitFloor = theirs.pairedBurnFraction > sumBurnIntervals(tPairedEff) + 1e-9 ? theirs.pairedBurnFraction : 0;
+    const oUnrep = Math.max(0, ours.pairedBurnFraction - sumBurnIntervals(oPairedEff));
+    const tUnrep = Math.max(0, theirs.pairedBurnFraction - sumBurnIntervals(tPairedEff));
+    const oImplicitFloor = oUnrep > 1e-9 ? ours.pairedBurnFraction : 0;
+    const tImplicitFloor = tUnrep > 1e-9 ? theirs.pairedBurnFraction : 0;
     const mergedLegacyBurnFloor = clamp01(normalizeZero(
         Math.max(ours.legacyPairedBurnFloor ?? 0, theirs.legacyPairedBurnFloor ?? 0, oImplicitFloor, tImplicitFloor),
     ));
-    const mergedPairedBurn = clamp01(normalizeZero(Math.max(sumBurnIntervals(mergedPairedIntervals), mergedLegacyBurnFloor)));
+    const mergedPairedBurn = clamp01(normalizeZero(
+        Math.max(sumBurnIntervals(mergedPairedIntervals) + Math.max(oUnrep, tUnrep), mergedLegacyBurnFloor),
+    ));
     const mergedUnattributedBurn = sumBurnIntervals(mergedUnattributedIntervals);
 
     const merged: QuotaCapActiveCycle = {

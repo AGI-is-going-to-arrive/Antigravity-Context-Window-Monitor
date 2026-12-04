@@ -806,7 +806,7 @@ export class GMTracker {
                             || (willBeStartupBaselined && !isPostSwitchLiveCall)
                             || (preSwitchSteps !== undefined && t.stepCount <= preSwitchSteps)
                             || (this.#accountSwitchedAtMs > 0 && callMs < this.#accountSwitchedAtMs)
-                            || (this.#accountSwitchedAtMs === 0 && !isRunning && !justBecameIdle && !this.#runningUnderCurrentAccount.has(t.cascadeId))
+                            || (this.#accountSwitchedAtMs === 0 && !isPostSwitchLiveCall && !isRunning && !justBecameIdle && !this.#runningUnderCurrentAccount.has(t.cascadeId))
                         );
                         c.accountEmail = this.#currentAccountEmail;
                         c.accountInferred = inferredPostSwitch;
@@ -1747,7 +1747,7 @@ export class GMTracker {
             // Defer trailing in-flight calls while CASCADE_RUN_STATUS_RUNNING so streaming LLM calls
             // wait until completion (`stopReason` / `streamingSeconds` / `hasError`) or RUNNING -> IDLE.
             let effectiveEnd = conv.calls.length;
-            if (this._lastRunningStatus.get(id) === true) {
+            if (this._lastRunningStatus.get(id) === true || conv.deferTrailingInFlight === true) {
                 while (effectiveEnd > start && shouldDeferInFlightTrailingCall(conv.calls[effectiveEnd - 1])) {
                     effectiveEnd--;
                 }
