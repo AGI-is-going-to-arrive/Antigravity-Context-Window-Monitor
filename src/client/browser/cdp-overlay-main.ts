@@ -687,15 +687,19 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                             ? '5h'
                             : ''))
                     : ''));
-        const fallbackWinMatches = !effWin
-            || !fallbackPool
-            || !fallbackPool.primaryWindow
-            || fallbackPool.primaryWindow === effWin;
-        const prov = cleanNonEmptyText(p.sessionQuotaProvenanceText)
-            || cleanNonEmptyText(p.provenanceText)
+        const topProv = cleanNonEmptyText(p.sessionQuotaProvenanceText)
+            || cleanNonEmptyText(p.provenanceText);
+        const topBaseBadge = cleanNonEmptyText(p.sessionQuotaBaselineBadgeText)
+            || cleanNonEmptyText(p.baselineBadgeText);
+        const fallbackWinMatches = !topProv
+            && !topBaseBadge
+            && (!effWin
+                || !fallbackPool
+                || !fallbackPool.primaryWindow
+                || fallbackPool.primaryWindow === effWin);
+        const prov = topProv
             || (fallbackWinMatches ? cleanNonEmptyText(fallbackPool && fallbackPool.provenanceText) : '');
-        const baseBadge = cleanNonEmptyText(p.sessionQuotaBaselineBadgeText)
-            || cleanNonEmptyText(p.baselineBadgeText)
+        const baseBadge = topBaseBadge
             || (fallbackWinMatches ? cleanNonEmptyText(fallbackPool && fallbackPool.baselineBadgeText) : '');
         const subParts: string[] = [];
         if (prov) { subParts.push(prov); }
@@ -3587,18 +3591,32 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const sessTop = el('div', 'acm-qp-session-model');
         sessTop.appendChild(el('span', '', p.modelName || bi(lang, 'No active model', '暂无活跃模型')));
         const sessRight = el('div', 'acm-pool-right');
-        const sessProvText = cleanNonEmptyText(p.sessionQuotaProvenanceText)
-            || cleanNonEmptyText(p.provenanceText)
-            || cleanNonEmptyText(currentPool && currentPool.provenanceText);
-        const sessBaselineText = cleanNonEmptyText(p.sessionQuotaBaselineBadgeText)
-            || cleanNonEmptyText(p.baselineBadgeText)
-            || cleanNonEmptyText(currentPool && currentPool.baselineBadgeText);
+        const curPoolWithWin = currentPool as CdpOverlayQuotaPoolWithWindows | null;
+        const curPoolPrimaryWin = curPoolWithWin && curPoolWithWin.primaryWindow ? curPoolWithWin.primaryWindow : '';
+        const effSessWin = qCfg.windowMode === '7d'
+            ? '7d'
+            : (qCfg.windowMode === '5h'
+                ? '5h'
+                : (p.tightestQuotaWindowTag === '7d' || (!p.tightestQuotaWindowTag && curPoolPrimaryWin === '7d')
+                    ? '7d'
+                    : (p.tightestQuotaWindowTag === '5h' || (!p.tightestQuotaWindowTag && curPoolPrimaryWin === '5h')
+                        ? '5h'
+                        : '')));
+        const topSessProv = cleanNonEmptyText(p.sessionQuotaProvenanceText) || cleanNonEmptyText(p.provenanceText);
+        const topSessBase = cleanNonEmptyText(p.sessionQuotaBaselineBadgeText) || cleanNonEmptyText(p.baselineBadgeText);
+        const topSessMix = cleanNonEmptyText(p.sessionQuotaMixNoteText) || cleanNonEmptyText(p.mixNoteText);
+        const hasHostSessionMeta = Boolean(topSessProv || topSessBase || topSessMix || p.sessionQuotaBaselineTone || p.baselineTone);
+        const currentPoolWinMatches = !hasHostSessionMeta
+            && (!effSessWin || !curPoolPrimaryWin || curPoolPrimaryWin === effSessWin);
+        const sessProvText = topSessProv
+            || (currentPoolWinMatches ? cleanNonEmptyText(currentPool && currentPool.provenanceText) : '');
+        const sessBaselineText = topSessBase
+            || (currentPoolWinMatches ? cleanNonEmptyText(currentPool && currentPool.baselineBadgeText) : '');
         const sessBaselineTone = p.sessionQuotaBaselineTone
             || p.baselineTone
-            || (currentPool ? currentPool.baselineTone : undefined);
-        const sessMixNote = cleanNonEmptyText(p.sessionQuotaMixNoteText)
-            || cleanNonEmptyText(p.mixNoteText)
-            || cleanNonEmptyText(currentPool && currentPool.mixNoteText);
+            || (currentPoolWinMatches && currentPool ? currentPool.baselineTone : undefined);
+        const sessMixNote = topSessMix
+            || (currentPoolWinMatches ? cleanNonEmptyText(currentPool && currentPool.mixNoteText) : '');
         if (sessProvText) {
             const provEl = el('span', 'acm-pill-badge', sessProvText);
             provEl.setAttribute('data-quota-provenance', 'session');

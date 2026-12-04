@@ -3774,6 +3774,42 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(crossPoolCapRow.textContent).toContain('~$200.00 left / ~$250.00 est.');
         expect(crossPoolCapRow.textContent).not.toContain('Current Cycle');
         expect(crossPoolCapRow.textContent).not.toContain('Lower vs Baseline');
+
+        // #74: Quota -> Current Session Model card (`.acm-qp-session-card`) also gates `currentPool.*` metadata on window match
+        // AND never mixes host-supplied `sessionQuotaProvenanceText` (`Pinned Baseline`) with `currentPool.baselineBadgeText` (`5h`'s `-20%`)!
+        const mixedQuotaTab = findOverlayEls(mixedTopHost.shadowRoot, el => el.getAttribute('data-tab-view') === 'quota')[0];
+        for (const fn of mixedQuotaTab.listeners.get('click') ?? []) {
+            fn({ type: 'click', target: mixedQuotaTab, preventDefault: () => {}, stopPropagation: () => {} });
+        }
+        const sessCardUnmatched = findOverlayEls(mixedQpBody, el => el.classList.contains('acm-qp-session-card'))[0];
+        expect(sessCardUnmatched).toBeDefined();
+        expect(sessCardUnmatched.textContent).not.toContain('Current Cycle');
+        expect(sessCardUnmatched.textContent).not.toContain('Lower vs Baseline');
+
+        mixedHarness.handle.applyState(
+            {
+                ...crossPoolTightest,
+                sessionQuotaProvenanceText: 'Pinned Baseline',
+                sessionQuotaBaselineBadgeText: undefined,
+                baselineBadgeText: undefined,
+                quotaPools: [{
+                    poolKey: 'gemini',
+                    label: 'Gemini',
+                    remainingPct: 60,
+                    weeklyRemainingPct: 80,
+                    isCurrentSessionModel: true,
+                    primaryWindow: '5h',
+                    fiveHourValueText: '~$60.00 left / ~$100.00 est.',
+                    weeklyValueText: '~$200.00 left / ~$250.00 est.',
+                    provenanceText: 'Current Cycle',
+                    baselineBadgeText: 'Lower vs Baseline (-20%)',
+                }],
+            },
+            { appTopBarEnabled: true, appComposerRingEnabled: false },
+        );
+        const sessCardPinned7d = findOverlayEls(mixedQpBody, el => el.classList.contains('acm-qp-session-card'))[0];
+        expect(sessCardPinned7d.textContent).toContain('Pinned Baseline');
+        expect(sessCardPinned7d.textContent).not.toContain('Lower vs Baseline');
         await sidecar71.dispose();
 
         // 3. #53.12 & #53.13 in IDE (`extension.ts`)
