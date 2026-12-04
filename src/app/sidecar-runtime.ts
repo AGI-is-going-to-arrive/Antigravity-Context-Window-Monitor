@@ -2861,9 +2861,16 @@ export function createSidecarRuntimeProvider(
                 }
             }
         }
-        const sessionPrimaryAllowUsd = effectiveSessionCapPool?.primaryWindow === '7d'
-            ? sessionAllow7dUsd
-            : sessionAllow5hUsd;
+        const displayedOverlayWin = wMode === '7d'
+            ? '7d'
+            : (wMode === '5h'
+                ? '5h'
+                : (tightestQuotaWindowTag ?? effectiveSessionCapPool?.primaryWindow ?? '5h'));
+        const sessionPrimaryAllowUsd = Boolean(
+            effectiveSessionCapPool
+            && displayedOverlayWin === effectiveSessionCapPool.primaryWindow
+            && (displayedOverlayWin === '7d' ? sessionAllow7dUsd : sessionAllow5hUsd),
+        );
         const canExposeSessionCapSummary = !isCustomModelActive
             && Boolean(effectiveSessionCapPool?.primary.projection.isEstimated)
             && sessionPrimaryAllowUsd;

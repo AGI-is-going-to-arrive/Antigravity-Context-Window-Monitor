@@ -4350,7 +4350,8 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             }
 
             // 2. Compacted forward switch (`base` has `mapped $12` -> Host A switches `fold-target` to `strict $0` and compacts into `__rollup__`,
-            // while Host B still holds stale `mapped $12` pending + touches an unrelated call -> `__rollup__` MUST NOT add `+$12`!)
+            // while Host B finalizes `fold-target` at `1,000` outputTokens (`$18`) + touches an unrelated call -> `__rollup__` keeps `$0` for `fold-target`
+            // AND reconciles the `+900` upward token delta cleanly (#62.3 / #69.1)!)
             const hostMappedBase = new QuotaCapEstimator();
             hostMappedBase.observe({ ...key, remainingFraction: 0.90, resetTime: rIso, observedAtMs: t0, calls: [] });
             hostMappedBase.observe({
@@ -4358,7 +4359,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 remainingFraction: 0.90,
                 resetTime: rIso,
                 observedAtMs: t0 + 1_000,
-                calls: [{ callId: 'fold-target', costUsd: 12, isPriced: true, timestampMs: t0 + 100, model: 'Gemini 4 Neon' }],
+                calls: [{ callId: 'fold-target', costUsd: 12, isPriced: true, outputTokens: 100, timestampMs: t0 + 100, model: 'Gemini 4 Neon' }],
             });
             const baseMapped = hostMappedBase.serialize();
 
@@ -4369,7 +4370,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 remainingFraction: 0.90,
                 resetTime: rIso,
                 observedAtMs: t0 + 2_000,
-                calls: [{ callId: 'fold-target', costUsd: 0, isPriced: false, timestampMs: t0 + 100, model: 'Gemini 4 Neon' }],
+                calls: [{ callId: 'fold-target', costUsd: 0, isPriced: false, outputTokens: 100, timestampMs: t0 + 100, model: 'Gemini 4 Neon' }],
             });
             const fillerCalls = Array.from({ length: 505 }, (_, i) => ({
                 callId: `fill-${i}`,
@@ -4394,7 +4395,10 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 remainingFraction: 0.90,
                 resetTime: rIso,
                 observedAtMs: t0 + 21_000,
-                calls: [{ callId: 'b-extra', costUsd: 2.0, isPriced: true, timestampMs: t0 + 20_500, model: 'Gemini 4 Neon' }],
+                calls: [
+                    { callId: 'fold-target', costUsd: 18, isPriced: true, outputTokens: 1_000, timestampMs: t0 + 100, model: 'Gemini 4 Neon' },
+                    { callId: 'b-extra', costUsd: 2.0, isPriced: true, timestampMs: t0 + 20_500, model: 'Gemini 4 Neon' },
+                ],
             });
 
             for (const m of [
@@ -4405,6 +4409,32 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 expect(rehyd.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(505, 6);
                 expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.strictUnpriced).toBe(true);
                 expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.costUsd).toBe(0);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.outputTokens).toBe(1_000);
+                expect(rehyd.getActiveCycle(key)!.outputTokens).toBe(1_000);
+            }
+
+            // Both-folded `#69.1`: Host B ALSO compacts `fold-target` at `$18` + `1,000` outputTokens -> merge still keeps `$505` + `1,000` outputTokens!
+            const hostBFoldedMapped = QuotaCapEstimator.deserialize(baseMapped);
+            hostBFoldedMapped.observe({
+                ...key,
+                remainingFraction: 0.60,
+                resetTime: rIso,
+                observedAtMs: t0 + 22_000,
+                calls: [
+                    { callId: 'fold-target', costUsd: 18, isPriced: true, outputTokens: 1_000, timestampMs: t0 + 100, model: 'Gemini 4 Neon' },
+                    ...fillerCalls,
+                ],
+            });
+            for (const mBoth of [
+                mergeQuotaCapState3Way(baseMapped, hostAFoldedStrict.serialize(), hostBFoldedMapped.serialize()),
+                mergeQuotaCapState3Way(baseMapped, hostBFoldedMapped.serialize(), hostAFoldedStrict.serialize()),
+            ]) {
+                const rehyd = QuotaCapEstimator.deserialize(mBoth);
+                expect(rehyd.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(505, 6);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.strictUnpriced).toBe(true);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.costUsd).toBe(0);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.outputTokens).toBe(1_000);
+                expect(rehyd.getActiveCycle(key)!.outputTokens).toBe(1_000);
             }
 
             // 3. Compacted reverse switch (`baseCompactedStrict` has `fold-target` folded with `strictUnpriced: true` at `$0`,

@@ -3600,6 +3600,21 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
         expect(mixedQpBody.textContent).not.toContain('$90');
 
+        // #69.2: In `tightest` mode with verified `5h = 90%`, last verified `7d = 95%`, and unverified CLI `7d = 25%`,
+        // `tightestQuotaWindowTag` is `'7d'` while `effectiveSessionCapPool.primaryWindow` (verified) is `'5h'` ->
+        // `sidecar.buildOverlayPayload` MUST omit `estQuotaCapSummary` AND `cdp-overlay-main` MUST reject any stale `estQuotaCapSummary`!
+        await sidecar.handleAction({ command: 'updateAppSettings', patch: { quotaWindowMode: 'tightest' } });
+        const tightestMixedOverlay = sidecar.buildOverlayPayload(clockMs);
+        expect(tightestMixedOverlay.tightestQuotaWindowTag).toBe('7d');
+        expect(tightestMixedOverlay.estQuotaCapSummary).toBeUndefined();
+        mixedHarness.handle.applyState(
+            { ...tightestMixedOverlay, estQuotaCapSummary: 'Gemini: ~$90.00 / ~$100.00 left' },
+            { appTopBarEnabled: true, appComposerRingEnabled: false },
+        );
+        expect(findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
+        expect(mixedQpBody.textContent).not.toContain('$90');
+        await sidecar.handleAction({ command: 'updateAppSettings', patch: { quotaWindowMode: '7d' } });
+
         // #53.12 (App Sidecar): Empty `GetUserStatus` (`configs: [], userInfo: null`) resets `userInfoVerifiedGeneration = -1`
         // so a subsequent `fetchUserQuotaSummary` (`0.11`) is NOT attributed to retained Alice!
         currentFullStatus = { ok: true, configs: [], userInfo: null };

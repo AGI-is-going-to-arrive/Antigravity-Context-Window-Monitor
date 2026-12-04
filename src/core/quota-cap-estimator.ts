@@ -2785,10 +2785,12 @@ export class QuotaCapEstimator {
                             }
                             if (modelName) {
                                 existingEntry.dominantModel = modelName;
-                                existingEntry.modelCosts = {
-                                    ...(existingEntry.modelCosts ?? {}),
-                                    [modelName]: Math.max(existingEntry.modelCosts?.[modelName] ?? 0, existingEntry.costUsd > 0 ? existingEntry.costUsd : 1e-6),
-                                };
+                                if (!existingEntry.strictUnpriced) {
+                                    existingEntry.modelCosts = {
+                                        ...(existingEntry.modelCosts ?? {}),
+                                        [modelName]: Math.max(existingEntry.modelCosts?.[modelName] ?? 0, existingEntry.costUsd > 0 ? existingEntry.costUsd : 1e-6),
+                                    };
+                                }
                             }
                             if (existingEntry.phase === 'paired') {
                                 updatedExistingPaired = true;
@@ -3398,6 +3400,13 @@ function mergeSameEpochActiveCycles(
                 const resolvedStrict = resolveStrictUnpriced3Way(bFoldStrict, Boolean(wm.strictUnpriced), Boolean(om.strictUnpriced));
                 if (resolvedStrict) {
                     downgradeCompactedCallToStrictUnpriced(rollupCopy, mergedCompactedMeta, fid);
+                    applyMonotonicDeltaToCompactedCall(rollupCopy, mergedCompactedMeta, fid, {
+                        ...om,
+                        costUsd: 0,
+                        pricedCalls: 0,
+                        unpricedCalls: Math.max(1, om.unpricedCalls),
+                        dominantModel: undefined,
+                    });
                 } else {
                     delete wm.strictUnpriced;
                     applyMonotonicDeltaToCompactedCall(rollupCopy, mergedCompactedMeta, fid, om);
@@ -3533,6 +3542,18 @@ function mergeSameEpochActiveCycles(
                 const resolvedStrict = resolveStrictUnpriced3Way(bStrict, Boolean(cm.strictUnpriced), Boolean(peerCand.strictUnpriced));
                 if (resolvedStrict) {
                     downgradeCompactedCallToStrictUnpriced(mergedLedger.__rollup__, mergedCompactedMeta, normFoldKey);
+                    applyMonotonicDeltaToCompactedCall(mergedLedger.__rollup__, mergedCompactedMeta, normFoldKey, {
+                        ...peerCand,
+                        costUsd: 0,
+                        pricedCalls: 0,
+                        unpricedCalls: Math.max(1, peerCand.unpricedCalls),
+                        inputTokens: Math.max(oEntry?.inputTokens ?? 0, tEntry?.inputTokens ?? 0, peerCand.inputTokens),
+                        outputTokens: Math.max(oEntry?.outputTokens ?? 0, tEntry?.outputTokens ?? 0, peerCand.outputTokens),
+                        cacheReadTokens: Math.max(oEntry?.cacheReadTokens ?? 0, tEntry?.cacheReadTokens ?? 0, peerCand.cacheReadTokens),
+                        cacheCreationTokens: Math.max(oEntry?.cacheCreationTokens ?? 0, tEntry?.cacheCreationTokens ?? 0, peerCand.cacheCreationTokens),
+                        timestampMs: Math.max(oEntry?.timestampMs ?? 0, tEntry?.timestampMs ?? 0, peerCand.timestampMs),
+                        dominantModel: undefined,
+                    });
                 } else {
                     delete cm.strictUnpriced;
                     applyMonotonicDeltaToCompactedCall(mergedLedger.__rollup__, mergedCompactedMeta, normFoldKey, peerCand);
@@ -3604,6 +3625,11 @@ function mergeSameEpochActiveCycles(
                     targetUncompacted.pricedCalls = 0;
                     targetUncompacted.unpricedCalls = Math.max(1, targetUncompacted.unpricedCalls || 1);
                     targetUncompacted.strictUnpriced = true;
+                    targetUncompacted.inputTokens = Math.max(targetUncompacted.inputTokens, fm.inputTokens);
+                    targetUncompacted.outputTokens = Math.max(targetUncompacted.outputTokens, fm.outputTokens);
+                    targetUncompacted.cacheReadTokens = Math.max(targetUncompacted.cacheReadTokens, fm.cacheReadTokens);
+                    targetUncompacted.cacheCreationTokens = Math.max(targetUncompacted.cacheCreationTokens, fm.cacheCreationTokens);
+                    targetUncompacted.timestampMs = Math.max(targetUncompacted.timestampMs, fm.timestampMs);
                     targetUncompacted.phase = 'paired';
                     delete targetUncompacted.modelCosts;
                     continue;

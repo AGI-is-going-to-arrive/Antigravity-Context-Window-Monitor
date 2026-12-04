@@ -686,10 +686,6 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         if (baseBadge) { subParts.push(baseBadge); }
         const subText = subParts.join(' · ');
 
-        if (explicitSummary) {
-            return { valueText: explicitSummary, subText };
-        }
-
         const sess5h = cleanNonEmptyText(p.sessionQuota5hValueText)
             || cleanNonEmptyText(p.fiveHourValueText)
             || cleanNonEmptyText(fallbackPool && fallbackPool.fiveHourValueText);
@@ -708,25 +704,26 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                             ? '5h'
                             : ''))
                     : ''));
-        if (effWin === '7d') {
-            const hasWeeklyReading = typeof p.sessionQuotaWeeklyPct === 'number'
-                || (Array.isArray(p.quotaPools) && p.quotaPools.some(q => q && typeof q.weeklyRemainingPct === 'number'));
-            if (sess7d) {
-                return { valueText: sess7d, subText };
-            }
-            if (hasWeeklyReading) {
-                return { valueText: '', subText: '' };
-            }
+        const hasWeeklyReading = typeof p.sessionQuotaWeeklyPct === 'number'
+            || pools.some(q => q && typeof q.weeklyRemainingPct === 'number');
+        const has5hReading = typeof p.sessionQuota5hPct === 'number'
+            || pools.some(q => q && typeof q.remainingPct === 'number');
+        if (effWin === '7d' && hasWeeklyReading && !sess7d) {
+            return { valueText: '', subText: '' };
         }
-        if (effWin === '5h') {
-            const has5hReading = typeof p.sessionQuota5hPct === 'number'
-                || (Array.isArray(p.quotaPools) && p.quotaPools.some(q => q && typeof q.remainingPct === 'number'));
-            if (sess5h) {
-                return { valueText: sess5h, subText };
-            }
-            if (has5hReading) {
-                return { valueText: '', subText: '' };
-            }
+        if (effWin === '5h' && has5hReading && !sess5h) {
+            return { valueText: '', subText: '' };
+        }
+
+        if (explicitSummary) {
+            return { valueText: explicitSummary, subText };
+        }
+
+        if (effWin === '7d' && sess7d) {
+            return { valueText: sess7d, subText };
+        }
+        if (effWin === '5h' && sess5h) {
+            return { valueText: sess5h, subText };
         }
         if (sess5h) {
             return { valueText: sess5h, subText };
