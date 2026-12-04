@@ -13,13 +13,15 @@ import {
     type CurrencyInput,
 } from './core/currency';
 import type { AgyUsageRunnerStatus, AgyUsageStatusCode } from './core/agy-usage-cli';
+import { parsePositivePoolResetMs } from './pool-utils';
 import {
-    maskQuotaCapAccountLabel,
-    normalizeQuotaCapAccount,
-    parseQuotaCapSeriesKey,
     QUOTA_CAP_DISCLAIMER_EN,
     QUOTA_CAP_DISCLAIMER_ZH,
     QuotaCapEstimator,
+    RESET_EPOCH_JITTER_TOLERANCE_MS,
+    maskQuotaCapAccountLabel,
+    normalizeQuotaCapAccount,
+    parseQuotaCapSeriesKey,
     type PinnedQuotaCapBaseline,
     type QuotaCapActiveCycle,
     type QuotaCapBaselineComparison,
@@ -380,13 +382,79 @@ export interface AgyUsageCliUiStatus {
     isolatedQuotaText?: string | null;
 }
 
+const STANDARD_SAFE_QUOTA_DISPLAY_NAMES = new Set([
+    'gemini',
+    'gemini models',
+    'claude / gpt',
+    'claude and gpt models',
+    'imagen',
+    'image models',
+    'quota',
+    '5-hour',
+    '5h',
+    'five hour limit remaining',
+    'weekly',
+    '7d',
+    'weekly limit remaining',
+]);
+
+function sanitizeQuotaDisplayName(raw: string | undefined, _scrub: (text: string) => string, fallback: string): string {
+    const clean = (raw || '').trim();
+    if (!clean) { return fallback; }
+    if (STANDARD_SAFE_QUOTA_DISPLAY_NAMES.has(clean.toLowerCase())) {
+        return clean;
+    }
+    // Any unrecognized / custom tenant or account displayName is replaced with generic fallback when masked
+    return fallback;
+}
+
+export function sanitizeQuotaSummaryForPrivacy(
+    summary: UserQuotaSummary | null | undefined,
+    scrub: (text: string) => string,
+): UserQuotaSummary | null {
+    if (!summary) { return null; }
+    const sanitizeWindow = <T extends { bucketId: string; displayName: string; description?: string; window?: string }>(
+        win: T,
+        fallbackLabel: string,
+    ): T => {
+        const { description: _desc, ...restWin } = win;
+        return {
+            ...restWin,
+            bucketId: scrub(win.bucketId || ''),
+            displayName: sanitizeQuotaDisplayName(win.displayName, scrub, fallbackLabel),
+        } as T;
+    };
+    const groups = Array.isArray(summary.groups)
+        ? summary.groups.map((grp) => {
+            const defaultGroupLabel = grp.pool === 'gemini'
+                ? 'Gemini Models'
+                : (grp.pool === 'premium' ? 'Claude and GPT models' : 'Quota');
+            const { description: _grpDesc, ...restGrp } = grp;
+            return {
+                ...restGrp,
+                displayName: sanitizeQuotaDisplayName(grp.displayName, scrub, defaultGroupLabel),
+                ...(grp.fiveHour ? { fiveHour: sanitizeWindow(grp.fiveHour, '5-Hour') } : {}),
+                ...(grp.weekly ? { weekly: sanitizeWindow(grp.weekly, 'Weekly') } : {}),
+                buckets: Array.isArray(grp.buckets)
+                    ? grp.buckets.map((b) => sanitizeWindow(b, b.window === 'weekly' ? 'Weekly' : '5-Hour'))
+                    : [],
+            };
+        })
+        : [];
+    // Omit free-form `description` fields completely in masked payloads so account/tenant notes never leak
+    return { groups };
+}
+
 export function formatIsolatedAgyQuotaSummaryText(
     summary: UserQuotaSummary | null | undefined,
     directionMode: QuotaDirectionMode = 'remaining',
+    options?: { privacyMasked?: boolean; redactFn?: (text: string) => string },
 ): string | null {
     if (!summary || !Array.isArray(summary.groups) || summary.groups.length === 0) {
         return null;
     }
+    const masked = Boolean(options?.privacyMasked);
+    const scrub = options?.redactFn ?? ((s: string) => s);
     const groupParts: string[] = [];
     for (const grp of summary.groups.slice(0, 3)) {
         const winParts: string[] = [];
@@ -401,9 +469,12 @@ export function formatIsolatedAgyQuotaSummaryText(
             winParts.push(`7d ${pct7}%`);
         }
         if (winParts.length > 0) {
+            const rawFallback = grp.displayName || grp.pool || 'Quota';
             const name = grp.pool === 'gemini'
                 ? 'Gemini'
-                : (grp.pool === 'premium' ? 'Claude / GPT' : (grp.displayName || grp.pool || 'Quota'));
+                : (grp.pool === 'premium'
+                    ? 'Claude / GPT'
+                    : (masked ? sanitizeQuotaDisplayName(rawFallback, scrub, 'Quota') : rawFallback));
             groupParts.push(`${name} ${winParts.join(' · ')}`);
         }
     }
@@ -700,13 +771,21 @@ export function buildQuotaCapUiSummary(
             ? selectMonitorQuotaGroups(options.configs ?? [], '', options.quotaSummary)
             : []);
 
-    const fractionsByPool = new Map<string, { fiveHour?: number | null; weekly?: number | null; label?: string }>();
+    const fractionsByPool = new Map<string, {
+        fiveHour?: number | null;
+        weekly?: number | null;
+        fiveHourResetEpoch?: number | null;
+        weeklyResetEpoch?: number | null;
+        label?: string;
+    }>();
     for (const g of groups) {
         const pKey = (g.pool || g.key || '').trim().toLowerCase();
         if (!pKey) { continue; }
         fractionsByPool.set(pKey, {
             fiveHour: g.fiveHourQuota ? g.fiveHourQuota.remainingFraction : g.minimum,
             weekly: g.weeklyQuota ? g.weeklyQuota.remainingFraction : undefined,
+            fiveHourResetEpoch: parsePositivePoolResetMs(g.fiveHourQuota?.resetTime ?? g.resetTime),
+            weeklyResetEpoch: parsePositivePoolResetMs(g.weeklyQuota?.resetTime),
             label: g.label,
         });
     }
@@ -718,6 +797,8 @@ export function buildQuotaCapUiSummary(
             fractionsByPool.set(pKey, {
                 fiveHour: fracs.fiveHour !== undefined ? fracs.fiveHour : prev?.fiveHour,
                 weekly: fracs.weekly !== undefined ? fracs.weekly : prev?.weekly,
+                fiveHourResetEpoch: prev?.fiveHourResetEpoch,
+                weeklyResetEpoch: prev?.weeklyResetEpoch,
                 label: prev?.label,
             });
         }
@@ -753,20 +834,32 @@ export function buildQuotaCapUiSummary(
     const disclaimerText = t('quota.capDisclaimer', effLang);
     const fullDisclaimerText = tBi(QUOTA_CAP_DISCLAIMER_EN, QUOTA_CAP_DISCLAIMER_ZH, ' / ', effLang);
 
-    const buildWindowSummary = (pool: string, win: QuotaCapWindow, overrideFrac: number | null | undefined): QuotaCapWindowUiSummary => {
+    const buildWindowSummary = (
+        pool: string,
+        win: QuotaCapWindow,
+        overrideFrac: number | null | undefined,
+        overrideResetEpoch?: number | null,
+    ): QuotaCapWindowUiSummary => {
         const activeCycle = estimator.getActiveCycle({ account, pool, window: win });
+        const isStaleOverrideEpoch = Boolean(
+            activeCycle?.resetEpoch != null
+            && overrideResetEpoch != null
+            && overrideResetEpoch > 0
+            && overrideResetEpoch < activeCycle.resetEpoch - RESET_EPOCH_JITTER_TOLERANCE_MS,
+        );
         const effectiveOverrideFrac = activeCycle?.frozenAtZero
             ? 0
-            : overrideFrac;
+            : (isStaleOverrideEpoch ? undefined : overrideFrac);
         const projection = estimator.project(
             { account, pool, window: win },
             {
                 ...(effectiveOverrideFrac !== undefined ? { remainingFraction: effectiveOverrideFrac } : {}),
+                ...(overrideResetEpoch !== undefined ? { resetEpoch: overrideResetEpoch } : {}),
                 quotaDirectionMode,
                 currency: currencyInput,
                 privacyMasked,
                 isCustomModelActive,
-            },
+            } as Parameters<typeof estimator.project>[1],
         );
         const rawHistory: QuotaCapSettledCycle[] = estimator.getSettledHistory({ account, pool, window: win });
 
@@ -897,8 +990,8 @@ export function buildQuotaCapUiSummary(
 
     for (const pool of orderedPools) {
         const fracEntry = fractionsByPool.get(pool);
-        const fiveHour = buildWindowSummary(pool, '5h', fracEntry?.fiveHour);
-        const weekly = buildWindowSummary(pool, '7d', fracEntry?.weekly);
+        const fiveHour = buildWindowSummary(pool, '5h', fracEntry?.fiveHour, fracEntry?.fiveHourResetEpoch);
+        const weekly = buildWindowSummary(pool, '7d', fracEntry?.weekly, fracEntry?.weeklyResetEpoch);
 
         let primaryWindow: QuotaCapWindow = '5h';
         if (quotaWindowMode === '7d') {

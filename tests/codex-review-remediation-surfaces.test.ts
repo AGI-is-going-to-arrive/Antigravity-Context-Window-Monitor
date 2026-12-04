@@ -74,6 +74,7 @@ import {
     deactivate,
     getIdeQuotaCapEstimator,
     getIdeQuotaCapSummary,
+    invalidateLiveModelMetadata,
     pinIdeQuotaCapBaseline,
     resolveIdeEffectiveShowQuotaValue,
     resolveIdeQuotaCapAccountKey,
@@ -83,10 +84,11 @@ import {
 import type { GMCallEntry, GMConversationData, GMSummary } from '../src/gm/types';
 import { setLanguage, setLanguageInMemory } from '../src/i18n';
 import type { FullUserStatus, ModelConfig, UserQuotaSummary, UserStatusInfo } from '../src/models';
-import { buildQuotaCapUiSummary } from '../src/monitor-overview';
+import { buildQuotaCapUiSummary, formatIsolatedAgyQuotaSummaryText, sanitizeQuotaSummaryForPrivacy } from '../src/monitor-overview';
 import { StatusBarManager, TOOLTIP_MAX_CHARS, TOOLTIP_MAX_LINES } from '../src/statusbar';
 import * as trackerModule from '../src/tracker';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
+import { buildCalendarExportData } from '../src/webview-calendar-tab';
 import { buildChatHistoryTabContent } from '../src/webview-chat-history-tab';
 import { CANONICAL_MAIN_TABS } from '../src/webview-document';
 import {
@@ -733,7 +735,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
         const runner = createAgyUsageCliRunner({
-            binaryPath: '/usr/local/bin/agy',
+            explicitBinaryPath: '/usr/local/bin/agy',
+            existsSync: () => true,
+            isExecutableFile: () => true,
             execFileImpl: (_f, _a, _o, cb) => {
                 cb(null, makeAgyUsageCliStdout(0.80, 0.90, undefined, undefined, 'alice.secret@corp.example'), '');
             },
@@ -868,7 +872,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 },
                 agyUsageRunner: createAgyUsageCliRunner({
                     now: () => clockMs,
-                    binaryPath: '/usr/local/bin/agy',
+                    explicitBinaryPath: '/usr/local/bin/agy',
+                    existsSync: () => true,
+                    isExecutableFile: () => true,
                     execFileImpl: (_f, _a, _o, cb) => {
                         cb(null, makeAgyUsageCliStdout(0.75, 0.90), '');
                     },
@@ -1091,7 +1097,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchGM: async () => null,
                 agyUsageRunner: createAgyUsageCliRunner({
                     now: () => clockMs,
-                    binaryPath: '/usr/local/bin/agy',
+                    explicitBinaryPath: '/usr/local/bin/agy',
+                    existsSync: () => true,
+                    isExecutableFile: () => true,
                     execFileImpl: (_f, _a, _o, cb) => {
                         cb(null, makeAgyUsageCliStdout(0.88, 0.94, 0.90, 0.88), '');
                     },
@@ -2045,7 +2053,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 getAllTrajectories: async () => [],
                 agyUsageRunner: createAgyUsageCliRunner({
                     now: () => clockMs,
-                    binaryPath: '/usr/local/bin/agy',
+                    explicitBinaryPath: '/usr/local/bin/agy',
+                    existsSync: () => true,
+                    isExecutableFile: () => true,
                     execFileImpl: (_f, _a, _o, cb) => {
                         // Real email-less `agy usage --json` stdout (`accountVerified: false`)!
                         cb(null, makeAgyUsageCliStdout(0.84, 0.92), '');
@@ -2731,5 +2741,644 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             window: '5h',
         })?.impliedCapUsd).toBe(77);
         failUnpinSpy.mockRestore();
+    });
+
+    it('#R3.2, #R3.3 & #R3.4a-c (P1 — SEC-04): strips empty quotaCapsByPool, masks acct_*@ emails, re-evaluates privacy mask AFTER await, and scrubs quotaSummary descriptions & dynamic JSON keys', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+
+        // 1. #R3.2 (Sidecar & IDE) + #R3.4b (`quotaSummary` descriptions & custom displayNames) + #R3.4a (post-await mask flip)
+        const statePath = path.join(tmp, 'r3-privacy.json');
+        const seed = new DurableState(statePath);
+        await seed.globalBucket().update('accountSnapshots', [{
+            email: 'bob.secret@corp.example',
+            name: 'Bob Secret',
+            planName: 'Ultra',
+            tierName: 'Ultra',
+            earliestResetTime: RESET_5H,
+            allResetTimes: [RESET_5H],
+            resetPools: [],
+            isActive: false,
+            lastSeen: '2026-12-04T05:00:00.000Z',
+            // Empty-value `quotaCapsByPool` causes `scrubCapMap` to return `undefined` — MUST NOT retain raw key!
+            quotaCapsByPool: {
+                'bob.secret@corp.example': '   ',
+            },
+        }]);
+        await seed.globalBucket().update('accountBillingDays', { 'bob.secret@corp.example': 15 });
+        const customDailyState = makeSeededDailyStoreState(['2026-12-04'], 'alice.secret@corp.example', 'app');
+        customDailyState.records['2026-12-04'].cycles[0].modelNames = ['alice.secret@corp.example/custom-gpt'];
+        (customDailyState.records['2026-12-04'].cycles[0] as unknown as Record<string, unknown>).gmModelBreakdown = {
+            'alice.secret@corp.example/custom-gpt': {
+                callCount: 4,
+                inputTokens: 10_000,
+                outputTokens: 2_000,
+                thinkingTokens: 0,
+                cacheReadTokens: 30_000,
+                cacheCreationTokens: 0,
+                credits: 0,
+                responseTokens: 2_000,
+                totalTimeToFirstToken: 1,
+                totalStreamingSeconds: 2,
+                stopReasons: {},
+                avgContextUtilization: 0.1,
+                promptSectionTitles: [],
+                exactCostUsd: 1.25,
+            },
+        };
+        await seed.globalBucket().update('dailyStoreState', customDailyState);
+        await seed.flush();
+        await seed.dispose();
+
+        const customQuotaWithDescriptions: UserQuotaSummary = {
+            description: 'Enterprise tenant quota for AcmeSecretOrg (alice.secret@corp.example)',
+            groups: [{
+                pool: 'gemini',
+                displayName: 'AcmeSecretOrg Custom Gemini Pool',
+                description: 'Internal org note AcmeSecretOrg',
+                fiveHour: {
+                    bucketId: 'gemini_5h_alice.secret@corp.example',
+                    window: '5h',
+                    displayName: 'AcmeSecretOrg 5h Window',
+                    description: '5h tenant note AcmeSecretOrg',
+                    remainingFraction: 0.80,
+                    resetTime: RESET_5H,
+                    resetAt: Date.parse(RESET_5H),
+                },
+                buckets: [{
+                    bucketId: 'gemini_5h_alice.secret@corp.example',
+                    window: '5h',
+                    displayName: 'AcmeSecretOrg 5h Bucket',
+                    description: 'Bucket tenant note AcmeSecretOrg',
+                    remainingFraction: 0.80,
+                    resetTime: RESET_5H,
+                    resetAt: Date.parse(RESET_5H),
+                }],
+            }, {
+                displayName: 'AcmeSecretOrg Unpooled Tier',
+                fiveHour: {
+                    bucketId: 'other_5h',
+                    window: '5h',
+                    displayName: 'AcmeSecretOrg Special',
+                    remainingFraction: 0.65,
+                    resetTime: RESET_5H,
+                    resetAt: Date.parse(RESET_5H),
+                },
+                buckets: [],
+            }],
+        };
+
+        // Direct unit check on `sanitizeQuotaSummaryForPrivacy` & `formatIsolatedAgyQuotaSummaryText`
+        const scrubbedQuota = sanitizeQuotaSummaryForPrivacy(customQuotaWithDescriptions, (s) => s.replace(/alice\.secret@corp\.example/gi, 'acct_x'));
+        expect(JSON.stringify(scrubbedQuota)).not.toContain('AcmeSecretOrg');
+        expect(JSON.stringify(scrubbedQuota)).not.toContain('alice.secret@corp.example');
+        expect(scrubbedQuota?.description).toBeUndefined();
+        const isolatedMasked = formatIsolatedAgyQuotaSummaryText(customQuotaWithDescriptions, 'remaining', {
+            privacyMasked: true,
+            redactFn: (s) => s,
+        });
+        expect(isolatedMasked).not.toContain('AcmeSecretOrg');
+        expect(isolatedMasked).toContain('Quota 5h 65%');
+
+        const ls: LSInfo = { pid: 91, port: 59111, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+        const sidecar = createSidecarRuntimeProvider({
+            statePath,
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => REF_NOW,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => ({
+                    ok: true,
+                    configs: makeModelConfigs(0.80, 0.90),
+                    userInfo: { email: 'alice.secret@corp.example', name: 'Alice Secret', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+                } as FullUserStatus),
+                fetchUserQuotaSummary: async () => customQuotaWithDescriptions,
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [],
+            },
+        });
+        await sidecar.pollNow(true);
+        seedCalibratedAccount(sidecar.getQuotaCapEstimator(), 'alice.secret@corp.example', 'alice.secret@corp.example', 55);
+
+        const maskedSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: true });
+        expect(JSON.stringify(maskedSnap)).not.toContain('bob.secret@corp.example');
+        expect(JSON.stringify(maskedSnap)).not.toContain('alice.secret@corp.example');
+        expect(JSON.stringify(maskedSnap)).not.toContain('AcmeSecretOrg');
+        const snapAccounts = (maskedSnap.data as { accountSnapshots: AccountSnapshot[] }).accountSnapshots;
+        const bobSnap = snapAccounts.find(a => a.planName === 'Ultra');
+        expect(bobSnap?.quotaCapsByPool).toBeUndefined();
+
+        // #R3.4c: Masked Calendar JSON export scrubs dynamic keys inside `models` & `quotaPoolCaps` while preserving schema keys
+        const jsonExport = await sidecar.handleAction({
+            command: 'calendarExportJson',
+            selectedDates: ['2026-12-04'],
+        });
+        expect(jsonExport.ok).toBe(true);
+        const exportedJsonStr = String((jsonExport as { content?: string }).content || '');
+        expect(exportedJsonStr).not.toContain('alice.secret@corp.example');
+        const parsedExport = JSON.parse(exportedJsonStr) as {
+            summary: { models: Record<string, unknown>; quotaPoolCaps?: Record<string, unknown> };
+            days: Array<{ models: Record<string, unknown> }>;
+        };
+        expect(parsedExport.summary).toBeDefined();
+        expect(parsedExport.days[0]?.models).toBeDefined();
+        expect(Object.keys(parsedExport.days[0].models).some(k => k.includes('alice.secret@corp.example'))).toBe(false);
+        if (parsedExport.summary.quotaPoolCaps) {
+            expect(Object.keys(parsedExport.summary.quotaPoolCaps).some(k => k.includes('alice.secret@corp.example'))).toBe(false);
+        }
+
+        // #R3.4a: Re-masking `win-1` WHILE `setAccountBillingDay` & `removeAccount` await `durableState.flush()`
+        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: false });
+        let releaseFlush!: () => void;
+        const realFlush = sidecar.getDurableState().flush.bind(sidecar.getDurableState());
+        const gateFlushSpy = vi.spyOn(sidecar.getDurableState(), 'flush').mockImplementationOnce(async () => {
+            await new Promise<void>(r => { releaseFlush = r; });
+            return realFlush();
+        });
+        const pendingBill = sidecar.handleAction({
+            command: 'setAccountBillingDay',
+            windowId: 'win-1',
+            email: 'bob.secret@corp.example',
+            day: 20,
+        });
+        await Promise.resolve();
+        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: true });
+        releaseFlush();
+        const billRes = await pendingBill;
+        gateFlushSpy.mockRestore();
+        expect(billRes.ok).toBe(true);
+        expect(JSON.stringify(billRes)).not.toContain('bob.secret@corp.example');
+
+        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: false });
+        let releaseRemoveFlush!: () => void;
+        const gateRemoveSpy = vi.spyOn(sidecar.getDurableState(), 'flush').mockImplementationOnce(async () => {
+            await new Promise<void>(r => { releaseRemoveFlush = r; });
+            return realFlush();
+        });
+        const pendingRemove = sidecar.handleAction({
+            command: 'removeAccount',
+            windowId: 'win-1',
+            email: 'bob.secret@corp.example',
+        });
+        await Promise.resolve();
+        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: true });
+        releaseRemoveFlush();
+        const removeRes = await pendingRemove;
+        gateRemoveSpy.mockRestore();
+        expect(removeRes.ok).toBe(true);
+        expect(JSON.stringify(removeRes)).not.toContain('bob.secret@corp.example');
+        await sidecar.dispose();
+
+        // 2. #R3.2 & #R3.3 (IDE Webview): `acct_ops@company.com` email is NEVER bypassed by `.startsWith('acct_')`,
+        // and empty `quotaCapsByPool` is stripped on masked snapshots!
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'ide-r3-acct-prefix.json');
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
+        const acctPrefixRunner = createAgyUsageCliRunner({
+            explicitBinaryPath: '/usr/local/bin/agy',
+            existsSync: () => true,
+            isExecutableFile: () => true,
+            execFileImpl: (_f, _a, _o, cb) => {
+                cb(null, makeAgyUsageCliStdout(0.80, 0.90, undefined, undefined, 'acct_ops@company.com'), '');
+            },
+        });
+        setIdeAgyUsageRunnerForTesting(acctPrefixRunner, false);
+        await activate(makeVscodeContext());
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.80, 0.90),
+            userInfo: { email: 'acct_ops@company.com', name: 'Ops Team', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        });
+
+        let webviewReceiver: ((msg: Record<string, unknown>) => Promise<void>) | null = null;
+        const posted: Array<Record<string, unknown>> = [];
+        let ideHtml = '';
+        vi.spyOn(vscode.window, 'createWebviewPanel').mockImplementation(() => ({
+            webview: {
+                get html() { return ideHtml; },
+                set html(v: string) { ideHtml = v; },
+                postMessage: async (msg: Record<string, unknown>) => { posted.push(msg); return true; },
+                onDidReceiveMessage: (cb: (msg: Record<string, unknown>) => Promise<void>) => {
+                    webviewReceiver = cb;
+                    return { dispose: () => {} };
+                },
+                asWebviewUri: (u: vscode.Uri) => u,
+                cspSource: 'vscode-webview://test',
+            },
+            reveal: () => {},
+            onDidDispose: (cb: () => void) => { panelDisposers.push(cb); return { dispose: () => {} }; },
+            onDidChangeViewState: () => ({ dispose: () => {} }),
+            visible: true,
+        } as unknown as vscode.WebviewPanel));
+
+        showMonitorPanel({
+            currentUsage: null,
+            allTrajectoryUsages: [],
+            modelConfigs: makeModelConfigs(0.80, 0.90),
+            userInfo: { email: 'acct_ops@company.com', name: 'Ops Team', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+            accountSnapshots: [{
+                email: 'acct_ops@company.com',
+                name: 'Ops Team',
+                planName: 'Pro',
+                tierName: 'Pro',
+                earliestResetTime: RESET_5H,
+                allResetTimes: [RESET_5H],
+                resetPools: [],
+                isActive: true,
+                lastSeen: '2026-12-04T05:00:00.000Z',
+                quotaCapsByPool: { 'acct_ops@company.com': '   ' },
+            }],
+            quotaSummary: customQuotaWithDescriptions,
+            quotaCapSummary: getIdeQuotaCapSummary({ privacyMasked: true }),
+            quotaCapEstimator: getIdeQuotaCapEstimator(),
+        });
+        expect(ideHtml).not.toContain('acct_ops@company.com');
+        expect(ideHtml).not.toContain('AcmeSecretOrg');
+
+        posted.length = 0;
+        await webviewReceiver!({ command: 'calibrateAgyUsage' });
+        const calMsg = posted.find(m => m.command === 'calibrateAgyUsageResult');
+        expect(calMsg).toBeDefined();
+        expect(JSON.stringify(calMsg)).not.toContain('acct_ops@company.com');
+    });
+
+    it('#R3.5, #R3.11b & #R3.13a-b (P1/P2): keeps unidentified backend configs display-only, isolates named $ cap from unverified CLI %, prefers newer CLI fallback on LS outage, clears on binary_not_found, and rolls back only failed series on concurrent pins', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+
+        // 1. #R3.5 + #R3.13a-b in App Sidecar
+        let clockMs = REF_NOW;
+        let currentUserInfo: UserStatusInfo | null = {
+            email: 'alice@corp.example',
+            name: 'Alice',
+            planName: 'Pro',
+            userTierName: 'Pro',
+            availableCredits: [],
+        } as unknown as UserStatusInfo;
+        let currentConfigs = makeModelConfigs(0.90, 0.90);
+        let lsQuota: UserQuotaSummary | null = makeQuotaSummary(0.90, 0.95);
+        let cliMode: 'ok_20pct' | 'binary_not_found' = 'ok_20pct';
+        const ls: LSInfo = { pid: 101, port: 50101, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+
+        const sidecar = createSidecarRuntimeProvider({
+            statePath: path.join(tmp, 'r3-sidecar-5-13.json'),
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => clockMs,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => ({
+                    ok: true,
+                    configs: currentConfigs,
+                    userInfo: currentUserInfo,
+                } as FullUserStatus),
+                fetchUserQuotaSummary: async () => lsQuota,
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [],
+                agyUsageRunner: {
+                    isRunning: () => false,
+                    getStatus: () => ({
+                        inFlight: false,
+                        lastSuccessAtMs: null,
+                        lastAutoAttemptAtMs: null,
+                        lastManualAttemptAtMs: null,
+                        autoCooldownRemainingMs: 0,
+                        manualCooldownRemainingMs: 0,
+                        lastStatus: cliMode === 'binary_not_found' ? 'binary_not_found' : 'ok',
+                        lastBinaryPath: cliMode === 'binary_not_found' ? null : '/usr/local/bin/agy',
+                    }),
+                    run: async (): Promise<AgyUsageRunResult> => {
+                        if (cliMode === 'binary_not_found') {
+                            return {
+                                ok: false,
+                                status: 'binary_not_found',
+                                trigger: 'manual',
+                                summary: null,
+                                binaryPath: null,
+                                durationMs: 5,
+                                completedAtMs: clockMs,
+                                cooldownRemainingMs: 0,
+                                cachedFromAtMs: null,
+                                accountVerified: false,
+                                accountScope: 'unverified_cli',
+                                estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+                                errorMessage: 'agy binary not found',
+                            };
+                        }
+                        return {
+                            ok: true,
+                            status: 'ok',
+                            trigger: 'manual',
+                            summary: makeQuotaSummary(0.20, 0.25),
+                            binaryPath: '/usr/local/bin/agy',
+                            durationMs: 12,
+                            completedAtMs: clockMs,
+                            cooldownRemainingMs: 10_000,
+                            cachedFromAtMs: clockMs,
+                            accountVerified: false,
+                            accountScope: 'unverified_cli',
+                            estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
+                        };
+                    },
+                },
+            },
+        });
+
+        seedCalibratedAccount(sidecar.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
+        // Also seed a calibrated 7d $100 cap on Alice (where `configs` has NO 7d fraction, so ONLY `quotaSummary` supplies 7d!)
+        sidecar.getQuotaCapEstimator().observe({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '7d',
+            remainingFraction: 1.0,
+            resetEpoch: Date.parse(RESET_7D),
+            isFreshReset: true,
+            observedAtMs: REF_NOW - 1_800_000,
+        });
+        sidecar.getQuotaCapEstimator().observe({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '7d',
+            remainingFraction: 0.95,
+            resetEpoch: Date.parse(RESET_7D),
+            observedAtMs: REF_NOW - 600_000,
+            costUsdDelta: 5,
+            localCallCount: 5,
+            inputTokensDelta: 20_000,
+            cacheReadTokensDelta: 80_000,
+            outputTokensDelta: 4_000,
+            dominantModelHint: 'gemini-4-neon',
+        });
+        await sidecar.pollNow(true);
+        await sidecar.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true } });
+
+        // Simulate LS quota outage (`lsQuota = null` while `cachedQuotaSummary` still holds pre-outage `0.90` / `0.95`!)
+        // and run unverified CLI returning `0.20` (5h) / `0.25` (7d) on a different unverified account!
+        lsQuota = null;
+        clockMs += 30_000;
+        await sidecar.pollNow(true);
+        await sidecar.handleAction({ command: 'calibrateAgyUsage' });
+
+        // #R3.13b: Display `quotaSummary` prefers newer `unverifiedCliQuotaSummary` (`0.20` / `0.25`) over stale pre-outage `cachedQuotaSummary` (`0.90` / `0.95`)!
+        expect(sidecar.getState().quotaSummary?.groups[0]?.fiveHour?.remainingFraction).toBeCloseTo(0.20, 5);
+        const geminiOverlayPool = sidecar.buildOverlayPayload(clockMs).quotaPools.find(p => p.poolKey.includes('gemini'));
+        expect(geminiOverlayPool?.weeklyRemainingPct).toBeCloseTo(25, 5);
+        // #R3.13a: Alice's `$100` cap is NEVER multiplied by unverified CLI's `20%` (`~$20.00`) or `25%` (`~$25.00`)!
+        // It uses Alice's verified `0.90` (`~$90.00`) on 5h and `0.95` (`~$95.00`) on 7d!
+        expect(sidecar.getState().quotaCapSummary?.pools.gemini?.fiveHour.projection.impliedRemainingUsd).toBeCloseTo(90, 2);
+        expect(sidecar.getState().quotaCapSummary?.pools.gemini?.weekly.projection.impliedRemainingUsd).toBeCloseTo(95, 2);
+
+        // #R3.13b: `binary_not_found` clears stale `unverifiedCliQuotaSummary`!
+        cliMode = 'binary_not_found';
+        clockMs += 15_000;
+        await sidecar.handleAction({ command: 'calibrateAgyUsage' });
+        expect(sidecar.getState().quotaSummary?.groups[0]?.fiveHour?.remainingFraction).toBeCloseTo(0.90, 5);
+
+        // #R3.5 (App Sidecar): Unidentified backend (`userInfo: null`, `configs` at `0.15`) stays display-only and NEVER writes `0.15` into Alice's estimator!
+        currentUserInfo = null;
+        currentConfigs = makeModelConfigs(0.15, 0.15);
+        clockMs += 30_000;
+        await sidecar.pollNow(true);
+        expect(sidecar.getQuotaCapEstimator().getActiveCycle({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.monotonicFraction).not.toBeCloseTo(0.15, 5);
+
+        // #R3.11b (App Sidecar): Concurrent `pin` on `gemini` (succeeds) + `pin` on `premium` (fails flush) preserves `gemini` pin!
+        currentUserInfo = { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro', availableCredits: [] } as unknown as UserStatusInfo;
+        currentConfigs = makeModelConfigs(0.85, 0.85);
+        clockMs += 10_000;
+        await sidecar.pollNow(true);
+
+        const realSidecarFlush = sidecar.getDurableState().flush.bind(sidecar.getDurableState());
+        let flushCallIdx = 0;
+        const selectiveFlushSpy = vi.spyOn(sidecar.getDurableState(), 'flush').mockImplementation(async () => {
+            flushCallIdx++;
+            if (flushCallIdx === 2) {
+                return { committed: false, error: 'Simulated second pin disk failure', retryScheduled: false } as never;
+            }
+            return realSidecarFlush();
+        });
+        const [pinGeminiRes, pinPremiumRes] = await Promise.all([
+            sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '5h', impliedCapUsd: 105 }),
+            sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'premium', window: '5h', impliedCapUsd: 210 }),
+        ]);
+        selectiveFlushSpy.mockRestore();
+        expect(pinGeminiRes.ok).toBe(true);
+        expect(pinPremiumRes.ok).toBe(false);
+        expect(sidecar.getQuotaCapEstimator().getPinnedBaseline({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.impliedCapUsd).toBe(105);
+        expect(sidecar.getQuotaCapEstimator().getPinnedBaseline({
+            account: 'alice@corp.example',
+            pool: 'premium',
+            window: '5h',
+        })).toBeNull();
+        await sidecar.dispose();
+
+        // 2. #R3.5 & #R3.11b in IDE (`extension.ts`)
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'r3-ide-5-11.json');
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
+        await activate(makeVscodeContext());
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.88, 0.88),
+            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        });
+        expect(getIdeQuotaCapEstimator().getActiveCycle({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.monotonicFraction).toBeCloseTo(0.88, 5);
+
+        // Simulate LS switch (`invalidateLiveModelMetadata`) followed by unidentified `GetUserStatus` (`userInfo: null`, `configs` at `0.12`)!
+        invalidateLiveModelMetadata();
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.12, 0.12),
+            userInfo: null,
+        });
+        expect(getIdeQuotaCapEstimator().getActiveCycle({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.monotonicFraction).toBeCloseTo(0.88, 5);
+
+        // Re-verify Alice and test concurrent IDE pins where #1 (`gemini`) succeeds and #2 (`premium`) fails flush!
+        applyLiveModelStatus({
+            ok: true,
+            configs: makeModelConfigs(0.86, 0.86),
+            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
+        });
+        let ideFlushIdx = 0;
+        const origProtoFlush = DurableState.prototype.flush;
+        const ideSelectiveSpy = vi.spyOn(DurableState.prototype, 'flush').mockImplementation(async function (this: DurableState) {
+            ideFlushIdx++;
+            if (ideFlushIdx === 2) {
+                return { committed: false, error: 'Simulated IDE second pin failure', retryScheduled: false } as never;
+            }
+            return origProtoFlush.call(this);
+        });
+        const [idePinA, idePinB] = await Promise.all([
+            pinIdeQuotaCapBaseline('gemini', '5h', 65),
+            pinIdeQuotaCapBaseline('premium', '5h', 130),
+        ]);
+        ideSelectiveSpy.mockRestore();
+        expect(idePinA.ok).toBe(true);
+        expect(idePinB.ok).toBe(false);
+        expect(getIdeQuotaCapEstimator().getPinnedBaseline({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+        })?.impliedCapUsd).toBe(65);
+        expect(getIdeQuotaCapEstimator().getPinnedBaseline({
+            account: 'alice@corp.example',
+            pool: 'premium',
+            window: '5h',
+        })).toBeNull();
+    });
+
+    it('#R3.14b, #R3.15, #R3.16 & #R3.17 (P2): ignores stale resetEpoch overrideFrac, handles one-sided selectedDates range, suppresses 0% positive $ in agy-statusline, and isolates inactive account userInfo & /context report', async () => {
+        // 1. #R3.14b: Stale `overrideFrac` from an older `resetTime` (`< activeCycle.resetEpoch - 10m`) is ignored in `buildQuotaCapUiSummary`
+        const est = new QuotaCapEstimator();
+        seedCalibratedAccount(est, 'alice@corp.example', 'gemini', 100);
+        // Advance Alice's active cycle to a NEW `resetEpoch` (`+5h`) at `0.90` (`~$90` remaining)
+        const newerEpoch = Date.parse('2026-12-04T15:00:00.000Z');
+        est.observe({
+            account: 'alice@corp.example',
+            pool: 'gemini',
+            window: '5h',
+            remainingFraction: 0.90,
+            resetEpoch: newerEpoch,
+            isFreshReset: true,
+            observedAtMs: REF_NOW,
+        });
+        // Pass stale `quotaSummary` carrying the OLD `RESET_5H` (`10:00Z`, 5 hours behind `15:00Z`) at `0.15`!
+        const summaryWithStaleOverride = buildQuotaCapUiSummary(est, {
+            account: 'alice@corp.example',
+            quotaSummary: makeQuotaSummary(0.15, 0.95),
+            privacyMasked: false,
+            showQuotaValue: true,
+        });
+        expect(summaryWithStaleOverride.pools.gemini.fiveHour.projection.remainingFraction).toBeCloseTo(0.90, 5);
+        expect(summaryWithStaleOverride.pools.gemini.fiveHour.projection.impliedRemainingUsd).toBeCloseTo(90, 2);
+
+        // 2. #R3.15: One-sided `rangeStart` or `rangeEnd` with `selectedDates` filters properly in `buildCalendarExportData`
+        const calStore = new DailyStore(365);
+        calStore.restoreSnapshot(makeSeededDailyStoreState(['2026-12-01', '2026-12-02', '2026-12-03'], 'alice@corp.example', 'app'));
+        const onlyEndExport = buildCalendarExportData(calStore, 2026, 12, {
+            selectedDates: ['2026-12-01', '2026-12-02', '2026-12-03'],
+            rangeEnd: '2026-12-02',
+            now: REF_NOW,
+        });
+        expect(onlyEndExport.meta.rangeStart).toBe('2026-12-02');
+        expect(onlyEndExport.meta.rangeEnd).toBe('2026-12-02');
+        const onlyStartExport = buildCalendarExportData(calStore, 2026, 12, {
+            selectedDates: ['2026-12-01', '2026-12-02', '2026-12-03'],
+            rangeStart: '2026-12-02',
+            now: REF_NOW,
+        });
+        expect(onlyStartExport.meta.rangeStart).toBe('2026-12-02');
+        expect(onlyStartExport.meta.rangeEnd).toBe('2026-12-02');
+
+        // 3. #R3.16: `agy-statusline` NEVER shows `0%` alongside positive remaining dollars (e.g. `~$1.40`)!
+        const mismatchZeroPctLine = formatStatusLine(
+            {
+                model: 'Claude Sonnet 4.6',
+                context_used: 20_000,
+                context_window_size: 200_000,
+                quota_pct: 0,
+                quota_remaining_fraction: 0.014,
+                quota_cap_usd: 100,
+            } as AgyStatusLinePayload,
+            { showQuotaValue: true, noColor: true, maxWidth: 120 },
+        );
+        expect(mismatchZeroPctLine).toContain('Q 0%');
+        expect(mismatchZeroPctLine).not.toContain('$1.40');
+
+        const tinyFracBucketLine = formatStatusLine(
+            {
+                model: 'Claude Sonnet 4.6',
+                context_used: 20_000,
+                context_window_size: 200_000,
+                quota: {
+                    premium_5h: {
+                        remaining_fraction: 0.004,
+                        cap_usd: 350,
+                    },
+                },
+            } as AgyStatusLinePayload,
+            { showQuotaValue: true, noColor: true, maxWidth: 120 },
+        );
+        expect(tinyFracBucketLine).toContain('Q 0%');
+        expect(tinyFracBucketLine).not.toContain('$1.40');
+
+        // 4. #R3.17: Selecting inactive Bob in App Sidecar populates `userInfo` from Bob's cached snapshot (never Alice's live `userInfo`/credits)
+        // and omits Alice's live pool quotas from `/context` report (`copyContextReport`)!
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
+        const statePath = path.join(tmp, 'r3-inactive-bob.json');
+        const seed = new DurableState(statePath);
+        await seed.globalBucket().update('accountSnapshots', [{
+            email: 'bob@corp.example',
+            name: 'Bob Cached',
+            planName: 'Ultra Plan',
+            tierName: 'Ultra Tier',
+            earliestResetTime: RESET_5H,
+            allResetTimes: [RESET_5H],
+            resetPools: [],
+            isActive: false,
+            lastSeen: '2026-12-04T04:00:00.000Z',
+            credits: [{ creditType: 'FLEX', creditAmount: 42 }],
+        }]);
+        await seed.flush();
+        await seed.dispose();
+
+        const ls: LSInfo = { pid: 102, port: 50102, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+        const sidecar = createSidecarRuntimeProvider({
+            statePath,
+            autoStart: false,
+            disableCliScan: true,
+            deps: {
+                now: () => REF_NOW,
+                discoverLS: async () => ls,
+                fetchFullUserStatus: async () => ({
+                    ok: true,
+                    configs: makeModelConfigs(0.77, 0.88),
+                    userInfo: {
+                        email: 'alice@corp.example',
+                        name: 'Alice Live',
+                        planName: 'Free Plan',
+                        userTierName: 'Free Tier',
+                        availableCredits: [{ creditType: 'AI_CREDITS', creditAmount: 9999, minimumCreditAmountForUsage: 0 }],
+                    } as unknown as UserStatusInfo,
+                } as FullUserStatus),
+                fetchUserQuotaSummary: async () => makeQuotaSummary(0.77, 0.88),
+                fetchOrchestratorSettings: async () => null,
+                getAllTrajectories: async () => [],
+            },
+        });
+        await sidecar.pollNow(true);
+        const selBob = await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
+        expect(selBob.ok).toBe(true);
+
+        const unmaskedBobSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
+        const bobUserInfo = (unmaskedBobSnap.data as { userInfo: UserStatusInfo | null }).userInfo;
+        expect(bobUserInfo?.email).toBe('bob@corp.example');
+        expect(bobUserInfo?.name).toBe('Bob Cached');
+        expect(bobUserInfo?.planName).toBe('Ultra Plan');
+        expect(bobUserInfo?.availableCredits?.[0]?.creditAmount).toBe(42);
+        expect(bobUserInfo?.email).not.toBe('alice@corp.example');
+
+        const ctxReportRes = await sidecar.handleAction({ command: 'copyContextReport' });
+        expect(ctxReportRes.ok).toBe(true);
+        const reportText = String((ctxReportRes.result as { text?: string })?.text || '');
+        // Alice's live `77%` / `88%` pool quotas MUST NOT appear in `/context` report when inactive Bob is selected!
+        expect(reportText).not.toContain('77%');
+        expect(reportText).not.toContain('88%');
+        await sidecar.dispose();
     });
 });

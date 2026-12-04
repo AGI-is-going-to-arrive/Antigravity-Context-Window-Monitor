@@ -30,6 +30,7 @@ import { DailyStore, redactDailyRecordIdentities } from './daily-store';
 import { parseTooltipDensity } from './tooltip-budget';
 import {
     buildQuotaCapUiSummary,
+    sanitizeQuotaSummaryForPrivacy,
     selectMonitorQuotaGroups,
     type AgyUsageCliUiStatus,
     type MonitorStatus,
@@ -2614,7 +2615,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 && calRes.estimatorAccountKey
                 && calRes.estimatorAccountKey !== 'default'
                 && calRes.estimatorAccountKey !== UNVERIFIED_CLI_ACCOUNT_KEY
-                ? (calRes.estimatorAccountKey.startsWith('acct_')
+                ? (opaqueHandleToEmail.has(calRes.estimatorAccountKey)
                     ? calRes.estimatorAccountKey
                     : (getOpaqueAccountHandle(calRes.estimatorAccountKey) || '****@redacted'))
                 : calRes.estimatorAccountKey;
@@ -3110,17 +3111,24 @@ export function showMonitorPanel(p: PanelPayload): void {
             if (explicitEmptyDates) {
                 content = fmt === 'json' ? '[]' : '';
             } else {
-                const scrubJsonValuesOnly = (node: unknown): unknown => {
+                const scrubJsonValuesOnly = (node: unknown, parentKey?: string): unknown => {
                     if (typeof node === 'string') {
                         return privacyCtx ? scrubSensitiveText(node, privacyCtx) : node;
                     }
                     if (Array.isArray(node)) {
-                        return node.map(scrubJsonValuesOnly);
+                        return node.map((item) => scrubJsonValuesOnly(item));
                     }
                     if (node && typeof node === 'object') {
+                        const isDynamicDict = parentKey === 'models' || parentKey === 'quotaPoolCaps';
                         const out: Record<string, unknown> = {};
                         for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-                            out[k] = scrubJsonValuesOnly(v);
+                            const baseKey = isDynamicDict && privacyCtx ? (scrubSensitiveText(k, privacyCtx) || 'redacted') : k;
+                            let safeKey = baseKey;
+                            let suffix = 2;
+                            while (Object.prototype.hasOwnProperty.call(out, safeKey)) {
+                                safeKey = `${baseKey}_${suffix++}`;
+                            }
+                            out[safeKey] = scrubJsonValuesOnly(v, k);
                         }
                         return out;
                     }
@@ -3850,8 +3858,9 @@ function makeDocumentParams(
     };
     const redactedSnapshots: AccountSnapshot[] = lastAccountSnapshots.map(snap => {
         const quotaCapsByPool = buildSnapshotQuotaCaps(snap);
+        const { quotaCapsByPool: _rawCaps, ...restSnap } = snap;
         return {
-            ...snap,
+            ...restSnap,
             name: '',
             email: getOpaqueAccountHandle(snap.email),
             ...(quotaCapsByPool ? { quotaCapsByPool } : {}),
@@ -3981,7 +3990,7 @@ function makeDocumentParams(
         todayLedgerActive: redactedTodayLedger,
         ledgerSettled: redactedSettled,
         orchestratorSettings: lastOrchestratorSettings,
-        quotaSummary: lastQuotaSummary,
+        quotaSummary: sanitizeQuotaSummaryForPrivacy(lastQuotaSummary, (s) => scrubSensitiveText(s, privacyCtx)),
         todayCostUsd: lastTodayCostUsd,
         sessionCostUsd: lastSessionCostUsd,
         calendarYear,

@@ -109,6 +109,8 @@ import {
 import {
     normalizeQuotaCapAccount,
     QuotaCapEstimator,
+    resolveQuotaCapSeriesKey,
+    type PinnedQuotaCapBaseline,
     type QuotaCapWindow,
 } from './core/quota-cap-estimator';
 import {
@@ -2648,11 +2650,19 @@ let isRefreshingAuxiliaryMetadata = false;
 let auxMetadataConsecutiveFailures = 0;
 const MAX_AUX_METADATA_FAILURES = 3;
 let modelMetadataGeneration = 0;
+let userInfoVerifiedGeneration = -1;
+let hasUnverifiedIdeBackendConfigs = false;
+let lastIdeLsQuotaAtMs = 0;
+let lastIdeUnverifiedCliAtMs = 0;
+let idePinActionQueue: Promise<unknown> = Promise.resolve();
 
 /** Do not carry tool-model availability across accounts or backend lifetimes. */
 export function invalidateLiveModelMetadata(): void {
     backendEpoch++;
     modelMetadataGeneration++;
+    userInfoVerifiedGeneration = -1;
+    lastIdeLsQuotaAtMs = 0;
+    lastIdeUnverifiedCliAtMs = 0;
     clearLiveModelSyncProvenance();
     windowSelectionState = advanceWindowBackendEpoch(windowSelectionState, backendEpoch);
     lockedMainCascadeId = windowSelectionState.lockedRootId;
@@ -3104,6 +3114,12 @@ let isIdeAccountSwitchInProgress = false;
 let inFlightIdeAgyLaunchMeta: { launchAccount: string; lsGeneration: number } | null = null;
 
 function resolveIdeDisplayQuotaSummary(): UserQuotaSummary | null {
+    if (lsQuotaSummaryAvailable && cachedQuotaSummary) {
+        return cachedQuotaSummary;
+    }
+    if (!lsQuotaSummaryAvailable && unverifiedIdeCliQuotaSummary && lastIdeUnverifiedCliAtMs >= lastIdeLsQuotaAtMs) {
+        return unverifiedIdeCliQuotaSummary;
+    }
     return cachedQuotaSummary ?? (!lsQuotaSummaryAvailable ? unverifiedIdeCliQuotaSummary : null);
 }
 
@@ -3164,6 +3180,7 @@ function buildIdeAgyUsageCliUiStatus(nowMs = Date.now(), privacyMasked = true): 
     const rawIsolated = formatIsolatedAgyQuotaSummaryText(
         unverifiedIdeCliQuotaSummary,
         sharedAppSettings.quotaDirectionMode ?? 'remaining',
+        { privacyMasked, redactFn: redactIdeTextForPrivacy },
     );
     if (!privacyMasked) {
         return rawIsolated ? { ...raw, isolatedQuotaText: rawIsolated } : raw;
@@ -3209,12 +3226,19 @@ function observeIdeQuotaCaps(
     const account = overrideOpts?.account !== undefined && overrideOpts.account !== null && overrideOpts.account.trim()
         ? overrideOpts.account.trim()
         : resolveIdeQuotaCapAccountKey(overrideOpts?.account);
+    const isRealNamedAccount = account !== 'default' && account !== UNVERIFIED_CLI_ACCOUNT_KEY;
+    // Keep unidentified backend configs (`userInfo: null` or post-`invalidateLiveModelMetadata`) strictly
+    // display-only until `userInfo.email` is verified in the current `modelMetadataGeneration`!
+    if (isRealNamedAccount && overrideOpts?.quotaSummary === undefined && userInfoVerifiedGeneration !== modelMetadataGeneration) {
+        return false;
+    }
+    const canUseBackendConfigs = !isRealNamedAccount || userInfoVerifiedGeneration === modelMetadataGeneration;
     const configs = overrideOpts?.configs !== undefined
         ? overrideOpts.configs
-        : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? [] : cachedModelConfigs);
+        : (account === UNVERIFIED_CLI_ACCOUNT_KEY || !canUseBackendConfigs ? [] : cachedModelConfigs);
     const quotaSummary = overrideOpts?.quotaSummary !== undefined
         ? overrideOpts.quotaSummary
-        : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? unverifiedIdeCliQuotaSummary : cachedQuotaSummary);
+        : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? unverifiedIdeCliQuotaSummary : (canUseBackendConfigs ? cachedQuotaSummary : null));
     const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary() : lastGMSummary;
     const observed = observeQuotaCapFromTelemetry({
         estimator: quotaCapCoordinator.estimator,
@@ -3243,10 +3267,15 @@ export function getIdeQuotaCapSummary(options?: {
     const { panelShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
     const account = resolveIdeQuotaCapAccountKey();
     const isUnverifiedCli = account === UNVERIFIED_CLI_ACCOUNT_KEY;
+    const isRealAcct = account !== 'default' && !isUnverifiedCli;
+    const suppressUnverifiedBackendLiveFractions = isRealAcct && hasUnverifiedIdeBackendConfigs;
     const built = buildQuotaCapUiSummary(quotaCapCoordinator.estimator, {
         account,
-        configs: isUnverifiedCli ? [] : cachedModelConfigs,
-        quotaSummary: isUnverifiedCli ? unverifiedIdeCliQuotaSummary : resolveIdeDisplayQuotaSummary(),
+        configs: isUnverifiedCli || suppressUnverifiedBackendLiveFractions ? [] : cachedModelConfigs,
+        // Strictly pass verified `cachedQuotaSummary` ONLY for named accounts — never unverified CLI!
+        quotaSummary: isUnverifiedCli
+            ? unverifiedIdeCliQuotaSummary
+            : (suppressUnverifiedBackendLiveFractions ? null : cachedQuotaSummary),
         displayCurrency: {
             code: sharedAppSettings.displayCurrency,
             ...(sharedAppSettings.customFxRate !== null && sharedAppSettings.customFxRate > 0
@@ -3271,11 +3300,42 @@ export function getIdeQuotaCapSummary(options?: {
     if (!privacyMasked) {
         return built;
     }
-    const isRealAcct = account !== 'default' && account !== UNVERIFIED_CLI_ACCOUNT_KEY;
-    return redactQuotaCapSummaryForPrivacy(built, {
+    const coreRedacted = redactQuotaCapSummaryForPrivacy(built, {
         accountHandle: isRealAcct ? getOpaqueAccountHandle(account) : account,
         redactFn: redactIdeTextForPrivacy,
     });
+    const scrubPoolEntry = (p: QuotaCapUiSummary['pools'][string]): QuotaCapUiSummary['pools'][string] => {
+        const safePool = redactIdeTextForPrivacy(p.pool);
+        const safeLabel = redactIdeTextForPrivacy(p.label);
+        const scrubWin = (w: typeof p.fiveHour) => ({
+            ...w,
+            projection: {
+                ...w.projection,
+                pool: safePool,
+                seriesKey: redactIdeTextForPrivacy(w.projection.seriesKey),
+            },
+        });
+        const fiveHour = scrubWin(p.fiveHour);
+        const weekly = scrubWin(p.weekly);
+        return {
+            ...p,
+            pool: safePool,
+            label: safeLabel,
+            fiveHour,
+            weekly,
+            primary: p.primaryWindow === '7d' ? weekly : fiveHour,
+        };
+    };
+    const safePools: QuotaCapUiSummary['pools'] = {};
+    for (const [k, p] of Object.entries(coreRedacted.pools)) {
+        const sp = scrubPoolEntry(p);
+        safePools[redactIdeTextForPrivacy(k) || sp.pool] = sp;
+    }
+    return {
+        ...coreRedacted,
+        pools: safePools,
+        tightestPool: coreRedacted.tightestPool ? scrubPoolEntry(coreRedacted.tightestPool) : null,
+    };
 }
 
 function isIdeAgyLaunchStale(
@@ -3315,16 +3375,21 @@ function applyIdeAgyUsageResult(
         if (res.accountVerified) {
             if (!lsQuotaSummaryAvailable || res.trigger === 'manual') {
                 cachedQuotaSummary = res.summary;
+                lastIdeLsQuotaAtMs = nowMs;
                 if (typeof statusBar !== 'undefined') {
                     statusBar.setQuotaSummary(res.summary);
                 }
             }
             observeIdeQuotaCaps(nowMs, {
                 account: res.estimatorAccountKey,
+                configs: userInfoVerifiedGeneration === modelMetadataGeneration ? cachedModelConfigs : [],
                 quotaSummary: res.summary,
                 includeAccountCalls: true,
             });
-            recordQuotaRunwaysFromState(cachedModelConfigs, cachedQuotaSummary);
+            recordQuotaRunwaysFromState(
+                userInfoVerifiedGeneration === modelMetadataGeneration ? cachedModelConfigs : [],
+                cachedQuotaSummary,
+            );
             if (typeof statusBar !== 'undefined') {
                 statusBar.setQuotaRunways(getCurrentQuotaRunways());
             }
@@ -3333,6 +3398,7 @@ function applyIdeAgyUsageResult(
             // (never feeding `res.summary` into a named account's estimator), while surfacing
             // display fallback when LS quota RPC is unavailable!
             unverifiedIdeCliQuotaSummary = res.summary;
+            lastIdeUnverifiedCliAtMs = nowMs;
             if (!lsQuotaSummaryAvailable && typeof statusBar !== 'undefined') {
                 statusBar.setQuotaSummary(res.summary);
             }
@@ -3347,8 +3413,18 @@ function applyIdeAgyUsageResult(
         if (isMonitorPanelVisible()) {
             updateMonitorPanel(makePanelPayload());
         }
-    } else if (isMonitorPanelVisible()) {
-        updateMonitorPanel(makePanelPayload());
+    } else {
+        if (res.status === 'binary_not_found') {
+            unverifiedIdeCliQuotaSummary = null;
+            lastIdeUnverifiedCliAtMs = 0;
+            if (!lsQuotaSummaryAvailable && typeof statusBar !== 'undefined') {
+                statusBar.setQuotaSummary(cachedQuotaSummary);
+            }
+            syncStatusBarTelemetry(true);
+        }
+        if (isMonitorPanelVisible()) {
+            updateMonitorPanel(makePanelPayload());
+        }
     }
     return true;
 }
@@ -3439,6 +3515,67 @@ export async function calibrateIdeAgyUsage(options?: {
     });
 }
 
+function rollbackSingleQuotaCapSeries(
+    estimator: QuotaCapEstimator,
+    targetDurState: DurableState | undefined,
+    seriesKey: string,
+    prevPin: PinnedQuotaCapBaseline | null,
+    prevTombstone: number | undefined,
+    coordinatorHandledDiskRollback: boolean,
+): void {
+    const internalMaps = estimator as unknown as {
+        pinnedBaselines?: Map<string, PinnedQuotaCapBaseline>;
+        unpinnedTombstones?: Map<string, number>;
+    };
+    if (internalMaps.pinnedBaselines instanceof Map && internalMaps.unpinnedTombstones instanceof Map) {
+        if (prevPin) {
+            internalMaps.pinnedBaselines.set(seriesKey, prevPin);
+        } else {
+            internalMaps.pinnedBaselines.delete(seriesKey);
+        }
+        if (prevTombstone !== undefined) {
+            internalMaps.unpinnedTombstones.set(seriesKey, prevTombstone);
+        } else {
+            internalMaps.unpinnedTombstones.delete(seriesKey);
+        }
+    } else {
+        const curSnap = estimator.serialize();
+        if (prevPin) {
+            curSnap.pinnedBaselines[seriesKey] = prevPin;
+        } else {
+            delete curSnap.pinnedBaselines[seriesKey];
+        }
+        if (prevTombstone !== undefined) {
+            curSnap.unpinnedTombstones = { ...(curSnap.unpinnedTombstones || {}), [seriesKey]: prevTombstone };
+        } else if (curSnap.unpinnedTombstones) {
+            delete curSnap.unpinnedTombstones[seriesKey];
+        }
+        estimator.restore(curSnap);
+    }
+    if (!coordinatorHandledDiskRollback && targetDurState) {
+        const diskSnap = targetDurState.getQuotaCapState();
+        if (diskSnap) {
+            const nextPinned = { ...(diskSnap.pinnedBaselines || {}) };
+            if (prevPin) {
+                nextPinned[seriesKey] = prevPin;
+            } else {
+                delete nextPinned[seriesKey];
+            }
+            const nextTombs = { ...(diskSnap.unpinnedTombstones || {}) };
+            if (prevTombstone !== undefined) {
+                nextTombs[seriesKey] = prevTombstone;
+            } else {
+                delete nextTombs[seriesKey];
+            }
+            targetDurState.updateQuotaCapState({
+                ...diskSnap,
+                pinnedBaselines: nextPinned,
+                unpinnedTombstones: nextTombs,
+            });
+        }
+    }
+}
+
 export async function pinIdeQuotaCapBaseline(
     pool: string,
     window: '5h' | '7d',
@@ -3447,33 +3584,49 @@ export async function pinIdeQuotaCapBaseline(
     const cleanPool = pool.trim().toLowerCase();
     if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
     const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
-    const nowMs = Date.now();
-    const account = resolveIdeQuotaCapAccountKey();
-    observeIdeQuotaCaps(nowMs, { account });
-    const prevEstimatorState = quotaCapCoordinator.estimator.serialize();
-    const prevDiskState = durableState ? durableState.getQuotaCapState() : null;
-    const pinned = quotaCapCoordinator.pinBaseline({
-        account,
-        pool: cleanPool,
-        window: win,
-        impliedCapUsd,
-        nowMs,
-    });
-    if (!pinned) {
-        return { ok: false, error: 'No estimated quota cap available to pin yet' };
-    }
-    if (durableState) {
-        const receipt = await quotaCapCoordinator.persistAndFlush(durableState);
-        if (!receipt.committed) {
-            quotaCapCoordinator.estimator.restore(prevEstimatorState);
-            if (prevDiskState) {
-                durableState.updateQuotaCapState(prevDiskState);
-            }
-            return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline' };
+    const task = idePinActionQueue.then(async (): Promise<{ ok: boolean; error?: string }> => {
+        const nowMs = Date.now();
+        const account = resolveIdeQuotaCapAccountKey();
+        observeIdeQuotaCaps(nowMs, { account });
+        const { seriesKey } = resolveQuotaCapSeriesKey({ account, pool: cleanPool, window: win });
+        const beforeSnap = quotaCapCoordinator.estimator.serialize();
+        const prevPin: PinnedQuotaCapBaseline | null = beforeSnap.pinnedBaselines[seriesKey]
+            ? { ...beforeSnap.pinnedBaselines[seriesKey] }
+            : null;
+        const prevTombstone = beforeSnap.unpinnedTombstones?.[seriesKey];
+        const pinned = quotaCapCoordinator.pinBaseline({
+            account,
+            pool: cleanPool,
+            window: win,
+            impliedCapUsd,
+            nowMs,
+        });
+        if (!pinned) {
+            return { ok: false, error: 'No estimated quota cap available to pin yet' };
         }
-    }
-    syncStatusBarTelemetry(true);
-    return { ok: true };
+        if (durableState) {
+            const persistFn = quotaCapCoordinator.persistAndFlush as (
+                ds: DurableState,
+                rb?: { seriesKey: string; prevPin: PinnedQuotaCapBaseline | null; prevTombstone?: number },
+            ) => Promise<{ committed: boolean; error?: string }>;
+            const receipt = await persistFn.call(quotaCapCoordinator, durableState, { seriesKey, prevPin, prevTombstone });
+            if (!receipt.committed) {
+                rollbackSingleQuotaCapSeries(
+                    quotaCapCoordinator.estimator,
+                    durableState,
+                    seriesKey,
+                    prevPin,
+                    prevTombstone,
+                    persistFn.length >= 2,
+                );
+                return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline' };
+            }
+        }
+        syncStatusBarTelemetry(true);
+        return { ok: true };
+    });
+    idePinActionQueue = task.then(() => undefined, () => undefined);
+    return task;
 }
 
 export async function unpinIdeQuotaCapBaseline(
@@ -3483,27 +3636,43 @@ export async function unpinIdeQuotaCapBaseline(
     const cleanPool = pool.trim().toLowerCase();
     if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
     const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
-    const account = resolveIdeQuotaCapAccountKey();
-    const prevEstimatorState = quotaCapCoordinator.estimator.serialize();
-    const prevDiskState = durableState ? durableState.getQuotaCapState() : null;
-    quotaCapCoordinator.unpinBaseline({
-        account,
-        pool: cleanPool,
-        window: win,
-        nowMs: Date.now(),
-    });
-    if (durableState) {
-        const receipt = await quotaCapCoordinator.persistAndFlush(durableState);
-        if (!receipt.committed) {
-            quotaCapCoordinator.estimator.restore(prevEstimatorState);
-            if (prevDiskState) {
-                durableState.updateQuotaCapState(prevDiskState);
+    const task = idePinActionQueue.then(async (): Promise<{ ok: boolean; error?: string }> => {
+        const account = resolveIdeQuotaCapAccountKey();
+        const { seriesKey } = resolveQuotaCapSeriesKey({ account, pool: cleanPool, window: win });
+        const beforeSnap = quotaCapCoordinator.estimator.serialize();
+        const prevPin: PinnedQuotaCapBaseline | null = beforeSnap.pinnedBaselines[seriesKey]
+            ? { ...beforeSnap.pinnedBaselines[seriesKey] }
+            : null;
+        const prevTombstone = beforeSnap.unpinnedTombstones?.[seriesKey];
+        quotaCapCoordinator.unpinBaseline({
+            account,
+            pool: cleanPool,
+            window: win,
+            nowMs: Date.now(),
+        });
+        if (durableState) {
+            const persistFn = quotaCapCoordinator.persistAndFlush as (
+                ds: DurableState,
+                rb?: { seriesKey: string; prevPin: PinnedQuotaCapBaseline | null; prevTombstone?: number },
+            ) => Promise<{ committed: boolean; error?: string }>;
+            const receipt = await persistFn.call(quotaCapCoordinator, durableState, { seriesKey, prevPin, prevTombstone });
+            if (!receipt.committed) {
+                rollbackSingleQuotaCapSeries(
+                    quotaCapCoordinator.estimator,
+                    durableState,
+                    seriesKey,
+                    prevPin,
+                    prevTombstone,
+                    persistFn.length >= 2,
+                );
+                return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline removal' };
             }
-            return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline removal' };
         }
-    }
-    syncStatusBarTelemetry(true);
-    return { ok: true };
+        syncStatusBarTelemetry(true);
+        return { ok: true };
+    });
+    idePinActionQueue = task.then(() => undefined, () => undefined);
+    return task;
 }
 
 function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
@@ -3636,7 +3805,10 @@ function triggerLiveAuxiliaryMetadataRefresh(
             if (gotQuota) {
                 const quotaChanged = hasAuxiliaryMetadataChanged(cachedQuotaSummary, quotaRes.value);
                 cachedQuotaSummary = quotaRes.value;
-                recordQuotaRunwaysFromState(cachedModelConfigs, cachedQuotaSummary);
+                lastIdeLsQuotaAtMs = Date.now();
+                if (userInfoVerifiedGeneration === modelMetadataGeneration || !(cachedUserInfo?.email || currentAccountEmail)) {
+                    recordQuotaRunwaysFromState(cachedModelConfigs, cachedQuotaSummary);
+                }
                 observeIdeQuotaCaps();
                 if (typeof statusBar !== 'undefined') {
                     statusBar.setQuotaSummary(quotaRes.value);
@@ -3685,9 +3857,14 @@ export function applyLiveModelStatus(
         },
         switchAccount: handleAccountSwitchIfNeeded,
         updateQuota: (configs, email) => {
+            const hasVerifiedEmail = Boolean(email?.trim());
             quotaTracker.processUpdate(configs, buildUsedModelIds(email), email);
-            recordQuotaRunwaysFromState(configs, cachedQuotaSummary);
-            observeIdeQuotaCaps(Date.now(), email ? { account: email } : undefined);
+            if (hasVerifiedEmail || !(cachedUserInfo?.email || currentAccountEmail)) {
+                recordQuotaRunwaysFromState(configs, cachedQuotaSummary);
+            }
+            if (hasVerifiedEmail || !(cachedUserInfo?.email || currentAccountEmail)) {
+                observeIdeQuotaCaps(Date.now(), hasVerifiedEmail ? { account: email } : undefined);
+            }
             if (typeof statusBar !== 'undefined') {
                 statusBar.setQuotaRunways(getCurrentQuotaRunways());
                 statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
@@ -3705,14 +3882,22 @@ export function applyLiveModelStatus(
     if (fullStatus.userInfo) {
         cachedUserInfo = fullStatus.userInfo;
     }
+    const verifiedEmail = fullStatus.userInfo?.email?.trim() || '';
     isIdeAccountSwitchInProgress = true;
     try {
-        if (fullStatus.userInfo?.email) { handlers.switchAccount(fullStatus.userInfo.email); }
+        if (verifiedEmail) { handlers.switchAccount(verifiedEmail); }
         handlers.replaceConfigs(fullStatus.configs);
+        if (verifiedEmail) {
+            userInfoVerifiedGeneration = modelMetadataGeneration;
+            hasUnverifiedIdeBackendConfigs = false;
+        } else {
+            userInfoVerifiedGeneration = -1;
+            hasUnverifiedIdeBackendConfigs = fullStatus.configs.length > 0;
+        }
     } finally {
         isIdeAccountSwitchInProgress = false;
     }
-    handlers.updateQuota(fullStatus.configs, fullStatus.userInfo?.email);
+    handlers.updateQuota(fullStatus.configs, verifiedEmail || undefined);
     return true;
 }
 
@@ -4315,6 +4500,11 @@ export function activate(context: vscode.ExtensionContext): void {
     lastIdeAgyAccountVerified = undefined;
     lastIdeAgySource = null;
     unverifiedIdeCliQuotaSummary = null;
+    userInfoVerifiedGeneration = -1;
+    hasUnverifiedIdeBackendConfigs = false;
+    lastIdeLsQuotaAtMs = 0;
+    lastIdeUnverifiedCliAtMs = 0;
+    idePinActionQueue = Promise.resolve();
 
     // Inject durable state into webview-panel for zoom persistence
     setPanelDurableState(durableFileGlobalState);
@@ -4929,6 +5119,11 @@ export async function deactivate(): Promise<void> {
     isIdeAccountSwitchInProgress = false;
     inFlightIdeAgyLaunchMeta = null;
     unverifiedIdeCliQuotaSummary = null;
+    userInfoVerifiedGeneration = -1;
+    hasUnverifiedIdeBackendConfigs = false;
+    lastIdeLsQuotaAtMs = 0;
+    lastIdeUnverifiedCliAtMs = 0;
+    idePinActionQueue = Promise.resolve();
     accountSnapshots.clear();
     billingDaysMap = {};
     lastGMSummary = null;

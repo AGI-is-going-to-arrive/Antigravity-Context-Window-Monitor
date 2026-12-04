@@ -128,6 +128,8 @@ import {
 import {
     normalizeQuotaCapAccount,
     QuotaCapEstimator,
+    resolveQuotaCapSeriesKey,
+    type PinnedQuotaCapBaseline,
     type QuotaCapPersistedState,
     type QuotaCapWindow,
 } from '../core/quota-cap-estimator';
@@ -244,6 +246,7 @@ import {
     extractOverviewTelemetry,
     formatIsolatedAgyQuotaSummaryText,
     resetCountdown,
+    sanitizeQuotaSummaryForPrivacy,
     selectMonitorQuotaGroups,
     type AgyUsageCliUiStatus,
     type MonitorStatus,
@@ -1463,8 +1466,11 @@ export function createSidecarRuntimeProvider(
         addAcc(cachedUserInfo?.email, cachedUserInfo?.name);
         if (currentAccountEmail) { emails.add(currentAccountEmail); }
         for (const s of accountSnapshots.values()) { addAcc(s.email, s.name); }
-        for (const e of emails) {
+        for (const e of [...emails].sort((a, b) => b.length - a.length)) {
             rep(e, '****@redacted', 'gi');
+        }
+        out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '****@redacted');
+        for (const e of emails) {
             const at = e.indexOf('@');
             if (at > 0 && e.slice(at + 1).trim().length >= 4) { rep(e.slice(at + 1).trim(), 'redacted', 'gi'); }
         }
@@ -1798,6 +1804,11 @@ export function createSidecarRuntimeProvider(
     let checkpointerSyncAttempts = 0;
     let auxMetadataConsecutiveFailures = 0;
     let modelMetadataGeneration = 0;
+    let userInfoVerifiedGeneration = -1;
+    let hasUnverifiedBackendConfigs = false;
+    let lastLsQuotaAtMs = 0;
+    let lastUnverifiedCliAtMs = 0;
+    let pinActionQueue: Promise<unknown> = Promise.resolve();
     const abortController = new AbortController();
 
     function bumpStateRevision(): void {
@@ -1868,9 +1879,9 @@ export function createSidecarRuntimeProvider(
             if (!masked) { return src; }
             const cleaned: Record<string, string> = {};
             for (const [rawPool, rawVal] of Object.entries(src)) {
-                if (!rawVal) { continue; }
-                const safePool = redactTextForPrivacy(rawPool);
-                const safeVal = redactTextForPrivacy(rawVal);
+                if (!rawVal || !rawVal.trim()) { continue; }
+                const safePool = redactTextForPrivacy(rawPool).trim();
+                const safeVal = redactTextForPrivacy(rawVal).trim();
                 if (safePool && safeVal) {
                     cleaned[safePool] = safeVal;
                 }
@@ -1908,9 +1919,10 @@ export function createSidecarRuntimeProvider(
                 }
                 return undefined;
             })();
+        const { quotaCapsByPool: _rawCaps, ...restSnap } = s;
         return masked
-            ? { ...s, accountHandle: h, email: '****@redacted', name: getRedactedAccountLabel(s.email), ...(quotaCapsByPool ? { quotaCapsByPool } : {}) }
-            : { ...s, accountHandle: h, ...(quotaCapsByPool ? { quotaCapsByPool } : {}) };
+            ? { ...restSnap, accountHandle: h, email: '****@redacted', name: getRedactedAccountLabel(s.email), ...(quotaCapsByPool ? { quotaCapsByPool } : {}) }
+            : { ...restSnap, accountHandle: h, ...(quotaCapsByPool ? { quotaCapsByPool } : {}) };
     });
 
     function getFullAppSettings(masked = true): AppSettingsWithV118 {
@@ -2678,7 +2690,7 @@ export function createSidecarRuntimeProvider(
                 || (!liveActiveEmail && accountSnapshots.get(selectedAccountKey)?.isActive === false)),
         );
         const effOverlayQuotaSummary = !isOverlayInactiveSelected
-            ? (cachedQuotaSummary ?? (!lsQuotaSummaryAvailable ? unverifiedCliQuotaSummary : null))
+            ? resolveDisplayQuotaSummary(overlayEmail)
             : null;
         const effOverlayConfigs = !isOverlayInactiveSelected ? cachedModelConfigs : [];
         let sessionCapPool: QuotaCapPoolUiSummary | null = (activePoolKey && overlayCapSummary.pools[activePoolKey]) || null;
@@ -3040,6 +3052,9 @@ export function createSidecarRuntimeProvider(
 
     function invalidateLiveModelMetadata(): void {
         modelMetadataGeneration++;
+        userInfoVerifiedGeneration = -1;
+        lastLsQuotaAtMs = 0;
+        lastUnverifiedCliAtMs = 0;
         resetImageWorkflowCache();
         setAvailableImageModelIds([]);
         hasSyncedCheckpointer = false;
@@ -3100,6 +3115,12 @@ export function createSidecarRuntimeProvider(
         if (accountKey && isInactiveCachedAccount(accountKey)) {
             return null;
         }
+        if (lsQuotaSummaryAvailable && cachedQuotaSummary) {
+            return cachedQuotaSummary;
+        }
+        if (!lsQuotaSummaryAvailable && unverifiedCliQuotaSummary && lastUnverifiedCliAtMs >= lastLsQuotaAtMs) {
+            return unverifiedCliQuotaSummary;
+        }
         return cachedQuotaSummary ?? (!lsQuotaSummaryAvailable ? unverifiedCliQuotaSummary : null);
     }
 
@@ -3117,12 +3138,19 @@ export function createSidecarRuntimeProvider(
             : resolveRuntimeQuotaCapAccountKey(overrideOpts?.account);
         const isUnverifiedCli = account === UNVERIFIED_CLI_ACCOUNT_KEY;
         const isInactive = isInactiveCachedAccount(account);
+        const isRealNamedAccount = account !== 'default' && !isUnverifiedCli;
+        // Keep unidentified backend configs (`userInfo: null` or post-`invalidateLiveModelMetadata`) strictly
+        // display-only until `userInfo.email` is verified in the current `modelMetadataGeneration`!
+        if (isRealNamedAccount && overrideOpts?.quotaSummary === undefined && userInfoVerifiedGeneration !== modelMetadataGeneration) {
+            return false;
+        }
+        const canUseBackendConfigs = !isRealNamedAccount || userInfoVerifiedGeneration === modelMetadataGeneration;
         const configs = overrideOpts?.configs !== undefined
             ? overrideOpts.configs
-            : (isUnverifiedCli || isInactive ? [] : cachedModelConfigs);
+            : (isUnverifiedCli || isInactive || !canUseBackendConfigs ? [] : cachedModelConfigs);
         const quotaSummary = overrideOpts?.quotaSummary !== undefined
             ? overrideOpts.quotaSummary
-            : (isUnverifiedCli ? unverifiedCliQuotaSummary : (isInactive ? null : cachedQuotaSummary));
+            : (isUnverifiedCli ? unverifiedCliQuotaSummary : (isInactive || !canUseBackendConfigs ? null : cachedQuotaSummary));
         const observed = observeQuotaCapFromTelemetry({
             estimator: quotaCapEstimator,
             account,
@@ -3148,6 +3176,7 @@ export function createSidecarRuntimeProvider(
         const rawIsolated = formatIsolatedAgyQuotaSummaryText(
             unverifiedCliQuotaSummary,
             appSettings.quotaDirectionMode ?? 'remaining',
+            { privacyMasked: masked, redactFn: redactTextForPrivacy },
         );
         if (!masked) {
             return rawIsolated ? { ...raw, isolatedQuotaText: rawIsolated } : raw;
@@ -3170,13 +3199,16 @@ export function createSidecarRuntimeProvider(
         const fallbackAcct = resolveRuntimeQuotaCapAccountKey(params.account);
         const isUnverifiedCli = fallbackAcct === UNVERIFIED_CLI_ACCOUNT_KEY;
         const isInactive = isInactiveCachedAccount(fallbackAcct);
+        const isRealAcct = fallbackAcct !== 'default' && !isUnverifiedCli;
+        const suppressUnverifiedBackend = isRealAcct && hasUnverifiedBackendConfigs;
         const effectiveLangPref: LanguagePreference | Language = params.lang ?? (appSettings.languagePreference === 'both' ? 'both' : getLanguage());
         const built = buildQuotaCapUiSummary(quotaCapEstimator, {
             account: fallbackAcct,
-            configs: isUnverifiedCli || isInactive ? [] : cachedModelConfigs,
-            quotaSummary: isInactive
+            configs: isUnverifiedCli || isInactive || suppressUnverifiedBackend ? [] : cachedModelConfigs,
+            // Strictly pass verified `cachedQuotaSummary` ONLY for named accounts — never unverified CLI!
+            quotaSummary: isInactive || suppressUnverifiedBackend
                 ? null
-                : (isUnverifiedCli ? unverifiedCliQuotaSummary : resolveDisplayQuotaSummary(fallbackAcct)),
+                : (isUnverifiedCli ? unverifiedCliQuotaSummary : cachedQuotaSummary),
             displayCurrency: buildCurrencyConfig(),
             customFxRate: appSettings.customFxRate,
             customFxCurrency: appSettings.customFxCurrency,
@@ -3193,12 +3225,43 @@ export function createSidecarRuntimeProvider(
         if (!params.privacyMasked) {
             return built;
         }
-        const isRealAcct = fallbackAcct !== 'default' && fallbackAcct !== UNVERIFIED_CLI_ACCOUNT_KEY;
-        return redactQuotaCapSummaryForPrivacy(built, {
+        const coreRedacted = redactQuotaCapSummaryForPrivacy(built, {
             accountHandle: isRealAcct ? getAccountHandle(fallbackAcct) : fallbackAcct,
             displayAccount: isRealAcct ? getRedactedAccountLabel(fallbackAcct) : undefined,
             redactFn: redactTextForPrivacy,
         });
+        const scrubPoolEntry = (p: QuotaCapPoolUiSummary): QuotaCapPoolUiSummary => {
+            const safePool = redactTextForPrivacy(p.pool);
+            const safeLabel = redactTextForPrivacy(p.label);
+            const scrubWin = (w: QuotaCapPoolUiSummary['fiveHour']) => ({
+                ...w,
+                projection: {
+                    ...w.projection,
+                    pool: safePool,
+                    seriesKey: redactTextForPrivacy(w.projection.seriesKey),
+                },
+            });
+            const fiveHour = scrubWin(p.fiveHour);
+            const weekly = scrubWin(p.weekly);
+            return {
+                ...p,
+                pool: safePool,
+                label: safeLabel,
+                fiveHour,
+                weekly,
+                primary: p.primaryWindow === '7d' ? weekly : fiveHour,
+            };
+        };
+        const safePools: Record<string, QuotaCapPoolUiSummary> = {};
+        for (const [k, p] of Object.entries(coreRedacted.pools)) {
+            const sp = scrubPoolEntry(p);
+            safePools[redactTextForPrivacy(k) || sp.pool] = sp;
+        }
+        return {
+            ...coreRedacted,
+            pools: safePools,
+            tightestPool: coreRedacted.tightestPool ? scrubPoolEntry(coreRedacted.tightestPool) : null,
+        };
     }
 
     function isAgyLaunchStale(
@@ -3238,18 +3301,21 @@ export function createSidecarRuntimeProvider(
             if (res.accountVerified) {
                 if (!lsQuotaSummaryAvailable || res.trigger === 'manual') {
                     cachedQuotaSummary = res.summary;
+                    lastLsQuotaAtMs = nowMs;
                 }
                 observeAndPersistQuotaCaps(nowMs, {
                     account: res.estimatorAccountKey,
+                    configs: userInfoVerifiedGeneration === modelMetadataGeneration ? cachedModelConfigs : [],
                     quotaSummary: res.summary,
                     includeAccountCalls: true,
                 });
-                if (cachedModelConfigs.length > 0 || cachedQuotaSummary) {
-                    recordQuotaRunways(cachedModelConfigs, nowMs);
+                if ((userInfoVerifiedGeneration === modelMetadataGeneration ? cachedModelConfigs.length > 0 : false) || cachedQuotaSummary) {
+                    recordQuotaRunways(userInfoVerifiedGeneration === modelMetadataGeneration ? cachedModelConfigs : [], nowMs);
                 }
             } else {
                 // Multi-account & unverified CLI isolation: keep unverified summary strictly out of `cachedQuotaSummary`
                 unverifiedCliQuotaSummary = res.summary;
+                lastUnverifiedCliAtMs = nowMs;
                 observeAndPersistQuotaCaps(nowMs, {
                     account: UNVERIFIED_CLI_ACCOUNT_KEY,
                     configs: [],
@@ -3264,6 +3330,12 @@ export function createSidecarRuntimeProvider(
             bumpStateRevision();
             pushOverlayPayloadAsync(nowMs);
         } else {
+            if (res.status === 'binary_not_found') {
+                unverifiedCliQuotaSummary = null;
+                lastUnverifiedCliAtMs = 0;
+                dataRevision++;
+                pushOverlayPayloadAsync(nowMs);
+            }
             lastDataSignature = computeDataSignature();
             bumpStateRevision();
         }
@@ -3475,18 +3547,28 @@ export function createSidecarRuntimeProvider(
         }
         updateModelDisplayNames(fullStatus.configs, { authoritative: true });
         cachedModelConfigs = fullStatus.configs;
+        const verifiedEmail = fullStatus.userInfo?.email?.trim() || '';
         if (fullStatus.userInfo) {
             cachedUserInfo = fullStatus.userInfo;
-            if (fullStatus.userInfo.email) {
-                handleAccountSwitchIfNeeded(fullStatus.userInfo.email);
+            if (verifiedEmail) {
+                handleAccountSwitchIfNeeded(verifiedEmail);
             }
             void globalState.update('cachedModelConfigs', cachedModelConfigs);
             void globalState.update('cachedPlanName', fullStatus.userInfo.planName);
             void globalState.update('cachedTierName', fullStatus.userInfo.userTierName);
             updateAccountSnapshot(fullStatus.userInfo, fullStatus.configs);
         }
-        quotaTracker.processUpdate(fullStatus.configs, buildUsedModelIds(fullStatus.userInfo?.email), fullStatus.userInfo?.email);
-        recordQuotaRunways(fullStatus.configs, nowMs);
+        if (verifiedEmail) {
+            userInfoVerifiedGeneration = modelMetadataGeneration;
+            hasUnverifiedBackendConfigs = false;
+        } else {
+            userInfoVerifiedGeneration = -1;
+            hasUnverifiedBackendConfigs = fullStatus.configs.length > 0;
+        }
+        quotaTracker.processUpdate(fullStatus.configs, buildUsedModelIds(verifiedEmail || undefined), verifiedEmail || undefined);
+        if (verifiedEmail || !(cachedUserInfo?.email || currentAccountEmail)) {
+            recordQuotaRunways(fullStatus.configs, nowMs);
+        }
         return true;
     }
 
@@ -3586,7 +3668,11 @@ export function createSidecarRuntimeProvider(
             if (gotOrch) { cachedOrchestratorSettings = orchRes.value; }
             if (gotQuota) {
                 cachedQuotaSummary = quotaRes.value;
-                if (cachedModelConfigs.length > 0) {
+                lastLsQuotaAtMs = deps.now();
+                if (
+                    cachedModelConfigs.length > 0
+                    && (userInfoVerifiedGeneration === modelMetadataGeneration || !(cachedUserInfo?.email || currentAccountEmail))
+                ) {
                     recordQuotaRunways(cachedModelConfigs, deps.now());
                 }
             } else {
@@ -5047,6 +5133,57 @@ export function createSidecarRuntimeProvider(
         return { ...bd, segments: (bd.segments || []).map(seg => ({ ...seg, topItems: redItems(seg.topItems) })), largestItems: redItems(bd.largestItems) };
     }
 
+    function buildInactiveSnapshotUserInfo(email: string): UserStatusInfo | null {
+        const snap = email ? accountSnapshots.get(email) : undefined;
+        if (!snap) {
+            return null;
+        }
+        return {
+            name: snap.name || '',
+            email: snap.email,
+            planName: snap.planName || '',
+            teamsTier: '',
+            userTierName: snap.tierName || '',
+            userTierId: '',
+            defaultModelLabel: '',
+            planLimits: {
+                maxNumChatInputTokens: null,
+                maxNumPremiumChatMessages: null,
+                maxCustomChatInstructionCharacters: null,
+                maxNumPinnedContextItems: null,
+                maxLocalIndexSize: null,
+                monthlyFlexCreditPurchaseAmount: null,
+            },
+            teamConfig: {
+                allowMcpServers: false,
+                allowAutoRunCommands: false,
+                allowBrowserExperimentalFeatures: false,
+            },
+            availableCredits: Array.isArray(snap.credits)
+                ? snap.credits.map(c => ({
+                    creditType: c.creditType,
+                    creditAmount: c.creditAmount,
+                    minimumCreditAmountForUsage: 0,
+                }))
+                : [],
+            canBuyMoreCredits: false,
+            browserEnabled: false,
+            cascadeWebSearchEnabled: false,
+            knowledgeBaseEnabled: false,
+            canGenerateCommitMessages: false,
+            cascadeCanAutoRunCommands: false,
+            canAllowCascadeInBackground: false,
+            hasAutocompleteFastMode: false,
+            allowStickyPremiumModels: false,
+            allowPremiumCommandModels: false,
+            hasTabToJump: false,
+            canCustomizeAppIcon: false,
+            userTierDescription: '',
+            upgradeSubscriptionText: '',
+            modelSortOrder: [],
+        };
+    }
+
     function buildDocumentParams(
         viewMode: SidecarViewMode,
         langOverride?: Language,
@@ -5093,8 +5230,12 @@ export function createSidecarRuntimeProvider(
         const todayLedgerActive = effectivePrivacyMasked ? rawTodayLedgerActive.map(redactActiveLedgerBucket) : rawTodayLedgerActive;
         const ledgerSettled = effectivePrivacyMasked ? rawLedgerSettled.map(redactSettledLedgerEntry) : rawLedgerSettled;
 
-        const outUserInfo: UserStatusInfo | null = cachedUserInfo
-            ? (effectivePrivacyMasked ? { ...cachedUserInfo, name: getRedactedAccountLabel(cachedUserInfo.email), email: '****@redacted', _rawResponse: undefined } : { ...cachedUserInfo })
+        const isInactiveSelected = isInactiveCachedAccount(activeEmail);
+        const sourceUserInfo: UserStatusInfo | null = isInactiveSelected
+            ? buildInactiveSnapshotUserInfo(activeEmail)
+            : cachedUserInfo;
+        const outUserInfo: UserStatusInfo | null = sourceUserInfo
+            ? (effectivePrivacyMasked ? { ...sourceUserInfo, name: getRedactedAccountLabel(sourceUserInfo.email), email: '****@redacted', _rawResponse: undefined } : { ...sourceUserInfo })
             : null;
 
         const outCurrentUsage = effectivePrivacyMasked ? redactUsageForPrivacy(usage) : usage;
@@ -5191,6 +5332,12 @@ export function createSidecarRuntimeProvider(
         });
         const agyUsageCliStatus = quotaCapSummary.agyUsageCliStatus;
         const showQuotaValue = Boolean(appSettings.showQuotaValue);
+        const outQuotaRunways = isInactiveSelected ? {} : quotaRunways;
+        const outScopedWeeklyRunways = isInactiveSelected ? {} : outWeeklyQuotaRunways;
+        const rawDisplayQuotaSummary = resolveDisplayQuotaSummary(activeEmail);
+        const outQuotaSummary = effectivePrivacyMasked
+            ? sanitizeQuotaSummaryForPrivacy(rawDisplayQuotaSummary, redactTextForPrivacy)
+            : rawDisplayQuotaSummary;
         const extras: MonitorDocumentV1175Extras = {
             surface: 'app-sidecar',
             version,
@@ -5200,9 +5347,9 @@ export function createSidecarRuntimeProvider(
             showQuotaValue,
             contextBreakdown: outContextBreakdown,
             turnDiagnostics: displayDiagnostics,
-            quotaRunways,
-            weeklyQuotaRunways: outWeeklyQuotaRunways,
-            weeklyRunways: outWeeklyQuotaRunways,
+            quotaRunways: outQuotaRunways,
+            weeklyQuotaRunways: outScopedWeeklyRunways,
+            weeklyRunways: outScopedWeeklyRunways,
             promptCacheTtl: outPromptCacheTtl,
             cacheTtl: outPromptCacheTtl,
             recoveryBrief: outRecoveryBrief,
@@ -5244,8 +5391,8 @@ export function createSidecarRuntimeProvider(
             swarmGroupCost: active && lastSwarmGroupCost?.rootId === obs.rootCascadeId ? lastSwarmGroupCost : computeWindowSwarmGroupCost(obs.rootCascadeId),
         };
 
-        const isInactiveSelected = isInactiveCachedAccount(activeEmail);
         const outModelConfigs = isInactiveSelected ? [] : cachedModelConfigs;
+        const outOrchSettings = isInactiveSelected ? null : cachedOrchestratorSettings;
         return {
             ...extras,
             surface: 'app-sidecar',
@@ -5262,8 +5409,8 @@ export function createSidecarRuntimeProvider(
             pricingStore, pricingOverrides: customPricing, customPricing,
             accountSnapshots: snapArray, activeAccountKey: outActiveAccountKey,
             billingDays: outBillingDays, billingDaysMap: outBillingDays,
-            orchestratorSettings: cachedOrchestratorSettings,
-            quotaSummary: resolveDisplayQuotaSummary(activeEmail),
+            orchestratorSettings: outOrchSettings,
+            quotaSummary: outQuotaSummary,
             todayCostUsd: costs.todayCostUsd > 0 ? costs.todayCostUsd : undefined,
             sessionCostUsd: costs.sessionCostUsd > 0 ? costs.sessionCostUsd : undefined,
             settings: { ...settings, lockToMainAgent: displayLock },
@@ -5288,8 +5435,9 @@ export function createSidecarRuntimeProvider(
         return buildMonitorTabsPayload(params);
     }
 
-    function buildQuotaSummaryLines(lang: Language = getLanguage()): ContextQuotaSummaryLine[] {
+    function buildQuotaSummaryLines(lang: Language = getLanguage(), accountKey?: string): ContextQuotaSummaryLine[] {
         if (isCustomModelActive) { return []; }
+        if (accountKey && isInactiveCachedAccount(accountKey)) { return []; }
         const nowMs = deps.now();
         return groupModelConfigsByQuotaPool(cachedModelConfigs)
             .filter((pool): pool is typeof pool & { minFraction: number } => pool.minFraction !== null)
@@ -5339,6 +5487,7 @@ export function createSidecarRuntimeProvider(
             || (explicitWinId ? workspacesByWindow.get(explicitWinId)?.[0] : undefined)
             || (active ? activeWorkspaceUris[0] : undefined)
             || undefined;
+        const reportAcct = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '';
         const report = formatContextTextReport({
             snapshot,
             title: rawTitle ? (effectiveMasked ? redactTextForPrivacy(rawTitle) : rawTitle) : undefined,
@@ -5348,9 +5497,9 @@ export function createSidecarRuntimeProvider(
             branchName: rawBranch ? (effectiveMasked ? '[Redacted Branch]' : rawBranch) : undefined,
             cacheHitPct: scopedTd?.lastTurnCacheHitPct ?? scopedTd?.sessionCacheHitPct ?? null,
             turnStartKind: scopedTd?.lastTurnStartKind ?? 'unknown',
-            quotaSummary: buildQuotaSummaryLines(lang),
+            quotaSummary: buildQuotaSummaryLines(lang, reportAcct),
             quotaCapSummary: buildContextReportQuotaCapLines(buildRuntimeQuotaCapSummary({
-                account: selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '',
+                account: reportAcct,
                 lang,
                 privacyMasked: effectiveMasked,
                 nowMs: deps.now(),
@@ -5505,7 +5654,7 @@ export function createSidecarRuntimeProvider(
                 isCustomModelActive,
                 contextBreakdown: docParams.contextBreakdown ?? null,
                 turnDiagnostics: docParams.turnDiagnostics,
-                quotaRunways,
+                quotaRunways: docParams.quotaRunways ?? {},
                 weeklyQuotaRunways: docParams.weeklyQuotaRunways ?? {},
                 quotaCapSummary: docParams.quotaCapSummary ?? null,
                 agyUsageCliStatus: docParams.agyUsageCliStatus ?? null,
@@ -5517,7 +5666,7 @@ export function createSidecarRuntimeProvider(
                     monitorStatus,
                     userInfo: docParams.userInfo,
                     modelConfigs: docParams.modelConfigs,
-                    orchestratorSettings: cachedOrchestratorSettings,
+                    orchestratorSettings: docParams.orchestratorSettings ?? null,
                     quotaSummary: docParams.quotaSummary ?? null,
                     quotaCapSummary: docParams.quotaCapSummary ?? null,
                     agyUsageCliStatus: docParams.agyUsageCliStatus ?? null,
@@ -6183,7 +6332,7 @@ export function createSidecarRuntimeProvider(
                         activeConversationId: winId === activeWindowId ? lastResolution.cascadeId : (winResolved.inspectedMemberId ?? winResolved.lockedRootId ?? winResolved.observedHostFocus?.cascadeId ?? null),
                         hostPending: winId === activeWindowId ? Boolean(lastResolution.hostPending) : false,
                     },
-                    snapshot: buildSnapshotPayload(viewMode, undefined, false, { windowId: winId, privacyMasked: reqMasked }),
+                    snapshot: buildSnapshotPayload(viewMode, undefined, false, { windowId: winId, privacyMasked: isPrivacyMaskedForWindow(winId) }),
                 };
             }
 
@@ -6837,27 +6986,124 @@ export function createSidecarRuntimeProvider(
                     return fail(400, 'Invalid quota window (expected 5h or 7d)');
                 }
                 const win: QuotaCapWindow = rawWin === '7d' || rawWin === 'weekly' ? '7d' : '5h';
-                const nowMs = deps.now();
-                const account = resolveRuntimeQuotaCapAccountKey(selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '');
-                observeAndPersistQuotaCaps(nowMs, { account });
-                const prevEstimatorState = quotaCapEstimator.serialize();
-                const prevDiskState = durableState.getQuotaCapState();
-                if (action.command === 'pinQuotaCapBaseline') {
-                    const explicitCap = typeof action.impliedCapUsd === 'number' ? action.impliedCapUsd : undefined;
-                    const pinned = quotaCapCoordinator.pinBaseline({
+                const rollbackSingleSeries = (
+                    seriesKey: string,
+                    prevPin: PinnedQuotaCapBaseline | null,
+                    prevTombstone: number | undefined,
+                    coordinatorHandledDiskRollback: boolean,
+                ): void => {
+                    const internalMaps = quotaCapEstimator as unknown as {
+                        pinnedBaselines?: Map<string, PinnedQuotaCapBaseline>;
+                        unpinnedTombstones?: Map<string, number>;
+                    };
+                    if (internalMaps.pinnedBaselines instanceof Map && internalMaps.unpinnedTombstones instanceof Map) {
+                        if (prevPin) {
+                            internalMaps.pinnedBaselines.set(seriesKey, prevPin);
+                        } else {
+                            internalMaps.pinnedBaselines.delete(seriesKey);
+                        }
+                        if (prevTombstone !== undefined) {
+                            internalMaps.unpinnedTombstones.set(seriesKey, prevTombstone);
+                        } else {
+                            internalMaps.unpinnedTombstones.delete(seriesKey);
+                        }
+                    } else {
+                        const curSnap = quotaCapEstimator.serialize();
+                        if (prevPin) {
+                            curSnap.pinnedBaselines[seriesKey] = prevPin;
+                        } else {
+                            delete curSnap.pinnedBaselines[seriesKey];
+                        }
+                        if (prevTombstone !== undefined) {
+                            curSnap.unpinnedTombstones = { ...(curSnap.unpinnedTombstones || {}), [seriesKey]: prevTombstone };
+                        } else if (curSnap.unpinnedTombstones) {
+                            delete curSnap.unpinnedTombstones[seriesKey];
+                        }
+                        quotaCapEstimator.restore(curSnap);
+                    }
+                    if (!coordinatorHandledDiskRollback) {
+                        const diskSnap = durableState.getQuotaCapState();
+                        if (diskSnap) {
+                            const nextPinned = { ...(diskSnap.pinnedBaselines || {}) };
+                            if (prevPin) {
+                                nextPinned[seriesKey] = prevPin;
+                            } else {
+                                delete nextPinned[seriesKey];
+                            }
+                            const nextTombs = { ...(diskSnap.unpinnedTombstones || {}) };
+                            if (prevTombstone !== undefined) {
+                                nextTombs[seriesKey] = prevTombstone;
+                            } else {
+                                delete nextTombs[seriesKey];
+                            }
+                            durableState.updateQuotaCapState({
+                                ...diskSnap,
+                                pinnedBaselines: nextPinned,
+                                unpinnedTombstones: nextTombs,
+                            });
+                        }
+                    }
+                };
+                const runQueuedPinAction = pinActionQueue.then(async (): Promise<Awaited<ReturnType<typeof handleAction>>> => {
+                    const nowMs = deps.now();
+                    const account = resolveRuntimeQuotaCapAccountKey(selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '');
+                    observeAndPersistQuotaCaps(nowMs, { account });
+                    const { seriesKey } = resolveQuotaCapSeriesKey({ account, pool: rawPool, window: win });
+                    const beforeSnap = quotaCapEstimator.serialize();
+                    const prevPin: PinnedQuotaCapBaseline | null = beforeSnap.pinnedBaselines[seriesKey]
+                        ? { ...beforeSnap.pinnedBaselines[seriesKey] }
+                        : null;
+                    const prevTombstone = beforeSnap.unpinnedTombstones?.[seriesKey];
+                    const persistFn = quotaCapCoordinator.persistAndFlush as (
+                        ds: DurableState,
+                        rb?: { seriesKey: string; prevPin: PinnedQuotaCapBaseline | null; prevTombstone?: number },
+                    ) => ReturnType<typeof quotaCapCoordinator.persistAndFlush>;
+                    if (action.command === 'pinQuotaCapBaseline') {
+                        const explicitCap = typeof action.impliedCapUsd === 'number' ? action.impliedCapUsd : undefined;
+                        const pinned = quotaCapCoordinator.pinBaseline({
+                            account,
+                            pool: rawPool,
+                            window: win,
+                            impliedCapUsd: explicitCap,
+                            nowMs,
+                        });
+                        if (!pinned) {
+                            return fail(400, 'No estimated quota cap available to pin yet');
+                        }
+                        const commitReceipt = await persistFn.call(quotaCapCoordinator, durableState, {
+                            seriesKey,
+                            prevPin,
+                            prevTombstone,
+                        });
+                        if (!commitReceipt.committed) {
+                            rollbackSingleSeries(seriesKey, prevPin, prevTombstone, persistFn.length >= 2);
+                            return makeCommitFailureResponse('quotaCapState', commitReceipt, getLiveReqMasked());
+                        }
+                        dataRevision++;
+                        lastDataSignature = computeDataSignature();
+                        lastUpdatedTime = formatClockTime(new Date(nowMs), getLanguage());
+                        publishCurrentObservation(nowMs);
+                        bumpStateRevision();
+                        pushOverlayPayloadAsync(nowMs);
+                        return {
+                            ok: true,
+                            result: { pinned: true, pool: rawPool, window: win, baseline: pinned, committed: true },
+                            snapshot: actionSnapshot(),
+                        };
+                    }
+                    const removed = quotaCapCoordinator.unpinBaseline({
                         account,
                         pool: rawPool,
                         window: win,
-                        impliedCapUsd: explicitCap,
                         nowMs,
                     });
-                    if (!pinned) {
-                        return fail(400, 'No estimated quota cap available to pin yet');
-                    }
-                    const commitReceipt = await quotaCapCoordinator.persistAndFlush(durableState);
+                    const commitReceipt = await persistFn.call(quotaCapCoordinator, durableState, {
+                        seriesKey,
+                        prevPin,
+                        prevTombstone,
+                    });
                     if (!commitReceipt.committed) {
-                        quotaCapEstimator.restore(prevEstimatorState);
-                        durableState.updateQuotaCapState(prevDiskState);
+                        rollbackSingleSeries(seriesKey, prevPin, prevTombstone, persistFn.length >= 2);
                         return makeCommitFailureResponse('quotaCapState', commitReceipt, getLiveReqMasked());
                     }
                     dataRevision++;
@@ -6868,33 +7114,12 @@ export function createSidecarRuntimeProvider(
                     pushOverlayPayloadAsync(nowMs);
                     return {
                         ok: true,
-                        result: { pinned: true, pool: rawPool, window: win, baseline: pinned, committed: true },
+                        result: { pinned: false, removed, pool: rawPool, window: win, committed: true },
                         snapshot: actionSnapshot(),
                     };
-                }
-                const removed = quotaCapCoordinator.unpinBaseline({
-                    account,
-                    pool: rawPool,
-                    window: win,
-                    nowMs,
                 });
-                const commitReceipt = await quotaCapCoordinator.persistAndFlush(durableState);
-                if (!commitReceipt.committed) {
-                    quotaCapEstimator.restore(prevEstimatorState);
-                    durableState.updateQuotaCapState(prevDiskState);
-                    return makeCommitFailureResponse('quotaCapState', commitReceipt, getLiveReqMasked());
-                }
-                dataRevision++;
-                lastDataSignature = computeDataSignature();
-                lastUpdatedTime = formatClockTime(new Date(nowMs), getLanguage());
-                publishCurrentObservation(nowMs);
-                bumpStateRevision();
-                pushOverlayPayloadAsync(nowMs);
-                return {
-                    ok: true,
-                    result: { pinned: false, removed, pool: rawPool, window: win, committed: true },
-                    snapshot: actionSnapshot(),
-                };
+                pinActionQueue = runQueuedPinAction.then(() => undefined, () => undefined);
+                return runQueuedPinAction;
             }
 
             case 'applyPluginUpdate': {
@@ -7018,10 +7243,11 @@ export function createSidecarRuntimeProvider(
                 if (!commitReceipt.committed) {
                     accountSnapshots.set(email, snap);
                     selectedAccountKey = prevSelected;
-                    return makeCommitFailureResponse('accountSnapshots', commitReceipt, reqMasked);
+                    return makeCommitFailureResponse('accountSnapshots', commitReceipt, getLiveReqMasked());
                 }
                 await pAcc;
-                return { ok: true, result: { removed: reqMasked ? removedHandle : email, removedHandle, accountSnapshots: formatAccountSnaps(reqMasked), committed: true }, snapshot: actionSnapshot() };
+                const liveMasked = getLiveReqMasked();
+                return { ok: true, result: { removed: liveMasked ? removedHandle : email, removedHandle, accountSnapshots: formatAccountSnaps(liveMasked), committed: true }, snapshot: actionSnapshot() };
             }
 
             case 'setAccountBillingDay': {
@@ -7036,13 +7262,14 @@ export function createSidecarRuntimeProvider(
                 const commitReceipt = await durableState.flush();
                 if (!commitReceipt.committed) {
                     if (prevDay !== undefined) { billingDaysMap[email] = prevDay; } else { delete billingDaysMap[email]; }
-                    return makeCommitFailureResponse('accountBillingDay', commitReceipt, reqMasked);
+                    return makeCommitFailureResponse('accountBillingDay', commitReceipt, getLiveReqMasked());
                 }
                 await pBill;
                 const handle = getAccountHandle(email);
+                const liveMasked = getLiveReqMasked();
                 return {
                     ok: true,
-                    result: { ...(reqMasked ? { accountHandle: handle } : { email, accountHandle: handle }), day, billingDays: reqMasked ? redactBillingDaysForPrivacy(billingDaysMap) : { ...billingDaysMap }, committed: true },
+                    result: { ...(liveMasked ? { accountHandle: handle } : { email, accountHandle: handle }), day, billingDays: liveMasked ? redactBillingDaysForPrivacy(billingDaysMap) : { ...billingDaysMap }, committed: true },
                     messages: [{ command: 'configSaved', key: 'accountBillingDay' }],
                     snapshot: actionSnapshot(),
                 };
@@ -7290,7 +7517,8 @@ export function createSidecarRuntimeProvider(
                 const fmt = action.command === 'calendarExportCsv' ? 'csv' : (action.command === 'calendarExportMarkdown' ? 'markdown' : 'json');
                 const nowMs = deps.now();
                 await refreshCliUsageCacheAsync(false);
-                const baseOpts = buildCalendarRenderOptions(nowMs, reqMasked);
+                const liveMasked = getLiveReqMasked();
+                const baseOpts = buildCalendarRenderOptions(nowMs, liveMasked);
                 const reqSrc = action.surfaceFilter ?? action.sourceFilter ?? action.source;
                 const sourceFilter: CalendarSourceFilter = (reqSrc === 'all' || reqSrc === 'app' || reqSrc === 'ide' || reqSrc === 'cli') ? reqSrc : (baseOpts.sourceFilter ?? calendarSourceFilter);
                 const rawStart = String(action.startDate ?? action.rangeStart ?? '').trim();
@@ -7305,14 +7533,14 @@ export function createSidecarRuntimeProvider(
                     const emptyContent = fmt === 'json' ? '[]' : '';
                     return { ok: true, filename, content: emptyContent, mimeType, result: { filename, content: emptyContent, mimeType, rowCount: 0 } };
                 }
-                const exportStore = reqMasked ? buildRedactedDailyStore(redactDailyStoreSnapshotForPrivacy(dailyStore.serialize())) : dailyStore;
+                const exportStore = liveMasked ? buildRedactedDailyStore(redactDailyStoreSnapshotForPrivacy(dailyStore.serialize())) : dailyStore;
                 const mergedOpts: CalendarRenderOptions = {
                     ...baseOpts, sourceFilter,
                     ...(rawStart ? { rangeStart: rawStart } : {}), ...(rawEnd ? { rangeEnd: rawEnd } : {}),
                     ...(validSelectedDates ? { selectedDates: validSelectedDates } : {}),
                     ...(typeof action.selectedDate === 'string' ? { selectedDate: action.selectedDate.trim() } : {}),
                     ...(action.exportSelectedDateOnly === true ? { exportSelectedDateOnly: true } : {}),
-                    ...(reqMasked ? {
+                    ...(liveMasked ? {
                         liveLedger: {
                             active: dailyLedger.getTodayActive().map(redactActiveLedgerBucket),
                             settled: dailyLedger.getSettledEntries().map(redactSettledLedgerEntry),
@@ -7320,17 +7548,24 @@ export function createSidecarRuntimeProvider(
                         },
                     } : {}),
                 };
-                const scrubJsonValuesOnly = (node: unknown): unknown => {
+                const scrubJsonValuesOnly = (node: unknown, parentKey?: string): unknown => {
                     if (typeof node === 'string') {
                         return redactTextForPrivacy(node);
                     }
                     if (Array.isArray(node)) {
-                        return node.map(scrubJsonValuesOnly);
+                        return node.map((item) => scrubJsonValuesOnly(item));
                     }
                     if (node && typeof node === 'object') {
+                        const isDynamicDict = parentKey === 'models' || parentKey === 'quotaPoolCaps';
                         const out: Record<string, unknown> = {};
                         for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-                            out[k] = scrubJsonValuesOnly(v);
+                            const baseKey = isDynamicDict ? (redactTextForPrivacy(k) || 'redacted') : k;
+                            let safeKey = baseKey;
+                            let suffix = 2;
+                            while (Object.prototype.hasOwnProperty.call(out, safeKey)) {
+                                safeKey = `${baseKey}_${suffix++}`;
+                            }
+                            out[safeKey] = scrubJsonValuesOnly(v, k);
                         }
                         return out;
                     }
@@ -7341,10 +7576,10 @@ export function createSidecarRuntimeProvider(
                 let content: string;
                 if (fmt === 'markdown') {
                     const rawMd = rows.length === 0 ? '' : bundle.markdown;
-                    content = reqMasked && rawMd ? redactTextForPrivacy(rawMd) : rawMd;
+                    content = liveMasked && rawMd ? redactTextForPrivacy(rawMd) : rawMd;
                 } else if (fmt === 'csv') {
-                    content = reqMasked && bundle.csv ? redactTextForPrivacy(bundle.csv) : bundle.csv;
-                } else if (reqMasked && bundle.json) {
+                    content = liveMasked && bundle.csv ? redactTextForPrivacy(bundle.csv) : bundle.csv;
+                } else if (liveMasked && bundle.json) {
                     try {
                         content = JSON.stringify(scrubJsonValuesOnly(JSON.parse(bundle.json)), null, 2);
                     } catch {
@@ -7506,17 +7741,18 @@ export function createSidecarRuntimeProvider(
         getState: () => {
             const curWin = getOrCreateWindowSelectionState(activeWindowId);
             const effectiveStateAcct = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '';
+            const stateInactive = isInactiveCachedAccount(effectiveStateAcct);
             return {
                 lsInfo: cachedLsInfo,
                 monitorStatus,
                 currentUsage,
                 allTrajectories,
-                modelConfigs: isInactiveCachedAccount(effectiveStateAcct) ? [] : cachedModelConfigs,
-                userInfo: cachedUserInfo,
+                modelConfigs: stateInactive ? [] : cachedModelConfigs,
+                userInfo: stateInactive ? buildInactiveSnapshotUserInfo(effectiveStateAcct) : cachedUserInfo,
                 contextBreakdown,
                 turnDiagnostics,
-                quotaRunways,
-                weeklyQuotaRunways,
+                quotaRunways: stateInactive ? {} : quotaRunways,
+                weeklyQuotaRunways: stateInactive ? {} : weeklyQuotaRunways,
                 quotaSummary: resolveDisplayQuotaSummary(effectiveStateAcct),
                 quotaCapSummary: buildRuntimeQuotaCapSummary({
                     account: effectiveStateAcct,
