@@ -9,10 +9,18 @@
  */
 
 import type { ContextQuotaCapSummaryLine } from '../context-breakdown';
-import type { DailyLedger, LedgerAccountBucket, LedgerRecordedCall, LedgerSettledEntry } from '../daily-ledger';
+import {
+    canonicalLogicalCallId,
+    type DailyLedger,
+    type LedgerAccountBucket,
+    type LedgerRecordedCall,
+    type LedgerSettledEntry,
+} from '../daily-ledger';
 import type { DurableState, DurableStateCommitReceipt } from '../durable-state';
-import { ledgerDedupKey } from '../gm/tracker';
+import { isValidCallTimestamp } from '../gm/parser';
+import { computeSuffixMinValidTimestamps, ledgerDedupKey } from '../gm/tracker';
 import type { GMCallEntry, GMSummary } from '../gm/types';
+import { groupModelQuotas, type ModelQuotaGroup } from '../model-quota';
 import { getQuotaPoolKey, resolveModelId, type ModelConfig, type UserQuotaSummary } from '../models';
 import {
     selectMonitorQuotaGroups,
@@ -42,6 +50,7 @@ import {
     mergeQuotaCapState3Way,
     normalizeQuotaCapAccount,
     QuotaCapEstimator,
+    RESET_EPOCH_JITTER_TOLERANCE_MS,
     type PinnedQuotaCapBaseline,
     type QuotaCapCallInput,
     type QuotaCapPersistedState,
@@ -79,8 +88,8 @@ export interface CalibrateAgyUsageActionPayload {
 }
 
 /**
- * Resolve canonical quota pool key (`'gemini'`, `'premium'`, or independent model pool)
- * for an observed model call.
+ * Resolve canonical quota pool key (`'gemini'`, `'premium'`, or independent `model:<id>` / `family:<x>`)
+ * for an observed model call so isolated model pools match `groupModelQuotas` group keys 1:1.
  */
 export function resolveQuotaCapPoolForCall(
     model?: string | null,
@@ -104,9 +113,41 @@ export function resolveQuotaCapPoolForCall(
     if (!fallback) {
         return null;
     }
+    if (/^(?:model|family):/i.test(fallback)) {
+        return fallback.toLowerCase();
+    }
+    if (/^image:/i.test(fallback)) {
+        const imgId = fallback.slice(6).trim();
+        return imgId ? `model:${(resolveModelId(imgId) || imgId).toLowerCase()}` : null;
+    }
     const resolved = resolveModelId(fallback) || fallback;
+    const grouped = groupModelQuotas([{
+        model: resolved,
+        label: (label || fallback).trim(),
+        supportsImages: false,
+        allowedTiers: [],
+        mimeTypeCount: 0,
+        isRecommended: false,
+        supportedMimeTypes: [],
+    }]);
+    if (grouped.length > 0) {
+        if (grouped[0].pool === 'gemini' || grouped[0].pool === 'premium') {
+            return grouped[0].pool;
+        }
+        if (grouped[0].key) {
+            return grouped[0].key.trim().toLowerCase();
+        }
+    }
     const pool = getQuotaPoolKey(resolved);
-    return pool ? pool.trim().toLowerCase() : null;
+    if (!pool) { return null; }
+    const cleanPool = pool.trim();
+    if (/^image:/i.test(cleanPool)) {
+        return `model:${cleanPool.slice(6).trim().toLowerCase()}`;
+    }
+    if (/^(?:model|family):/i.test(cleanPool) || cleanPool === 'gemini' || cleanPool === 'premium') {
+        return cleanPool.toLowerCase();
+    }
+    return `model:${cleanPool.toLowerCase()}`;
 }
 
 function accountMatchesTarget(callAccount: string | undefined | null, targetAccountEmail: string): boolean {
@@ -115,7 +156,10 @@ function accountMatchesTarget(callAccount: string | undefined | null, targetAcco
     if (!cleanTarget || cleanTarget === 'default') {
         return !cleanCall || cleanCall === 'default';
     }
-    return !cleanCall || cleanCall === cleanTarget;
+    if (cleanTarget === UNVERIFIED_CLI_ACCOUNT_KEY) {
+        return cleanCall === UNVERIFIED_CLI_ACCOUNT_KEY;
+    }
+    return cleanCall === cleanTarget;
 }
 
 function isZeroUsageInFlightCall(call: GMCallEntry): boolean {
@@ -128,13 +172,52 @@ function isZeroUsageInFlightCall(call: GMCallEntry): boolean {
         && !call.hasError;
 }
 
+function extractProvenTimestampMs(createdAt?: string | null, createdAtMs?: number | null): number | null {
+    if (typeof createdAtMs === 'number' && Number.isFinite(createdAtMs) && createdAtMs > 0) {
+        return Math.round(createdAtMs);
+    }
+    if (typeof createdAt === 'string' && createdAt.trim() && isValidCallTimestamp(createdAt.trim())) {
+        const parsed = Date.parse(createdAt.trim());
+        if (Number.isFinite(parsed) && parsed > 0) {
+            return Math.round(parsed);
+        }
+    }
+    return null;
+}
+
+function computePrefixMaxValidTimestamps(calls: readonly Pick<GMCallEntry, 'createdAt'>[]): Float64Array {
+    const n = calls.length;
+    const prefixMax = new Float64Array(n);
+    let currentMax = 0;
+    for (let i = 0; i < n; i++) {
+        const raw = calls[i].createdAt;
+        if (raw && isValidCallTimestamp(raw)) {
+            const parsed = Date.parse(raw);
+            if (!Number.isNaN(parsed) && parsed > currentMax) {
+                currentMax = parsed;
+            }
+        }
+        prefixMax[i] = currentMax;
+    }
+    return prefixMax;
+}
+
 function recordedCallToQuotaCapInput(
     rc: LedgerRecordedCall,
     customPricing: Readonly<Record<string, ModelPricing>>,
     orchestratorPricingMode: OrchestratorPricingMode | undefined,
-    nowMs: number,
+    minTimestampMs?: number,
 ): { pool: string; item: QuotaCapCallInput } | null {
     if (!rc || !rc.callId) { return null; }
+    const canonicalCallId = canonicalLogicalCallId(rc.callId.trim());
+    if (!canonicalCallId) { return null; }
+    const provenTs = extractProvenTimestampMs(rc.createdAt, rc.createdAtMs);
+    if (provenTs === null) {
+        return null;
+    }
+    if (typeof minTimestampMs === 'number' && Number.isFinite(minTimestampMs) && provenTs < minTimestampMs) {
+        return null;
+    }
     const pool = resolveQuotaCapPoolForCall(rc.modelId, undefined, rc.modelKey);
     if (!pool) { return null; }
     const custom = isCustomModel(rc.modelId, rc.modelKey) || isCustomModelForQuotaCap(rc.modelId, rc.modelKey);
@@ -149,15 +232,11 @@ function recordedCallToQuotaCapInput(
         costUsd = rc.estimatedCost;
         isPriced = true;
     }
-    const parsedTs = rc.createdAt ? Date.parse(rc.createdAt) : NaN;
-    const timestampMs = typeof rc.createdAtMs === 'number' && Number.isFinite(rc.createdAtMs) && rc.createdAtMs > 0
-        ? rc.createdAtMs
-        : (Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : nowMs);
     return {
         pool,
         item: {
-            callId: rc.callId,
-            timestampMs,
+            callId: canonicalCallId,
+            timestampMs: provenTs,
             model: rc.modelId || rc.modelKey,
             label: rc.modelKey,
             costUsd,
@@ -174,6 +253,8 @@ function recordedCallToQuotaCapInput(
 /**
  * Collect deduplicated, step-qualified `QuotaCapCallInput[]` grouped by canonical quota pool
  * for the active account from `DailyLedger` (`recordedCalls` + `settledCalls`) and `GMSummary`.
+ * Never stamps `nowMs` onto undated calls; bounds undated `GMCallEntry` rows via
+ * `computeSuffixMinValidTimestamps` + prefix lower-bound proof.
  */
 export function collectPoolCallsForQuotaCap(params: {
     accountEmail?: string | null;
@@ -182,24 +263,36 @@ export function collectPoolCallsForQuotaCap(params: {
     customPricing?: Readonly<Record<string, ModelPricing>>;
     orchestratorPricingMode?: OrchestratorPricingMode;
     nowMs?: number;
+    minTimestampMs?: number;
 }): Map<string, QuotaCapCallInput[]> {
-    const nowMs = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
     const targetEmail = (params.accountEmail || '').trim();
     const customPricing = params.customPricing ?? {};
     const orchMode = params.orchestratorPricingMode;
+    const minTs = typeof params.minTimestampMs === 'number' && Number.isFinite(params.minTimestampMs)
+        ? params.minTimestampMs
+        : undefined;
     const byPool = new Map<string, Map<string, QuotaCapCallInput>>();
 
     const putItem = (pool: string, item: QuotaCapCallInput) => {
         const cleanPool = pool.trim().toLowerCase();
-        const callId = (item.callId || '').trim();
+        const callId = canonicalLogicalCallId((item.callId || '').trim());
         if (!cleanPool || !callId) { return; }
+        const normalizedItem = callId === item.callId ? item : { ...item, callId };
         let poolMap = byPool.get(cleanPool);
         if (!poolMap) {
             poolMap = new Map();
             byPool.set(cleanPool, poolMap);
         }
-        if (!poolMap.has(callId)) {
-            poolMap.set(callId, item);
+        const existing = poolMap.get(callId);
+        if (!existing) {
+            poolMap.set(callId, normalizedItem);
+        } else if (!existing.isPriced && normalizedItem.isPriced) {
+            poolMap.set(callId, normalizedItem);
+        } else if (
+            (normalizedItem.outputTokens ?? 0) > (existing.outputTokens ?? 0)
+            || (normalizedItem.inputTokens ?? 0) > (existing.inputTokens ?? 0)
+        ) {
+            poolMap.set(callId, normalizedItem);
         }
     };
 
@@ -215,7 +308,7 @@ export function collectPoolCallsForQuotaCap(params: {
             if (!accountMatchesTarget(bucket.accountEmail, targetEmail)) { continue; }
             for (const rc of bucket.recordedCalls || []) {
                 if (!accountMatchesTarget(rc.account || bucket.accountEmail, targetEmail)) { continue; }
-                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, nowMs);
+                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
                 if (built) { putItem(built.pool, built.item); }
             }
         }
@@ -223,7 +316,7 @@ export function collectPoolCallsForQuotaCap(params: {
             if (!accountMatchesTarget(settled.accountEmail, targetEmail)) { continue; }
             for (const rc of settled.settledCalls || []) {
                 if (!accountMatchesTarget(rc.account || settled.accountEmail, targetEmail)) { continue; }
-                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, nowMs);
+                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
                 if (built) { putItem(built.pool, built.item); }
             }
         }
@@ -231,28 +324,49 @@ export function collectPoolCallsForQuotaCap(params: {
 
     if (params.gmSummary?.conversations) {
         for (const conv of params.gmSummary.conversations) {
-            if (!conv?.cascadeId || !Array.isArray(conv.calls)) { continue; }
-            for (const call of conv.calls) {
+            if (!conv?.cascadeId || !Array.isArray(conv.calls) || conv.calls.length === 0) { continue; }
+            const suffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
+            const prefixMaxMs = computePrefixMaxValidTimestamps(conv.calls);
+
+            for (let i = 0; i < conv.calls.length; i++) {
+                const call = conv.calls[i];
                 if (!call || isZeroUsageInFlightCall(call)) { continue; }
                 if (!accountMatchesTarget(call.accountEmail, targetEmail)) { continue; }
+
+                let provenTs = extractProvenTimestampMs(call.createdAt, null);
+                if (provenTs === null) {
+                    const upperBoundMs = suffixMinMs[i];
+                    const lowerBoundMs = prefixMaxMs[i];
+                    if (minTs !== undefined && Number.isFinite(upperBoundMs) && upperBoundMs < minTs) {
+                        continue;
+                    }
+                    // Require a proven lower-bound timestamp in the same conversation (`prefixMaxMs[i] > 0`)
+                    // consistent with `suffixMinMs[i]` so undated calls from prior cycles/days never leak.
+                    if (lowerBoundMs > 0 && (!Number.isFinite(upperBoundMs) || lowerBoundMs <= upperBoundMs)) {
+                        provenTs = Math.round(lowerBoundMs);
+                    } else {
+                        continue;
+                    }
+                }
+                if (minTs !== undefined && provenTs < minTs) {
+                    continue;
+                }
+
                 const pool = resolveQuotaCapPoolForCall(call.model, call.responseModel, call.modelDisplay);
                 if (!pool) { continue; }
                 const safeCall = Array.isArray(call.stepIndices)
                     ? call
                     : { ...call, stepIndices: [] };
-                const callId = ledgerDedupKey(conv.cascadeId, safeCall);
-                if (byPool.get(pool)?.has(callId)) { continue; }
+                const callId = canonicalLogicalCallId(ledgerDedupKey(conv.cascadeId, safeCall));
                 const custom = isCustomModel(call.model, call.modelDisplay)
                     || isCustomModelForQuotaCap(call.model || call.responseModel, call.modelDisplay);
                 const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, customPricing);
                 const pricing = findPricingForDate(pricingModel, customPricing, call.createdAt || '', undefined, orchMode);
                 const costUsd = pricing ? costFromTokens(call, pricing) : null;
                 const isPriced = Boolean(pricing);
-                const parsedTs = call.createdAt ? Date.parse(call.createdAt) : NaN;
-                const timestampMs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : nowMs;
                 putItem(pool, {
                     callId,
-                    timestampMs,
+                    timestampMs: provenTs,
                     model: call.model || call.responseModel || call.modelDisplay,
                     label: call.modelDisplay || call.model,
                     costUsd,
@@ -272,6 +386,67 @@ export function collectPoolCallsForQuotaCap(params: {
         out.set(pool, [...map.values()].sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0)));
     }
     return out;
+}
+
+function collectGroupPoolCalls(
+    group: ModelQuotaGroup,
+    pool: string,
+    callsByPool: ReadonlyMap<string, QuotaCapCallInput[]>,
+): QuotaCapCallInput[] {
+    const candidateKeys = new Set<string>([pool]);
+    if (pool.startsWith('model:')) {
+        const bare = pool.slice(6).trim();
+        if (bare) {
+            candidateKeys.add(bare);
+            candidateKeys.add(`image:${bare}`);
+        }
+    } else if (pool.startsWith('image:')) {
+        const bare = pool.slice(6).trim();
+        if (bare) {
+            candidateKeys.add(bare);
+            candidateKeys.add(`model:${bare}`);
+        }
+    }
+    if (!group.pool && Array.isArray(group.readings)) {
+        for (const r of group.readings) {
+            const rm = (r.model || '').trim().toLowerCase();
+            if (rm) {
+                candidateKeys.add(rm);
+                candidateKeys.add(`model:${rm}`);
+                candidateKeys.add(`image:${rm}`);
+            }
+        }
+    }
+    if (candidateKeys.size === 1) {
+        return callsByPool.get(pool) ?? [];
+    }
+    const merged = new Map<string, QuotaCapCallInput>();
+    for (const key of candidateKeys) {
+        const list = callsByPool.get(key);
+        if (!list) { continue; }
+        for (const item of list) {
+            const id = item.callId || `${item.timestampMs}:${merged.size}`;
+            if (!merged.has(id)) {
+                merged.set(id, item);
+            }
+        }
+    }
+    return [...merged.values()].sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0));
+}
+
+function filterProvenCallsForCycle(
+    calls: readonly QuotaCapCallInput[],
+    activeStartedAtMs: number | null | undefined,
+): QuotaCapCallInput[] {
+    return calls.filter(c => {
+        if (typeof c.timestampMs !== 'number' || !Number.isFinite(c.timestampMs) || c.timestampMs <= 0) {
+            return false;
+        }
+        if (typeof activeStartedAtMs === 'number' && Number.isFinite(activeStartedAtMs) && activeStartedAtMs > 0) {
+            return c.timestampMs >= activeStartedAtMs - RESET_EPOCH_JITTER_TOLERANCE_MS;
+        }
+        return true;
+    });
 }
 
 /**
@@ -320,7 +495,7 @@ export function observeQuotaCapFromTelemetry(params: {
     for (const group of groups) {
         const pool = (group.pool || group.key || '').trim().toLowerCase();
         if (!pool) { continue; }
-        const poolCalls = callsByPool.get(pool) ?? [];
+        const poolCalls = collectGroupPoolCalls(group, pool, callsByPool);
 
         const fiveHourFrac = group.fiveHourQuota
             ? group.fiveHourQuota.remainingFraction
@@ -333,6 +508,8 @@ export function observeQuotaCapFromTelemetry(params: {
             : (group.resetTime ? (Date.parse(group.resetTime) || null) : null);
 
         if (typeof fiveHourFrac === 'number' && Number.isFinite(fiveHourFrac) && fiveHourFrac >= 0 && fiveHourFrac <= 1) {
+            const existing5h = params.estimator.getActiveCycle({ account, pool, window: '5h' });
+            const calls5h = filterProvenCallsForCycle(poolCalls, existing5h?.startedAtMs);
             params.estimator.observe({
                 account,
                 pool,
@@ -341,7 +518,7 @@ export function observeQuotaCapFromTelemetry(params: {
                 resetTime: fiveHourResetTime,
                 resetEpoch: fiveHourResetEpoch,
                 observedAtMs: nowMs,
-                calls: poolCalls,
+                calls: calls5h,
             });
             observedAny = true;
         }
@@ -349,6 +526,8 @@ export function observeQuotaCapFromTelemetry(params: {
         if (group.weeklyQuota) {
             const weeklyFrac = group.weeklyQuota.remainingFraction;
             if (typeof weeklyFrac === 'number' && Number.isFinite(weeklyFrac) && weeklyFrac >= 0 && weeklyFrac <= 1) {
+                const existing7d = params.estimator.getActiveCycle({ account, pool, window: '7d' });
+                const calls7d = filterProvenCallsForCycle(poolCalls, existing7d?.startedAtMs);
                 params.estimator.observe({
                     account,
                     pool,
@@ -357,13 +536,29 @@ export function observeQuotaCapFromTelemetry(params: {
                     resetTime: group.weeklyQuota.resetTime,
                     resetEpoch: group.weeklyQuota.resetAt,
                     observedAtMs: nowMs,
-                    calls: poolCalls,
+                    calls: calls7d,
                 });
                 observedAny = true;
             }
         }
     }
     return observedAny;
+}
+
+function buildMaterialStateSignature(state: QuotaCapPersistedState): string {
+    const activeWithoutVolatileObs: Record<string, unknown> = {};
+    for (const [k, cycle] of Object.entries(state.activeCycles || {})) {
+        const { lastObservedAtMs: _ignoredObs, ...materialFields } = cycle;
+        void _ignoredObs;
+        activeWithoutVolatileObs[k] = materialFields;
+    }
+    return JSON.stringify({
+        version: state.version,
+        activeCycles: activeWithoutVolatileObs,
+        settledCycles: state.settledCycles,
+        pinnedBaselines: state.pinnedBaselines,
+        ...(state.unpinnedTombstones ? { unpinnedTombstones: state.unpinnedTombstones } : {}),
+    });
 }
 
 /**
@@ -374,12 +569,14 @@ export class QuotaCapStateCoordinator {
     readonly estimator: QuotaCapEstimator;
     private lastSyncedState: QuotaCapPersistedState;
     private lastSyncedJson: string;
+    private lastMaterialSignature: string;
 
     constructor(durableState?: DurableState | null) {
         const initial = durableState ? durableState.getQuotaCapState() : undefined;
         this.estimator = QuotaCapEstimator.deserialize(initial);
         this.lastSyncedState = this.estimator.serialize();
         this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
+        this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
     }
 
     /** Reconcile in-memory estimator after `durableState.reloadIfChanged()` returns `true`. */
@@ -392,18 +589,24 @@ export class QuotaCapStateCoordinator {
         this.estimator.restore(merged);
         this.lastSyncedState = this.estimator.serialize();
         this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
+        this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
         return mergedJson !== prevLocalJson;
     }
 
-    /** Persist `estimator.serialize()` to `durableState` when dirty (non-blocking). */
+    /** Persist `estimator.serialize()` to `durableState` when materially dirty (non-blocking). */
     persistIfDirty(durableState?: DurableState | null): boolean {
         const current = this.estimator.serialize();
         const currentJson = JSON.stringify(current);
         if (currentJson === this.lastSyncedJson) {
             return false;
         }
+        const currentMaterial = buildMaterialStateSignature(current);
+        if (currentMaterial === this.lastMaterialSignature) {
+            return false;
+        }
         this.lastSyncedState = current;
         this.lastSyncedJson = currentJson;
+        this.lastMaterialSignature = currentMaterial;
         if (durableState) {
             void durableState.updateQuotaCapState(current).then((merged) => {
                 const afterWriteLocal = this.estimator.serialize();
@@ -411,6 +614,7 @@ export class QuotaCapStateCoordinator {
                     this.estimator.restore(merged);
                     this.lastSyncedState = this.estimator.serialize();
                     this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
+                    this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
                 }
             }).catch(() => {});
         }
@@ -427,6 +631,7 @@ export class QuotaCapStateCoordinator {
             this.estimator.restore(merged);
             this.lastSyncedState = this.estimator.serialize();
             this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
+            this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
         }
         return flushReceipt;
     }
@@ -503,9 +708,10 @@ export function formatCalibrateAgyUsageActionPayload(
         redactFn?: (text: string) => string;
     },
 ): CalibrateAgyUsageActionPayload {
+    const privacyMasked = options?.privacyMasked !== false;
     const redact = (raw: string): string => {
         const cliSafe = redactCliDiagnosticText(raw);
-        return options?.privacyMasked && options.redactFn ? options.redactFn(cliSafe) : cliSafe;
+        return privacyMasked && options?.redactFn ? options.redactFn(cliSafe) : cliSafe;
     };
     const cooldownRemainingMs = Math.max(0, Math.round(res.cooldownRemainingMs || 0));
     let messageEn = '';
@@ -539,10 +745,12 @@ export function formatCalibrateAgyUsageActionPayload(
         errorOut = messageEn;
     }
 
-    const maskedAccountKey = options?.privacyMasked
+    const rawHandle = typeof options?.accountHandle === 'string' ? options.accountHandle.trim() : '';
+    const safeHandle = rawHandle && !rawHandle.includes('@') ? redact(rawHandle) : '****@redacted';
+    const maskedAccountKey = privacyMasked
         && res.estimatorAccountKey !== 'default'
         && res.estimatorAccountKey !== UNVERIFIED_CLI_ACCOUNT_KEY
-        ? (options.accountHandle || '****@redacted')
+        ? safeHandle
         : res.estimatorAccountKey;
 
     return {
@@ -725,6 +933,7 @@ export function redactQuotaCapSummaryForPrivacy(
             ? {
                 ...w.activeCycle,
                 seenCallIds: [],
+                compactedCallIds: [],
                 ledgerEntries: {},
                 dominantModelHint: w.activeCycle.dominantModelHint
                     ? redactText(w.activeCycle.dominantModelHint)
