@@ -93,7 +93,32 @@ import {
 import type { MonitorStaleState } from './webview-overview-tab';
 import { aiCreditTotal, currentAICredits } from './account-credits';
 import { groupModelQuotas } from './model-quota';
-import { MONITOR_COMMAND } from './monitor-overview';
+import {
+    buildQuotaCapUiSummary,
+    MONITOR_COMMAND,
+    type AgyUsageCliUiStatus,
+    type QuotaCapUiSummary,
+} from './monitor-overview';
+import {
+    createAgyUsageCliRunner,
+    UNVERIFIED_CLI_ACCOUNT_KEY,
+    type AgyUsageCliRunner,
+    type AgyUsageRunResult,
+} from './core/agy-usage-cli';
+import {
+    QuotaCapEstimator,
+    type QuotaCapWindow,
+} from './core/quota-cap-estimator';
+import {
+    buildAgyUsageCliUiStatusFromRunner,
+    buildStatusBarQuotaCapProjections,
+    countDistinctKnownAccounts,
+    formatCalibrateAgyUsageActionPayload,
+    observeQuotaCapFromTelemetry,
+    QuotaCapStateCoordinator,
+    redactQuotaCapSummaryForPrivacy,
+    type CalibrateAgyUsageActionPayload,
+} from './core/quota-cap-runtime';
 import {
     OPEN_VSX_EXTENSION_URL,
     registerIdePanelHostBridge,
@@ -557,6 +582,26 @@ let pendingConfigSyncCount = 0;
 const cliUsageScanner = new CliUsageScanner();
 let lastUpdateStatusView: UpdateStatusView | null = null;
 let autoUpdateCheckInFlight = false;
+let quotaCapCoordinator = new QuotaCapStateCoordinator();
+let ideAgyUsageRunner: AgyUsageCliRunner = createAgyUsageCliRunner();
+let ideAgyUsageTestOverride: AgyUsageCliRunner | null = null;
+let ideEnableAgyAutoFallbackOverride: boolean | undefined = undefined;
+let lsQuotaSummaryAvailable = false;
+let lastIdeAgyAccountVerified: boolean | undefined = undefined;
+let lastIdeAgySource: 'manual' | 'auto_fallback' | null = null;
+
+export function setIdeAgyUsageRunnerForTesting(
+    runner: AgyUsageCliRunner | null,
+    enableAutoFallback?: boolean,
+): void {
+    ideAgyUsageTestOverride = runner;
+    ideEnableAgyAutoFallbackOverride = enableAutoFallback;
+    ideAgyUsageRunner = runner ?? createAgyUsageCliRunner();
+}
+
+export function getIdeQuotaCapEstimator(): QuotaCapEstimator {
+    return quotaCapCoordinator.estimator;
+}
 
 /**
  * Resolve host-scoped `brain/` root options for `SwarmTopologyRegistry`.
@@ -917,6 +962,8 @@ const VSCODE_TO_APP_SETTING_MAP: ReadonlyArray<{
     { vscodeKey: 'speedMetricMode', appKey: 'speedMetricMode' },
     { vscodeKey: 'quotaWindowMode', appKey: 'quotaWindowMode' },
     { vscodeKey: 'quotaDirectionMode', appKey: 'quotaDirectionMode' },
+    { vscodeKey: 'showQuotaValue', appKey: 'showQuotaValue' },
+    { vscodeKey: 'statusBar.showQuotaValue', appKey: 'statusBarShowQuotaValue' },
 ];
 
 function mirrorVscodeKeysFromAppSettings(
@@ -1054,6 +1101,8 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
             speedMetricMode: cfg.get<string>('speedMetricMode', 'decode'),
             quotaWindowMode: cfg.get<string>('quotaWindowMode', '5h'),
             quotaDirectionMode: cfg.get<string>('quotaDirectionMode', 'remaining'),
+            showQuotaValue: cfg.get<boolean>('showQuotaValue', false),
+            statusBarShowQuotaValue: cfg.get<boolean>('statusBar.showQuotaValue', false),
             customFxCurrency: cfg.get<string | null>('customFxCurrency', null),
             lockToMainAgent: resolvedLock,
             legacyLockMigrated: migratedLock.needsMigrationPersist,
@@ -1140,6 +1189,7 @@ export function syncFromDurableStateIfChanged(refreshUi = true): boolean {
         }
     }
     mergeDiskQuotaRunwaysIntoIdeTracker();
+    quotaCapCoordinator.reconcileFromDurableState(durableState);
     recoveryBriefTracker.restoreDismissedKeys(
         durableFileGlobalState.get<string[]>('dismissedRecoveryBriefKeys', []),
     );
@@ -1692,6 +1742,23 @@ export async function updateSharedAppSetting(
             vscodeMirrorKey = 'statusBar.showSessionCost';
             vscodeMirrorValue = patch.showSessionCost;
             break;
+        case 'showQuotaValue':
+            patch.showQuotaValue = Boolean(value);
+            normalizedKey = 'showQuotaValue';
+            vscodeMirrorKey = 'showQuotaValue';
+            vscodeMirrorValue = patch.showQuotaValue;
+            break;
+        case 'statusBar.showQuotaValue':
+        case 'statusBarShowQuotaValue':
+        case 'statusbarShowQuotaValue': {
+            const nextBarVal = Boolean(value);
+            patch.statusBarShowQuotaValue = nextBarVal;
+            patch.statusbarShowQuotaValue = nextBarVal;
+            normalizedKey = 'statusBar.showQuotaValue';
+            vscodeMirrorKey = 'statusBar.showQuotaValue';
+            vscodeMirrorValue = nextBarVal;
+            break;
+        }
         default:
             return { ok: false, normalizedKey: cleanKey, error: `Unknown setting key: ${cleanKey}` };
     }
@@ -2306,6 +2373,12 @@ function bindIdePanelHostBridge(): void {
         refreshSelection: () => { void pollContextUsage(true); },
         clearInspectedSwarmMember,
         retargetLockedRoot: retargetLockedRootConversation,
+        pinQuotaCapBaseline: pinIdeQuotaCapBaseline,
+        unpinQuotaCapBaseline: unpinIdeQuotaCapBaseline,
+        calibrateAgyUsage: calibrateIdeAgyUsage,
+        getQuotaCapSummary: (opts) => getIdeQuotaCapSummary(opts),
+        getAgyUsageCliStatus: () => buildIdeAgyUsageCliUiStatus(),
+        getLatestQuotaSummary: () => cachedQuotaSummary,
     });
     registerIdeV118HostHooks({
         getWeeklyQuotaRunways: () => ({ ...lastWeeklyQuotaRunways }),
@@ -2583,6 +2656,7 @@ export function invalidateLiveModelMetadata(): void {
     auxMetadataConsecutiveFailures = 0;
     cachedOrchestratorSettings = null;
     cachedQuotaSummary = null;
+    lsQuotaSummaryAvailable = false;
     lastContextBreakdown = null;
     lastContextBreakdownKey = '';
     lastTurnDiagnostics = null;
@@ -2592,6 +2666,7 @@ export function invalidateLiveModelMetadata(): void {
         statusBar.setQuotaSummary(null);
         statusBar.setStaleState(null);
         statusBar.setQuotaRunways(null);
+        statusBar.setQuotaCapProjections(null);
         statusBar.clearStabilizedResetTimes();
     }
 }
@@ -2996,6 +3071,237 @@ function computeLiveCostSnapshot(
     return { todayCostUsd, todayHasUnpriced, sessionCostUsd, sessionHasUnpriced };
 }
 
+function getIdeKnownAccountCount(): number {
+    return countDistinctKnownAccounts({
+        emails: [cachedUserInfo?.email, currentAccountEmail],
+        snapshotEmails: accountSnapshots.keys(),
+        billingDaysMap,
+        durableGlobalBucket: durableState?.globalBucket() ?? null,
+        dailyLedger: typeof dailyLedger !== 'undefined' ? dailyLedger : null,
+        estimatorState: quotaCapCoordinator.estimator.serialize(),
+    });
+}
+
+function resolveIdeEffectiveShowQuotaValue(): {
+    panelShowQuotaValue: boolean;
+    statusBarShowQuotaValue: boolean;
+} {
+    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+    const panelVal = Boolean(sharedAppSettings.showQuotaValue || cfg.get<boolean>('showQuotaValue', false));
+    const barVal = Boolean(
+        panelVal
+        || sharedAppSettings.statusBarShowQuotaValue
+        || sharedAppSettings.statusbarShowQuotaValue
+        || cfg.get<boolean>('statusBar.showQuotaValue', false),
+    );
+    return { panelShowQuotaValue: panelVal, statusBarShowQuotaValue: barVal };
+}
+
+function buildIdeAgyUsageCliUiStatus(nowMs = Date.now()): Partial<AgyUsageCliUiStatus> {
+    return buildAgyUsageCliUiStatusFromRunner(ideAgyUsageRunner.getStatus(nowMs), {
+        accountVerified: lastIdeAgyAccountVerified,
+        source: lastIdeAgySource,
+    });
+}
+
+function observeIdeQuotaCaps(
+    nowMs = Date.now(),
+    overrideOpts?: {
+        account?: string | null;
+        quotaSummary?: UserQuotaSummary | null;
+        includeAccountCalls?: boolean;
+    },
+): boolean {
+    const account = overrideOpts?.account ?? (cachedUserInfo?.email || currentAccountEmail || 'default');
+    const quotaSummary = overrideOpts?.quotaSummary !== undefined ? overrideOpts.quotaSummary : cachedQuotaSummary;
+    const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary() : lastGMSummary;
+    const observed = observeQuotaCapFromTelemetry({
+        estimator: quotaCapCoordinator.estimator,
+        account,
+        configs: cachedModelConfigs,
+        quotaSummary,
+        activeModelId: currentUsage?.model,
+        dailyLedger: typeof dailyLedger !== 'undefined' ? dailyLedger : null,
+        gmSummary,
+        customPricing: typeof pricingStore !== 'undefined' ? pricingStore.getCustom() : {},
+        orchestratorPricingMode: sharedAppSettings.orchestratorPricingMode,
+        includeAccountCalls: overrideOpts?.includeAccountCalls,
+        nowMs,
+    });
+    quotaCapCoordinator.persistIfDirty(durableState);
+    return observed;
+}
+
+export function getIdeQuotaCapSummary(options?: {
+    privacyMasked?: boolean;
+    nowMs?: number;
+    showQuotaValueOverride?: boolean;
+}): QuotaCapUiSummary {
+    const nowMs = options?.nowMs ?? Date.now();
+    const privacyMasked = options?.privacyMasked ?? true;
+    const { panelShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
+    const activeEmail = (cachedUserInfo?.email || currentAccountEmail || '').trim();
+    const account = activeEmail
+        || (getIdeKnownAccountCount() === 0 && lastIdeAgyAccountVerified === false ? UNVERIFIED_CLI_ACCOUNT_KEY : 'default');
+    const built = buildQuotaCapUiSummary(quotaCapCoordinator.estimator, {
+        account,
+        configs: cachedModelConfigs,
+        quotaSummary: cachedQuotaSummary,
+        displayCurrency: {
+            code: sharedAppSettings.displayCurrency,
+            ...(sharedAppSettings.customFxRate !== null && sharedAppSettings.customFxRate > 0
+                ? {
+                    customRatePerUsd: sharedAppSettings.customFxRate,
+                    ...(sharedAppSettings.customFxCurrency ? { customFxCurrency: sharedAppSettings.customFxCurrency } : {}),
+                }
+                : {}),
+        },
+        customFxRate: sharedAppSettings.customFxRate,
+        customFxCurrency: sharedAppSettings.customFxCurrency,
+        quotaWindowMode: sharedAppSettings.quotaWindowMode,
+        quotaDirectionMode: sharedAppSettings.quotaDirectionMode,
+        privacyMask: privacyMasked,
+        privacyMasked,
+        showQuotaValue: options?.showQuotaValueOverride ?? panelShowQuotaValue,
+        isCustomModelActive: isCustomModel(currentUsage?.model, currentUsage?.modelDisplayName),
+        language: sharedAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
+        primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
+        agyUsageCliStatus: buildIdeAgyUsageCliUiStatus(nowMs),
+    });
+    return privacyMasked ? redactQuotaCapSummaryForPrivacy(built) : built;
+}
+
+function applyIdeAgyUsageResult(res: AgyUsageRunResult, nowMs = Date.now()): void {
+    lastIdeAgyAccountVerified = res.accountVerified;
+    lastIdeAgySource = res.trigger;
+    if (res.ok && res.summary) {
+        if (res.accountVerified) {
+            if (!lsQuotaSummaryAvailable || res.trigger === 'manual') {
+                cachedQuotaSummary = res.summary;
+                if (typeof statusBar !== 'undefined') {
+                    statusBar.setQuotaSummary(res.summary);
+                }
+            }
+            observeIdeQuotaCaps(nowMs, {
+                account: res.estimatorAccountKey,
+                quotaSummary: res.summary,
+                includeAccountCalls: true,
+            });
+            recordQuotaRunwaysFromState(cachedModelConfigs, cachedQuotaSummary);
+            if (typeof statusBar !== 'undefined') {
+                statusBar.setQuotaRunways(getCurrentQuotaRunways());
+            }
+        } else {
+            if (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable) {
+                cachedQuotaSummary = res.summary;
+                if (typeof statusBar !== 'undefined') {
+                    statusBar.setQuotaSummary(res.summary);
+                }
+            }
+            observeIdeQuotaCaps(nowMs, {
+                account: UNVERIFIED_CLI_ACCOUNT_KEY,
+                quotaSummary: res.summary,
+                includeAccountCalls: false,
+            });
+        }
+        syncStatusBarTelemetry(true);
+        if (isMonitorPanelVisible()) {
+            updateMonitorPanel(makePanelPayload());
+        }
+    }
+}
+
+function maybeTriggerIdeAutoAgyUsageFallback(nowMs = Date.now()): void {
+    if (disposed || lsQuotaSummaryAvailable || ideEnableAgyAutoFallbackOverride === false) {
+        return;
+    }
+    if (process.env.VITEST && ideEnableAgyAutoFallbackOverride !== true && !ideAgyUsageTestOverride) {
+        return;
+    }
+    if (ideAgyUsageRunner.isRunning() || ideAgyUsageRunner.getStatus(nowMs).autoCooldownRemainingMs > 0) {
+        return;
+    }
+    void ideAgyUsageRunner.run({
+        trigger: 'auto_fallback',
+        nowMs,
+        activeAccountEmail: cachedUserInfo?.email || currentAccountEmail || null,
+        knownAccountCount: getIdeKnownAccountCount(),
+        signal: abortController.signal,
+    }).then((res) => {
+        if (!disposed) {
+            applyIdeAgyUsageResult(res, Date.now());
+        }
+    }).catch(() => {});
+}
+
+export async function calibrateIdeAgyUsage(): Promise<CalibrateAgyUsageActionPayload> {
+    const nowMs = Date.now();
+    const res = await ideAgyUsageRunner.run({
+        trigger: 'manual',
+        nowMs,
+        activeAccountEmail: cachedUserInfo?.email || currentAccountEmail || null,
+        knownAccountCount: getIdeKnownAccountCount(),
+        signal: abortController.signal,
+    });
+    applyIdeAgyUsageResult(res, Date.now());
+    return formatCalibrateAgyUsageActionPayload(res);
+}
+
+export async function pinIdeQuotaCapBaseline(
+    pool: string,
+    window: '5h' | '7d',
+    impliedCapUsd?: number,
+): Promise<{ ok: boolean; error?: string }> {
+    const cleanPool = pool.trim().toLowerCase();
+    if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
+    const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
+    const nowMs = Date.now();
+    observeIdeQuotaCaps(nowMs);
+    const account = cachedUserInfo?.email || currentAccountEmail || 'default';
+    const pinned = quotaCapCoordinator.pinBaseline({
+        account,
+        pool: cleanPool,
+        window: win,
+        impliedCapUsd,
+        nowMs,
+    });
+    if (!pinned) {
+        return { ok: false, error: 'No estimated quota cap available to pin yet' };
+    }
+    if (durableState) {
+        const receipt = await quotaCapCoordinator.persistAndFlush(durableState);
+        if (!receipt.committed) {
+            return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline' };
+        }
+    }
+    syncStatusBarTelemetry(true);
+    return { ok: true };
+}
+
+export async function unpinIdeQuotaCapBaseline(
+    pool: string,
+    window: '5h' | '7d',
+): Promise<{ ok: boolean; error?: string }> {
+    const cleanPool = pool.trim().toLowerCase();
+    if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
+    const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
+    const account = cachedUserInfo?.email || currentAccountEmail || 'default';
+    quotaCapCoordinator.unpinBaseline({
+        account,
+        pool: cleanPool,
+        window: win,
+        nowMs: Date.now(),
+    });
+    if (durableState) {
+        const receipt = await quotaCapCoordinator.persistAndFlush(durableState);
+        if (!receipt.committed) {
+            return { ok: false, error: receipt.error || 'Failed to persist quota cap baseline removal' };
+        }
+    }
+    syncStatusBarTelemetry(true);
+    return { ok: true };
+}
+
 function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
     const gmSummary = gmTracker.getUiSummary();
     const activeId = currentUsage?.cascadeId ?? trackedCascadeId ?? undefined;
@@ -3069,6 +3375,10 @@ function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
         windowSelectionState,
         swarmTopology: lastSwarmTopology,
         swarmGroupCost,
+        quotaCapSummary: getIdeQuotaCapSummary({ privacyMasked: true }),
+        quotaCapEstimator: quotaCapCoordinator.estimator,
+        agyUsageCliStatus: buildIdeAgyUsageCliUiStatus(),
+        showQuotaValue: resolveIdeEffectiveShowQuotaValue().panelShowQuotaValue,
         ...extra,
     };
 }
@@ -3110,6 +3420,7 @@ function triggerLiveAuxiliaryMetadataRefresh(
             let updated = false;
             const gotOrch = orchRes.status === 'fulfilled' && !!orchRes.value;
             const gotQuota = quotaRes.status === 'fulfilled' && !!quotaRes.value;
+            lsQuotaSummaryAvailable = gotQuota;
             if (gotOrch) {
                 const orchChanged = hasAuxiliaryMetadataChanged(cachedOrchestratorSettings, orchRes.value);
                 cachedOrchestratorSettings = orchRes.value;
@@ -3122,11 +3433,15 @@ function triggerLiveAuxiliaryMetadataRefresh(
                 const quotaChanged = hasAuxiliaryMetadataChanged(cachedQuotaSummary, quotaRes.value);
                 cachedQuotaSummary = quotaRes.value;
                 recordQuotaRunwaysFromState(cachedModelConfigs, cachedQuotaSummary);
+                observeIdeQuotaCaps();
                 if (typeof statusBar !== 'undefined') {
                     statusBar.setQuotaSummary(quotaRes.value);
                     statusBar.setQuotaRunways(getCurrentQuotaRunways());
+                    statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
                 }
                 if (quotaChanged) { updated = true; }
+            } else {
+                maybeTriggerIdeAutoAgyUsageFallback();
             }
             if (gotOrch || gotQuota) {
                 auxMetadataConsecutiveFailures = 0;
@@ -3168,8 +3483,10 @@ export function applyLiveModelStatus(
         updateQuota: (configs, email) => {
             quotaTracker.processUpdate(configs, buildUsedModelIds(email), email);
             recordQuotaRunwaysFromState(configs, cachedQuotaSummary);
+            observeIdeQuotaCaps();
             if (typeof statusBar !== 'undefined') {
                 statusBar.setQuotaRunways(getCurrentQuotaRunways());
+                statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
             }
             checkQuotaNotification(configs);
         },
@@ -3777,6 +4094,11 @@ export function activate(context: vscode.ExtensionContext): void {
     durableWorkspaceState = durableState.workspaceBucket(workspaceKey, context.workspaceState);
     durableFileGlobalState = durableState.globalBucket();
     durableFileWorkspaceState = durableState.workspaceBucket(workspaceKey);
+    quotaCapCoordinator = new QuotaCapStateCoordinator(durableState);
+    ideAgyUsageRunner = ideAgyUsageTestOverride ?? createAgyUsageCliRunner();
+    lsQuotaSummaryAvailable = false;
+    lastIdeAgyAccountVerified = undefined;
+    lastIdeAgySource = null;
 
     // Inject durable state into webview-panel for zoom persistence
     setPanelDurableState(durableFileGlobalState);
@@ -4167,7 +4489,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 restartPolling();
             }
 
-            if (e.affectsConfiguration('antigravityContextMonitor.statusBar')) {
+            if (e.affectsConfiguration('antigravityContextMonitor.statusBar') || e.affectsConfiguration('antigravityContextMonitor.showQuotaValue')) {
                 applyDisplayPrefs();
                 statusBar.refreshFromConfig();
                 if (isMonitorPanelVisible()) {
@@ -4369,6 +4691,7 @@ export async function deactivate(): Promise<void> {
         pendingUpdates.push(durableGlobalState.update('gmTrackerState', gmTracker.serialize()));
     }
     persistIdeQuotaRunwaysIfDue(Date.now(), true);
+    quotaCapCoordinator.persistIfDirty(durableState);
     if (durableState) {
         await durableState.flush();
     }
@@ -4410,6 +4733,7 @@ export async function deactivate(): Promise<void> {
 
 function applyDisplayPrefs(): void {
     const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+    const { statusBarShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
     statusBar.setDisplayPrefs({
         showContext: cfg.get<boolean>('statusBar.showContext', true),
         showQuota: cfg.get<boolean>('statusBar.showQuota', true),
@@ -4418,6 +4742,7 @@ function applyDisplayPrefs(): void {
         showSpeed: cfg.get<boolean>('statusBar.showSpeed', false),
         showCacheHit: cfg.get<boolean>('statusBar.showCacheHit', false),
         showSessionCost: cfg.get<boolean>('statusBar.showSessionCost', false),
+        showQuotaValue: statusBarShowQuotaValue,
     });
     statusBar.setCurrencyConfig({
         code: sharedAppSettings.displayCurrency,
@@ -4428,7 +4753,9 @@ function applyDisplayPrefs(): void {
         quotaWindowMode: sharedAppSettings.quotaWindowMode,
         quotaDirectionMode: sharedAppSettings.quotaDirectionMode,
         speedMetricMode: sharedAppSettings.speedMetricMode,
+        showQuotaValue: statusBarShowQuotaValue,
     });
+    statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
     statusBar.setWeeklyQuotaRunways(lastWeeklyQuotaRunways);
     statusBar.setPromptCacheTtl(latestPromptCacheTtl);
     statusBar.setBillingDay(billingDaysMap[currentAccountEmail] ?? 0);
@@ -4440,10 +4767,17 @@ function applyDisplayPrefs(): void {
  */
 function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string | null): void {
     if (typeof statusBar === 'undefined' || typeof gmTracker === 'undefined') { return; }
+    const { statusBarShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
     statusBar.setCurrencyConfig({
         code: sharedAppSettings.displayCurrency,
         customRatePerUsd: sharedAppSettings.customFxRate,
         customFxCurrency: sharedAppSettings.customFxCurrency,
+    });
+    statusBar.setQuotaDisplayModes({
+        quotaWindowMode: sharedAppSettings.quotaWindowMode,
+        quotaDirectionMode: sharedAppSettings.quotaDirectionMode,
+        speedMetricMode: sharedAppSettings.speedMetricMode,
+        showQuotaValue: statusBarShowQuotaValue,
     });
     const summary = gmTracker.getUiSummary();
     const activeCascadeId = activeCascadeOverride === null
@@ -4451,6 +4785,8 @@ function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string 
         : (activeCascadeOverride ?? currentUsage?.cascadeId ?? trackedCascadeId ?? undefined);
     const customPricing = pricingStore?.getCustom();
     statusBar.setTelemetry(summary, activeCascadeId, customPricing);
+    observeIdeQuotaCaps();
+    statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
     const costs = computeLiveCostSnapshot(summary, activeCascadeId);
     statusBar.setCostSnapshot({
         todayCostUsd: costs.todayCostUsd > 0 ? costs.todayCostUsd : null,
@@ -5494,12 +5830,14 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
 }
 
 function handleLsFailure(message: string, isDiscoveryFailure = false): void {
+    lsQuotaSummaryAvailable = false;
     consecutiveFailures++;
     trajectoriesStaleGuard.recordFailure(message);
     statusBar.setStaleState(getCurrentStaleState());
     currentUsage = null;
     allTrajectoryUsages = monitorStore.getAll();
     statusBar.showDisconnected(message);
+    maybeTriggerIdeAutoAgyUsageFallback();
     if (isMonitorPanelVisible()) {
         updateMonitorPanel(makePanelPayload({ currentUsage: null }));
     }

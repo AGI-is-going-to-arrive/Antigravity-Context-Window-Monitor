@@ -13,7 +13,9 @@ import type { ModelPricing, OrchestratorPricingMode, PricingStore } from './pric
 import type { GMConversationData, GMSummary } from './gm-tracker';
 import type { StorageDiagnostics, UpdateStatusView } from './webview-settings-tab';
 import type { DailyStore } from './daily-store';
-import type { MonitorStatus, OverviewDestination } from './monitor-overview';
+import type { MonitorStatus, OverviewDestination, AgyUsageCliUiStatus, QuotaCapUiSummary } from './monitor-overview';
+import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
+import type { CalibrateAgyUsageActionPayload } from './core/quota-cap-runtime';
 import type { AppSettings, DurableStateCommitReceipt } from './durable-state';
 import type { PersistedModelDNA } from './model-dna-store';
 import type { ContextBreakdownSnapshot } from './context-breakdown';
@@ -105,6 +107,11 @@ export interface PanelPayload {
     /** v1.18.0 D9 Authoritative read-only swarm & subagent topology snapshot. */
     swarmTopology?: SwarmTopologySnapshot | null;
     swarmGroupCost?: SwarmGroupCostSummary | null;
+    /** v1.18.4 Implied quota cap projection summary & CLI calibration status. */
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
+    showQuotaValue?: boolean;
 }
 
 // ─── Host Bridge Interface ───────────────────────────────────────────────────
@@ -152,6 +159,12 @@ export interface IdePanelHostBridge {
     getLastUpdateStatusView(): UpdateStatusView | null;
     flushDurableState(): Promise<DurableStateCommitReceipt>;
     markDisplayLanguageModified(): void;
+    pinQuotaCapBaseline?(pool: string, window: '5h' | '7d', impliedCapUsd?: number): Promise<{ ok: boolean; error?: string }>;
+    unpinQuotaCapBaseline?(pool: string, window: '5h' | '7d'): Promise<{ ok: boolean; error?: string }>;
+    calibrateAgyUsage?(): Promise<CalibrateAgyUsageActionPayload>;
+    getQuotaCapSummary?(options?: { privacyMasked?: boolean }): QuotaCapUiSummary | null;
+    getAgyUsageCliStatus?(options?: { privacyMasked?: boolean }): Partial<AgyUsageCliUiStatus> | null;
+    getLatestQuotaSummary?(): UserQuotaSummary | null;
 }
 
 function makeFallbackCommittedReceipt(): DurableStateCommitReceipt {

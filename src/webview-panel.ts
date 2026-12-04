@@ -28,7 +28,15 @@ import {
 } from './webview-settings-tab';
 import { DailyStore, redactDailyRecordIdentities } from './daily-store';
 import { parseTooltipDensity } from './tooltip-budget';
-import type { MonitorStatus } from './monitor-overview';
+import {
+    buildQuotaCapUiSummary,
+    selectMonitorQuotaGroups,
+    type AgyUsageCliUiStatus,
+    type MonitorStatus,
+    type QuotaCapUiSummary,
+} from './monitor-overview';
+import { QuotaCapEstimator, type QuotaCapPersistedState } from './core/quota-cap-estimator';
+import { buildContextReportQuotaCapLines } from './core/quota-cap-runtime';
 import { isUpdateAvailableForVersion, type AppSettings, type StateBucket } from './durable-state';
 import {
     formatContextTextReport,
@@ -36,7 +44,6 @@ import {
     type ContextBreakdownSnapshot,
     type ContextQuotaSummaryLine,
 } from './context-breakdown';
-import { selectMonitorQuotaGroups } from './monitor-overview';
 import { formatResetCountdown } from './reset-time';
 import { t } from './i18n-core';
 import type { TurnDiagnosticsSummary } from './turn-diagnostics';
@@ -439,6 +446,10 @@ let lastPublishedObservation: PublishedMonitorObservation | null = null;
 let lastWindowSelectionState: WindowSelectionState | null = null;
 let lastSwarmTopology: SwarmTopologySnapshot | null = null;
 let lastSwarmGroupCost: PanelPayload['swarmGroupCost'] = null;
+let lastQuotaCapSummary: QuotaCapUiSummary | null = null;
+let lastQuotaCapEstimator: QuotaCapEstimator | QuotaCapPersistedState | null = null;
+let lastAgyUsageCliStatus: Partial<AgyUsageCliUiStatus> | null = null;
+let lastShowQuotaValue: boolean | undefined = undefined;
 export const LARGE_STATE_FILE_WARN_BYTES = 1 * 1024 * 1024;
 const SAFE_CASCADE_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
 
@@ -1011,6 +1022,8 @@ function sanitizeConfigValue(key: string, value: unknown): unknown {
         case 'statusBar.showSpeed':
         case 'statusBar.showCacheHit':
         case 'statusBar.showSessionCost':
+        case 'statusBar.showQuotaValue':
+        case 'showQuotaValue':
         case 'showModelInternalId':
             return !!value;
         case 'quotaNotificationThreshold':
@@ -1069,6 +1082,9 @@ function readIdeDocumentSettings(): MonitorDocumentSettings {
             languagePreference: shared.languagePreference,
             contextPctBasis: shared.contextPctBasis,
             speedMetricMode: shared.speedMetricMode,
+            quotaWindowMode: shared.quotaWindowMode,
+            quotaDirectionMode: shared.quotaDirectionMode,
+            showQuotaValue: Boolean(shared.showQuotaValue),
         } as MonitorDocumentSettings;
     }
 
@@ -1098,6 +1114,7 @@ function readIdeDocumentSettings(): MonitorDocumentSettings {
         showSpeed: cfg.get<boolean>('statusBar.showSpeed', shared.showSpeed ?? false),
         showCacheHit: cfg.get<boolean>('statusBar.showCacheHit', shared.showCacheHit ?? false),
         showSessionCost: cfg.get<boolean>('statusBar.showSessionCost', shared.showSessionCost ?? false),
+        showQuotaValue: cfg.get<boolean>('showQuotaValue', shared.showQuotaValue ?? false),
         tooltipDensity: parseTooltipDensity(cfg.get('statusBar.tooltipDensity', shared.tooltipDensity ?? 'auto')),
         showModelInternalId: cfg.get<boolean>('showModelInternalId', shared.showModelInternalId ?? false),
         maxRecentSteps,
@@ -1872,6 +1889,10 @@ function cachePayload(p: PanelPayload): void {
     if ('windowSelectionState' in p) { lastWindowSelectionState = p.windowSelectionState ?? null; }
     if ('swarmTopology' in p) { lastSwarmTopology = p.swarmTopology ?? null; }
     if ('swarmGroupCost' in p) { lastSwarmGroupCost = p.swarmGroupCost ?? null; }
+    if ('quotaCapSummary' in p) { lastQuotaCapSummary = p.quotaCapSummary ?? null; }
+    if ('quotaCapEstimator' in p) { lastQuotaCapEstimator = p.quotaCapEstimator ?? null; }
+    if ('agyUsageCliStatus' in p) { lastAgyUsageCliStatus = p.agyUsageCliStatus ?? null; }
+    if ('showQuotaValue' in p) { lastShowQuotaValue = p.showQuotaValue; }
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -2004,7 +2025,14 @@ export function showMonitorPanel(p: PanelPayload): void {
         requestId?: number;
         createOnly?: boolean;
         expectedRulesPath?: unknown;
+        type?: string;
+        pool?: string;
+        window?: string;
+        impliedCapUsd?: number;
     }) => {
+        if (!msg.command && typeof msg.type === 'string') {
+            msg = { ...msg, command: msg.type };
+        }
         if (msg.command === 'panelReady') {
             if (!isPaused) { postCurrentTabs(); }
             sendPendingTab();
@@ -2108,6 +2136,7 @@ export function showMonitorPanel(p: PanelPayload): void {
             const rawSnapshot = buildFallbackSnapshotForReport();
             const privacyCtx = panelPrivacyMasked ? collectSensitiveContext() : null;
             const snapshot = privacyCtx ? (redactContextBreakdownForPrivacy(rawSnapshot, privacyCtx) ?? rawSnapshot) : rawSnapshot;
+            const reportCapSummary = getIdePanelHostBridge().getQuotaCapSummary?.({ privacyMasked: panelPrivacyMasked }) ?? lastQuotaCapSummary;
             const rawText = formatContextTextReport({
                 snapshot,
                 title: privacyCtx && lastUsage?.title ? scrubSensitiveText(lastUsage.title, privacyCtx) : lastUsage?.title,
@@ -2116,6 +2145,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 cacheHitPct: lastTurnDiagnostics?.lastTurnCacheHitPct ?? lastTurnDiagnostics?.sessionCacheHitPct ?? null,
                 turnStartKind: lastTurnDiagnostics?.lastTurnStartKind,
                 quotaSummary: buildIdeQuotaSummaryLines(),
+                quotaCapSummary: buildContextReportQuotaCapLines(reportCapSummary),
             }, getLanguage());
             const text = privacyCtx ? scrubSensitiveText(rawText, privacyCtx) : rawText;
             await vscode.env.clipboard.writeText(text);
@@ -2325,7 +2355,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                     postCurrentTabs();
                 }
             }
-        } else if (msg.command === 'setAppSetting' && msg.key) {
+        } else if ((msg.command === 'setAppSetting' || msg.command === 'updateSetting') && msg.key) {
             const bridge = getIdePanelHostBridge();
             const res = await bridge.updateSharedAppSetting(msg.key, msg.value);
             if (res.ok && res.committed !== false) {
@@ -2392,6 +2422,79 @@ export function showMonitorPanel(p: PanelPayload): void {
                     key: res.normalizedKey || msg.key,
                     error: res.error || 'Failed to persist setting',
                 });
+            }
+        } else if (msg.command === 'pinQuotaCapBaseline' || msg.command === 'unpinQuotaCapBaseline') {
+            const rawPool = typeof msg.pool === 'string' ? msg.pool.trim().toLowerCase() : '';
+            const rawWin = typeof msg.window === 'string' ? msg.window.trim().toLowerCase() : '5h';
+            const win: '5h' | '7d' = rawWin === '7d' || rawWin === 'weekly' ? '7d' : '5h';
+            if (!rawPool) { return; }
+            const bridge = getIdePanelHostBridge();
+            let ok = false;
+            if (msg.command === 'pinQuotaCapBaseline') {
+                if (bridge.pinQuotaCapBaseline) {
+                    const res = await bridge.pinQuotaCapBaseline(rawPool, win, typeof msg.impliedCapUsd === 'number' ? msg.impliedCapUsd : undefined);
+                    ok = res.ok;
+                } else if (lastQuotaCapEstimator) {
+                    const est = lastQuotaCapEstimator instanceof QuotaCapEstimator
+                        ? lastQuotaCapEstimator
+                        : QuotaCapEstimator.deserialize(lastQuotaCapEstimator);
+                    ok = Boolean(est.pinBaseline({ account: lastUserInfo?.email || 'default', pool: rawPool, window: win }));
+                    lastQuotaCapEstimator = est;
+                }
+            } else {
+                if (bridge.unpinQuotaCapBaseline) {
+                    const res = await bridge.unpinQuotaCapBaseline(rawPool, win);
+                    ok = res.ok;
+                } else if (lastQuotaCapEstimator) {
+                    const est = lastQuotaCapEstimator instanceof QuotaCapEstimator
+                        ? lastQuotaCapEstimator
+                        : QuotaCapEstimator.deserialize(lastQuotaCapEstimator);
+                    est.unpinBaseline({ account: lastUserInfo?.email || 'default', pool: rawPool, window: win });
+                    lastQuotaCapEstimator = est;
+                    ok = true;
+                }
+            }
+            if (ok) {
+                const refreshedCap = bridge.getQuotaCapSummary?.({ privacyMasked: panelPrivacyMasked });
+                if (refreshedCap !== undefined) { lastQuotaCapSummary = refreshedCap; }
+                bridge.refreshStatusBarTelemetry();
+                if (panel) {
+                    postCurrentTabs();
+                }
+            }
+        } else if (msg.command === 'calibrateAgyUsage') {
+            const bridge = getIdePanelHostBridge();
+            if (!bridge.calibrateAgyUsage) {
+                safePostMessage({
+                    command: 'calibrateAgyUsageResult',
+                    type: 'calibrateAgyUsageResult',
+                    ok: false,
+                    status: 'binary_not_found',
+                    cooldownRemainingMs: 0,
+                    messageEn: 'agy CLI calibration is unavailable.',
+                    messageZh: '当前不可用 agy CLI 配额校准。',
+                });
+                return;
+            }
+            const calRes = await bridge.calibrateAgyUsage();
+            const privacyCtx = panelPrivacyMasked ? collectSensitiveContext() : null;
+            const outRes = privacyCtx
+                ? {
+                    ...calRes,
+                    messageEn: scrubSensitiveText(calRes.messageEn, privacyCtx),
+                    messageZh: scrubSensitiveText(calRes.messageZh, privacyCtx),
+                    ...(calRes.error ? { error: scrubSensitiveText(calRes.error, privacyCtx) } : {}),
+                }
+                : calRes;
+            const latestQuota = bridge.getLatestQuotaSummary?.();
+            if (latestQuota) { lastQuotaSummary = latestQuota; }
+            const latestCap = bridge.getQuotaCapSummary?.({ privacyMasked: panelPrivacyMasked });
+            if (latestCap !== undefined) { lastQuotaCapSummary = latestCap; }
+            const latestCli = bridge.getAgyUsageCliStatus?.({ privacyMasked: panelPrivacyMasked });
+            if (latestCli !== undefined) { lastAgyUsageCliStatus = latestCli; }
+            safePostMessage(outRes);
+            if (panel) {
+                postCurrentTabs();
             }
         } else if (msg.command === 'recheckCdp') {
             const seq = ++ideCdpProbeSeq;
@@ -2515,6 +2618,8 @@ export function showMonitorPanel(p: PanelPayload): void {
                 'statusBar.showSpeed',
                 'statusBar.showCacheHit',
                 'statusBar.showSessionCost',
+                'statusBar.showQuotaValue',
+                'showQuotaValue',
                 'showModelInternalId',
                 'quotaNotificationThreshold',
                 'activity.maxRecentSteps',
@@ -3327,6 +3432,7 @@ function postSettingsControlSync(): void {
         showSpeed: docSettings.showSpeed,
         showCacheHit: docSettings.showCacheHit,
         showSessionCost: docSettings.showSessionCost,
+        showQuotaValue: Boolean(docSettings.showQuotaValue ?? shared.showQuotaValue),
         showModelInternalId: docSettings.showModelInternalId,
         lockToMainAgent: docSettings.lockToMainAgent,
         tooltipDensity: docSettings.tooltipDensity,
@@ -3451,6 +3557,33 @@ function makeDocumentParams(
     const rawGlobalRules = readGlobalRulesStatus({ includeContent: false });
     const unmaskedGlobalRulesMeta = withGlobalRulesDisplayPath(rawGlobalRules, false);
     const maskedGlobalRulesMeta = withGlobalRulesDisplayPath(rawGlobalRules, true);
+    const effectiveShowQuotaValue = Boolean(
+        effectiveAppSettings.showQuotaValue
+        ?? docSettings.showQuotaValue
+        ?? lastShowQuotaValue,
+    );
+    const resolvedIdeCliStatus = bridge.getAgyUsageCliStatus?.({ privacyMasked: panelPrivacyMasked })
+        ?? lastAgyUsageCliStatus
+        ?? null;
+    const resolvedIdeQuotaCapSummary: QuotaCapUiSummary | null = bridge.getQuotaCapSummary
+        ? (bridge.getQuotaCapSummary({ privacyMasked: panelPrivacyMasked }) ?? lastQuotaCapSummary)
+        : (lastQuotaCapEstimator
+            ? buildQuotaCapUiSummary(lastQuotaCapEstimator, {
+                account: userInfo?.email || 'default',
+                configs,
+                quotaSummary: lastQuotaSummary,
+                displayCurrency: buildIdeCurrencyConfig(docSettings),
+                quotaWindowMode: effectiveAppSettings.quotaWindowMode ?? '5h',
+                quotaDirectionMode: effectiveAppSettings.quotaDirectionMode ?? 'remaining',
+                privacyMask: panelPrivacyMasked,
+                privacyMasked: panelPrivacyMasked,
+                showQuotaValue: effectiveShowQuotaValue,
+                isCustomModelActive: lastIsCustomModelActive,
+                language: effectiveAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
+                primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
+                agyUsageCliStatus: resolvedIdeCliStatus,
+            })
+            : lastQuotaCapSummary);
     const ideHostNonceBootstrapHtml = panelHostNonce
         ? `<script>(function(){var n=${JSON.stringify(panelHostNonce)},s=document.currentScript;window.__ACM_CONSUME_HOST_NONCE__=function(){var v=n;n='';try{delete window.__ACM_CONSUME_HOST_NONCE__;}catch(_){window.__ACM_CONSUME_HOST_NONCE__=undefined;}return v;};if(s&&s.parentNode){s.parentNode.removeChild(s);}})();</script>`
         : undefined;
@@ -3505,6 +3638,10 @@ function makeDocumentParams(
             paused,
             initialTab,
             settings: docSettings,
+            quotaCapSummary: resolvedIdeQuotaCapSummary,
+            ...(lastQuotaCapEstimator ? { quotaCapEstimator: lastQuotaCapEstimator } : {}),
+            agyUsageCliStatus: resolvedIdeQuotaCapSummary?.agyUsageCliStatus ?? resolvedIdeCliStatus,
+            showQuotaValue: effectiveShowQuotaValue,
             contextBreakdown: lastContextBreakdown,
             turnDiagnostics: lastTurnDiagnostics,
             quotaRunways: lastQuotaRunways,
@@ -3674,6 +3811,10 @@ function makeDocumentParams(
         paused,
         initialTab,
         settings: docSettings,
+        quotaCapSummary: resolvedIdeQuotaCapSummary,
+        ...(lastQuotaCapEstimator ? { quotaCapEstimator: lastQuotaCapEstimator } : {}),
+        agyUsageCliStatus: resolvedIdeQuotaCapSummary?.agyUsageCliStatus ?? resolvedIdeCliStatus,
+        showQuotaValue: effectiveShowQuotaValue,
         contextBreakdown: redactContextBreakdownForPrivacy(lastContextBreakdown, privacyCtx),
         turnDiagnostics: lastTurnDiagnostics,
         quotaRunways: lastQuotaRunways,

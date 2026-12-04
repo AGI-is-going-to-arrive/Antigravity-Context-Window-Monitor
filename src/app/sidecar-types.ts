@@ -75,10 +75,14 @@ export interface AppSettingsV118Ext {
     appOnboardingDismissed?: boolean;
     cdpOverlayFontSize?: CdpOverlayFontSizePreset;
     cdpOverlayHighContrast?: boolean;
+    showQuotaValue?: boolean;
+    statusBarShowQuotaValue?: boolean;
+    statusbarShowQuotaValue?: boolean;
     legacyLockMigrated?: boolean;
 }
 
 export type CdpOverlayFontSizePreset = 'compact' | 'normal' | 'large';
+export type CdpOverlayBaselineTone = 'good' | 'warn' | 'danger' | 'neutral';
 
 export interface CdpOverlaySwarmMemberSummary {
     name: string;
@@ -182,6 +186,13 @@ export interface CdpOverlayQuotaPool {
     weeklyResetCountdown?: string;
     isCurrentSessionModel?: boolean;
     health?: 'good' | 'warn' | 'danger' | 'unknown';
+    fiveHourValueText?: string;
+    weeklyValueText?: string;
+    primaryCompactValueText?: string;
+    provenanceText?: string;
+    baselineBadgeText?: string;
+    baselineTone?: CdpOverlayBaselineTone;
+    mixNoteText?: string;
 }
 
 export interface CdpOverlayPayload {
@@ -244,9 +255,14 @@ export interface CdpOverlayPayload {
     /** Optional overlay typography preset ('compact' | 'normal' | 'large'). */
     fontSizePreset?: CdpOverlayFontSizePreset;
     overlayFontSize?: CdpOverlayFontSizePreset;
+    cdpOverlayFontSize?: CdpOverlayFontSizePreset;
     /** Optional explicit overlay high-contrast override (or 'auto' to allow host/OS HC detection). */
     highContrast?: boolean | 'auto';
     overlayHighContrast?: boolean | 'auto';
+    cdpOverlayHighContrast?: boolean | 'auto';
+    privacyMask?: boolean;
+    privacyMasked?: boolean;
+    accountLabel?: string | null;
     /** Optional compaction detection state for overlay composer notice. */
     compactionDetected?: boolean;
     checkpointCompressionDrop?: number | null;
@@ -293,12 +309,27 @@ export interface CdpOverlayPayload {
     recordedDaysCount?: number | null;
     sessionCount?: number | null;
     subscriptionRoiSummary?: string | null;
+    estQuotaCapSummary?: string;
+    showQuotaValue?: boolean;
+    primaryCompactValueText?: string;
+    fiveHourValueText?: string;
+    weeklyValueText?: string;
+    provenanceText?: string;
+    baselineBadgeText?: string;
+    baselineTone?: CdpOverlayBaselineTone;
+    mixNoteText?: string;
     tightestQuotaPct: number | null;
     tightestQuotaWindowTag?: string;
     sessionQuota5hPct?: number | null;
     sessionQuota5hReset?: string;
+    sessionQuota5hValueText?: string;
     sessionQuotaWeeklyPct?: number | null;
     sessionQuotaWeeklyReset?: string;
+    sessionQuotaWeeklyValueText?: string;
+    sessionQuotaProvenanceText?: string;
+    sessionQuotaBaselineBadgeText?: string;
+    sessionQuotaBaselineTone?: CdpOverlayBaselineTone;
+    sessionQuotaMixNoteText?: string;
     quotaPools: CdpOverlayQuotaPool[];
     // Authenticated loopback action bridge (127.0.0.1 + 256-bit X-Monitor-Token)
     bridgeUrl?: string;
@@ -489,7 +520,11 @@ export type SidecarActionCommand =
     | 'previewHandoffV2'
     | 'dismissRecoveryBrief'
     | 'dismissAppOnboarding'
+    | 'setAppSetting'
     | 'updateAppSettings'
+    | 'calibrateAgyUsage'
+    | 'pinQuotaCapBaseline'
+    | 'unpinQuotaCapBaseline'
     | 'readGlobalRulesFile'
     | 'saveGlobalRulesFile'
     | 'openGlobalRulesFile'

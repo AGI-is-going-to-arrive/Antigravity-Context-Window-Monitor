@@ -99,6 +99,7 @@ const STANDALONE_ACTION_COMMANDS: ReadonlySet<string> = new Set([
     'exportSettingsBackup', 'importSettingsBackup', 'exportRedactedDiagnostics', 'copyStatePath',
     'setOrchestratorPricingMode', 'setAppSetting', 'updateSetting', 'setConfig', 'setPanelPref',
     'setPollingInterval', 'setZoomLevel', 'updateSettings', 'updateAppSettings', 'checkForUpdates', 'recheckCdp',
+    'calibrateAgyUsage', 'pinQuotaCapBaseline', 'unpinQuotaCapBaseline',
     'saveCustomPricing', 'savePricing', 'updatePricingOverrides', 'resetCustomPricing', 'resetPricing',
     'selectAccount', 'removeAccountSnapshot', 'removeAccount', 'setAccountBillingDay',
     'calendarFilterSource', 'calendarSetMetric', 'calendarSetPeriod', 'calendarSetView',

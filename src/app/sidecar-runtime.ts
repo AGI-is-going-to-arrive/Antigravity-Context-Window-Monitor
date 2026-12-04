@@ -122,6 +122,29 @@ import {
 } from '../core/swarm-registry';
 import { resolveRuntimeVersion } from '../core/version';
 import {
+    createAgyUsageCliRunner,
+    UNVERIFIED_CLI_ACCOUNT_KEY,
+    type AgyExecFileLike,
+    type AgyUsageCliRunner,
+    type AgyUsageRunResult,
+} from '../core/agy-usage-cli';
+import {
+    QuotaCapEstimator,
+    type QuotaCapPersistedState,
+    type QuotaCapWindow,
+} from '../core/quota-cap-estimator';
+import {
+    buildAgyUsageCliUiStatusFromRunner,
+    buildConciseOverlayQuotaCapSummary,
+    buildContextReportQuotaCapLines,
+    countDistinctKnownAccounts,
+    formatCalibrateAgyUsageActionPayload,
+    observeQuotaCapFromTelemetry,
+    QuotaCapStateCoordinator,
+    redactQuotaCapSummaryForPrivacy,
+    resolveQuotaCapPoolForCall,
+} from '../core/quota-cap-runtime';
+import {
     calculateSettledEntryCosts,
     flushLateDaysToDailyStoreAsync,
     mergeArchivedAndLiveRecords,
@@ -219,10 +242,14 @@ import {
     type UserStatusInfo,
 } from '../models';
 import {
+    buildQuotaCapUiSummary,
     extractOverviewTelemetry,
     resetCountdown,
     selectMonitorQuotaGroups,
+    type AgyUsageCliUiStatus,
     type MonitorStatus,
+    type QuotaCapPoolUiSummary,
+    type QuotaCapUiSummary,
 } from '../monitor-overview';
 import { MonitorStore } from '../monitor-store';
 import {
@@ -412,6 +439,8 @@ export interface MonitorDocumentSettings {
     speedMetricMode?: SpeedDisplayMode;
     quotaWindowMode?: QuotaWindowMode;
     quotaDirectionMode?: QuotaDirectionMode;
+    showQuotaValue?: boolean;
+    statusBarShowQuotaValue?: boolean;
     cdpOverlayFontSize?: CdpOverlayFontSizePreset;
     cdpOverlayHighContrast?: boolean;
 }
@@ -472,6 +501,10 @@ export interface MonitorDocumentV1175Extras {
     recoveryBrief?: CompactionRecoveryBrief | null;
     speedCoverage?: { measuredCount: number; totalCount: number } | null;
     globalRules?: GlobalRulesStatus | null;
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
+    showQuotaValue?: boolean;
 }
 
 /**
@@ -592,6 +625,8 @@ export interface SidecarRuntimeDeps {
     checkForUpdates: (opts: CheckForUpdatesOptions) => Promise<UpdateCheckResult>;
     applyAppPluginUpdate: (opts: ApplyAppPluginUpdateOptions) => Promise<ApplyPluginUpdateResult>;
     cliUsageScanner: CliUsageScanner;
+    agyUsageRunner?: AgyUsageCliRunner;
+    agyUsageExecFile?: AgyExecFileLike;
     now: () => number;
     homedir: () => string;
 }
@@ -623,6 +658,8 @@ export interface SidecarRuntimeOptions {
     disableCliScan?: boolean;
     /** Explicit opt-in/out for background GitHub release auto-checks at startup. */
     enableAutoUpdateCheck?: boolean;
+    /** Explicit opt-in/out for low-frequency `agy usage --json` fallback when LS quota RPC is unavailable. */
+    enableAgyUsageAutoFallback?: boolean;
     /** Optional pre-configured 256-bit overlay bridge auth token. */
     overlayBridgeToken?: string;
     /** Optional sidecar listening port(s) to exclude from CDP Hub target discovery. */
@@ -659,6 +696,9 @@ export interface SidecarRuntimeStateSnapshot {
     quotaRunways: Record<string, QuotaRunwayEstimate>;
     weeklyQuotaRunways?: Record<string, WeeklyQuotaRunwayEstimate>;
     weeklyRunways?: Record<string, WeeklyQuotaRunwayEstimate>;
+    quotaSummary?: UserQuotaSummary | null;
+    quotaCapSummary?: QuotaCapUiSummary | null;
+    agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
     promptCacheTtl?: PromptCacheTtlEvaluation | null;
     cacheTtl?: PromptCacheTtlEvaluation | null;
     recoveryBrief?: CompactionRecoveryBrief | null;
@@ -705,6 +745,7 @@ export interface SidecarRuntimeProvider extends SidecarProvider {
     getSwarmTopology(): SwarmTopologySnapshot;
     getSwarmGroupCost(): SwarmGroupCostSummary | null;
     getAppSettings(): AppSettingsWithV118;
+    getQuotaCapEstimator(): QuotaCapEstimator;
     setListeningPort?(port: number): void;
     dispose(): Promise<void>;
 }
@@ -744,6 +785,7 @@ const DEFAULT_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     showSpeed: false,
     showCacheHit: false,
     showSessionCost: false,
+    showQuotaValue: false,
     tooltipDensity: 'auto',
     showModelInternalId: false,
     maxRecentSteps: 100,
@@ -1488,6 +1530,17 @@ export function createSidecarRuntimeProvider(
     const combinedSavedRunway = combineSerializedRunwayWithWeekly(savedRunway, savedRunwayWeekly);
     const quotaRunwayTracker = combinedSavedRunway ? QuotaRunwayTracker.deserialize(combinedSavedRunway) : new QuotaRunwayTracker();
 
+    const quotaCapCoordinator = new QuotaCapStateCoordinator(durableState);
+    const quotaCapEstimator = quotaCapCoordinator.estimator;
+    const agyUsageRunner = options.deps?.agyUsageRunner ?? createAgyUsageCliRunner({
+        now: deps.now,
+        homedir: deps.homedir(),
+        ...(options.deps?.agyUsageExecFile ? { execFileImpl: options.deps.agyUsageExecFile } : {}),
+    });
+    let lsQuotaSummaryAvailable = false;
+    let lastAgyCliAccountVerified: boolean | undefined = undefined;
+    let lastAgyCliSource: 'manual' | 'auto_fallback' | null = null;
+
     const promptCacheTtlTracker = new PromptCacheTtlTracker();
     const recoveryBriefTracker = new CompactionRecoveryBriefTracker();
     recoveryBriefTracker.restoreDismissedKeys(globalState.get<string[]>('dismissedRecoveryBriefKeys', []));
@@ -1517,6 +1570,9 @@ export function createSidecarRuntimeProvider(
         speedMetricMode: initialAppSettings.speedMetricMode ?? 'decode',
         quotaWindowMode: initialAppSettings.quotaWindowMode ?? '5h',
         quotaDirectionMode: initialAppSettings.quotaDirectionMode ?? 'remaining',
+        showQuotaValue: Boolean(initialAppSettings.showQuotaValue),
+        statusBarShowQuotaValue: Boolean(initialAppSettings.statusBarShowQuotaValue),
+        statusbarShowQuotaValue: Boolean(initialAppSettings.statusbarShowQuotaValue ?? initialAppSettings.statusBarShowQuotaValue),
         appShowNativeHudBar: initialAppSettings.appShowNativeHudBar ?? true,
         ideShowNativeHudBar: initialAppSettings.ideShowNativeHudBar ?? false,
         nativeHudAutoHideOnOverview: initialAppSettings.nativeHudAutoHideOnOverview ?? true,
@@ -1900,6 +1956,13 @@ export function createSidecarRuntimeProvider(
             speedMetricMode: d.speedMetricMode === 'e2e' ? 'e2e' : 'decode',
             quotaWindowMode: d.quotaWindowMode === '7d' || d.quotaWindowMode === 'tightest' || d.quotaWindowMode === '5h' ? d.quotaWindowMode : normalizedBase.quotaWindowMode,
             quotaDirectionMode: d.quotaDirectionMode === 'used' ? 'used' : 'remaining',
+            showQuotaValue: typeof d.showQuotaValue === 'boolean' ? d.showQuotaValue : Boolean(normalizedBase.showQuotaValue),
+            statusBarShowQuotaValue: typeof d.statusBarShowQuotaValue === 'boolean'
+                ? d.statusBarShowQuotaValue
+                : (typeof d.statusbarShowQuotaValue === 'boolean' ? d.statusbarShowQuotaValue : Boolean(normalizedBase.statusBarShowQuotaValue)),
+            statusbarShowQuotaValue: typeof d.statusbarShowQuotaValue === 'boolean'
+                ? d.statusbarShowQuotaValue
+                : (typeof d.statusBarShowQuotaValue === 'boolean' ? d.statusBarShowQuotaValue : Boolean(normalizedBase.statusbarShowQuotaValue ?? normalizedBase.statusBarShowQuotaValue)),
             appShowNativeHudBar: typeof d.appShowNativeHudBar === 'boolean' ? d.appShowNativeHudBar : (typeof d.showNativeHudBar === 'boolean' ? d.showNativeHudBar : DEFAULT_APP_SETTINGS.appShowNativeHudBar),
             ideShowNativeHudBar: typeof d.ideShowNativeHudBar === 'boolean' ? d.ideShowNativeHudBar : DEFAULT_APP_SETTINGS.ideShowNativeHudBar,
             nativeHudAutoHideOnOverview: typeof d.nativeHudAutoHideOnOverview === 'boolean' ? d.nativeHudAutoHideOnOverview : DEFAULT_APP_SETTINGS.nativeHudAutoHideOnOverview,
@@ -2014,6 +2077,7 @@ export function createSidecarRuntimeProvider(
         restoreSharedSettingsFromDisk();
         recoveryBriefTracker.restoreDismissedKeys(globalState.get<string[]>('dismissedRecoveryBriefKeys', []));
         mergeDiskRunwayIntoTracker();
+        quotaCapCoordinator.reconcileFromDurableState(durableState);
         const diskLedger = globalState.get<DailyLedgerState | undefined>('dailyLedgerState', undefined);
         if (diskLedger && diskLedger.dateKey === dailyLedger.dateKey) {
             const restored = DailyLedger.restore(diskLedger);
@@ -2544,10 +2608,28 @@ export function createSidecarRuntimeProvider(
         let tightestQuotaPct: number | null = null, tightestQuotaWindowTag: string | undefined;
         let sessionQuota5hPct: number | null = null, sessionQuota5hReset: string | undefined;
         let sessionQuotaWeeklyPct: number | null = null, sessionQuotaWeeklyReset: string | undefined;
-        if (!isCustomModelActive && cachedModelConfigs.length > 0) {
-            const activeModelId = matchedUsage?.model ? (resolveModelId(matchedUsage.model) || matchedUsage.model) : '';
-            for (const g of selectMonitorQuotaGroups(cachedModelConfigs, matchedUsage?.model, cachedQuotaSummary)) {
-                const isAct = Boolean(activeModelId && g.readings.some(r => r.model === activeModelId));
+        const overlayEmail = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '';
+        const activeModelRaw = matchedUsage?.model || obs.measuredModel || '';
+        const activePoolKey = activeModelRaw ? (resolveQuotaCapPoolForCall(activeModelRaw, undefined, matchedUsage?.modelDisplayName) || '') : '';
+        const overlayCapSummary = buildRuntimeQuotaCapSummary({
+            account: overlayEmail || 'default',
+            lang,
+            privacyMasked: overlayMasked,
+            nowMs,
+            activeModelId: activeModelRaw || null,
+        });
+        let sessionCapPool: QuotaCapPoolUiSummary | null = (activePoolKey && overlayCapSummary.pools[activePoolKey]) || null;
+        let tightestCapPool: QuotaCapPoolUiSummary | null = overlayCapSummary.tightestPool;
+        if (!isCustomModelActive && (cachedModelConfigs.length > 0 || cachedQuotaSummary)) {
+            const activeModelId = activeModelRaw ? (resolveModelId(activeModelRaw) || activeModelRaw) : '';
+            for (const g of selectMonitorQuotaGroups(cachedModelConfigs, activeModelRaw || undefined, cachedQuotaSummary)) {
+                const poolKey = g.pool || g.key;
+                const normPoolKey = poolKey.trim().toLowerCase();
+                const capPool = overlayCapSummary.pools[normPoolKey];
+                const isAct = Boolean(
+                    (activeModelId && g.readings.some(r => r.model === activeModelId))
+                    || (activePoolKey && normPoolKey === activePoolKey),
+                );
                 const f5 = g.fiveHourQuota?.remainingFraction ?? g.minimum;
                 const p5 = typeof f5 === 'number' && f5 >= 0 && f5 <= 1 ? f5 * 100 : null;
                 const r5Iso = g.fiveHourQuota?.resetTime ?? g.resetTime ?? undefined;
@@ -2558,20 +2640,56 @@ export function createSidecarRuntimeProvider(
                 const rwCd = rwIso ? resetCountdown(Date.parse(rwIso), nowMs) : undefined;
                 const effPct = p5 !== null && pw !== null ? Math.min(p5, pw) : (p5 ?? pw);
                 const wTag = pw !== null && (p5 === null || pw < p5) ? '7d' : (p5 !== null ? '5h' : undefined);
-                if (effPct !== null && (tightestQuotaPct === null || effPct < tightestQuotaPct)) { tightestQuotaPct = effPct; tightestQuotaWindowTag = wTag; }
-                if (isAct) { sessionQuota5hPct = p5; sessionQuota5hReset = r5Cd; sessionQuotaWeeklyPct = pw; sessionQuotaWeeklyReset = rwCd; }
+                if (effPct !== null && (tightestQuotaPct === null || effPct < tightestQuotaPct)) {
+                    tightestQuotaPct = effPct;
+                    tightestQuotaWindowTag = wTag;
+                    if (capPool) { tightestCapPool = capPool; }
+                }
+                if (isAct) {
+                    sessionQuota5hPct = p5;
+                    sessionQuota5hReset = r5Cd;
+                    sessionQuotaWeeklyPct = pw;
+                    sessionQuotaWeeklyReset = rwCd;
+                    if (capPool) { sessionCapPool = capPool; }
+                }
+                const anyPoolEst = Boolean(capPool && (capPool.fiveHour.projection.isEstimated || capPool.weekly.projection.isEstimated));
                 quotaPools.push({
-                    poolKey: g.pool || g.key, label: g.label, modelChips: g.members.map(m => m.label).filter(Boolean),
+                    poolKey, label: g.label, modelChips: g.members.map(m => m.label).filter(Boolean),
                     remainingPct: p5, windowTag: g.fiveHourQuota ? '5h' : undefined, resetCountdown: r5Cd, resetAtIso: r5Iso,
                     weeklyRemainingPct: pw, weeklyResetCountdown: rwCd, isCurrentSessionModel: isAct,
                     health: effPct === null ? 'unknown' : effPct <= 20 ? 'danger' : effPct < 50 ? 'warn' : 'good',
+                    ...(capPool?.fiveHour.projection.isEstimated ? { fiveHourValueText: capPool.fiveHour.valueText } : {}),
+                    ...(capPool?.weekly.projection.isEstimated ? { weeklyValueText: capPool.weekly.valueText } : {}),
+                    ...(capPool?.primary.compactChipValueText ? { primaryCompactValueText: capPool.primary.compactChipValueText } : {}),
+                    ...(anyPoolEst && capPool?.primary.provenanceLabel ? { provenanceText: capPool.primary.provenanceLabel } : {}),
+                    ...(capPool?.primary.baselineBadgeText ? {
+                        baselineBadgeText: capPool.primary.baselineBadgeText,
+                        baselineTone: capPool.primary.baselineTone,
+                    } : {}),
+                    ...(capPool?.primary.mixShiftNote ? { mixNoteText: capPool.primary.mixShiftNote } : {}),
                 });
             }
         }
+        const effectiveSessionCapPool = !isCustomModelActive ? (sessionCapPool ?? tightestCapPool) : null;
+        const topBarCapPool = !isCustomModelActive ? (tightestCapPool ?? sessionCapPool) : null;
+        const primaryCompactValueText = topBarCapPool?.primary.compactChipValueText || undefined;
+        const estQuotaCapSummary = !isCustomModelActive
+            ? buildConciseOverlayQuotaCapSummary(overlayCapSummary, effectiveSessionCapPool)
+            : undefined;
+        const sessionAnyEst = Boolean(effectiveSessionCapPool && (effectiveSessionCapPool.fiveHour.projection.isEstimated || effectiveSessionCapPool.weekly.projection.isEstimated));
+        const session5hVal = effectiveSessionCapPool?.fiveHour.projection.isEstimated ? effectiveSessionCapPool.fiveHour.valueText : undefined;
+        const sessionWeeklyVal = effectiveSessionCapPool?.weekly.projection.isEstimated ? effectiveSessionCapPool.weekly.valueText : undefined;
+        const sessionProv = sessionAnyEst ? (effectiveSessionCapPool?.primary.provenanceLabel || undefined) : undefined;
+        const sessionBaseBadge = effectiveSessionCapPool?.primary.baselineBadgeText || undefined;
+        const sessionBaseTone = sessionBaseBadge ? effectiveSessionCapPool?.primary.baselineTone : undefined;
+        const sessionMixNote = effectiveSessionCapPool?.primary.mixShiftNote || undefined;
         const fontSizePreset = normalizeCdpOverlayFontSize(appSettings.cdpOverlayFontSize);
         const highContrast: boolean | 'auto' = appSettings.cdpOverlayHighContrast ? true : 'auto';
+        const overlayDisplayLanguage: 'en' | 'zh' | 'both' = appSettings.languagePreference === 'both' ? 'both' : lang;
         return {
-            updatedAt: new Date(nowMs).toISOString(), nextRefreshSec: clamp(settings.pollingInterval, 1, 60), language: lang, theme: 'auto',
+            updatedAt: new Date(nowMs).toISOString(), nextRefreshSec: clamp(settings.pollingInterval, 1, 60), language: overlayDisplayLanguage, theme: 'auto',
+            privacyMask: overlayMasked, privacyMasked: overlayMasked,
+            accountLabel: overlayMasked ? overlayCapSummary.displayAccount : (overlayEmail || null),
             cascadeId: obs.subjectCascadeId, subjectCascadeId: obs.subjectCascadeId, rootCascadeId: obs.rootCascadeId, subjectKind: obs.subjectKind,
             selectionRevision: obs.selectionRevision, dataRevision: obs.dataRevision,
             actualBasis: top.actualBasis, requestedBasis: top.requestedBasis, primaryPct: top.primaryPct, primaryPctRaw: top.primaryPctRaw, primaryPctText: top.primaryPctText,
@@ -2580,10 +2698,24 @@ export function createSidecarRuntimeProvider(
             measuredModel: obs.measuredModel, speedMode: obs.speedMode, speedMetricMode: obs.speedMode,
             speedCoverage: active && latestSpeedMetric ? { measuredCount: latestSpeedMetric.coverage.measuredCount, totalCount: latestSpeedMetric.coverage.totalCount } : null,
             speedSampleScope: obs.speedSampleScope, speedCallId: obs.speedCallId, displaySpeedTps: obs.displaySpeedTps, markers: top.markers,
-            fontSizePreset, overlayFontSize: fontSizePreset, highContrast, overlayHighContrast: highContrast,
+            fontSizePreset, overlayFontSize: fontSizePreset, cdpOverlayFontSize: fontSizePreset,
+            highContrast, overlayHighContrast: highContrast, cdpOverlayHighContrast: highContrast,
             compactionDetected: Boolean(matchedUsage?.compressionDetected), checkpointCompressionDrop: matchedUsage?.checkpointCompressionDrop ?? null,
             promptCacheTtlState: active ? latestPromptCacheTtl?.ttlEstimateState ?? 'unknown' : 'unknown', swarmSummary: buildCdpSwarmSummary(obs, overlayMasked),
             quotaWindowMode: appSettings.quotaWindowMode ?? '5h', quotaDirectionMode: appSettings.quotaDirectionMode ?? 'remaining',
+            showQuotaValue: Boolean(appSettings.showQuotaValue),
+            ...(primaryCompactValueText ? { primaryCompactValueText } : {}),
+            ...(estQuotaCapSummary ? { estQuotaCapSummary } : {}),
+            ...(session5hVal ? { fiveHourValueText: session5hVal, sessionQuota5hValueText: session5hVal } : {}),
+            ...(sessionWeeklyVal ? { weeklyValueText: sessionWeeklyVal, sessionQuotaWeeklyValueText: sessionWeeklyVal } : {}),
+            ...(sessionProv ? { provenanceText: sessionProv, sessionQuotaProvenanceText: sessionProv } : {}),
+            ...(sessionBaseBadge ? {
+                baselineBadgeText: sessionBaseBadge,
+                sessionQuotaBaselineBadgeText: sessionBaseBadge,
+                baselineTone: sessionBaseTone,
+                sessionQuotaBaselineTone: sessionBaseTone,
+            } : {}),
+            ...(sessionMixNote ? { mixNoteText: sessionMixNote, sessionQuotaMixNoteText: sessionMixNote } : {}),
             modelName: matchedUsage?.modelDisplayName || (obs.measuredModel ? normalizeModelDisplayName(obs.measuredModel) : ''),
             contextUsedTokens, contextEffectiveLimit, contextNativeLimit, contextPct: top.primaryPct ?? 0,
             compactionThresholdPct, tier200kMarkerPct, outputSpeedTps: liveOutputSpeedTps,
@@ -2769,6 +2901,164 @@ export function createSidecarRuntimeProvider(
         auxMetadataConsecutiveFailures = 0;
         cachedOrchestratorSettings = null;
         cachedQuotaSummary = null;
+        lsQuotaSummaryAvailable = false;
+    }
+
+    function getKnownAccountCount(): number {
+        return countDistinctKnownAccounts({
+            emails: [cachedUserInfo?.email, currentAccountEmail],
+            snapshotEmails: accountSnapshots.keys(),
+            billingDaysMap,
+            durableGlobalBucket: globalState,
+            dailyLedger,
+            estimatorState: quotaCapEstimator.serialize(),
+        });
+    }
+
+    function observeAndPersistQuotaCaps(
+        nowMs = deps.now(),
+        overrideOpts?: {
+            account?: string | null;
+            quotaSummary?: UserQuotaSummary | null;
+            includeAccountCalls?: boolean;
+        },
+    ): boolean {
+        const account = overrideOpts?.account ?? (cachedUserInfo?.email || currentAccountEmail || 'default');
+        const quotaSummary = overrideOpts?.quotaSummary !== undefined ? overrideOpts.quotaSummary : cachedQuotaSummary;
+        const observed = observeQuotaCapFromTelemetry({
+            estimator: quotaCapEstimator,
+            account,
+            configs: cachedModelConfigs,
+            quotaSummary,
+            activeModelId: currentUsage?.model,
+            dailyLedger,
+            gmSummary: getActiveUiGmSummary(),
+            customPricing: pricingStore.getCustom(),
+            orchestratorPricingMode: appSettings.orchestratorPricingMode,
+            includeAccountCalls: overrideOpts?.includeAccountCalls,
+            nowMs,
+        });
+        quotaCapCoordinator.persistIfDirty(durableState);
+        return observed;
+    }
+
+    function buildAgyCliUiStatus(nowMs = deps.now(), masked = true): Partial<AgyUsageCliUiStatus> {
+        const raw = buildAgyUsageCliUiStatusFromRunner(agyUsageRunner.getStatus(nowMs), {
+            accountVerified: lastAgyCliAccountVerified,
+            source: lastAgyCliSource,
+        });
+        if (!masked) {
+            return raw;
+        }
+        return {
+            ...raw,
+            lastError: typeof raw.lastError === 'string' && raw.lastError ? redactTextForPrivacy(raw.lastError) : raw.lastError,
+        };
+    }
+
+    function buildRuntimeQuotaCapSummary(params: {
+        account?: string | null;
+        lang?: LanguagePreference | Language;
+        privacyMasked: boolean;
+        nowMs?: number;
+        activeModelId?: string | null;
+    }): QuotaCapUiSummary {
+        const nowMs = params.nowMs ?? deps.now();
+        const rawAcct = (params.account || '').trim();
+        const fallbackAcct = rawAcct
+            || (getKnownAccountCount() === 0 && lastAgyCliAccountVerified === false ? UNVERIFIED_CLI_ACCOUNT_KEY : 'default');
+        const effectiveLangPref: LanguagePreference | Language = params.lang ?? (appSettings.languagePreference === 'both' ? 'both' : getLanguage());
+        const built = buildQuotaCapUiSummary(quotaCapEstimator, {
+            account: fallbackAcct,
+            configs: cachedModelConfigs,
+            quotaSummary: cachedQuotaSummary,
+            displayCurrency: buildCurrencyConfig(),
+            customFxRate: appSettings.customFxRate,
+            customFxCurrency: appSettings.customFxCurrency,
+            quotaWindowMode: appSettings.quotaWindowMode ?? '5h',
+            quotaDirectionMode: appSettings.quotaDirectionMode ?? 'remaining',
+            privacyMask: params.privacyMasked,
+            privacyMasked: params.privacyMasked,
+            showQuotaValue: Boolean(appSettings.showQuotaValue),
+            isCustomModelActive,
+            language: effectiveLangPref,
+            primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
+            agyUsageCliStatus: buildAgyCliUiStatus(nowMs, params.privacyMasked),
+        });
+        if (!params.privacyMasked) {
+            return built;
+        }
+        const isRealAcct = fallbackAcct !== 'default' && fallbackAcct !== UNVERIFIED_CLI_ACCOUNT_KEY;
+        return redactQuotaCapSummaryForPrivacy(built, {
+            accountHandle: isRealAcct ? getAccountHandle(fallbackAcct) : fallbackAcct,
+            displayAccount: isRealAcct ? getRedactedAccountLabel(fallbackAcct) : undefined,
+            redactFn: redactTextForPrivacy,
+        });
+    }
+
+    function applyAgyUsageResult(res: AgyUsageRunResult, nowMs = deps.now()): void {
+        lastAgyCliAccountVerified = res.accountVerified;
+        lastAgyCliSource = res.trigger;
+        if (res.ok && res.summary) {
+            if (res.accountVerified) {
+                if (!lsQuotaSummaryAvailable || res.trigger === 'manual') {
+                    cachedQuotaSummary = res.summary;
+                }
+                observeAndPersistQuotaCaps(nowMs, {
+                    account: res.estimatorAccountKey,
+                    quotaSummary: res.summary,
+                    includeAccountCalls: true,
+                });
+                if (cachedModelConfigs.length > 0 || cachedQuotaSummary) {
+                    recordQuotaRunways(cachedModelConfigs, nowMs);
+                }
+            } else {
+                // Multi-account isolation: never contaminate any verified account's series or quota state
+                if (getKnownAccountCount() === 0 && !lsQuotaSummaryAvailable) {
+                    cachedQuotaSummary = res.summary;
+                }
+                observeAndPersistQuotaCaps(nowMs, {
+                    account: UNVERIFIED_CLI_ACCOUNT_KEY,
+                    quotaSummary: res.summary,
+                    includeAccountCalls: false,
+                });
+            }
+            dataRevision++;
+            lastUpdatedTime = formatClockTime(new Date(nowMs), getLanguage());
+            publishCurrentObservation(nowMs);
+            bumpStateRevision();
+            pushOverlayPayloadAsync(nowMs);
+        } else {
+            bumpStateRevision();
+        }
+    }
+
+    function maybeTriggerAutoAgyUsageFallback(nowMs = deps.now()): void {
+        if (disposed || lsQuotaSummaryAvailable || options.enableAgyUsageAutoFallback === false) {
+            return;
+        }
+        if (
+            process.env.VITEST
+            && options.enableAgyUsageAutoFallback !== true
+            && !options.deps?.agyUsageRunner
+            && !options.deps?.agyUsageExecFile
+        ) {
+            return;
+        }
+        if (agyUsageRunner.isRunning() || agyUsageRunner.getStatus(nowMs).autoCooldownRemainingMs > 0) {
+            return;
+        }
+        void agyUsageRunner.run({
+            trigger: 'auto_fallback',
+            nowMs,
+            activeAccountEmail: cachedUserInfo?.email || currentAccountEmail || null,
+            knownAccountCount: getKnownAccountCount(),
+            signal: abortController.signal,
+        }).then((res) => {
+            if (!disposed) {
+                applyAgyUsageResult(res, deps.now());
+            }
+        }).catch(() => {});
     }
 
     function buildUsedModelIds(email?: string): Set<string> {
@@ -3042,12 +3332,15 @@ export function createSidecarRuntimeProvider(
             if (generation !== modelMetadataGeneration || disposed) { return; }
             const gotOrch = orchRes.status === 'fulfilled' && !!orchRes.value;
             const gotQuota = quotaRes.status === 'fulfilled' && !!quotaRes.value;
+            lsQuotaSummaryAvailable = gotQuota;
             if (gotOrch) { cachedOrchestratorSettings = orchRes.value; }
             if (gotQuota) {
                 cachedQuotaSummary = quotaRes.value;
                 if (cachedModelConfigs.length > 0) {
                     recordQuotaRunways(cachedModelConfigs, deps.now());
                 }
+            } else {
+                maybeTriggerAutoAgyUsageFallback(deps.now());
             }
             if (gotOrch || gotQuota) {
                 auxMetadataConsecutiveFailures = 0;
@@ -3055,7 +3348,9 @@ export function createSidecarRuntimeProvider(
                 auxMetadataConsecutiveFailures++;
             }
         } catch {
+            lsQuotaSummaryAvailable = false;
             auxMetadataConsecutiveFailures++;
+            maybeTriggerAutoAgyUsageFallback(deps.now());
         }
     }
 
@@ -3859,6 +4154,8 @@ export function createSidecarRuntimeProvider(
             appSettings.orchestratorPricingMode, appSettings.displayCurrency, appSettings.customFxRate, appSettings.customFxCurrency,
             subscriptionPlan, appSettings.subscriptionMonthlyFee, appSettings.subscriptionCurrency,
             appSettings.contextPctBasis, appSettings.speedMetricMode, appSettings.quotaWindowMode, appSettings.quotaDirectionMode,
+            Boolean(appSettings.showQuotaValue), Boolean(appSettings.statusBarShowQuotaValue),
+            quotaCapEstimator.serialize(), agyUsageRunner.getStatus(),
             appSettings.appShowNativeHudBar, appSettings.nativeHudAutoHideOnOverview, appSettings.cdpOverlayFontSize, appSettings.cdpOverlayHighContrast, Boolean(appSettings.appOnboardingDismissed),
             grp ? `${grp.rootId}:${grp.memberIds.length}:${grp.activeMemberIds.length}` : '',
             lastSwarmGroupCost ? `${lastSwarmGroupCost.rootId}:${lastSwarmGroupCost.inclusiveGroupCostUsd.toFixed(6)}:${lastSwarmGroupCost.uniqueCallCount}` : '',
@@ -3900,10 +4197,12 @@ export function createSidecarRuntimeProvider(
                     cachedLsInfo = lsInfo;
                     lsRevalidationCounter = 0;
                     if (!lsInfo) {
+                        lsQuotaSummaryAvailable = false;
                         consecutiveFailures++;
                         userStatusGuard.recordFailure('Antigravity App language server not found');
                         trajectoriesGuard.recordFailure('Antigravity App language server not found');
                         if (!trajectoriesGuard.hasData()) { monitorStatus = { state: 'disconnected', backendIssue: 'notFound' }; }
+                        maybeTriggerAutoAgyUsageFallback(nowMs);
                         return;
                     }
                     pollEpoch = backendEpoch;
@@ -4007,6 +4306,7 @@ export function createSidecarRuntimeProvider(
                     if (!emptyResolved.hostPending) {
                         monitorStatus = { state: 'empty' };
                     }
+                    observeAndPersistQuotaCaps(nowMs);
                     return;
                 }
 
@@ -4023,6 +4323,7 @@ export function createSidecarRuntimeProvider(
                     if (!resolved.hostPending) {
                         monitorStatus = { state: 'empty' };
                     }
+                    observeAndPersistQuotaCaps(nowMs);
                     return;
                 }
 
@@ -4219,7 +4520,10 @@ export function createSidecarRuntimeProvider(
                     // Isolate non-critical activity/GM errors so core context & quota stay live
                 }
 
-                if (!disposed && backendEpoch === pollEpoch) { computeActiveSwarmGroupCost(); }
+                if (!disposed && backendEpoch === pollEpoch) {
+                    computeActiveSwarmGroupCost();
+                    observeAndPersistQuotaCaps(nowMs);
+                }
             } finally {
                 pollRpcCache.abortAll();
                 pollCount++;
@@ -4607,10 +4911,22 @@ export function createSidecarRuntimeProvider(
         const outGlobalRules = withGlobalRulesDisplayPath(
             readGlobalRulesStatus({ homedir: deps.homedir(), includeContent: false }), effectivePrivacyMasked,
         );
+        const quotaCapSummary = buildRuntimeQuotaCapSummary({
+            account: activeEmail || 'default',
+            lang: langOverride ?? (appSettings.languagePreference === 'both' ? 'both' : lang),
+            privacyMasked: effectivePrivacyMasked,
+            nowMs,
+            activeModelId: usage?.model ?? null,
+        });
+        const agyUsageCliStatus = quotaCapSummary.agyUsageCliStatus;
+        const showQuotaValue = Boolean(appSettings.showQuotaValue);
         const extras: MonitorDocumentV1175Extras = {
             surface: 'app-sidecar',
             version,
             globalRules: outGlobalRules,
+            quotaCapSummary,
+            agyUsageCliStatus,
+            showQuotaValue,
             contextBreakdown: outContextBreakdown,
             turnDiagnostics: displayDiagnostics,
             quotaRunways,
@@ -4759,6 +5075,13 @@ export function createSidecarRuntimeProvider(
             cacheHitPct: scopedTd?.lastTurnCacheHitPct ?? scopedTd?.sessionCacheHitPct ?? null,
             turnStartKind: scopedTd?.lastTurnStartKind ?? 'unknown',
             quotaSummary: buildQuotaSummaryLines(lang),
+            quotaCapSummary: buildContextReportQuotaCapLines(buildRuntimeQuotaCapSummary({
+                account: selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || 'default',
+                lang,
+                privacyMasked: effectiveMasked,
+                nowMs: deps.now(),
+                activeModelId: scopedUsage?.model ?? null,
+            })),
         }, lang);
         return effectiveMasked ? redactTextForPrivacy(report) : report;
     }
@@ -4910,6 +5233,9 @@ export function createSidecarRuntimeProvider(
                 turnDiagnostics: docParams.turnDiagnostics,
                 quotaRunways,
                 weeklyQuotaRunways: docParams.weeklyQuotaRunways ?? {},
+                quotaCapSummary: docParams.quotaCapSummary ?? null,
+                agyUsageCliStatus: docParams.agyUsageCliStatus ?? null,
+                showQuotaValue: Boolean(docParams.showQuotaValue),
                 promptCacheTtl: docParams.promptCacheTtl ?? null,
                 recoveryBrief: docParams.recoveryBrief ?? null,
                 data: {
@@ -4919,6 +5245,9 @@ export function createSidecarRuntimeProvider(
                     modelConfigs: cachedModelConfigs,
                     orchestratorSettings: cachedOrchestratorSettings,
                     quotaSummary: cachedQuotaSummary,
+                    quotaCapSummary: docParams.quotaCapSummary ?? null,
+                    agyUsageCliStatus: docParams.agyUsageCliStatus ?? null,
+                    showQuotaValue: Boolean(docParams.showQuotaValue),
                     todayCostUsd: docParams.todayCostUsd,
                     sessionCostUsd: docParams.sessionCostUsd,
                     settings: docParams.settings,
@@ -5093,6 +5422,8 @@ export function createSidecarRuntimeProvider(
             speedMetricMode: appSettings.speedMetricMode ?? 'decode',
             quotaWindowMode: appSettings.quotaWindowMode ?? '5h',
             quotaDirectionMode: appSettings.quotaDirectionMode ?? 'remaining',
+            showQuotaValue: Boolean(appSettings.showQuotaValue),
+            statusBarShowQuotaValue: Boolean(appSettings.statusBarShowQuotaValue),
             cdpOverlayFontSize: normalizeCdpOverlayFontSize(appSettings.cdpOverlayFontSize),
             cdpOverlayHighContrast: Boolean(appSettings.cdpOverlayHighContrast),
         };
@@ -5164,11 +5495,16 @@ export function createSidecarRuntimeProvider(
             sRec[key] = aRec[key] = value;
             return { ok: true, normalizedKey: key, patch: { [key]: value } };
         }
-        if (key === 'showModelInternalId' || key === 'ideShowNativeHudBar' || key === 'nativeHudAutoHideOnOverview' || key === 'autoCheckUpdates' || key === 'appOnboardingDismissed') {
+        if (key === 'showModelInternalId' || key === 'ideShowNativeHudBar' || key === 'nativeHudAutoHideOnOverview' || key === 'autoCheckUpdates' || key === 'appOnboardingDismissed' || key === 'showQuotaValue') {
             const b = Boolean(value);
             sRec[key] = aRec[key] = b;
             if (key === 'showModelInternalId') { setShowModelShortId(b); }
             return { ok: true, normalizedKey: key, patch: { [key]: b } };
+        }
+        if (key === 'statusBar.showQuotaValue' || key === 'statusBarShowQuotaValue' || key === 'statusbarShowQuotaValue') {
+            const b = Boolean(value);
+            appSettings.statusBarShowQuotaValue = appSettings.statusbarShowQuotaValue = settings.statusBarShowQuotaValue = b;
+            return { ok: true, normalizedKey: 'statusBar.showQuotaValue', patch: { statusBarShowQuotaValue: b, statusbarShowQuotaValue: b } };
         }
         if (key === 'appComposerRingEnabled' || key === 'appTopBarEnabled') {
             const next = Boolean(value);
@@ -6156,6 +6492,94 @@ export function createSidecarRuntimeProvider(
                 return { ok: res.status !== 'error', statusCode: 200, result: msgPayload, messages: [msgPayload], snapshot: actionSnapshot() };
             }
 
+            case 'calibrateAgyUsage': {
+                const nowMs = deps.now();
+                const res = await agyUsageRunner.run({
+                    trigger: 'manual',
+                    nowMs,
+                    activeAccountEmail: cachedUserInfo?.email || currentAccountEmail || null,
+                    knownAccountCount: getKnownAccountCount(),
+                    signal: abortController.signal,
+                });
+                applyAgyUsageResult(res, deps.now());
+                const msgPayload = formatCalibrateAgyUsageActionPayload(res, {
+                    privacyMasked: reqMasked,
+                    accountHandle: res.accountVerified && res.estimatorAccountKey !== 'default'
+                        ? getAccountHandle(res.estimatorAccountKey)
+                        : undefined,
+                    redactFn: redactTextForPrivacy,
+                });
+                return {
+                    ok: res.ok,
+                    statusCode: 200,
+                    ...(msgPayload.error ? { error: msgPayload.error } : {}),
+                    result: msgPayload,
+                    messages: [msgPayload],
+                    snapshot: actionSnapshot(),
+                };
+            }
+
+            case 'pinQuotaCapBaseline':
+            case 'unpinQuotaCapBaseline': {
+                const rawPool = typeof action.pool === 'string' ? action.pool.trim().toLowerCase() : '';
+                if (!rawPool || rawPool.length > 64) {
+                    return fail(400, 'Missing or invalid quota pool');
+                }
+                const rawWin = typeof action.window === 'string' ? action.window.trim().toLowerCase() : '5h';
+                if (rawWin !== '5h' && rawWin !== '7d' && rawWin !== 'weekly') {
+                    return fail(400, 'Invalid quota window (expected 5h or 7d)');
+                }
+                const win: QuotaCapWindow = rawWin === '7d' || rawWin === 'weekly' ? '7d' : '5h';
+                const nowMs = deps.now();
+                observeAndPersistQuotaCaps(nowMs);
+                const account = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || 'default';
+                if (action.command === 'pinQuotaCapBaseline') {
+                    const explicitCap = typeof action.impliedCapUsd === 'number' ? action.impliedCapUsd : undefined;
+                    const pinned = quotaCapCoordinator.pinBaseline({
+                        account,
+                        pool: rawPool,
+                        window: win,
+                        impliedCapUsd: explicitCap,
+                        nowMs,
+                    });
+                    if (!pinned) {
+                        return fail(400, 'No estimated quota cap available to pin yet');
+                    }
+                    const commitReceipt = await quotaCapCoordinator.persistAndFlush(durableState);
+                    if (!commitReceipt.committed) {
+                        return makeCommitFailureResponse('quotaCapState', commitReceipt, reqMasked);
+                    }
+                    dataRevision++;
+                    lastUpdatedTime = formatClockTime(new Date(nowMs), getLanguage());
+                    bumpStateRevision();
+                    pushOverlayPayloadAsync(nowMs);
+                    return {
+                        ok: true,
+                        result: { pinned: true, pool: rawPool, window: win, baseline: pinned, committed: true },
+                        snapshot: actionSnapshot(),
+                    };
+                }
+                const removed = quotaCapCoordinator.unpinBaseline({
+                    account,
+                    pool: rawPool,
+                    window: win,
+                    nowMs,
+                });
+                const commitReceipt = await quotaCapCoordinator.persistAndFlush(durableState);
+                if (!commitReceipt.committed) {
+                    return makeCommitFailureResponse('quotaCapState', commitReceipt, reqMasked);
+                }
+                dataRevision++;
+                lastUpdatedTime = formatClockTime(new Date(nowMs), getLanguage());
+                bumpStateRevision();
+                pushOverlayPayloadAsync(nowMs);
+                return {
+                    ok: true,
+                    result: { pinned: false, removed, pool: rawPool, window: win, committed: true },
+                    snapshot: actionSnapshot(),
+                };
+            }
+
             case 'applyPluginUpdate': {
                 const diskLatest = appSettings.lastUpdateCheck?.latestVersion ?? null;
                 let releaseInfo: PluginReleaseInfo | null = lastCachedReleaseInfo;
@@ -6692,6 +7116,7 @@ export function createSidecarRuntimeProvider(
         scheduledPollDelayMs = 0;
         abortController.abort();
         persistQuotaRunwaysIfDue(deps.now(), true);
+        quotaCapCoordinator.persistIfDirty(durableState);
         try {
             await overlayManager.dispose();
         } catch { /* ignore */ }
@@ -6722,6 +7147,7 @@ export function createSidecarRuntimeProvider(
         getSwarmTopology: () => lastSwarmTopology,
         getSwarmGroupCost: () => lastSwarmGroupCost,
         getAppSettings: () => getFullAppSettings(),
+        getQuotaCapEstimator: () => quotaCapEstimator,
         setListeningPort: (port: number) => {
             addExcludedCdpPort(port);
             overlayManager.addExcludedPort?.(port);
@@ -6740,6 +7166,12 @@ export function createSidecarRuntimeProvider(
                 turnDiagnostics,
                 quotaRunways,
                 weeklyQuotaRunways,
+                quotaSummary: cachedQuotaSummary,
+                quotaCapSummary: buildRuntimeQuotaCapSummary({
+                    account: selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || 'default',
+                    privacyMasked: true,
+                }),
+                agyUsageCliStatus: buildAgyCliUiStatus(),
                 promptCacheTtl: latestPromptCacheTtl,
                 recoveryBrief: activeRecoveryBrief,
                 speedCoverage: latestSpeedMetric
