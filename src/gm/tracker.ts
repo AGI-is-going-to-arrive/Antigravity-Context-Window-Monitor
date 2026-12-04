@@ -435,7 +435,9 @@ export class GMTracker {
     #preSwitchStepCounts = new Map<string, number>();
     #runningUnderCurrentAccount = new Set<string>();
     #postStartupPendingMembers = new Set<string>();
+    #wasRestored = false;
     #now: () => number;
+    #trackerStartedAtMs: number;
     /** Per-account+model ISO cutoffs: key="email|normalizedModel" — calls before cutoff are excluded */
     private _archivedAccountModelCutoffs = new Map<string, string>();
     /** Per-account+model exact archival coverage: when present, prefer archivedCallIds
@@ -490,6 +492,7 @@ export class GMTracker {
 
     constructor(options?: { now?: () => number }) {
         this.#now = options?.now ?? Date.now;
+        this.#trackerStartedAtMs = this.#now();
     }
 
     #purgeUnusableArchiveCutoffs(nowMs = this.#now()): void {
@@ -611,14 +614,19 @@ export class GMTracker {
             if (this.#pendingStartupBaselines.delete(id)) {
                 const wasPostStartupMember = this.#postStartupPendingMembers.delete(id);
                 let baselineLen = calls.length;
-                // Do NOT startup-baseline post-switch live worker calls created at/after `accountSwitchedAtMs` (#R3.6c)
-                if (wasPostStartupMember && this.#hasSwitchedAccount && this.#accountSwitchedAtMs > 0) {
-                    for (let idx = 0; idx < calls.length; idx++) {
-                        const rawTs = calls[idx].createdAt;
-                        const ms = rawTs && isValidCallTimestamp(rawTs) ? Date.parse(rawTs) : NaN;
-                        if (Number.isFinite(ms) && ms >= this.#accountSwitchedAtMs) {
-                            baselineLen = idx;
-                            break;
+                // Do NOT startup-baseline post-switch live worker calls (#R3.6c / #53.3)
+                if (wasPostStartupMember && this.#hasSwitchedAccount) {
+                    const liveFloorMs = this.#accountSwitchedAtMs > 0
+                        ? this.#accountSwitchedAtMs
+                        : (this.#wasRestored ? this.#trackerStartedAtMs : 0);
+                    if (liveFloorMs > 0) {
+                        for (let idx = 0; idx < calls.length; idx++) {
+                            const rawTs = calls[idx].createdAt;
+                            const ms = rawTs && isValidCallTimestamp(rawTs) ? Date.parse(rawTs) : NaN;
+                            if (Number.isFinite(ms) && ms >= liveFloorMs) {
+                                baselineLen = idx;
+                                break;
+                            }
                         }
                     }
                 }
@@ -692,6 +700,8 @@ export class GMTracker {
                 && (alreadySettledAtSteps || (alreadyHydrated && !t.trajectoryId && !t.lastModifiedTime));
 
             if (canSkipIdle) {
+                cached.isRunning = isRunning;
+                cached.deferTrailingInFlight = isRunning || (Boolean(t.manifestMember) && !t.killed && t.status === 'unknown');
                 baselineIfPending(t.cascadeId, cached.calls);
                 return;
             }
@@ -785,9 +795,12 @@ export class GMTracker {
                             ? Date.parse(c.createdAt)
                             : NaN;
                         const preSwitchSteps = this.#preSwitchStepCounts.get(t.cascadeId);
-                        const isPostSwitchLiveCall = this.#accountSwitchedAtMs > 0
+                        const livePostStartupFloorMs = this.#accountSwitchedAtMs > 0
+                            ? this.#accountSwitchedAtMs
+                            : (this.#wasRestored && this.#postStartupPendingMembers.has(t.cascadeId) ? this.#trackerStartedAtMs : 0);
+                        const isPostSwitchLiveCall = livePostStartupFloorMs > 0
                             && Number.isFinite(callMs)
-                            && callMs >= this.#accountSwitchedAtMs;
+                            && callMs >= livePostStartupFloorMs;
                         const inferredPostSwitch = this.#hasSwitchedAccount && (
                             !Number.isFinite(callMs)
                             || (willBeStartupBaselined && !isPostSwitchLiveCall)
@@ -853,6 +866,7 @@ export class GMTracker {
                 }
                 finalContextItems.sort((a, b) => a.stepIndex - b.stepIndex);
 
+                const deferTrailingInFlight = isRunning || (Boolean(t.manifestMember) && !t.killed && t.status === 'unknown');
                 this._cache.set(t.cascadeId, {
                     cascadeId: t.cascadeId,
                     title: t.title,
@@ -862,6 +876,7 @@ export class GMTracker {
                     lifetimeCalls: calls.length,
                     hydrated: true,
                     isRunning,
+                    deferTrailingInFlight,
                     coveredSteps,
                     coverageRate: t.stepCount > 0 ? coveredSteps / t.stepCount : 0,
                     checkpointSummaries: finalCPs,
@@ -2537,6 +2552,8 @@ export class GMTracker {
             archivedCallIds: this.#archivedCallIds.size > 0 ? [...this.#archivedCallIds] : undefined,
             archivedModelCutoffs: this.#archivedModelCutoffs.size > 0 ? Object.fromEntries(this.#archivedModelCutoffs) : undefined,
             currentAccountEmail: this.#currentAccountEmail || undefined,
+            ...(this.#hasSwitchedAccount ? { hasSwitchedAccount: true } : {}),
+            ...(this.#accountSwitchedAtMs > 0 ? { accountSwitchedAtMs: this.#accountSwitchedAtMs } : {}),
             callAccountMap: this.#callAccountMap.size > 0 ? Object.fromEntries(this.#callAccountMap) : undefined,
             archivedAccountModelCutoffs: this._archivedAccountModelCutoffs.size > 0 ? Object.fromEntries(this._archivedAccountModelCutoffs) : undefined,
             exactArchivedAccountModels: this.#exactArchivedAccountModels.size > 0 ? [...this.#exactArchivedAccountModels] : undefined,
@@ -2564,6 +2581,7 @@ export class GMTracker {
     static restore(data: GMTrackerState, options?: { now?: () => number }): GMTracker {
         const tracker = new GMTracker(options);
         if (!data || data.version !== 1) { return tracker; }
+        tracker.#wasRestored = true;
 
         tracker.#needsBaselineInit = data.needsStartupBaseline === true;
         if (Array.isArray(data.pendingStartupBaselines)) {
@@ -2633,6 +2651,12 @@ export class GMTracker {
                     tracker.#callAccountMap.set(execId, email);
                 }
             }
+        }
+        if (data.hasSwitchedAccount === true) {
+            tracker.#hasSwitchedAccount = true;
+        }
+        if (typeof data.accountSwitchedAtMs === 'number' && Number.isFinite(data.accountSwitchedAtMs) && data.accountSwitchedAtMs > 0) {
+            tracker.#accountSwitchedAtMs = data.accountSwitchedAtMs;
         }
         if (tracker.#currentAccountEmail) {
             const curNorm = tracker.#currentAccountEmail.trim().toLowerCase();

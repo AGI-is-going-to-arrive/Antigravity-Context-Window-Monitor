@@ -1904,6 +1904,88 @@ export function mergeDailyLedgerState3Way(
             const m = dec.match(/\|step:(\d+)(?:\||$)/);
             return m ? Number(m[1]) : null;
         };
+        // Also inspect raw `disk.accounts` & `local.accounts` directly before/alongside `merged.accounts` (#53.1):
+        // when `base` held partial `X` (100 tokens), Host A settled `X` at 100, and Host B finalized active `X` at 1,000,
+        // `mergeLedgerAccountBucket3Way` drops `X` from `merged.accounts[email]` because `baseCallMap.has(X)` is true.
+        for (const [email, ids] of settledByAccount.entries()) {
+            if (!ids.size) { continue; }
+            const peerRawCalls: Record<string, unknown>[] = [];
+            for (const srcAccts of [disk.accounts, local.accounts]) {
+                if (!isPlainObject(srcAccts)) { continue; }
+                const srcBucket = srcAccts[email];
+                if (isPlainObject(srcBucket) && Array.isArray(srcBucket.recordedCalls)) {
+                    for (const rc of srcBucket.recordedCalls) {
+                        if (isLedgerRecordedCallObject(rc)) { peerRawCalls.push(rc); }
+                    }
+                }
+            }
+            if (peerRawCalls.length === 0) { continue; }
+            const canonRefMap = settledCallRefsByAccountAndCanon.get(email);
+            const settledRefs = settledCallRefsByAccount.get(email) ?? [];
+            const settledStepRefs = settledRefs.filter(ref => {
+                const p = parseExecDedupIdentity(ref.matchable.callId);
+                return Boolean(p && !p.isLegacyExecOnly);
+            });
+            const peerMinStepAnchorByExec = new Map<string, number>();
+            for (const rc of peerRawCalls) {
+                const canon = canonicalLedgerCallId(rc.callId as string);
+                const p = parseExecDedupIdentity(canon);
+                if (!p || p.isLegacyExecOnly) { continue; }
+                const anc = extractStepAnchor(canon);
+                if (anc !== null) {
+                    const prev = peerMinStepAnchorByExec.get(p.execId);
+                    if (prev === undefined || anc < prev) {
+                        peerMinStepAnchorByExec.set(p.execId, anc);
+                    }
+                }
+            }
+            for (const rc of peerRawCalls) {
+                const canon = canonicalLedgerCallId(rc.callId as string);
+                const exactRef = canonRefMap?.get(canon);
+                if (exactRef) {
+                    upgradeSettledRef(exactRef, rc);
+                    continue;
+                }
+                const p = parseExecDedupIdentity(canon);
+                if (!p) { continue; }
+                const cand = toLegacyMatchableRecord(rc);
+                if (p.isLegacyExecOnly) {
+                    const matchedStepRef = settledStepRefs.find(ref => {
+                        const sc = ref.matchable;
+                        const sp = parseExecDedupIdentity(sc.callId);
+                        return Boolean(
+                            sp
+                            && sp.execId === p.execId
+                            && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
+                            && !(typeof sc.execStepOrdinal === 'number' && sc.execStepOrdinal > 0)
+                            && legacyRecordedCallMatchesIncoming(cand, sc),
+                        );
+                    });
+                    if (matchedStepRef) {
+                        upgradeSettledRef(matchedStepRef, rc, matchedStepRef.matchable.callId);
+                    }
+                } else {
+                    const explicitOrd = typeof rc.execStepOrdinal === 'number' ? rc.execStepOrdinal : undefined;
+                    const stepAnc = extractStepAnchor(canon);
+                    const minAnc = peerMinStepAnchorByExec.get(p.execId);
+                    if ((explicitOrd === undefined || explicitOrd === 0)
+                        && (stepAnc === null || minAnc === undefined || stepAnc <= minAnc)) {
+                        const legacyRef = settledRefs.find(ref => {
+                            if (ref.claimedLegacy || !isLegacyExecOnlyDedupId(ref.matchable.callId)) { return false; }
+                            const sp = parseExecDedupIdentity(ref.matchable.callId);
+                            return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
+                                && legacyRecordedCallMatchesIncoming(ref.matchable, cand));
+                        });
+                        if (legacyRef) {
+                            legacyRef.claimedLegacy = true;
+                            upgradeSettledRef(legacyRef, rc, String(rc.callId));
+                            canonRefMap?.set(canon, legacyRef);
+                            ids.add(canon);
+                        }
+                    }
+                }
+            }
+        }
         for (const [email, bucket] of Object.entries(merged.accounts)) {
             const ids = settledByAccount.get(email);
             if (!ids?.size || !isPlainObject(bucket) || !Array.isArray(bucket.recordedCalls)) { continue; }

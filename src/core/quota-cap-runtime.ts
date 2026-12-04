@@ -356,8 +356,12 @@ export function collectPoolCallsForQuotaCap(params: {
             const suffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
             const prefixMaxMs = computePrefixMaxValidTimestamps(conv.calls);
             const isConvRunning = conv.isRunning === true || Boolean(runningSet?.has(conv.cascadeId));
+            const shouldDeferTrailing =
+                conv.deferTrailingInFlight === true
+                || isConvRunning
+                || (conv.isRunning === undefined && conv.deferTrailingInFlight === undefined);
             let effectiveEnd = conv.calls.length;
-            if (isConvRunning || conv.isRunning === undefined) {
+            if (shouldDeferTrailing) {
                 while (effectiveEnd > 0 && shouldDeferInFlightTrailingCall(conv.calls[effectiveEnd - 1])) {
                     effectiveEnd--;
                 }
@@ -710,23 +714,38 @@ export class QuotaCapStateCoordinator {
         this.lastPinSnapshot = null;
         return this.enqueueMutation(async () => {
             const current = this.estimator.serialize();
-            const pUpdate = durableState.updateQuotaCapStateWithReceipt(current);
+            let settledUpdate: { state: QuotaCapPersistedState; receipt: DurableStateCommitReceipt } | null = null;
+            const pUpdate = durableState.updateQuotaCapStateWithReceipt(current).then((res) => {
+                settledUpdate = res;
+                return res;
+            });
             const flushReceipt = await durableState.flush();
             if (flushReceipt.committed) {
-                const { state: merged } = await pUpdate;
+                settledUpdate = await pUpdate;
+            } else {
+                // Allow microtask settlement in case `pUpdate`'s own revision already committed inside
+                // `durableState.flush()` before a later unrelated write failed (#53.6), without waiting
+                // on uncommitted debounce/retry timers!
+                await Promise.resolve();
+            }
+            const effectiveReceipt = settledUpdate?.receipt.committed ? settledUpdate.receipt : flushReceipt;
+            if (effectiveReceipt.committed) {
+                const merged = settledUpdate ? settledUpdate.state : durableState.getQuotaCapState();
                 this.estimator.restore(merged);
                 this.lastSyncedState = this.estimator.serialize();
                 this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
                 this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
             } else {
+                const liveMergedBase = durableState.getQuotaCapState();
                 if (effectiveRollback) {
-                    // Roll back ONLY the target `seriesKey` so concurrent pins/active cycles are NEVER clobbered (#R3.11)
+                    // Roll back ONLY the target `seriesKey` against the live merged base so concurrent
+                    // peer pins and active cycles are NEVER clobbered (#R3.11 / #53.6).
                     this.estimator.restorePinSnapshot(effectiveRollback);
                     const rollbackDurableState: QuotaCapPersistedState = {
-                        ...this.lastSyncedState,
-                        pinnedBaselines: { ...this.lastSyncedState.pinnedBaselines },
-                        ...(this.lastSyncedState.unpinnedTombstones
-                            ? { unpinnedTombstones: { ...this.lastSyncedState.unpinnedTombstones } }
+                        ...liveMergedBase,
+                        pinnedBaselines: { ...liveMergedBase.pinnedBaselines },
+                        ...(liveMergedBase.unpinnedTombstones
+                            ? { unpinnedTombstones: { ...liveMergedBase.unpinnedTombstones } }
                             : {}),
                     };
                     if (effectiveRollback.prevPin) {
@@ -745,11 +764,11 @@ export class QuotaCapStateCoordinator {
                     }
                     await durableState.updateQuotaCapState(rollbackDurableState);
                 } else {
-                    this.estimator.restore(this.lastSyncedState);
-                    await durableState.updateQuotaCapState(this.lastSyncedState);
+                    this.estimator.restore(liveMergedBase);
+                    await durableState.updateQuotaCapState(liveMergedBase);
                 }
             }
-            return flushReceipt;
+            return effectiveReceipt;
         });
     }
 

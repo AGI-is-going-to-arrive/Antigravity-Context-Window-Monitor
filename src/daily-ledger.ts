@@ -2625,7 +2625,11 @@ export class DailyLedger {
             for (const c of calls || []) {
                 const p = parseExecDedupIdentity(c?.callId || '');
                 if (!p) { continue; }
-                if (p.isLegacyExecOnly) { this.#registerUnclaimedLegacyCall(p.groupKey, c); } else { stepGroups.add(p.groupKey); }
+                if (p.isLegacyExecOnly) {
+                    this.#registerUnclaimedLegacyCall(p.groupKey, c);
+                } else if (!(typeof c.execStepOrdinal === 'number' && c.execStepOrdinal > 0)) {
+                    stepGroups.add(p.groupKey);
+                }
             }
         }
         for (const s of this.#settled) {
@@ -2931,10 +2935,43 @@ export class DailyLedger {
                         if (pos >= 0) { ids[pos] = newId; } else if (!ids.includes(newId)) { ids.push(newId); }
                     }
                     if (upgradedSurface && incomingSurface) {
-                        if (!holder.surface || holder.surface === 'unknown') {
-                            holder.surface = incomingSurface;
-                        }
-                        if (holder.surfaceBreakdown) {
+                        if (!holder.surfaceBreakdown) {
+                            if ((holder.totalCalls || 0) <= 1) {
+                                holder.surface = incomingSurface;
+                            } else {
+                                // Multi-call bucket with no prior `surfaceBreakdown`: build per-call breakdown
+                                // (+ `'unknown'` residual) instead of relabeling `holder.surface` for all calls (#53.11)!
+                                const priorSurf = normalizeUsageSurface(holder.surface);
+                                const sb: Partial<Record<UsageSurface, SurfaceUsageStats>> = {};
+                                const residual: SurfaceUsageStats = {
+                                    calls: holder.totalCalls,
+                                    inputTokens: holder.totalInputTokens,
+                                    outputTokens: holder.totalOutputTokens,
+                                    thinkingTokens: holder.totalThinkingTokens || 0,
+                                    cacheReadTokens: holder.totalCacheRead,
+                                    cacheCreationTokens: holder.totalCacheCreation || 0,
+                                    credits: holder.totalCredits,
+                                    estimatedCost: holder.totalEstimatedCost,
+                                };
+                                for (const c of calls) {
+                                    subtractSurfaceStats(residual, callToSurfaceStats(c, c.estimatedCost || 0, 1));
+                                }
+                                if (hasSurfaceStatsData(residual)) {
+                                    sb[priorSurf] = residual;
+                                }
+                                for (const c of calls) {
+                                    const cSurf = normalizeUsageSurface(c.surface ?? priorSurf);
+                                    const cur = sb[cSurf] || emptySurfaceStats();
+                                    addSurfaceStats(cur, callToSurfaceStats(c, c.estimatedCost || 0, 1));
+                                    sb[cSurf] = cur;
+                                }
+                                holder.surfaceBreakdown = sb;
+                                const dominant = dominantUsageSurface(sb, priorSurf);
+                                if (dominant) {
+                                    holder.surface = dominant;
+                                }
+                            }
+                        } else {
                             const prevUnknown = holder.surfaceBreakdown.unknown;
                             if (prevUnknown && prevUnknown.calls > 0) {
                                 prevUnknown.calls = Math.max(0, prevUnknown.calls - 1);

@@ -244,6 +244,8 @@ export interface GMConversationData {
     hydrated?: boolean;
     /** True when the trajectory is currently actively running (`CASCADE_RUN_STATUS_RUNNING`). */
     isRunning?: boolean;
+    /** True when trailing unfinalized/nostep calls should be deferred (`isRunning` or live `status === 'unknown'` manifest worker; #53.4). */
+    deferTrailingInFlight?: boolean;
     coveredSteps: number;
     coverageRate: number;   // coveredSteps / totalSteps
     /** Deduplicated checkpoint summaries across all calls in this conversation */
@@ -352,6 +354,10 @@ export interface GMTrackerState {
     archivedModelCutoffs?: Record<string, string>;
     /** Current active account email for GM call tagging (added v1.15.9) */
     currentAccountEmail?: string;
+    /** Whether an account switch occurred prior to serialization (#53.3). */
+    hasSwitchedAccount?: boolean;
+    /** Epoch ms of the most recent account switch (#53.3). */
+    accountSwitchedAtMs?: number;
     /** Persistent executionId → accountEmail mapping (added v1.15.10) */
     callAccountMap?: Record<string, string>;
     /** Per-account+model ISO cutoff: key="email|normalizedModel" (added v1.16.0) */

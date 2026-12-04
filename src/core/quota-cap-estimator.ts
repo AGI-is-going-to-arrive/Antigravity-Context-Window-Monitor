@@ -214,6 +214,8 @@ export interface QuotaCapLedgerEntry {
     dominantModel?: string | null;
     cacheHitPctHint?: number | null;
     outputSharePctHint?: number | null;
+    /** Set when a buffered entry was explicitly downgraded mapped -> strict (`$0`, unpriced) so peer merges respect it (#53.9). */
+    strictUnpriced?: boolean;
     phase: 'paired' | 'pending' | 'plateau';
 }
 
@@ -656,9 +658,12 @@ function ensureLegacyBurnIntervalsSeeded(active: QuotaCapActiveCycle): void {
         const lo = clamp01(Math.max(active.monotonicFraction, hi - active.pairedBurnFraction));
         const seededSpan = Math.max(0, hi - lo);
         active.pairedIntervals = seededSpan > 1e-12 ? [[lo, hi]] : [];
-        if (active.pairedBurnFraction > seededSpan + 1e-9) {
+    }
+    if (active.pairedBurnFraction > 0) {
+        const intervalSum = sumBurnIntervals(active.pairedIntervals ?? []);
+        if (active.pairedBurnFraction > intervalSum + 1e-9) {
             active.legacyPairedBurnFloor = clamp01(normalizeZero(
-                Math.max(active.legacyPairedBurnFloor ?? 0, active.pairedBurnFraction - seededSpan),
+                Math.max(active.legacyPairedBurnFloor ?? 0, active.pairedBurnFraction),
             ));
         }
     }
@@ -1900,6 +1905,9 @@ export class QuotaCapEstimator {
         if (gapMs > OFFLINE_GAP_MS) {
             const prevMonotonic = active.monotonicFraction;
             const nextMonotonic = Math.min(prevMonotonic, observedFraction);
+            if (prevMonotonic === 1 && nextMonotonic < 1) {
+                active.firstPostPlateauFraction ??= nextMonotonic;
+            }
             const gapDrop = Math.max(0, prevMonotonic - nextMonotonic);
             if (gapDrop > 0) {
                 active.unattributedBurnFraction = clamp01(normalizeZero(active.unattributedBurnFraction + gapDrop));
@@ -2705,13 +2713,18 @@ export class QuotaCapEstimator {
                     const existingEntry = active.ledgerEntries[`call:${cleanCallId}`];
                     if (existingEntry) {
                         // If caller switched `orchestratorPricingMode` mapped -> strict while entry is still buffered
-                        // in `'pending'` or `'plateau'`, downgrade its buffered pricing state in place (#R3.18d).
+                        // in `'pending'` or `'plateau'`, downgrade its buffered pricing state in place (#R3.18d / #53.9).
                         if (existingEntry.phase !== 'paired' && isUnpriced && existingEntry.pricedCalls > 0) {
                             existingEntry.costUsd = 0;
                             existingEntry.pricedCalls = 0;
                             existingEntry.unpricedCalls = 1;
+                            existingEntry.strictUnpriced = true;
+                            delete existingEntry.modelCosts;
                             stateMutated = true;
                             continue;
+                        }
+                        if (!isUnpriced && existingEntry.strictUnpriced) {
+                            delete existingEntry.strictUnpriced;
                         }
                         // Allow monotonic upward streaming token/cost reconciliation on an already-buffered/paired call (#39.17b)
                         const grew =
@@ -3029,6 +3042,7 @@ function normalizeActiveCycleRecord(raw: unknown): QuotaCapActiveCycle | null {
                 ...(typeof val.dominantModel === 'string' && val.dominantModel.trim() ? { dominantModel: val.dominantModel.trim() } : {}),
                 ...(val.cacheHitPctHint != null ? { cacheHitPctHint: normalizeRatio01(val.cacheHitPctHint as number) } : {}),
                 ...(val.outputSharePctHint != null ? { outputSharePctHint: normalizeRatio01(val.outputSharePctHint as number) } : {}),
+                ...(val.strictUnpriced === true ? { strictUnpriced: true } : {}),
                 phase,
             };
         }
@@ -3458,10 +3472,37 @@ function mergeSameEpochActiveCycles(
         const bEntry = base?.ledgerEntries[id];
         if (oEntry && tEntry) {
             const bestPhase = phaseRank(oEntry.phase) >= phaseRank(tEntry.phase) ? oEntry.phase : tEntry.phase;
-            mergedLedger[id] = {
-                ...(oEntry.costUsd >= tEntry.costUsd ? oEntry : tEntry),
-                phase: bestPhase,
-            };
+            const strictEntry = bestPhase !== 'paired'
+                ? (oEntry.strictUnpriced ? oEntry : (tEntry.strictUnpriced ? tEntry : null))
+                : null;
+            if (strictEntry) {
+                mergedLedger[id] = {
+                    ...strictEntry,
+                    costUsd: 0,
+                    pricedCalls: 0,
+                    unpricedCalls: Math.max(1, strictEntry.unpricedCalls),
+                    strictUnpriced: true,
+                    inputTokens: Math.max(oEntry.inputTokens, tEntry.inputTokens),
+                    outputTokens: Math.max(oEntry.outputTokens, tEntry.outputTokens),
+                    cacheReadTokens: Math.max(oEntry.cacheReadTokens, tEntry.cacheReadTokens),
+                    cacheCreationTokens: Math.max(oEntry.cacheCreationTokens, tEntry.cacheCreationTokens),
+                    timestampMs: Math.max(oEntry.timestampMs, tEntry.timestampMs),
+                    phase: bestPhase,
+                };
+                delete mergedLedger[id].modelCosts;
+            } else {
+                const chosen = oEntry.costUsd >= tEntry.costUsd ? oEntry : tEntry;
+                mergedLedger[id] = {
+                    ...chosen,
+                    ...(chosen.modelCosts ? { modelCosts: { ...chosen.modelCosts } } : {}),
+                    inputTokens: Math.max(oEntry.inputTokens, tEntry.inputTokens),
+                    outputTokens: Math.max(oEntry.outputTokens, tEntry.outputTokens),
+                    cacheReadTokens: Math.max(oEntry.cacheReadTokens, tEntry.cacheReadTokens),
+                    cacheCreationTokens: Math.max(oEntry.cacheCreationTokens, tEntry.cacheCreationTokens),
+                    timestampMs: Math.max(oEntry.timestampMs, tEntry.timestampMs),
+                    phase: bestPhase,
+                };
+            }
         } else if (oEntry && !tEntry) {
             // If entry existed in base as pending/plateau and theirs cleared it (e.g. freeze/gap) without pairing, respect deletion
             if (bEntry && bEntry.phase !== 'paired' && oEntry.phase === bEntry.phase && (theirs.frozenAtZero || theirs.offlineGapCount > (base?.offlineGapCount ?? 0))) {
@@ -3473,6 +3514,35 @@ function mergeSameEpochActiveCycles(
                 continue;
             }
             mergedLedger[id] = { ...tEntry, ...(tEntry.modelCosts ? { modelCosts: { ...tEntry.modelCosts } } : {}) };
+        }
+        // If `winAct` kept `id` uncompacted at `$1` while the other peer folded `normFoldKey` at `$5`
+        // (skipped by `extraOnlyInOtherRollup` because `winAct` still held `id`), upgrade `mergedLedger[id]` (#53.2)!
+        const targetUncompacted = mergedLedger[id];
+        if (targetUncompacted && !targetUncompacted.strictUnpriced) {
+            for (const fm of [ours.compactedCallMeta?.[normFoldKey], theirs.compactedCallMeta?.[normFoldKey]]) {
+                if (!fm) { continue; }
+                targetUncompacted.costUsd = Math.max(targetUncompacted.costUsd, normalizeZero(fm.costUsd));
+                targetUncompacted.inputTokens = Math.max(targetUncompacted.inputTokens, fm.inputTokens);
+                targetUncompacted.outputTokens = Math.max(targetUncompacted.outputTokens, fm.outputTokens);
+                targetUncompacted.cacheReadTokens = Math.max(targetUncompacted.cacheReadTokens, fm.cacheReadTokens);
+                targetUncompacted.cacheCreationTokens = Math.max(targetUncompacted.cacheCreationTokens, fm.cacheCreationTokens);
+                targetUncompacted.timestampMs = Math.max(targetUncompacted.timestampMs, fm.timestampMs);
+                targetUncompacted.phase = 'paired';
+                if (!targetUncompacted.pricedCalls && fm.pricedCalls > 0) {
+                    targetUncompacted.pricedCalls = fm.pricedCalls;
+                    targetUncompacted.unpricedCalls = 0;
+                }
+                if (fm.dominantModel) {
+                    targetUncompacted.dominantModel = fm.dominantModel;
+                    targetUncompacted.modelCosts = {
+                        ...(targetUncompacted.modelCosts ?? {}),
+                        [fm.dominantModel]: Math.max(
+                            targetUncompacted.modelCosts?.[fm.dominantModel] ?? 0,
+                            targetUncompacted.costUsd > 0 ? targetUncompacted.costUsd : 1e-6,
+                        ),
+                    };
+                }
+            }
         }
     }
 
@@ -3556,8 +3626,12 @@ function mergeSameEpochActiveCycles(
     }
 
     const mergedUnattributedIntervals = subtractBurnIntervals(rawUnattrib, mergedPairedIntervals);
-    const mergedLegacyBurnFloor = Math.max(ours.legacyPairedBurnFloor ?? 0, theirs.legacyPairedBurnFloor ?? 0);
-    const mergedPairedBurn = clamp01(normalizeZero(sumBurnIntervals(mergedPairedIntervals) + mergedLegacyBurnFloor));
+    const oImplicitFloor = ours.pairedBurnFraction > sumBurnIntervals(oPairedEff) + 1e-9 ? ours.pairedBurnFraction : 0;
+    const tImplicitFloor = theirs.pairedBurnFraction > sumBurnIntervals(tPairedEff) + 1e-9 ? theirs.pairedBurnFraction : 0;
+    const mergedLegacyBurnFloor = clamp01(normalizeZero(
+        Math.max(ours.legacyPairedBurnFloor ?? 0, theirs.legacyPairedBurnFloor ?? 0, oImplicitFloor, tImplicitFloor),
+    ));
+    const mergedPairedBurn = clamp01(normalizeZero(Math.max(sumBurnIntervals(mergedPairedIntervals), mergedLegacyBurnFloor)));
     const mergedUnattributedBurn = sumBurnIntervals(mergedUnattributedIntervals);
 
     const merged: QuotaCapActiveCycle = {

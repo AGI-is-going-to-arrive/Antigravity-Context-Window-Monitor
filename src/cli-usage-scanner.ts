@@ -2047,7 +2047,10 @@ export class CliUsageScanner {
             }
         }
 
-        // 2. Scan brain/<id>/.system_generated/logs/transcript.jsonl & brain/<id>/transcript.jsonl
+        // 2. Collect all `.jsonl` / `.json` calls across `brain/`, `usage/`, and `sessions/` before running
+        // the 2-pass cross-format collector once (#53.10) so Pass-1 exact `.db` reservation sees `sessions/*.jsonl`
+        // before `brain/*/transcript.jsonl` executes Pass-2 heuristic matching!
+        const allJsonlCalls: CliParsedCall[] = [];
         if (!budget.budgetExceeded) {
             const brainDir = path.join(rootDir, 'brain');
             try {
@@ -2068,7 +2071,8 @@ export class CliUsageScanner {
                             ? cand1
                             : ((await safeStatAsync(cand2))?.isFile() ? cand2 : null);
                         if (target) {
-                            addCalls(await ingestFileAsync(target, dirName, 'jsonl'), 'jsonl');
+                            const parsed = await ingestFileAsync(target, dirName, 'jsonl');
+                            if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
                         }
                     }
                 }
@@ -2095,7 +2099,8 @@ export class CliUsageScanner {
                             break;
                         }
                         const sessionId = fileName.replace(/\.(?:jsonl|json)$/i, '');
-                        addCalls(await ingestFileAsync(path.join(subDir, fileName), sessionId, 'jsonl'), 'jsonl');
+                        const parsed = await ingestFileAsync(path.join(subDir, fileName), sessionId, 'jsonl');
+                        if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
                     }
                 } catch (err) {
                     const cls = classifyFsOrSqliteError(err);
@@ -2104,6 +2109,9 @@ export class CliUsageScanner {
                     counters.errorsSkipped++;
                 }
             }
+        }
+        if (allJsonlCalls.length > 0) {
+            addCalls(allJsonlCalls, 'jsonl');
         }
 
         return this.#buildFinalResult(
@@ -2239,7 +2247,9 @@ export class CliUsageScanner {
             }
         }
 
-        // 2. Scan brain/<id>/.system_generated/logs/transcript.jsonl & brain/<id>/transcript.jsonl
+        // 2. Collect all `.jsonl` / `.json` calls across `brain/`, `usage/`, and `sessions/` before running
+        // the 2-pass cross-format collector once (#53.10)!
+        const allJsonlCalls: CliParsedCall[] = [];
         if (!budget.budgetExceeded) {
             const brainDir = path.join(rootDir, 'brain');
             try {
@@ -2258,7 +2268,8 @@ export class CliUsageScanner {
                         const cand2 = path.join(fullDir, 'transcript.jsonl');
                         const target = safeStat(cand1)?.isFile() ? cand1 : (safeStat(cand2)?.isFile() ? cand2 : null);
                         if (target) {
-                            addCalls(ingestFile(target, dirName, 'jsonl'), 'jsonl');
+                            const parsed = ingestFile(target, dirName, 'jsonl');
+                            if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
                         }
                     }
                 }
@@ -2285,7 +2296,8 @@ export class CliUsageScanner {
                             break;
                         }
                         const sessionId = fileName.replace(/\.(?:jsonl|json)$/i, '');
-                        addCalls(ingestFile(path.join(subDir, fileName), sessionId, 'jsonl'), 'jsonl');
+                        const parsed = ingestFile(path.join(subDir, fileName), sessionId, 'jsonl');
+                        if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
                     }
                 } catch (err) {
                     const cls = classifyFsOrSqliteError(err);
@@ -2294,6 +2306,9 @@ export class CliUsageScanner {
                     counters.errorsSkipped++;
                 }
             }
+        }
+        if (allJsonlCalls.length > 0) {
+            addCalls(allJsonlCalls, 'jsonl');
         }
 
         return this.#buildFinalResult(
