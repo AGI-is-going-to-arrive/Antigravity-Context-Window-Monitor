@@ -1815,6 +1815,45 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         applyGmAnomalyFilter();
     }
 
+    function applyPinBaselineState(btn: HTMLButtonElement, pinned: boolean, announceMsg?: string): void {
+        btn.disabled = false;
+        btn.removeAttribute('data-pin-pending');
+        btn.setAttribute('data-action', pinned ? 'unpinQuotaCapBaseline' : 'pinQuotaCapBaseline');
+        btn.setAttribute('aria-pressed', String(pinned));
+        btn.classList.toggle('is-pinned', pinned);
+        setBtnLabel(btn, pinned ? (extraStrings.unpinBaselineText || 'Unpin Baseline') : (extraStrings.pinBaselineText || 'Pin Baseline'));
+        if (announceMsg) {
+            announcePolite(announceMsg);
+        }
+    }
+
+    function applyPinQuotaCapReply(payload: Record<string, unknown> | null): void {
+        if (!payload) { return; }
+        const pool = typeof payload.pool === 'string' ? payload.pool.trim().toLowerCase() : '';
+        const winRaw = typeof payload.window === 'string' ? payload.window.trim().toLowerCase() : '5h';
+        const win = winRaw === '7d' || winRaw === 'weekly' ? '7d' : '5h';
+        const ok = payload.ok !== false;
+        const action = payload.action === 'unpinQuotaCapBaseline' ? 'unpinQuotaCapBaseline' : 'pinQuotaCapBaseline';
+        const desiredPinned = typeof payload.pinned === 'boolean'
+            ? payload.pinned
+            : (ok ? action === 'pinQuotaCapBaseline' : action === 'unpinQuotaCapBaseline');
+        const errMsg = !ok
+            ? (String(payload.error || payload.errorMessage || a11yStrings.settingsSaveFailed || 'Failed to update baseline'))
+            : (desiredPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText));
+        const buttons = document.querySelectorAll<HTMLButtonElement>('[data-action="pinQuotaCapBaseline"], [data-action="unpinQuotaCapBaseline"]');
+        for (let i = 0; i < buttons.length; i++) {
+            const b = buttons[i];
+            const bPool = (b.getAttribute('data-pool') || '').trim().toLowerCase();
+            const bWin = b.getAttribute('data-window') === '7d' ? '7d' : '5h';
+            if ((!pool || bPool === pool) && bWin === win) {
+                applyPinBaselineState(b, desiredPinned);
+            }
+        }
+        if (errMsg) {
+            announcePolite(errMsg);
+        }
+    }
+
     function applyAgyCalibrateReply(payload: Record<string, unknown> | null): void {
         const btn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
         const statusEl = byId('agyUsageCalibrateStatus');
@@ -2622,6 +2661,9 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     : null;
                 flashCopyButton(actionBtn);
             }
+        }
+        if (msg.command === 'pinQuotaCapBaselineResult' || msg.type === 'pinQuotaCapBaselineResult') {
+            applyPinQuotaCapReply(msg);
         }
         if (msg.command === 'calibrateAgyUsageResult' || msg.command === 'agyUsageResult' || msg.type === 'calibrateAgyUsageResult') {
             applyAgyCalibrateReply(msg);
@@ -3906,22 +3948,32 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const winAttr = pinCapBtn.getAttribute('data-window') === '7d' ? '7d' : '5h';
             if (!pool) { return; }
             pinCapBtn.disabled = true;
+            const prevPinned = cmd === 'unpinQuotaCapBaseline';
             const nextPinned = cmd === 'pinQuotaCapBaseline';
-            const applyPinDone = (ok: boolean) => {
-                pinCapBtn.disabled = false;
-                if (!ok) { return; }
-                pinCapBtn.setAttribute('data-action', nextPinned ? 'unpinQuotaCapBaseline' : 'pinQuotaCapBaseline');
-                pinCapBtn.setAttribute('aria-pressed', String(nextPinned));
-                pinCapBtn.classList.toggle('is-pinned', nextPinned);
-                setBtnLabel(pinCapBtn, nextPinned ? (extraStrings.unpinBaselineText || 'Unpin Baseline') : (extraStrings.pinBaselineText || 'Pin Baseline'));
-                announcePolite(nextPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText));
-            };
             sendBridgeOrPost({ command: cmd, type: cmd, pool, window: winAttr }, (payload) => {
-                applyPinDone(!payload || payload.ok !== false);
+                if (payload && payload.ok !== false) {
+                    applyPinBaselineState(
+                        pinCapBtn,
+                        nextPinned,
+                        nextPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText),
+                    );
+                } else {
+                    applyPinBaselineState(
+                        pinCapBtn,
+                        prevPinned,
+                        String(payload?.error || payload?.errorMessage || a11yStrings.settingsSaveFailed || 'Failed to update baseline'),
+                    );
+                }
             }, () => {
-                pinCapBtn.disabled = false;
+                applyPinBaselineState(pinCapBtn, prevPinned);
             }, () => {
-                applyPinDone(true);
+                pinCapBtn.setAttribute('data-pin-pending', 'true');
+                applyPinBaselineState(
+                    pinCapBtn,
+                    nextPinned,
+                    nextPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText),
+                );
+                pinCapBtn.setAttribute('data-pin-pending', 'true');
             });
             return;
         }

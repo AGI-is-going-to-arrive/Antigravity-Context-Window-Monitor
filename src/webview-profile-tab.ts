@@ -2,8 +2,21 @@
 
 import { currentAICredits } from './account-credits';
 import type { CurrencyCode, CurrencyInput } from './core/currency';
-import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
-import { formatNumber, getLanguage, t, tBi, tHtml } from './i18n-core';
+import {
+    QUOTA_CAP_DISCLAIMER_EN,
+    QUOTA_CAP_DISCLAIMER_ZH,
+    type QuotaCapEstimator,
+    type QuotaCapPersistedState,
+} from './core/quota-cap-estimator';
+import {
+    formatNumber,
+    formatQuotaCapProvenanceLabel,
+    formatQuotaCapValueText,
+    getLanguage,
+    t,
+    tBi,
+    tHtml,
+} from './i18n-core';
 import {
     buildQuotaCapUiSummary,
     formatQuotaWindowPercent,
@@ -129,25 +142,35 @@ function buildModelTagRichTipAttrs(
             `${targetLabel} 的目录标签。`,
         ],
     };
+    const tagZhMap: Record<string, string> = {
+        New: '新模型',
+        Notice: '提示',
+        Fast: '高速',
+        Preview: '预览',
+        Beta: '测试版',
+        'Limited time': '限时',
+    };
+    const tagEn = rawTitle;
+    const tagZh = Object.hasOwn(tagZhMap, rawTitle) ? tagZhMap[rawTitle] : rawTitle;
     const fallback = Object.hasOwn(defaults, rawTitle) ? defaults[rawTitle] : undefined;
     if (desc) {
         const metaEn = rawTitle === 'Notice'
             ? `Official catalog notice for ${targetLabel}.`
-            : `Reported catalog note for ${targetLabel} (${rawTitle}).`;
+            : `Reported catalog note for ${targetLabel} (${tagEn}).`;
         const metaZh = rawTitle === 'Notice'
             ? `${targetLabel} 的官方目录提示。`
-            : `${targetLabel} 的目录附加说明（${tag.plain}）。`;
+            : `${targetLabel} 的目录附加说明（${tagZh}）。`;
         return ` data-popover-key="${esc(key)}" data-tip-title="${esc(tag.plain)}" data-tip-body="${esc(desc)}" data-tip-meta="${esc(tBi(metaEn, metaZh))}"`;
     }
     if (fallback) {
-        return richTipAttrs(key, tag.plain, tag.plain, fallback[0], fallback[1], fallback[2], fallback[3]);
+        return richTipAttrs(key, tagEn, tagZh, fallback[0], fallback[1], fallback[2], fallback[3]);
     }
     return richTipAttrs(
         key,
-        tag.plain,
-        tag.plain,
+        tagEn,
+        tagZh,
         `Catalog tag "${rawTitle}" reported for ${targetLabel}.`,
-        `${targetLabel} 在模型目录中附带的「${rawTitle}」标签。`,
+        `${targetLabel} 在模型目录中附带的「${tagZh}」标签。`,
     );
 }
 
@@ -462,6 +485,12 @@ function renderDualWindowBar(
     const barTone = remPct === null ? '' : remPct <= 20 ? 'is-attention' : remPct < 50 ? 'is-warn' : 'is-healthy';
     const barColor = remPct === null ? '' : remPct <= 20 ? 'var(--ed-danger-fill)'
         : remPct < 50 ? 'var(--ed-warn-fill)' : 'var(--ed-good-fill)';
+    const pctEn = proj.isUnavailable
+        ? 'Unknown'
+        : `${formatProjectedPct(dispPct)} ${proj.directionLabelEn}`;
+    const pctZh = proj.isUnavailable
+        ? '未知'
+        : `${formatProjectedPct(dispPct)} ${proj.directionLabelZh}`;
     const pctPlain = proj.isUnavailable
         ? tBi('Unknown', '未知')
         : `${formatProjectedPct(dispPct)} ${tBi(proj.directionLabelEn, proj.directionLabelZh)}`;
@@ -473,21 +502,26 @@ function renderDualWindowBar(
         ? `${tBiHtml('Reset', '重置')} ${esc(quotaResetLabel(win.resetTime))}`
         : tBiHtml('Reset time unavailable', '暂无重置时间');
     const bothWinEn = poolCap
-        ? `Both 5h and 7d rolling windows apply. ${poolCap.fullDisclaimerText}`
+        ? `Both 5h and 7d rolling windows apply. ${QUOTA_CAP_DISCLAIMER_EN}`
         : 'Both 5h and 7d rolling windows apply; whichever hits 0% remaining pauses this pool.';
     const bothWinZh = poolCap
-        ? `5h 与 7d 双窗口同时生效。${poolCap.fullDisclaimerText}`
+        ? `5h 与 7d 双窗口同时生效。${QUOTA_CAP_DISCLAIMER_ZH}`
         : '5h 与 7d 双窗口同时生效，任一归零即暂停。';
-    const capSuffixEn = winCap
-        ? ` · ${winCap.valueText} (${winCap.provenanceLabel}${winCap.projection.pairedBurnFraction > 0 ? `, Δ ${winCap.pairedCostFormatted}/${winCap.pairedBurnPctText}` : ''})`
+    const deltaSuffix = winCap && winCap.projection.pairedBurnFraction > 0
+        ? `, Δ ${winCap.pairedCostFormatted}/${winCap.pairedBurnPctText}`
         : '';
-    const capSuffixZh = capSuffixEn;
+    const capSuffixEn = winCap
+        ? ` · ${formatQuotaCapValueText(winCap.projection, { lang: 'en' })} (${formatQuotaCapProvenanceLabel(winCap.projection.provenance, winCap.projection.confidence, 'en')}${deltaSuffix})`
+        : '';
+    const capSuffixZh = winCap
+        ? ` · ${formatQuotaCapValueText(winCap.projection, { lang: 'zh' })}（${formatQuotaCapProvenanceLabel(winCap.projection.provenance, winCap.projection.confidence, 'zh')}${deltaSuffix}）`
+        : '';
     const winTip = richTipAttrs(
         `${scopePrefix}-win-${slugKey(groupKey)}-${kind === '5h' ? '5h' : 'weekly'}`,
         `${groupLabel} · ${horizon} (${proj.directionLabelEn})`,
         `${groupLabel} · ${horizon} 配额窗口（${proj.directionLabelZh}）`,
-        `${kind === '5h' ? 'Short-term 5h' : 'Weekly 7d'} shared quota (${pctPlain}) for ${groupLabel}.${capSuffixEn}`,
-        `${groupLabel} 配额池共用的 ${horizon} 配额（${pctPlain}）。${capSuffixZh}`,
+        `${kind === '5h' ? 'Short-term 5h' : 'Weekly 7d'} shared quota (${pctEn}) for ${groupLabel}.${capSuffixEn}`,
+        `${groupLabel} 配额池共用的 ${horizon} 配额（${pctZh}）。${capSuffixZh}`,
         bothWinEn,
         bothWinZh,
     );

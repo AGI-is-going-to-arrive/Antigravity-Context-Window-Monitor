@@ -166,12 +166,13 @@ export interface FormattedDateTimeParts {
     full: string;
 }
 
-/** Parse ISO timestamp into local `YYYY-MM-DD` and `HH:mm:ss` parts (`null` when empty or invalid). */
+/** Parse ISO timestamp into local `YYYY-MM-DD` and `HH:mm:ss` parts (`null` when empty, invalid, or pre-2000/epoch-0). */
 export function formatDateTimeParts(iso: string): FormattedDateTimeParts | null {
     if (!iso) { return null; }
     try {
         const d = new Date(iso);
-        if (isNaN(d.getTime())) { return null; }
+        const ms = d.getTime();
+        if (isNaN(ms) || ms <= 0 || d.getUTCFullYear() < 2000) { return null; }
         const p = (n: number) => n.toString().padStart(2, '0');
         const date = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
         const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
@@ -181,14 +182,32 @@ export function formatDateTimeParts(iso: string): FormattedDateTimeParts | null 
     }
 }
 
-/** Format ISO timestamp to full `YYYY-MM-DD HH:mm:ss` (local timezone). */
-export function formatFullDateTime(iso: string): string {
-    if (!iso) { return '—'; }
-    const parts = formatDateTimeParts(iso);
-    return parts ? parts.full : esc(iso);
+function isPre2000ValidDate(iso: string): boolean {
+    if (!iso) { return false; }
+    try {
+        const d = new Date(iso);
+        const ms = d.getTime();
+        return !isNaN(ms) && (ms <= 0 || d.getUTCFullYear() < 2000);
+    } catch {
+        return false;
+    }
 }
 
-/** Format ISO timestamp to `YYYY-MM-DD HH:mm` (local timezone, empty string on empty/invalid). */
+/**
+ * Format ISO timestamp to full `YYYY-MM-DD HH:mm:ss` (local timezone).
+ * Rejects epoch-0 / pre-2000 timestamps as `'—'`.
+ * Pass `{ escapeInvalid: false }` when feeding plain-text sinks like `richTipAttrs`
+ * that escape attributes themselves so `<` is never double-escaped into `&amp;lt;`.
+ */
+export function formatFullDateTime(iso: string, options?: { escapeInvalid?: boolean }): string {
+    if (!iso) { return '—'; }
+    const parts = formatDateTimeParts(iso);
+    if (parts) { return parts.full; }
+    if (isPre2000ValidDate(iso)) { return '—'; }
+    return options?.escapeInvalid === false ? iso : esc(iso);
+}
+
+/** Format ISO timestamp to `YYYY-MM-DD HH:mm` (local timezone, empty string on empty/invalid/epoch-0). */
 export function formatFullDateMinute(iso: string): string {
     const parts = formatDateTimeParts(iso);
     return parts ? `${parts.date} ${parts.time.slice(0, 5)}` : '';
@@ -199,7 +218,9 @@ export function formatTime(iso: string): string {
     if (!iso) { return '—'; }
     try {
         const d = new Date(iso);
-        if (isNaN(d.getTime())) { return esc(iso); }
+        const ms = d.getTime();
+        if (isNaN(ms)) { return esc(iso); }
+        if (ms <= 0 || d.getUTCFullYear() < 2000) { return '—'; }
         const p = (n: number) => n.toString().padStart(2, '0');
         return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     } catch { return esc(iso); }
@@ -210,7 +231,9 @@ export function formatShortTime(iso: string): string {
     if (!iso) { return '—'; }
     try {
         const d = new Date(iso);
-        if (isNaN(d.getTime())) { return iso; }
+        const ms = d.getTime();
+        if (isNaN(ms)) { return iso; }
+        if (ms <= 0 || d.getUTCFullYear() < 2000) { return '—'; }
         const p = (n: number) => n.toString().padStart(2, '0');
         return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     } catch { return iso; }

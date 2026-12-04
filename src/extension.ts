@@ -106,6 +106,7 @@ import {
     type AgyUsageRunResult,
 } from './core/agy-usage-cli';
 import {
+    normalizeQuotaCapAccount,
     QuotaCapEstimator,
     type QuotaCapWindow,
 } from './core/quota-cap-estimator';
@@ -126,6 +127,7 @@ import {
 } from './ide-panel-types';
 export { OPEN_VSX_EXTENSION_URL };
 import {
+    getOpaqueAccountHandle,
     showMonitorPanel,
     refreshMonitorPanelLanguage,
     updateMonitorPanel,
@@ -589,6 +591,7 @@ let ideEnableAgyAutoFallbackOverride: boolean | undefined = undefined;
 let lsQuotaSummaryAvailable = false;
 let lastIdeAgyAccountVerified: boolean | undefined = undefined;
 let lastIdeAgySource: 'manual' | 'auto_fallback' | null = null;
+let unverifiedIdeCliQuotaSummary: UserQuotaSummary | null = null;
 
 export function setIdeAgyUsageRunnerForTesting(
     runner: AgyUsageCliRunner | null,
@@ -2376,9 +2379,9 @@ function bindIdePanelHostBridge(): void {
         pinQuotaCapBaseline: pinIdeQuotaCapBaseline,
         unpinQuotaCapBaseline: unpinIdeQuotaCapBaseline,
         calibrateAgyUsage: calibrateIdeAgyUsage,
-        getQuotaCapSummary: (opts) => getIdeQuotaCapSummary(opts),
-        getAgyUsageCliStatus: () => buildIdeAgyUsageCliUiStatus(),
-        getLatestQuotaSummary: () => cachedQuotaSummary,
+        getQuotaCapSummary: (opts) => (disposed ? null : getIdeQuotaCapSummary(opts)),
+        getAgyUsageCliStatus: (opts) => buildIdeAgyUsageCliUiStatus(Date.now(), opts?.privacyMasked ?? true),
+        getLatestQuotaSummary: () => cachedQuotaSummary ?? (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable ? unverifiedIdeCliQuotaSummary : null),
     });
     registerIdeV118HostHooks({
         getWeeklyQuotaRunways: () => ({ ...lastWeeklyQuotaRunways }),
@@ -2656,6 +2659,7 @@ export function invalidateLiveModelMetadata(): void {
     auxMetadataConsecutiveFailures = 0;
     cachedOrchestratorSettings = null;
     cachedQuotaSummary = null;
+    unverifiedIdeCliQuotaSummary = null;
     lsQuotaSummaryAvailable = false;
     lastContextBreakdown = null;
     lastContextBreakdownKey = '';
@@ -3082,50 +3086,114 @@ function getIdeKnownAccountCount(): number {
     });
 }
 
-function resolveIdeEffectiveShowQuotaValue(): {
+export function resolveIdeEffectiveShowQuotaValue(): {
     panelShowQuotaValue: boolean;
     statusBarShowQuotaValue: boolean;
 } {
     const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
     const panelVal = Boolean(sharedAppSettings.showQuotaValue || cfg.get<boolean>('showQuotaValue', false));
-    const barVal = Boolean(
-        panelVal
-        || sharedAppSettings.statusBarShowQuotaValue
-        || sharedAppSettings.statusbarShowQuotaValue
-        || cfg.get<boolean>('statusBar.showQuotaValue', false),
-    );
+    const barInspect = typeof cfg.inspect === 'function'
+        ? cfg.inspect<boolean>('statusBar.showQuotaValue')
+        : undefined;
+    const explicitBarSetting = barInspect
+        ? (barInspect.workspaceFolderValue
+            ?? barInspect.workspaceValue
+            ?? barInspect.globalValue)
+        : undefined;
+    const barVal = typeof explicitBarSetting === 'boolean'
+        ? explicitBarSetting
+        : Boolean(
+            panelVal
+            || sharedAppSettings.statusBarShowQuotaValue
+            || sharedAppSettings.statusbarShowQuotaValue
+            || cfg.get<boolean>('statusBar.showQuotaValue', false),
+        );
     return { panelShowQuotaValue: panelVal, statusBarShowQuotaValue: barVal };
 }
 
-function buildIdeAgyUsageCliUiStatus(nowMs = Date.now()): Partial<AgyUsageCliUiStatus> {
-    return buildAgyUsageCliUiStatusFromRunner(ideAgyUsageRunner.getStatus(nowMs), {
+function redactIdeTextForPrivacy(raw: string): string {
+    if (!raw) { return raw; }
+    let out = raw;
+    const knownEmails = new Set<string>();
+    if (cachedUserInfo?.email) { knownEmails.add(cachedUserInfo.email); }
+    if (currentAccountEmail) { knownEmails.add(currentAccountEmail); }
+    for (const k of accountSnapshots.keys()) { knownEmails.add(k); }
+    for (const k of Object.keys(billingDaysMap)) { knownEmails.add(k); }
+    for (const email of [...knownEmails].sort((a, b) => b.length - a.length)) {
+        if (!email) { continue; }
+        const handle = getOpaqueAccountHandle(email);
+        const escaped = email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        out = out.replace(new RegExp(escaped, 'gi'), () => handle);
+    }
+    out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, (m) => getOpaqueAccountHandle(m));
+    if (cachedUserInfo?.name && cachedUserInfo.name.length >= 2) {
+        const escapedName = cachedUserInfo.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        out = out.replace(new RegExp(escapedName, 'g'), '[redacted]');
+    }
+    return out;
+}
+
+function buildIdeAgyUsageCliUiStatus(nowMs = Date.now(), privacyMasked = true): Partial<AgyUsageCliUiStatus> {
+    const raw = buildAgyUsageCliUiStatusFromRunner(ideAgyUsageRunner.getStatus(nowMs), {
         accountVerified: lastIdeAgyAccountVerified,
         source: lastIdeAgySource,
     });
+    if (!privacyMasked) {
+        return raw;
+    }
+    return {
+        ...raw,
+        lastError: typeof raw.lastError === 'string' && raw.lastError
+            ? redactIdeTextForPrivacy(raw.lastError)
+            : raw.lastError,
+    };
+}
+
+export function resolveIdeQuotaCapAccountKey(explicitAccount?: string | null): string {
+    const trimmed = (explicitAccount ?? '').trim();
+    if (trimmed) {
+        return trimmed;
+    }
+    const activeEmail = (cachedUserInfo?.email || currentAccountEmail || '').trim();
+    if (activeEmail) {
+        return activeEmail;
+    }
+    if (getIdeKnownAccountCount() === 0 && (lastIdeAgyAccountVerified === false || unverifiedIdeCliQuotaSummary !== null)) {
+        return UNVERIFIED_CLI_ACCOUNT_KEY;
+    }
+    return 'default';
 }
 
 function observeIdeQuotaCaps(
     nowMs = Date.now(),
     overrideOpts?: {
         account?: string | null;
+        configs?: readonly ModelConfig[];
         quotaSummary?: UserQuotaSummary | null;
         includeAccountCalls?: boolean;
     },
 ): boolean {
-    const account = overrideOpts?.account ?? (cachedUserInfo?.email || currentAccountEmail || 'default');
-    const quotaSummary = overrideOpts?.quotaSummary !== undefined ? overrideOpts.quotaSummary : cachedQuotaSummary;
+    const account = overrideOpts?.account !== undefined && overrideOpts.account !== null && overrideOpts.account.trim()
+        ? overrideOpts.account.trim()
+        : resolveIdeQuotaCapAccountKey(overrideOpts?.account);
+    const configs = overrideOpts?.configs !== undefined
+        ? overrideOpts.configs
+        : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? [] : cachedModelConfigs);
+    const quotaSummary = overrideOpts?.quotaSummary !== undefined
+        ? overrideOpts.quotaSummary
+        : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? unverifiedIdeCliQuotaSummary : cachedQuotaSummary);
     const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary() : lastGMSummary;
     const observed = observeQuotaCapFromTelemetry({
         estimator: quotaCapCoordinator.estimator,
         account,
-        configs: cachedModelConfigs,
+        configs,
         quotaSummary,
         activeModelId: currentUsage?.model,
         dailyLedger: typeof dailyLedger !== 'undefined' ? dailyLedger : null,
         gmSummary,
         customPricing: typeof pricingStore !== 'undefined' ? pricingStore.getCustom() : {},
         orchestratorPricingMode: sharedAppSettings.orchestratorPricingMode,
-        includeAccountCalls: overrideOpts?.includeAccountCalls,
+        includeAccountCalls: overrideOpts?.includeAccountCalls ?? (account !== UNVERIFIED_CLI_ACCOUNT_KEY),
         nowMs,
     });
     quotaCapCoordinator.persistIfDirty(durableState);
@@ -3140,13 +3208,12 @@ export function getIdeQuotaCapSummary(options?: {
     const nowMs = options?.nowMs ?? Date.now();
     const privacyMasked = options?.privacyMasked ?? true;
     const { panelShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
-    const activeEmail = (cachedUserInfo?.email || currentAccountEmail || '').trim();
-    const account = activeEmail
-        || (getIdeKnownAccountCount() === 0 && lastIdeAgyAccountVerified === false ? UNVERIFIED_CLI_ACCOUNT_KEY : 'default');
+    const account = resolveIdeQuotaCapAccountKey();
+    const isUnverifiedCli = account === UNVERIFIED_CLI_ACCOUNT_KEY;
     const built = buildQuotaCapUiSummary(quotaCapCoordinator.estimator, {
         account,
-        configs: cachedModelConfigs,
-        quotaSummary: cachedQuotaSummary,
+        configs: isUnverifiedCli ? [] : cachedModelConfigs,
+        quotaSummary: isUnverifiedCli ? unverifiedIdeCliQuotaSummary : cachedQuotaSummary,
         displayCurrency: {
             code: sharedAppSettings.displayCurrency,
             ...(sharedAppSettings.customFxRate !== null && sharedAppSettings.customFxRate > 0
@@ -3166,12 +3233,49 @@ export function getIdeQuotaCapSummary(options?: {
         isCustomModelActive: isCustomModel(currentUsage?.model, currentUsage?.modelDisplayName),
         language: sharedAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
         primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
-        agyUsageCliStatus: buildIdeAgyUsageCliUiStatus(nowMs),
+        agyUsageCliStatus: buildIdeAgyUsageCliUiStatus(nowMs, privacyMasked),
     });
-    return privacyMasked ? redactQuotaCapSummaryForPrivacy(built) : built;
+    if (!privacyMasked) {
+        return built;
+    }
+    const isRealAcct = account !== 'default' && account !== UNVERIFIED_CLI_ACCOUNT_KEY;
+    return redactQuotaCapSummaryForPrivacy(built, {
+        accountHandle: isRealAcct ? getOpaqueAccountHandle(account) : account,
+        redactFn: redactIdeTextForPrivacy,
+    });
 }
 
-function applyIdeAgyUsageResult(res: AgyUsageRunResult, nowMs = Date.now()): void {
+function isIdeAgyLaunchStale(
+    launchMeta: { launchAccount: string; lsGeneration: number } | undefined,
+    trigger: 'manual' | 'auto_fallback',
+): boolean {
+    if (!launchMeta) {
+        return false;
+    }
+    if (launchMeta.lsGeneration !== modelMetadataGeneration) {
+        return true;
+    }
+    const currentAcct = (cachedUserInfo?.email || currentAccountEmail || '').trim();
+    if (Boolean(launchMeta.launchAccount) !== Boolean(currentAcct)) {
+        return true;
+    }
+    if (launchMeta.launchAccount && normalizeQuotaCapAccount(launchMeta.launchAccount) !== normalizeQuotaCapAccount(currentAcct)) {
+        return true;
+    }
+    if (trigger === 'auto_fallback' && lsQuotaSummaryAvailable) {
+        return true;
+    }
+    return false;
+}
+
+function applyIdeAgyUsageResult(
+    res: AgyUsageRunResult,
+    nowMs = Date.now(),
+    launchMeta?: { launchAccount: string; lsGeneration: number },
+): boolean {
+    if (isIdeAgyLaunchStale(launchMeta, res.trigger)) {
+        return false;
+    }
     lastIdeAgyAccountVerified = res.accountVerified;
     lastIdeAgySource = res.trigger;
     if (res.ok && res.summary) {
@@ -3192,14 +3296,14 @@ function applyIdeAgyUsageResult(res: AgyUsageRunResult, nowMs = Date.now()): voi
                 statusBar.setQuotaRunways(getCurrentQuotaRunways());
             }
         } else {
-            if (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable) {
-                cachedQuotaSummary = res.summary;
-                if (typeof statusBar !== 'undefined') {
-                    statusBar.setQuotaSummary(res.summary);
-                }
+            // Keep unverified CLI quota strictly separate from verified LS `cachedQuotaSummary`
+            unverifiedIdeCliQuotaSummary = res.summary;
+            if (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable && typeof statusBar !== 'undefined') {
+                statusBar.setQuotaSummary(res.summary);
             }
             observeIdeQuotaCaps(nowMs, {
                 account: UNVERIFIED_CLI_ACCOUNT_KEY,
+                configs: [],
                 quotaSummary: res.summary,
                 includeAccountCalls: false,
             });
@@ -3209,6 +3313,7 @@ function applyIdeAgyUsageResult(res: AgyUsageRunResult, nowMs = Date.now()): voi
             updateMonitorPanel(makePanelPayload());
         }
     }
+    return true;
 }
 
 function maybeTriggerIdeAutoAgyUsageFallback(nowMs = Date.now()): void {
@@ -3221,30 +3326,57 @@ function maybeTriggerIdeAutoAgyUsageFallback(nowMs = Date.now()): void {
     if (ideAgyUsageRunner.isRunning() || ideAgyUsageRunner.getStatus(nowMs).autoCooldownRemainingMs > 0) {
         return;
     }
+    const launchAccount = (cachedUserInfo?.email || currentAccountEmail || '').trim();
+    const lsGeneration = modelMetadataGeneration;
     void ideAgyUsageRunner.run({
         trigger: 'auto_fallback',
         nowMs,
-        activeAccountEmail: cachedUserInfo?.email || currentAccountEmail || null,
+        activeAccountEmail: launchAccount || null,
         knownAccountCount: getIdeKnownAccountCount(),
         signal: abortController.signal,
     }).then((res) => {
         if (!disposed) {
-            applyIdeAgyUsageResult(res, Date.now());
+            applyIdeAgyUsageResult(res, Date.now(), { launchAccount, lsGeneration });
         }
     }).catch(() => {});
 }
 
-export async function calibrateIdeAgyUsage(): Promise<CalibrateAgyUsageActionPayload> {
+export async function calibrateIdeAgyUsage(options?: {
+    privacyMasked?: boolean;
+    accountHandle?: string;
+    redactFn?: (text: string) => string;
+}): Promise<CalibrateAgyUsageActionPayload> {
     const nowMs = Date.now();
+    const launchAccount = (cachedUserInfo?.email || currentAccountEmail || '').trim();
+    const lsGeneration = modelMetadataGeneration;
     const res = await ideAgyUsageRunner.run({
         trigger: 'manual',
         nowMs,
-        activeAccountEmail: cachedUserInfo?.email || currentAccountEmail || null,
+        activeAccountEmail: launchAccount || null,
         knownAccountCount: getIdeKnownAccountCount(),
         signal: abortController.signal,
     });
-    applyIdeAgyUsageResult(res, Date.now());
-    return formatCalibrateAgyUsageActionPayload(res);
+    const applied = applyIdeAgyUsageResult(res, Date.now(), { launchAccount, lsGeneration });
+    const effectiveRes: AgyUsageRunResult = applied
+        ? res
+        : {
+            ...res,
+            ok: false,
+            status: 'aborted',
+            summary: null,
+            errorMessage: 'Discarded stale agy usage calibration after account or backend change.',
+        };
+    const privacyMasked = options?.privacyMasked ?? true;
+    const isRealAcct = Boolean(
+        effectiveRes.estimatorAccountKey
+        && effectiveRes.estimatorAccountKey !== 'default'
+        && effectiveRes.estimatorAccountKey !== UNVERIFIED_CLI_ACCOUNT_KEY,
+    );
+    return formatCalibrateAgyUsageActionPayload(effectiveRes, {
+        privacyMasked,
+        accountHandle: options?.accountHandle ?? (isRealAcct ? getOpaqueAccountHandle(effectiveRes.estimatorAccountKey) : undefined),
+        redactFn: options?.redactFn ?? redactIdeTextForPrivacy,
+    });
 }
 
 export async function pinIdeQuotaCapBaseline(
@@ -3256,8 +3388,8 @@ export async function pinIdeQuotaCapBaseline(
     if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
     const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
     const nowMs = Date.now();
-    observeIdeQuotaCaps(nowMs);
-    const account = cachedUserInfo?.email || currentAccountEmail || 'default';
+    const account = resolveIdeQuotaCapAccountKey();
+    observeIdeQuotaCaps(nowMs, { account });
     const pinned = quotaCapCoordinator.pinBaseline({
         account,
         pool: cleanPool,
@@ -3285,7 +3417,7 @@ export async function unpinIdeQuotaCapBaseline(
     const cleanPool = pool.trim().toLowerCase();
     if (!cleanPool) { return { ok: false, error: 'Missing quota pool' }; }
     const win: QuotaCapWindow = window === '7d' ? '7d' : '5h';
-    const account = cachedUserInfo?.email || currentAccountEmail || 'default';
+    const account = resolveIdeQuotaCapAccountKey();
     quotaCapCoordinator.unpinBaseline({
         account,
         pool: cleanPool,
@@ -3355,7 +3487,7 @@ function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
         customPricing: pricingStore.getCustom(),
         ledgerSettled: dailyLedger.getSettledEntries(),
         orchestratorSettings: cachedOrchestratorSettings,
-        quotaSummary: cachedQuotaSummary,
+        quotaSummary: cachedQuotaSummary ?? (getIdeKnownAccountCount() === 0 && !lsQuotaSummaryAvailable ? unverifiedIdeCliQuotaSummary : null),
         todayCostUsd: costs.todayCostUsd > 0 ? costs.todayCostUsd : undefined,
         sessionCostUsd: costs.sessionCostUsd > 0 ? costs.sessionCostUsd : undefined,
         contextBreakdown: lastContextBreakdown,
@@ -3483,7 +3615,7 @@ export function applyLiveModelStatus(
         updateQuota: (configs, email) => {
             quotaTracker.processUpdate(configs, buildUsedModelIds(email), email);
             recordQuotaRunwaysFromState(configs, cachedQuotaSummary);
-            observeIdeQuotaCaps();
+            observeIdeQuotaCaps(Date.now(), email ? { account: email } : undefined);
             if (typeof statusBar !== 'undefined') {
                 statusBar.setQuotaRunways(getCurrentQuotaRunways());
                 statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
@@ -3497,6 +3629,9 @@ export function applyLiveModelStatus(
     updateModelDisplayNames(fullStatus.configs, { authoritative: true });
     handlers.replaceConfigs(fullStatus.configs);
     if (fullStatus.userInfo?.email) { handlers.switchAccount(fullStatus.userInfo.email); }
+    if (fullStatus.userInfo) {
+        cachedUserInfo = fullStatus.userInfo;
+    }
     handlers.updateQuota(fullStatus.configs, fullStatus.userInfo?.email);
     return true;
 }
@@ -3524,7 +3659,7 @@ function buildUsedModelIds(email?: string): Set<string> {
 const RESET_TIME_TURNOVER_MIN_JUMP_MS = 10 * 60 * 1000;
 
 /**
- * resetTime 会在同一周期内轻微漂移，不能把“任何变化”都当成真正的额度重置。
+ * resetTime 会在同一周期内轻微漂移，不能把“任何变化”都当成真正的配额重置。
  * 只有旧 resetTime 已经过期，且新的 resetTime 重新跳回未来并明显大于旧值时，
  * 才认为发生了新周期切换。
  */
@@ -3918,7 +4053,7 @@ function baselineExpiredPoolsForAccount(email: string): void {
         vscode.window.showInformationMessage(
             tBi(
                 `✅ ${displayName}: ${modelNames}${extra} quota has reset. You can switch to this account now.`,
-                `✅ ${displayName}: ${modelNames}${extra} 额度已重置，可以切换到该账号了。`,
+                `✅ ${displayName}: ${modelNames}${extra} 配额已重置，可以切换到该账号了。`,
             ),
             openMonitorLabel,
         ).then(choice => {
@@ -4099,6 +4234,7 @@ export function activate(context: vscode.ExtensionContext): void {
     lsQuotaSummaryAvailable = false;
     lastIdeAgyAccountVerified = undefined;
     lastIdeAgySource = null;
+    unverifiedIdeCliQuotaSummary = null;
 
     // Inject durable state into webview-panel for zoom persistence
     setPanelDurableState(durableFileGlobalState);
@@ -4701,6 +4837,7 @@ export async function deactivate(): Promise<void> {
     cachedUserInfo = null;
     cachedModelConfigs = [];
     currentAccountEmail = '';
+    unverifiedIdeCliQuotaSummary = null;
     accountSnapshots.clear();
     billingDaysMap = {};
     lastGMSummary = null;
@@ -5957,7 +6094,7 @@ function checkQuotaNotification(configs: import('./models').ModelConfig[]): void
                 vscode.window.showWarningMessage(
                     tBi(
                         `⚠ ${names} quota low: ${pct}% remaining`,
-                        `⚠ ${names} 额度偏低：剩余 ${pct}%`,
+                        `⚠ ${names} 配额偏低：剩余 ${pct}%`,
                     ),
                     openMonitorLabel,
                 ).then(choice => {
@@ -6045,7 +6182,7 @@ function checkCachedAccountResets(): void {
             vscode.window.showInformationMessage(
                 tBi(
                     `✅ ${displayName}: ${modelNames}${extra} quota has reset. You can switch to this account now.`,
-                    `✅ ${displayName}: ${modelNames}${extra} 额度已重置，可以切换到该账号了。`,
+                    `✅ ${displayName}: ${modelNames}${extra} 配额已重置，可以切换到该账号了。`,
                 ),
                 openMonitorLabel,
             ).then(choice => {

@@ -36,7 +36,12 @@ import {
     type QuotaCapUiSummary,
 } from './monitor-overview';
 import { QuotaCapEstimator, type QuotaCapPersistedState } from './core/quota-cap-estimator';
-import { buildContextReportQuotaCapLines } from './core/quota-cap-runtime';
+import { UNVERIFIED_CLI_ACCOUNT_KEY } from './core/agy-usage-cli';
+import {
+    buildContextReportQuotaCapLines,
+    redactQuotaCapSummaryForPrivacy,
+    type CalibrateAgyUsageActionPayload,
+} from './core/quota-cap-runtime';
 import { isUpdateAvailableForVersion, type AppSettings, type StateBucket } from './durable-state';
 import {
     formatContextTextReport,
@@ -72,9 +77,6 @@ import {
 } from './webview-calendar-tab';
 import { toLocalDateKey } from './daily-archival';
 import {
-    buildCalendarExportCsv,
-    buildCalendarExportJson,
-    buildCalendarExportMarkdown,
     normalizeSubscriptionPlanId,
     type CliDailyUsageRecord,
     type SubscriptionConfig,
@@ -1765,6 +1767,73 @@ function buildIdeSubscriptionConfig(docSettings: MonitorDocumentSettings): Subsc
     };
 }
 
+function resolvePanelQuotaCapSummary(
+    docSettings: MonitorDocumentSettings,
+    nowMs = Date.now(),
+    redactPrivacy = panelPrivacyMasked,
+): QuotaCapUiSummary | null {
+    const bridge = getIdePanelHostBridge();
+    const shared = bridge.getSharedAppSettings();
+    const effectiveAppSettings: AppSettings = lastAppSettings
+        ? { ...shared, ...lastAppSettings }
+        : shared;
+    const effectiveShowQuotaValue = Boolean(
+        effectiveAppSettings.showQuotaValue
+        ?? docSettings.showQuotaValue
+        ?? lastShowQuotaValue,
+    );
+    const resolvedIdeCliStatus = bridge.getAgyUsageCliStatus?.({ privacyMasked: redactPrivacy })
+        ?? lastAgyUsageCliStatus
+        ?? null;
+    const hostSum = bridge.getQuotaCapSummary?.({ privacyMasked: redactPrivacy }) ?? lastQuotaCapSummary;
+    if (hostSum) {
+        if (!redactPrivacy) {
+            return hostSum;
+        }
+        const acctHandle = lastUserInfo?.email ? getOpaqueAccountHandle(lastUserInfo.email) : undefined;
+        const pCtx = collectSensitiveContext();
+        return redactQuotaCapSummaryForPrivacy(hostSum, {
+            ...(acctHandle ? { accountHandle: acctHandle } : {}),
+            redactFn: (s) => scrubSensitiveText(s, pCtx),
+        });
+    }
+    if (lastQuotaCapEstimator) {
+        const rawAcct = lastUserInfo?.email
+            || (resolvedIdeCliStatus?.accountVerified === false ? UNVERIFIED_CLI_ACCOUNT_KEY : 'default');
+        const built = buildQuotaCapUiSummary(lastQuotaCapEstimator, {
+            account: rawAcct,
+            configs: lastConfigs,
+            quotaSummary: lastQuotaSummary,
+            displayCurrency: buildIdeCurrencyConfig(docSettings),
+            quotaWindowMode: effectiveAppSettings.quotaWindowMode ?? '5h',
+            quotaDirectionMode: effectiveAppSettings.quotaDirectionMode ?? 'remaining',
+            privacyMask: redactPrivacy,
+            privacyMasked: redactPrivacy,
+            showQuotaValue: effectiveShowQuotaValue,
+            isCustomModelActive: lastIsCustomModelActive,
+            language: effectiveAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
+            primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
+            agyUsageCliStatus: resolvedIdeCliStatus,
+        });
+        if (!redactPrivacy) {
+            return built;
+        }
+        const isReal = rawAcct !== 'default' && rawAcct !== UNVERIFIED_CLI_ACCOUNT_KEY;
+        const pCtx = collectSensitiveContext();
+        return redactQuotaCapSummaryForPrivacy(built, {
+            accountHandle: isReal ? getOpaqueAccountHandle(rawAcct) : rawAcct,
+            redactFn: (s) => scrubSensitiveText(s, pCtx),
+        });
+    }
+    if (!lastQuotaCapSummary || !redactPrivacy) {
+        return lastQuotaCapSummary;
+    }
+    const pCtx = collectSensitiveContext();
+    return redactQuotaCapSummaryForPrivacy(lastQuotaCapSummary, {
+        redactFn: (s) => scrubSensitiveText(s, pCtx),
+    });
+}
+
 function buildIdeCalendarOptions(
     docSettings: MonitorDocumentSettings,
     nowMs = Date.now(),
@@ -1784,6 +1853,7 @@ function buildIdeCalendarOptions(
             memberIds: g.memberIds.map(opaqueArchiveIdentity),
         }))
         : undefined;
+    const calQuotaCapSummary = resolvePanelQuotaCapSummary(docSettings, nowMs, redactPrivacy);
     return {
         liveLedger: {
             active: activeBuckets,
@@ -1800,6 +1870,8 @@ function buildIdeCalendarOptions(
         ...(calendarSelectedDate ? { selectedDate: calendarSelectedDate } : {}),
         currency: buildIdeCurrencyConfig(docSettings),
         subscription: buildIdeSubscriptionConfig(docSettings),
+        ...(calQuotaCapSummary ? { quotaCapSummary: calQuotaCapSummary } : {}),
+        privacyMasked: redactPrivacy,
         customPricing,
         now: nowMs,
     };
@@ -1889,7 +1961,11 @@ function cachePayload(p: PanelPayload): void {
     if ('windowSelectionState' in p) { lastWindowSelectionState = p.windowSelectionState ?? null; }
     if ('swarmTopology' in p) { lastSwarmTopology = p.swarmTopology ?? null; }
     if ('swarmGroupCost' in p) { lastSwarmGroupCost = p.swarmGroupCost ?? null; }
-    if ('quotaCapSummary' in p) { lastQuotaCapSummary = p.quotaCapSummary ?? null; }
+    if ('quotaCapSummary' in p) {
+        lastQuotaCapSummary = p.quotaCapSummary ?? null;
+    } else if ('quotaCapEstimator' in p) {
+        lastQuotaCapSummary = null;
+    }
     if ('quotaCapEstimator' in p) { lastQuotaCapEstimator = p.quotaCapEstimator ?? null; }
     if ('agyUsageCliStatus' in p) { lastAgyUsageCliStatus = p.agyUsageCliStatus ?? null; }
     if ('showQuotaValue' in p) { lastShowQuotaValue = p.showQuotaValue; }
@@ -2427,33 +2503,73 @@ export function showMonitorPanel(p: PanelPayload): void {
             const rawPool = typeof msg.pool === 'string' ? msg.pool.trim().toLowerCase() : '';
             const rawWin = typeof msg.window === 'string' ? msg.window.trim().toLowerCase() : '5h';
             const win: '5h' | '7d' = rawWin === '7d' || rawWin === 'weekly' ? '7d' : '5h';
-            if (!rawPool) { return; }
+            if (!rawPool) {
+                safePostMessage({
+                    command: 'pinQuotaCapBaselineResult',
+                    type: 'pinQuotaCapBaselineResult',
+                    action: msg.command,
+                    pool: rawPool,
+                    window: win,
+                    ok: false,
+                    pinned: msg.command === 'unpinQuotaCapBaseline',
+                    error: 'Missing quota pool',
+                });
+                return;
+            }
             const bridge = getIdePanelHostBridge();
             let ok = false;
+            let errText: string | undefined;
+            const fallbackAcct = lastUserInfo?.email
+                || (lastAgyUsageCliStatus?.accountVerified === false ? UNVERIFIED_CLI_ACCOUNT_KEY : 'default');
             if (msg.command === 'pinQuotaCapBaseline') {
                 if (bridge.pinQuotaCapBaseline) {
                     const res = await bridge.pinQuotaCapBaseline(rawPool, win, typeof msg.impliedCapUsd === 'number' ? msg.impliedCapUsd : undefined);
                     ok = res.ok;
+                    errText = res.error;
                 } else if (lastQuotaCapEstimator) {
                     const est = lastQuotaCapEstimator instanceof QuotaCapEstimator
                         ? lastQuotaCapEstimator
                         : QuotaCapEstimator.deserialize(lastQuotaCapEstimator);
-                    ok = Boolean(est.pinBaseline({ account: lastUserInfo?.email || 'default', pool: rawPool, window: win }));
+                    ok = Boolean(est.pinBaseline({
+                        account: fallbackAcct,
+                        pool: rawPool,
+                        window: win,
+                        ...(typeof msg.impliedCapUsd === 'number' ? { impliedCapUsd: msg.impliedCapUsd } : {}),
+                    }));
+                    if (!ok) { errText = 'No estimated quota cap available to pin yet'; }
                     lastQuotaCapEstimator = est;
+                } else {
+                    errText = 'No estimated quota cap available to pin yet';
                 }
             } else {
                 if (bridge.unpinQuotaCapBaseline) {
                     const res = await bridge.unpinQuotaCapBaseline(rawPool, win);
                     ok = res.ok;
+                    errText = res.error;
                 } else if (lastQuotaCapEstimator) {
                     const est = lastQuotaCapEstimator instanceof QuotaCapEstimator
                         ? lastQuotaCapEstimator
                         : QuotaCapEstimator.deserialize(lastQuotaCapEstimator);
-                    est.unpinBaseline({ account: lastUserInfo?.email || 'default', pool: rawPool, window: win });
+                    est.unpinBaseline({ account: fallbackAcct, pool: rawPool, window: win });
                     lastQuotaCapEstimator = est;
                     ok = true;
+                } else {
+                    errText = 'Quota cap estimator unavailable';
                 }
             }
+            const safeErr = errText
+                ? (panelPrivacyMasked ? scrubSensitiveText(errText, collectSensitiveContext()) : errText)
+                : undefined;
+            safePostMessage({
+                command: 'pinQuotaCapBaselineResult',
+                type: 'pinQuotaCapBaselineResult',
+                action: msg.command,
+                pool: rawPool,
+                window: win,
+                ok,
+                pinned: msg.command === 'pinQuotaCapBaseline' ? ok : !ok,
+                ...(safeErr ? { error: safeErr } : {}),
+            });
             if (ok) {
                 const refreshedCap = bridge.getQuotaCapSummary?.({ privacyMasked: panelPrivacyMasked });
                 if (refreshedCap !== undefined) { lastQuotaCapSummary = refreshedCap; }
@@ -2476,11 +2592,29 @@ export function showMonitorPanel(p: PanelPayload): void {
                 });
                 return;
             }
-            const calRes = await bridge.calibrateAgyUsage();
             const privacyCtx = panelPrivacyMasked ? collectSensitiveContext() : null;
+            const calibrateInvoke = bridge.calibrateAgyUsage as (opts?: {
+                privacyMasked?: boolean;
+                accountHandle?: string;
+                redactFn?: (text: string) => string;
+            }) => Promise<CalibrateAgyUsageActionPayload>;
+            const calRes = await calibrateInvoke({
+                privacyMasked: panelPrivacyMasked,
+                ...(panelPrivacyMasked && lastUserInfo?.email
+                    ? { accountHandle: getOpaqueAccountHandle(lastUserInfo.email) }
+                    : {}),
+                ...(privacyCtx ? { redactFn: (s: string) => scrubSensitiveText(s, privacyCtx) } : {}),
+            });
+            const maskedEstKey = panelPrivacyMasked
+                && calRes.estimatorAccountKey
+                && calRes.estimatorAccountKey !== 'default'
+                && calRes.estimatorAccountKey !== UNVERIFIED_CLI_ACCOUNT_KEY
+                ? (getOpaqueAccountHandle(calRes.estimatorAccountKey) || '****@redacted')
+                : calRes.estimatorAccountKey;
             const outRes = privacyCtx
                 ? {
                     ...calRes,
+                    estimatorAccountKey: maskedEstKey,
                     messageEn: scrubSensitiveText(calRes.messageEn, privacyCtx),
                     messageZh: scrubSensitiveText(calRes.messageZh, privacyCtx),
                     ...(calRes.error ? { error: scrubSensitiveText(calRes.error, privacyCtx) } : {}),
@@ -2957,9 +3091,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 sourceFilter: effSource,
                 ...(rawStart ? { rangeStart: rawStart } : {}),
                 ...(rawEnd ? { rangeEnd: rawEnd } : {}),
-                ...(!rawStart && !rawEnd && validSelectedDates && validSelectedDates.length > 0
-                    ? { rangeStart: validSelectedDates[0], rangeEnd: validSelectedDates[validSelectedDates.length - 1] }
-                    : {}),
+                ...(validSelectedDates ? { selectedDates: validSelectedDates } : {}),
                 ...(typeof msg.selectedDate === 'string' ? { selectedDate: msg.selectedDate.trim() } : {}),
                 ...(msg.exportSelectedDateOnly === true ? { exportSelectedDateOnly: true } : {}),
             };
@@ -2972,20 +3104,14 @@ export function showMonitorPanel(p: PanelPayload): void {
                 content = fmt === 'json' ? '[]' : '';
             } else {
                 const bundle = buildCalendarExportData(exportStore, calendarYear, calendarMonth, exportOpts);
-                const rows = validSelectedDates
-                    ? bundle.rows.filter(r => validSelectedDates.includes(r.date))
-                    : bundle.rows;
-                rowCount = rows.length;
-                const rebuilt = validSelectedDates && rows.length !== bundle.rows.length;
+                rowCount = bundle.rows.length;
                 let rawContent: string;
                 if (fmt === 'markdown') {
-                    rawContent = rows.length === 0
-                        ? ''
-                        : (rebuilt ? buildCalendarExportMarkdown(rows, bundle.meta) : bundle.markdown);
+                    rawContent = bundle.rows.length === 0 ? '' : bundle.markdown;
                 } else if (fmt === 'csv') {
-                    rawContent = rebuilt ? buildCalendarExportCsv(rows, bundle.meta) : bundle.csv;
+                    rawContent = bundle.csv;
                 } else {
-                    rawContent = rebuilt ? buildCalendarExportJson(rows, bundle.meta) : bundle.json;
+                    rawContent = bundle.json;
                 }
                 content = privacyCtx && rawContent ? scrubSensitiveText(rawContent, privacyCtx) : rawContent;
             }
@@ -3565,25 +3691,11 @@ function makeDocumentParams(
     const resolvedIdeCliStatus = bridge.getAgyUsageCliStatus?.({ privacyMasked: panelPrivacyMasked })
         ?? lastAgyUsageCliStatus
         ?? null;
-    const resolvedIdeQuotaCapSummary: QuotaCapUiSummary | null = bridge.getQuotaCapSummary
-        ? (bridge.getQuotaCapSummary({ privacyMasked: panelPrivacyMasked }) ?? lastQuotaCapSummary)
-        : (lastQuotaCapEstimator
-            ? buildQuotaCapUiSummary(lastQuotaCapEstimator, {
-                account: userInfo?.email || 'default',
-                configs,
-                quotaSummary: lastQuotaSummary,
-                displayCurrency: buildIdeCurrencyConfig(docSettings),
-                quotaWindowMode: effectiveAppSettings.quotaWindowMode ?? '5h',
-                quotaDirectionMode: effectiveAppSettings.quotaDirectionMode ?? 'remaining',
-                privacyMask: panelPrivacyMasked,
-                privacyMasked: panelPrivacyMasked,
-                showQuotaValue: effectiveShowQuotaValue,
-                isCustomModelActive: lastIsCustomModelActive,
-                language: effectiveAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
-                primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
-                agyUsageCliStatus: resolvedIdeCliStatus,
-            })
-            : lastQuotaCapSummary);
+    const resolvedIdeQuotaCapSummary: QuotaCapUiSummary | null = resolvePanelQuotaCapSummary(
+        docSettings,
+        Date.now(),
+        panelPrivacyMasked,
+    );
     const ideHostNonceBootstrapHtml = panelHostNonce
         ? `<script>(function(){var n=${JSON.stringify(panelHostNonce)},s=document.currentScript;window.__ACM_CONSUME_HOST_NONCE__=function(){var v=n;n='';try{delete window.__ACM_CONSUME_HOST_NONCE__;}catch(_){window.__ACM_CONSUME_HOST_NONCE__=undefined;}return v;};if(s&&s.parentNode){s.parentNode.removeChild(s);}})();</script>`
         : undefined;
@@ -3666,11 +3778,41 @@ function makeDocumentParams(
             email: activeAccountHandle || '',
         }
         : null;
-    const redactedSnapshots: AccountSnapshot[] = lastAccountSnapshots.map(snap => ({
-        ...snap,
-        name: '',
-        email: getOpaqueAccountHandle(snap.email),
-    }));
+    const buildSnapshotQuotaCaps = (snap: AccountSnapshot): Record<string, string> | undefined => {
+        if (snap.quotaCapsByPool && Object.keys(snap.quotaCapsByPool).length > 0) {
+            return snap.quotaCapsByPool;
+        }
+        const estimatorSource = lastQuotaCapEstimator;
+        if (!estimatorSource || !snap.email) {
+            return undefined;
+        }
+        const capSum = buildQuotaCapUiSummary(estimatorSource, {
+            account: snap.email,
+            displayCurrency: buildIdeCurrencyConfig(docSettings),
+            quotaWindowMode: effectiveAppSettings.quotaWindowMode ?? '5h',
+            quotaDirectionMode: effectiveAppSettings.quotaDirectionMode ?? 'remaining',
+            privacyMask: true,
+            privacyMasked: true,
+            language: effectiveAppSettings.languagePreference === 'both' ? 'both' : getLanguage(),
+            primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
+        });
+        const map: Record<string, string> = {};
+        for (const p of Object.values(capSum.pools)) {
+            if (p.primary.projection.isEstimated && p.primary.compactValueText) {
+                map[p.pool] = p.primary.compactValueText;
+            }
+        }
+        return Object.keys(map).length > 0 ? map : undefined;
+    };
+    const redactedSnapshots: AccountSnapshot[] = lastAccountSnapshots.map(snap => {
+        const quotaCapsByPool = buildSnapshotQuotaCaps(snap);
+        return {
+            ...snap,
+            name: '',
+            email: getOpaqueAccountHandle(snap.email),
+            ...(quotaCapsByPool ? { quotaCapsByPool } : {}),
+        };
+    });
     const redactedBillingDays: Record<string, number> = {};
     for (const [emailKey, day] of Object.entries(rawBillingDays)) {
         const handle = getOpaqueAccountHandle(emailKey);
@@ -3812,7 +3954,6 @@ function makeDocumentParams(
         initialTab,
         settings: docSettings,
         quotaCapSummary: resolvedIdeQuotaCapSummary,
-        ...(lastQuotaCapEstimator ? { quotaCapEstimator: lastQuotaCapEstimator } : {}),
         agyUsageCliStatus: resolvedIdeQuotaCapSummary?.agyUsageCliStatus ?? resolvedIdeCliStatus,
         showQuotaValue: effectiveShowQuotaValue,
         contextBreakdown: redactContextBreakdownForPrivacy(lastContextBreakdown, privacyCtx),

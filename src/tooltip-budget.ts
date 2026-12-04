@@ -660,12 +660,12 @@ export interface SectionBudgetResult {
 
 /** Visual line budgets for section-based hover rendering (at default zoom <= 0). */
 export const SECTION_COMPACT_MAX_LINES = 14;
-export const SECTION_NORMAL_MAX_LINES = 22;
-export const SECTION_FULL_MAX_LINES = 32;
+export const SECTION_NORMAL_MAX_LINES = 20;
+export const SECTION_FULL_MAX_LINES = 20;
 
 const SECTION_MIN_LINES_COMPACT = 10;
-const SECTION_MIN_LINES_NORMAL = 16;
-const SECTION_MIN_LINES_FULL = 24;
+const SECTION_MIN_LINES_NORMAL = 14;
+const SECTION_MIN_LINES_FULL = 16;
 
 /**
  * Compute zoom-aware section line budget for the hover tooltip.
@@ -848,7 +848,28 @@ export function renderHoverSections(
         .join(divider);
 }
 
-/** Default physical content-line ceiling (<= 20 lines across non-empty sections). */
+function renderCompactHoverSections(sections: readonly HoverSection[]): string {
+    const nonEmpty = sections.filter(s => s.lines.length > 0);
+    if (nonEmpty.length === 0) {
+        return '';
+    }
+    const out: string[] = [joinHoverSectionLines(nonEmpty[0].lines)];
+    for (let i = 1; i < nonEmpty.length; i++) {
+        const prevLines = nonEmpty[i - 1].lines;
+        const prevLast = prevLines[prevLines.length - 1] ?? '';
+        // After a GFM table block (`| ... |`), `\n---\n` is a valid CommonMark thematic break (1 extra line).
+        // After prose, `\n\n---\n` prevents Setext H2 parsing while saving the trailing blank line (2 extra lines).
+        out.push(isMarkdownTableLine(prevLast) ? '\n---\n' : '\n\n---\n');
+        out.push(joinHoverSectionLines(nonEmpty[i].lines));
+    }
+    return out.join('');
+}
+
+function countTotalMarkdownLines(markdown: string): number {
+    return markdown.length === 0 ? 0 : markdown.split('\n').length;
+}
+
+/** Default physical line ceiling (<= 20 total Markdown lines including dividers/blank lines). */
 export const TOOLTIP_MAX_LINES = 20;
 /** Hard character ceiling on rendered VS Code MarkdownString hover tooltips. */
 export const TOOLTIP_MAX_CHARS = 3500;
@@ -856,7 +877,7 @@ export const TOOLTIP_MAX_CHARS = 3500;
 export interface TooltipBudgetOptions {
     /** Visual line budget including inter-section dividers (defaults to `SECTION_NORMAL_MAX_LINES`). */
     lineBudget?: number;
-    /** Hard cap on physical content lines excluding dividers (defaults to `TOOLTIP_MAX_LINES` = 20). */
+    /** Hard cap on total rendered Markdown lines including dividers/blank lines (defaults to `TOOLTIP_MAX_LINES` = 20). */
     maxContentLines?: number;
     /** Hard cap on rendered Markdown character length (defaults to `TOOLTIP_MAX_CHARS` = 3500). */
     maxChars?: number;
@@ -873,8 +894,9 @@ export interface TooltipBudgetRenderedResult extends SectionBudgetResult {
 }
 
 /**
- * Budget and render hover sections while enforcing BOTH the physical line budget
- * (`<= 20` content lines by default) and character ceiling (`<= 3500` chars across
+ * Budget and render hover sections while enforcing BOTH the hard total Markdown line budget
+ * (`<= 20` total Markdown lines including `---` dividers & blank lines across `compact`,
+ * `standard`/`auto`, and `full` densities) and character ceiling (`<= 3500` chars across
  * `'en'`, `'zh'`, and `'both'`), never dropping `pinBottom` CTA links.
  */
 export function budgetTooltipSections(
@@ -883,8 +905,11 @@ export function budgetTooltipSections(
 ): TooltipBudgetRenderedResult {
     const separatorCost = options.separatorCost ?? 1;
     const divider = options.divider ?? '\n\n---\n\n';
-    const initialBudget = options.lineBudget ?? SECTION_NORMAL_MAX_LINES;
     const maxContentLines = options.maxContentLines ?? TOOLTIP_MAX_LINES;
+    const rawInitialBudget = options.lineBudget ?? SECTION_NORMAL_MAX_LINES;
+    const initialBudget = Number.isFinite(maxContentLines) && maxContentLines > 0
+        ? Math.min(rawInitialBudget, maxContentLines)
+        : rawInitialBudget;
     const maxChars = options.maxChars ?? TOOLTIP_MAX_CHARS;
 
     let current = applySectionBudget(sections, initialBudget, separatorCost);
@@ -903,27 +928,90 @@ export function budgetTooltipSections(
         }
     };
 
-    // Enforce physical content-line cap (<= maxContentLines)
-    if (Number.isFinite(maxContentLines) && maxContentLines > 0) {
-        let stepBudget = Math.min(
-            Number.isFinite(initialBudget) ? initialBudget : countSectionLines(current.sections, separatorCost),
-            maxContentLines + Math.max(0, current.sections.length - 1) * separatorCost,
-        );
-        while (countSectionLines(current.sections, 0) > maxContentLines && stepBudget > 1) {
+    let useCompactDividers = false;
+    const renderCurrent = (secs: readonly HoverSection[]): string =>
+        useCompactDividers ? renderCompactHoverSections(secs) : renderHoverSections(secs, divider);
+
+    let markdown = renderCurrent(current.sections);
+
+    // Enforce hard total Markdown line cap (`markdown.split('\n').length <= maxContentLines`,
+    // counting content lines, `---` divider lines, and blank lines!)
+    if (Number.isFinite(maxContentLines) && maxContentLines > 0 && countTotalMarkdownLines(markdown) > maxContentLines) {
+        if (options.divider === undefined) {
+            useCompactDividers = true;
+            markdown = renderCurrent(current.sections);
+        }
+        // Before dropping/compacting semantic content, reclaim divider overhead by coalescing
+        // adjacent prose sections (e.g., alerts into footer, or hero with 1-line latest-call header)
+        const tryCoalesceDividerOverhead = (secs: readonly HoverSection[]): HoverSection[] => {
+            const copy = secs.map(s => ({ ...s, lines: [...s.lines] }));
+            // 1. Coalesce trailing non-table section (e.g. alerts) onto pinned footer if it saves divider lines
+            if (copy.length >= 2 && copy[copy.length - 1].pinBottom) {
+                const prev = copy[copy.length - 2];
+                const last = copy[copy.length - 1];
+                const prevEndsTable = prev.lines.length > 0 && isMarkdownTableLine(prev.lines[prev.lines.length - 1]);
+                const lastStartsTable = last.lines.length > 0 && isMarkdownTableLine(last.lines[0]);
+                if (!prevEndsTable && !lastStartsTable && prev.priority >= 1) {
+                    copy[copy.length - 1] = {
+                        ...last,
+                        lines: [...prev.lines, ...last.lines],
+                    };
+                    copy.splice(copy.length - 2, 1);
+                }
+            }
+            // 2. If still over cap, coalesce leading prose hero with next section if next starts with prose
+            if (countTotalMarkdownLines(renderCurrent(copy)) > maxContentLines && copy.length >= 2 && !copy[1].pinBottom) {
+                const first = copy[0];
+                const second = copy[1];
+                const firstEndsTable = first.lines.length > 0 && isMarkdownTableLine(first.lines[first.lines.length - 1]);
+                const secondStartsTable = second.lines.length > 0 && isMarkdownTableLine(second.lines[0]);
+                if (!firstEndsTable && !secondStartsTable) {
+                    copy[0] = {
+                        ...first,
+                        lines: [...first.lines, ...second.lines],
+                        compactLines: first.compactLines && second.compactLines
+                            ? [...first.compactLines, ...second.compactLines]
+                            : first.compactLines,
+                    };
+                    copy.splice(1, 1);
+                }
+            }
+            return copy;
+        };
+        if (options.divider === undefined && countTotalMarkdownLines(markdown) > maxContentLines) {
+            const coalesced = tryCoalesceDividerOverhead(current.sections);
+            if (countTotalMarkdownLines(renderCurrent(coalesced)) < countTotalMarkdownLines(markdown)) {
+                current = {
+                    ...current,
+                    sections: coalesced,
+                    totalLines: countSectionLines(coalesced, separatorCost),
+                };
+                markdown = renderCurrent(current.sections);
+            }
+        }
+        let stepBudget = countSectionLines(current.sections, separatorCost);
+        while (countTotalMarkdownLines(markdown) > maxContentLines && stepBudget > 1) {
             stepBudget -= 1;
             const tighter = applySectionBudget(sections, stepBudget, separatorCost);
             recordTransitions(tighter);
-            current = tighter;
+            const nextSecs = options.divider === undefined
+                ? tryCoalesceDividerOverhead(tighter.sections)
+                : tighter.sections;
+            current = {
+                ...tighter,
+                sections: nextSecs,
+                totalLines: countSectionLines(nextSecs, separatorCost),
+            };
+            markdown = renderCurrent(current.sections);
         }
-        // Safeguard if protected P0 sections alone still exceed maxContentLines
-        if (countSectionLines(current.sections, 0) > maxContentLines) {
+        // Safeguard if protected P0 sections + dividers still exceed maxContentLines
+        if (countTotalMarkdownLines(markdown) > maxContentLines) {
             const trimmed = current.sections.map(s => ({ ...s, lines: [...s.lines] }));
-            while (countSectionLines(trimmed, 0) > maxContentLines) {
+            while (countTotalMarkdownLines(renderCurrent(trimmed)) > maxContentLines) {
                 let candidateIdx = -1;
                 let maxLen = 1;
                 for (let i = trimmed.length - 1; i >= 0; i--) {
                     if (trimmed[i].pinBottom) { continue; }
-                    // Preserve GFM table header+align+1 row (>=3 lines) before trimming down to 1 line
                     if (trimmed[i].lines.length > maxLen) {
                         maxLen = trimmed[i].lines.length;
                         candidateIdx = i;
@@ -932,22 +1020,40 @@ export function budgetTooltipSections(
                 if (candidateIdx < 0) { break; }
                 const target = trimmed[candidateIdx];
                 if (target.lines.length === 3 && isMarkdownTableLine(target.lines[1])) {
-                    // Collapse 2-line GFM header+align to first line rather than leaving orphan separator
                     target.lines = [target.lines[0]];
                 } else {
                     target.lines.pop();
                 }
                 mergedCompacted.add(target.id);
             }
+            // If inter-section dividers between P0 sections still push total lines over cap, coalesce adjacent P0 sections
+            while (countTotalMarkdownLines(renderCurrent(trimmed)) > maxContentLines && trimmed.length > 1) {
+                let mergeIdx = -1;
+                for (let i = trimmed.length - 1; i >= 1; i--) {
+                    if (!trimmed[i].pinBottom && !trimmed[i - 1].pinBottom) {
+                        mergeIdx = i;
+                        break;
+                    }
+                }
+                if (mergeIdx < 0) {
+                    mergeIdx = trimmed.length - 1;
+                }
+                trimmed[mergeIdx - 1] = {
+                    ...trimmed[mergeIdx - 1],
+                    lines: [...trimmed[mergeIdx - 1].lines, ...trimmed[mergeIdx].lines],
+                    pinBottom: trimmed[mergeIdx - 1].pinBottom || trimmed[mergeIdx].pinBottom,
+                };
+                mergedCompacted.add(trimmed[mergeIdx].id);
+                trimmed.splice(mergeIdx, 1);
+            }
             current = {
                 ...current,
                 sections: trimmed,
                 totalLines: countSectionLines(trimmed, separatorCost),
             };
+            markdown = renderCurrent(current.sections);
         }
     }
-
-    let markdown = renderHoverSections(current.sections, divider);
 
     // Enforce hard character ceiling (<= maxChars) across en / zh / both
     if (Number.isFinite(maxChars) && maxChars > 0 && markdown.length > maxChars) {
@@ -957,12 +1063,12 @@ export function budgetTooltipSections(
             const tighter = applySectionBudget(current.sections, charStepBudget, separatorCost);
             recordTransitions(tighter);
             current = tighter;
-            markdown = renderHoverSections(current.sections, divider);
+            markdown = renderCurrent(current.sections);
         }
 
         if (markdown.length > maxChars) {
             const trimmed = current.sections.map(s => ({ ...s, lines: [...s.lines] }));
-            while (renderHoverSections(trimmed, divider).length > maxChars) {
+            while (renderCurrent(trimmed).length > maxChars) {
                 let candidateIdx = -1;
                 let maxLen = 1;
                 for (let i = trimmed.length - 1; i >= 0; i--) {
@@ -983,7 +1089,7 @@ export function budgetTooltipSections(
             }
             // Final line-width clamp on non-pinned lines if single-line P0 sections are still oversized
             let widthCap = 96;
-            while (renderHoverSections(trimmed, divider).length > maxChars && widthCap >= 24) {
+            while (renderCurrent(trimmed).length > maxChars && widthCap >= 24) {
                 for (const sec of trimmed) {
                     if (sec.pinBottom) { continue; }
                     sec.lines = sec.lines.map(l => truncateByDisplayWidth(l, widthCap));
@@ -995,7 +1101,7 @@ export function budgetTooltipSections(
                 sections: trimmed,
                 totalLines: countSectionLines(trimmed, separatorCost),
             };
-            markdown = renderHoverSections(current.sections, divider);
+            markdown = renderCurrent(current.sections);
             if (markdown.length > maxChars) {
                 markdown = `${markdown.slice(0, Math.max(1, maxChars - 1))}…`;
             }
@@ -1007,7 +1113,7 @@ export function budgetTooltipSections(
         sections: current.sections,
         droppedIds: [...mergedDropped],
         compactedIds: [...mergedCompacted],
-        totalLines: countSectionLines(current.sections, separatorCost),
+        totalLines: countTotalMarkdownLines(markdown),
         budget: initialBudget,
         markdown,
         contentLines,

@@ -188,6 +188,9 @@ export interface CdpOverlayQuotaPool {
     health?: 'good' | 'warn' | 'danger' | 'unknown';
     fiveHourValueText?: string;
     weeklyValueText?: string;
+    fiveHourCompactValueText?: string;
+    weeklyCompactValueText?: string;
+    primaryWindow?: '5h' | '7d';
     primaryCompactValueText?: string;
     provenanceText?: string;
     baselineBadgeText?: string;
@@ -312,6 +315,8 @@ export interface CdpOverlayPayload {
     estQuotaCapSummary?: string;
     showQuotaValue?: boolean;
     primaryCompactValueText?: string;
+    primaryCompactPoolKey?: string;
+    primaryCompactWindow?: '5h' | '7d';
     fiveHourValueText?: string;
     weeklyValueText?: string;
     provenanceText?: string;
@@ -320,6 +325,7 @@ export interface CdpOverlayPayload {
     mixNoteText?: string;
     tightestQuotaPct: number | null;
     tightestQuotaWindowTag?: string;
+    tightestQuotaPoolKey?: string;
     sessionQuota5hPct?: number | null;
     sessionQuota5hReset?: string;
     sessionQuota5hValueText?: string;
@@ -974,7 +980,7 @@ export const SETTINGS_ENUM_VALUES: Record<string, readonly string[]> = {
     quotaWindowMode: ['5h', '7d', 'tightest'], quotaDirectionMode: ['remaining', 'used'],
     cdpOverlayFontSize: ['compact', 'normal', 'large'],
 };
-const BOOL_KEYS = new Set('showContext showQuota showResetCountdown showAiCredits showSpeed showCacheHit showSessionCost showModelInternalId lockToMainAgent appComposerRingEnabled appTopBarEnabled autoCheckUpdates showNativeHudBar appShowNativeHudBar ideShowNativeHudBar nativeHudAutoHideOnOverview cdpOverlayHighContrast'.split(' '));
+const BOOL_KEYS = new Set('showContext showQuota showResetCountdown showAiCredits showSpeed showCacheHit showSessionCost showModelInternalId lockToMainAgent appComposerRingEnabled appTopBarEnabled autoCheckUpdates showNativeHudBar appShowNativeHudBar ideShowNativeHudBar nativeHudAutoHideOnOverview cdpOverlayHighContrast showQuotaValue statusBarShowQuotaValue'.split(' '));
 const INT_BOUNDS = SETTINGS_INT_BOUNDS;
 const ENUM_VALUES = SETTINGS_ENUM_VALUES;
 const CUSTOM_VALIDATORS: Record<string, (v: unknown) => { ok: true; value: unknown } | { ok: false; error: string }> = {
