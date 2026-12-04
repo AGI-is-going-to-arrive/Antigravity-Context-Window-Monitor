@@ -4044,5 +4044,401 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(syncRes.days[0].calls).toBe(2);
             expect(asyncRes.days[0].calls).toBe(2);
         });
+
+        it('#62.1: GMTracker keeps persistent #postReloadDiscoveredMembers across multi-poll nostep -> step:3 finalization and clears on account switch', async () => {
+            const t0 = Date.parse('2026-12-04T11:00:00.000Z');
+            let fakeNow = t0;
+            const dummyLs = { pid: 1, port: 12345, csrfToken: 'tok', useTls: false };
+
+            // Simulate restored post-switch state where `hasSwitchedAccount: true` and `accountSwitchedAtMs` is absent (`0`)
+            const gmInit = new GMTracker({ now: () => fakeNow });
+            gmInit.setCurrentAccount('bob@corp.com', t0);
+            const rawSaved = gmInit.serialize();
+            delete rawSaved.accountSwitchedAtMs;
+            rawSaved.hasSwitchedAccount = true;
+            rawSaved.needsStartupBaseline = false;
+
+            fakeNow = t0 + 20_000;
+            const gmReloaded = GMTracker.restore(rawSaved, { now: () => fakeNow });
+
+            // Poll 1 (`t0 + 25_000`): new post-reload `status: 'unknown'` manifest worker first reports `nostep` streaming frame
+            fakeNow = t0 + 25_000;
+            await gmReloaded.fetchAll(
+                dummyLs,
+                [{ cascadeId: 'worker-multi-poll', title: 'Worker', stepCount: 1, status: 'unknown', manifestMember: true, killed: false }],
+                undefined,
+                undefined,
+                async () => [
+                    {
+                        stepIndices: [],
+                        executionId: 'w-turn-finalize',
+                        chatModel: {
+                            model: 'MODEL_PLACEHOLDER_M37',
+                            usage: { inputTokens: 1_500, outputTokens: 40 },
+                            chatStartMetadata: { createdAt: new Date(t0 + 24_000).toISOString() },
+                        },
+                    },
+                ],
+            );
+
+            // Poll 2 (`t0 + 30_000`): `#postStartupPendingMembers` was cleared on Poll 1, and `w-turn-finalize` finalizes to `stepIndices: [3]`!
+            fakeNow = t0 + 30_000;
+            const summary2 = await gmReloaded.fetchAll(
+                dummyLs,
+                [{ cascadeId: 'worker-multi-poll', title: 'Worker', stepCount: 3, status: 'unknown', manifestMember: true, killed: true }],
+                undefined,
+                undefined,
+                async () => [
+                    {
+                        stepIndices: [3],
+                        executionId: 'w-turn-finalize',
+                        chatModel: {
+                            model: 'MODEL_PLACEHOLDER_M37',
+                            usage: { inputTokens: 1_500, outputTokens: 380, stopReason: 'STOP_REASON_END_TURN' },
+                            chatStartMetadata: { createdAt: new Date(t0 + 24_000).toISOString() },
+                        },
+                    },
+                ],
+            );
+
+            const finalizedCall = summary2.conversations[0]?.calls[0];
+            expect(finalizedCall?.executionId).toBe('w-turn-finalize');
+            expect(finalizedCall?.accountEmail).toBe('bob@corp.com');
+            expect(finalizedCall?.accountInferred).toBe(false);
+
+            const deltaEntries = gmReloaded.getNewCallsSinceLastRecord().entries;
+            expect(deltaEntries).toHaveLength(1);
+            expect(deltaEntries[0].call.accountInferred).toBe(false);
+
+            const collected = collectPoolCallsForQuotaCap({
+                accountEmail: 'bob@corp.com',
+                gmSummary: summary2,
+                activeCycleStartedAtByPool: new Map([['gemini', t0 + 15_000]]),
+                nowMs: t0 + 30_000,
+            }).get('gemini') ?? [];
+            expect(collected).toHaveLength(1);
+            expect(collected[0].callId).toContain('w-turn-finalize');
+
+            // Subsequent switch to Charlie (`t0 + 40_000`) clears `#postReloadDiscoveredMembers` and respects Charlie's switch timestamp
+            fakeNow = t0 + 40_000;
+            gmReloaded.setCurrentAccount('charlie@corp.com', t0 + 40_000);
+            fakeNow = t0 + 45_000;
+            const summary3 = await gmReloaded.fetchAll(
+                dummyLs,
+                [{ cascadeId: 'worker-multi-poll', title: 'Worker', stepCount: 4, status: 'unknown', manifestMember: true, killed: true }],
+                undefined,
+                undefined,
+                async () => [
+                    {
+                        stepIndices: [3],
+                        executionId: 'w-turn-finalize',
+                        chatModel: {
+                            model: 'MODEL_PLACEHOLDER_M37',
+                            usage: { inputTokens: 1_500, outputTokens: 380, stopReason: 'STOP_REASON_END_TURN' },
+                            chatStartMetadata: { createdAt: new Date(t0 + 24_000).toISOString() },
+                        },
+                    },
+                    {
+                        stepIndices: [4],
+                        executionId: 'w-pre-charlie',
+                        chatModel: {
+                            model: 'MODEL_PLACEHOLDER_M37',
+                            usage: { inputTokens: 900, outputTokens: 120, stopReason: 'STOP_REASON_END_TURN' },
+                            chatStartMetadata: { createdAt: new Date(t0 + 35_000).toISOString() },
+                        },
+                    },
+                ],
+            );
+            const preCharlieCall = summary3.conversations[0]?.calls.find(c => c.executionId === 'w-pre-charlie');
+            expect(preCharlieCall?.accountInferred).toBe(true);
+        });
+
+        it('#62.2: mergeQuotaCapState3Way unifies synthetic pre-intervals without double-counting overlaps and preserves excessAboveOne on disjoint drops', () => {
+            const t0 = Date.parse('2026-12-04T12:00:00.000Z');
+            const rIso = new Date(t0 + 5 * 3600_000).toISOString();
+            const rEpoch = Date.parse(rIso);
+            const key = { account: 'alice@corp.com', pool: 'gemini', window: '5h' as const };
+            const seriesKey = 'alice@corp.com|gemini|5h';
+
+            // Case A: Host A has `[0.70, 0.80]` + `0.20` unrep (`0.30` total -> synthetic `[0.80, 1.00]`),
+            // while Host B already recorded `[0.70, 1.00]` (`0.30` total). Union MUST equal `0.30` (NOT `0.50`)!
+            const hostAOverlap = normalizePersistedState({
+                version: 1,
+                pinnedBaselines: {},
+                settledCycles: {},
+                activeCycles: {
+                    [seriesKey]: {
+                        resetEpoch: rEpoch,
+                        startedAtMs: t0,
+                        lastObservedAtMs: t0 + 10_000,
+                        anchorFraction: 0.80,
+                        monotonicFraction: 0.70,
+                        anchoredFromFreshReset: false,
+                        pairedBurnFraction: 0.30,
+                        unattributedBurnFraction: 0,
+                        pairedCostUsd: 30,
+                        pricedCallCount: 1,
+                        unpricedCallCount: 0,
+                        inputTokens: 1_000,
+                        outputTokens: 500,
+                        cacheReadTokens: 0,
+                        cacheCreationTokens: 0,
+                        modelCosts: { 'Gemini 4 Neon': 30 },
+                        seenCallIds: ['shared-burn'],
+                        pairedIntervals: [[0.70, 0.80]],
+                        ledgerEntries: {
+                            'call:shared-burn': {
+                                id: 'call:shared-burn',
+                                timestampMs: t0 + 2_000,
+                                costUsd: 30,
+                                pricedCalls: 1,
+                                unpricedCalls: 0,
+                                inputTokens: 1_000,
+                                outputTokens: 500,
+                                cacheReadTokens: 0,
+                                cacheCreationTokens: 0,
+                                phase: 'paired',
+                            },
+                        },
+                    },
+                },
+            });
+            const hostBOverlap = new QuotaCapEstimator();
+            hostBOverlap.observe({ ...key, remainingFraction: 1.0, resetTime: rIso, isFreshReset: true, observedAtMs: t0, calls: [] });
+            hostBOverlap.observe({
+                ...key,
+                remainingFraction: 0.70,
+                resetTime: rIso,
+                observedAtMs: t0 + 12_000,
+                calls: [{ callId: 'shared-burn', costUsd: 30, isPriced: true, timestampMs: t0 + 2_000, inputTokens: 1_000, outputTokens: 500 }],
+            });
+
+            for (const m of [
+                mergeQuotaCapState3Way(undefined, hostAOverlap, hostBOverlap.serialize()),
+                mergeQuotaCapState3Way(undefined, hostBOverlap.serialize(), hostAOverlap),
+            ]) {
+                const proj = QuotaCapEstimator.deserialize(m).project(key);
+                expect(proj.pairedBurnFraction).toBeCloseTo(0.30, 6);
+                expect(proj.pairedCostUsd).toBeCloseTo(30, 6);
+                expect(proj.impliedCapUsd).toBeCloseTo(100, 5);
+            }
+
+            // Case B: Migrated `0.40` seeded `[0.80, 0.90]` (`unrep = 0.30` -> synthetic `[0.90, 1.00]` + `excessAboveOne = 0.20`)
+            // + disjoint `[0.70, 0.80]` on Host A & `[0.60, 0.70]` on Host B = `0.40 + 0.20 = 0.60`!
+            const migratedSeed = normalizePersistedState({
+                version: 1,
+                pinnedBaselines: {},
+                settledCycles: {},
+                activeCycles: {
+                    [seriesKey]: {
+                        resetEpoch: rEpoch,
+                        startedAtMs: t0,
+                        lastObservedAtMs: t0 + 5_000,
+                        anchorFraction: 0.90,
+                        monotonicFraction: 0.80,
+                        anchoredFromFreshReset: false,
+                        pairedBurnFraction: 0.40,
+                        unattributedBurnFraction: 0,
+                        pairedCostUsd: 40,
+                        pricedCallCount: 1,
+                        unpricedCallCount: 0,
+                        inputTokens: 1_000,
+                        outputTokens: 500,
+                        cacheReadTokens: 0,
+                        cacheCreationTokens: 0,
+                        modelCosts: { 'Gemini 4 Neon': 40 },
+                        seenCallIds: ['mig-c0'],
+                        pairedIntervals: [[0.80, 0.90]],
+                        ledgerEntries: {
+                            'call:mig-c0': {
+                                id: 'call:mig-c0',
+                                timestampMs: t0 + 1_000,
+                                costUsd: 40,
+                                pricedCalls: 1,
+                                unpricedCalls: 0,
+                                inputTokens: 1_000,
+                                outputTokens: 500,
+                                cacheReadTokens: 0,
+                                cacheCreationTokens: 0,
+                                phase: 'paired',
+                            },
+                        },
+                    },
+                },
+            });
+            const hostADisjoint = QuotaCapEstimator.deserialize(migratedSeed);
+            hostADisjoint.observe({
+                ...key,
+                remainingFraction: 0.70,
+                resetTime: rIso,
+                observedAtMs: t0 + 15_000,
+                calls: [{ callId: 'disjoint-a', costUsd: 10, isPriced: true, timestampMs: t0 + 14_000 }],
+            });
+
+            const hostBDisjoint = new QuotaCapEstimator();
+            hostBDisjoint.observe({ ...key, remainingFraction: 0.70, resetTime: rIso, observedAtMs: t0 + 15_000, calls: [] });
+            hostBDisjoint.observe({
+                ...key,
+                remainingFraction: 0.60,
+                resetTime: rIso,
+                observedAtMs: t0 + 25_000,
+                calls: [{ callId: 'disjoint-b', costUsd: 10, isPriced: true, timestampMs: t0 + 24_000 }],
+            });
+
+            for (const m of [
+                mergeQuotaCapState3Way(migratedSeed, hostADisjoint.serialize(), hostBDisjoint.serialize()),
+                mergeQuotaCapState3Way(migratedSeed, hostBDisjoint.serialize(), hostADisjoint.serialize()),
+            ]) {
+                const proj = QuotaCapEstimator.deserialize(m).project(key);
+                expect(proj.pairedBurnFraction).toBeCloseTo(0.60, 6);
+                expect(proj.pairedCostUsd).toBeCloseTo(60, 6);
+                expect(proj.impliedCapUsd).toBeCloseTo(100, 5);
+            }
+        });
+
+        it('#62.3: mergeQuotaCapState3Way resolves strictUnpriced 3-way bidirectionally across both live and compacted __rollup__ entries', () => {
+            const t0 = Date.parse('2026-12-04T13:00:00.000Z');
+            const rIso = new Date(t0 + 5 * 3600_000).toISOString();
+            const key = { account: 'alice@corp.com', pool: 'gemini', window: '5h' as const };
+
+            // 1. Live uncompacted reverse switch (`base` has `strict $0` -> Host A switches back to `mapped $12`, Host B touches unrelated call)
+            const hostStrictBase = new QuotaCapEstimator();
+            hostStrictBase.observe({ ...key, remainingFraction: 0.90, resetTime: rIso, observedAtMs: t0, calls: [] });
+            hostStrictBase.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 1_000,
+                calls: [{ callId: 'bi-live', costUsd: 12, isPriced: true, timestampMs: t0 + 500, model: 'Gemini 4 Neon' }],
+            });
+            hostStrictBase.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 2_000,
+                calls: [{ callId: 'bi-live', costUsd: 0, isPriced: false, timestampMs: t0 + 500, model: 'Gemini 4 Neon' }],
+            });
+            const baseStrictLive = hostStrictBase.serialize();
+            expect(baseStrictLive.activeCycles['alice@corp.com|gemini|5h'].ledgerEntries['call:bi-live']?.strictUnpriced).toBe(true);
+
+            const hostAMappedBack = QuotaCapEstimator.deserialize(baseStrictLive);
+            hostAMappedBack.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 4_000,
+                calls: [{ callId: 'bi-live', costUsd: 12, isPriced: true, timestampMs: t0 + 500, model: 'Gemini 4 Neon' }],
+            });
+            const hostBUnrelated = QuotaCapEstimator.deserialize(baseStrictLive);
+            hostBUnrelated.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 5_000,
+                calls: [{ callId: 'other-call', costUsd: 3, isPriced: true, timestampMs: t0 + 4_500, model: 'Gemini 4 Neon' }],
+            });
+
+            for (const m of [
+                mergeQuotaCapState3Way(baseStrictLive, hostAMappedBack.serialize(), hostBUnrelated.serialize()),
+                mergeQuotaCapState3Way(baseStrictLive, hostBUnrelated.serialize(), hostAMappedBack.serialize()),
+            ]) {
+                const entry = m.activeCycles['alice@corp.com|gemini|5h'].ledgerEntries['call:bi-live'];
+                expect(entry?.costUsd).toBeCloseTo(12, 6);
+                expect(entry?.pricedCalls).toBe(1);
+                expect(entry?.unpricedCalls).toBe(0);
+                expect(entry?.strictUnpriced).toBeUndefined();
+            }
+
+            // 2. Compacted forward switch (`base` has `mapped $12` -> Host A switches `fold-target` to `strict $0` and compacts into `__rollup__`,
+            // while Host B still holds stale `mapped $12` pending + touches an unrelated call -> `__rollup__` MUST NOT add `+$12`!)
+            const hostMappedBase = new QuotaCapEstimator();
+            hostMappedBase.observe({ ...key, remainingFraction: 0.90, resetTime: rIso, observedAtMs: t0, calls: [] });
+            hostMappedBase.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 1_000,
+                calls: [{ callId: 'fold-target', costUsd: 12, isPriced: true, timestampMs: t0 + 100, model: 'Gemini 4 Neon' }],
+            });
+            const baseMapped = hostMappedBase.serialize();
+
+            const hostAFoldedStrict = QuotaCapEstimator.deserialize(baseMapped);
+            // Switch `fold-target` mapped -> strict while pending, then pair + compact with 505 `$1` calls
+            hostAFoldedStrict.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 2_000,
+                calls: [{ callId: 'fold-target', costUsd: 0, isPriced: false, timestampMs: t0 + 100, model: 'Gemini 4 Neon' }],
+            });
+            const fillerCalls = Array.from({ length: 505 }, (_, i) => ({
+                callId: `fill-${i}`,
+                costUsd: 1.0,
+                isPriced: true,
+                timestampMs: t0 + 3_000 + i,
+                model: 'Gemini 4 Neon',
+            }));
+            hostAFoldedStrict.observe({
+                ...key,
+                remainingFraction: 0.60,
+                resetTime: rIso,
+                observedAtMs: t0 + 20_000,
+                calls: fillerCalls,
+            });
+            expect(hostAFoldedStrict.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.strictUnpriced).toBe(true);
+            expect(hostAFoldedStrict.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(505, 6);
+
+            const hostBStaleMapped = QuotaCapEstimator.deserialize(baseMapped);
+            hostBStaleMapped.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetTime: rIso,
+                observedAtMs: t0 + 21_000,
+                calls: [{ callId: 'b-extra', costUsd: 2.0, isPriced: true, timestampMs: t0 + 20_500, model: 'Gemini 4 Neon' }],
+            });
+
+            for (const m of [
+                mergeQuotaCapState3Way(baseMapped, hostAFoldedStrict.serialize(), hostBStaleMapped.serialize()),
+                mergeQuotaCapState3Way(baseMapped, hostBStaleMapped.serialize(), hostAFoldedStrict.serialize()),
+            ]) {
+                const rehyd = QuotaCapEstimator.deserialize(m);
+                expect(rehyd.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(505, 6);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.strictUnpriced).toBe(true);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.costUsd).toBe(0);
+            }
+
+            // 3. Compacted reverse switch (`baseCompactedStrict` has `fold-target` folded with `strictUnpriced: true` at `$0`,
+            // Host A upgrades `fold-target` back to `mapped $12`, while Host B touches an unrelated call -> `$505 + $12 = $517` wins!)
+            const baseCompactedStrict = hostAFoldedStrict.serialize();
+            const hostACompactedUpgrade = QuotaCapEstimator.deserialize(baseCompactedStrict);
+            hostACompactedUpgrade.observe({
+                ...key,
+                remainingFraction: 0.60,
+                resetTime: rIso,
+                observedAtMs: t0 + 25_000,
+                calls: [{ callId: 'fold-target', costUsd: 12, isPriced: true, timestampMs: t0 + 100, model: 'Gemini 4 Neon' }],
+            });
+            expect(hostACompactedUpgrade.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(517, 6);
+            expect(hostACompactedUpgrade.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.strictUnpriced).toBeUndefined();
+
+            const hostBCompactedPeer = QuotaCapEstimator.deserialize(baseCompactedStrict);
+            hostBCompactedPeer.observe({
+                ...key,
+                remainingFraction: 0.60,
+                resetTime: rIso,
+                observedAtMs: t0 + 26_000,
+                calls: [{ callId: 'b-post-compact', costUsd: 4.0, isPriced: true, timestampMs: t0 + 25_500, model: 'Gemini 4 Neon' }],
+            });
+
+            for (const m of [
+                mergeQuotaCapState3Way(baseCompactedStrict, hostACompactedUpgrade.serialize(), hostBCompactedPeer.serialize()),
+                mergeQuotaCapState3Way(baseCompactedStrict, hostBCompactedPeer.serialize(), hostACompactedUpgrade.serialize()),
+            ]) {
+                const rehyd = QuotaCapEstimator.deserialize(m);
+                expect(rehyd.getActiveCycle(key)!.pairedCostUsd).toBeCloseTo(517, 6);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.costUsd).toBeCloseTo(12, 6);
+                expect(rehyd.getActiveCycle(key)!.compactedCallMeta?.['fold-target']?.strictUnpriced).toBeUndefined();
+            }
+        });
     });
 });

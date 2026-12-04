@@ -188,6 +188,7 @@ export interface QuotaCapCompactedCallMeta {
     cacheCreationTokens: number;
     timestampMs: number;
     dominantModel?: string;
+    strictUnpriced?: boolean;
 }
 
 export interface PinnedQuotaCapBaseline {
@@ -1052,6 +1053,7 @@ function applyMonotonicDeltaToCompactedCall(
     if (upgradeUnpriced) {
         prev.pricedCalls = cand.pricedCalls;
         prev.unpricedCalls = 0;
+        delete prev.strictUnpriced;
     }
     if (cand.dominantModel) {
         prev.dominantModel = cand.dominantModel;
@@ -1072,6 +1074,42 @@ function applyMonotonicDeltaToCompactedCall(
         rollup.modelCosts = rollup.modelCosts ?? {};
         rollup.modelCosts[modelKey] = normalizeZero((rollup.modelCosts[modelKey] ?? 0) + dCost);
         rollup.dominantModel = modelKey;
+    }
+    return true;
+}
+
+function resolveStrictUnpriced3Way(baseStrict: boolean, oStrict: boolean, tStrict: boolean): boolean {
+    if (oStrict === tStrict) { return oStrict; }
+    return !baseStrict;
+}
+
+function downgradeCompactedCallToStrictUnpriced(
+    rollup: QuotaCapLedgerEntry | undefined,
+    metaMap: Record<string, QuotaCapCompactedCallMeta> | undefined,
+    callId: string,
+): boolean {
+    if (!rollup || !metaMap) { return false; }
+    const prev = metaMap[callId];
+    if (!prev || prev.strictUnpriced) { return false; }
+    const removedCost = Math.max(0, prev.costUsd);
+    const removedPriced = prev.pricedCalls;
+    prev.costUsd = 0;
+    prev.pricedCalls = 0;
+    prev.unpricedCalls = Math.max(1, prev.unpricedCalls || removedPriced);
+    prev.strictUnpriced = true;
+    rollup.costUsd = normalizeZero(Math.max(0, rollup.costUsd - removedCost));
+    if (removedPriced > 0) {
+        rollup.pricedCalls = Math.max(0, rollup.pricedCalls - removedPriced);
+        rollup.unpricedCalls += 1;
+    }
+    const modelDecrement = removedCost > 0 ? removedCost : (removedPriced > 0 ? 1e-6 : 0);
+    if (prev.dominantModel && modelDecrement > 0 && rollup.modelCosts?.[prev.dominantModel] !== undefined) {
+        const nextModelCost = normalizeZero(Math.max(0, rollup.modelCosts[prev.dominantModel] - modelDecrement));
+        if (nextModelCost > 0) {
+            rollup.modelCosts[prev.dominantModel] = nextModelCost;
+        } else {
+            delete rollup.modelCosts[prev.dominantModel];
+        }
     }
     return true;
 }
@@ -1099,6 +1137,7 @@ function recordCompactedEntries(
             cacheCreationTokens: entry.cacheCreationTokens,
             timestampMs: entry.timestampMs,
             ...(entry.dominantModel ? { dominantModel: entry.dominantModel } : {}),
+            ...(entry.strictUnpriced ? { strictUnpriced: true } : {}),
         };
     }
     let next = [...set];
@@ -3079,6 +3118,7 @@ function normalizeActiveCycleRecord(raw: unknown): QuotaCapActiveCycle | null {
                 cacheCreationTokens: safeNonNegInt(mv.cacheCreationTokens),
                 timestampMs: sanitizeValidTimestampMs(mv.timestampMs, startedAtMs),
                 ...(typeof mv.dominantModel === 'string' && mv.dominantModel.trim() ? { dominantModel: mv.dominantModel.trim() } : {}),
+                ...(mv.strictUnpriced === true ? { strictUnpriced: true } : {}),
             };
         }
         if (Object.keys(cleanedMeta).length > 0) {
@@ -3344,11 +3384,25 @@ function mergeSameEpochActiveCycles(
                 mergedCompactedMeta[fid] = { ...wm };
             }
         }
-        // Reconcile upward finalized cost/token deltas on shared folded IDs across both rollups (#R3.7)
+        // Reconcile upward finalized cost/token deltas & 3-way `strictUnpriced` on shared folded IDs across both rollups (#R3.7 / #62.3)
         for (const fid of otherFolded) {
             if (!mergedCompactedSet.has(fid)) { continue; }
             const om = otherMeta[fid];
-            if (om) {
+            const wm = mergedCompactedMeta[fid];
+            if (om && wm) {
+                const bFoldStrict = Boolean(
+                    baseMeta[fid]?.strictUnpriced
+                    ?? base?.ledgerEntries[`call:${fid}`]?.strictUnpriced
+                    ?? base?.ledgerEntries[fid]?.strictUnpriced,
+                );
+                const resolvedStrict = resolveStrictUnpriced3Way(bFoldStrict, Boolean(wm.strictUnpriced), Boolean(om.strictUnpriced));
+                if (resolvedStrict) {
+                    downgradeCompactedCallToStrictUnpriced(rollupCopy, mergedCompactedMeta, fid);
+                } else {
+                    delete wm.strictUnpriced;
+                    applyMonotonicDeltaToCompactedCall(rollupCopy, mergedCompactedMeta, fid, om);
+                }
+            } else if (om) {
                 applyMonotonicDeltaToCompactedCall(rollupCopy, mergedCompactedMeta, fid, om);
             }
         }
@@ -3460,19 +3514,38 @@ function mergeSameEpochActiveCycles(
         const normFoldKey = normalizeFoldedEntryKey(id);
         const oEntry = ours.ledgerEntries[id];
         const tEntry = theirs.ledgerEntries[id];
+        const bEntry = base?.ledgerEntries[id];
+        const bStrict = Boolean(bEntry?.strictUnpriced ?? base?.compactedCallMeta?.[normFoldKey]?.strictUnpriced);
         if (mergedCompactedSet.has(normFoldKey) || mergedCompactedSet.has(id)) {
-            // If one peer folded `X` at partial streaming cost while the other peer finalized unfolded `call:X`
-            // at higher cost/tokens, apply the positive upward delta onto `__rollup__` + `compactedCallMeta` (#R3.7)!
-            const richerPeer = oEntry && tEntry ? (oEntry.costUsd >= tEntry.costUsd ? oEntry : tEntry) : (oEntry ?? tEntry);
-            if (richerPeer) {
-                applyMonotonicDeltaToCompactedCall(mergedLedger.__rollup__, mergedCompactedMeta, normFoldKey, richerPeer);
+            // Reconcile 3-way `strictUnpriced` & upward finalized cost/token deltas between folded `compactedCallMeta`
+            // on one peer and unfolded `call:X` on the other peer (#R3.7 / #62.3)!
+            const cm = mergedCompactedMeta[normFoldKey];
+            const peerCand = oEntry && tEntry
+                ? (resolveStrictUnpriced3Way(bStrict, Boolean(oEntry.strictUnpriced), Boolean(tEntry.strictUnpriced))
+                    ? (oEntry.strictUnpriced ? oEntry : tEntry)
+                    : (!oEntry.strictUnpriced && tEntry.strictUnpriced
+                        ? oEntry
+                        : (!tEntry.strictUnpriced && oEntry.strictUnpriced
+                            ? tEntry
+                            : (oEntry.costUsd >= tEntry.costUsd ? oEntry : tEntry))))
+                : (oEntry ?? tEntry);
+            if (cm && peerCand) {
+                const resolvedStrict = resolveStrictUnpriced3Way(bStrict, Boolean(cm.strictUnpriced), Boolean(peerCand.strictUnpriced));
+                if (resolvedStrict) {
+                    downgradeCompactedCallToStrictUnpriced(mergedLedger.__rollup__, mergedCompactedMeta, normFoldKey);
+                } else {
+                    delete cm.strictUnpriced;
+                    applyMonotonicDeltaToCompactedCall(mergedLedger.__rollup__, mergedCompactedMeta, normFoldKey, peerCand);
+                }
+            } else if (peerCand && !cm?.strictUnpriced) {
+                applyMonotonicDeltaToCompactedCall(mergedLedger.__rollup__, mergedCompactedMeta, normFoldKey, peerCand);
             }
             continue;
         }
-        const bEntry = base?.ledgerEntries[id];
         if (oEntry && tEntry) {
             const bestPhase = phaseRank(oEntry.phase) >= phaseRank(tEntry.phase) ? oEntry.phase : tEntry.phase;
-            const strictEntry = oEntry.strictUnpriced ? oEntry : (tEntry.strictUnpriced ? tEntry : null);
+            const resolvedStrict = resolveStrictUnpriced3Way(bStrict, Boolean(oEntry.strictUnpriced), Boolean(tEntry.strictUnpriced));
+            const strictEntry = resolvedStrict ? (oEntry.strictUnpriced ? oEntry : tEntry) : null;
             if (strictEntry) {
                 mergedLedger[id] = {
                     ...strictEntry,
@@ -3489,7 +3562,11 @@ function mergeSameEpochActiveCycles(
                 };
                 delete mergedLedger[id].modelCosts;
             } else {
-                const chosen = oEntry.costUsd >= tEntry.costUsd ? oEntry : tEntry;
+                const chosen = !oEntry.strictUnpriced && tEntry.strictUnpriced
+                    ? oEntry
+                    : (!tEntry.strictUnpriced && oEntry.strictUnpriced
+                        ? tEntry
+                        : (oEntry.costUsd >= tEntry.costUsd ? oEntry : tEntry));
                 mergedLedger[id] = {
                     ...chosen,
                     ...(chosen.modelCosts ? { modelCosts: { ...chosen.modelCosts } } : {}),
@@ -3500,6 +3577,7 @@ function mergeSameEpochActiveCycles(
                     timestampMs: Math.max(oEntry.timestampMs, tEntry.timestampMs),
                     phase: bestPhase,
                 };
+                delete mergedLedger[id].strictUnpriced;
             }
         } else if (oEntry && !tEntry) {
             // If entry existed in base as pending/plateau and theirs cleared it (e.g. freeze/gap) without pairing, respect deletion
@@ -3514,11 +3592,23 @@ function mergeSameEpochActiveCycles(
             mergedLedger[id] = { ...tEntry, ...(tEntry.modelCosts ? { modelCosts: { ...tEntry.modelCosts } } : {}) };
         }
         // If `winAct` kept `id` uncompacted at `$1` while the other peer folded `normFoldKey` at `$5`
-        // (skipped by `extraOnlyInOtherRollup` because `winAct` still held `id`), upgrade `mergedLedger[id]` (#53.2)!
+        // (skipped by `extraOnlyInOtherRollup` because `winAct` still held `id`), upgrade `mergedLedger[id]` (#53.2 / #62.3)!
         const targetUncompacted = mergedLedger[id];
-        if (targetUncompacted && !targetUncompacted.strictUnpriced) {
+        if (targetUncompacted) {
+            const origUncompactedStrict = Boolean(targetUncompacted.strictUnpriced);
             for (const fm of [ours.compactedCallMeta?.[normFoldKey], theirs.compactedCallMeta?.[normFoldKey]]) {
                 if (!fm) { continue; }
+                const resolvedStrict = resolveStrictUnpriced3Way(bStrict, origUncompactedStrict, Boolean(fm.strictUnpriced));
+                if (resolvedStrict) {
+                    targetUncompacted.costUsd = 0;
+                    targetUncompacted.pricedCalls = 0;
+                    targetUncompacted.unpricedCalls = Math.max(1, targetUncompacted.unpricedCalls || 1);
+                    targetUncompacted.strictUnpriced = true;
+                    targetUncompacted.phase = 'paired';
+                    delete targetUncompacted.modelCosts;
+                    continue;
+                }
+                delete targetUncompacted.strictUnpriced;
                 targetUncompacted.costUsd = Math.max(targetUncompacted.costUsd, normalizeZero(fm.costUsd));
                 targetUncompacted.inputTokens = Math.max(targetUncompacted.inputTokens, fm.inputTokens);
                 targetUncompacted.outputTokens = Math.max(targetUncompacted.outputTokens, fm.outputTokens);
@@ -3597,13 +3687,43 @@ function mergeSameEpochActiveCycles(
         Number.isFinite(mergeSliceMinEvictedTs) && mergeSliceMinEvictedTs > 1 ? mergeSliceMinEvictedTs - 1 : 0,
     );
 
-    // Compute pairedBurnFraction & unattributedBurnFraction with exact interval conservation (#39.15, #39.16, #R3.18b/c)
+    // Compute pairedBurnFraction & unattributedBurnFraction with exact interval conservation (#39.15, #39.16, #R3.18b/c, #62.2)
     const oPairedEff = resolveEffectivePairedIntervals(ours);
     const tPairedEff = resolveEffectivePairedIntervals(theirs);
     const oUnattribEff = resolveEffectiveUnattributedIntervals(ours, oPairedEff);
     const tUnattribEff = resolveEffectiveUnattributedIntervals(theirs, tPairedEff);
 
-    let mergedPairedIntervals = mergeBurnIntervals([...oPairedEff, ...tPairedEff]);
+    const augmentWithUnrepresentedPreIntervals = (
+        h: QuotaCapActiveCycle,
+        pairedBase: Array<[number, number]>,
+        unattribBase: Array<[number, number]>,
+    ): { intervals: Array<[number, number]>; excessAboveOne: number } => {
+        const unrep = Math.max(0, h.pairedBurnFraction - sumBurnIntervals(pairedBase));
+        if (unrep <= 1e-9) {
+            return { intervals: pairedBase, excessAboveOne: 0 };
+        }
+        let maxHi = h.monotonicFraction;
+        for (const [, hi] of pairedBase) {
+            if (hi > maxHi) { maxHi = hi; }
+        }
+        for (const [, hi] of unattribBase) {
+            if (hi > maxHi) { maxHi = hi; }
+        }
+        for (const [, hi] of h.unattributedIntervals ?? []) {
+            if (hi > maxHi) { maxHi = hi; }
+        }
+        const synthHi = Math.min(1, maxHi + unrep);
+        const nextIntervals = synthHi > maxHi + 1e-9
+            ? mergeBurnIntervals([...pairedBase, [maxHi, synthHi]])
+            : pairedBase;
+        const excessAboveOne = Math.max(0, maxHi + unrep - 1);
+        return { intervals: nextIntervals, excessAboveOne };
+    };
+
+    const oAug = augmentWithUnrepresentedPreIntervals(ours, oPairedEff, oUnattribEff);
+    const tAug = augmentWithUnrepresentedPreIntervals(theirs, tPairedEff, tUnattribEff);
+
+    let mergedPairedIntervals = mergeBurnIntervals([...oAug.intervals, ...tAug.intervals]);
     let rawUnattrib = mergeBurnIntervals([...oUnattribEff, ...tUnattribEff]);
 
     const mergedFirstPostPlateau = ours.firstPostPlateauFraction !== undefined && theirs.firstPostPlateauFraction !== undefined
@@ -3624,15 +3744,16 @@ function mergeSameEpochActiveCycles(
     }
 
     const mergedUnattributedIntervals = subtractBurnIntervals(rawUnattrib, mergedPairedIntervals);
-    const oUnrep = Math.max(0, ours.pairedBurnFraction - sumBurnIntervals(oPairedEff));
-    const tUnrep = Math.max(0, theirs.pairedBurnFraction - sumBurnIntervals(tPairedEff));
-    const oImplicitFloor = oUnrep > 1e-9 ? ours.pairedBurnFraction : 0;
-    const tImplicitFloor = tUnrep > 1e-9 ? theirs.pairedBurnFraction : 0;
+    const oImplicitFloor = Math.max(0, ours.pairedBurnFraction - sumBurnIntervals(oPairedEff)) > 1e-9 ? ours.pairedBurnFraction : 0;
+    const tImplicitFloor = Math.max(0, theirs.pairedBurnFraction - sumBurnIntervals(tPairedEff)) > 1e-9 ? theirs.pairedBurnFraction : 0;
     const mergedLegacyBurnFloor = clamp01(normalizeZero(
         Math.max(ours.legacyPairedBurnFloor ?? 0, theirs.legacyPairedBurnFloor ?? 0, oImplicitFloor, tImplicitFloor),
     ));
     const mergedPairedBurn = clamp01(normalizeZero(
-        Math.max(sumBurnIntervals(mergedPairedIntervals) + Math.max(oUnrep, tUnrep), mergedLegacyBurnFloor),
+        Math.max(
+            sumBurnIntervals(mergedPairedIntervals) + Math.max(oAug.excessAboveOne, tAug.excessAboveOne),
+            mergedLegacyBurnFloor,
+        ),
     ));
     const mergedUnattributedBurn = sumBurnIntervals(mergedUnattributedIntervals);
 

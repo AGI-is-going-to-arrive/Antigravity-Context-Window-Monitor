@@ -435,6 +435,7 @@ export class GMTracker {
     #preSwitchStepCounts = new Map<string, number>();
     #runningUnderCurrentAccount = new Set<string>();
     #postStartupPendingMembers = new Set<string>();
+    #postReloadDiscoveredMembers = new Set<string>();
     #wasRestored = false;
     #now: () => number;
     #trackerStartedAtMs: number;
@@ -584,6 +585,9 @@ export class GMTracker {
                 if (t.manifestMember) {
                     this.#pendingStartupBaselines.delete(t.cascadeId);
                     this.#postStartupPendingMembers.delete(t.cascadeId);
+                    if (!this.#needsBaselineInit && this.#wasRestored) {
+                        this.#postReloadDiscoveredMembers.add(t.cascadeId);
+                    }
                     this._callBaselines.set(t.cascadeId, 0);
                 }
                 continue;
@@ -596,6 +600,9 @@ export class GMTracker {
                 this.#pendingStartupBaselines.add(t.cascadeId);
                 if (!this.#needsBaselineInit) {
                     this.#postStartupPendingMembers.add(t.cascadeId);
+                    if (this.#wasRestored) {
+                        this.#postReloadDiscoveredMembers.add(t.cascadeId);
+                    }
                 }
             }
             toProcess.push(t);
@@ -606,6 +613,7 @@ export class GMTracker {
                 if (!this._callBaselines.has(t.cascadeId)) {
                     this.#pendingStartupBaselines.add(t.cascadeId);
                     this.#postStartupPendingMembers.delete(t.cascadeId);
+                    this.#postReloadDiscoveredMembers.delete(t.cascadeId);
                 }
             }
             this.#needsBaselineInit = false;
@@ -797,7 +805,9 @@ export class GMTracker {
                         const preSwitchSteps = this.#preSwitchStepCounts.get(t.cascadeId);
                         const livePostStartupFloorMs = this.#accountSwitchedAtMs > 0
                             ? this.#accountSwitchedAtMs
-                            : (this.#wasRestored && this.#postStartupPendingMembers.has(t.cascadeId) ? this.#trackerStartedAtMs : 0);
+                            : (this.#wasRestored && (this.#postStartupPendingMembers.has(t.cascadeId) || this.#postReloadDiscoveredMembers.has(t.cascadeId))
+                                ? this.#trackerStartedAtMs
+                                : 0);
                         const isPostSwitchLiveCall = livePostStartupFloorMs > 0
                             && Number.isFinite(callMs)
                             && callMs >= livePostStartupFloorMs;
@@ -2276,6 +2286,8 @@ export class GMTracker {
         this._cache.clear();
         this._callBaselines.clear();
         this.#pendingStartupBaselines.clear();
+        this.#postStartupPendingMembers.clear();
+        this.#postReloadDiscoveredMembers.clear();
         this.#archivedCallIds.clear();
         this.#archivedModelCutoffs.clear();
         this._archivedAccountModelCutoffs.clear();
@@ -2819,6 +2831,8 @@ export class GMTracker {
             }
             this.#preSwitchStepCounts = stepSnapshot;
             this.#runningUnderCurrentAccount.clear();
+            this.#postStartupPendingMembers.clear();
+            this.#postReloadDiscoveredMembers.clear();
         }
         this.#currentAccountEmail = email;
     }

@@ -673,7 +673,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     function resolveConciseQuotaCapSummary(p: CdpOverlayRuntimePayload): { valueText: string; subText: string } {
         const explicitSummary = cleanNonEmptyText(p.estQuotaCapSummary);
         const currentPool = findCurrentSessionPool(p);
-        const pools = Array.isArray(p.quotaPools) ? p.quotaPools : [];
+        const pools = Array.isArray(p.quotaPools) ? (p.quotaPools as CdpOverlayQuotaPoolWithWindows[]) : [];
         const fallbackPool = currentPool || (pools.length > 0 ? pools[0] : null);
         const prov = cleanNonEmptyText(p.sessionQuotaProvenanceText)
             || cleanNonEmptyText(p.provenanceText)
@@ -697,8 +697,36 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             || cleanNonEmptyText(p.weeklyValueText)
             || cleanNonEmptyText(fallbackPool && fallbackPool.weeklyValueText);
         const rawWin = typeof p.quotaWindowMode === 'string' ? p.quotaWindowMode.trim().toLowerCase() : '';
-        if (rawWin === '7d' && sess7d) {
-            return { valueText: sess7d, subText };
+        const effWin = rawWin === '7d'
+            ? '7d'
+            : (rawWin === '5h'
+                ? '5h'
+                : (rawWin === 'tightest'
+                    ? (p.tightestQuotaWindowTag === '7d' || (!p.tightestQuotaWindowTag && fallbackPool && fallbackPool.primaryWindow === '7d')
+                        ? '7d'
+                        : (p.tightestQuotaWindowTag === '5h' || (!p.tightestQuotaWindowTag && fallbackPool && fallbackPool.primaryWindow === '5h')
+                            ? '5h'
+                            : ''))
+                    : ''));
+        if (effWin === '7d') {
+            const hasWeeklyReading = typeof p.sessionQuotaWeeklyPct === 'number'
+                || (Array.isArray(p.quotaPools) && p.quotaPools.some(q => q && typeof q.weeklyRemainingPct === 'number'));
+            if (sess7d) {
+                return { valueText: sess7d, subText };
+            }
+            if (hasWeeklyReading) {
+                return { valueText: '', subText: '' };
+            }
+        }
+        if (effWin === '5h') {
+            const has5hReading = typeof p.sessionQuota5hPct === 'number'
+                || (Array.isArray(p.quotaPools) && p.quotaPools.some(q => q && typeof q.remainingPct === 'number'));
+            if (sess5h) {
+                return { valueText: sess5h, subText };
+            }
+            if (has5hReading) {
+                return { valueText: '', subText: '' };
+            }
         }
         if (sess5h) {
             return { valueText: sess5h, subText };

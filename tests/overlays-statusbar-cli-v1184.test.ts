@@ -866,6 +866,87 @@ describe('[v1.18.4] 1. App CDP Overlays (cdp-overlay-types & cdp-overlay-main)',
         expect(topHost.getAttribute('data-font-size')).toBe('compact');
         expect(topHost.getAttribute('data-contrast')).toBe('normal');
     });
+
+    it('#62.4: suppresses fallback to unlabelled 5h $ in Total & Composer Est. Quota Cap when quotaWindowMode="7d" has a weekly reading with suppressed 7d $', () => {
+        const dom = createOverlayDomHarness();
+
+        // 1. `quotaWindowMode: '7d'` + weekly reading (`25%`) where `7d` `$` is suppressed/unestimated while `5h` `$` (`~$39.15 left / ~$45.00 est.`) exists:
+        //    BOTH TopBar Total & Composer popover MUST hide `Est. Quota Cap` rather than leaking the unlabelled `5h` dollar string!
+        dom.handle.applyState(buildBaseOverlayPayload({
+            quotaWindowMode: '7d',
+            estQuotaCapSummary: undefined,
+            sessionQuotaWeeklyPct: 25,
+            sessionQuotaWeeklyValueText: undefined,
+            weeklyValueText: undefined,
+            sessionQuota5hPct: 87,
+            sessionQuota5hValueText: '~$39.15 left / ~$45.00 est.',
+            fiveHourValueText: '~$39.15 left / ~$45.00 est.',
+            primaryCompactValueText: undefined,
+            quotaPools: [{
+                poolKey: 'gemini',
+                label: 'Gemini',
+                remainingPct: 87,
+                weeklyRemainingPct: 25,
+                isCurrentSessionModel: true,
+                fiveHourValueText: '~$39.15 left / ~$45.00 est.',
+                fiveHourCompactValueText: '~$39',
+            }],
+        }), { appTopBarEnabled: true, appComposerRingEnabled: true });
+
+        const topHost = dom.getTopBarHost()!;
+        const compHost = dom.getComposerHost()!;
+        const totalPill = findElements(topHost.shadowRoot, el => el.getAttribute('data-view') === 'total')[0];
+        totalPill.dispatch('click');
+        const qpBody = findElements(topHost.shadowRoot, el => el.classList.contains('acm-qp-body'))[0];
+
+        expect(findElements(qpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
+        expect(qpBody.textContent).not.toContain('~$39.15');
+        const compCapSuppressed = findElements(compHost.shadowRoot, el => el.getAttribute('data-kv') === 'est-quota-cap')[0];
+        expect(compCapSuppressed.style.display).toBe('none');
+
+        // 2. When `7d` `$` IS present in `7d` mode, both TopBar Total & Composer display the `7d` `$` summary cleanly
+        dom.handle.applyState(buildBaseOverlayPayload({
+            quotaWindowMode: '7d',
+            estQuotaCapSummary: undefined,
+            sessionQuotaWeeklyPct: 94,
+            sessionQuotaWeeklyValueText: '~$169.20 left / ~$180.00 est.',
+            weeklyValueText: '~$169.20 left / ~$180.00 est.',
+            sessionQuota5hPct: 87,
+            sessionQuota5hValueText: '~$39.15 left / ~$45.00 est.',
+            fiveHourValueText: '~$39.15 left / ~$45.00 est.',
+        }), { appTopBarEnabled: true, appComposerRingEnabled: true });
+
+        const totalCap7d = findElements(qpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')[0];
+        expect(totalCap7d).toBeDefined();
+        expect(totalCap7d.textContent).toContain('~$169.20 left / ~$180.00 est.');
+        const compCap7d = findElements(compHost.shadowRoot, el => el.getAttribute('data-kv') === 'est-quota-cap')[0];
+        expect(compCap7d.style.display).toBe('');
+        expect(compCap7d.textContent).toContain('~$169.20 left / ~$180.00 est.');
+
+        // 3. When NO weekly reading exists anywhere (`sessionQuotaWeeklyPct: null`, `weeklyRemainingPct: null`), `7d` mode falls back to `5h` `$`
+        dom.handle.applyState(buildBaseOverlayPayload({
+            quotaWindowMode: '7d',
+            estQuotaCapSummary: undefined,
+            sessionQuotaWeeklyPct: null,
+            sessionQuotaWeeklyValueText: undefined,
+            weeklyValueText: undefined,
+            sessionQuota5hPct: 87,
+            sessionQuota5hValueText: '~$39.15 left / ~$45.00 est.',
+            fiveHourValueText: '~$39.15 left / ~$45.00 est.',
+            quotaPools: [{
+                poolKey: 'gemini',
+                label: 'Gemini',
+                remainingPct: 87,
+                weeklyRemainingPct: null,
+                isCurrentSessionModel: true,
+                fiveHourValueText: '~$39.15 left / ~$45.00 est.',
+            }],
+        }), { appTopBarEnabled: true, appComposerRingEnabled: true });
+
+        const totalCapFallback5h = findElements(qpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')[0];
+        expect(totalCapFallback5h).toBeDefined();
+        expect(totalCapFallback5h.textContent).toContain('~$39.15 left / ~$45.00 est.');
+    });
 });
 
 // ─── 2. IDE VS Code StatusBarItem & Tooltip Budget Tests ────────────────────

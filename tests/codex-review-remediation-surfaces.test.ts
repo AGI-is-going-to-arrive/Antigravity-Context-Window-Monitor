@@ -3587,6 +3587,18 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(gemPoolMixed?.remainingPct).toBeCloseTo(90, 5);
         expect(gemPoolMixed?.fiveHourCompactValueText).toContain('$90');
         expect(gemPoolMixed?.weeklyCompactValueText).toBeUndefined();
+        // #62.4: Applying `mixedOverlay` (`quotaWindowMode: '7d'`, unverified 7d `25%`, verified 5h `~$90`) to CDP runtime
+        // MUST NOT fall back to unlabelled `5h` `~$90` inside TopBar `'total'` Est. Quota Cap!
+        const mixedHarness = createOverlayHarness();
+        mixedHarness.handle.applyState(mixedOverlay, { appTopBarEnabled: true, appComposerRingEnabled: false });
+        const mixedTopHost = mixedHarness.doc.getElementById(CDP_TOPBAR_HOST_ID)!;
+        const mixedTotalPill = findOverlayEls(mixedTopHost.shadowRoot, el => el.getAttribute('data-view') === 'total')[0];
+        for (const fn of mixedTotalPill.listeners.get('click') ?? []) {
+            fn({ type: 'click', target: mixedTotalPill, preventDefault: () => {}, stopPropagation: () => {} });
+        }
+        const mixedQpBody = findOverlayEls(mixedTopHost.shadowRoot, el => el.classList.contains('acm-qp-body'))[0];
+        expect(findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
+        expect(mixedQpBody.textContent).not.toContain('$90');
 
         // #53.12 (App Sidecar): Empty `GetUserStatus` (`configs: [], userInfo: null`) resets `userInfoVerifiedGeneration = -1`
         // so a subsequent `fetchUserQuotaSummary` (`0.11`) is NOT attributed to retained Alice!
