@@ -890,15 +890,12 @@ describe('[cdp-binding-remote-ssh-v1185]', () => {
                 expect(receivedActions).toHaveLength(2);
                 expect(receivedActions[1]).toEqual({ command: 'togglePause', source: 'topbar', targetId: 'hub-sec' });
 
-                // 7. Runtime.executionContextDestroyed removes destroyed context cleanly
-                emitEvent('Runtime.executionContextCreated', {
-                    context: { id: 13, origin, auxData: { isDefault: true, frameId: 'MAIN_FRAME_2' } },
-                });
+                // 7. Runtime.executionContextDestroyed removing the LAST main-frame context MUST still fail closed!
                 emitEvent('Runtime.executionContextDestroyed', { executionContextId: 11 });
                 emitEvent('Runtime.bindingCalled', {
                     name: CDP_ACTION_BINDING_NAME,
                     executionContextId: 11,
-                    payload: JSON.stringify({ reqId: 'destroyed-ctx', token: token2, origin, command: 'refresh' }),
+                    payload: JSON.stringify({ reqId: 'destroyed-last-ctx', token: token2, origin, command: 'refresh' }),
                 });
                 await flushMicrotasks();
                 expect(receivedActions).toHaveLength(2);
@@ -907,12 +904,153 @@ describe('[cdp-binding-remote-ssh-v1185]', () => {
                 emitEvent('Page.frameNavigated', { frame: { id: 'MAIN_FRAME_2', url: 'https://evil.example.com/' } });
                 emitEvent('Runtime.bindingCalled', {
                     name: CDP_ACTION_BINDING_NAME,
-                    executionContextId: 13,
+                    executionContextId: 11,
                     payload: JSON.stringify({ reqId: 'post-xorigin', token: token2, origin, command: 'refresh' }),
                 });
                 await flushMicrotasks();
                 expect(receivedActions).toHaveLength(2);
                 expect(open).toBe(false);
+            } finally {
+                await mgr.dispose();
+            }
+        });
+
+        it('fails closed when mainFrameContextIds becomes empty (executionContextsCleared / last-context-destroyed / sub-frame-only) and rejects opaque origin:"" or missing auxData.frameId', async () => {
+            const origin = 'https://127.0.0.1:62501';
+            const receivedActions: CdpOverlayBridgeAction[] = [];
+            let open = true;
+            const eventListeners = new Set<(method: string, params?: Record<string, unknown>) => void>();
+            const emitEvent = (method: string, params?: Record<string, unknown>) => {
+                for (const fn of [...eventListeners]) { fn(method, params); }
+            };
+            const injectedTokens: string[] = [];
+
+            const fakeClient: CdpClientLike = {
+                get isOpen() { return open; },
+                send: async <T = unknown>(method: string) => {
+                    if (method === 'Page.getFrameTree') {
+                        return { frameTree: { frame: { id: 'MAIN_FRAME_STRICT' } } } as T;
+                    }
+                    if (method === 'Runtime.enable') {
+                        // Only hostile/invalid contexts initially observed -> mainFrameContextIds stays EMPTY!
+                        emitEvent('Runtime.executionContextCreated', {
+                            context: { id: 50, origin: '', auxData: { isDefault: true, frameId: 'MAIN_FRAME_STRICT' } },
+                        });
+                        emitEvent('Runtime.executionContextCreated', {
+                            context: { id: 51, auxData: { isDefault: true, frameId: 'MAIN_FRAME_STRICT' } },
+                        });
+                        emitEvent('Runtime.executionContextCreated', {
+                            context: { id: 52, origin, auxData: { isDefault: true } },
+                        });
+                        emitEvent('Runtime.executionContextCreated', {
+                            context: { id: 53, origin, auxData: { isDefault: true, frameId: '' } },
+                        });
+                        emitEvent('Runtime.executionContextCreated', {
+                            context: { id: 54, origin },
+                        });
+                        emitEvent('Runtime.executionContextCreated', {
+                            context: { id: 55, origin, auxData: { isDefault: true, frameId: 'SUB_FRAME_X' } },
+                        });
+                        return {} as T;
+                    }
+                    return {} as T;
+                },
+                evaluate: async <T = unknown>(expr: string) => {
+                    const m = /"bridgeToken":"([a-f0-9]{64})"/.exec(expr);
+                    if (m) { injectedTokens.push(m[1]); }
+                    return { ok: true, origin } as T;
+                },
+                onEvent: (fn) => {
+                    eventListeners.add(fn);
+                    return () => { eventListeners.delete(fn); };
+                },
+                close: async () => { open = false; },
+            };
+
+            const mgr = createCdpAmbientOverlayManager({
+                platform: 'darwin',
+                enableActionBridge: true,
+                discoverActivePort: () => ({ port: 9222, wsPath: '/devtools/browser/strict', filePath: '/tmp/DevToolsActivePort' }),
+                fetchTargets: async () => [{
+                    id: 'hub-strict',
+                    type: 'page',
+                    title: 'Antigravity',
+                    url: `${origin}/`,
+                    webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/hub-strict',
+                }],
+                connectClient: async () => fakeClient,
+                onBridgeAction: (action) => { receivedActions.push(action); },
+            });
+
+            try {
+                await mgr.updatePayload(makeSamplePayload());
+                await mgr.setToggles({ appComposerRingEnabled: true, appTopBarEnabled: false });
+                const token = injectedTokens.at(-1)!;
+                expect(token).toMatch(/^[a-f0-9]{64}$/);
+
+                // 1. All empty-origin / missing-origin / missing-frameId / sub-frame contexts AND omitted executionContextId MUST fail closed!
+                for (const badId of [50, 51, 52, 53, 54, 55, 999, undefined]) {
+                    emitEvent('Runtime.bindingCalled', {
+                        name: CDP_ACTION_BINDING_NAME,
+                        ...(badId !== undefined ? { executionContextId: badId } : {}),
+                        payload: JSON.stringify({ reqId: `strict-${String(badId)}`, token, origin, command: 'refresh' }),
+                    });
+                }
+                await flushMicrotasks();
+                expect(receivedActions).toEqual([]);
+
+                // 2. Valid main-frame context created -> accepted!
+                emitEvent('Runtime.executionContextCreated', {
+                    context: { id: 60, origin, auxData: { isDefault: true, frameId: 'MAIN_FRAME_STRICT' } },
+                });
+                // Omitted executionContextId MUST STILL be rejected even when a valid context exists!
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    payload: JSON.stringify({ reqId: 'omitted-id', token, origin, command: 'refresh' }),
+                });
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 60,
+                    payload: JSON.stringify({ reqId: 'valid-60', token, origin, command: 'refresh', source: 'composer' }),
+                });
+                await flushMicrotasks();
+                expect(receivedActions).toEqual([{ command: 'refresh', source: 'composer', targetId: 'hub-strict' }]);
+
+                // 3. Destroying the LAST main-frame context (60) leaves mainFrameContextIds empty -> MUST fail closed!
+                emitEvent('Runtime.executionContextDestroyed', { executionContextId: 60 });
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 60,
+                    payload: JSON.stringify({ reqId: 'after-destroy-last', token, origin, command: 'refresh' }),
+                });
+                await flushMicrotasks();
+                expect(receivedActions).toHaveLength(1);
+
+                // 4. Recreate valid context (61), then clear ALL contexts via Runtime.executionContextsCleared -> MUST fail closed!
+                emitEvent('Runtime.executionContextCreated', {
+                    context: { id: 61, origin, auxData: { isDefault: true, frameId: 'MAIN_FRAME_STRICT' } },
+                });
+                emitEvent('Runtime.executionContextsCleared', {});
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 61,
+                    payload: JSON.stringify({ reqId: 'after-cleared', token, origin, command: 'refresh' }),
+                });
+                await flushMicrotasks();
+                expect(receivedActions).toHaveLength(1);
+
+                // 5. New valid main-frame context (62) after clear works cleanly!
+                emitEvent('Runtime.executionContextCreated', {
+                    context: { id: 62, origin, auxData: { isDefault: true, frameId: 'MAIN_FRAME_STRICT' } },
+                });
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 62,
+                    payload: JSON.stringify({ reqId: 'recovered-62', token, origin, command: 'togglePause', source: 'topbar' }),
+                });
+                await flushMicrotasks();
+                expect(receivedActions).toHaveLength(2);
+                expect(receivedActions[1]).toEqual({ command: 'togglePause', source: 'topbar', targetId: 'hub-strict' });
             } finally {
                 await mgr.dispose();
             }

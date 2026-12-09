@@ -1426,6 +1426,7 @@ interface AttachedHubTarget {
     bootstrapped: boolean;
     grant: OverlayTargetGrant;
     bindingReady: boolean;
+    seenExecutionContextEvent: boolean;
     mainFrameId?: string;
     mainFrameContextIds: Set<number>;
     unsubClose?: () => void;
@@ -1745,9 +1746,8 @@ export function createCdpAmbientOverlayManager(
         if (params?.name !== CDP_ACTION_BINDING_NAME || typeof params?.payload !== 'string') { return; }
         if (Buffer.byteLength(params.payload, 'utf8') > MAX_BRIDGE_BODY_BYTES) { return; }
         if (
-            entry.mainFrameContextIds.size > 0
-            && typeof params.executionContextId === 'number'
-            && !entry.mainFrameContextIds.has(params.executionContextId)
+            entry.seenExecutionContextEvent
+            && (typeof params.executionContextId !== 'number' || !entry.mainFrameContextIds.has(params.executionContextId))
         ) {
             return;
         }
@@ -1856,6 +1856,7 @@ export function createCdpAmbientOverlayManager(
         try { entry.unsubClose?.(); } catch { /* ignore */ }
         try { entry.unsubEvent?.(); } catch { /* ignore */ }
         entry.mainFrameContextIds.clear();
+        entry.seenExecutionContextEvent = false;
         entry.bindingReady = false;
         if (entry.client.isOpen) {
             if (unmountAll) {
@@ -1896,6 +1897,7 @@ export function createCdpAmbientOverlayManager(
                 try { entry.unsubClose?.(); } catch { /* ignore */ }
                 try { entry.unsubEvent?.(); } catch { /* ignore */ }
                 entry.mainFrameContextIds.clear();
+                entry.seenExecutionContextEvent = false;
                 entry.bindingReady = false;
             }
         }
@@ -2089,11 +2091,13 @@ export function createCdpAmbientOverlayManager(
                     bootstrapped: false,
                     grant,
                     bindingReady: false,
+                    seenExecutionContextEvent: false,
                     mainFrameContextIds: new Set<number>(),
                 };
                 if (typeof connected.onClose === 'function') {
                     entry.unsubClose = connected.onClose(() => {
                         entry.mainFrameContextIds.clear();
+                        entry.seenExecutionContextEvent = false;
                         handleTargetDisconnected(tid);
                     });
                 }
@@ -2101,6 +2105,7 @@ export function createCdpAmbientOverlayManager(
                     entry.unsubEvent = connected.onEvent((method, params) => {
                         if (method === 'Inspector.detached' || method === 'Target.detachedFromTarget') {
                             entry.mainFrameContextIds.clear();
+                            entry.seenExecutionContextEvent = false;
                             handleTargetDisconnected(tid);
                         } else if (method === 'Page.frameNavigated') {
                             const frame = params?.frame as { id?: string; parentId?: string; url?: string } | undefined;
@@ -2115,6 +2120,7 @@ export function createCdpAmbientOverlayManager(
                                 entry.bootstrapped = false;
                                 if (!navOrigin || navOrigin !== entry.allowedOrigin) {
                                     entry.mainFrameContextIds.clear();
+                                    entry.seenExecutionContextEvent = false;
                                     handleTargetDisconnected(tid);
                                     void connected.close().catch(() => {});
                                 } else {
@@ -2123,6 +2129,7 @@ export function createCdpAmbientOverlayManager(
                                 }
                             }
                         } else if (method === 'Runtime.executionContextCreated') {
+                            entry.seenExecutionContextEvent = true;
                             const ctx = params?.context as {
                                 id?: number;
                                 origin?: string;
@@ -2130,8 +2137,9 @@ export function createCdpAmbientOverlayManager(
                             } | undefined;
                             if (typeof ctx?.id === 'number') {
                                 const isDefault = ctx.auxData?.isDefault !== false;
-                                const frameMatches = !entry.mainFrameId || !ctx.auxData?.frameId || ctx.auxData.frameId === entry.mainFrameId;
-                                const originMatches = !ctx.origin || ctx.origin === entry.allowedOrigin;
+                                const frameMatches = !entry.mainFrameId
+                                    || (typeof ctx.auxData?.frameId === 'string' && ctx.auxData.frameId === entry.mainFrameId);
+                                const originMatches = typeof ctx.origin === 'string' && ctx.origin === entry.allowedOrigin;
                                 if (isDefault && frameMatches && originMatches) {
                                     entry.mainFrameContextIds.add(ctx.id);
                                 } else {
@@ -2139,10 +2147,12 @@ export function createCdpAmbientOverlayManager(
                                 }
                             }
                         } else if (method === 'Runtime.executionContextDestroyed') {
+                            entry.seenExecutionContextEvent = true;
                             if (typeof params?.executionContextId === 'number') {
                                 entry.mainFrameContextIds.delete(params.executionContextId);
                             }
                         } else if (method === 'Runtime.executionContextsCleared') {
+                            entry.seenExecutionContextEvent = true;
                             entry.mainFrameContextIds.clear();
                         } else if (method === 'Runtime.bindingCalled') {
                             handleBindingCalled(tid, entry, params);
