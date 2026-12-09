@@ -1087,7 +1087,7 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
 
             for (const lang of ['en', 'zh', 'both'] as const) {
                 setLanguageInMemory(lang);
-                const html = buildGMDataTabContent(null, gm, null, undefined, undefined, undefined, {}, undefined, undefined, undefined, {
+                const html = buildGMDataTabContent(null, gm, null, undefined, undefined, undefined, {}, undefined, {
                     nowMs: refNow,
                 });
 

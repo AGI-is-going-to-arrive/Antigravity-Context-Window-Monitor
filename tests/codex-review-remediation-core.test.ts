@@ -563,48 +563,55 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
 
     describe('#6 (P1): Catalog-only M530 calls settle with Gemini & cross-host shared-pool merge canonicalizes', () => {
         it('expands picker-only Gemini modelIds in DailyLedger and canonicalizes shared-pool settled merges', () => {
-            const ledger = new DailyLedger('2026-12-04', 'app');
-            const m530Call = makeGMCall({
-                executionId: 'teamwork-m530',
-                stepIndices: [2],
-                model: 'MODEL_PLACEHOLDER_M530',
-                modelDisplay: 'Gemini 4 Hydrogen Tiered (High)',
-                responseModel: 'gemini-4-hydrogen-tiered-high',
-                createdAt: '2026-12-04T09:00:00.000Z',
-                accountEmail: 'alice@corp.com',
-            });
-            ledger.recordCallsDetailed([{
-                call: m530Call,
-                dedupKey: ledgerDedupKey('conv-m530', m530Call),
-                cascadeId: 'conv-m530',
-                execStepOrdinal: 0,
-            }]);
+            const t0 = new Date(2026, 11, 4, 9, 0, 0).getTime();
+            vi.useFakeTimers({ toFake: ['Date'] });
+            try {
+                vi.setSystemTime(t0 + 60_000);
+                const ledger = new DailyLedger('2026-12-04', 'app');
+                const m530Call = makeGMCall({
+                    executionId: 'teamwork-m530',
+                    stepIndices: [2],
+                    model: 'MODEL_PLACEHOLDER_M530',
+                    modelDisplay: 'Gemini 4 Hydrogen Tiered (High)',
+                    responseModel: 'gemini-4-hydrogen-tiered-high',
+                    createdAt: new Date(t0).toISOString(),
+                    accountEmail: 'alice@corp.com',
+                });
+                ledger.recordCallsDetailed([{
+                    call: m530Call,
+                    dedupKey: ledgerDedupKey('conv-m530', m530Call),
+                    cascadeId: 'conv-m530',
+                    execStepOrdinal: 0,
+                }]);
 
-            // Picker-only Gemini IDs omit catalog-only MODEL_PLACEHOLDER_M530!
-            const pickerGeminiIds = ['MODEL_PLACEHOLDER_M16', 'MODEL_PLACEHOLDER_M18'];
-            expect(ledger.hasActiveCallsForPool(pickerGeminiIds, 'alice@corp.com')).toBe(true);
+                // Picker-only Gemini IDs omit catalog-only MODEL_PLACEHOLDER_M530!
+                const pickerGeminiIds = ['MODEL_PLACEHOLDER_M16', 'MODEL_PLACEHOLDER_M18'];
+                expect(ledger.hasActiveCallsForPool(pickerGeminiIds, 'alice@corp.com')).toBe(true);
 
-            const cutoffMs = Date.parse('2026-12-04T09:30:00.000Z');
-            const settled = ledger.settleForQuotaReset(pickerGeminiIds, 'alice@corp.com', cutoffMs);
-            expect(settled).not.toBeNull();
-            expect(settled!.totalCalls).toBe(1);
-            expect(ledger.hasActiveCallsForPool(pickerGeminiIds, 'alice@corp.com')).toBe(false);
-            expect(ledger.isPoolSettled(pickerGeminiIds, 'alice@corp.com', cutoffMs)).toBe(true);
-            expect(ledger.isPoolSettled(['MODEL_PLACEHOLDER_M530'], 'alice@corp.com', cutoffMs)).toBe(true);
+                const cutoffMs = t0 + 30 * 60_000;
+                const settled = ledger.settleForQuotaReset(pickerGeminiIds, 'alice@corp.com', cutoffMs);
+                expect(settled).not.toBeNull();
+                expect(settled!.totalCalls).toBe(1);
+                expect(ledger.hasActiveCallsForPool(pickerGeminiIds, 'alice@corp.com')).toBe(false);
+                expect(ledger.isPoolSettled(pickerGeminiIds, 'alice@corp.com', cutoffMs)).toBe(true);
+                expect(ledger.isPoolSettled(['MODEL_PLACEHOLDER_M530'], 'alice@corp.com', cutoffMs)).toBe(true);
 
-            // Cross-host settlement merge with differing picker model lists must NOT duplicate settled calls
-            const hostASettled = {
-                ...JSON.parse(JSON.stringify(settled)),
-                poolModelIds: ['MODEL_PLACEHOLDER_M16'],
-            };
-            const hostBSettled = {
-                ...JSON.parse(JSON.stringify(settled)),
-                poolModelIds: ['MODEL_PLACEHOLDER_M16', 'MODEL_PLACEHOLDER_M18', 'MODEL_PLACEHOLDER_M530'],
-                settledCutoffTime: cutoffMs + 5_000,
-            };
-            const mergedSettled = mergeSettledEntries([hostASettled], [hostBSettled]);
-            expect(mergedSettled).toHaveLength(1);
-            expect((mergedSettled[0] as { totalCalls: number }).totalCalls).toBe(1);
+                // Cross-host settlement merge with differing picker model lists must NOT duplicate settled calls
+                const hostASettled = {
+                    ...JSON.parse(JSON.stringify(settled)),
+                    poolModelIds: ['MODEL_PLACEHOLDER_M16'],
+                };
+                const hostBSettled = {
+                    ...JSON.parse(JSON.stringify(settled)),
+                    poolModelIds: ['MODEL_PLACEHOLDER_M16', 'MODEL_PLACEHOLDER_M18', 'MODEL_PLACEHOLDER_M530'],
+                    settledCutoffTime: cutoffMs + 5_000,
+                };
+                const mergedSettled = mergeSettledEntries([hostASettled], [hostBSettled]);
+                expect(mergedSettled).toHaveLength(1);
+                expect((mergedSettled[0] as { totalCalls: number }).totalCalls).toBe(1);
+            } finally {
+                vi.useRealTimers();
+            }
         });
     });
 
@@ -850,38 +857,45 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(restoredTracker._ledgerPositions.get('conv-straddle')).toBe(1);
 
             // 2. Step #2 with identical tokens & timestamp must NEVER claim Step #1's bare legacy slot when execStepOrdinal > 0
-            const ledger = new DailyLedger('2026-12-04', 'app');
-            const step1 = makeGMCall({
-                executionId: 'equal-tok-turn',
-                stepIndices: [1],
-                inputTokens: 5_000,
-                outputTokens: 300,
-                createdAt: '2026-12-04T09:00:00.000Z',
-            });
-            ledger.recordCallsDetailed([{
-                call: step1,
-                dedupKey: 'conv-eq|exec%3Aequal-tok-turn',
-                cascadeId: 'conv-eq',
-            }]);
-            expect(ledger.getLiveDaySnapshot().accounts['alice@corp.com'].totalCalls).toBe(1);
+            const tStep = new Date(2026, 11, 4, 9, 0, 0).getTime();
+            vi.useFakeTimers({ toFake: ['Date'] });
+            try {
+                vi.setSystemTime(tStep + 60_000);
+                const ledger = new DailyLedger('2026-12-04', 'app');
+                const step1 = makeGMCall({
+                    executionId: 'equal-tok-turn',
+                    stepIndices: [1],
+                    inputTokens: 5_000,
+                    outputTokens: 300,
+                    createdAt: new Date(tStep).toISOString(),
+                });
+                ledger.recordCallsDetailed([{
+                    call: step1,
+                    dedupKey: 'conv-eq|exec%3Aequal-tok-turn',
+                    cascadeId: 'conv-eq',
+                }]);
+                expect(ledger.getLiveDaySnapshot().accounts['alice@corp.com'].totalCalls).toBe(1);
 
-            // Tracker cursor skipped Step #1 and submits Step #2 (execStepOrdinal = 1) with identical tokens
-            const step2SameTokens = makeGMCall({
-                executionId: 'equal-tok-turn',
-                stepIndices: [2],
-                inputTokens: 5_000,
-                outputTokens: 300,
-                createdAt: '2026-12-04T09:00:00.000Z',
-            });
-            const step2Res = ledger.recordCallsDetailed([{
-                call: step2SameTokens,
-                dedupKey: ledgerDedupKey('conv-eq', step2SameTokens),
-                cascadeId: 'conv-eq',
-                callIndex: 1,
-                execStepOrdinal: 1,
-            }]);
-            expect(step2Res.added).toBe(1);
-            expect(ledger.getLiveDaySnapshot().accounts['alice@corp.com'].totalCalls).toBe(2);
+                // Tracker cursor skipped Step #1 and submits Step #2 (execStepOrdinal = 1) with identical tokens
+                const step2SameTokens = makeGMCall({
+                    executionId: 'equal-tok-turn',
+                    stepIndices: [2],
+                    inputTokens: 5_000,
+                    outputTokens: 300,
+                    createdAt: new Date(tStep).toISOString(),
+                });
+                const step2Res = ledger.recordCallsDetailed([{
+                    call: step2SameTokens,
+                    dedupKey: ledgerDedupKey('conv-eq', step2SameTokens),
+                    cascadeId: 'conv-eq',
+                    callIndex: 1,
+                    execStepOrdinal: 1,
+                }]);
+                expect(step2Res.added).toBe(1);
+                expect(ledger.getLiveDaySnapshot().accounts['alice@corp.com'].totalCalls).toBe(2);
+            } finally {
+                vi.useRealTimers();
+            }
         });
 
         it('#8d: DurableState mergeDailyLedgerState3Way reconciles active step-qualified Call #1 against ID-only settled bare exec:<E>', () => {
@@ -2553,48 +2567,55 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         it('#R3.6a, #R3.6b & #R3.6c: skips accountInferred LedgerRecordedCalls, defers RUNNING streaming GM calls, and supports injected GMTracker clock + live post-switch manifestMember turns', async () => {
             const t0 = Date.parse('2026-12-04T10:00:00.000Z');
             const dateKey = toLocalDateKey(new Date(t0));
-            const ledger = new DailyLedger(dateKey);
+            let restoredLedger: DailyLedger;
+            vi.useFakeTimers({ toFake: ['Date'] });
+            try {
+                vi.setSystemTime(t0 + 10_000);
+                const ledger = new DailyLedger(dateKey);
 
-            // #R3.6a: Record one inferred call and one verified call, settle, 3-way merge, and collect for named account
-            ledger.recordCalls([
-                {
-                    dedupKey: 'conv-inf|exec:inf-1|step:1',
-                    cascadeId: 'conv-inf',
-                    callIndex: 0,
-                    call: makeGMCall({
-                        executionId: 'inf-1',
-                        stepIndices: [1],
-                        model: 'MODEL_PLACEHOLDER_M37',
-                        estimatedCost: 5.0,
-                        accountEmail: 'alice@corp.com',
-                        accountInferred: true,
-                        createdAt: new Date(t0 + 1_000).toISOString(),
-                    }),
-                },
-                {
-                    dedupKey: 'conv-ver|exec:ver-1|step:1',
-                    cascadeId: 'conv-ver',
-                    callIndex: 0,
-                    call: makeGMCall({
-                        executionId: 'ver-1',
-                        stepIndices: [1],
-                        model: 'MODEL_PLACEHOLDER_M37',
-                        estimatedCost: 2.0,
-                        accountEmail: 'alice@corp.com',
-                        createdAt: new Date(t0 + 2_000).toISOString(),
-                    }),
-                },
-            ]);
-            expect(ledger.getAccountActive('alice@corp.com')!.recordedCalls.find(c => c.callId.includes('inf-1'))?.accountInferred).toBe(true);
+                // #R3.6a: Record one inferred call and one verified call, settle, 3-way merge, and collect for named account
+                ledger.recordCalls([
+                    {
+                        dedupKey: 'conv-inf|exec:inf-1|step:1',
+                        cascadeId: 'conv-inf',
+                        callIndex: 0,
+                        call: makeGMCall({
+                            executionId: 'inf-1',
+                            stepIndices: [1],
+                            model: 'MODEL_PLACEHOLDER_M37',
+                            estimatedCost: 5.0,
+                            accountEmail: 'alice@corp.com',
+                            accountInferred: true,
+                            createdAt: new Date(t0 + 1_000).toISOString(),
+                        }),
+                    },
+                    {
+                        dedupKey: 'conv-ver|exec:ver-1|step:1',
+                        cascadeId: 'conv-ver',
+                        callIndex: 0,
+                        call: makeGMCall({
+                            executionId: 'ver-1',
+                            stepIndices: [1],
+                            model: 'MODEL_PLACEHOLDER_M37',
+                            estimatedCost: 2.0,
+                            accountEmail: 'alice@corp.com',
+                            createdAt: new Date(t0 + 2_000).toISOString(),
+                        }),
+                    },
+                ]);
+                expect(ledger.getAccountActive('alice@corp.com')!.recordedCalls.find(c => c.callId.includes('inf-1'))?.accountInferred).toBe(true);
 
-            // Settle and run through 3-way merge to verify `accountInferred` survives settlement & merge
-            ledger.settleForQuotaReset(['MODEL_PLACEHOLDER_M37'], 'alice@corp.com', t0 + 5_000);
-            const mergedState = mergeDailyLedgerState3Way(
-                undefined,
-                ledger.serialize() as unknown as Record<string, unknown>,
-                ledger.serialize() as unknown as Record<string, unknown>,
-            ) as unknown as DailyLedgerState;
-            const restoredLedger = DailyLedger.restore(mergedState);
+                // Settle and run through 3-way merge to verify `accountInferred` survives settlement & merge
+                ledger.settleForQuotaReset(['MODEL_PLACEHOLDER_M37'], 'alice@corp.com', t0 + 5_000);
+                const mergedState = mergeDailyLedgerState3Way(
+                    undefined,
+                    ledger.serialize() as unknown as Record<string, unknown>,
+                    ledger.serialize() as unknown as Record<string, unknown>,
+                ) as unknown as DailyLedgerState;
+                restoredLedger = DailyLedger.restore(mergedState);
+            } finally {
+                vi.useRealTimers();
+            }
 
             // #R3.6b: Running GM summary with a trailing unfinalized nostep / no-executionId call is deferred
             const runningConv: GMConversationData = {
@@ -3415,88 +3436,94 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(mDir2.accounts['alice@corp.com'].recordedCalls[0].unpriced).toBe(true);
 
             // 2. DailyLedger upgrades `'unknown'` surface on legacy collapse AND reconciles timing-only finalization on settled entries
-            const ledger = new DailyLedger(dateKey);
-            ledger.recordCalls([{
-                dedupKey: 'c1|exec:surf-1',
-                cascadeId: 'c1',
-                callIndex: 0,
-                surface: 'unknown',
-                call: makeGMCall({
-                    model: 'MODEL_PLACEHOLDER_M37',
-                    modelDisplay: 'Gemini 4 Neon',
-                    executionId: 'surf-1',
-                    stepIndices: [],
-                    inputTokens: 500,
-                    outputTokens: 100,
-                    ttftSeconds: 0,
-                    streamingSeconds: 0,
-                    accountEmail: 'alice@corp.com',
-                    createdAt: new Date(t0 + 1_000).toISOString(),
-                }),
-            }]);
-            ledger.recordCalls([{
-                dedupKey: 'c1|exec:surf-1|step:1',
-                cascadeId: 'c1',
-                callIndex: 0,
-                execStepOrdinal: 0,
-                surface: 'app',
-                call: makeGMCall({
-                    model: 'MODEL_PLACEHOLDER_M37',
-                    modelDisplay: 'Gemini 4 Neon',
-                    executionId: 'surf-1',
-                    stepIndices: [1],
-                    inputTokens: 500,
-                    outputTokens: 100,
-                    ttftSeconds: 0,
-                    streamingSeconds: 0,
-                    accountEmail: 'alice@corp.com',
-                    createdAt: new Date(t0 + 1_000).toISOString(),
-                }),
-            }]);
-            expect(ledger.getAccountActive('alice@corp.com')!.recordedCalls[0].surface).toBe('app');
+            vi.useFakeTimers({ toFake: ['Date'] });
+            try {
+                vi.setSystemTime(t0 + 10_000);
+                const ledger = new DailyLedger(dateKey);
+                ledger.recordCalls([{
+                    dedupKey: 'c1|exec:surf-1',
+                    cascadeId: 'c1',
+                    callIndex: 0,
+                    surface: 'unknown',
+                    call: makeGMCall({
+                        model: 'MODEL_PLACEHOLDER_M37',
+                        modelDisplay: 'Gemini 4 Neon',
+                        executionId: 'surf-1',
+                        stepIndices: [],
+                        inputTokens: 500,
+                        outputTokens: 100,
+                        ttftSeconds: 0,
+                        streamingSeconds: 0,
+                        accountEmail: 'alice@corp.com',
+                        createdAt: new Date(t0 + 1_000).toISOString(),
+                    }),
+                }]);
+                ledger.recordCalls([{
+                    dedupKey: 'c1|exec:surf-1|step:1',
+                    cascadeId: 'c1',
+                    callIndex: 0,
+                    execStepOrdinal: 0,
+                    surface: 'app',
+                    call: makeGMCall({
+                        model: 'MODEL_PLACEHOLDER_M37',
+                        modelDisplay: 'Gemini 4 Neon',
+                        executionId: 'surf-1',
+                        stepIndices: [1],
+                        inputTokens: 500,
+                        outputTokens: 100,
+                        ttftSeconds: 0,
+                        streamingSeconds: 0,
+                        accountEmail: 'alice@corp.com',
+                        createdAt: new Date(t0 + 1_000).toISOString(),
+                    }),
+                }]);
+                expect(ledger.getAccountActive('alice@corp.com')!.recordedCalls[0].surface).toBe('app');
 
-            // Settle, then reconcile timing-only finalization (`ttftSeconds: 0.7`, `streamingSeconds: 2.5` with unchanged tokens/cost)
-            ledger.settleForQuotaReset(['MODEL_PLACEHOLDER_M37'], 'alice@corp.com', t0 + 5_000);
-            const reconciledTiming = ledger.reconcileRecordedCalls([{
-                dedupKey: 'c1|exec:surf-1|step:1',
-                cascadeId: 'c1',
-                callIndex: 0,
-                execStepOrdinal: 0,
-                surface: 'app',
-                call: makeGMCall({
-                    model: 'MODEL_PLACEHOLDER_M37',
-                    modelDisplay: 'Gemini 4 Neon',
-                    executionId: 'surf-1',
-                    stepIndices: [1],
-                    inputTokens: 500,
-                    outputTokens: 100,
-                    ttftSeconds: 0.7,
-                    streamingSeconds: 2.5,
-                    accountEmail: 'alice@corp.com',
-                    createdAt: new Date(t0 + 1_000).toISOString(),
-                }),
-            }]);
-            expect(reconciledTiming).toBe(1);
-            const settledEntry = ledger.serialize().settled?.[0];
-            const settledTel = settledEntry?.modelTelemetry ? Object.values(settledEntry.modelTelemetry)[0] : undefined;
-            expect(settledTel?.ttftCount).toBe(1);
-            expect(settledTel?.streamingSum).toBeCloseTo(2.5, 6);
+                // Settle, then reconcile timing-only finalization (`ttftSeconds: 0.7`, `streamingSeconds: 2.5` with unchanged tokens/cost)
+                ledger.settleForQuotaReset(['MODEL_PLACEHOLDER_M37'], 'alice@corp.com', t0 + 5_000);
+                const reconciledTiming = ledger.reconcileRecordedCalls([{
+                    dedupKey: 'c1|exec:surf-1|step:1',
+                    cascadeId: 'c1',
+                    callIndex: 0,
+                    execStepOrdinal: 0,
+                    surface: 'app',
+                    call: makeGMCall({
+                        model: 'MODEL_PLACEHOLDER_M37',
+                        modelDisplay: 'Gemini 4 Neon',
+                        executionId: 'surf-1',
+                        stepIndices: [1],
+                        inputTokens: 500,
+                        outputTokens: 100,
+                        ttftSeconds: 0.7,
+                        streamingSeconds: 2.5,
+                        accountEmail: 'alice@corp.com',
+                        createdAt: new Date(t0 + 1_000).toISOString(),
+                    }),
+                }]);
+                expect(reconciledTiming).toBe(1);
+                const settledEntry = ledger.serialize().settled?.[0];
+                const settledTel = settledEntry?.modelTelemetry ? Object.values(settledEntry.modelTelemetry)[0] : undefined;
+                expect(settledTel?.ttftCount).toBe(1);
+                expect(settledTel?.streamingSum).toBeCloseTo(2.5, 6);
 
-            // 3. Unhydrated GMTracker stub (`hydrated: false, calls: []`, `lastRecorded = 3`) does NOT trigger false REVERT
-            const seedGm = new GMTracker();
-            ((seedGm as unknown as { _cache: Map<string, GMConversationData> })._cache).set(
-                'conv-stub',
-                makeConversationData('conv-stub', [
-                    makeGMCall({ executionId: 's1' }),
-                    makeGMCall({ executionId: 's2' }),
-                    makeGMCall({ executionId: 's3' }),
-                ]),
-            );
-            seedGm.markLedgerEntriesRecorded(seedGm.getNewCallsSinceLastRecord().entries);
-            const gm = GMTracker.restore(seedGm.serialize());
-            const stubPoll = gm.getNewCallsSinceLastRecord();
-            expect(stubPoll.revertedCascadeIds).toEqual([]);
-            expect(((gm as unknown as { _ledgerPositions: Map<string, number> })._ledgerPositions).get('conv-stub')).toBe(3);
+                // 3. Unhydrated GMTracker stub (`hydrated: false, calls: []`, `lastRecorded = 3`) does NOT trigger false REVERT
+                const seedGm = new GMTracker();
+                ((seedGm as unknown as { _cache: Map<string, GMConversationData> })._cache).set(
+                    'conv-stub',
+                    makeConversationData('conv-stub', [
+                        makeGMCall({ executionId: 's1' }),
+                        makeGMCall({ executionId: 's2' }),
+                        makeGMCall({ executionId: 's3' }),
+                    ]),
+                );
+                seedGm.markLedgerEntriesRecorded(seedGm.getNewCallsSinceLastRecord().entries);
+                const gm = GMTracker.restore(seedGm.serialize());
+                const stubPoll = gm.getNewCallsSinceLastRecord();
+                expect(stubPoll.revertedCascadeIds).toEqual([]);
+                expect(((gm as unknown as { _ledgerPositions: Map<string, number> })._ledgerPositions).get('conv-stub')).toBe(3);
+            } finally {
+                vi.useRealTimers();
+            }
 
             // 4. CliUsageScanner Pass-1 exact reservation: `.db` has ONLY `exec:E|step:2`; `.jsonl` has stepless `exec:E` BEFORE `exec:E|step:2` -> BOTH survive (2 calls)!
             const cliDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-r3-cli-'));
@@ -3917,38 +3944,44 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(addedCall1).toBe(0);
 
             // 2. #53.11: Multi-call `'unknown'` bucket (`totalCalls = 2`, no `surfaceBreakdown`) upgrading 1 call to `'app'` builds `{ unknown: 1, app: 1 }`!
-            const multiLedger = new DailyLedger(dateKey);
-            multiLedger.recordCalls([
-                {
-                    dedupKey: 'c1|exec:m1',
+            vi.useFakeTimers({ toFake: ['Date'] });
+            try {
+                vi.setSystemTime(t0 + 10_000);
+                const multiLedger = new DailyLedger(dateKey);
+                multiLedger.recordCalls([
+                    {
+                        dedupKey: 'c1|exec:m1',
+                        cascadeId: 'c1',
+                        callIndex: 0,
+                        surface: 'unknown',
+                        call: makeGMCall({ executionId: 'm1', stepIndices: [], inputTokens: 100, outputTokens: 50, accountEmail: 'alice@corp.com', createdAt: new Date(t0 + 1_000).toISOString() }),
+                    },
+                    {
+                        dedupKey: 'c1|exec:m2',
+                        cascadeId: 'c1',
+                        callIndex: 1,
+                        surface: 'unknown',
+                        call: makeGMCall({ executionId: 'm2', stepIndices: [], inputTokens: 300, outputTokens: 150, accountEmail: 'alice@corp.com', createdAt: new Date(t0 + 2_000).toISOString() }),
+                    },
+                ]);
+                expect(multiLedger.getAccountActive('alice@corp.com')!.surfaceBreakdown).toBeUndefined();
+
+                // Claim `m1` alone with `surface: 'app'`
+                multiLedger.recordCalls([{
+                    dedupKey: 'c1|exec:m1|step:1',
                     cascadeId: 'c1',
                     callIndex: 0,
-                    surface: 'unknown',
-                    call: makeGMCall({ executionId: 'm1', stepIndices: [], inputTokens: 100, outputTokens: 50, accountEmail: 'alice@corp.com', createdAt: new Date(t0 + 1_000).toISOString() }),
-                },
-                {
-                    dedupKey: 'c1|exec:m2',
-                    cascadeId: 'c1',
-                    callIndex: 1,
-                    surface: 'unknown',
-                    call: makeGMCall({ executionId: 'm2', stepIndices: [], inputTokens: 300, outputTokens: 150, accountEmail: 'alice@corp.com', createdAt: new Date(t0 + 2_000).toISOString() }),
-                },
-            ]);
-            expect(multiLedger.getAccountActive('alice@corp.com')!.surfaceBreakdown).toBeUndefined();
-
-            // Claim `m1` alone with `surface: 'app'`
-            multiLedger.recordCalls([{
-                dedupKey: 'c1|exec:m1|step:1',
-                cascadeId: 'c1',
-                callIndex: 0,
-                execStepOrdinal: 0,
-                surface: 'app',
-                call: makeGMCall({ executionId: 'm1', stepIndices: [1], inputTokens: 100, outputTokens: 50, accountEmail: 'alice@corp.com', createdAt: new Date(t0 + 1_000).toISOString() }),
-            }]);
-            const multiBucket = multiLedger.getAccountActive('alice@corp.com')!;
-            expect(multiBucket.surfaceBreakdown?.app?.calls).toBe(1);
-            expect(multiBucket.surfaceBreakdown?.unknown?.calls).toBe(1);
-            expect(multiBucket.surfaceBreakdown?.unknown?.inputTokens).toBe(300);
+                    execStepOrdinal: 0,
+                    surface: 'app',
+                    call: makeGMCall({ executionId: 'm1', stepIndices: [1], inputTokens: 100, outputTokens: 50, accountEmail: 'alice@corp.com', createdAt: new Date(t0 + 1_000).toISOString() }),
+                }]);
+                const multiBucket = multiLedger.getAccountActive('alice@corp.com')!;
+                expect(multiBucket.surfaceBreakdown?.app?.calls).toBe(1);
+                expect(multiBucket.surfaceBreakdown?.unknown?.calls).toBe(1);
+                expect(multiBucket.surfaceBreakdown?.unknown?.inputTokens).toBe(300);
+            } finally {
+                vi.useRealTimers();
+            }
         });
 
         it('#53.6 & #53.10: persistAndFlush honors pUpdate commit receipt + live merged rollback base, and CliUsageScanner buffers brain/ + sessions/ JSONL before 2-pass matching', async () => {
