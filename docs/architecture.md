@@ -1,4 +1,4 @@
-# Architecture & Multi-Agent Telemetry Design (v1.18.4)
+# Architecture & Multi-Agent Telemetry Design (v1.18.5)
 
 [简体中文](zh/architecture.md)
 
@@ -48,7 +48,7 @@ Shared preferences (`AppSettings` synced via `state-v1.json`) are strictly separ
 4. **3-level authority hierarchy:**
    - **Level 1 (Explicit user action):** Pin, Lock/Unlock, Inspect/Back-to-Main, explicit Retarget.
    - **Level 2 (Authenticated host SDK):** Same-window `window.sidecar` callbacks (newer callbacks outrank stale getters).
-   - **Level 3 (Passive CDP DOM hints):** Explicit `?focused=` / focused split-pane parsing only; acknowledged per `focusRevision`.
+   - **Level 3 (Passive CDP DOM hints):** Explicit `?focused=` / focused split-pane parsing delivered via bidirectional CDP WebSocket binding (`__acmOverlayActionV1` in Remote-SSH and local windows, with authenticated loopback HTTP fallback) and acknowledged per `focusRevision` (`ackFocusRevision`).
 5. **Transient absence vs confirmed deletion:** Single-poll inventory omissions surface a `Pending/Unavailable` state while retaining `lockedRootId` instead of prematurely marking the conversation deleted.
 
 ## 4. Authoritative Read-Only `SwarmRegistry` & `SwarmPollScheduler`
@@ -70,6 +70,6 @@ Shared preferences (`AppSettings` synced via `state-v1.json`) are strictly separ
 
 ## 6. Security, Privacy & Persistence Boundaries
 
-- **Sidecar transport (`SEC-01/02`):** Standalone mode serves an inert HTML shell until paired via one-time private `/api/auth/pair`; reusable credentials never appear in HTML, URLs, stdout/stderr, logs, or exports. Requests validate loopback `Host`, auth, `Origin`, `Content-Type: application/json`, and byte caps before reading bodies; ordinary commands carry zero focus or workspace-grant side effects (`workspaceUris: []` revokes grants); HTTP caching emits bodyless `304` (`200 { unchanged: true }` for SDK adapter).
+- **Sidecar & CDP overlay transport (`SEC-01/02`):** Standalone mode serves an inert HTML shell until paired via one-time private `/api/auth/pair`; reusable credentials never appear in HTML, URLs, stdout/stderr, logs, or exports. Requests validate loopback `Host`, auth, `Origin`, `Content-Type: application/json`, and byte caps before reading bodies; ordinary commands carry zero focus or workspace-grant side effects (`workspaceUris: []` revokes grants); HTTP caching emits bodyless `304` (`200 { unchanged: true }` for SDK adapter). For opt-in CDP overlays, `cdp-injector.ts` establishes bidirectional `Runtime.addBinding` (`__acmOverlayActionV1`) + `Runtime.bindingCalled` transport with per-target 256-bit constant-time `grant.token` validation, strict loopback `allowedOrigin` matching, main-frame `executionContextId` isolation (blocking sub-frames/iframes), and origin-guarded async `deliverActionResult` receipts (eliminating Remote-SSH Electron loopback `fetch()` blocking while preserving authenticated loopback HTTP `/api/overlay/action` as fallback).
 - **Privacy & Reveal (`SEC-04`):** When privacy mask is active, serialization redacts accounts, emails, workspace paths, ARIA labels, diagnostics, and exports with opaque handles. OS Reveal authorizes only currently registered host workspace roots (Swarm display paths never grant filesystem access).
-- **Concurrent state (`DurableState`):** Shared `state-v1.json` uses exclusive `O_CREAT | O_EXCL` locking, 3-way deep merges (including `quotaCapState` cycle history and bidirectional `exec:<id>|step:<minStep>` cross-version call deduplication), committed flush receipts, and idempotent late-day archival merges for App and IDE processes sharing a local filesystem and process namespace. Remote-SSH, WSL distributions and separate machines use the state and brain directories of their own host. Network filesystems and cross-host state synchronization are unsupported.
+- **Concurrent state (`DurableState`):** Shared `state-v1.json` uses exclusive `O_CREAT | O_EXCL` locking, 3-way deep merges (including `appSettings` such as `showPanelHoverTooltips`, `quotaCapState` cycle history, and bidirectional `exec:<id>|step:<minStep>` cross-version call deduplication), committed flush receipts, and idempotent late-day archival merges for App and IDE processes sharing a local filesystem and process namespace. Remote-SSH, WSL distributions and separate machines use the state and brain directories of their own host. Network filesystems and cross-host state synchronization are unsupported.

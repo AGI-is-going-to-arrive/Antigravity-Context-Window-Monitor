@@ -31,7 +31,7 @@ Antigravity App 通过原生 Sidecar 加载插件，Antigravity IDE 通过 VSIX 
 1. 锁定时立即记录主会话。若正在查看子成员，先沿父子关系找到主会话。
 2. 后台成员活动、空白新对话和短暂缺失的会话列表都保留当前锁定。一次轮询缺少目标时显示等待或不可用，确认删除后才解除该目标。
 3. 在成员详情打开概览后，可以用「返回主会话」恢复原目标。
-4. 显式选择优先于宿主 SDK 的焦点通知。宿主回调优先于更早发起的查询结果。可选 CDP 仅使用明确的焦点参数，并按焦点修订号确认。
+4. 显式选择优先于宿主 SDK 的焦点通知。宿主回调优先于更早发起的查询结果。可选 CDP 仅使用明确的焦点参数，优先通过双向 CDP WebSocket 绑定（`__acmOverlayActionV1`，兼容 Remote-SSH 并保留回环 HTTP 回退）送达并按焦点修订号（`ackFocusRevision`）确认。
 
 ## 成员来源与采集预算
 
@@ -43,5 +43,5 @@ Antigravity App 通过原生 Sidecar 加载插件，Antigravity IDE 通过 VSIX 
 
 - 浏览器端代码独立类型检查，再由 `esbuild` 打包。浏览器包内的内容哈希 `buildId` 用于识别同版本的不同构建。开发依赖在打包阶段使用，插件运行时使用 Node 内置模块。
 - IDE 的 VSIX 包含扩展入口、清单、图标和许可文件。App 的 ZIP/TAR.GZ 包含 Sidecar、兼容入口、技能说明和可选状态栏脚本。发布校验清单为 `dist/SHA256SUMS.txt`。当前打包脚本对 VSIX 设置 696,320 字节（`680 KiB`）压缩上限和 1,887,436 字节（`1.80 MiB`）解压上限，App ZIP 上限为 713,031 字节（`0.68 MiB`）。
-- 独立 Sidecar 先配对，再校验本机回环地址、请求来源、内容类型、凭据和请求体大小。隐私模式在序列化前遮蔽账号和路径；「在文件管理器中显示」只接受宿主已注册的工作区。
-- 使用同一本地文件系统和进程命名空间时，App 和 IDE 通过排他文件锁、三方合并（含 `quotaCapState` 配额周期历史及 `exec:<id>|step:<minStep>` 跨版本步骤去重）和写入回执共享状态；跨机器或网络文件系统同步不在支持范围内。[可选 CDP 悬浮层](cdp-overlays.md)
+- 独立 Sidecar 先配对，再校验本机回环地址、请求来源、内容类型、凭据和请求体大小。可选 CDP 悬浮层优先采用双向 `Runtime.addBinding`（`__acmOverlayActionV1`）+ `Runtime.bindingCalled` 与主框架 `executionContextId` 隔离，结合单目标 256-bit 恒定时间令牌校验与受来源保护的异步回执，规避 Remote-SSH 窗口对回环 `fetch()` 的拦截并保留 HTTP `/api/overlay/action` 自动回退。隐私模式在序列化前遮蔽账号和路径；「在文件管理器中显示」只接受宿主已注册的工作区。
+- 使用同一本地文件系统和进程命名空间时，App 和 IDE 通过排他文件锁、三方合并（含 `showPanelHoverTooltips` 等显示偏好、`quotaCapState` 配额周期历史及 `exec:<id>|step:<minStep>` 跨版本步骤去重）和写入回执共享状态；跨机器或网络文件系统同步不在支持范围内。[可选 CDP 悬浮层](cdp-overlays.md)

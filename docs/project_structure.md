@@ -2,15 +2,15 @@
 
 本文档说明 Antigravity Context Window Monitor 的源码组织方式、模块职责以及依赖关系。
 
-1.18.4 的 App 和 IDE 共用监控面板、轨迹采集、计价账本与被动等效配额估算引擎。下表列出近期新增与修复涉及的主要模块。后文保留早期版本的实现背景与历史验证结果。[架构](zh/architecture.md) · [产品规格](zh/product.md) · [设计规范](zh/design.md)
+1.18.5 的 App 和 IDE 共用监控面板、轨迹采集、计价账本与被动等效配额估算引擎。下表列出近期新增与修复涉及的主要模块。后文保留早期版本的实现背景与历史验证结果。[架构](zh/architecture.md) · [产品规格](zh/product.md) · [设计规范](zh/design.md)
 
 | 模块 | 作用 |
 | --- | --- |
-| `src/core/quota-cap-estimator.ts`、`src/core/quota-cap-runtime.ts` | 纯本地被动推算 5 小时与每周估算 API 等效配额（`Est. API-Eqv Cap`），内置六重防失真守卫、固定基线对比、缓存/模型调用结构归因与跨端三方合并。 |
-| `src/core/agy-usage-cli.ts`、`src/tracker.ts` | 兼容语言服务器驼峰与官方 `agy usage --json`（`agy >= 1.5.23`）下划线配额格式，提供 `>=5m` 低频自动兜底、`10s` 手动校准与多账号 `unverified_cli` 隔离。 |
-| `src/gm/tracker.ts`、`src/daily-ledger.ts`、`src/durable-state.ts` | 采用步骤锚点键 `exec:<id>\|step:<minStep>` 与 `v1.18.3 -> v1.18.4` 零重复认领迁移修复多步工具调用漏计（#89），并修复目录专属模型配额重置归档与无日期调用时间边界。 |
-| `src/models.ts`、`src/activity-panel.ts`、`src/webview-helpers.ts` | 归一化原始 `responseModel` 显示名称，补齐 `M50`/`M198`/`M530`/`M531`/`M578`/`M322` 等规格与别名，统一 `YYYY-MM-DD HH:mm:ss` 时间戳并提供当前周期 / 全部留存记录切换。 |
-| `src/extension.ts`、`src/app/sidecar-runtime.ts`、`src/webview-document.ts` | 分别为 IDE 与 App 发布当前窗口所选对象的观测读数、估算等效配额汇总、成员信息与今日费用，构建两端共享的六标签面板及关于页。 |
+| `src/app/cdp-injector.ts`、`src/app/cdp-overlay-assets.ts`、`src/client/browser/cdp-overlay-main.ts` | 新增双向 CDP WebSocket 绑定（`Runtime.enable` + `Runtime.addBinding` `__acmOverlayActionV1` + `Runtime.bindingCalled`）与受来源保护的异步回执（`deliverActionResult`）、主框架 `executionContextId` 隔离及本地 HTTP 回退，修复 Remote-SSH（`capo`）窗口动作与 `focusConversation` 焦点同步（#90），并在输入框上下文圆环 `/compact` 行展示会话压缩次数（#92）。 |
+| `src/durable-state.ts`、`src/webview-settings-tab.ts`、`src/webview-document.ts`、`src/client/browser/webview-main.ts` | 新增跨 App 与 IDE 同步的 `showPanelHoverTooltips`（默认开启，#91），通过 `body[data-hide-hover-tips]` 即时抑制自动鼠标悬停浮动卡片与浏览器原生 `title` 回退提示，同时保留 `?` 图标和可固定徽章的点击/键盘（`Enter`/`Space`）查阅。 |
+| `src/webview-overview-tab.ts`、`src/app/sidecar-runtime.ts` | 基于 `compactionCheckpoints.length`（早期步骤截断时回退 `compressionDetected`）在活跃会话头部胶囊（`N >= 1`）、上下文构成压缩标签、可折叠会话诊断（含 `0`）与 CDP 载荷中输出会话压缩次数，并通过 `matchesObservation` 隔离防止查看 Swarm 成员时串入其他会话的检查点（#92）。 |
+| `src/core/quota-cap-estimator.ts`、`src/core/quota-cap-runtime.ts`、`src/core/agy-usage-cli.ts` | 纯本地被动推算 5 小时与每周估算 API 等效配额（`Est. API-Eqv Cap`），并集成 `agy usage --json`（`agy >= 1.5.23`）低频自动兜底、一键校准与 `unverified_cli` 多账号隔离。 |
+| `src/gm/tracker.ts`、`src/daily-ledger.ts`、`src/extension.ts` | 采用步骤锚点键 `exec:<id>\|step:<minStep>` 与零重复认领迁移修复多步工具调用漏计（#89），修复目录专属模型配额重置归档，并统一友好模型名与 `YYYY-MM-DD HH:mm:ss` 时间戳。 |
 
 ---
 
@@ -596,7 +596,7 @@ npm run test:watch
 npm run package
 ```
 
-在 Antigravity IDE 命令面板中执行 `Extensions: Install from VSIX...`，选择 `dist/antigravity-context-monitor-1.18.4.vsix` 后重载窗口（命令行：`antigravity-ide --install-extension dist/antigravity-context-monitor-1.18.4.vsix --force`）。对于 Antigravity App 插件，可运行 `node scripts/package-app-plugin.mjs --app-only && node scripts/install-app-plugin.mjs --install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`（或使用 `AGENTS.md` 中的 `--from-github` / `--upgrade` 一键命令）。命令面板快捷键为 Windows/Linux 的 `Ctrl+Shift+P`、macOS 的 `Cmd+Shift+P`。
+在 Antigravity IDE 命令面板中执行 `Extensions: Install from VSIX...`，选择 `dist/antigravity-context-monitor-1.18.5.vsix` 后重载窗口（命令行：`antigravity-ide --install-extension dist/antigravity-context-monitor-1.18.5.vsix --force`）。对于 Antigravity App 插件，可运行 `node scripts/package-app-plugin.mjs --app-only && node scripts/install-app-plugin.mjs --install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`（或使用 `AGENTS.md` 中的 `--from-github` / `--upgrade` 一键命令）。命令面板快捷键为 Windows/Linux 的 `Ctrl+Shift+P`、macOS 的 `Cmd+Shift+P`。
 
 测试文件位于 `tests/`，仅供 Vitest 与本地浏览器/原生验收使用，不会被打包到 VSIX 或 App 插件包中。
 

@@ -2,7 +2,7 @@
 
 在 Antigravity App 和 IDE 中查看当前会话还剩多少上下文。你可以逐次查看模型调用、跟踪子智能体、核对缓存与参考费用，并查看 5 小时和每周配额的重置时间与被动推算的**估算 API 等效配额**（`Est. API-Eqv Cap`）。`agy` CLI 用户还可以在终端状态行查看上下文与配额读数。
 
-[English](README.md) · [安装与升级](#三步安装与升级) · [AI 安装指引](AGENTS.md#中文) · [界面实景](#界面实景) · [v1.18.4 发布说明](docs/releases/1.18.4.md#中文) · [变更日志](CHANGELOG.md#1184-中文)
+[English](README.md) · [安装与升级](#三步安装与升级) · [AI 安装指引](AGENTS.md#中文) · [界面实景](#界面实景) · [v1.18.5 发布说明](docs/releases/1.18.5.md#中文) · [变更日志](CHANGELOG.md#1185-中文)
 
 **中文演示 · 54 秒**
 
@@ -57,11 +57,11 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 - **持久化 CDP 悬浮层（App 端，默认关闭）：** 核心侧边面板与原生 HUD 完全无需 CDP。App 首次打开概览页会展示可关闭的**悬浮层与 CDP 引导**横幅，且 App 端**设置 → 悬浮层与 CDP** 提供**一键生成持久化启动器**（或运行 `node scripts/install-app-plugin.mjs --setup-cdp-launcher`），详见 [CDP 悬浮层指南](docs/zh/cdp-overlays.md)。
 - **可选只读 `agy` CLI `statusLine`：** 在 `~/.gemini/antigravity-cli/settings.json` 中指向 `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`（可附加 `--show-quota-value` 显示等效配额值），详见 [CLI 状态行与遥测指南](docs/zh/telemetry-and-pricing.md)。
 
-## v1.18.4 更新亮点
+## v1.18.5 更新亮点
 
-**模型与配额**、**概览**、**用量与费用**（**套餐回本对比**）、原生 HUD / CDP 悬浮层与 IDE 状态栏现支持按本地 Token 参考单价与 IEEE-754 浮点配额消耗被动推算 5 小时与每周**估算 API 等效配额**，内置滚动历史中位数、一键**固定 / 取消固定基线**、缓存/模型**调用结构变化**归因、可选精简金额显示（`showQuotaValue` / `statusBar.showQuotaValue`）以及官方 **`agy usage --json`**（`agy >= 1.5.23`）低频兜底与一键校准。同时修复多步工具调用漏计（[Issue #89](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/89)），并在**模型调用**页解决 7 天子智能体旧记录残留、归一化原始模型名称、统一 `YYYY-MM-DD HH:mm:ss` 完整时间戳及新增**当前周期 / 今日**范围筛选。
+可选 CDP 悬浮层现通过双向 CDP WebSocket 绑定（`__acmOverlayActionV1` + 异步回执，保留本地回环 HTTP 自动回退）传输「刷新 / 打开面板 / 暂停」操作与 `focusConversation` 实时焦点同步，彻底消除 Remote-SSH（`capo`）窗口中的 Electron 回环拦截（[Issue #90](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/90)）。**设置 → 显示与语言**新增跨端同步的**显示面板悬停浮动提示**（`showPanelHoverTooltips`），关闭后在窄栏禁止自动悬停卡片与浏览器原生 `title` 气泡，同时保留 `?` 图标的点击/键盘查阅（[Issue #91](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/91)）；**概览**与**输入框上下文圆环**新增会话压缩次数（`已压缩 N 次`）及逐次检查点历史（[Issue #92](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/92)）。
 
-长会话「最近操作」恢复与四路径全局规则探测见 [v1.18.3](docs/releases/1.18.3.md#中文)，多智能体实时跟踪与 6 主标签页见 [v1.18.0](docs/releases/1.18.0.md#中文)。
+被动估算等效配额、`agy usage --json` 校准与多步账本修复见 [v1.18.4](docs/releases/1.18.4.md#中文)，长会话「最近操作」恢复与四路径全局规则探测见 [v1.18.3](docs/releases/1.18.3.md#中文)，多智能体实时跟踪与 6 主标签页见 [v1.18.0](docs/releases/1.18.0.md#中文)。
 
 ## 界面实景
 
@@ -133,7 +133,7 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 | **宿主二进制与 `app.asar`** | 零修改、零解包、零补丁、零重签名 `app.asar`、`Info.plist`、`language_server` 或 `agy` |
 | **只读遥测与全局规则边界** | 插件在本机处理语言服务器通过 RPC 返回的数据，其中可能包含提示词元数据、文本片段和检查点摘要。CLI 日志用于统计用量，`members.json` 和 `swarm.json` 用于识别成员关系。编辑器先检查 `~/.gemini/config/`，再检查 `~/.gemini/`；同一目录先查 `AGENTS.md`，再查 `GEMINI.md`。它只编辑卡片显示的文件，其他[全局规则](https://antigravity.google/docs/rules/#directory-scoped-rules)仍然生效。拒绝符号链接，文件大小上限为 200 KiB。 |
 | **凭据与网络边界** | 不提取 CloudCode/Google OAuth Token、不切换账号、不发合成唤醒请求、不外传遥测；唯一可选外网请求为带 ETag 节流的 HTTPS `443` GitHub Releases 更新检查 |
-| **可选 CDP 悬浮层** | 默认关闭；仅在用户显式开启并带 CDP 启动时挂载只读 Trusted-Types 安全 Shadow DOM 组件；按窗口绑定 Origin 与最小权限凭据，导航/断开即吊销 |
+| **可选 CDP 悬浮层** | 默认关闭；仅在用户显式开启并带 CDP 启动时挂载只读 Trusted-Types 安全 Shadow DOM 组件；采用双向 CDP WebSocket 绑定（`__acmOverlayActionV1`，兼容 Remote-SSH）、主框架上下文隔离与按窗口绑定 Origin 的最小权限凭据，导航/断开即吊销，并保留回环 HTTP 回退 |
 | **运行时依赖与开源协议** | 零外部运行时 npm 依赖（纯 Node.js 内置模块 + `esbuild` 打包产物）；采用 **MIT** 许可证的开源项目 |
 
 ## 进阶文档与协议
@@ -142,8 +142,6 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 
 ## 致谢
 
-感谢 @gitstq 贡献全局规则编辑器，也感谢 @GHTGXL 提供 Windows 超大会话崩溃和更新目录被占用的排查记录。[PR #78](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/78) · [Issue #79](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/79)
-
-感谢 @orangeezhu 定位长会话「最近操作」停更，并补充了预热后首次发现长会话的回归场景。感谢 @gitstq 指出遗漏的全局规则路径，并提出四路径探测方案。[Issue #86](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/86) · [PR #87](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/87) · [PR #85](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/85)
+感谢 @swarthyplacebo 反馈 Remote-SSH 窗口 CDP 悬浮层拦截、面板悬停提示开关与会话压缩次数统计（[Issue #90](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/90) · [Issue #91](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/91) · [Issue #92](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/92)），也感谢 @gitstq、@GHTGXL 与 @orangeezhu 在此前版本中的贡献与回归反馈（[PR #78](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/78) · [Issue #79](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/79) · [PR #85](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/85) · [Issue #86](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/86) · [PR #87](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/87)）。
 
 感谢 [LINUX DO 社区](https://linux.do/)。
