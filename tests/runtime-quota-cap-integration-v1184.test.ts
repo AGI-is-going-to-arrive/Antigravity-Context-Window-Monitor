@@ -337,8 +337,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         }
     });
 
-    it('aligns FALLBACK_APP_VERSION to 1.18.4 and permits new Sidecar action commands across SDK & standalone scopes', () => {
-        expect(FALLBACK_APP_VERSION).toBe('1.18.4');
+    it('aligns FALLBACK_APP_VERSION to 1.18.5 and permits new Sidecar action commands across SDK & standalone scopes', () => {
+        expect(FALLBACK_APP_VERSION).toBe('1.18.5');
         for (const cmd of ['calibrateAgyUsage', 'pinQuotaCapBaseline', 'unpinQuotaCapBaseline', 'setAppSetting']) {
             expect(isCommandAllowedForScope('sdk', cmd)).toBe(true);
             expect(isCommandAllowedForScope('standalone', cmd)).toBe(true);

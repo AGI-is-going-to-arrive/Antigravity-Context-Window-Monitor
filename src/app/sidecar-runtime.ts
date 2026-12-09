@@ -425,6 +425,7 @@ export interface MonitorDocumentSettings {
     appShowNativeHudBar?: boolean;
     ideShowNativeHudBar?: boolean;
     nativeHudAutoHideOnOverview?: boolean;
+    showPanelHoverTooltips?: boolean;
     orchestratorPricingMode?: OrchestratorPricingMode;
     displayCurrency?: DisplayCurrencyCode;
     customFxRate?: number | null;
@@ -507,6 +508,7 @@ export interface MonitorDocumentV1175Extras {
     quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
     agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
     showQuotaValue?: boolean;
+    showPanelHoverTooltips?: boolean;
 }
 
 /**
@@ -788,6 +790,7 @@ const DEFAULT_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     showCacheHit: false,
     showSessionCost: false,
     showQuotaValue: false,
+    showPanelHoverTooltips: true,
     tooltipDensity: 'auto',
     showModelInternalId: false,
     maxRecentSteps: 100,
@@ -1582,6 +1585,7 @@ export function createSidecarRuntimeProvider(
         appShowNativeHudBar: initialAppSettings.appShowNativeHudBar ?? true,
         ideShowNativeHudBar: initialAppSettings.ideShowNativeHudBar ?? false,
         nativeHudAutoHideOnOverview: initialAppSettings.nativeHudAutoHideOnOverview ?? true,
+        showPanelHoverTooltips: initialAppSettings.showPanelHoverTooltips ?? true,
         cdpOverlayFontSize: normalizeCdpOverlayFontSize(globalState.get('cdpOverlayFontSize', 'normal')),
         cdpOverlayHighContrast: Boolean(globalState.get('cdpOverlayHighContrast', false)),
         appOnboardingDismissed: Boolean(initialAppSettings.appOnboardingDismissed),
@@ -2025,6 +2029,7 @@ export function createSidecarRuntimeProvider(
             appShowNativeHudBar: typeof d.appShowNativeHudBar === 'boolean' ? d.appShowNativeHudBar : (typeof d.showNativeHudBar === 'boolean' ? d.showNativeHudBar : DEFAULT_APP_SETTINGS.appShowNativeHudBar),
             ideShowNativeHudBar: typeof d.ideShowNativeHudBar === 'boolean' ? d.ideShowNativeHudBar : DEFAULT_APP_SETTINGS.ideShowNativeHudBar,
             nativeHudAutoHideOnOverview: typeof d.nativeHudAutoHideOnOverview === 'boolean' ? d.nativeHudAutoHideOnOverview : DEFAULT_APP_SETTINGS.nativeHudAutoHideOnOverview,
+            showPanelHoverTooltips: typeof d.showPanelHoverTooltips === 'boolean' ? d.showPanelHoverTooltips : DEFAULT_APP_SETTINGS.showPanelHoverTooltips,
             cdpOverlayFontSize: normalizeCdpOverlayFontSize(d.cdpOverlayFontSize ?? globalState.get<unknown>('cdpOverlayFontSize', 'normal')),
             cdpOverlayHighContrast: typeof d.cdpOverlayHighContrast === 'boolean' ? d.cdpOverlayHighContrast : Boolean(globalState.get<boolean>('cdpOverlayHighContrast', false)),
             appOnboardingDismissed: typeof d.appOnboardingDismissed === 'boolean' ? d.appOnboardingDismissed : Boolean(normalizedBase.appOnboardingDismissed),
@@ -2620,6 +2625,10 @@ export function createSidecarRuntimeProvider(
         const activeId = obs.subjectCascadeId ?? undefined, fresh = obs.isZeroStepFresh;
         const matchedUsage = !fresh && usage && activeId && usage.cascadeId === activeId ? usage : null;
         const matchedTd = !fresh && turnDiagnostics && matchedUsage && turnDiagnosticsCascadeId === matchedUsage.cascadeId ? turnDiagnostics : null;
+        const matchedBd = !fresh && contextBreakdown && activeId && contextBreakdownCascadeId === activeId ? contextBreakdown : null;
+        const compactionCount = matchedBd?.compactionCheckpoints?.length
+            ? matchedBd.compactionCheckpoints.length
+            : (matchedUsage?.compressionDetected ? 1 : 0);
         const costs = computeLiveCostSnapshot(uiGmSummary, activeId), currencyCfg = buildCurrencyConfig();
         const estCostUsd = obs.sessionCostUsd;
         const estCostFormatted = estCostUsd !== null ? formatCurrencyAmount(estCostUsd, { code: 'USD' }) : '—';
@@ -2905,7 +2914,7 @@ export function createSidecarRuntimeProvider(
             speedSampleScope: obs.speedSampleScope, speedCallId: obs.speedCallId, displaySpeedTps: obs.displaySpeedTps, markers: top.markers,
             fontSizePreset, overlayFontSize: fontSizePreset, cdpOverlayFontSize: fontSizePreset,
             highContrast, overlayHighContrast: highContrast, cdpOverlayHighContrast: highContrast,
-            compactionDetected: Boolean(matchedUsage?.compressionDetected), checkpointCompressionDrop: matchedUsage?.checkpointCompressionDrop ?? null,
+            compactionDetected: Boolean(matchedUsage?.compressionDetected || matchedBd?.compactionCheckpoints?.length), compactionCount, checkpointCompressionDrop: matchedUsage?.checkpointCompressionDrop ?? null,
             promptCacheTtlState: active ? latestPromptCacheTtl?.ttlEstimateState ?? 'unknown' : 'unknown', swarmSummary: buildCdpSwarmSummary(obs, overlayMasked),
             quotaWindowMode: appSettings.quotaWindowMode ?? '5h', quotaDirectionMode: appSettings.quotaDirectionMode ?? 'remaining',
             showQuotaValue: Boolean(appSettings.showQuotaValue),
@@ -4527,7 +4536,7 @@ export function createSidecarRuntimeProvider(
             Boolean(curWin.lockPendingUnavailable), curWin.retargetOfferId ?? null, lastResolution.pinnedFallback, lastResolution.ignoredSubagentBurst,
             Boolean(lastResolution.hostPending), hostNewConversationPending,
             currentUsage ? `${currentUsage.cascadeId}:${currentUsage.contextUsed}:${currentUsage.stepCount}:${currentUsage.model}:${currentUsage.modelDisplayName}:${currentUsage.status}:${currentUsage.lastModifiedTime}:${currentUsage.totalOutputTokens}:${currentUsage.totalToolCallOutputTokens}:${currentUsage.contextLimit}:${currentUsage.isEstimated ? 1 : 0}:${currentUsage.compressionDetected ? 1 : 0}:${currentUsage.imageGenStepCount}` : '',
-            contextBreakdown?.usedTokens, contextBreakdown?.measurementState, contextBreakdown?.effectiveBudgetTokens, contextBreakdown?.nativeLimitTokens, Boolean(contextBreakdown?.hasDualCap),
+            contextBreakdown?.usedTokens, contextBreakdown?.measurementState, contextBreakdown?.effectiveBudgetTokens, contextBreakdown?.nativeLimitTokens, Boolean(contextBreakdown?.hasDualCap), contextBreakdown?.compactionCheckpoints?.length ?? 0,
             turnDiagnostics?.totalTurns, turnDiagnostics?.lastTurnCacheHitPct, turnDiagnostics?.sessionCacheHitPct, turnDiagnostics?.lastTurnStartKind,
             isCustomModelActive,
             allTrajectories.map(tr => `${tr.cascadeId}:${tr.status}:${tr.stepCount}:${tr.summary || ''}:${tr.lastModifiedTime || ''}`),
@@ -4570,7 +4579,7 @@ export function createSidecarRuntimeProvider(
                     agySt.lastStatus, agySt.lastErrorMessage ?? '', lastAgyCliAccountVerified, lastAgyCliSource, unverifiedCliQuotaSummary,
                 ];
             })(),
-            appSettings.appShowNativeHudBar, appSettings.nativeHudAutoHideOnOverview, appSettings.cdpOverlayFontSize, appSettings.cdpOverlayHighContrast, Boolean(appSettings.appOnboardingDismissed),
+            appSettings.appShowNativeHudBar, appSettings.nativeHudAutoHideOnOverview, appSettings.showPanelHoverTooltips !== false, appSettings.cdpOverlayFontSize, appSettings.cdpOverlayHighContrast, Boolean(appSettings.appOnboardingDismissed),
             grp ? `${grp.rootId}:${grp.memberIds.length}:${grp.activeMemberIds.length}` : '',
             lastSwarmGroupCost ? `${lastSwarmGroupCost.rootId}:${lastSwarmGroupCost.inclusiveGroupCostUsd.toFixed(6)}:${lastSwarmGroupCost.uniqueCallCount}` : '',
             `${cdp.state}:${cdp.diagnosticCode ?? ''}:${cdp.composerEnabled}:${cdp.topBarEnabled}:${cdp.targetUrl ?? ''}:${cdp.targetTitle ?? ''}:${cdp.discoveredPort ?? ''}:${cdp.portFilePath ?? ''}:${cdp.errorMessage ?? ''}:${cdp.hostHasDebugFlag ?? ''}:${cdp.launcherStatus?.installed ? 1 : 0}:${cdp.launcherStatus?.launcherPath ?? ''}`,
@@ -5402,6 +5411,7 @@ export function createSidecarRuntimeProvider(
             quotaCapSummary,
             agyUsageCliStatus,
             showQuotaValue,
+            showPanelHoverTooltips: appSettings.showPanelHoverTooltips !== false,
             contextBreakdown: outContextBreakdown,
             turnDiagnostics: displayDiagnostics,
             quotaRunways: outQuotaRunways,
@@ -5896,6 +5906,7 @@ export function createSidecarRuntimeProvider(
             lockToMainAgent,
             subscriptionPlan,
             nativeHudAutoHideOnOverview: Boolean(appSettings.nativeHudAutoHideOnOverview),
+            showPanelHoverTooltips: appSettings.showPanelHoverTooltips !== false,
             customFxCurrency: appSettings.customFxCurrency ?? null,
             languagePreference: appSettings.languagePreference ?? 'auto',
             contextPctBasis: appSettings.contextPctBasis ?? 'compaction',
@@ -5975,7 +5986,7 @@ export function createSidecarRuntimeProvider(
             sRec[key] = aRec[key] = value;
             return { ok: true, normalizedKey: key, patch: { [key]: value } };
         }
-        if (key === 'showModelInternalId' || key === 'ideShowNativeHudBar' || key === 'nativeHudAutoHideOnOverview' || key === 'autoCheckUpdates' || key === 'appOnboardingDismissed' || key === 'showQuotaValue') {
+        if (key === 'showModelInternalId' || key === 'ideShowNativeHudBar' || key === 'nativeHudAutoHideOnOverview' || key === 'showPanelHoverTooltips' || key === 'autoCheckUpdates' || key === 'appOnboardingDismissed' || key === 'showQuotaValue') {
             const b = Boolean(value);
             sRec[key] = aRec[key] = b;
             if (key === 'showModelInternalId') { setShowModelShortId(b); }

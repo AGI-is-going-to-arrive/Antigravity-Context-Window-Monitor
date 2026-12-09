@@ -106,6 +106,8 @@ export interface MonitorDocumentSettings {
     appOnboardingDismissed?: boolean;
     // v1.18.4 optional settings
     showQuotaValue?: boolean;
+    // v1.18.5 optional settings
+    showPanelHoverTooltips?: boolean;
 }
 
 export type MonitorDocumentSettingsInput = Partial<Omit<MonitorDocumentSettings, 'displayCurrency' | 'subscriptionCurrency'>> & {
@@ -154,6 +156,7 @@ export const DEFAULT_MONITOR_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     activityMaxRecentSteps: 100,
     activityMaxArchives: 20,
     showQuotaValue: false,
+    showPanelHoverTooltips: true,
 };
 
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
@@ -276,6 +279,9 @@ export function normalizeMonitorDocumentSettings(
         ...(typeof src.showQuotaValue === 'boolean'
             ? { showQuotaValue: src.showQuotaValue }
             : {}),
+        ...(typeof src.showPanelHoverTooltips === 'boolean'
+            ? { showPanelHoverTooltips: src.showPanelHoverTooltips }
+            : {}),
     };
 }
 
@@ -330,6 +336,7 @@ function readOptionalVsCodeSettings(): Partial<MonitorDocumentSettings> {
             maxRecentSteps: cfg.get<number>('activity.maxRecentSteps', 100),
             maxArchives: cfg.get<number>('activity.maxArchives', 20),
             lockToMainAgent: cfg.get<boolean>('lockToMainAgent', false),
+            showPanelHoverTooltips: cfg.get<boolean>('showPanelHoverTooltips', true),
         };
     } catch {
         return {};
@@ -763,6 +770,10 @@ export function buildSettingsContent(
     const ideShowNativeHudBar = resolved.ideShowNativeHudBar ?? (isAppSidecar ? false : (resolved.showNativeHudBar ?? false));
     const activeSurfaceHudEnabled = isAppSidecar ? appShowNativeHudBar : ideShowNativeHudBar;
     const nativeHudAutoHideOnOverview = resolved.nativeHudAutoHideOnOverview ?? true;
+    const showPanelHoverTooltips = (
+        resolved.showPanelHoverTooltips
+        ?? (options?.appSettings as Record<string, unknown> | undefined)?.showPanelHoverTooltips
+    ) !== false;
     const languagePreference = resolved.languagePreference ?? 'auto';
     const contextPctBasis: ContextDisplayBasis = resolved.contextPctBasis === 'native' ? 'native' : 'compaction';
     const speedMetricMode: SpeedDisplayMode = resolved.speedMetricMode === 'e2e' ? 'e2e' : 'decode';
@@ -839,6 +850,13 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
     const calRetentionTip = stgTip.calRetention;
     const maxRecentStepsTip = stgTip.maxRecentSteps;
     const maxArchivesTip = stgTip.maxArchives;
+    const panelHoverTipsTip = stgRichTipAttrs(
+        'settings-tip-panel-hover-tooltips',
+        t('settings.showPanelHoverTooltips', 'en'),
+        t('settings.showPanelHoverTooltips', 'zh'),
+        t('settings.showPanelHoverTooltipsHint', 'en'),
+        t('settings.showPanelHoverTooltipsHint', 'zh'),
+    );
     const renderToggleRow = (id: string, checked: boolean, labelHtml: string, inputAttrs = '', labelAttrs = ''): string =>
         `<label class="toggle-row"${labelAttrs}><input type="checkbox" id="${id}" class="toggle-cb"${inputAttrs}${checked ? ' checked' : ''} /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>${labelHtml}</span></label>`;
     const renderSelectField = (
@@ -912,8 +930,10 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                 ${renderToggleRow('toggleNativeHudBar', activeSurfaceHudEnabled, isAppSidecar ? tHtml('settings.hudApp') : tHtml('settings.hudIde'), ` data-app-setting="${isAppSidecar ? 'appShowNativeHudBar' : 'ideShowNativeHudBar'}" data-feedback-id="languagePreferenceFeedback"`, nativeHudTip)}
                 ${renderToggleRow(isAppSidecar ? 'toggleIdeNativeHudBar' : 'toggleAppNativeHudBar', isAppSidecar ? ideShowNativeHudBar : appShowNativeHudBar, isAppSidecar ? tHtml('settings.hudIde') : tHtml('settings.hudApp'), ` data-app-setting="${isAppSidecar ? 'ideShowNativeHudBar' : 'appShowNativeHudBar'}" data-feedback-id="languagePreferenceFeedback"`)}
                 ${renderToggleRow('toggleNativeHudAutoHide', nativeHudAutoHideOnOverview, `${tHtml('settings.hudAutoHideOverview')} (${tBiHtml('uncheck to Always Show', '取消勾选以始终显示')})`, ' data-app-setting="nativeHudAutoHideOnOverview" data-feedback-id="languagePreferenceFeedback"')}
+                ${renderToggleRow('togglePanelHoverTooltips', showPanelHoverTooltips, tHtml('settings.showPanelHoverTooltips'), ' data-app-setting="showPanelHoverTooltips" data-feedback-id="languagePreferenceFeedback"', panelHoverTipsTip)}
                 <span id="languagePreferenceFeedback" class="threshold-feedback" role="status"></span>
             </div>
+            <p class="stg-hint-note">${tHtml('settings.showPanelHoverTooltipsHint')}</p>
 
             <div class="stg-divider"></div>
 

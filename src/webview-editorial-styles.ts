@@ -1852,6 +1852,18 @@ export function getEditorialStyles(): string {
             color: var(--ed-good);
             font-size: 11.5px;
         }
+        body .ctx-compaction-count-badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 0 6px;
+            border-radius: var(--ed-radius-pill);
+            border: 1px solid var(--ed-good-border);
+            background: var(--ed-surface, transparent);
+            color: var(--ed-good);
+            font-weight: 650;
+            font-size: 11px;
+            font-variant-numeric: tabular-nums lining-nums;
+        }
         body .ctx-compaction-range {
             color: var(--ed-ink-secondary);
         }
@@ -2761,6 +2773,13 @@ export function getEditorialStyles(): string {
             font-size: 11px;
             font-weight: 550;
             vertical-align: baseline;
+        }
+        body .overview-compaction-pill {
+            margin-inline-start: 4px;
+            border-color: var(--ed-good-border);
+            background: var(--ed-good-tint);
+            color: var(--ed-good);
+            font-variant-numeric: tabular-nums lining-nums;
         }
         body .overview-glossary {
             margin: 10px 0 0;

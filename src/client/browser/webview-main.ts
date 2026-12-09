@@ -47,6 +47,7 @@ interface IncrementalUpdatePayload {
     mastheadControls?: string;
     nativeHud?: string;
     privacyMasked?: boolean;
+    showPanelHoverTooltips?: boolean;
     cdpStatus?: CdpStatusLike;
     updateStatus?: UpdateStatusLike;
     globalRules?: Record<string, unknown>;
@@ -55,13 +56,17 @@ interface IncrementalUpdatePayload {
         time?: string;
         privacyMasked?: boolean;
         lockToMainAgent?: boolean;
+        showPanelHoverTooltips?: boolean;
         cdpStatus?: CdpStatusLike;
         updateStatus?: UpdateStatusLike;
+        appSettings?: Record<string, unknown>;
+        settings?: Record<string, unknown>;
         data?: {
             cdpStatus?: CdpStatusLike;
             updateStatus?: UpdateStatusLike;
             globalRules?: Record<string, unknown>;
             appSettings?: Record<string, unknown>;
+            settings?: Record<string, unknown>;
         };
         meta?: {
             overlayTargetTab?: {
@@ -1157,6 +1162,24 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         return pop;
     }
 
+    function areHoverTipsEnabled(): boolean {
+        return !document.body || document.body.getAttribute('data-hide-hover-tips') !== 'true';
+    }
+
+    function applyHoverTipsPreference(enabled: boolean): void {
+        const allow = enabled !== false;
+        if (document.body) {
+            document.body.setAttribute('data-hide-hover-tips', allow ? 'false' : 'true');
+        }
+        const cbEl = byId('togglePanelHoverTooltips') as HTMLInputElement | null;
+        if (cbEl) {
+            cbEl.checked = allow;
+        }
+        if (!allow && !richTipPinned) {
+            hideRichTip(true);
+        }
+    }
+
     function suppressNativeTitle(el: Element | null): void {
         if (!el || typeof el.getAttribute !== 'function' || typeof el.removeAttribute !== 'function') { return; }
         const nativeTitle = el.getAttribute('title');
@@ -1188,7 +1211,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return false;
         }
         const tag = (el.tagName || '').toUpperCase();
-        if (tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY') {
+        if (tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY' || tag === 'LABEL') {
             return false;
         }
         const actionAttrs = [
@@ -2562,9 +2585,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (msg.command === 'panelPrefUpdated' && msg.key === 'panelShowEndOfContent' && document.body) {
             document.body.setAttribute('data-hide-eoc', msg.value ? 'false' : 'true');
         }
-        if (msg.command === 'configSaved' || msg.command === 'configSaveFailed') {
+        if (msg.command === 'configSaved' || msg.command === 'configSaveFailed' || msg.command === 'settingsSaved') {
             const failed = msg.command === 'configSaveFailed' || msg.ok === false;
-            const fbGroups = 'polling:pollingInterval|quotaNotify:quotaNotificationThreshold|statePath:statePath|panelHint:panelShowTabScrollHint|appOverlays:appComposerRingEnabled,appTopBarEnabled,showNativeHudBar,appShowNativeHudBar,ideShowNativeHudBar,nativeHudAutoHideOnOverview,cdpOverlayFontSize,cdpOverlayHighContrast|languagePreference:languagePreference|telemetryMetrics:contextPctBasis,speedMetricMode,quotaWindowMode,quotaDirectionMode|updates:autoCheckUpdates|orchPricingMode:orchestratorPricingMode|customFxRate:displayCurrency,customFxRate|subscription:subscriptionPlan,subscriptionMonthlyFee,subscriptionCurrency|calendarRetention:calendarRetentionDays|activityMaxRecentSteps:activityMaxRecentSteps|activityMaxArchives:activityMaxArchives';
+            if (!failed && msg.key === 'showPanelHoverTooltips' && typeof msg.value === 'boolean') {
+                applyHoverTipsPreference(msg.value);
+            } else if (!failed && typeof msg.showPanelHoverTooltips === 'boolean') {
+                applyHoverTipsPreference(msg.showPanelHoverTooltips);
+            }
+            const fbGroups = 'polling:pollingInterval|quotaNotify:quotaNotificationThreshold|statePath:statePath|panelHint:panelShowTabScrollHint|appOverlays:appComposerRingEnabled,appTopBarEnabled,showNativeHudBar,appShowNativeHudBar,ideShowNativeHudBar,nativeHudAutoHideOnOverview,cdpOverlayFontSize,cdpOverlayHighContrast|languagePreference:languagePreference,showPanelHoverTooltips|telemetryMetrics:contextPctBasis,speedMetricMode,quotaWindowMode,quotaDirectionMode|updates:autoCheckUpdates|orchPricingMode:orchestratorPricingMode|customFxRate:displayCurrency,customFxRate|subscription:subscriptionPlan,subscriptionMonthlyFee,subscriptionCurrency|calendarRetention:calendarRetentionDays|activityMaxRecentSteps:activityMaxRecentSteps|activityMaxArchives:activityMaxArchives';
             let fbId: string | undefined;
             if (typeof msg.key === 'string') {
                 for (const g of fbGroups.split('|')) {
@@ -2639,13 +2667,16 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             flashFeedback('updatesFeedback', applyMsg, 4500);
         }
         if (msg.command === 'syncSettingsControls') {
-            for (const p of 'toggleContext:showContext,toggleQuota:showQuota,toggleCountdown:showResetCountdown,toggleAiCredits:showAiCredits,toggleSpeed:showSpeed,toggleCacheHit:showCacheHit,toggleSessionCost:showSessionCost,toggleModelInternalId:showModelInternalId,toggleAppComposerRing:appComposerRingEnabled,toggleAppTopBar:appTopBarEnabled,toggleNativeHudBar:showNativeHudBar,toggleAppNativeHudBar:appShowNativeHudBar,toggleIdeNativeHudBar:ideShowNativeHudBar,toggleNativeHudAutoHide:nativeHudAutoHideOnOverview,toggleCdpHighContrast:cdpOverlayHighContrast,toggleCdpOverlayHighContrast:cdpOverlayHighContrast,toggleAutoCheckUpdates:autoCheckUpdates,toggleShowQuotaValue:showQuotaValue'.split(',')) {
+            for (const p of 'toggleContext:showContext,toggleQuota:showQuota,toggleCountdown:showResetCountdown,toggleAiCredits:showAiCredits,toggleSpeed:showSpeed,toggleCacheHit:showCacheHit,toggleSessionCost:showSessionCost,toggleModelInternalId:showModelInternalId,toggleAppComposerRing:appComposerRingEnabled,toggleAppTopBar:appTopBarEnabled,toggleNativeHudBar:showNativeHudBar,toggleAppNativeHudBar:appShowNativeHudBar,toggleIdeNativeHudBar:ideShowNativeHudBar,toggleNativeHudAutoHide:nativeHudAutoHideOnOverview,togglePanelHoverTooltips:showPanelHoverTooltips,toggleCdpHighContrast:cdpOverlayHighContrast,toggleCdpOverlayHighContrast:cdpOverlayHighContrast,toggleAutoCheckUpdates:autoCheckUpdates,toggleShowQuotaValue:showQuotaValue'.split(',')) {
                 const [id, k] = p.split(':');
                 if (typeof msg[k] === 'boolean') { const cbEl = byId(id) as HTMLInputElement | null; if (cbEl) { cbEl.checked = msg[k] as boolean; } }
             }
             if (typeof msg.nativeHudAutoHideOnOverview === 'boolean' && document.body) {
                 document.body.setAttribute('data-hud-auto-hide-overview', String(msg.nativeHudAutoHideOnOverview));
                 syncNativeHudVisibility();
+            }
+            if (typeof msg.showPanelHoverTooltips === 'boolean') {
+                applyHoverTipsPreference(msg.showPanelHoverTooltips);
             }
             const curSurface = document.body ? document.body.getAttribute('data-acm-surface') : '';
             const splitHudBool = curSurface === 'app-sidecar' ? msg.appShowNativeHudBar : msg.ideShowNativeHudBar;
@@ -2793,6 +2824,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     document.body.setAttribute('data-hud-auto-hide-overview', String(value));
                 }
                 syncNativeHudVisibility();
+            } else if (key === 'showPanelHoverTooltips') {
+                applyHoverTipsPreference(Boolean(value));
             }
         } else if (el.tagName === 'SELECT') {
             const selectEl = el as HTMLSelectElement;
@@ -3006,9 +3039,13 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             cancelRichTipHide();
             return;
         }
-        if (richTipPinned) { return; }
         const tipTrigger = typeof target.closest === 'function' ? target.closest<HTMLElement>(RICH_TIP_SEL) : null;
         if (tipTrigger) {
+            suppressNativeTitle(tipTrigger);
+            for (let cur: Element | null = target; cur && cur !== tipTrigger; cur = cur.parentElement) {
+                suppressNativeTitle(cur);
+            }
+            if (richTipPinned || !areHoverTipsEnabled()) { return; }
             if (tipTrigger !== richTipActiveEl || !pop || pop.hidden) {
                 showRichTip(tipTrigger, false);
             } else {
@@ -3041,7 +3078,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const target = e.target instanceof Element ? e.target : null;
         if (!target) { return; }
         setCtxHighlight(target, true);
-        if (richTipPinned || restoringTipFocus) { return; }
+        if (richTipPinned || restoringTipFocus || !areHoverTipsEnabled()) { return; }
         const tipTrigger = typeof target.closest === 'function' ? target.closest<HTMLElement>(RICH_TIP_SEL) : null;
         if (tipTrigger) {
             showRichTip(tipTrigger, false);
@@ -4487,7 +4524,21 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 setEditorValue: false,
             });
         }
-        const las = msg.snapshot?.data?.appSettings as Record<string, unknown> | undefined;
+        const las = (msg.snapshot?.data?.appSettings || msg.snapshot?.appSettings) as Record<string, unknown> | undefined;
+        const liveHoverTips = typeof msg.showPanelHoverTooltips === 'boolean'
+            ? msg.showPanelHoverTooltips
+            : (typeof las?.showPanelHoverTooltips === 'boolean'
+                ? las.showPanelHoverTooltips
+                : (typeof msg.snapshot?.data?.settings?.showPanelHoverTooltips === 'boolean'
+                    ? msg.snapshot.data.settings.showPanelHoverTooltips
+                    : (typeof msg.snapshot?.settings?.showPanelHoverTooltips === 'boolean'
+                        ? msg.snapshot.settings.showPanelHoverTooltips
+                        : (typeof msg.snapshot?.showPanelHoverTooltips === 'boolean'
+                            ? msg.snapshot.showPanelHoverTooltips
+                            : undefined))));
+        if (typeof liveHoverTips === 'boolean') {
+            applyHoverTipsPreference(liveHoverTips);
+        }
         syncAppOnboardingBannerUi(las && typeof las === 'object' ? {
             dismissed: typeof las.appOnboardingDismissed === 'boolean' ? las.appOnboardingDismissed : undefined,
             topBarOn: typeof las.appTopBarEnabled === 'boolean' ? las.appTopBarEnabled : undefined,
@@ -4562,6 +4613,15 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             });
         } else if (snap) {
             lastHandledSnapshotRef = snap;
+            const snapAppSettings = (snap.data?.appSettings || snap.appSettings) as Record<string, unknown> | undefined;
+            const snapHoverTips = typeof snapAppSettings?.showPanelHoverTooltips === 'boolean'
+                ? snapAppSettings.showPanelHoverTooltips
+                : (typeof snap.data?.settings?.showPanelHoverTooltips === 'boolean'
+                    ? snap.data.settings.showPanelHoverTooltips
+                    : (typeof snap.showPanelHoverTooltips === 'boolean' ? snap.showPanelHoverTooltips : undefined));
+            if (typeof snapHoverTips === 'boolean') {
+                applyHoverTipsPreference(snapHoverTips);
+            }
             maybeHandleOverlayTargetTab(snap);
         }
     });

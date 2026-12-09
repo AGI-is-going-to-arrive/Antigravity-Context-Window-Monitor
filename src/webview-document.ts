@@ -265,6 +265,7 @@ export interface MonitorDocumentV1175Extras {
     primaryCompactLang?: PrimaryLanguage;
     viewportWidthPx?: number | null;
     nativeHudAutoHideOnOverview?: boolean;
+    showPanelHoverTooltips?: boolean;
     swarmOverview?: SwarmOverviewDisplayData | null;
     swarmTopology?: SwarmTopologySnapshot | null;
     swarmGroupCost?: SwarmGroupCostSummary | null;
@@ -466,6 +467,9 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
         primaryCompactLang: pick('primaryCompactLang'),
         viewportWidthPx: pick('viewportWidthPx'),
         nativeHudAutoHideOnOverview: pick('nativeHudAutoHideOnOverview') ?? appS?.nativeHudAutoHideOnOverview,
+        showPanelHoverTooltips: pick('showPanelHoverTooltips')
+            ?? appS?.showPanelHoverTooltips
+            ?? params.settings?.showPanelHoverTooltips,
         swarmOverview: pick('swarmOverview'),
         swarmTopology: pick('swarmTopology'),
         swarmGroupCost: pick('swarmGroupCost'),
@@ -1509,6 +1513,8 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
         : (extras.appSettings?.nativeHudAutoHideOnOverview !== undefined
             ? Boolean(extras.appSettings.nativeHudAutoHideOnOverview)
             : true);
+    const rawShowPanelHoverTooltips = extras.showPanelHoverTooltips ?? extras.appSettings?.showPanelHoverTooltips;
+    const showPanelHoverTooltips = rawShowPanelHoverTooltips !== false;
 
     const resolvedInitial = resolveTabAlias(initialTab);
     const activeView: CanonicalViewId = resolvedInitial?.tab ?? 'overview';
@@ -1572,7 +1578,7 @@ ${getEditorialStyles()}
 </style>
 ${extras.extraHeadHtml || ''}
 </head>
-<body data-editorial="true" data-acm-surface="${surface}" data-lang="${currentLang}" data-lang-pref="${esc(langPref)}" data-primary-lang="${primaryCompactLang}" data-view-lang="${viewLang}" data-active-tab="${activeView}" data-hud-auto-hide-overview="${hudAutoHideOnOverview ? 'true' : 'false'}"${initialTabAttr}${initialAnchorAttr}${imagesAttr} data-privacy-default="true" data-privacy-masked="${privacyMasked ? 'true' : 'false'}" data-zoom="${zoomLevel}" data-tab-hint-enabled="false" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}" data-hide-eoc="${panelHintPrefs.showEndOfContent ? 'false' : 'true'}">
+<body data-editorial="true" data-acm-surface="${surface}" data-lang="${currentLang}" data-lang-pref="${esc(langPref)}" data-primary-lang="${primaryCompactLang}" data-view-lang="${viewLang}" data-active-tab="${activeView}" data-hud-auto-hide-overview="${hudAutoHideOnOverview ? 'true' : 'false'}" data-hide-hover-tips="${showPanelHoverTooltips ? 'false' : 'true'}"${initialTabAttr}${initialAnchorAttr}${imagesAttr} data-privacy-default="true" data-privacy-masked="${privacyMasked ? 'true' : 'false'}" data-zoom="${zoomLevel}" data-tab-hint-enabled="false" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}" data-hide-eoc="${panelHintPrefs.showEndOfContent ? 'false' : 'true'}">
     <div class="panel-topbar">
         <header class="topbar-title">
             <div class="topbar-title-left">
@@ -1738,6 +1744,7 @@ export function buildMonitorDocumentHtml(params: MonitorDocumentBuildParams): st
         extras.appSettings
         || extras.languagePreference !== undefined
         || extras.nativeHudAutoHideOnOverview !== undefined
+        || extras.showPanelHoverTooltips !== undefined
         || extras.contextPctBasis !== undefined
         || extras.speedMetricMode !== undefined
         || extras.quotaWindowMode !== undefined
@@ -1747,6 +1754,7 @@ export function buildMonitorDocumentHtml(params: MonitorDocumentBuildParams): st
             ...(extras.appSettings ?? {}),
             ...(extras.languagePreference !== undefined ? { languagePreference: extras.languagePreference } : {}),
             ...(extras.nativeHudAutoHideOnOverview !== undefined ? { nativeHudAutoHideOnOverview: extras.nativeHudAutoHideOnOverview } : {}),
+            ...(extras.showPanelHoverTooltips !== undefined ? { showPanelHoverTooltips: extras.showPanelHoverTooltips } : {}),
             ...(extras.contextPctBasis !== undefined ? { contextPctBasis: extras.contextPctBasis } : {}),
             ...(extras.speedMetricMode !== undefined ? { speedMetricMode: extras.speedMetricMode } : {}),
             ...(extras.quotaWindowMode !== undefined ? { quotaWindowMode: extras.quotaWindowMode } : {}),

@@ -78,6 +78,7 @@ export interface AppSettingsV118Ext {
     showQuotaValue?: boolean;
     statusBarShowQuotaValue?: boolean;
     statusbarShowQuotaValue?: boolean;
+    showPanelHoverTooltips?: boolean;
     legacyLockMigrated?: boolean;
 }
 
@@ -268,6 +269,8 @@ export interface CdpOverlayPayload {
     accountLabel?: string | null;
     /** Optional compaction detection state for overlay composer notice. */
     compactionDetected?: boolean;
+    /** Session auto-compaction count (`compactionCheckpoints.length`, fallback `1` when `compressionDetected`). */
+    compactionCount?: number | null;
     checkpointCompressionDrop?: number | null;
     /** Optional 5m idle prompt cache TTL heuristic state. */
     promptCacheTtlState?: 'warm' | 'cooling' | 'cold' | 'unknown';
@@ -337,9 +340,10 @@ export interface CdpOverlayPayload {
     sessionQuotaBaselineTone?: CdpOverlayBaselineTone;
     sessionQuotaMixNoteText?: string;
     quotaPools: CdpOverlayQuotaPool[];
-    // Authenticated loopback action bridge (127.0.0.1 + 256-bit X-Monitor-Token)
+    // Authenticated loopback action bridge (127.0.0.1 + 256-bit X-Monitor-Token) & CDP Runtime binding (Issue #90)
     bridgeUrl?: string;
     bridgeToken?: string;
+    bridgeBinding?: string;
 }
 
 export type CdpOverlayBridgeActionCommand = 'openPanel' | 'refresh' | 'togglePause' | 'focusConversation';
@@ -980,7 +984,7 @@ export const SETTINGS_ENUM_VALUES: Record<string, readonly string[]> = {
     quotaWindowMode: ['5h', '7d', 'tightest'], quotaDirectionMode: ['remaining', 'used'],
     cdpOverlayFontSize: ['compact', 'normal', 'large'],
 };
-const BOOL_KEYS = new Set('showContext showQuota showResetCountdown showAiCredits showSpeed showCacheHit showSessionCost showModelInternalId lockToMainAgent appComposerRingEnabled appTopBarEnabled autoCheckUpdates showNativeHudBar appShowNativeHudBar ideShowNativeHudBar nativeHudAutoHideOnOverview cdpOverlayHighContrast showQuotaValue statusBarShowQuotaValue'.split(' '));
+const BOOL_KEYS = new Set('showContext showQuota showResetCountdown showAiCredits showSpeed showCacheHit showSessionCost showModelInternalId lockToMainAgent appComposerRingEnabled appTopBarEnabled autoCheckUpdates showNativeHudBar appShowNativeHudBar ideShowNativeHudBar nativeHudAutoHideOnOverview showPanelHoverTooltips cdpOverlayHighContrast showQuotaValue statusBarShowQuotaValue'.split(' '));
 const INT_BOUNDS = SETTINGS_INT_BOUNDS;
 const ENUM_VALUES = SETTINGS_ENUM_VALUES;
 const CUSTOM_VALIDATORS: Record<string, (v: unknown) => { ok: true; value: unknown } | { ok: false; error: string }> = {
@@ -1263,7 +1267,7 @@ export function buildRedactedDiagnostics(input: RedactedDiagnosticsInput): { dia
         cacheTtl: t ? { ttlEstimateState: t.ttlEstimateState ?? 'unknown', measuredCacheState: t.measuredCacheState ?? 'unknown', clockAnomaly: t.clockAnomaly ?? 'none', idleSeconds: t.idleSeconds ?? null, causeKinds: t.causeKinds ? [...t.causeKinds] : [] } : null,
         quotaRunway: (input.quotaRunway || []).map(({ poolKey, ...rest }) => ({ poolKey: sanitizeDiagnosticPoolKey(poolKey, unknownPoolAliases), ...rest })),
         cdp: cdp ? { state: cdp.state ?? 'disabled', diagnosticCode: cdp.diagnosticCode ?? 'disabled', composerEnabled: Boolean(cdp.composerEnabled), topBarEnabled: Boolean(cdp.topBarEnabled), fontSizePreset: normalizeCdpOverlayFontSize(cdp.fontSizePreset), highContrast: Boolean(cdp.highContrast) } : null,
-        preferences: p ? { languagePreference: p.languagePreference ?? 'auto', displayCurrency: p.displayCurrency ?? 'USD', contextPctBasis: p.contextPctBasis ?? 'compaction', speedMetricMode: p.speedMetricMode ?? 'decode', quotaWindowMode: p.quotaWindowMode ?? '5h', quotaDirectionMode: p.quotaDirectionMode ?? 'remaining', nativeHudAutoHideOnOverview: p.nativeHudAutoHideOnOverview !== false, orchestratorPricingMode: p.orchestratorPricingMode ?? 'mapped' } : null,
+        preferences: p ? { languagePreference: p.languagePreference ?? 'auto', displayCurrency: p.displayCurrency ?? 'USD', contextPctBasis: p.contextPctBasis ?? 'compaction', speedMetricMode: p.speedMetricMode ?? 'decode', quotaWindowMode: p.quotaWindowMode ?? '5h', quotaDirectionMode: p.quotaDirectionMode ?? 'remaining', nativeHudAutoHideOnOverview: p.nativeHudAutoHideOnOverview !== false, showPanelHoverTooltips: p.showPanelHoverTooltips !== false, orchestratorPricingMode: p.orchestratorPricingMode ?? 'mapped' } : null,
     };
     return { diagnostics, json: JSON.stringify(diagnostics, null, 2) + '\n' };
 }

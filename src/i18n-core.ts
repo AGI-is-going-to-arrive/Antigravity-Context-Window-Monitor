@@ -436,6 +436,8 @@ quota.agyUsage.cooldown\tPlease wait before running agy usage again\t请稍候�
 quota.agyUsage.unverifiedAccount\tCLI account unverified — isolated from multi-account history\tCLI 账号未核验，已与多账号历史隔离
 settings.showQuotaValue\tShow Estimated Quota Value (~$)\t显示估算等效配额价值（~$）
 settings.showQuotaValueHint\tDisplay API-equivalent remaining/cap values on status bar, HUD, and quota bars once calibrated.\t校准完成后在状态栏、HUD 与配额条上显示 API 等效剩余/总配额参考值。
+settings.showPanelHoverTooltips\tShow panel hover tooltips\t显示面板悬停浮动提示
+settings.showPanelHoverTooltipsHint\tUncheck to stop floating cards from popping up on mouse hover; click or press Enter/Space on ? icons and pinnable badges to inspect details.\t取消勾选后鼠标滑过指标不再自动弹出浮动卡片；仍可点击或按 Enter/Space 查看 ? 帮助图标与可固定徽章详情。
 modelCalls.scopeCurrentCycle\tCurrent Cycle / Today\t当前周期 / 今日
 modelCalls.scopeActiveSession\tActive Session\t当前活跃会话
 modelCalls.scopeAllRetained\tAll Retained History\t全部留存记录

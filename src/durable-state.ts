@@ -143,6 +143,9 @@ export interface AppSettings {
     showQuotaValue?: boolean;
     statusBarShowQuotaValue?: boolean;
     statusbarShowQuotaValue?: boolean;
+
+    // v1.18.5 panel hover tooltip preference (Issue #91)
+    showPanelHoverTooltips: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = Object.freeze({
@@ -191,6 +194,8 @@ export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = Object.freeze({
     showQuotaValue: false,
     statusBarShowQuotaValue: false,
     statusbarShowQuotaValue: false,
+
+    showPanelHoverTooltips: true,
 });
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -372,6 +377,7 @@ export function normalizeAppSettings(raw: unknown): AppSettings {
         showQuotaValue: quotaValuePrefs.showQuotaValue,
         statusBarShowQuotaValue: quotaValuePrefs.statusBarShowQuotaValue,
         statusbarShowQuotaValue: quotaValuePrefs.statusbarShowQuotaValue,
+        showPanelHoverTooltips: boolOr('showPanelHoverTooltips'),
     };
 }
 

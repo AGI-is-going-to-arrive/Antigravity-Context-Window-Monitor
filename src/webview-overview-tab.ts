@@ -20,6 +20,7 @@ import {
     CONTEXT_FREE_SPACE_META,
     buildDotMatrix,
     getMeasurementNote,
+    type CompactionCheckpoint,
     type ContextBreakdownItem,
     type ContextBreakdownSnapshot,
     type ContextCategoryKey,
@@ -114,6 +115,71 @@ export function calculateCompressionStats(usage: ContextUsage): CompressionStats
     }
 
     return null;
+}
+
+const MAX_COMPACTION_TIP_ITEMS = 8;
+
+function formatCompactionCheckpointLine(cp: CompactionCheckpoint): string {
+    const saved = Number.isFinite(cp.savedTokens) && cp.savedTokens > 0 ? cp.savedTokens : 0;
+    return `#${cp.stepIndex}: ${formatCompactTokens(cp.beforeTokens)} → ${formatCompactTokens(cp.afterTokens)} (−${formatCompactTokens(saved)})`;
+}
+
+function buildCompactionHistoryTipDetails(
+    checkpoints: readonly CompactionCheckpoint[],
+    effectiveCount: number,
+    compression?: CompressionStats | null,
+): { title: string; body: string; meta?: string } {
+    const title = tBi('Session Compactions', '会话压缩次数');
+    if (checkpoints.length > 0) {
+        const totalReclaimed = checkpoints.reduce(
+            (sum, cp) => sum + (Number.isFinite(cp.savedTokens) && cp.savedTokens > 0 ? cp.savedTokens : 0),
+            0,
+        );
+        const shown = checkpoints.length > MAX_COMPACTION_TIP_ITEMS
+            ? checkpoints.slice(-MAX_COMPACTION_TIP_ITEMS)
+            : checkpoints;
+        const hiddenEarlier = checkpoints.length - shown.length;
+        const header = hiddenEarlier > 0
+            ? tBi(
+                `Showing latest ${shown.length} of ${checkpoints.length} compaction checkpoints (+${hiddenEarlier} earlier):`,
+                `显示最近 ${shown.length} / ${checkpoints.length} 次压缩检查点（另有 ${hiddenEarlier} 次较早记录）：`,
+            )
+            : tBi(
+                `${checkpoints.length === 1 ? '1 compaction checkpoint recorded' : `${checkpoints.length} compaction checkpoints recorded`}:`,
+                `已记录 ${checkpoints.length} 次压缩检查点：`,
+            );
+        const lines = [header, ...shown.map(formatCompactionCheckpointLine)];
+        const meta = totalReclaimed > 0
+            ? tBi(
+                `Total reclaimed: −${formatNumber(totalReclaimed)} tokens`,
+                `累计释放：−${formatNumber(totalReclaimed)} tokens`,
+            )
+            : tBi(
+                `Checkpoints recorded: ${checkpoints.length}`,
+                `已记录检查点：${checkpoints.length} 个`,
+            );
+        return { title, body: lines.join('\n'), meta };
+    }
+    if (effectiveCount >= 1) {
+        const base = tBi(
+            'Auto-compaction detected in this session (earlier checkpoint steps are not available in the current trajectory window).',
+            '检测到本会话发生过自动压缩（当前轨迹窗口中暂未包含较早检查点步骤明细）。',
+        );
+        const dropMeta = compression && compression.dropTokens > 0
+            ? tBi(
+                `Latest drop: −${formatNumber(compression.dropTokens)} tokens (${number(compression.dropPercent, 1)}%)`,
+                `最近释放：−${formatNumber(compression.dropTokens)} tokens（${number(compression.dropPercent, 1)}%）`,
+            )
+            : undefined;
+        return { title, body: base, ...(dropMeta ? { meta: dropMeta } : {}) };
+    }
+    return {
+        title,
+        body: tBi(
+            'No auto-compaction has occurred in this session yet.',
+            '本会话尚未发生上下文自动压缩。',
+        ),
+    };
 }
 
 // ─── Shared v1.17.5 / v1.17.6 Types & Banner/Runway Helpers ─────────────────
@@ -1501,16 +1567,25 @@ export function buildContextBreakdownCard(
         </div>
     </div>` : '';
 
-    // ── Compaction saved summary chip ──
-    const compactionChipHtml = latestCompaction && latestCompaction.savedTokens > 0
-        ? `<div class="ctx-compaction-chip" data-compaction-saved="${latestCompaction.savedTokens}"${richTipAttrs({
+    // ── Compaction count & saved summary chip (Issue #92) ──
+    const compactionCount = cb.compactionCheckpoints.length;
+    let compactionChipHtml = '';
+    if (latestCompaction && compactionCount > 0) {
+        const chipTip = buildCompactionHistoryTipDetails(cb.compactionCheckpoints, compactionCount);
+        const savedAttr = latestCompaction.savedTokens > 0
+            ? ` data-compaction-saved="${latestCompaction.savedTokens}"`
+            : '';
+        const savedDetailHtml = latestCompaction.savedTokens > 0
+            ? `<span class="ctx-compaction-label">${tBiHtml('Latest saved', '最近节省')}</span><strong>−${esc(formatCompactTokens(latestCompaction.savedTokens))} tokens</strong><span class="ctx-compaction-range">(${esc(formatCompactTokens(latestCompaction.beforeTokens))} → ${esc(formatCompactTokens(latestCompaction.afterTokens))})</span>`
+            : `<span class="ctx-compaction-range">(${esc(formatCompactTokens(latestCompaction.beforeTokens))} → ${esc(formatCompactTokens(latestCompaction.afterTokens))})</span>`;
+        compactionChipHtml = `<div class="ctx-compaction-chip" data-compaction-count="${compactionCount}"${savedAttr}${richTipAttrs({
             key: 'overview:ctx-compaction-saved',
-            title: tBi('Compaction Checkpoint Saved', '压缩检查点节省'),
-            body: `−${formatNumber(latestCompaction.savedTokens)} tokens (${formatCompactTokens(latestCompaction.beforeTokens)} → ${formatCompactTokens(latestCompaction.afterTokens)})`,
-            meta: `#${latestCompaction.stepIndex}`,
+            title: chipTip.title,
+            body: chipTip.body,
+            meta: chipTip.meta ?? `#${latestCompaction.stepIndex}`,
             focusable: true,
-        })}><span class="ctx-compaction-label">${tBiHtml('Compaction checkpoint saved', '压缩检查点节省')}</span><strong>−${esc(formatCompactTokens(latestCompaction.savedTokens))} tokens</strong><span class="ctx-compaction-range">(${esc(formatCompactTokens(latestCompaction.beforeTokens))} → ${esc(formatCompactTokens(latestCompaction.afterTokens))})</span></div>`
-        : '';
+        })}><span class="ctx-compaction-count-badge">${tBiHtml(`Compactions: ${compactionCount}`, `已压缩 ${compactionCount} 次`)}</span>${savedDetailHtml}</div>`;
+    }
 
     const isAwaiting = cb.measurementState === 'awaiting_generation' || cb.segments.length === 0;
 
@@ -1796,6 +1871,7 @@ function sessionDetails(
         cacheTtlHtml?: string;
         handoffV2Html?: string;
         subjectBadgeHtml?: string;
+        compactionCheckpoints?: readonly CompactionCheckpoint[] | null;
     },
 ): string {
     const obsProj = v1176?.observationProjection ?? null;
@@ -1854,6 +1930,26 @@ function sessionDetails(
         focusable: true,
     });
     const precisionHtml = `<span class="overview-precision-pill"${precisionTipAttrs}>${usage.isEstimated ? tBiHtml('Estimated', '估算') : tBiHtml('Measured', '实测')}</span>`;
+    const compactionCheckpoints = Array.isArray(v1176?.compactionCheckpoints)
+        ? v1176.compactionCheckpoints
+        : [];
+    const effectiveCompactionCount = compactionCheckpoints.length > 0
+        ? compactionCheckpoints.length
+        : (usage.compressionDetected ? 1 : 0);
+    const compactionTip = buildCompactionHistoryTipDetails(
+        compactionCheckpoints,
+        effectiveCompactionCount,
+        compression,
+    );
+    const compactionPillHtml = effectiveCompactionCount >= 1
+        ? `<span class="overview-precision-pill overview-compaction-pill" data-compaction-count="${effectiveCompactionCount}"${richTipAttrs({
+            key: 'overview:compaction-count',
+            title: compactionTip.title,
+            body: compactionTip.body,
+            ...(compactionTip.meta ? { meta: compactionTip.meta } : {}),
+            focusable: true,
+        })}>${tBiHtml(`Compactions: ${effectiveCompactionCount}`, `已压缩 ${effectiveCompactionCount} 次`)}</span>`
+        : '';
     const compactionNoticeHtml = obsProj?.compactionWarningActive
         ? [tBiHtml(
             `Approaching/exceeding auto-compaction ceiling${obsProj.compactionPct !== null ? ` (${obsProj.compactionPct.toFixed(1).replace(/\.0$/, '')}% of compaction limit)` : ''}`,
@@ -1883,6 +1979,12 @@ function sessionDetails(
             key: 'overview:diag:steps',
             title: tBi('Steps', '步骤数'),
             body: tBi('Recorded conversation steps.', '会话记录总步骤数。'),
+        }),
+        metric(tBiHtml('Compactions', '压缩次数'), esc(number(effectiveCompactionCount)), {
+            key: 'overview:diag:compactions',
+            title: compactionTip.title,
+            body: compactionTip.body,
+            ...(compactionTip.meta ? { meta: compactionTip.meta } : {}),
         }),
     ];
     if (usage.compressionDetected) {
@@ -1956,7 +2058,7 @@ function sessionDetails(
     return `<div class="overview-session"${obsAttrs}>
         ${v1176?.subjectBadgeHtml || ''}
         ${usage.title ? `<p class="overview-session-title">${esc(usage.title)}</p>` : ''}
-        <p class="overview-meta">${modelLabel ? `${esc(modelLabel)} · ` : ''}${precisionHtml}</p>
+        <p class="overview-meta">${modelLabel ? `${esc(modelLabel)} · ` : ''}${precisionHtml}${compactionPillHtml ? ` ${compactionPillHtml}` : ''}</p>
         ${routePillHtml}
         ${basisSwitchHtml}
         <div class="overview-reading">
@@ -2203,6 +2305,7 @@ export function buildOverviewTabContent(
     const connected = (status.state !== 'connecting' && status.state !== 'disconnected') || hasStaleFallbackData;
     const matchesObservation = !obsProjection || usage?.cascadeId === obsProjection.subjectCascadeId;
     const active = matchesObservation && (status.state === 'active' || hasStaleFallbackData) ? usage : null;
+    const scopedContextBreakdown = matchesObservation ? telemetry?.contextBreakdown : null;
     const isCustomModelActive = Boolean(telemetry?.isCustomModelActive);
     const activeCascadeId = obsProjection ? obsProjection.subjectCascadeId ?? undefined : (telemetry?.activeCascadeId ?? active?.cascadeId);
 
@@ -2216,13 +2319,13 @@ export function buildOverviewTabContent(
                 ? computeContextWatermarks({
                     contextUsed: activeReading.used,
                     compactionLimit: activeReading.limit,
-                    physicalContextWindow: telemetry?.contextBreakdown?.nativeLimitTokens,
+                    physicalContextWindow: scopedContextBreakdown?.nativeLimitTokens,
                     model: active.model,
                 })
                 : null))
         : null;
 
-    const breakdownHtml = connected ? buildContextBreakdownCard(telemetry?.contextBreakdown, resolvedWatermarks) : '';
+    const breakdownHtml = connected ? buildContextBreakdownCard(scopedContextBreakdown, resolvedWatermarks) : '';
 
     const effectiveSessionCostUsd = obsProjection
         ? (obsProjection.isZeroStepFresh ? undefined : (obsProjection.sessionCostUsd ?? undefined))
@@ -2404,7 +2507,7 @@ export function buildOverviewTabContent(
         ${connected ? `<div class="overview-grid">
             <section class="overview-context" aria-labelledby="overview-context-heading">
                 <h3 id="overview-context-heading" class="overview-section-heading"><span class="overview-state-dot" aria-hidden="true"></span><span>${statusHeadingHtml(status.state)}</span></h3>
-                ${active ? sessionDetails(active, { watermarks: resolvedWatermarks, turnCacheHtml, orchestratorSplitHtml, observationProjection: obsProjection, contextPctBasis, cacheTtlHtml, handoffV2Html, subjectBadgeHtml }) : `${emptyObservationHtml || `<p class="overview-empty">${emptyContextHtml}</p>`}${cacheTtlHtml}${turnCacheHtml}${handoffV2Html}${orchestratorSplitHtml}`}
+                ${active ? sessionDetails(active, { watermarks: resolvedWatermarks, turnCacheHtml, orchestratorSplitHtml, observationProjection: obsProjection, contextPctBasis, cacheTtlHtml, handoffV2Html, subjectBadgeHtml, compactionCheckpoints: scopedContextBreakdown?.compactionCheckpoints }) : `${emptyObservationHtml || `<p class="overview-empty">${emptyContextHtml}</p>`}${cacheTtlHtml}${turnCacheHtml}${handoffV2Html}${orchestratorSplitHtml}`}
                 ${breakdownHtml}
             </section>
             ${quotaCardHtml}

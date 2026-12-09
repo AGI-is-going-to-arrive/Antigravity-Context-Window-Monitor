@@ -1028,6 +1028,7 @@ function sanitizeConfigValue(key: string, value: unknown): unknown {
         case 'statusBar.showQuotaValue':
         case 'showQuotaValue':
         case 'showModelInternalId':
+        case 'showPanelHoverTooltips':
             return !!value;
         case 'quotaNotificationThreshold':
             return clamp(Number(value) || 0, 0, 99);
@@ -1082,6 +1083,7 @@ function readIdeDocumentSettings(): MonitorDocumentSettings {
             appShowNativeHudBar: shared.appShowNativeHudBar,
             ideShowNativeHudBar: shared.ideShowNativeHudBar,
             nativeHudAutoHideOnOverview: shared.nativeHudAutoHideOnOverview,
+            showPanelHoverTooltips: shared.showPanelHoverTooltips !== false,
             languagePreference: shared.languagePreference,
             contextPctBasis: shared.contextPctBasis,
             speedMetricMode: shared.speedMetricMode,
@@ -1118,6 +1120,7 @@ function readIdeDocumentSettings(): MonitorDocumentSettings {
         showCacheHit: cfg.get<boolean>('statusBar.showCacheHit', shared.showCacheHit ?? false),
         showSessionCost: cfg.get<boolean>('statusBar.showSessionCost', shared.showSessionCost ?? false),
         showQuotaValue: cfg.get<boolean>('showQuotaValue', shared.showQuotaValue ?? false),
+        showPanelHoverTooltips: cfg.get<boolean>('showPanelHoverTooltips', shared.showPanelHoverTooltips ?? true),
         tooltipDensity: parseTooltipDensity(cfg.get('statusBar.tooltipDensity', shared.tooltipDensity ?? 'auto')),
         showModelInternalId: cfg.get<boolean>('showModelInternalId', shared.showModelInternalId ?? false),
         maxRecentSteps,
@@ -2763,6 +2766,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 'statusBar.showQuotaValue',
                 'showQuotaValue',
                 'showModelInternalId',
+                'showPanelHoverTooltips',
                 'quotaNotificationThreshold',
                 'activity.maxRecentSteps',
                 'activity.maxArchives',
@@ -3604,6 +3608,7 @@ function postSettingsControlSync(): void {
         appShowNativeHudBar: shared.appShowNativeHudBar,
         ideShowNativeHudBar: shared.ideShowNativeHudBar,
         nativeHudAutoHideOnOverview: shared.nativeHudAutoHideOnOverview,
+        showPanelHoverTooltips: shared.showPanelHoverTooltips !== false,
         appOnboardingDismissed: Boolean(shared.appOnboardingDismissed),
         autoCheckUpdates: docSettings.autoCheckUpdates,
         orchestratorPricingMode: docSettings.orchestratorPricingMode,
@@ -4057,6 +4062,7 @@ function postCurrentTabs(): void {
         command: 'updateTabs',
         tabs,
         privacyMasked: panelPrivacyMasked,
+        showPanelHoverTooltips: params.appSettings?.showPanelHoverTooltips !== false,
         time: formatClockTime(new Date(), getLanguage()),
         ...(params.cdpStatus ? { cdpStatus: params.cdpStatus } : {}),
         ...(params.updateStatus ? { updateStatus: params.updateStatus } : {}),

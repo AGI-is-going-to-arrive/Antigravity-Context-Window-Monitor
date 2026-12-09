@@ -963,6 +963,7 @@ const VSCODE_TO_APP_SETTING_MAP: ReadonlyArray<{
     { vscodeKey: 'autoCheckUpdates', appKey: 'autoCheckUpdates' },
     { vscodeKey: 'showNativeHudBar', appKey: 'showNativeHudBar' },
     { vscodeKey: 'nativeHudAutoHideOnOverview', appKey: 'nativeHudAutoHideOnOverview' },
+    { vscodeKey: 'showPanelHoverTooltips', appKey: 'showPanelHoverTooltips' },
     { vscodeKey: 'languagePreference', appKey: 'languagePreference' },
     { vscodeKey: 'contextPctBasis', appKey: 'contextPctBasis' },
     { vscodeKey: 'speedMetricMode', appKey: 'speedMetricMode' },
@@ -1115,6 +1116,7 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
             showNativeHudBar: cfg.get<boolean>('showNativeHudBar', false),
             ideShowNativeHudBar: cfg.get<boolean>('showNativeHudBar', false),
             nativeHudAutoHideOnOverview: cfg.get<boolean>('nativeHudAutoHideOnOverview', true),
+            showPanelHoverTooltips: cfg.get<boolean>('showPanelHoverTooltips', true),
             languagePreference: cfg.get<string>('languagePreference', 'auto'),
             contextPctBasis: cfg.get<string>('contextPctBasis', 'compaction'),
             speedMetricMode: cfg.get<string>('speedMetricMode', 'decode'),
@@ -1429,6 +1431,11 @@ export async function updateSharedAppSetting(
             patch.nativeHudAutoHideOnOverview = Boolean(value);
             vscodeMirrorKey = 'nativeHudAutoHideOnOverview';
             vscodeMirrorValue = patch.nativeHudAutoHideOnOverview;
+            break;
+        case 'showPanelHoverTooltips':
+            patch.showPanelHoverTooltips = Boolean(value);
+            vscodeMirrorKey = 'showPanelHoverTooltips';
+            vscodeMirrorValue = patch.showPanelHoverTooltips;
             break;
         case 'languagePreference': {
             if (!isLanguagePreference(value)) {
@@ -2360,6 +2367,7 @@ export function exportIdeRedactedDiagnostics(nowMs = Date.now()) {
             quotaWindowMode: sharedAppSettings.quotaWindowMode,
             quotaDirectionMode: sharedAppSettings.quotaDirectionMode,
             nativeHudAutoHideOnOverview: sharedAppSettings.nativeHudAutoHideOnOverview,
+            showPanelHoverTooltips: sharedAppSettings.showPanelHoverTooltips !== false,
             orchestratorPricingMode: sharedAppSettings.orchestratorPricingMode,
         },
     });

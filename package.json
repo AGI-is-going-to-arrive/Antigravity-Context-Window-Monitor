@@ -2,7 +2,7 @@
   "name": "antigravity-context-monitor",
   "displayName": "Antigravity Context Window Monitor",
   "description": "Real-time context window usage monitor for Antigravity (实时显示 Antigravity 当前会话的上下文窗口使用量和剩余量)",
-  "version": "1.18.4",
+  "version": "1.18.5",
   "publisher": "AGI-is-going-to-arrive",
   "license": "MIT",
   "icon": "assets/icon.png",
@@ -264,6 +264,11 @@
           "default": true,
           "description": "Automatically hide the Native Ambient HUD bar while viewing the Overview tab / 在概览页自动隐藏原生精简 HUD 状态条"
         },
+        "antigravityContextMonitor.showPanelHoverTooltips": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show floating rich tooltips on mouse hover inside the monitor panel. Uncheck to reduce hover clutter; click or press Enter/Space on ? icons and pinnable badges to inspect details. / 在监控面板中鼠标悬停指标与徽章时自动显示浮动详情卡片。取消勾选可减少窄栏悬停干扰，仍可点击或按 Enter/Space 查看 ? 帮助图标与可固定徽章详情。"
+        },
         "antigravityContextMonitor.languagePreference": {
           "type": "string",
           "enum": [
@@ -363,7 +368,7 @@
     "test:all": "npm test && npm run test:integration",
     "test:watch": "vitest",
     "test:dist": "node scripts/test-dist.mjs",
-    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v1.18.4 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v1.18.4"
+    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v1.18.5 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v1.18.5"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
