@@ -4527,15 +4527,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const las = (msg.snapshot?.data?.appSettings || msg.snapshot?.appSettings) as Record<string, unknown> | undefined;
         const liveHoverTips = typeof msg.showPanelHoverTooltips === 'boolean'
             ? msg.showPanelHoverTooltips
-            : (typeof las?.showPanelHoverTooltips === 'boolean'
-                ? las.showPanelHoverTooltips
-                : (typeof msg.snapshot?.data?.settings?.showPanelHoverTooltips === 'boolean'
-                    ? msg.snapshot.data.settings.showPanelHoverTooltips
-                    : (typeof msg.snapshot?.settings?.showPanelHoverTooltips === 'boolean'
-                        ? msg.snapshot.settings.showPanelHoverTooltips
-                        : (typeof msg.snapshot?.showPanelHoverTooltips === 'boolean'
-                            ? msg.snapshot.showPanelHoverTooltips
-                            : undefined))));
+            : extractShowPanelHoverTooltips(msg.snapshot);
         if (typeof liveHoverTips === 'boolean') {
             applyHoverTipsPreference(liveHoverTips);
         }
@@ -4597,6 +4589,23 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     });
 
     // ─── Listen for Antigravity App Sidecar custom snapshot events ───
+    function extractShowPanelHoverTooltips(snap?: IncrementalUpdatePayload['snapshot']): boolean | undefined {
+        if (!snap || typeof snap !== 'object') { return undefined; }
+        const candidates = [
+            snap.data?.appSettings?.showPanelHoverTooltips,
+            snap.appSettings?.showPanelHoverTooltips,
+            snap.data?.settings?.showPanelHoverTooltips,
+            snap.settings?.showPanelHoverTooltips,
+            snap.showPanelHoverTooltips,
+        ];
+        for (const candidate of candidates) {
+            if (typeof candidate === 'boolean') {
+                return candidate;
+            }
+        }
+        return undefined;
+    }
+
     addTrackedListener(window, 'acm:snapshot', (event: Event) => {
         if (!isTrustedSnapshotCustomEvent(event)) { return; }
         const customEv = event as CustomEvent;
@@ -4613,12 +4622,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             });
         } else if (snap) {
             lastHandledSnapshotRef = snap;
-            const snapAppSettings = (snap.data?.appSettings || snap.appSettings) as Record<string, unknown> | undefined;
-            const snapHoverTips = typeof snapAppSettings?.showPanelHoverTooltips === 'boolean'
-                ? snapAppSettings.showPanelHoverTooltips
-                : (typeof snap.data?.settings?.showPanelHoverTooltips === 'boolean'
-                    ? snap.data.settings.showPanelHoverTooltips
-                    : (typeof snap.showPanelHoverTooltips === 'boolean' ? snap.showPanelHoverTooltips : undefined));
+            const snapHoverTips = extractShowPanelHoverTooltips(snap);
             if (typeof snapHoverTips === 'boolean') {
                 applyHoverTipsPreference(snapHoverTips);
             }

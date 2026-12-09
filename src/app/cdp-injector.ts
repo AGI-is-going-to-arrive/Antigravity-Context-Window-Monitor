@@ -1777,9 +1777,16 @@ export function createCdpAmbientOverlayManager(
             return;
         }
 
+        const isGrantStillActive = (): boolean => (
+            !disposed
+            && anyEnabled()
+            && attachedTargets.get(tid) === entry
+            && entry.grant === grant
+            && activeGrants.get(tid) === grant
+        );
+
         const sendReceipt = (receipt: Omit<CdpOverlayActionReceipt, 'reqId'>): void => {
-            if (!reqId || disposed || !entry.client.isOpen) { return; }
-            if (attachedTargets.get(tid) !== entry || activeGrants.get(tid) !== grant) { return; }
+            if (!reqId || !entry.client.isOpen || !isGrantStillActive()) { return; }
             void evaluateOnHub(entry, buildOverlayActionReceiptScript({ reqId, ...receipt }), 3_000).catch(() => {});
         };
 
@@ -1807,15 +1814,19 @@ export function createCdpAmbientOverlayManager(
                 return;
             }
             const sanitizedId = typeof conversationId === 'string' ? conversationId : null;
-            Promise.resolve().then(() => options.onBridgeAction?.({
-                command: cmd,
-                source,
-                conversationId: sanitizedId,
-                isNewConversation,
-                targetId: grant.targetId,
-                ...(typeof revision === 'number' ? { focusRevision: revision } : {}),
-            }))
+            Promise.resolve().then(() => {
+                if (!isGrantStillActive()) { return undefined; }
+                return options.onBridgeAction?.({
+                    command: cmd,
+                    source,
+                    conversationId: sanitizedId,
+                    isNewConversation,
+                    targetId: grant.targetId,
+                    ...(typeof revision === 'number' ? { focusRevision: revision } : {}),
+                });
+            })
                 .then((ack) => {
+                    if (!isGrantStillActive()) { return; }
                     sendReceipt({
                         ok: true,
                         command: cmd,
@@ -1830,13 +1841,17 @@ export function createCdpAmbientOverlayManager(
             return;
         }
 
-        Promise.resolve().then(() => options.onBridgeAction?.({
-            command: cmd,
-            source,
-            targetId: grant.targetId,
-            ...(targetTab ? { targetTab: targetTab as CdpOverlayTargetTab } : {}),
-        }))
+        Promise.resolve().then(() => {
+            if (!isGrantStillActive()) { return; }
+            return options.onBridgeAction?.({
+                command: cmd,
+                source,
+                targetId: grant.targetId,
+                ...(targetTab ? { targetTab: targetTab as CdpOverlayTargetTab } : {}),
+            });
+        })
             .then(() => {
+                if (!isGrantStillActive()) { return; }
                 sendReceipt({ ok: true, command: cmd });
             })
             .catch(() => {

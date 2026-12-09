@@ -4536,7 +4536,7 @@ export function createSidecarRuntimeProvider(
             Boolean(curWin.lockPendingUnavailable), curWin.retargetOfferId ?? null, lastResolution.pinnedFallback, lastResolution.ignoredSubagentBurst,
             Boolean(lastResolution.hostPending), hostNewConversationPending,
             currentUsage ? `${currentUsage.cascadeId}:${currentUsage.contextUsed}:${currentUsage.stepCount}:${currentUsage.model}:${currentUsage.modelDisplayName}:${currentUsage.status}:${currentUsage.lastModifiedTime}:${currentUsage.totalOutputTokens}:${currentUsage.totalToolCallOutputTokens}:${currentUsage.contextLimit}:${currentUsage.isEstimated ? 1 : 0}:${currentUsage.compressionDetected ? 1 : 0}:${currentUsage.imageGenStepCount}` : '',
-            contextBreakdown?.usedTokens, contextBreakdown?.measurementState, contextBreakdown?.effectiveBudgetTokens, contextBreakdown?.nativeLimitTokens, Boolean(contextBreakdown?.hasDualCap), contextBreakdown?.compactionCheckpoints?.length ?? 0,
+            contextBreakdown?.usedTokens, contextBreakdown?.measurementState, contextBreakdown?.effectiveBudgetTokens, contextBreakdown?.nativeLimitTokens, Boolean(contextBreakdown?.hasDualCap), contextBreakdown?.compactionCheckpoints?.length ?? 0, contextBreakdownCascadeId ?? '',
             turnDiagnostics?.totalTurns, turnDiagnostics?.lastTurnCacheHitPct, turnDiagnostics?.sessionCacheHitPct, turnDiagnostics?.lastTurnStartKind,
             isCustomModelActive,
             allTrajectories.map(tr => `${tr.cascadeId}:${tr.status}:${tr.stepCount}:${tr.summary || ''}:${tr.lastModifiedTime || ''}`),

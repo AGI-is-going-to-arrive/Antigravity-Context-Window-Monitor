@@ -1056,6 +1056,140 @@ describe('[cdp-binding-remote-ssh-v1185]', () => {
             }
         });
 
+        it('re-checks grant and enabled state inside microtask before invoking onBridgeAction on same-tick revocation or navigation', async () => {
+            const origin = 'https://127.0.0.1:62501';
+            const receivedActions: CdpOverlayBridgeAction[] = [];
+            const evaluatedScripts: string[] = [];
+            let open = true;
+            const eventListeners = new Set<(method: string, params?: Record<string, unknown>) => void>();
+            const emitEvent = (method: string, params?: Record<string, unknown>) => {
+                for (const fn of [...eventListeners]) { fn(method, params); }
+            };
+            const injectedTokens: string[] = [];
+
+            const fakeClient: CdpClientLike = {
+                get isOpen() { return open; },
+                send: async <T = unknown>(method: string) => {
+                    if (method === 'Page.getFrameTree') {
+                        return { frameTree: { frame: { id: 'MAIN_FRAME_RACE' } } } as T;
+                    }
+                    if (method === 'Runtime.enable') {
+                        emitEvent('Runtime.executionContextCreated', {
+                            context: { id: 70, origin, auxData: { isDefault: true, frameId: 'MAIN_FRAME_RACE' } },
+                        });
+                        return {} as T;
+                    }
+                    return {} as T;
+                },
+                onEvent: (listener) => {
+                    eventListeners.add(listener);
+                    return () => { eventListeners.delete(listener); };
+                },
+                evaluate: async <T = unknown>(expr: string) => {
+                    evaluatedScripts.push(expr);
+                    const tokMatch = /"bridgeToken":"([0-9a-f]{64})"/.exec(expr);
+                    if (tokMatch) { injectedTokens.push(tokMatch[1]); }
+                    return { ok: true, origin } as T;
+                },
+                close: async () => { open = false; },
+            };
+
+            const mgr = createCdpAmbientOverlayManager({
+                platform: 'darwin',
+                enableActionBridge: true,
+                discoverActivePort: () => ({ port: 62501, wsPath: '/devtools/browser/race', filePath: '/tmp/DevToolsActivePort' }),
+                fetchTargets: async () => [{
+                    id: 'hub-race',
+                    type: 'page',
+                    title: 'Antigravity',
+                    url: `${origin}/c/race`,
+                    webSocketDebuggerUrl: 'ws://127.0.0.1:62501/devtools/page/hub-race',
+                }],
+                connectClient: async () => fakeClient,
+                onBridgeAction: async (action) => {
+                    receivedActions.push(action);
+                    return { accepted: true, ackFocusRevision: action.focusRevision };
+                },
+            });
+
+            try {
+                await mgr.updatePayload(makeSamplePayload({ cascadeId: '11111111-2222-4333-8444-555555555555' }));
+                await mgr.setToggles({ appComposerRingEnabled: true, appTopBarEnabled: true });
+                const token1 = injectedTokens.at(-1)!;
+                expect(token1).toMatch(/^[0-9a-f]{64}$/);
+
+                // 1. Same-tick Page.frameNavigated rotates grant BEFORE queued microtask runs -> MUST drop both focusConversation & refresh!
+                const evalCountBeforeNav = evaluatedScripts.length;
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 70,
+                    payload: JSON.stringify({
+                        reqId: 'race-focus-nav',
+                        token: token1,
+                        origin,
+                        command: 'focusConversation',
+                        conversationId: '22222222-3333-4444-8555-666666666666',
+                        focusRevision: 9,
+                    }),
+                });
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 70,
+                    payload: JSON.stringify({
+                        reqId: 'race-refresh-nav',
+                        token: token1,
+                        origin,
+                        command: 'refresh',
+                        source: 'composer',
+                    }),
+                });
+                emitEvent('Page.frameNavigated', { frame: { id: 'MAIN_FRAME_RACE_2', url: `${origin}/c/next` } });
+                await flushMicrotasks();
+                expect(receivedActions).toEqual([]);
+                expect(evaluatedScripts.slice(evalCountBeforeNav).some(s => s.includes('race-focus-nav') || s.includes('race-refresh-nav'))).toBe(false);
+
+                // 2. Refresh rotated token2, then same-tick dispose() revokes grant BEFORE microtask runs -> MUST drop both commands!
+                emitEvent('Runtime.executionContextCreated', {
+                    context: { id: 71, origin, auxData: { isDefault: true, frameId: 'MAIN_FRAME_RACE_2' } },
+                });
+                await mgr.updatePayload(makeSamplePayload({ contextPct: 48 }));
+                const token2 = injectedTokens.at(-1)!;
+                expect(token2).not.toBe(token1);
+
+                const evalCountBeforeDispose = evaluatedScripts.length;
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 71,
+                    payload: JSON.stringify({
+                        reqId: 'race-focus-dispose',
+                        token: token2,
+                        origin,
+                        command: 'focusConversation',
+                        conversationId: '33333333-4444-4555-8666-777777777777',
+                        focusRevision: 10,
+                    }),
+                });
+                emitEvent('Runtime.bindingCalled', {
+                    name: CDP_ACTION_BINDING_NAME,
+                    executionContextId: 71,
+                    payload: JSON.stringify({
+                        reqId: 'race-refresh-dispose',
+                        token: token2,
+                        origin,
+                        command: 'refresh',
+                        source: 'topbar',
+                    }),
+                });
+                const disposePromise = mgr.dispose();
+                await flushMicrotasks();
+                await disposePromise;
+                expect(receivedActions).toEqual([]);
+                expect(evaluatedScripts.slice(evalCountBeforeDispose).some(s => s.includes('race-focus-dispose') || s.includes('race-refresh-dispose'))).toBe(false);
+            } finally {
+                await mgr.dispose();
+            }
+        });
+
         it('preserves bridgeBinding alongside bridgeUrl on missingRuntime re-bootstrap with rotated token', async () => {
             const origin = 'https://127.0.0.1:62501';
             const evals: string[] = [];

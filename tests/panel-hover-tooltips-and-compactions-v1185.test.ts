@@ -832,6 +832,27 @@ describe('[v1.18.5] Version Bump, Issue #91 (showPanelHoverTooltips) & Issue #92
             });
             expect(h.body.getAttribute('data-hide-hover-tips')).toBe('true');
             expect(dom.toggleCb.checked).toBe(false);
+
+            // Tab-less acm:snapshot carrying top-level snap.settings.showPanelHoverTooltips also syncs immediately
+            h.dispatchWin('acm:snapshot', {
+                detail: {
+                    snapshot: {
+                        settings: { showPanelHoverTooltips: true },
+                    },
+                },
+            });
+            expect(h.body.getAttribute('data-hide-hover-tips')).toBe('false');
+            expect(dom.toggleCb.checked).toBe(true);
+
+            h.dispatchWin('acm:snapshot', {
+                detail: {
+                    snapshot: {
+                        settings: { showPanelHoverTooltips: false },
+                    },
+                },
+            });
+            expect(h.body.getAttribute('data-hide-hover-tips')).toBe('true');
+            expect(dom.toggleCb.checked).toBe(false);
         });
     });
 
