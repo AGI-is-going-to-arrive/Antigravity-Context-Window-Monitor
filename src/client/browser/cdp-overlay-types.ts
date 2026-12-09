@@ -60,6 +60,7 @@ export interface CdpOverlayRuntimePayload {
     tier200kMarkerPct?: number | null;
     compactionState?: 'idle' | 'recommended' | 'active' | 'compacted' | string;
     compactionDetected?: boolean;
+    compactionCount?: number | null;
     checkpointCompressionDrop?: number | null;
     lastCompactionAt?: string | number | null;
     outputSpeedTps?: number | null;
@@ -116,7 +117,20 @@ export interface CdpOverlayRuntimePayload {
     updatedAt?: string | number | null;
     nextRefreshSec?: number | null;
     bridgeUrl?: string;
+    bridgeBinding?: string;
     bridgeToken?: string;
+}
+
+export interface CdpOverlayActionReceipt {
+    reqId: string;
+    ok: boolean;
+    command?: string;
+    result?: {
+        accepted?: boolean;
+        ackFocusRevision?: number;
+        [key: string]: unknown;
+    };
+    error?: string;
 }
 
 export type CdpOverlayPayload = CdpOverlayRuntimePayload;
@@ -175,6 +189,7 @@ export interface CdpOverlayGlobalHandle {
     version: string;
     buildId: string;
     applyState(payload: CdpOverlayRuntimePayload | null | undefined, toggles: CdpOverlayRuntimeToggles | null | undefined): CdpOverlayApplyResult;
+    deliverActionResult?(receipt: CdpOverlayActionReceipt): boolean;
     unmount(slot?: CdpOverlaySlot): { unmounted: CdpOverlaySlot };
     getStatus(): CdpOverlayStatus;
 }

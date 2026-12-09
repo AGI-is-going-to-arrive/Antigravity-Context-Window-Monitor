@@ -22,6 +22,23 @@ export const CDP_OVERLAY_SCRIPT_VERSION = getRuntimeVersion();
 export const CDP_COMPOSER_HOST_ID = 'acm-cdp-composer-host';
 export const CDP_TOPBAR_HOST_ID = 'acm-cdp-topbar-host';
 export const CDP_RUNTIME_GLOBAL_KEY = '__ACM_CDP_OVERLAY_V1__';
+export const CDP_ACTION_BINDING_NAME = '__acmOverlayActionV1';
+
+export interface CdpOverlayActionReceipt {
+    reqId: string;
+    ok: boolean;
+    command?: string;
+    result?: {
+        accepted?: boolean;
+        ackFocusRevision?: number;
+        [key: string]: unknown;
+    };
+    error?: string;
+}
+
+export interface OverlayActionReceiptScriptOptions {
+    globalKey?: string;
+}
 
 export interface CdpOverlayBootstrapConfig {
     scriptVersion?: string;
@@ -1691,7 +1708,7 @@ export interface OverlayUpdateScriptOptions {
  * Build the lightweight incremental state-update expression evaluated via CDP `Runtime.evaluate`.
  */
 export function buildOverlayUpdateScript(
-    payload: CdpOverlayPayload,
+    payload: CdpOverlayPayload & { bridgeBinding?: string; compactionCount?: number | null },
     toggles: CdpOverlayToggles,
     options: OverlayUpdateScriptOptions = {},
 ): string {
@@ -1732,5 +1749,28 @@ export function buildOverlayUnmountScript(
     if (node && node.parentNode) { node.parentNode.removeChild(node); }
   }
   return { ok: true, unmounted: slot };
+})();`;
+}
+
+/**
+ * Build the CDP `Runtime.evaluate` expression that delivers an asynchronous action receipt
+ * back to `window[globalKey]?.deliverActionResult?.(receipt)` over the bidirectional CDP channel.
+ */
+export function buildOverlayActionReceiptScript(
+    receipt: CdpOverlayActionReceipt,
+    options: OverlayActionReceiptScriptOptions = {},
+): string {
+    const globalKey = options.globalKey || CDP_RUNTIME_GLOBAL_KEY;
+    return `(function() {
+  var rt = window[${safeJsonForScript(globalKey)}];
+  var delivered = false;
+  if (rt && typeof rt.deliverActionResult === 'function') {
+    try {
+      delivered = Boolean(rt.deliverActionResult(${safeJsonForScript(receipt)}));
+    } catch (_e) {
+      delivered = false;
+    }
+  }
+  return { ok: Boolean(delivered), origin: (window && window.location && typeof window.location.origin === 'string') ? window.location.origin : '' };
 })();`;
 }

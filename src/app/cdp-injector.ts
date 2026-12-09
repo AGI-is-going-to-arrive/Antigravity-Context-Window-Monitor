@@ -40,11 +40,14 @@ export {
 } from './cdp-discovery';
 import { getSafeCdpLaunchCommand, inspectCdpLauncher } from './cdp-launcher';
 import {
+    CDP_ACTION_BINDING_NAME,
     CDP_OVERLAY_BUILD_ID,
+    buildOverlayActionReceiptScript,
     buildOverlayBootstrapScript,
     buildOverlayUnmountScript,
     safeJsonForScript,
     buildOverlayUpdateScript,
+    type CdpOverlayActionReceipt,
 } from './cdp-overlay-assets';
 import type {
     CdpConnectionState,
@@ -1422,6 +1425,9 @@ interface AttachedHubTarget {
     client: CdpClientLike;
     bootstrapped: boolean;
     grant: OverlayTargetGrant;
+    bindingReady: boolean;
+    mainFrameId?: string;
+    mainFrameContextIds: Set<number>;
     unsubClose?: () => void;
     unsubEvent?: () => void;
 }
@@ -1714,6 +1720,130 @@ export function createCdpAmbientOverlayManager(
         return entry.client.evaluate<T>(guarded, timeoutMs);
     }
 
+    function buildEnrichedOverlayPayload(
+        scopedPayload: CdpOverlayPayload,
+        entry: AttachedHubTarget,
+    ): CdpOverlayPayload & { bridgeBinding?: string; compactionCount?: number | null } {
+        const hasHttpBridge = Boolean(bridge);
+        const hasBinding = Boolean(entry.bindingReady && enableActionBridge);
+        if (!hasHttpBridge && !hasBinding) {
+            return scopedPayload;
+        }
+        return {
+            ...scopedPayload,
+            ...(bridge ? { bridgeUrl: bridge.url, bridgeToken: entry.grant.token } : {}),
+            ...(hasBinding ? { bridgeBinding: CDP_ACTION_BINDING_NAME, bridgeToken: entry.grant.token } : {}),
+        };
+    }
+
+    function handleBindingCalled(
+        tid: string,
+        entry: AttachedHubTarget,
+        params?: Record<string, unknown>,
+    ): void {
+        if (!enableActionBridge || disposed || !anyEnabled()) { return; }
+        if (params?.name !== CDP_ACTION_BINDING_NAME || typeof params?.payload !== 'string') { return; }
+        if (Buffer.byteLength(params.payload, 'utf8') > MAX_BRIDGE_BODY_BYTES) { return; }
+        if (
+            entry.mainFrameContextIds.size > 0
+            && typeof params.executionContextId === 'number'
+            && !entry.mainFrameContextIds.has(params.executionContextId)
+        ) {
+            return;
+        }
+
+        let parsed: Record<string, unknown>;
+        try {
+            const raw = JSON.parse(params.payload);
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { return; }
+            parsed = raw as Record<string, unknown>;
+        } catch {
+            return;
+        }
+
+        const rawReqId = typeof parsed.reqId === 'string' ? parsed.reqId.trim() : '';
+        const reqId = rawReqId.length > 0 && rawReqId.length <= 128 ? rawReqId : '';
+
+        const grant = entry.grant;
+        if (attachedTargets.get(tid) !== entry || activeGrants.get(tid) !== grant) {
+            return;
+        }
+        const parsedOrigin = parseLoopbackOriginHeader(typeof parsed.origin === 'string' ? parsed.origin : undefined);
+        if (!parsedOrigin.ok || parsedOrigin.origin !== grant.allowedOrigin) {
+            return;
+        }
+        const providedToken = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+        if (!constantTimeTokenEquals(providedToken, grant.token)) {
+            return;
+        }
+
+        const sendReceipt = (receipt: Omit<CdpOverlayActionReceipt, 'reqId'>): void => {
+            if (!reqId || disposed || !entry.client.isOpen) { return; }
+            if (attachedTargets.get(tid) !== entry || activeGrants.get(tid) !== grant) { return; }
+            void evaluateOnHub(entry, buildOverlayActionReceiptScript({ reqId, ...receipt }), 3_000).catch(() => {});
+        };
+
+        const cmd = typeof parsed.command === 'string'
+            ? parsed.command.trim() as CdpOverlayBridgeActionCommand
+            : '' as CdpOverlayBridgeActionCommand;
+        if (!ALLOWED_BRIDGE_COMMANDS.has(cmd) || !grant.allowedCommands.has(cmd)) {
+            sendReceipt({ ok: false, error: 'Unsupported overlay action' });
+            return;
+        }
+
+        const source = parsed.source === 'composer' || parsed.source === 'topbar' ? parsed.source : undefined;
+        const targetTab = parseOverlayTargetTab(parsed.targetTab);
+
+        if (cmd === 'focusConversation') {
+            const conversationId = parseOverlayConversationId(parsed.conversationId);
+            const isNewConversation = typeof parsed.isNewConversation === 'boolean'
+                ? parsed.isNewConversation
+                : false;
+            const revision = parsed.focusRevision;
+            if ((parsed.conversationId !== undefined && conversationId === undefined)
+                || (conversationId === undefined && !isNewConversation)
+                || (revision !== undefined && (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0))) {
+                sendReceipt({ ok: false, command: cmd, error: 'Invalid conversation focus payload' });
+                return;
+            }
+            const sanitizedId = typeof conversationId === 'string' ? conversationId : null;
+            Promise.resolve().then(() => options.onBridgeAction?.({
+                command: cmd,
+                source,
+                conversationId: sanitizedId,
+                isNewConversation,
+                targetId: grant.targetId,
+                ...(typeof revision === 'number' ? { focusRevision: revision } : {}),
+            }))
+                .then((ack) => {
+                    sendReceipt({
+                        ok: true,
+                        command: cmd,
+                        ...(ack && typeof ack === 'object'
+                            ? { result: { accepted: ack.accepted, ackFocusRevision: ack.ackFocusRevision } }
+                            : {}),
+                    });
+                })
+                .catch(() => {
+                    sendReceipt({ ok: false, command: cmd, error: 'Action handler failed' });
+                });
+            return;
+        }
+
+        Promise.resolve().then(() => options.onBridgeAction?.({
+            command: cmd,
+            source,
+            targetId: grant.targetId,
+            ...(targetTab ? { targetTab: targetTab as CdpOverlayTargetTab } : {}),
+        }))
+            .then(() => {
+                sendReceipt({ ok: true, command: cmd });
+            })
+            .catch(() => {
+                sendReceipt({ ok: false, command: cmd, error: 'Action handler failed' });
+            });
+    }
+
     async function detachTarget(targetId: string, unmountAll: boolean): Promise<void> {
         const entry = attachedTargets.get(targetId);
         attachedTargets.delete(targetId);
@@ -1725,6 +1855,8 @@ export function createCdpAmbientOverlayManager(
         }
         try { entry.unsubClose?.(); } catch { /* ignore */ }
         try { entry.unsubEvent?.(); } catch { /* ignore */ }
+        entry.mainFrameContextIds.clear();
+        entry.bindingReady = false;
         if (entry.client.isOpen) {
             if (unmountAll) {
                 try {
@@ -1763,6 +1895,8 @@ export function createCdpAmbientOverlayManager(
                 revokeGrantForTarget(id);
                 try { entry.unsubClose?.(); } catch { /* ignore */ }
                 try { entry.unsubEvent?.(); } catch { /* ignore */ }
+                entry.mainFrameContextIds.clear();
+                entry.bindingReady = false;
             }
         }
         refreshPrimaryTargetMetadata();
@@ -1954,31 +2088,64 @@ export function createCdpAmbientOverlayManager(
                     client: connected,
                     bootstrapped: false,
                     grant,
+                    bindingReady: false,
+                    mainFrameContextIds: new Set<number>(),
                 };
                 if (typeof connected.onClose === 'function') {
                     entry.unsubClose = connected.onClose(() => {
+                        entry.mainFrameContextIds.clear();
                         handleTargetDisconnected(tid);
                     });
                 }
                 if (typeof connected.onEvent === 'function') {
                     entry.unsubEvent = connected.onEvent((method, params) => {
                         if (method === 'Inspector.detached' || method === 'Target.detachedFromTarget') {
+                            entry.mainFrameContextIds.clear();
                             handleTargetDisconnected(tid);
                         } else if (method === 'Page.frameNavigated') {
-                            const frame = params?.frame as { parentId?: string; url?: string } | undefined;
+                            const frame = params?.frame as { id?: string; parentId?: string; url?: string } | undefined;
                             // Main-frame navigation -> revoke immediately if origin changed or rotate token on reload
                             if (frame && !frame.parentId) {
+                                if (typeof frame.id === 'string' && frame.id.trim()) {
+                                    entry.mainFrameId = frame.id.trim();
+                                }
                                 let navOrigin = '';
                                 try { navOrigin = frame.url ? new URL(frame.url).origin : ''; } catch { navOrigin = ''; }
                                 revokeGrantForTarget(tid);
                                 entry.bootstrapped = false;
                                 if (!navOrigin || navOrigin !== entry.allowedOrigin) {
+                                    entry.mainFrameContextIds.clear();
                                     handleTargetDisconnected(tid);
                                     void connected.close().catch(() => {});
                                 } else {
+                                    entry.targetUrl = frame.url || entry.targetUrl;
                                     entry.grant = mintGrantForTarget(tid, entry.allowedOrigin, frame.url || entry.targetUrl);
                                 }
                             }
+                        } else if (method === 'Runtime.executionContextCreated') {
+                            const ctx = params?.context as {
+                                id?: number;
+                                origin?: string;
+                                auxData?: { isDefault?: boolean; frameId?: string };
+                            } | undefined;
+                            if (typeof ctx?.id === 'number') {
+                                const isDefault = ctx.auxData?.isDefault !== false;
+                                const frameMatches = !entry.mainFrameId || !ctx.auxData?.frameId || ctx.auxData.frameId === entry.mainFrameId;
+                                const originMatches = !ctx.origin || ctx.origin === entry.allowedOrigin;
+                                if (isDefault && frameMatches && originMatches) {
+                                    entry.mainFrameContextIds.add(ctx.id);
+                                } else {
+                                    entry.mainFrameContextIds.delete(ctx.id);
+                                }
+                            }
+                        } else if (method === 'Runtime.executionContextDestroyed') {
+                            if (typeof params?.executionContextId === 'number') {
+                                entry.mainFrameContextIds.delete(params.executionContextId);
+                            }
+                        } else if (method === 'Runtime.executionContextsCleared') {
+                            entry.mainFrameContextIds.clear();
+                        } else if (method === 'Runtime.bindingCalled') {
+                            handleBindingCalled(tid, entry, params);
                         }
                     });
                 }
@@ -1989,6 +2156,36 @@ export function createCdpAmbientOverlayManager(
                     if (disposed || !anyEnabled()) {
                         await detachAllTargets(false);
                         return false;
+                    }
+                    if (!connected.isOpen) {
+                        await detachTarget(tid, false);
+                        continue;
+                    }
+                    const frameTreeRes = await connected
+                        .send<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree')
+                        .catch(() => null);
+                    if (disposed || !anyEnabled()) {
+                        await detachAllTargets(false);
+                        return false;
+                    }
+                    const rootFrameId = frameTreeRes?.frameTree?.frame?.id;
+                    if (typeof rootFrameId === 'string' && rootFrameId.trim()) {
+                        entry.mainFrameId = rootFrameId.trim();
+                    }
+                    if (enableActionBridge && connected.isOpen) {
+                        try {
+                            await connected.send('Runtime.enable');
+                            await connected.send('Runtime.addBinding', { name: CDP_ACTION_BINDING_NAME });
+                            if (connected.isOpen && attachedTargets.get(tid) === entry) {
+                                entry.bindingReady = true;
+                            }
+                        } catch {
+                            entry.bindingReady = false;
+                        }
+                        if (disposed || !anyEnabled()) {
+                            await detachAllTargets(false);
+                            return false;
+                        }
                     }
                     if (!connected.isOpen) {
                         await detachTarget(tid, false);
@@ -2079,9 +2276,8 @@ export function createCdpAmbientOverlayManager(
                 }
                 if (lastPayload) {
                     const scopedPayload = options.payloadForTarget?.(tid, lastPayload) ?? lastPayload;
-                    const enrichedPayload: CdpOverlayPayload = bridge
-                        ? { ...scopedPayload, bridgeUrl: bridge.url, bridgeToken: entry.grant.token }
-                        : scopedPayload;
+                    const enrichedPayload: CdpOverlayPayload & { bridgeBinding?: string; compactionCount?: number | null } =
+                        buildEnrichedOverlayPayload(scopedPayload, entry);
                     const res = await evaluateOnHub<{
                         ok?: boolean;
                         missingRuntime?: boolean;
@@ -2101,9 +2297,8 @@ export function createCdpAmbientOverlayManager(
                         revokeGrantForTarget(tid);
                         entry.grant = mintGrantForTarget(tid, entry.allowedOrigin, entry.targetUrl);
                         await evaluateOnHub(entry, buildOverlayBootstrapScript());
-                        const rotatedPayload: CdpOverlayPayload = bridge
-                            ? { ...scopedPayload, bridgeUrl: bridge.url, bridgeToken: entry.grant.token }
-                            : scopedPayload;
+                        const rotatedPayload: CdpOverlayPayload & { bridgeBinding?: string; compactionCount?: number | null } =
+                            buildEnrichedOverlayPayload(scopedPayload, entry);
                         await evaluateOnHub(entry, buildOverlayUpdateScript(rotatedPayload, toggles, { expectedBuildId: CDP_OVERLAY_BUILD_ID }));
                     }
                 }

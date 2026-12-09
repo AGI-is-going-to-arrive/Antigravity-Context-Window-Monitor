@@ -13,6 +13,7 @@
 
 import { projectQuotaDisplay } from '../../quota-runway';
 import type {
+    CdpOverlayActionReceipt,
     CdpOverlayApplyResult,
     CdpOverlayBaselineTone,
     CdpOverlayFontSizePreset,
@@ -226,7 +227,7 @@ interface OverlayRuntimeState {
     focusRevision: number;
     focusDelivery: {
         key: string;
-        bridgeUrl: string;
+        channelKey: string;
         bridgeToken: string;
         revision: number;
         status: 'ready' | 'sending' | 'accepted';
@@ -940,6 +941,73 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return 0;
     }
 
+    const CDP_BINDING_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+    const BINDING_ACTION_TIMEOUT_MS = 4_000;
+
+    interface PendingBindingCall {
+        timer: ReturnType<typeof setTimeout>;
+        lang: string;
+        feedbackEl: HTMLElement | null;
+        onResult?: (ok: boolean, receipt?: { accepted?: boolean; ackFocusRevision?: number; [key: string]: unknown }) => void;
+    }
+
+    const pendingBindingCalls = new Map<string, PendingBindingCall>();
+    let nextBindingReqSeq = 0;
+
+    function settleAllPendingBindingCallsAsFailed(): void {
+        if (pendingBindingCalls.size === 0) { return; }
+        const pendingEntries = Array.from(pendingBindingCalls.values());
+        pendingBindingCalls.clear();
+        for (let i = 0; i < pendingEntries.length; i++) {
+            const pending = pendingEntries[i];
+            clearTimeout(pending.timer);
+            if (pending.onResult) {
+                try { pending.onResult(false); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    function deliverActionResult(receipt: CdpOverlayActionReceipt | null | undefined): boolean {
+        if (!receipt || typeof receipt !== 'object' || typeof receipt.reqId !== 'string' || !receipt.reqId) {
+            return false;
+        }
+        const pending = pendingBindingCalls.get(receipt.reqId);
+        if (!pending) {
+            return false;
+        }
+        pendingBindingCalls.delete(receipt.reqId);
+        clearTimeout(pending.timer);
+        const isOk = receipt.ok === true;
+        if (pending.feedbackEl) {
+            pending.feedbackEl.textContent = isOk
+                ? bi(pending.lang, 'Sent', '已发送')
+                : bi(pending.lang, 'Unavailable', '不可用');
+        }
+        if (pending.onResult) {
+            try { pending.onResult(isOk, receipt.result); } catch { /* ignore */ }
+        }
+        return true;
+    }
+
+    function hasCdpBinding(
+        payload: CdpOverlayRuntimePayload | null,
+    ): payload is CdpOverlayRuntimePayload & { bridgeBinding: string; bridgeToken: string } {
+        if (
+            !payload
+            || typeof payload.bridgeBinding !== 'string'
+            || !CDP_BINDING_IDENTIFIER_RE.test(payload.bridgeBinding)
+            || typeof payload.bridgeToken !== 'string'
+            || !payload.bridgeToken
+        ) {
+            return false;
+        }
+        try {
+            return typeof (win as unknown as Record<string, unknown>)[payload.bridgeBinding] === 'function';
+        } catch {
+            return false;
+        }
+    }
+
     function hasLoopbackBridge(payload: CdpOverlayRuntimePayload | null): payload is CdpOverlayRuntimePayload & { bridgeUrl: string; bridgeToken: string } {
         return Boolean(
             payload
@@ -950,29 +1018,81 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         );
     }
 
+    function hasOverlayActionChannel(
+        payload: CdpOverlayRuntimePayload | null,
+    ): payload is CdpOverlayRuntimePayload & { bridgeToken: string } {
+        return hasCdpBinding(payload) || hasLoopbackBridge(payload);
+    }
+
     function sendBridgeAction(
         payload: CdpOverlayRuntimePayload | null,
         command: string,
         source: string,
         feedbackEl: HTMLElement | null,
         extra?: Record<string, unknown>,
-        onResult?: (ok: boolean, receipt?: { accepted?: boolean; ackFocusRevision?: number }) => void,
+        onResult?: (ok: boolean, receipt?: { accepted?: boolean; ackFocusRevision?: number; [key: string]: unknown }) => void,
     ): void {
+        const bodyObj: Record<string, unknown> = { command, source };
+        if (extra && typeof extra === 'object') {
+            const extraKeys = Object.keys(extra);
+            for (let i = 0; i < extraKeys.length; i++) {
+                const k = extraKeys[i];
+                if (extra[k] !== undefined) {
+                    bodyObj[k] = extra[k];
+                }
+            }
+        }
+        const lang = (payload && payload.language) || 'both';
+
+        if (hasCdpBinding(payload)) {
+            const bindingFn = (win as unknown as Record<string, unknown>)[payload.bridgeBinding] as (raw: string) => void;
+            const reqId = 'acm-' + (++nextBindingReqSeq) + '-' + Date.now();
+            let origin = '';
+            try {
+                if (window && window.location && typeof window.location.origin === 'string') {
+                    origin = window.location.origin;
+                }
+            } catch { /* ignore */ }
+            const timer = setTimeout(() => {
+                const timedOut = pendingBindingCalls.get(reqId);
+                if (!timedOut) { return; }
+                pendingBindingCalls.delete(reqId);
+                if (timedOut.feedbackEl) {
+                    timedOut.feedbackEl.textContent = bi(timedOut.lang, 'Offline', '未连接');
+                }
+                if (timedOut.onResult) {
+                    try { timedOut.onResult(false); } catch { /* ignore */ }
+                }
+            }, BINDING_ACTION_TIMEOUT_MS);
+            pendingBindingCalls.set(reqId, { timer, lang, feedbackEl, onResult });
+            try {
+                bindingFn(JSON.stringify({
+                    ...bodyObj,
+                    reqId,
+                    token: payload.bridgeToken,
+                    origin,
+                }));
+            } catch {
+                const failed = pendingBindingCalls.get(reqId);
+                if (failed) {
+                    pendingBindingCalls.delete(reqId);
+                    clearTimeout(failed.timer);
+                }
+                if (feedbackEl) {
+                    feedbackEl.textContent = bi(lang, 'Offline', '未连接');
+                }
+                if (onResult) {
+                    try { onResult(false); } catch { /* ignore */ }
+                }
+            }
+            return;
+        }
+
         if (!hasLoopbackBridge(payload)) {
             if (onResult) { onResult(false); }
             return;
         }
         try {
-            const bodyObj: Record<string, unknown> = { command, source };
-            if (extra && typeof extra === 'object') {
-                const extraKeys = Object.keys(extra);
-                for (let i = 0; i < extraKeys.length; i++) {
-                    const k = extraKeys[i];
-                    if (extra[k] !== undefined) {
-                        bodyObj[k] = extra[k];
-                    }
-                }
-            }
             fetch(payload.bridgeUrl + '/api/overlay/action', {
                 method: 'POST',
                 mode: 'cors',
@@ -986,8 +1106,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 const isOk = Boolean(res && res.ok);
                 if (feedbackEl) {
                     feedbackEl.textContent = isOk
-                        ? bi(payload.language || 'both', 'Sent', '已发送')
-                        : bi(payload.language || 'both', 'Unavailable', '不可用');
+                        ? bi(lang, 'Sent', '已发送')
+                        : bi(lang, 'Unavailable', '不可用');
                 }
                 if (onResult) {
                     const body = isOk ? await res.json() : null;
@@ -995,7 +1115,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 }
             }).catch(() => {
                 if (feedbackEl) {
-                    feedbackEl.textContent = bi(payload.language || 'both', 'Offline', '未连接');
+                    feedbackEl.textContent = bi(lang, 'Offline', '未连接');
                 }
                 if (onResult) { onResult(false); }
             });
@@ -1018,7 +1138,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 toggledHostSidebar = true;
             }
         } catch { /* ignore */ }
-        if (hasLoopbackBridge(payload)) {
+        if (hasOverlayActionChannel(payload)) {
             sendBridgeAction(payload, 'openPanel', source, feedbackEl, targetTab ? { targetTab } : undefined);
         } else if (toggledHostSidebar && feedbackEl) {
             feedbackEl.textContent = bi((payload && payload.language) || 'both', 'Opened', '已打开');
@@ -1830,17 +1950,20 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
     function syncHubConversationFocus(): void {
         if (!state.topBarEnabled && !state.composerEnabled) { return; }
-        if (!hasLoopbackBridge(state.payload)) { return; }
+        if (!hasOverlayActionChannel(state.payload)) { return; }
         const detected = detectHubConversationFocus();
         if (!detected) { return; }
         const key = detected.conversationId
             ? ('id:' + detected.conversationId.toLowerCase())
             : (detected.isNewConversation ? 'new' : '');
         if (!key) { return; }
-        const { bridgeUrl, bridgeToken } = state.payload;
+        const channelKey = hasCdpBinding(state.payload)
+            ? ('binding:' + state.payload.bridgeBinding)
+            : (state.payload.bridgeUrl || '');
+        const bridgeToken = state.payload.bridgeToken;
         let delivery = state.focusDelivery;
-        if (!delivery || delivery.key !== key || delivery.bridgeUrl !== bridgeUrl || delivery.bridgeToken !== bridgeToken) {
-            delivery = { key, bridgeUrl, bridgeToken, revision: ++state.focusRevision, status: 'ready' };
+        if (!delivery || delivery.key !== key || delivery.channelKey !== channelKey || delivery.bridgeToken !== bridgeToken) {
+            delivery = { key, channelKey, bridgeToken, revision: ++state.focusRevision, status: 'ready' };
             state.focusDelivery = delivery;
         }
         if (delivery.status !== 'ready') { return; }
@@ -2519,36 +2642,80 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         p: CdpOverlayRuntimePayload,
         view: ResolvedOverlayContextView,
         lang: string,
-    ): { state: 'idle' | 'recommended' | 'active' | 'compacted'; label: string; cls: string; tip: string } {
+    ): { state: 'idle' | 'recommended' | 'active' | 'compacted'; label: string; cls: string; tip: string; count: number } {
         const explicit = typeof p.compactionState === 'string' ? p.compactionState.trim().toLowerCase() : '';
+        const compactionCount = typeof p.compactionCount === 'number' && Number.isFinite(p.compactionCount) && p.compactionCount >= 1
+            ? Math.floor(p.compactionCount)
+            : 0;
+        const countTipSuffixEn = compactionCount >= 1 ? (' · Compactions: ' + compactionCount) : '';
+        const countTipSuffixZh = compactionCount >= 1 ? (' · 压缩次数：' + compactionCount) : '';
+
         if (explicit === 'active') {
             return {
                 state: 'active',
-                label: bi(lang, '/compact running', '正在执行 /compact'),
+                label: compactionCount >= 1
+                    ? bi(lang, '/compact running (×' + compactionCount + ')', '正在执行 /compact（已压缩 ' + compactionCount + ' 次）')
+                    : bi(lang, '/compact running', '正在执行 /compact'),
                 cls: 'acm-pill-badge is-accent acm-compact-badge acm-has-tip',
-                tip: bi(lang, 'Context compaction is currently in progress', '正在压缩上下文历史以释放窗口空间'),
+                tip: bi(
+                    lang,
+                    'Context compaction is currently in progress' + countTipSuffixEn,
+                    '正在压缩上下文历史以释放窗口空间' + countTipSuffixZh,
+                ),
+                count: compactionCount,
             };
         }
         if (explicit === 'compacted' || p.compactionDetected === true) {
             const drop = typeof p.checkpointCompressionDrop === 'number' && Number.isFinite(p.checkpointCompressionDrop) && p.checkpointCompressionDrop > 0
                 ? (' -' + formatCompact(p.checkpointCompressionDrop))
                 : '';
+            const baseLabel = compactionCount >= 1
+                ? bi(lang, 'Compacted ×' + compactionCount, '已压缩 ' + compactionCount + ' 次')
+                : bi(lang, 'Compacted (/compact)', '已压缩 (/compact)');
             return {
                 state: 'compacted',
-                label: bi(lang, 'Compacted (/compact)', '已压缩 (/compact)') + drop,
+                label: baseLabel + drop,
                 cls: 'acm-pill-badge is-good acm-compact-badge acm-has-tip',
-                tip: bi(lang, 'Recent /compact checkpoint reduced context footprint', '最近一次 /compact 压缩已释放上下文占用'),
+                tip: bi(
+                    lang,
+                    'Recent /compact checkpoint reduced context footprint' + countTipSuffixEn,
+                    '最近一次 /compact 压缩已释放上下文占用' + countTipSuffixZh,
+                ),
+                count: compactionCount,
             };
         }
         if (explicit === 'recommended' || view.compactionWarningActive || view.severity === 'danger') {
             return {
                 state: 'recommended',
-                label: bi(lang, 'Suggest /compact', '建议执行 /compact'),
+                label: compactionCount >= 1
+                    ? bi(lang, 'Suggest /compact (×' + compactionCount + ')', '建议执行 /compact（已压缩 ' + compactionCount + ' 次）')
+                    : bi(lang, 'Suggest /compact', '建议执行 /compact'),
                 cls: 'acm-pill-badge acm-compact-badge acm-has-tip ' + (view.severity === 'danger' ? 'is-danger' : 'is-warn'),
-                tip: bi(lang, 'Context is nearing compaction threshold — consider running /compact', '上下文接近自动压缩上限，建议适时执行 /compact'),
+                tip: bi(
+                    lang,
+                    'Context is nearing compaction threshold — consider running /compact' + countTipSuffixEn,
+                    '上下文接近自动压缩上限，建议适时执行 /compact' + countTipSuffixZh,
+                ),
+                count: compactionCount,
             };
         }
-        return { state: 'idle', label: '', cls: 'acm-pill-badge acm-compact-badge', tip: '' };
+        if (compactionCount >= 1) {
+            const drop = typeof p.checkpointCompressionDrop === 'number' && Number.isFinite(p.checkpointCompressionDrop) && p.checkpointCompressionDrop > 0
+                ? (' -' + formatCompact(p.checkpointCompressionDrop))
+                : '';
+            return {
+                state: 'compacted',
+                label: bi(lang, 'Compacted ×' + compactionCount, '已压缩 ' + compactionCount + ' 次') + drop,
+                cls: 'acm-pill-badge is-good acm-compact-badge acm-has-tip',
+                tip: bi(
+                    lang,
+                    'Session context compacted earlier' + countTipSuffixEn,
+                    '本会话已触发上下文压缩' + countTipSuffixZh,
+                ),
+                count: compactionCount,
+            };
+        }
+        return { state: 'idle', label: '', cls: 'acm-pill-badge acm-compact-badge', tip: '', count: 0 };
     }
 
     function renderSwarmSummaryInto(
@@ -2753,6 +2920,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         // `/compact` state indicator
         r.compactRow.setAttribute('data-compact-state', compactInfo.state);
+        if (compactInfo.count > 0) {
+            r.compactRow.setAttribute('data-compaction-count', String(compactInfo.count));
+        } else if (typeof r.compactRow.removeAttribute === 'function') {
+            r.compactRow.removeAttribute('data-compaction-count');
+        }
         if (compactInfo.state !== 'idle') {
             r.compactRow.style.display = 'flex';
             r.compactLabel.textContent = bi(lang, 'Compaction (/compact)', '压缩状态 (/compact)');
@@ -2858,7 +3030,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.openBtn.setAttribute('aria-label', openLabel);
         r.refreshBtn.textContent = refreshLabel;
         r.refreshBtn.setAttribute('aria-label', refreshLabel);
-        const hasBridge = hasLoopbackBridge(p);
+        const hasBridge = hasOverlayActionChannel(p);
         const canOpenDirectly = Boolean(findVisibleAuxSidebarToggle());
         r.openBtn.style.display = (hasBridge || canOpenDirectly) ? '' : 'none';
         r.refreshBtn.style.display = hasBridge ? '' : 'none';
@@ -3854,6 +4026,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         if (compactInfo.state !== 'idle') {
             const cRow = el('div', 'acm-compact-row');
             cRow.setAttribute('data-compact-state', compactInfo.state);
+            if (compactInfo.count > 0) {
+                cRow.setAttribute('data-compaction-count', String(compactInfo.count));
+            }
             cRow.appendChild(el('span', 'acm-k', bi(lang, 'Compaction (/compact)', '压缩状态 (/compact)')));
             const cBadge = el('span', compactInfo.cls, compactInfo.label);
             cBadge.setAttribute('tabindex', '0');
@@ -4145,7 +4320,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.qpOpenBtn.setAttribute('aria-label', openLabel);
         r.qpCloseBtn.setAttribute('aria-label', closeLabel);
 
-        const hasBridge = hasLoopbackBridge(p);
+        const hasBridge = hasOverlayActionChannel(p);
         const canOpenDirectly = Boolean(findVisibleAuxSidebarToggle());
         r.qpRefreshBtn.style.display = hasBridge ? '' : 'none';
         r.qpOpenBtn.style.display = (hasBridge || canOpenDirectly) ? '' : 'none';
@@ -4760,6 +4935,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
         stopObserversIfIdle();
         if (slot === 'all') {
+            settleAllPendingBindingCallsAsFailed();
             document.removeEventListener('click', onGlobalClick, true);
             document.removeEventListener('keydown', onGlobalKeyDown, true);
             document.removeEventListener('transitionend', onTransitionEnd, true);
@@ -4791,6 +4967,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     win[GLOBAL_KEY] = {
         version: SCRIPT_VERSION,
         buildId: BUILD_ID,
+        deliverActionResult,
         applyState(payload, toggles): CdpOverlayApplyResult {
             state.payload = payload || state.payload;
             const nextComposer = Boolean(toggles && toggles.appComposerRingEnabled);
