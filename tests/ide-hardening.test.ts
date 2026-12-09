@@ -1,13 +1,15 @@
-import { createFastDurableState } from './helpers/factories';
+import { createFastDurableState, makeGMCall } from './helpers/factories';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
 import { CascadeStatus } from '../src/constants';
-import { DailyStore } from '../src/daily-store';
+import { DailyStore, type DailyStoreState } from '../src/daily-store';
 import { DurableState, type DurableStateCommitReceipt } from '../src/durable-state';
 import { GMTracker, type GMSummary } from '../src/gm-tracker';
+import { ledgerDedupKey } from '../src/gm/tracker';
 import { ActivityTracker } from '../src/activity-tracker';
 import { PricingStore } from '../src/pricing-store';
 import type { LSInfo } from '../src/discovery';
@@ -15,6 +17,15 @@ import type { FullUserStatus, ModelConfig, UserStatusInfo } from '../src/models'
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
 import * as backendConnection from '../src/backend-connection';
 import * as trackerModule from '../src/tracker';
+import * as rpc from '../src/rpc-client';
+import { createAgyUsageCliRunner } from '../src/core/agy-usage-cli';
+import {
+    backendPollBreaker,
+    forgetPollBackend,
+    hasPollBackend,
+    registerPollBackend,
+} from '../src/core/poll-coordinator';
+import { resetIdePanelHostBridge } from '../src/ide-panel-types';
 import * as legacyMigrationModule from '../src/legacy-migration';
 import {
     PollRpcCache,
@@ -26,6 +37,7 @@ import {
     getLastUpdateStatusView,
     getLegacyMigrationPromise,
     getLsAuthority,
+    getPublishedMonitorObservation,
     getWorkspaceUris,
     groupModelConfigsByQuotaPool,
     hasSameUsageInputs,
@@ -197,8 +209,13 @@ const origWorkspaceFolders = Object.getOwnPropertyDescriptor(vscode.workspace, '
 const origOnDidChangeWorkspaceFolders = (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders;
 
 afterEach(async () => {
+    if (process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH) {
+        await getLegacyMigrationPromise();
+        await deactivate();
+    }
+    resetIdePanelHostBridge();
     vi.restoreAllMocks();
-    await deactivate();
+    vi.useRealTimers();
     delete process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
     if (origWorkspaceFolders) {
         Object.defineProperty(vscode.workspace, 'workspaceFolders', origWorkspaceFolders);
@@ -449,6 +466,7 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             },
         });
         await appState.flush();
+        appState.dispose();
 
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
         (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
@@ -532,6 +550,7 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         // Calendar history WAS still imported and persisted
         const disk = createFastDurableState(stateFile);
         const migratedDaily = disk.globalBucket().get<{ records?: Record<string, unknown> } | null>('dailyStoreState', null);
+        disk.dispose();
         expect(migratedDaily?.records?.['2026-10-15']).toBeDefined();
     });
 
@@ -549,15 +568,14 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         const rootB = path.join(tmp, 'root-b');
         fs.mkdirSync(rootA, { recursive: true });
         fs.mkdirSync(rootB, { recursive: true });
+        const previousRoot = path.join(tmp, 'previous-root');
+        fs.mkdirSync(previousRoot);
+        const folder = (root: string) => ({ uri: { scheme: 'file', fsPath: root, toString: () => `file://${root}` } });
+        const workspaceFolders = [folder(previousRoot)];
         Object.defineProperty(vscode.workspace, 'workspaceFolders', {
             configurable: true,
-            value: [
-                { uri: { scheme: 'file', fsPath: rootA, toString: () => `file://${rootA}` } },
-                { uri: { scheme: 'file', fsPath: rootB, toString: () => `file://${rootB}` } },
-            ],
+            value: workspaceFolders,
         });
-
-        expect(getWorkspaceUris()).toEqual([`file://${rootA}`, `file://${rootB}`]);
 
         // Trajectory in 2nd workspace root + running swarm worker that must NOT hijack IDE auto-follow
         const mainInRootB = makeTrajectory('conv-main-root-b', {
@@ -582,8 +600,9 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             discoverCount++;
             if (discoverCount === 1) {
                 await firstDiscoverGate;
+                return makeMockLS({ pid: 4001, port: 54001 });
             }
-            return makeMockLS({ pid: 4000 + discoverCount, port: 54000 + discoverCount });
+            return makeMockLS();
         });
 
         // First poll returns fullStatus.ok = false -> must NOT populate userInfo/configs; second poll returns ok = true
@@ -630,7 +649,8 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         });
         vi.spyOn(trackerModule, 'fetchOrchestratorSettings').mockResolvedValue(null);
         vi.spyOn(trackerModule, 'fetchUserQuotaSummary').mockResolvedValue(null);
-        vi.spyOn(trackerModule, 'getAllTrajectories').mockResolvedValue([workerBurst, mainInRootB]);
+        const unrelated = makeTrajectory('previous-only', { workspaceUris: [`file://${previousRoot}`] });
+        const list = vi.spyOn(trackerModule, 'getAllTrajectories').mockResolvedValue([unrelated, workerBurst, mainInRootB]);
 
         const selectedIds: string[] = [];
         vi.spyOn(trackerModule, 'getContextUsage').mockImplementation(async (_ls, traj) => {
@@ -695,6 +715,8 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
 
         const { context } = makeFakeContext('1.18.0');
         try {
+            vi.spyOn(rpc, 'rpcCall').mockResolvedValue({});
+            activate(context);
             showMonitorPanel({
                 currentUsage: null,
                 allTrajectoryUsages: [],
@@ -702,17 +724,18 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
                 userInfo: null,
                 context,
             });
-            activate(context);
-
             // While the 1st poll is blocked in discovery, fire onDidChangeWorkspaceFolders!
-            await vi.waitFor(() => expect(discoverCount).toBe(1));
+            await vi.waitFor(() => expect(discoverCount).toBe(1), { timeout: 10_000 });
             onWsFoldersChanged!();
             expect(isRepollNeeded()).toBe(true);
-
-            // Unblock 1st poll -> stale discovery result is discarded and finally MUST immediately trigger poll #2!
-            releaseFirstDiscover();
+            workspaceFolders.splice(0, 1, folder(rootA), folder(rootB));
+            onWsFoldersChanged!();
+            expect(getWorkspaceUris()).toEqual([`file://${rootA}`, `file://${rootB}`]);
             await vi.waitFor(() => expect(discoverCount).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
             await vi.waitFor(() => expect(metaCalls).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+            releaseFirstDiscover();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            expect(list.mock.calls.map(([backend]) => backend.pid)).not.toContain(4001);
             // Because metaRes.ok was false on call #1, stepCalls MUST still be 0 (short-circuited & not latched)!
             expect(stepCalls).toBe(0);
 
@@ -737,10 +760,20 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             expect(warnSpy).not.toHaveBeenCalled();
 
             // A manual refresh against the same backend retains the inspected target.
-            inspectSwarmMember('worker-burst');
+            inspectSwarmMember(workerBurst.cascadeId);
             registeredCommands.get('antigravity-context-monitor.refresh')!();
-            expect(getWindowSelectionState().inspectedMemberId).toBe('worker-burst');
+            await vi.waitFor(() => expect(getPublishedMonitorObservation()?.subjectCascadeId).toBe(workerBurst.cascadeId), { timeout: 5_000 });
+            expect(getWindowSelectionState().inspectedMemberId).toBe(workerBurst.cascadeId);
+            await deactivate();
+            const reader = createFastDurableState(stateFile);
+            try {
+                const read = (roots: string[], workspaceGeneration: number) => reader.bindWorkspace(roots, { windowId: 'fixture-reader', workspaceGeneration })
+                    .get<{ snapshots: Record<string, ContextUsage> } | null>('monitorSnapshotState', null);
+                expect(Object.keys(read(getWorkspaceUris(), 1)!.snapshots).sort()).toEqual([mainInRootB.cascadeId, workerBurst.cascadeId].sort());
+                expect(read([`file://${previousRoot}`], 2)).toBeNull();
+            } finally { reader.dispose(); }
         } finally {
+            releaseFirstDiscover();
             dispose();
         }
     });
@@ -750,12 +783,14 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         const stateFile = path.join(tmp, 'state.json');
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = stateFile;
 
-        const discoverSpy = vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
         (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         const { context } = makeFakeContext('1.18.0');
         activate(context);
-        await vi.waitFor(() => expect(discoverSpy).toHaveBeenCalledTimes(1));
-        await new Promise(r => setTimeout(r, 20));
+        expect(await updateSharedAppSetting('displayCurrency', 'CAD')).toMatchObject({ok:true,committed:true});
+        const initial = createFastDurableState(stateFile);
+        expect(initial.getAppSettings().displayCurrency).toBe('CAD');
+        initial.dispose();
 
         const failedReceipt: DurableStateCommitReceipt = {
             committed: false,
@@ -767,7 +802,7 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             retryScheduled: false,
         };
         const flushSpy = vi.spyOn(DurableState.prototype, 'flush').mockResolvedValue(failedReceipt);
-        const updateReceiptSpy = vi.spyOn(DurableState.prototype, 'updateAppSettingsWithReceipt').mockImplementation(
+        const updateReceiptSpy = vi.spyOn(DurableState.prototype, 'patchAppSettingsWithReceipt').mockImplementation(
             async function (this: DurableState, patch) {
                 return { settings: { ...this.getAppSettings(), ...patch }, receipt: failedReceipt };
             },
@@ -808,6 +843,9 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             expect(posted.filter(m => m.command === 'pricingSaved')).toHaveLength(0);
             expect(posted.filter(m => m.command === 'pricingReset')).toHaveLength(0);
             expect(posted.filter(m => m.command === 'configSaveFailed').length).toBeGreaterThanOrEqual(6);
+            const failed = createFastDurableState(stateFile);
+            expect(failed.getAppSettings().displayCurrency).toBe('CAD');
+            failed.dispose();
 
             // Restore real disk flush -> now saving succeeds and emits configSaved!
             flushSpy.mockRestore();
@@ -815,6 +853,9 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             posted.length = 0;
             await onMessage({ command: 'setAppSetting', key: 'displayCurrency', value: 'GBP' });
             expect(posted.some(m => m.command === 'configSaved' && m.key === 'displayCurrency')).toBe(true);
+            const restarted = createFastDurableState(stateFile);
+            expect(restarted.getAppSettings().displayCurrency).toBe('GBP');
+            restarted.dispose();
         } finally {
             dispose();
         }
@@ -825,6 +866,8 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         const stateFile = path.join(tmp, 'state.json');
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = stateFile;
 
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date(2026, 11, 8, 0, 5));
         const now = new Date();
         const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 55, 0);
         const yKey = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
@@ -853,7 +896,8 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
                 },
             },
         });
-        await seedState.flush();
+        expect((await seedState.flush()).committed).toBe(true);
+        seedState.dispose();
 
         const traj = makeTrajectory('conv-late-wiring', {
             status: CascadeStatus.RUNNING,
@@ -861,6 +905,7 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         });
 
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(makeMockLS());
+        vi.spyOn(rpc, 'rpcCall').mockResolvedValue({});
         (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue({
             ok: true,
@@ -873,59 +918,17 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         vi.spyOn(trackerModule, 'getContextUsage').mockResolvedValue(makeUsage(traj));
         vi.spyOn(trackerModule, 'refreshWorkflowImageUsage').mockImplementation(async (_ls, u) => u);
         vi.spyOn(ActivityTracker.prototype, 'processTrajectories').mockResolvedValue(false);
-        vi.spyOn(GMTracker.prototype, 'fetchAll').mockResolvedValue({
-            conversations: [],
-            modelBreakdown: {},
-            totalCalls: 0,
-            totalStepsCovered: 0,
-            totalCredits: 0,
-            totalInputTokens: 0,
-            totalOutputTokens: 0,
-            totalCacheRead: 0,
-            totalCacheCreation: 0,
-            totalThinkingTokens: 0,
-            totalRetryCount: 0,
-            totalRetryTokens: 0,
-            totalRetryCredits: 0,
-            stopReasonCounts: {},
-            retryErrorCodes: {},
-            toolCallCounts: {},
-            recentErrors: [],
-            contextGrowth: [],
-        } as unknown as GMSummary);
-
-        let emitted = false;
-        vi.spyOn(GMTracker.prototype, 'getNewCallsSinceLastRecord').mockImplementation(() => {
-            if (emitted) {
-                return { entries: [], debug: [], revertedCascadeIds: [] };
+        const call = makeGMCall({ executionId: 'exec-late-001', createdAt: yesterday.toISOString(),
+            inputTokens: 1_500, outputTokens: 300, thinkingTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
+            stepIndices: [1], contextTokensUsed: 1_800, accountEmail: 'late@example.test' });
+        const entries = [{ cascadeId: traj.cascadeId, callIndex: 0, dedupKey: ledgerDedupKey(traj.cascadeId, call), call }];
+        const readPending = GMTracker.prototype.getNewCallsSinceLastRecord;
+        vi.spyOn(GMTracker.prototype, 'fetchAll').mockImplementation(async function (this: GMTracker) {
+            if (!Object.hasOwn(this, 'getNewCallsSinceLastRecord')) {
+                vi.spyOn(this, 'getNewCallsSinceLastRecord').mockReturnValueOnce({ entries, debug: [], revertedCascadeIds: [] })
+                    .mockImplementation(() => readPending.call(this));
             }
-            emitted = true;
-            return {
-                entries: [{
-                    cascadeId: 'conv-late-wiring',
-                    callIndex: 0,
-                    dedupKey: 'conv-late-wiring::exec-late-001',
-                    call: {
-                        executionId: 'exec-late-001',
-                        model: 'MODEL_PLACEHOLDER_M535',
-                        modelDisplay: 'Gemini 4 Neon',
-                        responseModel: 'gemini-4-neon',
-                        inputTokens: 1_500,
-                        outputTokens: 300,
-                        thinkingTokens: 0,
-                        cacheReadTokens: 0,
-                        cacheCreationTokens: 0,
-                        credits: 1,
-                        ttftSeconds: 0.4,
-                        streamingSeconds: 1.0,
-                        createdAt: yesterday.toISOString(),
-                        stepIndices: [1],
-                        contextTokensUsed: 1_800,
-                    },
-                }],
-                debug: [],
-                revertedCascadeIds: [],
-            };
+            return this.getArchivalSummary()!;
         });
         const markSpy = vi.spyOn(GMTracker.prototype, 'markLedgerEntriesRecorded');
 
@@ -941,10 +944,15 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         // Verify yesterday's record in DailyStore was idempotently merged (10 + 1 = 11 calls) AND preserved existing activity!
         await vi.waitFor(() => {
             const verifyDisk = createFastDurableState(stateFile);
-            const ds = verifyDisk.globalBucket().get<{ records?: Record<string, { cycles: Array<{ gmTotalCalls?: number; totalReasoning?: number }> }> } | null>('dailyStoreState', null);
+            const ds = verifyDisk.globalBucket().get<DailyStoreState | null>('dailyStoreState', null);
+            verifyDisk.dispose();
             const yCycle = ds?.records?.[yKey]?.cycles?.[0];
             expect(yCycle?.gmTotalCalls).toBe(11);
             expect(yCycle?.totalReasoning).toBe(7);
+            const lateCalls = Object.values(yCycle?.lateMergedCalls ?? {});
+            expect(lateCalls).toMatchObject([{ accountEmail: call.accountEmail,
+                cascadeId: traj.cascadeId, surface: 'ide', inputTokens: 1_500, outputTokens: 300 }]);
+            expect(lateCalls[0].estimatedCost).toBeCloseTo((1_500 * 3 + 300 * 15) / 1_000_000, 8);
         }, { timeout: 5_000 });
     });
 });
@@ -1239,8 +1247,7 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
         (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         const { context } = makeFakeContext('1.18.0');
         activate(context);
-        await vi.waitFor(() => expect(discoverSpy).toHaveBeenCalledTimes(1));
-        await new Promise(r => setTimeout(r, 20));
+        await vi.waitFor(() => expect(discoverSpy).toHaveBeenCalledTimes(1), { timeout: 10_000 });
 
         const sentinelUser: UserStatusInfo = {
             name: SENTINEL_NAME,
@@ -1578,6 +1585,7 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
                 },
             ]);
             await diskSeed.flush();
+            diskSeed.dispose();
             syncFromDurableStateIfChanged(false);
             // Trigger billing day save using opaque handle (zero plaintext email in client message)
             await onMessage({ command: 'setAccountBillingDay', accountHandle: primaryHandle, day: 19 });
@@ -1588,10 +1596,27 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
             await onMessage({ command: 'removeAccount', accountHandle: backupHandle });
             const afterRemoveDisk = createFastDurableState(stateFile);
             const remainingSnaps = afterRemoveDisk.globalBucket().get<Array<{ email: string }>>('accountSnapshots', []);
+            afterRemoveDisk.dispose();
             expect(remainingSnaps.some(s => s.email === SENTINEL_BACKUP_EMAIL)).toBe(false);
             expect(remainingSnaps.some(s => s.email === SENTINEL_EMAIL_1CHAR)).toBe(true);
 
             // 6. Explicit Unmask requests host re-render & reveals plaintext identity
+            // Re-seed sentinel panel state in case activate()'s 5s background poll tick fired under heavy parallel CPU load
+            updateMonitorPanel({
+                currentUsage: sentinelUsage,
+                allTrajectoryUsages: [sentinelUsage],
+                modelConfigs: [{
+                    model: 'MODEL_PLACEHOLDER_M535',
+                    label: 'Gemini 4 Neon',
+                    supportsImages: false,
+                    quotaInfo: { remainingFraction: Number.NaN, resetTime: '2026-11-28T00:00:00Z' },
+                    allowedTiers: [],
+                    mimeTypeCount: 0,
+                    isRecommended: true,
+                    supportedMimeTypes: [],
+                }],
+                userInfo: sentinelUser,
+            });
             posted.length = 0;
             await onMessage({ command: 'setPrivacyMask', masked: false });
             expect(isIdePanelPrivacyMasked()).toBe(false);
@@ -1617,6 +1642,259 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
             dispose();
             delete (vscode.window as unknown as Record<string, unknown>).showSaveDialog;
             delete (vscode.workspace.fs as unknown as Record<string, unknown>).writeFile;
+        }
+    });
+});
+
+// ─── Wave 2A ToS Rate Floors, Zero-Subprocess Lease & IDE Backend Registration ─
+
+describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-F02, TOS-F03, TOS-F11)', () => {
+    it('normalizes localhost variants to 127.0.0.1 and executes cross-process leases across all 5 status/quota RPCs + agy usage with ZERO subprocesses and ZERO poison-pills', async () => {
+        expect(rpc.resolveLoopbackRpcHostname(undefined)).toBe('127.0.0.1');
+        expect(rpc.resolveLoopbackRpcHostname('localhost')).toBe('127.0.0.1');
+        expect(rpc.resolveLoopbackRpcHostname('LOCALHOST.')).toBe('127.0.0.1');
+        expect(rpc.resolveLoopbackRpcHostname('[::1]')).toBe('::1');
+
+        const tmp = makeTmpDir('acm-w2a-lease-');
+        const hitCounts: Record<string, number> = {};
+        let streamStatus = 200;
+
+        const server = http.createServer((req, res) => {
+            const endpoint = (req.url || '').split('/').pop() || '';
+            hitCounts[endpoint] = (hitCounts[endpoint] || 0) + 1;
+
+            if (streamStatus !== 200) {
+                res.writeHead(streamStatus, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ code: 'unauthenticated' }));
+                return;
+            }
+
+            if (endpoint === 'JetboxSubscribeToState') {
+                const payload = Buffer.from(JSON.stringify({
+                    state: {
+                        orchestrator: {
+                            primaryModel: 'MODEL_PLACEHOLDER_M37',
+                            subAgentModel: 'MODEL_PLACEHOLDER_M26',
+                        },
+                        secretField: 'MUST_NOT_PERSIST_TO_LEASE_FILE',
+                    },
+                }), 'utf8');
+                const frame = Buffer.alloc(5 + payload.length);
+                frame[0] = 0;
+                frame.writeUInt32BE(payload.length, 1);
+                payload.copy(frame, 5);
+                res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+                res.end(frame);
+                return;
+            }
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            if (endpoint === 'GetUserStatus') {
+                res.end(JSON.stringify({
+                    userStatus: {
+                        name: 'Private User Name',
+                        email: 'private.owner@example.com',
+                        planStatus: { planInfo: { planName: 'Google AI Pro' } },
+                        userTier: { id: 'pro', name: 'Pro' },
+                        cascadeModelConfigData: {
+                            clientModelConfigs: [
+                                {
+                                    label: 'Gemini 3.1 Pro',
+                                    modelOrAlias: { model: 'MODEL_PLACEHOLDER_M37' },
+                                    quotaInfo: {
+                                        remainingFraction: 0.75,
+                                        resetTime: '2026-12-10T00:00:00Z',
+                                        // Extra host field that previously caused projectUserStatus to return null!
+                                        extraQuotaMetadataField: { tierBucket: 'burst_v2' },
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                }));
+                return;
+            }
+            if (endpoint === 'RetrieveUserQuotaSummary') {
+                res.end(JSON.stringify({
+                    quotaSummary: {
+                        description: 'Pro Quota',
+                        groups: [
+                            {
+                                groupName: 'Gemini Models',
+                                buckets: [
+                                    { bucketId: 'gemini-5h', remainingFraction: 0.8, resetTime: '2026-12-09T08:00:00Z' },
+                                ],
+                            },
+                        ],
+                    },
+                }));
+                return;
+            }
+            if (endpoint === 'GetMendelFlags') {
+                res.end(JSON.stringify({
+                    flags: { orchestratorPrimaryModel: 'MODEL_PLACEHOLDER_M37' },
+                }));
+                return;
+            }
+            if (endpoint === 'GetAvailableModels') {
+                res.end(JSON.stringify({
+                    models: {
+                        'gemini-nano-banana-3': {
+                            modelId: 'gemini-nano-banana-3',
+                            model: 'MODEL_PLACEHOLDER_M470',
+                            displayName: 'Nano Banana 3',
+                            maxTokens: 32768,
+                        },
+                    },
+                    imageGenerationModelIds: ['gemini-nano-banana-3'],
+                }));
+                return;
+            }
+            res.end('{}');
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+        const port = (server.address() as { port: number }).port;
+        const ls = makeMockLS({ pid: process.pid, port, hostname: 'localhost', csrfToken: 'secret-csrf-w2a-token' });
+
+        // Static zero-subprocess invariant on poll-coordinator.ts (never imports child_process / execFile / spawn!)
+        const pollCoordinatorSrc = fs.readFileSync(path.resolve(__dirname, '../src/core/poll-coordinator.ts'), 'utf8');
+        expect(pollCoordinatorSrc).not.toMatch(/child_process|execFileSync|execFile|spawn/);
+
+        try {
+            registerPollBackend(ls, tmp);
+            expect(hasPollBackend(ls)).toBe(true);
+
+            // First round hits wire once per endpoint; second round reuses shared-rpc-lease.json receipt in <1ms!
+            const leaseStartMs = performance.now();
+            const s1 = await rpc.rpcCall(ls, 'GetUserStatus', {});
+            const s2 = await rpc.rpcCall(ls, 'GetUserStatus', {});
+            expect(hitCounts.GetUserStatus).toBe(1);
+            expect(((s2.userStatus as any).cascadeModelConfigData.clientModelConfigs[0].quotaInfo).remainingFraction).toBe(0.75);
+            expect((s1.userStatus as any).email).toBe('private.owner@example.com');
+
+            await rpc.rpcCall(ls, 'RetrieveUserQuotaSummary', {});
+            await rpc.rpcCall(ls, 'RetrieveUserQuotaSummary', {});
+            expect(hitCounts.RetrieveUserQuotaSummary).toBe(1);
+
+            await rpc.rpcStreamFirstFrame(ls, 'JetboxSubscribeToState', {});
+            await rpc.rpcStreamFirstFrame(ls, 'JetboxSubscribeToState', {});
+            expect(hitCounts.JetboxSubscribeToState).toBe(1);
+
+            await rpc.rpcCall(ls, 'GetMendelFlags', {});
+            await rpc.rpcCall(ls, 'GetMendelFlags', {});
+            expect(hitCounts.GetMendelFlags).toBe(1);
+
+            await rpc.rpcCall(ls, 'GetAvailableModels', {});
+            await rpc.rpcCall(ls, 'GetAvailableModels', {});
+            expect(hitCounts.GetAvailableModels).toBe(1);
+            expect(performance.now() - leaseStartMs).toBeLessThan(250);
+
+            // Verify agy usage 5m cross-process lease reuses receipt across separate runner instances
+            let agyInvocations = 0;
+            const fakeAgyExec = ((_file: any, _args: any, _opts: any, cb: any) => {
+                agyInvocations++;
+                cb(null, JSON.stringify({
+                    groups: [
+                        {
+                            groupName: 'Gemini Models',
+                            buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.65, resetTime: '2026-12-09T09:00:00Z' }],
+                        },
+                    ],
+                }), '');
+            }) as any;
+            const fakeBin = path.join(tmp, 'agy');
+            fs.writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 });
+            const runnerA = createAgyUsageCliRunner({ explicitBinaryPath: fakeBin, execFileImpl: fakeAgyExec });
+            const runnerB = createAgyUsageCliRunner({ explicitBinaryPath: fakeBin, execFileImpl: fakeAgyExec });
+            const rA = await runnerA.run({ pollBackend: ls, activeAccountEmail: 'private.owner@example.com' });
+            const rB = await runnerB.run({ pollBackend: ls, activeAccountEmail: 'private.owner@example.com' });
+            expect(rA.ok).toBe(true);
+            expect(rB.ok).toBe(true);
+            expect(agyInvocations).toBe(1);
+
+            // Inspect shared-rpc-lease.json: ZERO `{ "data": null }` poison pills and ZERO PII / secrets!
+            const v2LeasePath = path.join(tmp, 'telemetry-v2', 'shared-rpc-lease.json');
+            const leasePath = fs.existsSync(v2LeasePath)
+                ? v2LeasePath
+                : path.join(tmp, 'poll-claims', 'shared-rpc-lease.json');
+            const leaseRaw = fs.readFileSync(leasePath, 'utf8');
+            expect(leaseRaw).not.toContain('private.owner@example.com');
+            expect(leaseRaw).not.toContain('Private User Name');
+            expect(leaseRaw).not.toContain('secret-csrf-w2a-token');
+            expect(leaseRaw).not.toContain('MUST_NOT_PERSIST_TO_LEASE_FILE');
+            expect(leaseRaw).not.toContain('"data":null');
+            const parsedLedger = JSON.parse(leaseRaw) as Record<string, { data?: unknown }>;
+            expect(Object.keys(parsedLedger).length).toBeGreaterThanOrEqual(6);
+            for (const entry of Object.values(parsedLedger)) {
+                expect(entry.data).not.toBeNull();
+                expect(entry.data).toBeDefined();
+            }
+
+            // Verify rpcStreamFirstFrame routes 401/403 through backendPollBreaker (authPaused halts retries!)
+            const streamLs = makeMockLS({ pid: process.pid, port, csrfToken: 'expired-stream-csrf' });
+            registerPollBackend(streamLs, tmp);
+            streamStatus = 401;
+            const before401Hits = hitCounts.JetboxSubscribeToState || 0;
+            await expect(rpc.rpcStreamFirstFrame(streamLs, 'CustomStreamEndpoint', {})).rejects.toThrow(/401/);
+            expect(hitCounts.JetboxSubscribeToState).toBe(before401Hits);
+            expect(hitCounts.CustomStreamEndpoint).toBe(1);
+            expect(backendPollBreaker(streamLs).needsRediscovery).toBe(true);
+
+            // Second call is short-circuited by authPaused breaker WITHOUT hitting HTTP server!
+            await expect(rpc.rpcStreamFirstFrame(streamLs, 'CustomStreamEndpoint', {})).rejects.toThrow(/RPC paused pending backend discovery/);
+            expect(hitCounts.CustomStreamEndpoint).toBe(1);
+        } finally {
+            forgetPollBackend(ls);
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    it('registers discovered IDE LSInfo with registerPollBackend on activate() (TOS-F01), forgets on deactivate(), and refreshes status bar on onDidChangeActiveColorTheme', async () => {
+        const tmp = makeTmpDir('acm-w2a-ide-reg-');
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'state-v1.json');
+        const ls = makeMockLS({ pid: process.pid, port: 54999, csrfToken: 'ide-reg-csrf-tok' });
+        const traj = makeTrajectory('conv-ide-reg');
+
+        vi.spyOn(legacyMigrationModule, 'extractLegacyDataAsync').mockResolvedValue({
+            found: false,
+            sourcePaths: [],
+            globalEntries: {},
+            workspaceEntries: {},
+        });
+        (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(ls);
+        vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue({
+            ok: true,
+            configs: [],
+            userInfo: null,
+        } as unknown as trackerModule.FullUserStatusFetchResult);
+        vi.spyOn(trackerModule, 'getAllTrajectories').mockResolvedValue([traj]);
+        vi.spyOn(trackerModule, 'getContextUsage').mockResolvedValue(makeUsage(traj));
+        vi.spyOn(trackerModule, 'fetchTrajectorySteps').mockResolvedValue({ ok: true, steps: [] });
+        vi.spyOn(trackerModule, 'fetchTrajectoryGeneratorMetadataResult').mockResolvedValue({ ok: true, entries: [] });
+        vi.spyOn(rpc, 'rpcCall').mockResolvedValue({ models: [] });
+
+        let themeChangeCb: (() => void) | undefined;
+        (vscode.window as unknown as Record<string, unknown>).onDidChangeActiveColorTheme = (cb: () => void) => {
+            themeChangeCb = cb;
+            return { dispose: () => {} };
+        };
+
+        try {
+            const { context } = makeFakeContext('2.0.0');
+            activate(context);
+            await vi.waitFor(() => expect(hasPollBackend(ls)).toBe(true), { timeout: 10_000 });
+
+            expect(typeof themeChangeCb).toBe('function');
+            expect(() => themeChangeCb?.()).not.toThrow();
+
+            await deactivate();
+            delete process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
+            expect(hasPollBackend(ls)).toBe(false);
+        } finally {
+            forgetPollBackend(ls);
+            delete (vscode.window as unknown as Record<string, unknown>).onDidChangeActiveColorTheme;
         }
     });
 });

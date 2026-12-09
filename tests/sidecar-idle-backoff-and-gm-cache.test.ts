@@ -23,7 +23,7 @@ import {
     startStandaloneServer,
     type StandaloneServerHandle,
 } from '../src/app/sidecar-server';
-import type { CdpStatus } from '../src/app/sidecar-types';
+import type { CdpStatus, SidecarActionResponse, SidecarSnapshotPayload } from '../src/app/sidecar-types';
 import type { CliDailyUsageRecord, CliUsageScanner } from '../src/cli-usage-scanner';
 import { CascadeStatus } from '../src/constants';
 import type { LSInfo } from '../src/discovery';
@@ -200,6 +200,8 @@ function makeUsage(traj: TrajectorySummary): ContextUsage {
     };
 }
 
+let fixtureHome: string;
+
 function createMockDeps(overrides: Partial<SidecarRuntimeDeps> = {}): Partial<SidecarRuntimeDeps> {
     const ls = makeMockLS();
     const userStatus = makeMockUserStatus();
@@ -223,7 +225,8 @@ function createMockDeps(overrides: Partial<SidecarRuntimeDeps> = {}): Partial<Si
         fetchGM: overrides.fetchGM ?? (async () => null),
         revealInOs: overrides.revealInOs ?? (async () => {}),
         now: overrides.now ?? (() => Date.parse('2026-11-22T18:05:00.000Z')),
-        homedir: overrides.homedir ?? (() => os.homedir()),
+        homedir: overrides.homedir ?? (() => fixtureHome),
+        inspectCdpLauncher: () => ({ supported: false, platform: process.platform, installed: false, launcherPath: '', displayName: '', targetAppFound: false, safeTerminalCommand: '', noteEn: '', noteZh: '' }),
     };
 }
 
@@ -240,7 +243,33 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
     beforeEach(() => {
         rpcCallMock.mockReset();
+        fixtureHome = path.dirname(makeTempStatePath());
     });
+
+    async function pairPanel(provider: SidecarRuntimeProvider) {
+        const server = await startStandaloneServer(provider, { port: 0, host: '127.0.0.1' });
+        servers.push(server);
+        const token = await pairStandaloneSession(server);
+        const headers = { 'X-Monitor-Session': token };
+        return {
+            async snapshot(active = false) {
+                const response = await httpRequest(server.url, 'GET', '/api/snapshot?view=aux', {
+                    headers: active ? { ...headers, 'X-Monitor-Client-Active': '1' } : headers,
+                });
+                expect(response.status).toBe(200);
+                return response.json().snapshot as SidecarSnapshotPayload;
+            },
+            async action(payload: Record<string, unknown>) {
+                const response = await httpRequest(server.url, 'POST', '/api/action', {
+                    headers: { ...headers, Origin: server.url, 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ viewMode: 'aux', ...payload }),
+                });
+                expect(response.status).toBe(200);
+                return response.json() as SidecarActionResponse;
+            },
+            server,
+        };
+    }
 
     afterEach(async () => {
         vi.useRealTimers();
@@ -258,7 +287,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         }
     });
 
-    it('1. breaks idle-backoff self-lock under passive 4s /api/snapshot polling and wakes on active=1', async () => {
+    it('1. expires the 30s lease under passive 4s snapshot polls and wakes on paired UI demand', async () => {
         let nowMs = Date.parse('2026-11-22T18:00:00.000Z');
         const provider = createSidecarRuntimeProvider({
             version: '1.17.6',
@@ -275,12 +304,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         servers.push(server);
         const sessionToken = await pairStandaloneSession(server);
 
-        await provider.renderHtml({
-            viewMode: 'aux',
-            pathname: '/',
-            isSidecarEnv: true,
-            version: '1.17.6',
-        });
+        expect((await httpRequest(server.url, 'GET', '/', { headers: { 'X-Monitor-Session': sessionToken } })).status).toBe(200);
 
         // Simulate host-bridge passive polling every 4s for 72s
         let flippedAtSec: number | null = null;
@@ -293,7 +317,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
             const body = res.json();
             expect(body.unchanged).toBe(false);
             const eff = body.snapshot.meta.effectivePollIntervalMs;
-            if (elapsedSec <= 60) {
+            if (elapsedSec <= 30) {
                 expect(eff).toBe(5000);
             } else {
                 expect(eff).toBe(30000);
@@ -302,11 +326,10 @@ describe('sidecar idle backoff and GM cache fixes', () => {
                 }
             }
         }
-        expect(flippedAtSec).toBe(64);
+        expect(flippedAtSec).toBe(32);
 
-        // Sending active=1 immediately restores 5000ms cadence
-        const activeRes = await httpRequest(server.url, 'GET', '/api/snapshot?view=aux&active=1', {
-            headers: { 'X-Monitor-Session': sessionToken },
+        const activeRes = await httpRequest(server.url, 'GET', '/api/snapshot?view=aux', {
+            headers: { 'X-Monitor-Session': sessionToken, 'X-Monitor-Client-Active': '1' },
         });
         expect(activeRes.status).toBe(200);
         expect(activeRes.json().snapshot.meta.effectivePollIntervalMs).toBe(5000);
@@ -332,8 +355,8 @@ describe('sidecar idle backoff and GM cache fixes', () => {
             renderTabs: () => ({ overview: '<div>ok</div>' }),
         });
         providers.push(autoProvider);
+        const panel = await pairPanel(autoProvider);
 
-        // Advance past 60s idle threshold in 5s steps so timer backs off to 30s
         for (let i = 0; i < 13; i++) {
             pollNowMs += 5_000;
             await vi.advanceTimersByTimeAsync(5_000);
@@ -345,13 +368,13 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         expect(trajCalls).toBe(callsWhenSleeping);
 
         // User activity wakes the sleeping 30s timer back to 5s immediately
-        await autoProvider.getSnapshot({ viewMode: 'aux', userActive: true });
+        await panel.snapshot(true);
         pollNowMs += 5_000;
         await vi.advanceTimersByTimeAsync(5_000);
         expect(trajCalls).toBeGreaterThan(callsWhenSleeping);
     });
 
-    it('2. keeps 5s cadence while a trajectory is RUNNING even past 120s, then backs off to 30s when IDLE', async () => {
+    it('2. backs off unattended RUNNING and IDLE trajectories even while a paired client polls', async () => {
         let nowMs = Date.parse('2026-11-22T18:00:00.000Z');
         let currentStatus: CascadeStatus = CascadeStatus.RUNNING;
         const provider = createSidecarRuntimeProvider({
@@ -368,16 +391,18 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         });
         providers.push(provider);
 
+        const panel = await pairPanel(provider);
+        expect((await panel.snapshot(true)).meta?.effectivePollIntervalMs).toBe(5000);
         await provider.pollNow(true);
         nowMs += 120_000;
 
-        const runningSnap = await provider.getSnapshot({ viewMode: 'aux' });
-        expect(runningSnap.meta?.effectivePollIntervalMs).toBe(5000);
+        const runningSnap = await panel.snapshot();
+        expect(runningSnap.meta?.effectivePollIntervalMs).toBe(30000);
 
         currentStatus = CascadeStatus.IDLE;
         await provider.pollNow(false);
 
-        const idleSnap = await provider.getSnapshot({ viewMode: 'aux' });
+        const idleSnap = await panel.snapshot();
         expect(idleSnap.meta?.effectivePollIntervalMs).toBe(30000);
     });
 
@@ -399,6 +424,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         servers.push(server);
         const sessionToken = await pairStandaloneSession(server);
 
+        expect((await httpRequest(server.url, 'GET', '/', { headers: { 'X-Monitor-Session': sessionToken } })).status).toBe(200);
         await provider.pollNow(false);
         const firstRes = await httpRequest(server.url, 'GET', '/api/snapshot?view=aux', {
             headers: { 'X-Monitor-Session': sessionToken },
@@ -449,17 +475,20 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         });
         providers.push(provider);
 
+        const panel = await pairPanel(provider);
+        await panel.snapshot(true);
         for (let i = 0; i < 10; i++) {
             await provider.pollNow(false);
         }
 
+        expect(provider.getState().pollCount).toBe(10);
         expect(discoverLS).toHaveBeenCalledTimes(1);
     });
 
-    it('5. emits host-bridge.js with effectivePollIntervalMs sync, active=1, interaction listeners, and pause guard', () => {
+    it('5. emits host-bridge.js with effectivePollIntervalMs sync, interaction listeners, and pause guard', () => {
         const script = getHostBridgeScript();
         expect(script).toContain('effectivePollIntervalMs');
-        expect(script).toContain("qs.set('active', '1')");
+        expect(script).toContain('X-Monitor-Client-Active');
         expect(script).toContain('pointerdown');
         expect(script).toContain('markUserInteraction');
         expect(script).toContain('clearTimeout(pollTimer)');
@@ -662,6 +691,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         servers.push(server);
         const sessionToken = await pairStandaloneSession(server);
 
+        expect((await httpRequest(server.url, 'GET', '/full', { headers: { 'X-Monitor-Session': sessionToken } })).status).toBe(200);
         await provider.pollNow(false);
         const aux1Res = await httpRequest(server.url, 'GET', '/api/snapshot?view=aux', {
             headers: { 'X-Monitor-Session': sessionToken },
@@ -759,7 +789,11 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         expect(renderTabsSpy).toHaveBeenCalledTimes(1);
 
         // Real state change (e.g., privacy mask toggle) invalidates cache & ETag immediately
-        await provider.handleAction({ command: 'setPrivacyMask', masked: false });
+        const unmask = await httpRequest(server.url, 'POST', '/api/action', {
+            headers: { 'X-Monitor-Session': sessionToken, Origin: server.url, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command: 'setPrivacyMask', masked: false }),
+        });
+        expect(unmask.status).toBe(200);
         const afterChangeRes = await httpRequest(
             server.url,
             'GET',
@@ -768,6 +802,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         );
         expect(afterChangeRes.status).toBe(200);
         const afterChange = afterChangeRes.json();
+        expect(afterChange.snapshot.privacyMasked).toBe(false);
         expect(afterChange.unchanged).toBe(false);
         expect(afterChange.hash).not.toBe(first.hash);
         expect(renderTabsSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
@@ -806,13 +841,16 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         });
         providers.push(provider);
 
+        const panel = await pairPanel(provider);
         await provider.pollNow(false);
-        const before = await provider.getSnapshot({ viewMode: 'aux' });
+        const focus = await panel.action({ command: 'syncHostFocus', focusRevision: 1, conversationId: 'conv-a' });
+        expect(focus.result).toMatchObject({ accepted: true });
+        const before = await panel.snapshot();
         expect(before.activeConversationId).toBe('conv-a');
         expect((before.data as { usage: ContextUsage | null }).usage?.cascadeId).toBe('conv-a');
 
         // Start async selectConversation -> conv-b
-        const actionPromise = provider.handleAction({
+        const actionPromise = panel.action({
             command: 'selectConversation',
             conversationId: 'conv-b',
             viewMode: 'aux',
@@ -820,7 +858,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         await convBStarted;
 
         // While B is loading, the snapshot must not attach the old A sample to B.
-        const midFlightSnap = await provider.getSnapshot({ viewMode: 'aux' });
+        const midFlightSnap = await panel.snapshot();
         expect(midFlightSnap.activeConversationId).toBe('conv-b');
         expect((midFlightSnap.data as { usage: ContextUsage | null }).usage).toBeNull();
         expect(midFlightSnap.tabs?.overview).toBe('<div>none</div>');
@@ -832,7 +870,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         expect((actionRes.snapshot?.data as { usage: ContextUsage | null }).usage?.cascadeId).toBe('conv-b');
 
         // Next passive getSnapshot MUST return conv-b (not poisoned conv-a from cache)
-        const afterSnap = await provider.getSnapshot({ viewMode: 'aux' });
+        const afterSnap = await panel.snapshot();
         expect((afterSnap.data as { usage: ContextUsage | null }).usage?.cascadeId).toBe('conv-b');
         expect(afterSnap.tabs?.overview).toBe('<div>conv-b</div>');
     });
@@ -848,9 +886,9 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         let activityFlag = false;
         let cliTokens = 500;
         let cdpState: CdpStatus = {
-            state: 'cdp_unavailable',
-            diagnosticCode: 'missing_port_file',
-            composerEnabled: true,
+            state: 'disabled',
+            diagnosticCode: 'disabled',
+            composerEnabled: false,
             topBarEnabled: false,
             platformGuide: { platform: 'darwin', command: 'open', en: 'en', zh: 'zh' },
         };
@@ -870,7 +908,11 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
         const fakeOverlayManager: CdpAmbientOverlayManager & { recheck: () => Promise<CdpStatus> } = {
             getStatus: () => ({ ...cdpState }),
-            setToggles: async () => ({ ...cdpState }),
+            setToggles: async toggles => {
+                cdpState = { ...cdpState, composerEnabled: toggles.appComposerRingEnabled, topBarEnabled: toggles.appTopBarEnabled,
+                    state: 'cdp_unavailable', diagnosticCode: 'missing_port_file' };
+                return cdpState;
+            },
             updatePayload: async () => ({ ...cdpState }),
             recheck: recheckSpy,
             dispose: async () => {},
@@ -950,54 +992,56 @@ describe('sidecar idle backoff and GM cache fixes', () => {
             });
             providers.push(provider);
 
-            const server = await startStandaloneServer(provider, { port: 0, host: '127.0.0.1' });
-            servers.push(server);
+            const panel = await pairPanel(provider);
             // Verify ANTIGRAVITY_SIDECAR_WEB_PORT and standalone listening port are both in excludeTargetPorts
             expect(capturedExcludePortsRef).toContain(55443);
-            expect(capturedExcludePortsRef).toContain(server.port);
+            expect(capturedExcludePortsRef).toContain(panel.server.port);
 
             // Pin main conversation so background trajectory changes don't affect active currentUsage
+            await panel.snapshot(true);
             await provider.pollNow(false);
-            await provider.handleAction({ command: 'pinConversation', conversationId: 'conv-main' });
-            await provider.getSnapshot({ viewMode: 'aux' });
+            await panel.action({ command: 'pinConversation', conversationId: 'conv-main' });
+            await panel.action({ command: 'setPrivacyMask', masked: false });
+            await panel.snapshot();
             let renders = renderTabsSpy.mock.calls.length;
 
             // (a) Background trajectory changes status & stepCount
             bgStatus = CascadeStatus.RUNNING;
             bgSteps = 3;
             await provider.pollNow(false);
-            await provider.getSnapshot({ viewMode: 'aux' });
+            await panel.snapshot();
             expect(renderTabsSpy.mock.calls.length).toBeGreaterThan(renders);
             renders = renderTabsSpy.mock.calls.length;
 
-            // (b) Credits change on status refresh tick
+            // (b) Credits change on status refresh tick (honoring >=10s manual refresh debounce floor)
             creditsAmount = 920;
-            await provider.pollNow(false);
-            await provider.pollNow(false); // STATUS_REFRESH_INTERVAL = 2
-            await provider.getSnapshot({ viewMode: 'aux' });
+            nowMs += 11_000;
+            await provider.pollNow(true);
+            await panel.snapshot();
             expect(renderTabsSpy.mock.calls.length).toBeGreaterThan(renders);
             renders = renderTabsSpy.mock.calls.length;
 
             // (c) Dual-window quotaSummary change
             weeklyFraction = 0.65;
-            await provider.pollNow(false);
-            await provider.pollNow(false);
-            await provider.getSnapshot({ viewMode: 'aux' });
+            nowMs += 11_000;
+            await provider.pollNow(true);
+            await panel.snapshot();
             expect(renderTabsSpy.mock.calls.length).toBeGreaterThan(renders);
             renders = renderTabsSpy.mock.calls.length;
 
             // (d) Orchestrator settings change
             orchSettings = { enabled: true } as unknown as OrchestratorSettings;
-            await provider.pollNow(false);
-            await provider.pollNow(false);
-            await provider.getSnapshot({ viewMode: 'aux' });
+            nowMs += 11_000;
+            await provider.pollNow(true);
+            await panel.snapshot();
             expect(renderTabsSpy.mock.calls.length).toBeGreaterThan(renders);
             renders = renderTabsSpy.mock.calls.length;
 
             // (e) Activity tracker reports activityChanged = true
             activityFlag = true;
-            await provider.pollNow(false);
-            await provider.getSnapshot({ viewMode: 'aux' });
+            nowMs += 11_000;
+            await provider.pollNow(true);
+            await panel.snapshot();
             expect(renderTabsSpy.mock.calls.length).toBeGreaterThan(renders);
             renders = renderTabsSpy.mock.calls.length;
 
@@ -1005,13 +1049,19 @@ describe('sidecar idle backoff and GM cache fixes', () => {
             cliTokens = 2400;
             nowMs += 65_000;
             await provider.pollNow(false);
-            const afterCli = await provider.getSnapshot({ viewMode: 'aux' });
+            const afterCli = await panel.snapshot();
             expect(cliScanner.scan).toHaveBeenCalledTimes(2);
             expect(renderTabsSpy.mock.calls.length).toBeGreaterThan(renders);
             expect(afterCli).toBeDefined();
 
-            // (g) recheckCdp calls overlayManager.recheck(), returns updated cdpStatus in result + syncSettingsControls message
-            const recheckRes = await provider.handleAction({ command: 'recheckCdp', viewMode: 'aux' });
+            const disabled = await panel.action({ command: 'recheckCdp' });
+            expect(disabled).toMatchObject({ ok: true, result: { cdpStatus: { state: 'disabled' } } });
+            expect(recheckSpy).not.toHaveBeenCalled();
+            const optIn = await panel.action({ command: 'setAppSetting', key: 'appComposerRingEnabled', value: true });
+            expect(optIn).toMatchObject({ ok: true, result: { cdpStatus: { state: 'cdp_unavailable', composerEnabled: true } } });
+            const beforeRecheck = await panel.snapshot();
+            expect(beforeRecheck.data).toMatchObject({ cdpStatus: { state: 'cdp_unavailable' } });
+            const recheckRes = await panel.action({ command: 'recheckCdp' });
             expect(recheckRes.ok).toBe(true);
             expect(recheckSpy).toHaveBeenCalledTimes(1);
             expect((recheckRes.result as { cdpStatus: CdpStatus }).cdpStatus.state).toBe('connected');
@@ -1019,6 +1069,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
             const syncMsg = recheckRes.messages?.find(m => m.command === 'syncSettingsControls');
             expect((syncMsg?.cdpStatus as CdpStatus)?.state).toBe('connected');
             expect(((recheckRes.snapshot?.data as { cdpStatus: CdpStatus }).cdpStatus).targetTitle).toBe('Jetski Web');
+            expect((await panel.snapshot()).data).toMatchObject({ cdpStatus: { state: 'connected', targetTitle: 'Jetski Web' } });
         } finally {
             if (prevEnvPort === undefined) {
                 delete process.env.ANTIGRAVITY_SIDECAR_WEB_PORT;
@@ -1056,6 +1107,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         });
         providers.push(envProvider);
 
+        await (await pairPanel(envProvider)).snapshot(true);
         await envProvider.pollNow(false);
         await envProvider.pollNow(false);
         expect(envDiscover).toHaveBeenCalledTimes(1);
@@ -1076,6 +1128,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         });
         providers.push(hubProvider);
 
+        await (await pairPanel(hubProvider)).snapshot(true);
         for (let i = 0; i < 7; i++) {
             await hubProvider.pollNow(false);
         }
@@ -1439,7 +1492,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         expect(rpcCallMock).not.toHaveBeenCalled();
     });
 
-    it('18. host-bridge.js caps visible idle poll at 15s, prevents in-flight interaction clobber, wakes immediately with active=1, and retries active=1 on error', async () => {
+    it('18. caps visible idle polls at 15s and sends paired activity on wake and retry, never on passive or hidden polls', async () => {
         const script = getHostBridgeScript({ autoPoll: true, pollIntervalMs: 5000 });
 
         type TimerEntry = { id: number; fn: () => void; delay: number };
@@ -1447,6 +1500,8 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         let nextTimerId = 1;
         const listeners: Record<string, Array<(...args: any[]) => void>> = {};
         const fetchedUrls: string[] = [];
+        const fetchedHeaders: Record<string, string>[] = [];
+        let sessionToken: string | null = 'paired-fixture';
         const fetchQueue: Array<{
             resolve: (v: { ok: boolean; status: number; json: () => Promise<any> }) => void;
             reject: (err: Error) => void;
@@ -1455,13 +1510,15 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         const mockWindow: Record<string, any> = {
             location: { pathname: '/', search: '?view=aux' },
             localStorage: { getItem: () => null, setItem: () => {} },
+            sessionStorage: { getItem: (key: string) => key === 'acm_standalone_session' ? sessionToken : null },
             addEventListener: (ev: string, cb: (...args: any[]) => void) => {
                 (listeners[ev] ||= []).push(cb);
             },
             dispatchEvent: () => true,
             postMessage: () => {},
-            fetch: (url: string) => {
+            fetch: (url: string, options: { headers: Record<string, string> }) => {
                 fetchedUrls.push(url);
+                fetchedHeaders.push(options.headers);
                 return new Promise((resolve, reject) => {
                     fetchQueue.push({ resolve, reject });
                 });
@@ -1476,6 +1533,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
         const mockDocument = {
             hidden: false,
+            visibilityState: 'visible',
             documentElement: {
                 style: { getPropertyValue: () => '' },
                 classList: { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false },
@@ -1530,7 +1588,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         const t1 = [...timers.values()][0];
         timers.delete(t1.id);
         t1.fn();
-        expect(fetchedUrls[0]).not.toContain('active=1');
+        expect(fetchedHeaders[0]).not.toHaveProperty('X-Monitor-Client-Active');
         fetchQueue.shift()!.resolve({
             ok: true,
             status: 200,
@@ -1550,11 +1608,10 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         const t2 = [...timers.values()][0];
         timers.delete(t2.id);
         t2.fn();
-        expect(fetchedUrls[1]).not.toContain('active=1');
+        expect(fetchedHeaders[1]).not.toHaveProperty('X-Monitor-Client-Active');
         for (const cb of (listeners.pointerdown || [])) { cb(); }
 
         // Resolve in-flight passive response with effectivePollIntervalMs: 30000 -> MUST NOT clobber pollIntervalMs
-        // and MUST immediately fire a wake poll carrying active=1!
         fetchQueue.shift()!.resolve({
             ok: true,
             status: 200,
@@ -1569,15 +1626,14 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         });
         await flushMicrotasks();
         expect(fetchedUrls.length).toBe(3);
-        expect(fetchedUrls[2]).toContain('active=1');
+        expect(fetchedHeaders[2]).toMatchObject({ 'X-Monitor-Client-Active': '1', 'X-Monitor-Session': sessionToken });
 
-        // Reject the active=1 wake poll -> next retry MUST preserve active=1
         fetchQueue.shift()!.reject(new Error('network blip'));
         await flushMicrotasks();
         const t3 = [...timers.values()][0];
         timers.delete(t3.id);
         t3.fn();
-        expect(fetchedUrls[3]).toContain('active=1');
+        expect(fetchedHeaders[3]).toMatchObject({ 'X-Monitor-Client-Active': '1', 'X-Monitor-Session': sessionToken });
 
         // Resolve retry and verify setPollIntervalMs updates configuredPollIntervalMs
         fetchQueue.shift()!.resolve({
@@ -1598,6 +1654,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         const t4 = [...timers.values()][0];
         timers.delete(t4.id);
         t4.fn();
+        expect(fetchedHeaders[4]).not.toHaveProperty('X-Monitor-Client-Active');
         fetchQueue.shift()!.resolve({
             ok: true,
             status: 200,
@@ -1610,5 +1667,19 @@ describe('sidecar idle backoff and GM cache fixes', () => {
         await flushMicrotasks();
         // Because setPollIntervalMs updated configuredPollIntervalMs to 8000, snapshot without effectivePollIntervalMs keeps 8000
         expect([...timers.values()][0].delay).toBe(8000);
+
+        for (const state of ['hidden', 'prerender', 'visible']) {
+            for (const callback of listeners.pointerdown) { callback(); }
+            mockDocument.visibilityState = state;
+            mockDocument.hidden = state === 'hidden';
+            if (state === 'visible') { sessionToken = null; }
+            const poll = mockWindow.__ACM_BRIDGE__.pollNow(true);
+            expect(fetchedHeaders.at(-1)).not.toHaveProperty('X-Monitor-Client-Active');
+            fetchQueue.shift()!.resolve({ ok: true, status: 304, json: async () => ({}) });
+            await poll;
+            mockDocument.visibilityState = 'visible';
+            mockDocument.hidden = false;
+        }
+        expect(fetchedUrls.every(url => !new URL(url, 'http://127.0.0.1').searchParams.has('active'))).toBe(true);
     });
 });

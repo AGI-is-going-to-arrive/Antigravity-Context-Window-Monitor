@@ -42,7 +42,7 @@ import {
     performDailyArchivalAsync,
 } from '../src/daily-archival';
 import { computeCycleTokenTotals, mergeLateCallsIntoCycle, redactDailyRecordIdentities, type DailyCycleEntry, type DailyMergedLateCall, DailyStore } from '../src/daily-store';
-import { CliUsageScanner, decodeCliGenMetadataBlob, type SqliteDatabaseLike } from '../src/cli-usage-scanner';
+import { CliUsageScanner, decodeCliGenMetadataBlob } from '../src/cli-usage-scanner';
 import { extractLegacyDataAsync, runLegacyMigrationOnce, runLegacyMigrationOnceAsync } from '../src/legacy-migration';
 import {
     buildChatHistoryTabContent,
@@ -197,6 +197,22 @@ describe('[ledger-concurrency-and-rewind]', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
         tempDirs.push(dir);
         return dir;
+    }
+
+    function backupReader(source: string, populate: (db: import('node:sqlite').DatabaseSync) => void, available = () => true) {
+        const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+        fs.mkdirSync(path.dirname(source), { recursive: true });
+        if (fs.existsSync(source)) {
+            fs.rmSync(source, { force: true });
+        }
+        const producer = new DatabaseSync(':memory:');
+        try { populate(producer); producer.prepare('VACUUM INTO ?').run(source); } finally { producer.close(); }
+        return (target: string, opts?: { readOnly?: boolean }) => {
+            if (!available()) {
+                throw Object.assign(new Error('SQLITE_BUSY'), { code: 'SQLITE_BUSY' });
+            }
+            return new DatabaseSync(target, opts) as unknown as import('../src/core/sqlite-readonly').SqliteDatabaseLike;
+        };
     }
 
 
@@ -529,22 +545,23 @@ describe('[ledger-concurrency-and-rewind]', () => {
             expect(rawText.includes('\n')).toBe(false);
             expect(JSON.parse(rawText).global.displayLanguage).toBe('en');
 
-            // reloadIfChanged returns false immediately WITHOUT reading file bytes when stat (mtime/size/ino) is unchanged:
-            // pin a whole-second mtime so sub-millisecond APFS truncation does not perturb mtimeMs across utimesSync.
             const fixedTime = new Date(Math.floor(Date.now() / 1000) * 1000);
             fs.utimesSync(filePath, fixedTime, fixedTime);
             const reader = createFastDurableState(filePath, { debounceMs: 5, retryDelayMs: 25 });
+            const io = require('node:fs') as typeof fs;
+            const reads = vi.spyOn(io, 'readFileSync');
+            const opens = vi.spyOn(io, 'openSync');
+            expect(reader.reloadIfChanged()).toBe(false);
+            expect(reader.reloadIfChanged()).toBe(false);
+            expect(reads).not.toHaveBeenCalled();
+            expect(opens).not.toHaveBeenCalled();
+            reads.mockRestore(); opens.mockRestore();
             fs.writeFileSync(filePath, rawText.replace('"en"', '"zh"'), 'utf8');
             fs.utimesSync(filePath, fixedTime, fixedTime);
-            expect(reader.reloadIfChanged()).toBe(false);
-            expect(reader.globalBucket().get('displayLanguage', 'both')).toBe('en');
-
-            // Once mtime actually changes, reloadIfChanged DOES read disk and picks up 'zh'.
-            fs.utimesSync(filePath, fixedTime, new Date(fixedTime.getTime() + 2_000));
             expect(reader.reloadIfChanged()).toBe(true);
             expect(reader.globalBucket().get('displayLanguage', 'both')).toBe('zh');
             reader.dispose();
-            // Restore 'en' on disk for the lock-timeout retry sub-test below
+            fs.writeFileSync(filePath, rawText);
             await state.globalBucket().update('displayLanguage', 'en');
             await state.flush();
 
@@ -861,7 +878,7 @@ describe('[ledger-concurrency-and-rewind]', () => {
             expect(parsed2.thinkingTokens).toBe(600);
         });
 
-        it('does NOT cache empty result on transient SQLite read-lock error and merges DB + JSONL by callId without mtime drift', async () => {
+        it('retries missing SQLite evidence at unchanged mtime and merges verified rows with independently dated JSONL by callId', async () => {
             const root = makeTmpDir('acm-cli-acc05-');
             const convDir = path.join(root, 'conversations');
             const brainDir = path.join(root, 'brain', 'sess-shared');
@@ -910,28 +927,20 @@ describe('[ledger-concurrency-and-rewind]', () => {
             const nowToday = localDate(2026, 6, 10, 12, 0);
             let attempts = 0;
 
-            const flakySqliteOpen = (): SqliteDatabaseLike => {
-                attempts++;
-                if (attempts === 1) {
-                    throw new Error('SQLITE_BUSY: database is locked');
-                }
-                return {
-                    prepare: () => ({
-                        all: () => [{ idx: 0, data: new Uint8Array(dbBlob) }],
-                    }),
-                    close: () => {},
-                };
-            };
-
-            // Scan 1: DB hits SQLITE_BUSY -> must NOT cache empty result for DB, still parses JSONL (ignoring undated call)
-            const r1 = scanner.scan({ cliRootDir: root, now: nowToday, sqliteOpen: flakySqliteOpen });
-            expect(r1.errorsSkipped).toBe(1);
+            const sqliteOpen = backupReader(dbFile, db => {
+                db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)');
+                db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(0, dbBlob);
+            }, () => ++attempts > 1);
+            const options = {cliRootDir: root, now: nowToday, sqliteOpen};
+            const r1 = scanner.scan(options);
+            expect(r1).toMatchObject({sqliteLineageStatus: 'degraded_fallback', sqliteCalls: 0, evidenceSources: ['json']});
             // No day entry created for "today" (2026-06-10) from undated call's file mtime!
             expect(r1.days.map(d => d.date)).toEqual(['2026-06-05']);
 
             // Scan 2: File mtime/size UNCHANGED — DB retries (was NOT cached empty!), succeeds, and merges cleanly with JSONL!
-            const r2 = scanner.scan({ cliRootDir: root, now: nowToday, sqliteOpen: flakySqliteOpen });
+            const r2 = scanner.scan(options);
             expect(attempts).toBe(2);
+            expect(r2).toMatchObject({sqliteLineageStatus: 'verified', sqliteCalls: 1, evidenceSources: ['sqlite', 'json']});
             expect(r2.errorsSkipped).toBe(0);
             expect(r2.days).toHaveLength(1);
             expect(r2.days[0].date).toBe('2026-06-05');
@@ -942,10 +951,10 @@ describe('[ledger-concurrency-and-rewind]', () => {
 
             // Async non-blocking scan & O(1) cached lookup
             const asyncScanner = new CliUsageScanner();
-            expect(asyncScanner.getCachedScan({ cliRootDir: root, now: nowToday, triggerRefresh: false })).toBeNull();
-            const asyncRes = await asyncScanner.scanAsync({ cliRootDir: root, now: nowToday, sqliteOpen: flakySqliteOpen });
+            expect(asyncScanner.getCachedScan({ ...options, triggerRefresh: false })).toBeNull();
+            const asyncRes = await asyncScanner.scanAsync(options);
             expect(asyncRes.days[0].calls).toBe(2);
-            const cached = asyncScanner.getCachedScan({ cliRootDir: root, now: nowToday, triggerRefresh: false });
+            const cached = asyncScanner.getCachedScan({ ...options, triggerRefresh: false });
             expect(cached).not.toBeNull();
             expect(cached!.days[0].totalTokens).toBe(17_000);
         });
@@ -955,28 +964,19 @@ describe('[ledger-concurrency-and-rewind]', () => {
     // ─── 4. Async Legacy Migration & Chat History Existence Cache ────────────────
 
     describe('PERF-03: async legacy migration & Chat History non-blocking existence cache + malformed URI safety', () => {
-        it('extractLegacyDataAsync & runLegacyMigrationOnceAsync execute via async execFile without blocking', async () => {
-            const execCalls: Array<{ file: string; args: readonly string[] }> = [];
-            const result = await extractLegacyDataAsync(() => {}, {
-                dbPath: '/fake/old/state.vscdb',
-                nodePaths: ['/bad/node', '/good/node'],
-                execFileFn: async (file, args) => {
-                    execCalls.push({ file, args });
-                    if (file === '/bad/node') {
-                        throw new Error('node:sqlite unsupported');
-                    }
-                    return {
-                        stdout: JSON.stringify({
-                            displayLanguage: 'zh',
-                            dailyStoreState: { version: 1, records: { '2026-06-01': { date: '2026-06-01', cycles: [] } } },
-                        }),
-                        stderr: '',
-                    };
-                },
-            });
-
-            expect(execCalls.map(c => c.file)).toEqual(['/bad/node', '/good/node']);
-            expect(result.status).toBe('imported');
+        it('yields before verified SQLite extraction, imports the sealed row, and preserves asynchronous activation', async () => {
+            const dbPath = path.join(makeTmpDir(), 'legacy.vscdb');
+            const dailyStoreState = { version: 1, records: { '2026-06-01': { date: '2026-06-01', cycles: [] } } };
+            const received = vi.fn(() => true);
+            const sqliteOpen = backupReader(dbPath, db => {
+                db.exec('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)');
+                db.prepare('INSERT INTO ItemTable VALUES (?, ?)').run('AGI-is-going-to-arrive.antigravity-context-monitor', JSON.stringify({dailyStoreState, displayLanguage: 'zh'}));
+            }, received);
+            const pending = extractLegacyDataAsync(() => {}, {dbPath, sqliteOpen});
+            expect(received).not.toHaveBeenCalled();
+            const result = await pending;
+            expect(received).toHaveBeenCalledTimes(1);
+            expect(result).toMatchObject({status: 'imported', sqliteLineageStatus: 'tier2_sealed_backup', data: {dailyStoreState}});
             expect(result.data?.displayLanguage).toBe('zh');
 
             // runLegacyMigrationOnceAsync imports and marks done
@@ -2202,7 +2202,7 @@ describe('[w1a-ledger-gates]', () => {
                 hostId: 'same-host', isPidAlive: () => owner === 'same-host',
                 now: () => Date.now() + 7 * 86_400_000,
                 staleMs: 1, hardStaleMs: 2, timeoutMs: 25,
-            })).rejects.toBeInstanceOf(DurableStateLockTimeoutError);
+            })).rejects.toMatchObject({code: owner === 'empty' ? 'ELOCKDEFERRED' : 'ELOCKTIMEOUT'});
             expect(fs.readFileSync(lockPath, 'utf8')).toBe(original);
         });
 
@@ -2269,12 +2269,12 @@ describe('[w1a-ledger-gates]', () => {
             seed.dispose();
 
             vi.spyOn(console, 'warn').mockImplementation(() => {});
-            const realWriteFile = fs.promises.writeFile.bind(fs.promises);
+            const realOpen = fs.promises.open.bind(fs.promises);
             let hijacked = false;
 
-            vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (p, data, opts) => {
-                const res = await realWriteFile(p, data, opts);
-                if (!hijacked && String(p).endsWith('.tmp')) {
+            vi.spyOn(fs.promises, 'open').mockImplementation(async (name, flags, mode) => {
+                const res = await realOpen(name, flags, mode);
+                if (!hijacked && String(name).startsWith(`${filePath}.tmp.`)) {
                     hijacked = true;
                     // Simulate another host reclaiming the lock AND writing newer state right before our rename!
                     fs.writeFileSync(`${filePath}.lock`, `666666:${Date.now()}:hijacktoken:${os.hostname()}\n`, 'utf8');
@@ -2303,7 +2303,7 @@ describe('[w1a-ledger-gates]', () => {
 
             // Newer disk state ('fr') was NOT clobbered, orphan .tmp was deleted, and hijack lock was NOT deleted!
             expect(JSON.parse(fs.readFileSync(filePath, 'utf8')).global.displayLanguage).toBe('fr');
-            expect(fs.readdirSync(tempDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
+            expect(fs.readdirSync(tempDir, {recursive: true}).map(String).filter(name => name.includes('.tmp.'))).toEqual([]);
             expect(parseLockFileContent(fs.readFileSync(`${filePath}.lock`, 'utf8'))?.token).toBe('hijacktoken');
             writer.dispose();
         });

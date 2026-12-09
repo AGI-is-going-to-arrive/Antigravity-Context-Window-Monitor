@@ -2695,3 +2695,92 @@ export function formatCachePercent(rate: number | null | undefined): string {
     if (pct >= 99.95) { return '100%'; }
     return `${pct.toFixed(1)}%`;
 }
+
+// ─── v2 5-Stage Waterfall Safe-Integer Timing Sanitizer (CC-24) ──────────────
+
+export interface FiveStageWaterfallTiming {
+    queueOrPrepMs: number | null;
+    ttftPrefillMs: number | null;
+    thinkingDecodeMs: number | null;
+    responseDecodeMs: number | null;
+    toolExecutionMs: number | null;
+    measuredModelCallTotalMs: number | null;
+}
+
+/**
+ * Sanitize a raw duration into safe non-negative integer milliseconds.
+ * Enforces the `<= Number.MAX_SAFE_INTEGER` check AFTER `* 1000` conversion so adversarial
+ * values like `1e16` seconds (`1e19` ms > `MAX_SAFE_INTEGER`) fail closed to `null`!
+ */
+export function sanitizeWaterfallDurationMs(
+    rawValue: number | null | undefined,
+    unit: 'seconds' | 'ms' = 'seconds',
+): number | null {
+    if (typeof rawValue !== 'number' || !Number.isFinite(rawValue) || rawValue < 0) {
+        return null;
+    }
+    const scaled = unit === 'seconds' ? rawValue * 1000 : rawValue;
+    if (!Number.isFinite(scaled) || scaled < 0 || scaled > Number.MAX_SAFE_INTEGER) {
+        return null;
+    }
+    const rounded = Math.round(scaled);
+    return Number.isSafeInteger(rounded) && rounded >= 0 ? rounded : null;
+}
+
+/**
+ * Build a 5-stage call timing waterfall using ONLY measured stage durations (zero fabricated splits).
+ */
+export function computeFiveStageCallWaterfall(input: {
+    queueSeconds?: number | null;
+    ttftSeconds?: number | null;
+    streamingSeconds?: number | null;
+    thinkingSeconds?: number | null;
+    responseSeconds?: number | null;
+    toolExecutionSeconds?: number | null;
+}): FiveStageWaterfallTiming {
+    const queueOrPrepMs = sanitizeWaterfallDurationMs(input.queueSeconds, 'seconds');
+    const ttftPrefillMs = sanitizeWaterfallDurationMs(input.ttftSeconds, 'seconds');
+    const streamMs = sanitizeWaterfallDurationMs(input.streamingSeconds, 'seconds');
+    const thinkingDecodeMs = sanitizeWaterfallDurationMs(input.thinkingSeconds, 'seconds');
+    const responseDecodeMs = sanitizeWaterfallDurationMs(input.responseSeconds, 'seconds')
+        ?? (thinkingDecodeMs === null ? streamMs : null);
+    const toolExecutionMs = sanitizeWaterfallDurationMs(input.toolExecutionSeconds, 'seconds');
+
+    let measuredModelCallTotalMs: number | null = null;
+    if (ttftPrefillMs !== null && streamMs !== null) {
+        const sum = ttftPrefillMs + streamMs;
+        measuredModelCallTotalMs = Number.isSafeInteger(sum) ? sum : null;
+    } else if (streamMs !== null) {
+        measuredModelCallTotalMs = streamMs;
+    } else if (ttftPrefillMs !== null) {
+        measuredModelCallTotalMs = ttftPrefillMs;
+    }
+
+    return {
+        queueOrPrepMs,
+        ttftPrefillMs,
+        thinkingDecodeMs,
+        responseDecodeMs,
+        toolExecutionMs,
+        measuredModelCallTotalMs,
+    };
+}
+
+export {
+    buildContiguousFamilyEpochs,
+    computePromptCacheMetrics,
+    evaluateEmpiricalCacheWarmth,
+    formatBoundedCachePct,
+    ModelFamilyEpochTracker,
+    resolveCacheModelFamily,
+    safeEmpiricalTok,
+    type CacheInvalidationReason,
+    type CacheReadoutState,
+    type CacheWarmthFamilyKind,
+    type CacheWriteTtlAttribution,
+    type EmpiricalWarmthEvaluation,
+    type EmpiricalWarmthState,
+    type GeminiWarmthBand,
+    type PromptCacheMetricsInput,
+    type PromptCacheMetricsResult,
+} from './core/empirical-cache';

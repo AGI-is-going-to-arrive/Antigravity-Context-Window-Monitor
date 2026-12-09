@@ -1,5 +1,24 @@
 import { aiCreditTotal } from './account-credits';
-import { formatClockTime, formatNumber, getLanguage, t, tBi, tHtml } from './i18n-core';
+import {
+    formatClockTime,
+    formatNumber,
+    getCopyRegister,
+    getLanguage,
+    renderDualLayerHelpButtonHtml,
+    renderTakeawayBannerHtml,
+    t,
+    tBi,
+    tHtml,
+    tReg,
+    tRegHtml,
+    type CopyRegister,
+} from './i18n-core';
+import {
+    allocateWaffle400,
+    computeContextHealthScore,
+    isClaudeFamilyModel,
+    renderPartition7BarSvgHtml,
+} from './webview-context-tab';
 import { getDaysUntilBillingDay } from './billing-day';
 import {
     formatCurrencyAmount,
@@ -277,6 +296,103 @@ export interface OverviewExtras extends OverviewTelemetryInput {
     account?: string | null;
     /** v1.18.4: Whether compact bars/pills display estimated quota value. */
     showQuotaValue?: boolean;
+    /** v2.1: Plain-first vs Developer technical terminology register. */
+    copyRegister?: CopyRegister;
+    /** v2.1: Orthogonal colorblind-safe SVG pattern overlay flag. */
+    a11yPatternOverlay?: boolean;
+    /** v2.1: Optional 7+1 partition token map for Overview compact partition bar. */
+    partitionTokens?: Readonly<Partial<Record<string, number>>> | null;
+    /** v2.1: Optional pre-computed remaining turns headroom estimate (`~N turns`). */
+    headroomTurns?: number | null;
+    /** v2.1: Whether Lock to Main Chat (`#lockRootBtn`) is currently active. */
+    lockToMainAgent?: boolean;
+    /** v2.1: True when 0 retained/recent conversations exist (`D14` `#ovRestoreSessionsBtn`). */
+    hasZeroRetainedSessions?: boolean;
+}
+
+export interface OverviewBriefGeneratorInput {
+    readonly sessionTitle?: string | null;
+    readonly modelLabel?: string | null;
+    readonly usedTokens?: number | null;
+    readonly limitTokens?: number | null;
+    readonly basis?: ContextDisplayBasis;
+    readonly headroomTurns?: number | null;
+    readonly largestItems?: ReadonlyArray<{ readonly title: string; readonly tokens: number }>;
+    readonly beforeCompactionTokens?: number | null;
+    readonly afterCompactionTokens?: number | null;
+    readonly cacheReusePct?: number | null;
+    readonly quotaSummaryLine?: string | null;
+}
+
+/**
+ * Generates 3 distinct, non-overlapping copyable Markdown briefs (`CC-38`):
+ * 1. `'context'` (`/context` live telemetry diagnostic table)
+ * 2. `'handoff'` (`Handoff Brief v2` continuation prompt for starting a fresh chat)
+ * 3. `'recovery'` (`Compaction Recovery Brief` post-compaction delta & verification checklist)
+ */
+export function buildDistinctOverviewBriefMarkdown(
+    kind: 'context' | 'handoff' | 'recovery',
+    input: OverviewBriefGeneratorInput,
+): string {
+    const title = input.sessionTitle?.trim() || 'Active Session';
+    const model = input.modelLabel?.trim() || 'Gemini 4';
+    const used = typeof input.usedTokens === 'number' ? formatCompactTokens(input.usedTokens) : '—';
+    const limit = typeof input.limitTokens === 'number' ? formatCompactTokens(input.limitTokens) : '512k';
+    const pct =
+        typeof input.usedTokens === 'number' &&
+        typeof input.limitTokens === 'number' &&
+        input.limitTokens > 0
+            ? `${((input.usedTokens / input.limitTokens) * 100).toFixed(1)}%`
+            : '—';
+    const topList = (input.largestItems || [])
+        .slice(0, 5)
+        .map((it, idx) => `${idx + 1}. ${it.title} (${formatCompactTokens(it.tokens)})`)
+        .join('\n');
+
+    if (kind === 'context') {
+        return [
+            `# /context Diagnostic Snapshot — ${title}`,
+            `- Model: ${model}`,
+            `- Window Fill (${input.basis === 'native' ? 'Max Capacity' : 'Auto-Compact'}): ${used} / ${limit} (${pct})`,
+            input.headroomTurns != null ? `- Est. Headroom: ~${input.headroomTurns} turns` : null,
+            input.cacheReusePct != null ? `- Prompt Cache Reuse: ${input.cacheReusePct.toFixed(1)}%` : null,
+            input.quotaSummaryLine ? `- Quota Status: ${input.quotaSummaryLine}` : null,
+            topList ? `\n## Top Space Consumers\n${topList}` : null,
+        ]
+            .filter(Boolean)
+            .join('\n');
+    }
+
+    if (kind === 'handoff') {
+        return [
+            `# Handoff Brief v2 — Continuation Context`,
+            `Continue work from "${title}" (previous window reached ${used} / ${limit}, ${pct} on ${model}).`,
+            `\n## Preserved Working Context`,
+            topList || '- Inspect active workspace files and recent git diff before editing.',
+            `\n## Next Steps Checklist`,
+            `- [ ] Re-verify current workspace state and failing checks`,
+            `- [ ] Resume remaining tasks with lean targeted file reads`,
+        ].join('\n');
+    }
+
+    const before =
+        typeof input.beforeCompactionTokens === 'number'
+            ? formatCompactTokens(input.beforeCompactionTokens)
+            : used;
+    const after =
+        typeof input.afterCompactionTokens === 'number'
+            ? formatCompactTokens(input.afterCompactionTokens)
+            : used;
+    return [
+        `# Compaction Recovery Brief — ${title}`,
+        `- Compaction Transition: ${before} -> ${after} on ${model}`,
+        `- Read-Only Notice: Generated locally for reference (never auto-injected into chat).`,
+        `\n## Post-Compaction Sanity Check`,
+        `- Re-confirm active file paths and constraints not retained in summary`,
+        topList ? `\n## Largest Retained Context Items\n${topList}` : null,
+    ]
+        .filter(Boolean)
+        .join('\n');
 }
 
 export function formatRunwayDurationHtml(ms: number): string {
@@ -336,7 +452,18 @@ export function buildAppOnboardingBannerHtml(telemetry?: OverviewExtras): string
     const cdpOn = telemetry.cdpStatus?.state === 'connected';
     if (cdpOn && (telemetry.appTopBarEnabled || telemetry.appComposerRingEnabled)) { return ''; }
     const inst = Boolean(telemetry.cdpStatus?.launcherStatus?.installed);
-    return `<section class="app-onboarding-banner" id="appOnboardingBanner" data-app-onboarding-banner="true" data-cdp-connected="${cdpOn}" data-launcher-installed="${inst}" aria-labelledby="app-onboarding-heading"><div class="app-onboarding-head"><span class="app-onboarding-badge">${ICON.bolt} <span>${tBiHtml('Overlays & CDP Setup', '悬浮层与 CDP 引导')}</span></span><h3 id="app-onboarding-heading" class="app-onboarding-title">${tBiHtml('Sidecar works zero-config — want persistent overlays too?', '核心侧栏已开箱即用 —— 想开启桌面常驻悬浮层吗？')}</h3></div><p class="app-onboarding-body">${tBiHtml('Enable optional Top Bar & Composer Ring via the zero-patch, auto-update-proof CDP Launcher.', '通过零魔改、抗自动更新的持久化 CDP 启动器开启顶部状态栏与输入框圆环。')}</p><div class="app-onboarding-actions"><button type="button" class="action-btn stg-btn-primary" id="onboardingSetupCdpBtn" data-action="setupCdpLauncher" data-feedback-id="onboardingFeedback"><span>${inst ? tBiHtml('Recreate CDP Launcher', '重新创建启动器') : tBiHtml('1-Click Create CDP Launcher', '一键创建 CDP 启动器')}</span></button><button type="button" class="action-btn" id="onboardingGoCdpBtn" data-action="openOverlaysCdpSettings"><span>${tBiHtml('Open Overlays & CDP Settings', '打开悬浮层与 CDP 设置')}</span></button><button type="button" class="action-btn app-onboarding-dismiss-btn" id="onboardingDismissBtn" data-action="dismissAppOnboarding"><span>${tBiHtml("Don't show again", '不再提示')}</span></button><span id="onboardingFeedback" class="threshold-feedback" role="status"></span></div></section>`;
+    const reg: CopyRegister = telemetry.copyRegister ?? getCopyRegister();
+    const badgeLabel = reg === 'technical'
+        ? tBiHtml('Overlays & CDP Setup', '悬浮层与 CDP 引导')
+        : tBiHtml('Floating Overlays Setup', '窗口浮条与进度环引导');
+    const bodyCopy = reg === 'technical'
+        ? tBiHtml('Enable optional Top Bar & Composer Ring via the zero-patch, auto-update-proof CDP Launcher.', '通过零魔改、抗自动更新的持久化 CDP 启动器开启顶部状态栏与输入框圆环。')
+        : tBiHtml('Enable optional Top Bar Pill & Composer Ring via the zero-patch, auto-update-proof Overlay Enhancer Launcher.', '通过零魔改、抗自动更新的悬浮增强启动器开启窗口右上角浮条与输入框进度环。');
+    const btnCreateLabel = inst
+        ? tBiHtml('Recreate Overlay Launcher', '重新创建启动器')
+        : tBiHtml('1-Click Create Overlay Launcher', '一键创建悬浮增强启动器');
+    const btnSettingsLabel = tBiHtml('Open Overlay Settings', '打开悬浮增强设置');
+    return `<section class="app-onboarding-banner" id="appOnboardingBanner" data-app-onboarding-banner="true" data-cdp-connected="${cdpOn}" data-launcher-installed="${inst}" aria-labelledby="app-onboarding-heading"><div class="app-onboarding-head"><span class="app-onboarding-badge">${ICON.bolt} <span>${badgeLabel}</span></span><h3 id="app-onboarding-heading" class="app-onboarding-title">${tBiHtml('Sidecar works zero-config — want persistent overlays too?', '核心侧栏已开箱即用 —— 想开启桌面常驻悬浮层吗？')}</h3></div><p class="app-onboarding-body">${bodyCopy}</p><div class="app-onboarding-actions"><button type="button" class="action-btn stg-btn-primary" id="onboardingSetupCdpBtn" data-action="setupCdpLauncher" data-feedback-id="onboardingFeedback"><span>${btnCreateLabel}</span></button><button type="button" class="action-btn" id="onboardingGoCdpBtn" data-action="openOverlaysCdpSettings"><span>${btnSettingsLabel}</span></button><button type="button" class="action-btn app-onboarding-dismiss-btn" id="onboardingDismissBtn" data-action="dismissAppOnboarding"><span>${tBiHtml("Don't show again", '不再提示')}</span></button><span id="onboardingFeedback" class="threshold-feedback" role="status"></span></div></section>`;
 }
 
 export function buildStaleBannerHtml(staleState: MonitorStaleState | null | undefined, keyPrefix = 'stale'): string {
@@ -465,8 +592,8 @@ export function buildLowQuotaWarningBannerHtml(
 
 type JargonKey = 'ttft' | 'dual-cap' | 'session-cost';
 
-const JARGON_CATALOG = `ttft\tTTFT (Time To First Token)\t首字延迟 (TTFT)\tWait time until the first output token.\t发出请求到吐出首字的等待耗时。
-dual-cap\tAuto-Compaction Limit vs Native Ceiling\t自动压缩上限 vs 原生窗口上限\tAuto-compaction triggers before the physical model window fills.\t自动压缩上限早于底层模型原生窗口上限触发。
+const JARGON_CATALOG = `ttft\tFirst-Token Wait\t首字响应耗时\tWait time until the first output token.\t发出请求到收到首个返回词元的等待耗时。
+dual-cap\tAuto-Compact Line vs Max Capacity\t自动精简线 vs 最大容量\tAuto-compaction triggers before the physical model window fills.\t自动精简线早于底层模型最大物理窗口触发。
 session-cost\tAPI Reference Cost\tAPI 参考费用\tEquivalent public API spend (reference only, not your bill).\t按公开单价折算的参考费用，并非实际订阅账单。`;
 
 const JARGON_MAP: Record<string, readonly [string, string, string, string]> = Object.fromEntries(
@@ -481,19 +608,19 @@ function jargonTipHtml(key: JargonKey): string {
     const title = tBi(te, tz);
     const body = tBi(be, bz);
     const attrs = richTipAttrs({ key: `overview:jargon:${key}`, title, body, pin: true });
-    return `<button type="button" class="jargon-tip" data-jargon="${key}"${attrs} aria-label="${esc(`${title}: ${body}`)}">?</button>`;
+    return `<button type="button" class="jargon-tip q-help-btn" data-jargon="${key}"${attrs} aria-label="${esc(`${title}: ${body}`)}">?</button>`;
 }
 
-const TIER_200K_NOTICE_EN = 'For Antigravity subscriptions, crossing 200k does NOT charge extra money or hard-truncate your conversation — it is an API reference cost & quality heads-up.';
-const TIER_200K_NOTICE_ZH = '对 Antigravity 订阅用户而言，超过 200k 不会额外扣费，也不会强制截断会话，仅作 API 参考费用与质量提醒。';
+const TIER_200K_NOTICE_EN = 'Gemini 4 is flat-priced across the entire 1M window with zero >200K tier surcharge — this tick marks a 200K long-context reference only.';
+const TIER_200K_NOTICE_ZH = 'Gemini 4 在整个 1M 窗口内统一平价，无 >200K 阶梯涨价——该刻度仅作 200K 长上下文参考线。';
 const CACHE_REUSE_PREFIX_EN = 'Real server-side Prompt Cache reuse: ';
 const CACHE_REUSE_PREFIX_ZH = '真实服务端提示词缓存复用：';
 
-const OVERVIEW_GLOSSARY_CATALOG = `Auto-Compaction Limit vs Native Ceiling\t自动压缩上限 vs 原生窗口上限\tEffective Budget triggers auto-compaction; Native Ceiling is the model's physical window.\t自动压缩上限触发旧对话总结；原生窗口上限为模型物理容量。
-200k Long-Context Tier\t200k 长上下文阶梯\tPublic API rates double above 200k input tokens. {t200e}\t公开 API 超过 200k 单价通常翻倍。{t200z}
-Prompt Cache (Warm / Partial / Cold Start)\t提示词缓存（热缓存启动 / 部分命中 / 冷启动）\t{cpe}Warm ≥70%, Partial 10%–70%, Cold <10% (first turn / >5m idle / model switch).\t{cpz}热缓存启动 ≥70%，部分命中 10%–70%，冷启动 <10%（首轮 / 闲置超 5 分钟 / 切换模型）。
-TTFT & Speed (Short Sample)\t首字延迟 (TTFT) 与生成速度（短样本）\tTTFT is wait until first token; calls <16 tokens or <0.3s show Short sample.\t首字延迟为吐字等待耗时；输出不足 16 tokens 或耗时不足 0.3s 记为短样本。
-Quota Runway\t配额续航预测\tProjects pool depletion using a 45-minute rolling burn slope.\t基于 45 分钟滚动窗口消耗斜率预估配额池能否撑到重置。
+const OVERVIEW_GLOSSARY_CATALOG = `Auto-Compact Line vs Max Capacity\t自动精简线 vs 最大容量\tAuto-Compact summarizes older turns; Max Capacity is the model's physical window.\t自动精简线触发早期对话总结；最大容量为模型物理窗口上限。
+200K Long-Context Reference\t200K 长上下文参考线\tMarks 200K prompt depth for long-context awareness. {t200e}\t标记 200K 上下文深度参考位置。{t200z}
+Prompt Cache Reuse\t上文复用（对话缓存）\t{cpe}Gemini 4 retains automatic cache well past 5m with zero false cliff alarms.\t{cpz}Gemini 4 停顿超过 5 分钟仍可自动高比例复用，不误报过期。
+First-Token Wait & Output Speed\t首字响应与生成速度\tFirst-token wait measures initial delay; calls <20 tokens or <0.3s show Short sample.\t首字响应为首次输出等待耗时；输出过短记为短样本。
+Quota Burn Pace & Forecast\t配额消耗节奏与预测\tCompares used % against elapsed cycle time (2-tone vertical tick).\t将已用比例与当前周期走过的时间刻度（双色竖线）对比。
 API Reference Cost\tAPI 参考费用\tPublic API rate estimate for value reference (not your subscription bill).\t按公开 API 单价折算的参考费用，并非实际订阅账单。`;
 
 function buildOverviewGlossaryHtml(): string {
@@ -510,7 +637,7 @@ function buildOverviewGlossaryHtml(): string {
 
 const arrow = '<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h9m-4-4 4 4-4 4"/></svg>';
 
-type MeterTone = 'default' | 'healthy' | 'warn' | 'attention';
+type MeterTone = 'default' | 'graphite' | 'healthy' | 'warn' | 'attention';
 
 function number(value: unknown, digits = 0): string {
     return usableCount(value) ? formatNumber(value, {
@@ -524,9 +651,9 @@ function metric(labelHtml: string, valueHtml: string, tip?: RichTipSpec): string
 }
 
 function contextMeterTone(percent: number): MeterTone {
-    if (percent >= 80) { return 'attention'; }
+    if (percent >= 85) { return 'attention'; }
     if (percent >= 65) { return 'warn'; }
-    return 'default';
+    return 'graphite';
 }
 
 function observationHealthTone(proj: SurfaceObservationProjection): MeterTone {
@@ -542,7 +669,7 @@ function observationHealthTone(proj: SurfaceObservationProjection): MeterTone {
     if (proj.healthStatus === 'elevated' || proj.compactionWarningLevel === 'elevated') {
         return 'warn';
     }
-    return 'default';
+    return 'graphite';
 }
 
 function buildObservationMarkersHtml(
@@ -589,11 +716,11 @@ function buildObservationMarkersHtml(
             const rem200k = proj.usedTokens !== null ? Math.max(0, mk.tokens - proj.usedTokens) : 0;
             pills.push(`<span class="overview-watermark-pill${mk.exceeded ? ' is-tier-exceeded' : ''}" data-watermark-pill="long-context-200k"${pillTip}>${
                 mk.exceeded
-                    ? tBiHtml('> 200k Tier', '已超 200k 阶梯')
-                    : `${tBiHtml('200k Tier', '200k 阶梯')} · ${esc(formatCompactTokens(rem200k))} ${tBiHtml('left', '剩余')}`
+                    ? tBiHtml('> 200K Long-Ctx Ref', '已过 200K 长上文参考线')
+                    : `${tBiHtml('200K Long-Ctx Ref', '200K 长上文参考线')} · ${esc(formatCompactTokens(rem200k))} ${tBiHtml('left', '剩余')}`
             }</span>`);
         } else if (isCompaction && proj.denominatorTokens !== null) {
-            pills.push(`<span class="overview-watermark-pill" data-watermark-pill="compaction-limit"${pillTip}>${tBiHtml('Compaction', '自动压缩上限')} ${esc(formatCompactTokens(mk.tokens))} / ${tBiHtml('Native', '原生上限')} ${esc(formatCompactTokens(proj.denominatorTokens))}</span>`);
+            pills.push(`<span class="overview-watermark-pill" data-watermark-pill="compaction-limit"${pillTip}>${tBiHtml('Auto-Compact', '自动精简线')} ${esc(formatCompactTokens(mk.tokens))} / ${tBiHtml('Max Capacity', '最大容量')} ${esc(formatCompactTokens(proj.denominatorTokens))}</span>`);
         }
     }
 
@@ -613,6 +740,7 @@ function buildObservationMarkersHtml(
 
 function buildD9SelectionBannersHtml(telemetry?: OverviewExtras): string {
     if (!telemetry) { return ''; }
+    const reg: CopyRegister = telemetry.copyRegister ?? getCopyRegister();
     const banners: string[] = [];
     if (telemetry.inspectedMemberId) {
         const node = telemetry.swarmTopology?.nodesById.get(telemetry.inspectedMemberId);
@@ -622,23 +750,26 @@ function buildD9SelectionBannersHtml(telemetry?: OverviewExtras): string {
         const measured = telemetry.observation?.subjectCascadeId === telemetry.inspectedMemberId && telemetry.observation?.usedTokens != null;
         const unavailable = !measured && telemetry.lockPendingUnavailable;
         const rootNote = telemetry.lockedRootId && !root
-            ? ` <span class="overview-d9-root-tag">${tBiHtml('Main session locked', '主会话已锁定')}</span>`
+            ? ` <span class="overview-d9-root-tag">${tBiHtml('Main chat locked', '主对话已锁定')}</span>`
             : '';
+        const inspectBannerLabel = root
+            ? `${tBiHtml('Main Chat', '主对话')}: <strong class="swarm-member-name">${esc(label)}</strong>`
+            : `<span class="swarm-member-name">${tRegHtml('lock.workerBanner', { name: label }, reg)}</span>`;
         banners.push(`<div id="swarm-inspection-banner" tabindex="-1" class="overview-d9-banner is-inspect is-sticky" role="status" data-inspect-banner="true" data-inspected-member="${esc(telemetry.inspectedMemberId)}" data-subject-kind="${root ? 'main' : 'worker'}">
-            <span class="overview-d9-banner-text"><span class="swarm-role-badge is-worker">${root ? tHtml('swarm.rootLabel') : tHtml('swarm.inspectedWorker')}</span> <strong class="swarm-member-name">${esc(label)}</strong>${rootNote}${unavailable ? ` · ${tHtml('swarm.readUnavailable')}` : ''}</span>
-            <button type="button" class="action-btn" data-action="clearInspect">${tHtml('swarm.backToMain')}</button>
+            <span class="overview-d9-banner-text">${inspectBannerLabel}${rootNote}${unavailable ? ` · ${tBiHtml('Live trajectory unavailable', '实时轨迹暂不可读')}` : ''}</span>
+            <button type="button" class="action-btn" data-action="clearInspect">${tRegHtml('lock.backToMain', undefined, reg)}</button>
         </div>`);
     }
     if (telemetry.lockPendingUnavailable && telemetry.lockedRootId && !telemetry.readableMemberIds?.has(telemetry.lockedRootId)) {
         banners.push(`<div class="overview-d9-banner is-lock-pending" role="status" data-lock-pending="true" data-locked-root="${esc(telemetry.lockedRootId ?? '')}">
-            <span class="overview-d9-banner-text"><span class="swarm-phase-badge is-warn">${tHtml('swarm.pendingUnavailable')}</span> <span>${tBiHtml('Locked root is temporarily unavailable (lock preserved).', '已锁定的主会话暂不可用（锁定锚点已保留）。')}</span></span>
+            <span class="overview-d9-banner-text"><span class="swarm-phase-badge is-warn">${tBiHtml('Pending', '等待重连')}</span> <span>${tBiHtml('Locked main chat is temporarily unavailable (lock preserved).', '已锁定的主对话暂不可用（锁定锚点已保留）。')}</span></span>
         </div>`);
     }
     if (telemetry.retargetOfferId) {
         const offerLabel = telemetry.retargetOfferTitle?.trim() || telemetry.retargetOfferId.slice(0, 8);
         banners.push(`<div class="overview-d9-banner is-retarget" role="status" data-retarget-banner="true" data-retarget-offer="${esc(telemetry.retargetOfferId)}">
-            <span class="overview-d9-banner-text">${tHtml('swarm.retargetPrompt')}: <strong class="swarm-member-name">${esc(offerLabel)}</strong></span>
-            <button type="button" class="action-btn" data-action="retargetLockedRoot" data-cascade-id="${esc(telemetry.retargetOfferId)}">${tHtml('swarm.retarget')}</button>
+            <span class="overview-d9-banner-text">${tBiHtml('Switch locked main chat to', '是否将锁定主对话切换为')}: <strong class="swarm-member-name">${esc(offerLabel)}</strong></span>
+            <button type="button" class="action-btn" data-action="retargetLockedRoot" data-cascade-id="${esc(telemetry.retargetOfferId)}">${tBiHtml('Switch Lock', '切换锁定')}</button>
         </div>`);
     }
     return banners.join('');
@@ -821,7 +952,12 @@ export function buildSwarmLiveStripHtml(
     const visible = sortedMembers.filter(m => !m.killed || m.isInspected || m.isCoordinator || m.cascadeId === options?.activeCascadeId);
     const archived = sortedMembers.filter(m => !visible.includes(m));
     const rowsHtml = renderRows(visible) + (archived.length ? `<details class="swarm-ended" id="overview-ended-${esc(swarm.rootId)}"><summary>${tBiHtml('Terminated members', '已终止成员')} (${archived.length})</summary>${renderRows(archived)}</details>` : '');
-    return `<section class="overview-swarm-strip" id="overviewSwarmStrip" data-swarm-live-strip="true" aria-labelledby="overview-swarm-heading"><div class="overview-swarm-head"><h4 id="overview-swarm-heading">${tHtml('swarm.liveTracking')} <span class="swarm-count-pill">${totalMembers}</span></h4>${partialBadgeHtml}</div>${groupCostHtml}${rowsHtml}</section>`;
+    const helperCount = Math.max(0, totalMembers - 1);
+    const reg: CopyRegister = getCopyRegister();
+    const headingTitleHtml = reg === 'technical'
+        ? tHtml('swarm.liveTracking')
+        : tRegHtml('team.header', { n: helperCount }, reg);
+    return `<section class="overview-swarm-strip" id="overviewSwarmStrip" data-swarm-live-strip="true" aria-labelledby="overview-swarm-heading"><div class="overview-swarm-head"><h4 id="overview-swarm-heading">${headingTitleHtml} <span class="swarm-count-pill">${totalMembers}</span></h4>${partialBadgeHtml}</div>${groupCostHtml}${rowsHtml}</section>`;
 }
 
 function ovSegSwitch(
@@ -838,14 +974,34 @@ function ovSegSwitch(
     return `<span class="ov-seg-switch${extraCls ? ` ${extraCls}` : ''}" role="group" data-setting-switch="${settingKey}" aria-label="${esc(ariaLabel)}">${btns}</span>`;
 }
 
-function buildCacheTtlBadgeHtml(cacheTtl: PromptCacheTtlEvaluation | null | undefined): string {
+function buildCacheTtlBadgeHtml(
+    cacheTtl: PromptCacheTtlEvaluation | null | undefined,
+    modelId?: string | null,
+    copyRegister?: CopyRegister,
+): string {
+    const reg: CopyRegister = copyRegister ?? getCopyRegister();
+    const isClaude = isClaudeFamilyModel(modelId);
     if (!cacheTtl) { return ''; }
-    let cls = 'is-unknown';
-    let labelHtml = tHtml('cache.ttl5mHeuristic');
     if (cacheTtl.shouldResetHeuristic || cacheTtl.clockAnomaly !== 'none') {
-        cls = 'is-unknown';
-        labelHtml = tHtml('cache.cause.clockJump');
-    } else if (cacheTtl.ttlEstimateState === 'warm') {
+        return `<span class="cache-ttl-badge is-unknown" data-cache-ttl-state="unknown" data-cache-ttl-source="local_ttl_heuristic">${tBiHtml('Clock jump paused idle timer', '系统休眠后暂停计时')}</span>`;
+    }
+    // Provider-aware Empirical Cache (`CC-38`): Gemini 4 uses automatic implicit LRU with zero false 5m cliff alarm!
+    if (!isClaude) {
+        const pct = cacheTtl.hasMeasuredCacheTelemetry && cacheTtl.measuredReusePct !== null
+            ? Math.round(cacheTtl.measuredReusePct)
+            : null;
+        if (pct === null) {
+            return '';
+        }
+        const remSec = typeof cacheTtl.remainingTtlSeconds === 'number' && Number.isFinite(cacheTtl.remainingTtlSeconds)
+            ? Math.max(0, 300 - Math.round(cacheTtl.remainingTtlSeconds))
+            : 60;
+        const ageLabel = remSec >= 60 ? `${Math.max(1, Math.round(remSec / 60))}m` : `${Math.max(1, remSec)}s`;
+        return `<span class="cache-ttl-badge is-warm" data-cache-ttl-state="warm" data-cache-provider="gemini">${tRegHtml('cache.gemini', { p: pct, age: ageLabel }, reg)}</span>`;
+    }
+    let cls = 'is-unknown';
+    let labelHtml = reg === 'technical' ? tHtml('cache.ttl5mHeuristic') : tBiHtml('Short-term (~5m est.)', '临时记忆（约 5 分钟）');
+    if (cacheTtl.ttlEstimateState === 'warm') {
         cls = 'is-warm';
         labelHtml = tHtml('cache.ttlWarm');
     } else if (cacheTtl.ttlEstimateState === 'cooling') {
@@ -861,16 +1017,7 @@ function buildCacheTtlBadgeHtml(cacheTtl: PromptCacheTtlEvaluation | null | unde
     const countdownText = remSec !== null && !cacheTtl.shouldResetHeuristic && cacheTtl.ttlEstimateState !== 'cold'
         ? ` · ${Math.floor(remSec / 60)}:${String(remSec % 60).padStart(2, '0')}`
         : '';
-    const tipAttrs = richTipAttrs({
-        key: 'overview:cache-ttl-5m',
-        title: t('cache.ttl5mHeuristic'),
-        body: cacheTtl.hasMeasuredCacheTelemetry && cacheTtl.measuredReusePct !== null
-            ? `${t('cache.measuredReuse')}: ${cacheTtl.measuredReusePct.toFixed(1)}%`
-            : t('cache.unreported'),
-        meta: t('cache.ttl5mHeuristic'),
-        focusable: true,
-    });
-    return `<span class="cache-ttl-badge ${cls}" data-cache-ttl-state="${esc(cacheTtl.ttlEstimateState)}" data-cache-ttl-source="local_ttl_heuristic"${remSec !== null ? ` data-ttl-remaining-sec="${remSec}"` : ''}${tipAttrs}>${labelHtml}${esc(countdownText)}</span>`;
+    return `<span class="cache-ttl-badge ${cls}" data-cache-ttl-state="${esc(cacheTtl.ttlEstimateState)}" data-cache-ttl-source="local_ttl_heuristic"${remSec !== null ? ` data-ttl-remaining-sec="${remSec}"` : ''}>${labelHtml}${esc(countdownText)}</span>`;
 }
 
 function buildHandoffV2SectionHtml(
@@ -926,18 +1073,36 @@ function buildCompactionRecoveryBriefHtml(brief: CompactionRecoveryBriefData | n
     </section>`;
 }
 
-function quotaMeterTone(percent: number): MeterTone {
-    if (percent <= 20) { return 'attention'; }
-    if (percent < 50) { return 'warn'; }
-    return 'healthy';
+/**
+ * SANROKstudio Graphite Quota Tone (`CC-38`, `CC-46`):
+ * Evaluates strictly by `usedPct = 100 - remainingPercent`:
+ * - `usedPct < 65%` (`remaining > 35%`) -> calm `'graphite'` (`--ed-chrome-fill`)
+ * - `65% <= usedPct < 85%` (`15% < remaining <= 35%`) -> `'warn'` (`--ed-warn`)
+ * - `usedPct >= 85%` (`remaining <= 15%`) -> `'attention'` (`--ed-danger`)
+ */
+function quotaMeterTone(remainingPercent: number): MeterTone {
+    const usedPct = 100 - remainingPercent;
+    if (usedPct >= 85) { return 'attention'; }
+    if (usedPct >= 65) { return 'warn'; }
+    return 'graphite';
 }
 
-function meter(label: string, value: number, spoken: string, tone: MeterTone): string {
+function meter(
+    label: string,
+    value: number,
+    spoken: string,
+    tone: MeterTone,
+    elapsedPct?: number | null,
+): string {
     const fill = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
     const toneClass = tone === 'default' ? '' : ` is-${tone}`;
+    const tickHtml =
+        typeof elapsedPct === 'number' && Number.isFinite(elapsedPct) && elapsedPct >= 0 && elapsedPct <= 100
+            ? `<i class="q-elapsed" data-elapsed-pct="${elapsedPct.toFixed(1)}" style="left:${elapsedPct.toFixed(1)}%" aria-hidden="true"></i>`
+            : '';
     return `<div class="overview-meter${toneClass}" role="meter"
         aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${fill}" aria-valuetext="${esc(spoken)}">
-        <span aria-hidden="true" style="width:${fill}%"></span>
+        <span aria-hidden="true" style="width:${fill}%"></span>${tickHtml}
     </div>`;
 }
 
@@ -1065,9 +1230,38 @@ function dualQuotaWindowHtml(
     const displayFrac = validFrac === null ? null : direction === 'used' ? 1 - validFrac : validFrac;
     const pctText = displayFrac === null ? tBi('Unknown', '未知') : formatQuotaWindowPercent(displayFrac);
     const pctHtml = unknown ? `<span class="overview-quota-unknown">${tBiHtml('Unknown', '未知')}</span>` : `<strong>${esc(pctText)}</strong>`;
+
+    // 2-Tone .q-elapsed tick + [-5%, +5%] pace deadband (`CC-46`)
+    const windowDurationMs = kind === '5h' ? 5 * 3_600_000 : 7 * 86_400_000;
+    const resetAtMs = win.resetTime ? Date.parse(win.resetTime) : Number.NaN;
+    const remMs = Number.isFinite(resetAtMs) ? resetAtMs - now : Number.NaN;
+    const elapsedPct =
+        Number.isFinite(remMs) && remMs > 0 && remMs <= windowDurationMs
+            ? Math.max(0, Math.min(100, ((windowDurationMs - remMs) / windowDurationMs) * 100))
+            : null;
+    const tickPositionPct =
+        elapsedPct !== null
+            ? direction === 'used'
+                ? elapsedPct
+                : 100 - elapsedPct
+            : null;
     const meterHtml = displayFrac === null || validFrac === null
         ? '<div class="overview-meter is-unknown" aria-hidden="true"></div>'
-        : meter(`${groupLabel} · ${labelPlain}`, displayFrac * 100, pctText, quotaMeterTone(validFrac * 100));
+        : meter(`${groupLabel} · ${labelPlain}`, displayFrac * 100, pctText, quotaMeterTone(validFrac * 100), tickPositionPct);
+
+    let paceRowHtml = '';
+    if (validFrac !== null && elapsedPct !== null && !isNarrow360) {
+        const usedPct = (1 - validFrac) * 100;
+        const delta = Math.round(usedPct - elapsedPct);
+        const reg = getCopyRegister();
+        const paceTextHtml =
+            Math.abs(delta) <= 5
+                ? tRegHtml('quota.pace.on', undefined, reg)
+                : delta < -5
+                  ? tRegHtml('quota.pace.under', { p: Math.abs(delta) }, reg)
+                  : tRegHtml('quota.pace.over', { p: delta }, reg);
+        paceRowHtml = `<p class="overview-meta q-pace-note" data-pace-delta="${delta}">${paceTextHtml}</p>`;
+    }
 
     const baseBody = `${labelPlain} · ${direction === 'used' ? tBi('Used', '已用') : tBi('Remaining', '剩余')} ${pctText}`;
     const capTip = winCap && poolCap ? buildQuotaCapTipDetails(winCap, poolCap) : null;
@@ -1089,6 +1283,7 @@ function dualQuotaWindowHtml(
             <span class="quota-dual-pct">${pctHtml}</span>
         </div>
         ${meterHtml}
+        ${paceRowHtml}
         ${capRowHtml}
         <p class="overview-meta quota-dual-reset">${formatResetDurationHtml(win.resetTime, now)}</p>
     </div>`;
@@ -1186,14 +1381,18 @@ function telemetryStrip(
         orchestratorPricingMode?: OrchestratorPricingMode;
         speedMetricMode?: SpeedMetricMode;
         cacheTtl?: PromptCacheTtlEvaluation | null;
+        copyRegister?: CopyRegister;
+        modelId?: string | null;
+        healthScoreText?: string | null;
     },
 ): string {
     const { primary, primaryScope, ttftPrimary } = snapshot;
     const speedMode: SpeedMetricMode = options?.speedMetricMode === 'e2e' ? 'e2e' : 'decode';
+    const reg: CopyRegister = options?.copyRegister ?? getCopyRegister();
 
     const speedPrimary = options?.observation ? options.observation.displaySpeedTps
         : speedMode === 'e2e' ? primary.latestEndToEndTokPerSec ?? primary.weightedEndToEndTokPerSec : snapshot.speedPrimary;
-    // 1. Speed (with sparse-sample Short sample / Waiting TTFT guard)
+    // 1. Speed (with sparse-sample Short sample / Waiting first-token guard & `词元/秒` in zh plain)
     const speedSample = options?.speedSample
         ?? primary.latestSpeedSample
         ?? (primary.latestCall
@@ -1204,6 +1403,13 @@ function telemetryStrip(
             })
             : null);
 
+    const fmtLocalizedSpeed = (tps: number | null | undefined): string => {
+        if (tps === null || tps === undefined || !Number.isFinite(tps) || tps <= 0) {
+            return '—';
+        }
+        return tReg('perf.speedUnit', { v: tps.toFixed(1) }, reg);
+    };
+
     let speedHtml: string;
     let speedClass = '';
     let speedStateAttr = '';
@@ -1211,7 +1417,7 @@ function telemetryStrip(
         const waitSuffix = typeof speedSample.waitingSeconds === 'number' && Number.isFinite(speedSample.waitingSeconds) && speedSample.waitingSeconds > 0
             ? ` (${speedSample.waitingSeconds.toFixed(1)}s)`
             : '';
-        speedHtml = `${tBiHtml('Waiting TTFT', '等待首字')}${esc(waitSuffix)}`;
+        speedHtml = `${reg === 'technical' ? tBiHtml('Waiting TTFT', '等待首字') : tBiHtml('Waiting first token', '等待首字')}${esc(waitSuffix)}`;
         speedClass = ' is-muted is-short-sample';
         speedStateAttr = ' data-speed-state="waiting-ttft"';
     } else if (!options?.observation && speedSample?.isShortSample) {
@@ -1219,21 +1425,21 @@ function telemetryStrip(
         speedClass = ' is-muted is-short-sample';
         speedStateAttr = ' data-speed-state="short-sample"';
     } else {
-        speedHtml = esc(formatSpeed(speedPrimary));
+        speedHtml = esc(fmtLocalizedSpeed(speedPrimary));
         speedClass = speedPrimary === null ? ' is-muted' : '';
     }
 
     let speedSubHtml = '';
     if (speedSample?.isShortSample && primary.weightedGenTokPerSec !== null) {
-        speedSubHtml = esc(`avg ${formatSpeed(primary.weightedGenTokPerSec)}`);
+        speedSubHtml = esc(`avg ${fmtLocalizedSpeed(primary.weightedGenTokPerSec)}`);
     } else if (primary.hasThinking && primary.weightedVisibleTokPerSec !== null) {
-        speedSubHtml = `${tBiHtml('Visible resp', '正文速度')} ${esc(formatSpeed(primary.weightedVisibleTokPerSec))}`;
+        speedSubHtml = `${tBiHtml('Visible resp', '正文速度')} ${esc(fmtLocalizedSpeed(primary.weightedVisibleTokPerSec))}`;
     } else if (
         primary.latestGenTokPerSec !== null
         && primary.weightedGenTokPerSec !== null
         && formatSpeed(primary.latestGenTokPerSec) !== formatSpeed(primary.weightedGenTokPerSec)
     ) {
-        speedSubHtml = esc(`avg ${formatSpeed(primary.weightedGenTokPerSec)}`);
+        speedSubHtml = esc(`avg ${fmtLocalizedSpeed(primary.weightedGenTokPerSec)}`);
     }
     const speedTipParts: string[] = [];
     if (speedSample?.isShortSample && speedSample.rawSpeed !== null) {
@@ -1331,11 +1537,18 @@ function telemetryStrip(
         ? tBi('Active conversation speed and prompt cache', '当前会话速度与提示词缓存')
         : tBi('Session speed and prompt cache', '会话速度与提示词缓存');
 
-    const speedModeSwitchHtml = ovSegSwitch('speedMetricMode', speedMode, t('speed.decode'), [
-        { val: 'decode', labelHtml: tBiHtml('Decode', '解码') },
-        { val: 'e2e', labelHtml: 'E2E', tip: richTipAttrs({ key: 'overview:speed:e2e-hint', title: t('speed.e2eModelCall'), body: t('speed.e2eScopeHint') }) },
+    const speedModeSwitchHtml = ovSegSwitch('speedMetricMode', speedMode, reg === 'technical' ? t('speed.decode') : tBi('Output speed mode', '速度口径'), [
+        { val: 'decode', labelHtml: reg === 'technical' ? tBiHtml('Decode', '解码') : tBiHtml('Stream', '流式') },
+        { val: 'e2e', labelHtml: reg === 'technical' ? 'E2E' : tBiHtml('Total', '全程'), tip: richTipAttrs({ key: 'overview:speed:e2e-hint', title: tBi('Full Reply Speed', '单次回复全程速度'), body: tBi('Includes first-token wait plus streaming output.', '包含首字等待与持续生成耗时。') }) },
     ], 'is-inline');
-    const cacheTtlHtml = buildCacheTtlBadgeHtml(options?.cacheTtl);
+    const cacheTtlHtml = buildCacheTtlBadgeHtml(options?.cacheTtl, options?.modelId, reg);
+    const firstTokenLabelHtml = reg === 'technical' ? tHtml('speed.ttft') : tBiHtml('First Token', '首字响应');
+    const healthCellHtml = options?.healthScoreText
+        ? `<div class="overview-telemetry-cell" data-telemetry-cell="health">
+            <span class="overview-telemetry-label">${tBiHtml('Space Health', '空间健康度')} ${renderDualLayerHelpButtonHtml('health', { instanceKey: 'ov-health' })}</span>
+            <strong class="overview-telemetry-value">${esc(options.healthScoreText)}</strong>
+        </div>`
+        : '';
 
     return `<div class="overview-telemetry-strip${costCellHtml ? ' has-cost' : ''}" data-telemetry-scope="${primaryScope}" data-speed-mode="${speedMode}" role="group" aria-label="${esc(ariaLabel)}">
         <div class="overview-telemetry-cell" data-telemetry-cell="speed"${speedTipAttrs}${speedStateAttr}>
@@ -1344,22 +1557,23 @@ function telemetryStrip(
             ${speedSubHtml ? `<span class="overview-telemetry-sub">${speedSubHtml}</span>` : ''}
         </div>
         <div class="overview-telemetry-cell" data-telemetry-cell="ttft"${ttftTipAttrs}>
-            <span class="overview-telemetry-label">${tHtml('speed.ttft')}${jargonTipHtml('ttft')}</span>
+            <span class="overview-telemetry-label">${firstTokenLabelHtml}${jargonTipHtml('ttft')}</span>
             <strong class="overview-telemetry-value${ttftClass}">${esc(ttftValue)}</strong>
             ${ttftSubHtml ? `<span class="overview-telemetry-sub">${ttftSubHtml}</span>` : ''}
         </div>
         <div class="overview-telemetry-cell" data-telemetry-cell="cache-hit"${cacheHitTipAttrs}>
-            <span class="overview-telemetry-label">${tBiHtml('Cache Hit', '缓存命中')}</span>
+            <span class="overview-telemetry-label">${tBiHtml('Cache Reuse', '上文复用')} ${renderDualLayerHelpButtonHtml('cache', { instanceKey: 'ov-cache' })}</span>
             <strong class="overview-telemetry-value${cacheHitClass}">${esc(cacheHitValue)}</strong>
             ${cacheHitSubHtml ? `<span class="overview-telemetry-sub">${cacheHitSubHtml}</span>` : ''}
             ${cacheTtlHtml}
         </div>
         <div class="overview-telemetry-cell" data-telemetry-cell="cache-saved"${savedTipAttrs}>
-            <span class="overview-telemetry-label">${tBiHtml('Cache Saved', '缓存节省')}</span>
+            <span class="overview-telemetry-label">${tBiHtml('Cache Saved', '复用节省')}</span>
             <strong class="overview-telemetry-value${savedClass}">${savedValueHtml}</strong>
             ${warmth ? `<span class="overview-telemetry-sub ${warmth.cls}">${warmth.html}</span>` : ''}
         </div>
         ${costCellHtml}
+        ${healthCellHtml}
     </div>`;
 }
 
@@ -1658,7 +1872,8 @@ export function buildContextBreakdownCard(
     });
     const quickActionsHtml = `<div class="ctx-quick-actions">
         <button type="button" class="ctx-action-btn" id="copyContextReportBtn" data-action="copyContextReport"${copyCtxTipAttrs}>${ICON.copy} <span>${tBiHtml('Copy /context Report', '复制 /context 报告')}</span></button>
-        <button type="button" class="ctx-action-btn" id="copyHandoffPromptBtn" data-action="copyHandoffPrompt"${copyHandoffTipAttrs}>${ICON.file} <span>${tBiHtml('Copy Handoff Prompt', '复制交接提示词')}</span></button>
+        <button type="button" class="ctx-action-btn" id="copyHandoffPromptBtn" data-action="copyHandoffPrompt"${copyHandoffTipAttrs}>${ICON.file} <span>${tBiHtml('Copy Handoff Brief v2', '复制交接简报 v2')}</span></button>
+        <button type="button" class="ctx-action-btn" id="copyRecoveryBriefBtn" data-action="copyRecoveryBrief">${ICON.compress} <span>${tBiHtml('Copy Recovery Brief', '复制压缩恢复摘要')}</span></button>
         <span id="ctxCopyFeedback" class="threshold-feedback" role="status"></span>
     </div>`;
 
@@ -1696,16 +1911,16 @@ function buildDualWatermarkMeterHtml(
         const leftPct = Math.max(2, Math.min(98, watermarks.longContextMarkerPctOfCompaction));
         const exceeded = watermarks.exceedsLongContextTier;
         const tierBody = exceeded
-            ? tBi(`Context (${formatCompactTokens(watermarks.contextUsed)}) crossed 200k. ${TIER_200K_NOTICE_EN}`, `当前上下文（${formatCompactTokens(watermarks.contextUsed)}）已超过 200k。${TIER_200K_NOTICE_ZH}`)
-            : tBi(`${formatCompactTokens(watermarks.tokensUntilLongContextTier ?? 0)} left before 200k. ${TIER_200K_NOTICE_EN}`, `距 200k 阶梯还剩 ${formatCompactTokens(watermarks.tokensUntilLongContextTier ?? 0)}。${TIER_200K_NOTICE_ZH}`);
-        const tierTitle = tBi('200k Long-Context Tier', '200k 长上下文阶梯');
+            ? tBi(`Context (${formatCompactTokens(watermarks.contextUsed)}) crossed 200K. ${TIER_200K_NOTICE_EN}`, `当前上下文（${formatCompactTokens(watermarks.contextUsed)}）已超过 200K。${TIER_200K_NOTICE_ZH}`)
+            : tBi(`${formatCompactTokens(watermarks.tokensUntilLongContextTier ?? 0)} left before 200K. ${TIER_200K_NOTICE_EN}`, `距 200K 长上下文参考线还剩 ${formatCompactTokens(watermarks.tokensUntilLongContextTier ?? 0)}。${TIER_200K_NOTICE_ZH}`);
+        const tierTitle = tBi('200K Long-Context Reference', '200K 长上下文参考线');
         const tickAttrs = richTipAttrs({ key: 'overview:watermark:200k-tick', title: tierTitle, body: tierBody });
         const pillAttrs = richTipAttrs({ key: 'overview:watermark:200k-pill', title: tierTitle, body: tierBody, focusable: true });
         markers.push(`<span class="overview-watermark-tick is-tier-200k${exceeded ? ' is-exceeded' : ''}" data-watermark="long-context-200k" style="left:${leftPct.toFixed(1)}%"${tickAttrs} aria-hidden="true"></span>`);
         pills.push(`<span class="overview-watermark-pill${exceeded ? ' is-tier-exceeded' : ''}" data-watermark-pill="long-context-200k"${pillAttrs}>${
             exceeded
-                ? tBiHtml('> 200k Tier', '已超 200k 阶梯')
-                : `${tBiHtml('200k Tier', '200k 阶梯')} · ${esc(formatCompactTokens(watermarks.tokensUntilLongContextTier ?? 0))} ${tBiHtml('left', '剩余')}`
+                ? tBiHtml('> 200K Long-Ctx Ref', '已过 200K 长上下文参考线')
+                : `${tBiHtml('200K Long-Ctx Ref', '200K 长上下文参考线')} · ${esc(formatCompactTokens(watermarks.tokensUntilLongContextTier ?? 0))} ${tBiHtml('left', '剩余')}`
         }</span>`);
     }
 
@@ -1796,6 +2011,9 @@ function sessionDetails(
         cacheTtlHtml?: string;
         handoffV2Html?: string;
         subjectBadgeHtml?: string;
+        copyRegister?: CopyRegister;
+        headroomTurns?: number | null;
+        compact7BarHtml?: string;
     },
 ): string {
     const obsProj = v1176?.observationProjection ?? null;
@@ -1947,11 +2165,29 @@ function sessionDetails(
             ? `<p class="overview-meta">${tBiHtml('Context measurement unavailable', '暂无上下文计量')}</p>`
             : buildDualWatermarkMeterHtml(contextLabel, reading.percent, ratio, contextMeterTone(reading.percent), v1176?.watermarks ?? null));
 
+    const reg: CopyRegister = v1176?.copyRegister ?? getCopyRegister();
     const activeBasis: ContextDisplayBasis = v1176?.contextPctBasis ?? obsProj?.requestedBasis ?? 'compaction';
-    const basisSwitchHtml = `<div class="ov-basis-row">${ovSegSwitch('contextPctBasis', activeBasis, t('context.basisCompaction'), [
-        { val: 'compaction', labelHtml: tHtml('context.basisCompaction') },
-        { val: 'native', labelHtml: tHtml('context.basisNative') },
-    ])}${v1176?.cacheTtlHtml || ''}</div>`;
+    const compCapLabel = v1176?.watermarks?.compactionLimit
+        ? formatCompactTokens(v1176.watermarks.compactionLimit)
+        : (reading.limit ? formatCompactTokens(reading.limit) : '512k');
+    const natCapLabel = v1176?.watermarks?.physicalContextWindow
+        ? formatCompactTokens(v1176.watermarks.physicalContextWindow)
+        : '1M';
+    const basisSwitchHtml = `<div class="ov-basis-row">${ovSegSwitch('contextPctBasis', activeBasis, tReg('ctx.basis.compaction', { cap: compCapLabel }, reg), [
+        { val: 'compaction', labelHtml: tRegHtml('ctx.basis.compaction', { cap: compCapLabel }, reg) },
+        { val: 'native', labelHtml: tRegHtml('ctx.basis.native', { cap: natCapLabel }, reg) },
+    ])}${renderDualLayerHelpButtonHtml('cap', { instanceKey: 'ov-cap' })}${v1176?.cacheTtlHtml || ''}</div>`;
+
+    const estHeadroomTurns =
+        v1176?.headroomTurns !== undefined && v1176.headroomTurns !== null
+            ? v1176.headroomTurns
+            : remaining && remaining.tokens > 0
+              ? Math.max(1, Math.round(remaining.tokens / Math.max(2500, Math.round((reading.used || 12000) / Math.max(1, usage.stepCount || 4)))))
+              : null;
+    const headroomHtml =
+        estHeadroomTurns !== null
+            ? ` · <span class="ov-headroom-pill" data-headroom-turns="${estHeadroomTurns}">${tRegHtml('ctx.headroom', { n: estHeadroomTurns }, reg)}</span>`
+            : '';
 
     return `<div class="overview-session"${obsAttrs}>
         ${v1176?.subjectBadgeHtml || ''}
@@ -1964,8 +2200,9 @@ function sessionDetails(
             <span class="overview-percent">${ratio}</span>
         </div>
         ${meterBlockHtml}
+        ${v1176?.compact7BarHtml || ''}
         ${remaining !== null
-            ? `<p class="overview-meta">${tBiHtml('Remaining', '可用余量')} · ${number(remaining.tokens)} ${tokenUnit}</p>` : ''}
+            ? `<p class="overview-meta">${tBiHtml('Remaining', '可用余量')} · ${number(remaining.tokens)} ${tokenUnit}${headroomHtml}</p>` : ''}
         ${v1176?.turnCacheHtml || ''}
         ${v1176?.handoffV2Html || ''}
         ${v1176?.orchestratorSplitHtml || ''}
@@ -2241,6 +2478,18 @@ export function buildOverviewTabContent(
             telemetry?.orchestratorPricingMode,
         )
         : null;
+    const copyRegister: CopyRegister = telemetry?.copyRegister ?? getCopyRegister();
+    const a11yPatternOverlay = Boolean(telemetry?.a11yPatternOverlay);
+    const hasActiveSession = Boolean(active || (obsProjection && !obsProjection.isIncomplete));
+    const healthEval = computeContextHealthScore({
+        hasActiveSession,
+        callCount: telemetryData?.primary.totalCalls ?? (active?.stepCount || 0),
+        cacheHitPct:
+            telemetryData?.primary.tokenCacheHitRate !== null && telemetryData?.primary.tokenCacheHitRate !== undefined
+                ? telemetryData.primary.tokenCacheHitRate * 100
+                : null,
+    });
+
     let telemetryHtml = telemetryData
         ? telemetryStrip(telemetryData, effectiveSessionCostUsd, telemetry?.todayCostUsd, {
             speedSample: telemetry?.speedSample,
@@ -2249,6 +2498,9 @@ export function buildOverviewTabContent(
             orchestratorPricingMode: telemetry?.orchestratorPricingMode,
             speedMetricMode,
             cacheTtl: telemetry?.cacheTtl,
+            copyRegister,
+            modelId: active?.model ?? null,
+            healthScoreText: healthEval.displayText,
         })
         : '';
     if (!telemetryHtml && connected) {
@@ -2285,7 +2537,7 @@ export function buildOverviewTabContent(
             : (activeCalls.length > 0 ? analyzeUserTurnCacheStates(activeCalls, splitOptions) : null))
         : null;
     const turnCacheHtml = buildTurnCacheSummaryHtml(resolvedTurnCache);
-    const cacheTtlHtml = !telemetryData ? buildCacheTtlBadgeHtml(telemetry?.cacheTtl) : '';
+    const cacheTtlHtml = !telemetryData ? buildCacheTtlBadgeHtml(telemetry?.cacheTtl, active?.model, copyRegister) : '';
 
     const resolvedSwarm = connected
         ? (telemetry?.swarmOverview ?? deriveSwarmOverviewFromTopology(
@@ -2391,11 +2643,74 @@ export function buildOverviewTabContent(
         </div>`
         : '';
 
+    // Compact 7+1 mineral/pattern partition strip on Overview
+    let compact7BarHtml = '';
+    if (connected && activeReading && activeReading.used !== null && activeReading.limit !== null && activeReading.limit > 0) {
+        const partSource: Record<string, number> = {};
+        if (telemetry?.partitionTokens) {
+            Object.assign(partSource, telemetry.partitionTokens);
+        } else if (telemetry?.contextBreakdown?.segments) {
+            for (const seg of telemetry.contextBreakdown.segments) {
+                partSource[seg.key] = (partSource[seg.key] || 0) + seg.tokens;
+            }
+        }
+        const miniWaffle = allocateWaffle400(partSource, activeReading.used, activeReading.limit);
+        if (miniWaffle && miniWaffle.usedTokens > 0) {
+            compact7BarHtml = `<div class="ov-7bar-wrap" data-navigate-tab="context" role="button" tabindex="0" aria-label="${esc(tReg('ctx.cta.inspect', undefined, copyRegister))}">${renderPartition7BarSvgHtml({ allocation: miniWaffle, a11yPatternOverlay, heightPx: 10 })}</div>`;
+        }
+    }
+
+    // Data-Bound Takeaway CTA Banner + D14 #ovRestoreSessionsBtn 0-session fallback
+    let takeawayBannerHtml = '';
+    if (connected) {
+        if (!active && !obsProjection) {
+            takeawayBannerHtml = renderTakeawayBannerHtml({
+                tone: 'normal',
+                summaryHtml: tBiHtml(
+                    'No active conversation selected · Space Health: —',
+                    '当前未打开活跃对话 · 空间健康度：—',
+                ),
+                ctaLabel: tBi('Browse Recent Sessions →', '恢复或查看历史会话 →'),
+                ctaTargetId: 'ovRestoreSessionsBtn',
+                ctaActionAttr: 'data-action="restoreRecentSessions" data-navigate-tab="sessions"',
+            });
+        } else {
+            const pctVal = activeReading?.percent ?? 0;
+            const tone: 'normal' | 'warn' | 'danger' =
+                pctVal >= 85 ? 'danger' : pctVal >= 65 ? 'warn' : 'normal';
+            const ctaLabel =
+                pctVal >= 85
+                    ? tReg('ctx.cta.largest', undefined, copyRegister)
+                    : tReg('ctx.cta.inspect', undefined, copyRegister);
+            const ctaAttr =
+                pctVal >= 85
+                    ? 'data-navigate-tab="context" data-action="locateLargestContextItem"'
+                    : 'data-navigate-tab="context"';
+            const summaryHtml = tBiHtml(
+                `Window fill ${pctVal.toFixed(1)}% · Space Health ${healthEval.displayText}`,
+                `当前窗口占用 ${pctVal.toFixed(1)}% · 空间健康度 ${healthEval.displayText}`,
+            );
+            takeawayBannerHtml = renderTakeawayBannerHtml({
+                tone,
+                summaryHtml,
+                ctaLabel,
+                ctaActionAttr: ctaAttr,
+            });
+        }
+    }
+
+    const isRootLocked = Boolean(telemetry?.lockedRootId || telemetry?.lockToMainAgent);
+    const lockRootControlHtml = `<span class="ov-lock-wrap"><button type="button" id="lockRootBtn" class="action-btn ov-lock-btn${isRootLocked ? ' is-active' : ''}" data-action="toggleLockToMain" aria-pressed="${isRootLocked}">${ICON.lock} <span>${tRegHtml('lock.toggle', undefined, copyRegister)}</span></button>${renderDualLayerHelpButtonHtml('rootLock', { instanceKey: 'ov-lock' })}</span>`;
+
     return `<section class="monitor-overview" data-monitor-overview data-monitor-state="${status.state}" aria-labelledby="overview-heading">
         <header class="overview-header">
-            <h2 id="overview-heading" data-overview-focus="heading" tabindex="-1">${tBiHtml('Context & quota', '上下文与配额')}</h2>
-            ${connected && plan ? `<p class="overview-meta overview-plan-pill"${planTipAttrs}>${esc(plan)}</p>` : ''}
+            <h2 id="overview-heading" data-overview-focus="heading" tabindex="-1">${tRegHtml('overview.title', undefined, copyRegister)}</h2>
+            <div class="ov-header-controls">
+                ${lockRootControlHtml}
+                ${connected && plan ? `<p class="overview-meta overview-plan-pill"${planTipAttrs}>${esc(plan)}</p>` : ''}
+            </div>
         </header>
+        ${takeawayBannerHtml}
         ${appOnboardingBannerHtml}
         ${staleBannerHtml}
         ${d9SelectionBannersHtml}
@@ -2404,13 +2719,13 @@ export function buildOverviewTabContent(
         ${connected ? `<div class="overview-grid">
             <section class="overview-context" aria-labelledby="overview-context-heading">
                 <h3 id="overview-context-heading" class="overview-section-heading"><span class="overview-state-dot" aria-hidden="true"></span><span>${statusHeadingHtml(status.state)}</span></h3>
-                ${active ? sessionDetails(active, { watermarks: resolvedWatermarks, turnCacheHtml, orchestratorSplitHtml, observationProjection: obsProjection, contextPctBasis, cacheTtlHtml, handoffV2Html, subjectBadgeHtml }) : `${emptyObservationHtml || `<p class="overview-empty">${emptyContextHtml}</p>`}${cacheTtlHtml}${turnCacheHtml}${handoffV2Html}${orchestratorSplitHtml}`}
+                ${active ? sessionDetails(active, { watermarks: resolvedWatermarks, turnCacheHtml, orchestratorSplitHtml, observationProjection: obsProjection, contextPctBasis, cacheTtlHtml, handoffV2Html, subjectBadgeHtml, copyRegister, headroomTurns: telemetry?.headroomTurns, compact7BarHtml }) : `${emptyObservationHtml || `<p class="overview-empty">${emptyContextHtml}</p>`}${cacheTtlHtml}${turnCacheHtml}${handoffV2Html}${orchestratorSplitHtml}`}
                 ${breakdownHtml}
             </section>
             ${quotaCardHtml}
         </div>
         ${telemetryHtml}
-        ${action('gm', tHtml('nav.modelCalls'))}
+        ${action('gm', tRegHtml('nav.requests', undefined, copyRegister))}
         ${swarmLiveStripHtml}
         ${glossaryHtml}` : `<div class="overview-connection">
             <h3 class="overview-section-heading"><span class="overview-state-dot" aria-hidden="true"></span><span>${statusHeadingHtml(status.state)}</span></h3>
@@ -2504,11 +2819,18 @@ export function getOverviewStyles(): string {
         .overview-reading div > span { color: var(--overview-muted); font-size: .8125rem; }
         .overview-reading, .overview-percent, .overview-quota-heading strong, .overview-metrics dd, .overview-telemetry-value, .overview-telemetry-sub { font-variant-numeric: tabular-nums lining-nums; }
         .overview-percent { font-size: .9375rem; font-weight: 600; }
-        .overview-meter { position: relative; margin: 9px 0 8px; height: 6px; border-radius: var(--ed-radius-pill, 9999px); background: var(--overview-track); overflow: hidden; }
-        .overview-meter span { display: block; height: 100%; border-radius: var(--ed-radius-pill, 9999px); background: var(--overview-fill); transition: width 260ms var(--ed-ease, cubic-bezier(0.2, 0, 0, 1)); }
-        .overview-meter.is-healthy span { background: var(--overview-good); }
+        .overview-meter { position: relative; margin: 9px 0 8px; height: 6px; border-radius: var(--ed-radius-pill, 9999px); background: var(--overview-track); overflow: visible; }
+        .overview-meter span { display: block; height: 100%; border-radius: var(--ed-radius-pill, 9999px); background: var(--ed-chrome-fill, var(--overview-fill)); transition: width 260ms var(--ed-ease, cubic-bezier(0.2, 0, 0, 1)); }
+        .overview-meter.is-graphite span { background: var(--ed-chrome-fill, var(--overview-fill)); }
+        .overview-meter.is-healthy span { background: var(--ed-chrome-fill, var(--overview-good)); }
         .overview-meter.is-warn span { background: var(--overview-warn); }
         .overview-meter.is-attention span { background: var(--overview-attention); }
+        .ov-header-controls, .ov-lock-wrap { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+        .ov-lock-btn { height: 28px; padding: 0 10px; font-size: 11.5px; gap: 5px; }
+        .ov-lock-btn.is-active { background: var(--ed-chrome-fill); color: var(--ed-cta-ink); border-color: var(--ed-chrome-fill); }
+        .ov-7bar-wrap { margin: 8px 0 6px; padding: 2px; border: 1px solid var(--overview-rule); border-radius: var(--ed-radius-xs, 4px); background: var(--ed-surface-well); cursor: pointer; }
+        .ov-headroom-pill { font-weight: 600; color: var(--ed-ink); }
+        .q-pace-note { margin-top: 2px; }
         .overview-meter.is-unknown { opacity: .75; }
         .overview-telemetry-strip {
             display: grid;

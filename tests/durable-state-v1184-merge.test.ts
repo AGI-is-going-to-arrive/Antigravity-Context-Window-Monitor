@@ -12,6 +12,8 @@ import {
     normalizeQuotaCapPersistedState,
 } from '../src/durable-state';
 import { QuotaCapEstimator } from '../src/core/quota-cap-estimator';
+import { DailyLedger } from '../src/daily-ledger';
+import { loadGeneration } from '../src/core/sharded-json-store';
 import {
     normalizeQuotaValueDisplaySettings,
     validateShowQuotaValue,
@@ -88,7 +90,7 @@ describe('v1.18.4 DurableState 3-Way Merge: Cross-Version Issue #89 Dedup, Quota
     }
 
     describe('1. Mixed v1.18.3 + v1.18.4 DailyLedger 3-Way Merge (Issue #89 Cross-Version Dedup)', () => {
-        it('deduplicates Call #1 across concurrent App v1.18.4 (exec|step) and un-reloaded IDE v1.18.3 (bare exec) while preserving Calls #2..N in both flush orders', async () => {
+        it.each(['App', 'IDE'])('deduplicates Call #1 across v1.18.4 (exec|step) and v1.18.3 (bare exec) while preserving Calls #2..N (%s flushes first)', async firstWriter => {
             const email = 'dev@example.com';
             // Un-reloaded IDE v1.18.3 only recorded Call #1 under bare `conv-1:0|exec%3Aexec-89`
             // (and omitted zero-valued thinkingTokens/cacheCreationTokens to verify numeric normalization)
@@ -140,62 +142,57 @@ describe('v1.18.4 DurableState 3-Way Merge: Cross-Version Issue #89 Dedup, Quota
                 createdAt: '2026-12-04T09:10:35.000Z',
             });
 
-            const baseLedger = { dateKey: '2026-12-04', accounts: {}, settled: [] };
+            const retiredEmail = 'retired@example.com';
+            const baseLedger = {...new DailyLedger('2026-12-04').serialize(), accounts: {
+                [retiredEmail]: makeBucketFromCalls(retiredEmail, [makeLedgerCall({callId: 'conv-old|exec%3Aold'})]),
+            }};
             const ideLedger = {
-                dateKey: '2026-12-04',
-                accounts: { [email]: makeBucketFromCalls(email, [ideCall1Legacy]) },
+                ...baseLedger,
+                accounts: { ...baseLedger.accounts, [email]: makeBucketFromCalls(email, [ideCall1Legacy]) },
                 settled: [],
             };
             const appLedger = {
-                dateKey: '2026-12-04',
+                ...baseLedger,
                 accounts: { [email]: makeBucketFromCalls(email, [appCall1Step, appCall2Step, appCall3Step]) },
                 settled: [],
             };
 
-            // Order A: IDE on disk, App local
-            const mergedIdeFirst = mergeDailyLedgerState3Way(baseLedger, ideLedger, appLedger);
-            const acctA = (mergedIdeFirst.accounts as Record<string, Record<string, unknown>>)[email];
-            expect(acctA.totalCalls).toBe(3);
-            expect(acctA.totalInputTokens).toBe(12_000 + 15_000 + 18_000);
-            expect(acctA.totalOutputTokens).toBe(400 + 600 + 800);
-            expect(acctA.totalEstimatedCost).toBeCloseTo(0.24, 6);
-            const callsA = acctA.recordedCalls as Array<Record<string, unknown>>;
-            expect(callsA).toHaveLength(3);
-            // Richer IDE surface & workspace preserved onto step-qualified Call #1 while bare ID is pruned
-            const mergedCall1 = callsA.find(c => String(c.callId).includes('step%3A1'))!;
-            expect(mergedCall1).toBeDefined();
-            expect(mergedCall1.surface).toBe('ide');
-            expect(mergedCall1.workspace).toBe('file:///workspace/ide-proj');
-            const idsA = acctA.recordedCallIds as string[];
-            expect(idsA.some(id => id === 'conv-1:0|exec%3Aexec-89' || id === 'conv-1|exec%3Aexec-89')).toBe(false);
-            expect(idsA).toHaveLength(3);
-
-            // Order B: App on disk, IDE local -> identical call count & totals
-            const mergedAppFirst = mergeDailyLedgerState3Way(baseLedger, appLedger, ideLedger);
-            const acctB = (mergedAppFirst.accounts as Record<string, Record<string, unknown>>)[email];
-            expect(acctB.totalCalls).toBe(3);
-            expect(acctB.totalInputTokens).toBe(12_000 + 15_000 + 18_000);
-            expect((acctB.recordedCalls as unknown[]).length).toBe(3);
-            expect((acctB.recordedCallIds as string[]).some(id => id.endsWith('exec%3Aexec-89'))).toBe(false);
-
-            // End-to-end via real DurableState concurrent instances on disk
-            const stateFile = makeTempStateFile('ledger-e2e.json');
-            const seed = createFastDurableState(stateFile);
-            await seed.updateGlobalWithReceipt('dailyLedgerState', baseLedger);
-            await seed.flush();
-
-            const appDs = createFastDurableState(stateFile);
-            const ideDs = createFastDurableState(stateFile);
-
-            await appDs.updateGlobalWithReceipt('dailyLedgerState', appLedger);
-            await appDs.flush();
-            await ideDs.updateGlobalWithReceipt('dailyLedgerState', ideLedger);
-            await ideDs.flush();
-
-            const persisted = createFastDurableState(stateFile).globalBucket().get<Record<string, unknown>>('dailyLedgerState', {});
-            const persistedAcct = (persisted.accounts as Record<string, Record<string, unknown>>)[email];
-            expect(persistedAcct.totalCalls).toBe(3);
-            expect(persistedAcct.totalInputTokens).toBe(45_000);
+            const [firstLedger, secondLedger] = firstWriter === 'App' ? [appLedger, ideLedger] : [ideLedger, appLedger];
+            const expectedIds = [appCall1Step, appCall2Step, appCall3Step].map(call => String(call.callId));
+            const expectedAccount = {totalCalls: 3, totalInputTokens: 45_000, totalOutputTokens: 1800};
+            const direct = mergeDailyLedgerState3Way(baseLedger, firstLedger, secondLedger);
+            const accounts = direct.accounts as Record<string, Record<string, unknown>>;
+            expect(Object.keys(accounts)).toEqual([email]);
+            expect(accounts[email]).toMatchObject(expectedAccount);
+            expect(accounts[email].totalEstimatedCost).toBeCloseTo(0.24, 6);
+            expect((accounts[email].recordedCallIds as string[]).slice().sort()).toEqual(expectedIds);
+            const calls = accounts[email].recordedCalls as Array<Record<string, unknown>>;
+            expect(calls.map(call => call.callId).sort()).toEqual(expectedIds);
+            expect(calls.find(call => call.callId === expectedIds[0])).toMatchObject({surface: 'ide', workspace: 'file:///workspace/ide-proj'});
+            const stateFile = makeTempStateFile();
+            fs.writeFileSync(stateFile, JSON.stringify({version: 1, global: {dailyLedgerState: baseLedger}, workspaces: {}}));
+            const first = createFastDurableState(stateFile);
+            const second = createFastDurableState(stateFile);
+            try {
+                const committed = {committed: true, status: 'committed', revision: 1, pendingRevision: 1, retryScheduled: false};
+                expect(await first.updateGlobalWithReceipt('dailyLedgerState', firstLedger)).toEqual(committed);
+                expect(await second.updateGlobalWithReceipt('dailyLedgerState', secondLedger)).toEqual(committed);
+                const generation = loadGeneration(path.join(path.dirname(stateFile), 'telemetry-v2'), 2);
+                expect(generation).toMatchObject({primaryOK: true, imageOK: true, receipt: {generation: 2}});
+                const reader = createFastDurableState(stateFile);
+                try {
+                    const ledger = DailyLedger.restore(reader.globalBucket().get('dailyLedgerState', null)).serialize();
+                    expect(Object.keys(ledger.accounts)).toEqual([email]);
+                    const account = ledger.accounts[email];
+                    expect(account).toMatchObject(expectedAccount);
+                    expect(account.totalEstimatedCost).toBeCloseTo(0.24, 6);
+                    expect(account.recordedCallIds.slice().sort()).toEqual(expectedIds);
+                    expect(account.recordedCalls.map(call => call.callId).sort()).toEqual(expectedIds);
+                    expect(account.recordedCalls.find(call => call.callId === expectedIds[0])).toMatchObject({surface: 'ide', workspace: 'file:///workspace/ide-proj'});
+                } finally { reader.dispose(); }
+            } finally {
+                first.dispose(); second.dispose();
+            }
         });
 
         it('deduplicates mixed v1.18.3 + v1.18.4 settled entries (both settledCalls and aggregate-only) and active-vs-settled boundaries', () => {

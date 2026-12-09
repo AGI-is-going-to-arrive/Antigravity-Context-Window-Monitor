@@ -151,7 +151,11 @@ export function resolveQuotaCapPoolForCall(
     return `model:${cleanPool.toLowerCase()}`;
 }
 
-function accountMatchesTarget(callAccount: string | undefined | null, targetAccountEmail: string): boolean {
+function accountMatchesTarget(
+    callAccount: string | undefined | null,
+    targetAccountEmail: string,
+    allowSingleAccountCliPairing = false,
+): boolean {
     const cleanTarget = targetAccountEmail.trim().toLowerCase();
     const cleanCall = typeof callAccount === 'string' ? callAccount.trim().toLowerCase() : '';
     if (!cleanTarget || cleanTarget === 'default') {
@@ -159,6 +163,9 @@ function accountMatchesTarget(callAccount: string | undefined | null, targetAcco
     }
     if (cleanTarget === UNVERIFIED_CLI_ACCOUNT_KEY) {
         return cleanCall === UNVERIFIED_CLI_ACCOUNT_KEY;
+    }
+    if (allowSingleAccountCliPairing && (cleanCall === UNVERIFIED_CLI_ACCOUNT_KEY || !cleanCall || cleanCall === 'default')) {
+        return true;
     }
     return cleanCall === cleanTarget;
 }
@@ -273,10 +280,16 @@ export function collectPoolCallsForQuotaCap(params: {
     minTimestampMs?: number;
     activeCycleStartedAtByPool?: Readonly<Record<string, number | undefined>>;
     runningCascadeIds?: ReadonlySet<string> | readonly string[];
+    /** When `1` (single verified account on host) and `!concurrentUnpairedCliActivity`, pairs same-window local CLI calls. */
+    knownAccountCount?: number;
+    concurrentUnpairedCliActivity?: boolean;
 }): Map<string, QuotaCapCallInput[]> {
     const targetEmail = (params.accountEmail || '').trim();
     const cleanTarget = targetEmail.toLowerCase();
     const isNamedTarget = Boolean(cleanTarget && cleanTarget !== 'default' && cleanTarget !== UNVERIFIED_CLI_ACCOUNT_KEY);
+    const allowSingleAccountCli = isNamedTarget
+        && params.knownAccountCount === 1
+        && params.concurrentUnpairedCliActivity !== true;
     const runningSet = params.runningCascadeIds
         ? (params.runningCascadeIds instanceof Set ? params.runningCascadeIds : new Set(params.runningCascadeIds))
         : null;
@@ -319,10 +332,12 @@ export function collectPoolCallsForQuotaCap(params: {
             : params.dailyLedger.settled;
 
         for (const bucket of activeBuckets || []) {
-            if (!accountMatchesTarget(bucket.accountEmail, targetEmail)) { continue; }
+            if (!accountMatchesTarget(bucket.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
             for (const rc of bucket.recordedCalls || []) {
-                if (isNamedTarget && rc.accountInferred === true) { continue; }
-                if (!accountMatchesTarget(rc.account || bucket.accountEmail, targetEmail)) { continue; }
+                const isSingleAcctCliCall = allowSingleAccountCli
+                    && (rc.surface === 'cli' || (rc.account || bucket.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY);
+                if (isNamedTarget && rc.accountInferred === true && !isSingleAcctCliCall) { continue; }
+                if (!accountMatchesTarget(rc.account || bucket.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
                 const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
                 if (built) {
                     const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
@@ -334,10 +349,12 @@ export function collectPoolCallsForQuotaCap(params: {
             }
         }
         for (const settled of settledEntries || []) {
-            if (!accountMatchesTarget(settled.accountEmail, targetEmail)) { continue; }
+            if (!accountMatchesTarget(settled.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
             for (const rc of settled.settledCalls || []) {
-                if (isNamedTarget && rc.accountInferred === true) { continue; }
-                if (!accountMatchesTarget(rc.account || settled.accountEmail, targetEmail)) { continue; }
+                const isSingleAcctCliCall = allowSingleAccountCli
+                    && (rc.surface === 'cli' || (rc.account || settled.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY);
+                if (isNamedTarget && rc.accountInferred === true && !isSingleAcctCliCall) { continue; }
+                if (!accountMatchesTarget(rc.account || settled.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
                 const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
                 if (built) {
                     const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
@@ -370,10 +387,12 @@ export function collectPoolCallsForQuotaCap(params: {
             for (let i = 0; i < effectiveEnd; i++) {
                 const call = conv.calls[i];
                 if (!call || isZeroUsageInFlightCall(call)) { continue; }
-                if (call.accountInferred && isNamedTarget) {
+                const isSingleAcctCliGm = allowSingleAccountCli
+                    && (call.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY;
+                if (call.accountInferred && isNamedTarget && !isSingleAcctCliGm) {
                     continue;
                 }
-                if (!accountMatchesTarget(call.accountEmail, targetEmail)) { continue; }
+                if (!accountMatchesTarget(call.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
 
                 let provenTs = extractProvenTimestampMs(call.createdAt, null);
                 if (provenTs === null) {

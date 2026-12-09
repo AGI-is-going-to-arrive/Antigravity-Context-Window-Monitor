@@ -9,6 +9,7 @@
 // quota pools supplement the catalog's provider metadata.
 
 import type { Language } from './i18n';
+import { invalidateIdePollIdentity } from './core/poll-coordinator';
 import {
     extractModelShortId,
     isPlatformModelId,
@@ -133,7 +134,9 @@ const RESPONSE_MODEL_ALIASES_CATALOG = `gemini-pro-orchestrator\tMODEL_PLACEHOLD
 gemini-pro-orchestrator-argon\tMODEL_PLACEHOLDER_M681
 gemini-pro-orchestrator-neon\tMODEL_PLACEHOLDER_M537
 gemini-flash-worker-agy\tMODEL_PLACEHOLDER_M669
+gemini-nano-banana-3\tMODEL_PLACEHOLDER_M470
 gemini-3.1-flash-image\tMODEL_PLACEHOLDER_M21
+gemini-3.1-flash-image-preview\tMODEL_PLACEHOLDER_M21
 gemini-4-neon-high\tMODEL_PLACEHOLDER_M532
 gemini-4-neon-medium\tMODEL_PLACEHOLDER_M533
 gemini-4-neon-low\tMODEL_PLACEHOLDER_M534
@@ -200,6 +203,7 @@ const MODEL_POOL_AND_NAME_CATALOG = `MODEL_PLACEHOLDER_M667\tgemini\tOrchestrato
 MODEL_PLACEHOLDER_M681\tgemini\tOrchestrator (Argon)
 MODEL_PLACEHOLDER_M537\tgemini\tOrchestrator (Neon)
 MODEL_PLACEHOLDER_M669\tgemini\tGemini 4 Hydrogen (Orchestrator)
+MODEL_PLACEHOLDER_M470\t\tNano Banana 3
 MODEL_PLACEHOLDER_M21\t\tGemini 3.1 Flash Image
 MODEL_PLACEHOLDER_M532\tgemini\tGemini 4 Neon (High)
 MODEL_PLACEHOLDER_M533\tgemini\tGemini 4 Neon (Medium)
@@ -337,6 +341,11 @@ export function guessContextLimitSpec(modelId: string): { cpLimit: number; cpThr
     if (imageSpec) {
         return mkLimitSpec(imageSpec.cpLimit, imageSpec.cpThreshold, imageSpec.maxTokens, imageSpec.supportsThinking);
     }
+    const extImageSlug = resolveKnownExternalImageSlug(modelId);
+    if (extImageSlug) {
+        const extMax = extImageSlug === 'gemini-nano-banana-2.1' ? 131072 : 65536;
+        return mkLimitSpec(0, 0, extMax, false);
+    }
     const idLower = modelId.toLowerCase();
 
     const placeholderMatch = idLower.match(/^model_placeholder_(m\d+)$/);
@@ -402,6 +411,8 @@ export function getContextLimit(
     // limit. Never apply the text-model fallback or its -1K diagnostic offset.
     const imageSpec = getImageGenerationSpec(model);
     if (imageSpec) { return imageSpec.cpLimit > 0 ? imageSpec.cpLimit : imageSpec.maxTokens; }
+    const extImageSlug = resolveKnownExternalImageSlug(model);
+    if (extImageSlug) { return extImageSlug === 'gemini-nano-banana-2.1' ? 131072 : 65536; }
     const directLimit = ownValue(DEFAULT_CONTEXT_LIMITS, model);
     if (directLimit !== undefined) { return directLimit; }
     // Resolve raw catalog/responseModel names (e.g. 'gemini-3-flash') to their
@@ -419,6 +430,7 @@ const liveCatalogSyncedIds = new Set<string>();
 
 /** Clear live checkpointer/catalog sync provenance on backend reconnect or account switch. */
 export function clearLiveModelSyncProvenance(): void {
+    invalidateIdePollIdentity();
     liveCheckpointerOverrideIds.clear();
     liveCatalogSyncedIds.clear();
 }
@@ -669,8 +681,33 @@ export function resolveModelId(modelOrDisplay: string): string | undefined {
     return undefined;
 }
 
+/**
+ * Exact allowlist of official historical/API Nano Banana & Gemini Image catalog slugs
+ * without a local `MODEL_PLACEHOLDER_*` entry. Strictly exact catalog IDs — NEVER
+ * substring `'image'` matching — so vision-only or unrelated slugs stay false.
+ */
+export const KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS: Readonly<Record<string, string>> = Object.freeze({
+    'gemini-nano-banana-2.1': 'Nano Banana 2.1',
+    'gemini-3.1-flash-lite-image': 'Gemini 3.1 Flash Lite Image',
+    'gemini-3-pro-image': 'Nano Banana Pro',
+    'gemini-3-pro-image-preview': 'Nano Banana Pro',
+    'gemini-2.5-flash-image': 'Gemini 2.5 Flash Image',
+    'gemini-2.5-flash-image-preview': 'Gemini 2.5 Flash Image',
+    'gemini-3.1-flash-image-preview': 'Gemini 3.1 Flash Image',
+});
+
+function resolveKnownExternalImageSlug(raw: string): string | null {
+    const lower = (raw || '').trim().toLowerCase();
+    if (!lower) { return null; }
+    return Object.hasOwn(KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS, lower) ? lower : null;
+}
+
 /** Format known bare multi-tier backend responseModel slugs without inventing an effort tier ID. */
 function formatKnownBareFamilySlug(clean: string): string | null {
+    const externalImageSlug = resolveKnownExternalImageSlug(clean);
+    if (externalImageSlug) {
+        return KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS[externalImageSlug];
+    }
     const g4 = clean.match(/^gemini-4-(neon|hydrogen|carbon|argon)$/i);
     if (g4) {
         const fam = g4[1].charAt(0).toUpperCase() + g4[1].slice(1).toLowerCase();
@@ -730,6 +767,8 @@ export function getModelBaseName(modelOrDisplay: string): string {
 export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     const imageSpec = getImageGenerationSpec(modelId);
     if (imageSpec) { return `image:${imageSpec.placeholderId}`; }
+    const externalImageSlug = resolveKnownExternalImageSlug(modelId);
+    if (externalImageSlug) { return `image:${externalImageSlug}`; }
     const fixedPool = ownValue(KNOWN_QUOTA_POOLS, modelId);
     if (fixedPool) {
         return fixedPool;
@@ -993,7 +1032,8 @@ export interface ModelSpec {
 }
 
 // Format per row: placeholderId \t modelId \t displayName \t provider(G|A|O) \t maxTokens \t maxOut \t budget \t think(0|1) \t cpLimit \t cpThresh \t level \t flags(I=image+noThinkCap,D=adaptive,E:<id>=exec)
-const ACTIVE_SPECS_CATALOG = `MODEL_PLACEHOLDER_M21\tgemini-3.1-flash-image\tGemini 3.1 Flash Image\tG\t65536\t65536\t0\t0\t0\t0\t\tI
+const ACTIVE_SPECS_CATALOG = `MODEL_PLACEHOLDER_M470\tgemini-nano-banana-3\tNano Banana 3\tG\t131072\t65536\t0\t0\t0\t0\t\tI
+MODEL_PLACEHOLDER_M21\tgemini-3.1-flash-image\tGemini 3.1 Flash Image\tG\t65536\t65536\t0\t0\t0\t0\t\tI
 MODEL_PLACEHOLDER_M537\tgemini-pro-orchestrator-neon\tOrchestrator (Neon)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\tE:MODEL_PLACEHOLDER_M669
 MODEL_PLACEHOLDER_M667\tgemini-pro-orchestrator\tOrchestrator (Carbon)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\tE:MODEL_PLACEHOLDER_M669
 MODEL_PLACEHOLDER_M681\tgemini-pro-orchestrator-argon\tOrchestrator (Argon)\tG\t1048576\t65536\t0\t1\t512000\t50000\t3\tE:MODEL_PLACEHOLDER_M669
@@ -1107,7 +1147,7 @@ export function updateModelSpec(placeholderId: string, spec: Partial<ModelSpec>)
     }
 }
 
-const MODEL_SPECS_ORDER_RAW = `MODEL_PLACEHOLDER_M537\nMODEL_PLACEHOLDER_M667\nMODEL_PLACEHOLDER_M681\nMODEL_PLACEHOLDER_M669\nMODEL_PLACEHOLDER_M535\nMODEL_PLACEHOLDER_M532\nMODEL_PLACEHOLDER_M533\nMODEL_PLACEHOLDER_M534\nMODEL_PLACEHOLDER_M528\nMODEL_PLACEHOLDER_M525\nMODEL_PLACEHOLDER_M526\nMODEL_PLACEHOLDER_M527\nMODEL_PLACEHOLDER_M531\nMODEL_PLACEHOLDER_M530\nMODEL_PLACEHOLDER_M578\nMODEL_PLACEHOLDER_M427\nMODEL_PLACEHOLDER_M437\nMODEL_PLACEHOLDER_M438\nMODEL_PLACEHOLDER_M417\nMODEL_PLACEHOLDER_M418\nMODEL_PLACEHOLDER_M419\nMODEL_PLACEHOLDER_M318\nMODEL_PLACEHOLDER_M319\nMODEL_PLACEHOLDER_M320\nMODEL_PLACEHOLDER_M322\nMODEL_PLACEHOLDER_M298\nMODEL_PLACEHOLDER_M299\nMODEL_PLACEHOLDER_M300\nMODEL_PLACEHOLDER_M71\nMODEL_PLACEHOLDER_M72\nMODEL_PLACEHOLDER_M73\nMODEL_PLACEHOLDER_M84\nMODEL_PLACEHOLDER_M20\nMODEL_PLACEHOLDER_M187\nMODEL_PLACEHOLDER_M198\nMODEL_PLACEHOLDER_M50\nMODEL_PLACEHOLDER_M18\nMODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\nMODEL_GOOGLE_GEMINI_2_5_FLASH\nMODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\nMODEL_PLACEHOLDER_M19\nMODEL_PLACEHOLDER_M28\nMODEL_UNSPECIFIED\nMODEL_PLACEHOLDER_M16\nMODEL_PLACEHOLDER_M36\nMODEL_PLACEHOLDER_M400\nMODEL_PLACEHOLDER_M401\nMODEL_PLACEHOLDER_M402\nMODEL_PLACEHOLDER_M403\nMODEL_PLACEHOLDER_M404\nMODEL_PLACEHOLDER_M405\nMODEL_PLACEHOLDER_M35\nMODEL_PLACEHOLDER_M26\nMODEL_OPENAI_GPT_OSS_120B_MEDIUM\nMODEL_PLACEHOLDER_M21`;
+const MODEL_SPECS_ORDER_RAW = `MODEL_PLACEHOLDER_M537\nMODEL_PLACEHOLDER_M667\nMODEL_PLACEHOLDER_M681\nMODEL_PLACEHOLDER_M669\nMODEL_PLACEHOLDER_M535\nMODEL_PLACEHOLDER_M532\nMODEL_PLACEHOLDER_M533\nMODEL_PLACEHOLDER_M534\nMODEL_PLACEHOLDER_M528\nMODEL_PLACEHOLDER_M525\nMODEL_PLACEHOLDER_M526\nMODEL_PLACEHOLDER_M527\nMODEL_PLACEHOLDER_M531\nMODEL_PLACEHOLDER_M530\nMODEL_PLACEHOLDER_M578\nMODEL_PLACEHOLDER_M427\nMODEL_PLACEHOLDER_M437\nMODEL_PLACEHOLDER_M438\nMODEL_PLACEHOLDER_M417\nMODEL_PLACEHOLDER_M418\nMODEL_PLACEHOLDER_M419\nMODEL_PLACEHOLDER_M318\nMODEL_PLACEHOLDER_M319\nMODEL_PLACEHOLDER_M320\nMODEL_PLACEHOLDER_M322\nMODEL_PLACEHOLDER_M298\nMODEL_PLACEHOLDER_M299\nMODEL_PLACEHOLDER_M300\nMODEL_PLACEHOLDER_M71\nMODEL_PLACEHOLDER_M72\nMODEL_PLACEHOLDER_M73\nMODEL_PLACEHOLDER_M84\nMODEL_PLACEHOLDER_M20\nMODEL_PLACEHOLDER_M187\nMODEL_PLACEHOLDER_M198\nMODEL_PLACEHOLDER_M50\nMODEL_PLACEHOLDER_M18\nMODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\nMODEL_GOOGLE_GEMINI_2_5_FLASH\nMODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\nMODEL_PLACEHOLDER_M19\nMODEL_PLACEHOLDER_M28\nMODEL_UNSPECIFIED\nMODEL_PLACEHOLDER_M16\nMODEL_PLACEHOLDER_M36\nMODEL_PLACEHOLDER_M400\nMODEL_PLACEHOLDER_M401\nMODEL_PLACEHOLDER_M402\nMODEL_PLACEHOLDER_M403\nMODEL_PLACEHOLDER_M404\nMODEL_PLACEHOLDER_M405\nMODEL_PLACEHOLDER_M35\nMODEL_PLACEHOLDER_M26\nMODEL_OPENAI_GPT_OSS_120B_MEDIUM\nMODEL_PLACEHOLDER_M470\nMODEL_PLACEHOLDER_M21`;
 
 export function getModelSpecs(): ModelSpec[] {
     const order = MODEL_SPECS_ORDER_RAW.split('\n');
@@ -1155,7 +1195,8 @@ function getImageGenerationSpec(identity: string): ModelSpec | undefined {
 }
 
 export function isImageGenerationModel(identity: string): boolean {
-    return !!getImageGenerationSpec(identity);
+    if (getImageGenerationSpec(identity)) { return true; }
+    return resolveKnownExternalImageSlug(identity) !== null;
 }
 
 /** Call with [] when the authenticated account/backend changes. */

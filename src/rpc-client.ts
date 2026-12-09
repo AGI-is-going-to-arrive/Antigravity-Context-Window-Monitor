@@ -2,7 +2,16 @@
 // Extracted from tracker.ts for single-responsibility.
 // Generic Connect-RPC caller for Antigravity Language Server communication.
 
-import { withTrajectoryRpcSlot } from './core/swarm-registry';
+import { trajectoryPollTick, withTrajectoryRpcSlot } from './core/swarm-registry';
+import {
+    backendPollBreaker,
+    forgetPollBackend,
+    hasPollBackend,
+    pollAuxiliaryRpc,
+    PollRpcFailure,
+    pollUserStatus,
+    type LeasedAuxiliaryEndpoint,
+} from './core/poll-coordinator';
 import * as https from 'https';
 import * as http from 'http';
 import * as zlib from 'zlib';
@@ -19,11 +28,23 @@ const REDACTION_SCAN_MAX_CHARS = 8192;
 
 /** Resolve the destination before attaching a host credential. Avoid DNS even for localhost. */
 export function resolveLoopbackRpcHostname(hostname?: string): string {
-    if (hostname === undefined || hostname === '127.0.0.1' || hostname.toLowerCase() === 'localhost') {
+    if (hostname === undefined) {
         return '127.0.0.1';
     }
-    if (hostname === '::1' || hostname === '[::1]') { return '::1'; }
+    const normalized = hostname.trim().toLowerCase().replace(/\.$/, '');
+    if (normalized === '127.0.0.1' || normalized === 'localhost') {
+        return '127.0.0.1';
+    }
+    if (normalized === '::1' || normalized === '[::1]') { return '::1'; }
     throw new Error('Language server RPC requires a loopback destination');
+}
+
+function isUnaryLeasedAuxiliaryEndpoint(
+    endpoint: string,
+): endpoint is Exclude<LeasedAuxiliaryEndpoint, 'JetboxSubscribeToState'> {
+    return endpoint === 'RetrieveUserQuotaSummary'
+        || endpoint === 'GetMendelFlags'
+        || endpoint === 'GetAvailableModels';
 }
 
 const JSON_SENSITIVE_FIELD_RE = /("(?:x-codeium-csrf-token|x-csrf-token|csrf[_-]?token|csrfToken|authorization|proxy-authorization|x-api-key|api[_-]?key|apiKey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|auth[_-]?token|authToken|client[_-]?secret|clientSecret|password|passwd|secret|token|cookie|set-cookie|private[_-]?key|privateKey)"\s*:\s*)(?:"(?:\\.|[^"\\])*"|[^,\s}\]]+)/gi;
@@ -216,11 +237,32 @@ export function rpcCall(
     signal?: AbortSignal,
     options?: RpcCallOptions,
 ): Promise<Record<string, unknown>> {
-    return withTrajectoryRpcSlot(
+    if (signal?.aborted) { return Promise.reject(new Error('RPC aborted')); }
+    const tick = trajectoryPollTick();
+    const cascade = endpoint.startsWith('GetCascadeTrajectory') && typeof body.cascadeId === 'string' ? body.cascadeId : null;
+    const wire = (upstream?: AbortSignal) => withTrajectoryRpcSlot(
         endpoint,
         timeoutMs,
-        (timeout, consumeBytes) => requestRpc(ls, endpoint, body, timeout, signal, consumeBytes, options?.maxResponseBytes),
+        (timeout, consumeBytes) => requestRpc(ls, endpoint, body, timeout, upstream, consumeBytes, options?.maxResponseBytes),
     );
+    const breaker = backendPollBreaker(ls);
+    return breaker.run(
+        tick || hasPollBackend(ls) ? cascade : null,
+        tick,
+        signal,
+        () => {
+            if (endpoint === 'GetUserStatus') {
+                return pollUserStatus(ls, body, signal, wire, timeoutMs, options?.maxResponseBytes);
+            }
+            if (isUnaryLeasedAuxiliaryEndpoint(endpoint)) {
+                return pollAuxiliaryRpc(ls, endpoint, body, signal, wire, timeoutMs, options?.maxResponseBytes);
+            }
+            return wire(signal);
+        },
+    ).catch(error => {
+        if (breaker.needsRediscovery) { forgetPollBackend(ls); }
+        throw error;
+    });
 }
 
 function requestRpc(
@@ -330,7 +372,13 @@ function requestRpc(
                     return;
                 }
                 try {
-                    safeResolve(JSON.parse(data) as Record<string, unknown>);
+                    const result = JSON.parse(data) as Record<string, unknown>;
+                    const err = result?.error;
+                    const code = result?.code ?? (err && typeof err === 'object' && 'code' in err ? err.code : undefined);
+                    if (typeof code === 'string' && code.toUpperCase() === 'UNAUTHENTICATED') {
+                        safeReject(new PollRpcFailure('UNAUTHENTICATED', 'UNAUTHENTICATED')); return;
+                    }
+                    safeResolve(result);
                 } catch {
                     const excerpt = redactRpcErrorExcerpt(data, {
                         maxLength: DEFAULT_ERROR_EXCERPT_MAX_CHARS,
@@ -437,6 +485,34 @@ export function rpcStreamFirstFrame(
     timeoutMs: number = 5000,
     signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) {
+        return Promise.reject(new Error('RPC stream aborted'));
+    }
+    const tick = trajectoryPollTick();
+    const breaker = backendPollBreaker(ls);
+    const streamWire = (upstream?: AbortSignal) => requestRpcStreamFirstFrame(ls, endpoint, body, timeoutMs, upstream);
+    return breaker.run(
+        null,
+        tick,
+        signal,
+        () => endpoint === 'JetboxSubscribeToState'
+            ? pollAuxiliaryRpc(ls, 'JetboxSubscribeToState', body, signal, streamWire, timeoutMs)
+            : streamWire(signal),
+    ).catch((error) => {
+        if (breaker.needsRediscovery) {
+            forgetPollBackend(ls);
+        }
+        throw error;
+    });
+}
+
+function requestRpcStreamFirstFrame(
+    ls: LSInfo,
+    endpoint: string,
+    body: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
         if (signal?.aborted) {
             reject(new Error('RPC stream aborted'));
@@ -535,6 +611,7 @@ export function rpcStreamFirstFrame(
                     if (!decoded.done) { return; }
                     if (decoded.endStream) {
                         const errObj = decoded.payload.error as Record<string, unknown> | undefined;
+                        const errCode = typeof errObj?.code === 'string' ? errObj.code.toUpperCase() : '';
                         const rawMsg = typeof errObj?.message === 'string'
                             ? errObj.message
                             : typeof errObj?.code === 'string'
@@ -544,6 +621,11 @@ export function rpcStreamFirstFrame(
                             maxLength: DEFAULT_ERROR_EXCERPT_MAX_CHARS,
                             knownSecrets,
                         }) || 'Empty Connect stream';
+                        if (errCode === 'UNAUTHENTICATED' || errCode === 'PERMISSION_DENIED') {
+                            safeReject(new PollRpcFailure('UNAUTHENTICATED', `RPC stream ended without data: ${msg}`));
+                            req.destroy();
+                            return;
+                        }
                         safeReject(new Error(`RPC stream ended without data: ${msg}`));
                         req.destroy();
                         return;

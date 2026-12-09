@@ -52,6 +52,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { PassThrough, Writable } from 'node:stream';
+import { sweepStaleSqliteScratchDirs } from '../src/core/sqlite-readonly';
 import {
     type AgyStatusLinePayload,
     buildStatusLineObservation,
@@ -1019,17 +1020,14 @@ describe('[cli-usage-scanner-unit]', () => {
         return out;
     }
 
-
     function pbVarint(fn: number, value: number): Buffer {
         return Buffer.from([...encodeVarint((fn << 3) | 0), ...encodeVarint(value)]);
     }
-
 
     function pbBytes(fn: number, payload: Buffer | string): Buffer {
         const buf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
         return Buffer.concat([Buffer.from([...encodeVarint((fn << 3) | 2), ...encodeVarint(buf.length)]), buf]);
     }
-
 
     function buildTestGenMetadataBlob(opts: {
         executionId?: string;
@@ -1091,7 +1089,6 @@ describe('[cli-usage-scanner-unit]', () => {
         }
         return Buffer.concat(topParts);
     }
-
 
     const tempDirs: string[] = [];
 
@@ -1289,11 +1286,28 @@ describe('[cli-usage-scanner-unit]', () => {
             const tsSec = Math.floor(new Date(2026, 10, 20, 10, 0, 0).getTime() / 1000);
             const goodBlob = buildTestGenMetadataBlob({
                 executionId: 'busy-baseline-1',
+                stepIndices: [1, 2],
                 inputTokens: 5_000,
                 outputTokens: 1_000,
+                cacheReadTokens: 2_500,
+                thinkingTokens: 300,
                 responseModel: 'gemini-4-neon',
                 createdAtSec: tsSec,
+                ttftSec: 0,
+                ttftNanos: 500_000_000,
+                streamSec: 1,
+                streamNanos: 250_000_000,
             });
+            const decodedBlob = decodeCliGenMetadataBlob(goodBlob, 'sess-proto', 0, now.getTime());
+            expect(decodedBlob).toMatchObject({
+                callId: 'busy-baseline-1',
+                responseModel: 'gemini-4-neon',
+                inputTokens: 5_000,
+                outputTokens: 1_000,
+                cacheReadTokens: 2_500,
+                thinkingTokens: 300,
+            });
+
             const busyScanner = new CliUsageScanner();
             const goodRes = busyScanner.scan({
                 cliRootDir: busyRoot,
@@ -1340,6 +1354,127 @@ describe('[cli-usage-scanner-unit]', () => {
                 expect(result.preservedLastComplete).toBe(true);
                 expect(result.days).toEqual(goodRes.days);
             }
+        });
+
+        it('distinguishes unverified/corrupt SQLite from measured JSON usage and reads real Tier 1 (live WAL) & Tier 2/3 (WAL-free) SQLite cleanly', async () => {
+            const root = makeTempDir();
+            const scanner = new CliUsageScanner();
+            fs.mkdirSync(path.join(root, 'conversations'));
+            fs.writeFileSync(path.join(root, 'conversations', 'synthetic.db'), 'not a valid sqlite database');
+            const denied = scanner.scan({ cliRootDir: root });
+            expect(denied).toMatchObject({ status: 'degraded_fallback', sqliteCalls: 0, days: [], rowsProcessed: 0 });
+            fs.mkdirSync(path.join(root, 'usage'));
+            fs.writeFileSync(path.join(root, 'usage', 'synthetic.jsonl'), JSON.stringify({
+                execution_id: 'json-only',
+                created_at: '2026-11-20T10:00:00Z',
+                model: 'test',
+                usage: { input_tokens: 17, output_tokens: 3 },
+            }));
+            const fallback = await scanner.scanAsync({ cliRootDir: root });
+            expect(fallback).toMatchObject({
+                status: 'degraded_fallback',
+                sqliteLineageStatus: 'degraded_fallback',
+                sqliteCalls: 0,
+                evidenceSources: ['json'],
+                preservedLastComplete: false,
+                days: [{ calls: 1, totalTokens: 20 }],
+            });
+
+            // Exercise real cross-platform Tier 2/3 (WAL-free ephemeral scratch copy) & Tier 1 (live WAL+SHM) when node:sqlite is available
+            let DatabaseSyncCtor: (new (p: string) => { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): unknown }; close(): void }) | null = null;
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                DatabaseSyncCtor = (require('node:sqlite') as { DatabaseSync: typeof DatabaseSyncCtor }).DatabaseSync;
+            } catch {
+                DatabaseSyncCtor = null;
+            }
+            if (!DatabaseSyncCtor) { return; }
+
+            const now = new Date(2026, 10, 20, 12, 0, 0);
+            const tsSec = Math.floor(new Date(2026, 10, 20, 9, 30, 0).getTime() / 1000);
+            const blob1 = buildTestGenMetadataBlob({
+                executionId: 'tier2-exec-1',
+                inputTokens: 4_000,
+                outputTokens: 800,
+                cacheReadTokens: 1_200,
+                responseModel: 'gemini-4-neon',
+                createdAtSec: tsSec,
+            });
+
+            // 1. Tier 2/3: WAL-free sealed .db -> copied to <appSupportDir>/ephemeral-sqlite-tmp/<uuid>, unlinked in finally
+            const tier2Root = makeTempDir('acm-tier2-');
+            const appSupportDir = makeTempDir('acm-appsupport-');
+            const tier2Conv = path.join(tier2Root, 'conversations');
+            fs.mkdirSync(tier2Conv, { recursive: true });
+            const sealedDbPath = path.join(tier2Conv, 'sealed.db');
+            const seedDb = new DatabaseSyncCtor(sealedDbPath);
+            seedDb.exec('PRAGMA journal_mode = DELETE; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+            seedDb.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, blob1);
+            seedDb.close();
+            expect(fs.readdirSync(tier2Conv)).toEqual(['sealed.db']);
+
+            const tier2Scanner = new CliUsageScanner();
+            const tier2Res = tier2Scanner.scan({ cliRootDir: tier2Root, appSupportDir, now });
+            expect(tier2Res.status).toBe('ok');
+            expect(tier2Res.sqliteLineageStatus).toBe('verified');
+            expect(tier2Res.sqliteCalls).toBe(1);
+            expect(tier2Res.days[0]).toMatchObject({ calls: 1, inputTokens: 4_000, outputTokens: 800, cacheReadTokens: 1_200 });
+            // Zero sidecar mutation in source dir, and zero leftover run dirs in ephemeral-sqlite-tmp
+            expect(fs.readdirSync(tier2Conv)).toEqual(['sealed.db']);
+            const scratchBase = path.join(appSupportDir, 'ephemeral-sqlite-tmp');
+            if (fs.existsSync(scratchBase)) {
+                expect(fs.readdirSync(scratchBase)).toEqual([]);
+            }
+            // Second scan hits (mtime, size) cache without re-opening SQLite
+            const tier2Cached = tier2Scanner.scan({ cliRootDir: tier2Root, appSupportDir, now });
+            expect(tier2Cached.cacheHits).toBe(1);
+            expect(tier2Cached.days[0].calls).toBe(1);
+
+            // 2. Orphan dead-PID scratch sweep (>60s)
+            const deadScratch = path.join(scratchBase, '11111111-1111-4111-8111-111111111111');
+            const liveScratch = path.join(scratchBase, '22222222-2222-4222-8222-222222222222');
+            fs.mkdirSync(deadScratch, { recursive: true });
+            fs.mkdirSync(liveScratch, { recursive: true });
+            const createdStaleMs = Date.now() - 120_000;
+            fs.writeFileSync(path.join(deadScratch, '.owner'), `999999999:${createdStaleMs}`);
+            fs.writeFileSync(path.join(liveScratch, '.owner'), `${process.pid}:${createdStaleMs}`);
+            expect(sweepStaleSqliteScratchDirs(appSupportDir)).toBe(1);
+            expect(fs.existsSync(deadScratch)).toBe(false);
+            expect(fs.existsSync(liveScratch)).toBe(true);
+
+            // 3. Tier 1: Live WAL (.db + .db-wal + .db-shm all pre-exist while host holds connection open)
+            const tier1Root = makeTempDir('acm-tier1-');
+            const tier1Conv = path.join(tier1Root, 'conversations');
+            fs.mkdirSync(tier1Conv, { recursive: true });
+            const liveDbPath = path.join(tier1Conv, 'live-wal.db');
+            const liveWriter = new DatabaseSyncCtor(liveDbPath);
+            try {
+                liveWriter.exec('PRAGMA journal_mode = WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+                liveWriter.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, blob1);
+                expect(fs.existsSync(`${liveDbPath}-wal`)).toBe(true);
+                expect(fs.existsSync(`${liveDbPath}-shm`)).toBe(true);
+
+                const tier1Scanner = new CliUsageScanner();
+                const tier1Res = tier1Scanner.scan({ cliRootDir: tier1Root, appSupportDir, now });
+                expect(tier1Res.status).toBe('ok');
+                expect(tier1Res.sqliteLineageStatus).toBe('verified');
+                expect(tier1Res.sqliteCalls).toBe(1);
+            } finally {
+                liveWriter.close();
+            }
+
+            // 4. Unrecovered WAL (-wal exists without -shm) fails closed per D11 (zero cross-file copy tear)
+            const tornRoot = makeTempDir('acm-torn-wal-');
+            const tornConv = path.join(tornRoot, 'conversations');
+            fs.mkdirSync(tornConv, { recursive: true });
+            const tornDbPath = path.join(tornConv, 'unrecovered.db');
+            fs.copyFileSync(sealedDbPath, tornDbPath);
+            fs.writeFileSync(`${tornDbPath}-wal`, Buffer.from('unrecovered-wal-frames'));
+            const tornRes = new CliUsageScanner().scan({ cliRootDir: tornRoot, appSupportDir, now });
+            expect(tornRes.status).toBe('degraded_fallback');
+            expect(tornRes.sqliteLineageStatus).toBe('degraded_fallback');
+            expect(tornRes.sqliteCalls).toBe(0);
+            expect(fs.existsSync(`${tornDbPath}-shm`)).toBe(false);
         });
 
         it('W1A-FIX-8 #5: decodes multibyte UTF-8 JSONL lines split across 64KB chunk boundaries without U+FFFD corruption', async () => {

@@ -38,7 +38,15 @@ import {
     switchDisplayCurrency,
 } from '../src/core/currency';
 import { getLanguage, type Language, setLanguageToState } from '../src/i18n';
-import { buildPricingTabContent, getPricingTabStyles } from '../src/pricing-panel';
+import {
+    buildCustomTariffModalHtml,
+    buildPricingTabContent,
+    computeCacheVsUncachedSummary,
+    getPricingTabStyles,
+    OFFICIAL_GEMINI_31_FLASH_IMAGE_PRICING_URL,
+    OFFICIAL_NANO_BANANA_3_PRICING_URL,
+    resolveOfficialImagePricingUrl,
+} from '../src/pricing-panel';
 import { DEFAULT_PRICING, type ModelPricing, PricingStore } from '../src/pricing-store';
 import type { GMModelStats, GMSummary } from '../src/gm-tracker';
 import { DailyStore, type DailyStoreState, type GMModelCycleStats } from '../src/daily-store';
@@ -1076,8 +1084,92 @@ describe('[image-cost-warning]', () => {
             expect(html).toContain(language === 'zh' ? '已知小计' : 'Partial total');
             expect(html).toContain('$12.00');
             expect(html).not.toContain('data-tooltip="Avg per Call"');
-            expect(html).toContain('https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-image');
+            expect(html).toContain('https://ai.google.dev/gemini-api/docs/pricing#gemini-nano-banana-3');
             expect(store.calculateCosts(gm).grandTotal).toBe(12);
+        });
+
+        it('links Nano Banana 3 by default and falls back to #gemini-3.1-flash-image only when exclusively M21 was used', () => {
+            expect(resolveOfficialImagePricingUrl()).toBe(OFFICIAL_NANO_BANANA_3_PRICING_URL);
+            expect(resolveOfficialImagePricingUrl(['MODEL_PLACEHOLDER_M470'])).toBe(OFFICIAL_NANO_BANANA_3_PRICING_URL);
+            expect(resolveOfficialImagePricingUrl(['gemini-nano-banana-3', 'gemini-3.1-flash-image'])).toBe(OFFICIAL_NANO_BANANA_3_PRICING_URL);
+            expect(resolveOfficialImagePricingUrl(['MODEL_PLACEHOLDER_M21'])).toBe(OFFICIAL_GEMINI_31_FLASH_IMAGE_PRICING_URL);
+            expect(resolveOfficialImagePricingUrl(['gemini-3.1-flash-image'])).toBe(OFFICIAL_GEMINI_31_FLASH_IMAGE_PRICING_URL);
+        });
+
+        it('reconciles Est. Cost (w/ Cache) vs Uncached List, Net cache write +X% surcharge, partial + indicator, and blank-safe tariff modal', async () => {
+            await setLanguageToState('en', state);
+            // 1. Net cache write surcharge when cache-write fees exceed cache-read discount (never "Saved -X%")
+            const surchargeSummary = computeCacheVsUncachedSummary([
+                {
+                    name: 'Claude Opus 4.6',
+                    responseModel: 'claude-opus-4-6',
+                    inputTokens: 100_000,
+                    outputTokens: 50_000,
+                    cacheTokens: 0,
+                    cacheWriteTokens: 400_000,
+                    thinkingTokens: 0,
+                    inputCost: 0.40,
+                    outputCost: 1.00,
+                    cacheCost: 0,
+                    thinkingCost: 0,
+                    totalCost: 3.90, // includes 5m/1h cache write > uncached prompt list ($2.00 + $1.00 = $3.00)
+                    pricing: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5, thinking: 20 },
+                    provenance: 'official',
+                },
+                {
+                    name: 'Unpriced Experimental',
+                    responseModel: 'exp-zero-day',
+                    inputTokens: 25_000,
+                    outputTokens: 5_000,
+                    cacheTokens: 0,
+                    thinkingTokens: 0,
+                    inputCost: 0,
+                    outputCost: 0,
+                    cacheCost: 0,
+                    thinkingCost: 0,
+                    totalCost: 0,
+                    pricing: null,
+                    provenance: 'unpriced',
+                },
+            ], { currency: 'USD', costBasis: 'with_cache' });
+
+            expect(surchargeSummary.isNetCacheWriteSurcharge).toBe(true);
+            expect(surchargeSummary.surchargePct).toBeCloseTo(30.0, 4);
+            expect(surchargeSummary.effectiveDisplay).toBe('$3.90+');
+            expect(surchargeSummary.uncachedDisplay).toBe('$3.00+');
+            expect(surchargeSummary.deltaDisplay).toContain('Net cache write +30.0%');
+            expect(surchargeSummary.deltaDisplay).not.toContain('Saved -');
+
+            // 2. Zero-evidence vs All-unpriced never fabricate $0.00
+            const noEv = computeCacheVsUncachedSummary([], { currency: 'USD' });
+            expect(noEv.allNoEvidence).toBe(true);
+            expect(noEv.shownDisplay).toBe('—');
+
+            const allUnp = computeCacheVsUncachedSummary([{
+                name: 'Unpriced Only',
+                responseModel: 'unpriced-only',
+                inputTokens: 10_000,
+                outputTokens: 2_000,
+                cacheTokens: 0,
+                thinkingTokens: 0,
+                inputCost: 0,
+                outputCost: 0,
+                cacheCost: 0,
+                thinkingCost: 0,
+                totalCost: 0,
+                pricing: null,
+                provenance: 'unpriced',
+            }], { currency: 'USD' });
+            expect(allUnp.allUnpriced).toBe(true);
+            expect(allUnp.shownDisplay).toBe('Unpriced');
+            expect(allUnp.shownDisplay).not.toContain('$0.00');
+
+            // 3. Field-by-field custom tariff modal leaves blank inputs unpriced and uses type="button" on Cancel
+            const modalHtml = buildCustomTariffModalHtml('unpriced-only', {});
+            expect(modalHtml).toContain('id="priceDialogCancelBtn"');
+            expect(modalHtml).toMatch(/<button type="button"[^>]*id="priceDialogCancelBtn"/);
+            expect(modalHtml).toContain('value=""');
+            expect(modalHtml).not.toContain('value="0"');
         });
 
         it('does not show an image-cost warning for ordinary text or image-input conversations', () => {

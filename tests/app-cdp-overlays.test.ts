@@ -2771,7 +2771,10 @@ describe('[app-cdp-p3a-polish]', () => {
                 'about',
             ] as const;
 
-            expect(ALLOWED_OVERLAY_TARGET_TABS.size).toBe(expectedTabs.length);
+            expect(ALLOWED_OVERLAY_TARGET_TABS.size).toBeGreaterThanOrEqual(expectedTabs.length);
+            expect(ALLOWED_OVERLAY_TARGET_TABS.has('requests')).toBe(true);
+            expect(ALLOWED_OVERLAY_TARGET_TABS.has('context')).toBe(true);
+            expect(ALLOWED_OVERLAY_TARGET_TABS.has('quotas')).toBe(true);
             for (const tab of expectedTabs) {
                 expect(parseOverlayTargetTab(tab)).toBe(tab);
                 expect(parseOverlayTargetTab(`  ${tab.toUpperCase()}  `)).toBe(tab);

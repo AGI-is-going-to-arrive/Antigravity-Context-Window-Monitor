@@ -41,12 +41,16 @@ export interface WebviewSavedState {
     gmAnomalyFilter?: string;
     zoomLevel?: number;
     privacyMasked?: boolean;
-    ctxVizMode?: 'bar' | 'dots';
+    ctxVizMode?: 'bar' | 'dots' | 'map' | 'grid';
     nativeHudExpanded?: boolean;
     lockedCtxCat?: string;
     calendarSelectedDate?: string;
     lastHandledOverlayTabSeq?: number;
     initialTabConsumed?: string;
+    themeMode?: string;
+    autoThemePair?: string;
+    a11yPatternOverlay?: boolean;
+    copyRegister?: 'plain' | 'technical';
     [key: string]: unknown;
 }
 
@@ -105,6 +109,8 @@ export interface WebviewClientRuntimeHandle {
         viewLang?: string;
         privacyMasked: boolean;
         mounted: boolean;
+        drawerOpen?: boolean;
+        effectiveTheme?: string;
     };
 }
 

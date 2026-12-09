@@ -13,14 +13,16 @@
  *      `agy plugin validate --strict --json` (0 findings when `agy` is installed).
  *   B. Extracted IDE VSIX: requires extracted `extension.js` with mock `vscode`,
  *      activates & deactivates cleanly with zero `node_modules` / repo files,
- *      verifies BOTH `node:sqlite` supported & unavailable fallback branches,
+ *      verifies cross-platform ephemeral read-only SQLite + JSON fallback across native,
+ *      fresh-child `--no-experimental-sqlite` / blocked-`node:sqlite`, and optional Node 20 lanes,
  *      and verifies 16-hex `ACM_BUILD_ID` presence.
  *   C. Extracted App Sidecar ZIP & tar.gz: executes extracted `main.mjs` positively
  *      loading the REAL bundled provider (`ACM_REAL_PROVIDER === true`, NEVER fallback!)
- *      in BOTH SDK adapter mode (mock `sidecar_sdk`, `getSnapshot` + `200 { unchanged: true }`)
- *      AND standalone mode (inert unpaired `/`, `401` unauthenticated `/api/snapshot`,
- *      one-time `/api/auth/pair` burning code + deleting `--pairing-file`, authenticated
- *      `/api/snapshot` + bodyless `304` on matching `If-None-Match`).
+ *      in BOTH simulated `sidecar_sdk` mode (`200` on `/`, `/full`, `/api/snapshot`,
+ *      and `/api/action` with per-panel single-use launch nonce isolation + `403` on replay/forgery)
+ *      AND standalone HTTP mode (inert unpaired `/`, `401`/`403` unauthenticated rejection,
+ *      single-use `/api/session/exchange` issuing `HttpOnly; SameSite=Strict` cookie + burning
+ *      nonce & deleting `--pairing-file`, `403` on replay, authenticated `/api/snapshot` + `304`).
  *   D. Extracted standalone `install-app-plugin.mjs`: verifies BOTH downloaded-file mode
  *      AND stdin-pipe mode (`--status --json`, `--print-cdp-guide`, `--install --local-dir`
  *      + `--no-remote-fallback` into isolated temp `HOME`), fails closed without local dir
@@ -31,11 +33,14 @@
  *      `NO_COLOR=1`, 10-currency (`CAD` -> `CA$`), and explicit `—` missing-metric markers.
  *   F. Browser bundle sanity: verifies CSP safety (`</script` escaped, zero forbidden
  *      Trusted Types constructs in CDP overlay), deterministic `buildId` content hashes,
- *      and `preload -> bridge -> client` injection order in rendered HTML.
+ *      and bridge -> client injection order on the authenticated standalone page.
  */
 
 import assert from 'node:assert/strict';
-import { APP_PLUGIN_ALLOWLIST, APP_BUNDLED_RUNTIME_FILES, requiresReleaseSize } from './package-app-plugin.mjs';
+import {
+    APP_PLUGIN_ALLOWLIST, APP_BUNDLED_RUNTIME_FILES, ARTIFACT_SIZE_CEILINGS,
+    POST_README_TRIM_SIZE_CEILINGS, RELEASE_STRICT_SIZE_CEILINGS, requiresReleaseSize,
+} from './package-app-plugin.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -52,7 +57,7 @@ import {
 } from 'node:fs';
 import * as http from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
 
@@ -60,25 +65,15 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
 const PLUGIN_NAME = 'antigravity-context-monitor';
 
-const PRE_README_TRIM_SIZE_CEILINGS = {
-    vsixUncompressedMaxBytes: 1_866_465,                 // <= 1.78 MB pre-README-trim ceiling
-    vsixCompressedMaxBytes: 532_480,                     // <= 520 KB pre-README-trim ceiling
-    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),      // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
-};
-
-const POST_README_TRIM_SIZE_CEILINGS = {
-    vsixUncompressedMaxBytes: 1_835_008,                 // <= 1.75 MB post-README-trim (+changelog) base ceiling
-    vsixCompressedMaxBytes: 527_360,                     // <= 515 KB post-README-trim (+changelog) base ceiling
-    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),      // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
-};
-
-// Calibrated v1.18.4+ release limits (accommodating QuotaCapEstimator + agy usage CLI + Issue #89 dedup);
-// strict 10-file App Sidecar allowlist and anti-bloat hygiene checks stay strictly enforced.
-const STRICT_RELEASE_SIZE_CEILINGS = {
-    vsixUncompressedMaxBytes: Math.floor(1.80 * 1024 * 1024), // <= 1.80 MB calibrated v1.18.4+ release ceiling
-    vsixCompressedMaxBytes: 680 * 1024,                       // <= 680 KB calibrated v1.18.4+ release ceiling
-    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),           // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
-};
+export function assertDistributionSizes(vsix, appZip, ceilings = RELEASE_STRICT_SIZE_CEILINGS) {
+    for (const [label, measured, limit] of [
+        ['VSIX uncompressed', vsix.uncompressedBytes, ceilings.vsixUncompressedMaxBytes],
+        ['VSIX compressed', vsix.compressedBytes, ceilings.vsixCompressedMaxBytes],
+        ['App ZIP', appZip.compressedBytes, ceilings.appZipMaxBytes],
+    ]) {
+        assert.ok(Number.isSafeInteger(measured) && measured > 0 && measured <= limit, `${label}: ${measured} B (limit ${limit} B)`);
+    }
+}
 
 const BLUEPRINT_VSIX_ESTIMATE_BYTES = {
     vsixUncompressedBytes: 1_048_576,    // 1.00 MB pre-Plan-C §4.3 blueprint estimate
@@ -290,29 +285,199 @@ function rawHttp(baseUrl, method, reqPath, options = {}) {
     });
 }
 
-function cleanChildEnv(extra = {}) {
-    const base = {};
-    for (const [k, v] of Object.entries(process.env)) {
-        if (v === undefined) { continue; }
-        if (k === 'NODE_PATH' || k === 'NODE_OPTIONS' || k.startsWith('npm_') || k.startsWith('ANTIGRAVITY_')) {
-            continue;
-        }
-        base[k] = v;
-    }
-    return { ...base, ...extra };
+function fixtureEnv(home, extra = {}) {
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const system = Object.fromEntries(['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT'].filter(key => process.env[key]).map(key => [key, process.env[key]]));
+    return { ...system, HOME: home, USERPROFILE: home, APPDATA: join(home, 'roaming'), LOCALAPPDATA: join(home, 'local'),
+        XDG_CONFIG_HOME: join(home, 'config'), XDG_DATA_HOME: join(home, 'data'), XDG_CACHE_HOME: join(home, 'cache'),
+        TMPDIR: home, TEMP: home, TMP: home, PATH: dirname(process.execPath),
+        AGY_BROWSER_ACTIVE_PORT_FILE: join(home, 'no-cdp'), ANTIGRAVITY_EXECUTABLE_DATA_DIR: join(home, 'runtime'),
+        ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: join(home, 'state-v1.json'), ANTIGRAVITY_CLI_DATA_DIR: join(home, 'cli'), ...extra };
 }
 
-function findAgyBinary() {
-    const ext = process.platform === 'win32' ? '.exe' : '';
-    const home = homedir();
-    for (const bin of ['agy', join(home, '.gemini', 'bin', `agy${ext}`), join(home, '.local', 'bin', `agy${ext}`)]) {
-        if (bin !== 'agy' && !existsSync(bin)) { continue; }
-        try {
-            execFileSync(bin, ['--version'], { stdio: 'ignore', windowsHide: true });
-            return bin;
-        } catch { /* next */ }
+export function isolateHostDiscovery(tempRoot) {
+    const preload = join(tempRoot, 'offline-artifact.cjs');
+    writeFileSync(preload, `const cp = require('node:child_process');
+const path = require('node:path');
+const deny = () => { throw Object.assign(new Error('Host discovery disabled in distribution smoke'), { code: 'EACCES' }); };
+const execFileSync = cp.execFileSync;
+cp.execFileSync = function(file, args, ...rest) {
+    if (process.platform === 'win32') {
+        const system = path.join(process.env.SystemRoot, 'System32');
+        if ((file === path.join(system, 'whoami.exe') && args?.[0] === '/user') ||
+            (file === path.join(system, 'icacls.exe') && args?.[0] === path.join(process.env.HOME, 'pairing.json'))) {
+            return execFileSync.call(this, file, args, ...rest);
+        }
     }
-    return null;
+    return deny();
+};
+for (const method of ['execFile','exec','execSync','spawn','spawnSync','fork']) cp[method] = deny;
+require('node:net').Socket.prototype.connect = deny;
+require('node:tls').connect = deny;
+globalThis.fetch = async () => deny();
+require('node:module').syncBuiltinESMExports();\n`, { flag: 'wx', mode: 0o600 });
+    return preload;
+}
+
+export function resolveNode20(home, explicitCandidate = process.env.ACM_NODE20_BINARY) {
+    const candidates = [];
+    if (explicitCandidate && explicitCandidate.trim()) {
+        candidates.push(explicitCandidate.trim());
+    } else {
+        candidates.push('node20');
+        if (process.platform !== 'win32') {
+            candidates.push('/opt/homebrew/opt/node@20/bin/node', '/usr/local/opt/node@20/bin/node');
+        }
+    }
+    const probeEnv = fixtureEnv(home, { PATH: process.env.PATH });
+    for (const candidate of candidates) {
+        const info = spawnSync(
+            candidate,
+            ['-p', 'JSON.stringify([process.release.name, process.versions.node, !!process.versions.electron, require("node:module").isBuiltin("node:sqlite"), process.execPath])'],
+            { cwd: home, env: probeEnv, encoding: 'utf8', timeout: 5_000 },
+        );
+        if (info.status !== 0 || !info.stdout) {
+            if (explicitCandidate) {
+                assert.fail(`ACM_NODE20_BINARY="${explicitCandidate}" failed to execute (exit=${info.status})`);
+            }
+            continue;
+        }
+        try {
+            const [name, version, electron, sqlite, binary] = JSON.parse(info.stdout);
+            if (name === 'node' && /^20\./.test(version) && !electron && !sqlite) {
+                return { available: true, skipped: false, label: 'node20', binary, args: [], version };
+            }
+            if (explicitCandidate) {
+                assert.fail(`Expected actual Node 20 without SQLite from ACM_NODE20_BINARY; got ${name} ${version}`);
+            }
+        } catch (err) {
+            if (explicitCandidate) { throw err; }
+        }
+    }
+    return {
+        available: false,
+        skipped: true,
+        label: 'node20',
+        reason: 'Node 20 binary not installed on this machine (set ACM_NODE20_BINARY or put node20 on PATH to enable)',
+    };
+}
+
+export async function writeSyntheticUsageFixture(home) {
+    const root = mkdtempSync(join(home, 'synthetic-cli-'));
+    const conversations = join(root, 'conversations');
+    const usage = join(root, 'usage');
+    mkdirSync(conversations, { recursive: true, mode: 0o700 });
+    mkdirSync(usage, { recursive: true, mode: 0o700 });
+    let sqliteSeeded = false;
+    try {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(join(conversations, 'fixture.db'));
+        try {
+            db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)');
+            const blob = Buffer.from([10, 16, 34, 4, 16, 42, 24, 3, 74, 8, 34, 6, 8, 128, 226, 207, 170, 6]);
+            db.prepare('INSERT INTO gen_metadata VALUES (?, ?, ?)').run(0, blob, blob.length);
+            sqliteSeeded = true;
+        } finally { db.close(); }
+    } catch {
+        writeFileSync(join(conversations, 'fixture.db'), Buffer.alloc(0), { flag: 'wx', mode: 0o600 });
+    }
+    writeFileSync(join(usage, 'fallback.jsonl'), JSON.stringify({ execution_id: 'fixture-json', created_at: new Date().toISOString(),
+        model: 'fixture', usage: { input_tokens: 7, output_tokens: 2 } }) + '\n', { flag: 'wx', mode: 0o600 });
+    return { root, sqliteSeeded };
+}
+
+export function missingSqliteLane(tempRoot) {
+    const preload = join(tempRoot, 'missing-sqlite.cjs');
+    writeFileSync(preload, `const Module = require('node:module');
+if (Module.isBuiltin('node:sqlite')) throw new Error('SQLite must be disabled at process startup');
+const load = Module._load;
+Module._load = function(request, ...args) {
+    if (request === 'node:sqlite') throw Object.assign(new Error('SQLite unavailable in smoke lane'), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' });
+    return load.call(this, request, ...args);
+};\n`, { flag: 'wx', mode: 0o600 });
+    return { available: true, skipped: false, label: 'missing-sqlite', binary: process.execPath, version: process.versions.node,
+        args: ['--no-experimental-sqlite', '--require', preload], env: { ELECTRON_RUN_AS_NODE: '1' } };
+}
+
+export async function verifyPositiveSdkRoutes(pages, apis) {
+    const boundWindows = {};
+    for (const [route, expectedPrefix] of [['/', 'sdk-aux-'], ['/full', 'sdk-sidebar-']]) {
+        const page = await pages.get(route)({});
+        assert.equal(page.status, 200, `Expected 200 on sidecar_sdk ${route}, got ${page.status}`);
+        assert.equal(page.headers['Cache-Control'], 'no-store');
+        assert.match(page.contentType, /text\/html/i);
+        assert.match(page.body, /window\.__ACM_BRIDGE__/);
+        assert.match(page.body, /__ACM_WEBVIEW_FACTORY__/);
+
+        const nonceMatch = /"([a-f0-9]{64})"/.exec(page.body);
+        assert.ok(nonceMatch, `Expected single-use 64-hex launchNonce embedded in ${route} HTML`);
+        const launchNonce = nonceMatch[1];
+
+        const exchangeRes = await apis.get('POST /api/action')({
+            command: 'exchangeLaunchNonce',
+            launchNonce,
+        });
+        assert.equal(exchangeRes.status, 200, `Expected 200 on SDK exchangeLaunchNonce for ${route}`);
+        const exchanged = JSON.parse(exchangeRes.body);
+        assert.equal(exchanged.ok, true);
+        assert.equal(exchanged.result?.paired, true);
+        assert.ok(String(exchanged.result?.boundWindowId || '').startsWith(expectedPrefix));
+        assert.match(String(exchanged.result?.sessionToken || ''), /^[a-f0-9]{64}$/);
+        boundWindows[route] = exchanged.result;
+
+        // Replay of single-use launchNonce MUST fail closed with 403
+        const replayRes = await apis.get('POST /api/action')({
+            command: 'exchangeLaunchNonce',
+            launchNonce,
+        });
+        assert.equal(replayRes.status, 403, 'Replayed SDK launchNonce must be rejected with 403');
+
+        // Authenticated per-panel GET /api/snapshot -> 200 + ETag hit -> 200 { unchanged: true }
+        const snapRes = await apis.get('GET /api/snapshot')({
+            sdkSessionToken: exchanged.result.sessionToken,
+            windowId: exchanged.result.boundWindowId,
+        });
+        assert.equal(snapRes.status, 200);
+        assert.equal(snapRes.headers['Cache-Control'], 'no-store');
+        const snapBody = JSON.parse(snapRes.body);
+        assert.equal(snapBody.unchanged, false);
+        assert.ok(typeof snapBody.hash === 'string' && snapBody.hash.length >= 8);
+        assert.ok(snapBody.snapshot && typeof snapBody.snapshot === 'object');
+
+        const cachedSnap = await apis.get('GET /api/snapshot')({
+            sdkSessionToken: exchanged.result.sessionToken,
+            windowId: exchanged.result.boundWindowId,
+            ifNoneMatch: snapBody.hash,
+        });
+        assert.equal(cachedSnap.status, 200);
+        assert.deepEqual(JSON.parse(cachedSnap.body), { unchanged: true, hash: snapBody.hash });
+
+        // Authenticated per-panel POST /api/action -> 200
+        const actionRes = await apis.get('POST /api/action')({
+            sdkSessionToken: exchanged.result.sessionToken,
+            windowId: exchanged.result.boundWindowId,
+            command: 'refresh',
+        });
+        assert.equal(actionRes.status, 200);
+        assert.equal(JSON.parse(actionRes.body).ok, true);
+    }
+
+    assert.notEqual(
+        boundWindows['/'].boundWindowId,
+        boundWindows['/full'].boundWindowId,
+        'AUX_PANE and SIDEBAR must receive distinct isolated boundWindowIds',
+    );
+
+    // Forged SDK session token or cross-window spoofing MUST fail closed with 403
+    for (const badReq of [
+        { sdkSessionToken: 'f'.repeat(64) },
+        { sdkSessionToken: boundWindows['/'].sessionToken, windowId: boundWindows['/full'].boundWindowId },
+    ]) {
+        const snapDeny = await apis.get('GET /api/snapshot')(badReq);
+        assert.equal(snapDeny.status, 403);
+        const actDeny = await apis.get('POST /api/action')({ ...badReq, command: 'getSnapshot' });
+        assert.equal(actDeny.status, 403);
+    }
 }
 
 function waitForChildExit(child, timeoutMs = 5000) {
@@ -359,6 +524,8 @@ async function runDistTests(options = {}) {
     const clientManifest = JSON.parse(readFileSync(join(REPO_ROOT, 'dist-stage', 'client', 'manifest.json'), 'utf8'));
     const ideManifest = JSON.parse(readFileSync(join(REPO_ROOT, 'dist-stage', 'ide', 'manifest.json'), 'utf8'));
     const appManifest = JSON.parse(readFileSync(join(REPO_ROOT, 'dist-stage', 'app', 'manifest.json'), 'utf8'));
+    assert.equal(ideManifest.version, version, 'Stale IDE staging manifest');
+    assert.equal(appManifest.version, version, 'Stale App staging manifest');
 
     const tempRoot = mkdtempSync(join(tmpdir(), 'acm-test-dist-'));
     const realTempRoot = realpathSync(tempRoot);
@@ -380,6 +547,19 @@ async function runDistTests(options = {}) {
     try {
         console.log(`[test:dist] Isolated out-of-repo workspace: ${realTempRoot}`);
         console.log(`[test:dist] Verifying v${version} artifacts (zero repo tree, zero node_modules)...`);
+        const defaultHome = join(tempRoot, 'home');
+        const cleanChildEnv = (extra = {}) => fixtureEnv(extra.HOME || defaultHome, extra);
+        const native = { available: true, skipped: false, label: 'native', binary: process.execPath, args: [], version: process.versions.node };
+        const node20 = resolveNode20(defaultHome);
+        const missing = missingSqliteLane(tempRoot);
+        const lanes = [native, missing, ...(node20.available ? [node20] : [])];
+        const isolation = isolateHostDiscovery(tempRoot);
+        for (const lane of lanes) { lane.args.push('--require', isolation); }
+        if (node20.available) {
+            console.log(`[test:dist] Node ${native.version} (native / SQLite disabled) and actual Node ${node20.version}`);
+        } else {
+            console.log(`[test:dist] Node ${native.version} (native + fresh-child --no-experimental-sqlite/blocked-node:sqlite); [SKIP] optional Node 20 lane (${node20.reason})`);
+        }
 
         const vsixExtractDir = join(tempRoot, 'vsix-extracted');
         const appZipExtractDir = join(tempRoot, 'app-zip-extracted');
@@ -480,39 +660,37 @@ async function runDistTests(options = {}) {
                 }
             }
 
-            // Verify size ceilings (App ZIP < 0.55 MB ALWAYS hard error; VSIX tightens after Phase 4 README trim)
-            const vsixReadmeEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/readme.md') || null;
-            const vsixIconEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/assets/icon.png') || null;
-            const readmeTrimmed = Boolean(vsixReadmeEntry && vsixReadmeEntry.size <= README_TRIMMED_THRESHOLD_BYTES);
-            const ceilings = strictSize
-                ? STRICT_RELEASE_SIZE_CEILINGS
-                : readmeTrimmed
+            // Hard v2 release byte-budget assertions (VSIX <= 696,320 B, VSIX raw <= 1,887,436 B, App Sidecar ZIP <= 713,031 B)
+            assertDistributionSizes(vsixExtracted, appZipExtracted, RELEASE_STRICT_SIZE_CEILINGS);
+            if (!strictSize) {
+                const vsixReadmeEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/readme.md') || null;
+                const vsixIconEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/assets/icon.png') || null;
+                const readmeTrimmed = Boolean(vsixReadmeEntry && vsixReadmeEntry.size <= README_TRIMMED_THRESHOLD_BYTES);
+                const legacyCeilings = readmeTrimmed
                     ? {
                         ...POST_README_TRIM_SIZE_CEILINGS,
                         vsixCompressedMaxBytes: POST_README_TRIM_SIZE_CEILINGS.vsixCompressedMaxBytes + (vsixIconEntry ? vsixIconEntry.compressedSize : 0),
                         vsixUncompressedMaxBytes: POST_README_TRIM_SIZE_CEILINGS.vsixUncompressedMaxBytes + (vsixIconEntry ? vsixIconEntry.size : 0),
                     }
-                    : PRE_README_TRIM_SIZE_CEILINGS;
-            assert.ok(
-                vsixExtracted.uncompressedBytes <= ceilings.vsixUncompressedMaxBytes,
-                `VSIX uncompressed ${vsixExtracted.uncompressedBytes} > ceiling ${ceilings.vsixUncompressedMaxBytes}`,
-            );
-            assert.ok(
-                vsixExtracted.compressedBytes <= ceilings.vsixCompressedMaxBytes,
-                `VSIX compressed ${vsixExtracted.compressedBytes} > ceiling ${ceilings.vsixCompressedMaxBytes}`,
-            );
-            assert.ok(
-                appZipExtracted.compressedBytes <= ceilings.appZipMaxBytes,
-                `App ZIP ${appZipExtracted.compressedBytes} > ceiling ${ceilings.appZipMaxBytes}`,
-            );
+                    : ARTIFACT_SIZE_CEILINGS;
+                assertDistributionSizes(vsixExtracted, appZipExtracted, {
+                    vsixUncompressedMaxBytes: Math.max(RELEASE_STRICT_SIZE_CEILINGS.vsixUncompressedMaxBytes, legacyCeilings.vsixUncompressedMaxBytes),
+                    vsixCompressedMaxBytes: Math.max(RELEASE_STRICT_SIZE_CEILINGS.vsixCompressedMaxBytes, legacyCeilings.vsixCompressedMaxBytes),
+                    appZipMaxBytes: RELEASE_STRICT_SIZE_CEILINGS.appZipMaxBytes,
+                });
+            }
 
             // Verify agy plugin validate --strict --json (0 findings) on BOTH extracted archives if agy is installed
-            const agyBin = findAgyBinary();
+            const agyEnv = cleanChildEnv({ PATH: process.env.PATH });
+            const agyName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+            const agyBin = [agyName, join(homedir(), '.gemini', 'bin', agyName), join(homedir(), '.local', 'bin', agyName)]
+                .find(bin => spawnSync(bin, ['--version'], { cwd: tempRoot, env: agyEnv, stdio: 'ignore', timeout: 5000 }).status === 0);
             if (strictSize) { assert.ok(agyBin, 'Candidate validation requires agy plugin validate'); }
             if (agyBin) {
                 for (const dir of [appZipPluginDir, appTarGzPluginDir]) {
                     const out = execFileSync(agyBin, ['plugin', 'validate', '--strict', '--json', dir], {
                         cwd: tempRoot,
+                        env: agyEnv,
                         encoding: 'utf8',
                         stdio: ['ignore', 'pipe', 'pipe'],
                         windowsHide: true,
@@ -524,8 +702,7 @@ async function runDistTests(options = {}) {
             }
         });
 
-        // ── Check B: Extracted IDE VSIX activation, node:sqlite supported & unavailable branches, buildId ──
-        await runCheck('B', 'Extracted IDE VSIX activation (mock vscode, zero node_modules, sqlite supported & unavailable, buildId)', async () => {
+        await runCheck('B', 'IDE adapter activation (simulated vscode): unverified DB contributes zero; JSON survives in all three runtimes', async () => {
             const extPkgPath = join(vsixExtractDir, 'extension', 'package.json');
             assert.ok(existsSync(extPkgPath), 'Extracted VSIX missing extension/package.json');
             const extPkg = JSON.parse(readFileSync(extPkgPath, 'utf8'));
@@ -545,9 +722,8 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 const extEntry = process.argv[2];
-const blockSqlite = process.argv[3] === 'block-sqlite';
-const fakeStorageDir = process.argv[4];
-const resultOutPath = process.argv[5];
+const fakeStorageDir = process.argv[3];
+const resultOutPath = process.argv[4];
 fs.mkdirSync(fakeStorageDir, { recursive: true });
 
 const registeredCommands = [];
@@ -610,30 +786,22 @@ const mockVscode = {
 };
 
 const origLoad = Module._load;
-const cliRoot = process.env.ANTIGRAVITY_CLI_DATA_DIR;
-const dbDir = path.join(cliRoot, 'conversations');
-const usageDir = path.join(cliRoot, 'usage');
-fs.mkdirSync(dbDir, { recursive: true });
-fs.mkdirSync(usageDir, { recursive: true });
-const fixtureDb = new (require('node:sqlite').DatabaseSync)(path.join(dbDir, 'fixture.db'));
-fixtureDb.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)');
-// ChatModel.usage { input: 42, output: 3 } plus a provider timestamp.
-const blob = Buffer.from([10, 16, 34, 4, 16, 42, 24, 3, 74, 8, 34, 6, 8, 128, 226, 207, 170, 6]);
-fixtureDb.prepare('INSERT INTO gen_metadata VALUES (?, ?, ?)').run(0, blob, blob.length);
-fixtureDb.close();
-fs.writeFileSync(path.join(usageDir, 'fallback.jsonl'), JSON.stringify({
-    execution_id: 'fixture-json', created_at: new Date().toISOString(), model: 'fixture',
-    usage: { input_tokens: 7, output_tokens: 2 },
-}));
-
 let sqliteRequests = 0;
+let sqliteOpens = 0;
+let sqliteAllReadOnly = true;
+let sqliteAllEphemeral = true;
 Module._load = function (request, parent, isMain) {
     if (request === 'vscode') { return mockVscode; }
-    if (request === 'node:sqlite') { sqliteRequests++; }
-    if (blockSqlite && request === 'node:sqlite') {
-        const err = new Error("Cannot find module 'node:sqlite'");
-        err.code = 'MODULE_NOT_FOUND';
-        throw err;
+    if (request === 'node:sqlite') {
+        sqliteRequests++;
+        const sqlite = origLoad.apply(this, arguments);
+        return { ...sqlite, DatabaseSync: new Proxy(sqlite.DatabaseSync, { construct(target, args, newTarget) {
+            sqliteOpens++;
+            const [filename, opts] = args;
+            if (!opts || opts.readOnly !== true) { sqliteAllReadOnly = false; }
+            if (!String(filename || '').includes('ephemeral-sqlite-tmp')) { sqliteAllEphemeral = false; }
+            return Reflect.construct(target, args, newTarget);
+        } }) };
     }
     return origLoad.apply(this, arguments);
 };
@@ -681,6 +849,12 @@ Module._load = function (request, parent, isMain) {
         statusBarCreated,
         scannedTokens,
         sqliteRequests,
+        sqliteOpens,
+        sqliteAllReadOnly,
+        sqliteAllEphemeral,
+        nodeVersion: process.versions.node,
+        hasSqlite: Module.isBuiltin('node:sqlite'),
+        electronAsNode: process.env.ELECTRON_RUN_AS_NODE,
     }) + '\\n', 'utf8');
     process.exit(0);
 })().catch((err) => {
@@ -689,74 +863,61 @@ Module._load = function (request, parent, isMain) {
 });
 `, 'utf8');
 
-            // 1. node:sqlite supported branch
-            const ideHome1 = join(tempRoot, 'home-ide-sqlite-ok');
-            mkdirSync(ideHome1, { recursive: true });
-            const ideOut1Path = join(ideHome1, 'probe-result.json');
-            const resSupported = spawnSync(process.execPath, [ideProbeScript, extEntryPath, 'allow-sqlite', join(ideHome1, 'storage'), ideOut1Path], {
-                cwd: tempRoot,
-                encoding: 'utf8',
-                env: cleanChildEnv({
-                    HOME: ideHome1,
-                    USERPROFILE: ideHome1,
-                    ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: join(ideHome1, 'state-v1.json'),
-                    ANTIGRAVITY_CLI_DATA_DIR: join(ideHome1, 'empty-cli'),
-                }),
-                timeout: 15_000,
-            });
-            assert.equal(resSupported.status, 0, `IDE VSIX activation failed (sqlite supported):\n${resSupported.stderr}`);
-            const out1 = JSON.parse(readFileSync(ideOut1Path, 'utf8'));
-            assert.equal(out1.ok, true);
-            assert.match(String(out1.buildId), /^[a-f0-9]{16}$/, 'IDE extension.js missing 16-hex ACM_BUILD_ID');
-            assert.equal(out1.buildId, ideManifest.buildId, 'Extracted VSIX ACM_BUILD_ID mismatch with ide manifest');
-            assert.ok(out1.statusBarCreated >= 1, 'Expected StatusBarItem creation on activation');
-            for (const cmd of [
-                'antigravity-context-monitor.showDetails',
-                'antigravity-context-monitor.refresh',
-                'antigravity-context-monitor.switchLanguage',
-                'antigravity-context-monitor.showActivityPanel',
-            ]) {
-                assert.ok(out1.commands.includes(cmd), `Missing registered command: ${cmd}`);
+            for (const lane of lanes) {
+                const home = join(tempRoot, `home-ide-${lane.label}`);
+                const output = join(home, 'probe-result.json');
+                const env = fixtureEnv(home, lane.env);
+                const seeded = await writeSyntheticUsageFixture(home);
+                env.ANTIGRAVITY_CLI_DATA_DIR = seeded.root;
+                const result = spawnSync(lane.binary, [...lane.args, ideProbeScript, extEntryPath, join(home, 'storage'), output],
+                    { cwd: tempRoot, encoding: 'utf8', env, timeout: 15_000 });
+                assert.equal(result.status, 0, `IDE ${lane.label} failed: ${result.stderr}`);
+                const probe = JSON.parse(readFileSync(output, 'utf8'));
+                assert.equal(probe.ok, true);
+                assert.equal(probe.nodeVersion, lane.version);
+                assert.equal(probe.version, version);
+                assert.match(probe.buildId, /^[a-f0-9]{16}$/);
+                assert.equal(probe.buildId, ideManifest.buildId);
+                if (lane === missing) {
+                    assert.equal(probe.hasSqlite, false);
+                    assert.equal(probe.electronAsNode, '1');
+                    assert.ok(probe.sqliteRequests > 0, `SQLite capability not exercised: ${lane.label}`);
+                    assert.equal(probe.sqliteOpens, 0);
+                    assert.equal(probe.scannedTokens, 9, 'Missing-SQLite fallback lane must gracefully preserve JSON usage');
+                } else if (lane.label === 'node20') {
+                    assert.equal(probe.hasSqlite, false);
+                    assert.equal(probe.sqliteOpens, 0);
+                    assert.equal(probe.scannedTokens, 9, 'Node 20 lane must gracefully preserve JSON usage');
+                } else {
+                    assert.equal(probe.sqliteAllReadOnly, true, 'All SQLite opens must pass readOnly: true');
+                    assert.equal(probe.sqliteAllEphemeral, true, 'WAL-free SQLite opens must use private ephemeral-sqlite-tmp copy');
+                    if (probe.hasSqlite && seeded.sqliteSeeded) {
+                        assert.ok(probe.sqliteOpens >= 1, 'Expected ephemeral read-only SQLite open on native lane');
+                        assert.equal(probe.scannedTokens, 54, 'Expected 45 SQLite tokens + 9 JSON tokens on native lane');
+                    } else {
+                        assert.equal(probe.scannedTokens, 9);
+                    }
+                }
+                assert.ok(probe.statusBarCreated >= 1);
+                for (const cmd of ['showDetails', 'refresh', 'switchLanguage', 'showActivityPanel']) {
+                    assert.ok(probe.commands.includes(`antigravity-context-monitor.${cmd}`), `Missing registered command: ${cmd}`);
+                }
             }
-            assert.ok(out1.sqliteRequests > 0, 'Packaged CLI scanner did not load SQLite');
-            assert.equal(out1.scannedTokens, 54, 'Expected tokens from both SQLite and JSONL');
-
-            // 2. node:sqlite unavailable fallback branch
-            const ideHome2 = join(tempRoot, 'home-ide-sqlite-unavail');
-            mkdirSync(ideHome2, { recursive: true });
-            const ideOut2Path = join(ideHome2, 'probe-result.json');
-            const resUnavailable = spawnSync(process.execPath, [ideProbeScript, extEntryPath, 'block-sqlite', join(ideHome2, 'storage'), ideOut2Path], {
-                cwd: tempRoot,
-                encoding: 'utf8',
-                env: cleanChildEnv({
-                    HOME: ideHome2,
-                    USERPROFILE: ideHome2,
-                    ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: join(ideHome2, 'state-v1.json'),
-                    ANTIGRAVITY_CLI_DATA_DIR: join(ideHome2, 'empty-cli'),
-                }),
-                timeout: 15_000,
-            });
-            assert.equal(resUnavailable.status, 0, `IDE VSIX activation failed (sqlite unavailable fallback):\n${resUnavailable.stderr}`);
-            const out2 = JSON.parse(readFileSync(ideOut2Path, 'utf8'));
-            assert.equal(out2.ok, true);
-            assert.equal(out2.buildId, ideManifest.buildId);
-            assert.ok(out2.sqliteRequests > 0, 'SQLite-unavailable branch did not exercise the scanner');
-            assert.equal(out2.scannedTokens, 9, 'Expected JSONL usage with SQLite unavailable');
-            assert.ok(out2.commands.includes('antigravity-context-monitor.showDetails'));
         });
 
         // ── Check C: Extracted App Sidecar ZIP & tar.gz (Real Provider + SDK Adapter + Standalone) ──
-        let renderedAppHtmlFromSdk = '';
-        await runCheck('C', 'Extracted App Sidecar ZIP & tar.gz (ACM_REAL_PROVIDER, SDK adapter 200 unchanged, Standalone pairing + 401 + bodyless 304)', async () => {
+        let renderedStandaloneHtml = '';
+        await runCheck('C', 'Extracted App runtime: positive HTTP 200 sidecar_sdk routes (/, /full, /api/snapshot, /api/action) + standalone launch nonce exchange & 403 rejection', async () => {
             const probeDir = join(tempRoot, 'probes');
             mkdirSync(probeDir, { recursive: true });
 
             // Write mock `sidecar_sdk` ESM hook strictly inside tempRoot (zero repo files)
-            const sdkHookRegisterPath = join(probeDir, 'register-mock-sdk.mjs');
             const mockSdkModulePath = join(probeDir, 'mock-sidecar-sdk.mjs');
 
             writeFileSync(mockSdkModulePath, `
 import { writeFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+${verifyPositiveSdkRoutes.toString()}
 
 export class Response {
     constructor(body, init = {}) {
@@ -776,67 +937,50 @@ export class SidecarApp {
     api(route, handler, method = 'GET') { this.apis.set(method.toUpperCase() + ' ' + route, handler); }
     async close() {}
     async run() {
-        const healthHandler = this.apis.get('GET /api/health');
-        const snapHandler = this.apis.get('GET /api/snapshot');
-        const auxHandler = this.pages.get('/');
-        const fullHandler = this.pages.get('/full');
-        if (!healthHandler || !snapHandler || !auxHandler || !fullHandler) {
-            throw new Error('SidecarApp missing expected routes');
-        }
-        const health = await healthHandler();
-        const snap1Res = await snapHandler({});
-        const snap1Body = JSON.parse(snap1Res.body);
-        const snap2Res = await snapHandler({ etag: snap1Body.hash });
-        const snap2Body = JSON.parse(snap2Res.body);
-        const auxRes = await auxHandler();
-        const fullRes = await fullHandler();
+        const healthResponse = await this.apis.get('GET /api/health')();
+        assert.equal(healthResponse.status, 200);
+        const health = JSON.parse(healthResponse.body);
+        await verifyPositiveSdkRoutes(this.pages, this.apis);
 
         writeFileSync(process.env.ACM_DIST_SDK_OUT, JSON.stringify({
             ok: true,
             health,
             pageRoutes: [...this.pages.keys()].sort(),
-            snap1Status: snap1Res.status,
-            snap1Unchanged: snap1Body.unchanged,
-            snap1Hash: snap1Body.hash,
-            hasTabs: Boolean(snap1Body.snapshot && snap1Body.snapshot.tabs),
-            snap2Status: snap2Res.status,
-            snap2Unchanged: snap2Body.unchanged,
-            auxStatus: auxRes.status,
-            fullStatus: fullRes.status,
-            auxHtml: auxRes.body,
         }) + '\\n', 'utf8');
         process.exit(0);
     }
 }
 `, 'utf8');
 
-            writeFileSync(sdkHookRegisterPath, `
-import { registerHooks } from 'node:module';
-registerHooks({
-    resolve(specifier, context, nextResolve) {
+            const loader = join(probeDir, 'mock-sdk-loader.mjs');
+            writeFileSync(loader, `
+    export function resolve(specifier, context, nextResolve) {
         if (specifier === 'sidecar_sdk') {
             return { url: ${JSON.stringify(pathToFileURL(mockSdkModulePath).href)}, shortCircuit: true };
         }
         return nextResolve(specifier, context);
-    },
-});
+    }
 `, 'utf8');
 
-            for (const [label, pluginRoot] of [
-                ['ZIP', appZipPluginDir],
-                ['tar.gz', appTarGzPluginDir],
-            ]) {
+            const appLanes = [
+                ['ZIP', appZipPluginDir, native],
+                ['tar.gz', appTarGzPluginDir, native],
+                ...(node20.available ? [['ZIP-node20', appZipPluginDir, node20]] : []),
+                ['ZIP-missing-sqlite', appZipPluginDir, missing],
+            ];
+            for (const [label, pluginRoot, lane] of appLanes) {
                 // 1. Positive real-provider verification on extracted runtime/out/app/sidecar-runtime.js
                 const runtimePkg = JSON.parse(readFileSync(join(pluginRoot, 'sidecars', 'context_monitor', 'runtime', 'package.json'), 'utf8'));
+                assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, version);
                 assert.equal(runtimePkg.bundled, true, `${label}: runtime/package.json must mark bundled=true`);
                 assert.equal(runtimePkg.version, version, `${label}: runtime/package.json version mismatch`);
                 assert.equal(runtimePkg.buildId, appManifest.buildId, `${label}: runtime/package.json buildId mismatch`);
 
                 const realCheck = spawnSync(
-                    process.execPath,
-                    ['-e', `const m = require(process.argv[1]); console.log(JSON.stringify({ real: m.ACM_REAL_PROVIDER, buildId: m.ACM_BUILD_ID, hasFactory: typeof m.createSidecarRuntimeProvider === 'function' }));`,
+                    lane.binary,
+                    [...lane.args, '-e', `const m = require(process.argv[1]); console.log(JSON.stringify({ real: m.ACM_REAL_PROVIDER, buildId: m.ACM_BUILD_ID, hasFactory: typeof m.createSidecarRuntimeProvider === 'function' }));`,
                         join(pluginRoot, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', 'sidecar-runtime.js')],
-                    { cwd: tempRoot, encoding: 'utf8', env: cleanChildEnv() },
+                    { cwd: tempRoot, encoding: 'utf8', env: cleanChildEnv(lane.env), timeout: 10_000 },
                 );
                 assert.equal(realCheck.status, 0, `${label}: loading sidecar-runtime.js failed: ${realCheck.stderr}`);
                 const realInfo = JSON.parse(realCheck.stdout.trim());
@@ -850,12 +994,13 @@ registerHooks({
                 const sdkOutPath = join(sdkHome, 'sdk-result.json');
                 const mainMjs = join(pluginRoot, 'sidecars', 'context_monitor', 'main.mjs');
                 const sdkProc = spawnSync(
-                    process.execPath,
-                    ['--import', pathToFileURL(sdkHookRegisterPath).href, mainMjs],
+                    lane.binary,
+                    [...lane.args, '--experimental-loader', pathToFileURL(loader).href, mainMjs],
                     {
                         cwd: tempRoot,
                         encoding: 'utf8',
                         env: cleanChildEnv({
+                            ...lane.env,
                             HOME: sdkHome,
                             USERPROFILE: sdkHome,
                             ACM_DIST_SDK_OUT: sdkOutPath,
@@ -875,27 +1020,18 @@ registerHooks({
                 assert.equal(sdkOut.health.ok, true);
                 assert.equal(sdkOut.health.version, version);
                 assert.equal(sdkOut.health.buildId, appManifest.buildId);
-                assert.equal(sdkOut.snap1Status, 200);
-                assert.equal(sdkOut.snap1Unchanged, false);
-                assert.ok(sdkOut.snap1Hash && sdkOut.hasTabs, `${label} SDK snapshot missing hash/tabs`);
-                assert.equal(sdkOut.snap2Status, 200, `${label} SDK unchanged response must be 200`);
-                assert.equal(sdkOut.snap2Unchanged, true, `${label} SDK unchanged response must return { unchanged: true }`);
-                assert.equal(sdkOut.auxStatus, 200);
-                assert.equal(sdkOut.fullStatus, 200);
-                if (!renderedAppHtmlFromSdk) {
-                    renderedAppHtmlFromSdk = sdkOut.auxHtml;
-                }
 
                 // 3. Standalone mode via extracted main.mjs
                 const standHome = join(tempRoot, `home-standalone-${label.replace('.', '')}`);
                 mkdirSync(standHome, { recursive: true });
                 const pairingFile = join(standHome, 'pairing.json');
                 const child = spawn(
-                    process.execPath,
-                    [mainMjs, '--standalone-port=0', '--print-url', `--pairing-file=${pairingFile}`],
+                    lane.binary,
+                    [...lane.args, mainMjs, '--standalone-port=0', '--print-url', `--pairing-file=${pairingFile}`],
                     {
                         cwd: tempRoot,
                         env: cleanChildEnv({
+                            ...lane.env,
                             HOME: standHome,
                             USERPROFILE: standHome,
                             ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: join(standHome, 'state-v1.json'),
@@ -952,27 +1088,40 @@ registerHooks({
                     assert.ok(unpairedPage.text.includes('acmPairingForm'), `${label} unpaired / missing pairing form`);
                     assert.ok(!unpairedPage.text.includes(pairingCode), `${label} unpaired / leaked pairingCode`);
 
-                    // Unauthenticated GET /api/snapshot -> 401
+                    // Unauthenticated / cross-origin / invalid-nonce requests rejected
                     const unauthSnap = await rawHttp(baseUrl, 'GET', '/api/snapshot');
                     assert.equal(unauthSnap.status, 401, `${label} unauthenticated /api/snapshot must return 401`);
-
-                    // One-time POST /api/auth/pair succeeds once, issues an origin-bound browser session, burns code & deletes file
-                    const pairRes = await rawHttp(baseUrl, 'POST', '/api/auth/pair', {
-                        headers: { 'Content-Type': 'application/json', Origin: baseUrl },
-                        body: JSON.stringify({ pairingCode }),
+                    const crossOriginSnap = await rawHttp(baseUrl, 'GET', '/api/snapshot', {
+                        headers: { Origin: 'https://evil.example' },
                     });
-                    assert.equal(pairRes.status, 200, `${label} valid pairing failed: ${pairRes.text}`);
-                    assert.equal(pairRes.headers['set-cookie'], undefined);
+                    assert.equal(crossOriginSnap.status, 403, `${label} cross-origin /api/snapshot must return 403`);
+                    const emptyNonceExchange = await rawHttp(baseUrl, 'POST', '/api/session/exchange', {
+                        headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+                        body: JSON.stringify({ nonce: '' }),
+                    });
+                    assert.equal(emptyNonceExchange.status, 403, `${label} missing nonce on /api/session/exchange must return 403`);
+
+                    // Single-use POST /api/session/exchange succeeds once, issues HttpOnly; SameSite=Strict cookie + sessionToken, burns nonce & deletes file
+                    const pairRes = await rawHttp(baseUrl, 'POST', '/api/session/exchange', {
+                        headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+                        body: JSON.stringify({ nonce: pairingCode }),
+                    });
+                    assert.equal(pairRes.status, 200, `${label} valid session exchange failed: ${pairRes.text}`);
+                    const rawCookie = Array.isArray(pairRes.headers['set-cookie'])
+                        ? pairRes.headers['set-cookie'].join('; ')
+                        : String(pairRes.headers['set-cookie'] || '');
+                    assert.match(rawCookie, /HttpOnly/i, `${label} session cookie must set HttpOnly`);
+                    assert.match(rawCookie, /SameSite=Strict/i, `${label} session cookie must set SameSite=Strict`);
                     const sessionToken = pairRes.json().sessionToken;
                     assert.match(sessionToken, /^[a-f0-9]{64}$/);
                     assert.equal(existsSync(pairingFile), false, `${label} pairing file must be deleted after consumption`);
 
-                    // Replay of burned pairingCode -> 401
-                    const replayRes = await rawHttp(baseUrl, 'POST', '/api/auth/pair', {
+                    // Replay of burned launch nonce -> 403
+                    const replayRes = await rawHttp(baseUrl, 'POST', '/api/session/exchange', {
                         headers: { 'Content-Type': 'application/json', Origin: baseUrl },
-                        body: JSON.stringify({ pairingCode }),
+                        body: JSON.stringify({ nonce: pairingCode }),
                     });
-                    assert.equal(replayRes.status, 401, `${label} replayed pairingCode must return 401`);
+                    assert.equal(replayRes.status, 403, `${label} replayed nonce on /api/session/exchange must return 403`);
 
                     // Authenticated GET /api/snapshot -> 200 + ETag
                     const authSnap = await rawHttp(baseUrl, 'GET', '/api/snapshot', {
@@ -983,6 +1132,10 @@ registerHooks({
                     assert.ok(etag.length > 4, `${label} authenticated /api/snapshot missing ETag header`);
                     const authSnapJson = authSnap.json();
                     assert.equal(authSnapJson.unchanged, false);
+                    assert.ok(authSnapJson.hash && authSnapJson.snapshot?.tabs, `${label}: paired snapshot missing hash/tabs`);
+                    const page = await rawHttp(baseUrl, 'GET', '/', { headers: { 'X-Monitor-Session': sessionToken } });
+                    assert.equal(page.status, 200);
+                    renderedStandaloneHtml ||= page.text;
 
                     // Authenticated GET /api/snapshot with matching If-None-Match -> bodyless 304
                     let validator = etag;
@@ -1017,22 +1170,29 @@ registerHooks({
             const homeFile = join(tempRoot, 'home-installer-file');
             mkdirSync(homeFile, { recursive: true });
             const fileEnv = cleanChildEnv({ HOME: homeFile, USERPROFILE: homeFile });
-
-            const statusFile = spawnSync(process.execPath, [downloadedInstallerPath, '--status', '--json'], {
-                cwd: tempRoot, encoding: 'utf8', env: fileEnv, timeout: 10_000,
+            const help = execFileSync(native.binary, [...native.args, downloadedInstallerPath, '--help'], {
+                cwd: tempRoot, encoding: 'utf8', env: fileEnv, timeout: 5000,
             });
-            assert.equal(statusFile.status, 0, `Downloaded installer --status failed: ${statusFile.stderr}`);
-            const statusFileJson = JSON.parse(statusFile.stdout);
-            assert.equal(statusFileJson.appPlugin.installed, false);
+            assert.ok(help.includes(`(e.g. ${version} or v${version})`), 'Stale generated installer: rebuild before test:dist');
 
-            const guideFile = spawnSync(process.execPath, [downloadedInstallerPath, '--print-cdp-guide'], {
+            for (const lane of lanes) {
+                const statusFile = spawnSync(lane.binary, [...lane.args, downloadedInstallerPath, '--status', '--json'], {
+                    cwd: tempRoot, encoding: 'utf8', env: { ...fileEnv, ...lane.env }, timeout: 10_000,
+                });
+                assert.equal(statusFile.status, 0, `${lane.label} installer --status failed: ${statusFile.stderr}`);
+                const status = JSON.parse(statusFile.stdout);
+                assert.equal(status.appPlugin.installed, false);
+                assert.equal(status.remote.checked, false);
+            }
+
+            const guideFile = spawnSync(native.binary, [...native.args, downloadedInstallerPath, '--print-cdp-guide'], {
                 cwd: tempRoot, encoding: 'utf8', env: fileEnv, timeout: 10_000,
             });
             assert.equal(guideFile.status, 0);
             assert.ok(guideFile.stdout.includes('--remote-debugging-port=0'));
 
             // Outside repo, --install --no-remote-fallback without --local-dir MUST fail closed (never hit GitHub!)
-            const noFallbackFail = spawnSync(process.execPath, [downloadedInstallerPath, '--install', '--no-remote-fallback'], {
+            const noFallbackFail = spawnSync(native.binary, [...native.args, downloadedInstallerPath, '--install', '--no-remote-fallback'], {
                 cwd: tempRoot, encoding: 'utf8', env: fileEnv, timeout: 10_000,
             });
             assert.notEqual(noFallbackFail.status, 0, 'Expected --install --no-remote-fallback without local dir to fail closed');
@@ -1040,7 +1200,7 @@ registerHooks({
             // Local install with --local-dir & --no-remote-fallback
             const installFile = spawnSync(
                 process.execPath,
-                [downloadedInstallerPath, '--install', '--local-dir', appZipPluginDir, '--no-remote-fallback', '--json'],
+                [...native.args, downloadedInstallerPath, '--install', '--local-dir', appZipPluginDir, '--no-remote-fallback', '--json'],
                 { cwd: tempRoot, encoding: 'utf8', env: fileEnv, timeout: 15_000 },
             );
             assert.equal(installFile.status, 0, `Downloaded installer --install --local-dir failed: ${installFile.stderr}`);
@@ -1050,7 +1210,7 @@ registerHooks({
             assert.equal(installFileJson.buildId, appManifest.buildId);
 
             const postStatusFile = JSON.parse(
-                execFileSync(process.execPath, [downloadedInstallerPath, '--status', '--json'], {
+                execFileSync(native.binary, [...native.args, downloadedInstallerPath, '--status', '--json'], {
                     cwd: tempRoot, encoding: 'utf8', env: fileEnv,
                 }),
             );
@@ -1064,13 +1224,13 @@ registerHooks({
             mkdirSync(homeStdin, { recursive: true });
             const stdinEnv = cleanChildEnv({ HOME: homeStdin, USERPROFILE: homeStdin });
 
-            const stdinStatus = spawnSync(process.execPath, ['-', '--status', '--json'], {
+            const stdinStatus = spawnSync(native.binary, [...native.args, '-', '--status', '--json'], {
                 cwd: tempRoot, input: installerBytes, encoding: 'utf8', env: stdinEnv, timeout: 10_000,
             });
             assert.equal(stdinStatus.status, 0, `Stdin-pipe installer --status failed: ${stdinStatus.stderr}`);
             assert.equal(JSON.parse(stdinStatus.stdout).appPlugin.installed, false);
 
-            const stdinGuide = spawnSync(process.execPath, ['-', '--print-cdp-guide'], {
+            const stdinGuide = spawnSync(native.binary, [...native.args, '-', '--print-cdp-guide'], {
                 cwd: tempRoot, input: installerBytes, encoding: 'utf8', env: stdinEnv, timeout: 10_000,
             });
             assert.equal(stdinGuide.status, 0, `Stdin-pipe installer --print-cdp-guide failed: ${stdinGuide.stderr}`);
@@ -1078,7 +1238,7 @@ registerHooks({
 
             const stdinInstall = spawnSync(
                 process.execPath,
-                ['-', '--install', '--local-dir', appZipPluginDir, '--no-remote-fallback', '--json'],
+                [...native.args, '-', '--install', '--local-dir', appZipPluginDir, '--no-remote-fallback', '--json'],
                 { cwd: tempRoot, input: installerBytes, encoding: 'utf8', env: stdinEnv, timeout: 15_000 },
             );
             assert.equal(stdinInstall.status, 0, `Stdin-pipe installer --install failed: ${stdinInstall.stderr}`);
@@ -1106,11 +1266,12 @@ registerHooks({
                 },
                 userSettings: { theme: 'dark', keepSetting: 42 },
             }, null, 2));
+            const originalConfigBytes = readFileSync(prevConfigPath);
 
             const upgradeEnv = cleanChildEnv({ HOME: homeUpgrade, USERPROFILE: homeUpgrade, PATH: dirname(process.execPath) });
             const upgradeRes = spawnSync(
                 process.execPath,
-                [downloadedInstallerPath, '--install', '--local-dir', appZipPluginDir, '--no-remote-fallback', '--json'],
+                [...native.args, downloadedInstallerPath, '--install', '--local-dir', appZipPluginDir, '--no-remote-fallback', '--json'],
                 { cwd: tempRoot, encoding: 'utf8', env: upgradeEnv, timeout: 15_000 },
             );
             assert.equal(upgradeRes.status, 0, `Upgrade from v1.17.11 failed: ${upgradeRes.stderr}`);
@@ -1122,8 +1283,12 @@ registerHooks({
             assert.equal(existsSync(join(prevPluginDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', 'sidecar-bundle.js')), true, 'Bundled sidecar-bundle.js missing after upgrade');
             assert.equal(existsSync(join(prevPluginDir, 'bin', 'agy-statusline.mjs')), true, 'bin/agy-statusline.mjs missing after upgrade');
 
-            const upgradedCfg = JSON.parse(readFileSync(prevConfigPath, 'utf8'));
-            assert.equal(upgradedCfg.plugins[PLUGIN_NAME].enabled, true);
+            assert.equal(upgradeJson.registration.method, 'manual-enable-required');
+            assert.equal(upgradeJson.registration.updated, false);
+            const upgradedConfigBytes = readFileSync(prevConfigPath);
+            assert.deepEqual(upgradedConfigBytes, originalConfigBytes, 'Upgrade without the CLI must leave config.json byte-for-byte unchanged');
+            const upgradedCfg = JSON.parse(upgradedConfigBytes.toString('utf8'));
+            assert.equal(upgradedCfg.plugins[PLUGIN_NAME].enabled, false);
             assert.equal(upgradedCfg.plugins[PLUGIN_NAME].customNote, 'preserve-me');
             assert.equal(upgradedCfg.plugins['sibling-plugin'].enabled, true);
             assert.deepEqual(upgradedCfg.userSettings, { theme: 'dark', keepSetting: 42 });
@@ -1136,8 +1301,8 @@ registerHooks({
             ], { cwd: REPO_ROOT });
             writeFileSync(legacyInstaller, legacyBytes);
             const legacyHome = join(tempRoot, 'home-released-installer');
-            const legacyResult = spawnSync(process.execPath, [
-                realpathSync(legacyInstaller), '--install', '--source', appTarGzPluginDir, '--no-remote-fallback', '--json',
+            const legacyResult = spawnSync(native.binary, [
+                ...native.args, realpathSync(legacyInstaller), '--install', '--source', appTarGzPluginDir, '--no-remote-fallback', '--json',
             ], {
                 cwd: tempRoot, encoding: 'utf8', timeout: 15_000,
                 env: cleanChildEnv({ HOME: legacyHome, USERPROFILE: legacyHome, PATH: dirname(process.execPath) }),
@@ -1195,17 +1360,24 @@ registerHooks({
                 context_window: { context_window_size: 0, current_usage: null },
             });
 
-            for (const binPath of [
-                join(appZipPluginDir, 'bin', 'agy-statusline.mjs'),
-                join(appTarGzPluginDir, 'bin', 'agy-statusline.mjs'),
-                standaloneStatuslinePath,
-            ]) {
+            const statuslineLanes = [
+                [native, join(appZipPluginDir, 'bin', 'agy-statusline.mjs')],
+                [native, join(appTarGzPluginDir, 'bin', 'agy-statusline.mjs')],
+                [native, standaloneStatuslinePath],
+                ...(node20.available ? [[node20, join(appZipPluginDir, 'bin', 'agy-statusline.mjs')]] : []),
+                [missing, join(appZipPluginDir, 'bin', 'agy-statusline.mjs')],
+            ];
+            for (const [lane, binPath] of statuslineLanes) {
                 // 1. Full payload + NO_COLOR=1
-                const r1 = spawnSync(process.execPath, [binPath], {
+                const versionLine = execFileSync(lane.binary, [...lane.args, binPath, '--version'], {
+                    cwd: tempRoot, encoding: 'utf8', env: cleanChildEnv(lane.env), timeout: 5000,
+                });
+                assert.equal(versionLine.trim(), `agy-statusline ${version}`, 'Stale generated statusline: rebuild before test:dist');
+                const r1 = spawnSync(lane.binary, [...lane.args, binPath], {
                     cwd: tempRoot,
                     input: fullFixture,
                     encoding: 'utf8',
-                    env: cleanChildEnv({ NO_COLOR: '1' }),
+                    env: cleanChildEnv({ NO_COLOR: '1', ...lane.env }),
                     timeout: 5_000,
                 });
                 assert.equal(r1.status, 0, `agy-statusline failed on full payload: ${r1.stderr}`);
@@ -1220,11 +1392,11 @@ registerHooks({
                 assert.ok(!lines1[0].includes('private-sentinel@corp.example'), 'Email must NEVER appear in statusline output');
 
                 // 2. Malicious ANSI/OSC/newline injection + --show-title + NO_COLOR=1
-                const r2 = spawnSync(process.execPath, [binPath, '--show-title'], {
+                const r2 = spawnSync(lane.binary, [...lane.args, binPath, '--show-title'], {
                     cwd: tempRoot,
                     input: maliciousFixture,
                     encoding: 'utf8',
-                    env: cleanChildEnv({ NO_COLOR: '1' }),
+                    env: cleanChildEnv({ NO_COLOR: '1', ...lane.env }),
                     timeout: 5_000,
                 });
                 assert.equal(r2.status, 0);
@@ -1234,11 +1406,11 @@ registerHooks({
                 assert.ok(!lines2[0].includes('never-leak@secret.example'));
 
                 // 3. Missing metrics -> explicit — placeholders
-                const r3 = spawnSync(process.execPath, [binPath, '--no-color'], {
+                const r3 = spawnSync(lane.binary, [...lane.args, binPath, '--no-color'], {
                     cwd: tempRoot,
                     input: missingFixture,
                     encoding: 'utf8',
-                    env: cleanChildEnv(),
+                    env: cleanChildEnv(lane.env),
                     timeout: 5_000,
                 });
                 assert.equal(r3.status, 0);
@@ -1246,11 +1418,11 @@ registerHooks({
                 assert.ok(r3.stdout.includes('Cost —'), `Expected explicit Cost — placeholder, got: ${r3.stdout}`);
 
                 // 4. CAD currency check
-                const r4 = spawnSync(process.execPath, [binPath, '--currency', 'CAD', '--no-color'], {
+                const r4 = spawnSync(lane.binary, [...lane.args, binPath, '--currency', 'CAD', '--no-color'], {
                     cwd: tempRoot,
                     input: fullFixture,
                     encoding: 'utf8',
-                    env: cleanChildEnv(),
+                    env: cleanChildEnv(lane.env),
                     timeout: 5_000,
                 });
                 assert.equal(r4.status, 0);
@@ -1258,8 +1430,7 @@ registerHooks({
             }
         });
 
-        // ── Check F: Browser bundle sanity (CSP safety, buildId content hash, preload -> bridge -> client order) ──
-        await runCheck('F', 'Browser bundle sanity (CSP </script escaping, buildId hashes, preload -> bridge -> client order)', async () => {
+        await runCheck('F', 'Browser bundle sanity (CSP </script escaping, buildId hashes, standalone bridge -> client order; no host preload)', async () => {
             const ideExtCode = readFileSync(join(vsixExtractDir, 'extension', 'dist-stage', 'ide', 'extension.js'), 'utf8');
             const appBundleCode = readFileSync(
                 join(appZipPluginDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', 'sidecar-bundle.js'),
@@ -1272,17 +1443,15 @@ registerHooks({
             assert.ok(appBundleCode.includes(clientManifest.webview.buildId), 'Extracted App bundle missing WEBVIEW_CLIENT_BUILD_ID');
             assert.ok(appBundleCode.includes(clientManifest.cdpOverlay.buildId), 'Extracted App bundle missing CDP_OVERLAY_CLIENT_BUILD_ID');
 
-            // Verify rendered HTML from extracted App Sidecar SDK mode preserves preload -> bridge -> client order
-            assert.ok(renderedAppHtmlFromSdk.length > 500, 'Expected non-empty rendered HTML from extracted App Sidecar');
-            const preloadIdx = renderedAppHtmlFromSdk.indexOf('src="/preload.js"');
-            const bridgeIdx = renderedAppHtmlFromSdk.indexOf('window.__ACM_BRIDGE__');
-            const clientIdx = renderedAppHtmlFromSdk.indexOf('__ACM_WEBVIEW_FACTORY__.mountWebviewClient');
-            assert.ok(preloadIdx > -1, 'Missing /preload.js script tag in rendered Sidecar HTML');
-            assert.ok(bridgeIdx > preloadIdx, `Expected host bridge (${bridgeIdx}) after /preload.js (${preloadIdx})`);
+            assert.ok(renderedStandaloneHtml.length > 500, 'Expected paired standalone HTML');
+            assert.ok(!renderedStandaloneHtml.includes('src="/preload.js"'), 'Standalone must not depend on the host SDK preload');
+            const bridgeIdx = renderedStandaloneHtml.indexOf('window.__ACM_BRIDGE__');
+            const clientIdx = renderedStandaloneHtml.indexOf('__ACM_WEBVIEW_FACTORY__.mountWebviewClient');
+            assert.ok(bridgeIdx >= 0, 'Missing bridge in standalone HTML');
             assert.ok(clientIdx > bridgeIdx, `Expected client bundle (${clientIdx}) after host bridge (${bridgeIdx})`);
 
             // Every inline <script> block in rendered HTML must contain ZERO raw nested </script
-            const scriptBlocks = [...renderedAppHtmlFromSdk.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+            const scriptBlocks = [...renderedStandaloneHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
             assert.ok(scriptBlocks.length >= 2, 'Expected host bridge + client inline script blocks');
             for (const m of scriptBlocks) {
                 assert.ok(!/<\/script/i.test(m[1]), 'Unescaped </script found inside rendered inline <script> body');
@@ -1297,24 +1466,24 @@ registerHooks({
             }
 
             const stagedWebview = readFileSync(join(REPO_ROOT, 'dist-stage', 'client', 'webview-client.js'), 'utf8').trimEnd();
-            assert.ok(renderedAppHtmlFromSdk.includes(stagedWebview), 'SDK did not render the staged Webview client');
+            assert.ok(renderedStandaloneHtml.includes(stagedWebview), 'Standalone did not render the staged Webview client');
         });
 
         console.log('');
-        console.log(`[test:dist] ALL ${results.length}/${results.length} out-of-repo checks PASSED!`);
+        console.log(`[test:dist] ${results.length}/${results.length} artifact checks passed (not a live App/IDE host or release sign-off).`);
         console.log(`[test:dist] Measured Artifact Sizes (v${version}):`);
         const extJsEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/dist-stage/ide/extension.js') || null;
         const readmeEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/readme.md') || null;
         const iconEntry = vsixExtracted.entries.find((e) => e.name.toLowerCase() === 'extension/assets/icon.png') || null;
         const stretchCompDeltaKb = ((vsixExtracted.compressedBytes - BLUEPRINT_VSIX_ESTIMATE_BYTES.vsixCompressedBytes) / 1024).toFixed(1);
         const stretchRawDeltaKb = ((vsixExtracted.uncompressedBytes - BLUEPRINT_VSIX_ESTIMATE_BYTES.vsixUncompressedBytes) / 1024).toFixed(1);
-        console.log(`  IDE VSIX             : compressed ${formatKb(vsixExtracted.compressedBytes)}, uncompressed ${formatKb(vsixExtracted.uncompressedBytes)} (${(vsixExtracted.uncompressedBytes / (1024 * 1024)).toFixed(2)} MB; release ceiling <= ${(STRICT_RELEASE_SIZE_CEILINGS.vsixCompressedMaxBytes / 1024).toFixed(0)} KB / <= ${(STRICT_RELEASE_SIZE_CEILINGS.vsixUncompressedMaxBytes / (1024 * 1024)).toFixed(2)} MB)`);
+        console.log(`  IDE VSIX             : compressed ${vsixExtracted.compressedBytes} B / ${RELEASE_STRICT_SIZE_CEILINGS.vsixCompressedMaxBytes} B, raw ${vsixExtracted.uncompressedBytes} B / ${RELEASE_STRICT_SIZE_CEILINGS.vsixUncompressedMaxBytes} B`);
         if (extJsEntry) {
             const readmePart = readmeEntry ? `, readme.md=${formatKb(readmeEntry.size)} raw / ${formatKb(readmeEntry.compressedSize)} deflated` : '';
             const iconPart = iconEntry ? `, icon.png=${formatKb(iconEntry.size)}` : '';
             console.log(`  IDE VSIX floor       : extension.js=${formatKb(extJsEntry.size)} raw / ${formatKb(extJsEntry.compressedSize)} deflated${readmePart}${iconPart} | vs pre-Plan-C §4.3 blueprint estimate (400 KB / 1.00 MB): ${Number(stretchCompDeltaKb) >= 0 ? '+' : ''}${stretchCompDeltaKb} KB comp, ${Number(stretchRawDeltaKb) >= 0 ? '+' : ''}${stretchRawDeltaKb} KB raw`);
         }
-        console.log(`  App Sidecar ZIP      : ${formatKb(appZipExtracted.compressedBytes)} (${appZipExtracted.entries.length} files; hard ceiling <= ${(STRICT_RELEASE_SIZE_CEILINGS.appZipMaxBytes / 1024).toFixed(1)} KB / ${(STRICT_RELEASE_SIZE_CEILINGS.appZipMaxBytes / (1024 * 1024)).toFixed(2)} MB)`);
+        console.log(`  App Sidecar ZIP      : ${appZipExtracted.compressedBytes} B / ${RELEASE_STRICT_SIZE_CEILINGS.appZipMaxBytes} B (${appZipExtracted.entries.length} files)`);
         console.log(`  App Sidecar TAR.GZ   : ${formatKb(appTarGzExtracted.compressedBytes)} (${appTarGzExtracted.entries.length} files)`);
         console.log(`  install-app-plugin   : ${formatKb(statSync(installerSrcPath).size)}`);
         console.log(`  agy-statusline.mjs   : ${formatKb(statSync(statuslineSrcPath).size)}`);

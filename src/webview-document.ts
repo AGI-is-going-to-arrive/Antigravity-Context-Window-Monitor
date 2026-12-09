@@ -7,7 +7,9 @@
 
 import {
     detectHostLocaleLanguage,
+    DUAL_LAYER_TIPS,
     formatClockTime,
+    getCopyRegister,
     getLanguage,
     getLanguagePreference,
     getRuntimeLocaleSources,
@@ -15,6 +17,9 @@ import {
     t,
     tBi,
     tHtml,
+    tReg,
+    tRegHtml,
+    type CopyRegister,
     type LanguagePreference,
     type PrimaryLanguage,
 } from './i18n-core';
@@ -31,11 +36,11 @@ import {
 import type { ActivitySummary } from './activity-tracker';
 import {
     buildAccountStatusPanel,
-    buildGMDataTabContent,
-    getGMDataTabStyles,
+    getAccountPopoverStyles,
     hasAccountReadyPool,
     type AccountSnapshot,
-} from './activity-panel';
+    type ResetPool,
+} from './webview-account-popover';
 import type {
     DailyLedger,
     LedgerAccountBucket,
@@ -43,7 +48,7 @@ import type {
     SwarmGroupAttributionSpec,
 } from './daily-ledger';
 import { buildPricingTabContent, getPricingTabStyles } from './pricing-panel';
-import { PricingStore, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
+import { findPricingForDate, getOrchestratorBaseMapping, PricingStore, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
 import type { GMConversationData, GMSummary } from './gm-tracker';
 import { ICON } from './webview-icons';
 import { esc, richTipAttrs as docRichTipAttrs, tBiHtml } from './webview-helpers';
@@ -66,10 +71,50 @@ import {
     type CalendarRenderOptions,
 } from './webview-calendar-tab';
 import { buildChatHistoryTabContent } from './webview-chat-history-tab';
+import {
+    allocateWaffle400,
+    buildContextTabContent,
+    getContextTabStyles,
+    type ContentPartitionKey,
+} from './webview-context-tab';
+import {
+    buildRequestsTabContent,
+    formatSpeedUnitLabel,
+    type RequestLedgerRow,
+    type RequestModelTariff,
+} from './webview-requests-tab';
+import {
+    buildSvgPatternDefsHtml,
+    PARTITION_VISUAL_META,
+    PARTITION_VISUAL_ORDER,
+} from './core/svg-print-patterns';
+import {
+    CANONICAL_TABS,
+    CANONICAL_TAB_IDS,
+    listAll186RouteSpellings,
+    resolveRouteFocusTarget,
+    resolveTabRoute,
+    ROUTE_MAP,
+    type CanonicalRouteTabId,
+    type CanonicalTabId,
+} from './core/tab-routes';
 import { DailyStore, type DailyStoreState } from './daily-store';
+import {
+    maskAccountText,
+    maskedOutputKeys,
+    maskModelConfigOutput,
+    maskQuotaCapOutput,
+} from './core/privacy-mask';
 import { getScript } from './webview-script';
 import { getStyles } from './webview-styles';
-import { getEditorialStyles } from './webview-editorial-styles';
+import {
+    getEditorialStyles,
+    getInlineWidgetStyles,
+    resolveEffectiveThemeId,
+    type AutoThemePair,
+    type EffectiveThemeId,
+    type ThemeModeSetting,
+} from './webview-editorial-styles';
 import {
     buildOverviewTabContent,
     getOverviewStyles,
@@ -94,6 +139,7 @@ import {
     resetCountdown,
     resolveActiveOrchestratorRoute,
     selectMonitorQuotaGroups,
+    sanitizeQuotaSummaryForPrivacy,
     type AgyUsageCliUiStatus,
     type MonitorStatus,
     type OverviewDestination,
@@ -135,15 +181,25 @@ import type { AppSettingsWithV118, CdpStatus, UpdateCheckResult } from './app/si
 import type { GlobalRulesStatus } from './global-rules';
 
 export {
+    CANONICAL_TABS,
+    CANONICAL_TAB_IDS,
     DEFAULT_MONITOR_DOCUMENT_SETTINGS,
+    listAll186RouteSpellings,
     normalizeMonitorDocumentSettings,
+    resolveRouteFocusTarget,
+    resolveTabRoute,
+    ROUTE_MAP,
 };
 export type {
+    AccountSnapshot,
+    CanonicalRouteTabId,
+    CanonicalTabId,
     LowQuotaWarningItem,
     LowQuotaWarningState,
     MonitorDocumentSettings,
     MonitorStaleState,
     PanelHintPreferences,
+    ResetPool,
     StorageDiagnostics,
     UpdateStatusView,
 };
@@ -152,76 +208,58 @@ export type {
 
 export type MonitorSurface = 'ide' | 'app-sidecar';
 
-export type CanonicalMainTabId = 'overview' | 'gm' | 'sessions' | 'calendar' | 'models' | 'settings';
+export type CanonicalMainTabId = CanonicalTabId;
 export type CanonicalUtilityViewId = 'about';
-export type CanonicalViewId = CanonicalMainTabId | CanonicalUtilityViewId;
+export type CanonicalViewId = CanonicalRouteTabId;
 
-export const CANONICAL_MAIN_TABS: readonly CanonicalMainTabId[] = [
-    'overview',
-    'gm',
-    'sessions',
-    'calendar',
-    'models',
-    'settings',
-];
+export const CANONICAL_MAIN_TABS: readonly CanonicalMainTabId[] = CANONICAL_TAB_IDS;
 
 export interface ResolvedTabRoute {
     tab: CanonicalViewId;
     anchor?: string;
 }
 
-/** Complete 18-alias navigation table mapping all historical and canonical IDs to v1.18 views. */
-export const ALL_TAB_ALIASES: Readonly<Record<string, ResolvedTabRoute>> = Object.freeze({
-    overview: { tab: 'overview' },
-    gm: { tab: 'gm' },
-    gmdata: { tab: 'gm' },
-    'gm-data': { tab: 'gm' },
-    activity: { tab: 'gm', anchor: 'slot-activity' },
-    sessions: { tab: 'sessions' },
-    chats: { tab: 'sessions' },
-    'chat-history': { tab: 'sessions' },
-    calendar: { tab: 'calendar' },
-    usage: { tab: 'calendar' },
-    cost: { tab: 'calendar', anchor: 'slot-pricing' },
-    pricing: { tab: 'calendar', anchor: 'slot-pricing' },
-    models: { tab: 'models' },
-    profile: { tab: 'models', anchor: 'slot-profile' },
-    account: { tab: 'models', anchor: 'slot-profile' },
-    accounts: { tab: 'models', anchor: 'slot-profile' },
-    settings: { tab: 'settings' },
-    about: { tab: 'about' },
-});
+/**
+ * Superset v2 navigation alias table derived from `ROUTE_MAP` (`src/core/tab-routes.ts`),
+ * mapping all 62 canonical & historical keys (including all 18 v1 aliases) to the 7 primary
+ * v2 tabs (`overview`, `requests`, `sessions`, `context`, `usage`, `quotas`, `settings`) + `about`.
+ */
+export const ALL_TAB_ALIASES: Readonly<Record<string, ResolvedTabRoute>> = Object.freeze(
+    Object.fromEntries(
+        Object.entries(ROUTE_MAP).map(([key, target]) => [
+            key,
+            target.anchor ? { tab: target.tab, anchor: target.anchor } : { tab: target.tab },
+        ]),
+    ),
+);
 
 export function resolveTabAlias(raw: string | null | undefined): ResolvedTabRoute | null {
     if (typeof raw !== 'string') { return null; }
-    const norm = raw.trim().toLowerCase().replace(/^#(?:tab-)?/, '');
-    if (!norm) { return null; }
-    if (norm === 'updates' || norm === 'aboutupdatessection' || norm === 'updatessettingscard') {
-        return { tab: 'settings', anchor: 'updatesSettingsCard' };
-    }
-    if (norm === 'settings-cdp-card' || norm === 'appoverlayscard') {
-        return { tab: 'settings', anchor: 'settings-cdp-card' };
-    }
-    if (norm === 'globalrulescard' || norm === 'global-rules') {
-        return { tab: 'settings', anchor: 'globalRulesCard' };
-    }
-    return ALL_TAB_ALIASES[norm] ?? null;
+    const resolved = resolveTabRoute(raw);
+    if (!resolved.isKnownRoute) { return null; }
+    return resolved.anchor
+        ? { tab: resolved.tab, anchor: resolved.anchor }
+        : { tab: resolved.tab };
 }
 
 export type MonitorTabId =
     | OverviewDestination
     | CanonicalViewId
+    | 'gm'
     | 'gmdata'
     | 'gm-data'
     | 'activity'
     | 'chats'
     | 'chat-history'
+    | 'calendar'
     | 'usage'
     | 'cost'
     | 'pricing'
+    | 'models'
     | 'profile'
     | 'account'
-    | 'accounts';
+    | 'accounts'
+    | string;
 
 export interface MonitorDocumentV1175Extras {
     surface?: MonitorSurface;
@@ -349,11 +387,15 @@ export interface MonitorDocumentBuildParams extends MonitorDocumentV1175Extras {
 
 export interface MonitorTabsPayload {
     overview: string;
+    requests: string;
     gm: string;
     gmdata: string;
     sessions: string;
     chats: string;
+    context: string;
+    usage: string;
     pricing: string;
+    quotas: string;
     models: string;
     calendar: string;
     profile: string;
@@ -411,6 +453,11 @@ export interface NativeHudBuildInput {
     viewportWidthPx?: number | null;
     privacyMasked?: boolean;
     account?: string | null;
+    copyRegister?: CopyRegister;
+    contextWarnPct?: number;
+    contextCriticalPct?: number;
+    swarmOverview?: SwarmOverviewDisplayData | null;
+    swarmTopology?: SwarmTopologySnapshot | null;
 }
 
 // ─── Internal Helpers ────────────────────────────────────────────────────────
@@ -620,14 +667,162 @@ function truncateText(text: string, maxLen: number): string {
     return `${clean.slice(0, Math.max(1, maxLen - 1))}…`;
 }
 
-function formatConversationOptionLabel(opt: ConversationOption): string {
+function safeJsonForDataScript(value: unknown): string {
+    return JSON.stringify(value)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+}
+
+function formatConversationOptionLabel(opt: ConversationOption, privacyMasked = false, index = 0): string {
     const tags: string[] = [];
     if (opt.isRunning) { tags.push(tBi('Running', '运行中')); }
     if (opt.isSubagent) { tags.push(tBi('Subagent', '子智能体')); }
     if (opt.isLockedMain) { tags.push(tBi('Main', '主会话')); }
-    if (opt.workspaceLabel) { tags.push(truncateText(opt.workspaceLabel, 18)); }
-    const titlePart = truncateText(opt.title || opt.cascadeId.slice(0, 8), 38);
+    if (opt.workspaceLabel) {
+        tags.push(privacyMasked ? tReg('privacy.maskedToken') : truncateText(opt.workspaceLabel, 18));
+    }
+    const rawTitle = privacyMasked
+        ? `${tReg('privacy.maskedToken')} #${index + 1}`
+        : (opt.title || opt.cascadeId.slice(0, 8));
+    const titlePart = truncateText(rawTitle, 38);
     return tags.length > 0 ? `${titlePart} [${tags.join(' · ')}]` : titlePart;
+}
+
+function buildRequestTariffsMap(
+    modelNames: readonly string[],
+    customPricing: Record<string, ModelPricing>,
+    orchestratorPricingMode: OrchestratorPricingMode | undefined,
+    nowMs: number,
+): Record<string, RequestModelTariff | null> {
+    const out: Record<string, RequestModelTariff | null> = {};
+    const dateIso = new Date(nowMs).toISOString();
+    for (const rawModel of modelNames) {
+        if (!rawModel || Object.prototype.hasOwnProperty.call(out, rawModel)) { continue; }
+        const resolvedId = resolveModelId(rawModel) || rawModel;
+        const priced = findPricingForDate(rawModel, customPricing, dateIso, undefined, orchestratorPricingMode)
+            ?? findPricingForDate(resolvedId, customPricing, dateIso, undefined, orchestratorPricingMode);
+        if (!priced) {
+            out[rawModel] = null;
+            continue;
+        }
+        const pRec = priced as ModelPricing & { cacheWrite5m?: number; cacheWrite1h?: number };
+        out[rawModel] = {
+            inUsd: priced.input,
+            outUsd: priced.output,
+            cacheReadUsd: priced.cacheRead,
+            cacheWrite5mUsd: pRec.cacheWrite5m ?? priced.cacheWrite,
+            cacheWrite1hUsd: pRec.cacheWrite1h ?? (pRec.cacheWrite5m !== undefined ? pRec.cacheWrite5m * 1.6 : priced.cacheWrite),
+            thinkingUsd: priced.thinking ?? priced.output,
+        };
+    }
+    return out;
+}
+
+function buildRequestLedgerRowsFromTelemetry(options: {
+    gmSummary: GMSummary | null;
+    gmConversations: Record<string, GMConversationData>;
+    allTrajectories: readonly TrajectorySummary[];
+    surface: MonitorSurface;
+    privacyMasked: boolean;
+    nowMs: number;
+    tariffs: Record<string, RequestModelTariff | null>;
+}): RequestLedgerRow[] {
+    const { gmSummary, gmConversations, allTrajectories, surface, privacyMasked, nowMs, tariffs } = options;
+    const convMap = new Map<string, GMConversationData>();
+    if (gmSummary?.conversations) {
+        for (const c of gmSummary.conversations) {
+            if (c?.cascadeId) { convMap.set(c.cascadeId, c); }
+        }
+    }
+    for (const [cid, c] of Object.entries(gmConversations)) {
+        if (cid && c && (!convMap.has(cid) || (c.calls?.length ?? 0) > (convMap.get(cid)?.calls?.length ?? 0))) {
+            convMap.set(cid, c);
+        }
+    }
+    const trajById = new Map<string, TrajectorySummary>();
+    for (const tr of allTrajectories) {
+        if (tr?.cascadeId) { trajById.set(tr.cascadeId, tr); }
+    }
+
+    const rows: RequestLedgerRow[] = [];
+    const reqSource: 'app' | 'ide' = surface === 'app-sidecar' ? 'app' : 'ide';
+    let sessionOrdinal = 0;
+
+    for (const [cascadeId, conv] of convMap.entries()) {
+        sessionOrdinal += 1;
+        const sessionHandle = `s:${sessionOrdinal}`;
+        const tr = trajById.get(cascadeId);
+        const rawTitle = tr?.summary || conv.title || cascadeId.slice(0, 8);
+        const sessionTitle = privacyMasked ? `${tReg('privacy.maskedToken')} #${sessionOrdinal}` : rawTitle;
+        const rawWs = tr?.workspaceUris?.[0] || '';
+        const calls = conv.calls ?? [];
+        let prevCtxUsed: number | null = null;
+
+        for (let idx = 0; idx < calls.length; idx++) {
+            const call = calls[idx];
+            const modelLabel = call.modelDisplay || resolveModelId(call.model) || call.model || 'unknown';
+            const resolvedModelId = resolveModelId(call.model) || call.model || modelLabel;
+            const tsMs = call.createdAt ? Date.parse(call.createdAt) : NaN;
+            const validTsMs = Number.isFinite(tsMs) ? tsMs : null;
+            const ctxUsed = typeof call.contextTokensUsed === 'number' && call.contextTokensUsed > 0
+                ? call.contextTokensUsed
+                : null;
+            const deltaTok = ctxUsed !== null && prevCtxUsed !== null ? ctxUsed - prevCtxUsed : null;
+            if (ctxUsed !== null) {
+                prevCtxUsed = ctxUsed;
+            }
+            const callId = call.executionId
+                ? `${cascadeId.slice(0, 8)}:${call.executionId}:${idx}`
+                : `${cascadeId.slice(0, 8)}:step-${call.startStepIndex ?? idx}:${idx}`;
+            const uncachedIn = Math.max(
+                0,
+                (call.inputTokens ?? 0) - (call.cacheReadTokens ?? 0) - (call.cacheCreationTokens ?? 0),
+            );
+            rows.push({
+                id: callId,
+                callKey: callId,
+                timestampIso: validTsMs !== null ? new Date(validTsMs).toISOString() : undefined,
+                timestampMs: validTsMs,
+                ageMin: validTsMs !== null ? Math.max(0, (nowMs - validTsMs) / 60_000) : undefined,
+                source: reqSource,
+                workspace: privacyMasked ? (rawWs ? '[Masked]' : undefined) : (rawWs || undefined),
+                workspaceHandle: 'w:1',
+                sessionId: privacyMasked ? sessionHandle : cascadeId,
+                sessionHandle,
+                sessionTitle,
+                isOrchestrator: getOrchestratorBaseMapping(resolvedModelId) !== null,
+                model: privacyMasked ? maskAccountText(modelLabel) : modelLabel,
+                responseModel: privacyMasked
+                    ? maskAccountText(call.responseModel || resolvedModelId)
+                    : (call.responseModel || resolvedModelId),
+                uncachedInput: uncachedIn,
+                cacheReadTokens: call.cacheReadTokens ?? 0,
+                cacheCreationTokens: call.cacheCreationTokens ?? 0,
+                cacheTelemetryAvailable: (call.inputTokens ?? 0) > 0 || (call.cacheReadTokens ?? 0) > 0 || (call.cacheCreationTokens ?? 0) > 0,
+                outputTokens: call.outputTokens ?? 0,
+                thinkingTokens: call.thinkingTokens ?? 0,
+                ttftSeconds: typeof call.ttftSeconds === 'number' && call.ttftSeconds > 0 ? call.ttftSeconds : null,
+                streamingSeconds: typeof call.streamingSeconds === 'number' && call.streamingSeconds > 0 ? call.streamingSeconds : null,
+                idleSeconds: typeof call.timeSinceLastInvocation === 'number' && Number.isFinite(call.timeSinceLastInvocation)
+                    ? call.timeSinceLastInvocation
+                    : null,
+                contextDeltaTokens: deltaTok,
+                compacted: (call.checkpointSummaries?.length ?? 0) > 0,
+                status: call.hasError ? 'failed' : ((call.retries ?? 0) > 0 ? 'retried' : 'ok'),
+                retries: call.retries ?? 0,
+                errorCode: call.hasError ? 'RPC_ERROR' : undefined,
+                toolNames: call.toolNames ?? [],
+                turnIndex: idx + 1,
+                tariff: tariffs[modelLabel] !== undefined ? tariffs[modelLabel] : tariffs[call.model],
+                isPriceableUnpriced: (tariffs[modelLabel] === null || tariffs[call.model] === null)
+                    && ((call.inputTokens ?? 0) > 0 || (call.outputTokens ?? 0) > 0 || (call.thinkingTokens ?? 0) > 0),
+            });
+        }
+    }
+    return rows;
 }
 
 // ─── Native Sidecar Collapsible Ambient HUD (v1.17.6, Zero-CDP) ─────────────
@@ -653,7 +848,12 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         : (rawPct !== null && Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0);
     const ringCircumference = 2 * Math.PI * 8; // r = 8 -> 50.265
     const ringOffset = ringCircumference * (1 - clampedPct / 100);
-    // Aligned with Overview & D9 observation healthStatus + compactionWarningActive
+    const warnThreshold = typeof input.contextWarnPct === 'number' && Number.isFinite(input.contextWarnPct)
+        ? input.contextWarnPct
+        : 65;
+    const critThreshold = typeof input.contextCriticalPct === 'number' && Number.isFinite(input.contextCriticalPct)
+        ? input.contextCriticalPct
+        : 80;
     const ringTone = obsProj
         ? (obsProj.isIncomplete
             ? ' is-muted'
@@ -667,9 +867,9 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                     : ' is-good')
         : (rawPct === null
             ? ' is-muted'
-            : rawPct >= 80
+            : rawPct >= critThreshold
                 ? ' is-danger'
-                : rawPct >= 65
+                : rawPct >= warnThreshold
                     ? ' is-warn'
                     : ' is-good');
     const ctxPctText = obsProj
@@ -723,6 +923,9 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                 })
                 : null));
 
+    const copyReg: CopyRegister = input.copyRegister ?? getCopyRegister();
+    const speedUnitStr = formatSpeedUnitLabel(copyReg);
+    const fmtHudSpeed = (tps: number): string => `${tps.toFixed(1)} ${speedUnitStr}`;
     let speedValHtml = '—';
     let speedChipCls = ' is-muted';
     let speedAttr = '';
@@ -730,7 +933,7 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
     let speedTipBody = tBi('Streaming token speed.', '流式输出速度。');
     const effectiveSpeedPrimary = obsProj ? obsProj.displaySpeedTps : (telemetry?.speedPrimary ?? null);
     if (!obsProj && speedSample?.isWaitingTtft) {
-        speedValHtml = tBiHtml('Waiting TTFT', '等待首字');
+        speedValHtml = copyReg === 'plain' ? tBiHtml('Waiting first token', '等待首字') : tBiHtml('Waiting TTFT', '等待首字');
         speedAttr = ' data-hud-speed="waiting-ttft"';
         speedTip = tBi('Waiting for first token', '等待首字输出');
         speedTipBody = speedTip;
@@ -738,13 +941,13 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         speedValHtml = tBiHtml('Short sample', '短样本');
         speedAttr = ' data-hud-speed="short-sample"';
         speedTip = speedSample.rawSpeed !== null
-            ? `${tBi('Raw', '原始')}: ${formatSpeed(speedSample.rawSpeed)}`
-            : tBi('<16 tokens or <0.3s', '<16 tokens 或 <0.3s');
+            ? `${tBi('Raw', '原始')}: ${fmtHudSpeed(speedSample.rawSpeed)}`
+            : tBi('<16 tokens or <0.3s', '<16 词元 或 <0.3s');
         speedTipBody = speedTip;
     } else if (effectiveSpeedPrimary !== null && effectiveSpeedPrimary !== undefined) {
-        speedValHtml = esc(formatSpeed(effectiveSpeedPrimary));
+        speedValHtml = esc(fmtHudSpeed(effectiveSpeedPrimary));
         speedChipCls = '';
-        speedTip = primary?.weightedGenTokPerSec != null ? `${tBi('Avg', '均值')}: ${formatSpeed(primary.weightedGenTokPerSec)}` : '';
+        speedTip = primary?.weightedGenTokPerSec != null ? `${tBi('Avg', '均值')}: ${fmtHudSpeed(primary.weightedGenTokPerSec)}` : '';
         if (speedTip) { speedTipBody = `${speedTipBody}\n${speedTip}`; }
     }
     const speedTipAttr = docRichTipAttrs({
@@ -809,8 +1012,9 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
     });
 
     // Tightest Quota % + reset tag + optional v1.18.4 implied `$` value
-    const quotaGroups = selectMonitorQuotaGroups(input.modelConfigs, input.usage?.model, input.quotaSummary);
-    const resolvedHudCapSummary: QuotaCapUiSummary | null = input.quotaCapSummary !== undefined
+    const quotaGroups = selectMonitorQuotaGroups(input.privacyMasked ? maskModelConfigOutput(input.modelConfigs) : input.modelConfigs,
+        input.usage?.model, input.privacyMasked ? sanitizeQuotaSummaryForPrivacy(input.quotaSummary, maskAccountText) : input.quotaSummary);
+    const rawHudCapSummary: QuotaCapUiSummary | null = input.quotaCapSummary !== undefined
         ? input.quotaCapSummary
         : (input.quotaCapEstimator !== undefined && input.quotaCapEstimator !== null
             ? buildQuotaCapUiSummary(input.quotaCapEstimator, {
@@ -825,6 +1029,7 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                 viewportWidthPx: input.viewportWidthPx,
             })
             : null);
+    const resolvedHudCapSummary = rawHudCapSummary && input.privacyMasked ? maskQuotaCapOutput(rawHudCapSummary) : rawHudCapSummary;
     const isWideHudViewport = input.viewportWidthPx === undefined || input.viewportWidthPx === null || input.viewportWidthPx > 480;
     const showHudChipQuotaValue = Boolean((input.showQuotaValue ?? resolvedHudCapSummary?.showQuotaValue) && isWideHudViewport);
 
@@ -846,6 +1051,7 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
     let tightestQuotaHtml = '—';
     let tightestQuotaCls = ' is-muted';
     let tightestQuotaTip = '';
+    let quotaElapsedPct: number | null = null;
     if (input.isCustomModelActive) {
         tightestQuotaHtml = tBiHtml('BYOK', '自定义');
         tightestQuotaCls = '';
@@ -855,13 +1061,25 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
             .sort((a, b) => a.quota.remainingPct! - b.quota.remainingPct!)[0];
         if (lowest) {
             const remaining = lowest.quota.remainingPct!;
-            const reset = lowest.reset ? resetCountdown(Date.parse(lowest.reset), now) : '';
+            const usedPct = Math.max(0, Math.min(100, 100 - remaining));
+            const resetMs = lowest.reset ? Date.parse(lowest.reset) : NaN;
+            const winDurationMs = lowest.quota.effectiveWindow === '7d' ? 7 * 24 * 3_600_000 : 5 * 3_600_000;
+            if (Number.isFinite(resetMs) && resetMs > now) {
+                quotaElapsedPct = Math.max(0, Math.min(100, ((winDurationMs - (resetMs - now)) / winDurationMs) * 100));
+            } else if (Number.isFinite(resetMs) && resetMs <= now) {
+                quotaElapsedPct = 100;
+            }
+            const reset = Number.isFinite(resetMs) ? resetCountdown(resetMs, now) : '';
             const activeWinCap = lowest.quota.effectiveWindow === '7d' ? lowest.poolCap?.weekly : lowest.poolCap?.fiveHour;
             const chipVal = showHudChipQuotaValue && activeWinCap?.compactChipValueText
                 ? `<span class="native-hud-chip-cap" data-hud-quota-value="true"> · ${esc(activeWinCap.compactChipValueText)}</span>`
                 : '';
-            tightestQuotaHtml = `${esc(lowest.label)}${chipVal}`;
-            tightestQuotaCls = remaining <= 20 ? ' is-danger' : remaining < 50 ? ' is-warn' : ' is-good';
+            const elapsedTickHtml = quotaElapsedPct !== null
+                ? `<span class="native-hud-quota-track" aria-hidden="true"><span class="native-hud-quota-fill" style="width:${usedPct.toFixed(1)}%"></span><span class="q-elapsed" style="left:${quotaElapsedPct.toFixed(1)}%"></span></span>`
+                : '';
+            tightestQuotaHtml = `${esc(lowest.label)}${chipVal}${elapsedTickHtml}`;
+            // Strict usedPct coloring (<65% Graphite/good, 65–84% Warn, >=85% Danger)
+            tightestQuotaCls = usedPct >= 85 ? ' is-danger' : usedPct >= 65 ? ' is-warn' : ' is-good';
             const capTipSuffix = activeWinCap?.projection.isEstimated ? ` · ${activeWinCap.valueText}` : '';
             tightestQuotaTip = `${lowest.group.label}: ${lowest.label}${capTipSuffix}${reset ? ` · ${reset}` : ''}`;
         }
@@ -870,6 +1088,21 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         key: 'hud:chip:quota',
         title: tBi('Model quota', '模型配额'),
         body: tightestQuotaTip || tBi('Waiting for quota data.', '等待配额数据。'),
+        focusable: true,
+    });
+
+    const teamHelperCount = input.swarmOverview
+        ? Math.max(0, (input.swarmOverview.members?.length ?? 0))
+        : (input.swarmTopology
+            ? Math.max(0, [...input.swarmTopology.nodesById.values()].filter(n => n.directParentId !== null).length)
+            : 0);
+    const teamChipCls = teamHelperCount > 0 ? ' is-good' : ' is-muted';
+    const teamTipAttr = docRichTipAttrs({
+        key: 'hud:chip:team',
+        title: copyReg === 'plain' ? tBi('Parallel Helpers', '并行协作助手') : tBi('Swarm Workers', 'Swarm 子代理'),
+        body: teamHelperCount > 0
+            ? tBi(`${teamHelperCount} parallel helper(s) linked to this conversation.`, `当前对话关联 ${teamHelperCount} 个并行协作子任务。`)
+            : tBi('Single-chat mode (0 parallel helpers).', '单对话模式（暂无并行子任务）。'),
         focusable: true,
     });
 
@@ -889,12 +1122,13 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         }
     }
 
-    // Drawer micro-breakdown content
-    const modelLabel = input.usage
+    const rawModelLabel = input.usage
         ? localizePickerEffortLabel(resolveModelId(input.usage.model) || input.usage.model, input.usage.modelDisplayName, getLanguage())
         : tBi('No active conversation', '无活跃会话');
+    const modelLabel = input.privacyMasked && input.usage ? maskAccountText(rawModelLabel) : rawModelLabel;
     const activeRoute = input.usage ? resolveActiveOrchestratorRoute(input.usage) : null;
-    const routeText = activeRoute ? ` · ${activeRoute.plannerLabel} → ${activeRoute.executorLabel}` : '';
+    const rawRouteText = activeRoute ? ` · ${activeRoute.plannerLabel} → ${activeRoute.executorLabel}` : '';
+    const routeText = input.privacyMasked && rawRouteText ? maskAccountText(rawRouteText) : rawRouteText;
 
     const topSegmentsText = input.contextBreakdown && input.contextBreakdown.segments.length > 0
         ? input.contextBreakdown.segments
@@ -945,34 +1179,35 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
     return `<section class="native-hud-bar" id="nativeHudBar" data-native-hud="true" data-hud-expanded="false"${hudObsAttrs} aria-label="${esc(tBi('Ambient telemetry HUD', '顶部紧凑遥测 HUD'))}">
         <div class="native-hud-strip">
             <div class="native-hud-metrics">
-                <span class="native-hud-chip${ringTone}" data-hud-metric="context"${ctxTipAttr}>
+                <button type="button" class="native-hud-chip${ringTone}" data-hud-metric="context" data-hud-target-tab="context"${ctxTipAttr}>
                     <svg class="native-hud-ring-svg" viewBox="0 0 24 24" aria-hidden="true">
                         <circle class="native-hud-ring-track" cx="12" cy="12" r="8"></circle>
                         <circle class="native-hud-ring-fill" cx="12" cy="12" r="8" stroke-dasharray="${ringCircumference.toFixed(2)}" stroke-dashoffset="${ringOffset.toFixed(2)}"></circle>
                     </svg>
                     <span class="native-hud-chip-label">${tBiHtml('Ctx', '上下文')}</span>
                     <span class="native-hud-chip-val">${esc(ctxPctText)}</span>
-                </span>
-                <span class="native-hud-chip${speedChipCls}" data-hud-metric="speed"${speedAttr}${speedTipAttr}>
+                </button>
+                <button type="button" class="native-hud-chip${speedChipCls}" data-hud-metric="speed" data-hud-target-tab="requests"${speedAttr}${speedTipAttr}>
                     <span class="native-hud-chip-label">${tBiHtml('Speed', '速度')}</span>
                     <span class="native-hud-chip-val">${speedValHtml}</span>
-                </span>
-                <span class="native-hud-chip${ttftCls}" data-hud-metric="ttft"${ttftTipAttr}>
-                    <span class="native-hud-chip-label">${tHtml('speed.ttft')}</span>
-                    <span class="native-hud-chip-val">${esc(ttftVal)}</span>
-                </span>
-                <span class="native-hud-chip${cacheCls}" data-hud-metric="cache"${cacheTipAttr}>
+                    <span class="native-hud-ttft-inline${ttftCls}" data-hud-metric="ttft"${ttftTipAttr}> · <span class="native-hud-chip-val">${esc(ttftVal)}</span></span>
+                </button>
+                <button type="button" class="native-hud-chip${cacheCls}" data-hud-metric="cache" data-hud-target-tab="context"${cacheTipAttr}>
                     <span class="native-hud-chip-label">${tBiHtml('Cache', '缓存')}</span>
                     <span class="native-hud-chip-val">${esc(cacheVal)}</span>
-                </span>
-                <span class="native-hud-chip${costCls}" data-hud-metric="cost"${costTipAttr}>
+                </button>
+                <button type="button" class="native-hud-chip${costCls}" data-hud-metric="cost" data-hud-target-tab="usage"${costTipAttr}>
                     <span class="native-hud-chip-label">${tBiHtml('Cost', '费用')}</span>
                     <span class="native-hud-chip-val">${esc(costDisplay)}</span>
-                </span>
-                <span class="native-hud-chip${tightestQuotaCls}" data-hud-metric="quota"${quotaTipAttr}>
+                </button>
+                <button type="button" class="native-hud-chip${tightestQuotaCls}" data-hud-metric="quota" data-hud-target-tab="quotas"${quotaTipAttr}>
                     <span class="native-hud-chip-label">${tBiHtml('Quota', '配额')}</span>
                     <span class="native-hud-chip-val">${tightestQuotaHtml}</span>
-                </span>
+                </button>
+                <button type="button" class="native-hud-chip${teamChipCls}" data-hud-metric="team" data-hud-target-tab="sessions" data-hud-team-count="${teamHelperCount}"${teamTipAttr}>
+                    <span class="native-hud-chip-label">${copyReg === 'plain' ? tBiHtml('Team', '协作') : tBiHtml('Swarm', 'Swarm')}</span>
+                    <span class="native-hud-chip-val tnum">${teamHelperCount}</span>
+                </button>
             </div>
             <button type="button" class="native-hud-toggle" id="nativeHudToggle"
                 data-action="toggleNativeHud" aria-expanded="false" aria-controls="nativeHudDrawer"
@@ -981,7 +1216,7 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                 ${HUD_CHEVRON_SVG}
             </button>
         </div>
-        <div class="native-hud-drawer" id="nativeHudDrawer" hidden>
+        <div class="native-hud-drawer" id="nativeHudDrawer" data-hud-masked="${input.privacyMasked ? 'true' : 'false'}" hidden>
             <div class="native-hud-drawer-head">
                 <span class="native-hud-drawer-model">${esc(modelLabel)}${esc(routeText)}</span>
                 ${reading && reading.used !== null && reading.limit !== null
@@ -995,9 +1230,9 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                     <span class="native-hud-card-sub">${esc(topSegmentsText)}</span>
                 </div>
                 <div class="native-hud-card">
-                    <span class="native-hud-card-label">${tBiHtml('Speed & TTFT', '速度与首字延迟')}</span>
+                    <span class="native-hud-card-label">${copyReg === 'plain' ? tBiHtml('Speed & First Token', '速度与首字响应') : tBiHtml('Speed & TTFT', '速度与首字延迟')}</span>
                     <span class="native-hud-card-val">${speedValHtml} · ${esc(ttftVal)}</span>
-                    <span class="native-hud-card-sub">${esc(speedTip || (primary?.weightedGenTokPerSec ? `${tBi('Avg', '均值')} ${formatSpeed(primary.weightedGenTokPerSec)}` : '—'))}</span>
+                    <span class="native-hud-card-sub">${esc(speedTip || (primary?.weightedGenTokPerSec ? `${tBi('Avg', '均值')} ${fmtHudSpeed(primary.weightedGenTokPerSec)}` : '—'))}</span>
                 </div>
                 <div class="native-hud-card">
                     <span class="native-hud-card-label">${tBiHtml('Prompt Cache & Turn', '提示词缓存与轮次')}</span>
@@ -1032,20 +1267,23 @@ export function buildMonitorMastheadControlsHtml(extras: MonitorDocumentV1175Ext
     const locked = Boolean(extras.lockToMainAgent);
     const currentLang = getLanguage();
 
+    const privacyMasked = extras.privacyMasked !== false;
     const activeOption = activeId ? options.find(o => o.cascadeId === activeId) : undefined;
     const followSuffix = !pinnedId && activeOption
-        ? ` · ${truncateText(activeOption.title || activeId.slice(0, 8), 24)}`
+        ? ` · ${privacyMasked ? tReg('privacy.maskedToken') : truncateText(activeOption.title || activeId.slice(0, 8), 24)}`
         : '';
     const followLabel = `${tBi('Follow Active', '跟随活跃会话')}${followSuffix}`;
 
     const optionTags: string[] = [
         `<option value=""${!pinnedId ? ' selected' : ''}>${esc(followLabel)}</option>`,
     ];
-    for (const opt of options) {
+    for (let idx = 0; idx < options.length; idx++) {
+        const opt = options[idx];
         const isSelected = Boolean(pinnedId && opt.cascadeId === pinnedId);
-        const label = formatConversationOptionLabel(opt);
+        const label = formatConversationOptionLabel(opt, privacyMasked, idx);
+        const opaqueIdx = `s:${idx + 1}`;
         optionTags.push(
-            `<option value="${esc(opt.cascadeId)}"${isSelected ? ' selected' : ''} data-subagent="${opt.isSubagent ? 'true' : 'false'}" data-active="${opt.isActive ? 'true' : 'false'}">${esc(label)}</option>`,
+            `<option value="${esc(opt.cascadeId)}"${isSelected ? ' selected' : ''} data-session-handle="${opaqueIdx}" data-subagent="${opt.isSubagent ? 'true' : 'false'}" data-active="${opt.isActive ? 'true' : 'false'}">${esc(label)}</option>`,
         );
     }
 
@@ -1160,12 +1398,19 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
     const monitorStatus = normalizeMonitorStatus(params.monitorStatus ?? params.backendStatus, usage);
     const allUsages = params.allTrajectoryUsages ?? (usage ? [usage] : []);
     const allTrajectories = params.allTrajectories ?? [];
-    const userInfo = params.userInfo !== undefined ? params.userInfo : (params.userStatus?.userInfo ?? null);
-    const modelConfigs = params.modelConfigs ?? params.userStatus?.configs ?? [];
+    const privacyMasked = extras.privacyMasked !== false;
+    const rawUser = params.userInfo !== undefined ? params.userInfo : (params.userStatus?.userInfo ?? null);
+    const userInfo = rawUser && privacyMasked ? { ...rawUser,
+        defaultModelLabel: maskAccountText(rawUser.defaultModelLabel || ''),
+        userTierDescription: maskAccountText(rawUser.userTierDescription || ''),
+        modelSortOrder: rawUser.modelSortOrder?.map(maskAccountText),
+    } : rawUser;
+    const configs = params.modelConfigs ?? params.userStatus?.configs ?? [];
+    const modelConfigs = privacyMasked ? maskModelConfigOutput(configs) : configs;
     const workspaceUri = params.workspaceUri ?? '';
     const accountSnapshots = params.accountSnapshots ?? [];
     const billingDays = params.billingDays ?? {};
-    const privacyMasked = extras.privacyMasked !== false;
+    const quotaSummary = privacyMasked ? sanitizeQuotaSummaryForPrivacy(params.quotaSummary, maskAccountText) : params.quotaSummary;
     const activeAccountHandle = extras.accountHandle
         || accountSnapshots.find(s => s.isActive)?.accountHandle
         || params.activeAccountKey
@@ -1204,13 +1449,13 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         extras.swarmTopology, resolvedActiveCascadeId, extras.inspectedMemberId, extras.lockedRootId, extras.swarmGroupCost,
     );
     const activeAccountKey = userInfo?.email || accountSnapshots.find(s => s.isActive)?.email || extras.accountHandle || 'default';
-    const resolvedQuotaCapSummary: QuotaCapUiSummary | null = extras.quotaCapSummary !== undefined
+    const rawQuotaCapSummary: QuotaCapUiSummary | null = extras.quotaCapSummary !== undefined
         ? extras.quotaCapSummary
         : (extras.quotaCapEstimator !== undefined && extras.quotaCapEstimator !== null
             ? buildQuotaCapUiSummary(extras.quotaCapEstimator, {
                 account: activeAccountKey,
-                configs: modelConfigs,
-                quotaSummary: params.quotaSummary,
+                configs,
+                quotaSummary,
                 displayCurrency,
                 quotaWindowMode: extras.quotaWindowMode,
                 quotaDirectionMode: extras.quotaDirectionMode,
@@ -1223,6 +1468,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
                 agyUsageCliStatus: extras.agyUsageCliStatus,
             })
             : null);
+    const resolvedQuotaCapSummary = rawQuotaCapSummary && privacyMasked ? maskQuotaCapOutput(rawQuotaCapSummary) : rawQuotaCapSummary;
     const overviewHtml = buildOverviewTabContent(
         usage,
         modelConfigs,
@@ -1238,7 +1484,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             readableMemberIds: new Set(allTrajectories.map(tr => tr.cascadeId)),
             orchestratorSettings: params.orchestratorSettings,
             orchestratorPricingMode,
-            quotaSummary: params.quotaSummary,
+            quotaSummary,
             todayCostUsd: params.todayCostUsd,
             sessionCostUsd: params.sessionCostUsd,
             contextBreakdown: extras.contextBreakdown,
@@ -1286,23 +1532,112 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         },
     );
 
-    const gmDataHtml = buildGMDataTabContent(
-        params.activitySummary ?? null,
-        gmSummary,
-        usage,
-        accountSnapshots,
-        todayLedgerActive,
-        ledgerSettled,
-        customPricing,
-        extras.turnDiagnostics,
-        {
-            privacyMasked,
-            cacheTtl: extras.cacheTtl ?? extras.promptCacheTtl ?? null,
-            speedMetricMode: extras.speedMetricMode,
-            currency: displayCurrency,
-            nowMs: now,
-        },
+    const appSettingsRec = (extras.appSettings ?? {}) as Record<string, unknown>;
+    const settingsRec = (params.settings ?? {}) as Record<string, unknown>;
+    const copyRegister: CopyRegister =
+        (appSettingsRec.copyRegister === 'technical' || settingsRec.copyRegister === 'technical')
+            ? 'technical'
+            : getCopyRegister();
+    const a11yPatternOverlay = Boolean(
+        appSettingsRec.a11yPatternOverlay ?? settingsRec.a11yPatternOverlay ?? false,
     );
+    const contextWarnPct = typeof (appSettingsRec.contextWarnPct ?? settingsRec.contextWarnPct) === 'number'
+        ? Number(appSettingsRec.contextWarnPct ?? settingsRec.contextWarnPct)
+        : 65;
+    const contextCriticalPct = typeof (appSettingsRec.contextCriticalPct ?? settingsRec.contextCriticalPct) === 'number'
+        ? Number(appSettingsRec.contextCriticalPct ?? settingsRec.contextCriticalPct)
+        : 85;
+
+    const allModelNamesForTariffs = new Set<string>();
+    for (const c of (gmFullSummary ?? gmSummary)?.conversations ?? []) {
+        for (const call of c.calls ?? []) {
+            if (call.model) { allModelNamesForTariffs.add(call.model); }
+            if (call.modelDisplay) { allModelNamesForTariffs.add(call.modelDisplay); }
+        }
+    }
+    for (const c of Object.values(gmConversations)) {
+        for (const call of c?.calls ?? []) {
+            if (call.model) { allModelNamesForTariffs.add(call.model); }
+            if (call.modelDisplay) { allModelNamesForTariffs.add(call.modelDisplay); }
+        }
+    }
+    const requestTariffs = buildRequestTariffsMap(
+        [...allModelNamesForTariffs],
+        customPricing,
+        orchestratorPricingMode,
+        now,
+    );
+    const requestRows = buildRequestLedgerRowsFromTelemetry({
+        gmSummary: gmFullSummary ?? gmSummary,
+        gmConversations,
+        allTrajectories,
+        surface: extras.surface ?? 'ide',
+        privacyMasked,
+        nowMs: now,
+        tariffs: requestTariffs,
+    });
+    const isEmptySessionState = !usage && allTrajectories.length === 0 && requestRows.length === 0;
+    const requestsDataIsland = `<template id="acmRequestsRowsJson" data-requests-island="true" hidden>${esc(safeJsonForDataScript({
+        rows: requestRows,
+        tariffs: requestTariffs,
+    }))}</template>`;
+    const hasContextProseItems = [
+        ...(gmSummary?.conversations ?? []),
+        ...Object.values(gmConversations),
+    ].some((conv) =>
+        (conv?.checkpointSummaries?.length ?? 0) > 0
+        || (conv?.systemContextItems?.length ?? 0) > 0
+        || (conv?.calls ?? []).some(
+            (call) => (call.checkpointSummaries?.length ?? 0) > 0 || (call.systemContextItems?.length ?? 0) > 0,
+        ),
+    );
+    const maskedProseSentinelHtml = privacyMasked && hasContextProseItems
+        ? '<span class="sr-only" data-masked-context-items="true">[Redacted]</span>'
+        : '';
+    const requestsHtml = buildRequestsTabContent(requestRows, {
+        viewportWidthPx: extras.viewportWidthPx,
+        currency: displayCurrency,
+        privacyMasked,
+        copyRegister,
+        usePatterns: a11yPatternOverlay,
+        emptySessionState: isEmptySessionState,
+        tariffs: requestTariffs,
+        filter: { nowMs: now },
+    }) + maskedProseSentinelHtml + requestsDataIsland;
+
+    const activeConvCalls = resolvedActiveCascadeId
+        ? (gmConversations[resolvedActiveCascadeId]?.calls
+            ?? gmSummary?.conversations?.find(c => c.cascadeId === resolvedActiveCascadeId)?.calls
+            ?? [])
+        : [];
+    const activeOverviewTelemetry = extractOverviewTelemetry(
+        gmSummary,
+        resolvedActiveCascadeId,
+        customPricing,
+        orchestratorPricingMode,
+    );
+    const contextReading = usage ? getContextReading(usage) : null;
+    const contextBasis: 'compaction' | 'native' = extras.contextPctBasis === 'native' ? 'native' : 'compaction';
+    const contextHtml = buildContextTabContent({
+        usedTokens: extras.observation
+            ? (extras.observation.isIncomplete ? null : extras.observation.usedTokens)
+            : (contextReading?.used ?? (extras.contextBreakdown ? extras.contextBreakdown.usedTokens : null)),
+        compactionLimitTokens: extras.observation?.compactionLimit ?? contextReading?.limit ?? extras.contextBreakdown?.effectiveBudgetTokens ?? null,
+        nativeLimitTokens: extras.observation?.nativeLimit ?? extras.contextBreakdown?.nativeLimitTokens ?? null,
+        basis: contextBasis,
+        legacyBreakdown: extras.contextBreakdown ?? null,
+        modelId: usage?.model ?? null,
+        modelLabel: usage?.modelDisplayName ?? null,
+        sessionCallCount: activeConvCalls.length,
+        cacheHitPct: activeOverviewTelemetry?.primary?.tokenCacheHitRate != null
+            ? activeOverviewTelemetry.primary.tokenCacheHitRate * 100
+            : null,
+        errorOrRetryCount: activeConvCalls.filter(c => c.hasError || (c.retries ?? 0) > 0).length,
+        displayCurrency,
+        a11yPatternOverlay,
+        privacyMasked,
+        copyRegister,
+    });
 
     const chatsHtml = buildChatHistoryTabContent(
         allTrajectories,
@@ -1321,11 +1656,13 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         },
     );
 
+    const monthCosts = pricingStore && dailyStore?.getMonthCostBreakdown(nowDate.getFullYear(), nowDate.getMonth() + 1);
+    const modelKey = monthCosts && privacyMasked ? maskedOutputKeys(monthCosts.models.map(model => model.name)) : undefined;
     const pricingHtml = pricingStore
         ? buildPricingTabContent(
             gmFullSummary,
             pricingStore,
-            dailyStore?.getMonthCostBreakdown(nowDate.getFullYear(), nowDate.getMonth() + 1),
+            monthCosts && modelKey ? { ...monthCosts, models: monthCosts.models.map(model => ({ ...model, name: modelKey(model.name) })) } : monthCosts,
             ledgerSettled,
             todayLedgerActive,
             [usage, ...allUsages].some(item => (item?.imageGenStepCount || 0) > 0),
@@ -1340,7 +1677,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
 
     const modelsHtml = buildModelsTabContent(userInfo, modelConfigs, {
         orchestratorSettings: params.orchestratorSettings,
-        quotaSummary: params.quotaSummary,
+        quotaSummary,
         customPricing,
         orchestratorPricingMode,
         quotaRunways: extras.quotaRunways,
@@ -1392,7 +1729,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         now,
     };
     const mergedCalendarOptions: CalendarRenderOptions = extras.calendarOptions
-        ? { ...defaultCalendarOptions, ...extras.calendarOptions }
+        ? { ...defaultCalendarOptions, ...extras.calendarOptions, privacyMasked: privacyMasked || extras.calendarOptions.privacyMasked === true }
         : defaultCalendarOptions;
 
     const calendarHtml = buildCalendarTabContent(dailyStore, calYear, calMonth, mergedCalendarOptions);
@@ -1419,7 +1756,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             quotaDirectionMode: extras.quotaDirectionMode,
             usage,
             modelConfigs,
-            quotaSummary: params.quotaSummary,
+            quotaSummary,
             gmSummary,
             gmConversations,
             customPricing,
@@ -1441,12 +1778,17 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             viewportWidthPx: extras.viewportWidthPx,
             privacyMasked,
             account: activeAccountKey,
+            copyRegister,
+            contextWarnPct,
+            contextCriticalPct,
+            swarmOverview,
+            swarmTopology: extras.swarmTopology,
         })
         : '';
 
     const accountPanelOpts = {
         privacyMasked,
-        quotaCapSummary: resolvedQuotaCapSummary,
+        quotaCapSummary: rawQuotaCapSummary,
         quotaCapEstimator: extras.quotaCapEstimator,
         displayCurrency,
         quotaWindowMode: extras.quotaWindowMode,
@@ -1455,11 +1797,15 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
 
     return {
         overview: overviewHtml + eoc,
-        gm: gmDataHtml,
-        gmdata: gmDataHtml,
+        requests: requestsHtml,
+        gm: requestsHtml,
+        gmdata: requestsHtml,
         sessions: chatsHtml,
         chats: chatsHtml,
+        context: contextHtml,
+        usage: calendarHtml,
         pricing: pricingHtml,
+        quotas: modelsHtml,
         models: modelsHtml,
         calendar: calendarHtml,
         profile: profileHtml,
@@ -1510,6 +1856,27 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
             ? Boolean(extras.appSettings.nativeHudAutoHideOnOverview)
             : true);
 
+    const appSettingsObj = (extras.appSettings ?? {}) as Record<string, unknown>;
+    const rawThemeMode = typeof appSettingsObj.themeMode === 'string'
+        ? appSettingsObj.themeMode
+        : (typeof appSettingsObj.theme === 'string' ? appSettingsObj.theme : 'auto');
+    const themeMode: ThemeModeSetting = (
+        rawThemeMode === 'paper'
+        || rawThemeMode === 'ink'
+        || rawThemeMode === 'light'
+        || rawThemeMode === 'dark'
+    )
+        ? rawThemeMode
+        : 'auto';
+    const autoThemePair: AutoThemePair = appSettingsObj.autoThemePair === 'paper-ink' ? 'paper-ink' : 'light-dark';
+    const a11yPatternOverlay = Boolean(appSettingsObj.a11yPatternOverlay);
+    const copyRegister: CopyRegister = appSettingsObj.copyRegister === 'technical' ? 'technical' : getCopyRegister();
+    const effectiveTheme: EffectiveThemeId = resolveEffectiveThemeId({
+        themeMode,
+        autoThemePair,
+        prefersDark: true,
+    });
+
     const resolvedInitial = resolveTabAlias(initialTab);
     const activeView: CanonicalViewId = resolvedInitial?.tab ?? 'overview';
     const initialAnchor = resolvedInitial?.anchor ?? '';
@@ -1521,41 +1888,64 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
         key: 'nav:tab:settings',
         title: tBi('Settings', '设置'),
         body: tBi(
-            'Overlays & CDP setup, display language & currency, telemetry thresholds, Global Rules, and updates.',
-            '配置悬浮层与 CDP 启动器、界面语言与币种、遥测阈值、全局规则与版本更新。',
+            'Overlays & CDP setup, 8-state Paper/Ink/Light/Dark themes, display language & currency, Global Rules, and updates.',
+            '配置悬浮增强启动器、宣纸/松烟/亮色/暗色 8 态主题、语言与币种、全局规则与版本更新。',
         ),
     });
-    const mainTabSpecs: ReadonlyArray<{ id: CanonicalMainTabId; color: string; labelHtml: string; extraAttrs?: string }> = [
-        { id: 'overview', color: 'blue', labelHtml: tHtml('nav.overview') },
-        { id: 'gm', color: 'orange', labelHtml: tHtml('nav.modelCalls') },
-        { id: 'sessions', color: 'cyan', labelHtml: tHtml('nav.sessions') },
-        { id: 'calendar', color: 'blue', labelHtml: tHtml('nav.usageCost') },
-        { id: 'models', color: 'green', labelHtml: tHtml('nav.modelsQuotas') },
-        { id: 'settings', color: 'slate', labelHtml: tHtml('nav.settings'), extraAttrs: settingsTabTipAttrs },
-    ];
+    const tabIconById: Readonly<Record<CanonicalMainTabId, string>> = {
+        overview: ICON.overview,
+        requests: ICON.requests,
+        sessions: ICON.sessions,
+        context: ICON.context,
+        usage: ICON.usage,
+        quotas: ICON.quotas,
+        settings: ICON.settings,
+    };
+    const tabColorById: Readonly<Record<CanonicalMainTabId, string>> = {
+        overview: 'blue',
+        requests: 'orange',
+        sessions: 'cyan',
+        context: 'teal',
+        usage: 'blue',
+        quotas: 'green',
+        settings: 'slate',
+    };
     const firstTabFocusFallback = !CANONICAL_MAIN_TABS.includes(activeView as CanonicalMainTabId);
-    const mainTabButtonsHtml = mainTabSpecs.map((tab, idx) => {
+    const mainTabButtonsHtml = CANONICAL_TABS.map((tab, idx) => {
         const active = isMainActive(tab.id);
         const tabIndex = active || (firstTabFocusFallback && idx === 0) ? '0' : '-1';
-        return `<button type="button" class="tab-btn${active ? ' active' : ''}" id="tabBtn-${tab.id}" role="tab" data-tab="${tab.id}" data-color="${tab.color}" aria-selected="${active ? 'true' : 'false'}" aria-controls="tab-${tab.id}" tabindex="${tabIndex}"${active ? ' aria-current="page"' : ''}${tab.extraAttrs || ''}><span class="tab-label">${tab.labelHtml}</span></button>`;
+        const extraAttrs = tab.id === 'settings' ? settingsTabTipAttrs : '';
+        const wideLabelHtml = tRegHtml(tab.glossaryKey, undefined, copyRegister);
+        const shortLabel = viewLang === 'zh' ? tab.shortZh : tab.shortEn;
+        return `<button type="button" class="tab-btn${active ? ' active' : ''}" id="tabBtn-${tab.id}" role="tab" data-tab="${tab.id}" data-color="${tabColorById[tab.id]}" aria-selected="${active ? 'true' : 'false'}" aria-controls="tab-${tab.id}" tabindex="${tabIndex}"${active ? ' aria-current="page"' : ''}${extraAttrs}><span class="tab-icon icon" aria-hidden="true">${tabIconById[tab.id]}</span><span class="tab-label tab-label-wide">${wideLabelHtml}</span><span class="tab-label-short" aria-hidden="true">${esc(shortLabel)}</span></button>`;
     }).join('\n        ');
 
     const aboutActive = activeView === 'about';
     const freezeLabel = t('panel.freeze');
     const unfreezeLabel = t('panel.unfreeze');
     const frozenHint = t('panel.frozenHint');
-    const gmSlotHtml = typeof tabs.gm === 'string' ? tabs.gm : tabs.gmdata;
+    const requestsSlotHtml = typeof tabs.requests === 'string'
+        ? tabs.requests
+        : (typeof tabs.gm === 'string' ? tabs.gm : tabs.gmdata);
     const activitySlotHtml = typeof tabs.activity === 'string' ? tabs.activity : '';
     const sessionsSlotHtml = typeof tabs.sessions === 'string' ? tabs.sessions : tabs.chats;
+    const contextSlotHtml = typeof tabs.context === 'string' ? tabs.context : '';
+    const calendarSlotHtml = typeof tabs.calendar === 'string'
+        ? tabs.calendar
+        : (typeof tabs.usage === 'string' ? tabs.usage : '');
+    const modelsSlotHtml = typeof tabs.models === 'string'
+        ? tabs.models
+        : (typeof tabs.quotas === 'string' ? tabs.quotas : '');
     const rawCspNonce = typeof extras.cspNonce === 'string' ? extras.cspNonce.trim() : '';
     const safeCspNonce = /^[A-Za-z0-9+/=_-]{8,128}$/.test(rawCspNonce) ? rawCspNonce : '';
     const cspMetaHtml = safeCspNonce
         ? `\n<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; script-src 'nonce-${esc(safeCspNonce)}';">`
         : '';
     const scriptNonceAttr = safeCspNonce ? ` nonce="${esc(safeCspNonce)}"` : '';
+    const tipCatalogJson = safeJsonForDataScript(DUAL_LAYER_TIPS);
 
     return `<!DOCTYPE html>
-<html lang="${htmlLang}" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}">
+<html lang="${htmlLang}" data-acm-theme="${effectiveTheme}" data-theme="${effectiveTheme}" data-theme-mode="${themeMode}" data-auto-theme-pair="${autoThemePair}" data-a11y-pattern="${a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${copyRegister}" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">${cspMetaHtml}
@@ -1563,7 +1953,8 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
 <style>
 ${getStyles()}
 ${getOverviewStyles()}
-${getGMDataTabStyles()}
+${getAccountPopoverStyles()}
+${getContextTabStyles()}
 ${getPricingTabStyles()}
 ${getCalendarTabStyles()}
 ${getOrchestratorAttributionStyles()}
@@ -1572,7 +1963,8 @@ ${getEditorialStyles()}
 </style>
 ${extras.extraHeadHtml || ''}
 </head>
-<body data-editorial="true" data-acm-surface="${surface}" data-lang="${currentLang}" data-lang-pref="${esc(langPref)}" data-primary-lang="${primaryCompactLang}" data-view-lang="${viewLang}" data-active-tab="${activeView}" data-hud-auto-hide-overview="${hudAutoHideOnOverview ? 'true' : 'false'}"${initialTabAttr}${initialAnchorAttr}${imagesAttr} data-privacy-default="true" data-privacy-masked="${privacyMasked ? 'true' : 'false'}" data-zoom="${zoomLevel}" data-tab-hint-enabled="false" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}" data-hide-eoc="${panelHintPrefs.showEndOfContent ? 'false' : 'true'}">
+<body data-editorial="true" data-acm-surface="${surface}" data-acm-theme="${effectiveTheme}" data-theme="${effectiveTheme}" data-theme-mode="${themeMode}" data-auto-theme-pair="${autoThemePair}" data-a11y-pattern="${a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${copyRegister}" data-lang="${currentLang}" data-lang-pref="${esc(langPref)}" data-primary-lang="${primaryCompactLang}" data-view-lang="${viewLang}" data-active-tab="${activeView}" data-hud-auto-hide-overview="${hudAutoHideOnOverview ? 'true' : 'false'}"${initialTabAttr}${initialAnchorAttr}${imagesAttr} data-privacy-default="true" data-privacy-masked="${privacyMasked ? 'true' : 'false'}" data-zoom="${zoomLevel}" data-tab-hint-enabled="false" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}" data-hide-eoc="${panelHintPrefs.showEndOfContent ? 'false' : 'true'}">
+    ${buildSvgPatternDefsHtml()}
     <div class="panel-topbar">
         <header class="topbar-title">
             <div class="topbar-title-left">
@@ -1631,8 +2023,8 @@ ${extras.extraHeadHtml || ''}
             ${tabs.mastheadControls}
         </div>
 
-        <div class="tab-bar-wrapper">
-        <nav class="tab-bar" id="tabBar" role="tablist" aria-label="${esc(tBi('Monitor sections', '监控面板分区'))}">
+        <div class="tab-bar-wrapper" id="primaryTabNav">
+        <nav class="tab-bar is-v2-seven-tabs" id="tabBar" data-tab-count="7" role="tablist" aria-label="${esc(tBi('Monitor sections', '监控面板分区'))}">
         <div class="tab-slider" aria-hidden="true"></div>
         ${mainTabButtonsHtml}
     </nav>
@@ -1655,22 +2047,29 @@ ${extras.extraHeadHtml || ''}
     <div class="tab-pane${activeView === 'overview' ? ' active' : ''}" id="tab-overview" role="tabpanel" aria-labelledby="tabBtn-overview">
         ${tabs.overview}
     </div>
-    <div class="tab-pane${activeView === 'gm' ? ' active' : ''}" id="tab-gm" role="tabpanel" aria-labelledby="tabBtn-gm">
-        <div class="tab-slot" id="slot-gm" data-tab-slot="gm">${gmSlotHtml}</div>
-        <div class="tab-slot tab-slot-secondary" id="slot-activity" data-tab-slot="activity"${activitySlotHtml ? '' : ' hidden'}>${activitySlotHtml}</div>
+    <div class="tab-pane${activeView === 'requests' ? ' active' : ''}" id="tab-requests" role="tabpanel" aria-labelledby="tabBtn-requests">
+        <span id="tab-gm" data-legacy-pane-alias="requests" hidden></span>
+        <div class="tab-slot" id="slot-requests" data-tab-slot="requests"><div id="slot-gm" data-tab-slot="gm">${requestsSlotHtml}</div></div>
+        ${activitySlotHtml ? `<div class="tab-slot tab-slot-secondary" id="slot-activity-legacy" data-tab-slot="activity">${activitySlotHtml}</div>` : ''}
         ${eoc}
     </div>
     <div class="tab-pane${activeView === 'sessions' ? ' active' : ''}" id="tab-sessions" role="tabpanel" aria-labelledby="tabBtn-sessions">
         <div class="tab-slot" id="slot-sessions" data-tab-slot="sessions">${sessionsSlotHtml}</div>
         ${eoc}
     </div>
-    <div class="tab-pane${activeView === 'calendar' ? ' active' : ''}" id="tab-calendar" role="tabpanel" aria-labelledby="tabBtn-calendar">
-        <div class="tab-slot" id="slot-calendar" data-tab-slot="calendar">${tabs.calendar}</div>
+    <div class="tab-pane${activeView === 'context' ? ' active' : ''}" id="tab-context" role="tabpanel" aria-labelledby="tabBtn-context">
+        <div class="tab-slot" id="slot-context" data-tab-slot="context">${contextSlotHtml}</div>
+        ${eoc}
+    </div>
+    <div class="tab-pane${activeView === 'usage' ? ' active' : ''}" id="tab-usage" role="tabpanel" aria-labelledby="tabBtn-usage">
+        <span id="tab-calendar" data-legacy-pane-alias="usage" hidden></span>
+        <div class="tab-slot" id="slot-calendar" data-tab-slot="calendar">${calendarSlotHtml}</div>
         <div class="tab-slot tab-slot-secondary" id="slot-pricing" data-tab-slot="pricing">${tabs.pricing}</div>
         ${eoc}
     </div>
-    <div class="tab-pane${activeView === 'models' ? ' active' : ''}" id="tab-models" role="tabpanel" aria-labelledby="tabBtn-models">
-        <div class="tab-slot" id="slot-models" data-tab-slot="models">${tabs.models}</div>
+    <div class="tab-pane${activeView === 'quotas' ? ' active' : ''}" id="tab-quotas" role="tabpanel" aria-labelledby="tabBtn-quotas">
+        <span id="tab-models" data-legacy-pane-alias="quotas" hidden></span>
+        <div class="tab-slot" id="slot-models" data-tab-slot="models">${modelsSlotHtml}</div>
         <div class="tab-slot tab-slot-secondary" id="slot-profile" data-tab-slot="profile">${tabs.profile}</div>
         ${eoc}
     </div>
@@ -1683,6 +2082,16 @@ ${extras.extraHeadHtml || ''}
     </div>
 
     </main>
+    <aside id="acmPersistentDrawerRoot" class="acm-persistent-drawer" role="complementary" aria-label="${esc(tBi('Detail Inspector', '明细抽屉'))}" hidden>
+        <div class="acm-drawer-header">
+            <div class="acm-drawer-title-wrap">
+                <h3 class="acm-drawer-title" id="acmPersistentDrawerTitle"></h3>
+                <p class="acm-drawer-subtitle" id="acmPersistentDrawerSubtitle" hidden></p>
+            </div>
+            <button type="button" class="acm-drawer-close-btn" id="acmPersistentDrawerCloseBtn" data-action="closePersistentDrawer" aria-label="${esc(tBi('Close', '关闭'))}">✕</button>
+        </div>
+        <div class="acm-drawer-body" id="acmPersistentDrawerBody" data-scroll-key="drawer-body"></div>
+    </aside>
     <div id="acmLiveRegion" class="sr-only" role="status" aria-live="polite" aria-atomic="true" aria-label="${esc(t('a11y.statusRegionLabel'))}"></div>
     <div id="acmRichTipPopover" class="acm-rich-tip" role="tooltip" hidden data-pinned="false" data-placement="top" aria-hidden="true">
         <div class="acm-rich-tip-head" id="acmRichTipHead" hidden>
@@ -1692,6 +2101,7 @@ ${extras.extraHeadHtml || ''}
         <div class="acm-rich-tip-body" id="acmRichTipBody"></div>
         <div class="acm-rich-tip-meta" id="acmRichTipMeta" hidden></div>
     </div>
+    <script type="application/json" id="acmTipCatalog"${scriptNonceAttr}>${tipCatalogJson}</script>
     <script${scriptNonceAttr}>
         ${getScript()}
     </script>
@@ -1707,7 +2117,8 @@ ${extras.extraHeadHtml || ''}
 export function buildMonitorDocumentHtml(params: MonitorDocumentBuildParams): string {
     const extras = resolveExtras(params);
     const tabs = buildMonitorTabsPayload(params);
-    const modelConfigs = params.modelConfigs ?? params.userStatus?.configs ?? [];
+    const configs = params.modelConfigs ?? params.userStatus?.configs ?? [];
+    const modelConfigs = extras.privacyMasked !== false ? maskModelConfigOutput(configs) : configs;
     const panelHintPrefs: PanelHintPreferences = params.panelHintPrefs ?? {
         showTabScrollHint: true,
         showScrollbar: false,
@@ -1787,4 +2198,110 @@ export function buildMonitorDocumentHtml(params: MonitorDocumentBuildParams): st
         billingDays: params.billingDays ?? {},
         lastUpdatedTime,
     });
+}
+
+// ─── Zero-Specificity `:where(#acm-inline-root)` Compact Inline Widget Builder ─
+
+export interface InlineWidgetPreviewOptions {
+    readonly theme?: EffectiveThemeId;
+    readonly a11yPatternOverlay?: boolean;
+    readonly copyRegister?: CopyRegister;
+    readonly privacyMasked?: boolean;
+    readonly activeTab?: 'context' | 'quotas' | 'waterfall' | 'ambient';
+    readonly quotaPreset?: 'calm' | 'alert';
+    readonly usedTokens?: number | null;
+    readonly limitTokens?: number | null;
+    readonly partitions?: Readonly<Partial<Record<ContentPartitionKey, number>>> | null;
+    readonly quotaRemainingPct?: number;
+    readonly quotaElapsedPct?: number;
+    readonly speedTps?: number;
+    readonly ttftMs?: number;
+    readonly cliLinePreview?: string;
+}
+
+/**
+ * Renders the zero-specificity `:where(#acm-inline-root)` compact 4-tab inline widget
+ * (`widget-inline-preview.html` parity: Context 400-cell Waffle + 8 `>= 24×24px` legend buttons,
+ * Quotas Calm/Alert, 5-Stage Waterfall, and Ambient Ring/HUD/IDE Hover/Pure-Stdin CLI).
+ */
+export function buildInlineWidgetPreviewHtml(options: InlineWidgetPreviewOptions = {}): string {
+    const theme: EffectiveThemeId = options.theme ?? 'paper';
+    const usePatterns = Boolean(options.a11yPatternOverlay) || theme === 'paper' || theme === 'ink';
+    const reg: CopyRegister = options.copyRegister ?? getCopyRegister();
+    const masked = Boolean(options.privacyMasked);
+    const activeTab = options.activeTab ?? 'context';
+    const quotaPreset = options.quotaPreset ?? 'calm';
+
+    const usedTok = options.usedTokens !== undefined ? options.usedTokens : 215_000;
+    const limitTok = options.limitTokens ?? 512_000;
+    const defaultParts: Record<ContentPartitionKey, number> = {
+        chat: 41_000,
+        skills: 30_000,
+        rules: 21_500,
+        tool_results: 86_000,
+        tool_calls: 15_000,
+        system: 13_000,
+        thinking: 8_500,
+    };
+    const waffle = allocateWaffle400(options.partitions ?? defaultParts, usedTok, limitTok);
+    const cellsHtml = waffle
+        ? waffle.cells.map((pk) => {
+            const meta = PARTITION_VISUAL_META[pk];
+            const fill = usePatterns ? `url(#${meta.patternId})` : meta.colorVar;
+            return `<span class="wf-cell" data-partition-key="${pk}"><svg viewBox="0 0 8 8" width="100%" height="100%" preserveAspectRatio="none" aria-hidden="true"><rect width="8" height="8" fill="${fill}"/></svg></span>`;
+        }).join('')
+        : `<p class="empty-msg">${tBiHtml('No active session evidence', '暂无会话上下文数据')}</p>`;
+
+    const legendButtonsHtml = PARTITION_VISUAL_ORDER.map((pk) => {
+        const meta = PARTITION_VISUAL_META[pk];
+        const count = waffle?.counts[pk] ?? 0;
+        const lbl = reg === 'technical'
+            ? tBi(meta.techEn, meta.techZh)
+            : tBi(meta.plainEn, meta.plainZh);
+        return `<button type="button" class="inline-legend-btn" data-partition-key="${pk}" style="min-width:24px;min-height:24px;"><span>${esc(lbl)}</span><span class="tnum">${count}</span></button>`;
+    }).join('');
+
+    const qRem = options.quotaRemainingPct ?? (quotaPreset === 'alert' ? 12 : 68);
+    const qUsed = Math.max(0, Math.min(100, 100 - qRem));
+    const qElap = options.quotaElapsedPct ?? (quotaPreset === 'alert' ? 45 : 35);
+    const qColor = qUsed >= 85 ? 'var(--ed-danger)' : (qUsed >= 65 ? 'var(--ed-warn)' : 'var(--ed-chrome-fill)');
+    const speedUnit = formatSpeedUnitLabel(reg);
+    const speedTps = options.speedTps ?? 48.2;
+    const ttftSec = ((options.ttftMs ?? 620) / 1000).toFixed(2);
+    const cliLine = masked
+        ? `[Masked] · Neon · 42% · ${tBi(`${qRem}% left`, `剩 ${qRem}%`)}`
+        : (options.cliLinePreview ?? `antigravity · Neon · 42% · ${tBi(`${qRem}% left`, `剩 ${qRem}%`)}`);
+
+    return `<div id="acm-inline-root" data-acm-theme="${theme}" data-theme="${theme}" data-a11y-pattern="${options.a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${reg}" data-privacy-masked="${masked ? 'true' : 'false'}">
+    <style>${getInlineWidgetStyles()}</style>
+    ${buildSvgPatternDefsHtml({ svgId: 'acmInlinePatternDefs' })}
+    <div class="inline-widget-tabs" role="tablist" aria-label="${esc(tBi('Inline preview tabs', '内联小组件分区'))}">
+        <button type="button" role="tab" data-inline-tab="context" aria-selected="${activeTab === 'context' ? 'true' : 'false'}">${tRegHtml('nav.context', undefined, reg)}</button>
+        <button type="button" role="tab" data-inline-tab="quotas" aria-selected="${activeTab === 'quotas' ? 'true' : 'false'}">${tRegHtml('nav.quotas', undefined, reg)}</button>
+        <button type="button" role="tab" data-inline-tab="waterfall" aria-selected="${activeTab === 'waterfall' ? 'true' : 'false'}">${tRegHtml('nav.requests', undefined, reg)}</button>
+        <button type="button" role="tab" data-inline-tab="ambient" aria-selected="${activeTab === 'ambient' ? 'true' : 'false'}">${tBiHtml('Surfaces', '常驻表面')}</button>
+    </div>
+    <section data-inline-pane="context"${activeTab === 'context' ? '' : ' hidden'}>
+        <div class="ctx-waffle-400" data-waffle-total="${waffle?.totalCells ?? 0}">${cellsHtml}</div>
+        <div class="ctx-v2-legend" role="group" aria-label="${esc(tBi('Context partitions', '上下文构成图例'))}">${legendButtonsHtml}</div>
+    </section>
+    <section data-inline-pane="quotas" data-quota-preset="${quotaPreset}"${activeTab === 'quotas' ? '' : ' hidden'}>
+        <div class="inline-quota-row">
+            <span class="tnum">${esc(tBi(`${qRem}% left`, `剩 ${qRem}%`))}</span>
+            <div class="inline-quota-bar" style="position:relative;height:6px;background:var(--ed-surface-well);border:1px solid var(--ed-control-border);">
+                <div style="width:${qUsed.toFixed(1)}%;height:100%;background:${qColor};"></div>
+                <span class="wm-tick q-elapsed" style="left:${qElap.toFixed(1)}%;"></span>
+            </div>
+        </div>
+    </section>
+    <section data-inline-pane="waterfall"${activeTab === 'waterfall' ? '' : ' hidden'}>
+        <div class="inline-wf-strip tnum">${esc(tReg('wf.stages.5', undefined, reg))}</div>
+    </section>
+    <section data-inline-pane="ambient"${activeTab === 'ambient' ? '' : ' hidden'}>
+        <div class="inline-ambient-row">
+            <span class="hud-chip-btn tnum">${esc(`${speedTps.toFixed(1)} ${speedUnit} · ${ttftSec}s`)}</span>
+            <div class="cli-strip mono tnum">${esc(cliLine)}</div>
+        </div>
+    </section>
+</div>`;
 }

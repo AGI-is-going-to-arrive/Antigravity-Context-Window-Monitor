@@ -28,7 +28,12 @@ import { CascadeStatus } from '../src/constants';
 import type { LSInfo } from '../src/discovery';
 import { DurableState } from '../src/durable-state';
 import { getLanguage, setLanguageToState } from '../src/i18n-core';
-import type { FullUserStatus, ModelConfig } from '../src/models';
+import {
+    clearLiveModelSyncProvenance,
+    getModelSpecs,
+    type FullUserStatus,
+    type ModelConfig,
+} from '../src/models';
 import * as trackerModule from '../src/tracker';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
 import type { CliUsageScanner } from '../src/cli-usage-scanner';
@@ -54,6 +59,7 @@ import { getScript } from '../src/webview-script';
 import { createFastDurableState } from './helpers/factories';
 
 describe('[app-sidecar-sync-and-bridge]', () => {
+    const fixtureSession = { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'fixture-window' };
     interface HttpResponse {
         status: number;
         headers: http.IncomingHttpHeaders;
@@ -512,7 +518,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                 key: 'appComposerRingEnabled',
                 value: true,
             });
-            expect(enableRes.ok).toBe(true);
+            expect(enableRes.ok, provider.getDurableState().getCommitStatus().errorCode).toBe(true);
             expect(toggleHistory.at(-1)).toEqual({ appComposerRingEnabled: true, appTopBarEnabled: false });
             expect(provider.getCdpStatus().state).toBe('connected');
             expect(pushedPayloads.length).toBeGreaterThan(0);
@@ -1131,7 +1137,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             });
             providers.push(launcherProvider);
             await launcherProvider.pollNow(true);
-            const snapBeforeLauncher = await launcherProvider.getSnapshot({ viewMode: 'aux' });
+            const snapBeforeLauncher = await launcherProvider.getSnapshot({ subject: fixtureSession, viewMode: 'aux' });
             expect(snapBeforeLauncher.data.cdpStatus?.launcherStatus).toBeUndefined();
 
             const setupRes = await launcherProvider.handleAction({ command: 'setupCdpLauncher', viewMode: 'aux' });
@@ -1142,14 +1148,14 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             expect(setupRes.messages?.some(m => m.command === 'cdpLauncherResult')).toBe(true);
             expect(setupRes.messages?.some(m => m.command === 'cdpStatusResult')).toBe(true);
             expect(setupRes.messages?.some(m => m.command === 'syncSettingsControls')).toBe(true);
-            const snapAfterSetup = await launcherProvider.getSnapshot({ viewMode: 'aux' });
+            const snapAfterSetup = await launcherProvider.getSnapshot({ subject: fixtureSession, viewMode: 'aux' });
             expect(snapAfterSetup.data.cdpStatus?.launcherStatus?.installed).toBe(true);
             expect(computeSnapshotHash(snapAfterSetup)).not.toBe(computeSnapshotHash(snapBeforeLauncher));
 
             const removeRes = await launcherProvider.handleAction({ command: 'removeCdpLauncher', viewMode: 'aux' });
             expect(removeRes.ok).toBe(true);
             expect((removeRes.result as { launcherStatus?: { installed?: boolean } })?.launcherStatus?.installed).toBe(false);
-            const snapAfterRemove = await launcherProvider.getSnapshot({ viewMode: 'aux' });
+            const snapAfterRemove = await launcherProvider.getSnapshot({ subject: fixtureSession, viewMode: 'aux' });
             expect(snapAfterRemove.data.cdpStatus?.launcherStatus?.installed).toBe(false);
         });
 
@@ -1171,7 +1177,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                         cycles: [{
                             startTime: '2026-11-22T09:00:00Z',
                             endTime: '2026-11-22T10:00:00Z',
-                            triggeredBy: 'daily-rollover',
+                            triggeredBy: ['daily-rollover'],
                             totalReasoning: 0,
                             totalToolCalls: 0,
                             totalErrors: 0,
@@ -1184,7 +1190,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                             gmTotalTokens: 12_000,
                             gmTotalCacheRead: 3_000,
                             gmTotalAllTokens: 15_000,
-                            gmEstimatedCost: 0.06,
+                            estimatedCost: 0.06,
                             surface: 'app',
                         }],
                     },
@@ -1195,7 +1201,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                 dateKey: todayKey,
                 accounts: {
                     'alice@example.com': {
-                        email: 'alice@example.com',
+                        accountEmail: 'alice@example.com',
                         totalCalls: 1,
                         totalInputTokens: 5_000,
                         totalOutputTokens: 1_000,
@@ -1450,7 +1456,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             // 1-click setupCdpLauncher via SDK scope -> installs hermetically & updates cdpLauncherResult + snapshot
             const setupRes = await sdkHandler.handleActionPayload(
                 { command: 'setupCdpLauncher', viewMode: 'aux' },
-                { transport: 'sdk', authScope: 'sdk' },
+                { transport: 'sdk', authScope: 'sdk', subject: { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'settings' } },
             );
             expect(setupRes.status).toBe(200);
             const setupJson = setupRes.body as Record<string, any>;
@@ -1466,10 +1472,10 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             // After explicit unmask for windowId, real launcherPath is exposed for that window only
             const unmaskRes = await httpRequest(handle.url, 'POST', '/api/action', {
                 headers: { 'Content-Type': 'application/json', ...authHeaders },
-                body: JSON.stringify({ command: 'setPrivacyMask', windowId: 'win-cdp', masked: false }),
+                body: JSON.stringify({ command: 'setPrivacyMask', masked: false }),
             });
             expect(unmaskRes.status).toBe(200);
-            const unmaskedSnapRes = await httpRequest(handle.url, 'GET', '/api/snapshot?view=aux&windowId=win-cdp', {
+            const unmaskedSnapRes = await httpRequest(handle.url, 'GET', '/api/snapshot?view=aux', {
                 headers: { 'X-Monitor-Session': sessionToken },
             });
             expect(unmaskedSnapRes.status).toBe(200);
@@ -1549,7 +1555,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
 
             const removeRes = await sdkHandler.handleActionPayload(
                 { command: 'removeCdpLauncher', viewMode: 'aux' },
-                { transport: 'sdk', authScope: 'sdk' },
+                { transport: 'sdk', authScope: 'sdk', subject: { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'settings' } },
             );
             expect(removeRes.status).toBe(200);
             const removeJson = removeRes.body as Record<string, any>;
@@ -1617,10 +1623,8 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             await seedBucket.update('dailyLedgerState', {
                 version: 1,
                 dateKey: todayKey,
-                surface: 'app',
                 accounts: {
                     'tester@example.com': {
-                        email: 'tester@example.com',
                         accountEmail: 'tester@example.com',
                         totalCalls: 1,
                         totalInputTokens: 20_000,
@@ -1913,7 +1917,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
 
             const revealOkRes = await sdkHandler.handleActionPayload(
                 { command: 'revealCdpLauncher', viewMode: 'aux' },
-                { transport: 'sdk', authScope: 'sdk' },
+                { transport: 'sdk', authScope: 'sdk', subject: { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'settings' } },
             );
             expect(revealOkRes.status).toBe(200);
             const revealOkJson = revealOkRes.body as Record<string, any>;
@@ -2140,6 +2144,220 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             expect(storedWebviewState.activeTab).toBe('pricing');
             expect(storedWebviewState.lastHandledOverlayTabSeq).toBe(2);
             expect(paneById.get('tab-pricing')!.classList.contains('active')).toBe(true);
+        });
+
+        it('Wave 2A (model-scout §C.2): syncs GetAvailableModels via applyModelCatalogSync so Nano Banana 3 (M470) preserves thinkingCapabilityReported=false when supportsThinking is omitted', async () => {
+            clearLiveModelSyncProvenance();
+            const tmp = makeTmpDir('acm-w2a-nb3-');
+            const statePath = path.join(tmp, 'state-v1.json');
+            const m470Config: ModelConfig = {
+                model: 'MODEL_PLACEHOLDER_M470',
+                label: 'Nano Banana 3',
+                supportsImages: true,
+                quotaInfo: {
+                    remainingFraction: 0.85,
+                    resetTime: new Date(Date.now() + 3_600_000).toISOString(),
+                },
+                allowedTiers: ['pro'],
+                mimeTypeCount: 2,
+                isRecommended: false,
+                supportedMimeTypes: ['image/png', 'image/jpeg'],
+            };
+
+            const provider = createSidecarRuntimeProvider({
+                statePath,
+                version: '2.0.0',
+                autoStart: false,
+                disableCliScan: true,
+                enableAutoUpdateCheck: false,
+                deps: {
+                    homedir: () => tmp,
+                    discoverLS: async () => ({
+                        pid: 4242,
+                        port: 61234,
+                        csrfToken: 'nb3-csrf',
+                        useTls: false,
+                        hostname: '127.0.0.1',
+                        surface: 'app',
+                        source: 'env',
+                    }),
+                    fetchFullUserStatus: async () => ({
+                        ok: true,
+                        configs: [m470Config],
+                        userInfo: {
+                            name: 'Test User',
+                            email: 'nb3@example.com',
+                            planName: 'Google AI Pro',
+                            teamsTier: '',
+                            userTierName: 'Pro',
+                            userTierId: 'pro',
+                            defaultModelLabel: 'Nano Banana 3',
+                            planLimits: {
+                                maxNumChatInputTokens: null,
+                                maxNumPremiumChatMessages: null,
+                                maxCustomChatInstructionCharacters: null,
+                                maxNumPinnedContextItems: null,
+                                maxLocalIndexSize: null,
+                                monthlyFlexCreditPurchaseAmount: null,
+                            },
+                            teamConfig: {
+                                allowMcpServers: true,
+                                allowAutoRunCommands: true,
+                                allowBrowserExperimentalFeatures: true,
+                            },
+                            availableCredits: [],
+                            canBuyMoreCredits: false,
+                            browserEnabled: true,
+                            cascadeWebSearchEnabled: true,
+                            knowledgeBaseEnabled: true,
+                            canGenerateCommitMessages: true,
+                            cascadeCanAutoRunCommands: true,
+                            canAllowCascadeInBackground: true,
+                            hasAutocompleteFastMode: true,
+                            allowStickyPremiumModels: true,
+                            allowPremiumCommandModels: true,
+                            hasTabToJump: true,
+                            canCustomizeAppIcon: true,
+                            userTierDescription: '',
+                            upgradeSubscriptionText: '',
+                            modelSortOrder: [],
+                        },
+                    }),
+                    // Real Antigravity LS 1.22.9 GetAvailableModels payload uses a map `models` and omits supportsThinking on Nano Banana 3
+                    fetchAvailableModels: async () => ({
+                        models: {
+                            'gemini-nano-banana-3': {
+                                modelId: 'gemini-nano-banana-3',
+                                model: 'MODEL_PLACEHOLDER_M470',
+                                displayName: 'Nano Banana 3',
+                                apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                                maxTokens: 32768,
+                                maxOutputTokens: 8192,
+                            },
+                        },
+                        imageGenerationModelIds: ['gemini-nano-banana-3'],
+                    }),
+                    fetchOrchestratorSettings: async () => null,
+                    fetchUserQuotaSummary: async () => ({ groups: [] }),
+                    getAllTrajectories: async () => [],
+                },
+            });
+            providers.push(provider);
+
+            await provider.pollNow(true);
+
+            const m470Spec = getModelSpecs().find(s => s.placeholderId === 'MODEL_PLACEHOLDER_M470');
+            expect(m470Spec).toBeDefined();
+            expect(m470Spec?.thinkingCapabilityReported).toBe(false);
+
+            const snap = await provider.getSnapshot({
+                subject: { verifiedPrincipalId: 'p1', sessionId: 's1', boundWindowId: 'sdk-sidebar-nb3' },
+                viewMode: 'sidebar',
+                lang: 'both',
+            });
+            const modelsHtml = String(snap.tabs?.models ?? '');
+            expect(modelsHtml).toContain('Nano Banana 3');
+            expect(modelsHtml).toMatch(/Not reported by host|宿主未上报/);
+        });
+
+        it('Wave 2A (TOS-08): host-bridge exchanges single-use launchNonce once on boot, attaches sdkSession/sdkSessionToken, and preserves paper/ink themes', async () => {
+            const calls: Array<{ url: string; opts: Record<string, unknown> }> = [];
+            const fakeBody = {
+                attrs: { 'data-acm-view': 'aux', 'data-acm-theme': 'paper' } as Record<string, string>,
+                style: {},
+                classList: { toggle: () => {} },
+                getAttribute(k: string) { return this.attrs[k] ?? null; },
+                setAttribute(k: string, v: string) { this.attrs[k] = v; },
+            };
+            const fakeDocEl = {
+                attrs: { 'data-acm-theme': 'paper', 'data-theme': 'dark' } as Record<string, string>,
+                style: { getPropertyValue: () => '', setProperty: () => {}, removeProperty: () => {} },
+                className: 'dark',
+                getAttribute(k: string) { return this.attrs[k] ?? null; },
+                setAttribute(k: string, v: string) { this.attrs[k] = v; },
+            };
+            const fakeWin: Record<string, any> = {
+                location: { href: 'http://127.0.0.1:51111/', origin: 'http://127.0.0.1:51111', pathname: '/', search: '' },
+                document: {
+                    readyState: 'complete',
+                    hidden: false,
+                    visibilityState: 'visible',
+                    body: fakeBody,
+                    documentElement: fakeDocEl,
+                    addEventListener: () => {},
+                    getElementById: () => null,
+                },
+                sidecar: {
+                    conversationId: '',
+                    fetch: async (url: string, opts: Record<string, unknown> = {}) => {
+                        calls.push({ url, opts });
+                        const bodyObj = typeof opts.body === 'string' ? JSON.parse(opts.body) : null;
+                        if (bodyObj?.command === 'exchangeLaunchNonce') {
+                            return {
+                                ok: true,
+                                status: 200,
+                                json: async () => ({
+                                    ok: true,
+                                    result: {
+                                        paired: true,
+                                        sessionId: 'sdk-sess-1',
+                                        boundWindowId: 'sdk-aux-isolated-1',
+                                        sessionToken: 'tok-panel-isolated-1',
+                                    },
+                                }),
+                            };
+                        }
+                        if (url.startsWith('/api/snapshot')) {
+                            return {
+                                ok: true,
+                                status: 200,
+                                headers: { get: () => '"etag-1"' },
+                                json: async () => ({ unchanged: true, hash: 'etag-1' }),
+                            };
+                        }
+                        return {
+                            ok: true,
+                            status: 200,
+                            json: async () => ({ ok: true, result: { pong: true } }),
+                        };
+                    },
+                },
+                addEventListener: () => {},
+                dispatchEvent: () => true,
+                matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+                setTimeout,
+                clearTimeout,
+                URL,
+                URLSearchParams,
+            };
+            fakeWin.window = fakeWin;
+
+            const script = getHostBridgeScript({
+                autoPoll: false,
+                viewMode: 'aux',
+                boundWindowId: 'sdk-aux-isolated-1',
+                launchNonce: 'a'.repeat(64),
+            });
+            vm.runInNewContext(script, fakeWin);
+
+            // paper theme was NOT clobbered by host dark hint
+            expect(fakeBody.getAttribute('data-acm-theme')).toBe('paper');
+
+            // First pollNow exchanges launchNonce once, then attaches sdkSession query param
+            await fakeWin.__ACM_BRIDGE__.pollNow(true);
+            await fakeWin.__ACM_BRIDGE__.sendAction({ command: 'ping' });
+
+            expect(calls).toHaveLength(3);
+            expect(JSON.parse(String(calls[0].opts.body))).toMatchObject({
+                command: 'exchangeLaunchNonce',
+                launchNonce: 'a'.repeat(64),
+            });
+            expect(calls[1].url).toContain('sdkSession=tok-panel-isolated-1');
+            expect(JSON.parse(String(calls[2].opts.body))).toMatchObject({
+                command: 'ping',
+                sdkSessionToken: 'tok-panel-isolated-1',
+                windowId: 'sdk-aux-isolated-1',
+            });
         });
     });
 });

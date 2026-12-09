@@ -47,8 +47,8 @@ export function isEffectiveDisplayLanguage(value: unknown): value is EffectiveDi
 
 // ─── Host Locale Normalization & Per-View Effective Language Engine ──────────
 
-const NEUTRAL_LOCALE_TAGS = new Set(['C', 'POSIX', 'UND', 'UNKNOWN']);
-const CHINESE_PRIMARY_SUBTAGS = new Set(['zh', 'zho', 'cmn', 'yue']);
+const NEUTRAL_LOCALE_TAGS = /* @__PURE__ */ new Set(['C', 'POSIX', 'UND', 'UNKNOWN']);
+const CHINESE_PRIMARY_SUBTAGS = /* @__PURE__ */ new Set(['zh', 'zho', 'cmn', 'yue']);
 const VALID_LOCALE_TAG_RE = /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/;
 
 /**
@@ -209,7 +209,7 @@ function parseTranslationCatalog(raw: string): Readonly<Record<string, Translati
  * strictly enforce the v1.18.0 terminology glossary:
  * 账号 / 配额 / 费用 / 冷启动 (vs 实测 缓存未命中) / 首字延迟 / 模型调用 / 原生窗口上限 / 冻结面板.
  */
-export const CORE_TRANSLATIONS: Readonly<Record<string, TranslationEntry>> = parseTranslationCatalog(`statusBar.initializing\tContext...\t上下文...
+export const CORE_TRANSLATIONS: Readonly<Record<string, TranslationEntry>> = /* @__PURE__ */ parseTranslationCatalog(`statusBar.initializing\tContext...\t上下文...
 statusBar.disconnectedLabel\tContext: N/A\t上下文：不可用
 statusBar.backendNotFound\tAntigravity backend not found. Waiting for the language server or agy hub.\t未找到 Antigravity 后端，正在等待语言服务器或 agy hub 启动。
 statusBar.backendConnectionLost\tConnection to the Antigravity backend was lost. Reconnecting...\t与 Antigravity 后端的连接已断开，正在重新连接...
@@ -290,7 +290,7 @@ panel.currentSessionLabel\tCurrent Session\t当前会话`);
  * Plan ROI reference disclaimer, Swarm/Subagent tracking, Handoff v2, Compaction Recovery Brief,
  * 6-tab Settings / JSON backup / Redacted diagnostics, and A11y polite live-region announcements).
  */
-export const PHASE3_TRANSLATIONS: Readonly<Record<string, TranslationEntry>> = parseTranslationCatalog(`nav.overview\tOverview\t概览
+export const PHASE3_TRANSLATIONS: Readonly<Record<string, TranslationEntry>> = /* @__PURE__ */ parseTranslationCatalog(`nav.overview\tOverview\t概览
 nav.modelCalls\tModel Calls\t模型调用
 nav.sessions\tSessions\t会话
 nav.usageCost\tUsage & Cost\t用量与费用
@@ -443,7 +443,7 @@ modelCalls.subagentBadge\tSubagent\t子智能体
 modelCalls.historicalDayBadge\tPrior Day\t历史日期`);
 
 /** Explicit set of v1.18.4 quota-cap, `agy usage`, and call-log scope keys. */
-export const V1184_TRANSLATION_KEYS: ReadonlySet<string> = new Set([
+export const V1184_TRANSLATION_KEYS: ReadonlySet<string> = /* @__PURE__ */ new Set([
     'quota.estApiEqvCap',
     'quota.estRemainingValue',
     'quota.estUsedValue',
@@ -481,13 +481,14 @@ export const V1184_TRANSLATION_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /** Explicit set of Phase 3 Wave 3B catalog keys for programmatic dead-key audits. */
-export const PHASE3_WAVE3B_KEYS: ReadonlySet<string> = new Set(Object.keys(PHASE3_TRANSLATIONS));
+export const PHASE3_WAVE3B_KEYS: ReadonlySet<string> = /* @__PURE__ */ new Set(/* @__PURE__ */ Object.keys(PHASE3_TRANSLATIONS));
 
 /** All translatable string keys used across the extension and Antigravity App UI. */
-export const translations: Record<string, TranslationEntry> = {
-    ...CORE_TRANSLATIONS,
-    ...PHASE3_TRANSLATIONS,
-};
+export const translations: Record<string, TranslationEntry> = /* @__PURE__ */ Object.assign(
+    {},
+    CORE_TRANSLATIONS,
+    PHASE3_TRANSLATIONS,
+);
 
 // ─── Current Language Preference & Effective State ───────────────────────────
 
@@ -872,4 +873,1108 @@ export function formatRecentCallsScopeLabel(
         default:
             return t('modelCalls.scopeCurrentCycle', lang);
     }
+}
+
+// ─── v2.1 Unified 56-Key 4-Way Glossary, Dual-Layer ? Tips & PlainCopyLint ───
+
+export type CopyRegister = 'plain' | 'technical';
+export type EffectiveLanguage = 'en' | 'zh' | 'both';
+export type InterpolationParams = Readonly<Record<string, string | number>>;
+
+export interface GlossaryEntry {
+    readonly zhPlain: string;
+    readonly zhTechnical: string;
+    readonly enPlain: string;
+    readonly enTechnical: string;
+    /** Full prose sentences resolve `'both'` to single primary host language (`zh` vs `en`). */
+    readonly isProse?: boolean;
+}
+
+export const V2_GLOSSARY_KEYS = [
+    'nav.overview',
+    'nav.requests',
+    'nav.sessions',
+    'nav.context',
+    'nav.usage',
+    'nav.quotas',
+    'nav.settings',
+    'nav.about',
+    'overview.title',
+    'lock.toggle',
+    'lock.workerBanner',
+    'lock.backToMain',
+    'ctx.basis.compaction',
+    'ctx.basis.native',
+    'ctx.cta.inspect',
+    'ctx.cta.largest',
+    'ctx.view.map',
+    'ctx.view.grid',
+    'ctx.prov.exact',
+    'ctx.prov.reconciled',
+    'ctx.headroom',
+    'ctx.health.facets',
+    'ctx.tuning.title',
+    'ctx.inspector.badge',
+    'perf.speedUnit',
+    'perf.speedTtft',
+    'cache.gemini',
+    'cache.claude5m',
+    'cache.claude1h',
+    'cache.unreported',
+    'cache.netWriteCost',
+    'req.payloadChip',
+    'req.chartModes',
+    'req.metrics.7',
+    'wf.stages.5',
+    'team.header',
+    'team.scopeToggle',
+    'sess.views',
+    'sess.badges',
+    'sess.toolCats.9',
+    'usage.heatmap',
+    'usage.costToggle',
+    'quota.direction',
+    'quota.pace.under',
+    'quota.pace.on',
+    'quota.pace.over',
+    'quota.eta.safe',
+    'quota.eta.deplete',
+    'quota.curve',
+    'ambient.names',
+    'settings.themes',
+    'settings.a11y',
+    'settings.register',
+    'settings.launcher',
+    'settings.storage',
+    'privacy.maskedToken',
+] as const;
+
+export type GlossaryKey = (typeof V2_GLOSSARY_KEYS)[number];
+
+/** Canonical 56 × 4 = 224 Unified Glossary Catalog (`ARCHITECTURE_DEV_SPEC.md` §6.5.B). */
+export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
+    'nav.overview': {
+        zhPlain: '概览',
+        zhTechnical: '概览',
+        enPlain: 'Overview',
+        enTechnical: 'Overview',
+    },
+    'nav.requests': {
+        zhPlain: '请求',
+        zhTechnical: '请求',
+        enPlain: 'Requests',
+        enTechnical: 'Requests',
+    },
+    'nav.sessions': {
+        zhPlain: '会话',
+        zhTechnical: '会话',
+        enPlain: 'Sessions',
+        enTechnical: 'Sessions',
+    },
+    'nav.context': {
+        zhPlain: '上下文',
+        zhTechnical: '上下文',
+        enPlain: 'Context',
+        enTechnical: 'Context',
+    },
+    'nav.usage': {
+        zhPlain: '用量与费用',
+        zhTechnical: '用量与费用',
+        enPlain: 'Usage & Cost',
+        enTechnical: 'Usage & Cost',
+    },
+    'nav.quotas': {
+        zhPlain: '配额',
+        zhTechnical: '配额',
+        enPlain: 'Quotas',
+        enTechnical: 'Quotas',
+    },
+    'nav.settings': {
+        zhPlain: '设置',
+        zhTechnical: '设置',
+        enPlain: 'Settings',
+        enTechnical: 'Settings',
+    },
+    'nav.about': {
+        zhPlain: '关于',
+        zhTechnical: '关于 (About)',
+        enPlain: 'About',
+        enTechnical: 'About',
+    },
+    'overview.title': {
+        zhPlain: '当前对话实时状态',
+        zhTechnical: '实时总控台 (Mission Control)',
+        enPlain: 'Live Conversation Status',
+        enTechnical: 'Live Mission Control',
+    },
+    'lock.toggle': {
+        zhPlain: '锁定主对话',
+        zhTechnical: '锁定 Root 会话 (Lock-to-Main)',
+        enPlain: 'Lock to Main Chat',
+        enTechnical: 'Lock Root Session',
+    },
+    'lock.workerBanner': {
+        zhPlain: '正在查看并行助手：{name}',
+        zhTechnical: '临时检视 Worker：{name} (inspectedMemberId)',
+        enPlain: 'Inspecting helper: {name}',
+        enTechnical: 'Inspecting worker: {name}',
+        isProse: true,
+    },
+    'lock.backToMain': {
+        zhPlain: '← 返回主对话',
+        zhTechnical: '← 返回 Coordinator 主会话',
+        enPlain: '← Back to Main Chat',
+        enTechnical: '← Back to Coordinator',
+    },
+    'ctx.basis.compaction': {
+        zhPlain: '自动精简线 {cap}',
+        zhTechnical: '压缩阈值 {cap} (Compaction)',
+        enPlain: 'Auto-Compact {cap}',
+        enTechnical: 'Compaction Cap {cap}',
+    },
+    'ctx.basis.native': {
+        zhPlain: '最大容量 {cap}',
+        zhTechnical: '原生窗口 {cap} (Native)',
+        enPlain: 'Max Capacity {cap}',
+        enTechnical: 'Native Window {cap}',
+    },
+    'ctx.cta.inspect': {
+        zhPlain: '查看空间明细 →',
+        zhTechnical: '打开上下文构成 →',
+        enPlain: 'Inspect Space →',
+        enTechnical: 'Open Context Anatomy →',
+    },
+    'ctx.cta.largest': {
+        zhPlain: '定位最大占用项 →',
+        zhTechnical: '检视最大 Partition 条目 →',
+        enPlain: 'Locate Largest Item →',
+        enTechnical: 'Inspect Top Partition Item →',
+    },
+    'ctx.view.map': {
+        zhPlain: '面积图',
+        zhTechnical: 'Squarified Treemap (share^0.35)',
+        enPlain: 'Area Map',
+        enTechnical: 'Squarified Treemap (share^0.35)',
+    },
+    'ctx.view.grid': {
+        zhPlain: '方格图',
+        zhTechnical: '400 格华夫图 (50×8 Waffle)',
+        enPlain: 'Block Grid',
+        enTechnical: '400-Cell Waffle (50×8)',
+    },
+    'ctx.prov.exact': {
+        zhPlain: '精确',
+        zhTechnical: '精确 (RPC 真值)',
+        enPlain: 'Exact',
+        enTechnical: 'Exact (Host RPC)',
+    },
+    'ctx.prov.reconciled': {
+        zhPlain: '估算 (真值总和对齐)',
+        zhTechnical: '~估算 (字节权重锚定总和)',
+        enPlain: 'Estimated (Reconciled to Exact Total)',
+        enTechnical: '~Est. (Byte-Weighted Reconciled)',
+    },
+    'ctx.headroom': {
+        zhPlain: '预计还可对话 ~{n} 轮',
+        zhTechnical: '预测余量 ~{n} turns',
+        enPlain: '~{n} turns remaining',
+        enTechnical: '~{n} turns headroom',
+        isProse: true,
+    },
+    'ctx.health.facets': {
+        zhPlain: '缓存复用 · 起步轻重 · 增长节奏 · 运行稳定',
+        zhTechnical: 'Cache · Lean Start · Pace · Reliability',
+        enPlain: 'Cache Reuse · Light Start · Growth Pace · Stability',
+        enTechnical: 'Cache · Lean Start · Pace · Reliability',
+    },
+    'ctx.tuning.title': {
+        zhPlain: '省空间建议模拟',
+        zhTechnical: '反事实压缩与工具裁剪模拟 (Tuned for you)',
+        enPlain: 'Space-Saving Simulator',
+        enTechnical: 'Counterfactual Compaction & Pruning',
+    },
+    'ctx.inspector.badge': {
+        zhPlain: '实时读取本地内容 · 不另存副本',
+        zhTechnical: '仅内存按需流式预览 (ctxtext) · 零落盘',
+        enPlain: 'Read live from disk · never stored',
+        enTechnical: 'In-memory ctxtext stream · zero retention',
+    },
+    'perf.speedUnit': {
+        zhPlain: '{v} 词元/秒',
+        zhTechnical: '{v} tok/s',
+        enPlain: '{v} tok/s',
+        enTechnical: '{v} tok/s',
+    },
+    'perf.speedTtft': {
+        zhPlain: '生成速度 {v} 词元/秒 · 首字响应 {ttft}',
+        zhTechnical: '解码速率 {v} tok/s · TTFT {ttft}',
+        enPlain: 'Output Speed {v} tok/s · First Token {ttft}',
+        enTechnical: 'Decode {v} tok/s · TTFT {ttft}',
+        isProse: true,
+    },
+    'cache.gemini': {
+        zhPlain: '上次输入复用 {p}% · 自动记忆 · 停顿 {age} 仍有效',
+        zhTechnical: '实证隐式 LRU 复用 {p}% · 停顿 {age}',
+        enPlain: 'Last input reused {p}% · Auto-cached · active ({age})',
+        enTechnical: 'Implicit LRU reuse {p}% · {age} idle',
+        isProse: true,
+    },
+    'cache.claude5m': {
+        zhPlain: '上次输入复用 {p}% · 临时记忆（约 5 分钟窗口）',
+        zhTechnical: '临时缓存 {p}% (Ephemeral ~5m 预估)',
+        enPlain: 'Last input reused {p}% · Short-term (~5m est.)',
+        enTechnical: 'Ephemeral ~5m reuse {p}%',
+        isProse: true,
+    },
+    'cache.claude1h': {
+        zhPlain: '上次输入复用 {p}% · 长时记忆（1 小时窗口）',
+        zhTechnical: '1h 显式缓存 {p}% (Ephemeral 1h)',
+        enPlain: 'Last input reused {p}% · 1h cache window',
+        enTechnical: 'Ephemeral 1h reuse {p}%',
+        isProse: true,
+    },
+    'cache.unreported': {
+        zhPlain: '该模型未提供缓存复用统计',
+        zhTechnical: '未上报缓存遥测（聚合分母已剔除）',
+        enPlain: 'Cache reuse not reported by model',
+        enTechnical: 'Unreported cache telemetry (excluded)',
+        isProse: true,
+    },
+    'cache.netWriteCost': {
+        zhPlain: '缓存写入净投入 +{p}%',
+        zhTechnical: 'Cache Write 预热净增 +{p}%',
+        enPlain: 'Net cache write +{p}%',
+        enTechnical: 'Cache write surcharge +{p}%',
+    },
+    'req.payloadChip': {
+        zhPlain: '每次发送内容占比',
+        zhTechnical: '上行载荷构成 (Payload Anatomy)',
+        enPlain: 'What Each Request Sends',
+        enTechnical: 'Upstream Payload Anatomy',
+    },
+    'req.chartModes': {
+        zhPlain: '柱状图 / 折线图',
+        zhTechnical: '堆叠/刻标柱图 / Monotone-X 折线',
+        enPlain: 'Bars / Lines',
+        enTechnical: 'Stacked/Marker Bars / Monotone-X',
+    },
+    'req.metrics.7': {
+        zhPlain: '用量 · 花费 · 请求数 · 速度 · 首字响应 · 空间增量 · 缓存复用%',
+        zhTechnical: 'Tokens · Cost · Count · Decode · TTFT · Context Δ · Cache %',
+        enPlain: 'Volume · Cost · Requests · Speed · First Token · Space Δ · Cache %',
+        enTechnical: 'Tokens · Cost · Count · Decode · TTFT · Context Δ · Cache %',
+    },
+    'wf.stages.5': {
+        zhPlain: '1.停顿与缓存 · 2.首字响应 · 3.思考推演(~估) · 4.正文生成(~估) · 5.工具执行间隔',
+        zhTechnical: '1.Idle & Cache · 2.TTFT · 3.Thinking(~Est) · 4.Decode(~Est) · 5.Tool Gap',
+        enPlain: '1.Idle & Cache · 2.First Token · 3.Thinking(~Est) · 4.Streaming(~Est) · 5.Tool Gap',
+        enTechnical: '1.Idle & Empirical · 2.TTFT · 3.Thinking(~Est) · 4.Decode(~Est) · 5.Tool Gap',
+    },
+    'team.header': {
+        zhPlain: '并行协作子任务（主对话 + {n} 个并行助手）',
+        zhTechnical: '活跃 Swarm 拓扑 (Coordinator + {n}× Workers)',
+        enPlain: 'Parallel Team (Main + {n} helpers)',
+        enTechnical: 'Swarm Topology (Coordinator + {n}×)',
+    },
+    'team.scopeToggle': {
+        zhPlain: '含并行助手合计 ↔ 仅当前对话',
+        zhTechnical: '含子代理汇总 (Roll-up) ↔ 仅自身 (Self)',
+        enPlain: 'With Parallel Helpers ↔ This Chat Only',
+        enTechnical: 'Swarm Roll-up ↔ Self Only',
+    },
+    'sess.views': {
+        zhPlain: '会话列表树 ↔ 习惯洞察',
+        zhTechnical: '会话树 (Session Tree) ↔ 行为洞察 (Activity Bento)',
+        enPlain: 'Conversation Tree ↔ Usage Patterns',
+        enTechnical: 'Session Tree ↔ Activity Bento',
+    },
+    'sess.badges': {
+        zhPlain: '含回退记录 · 已自动精简',
+        zhTechnical: 'Rewind 分支回退 · Checkpoint 压缩',
+        enPlain: 'Rewound · Auto-Compacted',
+        enTechnical: 'Branch Rewind · Checkpoint Compaction',
+    },
+    'sess.toolCats.9': {
+        zhPlain: '读文件 · 跑命令 · 改代码 · 搜内容 · 写文件 · 找路径 · 子任务 · 扩展工具 · 其他',
+        zhTechnical: 'Read · Bash/Cmd · Edit · Grep · Write · Glob · Subagent · MCP · Other',
+        enPlain: 'Read File · Run Cmd · Edit Code · Search · Write File · Find Path · Subtasks · MCP Tools · Other',
+        enTechnical: 'Read · Exec · Edit · Grep · Write · Glob · Subagent · MCP · Other',
+    },
+    'usage.heatmap': {
+        zhPlain: '过去一年活跃度（53 周）',
+        zhTechnical: '53 周四分位用量热力图 (Quartile)',
+        enPlain: 'Past Year Activity (53 Weeks)',
+        enTechnical: '53-Week Quartile Heatmap',
+    },
+    'usage.costToggle': {
+        zhPlain: '实际参考花费（含缓存优惠） ↔ 无缓存列表原价（省 {p}%）',
+        zhTechnical: '含缓存 API 等效费用 ↔ 无缓存基准原价',
+        enPlain: 'Est. Cost (w/ Cache) ↔ Uncached List ({p}% saved)',
+        enTechnical: 'With-Cache API Equiv. ↔ Uncached Base',
+    },
+    'quota.direction': {
+        zhPlain: '剩余优先 ↔ 已用占比',
+        zhTechnical: 'Left 剩余优先 ↔ Used 已用占比',
+        enPlain: 'Remaining First ↔ Used %',
+        enTechnical: 'Left ↔ Used',
+    },
+    'quota.pace.under': {
+        zhPlain: '消耗比时间进度慢 {p}%（配额充裕）',
+        zhTechnical: 'Pace -{p}%（低于均匀线）',
+        enPlain: '{p}% under even pace (comfortable)',
+        enTechnical: 'Pace -{p}%',
+        isProse: true,
+    },
+    'quota.pace.on': {
+        zhPlain: '消耗与时间进度一致',
+        zhTechnical: 'Pace 0%（贴合均匀线）',
+        enPlain: 'Right on even pace',
+        enTechnical: 'Pace 0%',
+        isProse: true,
+    },
+    'quota.pace.over': {
+        zhPlain: '消耗比时间进度快 {p}%（注意节奏）',
+        zhTechnical: 'Pace +{p}%（高于均匀线）',
+        enPlain: '{p}% ahead of even pace (watch burn)',
+        enTechnical: 'Pace +{p}%',
+        isProse: true,
+    },
+    'quota.eta.safe': {
+        zhPlain: '按当前静默节奏可撑至重置',
+        zhTechnical: 'Active/EWMA OLS：预计撑过重置',
+        enPlain: 'On current quiet pace, lasts until reset',
+        enTechnical: 'Active/EWMA OLS: lasts past reset',
+        isProse: true,
+    },
+    'quota.eta.deplete': {
+        zhPlain: '按当前消耗节奏预计 {time} 用完',
+        zhTechnical: 'Active/EWMA OLS：预计 {time} 耗尽',
+        enPlain: 'At current burn pace, runs out {time}',
+        enTechnical: 'Active/EWMA OLS: depletes {time}',
+        isProse: true,
+    },
+    'quota.curve': {
+        zhPlain: '配额消耗走势',
+        zhTechnical: '配额燃尽曲线 (quotaCurve + OLS)',
+        enPlain: 'Quota Burn Trend',
+        enTechnical: 'quotaCurve (Even-Burn + OLS)',
+    },
+    'ambient.names': {
+        zhPlain: '窗口右上角浮条 · 输入框进度环 · IDE 底部状态栏 · 面板顶栏 · 终端状态行',
+        zhTechnical: 'TopBar CDP Pill · Composer Ring · IDE Status Bar · #nativeHudHost · agy-statusline',
+        enPlain: 'Top Bar Pill · Composer Ring · IDE Status Bar · Panel HUD · Terminal Line',
+        enTechnical: 'TopBar CDP Pill · Composer Ring · IDE Status Bar · #nativeHudHost · agy-statusline',
+    },
+    'settings.themes': {
+        zhPlain: '亮色 · 暗色 · 宣纸 · 松烟',
+        zhTechnical: 'Light · Dark · Paper · Ink',
+        enPlain: 'Light · Dark · Paper · Ink',
+        enTechnical: 'Light · Dark · Paper · Ink',
+    },
+    'settings.a11y': {
+        zhPlain: '色觉友好纹理',
+        zhTechnical: '色觉友好纹理 (Okabe-Ito + SVG Pattern)',
+        enPlain: 'Colorblind-Safe Patterns',
+        enTechnical: 'A11y Patterns (Okabe-Ito + SVG)',
+    },
+    'settings.register': {
+        zhPlain: '通俗直白 ↔ 开发者术语',
+        zhTechnical: 'copyRegister: plain ↔ technical',
+        enPlain: 'Plain Language ↔ Developer Terms',
+        enTechnical: 'copyRegister: plain ↔ technical',
+    },
+    'settings.launcher': {
+        zhPlain: 'Antigravity 悬浮增强启动器',
+        zhTechnical: '零魔改持久化 CDP 启动器',
+        enPlain: 'Antigravity Overlay Enhancer Launcher',
+        enTechnical: 'Zero-Patch Persistent CDP Launcher',
+    },
+    'settings.storage': {
+        zhPlain: '本地数据占用与清理',
+        zhTechnical: 'Phase-0 存储分片健康与死桶清理',
+        enPlain: 'Local Storage & Cleanup',
+        enTechnical: 'Phase-0 Sharded Storage & GC',
+    },
+    'privacy.maskedToken': {
+        zhPlain: '[已打码]',
+        zhTechnical: '[已脱敏 / Masked]',
+        enPlain: '[Masked]',
+        enTechnical: '[Redacted / Masked]',
+    },
+};
+
+export type ShortNavTabId =
+    | 'overview'
+    | 'requests'
+    | 'sessions'
+    | 'context'
+    | 'usage'
+    | 'quotas'
+    | 'settings';
+
+export const SHORT_NAV_LABELS: Readonly<Record<ShortNavTabId, { readonly zh: string; readonly en: string }>> = {
+    overview: { zh: '概览', en: 'Home' },
+    requests: { zh: '请求', en: 'Calls' },
+    sessions: { zh: '会话', en: 'Chats' },
+    context: { zh: '空间', en: 'Ctx' },
+    usage: { zh: '用量', en: 'Usage' },
+    quotas: { zh: '配额', en: 'Quota' },
+    settings: { zh: '设置', en: 'Prefs' },
+};
+
+let currentCopyRegister: CopyRegister = 'plain';
+
+export function isCopyRegister(value: unknown): value is CopyRegister {
+    return value === 'plain' || value === 'technical';
+}
+
+export function getCopyRegister(): CopyRegister {
+    return currentCopyRegister;
+}
+
+export function setCopyRegisterInMemory(register: CopyRegister): CopyRegister {
+    if (isCopyRegister(register)) {
+        currentCopyRegister = register;
+    }
+    return currentCopyRegister;
+}
+
+function interpolateTemplate(template: string, params?: InterpolationParams): string {
+    if (!params) {
+        return template;
+    }
+    return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (full, token: string) => {
+        if (Object.prototype.hasOwnProperty.call(params, token)) {
+            return String(params[token]);
+        }
+        return full;
+    });
+}
+
+function resolveGlossaryEffectiveLanguage(
+    langOverride?: EffectiveLanguage | 'auto',
+    isProse?: boolean,
+): EffectiveLanguage {
+    const raw = langOverride ?? currentLanguage;
+    if (raw === 'zh' || raw === 'en') {
+        return raw;
+    }
+    if (raw === 'auto') {
+        return detectHostLocaleLanguage(getRuntimeLocaleSources());
+    }
+    // In `'both'` mode, full prose sentences resolve to the host's primary language (`zh` vs `en`).
+    if (isProse) {
+        return detectHostLocaleLanguage(getRuntimeLocaleSources());
+    }
+    return 'both';
+}
+
+export function tReg(
+    key: GlossaryKey,
+    params?: InterpolationParams,
+    register: CopyRegister = currentCopyRegister,
+    langOverride?: EffectiveLanguage,
+): string {
+    const entry = V2_GLOSSARY[key];
+    if (!entry) {
+        return key;
+    }
+    const reg: CopyRegister = isCopyRegister(register) ? register : 'plain';
+    const zh = interpolateTemplate(reg === 'technical' ? entry.zhTechnical : entry.zhPlain, params);
+    const en = interpolateTemplate(reg === 'technical' ? entry.enTechnical : entry.enPlain, params);
+    const effLang = resolveGlossaryEffectiveLanguage(langOverride, entry.isProse);
+    if (effLang === 'zh') {
+        return zh;
+    }
+    if (effLang === 'en') {
+        return en;
+    }
+    if (en === zh) {
+        return en;
+    }
+    return `${en} / ${zh}`;
+}
+
+export function tRegHtml(
+    key: GlossaryKey,
+    params?: InterpolationParams,
+    register: CopyRegister = currentCopyRegister,
+    langOverride?: EffectiveLanguage,
+): string {
+    const entry = V2_GLOSSARY[key];
+    if (!entry) {
+        return escapeHtml(key);
+    }
+    const reg: CopyRegister = isCopyRegister(register) ? register : 'plain';
+    const zh = interpolateTemplate(reg === 'technical' ? entry.zhTechnical : entry.zhPlain, params);
+    const en = interpolateTemplate(reg === 'technical' ? entry.enTechnical : entry.enPlain, params);
+    const effLang = resolveGlossaryEffectiveLanguage(langOverride, entry.isProse);
+    return tBiHtml(en, zh, ' / ', effLang);
+}
+
+/**
+ * Returns compact `<= 480px` / `<= 640px` `AUX_PANE` short 7-tab label (`概览..设置` / `Home..Prefs`).
+ * Note: at `<= 480px`, `'both'` automatically folds to the host's primary language (`zh` or `en`).
+ */
+export function getShortNavLabel(
+    tabId: ShortNavTabId,
+    langOverride?: EffectiveLanguage | 'auto',
+    localeOverrides: HostLocaleSources = {},
+): string {
+    const pair = SHORT_NAV_LABELS[tabId];
+    const raw = langOverride ?? currentLanguage;
+    if (raw === 'zh') {
+        return pair.zh;
+    }
+    if (raw === 'en') {
+        return pair.en;
+    }
+    const primary = detectHostLocaleLanguage(getRuntimeLocaleSources(localeOverrides));
+    return primary === 'zh' ? pair.zh : pair.en;
+}
+
+// ─── 17-Topic Dual-Layer ? Explain Catalog (`#acmRichTipPopover`) ─────────────
+
+export interface DualLayerTipCopy {
+    readonly titleZh: string;
+    readonly titleEn: string;
+    readonly plainSummaryZh: string;
+    readonly plainSummaryEn: string;
+    readonly whenToCareZh: string;
+    readonly whenToCareEn: string;
+    readonly techProvenanceZh: string;
+    readonly techProvenanceEn: string;
+}
+
+export const DUAL_LAYER_TIP_TOPICS = [
+    'cache',
+    'speed',
+    'cap',
+    'pace',
+    'treemap',
+    'rollup',
+    'health',
+    'simulator',
+    'waterfall',
+    'rootLock',
+    'orchestrator',
+    'focusTime',
+    'storage',
+    'quotaWeights',
+    'quotaValuationBasis',
+    'payload',
+    'privacy',
+] as const;
+
+export type DualLayerTipTopic = (typeof DUAL_LAYER_TIP_TOPICS)[number];
+
+const QUOTA_WEIGHTS_TIP: DualLayerTipCopy = {
+    titleZh: '共享配额池与模型扣额倍率',
+    titleEn: 'Shared Pool & Model Deduction Weights',
+    plainSummaryZh:
+        'Gemini 4 各模型共享同一配额池（实测校准 7 天池约为 5 小时池的 4.000 倍）：Neon 与 Hydrogen 按 1 倍接口参考价扣额，Carbon 每花 1 美元接口价约扣减 3 倍池配额（每词元约为 Neon 的 4 倍）；0% 缓存未命中时，提示词输入词元消耗为 95% 缓存折扣读入的 20 倍（不含输出词元）。',
+    plainSummaryEn:
+        'Gemini 4 models share one pool (calibrated 7d ≈ 4.000x 5h): Neon & Hydrogen deduct at 1x API list price, whereas Carbon deducts ~3x per API dollar (~4x Neon per token). Cold cache misses cost 20x on prompt input tokens vs 95%-discounted warm reads (excluding output tokens).',
+    whenToCareZh:
+        '什么时候关注：大量使用 Carbon 时，按 1 倍接口价折算的表观配额上限会从 ~$600/$2,400 变为 ~$200/$800（Ultra 20x），属模型权重差异而非账号降额。',
+    whenToCareEn:
+        'When to care: Heavy Carbon usage lowers 1x API-dollar apparent caps (~$600/$2,400 Neon -> ~$200/$800 Carbon on Ultra 20x) due to model weight, not an account quota cut.',
+    techProvenanceZh:
+        '池基准容量 C_pool = Σ(w_m·Δcost_m)/ΣΔq (w_Neon=w_Hydrogen=1, w_Carbon=3, w_Argon=3 先验；Orchestrator 继承对应底座权重 w=3/w=1，未定价路由标为部分/不可用；Opus 5.5 $4/$0.20/$20、Sonnet 5.5 $2/$0.10/$10) · 声明：模型权重与 4.000× 池比属客户端实测经验模型，非官方承诺',
+    techProvenanceEn:
+        'Pool baseline C_pool = sum(w_m * dCost_m) / sum(dQ) (w_Neon=w_Hydrogen=1, w_Carbon=3, w_Argon=3 prior; Orchestrator inherits mapped base weight w=3/w=1, unpriced routes mark partial/unavailable; Opus 5.5 $4/$0.20/$20, Sonnet 5.5 $2/$0.10/$10) · Disclaimer: weights and 4.000x ratio are empirical client estimates, not official guarantees',
+};
+
+export const DUAL_LAYER_TIPS: Readonly<Record<DualLayerTipTopic, DualLayerTipCopy>> = {
+    cache: {
+        titleZh: '上文复用节省（对话缓存）',
+        titleEn: 'Prompt Cache Reuse',
+        plainSummaryZh:
+            '系统会自动记住前面聊过的内容，下次提问只需计费新增部分，速度更快且费用低约 85%–95%。Gemini 4 停顿 8 分钟甚至 1 小时后通常仍能高比例复用，不会在 5 分钟时误报过期。',
+        plainSummaryEn:
+            'Prior conversation history is reused automatically, cutting latency and cost by ~85%–95%. Gemini 4 retains automatic cache well past 5m with zero false cliff alarms.',
+        whenToCareZh:
+            '什么时候关注：连续出现 0% 复用且首字等待变慢时，说明提示词前缀发生了变动。',
+        whenToCareEn:
+            'When to care: Repeated 0% misses paired with slow first-token wait mean the prompt prefix changed.',
+        techProvenanceZh:
+            '供应商感知实证缓存 · 复用率 = cacheRead / sum(eligible.totalPrompt)（剔除未上报与 0 词元中断调用）· 本机 18,148 组样本（Gemini 17,317 + Claude 177 + 其他 654）',
+        techProvenanceEn:
+            'Provider-Aware Empirical Cache · cacheRead / sum(eligible.totalPrompt) (excluding unreported/0-tok aborts) · n=18,148 pairs (17,317 Gemini + 177 Claude + 654 other)',
+    },
+    speed: {
+        titleZh: '生成速度与首字响应',
+        titleEn: 'Output Speed & First Token',
+        plainSummaryZh:
+            '生成速度指模型开始输出后的流畅度（每秒输出多少词元）；首字响应指发出消息后看到第一个词元等了多久。',
+        plainSummaryEn:
+            'Output speed measures streaming flow once text begins (tokens per second); first-token wait measures initial delay after sending.',
+        whenToCareZh:
+            '什么时候关注：首字响应超过 4 秒通常与缓存未命中、长上文预热或上游排队有关。',
+        whenToCareEn:
+            'When to care: >4s first-token wait usually indicates a cold cache, large prompt prefill, or upstream queue.',
+        techProvenanceZh:
+            '解码速率 = outputTotal / (totalStreamingMs / 1000)（需 >=300ms 且 >=20 词元保护）· 首字延迟 = GM ttftSeconds',
+        techProvenanceEn:
+            'Decode Speed = outputTotal / (totalStreamingMs / 1000) (>=300ms & >=20 tok guard) · First-token = GM ttftSeconds',
+    },
+    cap: {
+        titleZh: '自动精简线与最大容量（含 200K 长上文参考线）',
+        titleEn: 'Auto-Compact Line vs Max Capacity (200K Ref)',
+        plainSummaryZh:
+            '对话接近 512K 时，Antigravity 会自动总结早期消息腾出空间（自动精简）；模型底层最大窗口为 1M，默认按 512K 观察能更准确预估剩余可聊轮数，同时标出 200K 长上下文参考线（Gemini 4 全程 1M 统一平价，无 >200K 阶梯涨价）。',
+        plainSummaryEn:
+            'Near 512K, Antigravity automatically summarizes older turns. Defaulting to 512K gives realistic turns-remaining estimates while marking the 200K long-context reference (Gemini 4 is flat-priced across 1M with no >200K surcharge).',
+        whenToCareZh:
+            '什么时候关注：达到 65% 变暖黄提醒，达到 85% 变朱红警示，建议裁剪大输出或手动精简。',
+        whenToCareEn:
+            'When to care: Warm amber at >=65%, terracotta alert at >=85%.',
+        techProvenanceZh:
+            '双基准投影 ProjectedSessionObservation · compactionLimit (512K) vs nativeLimit (1M) · Gemini 4 全 1M 窗口平价无阶梯加价，刻度仅作 200K 长上下文参考线',
+        techProvenanceEn:
+            'ProjectedSessionObservation · compactionLimit (512K) vs nativeLimit (1M) · Gemini 4 is flat across 1M (zero >200K tier surcharge); 200K tick is a long-context reference only',
+    },
+    pace: {
+        titleZh: '消耗节奏与耗尽预测',
+        titleEn: 'Burn Pace & Run-Out Forecast',
+        plainSummaryZh:
+            '把已经用掉的配额比例与当前周期走过的时间比例对比。带双色描边的竖线是「均匀时间刻度」：留在安全侧说明配额充裕，超出较多则可能提前用完。',
+        plainSummaryEn:
+            'Compares quota consumed against elapsed cycle time. The 2-tone vertical tick marks an even schedule; staying on the safe side means quota lasts until reset.',
+        whenToCareZh:
+            '什么时候关注：消耗比时间进度快超过 15% 且提示预计提前用完时，可分流部分子任务到轻量模型。',
+        whenToCareEn:
+            'When to care: Shift routine subtasks to lighter models when burn runs >15% ahead and forecasts early depletion.',
+        techProvenanceZh:
+            '进度条颜色严格按已用占比 (<65% 石墨色 / 65–84% 暖黄 / >=85% 朱红) · Pace = 已用% - 时间% (±5% 静默死区) · 账号隔离活跃段/EWMA 回归预测 (tZero > nowMs)',
+        techProvenanceEn:
+            'Bar tone strictly by usedPct (<65% Graphite / 65–84% Warn / >=85% Danger) · Pace = used% - elapsed% (±5% deadband) · Account-isolated Active-Segment/EWMA OLS (tZero > nowMs)',
+    },
+    treemap: {
+        titleZh: '面积图与 400 格方格图',
+        titleEn: 'Area Map & 400-Cell Block Grid',
+        plainSummaryZh:
+            '将当前对话占用的空间拆为 7 类内容加剩余可用空间。面积图适度放大微小分类以便点击查看，方格图严格按 400 个等比例小格展示真实占比。',
+        plainSummaryEn:
+            'Splits context into 7 content partitions plus free space. Area Map gently boosts tiny slices for easy clicking; Block Grid shows exact 1/400 proportional cells.',
+        whenToCareZh:
+            '什么时候关注：当「工具返回结果」超过总占用一半时，优先减少整文件大段读取或长日志输出。',
+        whenToCareEn:
+            'When to care: Trim large file reads or verbose logs once Tool Outputs exceed 50% of used space.',
+        techProvenanceZh:
+            '2 层 Squarified Treemap (min(1, share)^0.35 感知缓动，>=100% 溢出时 Free=0) ↔ Hamilton 最大余数严格 400 格 Waffle 分配器 · 混合分区标注“估算 (真值总和对齐)”',
+        techProvenanceEn:
+            '2-level Squarified Treemap (min(1, share)^0.35 easing, Free=0 on >=100% overflow) ↔ Hamilton exact-400 Waffle allocator · Hybrid slices badged Reconciled Estimate',
+    },
+    rollup: {
+        titleZh: '含并行助手合计与单窗口占比',
+        titleEn: 'Parallel Team Totals vs Single-Window Fill',
+        plainSummaryZh:
+            '主对话派出多个并行助手协同工作时，开启「含并行助手合计」会汇总主对话与全部助手（含已结束助手）的累计计费用量与花费；但「空间占比」始终只看各窗口自身容量。',
+        plainSummaryEn:
+            'Sums cumulative billed tokens and cost across the main chat and all parallel helpers (including completed/killed helpers), while keeping window fill % strictly per-window.',
+        whenToCareZh:
+            '什么时候关注：评估一次多助手协作任务的真实总费用时开启合计。',
+        whenToCareEn:
+            'When to care: Enable team totals to audit true end-to-end multi-agent spend without distorting single-window occupancy.',
+        techProvenanceZh:
+            '三级只读 WAL 感知 SQLite (conversation_summaries.parent_conversation_id) + topology-edges.json 历史账本 · 已终止助手保留历史计费且分叉前祖先零重复计费',
+        techProvenanceEn:
+            '3-tier WAL-aware read-only SQLite (conversation_summaries.parent_conversation_id) + topology-edges.json · Preserves killed-worker spend with zero fork double-billing',
+    },
+    health: {
+        titleZh: '对话空间 4 项健康体检',
+        titleEn: '4-Facet Session Health Check',
+        plainSummaryZh:
+            '综合评估当前对话的缓存复用效率、起步固定负担轻重、每轮空间增长节奏以及调用成功率，给出 0–100 的直观评分。',
+        plainSummaryEn:
+            'Evaluates cache reuse efficiency, initial baseline lightness, per-turn growth pace, and reply stability on a calm 0–100 scale.',
+        whenToCareZh:
+            '什么时候关注：低于 75 分通常意味着单轮塞入了超大工具结果或频繁出现重试。',
+        whenToCareEn:
+            'When to care: Scores under 75 usually point to oversized tool outputs or repeated retries.',
+        techProvenanceZh:
+            '加权评分 = 0.30×缓存复用 + 0.20×起步轻重 + 0.25×增长节奏 + 0.25×运行稳定（0 会话空状态返回“暂无数据”，绝不伪造 100 分）',
+        techProvenanceEn:
+            'Weighted score = 0.30*Cache + 0.20*LeanStart + 0.25*Pace + 0.25*Reliability (returns no_data when 0 sessions exist, never fake 100/100)',
+    },
+    simulator: {
+        titleZh: '省空间建议模拟',
+        titleEn: 'Space-Saving Simulator',
+        plainSummaryZh:
+            '根据当前模型的真实窗口大小与缓存折扣率，对比在不同位置执行历史精简及裁剪超长工具输出时的预计花费与等待时间，找到最划算的整理时机。',
+        plainSummaryEn:
+            'Uses the active model window cap and cache tariff to compare compaction thresholds and tool-output pruning levels, highlighting the most economical balance.',
+        whenToCareZh:
+            '什么时候关注：长对话超过推荐整理线后，每轮携带的旧日志会让后续消耗明显上升。',
+        whenToCareEn:
+            'When to care: Past the recommended threshold, carrying stale tool logs compounds downstream token spend.',
+        techProvenanceZh:
+            '按 compactionLimit 动态缩放阈值区间 (0.45..0.92 × compactionLimit：512K 模型 230K–471K；200K Claude 模型 90K–184K) + 工具输出裁剪档位 + 模型专属缓存费率',
+        techProvenanceEn:
+            'compactionLimit-scaled thresholds (0.45..0.92 * compactionLimit: 230K–471K on 512K Gemini; 90K–184K on 200K Claude) + tool-pruning knob + model-specific cache tariff',
+    },
+    waterfall: {
+        titleZh: '单次请求 5 步耗时拆分',
+        titleEn: '5-Stage Request Timing Breakdown',
+        plainSummaryZh:
+            '把一次模型回复拆成「提问前停顿与缓存复用 → 等待首字响应 → 内部思考推演(~估) → 持续输出正文(~估) → 本地工具执行间隔」5 个不重叠阶段。',
+        plainSummaryEn:
+            'Splits each reply into 5 non-overlapping stages: Pre-call Pause & Cache -> First-Token Wait -> Thinking (~Est) -> Streaming (~Est) -> Local Tool Gap.',
+        whenToCareZh:
+            '什么时候关注：可快速区分“模型首字慢”、“思考长”还是“本地命令执行慢”。',
+        whenToCareEn:
+            'When to care: Pinpoints whether slowness came from cold-cache prefill, deep thinking, or slow local shell/file tools.',
+        techProvenanceZh:
+            '能量守恒拆分：thinkingMsEst = round(streamMs × clamp(thinking/output,0,1))，decodeMsEst = max(0, streamMs - thinkingMsEst)；活跃耗时 = TTFT + streamMs（零双重累加，0ms 阶段宽度 0%）',
+        techProvenanceEn:
+            'Conserved split: thinkingMsEst = round(streamMs * clamp(thinking/output,0,1)), decodeMsEst = max(0, streamMs - thinkingMsEst); active = TTFT + streamMs (zero double-add, 0% width for 0ms)',
+    },
+    rootLock: {
+        titleZh: '主对话焦点锁定',
+        titleEn: 'Main Conversation Focus Lock',
+        plainSummaryZh:
+            '当后台有多个并行助手同时刷新时，开启「锁定主对话」可稳住当前面板不被后台助手抢走画面；需要看某个助手时可临时点开查看，一键即可返回主对话。',
+        plainSummaryEn:
+            'Keeps your dashboard anchored on the main chat while background helpers stream updates. Click any helper to inspect temporarily and return in one click.',
+        whenToCareZh:
+            '什么时候关注：运行多智能体并行任务时建议保持开启。',
+        whenToCareEn:
+            'When to care: Keep enabled during multi-agent runs so background activity never hijacks your view.',
+        techProvenanceZh:
+            'v1.18.4 零回归三字段状态机 SwarmFocusLockState { observedHostFocus, lockedRootId, inspectedMemberId } · 检视子代理绝不篡改宿主活跃焦点',
+        techProvenanceEn:
+            'Preserved v1.18.4 3-field state machine SwarmFocusLockState { observedHostFocus, lockedRootId, inspectedMemberId } · Inspecting workers never mutates host focus',
+    },
+    orchestrator: {
+        titleZh: '主对话与后台调度分流',
+        titleEn: 'Main Replies vs Background Routing Split',
+        plainSummaryZh:
+            '区分真正回答你问题的主模型调用与系统自动生成的标题、摘要或轻量路由调用，避免轻量后台请求拉低平均上下文或干扰耗时判断。',
+        plainSummaryEn:
+            'Separates primary assistant replies from lightweight background title, summary, or routing calls so averages stay accurate.',
+        whenToCareZh:
+            '什么时候关注：核对真实对话轮次与单轮平均开销时查看。',
+        whenToCareEn:
+            'When to care: Check when auditing true interactive turns vs background housekeeping calls.',
+        techProvenanceZh:
+            '保留 v1.18.4 Orchestrator Split 分流口径 · 0 词元中断与后台轻量路由调用不重置主分支缓存停顿计时器',
+        techProvenanceEn:
+            'Preserved v1.18.4 Orchestrator Split · 0-token aborts and background routing calls never reset main-branch cache idle timers',
+    },
+    focusTime: {
+        titleZh: '连续活跃专注时长',
+        titleEn: 'Continuous Active Focus Time',
+        plainSummaryZh:
+            '统计相邻两次操作间隔在 5 分钟以内的连续协作时段总和，自动跳过离开电脑或长时间挂机的空白间隔。',
+        plainSummaryEn:
+            'Sums active work intervals where consecutive actions occur within 5 minutes, excluding idle breaks and overnight pauses.',
+        whenToCareZh:
+            '什么时候关注：回顾每日或每周真实高密度 AI 协作投入时长。',
+        whenToCareEn:
+            'When to care: Useful for reviewing actual hands-on AI collaboration hours per day or week.',
+        techProvenanceZh:
+            '仅累加满足 0 <= gapMs < 300,000 的相邻事件间隔（防御系统时钟回拨负间隔与跨午夜夏令时跳变）',
+        techProvenanceEn:
+            'Accumulates strictly 0 <= gapMs < 300,000 intervals (guarded against negative clock-skew rollback and DST transitions)',
+    },
+    storage: {
+        titleZh: '本地分片存储与版本兼容',
+        titleEn: 'Local Sharded Storage & Version Safety',
+        plainSummaryZh:
+            '把历史统计拆分为按对话独立保存的轻量小文件，主状态文件始终保持在 1.5 MB 以下，且不保存任何聊天原文或密钥明文，同时与旧版窗口平稳共存。',
+        plainSummaryEn:
+            'Stores history in compact per-chat metadata shards, keeping the main state file well under 1.5 MB with zero raw prompt text and full backward compatibility.',
+        whenToCareZh:
+            '什么时候关注：多开 IDE 与桌面端窗口时，可显著降低磁盘写入与内存占用。',
+        whenToCareEn:
+            'When to care: Eliminates multi-window disk write storms and IDE state size warnings.',
+        techProvenanceZh:
+            'state-v1.json 保持 version: 1 (<=1,500,000 B，实测 ~420 KB) + telemetry-v2/conversations/<id>.g<gen>.json 无损代数分片 + manifest.json 两阶段原子提交',
+        techProvenanceEn:
+            'state-v1.json kept at version: 1 (<=1,500,000 B, ~420 KB typical) + lossless generation-addressed telemetry-v2/conversations/<id>.g<gen>.json shards + two-phase manifest commit',
+    },
+    quotaWeights: QUOTA_WEIGHTS_TIP,
+    quotaValuationBasis: QUOTA_WEIGHTS_TIP,
+    payload: {
+        titleZh: '每次请求发送内容构成',
+        titleEn: 'Per-Request Upstream Payload Mix',
+        plainSummaryZh:
+            '每次向模型提问时，系统会把历史对话、之前工具读取的结果、项目规则和技能目录一起打包发送。了解哪部分占比最大，能帮你精准瘦身。',
+        plainSummaryEn:
+            'Every request bundles prior chat turns, earlier tool outputs, rules, and skill summaries. Seeing each share helps pinpoint what to trim.',
+        whenToCareZh:
+            '什么时候关注：当工具返回结果占比长期超过 50% 时，可在空间页开启工具输出裁剪。',
+        whenToCareEn:
+            'When to care: Enable tool-output pruning in Context when tool outputs exceed 50% of upstream tokens.',
+        techProvenanceZh:
+            '基于当前筛选请求集的提示词词元加权归因 · 默认折叠单行芯片避免首屏信息过载',
+        techProvenanceEn:
+            'Prompt-token-weighted attribution across active filtered requests · Collapsed single-line chip by default',
+    },
+    privacy: {
+        titleZh: '本地只读与真字符串脱敏',
+        titleEn: 'Local Read-Only & Pre-DOM Redaction',
+        plainSummaryZh:
+            '所有统计均在本地只读完成，绝不修改主程序或拦截网络；开启「截图打码」会在文字进入页面和导出文件前直接替换为脱敏标记，而非可被还原的模糊滤镜。',
+        plainSummaryEn:
+            'All analytics run locally read-only with zero binary edits or network interception. Privacy Mask replaces sensitive strings before DOM rendering or export instead of reversible CSS blur.',
+        whenToCareZh:
+            '什么时候关注：截图分享到社区或提交问题反馈前一键开启「截图打码」。',
+        whenToCareEn:
+            'When to care: Toggle Privacy Mask on before sharing screenshots or exporting CSV/backup files.',
+        techProvenanceZh:
+            '零 CSS blur() · 渲染前字符串替换 [已打码]/[Masked] + 切换时同步重绘/清空打开抽屉与隐藏微抽屉 + 无条件擦除结构化密钥/环境变量/Refresh Token',
+        techProvenanceEn:
+            'Zero CSS blur() · Pre-DOM string redaction + immediate re-render/purge of open drawers & hidden microdrawers + unconditional JSON/ENV/refresh-token scrubbing',
+    },
+};
+
+export function getDualLayerTip(topic: string): DualLayerTipCopy | undefined {
+    if (Object.prototype.hasOwnProperty.call(DUAL_LAYER_TIPS, topic)) {
+        return DUAL_LAYER_TIPS[topic as DualLayerTipTopic];
+    }
+    return undefined;
+}
+
+export interface RenderDualLayerHelpButtonOptions {
+    readonly instanceKey?: string;
+    readonly langOverride?: EffectiveLanguage | 'auto';
+    readonly className?: string;
+}
+
+/**
+ * Renders an accessible `>= 24×24px` `?` explain trigger (`CC-52`).
+ * Carries `data-help="<topic>"` and `data-popover-key="<topic>:<instance>"` so
+ * `drawer-shell.ts` enforces strictly `<= 1` `[aria-expanded="true"]` instance.
+ */
+export function renderDualLayerHelpButtonHtml(
+    topic: DualLayerTipTopic,
+    options?: RenderDualLayerHelpButtonOptions,
+): string {
+    const tip = DUAL_LAYER_TIPS[topic];
+    const eff = resolveGlossaryEffectiveLanguage(options?.langOverride, true);
+    const title = eff === 'zh' ? tip.titleZh : tip.titleEn;
+    const ariaLabel = eff === 'zh' ? `了解：${title}` : `Explain: ${title}`;
+    const popKey = options?.instanceKey ? `${topic}:${options.instanceKey}` : topic;
+    const cls = options?.className ? `q-help-btn ${options.className}` : 'q-help-btn';
+    return `<button type="button" class="${escapeHtml(cls)}" data-help="${escapeHtml(topic)}" data-popover-key="${escapeHtml(popKey)}" aria-expanded="false" aria-label="${escapeHtml(ariaLabel)}">?</button>`;
+}
+
+/**
+ * Renders the 2-layer body of `#acmRichTipPopover` for `topic`, placing technical
+ * formulas strictly inside `[data-tooltip-layer="technical"]` (`PlainCopyLint` contract).
+ */
+export function renderDualLayerTipCardInnerHtml(
+    topic: DualLayerTipTopic,
+    langOverride?: EffectiveLanguage | 'auto',
+): string {
+    const tip = DUAL_LAYER_TIPS[topic];
+    if (!tip) {
+        return '';
+    }
+    const eff = resolveGlossaryEffectiveLanguage(langOverride, true);
+    const isZh = eff === 'zh';
+    const title = isZh ? tip.titleZh : tip.titleEn;
+    const plain = isZh ? tip.plainSummaryZh : tip.plainSummaryEn;
+    const care = isZh ? tip.whenToCareZh : tip.whenToCareEn;
+    const tech = isZh ? tip.techProvenanceZh : tip.techProvenanceEn;
+    const techHeading = isZh ? '计算口径与数据来源' : 'Methodology & Provenance';
+    return `<div class="acm-rich-tip-inner" data-tip-topic="${escapeHtml(topic)}">
+        <div class="acm-rich-tip-title">${escapeHtml(title)}</div>
+        <p class="acm-rich-tip-plain">${escapeHtml(plain)}</p>
+        <p class="acm-rich-tip-care">${escapeHtml(care)}</p>
+        <div class="acm-rich-tip-tech" data-tooltip-layer="technical">
+            <span class="acm-rich-tip-tech-kicker">${escapeHtml(techHeading)}</span>
+            <span class="acm-rich-tip-tech-body">${escapeHtml(tech)}</span>
+        </div>
+    </div>`;
+}
+
+// ─── Data-Bound 1-Click Takeaway Banner Copy Helper (6 Data Tabs) ─────────────
+
+export interface TakeawayBannerViewModel {
+    readonly tone: 'normal' | 'warn' | 'danger';
+    readonly summaryHtml: string;
+    readonly ctaLabel: string;
+    readonly ctaActionAttr: string;
+    readonly ctaTargetId?: string;
+    readonly disabled?: boolean;
+}
+
+export function renderTakeawayBannerHtml(vm: TakeawayBannerViewModel): string {
+    const toneCls = vm.tone === 'danger' ? ' is-danger' : vm.tone === 'warn' ? ' is-warn' : '';
+    const idAttr = vm.ctaTargetId ? ` id="${escapeHtml(vm.ctaTargetId)}"` : '';
+    const disabledAttr = vm.disabled ? ' disabled' : '';
+    return `<div class="conclusion-bar${toneCls}" role="region">
+        <div class="conclusion-bar-main">
+            <span class="conclusion-dot" aria-hidden="true"></span>
+            <span class="conclusion-summary">${vm.summaryHtml}</span>
+        </div>
+        <button type="button" class="conclusion-cta"${idAttr} ${vm.ctaActionAttr}${disabledAttr}>${escapeHtml(vm.ctaLabel)}</button>
+    </div>`;
+}
+
+// ─── Scoped PlainCopyLint Gate (`ARCHITECTURE_DEV_SPEC.md` §6.5.A & `CC-52`) ──
+
+export interface PlainCopyLintRule {
+    readonly id: string;
+    readonly pattern: RegExp;
+    readonly scope: 'text' | 'rawHtml';
+}
+
+export const PLAIN_COPY_LINT_RULES: readonly PlainCopyLintRule[] = [
+    { id: '字/秒', pattern: /字\/秒/, scope: 'text' },
+    { id: 'Fritsch-Carlson', pattern: /Fritsch-Carlson/i, scope: 'text' },
+    { id: 'Monotone-X', pattern: /Monotone-X/i, scope: 'text' },
+    { id: '非加性', pattern: /非加性/, scope: 'text' },
+    { id: '加性堆叠', pattern: /加性堆叠/, scope: 'text' },
+    { id: 'OLS', pattern: /\bOLS\b/, scope: 'text' },
+    { id: 'quotaCurve', pattern: /\bquotaCurve\b/i, scope: 'text' },
+    { id: 'Implicit LRU', pattern: /Implicit\s+LRU/i, scope: 'text' },
+    { id: '经验缓存', pattern: /经验缓存/, scope: 'text' },
+    { id: 'Mission Control', pattern: /Mission\s+Control/i, scope: 'text' },
+    { id: 'Payload Anatomy', pattern: /Payload\s+Anatomy/i, scope: 'text' },
+    { id: 'Quartile Shading', pattern: /Quartile\s+Shading/i, scope: 'text' },
+    { id: 'Roll-up', pattern: /Roll-up/i, scope: 'text' },
+    { id: 'Treemap', pattern: /\bTreemap\b/i, scope: 'text' },
+    { id: 'Waffle', pattern: /\bWaffle\b/i, scope: 'text' },
+    { id: '华夫', pattern: /华夫/, scope: 'text' },
+    { id: 'TTFT', pattern: /\bTTFT\b/, scope: 'text' },
+    { id: 'Decode', pattern: /\bDecode\b/i, scope: 'text' },
+    { id: 'Swarm', pattern: /\bSwarm\b/i, scope: 'text' },
+    { id: 'Coordinator', pattern: /\bCoordinator\b/i, scope: 'text' },
+    { id: 'Bento', pattern: /\bBento\b/i, scope: 'text' },
+    { id: 'ctxtext', pattern: /\bctxtext\b/i, scope: 'text' },
+    { id: 'Phase-0', pattern: /Phase-0/i, scope: 'text' },
+    { id: 'ELOCKTIMEOUT', pattern: /\bELOCKTIMEOUT\b/i, scope: 'text' },
+    { id: 'Opt-In DOM-Only', pattern: /Opt-In\s+DOM-Only/i, scope: 'text' },
+    { id: 'Zero-CDP', pattern: /Zero-CDP/i, scope: 'text' },
+    { id: '(CDP)', pattern: /\(CDP\)/, scope: 'text' },
+    { id: 'App ZIP', pattern: /App\s+ZIP/i, scope: 'text' },
+    { id: '并发锁超时', pattern: /并发锁超时/, scope: 'text' },
+    { id: 'Okabe-Ito', pattern: /Okabe-Ito/i, scope: 'text' },
+    { id: 'step_index', pattern: /\bstep_index\b/i, scope: 'text' },
+    { id: 'recon-magpie', pattern: /recon-magpie/i, scope: 'text' },
+    { id: '<th>Tokens</th>', pattern: /<th\b[^>]*>\s*Tokens\s*<\/th>/i, scope: 'rawHtml' },
+    {
+        id: '1.overview..7.settings',
+        pattern: /\b[1-7]\s*\.\s*(?:overview|requests|sessions|context|usage|quotas|settings|概览|请求|会话|上下文|空间|用量|配额|设置)/i,
+        scope: 'text',
+    },
+] as const;
+
+export interface PlainCopyLintViolation {
+    readonly ruleId: string;
+    readonly match: string;
+}
+
+export interface PlainCopyLintOptions {
+    /** Exempt `<code>...</code>` blocks containing file paths / commands (default `true`). */
+    readonly exemptCodeBlocks?: boolean;
+}
+
+function stripTechnicalTooltipSubtrees(html: string): string {
+    // Iteratively remove elements marked with data-tooltip-layer="technical"
+    let out = html;
+    const openRe = /<([a-zA-Z0-9-]+)\b[^>]*\bdata-tooltip-layer\s*=\s*["']technical["'][^>]*>/i;
+    let guard = 0;
+    while (guard < 200) {
+        guard += 1;
+        const m = openRe.exec(out);
+        if (!m) {
+            break;
+        }
+        const tag = m[1].toLowerCase();
+        const startIdx = m.index;
+        let cursor = startIdx + m[0].length;
+        let depth = 1;
+        const tokenRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, 'gi');
+        tokenRe.lastIndex = cursor;
+        let endIdx = out.length;
+        while (depth > 0) {
+            const tm = tokenRe.exec(out);
+            if (!tm) {
+                endIdx = out.length;
+                break;
+            }
+            const fullTag = tm[0];
+            const isClosing = tm[1] === '/';
+            const isSelfClosing = /\/>$/.test(fullTag);
+            if (isClosing) {
+                depth -= 1;
+                if (depth === 0) {
+                    endIdx = tm.index + fullTag.length;
+                    break;
+                }
+            } else if (!isSelfClosing) {
+                depth += 1;
+            }
+        }
+        out = out.slice(0, startIdx) + ' ' + out.slice(endIdx);
+    }
+    return out;
+}
+
+function decodeBasicHtmlEntities(s: string): string {
+    return s
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, '&');
+}
+
+/**
+ * Scans rendered `plain`-register HTML or text (including `aria-label`, `title`, and
+ * `placeholder` attributes) while explicitly exempting `[data-tooltip-layer="technical"]`
+ * footers and filesystem `<code>` path blocks (`ARCHITECTURE_DEV_SPEC.md` §6.5.A).
+ */
+export function lintPlainCopy(
+    htmlOrText: string,
+    options?: PlainCopyLintOptions,
+): readonly PlainCopyLintViolation[] {
+    if (!htmlOrText) {
+        return [];
+    }
+    const violations: PlainCopyLintViolation[] = [];
+    let cleaned = stripTechnicalTooltipSubtrees(htmlOrText);
+    cleaned = cleaned
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ');
+    if (options?.exemptCodeBlocks !== false) {
+        cleaned = cleaned.replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, ' ');
+    }
+
+    for (const rule of PLAIN_COPY_LINT_RULES) {
+        if (rule.scope === 'rawHtml') {
+            const m = rule.pattern.exec(cleaned);
+            if (m) {
+                violations.push({ ruleId: rule.id, match: m[0] });
+            }
+        }
+    }
+
+    const attrValues: string[] = [];
+    const attrRe = /\b(?:aria-label|title|placeholder)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let am: RegExpExecArray | null;
+    while ((am = attrRe.exec(cleaned)) !== null) {
+        const val = am[1] ?? am[2] ?? '';
+        if (val) {
+            attrValues.push(decodeBasicHtmlEntities(val));
+        }
+    }
+
+    const visibleText = decodeBasicHtmlEntities(cleaned.replace(/<[^>]+>/g, ' '));
+    const combinedText = `${visibleText}\n${attrValues.join('\n')}`;
+
+    for (const rule of PLAIN_COPY_LINT_RULES) {
+        if (rule.scope === 'text') {
+            const m = rule.pattern.exec(combinedText);
+            if (m) {
+                violations.push({ ruleId: rule.id, match: m[0] });
+            }
+        }
+    }
+    return violations;
 }

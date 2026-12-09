@@ -1,7 +1,9 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import { namespaceIO } from '../src/core/sharded-json-store';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('vscode', () => ({
     workspace: {
@@ -249,6 +251,25 @@ function makeConversationData(id: string, calls: GMCallEntry[], lifetimeCalls?: 
 
 describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
     const tmpDirs: string[] = [];
+
+    function useLedgerDay() {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-12-04T10:00:00Z'));
+        onTestFinished(() => { vi.useRealTimers(); });
+    }
+
+    function sealedCallFixture(root: string, name: string, blobs: Uint8Array[]): string {
+        const source = path.join(root, 'conversations', `${name}.db`);
+        fs.mkdirSync(path.dirname(source), { recursive: true });
+        const producer = new DatabaseSync(':memory:');
+        try {
+            producer.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)');
+            const insert = producer.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+            blobs.forEach((blob, index) => insert.run(index, blob));
+            producer.prepare('VACUUM INTO ?').run(source);
+        } finally { producer.close(); }
+        return root;
+    }
 
     afterEach(() => {
         while (tmpDirs.length > 0) {
@@ -563,7 +584,8 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
 
     describe('#6 (P1): Catalog-only M530 calls settle with Gemini & cross-host shared-pool merge canonicalizes', () => {
         it('expands picker-only Gemini modelIds in DailyLedger and canonicalizes shared-pool settled merges', () => {
-            const ledger = new DailyLedger('2026-12-04', 'app');
+            useLedgerDay();
+            const ledger = new DailyLedger(toLocalDateKey(), 'app');
             const m530Call = makeGMCall({
                 executionId: 'teamwork-m530',
                 stepIndices: [2],
@@ -837,6 +859,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#8c: GMTracker.restore clears post-baseline duplicate bare exec:<E> on baseline-straddling turns & Step #2 never steals skipped Step #1 legacy slot', () => {
+            useLedgerDay();
             // 1. Baseline-straddling turn in GMTracker.restore (baseline = 1, idx 0 pre-baseline & idx 1 post-baseline share exec:straddle)
             const baseState = new GMTracker().serialize();
             const restoredTracker = GMTracker.restore({
@@ -1285,7 +1308,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 createdAtSec: tsSec + 10,
             });
 
-            fs.writeFileSync(path.join(convDir, 'sess-13.db'), 'SQLite format 3\0');
+            const appSupportDir = sealedCallFixture(root, 'sess-13', [steplessDb0, steplessDb1, mixedDbStep1]);
             fs.writeFileSync(path.join(brainDir, 'transcript.jsonl'), [
                 JSON.stringify({
                     execution_id: 'mixed-turn',
@@ -1321,20 +1344,9 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const res = scanner.scan({
                 cliRootDir: root,
                 now: new Date(2026, 11, 4, 12, 0, 0),
-                sqliteOpen: () => ({
-                    prepare: (sql: string) => ({
-                        all: () => (sql.includes('gen_metadata')
-                            ? [
-                                { idx: 0, data: steplessDb0 },
-                                { idx: 1, data: steplessDb1 },
-                                { idx: 2, data: mixedDbStep1 },
-                            ]
-                            : []),
-                    }),
-                    close: () => {},
-                }),
+                appSupportDir,
             });
-
+            expect(res).toMatchObject({sqliteLineageStatus: 'verified', sqliteCalls: 3, evidenceSources: ['sqlite', 'json']});
             expect(res.days).toHaveLength(1);
             expect(res.days[0].calls).toBe(6);
             expect(res.days[0].inputTokens).toBe(1_000 + 2_000 + 3_000 + 4_000 + 5_000 + 6_000);
@@ -2403,7 +2415,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 outputTokens: 80,
                 createdAtSec: sec,
             });
-            fs.writeFileSync(path.join(cliDir, 'conversations', 's1.db'), 'SQLite format 3\0');
+            const appSupportDir = sealedCallFixture(cliDir, 's1', [blobA, blobE1]);
             // .jsonl has step-qualified exec-A step 1 (matches stepless .db 1-to-1!), exec-A step 2 (kept!), AND stepless exec-E2 with identical 200/80 tokens at same sec (conflicting execId -> kept!)
             fs.writeFileSync(
                 path.join(cliDir, 'sessions', 's1.jsonl'),
@@ -2415,25 +2427,18 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             );
 
             const scanner = new CliUsageScanner();
-            const sqliteMock = () => ({
-                prepare: (sql: string) => ({
-                    all: () => (sql.includes('gen_metadata')
-                        ? [{ idx: 0, data: blobA }, { idx: 1, data: blobE1 }]
-                        : []),
-                }),
-                close: () => {},
-            });
             const syncRes = scanner.scan({
                 cliRootDir: cliDir,
                 now: new Date(sec * 1000 + 5_000),
-                sqliteOpen: sqliteMock as never,
+                appSupportDir,
             });
             scanner.clearCache();
             const asyncRes = await scanner.scanAsync({
                 cliRootDir: cliDir,
                 now: new Date(sec * 1000 + 5_000),
-                sqliteOpen: sqliteMock as never,
+                appSupportDir,
             });
+            for (const result of [syncRes, asyncRes]) { expect(result).toMatchObject({sqliteLineageStatus: 'verified', sqliteCalls: 2, evidenceSources: ['sqlite', 'json']}); }
             // Expected calls: exec-A step 1 (1x), exec-A step 2 (1x), exec-E1 (1x), exec-E2 (1x) = 4 calls total!
             expect(syncRes.days).toHaveLength(1);
             expect(syncRes.days[0].calls).toBe(4);
@@ -2551,6 +2556,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#R3.6a, #R3.6b & #R3.6c: skips accountInferred LedgerRecordedCalls, defers RUNNING streaming GM calls, and supports injected GMTracker clock + live post-switch manifestMember turns', async () => {
+            useLedgerDay();
             const t0 = Date.parse('2026-12-04T10:00:00.000Z');
             const dateKey = toLocalDateKey(new Date(t0));
             const ledger = new DailyLedger(dateKey);
@@ -3128,7 +3134,8 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(failedReceipt.committed).toBe(false);
             // `keyPrem` pin rolled back to null, while `keyGem` pin AND live $10 active spend remain intact!
             expect(coord.estimator.getPinSnapshot(keyPrem).prevPin).toBeNull();
-            expect(coord.estimator.getPinSnapshot(keyGem).prevPin?.label).toBe('GemPin');
+            expect(coord.estimator.getPinSnapshot(keyGem).prevPin).toMatchObject({impliedCapUsd:100,resetEpoch:Date.parse(r1)});
+            expect(JSON.stringify(ds.getQuotaCapState())).not.toContain('GemPin');
             expect(coord.estimator.getActiveCycle(keyGem)?.pairedCostUsd).toBeCloseTo(10, 6);
 
             // DurableState in-flight flush guard: if `_flushInFlight` already snapshotted a dirty state,
@@ -3138,38 +3145,39 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             dirtyState.pinnedBaselines['alice@corp.com|premium|5h'] = {
                 impliedCapUsd: 100,
                 pinnedAtMs: t0 + 30_000,
-                sourceResetEpoch: Date.parse(r1),
+                resetEpoch: Date.parse(r1),
                 label: 'BadInFlightPin',
             };
 
             let releaseWriteGate!: () => void;
             const writeGate = new Promise<void>(r => { releaseWriteGate = r; });
-            const origWriteFile = fs.promises.writeFile.bind(fs.promises);
-            let gatedOnce = false;
-            const writeSpy = vi.spyOn(fs.promises, 'writeFile').mockImplementation((async (...args: Parameters<typeof fs.promises.writeFile>) => {
-                if (!gatedOnce && String(args[0]).includes('state.json')) {
-                    gatedOnce = true;
+            const entered = Promise.withResolvers<void>();
+            const replace = namespaceIO.replace;
+            const writeSpy = vi.spyOn(namespaceIO, 'replace').mockImplementation(async (source, target) => {
+                if (target === stateFile) {
+                    entered.resolve();
                     await writeGate;
                 }
-                return origWriteFile(...args);
-            }) as typeof fs.promises.writeFile);
+                return replace(source, target);
+            });
 
             try {
-                void ds.updateQuotaCapStateWithReceipt(dirtyState);
+                const dirty = ds.updateQuotaCapStateWithReceipt(dirtyState);
                 const inFlightFlush = ds.flush();
-                // Wait until `_flushInFlight` enters the gated `writeFile`
-                await new Promise(r => setTimeout(r, 20));
+                await entered.promise;
                 const rollbackPromise = ds.updateQuotaCapStateWithReceipt(baseState);
                 releaseWriteGate();
-                const [, rbRes] = await Promise.all([inFlightFlush, rollbackPromise]);
+                const [, rbRes] = await Promise.all([inFlightFlush, rollbackPromise, dirty]);
                 expect(rbRes.receipt.committed).toBe(true);
             } finally {
+                releaseWriteGate();
                 writeSpy.mockRestore();
                 ds.dispose();
             }
 
             const reloaded = new DurableState(stateFile);
             expect(reloaded.getQuotaCapState().pinnedBaselines['alice@corp.com|premium|5h']).toBeUndefined();
+            expect(reloaded.getQuotaCapState().pinnedBaselines['alice@corp.com|gemini|5h']).toMatchObject({impliedCapUsd:100,resetEpoch:Date.parse(r1)});
             reloaded.dispose();
         });
 
@@ -3371,6 +3379,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#R3.19: preserves dominant.unpriced at $0, upgrades unknown surface & settled timing telemetry, protects unhydrated GM stubs, and reserves exact CliUsageScanner JSONL matches in Pass 1', async () => {
+            useLedgerDay();
             const t0 = Date.parse('2026-12-04T10:00:00.000Z');
             const dateKey = toLocalDateKey(new Date(t0));
 
@@ -3512,7 +3521,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 outputTokens: 50,
                 createdAtSec: sec,
             });
-            fs.writeFileSync(path.join(cliDir, 'conversations', 's-pass1.db'), 'SQLite format 3\0');
+            const appSupportDir = sealedCallFixture(cliDir, 's-pass1', [blobStep2]);
             fs.writeFileSync(
                 path.join(cliDir, 'sessions', 's-pass1.jsonl'),
                 [
@@ -3526,13 +3535,9 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const scanRes = await scanner.scanAsync({
                 cliRootDir: cliDir,
                 now: new Date(sec * 1000 + 5_000),
-                sqliteOpen: (() => ({
-                    prepare: (sql: string) => ({
-                        all: () => (sql.includes('gen_metadata') ? [{ idx: 0, data: blobStep2 }] : []),
-                    }),
-                    close: () => {},
-                })) as never,
+                appSupportDir,
             });
+            expect(scanRes).toMatchObject({sqliteLineageStatus: 'verified', sqliteCalls: 1, evidenceSources: ['sqlite', 'json']});
             expect(scanRes.days).toHaveLength(1);
             expect(scanRes.days[0].calls).toBe(2);
             expect(scanRes.days[0].inputTokens).toBe(200);
@@ -3854,6 +3859,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#53.5 & #53.11: DailyLedger.restore active execStepOrdinal > 0 never suppresses ID-only settled Call #1, and single-call surface upgrade initializes surfaceBreakdown on multi-call buckets', () => {
+            useLedgerDay();
             const t0 = Date.parse('2026-12-04T10:00:00.000Z');
             const dateKey = toLocalDateKey(new Date(t0));
 
@@ -4022,7 +4028,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 outputTokens: 50,
                 createdAtSec: sec,
             });
-            fs.writeFileSync(path.join(cliDir, 'conversations', 's-buf.db'), 'SQLite format 3\0');
+            const appSupportDir = sealedCallFixture(cliDir, 's-buf', [blobStep2]);
             fs.writeFileSync(
                 path.join(cliDir, 'brain', 's-buf', 'transcript.jsonl'),
                 JSON.stringify({ execution_id: 'exec-buf', step_indices: [], model: 'gemini-4-neon-high', created_at: iso, usage: { input_tokens: 100, output_tokens: 50 } }) + '\n',
@@ -4031,16 +4037,11 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 path.join(cliDir, 'sessions', 's-buf.jsonl'),
                 JSON.stringify({ execution_id: 'exec-buf', step_indices: [2], model: 'gemini-4-neon-high', created_at: iso, usage: { input_tokens: 100, output_tokens: 50 } }) + '\n',
             );
-            const sqliteMock = () => ({
-                prepare: (sql: string) => ({
-                    all: () => (sql.includes('gen_metadata') ? [{ idx: 0, data: blobStep2 }] : []),
-                }),
-                close: () => {},
-            });
             const scanner = new CliUsageScanner();
-            const syncRes = scanner.scan({ cliRootDir: cliDir, now: new Date(sec * 1000 + 5_000), sqliteOpen: sqliteMock as never });
+            const syncRes = scanner.scan({ cliRootDir: cliDir, now: new Date(sec * 1000 + 5_000), appSupportDir });
             scanner.clearCache();
-            const asyncRes = await scanner.scanAsync({ cliRootDir: cliDir, now: new Date(sec * 1000 + 5_000), sqliteOpen: sqliteMock as never });
+            const asyncRes = await scanner.scanAsync({ cliRootDir: cliDir, now: new Date(sec * 1000 + 5_000), appSupportDir });
+            for (const result of [syncRes, asyncRes]) { expect(result).toMatchObject({sqliteLineageStatus: 'verified', sqliteCalls: 1, evidenceSources: ['sqlite', 'json']}); }
             expect(syncRes.days[0].calls).toBe(2);
             expect(asyncRes.days[0].calls).toBe(2);
         });

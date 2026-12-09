@@ -34,6 +34,8 @@ import {
     runLegacyMigrationOnceAsync,
 } from '../src/legacy-migration';
 import { createFastDurableState } from './helpers/factories';
+import { encodeShardId, loadGeneration, namespaceIO, readInstallationKey } from '../src/core/sharded-json-store';
+import { computeAccountHmacId } from '../src/core/v2-state-projection';
 
 describe('[durable-state-unit]', () => {
     const execFileAsync = promisify(execFile);
@@ -115,9 +117,11 @@ describe('[durable-state-unit]', () => {
             await state.globalBucket().update('displayLanguage', 'en');
             await state.flush();
 
-            const entries = fs.readdirSync(tempDir);
-            expect(entries).toEqual(['atomic-state.json']);
-            expect(entries.some(name => name.endsWith('.tmp'))).toBe(false);
+            const root = `telemetry-v2-${encodeShardId(path.basename(filePath))}`;
+            expect(fs.readdirSync(tempDir).sort()).toEqual(['atomic-state.json', root]);
+            const generation = loadGeneration(path.join(tempDir, root));
+            expect(generation).toMatchObject({primaryOK: true, imageOK: true, manifest: {generationId: 1}});
+            expect(fs.readdirSync(tempDir, {recursive: true}).map(String).filter(name => /\.tmp\.|\.lock(?:\.|$)/.test(name))).toEqual([]);
 
             if (process.platform !== 'win32') {
                 const mode = fs.statSync(filePath).mode & 0o777;
@@ -133,11 +137,16 @@ describe('[durable-state-unit]', () => {
                 fs.utimesSync(file, old, old);
                 vi.spyOn(console, 'warn').mockImplementation(() => {});
                 const state = createFastDurableState(file, { maxRetryAttempts: 0 });
+                expect(state.getCommitStatus()).toMatchObject({ committed: false, errorCode: 'EINVALIDSTATE' });
                 expect(await state.updateGlobalWithReceipt('new', 1)).toMatchObject({ committed: false, errorCode: 'EINVALIDSTATE' });
                 expect(fs.readFileSync(file, 'utf8')).toBe(original);
+                expect(fs.readdirSync(tempDir)).toEqual([path.basename(file)]);
+                fs.unlinkSync(file);
+                expect(await state.flush()).toMatchObject({committed: false, errorCode: 'EINVALIDSTATE'});
+                expect(fs.existsSync(file)).toBe(false);
                 fs.writeFileSync(file, JSON.stringify({ version: 1, global: { keep: true }, workspaces: {} }));
                 expect((await state.flush()).committed).toBe(true);
-                expect(readJson(file).global).toEqual({ keep: true, new: 1 });
+                expect(readJson(file).global).toMatchObject({ keep: true, new: 1, v2StorageMeta: {epoch: 2} });
                 state.dispose();
             },
         );
@@ -168,7 +177,7 @@ describe('[durable-state-unit]', () => {
             readSpy.mockRestore();
             statSpy.mockRestore();
             expect((await state.flush()).committed).toBe(true);
-            expect(readJson(file).global).toEqual({ before: 'safe', new: true });
+            expect(readJson(file).global).toMatchObject({ before: 'safe', new: true, v2StorageMeta: {epoch: 2} });
             state.dispose();
         });
 
@@ -177,9 +186,9 @@ describe('[durable-state-unit]', () => {
             const state = createFastDurableState(file, { maxRetryAttempts: 0 });
             vi.spyOn(console, 'warn').mockImplementation(() => {});
             const other = JSON.stringify({ version: 1, global: { keep: 9 }, workspaces: {} });
-            const originalRename = fs.promises.rename.bind(fs.promises);
+            const originalRename = namespaceIO.replace;
             let attempts = 0;
-            vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+            vi.spyOn(namespaceIO, 'replace').mockImplementation(async (from, to) => {
                 if (to === file && ++attempts === 1) {
                     fs.writeFileSync(file, other);
                     throw Object.assign(new Error('retry rename'), { code: 'EBUSY' });
@@ -195,10 +204,11 @@ describe('[durable-state-unit]', () => {
         it('retries atomic rename on transient Windows EBUSY/EPERM errors and cleans up temp file on permanent failure', async () => {
             const filePath = statePath('retry-rename.json');
             const state = createFastDurableState(filePath);
-            const realRename = fs.promises.rename.bind(fs.promises);
+            const realRename = namespaceIO.replace;
             let calls = 0;
 
-            const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (oldPath, newPath) => {
+            const spy = vi.spyOn(namespaceIO, 'replace').mockImplementation(async (oldPath, newPath) => {
+                if (newPath !== filePath) { return realRename(oldPath, newPath); }
                 calls++;
                 if (calls === 1) {
                     throw Object.assign(new Error('resource busy'), { code: 'EBUSY' });
@@ -214,7 +224,7 @@ describe('[durable-state-unit]', () => {
 
             expect(calls).toBe(3);
             expect(readJson(filePath).global.displayLanguage).toBe('zh');
-            expect(fs.readdirSync(tempDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
+            expect(fs.readdirSync(tempDir, {recursive: true}).map(String).filter(name => name.includes('.tmp.'))).toEqual([]);
 
             // Permanent error cleans up temp file instead of leaking orphans, retains dirty data,
             // and reports committed:false instead of falsely resolving waiters as saved.
@@ -227,7 +237,7 @@ describe('[durable-state-unit]', () => {
             expect(permanentReceipt.errorCode).toBe('EROFS');
             expect(state.hasPendingWrites()).toBe(true);
             expect(warnSpy).toHaveBeenCalled();
-            expect(fs.readdirSync(tempDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
+            expect(fs.readdirSync(tempDir, {recursive: true}).map(String).filter(name => name.includes('.tmp.'))).toEqual([]);
             state.dispose();
             await expect(pendingPermanent).resolves.toMatchObject({ committed: false, status: 'failed' });
         });
@@ -261,99 +271,74 @@ describe('[durable-state-unit]', () => {
 
         it('deep-merges object-map keys (accountBillingDays, customPricing, accountSnapshots, dailyLedger) across concurrent writers', async () => {
             const filePath = statePath('deep-merge.json');
+            const commit = async (state: DurableState, globals: Record<string, unknown>) => {
+                const pending = Object.entries(globals).map(([key, value]) => state.updateGlobalWithReceipt(key, value));
+                const receipts = await Promise.all([...pending, state.flush()]);
+                for (const receipt of receipts) {
+                    expect(receipt).toEqual({committed: true, status: 'committed', revision: pending.length,
+                        pendingRevision: pending.length, retryScheduled: false});
+                }
+            };
             const seed = createFastDurableState(filePath);
-            await seed.globalBucket().update('accountBillingDays', { 'base@example.com': 1 });
-            await seed.globalBucket().update('customPricing', {
-                baseModel: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0, thinking: 5 },
+            const baseEmail = 'base@example.com';
+            const price = (input: number) => ({input, output: input * 5, cacheRead: input / 10, cacheWrite: 0, thinking: input * 5});
+            const account = (email: string, hour: number) => ({email, planName: 'Pro', lastSeen: `2026-11-22T0${hour}:00:00Z`});
+            const settled = (accountEmail: string, hour: number) => ({accountEmail, settledAt: `2026-11-22T0${hour}:00:00Z`, poolModelIds: [`M${hour}`]});
+            const globals = (peer?: {email: string; model: string; hour: number; calls: number; billing: number}) => ({
+                accountBillingDays: {[baseEmail]: 1, ...(peer && {[peer.email]: peer.billing})},
+                customPricing: {baseModel: price(1), ...(peer && {[peer.model]: price(peer.hour)})},
+                accountSnapshots: [account(baseEmail, 0), ...(peer ? [account(peer.email, peer.hour)] : [])],
+                dailyLedger: {version: 1, dateKey: '2026-11-22', accounts: {[baseEmail]: {accountEmail: baseEmail, totalCalls: 1},
+                    ...(peer && {[peer.email]: {accountEmail: peer.email, totalCalls: peer.calls}})},
+                    settled: [settled(baseEmail, 1), ...(peer ? [settled(peer.email, peer.hour)] : [])]},
             });
-            await seed.globalBucket().update('accountSnapshots', [
-                { email: 'base@example.com', planName: 'Pro', capturedAt: '2026-11-22T00:00:00Z' },
-            ]);
-            await seed.globalBucket().update('dailyLedger', {
-                version: 1,
-                dateKey: '2026-11-22',
-                accounts: { 'base@example.com': { totalCalls: 1 } },
-                settled: [{ settledAt: '2026-11-22T01:00:00Z', accountEmail: 'base@example.com', poolModelIds: ['M1'] }],
-            });
-            await seed.flush();
-
+            await commit(seed, globals());
             const appState = createFastDurableState(filePath);
             const ideState = createFastDurableState(filePath);
+            await commit(appState, globals({email: 'app@example.com', model: 'appModel', hour: 2, calls: 4, billing: 10}));
+            await commit(ideState, globals({email: 'ide@example.com', model: 'ideModel', hour: 3, calls: 7, billing: 20}));
 
-            // App adds App-side entries and flushes.
-            await appState.globalBucket().update('accountBillingDays', {
-                'base@example.com': 1,
-                'app@example.com': 10,
-            });
-            await appState.globalBucket().update('customPricing', {
-                baseModel: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0, thinking: 5 },
-                appModel: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0, thinking: 15 },
-            });
-            await appState.globalBucket().update('accountSnapshots', [
-                { email: 'base@example.com', planName: 'Pro', capturedAt: '2026-11-22T00:00:00Z' },
-                { email: 'app@example.com', planName: 'Ultra', capturedAt: '2026-11-22T02:00:00Z' },
-            ]);
-            await appState.globalBucket().update('dailyLedger', {
-                version: 1,
-                dateKey: '2026-11-22',
-                accounts: {
-                    'base@example.com': { totalCalls: 1 },
-                    'app@example.com': { totalCalls: 4 },
-                },
-                settled: [
-                    { settledAt: '2026-11-22T01:00:00Z', accountEmail: 'base@example.com', poolModelIds: ['M1'] },
-                    { settledAt: '2026-11-22T02:00:00Z', accountEmail: 'app@example.com', poolModelIds: ['M2'] },
-                ],
-            });
-            await appState.flush();
-
-            // IDE adds IDE-side entries from stale base and flushes.
-            await ideState.globalBucket().update('accountBillingDays', {
-                'base@example.com': 1,
-                'ide@example.com': 20,
-            });
-            await ideState.globalBucket().update('customPricing', {
-                baseModel: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0, thinking: 5 },
-                ideModel: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0, thinking: 10 },
-            });
-            await ideState.globalBucket().update('accountSnapshots', [
-                { email: 'base@example.com', planName: 'Pro', capturedAt: '2026-11-22T00:00:00Z' },
-                { email: 'ide@example.com', planName: 'Pro', capturedAt: '2026-11-22T03:00:00Z' },
-            ]);
-            await ideState.globalBucket().update('dailyLedger', {
-                version: 1,
-                dateKey: '2026-11-22',
-                accounts: {
-                    'base@example.com': { totalCalls: 1 },
-                    'ide@example.com': { totalCalls: 7 },
-                },
-                settled: [
-                    { settledAt: '2026-11-22T01:00:00Z', accountEmail: 'base@example.com', poolModelIds: ['M1'] },
-                    { settledAt: '2026-11-22T03:00:00Z', accountEmail: 'ide@example.com', poolModelIds: ['M3'] },
-                ],
-            });
-            await ideState.flush();
-
+            // TOS-F04: On disk, account identities are persisted ONLY as acct-<hmac> with ZERO plaintext emails or owners table.
+            const rawOnDisk = fs.readFileSync(filePath, 'utf8');
+            expect(rawOnDisk).not.toContain('@example.com');
             const merged = readJson(filePath).global;
+            expect((merged.v2StorageMeta as Record<string, unknown>).owners).toBeUndefined();
+            const v2Root = path.join(tempDir, `telemetry-v2-${encodeShardId(path.basename(filePath))}`);
+            const installKey = readInstallationKey(v2Root);
+            const baseId = computeAccountHmacId('base@example.com', installKey);
+            const appId = computeAccountHmacId('app@example.com', installKey);
+            const ideId = computeAccountHmacId('ide@example.com', installKey);
+
             expect(merged.accountBillingDays).toEqual({
-                'base@example.com': 1,
-                'app@example.com': 10,
-                'ide@example.com': 20,
+                [baseId]: 1,
+                [appId]: 10,
+                [ideId]: 20,
             });
             expect(Object.keys(merged.customPricing as Record<string, unknown>).sort()).toEqual([
                 'appModel', 'baseModel', 'ideModel',
             ]);
             const snapshots = merged.accountSnapshots as Array<{ email: string }>;
             expect(snapshots.map(s => s.email).sort()).toEqual([
-                'app@example.com', 'base@example.com', 'ide@example.com',
-            ]);
-            const ledger = merged.dailyLedger as { accounts: Record<string, unknown>; settled: Array<{ accountEmail: string }> };
+                appId, baseId, ideId,
+            ].sort());
+            expect(merged.dailyLedger).toBeUndefined();
+
+            // In-memory reader resolves live registered account emails seamlessly for callers
+            const reader = createFastDurableState(filePath);
+            expect(reader.globalBucket().get('accountBillingDays', {})).toEqual({
+                'base@example.com': 1,
+                'app@example.com': 10,
+                'ide@example.com': 20,
+            });
+            const ledger = reader.globalBucket().get<{ accounts: Record<string, unknown>; settled: Array<{ accountEmail: string }> }>('dailyLedger', {accounts: {}, settled: []});
             expect(Object.keys(ledger.accounts).sort()).toEqual([
                 'app@example.com', 'base@example.com', 'ide@example.com',
             ]);
+            expect(ledger.accounts).toMatchObject({[baseEmail]: {totalCalls: 1}, 'app@example.com': {totalCalls: 4}, 'ide@example.com': {totalCalls: 7}});
             expect(ledger.settled.map(s => s.accountEmail).sort()).toEqual([
                 'app@example.com', 'base@example.com', 'ide@example.com',
             ]);
+            for (const host of [reader, seed, appState, ideState]) { host.dispose(); }
         });
 
         it('never lets a passive get() default seed overwrite a real value written concurrently by another process', async () => {
@@ -633,38 +618,56 @@ describe('[legacy-migration-unit]', () => {
 
     describe('W1A-FIX-4: real disposable SQLite DB extraction & async activation setting safety', () => {
 
-        it('passes explicit -- separator and falls back to flagless node -e only on unsupported --experimental-sqlite flag', async () => {
-            const invocations: Array<readonly string[]> = [];
-            const result = await extractLegacyDataAsync(() => {}, {
-                dbPath: '/tmp/fake-state.vscdb',
-                nodePaths: ['/usr/bin/node-no-flag'],
-                execFileFn: async (_file, args) => {
-                    invocations.push(args);
-                    if (args[0] === '--experimental-sqlite') {
-                        throw new Error('node: bad option: --experimental-sqlite');
-                    }
-                    return {
-                        stdout: JSON.stringify({ displayLanguage: 'en' }),
-                        stderr: '',
-                    };
-                },
+        it('does not import or mark migration complete from a writable SQLite source without independent evidence', async () => {
+            const dir = makeTempDir();
+            const dbPath = path.join(dir, '--experimental-sqlite.vscdb');
+            const original = Buffer.from('unverified synthetic source');
+            fs.writeFileSync(dbPath, original);
+            const imported = vi.fn();
+            const done = vi.fn();
+            const result = await runLegacyMigrationOnceAsync({
+                migrationDone: false, extractLegacyData: () => extractLegacyDataAsync(() => {}, {dbPath}),
+                importLegacyData: imported, markDone: done, log: () => {},
             });
+            expect(result).toMatchObject({status: 'failed', sqliteLineageStatus: 'degraded_fallback'});
+            expect(imported).not.toHaveBeenCalled();
+            expect(done).not.toHaveBeenCalled();
+            expect(fs.readdirSync(dir)).toEqual([path.basename(dbPath)]);
+            expect(fs.readFileSync(dbPath)).toEqual(original);
+        });
 
-            expect(result.status).toBe('imported');
-            expect(result.data?.displayLanguage).toBe('en');
-            expect(invocations).toHaveLength(2);
-            expect(invocations[0]).toContain('--');
-            expect(invocations[0].slice(-3)).toEqual([
-                '--',
-                '/tmp/fake-state.vscdb',
+        it('extracts legacy state.vscdb ItemTable data read-only via ephemeral scratch copy without mutating source', async () => {
+            let DatabaseSyncCtor: (new (p: string) => { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): unknown }; close(): void }) | null = null;
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                DatabaseSyncCtor = (require('node:sqlite') as { DatabaseSync: typeof DatabaseSyncCtor }).DatabaseSync;
+            } catch {
+                DatabaseSyncCtor = null;
+            }
+            if (!DatabaseSyncCtor) { return; }
+
+            const dir = makeTempDir();
+            const scratchHost = makeTempDir();
+            const dbPath = path.join(dir, 'state.vscdb');
+            const db = new DatabaseSyncCtor(dbPath);
+            db.exec('PRAGMA journal_mode = DELETE; CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);');
+            db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
                 'AGI-is-going-to-arrive.antigravity-context-monitor',
-            ]);
-            expect(invocations[1][0]).toBe('-e');
-            expect(invocations[1].slice(-3)).toEqual([
-                '--',
-                '/tmp/fake-state.vscdb',
-                'AGI-is-going-to-arrive.antigravity-context-monitor',
-            ]);
+                JSON.stringify({
+                    displayLanguage: 'zh',
+                    dailyStoreState: { version: 1, records: { '2026-06-15': { date: '2026-06-15', cycles: [] } } },
+                }),
+            );
+            db.close();
+            const beforeBytes = fs.readFileSync(dbPath);
+
+            const res = await extractLegacyDataAsync(() => {}, { dbPath, appSupportDir: scratchHost });
+            expect(res.status).toBe('imported');
+            expect(res.sqliteLineageStatus).toBe('tier2_sealed_backup');
+            expect(res.data?.displayLanguage).toBe('zh');
+            expect(res.data?.dailyStoreState?.records['2026-06-15']).toBeDefined();
+            expect(fs.readdirSync(dir)).toEqual(['state.vscdb']);
+            expect(fs.readFileSync(dbPath)).toEqual(beforeBytes);
         });
 
         it('protects user-modified settings during async activation while still importing calendar history', async () => {

@@ -1,4 +1,4 @@
-import { createFastDurableState } from './helpers/factories';
+import { createFastDurableState, makeModelConfig, makeUserStatusInfo } from './helpers/factories';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -17,18 +17,16 @@ import {
 } from '../src/app/sidecar-runtime';
 import { CascadeStatus } from '../src/constants';
 import { getRuntimeVersion } from '../src/core/version';
+import { startStandaloneServer, type StandaloneServerHandle } from '../src/app/sidecar-server';
+import type { CdpStatus, SidecarActionRequest } from '../src/app/sidecar-types';
+import { parseGMEntry } from '../src/gm/parser';
+import { buildSummaryFromConversations } from '../src/gm/summary';
 import { DurableState } from '../src/durable-state';
 import { createServer } from 'node:http';
-import { getContextUsage, readUnlistedMemberStepCount } from '../src/tracker';
-import type {
-    ContextUsage,
-    FullUserStatus,
-    GMCallEntry,
-    GMSummary,
-    LSInfo,
-    RawGeneratorMetadataEntry,
-    TrajectorySummary,
-} from '../src/models';
+import type { LSInfo } from '../src/discovery';
+import type { GMCallEntry, GMSummary } from '../src/gm/types';
+import { getContextUsage, readUnlistedMemberStepCount, type ContextUsage, type FullUserStatus,
+    type RawGeneratorMetadataEntry, type TrajectorySummary } from '../src/tracker';
 
 // ─── Minimal Synthetic DOM + Shadow DOM Harness (Parity with CDP Browser) ───
 
@@ -307,39 +305,9 @@ function makeLS(): LSInfo {
 function makeUserStatus(): FullUserStatus {
     return {
         ok: true,
-        modelConfigs: [
-            {
-                label: 'Gemini 3.1 Pro (High)',
-                model: 'MODEL_PLACEHOLDER_M37',
-                remainingFraction: 0.82,
-                resetTime: '2026-11-28T00:00:00.000Z',
-                supportsImages: true,
-                isRecommended: true,
-                quotaInfo: {
-                    remainingFraction: 0.82,
-                    resetTime: '2026-11-28T00:00:00.000Z',
-                },
-            },
-        ],
-        userInfo: {
-            name: 'Alice Dev',
-            email: 'alice@example.com',
-            tierName: 'Pro',
-            tierId: 'pro',
-            tierDescription: 'Pro',
-            planName: 'Pro',
-            teamsTier: '',
-            upgradeText: '',
-            upgradeUri: '',
-            promptCredits: 1000,
-            flowCredits: 500,
-            availableCredits: [],
-            browserEnabled: true,
-            knowledgeBaseEnabled: true,
-            canBuyMoreCredits: true,
-            monthlyPromptCredits: 1000,
-            monthlyFlowCredits: 500,
-        },
+        configs: [makeModelConfig('MODEL_PLACEHOLDER_M37', { label: 'Gemini 3.1 Pro (High)', isRecommended: true,
+            quotaInfo: { remainingFraction: 0.82, resetTime: '2026-11-28T00:00:00.000Z' } })],
+        userInfo: makeUserStatusInfo({ planName: 'Pro', userTierId: 'pro', userTierName: 'Pro', availableCredits: [] }),
     };
 }
 
@@ -367,7 +335,7 @@ function makeTraj(cascadeId: string, overrides: Partial<TrajectorySummary> = {})
 
 function makeUsage(traj: TrajectorySummary, contextUsed: number, contextLimit = 256_000, overrides: Partial<ContextUsage> = {}): ContextUsage {
     return {
-        tokenUsageSource: contextUsed > 0 ? 'planner' : 'none',
+        tokenUsageSource: contextUsed > 0 ? 'planner' : undefined,
         cascadeId: traj.cascadeId,
         title: traj.summary,
         model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
@@ -381,6 +349,8 @@ function makeUsage(traj: TrajectorySummary, contextUsed: number, contextLimit = 
         lastModifiedTime: traj.lastModifiedTime,
         status: traj.status,
         isEstimated: false,
+        lastModelUsage: null,
+        checkpointModel: '',
         estimatedDeltaSinceCheckpoint: 0,
         imageGenStepCount: 0,
         imageGenerationModels: [],
@@ -419,65 +389,16 @@ function makeGmEntry(inputTokens: number, outputTokens = 0, model = 'MODEL_PLACE
     };
 }
 
-function makeGmSummary(callsByConv: Record<string, GMCallEntry[]>): GMSummary {
-    let totalCalls = 0;
-    let totalInputTokens = 0;
-    let totalOutputTokens = 0;
-    const conversations = Object.entries(callsByConv).map(([cascadeId, calls]) => {
-        totalCalls += calls.length;
-        for (const c of calls) {
-            totalInputTokens += c.inputTokens || 0;
-            totalOutputTokens += c.outputTokens || 0;
-        }
-        return {
-            cascadeId,
-            title: `Conv ${cascadeId}`,
-            calls,
-            totalCalls: calls.length,
-            totalStepsCovered: calls.length * 2,
-            totalCredits: 0,
-            totalInputTokens: calls.reduce((s, c) => s + (c.inputTokens || 0), 0),
-            totalOutputTokens: calls.reduce((s, c) => s + (c.outputTokens || 0), 0),
-            totalCacheRead: calls.reduce((s, c) => s + (c.cacheReadTokens || 0), 0),
-            totalCacheCreation: calls.reduce((s, c) => s + (c.cacheCreationTokens || 0), 0),
-            totalThinkingTokens: calls.reduce((s, c) => s + (c.thinkingTokens || 0), 0),
-            totalResponseTokens: calls.reduce((s, c) => s + (c.outputTokens || 0), 0),
-            totalToolCalls: 0,
-            totalRetryCount: 0,
-            totalRetryTokens: 0,
-            totalContextTokens: calls.reduce((s, c) => s + (c.inputTokens || 0), 0),
-            lastStepCount: calls.length * 2,
-            fetchedAt: Date.parse('2026-11-27T10:00:00.000Z'),
-            checkpointSummaries: [],
-        };
-    });
-    return {
-        conversations,
-        modelBreakdown: {},
-        totalCalls,
-        totalInputTokens,
-        totalOutputTokens,
-        totalCacheRead: 0,
-        totalCacheCreation: 0,
-        totalThinkingTokens: 0,
-        totalResponseTokens: totalOutputTokens,
-        totalCredits: 0,
-        totalRetryCount: 0,
-        totalRetryTokens: 0,
-        retryErrorCodes: {},
-        toolCallCounts: {},
-        toolCatalog: [],
-        recentErrors: [],
-        recentErrorEntries: [],
-        uniqueErrors: [],
-        contextGrowth: [],
-        latestTokenBreakdown: [],
-        fetchedAt: Date.parse('2026-11-27T10:00:00.000Z'),
-    };
+function makeGmSummary(callsByConv: Record<string, GMCallEntry[]>): GMSummary | null {
+    return buildSummaryFromConversations(Object.entries(callsByConv).map(([cascadeId, calls]) => ({
+        cascadeId, title: `Conv ${cascadeId}`, calls, totalSteps: calls.length * 2,
+        coveredSteps: calls.length * 2, coverageRate: 1, checkpointSummaries: [],
+    })), '2026-11-27T10:00:00.000Z');
 }
 
 function makeCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
     return {
+        ...parseGMEntry(makeGmEntry(160_000, 1_200)),
         executionId: 'exec-1',
         model: 'MODEL_PLACEHOLDER_M37',
         modelDisplay: 'Gemini 3.1 Pro (High)',
@@ -487,15 +408,13 @@ function makeCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
         cacheCreationTokens: 0,
         thinkingTokens: 0,
         responseTokens: 1_200,
-        contextTokens: 160_000,
+        contextTokensUsed: 160_000,
         ttftSeconds: 0.4,
         streamingSeconds: 2.0,
         credits: 0,
         stepIndices: [1, 2],
         startStepIndex: 1,
         createdAt: '2026-11-27T09:59:00.000Z',
-        retryCount: 0,
-        retryTokens: 0,
         retryErrors: [],
         userMessageAnchors: [],
         promptSectionTitles: [],
@@ -532,19 +451,23 @@ function renderOverlaysInFakeDom(payload: ReturnType<SidecarRuntimeProvider['bui
 }
 
 function createBaseDeps(overrides: Partial<SidecarRuntimeDeps> = {}): Partial<SidecarRuntimeDeps> {
+    const disabled: CdpStatus = { state: 'disabled', composerEnabled: false, topBarEnabled: false,
+        platformGuide: { platform: 'linux', command: '', en: '', zh: '' } };
     return {
+        createCdpOverlayManager: () => ({ getStatus: () => disabled, setToggles: async () => disabled,
+            updatePayload: async () => disabled, dispose: async () => {} }),
         discoverLS: async () => makeLS(),
         fetchFullUserStatus: async () => makeUserStatus(),
         getAllTrajectories: async () => [makeTraj('conv-main-001')],
         getContextUsage: async (_ls, tr) => makeUsage(tr, 160_000, 256_000),
         refreshWorkflowImageUsage: async (_ls, u) => u,
         fetchTrajectoryGeneratorMetadata: async () => [makeGmEntry(160_000)],
-        fetchTrajectorySteps: async () => ({ steps: [], hasGaps: false }),
+        fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
         fetchOrchestratorSettings: async () => null,
         fetchUserQuotaSummary: async () => null,
         fetchAvailableModels: async () => null,
         processActivity: async () => false,
-        fetchGM: async () => makeGmSummary({ 'conv-main-001': [makeCall({ inputTokens: 160_000, contextTokens: 160_000 })] }),
+        fetchGM: async () => makeGmSummary({ 'conv-main-001': [makeCall()] }),
         revealInOs: async () => {},
         now: () => Date.parse('2026-11-27T10:05:00.000Z'),
         ...overrides,
@@ -554,6 +477,48 @@ function createBaseDeps(overrides: Partial<SidecarRuntimeDeps> = {}): Partial<Si
 describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & Compliance', () => {
     const tmpDirs: string[] = [];
     const providers: SidecarRuntimeProvider[] = [];
+    const servers: StandaloneServerHandle[] = [];
+
+    async function pairedView(provider: SidecarRuntimeProvider) {
+        const server = await startStandaloneServer({ renderHtml: provider.renderHtml, getSnapshot: provider.getSnapshot,
+            handleAction: provider.handleAction }, { host: '127.0.0.1', port: 0 });
+        servers.push(server);
+        const headers = { Origin: server.url, 'Content-Type': 'application/json' };
+        const pair = await fetch(`${server.url}/api/auth/pair`, { method: 'POST', headers,
+            body: JSON.stringify({ pairingCode: server.bootstrapPairing!.code }) });
+        expect(pair.status).toBe(200);
+        const { paired, sessionToken, boundWindowId } = await pair.json();
+        expect(paired).toBe(true);
+        const auth = { ...headers, 'X-Monitor-Session': sessionToken };
+        return {
+            async action(action: SidecarActionRequest) {
+                const response = await fetch(`${server.url}/api/action`, { method: 'POST', headers: auth,
+                    body: JSON.stringify({ viewMode: 'aux', ...action, windowId: boundWindowId }) });
+                expect(response.status).toBe(200);
+                const result = await response.json();
+                expect(result.ok).toBe(true);
+                return result;
+            },
+            async read(viewMode: 'aux' | 'sidebar' = 'aux') {
+                const response = await fetch(`${server.url}/api/snapshot?viewMode=${viewMode}&windowId=${boundWindowId}&includeHtml=1`, { headers: auth });
+                expect(response.status).toBe(200);
+                const { snapshot: snap, html: docHtml } = await response.json();
+                expect(snap.privacyMasked).toBe(true);
+                expect(snap.isStale).toBe(false);
+                return { snap, docHtml };
+            },
+        };
+    }
+
+    async function focusMeasuredView(provider: SidecarRuntimeProvider, conversationId: string) {
+        const view = await pairedView(provider);
+        await provider.pollNow(true);
+        const focus = await view.action({ command: 'syncHostFocus', conversationId, focusRevision: 1 });
+        expect(focus.result).toMatchObject({ accepted: true, activeConversationId: conversationId });
+        expect(provider.getLatestObservation()).toMatchObject({ windowId: focus.result.windowId, subjectCascadeId: conversationId });
+        expect(provider.getState().monitorStatus.state).toBe('active');
+        return view;
+    }
 
     function makeTempDir(prefix = 'acm-d9-'): string {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -573,6 +538,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
     });
 
     afterEach(async () => {
+        while (servers.length) { await servers.pop()!.close(); }
         vi.unstubAllEnvs();
         vi.restoreAllMocks();
         while (providers.length > 0) {
@@ -598,7 +564,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             });
             providers.push(provider);
 
-            await provider.pollNow(true);
+            const view = await focusMeasuredView(provider, 'conv-main-001');
             const obs = provider.getLatestObservation()!;
             expect(obs).toBeTruthy();
             expect(Object.isFrozen(obs)).toBe(true);
@@ -610,8 +576,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             expect(obs.isZeroStepFresh).toBe(false);
             expect(obs.isIncomplete).toBe(false);
 
-            const snap = await provider.getSnapshot({ viewMode: 'aux' });
-            const docHtml = await provider.renderHtml({ viewMode: 'aux', pathname: '/', isSidecarEnv: true });
+            const { snap, docHtml } = await view.read();
             const payload = provider.buildOverlayPayload();
             const dom = renderOverlaysInFakeDom(payload);
 
@@ -633,6 +598,9 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             // All 4 surfaces agree on primary percentage (62.5%) and denominator (256k)
             expect(snap.tabs.overview).toContain('62.5%');
             expect(snap.tabs.overview).toContain('256k');
+            for (const tab of [snap.tabs.overview, snap.tabs.nativeHud]) {
+                expect(tab).toContain(`data-observation-subject="conv-main-001" data-observation-data-rev="${obs.dataRevision}" data-observation-pct="62.5%" data-observation-denom="256000"`);
+            }
             expect(docHtml).toContain('62.5%');
             expect(docHtml).toContain(`data-observation-subject="conv-main-001"`);
             expect(dom.topBarText).toContain('62.5%');
@@ -654,14 +622,14 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
                     getContextUsage: async (_ls, tr) => makeUsage(tr, tr.cascadeId === 'conv-fresh-000' ? 0 : 180_000, 256_000),
                     fetchTrajectoryGeneratorMetadata: async (_ls, cid) => cid === 'conv-fresh-000' ? [] : [makeGmEntry(180_000)],
                     fetchGM: async () => makeGmSummary({
-                        'conv-other-999': [makeCall({ inputTokens: 180_000, contextTokens: 180_000 })],
+                        'conv-other-999': [makeCall({ inputTokens: 180_000, contextTokensUsed: 180_000 })],
                     }),
                 }),
             });
             providers.push(provider);
 
-            await provider.handleAction({ command: 'selectConversation', cascadeId: 'conv-fresh-000' });
-            await provider.pollNow(true);
+            const view = await focusMeasuredView(provider, freshTraj.cascadeId);
+            await view.action({ command: 'selectConversation', conversationId: freshTraj.cascadeId });
 
             const obs = provider.getLatestObservation()!;
             expect(obs.subjectCascadeId).toBe('conv-fresh-000');
@@ -672,8 +640,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             expect(obs.displaySpeedTps).toBeNull();
             expect(obs.sessionCostUsd).toBeNull();
 
-            const snap = await provider.getSnapshot({ viewMode: 'aux' });
-            const docHtml = await provider.renderHtml({ viewMode: 'aux', pathname: '/', isSidecarEnv: true });
+            const { snap, docHtml } = await view.read();
             const payload = provider.buildOverlayPayload();
             const dom = renderOverlaysInFakeDom(payload);
 
@@ -687,6 +654,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             // Overview, Native HUD, Topbar, Composer Ring ALL show 0% and Healthy/Fresh (never other conversation's 180k)
             expect(snap.tabs.overview).toContain('0%');
             expect(snap.tabs.overview).not.toContain('70.3%');
+            expect(snap.tabs.nativeHud).toContain('class="native-hud-chip-val">0%</span>');
             expect(docHtml).toContain('0%');
             expect(dom.topBarText).toContain('0%');
             expect(dom.topBarText).toMatch(/Healthy|充裕/);
@@ -704,22 +672,21 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
                 enableAutoUpdateCheck: false,
                 deps: createBaseDeps({
                     getAllTrajectories: async () => [incompleteTraj],
-                    getContextUsage: async (_ls, tr) => makeUsage(tr, 0, 256_000, { tokenUsageSource: 'none' }),
+                    getContextUsage: async (_ls, tr) => makeUsage(tr, 0, 256_000),
                     fetchTrajectoryGeneratorMetadata: async () => [],
                     fetchGM: async () => makeGmSummary({}),
                 }),
             });
             providers.push(provider);
 
-            await provider.pollNow(true);
+            const view = await focusMeasuredView(provider, incompleteTraj.cascadeId);
             const obs = provider.getLatestObservation()!;
             expect(obs.isIncomplete).toBe(true);
             expect(obs.isZeroStepFresh).toBe(false);
             expect(obs.primaryPct).toBeNull();
             expect(obs.healthStatus).toBe('incomplete');
 
-            const snap = await provider.getSnapshot({ viewMode: 'aux' });
-            const docHtml = await provider.renderHtml({ viewMode: 'aux', pathname: '/', isSidecarEnv: true });
+            const { snap, docHtml } = await view.read();
             const payload = provider.buildOverlayPayload();
             const dom = renderOverlaysInFakeDom(payload);
 
@@ -738,6 +705,8 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             expect(dom.composerText).not.toContain('Healthy');
             expect(dom.composerText).not.toContain('充裕');
             expect(snap.tabs.overview).toContain('—');
+            expect(snap.tabs.overview).toContain('data-observation-incomplete="true"');
+            expect(snap.tabs.nativeHud).toContain('class="native-hud-chip-val">—</span>');
             expect(docHtml).toContain('data-observation-health="incomplete"');
         });
 
@@ -754,13 +723,13 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
                     getContextUsage: async (_ls, tr) => makeUsage(tr, overflowTokens, 256_000),
                     fetchTrajectoryGeneratorMetadata: async () => [makeGmEntry(overflowTokens, 0)],
                     fetchGM: async () => makeGmSummary({
-                        'conv-overflow-112': [makeCall({ inputTokens: overflowTokens, contextTokens: overflowTokens })],
+                        'conv-overflow-112': [makeCall({ inputTokens: overflowTokens, contextTokensUsed: overflowTokens })],
                     }),
                 }),
             });
             providers.push(provider);
 
-            await provider.pollNow(true);
+            const view = await focusMeasuredView(provider, traj.cascadeId);
             const obs = provider.getLatestObservation()!;
             expect(obs.primaryPct).toBe(112);
             expect(obs.primaryPctRaw).toBeCloseTo(112, 4);
@@ -768,8 +737,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             expect(obs.isOverflow).toBe(true);
             expect(obs.healthStatus).toBe('overflow');
 
-            const snap = await provider.getSnapshot({ viewMode: 'aux' });
-            const docHtml = await provider.renderHtml({ viewMode: 'aux', pathname: '/', isSidecarEnv: true });
+            const { snap, docHtml } = await view.read();
             const payload = provider.buildOverlayPayload();
             const dom = renderOverlaysInFakeDom(payload);
 
@@ -780,6 +748,9 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
 
             // All 4 surfaces preserve raw 112% text
             expect(snap.tabs.overview).toContain('112%');
+            expect(snap.tabs.overview).toMatch(/aria-valuenow="100" aria-valuetext="112%">\s*<span[^>]*style="width:100%"/);
+            expect(snap.tabs.nativeHud).toContain('class="native-hud-chip-val">112%</span>');
+            expect(snap.tabs.nativeHud).toMatch(/<circle class="native-hud-ring-fill"[^>]+stroke-dashoffset="0(?:\.0+)?"/);
             expect(docHtml).toContain('112%');
             expect(dom.topBarText).toContain('112%');
             expect(dom.composerText).toContain('112%');
@@ -787,9 +758,10 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             // Geometry ONLY clamps to 100%: SVG arc stroke-dashoffset is 0 (full circle, never negative)
             const composerArc = dom.composerShadow.querySelector('.acm-ring-arc');
             expect(composerArc).toBeTruthy();
-            expect(Number(composerArc!.getAttribute('stroke-dashoffset'))).toBeCloseTo(0, 2);
+            expect(composerArc!.getAttribute('stroke-dashoffset')).toMatch(/^0(?:\.0+)?$/);
             const composerFillBar = dom.composerShadow.querySelector('.acm-meter-fill');
             expect(composerFillBar?.style.width).toBe('100.0%');
+            expect(dom.topBarShadow.querySelector('.acm-qp-meter-fill')?.style.width).toBe('100.0%');
         });
 
         it('1e. native basis preserves axis-aligned markers (200k & compaction on 1M axis) and keeps Compaction warning visible across all 4 surfaces', async () => {
@@ -805,20 +777,20 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
                     getContextUsage: async (_ls, tr) => makeUsage(tr, usedTokens, 256_000),
                     fetchTrajectoryGeneratorMetadata: async () => [makeGmEntry(usedTokens, 0)],
                     fetchGM: async () => makeGmSummary({
-                        'conv-native-warn': [makeCall({ inputTokens: usedTokens, contextTokens: usedTokens })],
+                        'conv-native-warn': [makeCall({ inputTokens: usedTokens, contextTokensUsed: usedTokens })],
                     }),
                 }),
             });
             providers.push(provider);
 
-            await provider.pollNow(true);
+            const view = await focusMeasuredView(provider, traj.cascadeId);
             // Switch to native basis
-            const saveRes = await provider.handleAction({
+            const saveRes = await view.action({
                 command: 'updateSetting',
                 key: 'contextPctBasis',
                 value: 'native',
             });
-            expect(saveRes.ok).toBe(true);
+            expect(saveRes.ok, provider.getDurableState().getCommitStatus().errorCode).toBe(true);
 
             const obs = provider.getLatestObservation()!;
             expect(obs.requestedBasis).toBe('native');
@@ -837,8 +809,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             expect(mComp?.axis).toBe('native');
             expect(mComp?.positionPct).toBeCloseTo((256_000 / 1_048_576) * 100, 1);
 
-            const snap = await provider.getSnapshot({ viewMode: 'aux' });
-            const docHtml = await provider.renderHtml({ viewMode: 'aux', pathname: '/', isSidecarEnv: true });
+            const { snap, docHtml } = await view.read();
             const payload = provider.buildOverlayPayload();
             const dom = renderOverlaysInFakeDom(payload);
 
@@ -851,6 +822,13 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             // All 4 surfaces show 22.9% AND surface compaction warning even under native basis
             expect(snap.tabs.overview).toContain('22.9%');
             expect(snap.tabs.overview).toContain('93.8%');
+            expect(snap.tabs.nativeHud).toContain('class="native-hud-chip-val">22.9%</span>');
+            expect(snap.tabs.nativeHud).toContain(`data-compaction-warning="${obs.compactionWarningLevel}"`);
+            for (const [watermark, selector, position] of [['long-context-200k', '.is-tier200k', '19.1'], ['compaction-limit', '.is-compaction', '24.4']]) {
+                expect(snap.tabs.overview).toContain(`data-watermark="${watermark}" data-marker-axis="native" data-marker-pos="${position}" style="left:${position}%"`);
+                expect(dom.composerShadow.querySelector(selector)?.style.left).toBe(`${position}%`);
+                expect(dom.topBarShadow.querySelector(selector)?.style.left).toBe(`${position}%`);
+            }
             expect(docHtml).toContain('22.9%');
             expect(docHtml).toContain('data-observation-basis="native"');
             expect(dom.topBarText).toContain('22.9%');
@@ -875,21 +853,22 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             });
             providers.push(provider);
             await provider.pollNow(true);
-            const send = (windowId: string, conversationId: string | null, source: string, revision: number, extra = {}) =>
-                provider.handleAction({ command: 'syncHostFocus', windowId, conversationId, sourceInstanceId: source,
-                    focusRevision: revision, fromSdkCallback: true, ...extra });
-            await send('first', root.cascadeId, 'old', 20);
-            await provider.handleAction({ command: 'setLockToMainAgent', windowId: 'first', enabled: true });
-            await send('second', other.cascadeId, 'other', 1);
-            expect(provider.getWindowSelectionState('second').lockedRootId).toBeNull();
-            expect((await provider.getSnapshot({ windowId: 'first' })).activeConversationId).toBe(root.cascadeId);
-            expect((await provider.getSnapshot({ windowId: 'second' })).activeConversationId).toBe(other.cascadeId);
-            expect((await send('first', root.cascadeId, 'fresh', 1)).result).toMatchObject({ accepted: true });
-            expect((await send('first', other.cascadeId, 'old', 25)).result).toMatchObject({ accepted: false, reason: 'stale_source' });
-            expect((await send('first', null, 'fresh', 2, { backendEpoch: 99 })).result).toMatchObject({ accepted: false, reason: 'stale_epoch' });
-            expect((await send('first', null, 'fresh', 2, { viewMode: 'sidebar' })).result).toMatchObject({ accepted: false });
-            expect((await send('first', null, 'fresh', 2, { isNewConversation: true })).result).toMatchObject({ accepted: true });
-            expect((await send('first', null, 'fresh', 2, { conversationCleared: true })).result).toMatchObject({ accepted: false, reason: 'conflicting_revision' });
+            const first = await pairedView(provider), second = await pairedView(provider);
+            const send = (view: typeof first, conversationId: string | null, source: string, revision: number, extra = {}) =>
+                view.action({ command: 'syncHostFocus', conversationId, sourceInstanceId: source, focusRevision: revision, ...extra });
+            expect((await send(first, root.cascadeId, 'old', 20)).result.accepted).toBe(true);
+            await first.action({ command: 'setLockToMainAgent', enabled: true });
+            const focused = await send(second, other.cascadeId, 'other', 1);
+            expect(focused.result.accepted).toBe(true);
+            expect(provider.getWindowSelectionState(focused.result.windowId).lockedRootId).toBeNull();
+            expect((await first.read()).snap.activeConversationId).toBe(root.cascadeId);
+            expect((await second.read()).snap.activeConversationId).toBe(other.cascadeId);
+            expect((await send(first, root.cascadeId, 'fresh', 1)).result).toMatchObject({ accepted: true });
+            expect((await send(first, other.cascadeId, 'old', 25)).result).toMatchObject({ accepted: false, reason: 'stale_source' });
+            expect((await send(first, null, 'fresh', 2, { backendEpoch: 99 })).result).toMatchObject({ accepted: false, reason: 'stale_epoch' });
+            expect((await send(first, null, 'fresh', 2, { viewMode: 'sidebar' })).result).toMatchObject({ accepted: false });
+            expect((await send(first, null, 'fresh', 2, { isNewConversation: true })).result).toMatchObject({ accepted: true });
+            expect((await send(first, null, 'fresh', 2, { conversationCleared: true })).result).toMatchObject({ accepted: false, reason: 'conflicting_revision' });
         });
 
         it('keeps unseen host and partial step measurements unavailable; unchanged readers share one frozen revision', async () => {
@@ -1376,10 +1355,11 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             expect(provider.getAppSettings().customFxRate).toBeNull();
             expect(provider.getAppSettings().customFxCurrency).toBeNull();
 
-            const afterDisk = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-            expect(afterDisk.global.appSettings.displayCurrency).toBe('CAD');
-            expect(afterDisk.global.appSettings.lockToMainAgent).toBe(true);
-            expect(afterDisk.global.appSettings.contextPctBasis).toBe('native');
+            const reader = new DurableState(statePath);
+            try {
+                expect(reader.getAppSettings()).toMatchObject({ displayCurrency: 'CAD', lockToMainAgent: true, contextPctBasis: 'native' });
+                expect(JSON.parse(fs.readFileSync(statePath, 'utf8'))).toEqual(rawDisk);
+            } finally { reader.dispose(); }
 
             // Bind CAD custom FX rate
             await provider.handleAction({ command: 'updateSetting', key: 'customFxRate', value: 1.38 });
@@ -1436,8 +1416,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
             providers.push(provider);
 
             await provider.pollNow(true);
-            const snap = await provider.getSnapshot({ viewMode: 'sidebar' });
-            const docHtml = await provider.renderHtml({ viewMode: 'sidebar', pathname: '/full', isSidecarEnv: true });
+            const { snap, docHtml } = await (await pairedView(provider)).read('sidebar');
             const combined = `${docHtml}\n${snap.tabs.about}`;
 
             expect(combined).toContain(getRuntimeVersion());

@@ -74,7 +74,18 @@ export interface MonitorStatus {
 }
 
 export const MONITOR_COMMAND = 'antigravity-context-monitor.showDetails';
-export type OverviewDestination = 'overview' | 'gmdata' | 'pricing' | 'models' | 'settings';
+export type OverviewDestination =
+    | 'overview'
+    | 'requests'
+    | 'sessions'
+    | 'context'
+    | 'usage'
+    | 'quotas'
+    | 'settings'
+    | 'about'
+    | 'gmdata'
+    | 'pricing'
+    | 'models';
 
 export function monitorStatusLabel(state: MonitorState): string {
     switch (state) {

@@ -1,4 +1,8 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildRawStepFingerprint } from '../src/activity/helpers';
 import { ActivityTracker } from '../src/activity-tracker';
 import { StepType } from '../src/constants';
 import { getTrajectoryPollBudgetSnapshot, withTrajectoryPollBudget, withTrajectoryRpcSlot } from '../src/core/swarm-registry';
@@ -247,11 +251,25 @@ describe('ActivityTracker relative and absolute step windows', () => {
             return { steps: userSteps(oldest, oldest + 8) };
         });
         expect(await tracker.processTrajectories(ls, [first, second])).toBe(true);
-        expect(tracker.getSummary().recentSteps.map(event => event.fullUserInput)).toEqual(
-            userSteps(0, 16).map(step => step.userInput.items[0].text),
-        );
-        expect(tracker.serialize().summary.recentSteps.map(event => event.userInput)).toEqual(
-            userSteps(6, 16).map(step => step.userInput.items[0].text),
-        );
+        const directory = mkdtempSync(join(tmpdir(), 'acm-activity-window-'));
+        try {
+            const file = join(directory, 'activity-v1.json');
+            writeFileSync(file, JSON.stringify(tracker.serialize()), { mode: 0o600 });
+            const prompts = userSteps(0, 16).map(step => step.userInput.items[0].text);
+            const live = tracker.getSummary().recentSteps;
+            expect(live.map(event => event.fullUserInput)).toEqual(prompts);
+            expect(live.map(event => event.userInput)).toEqual(prompts);
+            const bytes = readFileSync(file, 'utf8');
+            expect(bytes).not.toContain('Prompt ');
+            const saved = JSON.parse(bytes);
+            expect(saved.version).toBe(1);
+            const restored = ActivityTracker.restore(saved).getSummary().recentSteps;
+            const expected = userSteps(6, 16).map((step, offset) => {
+                const index = offset + 6;
+                const id = index < 8 ? second.cascadeId : first.cascadeId;
+                return [id, index % 8, 'step', buildRawStepFingerprint(step, id)];
+            });
+            expect(restored.map(event => [event.cascadeId, event.stepIndex, event.source, event.stepFingerprint])).toEqual(expected);
+        } finally { rmSync(directory, { recursive: true, force: true }); }
     });
 });

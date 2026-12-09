@@ -1025,14 +1025,13 @@ describe('[supply-chain-unit]', () => {
 
         describe('SEC-04 & PERF-01: Cross-platform CDP launcher & installer hardening', () => {
 
-            it('enforces fail-closed SHA256SUMS.txt default, --allow-missing-checksum opt-in, and tag parity in install-app-plugin.mjs + Linux paths in install-app-plugin.sh', async () => {
+            it('requires SHA256SUMS.txt even with the retired opt-out, binds the extracted version to the tag, and preserves Linux wrapper paths', async () => {
                 const installer = await import(INSTALLER_PATH);
                 const packager = await import(PACKAGER_PATH);
 
-                // CLI default is fail-closed requireChecksum === true; --allow-missing-checksum explicitly disables it
                 expect(installer.parseInstallerArgs([]).requireChecksum).toBe(true);
                 expect(installer.parseInstallerArgs(['--from-github']).requireChecksum).toBe(true);
-                expect(installer.parseInstallerArgs(['--from-github', '--allow-missing-checksum']).requireChecksum).toBe(false);
+                expect(() => installer.parseInstallerArgs(['--from-github', '--allow-missing-checksum'])).toThrow(/SHA256SUMS\.txt is mandatory/i);
 
                 const zip180 = packager.buildZipBuffer([
                     {
@@ -1078,29 +1077,22 @@ describe('[supply-chain-unit]', () => {
                         },
                     ],
                 };
-                const noSumRequestFn = async (urlObj: URL) => {
+                const noSumRequestFn = vi.fn(async (urlObj: URL) => {
                     if (urlObj.hostname === 'api.github.com') {
                         return { statusCode: 200, headers: {}, buffer: Buffer.from(JSON.stringify(releaseNoSum)) };
                     }
                     return { statusCode: 200, headers: {}, buffer: zip180 };
-                };
+                });
 
                 const targetFailClosed = path.join(tempRoot, 'inst-fail-closed');
-                await expect(installer.installFromGitHub({
-                    target: targetFailClosed,
-                    requestFn: noSumRequestFn,
-                })).rejects.toThrow(/SHA256SUMS\.txt.*fail-closed/i);
-                expect(fs.existsSync(targetFailClosed)).toBe(false);
-
-                // Explicit opt-out (--allow-missing-checksum -> requireChecksum: false) succeeds
-                const allowedRes = await installer.installFromGitHub({
-                    target: targetFailClosed,
-                    requireChecksum: false,
-                    requestFn: noSumRequestFn,
-                });
-                expect(allowedRes.version).toBe('1.18.0');
-                expect(allowedRes.checksumVerified).toBe(false);
-                expect(allowedRes.checksumStatus).toBe('skipped-by-flag');
+                for (const options of [{}, { requireChecksum: false }]) {
+                    noSumRequestFn.mockClear();
+                    await expect(installer.installFromGitHub({ ...options, env: { HOME: tempRoot, USERPROFILE: tempRoot },
+                        target: targetFailClosed, requestFn: noSumRequestFn,
+                    })).rejects.toThrow(/did not publish SHA256SUMS\.txt/i);
+                    expect(noSumRequestFn.mock.calls.map(([url]) => url.hostname)).toEqual(['api.github.com']);
+                    expect(fs.existsSync(targetFailClosed)).toBe(false);
+                }
 
                 // Extracted plugin.json version mismatch against release tag MUST fail closed
                 const zipWrongVer = packager.buildZipBuffer([
@@ -1146,8 +1138,9 @@ describe('[supply-chain-unit]', () => {
                         },
                     ],
                 };
+                const mismatchTarget = path.join(tempRoot, 'inst-ver-mismatch');
                 await expect(installer.installFromGitHub({
-                    target: path.join(tempRoot, 'inst-ver-mismatch'),
+                    env: { HOME: tempRoot, USERPROFILE: tempRoot }, target: mismatchTarget,
                     requestFn: async (urlObj: URL) => {
                         if (urlObj.hostname === 'api.github.com') {
                             return { statusCode: 200, headers: {}, buffer: Buffer.from(JSON.stringify(releaseWithSum)) };
@@ -1158,6 +1151,7 @@ describe('[supply-chain-unit]', () => {
                         return { statusCode: 200, headers: {}, buffer: zipWrongVer };
                     },
                 })).rejects.toThrow(/version mismatch/i);
+                expect(fs.existsSync(mismatchTarget)).toBe(false);
 
                 // install-app-plugin.sh includes Linux bundled Node & Electron runtime paths
                 const shText = fs.readFileSync(INSTALLER_SH_PATH, 'utf8');
@@ -1195,7 +1189,7 @@ describe('[supply-chain-unit]', () => {
                 expect(maskedHtml).not.toContain('data-real=');
                 expect(maskedHtml).not.toContain('Secret Alice');
                 expect(maskedHtml).toContain('S***');
-                expect(maskedHtml).toContain('se****@example.com');
+                expect(maskedHtml).not.toMatch(/secret\.alice|example\.com|\bse\*+/i);
                 expect(maskedHtml).toContain('id="privacyToggle" aria-pressed="true"');
 
                 const explicitlyMasked = buildProfileContent(sampleUser, 15, { privacyMasked: true });

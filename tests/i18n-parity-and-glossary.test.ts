@@ -973,11 +973,16 @@ describe('[i18n-persistence]', () => {
             fs.writeFileSync(filePath, '{not json', 'utf8');
 
             const state = createFastDurableState(filePath);
+            const fallback = new InMemoryStateBucket();
+            await fallback.update('languagePreference', 'zh');
 
             await setLanguage('both', makeContext());
-            expect(() => initI18nFromState(state.globalBucket(), { envLocale: 'C', intlLocale: null })).not.toThrow();
+            expect(() => initI18nFromState(state.globalBucket(fallback), { envLocale: 'C', intlLocale: null })).not.toThrow();
             expect(getLanguagePreference()).toBe('auto');
             expect(getLanguage()).toBe('en');
+            expect(fs.readFileSync(filePath, 'utf8')).toBe('{not json');
+            expect(state.hasPendingWrites()).toBe(false);
+            state.dispose();
         });
 
         it('defaults to auto for unsupported DurableState versions', async () => {
@@ -995,6 +1000,9 @@ describe('[i18n-persistence]', () => {
 
             expect(getLanguagePreference()).toBe('auto');
             expect(getLanguage()).toBe('zh');
+            expect(readStateFile(filePath).version).toBe(2);
+            expect(state.getCommitStatus()).toMatchObject({committed: false, errorCode: 'EINVALIDSTATE'});
+            state.dispose();
         });
 
         it('persists explicit "auto" preference via setLanguagePreferenceToState without retaining stale displayLanguage', async () => {
@@ -1168,6 +1176,130 @@ describe('[cross-platform-i18n-helpers]', () => {
             await setLanguageToState('zh', state);
             expect(tBiHtml('Context & quota', '上下文与配额')).toBe('上下文与配额');
             expect(formatNumber(14_701)).toBe('14,701');
+        });
+    });
+
+    describe('v2.1 56-Key 4-Way Glossary, Dual-Layer ? Tips & Scoped PlainCopyLint (CC-52, CC-53)', () => {
+        it('provides all 56 × 4 = 224 non-empty glossary strings and enforces 词元/秒 in zh plain vs tok/s in technical & en', async () => {
+            const i18nMod = await import('../src/i18n-core');
+            const {
+                V2_GLOSSARY_KEYS,
+                V2_GLOSSARY,
+                DUAL_LAYER_TIP_TOPICS,
+                DUAL_LAYER_TIPS,
+                tReg,
+                tRegHtml,
+                getShortNavLabel,
+                setCopyRegisterInMemory,
+                setDefaultHostLocaleHints,
+                renderDualLayerTipCardInnerHtml,
+                lintPlainCopy,
+            } = i18nMod;
+
+            expect(V2_GLOSSARY_KEYS).toHaveLength(56);
+            let totalVariants = 0;
+            for (const key of V2_GLOSSARY_KEYS) {
+                const entry = V2_GLOSSARY[key];
+                expect(entry, `missing glossary entry ${key}`).toBeDefined();
+                expect(entry.zhPlain.trim().length, `${key}.zhPlain`).toBeGreaterThan(0);
+                expect(entry.zhTechnical.trim().length, `${key}.zhTechnical`).toBeGreaterThan(0);
+                expect(entry.enPlain.trim().length, `${key}.enPlain`).toBeGreaterThan(0);
+                expect(entry.enTechnical.trim().length, `${key}.enTechnical`).toBeGreaterThan(0);
+                totalVariants += 4;
+            }
+            expect(totalVariants).toBe(224);
+
+            // Speed unit: 词元/秒 in zh plain, tok/s in technical & en (never 字/秒)
+            expect(tReg('perf.speedUnit', { v: '84.2' }, 'plain', 'zh')).toBe('84.2 词元/秒');
+            expect(tReg('perf.speedUnit', { v: '84.2' }, 'technical', 'zh')).toBe('84.2 tok/s');
+            expect(tReg('perf.speedUnit', { v: '84.2' }, 'plain', 'en')).toBe('84.2 tok/s');
+            expect(tReg('perf.speedUnit', { v: '84.2' }, 'technical', 'en')).toBe('84.2 tok/s');
+
+            // Short 360px 7-tab labels + non-Chinese host (fr-FR) fallback to English
+            expect(getShortNavLabel('context', 'zh')).toBe('空间');
+            expect(getShortNavLabel('context', 'en')).toBe('Ctx');
+            expect(getShortNavLabel('settings', 'both', { vscodeLanguage: 'fr-FR' })).toBe('Prefs');
+            expect(getShortNavLabel('settings', 'both', { vscodeLanguage: 'zh-CN' })).toBe('设置');
+
+            // Prose entries in 'both' mode fold to primary host language ('en' on fr-FR, 'zh' on zh-CN)
+            setDefaultHostLocaleHints({ vscodeLanguage: 'fr-FR' });
+            expect(tReg('quota.eta.safe', undefined, 'plain', 'both')).toBe(
+                'On current quiet pace, lasts until reset',
+            );
+            setDefaultHostLocaleHints({ vscodeLanguage: 'zh-CN' });
+            expect(tReg('quota.eta.safe', undefined, 'plain', 'both')).toBe(
+                '按当前静默节奏可撑至重置',
+            );
+            // Short labels in 'both' mode emit structured bilingual HTML
+            expect(tRegHtml('nav.context', undefined, 'plain', 'both')).toContain('class="bi-zh"');
+
+            // Post-action zh -> en switch leaves zero stale Chinese strings
+            setCopyRegisterInMemory('plain');
+            await setLanguageToState('zh', state);
+            expect(tReg('ctx.cta.largest')).toBe('定位最大占用项 →');
+            await setLanguageToState('en', state);
+            const enRendered = V2_GLOSSARY_KEYS.map((k) =>
+                tReg(k, { cap: '512K', n: 12, v: 90, ttft: '0.8s', p: 88, age: '6m', name: 'helper-1', time: '16:00' }),
+            ).join('\n');
+            expect(enRendered).not.toMatch(/[\u4e00-\u9fff]/);
+
+            // 15+ Dual-layer ? tips localized cleanly & pass PlainCopyLint
+            expect(DUAL_LAYER_TIP_TOPICS.length).toBeGreaterThanOrEqual(15);
+            for (const topic of DUAL_LAYER_TIP_TOPICS) {
+                const tip = DUAL_LAYER_TIPS[topic];
+                expect(tip.techProvenanceZh.length).toBeGreaterThan(0);
+                expect(tip.techProvenanceEn.length).toBeGreaterThan(0);
+                const zhCard = renderDualLayerTipCardInnerHtml(topic, 'zh');
+                const enCard = renderDualLayerTipCardInnerHtml(topic, 'en');
+                expect(lintPlainCopy(zhCard), `zh tip ${topic}`).toEqual([]);
+                expect(lintPlainCopy(enCard), `en tip ${topic}`).toEqual([]);
+                expect(enCard).not.toMatch(/[\u4e00-\u9fff]/);
+            }
+
+            // Scoped PlainCopyLint positive & negative controls + rendered tab views
+            expect(lintPlainCopy('<p>生成速度 85 字/秒 · Swarm OLS Treemap</p>').length).toBeGreaterThanOrEqual(4);
+            expect(lintPlainCopy('<table><thead><tr><th>Tokens</th></tr></thead></table>')).toEqual([
+                { ruleId: '<th>Tokens</th>', match: '<th>Tokens</th>' },
+            ]);
+            // Exempts [data-tooltip-layer="technical"] and <code> paths
+            expect(
+                lintPlainCopy(
+                    '<div>生成速度 85 词元/秒 <code>/Applications/Antigravity (CDP).app</code><div data-tooltip-layer="technical">OLS Fritsch-Carlson Treemap TTFT</div></div>',
+                ),
+            ).toEqual([]);
+
+            // Rendered Overview, Context, and About tabs in plain register pass PlainCopyLint
+            const { buildAboutTabContent } = await import('../src/webview-about-tab');
+            const { buildContextTabContent } = await import('../src/webview-context-tab');
+            const { buildOverviewTabContent } = await import('../src/webview-overview-tab');
+
+            setCopyRegisterInMemory('plain');
+            await setLanguageToState('zh', state);
+            expect(lintPlainCopy(buildAboutTabContent('2.0.0', { copyRegister: 'plain' }))).toEqual([]);
+            expect(
+                lintPlainCopy(
+                    buildContextTabContent({
+                        usedTokens: 164_000,
+                        compactionLimitTokens: 512_000,
+                        nativeLimitTokens: 1_000_000,
+                        partitions: { chat: 80_000, tool_results: 64_000, system: 20_000 },
+                        copyRegister: 'plain',
+                    }),
+                ),
+            ).toEqual([]);
+            expect(
+                lintPlainCopy(
+                    buildOverviewTabContent(
+                        null,
+                        [],
+                        null,
+                        0,
+                        { state: 'empty' },
+                        Date.now(),
+                        { surface: 'app-sidecar', copyRegister: 'plain' },
+                    ),
+                ),
+            ).toEqual([]);
         });
     });
 });

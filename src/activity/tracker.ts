@@ -37,8 +37,9 @@ import {
     mergeActivityStats,
     mergeGMStats,
     normalizeStepsByModelRecord,
-    slimStepEventForPersistence,
+    projectStepEvent,
 } from './helpers';
+import { activityShape, numericParity, wire } from '../core/v2-state-projection';
 
 // ─── ActivityTracker Configuration ───────────────────────────────────────────
 
@@ -1446,7 +1447,7 @@ export class ActivityTracker {
 
     // ─── Serialization ───────────────────────────────────────────────────
 
-    serialize(): ActivityTrackerState {
+    serialize(installationKey?: Buffer): ActivityTrackerState {
         const baselines: ActivityTrackerState['trajectoryBaselines'] = {};
         for (const [id, progress] of this._trajectories) {
             const { retryWindow: _retryWindow, shortPage: _shortPage, ...baseline } = progress;
@@ -1469,21 +1470,18 @@ export class ActivityTracker {
         const summary = this.getSummary();
         const maxPersistedRecentSteps = this._maxRecentSteps;
         summary.recentSteps = summary.recentSteps
-            .map(slimStepEventForPersistence)
             .slice(-maxPersistedRecentSteps);
         const slimArchives = this._archives.map(archive => ({
             ...archive,
             summary: {
                 ...archive.summary,
                 recentSteps: archive.summary.recentSteps
-                    .map(slimStepEventForPersistence)
                     .slice(-maxPersistedRecentSteps),
             },
             recentSteps: archive.recentSteps
-                ?.map(slimStepEventForPersistence)
-                .slice(-maxPersistedRecentSteps),
+                ?.slice(-maxPersistedRecentSteps),
         }));
-        return {
+        const state = {
             version: 1,
             summary,
             trajectoryBaselines: baselines,
@@ -1495,6 +1493,7 @@ export class ActivityTracker {
                 ? windowOutsideAttribution
                 : undefined,
         };
+        return activityShape(raw => projectStepEvent(raw as StepEvent, installationKey))(wire(state)) as ActivityTrackerState;
     }
 
     static restore(data: ActivityTrackerState, config?: ActivityTrackerConfig): ActivityTracker {
@@ -1503,7 +1502,7 @@ export class ActivityTracker {
 
         const s = data.summary;
         tracker._sessionStartTime = s.sessionStartTime;
-        tracker._archives = data.archives || [];
+        tracker._archives = [...(data.archives ?? [])];
 
         // Fully restore all model stats from persisted summary
         for (const [name, ms] of Object.entries(s.modelStats)) {
@@ -1537,7 +1536,7 @@ export class ActivityTracker {
             for (const entry of s.subAgentTokens) {
                 // Use composite key matching creation logic (rawModel::ownerModel)
                 const restoreKey = `${entry.modelId}::${entry.ownerModel || 'unknown'}`;
-                tracker._subAgentTokens.set(restoreKey, { ...entry });
+                tracker._subAgentTokens.set(restoreKey, { ...entry, ...(entry.cascadeIds ? {cascadeIds:[...entry.cascadeIds]} : {}) });
             }
         }
 
@@ -1638,6 +1637,35 @@ export class ActivityTracker {
 
         tracker._normalizeModelState();
         return tracker;
+    }
+
+    static verifyV1TimelineReplay(raw: StepEvent[], candidate: StepEvent[]): void {
+        const tracker = new ActivityTracker();
+        const restore = (events: StepEvent[]) => {
+            tracker._recentSteps = events.map(event => ({ ...event }));
+            tracker._compactRecentSteps();
+            if (tracker._recentSteps.length !== events.length) { throw new Error('Ambiguous v1 timeline'); }
+            return [...tracker._recentSteps];
+        };
+        const original = restore(raw);
+        const restored = restore(candidate);
+        const byIdentity = new Map(restored.map(event => [(event as StepEvent & {activityId?: string}).activityId, event]));
+        for (const [index, source] of raw.entries()) {
+            const target = byIdentity.get((candidate[index] as StepEvent & {activityId?: string}).activityId);
+            if (!target || target.source !== source.source || target.stepIndex !== source.stepIndex || target.cascadeId !== source.cascadeId) { throw new Error('Incompatible v1 observation'); }
+            numericParity(source, target);
+        }
+        for (const [index, event] of original.entries()) {
+            const expected = restored[index];
+            if (event.source !== expected.source || event.stepIndex !== expected.stepIndex || event.cascadeId !== expected.cascadeId) { throw new Error('Incompatible v1 identity'); }
+            for (let delivery = 0; delivery < 2; delivery++) {
+                if (event.source === 'step') {
+                    if (tracker._findMatchingStepTimelineEvent(event) !== tracker._recentSteps[index]) { throw new Error('Unmatched v1 wire identity'); }
+                    tracker._upsertStepTimelineEvent({ ...event });
+                } else { tracker._pushEvent({ ...event }); }
+                if (tracker._recentSteps.length !== raw.length) { throw new Error('Non-idempotent v1 delivery'); }
+            }
+        }
     }
 
     // ─── Private Helpers ─────────────────────────────────────────────────

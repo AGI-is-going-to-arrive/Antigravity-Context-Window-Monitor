@@ -6,6 +6,9 @@ import { tBi } from '../i18n';
 import type { GMCallEntry, GMModelStats } from '../gm-tracker';
 import { mergeGMModelStats } from '../gm/summary';
 import type { StepClassification, StepEvent, ModelActivityStats } from './types';
+import { activityIdentity } from '../core/v2-state-projection';
+import { identifier, projectionFailure, type ProjectionRecord } from '../core/v2-schemas';
+export { buildActivityStepFingerprint } from '../core/v2-state-projection';
 
 // ─── Step Type Classification ────────────────────────────────────────────────
 
@@ -299,28 +302,67 @@ export function normalizeStepsByModelRecord(stepsByModel: Record<string, number>
     return normalized;
 }
 
-/**
- * Strip heavy text fields from a StepEvent for persistence.
- * Keeps: structural data (stepIndex, category, model, timestamps, token counts).
- * Drops: fullUserInput, fullAiResponse, gmPromptSnippet, browserSub, long text previews.
- * These are re-populated from the API / GM on next startup.
- */
+export function validatedNativeFingerprint(event: StepEvent): string | undefined {
+    if (!event.stepFingerprint) { return undefined; }
+    if (event.source !== 'step') { return undefined; }
+    const id = identifier(event.cascadeId);
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(event.timestamp) || !Number.isFinite(Date.parse(event.timestamp))) { return projectionFailure(); }
+    const matches = Object.entries(STEP_CATEGORIES).some(([type, classification]) =>
+        (classification.category !== 'system' || type === 'CORTEX_STEP_TYPE_NOTIFY_USER') && classification.icon === event.icon
+        && (type === 'CORTEX_STEP_TYPE_NOTIFY_USER' ? 'reasoning' : classification.category) === event.category
+        && buildRawStepFingerprint({ type, metadata: { createdAt: event.timestamp } }, id) === event.stepFingerprint
+    );
+    if (!matches) { return projectionFailure(); }
+    return event.stepFingerprint;
+}
+
+const stepNumbers = 'durationMs estimatedCount stepIndex gmInputTokens gmOutputTokens gmThinkingTokens thinkingTokens gmResponseTokens gmCacheReadTokens gmCacheCreationTokens gmCredits gmTTFT gmStreamingDuration gmRetries gmLatestStableMessageIndex gmStartStepIndex gmContextTokensUsed'.split(' ');
+const stepStrings = 'timestamp icon category model cascadeId source modelBasis toolName gmModel gmModelAccuracy gmPromptSource gmExecutionId errorCode'.split(' ');
+
+export function projectStepEvent(event: StepEvent, key?: Buffer): StepEvent {
+    const raw = event as unknown as ProjectionRecord;
+    const safe: ProjectionRecord = { detail: '' };
+    for (const name of stepNumbers) {
+        if (raw[name] === undefined) { continue; }
+        if (typeof raw[name] !== 'number' || !Number.isFinite(raw[name])) { return projectionFailure(); }
+        safe[name] = raw[name];
+    }
+    for (const name of stepStrings) {
+        if (raw[name] === undefined) { continue; }
+        if (typeof raw[name] !== 'string') { return projectionFailure(); }
+        safe[name] = raw[name];
+    }
+    if (event.cascadeId !== undefined) { identifier(event.cascadeId); }
+    if (!['reasoning', 'tool', 'system', 'user'].includes(event.category)
+        || (event.source !== undefined && !['step', 'estimated', 'gm_user', 'gm_virtual'].includes(event.source))
+        || typeof event.icon !== 'string' || !event.icon || event.icon.length > 16 || /[\u0000-\u001f\u007f]/.test(event.icon)
+        || typeof event.model !== 'string' || event.model.length > 256 || /[\u0000-\u001f\u007f]/.test(event.model)
+        || (event.toolName !== undefined && (typeof event.toolName !== 'string' || event.toolName.length > 256 || /[\u0000-\u001f\u007f]/.test(event.toolName)))
+        || typeof event.timestamp !== 'string' || (event.timestamp !== '' && (!/^\d{4}-\d\d-\d\dT[\d:.+Z-]+$/.test(event.timestamp) || !Number.isFinite(Date.parse(event.timestamp))))) { return projectionFailure(); }
+    if (event.gmExecutionId) { identifier(event.gmExecutionId); }
+    if ((event.gmModel !== undefined && (typeof event.gmModel !== 'string' || event.gmModel.length > 256 || /[\u0000-\u001f\u007f]/.test(event.gmModel)))
+        || (event.gmModelAccuracy !== undefined && !['exact', 'placeholder'].includes(event.gmModelAccuracy))
+        || (event.gmPromptSource !== undefined && !['none', 'messagePrompts', 'messageMetadata'].includes(event.gmPromptSource))
+        || (event.modelBasis !== undefined && !['step', 'summary', 'generator', 'dominant', 'gm_exact', 'gm_placeholder'].includes(event.modelBasis))
+        || (raw.errorCode !== undefined && (typeof raw.errorCode !== 'string' || raw.errorCode.length > 64 || /[\u0000-\u001f\u007f]/.test(raw.errorCode)))) { return projectionFailure(); }
+    for (const name of ['estimatedResolved', 'gmRetryHas429']) {
+        if (raw[name] !== undefined) {
+            if (typeof raw[name] !== 'boolean') { return projectionFailure(); }
+            safe[name] = raw[name];
+        }
+    }
+    const native = validatedNativeFingerprint(event);
+    if (event.source === 'step' && !native) { return projectionFailure(); }
+    if (native) { safe.stepFingerprint = native; }
+    if ((!event.source || event.source === 'estimated' || event.stepIndex === undefined && !native)
+        && buildLegacyStepEventIdentity(event) !== buildLegacyStepEventIdentity(safe as unknown as StepEvent)) { return projectionFailure(); }
+    const result = Object.assign(safe, activityIdentity(raw, safe, key));
+    for (const [name, value] of Object.entries(raw)) {
+        if ((typeof value === 'number' || typeof value === 'boolean') && result[name] !== value) { return projectionFailure(); }
+    }
+    return result as unknown as StepEvent;
+}
+
 export function slimStepEventForPersistence(event: StepEvent): StepEvent {
-    const slim: StepEvent = { ...event };
-    // Drop full text content
-    delete slim.fullUserInput;
-    delete slim.fullAiResponse;
-    delete slim.gmPromptSnippet;
-    delete slim.browserSub;
-    // Truncate preview fields to short summaries (keep just enough for timeline display)
-    if (slim.userInput && slim.userInput.length > 40) {
-        slim.userInput = slim.userInput.substring(0, 37) + '...';
-    }
-    if (slim.aiResponse && slim.aiResponse.length > 60) {
-        slim.aiResponse = slim.aiResponse.substring(0, 57) + '...';
-    }
-    if (slim.detail && slim.detail.length > 80) {
-        slim.detail = slim.detail.substring(0, 77) + '...';
-    }
-    return slim;
+    return projectStepEvent(event);
 }

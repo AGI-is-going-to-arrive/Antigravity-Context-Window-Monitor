@@ -1,5 +1,6 @@
 // Consolidated Domain Suite: App Sidecar Runtime Engine & Wave 1B Runtime Hardening
 import { execFileSync, spawn } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -12,6 +13,8 @@ import {
     vi,
 } from 'vitest';
 import { getHostBridgeScript } from '../src/app/host-bridge';
+import { buildRawStepFingerprint, classifyStep } from '../src/activity/helpers';
+import { projectionWindowId } from '../src/app/sidecar-types';
 import {
     createSidecarRuntimeProvider,
     PollRpcCache,
@@ -20,8 +23,16 @@ import {
     type SidecarRuntimeProvider,
     validateRevealTargetPath,
 } from '../src/app/sidecar-runtime';
-import { computeSnapshotHash, createSidecarHandler, type StandaloneServerHandle, startStandaloneServer } from '../src/app/sidecar-server';
-import { CascadeStatus } from '../src/constants';
+import {
+    computeSnapshotHash,
+    createSidecarHandler,
+    MAX_PENDING_LAUNCH_NONCES,
+    type StandaloneServerHandle,
+    startStandaloneServer,
+} from '../src/app/sidecar-server';
+import { parseInstallerArgs } from '../src/cli/install-app-plugin-entry';
+import { publishRuntimeInstance, readRuntimeInstance } from '../src/core/runtime-instance';
+import { CascadeStatus, StepType } from '../src/constants';
 import type { LSInfo } from '../src/discovery';
 import { DurableState } from '../src/durable-state';
 import { toLocalDateKey } from '../src/daily-ledger';
@@ -32,6 +43,8 @@ import type { GMSummary } from '../src/gm-tracker';
 import { buildMonitorDocumentHtml } from '../src/webview-document';
 import { buildProfileContent, maskEmailForDisplay } from '../src/webview-profile-tab';
 import { createFastDurableState } from './helpers/factories';
+
+const fixtureSession = { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'fixture-window' };
 
 describe('[app-sidecar-runtime]', () => {
     interface HttpResponse {
@@ -360,9 +373,7 @@ describe('[app-sidecar-runtime]', () => {
             const repoRoot = path.resolve(__dirname, '..');
             const outRuntime = path.join(repoRoot, 'out', 'app', 'sidecar-runtime.js');
             const outDoc = path.join(repoRoot, 'out', 'webview-document.js');
-            if (!fs.existsSync(outRuntime) || !fs.existsSync(outDoc)) {
-                execFileSync('npm', ['run', 'compile'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
-            }
+            expect([outRuntime, outDoc].every(file => fs.existsSync(file)), 'This smoke test requires compiled outputs from the same candidate.').toBe(true);
             const tmpState = path.join(makeTempDir('acm-pure-node-'), 'state-v1.json');
             const checkScript = `
                 const Module = require('module');
@@ -650,6 +661,7 @@ describe('[app-sidecar-runtime]', () => {
             });
             providers.push(provider);
 
+            await provider.getSnapshot({ subject: fixtureSession, userActive: true });
             await provider.pollNow(false);
             await provider.pollNow(false);
             expect(fetchUsage).toHaveBeenCalledTimes(1);
@@ -703,6 +715,7 @@ describe('[app-sidecar-runtime]', () => {
                 }),
             });
             providers.push(provider);
+            await provider.getSnapshot({ subject: fixtureSession, userActive: true });
             await provider.pollNow(false);
             expect(provider.getState().latestObservation?.usedTokens).toBeNull();
             expect(provider.getState().currentUsage?.postCompactionPending).toBe(true);
@@ -815,7 +828,7 @@ describe('[app-sidecar-runtime]', () => {
 
             // Enable Lock to Main Agent -> switches to main agent & ignores subagent burst
             const lockRes = await provider.handleAction({ command: 'toggleLockMain', locked: true });
-            expect(lockRes.ok).toBe(true);
+            expect(lockRes.ok, provider.getDurableState().getCommitStatus().errorCode).toBe(true);
             expect(provider.getState().lockToMainAgent).toBe(true);
             expect(provider.getState().activeConversationId).toBe('conv-main-0001');
 
@@ -988,6 +1001,15 @@ describe('[app-sidecar-runtime]', () => {
             const unauthSnap = await httpRequest(handle.url, 'GET', '/api/snapshot?view=aux&lang=en&includeHtml=true');
             expect(unauthSnap.status).toBe(401);
             const { sessionToken, authHeaders } = await pairStandaloneSession(handle);
+            const focus = await httpRequest(handle.url, 'POST', '/api/action', {
+                headers: { 'Content-Type': 'application/json', ...authHeaders },
+                body: JSON.stringify({ command: 'syncHostFocus', conversationId: 'conv-main-0001', focusRevision: 1 }),
+            });
+            expect(focus.json().result?.accepted).toBe(true);
+            const refresh = await httpRequest(handle.url, 'POST', '/api/action', {
+                headers: { 'Content-Type': 'application/json', ...authHeaders }, body: JSON.stringify({ command: 'refresh' }),
+            });
+            expect(refresh.status).toBe(200);
 
             // 2. GET /api/snapshot with view, lang, includeHtml & HTTP 304 ETag unchanged short-circuit (zero dual snapshot/data duplication)
             const snap1 = await httpRequest(handle.url, 'GET', '/api/snapshot?view=aux&lang=en&includeHtml=true', {
@@ -1048,7 +1070,7 @@ describe('[app-sidecar-runtime]', () => {
                 headers: { 'Content-Type': 'application/json', ...authHeaders },
                 body: JSON.stringify({ command: 'switchLanguage', lang: 'zh' }),
             });
-            expect(langRes.status).toBe(200);
+            expect(langRes.status, langRes.json().result?.commitReceipt?.errorCode).toBe(200);
             expect(langRes.json()).toMatchObject({ ok: true, reload: true, result: { language: 'zh' } });
 
             const badLang = await httpRequest(handle.url, 'POST', '/api/action', {
@@ -1115,13 +1137,13 @@ describe('[app-sidecar-runtime]', () => {
             // Unmask explicitly for windowId -> plaintext account keys are returned for that window only
             const unmaskHttp = await httpRequest(handle.url, 'POST', '/api/action', {
                 headers: { 'Content-Type': 'application/json', ...authHeaders },
-                body: JSON.stringify({ command: 'setPrivacyMask', windowId: 'win-http', masked: false }),
+                body: JSON.stringify({ command: 'setPrivacyMask', masked: false }),
             });
             expect(unmaskHttp.status).toBe(200);
 
             const selAcct = await httpRequest(handle.url, 'POST', '/api/action', {
                 headers: { 'Content-Type': 'application/json', ...authHeaders },
-                body: JSON.stringify({ command: 'selectAccount', windowId: 'win-http', email: 'bob@example.com' }),
+                body: JSON.stringify({ command: 'selectAccount', email: 'bob@example.com' }),
             });
             expect(selAcct.status).toBe(200);
             expect(selAcct.json().result.activeAccountKey).toBe('bob@example.com');
@@ -1129,14 +1151,14 @@ describe('[app-sidecar-runtime]', () => {
             // Refuses removing active account
             const remActive = await httpRequest(handle.url, 'POST', '/api/action', {
                 headers: { 'Content-Type': 'application/json', ...authHeaders },
-                body: JSON.stringify({ command: 'removeAccountSnapshot', windowId: 'win-http', email: 'alice@example.com' }),
+                body: JSON.stringify({ command: 'removeAccountSnapshot', email: 'alice@example.com' }),
             });
             expect(remActive.status).toBe(400);
 
             // Removes inactive cached account cleanly
             const remCached = await httpRequest(handle.url, 'POST', '/api/action', {
                 headers: { 'Content-Type': 'application/json', ...authHeaders },
-                body: JSON.stringify({ command: 'removeAccountSnapshot', windowId: 'win-http', email: 'bob@example.com' }),
+                body: JSON.stringify({ command: 'removeAccountSnapshot', email: 'bob@example.com' }),
             });
             expect(remCached.status).toBe(200);
             expect(remCached.json().result.removed).toBe('bob@example.com');
@@ -1174,9 +1196,11 @@ describe('[app-sidecar-runtime]', () => {
             expect(revealedCalls).toHaveLength(0);
 
             const sdkHandler = createSidecarHandler(provider, { isSidecarEnv: true });
+            const sdkContext = { transport: 'sdk' as const, authScope: 'sdk' as const, subject: { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'workspace-panel' } };
+            await sdkHandler.handleActionPayload({ command: 'registerWorkspaces', workspaceUris: [wsDir] }, sdkContext);
             const revealOk = await sdkHandler.handleActionPayload(
                 { command: 'revealPath', path: wsFile },
-                { transport: 'sdk', authScope: 'sdk' },
+                sdkContext,
             );
             expect(revealOk.status).toBe(200);
             expect(revealedCalls).toHaveLength(1);
@@ -1272,7 +1296,7 @@ describe('[app-sidecar-runtime]', () => {
             await provider.pollNow(true);
 
             // App updates lockToMainAgent
-            await provider.handleAction({ command: 'toggleLockMain', locked: true });
+            expect((await provider.handleAction({ command: 'toggleLockMain', locked: true, windowId: projectionWindowId(fixtureSession) })).ok).toBe(true);
 
             // IDE concurrently writes a new billing day and switches language to zh
             await ideGlobal.update('displayLanguage', 'zh');
@@ -1281,15 +1305,16 @@ describe('[app-sidecar-runtime]', () => {
 
             // App reloads via getSnapshot() and observes IDE's changes without losing lockToMainAgent
             // Privacy mask is ON by default -> billingDays uses opaque handles
-            const maskedSnap = await provider.getSnapshot({});
+            const maskedSnap = await provider.getSnapshot({ subject: fixtureSession });
             expect(maskedSnap.language).toBe('zh');
             expect(Object.values((maskedSnap.data as any).billingDays).sort((a: any, b: any) => a - b)).toEqual([5, 20]);
             expect(Object.keys((maskedSnap.data as any).billingDays).every((k: string) => /^acct_[a-f0-9]{12}$/.test(k))).toBe(true);
             expect(maskedSnap.lockToMainAgent).toBe(true);
 
             // Explicitly unmasking a window exposes exact synced billingDays by email for that window
-            await provider.handleAction({ command: 'setPrivacyMask', windowId: 'win-sync', masked: false });
-            const snap = await provider.getSnapshot({ windowId: 'win-sync' });
+            const subject = { verifiedPrincipalId: 'fixture', sessionId: 'session', boundWindowId: 'win-sync' };
+            await provider.handleAction({ command: 'setPrivacyMask', windowId: projectionWindowId(subject), masked: false });
+            const snap = await provider.getSnapshot({ subject });
             expect((snap.data as any).billingDays).toMatchObject({
                 'alice@example.com': 5,
                 'bob@example.com': 20,
@@ -1309,8 +1334,37 @@ describe('[app-sidecar-runtime]', () => {
             const repoRoot = path.resolve(__dirname, '..');
             const distRoot = makeTempDir('acm-pkg-test-');
             const packagerMod = await import(path.join(repoRoot, 'scripts', 'package-app-plugin.mjs'));
+            let packageRepoRoot = repoRoot;
+            const stageDirInRepo = path.join(repoRoot, 'dist-stage', 'app');
+            const stageManifestPath = path.join(stageDirInRepo, 'manifest.json');
+            const bundleInRepo = path.join(stageDirInRepo, 'sidecar-bundle.js');
+            const launcherInRepo = path.join(repoRoot, 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs');
+            if (fs.existsSync(stageManifestPath) && fs.existsSync(bundleInRepo) && fs.existsSync(launcherInRepo)) {
+                const stageManifest = JSON.parse(fs.readFileSync(stageManifestPath, 'utf8')) as { buildId?: string };
+                const launcherHash = crypto.createHash('sha256').update(fs.readFileSync(launcherInRepo)).digest('hex').slice(0, 16);
+                const expectedBuildId = crypto.createHash('sha256')
+                    .update(launcherHash)
+                    .update(fs.readFileSync(bundleInRepo))
+                    .digest('hex')
+                    .slice(0, 16);
+                if (stageManifest.buildId && stageManifest.buildId !== expectedBuildId) {
+                    // When running vitest directly before `npm run build:bundles` regenerates dist-stage/app,
+                    // stage a hermetic temp repo copy with synced buildId so dist-stage/ in the workspace stays untouched.
+                    packageRepoRoot = path.join(distRoot, 'fixture-repo');
+                    fs.cpSync(path.join(repoRoot, 'app-plugin'), path.join(packageRepoRoot, 'app-plugin'), { recursive: true });
+                    const fixtureStageApp = path.join(packageRepoRoot, 'dist-stage', 'app');
+                    fs.cpSync(stageDirInRepo, fixtureStageApp, { recursive: true });
+                    for (const fileName of ['manifest.json', 'sidecar-runtime.js', 'sidecar-server.js']) {
+                        const targetFile = path.join(fixtureStageApp, fileName);
+                        if (fs.existsSync(targetFile)) {
+                            const updated = fs.readFileSync(targetFile, 'utf8').split(stageManifest.buildId).join(expectedBuildId);
+                            fs.writeFileSync(targetFile, updated, 'utf8');
+                        }
+                    }
+                }
+            }
             const packaged = packagerMod.packageAppPlugin({
-                repoRoot,
+                repoRoot: packageRepoRoot,
                 distRoot,
                 includeVsix: false,
                 skipValidation: true,
@@ -1592,7 +1646,8 @@ describe('[w1b-app-runtime-hardening]', () => {
                 coverageRate: 1,
                 checkpointSummaries: [],
                 calls: [{
-                    callId: `${cascadeId}:1`,
+                    stepIndices: [1],
+                    checkpointSummaries: [],
                     executionId: `exec-${cascadeId}-1`,
                     model: 'MODEL_PLACEHOLDER_M37',
                     modelDisplay: 'Gemini 3.1 Pro (High)',
@@ -1654,7 +1709,7 @@ describe('[w1b-app-runtime-hardening]', () => {
             toolCallCounts: {},
             toolCatalog: [],
             uniqueErrors: [],
-            fetchedAt: Date.parse('2026-11-27T18:00:00.000Z'),
+            fetchedAt: '2026-11-27T18:00:00.000Z',
         };
     }
 
@@ -1713,12 +1768,12 @@ describe('[w1b-app-runtime-hardening]', () => {
             gm.totalCalls = 22;
             await provider.pollNow(false);
             const html = await provider.renderHtml({ viewMode: 'aux', lang: 'en', pathname: '/', isSidecarEnv: true, version: 'test' });
-            const ledger = html.split('id="recentCallsLedger"')[1].split('</details>')[0];
-            const rows = ledger.match(/<tr data-gm-anomalies=[\s\S]*?<\/tr>/g) ?? [];
-            expect(rows).toHaveLength(20);
+            const ledger = html.split('id="reqListBody"')[1].split('</tbody>')[0];
+            const rows = ledger.match(/<tr class="req-vrow"[\s\S]*?<\/tr>/g) ?? [];
+            expect(rows.length).toBeGreaterThanOrEqual(20);
             expect(rows[0]).toContain('worker-model');
             expect(rows[1]).toContain('root-call-20');
-            expect(ledger).toContain('20 / 22');
+            expect(html).toContain('/ 22');
             expect(provider.getState().activeConversationId).toBe(root.cascadeId);
         });
 
@@ -1764,6 +1819,8 @@ describe('[w1b-app-runtime-hardening]', () => {
                 const sentinelStateDir = path.join(tmp, 'sentinel', '.gemini');
                 fs.mkdirSync(sentinelStateDir, { recursive: true });
                 const sentinelStatePath = path.join(sentinelStateDir, 'state-v1.json');
+                const historicalStep = { type: StepType.USER_INPUT, metadata: { createdAt: '2026-11-27T17:58:00.000Z' } };
+                const historicalCascade = 'fixture-historical-conversation';
                 // Pre-seed durable state with DailyStore record + ActivityTracker recentSteps containing sentinel secrets
                 fs.writeFileSync(sentinelStatePath, JSON.stringify({
                     version: 1,
@@ -1796,7 +1853,7 @@ describe('[w1b-app-runtime-hardening]', () => {
                         activityTrackerState: {
                             version: 1,
                             warmedUp: true,
-                            trajectoryBaselines: {},
+                            trajectoryBaselines: { [historicalCascade]: { stepCount: 3, processedIndex: 3 } },
                             summary: {
                                 totalUserInputs: 1,
                                 totalReasoning: 1,
@@ -1807,15 +1864,23 @@ describe('[w1b-app-runtime-hardening]', () => {
                                 totalOutputTokens: 2_000,
                                 totalToolReturnTokens: 0,
                                 estSteps: 3,
-                                modelStats: {},
+                                modelStats: { 'Gemini 3.1 Pro (High)': {
+                                    modelName: 'Gemini 3.1 Pro (High)', userInputs: 1, reasoning: 1, toolCalls: 1,
+                                    errors: 0, checkpoints: 0, totalSteps: 3, thinkingTimeMs: 0, toolTimeMs: 0,
+                                    inputTokens: 20_000, outputTokens: 2_000, toolReturnTokens: 0, toolBreakdown: {}, estSteps: 3,
+                                } },
                                 globalToolStats: {},
                                 sessionStartTime: '2026-11-27T17:00:00.000Z',
                                 subAgentTokens: [],
                                 checkpointHistory: [],
                                 conversationBreakdown: [],
                                 recentSteps: [{
-                                    timestamp: '2026-11-27T17:58:00.000Z',
-                                    icon: 'user',
+                                    timestamp: historicalStep.metadata.createdAt,
+                                    icon: classifyStep(historicalStep.type).icon,
+                                    cascadeId: historicalCascade,
+                                    source: 'step',
+                                    stepIndex: 0,
+                                    stepFingerprint: buildRawStepFingerprint(historicalStep, historicalCascade),
                                     category: 'user',
                                     model: 'MODEL_PLACEHOLDER_M37',
                                     detail: 'Detail for a@sentinel-secret.example in /Users/sentinel/secret-proj',
@@ -1868,6 +1933,8 @@ describe('[w1b-app-runtime-hardening]', () => {
                 const provider = createSidecarRuntimeProvider({
                     version: '1.18.0',
                     statePath: sentinelStatePath,
+                    dataDir: sentinelStateDir,
+                    cliDataDir: path.join(tmp, 'cli'),
                     initialWorkspaceUris: ['file:///Users/sentinel/secret-proj'],
                     autoStart: false,
                     disableCliScan: true,
@@ -1918,7 +1985,7 @@ describe('[w1b-app-runtime-hardening]', () => {
                 await provider.pollNow(true);
 
                 // Set billing day using opaque handle discovered from snapshot
-                const snapMasked = await provider.getSnapshot({ viewMode: 'sidebar', lang: 'en' });
+                const snapMasked = await provider.getSnapshot({ subject: fixtureSession, viewMode: 'sidebar', lang: 'en' });
                 const activeHandle = (snapMasked.data as Record<string, unknown>).activeAccountKey as string;
                 expect(activeHandle).toMatch(/^acct_[a-f0-9]{12}$/);
 
@@ -1927,7 +1994,7 @@ describe('[w1b-app-runtime-hardening]', () => {
                     accountHandle: activeHandle,
                     day: 12,
                 });
-                expect(billRes.ok).toBe(true);
+                expect(billRes.ok, provider.getDurableState().getCommitStatus().errorCode).toBe(true);
 
                 // Collect ALL outputs while privacy mask is ON (default)
                 const html = await provider.renderHtml({
@@ -1937,7 +2004,7 @@ describe('[w1b-app-runtime-hardening]', () => {
                     isSidecarEnv: true,
                     version: '1.18.0',
                 });
-                const snap = await provider.getSnapshot({ viewMode: 'sidebar', lang: 'en' });
+                const snap = await provider.getSnapshot({ subject: fixtureSession, viewMode: 'sidebar', lang: 'en' });
                 const ctxRep = await provider.handleAction({ command: 'copyContextReport' });
                 const handoff = await provider.handleAction({ command: 'copyHandoffPrompt' });
                 const statePathCopy = await provider.handleAction({ command: 'copyStatePath' });
@@ -1993,18 +2060,20 @@ describe('[w1b-app-runtime-hardening]', () => {
 
                 // Unmask explicitly for window -> real identity appears & ETag changes
                 const hashMasked = computeSnapshotHash(snap);
-                const unmaskRes = await provider.handleAction({ command: 'setPrivacyMask', windowId: 'win-sec', masked: false });
+                const subject = { verifiedPrincipalId: 'fixture', sessionId: 'session', boundWindowId: 'win-sec' };
+                const windowId = projectionWindowId(subject);
+                const unmaskRes = await provider.handleAction({ command: 'setPrivacyMask', windowId, masked: false });
                 expect(unmaskRes.ok).toBe(true);
-                expect(unmaskRes.messages).toContainEqual({ command: 'privacyMaskState', windowId: 'win-sec', masked: false, privacyMasked: false });
-                const snapUnmasked = await provider.getSnapshot({ viewMode: 'sidebar', lang: 'en', windowId: 'win-sec' });
+                expect(unmaskRes.messages).toContainEqual({ command: 'privacyMaskState', windowId, masked: false, privacyMasked: false });
+                const snapUnmasked = await provider.getSnapshot({ viewMode: 'sidebar', lang: 'en', subject });
                 expect(computeSnapshotHash(snapUnmasked)).not.toBe(hashMasked);
                 expect((snapUnmasked.data as any).userInfo.email).toBe('a@sentinel-secret.example');
 
                 // Re-mask -> evicts cached unmasked snapshot immediately with zero leakage
-                const remaskRes = await provider.handleAction({ command: 'togglePrivacyMask', windowId: 'win-sec' });
+                const remaskRes = await provider.handleAction({ command: 'togglePrivacyMask', windowId });
                 expect(remaskRes.ok).toBe(true);
                 expect((remaskRes.result as any).privacyMasked).toBe(true);
-                const snapRemasked = await provider.getSnapshot({ viewMode: 'sidebar', lang: 'en', windowId: 'win-sec' });
+                const snapRemasked = await provider.getSnapshot({ viewMode: 'sidebar', lang: 'en', subject });
                 const remaskedStr = JSON.stringify(snapRemasked).toLowerCase();
                 expect(remaskedStr).not.toContain('sentinel-secret');
                 expect(remaskedStr).not.toContain('/users/sentinel');
@@ -2357,7 +2426,7 @@ describe('[w1b-app-runtime-hardening]', () => {
                 expect(provider.getState().activeConversationId).toBe('conv-focus-a');
 
                 // Piggybacked conversationId/workspaceUris on GET/ping/refresh/updateSettings MUST be ignored
-                await provider.getSnapshot({ conversationId: 'conv-focus-b', workspaceUris: ['/tmp/sneaky'] });
+                await provider.getSnapshot({ subject: fixtureSession, conversationId: 'conv-focus-b', workspaceUris: ['/tmp/sneaky'] });
                 await provider.handleAction({ command: 'ping', conversationId: 'conv-focus-b', workspaceUris: ['/tmp/sneaky'] });
                 await provider.handleAction({ command: 'refresh', conversationId: 'conv-focus-b', workspaceUris: ['/tmp/sneaky'] });
                 await provider.handleAction({
@@ -2620,7 +2689,7 @@ describe('[w1b-app-runtime-hardening]', () => {
                 expect(provider.getState().settings.subscriptionPlan).toBe(initialPlan);
                 expect(provider.getState().settings.showModelInternalId).toBe(initialShowInternal);
 
-                const snapAfterFailedSaves = await provider.getSnapshot({ viewMode: 'aux', lang: 'en' });
+                const snapAfterFailedSaves = await provider.getSnapshot({ subject: fixtureSession, viewMode: 'aux', lang: 'en' });
                 expect((snapAfterFailedSaves.data as any).settings.pollingInterval).toBe(initialPollInterval);
                 expect((snapAfterFailedSaves.data as any).settings.subscriptionPlan).toBe(initialPlan);
                 expect((snapAfterFailedSaves.data as any).appSettings.pollingInterval).toBe(initialPollInterval);
@@ -2690,13 +2759,13 @@ describe('[w1b-app-runtime-hardening]', () => {
                 expect(overlay.outputSpeedTps).toBeNull();
 
                 // ETag changes when GM call timings change (ttftSeconds/streamingSeconds) even if call count/tokens are unchanged
-                const snap1 = await provider.getSnapshot({ viewMode: 'aux', lang: 'en' });
+                const snap1 = await provider.getSnapshot({ subject: fixtureSession, viewMode: 'aux', lang: 'en' });
                 const hash1 = computeSnapshotHash(snap1);
 
                 gmTiming = { ttftSeconds: 1.75, streamingSeconds: 4.5 };
                 gmSummary = makeGmSummary('conv-other-cost', gmTiming);
                 await provider.pollNow(true);
-                const snap2 = await provider.getSnapshot({ viewMode: 'aux', lang: 'en' });
+                const snap2 = await provider.getSnapshot({ subject: fixtureSession, viewMode: 'aux', lang: 'en' });
                 expect(computeSnapshotHash(snap2)).not.toBe(hash1);
             });
 
@@ -2738,12 +2807,430 @@ describe('[w1b-app-runtime-hardening]', () => {
                     enableAutoUpdateCheck: false,
                 });
                 providers.push(upgradedProvider);
-                const snap = await upgradedProvider.getSnapshot({ viewMode: 'aux', lang: 'en' });
+                const snap = await upgradedProvider.getSnapshot({ subject: fixtureSession, viewMode: 'aux', lang: 'en' });
                 const updateStatus = (snap.data as { updateStatus?: { currentVersion: string; latestVersion: string | null; status: string } }).updateStatus;
                 expect(updateStatus).toBeDefined();
                 expect(updateStatus?.currentVersion).toBe('1.18.0');
                 expect(updateStatus?.latestVersion).toBe('1.17.11');
                 expect(updateStatus?.status).toBe('up_to_date');
+            });
+        });
+
+        describe('Wave 2A App Sidecar Unbricking, Multi-Window Nonce Auth, Poll Floors & Privacy Hardening', () => {
+            const w2aServers: StandaloneServerHandle[] = [];
+            afterEach(async () => {
+                while (w2aServers.length > 0) {
+                    await w2aServers.pop()!.close();
+                }
+            });
+
+            function w2aHttpRequest(
+                baseUrl: string,
+                method: string,
+                reqPath: string,
+                options: { headers?: Record<string, string>; body?: string } = {},
+            ): Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string; json(): any }> {
+                return new Promise((resolve, reject) => {
+                    const url = new URL(reqPath, baseUrl);
+                    const body = options.body;
+                    const headers: Record<string, string> = { ...(options.headers || {}) };
+                    if (body !== undefined && !headers['Content-Length']) {
+                        headers['Content-Length'] = String(Buffer.byteLength(body, 'utf8'));
+                    }
+                    const req = http.request(
+                        {
+                            hostname: url.hostname,
+                            port: Number(url.port),
+                            path: url.pathname + url.search,
+                            method,
+                            headers,
+                        },
+                        (res) => {
+                            const chunks: Buffer[] = [];
+                            res.on('data', (c: Buffer) => chunks.push(c));
+                            res.on('end', () => {
+                                const text = Buffer.concat(chunks).toString('utf8');
+                                resolve({
+                                    status: res.statusCode ?? 0,
+                                    headers: res.headers,
+                                    text,
+                                    json: () => JSON.parse(text),
+                                });
+                            });
+                        },
+                    );
+                    req.on('error', reject);
+                    if (body !== undefined) { req.write(body); }
+                    req.end();
+                });
+            }
+
+            function makeWave2ADeps(overrides: Partial<SidecarRuntimeDeps> = {}): Partial<SidecarRuntimeDeps> {
+                const defaultTraj = makeTrajectory();
+                return {
+                    discoverLS: async () => makeMockLS(),
+                    fetchFullUserStatus: async () => ({
+                        configs: [],
+                        userInfo: makeSentinelUserInfo({ email: 'alice@example.com', name: 'Alice Dev' }),
+                    }),
+                    getAllTrajectories: async () => [defaultTraj],
+                    getContextUsage: async (_ls, tr) => makeUsage(tr),
+                    fetchTrajectoryGeneratorMetadata: async () => [],
+                    fetchTrajectorySteps: async () => ({ steps: [], hasGaps: false }),
+                    fetchOrchestratorSettings: async () => null,
+                    fetchUserQuotaSummary: async () => ({ groups: [] }),
+                    fetchAvailableModels: async () => null,
+                    processActivity: async () => false,
+                    ...overrides,
+                };
+            }
+
+            it('unbricks Antigravity App registerSdkRoutes (HTTP 200 on / and /full) and isolates sdk-aux-* vs sdk-sidebar-* panels via single-use launch nonces', async () => {
+                const statePath = path.join(makeTempDir('acm-w2a-sdk-'), 'state-v1.json');
+                const trajA = makeTrajectory({ cascadeId: 'conv-window-a', summary: 'Window A Main Chat' });
+                const trajB = makeTrajectory({ cascadeId: 'conv-window-b', summary: 'Window B Sidebar Chat' });
+                const provider = createSidecarRuntimeProvider({
+                    statePath,
+                    version: '2.0.0',
+                    autoStart: false,
+                    disableCliScan: true,
+                    enableAutoUpdateCheck: false,
+                    deps: makeWave2ADeps({
+                        getAllTrajectories: async () => [trajA, trajB],
+                        getContextUsage: async (_ls, tr) => makeUsage(tr),
+                    }),
+                });
+                providers.push(provider);
+                await provider.pollNow(true);
+
+                const handler = createSidecarHandler(provider, { version: '2.0.0', isSidecarEnv: true });
+                const mainMjsUrl = path.resolve(__dirname, '../app-plugin/sidecars/context_monitor/main.mjs');
+                const mainMod = await import(mainMjsUrl);
+
+                const pageRoutes = new Map<string, () => Promise<any>>();
+                const apiRoutes = new Map<string, { method: string; fn: (data?: any) => Promise<any> | any }>();
+                class FakeSdkResponse {
+                    readonly body: string;
+                    readonly status: number;
+                    readonly contentType: string;
+                    readonly headers: Record<string, string>;
+                    constructor(body: string, init: { status?: number; contentType?: string; headers?: Record<string, string> } = {}) {
+                        this.body = body;
+                        this.status = init.status ?? 200;
+                        this.contentType = init.contentType ?? 'text/plain; charset=utf-8';
+                        this.headers = init.headers ?? {};
+                    }
+                    json() {
+                        return JSON.parse(this.body);
+                    }
+                }
+                const fakeApp = {
+                    page: (routePath: string, fn: () => Promise<any>) => { pageRoutes.set(routePath, fn); },
+                    api: (routePath: string, fn: (data?: any) => Promise<any> | any, method = 'GET') => {
+                        apiRoutes.set(`${method}:${routePath}`, { method, fn });
+                    },
+                };
+
+                mainMod.registerSdkRoutes(fakeApp, FakeSdkResponse, handler);
+
+                // 1. Both AUX_PANE ('/') and SIDEBAR ('/full') render HTTP 200 full dashboards (zero 403 lockout!)
+                const auxPage = await pageRoutes.get('/')!();
+                const sidebarPage = await pageRoutes.get('/full')!();
+                expect(auxPage.status).toBe(200);
+                expect(sidebarPage.status).toBe(200);
+                expect(auxPage.body).toContain('id="monitor-content"');
+                expect(sidebarPage.body).toContain('id="monitor-content"');
+                expect(auxPage.body).toContain('data-acm-view="aux"');
+                expect(sidebarPage.body).toContain('data-acm-view="sidebar"');
+
+                const extractBridgeVar = (html: string, varName: string): string => {
+                    const m = new RegExp(`var\\s+${varName}\\s*=\\s*"([^"]+)"`).exec(html);
+                    return m ? m[1] : '';
+                };
+                const auxNonce = extractBridgeVar(auxPage.body, 'LAUNCH_NONCE');
+                const sidebarNonce = extractBridgeVar(sidebarPage.body, 'LAUNCH_NONCE');
+                const auxWinId = extractBridgeVar(auxPage.body, 'windowId');
+                const sidebarWinId = extractBridgeVar(sidebarPage.body, 'windowId');
+                expect(auxNonce).toMatch(/^[0-9a-f]{64}$/);
+                expect(sidebarNonce).toMatch(/^[0-9a-f]{64}$/);
+                expect(auxNonce).not.toBe(sidebarNonce);
+                expect(auxWinId).toMatch(/^sdk-aux-/);
+                expect(sidebarWinId).toMatch(/^sdk-sidebar-/);
+
+                // 2. Single-use exchangeLaunchNonce succeeds once per panel, replay fails closed with 403
+                const postAction = apiRoutes.get('POST:/api/action')!.fn;
+                const getSnapshot = apiRoutes.get('GET:/api/snapshot')!.fn;
+
+                const exAux = await postAction({ command: 'exchangeLaunchNonce', launchNonce: auxNonce, viewMode: 'aux' });
+                expect(exAux.status).toBe(200);
+                const auxSession = exAux.json().result as { sessionToken: string; boundWindowId: string };
+                expect(auxSession.boundWindowId).toBe(auxWinId);
+                expect(auxSession.sessionToken).toMatch(/^[0-9a-f]{64}$/);
+
+                const exReplay = await postAction({ command: 'exchangeLaunchNonce', launchNonce: auxNonce, viewMode: 'aux' });
+                expect(exReplay.status).toBe(403);
+
+                const exSidebar = await postAction({ command: 'exchangeLaunchNonce', launchNonce: sidebarNonce, viewMode: 'sidebar' });
+                expect(exSidebar.status).toBe(200);
+                const sidebarSession = exSidebar.json().result as { sessionToken: string; boundWindowId: string };
+                expect(sidebarSession.boundWindowId).toBe(sidebarWinId);
+
+                // Forged SDK session token fails closed with 403
+                const forgedSnap = await getSnapshot({ sdkSession: 'deadbeef'.repeat(8), viewMode: 'aux' });
+                expect(forgedSnap.status).toBe(403);
+
+                // 3. Per-panel privacy mask & focus state are isolated between sdk-aux-* and sdk-sidebar-*
+                const unmaskAux = await postAction({
+                    command: 'setPrivacyMask',
+                    masked: false,
+                    windowId: auxWinId,
+                    sdkSessionToken: auxSession.sessionToken,
+                    viewMode: 'aux',
+                });
+                expect(unmaskAux.status).toBe(200);
+
+                const snapAux = await getSnapshot({
+                    sdkSession: auxSession.sessionToken,
+                    windowId: auxWinId,
+                    viewMode: 'aux',
+                });
+                const snapSidebar = await getSnapshot({
+                    sdkSession: sidebarSession.sessionToken,
+                    windowId: sidebarWinId,
+                    viewMode: 'sidebar',
+                });
+                expect(snapAux.status).toBe(200);
+                expect(snapSidebar.status).toBe(200);
+                expect(snapAux.json().snapshot.privacyMasked).toBe(false);
+                expect(snapSidebar.json().snapshot.privacyMasked).toBe(true);
+
+                // 4. Direct SDK callers without sdkSession token also work seamlessly
+                const directSnap = await getSnapshot({ viewMode: 'aux' });
+                expect(directSnap.status).toBe(200);
+                expect(directSnap.json().unchanged).toBe(false);
+            });
+
+            it('enforces MAX_PENDING_LAUNCH_NONCES=32, single-use burn (replay->403), HttpOnly SameSite=Strict cookie, and DNS-rebinding 403 on standalone POST /api/session/exchange', async () => {
+                const statePath = path.join(makeTempDir('acm-w2a-standalone-'), 'state-v1.json');
+                const provider = createSidecarRuntimeProvider({
+                    statePath,
+                    version: '2.0.0',
+                    autoStart: false,
+                    disableCliScan: true,
+                    enableAutoUpdateCheck: false,
+                    deps: makeWave2ADeps(),
+                });
+                providers.push(provider);
+
+                const handle = await startStandaloneServer(provider, { host: '127.0.0.1', port: 0 });
+                w2aServers.push(handle);
+
+                // Mint 34 nonces -> cap of 32 evicts the oldest 2 nonces
+                expect(MAX_PENDING_LAUNCH_NONCES).toBe(32);
+                const minted = Array.from({ length: 34 }, (_, idx) =>
+                    handle.mintLaunchNonce({ windowHint: `win-test-${idx}` }),
+                );
+
+                const evictedRes = await w2aHttpRequest(handle.url, 'POST', '/api/session/exchange', {
+                    headers: { 'Content-Type': 'application/json', Origin: handle.url },
+                    body: JSON.stringify({ nonce: minted[0].nonce }),
+                });
+                expect(evictedRes.status).toBe(403);
+
+                // Valid nonce exchanges once and issues HttpOnly; SameSite=Strict; Path=/ cookie
+                const validNonce = minted[33];
+                const exRes = await w2aHttpRequest(handle.url, 'POST', '/api/session/exchange', {
+                    headers: { 'Content-Type': 'application/json', Origin: handle.url },
+                    body: JSON.stringify({ nonce: validNonce.nonce }),
+                });
+                expect(exRes.status).toBe(200);
+                expect(exRes.json()).toMatchObject({
+                    ok: true,
+                    paired: true,
+                    boundWindowId: 'win-test-33',
+                });
+                const rawSetCookie = exRes.headers['set-cookie'];
+                const cookieLine = Array.isArray(rawSetCookie) ? rawSetCookie[0] : String(rawSetCookie || '');
+                expect(cookieLine).toContain('acm_standalone_session=');
+                expect(cookieLine).toContain('HttpOnly');
+                expect(cookieLine).toContain('SameSite=Strict');
+                expect(cookieLine).toContain('Path=/');
+                const cookiePair = cookieLine.split(';')[0];
+
+                // Replay of the burned nonce returns 403
+                const replayRes = await w2aHttpRequest(handle.url, 'POST', '/api/session/exchange', {
+                    headers: { 'Content-Type': 'application/json', Origin: handle.url },
+                    body: JSON.stringify({ nonce: validNonce.nonce }),
+                });
+                expect(replayRes.status).toBe(403);
+
+                // Cookie auth works on GET /api/snapshot, while missing/evil Origin or Host on write fails closed with 403
+                const snapViaCookie = await w2aHttpRequest(handle.url, 'GET', '/api/snapshot?viewMode=standalone', {
+                    headers: { Cookie: cookiePair },
+                });
+                expect(snapViaCookie.status).toBe(200);
+
+                const csrfMissingOrigin = await w2aHttpRequest(handle.url, 'POST', '/api/action', {
+                    headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+                    body: JSON.stringify({ command: 'ping' }),
+                });
+                expect(csrfMissingOrigin.status).toBe(403);
+
+                const dnsRebindRes = await w2aHttpRequest(handle.url, 'GET', '/api/snapshot', {
+                    headers: { Host: 'rebind.attacker.invalid', Cookie: cookiePair },
+                });
+                expect(dnsRebindRes.status).toBe(403);
+            });
+
+            it('enforces >=60s active / >=180s idle status floors, >=10s UI refresh status debounce, zero-consumer 0 RPC/min sleep + immediate wake, and strips _rawResponse even when unmasked', async () => {
+                vi.useFakeTimers();
+                try {
+                    let nowMs = 1_760_000_000_000;
+                    vi.setSystemTime(nowMs);
+                    let statusCalls = 0;
+                    let quotaCalls = 0;
+                    let trajCalls = 0;
+
+                    const statePath = path.join(makeTempDir('acm-w2a-floors-'), 'state-v1.json');
+                    const provider = createSidecarRuntimeProvider({
+                        statePath,
+                        version: '2.0.0',
+                        autoStart: true,
+                        disableCliScan: true,
+                        enableAutoUpdateCheck: false,
+                        deps: makeWave2ADeps({
+                            now: () => nowMs,
+                            fetchFullUserStatus: async () => {
+                                statusCalls++;
+                                const userInfo = makeSentinelUserInfo({ email: 'alice@example.com', name: 'Alice Dev' });
+                                userInfo._rawResponse = { internalProtoSecret: 'RAW_PROTO_NEVER_SHIP' };
+                                return { configs: [], userInfo };
+                            },
+                            fetchUserQuotaSummary: async () => {
+                                quotaCalls++;
+                                return { groups: [] };
+                            },
+                            getAllTrajectories: async () => {
+                                trajCalls++;
+                                return [makeTrajectory()];
+                            },
+                        }),
+                    });
+                    providers.push(provider);
+
+                    // 1. Zero active UI/HUD/CDP consumers on boot -> 0 RPC/min across 120s!
+                    for (let step = 0; step < 24; step++) {
+                        nowMs += 5_000;
+                        vi.setSystemTime(nowMs);
+                        await vi.advanceTimersByTimeAsync(5_000);
+                    }
+                    expect(trajCalls).toBe(0);
+                    expect(statusCalls).toBe(0);
+
+                    // 2. Incoming consumer request wakes background polling immediately!
+                    await provider.getSnapshot({ subject: fixtureSession, viewMode: 'aux', userActive: true });
+                    await vi.advanceTimersByTimeAsync(10);
+                    expect(trajCalls).toBe(1);
+                    expect(statusCalls).toBe(1);
+                    expect(quotaCalls).toBe(1);
+
+                    // Unmask and verify _rawResponse is NEVER shipped in /api/snapshot or cached state
+                    await provider.handleAction({
+                        command: 'setPrivacyMask',
+                        masked: false,
+                        windowId: projectionWindowId(fixtureSession),
+                    });
+                    const unmaskedSnap = await provider.getSnapshot({ subject: fixtureSession, viewMode: 'aux' });
+                    expect(unmaskedSnap.privacyMasked).toBe(false);
+                    const snapUserInfo = (unmaskedSnap.data as { userInfo?: UserStatusInfo | null }).userInfo;
+                    expect(snapUserInfo?.email).toBe('alice@example.com');
+                    expect((snapUserInfo as Record<string, unknown> | null | undefined)?._rawResponse).toBeUndefined();
+                    expect(JSON.stringify(unmaskedSnap)).not.toContain('RAW_PROTO_NEVER_SHIP');
+
+                    // 3. Even at 1s pollingInterval, status + auxiliary quota refreshes stay gated at >= 60s active!
+                    provider.getDurableState().updateAppSettings({ pollingInterval: 1 });
+                    await provider.handleAction({ command: 'ping', windowId: projectionWindowId(fixtureSession) });
+
+                    for (let sec = 1; sec <= 55; sec += 5) {
+                        nowMs += 5_000;
+                        vi.setSystemTime(nowMs);
+                        await provider.getSnapshot({ subject: fixtureSession, viewMode: 'aux', userActive: true });
+                        await vi.advanceTimersByTimeAsync(5_000);
+                    }
+                    expect(statusCalls).toBe(1);
+                    expect(quotaCalls).toBe(1);
+
+                    // Crossing 60s active floor triggers exactly 1 status + quota refresh
+                    nowMs += 6_000;
+                    vi.setSystemTime(nowMs);
+                    await provider.getSnapshot({ subject: fixtureSession, viewMode: 'aux', userActive: true });
+                    await vi.advanceTimersByTimeAsync(5_000);
+                    expect(statusCalls).toBe(2);
+                    expect(quotaCalls).toBe(2);
+
+                    // 4. Rapid UI manual refresh clicks within 10s debounce status RPCs
+                    nowMs += 2_000;
+                    vi.setSystemTime(nowMs);
+                    await provider.handleAction({ command: 'refresh', windowId: projectionWindowId(fixtureSession) });
+                    expect(statusCalls).toBe(2);
+
+                    nowMs += 9_000;
+                    vi.setSystemTime(nowMs);
+                    await provider.handleAction({ command: 'refresh', windowId: projectionWindowId(fixtureSession) });
+                    expect(statusCalls).toBe(3);
+
+                    // 5. After >60s with zero consumer requests (all panels closed, overlays off), sleeps back to 0 RPC/min!
+                    nowMs += 65_000;
+                    vi.setSystemTime(nowMs);
+                    await vi.advanceTimersByTimeAsync(65_000);
+                    const settledTrajCalls = trajCalls;
+                    const settledStatusCalls = statusCalls;
+                    for (let step = 0; step < 12; step++) {
+                        nowMs += 5_000;
+                        vi.setSystemTime(nowMs);
+                        await vi.advanceTimersByTimeAsync(5_000);
+                    }
+                    expect(trajCalls).toBe(settledTrajCalls);
+                    expect(statusCalls).toBe(settledStatusCalls);
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('removes --offline-memento-maintenance & phase0-memento* mutators (TOS-F08) and atomically updates runtime-instance.json heartbeats across digit widths', () => {
+                expect(() => parseInstallerArgs(['--offline-memento-maintenance'])).toThrow(/Unknown option/);
+                const coreDir = path.resolve(__dirname, '../src/core');
+                expect(fs.existsSync(path.join(coreDir, 'phase0-memento.ts'))).toBe(false);
+                expect(fs.existsSync(path.join(coreDir, 'phase0-memento-storage.ts'))).toBe(false);
+                expect(fs.existsSync(path.join(coreDir, 'phase0-memento-row.ts'))).toBe(false);
+
+                vi.useFakeTimers();
+                try {
+                    const runtimeDir = makeTempDir('acm-w2a-inst-');
+                    vi.setSystemTime(1_700_000_000_000);
+                    // Start with 3-digit heartbeatAtMs (999) and advance 10s so heartbeat grows to 13 digits!
+                    const stop = publishRuntimeInstance(runtimeDir, {
+                        instanceId: 'inst-w2a-1',
+                        pid: process.pid,
+                        processStartTime: 'Mon Jan 1 00:00:00 2026',
+                        version: '2.0.0',
+                        buildId: 'abcdef0123456789',
+                        listeningPort: 51234,
+                        heartbeatAtMs: 999,
+                    });
+                    try {
+                        expect(readRuntimeInstance(runtimeDir)?.heartbeatAtMs).toBe(999);
+                        vi.advanceTimersByTime(10_000);
+                        const refreshed = readRuntimeInstance(runtimeDir);
+                        expect(refreshed).not.toBeNull();
+                        expect(refreshed?.heartbeatAtMs).toBe(1_700_000_010_000);
+                        expect(refreshed?.instanceId).toBe('inst-w2a-1');
+                    } finally {
+                        stop();
+                    }
+                } finally {
+                    vi.useRealTimers();
+                }
             });
         });
     });

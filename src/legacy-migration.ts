@@ -8,13 +8,11 @@
 //   macOS:   ~/Library/Application Support/Antigravity/User/globalStorage/state.vscdb
 //   Linux:   ~/.config/Antigravity/User/globalStorage/state.vscdb
 //
-// Strategy: spawn a child Node.js process with --experimental-sqlite to read
-// the old DB (the extension's own Node.js runtime may not support node:sqlite).
 
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { execFile } from 'child_process';
+import { readSqliteRows, type ReadSqliteOptions, type SqliteReadResult } from './core/sqlite-readonly';
 import { resolveLinuxXdgConfigHome } from './core/cdp-launcher-core';
 import type { DailyStoreState } from './daily-store';
 
@@ -28,6 +26,7 @@ export type LegacyMigrationStatus = 'not_found' | 'imported' | 'empty' | 'failed
 
 export interface LegacyMigrationResult {
     status: LegacyMigrationStatus;
+    sqliteLineageStatus?: SqliteReadResult<never>['sqliteLineageStatus'];
     data?: LegacyMigrationData;
     error?: string;
 }
@@ -66,44 +65,10 @@ export interface LegacyMigrationRunnerOptions {
 
 export type LegacyMigrationAsyncRunnerOptions = LegacyMigrationRunnerOptions;
 
-export type LegacyExecFileFn = (
-    file: string,
-    args: readonly string[],
-    options: {
-        encoding: 'utf8';
-        timeout: number;
-        windowsHide: boolean;
-    },
-) => Promise<{ stdout: string; stderr: string }>;
-
 export interface ExtractLegacyDataOptions {
-    /** Override detected DB path (useful for deterministic testing). */
     dbPath?: string | null;
-    /** Override Node executables to try (defaults to [process.execPath, 'node']). */
-    nodePaths?: readonly string[];
-    /** Per-process timeout in ms (defaults to 10_000). */
-    timeoutMs?: number;
-    /** Injectable async execFile implementation for testing. */
-    execFileFn?: LegacyExecFileFn;
-}
-
-function defaultExecFileAsync(
-    file: string,
-    args: readonly string[],
-    options: { encoding: 'utf8'; timeout: number; windowsHide: boolean },
-): Promise<{ stdout: string; stderr: string }> {
-    return new Promise((resolve, reject) => {
-        execFile(file, [...args], options, (err, stdout, stderr) => {
-            if (err) {
-                reject(err);
-                return;
-            }
-            resolve({
-                stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
-                stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-            });
-        });
-    });
+    appSupportDir?: string;
+    sqliteOpen?: ReadSqliteOptions['sqliteOpen'];
 }
 
 function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
@@ -205,8 +170,7 @@ function applyLegacyMigrationResultSync(
 
 /**
  * Asynchronous, non-blocking runner for one-time legacy Antigravity DB migration.
- * Never blocks IDE activation or the Node event loop, and snapshots current settings
- * BEFORE extraction so user changes made during async activation are never overwritten.
+ * Snapshots settings before extraction so user changes made during activation are preserved.
  */
 export async function runLegacyMigrationOnceAsync(
     options: LegacyMigrationAsyncRunnerOptions,
@@ -325,123 +289,42 @@ export async function getOldAntigravityDbPathAsync(): Promise<string | null> {
     try {
         await fs.promises.access(dbPath, fs.constants.F_OK);
         return dbPath;
-    } catch {
-        return null;
+    } catch (error) {
+        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) { return null; }
+        throw error;
     }
 }
 
-// Inline extraction script — executed in a child process with node:sqlite.
-// Must be self-contained (no imports from the extension).
-// Note: under `node -e "<script>" -- <dbPath> <extensionKey>`, Node consumes `--` and places
-// `<dbPath>` at `process.argv[1]` and `<extensionKey>` at `process.argv[2]`. We also strip a
-// leading `--` defensively in case a runtime preserves it.
-const EXTRACT_SCRIPT = `
-const { DatabaseSync } = require('node:sqlite');
-const rawArgs = process.argv.slice(1);
-const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
-const dbPath = args[0];
-const extensionKey = args[1];
-if (!dbPath || !extensionKey) {
-    process.stderr.write('Missing required dbPath or extensionKey argument');
-    process.exit(1);
-}
-try {
-    const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    let row;
-    try {
-        row = db.prepare('SELECT value FROM ItemTable WHERE key = ?').get(extensionKey);
-    } finally {
-        db.close();
-    }
-    if (!row || !row.value) { process.stdout.write('{}'); process.exit(0); }
-    const parsed = JSON.parse(String(row.value));
-    const result = {};
-    if (parsed.dailyStoreState) { result.dailyStoreState = parsed.dailyStoreState; }
-    if (parsed.displayLanguage) { result.displayLanguage = parsed.displayLanguage; }
-    process.stdout.write(JSON.stringify(result));
-} catch (e) {
-    process.stderr.write(e && e.message ? e.message : String(e));
-    process.exit(1);
-}
-`;
-
-/**
- * Asynchronously attempt to extract calendar data and language from the old Antigravity DB.
- * Uses async child `execFile` with `node:sqlite` so IDE activation never blocks synchronously.
- * Distinguishes transient extraction failures from definitive empty/not-found results.
- */
 export async function extractLegacyDataAsync(
     log: (msg: string) => void,
     options: ExtractLegacyDataOptions = {},
 ): Promise<LegacyMigrationResult> {
-    const dbPath = options.dbPath !== undefined
-        ? options.dbPath
-        : await getOldAntigravityDbPathAsync();
-    if (!dbPath) {
-        log('Legacy migration: no old Antigravity DB found');
-        return { status: 'not_found' };
-    }
-    log(`Legacy migration: found old DB at ${dbPath}`);
-
-    // The extension stores all globalState under a single key
-    const extensionKey = 'AGI-is-going-to-arrive.antigravity-context-monitor';
-    const nodePaths = options.nodePaths && options.nodePaths.length > 0
-        ? options.nodePaths
-        : [process.execPath, 'node'];
-    const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? Math.floor(options.timeoutMs)
-        : 10_000;
-    const execFileFn = options.execFileFn ?? defaultExecFileAsync;
-
-    try {
-        let lastError = '';
-
-        for (const nodePath of nodePaths) {
-            const argVariants: readonly (readonly string[])[] = [
-                ['--experimental-sqlite', '-e', EXTRACT_SCRIPT, '--', dbPath, extensionKey],
-                ['-e', EXTRACT_SCRIPT, '--', dbPath, extensionKey],
-            ];
-            for (let v = 0; v < argVariants.length; v++) {
-                try {
-                    const { stdout } = await execFileFn(nodePath, argVariants[v], {
-                        encoding: 'utf8',
-                        timeout: timeoutMs,
-                        windowsHide: true,
-                    });
-
-                    const data = JSON.parse(stdout) as LegacyMigrationData;
-                    if (data.dailyStoreState || data.displayLanguage) {
-                        const recordCount = data.dailyStoreState?.records
-                            ? Object.keys(data.dailyStoreState.records).length
-                            : 0;
-                        log(`Legacy migration: extracted ${recordCount} calendar records, language=${data.displayLanguage || 'none'}`);
-                        return { status: 'imported', data };
-                    }
-                    log('Legacy migration: old DB exists but no extension data found');
-                    return { status: 'empty' };
-                } catch (err) {
-                    lastError = err instanceof Error ? err.message : String(err);
-                    // Only retry the flagless variant when the first attempt failed due to an unsupported CLI flag
-                    const badFlag = v === 0 && /bad option|unknown option|experimental-sqlite/i.test(lastError);
-                    if (badFlag) {
-                        continue;
-                    }
-                    break; // move on to next node path
-                }
-            }
+    let dbPath: string | null;
+    try { dbPath = options.dbPath === undefined ? await getOldAntigravityDbPathAsync() : options.dbPath; }
+    catch { return { status: 'failed', sqliteLineageStatus: 'degraded_fallback', error: 'unverified_source' }; }
+    if (!dbPath) { return { status: 'not_found' }; }
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const read = readSqliteRows(dbPath, db => db.prepare(
+        "SELECT json_extract(CAST(value AS TEXT), '$.dailyStoreState') AS daily, json_extract(CAST(value AS TEXT), '$.displayLanguage') AS language FROM ItemTable WHERE key = ? LIMIT 1",
+    ).all('AGI-is-going-to-arrive.antigravity-context-monitor').map(row => {
+        const data: LegacyMigrationData = {};
+        if (typeof row.daily === 'string') {
+            const daily = JSON.parse(row.daily);
+            if (!daily || typeof daily !== 'object' || Array.isArray(daily)) { throw new Error('Invalid daily store'); }
+            data.dailyStoreState = daily;
         }
-        log(`Legacy migration: failed to read old DB — ${lastError}`);
-        return { status: 'failed', error: lastError };
-    } catch (err) {
-        log(`Legacy migration: unexpected error — ${err}`);
-        return { status: 'failed', error: err instanceof Error ? err.message : String(err) };
+        if (typeof row.language === 'string' && row.language) { data.displayLanguage = row.language; }
+        return data;
+    }), { appSupportDir: options.appSupportDir, sqliteOpen: options.sqliteOpen });
+    if (read.sqliteLineageStatus === 'degraded_fallback') {
+        log('Legacy migration: no verified SQLite result; will retry next launch');
+        return { status: 'failed', sqliteLineageStatus: read.sqliteLineageStatus, error: read.reason };
     }
+    const data = read.rows[0];
+    return data && hasImportableLegacyFields(data) ? { status: 'imported', sqliteLineageStatus: read.sqliteLineageStatus, data }
+        : { status: 'empty', sqliteLineageStatus: read.sqliteLineageStatus };
 }
 
-/**
- * Non-blocking alias for `extractLegacyDataAsync` so existing callers never invoke
- * synchronous `execFileSync` during extension activation.
- */
 export function extractLegacyData(
     log: (msg: string) => void,
     options?: ExtractLegacyDataOptions,

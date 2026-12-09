@@ -24,8 +24,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
 
 import { createSidecarRuntimeProvider, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
-import { createSidecarHandler, isCommandAllowedForScope } from '../src/app/sidecar-server';
+import { isCommandAllowedForScope, startStandaloneServer, type StandaloneServerHandle } from '../src/app/sidecar-server';
 import * as backendConnection from '../src/backend-connection';
+import * as rpcClient from '../src/rpc-client';
 import { CascadeStatus } from '../src/constants';
 import {
     createAgyUsageCliRunner,
@@ -316,9 +317,38 @@ const FAKE_LS: LSInfo = {
 describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
     const tmpDirs: string[] = [];
     const activeRuntimes: SidecarRuntimeProvider[] = [];
+    const servers: StandaloneServerHandle[] = [];
     const origStateEnv = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
+    const originalWorkspaceFolders = vscode.workspace.workspaceFolders;
+
+    async function pairPanel(runtime: SidecarRuntimeProvider) {
+        const server = await startStandaloneServer(runtime, { host: '127.0.0.1', port: 0 });
+        servers.push(server);
+        const headers = { Origin: server.url, 'Content-Type': 'application/json' };
+        const pair = await fetch(`${server.url}/api/auth/pair`, { method: 'POST', headers,
+            body: JSON.stringify({ pairingCode: server.bootstrapPairing!.code }) });
+        expect(pair.status).toBe(200);
+        const { sessionToken } = await pair.json();
+        const authenticated = { ...headers, 'X-Monitor-Session': sessionToken };
+        return {
+            async action(payload: Record<string, unknown>) {
+                const response = await fetch(`${server.url}/api/action`, { method: 'POST', headers: authenticated, body: JSON.stringify(payload) });
+                return { status: response.status, body: await response.json() };
+            },
+            async page() {
+                const response = await fetch(`${server.url}/full`, { headers: authenticated });
+                return { status: response.status, body: await response.text() };
+            },
+            async snapshot() {
+                const response = await fetch(`${server.url}/api/snapshot?view=sidebar`, { headers: authenticated });
+                expect(response.status).toBe(200);
+                return (await response.json()).snapshot;
+            },
+        };
+    }
 
     afterEach(async () => {
+        while (servers.length) { await servers.pop()!.close(); }
         setIdeAgyUsageRunnerForTesting(null, undefined);
         await deactivate();
         while (activeRuntimes.length > 0) {
@@ -326,6 +356,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             await rt.dispose();
         }
         delete (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders;
+        (vscode.workspace as unknown as Record<string, unknown>).workspaceFolders = originalWorkspaceFolders;
         if (origStateEnv === undefined) {
             delete process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
         } else {
@@ -337,8 +368,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         }
     });
 
-    it('aligns FALLBACK_APP_VERSION to 1.18.4 and permits new Sidecar action commands across SDK & standalone scopes', () => {
-        expect(FALLBACK_APP_VERSION).toBe('1.18.4');
+    it('aligns FALLBACK_APP_VERSION to 2.0.0 and permits new Sidecar action commands across SDK & standalone scopes', () => {
+        expect(FALLBACK_APP_VERSION).toBe('2.0.0');
         for (const cmd of ['calibrateAgyUsage', 'pinQuotaCapBaseline', 'unpinQuotaCapBaseline', 'setAppSetting']) {
             expect(isCommandAllowedForScope('sdk', cmd)).toBe(true);
             expect(isCommandAllowedForScope('standalone', cmd)).toBe(true);
@@ -403,7 +434,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             },
         });
         activeRuntimes.push(runtime);
-        const handler = createSidecarHandler(runtime, { isSidecarEnv: true, version: '1.18.4' });
+        const panel = await pairPanel(runtime);
 
         // Poll #1: Fresh 100% plateau anchor; LS quota RPC succeeded so CLI fallback MUST NOT fire!
         await runtime.pollNow(true);
@@ -474,9 +505,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(geminiOverlayPool?.provenanceText).toBeTruthy();
 
         // Enable showQuotaValue via POST /api/action -> updates AppSettings, HTML/Tabs, Native HUD & CDP payload
-        const toggleRes = await handler.handleActionPayload(
+        const toggleRes = await panel.action(
             { command: 'setAppSetting', key: 'showQuotaValue', value: true },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         expect(toggleRes.status).toBe(200);
         expect(toggleRes.body.ok).toBe(true);
@@ -487,15 +517,14 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(enabledOverlay.fiveHourValueText).toContain('~$');
         expect(enabledOverlay.weeklyValueText).toContain('~$');
 
-        const page = await handler.renderPage('sidebar', '/full', 'win-1', 'sdk', true);
+        const page = await panel.page();
         expect(page.status).toBe(200);
         expect(page.body).not.toContain('alice@example.com');
         expect(FORBIDDEN_GLOSSARY_RE.test(page.body)).toBe(false);
 
         // Pin 5h baseline via POST /api/action -> persists to state-v1.json
-        const pinRes = await handler.handleActionPayload(
+        const pinRes = await panel.action(
             { command: 'pinQuotaCapBaseline', pool: 'gemini', window: '5h' },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         expect(pinRes.status).toBe(200);
         expect(pinRes.body.ok).toBe(true);
@@ -506,9 +535,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
 
         // Unpin 5h baseline via POST /api/action -> removes baseline & records tombstone
         clockMs += 5_000;
-        const unpinRes = await handler.handleActionPayload(
+        const unpinRes = await panel.action(
             { command: 'unpinQuotaCapBaseline', pool: 'gemini', window: '5h' },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         expect(unpinRes.status).toBe(200);
         expect(unpinRes.body.ok).toBe(true);
@@ -576,7 +604,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             },
         });
         activeRuntimes.push(runtime);
-        const handler = createSidecarHandler(runtime, { isSidecarEnv: true, version: '1.18.4' });
+        const panel = await pairPanel(runtime);
 
         // 1. LS quota summary missing -> triggers 1 async auto_fallback CLI call (real email-less JSON)
         //    Surfaces read-only display fallback quotaSummary while keeping accountVerified === false!
@@ -606,9 +634,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         // 3. Manual calibrateAgyUsage action (real email-less JSON) -> updates display fallback & enforces 10s cooldown
         cli5h = 0.80;
         cli7d = 0.90;
-        const calOk = await handler.handleActionPayload(
+        const calOk = await panel.action(
             { command: 'calibrateAgyUsage' },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         expect(calOk.status).toBe(200);
         expect(calOk.body.ok).toBe(true);
@@ -622,9 +649,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
 
         // Retry 3s later -> hits 10s manual cooldown without spawning subprocess
         clockMs += 3_000;
-        const calCooldown = await handler.handleActionPayload(
+        const calCooldown = await panel.action(
             { command: 'calibrateAgyUsage' },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         expect(calCooldown.status).toBe(200);
         expect(calCooldown.body.ok).toBe(false);
@@ -647,9 +673,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         cli5h = 0.50;
         cli7d = 0.50;
         cliEmail = undefined;
-        const multiCal = await handler.handleActionPayload(
+        const multiCal = await panel.action(
             { command: 'calibrateAgyUsage' },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         const multiRes = multiCal.body.result as Record<string, unknown>;
         expect(multiRes.ok).toBe(true);
@@ -657,7 +682,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(multiRes.estimatorAccountKey).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
         expect(runtime.getState().quotaSummary?.groups[0]?.fiveHour?.remainingFraction).toBeCloseTo(0.79, 5);
         expect(runtime.getState().agyUsageCliStatus?.isolatedQuotaText).toContain('50%');
-        const profileHtml = await handler.renderPage('sidebar', '/full', 'win-cli', 'sdk', true);
+        const profileHtml = await panel.page();
         expect(profileHtml.body).toContain('id="agyUsageIsolatedReading"');
 
         // Mismatched Bob email also isolates to unverified_cli, while matching Alice email verifies cleanly
@@ -665,9 +690,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         cliEmail = 'bob@example.com';
         cli5h = 0.40;
         cli7d = 0.40;
-        const mismatchCal = await handler.handleActionPayload(
+        const mismatchCal = await panel.action(
             { command: 'calibrateAgyUsage' },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         const mismatchRes = mismatchCal.body.result as Record<string, unknown>;
         expect(mismatchRes.ok).toBe(true);
@@ -684,9 +708,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         cliEmail = 'alice@example.com';
         cli5h = 0.76;
         cli7d = 0.88;
-        const verifiedCal = await handler.handleActionPayload(
+        const verifiedCal = await panel.action(
             { command: 'calibrateAgyUsage' },
-            { authScope: 'sdk', transport: 'sdk' },
         );
         const verifiedRes = verifiedCal.body.result as Record<string, unknown>;
         expect(verifiedRes.ok).toBe(true);
@@ -770,6 +793,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             },
         }) as unknown as vscode.WorkspaceConfiguration);
         (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
+        (vscode.workspace as unknown as Record<string, unknown>).workspaceFolders = [{ uri: { toString: () => makeTrajectory().workspaceUris![0] } }];
 
         const createdStatusBars: Array<{ text: string; tooltip: unknown }> = [];
         const origCreateStatusBar = vscode.window.createStatusBarItem;
@@ -806,10 +830,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             return fakePanel as unknown as vscode.WebviewPanel;
         });
 
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({
-            ls: FAKE_LS,
-            source: 'workspace',
-        } as unknown as Awaited<ReturnType<typeof backendConnection.discoverPreferredBackend>>);
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(FAKE_LS);
+        vi.spyOn(rpcClient, 'rpcCall').mockResolvedValue({});
         vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue({
             ok: true,
             configs: makeModelConfigs(0.90, 1.0),
@@ -858,7 +880,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         } as unknown as vscode.ExtensionContext;
 
         activate(fakeCtx);
-        await new Promise(r => setTimeout(r, 80));
+        await vi.waitFor(() => expect(trackerModule.getContextUsage).toHaveBeenCalled(), { timeout: 5000 });
 
         // Verify IDE restored App Sidecar's calibrated cycle from shared state-v1.json!
         const ideCapBefore = getIdeQuotaCapSummary({ privacyMasked: true });
@@ -890,7 +912,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         expect(configStore.showQuotaValue).toBe(true);
         const mainBar = createdStatusBars[0];
         expect(mainBar).toBeDefined();
-        expect(mainBar.text).toContain('~$');
+        await vi.waitFor(() => expect(mainBar.text).toContain('~$'));
 
         // Pin baseline from IDE webview -> persists to state-v1.json AND hot-syncs back into App Sidecar!
         await messageReceiver!({
@@ -905,7 +927,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         })?.impliedCapUsd).toBeCloseTo(expectedSeedCapUsd, 6);
 
         // App Sidecar picks up IDE's pinned baseline via syncFromDurableStateIfChanged on next snapshot/action!
-        const appSnap = await appRuntime.getSnapshot({ viewMode: 'sidebar' });
+        const appSnap = await (await pairPanel(appRuntime)).snapshot();
         const appCapAfterIdePin = (appSnap.quotaCapSummary as { pools: Record<string, { fiveHour: { isPinned: boolean } }> }).pools.gemini.fiveHour;
         expect(appCapAfterIdePin.isPinned).toBe(true);
 

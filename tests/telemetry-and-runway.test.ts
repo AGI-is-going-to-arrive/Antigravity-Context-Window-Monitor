@@ -10,20 +10,25 @@ import {
 import type { GMCallEntry, GMConversationData, GMModelStats, GMSummary } from '../src/gm/types';
 import type { ModelPricing } from '../src/pricing-store';
 import {
+    buildContiguousFamilyEpochs,
     buildPromptCacheTtlKey,
     classifyCacheMissCauses,
     classifyGmCallAnomalies,
     computeCallTelemetry,
+    computeFiveStageCallWaterfall,
     computeMeasuredModelCallPhases,
+    computePromptCacheMetrics,
     computeStepCacheHitRate,
     computeStepSpeed,
     computeTelemetryAggregate,
     computeTelemetryAggregateFromModelStats,
     computeTelemetrySummary,
     computeWeightedSpeedMetric,
+    evaluateEmpiricalCacheWarmth,
     evaluateModelCallSpeed,
     evaluatePromptCacheTtl,
     filterGmAnomalies,
+    formatBoundedCachePct,
     formatCachePercent,
     formatLatency,
     formatSpeed,
@@ -36,8 +41,10 @@ import {
     PromptCacheTtlTracker,
     REP_MIN_OUTPUT_TOKENS,
     REP_MIN_STREAM_SECONDS,
+    sanitizeWaterfallDurationMs,
     selectAggregateSpeedMetric,
 } from '../src/telemetry-metrics';
+import { cachedQuotaConfigs, QuotaTracker, resolveTrackedQuotaFraction } from '../src/quota-tracker';
 import { mergeQuotaRunwayState3Way } from '../src/durable-state';
 import { mergeGMCallEntries, parseGMEntry, parseOptionalNonNegInt } from '../src/gm/parser';
 import { analyzeTurnDiagnostics } from '../src/turn-diagnostics';
@@ -2340,7 +2347,7 @@ describe('[monitor-overview]', () => {
             });
             expect(tooltip.value.match(/Gemini[^|\n]*\|[^|\n]*\*\*52%\*\*/g)).toHaveLength(1);
             expect(tooltip.value).toContain('Gemini 4 Neon \\(Extra High\\)');
-            for (const tab of ['overview', 'gmdata', 'pricing', 'models', 'settings']) {
+            for (const tab of ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']) {
                 expect(tooltip.value).toContain(`command:${MONITOR_COMMAND}?${encodeURIComponent(JSON.stringify([tab]))}`);
             }
             expect(tooltip.value).toContain('command:antigravity-context-monitor.refresh');
@@ -2383,7 +2390,7 @@ describe('[monitor-overview]', () => {
             expect(hover).toContain('**24k** / 512k tokens');
             expect(hover).toContain('Remaining **488k** (95.3%)');
             expect(hover).toContain('Some steps are missing');
-            expect(hover).toContain('[$(dashboard) Overview]');
+            expect(hover).toContain('[1.Overview]');
             expect(hover).toContain('\n\n---\n\n');
             manager.dispose();
         });
@@ -2534,8 +2541,8 @@ describe('[monitor-overview]', () => {
             expect(getContextReading(malformed)).toEqual({ used: null, limit: null, percent: null });
             const html = buildOverviewTabContent(malformed, [], null);
             const text = html.replace(/<[^>]+>/g, '');
-            expect(html).toContain(tBiHtml('Context & quota', '上下文与配额'));
-            expect(text).toContain('Context &amp; quota / 上下文与配额');
+            expect(html).toContain(tBiHtml('Live Conversation Status', '当前对话实时状态'));
+            expect(text).toContain('Live Conversation Status / 当前对话实时状态');
             expect(html).toContain('Gemini 4 Neon (Extra High / 超高)');
             expect(html).toContain(tBiHtml('View models', '查看模型'));
             expect(text).toContain('View models / 查看模型');
@@ -2898,25 +2905,25 @@ describe('[monitor-overview]', () => {
                 expect(html).toContain('90k tokens');
                 if (lang === 'en') {
                     expect(html).toContain('Speed');
-                    expect(html).toContain('TTFT');
+                    expect(html).toContain('First Token');
                     expect(html).toContain('cached 650ms');
-                    expect(html).toContain('Cache Hit');
+                    expect(html).toContain('Cache Reuse');
                     expect(html).toContain('Cache Saved');
                     expect(html).toContain('Warm');
                 } else if (lang === 'zh') {
                     expect(html).toContain('生成速度');
-                    expect(html).toContain('首字延迟');
+                    expect(html).toContain('首字响应');
                     expect(html).toContain('缓存首字 650ms');
                     expect(html).not.toContain('cached 650ms');
-                    expect(html).toContain('缓存命中');
-                    expect(html).toContain('缓存节省');
+                    expect(html).toContain('上文复用');
+                    expect(html).toContain('复用节省');
                     expect(html).toContain('热缓存（命中）');
                 } else {
                     expect(html).toContain(tBiHtml('Speed', '生成速度'));
-                    expect(html).toContain(tBiHtml('TTFT', '首字延迟'));
+                    expect(html).toContain(tBiHtml('First Token', '首字响应'));
                     expect(html).toContain(tBiHtml('cached 650ms', '缓存首字 650ms'));
-                    expect(html).toContain(tBiHtml('Cache Hit', '缓存命中'));
-                    expect(html).toContain(tBiHtml('Cache Saved', '缓存节省'));
+                    expect(html).toContain(tBiHtml('Cache Reuse', '上文复用'));
+                    expect(html).toContain(tBiHtml('Cache Saved', '复用节省'));
                     expect(html).toContain(tBiHtml('Warm', '热缓存（命中）'));
                 }
             }
@@ -3069,6 +3076,269 @@ describe('[monitor-overview]', () => {
             expect(html).toContain('86.4%');
             // Call-weighted TTFT: (0.5 * 5 + 1.1 * 1) / 6 = 0.6s -> 600ms
             expect(html).toContain('600ms');
+        });
+    });
+
+    describe('v2 Empirical Cache 32-Case Truth Table, D15 Thinking Spend, Warmth Bands, Waterfall Safe-Int, Lord Howe/Kolkata DST & QuotaTracker:190', () => {
+        it('CC-09..CC-14 & D15: satisfies all 32 cache eligibility truth-table cases, thinking-only spend, residual 5m writes, 1e-310 guard, Reuse vs Retention, and Gemini/Claude warmth epochs', () => {
+            // Exhaustive 32-case truth table: 2 (read) * 2 (write) * 2 (uncached) * 4 (avail: true/false/null/undefined)
+            let caseCount = 0;
+            for (const read of [0, 500]) {
+                for (const write of [0, 300]) {
+                    for (const uncached of [0, 200]) {
+                        for (const avail of [true, false, null, undefined] as const) {
+                            caseCount += 1;
+                            const res = computePromptCacheMetrics({
+                                inputTokens: uncached,
+                                cacheReadTokens: read,
+                                cacheCreationTokens: write,
+                                cacheTelemetryAvailable: avail,
+                            });
+                            const totalPrompt = uncached + read + write;
+                            if (read > 0 || write > 0) {
+                                expect(res.cacheEligible).toBe(true);
+                                expect(res.tokenReusePct).toBeCloseTo((read / totalPrompt) * 100, 8);
+                            } else if (avail === true && totalPrompt > 0) {
+                                expect(res.cacheEligible).toBe(true);
+                                expect(res.tokenReusePct).toBe(0);
+                                expect(res.readoutState).toBe('cold_miss');
+                            } else {
+                                expect(res.cacheEligible).toBe(false);
+                                expect(res.tokenReusePct).toBeNull();
+                                expect(res.readoutState).toBe('unreported');
+                            }
+                        }
+                    }
+                }
+            }
+            expect(caseCount).toBe(32);
+
+            // D15: Thinking-only call (`input=0, output=0, thinking=100` @ $5/1M = $0.0005, divided by 1e6 ONCE!)
+            const thinkOnly = computePromptCacheMetrics({
+                inputTokens: 0,
+                outputTokens: 0,
+                thinkingTokens: 100,
+                pricing: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0, thinking: 5 },
+            });
+            expect(thinkOnly.thinkingCostUsd).toBeCloseTo(0.0005, 10);
+            expect(thinkOnly.outputResponseCostUsd).toBe(0);
+            expect(thinkOnly.actualTotalCostUsd).toBeCloseTo(0.0005, 10);
+
+            // Residual write preservation ('unknown_assumed_5m'), negative net savings on 1h write surcharge, and 1e-310 guard
+            const claudeWrite = computePromptCacheMetrics({
+                model: 'claude-opus-5-5-high',
+                createdAt: '2026-11-10T00:00:00Z',
+                inputTokens: 10_000,
+                cacheReadTokens: 0,
+                cacheCreationTokens: 100_000,
+                cacheCreation1hTokens: 60_000, // 40_000 residual -> assumed 5m ($5/M) + 60_000 @ 1h ($8/M)
+            });
+            expect(claudeWrite.writeTtlAttribution).toBe('unknown_assumed_5m');
+            expect(claudeWrite.unclassifiedWriteTokens).toBe(40_000);
+            expect(claudeWrite.effectiveWrite5mTokens).toBe(40_000);
+            expect(claudeWrite.effectiveWrite1hTokens).toBe(60_000);
+            expect(claudeWrite.netCacheSavingsUsd!).toBeLessThan(0);
+
+            const tinyRate = computePromptCacheMetrics({
+                inputTokens: 100,
+                cacheReadTokens: 100,
+                pricing: { input: 1e-310, output: 1e-310, cacheRead: 0, cacheWrite: 0, thinking: 0 },
+            });
+            expect(tinyRate.netPromptCostSavingsPct).toBeNull();
+            expect(tinyRate.netTotalCostSavingsPct).toBeNull();
+
+            // Decoupled Reuse % (50%) vs Prefix Retention % (100%) + short-idle prefix_invalidated + 20x Carbon ratio
+            const retained = computePromptCacheMetrics({
+                model: 'gemini-4-carbon-high',
+                createdAt: '2026-12-05T00:00:00Z',
+                inputTokens: 50_000,
+                cacheReadTokens: 50_000,
+                previousContextTokens: 50_000,
+            });
+            expect(retained.tokenReusePct).toBeCloseTo(50, 6);
+            expect(retained.prefixRetentionPct).toBeCloseTo(100, 6);
+
+            const shortIdleMiss = computePromptCacheMetrics({
+                model: 'gemini-4-carbon-high',
+                createdAt: '2026-12-05T00:00:00Z',
+                inputTokens: 1,
+                cacheReadTokens: 0,
+                cacheTelemetryAvailable: true,
+                previousContextTokens: 40_000,
+                idleSeconds: 25,
+            });
+            expect(shortIdleMiss.invalidationReason).toBe('prefix_invalidated');
+            expect(shortIdleMiss.uncachedVsCachedInputPriceRatio).toBeCloseTo(20, 6);
+            expect(formatBoundedCachePct(0.02)).toBe('<0.1%');
+            expect(formatBoundedCachePct(99.98)).toBe('99.9%');
+
+            // Contiguous modelFamilyEpochId (Claude 1 -> Gemini 2 -> Claude 3) & Gemini 4 bands vs Claude 1h@2700s
+            const epochs = buildContiguousFamilyEpochs([
+                'claude-opus-5-5-high',
+                'claude-opus-5-5-low',
+                'gemini-4-neon-xhigh',
+                'claude-opus-5-5-high',
+            ]);
+            expect(epochs.map(e => e.modelFamilyEpochId)).toEqual([1, 1, 2, 3]);
+            expect(evaluateEmpiricalCacheWarmth({
+                model: 'claude-opus-5-5-high',
+                lastEventMs: 1_000_000,
+                nowMs: 1_030_000,
+                anchorModelFamilyEpochId: 1,
+                currentModelFamilyEpochId: 3,
+            }).epochMismatchInvalidated).toBe(true);
+
+            const tBase = 1_750_000_000_000;
+            expect(evaluateEmpiricalCacheWarmth({ model: 'gemini-4-neon-high', lastEventMs: tBase, nowMs: tBase + 600_000 }).geminiSubBand).toBe('high_under_15m');
+            expect(evaluateEmpiricalCacheWarmth({ model: 'gemini-4-neon-high', lastEventMs: tBase, nowMs: tBase + 1_800_000 }).geminiSubBand).toBe('moderate_15m_60m');
+            expect(evaluateEmpiricalCacheWarmth({ model: 'gemini-4-neon-high', lastEventMs: tBase, nowMs: tBase + 5_400_000 }).geminiBand).toBe('1h_to_2h');
+            expect(evaluateEmpiricalCacheWarmth({ model: 'gemini-4-neon-high', lastEventMs: tBase, nowMs: tBase + 10_800_000 }).geminiBand).toBe('2h_to_6h');
+            expect(evaluateEmpiricalCacheWarmth({ model: 'gemini-4-neon-high', lastEventMs: tBase, nowMs: tBase + 25_000_000 }).warmthState).toBe('likely_cold');
+
+            const claude1hAt2700 = evaluateEmpiricalCacheWarmth({
+                model: 'claude-opus-5-5-high',
+                lastEventMs: tBase,
+                nowMs: tBase + 2_700 * 1000,
+                claudeTtlMode: '1h',
+            });
+            expect(claude1hAt2700.warmthState).toBe('cooling');
+            expect(claude1hAt2700.countdownSeconds).toBe(900);
+        });
+
+        it('CC-15, CC-24, CC-34/XP-21 & QuotaTracker:190: stages NTP -4s midnight rollback, guards post-*1000 waterfall ints, splits Lord Howe/Kolkata intra-hour DST, and tracks omitted 100% pools', () => {
+            // CC-24: Post-*1000 safe-integer guard
+            expect(sanitizeWaterfallDurationMs(1e16, 'seconds')).toBeNull();
+            expect(sanitizeWaterfallDurationMs(1.25, 'seconds')).toBe(1250);
+            expect(computeFiveStageCallWaterfall({ ttftSeconds: 1e16, streamingSeconds: 2.0 }).ttftPrefillMs).toBeNull();
+            expect(computeFiveStageCallWaterfall({ ttftSeconds: 0.5, streamingSeconds: 2.0 }).measuredModelCallTotalMs).toBe(2500);
+
+            // CC-15: NTP -4s midnight rollback staged in pendingClockSkewCalls as 'retryable' instead of 'rejected_terminal'
+            vi.useFakeTimers();
+            try {
+                const localDayEnd = new Date(2026, 5, 10, 23, 59, 58, 0); // 23:59:58 after -4s NTP step back
+                const callJustPastMidnight = new Date(2026, 5, 11, 0, 0, 2, 0); // 00:00:02 (+4s ahead of rolled-back clock)
+                vi.setSystemTime(localDayEnd);
+
+                const ledger = new DailyLedger('2026-06-10', 'app');
+                const skewCall = gmCall({
+                    executionId: 'ntp-skew-1',
+                    createdAt: callJustPastMidnight.toISOString(),
+                });
+                const res = ledger.recordCallsDetailed([{
+                    dedupKey: 'conv-ntp:1',
+                    cascadeId: 'conv-ntp',
+                    call: skewCall,
+                    surface: 'app',
+                }]);
+                expect(res.statuses).toEqual(['retryable']);
+                expect(res.contiguousAdvanceCount).toBe(0);
+                expect(ledger.pendingClockSkewCalls).toHaveLength(1);
+
+                // Far-future timestamp (+2 days) is still rejected_terminal
+                const farFuture = gmCall({
+                    executionId: 'far-future-1',
+                    createdAt: new Date(2026, 5, 13, 12, 0, 0, 0).toISOString(),
+                });
+                expect(ledger.recordCallsDetailed([{
+                    dedupKey: 'conv-ntp:2',
+                    cascadeId: 'conv-ntp',
+                    call: farFuture,
+                    surface: 'app',
+                }]).statuses).toEqual(['rejected_terminal']);
+            } finally {
+                vi.useRealTimers();
+            }
+
+            // CC-34 / XP-21: Australia/Lord_Howe (+10:30 = -630 <-> +11:00 = -660 at 15:30Z inside 15:00Z..16:00Z) & Asia/Kolkata (UTC+5:30 = -330 midnight at 18:30Z)
+            const lordHoweSpringUtc = Date.UTC(2026, 9, 3, 15, 30, 0); // 2026-10-04 02:00 LHST -> 02:30 LHDT (23.5h day!)
+            const lordHoweTz: TimezoneOffsetResolver = (tsMs: number) => (tsMs < lordHoweSpringUtc ? -630 : -660);
+            expect(getLocalDayDurationHours('2026-10-04', lordHoweTz)).toBeCloseTo(23.5, 6);
+
+            const lhTracker = new QuotaRunwayTracker({ tzOffsetResolver: lordHoweTz });
+            const reset7d = Date.UTC(2026, 9, 10, 0, 0, 0);
+            lhTracker.recordWeeklyObservation({
+                account: 'lh@x.com',
+                pool: 'gemini',
+                window: '7d',
+                remainingFraction: 0.90,
+                timestampMs: Date.UTC(2026, 9, 3, 15, 0, 0),
+                resetTimeMs: reset7d,
+            });
+            lhTracker.recordWeeklyObservation({
+                account: 'lh@x.com',
+                pool: 'gemini',
+                window: '7d',
+                remainingFraction: 0.80,
+                timestampMs: Date.UTC(2026, 9, 3, 16, 0, 0),
+                resetTimeMs: reset7d,
+            });
+            const lhSeries = lhTracker.getWeeklySeries({ account: 'lh@x.com', pool: 'gemini', window: '7d', resetEpoch: reset7d })!;
+            expect(lhSeries.buckets).toHaveLength(2);
+            expect(lhSeries.buckets.map(b => b.utcOffsetMin)).toEqual([-630, -660]);
+            expect(lhSeries.buckets[0].burnFraction + lhSeries.buckets[1].burnFraction).toBeCloseTo(0.10, 6);
+
+            const kolkataTz: TimezoneOffsetResolver = () => -330; // UTC+5:30 (local midnight = 18:30Z)
+            const istTracker = new QuotaRunwayTracker({ tzOffsetResolver: kolkataTz });
+            istTracker.recordWeeklyObservation({
+                account: 'ist@x.com',
+                pool: 'gemini',
+                window: '7d',
+                remainingFraction: 0.90,
+                timestampMs: Date.UTC(2026, 9, 3, 18, 0, 0), // 23:30 IST Oct 3
+                resetTimeMs: reset7d,
+            });
+            istTracker.recordWeeklyObservation({
+                account: 'ist@x.com',
+                pool: 'gemini',
+                window: '7d',
+                remainingFraction: 0.80,
+                timestampMs: Date.UTC(2026, 9, 3, 19, 0, 0), // 00:30 IST Oct 4
+                resetTimeMs: reset7d,
+            });
+            const istSeries = istTracker.getWeeklySeries({ account: 'ist@x.com', pool: 'gemini', window: '7d', resetEpoch: reset7d })!;
+            expect(istSeries.buckets).toHaveLength(2);
+            expect(istSeries.buckets.map(b => b.localDateKey)).toEqual(['2026-10-03', '2026-10-04']);
+            expect(istSeries.buckets[0].burnFraction).toBeCloseTo(0.05, 6);
+            expect(istSeries.buckets[1].burnFraction).toBeCloseTo(0.05, 6);
+
+            // QuotaTracker:190 untouched 100% pool regression fix (remainingFraction === undefined -> 1, NaN -> null)
+            const futureResetIso = new Date(Date.now() + 3 * 3_600_000).toISOString();
+            expect(resolveTrackedQuotaFraction({ remainingFraction: undefined as unknown as number, resetTime: futureResetIso })).toBe(1);
+            expect(resolveTrackedQuotaFraction({ remainingFraction: undefined as unknown as number, resetTime: '' })).toBe(1);
+            expect(resolveTrackedQuotaFraction({ remainingFraction: Number.NaN, resetTime: futureResetIso })).toBeNull();
+            expect(cachedQuotaConfigs([config(neon, 'Gemini 4 Neon', 0.75)]).length).toBe(1);
+
+            const qtBucket = {
+                store: new Map<string, unknown>(),
+                get<T>(k: string, fb: T): T { return (this.store.has(k) ? this.store.get(k) : fb) as T; },
+                async update(k: string, v: unknown) { this.store.set(k, v); },
+            };
+            const qt = new QuotaTracker(qtBucket);
+            qt.processUpdate([
+                {
+                    model: neon,
+                    label: 'Gemini 4 Neon (XHigh)',
+                    quotaInfo: { remainingFraction: undefined as unknown as number, resetTime: futureResetIso },
+                    supportsImages: false,
+                    allowedTiers: [],
+                    mimeTypeCount: 0,
+                    isRecommended: true,
+                    supportedMimeTypes: [],
+                },
+                {
+                    model: 'MODEL_UNKNOWN_NAN',
+                    label: 'Malformed Pool',
+                    quotaInfo: { remainingFraction: Number.NaN, resetTime: futureResetIso },
+                    supportsImages: false,
+                    allowedTiers: [],
+                    mimeTypeCount: 0,
+                    isRecommended: false,
+                    supportedMimeTypes: [],
+                },
+            ], new Set([neon]), 'u@x.com');
+            // Confirmed LLM call at untouched 1.0 enters active tracking instead of being dropped!
+            expect(qt.getActiveSessions('u@x.com').some(s => s.modelId === neon && s.snapshots[0]?.fraction === 1)).toBe(true);
+            expect(qt.getActiveSessions('u@x.com').some(s => s.modelId === 'MODEL_UNKNOWN_NAN')).toBe(false);
         });
     });
 });

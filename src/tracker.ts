@@ -87,15 +87,15 @@ export {
     getModelDisplayName,
     normalizeModelDisplayName,
     updateModelDisplayNames,
-    ModelConfig,
-    FullUserStatus,
-    UserStatusInfo,
-    GroupedModelInfo,
-    OrchestratorModelRoles,
-    OrchestratorSettings,
-    QuotaPoolSummary,
-    QuotaWindowSummary,
-    UserQuotaSummary,
+    type ModelConfig,
+    type FullUserStatus,
+    type UserStatusInfo,
+    type GroupedModelInfo,
+    type OrchestratorModelRoles,
+    type OrchestratorSettings,
+    type QuotaPoolSummary,
+    type QuotaWindowSummary,
+    type UserQuotaSummary,
     getAntigravityUserConfigPath,
     parseAntigravityUserConfig,
     readLocalOrchestratorConfigFallback,
@@ -103,6 +103,10 @@ export {
 };
 
 // ─── Types ────────────────────────────────────────────────────────────────────
+
+import { sanitizeGitRemoteUrl } from './core/v2-schemas';
+import { registerLiveAccountEmail } from './core/v2-state-projection';
+export { sanitizeGitRemoteUrl } from './core/v2-schemas';
 
 export interface TrajectorySummary {
     /** Measured directly by ID because the host's conversation index omitted this swarm member. */
@@ -383,7 +387,7 @@ export async function getAllTrajectories(ls: LSInfo, signal?: AbortSignal): Prom
         const firstWs = workspaces?.[0] as Record<string, unknown> | undefined;
         const repo = firstWs?.repository as Record<string, unknown> | undefined;
         const repositoryName = (repo?.computedName as string) || '';
-        const gitOriginUrl = (repo?.gitOriginUrl as string) || '';
+        const gitOriginUrl = sanitizeGitRemoteUrl(repo?.gitOriginUrl ?? repo?.remoteUrl);
         const branchName = (firstWs?.branchName as string) || '';
         const gitRootUri = (firstWs?.gitRootAbsoluteUri as string) || '';
 
@@ -2527,9 +2531,8 @@ export async function fetchFullUserStatus(ls: LSInfo, signal?: AbortSignal): Pro
             modelSortOrder,
         } : null;
 
-        // Attach raw LS response for transparency panel
-        if (userInfo) {
-            userInfo._rawResponse = resp as Record<string, unknown>;
+        if (userInfo?.email) {
+            registerLiveAccountEmail(userInfo.email);
         }
 
         return {
@@ -2537,7 +2540,6 @@ export async function fetchFullUserStatus(ls: LSInfo, signal?: AbortSignal): Pro
             configs,
             userInfo,
             ...(groupedModels ? { groupedModels } : {}),
-            rawResponse: resp as Record<string, unknown>,
         };
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err ?? 'Unknown GetUserStatus error');
@@ -2976,7 +2978,7 @@ export async function getContextUsage(
         lastUserInputTime: trajectory.lastUserInputTime,
         lastUserInputStepIndex: trajectory.lastUserInputStepIndex,
         repositoryName: trajectory.repositoryName,
-        gitOriginUrl: trajectory.gitOriginUrl,
+        gitOriginUrl: sanitizeGitRemoteUrl(trajectory.gitOriginUrl),
         branchName: trajectory.branchName,
         gitRootUri: trajectory.gitRootUri,
     };

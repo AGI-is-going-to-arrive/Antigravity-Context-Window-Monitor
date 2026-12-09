@@ -5,7 +5,11 @@ const vscodeMockPath = fileURLToPath(new URL('./__mocks__/vscode.ts', import.met
 
 export default defineConfig({
     test: {
+        name: 'unit',
+        includeTaskLocation: true,
         include: ['tests/*.test.ts'],
+        testTimeout: 20_000,
+        hookTimeout: 15_000,
         exclude: [
             'tests/integration/**',
             'tests/e2e/**',

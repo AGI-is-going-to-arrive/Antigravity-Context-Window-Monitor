@@ -25,6 +25,9 @@
  */
 
 export interface HostBridgeOptions {
+    boundWindowId?: string;
+    /** Optional single-use launch nonce minted per rendered panel (`sdk-aux-*` / `sdk-sidebar-*` / standalone). */
+    launchNonce?: string;
     /** Default snapshot polling interval in milliseconds (clamped to 1000..60000). */
     pollIntervalMs?: number;
     /** Whether automatic visibility-gated polling should start on load in HTTP/Sidecar mode. */
@@ -204,23 +207,11 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     } catch (_) { /* Ignore storage quota/security errors */ }
   }
 
-  // Stable per-window identity & per-page instance identity for focusRevision / workspace isolation
   var sourceInstanceId = 'inst-' + randomIdHex(8);
-  var windowId = (function() {
-    if (sidecarApi && typeof sidecarApi.windowId === 'string' && sidecarApi.windowId.trim()) {
-      return sidecarApi.windowId.trim();
-    }
-    var st = readStoredState();
-    if (st && typeof st.__acmWindowId === 'string' && st.__acmWindowId.trim()) {
-      return st.__acmWindowId.trim();
-    }
-    var generated = 'win-' + randomIdHex(8);
-    if (!nativeVsCodeApi) {
-      st.__acmWindowId = generated;
-      writeStoredState(st);
-    }
-    return generated;
-  })();
+  var windowId = ${JSON.stringify(options.boundWindowId ?? '').replace(/</g, '\\u003c')};
+  var LAUNCH_NONCE = ${JSON.stringify(options.launchNonce ?? '').replace(/</g, '\\u003c')};
+  var sdkSessionToken = '';
+  var launchNonceExchangePromise = null;
 
   // ─── Theme Detection & Host Sync ───
   var lastHostThemeHint = null;
@@ -521,6 +512,12 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     if (surface === 'vscode') { return; }
     var kind = resolveThemeFromHost();
     if (!kind) { return; }
+    var existingTheme = (document.body && document.body.getAttribute('data-acm-theme'))
+      || (document.documentElement && typeof document.documentElement.getAttribute === 'function' && document.documentElement.getAttribute('data-acm-theme'))
+      || '';
+    if ((existingTheme === 'paper' || existingTheme === 'ink') && kind !== 'hc' && kind !== 'hc-light') {
+      return;
+    }
     if (document.documentElement && typeof document.documentElement.setAttribute === 'function') {
       if (document.documentElement.getAttribute('data-acm-theme') !== kind) {
         document.documentElement.setAttribute('data-acm-theme', kind);
@@ -752,7 +749,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
   var lastReceivedHash = '';
   var responseGeneration = 0;
   var lastAppliedGeneration = 0;
-  var REMASK_STORAGE_KEY = 'antigravityContextMonitor.pendingRemask.' + windowId;
+  var REMASK_STORAGE_KEY = 'antigravityContextMonitor.pendingRemask.' + STORAGE_KEY + '.' + windowId;
   function readPendingRemask() {
     if (nativeVsCodeApi) { return false; }
     try { return !!(window.sessionStorage && window.sessionStorage.getItem(REMASK_STORAGE_KEY) === '1'); } catch (_) { return false; }
@@ -786,10 +783,11 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
   var pinnedConversationId = '';
   var lockToMainAgent = false;
   var lastBridgeNativeHudHtml = null;
+  var hasCookieSession = false;
 
-  function bridgeFetch(url, opts) {
+  function rawTransportFetch(url, opts, clientActive) {
     if (sidecarApi && typeof sidecarApi.fetch === 'function') {
-      return sidecarApi.fetch(url, opts || {});
+      return Promise.resolve(sidecarApi.fetch(url, opts || {}));
     }
     var method = (opts && opts.method) ? String(opts.method).toUpperCase() : 'GET';
     var headers = Object.assign({}, (opts && opts.headers) || {});
@@ -798,11 +796,135 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
     try {
       var session = window.sessionStorage && window.sessionStorage.getItem('acm_standalone_session');
-      if (session) { headers['X-Monitor-Session'] = session; }
-    } catch (_) { /* disabled session storage */ }
+      if (session) {
+        headers['X-Monitor-Session'] = session;
+      }
+      if (clientActive === true && (session || hasCookieSession)) { headers['X-Monitor-Client-Active'] = '1'; }
+    } catch (_) {
+      if (clientActive === true && hasCookieSession) { headers['X-Monitor-Client-Active'] = '1'; }
+    }
     return window.fetch(url, Object.assign({}, opts || {}, {
-      mode: 'same-origin', redirect: 'error', credentials: 'omit', headers: headers
+      mode: 'same-origin', redirect: 'error', credentials: 'same-origin', headers: headers
     }));
+  }
+
+  function stripStandaloneUrlNonce() {
+    try {
+      if (!window.location || !window.location.href || typeof URL !== 'function') { return ''; }
+      var parsed = new URL(window.location.href);
+      var fromQuery = (parsed.searchParams.get('nonce') || '').trim();
+      if (fromQuery) {
+        parsed.searchParams.delete('nonce');
+        urlParams.delete('nonce');
+        if (window.history && typeof window.history.replaceState === 'function') {
+          window.history.replaceState(null, '', parsed.pathname + (parsed.search || '') + (parsed.hash || ''));
+        }
+      }
+      return fromQuery;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  var initialUrlNonce = surface === 'standalone' ? stripStandaloneUrlNonce() : '';
+  if (!LAUNCH_NONCE && initialUrlNonce) {
+    LAUNCH_NONCE = initialUrlNonce;
+  }
+
+  function ensurePanelSessionReady() {
+    if (launchNonceExchangePromise) { return launchNonceExchangePromise; }
+    if (!LAUNCH_NONCE || surface === 'vscode') { return Promise.resolve(); }
+    var nonceToBurn = LAUNCH_NONCE;
+    LAUNCH_NONCE = '';
+    if (surface === 'sidecar') {
+      launchNonceExchangePromise = rawTransportFetch('/api/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          command: 'exchangeLaunchNonce',
+          launchNonce: nonceToBurn,
+          viewMode: detectViewMode()
+        })
+      }).then(function(res) {
+        if (!res || !res.ok) { return null; }
+        return res.json();
+      }).then(function(data) {
+        var result = data && data.ok && data.result && typeof data.result === 'object' ? data.result : null;
+        if (result && typeof result.sessionToken === 'string' && result.sessionToken) {
+          sdkSessionToken = result.sessionToken;
+        }
+        if (result && typeof result.boundWindowId === 'string' && result.boundWindowId) {
+          windowId = result.boundWindowId;
+          if (window.__ACM_BRIDGE__) { window.__ACM_BRIDGE__.windowId = windowId; }
+        }
+      }).catch(function() { /* fall back cleanly if mock sidecar.fetch ignores nonce exchange */ });
+      return launchNonceExchangePromise;
+    }
+    launchNonceExchangePromise = rawTransportFetch('/api/session/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nonce: nonceToBurn,
+        viewMode: detectViewMode(),
+        windowHint: windowId || undefined
+      })
+    }).then(function(res) {
+      if (!res || !res.ok) { return null; }
+      return res.json();
+    }).then(function(data) {
+      if (data && data.ok) {
+        hasCookieSession = true;
+        if (typeof data.sessionToken === 'string' && data.sessionToken) {
+          try {
+            if (window.sessionStorage) {
+              window.sessionStorage.setItem('acm_standalone_session', data.sessionToken);
+            }
+          } catch (_) { /* cookie auth remains active */ }
+        }
+        if (typeof data.boundWindowId === 'string' && data.boundWindowId) {
+          windowId = data.boundWindowId;
+          if (window.__ACM_BRIDGE__) { window.__ACM_BRIDGE__.windowId = windowId; }
+        }
+      }
+    }).catch(function() { /* handled on subsequent 401/403 */ });
+    return launchNonceExchangePromise;
+  }
+
+  function attachSdkSessionToCall(url, opts) {
+    if (!sdkSessionToken) { return { url: url, opts: opts || {} }; }
+    var nextOpts = Object.assign({}, opts || {});
+    var method = nextOpts.method ? String(nextOpts.method).toUpperCase() : 'GET';
+    var nextHeaders = Object.assign({}, nextOpts.headers || {});
+    nextHeaders['X-Monitor-Session'] = sdkSessionToken;
+    nextOpts.headers = nextHeaders;
+    if (method === 'GET' || method === 'HEAD') {
+      var sep = url.indexOf('?') >= 0 ? '&' : '?';
+      return { url: url + sep + 'sdkSession=' + encodeURIComponent(sdkSessionToken), opts: nextOpts };
+    }
+    if (typeof nextOpts.body === 'string' && nextOpts.body) {
+      try {
+        var parsedBody = JSON.parse(nextOpts.body);
+        if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+          parsedBody.sdkSessionToken = sdkSessionToken;
+          if (windowId && parsedBody.windowId) {
+            parsedBody.windowId = windowId;
+          }
+          nextOpts.body = JSON.stringify(parsedBody);
+        }
+      } catch (_) { /* preserve raw body */ }
+    }
+    return { url: url, opts: nextOpts };
+  }
+
+  function bridgeFetch(url, opts, clientActive) {
+    if (!LAUNCH_NONCE && !launchNonceExchangePromise) {
+      var direct = attachSdkSessionToCall(url, opts);
+      return rawTransportFetch(direct.url, direct.opts, clientActive);
+    }
+    return ensurePanelSessionReady().then(function() {
+      var prepared = attachSdkSessionToCall(url, opts);
+      return rawTransportFetch(prepared.url, prepared.opts, clientActive);
+    });
   }
 
   function dispatchWebviewMessage(msg) {
@@ -886,7 +1008,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
   }
 
   function markUserInteraction() {
-    if (surface === 'vscode') { return; }
+    if (surface === 'vscode' || document.visibilityState !== 'visible') { return; }
     hasPendingUserActivity = true;
     if (pollIntervalMs > configuredPollIntervalMs && AUTO_POLL && !pollPaused && !document.hidden) {
       pollIntervalMs = configuredPollIntervalMs;
@@ -1195,14 +1317,13 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
   }
 
   // Strictly read-only snapshot URL: NEVER carries conversationId, conversationCleared, or workspaceUris!
-  function buildSnapshotUrl(forceFull, isActive) {
+  function buildSnapshotUrl(forceFull) {
     if (syncHostConversationChange(true) === false && pendingFocusEvent) {
       void flushPendingFocusSync();
     }
     var qs = new URLSearchParams();
     var view = detectViewMode();
     if (!forceFull && lastEtag) { qs.set('etag', lastEtag); }
-    if (isActive) { qs.set('active', '1'); }
     var urlLang = urlParams.get('lang');
     if (urlLang === 'en' || urlLang === 'zh' || urlLang === 'both') {
       qs.set('lang', urlLang);
@@ -1254,7 +1375,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
     pollInFlight = true;
     var reqGen = ++responseGeneration;
-    var sendActive = hasPendingUserActivity;
+    var sendActive = hasPendingUserActivity && surface === 'standalone' && document.visibilityState === 'visible';
     hasPendingUserActivity = false;
     var fetchHeaders = {};
     if (!forceFull && lastEtag) {
@@ -1264,7 +1385,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     var pollTimeoutId = null;
     var fetchPromise;
     try {
-      fetchPromise = Promise.resolve(bridgeFetch(buildSnapshotUrl(!!forceFull, sendActive), { method: 'GET', headers: fetchHeaders }));
+      fetchPromise = Promise.resolve(bridgeFetch(buildSnapshotUrl(!!forceFull), { method: 'GET', headers: fetchHeaders }, sendActive));
     } catch (syncErr) {
       fetchPromise = Promise.reject(syncErr);
     }
@@ -1286,6 +1407,13 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     return racePromise
       .then(function(res) {
         // Handle bodyless HTTP 304 Not Modified cleanly without calling res.json()!
+        if (res && (res.status === 401 || res.status === 403)) {
+          clearClientCaches();
+          privacyGeneration = ++responseGeneration;
+          pollPaused = true;
+          if (document.body) { document.body.textContent = 'Verified panel session required / 需要已验证的面板会话'; }
+          throw new Error('Panel session unavailable');
+        }
         if (res && res.status === 304) {
           var headerEtag = extractHeaderEtag(res);
           return { unchanged: true, hash: headerEtag || lastEtag, _http304: true };
@@ -1442,10 +1570,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
 
     // NEVER piggyback conversationId or workspaceUris onto generic actions!
-    var payload = Object.assign({
-      viewMode: detectViewMode(),
-      windowId: windowId
-    }, msg);
+    var payload = Object.assign({ viewMode: detectViewMode() }, msg, { windowId: windowId });
 
     var actionGen = ++responseGeneration;
     if (privacyAction) { privacyGeneration = actionGen; }

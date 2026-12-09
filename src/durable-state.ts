@@ -2,6 +2,68 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { gzipSync, gunzipSync } from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import {
+    applySettings,
+    buildOverlay,
+    canonical,
+    commitGeneration,
+    digest,
+    encodeShardId,
+    installationKey,
+    loadGeneration,
+    loadLegacyMergeBaseGeneration,
+    mergeLegacyDelta,
+    mergePendingSettings,
+    object,
+    packOverlay,
+    parseLegacyBytes,
+    privateDirectory,
+    publish,
+    rankedShardLocks,
+    readInstallationKey,
+    readOptional,
+    repairGeneration,
+    retireGenerations,
+    settingTouches,
+    storageError,
+    unpackOverlay,
+    type Fence,
+    type Generation,
+    type JsonMap,
+    type Overlay,
+    type Projection,
+} from './core/sharded-json-store';
+import {
+    clearLiveAccountEmailsForTesting,
+    computeAccountHmacId,
+    formatAccountDisplayLabel,
+    mergeConversationCallsLossless,
+    projectWorkspaceState,
+    registerLiveAccountEmail,
+    registerLiveAccountEmailsFromValue,
+    restoreWorkspaceState,
+    type CanonicalTelemetryTotals,
+} from './core/v2-state-projection';
+import { buildSummaryFromConversations } from './gm/summary';
+import {
+    slimConversationForPersistence,
+    slimSummaryForPersistence,
+    type GMConversationData,
+    type GMSummary,
+} from './gm/types';
+import {
+    canonicalWorkspaceRoots,
+    mutableWorkspaceBucket,
+    preserveWorkspaceHistories,
+    workspaceKeyForRoots,
+    workspaceMap,
+    type BoundWorkspaceBucket,
+    type WindowWorkspaceStamp,
+    type WorkspaceBinding,
+} from './monitor-store';
+import type { NormalizeWorkspaceUriOptions } from './conversation-selector';
 import { QuotaRunwayTracker } from './quota-runway';
 import { sanitizeLinuxXdgDir } from './core/cdp-launcher-core';
 import {
@@ -47,8 +109,12 @@ import { isNewerVersion, parseSemver } from './core/release-security';
 
 export {
     SUPPORTED_DISPLAY_CURRENCIES,
+    clearLiveAccountEmailsForTesting,
+    computeAccountHmacId,
+    formatAccountDisplayLabel,
     mergeQuotaCapState3Way,
     normalizeQuotaCapPersistedState,
+    registerLiveAccountEmail,
     validateShowQuotaValue,
     validateStatusBarShowQuotaValue,
 };
@@ -236,25 +302,23 @@ function normalizeLastUpdateCheck(value: unknown): LastUpdateCheckRecord | null 
         : 0;
     if (checkedAt <= 0) { return null; }
     const optStr = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
-    const latestVersion = optStr(value.latestVersion);
-    const normalized: LastUpdateCheckRecord = {
+    const strFields = Object.fromEntries(
+        (['latestVersion', 'etag', 'releaseUrl', 'releaseNotesSummary', 'assetName', 'assetUrl', 'checksumsUrl', 'error'] as const)
+            .map(k => [k, optStr(value[k])]),
+    );
+    return {
         checkedAt,
-        latestVersion,
-        etag: optStr(value.etag),
-        releaseUrl: optStr(value.releaseUrl),
-        releaseNotesSummary: optStr(value.releaseNotesSummary),
-        assetName: optStr(value.assetName),
-        assetUrl: optStr(value.assetUrl),
-        checksumsUrl: optStr(value.checksumsUrl),
-        error: optStr(value.error),
+        ...strFields,
+        ...(!strFields.latestVersion && typeof value.hasUpdate === 'boolean' ? { hasUpdate: value.hasUpdate } : {}),
     };
-    // Keep backward-compatible read only for legacy records that had no latestVersion;
-    // never persist a colliding host-specific boolean alongside latestVersion.
-    if (!latestVersion && typeof value.hasUpdate === 'boolean') {
-        normalized.hasUpdate = value.hasUpdate;
-    }
-    return normalized;
 }
+
+const APP_SETTINGS_BOOL_KEYS = [
+    'showContext', 'showQuota', 'showResetCountdown', 'showAiCredits', 'showSpeed',
+    'showCacheHit', 'showSessionCost', 'showModelInternalId', 'lockToMainAgent',
+    'appComposerRingEnabled', 'appTopBarEnabled', 'autoCheckUpdates', 'showNativeHudBar',
+    'ideShowNativeHudBar', 'nativeHudAutoHideOnOverview', 'appOnboardingDismissed', 'legacyLockMigrated',
+] as const;
 
 /**
  * Normalize raw persisted `appSettings` into a complete, schema-safe `AppSettings` object.
@@ -314,46 +378,30 @@ export function normalizeAppSettings(raw: unknown): AppSettings {
         subscriptionPlan = normalizeSubscriptionPlanId(undefined, subscriptionMonthlyFee);
     }
 
-    const boolOr = <K extends keyof AppSettings>(k: K, fb: boolean = Boolean(DEFAULT_APP_SETTINGS[k])): boolean =>
-        typeof src[k] === 'boolean' ? (src[k] as boolean) : fb;
-    const showNativeHudBar = boolOr('showNativeHudBar');
-    const appShowNativeHudBar = boolOr('appShowNativeHudBar', typeof src.showNativeHudBar === 'boolean' ? src.showNativeHudBar : DEFAULT_APP_SETTINGS.appShowNativeHudBar);
+    const boolOverrides = Object.fromEntries(
+        APP_SETTINGS_BOOL_KEYS.filter(k => typeof src[k] === 'boolean').map(k => [k, src[k] as boolean]),
+    );
+    const appShowNativeHudBar = typeof src.appShowNativeHudBar === 'boolean'
+        ? src.appShowNativeHudBar
+        : (typeof src.showNativeHudBar === 'boolean' ? src.showNativeHudBar : DEFAULT_APP_SETTINGS.appShowNativeHudBar);
     const quotaValuePrefs = normalizeQuotaValueDisplaySettings(
-        {
-            showQuotaValue: src.showQuotaValue,
-            statusBarShowQuotaValue: src.statusBarShowQuotaValue,
-            statusbarShowQuotaValue: src.statusbarShowQuotaValue,
-        },
-        {
-            showQuotaValue: Boolean(DEFAULT_APP_SETTINGS.showQuotaValue),
-            statusBarShowQuotaValue: Boolean(DEFAULT_APP_SETTINGS.statusBarShowQuotaValue),
-        },
+        { showQuotaValue: src.showQuotaValue, statusBarShowQuotaValue: src.statusBarShowQuotaValue, statusbarShowQuotaValue: src.statusbarShowQuotaValue },
+        { showQuotaValue: Boolean(DEFAULT_APP_SETTINGS.showQuotaValue), statusBarShowQuotaValue: Boolean(DEFAULT_APP_SETTINGS.statusBarShowQuotaValue) },
     );
     return {
+        ...DEFAULT_APP_SETTINGS,
+        ...boolOverrides,
         pollingInterval: clampInt(src.pollingInterval, DEFAULT_APP_SETTINGS.pollingInterval, 1, 60),
         quotaNotificationThreshold: clampInt(src.quotaNotificationThreshold, DEFAULT_APP_SETTINGS.quotaNotificationThreshold, 0, 99),
-        showContext: boolOr('showContext'),
-        showQuota: boolOr('showQuota'),
-        showResetCountdown: boolOr('showResetCountdown'),
-        showAiCredits: boolOr('showAiCredits'),
-        showSpeed: boolOr('showSpeed'),
-        showCacheHit: boolOr('showCacheHit'),
-        showSessionCost: boolOr('showSessionCost'),
         tooltipDensity,
-        showModelInternalId: boolOr('showModelInternalId'),
         maxRecentSteps: resolvedMaxRecentSteps,
         maxArchives: resolvedMaxArchives,
-        lockToMainAgent: boolOr('lockToMainAgent'),
-        appComposerRingEnabled: boolOr('appComposerRingEnabled'),
-        appTopBarEnabled: boolOr('appTopBarEnabled'),
         orchestratorPricingMode,
         displayCurrency,
         customFxRate,
         subscriptionMonthlyFee,
         subscriptionCurrency,
         calendarRetentionDays: clampInt(src.calendarRetentionDays, DEFAULT_APP_SETTINGS.calendarRetentionDays, 30, 3650),
-        autoCheckUpdates: boolOr('autoCheckUpdates'),
-        showNativeHudBar,
         lastUpdateCheck: normalizeLastUpdateCheck(src.lastUpdateCheck),
         activityMaxRecentSteps: resolvedMaxRecentSteps,
         activityMaxArchives: resolvedMaxArchives,
@@ -365,10 +413,6 @@ export function normalizeAppSettings(raw: unknown): AppSettings {
         quotaWindowMode: normalizeQuotaWindowMode(src.quotaWindowMode),
         quotaDirectionMode: normalizeQuotaDirectionMode(src.quotaDirectionMode),
         appShowNativeHudBar,
-        ideShowNativeHudBar: boolOr('ideShowNativeHudBar'),
-        nativeHudAutoHideOnOverview: boolOr('nativeHudAutoHideOnOverview'),
-        appOnboardingDismissed: boolOr('appOnboardingDismissed'),
-        legacyLockMigrated: boolOr('legacyLockMigrated'),
         showQuotaValue: quotaValuePrefs.showQuotaValue,
         statusBarShowQuotaValue: quotaValuePrefs.statusBarShowQuotaValue,
         statusbarShowQuotaValue: quotaValuePrefs.statusbarShowQuotaValue,
@@ -401,24 +445,58 @@ const DEEP_MERGE_OBJECT_KEYS = new Set<string>([
     'quotaCapState',
 ]);
 
-const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120, 200];
-const LOCK_STALE_MS = 5_000;
+export const MEMENTO_FALLBACK_ALLOWLIST: ReadonlySet<string> = new Set(['languagePreference', 'displayLanguage', 'schemaMigratedV2', 'lastKnownVersion']);
+export const MEMENTO_MAX_VALUE_BYTES = 4096;
+const globalTelemetry = ['dailyStoreState', 'gmTrackerState', 'gmDetailedSummary', 'activityTrackerState', 'dailyLedgerState', 'quotaCapState', 'quotaRunwayState'];
+const versionedAccountingKeys = new Set(['dailyLedger', 'dailyLedgerState', 'dailyStoreState']);
+function supportedAccounting(key: string, value: unknown): boolean {
+    return !versionedAccountingKeys.has(key) || value == null || (object(value) && value.version === 1);
+}
+function mirrorable(key: string, value: unknown): boolean {
+    return MEMENTO_FALLBACK_ALLOWLIST.has(key) && ['string', 'boolean', 'number'].includes(typeof value)
+        && Buffer.byteLength(JSON.stringify(value)) <= MEMENTO_MAX_VALUE_BYTES;
+}
+function frozenCopy<T>(value: T): T {
+    function freeze(input: unknown): void {
+        if (input && typeof input === 'object' && !Object.isFrozen(input)) {
+            Object.freeze(input);
+            for (const child of Object.values(input)) { freeze(child); }
+        }
+    }
+    const copy = structuredClone(value);
+    freeze(copy);
+    return copy;
+}
+
+function validWrite(value: unknown, depth = 0): void {
+    if (depth > 100) { throw storageError('EINVALIDSTATE'); }
+    if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'string') { return; }
+    if (typeof value === 'number' && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))) { return; }
+    if (Array.isArray(value)) {
+        for (const entry of value) { if (entry === undefined) { throw storageError('EINVALIDSTATE'); } validWrite(entry, depth + 1); }
+        return;
+    }
+    if (object(value) && [null, Object.prototype].includes(Object.getPrototypeOf(value))) {
+        for (const entry of Object.values(value)) { validWrite(entry, depth + 1); }
+        return;
+    }
+    throw storageError('EINVALIDSTATE');
+}
+
+function rawEnvelope(value: unknown): DurableStateFile {
+    if (!object(value) || value.version !== 1 || !object(value.global) || !object(value.workspaces)
+        || Object.keys(value).some(key => !['version', 'global', 'workspaces'].includes(key))
+        || Object.values(value.workspaces).some(bucket => !object(bucket))) { throw storageError('EINVALIDSTATE'); }
+    return value as unknown as DurableStateFile;
+}
+
+function readLegacyEnvelope(bytes: Buffer): DurableStateFile {
+    const parsed = parseLegacyBytes(bytes);
+    return rawEnvelope(object(parsed) ? {global: {}, workspaces: {}, ...parsed} : parsed);
+}
 const LOCK_ACQUIRE_TIMEOUT_MS = 2_500;
 const MAX_MERGE_DEPTH = 6;
-const MAX_OBSERVED_EMPTY_LOCKS = 128;
-const observedEmptyLockFirstSeen = new Map<string, number>();
-let tmpNonceCounter = 0;
-
-function recordEmptyLockFirstSeen(key: string, nowMs: number): number {
-    const existing = observedEmptyLockFirstSeen.get(key);
-    if (existing !== undefined) { return existing; }
-    if (observedEmptyLockFirstSeen.size >= MAX_OBSERVED_EMPTY_LOCKS) {
-        const oldest = observedEmptyLockFirstSeen.keys().next().value;
-        if (oldest !== undefined) { observedEmptyLockFirstSeen.delete(oldest); }
-    }
-    observedEmptyLockFirstSeen.set(key, nowMs);
-    return nowMs;
-}
+let fenceSequence = 0;
 
 function getDefaultStateFilePath(): string {
     if (process.platform === 'win32' && process.env.APPDATA) {
@@ -551,23 +629,34 @@ function isAccountSnapshotArray(value: unknown): value is Array<Record<string, u
         && value.every(item => isPlainObject(item) && typeof item.email === 'string' && item.email.length > 0);
 }
 
+function accountSnapshotTimestampMs(snap: Record<string, unknown>): number {
+    for (const field of ['lastSeen', 'savedAt', 'capturedAt'] as const) {
+        const raw = snap[field];
+        if (typeof raw === 'number' && Number.isFinite(raw)) { return raw; }
+        if (typeof raw === 'string' && raw.trim()) {
+            const parsed = Date.parse(raw);
+            if (Number.isFinite(parsed)) { return parsed; }
+        }
+    }
+    return -Infinity;
+}
+
 function mergeAccountSnapshotArrays3Way(
     base: unknown,
     disk: Array<Record<string, unknown>>,
     local: Array<Record<string, unknown>>,
 ): Array<Record<string, unknown>> {
-    const toMap = (arr: Array<Record<string, unknown>>): Record<string, Record<string, unknown>> => {
-        const out: Record<string, Record<string, unknown>> = {};
-        for (const item of arr) {
-            out[item.email as string] = item;
-        }
-        return out;
-    };
-    const baseMap = isAccountSnapshotArray(base) ? toMap(base) : undefined;
-    const diskMap = toMap(disk);
-    const localMap = toMap(local);
-    const mergedMap = mergePlainObjects3Way(baseMap, diskMap, localMap, MAX_MERGE_DEPTH);
-    return Object.values(mergedMap) as Array<Record<string, unknown>>;
+    const toMap = (arr: unknown) => isAccountSnapshotArray(arr)
+        ? Object.fromEntries(arr.map(x => [x.email as string, x]))
+        : undefined;
+    return Object.values(mergeRecordMap3Way(toMap(base), toMap(disk)!, toMap(local)!, (bS, dS, lS) => {
+        if (deepEqual(dS, lS) || (bS && deepEqual(bS, dS))) { return deepClone(lS); }
+        if (bS && deepEqual(bS, lS)) { return deepClone(dS); }
+        const dTs = accountSnapshotTimestampMs(dS), lTs = accountSnapshotTimestampMs(lS);
+        return dTs !== lTs
+            ? deepClone(lTs > dTs ? { ...dS, ...lS } : { ...lS, ...dS })
+            : mergePlainObjects3Way(bS, dS, lS, MAX_MERGE_DEPTH);
+    })) as Array<Record<string, unknown>>;
 }
 
 const SETTLED_TIMESTAMP_DRIFT_TOLERANCE_MS = 60_000;
@@ -660,48 +749,21 @@ function unionStringArrayCaseInsensitive(a: unknown, b: unknown): string[] {
     return out;
 }
 
+const SURFACE_STAT_KEYS = ['calls', 'inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens', 'credits', 'estimatedCost'] as const;
+const MODEL_SUM_EXTRA_KEYS = ['ttftSum', 'ttftCount', 'streamingSum', 'streamingCount', 'timedOutputTokens', 'timedStreamingSeconds', 'cacheHitCalls'] as const;
+const ALL_MODEL_STAT_KEYS = [...SURFACE_STAT_KEYS, 'ttftSum', 'ttftCount', 'minTTFT', 'maxTTFT', 'streamingSum', 'streamingCount', 'timedOutputTokens', 'timedStreamingSeconds', 'cacheHitCalls'] as const;
+
 function normalizeModelStatsObject(raw: Record<string, unknown>): Record<string, number> {
-    return {
-        calls: toFiniteNumber(raw.calls, 0),
-        inputTokens: toFiniteNumber(raw.inputTokens, 0),
-        outputTokens: toFiniteNumber(raw.outputTokens, 0),
-        thinkingTokens: toFiniteNumber(raw.thinkingTokens, 0),
-        cacheReadTokens: toFiniteNumber(raw.cacheReadTokens, 0),
-        cacheCreationTokens: toFiniteNumber(raw.cacheCreationTokens, 0),
-        credits: toFiniteNumber(raw.credits, 0),
-        estimatedCost: toFiniteNumber(raw.estimatedCost, 0),
-        ttftSum: toFiniteNumber(raw.ttftSum, 0),
-        ttftCount: toFiniteNumber(raw.ttftCount, 0),
-        minTTFT: toFiniteNumber(raw.minTTFT, 0),
-        maxTTFT: toFiniteNumber(raw.maxTTFT, 0),
-        streamingSum: toFiniteNumber(raw.streamingSum, 0),
-        streamingCount: toFiniteNumber(raw.streamingCount, 0),
-        timedOutputTokens: toFiniteNumber(raw.timedOutputTokens, 0),
-        timedStreamingSeconds: toFiniteNumber(raw.timedStreamingSeconds, 0),
-        cacheHitCalls: toFiniteNumber(raw.cacheHitCalls, 0),
-    };
+    return Object.fromEntries(ALL_MODEL_STAT_KEYS.map(k => [k, toFiniteNumber(raw[k], 0)]));
 }
 
 function addMergedModelStats(target: Record<string, number>, src: Record<string, number>): void {
-    target.calls += src.calls;
-    target.inputTokens += src.inputTokens;
-    target.outputTokens += src.outputTokens;
-    target.thinkingTokens += src.thinkingTokens;
-    target.cacheReadTokens += src.cacheReadTokens;
-    target.cacheCreationTokens += src.cacheCreationTokens;
-    target.credits += src.credits;
-    target.estimatedCost += src.estimatedCost;
-    target.ttftSum += src.ttftSum;
-    target.ttftCount += src.ttftCount;
+    for (const k of SURFACE_STAT_KEYS) { target[k] += src[k]; }
+    for (const k of MODEL_SUM_EXTRA_KEYS) { target[k] += src[k]; }
     if (src.minTTFT > 0) {
         target.minTTFT = target.minTTFT > 0 ? Math.min(target.minTTFT, src.minTTFT) : src.minTTFT;
     }
     target.maxTTFT = Math.max(target.maxTTFT, src.maxTTFT);
-    target.streamingSum += src.streamingSum;
-    target.streamingCount += src.streamingCount;
-    target.timedOutputTokens += src.timedOutputTokens;
-    target.timedStreamingSeconds += src.timedStreamingSeconds;
-    target.cacheHitCalls += src.cacheHitCalls;
 }
 
 function modelStatsRichness(ms: Record<string, number>): number {
@@ -717,14 +779,10 @@ function extractRecordedCallIdSet(entry: Record<string, unknown>): Set<string> {
     const out = new Set<string>();
     if (Array.isArray(entry.recordedCallIds)) {
         for (const id of entry.recordedCallIds) {
-            if (typeof id === 'string' && id) {
-                out.add(canonicalLedgerCallId(id));
-            }
+            if (typeof id === 'string' && id) { out.add(canonicalLedgerCallId(id)); }
         }
     }
-    for (const c of extractSettledCallsFromEntry(entry)) {
-        out.add(canonicalLedgerCallId(c.callId as string));
-    }
+    for (const c of extractSettledCallsFromEntry(entry)) { out.add(canonicalLedgerCallId(c.callId as string)); }
     return out;
 }
 
@@ -743,29 +801,14 @@ function computeLegacyModelResiduals(
         if (!isPlainObject(rawMs)) { continue; }
         const n = normalizeModelStatsObject(rawMs);
         const r = repByModel[mk] || createEmptyMergedModelStats();
-        const rem = {
-            calls: Math.max(0, n.calls - r.calls),
-            inputTokens: Math.max(0, n.inputTokens - r.inputTokens),
-            outputTokens: Math.max(0, n.outputTokens - r.outputTokens),
-            thinkingTokens: Math.max(0, n.thinkingTokens - r.thinkingTokens),
-            cacheReadTokens: Math.max(0, n.cacheReadTokens - r.cacheReadTokens),
-            cacheCreationTokens: Math.max(0, n.cacheCreationTokens - r.cacheCreationTokens),
-            credits: Math.max(0, n.credits - r.credits),
-            estimatedCost: Math.max(0, n.estimatedCost - r.estimatedCost),
-        };
+        const rem = Object.fromEntries(SURFACE_STAT_KEYS.map(k => [k, Math.max(0, n[k] - r[k])]));
         if (Object.values(rem).some(v => v > 0)) {
             const remTtftCount = Math.max(0, n.ttftCount - r.ttftCount);
             residuals[mk] = {
                 ...rem,
-                ttftSum: Math.max(0, n.ttftSum - r.ttftSum),
-                ttftCount: remTtftCount,
+                ...Object.fromEntries(MODEL_SUM_EXTRA_KEYS.map(k => [k, Math.max(0, n[k] - r[k])])),
                 minTTFT: remTtftCount > 0 ? n.minTTFT : 0,
                 maxTTFT: remTtftCount > 0 ? n.maxTTFT : 0,
-                streamingSum: Math.max(0, n.streamingSum - r.streamingSum),
-                streamingCount: Math.max(0, n.streamingCount - r.streamingCount),
-                timedOutputTokens: Math.max(0, n.timedOutputTokens - r.timedOutputTokens),
-                timedStreamingSeconds: Math.max(0, n.timedStreamingSeconds - r.timedStreamingSeconds),
-                cacheHitCalls: Math.max(0, n.cacheHitCalls - r.cacheHitCalls),
             };
         }
     }
@@ -784,18 +827,13 @@ const TOTAL_STAT_FIELDS = [
 ] as const;
 
 function addSurfaceStatsObj(target: Record<string, number>, src: Record<string, unknown>, callsOverride?: number): void {
-    target.calls += callsOverride ?? toFiniteNumber(src.calls, 0);
-    target.inputTokens += toFiniteNumber(src.inputTokens, 0);
-    target.outputTokens += toFiniteNumber(src.outputTokens, 0);
-    target.thinkingTokens += toFiniteNumber(src.thinkingTokens, 0);
-    target.cacheReadTokens += toFiniteNumber(src.cacheReadTokens, 0);
-    target.cacheCreationTokens += toFiniteNumber(src.cacheCreationTokens, 0);
-    target.credits += toFiniteNumber(src.credits, 0);
-    target.estimatedCost += toFiniteNumber(src.estimatedCost, 0);
+    for (const k of SURFACE_STAT_KEYS) {
+        target[k] += k === 'calls' && callsOverride !== undefined ? callsOverride : toFiniteNumber(src[k], 0);
+    }
 }
 
 function emptySurfaceStatsObj(): Record<string, number> {
-    return { calls: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0 };
+    return Object.fromEntries(SURFACE_STAT_KEYS.map(k => [k, 0]));
 }
 
 function mergeCanonicalCallIds(diskIds: unknown, localIds: unknown, calls: Array<Record<string, unknown>>): string[] {
@@ -937,14 +975,45 @@ function buildSurfaceSummaryFromCalls(
 }
 
 function sumModelStatsTotals(modelStats: Record<string, Record<string, number>>): Record<string, number> {
-    const totals: Record<string, number> = {
-        totalCalls: 0, totalInputTokens: 0, totalOutputTokens: 0, totalThinkingTokens: 0,
-        totalCacheRead: 0, totalCacheCreation: 0, totalCredits: 0, totalEstimatedCost: 0,
-    };
+    const totals = Object.fromEntries(TOTAL_STAT_FIELDS.map(([k]) => [k, 0]));
     for (const ms of Object.values(modelStats)) {
         for (const [totKey, msKey] of TOTAL_STAT_FIELDS) { totals[totKey] += ms[msKey]; }
     }
     return totals;
+}
+
+function accumulateCallsIntoModelAndSurface(
+    calls: Array<Record<string, unknown>>,
+    modelStats: Record<string, Record<string, number>>,
+    fallbackSurf: string,
+    initialHasSurface: boolean,
+) {
+    let hasSurface = initialHasSurface;
+    for (const call of calls) {
+        const mk = typeof call.modelKey === 'string' && call.modelKey ? call.modelKey : 'Unknown';
+        addCallToMergedModelStats(modelStats[mk] ??= createEmptyMergedModelStats(), call);
+        if (typeof call.surface === 'string' && call.surface && call.surface !== 'unknown') { hasSurface = true; }
+    }
+    return {
+        ...buildSurfaceSummaryFromCalls(calls, fallbackSurf, hasSurface),
+        totals: sumModelStatsTotals(modelStats),
+        hasSurface,
+    };
+}
+
+function buildModelCallsAndTelemetry(modelStats: Record<string, Record<string, number>>) {
+    const modelCalls: Record<string, number> = {}, modelTelemetry: Record<string, Record<string, number>> = {};
+    for (const [mk, ms] of Object.entries(modelStats)) {
+        modelCalls[mk] = ms.calls;
+        if (ms.ttftCount > 0 || ms.streamingCount > 0 || ms.timedStreamingSeconds > 0 || ms.cacheHitCalls > 0) {
+            modelTelemetry[mk] = {
+                ...Object.fromEntries(MODEL_SUM_EXTRA_KEYS.map(k => [k, ms[k]])),
+                ...(ms.minTTFT > 0 ? { minTTFT: ms.minTTFT } : {}),
+                ...(ms.maxTTFT > 0 ? { maxTTFT: ms.maxTTFT } : {}),
+            };
+        }
+    }
+    return { modelCalls, modelTelemetry };
 }
 
 function mergeTwoSettledEntries(
@@ -955,16 +1024,12 @@ function mergeTwoSettledEntries(
     const localCalls = extractSettledCallsFromEntry(localEntry);
 
     const poolModelIds = unionStringArrayCaseInsensitive(diskEntry.poolModelIds, localEntry.poolModelIds);
-    const mergedCutoff = (() => {
-        const d = typeof diskEntry.settledCutoffTime === 'number' && Number.isFinite(diskEntry.settledCutoffTime) ? diskEntry.settledCutoffTime : null;
-        const l = typeof localEntry.settledCutoffTime === 'number' && Number.isFinite(localEntry.settledCutoffTime) ? localEntry.settledCutoffTime : null;
-        return d !== null && l !== null ? Math.max(d, l) : (d ?? l ?? undefined);
-    })();
-    const settledAt = (() => {
-        const d = typeof diskEntry.settledAt === 'string' ? diskEntry.settledAt : '';
-        const l = typeof localEntry.settledAt === 'string' ? localEntry.settledAt : '';
-        return d && l ? (d >= l ? d : l) : (d || l || new Date().toISOString());
-    })();
+    const dCut = typeof diskEntry.settledCutoffTime === 'number' && Number.isFinite(diskEntry.settledCutoffTime) ? diskEntry.settledCutoffTime : null;
+    const lCut = typeof localEntry.settledCutoffTime === 'number' && Number.isFinite(localEntry.settledCutoffTime) ? localEntry.settledCutoffTime : null;
+    const mergedCutoff = dCut !== null && lCut !== null ? Math.max(dCut, lCut) : (dCut ?? lCut ?? undefined);
+    const dAt = typeof diskEntry.settledAt === 'string' ? diskEntry.settledAt : '';
+    const lAt = typeof localEntry.settledAt === 'string' ? localEntry.settledAt : '';
+    const settledAt = dAt && lAt ? (dAt >= lAt ? dAt : lAt) : (dAt || lAt || new Date().toISOString());
     const accountEmail = (typeof diskEntry.accountEmail === 'string' && diskEntry.accountEmail)
         || (typeof localEntry.accountEmail === 'string' ? localEntry.accountEmail : '');
 
@@ -984,31 +1049,15 @@ function mergeTwoSettledEntries(
             const chosen = dr && lr ? (modelStatsRichness(dr) >= modelStatsRichness(lr) ? dr : lr) : (dr || lr);
             if (chosen && chosen.calls > 0) { modelStats[mk] = { ...chosen }; }
         }
-        let hasSurface = Boolean(diskEntry.surfaceBreakdown || localEntry.surfaceBreakdown || diskEntry.surface || localEntry.surface);
         const fallbackSurf = (typeof localEntry.surface === 'string' && localEntry.surface)
             || (typeof diskEntry.surface === 'string' && diskEntry.surface) || 'unknown';
-        for (const call of mergedCalls) {
-            const mk = typeof call.modelKey === 'string' && call.modelKey ? call.modelKey : 'Unknown';
-            addCallToMergedModelStats(modelStats[mk] ??= createEmptyMergedModelStats(), call);
-            const rawSurf = typeof call.surface === 'string' && call.surface ? call.surface : '';
-            if (rawSurf && rawSurf !== 'unknown') { hasSurface = true; }
-        }
-        const { surfaceBreakdown, dominantSurface } = buildSurfaceSummaryFromCalls(mergedCalls, fallbackSurf, hasSurface);
-        const totals = sumModelStatsTotals(modelStats);
-        const modelCalls: Record<string, number> = {};
-        const modelTelemetry: Record<string, Record<string, number>> = {};
-        for (const [mk, ms] of Object.entries(modelStats)) {
-            modelCalls[mk] = ms.calls;
-            if (ms.ttftCount > 0 || ms.streamingCount > 0 || ms.timedStreamingSeconds > 0 || ms.cacheHitCalls > 0) {
-                modelTelemetry[mk] = {
-                    ttftSum: ms.ttftSum, ttftCount: ms.ttftCount,
-                    ...(ms.minTTFT > 0 ? { minTTFT: ms.minTTFT } : {}),
-                    ...(ms.maxTTFT > 0 ? { maxTTFT: ms.maxTTFT } : {}),
-                    streamingSum: ms.streamingSum, streamingCount: ms.streamingCount,
-                    timedOutputTokens: ms.timedOutputTokens, timedStreamingSeconds: ms.timedStreamingSeconds, cacheHitCalls: ms.cacheHitCalls,
-                };
-            }
-        }
+        const { surfaceBreakdown, dominantSurface, totals } = accumulateCallsIntoModelAndSurface(
+            mergedCalls,
+            modelStats,
+            fallbackSurf,
+            Boolean(diskEntry.surfaceBreakdown || localEntry.surfaceBreakdown || diskEntry.surface || localEntry.surface),
+        );
+        const { modelCalls, modelTelemetry } = buildModelCallsAndTelemetry(modelStats);
         const mergedCallIds = pruneCollapsedLegacyRecordedCallIds(
             mergeCanonicalCallIds(diskEntry.recordedCallIds, localEntry.recordedCallIds, mergedCalls),
             mergedCalls as Array<{ callId: string }>,
@@ -1266,45 +1315,19 @@ function chooseRicherRecordedCall(
             merged.createdAtMs = localCall.createdAtMs;
         }
     }
-    const diskCost = toFiniteNumber(diskCall.estimatedCost, 0);
-    const localCost = toFiniteNumber(localCall.estimatedCost, 0);
-    const maxCost = Math.max(diskCost, localCost);
-    if (maxCost > 0) {
-        merged.estimatedCost = maxCost;
-        delete merged.unpriced;
-    } else if (localWinsTokens) {
-        if (localCall.unpriced === true) {
-            merged.unpriced = true;
-        } else {
-            delete merged.unpriced;
-        }
-    } else if (diskWinsTokens) {
-        if (diskCall.unpriced === true) {
-            merged.unpriced = true;
-        } else {
-            delete merged.unpriced;
-        }
-    } else if (diskCall.unpriced === true && localCall.unpriced === true) {
-        merged.unpriced = true;
-    } else {
-        delete merged.unpriced;
-    }
-    if (
-        (diskCall.accountInferred === true || localCall.accountInferred === true)
-        && diskCall.accountInferred !== false
-        && localCall.accountInferred !== false
-    ) {
+    const maxCost = Math.max(toFiniteNumber(diskCall.estimatedCost, 0), toFiniteNumber(localCall.estimatedCost, 0));
+    const unpriced = maxCost > 0
+        ? false
+        : localWinsTokens ? localCall.unpriced === true : diskWinsTokens ? diskCall.unpriced === true : (diskCall.unpriced === true && localCall.unpriced === true);
+    if (maxCost > 0) { merged.estimatedCost = maxCost; }
+    if (unpriced) { merged.unpriced = true; } else { delete merged.unpriced; }
+    if ((diskCall.accountInferred === true || localCall.accountInferred === true) && diskCall.accountInferred !== false && localCall.accountInferred !== false) {
         merged.accountInferred = true;
     }
-    const dTtft = typeof merged.ttftSeconds === 'number' && Number.isFinite(merged.ttftSeconds) && merged.ttftSeconds > 0 ? merged.ttftSeconds : 0;
-    const lTtft = typeof localCall.ttftSeconds === 'number' && Number.isFinite(localCall.ttftSeconds) && localCall.ttftSeconds > 0 ? localCall.ttftSeconds : 0;
-    if (Math.max(dTtft, lTtft) > 0) {
-        merged.ttftSeconds = Math.max(dTtft, lTtft);
-    }
-    const dStream = typeof merged.streamingSeconds === 'number' && Number.isFinite(merged.streamingSeconds) && merged.streamingSeconds > 0 ? merged.streamingSeconds : 0;
-    const lStream = typeof localCall.streamingSeconds === 'number' && Number.isFinite(localCall.streamingSeconds) && localCall.streamingSeconds > 0 ? localCall.streamingSeconds : 0;
-    if (Math.max(dStream, lStream) > 0) {
-        merged.streamingSeconds = Math.max(dStream, lStream);
+    const pos = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+    for (const f of ['ttftSeconds', 'streamingSeconds'] as const) {
+        const m = Math.max(pos(merged[f]), pos(localCall[f]));
+        if (m > 0) { merged[f] = m; }
     }
     if ((!merged.surface || merged.surface === 'unknown') && typeof localCall.surface === 'string' && localCall.surface !== 'unknown') {
         merged.surface = localCall.surface;
@@ -1363,50 +1386,16 @@ function mergedWorkspaceAttribution(calls: Record<string, unknown>[], totals: Re
 }
 
 function createEmptyMergedModelStats(): Record<string, number> {
-    return {
-        calls: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        thinkingTokens: 0,
-        cacheReadTokens: 0,
-        cacheCreationTokens: 0,
-        credits: 0,
-        estimatedCost: 0,
-        ttftSum: 0,
-        ttftCount: 0,
-        minTTFT: 0,
-        maxTTFT: 0,
-        streamingSum: 0,
-        streamingCount: 0,
-        timedOutputTokens: 0,
-        timedStreamingSeconds: 0,
-        cacheHitCalls: 0,
-    };
+    return Object.fromEntries(ALL_MODEL_STAT_KEYS.map(k => [k, 0]));
 }
 
 function addCallToMergedModelStats(target: Record<string, number>, call: Record<string, unknown>): void {
-    const inputTokens = toFiniteNumber(call.inputTokens, 0);
-    const outputTokens = toFiniteNumber(call.outputTokens, 0);
-    const thinkingTokens = toFiniteNumber(call.thinkingTokens, 0);
-    const cacheReadTokens = toFiniteNumber(call.cacheReadTokens, 0);
-    const cacheCreationTokens = toFiniteNumber(call.cacheCreationTokens, 0);
-    const credits = toFiniteNumber(call.credits, 0);
-    const estimatedCost = toFiniteNumber(call.estimatedCost, 0);
-    const ttftSeconds = typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0
-        ? call.ttftSeconds
-        : 0;
-    const streamingSeconds = typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0
-        ? call.streamingSeconds
-        : 0;
-
     target.calls += 1;
-    target.inputTokens += inputTokens;
-    target.outputTokens += outputTokens;
-    target.thinkingTokens += thinkingTokens;
-    target.cacheReadTokens += cacheReadTokens;
-    target.cacheCreationTokens += cacheCreationTokens;
-    target.credits += credits;
-    target.estimatedCost += estimatedCost;
+    for (const k of SURFACE_STAT_KEYS) {
+        if (k !== 'calls') { target[k] += toFiniteNumber(call[k], 0); }
+    }
+    const pos = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+    const ttftSeconds = pos(call.ttftSeconds), streamingSeconds = pos(call.streamingSeconds);
     if (ttftSeconds > 0) {
         target.ttftSum += ttftSeconds;
         target.ttftCount += 1;
@@ -1416,12 +1405,13 @@ function addCallToMergedModelStats(target: Record<string, number>, call: Record<
     if (streamingSeconds > 0) {
         target.streamingSum += streamingSeconds;
         target.streamingCount += 1;
+        const outputTokens = toFiniteNumber(call.outputTokens, 0);
         if (streamingSeconds >= LEDGER_SPEED_MIN_STREAM_SECONDS && outputTokens >= LEDGER_SPEED_MIN_OUTPUT_TOKENS) {
             target.timedOutputTokens += outputTokens;
             target.timedStreamingSeconds += streamingSeconds;
         }
     }
-    if (cacheReadTokens > 0) {
+    if (toFiniteNumber(call.cacheReadTokens, 0) > 0) {
         target.cacheHitCalls += 1;
     }
 }
@@ -1526,7 +1516,6 @@ function mergeLedgerAccountBucket3Way(
         mergedCalls as Array<{ callId: string }>,
     );
     const modelStats: Record<string, Record<string, number>> = {};
-    let hasSurfaceTracking = Boolean(diskBucket.surfaceBreakdown || localBucket.surfaceBreakdown || diskBucket.surface || localBucket.surface);
     const diskResiduals = computeLegacyBucketResiduals(diskBucket);
     const localResiduals = computeLegacyBucketResiduals(localBucket);
     for (const mk of new Set<string>([...Object.keys(diskResiduals), ...Object.keys(localResiduals)])) {
@@ -1534,20 +1523,19 @@ function mergeLedgerAccountBucket3Way(
         const chosen = dr && lr ? (dr.calls >= lr.calls ? dr : lr) : (dr || lr);
         if (chosen && chosen.calls > 0) { modelStats[mk] = { ...chosen }; }
     }
-    for (const call of mergedCalls) {
-        const mk = typeof call.modelKey === 'string' && call.modelKey ? call.modelKey : 'Unknown';
-        addCallToMergedModelStats(modelStats[mk] ??= createEmptyMergedModelStats(), call);
-        const rawSurf = typeof call.surface === 'string' && call.surface ? call.surface : '';
-        if (rawSurf && rawSurf !== 'unknown') { hasSurfaceTracking = true; }
-    }
     const fallbackSurf = (typeof localBucket.surface === 'string' && localBucket.surface)
         || (typeof diskBucket.surface === 'string' && diskBucket.surface) || 'unknown';
-    const { surfaceBreakdown, dominantSurface } = buildSurfaceSummaryFromCalls(mergedCalls, fallbackSurf, hasSurfaceTracking);
+    const { surfaceBreakdown, dominantSurface, totals } = accumulateCallsIntoModelAndSurface(
+        mergedCalls,
+        modelStats,
+        fallbackSurf,
+        Boolean(diskBucket.surfaceBreakdown || localBucket.surfaceBreakdown || diskBucket.surface || localBucket.surface),
+    );
     const accountEmail = typeof localBucket.accountEmail === 'string'
         ? localBucket.accountEmail
         : (typeof diskBucket.accountEmail === 'string' ? diskBucket.accountEmail : '');
     const mergedBucket: Record<string, unknown> = {
-        accountEmail, ...sumModelStatsTotals(modelStats),
+        accountEmail, ...totals,
         modelStats, recordedCallIds: mergedCallIds, recordedCalls: mergedCalls,
         ...(dominantSurface ? { surface: dominantSurface } : {}),
         ...(Object.keys(surfaceBreakdown).length > 0 ? { surfaceBreakdown } : {}),
@@ -1728,15 +1716,13 @@ export function mergeDailyLedgerState3Way(
             for (const [mk, r] of Object.entries(residuals)) {
                 if (r.calls > 0) { modelStats[mk] = { ...r }; }
             }
-            let hasSurface = Boolean(entry.surfaceBreakdown || entry.surface);
             const fallbackSurf = (typeof entry.surface === 'string' && entry.surface) || 'unknown';
-            for (const call of mergedCalls) {
-                const mk = typeof call.modelKey === 'string' && call.modelKey ? call.modelKey : 'Unknown';
-                addCallToMergedModelStats(modelStats[mk] ??= createEmptyMergedModelStats(), call);
-                const rawSurf = typeof call.surface === 'string' && call.surface ? call.surface : '';
-                if (rawSurf && rawSurf !== 'unknown') { hasSurface = true; }
-            }
-            const { surfaceBreakdown, dominantSurface } = buildSurfaceSummaryFromCalls(mergedCalls, fallbackSurf, hasSurface);
+            const { surfaceBreakdown, dominantSurface, totals, hasSurface } = accumulateCallsIntoModelAndSurface(
+                mergedCalls,
+                modelStats,
+                fallbackSurf,
+                Boolean(entry.surfaceBreakdown || entry.surface),
+            );
             if (isPlainObject(entry.surfaceBreakdown) && origCalls.length < toFiniteNumber(entry.totalCalls, 0)) {
                 const origSb = buildSurfaceSummaryFromCalls(origCalls, fallbackSurf, hasSurface).surfaceBreakdown;
                 for (const [surf, rawSb] of Object.entries(entry.surfaceBreakdown)) {
@@ -1745,31 +1731,12 @@ export function mergeDailyLedgerState3Way(
                     const remCalls = Math.max(0, toFiniteNumber(rawSb.calls, 0) - baseSb.calls);
                     if (remCalls <= 0) { continue; }
                     const targetSb = surfaceBreakdown[surf] ??= emptySurfaceStatsObj();
-                    targetSb.calls += remCalls;
-                    targetSb.inputTokens += Math.max(0, toFiniteNumber(rawSb.inputTokens, 0) - baseSb.inputTokens);
-                    targetSb.outputTokens += Math.max(0, toFiniteNumber(rawSb.outputTokens, 0) - baseSb.outputTokens);
-                    targetSb.thinkingTokens += Math.max(0, toFiniteNumber(rawSb.thinkingTokens, 0) - baseSb.thinkingTokens);
-                    targetSb.cacheReadTokens += Math.max(0, toFiniteNumber(rawSb.cacheReadTokens, 0) - baseSb.cacheReadTokens);
-                    targetSb.cacheCreationTokens += Math.max(0, toFiniteNumber(rawSb.cacheCreationTokens, 0) - baseSb.cacheCreationTokens);
-                    targetSb.credits += Math.max(0, toFiniteNumber(rawSb.credits, 0) - baseSb.credits);
-                    targetSb.estimatedCost += Math.max(0, toFiniteNumber(rawSb.estimatedCost, 0) - baseSb.estimatedCost);
+                    for (const k of SURFACE_STAT_KEYS) {
+                        targetSb[k] += k === 'calls' ? remCalls : Math.max(0, toFiniteNumber(rawSb[k], 0) - baseSb[k]);
+                    }
                 }
             }
-            const totals = sumModelStatsTotals(modelStats);
-            const modelCalls: Record<string, number> = {};
-            const modelTelemetry: Record<string, Record<string, number>> = {};
-            for (const [mk, ms] of Object.entries(modelStats)) {
-                modelCalls[mk] = ms.calls;
-                if (ms.ttftCount > 0 || ms.streamingCount > 0 || ms.timedStreamingSeconds > 0 || ms.cacheHitCalls > 0) {
-                    modelTelemetry[mk] = {
-                        ttftSum: ms.ttftSum, ttftCount: ms.ttftCount,
-                        ...(ms.minTTFT > 0 ? { minTTFT: ms.minTTFT } : {}),
-                        ...(ms.maxTTFT > 0 ? { maxTTFT: ms.maxTTFT } : {}),
-                        streamingSum: ms.streamingSum, streamingCount: ms.streamingCount,
-                        timedOutputTokens: ms.timedOutputTokens, timedStreamingSeconds: ms.timedStreamingSeconds, cacheHitCalls: ms.cacheHitCalls,
-                    };
-                }
-            }
+            const { modelCalls, modelTelemetry } = buildModelCallsAndTelemetry(modelStats);
             const mergedCallIds = pruneCollapsedLegacyRecordedCallIds(
                 mergeCanonicalCallIds(entry.recordedCallIds, undefined, mergedCalls),
                 mergedCalls as Array<{ callId: string }>,
@@ -1904,77 +1871,54 @@ export function mergeDailyLedgerState3Way(
             const m = dec.match(/\|step:(\d+)(?:\||$)/);
             return m ? Number(m[1]) : null;
         };
-        // Also inspect raw `disk.accounts` & `local.accounts` directly before/alongside `merged.accounts` (#53.1):
-        // when `base` held partial `X` (100 tokens), Host A settled `X` at 100, and Host B finalized active `X` at 1,000,
-        // `mergeLedgerAccountBucket3Way` drops `X` from `merged.accounts[email]` because `baseCallMap.has(X)` is true.
+        const scopesMatch = (a: string, b: string) => a === '' || b === '' || a === b;
+        const minAnchorsOf = (calls: unknown[]) => {
+            const m = new Map<string, number>();
+            for (const rc of calls) {
+                if (!isLedgerRecordedCallObject(rc)) { continue; }
+                const canon = canonicalLedgerCallId(rc.callId as string), p = parseExecDedupIdentity(canon);
+                const anc = p && !p.isLegacyExecOnly ? extractStepAnchor(canon) : null;
+                if (p && anc !== null && (m.get(p.execId) === undefined || anc < m.get(p.execId)!)) { m.set(p.execId, anc); }
+            }
+            return m;
+        };
+        const findStepRef = (stepRefs: SettledCallUpgradeRef[], p: { execId: string; scope: string }, cand: LegacyMatchableCall) =>
+            stepRefs.find(ref => {
+                const sc = ref.matchable, sp = parseExecDedupIdentity(sc.callId);
+                return Boolean(sp && sp.execId === p.execId && scopesMatch(p.scope, sp.scope)
+                    && !(typeof sc.execStepOrdinal === 'number' && sc.execStepOrdinal > 0) && legacyRecordedCallMatchesIncoming(cand, sc));
+            });
         for (const [email, ids] of settledByAccount.entries()) {
             if (!ids.size) { continue; }
             const peerRawCalls: Record<string, unknown>[] = [];
             for (const srcAccts of [disk.accounts, local.accounts]) {
-                if (!isPlainObject(srcAccts)) { continue; }
-                const srcBucket = srcAccts[email];
+                const srcBucket = isPlainObject(srcAccts) ? srcAccts[email] : null;
                 if (isPlainObject(srcBucket) && Array.isArray(srcBucket.recordedCalls)) {
-                    for (const rc of srcBucket.recordedCalls) {
-                        if (isLedgerRecordedCallObject(rc)) { peerRawCalls.push(rc); }
-                    }
+                    peerRawCalls.push(...srcBucket.recordedCalls.filter(isLedgerRecordedCallObject));
                 }
             }
-            if (peerRawCalls.length === 0) { continue; }
+            if (!peerRawCalls.length) { continue; }
             const canonRefMap = settledCallRefsByAccountAndCanon.get(email);
             const settledRefs = settledCallRefsByAccount.get(email) ?? [];
-            const settledStepRefs = settledRefs.filter(ref => {
-                const p = parseExecDedupIdentity(ref.matchable.callId);
-                return Boolean(p && !p.isLegacyExecOnly);
-            });
-            const peerMinStepAnchorByExec = new Map<string, number>();
+            const settledStepRefs = settledRefs.filter(ref => { const p = parseExecDedupIdentity(ref.matchable.callId); return Boolean(p && !p.isLegacyExecOnly); });
+            const peerMinStepAnchorByExec = minAnchorsOf(peerRawCalls);
             for (const rc of peerRawCalls) {
-                const canon = canonicalLedgerCallId(rc.callId as string);
-                const p = parseExecDedupIdentity(canon);
-                if (!p || p.isLegacyExecOnly) { continue; }
-                const anc = extractStepAnchor(canon);
-                if (anc !== null) {
-                    const prev = peerMinStepAnchorByExec.get(p.execId);
-                    if (prev === undefined || anc < prev) {
-                        peerMinStepAnchorByExec.set(p.execId, anc);
-                    }
-                }
-            }
-            for (const rc of peerRawCalls) {
-                const canon = canonicalLedgerCallId(rc.callId as string);
-                const exactRef = canonRefMap?.get(canon);
-                if (exactRef) {
-                    upgradeSettledRef(exactRef, rc);
-                    continue;
-                }
+                const canon = canonicalLedgerCallId(rc.callId as string), exactRef = canonRefMap?.get(canon);
+                if (exactRef) { upgradeSettledRef(exactRef, rc); continue; }
                 const p = parseExecDedupIdentity(canon);
                 if (!p) { continue; }
                 const cand = toLegacyMatchableRecord(rc);
                 if (p.isLegacyExecOnly) {
-                    const matchedStepRef = settledStepRefs.find(ref => {
-                        const sc = ref.matchable;
-                        const sp = parseExecDedupIdentity(sc.callId);
-                        return Boolean(
-                            sp
-                            && sp.execId === p.execId
-                            && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
-                            && !(typeof sc.execStepOrdinal === 'number' && sc.execStepOrdinal > 0)
-                            && legacyRecordedCallMatchesIncoming(cand, sc),
-                        );
-                    });
-                    if (matchedStepRef) {
-                        upgradeSettledRef(matchedStepRef, rc, matchedStepRef.matchable.callId);
-                    }
+                    const matchedStepRef = findStepRef(settledStepRefs, p, cand);
+                    if (matchedStepRef) { upgradeSettledRef(matchedStepRef, rc, matchedStepRef.matchable.callId); }
                 } else {
-                    const explicitOrd = typeof rc.execStepOrdinal === 'number' ? rc.execStepOrdinal : undefined;
-                    const stepAnc = extractStepAnchor(canon);
-                    const minAnc = peerMinStepAnchorByExec.get(p.execId);
-                    if ((explicitOrd === undefined || explicitOrd === 0)
-                        && (stepAnc === null || minAnc === undefined || stepAnc <= minAnc)) {
+                    const ord = typeof rc.execStepOrdinal === 'number' ? rc.execStepOrdinal : undefined;
+                    const stepAnc = extractStepAnchor(canon), minAnc = peerMinStepAnchorByExec.get(p.execId);
+                    if ((ord === undefined || ord === 0) && (stepAnc === null || minAnc === undefined || stepAnc <= minAnc)) {
                         const legacyRef = settledRefs.find(ref => {
                             if (ref.claimedLegacy || !isLegacyExecOnlyDedupId(ref.matchable.callId)) { return false; }
                             const sp = parseExecDedupIdentity(ref.matchable.callId);
-                            return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
-                                && legacyRecordedCallMatchesIncoming(ref.matchable, cand));
+                            return Boolean(sp && sp.execId === p.execId && scopesMatch(p.scope, sp.scope) && legacyRecordedCallMatchesIncoming(ref.matchable, cand));
                         });
                         if (legacyRef) {
                             legacyRef.claimedLegacy = true;
@@ -1990,80 +1934,32 @@ export function mergeDailyLedgerState3Way(
             const ids = settledByAccount.get(email);
             if (!ids?.size || !isPlainObject(bucket) || !Array.isArray(bucket.recordedCalls)) { continue; }
             const toRemove = new Set<string>(ids);
-            const settledRefs = settledCallRefsByAccount.get(email) ?? [];
-            const canonRefMap = settledCallRefsByAccountAndCanon.get(email);
+            const settledRefs = settledCallRefsByAccount.get(email) ?? [], canonRefMap = settledCallRefsByAccountAndCanon.get(email);
             const unclaimedSettledLegacy = settledRefs.filter(ref => !ref.claimedLegacy && isLegacyExecOnlyDedupId(ref.matchable.callId));
             const unclaimedIdOnlySettled = idOnlySettledLegacyByAccount.get(email) ?? [];
-            const settledStepRefs = settledRefs.filter(ref => {
-                const p = parseExecDedupIdentity(ref.matchable.callId);
-                return Boolean(p && !p.isLegacyExecOnly);
-            });
-            const minStepAnchorByExec = new Map<string, number>();
+            const settledStepRefs = settledRefs.filter(ref => { const p = parseExecDedupIdentity(ref.matchable.callId); return Boolean(p && !p.isLegacyExecOnly); });
+            const minStepAnchorByExec = minAnchorsOf(bucket.recordedCalls);
             for (const c of bucket.recordedCalls) {
                 if (!isLedgerRecordedCallObject(c)) { continue; }
-                const canon = canonicalLedgerCallId(c.callId as string);
-                const p = parseExecDedupIdentity(canon);
-                if (!p || p.isLegacyExecOnly) { continue; }
-                const anc = extractStepAnchor(canon);
-                if (anc !== null) {
-                    const prev = minStepAnchorByExec.get(p.execId);
-                    if (prev === undefined || anc < prev) {
-                        minStepAnchorByExec.set(p.execId, anc);
-                    }
-                }
-            }
-            for (const c of bucket.recordedCalls) {
-                if (!isLedgerRecordedCallObject(c)) { continue; }
-                const canon = canonicalLedgerCallId(c.callId as string);
-                const exactRef = canonRefMap?.get(canon);
-                if (exactRef) {
-                    upgradeSettledRef(exactRef, c);
-                }
+                const canon = canonicalLedgerCallId(c.callId as string), exactRef = canonRefMap?.get(canon);
+                if (exactRef) { upgradeSettledRef(exactRef, c); }
                 if (toRemove.has(canon)) { continue; }
                 const p = parseExecDedupIdentity(canon);
                 if (!p) { continue; }
                 const cand = toLegacyMatchableRecord(c);
                 if (p.isLegacyExecOnly) {
-                    const matchedStepRef = settledStepRefs.find(ref => {
-                        const sc = ref.matchable;
-                        const sp = parseExecDedupIdentity(sc.callId);
-                        return Boolean(
-                            sp
-                            && sp.execId === p.execId
-                            && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
-                            && !(typeof sc.execStepOrdinal === 'number' && sc.execStepOrdinal > 0)
-                            && legacyRecordedCallMatchesIncoming(cand, sc),
-                        );
-                    });
-                    if (matchedStepRef) {
-                        upgradeSettledRef(matchedStepRef, c, matchedStepRef.matchable.callId);
-                    }
-                    const hasDetailedStepForExec = settledStepRefs.some(ref => {
-                        const sp = parseExecDedupIdentity(ref.matchable.callId);
-                        return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope));
-                    });
-                    const matchedAggregateStepId = !hasDetailedStepForExec && [...ids].some(sid => {
-                        const sp = parseExecDedupIdentity(sid);
-                        return Boolean(sp && !sp.isLegacyExecOnly && sp.execId === p.execId
-                            && (p.scope === '' || sp.scope === '' || p.scope === sp.scope));
-                    });
-                    if (matchedStepRef || matchedAggregateStepId) {
-                        toRemove.add(canon);
-                    }
+                    const matchedStepRef = findStepRef(settledStepRefs, p, cand);
+                    if (matchedStepRef) { upgradeSettledRef(matchedStepRef, c, matchedStepRef.matchable.callId); }
+                    const hasDetailedStepForExec = settledStepRefs.some(ref => { const sp = parseExecDedupIdentity(ref.matchable.callId); return Boolean(sp && sp.execId === p.execId && scopesMatch(p.scope, sp.scope)); });
+                    const matchedAggregateStepId = !hasDetailedStepForExec && [...ids].some(sid => { const sp = parseExecDedupIdentity(sid); return Boolean(sp && !sp.isLegacyExecOnly && sp.execId === p.execId && scopesMatch(p.scope, sp.scope)); });
+                    if (matchedStepRef || matchedAggregateStepId) { toRemove.add(canon); }
                 } else {
-                    const explicitOrd = typeof c.execStepOrdinal === 'number' ? c.execStepOrdinal : undefined;
-                    const stepAnc = extractStepAnchor(canon);
-                    const minAnc = minStepAnchorByExec.get(p.execId);
-                    const canClaimFirstSlot =
-                        (explicitOrd === undefined || explicitOrd === 0)
-                        && (stepAnc === null || minAnc === undefined || stepAnc <= minAnc);
-                    if (!canClaimFirstSlot) { continue; }
-
+                    const ord = typeof c.execStepOrdinal === 'number' ? c.execStepOrdinal : undefined;
+                    const stepAnc = extractStepAnchor(canon), minAnc = minStepAnchorByExec.get(p.execId);
+                    if ((ord !== undefined && ord !== 0) || (stepAnc !== null && minAnc !== undefined && stepAnc > minAnc)) { continue; }
                     const idx = unclaimedSettledLegacy.findIndex(ref => {
-                        const sc = ref.matchable;
-                        const sp = parseExecDedupIdentity(sc.callId);
-                        return Boolean(sp && sp.execId === p.execId && (p.scope === '' || sp.scope === '' || p.scope === sp.scope)
-                            && legacyRecordedCallMatchesIncoming(sc, cand));
+                        const sc = ref.matchable, sp = parseExecDedupIdentity(sc.callId);
+                        return Boolean(sp && sp.execId === p.execId && scopesMatch(p.scope, sp.scope) && legacyRecordedCallMatchesIncoming(sc, cand));
                     });
                     if (idx >= 0) {
                         const [claimedRef] = unclaimedSettledLegacy.splice(idx, 1);
@@ -2073,22 +1969,11 @@ export function mergeDailyLedgerState3Way(
                         ids.add(canon);
                         toRemove.add(canon);
                     } else if (unclaimedIdOnlySettled.length > 0) {
-                        const rawCreatedMs = typeof c.createdAtMs === 'number' && Number.isFinite(c.createdAtMs) && c.createdAtMs > 0
-                            ? c.createdAtMs
-                            : (typeof c.createdAt === 'string' && c.createdAt.trim() ? Date.parse(c.createdAt) : NaN);
-                        const idIdx = unclaimedIdOnlySettled.findIndex(item =>
-                            item.execId === p.execId
-                            && (p.scope === '' || item.scope === '' || p.scope === item.scope)
-                            && (item.cutoffMs === undefined || !Number.isFinite(rawCreatedMs) || rawCreatedMs <= item.cutoffMs),
-                        );
+                        const rawCreatedMs = typeof c.createdAtMs === 'number' && Number.isFinite(c.createdAtMs) && c.createdAtMs > 0 ? c.createdAtMs : (typeof c.createdAt === 'string' && c.createdAt.trim() ? Date.parse(c.createdAt) : NaN);
+                        const idIdx = unclaimedIdOnlySettled.findIndex(item => item.execId === p.execId && scopesMatch(p.scope, item.scope) && (item.cutoffMs === undefined || !Number.isFinite(rawCreatedMs) || rawCreatedMs <= item.cutoffMs));
                         if (idIdx >= 0) {
                             const [claimed] = unclaimedIdOnlySettled.splice(idIdx, 1);
-                            if (Array.isArray(claimed.entry.recordedCallIds)) {
-                                claimed.entry.recordedCallIds = pruneSupersededBareExecIds([
-                                    ...(claimed.entry.recordedCallIds as string[]),
-                                    canon,
-                                ]);
-                            }
+                            if (Array.isArray(claimed.entry.recordedCallIds)) { claimed.entry.recordedCallIds = pruneSupersededBareExecIds([...(claimed.entry.recordedCallIds as string[]), canon]); }
                             ids.add(canon);
                             toRemove.add(canon);
                         }
@@ -2127,28 +2012,9 @@ function mergeLateDaysMap3Way(
     diskLate: Record<string, unknown>,
     localLate: Record<string, unknown>,
 ): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    const allDates = new Set<string>([...Object.keys(diskLate), ...Object.keys(localLate)]);
-    for (const dateKey of allDates) {
-        const dMap = isPlainObject(diskLate[dateKey]) ? diskLate[dateKey] as Record<string, unknown> : null;
-        const lMap = isPlainObject(localLate[dateKey]) ? localLate[dateKey] as Record<string, unknown> : null;
-        const bMap = baseLate && isPlainObject(baseLate[dateKey]) ? baseLate[dateKey] as Record<string, unknown> : undefined;
-        if (dMap && lMap) {
-            const mergedAccts = mergeLedgerAccountsMap3Way(bMap, dMap, lMap);
-            if (Object.keys(mergedAccts).length > 0) {
-                out[dateKey] = mergedAccts;
-            }
-        } else if (dMap) {
-            if (!(bMap && deepEqual(bMap, dMap))) {
-                out[dateKey] = deepClone(dMap);
-            }
-        } else if (lMap) {
-            if (!(bMap && deepEqual(bMap, lMap))) {
-                out[dateKey] = deepClone(lMap);
-            }
-        }
-    }
-    return out;
+    const clean = (m: Record<string, unknown>) => Object.fromEntries(Object.entries(m).filter(([, v]) => isPlainObject(v)));
+    const raw = mergeRecordMap3Way(baseLate ? clean(baseLate) : undefined, clean(diskLate), clean(localLate), (b, d, l) => mergeLedgerAccountsMap3Way(b, d, l));
+    return Object.fromEntries(Object.entries(raw).filter(([, v]) => isPlainObject(v) && Object.keys(v).length > 0));
 }
 
 function mergeQuotaPoolHistory3Way(
@@ -2261,21 +2127,15 @@ export function mergeQuotaRunwayState3Way(
         (b, d, l, poolKey) => mergeQuotaPoolHistory3Way(b, d, l, poolKey),
     );
 
-    const diskWeekly = isPlainObject(disk.weeklyBuckets) ? { ...disk.weeklyBuckets } : {};
-    const localWeekly = isPlainObject(local.weeklyBuckets) ? { ...local.weeklyBuckets } : {};
-    if (isPlainObject(base?.weeklyBuckets)) {
-        for (const [key, original] of Object.entries(base.weeklyBuckets)) {
-            if (!hasOwn(localWeekly, key) && deepEqual(diskWeekly[key], original)) { delete diskWeekly[key]; }
-            if (!hasOwn(diskWeekly, key) && deepEqual(localWeekly[key], original)) { delete localWeekly[key]; }
-        }
-    }
-    const weekly = QuotaRunwayTracker.deserialize({ weeklyBuckets: diskWeekly });
-    weekly.mergeFrom(QuotaRunwayTracker.deserialize({ weeklyBuckets: localWeekly }));
-    const { weeklyBuckets } = weekly.serialize();
+    const weeklyBuckets = mergeQuotaRunwayWeeklyBuckets3Way(
+        isPlainObject(base?.weeklyBuckets) ? base.weeklyBuckets : undefined,
+        isPlainObject(disk.weeklyBuckets) ? disk.weeklyBuckets : {},
+        isPlainObject(local.weeklyBuckets) ? local.weeklyBuckets : {},
+    );
     return {
         version: 1,
         pools: mergedPools,
-        ...(weeklyBuckets ? { weeklyBuckets } : {}),
+        ...(Object.keys(weeklyBuckets).length > 0 ? { weeklyBuckets } : {}),
     };
 }
 
@@ -2367,12 +2227,9 @@ function mergeDailyStoreRecord3Way(
     const otherPrimaryCycle = otherCycles[findPrimaryNonCliCycleIndex(otherCycles)];
     // Preserve activity if winner had zero activity and other side had nonzero activity
     if (cycleActivityScore(targetCycle) === 0 && cycleActivityScore(otherPrimaryCycle) > 0) {
-        targetCycle.totalReasoning = otherPrimaryCycle.totalReasoning;
-        targetCycle.totalToolCalls = otherPrimaryCycle.totalToolCalls;
-        targetCycle.totalErrors = otherPrimaryCycle.totalErrors;
-        targetCycle.totalInputTokens = otherPrimaryCycle.totalInputTokens;
-        targetCycle.totalOutputTokens = otherPrimaryCycle.totalOutputTokens;
-        targetCycle.estSteps = otherPrimaryCycle.estSteps;
+        for (const k of ['totalReasoning', 'totalToolCalls', 'totalErrors', 'totalInputTokens', 'totalOutputTokens', 'estSteps'] as const) {
+            targetCycle[k] = otherPrimaryCycle[k];
+        }
         targetCycle.modelNames = deepClone(otherPrimaryCycle.modelNames);
         if (otherPrimaryCycle.modelStats !== undefined) {
             targetCycle.modelStats = deepClone(otherPrimaryCycle.modelStats);
@@ -2384,6 +2241,16 @@ function mergeDailyStoreRecord3Way(
         for (const id of collectCycleCallIdSet(c)) {
             knownIds.add(id);
         }
+    }
+
+    // If winner is an un-indexed legacy full-day rollup (no recordedCallIds) that already covers
+    // >= otherPrimaryCycle's total calls, avoid re-adding un-dedupable late backfill calls onto it.
+    if (
+        knownIds.size === 0
+        && !Array.isArray(targetCycle.recordedCallIds)
+        && cycleBaseCallCount(targetCycle) >= toFiniteNumber(otherPrimaryCycle.gmTotalCalls, 0)
+    ) {
+        return winnerRec;
     }
 
     // Use the same merge as a direct late write so project, surface, cost and
@@ -2434,56 +2301,222 @@ export function mergeDailyStoreState3Way(
     };
 }
 
-function mergeConcurrentValue(
-    key: string,
-    baseVal: unknown,
-    diskVal: unknown,
-    localVal: unknown,
-): unknown {
-    if (key === 'accountSnapshots' && isAccountSnapshotArray(diskVal) && isAccountSnapshotArray(localVal)) {
-        return mergeAccountSnapshotArrays3Way(baseVal, diskVal, localVal);
-    }
-    if ((key === 'dailyLedger' || key === 'dailyLedgerState') && isPlainObject(diskVal) && isPlainObject(localVal)) {
-        return mergeDailyLedgerState3Way(
-            isPlainObject(baseVal) ? baseVal : undefined,
-            diskVal,
-            localVal,
-        );
-    }
-    if (key === 'dailyStoreState' && isPlainObject(diskVal) && isPlainObject(localVal)) {
-        return mergeDailyStoreState3Way(
-            isPlainObject(baseVal) ? baseVal : undefined,
-            diskVal,
-            localVal,
-        );
-    }
-    if (key === 'quotaRunwayState' && isPlainObject(diskVal) && isPlainObject(localVal)) {
-        return mergeQuotaRunwayState3Way(
-            isPlainObject(baseVal) ? baseVal : undefined,
-            diskVal,
-            localVal,
-        );
-    }
-    if (key === 'quotaCapState' && (isPlainObject(diskVal) || isPlainObject(localVal))) {
-        if (deepEqual(diskVal, localVal)) {
-            return deepClone(localVal);
+function mergeQuotaRunwayWeeklyBuckets3Way(
+    base: Record<string, unknown> | undefined,
+    disk: Record<string, unknown>,
+    local: Record<string, unknown>,
+): Record<string, unknown> {
+    const diskWeekly = { ...disk };
+    const localWeekly = { ...local };
+    if (base) {
+        for (const [key, original] of Object.entries(base)) {
+            if (!hasOwn(localWeekly, key) && deepEqual(diskWeekly[key], original)) { delete diskWeekly[key]; }
+            if (!hasOwn(diskWeekly, key) && deepEqual(localWeekly[key], original)) { delete localWeekly[key]; }
         }
-        return mergeQuotaCapState3Way(
-            isPlainObject(baseVal) ? baseVal : undefined,
-            isPlainObject(localVal) ? localVal : undefined,
-            isPlainObject(diskVal) ? diskVal : undefined,
-        );
     }
+    const weekly = QuotaRunwayTracker.deserialize({ weeklyBuckets: diskWeekly });
+    weekly.mergeFrom(QuotaRunwayTracker.deserialize({ weeklyBuckets: localWeekly }));
+    return (weekly.serialize().weeklyBuckets ?? {}) as Record<string, unknown>;
+}
+
+function mergeCachedModelConfigs3Way(base: unknown, committed: unknown[], incoming: unknown[]): unknown[] {
+    const merged = deepClone(mergeLegacyDelta(committed, base, incoming) as unknown[]);
+    const byModel = (a: unknown) => new Map((Array.isArray(a) ? a : []).filter(isPlainObject).map(x => [String(x.model ?? ''), x]));
+    const bM = byModel(base), cM = byModel(committed), iM = byModel(incoming);
+    for (const item of merged) {
+        if (!isPlainObject(item) || typeof item.model !== 'string') { continue; }
+        const cQ = cM.get(item.model)?.quotaInfo, iQ = iM.get(item.model)?.quotaInfo, bQ = bM.get(item.model)?.quotaInfo;
+        if (!isPlainObject(cQ) || !isPlainObject(iQ) || (isPlainObject(bQ) && (deepEqual(bQ, cQ) || deepEqual(bQ, iQ)))) { continue; }
+        const cR = Date.parse(String(cQ.resetTime ?? '')), iR = Date.parse(String(iQ.resetTime ?? ''));
+        if (Number.isFinite(cR) && Number.isFinite(iR) && Math.abs(cR - iR) > QUOTA_RUNWAY_RESET_SHIFT_TOLERANCE_MS) {
+            item.quotaInfo = deepClone(iR > cR ? iQ : cQ);
+        } else if (typeof cQ.remainingFraction === 'number' && typeof iQ.remainingFraction === 'number' && cQ.remainingFraction !== iQ.remainingFraction) {
+            item.quotaInfo = deepClone(iQ.remainingFraction < cQ.remainingFraction ? iQ : cQ);
+        }
+    }
+    return merged;
+}
+
+function mergeQuotaHistoryLossless(committed: unknown[], incoming: unknown[], maxHistory = 20): unknown[] {
+    if (!committed.every(isPlainObject) || !incoming.every(isPlainObject)) { return mergeLegacyDelta(committed, undefined, incoming) as unknown[]; }
+    const ts = (s: Record<string, unknown>) => { const t = Date.parse(String(s.endTime ?? s.startTime ?? '')); return Number.isFinite(t) ? t : -Infinity; };
+    const rank = (s: Record<string, unknown>) => (s.completed === true ? 1e9 : 0) + (Array.isArray(s.snapshots) ? s.snapshots.length * 1e4 : 0) + (Number.isFinite(ts(s)) ? ts(s) / 1e6 : 0);
+    const byKey = new Map<string, Record<string, unknown>>();
+    for (const raw of [...committed, ...incoming]) {
+        const id = typeof raw.id === 'string' && raw.id.trim() ? `i:${raw.id.trim()}`
+            : `c:${String(raw.accountEmail ?? '')}|${String(raw.modelId ?? '')}|${String(raw.cycleResetTime ?? raw.startTime ?? '')}`;
+        const prev = byKey.get(id);
+        if (!prev || rank(raw) > rank(prev)) { byKey.set(id, deepClone(raw)); }
+    }
+    return [...byKey.values()].sort((a, b) => ts(b) - ts(a)).slice(0, Math.max(1, maxHistory, committed.length, incoming.length));
+}
+
+function mergeQuotaActiveTrackingLossless(base: Record<string, unknown> | undefined, committed: Record<string, unknown>, incoming: Record<string, unknown>): Record<string, unknown> {
+    return mergeRecordMap3Way(base, committed, incoming, (b, c, i) => {
+        if (b && deepEqual(b, i)) { return deepClone(c); }
+        if (b && deepEqual(b, c)) { return deepClone(i); }
+        const cR = Date.parse(String(c.lastResetTime ?? '')), iR = Date.parse(String(i.lastResetTime ?? ''));
+        if (Number.isFinite(cR) && Number.isFinite(iR) && Math.abs(cR - iR) > QUOTA_RUNWAY_RESET_SHIFT_TOLERANCE_MS) { return deepClone(iR > cR ? i : c); }
+        const cS = c.state === 'tracking' && isPlainObject(c.currentSession) ? c.currentSession : null;
+        const iS = i.state === 'tracking' && isPlainObject(i.currentSession) ? i.currentSession : null;
+        if (cS && iS) {
+            const byTs = new Map<number, Record<string, unknown>>();
+            for (const snap of [...(Array.isArray(cS.snapshots) ? cS.snapshots : []), ...(Array.isArray(iS.snapshots) ? iS.snapshots : [])]) {
+                if (!isPlainObject(snap)) { continue; }
+                const ms = Date.parse(String(snap.timestamp ?? ''));
+                if (Number.isFinite(ms) && (!byTs.has(ms) || toFiniteNumber(snap.fraction, 1) < toFiniteNumber(byTs.get(ms)!.fraction, 1))) { byTs.set(ms, deepClone(snap)); }
+            }
+            const snaps = [...byTs.entries()].sort(([a], [d]) => a - d).map(([, s]) => s);
+            snaps.forEach((s, idx) => { s.elapsedMs = idx ? Math.max(0, Date.parse(String(s.timestamp)) - Date.parse(String(snaps[idx - 1].timestamp))) : 0; });
+            const lastFraction = snaps.length ? toFiniteNumber(snaps[snaps.length - 1].fraction, 1) : Math.min(toFiniteNumber(c.lastFraction, 1), toFiniteNumber(i.lastFraction, 1));
+            return { ...deepClone(i), ...deepClone(c), state: 'tracking', lastFraction, currentSession: { ...deepClone(iS), ...deepClone(cS), snapshots: snaps } };
+        }
+        if (Boolean(cS) !== Boolean(iS)) {
+            const [tr, trS, id] = cS ? [c, cS, i] : [i, iS!, c];
+            const cyc = Date.parse(String(trS.cycleResetTime || tr.lastResetTime || '')), idT = Date.parse(String(id.idleSince || id.last100Time || ''));
+            return deepClone(Number.isFinite(cyc) && Number.isFinite(idT) && idT >= cyc ? id : tr);
+        }
+        return deepClone(toFiniteNumber(i.lastFraction, 1) < toFiniteNumber(c.lastFraction, 1) ? i : c);
+    });
+}
+
+function mergeGMConv(c: Record<string, unknown>, i: Record<string, unknown>): Record<string, unknown> {
+    if (canonical(c) === canonical(i)) { return deepClone(c); }
+    const calls = mergeConversationCallsLossless([c, i]);
+    const totalSteps = Math.max(toFiniteNumber(c.totalSteps, 0), toFiniteNumber(i.totalSteps, 0));
+    const coveredSteps = calls.length ? calls.reduce((s, x) => s + (Array.isArray(x.stepIndices) ? x.stepIndices.length : 0), 0) : Math.max(toFiniteNumber(c.coveredSteps, 0), toFiniteNumber(i.coveredSteps, 0));
+    return deepClone(slimConversationForPersistence({
+        ...(i as unknown as GMConversationData), ...(c as unknown as GMConversationData),
+        totalSteps, calls: calls as unknown as GMConversationData['calls'], coveredSteps, coverageRate: totalSteps > 0 ? coveredSteps / totalSteps : 0, checkpointSummaries: [],
+    })) as unknown as Record<string, unknown>;
+}
+
+function mergeGMSummaryLossless(base: Record<string, unknown> | undefined, c: Record<string, unknown>, i: Record<string, unknown>): Record<string, unknown> {
+    if (canonical(c) === canonical(i) || (base && canonical(base) === canonical(i))) { return deepClone(c); }
+    if (base && canonical(base) === canonical(c)) { return deepClone(i); }
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const item of [...(Array.isArray(c.conversations) ? c.conversations : []), ...(Array.isArray(i.conversations) ? i.conversations : [])]) {
+        if (isPlainObject(item) && typeof item.cascadeId === 'string' && item.cascadeId) {
+            const p = byId.get(item.cascadeId);
+            byId.set(item.cascadeId, p ? mergeGMConv(p, item) : deepClone(item));
+        }
+    }
+    const convs = [...byId.values()];
+    const cF = String(c.fetchedAt ?? ''), iF = String(i.fetchedAt ?? ''), fetchedAt = Date.parse(iF) > Date.parse(cF) ? iF : (cF || iF);
+    if (convs.some(x => Array.isArray(x.calls) && x.calls.length > 0)) {
+        const reb = buildSummaryFromConversations(convs as unknown as GMConversationData[], fetchedAt);
+        if (reb) {
+            const ids = new Set(reb.conversations.map(x => x.cascadeId));
+            return deepClone(slimSummaryForPersistence({ ...(i as unknown as GMSummary), ...(c as unknown as GMSummary), ...reb, conversations: [...reb.conversations, ...(convs.filter(x => !ids.has(String(x.cascadeId))) as unknown as GMConversationData[])] })) as unknown as Record<string, unknown>;
+        }
+    }
+    const merged = mergeLegacyDelta(c, base, i) as Record<string, unknown>;
+    merged.conversations = convs;
+    merged.fetchedAt = fetchedAt;
+    return merged;
+}
+
+function mergeSharedTelemetryKey(key: string, base: unknown, a: unknown, b: unknown, legacyOrder: boolean, maxQ = 20): { value: unknown } | null {
+    const bO = isPlainObject(base) ? base : undefined;
+    if (key === 'accountSnapshots' && isAccountSnapshotArray(a) && isAccountSnapshotArray(b)) { return { value: mergeAccountSnapshotArrays3Way(base, a, b) }; }
+    if (key === 'cachedModelConfigs' && Array.isArray(a) && Array.isArray(b)) { return { value: mergeCachedModelConfigs3Way(base, a, b) }; }
+    if ((key === 'dailyLedger' || key === 'dailyLedgerState') && isPlainObject(a) && isPlainObject(b)) { return { value: mergeDailyLedgerState3Way(bO, a, b) }; }
+    if (key === 'dailyStoreState' && isPlainObject(a) && isPlainObject(b)) { return { value: mergeDailyStoreState3Way(bO, a, b) }; }
+    if (key === 'quotaRunwayState' && isPlainObject(a) && isPlainObject(b)) { return { value: mergeQuotaRunwayState3Way(bO, a, b) }; }
+    if (key === 'quotaRunwayWeeklyBuckets' && isPlainObject(a) && isPlainObject(b)) { return { value: mergeQuotaRunwayWeeklyBuckets3Way(bO, a, b) }; }
+    if (key === 'quotaHistory' && Array.isArray(a) && Array.isArray(b)) { return { value: mergeQuotaHistoryLossless(a, b, maxQ) }; }
+    if (key === 'quotaActiveTracking' && isPlainObject(a) && isPlainObject(b)) { return { value: mergeQuotaActiveTrackingLossless(bO, a, b) }; }
+    if (key === 'quotaCapState' && (isPlainObject(a) || isPlainObject(b))) {
+        if (!legacyOrder && deepEqual(a, b)) { return { value: deepClone(b) }; }
+        const [x, y] = legacyOrder ? [a, b] : [b, a];
+        return { value: mergeQuotaCapState3Way(bO, isPlainObject(x) ? x : undefined, isPlainObject(y) ? y : undefined) };
+    }
+    return null;
+}
+
+function mergeLegacyGlobalKey(key: string, committed: unknown, base: unknown, incoming: unknown, maxQ = 20): unknown {
+    if (incoming === undefined) { return base !== undefined && canonical(base) === canonical(committed) ? undefined : committed; }
+    if (committed === undefined) { return base !== undefined && canonical(base) === canonical(incoming) ? undefined : deepClone(incoming); }
+    const shared = mergeSharedTelemetryKey(key, base, committed, incoming, true, maxQ);
+    if (shared) { return shared.value; }
+    const bO = isPlainObject(base) ? base : undefined;
+    if (key === 'gmDetailedSummary' && isPlainObject(committed) && isPlainObject(incoming)) { return mergeGMSummaryLossless(bO, committed, incoming); }
+    if (key === 'gmTrackerState' && isPlainObject(committed) && isPlainObject(incoming)) {
+        const m = mergeLegacyDelta(committed, base, incoming) as Record<string, unknown>;
+        if (isPlainObject(committed.summary) && isPlainObject(incoming.summary)) { m.summary = mergeGMSummaryLossless(isPlainObject(bO?.summary) ? bO!.summary : undefined, committed.summary, incoming.summary); }
+        return m;
+    }
+    return mergeLegacyDelta(committed, base, incoming);
+}
+
+function mergeMonitorSnapshotStateCoexistence(
+    bSlim: Record<string, unknown> | undefined,
+    bFull: Record<string, unknown> | undefined,
+    cMon: Record<string, unknown>,
+    iMon: Record<string, unknown>,
+): Record<string, unknown> {
+    const strip = (m?: Record<string, unknown>) => { if (!m) { return undefined; } const { gmConversations: _g, ...r } = m; return r; };
+    const out = mergeLegacyDelta(strip(cMon), strip(bSlim), strip(iMon)) as Record<string, unknown>;
+    if (isPlainObject(cMon.snapshots) && isPlainObject(iMon.snapshots)) {
+        out.snapshots = mergeRecordMap3Way(isPlainObject(bSlim?.snapshots) ? bSlim!.snapshots : undefined, cMon.snapshots, iMon.snapshots, (bS, cS, iS) => {
+            if (bS && (deepEqual(bS, iS) || deepEqual(bS, cS))) { return deepClone(deepEqual(bS, iS) ? cS : iS); }
+            const cT = Date.parse(String(cS.lastModifiedTime ?? '')), iT = Date.parse(String(iS.lastModifiedTime ?? ''));
+            return Number.isFinite(cT) && Number.isFinite(iT) && cT !== iT ? deepClone(iT > cT ? iS : cS) : mergeLegacyDelta(cS, bS, iS);
+        });
+    }
+    const cGm = isPlainObject(cMon.gmConversations) ? cMon.gmConversations : undefined, iGm = isPlainObject(iMon.gmConversations) ? iMon.gmConversations : undefined;
+    const bGm = isPlainObject(bFull?.gmConversations) ? bFull!.gmConversations : undefined;
+    const inSlim = Boolean(bSlim && hasOwn(bSlim, 'gmConversations') && bSlim.gmConversations !== undefined);
+    if (!iGm) {
+        if (cGm && (!inSlim || (bGm && !deepEqual(bGm, cGm)))) { out.gmConversations = deepClone(cGm); }
+    } else if (!cGm) {
+        if (!bGm || canonical(bGm) !== canonical(iGm)) { out.gmConversations = deepClone(iGm); }
+    } else if (bGm && canonical(bGm) === canonical(iGm)) {
+        out.gmConversations = deepClone(cGm);
+    } else {
+        out.gmConversations = mergeRecordMap3Way(undefined, cGm, iGm, (_b, cC, iC) => mergeGMConv(cC, iC));
+    }
+    return out;
+}
+
+function mergeLegacyWorkspaces(
+    committed: DurableStateFile['workspaces'],
+    baseSlim: DurableStateFile['workspaces'] | undefined,
+    baseFull: DurableStateFile['workspaces'] | undefined,
+    incoming: DurableStateFile['workspaces'],
+): DurableStateFile['workspaces'] {
+    const result: DurableStateFile['workspaces'] = {};
+    for (const wsKey of new Set([...Object.keys(committed), ...Object.keys(incoming)])) {
+        const bS = baseSlim && hasOwn(baseSlim, wsKey) ? baseSlim[wsKey] : undefined;
+        const bF = baseFull && hasOwn(baseFull, wsKey) ? baseFull[wsKey] : bS;
+        const cW = hasOwn(committed, wsKey) ? committed[wsKey] : undefined, iW = hasOwn(incoming, wsKey) ? incoming[wsKey] : undefined;
+        if (!cW || !iW) {
+            const lone = (cW ?? iW)!;
+            if (bS !== undefined && bF && canonical(bF) === canonical(lone)) { continue; }
+            Object.assign(ensureWorkspace(result, wsKey), deepClone(lone));
+            continue;
+        }
+        ensureWorkspace(result, wsKey);
+        for (const p of new Set([...Object.keys(cW), ...Object.keys(iW)])) {
+            const cV = hasOwn(cW, p) ? cW[p] : undefined, iV = hasOwn(iW, p) ? iW[p] : undefined;
+            const bSV = bS && hasOwn(bS, p) ? bS[p] : undefined, bFV = bF && hasOwn(bF, p) ? bF[p] : bSV;
+            const m = p === 'monitorSnapshotState' && isPlainObject(cV) && isPlainObject(iV)
+                ? mergeMonitorSnapshotStateCoexistence(isPlainObject(bSV) ? bSV : undefined, isPlainObject(bFV) ? bFV : undefined, cV, iV)
+                : mergeLegacyDelta(cV, bFV, iV);
+            if (m !== undefined) { result[wsKey][p] = m; }
+        }
+    }
+    return result;
+}
+
+function mergeConcurrentValue(key: string, baseVal: unknown, diskVal: unknown, localVal: unknown): unknown {
+    const shared = mergeSharedTelemetryKey(key, baseVal, diskVal, localVal, false);
+    if (shared) { return shared.value; }
+    const bObj = isPlainObject(baseVal) ? baseVal : undefined;
     if (key === 'appSettings' && isPlainObject(diskVal) && isPlainObject(localVal)) {
-        const mergedSettings = mergePlainObjects3Way(
-            isPlainObject(baseVal) ? baseVal : undefined,
-            diskVal,
-            localVal,
-            0,
-        );
-        const baseObj = isPlainObject(baseVal) ? baseVal : undefined;
-        const camelChanged = !deepEqual(baseObj?.statusBarShowQuotaValue, mergedSettings.statusBarShowQuotaValue);
-        const lowerChanged = !deepEqual(baseObj?.statusbarShowQuotaValue, mergedSettings.statusbarShowQuotaValue);
+        const mergedSettings = mergePlainObjects3Way(bObj, diskVal, localVal, 0);
+        const camelChanged = !deepEqual(bObj?.statusBarShowQuotaValue, mergedSettings.statusBarShowQuotaValue);
+        const lowerChanged = !deepEqual(bObj?.statusbarShowQuotaValue, mergedSettings.statusbarShowQuotaValue);
         if (camelChanged && !lowerChanged && typeof mergedSettings.statusBarShowQuotaValue === 'boolean') {
             mergedSettings.statusbarShowQuotaValue = mergedSettings.statusBarShowQuotaValue;
         } else if (lowerChanged && !camelChanged && typeof mergedSettings.statusbarShowQuotaValue === 'boolean') {
@@ -2491,21 +2524,8 @@ function mergeConcurrentValue(
         }
         return mergedSettings;
     }
-    if (key === 'monitorSnapshotState' && isPlainObject(diskVal) && isPlainObject(localVal)) {
-        return mergePlainObjects3Way(
-            isPlainObject(baseVal) ? baseVal : undefined,
-            diskVal,
-            localVal,
-            0,
-        );
-    }
-    if (DEEP_MERGE_OBJECT_KEYS.has(key) && isPlainObject(diskVal) && isPlainObject(localVal)) {
-        return mergePlainObjects3Way(
-            isPlainObject(baseVal) ? baseVal : undefined,
-            diskVal,
-            localVal,
-            0,
-        );
+    if ((key === 'monitorSnapshotState' || DEEP_MERGE_OBJECT_KEYS.has(key)) && isPlainObject(diskVal) && isPlainObject(localVal)) {
+        return mergePlainObjects3Way(bObj, diskVal, localVal, 0);
     }
     return deepClone(localVal);
 }
@@ -2514,56 +2534,22 @@ async function sleep(ms: number): Promise<void> {
     await new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
-async function renameWithRetry(src: string, dest: string, verifyCommit: () => Promise<void>): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-        await verifyCommit();
-        try {
-            await fs.promises.rename(src, dest);
-            return;
-        } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
-            const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
-            if (!retryable || attempt >= RENAME_RETRY_DELAYS_MS.length) {
-                throw err;
-            }
-            await sleep(RENAME_RETRY_DELAYS_MS[attempt]);
-        }
-    }
-}
-
-async function readFileWithRetry(filePath: string): Promise<string> {
-    for (let attempt = 0; ; attempt++) {
-        try {
-            return await fs.promises.readFile(filePath, 'utf8');
-        } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
-            const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
-            if (!retryable || attempt >= 2) {
-                throw err;
-            }
-            await sleep(15 * (attempt + 1));
-        }
-    }
-}
-
-function buildTempFilePath(filePath: string): string {
-    tmpNonceCounter = (tmpNonceCounter + 1) >>> 0;
-    const nonce = `${crypto.randomBytes(6).toString('hex')}-${tmpNonceCounter.toString(36)}`;
-    return path.join(path.dirname(filePath), `${path.basename(filePath)}.${process.pid}.${nonce}.tmp`);
-}
-
 export interface LockFileMetadata {
     pid: number | null;
     createdAtMs: number | null;
     token: string | null;
     /** Sanitized hostname recorded by the lock owner (single-host safety check; null on legacy 3-part lockfiles). */
     hostId: string | null;
+    bootId?: string;
+    processStartTime?: number;
+    fenceSeq?: number;
+    heartbeatMs?: number;
 }
 
 export interface AcquireLockOptions {
     /** Max milliseconds to wait for an active lock before throwing DurableStateLockTimeoutError. */
     timeoutMs?: number;
-    /** Age threshold (ms) after which a corrupt/PID-less lock is considered stale. */
+    /** @deprecated Unidentified owners are never reclaimed on age alone. */
     staleMs?: number;
     /** @deprecated Age alone cannot prove a live or foreign writer has released its lock. */
     hardStaleMs?: number;
@@ -2606,12 +2592,126 @@ export interface DurableStateCommitReceipt {
 
 export interface DurableStateOptions {
     lockOptions?: AcquireLockOptions;
-    /** Debounce delay (ms) before flushing dirty writes to disk (default: 250ms). */
+    /** Override the independent settings (150ms) and telemetry (3000ms) debounce intervals. */
     debounceMs?: number;
     /** Base backoff delay (ms) before retrying a failed or lock-timed-out flush (default: 250ms). */
     retryDelayMs?: number;
     /** Maximum automatic retry attempts after a failed flush before pausing until next write (default: 8). */
     maxRetryAttempts?: number;
+}
+
+interface DiskView {
+    bytes: Buffer | null;
+    disk: DurableStateFile;
+    data: DurableStateFile;
+    generation: Generation | null;
+    overlay: Overlay | null;
+    legacyUntil: number;
+}
+
+function fileStamp(stat: fs.BigIntStats | undefined): string {
+    return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : '-';
+}
+
+async function controlStamp(file: string): Promise<string> {
+    try { return fileStamp(await fs.promises.stat(file, { bigint: true })); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return '-'; }
+        throw error;
+    }
+}
+
+let localBootId: string | undefined;
+const ownStartEstimate = Math.floor(Date.now() - process.uptime() * 1000);
+
+function bootId(): string {
+    if (localBootId !== undefined) { return localBootId; }
+    if (process.platform === 'linux') {
+        try {
+            const uuid = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+            if (/^[0-9a-f-]{36}$/.test(uuid)) { return localBootId = uuid; }
+        } catch {}
+    }
+    return localBootId = 'unknown';
+}
+
+function startTicks(pid: number): number | null {
+    if (process.platform !== 'linux') { return null; }
+    try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+        return Number.isSafeInteger(ticks) && ticks > 0 ? ticks : null;
+    } catch { return null; }
+}
+
+function lockHeader(now: number, token: string, host: string): string {
+    const ticks = startTicks(process.pid);
+    return `${process.pid}:${now}:${token}:${host}:${ticks === null ? 'unknown' : bootId()}:${ticks ?? ownStartEstimate}:${++fenceSequence}:${now}\n`;
+}
+
+function envelopeWithFence(control: JsonMap, generation: number): DurableStateFile {
+    const state = rawEnvelope(structuredClone(control));
+    const meta = state.global.v2StorageMeta;
+    state.global.v2StorageMeta = { ...(object(meta) ? meta : {}), epoch: 2, manifestGeneration: generation, lastWriterFence: generation };
+    return state;
+}
+
+function migrationProjection(input: unknown, key: Buffer): Projection & { totals: CanonicalTelemetryTotals } {
+    try {
+        return projectWorkspaceState(rawEnvelope(structuredClone(input)) as unknown as JsonMap, key);
+    } catch {
+        throw storageError('EUNSAFEPROJECTION');
+    }
+}
+
+function ensureWorkspace(buckets: DurableStateFile['workspaces'], key: string): JsonMap {
+    if (!Object.hasOwn(buckets, key)) { Object.defineProperty(buckets, key, { value: Object.create(null), enumerable: true, configurable: true, writable: true }); }
+    return buckets[key];
+}
+
+export interface MementoScopeIdentity { databaseIdentity: string; extensionRowKey: string }
+
+function verifyRollbackEnvelope(candidate: JsonMap): void {
+    const parsed = parseStateFile(JSON.stringify(candidate));
+    if (!parsed) { throw storageError('EV1PARITY'); }
+}
+
+const TMP_BUCKET_PRUNE_AGE_MS = 24 * 3_600_000;
+const DELETED_WORKSPACE_PRUNE_AGE_MS = 14 * 86_400_000;
+const TOMBSTONE_RETENTION_AGE_MS = 14 * 86_400_000;
+
+function resolveLocalPathFromWorkspaceRoot(root: string): string | null {
+    if (!root || /^(?:vscode-remote|ssh):\/\//i.test(root) || /^(?:\\\\|\/\/)/.test(root)) {
+        return null;
+    }
+    if (/^file:\/\//i.test(root)) {
+        try { return fileURLToPath(root); } catch { return null; }
+    }
+    if (path.isAbsolute(root) || /^[A-Za-z]:[\\/]/.test(root)) {
+        return path.resolve(root);
+    }
+    return null;
+}
+
+function isPathUnderOsTmpDir(localPath: string): boolean {
+    const fold = (p: string): string =>
+        (process.platform === 'darwin' || process.platform === 'win32') ? p.toLowerCase() : p;
+    const candidates = new Set<string>([fold(path.resolve(os.tmpdir()))]);
+    try { candidates.add(fold(fs.realpathSync.native(os.tmpdir()))); } catch { /* ignore */ }
+    if (process.platform !== 'win32') {
+        candidates.add('/tmp');
+        if (process.platform === 'darwin') { candidates.add('/private/tmp'); }
+    }
+    const probes = new Set<string>([fold(path.resolve(localPath))]);
+    try { probes.add(fold(fs.realpathSync.native(localPath))); } catch { /* may be ENOENT */ }
+    for (const tmpBase of candidates) {
+        for (const probe of probes) {
+            const rel = path.relative(tmpBase, probe);
+            if (rel && !rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 export class DurableStateLockTimeoutError extends Error {
@@ -2677,7 +2777,11 @@ export function parseLockFileContent(raw: string): LockFileMetadata | null {
     if (validPid === null && validTs === null && token === null) {
         return null;
     }
-    return { pid: validPid, createdAtMs: validTs, token, hostId };
+    const result: LockFileMetadata = { pid: validPid, createdAtMs: validTs, token, hostId };
+    if (parts.length === 8 && parts.slice(5).every(value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)))) {
+        [result.bootId, result.processStartTime, result.fenceSeq, result.heartbeatMs] = [parts[4], Number(parts[5]), Number(parts[6]), Number(parts[7])];
+    }
+    return result;
 }
 
 /**
@@ -2707,91 +2811,31 @@ interface LockStalenessInspection {
 
 async function inspectLockStaleness(
     lockPath: string,
-    staleMs: number,
     checkPidAlive: (pid: number) => boolean,
-    effectiveNowMs: number,
     localHostId: string,
-    observedFirstSeen: Map<string, number>,
-    observedNowMs: number,
 ): Promise<LockStalenessInspection> {
+    const res = (exists: boolean, stale = false, holderPid: number | null = null, expectedRaw: string | null = null, expectedIno: number | null = null): LockStalenessInspection =>
+        ({ exists, stale, holderPid, expectedRaw, expectedIno });
     let st: fs.Stats;
     try {
         st = await fs.promises.stat(lockPath);
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-            return { exists: false, stale: false, holderPid: null, expectedRaw: null, expectedIno: null };
-        }
-        return { exists: true, stale: false, holderPid: null, expectedRaw: null, expectedIno: null };
+        return res((err as NodeJS.ErrnoException).code !== 'ENOENT');
     }
-
     const ino = st.ino > 0 ? st.ino : null;
     const raw = await fs.promises.readFile(lockPath, 'utf8').catch(() => null);
-    if (raw === null) {
-        return { exists: true, stale: false, holderPid: null, expectedRaw: null, expectedIno: ino };
-    }
-
-    const resolvedEmptyKey = `${path.resolve(lockPath)}|${ino ?? 'noino'}`;
-    const obsKey = `${ino ?? 'noino'}|${raw.trim()}`;
-    let firstSeenAt = observedFirstSeen.get(obsKey);
-    if (firstSeenAt === undefined) {
-        firstSeenAt = observedNowMs;
-        observedFirstSeen.set(obsKey, firstSeenAt);
-    }
-
-    if (!raw.trim()) {
-        // Bounded monotonic grace window (persisted across retry calls, immune to wall-clock jumps):
-        // preserves short open('wx')->write() windows while reclaiming crashed empty locks within default timeout.
-        const persistedFirstSeen = recordEmptyLockFirstSeen(resolvedEmptyKey, observedNowMs);
-        firstSeenAt = Math.min(firstSeenAt, persistedFirstSeen);
-        const observedElapsedMs = Math.max(0, observedNowMs - firstSeenAt);
-        const emptyGraceMs = Math.min(1_000, Math.max(250, Math.floor(staleMs / 5)));
-        return {
-            exists: true,
-            stale: observedElapsedMs >= emptyGraceMs,
-            holderPid: null,
-            expectedRaw: raw,
-            expectedIno: ino,
-        };
-    }
-
-    observedEmptyLockFirstSeen.delete(resolvedEmptyKey);
-    const observedElapsedMs = Math.max(0, observedNowMs - firstSeenAt);
-    const wallAgeMs = Math.max(0, effectiveNowMs - st.mtimeMs);
-    const effectiveAgeMs = Math.max(wallAgeMs, observedElapsedMs);
-
+    if (raw === null) { return res(true, false, null, null, ino); }
     const meta = parseLockFileContent(raw);
-    if (!meta || meta.pid === null) {
-        // Corrupt or non-PID lock file: reclaim once older than staleMs.
-        return { exists: true, stale: effectiveAgeMs > staleMs, holderPid: null, expectedRaw: raw, expectedIno: ino };
+    if (!meta || meta.pid === null) { return res(true, false, null, raw, ino); }
+    if (meta.hostId && meta.hostId !== localHostId) { return res(true, false, meta.pid, raw, ino); }
+    const boot = bootId();
+    if (meta.bootId && meta.bootId !== 'unknown' && boot !== 'unknown' && meta.processStartTime) {
+        const ticks = startTicks(meta.pid);
+        if (meta.bootId !== boot || (ticks !== null && ticks !== meta.processStartTime)) {
+            return res(true, true, meta.pid, raw, ino);
+        }
     }
-
-    // Explicit single-host safety check: DurableState targets local single-host storage.
-    // If a lockfile records a different hostId (e.g. network mount / container namespace),
-    // local PID liveness is meaningless, even after a prolonged suspension.
-    const isForeignHost = Boolean(meta.hostId && meta.hostId !== localHostId);
-    if (isForeignHost) {
-        return {
-            exists: true,
-            stale: false,
-            holderPid: meta.pid,
-            expectedRaw: raw,
-            expectedIno: ino,
-        };
-    }
-
-    // Same host + dead owning process -> definitively stale and safe to reclaim immediately.
-    if (meta.pid !== process.pid && !checkPidAlive(meta.pid)) {
-        return { exists: true, stale: true, holderPid: meta.pid, expectedRaw: raw, expectedIno: ino };
-    }
-
-    // A live local owner can resume after arbitrary suspension or clock changes.
-    return {
-        exists: true,
-        stale: false,
-        holderPid: meta.pid,
-        expectedRaw: raw,
-        expectedIno: ino,
-    };
+    return res(true, meta.pid !== process.pid && !checkPidAlive(meta.pid), meta.pid, raw, ino);
 }
 
 /**
@@ -2806,21 +2850,21 @@ async function publishExclusiveFile(
     token: string,
     mode: number | undefined,
 ): Promise<void> {
-    if (process.platform !== 'win32') {
-        const initPath = `${targetPath}.init.${process.pid}.${token}`;
+    const initPath = `${targetPath}.init.${process.pid}.${token}`;
+    const staged = await fs.promises.open(initPath, 'wx', mode);
+    try {
+        try { await staged.writeFile(payload); await staged.sync(); } finally { await staged.close(); }
         try {
-            await fs.promises.writeFile(initPath, payload, { encoding: 'utf8', mode });
             await fs.promises.link(initPath, targetPath);
             return;
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === 'EEXIST') { throw err; }
-        } finally {
-            await fs.promises.unlink(initPath).catch(() => {});
+            if (!['EXDEV', 'EOPNOTSUPP', 'ENOSYS'].includes((err as NodeJS.ErrnoException).code || '')) { throw err; }
         }
-    }
+    } finally { await fs.promises.unlink(initPath); }
     const handle = await fs.promises.open(targetPath, 'wx', mode);
     try {
         await handle.writeFile(payload, 'utf8');
+        await handle.sync();
     } catch (writeErr) {
         await handle.close().catch(() => {});
         await fs.promises.unlink(targetPath).catch(() => {});
@@ -2829,65 +2873,62 @@ async function publishExclusiveFile(
     await handle.close();
 }
 
+async function unlinkOwnedTokenFile(filePath: string, token: string): Promise<void> {
+    try {
+        const meta = parseLockFileContent(await fs.promises.readFile(filePath, 'utf8'));
+        if (meta?.token === token && meta.pid === process.pid) {
+            await fs.promises.unlink(filePath).catch(() => {});
+        }
+    } catch { /* ignore */ }
+}
+
+async function moveVerifiedStaleFile(filePath: string, expectedRaw: string | null, expectedIno: number | null): Promise<boolean> {
+    try {
+        if (expectedRaw !== null) {
+            const curStat = await fs.promises.stat(filePath);
+            const curRaw = await fs.promises.readFile(filePath, 'utf8');
+            if ((expectedIno !== null && curStat.ino > 0 && curStat.ino !== expectedIno) || curRaw.trim() !== expectedRaw.trim()) {
+                return false;
+            }
+        }
+        const tomb = `${filePath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+        await fs.promises.rename(filePath, tomb);
+        await fs.promises.unlink(tomb).catch(() => {});
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 async function acquireReclaimGuard(
     reclaimGuardPath: string,
-    staleMs: number,
     checkPidAlive: (pid: number) => boolean,
     effectiveNowMs: number,
     localHostId: string,
-    observedFirstSeen: Map<string, number>,
-    observedNowMs: number,
 ): Promise<{ token: string } | null> {
     const mode = process.platform === 'win32' ? undefined : 0o600;
     const guardToken = crypto.randomBytes(8).toString('hex');
-    const payload = `${process.pid}:${effectiveNowMs}:${guardToken}:${localHostId}\n`;
-    const tryCreateGuard = (): Promise<boolean> =>
-        publishExclusiveFile(reclaimGuardPath, payload, guardToken, mode).then(() => true, () => false);
+    const payload = lockHeader(effectiveNowMs, guardToken, localHostId);
+    const tryCreateGuard = async (): Promise<boolean> => {
+        try { await publishExclusiveFile(reclaimGuardPath, payload, guardToken, mode); return true; } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST') { return false; } throw error;
+        }
+    };
 
     if (await tryCreateGuard()) { return { token: guardToken }; }
-    const guardInspect = await inspectLockStaleness(
-        reclaimGuardPath, staleMs, checkPidAlive, effectiveNowMs, localHostId, observedFirstSeen, observedNowMs,
-    );
-    const isStaleEmptyGuard = guardInspect.stale && guardInspect.expectedRaw !== null && !guardInspect.expectedRaw.trim();
-    if (!guardInspect.stale || (guardInspect.holderPid === null && !isStaleEmptyGuard)) { return null; }
-    const recoverMeta = `${reclaimGuardPath}.recover`;
-    const recoverToken = crypto.randomBytes(8).toString('hex');
-    const recoverPayload = `${process.pid}:${effectiveNowMs}:${recoverToken}:${localHostId}\n`;
+    const guardInspect = await inspectLockStaleness(reclaimGuardPath, checkPidAlive, localHostId);
+    if (!guardInspect.stale || guardInspect.holderPid === null) { return null; }
+    const recoverMeta = `${reclaimGuardPath}.recover`, recoverToken = crypto.randomBytes(8).toString('hex');
     try {
-        await publishExclusiveFile(recoverMeta, recoverPayload, recoverToken, mode);
+        await publishExclusiveFile(recoverMeta, lockHeader(effectiveNowMs, recoverToken, localHostId), recoverToken, mode);
     } catch (metaErr) {
-        if ((metaErr as NodeJS.ErrnoException).code === 'EEXIST') {
-            const metaInspect = await inspectLockStaleness(
-                recoverMeta, Math.min(staleMs, 5_000), checkPidAlive, effectiveNowMs, localHostId, observedFirstSeen, observedNowMs,
-            );
-            if (metaInspect.stale) {
-                const dead = `${recoverMeta}.dead.${process.pid}.${guardToken}`;
-                await fs.promises.rename(recoverMeta, dead).catch(() => {});
-                await fs.promises.unlink(dead).catch(() => {});
-                observedEmptyLockFirstSeen.delete(`${path.resolve(recoverMeta)}|${metaInspect.expectedIno ?? 'noino'}`);
-            }
-        }
-        return null;
+        if ((metaErr as NodeJS.ErrnoException).code === 'EEXIST') { return null; }
+        throw metaErr;
     }
-    const deadTombstone = `${reclaimGuardPath}.dead.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
     try {
-        const curStat = await fs.promises.stat(reclaimGuardPath);
-        const curRaw = await fs.promises.readFile(reclaimGuardPath, 'utf8');
-        if (guardInspect.expectedIno !== null && curStat.ino > 0 && curStat.ino !== guardInspect.expectedIno) { return null; }
-        if (guardInspect.expectedRaw !== null && curRaw.trim() !== guardInspect.expectedRaw.trim()) { return null; }
-        await fs.promises.rename(reclaimGuardPath, deadTombstone);
-        await fs.promises.unlink(deadTombstone).catch(() => {});
-        observedEmptyLockFirstSeen.delete(`${path.resolve(reclaimGuardPath)}|${curStat.ino > 0 ? curStat.ino : 'noino'}`);
-    } catch {
-        return null;
+        if (!await moveVerifiedStaleFile(reclaimGuardPath, guardInspect.expectedRaw, guardInspect.expectedIno)) { return null; }
     } finally {
-        try {
-            const curMeta = await fs.promises.readFile(recoverMeta, 'utf8');
-            const parsedMeta = parseLockFileContent(curMeta);
-            if (parsedMeta?.token === recoverToken && parsedMeta.pid === process.pid) {
-                await fs.promises.unlink(recoverMeta).catch(() => {});
-            }
-        } catch { /* ignore */ }
+        await unlinkOwnedTokenFile(recoverMeta, recoverToken);
     }
     return (await tryCreateGuard()) ? { token: guardToken } : null;
 }
@@ -2896,67 +2937,20 @@ async function reclaimStaleLockFile(
     lockPath: string,
     expectedRaw: string | null,
     expectedIno: number | null,
-    opts?: {
-        staleMs: number;
-        checkPidAlive: (pid: number) => boolean;
-        effectiveNowMs: number;
-        localHostId: string;
-        observedFirstSeen: Map<string, number>;
-        observedNowMs: number;
-    },
+    opts?: { checkPidAlive: (pid: number) => boolean; effectiveNowMs: number; localHostId: string },
 ): Promise<boolean> {
     const reclaimGuardPath = `${lockPath}.reclaim`;
     const guard = await acquireReclaimGuard(
         reclaimGuardPath,
-        opts?.staleMs ?? LOCK_STALE_MS,
         opts?.checkPidAlive ?? isPidAlive,
         opts?.effectiveNowMs ?? Date.now(),
         opts?.localHostId ?? getLocalHostId(),
-        opts?.observedFirstSeen ?? new Map<string, number>(),
-        opts?.observedNowMs ?? monotonicNowMs(),
     );
-    if (!guard) {
-        return false;
-    }
+    if (!guard) { return false; }
     try {
-        // Re-verify lockPath inside the reclaim critical section so we NEVER unlink a fresh replacement lock!
-        if (expectedRaw !== null) {
-            let currentStat: fs.Stats;
-            let currentRaw: string;
-            try {
-                currentStat = await fs.promises.stat(lockPath);
-                currentRaw = await fs.promises.readFile(lockPath, 'utf8');
-            } catch (readErr) {
-                if ((readErr as NodeJS.ErrnoException).code === 'ENOENT') {
-                    return false;
-                }
-                return false;
-            }
-            if (expectedIno !== null && currentStat.ino > 0 && currentStat.ino !== expectedIno) {
-                return false;
-            }
-            if (currentRaw.trim() !== expectedRaw.trim()) {
-                return false;
-            }
-        }
-
-        const tombstone = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-        try {
-            await fs.promises.rename(lockPath, tombstone);
-            await fs.promises.unlink(tombstone).catch(() => {});
-            observedEmptyLockFirstSeen.delete(`${path.resolve(lockPath)}|${expectedIno ?? 'noino'}`);
-            return true;
-        } catch {
-            return false;
-        }
+        return await moveVerifiedStaleFile(lockPath, expectedRaw, expectedIno);
     } finally {
-        try {
-            const current = await fs.promises.readFile(reclaimGuardPath, 'utf8');
-            const meta = parseLockFileContent(current);
-            if (meta?.token === guard.token && meta.pid === process.pid) {
-                await fs.promises.unlink(reclaimGuardPath).catch(() => {});
-            }
-        } catch { /* ignore */ }
+        await unlinkOwnedTokenFile(reclaimGuardPath, guard.token);
     }
 }
 
@@ -2969,7 +2963,6 @@ export async function acquireFencedLockFile(
     options: AcquireLockOptions = {},
 ): Promise<FencedLockHandle> {
     const timeoutMs = options.timeoutMs ?? LOCK_ACQUIRE_TIMEOUT_MS;
-    const staleMs = options.staleMs ?? LOCK_STALE_MS;
     const checkPidAlive = options.isPidAlive ?? isPidAlive;
     const hasCustomClock = typeof options.now === 'function';
     const nowFn = options.now ?? (() => Date.now());
@@ -2990,34 +2983,33 @@ export async function acquireFencedLockFile(
     const getObservedClockMs = monotonicNowMs;
 
     const deadlineMono = getObservedClockMs() + Math.max(0, timeoutMs);
-    const observedFirstSeen = new Map<string, number>();
 
-    await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
+    await fs.promises.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
     const mode = process.platform === 'win32' ? undefined : 0o600;
     const ownerToken = crypto.randomBytes(8).toString('hex');
     let attempt = 0;
 
     const createOwnedLock = async (): Promise<FencedLockHandle> => {
-        await publishExclusiveFile(lockPath, `${process.pid}:${nowFn()}:${ownerToken}:${localHostId}\n`, ownerToken, mode);
+        const now = getEffectiveNowMs();
+        const payload = lockHeader(now, ownerToken, localHostId);
+        await publishExclusiveFile(lockPath, payload, ownerToken, mode);
+        const held = await fs.promises.stat(lockPath);
         let released = false;
         const verifyOwned = async (): Promise<boolean> => {
             if (released) { return false; }
             try {
                 const current = await fs.promises.readFile(lockPath, 'utf8');
-                const meta = parseLockFileContent(current);
-                return Boolean(meta && meta.token === ownerToken && meta.pid === process.pid);
+                const stat = await fs.promises.stat(lockPath);
+                return current === payload && stat.ino === held.ino && stat.dev === held.dev;
             } catch {
                 return false;
             }
         };
         const release = async (): Promise<void> => {
             if (released) { return; }
-            released = true;
             try {
-                // Verify we still own this lockfile before unlinking so we never remove another writer's lock.
-                const current = await fs.promises.readFile(lockPath, 'utf8');
-                const meta = parseLockFileContent(current);
-                if (meta?.token !== ownerToken || meta.pid !== process.pid) { return; }
+                if (!await verifyOwned()) { return; }
+                released = true;
             } catch {
                 return;
             }
@@ -3037,27 +3029,17 @@ export async function acquireFencedLockFile(
                 throw err;
             }
 
-            const inspection = await inspectLockStaleness(
-                lockPath,
-                staleMs,
-                checkPidAlive,
-                getEffectiveNowMs(),
-                localHostId,
-                observedFirstSeen,
-                getObservedClockMs(),
-            );
+            const inspection = await inspectLockStaleness(lockPath, checkPidAlive, localHostId);
             if (inspection.stale && await reclaimStaleLockFile(lockPath, inspection.expectedRaw, inspection.expectedIno, {
-                staleMs,
                 checkPidAlive,
                 effectiveNowMs: getEffectiveNowMs(),
                 localHostId,
-                observedFirstSeen,
-                observedNowMs: getObservedClockMs(),
             })) {
                 continue;
             }
 
             if (getObservedClockMs() >= deadlineMono) {
+                if (inspection.holderPid === null) { throw storageError('ELOCKDEFERRED'); }
                 // Active writer still holds a non-stale lock — NEVER delete it or proceed unlocked.
                 throw new DurableStateLockTimeoutError(lockPath, inspection.holderPid);
             }
@@ -3065,7 +3047,7 @@ export async function acquireFencedLockFile(
             attempt++;
             const jitter = Math.floor(Math.random() * 8);
             const remaining = Math.max(1, deadlineMono - getObservedClockMs());
-            await sleep(Math.min(5 + attempt * 5 + jitter, 50, remaining));
+            await sleep(Math.min([15, 35, 80, 180, 400][Math.min(attempt - 1, 4)] + jitter, remaining));
         }
     }
 }
@@ -3078,174 +3060,1081 @@ export async function acquireLockFile(
     return handle.release;
 }
 
+const DEFAULT_RETRY_DELAY_MS = 250;
+const MAX_RETRY_DELAY_MS = 30_000;
+const DEFAULT_MAX_RETRY_ATTEMPTS = 8;
+const FATAL_STORAGE_CODES = new Set([
+    'EUNSAFEPROJECTION', 'EV1PARITY', 'ELEGACYCONFLICT', 'EINVALIDSTATE', 'ESTORAGEUNAVAILABLE',
+    'ENAMESPACEBARRIER', 'ECONTROLBUDGET', 'EINSTALLATIONKEY', 'EROLLBACKUNAVAILABLE',
+]);
+
+interface DirtyMapsView {
+    dg: Map<string, number>;
+    da: Map<string, number>;
+    dw: Map<string, Map<string, number>>;
+    sg: Map<string, number>;
+    sw: Map<string, Map<string, number>>;
+    db: Map<string, Map<string, number>>;
+}
+
+interface DurableCore {
+    fp: string;
+    rt: string;
+    gn: number;
+    cg: Generation | null;
+    pa: number;
+    rs?: string;
+    ic: boolean;
+    cu: number;
+    sf: number;
+    tf: number;
+    sd: number;
+    td: number;
+    st: Map<string, number>;
+    li: Map<string, { kind: 'global' | 'workspace'; workspace?: string; identityBound: boolean; values: JsonMap }>;
+    lo?: AcquireLockOptions;
+    dm?: number;
+    rd: number;
+    mr: number;
+    dt: DurableStateFile;
+    bd: DurableStateFile;
+    ls: string;
+    bw: Map<string, WorkspaceBinding>;
+    m: DirtyMapsView;
+    ue: Map<string, { base: unknown; disk: unknown }>;
+    ec: boolean;
+    tm?: ReturnType<typeof setTimeout>;
+    rtm?: ReturnType<typeof setTimeout>;
+    cf: number;
+    le?: string;
+    lc?: string;
+    pv: number;
+    wv: number;
+    fi: Promise<DurableStateCommitReceipt> | null;
+    wt: Map<number, Array<(receipt: DurableStateCommitReceipt) => void>>;
+}
+
+function publicationStamp(filePath: string, root: string): string {
+    return [filePath, ...['manifest.json', 'v2-settings-overlay.json', 'control-published.json', 'receipts-a', 'receipts-b']
+        .map(name => path.join(root, name))].map(file => fileStamp(fs.statSync(file, { bigint: true, throwIfNoEntry: false }))).join(';');
+}
+
+function makeCommitReceipt(
+    committed: boolean,
+    revision: number,
+    pendingRevision: number,
+    status: 'committed' | 'pending' | 'failed',
+    retryScheduled: boolean,
+    error?: string,
+    errorCode?: string,
+): DurableStateCommitReceipt {
+    return {
+        committed,
+        revision,
+        pendingRevision,
+        status,
+        ...(error ? { error } : {}),
+        ...(errorCode ? { errorCode } : {}),
+        retryScheduled,
+    };
+}
+
+function resolveWaitersUpTo(
+    waitersMap: Map<number, Array<(receipt: DurableStateCommitReceipt) => void>>,
+    version: number,
+    receipt: DurableStateCommitReceipt,
+): void {
+    for (const [waiterVersion, waiters] of waitersMap) {
+        if (waiterVersion <= version) {
+            waitersMap.delete(waiterVersion);
+            for (const resolve of waiters) { resolve(receipt); }
+        }
+    }
+}
+
+function pruneWorkspaceMapOnEnvelope(
+    envelope: DurableStateFile,
+    boundWindows: Iterable<WorkspaceBinding>,
+    generation: number,
+    nowMs: number,
+): number {
+    if (!object(envelope.global.v2StorageMeta)) { return 0; }
+    const map = workspaceMap(envelope.global.v2StorageMeta);
+    const claimedKeys = new Set<string>();
+    for (const binding of boundWindows) {
+        if (binding.workspaceKey) { claimedKeys.add(binding.workspaceKey); }
+    }
+    const tombstones: Record<string, { deletedAtMs: number; generation: number }> = {
+        ...(map.prunedWorkspaceTombstones ?? {}),
+    };
+    let changes = 0;
+
+    for (const [tombKey, tomb] of Object.entries(tombstones)) {
+        if (nowMs - tomb.deletedAtMs > TOMBSTONE_RETENTION_AGE_MS) {
+            delete tombstones[tombKey];
+            changes++;
+        }
+    }
+
+    for (const [wsKey, entry] of Object.entries(map.workspaceIndex)) {
+        if (claimedKeys.has(wsKey) || entry.roots.length !== 1) { continue; }
+        const localPath = resolveLocalPathFromWorkspaceRoot(entry.roots[0]);
+        if (!localPath) { continue; }
+        let exists = true;
+        try {
+            fs.lstatSync(localPath);
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') { exists = false; }
+        }
+        const lastSeen = entry.lastSeenAtMs ?? nowMs;
+        const pruneWs = () => {
+            delete map.workspaceIndex[wsKey];
+            delete map.v2Workspaces[wsKey];
+            tombstones[wsKey] = { deletedAtMs: nowMs, generation };
+            changes++;
+        };
+        if (isPathUnderOsTmpDir(localPath) && nowMs - lastSeen > TMP_BUCKET_PRUNE_AGE_MS) {
+            pruneWs();
+            continue;
+        }
+        if (!exists) {
+            const missingSince = entry.missingSinceMs ?? lastSeen;
+            if (nowMs - missingSince > DELETED_WORKSPACE_PRUNE_AGE_MS) {
+                pruneWs();
+            } else if (entry.missingSinceMs === undefined) {
+                map.workspaceIndex[wsKey] = { ...entry, lastSeenAtMs: lastSeen, missingSinceMs: missingSince };
+                changes++;
+            }
+        } else if (entry.missingSinceMs !== undefined) {
+            const { missingSinceMs: _cleared, ...rest } = entry;
+            map.workspaceIndex[wsKey] = rest;
+            changes++;
+        }
+    }
+
+    if (changes > 0) {
+        const hasTombs = Object.keys(tombstones).length > 0;
+        const nextMeta: JsonMap = {
+            ...envelope.global.v2StorageMeta,
+            workspaceIndex: map.workspaceIndex,
+            v2Workspaces: map.v2Workspaces,
+            ...(hasTombs ? { prunedWorkspaceTombstones: tombstones } : {}),
+        };
+        if (!hasTombs) { delete nextMeta.prunedWorkspaceTombstones; }
+        envelope.global.v2StorageMeta = nextMeta;
+    }
+    return changes;
+}
+
+function prepareAppSettingsFieldPatch(
+    data: DurableStateFile,
+    unseenExt: Map<string, { base: unknown; disk: unknown }>,
+    dirtyAppFields: ReadonlyMap<string, number>,
+    patch: Partial<AppSettings>,
+): { fieldUpdates: Record<string, unknown>; touchedKeys: string[] } {
+    const rawUnseen = unseenExt.get('appSettings');
+    if (rawUnseen) {
+        unseenExt.delete('appSettings');
+        if (isPlainObject(rawUnseen.disk)) {
+            const currentRaw = isPlainObject(data.global.appSettings) ? deepClone(data.global.appSettings) : {};
+            for (const [k, v] of Object.entries(rawUnseen.disk)) {
+                if (!dirtyAppFields.has(k)) { currentRaw[k] = deepClone(v); }
+            }
+            data.global.appSettings = currentRaw;
+        }
+    }
+
+    const current = normalizeAppSettings(data.global.appSettings);
+    const touchedSet = new Set<string>();
+    const effectivePatch: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
+        if (v !== undefined) {
+            effectivePatch[k] = v;
+            touchedSet.add(k);
+        }
+    }
+
+    const hasCur = touchedSet.has('displayCurrency');
+    const hasFxRate = touchedSet.has('customFxRate');
+    const hasFxCur = touchedSet.has('customFxCurrency');
+    if (hasCur) {
+        const nextCurrency = normalizeCurrencyCode(effectivePatch.displayCurrency, current.displayCurrency);
+        effectivePatch.displayCurrency = nextCurrency;
+        if (!hasFxRate && !hasFxCur) {
+            const switched = switchDisplayCurrency(current, nextCurrency);
+            if (switched.customFxRate !== current.customFxRate || switched.customFxCurrency !== current.customFxCurrency) {
+                effectivePatch.customFxRate = switched.customFxRate;
+                effectivePatch.customFxCurrency = switched.customFxCurrency;
+                touchedSet.add('customFxRate');
+                touchedSet.add('customFxCurrency');
+            }
+        } else if (hasFxRate && !hasFxCur) {
+            const bound = bindCustomFxRate(nextCurrency, effectivePatch.customFxRate as number | null | undefined);
+            effectivePatch.customFxRate = bound.customFxRate;
+            effectivePatch.customFxCurrency = bound.customFxCurrency;
+            touchedSet.add('customFxCurrency');
+        }
+    } else if (hasFxRate && !hasFxCur) {
+        const bound = bindCustomFxRate(current.displayCurrency, effectivePatch.customFxRate as number | null | undefined);
+        effectivePatch.customFxRate = bound.customFxRate;
+        effectivePatch.customFxCurrency = bound.customFxCurrency;
+        touchedSet.add('customFxCurrency');
+    }
+
+    for (const [a, b] of [
+        ['activityMaxRecentSteps', 'maxRecentSteps'],
+        ['activityMaxArchives', 'maxArchives'],
+        ['statusBarShowQuotaValue', 'statusbarShowQuotaValue'],
+    ] as const) {
+        if (touchedSet.has(a) && !touchedSet.has(b)) { effectivePatch[b] = effectivePatch[a]; touchedSet.add(b); }
+        else if (touchedSet.has(b) && !touchedSet.has(a)) { effectivePatch[a] = effectivePatch[b]; touchedSet.add(a); }
+    }
+
+    if (touchedSet.has('subscriptionPlan') && effectivePatch.subscriptionPlan === 'none' && !touchedSet.has('subscriptionMonthlyFee')) {
+        effectivePatch.subscriptionMonthlyFee = null;
+        touchedSet.add('subscriptionMonthlyFee');
+    } else if (
+        touchedSet.has('subscriptionMonthlyFee')
+        && !touchedSet.has('subscriptionPlan')
+        && typeof effectivePatch.subscriptionMonthlyFee === 'number'
+        && Number.isFinite(effectivePatch.subscriptionMonthlyFee)
+        && effectivePatch.subscriptionMonthlyFee > 0
+        && current.subscriptionPlan === 'none'
+    ) {
+        const legacyPlan = typeof data.global.subscriptionPlan === 'string' ? data.global.subscriptionPlan : undefined;
+        effectivePatch.subscriptionPlan = normalizeSubscriptionPlanId(legacyPlan, effectivePatch.subscriptionMonthlyFee);
+        touchedSet.add('subscriptionPlan');
+    }
+
+    const normalizedRec = normalizeAppSettings({ ...current, ...effectivePatch }) as unknown as Record<string, unknown>;
+    const fieldUpdates: Record<string, unknown> = {};
+    for (const key of touchedSet) {
+        if (hasOwn(normalizedRec, key)) { fieldUpdates[key] = deepClone(normalizedRec[key]); }
+    }
+    return { fieldUpdates, touchedKeys: [...touchedSet].filter(k => hasOwn(fieldUpdates, k)) };
+}
+
+function inspectDiskState(
+    filePath: string,
+    root: string,
+    invalidControl: boolean,
+    minGeneration: number,
+    cachedGeneration: Generation | null,
+    onGeneration: (gen: Generation) => void,
+    bytes = readOptional(filePath),
+): DiskView {
+    if (bytes === null && invalidControl) { throw storageError('EINVALIDSTATE'); }
+    const disk: DurableStateFile = bytes ? readLegacyEnvelope(bytes) : { version: 1, global: {}, workspaces: {} };
+    const meta = disk.global.v2StorageMeta;
+    const floor = object(meta) && meta.epoch === 2 ? meta.manifestGeneration : 0;
+    if (typeof floor !== 'number' || !Number.isSafeInteger(floor) || floor < 0 || (meta !== undefined && !floor)) { throw storageError(); }
+    let overlay: Overlay | null = null;
+    let damagedOverlay = false;
+    try { overlay = unpackOverlay(readOptional(path.join(root, 'v2-settings-overlay.json'))); } catch { damagedOverlay = true; }
+    const generation = loadGeneration(root, Math.max(minGeneration, overlay?.generation ?? 0, floor ? 1 : 0), cachedGeneration);
+    if (!generation) {
+        if (damagedOverlay) { throw storageError(); }
+        if (!bytes) {
+            const pending = readOptional(path.join(root, 'manifest.g1.json'));
+            if (pending && JSON.parse(pending.toString('utf8')).sourceDigest !== digest('')) { throw storageError(); }
+        }
+        return { bytes, data: disk, disk, generation, overlay, legacyUntil: 0 };
+    }
+    onGeneration(generation);
+    const curGen = generation.receipt.generation;
+    const currentOverlay = generation.manifest.overlay;
+    if (overlay?.generation === curGen && canonical(overlay) !== canonical(currentOverlay)) { throw storageError(); }
+    let maybeKey: Buffer | undefined;
+    try { maybeKey = readInstallationKey(root); } catch { maybeKey = undefined; }
+    const restored = rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, maybeKey));
+    const diskDigest = digest(bytes ?? '');
+    const published = readOptional(path.join(root, 'control-published.json'))?.toString('utf8') === JSON.stringify(generation.receipt.checksum);
+    if (!bytes && generation.manifest.sourceDigest !== digest('')) { throw storageError('EMISSINGCONTROL'); }
+    if (!bytes || (!published && diskDigest === generation.manifest.sourceDigest) || diskDigest === currentOverlay.lastObservedEnvelopeSha256) {
+        return { bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil: currentOverlay.legacyWriterActiveUntilMs };
+    }
+    if (floor > curGen) { throw storageError('ELEGACYCONFLICT'); }
+    const input = structuredClone(disk);
+    delete input.global.v2StorageMeta;
+    const instKey = maybeKey ?? readInstallationKey(root);
+    let baseControl: JsonMap | undefined;
+    let baseFull: DurableStateFile | undefined;
+    if (floor) {
+        if (floor === curGen) {
+            baseControl = generation.manifest.control;
+            baseFull = maybeKey
+                ? structuredClone(restored)
+                : rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, instKey));
+        } else {
+            const loadedBase = loadLegacyMergeBaseGeneration(root, floor, generation);
+            if (loadedBase.manifest) {
+                baseControl = loadedBase.manifest.control;
+                if (loadedBase.shards) {
+                    baseFull = rawEnvelope(restoreWorkspaceState(loadedBase.manifest.control, loadedBase.shards, instKey));
+                }
+            }
+        }
+    }
+    if (baseControl && !deepEqual(meta, envelopeWithFence(baseControl, floor).global.v2StorageMeta)) { throw storageError('ELEGACYCONFLICT'); }
+    const sanitizedProjected = migrationProjection(input, instKey);
+    const sanitized = rawEnvelope(restoreWorkspaceState(sanitizedProjected.control, sanitizedProjected.shards, instKey));
+    verifyRollbackEnvelope(sanitizedProjected.rollback);
+    const control = baseControl && rawEnvelope(baseControl);
+    const mtimeMs = fs.statSync(filePath).mtimeMs;
+    const combined = applySettings(restored.global, sanitized.global, currentOverlay, mtimeMs);
+    const maxQuotaHistory = clampInt(sanitized.global.quotaMaxHistory ?? restored.global.quotaMaxHistory, 20, 1, 500);
+    for (const key of new Set([...Object.keys(control?.global ?? {}), ...Object.keys(sanitized.global)])) {
+        if (['appSettings', 'customModelPricing', 'languagePreference', 'v2StorageMeta'].includes(key)) { continue; }
+        const wasInSlimBase = Boolean(control && hasOwn(control.global, key) && control.global[key] !== undefined);
+        const hasIncoming = hasOwn(sanitized.global, key) && sanitized.global[key] !== undefined;
+        if (!hasIncoming && !wasInSlimBase) { continue; }
+        const value = hasIncoming ? sanitized.global[key] : undefined;
+        const fullBaseVal = baseFull?.global[key];
+        if (hasIncoming && fullBaseVal !== undefined && canonical(fullBaseVal) === canonical(value)) { continue; }
+        const merged = mergeLegacyGlobalKey(key, restored.global[key], wasInSlimBase ? (baseFull ? fullBaseVal : control?.global[key]) : undefined, value, maxQuotaHistory);
+        if (merged === undefined) { delete combined[key]; } else { combined[key] = merged; }
+    }
+    restored.global = combined;
+    restored.workspaces = mergeLegacyWorkspaces(restored.workspaces, control?.workspaces, baseFull?.workspaces, sanitized.workspaces);
+    const legacyUntil = Math.min(Date.now() + 300_000, Math.max(currentOverlay.legacyWriterActiveUntilMs, mtimeMs + 300_000));
+    return { bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil };
+}
+
+function mergeStateWithDisk(
+    diskData: DurableStateFile,
+    localSnapshot: DurableStateFile,
+    baseData: DurableStateFile,
+    targetVersion: number,
+    maps: DirtyMapsView,
+    dirtyAppOverride?: Map<string, number>,
+): DurableStateFile {
+    const merged: DurableStateFile = deepClone(diskData);
+    if (maps.dg.has('__workspacePrune__') && object(localSnapshot.global.v2StorageMeta)) {
+        merged.global.v2StorageMeta = deepClone(localSnapshot.global.v2StorageMeta);
+    }
+    if (maps.db.size) {
+        const staged = workspaceMap(localSnapshot.global.v2StorageMeta), prior = workspaceMap(baseData.global.v2StorageMeta);
+        for (const [key, fields] of maps.db) {
+            for (const [field, revision] of fields) {
+                if (revision > targetVersion) { continue; }
+                const dest = mutableWorkspaceBucket(merged.global, staged.workspaceIndex[key].roots);
+                const value = staged.v2Workspaces[key][field];
+                const baseValue = prior.v2Workspaces[key]?.[field];
+                const committed = dest[field];
+                if (field === 'monitorSnapshotState' && object(committed) && object(committed.gmConversations)) {
+                    if (!object(value)) { throw storageError('EWORKSPACEHISTORY'); }
+                    dest[field] = {
+                        ...mergeConcurrentValue(field, baseValue, committed, value) as JsonMap,
+                        gmConversations: preserveWorkspaceHistories(committed, value),
+                    };
+                } else {
+                    dest[field] = mergeConcurrentValue(field, baseValue, committed, value);
+                }
+            }
+        }
+    }
+
+    for (const [k, ver] of maps.sg) {
+        if (ver <= targetVersion && !hasOwn(merged.global, k) && hasOwn(localSnapshot.global, k)) {
+            merged.global[k] = deepClone(localSnapshot.global[k]);
+        }
+    }
+
+    const appFields = dirtyAppOverride ?? maps.da;
+    const handledAppViaFields = appFields.size > 0
+        && isPlainObject(localSnapshot.global.appSettings)
+        && [...appFields.values()].some(v => v <= targetVersion);
+    if (handledAppViaFields) {
+        const diskSettings: Record<string, unknown> = isPlainObject(merged.global.appSettings)
+            ? deepClone(merged.global.appSettings)
+            : {};
+        const localSettings = localSnapshot.global.appSettings as Record<string, unknown>;
+        let curPatched = false, fxPatched = false;
+        for (const [fieldKey, fieldVer] of appFields) {
+            if (fieldVer <= targetVersion && hasOwn(localSettings, fieldKey)) {
+                diskSettings[fieldKey] = deepClone(localSettings[fieldKey]);
+                if (fieldKey === 'displayCurrency') { curPatched = true; }
+                if (fieldKey === 'customFxRate' || fieldKey === 'customFxCurrency') { fxPatched = true; }
+            }
+        }
+        if (curPatched && !fxPatched) {
+            const reconciledFx = switchDisplayCurrency(diskSettings, diskSettings.displayCurrency);
+            diskSettings.displayCurrency = reconciledFx.displayCurrency;
+            diskSettings.customFxRate = reconciledFx.customFxRate;
+            diskSettings.customFxCurrency = reconciledFx.customFxCurrency;
+        }
+        merged.global.appSettings = diskSettings;
+    }
+
+    for (const [k, ver] of maps.dg) {
+        if (k === '__workspacePrune__' || (k === 'appSettings' && handledAppViaFields) || ver > targetVersion) { continue; }
+        if (!hasOwn(localSnapshot.global, k)) { delete merged.global[k]; continue; }
+        merged.global[k] = hasOwn(merged.global, k)
+            ? mergeConcurrentValue(k, baseData.global[k], merged.global[k], localSnapshot.global[k])
+            : deepClone(localSnapshot.global[k]);
+    }
+
+    for (const [wsKey, seededMap] of maps.sw) {
+        const localWs = localSnapshot.workspaces[wsKey];
+        if (!localWs) { continue; }
+        for (const [k, ver] of seededMap) {
+            if (ver > targetVersion || !hasOwn(localWs, k)) { continue; }
+            ensureWorkspace(merged.workspaces, wsKey);
+            if (!hasOwn(merged.workspaces[wsKey], k)) {
+                merged.workspaces[wsKey][k] = deepClone(localWs[k]);
+            }
+        }
+    }
+
+    for (const [wsKey, dirtyMap] of maps.dw) {
+        const localWs = localSnapshot.workspaces[wsKey];
+        if (!localWs) { continue; }
+        ensureWorkspace(merged.workspaces, wsKey);
+        const baseWs = hasOwn(baseData.workspaces, wsKey) ? baseData.workspaces[wsKey] : {};
+        for (const [k, ver] of dirtyMap) {
+            if (ver > targetVersion) { continue; }
+            if (!hasOwn(localWs, k)) { delete merged.workspaces[wsKey][k]; continue; }
+            merged.workspaces[wsKey][k] = hasOwn(merged.workspaces[wsKey], k)
+                ? mergeConcurrentValue(k, baseWs[k], merged.workspaces[wsKey][k], localWs[k])
+                : deepClone(localWs[k]);
+        }
+    }
+
+    return merged;
+}
+
+function reconcileInMemoryAfterMerge(
+    data: DurableStateFile,
+    merged: DurableStateFile,
+    targetVersion: number,
+    prevBaseGlobal: Record<string, unknown>,
+    maps: DirtyMapsView,
+    unseenExt: Map<string, { base: unknown; disk: unknown }>,
+): boolean {
+    let extChanged = false;
+    const pending = { ...merged, global: { ...merged.global, v2StorageMeta: deepClone(merged.global.v2StorageMeta) } };
+    const staged = workspaceMap(data.global.v2StorageMeta);
+    for (const [key, fields] of maps.db) {
+        for (const [field, revision] of fields) {
+            if (revision > targetVersion) {
+                mutableWorkspaceBucket(pending.global, staged.workspaceIndex[key].roots)[field] = staged.v2Workspaces[key][field];
+            }
+        }
+    }
+    if (pending.global.v2StorageMeta !== undefined) { data.global.v2StorageMeta = pending.global.v2StorageMeta; }
+    else { delete data.global.v2StorageMeta; }
+    for (const key of Object.keys(data.global)) {
+        if (key !== 'v2StorageMeta' && !hasOwn(merged.global, key) && (maps.dg.get(key) ?? 0) <= targetVersion) {
+            delete data.global[key];
+        }
+    }
+    for (const [k, v] of Object.entries(merged.global)) {
+        if (k === 'v2StorageMeta') { continue; }
+        const dirtyVer = maps.dg.get(k);
+        if (k === 'appSettings' && dirtyVer !== undefined && dirtyVer > targetVersion && isPlainObject(v) && isPlainObject(data.global[k])) {
+            const reconciled: Record<string, unknown> = deepClone(v);
+            const currentLocal = data.global[k] as Record<string, unknown>;
+            for (const [fieldKey, fieldVer] of maps.da) {
+                if (fieldVer > targetVersion && hasOwn(currentLocal, fieldKey)) {
+                    reconciled[fieldKey] = deepClone(currentLocal[fieldKey]);
+                }
+            }
+            if (!deepEqual(data.global[k], reconciled)) { extChanged = true; }
+            data.global[k] = reconciled;
+            continue;
+        }
+        if (dirtyVer === undefined || dirtyVer <= targetVersion) {
+            if (dirtyVer === undefined && DEEP_MERGE_OBJECT_KEYS.has(k) && !deepEqual(prevBaseGlobal[k], v)) {
+                const existing = unseenExt.get(k);
+                unseenExt.set(k, { base: existing ? existing.base : deepClone(prevBaseGlobal[k]), disk: deepClone(v) });
+            }
+            if (!hasOwn(data.global, k) || !deepEqual(data.global[k], v)) { extChanged = true; }
+            data.global[k] = deepClone(v);
+        }
+    }
+    for (const [wsKey, wsObj] of Object.entries(merged.workspaces)) {
+        ensureWorkspace(data.workspaces, wsKey);
+        const dirtyWs = maps.dw.get(wsKey);
+        for (const [k, v] of Object.entries(wsObj)) {
+            const dirtyVer = dirtyWs?.get(k);
+            if (dirtyVer === undefined || dirtyVer <= targetVersion) {
+                if (!hasOwn(data.workspaces[wsKey], k) || !deepEqual(data.workspaces[wsKey][k], v)) { extChanged = true; }
+                data.workspaces[wsKey][k] = deepClone(v);
+            }
+        }
+    }
+    return extChanged;
+}
+
+function clearDirtyMapsUpTo(maps: DirtyMapsView, version: number): void {
+    for (const outer of [maps.db, maps.dw, maps.sw]) {
+        for (const [key, inner] of outer) {
+            for (const [field, rev] of inner) { if (rev <= version) { inner.delete(field); } }
+            if (!inner.size) { outer.delete(key); }
+        }
+    }
+    for (const map of [maps.dg, maps.da, maps.sg]) {
+        for (const [k, v] of map) { if (v <= version) { map.delete(k); } }
+    }
+}
+
+function clearCoreTimers(s: DurableCore): void {
+    if (s.tm) { clearTimeout(s.tm); s.tm = undefined; }
+    if (s.rtm) { clearTimeout(s.rtm); s.rtm = undefined; }
+}
+
+function noteCoreSettings(s: DurableCore, key: string, value: unknown): void {
+    if (!['appSettings', 'languagePreference', 'customModelPricing'].includes(key)) { return; }
+    for (const [slot, time] of settingTouches({ [key]: s.dt.global[key] }, { [key]: value }, Date.now())) { s.st.set(slot, time); }
+}
+
+function readCoreForHost(s: DurableCore, before = publicationStamp(s.fp, s.rt)): DurableStateFile {
+    let data: DurableStateFile;
+    try {
+        data = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; }).data;
+        s.ic = false;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EINVALIDSTATE') { throw error; }
+        s.ic = true;
+        data = { version: 1, global: {}, workspaces: {} };
+    }
+    s.rs = publicationStamp(s.fp, s.rt) === before ? before : undefined;
+    return data;
+}
+
+function getCoreCommitStatus(s: DurableCore): DurableStateCommitReceipt {
+    if (s.pv <= s.wv) {
+        return s.ic
+            ? makeCommitReceipt(false, s.wv, s.pv, 'failed', false, undefined, 'EINVALIDSTATE')
+            : makeCommitReceipt(true, s.wv, s.pv, 'committed', false);
+    }
+    const active = Boolean(s.rtm || s.tm || s.fi);
+    const retryScheduled = Boolean(s.rtm || (s.tm && s.cf > 0));
+    return makeCommitReceipt(false, s.wv, s.pv, active ? 'pending' : 'failed', retryScheduled, s.le, s.lc);
+}
+
+function scheduleCoreSave(s: DurableCore, telemetry = false): Promise<DurableStateCommitReceipt> {
+    if (!s.rtm && s.cf > s.mr) { s.cf = 0; }
+    const version = ++s.pv;
+    const pending = new Promise<DurableStateCommitReceipt>(resolve => {
+        const waiters = s.wt.get(version) || [];
+        waiters.push(resolve);
+        s.wt.set(version, waiters);
+    });
+    if (s.rtm) { clearTimeout(s.rtm); s.rtm = undefined; }
+    if (s.tm) { clearTimeout(s.tm); }
+    const now = monotonicNowMs();
+    if (telemetry) {
+        s.tf = Math.min(s.tf, now);
+        s.td = Math.min(s.tf + 10_000, now + (s.dm ?? 3000));
+    } else {
+        s.sf = Math.min(s.sf, now);
+        s.sd = Math.min(s.sf + 500, now + (s.dm ?? 150));
+    }
+    s.tm = setTimeout(() => { s.tm = undefined; void flushCore(s); }, Math.max(0, Math.min(s.sd, s.td) - now));
+    return pending;
+}
+
+function scheduleCoreRetry(s: DurableCore): boolean {
+    if (s.pv <= s.wv || s.cu > monotonicNowMs() || FATAL_STORAGE_CODES.has(s.lc ?? '')) { return false; }
+    if (s.rtm) { return true; }
+    if (s.mr <= 0 || s.cf > s.mr) { return false; }
+    if (s.tm) { return true; }
+    const delayMs = Math.min(MAX_RETRY_DELAY_MS, Math.max(0, s.rd * Math.pow(2, Math.min(Math.max(0, s.cf - 1), 10))));
+    s.rtm = setTimeout(() => { s.rtm = undefined; void flushCore(s); }, delayMs);
+    if (typeof s.rtm.unref === 'function') { s.rtm.unref(); }
+    return true;
+}
+
+function setCoreValue(
+    s: DurableCore,
+    kind: 'global' | 'workspace',
+    key: string,
+    value: unknown,
+    workspaceKey?: string,
+    isExplicitWrite = true,
+): Promise<DurableStateCommitReceipt> {
+    const nextVersion = s.pv + 1;
+    if (isExplicitWrite) { registerLiveAccountEmailsFromValue(value); }
+    value = frozenCopy(value);
+    validWrite(value);
+    if (['__proto__', 'constructor', 'prototype', 'v2StorageMeta'].includes(key)) { throw storageError('ERESERVEDKEY'); }
+    if (kind === 'global') {
+        let effectiveValue = value;
+        if (isExplicitWrite) {
+            const unseen = s.ue.get(key);
+            if (unseen && supportedAccounting(key, value)) {
+                s.ue.delete(key);
+                effectiveValue = mergeConcurrentValue(key, unseen.base, unseen.disk, value);
+                if (!deepEqual(effectiveValue, value)) { s.ec = true; }
+            } else if (key === 'quotaCapState' && isPlainObject(effectiveValue)) {
+                effectiveValue = normalizeQuotaCapPersistedState(effectiveValue);
+            }
+        }
+        noteCoreSettings(s, key, effectiveValue);
+        s.dt.global[key] = effectiveValue;
+        if (isExplicitWrite) {
+            s.m.dg.set(key, nextVersion);
+            s.m.sg.delete(key);
+        } else if (!s.m.dg.has(key)) {
+            s.m.sg.set(key, nextVersion);
+        }
+    } else {
+        const bucketKey = workspaceKey || '__default__';
+        ensureWorkspace(s.dt.workspaces, bucketKey)[key] = value;
+        if (isExplicitWrite) {
+            let wsDirty = s.m.dw.get(bucketKey);
+            if (!wsDirty) { wsDirty = new Map(); s.m.dw.set(bucketKey, wsDirty); }
+            wsDirty.set(key, nextVersion);
+            s.m.sw.get(bucketKey)?.delete(key);
+        } else if (!s.m.dw.get(bucketKey)?.has(key)) {
+            let wsSeeded = s.m.sw.get(bucketKey);
+            if (!wsSeeded) { wsSeeded = new Map(); s.m.sw.set(bucketKey, wsSeeded); }
+            wsSeeded.set(key, nextVersion);
+        }
+    }
+    return scheduleCoreSave(s, globalTelemetry.includes(key) || key === 'monitorSnapshotState');
+}
+
+function createCoreBucket(s: DurableCore, kind: 'global' | 'workspace', workspaceKey?: string, fallback?: StateBucket): StateBucket {
+    return {
+        get: <T>(key: string, defaultValue: T): T => {
+            if (kind === 'global') { s.ue.delete(key); }
+            const bucket = workspaceKey || '__default__';
+            const source = kind === 'global' ? s.dt.global : hasOwn(s.dt.workspaces, bucket) ? s.dt.workspaces[bucket] : {};
+            if (hasOwn(source, key)) { return frozenCopy(source[key]) as T; }
+            if (s.ic || !fallback || !MEMENTO_FALLBACK_ALLOWLIST.has(key)) { return defaultValue; }
+            const fallbackValue = fallback.get<T>(key, defaultValue);
+            if (!mirrorable(key, fallbackValue)) { return defaultValue; }
+            if (!deepEqual(fallbackValue, defaultValue)) { void setCoreValue(s, kind, key, fallbackValue, workspaceKey, false); }
+            return frozenCopy(fallbackValue);
+        },
+        update: async (key: string, value: unknown): Promise<void> => {
+            const receipt = await setCoreValue(s, kind, key, value, workspaceKey, true);
+            if (receipt.committed && fallback && mirrorable(key, value)) { await fallback.update(key, value); }
+            return receipt as unknown as void;
+        },
+    };
+}
+
+async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
+    if (s.fi) { return await s.fi; }
+    if (s.pv <= s.wv) { return getCoreCommitStatus(s); }
+
+    const targetVersion = s.pv;
+    const localSnapshot = deepClone(s.dt);
+    const dirtyAppSnap = new Map(s.m.da);
+    const snapshotBaseData = deepClone(s.bd);
+    const imports = new Map(s.li);
+    const touches = new Map(s.st);
+    s.sf = s.sd = s.tf = s.td = Infinity;
+
+    s.fi = (async (): Promise<DurableStateCommitReceipt> => {
+        const locks: FencedLockHandle[] = [];
+        let writeSucceeded = false;
+        let failureMessage: string | undefined;
+        let failureCode: string | undefined;
+        try {
+            await Promise.resolve();
+            if (s.cu > monotonicNowMs()) { throw storageError('EWRITECIRCUIT'); }
+            if (s.ic) {
+                if (publicationStamp(s.fp, s.rt) === s.rs) { throw storageError('EINVALIDSTATE'); }
+                const candidate = readOptional(s.fp);
+                if (!candidate) { throw storageError('EINVALIDSTATE'); }
+                readLegacyEnvelope(candidate);
+            }
+            privateDirectory(path.dirname(s.fp));
+            privateDirectory(s.rt);
+            locks.push(await acquireFencedLockFile(path.join(s.rt, 'manifest.lock'), s.lo));
+            const initialStamp = await controlStamp(s.fp);
+            const expectedBytes = initialStamp === '-' ? null : await fs.promises.readFile(s.fp);
+            if (await controlStamp(s.fp) !== initialStamp) { throw storageError('ELOCKLOST'); }
+            const view = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; }, expectedBytes);
+            const fence: Fence = async () => {
+                for (let offset = 0; offset < locks.length; offset += 16) {
+                    if (!(await Promise.all(locks.slice(offset, offset + 16).map(lock => lock.verifyOwned()))).every(Boolean)) { throw storageError('ELOCKLOST'); }
+                }
+            };
+            const sourceFence: Fence = async () => {
+                await fence();
+                if (await controlStamp(s.fp) !== initialStamp) { throw storageError('ELOCKLOST'); }
+            };
+            const key = await installationKey(s.rt, fence);
+            const keyDigest = digest(key);
+            if (view.generation && view.generation.manifest.installationKeyDigest !== keyDigest) { throw storageError('EINSTALLATIONKEY'); }
+            for (const name of versionedAccountingKeys) {
+                if (s.m.dg.has(name) && !supportedAccounting(name, localSnapshot.global[name])) { throw storageError('EUNSAFEPROJECTION'); }
+            }
+            const rollbackFile = path.join(s.rt, 'v1-rollback.json.gz');
+            let originalRollback: JsonMap | undefined;
+            if (!view.generation) {
+                const original = migrationProjection(view.disk, key);
+                verifyRollbackEnvelope(original.rollback);
+                originalRollback = original.rollback;
+            }
+            const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion, s.m, dirtyAppSnap);
+            if (view.legacyUntil > Date.now() && view.bytes) {
+                const settings = mergePendingSettings(view.data.global, snapshotBaseData.global, localSnapshot.global, touches, fs.statSync(s.fp).mtimeMs);
+                for (const name of ['appSettings', 'languagePreference', 'customModelPricing']) {
+                    if (Object.hasOwn(settings, name)) { merged.global[name] = settings[name]; } else { delete merged.global[name]; }
+                }
+            }
+            for (const k of ['gmTrackerState', 'gmDetailedSummary', 'activityTrackerState']) {
+                if (s.m.dg.has(k) && !deepEqual(view.data.global[k], snapshotBaseData.global[k]) && !deepEqual(view.data.global[k], localSnapshot.global[k])) {
+                    merged.global[k] = mergeLegacyGlobalKey(k, view.data.global[k], snapshotBaseData.global[k], localSnapshot.global[k]);
+                }
+            }
+            const nextGen = (view.generation?.receipt.generation ?? 0) + 1;
+            const nowMsForPrune = Date.now();
+            if (!s.m.dg.has('__workspacePrune__') && nowMsForPrune - s.pa >= 60_000) {
+                s.pa = nowMsForPrune;
+                pruneWorkspaceMapOnEnvelope(merged, s.bw.values(), nextGen, nowMsForPrune);
+            }
+            const existingMeta = view.generation?.manifest.control.global;
+            const oldMeta = object(existingMeta) && object(existingMeta.v2StorageMeta) ? existingMeta.v2StorageMeta : {};
+            const swept: JsonMap = { ...(object(oldMeta.sweptMementoScopes) ? oldMeta.sweptMementoScopes : {}) };
+            for (const [scope, source] of imports) {
+                const bucket = source.kind === 'global' ? merged.global : ensureWorkspace(merged.workspaces, source.workspace!);
+                const previous = swept[scope];
+                const importedKeyDigests = object(previous) && object(previous.importedKeyDigests) ? { ...previous.importedKeyDigests } : Object.create(null);
+                let changed = false;
+                for (const [property, value] of Object.entries(source.values)) {
+                    const valueDigest = crypto.createHmac('sha256', key).update(canonical([scope, property, value])).digest('hex');
+                    if (importedKeyDigests[property] === valueDigest) { continue; }
+                    const input = source.kind === 'global'
+                        ? { version: 1, global: { [property]: value }, workspaces: {} }
+                        : { version: 1, global: {}, workspaces: { [source.workspace!]: { [property]: value } } };
+                    const mProjected = migrationProjection(input, key);
+                    verifyRollbackEnvelope(mProjected.rollback);
+                    const state = rawEnvelope(restoreWorkspaceState(mProjected.control, mProjected.shards, key));
+                    const projected = source.kind === 'global' ? state.global[property] : state.workspaces[source.workspace!]?.[property];
+                    if (projected === undefined) { throw storageError('EMEMENTOIMPORT'); }
+                    bucket[property] = source.kind === 'global'
+                        ? mergeLegacyGlobalKey(property, bucket[property], undefined, projected)
+                        : (property === 'monitorSnapshotState' && isPlainObject(bucket[property]) && isPlainObject(projected)
+                            ? mergeMonitorSnapshotStateCoexistence(undefined, undefined, bucket[property] as Record<string, unknown>, projected)
+                            : mergeLegacyDelta(bucket[property], undefined, projected));
+                    importedKeyDigests[property] = valueDigest;
+                    changed = true;
+                }
+                if (!changed) { continue; }
+                const destinations = Object.fromEntries(Object.keys(source.values).map(property => [property, digest(canonical(bucket[property] ?? null))]));
+                swept[scope] = {
+                    manifestGen: nextGen, importedKeyDigests, destinationDigests: destinations,
+                    identityBound: source.identityBound, importCommitted: true, cleanupCompleted: false,
+                    cleanupStatus: 'deferred_coexistence', sizeGateStatus: 'deferred_coexistence',
+                };
+            }
+            const projection = migrationProjection(merged, key);
+            for (const lock of rankedShardLocks([...Object.keys(projection.shards), ...Object.keys(view.generation?.shards ?? {})])) {
+                locks.push(await acquireFencedLockFile(path.join(s.rt, lock), s.lo));
+            }
+            locks.push(await acquireFencedLockFile(`${s.fp}.lock`, s.lo));
+            await sourceFence();
+            const lockedBytes = readOptional(s.fp);
+            if (expectedBytes ? !lockedBytes?.equals(expectedBytes) : lockedBytes !== null) { throw storageError('ELOCKLOST'); }
+            if (view.generation) { await repairGeneration(s.rt, view.generation, sourceFence); }
+            const control = rawEnvelope(projection.control);
+            verifyRollbackEnvelope(projection.rollback);
+            const totals = projection.totals as unknown as JsonMap;
+            if (Object.keys(swept).length) {
+                control.global.v2StorageMeta = { ...(object(control.global.v2StorageMeta) ? control.global.v2StorageMeta : {}), sweptMementoScopes: swept };
+            }
+            const restored = rawEnvelope(restoreWorkspaceState(projection.control, projection.shards, key));
+            const slimBytes = JSON.stringify(envelopeWithFence(projection.control, nextGen));
+            if (!parseStateFile(slimBytes) || Buffer.byteLength(slimBytes) > 1_500_000) { throw storageError('ECONTROLBUDGET'); }
+            const now = Date.now();
+            const live = view.legacyUntil > now;
+            const noOp = view.generation && deepEqual(restored, view.data)
+                && canonical(view.generation.manifest.control) === canonical(projection.control)
+                && canonical(view.generation.shards) === canonical(projection.shards)
+                && view.overlay?.legacyWriterActiveUntilMs === (live ? view.legacyUntil : 0)
+                && (!view.bytes || digest(view.bytes) === view.overlay.lastObservedEnvelopeSha256 || digest(view.bytes) === view.generation.manifest.sourceDigest);
+            const sourceDigest = digest(expectedBytes ?? '');
+            const sourceMeta = view.disk.global.v2StorageMeta;
+            const diskFence = object(sourceMeta) ? Number(sourceMeta.lastWriterFence) : 0;
+            const sanitizedDiskSettings = live
+                ? migrationProjection({
+                    version: 1, workspaces: {},
+                    global: Object.fromEntries(Object.entries(view.disk.global).filter(([name]) => ['languagePreference', 'appSettings', 'customModelPricing'].includes(name))),
+                }, key).rollback.global
+                : control.global;
+            if (!object(sanitizedDiskSettings)) { throw storageError('EUNSAFEPROJECTION'); }
+            const overlay = buildOverlay(nextGen, live ? sourceDigest : digest(slimBytes), live ? diskFence : nextGen,
+                sanitizedDiskSettings, control.global, view.overlay, live ? view.legacyUntil : 0, now);
+            for (const [slot, time] of touches) { overlay.fieldUpdatedAtMs[slot] = time; }
+            const stagedRollback = path.join(s.rt, 'rollback.pending.gz');
+            const validate = (currentControl: JsonMap, shards: JsonMap): void => {
+                if (canonical(restoreWorkspaceState(currentControl, shards, key)) !== canonical(restored)) { throw storageError('EV1PARITY'); }
+            };
+            const backup = originalRollback ? gzipSync(JSON.stringify(originalRollback)) : undefined;
+            let rollbackBytes = readOptional(rollbackFile);
+            if (view.generation && !rollbackBytes) {
+                const interrupted = readOptional(stagedRollback);
+                if (!interrupted || digest(interrupted) !== view.generation.manifest.rollbackDigest) { throw storageError('EROLLBACKUNAVAILABLE'); }
+                await publish(rollbackFile, [interrupted], sourceFence);
+                rollbackBytes = readOptional(rollbackFile);
+            }
+            if (view.generation && digest(rollbackBytes ?? '') !== view.generation.manifest.rollbackDigest) { throw storageError('EROLLBACKUNAVAILABLE'); }
+            if (backup && originalRollback) {
+                if (rollbackBytes && digest(rollbackBytes) !== digest(backup)) { throw storageError('EROLLBACKUNAVAILABLE'); }
+                await publish(stagedRollback, [backup], sourceFence);
+                const readBack = gunzipSync(fs.readFileSync(stagedRollback)).toString('utf8');
+                if (readBack !== JSON.stringify(originalRollback)) { throw storageError('EV1PARITY'); }
+                verifyRollbackEnvelope(JSON.parse(readBack));
+            }
+            const backupDigest = backup ? digest(backup) : view.generation?.manifest.rollbackDigest;
+            if (!backupDigest) { throw storageError('EROLLBACKUNAVAILABLE'); }
+            const generation = noOp && view.generation ? view.generation : await commitGeneration(
+                s.rt, view.generation, projection, sourceDigest, totals, sourceFence, validate,
+                backup ? Buffer.byteLength(JSON.stringify(originalRollback)) + backup.length : 0, overlay, backupDigest, keyDigest,
+            );
+            s.cg = generation;
+            s.gn = generation.receipt.generation;
+            if (backup && !rollbackBytes) {
+                await publish(rollbackFile, [backup], sourceFence);
+                if (digest(readOptional(rollbackFile) ?? '') !== generation.manifest.rollbackDigest) { throw storageError('EROLLBACKUNAVAILABLE'); }
+            }
+            const persistedOverlay = packOverlay(generation.manifest.overlay);
+            const overlayFile = path.join(s.rt, 'v2-settings-overlay.json');
+            if (readOptional(overlayFile)?.toString('utf8') !== persistedOverlay) { await publish(overlayFile, [persistedOverlay], sourceFence); }
+            const finalBytes = noOp ? JSON.stringify(envelopeWithFence(generation.manifest.control, generation.receipt.generation)) : slimBytes;
+            if (!live && view.bytes?.toString('utf8') !== finalBytes) { await publish(s.fp, [finalBytes], sourceFence); }
+            const completedFile = path.join(s.rt, 'control-published.json');
+            const completed = JSON.stringify(generation.receipt.checksum);
+            if (readOptional(completedFile)?.toString('utf8') !== completed) { await publish(completedFile, [completed], fence); }
+            await fs.promises.rm(stagedRollback, { force: true });
+            await retireGenerations(s.rt, generation, fence);
+            const stamp = publicationStamp(s.fp, s.rt);
+            const observed = readOptional(s.fp);
+            if (live ? !expectedBytes?.equals(observed ?? Buffer.alloc(0)) : observed?.toString('utf8') !== finalBytes) { throw storageError('ELOCKLOST'); }
+            await fence();
+            if (publicationStamp(s.fp, s.rt) !== stamp) { throw storageError('ELOCKLOST'); }
+            const prevBaseGlobal = s.bd.global;
+            s.bd = frozenCopy(restored);
+            s.ls = JSON.stringify(restored);
+            if (reconcileInMemoryAfterMerge(s.dt, restored, targetVersion, prevBaseGlobal, s.m, s.ue)) { s.ec = true; }
+            for (const [scope, source] of imports) { if (s.li.get(scope) === source) { s.li.delete(scope); } }
+            for (const [slot, time] of touches) { if (s.st.get(slot) === time) { s.st.delete(slot); } }
+            clearDirtyMapsUpTo(s.m, targetVersion);
+            s.ic = false;
+            s.rs = stamp;
+            writeSucceeded = true;
+        } catch (err) {
+            failureCode = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+                ? (err as { code: string }).code
+                : undefined;
+            if (['ENOSPC', 'EROFS', 'EDQUOT'].includes(failureCode ?? '')) { s.cu = monotonicNowMs() + 300_000; }
+            if (failureCode === 'EINVALIDSTATE') { s.ic = true; }
+            failureMessage = 'Durable state not committed';
+            console.warn('[Antigravity Context Monitor] Durable state not committed:', failureCode ?? 'ESTORAGEUNAVAILABLE');
+        } finally {
+            for (const lock of locks.reverse()) { await lock.release(); }
+        }
+
+        let receipt: DurableStateCommitReceipt;
+        if (writeSucceeded) {
+            s.cf = 0;
+            s.le = undefined;
+            s.lc = undefined;
+            s.wv = Math.max(s.wv, targetVersion);
+            receipt = makeCommitReceipt(true, s.wv, s.pv, 'committed', false);
+            resolveWaitersUpTo(s.wt, s.wv, receipt);
+            s.fi = null;
+            if (!s.tm && s.pv > s.wv) { void flushCore(s); }
+        } else {
+            s.cf += 1;
+            s.le = failureMessage || 'Durable state persistence failed';
+            s.lc = failureCode;
+            s.fi = null;
+            const retryScheduled = scheduleCoreRetry(s);
+            receipt = makeCommitReceipt(false, s.wv, s.pv, retryScheduled ? 'pending' : 'failed', retryScheduled, s.le, s.lc);
+            if (!retryScheduled) { resolveWaitersUpTo(s.wt, targetVersion, receipt); }
+        }
+        return receipt;
+    })();
+
+    return await s.fi;
+}
+
 export class DurableState {
-    private static readonly SAVE_DEBOUNCE_MS = 250;
-    private static readonly DEFAULT_RETRY_DELAY_MS = 250;
-    private static readonly MAX_RETRY_DELAY_MS = 30_000;
-    private static readonly DEFAULT_MAX_RETRY_ATTEMPTS = 8;
-    private readonly _filePath: string;
-    private readonly _lockOptions?: AcquireLockOptions;
-    private readonly _debounceMs: number;
-    private readonly _retryDelayMs: number;
-    private readonly _maxRetryAttempts: number;
-    private _data: DurableStateFile;
-    private _baseData: DurableStateFile;
-    private _lastSerialized: string;
-    private _lastKnownMtimeMs: number | null = null;
-    private _lastKnownSize: number | null = null;
-    private _lastKnownIno: number | null = null;
-    private _dirtyGlobalKeys = new Map<string, number>();
-    /** Per-field version tracking for atomic field-level `appSettings` patching. */
-    private _dirtyAppSettingsFields = new Map<string, number>();
-    private _dirtyWorkspaceKeys = new Map<string, Map<string, number>>();
-    private _seededGlobalKeys = new Map<string, number>();
-    private _seededWorkspaceKeys = new Map<string, Map<string, number>>();
-    /**
-     * Tracks mergeable object-map keys that were updated on disk by another process
-     * during an earlier flush/reload, before local callers re-read them via `get()`.
-     * Prevents a subsequent write from a stale in-memory store (e.g. PricingStore /
-     * DailyLedger) from silently clobbering entries added by the peer process.
-     */
-    private _unseenExternalGlobal = new Map<string, { base: unknown; disk: unknown }>();
-    private _hasUnnotifiedExternalChanges = false;
-    private _saveTimer: ReturnType<typeof setTimeout> | undefined;
-    private _retryTimer: ReturnType<typeof setTimeout> | undefined;
-    private _consecutiveFailures = 0;
-    private _lastError: string | undefined;
-    private _lastErrorCode: string | undefined;
-    private _pendingVersion = 0;
-    private _writtenVersion = 0;
-    private _flushInFlight: Promise<DurableStateCommitReceipt> | null = null;
-    private _waiters = new Map<number, Array<(receipt: DurableStateCommitReceipt) => void>>();
+    private readonly _s: DurableCore;
 
     constructor(filePath: string = getDefaultStateFilePath(), options?: DurableStateOptions) {
-        this._filePath = filePath;
-        this._lockOptions = options?.lockOptions;
-        this._debounceMs = typeof options?.debounceMs === 'number' && Number.isFinite(options.debounceMs) && options.debounceMs >= 0
-            ? Math.floor(options.debounceMs)
-            : DurableState.SAVE_DEBOUNCE_MS;
-        this._retryDelayMs = typeof options?.retryDelayMs === 'number' && Number.isFinite(options.retryDelayMs) && options.retryDelayMs >= 0
-            ? Math.floor(options.retryDelayMs)
-            : DurableState.DEFAULT_RETRY_DELAY_MS;
-        this._maxRetryAttempts = typeof options?.maxRetryAttempts === 'number' && Number.isFinite(options.maxRetryAttempts) && options.maxRetryAttempts >= 0
-            ? Math.floor(options.maxRetryAttempts)
-            : DurableState.DEFAULT_MAX_RETRY_ATTEMPTS;
-        this._data = this._load();
-        this._baseData = deepClone(this._data);
-        this._lastSerialized = this._serialize(this._data);
+        const s: DurableCore = {
+            fp: filePath,
+            rt: path.join(path.dirname(filePath), path.basename(filePath) === 'state-v1.json' ? 'telemetry-v2' : `telemetry-v2-${encodeShardId(path.basename(filePath))}`),
+            gn: 0,
+            cg: null,
+            pa: 0,
+            ic: false,
+            cu: 0,
+            sf: Infinity,
+            tf: Infinity,
+            sd: Infinity,
+            td: Infinity,
+            st: new Map(),
+            li: new Map(),
+            lo: options?.lockOptions,
+            dm: typeof options?.debounceMs === 'number' && Number.isFinite(options.debounceMs) && options.debounceMs >= 0 ? Math.floor(options.debounceMs) : undefined,
+            rd: typeof options?.retryDelayMs === 'number' && Number.isFinite(options.retryDelayMs) && options.retryDelayMs >= 0 ? Math.floor(options.retryDelayMs) : DEFAULT_RETRY_DELAY_MS,
+            mr: typeof options?.maxRetryAttempts === 'number' && Number.isFinite(options.maxRetryAttempts) && options.maxRetryAttempts >= 0 ? Math.floor(options.maxRetryAttempts) : DEFAULT_MAX_RETRY_ATTEMPTS,
+            dt: { version: 1, global: {}, workspaces: {} },
+            bd: { version: 1, global: {}, workspaces: {} },
+            ls: '',
+            bw: new Map(),
+            m: { dg: new Map(), da: new Map(), dw: new Map(), sg: new Map(), sw: new Map(), db: new Map() },
+            ue: new Map(),
+            ec: false,
+            cf: 0,
+            pv: 0,
+            wv: 0,
+            fi: null,
+            wt: new Map(),
+        };
+        s.dt = readCoreForHost(s);
+        s.bd = frozenCopy(s.dt);
+        s.ls = JSON.stringify(s.dt);
+        this._s = s;
     }
 
-    globalBucket(fallback?: StateBucket): StateBucket {
-        return this._createBucket('global', undefined, fallback);
+    globalBucket(fallback?: StateBucket, identity?: MementoScopeIdentity): StateBucket {
+        if (fallback) { this.reconcileMementoBeforeSweep('global', fallback, undefined, identity); }
+        return createCoreBucket(this._s, 'global', undefined, fallback);
     }
 
-    workspaceBucket(workspaceKey: string, fallback?: StateBucket): StateBucket {
-        return this._createBucket('workspace', workspaceKey, fallback);
+    workspaceBucket(workspaceKey: string, fallback?: StateBucket, identity?: MementoScopeIdentity): StateBucket {
+        if (fallback) { this.reconcileMementoBeforeSweep('workspace', fallback, workspaceKey, identity); }
+        return createCoreBucket(this._s, 'workspace', workspaceKey, fallback);
     }
 
-    /** Read normalized v1.18.0+ `global.appSettings` with safe backward-compatible defaults. */
+    bindWorkspace(uris: readonly string[], stamp: WindowWorkspaceStamp, options?: NormalizeWorkspaceUriOptions): BoundWorkspaceBucket {
+        const s = this._s;
+        const { windowId, workspaceGeneration } = stamp;
+        const previous = s.bw.get(windowId);
+        if (typeof windowId !== 'string' || !windowId.trim() || !Number.isSafeInteger(workspaceGeneration) || workspaceGeneration <= (previous?.workspaceGeneration ?? 0)) {
+            throw storageError('ESTALEWORKSPACE');
+        }
+        const roots = canonicalWorkspaceRoots(uris, options);
+        const workspaceKey = roots.length ? workspaceKeyForRoots(roots) : null;
+        const scope = Object.freeze({ roots, workspaceKey, windowId, workspaceGeneration });
+        s.bw.set(windowId, scope);
+        const current = () => s.bw.get(windowId) === scope;
+        const read = (): JsonMap | undefined => {
+            if (!workspaceKey || !current()) { return undefined; }
+            const map = workspaceMap(s.dt.global.v2StorageMeta);
+            if (Object.hasOwn(map.workspaceIndex, workspaceKey)) {
+                if (!deepEqual(map.workspaceIndex[workspaceKey].roots, roots)) { throw storageError('EWORKSPACEIDENTITY'); }
+                return map.v2Workspaces[workspaceKey];
+            }
+            return undefined;
+        };
+        const updateWithReceipt = async (key: string, value: unknown) => {
+            if (!current()) { throw storageError('ESTALEWORKSPACE'); }
+            if (!workspaceKey) { throw storageError('EUNBOUNDWORKSPACE'); }
+            if (!['monitorSnapshotState', 'lastKnownModel', 'pinnedConversationId', 'lockToMainAgent'].includes(key)) { throw storageError('ERESERVEDKEY'); }
+            const owned = frozenCopy(value);
+            validWrite(owned);
+            const bucket = mutableWorkspaceBucket(s.dt.global, roots);
+            const dirty = s.m.db.get(workspaceKey) ?? new Map<string, number>();
+            s.m.db.set(workspaceKey, dirty);
+            bucket[key] = owned;
+            dirty.set(key, s.pv + 1);
+            return scheduleCoreSave(s, key === 'monitorSnapshotState');
+        };
+        return {
+            scope,
+            updateWithReceipt,
+            get: <T>(key: string, fallback: T): T => {
+                const source = read();
+                return source && hasOwn(source, key) ? frozenCopy(source[key]) as T : fallback;
+            },
+            update: async (key, value) => { await updateWithReceipt(key, value); },
+        };
+    }
+
+    pruneWorkspaces(nowMs = Date.now()): number {
+        const s = this._s;
+        const changed = pruneWorkspaceMapOnEnvelope(s.dt, s.bw.values(), Math.max(1, s.gn || 1), nowMs);
+        if (changed > 0) {
+            s.m.dg.set('__workspacePrune__', s.pv + 1);
+            void scheduleCoreSave(s, true);
+        }
+        return changed;
+    }
+
+    reconcileMementoBeforeSweep(kind: 'global' | 'workspace', fallback: StateBucket, workspace?: string, identity?: MementoScopeIdentity): void {
+        const values: JsonMap = Object.create(null);
+        for (const key of kind === 'global' ? globalTelemetry : ['monitorSnapshotState']) {
+            const value = fallback.get<unknown>(key, undefined);
+            if (value !== undefined) { values[key] = frozenCopy(value); }
+        }
+        if (!Object.keys(values).length) { return; }
+        if (identity && (!identity.databaseIdentity || !identity.extensionRowKey)) { throw storageError('EMEMENTOIDENTITY'); }
+        const scope = digest(canonical([kind, workspace ?? null, identity?.databaseIdentity ?? null, identity?.extensionRowKey ?? null]));
+        this._s.li.set(scope, { kind, workspace, values, identityBound: !!identity });
+        void scheduleCoreSave(this._s, true);
+    }
+
     getAppSettings(): AppSettings {
         return normalizeAppSettings(this.globalBucket().get<unknown>('appSettings', null));
     }
 
-    /** Read schema-normalized v1.18.4 `global.quotaCapState` with safe empty defaults. */
     getQuotaCapState(): QuotaCapPersistedState {
         return normalizeQuotaCapPersistedState(
             this.globalBucket().get<QuotaCapPersistedState | Record<string, unknown> | null>('quotaCapState', null),
         );
     }
 
-    /** Normalize, 3-way merge against concurrent disk updates, and persist `global.quotaCapState`. */
-    async updateQuotaCapState(
-        state: QuotaCapPersistedState | Record<string, unknown>,
-    ): Promise<QuotaCapPersistedState> {
-        const { state: persisted } = await this.updateQuotaCapStateWithReceipt(state);
-        return persisted;
+    async updateQuotaCapState(state: QuotaCapPersistedState | Record<string, unknown>): Promise<QuotaCapPersistedState> {
+        return (await this.updateQuotaCapStateWithReceipt(state)).state;
     }
 
-    /** Normalize, 3-way merge against concurrent disk updates, and persist `global.quotaCapState` with commit receipt. */
     async updateQuotaCapStateWithReceipt(
         state: QuotaCapPersistedState | Record<string, unknown>,
     ): Promise<{ state: QuotaCapPersistedState; receipt: DurableStateCommitReceipt }> {
+        const s = this._s;
         const normalized = normalizeQuotaCapPersistedState(state);
-        if (!this._unseenExternalGlobal.has('quotaCapState') && this._dirtyGlobalKeys.has('quotaCapState')) {
+        if (!s.ue.has('quotaCapState') && s.m.dg.has('quotaCapState')) {
             const baseNorm = normalizeQuotaCapPersistedState(
-                isPlainObject(this._baseData.global.quotaCapState)
-                    ? this._baseData.global.quotaCapState
-                    : null,
+                isPlainObject(s.bd.global.quotaCapState) ? s.bd.global.quotaCapState : null,
             );
             if (deepEqual(normalized, baseNorm)) {
-                // Fast non-writing dirty-clear rollback is ONLY safe when no in-flight flush has
-                // already snapshotted the dirty revision (#R3.11a).
-                if (!this._flushInFlight) {
-                    if (hasOwn(this._baseData.global, 'quotaCapState')) {
-                        this._data.global.quotaCapState = deepClone(this._baseData.global.quotaCapState);
+                if (!s.fi) {
+                    if (hasOwn(s.bd.global, 'quotaCapState')) {
+                        s.dt.global.quotaCapState = deepClone(s.bd.global.quotaCapState);
                     } else {
-                        delete this._data.global.quotaCapState;
+                        delete s.dt.global.quotaCapState;
                     }
-                    this._dirtyGlobalKeys.delete('quotaCapState');
-                    const hasRemainingDirty = this._dirtyGlobalKeys.size > 0
-                        || this._seededGlobalKeys.size > 0
-                        || [...this._dirtyWorkspaceKeys.values()].some(m => m.size > 0)
-                        || [...this._seededWorkspaceKeys.values()].some(m => m.size > 0);
+                    s.m.dg.delete('quotaCapState');
+                    const hasRemainingDirty = s.m.dg.size > 0 || s.m.db.size > 0 || s.m.sg.size > 0
+                        || [...s.m.dw.values()].some(m => m.size > 0) || [...s.m.sw.values()].some(m => m.size > 0);
                     if (!hasRemainingDirty) {
-                        if (this._saveTimer) {
-                            clearTimeout(this._saveTimer);
-                            this._saveTimer = undefined;
+                        clearCoreTimers(s);
+                        s.cf = 0;
+                        if (s.wt.size > 0) {
+                            resolveWaitersUpTo(s.wt, s.pv, makeCommitReceipt(false, s.wv, s.wv, 'failed', false, s.le, s.lc));
                         }
-                        if (this._retryTimer) {
-                            clearTimeout(this._retryTimer);
-                            this._retryTimer = undefined;
-                        }
-                        this._consecutiveFailures = 0;
-                        if (this._waiters.size > 0) {
-                            this._resolveWaitersUpTo(this._pendingVersion, {
-                                committed: false,
-                                revision: this._writtenVersion,
-                                pendingRevision: this._writtenVersion,
-                                status: 'failed',
-                                ...(this._lastError ? { error: this._lastError } : {}),
-                                ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
-                                retryScheduled: false,
-                            });
-                        }
-                        this._pendingVersion = this._writtenVersion;
+                        s.pv = s.wv;
                     }
-                    return {
-                        state: this.getQuotaCapState(),
-                        receipt: {
-                            committed: true,
-                            revision: this._writtenVersion,
-                            pendingRevision: this._pendingVersion,
-                            status: 'committed',
-                            retryScheduled: false,
-                        },
-                    };
+                    return { state: this.getQuotaCapState(), receipt: makeCommitReceipt(true, s.wv, s.pv, 'committed', false) };
                 }
-                // An in-flight flush already snapshotted the dirty revision: stage the restored state
-                // as a newer revision and flush immediately so disk never retains the rolled-back value (#R3.11a).
                 void this.updateGlobalWithReceipt('quotaCapState', normalized);
-                const flushed = await this.flush();
-                return { state: this.getQuotaCapState(), receipt: flushed };
+                return { state: this.getQuotaCapState(), receipt: await this.flush() };
             }
         }
         const receipt = await this.updateGlobalWithReceipt('quotaCapState', normalized);
         return { state: this.getQuotaCapState(), receipt };
     }
 
-    /**
-     * Resolve legacy top-level `global.lockToMainAgent` migration state once.
-     * Once `appSettings.legacyLockMigrated === true`, the legacy top-level key is
-     * permanently ignored so stale legacy values can never override `appSettings`.
-     */
     resolveMigratedLegacyLock(): { lockToMainAgent: boolean; needsMigrationPersist: boolean } {
-        const rawSettings = this._data.global.appSettings;
+        const rawSettings = this._s.dt.global.appSettings;
         const normalized = normalizeAppSettings(rawSettings);
         if (normalized.legacyLockMigrated) {
             return { lockToMainAgent: normalized.lockToMainAgent, needsMigrationPersist: false };
         }
         const hasExplicitSettingLock = isPlainObject(rawSettings) && typeof rawSettings.lockToMainAgent === 'boolean';
-        const legacyTopLevel = this._data.global.lockToMainAgent;
+        const legacyTopLevel = this._s.dt.global.lockToMainAgent;
         const hasLegacyTopLevel = typeof legacyTopLevel === 'boolean';
         if (hasExplicitSettingLock) {
             return { lockToMainAgent: normalized.lockToMainAgent, needsMigrationPersist: hasLegacyTopLevel };
@@ -3256,946 +4145,126 @@ export class DurableState {
         return { lockToMainAgent: normalized.lockToMainAgent, needsMigrationPersist: false };
     }
 
-    /**
-     * Perform single-time migration from legacy top-level `global.lockToMainAgent`
-     * into `appSettings.{lockToMainAgent, legacyLockMigrated: true}` using atomic
-     * field-level patching.
-     */
-    async migrateLegacyLockOnce(): Promise<{
-        settings: AppSettings;
-        migrated: boolean;
-        receipt: DurableStateCommitReceipt;
-    }> {
+    async migrateLegacyLockOnce(): Promise<{ settings: AppSettings; migrated: boolean; receipt: DurableStateCommitReceipt }> {
         this.reloadIfChanged();
         const { lockToMainAgent, needsMigrationPersist } = this.resolveMigratedLegacyLock();
         if (!needsMigrationPersist) {
-            return {
-                settings: this.getAppSettings(),
-                migrated: false,
-                receipt: this.getCommitStatus(),
-            };
+            return { settings: this.getAppSettings(), migrated: false, receipt: this.getCommitStatus() };
         }
-        const { settings, receipt } = await this.patchAppSettingsWithReceipt({
-            lockToMainAgent,
-            legacyLockMigrated: true,
-        });
+        const { settings, receipt } = await this.patchAppSettingsWithReceipt({ lockToMainAgent, legacyLockMigrated: true });
         return { settings, migrated: true, receipt };
     }
 
-    /**
-     * Prepare a field-level patch against current `appSettings` without clobbering
-     * untouched fields written concurrently by another host (App <-> IDE).
-     */
-    private _prepareAppSettingsFieldPatch(
-        patch: Partial<AppSettings>,
-    ): { fieldUpdates: Record<string, unknown>; mergedNormalized: AppSettings; touchedKeys: string[] } {
-        const rawUnseen = this._unseenExternalGlobal.get('appSettings');
-        if (rawUnseen) {
-            this._unseenExternalGlobal.delete('appSettings');
-            if (isPlainObject(rawUnseen.disk)) {
-                const currentRaw = isPlainObject(this._data.global.appSettings)
-                    ? deepClone(this._data.global.appSettings)
-                    : {};
-                for (const [k, v] of Object.entries(rawUnseen.disk)) {
-                    if (!this._dirtyAppSettingsFields.has(k)) {
-                        currentRaw[k] = deepClone(v);
-                    }
-                }
-                this._data.global.appSettings = currentRaw;
-            }
-        }
-
-        const current = normalizeAppSettings(this._data.global.appSettings);
-        const touchedSet = new Set<string>();
-        const effectivePatch: Record<string, unknown> = {};
-
-        for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
-            if (v !== undefined) {
-                effectivePatch[k] = v;
-                touchedSet.add(k);
-            }
-        }
-
-        // Coupled currency <-> customFxCurrency invariants
-        const hasDisplayCurrencyPatch = touchedSet.has('displayCurrency');
-        const hasCustomFxRatePatch = touchedSet.has('customFxRate');
-        const hasCustomFxCurrencyPatch = touchedSet.has('customFxCurrency');
-
-        if (hasDisplayCurrencyPatch) {
-            const nextCurrency = normalizeCurrencyCode(effectivePatch.displayCurrency, current.displayCurrency);
-            effectivePatch.displayCurrency = nextCurrency;
-            if (!hasCustomFxRatePatch && !hasCustomFxCurrencyPatch) {
-                const switched = switchDisplayCurrency(current, nextCurrency);
-                if (switched.customFxRate !== current.customFxRate || switched.customFxCurrency !== current.customFxCurrency) {
-                    effectivePatch.customFxRate = switched.customFxRate;
-                    effectivePatch.customFxCurrency = switched.customFxCurrency;
-                    touchedSet.add('customFxRate');
-                    touchedSet.add('customFxCurrency');
-                }
-            } else if (hasCustomFxRatePatch && !hasCustomFxCurrencyPatch) {
-                const bound = bindCustomFxRate(
-                    nextCurrency,
-                    effectivePatch.customFxRate as number | null | undefined,
-                );
-                effectivePatch.customFxRate = bound.customFxRate;
-                effectivePatch.customFxCurrency = bound.customFxCurrency;
-                touchedSet.add('customFxCurrency');
-            }
-        } else if (hasCustomFxRatePatch && !hasCustomFxCurrencyPatch) {
-            const bound = bindCustomFxRate(
-                current.displayCurrency,
-                effectivePatch.customFxRate as number | null | undefined,
-            );
-            effectivePatch.customFxRate = bound.customFxRate;
-            effectivePatch.customFxCurrency = bound.customFxCurrency;
-            touchedSet.add('customFxCurrency');
-        }
-
-        // Keep aliased activity limits synchronized when either alias is patched
-        if (touchedSet.has('activityMaxRecentSteps') && !touchedSet.has('maxRecentSteps')) {
-            effectivePatch.maxRecentSteps = effectivePatch.activityMaxRecentSteps;
-            touchedSet.add('maxRecentSteps');
-        } else if (touchedSet.has('maxRecentSteps') && !touchedSet.has('activityMaxRecentSteps')) {
-            effectivePatch.activityMaxRecentSteps = effectivePatch.maxRecentSteps;
-            touchedSet.add('activityMaxRecentSteps');
-        }
-        if (touchedSet.has('activityMaxArchives') && !touchedSet.has('maxArchives')) {
-            effectivePatch.maxArchives = effectivePatch.activityMaxArchives;
-            touchedSet.add('maxArchives');
-        } else if (touchedSet.has('maxArchives') && !touchedSet.has('activityMaxArchives')) {
-            effectivePatch.activityMaxArchives = effectivePatch.maxArchives;
-            touchedSet.add('activityMaxArchives');
-        }
-        if (touchedSet.has('statusBarShowQuotaValue') && !touchedSet.has('statusbarShowQuotaValue')) {
-            effectivePatch.statusbarShowQuotaValue = effectivePatch.statusBarShowQuotaValue;
-            touchedSet.add('statusbarShowQuotaValue');
-        } else if (touchedSet.has('statusbarShowQuotaValue') && !touchedSet.has('statusBarShowQuotaValue')) {
-            effectivePatch.statusBarShowQuotaValue = effectivePatch.statusbarShowQuotaValue;
-            touchedSet.add('statusBarShowQuotaValue');
-        }
-
-        // Clearing subscription plan to 'none' also clears monthly fee unless explicitly supplied;
-        // conversely, setting a positive monthly fee while plan is 'none' infers the matching plan/custom.
-        if (touchedSet.has('subscriptionPlan') && effectivePatch.subscriptionPlan === 'none' && !touchedSet.has('subscriptionMonthlyFee')) {
-            effectivePatch.subscriptionMonthlyFee = null;
-            touchedSet.add('subscriptionMonthlyFee');
-        } else if (
-            touchedSet.has('subscriptionMonthlyFee')
-            && !touchedSet.has('subscriptionPlan')
-            && typeof effectivePatch.subscriptionMonthlyFee === 'number'
-            && Number.isFinite(effectivePatch.subscriptionMonthlyFee)
-            && effectivePatch.subscriptionMonthlyFee > 0
-            && current.subscriptionPlan === 'none'
-        ) {
-            const legacyPlan = typeof this._data.global.subscriptionPlan === 'string'
-                ? this._data.global.subscriptionPlan
-                : undefined;
-            effectivePatch.subscriptionPlan = normalizeSubscriptionPlanId(legacyPlan, effectivePatch.subscriptionMonthlyFee);
-            touchedSet.add('subscriptionPlan');
-        }
-
-        const mergedNormalized = normalizeAppSettings({ ...current, ...effectivePatch });
-        const normalizedRec = mergedNormalized as unknown as Record<string, unknown>;
-        const fieldUpdates: Record<string, unknown> = {};
-        for (const key of touchedSet) {
-            if (hasOwn(normalizedRec, key)) {
-                fieldUpdates[key] = deepClone(normalizedRec[key]);
-            }
-        }
-
-        return {
-            fieldUpdates,
-            mergedNormalized,
-            touchedKeys: [...touchedSet].filter((k) => hasOwn(fieldUpdates, k)),
-        };
-    }
-
-    /**
-     * Atomically merge ONLY the patched fields into `global.appSettings` against the
-     * latest disk and in-memory state so concurrent App currency edits and IDE basis
-     * edits never overwrite each other.
-     */
     async patchAppSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-        const { settings } = await this.patchAppSettingsWithReceipt(patch);
-        return settings;
+        return (await this.patchAppSettingsWithReceipt(patch)).settings;
     }
 
-    /**
-     * Atomically merge ONLY the patched fields into `global.appSettings`, returning
-     * both the merged normalized `AppSettings` and the real disk commit receipt.
-     */
     async patchAppSettingsWithReceipt(
         patch: Partial<AppSettings>,
     ): Promise<{ settings: AppSettings; receipt: DurableStateCommitReceipt }> {
+        const s = this._s;
         this.reloadIfChanged();
-        const { fieldUpdates, touchedKeys } = this._prepareAppSettingsFieldPatch(patch);
+        const { fieldUpdates, touchedKeys } = prepareAppSettingsFieldPatch(s.dt, s.ue, s.m.da, patch);
         if (touchedKeys.length === 0) {
             return { settings: this.getAppSettings(), receipt: this.getCommitStatus() };
         }
-
-        const nextVersion = this._pendingVersion + 1;
-        const baseRaw = isPlainObject(this._data.global.appSettings)
-            ? deepClone(this._data.global.appSettings)
-            : {};
+        const nextVersion = s.pv + 1;
+        const baseRaw = isPlainObject(s.dt.global.appSettings) ? deepClone(s.dt.global.appSettings) : {};
         for (const key of touchedKeys) {
             baseRaw[key] = deepClone(fieldUpdates[key]);
-            this._dirtyAppSettingsFields.set(key, nextVersion);
+            s.m.da.set(key, nextVersion);
         }
-        this._data.global.appSettings = baseRaw;
-        this._dirtyGlobalKeys.set('appSettings', nextVersion);
-        this._seededGlobalKeys.delete('appSettings');
-
-        const receipt = await this._scheduleSave();
-        return { settings: this.getAppSettings(), receipt };
+        noteCoreSettings(s, 'appSettings', baseRaw);
+        s.dt.global.appSettings = baseRaw;
+        s.m.dg.set('appSettings', nextVersion);
+        s.m.sg.delete('appSettings');
+        return { settings: this.getAppSettings(), receipt: await scheduleCoreSave(s) };
     }
 
-    /** Merge and persist a partial update into `global.appSettings` (field-level atomic across App & IDE). */
     async updateAppSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
         return this.patchAppSettings(patch);
     }
 
-    /** Merge and persist `global.appSettings`, returning both normalized settings and the real disk commit receipt. */
     async updateAppSettingsWithReceipt(
         patch: Partial<AppSettings>,
     ): Promise<{ settings: AppSettings; receipt: DurableStateCommitReceipt }> {
         return this.patchAppSettingsWithReceipt(patch);
     }
 
-    /** Stage and await a global key write, returning a real commit receipt (never falsely reporting committed on write failure). */
     updateGlobalWithReceipt(key: string, value: unknown): Promise<DurableStateCommitReceipt> {
-        return this._set('global', key, value, undefined, true);
+        return setCoreValue(this._s, 'global', key, value, undefined, true);
     }
 
-    /** Stage and await a workspace key write, returning a real commit receipt. */
     updateWorkspaceWithReceipt(workspaceKey: string, key: string, value: unknown): Promise<DurableStateCommitReceipt> {
-        return this._set('workspace', key, value, workspaceKey, true);
+        return setCoreValue(this._s, 'workspace', key, value, workspaceKey, true);
     }
 
-    /** Inspect current commit state without triggering I/O. */
-    getCommitStatus(): DurableStateCommitReceipt {
-        const pending = this._pendingVersion > this._writtenVersion;
-        if (!pending) {
-            return {
-                committed: true,
-                revision: this._writtenVersion,
-                pendingRevision: this._pendingVersion,
-                status: 'committed',
-                retryScheduled: false,
-            };
-        }
-        const retryScheduled = Boolean(this._retryTimer || this._saveTimer || this._flushInFlight);
-        return {
-            committed: false,
-            revision: this._writtenVersion,
-            pendingRevision: this._pendingVersion,
-            status: retryScheduled ? 'pending' : 'failed',
-            ...(this._lastError ? { error: this._lastError } : {}),
-            ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
-            retryScheduled: Boolean(this._retryTimer || (this._saveTimer && this._consecutiveFailures > 0)),
-        };
-    }
+    getCommitStatus(): DurableStateCommitReceipt { return getCoreCommitStatus(this._s); }
 
-    /**
-     * Wait until `targetRevision` (defaults to current staged `_pendingVersion`) is durably committed
-     * to disk, or until retries are exhausted / `dispose()` is called.
-     * NEVER resolves as committed when disk persistence failed.
-     */
-    waitForCommit(targetRevision = this._pendingVersion): Promise<DurableStateCommitReceipt> {
+    waitForCommit(targetRevision = this._s.pv): Promise<DurableStateCommitReceipt> {
+        const s = this._s;
         const target = Math.max(0, Math.floor(targetRevision));
-        if (this._writtenVersion >= target) {
-            return Promise.resolve({
-                committed: true,
-                revision: this._writtenVersion,
-                pendingRevision: this._pendingVersion,
-                status: 'committed',
-                retryScheduled: false,
-            });
+        if (s.wv >= target) {
+            return Promise.resolve(s.ic ? getCoreCommitStatus(s) : makeCommitReceipt(true, s.wv, s.pv, 'committed', false));
         }
-        if (!this._flushInFlight && !this._saveTimer && !this._retryTimer && this._consecutiveFailures > this._maxRetryAttempts) {
-            return Promise.resolve({
-                committed: false,
-                revision: this._writtenVersion,
-                pendingRevision: this._pendingVersion,
-                status: 'failed',
-                ...(this._lastError ? { error: this._lastError } : {}),
-                ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
-                retryScheduled: false,
-            });
+        if (!s.fi && !s.tm && !s.rtm && s.cf > 0) {
+            return Promise.resolve(makeCommitReceipt(false, s.wv, s.pv, 'failed', false, s.le, s.lc));
         }
         return new Promise<DurableStateCommitReceipt>(resolve => {
-            const waiters = this._waiters.get(target) || [];
+            const waiters = s.wt.get(target) || [];
             waiters.push(resolve);
-            this._waiters.set(target, waiters);
+            s.wt.set(target, waiters);
         });
     }
 
-    getFilePath(): string {
-        return this._filePath;
-    }
+    getFilePath(): string { return this._s.fp; }
+    exists(): boolean { return fs.existsSync(this._s.fp); }
+    hasPendingWrites(): boolean { return this._s.pv > this._s.wv; }
 
-    exists(): boolean {
-        return fs.existsSync(this._filePath);
-    }
-
-    /** Returns true when dirty writes have not yet been successfully committed to disk. */
-    hasPendingWrites(): boolean {
-        return this._pendingVersion > this._writtenVersion;
-    }
-
-    /** Cancel any scheduled debounce/retry timers and fail any uncommitted waiters cleanly on shutdown. */
     dispose(): void {
-        if (this._saveTimer) {
-            clearTimeout(this._saveTimer);
-            this._saveTimer = undefined;
-        }
-        if (this._retryTimer) {
-            clearTimeout(this._retryTimer);
-            this._retryTimer = undefined;
-        }
-        if (this._waiters.size > 0) {
-            this._resolveWaitersUpTo(this._pendingVersion, {
-                committed: false,
-                revision: this._writtenVersion,
-                pendingRevision: this._pendingVersion,
-                status: 'failed',
-                error: this._lastError || 'DurableState disposed before commit',
-                errorCode: this._lastErrorCode || 'EDISPOSED',
-                retryScheduled: false,
-            });
+        const s = this._s;
+        s.bw.clear();
+        clearCoreTimers(s);
+        if (s.wt.size > 0) {
+            resolveWaitersUpTo(
+                s.wt,
+                s.pv,
+                makeCommitReceipt(false, s.wv, s.pv, 'failed', false, s.le || 'DurableState disposed before commit', s.lc || 'EDISPOSED'),
+            );
         }
     }
 
-    /**
-     * Immediately attempt to flush any pending writes to disk and return the real commit receipt.
-     * On failure (lock timeout, fencing violation, I/O error), dirty state is retained,
-     * retry backoff is scheduled, and `{ committed: false, status: 'pending' | 'failed', error, ... }`
-     * is returned — callers MUST NOT show "Saved" unless `receipt.committed === true`.
-     */
     async flush(): Promise<DurableStateCommitReceipt> {
-        if (this._saveTimer) {
-            clearTimeout(this._saveTimer);
-            this._saveTimer = undefined;
-        }
-        if (this._retryTimer) {
-            clearTimeout(this._retryTimer);
-            this._retryTimer = undefined;
-        }
-        let lastReceipt: DurableStateCommitReceipt = {
-            committed: this._pendingVersion <= this._writtenVersion,
-            revision: this._writtenVersion,
-            pendingRevision: this._pendingVersion,
-            status: this._pendingVersion <= this._writtenVersion ? 'committed' : 'pending',
-            ...(this._lastError ? { error: this._lastError } : {}),
-            ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
-            retryScheduled: false,
-        };
-        while (this._flushInFlight || this._pendingVersion > this._writtenVersion) {
-            if (this._flushInFlight) {
-                lastReceipt = await this._flushInFlight;
-                if (!lastReceipt.committed) {
-                    break;
-                }
-            } else {
-                lastReceipt = await this._flush();
-                if (!lastReceipt.committed) {
-                    break;
-                }
-            }
+        const s = this._s;
+        clearCoreTimers(s);
+        let lastReceipt = getCoreCommitStatus(s);
+        while (s.fi || s.pv > s.wv) {
+            lastReceipt = await (s.fi ?? flushCore(s));
+            if (!lastReceipt.committed) { break; }
         }
         return lastReceipt;
     }
 
-    /**
-     * Re-read the on-disk file if it changed externally and merge non-dirty keys
-     * into memory without discarding unsaved local updates.
-     * Returns true when external changes were loaded.
-     */
     reloadIfChanged(): boolean {
-        const hadBufferedExternal = this._hasUnnotifiedExternalChanges;
-        this._hasUnnotifiedExternalChanges = false;
-        try {
-            const stat = fs.statSync(this._filePath);
-            const inoDiffers = stat.ino > 0 && this._lastKnownIno !== null && stat.ino !== this._lastKnownIno;
-            const changedByStat = this._lastKnownMtimeMs === null
-                || stat.mtimeMs !== this._lastKnownMtimeMs
-                || stat.size !== this._lastKnownSize
-                || inoDiffers;
-            if (!changedByStat) {
-                return hadBufferedExternal;
-            }
-            const raw = fs.readFileSync(this._filePath, 'utf8');
-            const clean = stripUtf8Bom(raw);
-            if (clean === this._lastSerialized) {
-                this._lastKnownMtimeMs = stat.mtimeMs;
-                this._lastKnownSize = stat.size;
-                this._lastKnownIno = stat.ino > 0 ? stat.ino : null;
-                return hadBufferedExternal;
-            }
-            const diskData = parseStateFile(clean);
-            if (!diskData) {
-                return hadBufferedExternal;
-            }
-            const prevBaseGlobal = this._baseData.global;
-            const merged = this._mergeWithDisk(
-                diskData,
-                this._data,
-                this._pendingVersion,
-            );
-            for (const [k, v] of Object.entries(merged.global)) {
-                if (!this._dirtyGlobalKeys.has(k) && DEEP_MERGE_OBJECT_KEYS.has(k) && !deepEqual(prevBaseGlobal[k], v)) {
-                    const existing = this._unseenExternalGlobal.get(k);
-                    this._unseenExternalGlobal.set(k, {
-                        base: existing ? existing.base : deepClone(prevBaseGlobal[k]),
-                        disk: deepClone(v),
-                    });
-                }
-            }
-            this._data = merged;
-            this._baseData = deepClone(diskData);
-            this._lastSerialized = this._serialize(diskData);
-            this._lastKnownMtimeMs = stat.mtimeMs;
-            this._lastKnownSize = stat.size;
-            this._lastKnownIno = stat.ino > 0 ? stat.ino : null;
-            return true;
-        } catch {
-            return hadBufferedExternal;
-        }
-    }
-
-    private _createBucket(kind: 'global' | 'workspace', workspaceKey?: string, fallback?: StateBucket): StateBucket {
-        return {
-            get: <T>(key: string, defaultValue: T): T => {
-                if (kind === 'global') {
-                    this._unseenExternalGlobal.delete(key);
-                }
-                const source = kind === 'global'
-                    ? this._data.global
-                    : (this._data.workspaces[workspaceKey || '__default__'] || {});
-                if (hasOwn(source, key)) {
-                    return source[key] as T;
-                }
-                if (!fallback) {
-                    return defaultValue;
-                }
-                const fallbackValue = fallback.get<T>(key, defaultValue);
-                if (!deepEqual(fallbackValue, defaultValue)) {
-                    this._set(kind, key, fallbackValue, workspaceKey, false);
-                }
-                return fallbackValue;
-            },
-            update: async (key: string, value: unknown): Promise<void> => {
-                if (fallback) {
-                    await fallback.update(key, value);
-                }
-                const receipt = await this._set(kind, key, value, workspaceKey, true);
-                return receipt as unknown as void;
-            },
-        };
-    }
-
-    private _set(
-        kind: 'global' | 'workspace',
-        key: string,
-        value: unknown,
-        workspaceKey?: string,
-        isExplicitWrite = true,
-    ): Promise<DurableStateCommitReceipt> {
-        const nextVersion = this._pendingVersion + 1;
-        if (kind === 'global') {
-            let effectiveValue = value;
-            if (isExplicitWrite) {
-                const unseen = this._unseenExternalGlobal.get(key);
-                if (unseen) {
-                    this._unseenExternalGlobal.delete(key);
-                    effectiveValue = mergeConcurrentValue(key, unseen.base, unseen.disk, value);
-                    if (!deepEqual(effectiveValue, value)) {
-                        this._hasUnnotifiedExternalChanges = true;
-                    }
-                } else if (key === 'quotaCapState' && isPlainObject(effectiveValue)) {
-                    effectiveValue = normalizeQuotaCapPersistedState(effectiveValue);
-                }
-            }
-            this._data.global[key] = effectiveValue;
-            if (isExplicitWrite) {
-                this._dirtyGlobalKeys.set(key, nextVersion);
-                this._seededGlobalKeys.delete(key);
-            } else if (!this._dirtyGlobalKeys.has(key)) {
-                this._seededGlobalKeys.set(key, nextVersion);
-            }
-        } else {
-            const bucketKey = workspaceKey || '__default__';
-            if (!this._data.workspaces[bucketKey]) {
-                this._data.workspaces[bucketKey] = {};
-            }
-            this._data.workspaces[bucketKey][key] = value;
-            if (isExplicitWrite) {
-                let wsDirty = this._dirtyWorkspaceKeys.get(bucketKey);
-                if (!wsDirty) {
-                    wsDirty = new Map();
-                    this._dirtyWorkspaceKeys.set(bucketKey, wsDirty);
-                }
-                wsDirty.set(key, nextVersion);
-                this._seededWorkspaceKeys.get(bucketKey)?.delete(key);
-            } else if (!this._dirtyWorkspaceKeys.get(bucketKey)?.has(key)) {
-                let wsSeeded = this._seededWorkspaceKeys.get(bucketKey);
-                if (!wsSeeded) {
-                    wsSeeded = new Map();
-                    this._seededWorkspaceKeys.set(bucketKey, wsSeeded);
-                }
-                wsSeeded.set(key, nextVersion);
+        const s = this._s;
+        const hadBufferedExternal = s.ec;
+        s.ec = false;
+        const stamp = publicationStamp(s.fp, s.rt);
+        if (stamp === s.rs) { return hadBufferedExternal; }
+        const diskData = readCoreForHost(s, stamp);
+        const serialized = JSON.stringify(diskData);
+        if (serialized === s.ls) { return hadBufferedExternal; }
+        const prevBaseGlobal = s.bd.global;
+        const merged = mergeStateWithDisk(diskData, s.dt, s.bd, s.pv, s.m);
+        for (const [key, value] of Object.entries(merged.global)) {
+            if (!s.m.dg.has(key) && DEEP_MERGE_OBJECT_KEYS.has(key) && !deepEqual(prevBaseGlobal[key], value)) {
+                const existing = s.ue.get(key);
+                s.ue.set(key, { base: existing ? existing.base : deepClone(prevBaseGlobal[key]), disk: deepClone(value) });
             }
         }
-        return this._scheduleSave();
-    }
-
-    private _load(): DurableStateFile {
-        try {
-            if (!fs.existsSync(this._filePath)) {
-                this._lastKnownMtimeMs = null;
-                this._lastKnownSize = null;
-                this._lastKnownIno = null;
-                return { version: 1, global: {}, workspaces: {} };
-            }
-            const stat = fs.statSync(this._filePath);
-            const raw = fs.readFileSync(this._filePath, 'utf8');
-            const parsed = parseStateFile(raw);
-            if (!parsed) {
-                // Force the next write to inspect & validate the current bytes,
-                // even if this corrupt file's mtime never changes.
-                this._lastKnownMtimeMs = null;
-                return { version: 1, global: {}, workspaces: {} };
-            }
-            this._lastKnownMtimeMs = stat.mtimeMs;
-            this._lastKnownSize = stat.size;
-            this._lastKnownIno = stat.ino > 0 ? stat.ino : null;
-            return parsed;
-        } catch {
-            this._lastKnownMtimeMs = null;
-            this._lastKnownSize = null;
-            this._lastKnownIno = null;
-            return { version: 1, global: {}, workspaces: {} };
-        }
-    }
-
-    private _serialize(data: DurableStateFile): string {
-        return JSON.stringify(data);
-    }
-
-    private _scheduleSave(): Promise<DurableStateCommitReceipt> {
-        if (!this._retryTimer && this._consecutiveFailures > this._maxRetryAttempts) {
-            this._consecutiveFailures = 0;
-        }
-        this._pendingVersion++;
-        const version = this._pendingVersion;
-        const pending = new Promise<DurableStateCommitReceipt>(resolve => {
-            const waiters = this._waiters.get(version) || [];
-            waiters.push(resolve);
-            this._waiters.set(version, waiters);
-        });
-
-        if (this._retryTimer) {
-            clearTimeout(this._retryTimer);
-            this._retryTimer = undefined;
-        }
-        if (this._saveTimer) {
-            clearTimeout(this._saveTimer);
-        }
-        this._saveTimer = setTimeout(() => {
-            this._saveTimer = undefined;
-            void this._flush();
-        }, this._debounceMs);
-
-        return pending;
-    }
-
-    private _scheduleRetry(): boolean {
-        if (this._pendingVersion <= this._writtenVersion) { return false; }
-        if (this._retryTimer) { return true; }
-        if (this._maxRetryAttempts <= 0 || this._consecutiveFailures > this._maxRetryAttempts) {
-            return false;
-        }
-        // If a newer write already armed _saveTimer while this flush was in flight,
-        // keep waiters pending because that scheduled flush will retry committing all dirty writes.
-        if (this._saveTimer) { return true; }
-        const exponent = Math.min(Math.max(0, this._consecutiveFailures - 1), 10);
-        const delayMs = Math.min(
-            DurableState.MAX_RETRY_DELAY_MS,
-            Math.max(0, this._retryDelayMs * Math.pow(2, exponent)),
-        );
-        this._retryTimer = setTimeout(() => {
-            this._retryTimer = undefined;
-            void this._flush();
-        }, delayMs);
-        if (typeof this._retryTimer.unref === 'function') {
-            this._retryTimer.unref();
-        }
+        s.dt = merged;
+        s.bd = frozenCopy(diskData);
+        s.ls = serialized;
         return true;
-    }
-
-    private _resolveWaitersUpTo(version: number, receipt: DurableStateCommitReceipt): void {
-        for (const waiterVersion of [...this._waiters.keys()]) {
-            if (waiterVersion > version) { continue; }
-            const waiters = this._waiters.get(waiterVersion) || [];
-            this._waiters.delete(waiterVersion);
-            for (const resolve of waiters) {
-                resolve(receipt);
-            }
-        }
-    }
-
-    private _mergeWithDisk(
-        diskData: DurableStateFile,
-        localSnapshot: DurableStateFile,
-        targetVersion: number,
-        dirtyAppFieldsSnapshot?: Map<string, number>,
-        baseDataSnapshot?: DurableStateFile,
-    ): DurableStateFile {
-        const baseData = baseDataSnapshot ?? this._baseData;
-        const merged: DurableStateFile = deepClone(diskData);
-
-        // Apply passive seeds only if disk does not already define that key.
-        for (const [k, ver] of this._seededGlobalKeys.entries()) {
-            if (ver <= targetVersion && !hasOwn(merged.global, k) && hasOwn(localSnapshot.global, k)) {
-                merged.global[k] = deepClone(localSnapshot.global[k]);
-            }
-        }
-
-        // Apply explicit local global writes, deep-merging object maps by key.
-        const appFieldsToCheck = dirtyAppFieldsSnapshot ?? this._dirtyAppSettingsFields;
-        const handledAppSettingsViaFields = appFieldsToCheck.size > 0
-            && isPlainObject(localSnapshot.global.appSettings)
-            && [...appFieldsToCheck.values()].some(fieldVer => fieldVer <= targetVersion);
-        if (handledAppSettingsViaFields) {
-            const diskSettings: Record<string, unknown> = isPlainObject(merged.global.appSettings)
-                ? deepClone(merged.global.appSettings)
-                : {};
-            const localSettings = localSnapshot.global.appSettings as Record<string, unknown>;
-            let currencyPatched = false;
-            let fxPatched = false;
-            for (const [fieldKey, fieldVer] of appFieldsToCheck.entries()) {
-                if (fieldVer <= targetVersion && hasOwn(localSettings, fieldKey)) {
-                    diskSettings[fieldKey] = deepClone(localSettings[fieldKey]);
-                    if (fieldKey === 'displayCurrency') { currencyPatched = true; }
-                    if (fieldKey === 'customFxRate' || fieldKey === 'customFxCurrency') { fxPatched = true; }
-                }
-            }
-            // If local switched displayCurrency without explicitly setting FX rate, clear stale disk FX bound to another currency
-            if (currencyPatched && !fxPatched) {
-                const reconciledFx = switchDisplayCurrency(diskSettings, diskSettings.displayCurrency);
-                diskSettings.displayCurrency = reconciledFx.displayCurrency;
-                diskSettings.customFxRate = reconciledFx.customFxRate;
-                diskSettings.customFxCurrency = reconciledFx.customFxCurrency;
-            }
-            merged.global.appSettings = diskSettings;
-        }
-        for (const [k, ver] of this._dirtyGlobalKeys.entries()) {
-            if (k === 'appSettings' && handledAppSettingsViaFields) { continue; }
-            if (ver > targetVersion || !hasOwn(localSnapshot.global, k)) { continue; }
-            if (hasOwn(merged.global, k)) {
-                merged.global[k] = mergeConcurrentValue(
-                    k,
-                    baseData.global[k],
-                    merged.global[k],
-                    localSnapshot.global[k],
-                );
-            } else {
-                merged.global[k] = deepClone(localSnapshot.global[k]);
-            }
-        }
-
-        // Apply passive workspace seeds only if disk does not already define them.
-        for (const [wsKey, seededMap] of this._seededWorkspaceKeys.entries()) {
-            const localWs = localSnapshot.workspaces[wsKey];
-            if (!localWs) { continue; }
-            for (const [k, ver] of seededMap.entries()) {
-                if (ver > targetVersion || !hasOwn(localWs, k)) { continue; }
-                if (!merged.workspaces[wsKey]) { merged.workspaces[wsKey] = {}; }
-                if (!hasOwn(merged.workspaces[wsKey], k)) {
-                    merged.workspaces[wsKey][k] = deepClone(localWs[k]);
-                }
-            }
-        }
-
-        // Apply explicit local workspace writes.
-        for (const [wsKey, dirtyMap] of this._dirtyWorkspaceKeys.entries()) {
-            const localWs = localSnapshot.workspaces[wsKey];
-            if (!localWs) { continue; }
-            if (!merged.workspaces[wsKey]) { merged.workspaces[wsKey] = {}; }
-            const baseWs = baseData.workspaces[wsKey] || {};
-            for (const [k, ver] of dirtyMap.entries()) {
-                if (ver > targetVersion || !hasOwn(localWs, k)) { continue; }
-                if (hasOwn(merged.workspaces[wsKey], k)) {
-                    merged.workspaces[wsKey][k] = mergeConcurrentValue(
-                        k,
-                        baseWs[k],
-                        merged.workspaces[wsKey][k],
-                        localWs[k],
-                    );
-                } else {
-                    merged.workspaces[wsKey][k] = deepClone(localWs[k]);
-                }
-            }
-        }
-
-        return merged;
-    }
-
-    private _reconcileInMemoryAfterMerge(
-        merged: DurableStateFile,
-        targetVersion: number,
-        prevBaseGlobal: Record<string, unknown>,
-    ): void {
-        // Pull in merged/external disk keys for anything not mutated again after targetVersion.
-        for (const [k, v] of Object.entries(merged.global)) {
-            const dirtyVer = this._dirtyGlobalKeys.get(k);
-            if (k === 'appSettings' && dirtyVer !== undefined && dirtyVer > targetVersion && isPlainObject(v) && isPlainObject(this._data.global[k])) {
-                // Preserve fields patched AFTER targetVersion while adopting disk updates to untouched fields
-                const reconciled: Record<string, unknown> = deepClone(v);
-                const currentLocal = this._data.global[k] as Record<string, unknown>;
-                for (const [fieldKey, fieldVer] of this._dirtyAppSettingsFields.entries()) {
-                    if (fieldVer > targetVersion && hasOwn(currentLocal, fieldKey)) {
-                        reconciled[fieldKey] = deepClone(currentLocal[fieldKey]);
-                    }
-                }
-                if (!deepEqual(this._data.global[k], reconciled)) {
-                    this._hasUnnotifiedExternalChanges = true;
-                }
-                this._data.global[k] = reconciled;
-                continue;
-            }
-            if (dirtyVer === undefined || dirtyVer <= targetVersion) {
-                // If an external writer updated a mergeable key that local hasn't touched yet,
-                // record the pre-external base so a later write from a stale in-memory store merges safely.
-                if (dirtyVer === undefined && DEEP_MERGE_OBJECT_KEYS.has(k) && !deepEqual(prevBaseGlobal[k], v)) {
-                    const existing = this._unseenExternalGlobal.get(k);
-                    this._unseenExternalGlobal.set(k, {
-                        base: existing ? existing.base : deepClone(prevBaseGlobal[k]),
-                        disk: deepClone(v),
-                    });
-                }
-                if (!hasOwn(this._data.global, k) || !deepEqual(this._data.global[k], v)) {
-                    this._hasUnnotifiedExternalChanges = true;
-                }
-                this._data.global[k] = deepClone(v);
-            }
-        }
-        for (const [wsKey, wsObj] of Object.entries(merged.workspaces)) {
-            if (!this._data.workspaces[wsKey]) {
-                this._data.workspaces[wsKey] = {};
-            }
-            const dirtyWs = this._dirtyWorkspaceKeys.get(wsKey);
-            for (const [k, v] of Object.entries(wsObj)) {
-                const dirtyVer = dirtyWs?.get(k);
-                if (dirtyVer === undefined || dirtyVer <= targetVersion) {
-                    if (!hasOwn(this._data.workspaces[wsKey], k) || !deepEqual(this._data.workspaces[wsKey][k], v)) {
-                        this._hasUnnotifiedExternalChanges = true;
-                    }
-                    this._data.workspaces[wsKey][k] = deepClone(v);
-                }
-            }
-        }
-    }
-
-    private _clearDirtyUpTo(version: number): void {
-        for (const [k, v] of [...this._dirtyGlobalKeys.entries()]) {
-            if (v <= version) { this._dirtyGlobalKeys.delete(k); }
-        }
-        for (const [k, v] of [...this._dirtyAppSettingsFields.entries()]) {
-            if (v <= version) { this._dirtyAppSettingsFields.delete(k); }
-        }
-        for (const [k, v] of [...this._seededGlobalKeys.entries()]) {
-            if (v <= version) { this._seededGlobalKeys.delete(k); }
-        }
-        for (const [wsKey, map] of [...this._dirtyWorkspaceKeys.entries()]) {
-            for (const [k, v] of [...map.entries()]) {
-                if (v <= version) { map.delete(k); }
-            }
-            if (map.size === 0) { this._dirtyWorkspaceKeys.delete(wsKey); }
-        }
-        for (const [wsKey, map] of [...this._seededWorkspaceKeys.entries()]) {
-            for (const [k, v] of [...map.entries()]) {
-                if (v <= version) { map.delete(k); }
-            }
-            if (map.size === 0) { this._seededWorkspaceKeys.delete(wsKey); }
-        }
-    }
-
-    private async _flush(): Promise<DurableStateCommitReceipt> {
-        if (this._flushInFlight) {
-            return await this._flushInFlight;
-        }
-
-        const targetVersion = this._pendingVersion;
-        const localSnapshot = deepClone(this._data);
-        const dirtyAppFieldsSnapshot = new Map(this._dirtyAppSettingsFields);
-        const snapshotBaseSerialized = this._lastSerialized;
-        const snapshotBaseData = deepClone(this._baseData);
-        const snapshotBaseKnownMtime = this._lastKnownMtimeMs;
-
-        this._flushInFlight = (async (): Promise<DurableStateCommitReceipt> => {
-            let lockHandle: FencedLockHandle | null = null;
-            let writeSucceeded = false;
-            let failureMessage: string | undefined;
-            let failureCode: string | undefined;
-            try {
-                lockHandle = await acquireFencedLockFile(`${this._filePath}.lock`, this._lockOptions);
-
-                let dataToWrite = localSnapshot;
-                let diskExists = false;
-                let diskChanged = false;
-                let preWriteStat: { mtimeMs: number; size: number; ino: number } | null = null;
-
-                let stat: fs.Stats | undefined;
-                try {
-                    stat = await fs.promises.stat(this._filePath);
-                } catch (err) {
-                    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') { throw err; }
-                }
-                if (stat) {
-                    diskExists = true;
-                    preWriteStat = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
-                    const reloadedWhileWaiting = this._lastSerialized !== snapshotBaseSerialized;
-                    const inoDiffers = stat.ino > 0 && this._lastKnownIno !== null && stat.ino !== this._lastKnownIno;
-                    const statDiffers = reloadedWhileWaiting
-                        || snapshotBaseKnownMtime === null
-                        || this._lastKnownMtimeMs === null
-                        || stat.mtimeMs !== this._lastKnownMtimeMs
-                        || stat.size !== this._lastKnownSize
-                        || inoDiffers
-                        || Math.abs(Date.now() - stat.mtimeMs) < 1500;
-                    if (statDiffers) {
-                        const cleanDisk = stripUtf8Bom(await readFileWithRetry(this._filePath));
-                        if (cleanDisk !== snapshotBaseSerialized || reloadedWhileWaiting || snapshotBaseKnownMtime === null) {
-                            const parsedDisk = parseStateFile(cleanDisk);
-                            if (!parsedDisk) {
-                                throw Object.assign(new Error('Existing durable state is invalid; original bytes preserved'), { code: 'EINVALIDSTATE' });
-                            }
-                            diskChanged = true;
-                            dataToWrite = this._mergeWithDisk(
-                                parsedDisk,
-                                localSnapshot,
-                                targetVersion,
-                                dirtyAppFieldsSnapshot,
-                                snapshotBaseData,
-                            );
-                        }
-                    }
-                }
-
-                const serialized = this._serialize(dataToWrite);
-                if (diskExists && !diskChanged && serialized === this._lastSerialized) {
-                    this._clearDirtyUpTo(targetVersion);
-                    writeSucceeded = true;
-                } else {
-                    await fs.promises.mkdir(path.dirname(this._filePath), { recursive: true });
-                    const tmpPath = buildTempFilePath(this._filePath);
-                    try {
-                        const writeOpts: fs.WriteFileOptions = process.platform === 'win32'
-                            ? { encoding: 'utf8' }
-                            : { encoding: 'utf8', mode: 0o600 };
-                        await fs.promises.writeFile(tmpPath, serialized, writeOpts);
-
-                        const owned = lockHandle;
-                        await renameWithRetry(tmpPath, this._filePath, async () => {
-                            let current: fs.Stats | undefined;
-                            try {
-                                current = await fs.promises.stat(this._filePath);
-                            } catch (err) {
-                                if ((err as NodeJS.ErrnoException).code !== 'ENOENT') { throw err; }
-                            }
-                            if (current ? !preWriteStat || current.mtimeMs !== preWriteStat.mtimeMs
-                                || current.size !== preWriteStat.size
-                                || (preWriteStat.ino > 0 && current.ino > 0 && current.ino !== preWriteStat.ino)
-                                : preWriteStat !== null) {
-                                throw new DurableStateLockLostError(owned.lockPath, 'state file modified concurrently before rename');
-                            }
-                            if (!(await owned.verifyOwned())) {
-                                throw new DurableStateLockLostError(owned.lockPath, 'lock ownership changed before rename');
-                            }
-                        });
-                    } catch (writeErr) {
-                        await fs.promises.unlink(tmpPath).catch(() => {});
-                        throw writeErr;
-                    }
-
-                    const prevBaseGlobal = this._baseData.global;
-                    this._lastSerialized = serialized;
-                    this._baseData = deepClone(dataToWrite);
-                    if (diskChanged) {
-                        this._reconcileInMemoryAfterMerge(dataToWrite, targetVersion, prevBaseGlobal);
-                    }
-                    this._clearDirtyUpTo(targetVersion);
-
-                    try {
-                        const updatedStat = await fs.promises.stat(this._filePath);
-                        this._lastKnownMtimeMs = updatedStat.mtimeMs;
-                        this._lastKnownSize = updatedStat.size;
-                        this._lastKnownIno = updatedStat.ino > 0 ? updatedStat.ino : null;
-                    } catch {
-                        this._lastKnownMtimeMs = null;
-                        this._lastKnownSize = null;
-                        this._lastKnownIno = null;
-                    }
-
-                    writeSucceeded = true;
-                }
-            } catch (err) {
-                failureMessage = err instanceof Error ? err.message : String(err);
-                failureCode = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
-                    ? (err as { code: string }).code
-                    : undefined;
-                console.warn('[Antigravity Context Monitor] Durable state persistence failed:', err);
-            } finally {
-                if (lockHandle) {
-                    await lockHandle.release();
-                }
-            }
-
-            let receipt: DurableStateCommitReceipt;
-            if (writeSucceeded) {
-                this._consecutiveFailures = 0;
-                this._lastError = undefined;
-                this._lastErrorCode = undefined;
-                this._writtenVersion = Math.max(this._writtenVersion, targetVersion);
-                receipt = {
-                    committed: true,
-                    revision: this._writtenVersion,
-                    pendingRevision: this._pendingVersion,
-                    status: 'committed',
-                    retryScheduled: false,
-                };
-                this._resolveWaitersUpTo(this._writtenVersion, receipt);
-                this._flushInFlight = null;
-                if (!this._saveTimer && this._pendingVersion > this._writtenVersion) {
-                    void this._flush();
-                }
-            } else {
-                // Never advance _writtenVersion or falsely resolve waiters as saved on failure:
-                // retain dirty state and schedule a backoff retry timer.
-                this._consecutiveFailures += 1;
-                this._lastError = failureMessage || 'Durable state persistence failed';
-                this._lastErrorCode = failureCode;
-                this._flushInFlight = null;
-                const retryScheduled = this._scheduleRetry();
-                receipt = {
-                    committed: false,
-                    revision: this._writtenVersion,
-                    pendingRevision: this._pendingVersion,
-                    status: retryScheduled ? 'pending' : 'failed',
-                    error: this._lastError,
-                    ...(this._lastErrorCode ? { errorCode: this._lastErrorCode } : {}),
-                    retryScheduled,
-                };
-                // Only release waiters once automatic retries are exhausted — with explicit committed:false!
-                // While retryScheduled === true, waiters remain pending until disk commit succeeds.
-                if (!retryScheduled) {
-                    this._resolveWaitersUpTo(targetVersion, receipt);
-                }
-            }
-
-            return receipt;
-        })();
-
-        return await this._flushInFlight;
     }
 }

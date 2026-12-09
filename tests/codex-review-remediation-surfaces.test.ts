@@ -25,7 +25,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
 
 import { buildAccountStatusPanel, type AccountSnapshot } from '../src/activity-panel';
@@ -36,12 +36,13 @@ import {
     getComposerOverlayCss,
     getTopBarOverlayCss,
 } from '../src/app/cdp-overlay-assets';
-import { createSidecarRuntimeProvider } from '../src/app/sidecar-runtime';
+import { createSidecarRuntimeProvider, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 import { createSidecarHandler } from '../src/app/sidecar-server';
 import {
     buildSettingsBackupJson,
     parseAndValidateSettingsBackup,
     PORTABLE_SETTINGS_ALLOWLIST,
+    projectionWindowId,
 } from '../src/app/sidecar-types';
 import * as backendConnection from '../src/backend-connection';
 import { formatStatusLine, type AgyStatusLinePayload } from '../src/cli/agy-statusline-entry';
@@ -67,6 +68,7 @@ import {
 import { DailyStore, type DailyStoreState } from '../src/daily-store';
 import type { LSInfo } from '../src/discovery';
 import { DurableState } from '../src/durable-state';
+import { resetIdePanelHostBridge } from '../src/ide-panel-types';
 import {
     activate,
     applyLiveModelStatus,
@@ -102,14 +104,46 @@ import { showMonitorPanel, updateMonitorPanel } from '../src/webview-panel';
 import { buildModelQuotaGrid } from '../src/webview-profile-tab';
 import { getScript } from '../src/webview-script';
 
+vi.mock(import('../src/rpc-client'), async importOriginal => ({
+    ...await importOriginal(),
+    rpcCall: vi.fn(async () => { throw new Error('No fixture RPC response'); }),
+    rpcStreamFirstFrame: vi.fn(async () => { throw new Error('No fixture stream response'); }),
+}));
+
 // ─── Shared Fixtures & Helpers ───────────────────────────────────────────────
 
 const REF_NOW = Date.parse('2026-12-04T06:00:00.000Z');
 const RESET_5H = '2026-12-04T10:00:00.000Z';
 const RESET_7D = '2026-12-10T06:00:00.000Z';
 
+const fixturePanel = { verifiedPrincipalId: 'surface-user', sessionId: 'surface-session', boundWindowId: 'surface-window' };
+
+async function requestFixtureRefresh(runtime: SidecarRuntimeProvider) {
+    const handler = createSidecarHandler(runtime, { isSidecarEnv: true });
+    const previous = runtime.getState().pollCount;
+    const response = await handler.handleActionPayload({ command: 'refresh' }, { authScope: 'standalone', transport: 'http', subject: fixturePanel });
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ ok: true, result: { refreshed: true } });
+    expect(runtime.getState().pollCount).toBe(previous + 1);
+}
+
 function makeTempDir(): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), 'acm-codex-surfaces-'));
+}
+
+function supplyPanelData(file: string, data: Record<string, unknown>) {
+    const original = DurableState.prototype.globalBucket;
+    return vi.spyOn(DurableState.prototype, 'globalBucket').mockImplementation(function (this: DurableState, ...args) {
+        const bucket = original.apply(this, args);
+        if (this.getFilePath() !== file) { return bucket; }
+        return {
+            get: <T>(key: string, fallback: T) => Object.hasOwn(data, key) ? structuredClone(data[key]) as T : bucket.get(key, fallback),
+            update: async (key: string, value: unknown) => {
+                if (Object.hasOwn(data, key)) { data[key] = structuredClone(value); }
+                else { await bucket.update(key, value); }
+            },
+        };
+    });
 }
 
 function makeVscodeContext(): vscode.ExtensionContext {
@@ -663,15 +697,25 @@ class MiniWebviewDoc {
 
 describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #14, #18, #19, #20, #21, #22, #23)', () => {
     const tmpDirs: string[] = [];
+    const closeoutProviders: SidecarRuntimeProvider[] = [];
     const panelDisposers: Array<() => void> = [];
     const origStateEnv = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
+    let ideActive = false;
+
+    function activateFixtureIde() {
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
+        activate(makeVscodeContext());
+        ideActive = true;
+    }
 
     afterEach(async () => {
+        for (const runtime of closeoutProviders.splice(0)) { await runtime.dispose(); }
         vi.unstubAllGlobals();
         for (const disposePanel of panelDisposers.splice(0, panelDisposers.length)) {
             try { disposePanel(); } catch { /* ignore */ }
         }
-        try { await deactivate(); } catch { /* ignore if not active */ }
+        if (ideActive) { await deactivate(); ideActive = false; }
+        resetIdePanelHostBridge();
         setIdeAgyUsageRunnerForTesting(null, undefined);
         vi.restoreAllMocks();
         setLanguageInMemory('en');
@@ -690,8 +734,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         tmpDirs.push(tmp);
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'state-v1.json');
 
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
 
         // Account A observed at 90%
         expect(applyLiveModelStatus({
@@ -733,7 +776,6 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         tmpDirs.push(tmp);
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'state-sec04.json');
 
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
         const runner = createAgyUsageCliRunner({
             explicitBinaryPath: '/usr/local/bin/agy',
             existsSync: () => true,
@@ -743,7 +785,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         });
         setIdeAgyUsageRunnerForTesting(runner, false);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
 
         applyLiveModelStatus({
             ok: true,
@@ -907,7 +949,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // `getState().quotaCapSummary` & `getSnapshot` resolve `unverified_cli` (not dead `'default'`)
         expect(sidecar.getState().quotaCapSummary?.account).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
-        const unmaskedSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
+        expect((await sidecar.handleAction({ command: 'setPrivacyMask', windowId: projectionWindowId(fixturePanel), masked: false })).ok).toBe(true);
+        const unmaskedSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', subject: fixturePanel });
         expect((unmaskedSnap.quotaCapSummary as { account: string }).account).toBe(UNVERIFIED_CLI_ACCOUNT_KEY);
 
         // Pin & unpin baseline target `unverified_cli` cleanly
@@ -939,7 +982,6 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // 2. IDE parity: 0 known accounts + pin/unpin scope + mid-flight account switch race discard
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'ide-race.json');
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
 
         let pendingResolve: ((res: AgyUsageRunResult) => void) | null = null;
         const slowRunner = {
@@ -960,7 +1002,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         } as unknown as AgyUsageCliRunner;
 
         setIdeAgyUsageRunnerForTesting(slowRunner, false);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
 
         // Start manual CLI calibration while 0 accounts are active
         const firstCalPromise = calibrateIdeAgyUsage({ privacyMasked: false });
@@ -1079,7 +1121,10 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             statePath: path.join(tmp, 'idle-sig.json'),
             autoStart: false,
             disableCliScan: true,
+            enableAutoUpdateCheck: false,
             deps: {
+                fetchAvailableModels: async () => null,
+                refreshWorkflowImageUsage: async (_ls, current) => current,
                 now: () => clockMs,
                 discoverLS: async () => ls,
                 fetchFullUserStatus: async () => ({
@@ -1110,17 +1155,22 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // Settle QuotaRunwayTracker (>=10s span), then trigger manual agy usage calibration (10s cooldown)
         // so manualCooldownRemainingMs actively ticks (9000ms -> 4000ms -> 0ms) across subsequent 5s idle polls!
-        await runtime.pollNow(true);
+        await requestFixtureRefresh(runtime);
         clockMs += 15_000;
-        await runtime.pollNow(true);
+        await requestFixtureRefresh(runtime);
         await runtime.handleAction({ command: 'calibrateAgyUsage' });
         clockMs += 1_000;
-        await runtime.pollNow(true);
+        await requestFixtureRefresh(runtime);
 
-        const snap1 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, undefined, { transport: 'sdk' });
+        const sdk = { transport: 'sdk' as const, authScope: 'sdk' as const, subject: fixturePanel };
+        const http = { transport: 'http' as const, authScope: 'standalone' as const, subject: fixturePanel };
+        const snap1 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, undefined, sdk);
         expect(snap1.status).toBe(200);
         expect(snap1.body && !snap1.body.unchanged).toBe(true);
         const etag1 = (snap1.body as { hash: string }).hash;
+        const httpFirst = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, http);
+        expect(httpFirst.body).toMatchObject({ unchanged: false });
+        const httpEtag = httpFirst.headers.ETag;
         const dataRev1 = runtime.getLatestObservation()?.dataRevision;
 
         // Idle background poll #1 (+4s: manualCooldownRemainingMs = 5000ms > 0, unchanged fractions -> 304!)
@@ -1128,11 +1178,11 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         await runtime.pollNow(false);
         expect(runtime.getLatestObservation()?.dataRevision).toBe(dataRev1);
 
-        const sdkSnap2 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, { transport: 'sdk' });
+        const sdkSnap2 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, sdk);
         expect(sdkSnap2.status).toBe(200);
         expect(sdkSnap2.body).toEqual({ unchanged: true, hash: etag1 });
 
-        const httpSnap2 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, `"${etag1}"`, { transport: 'http' });
+        const httpSnap2 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, httpEtag, http);
         expect(httpSnap2.status).toBe(304);
         expect(httpSnap2.body).toBeNull();
 
@@ -1140,9 +1190,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         clockMs += 4_000;
         await runtime.pollNow(false);
         expect(runtime.getLatestObservation()?.dataRevision).toBe(dataRev1);
-        const sdkSnap3 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, { transport: 'sdk' });
+        const sdkSnap3 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, sdk);
         expect(sdkSnap3.body).toEqual({ unchanged: true, hash: etag1 });
-        const httpSnap3 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, `"${etag1}"`, { transport: 'http' });
+        const httpSnap3 = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, httpEtag, http);
         expect(httpSnap3.status).toBe(304);
 
         // Cooldown expiry (+5s: manualCooldownRemainingMs = 0 -> flips ONCE so cached SSR `disabled` clears!)
@@ -1150,7 +1200,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         await runtime.pollNow(false);
         const dataRevAfterExpiry = runtime.getLatestObservation()?.dataRevision;
         expect(dataRevAfterExpiry).toBe((dataRev1 ?? 0) + 1);
-        const sdkAfterExpiry = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, { transport: 'sdk' });
+        const sdkAfterExpiry = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etag1, sdk);
         expect(sdkAfterExpiry.body && !sdkAfterExpiry.body.unchanged).toBe(true);
         const etagAfterExpiry = (sdkAfterExpiry.body as { hash: string }).hash;
 
@@ -1158,7 +1208,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         clockMs += 5_000;
         await runtime.pollNow(false);
         expect(runtime.getLatestObservation()?.dataRevision).toBe(dataRevAfterExpiry);
-        const sdkPostExpiryIdle = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etagAfterExpiry, { transport: 'sdk' });
+        const sdkPostExpiryIdle = await handler.handleSnapshotQuery({ viewMode: 'sidebar' }, etagAfterExpiry, sdk);
         expect(sdkPostExpiryIdle.body).toEqual({ unchanged: true, hash: etagAfterExpiry });
 
         await runtime.dispose();
@@ -1721,7 +1771,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         );
 
         // Poll live Alice (`50%` remaining)
-        await runtime.pollNow(true);
+        await requestFixtureRefresh(runtime);
 
         // Select inactive cached account `bob@corp.example`
         const selRes = await runtime.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
@@ -1952,8 +2002,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const firstDualItemMatch = gridHtml.match(/<div class="quota-dual-item[^"]*"[^>]*>/);
         expect(firstDualItemMatch).not.toBeNull();
         const dualAttrs = firstDualItemMatch![0];
-        expect(countOccurrences(dualAttrs, QUOTA_CAP_DISCLAIMER_EN)).toBe(1);
-        expect(countOccurrences(dualAttrs, QUOTA_CAP_DISCLAIMER_ZH)).toBe(1);
+        const attrEsc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        expect(countOccurrences(dualAttrs, attrEsc(QUOTA_CAP_DISCLAIMER_EN))).toBe(1);
+        expect(countOccurrences(dualAttrs, attrEsc(QUOTA_CAP_DISCLAIMER_ZH))).toBe(1);
         expect(countOccurrences(dualAttrs, 'Current Cycle')).toBe(1);
         expect(countOccurrences(dualAttrs, '当前周期')).toBe(1);
 
@@ -1970,8 +2021,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         tmpDirs.push(tmp);
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'state-r2-39-9.json');
 
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
 
         // Account A observed at 0.80 with a resetTime ALREADY in the past (`hasUsage: true`),
         // so switching to Account B triggers `baselineExpiredPoolsForAccount('alice@corp.example')`!
@@ -2064,7 +2114,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         });
 
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         expect(sidecar.getState().quotaSummary).toBeNull();
 
         // Calibrate while Alice is signed in & LS quota RPC is unavailable
@@ -2074,7 +2124,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // 1. Display fallback surfaces 7d CLI quota across getState(), getSnapshot(), and CDP overlay!
         expect(sidecar.getState().quotaSummary?.groups[0]?.weekly?.remainingFraction).toBeCloseTo(0.92, 5);
-        const snap = await sidecar.getSnapshot({ viewMode: 'sidebar', includeHtml: true });
+        const snap = await sidecar.getSnapshot({ viewMode: 'sidebar', includeHtml: true, subject: fixturePanel });
         expect((snap.data as { quotaSummary?: UserQuotaSummary }).quotaSummary?.groups[0]?.weekly?.remainingFraction).toBeCloseTo(0.92, 5);
         expect(sidecar.buildOverlayPayload(clockMs).quotaPools[0]?.weeklyRemainingPct).toBeCloseTo(92, 5);
 
@@ -2093,8 +2143,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // 3. Even after LS quota RPC recovers (`lsQuotaSummaryAvailable === true`), `isolatedQuotaText` stays visible on calibration bar!
         lsQuota = makeQuotaSummary(0.80, 0.95);
         clockMs += 5_000;
-        await sidecar.pollNow(true);
-        const snapWithLs = await sidecar.getSnapshot({ viewMode: 'sidebar', includeHtml: true });
+        await requestFixtureRefresh(sidecar);
+        const snapWithLs = await sidecar.getSnapshot({ viewMode: 'sidebar', includeHtml: true, subject: fixturePanel });
         expect((snapWithLs.agyUsageCliStatus as { isolatedQuotaText?: string }).isolatedQuotaText).toContain('Gemini 5h 84% · 7d 92%');
         expect(String(snapWithLs.html)).toContain('id="agyUsageIsolatedReading"');
         expect(String(snapWithLs.html)).toContain('Gemini 5h 84% · 7d 92%');
@@ -2107,10 +2157,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         let pendingSidecarCli: ((res: AgyUsageRunResult) => void) | null = null;
         const ls: LSInfo = { pid: 88, port: 58888, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
 
-        // Seed pre-cached unmasked `quotaCapsByPool` containing sensitive text on disk
+        // The panel consumes an in-memory snapshot; private labels must never enter the durable projection.
         const statePath = path.join(tmp, 'sidecar-39-11.json');
-        const seed = new DurableState(statePath);
-        await seed.globalBucket().update('accountSnapshots', [{
+        supplyPanelData(statePath, { accountSnapshots: [{
             email: 'bob.secret@corp.example',
             name: 'Bob Secret',
             planName: 'Ultra',
@@ -2123,9 +2172,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             quotaCapsByPool: {
                 'gemini-bob.secret@corp.example': '~$50.00 (bob.secret@corp.example)',
             },
-        }]);
-        await seed.flush();
-        await seed.dispose();
+        }] });
 
         const sidecar = createSidecarRuntimeProvider({
             statePath,
@@ -2159,9 +2206,10 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         });
 
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         // Check #39.12a: masked snapshot scrubs pre-cached `quotaCapsByPool`!
-        const maskedInitialSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: true });
+        const maskedInitialSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: true, subject: fixturePanel });
+        expect(maskedInitialSnap.data.accountSnapshots?.some(account => account.planName === 'Ultra')).toBe(true);
         expect(JSON.stringify(maskedInitialSnap)).not.toContain('bob.secret@corp.example');
 
         // Unmask window `win-1`, launch slow `calibrateAgyUsage`, then RE-MASK `win-1` BEFORE CLI resolves!
@@ -2242,7 +2290,6 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const tmp = makeTempDir();
         tmpDirs.push(tmp);
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'ide-coalesce-39-23b.json');
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
 
         let resolveCoalesced: ((res: AgyUsageRunResult) => void) | null = null;
         let inFlightPromise: Promise<AgyUsageRunResult> | null = null;
@@ -2271,7 +2318,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         };
         setIdeAgyUsageRunnerForTesting(coalescingRunner, false);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
 
         // Failed CLI when 0 accounts exist (`summary: null`) must NOT switch account key to `unverified_cli`!
         const failedPromise = calibrateIdeAgyUsage({ privacyMasked: false });
@@ -2439,7 +2486,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 getAllTrajectories: async () => [],
             },
         });
-        await rt.pollNow(true);
+        await requestFixtureRefresh(rt);
         // Unflushed in-memory estimator mutation before clean shutdown -> persisted by `dispose()`!
         rt.getQuotaCapEstimator().pinBaseline(
             { account: 'alice@corp.example', pool: 'gemini', window: '5h' },
@@ -2486,7 +2533,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         });
         seedCalibratedAccount(runtime.getQuotaCapEstimator(), 'cap@corp.example', 'gemini', 45);
-        await runtime.pollNow(true);
+        await requestFixtureRefresh(runtime);
 
         const expRes = await runtime.handleAction({
             command: 'calendarExportJson',
@@ -2554,9 +2601,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         await seed.dispose();
 
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = statePath;
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
         updatedKeys.length = 0;
-        await activate(makeVscodeContext());
+        activateFixtureIde();
         expect(updatedKeys.some(([k]) => k === 'statusBar.showQuotaValue')).toBe(false);
     });
 
@@ -2636,7 +2682,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
             },
         });
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         const overlayPayload = sidecar.buildOverlayPayload(REF_NOW);
         expect(overlayPayload.quotaPools.filter(p => p.isCurrentSessionModel).length).toBe(1);
 
@@ -2657,7 +2703,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const selBob = await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
         expect(selBob.ok).toBe(true);
         expect(sidecar.getState().modelConfigs).toEqual([]);
-        const bobSnap = await sidecar.getSnapshot({ viewMode: 'sidebar' });
+        const bobSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', subject: fixturePanel });
         expect((bobSnap.data as { modelConfigs: unknown[] }).modelConfigs).toEqual([]);
         await sidecar.dispose();
 
@@ -2701,8 +2747,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // 5. #39.30c: IDE `pinIdeQuotaCapBaseline` & `unpinIdeQuotaCapBaseline` roll back in-memory estimator + DurableState when flush fails!
         const ideFailStatePath = path.join(tmp, 'ide-pin-rollback-39-30c.json');
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = ideFailStatePath;
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
         applyLiveModelStatus({
             ok: true,
             configs: makeModelConfigs(0.90, 0.90),
@@ -2750,7 +2795,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // 1. #R3.2 (Sidecar & IDE) + #R3.4b (`quotaSummary` descriptions & custom displayNames) + #R3.4a (post-await mask flip)
         const statePath = path.join(tmp, 'r3-privacy.json');
         const seed = new DurableState(statePath);
-        await seed.globalBucket().update('accountSnapshots', [{
+        const accounts = [{
             email: 'bob.secret@corp.example',
             name: 'Bob Secret',
             planName: 'Ultra',
@@ -2764,31 +2809,27 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             quotaCapsByPool: {
                 'bob.secret@corp.example': '   ',
             },
-        }]);
+        }];
         await seed.globalBucket().update('accountBillingDays', { 'bob.secret@corp.example': 15 });
         const customDailyState = makeSeededDailyStoreState(['2026-12-04'], 'alice.secret@corp.example', 'app');
         customDailyState.records['2026-12-04'].cycles[0].modelNames = ['alice.secret@corp.example/custom-gpt'];
-        (customDailyState.records['2026-12-04'].cycles[0] as unknown as Record<string, unknown>).gmModelBreakdown = {
+        customDailyState.records['2026-12-04'].cycles[0].gmModelStats = {
             'alice.secret@corp.example/custom-gpt': {
-                callCount: 4,
+                calls: 4,
                 inputTokens: 10_000,
                 outputTokens: 2_000,
                 thinkingTokens: 0,
                 cacheReadTokens: 30_000,
                 cacheCreationTokens: 0,
                 credits: 0,
-                responseTokens: 2_000,
-                totalTimeToFirstToken: 1,
-                totalStreamingSeconds: 2,
-                stopReasons: {},
-                avgContextUtilization: 0.1,
-                promptSectionTitles: [],
-                exactCostUsd: 1.25,
+                avgTTFT: 1,
+                cacheHitRate: 1,
+                estimatedCost: 1.25,
             },
         };
-        await seed.globalBucket().update('dailyStoreState', customDailyState);
         await seed.flush();
         await seed.dispose();
+        supplyPanelData(statePath, { accountSnapshots: accounts, dailyStoreState: customDailyState });
 
         const customQuotaWithDescriptions: UserQuotaSummary = {
             description: 'Enterprise tenant quota for AcmeSecretOrg (alice.secret@corp.example)',
@@ -2858,15 +2899,17 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 getAllTrajectories: async () => [],
             },
         });
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         seedCalibratedAccount(sidecar.getQuotaCapEstimator(), 'alice.secret@corp.example', 'alice.secret@corp.example', 55);
 
-        const maskedSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: true });
-        expect(JSON.stringify(maskedSnap)).not.toContain('bob.secret@corp.example');
-        expect(JSON.stringify(maskedSnap)).not.toContain('alice.secret@corp.example');
-        expect(JSON.stringify(maskedSnap)).not.toContain('AcmeSecretOrg');
+        const maskedSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: true, subject: fixturePanel });
+        const maskedJson = JSON.stringify(maskedSnap);
+        for (const privateLabel of ['bob.secret@corp.example', 'alice.secret@corp.example', 'AcmeSecretOrg']) {
+            expect.soft(maskedJson.includes(privateLabel), `Masked panel contains ${privateLabel}`).toBe(false);
+        }
         const snapAccounts = (maskedSnap.data as { accountSnapshots: AccountSnapshot[] }).accountSnapshots;
         const bobSnap = snapAccounts.find(a => a.planName === 'Ultra');
+        expect(bobSnap).toBeDefined();
         expect(bobSnap?.quotaCapsByPool).toBeUndefined();
 
         // #R3.4c: Masked Calendar JSON export scrubs dynamic keys inside `models` & `quotaPoolCaps` while preserving schema keys
@@ -2887,53 +2930,60 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         if (parsedExport.summary.quotaPoolCaps) {
             expect(Object.keys(parsedExport.summary.quotaPoolCaps).some(k => k.includes('alice.secret@corp.example'))).toBe(false);
         }
+        await sidecar.dispose();
+
+        const billingFile = path.join(tmp, 'r3-billing.json');
+        const billingSeed = new DurableState(billingFile);
+        const { quotaCapsByPool: _displayOnly, ...bobAccount } = accounts[0];
+        expect((await billingSeed.updateGlobalWithReceipt('accountSnapshots', [bobAccount])).committed).toBe(true);
+        billingSeed.dispose();
+        const billing = createSidecarRuntimeProvider({ statePath: billingFile, autoStart: false, disableCliScan: true, deps: { discoverLS: async () => null } });
 
         // #R3.4a: Re-masking `win-1` WHILE `setAccountBillingDay` & `removeAccount` await `durableState.flush()`
-        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: false });
+        await billing.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: false });
         let releaseFlush!: () => void;
-        const realFlush = sidecar.getDurableState().flush.bind(sidecar.getDurableState());
-        const gateFlushSpy = vi.spyOn(sidecar.getDurableState(), 'flush').mockImplementationOnce(async () => {
+        const realFlush = billing.getDurableState().flush.bind(billing.getDurableState());
+        const gateFlushSpy = vi.spyOn(billing.getDurableState(), 'flush').mockImplementationOnce(async () => {
             await new Promise<void>(r => { releaseFlush = r; });
             return realFlush();
         });
-        const pendingBill = sidecar.handleAction({
+        const pendingBill = billing.handleAction({
             command: 'setAccountBillingDay',
             windowId: 'win-1',
             email: 'bob.secret@corp.example',
             day: 20,
         });
         await Promise.resolve();
-        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: true });
+        await billing.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: true });
         releaseFlush();
         const billRes = await pendingBill;
         gateFlushSpy.mockRestore();
         expect(billRes.ok).toBe(true);
         expect(JSON.stringify(billRes)).not.toContain('bob.secret@corp.example');
 
-        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: false });
+        await billing.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: false });
         let releaseRemoveFlush!: () => void;
-        const gateRemoveSpy = vi.spyOn(sidecar.getDurableState(), 'flush').mockImplementationOnce(async () => {
+        const gateRemoveSpy = vi.spyOn(billing.getDurableState(), 'flush').mockImplementationOnce(async () => {
             await new Promise<void>(r => { releaseRemoveFlush = r; });
             return realFlush();
         });
-        const pendingRemove = sidecar.handleAction({
+        const pendingRemove = billing.handleAction({
             command: 'removeAccount',
             windowId: 'win-1',
             email: 'bob.secret@corp.example',
         });
         await Promise.resolve();
-        await sidecar.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: true });
+        await billing.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', privacyMasked: true });
         releaseRemoveFlush();
         const removeRes = await pendingRemove;
         gateRemoveSpy.mockRestore();
         expect(removeRes.ok).toBe(true);
         expect(JSON.stringify(removeRes)).not.toContain('bob.secret@corp.example');
-        await sidecar.dispose();
+        await billing.dispose();
 
         // 2. #R3.2 & #R3.3 (IDE Webview): `acct_ops@company.com` email is NEVER bypassed by `.startsWith('acct_')`,
         // and empty `quotaCapsByPool` is stripped on masked snapshots!
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'ide-r3-acct-prefix.json');
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
         const acctPrefixRunner = createAgyUsageCliRunner({
             explicitBinaryPath: '/usr/local/bin/agy',
             existsSync: () => true,
@@ -2943,7 +2993,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         });
         setIdeAgyUsageRunnerForTesting(acctPrefixRunner, false);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
         applyLiveModelStatus({
             ok: true,
             configs: makeModelConfigs(0.80, 0.90),
@@ -3109,14 +3159,14 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             outputTokensDelta: 4_000,
             dominantModelHint: 'gemini-4-neon',
         });
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         await sidecar.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true } });
 
         // Simulate LS quota outage (`lsQuota = null` while `cachedQuotaSummary` still holds pre-outage `0.90` / `0.95`!)
         // and run unverified CLI returning `0.20` (5h) / `0.25` (7d) on a different unverified account!
         lsQuota = null;
         clockMs += 30_000;
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         await sidecar.handleAction({ command: 'calibrateAgyUsage' });
 
         // #R3.13b: Display `quotaSummary` prefers newer `unverifiedCliQuotaSummary` (`0.20` / `0.25`) over stale pre-outage `cachedQuotaSummary` (`0.90` / `0.95`)!
@@ -3138,7 +3188,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         currentUserInfo = null;
         currentConfigs = makeModelConfigs(0.15, 0.15);
         clockMs += 30_000;
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         expect(sidecar.getQuotaCapEstimator().getActiveCycle({
             account: 'alice@corp.example',
             pool: 'gemini',
@@ -3149,7 +3199,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         currentUserInfo = { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro', availableCredits: [] } as unknown as UserStatusInfo;
         currentConfigs = makeModelConfigs(0.85, 0.85);
         clockMs += 10_000;
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
 
         const realSidecarFlush = sidecar.getDurableState().flush.bind(sidecar.getDurableState());
         let flushCallIdx = 0;
@@ -3181,8 +3231,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // 2. #R3.5 & #R3.11b in IDE (`extension.ts`)
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'r3-ide-5-11.json');
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
-        await activate(makeVscodeContext());
+        activateFixtureIde();
         applyLiveModelStatus({
             ok: true,
             configs: makeModelConfigs(0.88, 0.88),
@@ -3213,11 +3262,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             configs: makeModelConfigs(0.86, 0.86),
             userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
         });
-        let ideFlushIdx = 0;
         const origProtoFlush = DurableState.prototype.flush;
         const ideSelectiveSpy = vi.spyOn(DurableState.prototype, 'flush').mockImplementation(async function (this: DurableState) {
-            ideFlushIdx++;
-            if (ideFlushIdx === 2) {
+            if (this.getQuotaCapState().pinnedBaselines['alice@corp.example|premium|5h']?.impliedCapUsd === 130) {
                 return { committed: false, error: 'Simulated IDE second pin failure', retryScheduled: false } as never;
             }
             return origProtoFlush.call(this);
@@ -3321,8 +3368,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const tmp = makeTempDir();
         tmpDirs.push(tmp);
         const statePath = path.join(tmp, 'r3-inactive-bob.json');
-        const seed = new DurableState(statePath);
-        await seed.globalBucket().update('accountSnapshots', [{
+        supplyPanelData(statePath, { accountSnapshots: [{
             email: 'bob@corp.example',
             name: 'Bob Cached',
             planName: 'Ultra Plan',
@@ -3333,9 +3379,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             isActive: false,
             lastSeen: '2026-12-04T04:00:00.000Z',
             credits: [{ creditType: 'FLEX', creditAmount: 42 }],
-        }]);
-        await seed.flush();
-        await seed.dispose();
+        }] });
 
         const ls: LSInfo = { pid: 102, port: 50102, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
         const sidecar = createSidecarRuntimeProvider({
@@ -3361,11 +3405,12 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 getAllTrajectories: async () => [],
             },
         });
-        await sidecar.pollNow(true);
+        await requestFixtureRefresh(sidecar);
         const selBob = await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
         expect(selBob.ok).toBe(true);
 
-        const unmaskedBobSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
+        expect((await sidecar.handleAction({ command: 'setPrivacyMask', windowId: projectionWindowId(fixturePanel), masked: false })).ok).toBe(true);
+        const unmaskedBobSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', subject: fixturePanel });
         const bobUserInfo = (unmaskedBobSnap.data as { userInfo: UserStatusInfo | null }).userInfo;
         expect(bobUserInfo?.email).toBe('bob@corp.example');
         expect(bobUserInfo?.name).toBe('Bob Cached');
@@ -3382,10 +3427,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         await sidecar.dispose();
     });
 
-    it('#53.12..#53.16 (P2 closeout): resets verified generation on empty GetUserStatus, captures pin account before queue, omits named $ on unverified CLI overlay %, suppresses sub-0.5% fabricated $0 in statusline, and invalidates cached snapshot on selectAccount', async () => {
-        const tmp = makeTempDir();
-        tmpDirs.push(tmp);
-
+    it('#53.15: hides dollar values for positive fractions that round to zero, but shows exact zero', () => {
         // 1. #53.15: `0 < validFrac < 0.005` (`0.004` on `$1,000` cap -> `$4.00`, rounds to `0%`) suppresses `$` completely
         // (neither `$0` nor `$4`), whereas exact `0` (`0.0` on `$1,000` cap) still renders `$0` cleanly!
         const subHalfPctBucketLine = formatStatusLine(
@@ -3434,58 +3476,61 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         );
         expect(exactZeroBucketLine).toContain('Q 0%');
         expect(exactZeroBucketLine).toContain('$0');
+    });
 
-        // 2. #53.12, #53.13, #53.14 & #53.16 in App Sidecar
+    async function createCloseoutFixture(seedInactive = false) {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
         const statePath = path.join(tmp, 'r4-sidecar-closeout.json');
-        const seed = new DurableState(statePath);
-        await seed.globalBucket().update('accountSnapshots', [{
-            email: 'bob@corp.example',
-            name: 'Bob Cached',
-            planName: 'Ultra Plan',
-            tierName: 'Ultra Tier',
-            earliestResetTime: RESET_5H,
-            allResetTimes: [RESET_5H],
-            resetPools: [],
-            isActive: false,
-            lastSeen: '2026-12-04T04:00:00.000Z',
-        }]);
-        await seed.flush();
-        await seed.dispose();
+        if (seedInactive) {
+            const seed = new DurableState(statePath);
+            try {
+                await seed.globalBucket().update('accountSnapshots', [{
+                    email: 'bob@corp.example', name: 'Bob Cached', planName: 'Ultra Plan', tierName: 'Ultra Tier',
+                    earliestResetTime: RESET_5H, allResetTimes: [RESET_5H], resetPools: [], isActive: false, lastSeen: '2026-12-04T04:00:00.000Z',
+                }]);
+                expect((await seed.flush()).committed).toBe(true);
+            } finally { await seed.dispose(); }
+        }
 
-        let clockMs = REF_NOW;
-        let currentFullStatus: FullUserStatus = {
-            ok: true,
-            configs: makeModelConfigs(0.90, 0.90),
-            userInfo: {
-                email: 'alice@corp.example',
-                name: 'Alice Live',
-                planName: 'Pro Plan',
-                userTierName: 'Pro Tier',
-                availableCredits: [],
-            } as unknown as UserStatusInfo,
+        const fixture: { clockMs: number; lsQuota: UserQuotaSummary | null; cliQuota: UserQuotaSummary; currentFullStatus: FullUserStatus } = {
+            clockMs: REF_NOW,
+            lsQuota: makeQuotaSummary(0.90, 0.95),
+            cliQuota: makeQuotaSummary(0.20, 0.25),
+            currentFullStatus: {
+                ok: true,
+                configs: makeModelConfigs(0.90, 0.90),
+                userInfo: {
+                    email: 'alice@corp.example', name: 'Alice Live', planName: 'Pro Plan', userTierName: 'Pro Tier', availableCredits: [],
+                } as unknown as UserStatusInfo,
+            },
         };
-        let lsQuota: UserQuotaSummary | null = makeQuotaSummary(0.90, 0.95);
-        let cliQuota: UserQuotaSummary = makeQuotaSummary(0.20, 0.25);
         const ls: LSInfo = { pid: 205, port: 50205, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
+        const status = vi.fn(async () => fixture.currentFullStatus);
+        const quota = vi.fn(async () => fixture.lsQuota);
 
         const sidecar = createSidecarRuntimeProvider({
             statePath,
             autoStart: false,
             disableCliScan: true,
+            enableAgyUsageAutoFallback: false,
+            enableAutoUpdateCheck: false,
             deps: {
-                now: () => clockMs,
+                homedir: () => tmp,
+                now: () => fixture.clockMs,
                 discoverLS: async () => ls,
-                fetchFullUserStatus: async () => currentFullStatus,
-                fetchUserQuotaSummary: async () => lsQuota,
+                fetchFullUserStatus: status,
+                fetchUserQuotaSummary: quota,
+                fetchAvailableModels: async () => null,
                 fetchOrchestratorSettings: async () => null,
                 getAllTrajectories: async () => [],
                 agyUsageRunner: {
                     isRunning: () => false,
                     getStatus: () => ({
                         inFlight: false,
-                        lastSuccessAtMs: clockMs,
+                        lastSuccessAtMs: fixture.clockMs,
                         lastAutoAttemptAtMs: null,
-                        lastManualAttemptAtMs: clockMs,
+                        lastManualAttemptAtMs: fixture.clockMs,
                         autoCooldownRemainingMs: 0,
                         manualCooldownRemainingMs: 0,
                         lastStatus: 'ok',
@@ -3495,12 +3540,12 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                         ok: true,
                         status: 'ok',
                         trigger: 'manual',
-                        summary: cliQuota,
+                        summary: fixture.cliQuota,
                         binaryPath: '/usr/local/bin/agy',
                         durationMs: 10,
-                        completedAtMs: clockMs,
+                        completedAtMs: fixture.clockMs,
                         cooldownRemainingMs: 10_000,
-                        cachedFromAtMs: clockMs,
+                        cachedFromAtMs: fixture.clockMs,
                         accountVerified: false,
                         accountScope: 'unverified_cli',
                         estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
@@ -3509,6 +3554,24 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         });
 
+        closeoutProviders.push(sidecar);
+        return { sidecar, fixture, status, quota };
+    }
+
+    it('#53.16: selecting an inactive account immediately invalidates the cached live account snapshot', async () => {
+        const { sidecar } = await createCloseoutFixture(true);
+        await requestFixtureRefresh(sidecar);
+        expect((await sidecar.handleAction({ command: 'setPrivacyMask', windowId: projectionWindowId(fixturePanel), masked: false })).ok).toBe(true);
+        const preSelectSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', subject: fixturePanel });
+        expect((preSelectSnap.data as { userInfo: UserStatusInfo | null }).userInfo?.email).toBe('alice@corp.example');
+        expect((await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' })).ok).toBe(true);
+        const postSelectSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', subject: fixturePanel });
+        expect((postSelectSnap.data as { userInfo: UserStatusInfo | null }).userInfo?.email).toBe('bob@corp.example');
+        expect(postSelectSnap.meta?.dataSignatureHash).not.toBe(preSelectSnap.meta?.dataSignatureHash);
+    });
+
+    it('#53.14, #62.4 and #69.2: unverified CLI percentages never borrow named estimates from another window', async () => {
+        const { sidecar, fixture } = await createCloseoutFixture();
         seedCalibratedAccount(sidecar.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
         sidecar.getQuotaCapEstimator().observe({
             account: 'alice@corp.example',
@@ -3533,27 +3596,16 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             outputTokensDelta: 4_000,
             dominantModelHint: 'gemini-4-neon',
         });
-        await sidecar.pollNow(true);
-        await sidecar.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true, quotaWindowMode: '7d' } });
-
-        // #53.16: Warm `snapshotCache` with Alice BEFORE `selectAccount('bob@corp.example')`, then verify post-select `getSnapshot()`
-        // immediately returns Bob's snapshot and distinct `dataSignatureHash` (never stale cached Alice)!
-        const preSelectSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
-        expect((preSelectSnap.data as { userInfo: UserStatusInfo | null }).userInfo?.email).toBe('alice@corp.example');
-        await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
-        const postSelectSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: false });
-        expect((postSelectSnap.data as { userInfo: UserStatusInfo | null }).userInfo?.email).toBe('bob@corp.example');
-        expect((postSelectSnap.meta as { dataSignatureHash: string }).dataSignatureHash)
-            .not.toBe((preSelectSnap.meta as { dataSignatureHash: string }).dataSignatureHash);
-        await sidecar.handleAction({ command: 'selectAccount', email: '' });
+        await requestFixtureRefresh(sidecar);
+        expect((await sidecar.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true, quotaWindowMode: '7d' } })).ok).toBe(true);
 
         // #53.14: When LS quota RPC is unavailable and unverified CLI provides `20%` (5h) / `25%` (7d) for named Alice,
         // CDP overlay NEVER pairs unverified `25%` / `20%` with Alice's `~$95` / `~$90`!
-        lsQuota = null;
-        clockMs += 30_000;
-        await sidecar.pollNow(true);
-        await sidecar.handleAction({ command: 'calibrateAgyUsage' });
-        const unverifiedOverlay = sidecar.buildOverlayPayload(clockMs);
+        fixture.lsQuota = null;
+        fixture.clockMs += 30_000;
+        await requestFixtureRefresh(sidecar);
+        expect((await sidecar.handleAction({ command: 'calibrateAgyUsage' })).ok).toBe(true);
+        const unverifiedOverlay = sidecar.buildOverlayPayload(fixture.clockMs);
         const gemPoolBothUnverified = unverifiedOverlay.quotaPools.find(p => p.poolKey.includes('gemini'));
         expect(gemPoolBothUnverified?.weeklyRemainingPct).toBeCloseTo(25, 5);
         expect(gemPoolBothUnverified?.weeklyValueText).toBeUndefined();
@@ -3565,7 +3617,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // When unverified CLI only supplies 7d (`fiveHour: undefined`) while `effOverlayConfigs` has verified 5h (`90%`),
         // verified 5h `$` (`~$90`) remains allowed while unverified 7d `$` remains omitted!
-        cliQuota = {
+        fixture.cliQuota = {
             groups: [{
                 pool: 'gemini',
                 displayName: 'Gemini Models',
@@ -3580,9 +3632,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 buckets: [],
             }],
         };
-        clockMs += 15_000;
-        await sidecar.handleAction({ command: 'calibrateAgyUsage' });
-        const mixedOverlay = sidecar.buildOverlayPayload(clockMs);
+        fixture.clockMs += 15_000;
+        expect((await sidecar.handleAction({ command: 'calibrateAgyUsage' })).ok).toBe(true);
+        const mixedOverlay = sidecar.buildOverlayPayload(fixture.clockMs);
         const gemPoolMixed = mixedOverlay.quotaPools.find(p => p.poolKey.includes('gemini'));
         expect(gemPoolMixed?.remainingPct).toBeCloseTo(90, 5);
         expect(gemPoolMixed?.fiveHourCompactValueText).toContain('$90');
@@ -3603,8 +3655,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // #69.2: In `tightest` mode with verified `5h = 90%`, last verified `7d = 95%`, and unverified CLI `7d = 25%`,
         // `tightestQuotaWindowTag` is `'7d'` while `effectiveSessionCapPool.primaryWindow` (verified) is `'5h'` ->
         // `sidecar.buildOverlayPayload` MUST omit `estQuotaCapSummary` AND `cdp-overlay-main` MUST reject any stale `estQuotaCapSummary`!
-        await sidecar.handleAction({ command: 'updateAppSettings', patch: { quotaWindowMode: 'tightest' } });
-        const tightestMixedOverlay = sidecar.buildOverlayPayload(clockMs);
+        expect((await sidecar.handleAction({ command: 'updateAppSettings', patch: { quotaWindowMode: 'tightest' } })).ok).toBe(true);
+        const tightestMixedOverlay = sidecar.buildOverlayPayload(fixture.clockMs);
         expect(tightestMixedOverlay.tightestQuotaWindowTag).toBe('7d');
         expect(tightestMixedOverlay.estQuotaCapSummary).toBeUndefined();
         mixedHarness.handle.applyState(
@@ -3613,30 +3665,30 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         );
         expect(findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
         expect(mixedQpBody.textContent).not.toContain('$90');
-        await sidecar.handleAction({ command: 'updateAppSettings', patch: { quotaWindowMode: '7d' } });
+    });
 
+    it('#53.12: empty status cannot attribute newly fetched quota to the previously verified account', async () => {
+        const { sidecar, fixture, status, quota } = await createCloseoutFixture();
+        await requestFixtureRefresh(sidecar);
         // #53.12 (App Sidecar): Empty `GetUserStatus` (`configs: [], userInfo: null`) resets `userInfoVerifiedGeneration = -1`
         // so a subsequent `fetchUserQuotaSummary` (`0.11`) is NOT attributed to retained Alice!
-        currentFullStatus = { ok: true, configs: [], userInfo: null };
-        lsQuota = makeQuotaSummary(0.11, 0.11);
-        clockMs += 30_000;
-        await sidecar.pollNow(true);
+        fixture.currentFullStatus = { ok: true, configs: [], userInfo: null };
+        fixture.lsQuota = makeQuotaSummary(0.11, 0.11);
+        fixture.clockMs += 30_000;
+        await requestFixtureRefresh(sidecar);
+        expect(status).toHaveBeenCalledTimes(2);
+        expect(quota).toHaveBeenCalledTimes(2);
         expect(sidecar.getQuotaCapEstimator().getActiveCycle({
             account: 'alice@corp.example',
             pool: 'gemini',
             window: '5h',
         })?.monotonicFraction).toBeCloseTo(0.90, 5);
+    });
 
+    it('#53.13: both queued Sidecar pins commit for the account selected before the first flush', async () => {
+        const { sidecar } = await createCloseoutFixture(true);
+        await requestFixtureRefresh(sidecar);
         // #53.13 (App Sidecar): Switching `selectedAccountKey` to Bob while Alice's first pin flushes still pins Alice (not Bob) on queued pin #2!
-        currentFullStatus = {
-            ok: true,
-            configs: makeModelConfigs(0.90, 0.90),
-            userInfo: { email: 'alice@corp.example', name: 'Alice Live', planName: 'Pro', userTierName: 'Pro', availableCredits: [] } as unknown as UserStatusInfo,
-        };
-        lsQuota = makeQuotaSummary(0.90, 0.95);
-        clockMs += 10_000;
-        await sidecar.pollNow(true);
-
         let releaseSidecarPin1!: () => void;
         let sidecarFlushEntered!: () => void;
         const sidecarFlushGateReady = new Promise<void>(r => { sidecarFlushEntered = r; });
@@ -3648,14 +3700,15 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         });
         const pPin1 = sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '5h', impliedCapUsd: 100 });
         const pPin2 = sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'premium', window: '5h', impliedCapUsd: 140 });
-        await sidecarFlushGateReady;
+        await Promise.race([sidecarFlushGateReady, pPin1.then(() => { throw new Error('First Sidecar pin did not reach the flush gate'); })]);
         // Switch selected account to Bob WHILE `pPin1` is still awaiting flush and `pPin2` is queued behind it!
-        await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
+        const selected = await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
         releaseSidecarPin1();
         const [rPin1, rPin2] = await Promise.all([pPin1, pPin2]);
         gatePinSpy.mockRestore();
-        expect(rPin1.ok).toBe(true);
-        expect(rPin2.ok).toBe(true);
+        expect(selected.ok).toBe(true);
+        expect(rPin1).toMatchObject({ ok: true, result: { pinned: true, committed: true } });
+        expect(rPin2).toMatchObject({ ok: true, result: { pinned: true, committed: true } });
         expect(sidecar.getQuotaCapEstimator().getPinnedBaseline({
             account: 'alice@corp.example',
             pool: 'premium',
@@ -3666,8 +3719,18 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             pool: 'premium',
             window: '5h',
         })).toBeNull();
-        await sidecar.dispose();
+        const stored = new DurableState(sidecar.getDurableState().getFilePath());
+        try {
+            const pins = stored.getQuotaCapState().pinnedBaselines;
+            expect(pins['alice@corp.example|gemini|5h']?.impliedCapUsd).toBe(100);
+            expect(pins['alice@corp.example|premium|5h']?.impliedCapUsd).toBe(140);
+            expect(pins['bob@corp.example|premium|5h']).toBeUndefined();
+        } finally { await stored.dispose(); }
+    });
 
+    it('#71.2 and #74: cross-pool tightest overlays use only the displayed window’s provenance', async () => {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
         // #71.2: Active Gemini session (`5h: 60%` `Current Cycle` + `7d: 80%` `Pinned Baseline`, so `gemini.primaryWindow === '5h'`)
         // while Claude/GPT has `7d: 20%` in `quotaWindowMode: 'tightest'` (`displayedOverlayWin === '7d'`):
         // `sidecar71.buildOverlayPayload` exposes `7d`'s `Pinned Baseline` provenance, AND `cdp-overlay-main` never leaks `fallbackPool`'s `5h` provenance/badge!
@@ -3705,8 +3768,11 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             autoStart: false,
             disableCliScan: true,
             deps: {
-                now: () => clockMs,
-                discoverLS: async () => ls,
+                now: () => REF_NOW,
+                homedir: () => tmp,
+                discoverLS: async () => ({ pid: 0, port: 1, useTls: false, csrfToken: 'fixture' }),
+                fetchAvailableModels: async () => null,
+                refreshWorkflowImageUsage: async (_ls, usage) => usage,
                 fetchFullUserStatus: async () => ({
                     ok: true,
                     configs: makeModelConfigs(0.60, 0.85),
@@ -3739,13 +3805,15 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchGM: async () => null,
             },
         });
+        closeoutProviders.push(sidecar71);
         seedCalibratedAccount(sidecar71.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
-        await sidecar71.pollNow(true);
-        await sidecar71.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '7d', impliedCapUsd: 250 });
-        await sidecar71.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true, quotaWindowMode: 'tightest' } });
-        const crossPoolTightest = sidecar71.buildOverlayPayload(clockMs);
+        await requestFixtureRefresh(sidecar71);
+        expect((await sidecar71.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '7d', impliedCapUsd: 250 })).ok).toBe(true);
+        expect((await sidecar71.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true, quotaWindowMode: 'tightest' } })).ok).toBe(true);
+        const crossPoolTightest = sidecar71.buildOverlayPayload(REF_NOW);
         expect(crossPoolTightest.tightestQuotaWindowTag).toBe('7d');
         expect(crossPoolTightest.sessionQuotaProvenanceText).toContain('Pinned');
+        const mixedHarness = createOverlayHarness();
         mixedHarness.handle.applyState(
             {
                 ...crossPoolTightest,
@@ -3769,6 +3837,12 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
             { appTopBarEnabled: true, appComposerRingEnabled: false },
         );
+        const mixedTopHost = mixedHarness.doc.getElementById(CDP_TOPBAR_HOST_ID)!;
+        const mixedTotalPill = findOverlayEls(mixedTopHost.shadowRoot, el => el.getAttribute('data-view') === 'total')[0];
+        for (const listener of mixedTotalPill.listeners.get('click') ?? []) {
+            listener({ type: 'click', target: mixedTotalPill, preventDefault: () => {}, stopPropagation: () => {} });
+        }
+        const mixedQpBody = findOverlayEls(mixedTopHost.shadowRoot, el => el.classList.contains('acm-qp-body'))[0];
         const crossPoolCapRow = findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')[0];
         expect(crossPoolCapRow).toBeDefined();
         expect(crossPoolCapRow.textContent).toContain('~$200.00 left / ~$250.00 est.');
@@ -3810,26 +3884,28 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const sessCardPinned7d = findOverlayEls(mixedQpBody, el => el.classList.contains('acm-qp-session-card'))[0];
         expect(sessCardPinned7d.textContent).toContain('Pinned Baseline');
         expect(sessCardPinned7d.textContent).not.toContain('Lower vs Baseline');
-        await sidecar71.dispose();
+    });
 
-        // 3. #53.12 & #53.13 in IDE (`extension.ts`)
+    function activateCloseoutIde() {
+        const tmp = makeTempDir();
+        tmpDirs.push(tmp);
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'r4-ide-closeout.json');
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
-        await activate(makeVscodeContext());
-        applyLiveModelStatus({
+        activateFixtureIde();
+        expect(applyLiveModelStatus({
             ok: true,
             configs: makeModelConfigs(0.88, 0.88),
             userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
-        });
+        })).toBe(true);
+    }
+
+    it('#53.12: IDE rejects an empty status after verifying a named account', () => {
+        activateCloseoutIde();
         // Empty `GetUserStatus` (`ok: true, configs: [], userInfo: null`) returns `false` AND resets `userInfoVerifiedGeneration = -1`!
         expect(applyLiveModelStatus({ ok: true, configs: [], userInfo: null })).toBe(false);
+    });
 
-        // Re-verify Alice, queue two IDE pins on Alice, switch to Bob mid-flush -> both pins land on Alice, NEVER Bob!
-        applyLiveModelStatus({
-            ok: true,
-            configs: makeModelConfigs(0.88, 0.88),
-            userInfo: { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro' } as UserStatusInfo,
-        });
+    it('#53.13: both queued IDE pins commit for the account verified before the first flush', async () => {
+        activateCloseoutIde();
         let releaseIdePin1!: () => void;
         let ideFlushEntered!: () => void;
         const ideFlushGateReady = new Promise<void>(r => { ideFlushEntered = r; });
@@ -3841,8 +3917,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         });
         const ideP1 = pinIdeQuotaCapBaseline('gemini', '5h', 75);
         const ideP2 = pinIdeQuotaCapBaseline('premium', '5h', 150);
-        await ideFlushGateReady;
-        applyLiveModelStatus({
+        await Promise.race([ideFlushGateReady, ideP1.then(() => { throw new Error('First IDE pin did not reach the flush gate'); })]);
+        const switched = applyLiveModelStatus({
             ok: true,
             configs: makeModelConfigs(0.82, 0.82),
             userInfo: { email: 'bob@corp.example', name: 'Bob', planName: 'Ultra', userTierName: 'Ultra' } as UserStatusInfo,
@@ -3850,6 +3926,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         releaseIdePin1();
         const [ideR1, ideR2] = await Promise.all([ideP1, ideP2]);
         ideGateSpy.mockRestore();
+        expect(switched).toBe(true);
         expect(ideR1.ok).toBe(true);
         expect(ideR2.ok).toBe(true);
         expect(getIdeQuotaCapEstimator().getPinnedBaseline({
@@ -3862,5 +3939,12 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             pool: 'premium',
             window: '5h',
         })).toBeNull();
+        const stored = new DurableState(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH!);
+        try {
+            const pins = stored.getQuotaCapState().pinnedBaselines;
+            expect(pins['alice@corp.example|gemini|5h']?.impliedCapUsd).toBe(75);
+            expect(pins['alice@corp.example|premium|5h']?.impliedCapUsd).toBe(150);
+            expect(pins['bob@corp.example|premium|5h']).toBeUndefined();
+        } finally { await stored.dispose(); }
     });
 });

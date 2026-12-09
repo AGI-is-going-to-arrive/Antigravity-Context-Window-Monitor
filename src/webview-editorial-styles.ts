@@ -1,74 +1,596 @@
 /**
- * "The Studio Telemetry Ledger" — Modern Editorial Telemetry master stylesheet.
- * Loaded after base and per-tab styles so studio-neutral surfaces, Zero-Songti
- * CJK/Latin typography, bilingual subordination, semantic meters, and crisp
- * controls apply uniformly across all 9 tabs and Light / Dark / High-Contrast themes.
+ * SANROKstudio Editorial Print Craft — 8-State + D08 High-Contrast Design System.
+ *
+ * Canonical 8 states (`4` primary themes × orthogonal `+CB` SVG pattern mode):
+ *   1. `Paper` (`#EDEAE4` / `#EAE7E0`, zero shadow) + `Paper + CB`
+ *   2. `Ink`   (`#1F2829` / `#253031`, zero shadow, never `#000`) + `Ink + CB`
+ *   3. `Light` (`#F4F5F7` / `#FFFFFF`, calm graphite chrome) + `Light + CB`
+ *   4. `Dark`  (`#111419` / `#171B22`, mist mineral scale) + `Dark + CB`
+ * Plus `auto` (`Light ↔ Dark` or `Paper ↔ Ink` via `matchMedia`) and `D08` highest-priority
+ * `hc-dark` / `hc-light` (`27/42` base inheritance from `dark`/`light` + `15` HC overrides).
  */
-export function getEditorialStyles(): string {
+
+export type PrimaryThemeId = 'paper' | 'ink' | 'light' | 'dark';
+export type HighContrastThemeId = 'hc-dark' | 'hc-light';
+export type EffectiveThemeId = PrimaryThemeId | HighContrastThemeId;
+export type ThemeModeSetting = 'auto' | PrimaryThemeId;
+export type AutoThemePair = 'light-dark' | 'paper-ink';
+
+/** Complete 42-token SANROKstudio palette schema (`ARCHITECTURE_DEV_SPEC.md` §6.3.B). */
+export interface SanrokTokenPalette {
+    readonly bg: string;
+    readonly surface: string;
+    readonly surfaceWell: string;
+    readonly surfaceActive: string;
+    readonly cliBg: string;
+    readonly border: string;
+    readonly controlBorder: string;
+    readonly ink: string;
+    readonly inkSecondary: string;
+    readonly inkMuted: string;
+    readonly inkFaint: string;
+    readonly chromeFill: string;
+    readonly chromeSub: string;
+    readonly ctaInk: string;
+    readonly accent: string;
+    readonly good: string;
+    readonly goodText: string;
+    readonly goodSoft: string;
+    readonly warn: string;
+    readonly warnText: string;
+    readonly warnSoft: string;
+    readonly danger: string;
+    readonly dangerText: string;
+    readonly dangerSoft: string;
+    readonly c1: string;
+    readonly c2: string;
+    readonly c3: string;
+    readonly c4: string;
+    readonly c5: string;
+    readonly c6: string;
+    readonly c7: string;
+    readonly c8: string;
+    readonly c9: string;
+    readonly h0: string;
+    readonly h1: string;
+    readonly h2: string;
+    readonly h3: string;
+    readonly h4: string;
+    readonly hStroke: string;
+    readonly shadowCard: string;
+    readonly shadowSeg: string;
+    readonly shadowPop: string;
+}
+
+export type SanrokSeriesOverlay = Readonly<
+    Pick<SanrokTokenPalette, 'c1' | 'c2' | 'c3' | 'c4' | 'c5' | 'c6' | 'c7' | 'c8' | 'c9'>
+>;
+
+/** Exact 15 token keys overridden by `D08` High-Contrast modes (`42 - 15 = 27` inherited). */
+export type HighContrastOverride15 = Readonly<
+    Pick<
+        SanrokTokenPalette,
+        | 'bg'
+        | 'surface'
+        | 'surfaceWell'
+        | 'surfaceActive'
+        | 'border'
+        | 'controlBorder'
+        | 'ink'
+        | 'inkSecondary'
+        | 'inkMuted'
+        | 'inkFaint'
+        | 'chromeFill'
+        | 'ctaInk'
+        | 'shadowCard'
+        | 'shadowSeg'
+        | 'shadowPop'
+    >
+>;
+
+export const SANROK_BASE_PALETTES: Readonly<Record<PrimaryThemeId, SanrokTokenPalette>> = {
+    paper: {
+        bg: '#EDEAE4',
+        surface: '#EAE7E0',
+        surfaceWell: '#E4E0D8',
+        surfaceActive: '#DDD8CE',
+        cliBg: '#E1DED6',
+        border: '#CAC7C1',
+        controlBorder: '#7A766E',
+        ink: '#2B2A24',
+        inkSecondary: '#4A4841',
+        inkMuted: '#534F49',
+        inkFaint: '#76726A',
+        chromeFill: '#2F3A3C',
+        chromeSub: '#525C59',
+        ctaInk: '#ECFAFB',
+        accent: '#596B5C',
+        good: '#3F634D',
+        goodText: '#2D523B',
+        goodSoft: 'rgba(45, 82, 59, 0.11)',
+        warn: '#8A5E24',
+        warnText: '#694514',
+        warnSoft: 'rgba(138, 94, 36, 0.12)',
+        danger: '#A64336',
+        dangerText: '#872F23',
+        dangerSoft: 'rgba(166, 67, 54, 0.10)',
+        c1: '#3B566B',
+        c2: '#4E6B58',
+        c3: '#876229',
+        c4: '#9E4B3B',
+        c5: '#42666C',
+        c6: '#66635B',
+        c7: '#736F66',
+        c8: '#855550',
+        c9: '#5D6B4D',
+        h0: '#E2DED6',
+        h1: '#C5CEC6',
+        h2: '#97AA9C',
+        h3: '#596B5C',
+        h4: '#2F3A3C',
+        hStroke: '#76726A',
+        shadowCard: 'none',
+        shadowSeg: 'none',
+        shadowPop: 'none',
+    },
+    ink: {
+        bg: '#1F2829',
+        surface: '#253031',
+        surfaceWell: '#283435',
+        surfaceActive: '#2F3C3D',
+        cliBg: '#192122',
+        border: '#3B4445',
+        controlBorder: '#7D8A8B',
+        ink: '#EEF3F1',
+        inkSecondary: '#C6D0CE',
+        inkMuted: '#B4BEBF',
+        inkFaint: '#828F90',
+        chromeFill: '#E2E3DC',
+        chromeSub: '#9FB0AD',
+        ctaInk: '#1B1A15',
+        accent: '#869E8B',
+        good: '#7BAE8F',
+        goodText: '#9BD1AF',
+        goodSoft: 'rgba(123, 174, 143, 0.13)',
+        warn: '#D4A55E',
+        warnText: '#EAC07E',
+        warnSoft: 'rgba(212, 165, 94, 0.14)',
+        danger: '#D97766',
+        dangerText: '#F7A698',
+        dangerSoft: 'rgba(217, 119, 102, 0.14)',
+        c1: '#86ACC4',
+        c2: '#86AB93',
+        c3: '#D4AA6A',
+        c4: '#DC8B78',
+        c5: '#82ACB2',
+        c6: '#9EA8A5',
+        c7: '#889697',
+        c8: '#D1958C',
+        c9: '#9AB391',
+        h0: '#293536',
+        h1: '#3B4E49',
+        h2: '#567063',
+        h3: '#869E8B',
+        h4: '#D8DDD4',
+        hStroke: '#828F90',
+        shadowCard: 'none',
+        shadowSeg: 'none',
+        shadowPop: 'none',
+    },
+    light: {
+        bg: '#F4F5F7',
+        surface: '#FFFFFF',
+        surfaceWell: '#F1F3F6',
+        surfaceActive: '#E6E9EF',
+        cliBg: '#EEF1F5',
+        border: '#E1E5EC',
+        controlBorder: '#778192',
+        ink: '#1B1F26',
+        inkSecondary: '#454D5B',
+        inkMuted: '#525A68',
+        inkFaint: '#768091',
+        chromeFill: '#2C333F',
+        chromeSub: '#475569',
+        ctaInk: '#FFFFFF',
+        accent: '#456B94',
+        good: '#38725B',
+        goodText: '#265C47',
+        goodSoft: 'rgba(38, 92, 71, 0.10)',
+        warn: '#9A6A22',
+        warnText: '#754E12',
+        warnSoft: 'rgba(154, 106, 34, 0.11)',
+        danger: '#B54B3E',
+        dangerText: '#943226',
+        dangerSoft: 'rgba(181, 75, 62, 0.10)',
+        c1: '#456B94',
+        c2: '#467564',
+        c3: '#946B2D',
+        c4: '#A85C48',
+        c5: '#46737E',
+        c6: '#6A7180',
+        c7: '#747D8C',
+        c8: '#946071',
+        c9: '#637A4A',
+        h0: '#EAEDF2',
+        h1: '#CFDBE8',
+        h2: '#9DB7D1',
+        h3: '#5B80A6',
+        h4: '#355478',
+        hStroke: '#768091',
+        shadowCard: 'none',
+        shadowSeg: '0 1px 2px rgba(20, 26, 36, 0.08)',
+        shadowPop: '0 12px 32px rgba(15, 23, 42, 0.12)',
+    },
+    dark: {
+        bg: '#111419',
+        surface: '#171B22',
+        surfaceWell: '#1E232C',
+        surfaceActive: '#262C37',
+        cliBg: '#141920',
+        border: '#272E3A',
+        controlBorder: '#6D788D',
+        ink: '#EDF0F5',
+        inkSecondary: '#BFC7D5',
+        inkMuted: '#A3ADBE',
+        inkFaint: '#758095',
+        chromeFill: '#CBD5E1',
+        chromeSub: '#94A3B8',
+        ctaInk: '#111419',
+        accent: '#7BA3CC',
+        good: '#6EB398',
+        goodText: '#8CD1B6',
+        goodSoft: 'rgba(110, 179, 152, 0.13)',
+        warn: '#D4A564',
+        warnText: '#E6BB7E',
+        warnSoft: 'rgba(212, 165, 100, 0.14)',
+        danger: '#DC7F71',
+        dangerText: '#F59F91',
+        dangerSoft: 'rgba(220, 127, 113, 0.14)',
+        c1: '#7BA3CC',
+        c2: '#74AD99',
+        c3: '#D4A564',
+        c4: '#CF8974',
+        c5: '#73A6B3',
+        c6: '#9AA3B2',
+        c7: '#7D8799',
+        c8: '#C493A3',
+        c9: '#95B078',
+        h0: '#1E232C',
+        h1: '#24384E',
+        h2: '#355678',
+        h3: '#5883AD',
+        h4: '#7BA3CC',
+        hStroke: '#758095',
+        shadowCard: 'none',
+        shadowSeg: '0 1px 2px rgba(0, 0, 0, 0.24)',
+        shadowPop: '0 14px 36px rgba(0, 0, 0, 0.42)',
+    },
+} as const;
+
+export const SANROK_CB_SERIES: Readonly<{
+    readonly lightGround: SanrokSeriesOverlay;
+    readonly darkGround: SanrokSeriesOverlay;
+}> = {
+    lightGround: {
+        c1: '#005A8E',
+        c2: '#006B4F',
+        c3: '#8A5D00',
+        c4: '#A64600',
+        c5: '#1B6CA3',
+        c6: '#526073',
+        c7: '#8C436D',
+        c8: '#7A4E00',
+        c9: '#2E6930',
+    },
+    darkGround: {
+        c1: '#56B4E9',
+        c2: '#34D399',
+        c3: '#E69F00',
+        c4: '#F28149',
+        c5: '#93C5FD',
+        c6: '#98A6B8',
+        c7: '#E29CC4',
+        c8: '#F0B469',
+        c9: '#8ED18A',
+    },
+} as const;
+
+/** Exact 15-token High-Contrast overrides (`D08`). */
+export const SANROK_HC_OVERRIDES: Readonly<{
+    readonly hcDark15: HighContrastOverride15;
+    readonly hcLight15: HighContrastOverride15;
+}> = {
+    hcDark15: {
+        bg: '#000000',
+        surface: '#0A0A0A',
+        surfaceWell: '#121212',
+        surfaceActive: '#1F1F1F',
+        border: '#6FC3DF',
+        controlBorder: '#FFFFFF',
+        ink: '#FFFFFF',
+        inkSecondary: '#F0F0F0',
+        inkMuted: '#E0E0E0',
+        inkFaint: '#C8C8C8',
+        chromeFill: '#FFFFFF',
+        ctaInk: '#000000',
+        shadowCard: 'none',
+        shadowSeg: 'none',
+        shadowPop: 'none',
+    },
+    hcLight15: {
+        bg: '#FFFFFF',
+        surface: '#FFFFFF',
+        surfaceWell: '#F5F5F5',
+        surfaceActive: '#EAEAEA',
+        border: '#0F4A85',
+        controlBorder: '#000000',
+        ink: '#000000',
+        inkSecondary: '#141414',
+        inkMuted: '#242424',
+        inkFaint: '#404040',
+        chromeFill: '#000000',
+        ctaInk: '#FFFFFF',
+        shadowCard: 'none',
+        shadowSeg: 'none',
+        shadowPop: 'none',
+    },
+} as const;
+
+export const LINUX_SAFE_CJK_FONT_STACK =
+    '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback", sans-serif';
+
+export interface ResolveEffectiveThemeOptions {
+    readonly themeMode?: ThemeModeSetting;
+    readonly autoThemePair?: AutoThemePair;
+    readonly prefersDark?: boolean;
+    /** Host high-contrast detection ALWAYS wins over user manual or `auto` selection (`D08`). */
+    readonly hostHighContrast?: HighContrastThemeId | null;
+}
+
+export function resolveEffectiveThemeId(options: ResolveEffectiveThemeOptions): EffectiveThemeId {
+    if (options.hostHighContrast === 'hc-dark' || options.hostHighContrast === 'hc-light') {
+        return options.hostHighContrast;
+    }
+    const mode = options.themeMode ?? 'auto';
+    if (mode === 'paper' || mode === 'ink' || mode === 'light' || mode === 'dark') {
+        return mode;
+    }
+    const pair = options.autoThemePair ?? 'light-dark';
+    const dark = options.prefersDark === true;
+    if (pair === 'paper-ink') {
+        return dark ? 'ink' : 'paper';
+    }
+    return dark ? 'dark' : 'light';
+}
+
+/**
+ * Deterministic 42-token resolution (`D08`):
+ * - `hc-dark` inherits `27/42` tokens from `dark` (+ `CB_DARK_9` when `a11yPatternOverlay`) + `15` `hcDark15`.
+ * - `hc-light` inherits `27/42` tokens from `light` (+ `CB_LIGHT_9` when `a11yPatternOverlay`) + `15` `hcLight15`.
+ */
+export function resolveThemeTokenPalette(
+    theme: EffectiveThemeId,
+    a11yPatternOverlay = false,
+): SanrokTokenPalette {
+    if (theme === 'hc-dark') {
+        return {
+            ...SANROK_BASE_PALETTES.dark,
+            ...(a11yPatternOverlay ? SANROK_CB_SERIES.darkGround : {}),
+            ...SANROK_HC_OVERRIDES.hcDark15,
+        };
+    }
+    if (theme === 'hc-light') {
+        return {
+            ...SANROK_BASE_PALETTES.light,
+            ...(a11yPatternOverlay ? SANROK_CB_SERIES.lightGround : {}),
+            ...SANROK_HC_OVERRIDES.hcLight15,
+        };
+    }
+    const isDarkGround = theme === 'ink' || theme === 'dark';
+    const cbOverlay = a11yPatternOverlay
+        ? isDarkGround
+            ? SANROK_CB_SERIES.darkGround
+            : SANROK_CB_SERIES.lightGround
+        : {};
+    return {
+        ...SANROK_BASE_PALETTES[theme],
+        ...cbOverlay,
+    };
+}
+
+export function isDarkPolarityTheme(theme: EffectiveThemeId): boolean {
+    return theme === 'ink' || theme === 'dark' || theme === 'hc-dark';
+}
+
+/**
+ * Opposite-polarity switches (`Paper/Light/hc-light` <-> `Ink/Dark/hc-dark`) or
+ * `prefers-reduced-motion: reduce` cut synchronously in `0ms` (`[data-polarity-switching="1"]`);
+ * same-polarity switches (`Paper <-> Light`, `Ink <-> Dark`) glide over `260ms linear` (`CC-51`).
+ */
+export function shouldSuppressPolarityTransition(
+    prevTheme: EffectiveThemeId,
+    nextTheme: EffectiveThemeId,
+    prefersReducedMotion = false,
+): boolean {
+    if (prefersReducedMotion) {
+        return true;
+    }
+    return isDarkPolarityTheme(prevTheme) !== isDarkPolarityTheme(nextTheme);
+}
+
+export function paletteToCssVariablesMap(
+    palette: SanrokTokenPalette,
+): Readonly<Record<string, string>> {
+    return {
+        '--ed-bg': palette.bg,
+        '--ed-surface': palette.surface,
+        '--ed-surface-well': palette.surfaceWell,
+        '--ed-surface-active': palette.surfaceActive,
+        '--ed-cli-bg': palette.cliBg,
+        '--ed-border': palette.border,
+        '--ed-control-border': palette.controlBorder,
+        '--ed-ink': palette.ink,
+        '--ed-ink-secondary': palette.inkSecondary,
+        '--ed-ink-muted': palette.inkMuted,
+        '--ed-ink-faint': palette.inkFaint,
+        '--ed-chrome-fill': palette.chromeFill,
+        '--ed-chrome-sub': palette.chromeSub,
+        '--ed-cta-ink': palette.ctaInk,
+        '--ed-accent': palette.accent,
+        '--ed-good': palette.good,
+        '--ed-good-text': palette.goodText,
+        '--ed-good-soft': palette.goodSoft,
+        '--ed-warn': palette.warn,
+        '--ed-warn-text': palette.warnText,
+        '--ed-warn-soft': palette.warnSoft,
+        '--ed-danger': palette.danger,
+        '--ed-danger-text': palette.dangerText,
+        '--ed-danger-soft': palette.dangerSoft,
+        '--c1': palette.c1,
+        '--c2': palette.c2,
+        '--c3': palette.c3,
+        '--c4': palette.c4,
+        '--c5': palette.c5,
+        '--c6': palette.c6,
+        '--c7': palette.c7,
+        '--c8': palette.c8,
+        '--c9': palette.c9,
+        '--h0': palette.h0,
+        '--h1': palette.h1,
+        '--h2': palette.h2,
+        '--h3': palette.h3,
+        '--h4': palette.h4,
+        '--h-stroke': palette.hStroke,
+        '--ed-shadow-card': palette.shadowCard,
+        '--ed-shadow-seg': palette.shadowSeg,
+        '--ed-shadow-pop': palette.shadowPop,
+    };
+}
+
+function renderPaletteTokenCssLines(palette: SanrokTokenPalette): string {
+    return Object.entries(paletteToCssVariablesMap(palette))
+        .map(([k, v]) => `${k}: ${v};`)
+        .join('\n');
+}
+
+function renderSeriesOverlayCssLines(overlay: SanrokSeriesOverlay): string {
+    return Object.entries(overlay)
+        .map(([k, v]) => `--${k}: ${v};`)
+        .join('\n');
+}
+
+/**
+ * Zero-specificity `:where(#acm-inline-root)` rules for host-embedded inline widgets
+ * (`widget-inline-preview.html` parity, `CC-55` zero host style leakage).
+ */
+export function getInlineWidgetStyles(): string {
     return `
-        /* ═══ 1. Studio Telemetry Ledger Tokens ═══ */
-        body {
-            /* Elevation & Surfaces (Dark: Obsidian Slate) */
-            --ed-bg: #0D1014;
-            --ed-surface: #14181F;
-            --ed-surface-well: #1B212B;
-            --ed-surface-hover: #222A36;
-            --ed-surface-overlay: #181E27;
-            --ed-input-bg: #1B212B;
-            --ed-track: #232B38;
+        :where(#acm-inline-root),
+        :where(#acm-inline-root) :where(*, *::before, *::after) {
+            box-sizing: border-box;
+            border-width: 0;
+            border-style: solid;
+            border-color: var(--ed-border);
+            backdrop-filter: none;
+        }
+        :where(#acm-inline-root) {
+            --ed-sans-cjk: ${LINUX_SAFE_CJK_FONT_STACK};
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", var(--ed-sans-cjk);
+            font-size: 13px;
+            line-height: 1.5;
+            font-variant-numeric: tabular-nums lining-nums;
+            color: var(--ed-ink);
+            background: var(--ed-bg);
+        }
+        :where(#acm-inline-root[data-acm-theme="paper"]),
+        :where(#acm-inline-root[data-theme="paper"]) {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.paper)}
+            box-shadow: none;
+        }
+        :where(#acm-inline-root[data-acm-theme="ink"]),
+        :where(#acm-inline-root[data-theme="ink"]) {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.ink)}
+            box-shadow: none;
+        }
+        :where(#acm-inline-root[data-acm-theme="light"]),
+        :where(#acm-inline-root[data-theme="light"]) {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.light)}
+        }
+        :where(#acm-inline-root[data-acm-theme="dark"]),
+        :where(#acm-inline-root[data-theme="dark"]) {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.dark)}
+        }
+    `;
+}
 
-            /* Hairlines & Borders */
-            --ed-border: #232A35;
-            --ed-border-strong: #323C4C;
-            --ed-control-border: #5A687D;
+export function getEditorialStyles(): string {
+    const hcDarkResolved = resolveThemeTokenPalette('hc-dark', false);
+    const hcLightResolved = resolveThemeTokenPalette('hc-light', false);
+    return `
+        /* ═══ 0. Zero-CDN 1px Preflight Reset & Zero Backdrop Blur (SANROKstudio Craft) ═══ */
+        *, *::before, *::after {
+            box-sizing: border-box;
+            border-width: 0;
+            border-style: solid;
+            border-color: var(--ed-border);
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
+        }
+        [hidden] { display: none !important; }
 
-            /* Ink Hierarchy */
-            --ed-ink: #F2F4F8;
-            --ed-ink-secondary: #B6C0CE;
-            --ed-ink-muted: #8C98A9;
+        /* ═══ 1. SANROKstudio 8-State + D08 High-Contrast Token Cascade ═══ */
+        /* Default Dark Base + Backward-Compatible v1 Semantic Aliases */
+        body,
+        body:is([data-acm-theme="dark"], [data-theme="dark"]) {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.dark)}
 
-            /* Primary Accent (Studio Cobalt) */
-            --ed-accent: #5B9CF6;
-            --ed-accent-hover: #7AB2FA;
-            --ed-accent-track: #3B82F6;
-            --ed-accent-ink: #090D12;
-            --ed-accent-tint: rgba(91, 156, 246, 0.14);
-            --ed-accent-border: rgba(91, 156, 246, 0.36);
+            /* Legacy v1 Compatibility Aliases (mapped 1:1 to 42-token SSOT) */
+            --ed-surface-hover: var(--ed-surface-active);
+            --ed-surface-overlay: var(--ed-surface);
+            --ed-input-bg: var(--ed-surface-well);
+            --ed-track: var(--ed-border);
+            --ed-border-strong: var(--ed-control-border);
+            --ed-accent-hover: var(--ed-accent);
+            --ed-accent-track: var(--ed-accent);
+            --ed-accent-ink: var(--ed-cta-ink);
+            --ed-accent-tint: color-mix(in srgb, var(--ed-accent) 14%, transparent);
+            --ed-accent-border: color-mix(in srgb, var(--ed-accent) 36%, transparent);
+            --ed-good-fill: var(--ed-good);
+            --ed-good-tint: var(--ed-good-soft);
+            --ed-good-border: color-mix(in srgb, var(--ed-good) 36%, transparent);
+            --ed-warn-fill: var(--ed-warn);
+            --ed-warn-tint: var(--ed-warn-soft);
+            --ed-warn-border: color-mix(in srgb, var(--ed-warn) 36%, transparent);
+            --ed-danger-fill: var(--ed-danger);
+            --ed-danger-tint: var(--ed-danger-soft);
+            --ed-danger-border: color-mix(in srgb, var(--ed-danger) 38%, transparent);
+            --ed-chart-input: var(--c1);
+            --ed-chart-output: var(--c5);
+            --ed-chart-cache: var(--c2);
+            --ed-chart-thinking: var(--c7);
+            --ed-shadow-popover: var(--ed-shadow-pop);
+            --ed-shadow-tooltip: var(--ed-shadow-pop);
+            --ed-shadow-segment: var(--ed-shadow-seg);
 
-            /* Semantic Status */
-            --ed-good: #34D399;
-            --ed-good-fill: #10B981;
-            --ed-good-tint: rgba(52, 211, 153, 0.14);
-            --ed-good-border: rgba(52, 211, 153, 0.34);
+            /* Context Composition 9-Category Legacy Map -> Mineral Slots */
+            --ctx-cat-system: var(--c6);
+            --ctx-cat-rules-skills: var(--c3);
+            --ctx-cat-plugins-mcp: var(--c2);
+            --ctx-cat-subagents: var(--c8);
+            --ctx-cat-user: var(--c1);
+            --ctx-cat-assistant: var(--c7);
+            --ctx-cat-tools: var(--c4);
+            --ctx-cat-media: var(--c9);
+            --ctx-cat-other: var(--c5);
+            --ctx-cat-free: var(--ed-border);
 
-            --ed-warn: #F5B841;
-            --ed-warn-fill: #F59E0B;
-            --ed-warn-tint: rgba(245, 184, 65, 0.14);
-            --ed-warn-border: rgba(245, 184, 65, 0.34);
-
-            --ed-danger: #F87171;
-            --ed-danger-fill: #EF4444;
-            --ed-danger-tint: rgba(248, 113, 113, 0.14);
-            --ed-danger-border: rgba(248, 113, 113, 0.36);
-
-            /* 4-Series Chart Palette */
-            --ed-chart-input: #6E8BB8;
-            --ed-chart-output: #5B9CF6;
-            --ed-chart-cache: #34C3A4;
-            --ed-chart-thinking: #A78BFA;
-
-            /* Shadows (L3 Floating Overlays & Active Segmented Pill Only) */
-            --ed-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.32);
-            --ed-shadow-tooltip: 0 4px 14px rgba(0, 0, 0, 0.42);
-            --ed-shadow-segment: 0 1px 2px rgba(0, 0, 0, 0.35);
-
-            /* Typography (Zero-Songti CJK/Latin Discipline — NEVER generic serif) */
-            --ed-sans-cjk: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+            /* Typography (Zero-Songti CJK/Latin Discipline + Linux CJK Stack) */
+            --ed-sans-cjk: ${LINUX_SAFE_CJK_FONT_STACK};
             --ed-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", var(--ed-sans-cjk);
             --ed-display-latin: "New York", "Iowan Old Style", "Charter", "Palatino Linotype", Georgia, var(--ed-sans);
             --ed-mono: var(--vscode-editor-font-family, ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace);
 
-            /* Geometry & Motion */
+            /* Geometry & Same-Polarity 260ms Linear Glide */
             --ed-radius-xs: 4px;
             --ed-radius-sm: 6px;
             --ed-radius-md: 10px;
@@ -80,19 +602,8 @@ export function getEditorialStyles(): string {
             --ed-ease-spring: cubic-bezier(0.2, 0.8, 0.2, 1);
             --ed-dur-fast: 150ms;
             --ed-dur-med: 220ms;
+            --ed-polarity-glide: 260ms linear;
             --font-mono: var(--ed-mono);
-
-            /* Context Composition 9-Category Distinct Palette (Dark Mode) */
-            --ctx-cat-system: #7C93B0;
-            --ctx-cat-rules-skills: #F97352;
-            --ctx-cat-plugins-mcp: #22D3EE;
-            --ctx-cat-subagents: #F472B6;
-            --ctx-cat-user: #3B82F6;
-            --ctx-cat-assistant: #A855F7;
-            --ctx-cat-tools: #F5B841;
-            --ctx-cat-media: #22C55E;
-            --ctx-cat-other: #A8A29E;
-            --ctx-cat-free: var(--ed-track);
 
             color-scheme: dark;
             background: var(--ed-bg);
@@ -104,162 +615,92 @@ export function getEditorialStyles(): string {
             line-height: 1.54;
             font-variant-numeric: tabular-nums lining-nums;
             accent-color: var(--ed-accent);
+            transition: background-color var(--ed-polarity-glide), color var(--ed-polarity-glide), border-color var(--ed-polarity-glide);
         }
 
-        /* Light Mode: Alabaster Studio */
-        body:is(.vscode-light, [data-vscode-theme-kind="vscode-light"], [data-acm-theme="light"]) {
-            --ed-bg: #FAFBFC;
-            --ed-surface: #FFFFFF;
-            --ed-surface-well: #F2F4F8;
-            --ed-surface-hover: #E9EEF5;
-            --ed-surface-overlay: #FFFFFF;
-            --ed-input-bg: #FFFFFF;
-            --ed-track: #E2E7EF;
-
-            --ed-border: #E4E8EF;
-            --ed-border-strong: #C8D0DC;
-            --ed-control-border: #8792A4;
-
-            --ed-ink: #111318;
-            --ed-ink-secondary: #454D5B;
-            --ed-ink-muted: #5A6475;
-
-            --ed-accent: #1D4ED8;
-            --ed-accent-hover: #1E40AF;
-            --ed-accent-track: #1D4ED8;
-            --ed-accent-ink: #FFFFFF;
-            --ed-accent-tint: rgba(29, 78, 216, 0.10);
-            --ed-accent-border: rgba(29, 78, 216, 0.28);
-
-            --ed-good: #0B6B41;
-            --ed-good-fill: #128052;
-            --ed-good-tint: rgba(14, 116, 72, 0.10);
-            --ed-good-border: rgba(14, 116, 72, 0.28);
-
-            --ed-warn: #7C4402;
-            --ed-warn-fill: #B46909;
-            --ed-warn-tint: rgba(217, 119, 6, 0.12);
-            --ed-warn-border: rgba(180, 105, 9, 0.30);
-
-            --ed-danger: #C02430;
-            --ed-danger-fill: #D02B37;
-            --ed-danger-tint: rgba(220, 38, 38, 0.10);
-            --ed-danger-border: rgba(192, 36, 48, 0.30);
-
-            --ed-chart-input: #4E6588;
-            --ed-chart-output: #2563EB;
-            --ed-chart-cache: #0D7A64;
-            --ed-chart-thinking: #7C3AED;
-
-            /* Context Composition 9-Category Distinct Palette (Light Mode, WCAG AA) */
-            --ctx-cat-system: #475569;
-            --ctx-cat-rules-skills: #C2410C;
-            --ctx-cat-plugins-mcp: #0E7490;
-            --ctx-cat-subagents: #BE185D;
-            --ctx-cat-user: #1D4ED8;
-            --ctx-cat-assistant: #7E22CE;
-            --ctx-cat-tools: #A16207;
-            --ctx-cat-media: #15803D;
-            --ctx-cat-other: #78716C;
-            --ctx-cat-free: var(--ed-track);
-
-            --ed-shadow-popover: 0 12px 30px rgba(17, 19, 24, 0.12), 0 2px 8px rgba(17, 19, 24, 0.06);
-            --ed-shadow-tooltip: 0 4px 12px rgba(17, 19, 24, 0.14);
-            --ed-shadow-segment: 0 1px 2px rgba(17, 19, 24, 0.08);
-
+        /* 3. Light Mode (Calm Graphite Chrome + Low-Chroma Mineral Scale) */
+        body:is(.vscode-light, [data-vscode-theme-kind="vscode-light"]):not([data-acm-theme="paper"]):not([data-acm-theme="ink"]):not([data-acm-theme="dark"]),
+        body:is([data-acm-theme="light"], [data-theme="light"]),
+        [data-acm-theme="light"], [data-theme="light"] {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.light)}
             color-scheme: light;
         }
 
-        /* High-Contrast Themes (Dark & Light): native VS Code / App Sidecar / OS contrast pass-through */
-        body:is(.vscode-high-contrast, .vscode-high-contrast-light,
-            [data-vscode-theme-kind="vscode-high-contrast"], [data-vscode-theme-kind="vscode-high-contrast-light"],
-            [data-acm-theme="hc"], [data-acm-theme="hc-light"]) {
-            --ed-bg: var(--vscode-editor-background, Canvas);
-            --ed-surface: var(--vscode-editor-background, Canvas);
-            --ed-surface-well: var(--vscode-editor-background, Canvas);
-            --ed-surface-hover: var(--vscode-list-hoverBackground, Canvas);
-            --ed-surface-overlay: var(--vscode-editor-background, Canvas);
-            --ed-input-bg: var(--vscode-editor-background, Canvas);
-            --ed-track: var(--vscode-editor-background, Canvas);
-
-            --ed-border: var(--vscode-contrastBorder, CanvasText);
-            --ed-border-strong: var(--vscode-contrastBorder, CanvasText);
-            --ed-control-border: var(--vscode-contrastBorder, CanvasText);
-
-            --ed-ink: var(--vscode-foreground, CanvasText);
-            --ed-ink-secondary: var(--vscode-foreground, CanvasText);
-            --ed-ink-muted: var(--vscode-foreground, CanvasText);
-
-            --ed-accent: var(--vscode-textLink-foreground, LinkText);
-            --ed-accent-hover: var(--vscode-textLink-foreground, LinkText);
-            --ed-accent-track: var(--vscode-textLink-foreground, LinkText);
-            --ed-accent-ink: var(--vscode-editor-background, Canvas);
-            --ed-accent-tint: var(--vscode-list-hoverBackground, Canvas);
-            --ed-accent-border: var(--vscode-contrastBorder, CanvasText);
-
-            --ed-good: var(--vscode-foreground, CanvasText);
-            --ed-good-fill: var(--vscode-textLink-foreground, LinkText);
-            --ed-good-tint: var(--vscode-editor-background, Canvas);
-            --ed-good-border: var(--vscode-contrastBorder, CanvasText);
-
-            --ed-warn: var(--vscode-editorWarning-foreground, CanvasText);
-            --ed-warn-fill: var(--vscode-editorWarning-foreground, CanvasText);
-            --ed-warn-tint: var(--vscode-editor-background, Canvas);
-            --ed-warn-border: var(--vscode-contrastBorder, CanvasText);
-
-            --ed-danger: var(--vscode-errorForeground, CanvasText);
-            --ed-danger-fill: var(--vscode-errorForeground, CanvasText);
-            --ed-danger-tint: var(--vscode-editor-background, Canvas);
-            --ed-danger-border: var(--vscode-contrastBorder, CanvasText);
-
-            --ed-chart-input: var(--ed-ink);
-            --ed-chart-output: var(--ed-accent);
-            --ed-chart-cache: var(--ed-ink);
-            --ed-chart-thinking: var(--ed-accent);
-
-            --ed-shadow-popover: none;
-            --ed-shadow-tooltip: none;
-            --ed-shadow-segment: none;
-
-            /* Context Composition 9-Category Palette (High-Contrast Dark) */
-            --ctx-cat-system: #9FB8D8;
-            --ctx-cat-rules-skills: #FF8C69;
-            --ctx-cat-plugins-mcp: #38E8FF;
-            --ctx-cat-subagents: #FF85C8;
-            --ctx-cat-user: #60A5FA;
-            --ctx-cat-assistant: #C084FC;
-            --ctx-cat-tools: #FFD15C;
-            --ctx-cat-media: #4ADE80;
-            --ctx-cat-other: #D6D3D1;
-            --ctx-cat-free: Canvas;
-            --ctx-cat-free-border: #9CA3AF;
-        }
-        body:is(.vscode-high-contrast-light, [data-vscode-theme-kind="vscode-high-contrast-light"], [data-acm-theme="hc-light"]) {
+        /* 1. Paper Mode (SANROKstudio warm cotton matte paper — zero shadow everywhere) */
+        body:is([data-acm-theme="paper"], [data-theme="paper"]),
+        [data-acm-theme="paper"], [data-theme="paper"] {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.paper)}
             color-scheme: light;
-
-            /* Context Composition 9-Category Palette (High-Contrast Light — fixed dark-ink contrast on Canvas) */
-            --ctx-cat-system: #334155;
-            --ctx-cat-rules-skills: #9A3412;
-            --ctx-cat-plugins-mcp: #155E75;
-            --ctx-cat-subagents: #9D174D;
-            --ctx-cat-user: #1E40AF;
-            --ctx-cat-assistant: #6B21A8;
-            --ctx-cat-tools: #854D0E;
-            --ctx-cat-media: #166534;
-            --ctx-cat-other: #57534E;
-            --ctx-cat-free: Canvas;
-            --ctx-cat-free-border: #57534E;
         }
+
+        /* 2. Ink Mode (SANROKstudio deep sumi-pine ink #1F2829 — zero shadow, never #000) */
+        body:is([data-acm-theme="ink"], [data-theme="ink"]),
+        [data-acm-theme="ink"], [data-theme="ink"] {
+${renderPaletteTokenCssLines(SANROK_BASE_PALETTES.ink)}
+            color-scheme: dark;
+        }
+
+        /* 5. Orthogonal Colorblind-Safe Series Overlays (SC 1.4.11 >= 3.5:1 on both grounds) */
+        body:is(.vscode-light, [data-vscode-theme-kind="vscode-light"]):not([data-acm-theme="ink"]):not([data-acm-theme="dark"]):is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-acm-theme="paper"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-acm-theme="light"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-theme="paper"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-theme="light"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]) {
+${renderSeriesOverlayCssLines(SANROK_CB_SERIES.lightGround)}
+        }
+
+        body:not(.vscode-light):not([data-vscode-theme-kind="vscode-light"]):not([data-acm-theme="paper"]):not([data-acm-theme="light"]):is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-acm-theme="ink"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-acm-theme="dark"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-theme="ink"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-theme="dark"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]) {
+${renderSeriesOverlayCssLines(SANROK_CB_SERIES.darkGround)}
+        }
+
+        /* 6. D08 Top-Priority High-Contrast Host Overrides (27/42 dark/light inheritance + 15 HC overrides) */
+        body:is(.vscode-high-contrast, [data-vscode-theme-kind="vscode-high-contrast"], [data-acm-theme="hc-dark"], [data-acm-theme="hc"]),
+        [data-acm-theme="hc-dark"] {
+${renderPaletteTokenCssLines(hcDarkResolved)}
+            --ctx-cat-free: #000000;
+            --ctx-cat-free-border: #6FC3DF;
+            color-scheme: dark;
+        }
+        body:is(.vscode-high-contrast, [data-vscode-theme-kind="vscode-high-contrast"], [data-acm-theme="hc-dark"], [data-acm-theme="hc"]):is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-acm-theme="hc-dark"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]) {
+${renderSeriesOverlayCssLines(SANROK_CB_SERIES.darkGround)}
+        }
+
+        body:is(.vscode-high-contrast-light, [data-vscode-theme-kind="vscode-high-contrast-light"], [data-acm-theme="hc-light"]),
+        [data-acm-theme="hc-light"] {
+${renderPaletteTokenCssLines(hcLightResolved)}
+            --ctx-cat-free: #FFFFFF;
+            --ctx-cat-free-border: #0F4A85;
+            color-scheme: light;
+        }
+        body:is(.vscode-high-contrast-light, [data-vscode-theme-kind="vscode-high-contrast-light"], [data-acm-theme="hc-light"]):is([data-a11y-pattern="true"], [data-a11y-pattern="1"]),
+        [data-acm-theme="hc-light"]:is([data-a11y-pattern="true"], [data-a11y-pattern="1"]) {
+${renderSeriesOverlayCssLines(SANROK_CB_SERIES.lightGround)}
+        }
+${getEditorialBaseStyles()}
+${getInlineWidgetStyles()}
+    `;
+}
+
+export function getEditorialBaseStyles(): string {
+    return `
         body:is(.vscode-high-contrast, .vscode-high-contrast-light,
             [data-vscode-theme-kind="vscode-high-contrast"], [data-vscode-theme-kind="vscode-high-contrast-light"],
-            [data-acm-theme="hc"], [data-acm-theme="hc-light"])
+            [data-acm-theme="hc"], [data-acm-theme="hc-dark"], [data-acm-theme="hc-light"])
             :is(.ctx-dot.is-free, .ctx-seg-slice.is-free) {
             background: var(--ctx-cat-free, Canvas);
             outline: 1px solid var(--ctx-cat-free-border, var(--ed-border));
             opacity: 1;
         }
         @media (forced-colors: active) {
-
+            * {
+                forced-color-adjust: auto;
+                box-shadow: none !important;
+            }
             body .ctx-seg-slice:not(.is-free),
             body .ctx-dot:not(.is-free),
             body .ctx-legend-swatch {
@@ -271,6 +712,8 @@ export function getEditorialStyles(): string {
                 outline: 1px solid CanvasText;
             }
             body #acmRichTipPopover,
+            body #acmPersistentDrawerRoot,
+            body .conclusion-bar,
             body .overview-d9-banner,
             body .overview-swarm-strip,
             body .handoff-preview-box,
@@ -281,20 +724,22 @@ export function getEditorialStyles(): string {
                 background: Canvas;
                 color: CanvasText;
             }
-        
-
-            body :is(.app-onboarding-banner, .stg-card.is-target-highlight, .stg-globalrules-editor, .privacy-remask-placeholder) { border: 1px solid ButtonText; background: Canvas; color: CanvasText; forced-color-adjust: auto; }
-        
-}
+            body :is(.app-onboarding-banner, .stg-card.is-target-highlight, .stg-globalrules-editor, .privacy-remask-placeholder) {
+                border: 1px solid ButtonText;
+                background: Canvas;
+                color: CanvasText;
+                forced-color-adjust: auto;
+            }
+        }
         body:is(.vscode-high-contrast, .vscode-high-contrast-light,
             [data-vscode-theme-kind="vscode-high-contrast"], [data-vscode-theme-kind="vscode-high-contrast-light"],
-            [data-acm-theme="hc"], [data-acm-theme="hc-light"])
+            [data-acm-theme="hc"], [data-acm-theme="hc-dark"], [data-acm-theme="hc-light"])
             :is(.overview-meter, .quota-bar-wrap, .prc-monthly-bar-wrap, .cost-bar-track, .tool-rank-bar-wrap, .acct-quota-bar, .telemetry-bar-track, .telemetry-cache-bar-track, .ctx-seg-bar, .ctx-dot) {
             outline: 1px solid var(--ed-border);
         }
         body:is(.vscode-high-contrast, .vscode-high-contrast-light,
             [data-vscode-theme-kind="vscode-high-contrast"], [data-vscode-theme-kind="vscode-high-contrast-light"],
-            [data-acm-theme="hc"], [data-acm-theme="hc-light"])
+            [data-acm-theme="hc"], [data-acm-theme="hc-dark"], [data-acm-theme="hc-light"])
             .telemetry-cache-seg + .telemetry-cache-seg {
             border-inline-start: 1px solid var(--ed-bg);
         }
@@ -557,103 +1002,6 @@ export function getEditorialStyles(): string {
         body .overview-footer { padding: 12px 18px; }
         body .overview-footer .overview-action { margin-inline-start: 0; }
         body .overview-footer p strong { font-weight: 650; color: var(--ed-ink); }
-
-        /* ═══ 7. Tab 2: GM Data ═══ */
-        body .tab-pane .act-summary-bar {
-            background: var(--ed-surface);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-md);
-            padding: 12px 16px;
-            gap: 8px 20px;
-            box-shadow: none;
-        }
-        body .tab-pane .act-stat:not(.act-stat-warn) {
-            padding: 2px 0;
-            border: 0;
-            border-radius: 0;
-            background: transparent;
-            color: var(--ed-ink);
-        }
-        body .tab-pane .act-stat-warn {
-            padding: 2px 8px;
-            border: 1px solid var(--ed-danger-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-danger-tint);
-            color: var(--ed-danger);
-        }
-        body .tab-pane .act-stat-warn :is(.act-stat-icon, .act-stat-val, .act-stat-label) { color: var(--ed-danger); }
-        body .tab-pane :is(.act-stat-icon, .act-stat-val):not(.act-stat-warn *) { color: var(--ed-ink); }
-        body .tab-pane .act-stat .act-stat-val { font-weight: 650; }
-        body .tab-pane .act-stat:not(.act-stat-warn) .act-stat-label { color: var(--ed-ink-muted); letter-spacing: normal; }
-
-        body .tab-pane :is(
-            .telemetry-ledger-card,
-            .act-model-card,
-            .tool-rank-list,
-            .act-trend-container,
-            .act-conv-list,
-            .gm-err-card,
-            .ci-section,
-            .tool-cat-section,
-            .pending-archive-panel
-        ) {
-            background: var(--ed-surface);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-md);
-            box-shadow: none;
-        }
-        body .tab-pane .ledger-acct-card {
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            box-shadow: none;
-        }
-        body .tab-pane .cp-card {
-            background: var(--ed-surface);
-            border: 1px solid var(--ed-border);
-            border-left: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            box-shadow: none;
-        }
-        body .tab-pane .act-cards-grid {
-            grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-            gap: 14px;
-        }
-        body .tab-pane .act-model-card { overflow: hidden; }
-        body .tab-pane .act-model-card .act-card-header {
-            background: var(--ed-surface-well);
-            border: 0;
-            border-bottom: 1px solid var(--ed-border);
-            border-radius: 0;
-            padding: 10px 14px;
-            color: var(--ed-ink);
-        }
-        body .tab-pane .act-card-body { padding: 8px 14px 12px; }
-        body .tab-pane .act-card-row {
-            border-radius: var(--ed-radius-xs);
-            border-bottom: 1px solid var(--ed-border);
-        }
-        body .tab-pane .act-card-row:last-child { border-bottom: none; }
-        body .tab-pane .act-card-row:nth-child(even) { background: transparent; }
-        body .tab-pane .act-card-row .val { background: transparent; border-color: transparent; }
-        body .tab-pane .act-card-row .val:not(.val-cost):not(.val-hit):not(.val-credits) { color: var(--ed-ink); }
-        body .tab-pane .act-credit-calls { color: var(--ed-ink-muted); opacity: 1; }
-        body .tab-pane .tool-rank-list { padding: 12px 16px; }
-        body .tab-pane .tool-rank-name {
-            width: min(190px, 40%);
-            min-width: 0;
-            background: transparent;
-            border: 0;
-            color: var(--ed-ink);
-            font-family: var(--ed-mono);
-        }
-        body .tab-pane .tool-rank-idx { color: var(--ed-ink-muted); opacity: 1; }
-        body .tab-pane .tool-rank-bar-wrap { height: 8px; background: var(--ed-track); border-radius: var(--ed-radius-pill); overflow: hidden; }
-        body .tab-pane .tool-rank-row .tool-rank-bar { background: var(--ed-accent); border-radius: var(--ed-radius-pill); background-image: none; }
-        body .tab-pane .act-tl-turn { border: 1px solid var(--ed-border); border-radius: var(--ed-radius-md); background: var(--ed-surface); }
-        body .tab-pane :is(.act-tl-turn-header, .ci-section-header) { background: var(--ed-surface-well); }
-        body .tab-pane .act-trend-svg > polyline { stroke: var(--ed-accent); }
-        body .tab-pane .act-trend-svg > polygon { fill: var(--ed-accent-tint); }
 
         /* ═══ 8. Tab 4: Cost ═══ */
         body .tab-pane .prc-monthly-grand {
@@ -1156,30 +1504,9 @@ export function getEditorialStyles(): string {
             body .tab-pane .prc-monthly-grand-val:not(.is-unavailable) {
                 font-size: 1.5rem;
             }
-            body .tab-pane .act-summary-bar {
-                padding: 10px 12px;
-                gap: 6px 12px;
-            }
-            body .tab-pane .act-stat {
-                max-width: 100%;
-                flex-wrap: wrap;
-                white-space: normal;
-            }
-            body .tab-pane .act-conv-meta {
-                flex-wrap: wrap;
-                flex-shrink: 1;
-                min-width: 0;
-                max-width: 100%;
-            }
-            body .tab-pane .act-conv-meta-chip {
-                max-width: 100%;
-                white-space: normal;
-                overflow-wrap: anywhere;
-            }
             body .overview-context,
             body .overview-quota,
             body .overview-connection,
-            body .tab-pane .telemetry-ledger-card,
             body .profile-identity,
             body .profile-ai,
             body .stg-card,
@@ -1590,7 +1917,7 @@ export function getEditorialStyles(): string {
             }
         
 
-            body .tab-bar, body[data-acm-surface="app-sidecar"] .tab-bar { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px; }
+            body .tab-bar, body[data-acm-surface="app-sidecar"] .tab-bar { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 1px; }
             body .tab-bar .tab-btn, body[data-acm-surface="app-sidecar"] .tab-bar .tab-btn { padding: 7px 2px 8px; font-size: 10.5px; }
         
 }
@@ -3289,11 +3616,9 @@ export function getEditorialStyles(): string {
         body .handoff-preview-actions, body .recovery-brief-actions { display: inline-flex; flex-wrap: wrap; min-width: 0; max-width: 100%; align-items: center; gap: 6px; }
         body :is(.handoff-preview-actions, .recovery-brief-actions) .action-btn { height: auto; min-height: 24px; max-width: 100%; white-space: normal; }
         body .tab-pane .cal-export-actions,
-        body .tab-pane .quota-dual-head,
-        body .tab-pane .telemetry-ledger-row { flex-wrap: wrap; }
+        body .tab-pane .quota-dual-head { flex-wrap: wrap; }
         body .tab-pane .cal-export-actions,
-        body .tab-pane .model-card-pct,
-        body .tab-pane .telemetry-ledger-key { min-width: 0; max-width: 100%; flex-shrink: 1; }
+        body .tab-pane .model-card-pct { min-width: 0; max-width: 100%; flex-shrink: 1; }
         body .tab-pane .quota-dual-pct,
         body .tab-pane .cache-ttl-badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
         body #tab-settings .storage-actions .action-btn { max-width: 100%; min-height: 32px; height: auto; white-space: normal; }
@@ -3362,6 +3687,8 @@ export function getEditorialStyles(): string {
         body .quota-cycle-table tbody tr:last-child td { border-bottom: 0; }
         body .quota-cycle-mono { font-family: var(--ed-mono); font-variant-numeric: tabular-nums lining-nums; }
         body .native-hud-chip-cap { font-variant-numeric: tabular-nums lining-nums; color: var(--ed-ink-secondary); }
+        body .native-hud-quota-track { position: relative; display: inline-block; width: 28px; height: 4px; margin-inline-start: 5px; vertical-align: middle; border-radius: var(--ed-radius-pill); background: var(--ed-surface-well); overflow: hidden; }
+        body .native-hud-quota-fill { display: block; height: 100%; border-radius: var(--ed-radius-pill); background: currentColor; }
         body .native-hud-quota-caps { font-variant-numeric: tabular-nums lining-nums; color: var(--ed-ink-secondary); overflow-wrap: anywhere; }
         body .acct-quota-caps { margin-top: 3px; }
         @media (max-width: 480px) {
@@ -3372,17 +3699,277 @@ export function getEditorialStyles(): string {
             body .quota-cap-bar-meta, body .quota-cap-inline-row { font-size: 10.5px; gap: 2px 4px; }
         }
         
-        @media (prefers-reduced-motion: reduce) {
+        /* ═══ v2.1 SANROKstudio Print Craft, Polarity Guard, Drawer & Inline Rules ═══ */
+        /* Paper & Ink: strict zero box-shadow across all surfaces, cards, popovers & drawers */
+        body:is([data-acm-theme="paper"], [data-acm-theme="ink"], [data-theme="paper"], [data-theme="ink"]),
+        body:is([data-acm-theme="paper"], [data-acm-theme="ink"], [data-theme="paper"], [data-theme="ink"]) *,
+        [data-acm-theme="paper"], [data-acm-theme="paper"] *,
+        [data-acm-theme="ink"], [data-acm-theme="ink"] * {
+            box-shadow: none !important;
+        }
 
+        /* Synchronous 0ms opposite-polarity transition cut (CC-51) */
+        [data-polarity-switching="1"],
+        [data-polarity-switching="1"] *,
+        [data-polarity-switching="1"] *::before,
+        [data-polarity-switching="1"] *::after {
+            transition: none !important;
+            animation: none !important;
+        }
+
+        /* Data-Bound Takeaway CTA Banner (1px border + 6px dot, zero heavy 3px stripe) */
+        body .conclusion-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px 12px;
+            padding: 9px 12px;
+            margin: 0 0 12px;
+            border: 1px solid var(--ed-border);
+            border-radius: var(--ed-radius-md);
+            background: var(--ed-surface);
+            color: var(--ed-ink);
+            font-size: 12.5px;
+            line-height: 1.45;
+        }
+        body .conclusion-bar.is-warn {
+            border-color: var(--ed-warn);
+            background: var(--ed-warn-soft);
+        }
+        body .conclusion-bar.is-danger {
+            border-color: var(--ed-danger);
+            background: var(--ed-danger-soft);
+        }
+        body .conclusion-bar-main {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+            flex: 1 1 200px;
+        }
+        body .conclusion-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 999px;
+            background: var(--ed-chrome-fill);
+            flex-shrink: 0;
+        }
+        body .conclusion-bar.is-warn .conclusion-dot { background: var(--ed-warn); }
+        body .conclusion-bar.is-danger .conclusion-dot { background: var(--ed-danger); }
+        body .conclusion-cta {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            min-height: 26px;
+            padding: 3px 10px;
+            border: 1px solid var(--ed-control-border);
+            border-radius: var(--ed-radius-sm);
+            background: var(--ed-chrome-fill);
+            color: var(--ed-cta-ink);
+            font-size: 11.5px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        body .conclusion-cta:disabled {
+            opacity: 0.48;
+            cursor: not-allowed;
+        }
+        body .conclusion-cta:focus-visible {
+            outline: 2px solid var(--ed-accent);
+            outline-offset: 2px;
+        }
+
+        /* Editorial Hanko Alert Stamp (opaque surface backing inside selected/active rows >= 5.38:1 on Ink) */
+        body .hanko-alert {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 1px 7px;
+            border: 1px solid var(--ed-danger);
+            border-radius: var(--ed-radius-xs);
+            background: var(--ed-danger-soft);
+            color: var(--ed-danger-text);
+            font-size: 11px;
+            font-weight: 650;
+            letter-spacing: 0.01em;
+            line-height: 1.4;
+        }
+        body :is(.is-selected, .is-active, .is-current, [aria-selected="true"], tr:hover, .tm-tile:hover, .tm-tile:focus-visible) .hanko-alert {
+            background: var(--ed-surface);
+        }
+
+        /* 2-Tone Elapsed-Time Tick (.q-elapsed: 1px --ed-ink core + 1px --ed-surface left/right halo) */
+        body .q-elapsed {
+            position: absolute;
+            top: -2px;
+            bottom: -2px;
+            width: 3px;
+            transform: translateX(-1.5px);
+            background: var(--ed-ink);
+            border-left: 1px solid var(--ed-surface);
+            border-right: 1px solid var(--ed-surface);
+            pointer-events: none;
+            z-index: 3;
+        }
+
+        /* >= 24x24px Accessible ? Explain Targets & Dual-Layer Rich Tip Popover */
+        body .q-help-btn {
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 24px;
+            min-height: 24px;
+            width: 24px;
+            height: 24px;
+            padding: 0;
+            border: 1px solid var(--ed-border);
+            border-radius: var(--ed-radius-pill);
+            background: var(--ed-surface-well);
+            color: var(--ed-ink-secondary);
+            font-size: 11px;
+            font-weight: 650;
+            line-height: 1;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        body .q-help-btn:hover,
+        body .q-help-btn[aria-expanded="true"] {
+            background: var(--ed-surface-active);
+            border-color: var(--ed-control-border);
+            color: var(--ed-ink);
+        }
+        body .q-help-btn:focus-visible {
+            outline: 2px solid var(--ed-accent);
+            outline-offset: 2px;
+        }
+
+        /* D09 SVG Pattern Contrast Rules: 0% same-hue wash on active/selected/hover grounds & opacity: 1 */
+        body :is(.tm-tile, .tm-dim, .wf-cell, .ctx-compact-tile) {
+            opacity: 1 !important;
+        }
+        body :is(.tm-tile, .wf-cell, .ctx-compact-tile):is(:hover, :focus-visible, .is-selected, [aria-pressed="true"]) {
+            background: var(--ed-surface-active);
+            outline: 2px solid var(--ed-ink);
+            outline-offset: -2px;
+        }
+        body :is(.tm-tile, .wf-cell, .ctx-compact-tile):is(:hover, :focus-visible, .is-selected, [aria-pressed="true"]) .acm-pat-wash-bg,
+        body .acm-pat-active-no-wash .acm-pat-wash-bg {
+            fill-opacity: 0 !important;
+        }
+
+        /* SVG Chart Discipline: bar width <= 30px, >= 1px post-stroke gap, 0.15 area wash, >= 9px axis @ 360px */
+        body .acm-svg-bar {
+            max-width: 30px;
+        }
+        body .acm-svg-area-wash {
+            fill-opacity: 0.15;
+        }
+        body .acm-svg-axis-label {
+            font-size: 10px;
+            fill: var(--ed-ink-muted);
+            font-variant-numeric: tabular-nums;
+        }
+        @media (max-width: 640px) {
+            body .acm-svg-axis-label {
+                font-size: 9.5px;
+            }
+        }
+
+        /* Persistent Non-Modal Drawer (#acmPersistentDrawerRoot) */
+        body .acm-persistent-drawer {
+            position: fixed;
+            top: 0;
+            right: 0;
+            bottom: 0;
+            width: min(520px, 100vw);
+            z-index: 860;
+            display: flex;
+            flex-direction: column;
+            background: var(--ed-surface);
+            color: var(--ed-ink);
+            border-left: 1px solid var(--ed-control-border);
+            box-shadow: var(--ed-shadow-pop);
+            overflow: hidden;
+        }
+        body .acm-persistent-drawer[hidden] {
+            display: none !important;
+        }
+        body .acm-drawer-header {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--ed-border);
+            background: var(--ed-surface-well);
+            flex-shrink: 0;
+        }
+        body .acm-drawer-title-wrap {
+            min-width: 0;
+            flex: 1;
+        }
+        body .acm-drawer-title {
+            margin: 0;
+            font-size: 13.5px;
+            font-weight: 650;
+            color: var(--ed-ink);
+            overflow-wrap: anywhere;
+        }
+        body .acm-drawer-subtitle {
+            margin: 2px 0 0;
+            font-size: 11.5px;
+            color: var(--ed-ink-muted);
+        }
+        body .acm-drawer-close-btn {
+            appearance: none;
+            min-width: 28px;
+            min-height: 28px;
+            padding: 0 8px;
+            border: 1px solid var(--ed-control-border);
+            border-radius: var(--ed-radius-sm);
+            background: var(--ed-surface);
+            color: var(--ed-ink);
+            font-size: 12px;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        body .acm-drawer-body {
+            flex: 1;
+            min-height: 0;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+            padding: 14px 16px 20px;
+        }
+        @media (max-width: 480px) {
+            body .acm-persistent-drawer {
+                top: auto;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                width: 100%;
+                height: 54vh;
+                max-height: 54vh;
+                border-left: 0;
+                border-top: 1px solid var(--ed-control-border);
+                border-radius: var(--ed-radius-lg) var(--ed-radius-lg) 0 0;
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
             *,
             *::before,
             *::after {
-                animation-duration: 0.001ms !important;
+                animation: none !important;
+                transition: none !important;
+                animation-duration: 0ms !important;
                 animation-iteration-count: 1 !important;
-                transition-duration: 0.001ms !important;
+                transition-duration: 0ms !important;
                 scroll-behavior: auto !important;
             }
-        
-}
+        }
     `;
 }

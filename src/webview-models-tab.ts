@@ -10,10 +10,12 @@ import {
     DEFAULT_CONTEXT_LIMITS,
     ModelConfig,
     UserStatusInfo,
+    getCatalogModelSpec,
     getModelSpecs,
     ModelSpec,
     getAvailableImageModelSpecs,
     getQuotaPoolKey,
+    isImageGenerationModel,
     localizePickerEffortLabel,
     type OrchestratorSettings,
     type UserQuotaSummary,
@@ -37,7 +39,15 @@ import {
     formatRunwayBadgeHtml,
     type MonitorStaleState,
 } from './webview-overview-tab';
-import { buildDefaultModelCard, buildModelQuotaGrid, sortModels } from './webview-profile-tab';
+import {
+    buildDefaultModelCard,
+    buildModelQuotaGrid,
+    sortModels,
+    type QuotaAlignedTableSortCol,
+    type QuotaAlignedTableSortDir,
+    type QuotaBurnPoolInput,
+    type QuotaValuationBasis,
+} from './webview-profile-tab';
 import { esc, richTipBiAttrs as richTipAttrs, slugKey, tBiHtml } from './webview-helpers';
 
 export interface ModelsTabOptions {
@@ -68,6 +78,26 @@ export interface ModelsTabOptions {
     privacyMasked?: boolean;
     account?: string | null;
     viewportWidthPx?: number | null;
+    /** v2.0: Quota valuation basis (`'actual_api_1x'` default vs `'pool_baseline_weighted'`). */
+    quotaValuationBasis?: QuotaValuationBasis;
+    /** v2.0: Quota layout view (`'cards'` default vs `'table'`). */
+    quotaView?: 'cards' | 'table';
+    /** v2.0: 3-state sort column for aligned cycle table. */
+    quotaSortCol?: QuotaAlignedTableSortCol;
+    /** v2.0: 3-state sort direction for aligned cycle table. */
+    quotaSortDir?: QuotaAlignedTableSortDir;
+    /** v2.0: Optional quota curve series for `#quotaBurnSvg` OLS forecast chart. */
+    quotaCurves?: readonly QuotaBurnPoolInput[];
+    /** v2.0: Active selected curve ID in `#quotaBurnSvg`. */
+    selectedQuotaCurveId?: string;
+    /** v2.0: Copy register (`'plain'` default vs `'technical'`). */
+    copyRegister?: 'plain' | 'technical';
+    /** v2.0: Orthogonal `+CB` colorblind-safe SVG pattern overlay. */
+    a11yPatternOverlay?: boolean;
+    /** v2.0: Render empirical shared-pool weight disclaimer card. */
+    showEmpiricalDisclaimer?: boolean;
+    /** v2.0: Reference timestamp (ms) for deterministic elapsed ticks & OLS forecasts. */
+    nowMs?: number;
 }
 
 const ORCH_ICON_SVG = '<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15.5"/><path d="M15.5 7.5 13 15.5"/></svg>';
@@ -176,13 +206,18 @@ function providerLabelHtml(provider: string): string {
     return resolved ? esc(resolved) : tBiHtml('Provider not available', '暂无提供商信息');
 }
 
-function providerRichTipAttrs(key: string, provider: string): string {
+function providerRichTipAttrs(key: string, provider: string, isImageGeneration = false): string {
     const normalized = provider.replace(/^API_PROVIDER_/, '');
     const descMap: Record<string, readonly [string, string]> = {
-        GOOGLE_GEMINI: [
-            'Served directly by Google Gemini infrastructure and billed against the Gemini shared quota pool.',
-            '由 Google Gemini 平台直接提供服务，消耗 Gemini 共享配额池。',
-        ],
+        GOOGLE_GEMINI: isImageGeneration
+            ? [
+                'Served directly by Google Gemini infrastructure; image-generation allowance is separate from chat quota pools.',
+                '由 Google Gemini 平台直接提供服务；图片生成配额独立于对话共享配额池。',
+            ]
+            : [
+                'Served directly by Google Gemini infrastructure and billed against the Gemini shared quota pool.',
+                '由 Google Gemini 平台直接提供服务，消耗 Gemini 共享配额池。',
+            ],
         ANTHROPIC_VERTEX: [
             'Anthropic Claude model hosted through Google Cloud Vertex AI, drawing from the Claude / GPT quota pool.',
             '通过 Google Cloud Vertex AI 托管的 Anthropic Claude 模型，消耗 Claude / GPT 共享配额池。',
@@ -585,7 +620,7 @@ export function isZeroDayUnknownModel(
     explicitZeroDayIds?: readonly string[] | ReadonlySet<string>,
 ): boolean {
     const clean = (placeholderId || '').trim();
-    if (!clean || clean === 'MODEL_UNSPECIFIED' || clean === 'MODEL_PLACEHOLDER_M21') {
+    if (!clean || clean === 'MODEL_UNSPECIFIED' || isImageGenerationModel(clean)) {
         return false;
     }
     if (explicitZeroDayIds) {
@@ -594,6 +629,9 @@ export function isZeroDayUnknownModel(
         } else if (Array.isArray(explicitZeroDayIds) && explicitZeroDayIds.includes(clean)) {
             return true;
         }
+    }
+    if (getCatalogModelSpec(clean)) {
+        return false;
     }
     return !Object.prototype.hasOwnProperty.call(DEFAULT_CONTEXT_LIMITS, clean);
 }
@@ -678,7 +716,7 @@ export function buildModelInfoGrid(
                 <summary class="spec-header"><h3 class="spec-name">${esc(name)}</h3></summary>
                 <div class="spec-body">
                     ${zeroDayBadgeHtml}
-                    <p class="spec-provider"${providerRichTipAttrs(`models-spec-provider-${cardKey}`, s.apiProvider)}>${providerLabelHtml(s.apiProvider)}</p>
+                    <p class="spec-provider"${providerRichTipAttrs(`models-spec-provider-${cardKey}`, s.apiProvider, Boolean(s.isImageGeneration))}>${providerLabelHtml(s.apiProvider)}</p>
                     <dl class="spec-metrics">
                         <div class="spec-metric spec-limit" data-metric="compression-limit"${compactionTip}>
                             <dt>${tBiHtml('Effective Budget (Compaction Limit)', '自动压缩上限（有效预算）')}</dt>
@@ -923,6 +961,16 @@ export function buildModelsTabContent(
         isCustomModelActive: options.isCustomModelActive,
         viewportWidthPx: options.viewportWidthPx,
         showAgyCalibrate: true,
+        quotaValuationBasis: options.quotaValuationBasis,
+        quotaView: options.quotaView,
+        quotaSortCol: options.quotaSortCol,
+        quotaSortDir: options.quotaSortDir,
+        quotaCurves: options.quotaCurves,
+        selectedQuotaCurveId: options.selectedQuotaCurveId,
+        copyRegister: options.copyRegister,
+        a11yPatternOverlay: options.a11yPatternOverlay,
+        showEmpiricalDisclaimer: options.showEmpiricalDisclaimer,
+        nowMs: options.nowMs,
     });
     if (options.isCustomModelActive) {
         parts.push(buildCustomModelBannerHtml());

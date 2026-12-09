@@ -42,13 +42,40 @@ import {
 import {
     t,
     tBi,
+    tReg,
     getLanguage,
+    getCopyRegister,
+    isCopyRegister,
+    isLanguage,
+    isLanguagePreference,
+    getIdeLocaleSources,
+    resolvePerViewEffectiveLanguage,
     formatNumber,
     formatQuotaCapBaselineBadge,
     formatQuotaCapMixShiftNote,
     formatQuotaCapProvenanceLabel,
     formatQuotaCapValueText,
+    type CopyRegister,
+    type Language,
+    type LanguagePreference,
 } from './i18n';
+import type { CanonicalTabId } from './core/tab-routes';
+import {
+    buildContextAnatomyBarSvg,
+    buildPrimaryQuotaBarSvg,
+    buildStatusBarHoverSvgs,
+    classifyQuotaBarToneByUsedPct,
+    resolveContextSvgWatermarks,
+    resolveStatusBarTheme,
+    STATUSBAR_SVG_MAX_DATA_URI,
+    STATUSBAR_SVG_MAX_RAW_B64,
+    type ContextAnatomySvgInput,
+    type ContextSvgPartitionKey,
+    type PrimaryQuotaSvgInput,
+    type ResolvedStatusBarTheme,
+    type StatusBarHoverSvgBundle,
+    type StatusBarThemeOptions,
+} from './core/statusbar-svg';
 import { groupModelQuotas, type ModelQuotaGroup } from './model-quota';
 import { formatResetCountdownFromMs } from './reset-time';
 import { getDaysUntilBillingDay } from './billing-day';
@@ -71,11 +98,16 @@ import {
     budgetTooltipSections,
     getMaxQuotaRows,
     getSectionLineBudget,
+    isAtomicCommandLinkLine,
+    isAtomicDataUriLine,
+    isAtomicHoverLine,
+    measureMarkdownSvgBudgets,
     parseTooltipDensity,
     renderHoverSections,
     resolveEffectiveMode,
     SECTION_FULL_MAX_LINES,
     TOOLTIP_MAX_CHARS,
+    TOOLTIP_MAX_CHARS_SVG,
     TOOLTIP_MAX_LINES,
     truncateByDisplayWidth,
     type EffectiveMode,
@@ -129,6 +161,10 @@ export {
     applySectionBudget,
     budgetTooltipSections,
     renderHoverSections,
+    isAtomicDataUriLine,
+    isAtomicCommandLinkLine,
+    isAtomicHoverLine,
+    measureMarkdownSvgBudgets,
     COMPACT_MAX_QUOTA_ROWS,
     NORMAL_MAX_QUOTA_ROWS,
     COMPACT_MAX_LINES,
@@ -138,7 +174,18 @@ export {
     SECTION_FULL_MAX_LINES,
     TOOLTIP_MAX_LINES,
     TOOLTIP_MAX_CHARS,
+    TOOLTIP_MAX_CHARS_SVG,
+    STATUSBAR_SVG_MAX_RAW_B64,
+    STATUSBAR_SVG_MAX_DATA_URI,
 } from './tooltip-budget';
+export {
+    buildContextAnatomyBarSvg,
+    buildPrimaryQuotaBarSvg,
+    buildStatusBarHoverSvgs,
+    classifyQuotaBarToneByUsedPct,
+    resolveContextSvgWatermarks,
+    resolveStatusBarTheme,
+} from './core/statusbar-svg';
 export type {
     TooltipDensity,
     EffectiveMode,
@@ -147,9 +194,17 @@ export type {
     TooltipBudgetOptions,
     TooltipBudgetRenderedResult,
 } from './tooltip-budget';
+export type {
+    ContextAnatomySvgInput,
+    ContextSvgPartitionKey,
+    PrimaryQuotaSvgInput,
+    ResolvedStatusBarTheme,
+    StatusBarHoverSvgBundle,
+    StatusBarThemeOptions,
+} from './core/statusbar-svg';
 
 const REFRESH_COMMAND = 'antigravity-context-monitor.refresh';
-type HoverDestination = OverviewDestination | 'gmdata' | 'pricing';
+type HoverDestination = OverviewDestination | CanonicalTabId | 'gmdata' | 'pricing';
 
 // ─── Snapshot Types ───────────────────────────────────────────────────────────
 
@@ -469,14 +524,64 @@ function computeHoverExtras(
     };
 }
 
-// ─── Status Bar Colors ────────────────────────────────────────────────────────
+// ─── Status Bar Colors & v2 Unified Thresholds (65% / 85% / 100%) ────────────
 
-type StatusBarSeverity = 'ok' | 'warning' | 'error' | 'critical';
+export type StatusBarSeverity = 'ok' | 'warning' | 'error' | 'critical';
 
-function getSeverity(usagePercent: number): StatusBarSeverity {
-    if (usagePercent >= 80) { return 'critical'; }
-    if (usagePercent >= 50) { return 'warning'; }
+export const DEFAULT_CONTEXT_WARN_PCT = 65;
+export const DEFAULT_CONTEXT_CRITICAL_PCT = 85;
+export const DEFAULT_CONTEXT_OVERFLOW_PCT = 100;
+
+export function normalizeContextThresholds(
+    warnPct?: number | null,
+    criticalPct?: number | null,
+): { warnPct: number; criticalPct: number } {
+    const w = typeof warnPct === 'number' && Number.isFinite(warnPct) ? warnPct : DEFAULT_CONTEXT_WARN_PCT;
+    const c = typeof criticalPct === 'number' && Number.isFinite(criticalPct) ? criticalPct : DEFAULT_CONTEXT_CRITICAL_PCT;
+    if (w >= 40 && w < c && c <= 99) {
+        return { warnPct: w, criticalPct: c };
+    }
+    return { warnPct: DEFAULT_CONTEXT_WARN_PCT, criticalPct: DEFAULT_CONTEXT_CRITICAL_PCT };
+}
+
+export function classifyStatusBarContextSeverity(
+    rawUsagePercent: number | null | undefined,
+    warnPct = DEFAULT_CONTEXT_WARN_PCT,
+    criticalPct = DEFAULT_CONTEXT_CRITICAL_PCT,
+): StatusBarSeverity {
+    if (rawUsagePercent === null || rawUsagePercent === undefined || !Number.isFinite(rawUsagePercent) || rawUsagePercent < 0) {
+        return 'ok';
+    }
+    const thresholds = normalizeContextThresholds(warnPct, criticalPct);
+    if (rawUsagePercent >= DEFAULT_CONTEXT_OVERFLOW_PCT) { return 'critical'; }
+    if (rawUsagePercent >= thresholds.criticalPct) { return 'error'; }
+    if (rawUsagePercent >= thresholds.warnPct) { return 'warning'; }
     return 'ok';
+}
+
+function getSeverity(
+    usagePercent: number,
+    warnPct = DEFAULT_CONTEXT_WARN_PCT,
+    criticalPct = DEFAULT_CONTEXT_CRITICAL_PCT,
+): StatusBarSeverity {
+    return classifyStatusBarContextSeverity(usagePercent, warnPct, criticalPct);
+}
+
+function formatSpeedForRegister(
+    tokPerSec: number | null | undefined,
+    lang: Language,
+    register: CopyRegister,
+): string {
+    if (tokPerSec === null || tokPerSec === undefined || !Number.isFinite(tokPerSec) || tokPerSec <= 0) {
+        return '—';
+    }
+    if (lang === 'zh' && register === 'plain') {
+        const v = tokPerSec >= 999.95
+            ? `${(tokPerSec / 1000).toFixed(1)}k`
+            : tokPerSec.toFixed(1);
+        return tReg('perf.speedUnit', { v }, 'plain', 'zh');
+    }
+    return formatSpeed(tokPerSec);
 }
 
 function getSeverityColor(severity: StatusBarSeverity): vscode.ThemeColor | undefined {
@@ -591,6 +696,14 @@ export class StatusBarManager {
     private speedMetricMode: SpeedMetricMode = 'decode';
     private cachedCurrency: CurrencyConfig = { code: 'USD' };
     private cachedObservation: PublishedMonitorObservation | null = null;
+    private cachedContextPartitions: Partial<Record<ContextSvgPartitionKey, number>> | null = null;
+    private explicitThemePrefs: StatusBarThemeOptions = {};
+    private explicitCopyRegister: CopyRegister | undefined;
+    private explicitLanguagePref: LanguagePreference | undefined;
+    private explicitContextWarnPct: number | undefined;
+    private explicitContextCriticalPct: number | undefined;
+    private lastEventHostThemeKind: number | undefined;
+    private themeChangeDisposable: { dispose(): void } | undefined;
     private lastRender: LastRender = { kind: 'initializing' };
 
     // Last committed StatusBarItem property values — prevents redundant setter
@@ -611,9 +724,118 @@ export class StatusBarManager {
             100
         );
         this.statusBarItem.command = MONITOR_COMMAND;
+        this.themeChangeDisposable = (
+            vscode.window as unknown as {
+                activeColorTheme?: { kind?: number };
+                onDidChangeActiveColorTheme?: (listener: (theme?: { kind?: number }) => void) => { dispose(): void };
+            }
+        ).onDidChangeActiveColorTheme?.((theme) => {
+            const win = vscode.window as unknown as { activeColorTheme?: { kind?: number } };
+            this.lastEventHostThemeKind = (
+                typeof theme?.kind === 'number' && theme.kind !== win.activeColorTheme?.kind
+            )
+                ? theme.kind
+                : undefined;
+            this.refreshFromConfig();
+        });
         this.commitName(t('statusBar.name'));
         this.showInitializing();
         this.statusBarItem.show();
+    }
+
+    /** Optional programmatic override for 7-partition context anatomy token slices used in the hover SVG bar. */
+    setContextAnatomyPartitions(partitions: Partial<Record<ContextSvgPartitionKey, number>> | null): void {
+        this.cachedContextPartitions = partitions ? { ...partitions } : null;
+    }
+
+    /** Optional programmatic override for 8-state theme / `+CB` pattern overlay settings. */
+    setThemePreferences(prefs: StatusBarThemeOptions | null): void {
+        this.explicitThemePrefs = prefs ? { ...prefs } : {};
+    }
+
+    /** Optional programmatic override for `copyRegister: 'plain' | 'technical'`. */
+    setCopyRegister(register: CopyRegister | undefined): void {
+        this.explicitCopyRegister = register && isCopyRegister(register) ? register : undefined;
+    }
+
+    /** Optional programmatic override for `languagePreference: 'auto' | 'zh' | 'en' | 'both'`. */
+    setLanguagePreferenceOverride(pref: LanguagePreference | undefined): void {
+        this.explicitLanguagePref = pref && isLanguagePreference(pref) ? pref : undefined;
+    }
+
+    /** Optional programmatic override for context warning/critical thresholds (`40 <= warnPct < criticalPct <= 99`). */
+    setContextThresholds(opts: { warnPct?: number | null; criticalPct?: number | null } | null): void {
+        if (!opts) {
+            this.explicitContextWarnPct = undefined;
+            this.explicitContextCriticalPct = undefined;
+            return;
+        }
+        const normalized = normalizeContextThresholds(opts.warnPct, opts.criticalPct);
+        this.explicitContextWarnPct = normalized.warnPct;
+        this.explicitContextCriticalPct = normalized.criticalPct;
+    }
+
+    /** Resolve live VS Code `activeColorTheme.kind` (`HighContrast` -> `'hc-dark'`, `HighContrastLight` -> `'hc-light'`, `Dark` -> `'dark'`, `Light` -> `'light'`) merged with user `paper`/`ink`/`auto` + `a11yPatternOverlay`. */
+    getResolvedTheme(): ResolvedStatusBarTheme {
+        const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+        const liveActiveKind = (vscode.window as unknown as { activeColorTheme?: { kind?: number } }).activeColorTheme?.kind;
+        const hostKind = this.explicitThemePrefs.hostThemeKind !== undefined
+            ? this.explicitThemePrefs.hostThemeKind
+            : (this.lastEventHostThemeKind ?? liveActiveKind);
+        const themeMode = this.explicitThemePrefs.themeMode
+            ?? cfg.get<string | undefined>('themeMode', undefined)
+            ?? 'auto';
+        const autoThemePair = this.explicitThemePrefs.autoThemePair
+            ?? cfg.get<string | undefined>('autoThemePair', undefined)
+            ?? 'light-dark';
+        const cfgCb = cfg.get<boolean | undefined>('a11yPatternOverlay', undefined);
+        const a11yPatternOverlay = this.explicitThemePrefs.a11yPatternOverlay !== undefined
+            ? this.explicitThemePrefs.a11yPatternOverlay
+            : (typeof cfgCb === 'boolean' ? cfgCb : false);
+        return resolveStatusBarTheme({
+            hostThemeKind: hostKind,
+            themeMode,
+            autoThemePair,
+            a11yPatternOverlay,
+            explicitTheme: this.explicitThemePrefs.explicitTheme,
+        });
+    }
+
+    private resolveActiveLanguage(): Language {
+        if (this.explicitLanguagePref) {
+            if (isLanguage(this.explicitLanguagePref)) {
+                return this.explicitLanguagePref;
+            }
+            return resolvePerViewEffectiveLanguage('auto', getIdeLocaleSources());
+        }
+        const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+        const cfgPref = cfg.get<string | undefined>('languagePreference', undefined);
+        if (cfgPref && isLanguage(cfgPref)) {
+            return cfgPref;
+        }
+        if (cfgPref === 'auto') {
+            return resolvePerViewEffectiveLanguage('auto', getIdeLocaleSources());
+        }
+        return getLanguage();
+    }
+
+    private resolveActiveCopyRegister(): CopyRegister {
+        if (this.explicitCopyRegister) {
+            return this.explicitCopyRegister;
+        }
+        const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+        const cfgReg = cfg.get<string | undefined>('copyRegister', undefined);
+        if (cfgReg && isCopyRegister(cfgReg)) {
+            return cfgReg;
+        }
+        return getCopyRegister();
+    }
+
+    private resolveContextThresholds(): { warnPct: number; criticalPct: number } {
+        const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+        const warnRaw = this.explicitContextWarnPct ?? cfg.get<number | undefined>('contextWarnPct', undefined);
+        const critRaw = this.explicitContextCriticalPct ?? cfg.get<number | undefined>('contextCriticalPct', undefined);
+        return normalizeContextThresholds(warnRaw, critRaw);
     }
 
     private commitName(name: string): void {
@@ -1090,6 +1312,7 @@ export class StatusBarManager {
         this.lastRender = { kind: 'update', usage };
         const nowMs = Date.now();
         const projection = this.getActiveObservationProjection(usage);
+        const { warnPct, criticalPct } = this.resolveContextThresholds();
         let used: number | null;
         let limit: number | null;
         let percent: number | null;
@@ -1100,15 +1323,30 @@ export class StatusBarManager {
             used = projection.isIncomplete ? null : projection.usedTokens;
             limit = projection.isIncomplete ? null : projection.denominatorTokens;
             percent = projection.isIncomplete ? null : projection.primaryPct;
-            severity = severityFromHealthStatus(projection.healthStatus);
-            isOverflow = projection.isOverflow;
+            const rawEvalPct = projection.isIncomplete
+                ? null
+                : Math.max(projection.primaryPctRaw ?? 0, projection.compactionPct ?? 0);
+            isOverflow = !projection.isIncomplete && (
+                projection.isOverflow
+                || (projection.primaryPctRaw !== null && projection.primaryPctRaw >= DEFAULT_CONTEXT_OVERFLOW_PCT)
+            );
+            severity = projection.isIncomplete
+                ? 'ok'
+                : isOverflow
+                    ? 'critical'
+                    : (rawEvalPct !== null
+                        ? classifyStatusBarContextSeverity(rawEvalPct, warnPct, criticalPct)
+                        : severityFromHealthStatus(projection.healthStatus));
         } else {
             const reading = getContextReading(usage);
             used = reading.used;
             limit = reading.limit;
             percent = reading.percent;
-            severity = getSeverity(percent ?? 0);
-            isOverflow = percent !== null && percent > 100;
+            const unroundedPct = used !== null && limit !== null && limit > 0
+                ? (used / limit) * 100
+                : percent;
+            severity = getSeverity(unroundedPct ?? 0, warnPct, criticalPct);
+            isOverflow = unroundedPct !== null && unroundedPct >= DEFAULT_CONTEXT_OVERFLOW_PCT;
         }
 
         const backgroundColor = this.displayPrefs.showContext ? getSeverityColor(severity) : undefined;
@@ -1212,10 +1450,12 @@ export class StatusBarManager {
         const speed = projection
             ? (projection.isZeroStepFresh ? null : (projection.displaySpeedTps ?? fallbackSpeed))
             : fallbackSpeed;
+        const activeLang = this.resolveActiveLanguage();
+        const activeRegister = this.resolveActiveCopyRegister();
         const speedModeSuffix = this.speedMetricMode === 'e2e' ? ' E2E' : '';
         const speedSegment = this.displayPrefs.showSpeed && speed !== null && speed > 0
-            ? `$(pulse) ${formatSpeed(speed)}${speedModeSuffix}` : '';
-        const cacheLabel = getLanguage() === 'zh' ? '缓存' : 'Cache';
+            ? `$(pulse) ${formatSpeedForRegister(speed, activeLang, activeRegister)}${speedModeSuffix}` : '';
+        const cacheLabel = activeLang === 'zh' ? '缓存' : 'Cache';
         const cacheSegment = this.displayPrefs.showCacheHit
             && !projection?.isZeroStepFresh
             && primary
@@ -1304,19 +1544,25 @@ export class StatusBarManager {
         const connected = status.state !== 'connecting' && status.state !== 'disconnected';
         const groups = connected ? this.selectQuotaGroupsWithWindows(usage?.model) : [];
 
-        const density = resolveConfiguredDensity(vscode.workspace.getConfiguration('antigravityContextMonitor')
-            .get<string>('statusBar.tooltipDensity', 'auto'));
+        const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+        const density = resolveConfiguredDensity(cfg.get<string>('statusBar.tooltipDensity', 'auto'));
         const rawZoom = vscode.workspace.getConfiguration('window').get<number>('zoomLevel', 0);
         const zoom = Number.isFinite(rawZoom) ? rawZoom : 0;
-        const lang = getLanguage();
+        const lang = this.resolveActiveLanguage();
+        const copyRegister = this.resolveActiveCopyRegister();
+        const resolvedTheme = this.getResolvedTheme();
         const mode = resolveEffectiveMode(density, zoom, groups.length, lang);
         const full = density === 'full';
         logDensityDiagOnce(zoom, density, mode, groups.length, lang);
 
+        const svgBundle = connected
+            ? this.buildHoverSvgBundle(usage, groups, resolvedTheme, nowMs, cfg)
+            : null;
+
         const sections: HoverSection[] = [];
 
-        // P0: Header + Active Model / Orchestrator Route (+ Context Window Gauge)
-        const headerSection = this.buildHeaderSection(status, usage, connected, mode, full);
+        // P0: Header + Active Model / Orchestrator Route (+ Context Window Gauge & Hex Base64 SVG)
+        const headerSection = this.buildHeaderSection(status, usage, connected, mode, full, lang);
         if (status.state === 'disconnected') {
             sections.push(headerSection);
             sections.push({
@@ -1325,14 +1571,24 @@ export class StatusBarManager {
                 lines: [monitorBackendMessage(status.backendIssue)],
             });
         } else if (usage) {
-            const contextSection = this.buildContextSection(usage, mode, full);
+            const contextSection = this.buildContextSection(
+                usage,
+                mode,
+                full,
+                lang,
+                svgBundle?.withinBudget ? svgBundle.context.dataUri : undefined,
+            );
+            const heroNonSvgLines = contextSection.nonSvgLines
+                ? [...headerSection.lines, ...contextSection.nonSvgLines]
+                : undefined;
             sections.push({
                 id: 'hero',
                 priority: 0,
                 lines: [...headerSection.lines, ...contextSection.lines],
+                ...(heroNonSvgLines ? { nonSvgLines: heroNonSvgLines } : {}),
                 compactLines: [
                     headerSection.lines[0],
-                    ...(contextSection.compactLines ?? contextSection.lines),
+                    ...(contextSection.compactLines ?? contextSection.nonSvgLines ?? contextSection.lines),
                 ],
             });
         } else {
@@ -1341,19 +1597,29 @@ export class StatusBarManager {
 
         if (connected) {
             // P3: Latest Call (1-line summary in auto; full 4-col table in full)
-            const latestSection = this.buildLatestCallSection(mode, full);
+            const latestSection = this.buildLatestCallSection(mode, full, lang, copyRegister);
             if (latestSection) {
                 sections.push(latestSection);
             }
 
             // P1: Session & Today Cost + Cache + Speed Ledger (+ Orchestrator Split)
-            const kpiSection = this.buildSessionKpiSection(usage, mode, full);
+            const kpiSection = this.buildSessionKpiSection(usage, mode, full, lang, copyRegister);
             if (kpiSection) {
                 sections.push(kpiSection);
             }
 
-            // P0 (Protected): Dual-Window Quota Table (5h + Weekly, graceful 5h-only fallback)
-            sections.push(this.buildQuotaSection(groups, usage, mode, full, nowMs));
+            // P0 (Protected): Dual-Window Quota Table + Hex Base64 Quota Bar SVG (graceful ▰▱ fallback)
+            sections.push(
+                this.buildQuotaSection(
+                    groups,
+                    usage,
+                    mode,
+                    full,
+                    nowMs,
+                    lang,
+                    groups.length > 0 && svgBundle?.withinBudget ? svgBundle.quota.dataUri : undefined,
+                ),
+            );
 
             // P4: Smart Event-Driven Alerts + AI Credits
             const alertsSection = this.buildAlertsSection(usage, mode, full, nowMs);
@@ -1366,16 +1632,112 @@ export class StatusBarManager {
             this.clearStabilizedResetKeys('wk:');
         }
 
-        // P0: Pinned 1-Click Footer Action Bar
-        sections.push(this.buildFooterSection(mode));
+        // P0: Pinned 1-Click 7-Tab + Refresh Footer Action Bar
+        sections.push(this.buildFooterSection(lang));
 
+        const hasEmbeddedSvg = sections.some(s => s.lines.some(isAtomicDataUriLine));
         const budget = getSectionLineBudget(density, mode, zoom);
         const budgeted = budgetTooltipSections(sections, {
             lineBudget: budget,
             maxContentLines: TOOLTIP_MAX_LINES,
-            maxChars: TOOLTIP_MAX_CHARS,
+            maxChars: hasEmbeddedSvg ? TOOLTIP_MAX_CHARS_SVG : TOOLTIP_MAX_CHARS,
+            maxRawB64Chars: STATUSBAR_SVG_MAX_RAW_B64,
+            maxDataUriChars: STATUSBAR_SVG_MAX_DATA_URI,
         });
         return budgeted.markdown;
+    }
+
+    private buildHoverSvgBundle(
+        usage: ContextUsage | null,
+        groups: readonly ModelQuotaGroup[],
+        resolvedTheme: ResolvedStatusBarTheme,
+        nowMs: number,
+        cfg: vscode.WorkspaceConfiguration,
+    ): StatusBarHoverSvgBundle | null {
+        const projection = usage ? this.getActiveObservationProjection(usage) : null;
+        const fallbackReading = !projection && usage ? getContextReading(usage) : null;
+        const used = projection
+            ? (projection.isIncomplete ? null : projection.usedTokens)
+            : (fallbackReading?.used ?? null);
+        const limit = projection
+            ? (projection.isIncomplete ? null : projection.denominatorTokens)
+            : (fallbackReading?.limit ?? null);
+        const basis: 'compaction' | 'native' = projection
+            ? projection.actualBasis
+            : (cfg.get<string>('contextPctBasis', 'compaction') === 'native' ? 'native' : 'compaction');
+        const compactionLimit = projection
+            ? (projection.actualBasis === 'native' ? projection.secondaryDenominatorTokens : projection.denominatorTokens)
+            : (basis === 'compaction' ? limit : null);
+
+        const totalThinkingHint = this.cachedExtras
+            ? this.cachedExtras.primaryCalls.reduce((sum, c) => sum + Math.max(0, c.thinkingTokens || 0), 0)
+            : null;
+
+        const contextInput: ContextAnatomySvgInput = {
+            usedTokens: used,
+            limitTokens: limit,
+            basis,
+            compactionLimit,
+            partitions: this.cachedContextPartitions ?? undefined,
+            fallbackHints: {
+                outputTokens: usage?.totalOutputTokens ?? null,
+                toolResultsTokens: usage?.totalToolCallOutputTokens ?? null,
+                thinkingTokens: totalThinkingHint,
+            },
+            watermarks: projection && projection.markers.length > 0
+                ? projection.markers.map(m => ({ kind: m.id, tokens: m.tokens, pctOfBar: m.positionPct }))
+                : undefined,
+            width: 96,
+            height: 10,
+        };
+
+        // Derive stabilized minute-aligned elapsed % for Primary (and optional 7d) Quota SVG so sub-minute polls never flicker
+        const alignedNow = Math.floor(nowMs / 60_000) * 60_000;
+        const primaryGroup = groups[0];
+        let rem5hPct: number | null = null;
+        let elapsed5hPct: number | null = null;
+        let rem7dPct: number | null = null;
+        let elapsed7dPct: number | null = null;
+
+        if (primaryGroup) {
+            const fiveHourValid = validQuotaFraction(primaryGroup.fiveHourQuota?.remainingFraction);
+            const fallbackMin = validQuotaFraction(primaryGroup.minimum);
+            const frac5h = fiveHourValid ?? fallbackMin;
+            rem5hPct = frac5h !== null ? frac5h * 100 : null;
+
+            const rawReset5h = validResetTimestamp(primaryGroup.fiveHourQuota?.resetTime)
+                ?? (!primaryGroup.resetDiffers ? validResetTimestamp(primaryGroup.resetTime) : null);
+            if (rawReset5h !== null && rawReset5h > nowMs) {
+                const stabKey = validResetTimestamp(primaryGroup.fiveHourQuota?.resetTime) !== null
+                    ? `5h:${primaryGroup.key}`
+                    : `fb:${primaryGroup.key}`;
+                const stabilizedReset = this.stabilizeResetMinute(stabKey, rawReset5h);
+                const FIVE_HOUR_MS = 5 * 3_600_000;
+                const remMs = Math.max(0, Math.min(FIVE_HOUR_MS, stabilizedReset - alignedNow));
+                elapsed5hPct = ((FIVE_HOUR_MS - remMs) / FIVE_HOUR_MS) * 100;
+            }
+
+            const weeklyValid = validQuotaFraction(primaryGroup.weeklyQuota?.remainingFraction);
+            if (weeklyValid !== null) {
+                rem7dPct = weeklyValid * 100;
+                const rawReset7d = validResetTimestamp(primaryGroup.weeklyQuota?.resetTime);
+                if (rawReset7d !== null && rawReset7d > nowMs) {
+                    const stabilized7d = this.stabilizeResetMinute(`wk:${primaryGroup.key}`, rawReset7d);
+                    const SEVEN_DAY_MS = 7 * 24 * 3_600_000;
+                    const remMs = Math.max(0, Math.min(SEVEN_DAY_MS, stabilized7d - alignedNow));
+                    elapsed7dPct = ((SEVEN_DAY_MS - remMs) / SEVEN_DAY_MS) * 100;
+                }
+            }
+        }
+
+        const quotaInput: PrimaryQuotaSvgInput = {
+            primary: { remainingPct: rem5hPct, elapsedPct: elapsed5hPct },
+            secondary: rem7dPct !== null ? { remainingPct: rem7dPct, elapsedPct: elapsed7dPct } : null,
+            directionMode: this.quotaDirectionMode,
+            width: 88,
+        };
+
+        return buildStatusBarHoverSvgs(contextInput, quotaInput, resolvedTheme);
     }
 
     private buildHeaderSection(
@@ -1383,7 +1745,8 @@ export class StatusBarManager {
         usage: ContextUsage | null,
         connected: boolean,
         mode: EffectiveMode,
-        full: boolean,
+        _full: boolean,
+        lang: Language = this.resolveActiveLanguage(),
     ): HoverSection {
         const stateIcon = monitorStateIcon(status.state);
         const stateLabel = monitorStatusLabel(status.state);
@@ -1406,7 +1769,6 @@ export class StatusBarManager {
             };
         }
 
-        const lang = getLanguage();
         const rawTitle = normalizeHoverLine(usage.title || '') || t('panel.currentSessionLabel');
         const title = formatHoverText(rawTitle, mode === 'compact' ? 30 : 44);
         const stepsSuffix = usableCount(usage.stepCount) && usage.stepCount > 0
@@ -1447,8 +1809,15 @@ export class StatusBarManager {
         };
     }
 
-    private buildContextSection(usage: ContextUsage, mode: EffectiveMode, full: boolean): HoverSection {
+    private buildContextSection(
+        usage: ContextUsage,
+        mode: EffectiveMode,
+        full: boolean,
+        lang: Language = this.resolveActiveLanguage(),
+        contextSvgDataUri?: string,
+    ): HoverSection {
         const projection = this.getActiveObservationProjection(usage);
+        const { criticalPct } = this.resolveContextThresholds();
         const fallbackReading = projection ? null : getContextReading(usage);
         const used = projection
             ? (projection.isIncomplete ? null : projection.usedTokens)
@@ -1459,28 +1828,42 @@ export class StatusBarManager {
         const percent = projection
             ? (projection.isIncomplete ? null : projection.primaryPct)
             : fallbackReading!.percent;
+        const unroundedPct = projection
+            ? projection.primaryPctRaw
+            : (used !== null && limit !== null && limit > 0 ? (used / limit) * 100 : percent);
         const pctLabel = projection
             ? projection.primaryPctText
             : (percent !== null ? `${percent.toFixed(1)}%` : '—');
         const gaugePct = projection ? projection.geometryFillPct : (percent ?? 0);
         const compactionWarn = projection
-            ? projection.compactionWarningActive
-            : (percent !== null && percent >= 80);
-        const isOverflow = projection ? projection.isOverflow : (percent !== null && percent > 100);
+            ? (projection.compactionWarningActive || (unroundedPct !== null && unroundedPct >= criticalPct))
+            : (unroundedPct !== null && unroundedPct >= criticalPct);
+        const isOverflow = projection
+            ? (projection.isOverflow || (unroundedPct !== null && unroundedPct >= DEFAULT_CONTEXT_OVERFLOW_PCT))
+            : (unroundedPct !== null && unroundedPct >= DEFAULT_CONTEXT_OVERFLOW_PCT);
         const basisSuffix = projection && projection.actualBasis === 'native' && projection.hasDualCap
             ? ` *(${tBi('Native', '原生窗口')})*`
             : '';
         const remaining = getContextRemaining(used, limit);
         const lines: string[] = [];
+        const nonSvgLines: string[] = [];
         const compactLines: string[] = [];
 
         if (used !== null && limit !== null && percent !== null) {
             const number = full ? (n: number) => formatNumber(n) : formatTokenCount;
-            const gauge = buildUnicodeGauge(gaugePct, 8);
-            const lead = `$(dashboard) **${tBi('Context', '上下文')}** \`${gauge}\` **${pctLabel}**${basisSuffix} · **${number(used)}** / ${number(limit)} tokens`;
-            compactLines.push(lead);
+            const unicodeGauge = `\`${buildUnicodeGauge(gaugePct, 8)}\``;
+            const svgAlt = lang === 'zh' ? '上下文构成' : 'Context';
+            const activeGauge = contextSvgDataUri
+                ? `![${svgAlt}](${contextSvgDataUri})`
+                : unicodeGauge;
+            const buildLead = (gaugeToken: string) =>
+                `$(dashboard) **${tBi('Context', '上下文')}** ${gaugeToken} **${pctLabel}**${basisSuffix} · **${number(used)}** / ${number(limit)} tokens`;
+            const unicodeLead = buildLead(unicodeGauge);
+            const primaryLead = buildLead(activeGauge);
+            compactLines.push(unicodeLead);
             if (mode === 'compact') {
-                lines.push(lead);
+                lines.push(primaryLead);
+                nonSvgLines.push(unicodeLead);
             } else {
                 const nearWarn = compactionWarn
                     ? ` · $(warning) ${tBi('Near compression', '接近自动压缩')}`
@@ -1489,31 +1872,37 @@ export class StatusBarManager {
                     const remInline = remaining
                         ? ` · ${tBi('Remaining', '剩余')} **${number(remaining.tokens)}** (${remaining.percent.toFixed(1)}%)`
                         : '';
-                    lines.push(`${lead}${remInline}${nearWarn}`);
+                    lines.push(`${primaryLead}${remInline}${nearWarn}`);
+                    nonSvgLines.push(`${unicodeLead}${remInline}${nearWarn}`);
                 } else {
-                    const subParts: string[] = [lead];
-                    if (remaining) {
-                        subParts.push(`· ${tBi('Remaining', '剩余')} **${number(remaining.tokens)}** (${remaining.percent.toFixed(1)}%)`);
-                        const detailParts: string[] = [];
-                        if (usableCount(usage.totalOutputTokens) && usage.totalOutputTokens > 0) {
-                            detailParts.push(`${t('tooltip.modelOutput')} ${formatTokenCount(usage.totalOutputTokens)}`);
+                    const buildFullLead = (leadStr: string): string => {
+                        const subParts: string[] = [leadStr];
+                        if (remaining) {
+                            subParts.push(`· ${tBi('Remaining', '剩余')} **${number(remaining.tokens)}** (${remaining.percent.toFixed(1)}%)`);
+                            const detailParts: string[] = [];
+                            if (usableCount(usage.totalOutputTokens) && usage.totalOutputTokens > 0) {
+                                detailParts.push(`${t('tooltip.modelOutput')} ${formatTokenCount(usage.totalOutputTokens)}`);
+                            }
+                            if (usableCount(usage.totalToolCallOutputTokens) && usage.totalToolCallOutputTokens > 0) {
+                                detailParts.push(`${t('tooltip.toolResults')} ${formatTokenCount(usage.totalToolCallOutputTokens)}`);
+                            }
+                            if (usableCount(usage.imageGenStepCount) && usage.imageGenStepCount > 0) {
+                                detailParts.push(`${t('tooltip.imageGen')} ${usage.imageGenStepCount}`);
+                            }
+                            if (detailParts.length > 0) {
+                                subParts.push(`*(${detailParts.join(' · ')})*`);
+                            }
                         }
-                        if (usableCount(usage.totalToolCallOutputTokens) && usage.totalToolCallOutputTokens > 0) {
-                            detailParts.push(`${t('tooltip.toolResults')} ${formatTokenCount(usage.totalToolCallOutputTokens)}`);
-                        }
-                        if (usableCount(usage.imageGenStepCount) && usage.imageGenStepCount > 0) {
-                            detailParts.push(`${t('tooltip.imageGen')} ${usage.imageGenStepCount}`);
-                        }
-                        if (detailParts.length > 0) {
-                            subParts.push(`*(${detailParts.join(' · ')})*`);
-                        }
-                    }
-                    lines.push(`${subParts.join(' ')}${nearWarn}`);
+                        return `${subParts.join(' ')}${nearWarn}`;
+                    };
+                    lines.push(buildFullLead(primaryLead));
+                    nonSvgLines.push(buildFullLead(unicodeLead));
                 }
             }
         } else {
             const unavail = tBi('Context measurement unavailable', '暂无上下文计量');
             lines.push(unavail);
+            nonSvgLines.push(unavail);
             compactLines.push(unavail);
         }
 
@@ -1537,21 +1926,27 @@ export class StatusBarManager {
         }
 
         lines.push(...criticalAlerts);
+        nonSvgLines.push(...criticalAlerts);
         compactLines.push(...criticalAlerts);
 
         return {
             id: 'context',
             priority: 0,
-            lines: mode === 'compact' ? compactLines : lines,
+            lines,
+            nonSvgLines,
             compactLines,
         };
     }
 
-    private buildLatestCallSection(mode: EffectiveMode, full: boolean): HoverSection | null {
+    private buildLatestCallSection(
+        mode: EffectiveMode,
+        full: boolean,
+        lang: Language = this.resolveActiveLanguage(),
+        copyRegister: CopyRegister = this.resolveActiveCopyRegister(),
+    ): HoverSection | null {
         const latest = this.cachedExtras?.latestCall;
         if (!latest || mode === 'compact') { return null; }
 
-        const lang = getLanguage();
         const canonicalId = resolveModelId(latest.rawModel) || latest.rawModel;
         const localizedModelLabel = localizePickerEffortLabel(canonicalId, latest.modelLabel, lang);
         const rawSlugSuffix = full && latest.responseModel && latest.responseModel !== latest.modelLabel
@@ -1577,7 +1972,9 @@ export class StatusBarManager {
             : t('telemetry.unpriced');
         const ttftStr = latest.ttftSeconds !== null ? formatLatency(latest.ttftSeconds) : '—';
         const totalStr = latest.totalSeconds !== null ? formatLatency(latest.totalSeconds) : '—';
-        const speedStr = latest.speedTokPerSec !== null ? `**${formatSpeed(latest.speedTokPerSec)}**` : '—';
+        const speedStr = latest.speedTokPerSec !== null
+            ? `**${formatSpeedForRegister(latest.speedTokPerSec, lang, copyRegister)}**`
+            : '—';
         const timingSpeedCell = `${ttftStr} / ${totalStr} · ${speedStr}`;
 
         const compactStatus = latest.status !== 'ok' ? ` · ${statusBadge}` : '';
@@ -1608,7 +2005,10 @@ export class StatusBarManager {
         usage: ContextUsage | null,
         mode: EffectiveMode,
         full: boolean,
+        lang: Language = this.resolveActiveLanguage(),
+        copyRegister: CopyRegister = this.resolveActiveCopyRegister(),
     ): HoverSection | null {
+        const fmtSpd = (val: number) => formatSpeedForRegister(val, lang, copyRegister);
         const telemetry = this.cachedTelemetry;
         const primary = telemetry?.primary;
         const hasTel = !!(primary && hasTelemetryReading(primary));
@@ -1630,7 +2030,7 @@ export class StatusBarManager {
         // Compact 1–2 line summary (used directly in compact mode AND as compactLines fallback)
         const compactParts: string[] = [];
         if (speed !== null) {
-            compactParts.push(`**${formatSpeed(speed)}**${this.speedMetricMode === 'e2e' ? ' E2E' : ''}`);
+            compactParts.push(`**${fmtSpd(speed)}**${this.speedMetricMode === 'e2e' ? ' E2E' : ''}`);
         }
         if (ttft !== null) { compactParts.push(`${tBi('TTFT', '首字')} ${formatLatency(ttft)}`); }
         if (cacheRate !== null) { compactParts.push(`${tBi('Cache', '缓存')} ${formatCachePercent(cacheRate)}`); }
@@ -1718,13 +2118,13 @@ export class StatusBarManager {
             const measuredCount = aggSpeed?.coverage.measuredCount ?? primary.speedSampleCount;
             const totalCount = aggSpeed?.coverage.totalCount ?? primary.totalCalls;
             if (modeLatest !== null && modeWeighted !== null && measuredCount > 1) {
-                speedParts.push(`**${formatSpeed(modeLatest)}**`);
-                speedParts.push(`${tBi('avg', '均')} ${formatSpeed(modeWeighted)}`);
+                speedParts.push(`**${fmtSpd(modeLatest)}**`);
+                speedParts.push(`${tBi('avg', '均')} ${fmtSpd(modeWeighted)}`);
             } else if (speed !== null) {
-                speedParts.push(`**${formatSpeed(speed)}**`);
+                speedParts.push(`**${fmtSpd(speed)}**`);
             }
             if (this.speedMetricMode === 'decode' && primary.hasThinking && primary.weightedVisibleTokPerSec !== null) {
-                speedParts.push(`${tBi('resp', '可见')} ${formatSpeed(primary.weightedVisibleTokPerSec)}`);
+                speedParts.push(`${tBi('resp', '可见')} ${fmtSpd(primary.weightedVisibleTokPerSec)}`);
             }
             const speedCell = speedParts.length > 0 ? speedParts.join(' · ') : '—';
             const ttftCell = ttft !== null ? `TTFT **${formatLatency(ttft)}**` : '—';
@@ -1743,7 +2143,7 @@ export class StatusBarManager {
                 timingNotes.push(`${formatLatency(primary.cachedAvgTtftSeconds)} ${tBi('cached', '命中')} vs ${formatLatency(primary.uncachedAvgTtftSeconds)} ${tBi('uncached', '未命中')}${delta ? ` ${delta}` : ''}`);
             }
             if (full && this.speedMetricMode === 'decode' && primary.medianGenTokPerSec !== null && primary.speedSampleCount >= 2) {
-                timingNotes.push(`p50 ${formatSpeed(primary.medianGenTokPerSec)}`);
+                timingNotes.push(`p50 ${fmtSpd(primary.medianGenTokPerSec)}`);
             }
             if (full && primary.medianTtftSeconds !== null && primary.ttftSampleCount >= 2) {
                 timingNotes.push(`p50 ${formatLatency(primary.medianTtftSeconds)}`);
@@ -1805,6 +2205,8 @@ export class StatusBarManager {
         mode: EffectiveMode,
         full: boolean,
         nowMs: number,
+        lang: Language = this.resolveActiveLanguage(),
+        quotaSvgDataUri?: string,
     ): HoverSection {
         const maxPools = getMaxQuotaRows(full ? 'full' : 'auto', mode);
         const shown = groups.slice(0, maxPools);
@@ -1849,10 +2251,15 @@ export class StatusBarManager {
         };
 
         const hasWeekly = shown.some(g => g.weeklyQuota !== undefined);
-        const lang = getLanguage();
-        const compactListLines: string[] = [title];
+        const quotaSvgAlt = lang === 'zh' ? '配额进度' : 'Quota';
+        const quotaSvgInline = quotaSvgDataUri ? `![${quotaSvgAlt}](${quotaSvgDataUri}) ` : '';
+        const compactListLines: string[] = [
+            quotaSvgDataUri ? `${title} ![${quotaSvgAlt}](${quotaSvgDataUri})` : title,
+        ];
+        const nonSvgCompactListLines: string[] = [title];
         const singleLineItems: string[] = [];
         const tableRows: string[] = [];
+        const nonSvgTableRows: string[] = [];
         const activeQuotaKeys = new Set<string>();
 
         const formatProjectedWindowValue = (
@@ -1894,7 +2301,8 @@ export class StatusBarManager {
             return formatHoverText(rendered, compactValue ? 28 : 54);
         };
 
-        for (const group of shown) {
+        for (let groupIdx = 0; groupIdx < shown.length; groupIdx++) {
+            const group = shown[groupIdx];
             const label = formatHoverText(group.label, mode === 'compact' ? 20 : 24);
             const role = roleSuffix(group);
             const isHighlighted = role.length > 0;
@@ -1924,9 +2332,10 @@ export class StatusBarManager {
             const fiveHourPct = !isUsedDir
                 ? (fiveHourValid !== null ? `${Math.round(fiveHourValid * 100)}%` : quotaPercentage(group))
                 : (fiveHourDisplayNum !== null ? `${fiveHourDisplayNum}%` : quotaPercentage(group));
-            const gauge = fiveHourDisplayNum !== null
+            const unicodeGauge = fiveHourDisplayNum !== null
                 ? `\`${buildUnicodeGauge(fiveHourDisplayNum, 6)}\` `
                 : '';
+            const primaryRowGauge = groupIdx === 0 && quotaSvgInline ? quotaSvgInline : unicodeGauge;
 
             const fiveHourResetTs = validResetTimestamp(group.fiveHourQuota?.resetTime);
             let reset5h: string;
@@ -1986,14 +2395,22 @@ export class StatusBarManager {
                 const resetCell = (weeklyReset
                     ? `${t('quota.fiveHour')}: ${reset5h} · ${t('quota.weekly')}: ${weeklyReset}`
                     : reset5h) + mixCellSuffix;
-                const cell5h = `${gauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
+                const cell5h = `${primaryRowGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
+                const nonSvgCell5h = `${unicodeGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
                 const cell7d = `${weeklyPct}${val7dTable ? ` *(${val7dTable})*` : ''}`;
                 tableRows.push(`| ${poolCell} | ${cell5h} | ${cell7d} | ${resetCell} |`);
-                compactListLines.push(`$(layers) ${poolCell} · ${t('quota.fiveHour')} **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''}${weeklyValid !== null ? ` · ${t('quota.weekly')} ${weeklyPct}${val7dCompact ? ` (${val7dCompact})` : ''}` : ''} · ${reset5h}`);
+                nonSvgTableRows.push(`| ${poolCell} | ${nonSvgCell5h} | ${cell7d} | ${resetCell} |`);
+                const listRow = `$(layers) ${poolCell} · ${t('quota.fiveHour')} **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''}${weeklyValid !== null ? ` · ${t('quota.weekly')} ${weeklyPct}${val7dCompact ? ` (${val7dCompact})` : ''}` : ''} · ${reset5h}`;
+                compactListLines.push(listRow);
+                nonSvgCompactListLines.push(listRow);
             } else {
-                const cell5h = `${gauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
+                const cell5h = `${primaryRowGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
+                const nonSvgCell5h = `${unicodeGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
                 tableRows.push(`| ${poolCell} | ${cell5h} | ${reset5h}${mixCellSuffix} |`);
-                compactListLines.push(`$(layers) ${poolCell} · **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''} · ${reset5h}`);
+                nonSvgTableRows.push(`| ${poolCell} | ${nonSvgCell5h} | ${reset5h}${mixCellSuffix} |`);
+                const listRow = `$(layers) ${poolCell} · **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''} · ${reset5h}`;
+                compactListLines.push(listRow);
+                nonSvgCompactListLines.push(listRow);
             }
         }
 
@@ -2006,6 +2423,7 @@ export class StatusBarManager {
             : '';
         if (extraNote) {
             compactListLines.push(extraNote);
+            nonSvgCompactListLines.push(extraNote);
         }
         const singleLineCompact = [
             `${title} · ${singleLineItems.join(' ｜ ')}${extraNote ? ` · ${extraNote}` : ''}`,
@@ -2016,6 +2434,7 @@ export class StatusBarManager {
                 id: 'quota',
                 priority: 0,
                 lines: compactListLines,
+                nonSvgLines: nonSvgCompactListLines,
                 compactLines: singleLineCompact,
             };
         }
@@ -2027,12 +2446,17 @@ export class StatusBarManager {
         const alignRow = hasWeekly ? '| :--- | :--- | ---: | :--- |' : '| :--- | :--- | :--- |';
 
         const lines = [headerRow, alignRow, ...tableRows];
-        if (extraNote) { lines.push(extraNote); }
+        const nonSvgLines = [headerRow, alignRow, ...nonSvgTableRows];
+        if (extraNote) {
+            lines.push(extraNote);
+            nonSvgLines.push(extraNote);
+        }
 
         return {
             id: 'quota',
             priority: 0,
             lines,
+            nonSvgLines,
             compactLines: singleLineCompact,
         };
     }
@@ -2136,27 +2560,36 @@ export class StatusBarManager {
         };
     }
 
-    private buildFooterSection(mode: EffectiveMode): HoverSection {
-        const link = (destination: HoverDestination, icon: string, label: string) => {
-            const query = encodeURIComponent(JSON.stringify([destination]));
-            return `[${icon} ${label}](command:${MONITOR_COMMAND}?${query})`;
-        };
-        const refreshLink = `[$(refresh) ${tBi('Refresh', '刷新')}](command:${REFRESH_COMMAND})`;
-        const links = mode === 'compact'
+    private buildFooterSection(lang: Language = this.resolveActiveLanguage()): HoverSection {
+        const isZh = lang === 'zh';
+        const navItems: ReadonlyArray<readonly [CanonicalTabId, string]> = isZh
             ? [
-                link('overview', '$(dashboard)', tBi('Overview', '总览')),
-                link('pricing', '$(credit-card)', tBi('Cost', '费用')),
-                link('models', '$(layers)', tBi('Models', '模型')),
-                refreshLink,
+                ['overview', '1.概览'],
+                ['requests', '2.请求'],
+                ['sessions', '3.会话'],
+                ['context', '4.上下文'],
+                ['usage', '5.用量'],
+                ['quotas', '6.配额'],
+                ['settings', '7.设置'],
             ]
             : [
-                link('overview', '$(dashboard)', tBi('Overview', '总览')),
-                link('gmdata', '$(pulse)', tBi('Activity', '活动')),
-                link('pricing', '$(credit-card)', tBi('Cost', '费用')),
-                link('models', '$(layers)', tBi('Models', '模型')),
-                link('settings', '$(gear)', tBi('Settings', '设置')),
-                refreshLink,
+                ['overview', '1.Overview'],
+                ['requests', '2.Requests'],
+                ['sessions', '3.Sessions'],
+                ['context', '4.Context'],
+                ['usage', '5.Usage'],
+                ['quotas', '6.Quotas'],
+                ['settings', '7.Settings'],
             ];
+        const link = (destination: HoverDestination, label: string) => {
+            const query = encodeURIComponent(JSON.stringify([destination]));
+            return `[${label}](command:${MONITOR_COMMAND}?${query})`;
+        };
+        const refreshLink = `[${isZh ? '刷新' : 'Refresh'}](command:${REFRESH_COMMAND})`;
+        const links = [
+            ...navItems.map(([dest, label]) => link(dest, label)),
+            refreshLink,
+        ];
         return {
             id: 'footer',
             priority: 0,
@@ -2181,6 +2614,8 @@ export class StatusBarManager {
         if (this.resetCountdownTimer) {
             clearTimeout(this.resetCountdownTimer);
         }
+        this.themeChangeDisposable?.dispose();
+        this.themeChangeDisposable = undefined;
         this.stabilizedResetMinutes.clear();
         this.statusBarItem.dispose();
     }

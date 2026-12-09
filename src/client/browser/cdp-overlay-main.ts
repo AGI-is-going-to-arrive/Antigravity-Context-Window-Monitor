@@ -7,27 +7,33 @@
  * Security & Trusted Types Contract (NON-NEGOTIABLE):
  * - Strictly builds every DOM and SVG node via `document.createElement`,
  *   `document.createElementNS`, `textContent`, and `setAttribute`.
- * - Single authoritative `isInsideUnfocusedPane()` helper (eliminates duplicate declaration).
+ * - Single authoritative unfocused-pane detector helper shared across anchor and focus passes.
  * - Checks BOTH `version` and content-hash `buildId` so same-version rebuilds hot-reinject cleanly.
  */
 
 import { projectQuotaDisplay } from '../../quota-runway';
-import type {
-    CdpOverlayApplyResult,
-    CdpOverlayBaselineTone,
-    CdpOverlayFontSizePreset,
-    CdpOverlayGlobalHandle,
-    CdpOverlayMountConfig,
-    CdpOverlayMountResult,
-    CdpOverlayQuotaPoolItem,
-    CdpOverlayRuntimePayload,
-    CdpOverlayRuntimeToggles,
-    CdpOverlaySlot,
-    CdpOverlaySwarmSummary,
-    CdpTopBarViewKey,
-    NavigatorWithWco,
-    PopoverCapableElement,
-    WindowControlsOverlayLike,
+import {
+    decodeCompactFallbackEnvelope,
+    type CdpOverlayApplyResult,
+    type CdpOverlayBaselineTone,
+    type CdpOverlayCompactFallbackEnvelope,
+    type CdpOverlayFontSizePreset,
+    type CdpOverlayGlobalHandle,
+    type CdpOverlayMountConfig,
+    type CdpOverlayMountResult,
+    type CdpOverlayQuotaPoolItem,
+    type CdpOverlayRuntimePayload,
+    type CdpOverlayRuntimeToggles,
+    type CdpOverlaySlot,
+    type CdpOverlaySwarmSummary,
+    type CdpOverlaySwarmWorkerV2,
+    type CdpOverlayWireEnvelope,
+    type CdpTopBarViewKey,
+    type NavigatorWithWco,
+    type OverlayCopyRegister,
+    type OverlayEffectiveThemeId,
+    type PopoverCapableElement,
+    type WindowControlsOverlayLike,
 } from './cdp-overlay-types';
 
 interface CdpOverlayD9Marker {
@@ -108,7 +114,13 @@ interface KvPairRefs {
 
 interface ComposerSlotRefs {
     trigger: HTMLButtonElement;
+    quotaArc: SVGElement;
+    quotaElapsedGroup: SVGElement;
+    quotaElapsedHalo: SVGElement;
+    quotaElapsedCore: SVGElement;
     arc: SVGElement;
+    ringSegmentsGroup: SVGElement;
+    ringSegments: SVGElement[];
     pctCenter: HTMLSpanElement;
     popover: PopoverCapableElement;
     titleEl: HTMLDivElement;
@@ -121,6 +133,14 @@ interface ComposerSlotRefs {
     tick200k: HTMLDivElement;
     capTokens: HTMLSpanElement;
     capWatermarks: HTMLSpanElement;
+    headroomEl: HTMLSpanElement;
+    minibarWrap: HTMLDivElement;
+    minibarSvg: SVGElement;
+    minibarGroup: SVGElement;
+    top3List: HTMLDivElement;
+    handoffBanner: HTMLDivElement;
+    handoffBtn: HTMLButtonElement;
+    inspectSpaceBtn: HTMLButtonElement;
     compactRow: HTMLDivElement;
     compactLabel: HTMLSpanElement;
     compactBadge: HTMLSpanElement;
@@ -141,6 +161,7 @@ interface ComposerSlotRefs {
     kvCacheRead: KvPairRefs;
     kvTotal: KvPairRefs;
     swarmSec: HTMLDivElement;
+    staleNotice: HTMLDivElement;
     summaryText: HTMLSpanElement;
     actionFeedback: HTMLSpanElement;
     actionsRow: HTMLDivElement;
@@ -151,6 +172,9 @@ interface ComposerSlotRefs {
 interface MiniRingRefs {
     svg: SVGElement;
     arc: SVGElement;
+    elapsedGroup?: SVGElement;
+    elapsedHalo?: SVGElement;
+    elapsedCore?: SVGElement;
 }
 
 interface TopBarSlotRefs {
@@ -162,8 +186,11 @@ interface TopBarSlotRefs {
     ctxPill: HTMLButtonElement;
     cRing: MiniRingRefs;
     cPctText: HTMLSpanElement;
+    cCacheDot: HTMLSpanElement;
+    cTurnsTag: HTMLSpanElement;
     speedPill: HTMLButtonElement;
     totalPill: HTMLButtonElement;
+    teamPill: HTMLButtonElement;
     overflowBtn: HTMLButtonElement;
     overflowMenu: PopoverCapableElement;
     wcoSpacer: HTMLDivElement;
@@ -176,6 +203,7 @@ interface TopBarSlotRefs {
     qpTabsBar: HTMLDivElement;
     qpTabs: Record<CdpTopBarViewKey, HTMLButtonElement>;
     qpBody: HTMLDivElement;
+    qpStaleNotice: HTMLDivElement;
     qpFooterTotal: HTMLSpanElement;
     qpFooterFeedback: HTMLSpanElement;
 }
@@ -211,6 +239,11 @@ interface OverlayRuntimeState {
     overflowOpen: boolean;
     fontSizePreset: CdpOverlayFontSizePreset;
     highContrast: boolean;
+    topBarDensity: 'detailed' | 'minimal';
+    effectiveTheme: OverlayEffectiveThemeId;
+    a11yPatternOverlay: boolean;
+    compactFallbackActive: boolean;
+    polarityRafHandle: number | ReturnType<typeof setTimeout> | null;
     countdownSec: number | null;
     countdownTimer: ReturnType<typeof setInterval> | null;
     domObserver: MutationObserver | null;
@@ -246,13 +279,25 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     const TOPBAR_CSS = config.topBarCss;
 
     const SVG_NS = 'http://www.w3.org/2000/svg';
-    const RING_RADIUS = 9;
+    const OUTER_QUOTA_RADIUS = 14.0;
+    const OUTER_QUOTA_CIRC = 2 * Math.PI * OUTER_QUOTA_RADIUS;
+    const RING_RADIUS = 10.8;
     const RING_CIRC = 2 * Math.PI * RING_RADIUS;
     const MINI_RADIUS = 5.4;
     const MINI_CIRC = 2 * Math.PI * MINI_RADIUS;
     const HOVER_INTENT_DELAY_MS = 250;
     const HOVER_WARM_SIBLING_WINDOW_MS = 350;
     const HOVER_CLOSE_DELAY_MS = 160;
+    const PARTITION_PATTERN_IDS = [
+        'acm-pat-solid',
+        'acm-pat-sage',
+        'acm-pat-hatch45',
+        'acm-pat-bayer',
+        'acm-pat-cross',
+        'acm-pat-wash',
+        'acm-pat-dots',
+        'acm-pat-free',
+    ];
 
     const existing = win[GLOBAL_KEY];
     if (existing && existing.version === SCRIPT_VERSION && existing.buildId === BUILD_ID) {
@@ -310,9 +355,156 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return Math.round(ms) + 'ms';
     }
 
-    function formatTps(tps: unknown): string {
+    /**
+     * Pure Trusted-Types Shadow DOM `<defs><pattern id="acm-pat-*">` builder (`CC-49`, `TOS-05`).
+     * Every Shadow DOM `<svg>` owns its own `<defs>` because Shadow DOM encapsulates element IDs.
+     * Zero `<linearGradient>` / `<radialGradient>`.
+     */
+    function appendShadowSvgPatternDefs(svgNode: SVGElement): SVGElement {
+        const defs = svgEl('defs');
+        const addWash = (pat: SVGElement, w: number, h: number, colorVar: string, opacity: string): void => {
+            pat.appendChild(svgEl('rect', {
+                class: 'acm-pat-wash-bg',
+                width: w,
+                height: h,
+                fill: colorVar,
+                'fill-opacity': opacity,
+            }));
+        };
+
+        const pSolid = svgEl('pattern', { id: 'acm-pat-solid', width: 4, height: 4, patternUnits: 'userSpaceOnUse' });
+        pSolid.appendChild(svgEl('rect', { width: 4, height: 4, fill: 'var(--c1)' }));
+        defs.appendChild(pSolid);
+
+        const pSage = svgEl('pattern', { id: 'acm-pat-sage', width: 6, height: 6, patternUnits: 'userSpaceOnUse' });
+        addWash(pSage, 6, 6, 'var(--c2)', '0.24');
+        pSage.appendChild(svgEl('line', { x1: 0, y1: 3, x2: 6, y2: 3, stroke: 'var(--c2)', 'stroke-width': '1.1' }));
+        defs.appendChild(pSage);
+
+        const pHatch = svgEl('pattern', {
+            id: 'acm-pat-hatch45',
+            width: 6,
+            height: 6,
+            patternUnits: 'userSpaceOnUse',
+            patternTransform: 'rotate(45)',
+        });
+        addWash(pHatch, 6, 6, 'var(--c3)', '0.20');
+        pHatch.appendChild(svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: 'var(--c3)', 'stroke-width': '1.2' }));
+        defs.appendChild(pHatch);
+
+        const pBayer = svgEl('pattern', { id: 'acm-pat-bayer', width: 4, height: 4, patternUnits: 'userSpaceOnUse' });
+        addWash(pBayer, 4, 4, 'var(--c4)', '0.20');
+        pBayer.appendChild(svgEl('rect', { x: 0, y: 0, width: '1.4', height: '1.4', fill: 'var(--c4)' }));
+        pBayer.appendChild(svgEl('rect', { x: 2, y: 2, width: '1.4', height: '1.4', fill: 'var(--c4)' }));
+        defs.appendChild(pBayer);
+
+        const pCross = svgEl('pattern', { id: 'acm-pat-cross', width: 6, height: 6, patternUnits: 'userSpaceOnUse' });
+        addWash(pCross, 6, 6, 'var(--c5)', '0.18');
+        pCross.appendChild(svgEl('path', { d: 'M0 0L6 6M6 0L0 6', stroke: 'var(--c5)', 'stroke-width': '0.95' }));
+        defs.appendChild(pCross);
+
+        const pWash = svgEl('pattern', { id: 'acm-pat-wash', width: 5, height: 5, patternUnits: 'userSpaceOnUse' });
+        addWash(pWash, 5, 5, 'var(--c6)', '0.22');
+        pWash.appendChild(svgEl('line', { x1: '2.5', y1: 0, x2: '2.5', y2: 5, stroke: 'var(--c6)', 'stroke-width': '1.0' }));
+        defs.appendChild(pWash);
+
+        const pDots = svgEl('pattern', { id: 'acm-pat-dots', width: 6, height: 6, patternUnits: 'userSpaceOnUse' });
+        addWash(pDots, 6, 6, 'var(--c7)', '0.18');
+        pDots.appendChild(svgEl('circle', { cx: 3, cy: 3, r: '1.15', fill: 'var(--c7)' }));
+        defs.appendChild(pDots);
+
+        const pFree = svgEl('pattern', {
+            id: 'acm-pat-free',
+            width: 8,
+            height: 8,
+            patternUnits: 'userSpaceOnUse',
+            patternTransform: 'rotate(-45)',
+        });
+        pFree.appendChild(svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 8, stroke: 'var(--ed-control-border)', 'stroke-width': '1.0' }));
+        defs.appendChild(pFree);
+
+        const pWarn = svgEl('pattern', {
+            id: 'acm-pat-warn-hatch',
+            width: 6,
+            height: 6,
+            patternUnits: 'userSpaceOnUse',
+            patternTransform: 'rotate(45)',
+        });
+        pWarn.appendChild(svgEl('rect', { width: 6, height: 6, fill: 'var(--ed-warn)' }));
+        pWarn.appendChild(svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: 'var(--ed-surface)', 'stroke-width': '1.2' }));
+        defs.appendChild(pWarn);
+
+        const pDanger = svgEl('pattern', { id: 'acm-pat-danger-cross', width: 6, height: 6, patternUnits: 'userSpaceOnUse' });
+        pDanger.appendChild(svgEl('rect', { width: 6, height: 6, fill: 'var(--ed-danger)' }));
+        pDanger.appendChild(svgEl('path', { d: 'M0 0L6 6M6 0L0 6', stroke: 'var(--ed-surface)', 'stroke-width': '1.0' }));
+        defs.appendChild(pDanger);
+
+        const pDiagRev = svgEl('pattern', {
+            id: 'acm-pat-diag-rev',
+            width: 6,
+            height: 6,
+            patternUnits: 'userSpaceOnUse',
+            patternTransform: 'rotate(-45)',
+        });
+        addWash(pDiagRev, 6, 6, 'var(--c8)', '0.20');
+        pDiagRev.appendChild(svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: 'var(--c8)', 'stroke-width': '1.15' }));
+        defs.appendChild(pDiagRev);
+
+        const pGrid = svgEl('pattern', { id: 'acm-pat-grid', width: 6, height: 6, patternUnits: 'userSpaceOnUse' });
+        addWash(pGrid, 6, 6, 'var(--c9)', '0.18');
+        pGrid.appendChild(svgEl('path', { d: 'M0 3H6M3 0V6', stroke: 'var(--c9)', 'stroke-width': '0.95' }));
+        defs.appendChild(pGrid);
+
+        svgNode.appendChild(defs);
+        return defs;
+    }
+
+    function setRadialElapsedTick(
+        group: SVGElement | undefined,
+        halo: SVGElement | undefined,
+        core: SVGElement | undefined,
+        cx: number,
+        cy: number,
+        rInner: number,
+        rOuter: number,
+        elapsedPct: number | null | undefined,
+    ): void {
+        if (!group || !halo || !core) { return; }
+        if (typeof elapsedPct !== 'number' || !Number.isFinite(elapsedPct)) {
+            group.style.display = 'none';
+            return;
+        }
+        const pct = clampNum(elapsedPct, 0, 100);
+        const rad = (-90 + (pct / 100) * 360) * (Math.PI / 180);
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const x1 = (cx + rInner * cos).toFixed(2);
+        const y1 = (cy + rInner * sin).toFixed(2);
+        const x2 = (cx + rOuter * cos).toFixed(2);
+        const y2 = (cy + rOuter * sin).toFixed(2);
+        halo.setAttribute('x1', x1);
+        halo.setAttribute('y1', y1);
+        halo.setAttribute('x2', x2);
+        halo.setAttribute('y2', y2);
+        core.setAttribute('x1', x1);
+        core.setAttribute('y1', y1);
+        core.setAttribute('x2', x2);
+        core.setAttribute('y2', y2);
+        group.style.display = '';
+    }
+
+    function resolveCopyRegister(p: CdpOverlayRuntimePayload | null): OverlayCopyRegister {
+        const reg = p && p.v2 && p.v2.copyRegister ? p.v2.copyRegister : (p ? p.copyRegister : undefined);
+        return reg === 'technical' ? 'technical' : 'plain';
+    }
+
+    function formatSpeedUnit(lang: string | undefined, copyRegister?: OverlayCopyRegister): string {
+        return (lang === 'zh' && (copyRegister || 'plain') === 'plain') ? '词元/秒' : 'tok/s';
+    }
+
+    function formatTps(tps: unknown, lang?: string, copyRegister?: OverlayCopyRegister): string {
         if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0) { return '—'; }
-        return tps.toFixed(1) + ' tok/s';
+        return tps.toFixed(1) + ' ' + formatSpeedUnit(lang, copyRegister);
     }
 
     function formatPct(pct: unknown): string {
@@ -392,8 +584,18 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         );
     }
 
-    function applyTurnCacheBadgeProps(badgeEl: HTMLElement, lang: string | undefined, turnCacheState: string | undefined): void {
-        const tcState = turnCacheState || 'unknown';
+    function applyTurnCacheBadgeProps(
+        badgeEl: HTMLElement,
+        lang: string | undefined,
+        turnCacheState: string | undefined,
+        empiricalBand?: string,
+    ): void {
+        const band = empiricalBand && empiricalBand !== 'unknown' ? empiricalBand : '';
+        const tcState = band === 'high'
+            ? 'warm'
+            : ((band === 'moderate' || band === 'aging' || band === 'low_residual')
+                ? 'partial'
+                : (band === 'likely_cold' ? 'cold' : (turnCacheState || 'unknown')));
         badgeEl.className = 'acm-pill-badge acm-has-tip' + (
             tcState === 'warm' ? ' is-good' : (tcState === 'partial' ? ' is-warn' : (tcState === 'cold' ? ' is-danger' : ''))
         );
@@ -402,6 +604,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             : (tcState === 'partial'
                 ? bi(lang, 'Partial', '部分命中')
                 : (tcState === 'cold' ? bi(lang, 'Cold', '冷启动') : '—'));
+        if (band) {
+            badgeEl.setAttribute('data-empirical-band', band);
+        }
         const tip = getTurnCacheTooltip(lang, tcState);
         badgeEl.setAttribute('tabindex', '0');
         if (typeof badgeEl.removeAttribute === 'function') { badgeEl.removeAttribute('title'); }
@@ -409,18 +614,24 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         badgeEl.setAttribute('aria-label', badgeEl.textContent + ' — ' + tip);
     }
 
-    function buildTurnCacheBadge(lang: string | undefined, turnCacheState: string | undefined): HTMLSpanElement {
+    function buildTurnCacheBadge(
+        lang: string | undefined,
+        turnCacheState: string | undefined,
+        empiricalBand?: string,
+    ): HTMLSpanElement {
         const badge = el('span', 'acm-pill-badge acm-has-tip', '');
-        applyTurnCacheBadgeProps(badge, lang, turnCacheState);
+        applyTurnCacheBadgeProps(badge, lang, turnCacheState, empiricalBand);
         return badge;
     }
 
-    function getTargetTabForTopBarView(view: string): string {
-        if (view === 'quota') { return 'models'; }
-        if (view === 'context') { return 'overview'; }
-        if (view === 'speed') { return 'gm'; }
-        if (view === 'total') { return 'cost'; }
-        return 'models';
+    function getTargetTabForTopBarView(view: string, hasV2 = false): string {
+        if (view === 'quota') { return hasV2 ? 'quotas' : 'models'; }
+        if (view === 'context') { return hasV2 ? 'context' : 'overview'; }
+        if (view === 'speed') { return hasV2 ? 'requests' : 'gm'; }
+        if (view === 'cost') { return 'usage'; }
+        if (view === 'total') { return hasV2 ? 'usage' : 'cost'; }
+        if (view === 'team') { return 'sessions'; }
+        return hasV2 ? 'quotas' : 'models';
     }
 
     function parseCssColorLuminance(raw: string): number | null {
@@ -508,10 +719,52 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     }
 
     function resolveFontSizePreset(payload: CdpOverlayRuntimePayload | null): CdpOverlayFontSizePreset {
-        const raw = payload ? (payload.cdpOverlayFontSize || payload.overlayFontSize || payload.fontSizePreset || '') : '';
+        const raw = payload
+            ? (payload.composerRingSize || payload.cdpOverlayFontSize || payload.overlayFontSize || payload.fontSizePreset || '')
+            : '';
         const norm = String(raw).trim().toLowerCase();
-        if (norm === 'compact' || norm === 'large') { return norm; }
+        if (norm === 'compact' || norm === 'normal' || norm === 'large' || norm === 'xlarge') { return norm; }
         return 'normal';
+    }
+
+    function isDarkPolarityThemeId(theme: OverlayEffectiveThemeId): boolean {
+        return theme === 'dark' || theme === 'ink' || theme === 'hc-dark';
+    }
+
+    function resolveEffectiveOverlayTheme(
+        payload: CdpOverlayRuntimePayload | null,
+        basePolarity: 'light' | 'dark',
+        highContrast: boolean,
+    ): OverlayEffectiveThemeId {
+        const explicitV2 = payload && payload.v2 ? payload.v2.effectiveTheme : undefined;
+        const explicitTop = payload ? payload.effectiveTheme : undefined;
+        const explicitRaw = explicitV2 || explicitTop || (payload ? payload.theme : undefined) || '';
+        const norm = String(explicitRaw).trim().toLowerCase();
+        if (highContrast || norm === 'hc-dark' || norm === 'hc-light') {
+            if (norm === 'hc-light' || norm === 'light' || norm === 'paper') { return 'hc-light'; }
+            if (norm === 'hc-dark' || norm === 'dark' || norm === 'ink') { return 'hc-dark'; }
+            return basePolarity === 'light' ? 'hc-light' : 'hc-dark';
+        }
+        if (norm === 'paper' || norm === 'ink' || norm === 'light' || norm === 'dark') {
+            return norm;
+        }
+        return basePolarity;
+    }
+
+    function resolveTopBarDensity(payload: CdpOverlayRuntimePayload | null): 'detailed' | 'minimal' {
+        const raw = payload
+            ? ((payload.v2 && payload.v2.topBarDensity) || payload.topBarDensity || payload.cdpTopBarDensity || '')
+            : '';
+        return String(raw).trim().toLowerCase() === 'minimal' ? 'minimal' : 'detailed';
+    }
+
+    function resolveA11yPatternOverlay(payload: CdpOverlayRuntimePayload | null): boolean {
+        return Boolean(
+            payload && (
+                (payload.v2 && payload.v2.a11yPatternOverlay === true)
+                || payload.a11yPatternOverlay === true
+            ),
+        );
     }
 
     function detectHostHighContrast(payload: CdpOverlayRuntimePayload | null): boolean {
@@ -940,14 +1193,31 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return 0;
     }
 
+    function hasPartialBridgeCredentials(payload: Record<string, unknown> | null | undefined): boolean {
+        if (!payload) { return false; }
+        const hasUrl = payload.bridgeUrl !== undefined && payload.bridgeUrl !== null;
+        const hasTok = payload.bridgeToken !== undefined && payload.bridgeToken !== null;
+        return hasUrl !== hasTok;
+    }
+
     function hasLoopbackBridge(payload: CdpOverlayRuntimePayload | null): payload is CdpOverlayRuntimePayload & { bridgeUrl: string; bridgeToken: string } {
+        if (!payload || hasPartialBridgeCredentials(payload as unknown as Record<string, unknown>)) {
+            return false;
+        }
         return Boolean(
-            payload
-            && typeof payload.bridgeUrl === 'string'
-            && /^http:\/\/127\.0\.0\.1:\d+$/.test(payload.bridgeUrl)
+            typeof payload.bridgeUrl === 'string'
+            && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/.*)?$/i.test(payload.bridgeUrl.trim())
             && typeof payload.bridgeToken === 'string'
-            && payload.bridgeToken,
+            && payload.bridgeToken.trim().length > 0,
         );
+    }
+
+    interface BridgeActionReceipt {
+        accepted?: boolean;
+        ackFocusRevision?: number;
+        statusCode?: number;
+        code?: string;
+        error?: string;
     }
 
     function sendBridgeAction(
@@ -956,7 +1226,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         source: string,
         feedbackEl: HTMLElement | null,
         extra?: Record<string, unknown>,
-        onResult?: (ok: boolean, receipt?: { accepted?: boolean; ackFocusRevision?: number }) => void,
+        onResult?: (ok: boolean, receipt?: BridgeActionReceipt) => void,
     ): void {
         if (!hasLoopbackBridge(payload)) {
             if (onResult) { onResult(false); }
@@ -973,7 +1243,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                     }
                 }
             }
-            fetch(payload.bridgeUrl + '/api/overlay/action', {
+            const baseUrl = payload.bridgeUrl.trim().replace(/\/+$/, '');
+            fetch(baseUrl + '/api/overlay/action', {
                 method: 'POST',
                 mode: 'cors',
                 credentials: 'omit',
@@ -983,15 +1254,32 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 },
                 body: JSON.stringify(bodyObj),
             }).then(async (res) => {
+                const statusCode = res && typeof res.status === 'number' ? res.status : 0;
                 const isOk = Boolean(res && res.ok);
+                let body: Record<string, unknown> | null = null;
+                if (res && typeof res.json === 'function') {
+                    try { body = (await res.json()) as Record<string, unknown>; } catch { body = null; }
+                }
+                const errCode = body && typeof body.code === 'string' ? body.code : undefined;
                 if (feedbackEl) {
-                    feedbackEl.textContent = isOk
-                        ? bi(payload.language || 'both', 'Sent', '已发送')
-                        : bi(payload.language || 'both', 'Unavailable', '不可用');
+                    if (statusCode === 409 || errCode === 'StaleMemberHandle') {
+                        feedbackEl.textContent = bi(payload.language || 'both', 'List updated', '列表已更新');
+                    } else {
+                        feedbackEl.textContent = isOk
+                            ? bi(payload.language || 'both', 'Sent', '已发送')
+                            : bi(payload.language || 'both', 'Unavailable', '不可用');
+                    }
                 }
                 if (onResult) {
-                    const body = isOk ? await res.json() : null;
-                    onResult(isOk && body?.ok === true, body?.result);
+                    const resultObj = (body && typeof body.result === 'object' && body.result !== null)
+                        ? (body.result as BridgeActionReceipt)
+                        : {};
+                    onResult(isOk && (!body || body.ok === true), {
+                        ...resultObj,
+                        statusCode,
+                        code: errCode,
+                        error: body && typeof body.error === 'string' ? body.error : undefined,
+                    });
                 }
             }).catch(() => {
                 if (feedbackEl) {
@@ -1002,6 +1290,52 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         } catch {
             if (onResult) { onResult(false); }
         }
+    }
+
+    function triggerWorkerInspectAction(
+        payload: CdpOverlayRuntimePayload | null,
+        source: 'topbar' | 'composer',
+        worker: CdpOverlaySwarmWorkerV2,
+        handleGen: number,
+        feedbackEl: HTMLElement | null,
+        staleNoticeEl: HTMLElement | null,
+    ): void {
+        if (staleNoticeEl) {
+            staleNoticeEl.style.display = 'none';
+            staleNoticeEl.textContent = '';
+        }
+        try {
+            const auxBtn = findVisibleAuxSidebarToggle();
+            if (auxBtn && auxBtn.getAttribute('aria-expanded') === 'false' && typeof auxBtn.click === 'function') {
+                auxBtn.click();
+            }
+        } catch { /* ignore */ }
+        if (!hasLoopbackBridge(payload)) { return; }
+        const lang = payload.language || 'both';
+        sendBridgeAction(
+            payload,
+            'openPanel',
+            source,
+            feedbackEl,
+            {
+                targetTab: 'context',
+                memberHandle: worker.memberHandle,
+                handleGen,
+            },
+            (ok, receipt) => {
+                if (!ok && receipt && (receipt.statusCode === 409 || receipt.code === 'StaleMemberHandle')) {
+                    if (staleNoticeEl) {
+                        staleNoticeEl.textContent = bi(
+                            lang,
+                            'Worker handle expired after list update — refresh or pick the updated member.',
+                            '成员句柄已过期（协作列表已刷新），请重新选择最新成员。',
+                        );
+                        staleNoticeEl.setAttribute('data-stale-handle-notice', 'true');
+                        staleNoticeEl.style.display = 'block';
+                    }
+                }
+            },
+        );
     }
 
     function triggerOpenPanelAction(
@@ -1563,6 +1897,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         overflowOpen: false,
         fontSizePreset: 'normal',
         highContrast: false,
+        topBarDensity: 'detailed',
+        effectiveTheme: 'dark',
+        a11yPatternOverlay: false,
+        compactFallbackActive: false,
+        polarityRafHandle: null,
         countdownSec: null,
         countdownTimer: null,
         domObserver: null,
@@ -1699,7 +2038,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
 
         // 3. Split-pane route without `?focused=`: NEVER blindly pick the first URL UUID;
-        //    defer to focused-pane DOM attributes (!isInsideUnfocusedPane).
+        //    defer to focused-pane DOM attributes in the active pane scan.
         return { focusedUuid: null, isSplitRoute, paneUuids, cleanHashPath };
     }
 
@@ -1872,22 +2211,60 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         syncHubConversationFocus();
     }
 
+    function applyHostThemeAttributes(host: HTMLElement | null, basePolarity: 'light' | 'dark', suppressTransition: boolean): void {
+        if (!host) { return; }
+        if (suppressTransition) {
+            host.setAttribute('data-polarity-switching', '1');
+        }
+        host.setAttribute('data-theme', basePolarity);
+        host.setAttribute('data-acm-theme', state.effectiveTheme);
+        host.setAttribute('data-font-size', state.fontSizePreset);
+        host.setAttribute('data-contrast', state.highContrast ? 'high' : 'normal');
+        host.setAttribute('data-a11y-pattern', state.a11yPatternOverlay ? 'true' : 'false');
+        host.setAttribute('data-density', state.topBarDensity);
+    }
+
     function syncThemes(): void {
-        const theme = detectHostTheme(state.payload ? state.payload.theme : undefined);
+        const rawTheme = state.payload ? state.payload.theme : undefined;
+        const detectedPolarity = detectHostTheme(rawTheme === 'light' || rawTheme === 'dark' ? rawTheme : undefined);
         const fontSize = resolveFontSizePreset(state.payload);
         const highContrast = detectHostHighContrast(state.payload);
+        const nextEffective = resolveEffectiveOverlayTheme(state.payload, detectedPolarity, highContrast);
+        const nextBasePolarity: 'light' | 'dark' = isDarkPolarityThemeId(nextEffective) ? 'dark' : 'light';
+        const prevEffective = state.effectiveTheme;
+        const suppressPolarity = isDarkPolarityThemeId(prevEffective) !== isDarkPolarityThemeId(nextEffective);
+
         state.fontSizePreset = fontSize;
-        state.highContrast = highContrast;
-        const contrastAttr = highContrast ? 'high' : 'normal';
-        if (state.composerHost) {
-            state.composerHost.setAttribute('data-theme', theme);
-            state.composerHost.setAttribute('data-font-size', fontSize);
-            state.composerHost.setAttribute('data-contrast', contrastAttr);
-        }
-        if (state.topBarHost) {
-            state.topBarHost.setAttribute('data-theme', theme);
-            state.topBarHost.setAttribute('data-font-size', fontSize);
-            state.topBarHost.setAttribute('data-contrast', contrastAttr);
+        state.highContrast = highContrast || nextEffective === 'hc-dark' || nextEffective === 'hc-light';
+        state.effectiveTheme = nextEffective;
+        state.a11yPatternOverlay = resolveA11yPatternOverlay(state.payload);
+        state.topBarDensity = resolveTopBarDensity(state.payload);
+
+        applyHostThemeAttributes(state.composerHost, nextBasePolarity, suppressPolarity);
+        applyHostThemeAttributes(state.topBarHost, nextBasePolarity, suppressPolarity);
+
+        if (suppressPolarity) {
+            if (state.polarityRafHandle !== null) {
+                if (typeof cancelAnimationFrame === 'function') {
+                    cancelAnimationFrame(state.polarityRafHandle as number);
+                } else {
+                    clearTimeout(state.polarityRafHandle as ReturnType<typeof setTimeout>);
+                }
+            }
+            const clearSwitchFlag = () => {
+                state.polarityRafHandle = null;
+                if (state.composerHost && typeof state.composerHost.removeAttribute === 'function') {
+                    state.composerHost.removeAttribute('data-polarity-switching');
+                }
+                if (state.topBarHost && typeof state.topBarHost.removeAttribute === 'function') {
+                    state.topBarHost.removeAttribute('data-polarity-switching');
+                }
+            };
+            if (typeof requestAnimationFrame === 'function') {
+                state.polarityRafHandle = requestAnimationFrame(clearSwitchFlag);
+            } else {
+                state.polarityRafHandle = setTimeout(clearSwitchFlag, 0);
+            }
         }
     }
 
@@ -1999,19 +2376,60 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         // Preserve active chat composer focus on pointer interaction
         preventFocusStealOnMouseDown(trigger);
 
-        const svg = svgEl('svg', { class: 'acm-ring-svg', viewBox: '0 0 24 24', 'aria-hidden': 'true' });
-        const track = svgEl('circle', { class: 'acm-ring-track', cx: '12', cy: '12', r: String(RING_RADIUS) });
+        const svg = svgEl('svg', { class: 'acm-ring-svg', viewBox: '0 0 32 32', 'aria-hidden': 'true' });
+        appendShadowSvgPatternDefs(svg);
+        const quotaTrack = svgEl('circle', { class: 'acm-ring-quota-track', cx: '16', cy: '16', r: String(OUTER_QUOTA_RADIUS) });
+        const quotaArc = svgEl('circle', {
+            class: 'acm-ring-quota-arc',
+            cx: '16',
+            cy: '16',
+            r: String(OUTER_QUOTA_RADIUS),
+            'stroke-dasharray': OUTER_QUOTA_CIRC.toFixed(2),
+            'stroke-dashoffset': OUTER_QUOTA_CIRC.toFixed(2),
+            transform: 'rotate(-90 16 16)',
+        });
+        const quotaElapsedGroup = svgEl('g', { class: 'q-elapsed' });
+        quotaElapsedGroup.style.display = 'none';
+        const quotaElapsedHalo = svgEl('line', { class: 'q-elapsed-halo', x1: '16', y1: '0.3', x2: '16', y2: '3.7' });
+        const quotaElapsedCore = svgEl('line', { class: 'q-elapsed-core', x1: '16', y1: '0.3', x2: '16', y2: '3.7' });
+        quotaElapsedGroup.appendChild(quotaElapsedHalo);
+        quotaElapsedGroup.appendChild(quotaElapsedCore);
+
+        const track = svgEl('circle', { class: 'acm-ring-track', cx: '16', cy: '16', r: String(RING_RADIUS) });
         const arc = svgEl('circle', {
             class: 'acm-ring-arc',
-            cx: '12',
-            cy: '12',
+            cx: '16',
+            cy: '16',
             r: String(RING_RADIUS),
             'stroke-dasharray': RING_CIRC.toFixed(2),
             'stroke-dashoffset': RING_CIRC.toFixed(2),
-            transform: 'rotate(-90 12 12)',
+            transform: 'rotate(-90 16 16)',
         });
+        const ringSegmentsGroup = svgEl('g', { class: 'acm-ring-segments' });
+        ringSegmentsGroup.style.display = 'none';
+        const ringSegments: SVGElement[] = [];
+        for (let si = 1; si <= 7; si++) {
+            const seg = svgEl('circle', {
+                class: 'acm-ring-seg',
+                cx: '16',
+                cy: '16',
+                r: String(RING_RADIUS),
+                stroke: 'var(--c' + si + ')',
+                'stroke-dasharray': '0 ' + RING_CIRC.toFixed(2),
+                'stroke-dashoffset': '0',
+                transform: 'rotate(-90 16 16)',
+            });
+            seg.setAttribute('data-slot', String(si));
+            ringSegments.push(seg);
+            ringSegmentsGroup.appendChild(seg);
+        }
+
+        svg.appendChild(quotaTrack);
+        svg.appendChild(quotaArc);
+        svg.appendChild(quotaElapsedGroup);
         svg.appendChild(track);
         svg.appendChild(arc);
+        svg.appendChild(ringSegmentsGroup);
         const pctCenter = el('span', 'acm-ring-pct acm-num', '0');
         trigger.appendChild(svg);
         trigger.appendChild(pctCenter);
@@ -2051,9 +2469,45 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         const meterCaption = el('div', 'acm-meter-caption acm-num');
         const capTokens = el('span', '', '0 / 0');
+        const headroomEl = el('span', 'acm-pill-badge', '');
+        headroomEl.style.display = 'none';
         const capWatermarks = el('span', '', '');
         meterCaption.appendChild(capTokens);
+        meterCaption.appendChild(headroomEl);
         meterCaption.appendChild(capWatermarks);
+
+        const minibarWrap = el('div', 'acm-minibar-wrap');
+        minibarWrap.style.display = 'none';
+        const minibarSvg = svgEl('svg', {
+            class: 'acm-minibar-svg',
+            viewBox: '0 0 100 10',
+            preserveAspectRatio: 'none',
+            'aria-hidden': 'true',
+        });
+        appendShadowSvgPatternDefs(minibarSvg);
+        const minibarGroup = svgEl('g', { class: 'acm-minibar-rects' });
+        minibarSvg.appendChild(minibarGroup);
+        const top3List = el('div', 'acm-top3-list');
+        minibarWrap.appendChild(minibarSvg);
+        minibarWrap.appendChild(top3List);
+
+        const handoffBanner = el('div', 'acm-handoff-banner');
+        handoffBanner.style.display = 'none';
+        const handoffLabel = el('span', 'acm-k', '≥85% Handoff Brief v2');
+        handoffBanner.setAttribute('data-handoff-cta', 'true');
+        const handoffBtn = el('button', 'acm-btn', 'Copy Handoff Brief v2');
+        handoffBtn.type = 'button';
+        handoffBtn.setAttribute('data-action', 'copy-handoff-brief');
+        handoffBanner.appendChild(handoffLabel);
+        handoffBanner.appendChild(handoffBtn);
+
+        const inspectRow = el('div', 'acm-compact-row');
+        const inspectSpaceBtn = el('button', 'acm-btn', 'Inspect Space →');
+        inspectSpaceBtn.type = 'button';
+        inspectSpaceBtn.setAttribute('data-action', 'inspect-space');
+        inspectSpaceBtn.style.display = 'none';
+        inspectSpaceBtn.style.width = '100%';
+        inspectRow.appendChild(inspectSpaceBtn);
 
         const compactRow = el('div', 'acm-compact-row');
         compactRow.style.display = 'none';
@@ -2122,6 +2576,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         const swarmSec = el('div', 'acm-section acm-swarm-sec');
         swarmSec.style.display = 'none';
+        const staleNotice = el('div', 'acm-stale-notice');
+        staleNotice.style.display = 'none';
+        staleNotice.setAttribute('role', 'status');
+        staleNotice.setAttribute('aria-live', 'polite');
 
         const footerPill = el('div', 'acm-footer-pill');
         const summaryText = el('span', 'acm-summary-text acm-num', '—');
@@ -2143,11 +2601,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         popover.appendChild(modelRow);
         popover.appendChild(meterWrap);
         popover.appendChild(meterCaption);
+        popover.appendChild(minibarWrap);
+        popover.appendChild(handoffBanner);
+        popover.appendChild(inspectRow);
         popover.appendChild(compactRow);
         popover.appendChild(perfSec);
         popover.appendChild(cacheSec);
         popover.appendChild(tcSec);
         popover.appendChild(swarmSec);
+        popover.appendChild(staleNotice);
         popover.appendChild(footerPill);
         popover.appendChild(actionsRow);
 
@@ -2197,6 +2659,16 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         trigger.addEventListener('mouseenter', scheduleOpenPopWithIntent);
         trigger.addEventListener('mouseleave', scheduleClosePop);
+        trigger.addEventListener('focus', () => {
+            if (!state.composerOpen) {
+                openPop();
+            }
+        });
+        trigger.addEventListener('blur', () => {
+            if (!state.composerPinned) {
+                scheduleClosePop();
+            }
+        });
         popover.addEventListener('mouseenter', () => {
             if (state.composerHideTimer) {
                 clearTimeout(state.composerHideTimer);
@@ -2218,9 +2690,36 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             }
         });
 
+        handoffBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const cur = state.payload;
+            const lang = (cur && cur.language) || 'both';
+            const brief = (cur && cur.v2 && cur.v2.handoffBriefText)
+                || ('# Handoff Brief v2\n- Model: ' + ((cur && cur.modelName) || 'Active Model') + '\n- Context: ' + Math.round((cur && cur.contextPct) || 0) + '%');
+            if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+                nav.clipboard.writeText(brief).then(() => {
+                    actionFeedback.textContent = bi(lang, 'Copied', '已复制');
+                }).catch(() => {
+                    actionFeedback.textContent = bi(lang, 'Ready', '已生成');
+                });
+            } else {
+                actionFeedback.textContent = bi(lang, 'Copied', '已复制');
+            }
+        });
+
+        inspectSpaceBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            triggerOpenPanelAction(state.payload, 'composer', actionFeedback, 'context');
+        });
+
         openBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            triggerOpenPanelAction(state.payload, 'composer', actionFeedback);
+            triggerOpenPanelAction(
+                state.payload,
+                'composer',
+                actionFeedback,
+                state.payload && state.payload.v2 ? 'context' : undefined,
+            );
         });
         refreshBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
@@ -2231,7 +2730,13 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         state.composerShadow = shadow;
         state.composerRefs = {
             trigger,
+            quotaArc,
+            quotaElapsedGroup,
+            quotaElapsedHalo,
+            quotaElapsedCore,
             arc,
+            ringSegmentsGroup,
+            ringSegments,
             pctCenter,
             popover,
             titleEl,
@@ -2244,6 +2749,14 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             tick200k,
             capTokens,
             capWatermarks,
+            headroomEl,
+            minibarWrap,
+            minibarSvg,
+            minibarGroup,
+            top3List,
+            handoffBanner,
+            handoffBtn,
+            inspectSpaceBtn,
             compactRow,
             compactLabel,
             compactBadge,
@@ -2264,6 +2777,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             kvCacheRead,
             kvTotal,
             swarmSec,
+            staleNotice,
             summaryText,
             actionFeedback,
             actionsRow,
@@ -2426,7 +2940,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const pctText = hasExplicitD9PctText
             ? p.primaryPctText!.trim()
             : (displayPctNum.toFixed(1).replace(/\.0$/, '') + '%');
-        const ringCenterText = String(Math.round(displayPctNum));
+        const roundedCenter = Math.round(displayPctNum);
+        const ringCenterText = roundedCenter >= 100 ? '99+' : String(roundedCenter);
         // Use canonical D9 `primaryPctText` for 4-surface parity when present; keep legacy integer pill rounding otherwise
         const pillPctText = hasExplicitD9PctText ? pctText : (Math.round(displayPctNum) + '%');
 
@@ -2549,6 +3064,91 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             };
         }
         return { state: 'idle', label: '', cls: 'acm-pill-badge acm-compact-badge', tip: '' };
+    }
+
+    function renderV2SwarmWorkersInto(
+        container: HTMLElement,
+        payload: CdpOverlayRuntimePayload,
+        lang: string,
+        source: 'topbar' | 'composer',
+        feedbackEl: HTMLElement | null,
+        staleNoticeEl: HTMLElement | null,
+    ): boolean {
+        const v2 = payload.v2;
+        if (!v2 || !Array.isArray(v2.swarmWorkers) || (v2.swarmWorkers.length === 0 && (v2.omittedWorkerCount || 0) <= 0)) {
+            return false;
+        }
+        clearChildren(container);
+        const workers = v2.swarmWorkers;
+        const omitted = typeof v2.omittedWorkerCount === 'number' && v2.omittedWorkerCount > 0 ? Math.round(v2.omittedWorkerCount) : 0;
+        const totalCount = workers.length + omitted;
+        let activeCount = 0;
+        for (let i = 0; i < workers.length; i++) {
+            if (workers[i] && workers[i].state === 'working') { activeCount += 1; }
+        }
+
+        const head = el('div', 'acm-swarm-head');
+        head.appendChild(el('div', source === 'topbar' ? 'acm-qp-section-title' : 'acm-section-label', bi(lang, 'Swarm Members', '多智能体成员')));
+        head.appendChild(el(
+            'span',
+            'acm-pill-badge is-accent acm-num',
+            activeCount + '/' + totalCount + ' ' + bi(lang, 'active', '活跃'),
+        ));
+        container.appendChild(head);
+
+        const list = el('div', 'acm-swarm-list');
+        list.setAttribute('role', 'list');
+        list.setAttribute('aria-label', bi(lang, 'Swarm member status list', '多智能体成员状态列表'));
+        for (let i = 0; i < workers.length; i++) {
+            const w = workers[i];
+            if (!w || typeof w.name !== 'string') { continue; }
+            const canClick = Boolean(w.memberHandle && hasLoopbackBridge(payload));
+            const row = canClick
+                ? el('button', w.isInspected ? 'acm-swarm-row is-clickable is-inspected' : 'acm-swarm-row is-clickable')
+                : el('div', w.isInspected ? 'acm-swarm-row is-inspected' : 'acm-swarm-row');
+            if (canClick) {
+                (row as HTMLButtonElement).type = 'button';
+                preventFocusStealOnMouseDown(row);
+            }
+            row.setAttribute('role', 'listitem');
+            if (w.memberHandle) {
+                row.setAttribute('data-member-handle', w.memberHandle);
+            }
+            row.setAttribute('data-handle-gen', String(v2.handleGen));
+            if (w.isInspected) {
+                row.setAttribute('aria-current', 'true');
+            }
+            const nameEl = el('span', 'acm-swarm-name', w.name);
+            const meta = el('span', 'acm-swarm-meta acm-num');
+            if (w.isInspected) {
+                meta.appendChild(el('span', 'acm-pill-badge is-accent', bi(lang, 'Viewing', '查看中')));
+            }
+            if (w.modelShort) {
+                meta.appendChild(el('span', 'acm-swarm-phase', w.modelShort));
+            }
+            meta.appendChild(el('span', 'acm-swarm-phase', w.state));
+            const pctStr = typeof w.ctxPct === 'number' && Number.isFinite(w.ctxPct) ? (Math.round(w.ctxPct) + '%') : '—';
+            meta.appendChild(el('span', 'acm-v acm-num', pctStr));
+            row.appendChild(nameEl);
+            row.appendChild(meta);
+            if (canClick) {
+                row.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    triggerWorkerInspectAction(payload, source, w, v2.handleGen, feedbackEl, staleNoticeEl);
+                });
+            }
+            list.appendChild(row);
+        }
+        container.appendChild(list);
+
+        if (omitted > 0) {
+            container.appendChild(el(
+                'div',
+                'acm-swarm-more',
+                bi(lang, '+' + omitted + ' more members', '另有 ' + omitted + ' 个成员'),
+            ));
+        }
+        return true;
     }
 
     function renderSwarmSummaryInto(
@@ -2677,10 +3277,139 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const speedInfo = resolveSpeedMode(p);
         applyObservationAttrs(state.composerHost, view, compactInfo.state);
 
+        const copyReg = resolveCopyRegister(p);
         const offset = RING_CIRC * (1 - view.geometryFillPct / 100);
         r.arc.setAttribute('stroke-dashoffset', offset.toFixed(2));
         r.arc.classList.toggle('is-warn', view.severity === 'warn');
         r.arc.classList.toggle('is-danger', view.severity === 'danger');
+
+        // Outer Quota Arc (<65% usedPct Graphite, 65-84% warn, >=85% danger) + 2-tone .q-elapsed tick
+        let quotaUsedPct: number | null = null;
+        let quotaElapsedPct: number | null = null;
+        if (p.v2 && p.v2.quotaPace) {
+            quotaUsedPct = clampNum(p.v2.quotaPace.usedPct, 0, 100);
+            quotaElapsedPct = p.v2.quotaPace.elapsedPct;
+        } else if (typeof p.tightestQuotaPct === 'number' && Number.isFinite(p.tightestQuotaPct)) {
+            quotaUsedPct = clampNum(100 - p.tightestQuotaPct, 0, 100);
+        } else if (typeof p.sessionQuota5hPct === 'number' && Number.isFinite(p.sessionQuota5hPct)) {
+            quotaUsedPct = clampNum(100 - p.sessionQuota5hPct, 0, 100);
+        }
+        if (quotaUsedPct !== null) {
+            const qOffset = OUTER_QUOTA_CIRC * (1 - quotaUsedPct / 100);
+            r.quotaArc.setAttribute('stroke-dashoffset', qOffset.toFixed(2));
+            r.quotaArc.classList.toggle('is-warn', quotaUsedPct >= 65 && quotaUsedPct < 85);
+            r.quotaArc.classList.toggle('is-danger', quotaUsedPct >= 85);
+        } else {
+            r.quotaArc.setAttribute('stroke-dashoffset', OUTER_QUOTA_CIRC.toFixed(2));
+            r.quotaArc.classList.remove('is-warn', 'is-danger');
+        }
+        setRadialElapsedTick(
+            r.quotaElapsedGroup,
+            r.quotaElapsedHalo,
+            r.quotaElapsedCore,
+            16,
+            16,
+            12.3,
+            15.7,
+            quotaElapsedPct,
+        );
+
+        // Inner 7-Segment Mineral Context Ring + 7+1 Mini Bar & Top-3 Items
+        const ctxMini = p.v2 ? p.v2.contextMini : null;
+        if (ctxMini && Array.isArray(ctxMini.partsPct) && ctxMini.partsPct.length >= 7) {
+            let totalOccupiedPct = 0;
+            for (let pi = 0; pi < 7; pi++) {
+                const segPct = Math.max(0, Number(ctxMini.partsPct[pi]) || 0);
+                totalOccupiedPct += segPct;
+            }
+            if (totalOccupiedPct > 0) {
+                r.arc.style.display = 'none';
+                r.ringSegmentsGroup.style.display = '';
+                const scale = totalOccupiedPct > 100 ? (100 / totalOccupiedPct) : 1;
+                let accLen = 0;
+                for (let si = 0; si < 7; si++) {
+                    const segPct = Math.max(0, Number(ctxMini.partsPct[si]) || 0) * scale;
+                    const segLen = (segPct / 100) * RING_CIRC;
+                    const segNode = r.ringSegments[si];
+                    segNode.setAttribute('stroke-dasharray', segLen.toFixed(2) + ' ' + RING_CIRC.toFixed(2));
+                    segNode.setAttribute('stroke-dashoffset', (-accLen).toFixed(2));
+                    accLen += segLen;
+                }
+            } else {
+                r.arc.style.display = '';
+                r.ringSegmentsGroup.style.display = 'none';
+            }
+
+            // 7+1 Mini Bar SVG (with pattern fill when +CB a11yPatternOverlay is active)
+            clearChildren(r.minibarGroup);
+            const usePat = resolveA11yPatternOverlay(p);
+            let barX = 0;
+            for (let biIdx = 0; biIdx < 8; biIdx++) {
+                const rawPart = Math.max(0, Number(ctxMini.partsPct[biIdx]) || 0);
+                const wPct = Math.min(100 - barX, rawPart);
+                if (wPct <= 0.05) { continue; }
+                const patId = PARTITION_PATTERN_IDS[biIdx] || 'acm-pat-free';
+                const colorFill = biIdx < 7 ? ('var(--c' + (biIdx + 1) + ')') : 'var(--ed-surface-active)';
+                if (usePat) {
+                    r.minibarGroup.appendChild(svgEl('rect', {
+                        x: barX.toFixed(2),
+                        y: 0,
+                        width: wPct.toFixed(2),
+                        height: 10,
+                        fill: 'var(--ed-surface)',
+                    }));
+                }
+                const rect = svgEl('rect', {
+                    x: barX.toFixed(2),
+                    y: 0,
+                    width: wPct.toFixed(2),
+                    height: 10,
+                    fill: usePat ? ('url(#' + patId + ')') : colorFill,
+                });
+                rect.setAttribute('data-part-slot', String(biIdx + 1));
+                r.minibarGroup.appendChild(rect);
+                barX += wPct;
+            }
+            clearChildren(r.top3List);
+            const top3 = Array.isArray(ctxMini.top3) ? ctxMini.top3 : [];
+            for (let ti = 0; ti < top3.length && ti < 3; ti++) {
+                const item = top3[ti];
+                if (!item) { continue; }
+                const tRow = el('div', 'acm-top3-row acm-num');
+                const tLeft = el('span', 'acm-top3-left');
+                const swatch = el('span', 'acm-top3-swatch');
+                swatch.style.background = 'var(--c' + clampNum(item.slot, 1, 7) + ')';
+                tLeft.appendChild(swatch);
+                tLeft.appendChild(el('span', 'acm-k', item.label));
+                tRow.appendChild(tLeft);
+                tRow.appendChild(el('span', 'acm-v acm-num', item.tokK.toFixed(1).replace(/\.0$/, '') + 'k'));
+                r.top3List.appendChild(tRow);
+            }
+            r.minibarWrap.style.display = '';
+        } else {
+            r.arc.style.display = '';
+            r.ringSegmentsGroup.style.display = 'none';
+            r.minibarWrap.style.display = 'none';
+        }
+
+        // Headroom turns (~{n} 轮), >=85% Handoff Brief v2 CTA, and Inspect Space -> button
+        const headroomTurns = ctxMini && typeof ctxMini.headroomTurns === 'number' && Number.isFinite(ctxMini.headroomTurns)
+            ? Math.max(0, Math.round(ctxMini.headroomTurns))
+            : null;
+        if (headroomTurns !== null) {
+            r.headroomEl.textContent = bi(lang, '~' + headroomTurns + ' turns', '~' + headroomTurns + ' 轮');
+            r.headroomEl.style.display = '';
+        } else {
+            r.headroomEl.style.display = 'none';
+        }
+
+        const critPct = (p.v2 && typeof p.v2.contextCriticalPct === 'number') ? p.v2.contextCriticalPct : 85;
+        const showHandoff = typeof view.rawPct === 'number' && view.rawPct >= critPct;
+        r.handoffBanner.style.display = showHandoff ? 'flex' : 'none';
+        r.handoffBtn.textContent = bi(lang, 'Copy Handoff Brief v2', '复制交接摘要 v2');
+        r.inspectSpaceBtn.textContent = bi(lang, 'Inspect Space →', '查看空间明细 →');
+        r.inspectSpaceBtn.style.display = p.v2 ? '' : 'none';
+
         r.pctCenter.textContent = view.ringCenterText;
         r.trigger.setAttribute(
             'aria-label',
@@ -2789,9 +3518,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 r.kvSpeed.v.appendChild(el('span', 'acm-v-sub', '(' + composerSpeed.toFixed(1) + ')'));
             }
         } else {
-            r.kvSpeed.v.textContent = formatTps(composerSpeed);
+            r.kvSpeed.v.textContent = formatTps(composerSpeed, lang, copyReg);
         }
-        r.kvAvgSpeed.v.textContent = formatTps(p.avgOutputSpeedTps);
+        r.kvAvgSpeed.v.textContent = formatTps(p.avgOutputSpeedTps, lang, copyReg);
         r.kvTtft.v.textContent = formatTtft(p.ttftMs);
 
         // Cache
@@ -2802,7 +3531,12 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.kvRecentCh.v.textContent = formatPct(p.recentCacheHitPct);
         r.kvAvgCh.v.textContent = formatPct(p.avgCacheHitPct);
 
-        applyTurnCacheBadgeProps(r.turnBadge, lang, p.turnCacheState);
+        applyTurnCacheBadgeProps(
+            r.turnBadge,
+            lang,
+            p.turnCacheState,
+            p.v2 && p.v2.cacheState ? p.v2.cacheState.band : undefined,
+        );
 
         // Tokens & Cost (explicitly scoped to Current Conversation vs Today/Cumulative)
         r.tcLabel.textContent = bi(lang, 'Tokens & Cost', '用量与费用');
@@ -2833,8 +3567,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.kvCacheRead.v.textContent = formatCompact(p.cacheReadTokens);
         r.kvTotal.v.textContent = formatCompact(p.totalTokens);
 
-        // Optional lightweight Swarm member summary embedded inside existing Context Popover
-        const hasSwarm = renderSwarmSummaryInto(r.swarmSec, p.swarmSummary, lang, false);
+        // Optional lightweight Swarm member summary (v2 clickable handles or v1 summary)
+        const hasSwarm = renderV2SwarmWorkersInto(r.swarmSec, p, lang, 'composer', r.actionFeedback, r.staleNotice)
+            || renderSwarmSummaryInto(r.swarmSec, p.swarmSummary, lang, false);
         r.swarmSec.style.display = hasSwarm ? 'flex' : 'none';
 
         // Bottom pill summary
@@ -2845,7 +3580,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         if (p.isShortSample) {
             summaryParts.push(bi(lang, 'Short sample', '短样本'));
         } else if (typeof composerSpeed === 'number' && Number.isFinite(composerSpeed) && composerSpeed > 0) {
-            summaryParts.push(composerSpeed.toFixed(1) + ' tok/s');
+            summaryParts.push(formatTps(composerSpeed, lang, copyReg));
         }
         if (costStr !== '—') {
             summaryParts.push(costStr);
@@ -2868,8 +3603,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
     }
 
-    function makeMiniRing(isAccent: boolean): MiniRingRefs {
+    function makeMiniRing(isAccent: boolean, withElapsedTick = false): MiniRingRefs {
         const svg = svgEl('svg', { class: 'acm-mini-ring', viewBox: '0 0 14 14', 'aria-hidden': 'true' });
+        appendShadowSvgPatternDefs(svg);
         const track = svgEl('circle', { class: 'acm-mini-track', cx: '7', cy: '7', r: String(MINI_RADIUS) });
         const arc = svgEl('circle', {
             class: isAccent ? 'acm-mini-arc is-accent' : 'acm-mini-arc',
@@ -2882,13 +3618,32 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         });
         svg.appendChild(track);
         svg.appendChild(arc);
+        if (withElapsedTick) {
+            const elapsedGroup = svgEl('g', { class: 'q-elapsed' });
+            elapsedGroup.style.display = 'none';
+            const elapsedHalo = svgEl('line', { class: 'q-elapsed-halo', x1: '7', y1: '0.4', x2: '7', y2: '2.8' });
+            const elapsedCore = svgEl('line', { class: 'q-elapsed-core', x1: '7', y1: '0.4', x2: '7', y2: '2.8' });
+            elapsedGroup.appendChild(elapsedHalo);
+            elapsedGroup.appendChild(elapsedCore);
+            svg.appendChild(elapsedGroup);
+            return { svg, arc, elapsedGroup, elapsedHalo, elapsedCore };
+        }
         return { svg, arc };
     }
 
-    const TOPBAR_VIEWS: CdpTopBarViewKey[] = ['quota', 'context', 'speed', 'total'];
+    const TOPBAR_PILL_VIEWS: CdpTopBarViewKey[] = ['quota', 'context', 'speed', 'total'];
+    const TOPBAR_TAB_SLOTS: CdpTopBarViewKey[] = ['quota', 'context', 'speed', 'cost', 'team'];
+
+    function isCostOrTotalView(view: string | null | undefined): boolean {
+        return view === 'cost' || view === 'total';
+    }
+
+    function resolvePreferredCostViewKey(payload: CdpOverlayRuntimePayload | null): 'cost' | 'total' {
+        return payload && payload.v2 ? 'cost' : 'total';
+    }
 
     function normalizeTopBarView(view: string | null | undefined): CdpTopBarViewKey {
-        if (view === 'quota' || view === 'context' || view === 'speed' || view === 'total') {
+        if (view === 'quota' || view === 'context' || view === 'speed' || view === 'cost' || view === 'team' || view === 'total') {
             return view;
         }
         return 'quota';
@@ -2899,7 +3654,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const r = state.topBarRefs;
         if (view === 'context') { return r.ctxPill; }
         if (view === 'speed') { return r.speedPill; }
-        if (view === 'total') { return r.totalPill; }
+        if (view === 'cost' || view === 'total') { return r.totalPill; }
+        if (view === 'team') { return r.teamPill && !r.teamPill.classList.contains('is-hidden') ? r.teamPill : r.ctxPill; }
         return r.quotaPill;
     }
 
@@ -2930,20 +3686,27 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const r = state.topBarRefs;
         const active = state.topBarActiveView;
         const tabActive = active || 'quota';
-        for (let i = 0; i < TOPBAR_VIEWS.length; i++) {
-            const v = TOPBAR_VIEWS[i];
+        for (let i = 0; i < TOPBAR_PILL_VIEWS.length; i++) {
+            const v = TOPBAR_PILL_VIEWS[i];
             const pill = getTopBarPillForView(v);
-            const isPillActive = active === v;
+            const isPillActive = v === 'total' ? isCostOrTotalView(active) : active === v;
             if (pill) {
                 pill.classList.toggle('is-active', isPillActive);
                 pill.setAttribute('aria-expanded', isPillActive ? 'true' : 'false');
             }
-            const tabBtn = r.qpTabs && r.qpTabs[v];
-            if (tabBtn) {
-                const isTabActive = tabActive === v;
-                tabBtn.classList.toggle('is-active', isTabActive);
-                tabBtn.setAttribute('aria-selected', isTabActive ? 'true' : 'false');
-            }
+        }
+        if (r.teamPill) {
+            const isTeamActive = active === 'team';
+            r.teamPill.classList.toggle('is-active', isTeamActive);
+            r.teamPill.setAttribute('aria-expanded', isTeamActive ? 'true' : 'false');
+        }
+        for (let ti = 0; ti < TOPBAR_TAB_SLOTS.length; ti++) {
+            const slot = TOPBAR_TAB_SLOTS[ti];
+            const tabBtn = r.qpTabs && r.qpTabs[slot];
+            if (!tabBtn) { continue; }
+            const isTabActive = slot === 'cost' ? isCostOrTotalView(tabActive) : tabActive === slot;
+            tabBtn.classList.toggle('is-active', isTabActive);
+            tabBtn.setAttribute('aria-selected', isTabActive ? 'true' : 'false');
         }
     }
 
@@ -3036,23 +3799,29 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         quotaPill.setAttribute('data-view', 'quota');
         quotaPill.setAttribute('aria-haspopup', 'dialog');
         quotaPill.setAttribute('aria-expanded', 'false');
-        const qRing = makeMiniRing(false);
+        const qRing = makeMiniRing(false, true);
         const qPctText = el('span', '', '—');
         const qWinTag = el('span', 'acm-bar-tag', '5h');
         quotaPill.appendChild(qRing.svg);
         quotaPill.appendChild(qPctText);
         quotaPill.appendChild(qWinTag);
 
-        // 2. Context ring pill
+        // 2. Context ring pill (+ empirical cache dot + optional headroom turns tag)
         const ctxPill = el('button', 'acm-bar-pill acm-num');
         ctxPill.type = 'button';
         ctxPill.setAttribute('data-view', 'context');
         ctxPill.setAttribute('aria-haspopup', 'dialog');
         ctxPill.setAttribute('aria-expanded', 'false');
-        const cRing = makeMiniRing(true);
+        const cRing = makeMiniRing(true, false);
         const cPctText = el('span', '', '0%');
+        const cCacheDot = el('span', 'acm-cache-dot');
+        cCacheDot.style.display = 'none';
+        const cTurnsTag = el('span', 'acm-bar-tag', '');
+        cTurnsTag.style.display = 'none';
         ctxPill.appendChild(cRing.svg);
         ctxPill.appendChild(cPctText);
+        ctxPill.appendChild(cCacheDot);
+        ctxPill.appendChild(cTurnsTag);
 
         // 3. Speed / short-sample pill
         const speedPill = el('button', 'acm-bar-pill acm-num', '—');
@@ -3061,12 +3830,19 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         speedPill.setAttribute('aria-haspopup', 'dialog');
         speedPill.setAttribute('aria-expanded', 'false');
 
-        // 4. Cumulative recorded tokens pill
+        // 4. Cost / cumulative recorded tokens pill
         const totalPill = el('button', 'acm-bar-pill acm-num', '0');
         totalPill.type = 'button';
         totalPill.setAttribute('data-view', 'total');
         totalPill.setAttribute('aria-haspopup', 'dialog');
         totalPill.setAttribute('aria-expanded', 'false');
+
+        // Optional Team pill (no data-view attribute so permanent [data-view] count remains 4)
+        const teamPill = el('button', 'acm-bar-pill acm-num is-hidden', '');
+        teamPill.type = 'button';
+        teamPill.setAttribute('data-team-pill', 'team');
+        teamPill.setAttribute('aria-haspopup', 'dialog');
+        teamPill.setAttribute('aria-expanded', 'false');
 
         // 5. Overflow button (···) for narrow windows
         const overflowBtn = el('button', 'acm-bar-pill is-hidden', '···');
@@ -3080,12 +3856,14 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         preventFocusStealOnMouseDown(ctxPill);
         preventFocusStealOnMouseDown(speedPill);
         preventFocusStealOnMouseDown(totalPill);
+        preventFocusStealOnMouseDown(teamPill);
         preventFocusStealOnMouseDown(overflowBtn);
 
         cluster.appendChild(quotaPill);
         cluster.appendChild(ctxPill);
         cluster.appendChild(speedPill);
         cluster.appendChild(totalPill);
+        cluster.appendChild(teamPill);
         cluster.appendChild(overflowBtn);
 
         const wcoSpacer = el('div', 'acm-wco-spacer');
@@ -3125,22 +3903,36 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const qpTabsBar = el('div', 'acm-qp-tabs');
         qpTabsBar.setAttribute('role', 'tablist');
         const qpTabs = {} as Record<CdpTopBarViewKey, HTMLButtonElement>;
-        for (let ti = 0; ti < TOPBAR_VIEWS.length; ti++) {
-            const viewKey = TOPBAR_VIEWS[ti];
-            const tabBtn = el('button', 'acm-qp-tab', viewKey);
+        for (let ti = 0; ti < TOPBAR_TAB_SLOTS.length; ti++) {
+            const slotKey = TOPBAR_TAB_SLOTS[ti];
+            const initialViewAttr = slotKey === 'cost' ? resolvePreferredCostViewKey(state.payload) : slotKey;
+            const tabBtn = el('button', 'acm-qp-tab', initialViewAttr);
             tabBtn.type = 'button';
             tabBtn.setAttribute('role', 'tab');
-            tabBtn.setAttribute('data-tab-view', viewKey);
-            tabBtn.setAttribute('aria-selected', viewKey === 'quota' ? 'true' : 'false');
+            tabBtn.setAttribute('data-tab-view', initialViewAttr);
+            if (slotKey === 'cost') {
+                tabBtn.setAttribute('data-canonical-tab', 'cost');
+            }
+            tabBtn.setAttribute('aria-selected', slotKey === 'quota' ? 'true' : 'false');
             tabBtn.addEventListener('click', (ev) => {
                 ev.stopPropagation();
-                openTopBarView(viewKey, getTopBarPillForView(viewKey), true);
+                const targetKey: CdpTopBarViewKey = slotKey === 'cost'
+                    ? resolvePreferredCostViewKey(state.payload)
+                    : slotKey;
+                openTopBarView(targetKey, getTopBarPillForView(targetKey), true);
             });
-            qpTabs[viewKey] = tabBtn;
+            qpTabs[slotKey] = tabBtn;
+            if (slotKey === 'cost') {
+                qpTabs.total = tabBtn;
+            }
             qpTabsBar.appendChild(tabBtn);
         }
 
         const qpBody = el('div', 'acm-qp-body');
+        const qpStaleNotice = el('div', 'acm-stale-notice');
+        qpStaleNotice.style.display = 'none';
+        qpStaleNotice.setAttribute('role', 'status');
+        qpStaleNotice.setAttribute('aria-live', 'polite');
 
         const qpFooter = el('div', 'acm-qp-footer acm-num');
         const qpFooterTotal = el('span', '', '');
@@ -3153,6 +3945,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         quotaPopover.appendChild(qpHead);
         quotaPopover.appendChild(qpTabsBar);
         quotaPopover.appendChild(qpBody);
+        quotaPopover.appendChild(qpStaleNotice);
         quotaPopover.appendChild(qpFooter);
 
         shadow.appendChild(cluster);
@@ -3211,7 +4004,35 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         bindTopBarPillHover(quotaPill, 'quota');
         bindTopBarPillHover(ctxPill, 'context');
         bindTopBarPillHover(speedPill, 'speed');
-        bindTopBarPillHover(totalPill, 'total');
+        totalPill.addEventListener('mouseenter', () => {
+            if (state.topBarPinned) { return; }
+            const costView = resolvePreferredCostViewKey(state.payload);
+            if (state.topBarHoverCloseTimer) {
+                clearTimeout(state.topBarHoverCloseTimer);
+                state.topBarHoverCloseTimer = null;
+            }
+            if (state.topBarHoverOpenTimer) {
+                clearTimeout(state.topBarHoverOpenTimer);
+                state.topBarHoverOpenTimer = null;
+            }
+            const nowMs = Date.now();
+            const isAlreadyHoverOpen = state.topBarActiveView !== null && !state.topBarPinned;
+            const isWarmSibling = nowMs <= state.topBarWarmUntilMs;
+            if (isAlreadyHoverOpen || isWarmSibling) {
+                state.topBarWarmUntilMs = nowMs + HOVER_WARM_SIBLING_WINDOW_MS;
+                openTopBarView(costView, totalPill, false);
+                return;
+            }
+            state.topBarHoverOpenTimer = setTimeout(() => {
+                state.topBarHoverOpenTimer = null;
+                if (!state.topBarPinned) {
+                    state.topBarWarmUntilMs = Date.now() + HOVER_WARM_SIBLING_WINDOW_MS;
+                    openTopBarView(resolvePreferredCostViewKey(state.payload), totalPill, false);
+                }
+            }, HOVER_INTENT_DELAY_MS);
+        });
+        totalPill.addEventListener('mouseleave', scheduleTopBarHoverClose);
+        bindTopBarPillHover(teamPill, 'team');
 
         quotaPopover.addEventListener('mouseenter', () => {
             if (state.topBarHoverCloseTimer) {
@@ -3238,7 +4059,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         });
         totalPill.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            toggleTopBarView('total', totalPill);
+            toggleTopBarView(resolvePreferredCostViewKey(state.payload), totalPill);
+        });
+        teamPill.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            toggleTopBarView('team', teamPill);
         });
 
         overflowBtn.addEventListener('click', (ev) => {
@@ -3265,7 +4090,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         });
         qpOpenBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            const targetTab = getTargetTabForTopBarView(state.topBarActiveView || 'quota');
+            const targetTab = getTargetTabForTopBarView(
+                state.topBarActiveView || 'quota',
+                Boolean(state.payload && state.payload.v2),
+            );
             triggerOpenPanelAction(state.payload, 'topbar', qpFooterFeedback, targetTab);
         });
 
@@ -3280,8 +4108,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             ctxPill,
             cRing,
             cPctText,
+            cCacheDot,
+            cTurnsTag,
             speedPill,
             totalPill,
+            teamPill,
             overflowBtn,
             overflowMenu,
             wcoSpacer,
@@ -3294,6 +4125,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             qpTabsBar,
             qpTabs,
             qpBody,
+            qpStaleNotice,
             qpFooterTotal,
             qpFooterFeedback,
         };
@@ -3939,34 +4771,146 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         heroTop.appendChild(statusBadge);
         heroCard.appendChild(heroTop);
 
+        const copyReg = resolveCopyRegister(p);
         const metricRow = el('div', 'acm-qp-hero-metric-row');
         if (p.isWaitingTtft) {
             metricRow.appendChild(el('div', 'acm-qp-hero-value is-warn', bi(lang, 'Waiting...', '等待首字...')));
         } else if (p.isShortSample) {
             const shortVal = el('div', 'acm-qp-hero-value is-warn acm-num', bi(lang, 'Short sample', '短样本'));
             if (typeof activeSpeed === 'number' && Number.isFinite(activeSpeed) && activeSpeed > 0) {
-                shortVal.appendChild(el('span', 'acm-qp-hero-unit', '(' + formatTps(activeSpeed) + ')'));
+                shortVal.appendChild(el('span', 'acm-qp-hero-unit', '(' + formatTps(activeSpeed, lang, copyReg) + ')'));
             }
             metricRow.appendChild(shortVal);
         } else {
-            metricRow.appendChild(el('div', 'acm-qp-hero-value is-accent acm-num', formatTps(activeSpeed)));
+            metricRow.appendChild(el('div', 'acm-qp-hero-value is-accent acm-num', formatTps(activeSpeed, lang, copyReg)));
         }
         heroCard.appendChild(metricRow);
 
         const subRow = el('div', 'acm-qp-hero-sub acm-num');
         subRow.appendChild(el('span', '', bi(lang, 'First Token Latency (TTFT)', '首字延迟 (TTFT)') + ': ' + formatTtft(p.ttftMs)));
-        subRow.appendChild(el('span', '', bi(lang, 'Avg', '平均') + ': ' + formatTps(p.avgOutputSpeedTps)));
+        subRow.appendChild(el('span', '', bi(lang, 'Avg', '平均') + ': ' + formatTps(p.avgOutputSpeedTps, lang, copyReg)));
         heroCard.appendChild(subRow);
         heroSec.appendChild(heroCard);
         body.appendChild(heroSec);
 
+        // 10-call TTFT & Speed Sparkline SVGs + Last-Call 5-Stage Mini Waterfall
+        const sparkPts = p.v2 && Array.isArray(p.v2.recentCallsSparkline) ? p.v2.recentCallsSparkline : [];
+        if (sparkPts.length > 0) {
+            const sparkSec = el('div', 'acm-qp-section');
+            sparkSec.appendChild(el('div', 'acm-qp-section-title', bi(lang, 'Recent 10-Call Trends', '近 10 次调用趋势')));
+            const sparkGrid = el('div', 'acm-sparkline-grid');
+
+            const buildSparkCard = (titleText: string, tupleIndex: 0 | 1, strokeColor: string): HTMLDivElement => {
+                const card = el('div', 'acm-sparkline-card');
+                card.appendChild(el('div', 'acm-qp-stat-label', titleText));
+                const sSvg = svgEl('svg', { class: 'acm-sparkline-svg', viewBox: '0 0 120 28', 'aria-hidden': 'true' });
+                appendShadowSvgPatternDefs(sSvg);
+                const nums: number[] = [];
+                for (let si = 0; si < sparkPts.length; si++) {
+                    const tup = sparkPts[si];
+                    const n = tup ? tup[tupleIndex] : null;
+                    if (typeof n === 'number' && Number.isFinite(n) && n >= 0) { nums.push(n); }
+                }
+                const maxVal = nums.length > 0 ? Math.max(...nums, 1) : 1;
+                const minVal = nums.length > 0 ? Math.min(...nums, 0) : 0;
+                const span = Math.max(1, maxVal - minVal);
+                const coords: string[] = [];
+                const count = sparkPts.length;
+                for (let pi = 0; pi < count; pi++) {
+                    const tup = sparkPts[pi];
+                    const n = tup ? tup[tupleIndex] : null;
+                    if (typeof n !== 'number' || !Number.isFinite(n)) { continue; }
+                    const x = count === 1 ? 60 : (4 + (pi / (count - 1)) * 112);
+                    const y = 24 - ((n - minVal) / span) * 20;
+                    coords.push(x.toFixed(1) + ',' + y.toFixed(1));
+                    sSvg.appendChild(svgEl('circle', {
+                        cx: x.toFixed(1),
+                        cy: y.toFixed(1),
+                        r: tup && tup[3] === 1 ? '2.1' : '1.5',
+                        fill: tup && tup[3] === 1 ? 'var(--ed-warn)' : strokeColor,
+                    }));
+                }
+                if (coords.length >= 2) {
+                    sSvg.insertBefore(
+                        svgEl('polyline', {
+                            fill: 'none',
+                            stroke: strokeColor,
+                            'stroke-width': '1.5',
+                            'stroke-linecap': 'round',
+                            'stroke-linejoin': 'round',
+                            points: coords.join(' '),
+                        }),
+                        sSvg.firstChild ? sSvg.firstChild.nextSibling : null,
+                    );
+                }
+                card.appendChild(sSvg);
+                return card;
+            };
+
+            sparkGrid.appendChild(buildSparkCard(bi(lang, 'TTFT (10 calls)', '首字延迟趋势'), 0, 'var(--c1)'));
+            sparkGrid.appendChild(buildSparkCard(bi(lang, 'Speed (10 calls)', '生成速率趋势'), 1, 'var(--c2)'));
+            sparkSec.appendChild(sparkGrid);
+            body.appendChild(sparkSec);
+        }
+
+        const wf = p.v2 && Array.isArray(p.v2.lastWaterfallMs) ? p.v2.lastWaterfallMs : null;
+        if (wf && wf.length === 5) {
+            let wfTotal = 0;
+            for (let wi = 0; wi < 5; wi++) {
+                const ms = wf[wi];
+                if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) { wfTotal += ms; }
+            }
+            if (wfTotal > 0) {
+                const wfSec = el('div', 'acm-qp-section');
+                wfSec.appendChild(el('div', 'acm-qp-section-title', bi(lang, 'Last-Call 5-Stage Waterfall', '最近一次 5 阶段耗时瀑布')));
+                const wfCard = el('div', 'acm-qp-hero-card');
+                const wfSvg = svgEl('svg', {
+                    class: 'acm-waterfall-svg',
+                    viewBox: '0 0 100 10',
+                    preserveAspectRatio: 'none',
+                    'aria-hidden': 'true',
+                });
+                appendShadowSvgPatternDefs(wfSvg);
+                const usePat = resolveA11yPatternOverlay(p);
+                const stageLabels = [
+                    bi(lang, 'Queue', '排队'),
+                    bi(lang, 'TTFT', '首字'),
+                    bi(lang, 'Think', '思考'),
+                    bi(lang, 'Stream', '流式'),
+                    bi(lang, 'Tool', '工具'),
+                ];
+                let wx = 0;
+                const legend = el('div', 'acm-waterfall-legend acm-num');
+                for (let si = 0; si < 5; si++) {
+                    const ms = wf[si];
+                    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) { continue; }
+                    const wPct = Math.min(100 - wx, (ms / wfTotal) * 100);
+                    const patId = PARTITION_PATTERN_IDS[si] || 'acm-pat-solid';
+                    const colorVar = 'var(--c' + (si + 1) + ')';
+                    wfSvg.appendChild(svgEl('rect', {
+                        x: wx.toFixed(2),
+                        y: 0,
+                        width: wPct.toFixed(2),
+                        height: 10,
+                        fill: usePat ? ('url(#' + patId + ')') : colorVar,
+                    }));
+                    wx += wPct;
+                    legend.appendChild(el('span', '', stageLabels[si] + ' ' + formatTtft(ms)));
+                }
+                wfCard.appendChild(wfSvg);
+                wfCard.appendChild(legend);
+                wfSec.appendChild(wfCard);
+                body.appendChild(wfSec);
+            }
+        }
+
         const metricsSec = el('div', 'acm-qp-section');
         metricsSec.appendChild(el('div', 'acm-qp-section-title', bi(lang, 'Throughput & Latency', '吞吐与延迟指标')));
         const statGrid = el('div', 'acm-qp-stat-grid');
-        statGrid.appendChild(buildQpStatCard(bi(lang, 'Avg Output Speed', '平均输出速度'), formatTps(p.avgOutputSpeedTps)));
+        statGrid.appendChild(buildQpStatCard(bi(lang, 'Avg Output Speed', '平均输出速度'), formatTps(p.avgOutputSpeedTps, lang, copyReg)));
         statGrid.appendChild(buildQpStatCard(bi(lang, 'First Token (TTFT)', '首字延迟'), formatTtft(p.ttftMs)));
         if (typeof p.peakOutputSpeedTps === 'number' && Number.isFinite(p.peakOutputSpeedTps) && p.peakOutputSpeedTps > 0) {
-            statGrid.appendChild(buildQpStatCard(bi(lang, 'Peak Output Speed', '峰值输出速度'), formatTps(p.peakOutputSpeedTps)));
+            statGrid.appendChild(buildQpStatCard(bi(lang, 'Peak Output Speed', '峰值输出速度'), formatTps(p.peakOutputSpeedTps, lang, copyReg)));
         }
         if (typeof p.recentCallCount === 'number' && Number.isFinite(p.recentCallCount) && p.recentCallCount >= 0) {
             statGrid.appendChild(buildQpStatCard(bi(lang, 'Recent Model Calls', '近期模型调用'), String(Math.round(p.recentCallCount))));
@@ -3979,7 +4923,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const cacheCard = el('div', 'acm-qp-kv-card');
         cacheCard.appendChild(buildQpKvRow(bi(lang, 'Recent Cache Hit', '近期缓存命中'), formatPct(p.recentCacheHitPct)));
         cacheCard.appendChild(buildQpKvRow(bi(lang, 'Avg Cache Hit', '平均缓存命中'), formatPct(p.avgCacheHitPct)));
-        cacheCard.appendChild(buildQpKvRow(bi(lang, 'Turn Cache State', '轮次缓存状态'), buildTurnCacheBadge(lang, p.turnCacheState)));
+        cacheCard.appendChild(buildQpKvRow(
+            bi(lang, 'Turn Cache State', '轮次缓存状态'),
+            buildTurnCacheBadge(lang, p.turnCacheState, p.v2 && p.v2.cacheState ? p.v2.cacheState.band : undefined),
+        ));
         cacheSec.appendChild(cacheCard);
         body.appendChild(cacheSec);
     }
@@ -4105,6 +5052,28 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         body.appendChild(sessSec);
     }
 
+    function renderTopBarTeamView(p: CdpOverlayRuntimePayload, lang: string, body: HTMLElement): void {
+        const teamSec = el('div', 'acm-qp-section acm-swarm-sec');
+        const feedbackEl = state.topBarRefs ? state.topBarRefs.qpFooterFeedback : null;
+        const staleEl = state.topBarRefs ? state.topBarRefs.qpStaleNotice : null;
+        const renderedV2 = renderV2SwarmWorkersInto(teamSec, p, lang, 'topbar', feedbackEl, staleEl);
+        const renderedV1 = !renderedV2 && renderSwarmSummaryInto(teamSec, p.swarmSummary, lang, true);
+        if (renderedV2 || renderedV1) {
+            body.appendChild(teamSec);
+            return;
+        }
+        const emptySec = el('div', 'acm-qp-section');
+        const emptyCard = el('div', 'acm-qp-hero-card');
+        emptyCard.appendChild(el('div', 'acm-qp-hero-label', bi(lang, 'Single-Agent Session', '当前为单智能体会话')));
+        emptyCard.appendChild(el(
+            'div',
+            'acm-qp-meta',
+            bi(lang, 'Active subagents and swarm workers appear here automatically.', '启动子智能体或 /swarm 协作后，成员状态将在此实时展示。'),
+        ));
+        emptySec.appendChild(emptyCard);
+        body.appendChild(emptySec);
+    }
+
     function renderTopBarPopover(): void {
         if (!state.topBarRefs || !state.payload) { return; }
         const p = state.payload;
@@ -4114,13 +5083,19 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const ctxView = resolveOverlayContextView(p, lang);
         const cumStr = formatCompact(p.cumulativeRecordedTokens);
         const costStr = formatUsd(p.estCostUsd, p.estCostFormatted);
+        const hasV2 = Boolean(p.v2);
+        const costTabViewAttr = (hasV2 || view === 'cost') ? 'cost' : 'total';
 
         if (view === 'context') {
             r.qpTitle.textContent = bi(lang, 'Context Usage', '上下文用量');
         } else if (view === 'speed') {
             r.qpTitle.textContent = bi(lang, 'Speed & Throughput', '生成速度与吞吐');
+        } else if (view === 'cost') {
+            r.qpTitle.textContent = bi(lang, 'Cost & Usage', '费用与累计用量');
         } else if (view === 'total') {
             r.qpTitle.textContent = bi(lang, 'Total Usage & Cost', '本机累计用量与费用');
+        } else if (view === 'team') {
+            r.qpTitle.textContent = bi(lang, 'Team & Swarm', '多智能体协作');
         } else {
             r.qpTitle.textContent = bi(lang, 'Model Quota Board', '模型配额面板');
         }
@@ -4133,7 +5108,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.qpTabs.quota.textContent = lang === 'both' ? 'Quota 配额' : bi(lang, 'Quota', '配额');
         r.qpTabs.context.textContent = lang === 'both' ? 'Ctx 上下文' : bi(lang, 'Context', '上下文');
         r.qpTabs.speed.textContent = lang === 'both' ? 'Speed 速度' : bi(lang, 'Speed', '速度');
-        r.qpTabs.total.textContent = lang === 'both' ? 'Total 累计' : bi(lang, 'Total', '累计');
+        r.qpTabs.cost.setAttribute('data-tab-view', costTabViewAttr);
+        r.qpTabs.cost.textContent = costTabViewAttr === 'cost'
+            ? (lang === 'both' ? 'Cost 费用' : bi(lang, 'Cost', '费用'))
+            : (lang === 'both' ? 'Total 累计' : bi(lang, 'Total', '累计'));
+        r.qpTabs.team.textContent = lang === 'both' ? 'Team 协作' : bi(lang, 'Team', '协作');
         syncTopBarPillStates();
 
         const refreshLabel = bi(lang, 'Refresh', '刷新');
@@ -4161,8 +5140,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         } else if (view === 'speed') {
             renderTopBarSpeedView(p, lang, r.qpBody);
             r.qpFooterTotal.textContent = bi(lang, 'Current Chat Output', '当前会话输出') + ': ' + formatCompact(p.outputTokens) + ' tok';
-        } else if (view === 'total') {
+        } else if (view === 'cost' || view === 'total') {
             renderTopBarTotalView(p, lang, r.qpBody);
+            r.qpFooterTotal.textContent = bi(lang, 'Active Model', '当前模型') + ': ' + (p.modelName || '—');
+        } else if (view === 'team') {
+            renderTopBarTeamView(p, lang, r.qpBody);
             r.qpFooterTotal.textContent = bi(lang, 'Active Model', '当前模型') + ': ' + (p.modelName || '—');
         } else {
             renderTopBarQuotaView(p, lang, r.qpBody, ctxView);
@@ -4251,10 +5233,19 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const compactQuotaVal = p.showQuotaValue === true
             ? resolvePrimaryCompactQuotaValue(p, selectedPool, selectedQuota.effectiveWindow)
             : '';
-        if (selectedRemPct !== null && displayQuotaPct !== null) {
+        const quotaUsedForColor = p.v2 && p.v2.quotaPace
+            ? clampNum(p.v2.quotaPace.usedPct, 0, 100)
+            : (selectedRemPct !== null ? clampNum(100 - selectedRemPct, 0, 100) : null);
+        if (selectedRemPct !== null && displayQuotaPct !== null && quotaUsedForColor !== null) {
             r.qRing.arc.setAttribute('stroke-dashoffset', (MINI_CIRC * (1 - displayQuotaPct / 100)).toFixed(2));
-            r.qRing.arc.classList.toggle('is-warn', selectedRemPct >= 20 && selectedRemPct < 50);
-            r.qRing.arc.classList.toggle('is-danger', selectedRemPct < 20);
+            const isQuotaWarn = p.v2
+                ? (quotaUsedForColor >= 65 && quotaUsedForColor < 85)
+                : (selectedRemPct >= 20 && selectedRemPct < 50);
+            const isQuotaDanger = p.v2
+                ? (quotaUsedForColor >= 85)
+                : (selectedRemPct < 20);
+            r.qRing.arc.classList.toggle('is-warn', isQuotaWarn);
+            r.qRing.arc.classList.toggle('is-danger', isQuotaDanger);
             const pctStr = Math.round(displayQuotaPct) + '%';
             r.qPctText.textContent = compactQuotaVal ? (pctStr + ' · ' + compactQuotaVal) : pctStr;
         } else {
@@ -4262,6 +5253,19 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             r.qRing.arc.classList.remove('is-warn', 'is-danger');
             r.qPctText.textContent = compactQuotaVal ? ('— · ' + compactQuotaVal) : '—';
         }
+        const qElapsed = p.v2 && p.v2.quotaPace
+            ? p.v2.quotaPace.elapsedPct
+            : (selectedPool && typeof selectedPool.elapsedPct === 'number' ? selectedPool.elapsedPct : null);
+        setRadialElapsedTick(
+            r.qRing.elapsedGroup,
+            r.qRing.elapsedHalo,
+            r.qRing.elapsedCore,
+            7,
+            7,
+            4.2,
+            6.8,
+            qElapsed,
+        );
         const selectedLabel = bi(lang, selectedQuota.metricLabelEn, selectedQuota.metricLabelZh);
         r.qWinTag.textContent = selectedLabel;
         r.quotaPill.setAttribute('data-quota-window', qCfg.windowMode);
@@ -4281,6 +5285,31 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.cRing.arc.classList.toggle('is-danger', ctxView.severity === 'danger');
         const ctxLabel = ctxView.pillPctText;
         r.cPctText.textContent = ctxLabel;
+
+        // Empirical cache dot + ~N turns headroom on Context Pill
+        const cacheBand = p.v2 && p.v2.cacheState ? p.v2.cacheState.band : '';
+        if (cacheBand && cacheBand !== 'unknown') {
+            const dotCls = cacheBand === 'high'
+                ? ' is-hit'
+                : ((cacheBand === 'moderate' || cacheBand === 'aging')
+                    ? ' is-partial'
+                    : (cacheBand === 'low_residual' ? ' is-miss' : ' is-cold'));
+            r.cCacheDot.className = 'acm-cache-dot' + dotCls;
+            r.cCacheDot.setAttribute('data-cache-band', cacheBand);
+            r.cCacheDot.style.display = '';
+        } else {
+            r.cCacheDot.style.display = 'none';
+        }
+        const ctxTurns = p.v2 && p.v2.contextMini && typeof p.v2.contextMini.headroomTurns === 'number' && Number.isFinite(p.v2.contextMini.headroomTurns)
+            ? Math.max(0, Math.round(p.v2.contextMini.headroomTurns))
+            : null;
+        if (ctxTurns !== null) {
+            r.cTurnsTag.textContent = lang === 'en' ? ('~' + ctxTurns + 't') : ('~' + ctxTurns + ' 轮');
+            r.cTurnsTag.style.display = '';
+        } else {
+            r.cTurnsTag.style.display = 'none';
+        }
+
         r.ctxPill.setAttribute('aria-label', bi(lang, 'Context Usage', '上下文用量') + ' ' + ctxLabel + ' · ' + ctxView.badgeLabel);
         r.ctxPill.setAttribute('data-observation-pct', ctxView.pctText);
         r.ctxPill.setAttribute('data-observation-health', ctxView.healthStatus);
@@ -4288,6 +5317,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.ctxPill.setAttribute('data-compact-state', compactInfo.state);
 
         let speedLabel: string;
+        const copyReg = resolveCopyRegister(p);
+        const speedUnit = formatSpeedUnit(lang, copyReg);
         const speedTps = typeof p.displaySpeedTps === 'number' && Number.isFinite(p.displaySpeedTps) && p.displaySpeedTps > 0
             ? p.displaySpeedTps
             : p.outputSpeedTps;
@@ -4298,10 +5329,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             speedLabel = bi(lang, 'Short sample', '短样本');
             r.speedPill.classList.add('is-warn');
         } else if (typeof speedTps === 'number' && Number.isFinite(speedTps) && speedTps > 0) {
-            speedLabel = speedTps.toFixed(1) + ' tok/s' + (speedInfo.mode === 'e2e' ? ' E2E' : '');
+            speedLabel = speedTps.toFixed(1) + ' ' + speedUnit + (speedInfo.mode === 'e2e' ? ' E2E' : '');
             r.speedPill.classList.remove('is-warn');
         } else {
-            speedLabel = '— tok/s';
+            speedLabel = '— ' + speedUnit;
             r.speedPill.classList.remove('is-warn');
         }
         r.speedPill.textContent = speedLabel;
@@ -4313,8 +5344,35 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         );
 
         const cumStr = formatCompact(p.cumulativeRecordedTokens);
-        r.totalPill.textContent = cumStr;
-        r.totalPill.setAttribute('aria-label', bi(lang, 'Total Usage & Cost', '本机累计用量与费用') + ' ' + cumStr);
+        const costScopeRaw = (p.v2 && p.v2.topBarCostScope) || p.topBarCostScope || '';
+        const costScope = costScopeRaw === 'today' ? 'today' : (costScopeRaw === 'session' ? 'session' : '');
+        let totalPillDisplay = cumStr;
+        if (p.v2 && costScope) {
+            const scopedCost = costScope === 'today'
+                ? cleanNonEmptyText(p.todayCostFormatted)
+                : cleanNonEmptyText(p.estCostFormatted);
+            if (scopedCost) {
+                totalPillDisplay = scopedCost;
+            }
+            r.totalPill.setAttribute('data-cost-scope', costScope);
+        }
+        r.totalPill.textContent = totalPillDisplay;
+        r.totalPill.setAttribute('aria-label', bi(lang, 'Total Usage & Cost', '本机累计用量与费用') + ' ' + totalPillDisplay);
+
+        // Optional Team badge pill when v2 swarm workers are active
+        const v2Workers = p.v2 && Array.isArray(p.v2.swarmWorkers) ? p.v2.swarmWorkers : [];
+        const totalTeamCount = v2Workers.length + ((p.v2 && p.v2.omittedWorkerCount) || 0);
+        if (totalTeamCount > 0) {
+            let workingCount = 0;
+            for (let wi = 0; wi < v2Workers.length; wi++) {
+                if (v2Workers[wi] && v2Workers[wi].state === 'working') { workingCount += 1; }
+            }
+            r.teamPill.textContent = workingCount + '/' + totalTeamCount;
+            r.teamPill.setAttribute('aria-label', bi(lang, 'Team & Swarm', '多智能体协作') + ' ' + workingCount + '/' + totalTeamCount);
+            r.teamPill.classList.remove('is-hidden');
+        } else {
+            r.teamPill.classList.add('is-hidden');
+        }
 
         r.overflowBtn.setAttribute('aria-label', bi(lang, 'More telemetry', '更多遥测指标'));
         r.overflowMenu.setAttribute('aria-label', bi(lang, 'More telemetry', '更多遥测指标'));
@@ -4788,11 +5846,119 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     window.addEventListener('hashchange', onHubNavigationChange);
     ensureWcoListenerBound();
 
+    function compactEnvelopeToRuntimePayload(env: CdpOverlayCompactFallbackEnvelope): CdpOverlayRuntimePayload {
+        const remPct = env.quotaUsedPct !== null
+            ? clampNum(100 - env.quotaUsedPct, 0, 100)
+            : (env.quotaPrimaryPct !== null && env.quotaDir === 'remaining' ? clampNum(env.quotaPrimaryPct, 0, 100) : null);
+        const healthStatus: CdpOverlayD9Payload['healthStatus'] = env.contextSeverity === 'unavailable'
+            ? 'incomplete'
+            : (env.contextSeverity === 'overflow'
+                ? 'overflow'
+                : (env.contextSeverity === 'critical'
+                    ? 'high_pressure'
+                    : (env.contextSeverity === 'warning' ? 'elevated' : 'healthy')));
+        const out: CdpOverlayD9Payload = {
+            language: env.language || 'both',
+            copyRegister: env.copyRegister || 'plain',
+            effectiveTheme: env.effectiveTheme,
+            theme: isDarkPolarityThemeId(env.effectiveTheme) ? 'dark' : 'light',
+            a11yPatternOverlay: env.a11yPatternOverlay,
+            privacyMasked: env.privacyMasked,
+            contextPct: env.contextPct === null ? undefined : env.contextPct,
+            primaryPct: env.contextPct,
+            primaryPctText: env.contextPct === null ? '—' : (Math.round(env.contextPct) + '%'),
+            isIncomplete: env.contextSeverity === 'unavailable' || env.contextPct === null,
+            healthStatus,
+            quotaDirectionMode: env.quotaDir,
+            sessionQuota5hPct: remPct,
+            tightestQuotaPct: remPct,
+            tightestQuotaWindowTag: '5h',
+            swarmSummary: env.activeWorkerCount > 0
+                ? {
+                    activeCount: env.activeWorkerCount,
+                    totalCount: env.activeWorkerCount,
+                    members: [],
+                }
+                : null,
+        };
+        if (env.authMode === 'bridge') {
+            out.bridgeUrl = env.bridgeUrl;
+            out.bridgeToken = env.bridgeToken;
+        }
+        return out;
+    }
+
+    function currentPageOriginAndHref(): { origin: string; href: string } {
+        let currentOrigin = '';
+        let currentHref = '';
+        try {
+            if (window && window.location) {
+                currentOrigin = typeof window.location.origin === 'string' ? window.location.origin : '';
+                currentHref = typeof window.location.href === 'string' ? window.location.href : '';
+            }
+        } catch { /* ignore */ }
+        return { origin: currentOrigin, href: currentHref };
+    }
+
     win[GLOBAL_KEY] = {
         version: SCRIPT_VERSION,
         buildId: BUILD_ID,
-        applyState(payload, toggles): CdpOverlayApplyResult {
-            state.payload = payload || state.payload;
+        applyState(rawPayload: CdpOverlayWireEnvelope | null | undefined, toggles: CdpOverlayRuntimeToggles | null | undefined): CdpOverlayApplyResult {
+            const locInfo = currentPageOriginAndHref();
+            let resolvedPayload: CdpOverlayRuntimePayload | null = state.payload;
+            let isCompact = state.compactFallbackActive;
+
+            if (rawPayload !== null && rawPayload !== undefined) {
+                if (typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+                    return {
+                        ok: false,
+                        version: SCRIPT_VERSION,
+                        buildId: BUILD_ID,
+                        origin: locInfo.origin,
+                        href: locInfo.href,
+                        composerMounted: Boolean(state.composerHost && state.composerHost.isConnected),
+                        topBarMounted: Boolean(state.topBarHost && state.topBarHost.isConnected),
+                        rejectedReason: 'invalid_envelope',
+                    };
+                }
+                const rec = rawPayload as unknown as Record<string, unknown>;
+                if (rec.compactFallback === true) {
+                    const decoded = decodeCompactFallbackEnvelope(rawPayload);
+                    if (!decoded) {
+                        return {
+                            ok: false,
+                            version: SCRIPT_VERSION,
+                            buildId: BUILD_ID,
+                            origin: locInfo.origin,
+                            href: locInfo.href,
+                            composerMounted: Boolean(state.composerHost && state.composerHost.isConnected),
+                            topBarMounted: Boolean(state.topBarHost && state.topBarHost.isConnected),
+                            compactFallback: true,
+                            rejectedReason: 'invalid_compact_fallback',
+                        };
+                    }
+                    resolvedPayload = compactEnvelopeToRuntimePayload(decoded);
+                    isCompact = true;
+                } else {
+                    if (hasPartialBridgeCredentials(rec)) {
+                        return {
+                            ok: false,
+                            version: SCRIPT_VERSION,
+                            buildId: BUILD_ID,
+                            origin: locInfo.origin,
+                            href: locInfo.href,
+                            composerMounted: Boolean(state.composerHost && state.composerHost.isConnected),
+                            topBarMounted: Boolean(state.topBarHost && state.topBarHost.isConnected),
+                            rejectedReason: 'partial_bridge_credentials',
+                        };
+                    }
+                    resolvedPayload = rawPayload as CdpOverlayRuntimePayload;
+                    isCompact = false;
+                }
+            }
+
+            state.payload = resolvedPayload;
+            state.compactFallbackActive = isCompact;
             const nextComposer = Boolean(toggles && toggles.appComposerRingEnabled);
             const nextTopBar = Boolean(toggles && toggles.appTopBarEnabled);
 
@@ -4822,22 +5988,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 syncHubConversationFocus();
             }
             syncThemes();
-            let currentOrigin = '';
-            let currentHref = '';
-            try {
-                if (window && window.location) {
-                    currentOrigin = typeof window.location.origin === 'string' ? window.location.origin : '';
-                    currentHref = typeof window.location.href === 'string' ? window.location.href : '';
-                }
-            } catch { /* ignore */ }
             return {
                 ok: true,
                 version: SCRIPT_VERSION,
                 buildId: BUILD_ID,
-                origin: currentOrigin,
-                href: currentHref,
+                origin: locInfo.origin,
+                href: locInfo.href,
                 composerMounted: Boolean(state.composerHost && state.composerHost.isConnected),
                 topBarMounted: Boolean(state.topBarHost && state.topBarHost.isConnected),
+                compactFallback: isCompact,
             };
         },
         unmount: unmountSlot,
@@ -4853,8 +6012,12 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 topBarAnchorTier: state.topBarAnchorTier,
                 topBarActiveView: state.topBarActiveView,
                 topBarPinned: state.topBarPinned,
+                topBarDensity: state.topBarDensity,
                 fontSizePreset: state.fontSizePreset,
+                effectiveTheme: state.effectiveTheme,
+                a11yPatternOverlay: state.a11yPatternOverlay,
                 highContrast: state.highContrast,
+                compactFallbackActive: state.compactFallbackActive,
             };
         },
     };

@@ -924,14 +924,15 @@ describe('[rich-tip-popover-and-ctx]', () => {
         it('defines all 9 distinct category hexes across Dark, Light, HC-Dark, and fixed HC-Light (+ forced-colors) and 10-col dot matrix at <=420px', () => {
             const css = getEditorialStyles();
             const expectedHexes = [
-                // Dark
-                '#7C93B0', '#F97352', '#22D3EE', '#F472B6', '#3B82F6', '#A855F7', '#F5B841', '#22C55E', '#A8A29E',
-                // Light
-                '#475569', '#C2410C', '#0E7490', '#BE185D', '#1D4ED8', '#7E22CE', '#A16207', '#15803D', '#78716C',
-                // HC-Dark
-                '#9FB8D8', '#FF8C69', '#38E8FF', '#FF85C8', '#60A5FA', '#C084FC', '#FFD15C', '#4ADE80', '#D6D3D1',
-                // HC-Light (fixed!)
-                '#334155', '#9A3412', '#155E75', '#9D174D', '#1E40AF', '#6B21A8', '#854D0E', '#166534', '#57534E',
+                // SANROK Paper (#EDEAE4 ground + 9 mineral series)
+                '#EDEAE4', '#3B566B', '#4E6B58', '#876229', '#9E4B3B', '#42666C', '#66635B', '#736F66', '#855550', '#5D6B4D',
+                // SANROK Ink (#1F2829 ground + 9 mineral series)
+                '#1F2829', '#86ACC4', '#86AB93', '#D4AA6A', '#DC8B78', '#82ACB2', '#9EA8A5', '#889697', '#D1958C', '#9AB391',
+                // Light & Dark
+                '#456B94', '#467564', '#946B2D', '#A85C48', '#46737E', '#6A7180', '#747D8C', '#946071', '#637A4A',
+                '#7BA3CC', '#74AD99', '#D4A564', '#CF8974', '#73A6B3', '#9AA3B2', '#7D8799', '#C493A3', '#95B078',
+                // HC-Dark & HC-Light 15-token overrides + +CB colorblind series
+                '#000000', '#6FC3DF', '#0F4A85', '#005A8E', '#56B4E9',
             ];
             for (const hex of expectedHexes) {
                 expect(css, `missing palette hex ${hex}`).toContain(hex);
@@ -1193,35 +1194,30 @@ describe('[rich-tip-popover-and-ctx]', () => {
             expect(html).toContain('70%');
             const glossarySlice = html.slice(html.indexOf('id="overview-glossary"'));
             if (lang === 'en' || lang === 'both') {
-                expect(html).toContain('does NOT charge extra money');
-                expect(html).toContain('hard-truncate');
+                expect(html).toContain('flat-priced across the entire 1M window');
+                expect(html).toContain('Auto-Compact');
                 expect(html).toContain('server-side Prompt Cache reuse');
-                expect(html).toContain('&gt;5m idle');
-                expect(glossarySlice).toContain('200k Long-Context Tier');
-                expect(glossarySlice).toContain('does NOT charge extra money');
-                expect(glossarySlice).toContain('Prompt Cache (Warm / Partial / Cold Start)');
+                expect(html).toContain('past 5m');
+                expect(glossarySlice).toContain('200K Long-Context Reference');
+                expect(glossarySlice).toContain('flat-priced across the entire 1M window');
+                expect(glossarySlice).toContain('Prompt Cache Reuse');
             }
             if (lang === 'zh' || lang === 'both') {
-                expect(html).toContain('不会额外扣费');
-                expect(html).toContain('强制截断');
+                expect(html).toContain('统一平价');
+                expect(html).toContain('自动精简线');
                 expect(html).toContain('真实服务端提示词缓存复用');
                 expect(html).toContain('5 分钟');
-                expect(glossarySlice).toContain('200k 长上下文阶梯');
-                expect(glossarySlice).toContain('不会额外扣费');
-                expect(glossarySlice).toContain('提示词缓存（热缓存启动 / 部分命中 / 冷启动）');
+                expect(glossarySlice).toContain('200K 长上下文参考线');
+                expect(glossarySlice).toContain('统一平价');
+                expect(glossarySlice).toContain('上文复用（对话缓存）');
             }
-
             // Unified ZH terminology & no forbidden terms or internal codes
             expect(html).not.toMatch(/M537|M667|M681|M669/);
             expect(html).not.toContain('令牌');
             expect(html).not.toContain('子代理');
             if (lang === 'zh') {
-                expect(html).toContain('热缓存（命中）');
-                expect(html).toContain('缓存首字');
+                expect(html).toContain('上文复用');
                 expect(html).not.toContain('cached ');
-                expect(html).toContain('正文速度');
-                expect(html).toContain('子智能体');
-                expect(html).toContain('自动压缩上限');
                 expect(html).not.toContain('resp ');
             }
             // Bilingual 320px dual-cap watermark pill wraps cleanly without mid-word crushing
@@ -2977,18 +2973,18 @@ describe('[tabs-meta-ux-tooltips]', () => {
             expect(html).toContain('data-popover-key="about-platform-cli"');
             expect(html).toMatch(/local CLI usage logs|本地 CLI 用量日志/);
 
-            // Sidecar ZH unified & jargon softened
+            // Sidecar ZH unified & jargon softened (v2 7-tab feature cards)
             if (lang !== 'en') {
-                expect(html).toContain('侧边插件 (Sidecar)');
-                expect(html).toContain('模型调用遥测');
-                expect(html).toContain('本地会话记录');
-                expect(html).toContain('会话存档');
+                expect(html).toMatch(/侧边插件|Sidecar/);
+                expect(html).toContain('逐次请求分析');
+                expect(html).toContain('并行助手层级树');
+                expect(html).toContain('本地条目实时查看器');
                 expect(html).not.toContain('编排器设置');
             }
             if (lang !== 'zh') {
-                expect(html).toContain('runtime call telemetry (Generator Metadata)');
-                expect(html).toContain('local session records (Brain)');
-                expect(html).toContain('conversation archives (.pb / Protobuf)');
+                expect(html).toContain('Per-request analytics');
+                expect(html).toContain('conversation &amp; parallel helper trees');
+                expect(html).toContain('live disk item inspector');
             }
         });
     });

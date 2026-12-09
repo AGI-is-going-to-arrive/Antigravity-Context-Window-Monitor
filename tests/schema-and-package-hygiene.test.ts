@@ -582,9 +582,10 @@ describe('[app-plugin-manifest]', () => {
             expect(md).toContain('antigravity-ide --install-extension');
         });
 
-        it('passes `agy plugin validate --strict --json` with zero findings when agy CLI is installed', () => {
+        it('passes `agy plugin validate --strict --json` with zero findings when agy CLI is installed', ({ skip }) => {
             const agy = findAgyBinary();
             if (!agy) {
+                skip('Requires the native agy validator; not evidence of validation');
                 return;
             }
             const raw = execFileSync(agy, ['plugin', 'validate', '--strict', '--json', PLUGIN_DIR], {

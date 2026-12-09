@@ -1,5 +1,8 @@
 // Consolidated Domain Suite: RPC Tracker Accuracy, Steps Pagination & Conversation Selector
 import * as http from 'http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AddressInfo } from 'net';
 import {
     afterEach,
@@ -15,6 +18,8 @@ import {
     withTrajectoryRequestShare,
 } from '../src/core/swarm-registry';
 import { CascadeStatus, StepType } from '../src/constants';
+import { pollDigest, registerPollBackend, withPollLease } from '../src/core/poll-coordinator';
+import * as instanceEvidence from '../src/core/runtime-instance';
 import type { LSInfo } from '../src/discovery';
 import type { ModelConfig } from '../src/models';
 import { MonitorStore } from '../src/monitor-store';
@@ -240,6 +245,26 @@ describe('[rpc-tracker-accuracy]', () => {
                 });
                 expect(hits).toBe(6);
             });
+        });
+
+        it('reuses a verified status receipt for 44,999 ms and makes one fresh read at 45,000 ms', async () => {
+            const supportDir = mkdtempSync(join(tmpdir(), 'acm-status-freshness-'));
+            let now = Date.UTC(2026, 0, 15), reads = 0;
+            const identity = { verifiedAccountHash: pollDigest('fixture-account'), lsPid: process.pid, lsProcessStartTime: 'fixture-start' };
+            const birth = vi.spyOn(instanceEvidence, 'processStartTime').mockImplementation(pid => pid === process.pid ? 'fixture-start' : null);
+            const status = () => withPollLease({ method: 'GetUserStatus', supportDir, identity, signal: new AbortController().signal,
+                now: () => now, current: () => true, work: async () => ++reads,
+                project: value => value, reuse: value => { if (typeof value !== 'number') { throw new Error('Invalid fixture receipt'); } return value; },
+            });
+            try {
+                expect(await status()).toBe(1);
+                now += 44_999;
+                expect(await status()).toBe(1);
+                expect(reads).toBe(1);
+                now++;
+                expect(await Promise.all([status(), status()])).toEqual([2, 2]);
+                expect(reads).toBe(2);
+            } finally { birth.mockRestore(); rmSync(supportDir, { recursive: true, force: true }); }
         });
 
         it('reuses keep-alive HTTP agent and underlying TCP socket across sequential RPC calls', async () => {
@@ -2059,8 +2084,10 @@ describe('[w1a-tracker-rpc-selector]', () => {
 
         it('redacts sensitive tokens in rpcCall HTTP errors and JSON parse errors', async () => {
             const csrf = 'loopback-csrf-sentinel-99887766';
+            const wireCalls: string[] = [];
             await withHttpServer((req, res) => {
                 req.resume();
+                wireCalls.push(req.url!.split('/').pop()!);
                 if (req.url?.endsWith('/BadHttp')) {
                     res.writeHead(401, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({
@@ -2073,27 +2100,19 @@ describe('[w1a-tracker-rpc-selector]', () => {
                 res.writeHead(200, { 'Content-Type': 'text/plain' });
                 res.end(`not-json x-codeium-csrf-token=${csrf} Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig123456`);
             }, async (ls) => {
-                await expect(rpcCall(ls, 'BadHttp', {})).rejects.toThrow(/RPC HTTP 401:/);
-                try {
-                    await rpcCall(ls, 'BadHttp', {});
-                    expect.unreachable('should have thrown');
-                } catch (err) {
-                    const msg = (err as Error).message;
-                    expect(msg).not.toContain(csrf);
-                    expect(msg).not.toContain('ghp_1234567890');
-                    expect(msg).toContain('[REDACTED]');
-                }
+                const denied = rpcCall(ls, 'BadHttp', {});
+                await expect(denied).rejects.toMatchObject({ kind: 'UNAUTHENTICATED', message: expect.stringMatching(/^RPC HTTP 401:.*\[REDACTED\]/) });
+                await expect(denied).rejects.not.toThrow(csrf);
+                await expect(denied).rejects.not.toThrow('ghp_1234567890');
 
-                try {
-                    await rpcCall(ls, 'BadJson', {});
-                    expect.unreachable('should have thrown');
-                } catch (err) {
-                    const msg = (err as Error).message;
-                    expect(msg).toMatch(/Failed to parse RPC response:/);
-                    expect(msg).not.toContain(csrf);
-                    expect(msg).not.toContain('eyJhbGciOiJIUzI1NiJ9');
-                    expect(msg).toContain('[REDACTED]');
-                }
+                await expect(rpcCall(ls, 'BadJson', {})).rejects.toMatchObject({ kind: 'UNAUTHENTICATED', message: 'RPC paused pending backend discovery' });
+                expect(wireCalls).toEqual(['BadHttp']);
+                registerPollBackend(ls);
+                const malformed = rpcCall(ls, 'BadJson', {});
+                await expect(malformed).rejects.toThrow(/^Failed to parse RPC response:.*\[REDACTED\]/);
+                await expect(malformed).rejects.not.toThrow(csrf);
+                await expect(malformed).rejects.not.toThrow('fpLaoPahGnKJGsN4EiO7');
+                expect(wireCalls).toEqual(['BadHttp', 'BadJson']);
             }, csrf);
         });
 
@@ -2123,7 +2142,7 @@ describe('[w1a-tracker-rpc-selector]', () => {
                 }
 
                 try {
-                    await rpcStreamFirstFrame(ls, 'StreamEndErr', {});
+                    await rpcStreamFirstFrame({ ...ls, pid: ls.pid + 1 }, 'StreamEndErr', {});
                     expect.unreachable('should have thrown');
                 } catch (err) {
                     const msg = (err as Error).message;

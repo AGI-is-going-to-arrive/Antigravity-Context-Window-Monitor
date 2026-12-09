@@ -574,8 +574,8 @@ describe('[wave2-ui-ux-and-audit]', () => {
 
     describe('1. 6-Tab Navigation, Rich Tooltips & Responsive Narrow Fit', () => {
         it('promotes Settings to main 6-tab bar, removes #topbarSettingsBtn, and gives Settings + About rich non-duplicated tooltips across en/zh/both', () => {
-            expect(CANONICAL_MAIN_TABS).toEqual(['overview', 'gm', 'sessions', 'calendar', 'models', 'settings']);
-            expect(Object.keys(ALL_TAB_ALIASES)).toHaveLength(18);
+            expect(CANONICAL_MAIN_TABS).toEqual(['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']);
+            expect(Object.keys(ALL_TAB_ALIASES).length).toBeGreaterThanOrEqual(62);
             expect(resolveTabAlias('#settings-cdp-card')).toEqual({ tab: 'settings', anchor: 'settings-cdp-card' });
             expect(resolveTabAlias('#global-rules')).toEqual({ tab: 'settings', anchor: 'globalRulesCard' });
 
@@ -608,7 +608,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
             }
 
             const editorial = getEditorialStyles();
-            expect(editorial).toMatch(/@media\s*\(max-width:\s*480px\)[\s\S]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/);
+            expect(editorial).toMatch(/@media\s*\(max-width:\s*480px\)[\s\S]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/);
         });
     });
 

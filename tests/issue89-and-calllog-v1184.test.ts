@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('vscode', () => ({
@@ -765,9 +766,14 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
             expect(decoded1.dedupKey).toBe('exec:cli-shared-turn|step:4');
             expect(decoded2.dedupKey).toBe('exec:cli-shared-turn|step:8');
 
-            // Create dummy .db file and inject mock sqliteOpen returning both rows
             const dbPath = path.join(convDir, 'sess-multi.db');
-            fs.writeFileSync(dbPath, 'SQLite format 3\0');
+            const producer = new DatabaseSync(':memory:');
+            try {
+                producer.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)');
+                const insert = producer.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+                insert.run(0, blobStep1); insert.run(1, blobStep2);
+                producer.prepare('VACUUM INTO ?').run(dbPath);
+            } finally { producer.close(); }
             fs.writeFileSync(
                 path.join(brainLogDir, 'transcript.jsonl'),
                 [
@@ -796,23 +802,18 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
             );
 
             const scanner = new CliUsageScanner();
-            const scanRes = scanner.scan({
-                cliRootDir: root,
-                now: new Date(2026, 11, 4, 12, 0, 0),
-                sqliteOpen: () => ({
-                    prepare: (sql: string) => ({
-                        all: () => (sql.includes('gen_metadata')
-                            ? [{ idx: 0, data: blobStep1 }, { idx: 1, data: blobStep2 }]
-                            : []),
-                    }),
-                    close: () => {},
-                }),
-            });
+            const options = {cliRootDir: root, appSupportDir: root, now: new Date(2026, 11, 4, 12, 0, 0)};
+            const expectedJsonOnly = { sqliteLineageStatus: 'degraded_fallback', sqliteCalls: 0, evidenceSources: ['json'],
+                days: [{ calls: 3, inputTokens: 999_999 + 5_000 + 8_000 }] };
+            expect(scanner.scan({...options, sqliteOpen: null})).toMatchObject(expectedJsonOnly);
+            const scanRes = scanner.scan(options);
+            expect(scanRes).toMatchObject({sqliteLineageStatus: 'verified', sqliteCalls: 2, evidenceSources: ['sqlite', 'json']});
 
             expect(scanRes.days).toHaveLength(1);
             // 2 SQLite multi-step calls + 2 JSONL multi-step calls (sibling transcript for cli-shared-turn deduped!) = 4 calls
             expect(scanRes.days[0].calls).toBe(4);
             expect(scanRes.days[0].inputTokens).toBe(12_000 + 28_000 + 5_000 + 8_000);
+            expect(scanner.scan({...options, sqliteOpen: null})).toMatchObject(expectedJsonOnly);
 
             // Verify explicit callId takes precedence over shared executionId across JSONL records
             const explicitRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-cli-explicit-'));
@@ -1087,7 +1088,7 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
 
             for (const lang of ['en', 'zh', 'both'] as const) {
                 setLanguageInMemory(lang);
-                const html = buildGMDataTabContent(null, gm, null, undefined, undefined, undefined, {}, undefined, undefined, undefined, {
+                const html = buildGMDataTabContent(null, gm, null, undefined, undefined, undefined, {}, undefined, {
                     nowMs: refNow,
                 });
 

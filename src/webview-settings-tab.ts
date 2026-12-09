@@ -31,7 +31,16 @@ import {
     type OrchestratorPricingMode,
 } from './durable-state';
 import type { AppSettingsWithV118, CdpDiagnosticCode, CdpLauncherStatus, CdpStatus } from './app/sidecar-types';
-import { DEFAULT_MASKED_GLOBAL_RULES_PATH, GLOBAL_RULES_MAX_BYTES, getMaskedGlobalRulesPath, type GlobalRulesStatus } from './global-rules';
+import {
+    DEFAULT_MASKED_GLOBAL_RULES_PATH,
+    GLOBAL_RULES_CANDIDATE_PATHS,
+    GLOBAL_RULES_MAX_BYTES,
+    GLOBAL_RULES_OPAQUE_HANDLES,
+    READONLY_REPO_AGENTS_LABEL,
+    getGlobalRulesOpaqueHandle,
+    getMaskedGlobalRulesPath,
+    type GlobalRulesStatus,
+} from './global-rules';
 import { ICON } from './webview-icons';
 import { esc, formatFileSize, richTipBiAttrs as stgRichTipAttrs, tBiHtml } from './webview-helpers';
 
@@ -106,6 +115,50 @@ export interface MonitorDocumentSettings {
     appOnboardingDismissed?: boolean;
     // v1.18.4 optional settings
     showQuotaValue?: boolean;
+    // v2.0 optional settings
+    composerRingSize?: 'compact' | 'normal' | 'large' | 'xlarge';
+    themeMode?: 'auto' | 'paper' | 'ink' | 'light' | 'dark';
+    autoThemePair?: 'paper-ink' | 'light-dark';
+    a11yPatternOverlay?: boolean;
+    copyRegister?: 'plain' | 'technical';
+    contextWarnPct?: number;
+    contextCriticalPct?: number;
+}
+
+export type ComposerRingSizePreset = 'compact' | 'normal' | 'large' | 'xlarge';
+
+export const COMPOSER_RING_SIZE_PX_MAP: Readonly<Record<ComposerRingSizePreset, 26 | 28 | 30 | 32>> = {
+    compact: 26,
+    normal: 28,
+    large: 30,
+    xlarge: 32,
+};
+
+export const CONSENT_STRIPPED_BACKUP_KEYS = [
+    'appTopBarEnabled',
+    'appComposerRingEnabled',
+    'cdpTopBarDensity',
+] as const;
+
+/**
+ * Strips machine-local CDP / overlay auto-attach consent flags from portable settings
+ * backups on both Export and Import (`PRD §5.9` / `TOS-08`).
+ */
+export function sanitizePortableSettingsBackup(
+    rawPayload: Readonly<Record<string, unknown>>,
+): { sanitized: Record<string, unknown>; strippedKeys: string[] } {
+    const sanitized: Record<string, unknown> = {};
+    const strippedKeys: string[] = [];
+    const stripExact = new Set<string>(CONSENT_STRIPPED_BACKUP_KEYS);
+
+    for (const [k, v] of Object.entries(rawPayload || {})) {
+        if (stripExact.has(k) || /^cdpOverlay/i.test(k)) {
+            strippedKeys.push(k);
+            continue;
+        }
+        sanitized[k] = v;
+    }
+    return { sanitized, strippedKeys };
 }
 
 export type MonitorDocumentSettingsInput = Partial<Omit<MonitorDocumentSettings, 'displayCurrency' | 'subscriptionCurrency'>> & {
@@ -119,9 +172,15 @@ export interface SettingsTabOptions {
     surface?: 'ide' | 'app-sidecar' | 'app';
     zoomLevel?: number;
     version?: string;
+    buildId?: string;
+    sidecarLivenessState?: 'healthy' | 'wedged' | 'unknown';
+    mixedVersionPeerDetected?: boolean;
+    orphanBucketCount?: number;
+    ideGlobalStateMode?: 'active' | 'deferred_coexistence';
     cdpStatus?: CdpStatus | null;
     updateStatus?: UpdateStatusView | null;
     globalRules?: GlobalRulesStatus | null;
+    includeRepoRulesReference?: boolean;
     privacyMasked?: boolean;
 }
 
@@ -275,6 +334,27 @@ export function normalizeMonitorDocumentSettings(
             : {}),
         ...(typeof src.showQuotaValue === 'boolean'
             ? { showQuotaValue: src.showQuotaValue }
+            : {}),
+        ...(src.composerRingSize === 'compact' || src.composerRingSize === 'normal' || src.composerRingSize === 'large' || src.composerRingSize === 'xlarge'
+            ? { composerRingSize: src.composerRingSize }
+            : {}),
+        ...(src.themeMode === 'auto' || src.themeMode === 'paper' || src.themeMode === 'ink' || src.themeMode === 'light' || src.themeMode === 'dark'
+            ? { themeMode: src.themeMode }
+            : {}),
+        ...(src.autoThemePair === 'paper-ink' || src.autoThemePair === 'light-dark'
+            ? { autoThemePair: src.autoThemePair }
+            : {}),
+        ...(typeof src.a11yPatternOverlay === 'boolean'
+            ? { a11yPatternOverlay: src.a11yPatternOverlay }
+            : {}),
+        ...(src.copyRegister === 'plain' || src.copyRegister === 'technical'
+            ? { copyRegister: src.copyRegister }
+            : {}),
+        ...(src.contextWarnPct !== undefined
+            ? { contextWarnPct: clampNumber(src.contextWarnPct, 65, 40, 95) }
+            : {}),
+        ...(src.contextCriticalPct !== undefined
+            ? { contextCriticalPct: clampNumber(src.contextCriticalPct, 85, 50, 99) }
             : {}),
     };
 }
@@ -567,19 +647,19 @@ function getDefaultLauncherDisplayPath(platform?: string): string {
 function getDefaultLauncherNote(platform?: string): { en: string; zh: string } {
     if (platform === 'win32') {
         return {
-            en: 'Zero-patch direct .lnk shortcut (survives auto-updates, no CMD flash). Right-click the shortcut to Pin to Taskbar natively.',
-            zh: '零魔改直连 .lnk 快捷方式（跨自动更新生效，无黑框闪烁），支持右键原生「固定到任务栏」。',
+            en: 'Zero-patch direct .lnk shortcut on localized OneDrive Desktop (%OneDrive%\\桌面 / KnownFolder, survives auto-updates, no CMD flash). Quit any resident Antigravity.exe in the Windows system tray first so --remote-debugging-port=0 is not swallowed; right-click .lnk to Pin to Taskbar.',
+            zh: '零魔改直连 .lnk 快捷方式（适配本地化 OneDrive 桌面 %OneDrive%\\桌面，跨自动更新生效，无黑框闪烁）。启动前请先退出系统托盘常驻的 Antigravity.exe 以免吞掉调试端口参数；支持右键原生「固定到任务栏」。',
         };
     }
     if (platform === 'linux') {
         return {
-            en: 'Zero-patch desktop launcher (survives auto-updates). Pin "Antigravity (CDP)" from your app menu to Ubuntu Dock — avoid pinning an argless running window.',
-            zh: '零魔改桌面入口（跨自动更新生效）。请从应用启动器将「Antigravity (CDP)」固定到 Ubuntu Dock，避免固定无参运行中的窗口。',
+            en: 'Zero-patch desktop launcher (StartupWMClass=Antigravity & Wayland app_id; auto-detects standard, Snap current/common DevToolsActivePort, Flatpak com.google.Antigravity, and $APPIMAGE with non-killing conflict notice). Pin "Antigravity (CDP)" from your app menu to Dock.',
+            zh: '零魔改桌面入口（配置 StartupWMClass=Antigravity 与 Wayland app_id，兼容标准安装、Snap current/common DevToolsActivePort、Flatpak com.google.Antigravity 与 $APPIMAGE 并提供非强杀冲突提示）。请从应用菜单固定到 Dock。',
         };
     }
     return {
-        en: 'Zero-patch launcher saved to /Applications (or ~/Applications if read-only) — survives auto-updates and waits cleanly through macOS\'s ~5s shutdown after Cmd+Q. Drag it from Finder into your Dock; NEVER right-click the running icon to choose "Keep in Dock".',
-        zh: '零魔改启动器优先写入 /Applications（无写权限时回退 ~/Applications），跨自动更新持久生效并自动等待 Cmd+Q 后约 5 秒清理。请从访达拖入程序坞，切勿右键运行中图标选「在程序坞中保留」。',
+        en: 'Zero-patch launcher saved to /Applications (or ~/Applications if read-only) with Cancel as the default confirmation button — survives auto-updates and waits cleanly through macOS\'s ~5s shutdown after Cmd+Q. Drag it from Finder into your Dock; NEVER right-click the running icon to choose "Keep in Dock".',
+        zh: '零魔改启动器优先写入 /Applications（无写权限时回退 ~/Applications），确认弹窗默认按钮为「取消（Cancel）」，跨自动更新持久生效并自动等待 Cmd+Q 后清理。请从访达拖入程序坞，切勿右键运行中图标选「在程序坞中保留」。',
     };
 }
 
@@ -683,6 +763,7 @@ export function buildUpdateStatusPillHtml(
 function buildGlobalRulesCardHtml(
     grInput: GlobalRulesStatus | null | undefined,
     privacyMasked: boolean,
+    includeRepoReference = true,
 ): string {
     const gr: GlobalRulesStatus = grInput ?? {
         path: DEFAULT_MASKED_GLOBAL_RULES_PATH, exists: false, sizeBytes: 0, tooLarge: false, content: '',
@@ -694,7 +775,9 @@ function buildGlobalRulesCardHtml(
     const loaded = !ex && !tooLarge && !hasErr;
     const maskedPath = getMaskedGlobalRulesPath(gr.path);
     const displayPath = privacyMasked ? maskedPath : (gr.path || maskedPath);
-    const sizeLabel = formatFileSize(typeof gr.sizeBytes === 'number' && Number.isFinite(gr.sizeBytes) && gr.sizeBytes >= 0 ? gr.sizeBytes : 0);
+    const safeBytes = typeof gr.sizeBytes === 'number' && Number.isFinite(gr.sizeBytes) && gr.sizeBytes >= 0 ? gr.sizeBytes : 0;
+    const estTok = Math.ceil(safeBytes / 3.4);
+    const sizeLabel = `${formatFileSize(safeBytes)} (~${estTok.toLocaleString()} tok)`;
     const stateClass = ex && !tooLarge && !hasErr ? 'is-ready' : 'is-missing';
     const stateLabelHtml = hasErr ? sHtml('grInvalidPathText')
         : tooLarge ? sHtml('grTooLargePillText')
@@ -704,10 +787,34 @@ function buildGlobalRulesCardHtml(
     const ph = gr.error === 'SYMLINK_ESCAPE' ? sBi('grSymlinkErrorText')
         : tooLarge ? sBi('grTooLargeText')
             : ex ? sBi('grUnloadedPlaceholderText') : sBi('grEditablePlaceholderText');
-    return `<details class="stg-card stg-group" id="globalRulesCard" data-settings-group="global-rules" data-accent="rules" data-gr-loaded="${loaded}" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}" data-gr-max-bytes="${GLOBAL_RULES_MAX_BYTES}">
+    const selectedHandle = gr.selectedHandle ?? getGlobalRulesOpaqueHandle(maskedPath);
+    const mtimeAttr = typeof gr.mtimeMs === 'number' && Number.isFinite(gr.mtimeMs)
+        ? ` data-gr-mtime-ms="${Math.round(gr.mtimeMs)}"`
+        : '';
+    const shaAttr = gr.contentSha256 ? ` data-gr-sha256="${esc(gr.contentSha256)}"` : '';
+
+    const scopeLabels: ReadonlyArray<readonly [string, string]> = [
+        ['Config Dir Agent Contract', '配置目录智能体规则'],
+        ['Config Dir GEMINI.md', '配置目录规则'],
+        ['Global Agent Contract', '全局智能体契约'],
+        ['Global Primary Rules', '全局主规则'],
+    ];
+    const pathOptionsHtml = GLOBAL_RULES_CANDIDATE_PATHS.map((candPath, idx) => {
+        const handle = GLOBAL_RULES_OPAQUE_HANDLES[idx];
+        const [sEn, sZh] = scopeLabels[idx];
+        return `<option value="${esc(handle)}"${selectedHandle === handle ? ' selected' : ''}>${esc(`${candPath} (${tBi(sEn, sZh)})`)}</option>`;
+    }).join('') + (includeRepoReference
+        ? `<option value="r:repo" data-readonly-ref="true">${esc(`${READONLY_REPO_AGENTS_LABEL} (${tBi('Workspace Read-Only Ref', '当前仓库只读参考')})`)}</option>`
+        : '');
+
+    return `<details class="stg-card stg-group" id="globalRulesCard" data-settings-group="global-rules" data-accent="rules" data-gr-loaded="${loaded}" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}" data-gr-max-bytes="${GLOBAL_RULES_MAX_BYTES}" data-gr-dirty-guard="4s" data-gr-blank-guard="true" data-gr-mtime-guard="true"${mtimeAttr}${shaAttr}>
         <summary class="stg-header"><span class="stg-header-icon">${ICON.file}</span><span class="stg-group-label">${tBiHtml('Antigravity Global Rules', 'Antigravity 全局规则')}</span></summary>
         <span class="storage-path-state ${stateClass}" id="globalRulesState" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}"${hasErr ? ` data-gr-error="${esc(gr.error!)}"` : ''}><span>${stateLabelHtml}</span></span>
         <p class="raw-desc">${tBiHtml('Edits one user-global file, preferring ~/.gemini/config/ over ~/.gemini/ and AGENTS.md over GEMINI.md within each directory.', '编辑一个用户全局规则文件：优先选择 ~/.gemini/config/，其次为 ~/.gemini/。同一目录中优先选择 AGENTS.md，其次为 GEMINI.md。')}</p>
+        <div class="stg-field" style="margin-bottom:8px">
+            <label for="globalRulesPathSelect">${tBiHtml('Target rules file (single file at a time)', '选择目标规则文件（每次处理单个文件）')}</label>
+            <select id="globalRulesPathSelect" class="stg-select" aria-label="${esc(tBi('Select global rules file path', '选择全局规则文件路径'))}">${pathOptionsHtml}</select>
+        </div>
         <div class="storage-path-box"><code class="storage-path-text" id="globalRulesPathText" data-masked-path="${esc(maskedPath)}">${esc(displayPath)}</code></div>
         <div class="storage-actions stg-globalrules-actions">
             <button type="button" class="action-btn${loadPrimary ? ' stg-btn-primary' : ''}" id="globalRulesReloadBtn" data-action="readGlobalRulesFile">${ICON.refresh} <span>${loadPrimary ? sHtml('grLoadEditBtnText') : sHtml('grReloadBtnText')}</span></button>
@@ -717,8 +824,9 @@ function buildGlobalRulesCardHtml(
             <span id="globalRulesFeedback" class="threshold-feedback" role="status"></span>
         </div>
         <textarea id="globalRulesEditor" class="stg-globalrules-editor" rows="8" spellcheck="false" aria-label="${esc(tBi('Antigravity Global Rules', 'Antigravity 全局规则'))}" placeholder="${esc(ph)}"${editorAttrs}></textarea>
+        <p class="stg-hint-note" id="globalRulesGuardNotice" role="status">${tBiHtml('Check selected path before saving; saves verify on-disk mtime/revision, Blank-Save Guard prevents accidental empty wipes, and 4s pulses never clobber unsaved drafts.', '保存前请核对上方路径；保存时自动校验磁盘 mtime 冲突与空内容二次确认保护，4 秒轮询刷新不会覆盖未保存草稿。')}</p>
         <div class="storage-stat-grid">
-            <div class="storage-stat"><span class="storage-stat-val" id="globalRulesSizeVal">${esc(sizeLabel)}</span><span class="storage-stat-label">${tBiHtml('File Size', '文件大小')}</span></div>
+            <div class="storage-stat"><span class="storage-stat-val" id="globalRulesSizeVal">${esc(sizeLabel)}</span><span class="storage-stat-label">${tBiHtml('File Size (UTF-8)', '文件大小 (UTF-8)')}</span></div>
             <div class="storage-stat"><span class="storage-stat-val">${tBiHtml('All workspaces', '全部工作区')}</span><span class="storage-stat-label">${tBiHtml('Scope', '范围')}</span></div>
         </div>
         <p class="stg-hint-note">${tBiHtml('On-demand load · 200 KiB cap · symlink-safe · idea by @gitstq.', '按需读取 · 200 KiB 上限 · 防符号链接越界 · 灵感来自 @gitstq。')}</p>
@@ -773,6 +881,11 @@ export function buildSettingsContent(
         ?? (options?.appSettings as Record<string, unknown> | undefined)?.showQuotaValue,
     );
     const cdpOverlayFontSize = resolved.cdpOverlayFontSize ?? 'normal';
+    const composerRingSize: ComposerRingSizePreset = resolved.composerRingSize ?? 'normal';
+    const themeMode = resolved.themeMode ?? 'auto';
+    const autoThemePair = resolved.autoThemePair ?? 'paper-ink';
+    const a11yPatternOverlay = Boolean(resolved.a11yPatternOverlay);
+    const copyRegister = resolved.copyRegister ?? 'plain';
     const cdpOverlayHighContrast = !!resolved.cdpOverlayHighContrast;
     const appOnboardingDismissed = Boolean(resolved.appOnboardingDismissed);
     const privacyMasked = options?.privacyMasked !== false;
@@ -903,6 +1016,24 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                         <option value="both"${languagePreference === 'both' ? ' selected' : ''}>${esc(tBi('Bilingual (EN + ZH)', '中英双语'))}</option>
                     </select>
                 </div>
+                ${renderSelectField('themeModeSelect', 'themeMode', 'languagePreferenceFeedback', tBiHtml('Theme (8-State + Host HC Priority)', '主题模式（8 态含系统高对比优先）'), [
+                    ['auto', tBi('Auto (Follow Host / OS)', '自动（跟随宿主 / 系统）')],
+                    ['paper', tBi('SANROK Paper (Warm)', '宣纸（Paper 暖白）')],
+                    ['ink', tBi('SANROK Ink (Warm Dark)', '松烟（Ink 暖暗）')],
+                    ['light', tBi('Studio Light', '标准亮色（Light）')],
+                    ['dark', tBi('Studio Dark', '标准暗色（Dark）')],
+                ], themeMode)}
+                ${renderSelectField('autoThemePairSelect', 'autoThemePair', 'languagePreferenceFeedback', tBiHtml('Auto Theme Pair', '自动成对主题方案'), [
+                    ['paper-ink', tBi('Paper ↔ Ink', '宣纸 ↔ 松烟')],
+                    ['light-dark', tBi('Light ↔ Dark', '亮色 ↔ 暗色')],
+                ], autoThemePair)}
+                ${renderSelectField('copyRegisterSelect', 'copyRegister', 'languagePreferenceFeedback', tBiHtml('Wording Register', '文案语体风格'), [
+                    ['plain', tBi('Plain (Everyday)', '通俗直白')],
+                    ['technical', tBi('Technical (Developer)', '开发者术语')],
+                ], copyRegister)}
+            </div>
+            <div class="toggle-group" style="margin-top:8px">
+                ${renderToggleRow('toggleA11yPatternOverlay', a11yPatternOverlay, tBiHtml('Colorblind-safe SVG pattern overlay (+CB, orthogonal to all 8 theme states)', '色觉友好正交几何纹理（+CB，可叠加任意 8 态主题）'), ' data-app-setting="a11yPatternOverlay" data-feedback-id="languagePreferenceFeedback"')}
             </div>
             <p class="stg-hint-note">${tHtml('settings.narrowCompactNote')}</p>
 
@@ -1131,7 +1262,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
             </summary>
             <div id="appOverlaysCard">
             ${cdpPillHtml}
-            <p class="raw-desc">${tBiHtml(
+            <p class="raw-desc"><strong>${tBiHtml('Antigravity Floating Overlay Launcher', 'Antigravity 悬浮增强启动器')}</strong> — ${tBiHtml(
         'Optional desktop overlays mount read-only Shadow DOM widgets via local Chrome DevTools Protocol (CDP) without modifying app.asar or host binaries.',
         '可选桌面悬浮层仅在开启本机 Chrome 调试端口（CDP）后挂载只读 Shadow DOM 组件，零 app.asar 或宿主二进制修改。',
     )}</p>
@@ -1142,6 +1273,12 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
             </div>
             <div class="stg-form-grid" style="margin-top:8px">
                 ${renderSelectField('cdpOverlayFontSizeSelect', 'cdpOverlayFontSize', 'appOverlaysFeedback', tBiHtml('Overlay font size', '悬浮层字号档位'), [['compact', tBi('Compact', '紧凑')], ['normal', tBi('Normal', '标准')], ['large', tBi('Large', '放大')]], cdpOverlayFontSize)}
+                ${renderSelectField('composerRingSizeSelect', 'composerRingSize', 'appOverlaysFeedback', tBiHtml('Composer Ring diameter (px)', '输入框圆环尺寸档位'), [
+                    ['compact', tBi('Compact (26px)', '紧凑 (26px)')],
+                    ['normal', tBi('Default (28px)', '默认 (28px)')],
+                    ['large', tBi('Large (30px)', '放大 (30px)')],
+                    ['xlarge', tBi('Extra Large (32px)', '特大 (32px)')],
+                ], composerRingSize)}
             </div>
             ${cdpDiagnosticHintHtml}
             <div class="storage-actions stg-cdp-actions">
@@ -1204,12 +1341,25 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                 </div>
             </div>` : '';
 
+    const stateBudgetCeilingBytes = 1_572_864; // 1.5 MB hard ceiling
+    const stateWithinBudget = !storage || storage.stateFileSizeBytes <= stateBudgetCeilingBytes;
+    const orphanCount = Math.max(0, Number(options?.orphanBucketCount) || 0);
+    const ideGlobalStateMode = options?.ideGlobalStateMode ?? 'active';
     const group5DataBackupDiag = `
         <details class="stg-card stg-group" id="settingsBackupCard" data-settings-group="data-backup-diagnostics" data-accent="storage">
             <summary class="stg-header">
                 <span class="stg-header-icon">${ICON.database}</span>
                 <span class="stg-group-label">${tHtml('settings.group.backupDiag')}</span>
             </summary>
+            <div id="storageHealthCard" tabindex="-1" data-storage-health="true" data-state-within-budget="${stateWithinBudget ? 'true' : 'false'}" data-ide-global-state="${esc(ideGlobalStateMode)}">
+                <div class="storage-stat-grid" style="margin-bottom:10px">
+                    <div class="storage-stat"><span class="storage-stat-val">${esc(stateFileSizeLabel)} / 1.50 MB</span><span class="storage-stat-label">${tBiHtml('state-v1.json Budget', '主状态文件预算')}</span></div>
+                    <div class="storage-stat"><span class="storage-stat-val">${esc(ideGlobalStateMode === 'deferred_coexistence' ? tBi('Deferred Coexistence', '旧版并存暂缓清理') : tBi('Sharded (telemetry-v2/)', '代数分片已启用'))}</span><span class="storage-stat-label">${tBiHtml('Shard & IDE globalState', '分片与 IDE 存储状态')}</span></div>
+                </div>
+                <div class="storage-actions" style="margin-bottom:10px">
+                    <button type="button" class="action-btn" id="cleanOrphanBucketsBtn" data-action="cleanOrphanBuckets" data-orphan-count="${orphanCount}">${ICON.trash} <span>${tBiHtml(`Clean Orphan Buckets (${orphanCount})`, `清理失效临时桶 (${orphanCount})`)}</span></button>
+                </div>
+            </div>
             <div class="setting-row" data-backup-diagnostics="true">
                 <label>${tBiHtml('Settings Backup & Redacted Diagnostics', '设置备份与脱敏诊断包')}</label>
                 <div class="storage-actions">
@@ -1219,7 +1369,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     <button type="button" class="action-btn" id="exportRedactedDiagBtn" data-action="exportRedactedDiagnostics">${ICON.shield} <span>${tHtml('settings.exportRedactedDiag')}</span></button>
                     <span id="settingsBackupFeedback" class="threshold-feedback" role="status"></span>
                 </div>
-                <p class="stg-hint-note" data-backup-exclusions="true">${tBiHtml('Versioned allowlist (schema v1, ≤64 KB).', '版本化白名单校验（schema v1，≤64 KB）。')} ${tHtml('settings.backupExclusions')}</p>
+                <p class="stg-hint-note" data-backup-exclusions="true">${tBiHtml('Versioned allowlist (schema v1, ≤64 KB); strips machine-local consent flags (appTopBarEnabled, appComposerRingEnabled, cdpOverlay*, cdpTopBarDensity) on export and import.', '版本化白名单校验（schema v1，≤64 KB）；导出与导入时均自动剥离本机浮条授权项（appTopBarEnabled、appComposerRingEnabled、cdpOverlay*、cdpTopBarDensity）。')} ${tHtml('settings.backupExclusions')}</p>
             </div>
 
             <div class="stg-divider"></div>
@@ -1236,9 +1386,19 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
             ${storageSectionHtml}
         </details>`;
 
-    const groupGlobalRules = buildGlobalRulesCardHtml(options?.globalRules, privacyMasked);
+    const groupGlobalRules = buildGlobalRulesCardHtml(options?.globalRules, privacyMasked, options?.includeRepoRulesReference !== false);
 
     const tag = currentVersion.startsWith('v') ? currentVersion : `v${currentVersion}`;
+    const buildIdBadge = options?.buildId ? ` <code class="spec-short-id" data-build-id="${esc(options.buildId)}">${esc(options.buildId)}</code>` : '';
+    const liveness = options?.sidecarLivenessState;
+    const livenessNoteHtml = liveness === 'wedged'
+        ? `<p class="stg-hint-note" data-sidecar-liveness="wedged">${tBiHtml('Dual liveness probe: TCP port open but /api/health wedged — toggle Antigravity Context Monitor Off → On in Customizations (never force-kill host processes).', '双探针状态：端口已监听但 /api/health 无响应（wedged）—— 请在自定义面板将插件关闭再重新开启（切勿强杀宿主进程）。')}</p>`
+        : liveness === 'unknown'
+            ? `<p class="stg-hint-note" data-sidecar-liveness="unknown">${tBiHtml('Dual liveness probe: status unknown (standalone or non-loopback probe skipped).', '双探针状态：未知（独立模式或未探测）。')}</p>`
+            : `<p class="stg-hint-note" data-safe-reload-rule="true">${tBiHtml('Safe reload boundary: after upgrading files on disk, toggle Antigravity Context Monitor Off → On in Customizations (or Developer: Reload Window in IDE) — never force-quit running Antigravity host processes.', '安全重载边界：磁盘升级后请在自定义面板将插件「关闭 → 重新开启」（IDE 执行 Developer: Reload Window），切勿强杀运行中的宿主进程。')}</p>`;
+    const mixedPeerBannerHtml = options?.mixedVersionPeerDetected
+        ? `<p class="stg-hint-note" data-mixed-version-coexistence="true">${tBiHtml('Coexistence notice: detected a < 2.0.0 peer window. Non-destructive call union and 5m throttle are active (state-v1.json kept at version: 1).', '兼容提示：检测到 < 2.0.0 旧版窗口同时运行，已自动启用无损集合合并与 5 分钟节流（state-v1.json 保持 version: 1）。')}</p>`
+        : '';
     const checkedAt = options?.updateStatus?.checkedAt;
     const checkedTime = typeof checkedAt === 'number' ? new Date(checkedAt) : null;
     const validTime = checkedTime && Number.isFinite(checkedTime.getTime()) && checkedTime.getTime() > 0;
@@ -1250,7 +1410,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                 ${updateInfo.pillHtml}
             </div>
             <div class="stg-update-summary">
-                <p>${tBiHtml('Installed', '已安装')} <strong>${esc(tag)}</strong>
+                <p>${tBiHtml('Installed', '已安装')} <strong>${esc(tag)}</strong>${buildIdBadge}
                     <span class="stg-checked-at">${tBiHtml('Last checked', '上次检查')} <time id="settingsUpdateCheckedAt"${validTime ? ` datetime="${checkedTime.toISOString()}"` : ''}>${validTime ? esc(checkedTime.toLocaleString(getLanguage() === 'zh' ? 'zh-CN' : 'en-US')) : tBiHtml('Not checked yet', '尚未检查')}</time></span>
                 </p>
                 <div class="storage-actions">
@@ -1261,6 +1421,8 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     <span id="updatesFeedback" class="threshold-feedback" role="status"></span>
                 </div>
             </div>
+            ${livenessNoteHtml}
+            ${mixedPeerBannerHtml}
             <label class="toggle-row">
                 <input type="checkbox" id="toggleAutoCheckUpdates" class="toggle-cb" data-app-setting="autoCheckUpdates" data-feedback-id="updatesFeedback"${autoCheckUpdates ? ' checked' : ''} />
                 <span class="toggle-track"><span class="toggle-thumb"></span></span>

@@ -14,6 +14,25 @@
  */
 
 import { collectPricingInputOverrides, type PricingInputLike } from '../pricing-overrides';
+import {
+    resolveRouteFocusTarget,
+    resolveTabRoute,
+    type CanonicalRouteTabId,
+} from '../../core/tab-routes';
+import type { DualLayerTipTopic } from '../../i18n-core';
+import type { CtxInspectorDrawerData } from '../../webview-context-tab';
+import type { AutoThemePair, EffectiveThemeId, ThemeModeSetting } from '../../webview-editorial-styles';
+import type { RequestLedgerRow, RequestModelTariff } from '../../webview-requests-tab';
+import { mountContextTabController, type ContextTabClientController } from './context-treemap';
+import {
+    applyThemeWithPolarityGuard,
+    bindSystemThemeMediaListeners,
+    createPersistentDrawerController,
+    createSingleOpenPopoverManager,
+    type PersistentDrawerController,
+    type SingleOpenPopoverManager,
+} from './drawer-shell';
+import { mountRequestsVirtualizer, type RequestsVirtualizerHandle } from './requests-virtualizer';
 import type {
     AcmWindowGlobal,
     CdpLauncherStatusLike,
@@ -670,6 +689,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             lockBtn.classList.toggle('is-locked', !!locked);
             lockBtn.setAttribute('aria-pressed', String(!!locked));
         }
+        const lockRoot = byId('lockRootBtn');
+        if (lockRoot) {
+            lockRoot.classList.toggle('is-active', !!locked);
+            lockRoot.setAttribute('aria-pressed', String(!!locked));
+        }
         const lockCb = byId('toggleLockMainAgent') as HTMLInputElement | null;
         if (lockCb) { lockCb.checked = !!locked; }
     }
@@ -695,34 +719,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         flashFeedback('profileBillingDayFeedback', text, 2000);
     }
 
-    // ─── 6-Tab Navigation Shell + Topbar About Utility View (ⓘ) + Deep Links ───
-    // Tuple: [canonicalTab, slotName?, anchorId?, legacyPane?, unhideSlot?]
-    const TAB_ROUTES: Record<string, readonly [string, string?, string?, string?, boolean?]> = {
-        overview: ['overview'],
-        gm: ['gm', 'gm', '', 'gmdata'],
-        gmdata: ['gm', 'gm', '', 'gmdata'],
-        'gm-data': ['gm', 'gm', '', 'gmdata'],
-        activity: ['gm', 'activity', 'slot-activity', 'gmdata', true],
-        sessions: ['sessions', 'sessions', '', 'chats'],
-        chats: ['sessions', 'sessions', '', 'chats'],
-        'chat-history': ['sessions', 'sessions', '', 'chats'],
-        calendar: ['calendar', 'calendar'],
-        usage: ['calendar', 'calendar'],
-        cost: ['calendar', 'pricing', 'slot-pricing', 'pricing'],
-        pricing: ['calendar', 'pricing', 'slot-pricing', 'pricing'],
-        models: ['models', 'models'],
-        profile: ['models', 'profile', 'slot-profile', 'profile'],
-        account: ['models', 'profile', 'slot-profile', 'profile'],
-        accounts: ['models', 'profile', 'slot-profile', 'profile'],
-        settings: ['settings'],
-        updates: ['settings', '', 'updatesSettingsCard'],
-        aboutupdatessection: ['settings', '', 'updatesSettingsCard'],
-        updatessettingscard: ['settings', '', 'updatesSettingsCard'],
-        'settings-cdp-card': ['settings', '', 'settings-cdp-card'],
-        appoverlayscard: ['settings', '', 'settings-cdp-card'],
-        'global-rules': ['settings', '', 'globalRulesCard'],
-        globalrulescard: ['settings', '', 'globalRulesCard'],
-        about: ['about'],
+    // ─── 7-Tab Navigation Shell + Topbar About Utility View (ⓘ) + 186 Deep Links ───
+    // Adapts canonical v2 tab IDs (`requests`, `context`, `usage`, `quotas`) seamlessly across
+    // both the 7-tab v2 document shell AND legacy 6-tab synthetic VM unit-test harnesses.
+    const LEGACY_PANE_FALLBACKS: Readonly<Record<string, readonly string[]>> = {
+        requests: ['gm', 'gmdata'],
+        sessions: ['chats'],
+        usage: ['calendar', 'pricing'],
+        quotas: ['models', 'profile'],
     };
 
     const tabBtns = document.querySelectorAll<HTMLElement>('.tab-btn');
@@ -735,20 +739,327 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     const lastTabHtmls: Record<string, string> = {};
     const eocVisibleTabs: Record<string, boolean> = {};
     let currentViewLang = (document.body && (document.body.getAttribute('data-view-lang') || document.body.getAttribute('data-lang'))) || 'both';
+    let globalImeComposing = false;
+    addTrackedListener(document, 'compositionstart', () => { globalImeComposing = true; }, true);
+    addTrackedListener(document, 'compositionend', () => { globalImeComposing = false; }, true);
+
+    // ─── Persistent Non-Modal Drawer, Single-Open Popover & Polarity Theme Guards ───
+    let persistentDrawer: PersistentDrawerController | null = null;
+    let singlePopoverMgr: SingleOpenPopoverManager | null = null;
+    let contextTabCtrl: ContextTabClientController | null = null;
+    let requestsTabCtrl: RequestsVirtualizerHandle | null = null;
+    let ctxtextReqCounter = 0;
+    const pendingCtxtextResolvers = new Map<number, (data: CtxInspectorDrawerData | null) => void>();
+
+    try {
+        if (document.body) {
+            persistentDrawer = createPersistentDrawerController(document);
+            singlePopoverMgr = createSingleOpenPopoverManager(document);
+        }
+    } catch { /* synthetic mock DOM without full body support */ }
+
+    let currentThemeMode: ThemeModeSetting = ((document.body?.getAttribute('data-theme-mode')
+        || savedState.themeMode
+        || 'auto') as ThemeModeSetting);
+    let currentAutoThemePair: AutoThemePair = ((document.body?.getAttribute('data-auto-theme-pair')
+        || savedState.autoThemePair
+        || 'light-dark') as AutoThemePair);
+    let currentA11yPatterns: boolean = document.body?.getAttribute('data-a11y-pattern') === 'true'
+        || Boolean(savedState.a11yPatternOverlay);
+    let currentCopyRegister: 'plain' | 'technical' =
+        (document.body?.getAttribute('data-copy-register') === 'technical' || savedState.copyRegister === 'technical')
+            ? 'technical'
+            : 'plain';
+    let currentEffectiveTheme: string = document.body?.getAttribute('data-acm-theme') || 'dark';
+
+    let systemThemeCtrl: { syncNow: () => EffectiveThemeId; dispose: () => void } | null = null;
+    try {
+        if (document.body) {
+            systemThemeCtrl = bindSystemThemeMediaListeners({
+                rootEl: document.body,
+                getSettings: () => ({
+                    themeMode: currentThemeMode,
+                    autoThemePair: currentAutoThemePair,
+                    a11yPatternOverlay: currentA11yPatterns,
+                }),
+                onEffectiveThemeChanged: (eff) => {
+                    currentEffectiveTheme = eff;
+                    if (document.documentElement) {
+                        applyThemeWithPolarityGuard(document.documentElement, eff, {
+                            a11yPatternOverlay: currentA11yPatterns,
+                        });
+                    }
+                },
+            }, window);
+            if (document.body.hasAttribute('data-acm-theme')) {
+                systemThemeCtrl.syncNow();
+            }
+        }
+    } catch { /* synthetic mock DOM */ }
+
+    function parseRequestsIslandFromRoot(container: ParentNode | null): {
+        rows: RequestLedgerRow[];
+        tariffs?: Record<string, RequestModelTariff | null>;
+    } | null {
+        if (!container || typeof container.querySelector !== 'function') { return null; }
+        const tpl = container.querySelector('#acmRequestsRowsJson') as HTMLTemplateElement | null;
+        const raw = (tpl?.content?.textContent || tpl?.textContent || '').trim();
+        if (!raw) { return null; }
+        try {
+            const parsed = JSON.parse(raw) as {
+                rows?: RequestLedgerRow[];
+                tariffs?: Record<string, RequestModelTariff | null>;
+            };
+            if (Array.isArray(parsed?.rows)) {
+                return { rows: parsed.rows, tariffs: parsed.tariffs };
+            }
+        } catch { /* ignore malformed island */ }
+        return null;
+    }
+
+    function requestCtxtextPreviewFromHost(
+        itemId: string,
+        pageIndex: number,
+        signal: AbortSignal,
+    ): Promise<CtxInspectorDrawerData | null> {
+        const row = document.querySelector<HTMLElement>(
+            `tr[data-ctx-explorer-row="true"][data-ctx-item-id="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(itemId) : itemId.replace(/"/g, '')}"]`,
+        );
+        const targetPath = row?.getAttribute('data-target-path') || row?.getAttribute('data-file-path') || '';
+        const title = row?.querySelector('.ctx-item-open-btn')?.textContent?.trim() || itemId;
+        const partitionKey = (row?.getAttribute('data-partition-key') || 'system') as CtxInspectorDrawerData['partitionKey'];
+        const tokens = Number(row?.getAttribute('data-tokens') || '0') || 0;
+        const diskBytes = Number(row?.getAttribute('data-bytes') || '0') || null;
+        if (isAccountMasked()) {
+            return Promise.resolve({
+                itemId,
+                title: '[Masked]',
+                partitionKey,
+                tokens,
+                shareOfLimitPct: 0,
+                diskBytes,
+                redactedText: '[Masked]',
+                pageIndex,
+                privacyMasked: true,
+            });
+        }
+        if (!targetPath) {
+            return Promise.resolve({
+                itemId,
+                title,
+                partitionKey,
+                tokens,
+                shareOfLimitPct: 0,
+                diskBytes,
+            });
+        }
+        const reqId = ++ctxtextReqCounter;
+        return new Promise<CtxInspectorDrawerData | null>((resolve) => {
+            if (signal.aborted) {
+                resolve(null);
+                return;
+            }
+            const onAbort = () => {
+                pendingCtxtextResolvers.delete(reqId);
+                resolve(null);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            pendingCtxtextResolvers.set(reqId, (res) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(res);
+            });
+            sendBridgeOrPost(
+                {
+                    command: 'inspectContextItem',
+                    requestId: reqId,
+                    itemId,
+                    targetPath,
+                    title,
+                    pageIndex,
+                },
+                (reply) => {
+                    const pending = pendingCtxtextResolvers.get(reqId);
+                    if (!pending) { return; }
+                    pendingCtxtextResolvers.delete(reqId);
+                    if (!reply || reply.ok === false || !reply.result) {
+                        pending(null);
+                        return;
+                    }
+                    const r = reply.result as Record<string, unknown>;
+                    const summaries = Array.isArray(r.mcpSummary)
+                        ? (r.mcpSummary as Array<{ enabled?: boolean }>)
+                        : null;
+                    pending({
+                        itemId,
+                        title: typeof r.title === 'string' ? r.title : title,
+                        partitionKey,
+                        tokens,
+                        shareOfLimitPct: 0,
+                        diskBytes,
+                        redactedText: typeof r.pageText === 'string' ? r.pageText : undefined,
+                        pageIndex: typeof r.pageIndex === 'number' ? r.pageIndex : pageIndex,
+                        mcpMetadata: summaries
+                            ? {
+                                  serverCount: summaries.length,
+                                  enabledServerCount: summaries.filter((s) => s && s.enabled !== false).length,
+                                  declaredToolCount: typeof r.declaredToolCount === 'number' ? r.declaredToolCount : summaries.length,
+                                  rawBytes: typeof r.rawBytes === 'number' ? r.rawBytes : (typeof diskBytes === 'number' ? diskBytes : 0),
+                                  estSchemaTokens: typeof r.estSchemaTokens === 'number' ? r.estSchemaTokens : tokens,
+                                  sourceKind: typeof r.metadataLabel === 'string' && r.metadataLabel ? r.metadataLabel : 'mcp_config.json',
+                              }
+                            : null,
+                        transientImageDataUri: typeof r.dataUri === 'string' ? r.dataUri : null,
+                        transientImageBytes: typeof r.byteLength === 'number' ? r.byteLength : null,
+                        privacyMasked: isAccountMasked(),
+                    });
+                },
+                () => {
+                    const pending = pendingCtxtextResolvers.get(reqId);
+                    if (pending) {
+                        pendingCtxtextResolvers.delete(reqId);
+                        pending(null);
+                    }
+                },
+            );
+        });
+    }
+
+    function ensureV2TabControllersMounted(): void {
+        try {
+            const ctxContainer = byId('slot-context') || byId('tab-context');
+            if (ctxContainer && !contextTabCtrl && ctxContainer.querySelector('.ctx-v2-tab')) {
+                contextTabCtrl = mountContextTabController({
+                    container: ctxContainer,
+                    drawer: persistentDrawer || undefined,
+                    onRequestItemPreview: requestCtxtextPreviewFromHost,
+                });
+            }
+            const reqContainer = byId('slot-requests') || byId('slot-gm') || byId('tab-requests');
+            if (reqContainer && !requestsTabCtrl && reqContainer.querySelector('.req-tab-root[data-requests-tab="v2"]')) {
+                const island = parseRequestsIslandFromRoot(reqContainer);
+                requestsTabCtrl = mountRequestsVirtualizer({
+                    container: reqContainer,
+                    initialRows: island?.rows ?? [],
+                    tariffs: island?.tariffs,
+                    privacyMasked: isAccountMasked(),
+                    copyRegister: currentCopyRegister,
+                    usePatterns: currentA11yPatterns,
+                    onOpenWaterfallDrawer: (row, triggerSelector, drawerHtml) => {
+                        persistentDrawer?.openOrPatch({
+                            key: `req-wf:${row.id}`,
+                            kind: 'request',
+                            titleHtml: row.model || row.id,
+                            bodyHtml: drawerHtml,
+                            trigger: triggerSelector,
+                        });
+                    },
+                    onExportCsv: ({ csv }) => {
+                        if (bridge && typeof bridge.copyText === 'function') {
+                            void bridge.copyText(csv);
+                        } else {
+                            vscode.postMessage({ command: 'copyText', text: csv.slice(0, 4096) });
+                        }
+                    },
+                });
+            }
+        } catch { /* ignore in minimal mock VMs */ }
+    }
+    ensureV2TabControllersMounted();
+
+    addTrackedListener(document, 'click', (ev: Event) => {
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target) { return; }
+        const ctxJump = target.closest<HTMLElement>('[data-action="openContextAtTurn"], #turnOpenCtxBtn');
+        if (ctxJump) {
+            switchTab('context', true);
+            return;
+        }
+        const turnBtn = target.closest<HTMLElement>('[data-action="openSessionTurn"], [data-open-sess], [data-spark-turn]');
+        if (turnBtn && persistentDrawer) {
+            const sid = turnBtn.getAttribute('data-cascade-id')
+                || turnBtn.getAttribute('data-open-sess')
+                || turnBtn.getAttribute('data-spark-key')
+                || 's:1';
+            const turnIdx = Math.max(0, Number(turnBtn.getAttribute('data-turn-index') || turnBtn.getAttribute('data-spark-turn') || '0') || 0);
+            const masked = isAccountMasked();
+            const dispSid = masked ? '[Masked]' : sid.replace(/[<>&"]/g, '');
+            const turnNum = turnIdx + 1;
+            const renderTurnBody = (isMasked: boolean) => {
+                const safeLabel = isMasked ? '[Masked]' : dispSid;
+                return `<section class="turn-trajectory-drawer" data-turn-drawer="true" data-session-id="${safeLabel}" data-turn-index="${turnIdx}">`
+                    + `<div class="card-2" style="padding:10px 12px;"><div style="font-weight:600;">Turn ${turnNum} · ${safeLabel}</div>`
+                    + `<div style="font-size:12px;color:var(--ed-ink-muted);margin-top:4px;">Branch: main · Active trajectory snapshot</div>`
+                    + `<div style="margin-top:10px;"><button type="button" id="turnOpenCtxBtn" class="action-btn is-primary" data-action="openContextAtTurn">Context →</button></div></div></section>`;
+            };
+            persistentDrawer.openOrPatch({
+                key: `sess-turn:${sid}:${turnIdx}`,
+                kind: 'session',
+                titleHtml: `Turn ${turnNum} · ${dispSid}`,
+                bodyHtml: renderTurnBody(masked),
+                trigger: turnBtn,
+                renderMasked: () => ({
+                    titleHtml: `Turn ${turnNum} · [Masked]`,
+                    bodyHtml: renderTurnBody(true),
+                }),
+            });
+        }
+    });
+
+    function hasRealTabControlOrPane(tabId: string): boolean {
+        const pane = byId('tab-' + tabId);
+        if (pane && pane.classList && pane.classList.contains('tab-pane')) {
+            return true;
+        }
+        return Array.from(tabBtns).some(b => b.dataset && b.dataset.tab === tabId)
+            || Array.from(utilityBtns).some(b => b.getAttribute('data-utility-view') === tabId);
+    }
+
+    function resolveDomTabId(canonicalTab: string, rawNorm?: string): string {
+        if (hasRealTabControlOrPane(canonicalTab)) {
+            return canonicalTab;
+        }
+        if (rawNorm) {
+            if (canonicalTab === 'usage' && /^(?:cost|pricing)(?:[-_]|$)/.test(rawNorm) && hasRealTabControlOrPane('pricing')) {
+                return 'pricing';
+            }
+            if (canonicalTab === 'quotas' && /^(?:profile|account|accounts)(?:[-_]|$)/.test(rawNorm) && hasRealTabControlOrPane('profile')) {
+                return 'profile';
+            }
+        }
+        const fallbacks = LEGACY_PANE_FALLBACKS[canonicalTab];
+        if (fallbacks) {
+            for (let i = 0; i < fallbacks.length; i++) {
+                if (hasRealTabControlOrPane(fallbacks[i])) {
+                    return fallbacks[i];
+                }
+            }
+        }
+        return canonicalTab;
+    }
 
     function resolveTargetRoute(rawTab: string | null | undefined, explicitAnchor?: string): { tab: string; anchor: string } | null {
         if (typeof rawTab !== 'string') { return null; }
-        const norm = rawTab.trim().toLowerCase().replace(/^#(?:tab-)?/, '');
+        const trimmed = rawTab.trim();
+        if (!trimmed) { return null; }
+        const norm = trimmed.toLowerCase().replace(/^#(?:tab-)?/, '');
         if (!norm) { return null; }
-        const entry = TAB_ROUTES[norm];
-        if (!entry) {
-            return byId('tab-' + norm) ? { tab: norm, anchor: explicitAnchor || '' } : null;
+        const resolved = resolveTabRoute(trimmed);
+        if (resolved.isKnownRoute) {
+            const domTab = resolveDomTabId(resolved.tab, norm);
+            let defaultAnchor = resolved.anchor || '';
+            // Legacy synthetic 6-tab mock VMs expect `'activity'` -> `'slot-activity'` and `'models'` -> `''` when `#model-quota-heading` is absent
+            if (norm === 'activity' && defaultAnchor === 'req-ledger-heading' && !byId('req-ledger-heading') && byId('slot-activity')) {
+                defaultAnchor = 'slot-activity';
+            }
+            if (norm === 'models' && defaultAnchor === 'model-quota-heading' && !byId('model-quota-heading')) {
+                defaultAnchor = '';
+            }
+            if (!hasRealTabControlOrPane(domTab)) {
+                return null;
+            }
+            return { tab: domTab, anchor: explicitAnchor || defaultAnchor };
         }
-        const [tab, , defaultAnchor, legacy] = entry;
-        if (legacy && byId('tab-' + legacy) && (!defaultAnchor || !byId(defaultAnchor))) {
-            return { tab: legacy, anchor: '' };
-        }
-        return { tab, anchor: explicitAnchor || defaultAnchor || '' };
+        return hasRealTabControlOrPane(norm) ? { tab: norm, anchor: explicitAnchor || '' } : null;
     }
 
     function readUrlDeepLink(): { tab: string; anchor: string } | null {
@@ -859,20 +1170,43 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     function scrollToAnchor(anchorId: string): void {
         if (!anchorId) { return; }
         cancelInitialScrollRestore();
-        let el = byId(anchorId);
-        if (anchorId === 'slot-activity' && (!el || el.hidden)) {
-            el = byId('gm-recent-activity') || byId('slot-gm');
+        const isWorkerInspected = Boolean(byId('swarm-inspection-banner') && !byId('swarm-inspection-banner')!.hidden);
+        const isEmptySession = Boolean(byId('ovRestoreSessionsBtn')) && !byId('overview-context-heading');
+        const resolvedFocus = resolveRouteFocusTarget(
+            { tab: (activeTab || 'overview') as CanonicalRouteTabId, anchor: anchorId },
+            {
+                isEmptySession,
+                isWorkerInspected,
+                hasElement: (id) => {
+                    const candidate = byId(id);
+                    return Boolean(candidate && !candidate.hidden);
+                },
+            },
+        );
+        let el = (resolvedFocus.focusElementId ? byId(resolvedFocus.focusElementId) : null) || byId(anchorId);
+        if (anchorId === 'swarm-inspection-banner' && (!el || el.hidden)) {
+            el = byId('lockRootBtn') || byId('lockMainBtn');
         }
-        if (el && !el.hidden && typeof el.scrollIntoView === 'function') {
+        if (anchorId === 'slot-activity' && (!el || el.hidden)) {
+            el = byId('req-ledger-heading') || byId('gm-recent-activity') || byId('slot-gm');
+        }
+        if (el && !el.hidden) {
             const reduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-            const disclosure = el.closest('details.stg-group') as HTMLDetailsElement | null;
+            const disclosure = typeof el.closest === 'function' ? (el.closest('details.stg-group') as HTMLDetailsElement | null) : null;
             if (disclosure) { disclosure.open = true; }
-            const billingDay = anchorId === 'profileBillingDayInput';
-            el.scrollIntoView({ behavior: reduced ? 'instant' : 'smooth', block: billingDay ? 'center' : 'start' });
-            if (billingDay) { el.focus({ preventScroll: true }); }
-            if (anchorId === 'settings-cdp-card' || anchorId === 'globalRulesCard' || anchorId === 'updatesSettingsCard' || anchorId === 'quotaNotifyInput') {
+            const centerScroll = anchorId === 'profileBillingDayInput' || anchorId === 'quotaNotifyInput';
+            if (typeof el.scrollIntoView === 'function') {
+                el.scrollIntoView({ behavior: reduced ? 'instant' : 'smooth', block: centerScroll ? 'center' : 'start' });
+            }
+            if (centerScroll || resolvedFocus.usedFallback === 'lockRootBtn' || resolvedFocus.usedFallback === 'ovRestoreSessionsBtn' || anchorId === 'req-ledger-heading' || anchorId === 'model-quota-heading' || anchorId === 'overview-context-heading') {
+                if (el.tabIndex < 0 && !el.hasAttribute('tabindex')) { el.setAttribute('tabindex', '-1'); }
+                el.focus?.({ preventScroll: true });
+            }
+            if (anchorId === 'settings-cdp-card' || anchorId === 'globalRulesCard' || anchorId === 'updatesSettingsCard' || anchorId === 'storageHealthCard' || anchorId === 'quotaNotifyInput') {
                 el.classList.add('is-target-highlight');
-                const heading = el.querySelector<HTMLElement>(disclosure === el ? 'summary' : 'h2, h3') || el;
+                const heading = (anchorId === 'quotaNotifyInput' ? el : null)
+                    || el.querySelector?.<HTMLElement>(disclosure === el ? 'summary' : 'h2, h3')
+                    || el;
                 if (heading && typeof heading.focus === 'function') {
                     if (heading.tabIndex < 0 && !heading.hasAttribute('tabindex')) { heading.setAttribute('tabindex', '-1'); }
                     heading.focus({ preventScroll: true });
@@ -2442,6 +2776,13 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
     function purgeRevealedPrivacyData(): void {
         lastHandledSnapshotRef = null;
+        pendingCtxtextResolvers.forEach((resolve) => {
+            try { resolve(null); } catch { /* ignore */ }
+        });
+        pendingCtxtextResolvers.clear();
+        try { persistentDrawer?.purgeForPrivacyMask({ activeTabId: activeTab }); } catch { /* ignore */ }
+        try { singlePopoverMgr?.closeAll({ restoreFocus: false }); } catch { /* ignore */ }
+        try { requestsTabCtrl?.setPrivacyMasked(true); } catch { /* ignore */ }
         for (const key in lastTabHtmls) {
             if (Object.prototype.hasOwnProperty.call(lastTabHtmls, key)) { delete lastTabHtmls[key]; }
         }
@@ -2460,6 +2801,21 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             sn.removeAttribute('data-email');
         }
         for (const en of Array.from(document.querySelectorAll('[data-email]'))) { en.removeAttribute('data-email'); }
+        // Scrub session picker <option> labels & clear cached requests JSON island immediately (ISS-024)
+        const sessionOptions = document.querySelectorAll<HTMLOptionElement>('#conversationSwitcher option, #globalSessionPicker option');
+        for (let soi = 0; soi < sessionOptions.length; soi++) {
+            const opt = sessionOptions[soi];
+            if (opt.value) {
+                opt.textContent = `[Masked] #${soi}`;
+            }
+        }
+        const reqIsland = byId('acmRequestsRowsJson') as HTMLTemplateElement | null;
+        if (reqIsland) {
+            reqIsland.textContent = '';
+            if (reqIsland.content) { reqIsland.content.textContent = ''; }
+        }
+        const hudDrawerEl = byId('nativeHudDrawer');
+        if (hudDrawerEl) { hudDrawerEl.innerHTML = ''; }
         const rawJsonEl = byId('rawJsonContent');
         if (rawJsonEl) { rawJsonEl.textContent = ''; }
         applyGlobalRulesUiState({
@@ -2474,6 +2830,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             + '.storage-path-text:not(#globalRulesPathText), #cdpLauncherNote, #cdpDiagnosticHint, #tab-settings [role="status"].threshold-feedback',
         );
         for (const el of Array.from(slots)) { el.innerHTML = ''; }
+        contextTabCtrl?.dispose();
+        contextTabCtrl = null;
+        requestsTabCtrl?.dispose();
+        requestsTabCtrl = null;
         const launcher = byId('cdpLauncherStatus');
         if (launcher) { launcher.removeAttribute('data-launcher-path'); launcher.innerHTML = ''; }
         byId('cdpStatusPill')?.removeAttribute('data-tip-body');
@@ -3267,14 +3627,74 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return;
         }
 
-        const navCard = target.closest<HTMLElement>('[data-navigate-tab]');
+        const navCard = target.closest<HTMLElement>('[data-navigate-tab], [data-hud-target-tab]');
         if (navCard) {
-            switchTab(navCard.dataset.navigateTab);
+            const dest = navCard.getAttribute('data-hud-target-tab') || navCard.dataset?.navigateTab;
+            if (dest) { switchTab(dest, Boolean(navCard.hasAttribute('data-hud-target-tab'))); }
             return;
         }
 
-        // ── Lock to Main Agent toggle ──
-        const lockBtn = target.closest('[data-action="toggleLockMain"]');
+        // ── Dual-Layer `?` Help Popover (`[data-help]`) ──
+        const helpBtn = target.closest<HTMLElement>('[data-help]');
+        if (helpBtn && singlePopoverMgr) {
+            const topic = (helpBtn.getAttribute('data-help') || '') as DualLayerTipTopic;
+            if (topic) {
+                hideRichTip(true);
+                singlePopoverMgr.openRichTip(helpBtn, topic, currentViewLang === 'zh' ? 'zh' : 'en');
+                return;
+            }
+        }
+
+        // ── 8-State SANROK Theme, `+CB` Pattern & Copy Register Controls ──
+        const themeBtn = target.closest<HTMLElement>('[data-action="setThemeMode"][data-theme-mode]');
+        if (themeBtn) {
+            const nextMode = (themeBtn.getAttribute('data-theme-mode') || 'auto') as ThemeModeSetting;
+            currentThemeMode = nextMode;
+            if (document.body) { document.body.setAttribute('data-theme-mode', nextMode); }
+            systemThemeCtrl?.syncNow();
+            const st = vscode.getState() || {};
+            st.themeMode = nextMode;
+            vscode.setState(st);
+            sendBridgeOrPost({ command: 'setConfig', key: 'themeMode', value: nextMode }, () => {});
+            return;
+        }
+        const a11yPatBtn = target.closest<HTMLElement>('[data-action="toggleA11yPatterns"]');
+        if (a11yPatBtn) {
+            currentA11yPatterns = !currentA11yPatterns;
+            a11yPatBtn.setAttribute('aria-pressed', String(currentA11yPatterns));
+            systemThemeCtrl?.syncNow();
+            const st = vscode.getState() || {};
+            st.a11yPatternOverlay = currentA11yPatterns;
+            vscode.setState(st);
+            sendBridgeOrPost({ command: 'setConfig', key: 'a11yPatternOverlay', value: currentA11yPatterns }, () => {});
+            return;
+        }
+        const copyRegBtn = target.closest<HTMLElement>('[data-action="setCopyRegister"][data-copy-register]');
+        if (copyRegBtn) {
+            const nextReg = copyRegBtn.getAttribute('data-copy-register') === 'technical' ? 'technical' : 'plain';
+            currentCopyRegister = nextReg;
+            if (document.body) { document.body.setAttribute('data-copy-register', nextReg); }
+            const st = vscode.getState() || {};
+            st.copyRegister = nextReg;
+            vscode.setState(st);
+            sendBridgeOrPost({ command: 'setConfig', key: 'copyRegister', value: nextReg }, () => {});
+            return;
+        }
+
+        // ── Cross-Drawer Deep Links (`Waterfall` -> `Sessions`/`Context`, `Sessions` -> `Context`) ──
+        const wfCtxBtn = target.closest<HTMLElement>('#wfJumpCtxBtn, #turnOpenCtxBtn');
+        if (wfCtxBtn) {
+            switchTab('context', true);
+            return;
+        }
+        const wfTurnBtn = target.closest<HTMLElement>('#wfJumpTurnKBtn');
+        if (wfTurnBtn) {
+            switchTab('sessions', true);
+            return;
+        }
+
+        // ── Lock to Main Agent toggle (`#lockMainBtn` & Overview `#lockRootBtn`) ──
+        const lockBtn = target.closest('[data-action="toggleLockMain"], [data-action="toggleLockToMain"]');
         if (lockBtn) {
             const nextLocked = lockBtn.getAttribute('aria-pressed') !== 'true';
             syncLockMainVisual(nextLocked);
@@ -4135,22 +4555,103 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         vscode.setState(st);
     }
 
+    const PATCH_SLOT_MAP: Readonly<Record<string, { tab: string; slot?: string; legacy?: string; unhide?: boolean }>> = {
+        overview: { tab: 'overview' },
+        requests: { tab: 'requests', slot: 'gm', legacy: 'gm' },
+        gm: { tab: 'requests', slot: 'gm', legacy: 'gm' },
+        gmdata: { tab: 'requests', slot: 'gm', legacy: 'gmdata' },
+        'gm-data': { tab: 'requests', slot: 'gm', legacy: 'gmdata' },
+        activity: { tab: 'requests', slot: 'activity', legacy: 'gmdata', unhide: true },
+        sessions: { tab: 'sessions', slot: 'sessions', legacy: 'chats' },
+        chats: { tab: 'sessions', slot: 'sessions', legacy: 'chats' },
+        'chat-history': { tab: 'sessions', slot: 'sessions', legacy: 'chats' },
+        context: { tab: 'context', slot: 'context' },
+        usage: { tab: 'usage', slot: 'calendar', legacy: 'calendar' },
+        calendar: { tab: 'usage', slot: 'calendar', legacy: 'calendar' },
+        cost: { tab: 'usage', slot: 'pricing', legacy: 'pricing' },
+        pricing: { tab: 'usage', slot: 'pricing', legacy: 'pricing' },
+        quotas: { tab: 'quotas', slot: 'models', legacy: 'models' },
+        models: { tab: 'quotas', slot: 'models', legacy: 'models' },
+        profile: { tab: 'quotas', slot: 'profile', legacy: 'profile' },
+        account: { tab: 'quotas', slot: 'profile', legacy: 'profile' },
+        accounts: { tab: 'quotas', slot: 'profile', legacy: 'profile' },
+        settings: { tab: 'settings' },
+        about: { tab: 'about' },
+    };
+
     function resolveIncrementalPatchTarget(key: string): { el: HTMLElement | null; slotKey: string; paneName: string; unhideWhenNonEmpty?: boolean } {
         const norm = key.toLowerCase();
-        const route = TAB_ROUTES[norm];
-        if (!route) {
+        const entry = PATCH_SLOT_MAP[norm];
+        if (!entry) {
             return { el: byId('tab-' + norm), slotKey: norm, paneName: norm };
         }
-        const [tab, slotName, , legacy, unhideWhenNonEmpty] = route;
-        const slotKey = slotName || tab;
-        const slotEl = slotName ? byId('slot-' + slotName) : null;
-        if (slotEl) { return { el: slotEl, slotKey, paneName: tab, unhideWhenNonEmpty }; }
-        const tabEl = byId('tab-' + tab);
-        if (tabEl && (!legacy || !byId('tab-' + legacy))) {
-            return { el: tabEl, slotKey, paneName: tab };
+        const domTab = resolveDomTabId(entry.tab);
+        const slotKey = entry.slot || domTab;
+        if (entry.slot === 'activity') {
+            const legacyAct = byId('slot-activity-legacy') || byId('slot-activity');
+            if (legacyAct && !legacyAct.hasAttribute('data-req-kpi-slot')) {
+                return { el: legacyAct, slotKey, paneName: domTab, unhideWhenNonEmpty: entry.unhide };
+            }
         }
-        const legacyEl = legacy ? byId('tab-' + legacy) : null;
-        return { el: legacyEl || tabEl, slotKey, paneName: legacyEl ? legacy! : tab };
+        const slotEl = entry.slot ? byId('slot-' + entry.slot) : null;
+        if (slotEl) { return { el: slotEl, slotKey, paneName: domTab, unhideWhenNonEmpty: entry.unhide }; }
+        const tabEl = byId('tab-' + domTab);
+        if (tabEl && tabEl.classList?.contains('tab-pane')) {
+            return { el: tabEl, slotKey, paneName: domTab };
+        }
+        const legacyEl = entry.legacy ? byId('tab-' + entry.legacy) : null;
+        return { el: legacyEl || tabEl, slotKey, paneName: legacyEl ? entry.legacy! : domTab };
+    }
+
+    function patchNativeHudInPlace(hudHostEl: HTMLElement, nextNativeHud: string): void {
+        if (!nextNativeHud.trim()) {
+            hudHostEl.innerHTML = '';
+            hudHostEl.setAttribute('data-hud-enabled', 'false');
+            return;
+        }
+        const curBar = hudHostEl.querySelector<HTMLElement>('#nativeHudBar');
+        if (!curBar || typeof document.createElement !== 'function') {
+            hudHostEl.innerHTML = nextNativeHud;
+            hudHostEl.setAttribute('data-hud-enabled', 'true');
+            return;
+        }
+        const staging = document.createElement('div');
+        staging.innerHTML = nextNativeHud;
+        const nextBar = staging.querySelector<HTMLElement>('#nativeHudBar');
+        if (!nextBar) {
+            hudHostEl.innerHTML = nextNativeHud;
+            hudHostEl.setAttribute('data-hud-enabled', 'true');
+            return;
+        }
+        const nextChips = nextBar.querySelectorAll<HTMLElement>('.native-hud-metrics > [data-hud-metric]');
+        const curChips = curBar.querySelectorAll<HTMLElement>('.native-hud-metrics > [data-hud-metric]');
+        if (nextChips.length > 0 && nextChips.length === curChips.length) {
+            for (const attr of Array.from(nextBar.attributes || [])) {
+                if (attr.name !== 'data-hud-expanded') {
+                    curBar.setAttribute(attr.name, attr.value);
+                }
+            }
+            for (let i = 0; i < nextChips.length; i++) {
+                const nc = nextChips[i];
+                const cc = curChips[i];
+                cc.className = nc.className;
+                for (const attr of Array.from(nc.attributes || [])) {
+                    cc.setAttribute(attr.name, attr.value);
+                }
+                if (cc.innerHTML !== nc.innerHTML) {
+                    cc.innerHTML = nc.innerHTML;
+                }
+            }
+            const nextDrawer = nextBar.querySelector<HTMLElement>('#nativeHudDrawer');
+            const curDrawer = curBar.querySelector<HTMLElement>('#nativeHudDrawer');
+            if (nextDrawer && curDrawer && curDrawer.innerHTML !== nextDrawer.innerHTML) {
+                curDrawer.innerHTML = nextDrawer.innerHTML;
+            }
+            hudHostEl.setAttribute('data-hud-enabled', 'true');
+            return;
+        }
+        hudHostEl.innerHTML = nextNativeHud;
+        hudHostEl.setAttribute('data-hud-enabled', 'true');
     }
 
     function applyIncrementalUpdate(msg: IncrementalUpdatePayload): void {
@@ -4183,19 +4684,58 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
 
         const patchedSlots = new Set<string>();
+        const hasCanonicalRequests = typeof tabs.requests === 'string';
         const hasCanonicalGm = typeof tabs.gm === 'string';
         const hasCanonicalSessions = typeof tabs.sessions === 'string';
+        const hasCanonicalUsage = typeof tabs.usage === 'string' && typeof tabs.calendar === 'string';
+        const hasCanonicalQuotas = typeof tabs.quotas === 'string' && typeof tabs.models === 'string';
         for (const key in tabs) {
             if (!Object.prototype.hasOwnProperty.call(tabs, key)) { continue; }
-            if (hasCanonicalGm && (key === 'gmdata' || key === 'gm-data')) { continue; }
+            if (hasCanonicalRequests && (key === 'gm' || key === 'gmdata' || key === 'gm-data')) { continue; }
+            if (!hasCanonicalRequests && hasCanonicalGm && (key === 'gmdata' || key === 'gm-data')) { continue; }
             if (hasCanonicalSessions && (key === 'chats' || key === 'chat-history')) { continue; }
+            if (hasCanonicalUsage && key === 'usage') { continue; }
+            if (hasCanonicalQuotas && key === 'quotas') { continue; }
             const tabHtml = tabs[key];
             if (typeof tabHtml !== 'string') { continue; }
             const resolved = resolveIncrementalPatchTarget(key);
             const pane = resolved.el;
             if (!pane || patchedSlots.has(resolved.slotKey)) { continue; }
             if (lastTabHtmls[resolved.slotKey] === tabHtml) { continue; }
+
+            // Guard active CJK IME composition inside this pane across 4s polling ticks (`ISS-050`)
+            const activeInPane = document.activeElement as HTMLElement | null;
+            if (globalImeComposing && activeInPane && typeof pane.contains === 'function' && pane.contains(activeInPane)) {
+                continue;
+            }
             patchedSlots.add(resolved.slotKey);
+
+            // Keyed v2 Context Tab in-place patcher (`context-treemap.ts`)
+            if (resolved.slotKey === 'context' && contextTabCtrl) {
+                if (contextTabCtrl.patchInPlace(tabHtml)) {
+                    lastTabHtmls[resolved.slotKey] = tabHtml;
+                    changedTabKeys.push(resolved.paneName);
+                    continue;
+                }
+            }
+
+            // Keyed v2 Requests Virtualizer in-place row updater (`requests-virtualizer.ts`)
+            if ((resolved.slotKey === 'gm' || resolved.slotKey === 'requests') && requestsTabCtrl && pane.querySelector?.('.req-tab-root[data-requests-tab="v2"]')) {
+                const staging = document.createElement('div');
+                staging.innerHTML = tabHtml;
+                const island = parseRequestsIslandFromRoot(staging);
+                if (island) {
+                    requestsTabCtrl.updateRows(island.rows, {
+                        privacyMasked: isAccountMasked(),
+                        copyRegister: currentCopyRegister,
+                        usePatterns: currentA11yPatterns,
+                        tariffs: island.tariffs,
+                    });
+                    lastTabHtmls[resolved.slotKey] = tabHtml;
+                    changedTabKeys.push(resolved.paneName);
+                    continue;
+                }
+            }
 
             const isPricingSlot = resolved.slotKey === 'pricing';
             const isProfileSlot = resolved.slotKey === 'profile';
@@ -4339,9 +4879,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             privacyRemaskState = '';
             privacyOpSeq++;
         }
-        if (changedTabKeys.indexOf('models') >= 0) {
+        if (changedTabKeys.indexOf('models') >= 0 || changedTabKeys.indexOf('quotas') >= 0) {
             armAgyCooldownButtonTimer();
         }
+        ensureV2TabControllersMounted();
 
         // Patch masthead context controls without disrupting an open <select> dropdown.
         const nextMasthead = typeof tabs.mastheadControls === 'string'
@@ -4375,15 +4916,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         }
 
-        // Patch Native Ambient HUD without losing expanded state
+        // Patch Native Ambient HUD in place without losing chip focus or expanded microdrawer state
         const nextNativeHud = typeof tabs.nativeHud === 'string'
             ? tabs.nativeHud
             : (typeof msg.nativeHud === 'string' ? msg.nativeHud : null);
         if (nextNativeHud !== null && nextNativeHud !== lastNativeHudHtml) {
             const hudHostEl = byId('nativeHudHost');
             if (hudHostEl) {
-                hudHostEl.innerHTML = nextNativeHud;
-                hudHostEl.setAttribute('data-hud-enabled', nextNativeHud.trim() ? 'true' : 'false');
+                patchNativeHudInPlace(hudHostEl, nextNativeHud);
                 lastNativeHudHtml = nextNativeHud;
                 applyNativeHudExpanded(getNativeHudExpanded());
                 syncNativeHudVisibility();
@@ -4538,6 +5078,42 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 fb.style.opacity = '1';
                 scheduleTimeout(() => { fb.style.opacity = '0'; }, 2000);
             }
+        } else if (msg && msg.command === 'ctxtextResult') {
+            const reqId = typeof msg.requestId === 'number' ? msg.requestId : -1;
+            const pending = pendingCtxtextResolvers.get(reqId);
+            if (pending) {
+                pendingCtxtextResolvers.delete(reqId);
+                if (msg.ok && msg.result && !isAccountMasked()) {
+                    const r = msg.result as Record<string, unknown>;
+                    const summaries = Array.isArray(r.mcpSummary)
+                        ? (r.mcpSummary as Array<{ enabled?: boolean }>)
+                        : null;
+                    pending({
+                        itemId: String(r.title || reqId),
+                        title: typeof r.title === 'string' ? r.title : 'Context Item',
+                        partitionKey: 'system',
+                        tokens: 0,
+                        shareOfLimitPct: 0,
+                        redactedText: typeof r.pageText === 'string' ? r.pageText : undefined,
+                        pageIndex: typeof r.pageIndex === 'number' ? r.pageIndex : 0,
+                        mcpMetadata: summaries
+                            ? {
+                                  serverCount: summaries.length,
+                                  enabledServerCount: summaries.filter((s) => s && s.enabled !== false).length,
+                                  declaredToolCount: typeof r.declaredToolCount === 'number' ? r.declaredToolCount : summaries.length,
+                                  rawBytes: typeof r.rawBytes === 'number' ? r.rawBytes : 0,
+                                  estSchemaTokens: typeof r.estSchemaTokens === 'number' ? r.estSchemaTokens : 0,
+                                  sourceKind: typeof r.metadataLabel === 'string' && r.metadataLabel ? r.metadataLabel : 'mcp_config.json',
+                              }
+                            : null,
+                        transientImageDataUri: typeof r.dataUri === 'string' ? r.dataUri : null,
+                        transientImageBytes: typeof r.byteLength === 'number' ? r.byteLength : null,
+                        privacyMasked: isAccountMasked(),
+                    });
+                } else {
+                    pending(null);
+                }
+            }
         } else if (msg && msg.command === 'updateTabs') {
             if (msg.snapshot && msg.snapshot === lastHandledSnapshotRef) { return; }
             if (msg.snapshot) { lastHandledSnapshotRef = msg.snapshot; }
@@ -4595,6 +5171,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (!isMounted) { return; }
         isMounted = false;
         hideRichTip(true);
+        try { contextTabCtrl?.dispose(); contextTabCtrl = null; } catch { /* ignore */ }
+        try { requestsTabCtrl?.dispose(); requestsTabCtrl = null; } catch { /* ignore */ }
+        try { singlePopoverMgr?.dispose(); singlePopoverMgr = null; } catch { /* ignore */ }
+        try { persistentDrawer?.dispose(); persistentDrawer = null; } catch { /* ignore */ }
+        try { systemThemeCtrl?.dispose(); systemThemeCtrl = null; } catch { /* ignore */ }
         if (_eocObserver) {
             try { _eocObserver.disconnect(); } catch { /* ignore */ }
             _eocObserver = null;
@@ -4626,6 +5207,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             viewLang: currentViewLang,
             privacyMasked: isAccountMasked(),
             mounted: isMounted,
+            drawerOpen: persistentDrawer?.isOpen() ?? false,
+            effectiveTheme: currentEffectiveTheme,
         }),
     };
     win.__ACM_WEBVIEW_CLIENT__ = handle;

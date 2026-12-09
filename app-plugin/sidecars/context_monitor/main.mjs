@@ -9,11 +9,13 @@
  *   1. Antigravity App Sidecar mode (`ANTIGRAVITY_SIDECAR_WEB_PORT`,
  *      `ANTIGRAVITY_LS_ADDRESS`, and `ANTIGRAVITY_CSRF_TOKEN` set):
  *      imports `sidecar_sdk` (auto-injected by Antigravity) and serves:
- *        - GET  /             -> AUX_PANE side panel UI
- *        - GET  /full         -> SIDEBAR full-pane UI
+ *        - GET  / (`AUX_PANE`) and /full (`SIDEBAR`) -> 200 full dashboard HTML
+ *          bootstrapped with a single-use per-panel launch nonce (`pendingLaunchNonces`,
+ *          `MAX_PENDING_LAUNCH_NONCES = 32`, 60s TTL) for isolated `(sessionId, boundWindowId)`
+ *          multi-window panel sessions.
  *        - GET  /api/health   -> health metadata
- *        - GET  /api/snapshot -> ETag-diffed telemetry snapshot
- *        - POST /api/action   -> UI action dispatcher
+ *        - GET  /api/snapshot -> per-panel ETag-validated telemetry snapshot
+ *        - POST /api/action   -> per-panel UI actions & single-use `exchangeLaunchNonce`
  *   2. Explicit Standalone loopback HTTP mode (`--standalone-port=<port|0>`):
  *      binds strictly to `127.0.0.1` with a freshly generated 256-bit single-use
  *      bootstrap pairing contract (`standaloneAuth`) for local debugging and
@@ -84,7 +86,7 @@ export function readPluginVersion(baseDir = __dirname) {
             return parsed.version.trim();
         }
     }
-    return '1.18.3';
+    return '2.0.0';
 }
 
 /**
@@ -350,71 +352,90 @@ function formatUsage() {
     ].join('\n');
 }
 
+export function registerSdkRoutes(app, Response, handler) {
+    for (const [routePath, view] of [['/', 'aux'], ['/full', 'sidebar']]) {
+        app.page(routePath, async () => {
+            const rendered = await handler.renderPage(view, routePath, undefined, 'sdk');
+            return new Response(rendered.body, {
+                contentType: rendered.contentType,
+                status: rendered.status,
+                headers: rendered.headers,
+            });
+        });
+    }
+    const json = (body, status, extraHeaders = {}) => new Response(JSON.stringify(body), {
+        contentType: 'application/json; charset=utf-8',
+        status,
+        headers: { 'Cache-Control': 'no-store', ...extraHeaders },
+    });
+    app.api('/api/health', () => json(handler.getHealth(), 200), 'GET');
+    app.api('/api/snapshot', async (data = {}) => {
+        const payload = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+        const resolved = handler.resolveSdkRequestSubject(payload);
+        if (!resolved.ok) {
+            return json({ ok: false, error: resolved.error }, resolved.status);
+        }
+        const query = {};
+        for (const [key, value] of Object.entries(payload)) {
+            if (key === 'sdkSession' || key === 'sdkSessionToken') { continue; }
+            if (typeof value === 'string') {
+                query[key] = value;
+            } else if (typeof value === 'number' || typeof value === 'boolean') {
+                query[key] = String(value);
+            } else if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
+                query[key] = value;
+            }
+        }
+        const ifNoneMatch = typeof payload.ifNoneMatch === 'string'
+            ? payload.ifNoneMatch
+            : (typeof payload.etag === 'string' ? payload.etag : undefined);
+        const res = await handler.handleSnapshotQuery(query, ifNoneMatch, {
+            transport: 'sdk',
+            authScope: 'sdk',
+            subject: resolved.subject,
+        });
+        if (res.body === null) {
+            return json({ ok: false, error: 'Verified panel session required' }, res.status);
+        }
+        return json(res.body, res.status, res.headers);
+    }, 'GET');
+    app.api('/api/action', async (data = {}) => {
+        const payload = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+        if (payload.command === 'exchangeLaunchNonce') {
+            const exchanged = await handler.handleActionPayload(payload, {
+                transport: 'sdk',
+                authScope: 'sdk',
+            });
+            return json(exchanged.body, exchanged.status);
+        }
+        const resolved = handler.resolveSdkRequestSubject(payload);
+        if (!resolved.ok) {
+            return json({ ok: false, error: resolved.error }, resolved.status);
+        }
+        const cleanPayload = { ...payload };
+        delete cleanPayload.sdkSession;
+        delete cleanPayload.sdkSessionToken;
+        const res = await handler.handleActionPayload(cleanPayload, {
+            transport: 'sdk',
+            authScope: 'sdk',
+            subject: resolved.subject,
+        });
+        return json(res.body, res.status);
+    }, 'POST');
+}
+
 async function startSidecarMode(serverMod, provider, version, buildId) {
     const { SidecarApp, Response } = await import('sidecar_sdk');
     const app = new SidecarApp();
-    const handler = serverMod.createSidecarHandler(provider, {
-        version,
-        isSidecarEnv: true,
-        buildId,
-    });
-
-    app.page('/', async () => {
-        const rendered = await handler.renderPage('aux', '/', undefined, 'sdk', true);
-        return new Response(rendered.body, {
-            contentType: rendered.contentType,
-            status: rendered.status,
-            headers: rendered.headers,
-        });
-    });
-
-    app.page('/full', async () => {
-        const rendered = await handler.renderPage('sidebar', '/full', undefined, 'sdk', true);
-        return new Response(rendered.body, {
-            contentType: rendered.contentType,
-            status: rendered.status,
-            headers: rendered.headers,
-        });
-    });
-
-    app.api('/api/health', () => handler.getHealth(), 'GET');
-
-    app.api('/api/snapshot', async (data) => {
-        const result = await handler.handleSnapshotQuery(data || {}, undefined, {
-            transport: 'sdk',
-            authScope: 'sdk',
-            authSubject: 'sdk',
-        });
-        if (result.status === 304) {
-            return new Response('', {
-                contentType: 'application/json; charset=utf-8',
-                status: 304,
-                headers: result.headers,
-            });
-        }
-        return new Response(JSON.stringify(result.body), {
-            contentType: 'application/json; charset=utf-8',
-            status: result.status,
-            headers: result.headers,
-        });
-    }, 'GET');
-
-    app.api('/api/action', async (data) => {
-        const result = await handler.handleActionPayload(data, {
-            transport: 'sdk',
-            authScope: 'sdk',
-            authSubject: 'sdk',
-        });
-        return new Response(JSON.stringify(result.body), {
-            contentType: 'application/json; charset=utf-8',
-            status: result.status,
-        });
-    }, 'POST');
+    const handler = serverMod.createSidecarHandler(provider, { version, isSidecarEnv: true, buildId });
+    registerSdkRoutes(app, Response, handler);
+    const stopInstance = handler.publishInstance(Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT));
 
     let shuttingDown = false;
     const shutdown = async () => {
         if (shuttingDown) { return; }
         shuttingDown = true;
+        stopInstance();
         try { await provider.dispose?.(); } catch { /* ignore */ }
         try { await app.close(); } catch { /* ignore */ }
         process.exit(0);
@@ -422,7 +443,7 @@ async function startSidecarMode(serverMod, provider, version, buildId) {
     process.once('SIGINT', () => { void shutdown(); });
     process.once('SIGTERM', () => { void shutdown(); });
 
-    await app.run();
+    try { await app.run(); } catch (error) { if (!shuttingDown) { stopInstance(); } throw error; }
 }
 
 const STANDALONE_BOOTSTRAP_TTL_MS = 60_000;
@@ -494,6 +515,7 @@ async function startStandaloneMode(serverMod, provider, version, port, printUrl,
         host: '127.0.0.1',
         version,
         buildId,
+        publishInstance: true,
         // Clean private one-time bootstrap pairing contract enforced by sidecar-server:
         // long-lived bearer/API credentials are NEVER printed to stdout, stderr, or URLs.
         standaloneAuth: {

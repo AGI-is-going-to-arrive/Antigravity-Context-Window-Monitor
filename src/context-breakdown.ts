@@ -1125,13 +1125,57 @@ function attributeSteps(
     return { byCategory, items, totalTokens };
 }
 
-/** Legacy hubs omit completion status on a finished checkpoint. */
-export function isFullCompactionCheckpoint(step: Record<string, unknown>): boolean {
-    const type = typeof step.type === 'string' ? step.type.toUpperCase() : '';
+/** Legacy hubs omit completion status on a finished checkpoint; D07 vetoes explicit false/intentOnly flags and enforces integer 10*post <= 7*pre when pre/post token counts are present. */
+export function isFullCompactionCheckpoint(step: Record<string, unknown>, eventIndex = 0): boolean {
+    const rawType = typeof step.type === 'string' ? step.type.trim().toUpperCase() : '';
     const payload = asRecord(step.checkpoint);
-    return !!payload && type.includes('CHECKPOINT')
-        && (step.status === undefined || step.status === 'CORTEX_STEP_STATUS_DONE')
-        && payload.intentOnly !== true;
+    if (rawType && !rawType.includes('CHECKPOINT')) {
+        return false;
+    }
+    if (
+        step.completed === false
+        || step.isCompactionCompleted === false
+        || step.intentOnly === true
+        || step.checkpointIntentOnly === true
+        || payload?.completed === false
+        || payload?.isCompactionCompleted === false
+        || payload?.intentOnly === true
+        || payload?.checkpointIntentOnly === true
+    ) {
+        return false;
+    }
+    if (
+        step.status !== undefined
+        && step.status !== 'CORTEX_STEP_STATUS_DONE'
+        && step.status !== 'COMPLETED'
+        && step.status !== 'DONE'
+        && step.status !== 'STATUS_DONE'
+    ) {
+        return false;
+    }
+
+    const isMarkedComplete = step.completed === true
+        || step.isCompactionCompleted === true
+        || payload?.completed === true
+        || payload?.isCompactionCompleted === true;
+
+    const rawPre = step.preCompactionTokens ?? step.beforeTokens ?? step.preTokens
+        ?? payload?.preCompactionTokens ?? payload?.beforeTokens ?? payload?.preTokens ?? null;
+    const rawPost = step.postCompactionTokens ?? step.afterTokens ?? step.postTokens
+        ?? payload?.postCompactionTokens ?? payload?.afterTokens ?? payload?.postTokens ?? null;
+    const preTok = typeof rawPre === 'number' && Number.isFinite(rawPre) && rawPre > 0 ? Math.floor(rawPre) : null;
+    const postTok = typeof rawPost === 'number' && Number.isFinite(rawPost) && rawPost >= 0 ? Math.floor(rawPost) : null;
+
+    if (preTok !== null && postTok !== null) {
+        return 10 * postTok <= 7 * preTok;
+    }
+    if (eventIndex === 0 && isMarkedComplete) {
+        return true;
+    }
+    if (isMarkedComplete && preTok === null && postTok !== null && postTok > 0) {
+        return true;
+    }
+    return payload !== null && rawType.includes('CHECKPOINT');
 }
 
 function detectCompactionCheckpoints(

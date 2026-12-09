@@ -43,6 +43,269 @@ import {
 } from './models';
 import type { LedgerSettledEntry, LedgerAccountBucket } from './daily-ledger';
 
+export type PricingCostBasis = 'with_cache' | 'uncached_list';
+
+export const OFFICIAL_NANO_BANANA_3_PRICING_URL = 'https://ai.google.dev/gemini-api/docs/pricing#gemini-nano-banana-3';
+export const OFFICIAL_GEMINI_31_FLASH_IMAGE_PRICING_URL = 'https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-image';
+
+/**
+ * Resolves the official Gemini API image pricing documentation URL.
+ * Defaults to Nano Banana 3 (`#gemini-nano-banana-3`) unless `imageModelIds`
+ * exclusively references legacy `MODEL_PLACEHOLDER_M21` / `gemini-3.1-flash-image`.
+ */
+export function resolveOfficialImagePricingUrl(imageModelIds?: readonly string[]): string {
+    if (Array.isArray(imageModelIds) && imageModelIds.length > 0) {
+        const allLegacyM21 = imageModelIds.every(raw => {
+            const clean = (raw || '').trim();
+            if (!clean) { return false; }
+            const resolved = resolveModelId(clean) || clean;
+            return clean === 'MODEL_PLACEHOLDER_M21'
+                || clean === 'gemini-3.1-flash-image'
+                || resolved === 'MODEL_PLACEHOLDER_M21'
+                || resolved === 'gemini-3.1-flash-image';
+        });
+        if (allLegacyM21) {
+            return OFFICIAL_GEMINI_31_FLASH_IMAGE_PRICING_URL;
+        }
+    }
+    return OFFICIAL_NANO_BANANA_3_PRICING_URL;
+}
+
+export interface CacheVsUncachedSummary {
+    basis: PricingCostBasis;
+    hasPriced: boolean;
+    hasUnpriced: boolean;
+    allNoEvidence: boolean;
+    allUnpriced: boolean;
+    costWithCacheUsd: number | null;
+    costWithoutCacheUsd: number | null;
+    shownCostUsd: number | null;
+    savedUsd: number | null;
+    netSavingsPct: number | null;
+    isNetCacheWriteSurcharge: boolean;
+    surchargePct: number;
+    effectiveDisplay: string;
+    uncachedDisplay: string;
+    shownDisplay: string;
+    deltaDisplay: string;
+}
+
+export function computeCacheVsUncachedSummary(
+    rows: readonly (ModelCostRow & { cacheWriteTokens?: number; cacheWriteCost?: number })[],
+    options: {
+        currency?: CurrencyInput;
+        costBasis?: PricingCostBasis;
+        hasUnmeteredImageUsage?: boolean;
+    } = {},
+): CacheVsUncachedSummary {
+    const basis: PricingCostBasis = options.costBasis ?? 'with_cache';
+    const currencyCfg = resolveCurrencyConfig(options.currency ?? 'USD');
+    let hasPriced = false;
+    let hasUnpriced = Boolean(options.hasUnmeteredImageUsage);
+    let anyEvidence = false;
+    let effSum = 0;
+    let listSum = 0;
+
+    for (const r of rows) {
+        const rowTokens = (r.inputTokens || 0)
+            + (r.outputTokens || 0)
+            + (r.cacheTokens || 0)
+            + (r.thinkingTokens || 0)
+            + (r.cacheWriteTokens || 0);
+        if (rowTokens > 0 || (r.totalCost || 0) > 0) {
+            anyEvidence = true;
+        }
+        if (!r.pricing) {
+            if (rowTokens > 0) {
+                hasUnpriced = true;
+            }
+            continue;
+        }
+        if (rowTokens <= 0 && (r.totalCost || 0) <= 0) {
+            continue;
+        }
+        hasPriced = true;
+        const rowEff = Math.max(0, Number(r.totalCost) || 0);
+        effSum += rowEff;
+        if (r.costBreakdownUnavailable) {
+            listSum += rowEff;
+        } else {
+            const promptTokens = (r.inputTokens || 0) + (r.cacheTokens || 0) + (r.cacheWriteTokens || 0);
+            const uncachedPromptCost = (promptTokens * r.pricing.input) / 1_000_000;
+            listSum += uncachedPromptCost + (r.outputCost || 0) + (r.thinkingCost || 0);
+        }
+    }
+
+    const allNoEvidence = !anyEvidence && !hasPriced && !hasUnpriced;
+    const allUnpriced = !hasPriced && hasUnpriced;
+
+    if (allNoEvidence || (!hasPriced && !hasUnpriced)) {
+        return {
+            basis,
+            hasPriced: false,
+            hasUnpriced: false,
+            allNoEvidence: true,
+            allUnpriced: false,
+            costWithCacheUsd: null,
+            costWithoutCacheUsd: null,
+            shownCostUsd: null,
+            savedUsd: null,
+            netSavingsPct: null,
+            isNetCacheWriteSurcharge: false,
+            surchargePct: 0,
+            effectiveDisplay: '—',
+            uncachedDisplay: '—',
+            shownDisplay: '—',
+            deltaDisplay: '—',
+        };
+    }
+
+    if (allUnpriced) {
+        const unpricedLabel = tBi('Unpriced', '未定价');
+        return {
+            basis,
+            hasPriced: false,
+            hasUnpriced: true,
+            allNoEvidence: false,
+            allUnpriced: true,
+            costWithCacheUsd: null,
+            costWithoutCacheUsd: null,
+            shownCostUsd: null,
+            savedUsd: null,
+            netSavingsPct: null,
+            isNetCacheWriteSurcharge: false,
+            surchargePct: 0,
+            effectiveDisplay: unpricedLabel,
+            uncachedDisplay: unpricedLabel,
+            shownDisplay: unpricedLabel,
+            deltaDisplay: '—',
+        };
+    }
+
+    const effClean = Number(effSum.toFixed(8));
+    const listClean = Number(listSum.toFixed(8));
+    const shownUsd = basis === 'uncached_list' ? listClean : effClean;
+    const savedUsd = Number((listClean - effClean).toFixed(8));
+    const isNetCacheWriteSurcharge = effClean > listClean + 1e-12 && listClean > 0;
+    const netSavingsPct = listClean > 0 ? ((listClean - effClean) / listClean) * 100 : 0;
+    const surchargePct = isNetCacheWriteSurcharge ? ((effClean - listClean) / listClean) * 100 : 0;
+
+    const effectiveDisplay = `${formatCurrencyAmount(effClean, currencyCfg, { mode: 'standard' })}${hasUnpriced ? '+' : ''}`;
+    const uncachedDisplay = `${formatCurrencyAmount(listClean, currencyCfg, { mode: 'standard' })}${hasUnpriced ? '+' : ''}`;
+    const shownDisplay = basis === 'uncached_list' ? uncachedDisplay : effectiveDisplay;
+
+    let deltaDisplay = '—';
+    if (isNetCacheWriteSurcharge) {
+        const surchargeAmt = formatCurrencyAmount(Math.abs(savedUsd), currencyCfg, {
+            mode: Math.abs(savedUsd) < 0.1 ? 'call' : 'standard',
+        });
+        deltaDisplay = tBi(
+            `Net cache write +${surchargePct.toFixed(1)}% (+${surchargeAmt})`,
+            `缓存写入净投入 +${surchargePct.toFixed(1)}% (+${surchargeAmt})`,
+        );
+    } else if (listClean > 0) {
+        const savedAmt = formatCurrencyAmount(Math.max(0, savedUsd), currencyCfg, { mode: 'standard' });
+        const pctStr = savedUsd > 1e-12 ? netSavingsPct.toFixed(1) : '0.0';
+        deltaDisplay = tBi(
+            `Cache saved ${savedAmt} (${pctStr}%)`,
+            `缓存净省 ${savedAmt} (${pctStr}%)`,
+        );
+    }
+
+    return {
+        basis,
+        hasPriced: true,
+        hasUnpriced,
+        allNoEvidence: false,
+        allUnpriced: false,
+        costWithCacheUsd: effClean,
+        costWithoutCacheUsd: listClean,
+        shownCostUsd: shownUsd,
+        savedUsd,
+        netSavingsPct,
+        isNetCacheWriteSurcharge,
+        surchargePct,
+        effectiveDisplay,
+        uncachedDisplay,
+        shownDisplay,
+        deltaDisplay,
+    };
+}
+
+export function buildCustomTariffModalHtml(
+    modelKey: string,
+    custom: Record<string, ModelPricing> = {},
+    options: { mode?: OrchestratorPricingMode } = {},
+): string {
+    const mode = options.mode ?? getOrchestratorPricingMode();
+    const detail = resolvePricingDetail(modelKey, custom, { orchestratorPricingMode: mode });
+    const existing = custom[modelKey];
+    const displayName = normalizeModelDisplayName(modelKey) || modelKey;
+    const fields: Array<{ key: keyof ModelPricing | 'cacheWrite5m' | 'cacheWrite1h'; en: string; zh: string; val: string; ph: string }> = [
+        {
+            key: 'input',
+            en: 'Input ($ / 1M)',
+            zh: '新输入 ($ / 百万)',
+            val: existing?.input !== undefined ? String(existing.input) : '',
+            ph: detail.pricing ? String(detail.pricing.input) : tBi('Leave blank for unpriced', '留空保持未定价'),
+        },
+        {
+            key: 'cacheRead',
+            en: 'Cache Read ($ / 1M)',
+            zh: '缓存读取 ($ / 百万)',
+            val: existing?.cacheRead !== undefined ? String(existing.cacheRead) : '',
+            ph: detail.pricing ? String(detail.pricing.cacheRead) : tBi('Leave blank for unpriced', '留空保持未定价'),
+        },
+        {
+            key: 'cacheWrite5m',
+            en: 'Cache Write 5m ($ / 1M)',
+            zh: '5m 缓存写入 ($ / 百万)',
+            val: (existing as (ModelPricing & { cacheWrite5m?: number }) | undefined)?.cacheWrite5m !== undefined
+                ? String((existing as ModelPricing & { cacheWrite5m?: number }).cacheWrite5m)
+                : (existing?.cacheWrite !== undefined ? String(existing.cacheWrite) : ''),
+            ph: detail.pricing?.cacheWrite !== undefined ? String(detail.pricing.cacheWrite) : tBi('Leave blank for default', '留空保持默认'),
+        },
+        {
+            key: 'cacheWrite1h',
+            en: 'Cache Write 1h ($ / 1M)',
+            zh: '1h 缓存写入 ($ / 百万)',
+            val: (existing as (ModelPricing & { cacheWrite1h?: number }) | undefined)?.cacheWrite1h !== undefined
+                ? String((existing as ModelPricing & { cacheWrite1h?: number }).cacheWrite1h)
+                : '',
+            ph: tBi('Leave blank for default', '留空保持默认'),
+        },
+        {
+            key: 'output',
+            en: 'Output ($ / 1M)',
+            zh: '输出 ($ / 百万)',
+            val: existing?.output !== undefined ? String(existing.output) : '',
+            ph: detail.pricing ? String(detail.pricing.output) : tBi('Leave blank for unpriced', '留空保持未定价'),
+        },
+        {
+            key: 'thinking',
+            en: 'Thinking ($ / 1M)',
+            zh: '思考 ($ / 百万)',
+            val: existing?.thinking !== undefined ? String(existing.thinking) : '',
+            ph: detail.pricing ? String(detail.pricing.thinking) : tBi('Leave blank for output rate', '留空同输出费率'),
+        },
+    ];
+
+    const inputsHtml = fields.map(f => `<label class="prc-modal-field">
+        <span class="prc-edit-field-label">${tBiHtml(f.en, f.zh)}</span>
+        <input type="number" step="any" min="0" class="prc-edit-input" data-tariff-model="${esc(modelKey)}" data-tariff-field="${esc(String(f.key))}" value="${esc(f.val)}" placeholder="${esc(f.ph)}" aria-label="${esc(`${displayName} ${tBi(f.en, f.zh)}`)}" />
+    </label>`).join('');
+
+    return `<div class="prc-tariff-modal" id="customTariffDialog" role="dialog" aria-modal="true" aria-labelledby="customTariffDialogTitle" data-tariff-target="${esc(modelKey)}">
+        <h3 id="customTariffDialogTitle">${tBiHtml(`Custom 1× API Tariff — ${displayName}`, `自定义 1× 接口单价 — ${displayName}`)}</h3>
+        <p class="cost-note">${tBiHtml('Blank fields preserve built-in defaults or unpriced audit status — blank is never coerced to $0.00.', '留空字段将保留内置默认单价或未定价审计状态，绝不会按 $0.00 免费计入。')}</p>
+        <div class="prc-modal-grid">${inputsHtml}</div>
+        <div class="prc-edit-actions">
+            <button type="button" class="prc-btn" id="priceDialogCancelBtn">${tBiHtml('Cancel', '取消')}</button>
+            <button type="button" class="prc-btn prc-btn-primary" id="priceDialogSaveBtn">${tBiHtml('Save Tariff', '保存单价')}</button>
+        </div>
+    </div>`;
+}
+
 export interface PricingTabOptions {
     /** Recorded ledger day for settled usage without individual call times. */
     ledgerDateKey?: string;
@@ -54,6 +317,12 @@ export interface PricingTabOptions {
     customFxRate?: number | null;
     /** Currency code to which `customFxRate` is bound (mismatched rates are rejected per D5). */
     customFxCurrency?: CurrencyCode | string | null;
+    /** Optional detected image-generation model IDs (defaults link to Nano Banana 3 `#gemini-nano-banana-3`; uses `#gemini-3.1-flash-image` only when exclusively M21). */
+    imageModelIds?: readonly string[];
+    /** Optional v2 pricing basis toggle (`'with_cache'` default vs `'uncached_list'`). */
+    costBasis?: PricingCostBasis;
+    /** Optional copy register (`'plain'` default vs `'technical'`). */
+    copyRegister?: 'plain' | 'technical';
 }
 
 function resolvePricingTabCurrency(options?: PricingTabOptions): CurrencyInput {
@@ -118,10 +387,11 @@ export function buildPricingTabContent(
     parts.push(buildActiveOrchestratorPricingCard(options?.orchestratorSettings, custom, mode));
 
     if (hasUnmeteredImageUsage) {
+        const imagePricingUrl = resolveOfficialImagePricingUrl(options?.imageModelIds);
         parts.push(`<section class="card image-cost-unavailable"><h2>${tBiHtml('Image generation costs', '图片生成费用')}</h2><p>${tBiHtml(
             'Image generation was detected, but the IDE did not report separate image token or credit usage. The amounts below are known subtotals and exclude image-generation fees; image generation is not free.',
             '已检测到图片生成，但 IDE 未上报图片独立的 Token 或积分用量。下方金额为已知小计，未计入图片生成费用，不代表生图免费。',
-        )}</p><a data-action="openExternalUrl" data-url="https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-image" href="https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-image" target="_blank" rel="noopener noreferrer">${tBiHtml('Official image pricing reference', '官方图片价格参考')}</a></section>`);
+        )}</p><a data-action="openExternalUrl" data-url="${esc(imagePricingUrl)}" href="${esc(imagePricingUrl)}" target="_blank" rel="noopener noreferrer">${tBiHtml('Official image pricing reference', '官方图片价格参考')}</a></section>`);
     }
 
     const mergedRowsMap = new Map<string, ModelCostRow>();
@@ -279,7 +549,7 @@ export function buildPricingTabContent(
         const fullTotal = activeGrandTotal + pendingArchiveCost;
         const merged = store.getMerged();
         parts.push(
-            buildCostPanel(rows, fullTotal, summary, ledgerSettled, todayLedgerActive, hasUnmeteredImageUsage, currency),
+            buildCostPanel(rows, fullTotal, summary, ledgerSettled, todayLedgerActive, hasUnmeteredImageUsage, currency, options?.costBasis ?? 'with_cache'),
             buildEditablePricingTable(calledModelKeys, merged, custom, mode),
         );
     } else {
@@ -1511,17 +1781,27 @@ function buildCostPanel(
     todayLedgerActive?: LedgerAccountBucket[],
     hasUnmeteredImageUsage = false,
     currency: CurrencyInput = 'USD',
+    costBasis: PricingCostBasis = 'with_cache',
 ): string {
     const priced = rows.filter(r => r.pricing);
     const unpriced = rows.filter(r => !r.pricing);
     if (priced.length === 0 && unpriced.length === 0 && grandTotal <= 0) { return ''; }
 
+    const basisSummary = computeCacheVsUncachedSummary(rows, {
+        currency,
+        costBasis,
+        hasUnmeteredImageUsage,
+    });
+    const effectiveGrandTotal = costBasis === 'uncached_list' && basisSummary.costWithoutCacheUsd !== null
+        ? basisSummary.costWithoutCacheUsd
+        : grandTotal;
+
     const topModel = priced.length > 0 ? priced[0] : null;
     const totalCalls = (todayLedgerActive ? todayLedgerActive.reduce((s, e) => s + (e.totalCalls || 0), 0) : (summary?.totalCalls || 0))
         + (ledgerSettled ? ledgerSettled.reduce((s, e) => s + (e.totalCalls || 0), 0) : 0);
-    const avgPerCall = totalCalls > 0 ? grandTotal / totalCalls : 0;
+    const avgPerCall = totalCalls > 0 ? effectiveGrandTotal / totalCalls : 0;
     const isPartial = unpriced.length > 0 || hasUnmeteredImageUsage;
-    const allUnavailable = unpriced.length > 0 && priced.length === 0 && grandTotal <= 0;
+    const allUnavailable = (unpriced.length > 0 && priced.length === 0 && grandTotal <= 0) || basisSummary.allNoEvidence;
 
     let totalCacheSavedUsd = 0;
     let totalThinkingCostUsd = 0;
@@ -1536,13 +1816,19 @@ function buildCostPanel(
 
     const resolvedCurrency = resolveCurrencyConfig(currency);
     let html = `<h2 class="act-section-title"><span>${tBiHtml('Cost Analysis', '费用分析')}</span></h2>`;
-    html += `<div class="cost-panel" data-currency="${esc(resolvedCurrency.preset.code)}" data-currency-symbol="${esc(resolvedCurrency.preset.symbol)}" data-fx-rate="${esc(String(resolvedCurrency.ratePerUsd))}" data-fx-custom="${resolvedCurrency.isCustomRate ? 'true' : 'false'}">`;
+    html += `<div class="cost-panel" data-cost-basis="${costBasis}" data-currency="${esc(resolvedCurrency.preset.code)}" data-currency-symbol="${esc(resolvedCurrency.preset.symbol)}" data-fx-rate="${esc(String(resolvedCurrency.ratePerUsd))}" data-fx-custom="${resolvedCurrency.isCustomRate ? 'true' : 'false'}">`;
+    html += `<div class="prc-orch-toggle" role="group" aria-label="${esc(tBi('Pricing basis', '计价口径切换'))}" style="margin-bottom:10px;">
+        <button type="button" class="prc-orch-toggle-btn${costBasis === 'with_cache' ? ' is-active' : ''}" data-up="effective" aria-pressed="${costBasis === 'with_cache' ? 'true' : 'false'}">${tBiHtml('Est. Cost (w/ Cache)', '实际参考花费')} (${esc(basisSummary.effectiveDisplay)})</button>
+        <button type="button" class="prc-orch-toggle-btn${costBasis === 'uncached_list' ? ' is-active' : ''}" data-up="raw" aria-pressed="${costBasis === 'uncached_list' ? 'true' : 'false'}">${tBiHtml('Uncached List', '无缓存列表原价')} (${esc(basisSummary.uncachedDisplay)})</button>
+    </div>`;
 
     // ── Summary chips (inline, compact, frozen #acmRichTipPopover) ──
     html += '<div class="cost-chips">';
-    const totalLabel = allUnavailable
-        ? `<span>${tBiHtml('Not available', '暂无法估算')}</span>`
-        : `<span>${esc(fmtCost(grandTotal, currency))}${isPartial ? ` · ${tBiHtml('Partial total', '已知小计')}` : ''}</span>`;
+    const totalLabel = basisSummary.allNoEvidence
+        ? '<span>—</span>'
+        : allUnavailable
+            ? `<span>${tBiHtml('Not available', '暂无法估算')}</span>`
+            : `<span>${esc(fmtCost(effectiveGrandTotal, currency))}${isPartial ? `+ · ${tBiHtml('Partial total', '已知小计')}` : ''}</span>`;
     const totalTip = allUnavailable
         ? richTipAttrs(
             'prc-cost-chip-total',
@@ -1606,7 +1892,18 @@ function buildCostPanel(
         html += `<span class="cost-chip" ${avgTip} tabindex="0"><span>${esc(fmtCost(avgPerCall, currency))} ${tBiHtml('per call', '每次')}</span></span>`;
     }
     const totalSavedLabel = fmtSavedMagnitude(totalCacheSavedUsd, currency);
-    if (totalSavedLabel) {
+    if (basisSummary.isNetCacheWriteSurcharge) {
+        const surchargeTip = richTipAttrs(
+            'prc-cost-chip-surcharge',
+            tBi('Net Cache Write Investment', '缓存写入净投入'),
+            tBi(
+                'Cache-write fees (5m 1.25× / 1h 2.0×) exceeded cache-read discounts in this window, resulting in a net cache write investment above uncached list price.',
+                '当前窗口内缓存写入费用（5m 1.25× / 1h 2.0×）高于缓存读取折扣，导致含缓存实际花费略高于无缓存列表原价。',
+            ),
+            tBi('Signed delta: shown honestly as Net cache write +X%, never negative savings', '有符号差额：诚实显示为「缓存写入净投入 +X%」，绝不渲染负号节省'),
+        );
+        html += `<span class="cost-chip cost-chip-surcharge" data-cache-net-write="true" ${surchargeTip} tabindex="0"><span>${esc(basisSummary.deltaDisplay)}</span></span>`;
+    } else if (totalSavedLabel) {
         const savedTip = richTipAttrs(
             'prc-cost-chip-saved',
             tBi('Prompt Cache Savings', '提示词缓存节省'),
@@ -2048,7 +2345,7 @@ function renderPricingEditorSection(
     const resetLine = isDefaultTable
         ? tBiHtml('Clear all fields in a row to remove its override. Missing prices are not zero prices.', '清空一行全部字段可移除该自定义价格；缺失价格不代表免费。')
         : tBiHtml('Reset restores built-in default prices. Clear all fields in a row to remove its override. Missing prices are not zero prices.', '“恢复默认”将还原内置价格。清空一行全部字段可移除该自定义价格；缺失价格不代表免费。');
-    html += `</div><div class="prc-edit-actions"><button class="prc-btn prc-btn-primary" id="pricingSaveBtn"><span>${tBiHtml('Save Prices', '保存价格')}</span></button><button class="prc-btn" id="pricingResetBtn"><span>${tBiHtml('Reset to Default', '恢复默认')}</span></button><span class="prc-feedback" id="pricingFeedback"></span></div>`;
+    html += `</div><div class="prc-edit-actions"><button type="button" class="prc-btn prc-btn-primary" id="pricingSaveBtn"><span>${tBiHtml('Save Prices', '保存价格')}</span></button><button type="button" class="prc-btn" id="pricingResetBtn"><span>${tBiHtml('Reset to Default', '恢复默认')}</span></button><span class="prc-feedback" id="pricingFeedback"></span></div>`;
     html += `<div class="prc-info-bar">${PRC_INFO_SVG}<div class="prc-info-bar-body"><ul><li>${tBiHtml('Edit prices above and click Save. Changes persist across sessions.', '编辑上方价格后点击“保存”，修改跨会话持久化。')}</li><li>${resetLine}</li>${orchestratorPricingNote(mode)}${neonPricingNote()}${hydrogenPricingNote()}${carbonPricingNote()}${argonPricingNote()}<li>${tBiHtml('Built-in cache-write rates use the 5-minute TTL. Cache creation is excluded from cost estimates because the available telemetry cannot reliably identify creation tokens or the 1-hour TTL.', '内置缓存写入价格采用 5 分钟有效期。遥测无法可靠区分缓存创建 tokens 及 1 小时有效期，因此费用估算暂不计入缓存创建。')}</li><li>${tBiHtml('Default prices last updated:', '默认价格最后更新：')} <span class="prc-info-date">${PRICING_LAST_UPDATED}</span></li></ul></div></div></div>`;
     return html;
 }

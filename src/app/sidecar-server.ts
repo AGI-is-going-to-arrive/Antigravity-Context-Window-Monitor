@@ -10,9 +10,31 @@
 
 import * as crypto from 'crypto';
 import * as http from 'http';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { processStartTime, publishRuntimeInstance, sidecarDataDirectory } from '../core/runtime-instance';
 import { isLanguage, tBi, tBiHtml, type Language } from '../i18n-core';
 import type * as net from 'net';
 import { getRuntimeVersion, resolveRuntimeBuildId } from '../core/version';
+import {
+    actionSubject,
+    computeSnapshotRepresentationKey,
+    inPanelScope,
+    isSidecarSubject,
+    projectionWindowId,
+    snapshotDimensions,
+    type SidecarSubject,
+} from './sidecar-types';
+
+export {
+    actionSubject,
+    computeSnapshotRepresentationKey,
+    inPanelScope,
+    isSidecarSubject,
+    projectionWindowId,
+    snapshotDimensions,
+    type SidecarSubject,
+};
 import {
     generateSessionToken,
     parseOverlayConversationId,
@@ -37,7 +59,10 @@ export const MAX_OVERLAY_ACTION_BODY_BYTES = 16 * 1024;
 export const MAX_PAIR_BODY_BYTES = 4 * 1024;
 export const DEFAULT_SIDECAR_VERSION = getRuntimeVersion();
 export const DEFAULT_STANDALONE_PAIRING_TTL_MS = 60_000;
+export const MAX_PENDING_LAUNCH_NONCES = 32;
 export const MAX_STANDALONE_SESSIONS = 16;
+export const MAX_SDK_SESSIONS = 64;
+export const STANDALONE_SESSION_COOKIE_NAME = 'acm_standalone_session';
 export const MAX_PAIRING_FAILURES = 5;
 export const MAX_WORKSPACE_URIS = 64;
 export const MAX_WORKSPACE_URI_LENGTH = 4096;
@@ -46,6 +71,10 @@ const LOOPBACK_BIND_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const LOOPBACK_URL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 export type SidecarAuthScope = 'sdk' | 'standalone' | 'cdp';
+
+function isPanelScope(scope: SidecarAuthScope): scope is 'sdk' | 'standalone' {
+    return scope === 'sdk' || scope === 'standalone';
+}
 
 export type CdpAllowedOverlayCommand =
     | 'openPanel'
@@ -219,16 +248,18 @@ export interface SidecarRequestContext {
     transport?: 'http' | 'sdk';
     /** Effective capability scope for the request. */
     authScope?: SidecarAuthScope;
-    /** Opaque authorized subject identifier included in ETag validators. */
-    authSubject?: string;
+    subject?: SidecarSubject;
+    clientActive?: boolean;
 }
 
 export interface SnapshotValidatorContext {
     authScope: SidecarAuthScope;
-    authSubject: string;
+    subject: SidecarSubject;
     viewMode: SidecarViewMode;
     effectiveLanguage: string;
     includeHtml: boolean;
+    includeTabs?: boolean;
+    copyRegister?: 'plain' | 'technical';
 }
 
 export interface RenderedPageResult {
@@ -264,7 +295,7 @@ export interface SidecarOverlayActionResult {
 }
 
 export interface SidecarHandler {
-    renderPage(viewMode: SidecarViewMode, rawUrl?: string, windowId?: string, authScope?: SidecarAuthScope, privacyMasked?: boolean): Promise<RenderedPageResult>;
+    renderPage(viewMode: SidecarViewMode, rawUrl?: string, subject?: SidecarSubject, authScope?: SidecarAuthScope, privacyMasked?: boolean): Promise<RenderedPageResult>;
     handleSnapshotQuery(
         query: Record<string, string | string[] | undefined>,
         ifNoneMatch?: string,
@@ -283,12 +314,32 @@ export interface SidecarHandler {
     getOverlayBridgeToken(): string;
     setOverlayAllowedOrigin(origin: string | undefined): void;
     setBoundPort(port: number): void;
+    publishInstance(port: number, dir?: string): () => void;
+    /** Single-use launch nonce registration for multi-window SDK & standalone sessions (`MAX_PENDING_LAUNCH_NONCES = 32`, 60s TTL). */
+    mintLaunchNonce(options?: {
+        scope?: 'sdk' | 'standalone';
+        windowHint?: string;
+        ttlMs?: number;
+    }): {
+        nonce: string;
+        nonceSha256: string;
+        expiresAtMs: number;
+        windowHint: string;
+        scope: 'sdk' | 'standalone';
+    };
+    /** Resolve an SDK panel `SidecarSubject` from `sidecar_sdk` request data (`sdkSession` / `sdkSessionToken` or default view subject). */
+    resolveSdkRequestSubject(
+        payload?: Record<string, unknown>,
+        fallbackViewMode?: SidecarViewMode,
+    ): { ok: true; subject: SidecarSubject } | { ok: false; status: 403; error: string };
     getBootstrapPairing(): StandaloneBootstrapPairing | undefined;
     getHealth(): SidecarHealthResponse & { pairingRequired?: boolean };
     handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>;
 }
 
 export interface StandaloneServerOptions {
+    runtimeDataDir?: string;
+    publishInstance?: boolean;
     buildId?: string;
     port?: number;
     host?: string;
@@ -308,8 +359,15 @@ export interface StandaloneServerHandle {
     overlayBridgeToken: string;
     /** Single-use bootstrap pairing contract (kept strictly in-process; never logged/printed). */
     bootstrapPairing?: StandaloneBootstrapPairing;
-    /** Relative pairing exchange endpoint path (`/api/auth/pair`; `/api/pair` is also accepted). */
+    /** Relative pairing exchange endpoint path (`/api/auth/pair`; `/api/pair` and `/api/session/exchange` are also accepted). */
     pairingEndpoint?: string;
+    /** Mint an additional single-use launch nonce for multi-window standalone testing (`POST /api/session/exchange`). */
+    mintLaunchNonce(options?: { windowHint?: string; ttlMs?: number }): {
+        nonce: string;
+        nonceSha256: string;
+        expiresAtMs: number;
+        windowHint: string;
+    };
     close(): Promise<void>;
 }
 
@@ -393,22 +451,13 @@ export function computeSnapshotValidatorEtag(
     snapshot: SidecarSnapshotPayload,
     context: SnapshotValidatorContext,
 ): string {
-    const snapshotHash = computeSnapshotHash(snapshot);
-    const privacyMasked = extractPrivacyMasked(snapshot);
-    const dataRevision = extractDataRevision(snapshot);
-    const effectiveLanguage = context.effectiveLanguage || (typeof snapshot.language === 'string' ? snapshot.language : '');
-    const validatorInput = {
-        v: 2,
-        authScope: context.authScope,
-        authSubject: context.authSubject,
-        viewMode: context.viewMode,
-        effectiveLanguage,
-        privacyMasked,
-        includeHtml: context.includeHtml,
-        dataRevision,
-        snapshotHash,
-    };
-    return crypto.createHash('sha256').update(stableStringify(validatorInput)).digest('hex').slice(0, 32);
+    const repKey = computeSnapshotRepresentationKey({
+        stateRevision: 0, dataRevision: extractDataRevision(snapshot), selectionRevision: 0, selectedAccountKey: '', effectivePollIntervalMs: 0,
+        ...snapshot[snapshotDimensions], subject: context.subject, authScope: context.authScope, viewMode: context.viewMode,
+        language: context.effectiveLanguage || snapshot.language || '', privacyMasked: extractPrivacyMasked(snapshot) ?? true,
+        includeHtml: context.includeHtml, includeTabs: context.includeTabs ?? true, copyRegister: context.copyRegister ?? 'plain',
+    });
+    return crypto.createHash('sha256').update(`${repKey}|${computeSnapshotHash(snapshot)}`).digest('hex').slice(0, 24);
 }
 
 function normalizeEtag(raw: string | undefined): string {
@@ -436,7 +485,6 @@ function matchesClientEtag(
     }
     const trimmed = ifNoneMatch.trim();
     if (!trimmed) { return false; }
-    if (trimmed === '*') { return true; }
     const parts = trimmed.split(',');
     for (const part of parts) {
         if (normalizeEtag(part) === currentHash) {
@@ -626,13 +674,15 @@ export function renderStandalonePairingShellHtml(
     version = DEFAULT_SIDECAR_VERSION,
     language: Language = 'en',
 ): string {
-    const safeEndpoint = exchangeEndpoint === '/api/pair' ? '/api/pair' : '/api/auth/pair';
+    const safeEndpoint = exchangeEndpoint === '/api/pair'
+        ? '/api/pair'
+        : (exchangeEndpoint === '/api/session/exchange' ? '/api/session/exchange' : '/api/auth/pair');
     const safeVersion = String(version || DEFAULT_SIDECAR_VERSION).replace(/[^0-9A-Za-z._+-]/g, '');
     const label = (en: string, zh: string) => tBi(en, zh, ' / ', language);
     const visible = (en: string, zh: string) => tBiHtml(en, zh, ' / ', language);
     const pairFail = JSON.stringify(label('Pairing failed', '配对失败'));
     const sessErr = JSON.stringify(label('Session unavailable', '会话不可用'));
-    return `<!DOCTYPE html><html lang="${language === 'zh' ? 'zh-CN' : 'en'}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Context Monitor — ${label('Pair session', '会话配对')}</title><style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0D1014;color:#F2F4F8;display:flex;align-items:center;justify-content:center;min-height:100vh}.acm-pair-card{width:min(420px,calc(100vw - 32px));border:1px solid #232A35;border-radius:12px;padding:24px;background:#14181F;box-sizing:border-box}.acm-pair-card h1{margin:0 0 8px;font-size:17px}.acm-pair-card p{margin:0 0 16px;font-size:13px;color:#8C98A9;line-height:1.5}.acm-pair-card input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #2C3544;background:#0D1014;color:#F2F4F8;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;margin-bottom:12px}.acm-pair-card button{width:100%;padding:10px 14px;border-radius:8px;border:0;background:#2258B5;color:#fff;font-weight:600;font-size:13px;cursor:pointer}.acm-pair-status{margin-top:12px;font-size:12px;min-height:18px;color:#F87171}</style></head><body data-acm-surface="app-sidecar" data-acm-view="${viewMode}" data-acm-paired="false"><main class="acm-pair-card" id="acmPairingShell"><h1>Antigravity Context Monitor</h1><p>${visible('Enter the single-use code from your private pairing file to open the dashboard.', '请输入私有配对文件中的一次性配对码以打开面板。')} (v${safeVersion})</p><form id="acmPairingForm" autocomplete="off"><label for="acmPairingCodeInput" style="display:block;font-size:12px;margin-bottom:6px;color:#C2CAD6">${visible('One-time pairing code', '一次性配对码')}</label><input id="acmPairingCodeInput" name="pairingCode" type="password" autocomplete="off" spellcheck="false" required /><button type="submit" id="acmPairingSubmit">${visible('Pair browser session', '配对此浏览器会话')}</button><div class="acm-pair-status" id="acmPairingStatus" role="status" aria-live="polite"></div></form></main><script>(function(){var f=document.getElementById('acmPairingForm'),i=document.getElementById('acmPairingCodeInput'),s=document.getElementById('acmPairingStatus'),k='acm_standalone_session';if(!f||!i)return;async function o(t){var r=await fetch(location.pathname+location.search,{mode:'same-origin',redirect:'error',credentials:'omit',headers:{'X-Monitor-Session':t}});if(!r.ok){if(r.status===401)sessionStorage.removeItem(k);throw new Error(${sessErr}+' (HTTP '+r.status+')')}var h=await r.text();document.open();document.write(h);document.close()}function e(x){if(s)s.textContent=x&&x.message?x.message:${pairFail}}try{var p=sessionStorage.getItem(k);if(p)o(p).catch(e)}catch(_){}f.addEventListener('submit',function(ev){ev.preventDefault();var c=(i.value||'').trim();if(!c)return;if(s)s.textContent='';window.fetch(${JSON.stringify(safeEndpoint)},{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({pairingCode:c})}).then(function(r){if(!r.ok)throw new Error(${pairFail}+' (HTTP '+r.status+')');return r.json()}).then(function(d){i.value='';sessionStorage.setItem(k,d.sessionToken);return o(d.sessionToken)}).catch(e)})})();</script></body></html>`;
+    return `<!DOCTYPE html><html lang="${language === 'zh' ? 'zh-CN' : 'en'}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Context Monitor — ${label('Pair session', '会话配对')}</title><style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0D1014;color:#F2F4F8;display:flex;align-items:center;justify-content:center;min-height:100vh}.acm-pair-card{width:min(420px,calc(100vw - 32px));border:1px solid #232A35;border-radius:12px;padding:24px;background:#14181F;box-sizing:border-box}.acm-pair-card h1{margin:0 0 8px;font-size:17px}.acm-pair-card p{margin:0 0 16px;font-size:13px;color:#8C98A9;line-height:1.5}.acm-pair-card input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #2C3544;background:#0D1014;color:#F2F4F8;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;margin-bottom:12px}.acm-pair-card button{width:100%;padding:10px 14px;border-radius:8px;border:0;background:#2258B5;color:#fff;font-weight:600;font-size:13px;cursor:pointer}.acm-pair-status{margin-top:12px;font-size:12px;min-height:18px;color:#F87171}</style></head><body data-acm-surface="app-sidecar" data-acm-view="${viewMode}" data-acm-paired="false"><main class="acm-pair-card" id="acmPairingShell"><h1>Antigravity Context Monitor</h1><p>${visible('Enter the single-use code from your private pairing file to open the dashboard.', '请输入私有配对文件中的一次性配对码以打开面板。')} (v${safeVersion})</p><form id="acmPairingForm" autocomplete="off"><label for="acmPairingCodeInput" style="display:block;font-size:12px;margin-bottom:6px;color:#C2CAD6">${visible('One-time pairing code', '一次性配对码')}</label><input id="acmPairingCodeInput" name="pairingCode" type="password" autocomplete="off" spellcheck="false" required /><button type="submit" id="acmPairingSubmit">${visible('Pair browser session', '配对此浏览器会话')}</button><div class="acm-pair-status" id="acmPairingStatus" role="status" aria-live="polite"></div></form></main><script>(function(){var f=document.getElementById('acmPairingForm'),i=document.getElementById('acmPairingCodeInput'),s=document.getElementById('acmPairingStatus'),k='acm_standalone_session';if(!f||!i)return;async function o(t){var h=t?{'X-Monitor-Session':t}:{};var r=await fetch(location.pathname+location.search,{mode:'same-origin',redirect:'error',credentials:'same-origin',headers:h});if(!r.ok){if(r.status===401||r.status===403)try{sessionStorage.removeItem(k)}catch(_){}throw new Error(${sessErr}+' (HTTP '+r.status+')')}var tx=await r.text();document.open();document.write(tx);document.close()}function e(x){if(s)s.textContent=x&&x.message?x.message:${pairFail}}try{var u=new URL(location.href),n=(u.searchParams.get('nonce')||'').trim();if(n){u.searchParams.delete('nonce');if(history&&history.replaceState)history.replaceState(null,'',u.pathname+(u.search||'')+(u.hash||''));window.fetch('/api/session/exchange',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({nonce:n})}).then(function(r){if(!r.ok)throw new Error(${pairFail}+' (HTTP '+r.status+')');return r.json()}).then(function(d){try{if(d&&d.sessionToken)sessionStorage.setItem(k,d.sessionToken)}catch(_){}return o(d&&d.sessionToken)}).catch(e);return}}catch(_){}try{var p=sessionStorage.getItem(k);if(p)o(p).catch(e)}catch(_){}f.addEventListener('submit',function(ev){ev.preventDefault();var c=(i.value||'').trim();if(!c)return;if(s)s.textContent='';window.fetch(${JSON.stringify(safeEndpoint)},{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({pairingCode:c,nonce:c})}).then(function(r){if(!r.ok)throw new Error(${pairFail}+' (HTTP '+r.status+')');return r.json()}).then(function(d){i.value='';try{sessionStorage.setItem(k,d.sessionToken)}catch(_){}return o(d.sessionToken)}).catch(e)})})();</script></body></html>`;
 }
 
 function sanitizeInlineStyleTagContent(css: string): string {
@@ -802,10 +852,41 @@ function sendJson(
 }
 
 interface StandaloneSessionRecord {
-    id: string;
+    subject: SidecarSubject;
     tokenHash: Buffer;
     createdAtMs: number;
     scope: 'standalone';
+    cookieEnabled: boolean;
+}
+
+interface SdkPanelSessionRecord {
+    subject: SidecarSubject;
+    tokenHash: Buffer;
+    createdAtMs: number;
+}
+
+interface PendingLaunchNonceRecord {
+    nonceSha256: string;
+    expiresAtMs: number;
+    scope: 'sdk' | 'standalone';
+    windowHint: string;
+    isBootstrap?: boolean;
+}
+
+function readCookieToken(cookieHeader: string | string[] | undefined, cookieName: string): string {
+    const raw = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : (typeof cookieHeader === 'string' ? cookieHeader : '');
+    if (!raw) { return ''; }
+    for (const part of raw.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq <= 0) { continue; }
+        const name = part.slice(0, eq).trim();
+        if (name !== cookieName) { continue; }
+        const value = part.slice(eq + 1).trim();
+        if (value && !/[\s;,"\x00-\x1f]/.test(value)) {
+            return value;
+        }
+    }
+    return '';
 }
 
 function sanitizeActionRequest(
@@ -936,18 +1017,28 @@ export function createSidecarHandler(
     options: SidecarHandlerOptions = {},
 ): SidecarHandler {
     const startedAtMs = Date.now();
+    const instanceId = crypto.randomUUID();
+    const pairedPrincipal = crypto.randomUUID();
+    const sdkPrincipal = `sdk-host-${instanceId}`;
     const version = options.version || provider.version || DEFAULT_SIDECAR_VERSION;
     const isSidecarEnv = options.isSidecarEnv ?? Boolean(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
     const buildId = resolveRuntimeBuildId({ explicitBuildId: options.buildId, explicitVersion: version });
     const cachedThemeCss = getThemeAdapterStyles();
-    const cachedBridgeJs = getHostBridgeScript(options.hostBridgeOptions);
+    const bridgeFor = (subject: SidecarSubject, extraOpts?: Partial<HostBridgeOptions>) => getHostBridgeScript({
+        ...options.hostBridgeOptions,
+        ...extraOpts,
+        boundWindowId: subject.boundWindowId,
+        storageKey: `${options.hostBridgeOptions?.storageKey ?? 'acm_panel'}:${projectionWindowId(subject)}`,
+    });
     const fallbackOverlayToken = options.overlayBridge?.token && options.overlayBridge.token.length >= 32
         ? options.overlayBridge.token
         : generateSessionToken();
     let explicitAllowedOrigin = options.overlayBridge?.allowedOrigin;
     let boundPort = typeof options.boundPort === 'number' && options.boundPort > 0 ? options.boundPort : 0;
 
-    // Standalone one-time pairing & in-memory session store (fail-closed by default outside SDK).
+    // Multi-window single-use pendingLaunchNonces (`MAX_PENDING_LAUNCH_NONCES = 32`, 60s TTL)
+    // backing both Antigravity App `sidecar_sdk` panels (`sdk-aux-*` vs `sdk-sidebar-*`)
+    // and standalone loopback HTTP (`POST /api/session/exchange` + legacy `/api/auth/pair`).
     const nowFn = options.standaloneAuth?.now ?? (() => Date.now());
     const requirePairing = !isSidecarEnv && (options.standaloneAuth?.requirePairing ?? true);
     const unpairedShellOnly = requirePairing && (options.standaloneAuth?.unpairedShellOnly ?? true);
@@ -956,12 +1047,235 @@ export function createSidecarHandler(
             ? { ...options.standaloneAuth.bootstrapPairing }
             : createDefaultBootstrapPairing(nowFn()))
         : undefined;
-    const expectedPairingSha256 = bootstrapPairing
-        ? (bootstrapPairing.codeSha256 || sha256Hex(bootstrapPairing.code))
-        : '';
-    let pairingUsed = false;
-    let pairingFailedAttempts = 0;
+    const pendingLaunchNonces = new Map<string, PendingLaunchNonceRecord>();
+    let standaloneFailedAttempts = 0;
     const activeSessions = new Map<string, StandaloneSessionRecord>();
+    const sdkSessions = new Map<string, SdkPanelSessionRecord>();
+    const defaultSdkAuxSubject = inPanelScope({
+        verifiedPrincipalId: sdkPrincipal,
+        sessionId: `sdk-default-aux-${instanceId.slice(0, 8)}`,
+        boundWindowId: 'sdk-aux-default',
+    }, 'sdk');
+    const defaultSdkSidebarSubject = inPanelScope({
+        verifiedPrincipalId: sdkPrincipal,
+        sessionId: `sdk-default-sidebar-${instanceId.slice(0, 8)}`,
+        boundWindowId: 'sdk-sidebar-default',
+    }, 'sdk');
+
+    function pruneExpiredLaunchNonces(nowMs: number): void {
+        for (const [key, entry] of pendingLaunchNonces.entries()) {
+            if (nowMs > entry.expiresAtMs) {
+                pendingLaunchNonces.delete(key);
+                if (entry.isBootstrap && bootstrapPairing) {
+                    bootstrapPairing.code = '';
+                }
+            }
+        }
+    }
+
+    function registerLaunchNonceRecord(record: PendingLaunchNonceRecord): void {
+        pruneExpiredLaunchNonces(nowFn());
+        while (pendingLaunchNonces.size >= MAX_PENDING_LAUNCH_NONCES) {
+            const oldestKey = pendingLaunchNonces.keys().next().value;
+            if (oldestKey === undefined) { break; }
+            const evicted = pendingLaunchNonces.get(oldestKey);
+            pendingLaunchNonces.delete(oldestKey);
+            if (evicted?.isBootstrap && bootstrapPairing) {
+                bootstrapPairing.code = '';
+            }
+        }
+        pendingLaunchNonces.set(record.nonceSha256, record);
+    }
+
+    function mintLaunchNonce(mintOpts: {
+        scope?: 'sdk' | 'standalone';
+        windowHint?: string;
+        ttlMs?: number;
+    } = {}): {
+        nonce: string;
+        nonceSha256: string;
+        expiresAtMs: number;
+        windowHint: string;
+        scope: 'sdk' | 'standalone';
+    } {
+        const nowMs = nowFn();
+        const scope: 'sdk' | 'standalone' = mintOpts.scope ?? (isSidecarEnv ? 'sdk' : 'standalone');
+        const ttlMs = typeof mintOpts.ttlMs === 'number' && Number.isFinite(mintOpts.ttlMs) && mintOpts.ttlMs > 0
+            ? Math.round(mintOpts.ttlMs)
+            : DEFAULT_STANDALONE_PAIRING_TTL_MS;
+        const defaultHint = scope === 'sdk'
+            ? `sdk-aux-${crypto.randomUUID()}`
+            : `win-${crypto.randomUUID()}`;
+        const windowHint = sanitizeOptionalId(mintOpts.windowHint, 128) || defaultHint;
+        const nonce = crypto.randomBytes(32).toString('hex');
+        const nonceSha256 = sha256Hex(nonce);
+        const expiresAtMs = nowMs + ttlMs;
+        registerLaunchNonceRecord({
+            nonceSha256,
+            expiresAtMs,
+            scope,
+            windowHint,
+        });
+        return { nonce, nonceSha256, expiresAtMs, windowHint, scope };
+    }
+
+    if (bootstrapPairing) {
+        const bootHash = bootstrapPairing.codeSha256 || sha256Hex(bootstrapPairing.code);
+        if (bootHash) {
+            pendingLaunchNonces.set(bootHash, {
+                nonceSha256: bootHash,
+                expiresAtMs: bootstrapPairing.expiresAtMs,
+                scope: 'standalone',
+                windowHint: `win-${crypto.randomUUID()}`,
+                isBootstrap: true,
+            });
+        }
+    }
+
+    function consumeLaunchNonce(
+        candidateCode: string,
+        expectedScope: 'sdk' | 'standalone',
+    ): { ok: true; entry: PendingLaunchNonceRecord; nowMs: number } | { ok: false; nowMs: number } {
+        const nowMs = nowFn();
+        pruneExpiredLaunchNonces(nowMs);
+        const candidateSha256 = sha256Hex(candidateCode);
+        let matchedKey: string | null = null;
+        let matchedEntry: PendingLaunchNonceRecord | null = null;
+        for (const [key, entry] of pendingLaunchNonces.entries()) {
+            if (entry.scope !== expectedScope) { continue; }
+            if (nowMs <= entry.expiresAtMs && constantTimeHexEquals(candidateSha256, entry.nonceSha256)) {
+                matchedKey = key;
+                matchedEntry = entry;
+            }
+        }
+        if (!matchedKey || !matchedEntry) {
+            if (expectedScope === 'standalone') {
+                const hasActiveStandaloneNonces = Array.from(pendingLaunchNonces.values()).some(
+                    entry => entry.scope === 'standalone' && nowMs <= entry.expiresAtMs,
+                );
+                if (hasActiveStandaloneNonces) {
+                    standaloneFailedAttempts += 1;
+                    if (standaloneFailedAttempts >= MAX_PAIRING_FAILURES) {
+                        let burnedBootstrap = false;
+                        for (const [key, entry] of pendingLaunchNonces.entries()) {
+                            if (entry.scope === 'standalone') {
+                                if (entry.isBootstrap) { burnedBootstrap = true; }
+                                pendingLaunchNonces.delete(key);
+                            }
+                        }
+                        if (burnedBootstrap && bootstrapPairing) {
+                            bootstrapPairing.code = '';
+                            try { options.standaloneAuth?.onPairingConsumed?.(); } catch { /* ignore */ }
+                        }
+                    }
+                }
+            }
+            return { ok: false, nowMs };
+        }
+
+        // Single-use burn BEFORE issuing session credentials so replays fail deterministically.
+        pendingLaunchNonces.delete(matchedKey);
+        if (matchedEntry.isBootstrap && bootstrapPairing) {
+            bootstrapPairing.code = '';
+            try { options.standaloneAuth?.onPairingConsumed?.(); } catch { /* ignore */ }
+        }
+        return { ok: true, entry: matchedEntry, nowMs };
+    }
+
+    function exchangeSdkLaunchNonce(record: Record<string, unknown>): { status: number; body: SidecarActionHttpBody } {
+        const rawNonce = typeof record.launchNonce === 'string'
+            ? record.launchNonce
+            : (typeof record.nonce === 'string' ? record.nonce : (typeof record.code === 'string' ? record.code : ''));
+        const candidate = rawNonce.trim();
+        if (!candidate) {
+            return { status: 403, body: { ok: false, statusCode: 403, error: 'Missing panel launch nonce' } };
+        }
+        const consumed = consumeLaunchNonce(candidate, 'sdk');
+        if (!consumed.ok) {
+            return { status: 403, body: { ok: false, statusCode: 403, error: 'Invalid, expired, or already used panel launch nonce' } };
+        }
+        const sessionToken = crypto.randomBytes(32).toString('hex');
+        const sessionId = `sdk-sess-${crypto.randomBytes(8).toString('hex')}`;
+        if (sdkSessions.size >= MAX_SDK_SESSIONS) {
+            const oldestKey = sdkSessions.keys().next().value;
+            if (oldestKey !== undefined) {
+                sdkSessions.delete(oldestKey);
+            }
+        }
+        const subject = inPanelScope({
+            verifiedPrincipalId: sdkPrincipal,
+            sessionId,
+            boundWindowId: consumed.entry.windowHint,
+        }, 'sdk');
+        sdkSessions.set(sessionId, {
+            subject,
+            tokenHash: sha256Buf(sessionToken),
+            createdAtMs: consumed.nowMs,
+        });
+        return {
+            status: 200,
+            body: {
+                ok: true,
+                result: {
+                    paired: true,
+                    sessionId,
+                    boundWindowId: subject.boundWindowId,
+                    sessionToken,
+                },
+            },
+        };
+    }
+
+    function resolveSdkRequestSubject(
+        payload: Record<string, unknown> = {},
+        fallbackViewMode: SidecarViewMode = 'aux',
+    ): { ok: true; subject: SidecarSubject } | { ok: false; status: 403; error: string } {
+        const rawToken = typeof payload.sdkSessionToken === 'string'
+            ? payload.sdkSessionToken
+            : (typeof payload.sdkSession === 'string' ? payload.sdkSession : undefined);
+        if (rawToken !== undefined) {
+            const trimmedToken = rawToken.trim();
+            if (!trimmedToken) {
+                return { ok: false, status: 403, error: 'Invalid SDK panel session token' };
+            }
+            const candHash = sha256Buf(trimmedToken);
+            let matched: SdkPanelSessionRecord | null = null;
+            for (const rec of sdkSessions.values()) {
+                if (rec.tokenHash.length === candHash.length && crypto.timingSafeEqual(rec.tokenHash, candHash)) {
+                    matched = rec;
+                }
+            }
+            if (!matched) {
+                return { ok: false, status: 403, error: 'Invalid or expired SDK panel session token' };
+            }
+            if (payload.windowId !== undefined && payload.windowId !== matched.subject.boundWindowId) {
+                return { ok: false, status: 403, error: 'SDK panel window scope mismatch' };
+            }
+            return { ok: true, subject: matched.subject };
+        }
+        if (payload.windowId !== undefined) {
+            const explicitWin = sanitizeOptionalId(payload.windowId, 128);
+            if (!explicitWin) {
+                return { ok: false, status: 403, error: 'Invalid SDK panel window identifier' };
+            }
+            return {
+                ok: true,
+                subject: inPanelScope({
+                    verifiedPrincipalId: sdkPrincipal,
+                    sessionId: `sdk-win-${sha256Hex(explicitWin).slice(0, 16)}`,
+                    boundWindowId: explicitWin,
+                }, 'sdk'),
+            };
+        }
+        const rawView = typeof payload.viewMode === 'string'
+            ? payload.viewMode
+            : (typeof payload.view === 'string' ? payload.view : undefined);
+        const view = parseViewMode(rawView, fallbackViewMode);
+        return {
+            ok: true,
+            subject: view === 'sidebar' ? defaultSdkSidebarSubject : defaultSdkAuxSubject,
+        };
+    }
 
     function setBoundPort(port: number): void {
         if (Number.isSafeInteger(port) && port > 0 && port <= 65535) {
@@ -1044,13 +1358,13 @@ export function createSidecarHandler(
 
     function authenticateStandaloneHttp(req: http.IncomingMessage): {
         authenticated: boolean;
-        sessionId: string;
-        authMethod: 'none' | 'bearer' | 'header';
+        subject?: SidecarSubject;
+        authMethod: 'none' | 'bearer' | 'header' | 'cookie';
     } {
         if (!requirePairing) {
-            return { authenticated: true, sessionId: isSidecarEnv ? 'sdk' : 'standalone-open', authMethod: 'none' };
+            return { authenticated: false, authMethod: 'none' };
         }
-        const candidates: Array<{ token: string; method: 'bearer' | 'header' }> = [];
+        const candidates: Array<{ token: string; method: 'bearer' | 'header' | 'cookie' }> = [];
 
         const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
         if (/^Bearer\s+\S+$/i.test(authHeader)) {
@@ -1063,28 +1377,65 @@ export function createSidecarHandler(
         if (sessionHdr) {
             candidates.push({ token: sessionHdr, method: 'header' });
         }
+        const cookieToken = readCookieToken(req.headers.cookie, STANDALONE_SESSION_COOKIE_NAME);
+        if (cookieToken) {
+            candidates.push({ token: cookieToken, method: 'cookie' });
+        }
         for (const cand of candidates) {
             const candHash = sha256Buf(cand.token);
             for (const rec of activeSessions.values()) {
+                if (cand.method === 'cookie' && !rec.cookieEnabled) {
+                    continue;
+                }
                 if (rec.tokenHash.length === candHash.length && crypto.timingSafeEqual(rec.tokenHash, candHash)) {
-                    return { authenticated: true, sessionId: rec.id, authMethod: cand.method };
+                    return { authenticated: true, subject: rec.subject, authMethod: cand.method };
                 }
             }
         }
-        return { authenticated: false, sessionId: '', authMethod: 'none' };
+        return { authenticated: false, authMethod: 'none' };
     }
 
     async function renderPage(
         viewMode: SidecarViewMode,
         rawUrl = '/',
-        windowId?: string,
-        authScope?: SidecarAuthScope,
+        verifiedSubject?: SidecarSubject,
+        authScope: SidecarAuthScope = isSidecarEnv ? 'sdk' : 'standalone',
         privacyMasked?: boolean,
     ): Promise<RenderedPageResult> {
+        let effectiveSubject: SidecarSubject;
+        let bridgeLaunchNonce: string | undefined;
+        if (authScope === 'sdk' && !isSidecarSubject(verifiedSubject)) {
+            // Antigravity App Sidecar SDK (`GET /` AUX_PANE and `GET /full` SIDEBAR):
+            // Mint a single-use per-panel launch nonce (`sdk-aux-<uuid>` vs `sdk-sidebar-<uuid>`)
+            // exchanged on panel boot for an isolated `(sessionId, boundWindowId)` SidecarSubject.
+            const windowHint = viewMode === 'sidebar'
+                ? `sdk-sidebar-${crypto.randomUUID()}`
+                : `sdk-aux-${crypto.randomUUID()}`;
+            const minted = mintLaunchNonce({ scope: 'sdk', windowHint });
+            bridgeLaunchNonce = minted.nonce;
+            effectiveSubject = inPanelScope({
+                verifiedPrincipalId: sdkPrincipal,
+                sessionId: `sdk-boot-${minted.nonceSha256.slice(0, 16)}`,
+                boundWindowId: minted.windowHint,
+            }, 'sdk');
+        } else if (!isPanelScope(authScope) || !isSidecarSubject(verifiedSubject)) {
+            return {
+                status: 403,
+                contentType: 'text/plain; charset=utf-8',
+                headers: { 'Cache-Control': 'no-store' },
+                body: 'Verified panel session required / 需要已验证的面板会话',
+            };
+        } else {
+            effectiveSubject = inPanelScope(verifiedSubject, authScope);
+        }
+        const subject = effectiveSubject;
+        const windowId = projectionWindowId(subject);
         const parsedUrl = new URL(rawUrl, 'http://127.0.0.1');
         const rawLang = parsedUrl.searchParams.get('lang') || undefined;
         const lang = (rawLang === 'en' || rawLang === 'zh' || rawLang === 'both') ? rawLang : undefined;
-        const effectiveMasked = typeof privacyMasked === 'boolean' ? privacyMasked : (!windowId ? true : undefined);
+        const effectiveMasked = typeof privacyMasked === 'boolean'
+            ? privacyMasked
+            : (bridgeLaunchNonce ? true : (!windowId ? true : undefined));
         // GET / and /full are strictly read-only projections: NEVER forward conversationId or workspaceUris from URL.
         const ctx: SidecarRenderContext = {
             viewMode,
@@ -1101,7 +1452,10 @@ export function createSidecarHandler(
             isSidecarEnv,
             viewMode,
             themeAdapterCss: cachedThemeCss,
-            hostBridgeScript: cachedBridgeJs,
+            hostBridgeScript: bridgeFor(subject, {
+                viewMode,
+                ...(bridgeLaunchNonce ? { launchNonce: bridgeLaunchNonce } : {}),
+            }),
         });
         return {
             status: 200,
@@ -1121,18 +1475,22 @@ export function createSidecarHandler(
     ): Promise<{ status: number; headers: Record<string, string>; body: SidecarSnapshotHttpBody }> {
         const transport = requestCtx.transport ?? (isSidecarEnv ? 'sdk' : 'http');
         const authScope: SidecarAuthScope = requestCtx.authScope ?? (isSidecarEnv ? 'sdk' : 'standalone');
-        const authSubject = requestCtx.authSubject ?? (authScope === 'sdk' ? 'sdk' : 'standalone');
+        if (!isPanelScope(authScope) || !isSidecarSubject(requestCtx.subject) || (query.windowId !== undefined && query.windowId !== requestCtx.subject.boundWindowId)) {
+            return { status: 403, headers: { 'Cache-Control': 'no-store' }, body: null };
+        }
+        const subject = inPanelScope(requestCtx.subject, authScope);
 
-        const queryEtag = firstString(query.etag);
+        const queryEtag = firstString(query.etag) || firstString(query.ifNoneMatch);
         const clientEtag = normalizeEtag(queryEtag || ifNoneMatch);
         const rawView = firstString(query.viewMode) || firstString(query.view);
         const viewMode = parseViewMode(rawView, isSidecarEnv ? 'aux' : 'standalone');
         const rawLang = firstString(query.lang);
         const lang = (rawLang === 'en' || rawLang === 'zh' || rawLang === 'both') ? rawLang : undefined;
         const includeHtml = firstString(query.includeHtml) === 'true' || firstString(query.includeHtml) === '1';
-        const rawActive = firstString(query.active);
-        const userActive = rawActive === '1' || rawActive === 'true';
-        const windowId = sanitizeOptionalId(firstString(query.windowId));
+        const includeTabs = !['false', '0'].includes(firstString(query.includeTabs) ?? '');
+        const copyRegister = firstString(query.copyRegister) === 'technical' ? 'technical' : 'plain';
+        const forceMask = ['true', '1'].includes(firstString(query.privacyMasked) ?? '');
+        const windowId = projectionWindowId(subject);
 
         // Strictly read-only GET /api/snapshot contract:
         // NEVER extract or forward conversationId, workspaceUris, pinnedConversationId,
@@ -1143,29 +1501,34 @@ export function createSidecarHandler(
             windowId?: string;
             authScope?: SidecarAuthScope;
         } = {
+            subject, includeTabs, copyRegister,
+            ...(forceMask ? { privacyMasked: true } : {}),
             ...(clientEtag ? { etag: clientEtag } : {}),
             viewMode,
             ...(lang ? { lang } : {}),
             ...(includeHtml ? { includeHtml: true } : {}),
             ...(windowId ? { windowId } : {}),
-            ...(userActive ? { userActive: true } : {}),
+            ...(transport === 'http' && requestCtx.clientActive === true ? { userActive: true } : {}),
             authScope,
         };
 
         const providerSnapshot = await provider.getSnapshot(snapshotQuery);
-        const { html: snapshotHtml, ...snapshot } = providerSnapshot;
+        const { html: snapshotHtml, tabs, ...rest } = providerSnapshot;
+        const snapshot = includeTabs && tabs !== undefined ? { ...rest, tabs } : rest;
         const effectiveLanguage = lang || (typeof snapshot.language === 'string' ? snapshot.language : '');
-        const hash = computeSnapshotValidatorEtag(includeHtml ? providerSnapshot : snapshot, {
-            authScope,
-            authSubject,
-            viewMode,
-            effectiveLanguage,
-            includeHtml,
+        let html: string | undefined;
+        if (includeHtml) {
+            html = typeof snapshotHtml === 'string'
+                ? injectSidecarHeadAndScripts(snapshotHtml, { isSidecarEnv, viewMode, themeAdapterCss: cachedThemeCss, hostBridgeScript: bridgeFor(subject) })
+                : (await renderPage(viewMode, `${viewMode === 'sidebar' ? '/full' : '/'}${lang ? `?lang=${lang}` : ''}`, subject, authScope, forceMask || undefined)).body;
+        }
+        const hash = computeSnapshotValidatorEtag(html !== undefined ? { ...snapshot, html } : snapshot, {
+            authScope, subject, viewMode, effectiveLanguage, includeHtml, includeTabs, copyRegister,
         });
         const headers: Record<string, string> = {
             'ETag': `"${hash}"`,
             'Cache-Control': 'no-store',
-            'Vary': 'Origin, X-Monitor-Session, Authorization',
+            'Vary': 'Origin, X-Monitor-Session, Authorization, X-Monitor-Client-Active',
         };
 
         if (matchesClientEtag(ifNoneMatch, queryEtag, hash)) {
@@ -1183,17 +1546,6 @@ export function createSidecarHandler(
             };
         }
 
-        let html = includeHtml && typeof snapshotHtml === 'string'
-            ? injectSidecarHeadAndScripts(snapshotHtml, { isSidecarEnv, viewMode, themeAdapterCss: cachedThemeCss, hostBridgeScript: cachedBridgeJs })
-            : undefined;
-        if (includeHtml && html === undefined) {
-            const qs = new URLSearchParams();
-            if (lang) { qs.set('lang', lang); }
-            const pagePath = viewMode === 'sidebar' ? '/full' : '/';
-            const pageUrl = qs.toString() ? `${pagePath}?${qs.toString()}` : pagePath;
-            const rendered = await renderPage(viewMode, pageUrl, windowId, authScope);
-            html = rendered.body;
-        }
         return {
             status: 200,
             headers,
@@ -1210,6 +1562,20 @@ export function createSidecarHandler(
         rawBody: unknown,
         requestCtx: SidecarRequestContext = {},
     ): Promise<{ status: number; body: SidecarActionHttpBody }> {
+        const authScope: SidecarAuthScope = requestCtx.authScope ?? (isSidecarEnv ? 'sdk' : 'standalone');
+        if (
+            authScope === 'sdk'
+            && rawBody
+            && typeof rawBody === 'object'
+            && !Array.isArray(rawBody)
+            && (rawBody as Record<string, unknown>).command === 'exchangeLaunchNonce'
+        ) {
+            return exchangeSdkLaunchNonce(rawBody as Record<string, unknown>);
+        }
+        if (!isPanelScope(authScope) || !isSidecarSubject(requestCtx.subject)) {
+            return { status: 403, body: { ok: false, error: 'Verified panel session required' } };
+        }
+        const subject = inPanelScope(requestCtx.subject, authScope);
         if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
             return { status: 400, body: { ok: false, error: 'Action payload must be a JSON object' } };
         }
@@ -1219,8 +1585,9 @@ export function createSidecarHandler(
             return { status: 400, body: { ok: false, error: 'Missing or invalid action command' } };
         }
 
-        const authScope: SidecarAuthScope = requestCtx.authScope ?? (isSidecarEnv ? 'sdk' : 'standalone');
-        const authSubject = requestCtx.authSubject ?? (authScope === 'sdk' ? 'sdk' : 'standalone');
+        if (record.windowId !== undefined && record.windowId !== subject.boundWindowId) {
+            return { status: 403, body: { ok: false, error: 'Verified panel session required' } };
+        }
 
         if (!isCommandAllowedForScope(authScope, command)) {
             return {
@@ -1229,7 +1596,7 @@ export function createSidecarHandler(
             };
         }
 
-        const validated = sanitizeActionRequest(record, command, authScope);
+        const validated = sanitizeActionRequest({ ...record, windowId: projectionWindowId(subject) }, command, authScope);
         if (!validated.ok) {
             return { status: validated.status, body: { ok: false, error: validated.error } };
         }
@@ -1240,13 +1607,14 @@ export function createSidecarHandler(
         );
 
         try {
+            Object.defineProperty(validated.action, actionSubject, { value: { subject, authScope } });
             const response = await provider.handleAction(validated.action) as SidecarActionHttpBody | undefined;
             // Always derive the subject/view/language/privacy-bound validator ETag so POST and GET
             // produce identical ETag validators (never let an unwrapped provider hash break binding).
             const computedHash = response?.snapshot !== undefined
                 ? computeSnapshotValidatorEtag(response.snapshot, {
                     authScope,
-                    authSubject,
+                    subject,
                     viewMode,
                     effectiveLanguage: typeof response.snapshot.language === 'string' ? response.snapshot.language : '',
                     includeHtml: false,
@@ -1415,6 +1783,7 @@ export function createSidecarHandler(
             version,
             surface: 'app-sidecar',
             buildId,
+            instanceId,
             pid: process.pid,
             mode: isSidecarEnv ? 'sidecar' : 'standalone',
             uptimeMs: Math.max(0, Date.now() - startedAtMs),
@@ -1422,12 +1791,13 @@ export function createSidecarHandler(
         };
     }
 
-    async function handleStandalonePairHttp(
+    async function handleStandaloneNonceExchangeHttp(
         req: http.IncomingMessage,
         res: http.ServerResponse,
         expectedOrigin: string,
+        mode: 'session-exchange' | 'legacy-pair',
     ): Promise<void> {
-        if (!requirePairing || !bootstrapPairing) {
+        if (!requirePairing) {
             sendJson(res, 404, { ok: false, error: 'Pairing endpoint not enabled' });
             return;
         }
@@ -1460,41 +1830,34 @@ export function createSidecarHandler(
             return;
         }
         const rec = parsed.data as Record<string, unknown>;
-        const rawCode = typeof rec.pairingCode === 'string'
-            ? rec.pairingCode
-            : (typeof rec.pairingToken === 'string'
-                ? rec.pairingToken
-                : (typeof rec.code === 'string' ? rec.code : ''));
+        const rawCode = typeof rec.nonce === 'string'
+            ? rec.nonce
+            : (typeof rec.launchNonce === 'string'
+                ? rec.launchNonce
+                : (typeof rec.pairingCode === 'string'
+                    ? rec.pairingCode
+                    : (typeof rec.pairingToken === 'string'
+                        ? rec.pairingToken
+                        : (typeof rec.code === 'string' ? rec.code : ''))));
         const candidateCode = rawCode.trim();
         if (!candidateCode) {
-            sendJson(res, 400, { ok: false, error: 'Missing pairing code' });
+            sendJson(res, mode === 'session-exchange' ? 403 : 400, {
+                ok: false,
+                error: mode === 'session-exchange' ? 'Missing launch nonce' : 'Missing pairing code',
+            });
             return;
         }
 
-        const nowMs = nowFn();
-        const isExpired = nowMs > bootstrapPairing.expiresAtMs;
-        const matches = !pairingUsed
-            && !isExpired
-            && expectedPairingSha256.length > 0
-            && constantTimeHexEquals(sha256Hex(candidateCode), expectedPairingSha256);
-
-        if (!matches) {
-            if (!pairingUsed && !isExpired) {
-                pairingFailedAttempts += 1;
-                if (pairingFailedAttempts >= MAX_PAIRING_FAILURES) {
-                    pairingUsed = true;
-                    bootstrapPairing.code = '';
-                    try { options.standaloneAuth?.onPairingConsumed?.(); } catch { /* ignore */ }
-                }
-            }
-            sendJson(res, 401, { ok: false, error: 'Invalid, expired, or already used pairing code' });
+        const consumed = consumeLaunchNonce(candidateCode, 'standalone');
+        if (!consumed.ok) {
+            sendJson(res, mode === 'session-exchange' ? 403 : 401, {
+                ok: false,
+                error: mode === 'session-exchange'
+                    ? 'Invalid, expired, or already used launch nonce'
+                    : 'Invalid, expired, or already used pairing code',
+            });
             return;
         }
-
-        // Immediately burn the single-use pairing code before minting session credentials.
-        pairingUsed = true;
-        bootstrapPairing.code = '';
-        try { options.standaloneAuth?.onPairingConsumed?.(); } catch { /* ignore */ }
 
         const sessionToken = crypto.randomBytes(32).toString('hex');
         const sessionId = `sess-${crypto.randomBytes(8).toString('hex')}`;
@@ -1504,20 +1867,29 @@ export function createSidecarHandler(
                 activeSessions.delete(oldestKey);
             }
         }
+        const requestedHint = sanitizeOptionalId(rec.windowHint, 128);
+        const boundWindowId = requestedHint || consumed.entry.windowHint || `win-${crypto.randomUUID()}`;
+        const subject = { sessionId, verifiedPrincipalId: pairedPrincipal, boundWindowId };
+        const issueCookie = mode === 'session-exchange';
         activeSessions.set(sessionId, {
-            id: sessionId,
+            subject,
             tokenHash: sha256Buf(sessionToken),
-            createdAtMs: nowMs,
+            createdAtMs: consumed.nowMs,
             scope: 'standalone',
+            cookieEnabled: issueCookie,
         });
 
         sendJson(res, 200, {
             ok: true,
             paired: true,
             sessionId,
+            boundWindowId: subject.boundWindowId,
             sessionToken,
         }, {
             'Pragma': 'no-cache',
+            ...(issueCookie
+                ? { 'Set-Cookie': `${STANDALONE_SESSION_COOKIE_NAME}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/` }
+                : {}),
         });
     }
 
@@ -1560,9 +1932,14 @@ export function createSidecarHandler(
         };
 
         try {
+            if (pathname === '/api/session/exchange') {
+                if (method !== 'POST') { sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }); return; }
+                await handleStandaloneNonceExchangeHttp(req, res, hostCheck.origin, 'session-exchange');
+                return;
+            }
             if (pathname === '/api/auth/pair' || pathname === '/api/pair') {
                 if (method !== 'POST') { sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }); return; }
-                await handleStandalonePairHttp(req, res, hostCheck.origin);
+                await handleStandaloneNonceExchangeHttp(req, res, hostCheck.origin, 'legacy-pair');
                 return;
             }
 
@@ -1588,7 +1965,7 @@ export function createSidecarHandler(
                     sendJson(res, 401, { ok: false, error: 'Authentication required' });
                     return;
                 }
-                const rendered = await renderPage(viewMode, req.url || pathname);
+                const rendered = await renderPage(viewMode, req.url || pathname, auth.subject, 'standalone', true);
                 res.writeHead(rendered.status, {
                     'Content-Type': rendered.contentType, ...rendered.headers,
                     ...(isSidecarEnv ? {} : { 'X-Frame-Options': 'SAMEORIGIN' }),
@@ -1617,7 +1994,10 @@ export function createSidecarHandler(
                 const query: Record<string, string> = {};
                 parsedUrl.searchParams.forEach((v, k) => { query[k] = v; });
                 const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
-                const result = await handleSnapshotQuery(query, ifNoneMatch, { transport: 'http', authScope: isSidecarEnv ? 'sdk' : 'standalone', authSubject: auth.sessionId });
+                const result = await handleSnapshotQuery(query, ifNoneMatch, {
+                    transport: 'http', authScope: 'standalone', subject: auth.subject,
+                    clientActive: req.headers['x-monitor-client-active'] === '1',
+                });
                 if (result.status === 304) {
                     res.writeHead(304, { 'X-Content-Type-Options': 'nosniff', ...result.headers });
                     res.end();
@@ -1630,12 +2010,12 @@ export function createSidecarHandler(
             if (pathname === '/api/action') {
                 if (method !== 'POST') { sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }); return; }
                 const auth = authenticateStandaloneHttp(req);
-                if (!checkOrigin({ isWrite: true, usesBrowserSessionHeader: auth.authMethod === 'header' })) { return; }
+                if (!checkOrigin({ isWrite: true, usesBrowserSessionHeader: auth.authMethod === 'header' || auth.authMethod === 'cookie' })) { return; }
                 if (!auth.authenticated) { sendJson(res, 401, { ok: false, error: 'Authentication required' }); return; }
                 if (!isJsonContentType(req.headers['content-type'])) { sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' }); return; }
                 const parsed = await readJsonBodyWithLimit(req, MAX_ACTION_BODY_BYTES);
                 if (!parsed.ok) { sendJson(res, parsed.status, { ok: false, error: parsed.error }); return; }
-                const result = await handleActionPayload(parsed.data, { transport: 'http', authScope: isSidecarEnv ? 'sdk' : 'standalone', authSubject: auth.sessionId });
+                const result = await handleActionPayload(parsed.data, { transport: 'http', authScope: 'standalone', subject: auth.subject });
                 sendJson(res, result.status, result.body);
                 return;
             }
@@ -1702,11 +2082,18 @@ export function createSidecarHandler(
     return {
         renderPage,
         handleSnapshotQuery,
+        publishInstance(port, dir = sidecarDataDirectory(homedir(), process.env)) {
+            if (!Number.isInteger(port) || port <= 0 || port > 65535) { throw new Error('Invalid runtime instance port'); }
+            return publishRuntimeInstance(dir, { instanceId, pid: process.pid, processStartTime: processStartTime(process.pid, 1500) ?? 'unavailable',
+                listeningPort: port, version, buildId, heartbeatAtMs: Date.now() });
+        },
         handleActionPayload,
         handleOverlayAction,
         getOverlayBridgeToken,
         setOverlayAllowedOrigin,
         setBoundPort,
+        mintLaunchNonce,
+        resolveSdkRequestSubject,
         getBootstrapPairing,
         getHealth,
         handleHttp,
@@ -1757,6 +2144,12 @@ export async function startStandaloneServer(
     const addr = server.address();
     const resolvedPort = typeof addr === 'object' && addr ? addr.port : port;
     handler.setBoundPort(resolvedPort);
+    let stopInstance: (() => void) | undefined;
+    if (options.runtimeDataDir || options.publishInstance) {
+        const dir = options.runtimeDataDir || join(sidecarDataDirectory(homedir(), process.env), 'standalone');
+        try { stopInstance = handler.publishInstance(resolvedPort, dir); }
+        catch (error) { server.close(); await provider.dispose?.(); throw error; }
+    }
     (provider as { setListeningPort?: (p: number) => void }).setListeningPort?.(resolvedPort);
     const urlHost = host === '::1' ? '[::1]' : host;
 
@@ -1764,6 +2157,7 @@ export async function startStandaloneServer(
     const close = (): Promise<void> => {
         if (closePromise) { return closePromise; }
         closePromise = (async () => {
+            stopInstance?.();
             await new Promise<void>((resolve, reject) => {
                 server.close((err) => {
                     if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
@@ -1793,6 +2187,15 @@ export async function startStandaloneServer(
         port: resolvedPort,
         url: `http://${urlHost}:${resolvedPort}`,
         overlayBridgeToken: handler.getOverlayBridgeToken(),
+        mintLaunchNonce: (mintOpts) => {
+            const minted = handler.mintLaunchNonce({ ...mintOpts, scope: 'standalone' });
+            return {
+                nonce: minted.nonce,
+                nonceSha256: minted.nonceSha256,
+                expiresAtMs: minted.expiresAtMs,
+                windowHint: minted.windowHint,
+            };
+        },
         ...(bootstrapPairing ? {
             bootstrapPairing,
             pairingEndpoint: bootstrapPairing.exchangeEndpoint || '/api/auth/pair',

@@ -36,7 +36,11 @@ export interface ModelPricing {
     input: number;       // $ per 1M input tokens
     output: number;      // $ per 1M output tokens
     cacheRead: number;   // $ per 1M cache read tokens
-    cacheWrite: number;  // Reference $ per 1M 5-minute cache writes; excluded from current estimates
+    cacheWrite: number;  // Reference $ per 1M 5-minute cache writes; excluded from current list-price estimates
+    /** Optional 5-minute ephemeral cache-write tariff ($ per 1M tokens, e.g. Claude 5.5 1.25x input effective 2026-10-07). */
+    cacheWrite5m?: number;
+    /** Optional 1-hour ephemeral cache-write tariff ($ per 1M tokens, e.g. Claude 5.5 2.0x input effective 2026-10-07). */
+    cacheWrite1h?: number;
     thinking: number;    // $ per 1M thinking tokens
 }
 
@@ -66,15 +70,26 @@ export interface ModelCostRow {
 // ─── Default Pricing Table (per 1M tokens, USD) ─────────────────────────────
 // Source: https://platform.claude.com/docs/en/about-claude/pricing
 //         https://aistudio.google.com/docs/pricing
+//         https://aistudio.google.com/docs/pricing#gemini-nano-banana-3
 //         https://cloud.google.com/vertex-ai/generative-ai/pricing
 //         https://cloud.google.com/model-garden/partner-models/pricing
-// Verified 2026-11-22: Gemini 4 Neon ($3/$15/$0.15/$0), Claude Sonnet 5.5 cacheRead ($0.10),
-//                      Gemini 3.6 Flash bounded promo (2026-08-13 through 2026-12-31).
-// Cache: Claude cacheWrite uses the official 5-minute TTL rate; reads are model-specific.
-//        Gemini cacheRead = from official table; Gemini 4 uses implicit caching only ($0 write).
+// Verified 2026-12-08:
+//   - Gemini 4 Neon ($3/$15/$0.15/$0), Carbon & Argon ($4/$20/$0.20/$0 post-2026-12-01),
+//     Hydrogen ($1.50/$7.50/$0.075/$0), Gemini 3.6 Flash bounded promo (2026-08-13..2026-12-31).
+//   - Claude Opus 5.5 ($4/$20/$0.20 + dated 2026-10-07 cacheWrite5m $5.00 [1.25x] / cacheWrite1h $8.00 [2.0x])
+//     & Claude Sonnet 5.5 ($2/$10/$0.10 + dated 2026-10-07 cacheWrite5m $2.50 [1.25x] / cacheWrite1h $4.00 [2.0x]).
+//   - Nano Banana 3 (`MODEL_PLACEHOLDER_M470` / `gemini-nano-banana-3`, GA 2026-12-08,
+//     https://aistudio.google.com/docs/pricing#gemini-nano-banana-3):
+//     $1.50/1M input, $7.50/1M text & thinking output, $30.00/1M image output
+//     ($0.0336 @ 1K [1,120 tok], $0.0504 @ 2K [1,680 tok], $0.113 @ 4K [3,780 tok], $0.3402 @ 8K [11,340 tok]).
+//     Kept out of DEFAULT_PRICING (unpriced unless custom-overridden) because Antigravity
+//     generate_image steps do not split image-output tokens from text/thinking output tokens.
 // Thinking: = output price (Claude extended thinking / Gemini reasoning output)
 
-export const PRICING_LAST_UPDATED = '2026-11-22';
+export const PRICING_LAST_UPDATED = '2026-12-08';
+
+export const CLAUDE_55_CACHE_WRITE_EFFECTIVE_DATE = '2026-10-07';
+export const CLAUDE_55_CACHE_WRITE_EFFECTIVE_MS = Date.parse('2026-10-07T00:00:00Z');
 
 export type PricingDate = string | number | Date;
 
@@ -144,11 +159,11 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
     'claude-opus-4-6': { input: 5, output: 25, cacheRead: 0.50, cacheWrite: 6.25, thinking: 25 },
     'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.30, cacheWrite: 3.75, thinking: 15 },
     // https://platform.claude.com/docs/en/about-claude/pricing & Anthropic rate card PDF (2026-10-07, re-verified 2026-11-22), all effort tiers.
-    'claude-opus-5-5': { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5, thinking: 20 },
+    'claude-opus-5-5': { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5, cacheWrite5m: 5, cacheWrite1h: 8, thinking: 20 },
     // https://platform.claude.com/docs/en/about-claude/pricing, https://www.anthropic.com/claude-sonnet-5-5,
     // Anthropic rate card PDF (2026-10-07), and https://cloud.google.com/model-garden/partner-models/pricing (verified 2026-11-22).
     // Cache read is 0.05× input ($0.10/1M), half of Sonnet 5's $0.20/1M.
-    'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50, thinking: 10 },
+    'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50, cacheWrite5m: 2.50, cacheWrite1h: 4, thinking: 10 },
     // ── GPT-OSS (cloud.google.com/model-garden/partner-models/pricing) ─
     'gpt-oss-120b': { input: 0.09, output: 0.36, cacheRead: 0, cacheWrite: 0, thinking: 0.36 },
     // ── Gemini 3.x (cloud.google.com/vertex-ai/generative-ai/pricing) ─
@@ -425,6 +440,15 @@ export function findPricingForDate(
         || pricing === base['gemini-3.6-flash'];
     const isFlash = pricing === FLASH_INTRO_PRICING || pricing === FLASH_STANDARD_PRICING
         || pricing === base['gemini-3.7-flash'] || pricing === base['gemini-3.8-flash'];
+    const isClaude55 = pricing === base['claude-opus-5-5'] || pricing === base['claude-sonnet-5-5'];
+    if (isClaude55 && at !== '') {
+        const claudeTime = pricingTimestamp(at);
+        if (claudeTime !== null && claudeTime < CLAUDE_55_CACHE_WRITE_EFFECTIVE_MS) {
+            const { cacheWrite5m: _w5, cacheWrite1h: _w1, ...withoutSplitWrites } = pricing;
+            return withoutSplitWrites;
+        }
+        return pricing;
+    }
     if (!isCarbon && !isArgon && !isFlash36 && !isFlash) { return pricing; }
     const time = pricingTimestamp(at);
     // An invalid historic timestamp is not evidence that today's rate applied.
@@ -1031,4 +1055,160 @@ export function formatUsdSavings(
 export function formatUsdPerMillion(usdPerMillion: number): string {
     if (!Number.isFinite(usdPerMillion) || usdPerMillion < 0) { return '—'; }
     return `${formatUsdCost(usdPerMillion, { precision: 'rate' })}/M`;
+}
+
+// ─── Empirical Pool Baseline Weights (v2 Quota Valuation) ────────────────────
+
+/**
+ * Empirically calibrated relative pool-burn multipliers per `$1` of official 1x API spend.
+ * - Gemini 4 Carbon & Argon consume ~3.0x shared Gemini pool budget per `$1` API spend vs Neon/Hydrogen (1.0x).
+ * - Gemini 7d pool capacity empirically scales at ~4.000x the 5h pool baseline.
+ */
+export const GEMINI_7D_TO_5H_RATIO = 4.0;
+
+export const EMPIRICAL_POOL_WEIGHTS: Readonly<Record<string, number>> = Object.freeze({
+    'gemini-4-carbon': 3.0,
+    'gemini-4-argon': 3.0,
+    'gemini-4-neon': 1.0,
+    'gemini-4-hydrogen': 1.0,
+    'gemini-3.8-flash': 1.0,
+    'gemini-3.7-flash': 1.0,
+    'gemini-3.6-flash': 1.0,
+    'gemini-3.5-flash': 1.0,
+    'gemini-3.5-flash-lite': 1.0,
+    'gemini-3.1-pro': 1.0,
+    'gemini-3.1-flash-lite': 1.0,
+    'gemini-3-flash': 1.0,
+    'gemini-2.5-flash': 1.0,
+    'gemini-2.5-flash-lite': 1.0,
+    'claude-opus-5-5': 1.0,
+    'claude-sonnet-5-5': 1.0,
+    'claude-opus-4-6-thinking': 1.0,
+    'claude-sonnet-4-6': 1.0,
+    'gpt-oss-120b': 1.0,
+});
+
+export type ModelPoolWeightUnavailableReason = 'unpriced_strict_route' | 'unknown_model_weight';
+
+export interface ModelPoolWeightResolution {
+    weight: number | null;
+    pool: 'gemini' | 'premium' | null;
+    baseKey: string | null;
+    resolvedModelId: string;
+    unavailableReason: ModelPoolWeightUnavailableReason | null;
+}
+
+const ORDERED_POOL_WEIGHT_FAMILIES: ReadonlyArray<{
+    baseKey: string;
+    pool: 'gemini' | 'premium';
+    patterns: readonly RegExp[];
+}> = [
+    { baseKey: 'gemini-4-carbon', pool: 'gemini', patterns: [/^gemini-4-carbon(?:\b|[-_\s(])/i, /^gemini 4 carbon(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-4-argon', pool: 'gemini', patterns: [/^gemini-4-argon(?:\b|[-_\s(])/i, /^gemini 4 argon(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-4-neon', pool: 'gemini', patterns: [/^gemini-4-neon(?:\b|[-_\s(])/i, /^gemini 4 neon(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-4-hydrogen', pool: 'gemini', patterns: [/^gemini-4-hydrogen(?:\b|[-_\s(])/i, /^gemini 4 hydrogen(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-3.8-flash', pool: 'gemini', patterns: [/^gemini-3\.8-flash(?:\b|[-_\s(])/i, /^gemini 3\.8 flash(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-3.7-flash', pool: 'gemini', patterns: [/^gemini-3\.7-flash(?:\b|[-_\s(])/i, /^gemini 3\.7 flash(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-3.6-flash', pool: 'gemini', patterns: [/^gemini-3\.6-flash(?:\b|[-_\s(])/i, /^gemini 3\.6 flash(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-3.5-flash-lite', pool: 'gemini', patterns: [/^gemini-3\.5-flash-lite(?:\b|[-_\s(])/i, /^gemini 3\.5 flash lite(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-3.5-flash', pool: 'gemini', patterns: [/^gemini-3(?:\.5)?-flash(?:-agent|-low|-extra-low)?$/i, /^gemini-3\.5-flash(?:\b|[-_\s(])/i, /^gemini 3\.5 flash(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-3.1-flash-lite', pool: 'gemini', patterns: [/^gemini-3\.1-flash-lite$/i, /^gemini 3\.1 flash lite(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-3.1-pro', pool: 'gemini', patterns: [/^gemini-pro-agent$/i, /^gemini-3\.1-pro(?:\b|[-_\s(])/i, /^gemini 3\.1 pro(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-2.5-flash-lite', pool: 'gemini', patterns: [/^gemini-2\.5-flash-lite$/i, /^gemini 2\.5 flash lite(?:\b|[\s(])/i] },
+    { baseKey: 'gemini-2.5-flash', pool: 'gemini', patterns: [/^gemini-2\.5-flash(?:-thinking)?$/i, /^gemini 2\.5 flash(?:\b|[\s(])/i] },
+    { baseKey: 'claude-opus-5-5', pool: 'premium', patterns: [/^claude-opus-5[.-]5(?:\b|[-_\s(])/i, /^claude opus 5\.5(?:\b|[\s(])/i] },
+    { baseKey: 'claude-sonnet-5-5', pool: 'premium', patterns: [/^claude-sonnet-5[.-]5(?:\b|[-_\s(])/i, /^claude sonnet 5\.5(?:\b|[\s(])/i] },
+    { baseKey: 'claude-opus-4-6-thinking', pool: 'premium', patterns: [/^claude-opus-4[.-]6(?:\b|[-_\s(])/i, /^claude opus 4\.6(?:\b|[\s(])/i] },
+    { baseKey: 'claude-sonnet-4-6', pool: 'premium', patterns: [/^claude-sonnet-4(?:[.-]6|-\d{8})?(?:\b|[-_\s(])/i, /^claude sonnet 4(?:\.6)?(?:\b|[\s(])/i] },
+    { baseKey: 'gpt-oss-120b', pool: 'premium', patterns: [/^gpt-oss-120b(?:\b|[-_\s(])/i, /^gpt-oss 120b(?:\b|[\s(])/i] },
+];
+
+/**
+ * Pre-resolve `MODEL_PLACEHOLDER_*`, response slugs, and Orchestrator route modes into an
+ * empirical pool weight (`w_m`), failing closed (`weight: null`) on unpriced `'strict'`
+ * Orchestrator routes and unknown/custom/image models (never defaulting unknown models to Carbon `w=3`).
+ */
+export function resolveModelPoolWeight(
+    model: string,
+    options: {
+        custom?: Record<string, ModelPricing>;
+        orchestratorPricingMode?: OrchestratorPricingMode;
+    } = {},
+): ModelPoolWeightResolution {
+    const raw = typeof model === 'string' ? model.trim() : '';
+    if (!raw || isImageGenerationModel(raw)) {
+        return {
+            weight: null,
+            pool: null,
+            baseKey: null,
+            resolvedModelId: raw,
+            unavailableReason: 'unknown_model_weight',
+        };
+    }
+
+    const mode = options.orchestratorPricingMode ?? getOrchestratorPricingMode();
+    const resolvedId = resolveModelId(raw) || raw;
+    const detail = resolvePricingDetail(raw, options.custom ?? {}, { orchestratorPricingMode: mode });
+
+    if (detail.mappedBaseKey) {
+        if (detail.provenance === 'unpriced' && mode === 'strict') {
+            return {
+                weight: null,
+                pool: 'gemini',
+                baseKey: detail.mappedBaseKey,
+                resolvedModelId: resolvedId,
+                unavailableReason: 'unpriced_strict_route',
+            };
+        }
+        const mappedWeight = EMPIRICAL_POOL_WEIGHTS[detail.mappedBaseKey];
+        if (typeof mappedWeight === 'number') {
+            return {
+                weight: mappedWeight,
+                pool: 'gemini',
+                baseKey: detail.mappedBaseKey,
+                resolvedModelId: resolvedId,
+                unavailableReason: null,
+            };
+        }
+    }
+
+    const spec = getModelSpecs().find(s => s.placeholderId === resolvedId || s.modelId === raw);
+    if (spec?.isImageGeneration) {
+        return {
+            weight: null,
+            pool: null,
+            baseKey: null,
+            resolvedModelId: resolvedId,
+            unavailableReason: 'unknown_model_weight',
+        };
+    }
+
+    const candidates = [
+        spec?.modelId || '',
+        spec?.displayName || '',
+        resolvedId !== raw ? getModelDisplayName(resolvedId) : '',
+        raw,
+    ].filter(Boolean);
+
+    for (const candidate of candidates) {
+        for (const entry of ORDERED_POOL_WEIGHT_FAMILIES) {
+            if (entry.patterns.some(re => re.test(candidate))) {
+                return {
+                    weight: EMPIRICAL_POOL_WEIGHTS[entry.baseKey],
+                    pool: entry.pool,
+                    baseKey: entry.baseKey,
+                    resolvedModelId: resolvedId,
+                    unavailableReason: null,
+                };
+            }
+        }
+    }
+
+    return {
+        weight: null,
+        pool: null,
+        baseKey: null,
+        resolvedModelId: resolvedId,
+        unavailableReason: 'unknown_model_weight',
+    };
 }

@@ -1,17 +1,33 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
+import * as os from 'node:os';
 import {
     CliUsageScanner,
     decodeCliGenMetadataBlob,
 } from '../../src/cli-usage-scanner';
 import { extractLegacyDataAsync } from '../../src/legacy-migration';
-import {
-    buildTestGenMetadataBlob,
-    createTempDirTracker,
-    pbBytes,
-    pbVarint,
-} from '../helpers/factories';
+import type { buildTestGenMetadataBlob as buildFixtureBlob } from '../helpers/factories';
+
+function varint(value: number): number[] {
+    const bytes: number[] = [];
+    while (value >= 128) { bytes.push((value % 128) + 128); value = Math.floor(value / 128); }
+    return [...bytes, value];
+}
+const pbVarint = (field: number, value: number) => Buffer.from([...varint(field * 8), ...varint(value)]);
+const pbBytes = (field: number, value: Uint8Array | string) => {
+    const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : value;
+    return Buffer.concat([Buffer.from([...varint(field * 8 + 2), ...varint(bytes.length)]), bytes]);
+};
+const buildTestGenMetadataBlob: typeof buildFixtureBlob = call => {
+    const usage = Buffer.concat([pbVarint(2, call.inputTokens), pbVarint(3, call.outputTokens), pbVarint(4, call.cacheCreationTokens ?? 0),
+        pbVarint(5, call.cacheReadTokens ?? 0), pbVarint(9, call.thinkingTokens ?? 0)]);
+    const fields = [pbBytes(4, usage), pbBytes(19, call.responseModel ?? ''), pbBytes(21, call.modelDisplayName ?? ''),
+        pbBytes(11, Buffer.concat([pbVarint(1, call.ttftSec ?? 0), pbVarint(2, call.ttftNanos ?? 0)])),
+        pbBytes(12, Buffer.concat([pbVarint(1, call.streamSec ?? 0), pbVarint(2, call.streamNanos ?? 0)]))];
+    if (call.createdAtSec) { fields.push(pbBytes(9, pbBytes(4, pbVarint(1, call.createdAtSec)))); }
+    return Buffer.concat([pbBytes(1, Buffer.concat(fields)), pbBytes(2, Buffer.from((call.stepIndices ?? []).flatMap(varint))), pbBytes(4, call.executionId ?? '')]);
+};
 
 type DatabaseSyncCtor = new (p: string, opts?: { readOnly?: boolean }) => {
     exec(sql: string): void;
@@ -25,13 +41,17 @@ function requireNodeSqlite(): DatabaseSyncCtor {
 }
 
 describe('Real-System Integration: Disposable SQLite Migration & Unwritable Active-WAL CLI Scanner', () => {
-    const tracker = createTempDirTracker('acm-int-sqlite-');
+    const roots: string[] = [];
+    const tracker = { make(prefix: string) {
+        const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+        roots.push(root); return root;
+    } };
 
     afterEach(() => {
-        tracker.cleanup();
+        for (const root of roots.splice(0)) { fs.rmSync(root, { recursive: true, force: true }); }
     });
 
-    it('W1A-FIX-4: extracts dailyStoreState and displayLanguage from a real disposable SQLite DB via child node -e -- argv', async () => {
+    it('extracts only the extension fields from a producer-sealed SQLite backup; never imports the writable original', async () => {
         const DatabaseSync = requireNodeSqlite();
         const dir = tracker.make('acm-legacy-mig-');
         const dbPath = path.join(dir, 'state.vscdb');
@@ -73,10 +93,12 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         );
         db.close();
 
+        expect(await extractLegacyDataAsync(() => {}, { dbPath, sqliteOpen: null })).toMatchObject({ status: 'failed', sqliteLineageStatus: 'degraded_fallback' });
+
         const logs: string[] = [];
         const result = await extractLegacyDataAsync((m) => logs.push(m), {
             dbPath,
-            nodePaths: [process.execPath],
+            appSupportDir: dir,
         });
 
         expect(result.status).toBe('imported');
@@ -93,7 +115,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
 
         const emptyRes = await extractLegacyDataAsync(() => {}, {
             dbPath: emptyDbPath,
-            nodePaths: [process.execPath],
+            appSupportDir: dir,
         });
         expect(emptyRes.status).toBe('empty');
 
@@ -185,7 +207,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
 
         const scanner = new CliUsageScanner();
         const now = new Date(2026, 10, 20, 12, 0, 0);
-        const r1 = scanner.scan({ cliRootDir: root, now });
+        const r1 = scanner.scan({ cliRootDir: root, now, appSupportDir: root });
         expect(r1.available).toBe(true);
         expect(r1.days).toHaveLength(1);
         expect(r1.days[0].calls).toBe(3);
@@ -193,12 +215,15 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         // Strictly read-only: NO -wal or -shm files created!
         expect(fs.readdirSync(convDir)).toEqual(['sess-sql-1.db']);
 
-        const r2 = scanner.scan({ cliRootDir: root, now });
+        const r2 = scanner.scan({ cliRootDir: root, now, appSupportDir: root });
         expect(r2.cacheHits).toBe(2);
         expect(r2.cacheMisses).toBe(0);
+        expect(r2.sqliteCalls).toBe(2);
+        const unproven = new CliUsageScanner().scan({ cliRootDir: root, now, sqliteOpen: null });
+        expect(unproven).toMatchObject({ sqliteLineageStatus: 'degraded_fallback', status: 'unsupported', sqliteCalls: 0, evidenceSources: ['json'], days: [{ calls: 2 }] });
     });
 
-    it('W1A-FIX-8 #5: reads active uncheckpointed WAL in an unwritable (0o555) directory even when main .db mtime is stale', async () => {
+    it('rejects unproven WAL copies even when read-only, fresh and independently readable', async () => {
         const DatabaseSync = requireNodeSqlite();
         const writerDir = tracker.make('acm-wal-writer-');
         const readonlyRoot = tracker.make('acm-wal-ro-');
@@ -268,22 +293,19 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         try {
             const syncScanner = new CliUsageScanner();
             const syncRes = syncScanner.scan({ cliRootDir: readonlyRoot, now, maxAgeDays: 30 });
-            expect(syncRes.status).toBe('ok');
+            expect(syncRes.status).toBe('degraded_fallback');
             expect(syncRes.available).toBe(true);
             expect(syncRes.filesScanned).toBe(1);
-            expect(syncRes.days.map(d => d.date)).toEqual(['2026-11-19', '2026-11-20']);
-            expect(syncRes.days[0].calls).toBe(1);
-            expect(syncRes.days[0].inputTokens).toBe(40_000);
-            expect(syncRes.days[1].calls).toBe(1);
-            expect(syncRes.days[1].inputTokens).toBe(25_000);
+            expect(syncRes.days).toEqual([]);
+            expect(syncRes.sqliteCalls).toBe(0);
+            expect(syncRes.rowsProcessed).toBe(0);
             expect(fs.readdirSync(convDir).sort()).toEqual(['sess-active-wal.db', 'sess-active-wal.db-wal']);
 
             const asyncScanner = new CliUsageScanner();
             const asyncRes = await asyncScanner.scanAsync({ cliRootDir: readonlyRoot, now, maxAgeDays: 30 });
-            expect(asyncRes.status).toBe('ok');
-            expect(asyncRes.days.map(d => d.date)).toEqual(['2026-11-19', '2026-11-20']);
-            expect(asyncRes.days[0].inputTokens).toBe(40_000);
-            expect(asyncRes.days[1].inputTokens).toBe(25_000);
+            expect(asyncRes.status).toBe('degraded_fallback');
+            expect(asyncRes.days).toEqual([]);
+            expect(asyncRes.sqliteCalls).toBe(0);
             expect(fs.readdirSync(convDir).sort()).toEqual(['sess-active-wal.db', 'sess-active-wal.db-wal']);
         } finally {
             if (process.platform !== 'win32') {
@@ -294,7 +316,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         }
     });
 
-    it('W1A-FIX-8 #5: enforces row/byte/time budgets on SQLite & JSONL and preserves last complete results on degradation', async () => {
+    it('enforces row/byte/time budgets without replaying SQLite rows from an earlier completed scan', async () => {
         const DatabaseSync = requireNodeSqlite();
         const root = tracker.make('acm-budget-');
         const convDir = path.join(root, 'conversations');
@@ -330,7 +352,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         fs.writeFileSync(jsonlPath, jsonlLines.join('\n'), 'utf8');
 
         const scanner = new CliUsageScanner();
-        const baseline = await scanner.scanAsync({ cliRootDir: root, now });
+        const baseline = await scanner.scanAsync({ cliRootDir: root, now, appSupportDir: root });
         expect(baseline.status).toBe('ok');
         expect(baseline.days).toHaveLength(1);
         expect(baseline.days[0].calls).toBe(12);
@@ -344,6 +366,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
             cliRootDir: root,
             now,
             maxRowsPerFile: 2,
+            appSupportDir: root,
             sqlitePageSize: 2,
         });
         expect(rowBudgetRes.status).toBe('budget_exceeded');
@@ -355,6 +378,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
             cliRootDir: root,
             now,
             maxFileBytes: 64,
+            appSupportDir: root,
         });
         expect(byteBudgetRes.status).toBe('budget_exceeded');
         expect(byteBudgetRes.budgetExceeded).toBe(true);
@@ -366,6 +390,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
             cliRootDir: root,
             now,
             maxElapsedMs: 10,
+            appSupportDir: root,
             monotonicNowMs: () => {
                 fakeTick += 25;
                 return fakeTick;
@@ -446,6 +471,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         const now = new Date(2026, 10, 20, 12, 0, 0);
         const stepBudgetRes = new CliUsageScanner().scan({
             cliRootDir: sqlRoot,
+            appSupportDir: sqlRoot,
             now,
             maxRowsPerFile: 2,
             sqlitePageSize: 2,

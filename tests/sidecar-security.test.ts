@@ -9,6 +9,7 @@ import {
     vi,
 } from 'vitest';
 import { getHostBridgeScript } from '../src/app/host-bridge';
+import { inPanelScope, projectionWindowId } from '../src/app/sidecar-types';
 import {
     CDP_ALLOWED_OVERLAY_COMMANDS,
     computeSnapshotHash,
@@ -33,6 +34,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { getThemeAdapterStyles } from '../src/app/theme-adapter';
+
+const sdkSubject = { verifiedPrincipalId: 'local-fixture', sessionId: 'panel-session', boundWindowId: 'win-abc' };
 
 describe('[sidecar-security]', () => {
     interface RawHttpResult {
@@ -384,14 +387,14 @@ describe('[sidecar-security]', () => {
             })).status).toBe(403);
 
             // 3. Cross-origin / unknown-origin / empty-Origin browser writes -> 403 BEFORE body read (even with oversized body!)
-            const hugeBody = JSON.stringify({ command: 'ping', pad: 'x'.repeat(MAX_ACTION_BODY_BYTES + 4096) });
+            const oversizedLength = String(MAX_ACTION_BODY_BYTES + 1);
             expect((await rawHttpRequest(handle.url, 'POST', '/api/action', {
                 headers: {
                     'Content-Type': 'application/json',
                     Origin: 'https://evil.example',
                     'X-Monitor-Session': sessionToken,
+                    'Content-Length': oversizedLength,
                 },
-                body: hugeBody,
             })).status).toBe(403);
 
             expect((await rawHttpRequest(handle.url, 'POST', '/api/action', {
@@ -443,8 +446,8 @@ describe('[sidecar-security]', () => {
                 headers: {
                     'Content-Type': 'text/plain',
                     Origin: handle.url,
+                    'Content-Length': oversizedLength,
                 },
-                body: hugeBody,
             })).status).toBe(401);
 
             // 5. POST requires Content-Type: application/json -> 415 BEFORE body read (charset param is allowed)
@@ -471,22 +474,20 @@ describe('[sidecar-security]', () => {
 
             // 6. Hard byte cap returns 413 for BOTH declared Content-Length AND chunked streaming (no Content-Length)
             const declared413 = await rawHttpRequest(handle.url, 'POST', '/api/action', {
-                headers: { 'Content-Type': 'application/json', Origin: handle.url, 'X-Monitor-Session': sessionToken },
-                body: hugeBody,
+                headers: { 'Content-Type': 'application/json', Origin: handle.url, 'X-Monitor-Session': sessionToken, 'Content-Length': oversizedLength },
             });
             expect(declared413.status).toBe(413);
 
             const chunked413 = await rawHttpRequest(handle.url, 'POST', '/api/action', {
                 headers: { 'Content-Type': 'application/json', Origin: handle.url, 'X-Monitor-Session': sessionToken },
-                body: hugeBody,
+                body: JSON.stringify({ command: 'ping' }).padEnd(MAX_ACTION_BODY_BYTES + 1),
                 chunked: true,
             });
             expect(chunked413.status).toBe(413);
 
             // Pairing endpoint also enforces 4KB body cap -> 413
             const bigPair = await rawHttpRequest(handle.url, 'POST', '/api/auth/pair', {
-                headers: { 'Content-Type': 'application/json', Origin: handle.url },
-                body: JSON.stringify({ pairingCode: 'a'.repeat(MAX_PAIR_BODY_BYTES + 512) }),
+                headers: { 'Content-Type': 'application/json', Origin: handle.url, 'Content-Length': String(MAX_PAIR_BODY_BYTES + 1) },
             });
             expect(bigPair.status).toBe(413);
         });
@@ -566,7 +567,7 @@ describe('[sidecar-security]', () => {
             const sdkReveal = await sdkHandler.handleActionPayload({ command: 'revealPath', path: '/tmp/a' }, {
                 transport: 'sdk',
                 authScope: 'sdk',
-                authSubject: 'sdk',
+                subject: sdkSubject,
             });
             expect(sdkReveal.status).toBe(200);
             expect(sdkReveal.body.ok).toBe(true);
@@ -640,7 +641,7 @@ describe('[sidecar-security]', () => {
         });
 
         it('eliminates pre-dispatch side effects on GET/generic POST and validates syncHostFocus & registerWorkspaces (including empty [])', async () => {
-            const receivedQueries: Array<Record<string, unknown>> = [];
+            const receivedQueries: SidecarSnapshotQuery[] = [];
             const receivedRenderCtxs: Array<Record<string, unknown>> = [];
             const receivedActions: SidecarActionRequest[] = [];
 
@@ -679,15 +680,19 @@ describe('[sidecar-security]', () => {
             await rawHttpRequest(
                 handle.url,
                 'GET',
-                '/api/snapshot?conversationId=hijack&workspaceUris=%5B%22file%3A%2F%2F%2Fetc%22%5D&pinnedConversationId=p1&lockToMainAgent=true&conversationCleared=1&windowId=win-1&active=1',
+                '/api/snapshot?conversationId=hijack&workspaceUris=%5B%22file%3A%2F%2F%2Fetc%22%5D&pinnedConversationId=p1&lockToMainAgent=true&conversationCleared=1&active=1',
                 { headers: { Authorization: `Bearer ${bearer}` } },
             );
             expect(receivedQueries[0]).toEqual({
                 viewMode: 'standalone',
-                windowId: 'win-1',
-                userActive: true,
+                windowId: projectionWindowId(receivedQueries[0].subject!), subject: expect.objectContaining({ boundWindowId: pairRes.json().boundWindowId }), includeTabs: true, copyRegister: 'plain',
                 authScope: 'standalone',
             });
+            const active = await rawHttpRequest(handle.url, 'GET', '/api/snapshot', {
+                headers: { ...headers, 'X-Monitor-Client-Active': '1' },
+            });
+            expect(active.status).toBe(200);
+            expect(receivedQueries[1]).toEqual({ ...receivedQueries[0], userActive: true });
 
             // 2. Generic actions (ping, refresh, calendarExportCsv, updateSetting) strip piggybacked conversationId & workspaceUris
             for (const cmd of ['ping', 'refresh', 'calendarExportCsv', 'updateSetting']) {
@@ -729,7 +734,7 @@ describe('[sidecar-security]', () => {
                     conversationId: 'conv-77',
                     focusRevision: 3,
                     backendEpoch: 2,
-                    windowId: 'win-abc',
+                    windowId: pairRes.json().boundWindowId,
                     sourceInstanceId: 'inst-xyz',
                     viewMode: 'aux',
                     workspaceUris: ['file:///must-be-stripped'],
@@ -741,7 +746,7 @@ describe('[sidecar-security]', () => {
                 conversationId: 'conv-77',
                 focusRevision: 3,
                 backendEpoch: 2,
-                windowId: 'win-abc',
+                windowId: receivedQueries[0].windowId,
                 sourceInstanceId: 'inst-xyz',
                 viewMode: 'aux',
             });
@@ -751,17 +756,17 @@ describe('[sidecar-security]', () => {
                 headers, body: JSON.stringify({ command: 'registerWorkspaces', workspaceUris: [] }),
             })).status).toBe(403);
             const sdk = createSidecarHandler(provider, { isSidecarEnv: true });
-            expect((await sdk.handleActionPayload({ command: 'registerWorkspaces', workspaceUris: 'not-an-array' })).status).toBe(400);
+            expect((await sdk.handleActionPayload({ command: 'registerWorkspaces', workspaceUris: 'not-an-array' }, { subject: sdkSubject })).status).toBe(400);
             receivedActions.length = 0;
             const wsRevoke = await sdk.handleActionPayload({
                 command: 'registerWorkspaces', workspaceUris: [], windowId: 'win-abc',
                 conversationId: 'must-be-stripped',
-            });
+            }, { subject: sdkSubject });
             expect(wsRevoke.status).toBe(200);
             expect(receivedActions[0]).toEqual({
                 command: 'registerWorkspaces',
                 workspaceUris: [],
-                windowId: 'win-abc',
+                windowId: projectionWindowId(inPanelScope(sdkSubject, 'sdk')),
             });
         });
 
@@ -803,7 +808,7 @@ describe('[sidecar-security]', () => {
             };
             const baseCtx = {
                 authScope: 'standalone' as const,
-                authSubject: 'sess-1',
+                subject: sdkSubject,
                 viewMode: 'aux' as const,
                 effectiveLanguage: 'en',
                 includeHtml: false,
@@ -812,7 +817,7 @@ describe('[sidecar-security]', () => {
             // pollCount increment keeps ETag stable
             expect(computeSnapshotValidatorEtag({ ...baseSnap, meta: { dataRevision: 1, pollCount: 99 } }, baseCtx)).toBe(hBase);
             // Changing ANY security/display dimension MUST invalidate ETag
-            expect(computeSnapshotValidatorEtag(baseSnap, { ...baseCtx, authSubject: 'sess-2' })).not.toBe(hBase);
+            expect(computeSnapshotValidatorEtag(baseSnap, { ...baseCtx, subject: { ...sdkSubject, sessionId: 'sess-2' } })).not.toBe(hBase);
             expect(computeSnapshotValidatorEtag(baseSnap, { ...baseCtx, viewMode: 'sidebar' })).not.toBe(hBase);
             expect(computeSnapshotValidatorEtag(baseSnap, { ...baseCtx, effectiveLanguage: 'zh' })).not.toBe(hBase);
             expect(computeSnapshotValidatorEtag({ ...baseSnap, privacyMasked: false }, baseCtx)).not.toBe(hBase);
@@ -872,19 +877,19 @@ describe('[sidecar-security]', () => {
             expect(afterPost304.status).toBe(304);
             expect(afterPost304.text).toBe('');
 
-            // SDK adapter returns documented 200 { unchanged: true, hash }
+            // The internal SDK-format handler is exercised with a trusted fixture binding.
             const sdkHandler = createSidecarHandler(provider, { isSidecarEnv: true });
             const sdk1 = await sdkHandler.handleSnapshotQuery({ viewMode: 'aux', lang: 'en' }, undefined, {
                 transport: 'sdk',
                 authScope: 'sdk',
-                authSubject: 'sdk',
+                subject: sdkSubject,
             });
             expect(sdk1.status).toBe(200);
             const sdkHash = (sdk1.body as { hash: string }).hash;
             const sdk2 = await sdkHandler.handleSnapshotQuery({ viewMode: 'aux', lang: 'en', etag: sdkHash }, undefined, {
                 transport: 'sdk',
                 authScope: 'sdk',
-                authSubject: 'sdk',
+                subject: sdkSubject,
             });
             expect(sdk2.status).toBe(200);
             expect(sdk2.body).toEqual({ unchanged: true, hash: sdkHash });
@@ -1021,7 +1026,7 @@ describe('[sidecar-security]', () => {
                 },
                 clearTimeout: (id: number) => { timers.delete(id); },
             });
-            vm.runInContext(getHostBridgeScript({ pollIntervalMs: 4000, autoPoll: options.autoPoll ?? false }), ctx);
+            vm.runInContext(getHostBridgeScript({ boundWindowId: sdkSubject.boundWindowId, pollIntervalMs: 4000, autoPoll: options.autoPoll ?? false }), ctx);
 
             const flushMicrotasks = async () => {
                 for (let i = 0; i < 8; i++) { await Promise.resolve(); }
@@ -1131,7 +1136,7 @@ describe('[sidecar-security]', () => {
                 backendEpoch: 7,
                 viewMode: 'aux',
             });
-            expect(focusBody1.windowId).toBeTruthy();
+            expect(focusBody1.windowId).toBe(sdkSubject.boundWindowId);
             expect(focusBody1.sourceInstanceId).toBeTruthy();
 
             // Server replies with STALE ackFocusRevision: 1 -> pending MUST NOT clear and MUST schedule idempotent retry!
@@ -1214,9 +1219,10 @@ describe('[sidecar-security]', () => {
             pollCall.resolve({ ok: true, status: 200, json: async () => ({ unchanged: false, hash: 'h1', snapshot: { tabs: { overview: '1' } } }) });
             await pollP;
 
-            const pingP = h.bridge.sendAction({ command: 'ping' });
+            const pingP = h.bridge.sendAction({ command: 'ping', windowId: 'caller-choice' });
             const pingCall = h.fetchCalls.shift()!;
             const pingBody = JSON.parse(pingCall.opts.body);
+            expect(pingBody.windowId).toBe(sdkSubject.boundWindowId);
             expect(pingBody).not.toHaveProperty('conversationId');
             expect(pingBody).not.toHaveProperty('workspaceUris');
             pingCall.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
@@ -2059,11 +2065,9 @@ describe('[app-sidecar-server]', () => {
             });
             expect(wrongCt.status).toBe(415);
 
-            // POST /api/action oversized body (>256KB) -> 413
-            const huge = JSON.stringify({ command: 'refresh', pad: 'x'.repeat(MAX_ACTION_BODY_BYTES + 1024) });
+            // POST /api/action rejects an oversized declared body before reading it.
             const tooBig = await httpRequest(handle.url, 'POST', '/api/action', {
-                headers: { 'Content-Type': 'application/json', ...authHeaders },
-                body: huge,
+                headers: { 'Content-Type': 'application/json', ...authHeaders, 'Content-Length': String(MAX_ACTION_BODY_BYTES + 1) },
             });
             expect(tooBig.status).toBe(413);
             expect(tooBig.json().ok).toBe(false);
@@ -2085,39 +2089,68 @@ describe('[app-sidecar-server]', () => {
             expect(notFound.status).toBe(404);
         });
 
-        it('renders SidecarApp mode with /preload.js and returns SDK 200 unchanged sentinel via createSidecarHandler', async () => {
+        it('renders preload, unchanged responses, and pause messages for a bound internal handler fixture', async () => {
             const provider = createFallbackSidecarProvider({ version: '1.17.5' });
             const handler = createSidecarHandler(provider, { isSidecarEnv: true, version: '1.17.5' });
 
-            const aux = await handler.renderPage('aux', '/?conversationId=c1');
+            const aux = await handler.renderPage('aux', '/?conversationId=c1', sdkSubject);
             expect(aux.status).toBe(200);
             expect(aux.body).toContain('<script src="/preload.js"></script>');
             expect(aux.body).toContain('data-acm-view="aux"');
 
-            const sidebar = await handler.renderPage('sidebar', '/full');
+            const sidebar = await handler.renderPage('sidebar', '/full', sdkSubject);
             expect(sidebar.body).toContain('data-acm-view="sidebar"');
 
             const sdkSnap1 = await handler.handleSnapshotQuery({ viewMode: 'aux' }, undefined, {
                 transport: 'sdk',
                 authScope: 'sdk',
-                authSubject: 'sdk',
+                subject: sdkSubject,
             });
             expect(sdkSnap1.status).toBe(200);
-            expect(sdkSnap1.body && !sdkSnap1.body.unchanged ? sdkSnap1.body.hash : '').toMatch(/^[a-f0-9]{32}$/);
+            expect(sdkSnap1.body && !sdkSnap1.body.unchanged ? sdkSnap1.body.hash : '').toMatch(/^[a-f0-9]{24}$/);
             const hash1 = (sdkSnap1.body as { hash: string }).hash;
 
             const sdkSnap2 = await handler.handleSnapshotQuery({ viewMode: 'aux', etag: hash1 }, undefined, {
                 transport: 'sdk',
                 authScope: 'sdk',
-                authSubject: 'sdk',
+                subject: sdkSubject,
             });
             expect(sdkSnap2.status).toBe(200);
             expect(sdkSnap2.body).toEqual({ unchanged: true, hash: hash1 });
 
-            const pauseRes = await handler.handleActionPayload({ command: 'togglePause' });
+            const pauseRes = await handler.handleActionPayload({ command: 'togglePause' }, { subject: sdkSubject });
             expect(pauseRes.status).toBe(200);
             expect(pauseRes.body.ok).toBe(true);
             expect(pauseRes.body.messages).toEqual([{ command: 'setPaused', paused: true }]);
+        });
+
+        it('registers native SDK routes with 200 dashboard pages and rejects forged SDK session tokens fail-closed', async () => {
+            const { registerSdkRoutes } = await import('../app-plugin/sidecars/context_monitor/main.mjs');
+            const renderHtml = vi.fn(async (opts: { viewMode?: string; extraHeadHtml?: string }) => (
+                `<!DOCTYPE html><html><head>${opts.extraHeadHtml || ''}</head><body data-view="${opts.viewMode || 'aux'}">ok</body></html>`
+            ));
+            const privateAccess = vi.fn((): never => { throw new Error('Unexpected private provider call'); });
+            const handler = createSidecarHandler({ renderHtml, getSnapshot: privateAccess, handleAction: privateAccess }, { isSidecarEnv: true });
+            const pages = new Map<string, () => Promise<Response>>();
+            const apis = new Map<string, (payload?: unknown) => Promise<Response> | Response>();
+            registerSdkRoutes({ page: pages.set.bind(pages), api: apis.set.bind(apis) }, Response, handler);
+            for (const route of ['/', '/full']) {
+                const page = await pages.get(route)!();
+                expect(page.status).toBe(200);
+                const html = await page.text();
+                expect(html).toContain('window.__ACM_BRIDGE__');
+            }
+            for (const [route, payload] of [
+                ['/api/snapshot', { sdkSession: 'forged-sdk-session' }],
+                ['/api/action', { command: 'refresh', sdkSessionToken: 'forged-sdk-session' }],
+            ] as const) {
+                const denied = await apis.get(route)!(payload);
+                expect([denied.status, denied.headers.get('cache-control')]).toEqual([403, 'no-store']);
+                expect(await denied.json()).toMatchObject({ ok: false });
+            }
+            expect((await apis.get('/api/health')!()).status).toBe(200);
+            expect(renderHtml).toHaveBeenCalledTimes(2);
+            expect(privateAccess).not.toHaveBeenCalled();
         });
     });
 

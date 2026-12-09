@@ -13,7 +13,7 @@ import {
     createSidecarRuntimeProvider,
     type SidecarRuntimeProvider,
 } from '../src/app/sidecar-runtime';
-import { MAX_ACTION_BODY_BYTES } from '../src/app/sidecar-server';
+import { createSidecarHandler, MAX_ACTION_BODY_BYTES } from '../src/app/sidecar-server';
 import { CascadeStatus, StepType } from '../src/constants';
 import {
     acquirePluginUpdateLock,
@@ -192,9 +192,14 @@ describe('[wave35-backend-polish]', () => {
 
     // ─── R2-P1-1: Fail-closed privacy isolation when windowId is absent ───
 
-    it('R2-P1-1: fails closed when windowId is absent even after another window unmasks, and main.mjs enforces privacyMasked=true', async () => {
+    it('R2-P1-1: only the verified panel that unmasked can read its private state path', async () => {
         const tmpDir = makeTmpDir('acm-w35-priv-');
         const isolatedStatePath = path.join(tmpDir, 'state.json');
+        const seed = createFastDurableState(isolatedStatePath);
+        try {
+            expect(await seed.updateGlobalWithReceipt('customModelPricing', { 'private-fixture-model': { input: 37, output: 61, cacheRead: 2 } }))
+                .toMatchObject({ committed: true });
+        } finally { seed.dispose(); }
         const provider = createSidecarRuntimeProvider({
             statePath: isolatedStatePath,
             autoStart: false,
@@ -207,7 +212,10 @@ describe('[wave35-backend-polish]', () => {
         providers.push(provider);
 
         // Unmask win-1 explicitly
-        const unmaskWin1 = await provider.handleAction({ command: 'setPrivacyMask', masked: false, windowId: 'win-1' });
+        const handler = createSidecarHandler(provider, { isSidecarEnv: true });
+        const subject = { verifiedPrincipalId: 'fixture-user', sessionId: 'privacy-session', boundWindowId: 'win-1' };
+        const ctx = { transport: 'sdk', authScope: 'sdk', subject } as const;
+        const { body: unmaskWin1 } = await handler.handleActionPayload({ command: 'setPrivacyMask', masked: false }, ctx);
         expect(unmaskWin1.ok).toBe(true);
         expect(unmaskWin1.snapshot?.privacyMasked).toBe(false);
 
@@ -217,12 +225,15 @@ describe('[wave35-backend-polish]', () => {
         expect(unmaskNoWin.statusCode).toBe(400);
 
         // Absent windowId (and win-2) MUST remain masked across snapshot, state path, and calendar export
-        const snapNoWin = await provider.getSnapshot({});
-        expect(snapNoWin.privacyMasked).toBe(true);
-        const snapWin2 = await provider.getSnapshot({ windowId: 'win-2' });
-        expect(snapWin2.privacyMasked).toBe(true);
-        const snapWin1 = await provider.getSnapshot({ windowId: 'win-1' });
-        expect(snapWin1.privacyMasked).toBe(false);
+        await expect(provider.getSnapshot({ windowId: 'win-1' })).rejects.toThrow('Verified panel session required');
+        const other = {
+            ...ctx, subject: { ...subject, boundWindowId: 'win-2' },
+        };
+        expect(await handler.handleSnapshotQuery({ windowId: 'win-1' }, undefined, other)).toMatchObject({ status: 403, body: null });
+        const snapWin2 = await handler.handleSnapshotQuery({}, undefined, other);
+        expect(snapWin2.body).toMatchObject({ snapshot: { privacyMasked: true } });
+        const snapWin1 = await handler.handleSnapshotQuery({}, undefined, ctx);
+        expect(snapWin1.body).toMatchObject({ snapshot: { privacyMasked: false } });
 
         const copyStateNoWin = await provider.handleAction({ command: 'copyStatePath' });
         expect(copyStateNoWin.ok).toBe(true);
@@ -230,7 +241,7 @@ describe('[wave35-backend-polish]', () => {
         expect(JSON.stringify(copyStateNoWin.result || {})).not.toContain(tmpDir);
 
         // R4-P1-1: verify provider bound isolated statePath inside tmpDir (never real user production state-v1.json)
-        const copyStateWin1 = await provider.handleAction({ command: 'copyStatePath', windowId: 'win-1' });
+        const { body: copyStateWin1 } = await handler.handleActionPayload({ command: 'copyStatePath' }, ctx);
         expect(copyStateWin1.ok).toBe(true);
         expect(JSON.stringify(copyStateWin1.result || {})).toContain(isolatedStatePath);
 
@@ -238,12 +249,13 @@ describe('[wave35-backend-polish]', () => {
         expect(calExportNoWin.ok).toBe(true);
         expect(JSON.stringify(calExportNoWin.result || {})).not.toContain(tmpDir);
 
-        // main.mjs statically passes explicit privacyMasked: true on '/' and '/full'
-        const mainMjsSrc = fs.readFileSync(
-            path.resolve(__dirname, '..', 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs'),
-            'utf8',
-        );
-        expect(mainMjsSrc).toMatch(/renderPage\([^)]*true\)/);
+        // New SDK panel pages start fail-closed with privacyMask ON (even while win-1 is unmasked!)
+        for (const [view, route] of [['aux', '/'], ['sidebar', '/full']] as const) {
+            const page = await handler.renderPage(view, route, undefined, 'sdk');
+            expect(page.status).toBe(200);
+            expect(page.body).toContain('data-privacy-masked="true"');
+            expect(page.body).not.toContain(isolatedStatePath);
+        }
     });
 
     // ─── R2-P1-3 & R2-P2-1: Global rules READ_FAILED, ok:true on open/reveal, 512 KiB action cap ───
@@ -587,47 +599,47 @@ describe('[wave35-backend-polish]', () => {
 
     // ─── R2-P1-10: Reload-under-wait preservation, bounded empty-lock recovery, release-security dead .reclaim recovery ───
 
-    it('R2-P1-10: bounded monotonic grace expires crashed empty lock, reload-under-wait preserves peer edit, and dead .reclaim recovers', async () => {
+    it('R2-P1-10: unidentified lock is preserved, reload-under-wait preserves peer edit, and dead .reclaim recovers', async () => {
         const tmp = makeTmpDir('acm-w35-lock-');
 
-        // 1. Crashed 0-byte empty lock expires cleanly after bounded monotonic grace (250ms)
         const emptyLock = path.join(tmp, 'empty.lock');
         fs.writeFileSync(emptyLock, '', 'utf8');
-        const acquired = await acquireFencedLockFile(emptyLock, {
+        const before = fs.statSync(emptyLock);
+        await expect(acquireFencedLockFile(emptyLock, {
             hostId: 'local-host',
             staleMs: 250,
             timeoutMs: 1200,
-        });
-        expect(acquired.ownerToken).toBeTruthy();
-        await acquired.release();
+        })).rejects.toMatchObject({code:'ELOCKDEFERRED'});
+        expect(fs.statSync(emptyLock).ino).toBe(before.ino);
+        expect(fs.readFileSync(emptyLock)).toHaveLength(0);
 
         // 2. Reload-under-wait during DurableState._flush() preserves peer edit B
         const statePath = path.join(tmp, 'durable.json');
         const seed = createFastDurableState(statePath, { debounceMs: 5 });
-        await seed.updateGlobalWithReceipt('displayLanguage', 'en');
+        expect(await seed.updateGlobalWithReceipt('displayLanguage', 'en')).toMatchObject({ committed: true });
         seed.dispose();
 
         const writerA = new DurableState(statePath, { debounceMs: 5 });
-        const peerLock = await acquireFencedLockFile(`${statePath}.lock`, { timeoutMs: 1000 });
-        const flushPromise = writerA.patchAppSettingsWithReceipt({ displayCurrency: 'EUR' });
-
-        fs.writeFileSync(statePath, JSON.stringify({
-            version: 1,
-            global: {
-                displayLanguage: 'zh',
-                appSettings: { displayCurrency: 'USD', displayLanguage: 'zh' },
-            },
-            workspaces: {},
-        }), 'utf8');
-        writerA.reloadIfChanged();
-        await peerLock.release();
-
-        const { receipt } = await flushPromise;
-        expect(receipt.committed).toBe(true);
-        const onDisk = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-        expect(onDisk.global.displayLanguage).toBe('zh');
-        expect(onDisk.global.appSettings.displayCurrency).toBe('EUR');
-        writerA.dispose();
+        try {
+            const peer = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+            expect(peer.global.displayLanguage).toBe('en');
+            peer.global.displayLanguage = 'zh';
+            peer.global.appSettings = { ...peer.global.appSettings, languagePreference: 'zh' };
+            const peerBytes = Buffer.from(JSON.stringify(peer));
+            const peerLock = await acquireFencedLockFile(`${statePath}.lock`, { timeoutMs: 1000 });
+            const flushPromise = writerA.patchAppSettingsWithReceipt({ displayCurrency: 'EUR' });
+            try {
+                fs.writeFileSync(statePath, peerBytes);
+                expect(writerA.reloadIfChanged()).toBe(true);
+            } finally { await peerLock.release(); }
+            expect((await flushPromise).receipt).toMatchObject({ committed: true });
+            expect(fs.readFileSync(statePath)).toEqual(peerBytes);
+            const restarted = createFastDurableState(statePath);
+            try {
+                expect(restarted.globalBucket().get('displayLanguage', null)).toBe('zh');
+                expect(restarted.getAppSettings()).toMatchObject({ displayCurrency: 'EUR', languagePreference: 'zh' });
+            } finally { restarted.dispose(); }
+        } finally { writerA.dispose(); }
 
         // 3. release-security dead-PID .reclaim guard recovers via .recover meta-guard
         const pluginTarget = path.join(tmp, 'plugin-dir');

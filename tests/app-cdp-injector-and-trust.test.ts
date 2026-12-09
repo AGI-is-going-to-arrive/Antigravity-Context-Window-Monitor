@@ -14,6 +14,7 @@ import {
     it,
     vi,
 } from 'vitest';
+import * as esbuild from 'esbuild';
 import {
     buildOverlayBootstrapScript,
     buildOverlayUnmountScript,
@@ -22,16 +23,23 @@ import {
     CDP_RUNTIME_GLOBAL_KEY,
     CDP_TOPBAR_HOST_ID,
     getComposerOverlayCss,
+    getSharedOverlayThemeCss,
     getTopBarOverlayCss,
+    LINUX_SAFE_CJK_FONT_STACK,
     safeJsonForScript,
 } from '../src/app/cdp-overlay-assets';
 import {
+    ALLOWED_CDP_METHODS,
+    ALLOWED_OVERLAY_TARGET_TABS,
+    capOverlayStringUtf8,
     type CdpClientLike,
     type CdpTargetInfo,
     CdpWebSocketClient,
     computeWebSocketAcceptKey,
     createCdpAmbientOverlayManager,
     createOverlayActionBridge,
+    createStaleMemberHandleError,
+    createWindowOverlayHandleTable,
     discoverDevToolsActivePort,
     encodeWebSocketFrame,
     fetchCdpTargets,
@@ -40,17 +48,23 @@ import {
     inspectAntigravityHostProcessAsync,
     isAuthorizedCdpBrowserSession,
     isLoopbackUrl,
+    mintWindowWorkerHandles,
     parseAntigravityHostCommandLine,
     parseDevToolsActivePortContent,
     parseOverlayConversationId,
+    parseOverlayTargetTab,
     type ProcessTableEntry,
+    resolveActiveWorkerHandle,
     resolveDevToolsActivePortPaths,
     selectAntigravityHubTarget,
     selectAntigravityHubTargets,
+    serializeBoundedOverlayEnvelope,
+    validateCompactFallbackEnvelope,
     validateOverlayBridgeRequest,
     WebSocketFrameDecoder,
     WS_OPCODE,
 } from '../src/app/cdp-injector';
+import { decodeCompactFallbackEnvelope } from '../src/client/browser/cdp-overlay-types';
 import type { CdpOverlayBridgeAction, CdpOverlayPayload } from '../src/app/sidecar-types';
 import { createSidecarRuntimeProvider, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 
@@ -431,13 +445,23 @@ describe('[app-cdp-injector]', () => {
                     platform: 'linux',
                     homedir: '/home/alice',
                     env: { XDG_CONFIG_HOME: '/home/alice/.xdg' },
-                })).toEqual(['/home/alice/.xdg/Antigravity/DevToolsActivePort', '/home/alice/.var/app/com.google.Antigravity/config/Antigravity/DevToolsActivePort']);
+                })).toEqual([
+                    '/home/alice/.xdg/Antigravity/DevToolsActivePort',
+                    '/home/alice/.var/app/com.google.Antigravity/config/Antigravity/DevToolsActivePort',
+                    '/home/alice/snap/antigravity/current/.config/Antigravity/DevToolsActivePort',
+                    '/home/alice/snap/antigravity/common/.config/Antigravity/DevToolsActivePort',
+                ]);
 
                 expect(resolveDevToolsActivePortPaths({
                     platform: 'linux',
                     homedir: '/home/alice',
                     env: {},
-                })).toEqual(['/home/alice/.config/Antigravity/DevToolsActivePort', '/home/alice/.var/app/com.google.Antigravity/config/Antigravity/DevToolsActivePort']);
+                })).toEqual([
+                    '/home/alice/.config/Antigravity/DevToolsActivePort',
+                    '/home/alice/.var/app/com.google.Antigravity/config/Antigravity/DevToolsActivePort',
+                    '/home/alice/snap/antigravity/current/.config/Antigravity/DevToolsActivePort',
+                    '/home/alice/snap/antigravity/common/.config/Antigravity/DevToolsActivePort',
+                ]);
 
                 // AGY_BROWSER_ACTIVE_PORT_FILE takes precedence ahead of OS defaults
                 expect(resolveDevToolsActivePortPaths({
@@ -737,7 +761,7 @@ describe('[app-cdp-injector]', () => {
             });
         });
 
-        describe('Pure-Node RFC 6455 WebSocket framing & live loopback CDP handshake', () => {
+        describe('Pure-Node RFC 6455 framing and public CDP boundary', () => {
             it('encodes and decodes short, 16-bit, and 64-bit frames with masking and arbitrary chunk splits', () => {
                 const decoder = new WebSocketFrameDecoder();
                 const small = Buffer.from('{"id":1,"result":{"ok":true}}', 'utf8');
@@ -788,85 +812,18 @@ describe('[app-cdp-injector]', () => {
                 expect(() => freshDecoder.push(strayCont)).toThrow(/continuation/i);
             });
 
-            it('connects to a real local WebSocket server, verifies Sec-WebSocket-Accept, auto-pongs, and runs Runtime.evaluate', async () => {
-                const pongsReceived: string[] = [];
-                const upgradedSockets = new Set<import('stream').Duplex>();
-                const srv = http.createServer((_req, res) => {
-                    res.writeHead(426);
-                    res.end();
-                });
-                srv.on('clientError', (_err, sock) => { sock.destroy(); });
-                srv.on('upgrade', (req, socket) => {
-                    socket.on('error', () => {});
-                    upgradedSockets.add(socket);
-                    socket.on('close', () => upgradedSockets.delete(socket));
-                    const key = req.headers['sec-websocket-key'];
-                    if (typeof key !== 'string') {
-                        socket.destroy();
-                        return;
-                    }
-                    const accept = req.url?.includes('bad-accept')
-                        ? 'INVALID_ACCEPT_KEY'
-                        : computeWebSocketAcceptKey(key);
-                    socket.write(
-                        'HTTP/1.1 101 Switching Protocols\r\n'
-                        + 'Upgrade: websocket\r\n'
-                        + 'Connection: Upgrade\r\n'
-                        + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-                    );
-                    // Immediately send a PING frame to verify client auto-PONG
-                    socket.write(encodeWebSocketFrame({ opcode: WS_OPCODE.PING, payload: Buffer.from('ping-1'), mask: false }));
-
-                    const srvDecoder = new WebSocketFrameDecoder();
-                    socket.on('data', (chunk: Buffer) => {
-                        for (const msg of srvDecoder.push(chunk)) {
-                            if (msg.opcode === WS_OPCODE.CLOSE) {
-                                socket.destroy();
-                                return;
-                            }
-                            if (msg.opcode === WS_OPCODE.PONG) {
-                                pongsReceived.push(msg.payload.toString('utf8'));
-                            } else if (msg.opcode === WS_OPCODE.TEXT) {
-                                const reqJson = JSON.parse(msg.payload.toString('utf8')) as {
-                                    id: number;
-                                    method: string;
-                                    params?: { expression?: string };
-                                };
-                                const reply = JSON.stringify({
-                                    id: reqJson.id,
-                                    result: { result: { value: { evaluated: reqJson.params?.expression } } },
-                                });
-                                socket.write(encodeWebSocketFrame({
-                                    opcode: WS_OPCODE.TEXT,
-                                    payload: Buffer.from(reply, 'utf8'),
-                                    mask: false,
-                                }));
-                            }
-                        }
-                    });
-                });
-                servers.push(srv);
-                await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
-                const port = (srv.address() as AddressInfo).port;
-
-                try {
-                    // Rejects non-loopback URLs
-                    await expect(CdpWebSocketClient.connect('ws://evil.example.com:9222/devtools/page/1')).rejects.toThrow(/non-loopback/i);
-                    // Rejects bad Sec-WebSocket-Accept
-                    await expect(CdpWebSocketClient.connect(`ws://127.0.0.1:${port}/bad-accept`)).rejects.toThrow(/Sec-WebSocket-Accept/i);
-
-                    // Real connect + Runtime.evaluate + auto-pong
-                    const client = await CdpWebSocketClient.connect(`ws://127.0.0.1:${port}/devtools/page/hub`);
-                    expect(client.isOpen).toBe(true);
-                    const result = await client.evaluate<{ evaluated: string }>('1 + 1');
-                    expect(result).toEqual({ evaluated: '1 + 1' });
-                    expect(pongsReceived).toEqual(['ping-1']);
-                    await client.close();
-                    expect(client.isOpen).toBe(false);
-                } finally {
-                    for (const s of upgradedSockets) { s.destroy(); }
-                    upgradedSockets.clear();
-                }
+            it('selects synthetic Hub metadata without granting a public transport or evaluation capability', async () => {
+                const target = { id: 'fixture', type: 'page', title: 'Antigravity Hub', url: 'https://127.0.0.1:4321/',
+                    webSocketDebuggerUrl: 'ws://127.0.0.1:1234/devtools/page/fixture' };
+                expect(selectAntigravityHubTargets([{ ...target, title: 'Other page' }, target], { env: {} })).toEqual([target]);
+                expect(computeWebSocketAcceptKey('fixture-key')).toBe('ht05cGiQPvOGjIvqUaqwPZv0dg8=');
+                const request = vi.spyOn(require('node:http') as typeof http, 'request').mockImplementation(() => { throw new Error('unexpected I/O'); });
+                const denied = { code: 'ECDPFORBIDDENMETHOD' };
+                await expect(CdpWebSocketClient.connect(target.webSocketDebuggerUrl)).rejects.toMatchObject(denied);
+                expect(request).not.toHaveBeenCalled();
+                const client: CdpWebSocketClient = Object.create(CdpWebSocketClient.prototype);
+                expect(() => client.send('Fixture.unsupported')).toThrow(expect.objectContaining(denied));
+                await expect(client.evaluate('fixture')).rejects.toMatchObject(denied);
             });
         });
 
@@ -1561,6 +1518,602 @@ describe('[app-cdp-injector]', () => {
                 } finally {
                     await bridge.close();
                 }
+            });
+        });
+
+        describe('v2.0.0 Wave 2B: < 1,843 B Bounded Envelope, <= 640 B Compact Fallback, 409 StaleMemberHandle, Surface A1/A2 & TOS-05', () => {
+            function compileFreshOverlayClientBootstrap(): string {
+                const built = esbuild.buildSync({
+                    entryPoints: [path.resolve(__dirname, '../src/client/browser/cdp-overlay-main.ts')],
+                    bundle: true,
+                    write: false,
+                    platform: 'browser',
+                    format: 'iife',
+                    globalName: '__ACM_CDP_OVERLAY_FACTORY__',
+                    target: ['es2022', 'chrome120'],
+                    charset: 'utf8',
+                });
+                const bundleCode = built.outputFiles[0]!.text.trim();
+                const runtimeConfig = {
+                    globalKey: CDP_RUNTIME_GLOBAL_KEY,
+                    scriptVersion: '2.0.0-test',
+                    buildId: 'v2-fresh-test-build',
+                    composerHostId: CDP_COMPOSER_HOST_ID,
+                    topBarHostId: CDP_TOPBAR_HOST_ID,
+                    composerCss: getComposerOverlayCss(),
+                    topBarCss: getTopBarOverlayCss(),
+                };
+                return `(function(){${bundleCode};return __ACM_CDP_OVERLAY_FACTORY__.mountCdpOverlayRuntime(${safeJsonForScript(runtimeConfig)});})();`;
+            }
+
+            it('CC-41: enforces exact < 1,843 B (<= 1,842 B) whole-envelope budget, progressive shedding, <= 640 B bridge|inert compactFallback, and fail-closed partial credentials', () => {
+                const validToken = 'a'.repeat(64);
+                const validUrl = 'http://127.0.0.1:59871';
+
+                // 1. UTF-8 & East Asian / Emoji grapheme safe truncation caps
+                expect(Buffer.byteLength(capOverlayStringUtf8('重置倒计时超长文本测试👨‍👩‍👧‍👦1234567890', 24), 'utf8')).toBeLessThanOrEqual(24);
+                const cappedWorkerName = capOverlayStringUtf8('多智能体协作超长名称测试工作者AlphaBetaGamma', 30, 20);
+                expect(Buffer.byteLength(cappedWorkerName, 'utf8')).toBeLessThanOrEqual(30);
+
+                // 2. Exact boundary: 1,842 B passes intact; 1,843 B triggers shedding and lands < 1,843 B
+                const makeBaseV2Payload = (padLen: number) => ({
+                    language: 'zh' as const,
+                    modelName: 'x'.repeat(padLen),
+                    contextPct: 58,
+                    primaryPct: 58,
+                    primaryPctText: '58%',
+                    bridgeUrl: validUrl,
+                    bridgeToken: validToken,
+                    v2: {
+                        handleGen: 3,
+                        topBarDensity: 'detailed' as const,
+                        topBarCostScope: 'today' as const,
+                        effectiveTheme: 'paper' as const,
+                        a11yPatternOverlay: true,
+                        copyRegister: 'plain' as const,
+                        contextWarnPct: 65,
+                        contextCriticalPct: 85,
+                        cacheState: {
+                            providerModel: 'gemini_implicit_lru' as const,
+                            band: 'high' as const,
+                            lastHitPct: 92,
+                            idleSec: 14,
+                            remSec: 286,
+                        },
+                        contextMini: {
+                            basis: 'compaction' as const,
+                            headroomTurns: 11,
+                            longCtx200kRefPct: 39,
+                            billingTierPct: 39,
+                            compactionPct: 80,
+                            partsPct: [22, 6, 5, 14, 4, 5, 2, 42] as const,
+                            top3: [
+                                { label: '对话历史', slot: 1 as const, tokK: 112.4 },
+                                { label: '工具返回结果', slot: 4 as const, tokK: 71.2 },
+                                { label: '技能摘要目录', slot: 2 as const, tokK: 30.8 },
+                            ],
+                        },
+                        quotaPace: {
+                            dir: 'remaining' as const,
+                            primaryPct: 64,
+                            usedPct: 36,
+                            elapsedPct: 45,
+                            paceDeltaPct: -9,
+                            win: '5h' as const,
+                            resetText: '2h 44m',
+                            wholeText: '$18.40',
+                        },
+                        recentCallsSparkline: [
+                            [410, 118.4, 210, 0],
+                            [390, 124.2, 224, 0],
+                            [950, 92.1, 240, 1],
+                        ] as const,
+                        swarmWorkers: [
+                            { memberHandle: 'w1', name: 'author-core', modelShort: 'Carbon', state: 'working' as const, ctxPct: 62, costText: '$1.42' },
+                            { memberHandle: 'w2', name: 'verifier-tos', modelShort: 'Argon', state: 'waiting' as const, ctxPct: 31, costText: '$0.55' },
+                            { memberHandle: 'w3', name: 'helper-docs', modelShort: 'Flash', state: 'working' as const, ctxPct: 44, costText: '$0.19' },
+                        ],
+                        omittedWorkerCount: 0,
+                    },
+                });
+
+                const probe0 = serializeBoundedOverlayEnvelope(makeBaseV2Payload(10));
+                const probe0Bytes = Buffer.byteLength(JSON.stringify(probe0), 'utf8');
+                expect(probe0Bytes).toBeLessThan(1800);
+                const exactPadFor1842 = 10 + (1842 - probe0Bytes);
+
+                const exact1842 = serializeBoundedOverlayEnvelope(makeBaseV2Payload(exactPadFor1842));
+                expect(Buffer.byteLength(JSON.stringify(exact1842), 'utf8')).toBe(1842);
+                expect('compactFallback' in exact1842 && exact1842.compactFallback === true).toBe(false);
+                if (!('compactFallback' in exact1842 && exact1842.compactFallback === true)) {
+                    expect(exact1842.v2?.swarmWorkers).toHaveLength(3);
+                    expect(exact1842.v2?.omittedWorkerCount).toBe(0);
+                }
+
+                // Adding 1 more byte (1,843 B raw) MUST shed trailing worker(s), increment omittedWorkerCount, and stay <= 1,842 B!
+                const shedAt1843 = serializeBoundedOverlayEnvelope(makeBaseV2Payload(exactPadFor1842 + 1));
+                const shedBytes = Buffer.byteLength(JSON.stringify(shedAt1843), 'utf8');
+                expect(shedBytes).toBeLessThan(1843);
+                if (!('compactFallback' in shedAt1843 && shedAt1843.compactFallback === true)) {
+                    expect(shedAt1843.v2!.swarmWorkers.length).toBeLessThan(3);
+                    expect(shedAt1843.v2!.omittedWorkerCount).toBeGreaterThanOrEqual(1);
+                }
+
+                // 3. Extreme base strings (> 2,400 B) emit <= 640 B discriminated compactFallback ('bridge' & 'inert')
+                const hugeBridge = serializeBoundedOverlayEnvelope(makeBaseV2Payload(2600));
+                const hugeBridgeBytes = Buffer.byteLength(JSON.stringify(hugeBridge), 'utf8');
+                expect(hugeBridgeBytes).toBeLessThanOrEqual(640);
+                expect(hugeBridge).toMatchObject({
+                    compactFallback: true,
+                    authMode: 'bridge',
+                    bridgeUrl: validUrl,
+                    bridgeToken: validToken,
+                    effectiveTheme: 'paper',
+                    a11yPatternOverlay: true,
+                });
+                expect(decodeCompactFallbackEnvelope(hugeBridge)).toEqual(hugeBridge);
+
+                const hugeInertPayload = { ...makeBaseV2Payload(2600), bridgeUrl: undefined, bridgeToken: undefined };
+                const hugeInert = serializeBoundedOverlayEnvelope(hugeInertPayload);
+                const hugeInertBytes = Buffer.byteLength(JSON.stringify(hugeInert), 'utf8');
+                expect(hugeInertBytes).toBeLessThanOrEqual(640);
+                expect(hugeInert).toMatchObject({
+                    compactFallback: true,
+                    authMode: 'inert',
+                });
+                expect('bridgeUrl' in hugeInert && hugeInert.bridgeUrl !== undefined).toBe(false);
+                expect('bridgeToken' in hugeInert && hugeInert.bridgeToken !== undefined).toBe(false);
+                expect(decodeCompactFallbackEnvelope(hugeInert)).toEqual(hugeInert);
+
+                // 4. Partial or malformed credential pairs MUST fail closed on BOTH producer and client decoder!
+                expect(() => serializeBoundedOverlayEnvelope({ ...makeBaseV2Payload(10), bridgeToken: undefined })).toThrow(/Partial overlay bridge credential/i);
+                expect(() => serializeBoundedOverlayEnvelope({ ...makeBaseV2Payload(10), bridgeUrl: undefined })).toThrow(/Partial overlay bridge credential/i);
+                expect(() => validateCompactFallbackEnvelope({ ...hugeBridge, bridgeToken: undefined })).toThrow();
+                expect(() => validateCompactFallbackEnvelope({ ...hugeInert, bridgeToken: validToken })).toThrow();
+                expect(decodeCompactFallbackEnvelope({ ...hugeBridge, bridgeToken: undefined })).toBeNull();
+                expect(decodeCompactFallbackEnvelope({ ...hugeBridge, bridgeToken: 'short-token' })).toBeNull();
+                expect(decodeCompactFallbackEnvelope({ ...hugeBridge, bridgeUrl: 'https://evil.example.com' })).toBeNull();
+                expect(decodeCompactFallbackEnvelope({ ...hugeInert, bridgeToken: validToken })).toBeNull();
+            });
+
+            it('CC-41: enforces < 1,843 B envelope cap on BOTH initial syncToHub update AND post-missingRuntime token-rotation retry', async () => {
+                const evaluatedPayloads: Array<Record<string, unknown>> = [];
+                let evalCallIndex = 0;
+                let open = true;
+
+                const fakeClient: CdpClientLike = {
+                    get isOpen() { return open; },
+                    send: vi.fn(async (method: string) => {
+                        expect(ALLOWED_CDP_METHODS.has(method)).toBe(true);
+                        return {};
+                    }),
+                    evaluate: vi.fn(async (expr: string) => {
+                        if (expr.includes('mountCdpOverlayRuntime')) {
+                            return { installed: true, reused: false };
+                        }
+                        const applyMatch = /rt\.applyState\((\{[\s\S]*\}),\s*\{"appComposerRingEnabled":/.exec(expr);
+                        if (applyMatch) {
+                            evaluatedPayloads.push(JSON.parse(applyMatch[1]) as Record<string, unknown>);
+                        }
+                        evalCallIndex += 1;
+                        if (evalCallIndex === 1) {
+                            return { ok: false, missingRuntime: true };
+                        }
+                        return {
+                            ok: true,
+                            origin: 'https://127.0.0.1:61234',
+                            composerMounted: true,
+                            topBarMounted: true,
+                        };
+                    }),
+                    onEvent: () => () => {},
+                    onClose: () => () => {},
+                    close: async () => { open = false; },
+                };
+
+                const mgr = createCdpAmbientOverlayManager({
+                    platform: 'darwin',
+                    enableActionBridge: true,
+                    discoverActivePort: () => ({ port: 9333, wsPath: '/devtools/browser/b1', filePath: '/tmp/DevToolsActivePort' }),
+                    fetchTargets: async () => [{
+                        id: 'hub-win-1',
+                        type: 'page',
+                        title: 'Antigravity',
+                        url: 'https://127.0.0.1:61234/',
+                        webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/page/hub-win-1',
+                    }],
+                    connectClient: async () => fakeClient,
+                });
+
+                try {
+                    const oversizedPayload = makeSamplePayload({
+                        modelName: 'MegaModel-'.repeat(300),
+                    });
+                    await mgr.updatePayload(oversizedPayload);
+                    const status = await mgr.setToggles({ appComposerRingEnabled: true, appTopBarEnabled: true });
+                    expect(status.state).toBe('connected');
+
+                    expect(evaluatedPayloads.length).toBeGreaterThanOrEqual(2);
+                    for (const env of evaluatedPayloads) {
+                        const bytes = Buffer.byteLength(JSON.stringify(env), 'utf8');
+                        expect(bytes).toBeLessThan(1843);
+                        expect(bytes).toBeLessThanOrEqual(640);
+                        expect(env.compactFallback).toBe(true);
+                        expect(env.authMode).toBe('bridge');
+                    }
+                    expect(evaluatedPayloads[0].bridgeToken).not.toBe(evaluatedPayloads[1].bridgeToken);
+                } finally {
+                    await mgr.dispose();
+                }
+            });
+
+            it('CC-29: WindowOverlayHandleTable prevents 8-hex UUID collisions, rejects superseded handleGen with 409 StaleMemberHandle even while retained, and /api/overlay/action returns HTTP 409', async () => {
+                // 1. All 7 canonical v2 tabs + about + aliases accepted by ALLOWED_OVERLAY_TARGET_TABS
+                for (const v2Tab of ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings', 'about']) {
+                    expect(ALLOWED_OVERLAY_TARGET_TABS.has(v2Tab as any)).toBe(true);
+                    expect(parseOverlayTargetTab(v2Tab)).toBe(v2Tab);
+                }
+
+                // 2. Two workers sharing identical 8-hex prefix never collide; superseded handleGen -> 409 StaleMemberHandle
+                const table = createWindowOverlayHandleTable({ maxRetainedGenerations: 4 });
+                table.registerPanelWindowBinding('cdp-target-A', 'win-1');
+                table.registerPanelWindowBinding('cdp-target-B', 'win-2');
+
+                const rootId = 'root-cascade-0001';
+                const uuid1 = 'deadbeef-1111-4000-8000-000000000001';
+                const uuid2 = 'deadbeef-2222-4000-8000-000000000002';
+                const gen1 = mintWindowWorkerHandles(table, 'win-1', rootId, [uuid1, uuid2]);
+                expect(gen1.handleGen).toBe(1);
+                expect(gen1.handleByMemberId.get(uuid1)).toBe('w0');
+                expect(gen1.handleByMemberId.get(uuid2)).toBe('w1');
+
+                expect(resolveActiveWorkerHandle(table, {
+                    cdpTargetId: 'cdp-target-A',
+                    memberHandle: 'w0',
+                    handleGen: 1,
+                })).toEqual({
+                    ok: true,
+                    windowId: 'win-1',
+                    rootCascadeId: rootId,
+                    memberId: uuid1,
+                    memberHandle: 'w0',
+                    handleGen: 1,
+                });
+                expect(resolveActiveWorkerHandle(table, {
+                    cdpTargetId: 'cdp-target-A',
+                    memberHandle: 'w1',
+                    handleGen: 1,
+                })).toEqual({
+                    ok: true,
+                    windowId: 'win-1',
+                    rootCascadeId: rootId,
+                    memberId: uuid2,
+                    memberHandle: 'w1',
+                    handleGen: 1,
+                });
+
+                // Cross-window cdpTargetId MUST fail closed with 409 StaleMemberHandle
+                expect(resolveActiveWorkerHandle(table, {
+                    cdpTargetId: 'cdp-target-B',
+                    memberHandle: 'w0',
+                    handleGen: 1,
+                })).toMatchObject({ ok: false, statusCode: 409, code: 'StaleMemberHandle' });
+
+                // Re-minting advances activeHandleGen to 2 while gen 1 is STILL retained in retainedGenerations;
+                // delayed click carrying handleGen: 1 MUST return 409 StaleMemberHandle!
+                const gen2 = mintWindowWorkerHandles(table, 'win-1', rootId, [uuid2]);
+                expect(gen2.handleGen).toBe(2);
+                expect(table.hasRetainedGeneration('win-1', 1)).toBe(true);
+                expect(resolveActiveWorkerHandle(table, {
+                    cdpTargetId: 'cdp-target-A',
+                    memberHandle: 'w0',
+                    handleGen: 1,
+                })).toMatchObject({ ok: false, statusCode: 409, code: 'StaleMemberHandle' });
+                expect(resolveActiveWorkerHandle(table, {
+                    cdpTargetId: 'cdp-target-A',
+                    memberHandle: 'w0',
+                    handleGen: 2,
+                })).toEqual({
+                    ok: true,
+                    windowId: 'win-1',
+                    rootCascadeId: rootId,
+                    memberId: uuid2,
+                    memberHandle: 'w0',
+                    handleGen: 2,
+                });
+
+                // Revoking target binding immediately invalidates resolution -> 409
+                table.revokePanelWindowBinding('cdp-target-A');
+                expect(resolveActiveWorkerHandle(table, {
+                    cdpTargetId: 'cdp-target-A',
+                    memberHandle: 'w0',
+                    handleGen: 2,
+                })).toMatchObject({ ok: false, statusCode: 409, code: 'StaleMemberHandle' });
+
+                // 3. HTTP /api/overlay/action forwards { memberHandle, handleGen, targetId } and responds HTTP 409 on StaleMemberHandle
+                table.registerPanelWindowBinding('cdp-target-live', 'win-1');
+                const origin = 'https://127.0.0.1:62409';
+                const bridge = await createOverlayActionBridge({
+                    allowedOrigin: origin,
+                    onAction: (action) => {
+                        const ext = action as CdpOverlayBridgeAction & { memberHandle?: string; handleGen?: number };
+                        if (ext.memberHandle && typeof ext.handleGen === 'number') {
+                            const res = resolveActiveWorkerHandle(table, {
+                                cdpTargetId: action.targetId,
+                                memberHandle: ext.memberHandle,
+                                handleGen: ext.handleGen,
+                            });
+                            if (!res.ok) {
+                                throw createStaleMemberHandleError(res.error);
+                            }
+                        }
+                    },
+                });
+                const targetGrantToken = crypto.randomBytes(32).toString('hex');
+                bridge.registerTargetGrant?.({
+                    targetId: 'cdp-target-live',
+                    token: targetGrantToken,
+                    allowedOrigin: origin,
+                    allowedCommands: new Set(['openPanel', 'refresh', 'togglePause', 'focusConversation']),
+                    issuedAt: Date.now(),
+                    targetUrl: `${origin}/`,
+                });
+                try {
+                    const postAction = (body: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> }> =>
+                        new Promise((resolve, reject) => {
+                            const raw = JSON.stringify(body);
+                            const u = new URL(`${bridge.url}/api/overlay/action`);
+                            const req = http.request({
+                                hostname: u.hostname,
+                                port: Number(u.port),
+                                path: u.pathname,
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    'Content-Length': Buffer.byteLength(raw),
+                                    Origin: origin,
+                                    'X-Monitor-Token': targetGrantToken,
+                                },
+                            }, (res) => {
+                                let text = '';
+                                res.setEncoding('utf8');
+                                res.on('data', chunk => { text += chunk; });
+                                res.on('end', () => resolve({ status: res.statusCode ?? 0, json: JSON.parse(text) }));
+                            });
+                            req.on('error', reject);
+                            req.end(raw);
+                        });
+
+                    const staleRes = await postAction({
+                        command: 'openPanel',
+                        source: 'topbar',
+                        targetTab: 'context',
+                        memberHandle: 'w0',
+                        handleGen: 1,
+                    });
+                    expect(staleRes.status).toBe(409);
+                    expect(staleRes.json).toMatchObject({ ok: false, code: 'StaleMemberHandle' });
+
+                    const freshRes = await postAction({
+                        command: 'openPanel',
+                        source: 'topbar',
+                        targetTab: 'context',
+                        memberHandle: 'w0',
+                        handleGen: 2,
+                    });
+                    expect(freshRes.status).toBe(200);
+                    expect(freshRes.json).toMatchObject({ ok: true, command: 'openPanel' });
+                } finally {
+                    await bridge.close();
+                }
+            });
+
+            it('CC-42, XP-12 & TOS-05: Surface A1 (5-tab Popover, 词元/秒, 409 notice) & Surface A2 (26/28/30/32px >=9px Ring, 99+, <defs><pattern>, Handoff CTA) render with zero innerHTML', async () => {
+                // 1. CSS contract verification (8-state SANROKstudio + 4 presets >= 9px + Linux CJK font stack + zero transform scale)
+                const sharedCss = getSharedOverlayThemeCss();
+                const composerCss = getComposerOverlayCss();
+                const topBarCss = getTopBarOverlayCss();
+                expect(sharedCss).toContain(LINUX_SAFE_CJK_FONT_STACK);
+                expect(sharedCss).toContain(':host([data-acm-theme="paper"])');
+                expect(sharedCss).toContain(':host([data-acm-theme="ink"])');
+                expect(sharedCss).toContain(':host([data-acm-theme="hc-dark"])');
+                expect(sharedCss).toContain(':host([data-acm-theme="hc-light"])');
+                expect(sharedCss).toContain(':host([data-a11y-pattern="true"])');
+                expect(sharedCss).toContain(':host([data-polarity-switching="1"])');
+                expect(sharedCss).toMatch(/:host\(\[data-font-size="compact"\]\)[\s\S]*?--acm-ring-size:\s*26px;[\s\S]*?--acm-ring-pct-fs:\s*9px;/);
+                expect(sharedCss).toMatch(/:host\(\[data-font-size="normal"\]\)[\s\S]*?--acm-ring-size:\s*28px;[\s\S]*?--acm-ring-pct-fs:\s*9\.5px;/);
+                expect(sharedCss).toMatch(/:host\(\[data-font-size="large"\]\)[\s\S]*?--acm-ring-size:\s*30px;[\s\S]*?--acm-ring-pct-fs:\s*10px;/);
+                expect(sharedCss).toMatch(/:host\(\[data-font-size="xlarge"\]\)[\s\S]*?--acm-ring-size:\s*32px;[\s\S]*?--acm-ring-pct-fs:\s*10\.5px;/);
+                expect(sharedCss).toMatch(/\.acm-swarm-list\s*\{[^}]*max-height:\s*148px;[^}]*overflow-y:\s*auto;/);
+                expect(composerCss).toContain('width: min(356px, calc(100vw - 20px))');
+                expect(composerCss).toContain('overflow: visible');
+                expect(composerCss).not.toContain('crispEdges');
+                expect(composerCss).not.toMatch(/transform:\s*scale\(/);
+                expect(topBarCss).toContain('grid-template-columns: repeat(5, minmax(0, 1fr))');
+
+                // 2. Fresh v2 client bundle TOS-05 check + live DOM execution
+                const freshBootstrap = compileFreshOverlayClientBootstrap();
+                for (const forbidden of [
+                    /\binnerHTML\b/,
+                    /\bouterHTML\b/,
+                    /\binsertAdjacentHTML\b/,
+                    /\bdocument\.write\b/,
+                    /\bdocument\.cookie\b/,
+                    /\blocalStorage\b/,
+                    /\bsessionStorage\b/,
+                    /\bindexedDB\b/,
+                    /\beval\s*\(/,
+                    /\bnew\s+Function\b/,
+                ]) {
+                    expect(freshBootstrap).not.toMatch(forbidden);
+                }
+
+                const dom = createFakeDomContext({ innerWidth: 1440 });
+                const fetchCalls: Array<{ url: string; init: Record<string, unknown> }> = [];
+                let nextFetchStatus = 200;
+                let nextFetchJson: Record<string, unknown> = { ok: true };
+                (dom.ctx as Record<string, unknown>).fetch = async (url: string, init: Record<string, unknown>) => {
+                    fetchCalls.push({ url, init });
+                    return {
+                        ok: nextFetchStatus >= 200 && nextFetchStatus < 300,
+                        status: nextFetchStatus,
+                        json: async () => nextFetchJson,
+                    };
+                };
+
+                const boot = vm.runInContext(freshBootstrap, dom.ctx) as { installed: boolean };
+                expect(boot.installed).toBe(true);
+
+                const v2Payload = {
+                    ...makeSamplePayload({
+                        language: 'zh',
+                        contextPct: 104,
+                        primaryPct: 104,
+                        primaryPctText: '104%',
+                        outputSpeedTps: 88.6,
+                        todayCostFormatted: '$6.40',
+                        estCostFormatted: '$1.85',
+                        bridgeUrl: 'http://127.0.0.1:54321',
+                        bridgeToken: 'f'.repeat(64),
+                    }),
+                    composerRingSize: 'xlarge',
+                    v2: {
+                        handleGen: 7,
+                        topBarDensity: 'detailed',
+                        topBarCostScope: 'today',
+                        effectiveTheme: 'paper',
+                        a11yPatternOverlay: true,
+                        copyRegister: 'plain',
+                        contextWarnPct: 65,
+                        contextCriticalPct: 85,
+                        cacheState: {
+                            providerModel: 'gemini_implicit_lru',
+                            band: 'high',
+                            lastHitPct: 95,
+                            idleSec: 8,
+                            remSec: 292,
+                        },
+                        contextMini: {
+                            basis: 'compaction',
+                            headroomTurns: 3,
+                            longCtx200kRefPct: 39,
+                            billingTierPct: 39,
+                            compactionPct: 80,
+                            partsPct: [30, 10, 8, 22, 10, 12, 8, 0],
+                            top3: [
+                                { label: '对话历史', slot: 1, tokK: 150 },
+                                { label: '工具返回结果', slot: 4, tokK: 110 },
+                            ],
+                        },
+                        quotaPace: {
+                            dir: 'remaining',
+                            primaryPct: 70,
+                            usedPct: 30,
+                            elapsedPct: 50,
+                            paceDeltaPct: -20,
+                            win: '5h',
+                            resetText: '2h 30m',
+                        },
+                        recentCallsSparkline: [
+                            [320, 82.5, 190, 0],
+                            [410, 88.6, 241, 1],
+                        ],
+                        lastWaterfallMs: [20, 310, 180, 920, 60],
+                        swarmWorkers: [
+                            { memberHandle: 'w1', name: 'cdp-surfaces', modelShort: 'Carbon', state: 'working', ctxPct: 54 },
+                        ],
+                        omittedWorkerCount: 1,
+                        handoffBriefText: '# Handoff Brief v2\n- Ready',
+                    },
+                };
+
+                const applyRes = vm.runInContext(
+                    `window[${safeJsonForScript(CDP_RUNTIME_GLOBAL_KEY)}].applyState(${safeJsonForScript(v2Payload)}, { appComposerRingEnabled: true, appTopBarEnabled: true })`,
+                    dom.ctx,
+                ) as { ok: boolean; composerMounted: boolean; topBarMounted: boolean };
+                expect(applyRes.ok).toBe(true);
+                expect(applyRes.composerMounted).toBe(true);
+                expect(applyRes.topBarMounted).toBe(true);
+
+                const compHost = dom.doc.getElementById(CDP_COMPOSER_HOST_ID)!;
+                const topHost = dom.doc.getElementById(CDP_TOPBAR_HOST_ID)!;
+                expect(compHost.getAttribute('data-font-size')).toBe('xlarge');
+                expect(compHost.getAttribute('data-acm-theme')).toBe('paper');
+                expect(compHost.getAttribute('data-a11y-pattern')).toBe('true');
+
+                // Surface A2: viewBox 0 0 32 32, 7 inner ring segments, outer <65% calm Graphite quota arc + .q-elapsed, "99+" center, per-SVG <defs><pattern>, >=85% Handoff CTA
+                const compSr = compHost.shadowRoot!;
+                const ringSvg = compSr.querySelector('.acm-ring-svg')!;
+                expect(ringSvg.getAttribute('viewBox')).toBe('0 0 32 32');
+                expect(ringSvg.querySelectorAll('pattern').length).toBe(12);
+                expect(ringSvg.querySelectorAll('linearGradient').length).toBe(0);
+                expect(compSr.querySelectorAll('.acm-ring-seg').length).toBe(7);
+                const outerQuotaArc = compSr.querySelector('.acm-ring-quota-arc')!;
+                expect(outerQuotaArc.classList.contains('is-warn')).toBe(false);
+                expect(outerQuotaArc.classList.contains('is-danger')).toBe(false);
+                expect(compSr.querySelector('.q-elapsed')!.style.display).toBe('');
+                expect(compSr.querySelector('.acm-ring-pct')!.textContent).toBe('99+');
+                expect(compSr.querySelector('[data-handoff-cta="true"]')!.style.display).toBe('flex');
+                expect(compSr.querySelector('.acm-minibar-svg')!.querySelectorAll('pattern').length).toBe(12);
+
+                // Surface A1: 4 permanent [data-view] pills, plain register '词元/秒', empirical cache dot, Today cost scope, and 5-tab Popover ('quota'|'context'|'speed'|'cost'|'team')
+                const topSr = topHost.shadowRoot!;
+                expect(topSr.querySelectorAll('[data-view]').length).toBe(4);
+                expect(topSr.querySelector('[data-view="speed"]')!.collectText()).toContain('88.6 词元/秒');
+                expect(topSr.querySelector('[data-view="speed"]')!.collectText()).not.toContain('字/秒');
+                expect(topSr.querySelector('[data-view="total"]')!.collectText()).toContain('$6.40');
+                expect(topSr.querySelector('.acm-cache-dot')!.getAttribute('data-cache-band')).toBe('high');
+                expect(topSr.querySelectorAll('.acm-qp-tab').length).toBe(5);
+                expect(topSr.querySelector('[data-tab-view="cost"]')).toBeTruthy();
+                expect(topSr.querySelector('[data-tab-view="team"]')).toBeTruthy();
+
+                // Speed tab renders 10-call sparklines + 5-stage waterfall
+                topSr.querySelector('[data-view="speed"]')!.click();
+                expect(topSr.querySelectorAll('.acm-sparkline-svg').length).toBe(2);
+                expect(topSr.querySelector('.acm-waterfall-svg')).toBeTruthy();
+
+                // Team tab worker click posts { memberHandle: 'w1', handleGen: 7 } and displays non-destructive notice on 409 StaleMemberHandle
+                topSr.querySelector('[data-tab-view="team"]')!.click();
+                const workerRow = topSr.querySelector('[data-member-handle="w1"]')!;
+                expect(workerRow).toBeTruthy();
+                nextFetchStatus = 409;
+                nextFetchJson = { ok: false, code: 'StaleMemberHandle', error: 'handleGen 7 superseded by 8' };
+                fetchCalls.length = 0;
+                workerRow.click();
+                await new Promise(resolve => setTimeout(resolve, 10));
+                expect(fetchCalls).toHaveLength(1);
+                expect(JSON.parse(String(fetchCalls[0].init.body))).toEqual({
+                    command: 'openPanel',
+                    source: 'topbar',
+                    targetTab: 'context',
+                    memberHandle: 'w1',
+                    handleGen: 7,
+                });
+                const staleNotice = topSr.querySelector('[data-stale-handle-notice="true"]')!;
+                expect(staleNotice).toBeTruthy();
+                expect(staleNotice.style.display).toBe('block');
+                expect(topSr.querySelector('.acm-quota-popover')!.classList.contains('is-open')).toBe(true);
+
+                // Client fail-closed rejection on partial credentials vs clean acceptance of valid compactFallback: true
+                const badPartialRes = vm.runInContext(
+                    `window[${safeJsonForScript(CDP_RUNTIME_GLOBAL_KEY)}].applyState({ compactFallback: true, effectiveTheme: 'dark', a11yPatternOverlay: false, privacyMasked: false, contextPct: 40, contextSeverity: 'normal', quotaPrimaryPct: 70, quotaUsedPct: 30, quotaDir: 'remaining', activeWorkerCount: 0, authMode: 'bridge', bridgeUrl: 'http://127.0.0.1:54321' }, { appComposerRingEnabled: true, appTopBarEnabled: true })`,
+                    dom.ctx,
+                ) as { ok: boolean; rejectedReason?: string };
+                expect(badPartialRes.ok).toBe(false);
+                expect(badPartialRes.rejectedReason).toBe('invalid_compact_fallback');
+
+                const validCompactInert = serializeBoundedOverlayEnvelope({
+                    language: 'zh',
+                    modelName: 'Huge-'.repeat(400),
+                    contextPct: 42,
+                    sessionQuota5hPct: 75,
+                });
+                const okCompactRes = vm.runInContext(
+                    `window[${safeJsonForScript(CDP_RUNTIME_GLOBAL_KEY)}].applyState(${safeJsonForScript(validCompactInert)}, { appComposerRingEnabled: true, appTopBarEnabled: true })`,
+                    dom.ctx,
+                ) as { ok: boolean; compactFallback?: boolean };
+                expect(okCompactRes).toMatchObject({ ok: true, compactFallback: true });
+                expect(compSr.querySelector('.acm-ring-pct')!.textContent).toBe('42');
             });
         });
     });

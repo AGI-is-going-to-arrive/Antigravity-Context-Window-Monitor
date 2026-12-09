@@ -2,8 +2,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { CURRENCY_CODES } from '../src/core/currency';
 import {
     CALIBRATED_BURN_THRESHOLD,
+    computeModelShareL1Distance,
     evaluateQuotaCapBaselineComparison,
     isCustomModelForQuotaCap,
+    L1_MIX_SHIFT_EPS,
+    L1_MIX_SHIFT_THRESHOLD,
+    LS_CACHE_LAG_GRACE_5H_MS,
+    LS_CACHE_LAG_GRACE_7D_MS,
     MAX_5H_CYCLE_HISTORY,
     MAX_7D_CYCLE_HISTORY,
     mergeQuotaCapState3Way,
@@ -12,8 +17,18 @@ import {
     QUOTA_CAP_DISCLAIMER_EN,
     QUOTA_CAP_DISCLAIMER_ZH,
     QuotaCapEstimator,
+    resolveCacheLagGraceMs,
     resolveQuotaCapSeriesKey,
 } from '../src/core/quota-cap-estimator';
+import { collectPoolCallsForQuotaCap } from '../src/core/quota-cap-runtime';
+import {
+    buildQuotaBurnCurveSvg,
+    evaluateOlsQuotaRunway,
+    evaluateQuotaPaceDelta,
+    extractActiveBurnSegment,
+} from '../src/core/quota-curve';
+import { buildWeeklyQuotaSeriesKey } from '../src/quota-runway';
+import { DailyLedger } from '../src/daily-ledger';
 import {
     formatQuotaCapBaselineBadge,
     formatQuotaCapMixShiftNote,
@@ -750,6 +765,393 @@ describe('[quota-cap-estimator] Dual-track estimation, 6 guards, shrinkage/mix a
             setLanguageInMemory('both');
             expect(resolveIdePerViewLanguage(420, { vscodeLanguage: 'zh-CN' })).toBe('zh');
             expect(resolveIdePerViewLanguage(1024, { vscodeLanguage: 'zh-CN' })).toBe('both');
+        });
+    });
+
+    describe('6. v2 Pool-Weighted Valuation (CC-32), 7-State OLS (CC-33 / D05) & Custom 4-Part Keys (CC-35 / D06)', () => {
+        it('CC-32: keeps pool_baseline_weighted C_pool invariant across Neon (w=1) and Carbon (w=3), pre-resolves M537/M667, and excludes unattributable intervals', () => {
+            const est = new QuotaCapEstimator();
+            const key = { account: 'pool@x.com', pool: 'gemini', window: '5h' as const };
+            const t0 = Date.parse('2026-12-08T00:00:00Z');
+            const resetEpoch = t0 + 5 * 3600_000;
+
+            est.observe({ ...key, remainingFraction: 1, resetTime: null, observedAtMs: t0 });
+            // Turn 1: Neon (w=1) spends $3.00 for 5% drop (1.00 -> 0.95) => C_pool = $60
+            est.observe({
+                ...key,
+                remainingFraction: 0.95,
+                resetEpoch,
+                observedAtMs: t0 + 20_000,
+                calls: [{ callId: 'n1', timestampMs: t0 + 15_000, model: 'MODEL_PLACEHOLDER_M537', costUsd: 3.0, isPriced: true }],
+            });
+            // Turn 2: Carbon (w=3) spends $1.00 for 5% drop (0.95 -> 0.90) => weighted = $3.00, C_pool stays $60!
+            est.observe({
+                ...key,
+                remainingFraction: 0.90,
+                resetEpoch,
+                observedAtMs: t0 + 40_000,
+                calls: [{ callId: 'c1', timestampMs: t0 + 35_000, model: 'MODEL_PLACEHOLDER_M427', costUsd: 1.0, isPriced: true }],
+            });
+            // Turn 3: Unpriced strict call across 10% drop (0.90 -> 0.80) => excluded from BOTH numerator and denominator!
+            est.observe({
+                ...key,
+                remainingFraction: 0.80,
+                resetEpoch,
+                observedAtMs: t0 + 60_000,
+                calls: [{ callId: 'strict-u1', timestampMs: t0 + 55_000, model: 'MODEL_PLACEHOLDER_M537', costUsd: null, isPriced: false }],
+            });
+
+            const rawProj = est.project(key, { valuationBasis: 'actual_api_1x' });
+            expect(rawProj.pairedCostUsd).toBeCloseTo(4.0, 5);
+            expect(rawProj.pairedBurnFraction).toBeCloseTo(0.10, 5); // 0.10 unpriced drop excluded from denominator!
+            expect(rawProj.impliedCapUsd).toBeCloseTo(40, 5);
+            expect(rawProj.impliedPoolBaselineCapUsd).toBeCloseTo(60, 5);
+
+            const weightedNeon = est.project(key, {
+                valuationBasis: 'pool_baseline_weighted',
+                activeModel: 'MODEL_PLACEHOLDER_M537',
+                orchestratorPricingMode: 'mapped',
+            });
+            expect(weightedNeon.impliedCapUsd).toBeCloseTo(60, 5);
+            expect(weightedNeon.activeModelWeight).toBe(1.0);
+            expect(weightedNeon.activeModelRemainingUsd).toBeCloseTo(0.80 * 60, 5);
+            expect(weightedNeon.activeModelUnavailableReason).toBeNull();
+
+            const weightedCarbon = est.project(key, {
+                valuationBasis: 'pool_baseline_weighted',
+                activeModel: 'MODEL_PLACEHOLDER_M667',
+                orchestratorPricingMode: 'mapped',
+            });
+            expect(weightedCarbon.activeModelWeight).toBe(3.0);
+            expect(weightedCarbon.activeModelRemainingUsd).toBeCloseTo((0.80 * 60) / 3, 5);
+
+            const strictOrch = est.project(key, {
+                valuationBasis: 'pool_baseline_weighted',
+                activeModel: 'MODEL_PLACEHOLDER_M537',
+                orchestratorPricingMode: 'strict',
+            });
+            expect(strictOrch.activeModelRemainingUsd).toBeNull();
+            expect(strictOrch.activeModelUnavailableReason).toBe('unpriced_strict_route');
+
+            const unknownModel = est.project(key, {
+                valuationBasis: 'pool_baseline_weighted',
+                activeModel: 'mystery-unverified-model',
+            });
+            expect(unknownModel.activeModelRemainingUsd).toBeNull();
+            expect(unknownModel.activeModelUnavailableReason).toBe('unknown_model_weight');
+            expect(QUOTA_CAP_DISCLAIMER_EN).toContain('<= 0% overage');
+            expect(QUOTA_CAP_DISCLAIMER_ZH).toContain('<= 0% 超额');
+        });
+
+        it('CC-32: enforces float-tolerant unhalved L1 >= 0.15 - 1e-9 boundary (0.149 normal vs exact 0.15 & 0.151 mix_shift_likely)', () => {
+            expect(L1_MIX_SHIFT_THRESHOLD).toBe(0.15);
+            expect(L1_MIX_SHIFT_EPS).toBe(1e-9);
+
+            const baseHistory = [
+                {
+                    resetEpoch: 1000,
+                    settledAtMs: 1000,
+                    pairedCostUsd: 10,
+                    pairedBurnFraction: 0.2,
+                    impliedCapUsd: 50,
+                    confidence: 'calibrated' as const,
+                    cacheHitPct: 0.80,
+                    outputSharePct: 0.1,
+                    dominantModel: 'gemini-4-neon',
+                    modelCosts: { 'gemini-4-neon': 5.0, 'gemini-4-carbon': 5.0 },
+                    contaminated: null,
+                },
+                {
+                    resetEpoch: 2000,
+                    settledAtMs: 2000,
+                    pairedCostUsd: 10,
+                    pairedBurnFraction: 0.2,
+                    impliedCapUsd: 50,
+                    confidence: 'calibrated' as const,
+                    cacheHitPct: 0.80,
+                    outputSharePct: 0.1,
+                    dominantModel: 'gemini-4-neon',
+                    modelCosts: { 'gemini-4-neon': 5.0, 'gemini-4-carbon': 5.0 },
+                    contaminated: null,
+                },
+            ];
+
+            // 1. L1 = |0.5745 - 0.5| + |0.4255 - 0.5| = 0.149 < 0.15 - 1e-9 -> 'shrunk' (not mix_shift_likely)
+            const l1_149 = computeModelShareL1Distance(
+                { 'gemini-4-neon': 57.45, 'gemini-4-carbon': 42.55 },
+                { 'gemini-4-neon': 50, 'gemini-4-carbon': 50 },
+            )!;
+            expect(l1_149).toBeCloseTo(0.149, 12);
+            const cmp149 = evaluateQuotaCapBaselineComparison({
+                subject: {
+                    impliedCapUsd: 35,
+                    pairedBurnFraction: 0.2,
+                    cacheHitPct: 0.80,
+                    dominantModel: 'gemini-4-carbon',
+                    modelCosts: { 'gemini-4-neon': 57.45, 'gemini-4-carbon': 42.55 },
+                },
+                history: baseHistory,
+            });
+            expect(cmp149.status).toBe('shrunk');
+
+            // 2. Exact mathematical L1 = 0.15 (IEEE-754 0.14999999999999997) >= 0.15 - 1e-9 -> 'mix_shift_likely'!
+            const cmp150 = evaluateQuotaCapBaselineComparison({
+                subject: {
+                    impliedCapUsd: 35,
+                    pairedBurnFraction: 0.2,
+                    cacheHitPct: 0.80,
+                    dominantModel: 'gemini-4-neon',
+                    modelCosts: { 'gemini-4-neon': 57.5, 'gemini-4-carbon': 42.5 },
+                },
+                history: baseHistory,
+            });
+            expect(cmp150.status).toBe('mix_shift_likely');
+            expect(cmp150.mixNoteReason).toBe('model_shift');
+
+            // 3. L1 = 0.151 -> 'mix_shift_likely'
+            const cmp151 = evaluateQuotaCapBaselineComparison({
+                subject: {
+                    impliedCapUsd: 35,
+                    pairedBurnFraction: 0.2,
+                    cacheHitPct: 0.80,
+                    dominantModel: 'gemini-4-neon',
+                    modelCosts: { 'gemini-4-neon': 57.55, 'gemini-4-carbon': 42.45 },
+                },
+                history: baseHistory,
+            });
+            expect(cmp151.status).toBe('mix_shift_likely');
+        });
+
+        it('CC-32: applies 60m 7d cache-lag grace at BOTH pending expiry and late ingestion, plus single-account CLI pairing', () => {
+            expect(resolveCacheLagGraceMs('5h')).toBe(LS_CACHE_LAG_GRACE_5H_MS);
+            expect(resolveCacheLagGraceMs('7d')).toBe(LS_CACHE_LAG_GRACE_7D_MS);
+            expect(resolveCacheLagGraceMs('weekly')).toBe(3_600_000);
+
+            const est = new QuotaCapEstimator();
+            const key7d = { account: 'lag@x.com', pool: 'gemini', window: '7d' as const };
+            const t0 = 1_750_000_000_000;
+            const reset7d = t0 + 7 * 86_400_000;
+
+            est.observe({ ...key7d, remainingFraction: 0.90, resetEpoch: reset7d, observedAtMs: t0 });
+            // Late-ingested call stamped 35m earlier (>10m 5h grace, <=60m 7d grace) -> accepted on 7d!
+            est.observe({
+                ...key7d,
+                remainingFraction: 0.90,
+                resetEpoch: reset7d,
+                observedAtMs: t0 + 40 * 60_000,
+                calls: [{ callId: 'late-35m', timestampMs: t0 + 5 * 60_000, model: 'gemini-4-neon', costUsd: 4.0, isPriced: true }],
+            });
+            // Still alive after another 20m (total age 55m <= 60m) when LS finally drops 0.90 -> 0.88!
+            est.observe({
+                ...key7d,
+                remainingFraction: 0.88,
+                resetEpoch: reset7d,
+                observedAtMs: t0 + 60 * 60_000,
+            });
+            expect(est.project(key7d).impliedCapUsd).toBeCloseTo(200, 5);
+
+            // Single-account CLI spend pairing (`knownAccountCount === 1`) vs multi-account quarantine
+            const nowDate = new Date();
+            const todayKey = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`;
+            const ledger = new DailyLedger(todayKey, 'cli');
+            ledger.recordCalls([
+                {
+                    dedupKey: 'cli-conv:1',
+                    cascadeId: 'cli-conv',
+                    call: {
+                        stepIndices: [1],
+                        executionId: 'cli-exec-1',
+                        model: 'MODEL_PLACEHOLDER_M535',
+                        modelDisplay: 'Gemini 4 Neon (XHigh)',
+                        responseModel: 'gemini-4-neon-xhigh',
+                        modelAccuracy: 'exact',
+                        inputTokens: 100_000,
+                        outputTokens: 10_000,
+                        thinkingTokens: 0,
+                        responseTokens: 10_000,
+                        cacheReadTokens: 0,
+                        cacheCreationTokens: 0,
+                        apiProvider: 'GOOGLE_GEMINI',
+                        ttftSeconds: 0.5,
+                        streamingSeconds: 2.0,
+                        credits: 0,
+                        creditType: '',
+                        hasError: false,
+                        errorMessage: '',
+                        contextTokensUsed: 110_000,
+                        completionConfig: null,
+                        systemPromptSnippet: '',
+                        toolCount: 0,
+                        toolNames: [],
+                        promptSectionTitles: [],
+                        promptSnippet: '',
+                        promptSource: 'none',
+                        messagePromptCount: 0,
+                        messageMetadataKeys: [],
+                        responseHeaderKeys: [],
+                        userMessageAnchors: [],
+                        aiSnippetsByStep: {},
+                        retries: 0,
+                        stopReason: '',
+                        retryTokensIn: 0,
+                        retryTokensOut: 0,
+                        retryCredits: 0,
+                        retryErrors: [],
+                        timeSinceLastInvocation: 0,
+                        tokenBreakdownGroups: [],
+                        createdAt: nowDate.toISOString(),
+                        latestStableMessageIndex: 0,
+                        startStepIndex: 0,
+                        checkpointIndex: 0,
+                        checkpointSummaries: [],
+                        systemContextItems: [],
+                        toolCallsByStep: {},
+                        contextWindowCapacity: 512_000,
+                        accountEmail: 'unverified_cli',
+                    },
+                    account: 'unverified_cli',
+                    surface: 'cli',
+                },
+            ]);
+
+            const multiAcct = collectPoolCallsForQuotaCap({
+                accountEmail: 'solo@user.dev',
+                dailyLedger: ledger,
+                knownAccountCount: 2,
+            });
+            expect(multiAcct.get('gemini') ?? []).toHaveLength(0);
+
+            const singleAcct = collectPoolCallsForQuotaCap({
+                accountEmail: 'solo@user.dev',
+                dailyLedger: ledger,
+                knownAccountCount: 1,
+                concurrentUnpairedCliActivity: false,
+            });
+            expect(singleAcct.get('gemini') ?? []).toHaveLength(1);
+        });
+
+        it('CC-33 & CC-35 (D05 & D06): enforces 7-state strict-precedence OLS, stepDropE8 >= dtMs, [-5%, +5%] pace deadband, quoted SVG, and custom 4-part keys', () => {
+            // D06: 4-part key preserves 'custom' verbatim
+            expect(buildWeeklyQuotaSeriesKey({ account: 'A', pool: 'gem', window: '5h', resetEpoch: 123 })).toBe('a|gem|5h|123');
+            expect(buildWeeklyQuotaSeriesKey({ account: 'A', pool: 'gem', window: '7d', resetEpoch: 123 })).toBe('a|gem|7d|123');
+            expect(buildWeeklyQuotaSeriesKey({ account: 'A', pool: 'gem', window: 'custom', resetEpoch: 123 })).toBe('a|gem|custom|123');
+
+            const H = 3_600_000;
+            const t0 = 1_750_000_000_000;
+
+            // 1. reset_pending (wins even over exhausted/flat when nowMs >= resetAtMs)
+            expect(evaluateOlsQuotaRunway({
+                samples: [{ timestampMs: t0, remainingPct: 0 }],
+                nowMs: t0 + 5 * H,
+                resetAtMs: t0 + 5 * H,
+            }).state).toBe('reset_pending');
+
+            // 2. exhausted (remainingPct <= 0 before resetAtMs)
+            expect(evaluateOlsQuotaRunway({
+                samples: [{ timestampMs: t0, remainingPct: 0 }],
+                nowMs: t0 + H,
+                resetAtMs: t0 + 5 * H,
+            }).state).toBe('exhausted');
+
+            // 3. insufficient_samples (< 3 points)
+            expect(evaluateOlsQuotaRunway({
+                samples: [{ timestampMs: t0, remainingPct: 90 }, { timestampMs: t0 + H, remainingPct: 80 }],
+                nowMs: t0 + H,
+                resetAtMs: t0 + 5 * H,
+                windowKind: '5h',
+            }).state).toBe('insufficient_samples');
+
+            // 4. reset_time_unknown (missing/zero resetAtMs NEVER falls through to safe_until_reset!)
+            const unknownReset = evaluateOlsQuotaRunway({
+                samples: [
+                    { timestampMs: t0, remainingPct: 90 },
+                    { timestampMs: t0 + H, remainingPct: 80 },
+                    { timestampMs: t0 + 2 * H, remainingPct: 70 },
+                ],
+                nowMs: t0 + 2 * H,
+                resetAtMs: null,
+                windowKind: '5h',
+            });
+            expect(unknownReset.state).toBe('reset_time_unknown');
+            expect(unknownReset.burnRatePctPerHour).toBeCloseTo(10, 4);
+
+            // 5. depletes_before_reset (including 1% remaining with future tZero < resetAtMs!)
+            const onePctFutureDeplete = evaluateOlsQuotaRunway({
+                samples: [
+                    { timestampMs: t0, remainingPct: 21 },
+                    { timestampMs: t0 + H, remainingPct: 11 },
+                    { timestampMs: t0 + 2 * H, remainingPct: 1 },
+                ],
+                nowMs: t0 + 2 * H,
+                resetAtMs: t0 + 5 * H,
+                windowKind: '5h',
+            });
+            expect(onePctFutureDeplete.state).toBe('depletes_before_reset');
+            expect(onePctFutureDeplete.tZeroMs).toBeGreaterThan(t0 + 2 * H);
+
+            // 6. stale_projection_reanchoring (tZero <= nowMs while 0 < remainingPct <= 5 survived past projected zero)
+            const staleReanchor = evaluateOlsQuotaRunway({
+                samples: [
+                    { timestampMs: t0, remainingPct: 21 },
+                    { timestampMs: t0 + H, remainingPct: 11 },
+                    { timestampMs: t0 + 2 * H, remainingPct: 1 },
+                ],
+                nowMs: t0 + 2 * H + 15 * 60_000, // 15m past tZero (t0 + 2.1h), within 30m staleness window
+                resetAtMs: t0 + 5 * H,
+                windowKind: '5h',
+            });
+            expect(staleReanchor.state).toBe('stale_projection_reanchoring');
+
+            // 7. safe_until_reset + exact stepDropE8 >= dtMs boundary ([144h: 40 -> 148h: 39.856] vs 39.98)
+            const weeklyBase = [
+                { timestampMs: t0 + 0 * H, remainingPct: 100 },
+                { timestampMs: t0 + 44 * H, remainingPct: 100 },
+                { timestampMs: t0 + 88 * H, remainingPct: 100 },
+                { timestampMs: t0 + 132 * H, remainingPct: 100 },
+                { timestampMs: t0 + 136 * H, remainingPct: 80 },
+                { timestampMs: t0 + 140 * H, remainingPct: 60 },
+                { timestampMs: t0 + 144 * H, remainingPct: 40 },
+            ];
+            expect(extractActiveBurnSegment([...weeklyBase, { timestampMs: t0 + 148 * H, remainingPct: 39.856 }])).toHaveLength(5);
+            expect(evaluateOlsQuotaRunway({
+                samples: [...weeklyBase, { timestampMs: t0 + 148 * H, remainingPct: 39.856 }],
+                nowMs: t0 + 148 * H,
+                resetAtMs: t0 + 168 * H,
+                windowKind: '7d',
+            }).state).toBe('depletes_before_reset');
+
+            expect(extractActiveBurnSegment([...weeklyBase, { timestampMs: t0 + 148 * H, remainingPct: 39.98 }])).toHaveLength(2);
+            expect(evaluateOlsQuotaRunway({
+                samples: [...weeklyBase, { timestampMs: t0 + 148 * H, remainingPct: 39.98 }],
+                nowMs: t0 + 148 * H,
+                resetAtMs: t0 + 168 * H,
+                windowKind: '7d',
+            }).state).toBe('safe_until_reset');
+
+            // Exact decimal [-5%, +5%] pace deadband
+            expect(evaluateQuotaPaceDelta({ usedPct: 32.2, elapsedPct: 27.2 }).paceStatus).toBe('on_pace');
+            expect(evaluateQuotaPaceDelta({ usedPct: 3.3, elapsedPct: 8.3 }).paceStatus).toBe('on_pace');
+            expect(evaluateQuotaPaceDelta({ usedPct: 32.3, elapsedPct: 27.2 }).paceStatus).toBe('ahead_of_pace');
+            expect(evaluateQuotaPaceDelta({ usedPct: 3.1, elapsedPct: 8.3 }).paceStatus).toBe('behind_pace');
+
+            // Quoted SVG builder check
+            const { svg } = buildQuotaBurnCurveSvg({
+                samples: [
+                    { timestampMs: t0, remainingPct: 100 },
+                    { timestampMs: t0 + H, remainingPct: 85 },
+                    { timestampMs: t0 + 2 * H, remainingPct: 70 },
+                ],
+                nowMs: t0 + 2 * H,
+                resetAtMs: t0 + 5 * H,
+                windowKind: '5h',
+                impliedCapFormatted: '~$60.00',
+                poolLabel: 'Gemini',
+            });
+            expect(svg).toContain('viewBox="0 0 360 132"');
+            expect(svg).toContain('100%</text>');
+            expect(svg).toContain('Reset</text>');
+            expect(svg).toContain('~$60.00</text>');
+            expect(svg).not.toMatch(/NaN|Infinity|令牌/);
         });
     });
 });

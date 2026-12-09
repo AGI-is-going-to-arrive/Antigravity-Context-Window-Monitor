@@ -41,6 +41,14 @@ import {
     normalizeZero,
     resolveCurrencyConfig,
 } from './currency';
+import {
+    EMPIRICAL_POOL_WEIGHTS,
+    GEMINI_7D_TO_5H_RATIO,
+    resolveModelPoolWeight,
+    type ModelPoolWeightUnavailableReason,
+    type ModelPricing,
+    type OrchestratorPricingMode,
+} from '../pricing-store';
 
 // ─── Public Constants ────────────────────────────────────────────────────────
 
@@ -55,8 +63,21 @@ export const CALIBRATED_BURN_THRESHOLD = 0.05;
 /** Observation gap (`2 hours`) beyond which pre-gap buffers are cleared and fraction watermark re-anchors. */
 export const OFFLINE_GAP_MS = 2 * 60 * 60 * 1000;
 
-/** Grace window (`10 minutes`) allowing local call spend to pair with slightly delayed LS quota cache updates. */
+/** Grace window (`10 minutes`) allowing 5h local call spend to pair with slightly delayed LS quota cache updates. */
 export const LS_CACHE_LAG_GRACE_MS = 10 * 60 * 1000;
+export const LS_CACHE_LAG_GRACE_5H_MS = LS_CACHE_LAG_GRACE_MS;
+
+/** Extended grace window (`60 minutes`) for 7d weekly quota cache lag so light turns (<0.3% weekly burn) pair cleanly. */
+export const LS_CACHE_LAG_GRACE_7D_MS = 60 * 60 * 1000;
+
+/** Unhalved L1 model-share shift threshold (`0.15`) and IEEE-754 float tolerance (`1e-9` for exact `50/50 -> 57.5/42.5`). */
+export const L1_MIX_SHIFT_THRESHOLD = 0.15;
+export const L1_MIX_SHIFT_EPS = 1e-9;
+
+export function resolveCacheLagGraceMs(window?: QuotaCapWindowInput | string | null): number {
+    const clean = typeof window === 'string' ? window.trim().toLowerCase() : '';
+    return clean === '7d' || clean === 'weekly' ? LS_CACHE_LAG_GRACE_7D_MS : LS_CACHE_LAG_GRACE_5H_MS;
+}
 
 /** Short tail-settle window (`2 minutes`) after a paired local turn for tiny (`< 2%`) trailing LS fraction updates. */
 export const LOCAL_TAIL_SETTLE_MS = 2 * 60 * 1000;
@@ -110,12 +131,18 @@ const MAX_SETTLED_CALL_IDS = MAX_COMPACTED_CALL_IDS;
 const MAX_VALID_DATE_EPOCH_MS = 8_640_000_000_000_000;
 
 export const QUOTA_CAP_DISCLAIMER_EN =
-    'Reference API-equivalent estimate only: derived from local public/custom token rates divided by observed quota fraction burn; Google internal model/cache weights, dynamic capacity adjustments, or uncaptured multi-device usage may differ — not an official dollar limit or actual bill.';
+    'Reference API-equivalent estimate only: derived from local public/custom token rates divided by observed quota fraction burn; empirical shared-pool weights (e.g. Carbon/Argon ~3x Neon, 7d ~4.000x 5h) are client-side calibrations rather than official Google published guarantees, and AI-credit (<= 0% overage) deduction multipliers remain unverified until an overage sample is observed — not an official dollar limit or actual bill.';
 
 export const QUOTA_CAP_DISCLAIMER_ZH =
-    '仅为 API 等效配额参考估值：按本地公开/自定义 Token 单价除以实测配额消耗比例推算；Google 内部模型与缓存折算权重、动态容量调整或其他设备未捕获用量均可能存在差异，并非官方美元上限或实际账单。';
+    '仅为 API 等效配额参考估值：按本地公开/自定义 Token 单价除以实测配额消耗比例推算；共享池经验折算权重（如 Carbon/Argon 约 3× Neon、7d 约 4.000× 5h）属于客户端实测校准而非 Google 官方公布承诺，且 AI 积分（<= 0% 超额）扣减倍率在观测到超额样本前仍属未验证状态，并非官方美元上限或实际账单。';
 
 // ─── Core Types & Contracts ──────────────────────────────────────────────────
+
+export type QuotaValuationBasis = 'actual_api_1x' | 'pool_baseline_weighted';
+export type ActiveModelValuationUnavailableReason =
+    | ModelPoolWeightUnavailableReason
+    | 'insufficient_paired_burn'
+    | 'custom_model_isolated';
 
 export type QuotaCapWindow = '5h' | '7d';
 export type QuotaCapWindowInput = QuotaCapWindow | 'weekly';
@@ -168,6 +195,12 @@ export interface QuotaCapSettledCycle {
     outputSharePct: number | null;
     dominantModel: string | null;
     contaminated: QuotaCapContamination;
+    /** Per-model paired API 1x USD spend retained for pure-L1 mix-shift & pool-weighted cap valuation. */
+    modelCosts?: Record<string, number>;
+    /** Pool-baseline-weighted paired spend (`Σ w_m * cost_m`) across attributable intervals. */
+    weightedPairedCostUsd?: number;
+    /** Implied pool baseline capacity in Neon 1x equivalent USD (`weightedPairedCostUsd / pairedBurnFraction`). */
+    impliedPoolBaselineCapUsd?: number;
     /** Normalized `[lowFrac, highFrac]` paired burn intervals for lossless cross-host disjoint merge. */
     pairedIntervals?: Array<[number, number]>;
     /** Deduplicated paired call/entry IDs retained for cross-host settlement deduplication. */
@@ -332,6 +365,8 @@ export interface QuotaCapBaselineComparison {
     baselineSource: 'pinned' | 'rolling_median' | null;
     status: QuotaCapBaselineStatus;
     mixNoteReason?: QuotaCapMixNoteReason;
+    /** Unhalved L1 distance `Σ_m |s_{m,cur} - s_{m,base}|` when per-model spend breakdown is available. */
+    modelMixL1Distance?: number | null;
     subjectCacheHitPct: number | null;
     baselineCacheHitPct: number | null;
     subjectDominantModel: string | null;
@@ -345,6 +380,11 @@ export interface QuotaCapProjectionOptions {
     /** Optional resetEpoch (ms) of `remainingFraction` override so stale pre-rollover readings are rejected (#R3.14). */
     resetEpoch?: number | null;
     quotaDirectionMode?: QuotaCapDirectionMode;
+    valuationBasis?: QuotaValuationBasis;
+    /** Active model ID / slug for `activeModelRemainingUsd = q_rem * C_pool / w_active`. */
+    activeModel?: string | null;
+    customPricing?: Record<string, ModelPricing>;
+    orchestratorPricingMode?: OrchestratorPricingMode;
     currency?: CurrencyInput;
     currencyMode?: CurrencyDisplayMode;
     symbolStyle?: CurrencySymbolStyle;
@@ -360,6 +400,7 @@ export interface QuotaCapProjection {
     pool: string;
     window: QuotaCapWindow;
     seriesKey: string;
+    valuationBasis: QuotaValuationBasis;
     provenance: QuotaCapProvenance;
     confidence: QuotaCapConfidence;
     /** True when estimate is available (`impliedCapUsd !== null` and not BYOK-isolated). */
@@ -373,6 +414,13 @@ export interface QuotaCapProjection {
     impliedRemainingUsd: number | null;
     impliedUsedUsd: number | null;
     primaryDirectionUsd: number | null;
+    /** Pool-weighted capacity (`C_pool` in Neon 1x equivalent USD; equals `impliedCapUsd` on 1x pools). */
+    impliedPoolBaselineCapUsd: number | null;
+    /** Pre-resolved empirical pool weight `w_active` for `options.activeModel` (`null` if unknown/strict-unpriced). */
+    activeModelWeight: number | null;
+    /** Active-model remaining API-equivalent USD (`q_rem * C_pool / w_active`, or `null` when unavailable). */
+    activeModelRemainingUsd: number | null;
+    activeModelUnavailableReason: ActiveModelValuationUnavailableReason | null;
     pairedCostUsd: number;
     pairedBurnFraction: number;
     unattributedBurnFraction: number;
@@ -386,6 +434,8 @@ export interface QuotaCapProjection {
     formattedRemaining: string;
     formattedUsed: string;
     formattedPrimary: string;
+    formattedPoolBaselineCap: string;
+    formattedActiveModelRemaining: string;
     /** Dual-currency tooltip strings (`CA$62.10 ($45.00)` when non-USD). */
     formattedCapDual: string;
     formattedPrimaryDual: string;
@@ -993,10 +1043,14 @@ function clearLedgerPhase(active: QuotaCapActiveCycle, phase: 'pending' | 'plate
     return removed;
 }
 
-function expireStalePendingEntries(active: QuotaCapActiveCycle, nowMs: number): boolean {
+function expireStalePendingEntries(
+    active: QuotaCapActiveCycle,
+    nowMs: number,
+    graceMs = LS_CACHE_LAG_GRACE_MS,
+): boolean {
     let expiredAny = false;
     for (const [id, entry] of Object.entries(active.ledgerEntries)) {
-        if (entry.phase === 'pending' && (nowMs - entry.timestampMs) > LS_CACHE_LAG_GRACE_MS) {
+        if (entry.phase === 'pending' && (nowMs - entry.timestampMs) > graceMs) {
             delete active.ledgerEntries[id];
             expiredAny = true;
         }
@@ -1316,6 +1370,127 @@ function collectSettledCallMetadata(active: QuotaCapActiveCycle): {
     };
 }
 
+function computeWeightedPoolCostFromModelMap(
+    modelCosts: Readonly<Record<string, number>> | undefined,
+    fallbackCostUsd: number,
+    dominantModel: string | null | undefined,
+    options?: {
+        customPricing?: Record<string, ModelPricing>;
+        orchestratorPricingMode?: OrchestratorPricingMode;
+    },
+): {
+    weightedCostUsd: number | null;
+    attributableRawCostUsd: number;
+    hasUnattributableModel: boolean;
+} {
+    const entries = modelCosts ? Object.entries(modelCosts).filter(([, c]) => Number.isFinite(c) && c > 0) : [];
+    if (entries.length > 0) {
+        let weightedSum = 0;
+        let attributableSum = 0;
+        let hasUnattributable = false;
+        for (const [m, rawCost] of entries) {
+            const res = resolveModelPoolWeight(m, {
+                custom: options?.customPricing,
+                orchestratorPricingMode: options?.orchestratorPricingMode,
+            });
+            if (res.weight !== null && res.weight > 0) {
+                weightedSum += rawCost * res.weight;
+                attributableSum += rawCost;
+            } else {
+                hasUnattributable = true;
+            }
+        }
+        return {
+            weightedCostUsd: attributableSum > 0 && !hasUnattributable ? normalizeZero(weightedSum) : null,
+            attributableRawCostUsd: normalizeZero(attributableSum),
+            hasUnattributableModel: hasUnattributable,
+        };
+    }
+
+    if (fallbackCostUsd > 0) {
+        if (dominantModel) {
+            const res = resolveModelPoolWeight(dominantModel, {
+                custom: options?.customPricing,
+                orchestratorPricingMode: options?.orchestratorPricingMode,
+            });
+            if (res.weight !== null && res.weight > 0) {
+                return {
+                    weightedCostUsd: normalizeZero(fallbackCostUsd * res.weight),
+                    attributableRawCostUsd: normalizeZero(fallbackCostUsd),
+                    hasUnattributableModel: false,
+                };
+            }
+            return {
+                weightedCostUsd: null,
+                attributableRawCostUsd: 0,
+                hasUnattributableModel: true,
+            };
+        }
+        // Raw costUsdDelta observation without per-model breakdown defaults to 1.0x baseline unit
+        return {
+            weightedCostUsd: normalizeZero(fallbackCostUsd),
+            attributableRawCostUsd: normalizeZero(fallbackCostUsd),
+            hasUnattributableModel: false,
+        };
+    }
+
+    return {
+        weightedCostUsd: null,
+        attributableRawCostUsd: 0,
+        hasUnattributableModel: false,
+    };
+}
+
+function canonicalizeModelShareKey(rawModel: string): string {
+    const res = resolveModelPoolWeight(rawModel);
+    return res.baseKey || res.resolvedModelId.toLowerCase() || rawModel.trim().toLowerCase();
+}
+
+/**
+ * Compute unhalved L1 distance `Σ_m |s_{m,cur} - s_{m,base}|` across canonicalized model cost shares.
+ * Returns `null` when either side lacks positive per-model cost totals.
+ */
+export function computeModelShareL1Distance(
+    subjectCosts: Readonly<Record<string, number>> | undefined,
+    baselineCosts: Readonly<Record<string, number>> | undefined,
+): number | null {
+    if (!subjectCosts || !baselineCosts) { return null; }
+    const normMap = (src: Readonly<Record<string, number>>): { map: Map<string, number>; sum: number } => {
+        const map = new Map<string, number>();
+        let sum = 0;
+        for (const [m, c] of Object.entries(src)) {
+            if (!m || typeof c !== 'number' || !Number.isFinite(c) || c <= 0) { continue; }
+            const k = canonicalizeModelShareKey(m);
+            map.set(k, (map.get(k) ?? 0) + c);
+            sum += c;
+        }
+        return { map, sum };
+    };
+    const sub = normMap(subjectCosts);
+    const base = normMap(baselineCosts);
+    if (sub.sum <= 0 || base.sum <= 0) { return null; }
+
+    const allKeys = new Set<string>([...sub.map.keys(), ...base.map.keys()]);
+    let l1 = 0;
+    for (const k of allKeys) {
+        const sCur = (sub.map.get(k) ?? 0) / sub.sum;
+        const sBase = (base.map.get(k) ?? 0) / base.sum;
+        l1 += Math.abs(sCur - sBase);
+    }
+    return l1;
+}
+
+function cloneModelCostsRecord(raw: Readonly<Record<string, number>> | undefined): Record<string, number> | undefined {
+    if (!raw) { return undefined; }
+    const out: Record<string, number> = {};
+    for (const [m, c] of Object.entries(raw)) {
+        if (m && typeof c === 'number' && Number.isFinite(c) && c > 0) {
+            out[m] = normalizeZero(c);
+        }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function buildSettledCycleFromActive(
     active: QuotaCapActiveCycle,
     settledAtMs: number,
@@ -1344,6 +1519,12 @@ function buildSettledCycleFromActive(
     const confidence: 'preliminary' | 'calibrated' =
         active.pairedBurnFraction >= CALIBRATED_BURN_THRESHOLD ? 'calibrated' : 'preliminary';
     const meta = collectSettledCallMetadata(active);
+    const modelCosts = cloneModelCostsRecord(active.modelCosts);
+    const weightedInfo = computeWeightedPoolCostFromModelMap(modelCosts, active.pairedCostUsd, mix.dominantModel);
+    const weightedPairedCostUsd = weightedInfo.weightedCostUsd ?? undefined;
+    const impliedPoolBaselineCapUsd = weightedPairedCostUsd !== undefined && active.pairedBurnFraction > 0
+        ? normalizeZero(weightedPairedCostUsd / active.pairedBurnFraction)
+        : undefined;
     return {
         resetEpoch: safeResetEpoch,
         settledAtMs: safeSettledAt,
@@ -1355,6 +1536,9 @@ function buildSettledCycleFromActive(
         outputSharePct: mix.outputSharePct,
         dominantModel: mix.dominantModel,
         contaminated: active.contaminated,
+        ...(modelCosts ? { modelCosts } : {}),
+        ...(weightedPairedCostUsd !== undefined ? { weightedPairedCostUsd } : {}),
+        ...(impliedPoolBaselineCapUsd !== undefined ? { impliedPoolBaselineCapUsd } : {}),
         ...meta,
     };
 }
@@ -1523,6 +1707,9 @@ export interface BaselineSubjectCycle {
     cacheHitPct: number | null;
     outputSharePct?: number | null;
     dominantModel: string | null;
+    modelCosts?: Readonly<Record<string, number>>;
+    weightedPairedCostUsd?: number;
+    impliedPoolBaselineCapUsd?: number;
     contaminated?: QuotaCapContamination;
     resetEpoch?: number | null;
 }
@@ -1655,6 +1842,15 @@ export function evaluateQuotaCapBaselineComparison(args: {
         .filter((v): v is number => v !== null);
     const baselineCacheHitPct = computeMedian(cacheVals);
     const baselineDominantModel = computeDominantMajorityModel(recentPool.map(c => c.dominantModel));
+    const aggregatedBaselineModelCosts: Record<string, number> = {};
+    for (const cyc of recentPool) {
+        if (!cyc.modelCosts) { continue; }
+        for (const [m, cost] of Object.entries(cyc.modelCosts)) {
+            if (m && Number.isFinite(cost) && cost > 0) {
+                aggregatedBaselineModelCosts[m] = (aggregatedBaselineModelCosts[m] ?? 0) + cost;
+            }
+        }
+    }
 
     return buildComparisonResult({
         subject,
@@ -1662,6 +1858,7 @@ export function evaluateQuotaCapBaselineComparison(args: {
         baselineSource: 'rolling_median',
         baselineCacheHitPct,
         baselineDominantModel,
+        baselineModelCosts: Object.keys(aggregatedBaselineModelCosts).length > 0 ? aggregatedBaselineModelCosts : undefined,
         eligibleHistoryCount: eligibleHistory.length,
         changeThreshold,
         cacheThreshold,
@@ -1674,6 +1871,7 @@ function buildComparisonResult(args: {
     baselineSource: 'pinned' | 'rolling_median';
     baselineCacheHitPct: number | null;
     baselineDominantModel: string | null;
+    baselineModelCosts?: Readonly<Record<string, number>>;
     eligibleHistoryCount: number;
     changeThreshold: number;
     cacheThreshold: number;
@@ -1686,8 +1884,9 @@ function buildComparisonResult(args: {
     const subjectModel = typeof args.subject.dominantModel === 'string' && args.subject.dominantModel.trim()
         ? args.subject.dominantModel.trim()
         : null;
+    const l1Distance = computeModelShareL1Distance(args.subject.modelCosts, args.baselineModelCosts);
 
-    if (Math.abs(deltaPct) < args.changeThreshold) {
+    if (Math.abs(deltaPct) < args.changeThreshold - L1_MIX_SHIFT_EPS) {
         return {
             deltaUsd,
             deltaPct,
@@ -1695,6 +1894,7 @@ function buildComparisonResult(args: {
             subjectCapUsd,
             baselineSource: args.baselineSource,
             status: 'stable',
+            ...(l1Distance !== null ? { modelMixL1Distance: l1Distance } : {}),
             subjectCacheHitPct: subjectCache,
             baselineCacheHitPct: args.baselineCacheHitPct,
             subjectDominantModel: subjectModel,
@@ -1703,11 +1903,31 @@ function buildComparisonResult(args: {
         };
     }
 
-    // Workload mix attribution check BEFORE declaring quota shrinkage / expansion
-    if (
+    // Workload mix attribution check BEFORE declaring quota shrinkage / expansion:
+    // 1. When per-model spend breakdown exists on both subject & baseline, enforce float-tolerant
+    //    unhalved L1 share distance `L1 >= 0.15 - 1e-9` (`0.149` -> normal, exact `0.15` & `0.151` -> mix_shift_likely)!
+    if (l1Distance !== null) {
+        if (l1Distance >= L1_MIX_SHIFT_THRESHOLD - L1_MIX_SHIFT_EPS) {
+            return {
+                deltaUsd,
+                deltaPct,
+                baselineCapUsd,
+                subjectCapUsd,
+                baselineSource: args.baselineSource,
+                status: 'mix_shift_likely',
+                mixNoteReason: 'model_shift',
+                modelMixL1Distance: l1Distance,
+                subjectCacheHitPct: subjectCache,
+                baselineCacheHitPct: args.baselineCacheHitPct,
+                subjectDominantModel: subjectModel,
+                baselineDominantModel: args.baselineDominantModel,
+                eligibleHistoryCount: args.eligibleHistoryCount,
+            };
+        }
+    } else if (
         subjectModel
         && args.baselineDominantModel
-        && subjectModel.toLowerCase() !== args.baselineDominantModel.toLowerCase()
+        && canonicalizeModelShareKey(subjectModel) !== canonicalizeModelShareKey(args.baselineDominantModel)
     ) {
         return {
             deltaUsd,
@@ -2027,12 +2247,19 @@ export class QuotaCapEstimator {
                 }
                 const plateau = sumLedgerEntriesByPhase(active, 'plateau');
                 const combinedCost = normalizeZero(plateau.costUsd + activity.totalCostUsd);
-                const combinedCalls = plateau.totalCalls + activity.totalLocalCalls;
+                const combinedPricedCalls = plateau.pricedCalls + activity.pricedCalls;
+                const combinedUnpricedCalls = plateau.unpricedCalls + activity.unpricedCalls;
 
-                if (combinedCalls === 0 && combinedCost === 0) {
-                    // Guard #4b: Unattributed drop from 1.0 with zero local activity
+                if (combinedPricedCalls === 0 && combinedCost === 0) {
+                    // Guard #4b & CC-32: Unattributed or strictly unpriced drop from 1.0 — exclude from BOTH
+                    // pairedCostUsd (numerator) AND pairedBurnFraction (denominator)!
+                    if (combinedUnpricedCalls > 0) {
+                        promoteLedgerPhaseToPaired(active, 'plateau');
+                        this.insertLedgerEntries(active, activity.entries, 'paired');
+                        recomputeActiveAggregatesFromLedger(active);
+                    }
                     active.monotonicFraction = effectiveFraction;
-                    if (rawDrop >= OTHER_DEVICE_DROP_THRESHOLD) {
+                    if (rawDrop >= OTHER_DEVICE_DROP_THRESHOLD || combinedUnpricedCalls > 0) {
                         active.unattributedBurnFraction = clamp01(normalizeZero(active.unattributedBurnFraction + rawDrop));
                         appendUnattributedBurnInterval(active, effectiveFraction, 1);
                     }
@@ -2059,7 +2286,8 @@ export class QuotaCapEstimator {
         }
 
         // Steady-state active window (`0 < monotonicFraction < 1` or `postPlateauAnchored`)
-        const expiredPending = expireStalePendingEntries(active, nowMs);
+        const graceMs = resolveCacheLagGraceMs(window);
+        const expiredPending = expireStalePendingEntries(active, nowMs, graceMs);
         if (rawDrop === 0) {
             if (activity.entries.length > 0) {
                 this.insertLedgerEntries(active, activity.entries, 'pending');
@@ -2073,9 +2301,21 @@ export class QuotaCapEstimator {
         active.lastObservedAtMs = Math.max(active.lastObservedAtMs, nowMs);
         const pending = sumLedgerEntriesByPhase(active, 'pending');
         const combinedCost = normalizeZero(pending.costUsd + activity.totalCostUsd);
-        const combinedCalls = pending.totalCalls + activity.totalLocalCalls;
+        const combinedPricedCalls = pending.pricedCalls + activity.pricedCalls;
+        const combinedUnpricedCalls = pending.unpricedCalls + activity.unpricedCalls;
 
-        if (combinedCalls === 0 && combinedCost === 0) {
+        if (combinedPricedCalls === 0 && combinedCost === 0) {
+            // CC-32: Interval with ONLY unpriced calls (e.g. strict Orchestrator without custom rate)
+            // records unpriced contamination metadata while excluding drop from BOTH numerator & denominator!
+            if (combinedUnpricedCalls > 0) {
+                promoteLedgerPhaseToPaired(active, 'pending');
+                this.insertLedgerEntries(active, activity.entries, 'paired');
+                recomputeActiveAggregatesFromLedger(active);
+                active.monotonicFraction = effectiveFraction;
+                appendUnattributedBurnInterval(active, effectiveFraction, prevMonotonic);
+                active.unattributedBurnFraction = clamp01(normalizeZero(active.unattributedBurnFraction + rawDrop));
+                return active;
+            }
             // Guard #4b: Other-device drop (`>= 0.02`) or idle drop without recent local turn
             const withinLocalTailSettle =
                 rawDrop < OTHER_DEVICE_DROP_THRESHOLD
@@ -2305,6 +2545,9 @@ export class QuotaCapEstimator {
         const usedFraction = remainingFraction !== null ? normalizeZero(1 - remainingFraction) : null;
 
         // BYOK / Custom model isolation
+        const valuationBasis: QuotaValuationBasis = options.valuationBasis === 'pool_baseline_weighted'
+            ? 'pool_baseline_weighted'
+            : 'actual_api_1x';
         if (options.isCustomModelActive) {
             const emptyComparison = evaluateQuotaCapBaselineComparison({
                 subject: null,
@@ -2319,6 +2562,7 @@ export class QuotaCapEstimator {
                 pool,
                 window,
                 seriesKey,
+                valuationBasis,
                 provenance: 'custom_model_isolated',
                 confidence: 'calibrating',
                 isEstimated: false,
@@ -2330,6 +2574,10 @@ export class QuotaCapEstimator {
                 impliedRemainingUsd: null,
                 impliedUsedUsd: null,
                 primaryDirectionUsd: null,
+                impliedPoolBaselineCapUsd: null,
+                activeModelWeight: null,
+                activeModelRemainingUsd: null,
+                activeModelUnavailableReason: 'custom_model_isolated',
                 pairedCostUsd: active?.pairedCostUsd ?? 0,
                 pairedBurnFraction: active?.pairedBurnFraction ?? 0,
                 unattributedBurnFraction: active?.unattributedBurnFraction ?? 0,
@@ -2342,6 +2590,8 @@ export class QuotaCapEstimator {
                 formattedRemaining: '—',
                 formattedUsed: '—',
                 formattedPrimary: '—',
+                formattedPoolBaselineCap: '—',
+                formattedActiveModelRemaining: '—',
                 formattedCapDual: '—',
                 formattedPrimaryDual: '—',
                 rollingMedianCapUsd,
@@ -2354,10 +2604,19 @@ export class QuotaCapEstimator {
             };
         }
 
-        // Dual-Track selection (A1)
+        // Dual-Track selection (A1) + v2 Pool-Baseline-Weighted Valuation (`C_raw` vs `C_pool`)
         let provenance: QuotaCapProvenance = 'calibrating';
         let confidence: QuotaCapConfidence = 'calibrating';
-        let impliedCapUsd: number | null = null;
+        let rawImpliedCapUsd: number | null = null;
+        let impliedPoolBaselineCapUsd: number | null = null;
+
+        const rollingMedianPoolCapUsd = computeMedian(
+            eligibleHistory
+                .slice(-ROLLING_MEDIAN_WINDOW_SIZE)
+                .map(c => (typeof c.impliedPoolBaselineCapUsd === 'number' && c.impliedPoolBaselineCapUsd > 0
+                    ? c.impliedPoolBaselineCapUsd
+                    : c.impliedCapUsd)),
+        );
 
         const canUseLiveCycle =
             active !== null
@@ -2368,24 +2627,50 @@ export class QuotaCapEstimator {
         if (canUseLiveCycle && active) {
             const liveCap = normalizeZero(active.pairedCostUsd / active.pairedBurnFraction);
             if (Number.isFinite(liveCap) && liveCap > 0) {
-                impliedCapUsd = liveCap;
+                rawImpliedCapUsd = liveCap;
                 provenance = 'live_cycle';
                 confidence = active.pairedBurnFraction >= CALIBRATED_BURN_THRESHOLD
                     ? 'calibrated'
                     : 'preliminary';
+                const mix = computeCycleMixMetrics(active);
+                const weightedInfo = computeWeightedPoolCostFromModelMap(
+                    active.modelCosts,
+                    active.pairedCostUsd,
+                    mix.dominantModel,
+                    {
+                        customPricing: options.customPricing,
+                        orchestratorPricingMode: options.orchestratorPricingMode,
+                    },
+                );
+                if (weightedInfo.weightedCostUsd !== null && weightedInfo.weightedCostUsd > 0) {
+                    const livePoolCap = normalizeZero(weightedInfo.weightedCostUsd / active.pairedBurnFraction);
+                    if (Number.isFinite(livePoolCap) && livePoolCap > 0) {
+                        impliedPoolBaselineCapUsd = livePoolCap;
+                    }
+                }
             }
         }
 
-        if (impliedCapUsd === null) {
+        if (rawImpliedCapUsd === null) {
             if (rollingMedianCapUsd !== null && rollingMedianCapUsd > 0) {
-                impliedCapUsd = rollingMedianCapUsd;
+                rawImpliedCapUsd = rollingMedianCapUsd;
+                impliedPoolBaselineCapUsd = rollingMedianPoolCapUsd ?? rollingMedianCapUsd;
                 provenance = 'historical_median';
                 confidence = 'calibrated';
             } else if (pinned && pinned.impliedCapUsd > 0) {
-                impliedCapUsd = normalizeZero(pinned.impliedCapUsd);
+                rawImpliedCapUsd = normalizeZero(pinned.impliedCapUsd);
+                impliedPoolBaselineCapUsd = rawImpliedCapUsd;
                 provenance = 'pinned_baseline';
                 confidence = 'calibrated';
             }
+        }
+
+        const impliedCapUsd = valuationBasis === 'pool_baseline_weighted'
+            ? impliedPoolBaselineCapUsd
+            : rawImpliedCapUsd;
+        if (impliedCapUsd === null && valuationBasis === 'pool_baseline_weighted') {
+            provenance = 'calibrating';
+            confidence = 'calibrating';
         }
 
         const impliedRemainingUsd = impliedCapUsd !== null && remainingFraction !== null
@@ -2396,6 +2681,34 @@ export class QuotaCapEstimator {
             : null;
         const primaryDirectionUsd = directionMode === 'used' ? impliedUsedUsd : impliedRemainingUsd;
 
+        // Active-model remaining valuation: `activeModelRemainingUsd = (q_rem * C_pool) / w_active`
+        let activeModelWeight: number | null = 1.0;
+        let activeModelRemainingUsd: number | null = null;
+        let activeModelUnavailableReason: ActiveModelValuationUnavailableReason | null = null;
+
+        if (typeof options.activeModel === 'string' && options.activeModel.trim()) {
+            const wRes = resolveModelPoolWeight(options.activeModel.trim(), {
+                custom: options.customPricing,
+                orchestratorPricingMode: options.orchestratorPricingMode,
+            });
+            if (wRes.weight === null || wRes.weight <= 0) {
+                activeModelWeight = null;
+                activeModelRemainingUsd = null;
+                activeModelUnavailableReason = wRes.unavailableReason ?? 'unknown_model_weight';
+            } else {
+                activeModelWeight = wRes.weight;
+                if (impliedPoolBaselineCapUsd !== null && remainingFraction !== null) {
+                    activeModelRemainingUsd = normalizeZero((remainingFraction * impliedPoolBaselineCapUsd) / wRes.weight);
+                } else {
+                    activeModelUnavailableReason = 'insufficient_paired_burn';
+                }
+            }
+        } else if (impliedPoolBaselineCapUsd !== null && remainingFraction !== null) {
+            activeModelRemainingUsd = normalizeZero(remainingFraction * impliedPoolBaselineCapUsd);
+        } else {
+            activeModelUnavailableReason = 'insufficient_paired_burn';
+        }
+
         // Baseline comparison subject: live cycle when calibrated & uncontaminated, else latest history
         let baselineSubject: BaselineSubjectCycle | null = null;
         if (
@@ -2405,12 +2718,15 @@ export class QuotaCapEstimator {
             && !active.contaminated
         ) {
             const mix = computeCycleMixMetrics(active);
+            const subjModelCosts = cloneModelCostsRecord(active.modelCosts);
             baselineSubject = {
                 impliedCapUsd: normalizeZero(active.pairedCostUsd / active.pairedBurnFraction),
                 pairedBurnFraction: active.pairedBurnFraction,
                 cacheHitPct: mix.cacheHitPct,
                 outputSharePct: mix.outputSharePct,
                 dominantModel: mix.dominantModel,
+                ...(subjModelCosts ? { modelCosts: subjModelCosts } : {}),
+                ...(impliedPoolBaselineCapUsd !== null ? { impliedPoolBaselineCapUsd } : {}),
                 contaminated: active.contaminated,
                 resetEpoch: active.resetEpoch,
             };
@@ -2435,6 +2751,7 @@ export class QuotaCapEstimator {
             pool,
             window,
             seriesKey,
+            valuationBasis,
             provenance,
             confidence,
             isEstimated: impliedCapUsd !== null,
@@ -2446,6 +2763,10 @@ export class QuotaCapEstimator {
             impliedRemainingUsd,
             impliedUsedUsd,
             primaryDirectionUsd,
+            impliedPoolBaselineCapUsd,
+            activeModelWeight,
+            activeModelRemainingUsd,
+            activeModelUnavailableReason,
             pairedCostUsd: active?.pairedCostUsd ?? 0,
             pairedBurnFraction: active?.pairedBurnFraction ?? 0,
             unattributedBurnFraction: active?.unattributedBurnFraction ?? 0,
@@ -2458,6 +2779,8 @@ export class QuotaCapEstimator {
             formattedRemaining: formatApproximateCurrency(impliedRemainingUsd, options.currency, fmtOpts),
             formattedUsed: formatApproximateCurrency(impliedUsedUsd, options.currency, fmtOpts),
             formattedPrimary: formatApproximateCurrency(primaryDirectionUsd, options.currency, fmtOpts),
+            formattedPoolBaselineCap: formatApproximateCurrency(impliedPoolBaselineCapUsd, options.currency, fmtOpts),
+            formattedActiveModelRemaining: formatApproximateCurrency(activeModelRemainingUsd, options.currency, fmtOpts),
             formattedCapDual: formatApproximateCurrency(impliedCapUsd, options.currency, { ...fmtOpts, dual: true }),
             formattedPrimaryDual: formatApproximateCurrency(primaryDirectionUsd, options.currency, { ...fmtOpts, dual: true }),
             rollingMedianCapUsd,
@@ -2826,9 +3149,10 @@ export class QuotaCapEstimator {
                     }
                 }
 
-                // Steady-state calls arriving >10m (`LS_CACHE_LAG_GRACE_MS`) after they ran must be marked seen
-                // without pairing against unrelated later quota drops (#39.22)!
-                if (options?.enforcePendingMaxAge && hasValidCallTs && (nowMs - call.timestampMs!) > LS_CACHE_LAG_GRACE_MS) {
+                // Steady-state calls arriving past window cache-lag grace (`10m` for 5h, `60m` for 7d) after they ran
+                // must be marked seen without pairing against unrelated later quota drops (#39.22 / CC-32)!
+                const maxPendingAgeMs = resolveCacheLagGraceMs(input.window);
+                if (options?.enforcePendingMaxAge && hasValidCallTs && (nowMs - call.timestampMs!) > maxPendingAgeMs) {
                     if (cleanCallId && appendSeenCallId(active, cleanCallId, seenLookup, call.timestampMs)) {
                         stateMutated = true;
                     }
@@ -2853,7 +3177,13 @@ export class QuotaCapEstimator {
                     outputTokens: outTok,
                     cacheReadTokens: crTok,
                     cacheCreationTokens: cwTok,
-                    ...(modelName ? { modelCosts: { [modelName]: cost > 0 ? cost : 1e-6 }, dominantModel: modelName } : {}),
+                    ...(isUnpriced ? { strictUnpriced: true } : {}),
+                    ...(modelName
+                        ? {
+                            ...(!isUnpriced ? { modelCosts: { [modelName]: cost > 0 ? cost : 1e-6 } } : {}),
+                            dominantModel: modelName,
+                        }
+                        : {}),
                     phase: 'pending',
                 });
                 totalCostUsd += cost;
@@ -2992,6 +3322,7 @@ function cloneSettledCycle(c: QuotaCapSettledCycle): QuotaCapSettledCycle {
             callCosts = cleaned;
         }
     }
+    const modelCosts = cloneModelCostsRecord(c.modelCosts);
     return {
         resetEpoch: safeEpoch,
         settledAtMs: safeSettledAt,
@@ -3003,6 +3334,13 @@ function cloneSettledCycle(c: QuotaCapSettledCycle): QuotaCapSettledCycle {
         outputSharePct: normalizeRatio01(c.outputSharePct),
         dominantModel: typeof c.dominantModel === 'string' && c.dominantModel.trim() ? c.dominantModel.trim() : null,
         contaminated: c.contaminated === 'partial_unpriced' ? 'partial_unpriced' : null,
+        ...(modelCosts ? { modelCosts } : {}),
+        ...(typeof c.weightedPairedCostUsd === 'number' && Number.isFinite(c.weightedPairedCostUsd) && c.weightedPairedCostUsd > 0
+            ? { weightedPairedCostUsd: normalizeZero(c.weightedPairedCostUsd) }
+            : {}),
+        ...(typeof c.impliedPoolBaselineCapUsd === 'number' && Number.isFinite(c.impliedPoolBaselineCapUsd) && c.impliedPoolBaselineCapUsd > 0
+            ? { impliedPoolBaselineCapUsd: normalizeZero(c.impliedPoolBaselineCapUsd) }
+            : {}),
         ...(pairedIntervals && pairedIntervals.length > 0 ? { pairedIntervals } : {}),
         ...(callIds && callIds.length > 0 ? { callIds } : {}),
         ...(callCosts ? { callCosts } : {}),
@@ -3262,6 +3600,9 @@ export function normalizePersistedState(
                         callIdsTruncated = true;
                     }
                     const safeEpoch = sanitizeValidTimestampMs(item.resetEpoch, 0);
+                    const modelCosts = isPlainObject(item.modelCosts)
+                        ? cloneModelCostsRecord(item.modelCosts as Record<string, number>)
+                        : undefined;
                     return {
                         resetEpoch: safeEpoch,
                         settledAtMs: sanitizeValidTimestampMs(item.settledAtMs, safeEpoch),
@@ -3273,6 +3614,13 @@ export function normalizePersistedState(
                         outputSharePct: normalizeRatio01(item.outputSharePct as number | null | undefined),
                         dominantModel: typeof item.dominantModel === 'string' && item.dominantModel.trim() ? item.dominantModel.trim() : null,
                         contaminated: item.contaminated === 'partial_unpriced' ? 'partial_unpriced' : null,
+                        ...(modelCosts ? { modelCosts } : {}),
+                        ...(typeof item.weightedPairedCostUsd === 'number' && Number.isFinite(item.weightedPairedCostUsd) && item.weightedPairedCostUsd > 0
+                            ? { weightedPairedCostUsd: safeNonNegFloat(item.weightedPairedCostUsd) }
+                            : {}),
+                        ...(typeof item.impliedPoolBaselineCapUsd === 'number' && Number.isFinite(item.impliedPoolBaselineCapUsd) && item.impliedPoolBaselineCapUsd > 0
+                            ? { impliedPoolBaselineCapUsd: safeNonNegFloat(item.impliedPoolBaselineCapUsd) }
+                            : {}),
                         ...(pairedIntervals && pairedIntervals.length > 0 ? { pairedIntervals } : {}),
                         ...(callIds && callIds.length > 0 ? { callIds } : {}),
                         ...(callCosts ? { callCosts } : {}),

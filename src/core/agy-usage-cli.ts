@@ -26,6 +26,17 @@ import * as path from 'path';
 import type { UserQuotaSummary } from '../models';
 import { parseUserQuotaSummary } from '../tracker';
 import { normalizeQuotaCapAccount } from './quota-cap-estimator';
+import type { LSInfo } from '../discovery';
+import {
+    LocalPollFlights,
+    pollBackendForSignal,
+    pollDigest,
+    PollLeaseDeferred,
+    PollLeaseFallbackNeeded,
+    sharedBackendFingerprint,
+    verifiedPollScope,
+    withPollLease,
+} from './poll-coordinator';
 
 // ─── Public Constants ────────────────────────────────────────────────────────
 
@@ -105,6 +116,7 @@ export type AgyExecFileLike = (
 ) => void;
 
 export interface AgyUsageRunOptions extends AgyCliResolveOptions, AgyUsageAccountContext {
+    pollBackend?: LSInfo | null;
     trigger?: AgyUsageTrigger;
     timeoutMs?: number;
     nowMs?: number;
@@ -640,6 +652,7 @@ function runAgySubprocessOnce(params: {
 }
 
 interface InternalAgyRunOutcome {
+    sharedUnattributed?: boolean;
     ok: boolean;
     status: AgyUsageStatusCode;
     summary: UserQuotaSummary | null;
@@ -649,6 +662,56 @@ interface InternalAgyRunOutcome {
     cachedFromAtMs: number | null;
     cliAccountEmail: string | null;
     errorMessage?: string;
+}
+
+const processAgyFlights = new LocalPollFlights<InternalAgyRunOutcome>();
+const connectionIds = new WeakMap<LSInfo, number>();
+let nextConnectionId = 0;
+function cliBackendKey(ls?: LSInfo | null): string {
+    if (!ls) { return ''; }
+    if (!connectionIds.has(ls)) { connectionIds.set(ls, ++nextConnectionId); }
+    return `:backend:${connectionIds.get(ls)}`;
+}
+
+function projectAgy(outcome: InternalAgyRunOutcome, email: string, context: string) {
+    if (!outcome.ok || !outcome.summary || outcome.summary.groups.length > 16) { return null; }
+    const groups: Array<[string, Array<['5h' | 'weekly', number | null, number | null]>]> = [];
+    for (const group of outcome.summary.groups) {
+        if ((group.pool !== 'gemini' && group.pool !== 'premium') || group.buckets.length > 32) { continue; }
+        const buckets: Array<['5h' | 'weekly', number | null, number | null]> = [];
+        for (const bucket of group.buckets) {
+            if (bucket.window !== '5h' && bucket.window !== 'weekly') { continue; }
+            buckets.push([bucket.window, bucket.remainingFraction, bucket.resetAt]);
+        }
+        if (buckets.length > 0) {
+            groups.push([group.pool, buckets.slice(0, 16)]);
+        }
+    }
+    if (groups.length === 0) { return null; }
+    return { context, at: outcome.completedAtMs, groups, email: outcome.cliAccountEmail ?
+        (normalizeScopeEmail(outcome.cliAccountEmail) === email ? 'matches' : 'different') : 'absent' };
+}
+
+function reuseAgy(raw: unknown, email: string, context: string): InternalAgyRunOutcome {
+    const record = raw as ReturnType<typeof projectAgy>;
+    if (!record || typeof record !== 'object') { throw new PollLeaseDeferred(); }
+    if (record.context !== context) { throw new PollLeaseFallbackNeeded('agy profile context mismatch'); }
+    if (!Number.isSafeInteger(record.at) || !Array.isArray(record.groups)
+        || !['matches', 'absent'].includes(record.email) || record.groups.length > 16) { throw new PollLeaseDeferred(); }
+    const groups: UserQuotaSummary['groups'] = [];
+    for (const [pool, rows] of record.groups) {
+        if ((pool !== 'gemini' && pool !== 'premium') || !Array.isArray(rows) || rows.length > 16) { throw new PollLeaseDeferred(); }
+        const buckets = rows.map(([window, fraction, reset]) => {
+            if ((window !== '5h' && window !== 'weekly') || (fraction !== null && !(typeof fraction === 'number' && fraction >= 0 && fraction <= 1))
+                || (reset !== null && !(typeof reset === 'number' && Number.isSafeInteger(reset) && reset > 0 && reset <= 8.64e15))) { throw new PollLeaseDeferred(); }
+            return { bucketId: `${pool === 'gemini' ? 'gemini' : '3p'}-${window}`, displayName: window, window,
+                remainingFraction: fraction, resetAt: reset, resetTime: reset === null ? null : new Date(reset).toISOString() };
+        });
+        const windowFor = (name: string) => buckets.find(bucket => bucket.window === name && bucket.remainingFraction !== null) ?? buckets.find(bucket => bucket.window === name);
+        groups.push({ pool, displayName: pool === 'gemini' ? 'Gemini Models' : 'Claude and GPT models', buckets, fiveHour: windowFor('5h'), weekly: windowFor('weekly') });
+    }
+    return { ok: true, status: 'ok', summary: { groups }, binaryPath: null, durationMs: 0, completedAtMs: record.at, cachedFromAtMs: record.at,
+        cliAccountEmail: record.email === 'matches' ? email : null, sharedUnattributed: record.email === 'absent' };
 }
 
 async function executeAgyUsageCore(options: AgyUsageRunOptions = {}): Promise<InternalAgyRunOutcome> {
@@ -761,6 +824,7 @@ function buildCallerScopedRunResult(
 ): AgyUsageRunResult {
     const scope = resolveAgyUsageAccountScope({
         ...options,
+        ...(outcome.sharedUnattributed ? { accountVerified: false } : {}),
         cliAccountEmail: outcome.cliAccountEmail ?? options.cliAccountEmail,
     });
     return {
@@ -836,7 +900,7 @@ function buildSingleFlightContextKey(options: AgyUsageRunOptions): string {
         }
     }
     const execId = getExecImplIdentity(options.execFileImpl);
-    return `${platform}|${binId}|${homeId}|exec:${execId}|${envParts.join(';')}`;
+    return JSON.stringify([platform, binId, homeId, execId, envParts]);
 }
 
 interface ActiveAgyFlightEntry {
@@ -863,6 +927,7 @@ export class AgyUsageCliRunner {
     private lastSuccessContextKey: string | null = null;
     private lastSuccessEmail: string | null = null;
     private lastSuccessAccountVerified = false;
+    private lastSuccessUnattributed = false;
     private lastStatus: AgyUsageStatusCode | null = null;
     private lastErrorMessage: string | undefined;
     private lastBinaryPath: string | null = null;
@@ -915,8 +980,10 @@ export class AgyUsageCliRunner {
             timeoutMs: options.timeoutMs ?? this.baseConfig.timeoutMs ?? DEFAULT_AGY_USAGE_TIMEOUT_MS,
             execFileImpl: options.execFileImpl ?? this.baseConfig.execFileImpl,
         };
-        const contextKey = buildSingleFlightContextKey(mergedOptions);
+        const backend = options.pollBackend === undefined ? pollBackendForSignal(options.signal) : options.pollBackend;
         const callerEmail = normalizeScopeEmail(options.activeAccountEmail);
+        const scope = verifiedPollScope(backend, callerEmail);
+        const contextKey = buildSingleFlightContextKey(mergedOptions) + cliBackendKey(backend) + (sharedBackendFingerprint(scope?.identity ?? null) ?? '');
 
         // Single-flight deduplication scoped by `(platform, resolvedBinaryPath, homedir, authEnv)` (#39.23a):
         // never re-attest caller-supplied `accountVerified: true` across distinct account contexts when CLI omits email.
@@ -967,7 +1034,7 @@ export class AgyUsageCliRunner {
             const conflictingCachedAccount = Boolean(
                 this.lastSuccessEmail && callerEmail && callerEmail !== this.lastSuccessEmail,
             );
-            const cachedAccountVerified: boolean | undefined = conflictingCachedAccount
+            const cachedAccountVerified: boolean | undefined = conflictingCachedAccount || (canReuseCachedSummary && this.lastSuccessUnattributed)
                 ? false
                 : (options.accountVerified === true
                     && canReuseCachedSummary
@@ -1010,7 +1077,20 @@ export class AgyUsageCliRunner {
         }
         this.cooldownByContext.set(contextKey, nextCtxCooldown);
 
-        const runPromise = executeAgyUsageCore(mergedOptions).finally(() => {
+        const runPromise = processAgyFlights.run(JSON.stringify([contextKey, callerEmail]), options.signal, async signal => {
+            const work = () => executeAgyUsageCore({ ...mergedOptions, signal });
+            if (!scope) { return work(); }
+            const env = mergedOptions.env ?? process.env;
+            const profile = pollDigest(JSON.stringify([resolveAgyCliBinary(mergedOptions)?.binaryPath, ...AUTH_ENV_SCOPE_KEYS.filter(key => key !== 'PATH').map(key => env[key])]));
+            try {
+                return await withPollLease({ ...scope, method: 'agyUsage', signal, work, project: outcome => projectAgy(outcome, callerEmail, profile),
+                    reuse: raw => reuseAgy(raw, callerEmail, profile) });
+            } catch (error) {
+                if (signal.aborted) { throw error; }
+                return { ok: false, status: 'cooldown' as const, summary: null, binaryPath: null, durationMs: 0, completedAtMs: nowMs,
+                    cachedFromAtMs: null, cliAccountEmail: null, errorMessage: 'Shared CLI poll deferred' };
+            }
+        }).finally(() => {
             this.inFlightByContext.delete(contextKey);
         });
         this.inFlightByContext.set(contextKey, {
@@ -1032,6 +1112,7 @@ export class AgyUsageCliRunner {
             this.lastSuccessContextKey = contextKey;
             this.lastSuccessEmail = callerEmail || null;
             this.lastSuccessAccountVerified = options.accountVerified === true;
+            this.lastSuccessUnattributed = outcome.sharedUnattributed === true;
             const latestCtx = this.cooldownByContext.get(contextKey);
             if (latestCtx) {
                 latestCtx.lastSuccessAtMs = outcome.completedAtMs;

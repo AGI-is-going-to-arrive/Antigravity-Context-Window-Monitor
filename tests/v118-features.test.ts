@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
+import * as backendConnection from '../src/backend-connection';
 import type { CdpOverlayPayload, CdpStatus } from '../src/app/sidecar-types';
 import {
     CompactionRecoveryBriefTracker,
@@ -16,7 +17,7 @@ import {
     enrichLedgerEntriesForIngestion,
     parseAndValidateSettingsBackup,
 } from '../src/app/sidecar-types';
-import { createSidecarRuntimeProvider } from '../src/app/sidecar-runtime';
+import { createSidecarRuntimeProvider, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 import { CascadeStatus } from '../src/constants';
 import { DailyLedger, UNATTRIBUTED_WORKSPACE_KEY, aggregateWorkspaceLeaderboard } from '../src/daily-ledger';
 import { DailyStore } from '../src/daily-store';
@@ -318,13 +319,21 @@ function makeFixtureGmSummary(createdAtIso = '2026-11-27T12:00:00.000Z'): GMSumm
 
 describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     const tmpDirs: string[] = [];
+    const runtimes: SidecarRuntimeProvider[] = [];
+    function createRuntime(options: Parameters<typeof createSidecarRuntimeProvider>[0]) {
+        const runtime = createSidecarRuntimeProvider(options);
+        runtimes.push(runtime);
+        return runtime;
+    }
 
     beforeEach(() => {
         vscodeState.reset();
     });
 
     afterEach(async () => {
+        for (const runtime of runtimes.splice(0).reverse()) { await runtime.dispose(); }
         await deactivateIde().catch(() => {});
+        vi.restoreAllMocks();
         for (const d of tmpDirs.splice(0)) {
             fs.rmSync(d, { recursive: true, force: true });
         }
@@ -474,7 +483,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
 
         let clockMs = Date.parse('2026-11-25T10:00:00.000Z');
         let frac7d = 0.80;
-        const makeRuntime = () => createSidecarRuntimeProvider({
+        const makeRuntime = () => createRuntime({
             statePath,
             autoStart: false,
             disableCliScan: true,
@@ -513,6 +522,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         const g = disk.globalBucket();
         const savedRunway = g.get<Record<string, unknown> | null>('quotaRunwayState', null);
         const savedWeekly = g.get<Record<string, unknown> | null>('quotaRunwayWeeklyBuckets', null);
+        disk.dispose();
         expect(savedRunway).toBeTruthy();
         expect(savedWeekly).toBeTruthy();
 
@@ -601,7 +611,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
 
         let clockMs = Date.parse('2026-11-27T12:00:30.000Z');
         let capturedPayload: CdpOverlayPayload | null = null;
-        const rt = createSidecarRuntimeProvider({
+        const rt = createRuntime({
             statePath,
             autoStart: false,
             disableCliScan: true,
@@ -661,14 +671,15 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(initSettings.nativeHudAutoHideOnOverview).toBe(true);
 
         // hostLocale 'zh-CN' with auto -> effective 'zh'
-        const zhSnap = await rt.getSnapshot({ viewMode: 'aux' });
+        const subject = { verifiedPrincipalId: 'fixture-user', sessionId: 'language-session', boundWindowId: 'language-panel' };
+        const zhSnap = await rt.getSnapshot({ viewMode: 'aux', subject });
         expect(zhSnap.language).toBe('zh');
 
         // Explicit legacy 'both' is accepted and preserved!
         const setBoth = await rt.handleAction({ command: 'setAppSetting', key: 'languagePreference', value: 'both' });
         expect(setBoth.ok).toBe(true);
         expect(rt.getAppSettings().languagePreference).toBe('both');
-        const bothSnap = await rt.getSnapshot({ viewMode: 'aux' });
+        const bothSnap = await rt.getSnapshot({ viewMode: 'aux', subject });
         expect(bothSnap.language).toBe('both');
 
         // Configure v1.18 overlay visual presets + quota modes + E2E speed
@@ -704,7 +715,6 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(coldPayload.promptCacheTtlState).toBe('cold');
         expect(capturedPayload).toBeTruthy();
 
-        await rt.dispose();
     });
 
     it('5. Handoff v2 allowlist generator (App + IDE): subject-bound, ZERO raw prompt slicing, ZERO global tools, SEC-04 privacy safe', async () => {
@@ -712,7 +722,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         tmpDirs.push(dir);
         const statePath = path.join(dir, 'state-v1.json');
 
-        const rt = createSidecarRuntimeProvider({
+        const rt = createRuntime({
             statePath,
             autoStart: false,
             disableCliScan: true,
@@ -841,7 +851,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         const dir = makeTmpDir();
         tmpDirs.push(dir);
         const statePath = path.join(dir, 'state-v1.json');
-        const makeCompactedRuntime = () => createSidecarRuntimeProvider({
+        const makeCompactedRuntime = () => createRuntime({
             statePath,
             autoStart: false,
             disableCliScan: true,
@@ -896,12 +906,19 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         const dir = makeTmpDir();
         tmpDirs.push(dir);
         const statePath = path.join(dir, 'state-v1.json');
-        const rt = createSidecarRuntimeProvider({
+        const disabled: CdpStatus = { state: 'disabled', composerEnabled: false, topBarEnabled: false,
+            platformGuide: { platform: 'darwin', command: '', en: '', zh: '' } };
+        const setToggles = vi.fn(async () => disabled);
+        const rt = createRuntime({
             statePath,
             autoStart: false,
             disableCliScan: true,
             enableAutoUpdateCheck: false,
+            deps: { createCdpOverlayManager: () => ({ setToggles, getStatus: () => disabled,
+                updatePayload: async () => disabled, dispose: async () => {} }) },
         });
+        const initial = rt.getAppSettings();
+        setToggles.mockClear();
 
         // Export backup -> verify zero secrets / paths / update metadata / session IDs
         const exported = await rt.handleAction({ command: 'exportSettingsBackup' });
@@ -922,8 +939,12 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                 customFxRate: 1.38,
                 quotaWindowMode: '7d',
                 quotaDirectionMode: 'used',
+                appTopBarEnabled: true,
+                appComposerRingEnabled: true,
                 cdpOverlayFontSize: 'compact',
                 cdpOverlayHighContrast: true,
+                cdpTopBarDensity: 'dense',
+                cdpOverlayUnknown: true,
                 csrfToken: 'LEAKED_TOKEN',
                 lastUpdateCheck: { latestVersion: '9.9.9', assetUrl: 'https://evil.example/x' },
                 workspaceUris: ['/etc/passwd'],
@@ -937,14 +958,18 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         const impOk = await rt.handleAction({ command: 'importSettingsBackup', json: dirtyBackup });
         expect(impOk.ok).toBe(true);
         const impResult = impOk.result as { strippedKeys: string[]; customPricingImported: boolean };
+        const overlayKeys = ['appTopBarEnabled', 'appComposerRingEnabled', 'cdpOverlayFontSize', 'cdpOverlayHighContrast', 'cdpTopBarDensity', 'cdpOverlayUnknown'];
         expect(impResult.strippedKeys).toEqual(expect.arrayContaining([
             'csrfToken', 'lastUpdateCheck', 'workspaceUris', 'activeConversationId', 'stateFilePath',
         ]));
         expect(impResult.customPricingImported).toBe(true);
         expect(rt.getAppSettings().displayCurrency).toBe('CAD');
         expect(rt.getAppSettings().quotaWindowMode).toBe('7d');
-        expect(rt.getAppSettings().cdpOverlayFontSize).toBe('compact');
-        expect(rt.getAppSettings().cdpOverlayHighContrast).toBe(true);
+        const afterImport = rt.getAppSettings();
+        expect.soft(impResult.strippedKeys).toEqual(expect.arrayContaining(overlayKeys));
+        expect.soft(afterImport).toMatchObject({ appTopBarEnabled: false, appComposerRingEnabled: false,
+            cdpOverlayFontSize: initial.cdpOverlayFontSize, cdpOverlayHighContrast: initial.cdpOverlayHighContrast });
+        expect.soft(setToggles).not.toHaveBeenCalled();
 
         // Atomic rejection on invalid field -> ZERO partial mutation!
         const invalidBackup = JSON.stringify({
@@ -974,7 +999,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         tmpDirs.push(dir);
         const statePath = path.join(dir, 'state-v1.json');
 
-        const rt = createSidecarRuntimeProvider({
+        const rt = createRuntime({
             statePath,
             autoStart: false,
             disableCliScan: true,
@@ -1055,34 +1080,42 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                     cycles: [{
                         startTime: '2026-11-27T09:00:00.000Z',
                         endTime: '2026-11-27T10:00:00.000Z',
-                        totalSteps: 5,
-                        userInputs: 2,
-                        toolCalls: 3,
-                        reasoningSteps: 1,
-                        errors: 0,
-                        checkpoints: 0,
+                        totalReasoning: 1,
+                        totalToolCalls: 3,
+                        totalErrors: 0,
+                        totalInputTokens: 10_000,
+                        totalOutputTokens: 5_000,
+                        estSteps: 0,
+                        modelNames: ['Gemini | Preview'],
                         gmTotalCalls: 2,
                         gmTotalTokens: 15_000,
                         gmTotalAllTokens: 15_000,
                         estimatedCost: 0.12,
                         surface: 'app',
                         gmModelStats: {
-                            'Model | [evil](https://x.test) <script>': {
+                            'Gemini | Preview': {
                                 calls: 2,
                                 credits: 1,
                                 inputTokens: 10_000,
                                 outputTokens: 5_000,
                                 thinkingTokens: 0,
+                                avgTTFT: 0,
+                                cacheHitRate: 0,
                                 estimatedCost: 0.12,
                             },
                         },
                     }],
                 },
             },
-        } as never);
-        await ds.flush();
+        });
+        expect(await ds.flush()).toMatchObject({committed:true});
+        const reloaded = new DurableState(statePath);
+        expect(reloaded.globalBucket().get('dailyStoreState', null)).toMatchObject({
+            records:{'2026-11-27':{cycles:[{gmTotalCalls:2,gmTotalAllTokens:15_000,estimatedCost:0.12}]}}
+        });
+        reloaded.dispose(); ds.dispose();
 
-        const rt = createSidecarRuntimeProvider({
+        const rt = createRuntime({
             statePath,
             autoStart: false,
             disableCliScan: true,
@@ -1117,9 +1150,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(validMd.ok).toBe(true);
         const mdText = String((validMd as { content?: string }).content || '');
         expect(mdText).toContain('2026-11-27');
-        expect(mdText).toContain('\\|');
-        expect(mdText).toContain('\\[evil\\]');
-        expect(mdText).toContain('&lt;script&gt;');
+        expect(mdText).toContain('Gemini \\| Preview');
 
         // Direct markdown escaper test
         const escapedDirect = buildCalendarExportMarkdown([{
@@ -1134,7 +1165,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
             totalTokens: 15,
             estimatedCostUsd: 0.01,
             models: {
-                'bad|name [link](x) <tag>': {
+                'Model | [evil](https://x.test) <script>': {
                     calls: 1,
                     inputTokens: 10,
                     outputTokens: 5,
@@ -1152,7 +1183,8 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
             rangeEnd: '2026-11-27',
             currency: 'USD',
         });
-        expect(escapedDirect).toContain('bad\\|name \\[link\\](x) &lt;tag&gt;');
+        expect(escapedDirect).toContain('Model \\| \\[evil\\](https://x.test) &lt;script&gt;');
+        expect(escapedDirect).not.toContain('<script>');
         await rt.dispose();
     });
 
@@ -1177,6 +1209,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
             extension: { packageJSON: { version: '1.17.11' } },
         } as unknown as Parameters<typeof activateIde>[0];
 
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
         activateIde(fakeCtx);
 
         // Verify IDE exported host helpers directly
@@ -1195,7 +1228,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
             },
         }));
         expect(ideImp.ok).toBe(true);
-        expect(ideImp.strippedKeys).toContain('csrfToken');
+        expect(ideImp.strippedKeys).toEqual(expect.arrayContaining(['csrfToken', 'cdpOverlayFontSize', 'cdpOverlayHighContrast']));
 
         const ideDiag = exportIdeRedactedDiagnostics(Date.parse('2026-11-27T12:00:00.000Z'));
         expect(ideDiag.diagnostics.surface).toBe('ide');

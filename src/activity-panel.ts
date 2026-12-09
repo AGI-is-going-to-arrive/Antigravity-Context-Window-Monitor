@@ -11,6 +11,15 @@ import type { ContextUsage } from './tracker';
 import type { GMSummary, GMModelStats, GMCallEntry, GMSystemContextItem } from './gm-tracker';
 import { computeSuffixMinValidTimestamps } from './gm/tracker';
 import { currentAICredits, formatCreditTypeLabel } from './account-credits';
+import { maskAccountText, maskedControlHandle, maskQuotaCapOutput, maskQuotaChipOutput } from './core/privacy-mask';
+import {
+    buildAccountStatusPanel,
+    getAccountPopoverStyles,
+    hasAccountReadyPool,
+    type AccountSnapshot,
+    type AccountStatusPanelOptions,
+    type ResetPool,
+} from './webview-account-popover';
 import { localizePickerEffortLabel, normalizeModelDisplayName, resolveModelId } from './models';
 import { findPricingWithCustom, findPricingForDate, resolvePricingDetail, costFromTokens, selectPricingModel, formatUsdCost, type ModelPricing } from './pricing-store';
 import { formatCurrencyAmount, resolveCurrencyConfig, type CurrencyInput } from './core/currency';
@@ -579,65 +588,15 @@ function getLocalizedToolDesc(toolName: string): string {
     return entry ? tBi(entry[0], entry[1]) : '';
 }
 
-// ─── Account Snapshot Type ───────────────────────────────────────────────────
+// ─── Account Snapshot Re-Exports (Extracted to webview-account-popover.ts) ───
 
-/** A quota reset pool — models sharing the same reset time. */
-export interface ResetPool {
-    /** ISO timestamp when this pool resets */
-    resetTime: string;
-    /** Model labels in this pool (e.g. ["Claude 3.5 Sonnet", "GPT-4o"]) */
-    modelLabels: string[];
-    /** Model IDs in this pool (for stable language-independent matching) */
-    modelIds: string[];
-    /** Whether at least one model in this pool has consumed quota (remainingFraction < 1.0) */
-    hasUsage?: boolean;
-    /** Minimum remaining quota percentage across all models in this pool (0–100). undefined = unknown */
-    remainingPercent?: number;
-    /** Optional canonical pool key (`'gemini' | 'premium'`). */
-    pool?: string;
-    /** Optional preformatted implied `$` value text for this pool. */
-    impliedQuotaValueText?: string;
-}
-
-/** Snapshot of an account's key status, cached per-email for multi-account display. */
-export interface AccountSnapshot {
-    /** Account email — natural unique key (redacted when privacy mask is ON) */
-    email: string;
-    /** Opaque per-session account handle used in DOM attributes & actions instead of plaintext email */
-    accountHandle?: string;
-    /** Display name */
-    name: string;
-    /** Plan tier name (e.g. "Pro", "Free") */
-    planName: string;
-    /** Tier display name */
-    tierName: string;
-    /** Earliest quota reset time ISO across all models (the soonest expiring pool) */
-    earliestResetTime: string;
-    /** All distinct reset times across model pools (for multi-pool visibility) */
-    allResetTimes: string[];
-    /** Per-pool breakdown: each pool has a resetTime and the model labels sharing it */
-    resetPools: ResetPool[];
-    /** Whether this is the currently active (logged-in) account */
-    isActive: boolean;
-    /** Last time this snapshot was updated (ISO timestamp) */
-    lastSeen: string;
-    /** Available credit balances (e.g. Google One AI credits) */
-    credits?: { creditType: string; creditAmount: number | null }[];
-    /** Optional per-pool implied quota value summary keyed by pool (`gemini`, `premium`). */
-    quotaCapsByPool?: Record<string, string>;
-}
-
-export interface AccountStatusPanelOptions {
-    /** When true, mask account names/emails, use opaque popover keys, and never emit plaintext `data-email`. */
-    privacyMasked?: boolean;
-    /** v1.18.4: Optional pre-projected implied quota cap summary for the active account. */
-    quotaCapSummary?: QuotaCapUiSummary | null;
-    /** v1.18.4: Optional raw `QuotaCapEstimator` or persisted state for per-account pool cap lookup. */
-    quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
-    displayCurrency?: CurrencyInput;
-    quotaWindowMode?: QuotaWindowMode;
-    quotaDirectionMode?: QuotaDirectionMode;
-}
+export {
+    buildAccountStatusPanel,
+    hasAccountReadyPool,
+    type AccountSnapshot,
+    type AccountStatusPanelOptions,
+    type ResetPool,
+};
 
 export type GmAnomalyFilterSelection = 'all' | 'any' | GmAnomalyKind;
 
@@ -663,9 +622,6 @@ function maskActivityEmail(email: string): string {
     if (!trimmed) { return '***'; }
     const atIdx = trimmed.indexOf('@');
     if (atIdx < 0) { return trimmed.startsWith('acct_') || /^Account\s+#\d+$/i.test(trimmed) ? trimmed : '***'; }
-    const local = trimmed.slice(0, atIdx);
-    const domain = trimmed.slice(atIdx);
-    if (/^\*+$/.test(local)) { return `${local}${domain}`; }
     return '****@redacted';
 }
 
@@ -806,49 +762,8 @@ export function buildGMDataTabContent(
  * Merged into the main panel's <style> block by webview-panel.ts.
  */
 export function getGMDataTabStyles(): string {
-    return `
-    /* ─── Account Status Panel / Popover ─── */
-    .acct-panel {
-        margin-bottom: 16px;
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        overflow: hidden;
-    }
-    .acct-panel-header {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 9px 14px;
-        background: var(--ed-surface-well);
-        border-bottom: 1px solid var(--ed-border);
-        font-size: 0.8125rem;
-        font-weight: 600;
-        color: var(--ed-ink);
-    }
-    .acct-panel-header svg {
-        width: 14px;
-        height: 14px;
-        color: var(--ed-accent);
-        flex-shrink: 0;
-    }
-    .acct-panel-count {
-        font-weight: 500;
-        font-size: 0.75rem;
-        color: var(--ed-ink-muted);
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-    .acct-card {
-        display: flex;
-        align-items: flex-start;
-        gap: 10px;
-        padding: 10px 14px;
-        border-bottom: 1px solid var(--ed-border);
-        font-size: 0.8125rem;
-        transition: background var(--ed-dur-fast) var(--ed-ease);
-        min-width: 0;
-    }
-    .acct-card:last-child { border-bottom: none; }
+    const accountStyles = getAccountPopoverStyles();
+    return accountStyles + '\n' + `
     @media (hover: hover) {
 
         .acct-card:hover { background: var(--ed-surface-hover); }
@@ -5884,274 +5799,3 @@ function buildLedgerSettledPanel(entries: LedgerSettledEntry[]): string {
     </div>`;
 }
 
-/**
- * Detect whether any account has a quota pool that is "Ready" (expired reset time with usage).
- * Used to show a ready indicator on the account popover trigger button.
- */
-export function hasAccountReadyPool(snapshots: AccountSnapshot[]): boolean {
-    const nowMs = Date.now();
-    for (const snap of snapshots) {
-        for (const pool of (snap.resetPools || [])) {
-            if (pool.hasUsage === false) { continue; }
-            const resetDate = parseResetDate(pool.resetTime);
-            if (resetDate && resetDate.getTime() - nowMs <= 0) { return true; }
-        }
-    }
-    return false;
-}
-
-/**
- * Build the account status panel HTML for the global floating popover.
- */
-export function buildAccountStatusPanel(
-    snapshots: AccountSnapshot[],
-    billingDays: Record<string, number> = {},
-    options?: AccountStatusPanelOptions,
-): string {
-    const privacyMasked = Boolean(options?.privacyMasked);
-    const nowMs = Date.now();
-    const sorted = [...snapshots].sort((a, b) => {
-        if (a.isActive !== b.isActive) { return a.isActive ? -1 : 1; }
-        return b.lastSeen.localeCompare(a.lastSeen);
-    });
-
-    const cards = sorted.map((snap, si) => {
-        const opaqueHandle = snap.accountHandle || `acct-${si}`;
-        const acctKey = privacyMasked
-            ? `${toSafeTipKey(opaqueHandle)}-${si}`
-            : `${toSafeTipKey(snap.email || 'acct')}-${si}`;
-        const indicatorClass = snap.isActive ? 'acct-indicator-active' : 'acct-indicator-cached';
-        const planClass = getPlanClass(snap.planName || snap.tierName);
-        const planLabelHtml = snap.tierName || snap.planName
-            ? esc(snap.tierName || snap.planName)
-            : actBiHtml(283);
-
-        const pools = snap.resetPools || [];
-        let resetHtml = '';
-
-        if (pools.length > 0) {
-            const poolRows = pools.map((pool, pi) => {
-                const resetDate = parseResetDate(pool.resetTime);
-                if (!resetDate) { return ''; }
-                const diffMs = resetDate.getTime() - nowMs;
-
-                const maxShow = 3;
-                const labels = pool.modelLabels;
-                const shown = labels.slice(0, maxShow);
-                const hiddenLabels = labels.slice(maxShow);
-                const extra = hiddenLabels.length;
-                const modelChips = shown.map((l, mi) =>
-                    `<span class="acct-pool-model" ${richTipAttrs(
-                        `acct-pool-model-${acctKey}-${pi}-${mi}`,
-                        l,
-                        actBi(292),
-                        actBi(372, labels.length),
-                    )}>${esc(l)}</span>`,
-                ).join('');
-                const extraChip = extra > 0
-                    ? `<span class="acct-pool-more" ${richTipAttrs(
-                        `acct-pool-more-${acctKey}-${pi}`,
-                        actBi(373, extra),
-                        hiddenLabels.join(', '),
-                        actBi(374, labels.length),
-                    )} tabindex="0">+${extra}</span>`
-                    : '';
-
-                // Compact quota meter + visible % so Sidecar users can read exact quota without hovering
-                const buildQuotaBar = (pct: number | undefined): string => {
-                    if (pct === undefined || !Number.isFinite(pct)) {
-                        const unkTip = richTipAttrs(
-                            `acct-pool-quota-${acctKey}-${pi}`,
-                            actBi(293),
-                            actBi(294),
-                        );
-                        return actTpl(158, unkTip);
-                    }
-                    const p = Math.max(0, Math.min(100, Math.round(pct)));
-                    const colorClass = p >= 50 ? 'acct-quota-ok' : p > 20 ? 'acct-quota-warn' : 'acct-quota-danger';
-                    const pctToneClass = p >= 50 ? '' : p > 20 ? ' is-warn' : ' is-danger';
-                    const quotaTip = richTipAttrs(
-                        `acct-pool-quota-${acctKey}-${pi}`,
-                        actBi(375, p),
-                        actBi(376, labels.length),
-                        actBi(377, resetDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })),
-                    );
-                    return actTpl(159, quotaTip, colorClass, p, pctToneClass, p);
-                };
-
-                if (pool.hasUsage === false) {
-                    const idleTip = richTipAttrs(
-                        `acct-pool-state-${acctKey}-${pi}`,
-                        actBi(295),
-                        actBi(296),
-                        actBi(297),
-                    );
-                    return actTpl(160, modelChips, extraChip, idleTip, actBiHtml(298));
-                }
-
-                if (diffMs <= 0) {
-                    const readyTip = richTipAttrs(
-                        `acct-pool-state-${acctKey}-${pi}`,
-                        actBi(299),
-                        actBi(300),
-                        actBi(301),
-                    );
-                    return actTpl(161, modelChips, extraChip, readyTip, actBiHtml(302));
-                }
-
-                const countdown = formatResetCountdown(pool.resetTime, nowMs);
-                const warnClass = diffMs < 30 * 60 * 1000 ? ' acct-reset-countdown-warn' : '';
-                return actTpl(162, modelChips, extraChip, warnClass, countdown, buildQuotaBar(pool.remainingPercent));
-            }).filter(Boolean).join('');
-
-            resetHtml = actTpl(163, poolRows);
-        } else if (!snap.isActive) {
-            const cachedResetTip = richTipAttrs(
-                `acct-reset-cached-${acctKey}`,
-                actBi(303),
-                actBi(304),
-            );
-            resetHtml = actTpl(164, cachedResetTip, actBiHtml(305));
-        }
-
-        const statusTag = snap.isActive
-            ? `<span class="acct-tag-active" ${richTipAttrs(
-                `acct-status-${acctKey}`,
-                actBi(306),
-                actBi(307),
-            )}>${actBiHtml(308)}</span>`
-            : `<span class="acct-tag-cached" ${richTipAttrs(
-                `acct-status-${acctKey}`,
-                actBi(309),
-                actBi(310),
-                snap.lastSeen ? actBi(378, snap.lastSeen) : undefined,
-            )} tabindex="0">${actBiHtml(305)}</span>`;
-
-        const deleteAttrs = privacyMasked
-            ? `data-account-handle="${esc(opaqueHandle)}"`
-            : `data-account-handle="${esc(snap.accountHandle || snap.email)}"`;
-        const deleteLink = !snap.isActive
-            ? `<button type="button" class="acct-delete-link acct-delete-btn" ${deleteAttrs} ${richTipAttrs(
-                `acct-delete-${acctKey}`,
-                actBi(311),
-                actBi(312),
-            )}>${actBiHtml(313)}</button>`
-            : '';
-
-        // Deduplicate & localize AI credits via currentAICredits(); never fabricate 0 for unknown balances
-        const dedupedCredits = (snap.credits && snap.credits.length > 0)
-            ? currentAICredits(snap.credits.map(c => ({
-                creditType: c.creditType,
-                creditAmount: c.creditAmount,
-                minimumCreditAmountForUsage: 0,
-            })))
-            : [];
-        const creditsChips = dedupedCredits.map(c => {
-            const labelHtml = formatCreditLabelHtml(c.creditType);
-            const valueHtml = c.creditAmount !== null
-                ? `<b>${formatNumber(c.creditAmount)}</b>`
-                : actTpl(165, actBiHtml(314));
-            return actTpl(166, labelHtml, valueHtml);
-        }).join('');
-        const creditsRow = creditsChips
-            ? actTpl(167, creditsChips)
-            : '';
-
-        // Expiry countdown chip (only if this account has billingDay configured)
-        const billingDay = (snap.accountHandle ? billingDays[snap.accountHandle] : undefined)
-            ?? billingDays[snap.email]
-            ?? 0;
-        let expiryChip = '';
-        if (billingDay >= 1 && billingDay <= 31) {
-            const daysLeft = getDaysUntilBillingDay(billingDay);
-            const expiryTip = richTipAttrs(
-                `acct-expiry-${acctKey}`,
-                actBi(315),
-                actBi(379, billingDay),
-                actBi(316),
-            );
-            if (daysLeft === 0) {
-                expiryChip = actTpl(168, expiryTip, actBiHtml(317));
-            } else if (daysLeft !== null) {
-                expiryChip = actTpl(169, expiryTip, actBiHtml(380, daysLeft));
-            }
-        }
-        const expiryRow = expiryChip ? actTpl(167, expiryChip) : '';
-
-        // v1.18.4: Concise implied pool quota `$` summary when available
-        let quotaCapRow = '';
-        const canLookupEstimatorDirectly = Boolean(
-            options?.quotaCapEstimator
-            && (!privacyMasked || (!snap.quotaCapsByPool && snap.email && snap.email !== '****@redacted' && !snap.email.startsWith('acct_'))),
-        );
-        const summaryAcct = (options?.quotaCapSummary?.account || '').trim().toLowerCase();
-        const snapEmailLower = (snap.email || '').trim().toLowerCase();
-        const snapHandleLower = (snap.accountHandle || '').trim().toLowerCase();
-        const snapMatchesSummary = Boolean(
-            options?.quotaCapSummary
-            && summaryAcct
-            && (
-                (snapEmailLower && snapEmailLower !== '****@redacted' && snapEmailLower === summaryAcct)
-                || (snapHandleLower && snapHandleLower === summaryAcct)
-                || (summaryAcct === 'default' && snap.isActive)
-            ),
-        );
-        const acctCapSummary = snapMatchesSummary && options?.quotaCapSummary
-            ? options.quotaCapSummary
-            : (canLookupEstimatorDirectly && options?.quotaCapEstimator
-                ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
-                    account: snap.email || snap.accountHandle || 'default',
-                    displayCurrency: options.displayCurrency,
-                    quotaWindowMode: options.quotaWindowMode,
-                    quotaDirectionMode: options.quotaDirectionMode,
-                    privacyMask: privacyMasked,
-                })
-                : null);
-        const capChipItems: string[] = [];
-        if (acctCapSummary) {
-            for (const p of Object.values(acctCapSummary.pools)) {
-                if (p.primary.projection.isEstimated) {
-                    capChipItems.push(
-                        `<span class="acct-credit-chip acct-quota-cap-chip" data-acct-quota-pool="${esc(p.pool)}"><span>${esc(p.label)} (${p.primaryWindow})</span> <b>${esc(p.primary.compactValueText)}</b></span>`,
-                    );
-                }
-            }
-        }
-        if (capChipItems.length === 0 && snap.quotaCapsByPool) {
-            for (const [poolName, valText] of Object.entries(snap.quotaCapsByPool)) {
-                if (valText) {
-                    const cleanKey = poolName.trim().toLowerCase();
-                    const displayLabel = cleanKey === 'gemini'
-                        ? 'Gemini'
-                        : (cleanKey === 'premium' ? 'Claude / GPT' : poolName);
-                    capChipItems.push(
-                        `<span class="acct-credit-chip acct-quota-cap-chip" data-acct-quota-pool="${esc(poolName)}"><span>${esc(displayLabel)}</span> <b>${esc(valText)}</b></span>`,
-                    );
-                }
-            }
-        }
-        if (capChipItems.length > 0) {
-            quotaCapRow = `<div class="acct-credits acct-quota-caps" data-acct-quota-caps="true">${capChipItems.join('')}</div>`;
-        }
-
-        const displayedName = privacyMasked ? maskActivityName(snap.name, si) : (snap.name || '—');
-        const displayedEmail = privacyMasked ? maskActivityEmail(snap.email) : snap.email;
-
-        return `<div class="acct-card">
-            <div class="acct-indicator ${indicatorClass}"></div>
-            <div class="acct-identity">
-                <span class="acct-name">${esc(displayedName)} ${statusTag}${deleteLink ? ` ${deleteLink}` : ''}</span>
-                <span class="acct-email">${esc(displayedEmail)}</span>
-                <span class="acct-plan ${planClass}">${planLabelHtml}</span>
-                ${creditsRow}
-                ${quotaCapRow}
-                ${expiryRow}
-            </div>
-            ${resetHtml}
-        </div>`;
-    }).join('');
-
-    const userIcon = ICON.user;
-
-    return actTpl(170, userIcon, actBiHtml(318), sorted.length, cards);
-}

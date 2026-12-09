@@ -1190,7 +1190,7 @@ export function buildOrchestratorSplitCardHtml(
                 ),
                 tBi(
                     `${metrics.mappedBaseCalls} mapped-base ${metrics.mappedBaseCalls === 1 ? 'call' : 'calls'} · Switch to Strict Mode in Cost tab to exclude`,
-                    `含 ${metrics.mappedBaseCalls} 次按底座估算调用 · 可在成本页切换严格模式`,
+                    `含 ${metrics.mappedBaseCalls} 次按底座估算调用 · 可在用量页切换严格模式`,
                 ),
             )} tabindex="0">${tBiHtml('Est.', '估算')}</span>`
             : '';

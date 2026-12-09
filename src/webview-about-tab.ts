@@ -3,7 +3,7 @@
 // navigation, objective compliance summary, community credits, and disclaimer.
 
 import { resolveRuntimeVersion } from './core/version';
-import { tBi, tHtml } from './i18n-core';
+import { getCopyRegister, tBi, tRegHtml, type CopyRegister } from './i18n-core';
 import { buildUpdateStatusPillHtml, type UpdateStatusView } from './webview-settings-tab';
 import { ICON } from './webview-icons';
 import { esc, richTipBiAttrs as aboutRichTipAttrs, tBiHtml } from './webview-helpers';
@@ -12,14 +12,17 @@ export interface AboutTabOptions {
     surface?: 'ide' | 'app-sidecar' | 'app';
     updateStatus?: UpdateStatusView | null;
     now?: number;
+    copyRegister?: CopyRegister;
 }
 
 const ABOUT_ICON = {
-    gmdata: ICON.bolt,
-    chats: ICON.chat,
-    models: ICON.database,
-    calendar: ICON.clock,
-    settings: ICON.windows,
+    overview: ICON.overview,
+    requests: ICON.requests,
+    sessions: ICON.sessions,
+    context: ICON.context,
+    usage: ICON.usage,
+    quotas: ICON.quotas,
+    settings: ICON.settings,
     grid: ICON.windows,
     alert: ICON.shield,
     shieldCheck: ICON.shield,
@@ -33,26 +36,98 @@ interface FeatureCard {
     descriptionHtml: string;
 }
 
-const FEATURE_CARDS_CATALOG = `overview\tnav.overview\tLive context breakdown, dual limits, Swarm tracking strip, quota pools, and Handoff v2.\t实时上下文构成、双上限标注、多智能体跟踪、配额池与交接指令 v2。
-gm\tnav.modelCalls\tModel call analytics from runtime call telemetry (Generator Metadata): anomaly filters, Decode/E2E speed, TTFT, 5m cache TTL, and timeline.\t基于模型调用遥测（Generator Metadata）的实时分析：异常筛选、解码/E2E 速度、首字延迟、5 分钟缓存 TTL 与活动时间线。
-sessions\tnav.sessions\tBrowse conversations & Swarm trees with local session records (Brain), conversation archives (.pb / Protobuf), and workspace links.\t浏览会话与多智能体树，访问本地会话记录（Brain）、会话存档（.pb / Protobuf）与工作区目录。
-calendar\tnav.usageCost\tDaily heatmap, workspace leaderboard, USD & 10-currency API reference pricing, Swarm group costs, and Markdown/CSV/JSON exports.\t活动热力图、工作区项目榜、官方 USD 与 10 币种参考费用、多智能体组费用与 Markdown/CSV/JSON 导出。
-models\tnav.modelsQuotas\tAccount status with privacy mask, 5h/7d quota pools, weekly active-hours forecast, orchestrator settings, and zero-day model specs.\t账号隐私遮罩、5h/7d 配额池、周活跃时长节奏预测、编排设置与零日新模型参数。
-settings\tnav.settings\tDisplay & language, telemetry modes, 10-currency pricing, opt-in CDP overlays & launcher, Global Rules editor, and allowlisted JSON backup/diagnostics.\t显示与语言、遥测口径、10 币种费用、可选 CDP 悬浮层与启动器、全局规则编辑，以及白名单设置备份与脱敏诊断包。`;
+const AGENTS_INSTALL_PROMPT_EN =
+    'Read AGENTS.md in https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor and install/upgrade Antigravity Context Monitor for my Antigravity App.';
+const AGENTS_INSTALL_PROMPT_ZH =
+    '请阅读 https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor 中的 AGENTS.md，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。';
 
-function getFeatureCards(): FeatureCard[] {
-    const iconByTab: Record<string, string> = {
-        overview: ICON.chart,
-        gm: ABOUT_ICON.gmdata,
-        sessions: ABOUT_ICON.chats,
-        calendar: ABOUT_ICON.calendar,
-        models: ABOUT_ICON.models,
-        settings: ABOUT_ICON.settings,
-    };
-    return FEATURE_CARDS_CATALOG.split('\n').map(line => {
-        const [tabId, titleKey, en, zh] = line.split('\t');
-        return { tabId, icon: iconByTab[tabId], titleHtml: tHtml(titleKey), descriptionHtml: tBiHtml(en, zh) };
-    });
+function getFeatureCards(register: CopyRegister): FeatureCard[] {
+    const tech = register === 'technical';
+    return [
+        {
+            tabId: 'overview',
+            icon: ABOUT_ICON.overview,
+            titleHtml: tRegHtml('nav.overview', undefined, register),
+            descriptionHtml: tech
+                ? tBiHtml(
+                      'Live Mission Control: dual 512K/1M caps, 7+1 mineral bar, Swarm tracking strip, 5h/7d quota pools, and 3 briefs.',
+                      '实时总控台：512K/1M 双基准、7+1 分区条、Swarm 跟踪条、5h/7d 配额池与 3 类诊断交接简报。',
+                  )
+                : tBiHtml(
+                      'Live conversation status: auto-compact vs max capacity bar, 7-category space summary, parallel team strip, quota pools, and 3 copyable briefs.',
+                      '当前对话实时状态：自动精简线与最大容量、7 类空间摘要、并行助手列表、配额池与 3 类一键复制简报。',
+                  ),
+        },
+        {
+            tabId: 'requests',
+            icon: ABOUT_ICON.requests,
+            titleHtml: tRegHtml('nav.requests', undefined, register),
+            descriptionHtml: tech
+                ? tBiHtml(
+                      'Request ledger & 7-metric analytics: anomaly filters, Decode/E2E tok/s, TTFT, empirical cache, and 5-stage waterfall drawer.',
+                      '请求台账与 7 维指标：异常筛选、Decode/E2E 速率、TTFT、实证缓存复用与 5 阶段耗时瀑布抽屉。',
+                  )
+                : tBiHtml(
+                      'Per-request analytics: 7 switchable metrics, anomaly filters, output speed, first-token wait, cache reuse, and 5-step timing drawer.',
+                      '逐次请求分析：7 项指标切换、异常筛选、生成速度、首字响应、上文复用率与 5 步耗时明细抽屉。',
+                  ),
+        },
+        {
+            tabId: 'sessions',
+            icon: ABOUT_ICON.sessions,
+            titleHtml: tRegHtml('nav.sessions', undefined, register),
+            descriptionHtml: tech
+                ? tBiHtml(
+                      'Conversation & Swarm hierarchy tree, 9-category tool mix, Activity Bento, and non-modal Session Detail Drawer.',
+                      '会话与 Swarm 层级树、9 类工具分布、Activity Bento 洞察与非模态会话详情抽屉。',
+                  )
+                : tBiHtml(
+                      'Browse conversation & parallel helper trees, 9-category tool usage habits, active focus time, and local workspace links.',
+                      '浏览对话与并行助手层级树、9 类工具使用习惯、连续专注时长及本地工作区目录快捷入口。',
+                  ),
+        },
+        {
+            tabId: 'context',
+            icon: ABOUT_ICON.context,
+            titleHtml: tRegHtml('nav.context', undefined, register),
+            descriptionHtml: tech
+                ? tBiHtml(
+                      '2-level Squarified Treemap (share^0.35) <-> 400-Cell Hamilton Waffle, 4-facet health ring, ctxtext inspector, and simulator.',
+                      '2 层 Squarified Treemap <-> 400 格 Hamilton 华夫图、4 维健康环、按需流式预览与压缩裁剪模拟器。',
+                  )
+                : tBiHtml(
+                      'Interactive 7-category Area Map & 400-Cell Block Grid, 4-item session health check, live disk item inspector, and space-saving simulator.',
+                      '交互式 7 类面积图与 400 格方格图、4 项对话健康体检、本地条目实时查看器与省空间建议模拟。',
+                  ),
+        },
+        {
+            tabId: 'usage',
+            icon: ABOUT_ICON.usage,
+            titleHtml: tRegHtml('nav.usage', undefined, register),
+            descriptionHtml: tBiHtml(
+                '53-week activity calendar, daily spend breakdown, 10-currency API reference pricing, workspace leaderboard, and CSV/Markdown/JSON exports.',
+                '过去一年（53 周）活跃日历、每日花费拆分、10 币种接口参考估价、工作区排行与 CSV/Markdown/JSON 导出。',
+            ),
+        },
+        {
+            tabId: 'quotas',
+            icon: ABOUT_ICON.quotas,
+            titleHtml: tRegHtml('nav.quotas', undefined, register),
+            descriptionHtml: tBiHtml(
+                '5h & 7d shared pool burn pace with 2-tone elapsed-time tick, run-out forecast, model deduction weights, multi-account switcher, and model specs.',
+                '5 小时与 7 天共享配额池进度（含双色时间刻度）、耗尽预测、模型扣额倍率说明、多账号状态与零日新模型参数。',
+            ),
+        },
+        {
+            tabId: 'settings',
+            icon: ABOUT_ICON.settings,
+            titleHtml: tRegHtml('nav.settings', undefined, register),
+            descriptionHtml: tBiHtml(
+                'Paper · Ink · Light · Dark + colorblind-safe print patterns, Plain/Developer language toggle, overlay enhancer setup, Global Rules editor, and local storage cleanup.',
+                '宣纸 · 松烟 · 亮色 · 暗色与色觉友好纹理、通俗/开发者术语切换、悬浮增强启动器、全局规则编辑器与本地存储清理。',
+            ),
+        },
+    ];
 }
 
 const ACK_PROJECTS_CATALOG = `dimitr-io/antigravity-desktop-context\thttps://github.com/dimitr-io/antigravity-desktop-context\tAUX_PANE workflow, dot-matrix & /context report ideas.\tAUX_PANE、点阵视图与 /context 报告灵感。
@@ -69,7 +144,8 @@ bocai991/antigravity-quota-meter\thttps://github.com/bocai991/antigravity-quota-
 @GHTGXL (Issue #79)\thttps://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/79\tReported repeated Windows Sidecar out-of-memory crashes on a 2,500+ step conversation and an EBUSY update failure, with logs and suggested fixes.\t报告 Windows 上超过 2,500 步的会话触发 Sidecar 循环内存溢出及更新时的 EBUSY 错误，提供了日志和修复建议。`;
 
 export function buildAboutTabContent(version = resolveRuntimeVersion(), options?: AboutTabOptions): string {
-    const cards = getFeatureCards();
+    const register: CopyRegister = options?.copyRegister ?? getCopyRegister();
+    const cards = getFeatureCards(register);
     const normalizedVersion = typeof version === 'string' && version.trim() ? version.trim() : resolveRuntimeVersion();
     const versionTag = normalizedVersion.startsWith('v') ? normalizedVersion : `v${normalizedVersion}`;
     const { pillHtml } = buildUpdateStatusPillHtml(normalizedVersion, options?.updateStatus, 'about');
@@ -83,20 +159,35 @@ export function buildAboutTabContent(version = resolveRuntimeVersion(), options?
             <button type="button" class="about-action-btn" data-navigate-tab="updates">${tBiHtml('Version & Updates', '版本与更新')}</button>
         </div>
         <p class="about-hero-subtitle">${tBiHtml(
-        'Open-source read-only context, quota, Swarm, and model-call monitor for Antigravity IDE and Antigravity App.',
-        '开源只读上下文、配额、多智能体与模型调用监控工具，支持 Antigravity IDE 与 Antigravity App。',
+        'Open-source read-only context, quota, parallel team, and request monitor for Antigravity IDE and Antigravity App.',
+        '开源只读上下文、配额、并行多智能体与请求监控工具，支持 Antigravity IDE 与 Antigravity App。',
     )}</p>
         <div class="about-platform-chips" role="group" aria-label="${esc(tBi('Supported platforms', '支持的平台'))}">
-            <span class="about-platform-chip about-platform-active" role="status" aria-label="${esc(tBi('Antigravity IDE: actively supported', 'Antigravity IDE：已支持'))}"${aboutRichTipAttrs('about-platform-ide', 'Antigravity IDE (VSIX)', 'Antigravity IDE（VSIX 扩展）', 'Standard VSIX extension with status bar and full webview dashboard.', '标准 VSIX 扩展，提供状态栏监控与完整面板。')}><span>${tBiHtml('Antigravity IDE', 'Antigravity IDE')}</span></span>
-            <span class="about-platform-chip about-platform-active" role="status" aria-label="${esc(tBi('Antigravity App (Desktop 2.0+ Sidecar): actively supported', 'Antigravity App（桌面版 2.0+ 侧边插件 (Sidecar)）：已支持'))}"${aboutRichTipAttrs('about-platform-app', 'Antigravity App (Sidecar)', 'Antigravity App（侧边插件 (Sidecar)）', 'Official zero-patch Sidecar plugin (AUX_PANE + SIDEBAR + optional CDP overlays).', '官方零魔改侧边插件 (Sidecar)，支持辅助栏、主侧栏与可选 CDP 悬浮层。')}><span>${tBiHtml('Antigravity App (Desktop 2.0+ Sidecar)', 'Antigravity App（桌面版 2.0+ Sidecar）')}</span></span>
+            <span class="about-platform-chip about-platform-active" role="status" aria-label="${esc(tBi('Antigravity IDE: actively supported', 'Antigravity IDE：已支持'))}"${aboutRichTipAttrs('about-platform-ide', 'Antigravity IDE (VSIX)', 'Antigravity IDE（VSIX 扩展）', 'Standard VSIX extension with status bar and full 7-tab webview dashboard.', '标准 VSIX 扩展，提供底部状态栏监控与完整 7 标签面板。')}><span>${tBiHtml('Antigravity IDE', 'Antigravity IDE')}</span></span>
+            <span class="about-platform-chip about-platform-active" role="status" aria-label="${esc(tBi('Antigravity App (Desktop 2.0+ Sidecar): actively supported', 'Antigravity App（桌面版 2.0+ 侧边插件）：已支持'))}"${aboutRichTipAttrs('about-platform-app', 'Antigravity App (Sidecar)', 'Antigravity App（侧边插件）', 'Official zero-patch Sidecar plugin (AUX_PANE + SIDEBAR + optional floating overlays).', '官方零魔改侧边插件，支持辅助栏、主侧栏与可选悬浮增强条。')}><span>${tBiHtml('Antigravity App (Desktop 2.0+ Sidecar)', 'Antigravity App（桌面版 2.0+ Sidecar）')}</span></span>
             <span class="about-platform-chip" role="status" aria-label="${esc(tBi('SDK: runtime plugin not supported', 'SDK：不支持运行时插件'))}"${aboutRichTipAttrs('about-platform-sdk', 'SDK (Not Supported)', 'SDK（暂不支持）', 'Programmatic SDK integrations have no monitor UI host.', 'SDK 属程序化接口产品线，无监控面板宿主。')}><span>SDK</span></span>
-            <span class="about-platform-chip" role="status" aria-label="${esc(tBi('CLI: optional read-only statusLine & local CLI usage logs', 'CLI：支持可选只读 statusLine 与本地 CLI 用量日志'))}"${aboutRichTipAttrs('about-platform-cli', 'CLI (Logs & Optional statusLine)', 'CLI（历史日志与可选 statusLine）', 'No standalone CLI UI plugin; Usage & Cost reads local CLI usage logs and bundles an opt-in read-only agy statusLine script.', '无独立 CLI 面板插件；「用量与费用」可读取本地 CLI 用量日志，并提供可选只读 agy statusLine 脚本。')}><span>CLI</span></span>
+            <span class="about-platform-chip" role="status" aria-label="${esc(tBi('CLI: optional read-only statusLine & local CLI usage logs', 'CLI：支持可选只读终端状态行与本地 CLI 用量日志'))}"${aboutRichTipAttrs('about-platform-cli', 'CLI (Logs & Optional statusLine)', 'CLI（历史日志与可选终端状态行）', 'No standalone CLI UI plugin; Usage & Cost reads local CLI usage logs and bundles an opt-in read-only agy statusLine script.', '无独立 CLI 面板插件；「用量与费用」可读取本地 CLI 用量日志，并提供可选只读 agy statusLine 脚本。')}><span>CLI</span></span>
         </div>
         <p class="about-platform-note">${tBiHtml(
         'Supports Antigravity IDE (VSIX), Antigravity App (official Sidecar), and local CLI usage logs + opt-in read-only agy statusLine.',
-        '支持 Antigravity IDE（VSIX）、Antigravity App（官方侧边插件 (Sidecar)），以及本地 CLI 用量日志与可选只读 agy statusLine。',
+        '支持 Antigravity IDE（VSIX）、Antigravity App（官方侧边插件），以及本地 CLI 用量日志与可选只读终端状态行。',
     )}</p>
     </header>`;
+
+    const agentPromptSection = `
+    <section class="about-section" data-about-agent-prompt="true">
+        <h3 class="about-section-title">${ICON.copy} <span>${tBiHtml('One-Sentence AI Agent Install & Upgrade Prompt', '给任意 AI 智能体的一句话安装 / 升级提示词')}</span></h3>
+        <div class="about-info-box">
+            <p>${tBiHtml(
+                'Paste this prompt into any AI coding agent to install or upgrade safely via official SHA-256 verified GitHub Releases without restarting your active session:',
+                '复制以下一句话发送给任意 AI 编程智能体，即可通过 SHA-256 校验从 GitHub Releases 安全安装或升级（不中断当前会话）：',
+            )}</p>
+            <code class="about-agent-prompt-code" id="aboutAgentsOneLinerCode">${tBiHtml(AGENTS_INSTALL_PROMPT_EN, AGENTS_INSTALL_PROMPT_ZH)}</code>
+            <div>
+                <button type="button" class="about-action-btn" data-action="copyAgentsInstallPrompt" data-copy-en="${esc(AGENTS_INSTALL_PROMPT_EN)}" data-copy-zh="${esc(AGENTS_INSTALL_PROMPT_ZH)}">${ICON.copy} <span>${tBiHtml('Copy One-Sentence Prompt', '复制一句话提示词')}</span></button>
+            </div>
+        </div>
+    </section>`;
 
     const cardItems = cards.map(c => `
         <button type="button" class="about-card" data-navigate-tab="${c.tabId}">
@@ -110,7 +201,7 @@ export function buildAboutTabContent(version = resolveRuntimeVersion(), options?
 
     const nav = `
     <section class="about-section">
-        <h3 class="about-section-title">${ABOUT_ICON.grid} <span>${tBiHtml('Feature Navigation', '功能导航')}</span></h3>
+        <h3 class="about-section-title">${ABOUT_ICON.grid} <span>${tBiHtml('7-Tab Feature Navigation', '7 标签功能导航')}</span></h3>
         <div class="about-cards">${cardItems}</div>
     </section>`;
 
@@ -119,12 +210,12 @@ export function buildAboutTabContent(version = resolveRuntimeVersion(), options?
         <h3 class="about-section-title">${ABOUT_ICON.shieldCheck} <span>${tBiHtml('Architecture & Technical Boundaries', '架构与技术边界')}</span></h3>
         <div class="about-info-box about-info-compat">
             <p>${tBiHtml(
-        'Zero host binary or app.asar modification; zero runtime npm dependencies; strictly read-only loopback telemetry; no OAuth credential extraction, multi-account switching, or external telemetry transmission.',
-        '零宿主二进制或 app.asar 修改、零运行时外部 npm 依赖、严格本机回环只读遥测；不提取 OAuth 凭据、不切换账号、不向外网上传任何遥测数据。',
+        'Zero host binary or app.asar modification; zero runtime npm dependencies; strictly read-only loopback telemetry; zero network interception, zero OAuth credential extraction, zero automatic prompt injection, and zero external telemetry upload.',
+        '零宿主二进制或 app.asar 修改、零运行时外部 npm 依赖、严格本机回环只读遥测；零网络代理拦截、不提取 OAuth 凭据、不自动向对话注入文本、不向外网上传任何遥测数据。',
     )}</p>
             <p>${tBiHtml(
-        `Runtime version ${versionTag} (resolved from single-source manifest). Optional CDP overlays mount read-only Shadow DOM widgets only when the user explicitly enables CDP.`,
-        `当前运行时版本 ${versionTag}（来自单一事实源清单）。可选 CDP 悬浮层仅在用户显式启用调试端口时挂载只读 Shadow DOM 组件。`,
+        `Runtime version ${versionTag} (resolved from single-source manifest). Optional floating overlays mount read-only Shadow DOM widgets only when the user explicitly launches with a local debugging port.`,
+        `当前运行时版本 ${versionTag}（来自单一事实源清单）。可选窗口浮条与输入框进度环仅在用户显式开启本地调试端口时挂载只读 Shadow DOM 组件。`,
     )}</p>
             <a class="about-github-link" data-action="openExternalUrl" data-url="https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor" href="https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor" target="_blank" rel="noopener noreferrer">${ICON.externalLink} <span>${tBiHtml('GitHub Repository (MIT)', 'GitHub 开源仓库（MIT）')}</span></a>
         </div>
@@ -165,7 +256,7 @@ export function buildAboutTabContent(version = resolveRuntimeVersion(), options?
         </div>
     </section>`;
 
-    return `<div class="about-page">${hero}${nav}${compliance}${acknowledgments}${disclaimer}</div>`;
+    return `<div class="about-page">${hero}${agentPromptSection}${nav}${compliance}${acknowledgments}${disclaimer}</div>`;
 }
 
 // ─── Styles ──────────────────────────────────────────────────────────────────
@@ -529,6 +620,21 @@ body[data-lang="both"] .about-card-desc .bi-zh {
     outline: 2px solid var(--ed-accent);
     outline-offset: 2px;
     border-radius: 2px;
+}
+
+.about-agent-prompt-code {
+    display: block;
+    margin: 8px 0 10px;
+    padding: 9px 11px;
+    border: 1px solid var(--ed-border);
+    border-radius: var(--ed-radius-sm);
+    background: var(--ed-cli-bg, var(--ed-surface-well));
+    color: var(--ed-ink);
+    font-family: var(--ed-mono);
+    font-size: 11.5px;
+    line-height: 1.48;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
 }
 
 @media (prefers-reduced-motion: reduce) {

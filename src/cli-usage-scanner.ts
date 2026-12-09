@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { StringDecoder } from 'string_decoder';
-import { pathToFileURL } from 'url';
+import { readSqliteRows, type ReadSqliteOptions, type SqliteReader } from './core/sqlite-readonly';
 import { normalizeModelDisplayName } from './models';
 import {
     costFromTokens,
@@ -251,6 +251,7 @@ export type CliScanStatus =
     | 'busy'
     | 'unavailable'
     | 'unsupported'
+    | 'degraded_fallback'
     | 'budget_exceeded'
     | 'error';
 
@@ -281,6 +282,8 @@ export interface CliScanOptions {
     monotonicNowMs?: () => number;
     /** Disable SQLite reader (useful for testing JSONL-only fallback). */
     disableSqlite?: boolean;
+    /** Optional appSupportDir for ephemeral read-only SQLite scratch copies (strictly outside telemetry-v2). */
+    appSupportDir?: string;
     /** Optional injectable SQLite opener for deterministic testing (`null` simulates a runtime without `node:sqlite`). */
     sqliteOpen?: ((target: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike) | null;
 }
@@ -294,6 +297,9 @@ export interface CliCachedScanOptions extends CliScanOptions {
 
 export interface CliScanResult {
     available: boolean;
+    sqliteLineageStatus: 'not_read' | 'verified' | 'degraded_fallback';
+    sqliteCalls: number;
+    evidenceSources: ('sqlite' | 'json')[];
     /** Explicit diagnostic status distinguishing ok, empty, busy, unavailable, unsupported, budget_exceeded, and error. */
     status: CliScanStatus;
     /** True when last complete scan `days` were preserved after a busy/budget/error degradation. */
@@ -813,6 +819,10 @@ interface ScanBudgetState {
     readonly monoNow: () => number;
     bytesRead: number;
     rowsProcessed: number;
+    sqliteCalls: number;
+    sqliteRead: boolean;
+    sqliteDegraded: boolean;
+    jsonCalls: number;
     budgetExceeded: boolean;
     budgetReason?: string;
 }
@@ -833,6 +843,7 @@ function createScanBudgetState(options: CliScanOptions, maxFiles: number): ScanB
         monoNow,
         bytesRead: 0,
         rowsProcessed: 0,
+        sqliteCalls: 0, sqliteRead: false, sqliteDegraded: false, jsonCalls: 0,
         budgetExceeded: false,
     };
 }
@@ -859,7 +870,7 @@ interface FileParseOutcome {
     calls: CliParsedCall[];
     /** True ONLY when the file was read completely without error or budget truncation. */
     cacheable: boolean;
-    status: 'ok' | 'busy' | 'unavailable' | 'unsupported' | 'budget_exceeded' | 'error';
+    status: 'ok' | 'busy' | 'unavailable' | 'unsupported' | 'budget_exceeded' | 'error' | 'degraded_fallback';
     reason?: string;
 }
 
@@ -1129,29 +1140,9 @@ async function parseJsonlFileBoundedAsync(
     }
 }
 
-// ─── Dynamic Optional node:sqlite Loader (Zero External Deps) ────────────────
-
-type SqliteConstructor = new (filename: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike;
-
-let cachedSqliteCtor: SqliteConstructor | null | undefined;
-
-function loadBuiltinSqlite(): SqliteConstructor | null {
-    if (cachedSqliteCtor !== undefined) {
-        return cachedSqliteCtor;
-    }
-    try {
-        // Dynamic require keeps compatibility with runtimes without node:sqlite (e.g. older Node)
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const mod = require('node:sqlite') as { DatabaseSync?: SqliteConstructor };
-        cachedSqliteCtor = typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
-    } catch {
-        cachedSqliteCtor = null;
-    }
-    return cachedSqliteCtor;
-}
 
 function readStepTimestampsBounded(
-    db: SqliteDatabaseLike,
+    db: SqliteReader,
     budget: ScanBudgetState,
 ): Map<number, number> {
     const stepTimestamps = new Map<number, number>();
@@ -1189,320 +1180,77 @@ function readStepTimestampsBounded(
             if (hitRowBudget || sRows.length < pageSize || maxIdx <= lastIdx) { break; }
             lastIdx = maxIdx;
         }
-    } catch {
-        // steps table optional
+    } catch (error) {
+        if (!(error instanceof Error && /no such table: (?:main\.)?steps$/i.test(error.message))) { throw error; }
     }
     return stepTimestamps;
 }
 
-function openSqliteReadOnlySnapshotSync(
+function parseSqliteCalls(
     dbPath: string,
-    dbStat: fs.Stats,
-    walStat: fs.Stats | null,
-    sqliteOpen: ((target: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike) | null | undefined,
-): { db: SqliteDatabaseLike; tmpDir: string | null } | { failed: FileParseOutcome } {
-    const hasActiveWal = Boolean(walStat && walStat.isFile() && walStat.size > 0);
-    if (sqliteOpen === null) {
-        return { failed: { calls: [], cacheable: false, status: 'unsupported', reason: 'node:sqlite unavailable in current Node runtime' } };
-    }
-    if (sqliteOpen) {
-        const openTarget = hasActiveWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`;
-        return { db: sqliteOpen(openTarget, { readOnly: true }), tmpDir: null };
-    }
-    const DatabaseSync = loadBuiltinSqlite();
-    if (!DatabaseSync) {
-        return { failed: { calls: [], cacheable: false, status: 'unsupported', reason: 'node:sqlite unavailable in current Node runtime' } };
-    }
-    if (!hasActiveWal) {
-        return { db: new DatabaseSync(`${pathToFileURL(dbPath).href}?immutable=1`, { readOnly: true }), tmpDir: null };
-    }
-
-    // Active WAL: copy (db, db-wal) into a private temp directory so we NEVER create -shm
-    // or touch the source directory (strictly read-only even in chmod 0o555 directories!).
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-cli-ro-'));
-    try {
-        const baseName = path.basename(dbPath);
-        const snapDbPath = path.join(tmpDir, baseName);
-        const snapWalPath = `${snapDbPath}-wal`;
-        fs.copyFileSync(dbPath, snapDbPath);
-        fs.copyFileSync(`${dbPath}-wal`, snapWalPath);
-
-        // Verify source did not mutate mid-copy (guards against torn WAL snapshot)
-        const postDb = safeStat(dbPath);
-        const postWal = safeStat(`${dbPath}-wal`);
-        if (!postDb || !postWal
-            || postDb.size !== dbStat.size || Math.floor(postDb.mtimeMs) !== Math.floor(dbStat.mtimeMs)
-            || postWal.size !== walStat!.size || Math.floor(postWal.mtimeMs) !== Math.floor(walStat!.mtimeMs)) {
-            fs.rmSync(tmpDir, { recursive: true, force: true });
-            return { failed: { calls: [], cacheable: false, status: 'busy', reason: 'SQLite WAL updated concurrently during read-only snapshot' } };
-        }
-
-        try {
-            fs.chmodSync(snapDbPath, 0o600);
-            fs.chmodSync(snapWalPath, 0o600);
-        } catch { /* ignore on platforms without POSIX chmod */ }
-
-        const db = new DatabaseSync(snapDbPath, { readOnly: false });
-        try {
-            db.exec?.('PRAGMA query_only=ON;');
-        } catch { /* ignore if custom wrapper lacks exec */ }
-        return { db, tmpDir };
-    } catch (err) {
-        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        const cls = classifyFsOrSqliteError(err);
-        return { failed: { calls: [], cacheable: false, status: cls.status, reason: cls.reason } };
-    }
-}
-
-async function openSqliteReadOnlySnapshotAsync(
-    dbPath: string,
-    dbStat: fs.Stats,
-    walStat: fs.Stats | null,
-    sqliteOpen: ((target: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike) | null | undefined,
-): Promise<{ db: SqliteDatabaseLike; tmpDir: string | null } | { failed: FileParseOutcome }> {
-    const hasActiveWal = Boolean(walStat && walStat.isFile() && walStat.size > 0);
-    if (sqliteOpen === null) {
-        return { failed: { calls: [], cacheable: false, status: 'unsupported', reason: 'node:sqlite unavailable in current Node runtime' } };
-    }
-    if (sqliteOpen) {
-        const openTarget = hasActiveWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`;
-        return { db: sqliteOpen(openTarget, { readOnly: true }), tmpDir: null };
-    }
-    const DatabaseSync = loadBuiltinSqlite();
-    if (!DatabaseSync) {
-        return { failed: { calls: [], cacheable: false, status: 'unsupported', reason: 'node:sqlite unavailable in current Node runtime' } };
-    }
-    if (!hasActiveWal) {
-        return { db: new DatabaseSync(`${pathToFileURL(dbPath).href}?immutable=1`, { readOnly: true }), tmpDir: null };
-    }
-
-    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'acm-cli-ro-'));
-    try {
-        const baseName = path.basename(dbPath);
-        const snapDbPath = path.join(tmpDir, baseName);
-        const snapWalPath = `${snapDbPath}-wal`;
-        await fs.promises.copyFile(dbPath, snapDbPath);
-        await fs.promises.copyFile(`${dbPath}-wal`, snapWalPath);
-
-        const postDb = await safeStatAsync(dbPath);
-        const postWal = await safeStatAsync(`${dbPath}-wal`);
-        if (!postDb || !postWal
-            || postDb.size !== dbStat.size || Math.floor(postDb.mtimeMs) !== Math.floor(dbStat.mtimeMs)
-            || postWal.size !== walStat!.size || Math.floor(postWal.mtimeMs) !== Math.floor(walStat!.mtimeMs)) {
-            await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-            return { failed: { calls: [], cacheable: false, status: 'busy', reason: 'SQLite WAL updated concurrently during read-only snapshot' } };
-        }
-
-        await fs.promises.chmod(snapDbPath, 0o600).catch(() => {});
-        await fs.promises.chmod(snapWalPath, 0o600).catch(() => {});
-
-        const db = new DatabaseSync(snapDbPath, { readOnly: false });
-        try {
-            db.exec?.('PRAGMA query_only=ON;');
-        } catch { /* ignore */ }
-        return { db, tmpDir };
-    } catch (err) {
-        await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-        const cls = classifyFsOrSqliteError(err);
-        return { failed: { calls: [], cacheable: false, status: cls.status, reason: cls.reason } };
-    }
-}
-
-function parseSqliteDbToCliCallsBoundedSync(
-    dbPath: string,
-    dbStat: fs.Stats,
-    walStat: fs.Stats | null,
     sessionId: string,
-    fallbackMs: number,
     budget: ScanBudgetState,
-    sqliteOpen?: ((target: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike) | null,
+    sqliteOpts?: Pick<ReadSqliteOptions, 'appSupportDir' | 'sqliteOpen'>,
 ): FileParseOutcome {
-    if (checkElapsedBudget(budget)) {
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-    const walBytes = walStat && walStat.isFile() && walStat.size > 0 ? walStat.size : 0;
-    const fileTotalBytes = dbStat.size + walBytes;
-    if (fileTotalBytes > budget.maxFileBytes) {
-        markBudgetExceeded(budget, `SQLite DB+WAL size ${fileTotalBytes} exceeds maxFileBytes ${budget.maxFileBytes}`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-    if (budget.bytesRead + fileTotalBytes > budget.maxTotalBytes) {
-        markBudgetExceeded(budget, `total byte budget ${budget.maxTotalBytes} exceeded`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-
-    let db: SqliteDatabaseLike | null = null;
-    let tmpDir: string | null = null;
-    try {
-        const opened = openSqliteReadOnlySnapshotSync(dbPath, dbStat, walStat, sqliteOpen);
-        if ('failed' in opened) {
-            return opened.failed;
-        }
-        db = opened.db;
-        tmpDir = opened.tmpDir;
-        budget.bytesRead += fileTotalBytes;
-
-        const pageSize = budget.sqlitePageSize;
+    const result = readSqliteRows(dbPath, (db, bytes) => {
+        budget.bytesRead += bytes;
         const stmt = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC LIMIT ?');
+        const calls: CliParsedCall[] = [];
         let lastIdx = -1;
         let fileRows = 0;
         let stepTimestamps: Map<number, number> | undefined;
-        const calls: CliParsedCall[] = [];
-
-        const ensureStepTimestamps = (): Map<number, number> => {
-            if (!stepTimestamps) {
-                stepTimestamps = readStepTimestampsBounded(db!, budget);
-            }
-            return stepTimestamps;
-        };
-
-        while (true) {
-            if (checkElapsedBudget(budget)) {
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const gmRows = stmt.all(lastIdx, pageSize);
-            if (!gmRows || gmRows.length === 0) { break; }
-
-            let maxRowIdx = lastIdx;
-            for (let i = 0; i < gmRows.length; i++) {
+        while (!checkElapsedBudget(budget)) {
+            const rows = stmt.all(lastIdx, budget.sqlitePageSize);
+            for (const row of rows) {
                 if (fileRows >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
                     markBudgetExceeded(budget, 'SQLite row budget exceeded');
-                    return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
+                    return [];
                 }
-                const row = gmRows[i];
-                const rowIdx = typeof row.idx === 'number' ? row.idx : fileRows;
-                if (rowIdx > maxRowIdx) { maxRowIdx = rowIdx; }
+                if (typeof row.idx !== 'number' || !Number.isSafeInteger(row.idx) || row.idx <= lastIdx) {
+                    throw new Error('Invalid metadata cursor');
+                }
                 fileRows++;
                 budget.rowsProcessed++;
-
-                const data = row.data;
-                if (!(data instanceof Uint8Array) || data.length === 0) { continue; }
-                let parsed = decodeCliGenMetadataBlob(data, sessionId, rowIdx, 0);
+                lastIdx = row.idx;
+                if (!(row.data instanceof Uint8Array) || !row.data.length) { continue; }
+                let parsed = decodeCliGenMetadataBlob(row.data, sessionId, lastIdx, 0);
                 if (!parsed) {
-                    const stepTs = ensureStepTimestamps();
-                    if (budget.budgetExceeded) {
-                        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-                    }
-                    parsed = decodeCliGenMetadataBlob(data, sessionId, rowIdx, fallbackMs, stepTs);
+                    stepTimestamps ??= readStepTimestampsBounded(db, budget);
+                    if (budget.budgetExceeded) { return []; }
+                    parsed = decodeCliGenMetadataBlob(row.data, sessionId, lastIdx, 0, stepTimestamps);
                 }
-                if (parsed) {
-                    calls.push(parsed);
-                }
+                if (parsed) { calls.push(parsed); }
             }
-            if (gmRows.length < pageSize || maxRowIdx <= lastIdx) { break; }
-            lastIdx = maxRowIdx;
+            if (rows.length < budget.sqlitePageSize) { break; }
         }
-        return { calls, cacheable: true, status: 'ok' };
-    } catch (err) {
-        const cls = classifyFsOrSqliteError(err);
-        return { calls: [], cacheable: false, status: cls.status, reason: cls.reason };
-    } finally {
-        if (db) {
-            try { db.close(); } catch { /* ignore */ }
+        return calls;
+    }, {
+        appSupportDir: sqliteOpts?.appSupportDir,
+        sqliteOpen: sqliteOpts?.sqliteOpen,
+        maxBytes: Math.min(budget.maxFileBytes, budget.maxTotalBytes - budget.bytesRead),
+    });
+    if (result.sqliteLineageStatus === 'degraded_fallback') {
+        if (result.reason === 'byte_budget') {
+            budget.sqliteDegraded = true;
+            markBudgetExceeded(budget, 'SQLite byte budget exceeded');
+            return { status: 'budget_exceeded', reason: budget.budgetReason, calls: [], cacheable: false };
         }
-        if (tmpDir) {
-            try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        if (result.reason === 'unsupported') {
+            return { status: 'unsupported', reason: 'node:sqlite unavailable in current Node runtime', calls: [], cacheable: false };
         }
+        if (result.reason === 'busy') {
+            return { status: 'busy', reason: 'database is locked', calls: [], cacheable: false };
+        }
+        budget.sqliteDegraded = true;
+        return { status: 'degraded_fallback', reason: result.reason, calls: [], cacheable: false };
     }
-}
-
-async function parseSqliteDbToCliCallsBoundedAsync(
-    dbPath: string,
-    dbStat: fs.Stats,
-    walStat: fs.Stats | null,
-    sessionId: string,
-    fallbackMs: number,
-    budget: ScanBudgetState,
-    sqliteOpen?: ((target: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike) | null,
-): Promise<FileParseOutcome> {
-    if (checkElapsedBudget(budget)) {
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
+    if (budget.budgetExceeded) {
+        budget.sqliteDegraded = true;
+        return { status: 'budget_exceeded', reason: budget.budgetReason, calls: [], cacheable: false };
     }
-    const walBytes = walStat && walStat.isFile() && walStat.size > 0 ? walStat.size : 0;
-    const fileTotalBytes = dbStat.size + walBytes;
-    if (fileTotalBytes > budget.maxFileBytes) {
-        markBudgetExceeded(budget, `SQLite DB+WAL size ${fileTotalBytes} exceeds maxFileBytes ${budget.maxFileBytes}`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-    if (budget.bytesRead + fileTotalBytes > budget.maxTotalBytes) {
-        markBudgetExceeded(budget, `total byte budget ${budget.maxTotalBytes} exceeded`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-
-    let db: SqliteDatabaseLike | null = null;
-    let tmpDir: string | null = null;
-    try {
-        const opened = await openSqliteReadOnlySnapshotAsync(dbPath, dbStat, walStat, sqliteOpen);
-        if ('failed' in opened) {
-            return opened.failed;
-        }
-        db = opened.db;
-        tmpDir = opened.tmpDir;
-        budget.bytesRead += fileTotalBytes;
-
-        const pageSize = budget.sqlitePageSize;
-        const stmt = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC LIMIT ?');
-        let lastIdx = -1;
-        let fileRows = 0;
-        let stepTimestamps: Map<number, number> | undefined;
-        const calls: CliParsedCall[] = [];
-
-        const ensureStepTimestamps = (): Map<number, number> => {
-            if (!stepTimestamps) {
-                stepTimestamps = readStepTimestampsBounded(db!, budget);
-            }
-            return stepTimestamps;
-        };
-
-        while (true) {
-            if (checkElapsedBudget(budget)) {
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const gmRows = stmt.all(lastIdx, pageSize);
-            if (!gmRows || gmRows.length === 0) { break; }
-
-            let maxRowIdx = lastIdx;
-            for (let i = 0; i < gmRows.length; i++) {
-                if (fileRows >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
-                    markBudgetExceeded(budget, 'SQLite row budget exceeded');
-                    return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-                }
-                const row = gmRows[i];
-                const rowIdx = typeof row.idx === 'number' ? row.idx : fileRows;
-                if (rowIdx > maxRowIdx) { maxRowIdx = rowIdx; }
-                fileRows++;
-                budget.rowsProcessed++;
-
-                const data = row.data;
-                if (!(data instanceof Uint8Array) || data.length === 0) { continue; }
-                let parsed = decodeCliGenMetadataBlob(data, sessionId, rowIdx, 0);
-                if (!parsed) {
-                    const stepTs = ensureStepTimestamps();
-                    if (budget.budgetExceeded) {
-                        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-                    }
-                    parsed = decodeCliGenMetadataBlob(data, sessionId, rowIdx, fallbackMs, stepTs);
-                }
-                if (parsed) {
-                    calls.push(parsed);
-                }
-            }
-            if (gmRows.length < pageSize || maxRowIdx <= lastIdx) { break; }
-            lastIdx = maxRowIdx;
-            await yieldEventLoop();
-        }
-        return { calls, cacheable: true, status: 'ok' };
-    } catch (err) {
-        const cls = classifyFsOrSqliteError(err);
-        return { calls: [], cacheable: false, status: cls.status, reason: cls.reason };
-    } finally {
-        if (db) {
-            try { db.close(); } catch { /* ignore */ }
-        }
-        if (tmpDir) {
-            await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-        }
-    }
+    budget.sqliteRead = true;
+    budget.sqliteCalls += result.rows.length;
+    return { status: 'ok', calls: result.rows, cacheable: true };
 }
 
 // ─── Cross-Platform CLI Directory Resolution ─────────────────────────────────
@@ -1757,9 +1505,9 @@ export class CliUsageScanner {
     #buildScanCacheKey(options: CliScanOptions): string {
         const rootDir = options.cliRootDir ? path.resolve(options.cliRootDir) : resolveDefaultCliDataDir();
         const maxAgeDays = options.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS;
-        const disableSqlite = Boolean(options.disableSqlite);
+        const sqliteMode = options.disableSqlite ? 'disabled' : (options.sqliteOpen === null ? 'null' : 'auto');
         const pricingKey = options.customPricing ? JSON.stringify(options.customPricing) : '';
-        return `${rootDir}|${maxAgeDays}|${disableSqlite}|${pricingKey}`;
+        return JSON.stringify([rootDir, maxAgeDays, sqliteMode, pricingKey]);
     }
 
     /**
@@ -1786,8 +1534,7 @@ export class CliUsageScanner {
     }
 
     /**
-     * Asynchronously scan Antigravity CLI local session data read-only without blocking
-     * the event loop (uses `fs.promises`, bounded SQLite/JSONL pagination, and yields between chunks).
+     * Yields between files and JSON chunks; a verified SQLite transaction is synchronous and budgeted.
      * Concurrent scans with matching options are coalesced onto a single in-flight Promise.
      */
     async scanAsync(options: CliScanOptions = {}): Promise<CliScanResult> {
@@ -1829,7 +1576,7 @@ export class CliUsageScanner {
         const elapsedMs = Math.max(0, budget.monoNow() - budget.startMonoMs);
         const freshDays = aggregateCliCallsByDay(allCalls, customPricing);
 
-        const isDegraded = budget.budgetExceeded
+        const isDegraded = budget.sqliteDegraded || budget.budgetExceeded
             || counters.busyCount > 0
             || counters.ioErrorCount > 0
             || counters.unsupportedCount > 0
@@ -1840,6 +1587,9 @@ export class CliUsageScanner {
         if (budget.budgetExceeded) {
             status = 'budget_exceeded';
             reason = budget.budgetReason || counters.firstReason || 'scan budget exceeded';
+        } else if (budget.sqliteDegraded) {
+            status = 'degraded_fallback';
+            reason = counters.firstReason || 'No verified SQLite observations';
         } else if (counters.busyCount > 0) {
             status = 'busy';
             reason = counters.firstReason || 'database is busy';
@@ -1876,6 +1626,16 @@ export class CliUsageScanner {
 
         const result: CliScanResult = {
             available: true,
+            sqliteLineageStatus: (budget.sqliteDegraded || counters.busyCount > 0 || counters.unsupportedCount > 0)
+                ? 'degraded_fallback'
+                : budget.sqliteRead
+                    ? 'verified'
+                    : 'not_read',
+            sqliteCalls: budget.sqliteCalls,
+            evidenceSources: [
+                ...(budget.sqliteCalls ? ['sqlite' as const] : []),
+                ...(budget.jsonCalls || (preservedLastComplete && days.length && !budget.sqliteCalls) ? ['json' as const] : []),
+            ],
             status,
             preservedLastComplete,
             budgetExceeded: budget.budgetExceeded,
@@ -1901,6 +1661,7 @@ export class CliUsageScanner {
         const previous = this.#lastCompleteDaysByKey.get(cacheKey);
         const unavailableRes: CliScanResult = {
             available: false,
+            sqliteLineageStatus: 'not_read', sqliteCalls: 0, evidenceSources: previous?.length ? ['json'] : [],
             status: 'unavailable',
             preservedLastComplete: previous !== undefined,
             budgetExceeded: false,
@@ -1981,7 +1742,10 @@ export class CliUsageScanner {
                 return [];
             }
             const stat = await safeStatAsync(filePath);
-            if (!stat || !stat.isFile()) { return []; }
+            if (!stat || !stat.isFile()) {
+                if (kind === 'db') { budget.sqliteDegraded = true; }
+                return [];
+            }
 
             // Check SQLite WAL freshness BEFORE comparing against main DB mtimeMs so active WAL
             // writes on a long-lived conversation DB are never skipped as stale!
@@ -1991,27 +1755,33 @@ export class CliUsageScanner {
 
             counters.filesScanned++;
             const signature = buildFileSignatureFromStats(stat, walStat);
-            const cached = this._cache.get(filePath);
-            if (cached && cached.signature === signature) {
-                this._cache.delete(filePath);
-                this._cache.set(filePath, cached);
-                counters.cacheHits++;
-                return cached.calls;
+            if (!(kind === 'db' && options.sqliteOpen !== undefined)) {
+                const cached = this._cache.get(filePath);
+                if (cached && cached.signature === signature) {
+                    this._cache.delete(filePath);
+                    this._cache.set(filePath, cached);
+                    counters.cacheHits++;
+                    if (kind === 'db') {
+                        budget.sqliteRead = true;
+                        budget.sqliteCalls += cached.calls.length;
+                    }
+                    return cached.calls;
+                }
             }
 
             counters.cacheMisses++;
             if (kind === 'db') {
                 await yieldEventLoop();
-                const outcome = await parseSqliteDbToCliCallsBoundedAsync(
-                    filePath, stat, walStat, sessionId, 0, budget, options.sqliteOpen,
-                );
+                const outcome = parseSqliteCalls(filePath, sessionId, budget, {
+                    appSupportDir: options.appSupportDir,
+                    sqliteOpen: options.sqliteOpen,
+                });
                 recordOutcomeStatus(outcome);
-                if (outcome.cacheable) {
+                if (outcome.cacheable && options.sqliteOpen === undefined) {
                     this.#setCache(filePath, { signature, calls: outcome.calls });
                 }
                 return outcome.calls;
             }
-
             const outcome = await parseJsonlFileBoundedAsync(filePath, stat, sessionId, 0, budget);
             recordOutcomeStatus(outcome);
             if (outcome.cacheable) {
@@ -2040,6 +1810,7 @@ export class CliUsageScanner {
                     }
                 }
             } catch (err) {
+                budget.sqliteDegraded = true;
                 const cls = classifyFsOrSqliteError(err);
                 if (cls.status === 'unavailable') { counters.unavailableCount++; } else { counters.ioErrorCount++; }
                 if (!counters.firstReason) { counters.firstReason = cls.reason; }
@@ -2111,6 +1882,7 @@ export class CliUsageScanner {
             }
         }
         if (allJsonlCalls.length > 0) {
+            budget.jsonCalls = allJsonlCalls.length;
             addCalls(allJsonlCalls, 'jsonl');
         }
 
@@ -2183,7 +1955,10 @@ export class CliUsageScanner {
                 return [];
             }
             const stat = safeStat(filePath);
-            if (!stat || !stat.isFile()) { return []; }
+            if (!stat || !stat.isFile()) {
+                if (kind === 'db') { budget.sqliteDegraded = true; }
+                return [];
+            }
 
             // Check SQLite WAL freshness BEFORE main DB mtimeMs so active WAL writes are not skipped as stale!
             const walStat = kind === 'db' ? safeStat(`${filePath}-wal`) : null;
@@ -2192,26 +1967,32 @@ export class CliUsageScanner {
 
             counters.filesScanned++;
             const signature = buildFileSignatureFromStats(stat, walStat);
-            const cached = this._cache.get(filePath);
-            if (cached && cached.signature === signature) {
-                this._cache.delete(filePath);
-                this._cache.set(filePath, cached);
-                counters.cacheHits++;
-                return cached.calls;
+            if (!(kind === 'db' && options.sqliteOpen !== undefined)) {
+                const cached = this._cache.get(filePath);
+                if (cached && cached.signature === signature) {
+                    this._cache.delete(filePath);
+                    this._cache.set(filePath, cached);
+                    counters.cacheHits++;
+                    if (kind === 'db') {
+                        budget.sqliteRead = true;
+                        budget.sqliteCalls += cached.calls.length;
+                    }
+                    return cached.calls;
+                }
             }
 
             counters.cacheMisses++;
             if (kind === 'db') {
-                const outcome = parseSqliteDbToCliCallsBoundedSync(
-                    filePath, stat, walStat, sessionId, 0, budget, options.sqliteOpen,
-                );
+                const outcome = parseSqliteCalls(filePath, sessionId, budget, {
+                    appSupportDir: options.appSupportDir,
+                    sqliteOpen: options.sqliteOpen,
+                });
                 recordOutcomeStatus(outcome);
-                if (outcome.cacheable) {
+                if (outcome.cacheable && options.sqliteOpen === undefined) {
                     this.#setCache(filePath, { signature, calls: outcome.calls });
                 }
                 return outcome.calls;
             }
-
             const outcome = parseJsonlFileBoundedSync(filePath, stat, sessionId, 0, budget);
             recordOutcomeStatus(outcome);
             if (outcome.cacheable) {
@@ -2240,6 +2021,7 @@ export class CliUsageScanner {
                     }
                 }
             } catch (err) {
+                budget.sqliteDegraded = true;
                 const cls = classifyFsOrSqliteError(err);
                 if (cls.status === 'unavailable') { counters.unavailableCount++; } else { counters.ioErrorCount++; }
                 if (!counters.firstReason) { counters.firstReason = cls.reason; }
@@ -2308,6 +2090,7 @@ export class CliUsageScanner {
             }
         }
         if (allJsonlCalls.length > 0) {
+            budget.jsonCalls = allJsonlCalls.length;
             addCalls(allJsonlCalls, 'jsonl');
         }
 

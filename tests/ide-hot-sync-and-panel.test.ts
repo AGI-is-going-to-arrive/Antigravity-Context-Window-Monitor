@@ -43,17 +43,42 @@ import {
     buildIdePublishedObservation,
     clearInspectedSwarmMember,
     deactivate,
+    flushDurableState,
     getBillingDaysMap,
     getLockToMainAgent,
     getSharedAppSettings,
     getWindowSelectionState,
+    inspectIdeContextText,
     inspectSwarmMember,
     resolveIdeBrainRootScope,
+    resolveMonitorCommandDestination,
     retargetLockedRootConversation,
     setLockToMainAgent,
     syncFromDurableStateIfChanged,
     updateSharedAppSetting,
 } from '../src/extension';
+import { ACM_PATTERN_IDS } from '../src/core/svg-print-patterns';
+import { buildPublishedMonitorObservation } from '../src/core/context-display';
+import {
+    buildStatusBarHoverSvgs,
+    STATUSBAR_SVG_MAX_DATA_URI,
+    STATUSBAR_SVG_MAX_RAW_B64,
+    VSCODE_COLOR_THEME_KIND,
+} from '../src/core/statusbar-svg';
+import { budgetTooltipSections, TOOLTIP_MAX_CHARS, TOOLTIP_MAX_CHARS_SVG } from '../src/tooltip-budget';
+import {
+    formatStatusLine,
+    measureTerminalDisplayWidth,
+    parseStatusLineArgs,
+} from '../src/cli/agy-statusline-entry';
+import {
+    buildInlineWidgetPreviewHtml,
+    buildMonitorDocumentHtml,
+    CANONICAL_MAIN_TABS,
+    listAll186RouteSpellings,
+    resolveRouteFocusTarget,
+    resolveTabRoute,
+} from '../src/webview-document';
 import { ideCdpLauncherActions, showMonitorPanel, syncMonitorPanelSettings } from '../src/webview-panel';
 import { DailyStore } from '../src/daily-store';
 import { PricingStore } from '../src/pricing-store';
@@ -70,7 +95,17 @@ import { buildCalendarExportData, buildCalendarTabContent } from '../src/webview
 import { projectForIdeStatusBar, projectForOverview, verifySurfaceProjectionParity } from '../src/core/context-display';
 import { resolveScopedBrainRoot } from '../src/core/swarm-registry';
 import { getLatestGMContextUsedForCascade } from '../src/core/gm-context-fallback';
-import { createFastDurableState } from './helpers/factories';
+import { createFastDurableState, InMemoryStateBucket } from './helpers/factories';
+import { resetIdePanelHostBridge } from '../src/ide-panel-types';
+import * as rpc from '../src/rpc-client';
+
+function activatePanelFixture(stateFile: string) {
+    vi.stubEnv('ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH', stateFile);
+    vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
+    (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose() {} });
+    activate({ subscriptions: [], globalState: new InMemoryStateBucket(), workspaceState: new InMemoryStateBucket(),
+        extension: { packageJSON: { version: '1.18.4' } } } as unknown as vscode.ExtensionContext);
+}
 
 describe('[ide-bidirectional-hot-sync]', () => {
     interface HttpResponse {
@@ -274,6 +309,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
 
         afterEach(async () => {
             await deactivate();
+            resetIdePanelHostBridge();
             delete (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders;
             if (origStateEnv === undefined) {
                 delete process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
@@ -281,6 +317,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
                 process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = origStateEnv;
             }
             vi.restoreAllMocks();
+            vi.unstubAllEnvs();
             while (tmpDirs.length > 0) {
                 fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
             }
@@ -361,6 +398,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
 
             // Restore default language for downstream tests
             await setLanguageToState('both', appGlobal);
+            appState.dispose();
         });
 
         it('renders hot-reloaded App-written DurableState settings in IDE showMonitorPanel even when VS Code cfg.get still returns schema defaults', async () => {
@@ -465,10 +503,13 @@ describe('[ide-bidirectional-hot-sync]', () => {
                 expect(fakePanel.webview.html).toMatch(/id="stgOrchModeStrict"[^>]*aria-checked="true"/);
                 expect(fakePanel.webview.html).toContain('id="nativeHudBar"');
 
-                // Hot-reload another App edit (EUR + mapped) while cfg.get STILL returns USD/mapped
+                // Hot-reload another App edit (EUR + mapped) while cfg.get STILL returns USD/mapped.
+                // Under parallel CPU load, the background startup poll may synchronously consume the
+                // disk update between `flush()` and our explicit `syncFromDurableStateIfChanged(false)` call.
                 await appState.updateAppSettings({ displayCurrency: 'EUR', orchestratorPricingMode: 'mapped' });
                 await appState.flush();
-                expect(syncFromDurableStateIfChanged(false)).toBe(true);
+                const didManualSync = syncFromDurableStateIfChanged(false);
+                expect(didManualSync || getSharedAppSettings().displayCurrency === 'EUR').toBe(true);
                 onDispose?.();
                 fakePanel.webview.html = '';
                 showMonitorPanel({
@@ -483,6 +524,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
                 expect(fakePanel.webview.html).toMatch(/id="stgOrchModeMapped"[^>]*aria-checked="true"/);
             } finally {
                 onDispose?.();
+                appState.dispose();
             }
         });
 
@@ -490,6 +532,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
             const tmp = makeTmpDir();
             tmpDirs.push(tmp);
             const exportCsvPath = path.join(tmp, 'exported-usage.csv');
+            activatePanelFixture(path.join(tmp, 'state.json'));
             const posted: Array<Record<string, unknown>> = [];
             const openedExternal: string[] = [];
             let onMessage: ((msg: Record<string, unknown>) => Promise<void> | void) | undefined;
@@ -605,6 +648,13 @@ describe('[ide-bidirectional-hot-sync]', () => {
                     fs.writeFileSync(portFile, `${cdpPort}\n/devtools/browser/ide-test\n`, 'utf8');
                     process.env.AGY_BROWSER_ACTIVE_PORT_FILE = portFile;
 
+                    posted.length = 0;
+                    for (const key of ['appComposerRingEnabled', 'appTopBarEnabled'] as const) {
+                        await onMessage!({ command: 'setAppSetting', key, value: 'false' });
+                        expect(getSharedAppSettings()[key]).toBe(false);
+                        expect(posted.some(m => m.command === 'configSaveFailed' && m.key === key)).toBe(true);
+                    }
+                    expect(posted.some(m => m.command === 'cdpStatusResult')).toBe(false);
                     posted.length = 0;
                     await onMessage!({ command: 'setAppSetting', key: 'appComposerRingEnabled', value: true });
                     // Toggling an overlay ON immediately probes CDP without requiring a manual recheckCdp click
@@ -749,10 +799,10 @@ describe('[ide-bidirectional-hot-sync]', () => {
             const tmp = makeTmpDir();
             tmpDirs.push(tmp);
             const stateFile = path.join(tmp, 'ide-initial-cdp-probe-state.json');
-            process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = stateFile;
+            activatePanelFixture(stateFile);
 
             // Pre-seed shared state with Composer Ring enabled BEFORE opening the IDE panel
-            await updateSharedAppSetting('appComposerRingEnabled', true);
+            expect(await updateSharedAppSetting('appComposerRingEnabled', true)).toMatchObject({ ok: true, committed: true });
 
             const prevPortFileEnv = process.env.AGY_BROWSER_ACTIVE_PORT_FILE;
             let cdpPort = 0;
@@ -848,6 +898,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
             (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
 
             const traj = makeTrajectory('cascade-ide-refresh');
+            vi.spyOn(rpc, 'rpcCall').mockResolvedValue({});
             let discoverCount = 0;
             vi.spyOn(backendConnection, 'discoverPreferredBackend').mockImplementation(async () => {
                 discoverCount++;
@@ -903,16 +954,14 @@ describe('[ide-bidirectional-hot-sync]', () => {
 
             activate(fakeContext);
             // Wait for initial auto-poll (which returns null LS cleanly) to settle
-            await new Promise(resolve => setTimeout(resolve, 40));
+            await vi.waitFor(() => expect(discoverCount).toBe(1), { timeout: 10_000 });
             expect(clearSpy).not.toHaveBeenCalled();
 
             // Trigger IDE manual refresh command -> pollContextUsage(true)
             const refreshCmd = registeredCommands.get('antigravity-context-monitor.refresh');
             expect(refreshCmd).toBeDefined();
             refreshCmd!();
-            for (let i = 0; i < 40 && fetchSpy.mock.calls.length === 0; i++) {
-                await new Promise(resolve => setTimeout(resolve, 15));
-            }
+            await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1), { timeout: 5_000 });
 
             expect(clearSpy).toHaveBeenCalledTimes(1);
             expect(fetchSpy).toHaveBeenCalledTimes(1);
@@ -920,6 +969,8 @@ describe('[ide-bidirectional-hot-sync]', () => {
             expect(callOrder.indexOf('clearErrorBackoff')).toBeLessThan(callOrder.indexOf('fetchAll'));
 
             // IDE updateSharedAppSetting supports Pro ($19.99), Ultra 5x ($99.99), Ultra 20x ($199.99), and legacy 'google-ai-ultra'
+            expect(await updateSharedAppSetting('subscriptionPlan', 'google-ai-pro')).toMatchObject({ ok: true, committed: true });
+            expect(getSharedAppSettings()).toMatchObject({ subscriptionPlan: 'google-ai-pro', subscriptionMonthlyFee: 19.99 });
             expect((await updateSharedAppSetting('subscriptionPlan', 'google-ai-ultra-5x')).ok).toBe(true);
             expect(getSharedAppSettings().subscriptionPlan).toBe('google-ai-ultra-5x');
             expect(getSharedAppSettings().subscriptionMonthlyFee).toBe(99.99);
@@ -1025,6 +1076,9 @@ describe('[p2b-ide-shared-wiring]', () => {
             // Fresh reader verifies BOTH host edits survived atomically!
             const verifier = createFastDurableState(statePath);
             const merged = verifier.getAppSettings();
+            verifier.dispose();
+            ideHost.dispose();
+            appHost.dispose();
             expect(merged.displayCurrency).toBe('CAD');
             expect(merged.customFxRate).toBe(1.41);
             expect(merged.customFxCurrency).toBe('CAD');
@@ -1063,6 +1117,8 @@ describe('[p2b-ide-shared-wiring]', () => {
                 lockToMainAgent: false,
                 needsMigrationPersist: false,
             });
+            freshReader.dispose();
+            state.dispose();
         });
     });
 
@@ -1490,23 +1546,38 @@ describe('[p2b-ide-shared-wiring]', () => {
             sb.dispose();
         });
 
-        it('preserves 3-field WindowSelectionState lock parity (inspectSwarmMember never overwrites lockedRootId)', () => {
-            retargetLockedRootConversation('root-main-1');
-            expect(getLockToMainAgent()).toBe(true);
-            expect(getWindowSelectionState().lockedRootId).toBe('root-main-1');
-            expect(getWindowSelectionState().inspectedMemberId).toBeNull();
+        it('preserves 3-field WindowSelectionState lock parity (inspectSwarmMember never overwrites lockedRootId)', async () => {
+            const stateFile = path.join(makeTmpDir(), 'selection.json');
+            const workspace = vscode.workspace as unknown as Record<string, unknown>;
+            const previous = workspace.onDidChangeWorkspaceFolders;
+            try {
+                activatePanelFixture(stateFile);
+                retargetLockedRootConversation('root-main-1');
+                expect(getLockToMainAgent()).toBe(true);
+                expect(getWindowSelectionState().lockedRootId).toBe('root-main-1');
+                expect(getWindowSelectionState().inspectedMemberId).toBeNull();
 
-            inspectSwarmMember('worker-alpha-1');
-            expect(getWindowSelectionState().lockedRootId).toBe('root-main-1');
-            expect(getWindowSelectionState().inspectedMemberId).toBe('worker-alpha-1');
+                inspectSwarmMember('worker-alpha-1');
+                expect(getWindowSelectionState().lockedRootId).toBe('root-main-1');
+                expect(getWindowSelectionState().inspectedMemberId).toBe('worker-alpha-1');
+                expect(await flushDurableState()).toMatchObject({ committed: true });
 
-            clearInspectedSwarmMember();
-            expect(getWindowSelectionState().lockedRootId).toBe('root-main-1');
-            expect(getWindowSelectionState().inspectedMemberId).toBeNull();
+                clearInspectedSwarmMember();
+                expect(getWindowSelectionState().lockedRootId).toBe('root-main-1');
+                expect(getWindowSelectionState().inspectedMemberId).toBeNull();
 
-            setLockToMainAgent(false);
-            expect(getLockToMainAgent()).toBe(false);
-            expect(getWindowSelectionState().lockedRootId).toBeNull();
+                setLockToMainAgent(false);
+                expect(getLockToMainAgent()).toBe(false);
+                expect(getWindowSelectionState().lockedRootId).toBeNull();
+                expect(await flushDurableState()).toMatchObject({ committed: true });
+            } finally {
+                await deactivate();
+                resetIdePanelHostBridge();
+                if (previous === undefined) { delete workspace.onDidChangeWorkspaceFolders; }
+                else { workspace.onDidChangeWorkspaceFolders = previous; }
+                vi.restoreAllMocks();
+                vi.unstubAllEnvs();
+            }
         });
 
         it('disables local brain/ scan when Remote-SSH or WSL host is active and enforces compaction boundary on GM fallback', () => {
@@ -1578,6 +1649,364 @@ describe('[p2b-ide-shared-wiring]', () => {
             expect(imageLimits.compactionLimitProvenance).toBe('none');
             expect(imageLimits.nativeLimit).toBe(65_536);
             expect(imageLimits.isNativeOnly).toBe(true);
+        });
+
+        it('renders v2 7-tab document shell, 12 acm-pat-* defs, persistent drawer, inline widget preview, Surface A4 6-chip HUD, and 186 route spellings', async () => {
+            expect(CANONICAL_MAIN_TABS).toEqual([
+                'overview',
+                'requests',
+                'sessions',
+                'context',
+                'usage',
+                'quotas',
+                'settings',
+            ]);
+            expect(listAll186RouteSpellings()).toHaveLength(186);
+            for (const dest of ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings', 'about', 'gm', 'models', 'calendar']) {
+                expect(resolveMonitorCommandDestination(dest)).toBe(dest);
+            }
+            expect(resolveTabRoute('gm').tab).toBe('requests');
+            expect(resolveTabRoute('context').tab).toBe('context');
+            expect(resolveTabRoute('quotas').tab).toBe('quotas');
+            // D10 & D14 focus target fallbacks
+            expect(resolveRouteFocusTarget('#swarm-inspection-banner', {
+                hasElement: (id) => id === 'lockRootBtn',
+                isWorkerInspected: false,
+            }).focusElementId).toBe('lockRootBtn');
+            expect(resolveRouteFocusTarget('overview#ov-context-bar', {
+                hasElement: (id) => id === 'ovRestoreSessionsBtn',
+                isEmptySession: true,
+            }).focusElementId).toBe('ovRestoreSessionsBtn');
+
+            const memBucket = {
+                get: <T>(_k: string, d?: T) => d as T,
+                update: async () => undefined,
+            };
+            await setLanguageToState('zh', memBucket);
+            const tr: TrajectorySummary = {
+                cascadeId: 'cascade-v2-shell',
+                trajectoryId: 'traj-v2-shell',
+                summary: 'V2 Shell Session',
+                stepCount: 8,
+                lastModifiedTime: '2026-12-10T01:00:00Z',
+                createdTime: '2026-12-10T00:30:00Z',
+                status: CascadeStatus.RUNNING,
+                workspaceUris: ['file:///workspace/v2'],
+            };
+            const usage: ContextUsage = {
+                cascadeId: tr.cascadeId,
+                trajectoryId: tr.trajectoryId,
+                title: tr.summary,
+                model: 'MODEL_PLACEHOLDER_M535',
+                modelDisplayName: 'Gemini 4 Neon',
+                contextUsed: 180_000,
+                contextLimit: 512_000,
+                usagePercent: 35.2,
+                stepCount: tr.stepCount,
+                lastModifiedTime: tr.lastModifiedTime,
+                status: tr.status,
+                isEstimated: false,
+                imageGenStepCount: 0,
+                compressionDetected: false,
+                checkpointCompressionDrop: 0,
+                hasGaps: false,
+            };
+            const obs = buildPublishedMonitorObservation({
+                windowId: 'win-v2',
+                backendEpoch: 1,
+                selectionRevision: 1,
+                dataRevision: 1,
+                subjectCascadeId: tr.cascadeId,
+                usedTokens: 180_000,
+                compactionLimit: 512_000,
+                nativeLimit: 1_000_000,
+                displaySpeedTps: 48.2,
+                sessionCostUsd: 1.25,
+            });
+            const htmlPlainZh = buildMonitorDocumentHtml({
+                surface: 'app-sidecar',
+                data: usage,
+                observation: obs,
+                allTrajectories: [tr],
+                modelConfigs: [{
+                    model: 'MODEL_PLACEHOLDER_M535',
+                    label: 'Gemini 4 Neon',
+                    supportsImages: true,
+                    allowedTiers: [],
+                    mimeTypeCount: 0,
+                    isRecommended: true,
+                    supportedMimeTypes: [],
+                    quotaInfo: { remainingFraction: 0.25, resetTime: '2026-12-10T05:00:00Z' },
+                }],
+                appSettings: {
+                    appShowNativeHudBar: true,
+                    copyRegister: 'plain',
+                    themeMode: 'paper',
+                    a11yPatternOverlay: true,
+                },
+                privacyMasked: false,
+                now: Date.parse('2026-12-10T01:00:00Z'),
+            });
+
+            const tablistMatch = htmlPlainZh.match(/<nav[^>]*role="tablist"[^>]*>([\s\S]*?)<\/nav>/);
+            expect(tablistMatch).toBeTruthy();
+            const tabIdsInTablist = [...tablistMatch![1].matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]);
+            expect(tabIdsInTablist).toEqual(['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']);
+            expect(tablistMatch![1]).not.toContain('data-tab="about"');
+            expect(htmlPlainZh).toContain('id="topbarAboutBtn"');
+            expect(htmlPlainZh).toContain('id="acmPatternDefs"');
+            for (const patId of ACM_PATTERN_IDS) {
+                expect(htmlPlainZh).toContain(`id="${patId}"`);
+            }
+            expect(htmlPlainZh).toContain('<aside id="acmPersistentDrawerRoot"');
+            expect(htmlPlainZh).toContain('id="acmTipCatalog"');
+            // Surface A4 6-chip interactive HUD with zh plain speed unit `词元/秒` + `.q-elapsed`
+            expect(htmlPlainZh).toContain('id="nativeHudBar"');
+            expect(htmlPlainZh).toContain('词元/秒');
+            for (const hudMetric of ['context', 'speed', 'cache', 'cost', 'quota', 'team']) {
+                expect(htmlPlainZh).toContain(`data-hud-metric="${hudMetric}"`);
+            }
+
+            const htmlTechMasked = buildMonitorDocumentHtml({
+                surface: 'app-sidecar',
+                data: usage,
+                observation: obs,
+                allTrajectories: [tr],
+                appSettings: {
+                    appShowNativeHudBar: true,
+                    copyRegister: 'technical',
+                    themeMode: 'ink',
+                },
+                privacyMasked: true,
+                now: Date.parse('2026-12-10T01:00:00Z'),
+            });
+            expect(htmlTechMasked).toContain('tok/s');
+            expect(htmlTechMasked).toContain('data-privacy-masked="true"');
+
+            const inlinePreview = buildInlineWidgetPreviewHtml({
+                theme: 'paper',
+                a11yPatternOverlay: true,
+                activeTab: 'context',
+            });
+            expect(inlinePreview).toContain('id="acm-inline-root"');
+            expect((inlinePreview.match(/class="wf-cell"/g) || []).length).toBe(400);
+            await setLanguageToState('both', memBucket);
+        });
+
+        it('enforces TOS-06b live-disk read-only ctxtext inspection, 6-field mcp_config.json summary, NO_STORE_HEADERS, containment, and Privacy Mask 403 across IDE & Sidecar', async () => {
+            const tmp = makeTmpDir();
+            tmpDirs.push(tmp);
+            const fakeHome = path.join(tmp, 'home');
+            const geminiDir = path.join(fakeHome, '.gemini');
+            fs.mkdirSync(geminiDir, { recursive: true });
+            const rulesFile = path.join(geminiDir, 'GEMINI.md');
+            const secretToken = 'sk-live-supersecret1234567890abcdef';
+            fs.writeFileSync(rulesFile, `# Project Rules\nAuthorization: Bearer ${secretToken}\nSafe instruction line.\n`, 'utf8');
+            const mcpFile = path.join(geminiDir, 'mcp_config.json');
+            fs.writeFileSync(mcpFile, JSON.stringify({
+                mcpServers: {
+                    localSearch: {
+                        command: '/usr/local/bin/smart-search',
+                        args: ['--mcp'],
+                        env: { SECRET_API_KEY: 'sk-mcp-ultra-secret-value' },
+                    },
+                },
+            }), 'utf8');
+            const outsideFile = path.join(tmp, 'outside-secret.txt');
+            fs.writeFileSync(outsideFile, 'outside root content', 'utf8');
+
+            // 1. IDE host inspectIdeContextText helper
+            const ideTextRes = inspectIdeContextText(rulesFile, {
+                extraAllowedRoots: [geminiDir],
+                privacyMasked: false,
+            });
+            expect(ideTextRes.kind).toBe('scrubbed_text');
+            if (ideTextRes.kind === 'scrubbed_text') {
+                expect(ideTextRes.pageText).toContain('Safe instruction line.');
+                expect(ideTextRes.pageText).not.toContain(secretToken);
+                expect(ideTextRes.headers['Cache-Control']).toContain('no-store');
+            }
+            const ideMcpRes = inspectIdeContextText(mcpFile, {
+                extraAllowedRoots: [geminiDir],
+                privacyMasked: false,
+            });
+            expect(ideMcpRes.kind).toBe('mcp_structural_summary');
+            if (ideMcpRes.kind === 'mcp_structural_summary') {
+                expect(ideMcpRes.pageText).not.toContain('sk-mcp-ultra-secret-value');
+                expect(ideMcpRes.mcpSummary).toHaveLength(1);
+                expect(ideMcpRes.mcpSummary![0].serverName).toBe('localSearch');
+            }
+            expect(() => inspectIdeContextText(rulesFile, {
+                extraAllowedRoots: [geminiDir],
+                privacyMasked: true,
+            })).toThrow(/Privacy Mask/i);
+            expect(() => inspectIdeContextText(outsideFile, {
+                extraAllowedRoots: [],
+                privacyMasked: false,
+            })).toThrow();
+
+            // 2. App Sidecar handleAction('ctxtext')
+            const provider = createSidecarRuntimeProvider({
+                statePath: path.join(tmp, 'ctxtext-sidecar-state.json'),
+                autoStart: false,
+                disableCliScan: true,
+                deps: {
+                    homedir: () => fakeHome,
+                    discoverLS: async () => null,
+                },
+            });
+            try {
+                // Default privacyMask is true -> must reject 403 while masked!
+                const maskedRes = await provider.handleAction({
+                    command: 'ctxtext',
+                    viewMode: 'aux',
+                    windowId: 'win-ctx-1',
+                    filePath: rulesFile,
+                });
+                expect(maskedRes.ok).toBe(false);
+                expect(maskedRes.statusCode).toBe(403);
+
+                const unmaskRes = await provider.handleAction({
+                    command: 'setPrivacyMask',
+                    masked: false,
+                    windowId: 'win-ctx-1',
+                    viewMode: 'aux',
+                });
+                expect(unmaskRes.ok).toBe(true);
+
+                // Standalone mode must reject 403 even when unmasked
+                const standaloneRes = await provider.handleAction({
+                    command: 'ctxtext',
+                    viewMode: 'standalone',
+                    windowId: 'win-ctx-1',
+                    filePath: rulesFile,
+                });
+                expect(standaloneRes.ok).toBe(false);
+                expect(standaloneRes.statusCode).toBe(403);
+
+                // SDK aux mode inspects contained file with NO_STORE_HEADERS and scrubs secret
+                const okRes = await provider.handleAction({
+                    command: 'ctxtext',
+                    viewMode: 'aux',
+                    windowId: 'win-ctx-1',
+                    filePath: rulesFile,
+                    requestId: 7,
+                });
+                expect(okRes.ok).toBe(true);
+                const r = okRes.result as Record<string, unknown>;
+                expect(String(r.pageText)).toContain('Safe instruction line.');
+                expect(String(r.pageText)).not.toContain(secretToken);
+                expect((r.headers as Record<string, string>)['Cache-Control']).toContain('no-store');
+
+                // Path traversal outside allowedRoots fails closed with 403
+                const escapeRes = await provider.handleAction({
+                    command: 'ctxtext',
+                    viewMode: 'aux',
+                    windowId: 'win-ctx-1',
+                    filePath: outsideFile,
+                });
+                expect(escapeRes.ok).toBe(false);
+                expect(escapeRes.statusCode).toBe(403);
+            } finally {
+                provider.dispose();
+            }
+        });
+
+        it('enforces Surface A3 8-state + HC Hex Base64 Hover SVG caps (2400/3200/5200) & atomic fallback and Surface A5 pure-stdin flags + OSC-8/2-col width', () => {
+            expect(STATUSBAR_SVG_MAX_RAW_B64).toBe(2400);
+            expect(STATUSBAR_SVG_MAX_DATA_URI).toBe(3200);
+            expect(TOOLTIP_MAX_CHARS_SVG).toBe(5200);
+            expect(TOOLTIP_MAX_CHARS).toBe(3500);
+
+            const themeStates: Array<{ themeMode: 'paper' | 'ink' | 'light' | 'dark' | 'auto'; a11yPatternOverlay: boolean; hostThemeKind?: number }> = [
+                { themeMode: 'paper', a11yPatternOverlay: false },
+                { themeMode: 'paper', a11yPatternOverlay: true },
+                { themeMode: 'ink', a11yPatternOverlay: false },
+                { themeMode: 'ink', a11yPatternOverlay: true },
+                { themeMode: 'light', a11yPatternOverlay: false },
+                { themeMode: 'light', a11yPatternOverlay: true },
+                { themeMode: 'dark', a11yPatternOverlay: false },
+                { themeMode: 'dark', a11yPatternOverlay: true },
+                { themeMode: 'paper', a11yPatternOverlay: true, hostThemeKind: VSCODE_COLOR_THEME_KIND.HighContrast },
+                { themeMode: 'ink', a11yPatternOverlay: true, hostThemeKind: VSCODE_COLOR_THEME_KIND.HighContrastLight },
+            ];
+            for (const st of themeStates) {
+                const bundle = buildStatusBarHoverSvgs(
+                    {
+                        usedTokens: 215_000,
+                        compactionLimitTokens: 512_000,
+                        nativeLimitTokens: 1_000_000,
+                        basis: 'compaction',
+                        partitions: {
+                            chat: 41_000,
+                            skills: 30_000,
+                            rules: 21_500,
+                            tool_results: 86_000,
+                            tool_calls: 15_000,
+                            system: 13_000,
+                            thinking: 8_500,
+                        },
+                    },
+                    {
+                        primary: { remainingPct: 22, elapsedPct: 50 },
+                        secondary: { remainingPct: 38, elapsedPct: 40 },
+                    },
+                    st,
+                );
+                expect(bundle.withinBudget).toBe(true);
+                expect(bundle.totalRawB64Chars).toBeLessThanOrEqual(2400);
+                expect(bundle.totalDataUriChars).toBeLessThanOrEqual(3200);
+                expect(bundle.context.svgXml).not.toContain('var(--');
+                expect(bundle.quota.svgXml).not.toContain('var(--');
+            }
+
+            // Oversized SVG (>2400 B64) atomically falls back to compactLines without slicing footer command links
+            const hugeB64 = 'A'.repeat(2500);
+            const footerLink = '[1.Overview](command:antigravity-context-monitor.showDetails?%5B%22overview%22%5D) · [Refresh](command:antigravity-context-monitor.refresh)';
+            const budgeted = budgetTooltipSections([
+                {
+                    id: 'ctx',
+                    priority: 0,
+                    required: true,
+                    lines: [`![Context](data:image/svg+xml;base64,${hugeB64})`],
+                    compactLines: ['Context: ▰▰▰▰▱▱▱▱ 42%'],
+                },
+                {
+                    id: 'footer',
+                    priority: 0,
+                    required: true,
+                    pinBottom: true,
+                    lines: [footerLink],
+                },
+            ]);
+            expect(budgeted.markdown).toContain('Context: ▰▰▰▰▱▱▱▱ 42%');
+            expect(budgeted.markdown).not.toContain('data:image/svg+xml;base64,');
+            expect(budgeted.markdown).toContain(footerLink);
+
+            // Surface A5 CLI: OSC-8 wrapper 0-width + 2-col grapheme clusters (🇦🇺, 1️⃣, ⚠️, CJK)
+            const osc8 = '\x1b]8;;https://example.com\x07🇦🇺1️⃣⚠️词元\x1b]8;;\x07';
+            expect(measureTerminalDisplayWidth(osc8)).toBe(10); // 2 + 2 + 2 + 2 + 2 = 10 cols
+
+            const cliOpts = parseStatusLineArgs(['--show-cache', '--quota-mode', 'used', '--lang', 'zh', '--no-color']);
+            const lineZh = formatStatusLine(
+                {
+                    model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+                    context_window: {
+                        used_tokens: 128_000,
+                        compaction_limit: 512_000,
+                        context_window_size: 1_000_000,
+                        cache_hit_pct: 94.2,
+                    },
+                    quota: {
+                        five_hour: { remaining_fraction: 0.32 },
+                    },
+                    // CLI flag must beat conflicting stdin JSON preferences:
+                    ...({ lang: 'en', quota_mode: 'left', show_cache: false } as Record<string, unknown>),
+                },
+                { ...cliOpts, color: false },
+            );
+            expect(lineZh).toContain('缓存 94.2%');
+            expect(lineZh).toContain('已用 68%');
         });
     });
 });

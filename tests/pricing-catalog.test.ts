@@ -13,17 +13,21 @@ import {
     calculateUsageCosts,
     costFromTokens,
     DEFAULT_PRICING,
+    CLAUDE_55_CACHE_WRITE_EFFECTIVE_DATE,
+    EMPIRICAL_POOL_WEIGHTS,
     findPricing,
     findPricingForDate,
     findPricingWithCustom,
     formatUsdCost,
     formatUsdPerMillion,
     formatUsdSavings,
+    GEMINI_7D_TO_5H_RATIO,
     getUpcomingRateChangeForModel,
     getUpcomingRateChanges,
     type ModelPricing,
     PRICING_LAST_UPDATED,
     PricingStore,
+    resolveModelPoolWeight,
 } from '../src/pricing-store';
 import {
     DailyLedger,
@@ -331,7 +335,7 @@ describe('[carbon-pricing]', () => {
             expect(findPricingForDate('gemini-4-argon', {}, '2026-11-30')).toEqual(intro);
             expect(findPricingForDate('gemini-3.8-flash', {}, '2026-12-31')?.input).toBe(0.75);
             expect(findPricingForDate('gemini-3.8-flash', {}, '2027-01-01')?.input).toBe(1.5);
-            expect(PRICING_LAST_UPDATED).toBe('2026-11-22');
+            expect(PRICING_LAST_UPDATED).toBe('2026-12-08');
         });
 
         it.each(['gemini-4-carbon', 'Gemini 4 Carbon', 'GEMINI_4_CARBON'])(
@@ -373,7 +377,7 @@ describe('[carbon-pricing]', () => {
 
         it('leaves other generations, similar names and image models unpriced', () => {
             for (const id of ['gemini-40-carbon-high', 'gemini-4-carbonated-high', 'gemini-4-carbon-highest',
-                'MODEL_PLACEHOLDER_M4270', 'gemini-3.1-flash-image']) {
+                'MODEL_PLACEHOLDER_M4270', 'gemini-3.1-flash-image', 'gemini-nano-banana-3', 'MODEL_PLACEHOLDER_M470']) {
                 expect(findPricingForDate(id, {}, '2026-11-30'), id).toBeNull();
             }
         });
@@ -610,7 +614,7 @@ describe('[hydrogen-pricing]', () => {
         it('counts thinking once and does not charge unsupported explicit caching', () => {
             expect(costFromTokens(tokens, rate)).toBeCloseTo(2.2875, 10);
             expect(findPricing('gemini-4-hydrogen')?.cacheWrite).toBe(0);
-            expect(PRICING_LAST_UPDATED).toBe('2026-11-22');
+            expect(PRICING_LAST_UPDATED).toBe('2026-12-08');
         });
 
         it('maps M669 worker to Hydrogen in mapped mode, stays unpriced in strict mode, and keeps sonar/unmapped labels unpriced', () => {
@@ -758,7 +762,7 @@ describe('[neon-pricing]', () => {
 
     describe('Gemini 4 Neon verified official standard API pricing', () => {
         it('exposes exact verified rates ($3/$15/$0.15/$0) across all four efforts and shared family', () => {
-            expect(PRICING_LAST_UPDATED).toBe('2026-11-22');
+            expect(PRICING_LAST_UPDATED).toBe('2026-12-08');
             expect(DEFAULT_PRICING['gemini-4-neon']).toEqual(NEON_RATE);
 
             for (const family of ['gemini-4-neon', 'Gemini 4 Neon', 'GEMINI_4_NEON']) {
@@ -1302,6 +1306,73 @@ describe('[pricing-resolution]', () => {
             expect(formatUsdPerMillion(-1)).toBe('—');
             expect(formatUsdPerMillion(Number.NaN)).toBe('—');
             expect(formatUsdPerMillion(Number.POSITIVE_INFINITY)).toBe('—');
+        });
+    });
+
+    describe('v2 Dated Claude 5.5 cacheWrite5m/1h & Empirical Pool Weights', () => {
+        it('gates Claude 5.5 cacheWrite5m ($5/$2.50) and cacheWrite1h ($8/$4) at 2026-10-07', () => {
+            expect(CLAUDE_55_CACHE_WRITE_EFFECTIVE_DATE).toBe('2026-10-07');
+            const preOpus = findPricingForDate('claude-opus-5-5-high', {}, '2026-10-06T23:59:59Z');
+            expect(preOpus).not.toBeNull();
+            expect(preOpus?.cacheWrite5m).toBeUndefined();
+            expect(preOpus?.cacheWrite1h).toBeUndefined();
+
+            const postOpus = findPricingForDate('claude-opus-5-5-high', {}, '2026-10-07T00:00:00Z');
+            expect(postOpus?.cacheWrite5m).toBe(5);
+            expect(postOpus?.cacheWrite1h).toBe(8);
+
+            const postSonnet = findPricingForDate('MODEL_PLACEHOLDER_M405', {}, '2026-11-22T00:00:00Z');
+            expect(postSonnet?.cacheWrite5m).toBe(2.5);
+            expect(postSonnet?.cacheWrite1h).toBe(4);
+        });
+
+        it('pre-resolves MODEL_PLACEHOLDER_* pool weights in mapped vs strict modes without defaulting unknown models to Carbon w=3', () => {
+            expect(GEMINI_7D_TO_5H_RATIO).toBe(4.0);
+            expect(EMPIRICAL_POOL_WEIGHTS['gemini-4-carbon']).toBe(3.0);
+            expect(EMPIRICAL_POOL_WEIGHTS['gemini-4-argon']).toBe(3.0);
+            expect(EMPIRICAL_POOL_WEIGHTS['gemini-4-neon']).toBe(1.0);
+            expect(EMPIRICAL_POOL_WEIGHTS['gemini-4-hydrogen']).toBe(1.0);
+
+            expect(resolveModelPoolWeight('MODEL_PLACEHOLDER_M537', { orchestratorPricingMode: 'mapped' })).toMatchObject({
+                weight: 1.0,
+                pool: 'gemini',
+                baseKey: 'gemini-4-neon',
+                unavailableReason: null,
+            });
+            expect(resolveModelPoolWeight('MODEL_PLACEHOLDER_M667', { orchestratorPricingMode: 'mapped' })).toMatchObject({
+                weight: 3.0,
+                pool: 'gemini',
+                baseKey: 'gemini-4-carbon',
+                unavailableReason: null,
+            });
+            expect(resolveModelPoolWeight('MODEL_PLACEHOLDER_M681', { orchestratorPricingMode: 'mapped' })).toMatchObject({
+                weight: 3.0,
+                pool: 'gemini',
+                baseKey: 'gemini-4-argon',
+                unavailableReason: null,
+            });
+            expect(resolveModelPoolWeight('MODEL_PLACEHOLDER_M669', { orchestratorPricingMode: 'mapped' })).toMatchObject({
+                weight: 1.0,
+                pool: 'gemini',
+                baseKey: 'gemini-4-hydrogen',
+                unavailableReason: null,
+            });
+
+            // Strict mode without custom override fails closed with unpriced_strict_route
+            expect(resolveModelPoolWeight('MODEL_PLACEHOLDER_M537', { orchestratorPricingMode: 'strict' })).toMatchObject({
+                weight: null,
+                unavailableReason: 'unpriced_strict_route',
+            });
+
+            // Unknown & image models fail closed with unknown_model_weight (never w=3!)
+            expect(resolveModelPoolWeight('MODEL_PLACEHOLDER_M470')).toMatchObject({
+                weight: null,
+                unavailableReason: 'unknown_model_weight',
+            });
+            expect(resolveModelPoolWeight('mystery-zero-day-model')).toMatchObject({
+                weight: null,
+                unavailableReason: 'unknown_model_weight',
+            });
         });
     });
 });

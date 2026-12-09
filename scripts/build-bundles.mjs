@@ -23,13 +23,14 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import * as esbuild from 'esbuild';
+import { transform as lightningTransform } from 'lightningcss';
 import ts from 'typescript';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -51,7 +52,7 @@ const FORBIDDEN_CDP_PATTERNS = [
     { name: 'new Function', re: /\bnew\s+Function\b/ },
 ];
 
-const HTML_TEMPLATE_FILE_RE = /(?:^|\/)(?:webview-[a-z0-9-]+|activity-panel|pricing-panel|orchestrator-attribution|sidecar-server|sidecar-runtime)\.ts$/i;
+const HTML_TEMPLATE_FILE_RE = /(?:^|\/)(?:webview-[a-z0-9-]+|svg-print-patterns|statusbar-svg|ctx-inspector-drawer|drawer-shell|context-treemap|requests-virtualizer|activity-panel|pricing-panel|orchestrator-attribution|sidecar-server|sidecar-runtime|theme-adapter|monitor-overview|cdp-injector)\.ts$/i;
 
 const BLOCK_HTML_TAGS = new Set([
     'html', 'head', 'body', 'meta', 'link', 'title', 'style', 'script',
@@ -60,7 +61,7 @@ const BLOCK_HTML_TAGS = new Set([
     'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'details', 'summary', 'form', 'fieldset',
     'hr', 'br', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'option', 'optgroup',
     'svg', 'g', 'path', 'rect', 'circle', 'line', 'polyline', 'polygon',
-    'defs', 'lineargradient', 'stop', 'clippath',
+    'defs', 'pattern', 'lineargradient', 'stop', 'clippath',
 ]);
 
 const RAW_PRESERVE_TAGS = new Set(['pre', 'code', 'textarea', 'script', 'style']);
@@ -533,7 +534,7 @@ export function compactHtmlTemplatesInTsSource(sourceCode, fileName = 'file.ts')
         ) {
             return false;
         }
-        return /<(?:!DOCTYPE|html|head|body|div|span|section|header|footer|nav|main|aside|article|table|thead|tbody|tr|td|th|ul|ol|li|button|a|p|h[1-6]|label|input|select|option|details|summary|form|svg|g|path|rect|circle|style|strong|em|small|code|pre|br|hr)\b/i.test(joined);
+        return /<(?:!DOCTYPE|html|head|body|div|span|section|header|footer|nav|main|aside|article|table|thead|tbody|tr|td|th|ul|ol|li|button|a|p|h[1-6]|label|input|select|option|details|summary|form|svg|defs|pattern|g|path|rect|circle|style|strong|em|small|code|pre|br|hr)\b/i.test(joined);
     }
 
     function visit(node) {
@@ -607,11 +608,21 @@ const CSS_POOL_SOURCE_FILES = [
     'src/app/theme-adapter.ts',
     'src/webview-styles.ts',
     'src/webview-editorial-styles.ts',
-    'src/activity-panel.ts',
-    'src/webview-calendar-tab.ts',
-    'src/pricing-panel.ts',
+    'src/webview-account-popover.ts',
     'src/webview-overview-tab.ts',
+    'src/webview-requests-tab.ts',
+    'src/webview-chat-history-tab.ts',
+    'src/webview-context-tab.ts',
+    'src/webview-calendar-tab.ts',
+    'src/webview-models-tab.ts',
+    'src/webview-settings-tab.ts',
     'src/webview-about-tab.ts',
+    'src/core/svg-print-patterns.ts',
+    'src/client/browser/drawer-shell.ts',
+    'src/client/browser/context-treemap.ts',
+    'src/client/browser/requests-virtualizer.ts',
+    'src/activity-panel.ts',
+    'src/pricing-panel.ts',
     'src/orchestrator-attribution.ts',
 ];
 
@@ -964,6 +975,79 @@ export function compactScriptTemplatesInTsSource(sourceCode, fileName = 'file.ts
     return result;
 }
 
+function minifyCssPoolEntry(cssBody, relPath) {
+    try {
+        const res = lightningTransform({
+            filename: relPath,
+            code: Buffer.from(cssBody, 'utf8'),
+            minify: true,
+            targets: { chrome: 120 << 16 },
+        });
+        const out = Buffer.from(res.code).toString('utf8').trim();
+        if (out.length > 0) {
+            return out;
+        }
+    } catch {
+        // Fall back to esbuild CSS minifier if lightningcss rejects a rule
+    }
+    return esbuild.transformSync(cssBody, {
+        loader: 'css',
+        minify: true,
+        legalComments: 'none',
+        charset: 'utf8',
+    }).code.trim();
+}
+
+function compactCssQuasiLossless(rawQuasi) {
+    if (!rawQuasi || rawQuasi.includes('\\')) { return rawQuasi; }
+    return rawQuasi
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/[ \t\r\n]+/g, ' ')
+        .replace(/ ?([{};]) ?/g, '$1')
+        .replace(/: /g, ':')
+        .replace(/, /g, ',');
+}
+
+function compactInterpolatedCssTemplatesInTsSource(sourceCode, fileName = 'styles.ts') {
+    const sf = ts.createSourceFile(fileName, sourceCode, ts.ScriptTarget.ES2022, false);
+    const edits = [];
+
+    function visit(node) {
+        if (ts.isFunctionDeclaration(node) && node.name && /^get[A-Za-z0-9_]*(?:Styles|Css)$/.test(node.name.text) && node.body) {
+            for (const stmt of node.body.statements) {
+                if (ts.isReturnStatement(stmt) && stmt.expression && ts.isTemplateExpression(stmt.expression)) {
+                    const tpl = stmt.expression;
+                    const spans = [
+                        { start: tpl.head.getStart(sf) + 1, end: tpl.head.getEnd() - 2 },
+                        ...tpl.templateSpans.map((sp, i) => ({
+                            start: sp.literal.getStart(sf) + 1,
+                            end: sp.literal.getEnd() - (i === tpl.templateSpans.length - 1 ? 1 : 2),
+                        })),
+                    ];
+                    for (const sp of spans) {
+                        if (sp.end <= sp.start) { continue; }
+                        const raw = sourceCode.slice(sp.start, sp.end);
+                        const compact = compactCssQuasiLossless(raw);
+                        if (compact !== raw && compact.length < raw.length) {
+                            edits.push({ start: sp.start, end: sp.end, replacement: compact });
+                        }
+                    }
+                }
+            }
+        }
+        ts.forEachChild(node, visit);
+    }
+    visit(sf);
+    if (edits.length === 0) { return sourceCode; }
+
+    edits.sort((a, b) => b.start - a.start);
+    let out = sourceCode;
+    for (const e of edits) {
+        out = out.slice(0, e.start) + e.replacement + out.slice(e.end);
+    }
+    return out;
+}
+
 function buildCssPoolIndex(repoRoot) {
     const entries = [];
     const byAbsPath = new Map();
@@ -979,12 +1063,7 @@ function buildCssPoolIndex(repoRoot) {
             const fnName = m[2];
             const cssBody = m[4];
             try {
-                const min = esbuild.transformSync(cssBody, {
-                    loader: 'css',
-                    minify: true,
-                    legalComments: 'none',
-                    charset: 'utf8',
-                }).code.trim();
+                const min = minifyCssPoolEntry(cssBody, relPath);
                 const exportName = `c${idx++}`;
                 const entry = {
                     relPath,
@@ -1214,6 +1293,15 @@ function createTemplateCompactorPlugin(repoRoot = REPO_ROOT, options = {}) {
                     CSS_FN_RE.lastIndex = 0;
                 }
 
+                // 1b. Minify static CSS quasis inside interpolated get*Styles/get*Css functions
+                if (/(?:Styles|Css)\s*\([^)]*\)\s*:\s*string/.test(contents)) {
+                    const compactedCssTpl = compactInterpolatedCssTemplatesInTsSource(contents, normalizedPath);
+                    if (compactedCssTpl !== contents) {
+                        contents = compactedCssTpl;
+                        changed = true;
+                    }
+                }
+
                 // 2. Minify the browser-side host-bridge IIFE template at bundle time (zero source edits)
                 //    and co-locate its static JS chunks inside virtual:acm-browser-pool when enabled.
                 if (/(?:^|\/)src\/app\/host-bridge\.ts$/i.test(normalizedPath)) {
@@ -1369,6 +1457,12 @@ export async function buildClientBundles(options = {}) {
     const stageClientDir = join(repoRoot, 'dist-stage', 'client');
     const generatedTsPath = join(repoRoot, 'src', 'client', 'generated', 'client-bundles.generated.ts');
 
+    const clientCompactor = createTemplateCompactorPlugin(repoRoot, {
+        useCssPool: false,
+        useBrowserPool: false,
+        compactPlatformScripts: false,
+    });
+
     const [webviewResult, cdpResult] = await Promise.all([
         esbuild.build({
             entryPoints: [join(repoRoot, 'src', 'client', 'browser', 'webview-main.ts')],
@@ -1382,7 +1476,7 @@ export async function buildClientBundles(options = {}) {
             legalComments: 'none',
             sourcemap: false,
             charset: 'utf8',
-            plugins: [createZeroRuntimeDepsPlugin([], 'webview-client')],
+            plugins: [clientCompactor.plugin, createZeroRuntimeDepsPlugin([], 'webview-client')],
         }),
         esbuild.build({
             entryPoints: [join(repoRoot, 'src', 'client', 'browser', 'cdp-overlay-main.ts')],
@@ -1396,7 +1490,7 @@ export async function buildClientBundles(options = {}) {
             legalComments: 'none',
             sourcemap: false,
             charset: 'utf8',
-            plugins: [createZeroRuntimeDepsPlugin([], 'cdp-overlay-client')],
+            plugins: [clientCompactor.plugin, createZeroRuntimeDepsPlugin([], 'cdp-overlay-client')],
         }),
     ]);
 
@@ -1469,53 +1563,695 @@ export async function buildClientBundles(options = {}) {
     };
 }
 
+const SKIP_POOLED_PROPS = new Set([
+    'prototype', '__proto__', 'constructor', 'exports', 'default',
+    'arguments', 'caller', 'callee', 'raw',
+    'ACM_REAL_PROVIDER', 'ACM_VERSION', 'ACM_BUILD_ID', 'server', 'runtime',
+]);
+
+const STATIC_BUILTIN_CHAINS = [
+    ['Number', 'isFinite', '__acmNF'],
+    ['Number', 'isInteger', '__acmNI'],
+    ['Number', 'isSafeInteger', '__acmNSI'],
+    ['Number', 'parseInt', '__acmNPI'],
+    ['Number', 'parseFloat', '__acmNPF'],
+    ['Array', 'isArray', '__acmAA'],
+    ['Array', 'from', '__acmAF'],
+    ['Object', 'entries', '__acmOE'],
+    ['Object', 'keys', '__acmOK'],
+    ['Object', 'values', '__acmOV'],
+    ['Object', 'assign', '__acmOA'],
+    ['Object', 'freeze', '__acmOF'],
+    ['Object', 'create', '__acmOC'],
+    ['Object', 'fromEntries', '__acmOFE'],
+    ['Object', 'defineProperty', '__acmODP'],
+    ['Math', 'round', '__acmMR'],
+    ['Math', 'max', '__acmMX'],
+    ['Math', 'min', '__acmMN'],
+    ['Math', 'floor', '__acmMF'],
+    ['Math', 'abs', '__acmMA'],
+    ['Math', 'ceil', '__acmMC'],
+    ['Math', 'trunc', '__acmMT'],
+    ['JSON', 'stringify', '__acmJS'],
+    ['JSON', 'parse', '__acmJPa'],
+    ['Date', 'parse', '__acmDP'],
+    ['Date', 'now', '__acmDN'],
+    ['Buffer', 'byteLength', '__acmBBL'],
+    ['Buffer', 'from', '__acmBF'],
+    ['Buffer', 'isBuffer', '__acmBIB'],
+    ['Buffer', 'concat', '__acmBC'],
+];
+
+const STATIC_CHAIN_MAP = new Map(STATIC_BUILTIN_CHAINS.map(([obj, method, alias]) => [`${obj}.${method}`, alias]));
+const ALIASED_GLOBALS = new Set([
+    'Object', 'Array', 'Number', 'Math', 'JSON', 'String', 'Boolean',
+    'Date', 'Buffer', 'Map', 'Set', 'RegExp', 'Error', 'Promise', 'Symbol',
+    'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder',
+    'encodeURIComponent', 'decodeURIComponent', 'process', 'globalThis',
+]);
+const TYPEOF_HELPER_MAP = Object.freeze({
+    string: '__acmTS',
+    number: '__acmTN',
+    object: '__acmTO',
+    boolean: '__acmTB',
+    function: '__acmTF',
+    undefined: '__acmTU',
+});
+const IDENT_BOUNDARY_RE = /[A-Za-z0-9_$]/;
+
+function toPureStaticJsonValue(node) {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        if (node.text.includes('\0') || /^[a-f0-9]{16}$/.test(node.text)) { return undefined; }
+        return node.text;
+    }
+    if (ts.isNumericLiteral(node)) {
+        const v = Number(node.text);
+        return Number.isFinite(v) ? v : undefined;
+    }
+    if (node.kind === ts.SyntaxKind.TrueKeyword) { return true; }
+    if (node.kind === ts.SyntaxKind.FalseKeyword) { return false; }
+    if (node.kind === ts.SyntaxKind.NullKeyword) { return null; }
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand)) {
+        const v = -Number(node.operand.text);
+        return Number.isFinite(v) && !Object.is(v, -0) ? v : undefined;
+    }
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken && ts.isNumericLiteral(node.operand)) {
+        if (node.operand.text === '0') { return true; }
+        if (node.operand.text === '1') { return false; }
+        return undefined;
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+        const arr = [];
+        for (const el of node.elements) {
+            if (ts.isSpreadElement(el) || ts.isOmittedExpression(el)) { return undefined; }
+            const val = toPureStaticJsonValue(el);
+            if (val === undefined) { return undefined; }
+            arr.push(val);
+        }
+        return arr;
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+        const obj = {};
+        for (const prop of node.properties) {
+            if (!ts.isPropertyAssignment(prop)) { return undefined; }
+            let key;
+            if (ts.isIdentifier(prop.name)) {
+                key = prop.name.text;
+            } else if (ts.isStringLiteral(prop.name) || ts.isNumericLiteral(prop.name)) {
+                key = prop.name.text;
+            } else {
+                return undefined;
+            }
+            if (key === '__proto__' || Object.prototype.hasOwnProperty.call(obj, key)) { return undefined; }
+            const val = toPureStaticJsonValue(prop.initializer);
+            if (val === undefined) { return undefined; }
+            obj[key] = val;
+        }
+        return obj;
+    }
+    return undefined;
+}
+
 /**
- * Pool long static strings after tree-shaking. Node decodes one UTF-8 table
- * of UI text and assets. Host logic stays ordinary inspectable CommonJS.
+ * Pool static strings, pure JSON tables, template quasis, and repeated property keys
+ * after tree-shaking. Node decodes one UTF-8 Brotli table at startup while host logic
+ * stays ordinary inspectable CommonJS.
  */
 export function packStaticText(bundle) {
-    const name = '__acmStaticText';
-    if (bundle.includes(name)) { throw new Error('Static text binding collision'); }
+    const tableVar = '__acmStaticText';
+    if (bundle.includes(tableVar)) { throw new Error('Static text binding collision'); }
+
     const source = ts.createSourceFile('bundle.js', bundle, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-    const strings = new Map();
-    const chunks = [];
-    let offset = 0;
+
+    function isRequireArg(node) {
+        const p = node.parent;
+        return Boolean(
+            p
+            && ts.isCallExpression(p)
+            && ts.isIdentifier(p.expression)
+            && p.expression.text === 'require'
+            && p.arguments[0] === node,
+        );
+    }
+
+    const declaredNames = new Set();
+    function scanDecls(node) {
+        if (
+            (ts.isVariableDeclaration(node)
+                || ts.isParameter(node)
+                || ts.isFunctionDeclaration(node)
+                || ts.isFunctionExpression(node)
+                || ts.isClassDeclaration(node)
+                || ts.isClassExpression(node)
+                || ts.isImportClause(node)
+                || ts.isImportSpecifier(node)
+                || ts.isNamespaceImport(node))
+            && node.name
+            && ts.isIdentifier(node.name)
+        ) {
+            declaredNames.add(node.name.text);
+        }
+        if (ts.isCatchClause(node) && node.variableDeclaration && ts.isIdentifier(node.variableDeclaration.name)) {
+            declaredNames.add(node.variableDeclaration.name.text);
+        }
+        if (ts.isBindingElement(node) && ts.isIdentifier(node.name)) {
+            declaredNames.add(node.name.text);
+        }
+        ts.forEachChild(node, scanDecls);
+    }
+    scanDecls(source);
+
+    function isSafePropTarget(node) {
+        if (ts.isPropertyAccessExpression(node)) {
+            if (node.expression.kind === ts.SyntaxKind.SuperKeyword || ts.isMetaProperty(node.expression)) {
+                return false;
+            }
+            if (
+                ts.isIdentifier(node.expression)
+                && !declaredNames.has(node.expression.text)
+                && STATIC_CHAIN_MAP.has(`${node.expression.text}.${node.name.text}`)
+            ) {
+                return false;
+            }
+            return node.name.text.length >= 3 && !SKIP_POOLED_PROPS.has(node.name.text);
+        }
+        if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name)) {
+            return node.name.text.length >= 4 && !SKIP_POOLED_PROPS.has(node.name.text);
+        }
+        if (ts.isBindingElement(node) && node.propertyName && ts.isIdentifier(node.propertyName)) {
+            return node.propertyName.text.length >= 4 && !SKIP_POOLED_PROPS.has(node.propertyName.text);
+        }
+        if (
+            (ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node))
+            && ts.isIdentifier(node.name)
+        ) {
+            return node.name.text.length >= 4 && !SKIP_POOLED_PROPS.has(node.name.text);
+        }
+        return false;
+    }
+
+    function isStaticJsonCandidate(node) {
+        if (!(ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node))) {
+            return false;
+        }
+        if (node.getEnd() - node.getStart(source) < 14) {
+            return false;
+        }
+        const p = node.parent;
+        if (p && ts.isBinaryExpression(p) && p.left === node && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+            return false;
+        }
+        return true;
+    }
+
+    const propSavings = new Map();
+    const propFreq = new Map();
+    const strPreFreq = new Map();
+    function scanProps(node) {
+        if (ts.isTaggedTemplateExpression(node)) { return; }
+        if (isStaticJsonCandidate(node)) {
+            const j = toPureStaticJsonValue(node);
+            if (j !== undefined && !JSON.stringify(j).includes('\0')) { return; }
+        }
+        if (ts.isTemplateExpression(node)) {
+            const quasis = [node.head.text, ...node.templateSpans.map((sp) => sp.literal.text)];
+            const staticBytes = quasis.reduce((sum, q) => sum + Buffer.byteLength(q), 0);
+            const hasForbidden = quasis.some((q) => q.includes('\0') || q.includes('\x01') || /^[a-f0-9]{16}$/.test(q));
+            if (!hasForbidden && (staticBytes >= 4 || quasis.length >= 3)) {
+                for (const sp of node.templateSpans) { scanProps(sp.expression); }
+                return;
+            }
+        }
+        if (isSafePropTarget(node)) {
+            const k = ts.isBindingElement(node) ? node.propertyName.text : node.name.text;
+            const perUse = ts.isPropertyAccessExpression(node) ? (k.length - 3) : (k.length - 4);
+            propSavings.set(k, (propSavings.get(k) || 0) + perUse);
+            propFreq.set(k, (propFreq.get(k) || 0) + 1);
+        } else if (
+            ts.isStringLiteralLike(node)
+            && node.text.length >= 2
+            && !node.text.includes('\0')
+            && !/^[a-f0-9]{16}$/.test(node.text)
+            && node.parent.name !== node
+            && !ts.isExpressionStatement(node.parent)
+            && !isRequireArg(node)
+        ) {
+            strPreFreq.set(node.text, (strPreFreq.get(node.text) || 0) + 1);
+        }
+        ts.forEachChild(node, scanProps);
+    }
+    scanProps(source);
+
+    const destrPropSet = new Set(
+        [...propSavings.entries()]
+            .filter(([k, save]) => save >= 6 && (propFreq.get(k) || 0) >= 2)
+            .map(([k]) => k),
+    );
+    const singleLongPropSet = new Set(
+        [...propFreq.entries()]
+            .filter(([k, count]) => count === 1 && k.length >= 12 && !destrPropSet.has(k))
+            .map(([k]) => k),
+    );
+    const chosenPropSet = new Set([...destrPropSet, ...singleLongPropSet]);
+    const chosenRepeatedStrSet = new Set(
+        [...strPreFreq.entries()]
+            .filter(([k, count]) => count >= 3 && count * (JSON.stringify(k).length - 2) >= 10)
+            .map(([k]) => k),
+    );
+    const combinedDestrMap = new Map();
+    for (const k of destrPropSet) {
+        combinedDestrMap.set(k, (propFreq.get(k) || 0) + (strPreFreq.get(k) || 0));
+    }
+    for (const k of chosenRepeatedStrSet) {
+        combinedDestrMap.set(k, (propFreq.get(k) || 0) + (strPreFreq.get(k) || 0));
+    }
+    const chosenDestrList = [...combinedDestrMap.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([k]) => k);
+
+    const poolIndex = new Map();
+    const poolKeys = [];
+    for (const k of chosenDestrList) {
+        poolIndex.set(k, poolKeys.length);
+        poolKeys.push(k);
+    }
+    const destrCount = chosenDestrList.length;
+    function internStr(s) {
+        let idx = poolIndex.get(s);
+        if (idx === undefined) {
+            idx = poolKeys.length;
+            poolIndex.set(s, idx);
+            poolKeys.push(s);
+        }
+        return idx;
+    }
+    function refForIndex(idx) {
+        return idx < destrCount ? `__acmV${idx}` : `${tableVar}[${idx}]`;
+    }
+
+    const rawEdits = [];
+    const usedChains = new Set();
+    const usedGlobals = new Set();
+    const usedTypeofs = new Set();
+    const usedNewHelpers = new Set();
+    let usedJsonParseHelper = false;
+    let usedTplHelper = false;
+    let usedRegexHelper = false;
+    let usedVoidUndefHelper = false;
+    let usedNullHelper = false;
+
+    const NEW_HELPER_MAP = Object.freeze({
+        Error: '__acmNE',
+        Map: '__acmNM',
+        Set: '__acmNS',
+        URL: '__acmNU',
+        URLSearchParams: '__acmNUS',
+    });
+
+    function padIdent(start, end, pre, post) {
+        const lead = start > 0 && IDENT_BOUNDARY_RE.test(bundle[start - 1]) && (!pre || IDENT_BOUNDARY_RE.test(pre[0])) ? ' ' : '';
+        const trail = end < bundle.length && IDENT_BOUNDARY_RE.test(bundle[end]) && (!post || IDENT_BOUNDARY_RE.test(post[post.length - 1])) ? ' ' : '';
+        return [lead + pre, post + trail];
+    }
+
+    function isSafeTypeofOperand(op) {
+        if (!op) { return false; }
+        if (ts.isPropertyAccessExpression(op) || ts.isElementAccessExpression(op) || ts.isCallExpression(op)) { return true; }
+        if (ts.isIdentifier(op) && declaredNames.has(op.text)) { return true; }
+        return false;
+    }
+
+    function isCommaBinary(expr) {
+        return ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken;
+    }
+
+    function isVoidZeroExpr(expr) {
+        return ts.isVoidExpression(expr) && ts.isNumericLiteral(expr.expression) && expr.expression.text === '0';
+    }
 
     function visit(node) {
-        // Tagged templates expose raw spellings, including invalid cooked escapes.
         if (ts.isTaggedTemplateExpression(node)) { return; }
-        const fragment = ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node);
-        if ((fragment || ts.isStringLiteralLike(node)) && Buffer.byteLength(node.text) >= 64
-            && node.parent.name !== node && !ts.isExpressionStatement(node.parent)) {
-            let index = strings.get(node.text);
-            if (index === undefined) {
-                index = strings.size;
-                strings.set(node.text, index);
+
+        if (ts.isRegularExpressionLiteral(node) && node.text.length >= 7) {
+            const raw = node.text;
+            const slash = raw.lastIndexOf('/');
+            if (slash > 1) {
+                const pat = raw.slice(1, slash);
+                const flags = raw.slice(slash + 1);
+                if (!pat.includes('\0')) {
+                    let equiv = false;
+                    try {
+                        const litRx = vm.runInNewContext(`(${raw})`);
+                        const dynRx = new RegExp(pat, flags);
+                        equiv = dynRx.source === litRx.source && dynRx.flags === litRx.flags;
+                    } catch {
+                        equiv = false;
+                    }
+                    if (equiv) {
+                        usedRegexHelper = true;
+                        usedGlobals.add('RegExp');
+                        const idx = internStr(pat);
+                        const s = node.getStart(source);
+                        const e = node.getEnd();
+                        const callCode = flags ? `__acmRE(${idx},${JSON.stringify(flags)})` : `__acmRE(${idx})`;
+                        const [pre, post] = padIdent(s, e, callCode, '');
+                        rawEdits.push({ start: s, end: e, rep: pre + post });
+                        return;
+                    }
+                }
             }
-            const ref = `${name}[${index}]`;
-            const start = node.getStart(source);
-            const end = node.getEnd();
-            if (fragment) {
-                chunks.push(bundle.slice(offset, start + 1), '${' + ref + '}');
-                offset = end - (ts.isTemplateTail(node) ? 1 : 2);
-            } else {
-                chunks.push(bundle.slice(offset, start), '(' + ref + ')');
-                offset = end;
+        }
+
+        if (
+            ts.isNewExpression(node)
+            && ts.isIdentifier(node.expression)
+            && NEW_HELPER_MAP[node.expression.text]
+            && !declaredNames.has(node.expression.text)
+        ) {
+            const clsName = node.expression.text;
+            const helper = NEW_HELPER_MAP[clsName];
+            usedNewHelpers.add(clsName);
+            usedGlobals.add(clsName);
+            const s = node.getStart(source);
+            const e = node.getEnd();
+            if (!node.arguments || node.arguments.length === 0) {
+                const [pre, post] = padIdent(s, e, `${helper}()`, '');
+                rawEdits.push({ start: s, end: e, rep: pre + post });
+                return;
+            }
+            const firstArg = node.arguments[0];
+            const [pre] = padIdent(s, e, `${helper}(`, ')');
+            rawEdits.push({ start: s, end: firstArg.getStart(source), rep: pre });
+            for (const arg of node.arguments) {
+                visit(arg);
             }
             return;
         }
+
+        if (ts.isTemplateExpression(node)) {
+            const quasis = [node.head.text, ...node.templateSpans.map((sp) => sp.literal.text)];
+            const staticBytes = quasis.reduce((sum, q) => sum + Buffer.byteLength(q), 0);
+            const hasForbidden = quasis.some((q) => q.includes('\0') || q.includes('\x01') || /^[a-f0-9]{16}$/.test(q));
+            if (!hasForbidden && (staticBytes >= 4 || quasis.length >= 3)) {
+                usedTplHelper = true;
+                const idx = internStr(quasis.join('\x01'));
+                const nStart = node.getStart(source);
+                const nEnd = node.getEnd();
+                const firstExpr = node.templateSpans[0].expression;
+                const firstComma = isCommaBinary(firstExpr);
+                const [pre, post] = padIdent(nStart, nEnd, `__acmTpl(${idx},${firstComma ? '(' : ''}`, ')');
+                rawEdits.push({ start: nStart, end: firstExpr.getStart(source), rep: pre });
+                for (let i = 0; i < node.templateSpans.length; i++) {
+                    const sp = node.templateSpans[i];
+                    const curComma = isCommaBinary(sp.expression);
+                    visit(sp.expression);
+                    const exprEnd = sp.expression.getEnd();
+                    if (i + 1 < node.templateSpans.length) {
+                        const nextExpr = node.templateSpans[i + 1].expression;
+                        const nextComma = isCommaBinary(nextExpr);
+                        rawEdits.push({
+                            start: exprEnd,
+                            end: nextExpr.getStart(source),
+                            rep: `${curComma ? ')' : ''},${nextComma ? '(' : ''}`,
+                        });
+                    } else {
+                        rawEdits.push({
+                            start: exprEnd,
+                            end: nEnd,
+                            rep: `${curComma ? ')' : ''}${post}`,
+                        });
+                    }
+                }
+                return;
+            }
+        }
+
+        if (ts.isBinaryExpression(node)) {
+            const opKind = node.operatorToken.kind;
+            if (
+                opKind === ts.SyntaxKind.EqualsEqualsEqualsToken
+                || opKind === ts.SyntaxKind.ExclamationEqualsEqualsToken
+                || opKind === ts.SyntaxKind.EqualsEqualsToken
+                || opKind === ts.SyntaxKind.ExclamationEqualsToken
+            ) {
+                let typeofNode = null;
+                let litNode = null;
+                if (ts.isTypeOfExpression(node.left) && ts.isStringLiteral(node.right)) {
+                    typeofNode = node.left;
+                    litNode = node.right;
+                } else if (ts.isTypeOfExpression(node.right) && ts.isStringLiteral(node.left)) {
+                    typeofNode = node.right;
+                    litNode = node.left;
+                }
+                if (typeofNode && litNode && TYPEOF_HELPER_MAP[litNode.text] && isSafeTypeofOperand(typeofNode.expression)) {
+                    const helper = TYPEOF_HELPER_MAP[litNode.text];
+                    const neg = opKind === ts.SyntaxKind.ExclamationEqualsEqualsToken || opKind === ts.SyntaxKind.ExclamationEqualsToken;
+                    usedTypeofs.add(litNode.text);
+                    const nStart = node.getStart(source);
+                    const nEnd = node.getEnd();
+                    const opExpr = typeofNode.expression;
+                    const comma = isCommaBinary(opExpr);
+                    const [pre, post] = padIdent(nStart, nEnd, `${neg ? '!' : ''}${helper}(${comma ? '(' : ''}`, `${comma ? ')' : ''})`);
+                    rawEdits.push({ start: nStart, end: opExpr.getStart(source), rep: pre });
+                    visit(opExpr);
+                    rawEdits.push({ start: opExpr.getEnd(), end: nEnd, rep: post });
+                    return;
+                }
+            }
+            if (opKind === ts.SyntaxKind.EqualsEqualsEqualsToken || opKind === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+                const neg = opKind === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+                let targetExpr = null;
+                let helperName = '';
+                if (isVoidZeroExpr(node.right)) {
+                    targetExpr = node.left;
+                    helperName = '__acmVU';
+                    usedVoidUndefHelper = true;
+                } else if (isVoidZeroExpr(node.left)) {
+                    targetExpr = node.right;
+                    helperName = '__acmVU';
+                    usedVoidUndefHelper = true;
+                } else if (node.right.kind === ts.SyntaxKind.NullKeyword) {
+                    targetExpr = node.left;
+                    helperName = '__acmNL';
+                    usedNullHelper = true;
+                } else if (node.left.kind === ts.SyntaxKind.NullKeyword) {
+                    targetExpr = node.right;
+                    helperName = '__acmNL';
+                    usedNullHelper = true;
+                }
+                if (targetExpr && helperName) {
+                    const nStart = node.getStart(source);
+                    const nEnd = node.getEnd();
+                    const comma = isCommaBinary(targetExpr);
+                    const [pre, post] = padIdent(nStart, nEnd, `${neg ? '!' : ''}${helperName}(${comma ? '(' : ''}`, `${comma ? ')' : ''})`);
+                    rawEdits.push({ start: nStart, end: targetExpr.getStart(source), rep: pre });
+                    visit(targetExpr);
+                    rawEdits.push({ start: targetExpr.getEnd(), end: nEnd, rep: post });
+                    return;
+                }
+            }
+        }
+
+        if (isStaticJsonCandidate(node)) {
+            const j = toPureStaticJsonValue(node);
+            if (j !== undefined) {
+                const js = JSON.stringify(j);
+                if (!js.includes('\0')) {
+                    usedJsonParseHelper = true;
+                    const idx = internStr(js);
+                    const s = node.getStart(source);
+                    const e = node.getEnd();
+                    const [pre, post] = padIdent(s, e, `__acmJP(${idx}`, ')');
+                    rawEdits.push({ start: s, end: e, rep: pre + post });
+                    return;
+                }
+            }
+        }
+
+        if (
+            ts.isPropertyAccessExpression(node)
+            && !node.questionDotToken
+            && ts.isIdentifier(node.expression)
+            && !declaredNames.has(node.expression.text)
+        ) {
+            const chainKey = `${node.expression.text}.${node.name.text}`;
+            const alias = STATIC_CHAIN_MAP.get(chainKey);
+            const p = node.parent;
+            const isAssignTarget = p && ts.isBinaryExpression(p) && p.left === node && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+            if (alias && !isAssignTarget) {
+                usedChains.add(chainKey);
+                const s = node.getStart(source);
+                const e = node.getEnd();
+                const [pre, post] = padIdent(s, e, alias, '');
+                rawEdits.push({ start: s, end: e, rep: pre + post });
+                return;
+            }
+        }
+
+        if (ts.isIdentifier(node) && ALIASED_GLOBALS.has(node.text) && !declaredNames.has(node.text)) {
+            const p = node.parent;
+            const isPropName = p && (
+                (ts.isPropertyAccessExpression(p) && p.name === node)
+                || (ts.isPropertyAssignment(p) && p.name === node)
+                || (ts.isMethodDeclaration(p) && p.name === node)
+                || (ts.isPropertyDeclaration(p) && p.name === node)
+                || (ts.isGetAccessorDeclaration(p) && p.name === node)
+                || (ts.isSetAccessorDeclaration(p) && p.name === node)
+                || (ts.isBindingElement(p) && p.propertyName === node)
+            );
+            const isShortProp = p && ts.isShorthandPropertyAssignment(p);
+            if (!isPropName && !isShortProp) {
+                usedGlobals.add(node.text);
+                const s = node.getStart(source);
+                const e = node.getEnd();
+                const [pre, post] = padIdent(s, e, `__acmG_${node.text}`, '');
+                rawEdits.push({ start: s, end: e, rep: pre + post });
+                return;
+            }
+        }
+
+        if (isSafePropTarget(node)) {
+            const propName = ts.isBindingElement(node) ? node.propertyName.text : node.name.text;
+            if (chosenPropSet.has(propName)) {
+                const ref = refForIndex(internStr(propName));
+                if (ts.isPropertyAccessExpression(node)) {
+                    visit(node.expression);
+                    rawEdits.push({
+                        start: node.expression.getEnd(),
+                        end: node.getEnd(),
+                        rep: `${node.questionDotToken ? '?.[' : '['}${ref}]`,
+                    });
+                    return;
+                }
+                if (ts.isPropertyAssignment(node)) {
+                    visit(node.initializer);
+                    rawEdits.push({ start: node.name.getStart(source), end: node.name.getEnd(), rep: `[${ref}]` });
+                    return;
+                }
+                if (ts.isBindingElement(node)) {
+                    if (node.initializer) { visit(node.initializer); }
+                    rawEdits.push({ start: node.propertyName.getStart(source), end: node.propertyName.getEnd(), rep: `[${ref}]` });
+                    return;
+                }
+                ts.forEachChild(node, (child) => {
+                    if (child !== node.name) { visit(child); }
+                });
+                rawEdits.push({ start: node.name.getStart(source), end: node.name.getEnd(), rep: `[${ref}]` });
+                return;
+            }
+        }
+
+        const fragment = ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node);
+        if (
+            (fragment || ts.isStringLiteralLike(node))
+            && !node.text.includes('\0')
+            && !/^[a-f0-9]{16}$/.test(node.text)
+            && node.parent.name !== node
+            && !ts.isExpressionStatement(node.parent)
+            && !isRequireArg(node)
+        ) {
+            const byteLen = Buffer.byteLength(node.text);
+            const shouldPool = !fragment && chosenRepeatedStrSet.has(node.text)
+                ? true
+                : byteLen >= (fragment ? 8 : 4);
+            if (shouldPool) {
+                const ref = refForIndex(internStr(node.text));
+                const start = node.getStart(source);
+                const end = node.getEnd();
+                if (fragment) {
+                    rawEdits.push({
+                        start: start + 1,
+                        end: end - (ts.isTemplateTail(node) ? 1 : 2),
+                        rep: `\${${ref}}`,
+                    });
+                } else {
+                    const [pre, post] = padIdent(start, end, ref, '');
+                    rawEdits.push({ start, end, rep: pre + post });
+                }
+                return;
+            }
+        }
+
         ts.forEachChild(node, visit);
     }
+
     visit(source);
-    if (strings.size === 0) { return bundle; }
+    if (poolKeys.length === 0 || rawEdits.length === 0) {
+        return bundle;
+    }
+
+    const edits = rawEdits.map((e, idx) => [e.start, e.end, idx, e.rep]);
+    edits.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+    const chunks = [];
+    let offset = 0;
+    for (const [s, e, , rep] of edits) {
+        if (s < offset) {
+            throw new Error(`[packStaticText] Overlapping AST edit range [${s}, ${e}) < ${offset}`);
+        }
+        chunks.push(bundle.slice(offset, s), rep);
+        offset = e;
+    }
     chunks.push(bundle.slice(offset));
-    const data = brotliCompressSync(Buffer.from(JSON.stringify([...strings.keys()])), {
+
+    const rawPayload = Buffer.from(poolKeys.join('\0'), 'utf8');
+    const data = brotliCompressSync(rawPayload, {
         params: {
             [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
             [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+            [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
         },
     }).toString('base64');
-    return `"use strict";const ${name}=JSON.parse(require("node:zlib").brotliDecompressSync(Buffer.from("${data}","base64")).toString("utf8"));\n` + chunks.join('');
+
+    const declParts = [
+        `${tableVar}=require("node:zlib").brotliDecompressSync(Buffer.from("${data}","base64")).toString("utf8").split("\\0")`,
+    ];
+    if (destrCount > 0) {
+        const vars = [];
+        for (let i = 0; i < destrCount; i++) {
+            vars.push(`__acmV${i}`);
+        }
+        declParts.push(`[${vars.join(',')}]=${tableVar}`);
+    }
+    for (const g of usedGlobals) {
+        declParts.push(`__acmG_${g}=${g}`);
+    }
+    for (const [obj, method, alias] of STATIC_BUILTIN_CHAINS) {
+        if (usedChains.has(`${obj}.${method}`)) {
+            const base = usedGlobals.has(obj) ? `__acmG_${obj}` : obj;
+            declParts.push(`${alias}=${base}.${method}`);
+        }
+    }
+    if (usedJsonParseHelper) {
+        const jpBase = usedChains.has('JSON.parse')
+            ? '__acmJPa'
+            : (usedGlobals.has('JSON') ? '__acmG_JSON.parse' : 'JSON.parse');
+        declParts.push(`__acmJP=k=>${jpBase}(${tableVar}[k])`);
+    }
+    if (usedTplHelper) {
+        declParts.push(`__acmTC=[],__acmTpl=(k,...a)=>{let p=__acmTC[k]||(__acmTC[k]=${tableVar}[k].split("\\x01")),r=p[0];for(let i=0;i<a.length;i++)r+=\`\${a[i]}\${p[i+1]}\`;return r}`);
+    }
+    if (usedRegexHelper) {
+        declParts.push(`__acmRC=[],__acmRE=(k,f="")=>f.includes("g")||f.includes("y")?new __acmG_RegExp(${tableVar}[k],f):(__acmRC[k]||(__acmRC[k]=new __acmG_RegExp(${tableVar}[k],f)))`);
+    }
+    for (const [clsName, fnName] of Object.entries(NEW_HELPER_MAP)) {
+        if (usedNewHelpers.has(clsName)) {
+            declParts.push(`${fnName}=(...a)=>new __acmG_${clsName}(...a)`);
+        }
+    }
+    if (usedVoidUndefHelper) {
+        declParts.push('__acmVU=x=>x===void 0');
+    }
+    if (usedNullHelper) {
+        declParts.push('__acmNL=x=>x===null');
+    }
+    for (const [tName, fnName] of Object.entries(TYPEOF_HELPER_MAP)) {
+        if (usedTypeofs.has(tName)) {
+            declParts.push(`${fnName}=x=>typeof x===${JSON.stringify(tName)}`);
+        }
+    }
+
+    const bodyNoStrict = chunks.join('').replace(/^\s*["']use strict["'];\s*/, '');
+    return `"use strict";const ${declParts.join(',')};\n${bodyNoStrict}`;
 }
 
 export async function buildIdeBundle(options = {}) {
@@ -1637,7 +2373,7 @@ export async function buildAppSidecarBundle(options = {}) {
         outfile: bundleFile,
         platform: 'node',
         format: 'cjs',
-        target: 'node22',
+        target: 'node20',
         minify: true,
         sourcemap: false,
         legalComments: 'none',
@@ -1671,7 +2407,7 @@ export async function buildAppSidecarBundle(options = {}) {
         format: 'cjs',
         loader: 'js',
         minify: true,
-        target: 'node22',
+        target: 'node20',
         legalComments: 'none',
         charset: 'utf8',
     }).code;
@@ -1745,7 +2481,7 @@ export async function buildInstallerBundle(options = {}) {
         write: false,
         platform: 'node',
         format: 'esm',
-        target: 'node22',
+        target: 'node20',
         minify: true,
         sourcemap: false,
         legalComments: 'none',
@@ -1796,7 +2532,7 @@ export async function buildStatuslineBundle(options = {}) {
         write: false,
         platform: 'node',
         format: 'esm',
-        target: 'node22',
+        target: 'node20',
         minify: true,
         sourcemap: false,
         legalComments: 'none',

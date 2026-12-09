@@ -20,7 +20,8 @@ import type {
     RecentErrorEntry,
     ToolCatalogEntry,
 } from './types';
-import { cloneConversationData, cloneTokenBreakdownGroups } from './types';
+import { cloneConversationData, cloneTokenBreakdownGroups, slimSummaryForPersistence } from './types';
+import { scrubErrorState } from '../core/v2-state-projection';
 import {
     parseGMEntry,
     maybeEnrichCallsFromTrajectory,
@@ -1345,16 +1346,10 @@ export class GMTracker {
             retryErrorCodesByConv,
         };
 
-        // ── Collect unique error types (cross-account, like tool ranking) ──
-        // Iterates ALL calls from ALL accounts (no account filter) so the error
-        // catalog shows every error kind encountered, regardless of which account
-        // triggered it. Uses conversations[] which contain activeCalls (post-archival).
-        // Key = normalizeErrorMessage(msg) to group semantically identical errors
-        // (e.g. same 429 with different reset wait times) while keeping distinct
-        // messages (different TCP endpoints, different file paths) separate.
         const uniqueErrorMap = new Map<string, UniqueErrorEntry>();
         for (const conv of conversations) {
             for (const c of conv.calls) {
+                if (!this.#currentAccountEmail || c.accountEmail !== this.#currentAccountEmail || c.accountInferred) { continue; }
                 const callTime = c.createdAt || '';
                 for (const errMsg of c.retryErrors) {
                     const code = parseErrorCode(errMsg);
@@ -1503,31 +1498,24 @@ export class GMTracker {
         }
 
         // Update per-account persisted baselines (only when we have fresh data)
-        if (freshErrorTotal > 0) {
+        if (!skipAccountFilter && freshErrorTotal > 0) {
             // Fresh data exists — persist directly (no inflation)
             this.#persistedRetryErrorCodesByAccount[accountKey] = { ...result.retryErrorCodes };
         }
-        if (result.recentErrors.length > 0) {
+        if (!skipAccountFilter && result.recentErrors.length > 0) {
             this.#persistedRecentErrorsByAccount[accountKey] = [...result.recentErrors];
         }
         // Clear legacy global fields — migrated to per-account
         this.#persistedRetryErrorCodes = {};
         this.#persistedRecentErrors = [];
 
-        // ── Merge persisted unique errors (globally shared across all accounts) ──
-        // Unique error catalog is a permanent, cross-account inventory — merge ALL
-        // per-account buckets so switching accounts never loses error history.
-        // Migration: re-key ALL persisted entries through normalizeErrorMessage()
-        // to collapse old errorCode-keyed entries into the new format.
         const mergedUniqueErrors: Record<string, { message: string; firstSeen: string }> = {};
-        for (const [, acctUE] of Object.entries(this.#persistedUniqueErrorsByAccount)) {
-            for (const [, value] of Object.entries(acctUE)) {
-                if (!value.message) { continue; } // skip corrupt entries
-                const normKey = normalizeErrorMessage(value.message);
-                const existing = mergedUniqueErrors[normKey];
-                if (!existing || (value.firstSeen && value.firstSeen < existing.firstSeen)) {
-                    mergedUniqueErrors[normKey] = { message: normKey, firstSeen: value.firstSeen };
-                }
+        for (const value of Object.values(this.#persistedUniqueErrorsByAccount[accountKey] ?? {})) {
+            if (!value.message) { continue; }
+            const normKey = normalizeErrorMessage(value.message);
+            const existing = mergedUniqueErrors[normKey];
+            if (!existing || (value.firstSeen && value.firstSeen < existing.firstSeen)) {
+                mergedUniqueErrors[normKey] = { message: normKey, firstSeen: value.firstSeen };
             }
         }
         if (result.uniqueErrors && result.uniqueErrors.length > 0) {
@@ -1556,8 +1544,7 @@ export class GMTracker {
             result.uniqueErrors = Object.entries(cleanedUniqueErrors)
                 .map(([, { message, firstSeen }]) => ({ code: parseErrorCode(message), message, firstSeen }))
                 .sort((a, b) => a.firstSeen.localeCompare(b.firstSeen));
-            // Persist back to a single shared bucket, consolidating all per-account data
-            this.#persistedUniqueErrorsByAccount = { '__shared__': cleanedUniqueErrors };
+            if (this.#currentAccountEmail) { this.#persistedUniqueErrorsByAccount[accountKey] = cleanedUniqueErrors; }
         }
 
         return result;
@@ -2551,13 +2538,13 @@ export class GMTracker {
         // Fall back to a full rebuild only if it's somehow null.
         const raw = normalizeGMSummary(this._lastSummary || this._buildSummary(true, true));
         this._lastSummary = raw;
-        const slim: GMSummary = {
+        const slim = slimSummaryForPersistence({
             ...raw,
             conversations: raw.conversations.map(c => ({
                 ...c, calls: [],
             })),
-        };
-        return {
+        });
+        const state: GMTrackerState = {
             version: 1, summary: slim, baselines, callBaselines,
             ...(this.#needsBaselineInit ? { needsStartupBaseline: true } : {}),
             ...(this.#pendingStartupBaselines.size ? { pendingStartupBaselines: [...this.#pendingStartupBaselines] } : {}),
@@ -2576,7 +2563,7 @@ export class GMTracker {
             persistedRetryErrorCodesByAccount: Object.keys(this.#persistedRetryErrorCodesByAccount).length > 0 ? this.#persistedRetryErrorCodesByAccount : undefined,
             persistedRecentErrorsByAccount: Object.keys(this.#persistedRecentErrorsByAccount).length > 0 ? this.#persistedRecentErrorsByAccount : undefined,
             persistedUniqueErrorsByAccount: Object.keys(this.#persistedUniqueErrorsByAccount).length > 0 ? this.#persistedUniqueErrorsByAccount : undefined,
-            persistedToolCatalogByAccount: Object.keys(this.#persistedToolCatalogByAccount).length > 0 ? this.#persistedToolCatalogByAccount : undefined,
+            persistedToolCatalogByAccount: Object.keys(this.#persistedToolCatalogByAccount).length > 0 ? Object.fromEntries(Object.entries(this.#persistedToolCatalogByAccount).map(([owner, catalog]) => [owner, Object.fromEntries(Object.entries(catalog).map(([name, {firstSeen}]) => [name, {firstSeen}]))])) : undefined,
             ledgerPositions: this._ledgerPositions.size > 0 ? Object.fromEntries(this._ledgerPositions) : undefined,
             ledgerCallIdentities: this.#ledgerCallIdentities.size > 0
                 ? Object.fromEntries(
@@ -2587,6 +2574,7 @@ export class GMTracker {
                 )
                 : undefined,
         };
+        return { ...state, ...scrubErrorState(state) };
     }
 
     /** Restore from persisted state. Cache is empty — API will backfill. */

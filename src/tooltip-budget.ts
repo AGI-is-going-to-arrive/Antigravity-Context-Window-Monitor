@@ -5,6 +5,12 @@
 
 import { getLanguage, type Language } from './i18n';
 import { getQuotaPoolKey } from './models';
+import {
+    STATUSBAR_SVG_MAX_DATA_URI,
+    STATUSBAR_SVG_MAX_RAW_B64,
+} from './core/statusbar-svg';
+
+export { STATUSBAR_SVG_MAX_DATA_URI, STATUSBAR_SVG_MAX_RAW_B64 };
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -229,76 +235,113 @@ function annotatePoolLabel<T extends QuotaSelectable>(rep: T, poolSize: number, 
     return { ...rep, label: `${rep.label}${suffix}`, poolSize };
 }
 
-// ─── Display-width truncation ─────────────────────────────────────────────────
+// ─── Display-width truncation & Atomic Hover Line Guards ──────────────────────
+
+const OSC_8_HYPERLINK_RE = /(?:\x1b\]|\x9d)8;[^\x07\x9c]*?(?:\x07|\x1b\\|\x9c)/g;
+const OSC_OTHER_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g;
+const DCS_APC_RE = /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|\x07|$)/g;
+const CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?/g;
+const ESC_TWO_BYTE_RE = /\x1b[@-Z\\-_]/g;
+
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const ZERO_WIDTH_CLUSTER_RE = /^[\p{Mark}\p{Cf}\u200D\uFE00-\uFE0F]+$/u;
+const REGIONAL_INDICATOR_PAIR_RE = /\p{Regional_Indicator}{2}/u;
+const KEYCAP_CLUSTER_RE = /[0-9#*]\uFE0F?\u20E3/u;
+const EMOJI_OR_VS16_CLUSTER_RE = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F]/u;
+const BMP_DOUBLE_WIDTH_SYMBOL_RE = /[\u2190-\u21FF\u2300-\u23FF\u2460-\u24FF\u25A0-\u25FF\u2600-\u27BF\u2B00-\u2BFF]/u;
+const WIDE_EAST_ASIAN_RE = /[\u1100-\u115F\u2329-\u232A\u2630-\u2637\u268A-\u268F\u2E80-\u2E99\u2E9B-\u2EF3\u2F00-\u2FD5\u2FF0-\u303E\u3041-\u3096\u3099-\u30FF\u3105-\u312F\u3131-\u318E\u3190-\u31E5\u31EF-\u321E\u3220-\u3247\u3250-\uA48C\uA490-\uA4C6\uA960-\uA97C\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE52\uFE54-\uFE66\uFE68-\uFE6B\uFF01-\uFF60\uFFE0-\uFFE6\u{16FE0}-\u{16FE4}\u{16FF0}-\u{16FF6}\u{17000}-\u{18CD5}\u{18CFF}-\u{18D1E}\u{18D80}-\u{18DF2}\u{1AFF0}-\u{1AFF3}\u{1AFF5}-\u{1AFFB}\u{1AFFD}-\u{1AFFE}\u{1B000}-\u{1B122}\u{1B132}\u{1B150}-\u{1B152}\u{1B155}\u{1B164}-\u{1B167}\u{1B170}-\u{1B2FB}\u{1D300}-\u{1D356}\u{1D360}-\u{1D376}\u{1F200}-\u{1F202}\u{1F210}-\u{1F23B}\u{1F240}-\u{1F248}\u{1F250}-\u{1F251}\u{1F260}-\u{1F265}\u{20000}-\u{2FFFD}\u{30000}-\u{3FFFD}]/u;
+
+/** True when a line embeds a `data:image/svg+xml;base64,` SVG image (must NEVER be mid-sliced). */
+export function isAtomicDataUriLine(line: string): boolean {
+    return /data:image\/svg\+xml;base64,/i.test(line);
+}
+
+/** True when a line embeds a registered `command:antigravity-context-monitor.` link (must NEVER be mid-sliced). */
+export function isAtomicCommandLinkLine(line: string): boolean {
+    return /command:antigravity-context-monitor\./.test(line);
+}
+
+/** True when a hover line carries an atomic Data URI or registered `command:` deep link. */
+export function isAtomicHoverLine(line: string): boolean {
+    return isAtomicDataUriLine(line) || isAtomicCommandLinkLine(line);
+}
+
+function stripEscapeWrappersForWidth(text: string): string {
+    if (!text.includes('\x1b') && !/[\x90\x98\x9b\x9d\x9e\x9f]/.test(text)) {
+        return text;
+    }
+    return text
+        .replace(OSC_8_HYPERLINK_RE, '')
+        .replace(OSC_OTHER_RE, '')
+        .replace(DCS_APC_RE, '')
+        .replace(CSI_RE, '')
+        .replace(ESC_TWO_BYTE_RE, '');
+}
+
+function graphemeClusterDisplayColumns(cluster: string): number {
+    if (!cluster || ZERO_WIDTH_CLUSTER_RE.test(cluster)) {
+        return 0;
+    }
+    if (
+        WIDE_EAST_ASIAN_RE.test(cluster)
+        || REGIONAL_INDICATOR_PAIR_RE.test(cluster)
+        || KEYCAP_CLUSTER_RE.test(cluster)
+        || EMOJI_OR_VS16_CLUSTER_RE.test(cluster)
+        || BMP_DOUBLE_WIDTH_SYMBOL_RE.test(cluster)
+    ) {
+        return 2;
+    }
+    return 1;
+}
 
 /**
- * Approximate display width:
- * - CJK / full-width ≈ 2
- * - non-BMP code points (emoji, CJK Ext-B, …) ≈ 2
- * - common BMP emoji / misc symbols ≈ 2
- * - ASCII / other BMP ≈ 1
- *
- * Iterates by Unicode code point (`for...of`), so surrogate pairs are one unit.
+ * Unified `Intl.Segmenter` grapheme-cluster display width (`ARCHITECTURE_DEV_SPEC.md` §7.6, `CC-45`, `XP-22`):
+ * - `0` columns for ANSI CSI / OSC-8 escape wrappers, ZWJ (`\u200D`), and combining marks (`\p{Mark}`)
+ * - `2` columns for East Asian `W`/`F`, `\p{Extended_Pictographic}` & `\p{Emoji_Presentation}`,
+ *   Regional-Indicator flag pairs (`🇦🇺`), keycap sequences (`1️⃣`), VS16 sequences (`⚠️`), and BMP UI symbols
+ * - `1` column for ASCII / narrow graphemes (including `e\u0301` or halfwidth katakana `ｶ`)
  */
 export function measureDisplayWidth(text: string): number {
+    if (!text) {
+        return 0;
+    }
+    const visible = stripEscapeWrappersForWidth(text);
     let w = 0;
-    for (const ch of text) {
-        const code = ch.codePointAt(0) ?? 0;
-        // Non-BMP (surrogate pairs resolved by for...of): emoji, rare CJK, etc.
-        if (code > 0xFFFF) {
-            w += 2;
-            continue;
-        }
-        // CJK Unified + Hangul + fullwidth forms + common CJK punctuation
-        if (
-            (code >= 0x1100 && code <= 0x11FF)
-            || (code >= 0x2E80 && code <= 0x9FFF)
-            || (code >= 0xAC00 && code <= 0xD7AF)
-            || (code >= 0xF900 && code <= 0xFAFF)
-            || (code >= 0xFE30 && code <= 0xFE4F)
-            || (code >= 0xFF00 && code <= 0xFFEF)
-        ) {
-            w += 2;
-            continue;
-        }
-        // Common BMP emoji / misc symbols / dingbats (≈ double-width in monospace UI)
-        if (
-            (code >= 0x2190 && code <= 0x21FF) // arrows
-            || (code >= 0x2300 && code <= 0x23FF) // technical / ⌨ ⏱ etc.
-            || (code >= 0x2460 && code <= 0x24FF) // enclosed alphanumerics
-            || (code >= 0x25A0 && code <= 0x25FF) // geometric shapes
-            || (code >= 0x2600 && code <= 0x27BF) // misc symbols + dingbats
-            || (code >= 0x2B00 && code <= 0x2BFF) // misc symbols and arrows
-            || (code >= 0xFE00 && code <= 0xFE0F) // variation selectors (with emoji)
-        ) {
-            w += 2;
-            continue;
-        }
-        w += 1;
+    for (const { segment } of GRAPHEME_SEGMENTER.segment(visible)) {
+        w += graphemeClusterDisplayColumns(segment);
     }
     return w;
 }
 
 /**
- * Truncate by display width units; appends `…` when clipped.
+ * Truncate by grapheme display width units; appends `…` when clipped.
+ * Protects atomic `data:image/svg+xml;base64,` and `command:antigravity-context-monitor.` lines untouched!
  */
 export function truncateByDisplayWidth(text: string, maxUnits: number): string {
+    if (isAtomicHoverLine(text)) {
+        return text;
+    }
     if (maxUnits <= 0) {
         return '';
     }
-    if (measureDisplayWidth(text) <= maxUnits) {
-        return text;
+    const clean = stripEscapeWrappersForWidth(text);
+    if (measureDisplayWidth(clean) <= maxUnits) {
+        return clean;
     }
     const ellipsis = '…';
-    const budget = Math.max(1, maxUnits - measureDisplayWidth(ellipsis));
+    const ellipsisWidth = 1;
+    if (maxUnits <= ellipsisWidth) {
+        return ellipsis;
+    }
+    const budget = maxUnits - ellipsisWidth;
     let w = 0;
     let out = '';
-    for (const ch of text) {
-        const cw = measureDisplayWidth(ch);
+    for (const { segment } of GRAPHEME_SEGMENTER.segment(clean)) {
+        const cw = graphemeClusterDisplayColumns(segment);
         if (w + cw > budget) {
             break;
         }
-        out += ch;
+        out += segment;
         w += cw;
     }
     return out + ellipsis;
@@ -646,6 +689,8 @@ export interface HoverSection {
     lines: string[];
     /** Optional shorter fallback lines used before dropping this section when space is tight. */
     compactLines?: string[];
+    /** Optional Unicode `▰▱` fallback lines used when atomic Base64 SVG budget fallback triggers. */
+    nonSvgLines?: string[];
     /** When true, always kept and pinned at the bottom of the rendered hover (e.g. Footer Action Bar). */
     pinBottom?: boolean;
 }
@@ -871,16 +916,94 @@ function countTotalMarkdownLines(markdown: string): number {
 
 /** Default physical line ceiling (<= 20 total Markdown lines including dividers/blank lines). */
 export const TOOLTIP_MAX_LINES = 20;
-/** Hard character ceiling on rendered VS Code MarkdownString hover tooltips. */
+/** Hard character ceiling on compact / text-only VS Code MarkdownString hover tooltips. */
 export const TOOLTIP_MAX_CHARS = 3500;
+/** Hard character ceiling on rich Base64-SVG VS Code MarkdownString hover tooltips (`ARCHITECTURE_DEV_SPEC.md` §7.4). */
+export const TOOLTIP_MAX_CHARS_SVG = 5200;
+
+export interface MarkdownSvgPayloadMetrics {
+    readonly svgCount: number;
+    readonly rawB64Chars: number;
+    readonly dataUriChars: number;
+}
+
+const DATA_URI_SVG_EXTRACT_RE = /data:image\/svg\+xml;base64,([A-Za-z0-9+/=]*)/gi;
+
+/** Measure combined raw Base64 payload and complete `data:image/svg+xml;base64,...` Data URI lengths. */
+export function measureMarkdownSvgBudgets(markdown: string): MarkdownSvgPayloadMetrics {
+    if (!markdown || !markdown.includes('data:image/')) {
+        return { svgCount: 0, rawB64Chars: 0, dataUriChars: 0 };
+    }
+    let svgCount = 0;
+    let rawB64Chars = 0;
+    let dataUriChars = 0;
+    DATA_URI_SVG_EXTRACT_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = DATA_URI_SVG_EXTRACT_RE.exec(markdown)) !== null) {
+        svgCount += 1;
+        rawB64Chars += (match[1] ?? '').length;
+        dataUriChars += match[0].length;
+    }
+    return { svgCount, rawB64Chars, dataUriChars };
+}
+
+function sectionsContainSvgDataUri(sections: readonly HoverSection[]): boolean {
+    return sections.some(s => s.lines.some(isAtomicDataUriLine));
+}
+
+function convertSectionsToNonSvgFallback(sections: readonly HoverSection[]): {
+    fallbackSections: HoverSection[];
+    fallbackIds: string[];
+} {
+    const fallbackIds: string[] = [];
+    const fallbackSections: HoverSection[] = [];
+    for (const sec of sections) {
+        if (!sec.lines.some(isAtomicDataUriLine)) {
+            const cleanCompact = sec.compactLines?.filter(l => !isAtomicDataUriLine(l));
+            fallbackSections.push({
+                ...sec,
+                lines: [...sec.lines],
+                ...(cleanCompact && cleanCompact.length > 0 ? { compactLines: cleanCompact } : { compactLines: undefined }),
+                nonSvgLines: undefined,
+            });
+            continue;
+        }
+        fallbackIds.push(sec.id);
+        const cleanCompact = sec.compactLines?.filter(l => !isAtomicDataUriLine(l));
+        const cleanNonSvg = sec.nonSvgLines?.filter(l => !isAtomicDataUriLine(l));
+        const replacement = (cleanCompact && cleanCompact.length > 0)
+            ? cleanCompact
+            : (cleanNonSvg && cleanNonSvg.length > 0)
+                ? cleanNonSvg
+                : sec.lines.filter(l => !isAtomicDataUriLine(l));
+        if (replacement.length > 0) {
+            fallbackSections.push({
+                ...sec,
+                lines: [...replacement],
+                compactLines: cleanCompact && cleanCompact.length > 0 && cleanCompact !== replacement
+                    ? [...cleanCompact]
+                    : undefined,
+                nonSvgLines: undefined,
+            });
+        }
+    }
+    return { fallbackSections, fallbackIds };
+}
 
 export interface TooltipBudgetOptions {
     /** Visual line budget including inter-section dividers (defaults to `SECTION_NORMAL_MAX_LINES`). */
     lineBudget?: number;
     /** Hard cap on total rendered Markdown lines including dividers/blank lines (defaults to `TOOLTIP_MAX_LINES` = 20). */
     maxContentLines?: number;
-    /** Hard cap on rendered Markdown character length (defaults to `TOOLTIP_MAX_CHARS` = 3500). */
+    /**
+     * Hard cap on rendered Markdown character length.
+     * Defaults to `TOOLTIP_MAX_CHARS_SVG` (5200) when SVG Data URIs are present, else `TOOLTIP_MAX_CHARS` (3500).
+     */
     maxChars?: number;
+    /** Hard cap on combined raw Base64 SVG payload chars (defaults to `STATUSBAR_SVG_MAX_RAW_B64` = 2400). */
+    maxRawB64Chars?: number;
+    /** Hard cap on combined complete SVG Data URI chars (defaults to `STATUSBAR_SVG_MAX_DATA_URI` = 3200). */
+    maxDataUriChars?: number;
     separatorCost?: number;
     divider?: string;
 }
@@ -891,18 +1014,171 @@ export interface TooltipBudgetRenderedResult extends SectionBudgetResult {
     charCount: number;
     maxContentLines: number;
     maxChars: number;
+    rawB64Chars?: number;
+    dataUriChars?: number;
+    svgFallbackTriggered?: boolean;
 }
 
 /**
- * Budget and render hover sections while enforcing BOTH the hard total Markdown line budget
- * (`<= 20` total Markdown lines including `---` dividers & blank lines across `compact`,
- * `standard`/`auto`, and `full` densities) and character ceiling (`<= 3500` chars across
- * `'en'`, `'zh'`, and `'both'`), never dropping `pinBottom` CTA links.
+ * Budget and render hover sections while enforcing:
+ * 1. Hard total Markdown line budget (`<= 20` lines including `---` dividers & blank lines)
+ * 2. Three separate SVG hover gates (`rawB64 <= 2400`, `dataUri <= 3200`, `SVG markdown <= 5200`),
+ *    atomically falling back to non-SVG `compactLines` (`<= 3500` chars) if any gate is exceeded!
+ * 3. Atomic protection of all `data:image/svg+xml;base64,` and `command:antigravity-context-monitor.`
+ *    lines across BOTH line-width clamping and final slice, reserving `pinBottom` footer links first.
  */
 export function budgetTooltipSections(
     sections: readonly HoverSection[],
     options: TooltipBudgetOptions = {},
 ): TooltipBudgetRenderedResult {
+    const hasSvg = sectionsContainSvgDataUri(sections);
+    const maxRawB64Chars = options.maxRawB64Chars ?? STATUSBAR_SVG_MAX_RAW_B64;
+    const maxDataUriChars = options.maxDataUriChars ?? STATUSBAR_SVG_MAX_DATA_URI;
+
+    if (hasSvg) {
+        const preMetrics = measureMarkdownSvgBudgets(renderHoverSections(sections, options.divider ?? '\n\n---\n\n'));
+        const compactFallbackCap = Math.min(
+            options.maxChars !== undefined ? options.maxChars : TOOLTIP_MAX_CHARS,
+            TOOLTIP_MAX_CHARS,
+        );
+        if (preMetrics.rawB64Chars > maxRawB64Chars || preMetrics.dataUriChars > maxDataUriChars) {
+            const { fallbackSections, fallbackIds } = convertSectionsToNonSvgFallback(sections);
+            const fallbackResult = budgetTooltipSectionsCore(fallbackSections, {
+                ...options,
+                maxChars: compactFallbackCap,
+            });
+            const mergedCompacted = new Set([...fallbackResult.compactedIds, ...fallbackIds]);
+            for (const d of fallbackResult.droppedIds) { mergedCompacted.delete(d); }
+            return {
+                ...fallbackResult,
+                compactedIds: [...mergedCompacted],
+                rawB64Chars: 0,
+                dataUriChars: 0,
+                svgFallbackTriggered: true,
+            };
+        }
+
+        const svgMaxChars = options.maxChars ?? TOOLTIP_MAX_CHARS_SVG;
+        const svgCandidate = budgetTooltipSectionsCore(sections, {
+            ...options,
+            maxChars: svgMaxChars,
+            abortBeforeAtomicSliceOnSvgOverflow: true,
+        });
+        const postMetrics = measureMarkdownSvgBudgets(svgCandidate.markdown);
+        if (
+            svgCandidate.svgOverflowed
+            || postMetrics.rawB64Chars > maxRawB64Chars
+            || postMetrics.dataUriChars > maxDataUriChars
+            || svgCandidate.markdown.length > svgMaxChars
+        ) {
+            const { fallbackSections, fallbackIds } = convertSectionsToNonSvgFallback(sections);
+            const fallbackResult = budgetTooltipSectionsCore(fallbackSections, {
+                ...options,
+                maxChars: compactFallbackCap,
+            });
+            const mergedCompacted = new Set([...fallbackResult.compactedIds, ...fallbackIds]);
+            for (const d of fallbackResult.droppedIds) { mergedCompacted.delete(d); }
+            return {
+                ...fallbackResult,
+                compactedIds: [...mergedCompacted],
+                rawB64Chars: 0,
+                dataUriChars: 0,
+                svgFallbackTriggered: true,
+            };
+        }
+
+        const { svgOverflowed: _unused, ...cleanCandidate } = svgCandidate;
+        return {
+            ...cleanCandidate,
+            rawB64Chars: postMetrics.rawB64Chars,
+            dataUriChars: postMetrics.dataUriChars,
+            svgFallbackTriggered: false,
+        };
+    }
+
+    const coreResult = budgetTooltipSectionsCore(sections, {
+        ...options,
+        maxChars: options.maxChars ?? TOOLTIP_MAX_CHARS,
+    });
+    const { svgOverflowed: _unused, ...cleanCore } = coreResult;
+    return {
+        ...cleanCore,
+        rawB64Chars: 0,
+        dataUriChars: 0,
+        svgFallbackTriggered: false,
+    };
+}
+
+interface InternalCoreBudgetOptions extends TooltipBudgetOptions {
+    abortBeforeAtomicSliceOnSvgOverflow?: boolean;
+}
+
+interface InternalCoreBudgetResult extends TooltipBudgetRenderedResult {
+    svgOverflowed?: boolean;
+}
+
+function safePopNonAtomicLine(lines: string[]): boolean {
+    for (let i = lines.length - 1; i >= 0; i--) {
+        if (!isAtomicHoverLine(lines[i])) {
+            lines.splice(i, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+function slicePreservingPinnedAndAtomicLines(
+    sections: readonly HoverSection[],
+    renderFn: (secs: readonly HoverSection[]) => string,
+    maxChars: number,
+): string {
+    const full = renderFn(sections);
+    if (full.length <= maxChars) {
+        return full;
+    }
+    const pinned = sections.filter(s => s.pinBottom && s.lines.length > 0);
+    const body = sections.filter(s => !s.pinBottom && s.lines.length > 0);
+    if (pinned.length === 0) {
+        // Filter out any atomic lines that cannot fit, then slice plain text only
+        const nonAtomicOnly = body
+            .map(s => ({ ...s, lines: s.lines.filter(l => !isAtomicHoverLine(l)) }))
+            .filter(s => s.lines.length > 0);
+        const plainMd = renderFn(nonAtomicOnly);
+        if (plainMd.length <= maxChars) {
+            return plainMd;
+        }
+        return `${plainMd.slice(0, Math.max(1, maxChars - 1))}…`;
+    }
+
+    const pinnedMd = renderFn(pinned);
+    if (pinnedMd.length >= maxChars) {
+        // Reserved pinned command footer always wins intact over mid-link slicing
+        return pinnedMd;
+    }
+
+    const dividerJoin = '\n\n---\n';
+    const bodyBudget = maxChars - pinnedMd.length - dividerJoin.length;
+    if (bodyBudget <= 1) {
+        return pinnedMd;
+    }
+
+    const safeBody = body
+        .map(s => ({ ...s, lines: s.lines.filter(l => !isAtomicHoverLine(l)) }))
+        .filter(s => s.lines.length > 0);
+    if (safeBody.length === 0) {
+        return pinnedMd;
+    }
+    let bodyMd = renderFn(safeBody);
+    if (bodyMd.length > bodyBudget) {
+        bodyMd = `${bodyMd.slice(0, Math.max(1, bodyBudget - 1)).trimEnd()}…`;
+    }
+    return `${bodyMd}${dividerJoin}${pinnedMd}`;
+}
+
+function budgetTooltipSectionsCore(
+    sections: readonly HoverSection[],
+    options: InternalCoreBudgetOptions = {},
+): InternalCoreBudgetResult {
     const separatorCost = options.separatorCost ?? 1;
     const divider = options.divider ?? '\n\n---\n\n';
     const maxContentLines = options.maxContentLines ?? TOOLTIP_MAX_LINES;
@@ -941,8 +1217,6 @@ export function budgetTooltipSections(
             useCompactDividers = true;
             markdown = renderCurrent(current.sections);
         }
-        // Before dropping/compacting semantic content, reclaim divider overhead by coalescing
-        // adjacent prose sections (e.g., alerts into footer, or hero with 1-line latest-call header)
         const tryCoalesceDividerOverhead = (secs: readonly HoverSection[]): HoverSection[] => {
             const copy = secs.map(s => ({ ...s, lines: [...s.lines] }));
             // 1. Coalesce trailing non-table section (e.g. alerts) onto pinned footer if it saves divider lines
@@ -1012,17 +1286,17 @@ export function budgetTooltipSections(
                 let maxLen = 1;
                 for (let i = trimmed.length - 1; i >= 0; i--) {
                     if (trimmed[i].pinBottom) { continue; }
-                    if (trimmed[i].lines.length > maxLen) {
+                    if (trimmed[i].lines.some(l => !isAtomicHoverLine(l)) && trimmed[i].lines.length > maxLen) {
                         maxLen = trimmed[i].lines.length;
                         candidateIdx = i;
                     }
                 }
                 if (candidateIdx < 0) { break; }
                 const target = trimmed[candidateIdx];
-                if (target.lines.length === 3 && isMarkdownTableLine(target.lines[1])) {
+                if (target.lines.length === 3 && isMarkdownTableLine(target.lines[1]) && !isAtomicHoverLine(target.lines[2])) {
                     target.lines = [target.lines[0]];
-                } else {
-                    target.lines.pop();
+                } else if (!safePopNonAtomicLine(target.lines)) {
+                    break;
                 }
                 mergedCompacted.add(target.id);
             }
@@ -1055,8 +1329,14 @@ export function budgetTooltipSections(
         }
     }
 
+    let svgOverflowed = false;
+
     // Enforce hard character ceiling (<= maxChars) across en / zh / both
     if (Number.isFinite(maxChars) && maxChars > 0 && markdown.length > maxChars) {
+        if (options.divider === undefined && !useCompactDividers) {
+            useCompactDividers = true;
+            markdown = renderCurrent(current.sections);
+        }
         let charStepBudget = countSectionLines(current.sections, separatorCost);
         while (markdown.length > maxChars && charStepBudget > 1) {
             charStepBudget -= 1;
@@ -1067,43 +1347,51 @@ export function budgetTooltipSections(
         }
 
         if (markdown.length > maxChars) {
-            const trimmed = current.sections.map(s => ({ ...s, lines: [...s.lines] }));
-            while (renderCurrent(trimmed).length > maxChars) {
-                let candidateIdx = -1;
-                let maxLen = 1;
-                for (let i = trimmed.length - 1; i >= 0; i--) {
-                    if (trimmed[i].pinBottom) { continue; }
-                    if (trimmed[i].lines.length > maxLen) {
-                        maxLen = trimmed[i].lines.length;
-                        candidateIdx = i;
+            if (options.abortBeforeAtomicSliceOnSvgOverflow && sectionsContainSvgDataUri(current.sections)) {
+                svgOverflowed = true;
+            } else {
+                const trimmed = current.sections.map(s => ({ ...s, lines: [...s.lines] }));
+                while (renderCurrent(trimmed).length > maxChars) {
+                    let candidateIdx = -1;
+                    let maxLen = 1;
+                    for (let i = trimmed.length - 1; i >= 0; i--) {
+                        if (trimmed[i].pinBottom) { continue; }
+                        if (trimmed[i].lines.some(l => !isAtomicHoverLine(l)) && trimmed[i].lines.length > maxLen) {
+                            maxLen = trimmed[i].lines.length;
+                            candidateIdx = i;
+                        }
+                    }
+                    if (candidateIdx < 0) { break; }
+                    const target = trimmed[candidateIdx];
+                    if (target.lines.length === 3 && isMarkdownTableLine(target.lines[1]) && !isAtomicHoverLine(target.lines[2])) {
+                        target.lines = [target.lines[0]];
+                    } else if (!safePopNonAtomicLine(target.lines)) {
+                        break;
+                    }
+                    mergedCompacted.add(target.id);
+                }
+                // Line-width clamp on non-pinned, non-atomic lines ONLY (NEVER slices data:image/ or command:)
+                let widthCap = 96;
+                while (renderCurrent(trimmed).length > maxChars && widthCap >= 24) {
+                    for (const sec of trimmed) {
+                        if (sec.pinBottom) { continue; }
+                        sec.lines = sec.lines.map(l => (isAtomicHoverLine(l) ? l : truncateByDisplayWidth(l, widthCap)));
+                    }
+                    widthCap -= 16;
+                }
+                current = {
+                    ...current,
+                    sections: trimmed,
+                    totalLines: countSectionLines(trimmed, separatorCost),
+                };
+                markdown = renderCurrent(current.sections);
+                if (markdown.length > maxChars) {
+                    if (options.abortBeforeAtomicSliceOnSvgOverflow && sectionsContainSvgDataUri(current.sections)) {
+                        svgOverflowed = true;
+                    } else {
+                        markdown = slicePreservingPinnedAndAtomicLines(current.sections, renderCurrent, maxChars);
                     }
                 }
-                if (candidateIdx < 0) { break; }
-                const target = trimmed[candidateIdx];
-                if (target.lines.length === 3 && isMarkdownTableLine(target.lines[1])) {
-                    target.lines = [target.lines[0]];
-                } else {
-                    target.lines.pop();
-                }
-                mergedCompacted.add(target.id);
-            }
-            // Final line-width clamp on non-pinned lines if single-line P0 sections are still oversized
-            let widthCap = 96;
-            while (renderCurrent(trimmed).length > maxChars && widthCap >= 24) {
-                for (const sec of trimmed) {
-                    if (sec.pinBottom) { continue; }
-                    sec.lines = sec.lines.map(l => truncateByDisplayWidth(l, widthCap));
-                }
-                widthCap -= 16;
-            }
-            current = {
-                ...current,
-                sections: trimmed,
-                totalLines: countSectionLines(trimmed, separatorCost),
-            };
-            markdown = renderCurrent(current.sections);
-            if (markdown.length > maxChars) {
-                markdown = `${markdown.slice(0, Math.max(1, maxChars - 1))}…`;
             }
         }
     }
@@ -1120,5 +1408,6 @@ export function budgetTooltipSections(
         charCount: markdown.length,
         maxContentLines,
         maxChars,
+        svgOverflowed,
     };
 }

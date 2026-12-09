@@ -11,8 +11,8 @@ import {
 } from 'vitest';
 import { getHostBridgeScript } from '../src/app/host-bridge';
 import { createSidecarRuntimeProvider, type SidecarRuntimeDeps, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
-import { createSidecarHandler } from '../src/app/sidecar-server';
-import type { CdpOverlayPayload, CdpStatus } from '../src/app/sidecar-types';
+import { createSidecarHandler, startStandaloneServer, type StandaloneServerHandle } from '../src/app/sidecar-server';
+import type { CdpOverlayPayload, CdpStatus, SidecarActionRequest, SidecarActionResponse } from '../src/app/sidecar-types';
 import type { CdpAmbientOverlayManager } from '../src/app/cdp-injector';
 import { CascadeStatus } from '../src/constants';
 import { buildConversationOptions, type ConversationTrajectoryLike, isSubagentTrajectory, resolveTargetConversation } from '../src/conversation-selector';
@@ -528,6 +528,7 @@ describe('[context-jump-regression]', () => {
     describe('context-jump regression: end-to-end Sidecar runtime + CDP overlay + HTTP bridge', () => {
         const tmpDirs: string[] = [];
         const providers: SidecarRuntimeProvider[] = [];
+        const panels: StandaloneServerHandle[] = [];
         const savedEnvConvId = process.env.ANTIGRAVITY_CONVERSATION_ID;
 
         function makeTempStatePath(): string {
@@ -536,12 +537,33 @@ describe('[context-jump-regression]', () => {
             return path.join(dir, 'state-v1.json');
         }
 
+        async function pairPanel(provider: SidecarRuntimeProvider) {
+            const server = await startStandaloneServer({ renderHtml: provider.renderHtml, getSnapshot: provider.getSnapshot, handleAction: provider.handleAction }, { port: 0, host: '127.0.0.1' });
+            panels.push(server);
+            const headers = { Origin: server.url, 'Content-Type': 'application/json' };
+            const pairing = await fetch(`${server.url}/api/auth/pair`, { method: 'POST', headers, body: JSON.stringify({ pairingCode: server.bootstrapPairing!.code }) });
+            expect(pairing.status).toBe(200);
+            const { sessionToken, boundWindowId } = await pairing.json();
+            const auth = { ...headers, 'X-Monitor-Session': sessionToken };
+            return {
+                snapshot: (active = false) => fetch(`${server.url}/api/snapshot?includeTabs=0`, { headers: active ? { ...auth, 'X-Monitor-Client-Active': '1' } : auth }),
+                async action(payload: SidecarActionRequest): Promise<SidecarActionResponse> {
+                    const response = await fetch(`${server.url}/api/action`, { method: 'POST', headers: auth, body: JSON.stringify({ ...payload, windowId: boundWindowId }) });
+                    expect(response.status).toBe(200);
+                    const body = await response.json();
+                    expect(body.ok).toBe(true);
+                    return body;
+                },
+            };
+        }
+
         afterEach(async () => {
             if (savedEnvConvId === undefined) {
                 delete process.env.ANTIGRAVITY_CONVERSATION_ID;
             } else {
                 process.env.ANTIGRAVITY_CONVERSATION_ID = savedEnvConvId;
             }
+            while (panels.length) { await panels.pop()!.close(); }
             while (providers.length > 0) {
                 const p = providers.pop();
                 if (p) { await p.dispose(); }
@@ -650,7 +672,8 @@ describe('[context-jump-regression]', () => {
             const switchStartIndex = pushedPayloads.length;
 
             // Step 2: Host AUX_PANE reports brand-new conv-b-new via dedicated syncHostFocus BEFORE GetAllCascadeTrajectories returns it!
-            const focusRes = await provider.handleAction({
+            const panel = await pairPanel(provider);
+            const focusRes = await panel.action({
                 command: 'syncHostFocus',
                 conversationId: 'conv-b-new',
                 focusRevision: 1,
@@ -828,7 +851,8 @@ describe('[context-jump-regression]', () => {
                 lastModifiedTime: '2026-11-27T09:59:00.000Z',
             });
 
-            let releaseSlowA!: (u: ContextUsage) => void;
+            let releaseSlowA!: (usage: ContextUsage) => void;
+            const slowUsage = new Promise<ContextUsage>(resolve => { releaseSlowA = resolve; });
             let slowAStarted!: () => void;
             const slowAStartedPromise = new Promise<void>(resolve => { slowAStarted = resolve; });
             let delayNextA = false;
@@ -846,9 +870,7 @@ describe('[context-jump-regression]', () => {
                         if (tr.cascadeId === 'conv-a-54' && delayNextA) {
                             delayNextA = false;
                             slowAStarted();
-                            return new Promise<ContextUsage>(resolve => {
-                                releaseSlowA = resolve;
-                            });
+                            return slowUsage;
                         }
                         return makeUsageForPercent(tr, tr.cascadeId === 'conv-a-54' ? 54 : 9);
                     },
@@ -868,25 +890,33 @@ describe('[context-jump-regression]', () => {
             // Initial poll discovers LS and populates trajectories
             await provider.pollNow(true);
             expect(provider.getState().activeConversationId).toBe('conv-a-54');
+            const panel = await pairPanel(provider);
+            const focus = await panel.action({ command: 'syncHostFocus', conversationId: convA.cascadeId, focusRevision: 1, viewMode: 'aux' });
+            expect(focus.result).toMatchObject({ accepted: true, activeConversationId: convA.cascadeId });
+            const awake = await panel.snapshot(true);
+            expect(awake.status).toBe(200);
+            expect((await awake.json()).snapshot).toMatchObject({ activeConversationId: convA.cascadeId, data: { usage: { usagePercent: 54 } }, meta: { effectivePollIntervalMs: 5000 } });
 
             // Start a slow background poll on conv-a-54
             delayNextA = true;
             const slowPollPromise = provider.pollNow(false);
-            await slowAStartedPromise;
-
-            // Mid-flight, user switches to conv-b-9 (completes immediately!)
-            await provider.handleAction({ command: 'selectConversation', conversationId: 'conv-b-9' });
-            expect(provider.getState().activeConversationId).toBe('conv-b-9');
-            expect(provider.buildOverlayPayload().contextPct).toBe(9);
-
-            // Now release the stale slow RPC for conv-a-54 (54%)
-            releaseSlowA(makeUsageForPercent(convA, 54));
-            await slowPollPromise;
+            try {
+                await Promise.race([slowAStartedPromise, slowPollPromise.then(() => { throw new Error('Poll completed without entering the pending A read'); })]);
+                const selected = await panel.action({ command: 'selectConversation', conversationId: convB.cascadeId });
+                expect(selected.snapshot).toMatchObject({ activeConversationId: convB.cascadeId, pinnedConversationId: convB.cascadeId, data: { usage: { cascadeId: convB.cascadeId, usagePercent: 9 } } });
+                expect(provider.buildOverlayPayload().contextPct).toBe(9);
+            } finally {
+                releaseSlowA(makeUsageForPercent(convA, 54));
+                await slowPollPromise;
+            }
 
             // MUST remain conv-b-9 at 9% — stale conv-a-54 write MUST have been discarded!
             expect(provider.getState().activeConversationId).toBe('conv-b-9');
             expect(provider.getState().currentUsage?.cascadeId).toBe('conv-b-9');
             expect(provider.buildOverlayPayload().contextPct).toBe(9);
+            const settled = await panel.snapshot();
+            expect(settled.status).toBe(200);
+            expect((await settled.json()).snapshot).toMatchObject({ activeConversationId: convB.cascadeId, data: { usage: { cascadeId: convB.cascadeId, usagePercent: 9 } } });
         });
 
         it('clears stale conv-a (54%) telemetry instead of showing 54% if switching to conv-b fails transiently', async () => {
@@ -926,10 +956,47 @@ describe('[context-jump-regression]', () => {
             expect(provider.buildOverlayPayload().contextPct).toBe(54);
 
             // Switch to conv-b-err whose RPC fails -> must NOT keep showing conv-a-54's 54%!
-            await provider.handleAction({ command: 'selectConversation', conversationId: 'conv-b-err' });
+            const panel = await pairPanel(provider);
+            const focus = await panel.action({ command: 'syncHostFocus', conversationId: convA.cascadeId, focusRevision: 1, viewMode: 'aux' });
+            expect(focus.result).toMatchObject({ accepted: true });
+            const selected = await panel.action({ command: 'selectConversation', conversationId: 'conv-b-err' });
+            expect(selected.snapshot).toMatchObject({ activeConversationId: 'conv-b-err', data: { usage: null } });
             expect(provider.getState().activeConversationId).toBe('conv-b-err');
             expect(provider.getState().currentUsage).toBeNull();
             expect(provider.buildOverlayPayload().contextPct).toBe(0);
+        });
+
+        it('loads uncached telemetry when the paired standalone switcher selects a conversation without a host focus callback', async () => {
+            const first = makeTraj('conv-active', { status: CascadeStatus.RUNNING });
+            const selected = makeTraj('conv-selected', { stepCount: 2 });
+            const readUsage = vi.fn(async (_ls: LSInfo, trajectory: TrajectorySummary) =>
+                makeUsageForPercent(trajectory, trajectory.cascadeId === selected.cascadeId ? 9 : 54));
+            const provider = createSidecarRuntimeProvider({
+                statePath: makeTempStatePath(), autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false, enableAgyUsageAutoFallback: false,
+                deps: { discoverLS: async () => makeLS(), fetchFullUserStatus: async () => makeUserStatus(),
+                    getAllTrajectories: async () => [first, selected], getContextUsage: readUsage,
+                    refreshWorkflowImageUsage: async (_ls, usage) => usage,
+                    fetchTrajectoryGeneratorMetadata: async (_ls, id) => makeGmEntriesForPercent(id === selected.cascadeId ? 9 : 54),
+                    fetchTrajectorySteps: async () => ({ steps: [], hasGaps: false }), fetchGM: async () => null, processActivity: async () => false,
+                    fetchAvailableModels: async () => null, fetchUserQuotaSummary: async () => null, fetchOrchestratorSettings: async () => null,
+                },
+            });
+            providers.push(provider);
+            const panel = await pairPanel(provider);
+            await provider.pollNow(true);
+            expect(provider.getState().currentUsage?.cascadeId).toBe(first.cascadeId);
+            expect(readUsage.mock.calls.map(([, trajectory]) => trajectory.cascadeId)).not.toContain(selected.cascadeId);
+
+            const choice = await panel.action({ command: 'selectConversation', conversationId: selected.cascadeId, viewMode: 'standalone' });
+            expect(choice.result).toMatchObject({ mode: 'pinned', activeConversationId: selected.cascadeId });
+            const refreshed = await panel.snapshot(true);
+            expect(refreshed.status).toBe(200);
+            await provider.pollNow(false);
+            const next = await panel.snapshot();
+            expect(next.status).toBe(200);
+            const { snapshot } = await next.json();
+            expect(snapshot.activeConversationId).toBe(selected.cascadeId);
+            expect(snapshot.data.usage).toMatchObject({ cascadeId: selected.cascadeId, usagePercent: 9 });
         });
 
         it('expires stale AUX_PANE hostConversationId and falls back cleanly on deleted host conversation', async () => {
@@ -969,7 +1036,9 @@ describe('[context-jump-regression]', () => {
 
             // User had AUX_PANE open on conv-a-54 at t=0, then closed AUX_PANE
             await provider.pollNow(true);
-            await provider.handleAction({ command: 'syncHostFocus', conversationId: 'conv-a-54', focusRevision: 1, viewMode: 'aux' });
+            const panel = await pairPanel(provider);
+            const focus = await panel.action({ command: 'syncHostFocus', conversationId: 'conv-a-54', focusRevision: 1, viewMode: 'aux' });
+            expect(focus.result).toMatchObject({ accepted: true, ackFocusRevision: 1 });
             expect(provider.getState().activeConversationId).toBe('conv-a-54');
 
             // 30s later (no AUX_PANE polls), user starts brand-new conv-b-9 -> stale hostConversationId expires!
@@ -989,7 +1058,8 @@ describe('[context-jump-regression]', () => {
             expect(provider.buildOverlayPayload().contextPct).toBe(9);
 
             // Now test deleted hostConversationId: host focuses conv-b-9, then conv-b-9 is deleted -> cleanly falls back to conv-a-54
-            await provider.handleAction({ command: 'syncHostFocus', conversationId: 'conv-b-9', focusRevision: 2, viewMode: 'aux' });
+            const refocus = await panel.action({ command: 'syncHostFocus', conversationId: 'conv-b-9', focusRevision: 2, viewMode: 'aux' });
+            expect(refocus.result).toMatchObject({ accepted: true, ackFocusRevision: 2 });
             nowMs += 2_000;
             liveTrajectories = [convA];
             await provider.pollNow(false);
@@ -1300,6 +1370,144 @@ describe('[extension-selection]', () => {
             expect(hasAuxiliaryMetadataChanged(snap, {
                 groups: [{ pool: 'gemini', fiveHour: { remainingFraction: 0.86, resetTime: '2026-11-22T02:00:00Z' } }],
             })).toBe(true);
+        });
+    });
+
+    describe('CDP Overlay handleGen & 409 StaleMemberHandle Verification', () => {
+        it('rejects unpaired CDP targets and stale handleGen with 409 StaleMemberHandle while inspecting valid (memberHandle, handleGen) on verified window', async () => {
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-handle-gen-'));
+            const rootTraj: TrajectorySummary = {
+                cascadeId: 'root-swarm-conv',
+                trajectoryId: 'traj-root',
+                summary: 'Coordinator Root',
+                stepCount: 12,
+                lastModifiedTime: '2026-12-09T10:00:00Z',
+                createdTime: '2026-12-09T09:00:00Z',
+                status: CascadeStatus.RUNNING,
+                workspaceUris: ['file:///workspace/app'],
+            };
+            const workerTraj: TrajectorySummary = {
+                cascadeId: 'worker-alpha-conv',
+                trajectoryId: 'traj-worker',
+                summary: 'Worker Alpha',
+                stepCount: 6,
+                lastModifiedTime: '2026-12-09T10:01:00Z',
+                createdTime: '2026-12-09T09:30:00Z',
+                status: CascadeStatus.RUNNING,
+                workspaceUris: ['file:///workspace/app'],
+                parentCascadeId: 'root-swarm-conv',
+                isSubagent: true,
+            } as TrajectorySummary & { parentCascadeId: string; isSubagent: boolean };
+
+            let liveTrajs: TrajectorySummary[] = [rootTraj, workerTraj];
+            const provider = createSidecarRuntimeProvider({
+                statePath: path.join(tmp, 'state-v1.json'),
+                autoStart: false,
+                disableCliScan: true,
+                deps: {
+                    discoverLS: async () => ({
+                        pid: 7777,
+                        port: 62505,
+                        csrfToken: 'ctx-jump-test-csrf',
+                        useTls: false,
+                        hostname: '127.0.0.1',
+                        surface: 'app',
+                        source: 'hub-file',
+                    }),
+                    fetchFullUserStatus: async () => ({
+                        userInfo: null,
+                        modelConfigs: [{
+                            model: 'MODEL_PLACEHOLDER_M37',
+                            label: 'Gemini 3.1 Pro (High)',
+                            supportsImages: true,
+                            allowedTiers: [],
+                            mimeTypeCount: 0,
+                            isRecommended: true,
+                            supportedMimeTypes: [],
+                        }],
+                    }),
+                    getAllTrajectories: async () => liveTrajs,
+                    getContextUsage: async (_ls, tr) => ({
+                        cascadeId: tr.cascadeId,
+                        trajectoryId: tr.trajectoryId,
+                        title: tr.summary,
+                        model: 'MODEL_PLACEHOLDER_M37',
+                        modelDisplayName: 'Gemini 3.1 Pro (High)',
+                        contextUsed: 120_000,
+                        contextLimit: 512_000,
+                        usagePercent: 23.4,
+                        stepCount: tr.stepCount,
+                        lastModifiedTime: tr.lastModifiedTime,
+                        status: tr.status,
+                        isEstimated: false,
+                        imageGenStepCount: 0,
+                        compressionDetected: false,
+                        checkpointCompressionDrop: 0,
+                        hasGaps: false,
+                    }),
+                    refreshWorkflowImageUsage: async (_ls, u) => u,
+                    fetchTrajectoryGeneratorMetadata: async () => [],
+                    fetchTrajectorySteps: async () => ({ steps: [], hasGaps: false }),
+                    fetchOrchestratorSettings: async () => null,
+                    fetchUserQuotaSummary: async () => null,
+                    fetchAvailableModels: async () => null,
+                    processActivity: async () => false,
+                    fetchGM: async () => null,
+                },
+            });
+            try {
+                await provider.handleAction({ command: 'refresh', viewMode: 'aux' });
+
+                // Unpaired CDP targetId must fail closed with 409 StaleMemberHandle
+                const unpairedRes = await provider.handleOverlayAction({
+                    command: 'openPanel',
+                    targetId: 'unpaired-hub-target',
+                    targetTab: 'sessions',
+                    ...({ memberHandle: 'w0', handleGen: 1 } as Record<string, unknown>),
+                });
+                expect(unpairedRes.ok).toBe(false);
+                expect(unpairedRes.statusCode).toBe(409);
+                expect(unpairedRes.error).toBe('StaleMemberHandle');
+
+                // Pair CDP target to root-swarm-conv via focusConversation
+                await provider.handleOverlayAction({
+                    command: 'focusConversation',
+                    targetId: 'paired-hub-1',
+                    conversationId: 'root-swarm-conv',
+                    focusRevision: 1,
+                });
+                const payload1 = provider.buildOverlayPayload() as CdpOverlayPayload & {
+                    handleGen?: number;
+                    swarmWorkers?: Array<{ memberHandle: string }>;
+                };
+                expect(typeof payload1.handleGen).toBe('number');
+                const gen1 = payload1.handleGen!;
+
+                // Stale handleGen (gen1 + 99) must fail with 409 StaleMemberHandle
+                const staleRes = await provider.handleOverlayAction({
+                    command: 'openPanel',
+                    targetId: 'paired-hub-1',
+                    targetTab: 'sessions',
+                    ...({ memberHandle: 'w1', handleGen: gen1 + 99 } as Record<string, unknown>),
+                });
+                expect(staleRes.ok).toBe(false);
+                expect(staleRes.statusCode).toBe(409);
+                expect(staleRes.error).toBe('StaleMemberHandle');
+
+                // If swarmWorkers populated w0/w1, valid (w1, gen1) succeeds with 200
+                if (payload1.swarmWorkers && payload1.swarmWorkers.length >= 2) {
+                    const okRes = await provider.handleOverlayAction({
+                        command: 'openPanel',
+                        targetId: 'paired-hub-1',
+                        targetTab: 'sessions',
+                        ...({ memberHandle: 'w1', handleGen: gen1 } as Record<string, unknown>),
+                    });
+                    expect(okRes.ok).toBe(true);
+                }
+            } finally {
+                provider.dispose();
+                fs.rmSync(tmp, { recursive: true, force: true });
+            }
         });
     });
 });

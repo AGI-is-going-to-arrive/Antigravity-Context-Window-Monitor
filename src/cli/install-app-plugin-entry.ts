@@ -19,15 +19,12 @@ import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
     chmodSync,
-    closeSync,
     copyFileSync,
     cpSync,
     existsSync,
-    fsyncSync,
     lstatSync,
     mkdirSync,
     mkdtempSync,
-    openSync,
     readdirSync,
     readFileSync,
     realpathSync,
@@ -106,6 +103,7 @@ import {
     FALLBACK_APP_VERSION,
     resolveRuntimeVersion,
 } from '../core/version';
+import { ownsListeningPort, processStartTime, readRuntimeInstance, sidecarDataDirectory } from '../core/runtime-instance';
 
 // Build-time macros substituted by `scripts/build-bundles.mjs` when emitting ESM.
 declare const __ACM_IMPORT_META_URL__: string | undefined;
@@ -442,7 +440,7 @@ export function parseInstallerArgs(argv: readonly string[]): ParsedInstallerArgs
         } else if (arg === '--require-checksum') {
             opts.requireChecksum = true;
         } else if (arg === '--allow-missing-checksum') {
-            opts.requireChecksum = false;
+            throw new Error('SHA256SUMS.txt is mandatory; --allow-missing-checksum is no longer supported.');
         } else if (arg === '--no-remote-fallback') {
             opts.noRemoteFallback = true;
         } else if (arg === '--help' || arg === '-h') {
@@ -1335,7 +1333,14 @@ export function installPluginAtomic(
     let previousVersion: string | null = null;
     let movedExistingToBackup = false;
     let copiedExistingToBackup = false;
-    let swappedStagingToTarget = false;
+    let createdTargetGeneration: ReturnType<typeof directoryGeneration> | undefined;
+    function directoryGeneration(dir: string) {
+        const stat = lstatSync(dir, { bigint: true });
+        return stat.isDirectory() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
+    }
+    function targetIsCreatedGeneration(): boolean {
+        return Boolean(createdTargetGeneration && directoryGeneration(targetDir) === createdTargetGeneration);
+    }
     const swapState: SyncTransactionalSwapState = {
         stagedTempFiles: [],
         swappedRelPaths: [],
@@ -1397,6 +1402,7 @@ export function installPluginAtomic(
             writeFileSync(join(runtimeDir, 'package.json'), JSON.stringify(runtimePkg, null, 2) + '\n', 'utf8');
         }
 
+        validateExtractedPluginBundle(stagingDir, { expectedVersion: options.version });
         if (existsSync(targetDir)) {
             try {
                 renameWithRetry(targetDir, backupDir, 4, renameDirFn);
@@ -1428,8 +1434,9 @@ export function installPluginAtomic(
                 swapState,
             );
         } else {
+            if (existsSync(targetDir)) { throw new Error('Plugin destination changed during installation'); }
+            createdTargetGeneration = directoryGeneration(stagingDir);
             renameWithRetry(stagingDir, targetDir, 4, renameDirFn);
-            swappedStagingToTarget = true;
         }
 
         // Verify required runtime entries & manifest parity BEFORE deleting backupDir/obsoleteDir.
@@ -1451,7 +1458,7 @@ export function installPluginAtomic(
             try {
                 let targetRemoved = true;
                 if (existsSync(targetDir)) {
-                    if (!swappedStagingToTarget) {
+                    if (!targetIsCreatedGeneration()) {
                         throw new Error('target is already occupied');
                     }
                     try {
@@ -1495,6 +1502,15 @@ export function installPluginAtomic(
                 throw new Error(`Plugin swap failed and rollback failed. Target ${targetDir} is ${existsSync(targetDir) ? 'present' : 'missing'}. Backup ${backupDir} is ${existsSync(backupDir) ? 'present' : 'missing'}. ${rb.error ?? ''}`, { cause: err });
             }
         } else {
+            if (existsSync(targetDir) && targetIsCreatedGeneration()) {
+                const retired = `${stagingDir}.rollback`;
+                renameWithRetry(targetDir, retired, 4, rollbackRenameDirFn);
+                if (directoryGeneration(retired) !== createdTargetGeneration) {
+                    if (!existsSync(targetDir)) { rollbackRenameDirFn(retired, targetDir); }
+                    throw new Error(`Plugin destination changed during rollback; replacement preserved (target or ${retired}).`, { cause: err });
+                }
+                rmSyncWithRetry(retired, { recursive: true, force: true }, 4, rmPathFn);
+            }
             // Pre-mutation failure: clean up any partial backup/obsolete artifacts
             try { rmSyncWithRetry(backupDir, { recursive: true, force: true }, 4, rmPathFn); } catch { /* ignore */ }
             try { rmSyncWithRetry(obsoleteDir, { recursive: true, force: true }, 4, rmPathFn); } catch { /* ignore */ }
@@ -1537,22 +1553,16 @@ export function ensurePluginEnabled(options: {
     configPath?: string;
     allowCli?: boolean;
     agyBinary?: string | null;
-    lockTimeoutMs?: number;
-    lockStaleMs?: number;
-    maxCasAttempts?: number;
-    onBeforeCommit?: (ctx: { attempt: number; configPath: string; beforeSha: string; tmpPath: string }) => void;
 } = {}): {
     updated: boolean;
     enabled: boolean | null;
     method: string;
     configPath: string;
-    casAttempts?: number;
-    error?: string;
 } {
     const env = options.env || process.env;
     const platform = options.platform || process.platform;
     const configPath = options.configPath || getDefaultConfigPath(env, platform);
-    const allowCli = options.allowCli !== false && !options.configPath;
+    const allowCli = options.allowCli !== false && resolve(configPath) === resolve(getDefaultConfigPath(env, platform));
 
     if (allowCli) {
         const agyBin = options.agyBinary !== undefined ? options.agyBinary : findAgyBinary(env, platform);
@@ -1563,146 +1573,16 @@ export function ensurePluginEnabled(options: {
                     encoding: 'utf8',
                     stdio: ['ignore', 'pipe', 'pipe'],
                     windowsHide: true,
+                    timeout: 5_000,
                 });
                 return { updated: true, enabled: true, method: 'agy-cli', configPath };
             } catch {
-                // Fall through to safe JSON merge
+                // Only the host owns its configuration.
             }
         }
     }
 
-    if (!existsSync(configPath)) {
-        return { updated: false, enabled: true, method: 'default-enabled', configPath };
-    }
-
-    const configLockPath = `${configPath}.acm.lock`;
-    let lockHandle: { release: () => void };
-    try {
-        lockHandle = acquireExclusiveLockSync(configLockPath, {
-            owner: 'config-merge',
-            timeoutMs: Number.isFinite(options.lockTimeoutMs) ? options.lockTimeoutMs : 5_000,
-            staleMs: Number.isFinite(options.lockStaleMs) ? options.lockStaleMs : 30_000,
-        });
-    } catch (lockErr) {
-        return {
-            updated: false,
-            enabled: null,
-            method: 'skipped-concurrent-lock',
-            configPath,
-            error: lockErr instanceof Error ? lockErr.message : String(lockErr),
-        };
-    }
-
-    const maxCasAttempts = Number.isInteger(options.maxCasAttempts) && options.maxCasAttempts! > 0
-        ? options.maxCasAttempts!
-        : 5;
-
-    try {
-        for (let attempt = 1; attempt <= maxCasAttempts; attempt++) {
-            if (!existsSync(configPath)) {
-                return { updated: false, enabled: true, method: 'default-enabled', configPath };
-            }
-
-            let beforeRaw: Buffer;
-            let parsed: unknown;
-            try {
-                beforeRaw = readFileSync(configPath);
-                parsed = JSON.parse(beforeRaw.toString('utf8').replace(/^\uFEFF/, ''));
-            } catch {
-                return { updated: false, enabled: null, method: 'skipped-invalid-config', configPath };
-            }
-            if (!isPlainObject(parsed)) {
-                return { updated: false, enabled: null, method: 'skipped-invalid-config', configPath };
-            }
-
-            if (parsed.plugins !== undefined && !isPlainObject(parsed.plugins)) {
-                return { updated: false, enabled: null, method: 'skipped-invalid-config', configPath };
-            }
-            const existingPlugins = parsed.plugins ?? {};
-            if (existingPlugins[PLUGIN_DIR_NAME] !== undefined && !isPlainObject(existingPlugins[PLUGIN_DIR_NAME])) {
-                return { updated: false, enabled: null, method: 'skipped-invalid-config', configPath };
-            }
-            const existingEntry = isPlainObject(existingPlugins[PLUGIN_DIR_NAME]) ? existingPlugins[PLUGIN_DIR_NAME] : {};
-            if (existingEntry.enabled === true) {
-                return { updated: false, enabled: true, method: 'already-enabled', configPath };
-            }
-
-            const beforeSha = computeSha256Hex(beforeRaw);
-            const nextConfig = {
-                ...parsed,
-                plugins: {
-                    ...existingPlugins,
-                    [PLUGIN_DIR_NAME]: {
-                        ...existingEntry,
-                        enabled: true,
-                    },
-                },
-            };
-
-            const tmpNonce = randomBytes(6).toString('hex');
-            const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}-${tmpNonce}`;
-            const serialized = JSON.stringify(nextConfig, null, 2) + '\n';
-            const expectedAfterSha = computeSha256Hex(Buffer.from(serialized, 'utf8'));
-
-            try {
-                const fd = openSync(tmpPath, 'wx', 0o600);
-                try {
-                    writeFileSync(fd, serialized, 'utf8');
-                    try { fsyncSync(fd); } catch { /* best-effort */ }
-                } finally {
-                    closeSync(fd);
-                }
-                if (platform !== 'win32') {
-                    try { chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
-                }
-
-                if (typeof options.onBeforeCommit === 'function') {
-                    options.onBeforeCommit({ attempt, configPath, beforeSha, tmpPath });
-                }
-
-                if (!existsSync(configPath)) {
-                    rmSync(tmpPath, { force: true });
-                    continue;
-                }
-                const currentSha = computeSha256Hex(readFileSync(configPath));
-                if (currentSha !== beforeSha) {
-                    rmSync(tmpPath, { force: true });
-                    sleepSync(15 * attempt);
-                    continue;
-                }
-
-                renameWithRetry(tmpPath, configPath);
-
-                const committedRaw = readFileSync(configPath);
-                const committedSha = computeSha256Hex(committedRaw);
-                if (committedSha === expectedAfterSha) {
-                    return { updated: true, enabled: true, method: 'config-atomic-merge', configPath, casAttempts: attempt };
-                }
-                try {
-                    const committedParsed = JSON.parse(committedRaw.toString('utf8').replace(/^\uFEFF/, ''));
-                    if (isPlainObject(committedParsed) && committedParsed.plugins?.[PLUGIN_DIR_NAME]?.enabled === true) {
-                        return { updated: true, enabled: true, method: 'config-atomic-merge', configPath, casAttempts: attempt };
-                    }
-                } catch {
-                    // External writer raced mid-write; retry CAS loop cleanly
-                }
-                sleepSync(15 * attempt);
-            } catch (err) {
-                try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
-                throw err;
-            }
-        }
-
-        return {
-            updated: false,
-            enabled: null,
-            method: 'skipped-concurrent-conflict',
-            configPath,
-            error: `config.json was modified concurrently across ${maxCasAttempts} CAS attempts; refused to overwrite unrelated settings.`,
-        };
-    } finally {
-        lockHandle.release();
-    }
+    return { updated: false, enabled: null, method: 'manual-enable-required', configPath };
 }
 
 function installViaAgyCli(
@@ -1840,6 +1720,8 @@ export async function installFromGitHub(options: Record<string, any> = {}): Prom
     assertApprovedReleaseAssetUrl(release.zipAsset.url, release.repo, effectiveTag, expectedExactZipName, false);
     if (release.checksumAsset?.url) {
         assertApprovedReleaseAssetUrl(release.checksumAsset.url, release.repo, effectiveTag, 'SHA256SUMS.txt', true);
+    } else {
+        throw new Error(`Release ${release.tagName || release.version || 'latest'} did not publish SHA256SUMS.txt (required).`);
     }
 
     if (dryRun) {
@@ -1864,34 +1746,12 @@ export async function installFromGitHub(options: Record<string, any> = {}): Prom
     });
     const actualSha256 = computeSha256Hex(zipRes.buffer);
 
-    const requireChecksum = options.requireChecksum !== false;
-    let checksumVerified = false;
-    let checksumStatus = 'not-published';
-    if (release.checksumAsset?.url) {
-        const sumRes = await fetchBufferWithAllowlist(release.checksumAsset.url, {
-            requestFn: options.requestFn,
-            timeoutMs: options.timeoutMs,
-            env,
-            ca: options.ca,
-        });
-        const sums = parseSha256Sums(sumRes.buffer.toString('utf8'));
-        const normalizedAsset = release.zipAsset.name.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
-        const expected = sums.get(normalizedAsset) || sums.get(basename(normalizedAsset));
-        if (expected) {
-            verifyBufferSha256(zipRes.buffer, expected, release.zipAsset.name);
-            checksumVerified = true;
-            checksumStatus = 'verified';
-        } else {
-            throw new Error(`SHA256SUMS.txt did not contain an entry for ${release.zipAsset.name}.`);
-        }
-    } else if (requireChecksum) {
-        throw new Error(
-            `Release ${release.tagName || release.version || 'latest'} did not publish SHA256SUMS.txt ` +
-            '(fail-closed by default; pass --allow-missing-checksum to bypass explicitly).',
-        );
-    } else {
-        checksumStatus = 'skipped-by-flag';
-    }
+    const sumRes = await fetchBufferWithAllowlist(release.checksumAsset.url, {
+        requestFn: options.requestFn, timeoutMs: options.timeoutMs, env, ca: options.ca,
+    });
+    const expected = parseSha256Sums(sumRes.buffer.toString('utf8')).get(expectedExactZipName.toLowerCase());
+    if (!expected) { throw new Error(`SHA256SUMS.txt did not contain an entry for ${release.zipAsset.name}.`); }
+    verifyBufferSha256(zipRes.buffer, expected, release.zipAsset.name);
 
     const tempRoot = mkdtempSync(join(tmpdir(), 'acm-github-install-'));
     try {
@@ -1968,8 +1828,8 @@ export async function installFromGitHub(options: Record<string, any> = {}): Prom
             bundledRuntime: installedRuntimeMeta.bundled,
             installMethod,
             sha256: actualSha256,
-            checksumVerified,
-            checksumStatus,
+            checksumVerified: true,
+            checksumStatus: 'verified',
             extractedFiles: extracted.extractedFiles,
             registration,
             reloadRequired: Boolean(replaced),
@@ -2244,16 +2104,20 @@ export function runInstaller(options: Record<string, any> = {}): Record<string, 
 
 // ─── Status Inspector ────────────────────────────────────────────────────────
 
-function probeLoopbackHealth(port: number, timeoutMs = 2000): Promise<Record<string, any> | null> {
+export const healthProbeTimedOut = Symbol('connected-health-request-timed-out');
+
+function probeLoopbackHealth(port: number, timeoutMs = 3000): Promise<Record<string, unknown> | typeof healthProbeTimedOut | null> {
     return new Promise((resolvePromise) => {
         if (!Number.isInteger(port) || port <= 0 || port > 65535) {
             resolvePromise(null);
             return;
         }
         let settled = false;
-        const finish = (value: Record<string, any> | null) => {
+        let connected = false;
+        const finish = (value: Record<string, unknown> | typeof healthProbeTimedOut | null) => {
             if (settled) { return; }
             settled = true;
+            clearTimeout(deadline);
             resolvePromise(value);
         };
         const req = http.request({
@@ -2288,20 +2152,14 @@ function probeLoopbackHealth(port: number, timeoutMs = 2000): Promise<Record<str
             });
             res.on('error', () => finish(null));
         });
-        req.setTimeout(timeoutMs, () => {
+        req.on('socket', socket => { socket.once('connect', () => { connected = true; }); });
+        const deadline = setTimeout(() => {
+            finish(connected ? healthProbeTimedOut : null);
             req.destroy();
-            finish(null);
-        });
+        }, timeoutMs);
         req.on('error', () => finish(null));
         req.end();
     });
-}
-
-function parseLatestSidecarLogPort(logContent: string): number | null {
-    const matches = [...String(logContent || '').matchAll(/listening on (?:127\.0\.0\.1|localhost|\[::1\]):(\d+)/gi)];
-    if (matches.length === 0) { return null; }
-    const port = Number(matches[matches.length - 1][1]);
-    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
 }
 
 function probeSingleLoopbackHost(host: string, port: number, timeoutMs: number): Promise<{ ok: boolean; code: string | null }> {
@@ -2467,34 +2325,43 @@ export async function collectStatus(options: Record<string, any> = {}): Promise<
 
     const logExists = existsSync(sidecarLogPath);
     let lastLogUpdate: string | null = null;
-    let listeningPort: number | null = null;
     if (logExists) {
         try {
             const st = statSync(sidecarLogPath);
             lastLogUpdate = st.mtime.toISOString();
-            const content = readFileSync(sidecarLogPath, 'utf8');
-            listeningPort = parseLatestSidecarLogPort(content);
         } catch {
             // ignore
         }
     }
 
+    const instanceDir = options.runtimeDataDir || sidecarDataDirectory(resolveUserHome(env, platform), env);
+    const instance = readRuntimeInstance(instanceDir);
     let health: Record<string, any> | null = null;
-    if (listeningPort && options.probeHealth !== false) {
+    let wedged = false;
+    const listeningPort = instance?.listeningPort ?? null;
+    if (instance && options.probeHealth !== false) {
         const probeFn = options.probeHealthFn || probeLoopbackHealth;
-        const result = await probeFn(listeningPort);
-        if (result?.ok === true && result.surface === 'app-sidecar'
-            && typeof result.version === 'string' && parseSemver(result.version)) {
+        const result = await probeFn(instance.listeningPort, 3000);
+        if (result === healthProbeTimedOut) {
+            const readStart = options.processStartTimeFn || processStartTime;
+            const checkSocket = options.ownsListeningPortFn || ownsListeningPort;
+            wedged = instance.processStartTime !== 'unavailable' && readStart(instance.pid) === instance.processStartTime
+                && checkSocket(instance.pid, instance.listeningPort) === true && readStart(instance.pid) === instance.processStartTime;
+        } else if (result?.ok === true && result.surface === 'app-sidecar' && result.instanceId === instance.instanceId
+            && result.pid === instance.pid && result.version === instance.version && result.buildId === instance.buildId && parseSemver(result.version)) {
             health = result;
         }
+        const current = readRuntimeInstance(instanceDir);
+        if (!current || current.instanceId !== instance.instanceId || current.pid !== instance.pid || current.listeningPort !== instance.listeningPort
+            || current.processStartTime !== instance.processStartTime) { health = null; wedged = false; }
     }
-    const processActive = Boolean(health && health.ok);
+    const processActive = wedged || Boolean(health);
     const runningVersion = health && typeof health.version === 'string' ? health.version : null;
     const runningBuildId = health && typeof health.buildId === 'string' && health.buildId.trim()
         ? health.buildId.trim()
         : null;
-    const runningPid = health && Number.isInteger(health.pid) ? health.pid : null;
-    const reloadRequired = Boolean(
+    const runningPid = processActive ? instance?.pid : null;
+    const reloadRequired = wedged || Boolean(
         processActive
         && (
             (runningVersion && version && runningVersion !== version)
@@ -2577,6 +2444,8 @@ export async function collectStatus(options: Record<string, any> = {}): Promise<
             lastLogUpdate,
             listeningPort,
             processActive,
+            healthStatus: health ? 'healthy' : wedged ? 'wedged' : 'unknown',
+            healthResponsive: Boolean(health), wedged,
             runningPid,
             runningVersion,
             runningBuildId,
@@ -3507,7 +3376,6 @@ Options:
   --use-cli               Use \`agy plugin install\` / \`agy plugin uninstall\` when available
   --check-remote          With --status, check latest GitHub Release for updates
   --require-checksum      Require SHA256SUMS.txt verification (enabled by default; fail-closed)
-  --allow-missing-checksum Explicitly allow installing when a release omits SHA256SUMS.txt
   --json                  Print machine-readable JSON output
   --dry-run               Preview actions without modifying files
   --repo <owner/repo>     Override GitHub repository slug
@@ -3532,10 +3400,10 @@ function formatStatusText(status: Record<string, any>): string {
         `  Path     : ${app.path}`,
         `  Runtime  : ${app.hasCompiledRuntime ? 'Bundled (ready)' : 'Missing compiled runtime'}`,
         `  Enabled  : ${app.enabled ? 'Yes' : 'No'} (config.json: ${app.configExists ? (app.enabledInConfig === null ? 'default-enabled' : String(app.enabledInConfig)) : 'absent'})`,
-        `Sidecar    : ${sc.processActive ? `Running (PID ${sc.runningPid}, v${sc.runningVersion}${runningBuildSuffix}, 127.0.0.1:${sc.listeningPort})` : (sc.logExists ? `Idle / Not reachable (last port ${sc.listeningPort ?? 'none'})` : 'No sidecar log found')}`,
+        `Sidecar    : ${sc.wedged ? `Health timed out on verified listening PID ${sc.runningPid}` : sc.processActive ? `Running (PID ${sc.runningPid}, v${sc.runningVersion}${runningBuildSuffix}, 127.0.0.1:${sc.listeningPort})` : 'Unknown (no verified running instance)'}`,
     ];
     if (sc.reloadRequired) {
-        lines.push(`  Notice   : Installed v${app.version}${buildIdSuffix} differs from running sidecar v${sc.runningVersion}${runningBuildSuffix} — toggle plugin Off -> On in Customizations to reload.`);
+        lines.push(sc.wedged ? '  Notice   : Toggle plugin Off -> On in Customizations to reload.' : `  Notice   : Installed v${app.version}${buildIdSuffix} differs from running sidecar v${sc.runningVersion}${runningBuildSuffix} — toggle plugin Off -> On in Customizations to reload.`);
     }
     lines.push(
         `CDP        : ${cdp.active ? `Active (port ${cdp.port})` : (cdp.stale ? `Inactive — stale DevToolsActivePort (port ${cdp.port ?? 'invalid'} unreachable; quit & relaunch with --remote-debugging-port=0)` : 'Inactive (not required for core Sidecar UI)')}`,
@@ -3629,6 +3497,7 @@ function printCliResult(result: Record<string, any>, asJson: boolean): void {
 ✓ Installed Antigravity Context Monitor App Plugin (v${result.version})${upgradeNote}
   Path: ${result.targetDir}
   Method: ${result.installMethod}${buildNote}${checksumNote}
+${result.registration?.method === 'manual-enable-required' ? '  Manual enable required: toggle the plugin in Customizations. 未修改宿主配置，请在自定义面板手动启用。\n' : ''}
 
 Next steps (English):
   1. In Antigravity App, open Customizations > Installed (or click:

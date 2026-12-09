@@ -9,7 +9,13 @@ import { tBi, getLanguage, setLanguage, isLanguage, formatClockTime } from './i1
 import { ContextUsage, TrajectorySummary } from './tracker';
 import { ModelConfig, UserStatusInfo, normalizeModelDisplayName, type OrchestratorSettings, type UserQuotaSummary } from './models';
 import { ActivitySummary } from './activity-tracker';
-import type { AccountSnapshot } from './activity-panel';
+import type { AccountSnapshot } from './webview-account-popover';
+import {
+    inspectContextFileReadOnly,
+    inspectLocalImageTransient,
+    NO_STORE_HEADERS,
+    type CtxtextPrincipalContext,
+} from './core/ctxtext-inspector';
 import {
     OPEN_VSX_EXTENSION_URL,
     getIdePanelHostBridge,
@@ -1031,6 +1037,24 @@ function sanitizeConfigValue(key: string, value: unknown): unknown {
             return !!value;
         case 'quotaNotificationThreshold':
             return clamp(Number(value) || 0, 0, 99);
+        case 'contextWarnPct':
+            return clamp(Number(value) || 65, 40, 98);
+        case 'contextCriticalPct':
+            return clamp(Number(value) || 85, 41, 99);
+        case 'a11yPatternOverlay':
+            return !!value;
+        case 'themeMode':
+            return value === 'paper' || value === 'ink' || value === 'light' || value === 'dark' ? value : 'auto';
+        case 'autoThemePair':
+            return value === 'paper-ink' ? 'paper-ink' : 'light-dark';
+        case 'copyRegister':
+            return value === 'technical' ? 'technical' : 'plain';
+        case 'composerRingSize':
+            return value === 'compact' || value === 'large' || value === 'xlarge' ? value : 'normal';
+        case 'cdpTopBarDensity':
+            return value === 'minimal' ? 'minimal' : 'detailed';
+        case 'quotaValuationBasis':
+            return value === 'actual_api_1x' ? 'actual_api_1x' : 'pool_baseline_weighted';
         case 'activity.maxRecentSteps':
             return clamp(Number(value) || 100, 10, 500);
         case 'activity.maxArchives':
@@ -2764,6 +2788,15 @@ export function showMonitorPanel(p: PanelPayload): void {
                 'showQuotaValue',
                 'showModelInternalId',
                 'quotaNotificationThreshold',
+                'contextWarnPct',
+                'contextCriticalPct',
+                'themeMode',
+                'autoThemePair',
+                'a11yPatternOverlay',
+                'copyRegister',
+                'composerRingSize',
+                'cdpTopBarDensity',
+                'quotaValuationBasis',
                 'activity.maxRecentSteps',
                 'activity.maxArchives',
             ];
@@ -3381,6 +3414,94 @@ export function showMonitorPanel(p: PanelPayload): void {
                 reportError(errorCode, isOpen
                     ? tBi('Failed to open global rules file.', '打开全局规则文件失败。')
                     : tBi('Failed to reveal global rules file in file manager.', '在文件管理器中定位全局规则文件失败。'));
+            }
+        } else if (
+            msg.command === 'inspectContextItem'
+            || msg.command === 'inspectContextText'
+            || msg.command === 'ctxtext'
+        ) {
+            const reqRec = msg as Record<string, unknown>;
+            const requestId = reqRec.requestId;
+            if (panelPrivacyMasked) {
+                safePostMessage({
+                    command: 'ctxtextResult',
+                    requestId,
+                    ok: false,
+                    errorCode: 'PRIVACY_MASK_ACTIVE',
+                    error: tBi('Privacy Mask is active; live file preview is redacted.', '隐私打码已开启，本地内容实时预览已隐藏。'),
+                    headers: NO_STORE_HEADERS,
+                });
+                return;
+            }
+            const targetPath = typeof reqRec.targetPath === 'string'
+                ? reqRec.targetPath.trim()
+                : (typeof reqRec.path === 'string' ? reqRec.path.trim() : '');
+            if (!targetPath) {
+                safePostMessage({
+                    command: 'ctxtextResult',
+                    requestId,
+                    ok: false,
+                    errorCode: 'INVALID_TARGET_PATH',
+                    error: 'Missing targetPath',
+                    headers: NO_STORE_HEADERS,
+                });
+                return;
+            }
+            const homeDir = os.homedir();
+            const allowedRoots = [
+                ...getActiveWorkspaceRevealRoots(),
+                path.join(homeDir, '.gemini'),
+                path.join(homeDir, '.agents'),
+            ];
+            const principal: CtxtextPrincipalContext = {
+                principalScope: 'ide_webview',
+                verifiedPrincipalId: 'ide-webview-host',
+                sessionId: panelHostNonce || 'ide-panel-session',
+                privacyMasked: panelPrivacyMasked,
+                allowedRoots,
+            };
+            try {
+                if (reqRec.mediaKind === 'image') {
+                    const imgRes = inspectLocalImageTransient({
+                        principal,
+                        targetPath,
+                    });
+                    safePostMessage({
+                        command: 'ctxtextResult',
+                        requestId,
+                        ok: true,
+                        result: imgRes,
+                        headers: NO_STORE_HEADERS,
+                    });
+                } else {
+                    const pageRes = inspectContextFileReadOnly({
+                        principal,
+                        targetPath,
+                        title: typeof reqRec.title === 'string' ? reqRec.title : undefined,
+                        metadataLabel: typeof reqRec.metadataLabel === 'string' ? reqRec.metadataLabel : undefined,
+                        continuationToken: typeof reqRec.continuationToken === 'string' ? reqRec.continuationToken : null,
+                        maxCodeUnitsPerPage: typeof reqRec.maxCodeUnitsPerPage === 'number' ? reqRec.maxCodeUnitsPerPage : undefined,
+                    });
+                    safePostMessage({
+                        command: 'ctxtextResult',
+                        requestId,
+                        ok: true,
+                        result: pageRes,
+                        headers: NO_STORE_HEADERS,
+                    });
+                }
+            } catch (err) {
+                const code = (err as { code?: string })?.code || 'ERR_CTXTEXT_FAILED';
+                safePostMessage({
+                    command: 'ctxtextResult',
+                    requestId,
+                    ok: false,
+                    errorCode: code,
+                    error: code === 'ERR_PATH_TRAVERSAL'
+                        ? tBi('Refused: file escapes allowed workspace/agent roots.', '已拒绝：目标路径超出允许的工作区/智能体目录范围。')
+                        : tBi('Failed to inspect local context file.', '读取本地上下文文件失败。'),
+                    headers: NO_STORE_HEADERS,
+                });
             }
         }
     });

@@ -2,7 +2,7 @@
   "name": "antigravity-context-monitor",
   "displayName": "Antigravity Context Window Monitor",
   "description": "Real-time context window usage monitor for Antigravity (实时显示 Antigravity 当前会话的上下文窗口使用量和剩余量)",
-  "version": "1.18.4",
+  "version": "2.0.0",
   "publisher": "AGI-is-going-to-arrive",
   "license": "MIT",
   "icon": "assets/icon.png",
@@ -353,17 +353,19 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run typecheck && npm run typecheck:client && npm run build:bundles",
-    "compile": "node scripts/build-bundles.mjs && tsc -p ./",
+    "compile": "npm run build:bundles",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:client": "tsc --noEmit -p tsconfig.client.json",
     "build:bundles": "node scripts/build-bundles.mjs",
     "watch": "tsc -watch -p ./",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.mts",
-    "test:all": "npm test && npm run test:integration",
+    "test:all": "npm test && vitest run --config vitest.integration.config.mts",
     "test:watch": "vitest",
     "test:dist": "node scripts/test-dist.mjs",
-    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v1.18.4 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v1.18.4"
+    "gate:tos": "node scripts/gate-tos-audit.mjs",
+    "gate:ast": "node scripts/gate-ast.mjs",
+    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v2.0.0 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v2.0.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

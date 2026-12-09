@@ -2,15 +2,21 @@
 
 本文档说明 Antigravity Context Window Monitor 的源码组织方式、模块职责以及依赖关系。
 
-1.18.4 的 App 和 IDE 共用监控面板、轨迹采集、计价账本与被动等效配额估算引擎。下表列出近期新增与修复涉及的主要模块。后文保留早期版本的实现背景与历史验证结果。[架构](zh/architecture.md) · [产品规格](zh/product.md) · [设计规范](zh/design.md)
+**v2.0.0 Full-Stack Upgrade:** Antigravity App (`AUX_PANE` `360px` & `SIDEBAR` wide), Antigravity IDE (VSIX), and the opt-in `agy` CLI (`agy-statusline.mjs`) share the 7-tab + 3-persistent-drawer dashboard (`Overview · Requests · Sessions · Context · Usage & Cost · Quotas · Settings` + `ⓘ About`), the SANROKstudio 8-state visual system (`Paper · Ink · Light · Dark` + High Contrast × 12 `acm-pat-*` colorblind-safe SVG `<pattern>`s and 56-key Plain ↔ Technical glossary), all 5 Ambient Surfaces (A1–A5), generation-addressed zero-PII `telemetry-v2/` sharded storage (`state-v1.json <= 1.5 MB`, `acct-<hmac>`), 3-tier read-only SQLite, zero-subprocess cross-process poll leases, and updated model specs featuring **Nano Banana 3** (`MODEL_PLACEHOLDER_M470` / `gemini-nano-banana-3`, `131,072` / `65,536`). See [v2.0.0 release notes](releases/2.0.0.md) and [QA verification record](qa/2.0-phase-0.md).
+
+**v2.0.0 全栈升级：** Antigravity App（`AUX_PANE` `360px` 与 `SIDEBAR` 宽屏）、Antigravity IDE（VSIX）与可选 `agy` CLI（`agy-statusline.mjs`）共用 **7 主标签 + 3 常驻抽屉工作台**（`概览 · 请求 · 会话 · 上下文 · 用量与费用 · 配额 · 设置` + `ⓘ 关于`）、**SANROKstudio 8 态设计系统**（`宣纸 · 松烟 · 浅色 · 深色` + 高对比度 × 12 种 `acm-pat-*` 色盲矢量 `<pattern>` 与 56 键通俗/术语词表）、**5 大常驻表面（A1–A5）**、代际分片零明文 PII 存储 `telemetry-v2/`（`state-v1.json <= 1.5 MB`、`acct-<hmac>`）、跨平台三级只读 SQLite、零子进程跨进程轮询租约，以及包含 **Nano Banana 3**（`MODEL_PLACEHOLDER_M470` / `gemini-nano-banana-3`，`131,072` / `65,536`）与 Claude 5.5 分期缓存写入费率的模型目录。下文首先列出 v2.0.0 核心模块索引，后文保留早期版本的演进背景。[架构](zh/architecture.md) · [产品规格](zh/product.md) · [设计规范](zh/design.md) · [v2.0.0 发布说明](releases/2.0.0.md#中文)
 
 | 模块 | 作用 |
 | --- | --- |
-| `src/core/quota-cap-estimator.ts`、`src/core/quota-cap-runtime.ts` | 纯本地被动推算 5 小时与每周估算 API 等效配额（`Est. API-Eqv Cap`），内置六重防失真守卫、固定基线对比、缓存/模型调用结构归因与跨端三方合并。 |
-| `src/core/agy-usage-cli.ts`、`src/tracker.ts` | 兼容语言服务器驼峰与官方 `agy usage --json`（`agy >= 1.5.23`）下划线配额格式，提供 `>=5m` 低频自动兜底、`10s` 手动校准与多账号 `unverified_cli` 隔离。 |
-| `src/gm/tracker.ts`、`src/daily-ledger.ts`、`src/durable-state.ts` | 采用步骤锚点键 `exec:<id>\|step:<minStep>` 与 `v1.18.3 -> v1.18.4` 零重复认领迁移修复多步工具调用漏计（#89），并修复目录专属模型配额重置归档与无日期调用时间边界。 |
-| `src/models.ts`、`src/activity-panel.ts`、`src/webview-helpers.ts` | 归一化原始 `responseModel` 显示名称，补齐 `M50`/`M198`/`M530`/`M531`/`M578`/`M322` 等规格与别名，统一 `YYYY-MM-DD HH:mm:ss` 时间戳并提供当前周期 / 全部留存记录切换。 |
-| `src/extension.ts`、`src/app/sidecar-runtime.ts`、`src/webview-document.ts` | 分别为 IDE 与 App 发布当前窗口所选对象的观测读数、估算等效配额汇总、成员信息与今日费用，构建两端共享的六标签面板及关于页。 |
+| `src/core/sharded-json-store.ts`、`v2-state-projection.ts`、`v2-schemas.ts` | 代际分片存储 `telemetry-v2/`（脏分片 `<shard>.g<gen>.json`、双高水位回执、`manifest.prev.json`、`v1-rollback.json.gz`）、无损 `v1.18.4 -> v2.0.0` 迁移（`mergeConversationCallsLossless`）与 `acct-<hmac>` 零明文邮箱投影。 |
+| `src/core/sqlite-readonly.ts`、`topology-fusion.ts` | 跨平台（`darwin`/`linux`/`win32`）三级只读 SQLite 门禁（一级在线 WAL `query_only=ON`，二/三级 `<appSupportDir>/ephemeral-sqlite-tmp/<uuid>` 私有 `0o700` 无 WAL 快照）与五源纯元数据 Swarm 拓扑融合（16 层防环、`topology-edges.json`）。 |
+| `src/core/poll-coordinator.ts`、`runtime-instance.ts`、`privacy-mask.ts` | 零子进程跨进程轮询租约 `shared-rpc-lease.json`（覆盖状态/配额/目录 RPC 与 `agy usage`，活跃 `>=60s` / 空闲 `>=180s`、无消费方 `0 RPC/min` 休眠）、`401/403` 流式熔断、`<= 4.5s` 套接字归属校验与全链路隐私脱敏。 |
+| `src/core/transcript-scanner.ts`、`static-context-sizer.ts`、`context-anatomy.ts`、`context-tuning.ts`、`ctxtext-inspector.ts` | 可恢复 `16 MiB`/拍 JSONL 轨迹扫描与分支回退切分、`slug`+`realpath` 技能前言去重、`7+1` 双层 `share^0.35` 树图 ↔ 精确 `400` 格华夫图、压缩线锚定瘦身模拟器与 `TOS-06b` 18 类流式密钥预脱敏 `ctxtext` 检查器。 |
+| `src/core/empirical-cache.ts`、`quota-cap-estimator.ts`、`quota-cap-runtime.ts`、`quota-curve.ts` | 32 态实证提示词缓存引擎（含 `2026-10-07` Claude 5.5 `cacheWrite5m`/`1h`）、双口径 `1× API-$ ↔ 池基准（Neon 1× 等效，Carbon/Argon w=3，7d = 4× 5h）` 配额估值与含 `reset_time_unknown` 的 7 态严格序 OLS 消耗预测曲线。 |
+| `src/core/svg-print-patterns.ts`、`statusbar-svg.ts`、`tab-routes.ts` | 12 种不透明 `acm-pat-*` 色盲安全矢量 `<pattern>`、8 态 Base64 IDE 状态栏悬停 SVG（`2,400 / 3,200 / 5,200` 三级原子上限）与覆盖 7 标签 + 18 历史别名的 `186` 种深链路由解析器。 |
+| `src/webview-document.ts`、`webview-requests-tab.ts`、`webview-context-tab.ts`、`webview-chat-history-tab.ts`、`webview-account-popover.ts`、`src/client/browser/{webview-main,drawer-shell,context-treemap,requests-virtualizer,cdp-overlay-main}.ts` | 7 主标签 + 3 常驻非模态抽屉（`#acmPersistentDrawerRoot`）、4s 键值增量 DOM 刷新、`>= 2,500` 行虚拟化请求表 + 五段守恒瀑布流、16 层分支去重 Swarm `汇总 ↔ 自身` 会话树 + `Activity Bento`、树图/华夫图控制器及 A1–A4 常驻表面。 |
+| `src/models.ts`、`src/core/model-catalog-sync.ts`、`src/pricing-store.ts`、`src/pricing-panel.ts` | 原生注册主力生图模型 **Nano Banana 3**（`MODEL_PLACEHOLDER_M470` / `gemini-nano-banana-3`，`131,072` / `65,536`）与精确历史生图白名单 `KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS`，统一 App/IDE `applyModelCatalogSync` 思考能力同步及 `#gemini-nano-banana-3` 官方定价锚点。 |
+| `scripts/{gate-tos-audit,gate-ast,gate-evidence,verify-v2-gate-manifest,run-browser-e2e-gate,test-dist}.mjs` | 10 规则 TypeScript AST + 编译产物 ToS 安全门禁、有效断言 AST 审计、无头 Chromium 生产包 E2E 与硬字节上限分发验收（VSIX `<= 696,320 B`、App ZIP `<= 713,031 B`）。 |
 
 ---
 
@@ -26,22 +32,79 @@ antigravity-context-monitor/
 │   │   └── main.mjs              #     SidecarApp / 独立回环 127.0.0.1 HTTP 启动入口
 │   └── skills/context-monitor/   #   配套 Skill（零 MCP 工具 schema token 开销）
 │       └── SKILL.md              #     通过 sidecar://antigravity-context-monitor/context_monitor/ 一键唤起面板及升级指引
-├── scripts/                      # 跨平台 App 插件打包与安装脚本（零外部依赖）
-│   ├── package-app-plugin.mjs    #   纯 Node 生成 dist/antigravity-context-monitor-app/、.zip、.tar.gz 与 dist/SHA256SUMS.txt，并自动严格校验
-│   ├── install-app-plugin.mjs    #   跨平台安装/升级/卸载/状态核验/持久化启动器（--from-github / --upgrade / --install / --status / --setup-cdp-launcher / --remove-cdp-launcher / --print-cdp-guide，SHA-256 失败即中止 + 原子回滚）
+├── scripts/                      # 跨平台构建、打包、安装与 v2 自动化安全/质量门禁脚本（运行时零外部依赖）
+│   ├── build-bundles.mjs         #   esbuild 独立打包服务端/浏览器端/CLI 产物并生成 16 位内容哈希 buildId（支持 <pattern> 块标签）
+│   ├── package-app-plugin.mjs    #   纯 Node 生成 dist/antigravity-context-monitor-app/、.zip、.tar.gz、VSIX 与 dist/SHA256SUMS.txt，强制字节预算校验
+│   ├── install-app-plugin.mjs    #   跨平台安装/升级/卸载/套接字归属状态核验/持久化启动器（--from-github / --upgrade / --install / --status / --setup-cdp-launcher / --remove-cdp-launcher / --print-cdp-guide）
 │   ├── install-app-plugin.sh     #   macOS / Linux 包装脚本（自动探测 node / agy-node / Electron ELECTRON_RUN_AS_NODE=1）
-│   └── install-app-plugin.ps1    #   Windows PowerShell 包装脚本（自动探测 node / agy-node.exe / agy-node.cmd / Electron）
+│   ├── install-app-plugin.ps1    #   Windows PowerShell 包装脚本（自动探测 node / agy-node.exe / agy-node.cmd / Electron）
+│   ├── test-dist.mjs             #   仓库外隔离目录六阶段成品验收（含 sidecar_sdk HTTP 200 路由、禁用 node:sqlite 降级、字节上限与 agy plugin validate --strict）
+│   ├── gate-tos-audit.mjs        #   10 规则 TypeScript AST + 编译产物 ToS 安全门禁（零二进制/config.json/state.vscdb 写入、网络/RPC/CDP 白名单）
+│   ├── gate-ast.mjs              #   测试套件有效断言 AST 静态校验（拦截空断言、悬空 expect 与无条件 skip/todo）
+│   ├── gate-evidence.mjs         #   分阶段（Phase 0–5 / all）门禁证据收集器
+│   ├── verify-v2-gate-manifest.mjs # 统一运行 ID 与输入摘要跨运行器（unit / integration / browser）门禁清单校验器
+│   ├── vitest-assertion-reporter.mjs # Vitest 结构化断言与任务统计报告器
+│   └── run-browser-e2e-gate.mjs  #   生产 bundle 无头 Chromium 7 标签 + 3 抽屉 + 8 态主题 + 360px 窄栏 E2E 门禁执行器
 ├── src/                          # TypeScript 源码
+│   ├── core/                     # 纯共享核心层（零 vscode 导入、零外部 npm 依赖，App / IDE / CLI 共用）
+│   │   ├── context-display.ts    #   单一冻结观测对象 PublishedMonitorObservation（512K↔1M、200K 参考线、四维健康度、余量轮数）
+│   │   ├── transcript-scanner.ts #   可恢复 16 MiB/拍流式 JSONL 轨迹扫描器、完整压缩（10*post<=7*pre）、分支回退切分与继承前缀指纹
+│   │   ├── static-context-sizer.ts # 规范化 slug + realpath (dev, ino) 静态技能前言去重计量器
+│   │   ├── context-anatomy.ts    #   零 NaN 7+1 最大余额分区融合与双层 share^0.35 Squarified Treemap 布局
+│   │   ├── context-tuning.ts     #   精确 400 格华夫图（allocateWaffle400）与压缩线锚定瘦身模拟器（simulateContextTuning）
+│   │   ├── ctxtext-inspector.ts  #   TOS-06b 分页前 18 类流式密钥脱敏、6 字段 mcp_config.json 结构化摘要与 <=256 KiB 瞬态媒体预览
+│   │   ├── empirical-cache.ts    #   32 态实证缓存引擎、2026-10-07 Claude 5.5 cacheWrite5m/1h 分档计价与家族缓存温区
+│   │   ├── quota-cap-estimator.ts #  双口径（1× API-$ ↔ 池基准 Neon 1× 等效，Carbon/Argon w=3，7d=4×5h）被动配额上限推算与三方合并
+│   │   ├── quota-cap-runtime.ts  #   跨端步骤锚点去重配额协调器与脱敏摘要投影
+│   │   ├── quota-curve.ts        #   5h/7d/custom 四段序列键、7 态严格序 OLS 预测（含 reset_time_unknown）、±5% 步速死区与三轴 SVG 曲线
+│   │   ├── sharded-json-store.ts #   telemetry-v2/ 代际脏分片提交、双高水位回执、manifest.prev.json、v1-rollback.json.gz 与 60s GC
+│   │   ├── v2-state-projection.ts #  无损 v1->v2 迁移（mergeConversationCallsLossless、复合 MIME、多根工作区）与 acct-<hmac> 零明文邮箱投影
+│   │   ├── v2-schemas.ts         #   v2 分片/观测/血缘 DTO 校验契约与 gitOriginUrl 清洗
+│   │   ├── sqlite-readonly.ts    #   跨平台三级只读 SQLite 门禁（在线 WAL query_only=ON + 私有 0o700 无 WAL 快照副本）
+│   │   ├── swarm-registry.ts     #   只读白名单 members.json/swarm.json 注册表与公平预算调度器 SwarmPollScheduler
+│   │   ├── swarm-member-inventory.ts # Swarm 成员清单归一化与状态解析
+│   │   ├── topology-fusion.ts    #   五源纯元数据 DAG 拓扑融合（16 层防环、killed 成员保留、topology-edges.json）
+│   │   ├── poll-coordinator.ts   #   零子进程跨进程 shared-rpc-lease.json 轮询租约、流式 401/403 熔断与窗口轮询节拍
+│   │   ├── runtime-instance.ts   #   原子心跳与 <=4.5s 套接字归属核验
+│   │   ├── privacy-mask.ts       #   纯浏览器/Node 安全账号、工作区路径与配额输出脱敏
+│   │   ├── svg-print-patterns.ts #   12 种不透明 acm-pat-* 色盲安全矢量 <pattern> 定义
+│   │   ├── statusbar-svg.ts      #   8 态十六进制预解析 Base64 IDE 状态栏悬停 SVG 与三级原子上限回退
+│   │   ├── tab-routes.ts         #   7 主标签 + about + 18 历史别名共 186 种路由拼写与焦点回退解析器
+│   │   ├── currency.ts           #   10 币种（含 CAD）符号、小数位、微额阈值与绑定汇率契约
+│   │   ├── agy-usage-cli.ts      #   官方 agy usage --json 跨平台单飞调用器与 unverified_cli 隔离
+│   │   ├── gm-context-fallback.ts #  压缩/回退边界安全的最新 GM 上下文回退读取器
+│   │   ├── model-catalog-sync.ts #   宿主模型目录归一化、Nano Banana 3 家族识别与零日未知模型适配
+│   │   ├── pricing-validation.ts #   自定义单价、套餐与脱敏设置备份白名单校验
+│   │   ├── cdp-launcher-core.ts  #   macOS / Windows / Linux 零魔改持久化 CDP 启动器核心逻辑
+│   │   ├── release-security.ts   #   HTTPS 443 GitHub 域名白名单、SHA256SUMS.txt 与防路径穿越解压校验
+│   │   ├── external-url.ts       #   允许打开的外部 URL 白名单校验
+│   │   └── version.ts            #   单一事实源清单版本解析
+│   ├── client/                   # 独立类型检查（tsconfig.client.json）并由 esbuild 打包的浏览器端控制器
+│   │   ├── browser/
+│   │   │   ├── webview-main.ts   #     4s 键值增量 DOM 刷新、CJK 输入法/草稿保护、极性瞬切与 A4 #nativeHudHost 控制器
+│   │   │   ├── drawer-shell.ts   #     #acmPersistentDrawerRoot 非模态常驻抽屉、单弹出层管理与隐私打码即时清场
+│   │   │   ├── context-treemap.ts #    标签 4 树图 ↔ 400 格华夫图切换、瘦身模拟器联动与 ctxtext 分页加载控制器
+│   │   │   ├── requests-virtualizer.ts # 标签 2 >=2,500 行虚拟滚动引擎（挂载 <=60 行）、筛选联动与瀑布流抽屉触发
+│   │   │   ├── cdp-overlay-main.ts #   A1 <1,843 B 5 标签顶栏与 A2 26–32px 7 弧段输入框双环 Trusted-Types Shadow DOM 客户端
+│   │   │   ├── cdp-overlay-types.ts #  CDP 悬浮层载荷与动作类型
+│   │   │   └── webview-types.ts  #     Webview 客户端状态与桥接类型
+│   │   ├── generated/client-bundles.generated.ts # esbuild 生成的浏览器脚本 bundle 与 16 位 buildId
+│   │   ├── pricing-overrides.ts  #   客户端自定义单价表单采集
+│   │   └── webview-config-types.ts # Webview 配置同步类型
+│   ├── cli/                      # 纯 Node CLI 入口源码
+│   │   ├── agy-statusline-entry.ts # A5 纯只读 stdin 状态行（--show-cache / --quota-mode / --lang / --privacy-mask、OSC-8 剥离、双列字素宽度）
+│   │   └── install-app-plugin-entry.ts # 跨平台 App 插件安装/升级/校验/启动器 CLI 实现
 │   ├── app/                      # Antigravity App 原生 Sidecar 运行时与适配层（零 vscode 依赖）
-│   │   ├── sidecar-runtime.ts    #   实时后端发现、轮询、App↔IDE 双向热同步、CDP 悬浮层调度、自更新、全 9 页渲染与动作分发引擎
-│   │   ├── sidecar-server.ts     #   HTTP/Sidecar 路由（/、/full、/api/health、ETag /api/snapshot、/api/action、256-bit 鉴权 POST /api/overlay/action、/assets/images/*）
-│   │   ├── sidecar-types.ts      #   Sidecar 视图/快照/动作、CDP 悬浮层与自更新契约类型
-│   │   ├── host-bridge.ts        #   浏览器端桥接（window.__ACM_BRIDGE__、acquireVsCodeApi 垫片、可见性门控 ETag 轮询、CSV/JSON 下载）
-│   │   ├── theme-adapter.ts      #   App 宿主主题 CSS 变量 → --vscode-*/--ed-* 桥接（dark/light/hc/hc-light，覆写 /preload.js 内联浅色兜底）与窄侧栏排版
-│   │   ├── cdp-injector.ts       #   严格按需（默认关闭）纯 Node RFC 6455 CDP WebSocket 客户端、DevToolsActivePort 与父进程参数发现（host_missing_flag）、悬浮层生命周期与 256-bit 回环鉴权桥
-│   │   ├── cdp-launcher.ts       #   纯 Node 零魔改跨平台持久化 CDP 启动器生成、定位（revealCdpLauncher）与检测（macOS 优先 /Applications + 旧副本清理 + JXA/AppKit CDP 角标 + 15s 退出轮询；Windows OneDrive 桌面直连 .lnk + .ico 角标；Linux Snap/AppImage 识别 + 非强杀提示 + SVG 角标）
-│   │   ├── cdp-overlay-assets.ts #   零 innerHTML / Trusted-Types 安全 Shadow DOM 悬浮层（Turbo 左侧输入框上下文环 + Top Layer 用量卡、4 级锚定右上角状态条 + Top Layer 4 视图弹窗、可悬停水位线与 Turn Cache 提示、Hub focusConversation 聚焦同步、内联零幽灵 WCO 留白、空首行 WCO 回退、同行右侧控件预算、幂等锚定与 geometrychange 监听）
-│   │   └── plugin-updater.ts     #   面板内 GitHub Releases 条件 ETag（6h 节流）更新检查与失败即中止 SHA-256 原子自更新引擎
+│   │   ├── sidecar-runtime.ts    #   实时后端发现、跨进程租约轮询、无消费方 0 RPC/min 休眠、7 标签渲染、ctxtext 检查与自更新引擎
+│   │   ├── sidecar-server.ts     #   sidecar_sdk（/、/full HTTP 200）与独立 HTTP 路由、pendingLaunchNonces（MAX=32）单次面板会话绑定、9 维 ETag /api/snapshot
+│   │   ├── sidecar-types.ts      #   Sidecar 视图/快照/动作、CDP 悬浮层与备份脱敏契约类型
+│   │   ├── host-bridge.ts        #   浏览器端桥接（单次启动令牌交换、可见性门控 ETag 轮询、Paper/Ink 主题透传、CSV/JSON 下载）
+│   │   ├── theme-adapter.ts      #   App 宿主主题 → SANROKstudio 8 态（paper/ink/light/dark/hc）CSS 变量桥接与窄侧栏适配
+│   │   ├── cdp-discovery.ts      #   跨平台 CDP 端口与宿主发现（含 Linux com.google.Antigravity Flatpak / Snap current,common / AppImage / Wayland 与 Windows OneDrive 8.3 路径）
+│   │   ├── cdp-injector.ts       #   严格按需（默认关闭）2 方法白名单（Runtime.evaluate / Page.enable）CDP 客户端与 <1,843 B 信封预算器
+│   │   ├── cdp-launcher.ts       #   三平台零魔改持久化 CDP 启动器生成、定位与清理
+│   │   ├── cdp-overlay-assets.ts #   CDP Shadow DOM 引导/更新/卸载脚本组装与 buildId 校验
+│   │   └── plugin-updater.ts     #   面板内 GitHub Releases 条件 ETag 更新检查与 SHA-256 原子自更新引擎
 │   ├── orchestrator-attribution.ts # 编排全链路角色归因（Orchestrator/Executor/Subagent）、config.json 只读回退、跨模型切换冷启动检测、双水位线与富提示
 │   ├── cli-usage-scanner.ts      # 零依赖严格只读 ~/.gemini/antigravity-cli 扫描器（SQLite immutable=1 + JSONL 回退、mtime+size 缓存）、9 币种换算、套餐 ROI 与防公式注入 CSV/JSON 导出
 │   ├── context-breakdown.ts      # 纯上下文构成归因引擎（9 类语义占比、分类级 Top 3 topItems、中英解释与瘦身建议、双上限有效预算 vs 原生上限、20×5 / <=420px 10×10 点阵、Top 5 最大占用项、/context 与交接提示词导出）
@@ -87,26 +150,35 @@ antigravity-context-monitor/
 │   ├── pricing-store.ts          # 定价数据层：内置官方费率（含 Gemini 4 Neon 官方价、Sonnet 5.5 $0.10 缓存读校正、Flash 3.6 有界优惠期、定时调价提醒 helper）、纯 USD 格式化 helper（formatUsdCost/Savings/PerMillion）+ 用户自定义持久化 + 费用计算
 │   ├── model-dna-store.ts        # 模型信息持久化：跨周期保留静态模型 DNA
 │   ├── daily-store.ts            # 日历数据层：按日聚合 Activity / GM / Cost（每日单快照，含 v1 兼容耗时/速度/缓存 token 归档字段）
-│   ├── webview-panel.ts          # WebView 面板框架、body[data-lang]、吸顶页首、标签切换、增量刷新、动态清单版本透传及消息通信（含 showSessionCost 白名单与跨标签控件同步）
-│   ├── webview-overview-tab.ts   # 总览页：活跃会话上下文、跨池编排路由胶囊、L2 速度/TTFT/缓存/费用遥测条、可折叠诊断、5h+Weekly 双窗口配额与 AI 积分页脚
+│   ├── webview-panel.ts          # IDE WebView 面板宿主框架、Nonce IPC、7 标签路由、ctxtext 动作与配置同步
+│   ├── webview-overview-tab.ts   # 标签 1（概览）：一键结论横幅、三字段根锁定、512K↔1M 石墨进度条、3 份简报复制、7+1 分区条、四维健康度与双窗口配额摘要
+│   ├── webview-requests-tab.ts   # 标签 2（请求）：联动 KPI、7 指标柱状/单调三次曲线图、Top-7 排行榜、>=2,500 行虚拟表、OWASP CSV 导出与抽屉 1 五段守恒瀑布流
+│   ├── webview-chat-history-tab.ts # 标签 3（会话）：16 层分支前缀去重 Swarm 汇总↔自身树、逐轮阶梯迷你图、抽屉 2 逐轮轨迹与 Activity Bento 习惯画像
+│   ├── webview-context-tab.ts    # 标签 4（上下文）：7+1 双层 share^0.35 树图 ↔ 400 格华夫图、四维健康度环、瘦身模拟器与抽屉 3 ctxtext 预脱敏检查
+│   ├── webview-calendar-tab.ts   # 标签 5（用量与费用）：10 币种 1× API 对账、371 天周一对齐四分位热力图、含缓存 vs 无缓存目录价与工作区排行榜
+│   ├── pricing-panel.ts          # 费率与自定义单价弹窗：编排器映射/严格模式、Claude 5.5 5m/1h 分期写入价及 #gemini-nano-banana-3 生图费用说明
+│   ├── webview-models-tab.ts     # 标签 6（配额）：默认剩余优先、1× API-$ ↔ 池基准（Neon 1× 等效）切换、对齐周期表、7 态 OLS 曲线及含 Nano Banana 3（M470）的模型规格
+│   ├── webview-profile-tab.ts    # 账号与积分区块：隐私遮罩账号、AI 积分余额与每月到期提醒
+│   ├── webview-settings-tab.ts   # 标签 7（设置）：版本与安全重载、悬浮启动器（26–32px 圆环预设）、8 态 SANROK 主题/+CB/通俗术语切换、四路径全局规则编辑器（EBLANKSAVE/ECONFLICT）与脱敏备份
+│   ├── webview-about-tab.ts      # 顶栏 ⓘ 关于：7 标签目录、一句话 AGENTS.md 安装提示、支持宿主与客观合规技术边界
+│   ├── webview-account-popover.ts # 顶栏预脱敏多账号切换与多配额池速览浮层
+│   ├── activity-panel.ts         # 保留轻量级 GM 统计/格式化辅助导出（重型 v1 HTML 构建器已由 webview-requests-tab.ts 接替）
 │   ├── webview-styles.ts         # WebView 基础布局与组件样式
-│   ├── webview-editorial-styles.ts # Studio Telemetry Ledger 设计系统样式（深/浅/高对比度主题、零宋体排版、双语层级、编排设置/双窗口配额/最近调用/调价横幅样式规范）
-│   ├── webview-script.ts         # WebView 客户端 JS（标签滑动条、设置同步、草稿保护、隐私交互、增量 DOM 刷新与焦点保持）
-│   ├── webview-helpers.ts        # WebView 共享工具函数（esc、时间/大小格式化，并复导 i18n 的 tBiHtml）
-│   ├── webview-icons.ts          # WebView 内联 SVG 图标（含 ICON.search 等单线条图标）
-│   ├── webview-models-tab.ts     # 模型页：实时 Orchestrator Settings 卡片、默认模型、双窗口共享配额池、聊天/图片分区、API 参考价行与不适用/未定价状态
-│   ├── webview-settings-tab.ts   # 设置页：持久化存储诊断、悬停密度（auto/compact/full）、7 项状态栏开关（含会话费用 $0.27 预览）、轮询与缩放
-│   ├── webview-profile-tab.ts    # 个人页：隐私遮罩账号、5h+Weekly 共享模型配额、AI 积分与到期日、可折叠计划限制与功能配置
-│   ├── webview-chat-history-tab.ts # 会话目录：工作区分组、搜索、筛选、本地化状态/存储标签及会话操作
-│   ├── activity-panel.ts         # GM 数据：KPI、双列速度与首字缓存账本、可折叠最近调用明细表（Recent Calls Ledger）、模型统计、时间线遥测标签、上下文情报、工具、错误和全局账号面板浮层
-│   ├── pricing-panel.ts          # 成本：官方定时调价倒计时横幅、月度/实时美元成本分析（含缓存节省与思考占比）、四分项分布图及自定义价格编辑
-│   ├── webview-calendar-tab.ts   # 日历：美元月度/全部汇总、7 列交互月历、每日明细（含归档速度/TTFT/缓存命中）及周期归档
-│   ├── webview-about-tab.ts      # 关于页：清单动态版本、平台范围、8 页功能导航卡片、Gemini 4 全系 512K 窗口说明、兼容性与文档
+│   ├── webview-editorial-styles.ts # SANROKstudio 8 态设计系统样式（Paper/Ink/Light/Dark + HC × +CB、42 语义变量、零阴影卡片、360px 紧凑导航）
+│   ├── webview-script.ts         # WebView 脚本注入兼容入口
+│   ├── webview-helpers.ts        # 共享转义、OWASP escapeCsvCell、真实字符串隐私脱敏（redactPrivacyString）、Fritsch-Carlson 曲线与时间格式化
+│   ├── webview-icons.ts          # 单线条内联 SVG 图标集
 │   ├── i18n.ts                   # 国际化：三语言模式、翻译表（含编排器、双窗口配额与悬停微表键）、tBi / tBiHtml、formatNumber 与偏好持久化
 │   ├── legacy-migration.ts       # 旧版 Antigravity 数据自动迁移（检测旧 state.vscdb + child_process 提取）
 ├── __mocks__/
 │   └── vscode.ts                 # VS Code API mock（Vitest 用）
-├── tests/                        # Vitest 单元测试（88 个测试文件，1,600 项测试）与 Chromium/原生验收脚本（开发用，不参与插件运行时）
+├── tests/                        # Vitest 单元/集成测试与无头 Chromium 生产包 E2E 验收套件（仅开发期使用，不打入发行包）
+│   ├── tos-compliance-guards.test.ts # v2 核心套件 1：7 大 ToS 运行时合规场景（CDP 2 方法白名单、零明文邮箱/金丝雀零落盘、TOS-06b 18 类跨块密钥脱敏、只读 SQLite 零 mtime 变更、3 面板单次启动令牌、3 进程单次网络请求租约及 AST 绕过负向自测）
+│   ├── durable-state-v2-dedup.test.ts # v2 核心套件 2：telemetry-v2/ 代际脏分片提交、双回执崩溃恢复、无损 v1 多步迁移与并发锁回归
+│   ├── transcript-fusion-and-rewind.test.ts # v2 核心套件 3：16 MiB/拍 JSONL 扫描器、完整压缩（10*post<=7*pre）、分支回退、技能前言 slug+realpath 去重与 fork 继承前缀去重回归
+│   ├── context-treemap-and-waffle.test.ts # v2 核心套件 4：7+1 最大余额融合、share^0.35 双层树图、精确 400 格华夫图与压缩线瘦身模拟器回归
+│   ├── theme-contrast-and-motion.test.ts # v2 核心套件 5：SANROKstudio 8 态 + HC 共 1,392 项 WCAG 对比度、12 种 acm-pat-* 色盲纹理与极性瞬切回归
+│   ├── e2e/v2-dashboard-e2e.mjs  # 生产 bundle 无头 Chromium E2E（7 标签 + 3 常驻抽屉 + 8 态主题 + 360×800 AUX_PANE + Nano Banana 3 M470）
 │   ├── context-jump-regression.test.ts # 新建会话纯净 0% hostPending、蜂群 swarm-* 工作树隔离、单调 telemetryRefreshSeq 原子提交与 Hub focusConversation 回归
 │   ├── rich-tip-popover-and-ctx.test.ts # body 级 #acmRichTipPopover（CSS zoom/翻转/夹紧/5s 重锚）、上下文构成四主题色板与点击锁定诊断抽屉、200k 阶梯与缓存提示回归
 │   ├── tabs-data-ux-tooltips.test.ts # GM 数据、账号浮层、编排归因、成本/Model DNA 与会话页统一富提示契约、禁用按钮包装与术语回归
@@ -251,6 +323,10 @@ antigravity-context-monitor/
 ### models.ts -- 模型配置与归一化
 
 模型上下文限额、显示名称（i18n 感知）、核心接口定义（`ModelConfig`、`UserStatusInfo`、`OrchestratorSettings`、`UserQuotaSummary`、`QuotaWindowSummary`）。提供 `normalizeModelDisplayName()` / `resolveModelId()` / `getQuotaPoolKey()` / `localizePickerEffortLabel()` 跨模块归一化锚点。`KNOWN_QUOTA_POOLS` 明确划分 `gemini` 与 `premium`（Claude / GPT）两大共享配额池；未知模型与图片身份保留独立配额。
+
+**v2.0.0 同步 Google Antigravity 2026 年 12 月最新生图模型目录（Nano Banana 3）：**
+- **主力生图模型 `MODEL_PLACEHOLDER_M470`（`gemini-nano-banana-3`，`Nano Banana 3`）：** 2026 年 12 月 8 日正式发布（GA）并接入 Antigravity 内置生图子智能体（`generate_image` / `CORTEX_STEP_TYPE_GENERATE_IMAGE`）。原生上下文上限 **`131,072`** tokens，最大输出 **`65,536`** tokens，`flags = 'I'`（`cpLimit = 0`，独立配额池键 `image:MODEL_PLACEHOLDER_M470`，绝不混入聊天 `'gemini'` 共享配额池），在 `MODEL_SPECS_ORDER_RAW` 中排在并存的上一代 `MODEL_PLACEHOLDER_M21`（`gemini-3.1-flash-image` / `gemini-3.1-flash-image-preview`，`65,536` / `65,536`）之前。官方标准 API 参考单价为输入 `$1.50 / 1M`、文本与思考输出 `$7.50 / 1M`、图片输出 `$30.00 / 1M`（1K `$0.0336`、2K `$0.0504`、4K `$0.113`、8K `$0.3402`）；因宿主轨迹未拆分图片输出与文本输出 token，未配置自定义单价时保持 `Unpriced` 并在 `.image-cost-unavailable` 链接官方 `#gemini-nano-banana-3` 定价说明。
+- **历史 Nano Banana 目录精确白名单（`KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS`）：** 精确识别 `gemini-nano-banana-2.1`、`gemini-3.1-flash-lite-image`、`gemini-3-pro-image`（含 `-preview`）与 `gemini-2.5-flash-image`（含 `-preview`），严禁基于 `'image'` 子串模糊匹配，同时修复 App Sidecar `syncCheckpointerLimitsOnce` 委托 `applyModelCatalogSync` 保持 `thinkingCapabilityReported: false`（「宿主未上报」）。
 
 1.17.3 同步 Antigravity IDE v1.5.14（LS 2.34.0）最新模型目录与编排架构：
 - **512K Gemini 4 / 编排模型统一校准**：全部 Gemini 4（Neon、Hydrogen、Carbon、Argon）及服务端编排器/执行模型（`M537`/`M667`/`M681`/`M669`/`M530`/`M531`）的静态兜底更新为 `511,000`（实时压缩上限 `512,000`，检查点阈值 `50,000`）。
@@ -596,7 +672,7 @@ npm run test:watch
 npm run package
 ```
 
-在 Antigravity IDE 命令面板中执行 `Extensions: Install from VSIX...`，选择 `dist/antigravity-context-monitor-1.18.4.vsix` 后重载窗口（命令行：`antigravity-ide --install-extension dist/antigravity-context-monitor-1.18.4.vsix --force`）。对于 Antigravity App 插件，可运行 `node scripts/package-app-plugin.mjs --app-only && node scripts/install-app-plugin.mjs --install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`（或使用 `AGENTS.md` 中的 `--from-github` / `--upgrade` 一键命令）。命令面板快捷键为 Windows/Linux 的 `Ctrl+Shift+P`、macOS 的 `Cmd+Shift+P`。
+在 Antigravity IDE 命令面板中执行 `Extensions: Install from VSIX...`，选择 `dist/antigravity-context-monitor-2.0.0.vsix` 后执行 **Developer: Reload Window** 安全重载窗口（命令行：`antigravity-ide --install-extension dist/antigravity-context-monitor-2.0.0.vsix --force`）。对于 Antigravity App 插件，可运行 `npm run build:bundles && node scripts/package-app-plugin.mjs --app-only && node scripts/install-app-plugin.mjs --install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`（或使用 `AGENTS.md` 中的 `--from-github` / `--upgrade` 命令），随后在 `customization://antigravity-context-monitor` 将插件**关闭再重新开启**（严禁强杀宿主进程）。完整发版前门禁包含 `node scripts/gate-tos-audit.mjs`、`node scripts/gate-ast.mjs`、Vitest 单元/集成套件、`node scripts/run-browser-e2e-gate.mjs` 与 `npm run test:dist`。
 
 测试文件位于 `tests/`，仅供 Vitest 与本地浏览器/原生验收使用，不会被打包到 VSIX 或 App 插件包中。
 

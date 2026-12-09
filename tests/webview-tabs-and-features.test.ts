@@ -1,7 +1,11 @@
 // Consolidated Domain Suite: Webview Tabs & Features (v1.17.5–v1.17.6)
 import { execFileSync } from 'child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'path';
+import { buildSync } from 'esbuild';
 import {
+    afterAll,
     afterEach,
     beforeEach,
     describe,
@@ -34,16 +38,75 @@ import {
 import { buildOverviewTabContent, evaluateLowQuotaWarning, getOverviewStyles } from '../src/webview-overview-tab';
 import { buildModelsTabContent } from '../src/webview-models-tab';
 import { buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
-import { buildSettingsContent } from '../src/webview-settings-tab';
+import { buildSettingsContent, COMPOSER_RING_SIZE_PX_MAP, sanitizePortableSettingsBackup } from '../src/webview-settings-tab';
 import { buildAboutTabContent, getAboutTabStyles } from '../src/webview-about-tab';
 import { getScript } from '../src/webview-script';
 import { getEditorialStyles } from '../src/webview-editorial-styles';
 import { showMonitorPanel } from '../src/webview-panel';
 import { getIdePanelHostBridge, registerIdePanelHostBridge } from '../src/ide-panel-types';
 import { t, translations } from '../src/i18n-core';
-import { getCalendarTabStyles } from '../src/webview-calendar-tab';
+import {
+    buildCalendarExportData,
+    buildRolling371HeatmapGrid,
+    buildRolling371HeatmapSectionHtml,
+    getCalendarTabStyles,
+} from '../src/webview-calendar-tab';
 import { getOrchestratorAttributionStyles } from '../src/orchestrator-attribution';
 import type { CdpStatus } from '../src/app/sidecar-types';
+import {
+    escapeCsvCell,
+    fritschCarlsonPath,
+    layoutGappedSvgSegments,
+    redactPrivacyString,
+    redactWorkspacePathString,
+    sanitizeCsvCell,
+    sanitizeDurationMs,
+} from '../src/webview-helpers';
+import {
+    buildRequestsChartSvg,
+    buildRequestsExportCsv,
+    buildRequestsLeaderboardHtml,
+    buildRequestsTabContent,
+    buildRequestWaterfallDrawerHtml,
+    computeRequestWaterfall,
+    computeVirtualRowsSlice,
+    filterAndSortRequests,
+    renderRequestsVirtualRowsHtml,
+    resolveLentFilterLabel,
+    summarizeFilteredRequests,
+    type RequestLedgerRow,
+} from '../src/webview-requests-tab';
+import { mountRequestsVirtualizer } from '../src/client/browser/requests-virtualizer';
+import {
+    buildSessionsActivityBentoHtml,
+    buildSessionStaircaseSparklineSvg,
+    buildSessionsV2TreeHtml,
+    buildSpanAdaptiveActivityTrendHtml,
+    buildTurnTrajectoryDrawerHtml,
+    computeActiveFocusDurationMs,
+    computeSessionDepthHistogram,
+    computeToolMixStats,
+    dedupeLoadedSkills,
+    MAX_SESSION_TREE_DEPTH,
+    rollupSessionSubtreeMetrics,
+    type SessionTreeNode,
+} from '../src/webview-chat-history-tab';
+
+let documentBuildDir: string | undefined;
+afterAll(() => {
+    if (documentBuildDir) { rmSync(documentBuildDir, { recursive: true, force: true }); }
+});
+
+function runDocumentInNode(check: string): string {
+    if (!documentBuildDir) {
+        documentBuildDir = mkdtempSync(path.join(tmpdir(), 'acm-document-'));
+        buildSync({
+            entryPoints: [path.resolve(__dirname, '../src/webview-document.ts')], outfile: path.join(documentBuildDir, 'document.cjs'),
+            bundle: true, platform: 'node', format: 'cjs', packages: 'external', treeShaking: false,
+        });
+    }
+    return execFileSync(process.execPath, ['-e', `const mod = require('./document.cjs');\n${check}`], { cwd: documentBuildDir, encoding: 'utf8' }).trim();
+}
 
 describe('[webview-v1175-features]', () => {
     const memState = { get: <T>(_k: string, d: T) => d, update: async () => {} };
@@ -367,12 +430,8 @@ describe('[webview-v1175-features]', () => {
 
 
     describe('v1.17.5 pure webview-document.ts contract & zero-vscode runtime', () => {
-        it('loads compiled out/webview-document.js in pure Node with zero vscode module', () => {
-            const repoRoot = path.resolve(__dirname, '..');
-            const out = execFileSync(process.execPath, [
-                '-e',
-                `
-                const mod = require('./out/webview-document.js');
+        it('loads the current compiled document in pure Node without vscode', () => {
+            const out = runDocumentInNode(`
                 const html = mod.buildMonitorDocumentHtml({
                     surface: 'app-sidecar',
                     version: '1.17.5',
@@ -387,9 +446,8 @@ describe('[webview-v1175-features]', () => {
                 if (!html.includes('<!-- sidecar-footer -->')) throw new Error('missing extraBodyEndHtml');
                 if (!html.includes('data-images-base-uri="/assets/images"')) throw new Error('missing imagesBaseUri');
                 console.log('PURE_OK');
-                `,
-            ], { cwd: repoRoot, encoding: 'utf8' });
-            expect(out.trim()).toBe('PURE_OK');
+            `);
+            expect(out).toBe('PURE_OK');
         });
 
         it('accepts both IDE and App Sidecar parameter shapes and formats deterministic 24h clock timestamps', async () => {
@@ -1129,7 +1187,7 @@ describe('[webview-v1176-ui]', () => {
             expect(html).toContain('35%');
             expect(html).toContain('data-hud-speed="short-sample"');
             expect(html).toContain(lang === 'zh' ? '短样本' : 'Short sample');
-            expect(html).toContain('100.0 tok/s'); // raw value in tooltip
+            expect(html).toContain(lang === 'zh' ? '100.0 词元/秒' : '100.0 tok/s'); // raw value in tooltip
             expect(html).toContain('650ms'); // TTFT
             expect(html).toContain('80.0%'); // Cache Hit %
             expect(html).toContain('¥7.20'); // Selected currency (CNY * 7.2)
@@ -1257,7 +1315,7 @@ describe('[webview-v1176-ui]', () => {
                 now: NOW,
             });
             expect(fullDoc.match(/id="overviewOrchestratorSplitCard"/g)).toHaveLength(1);
-            expect(fullDoc.match(/id="orchestratorSplitCard"/g)).toHaveLength(1);
+            expect(fullDoc).toContain('data-requests-tab="v2"');
 
             const singleCalls = [makeCall({ executionId: 's1' }), makeCall({ executionId: 's2' })];
             const singleHtml = buildOverviewTabContent(
@@ -2159,8 +2217,8 @@ describe('[webview-v1176-ui]', () => {
                 modelConfigs: [makeConfig('MODEL_PLACEHOLDER_M535')],
                 now: NOW,
             });
-            for (const label of ['概览', '模型调用', '会话', '用量与费用', '模型与配额']) {
-                expect(zhDoc).toContain(`<span class="tab-label">${label}</span>`);
+            for (const label of ['概览', '请求', '会话', '上下文', '用量与费用', '配额', '设置']) {
+                expect(zhDoc).toContain(`<span class="tab-label tab-label-wide">${label}</span>`);
             }
             expect(zhDoc).toContain('id="slot-profile"');
             expect(zhDoc).toContain('账号');
@@ -2169,12 +2227,8 @@ describe('[webview-v1176-ui]', () => {
             expect(zhDoc).not.toContain('锁定主智能体');
         });
 
-        it('keeps compiled out/webview-document.js 100% pure Node (zero vscode import)', () => {
-            const repoRoot = path.resolve(__dirname, '..');
-            const out = execFileSync(process.execPath, [
-                '-e',
-                `
-                const mod = require('./out/webview-document.js');
+        it('renders HUD and settings controls in pure Node without vscode', () => {
+            const out = runDocumentInNode(`
                 const html = mod.buildMonitorDocumentHtml({
                     surface: 'app-sidecar',
                     version: '1.17.5',
@@ -2186,9 +2240,566 @@ describe('[webview-v1176-ui]', () => {
                 if (!html.includes('value="115"')) throw new Error('missing zoom SSR');
                 if (!html.includes('id="settingsUpgradeNowBtn"')) throw new Error('missing upgrade button');
                 console.log('V1176_PURE_OK');
-                `,
-            ], { cwd: repoRoot, encoding: 'utf8' });
-            expect(out.trim()).toBe('V1176_PURE_OK');
+            `);
+            expect(out).toBe('V1176_PURE_OK');
+        });
+    });
+
+    describe('[v2-phase3-phase4-data-tabs]', () => {
+        it('enforces shared OWASP Unicode-safe CSV guard and real string redaction (TOS-12 / ISS-024)', () => {
+            expect(sanitizeCsvCell).toBe(escapeCsvCell);
+            const dangerousPayloads = [
+                '=CMD|\' /C calc\'!A0',
+                '+SUM(A1:A2)',
+                '-2+3',
+                '@IMPORTXML("https://evil.invalid")',
+                '|calc',
+                '\t=1+1',
+                '\r=1+1',
+                '\n=1+1',
+                '\u0001=1+1',
+                '\u200B+cmd',
+                '\u0085-cmd',
+                '\u3000＠admin',
+                '＝SUM(A1)',
+                '＋1',
+                '－1',
+                '＠evil',
+                '｜pipe',
+            ];
+            for (const payload of dangerousPayloads) {
+                const safe = escapeCsvCell(payload);
+                expect(safe.startsWith('"\'')).toBe(true);
+                expect(safe.endsWith('"')).toBe(true);
+            }
+            expect(escapeCsvCell('Safe "quoted", text')).toBe('"Safe ""quoted"", text"');
+            expect(escapeCsvCell(42)).toBe('42');
+
+            // Real string redaction (zero reversible CSS blur)
+            expect(redactPrivacyString('Confidential Client Repo', true, 'Session #3')).toBe('Session #3');
+            expect(redactPrivacyString('Confidential Client Repo', false, 'Session #3')).toBe('Confidential Client Repo');
+            expect(redactWorkspacePathString('/Users/alice/secret-client/app', true, 2)).toBe('<workspace-2>');
+            expect(redactWorkspacePathString('~/.gemini/AGENTS.md', true, 2)).toBe('~/.gemini/AGENTS.md');
+            expect(redactWorkspacePathString('<repo>/AGENTS.md', true, 2)).toBe('<repo>/AGENTS.md');
+
+            // Post-quantization duration safety & monotone spline / gapped SVG helpers
+            expect(sanitizeDurationMs(1e308)).toBeNull();
+            expect(sanitizeDurationMs(-0.001)).toBeNull();
+            expect(sanitizeDurationMs(Number.NaN)).toBeNull();
+            expect(sanitizeDurationMs(0)).toBe(0);
+            expect(sanitizeDurationMs(0.30075)).toBe(301);
+
+            const spline = fritschCarlsonPath([{ x: 0, y: 80 }, { x: 40, y: 20 }, { x: 80, y: 20 }, { x: 120, y: 10 }], 90);
+            expect(spline.line).toContain('M 0.0 80.0 C');
+            expect(spline.area).toContain('Z');
+            const segs = layoutGappedSvgSegments([{ weight: 50, strokeW: 0.6 }, { weight: 50, strokeW: 0.6 }], 200, 1.5);
+            expect(segs).toHaveLength(2);
+            expect(segs[1].x - (segs[0].x + segs[0].w)).toBeGreaterThanOrEqual(1.6);
+        });
+
+        it('renders Tab 2 Requests with <= 60 mounted DOM rows for 2,600+ calls, filter-connected KPIs, 7-metric chart, narrow folding, and OWASP CSV export', () => {
+            const rows: RequestLedgerRow[] = Array.from({ length: 2600 }, (_, i) => ({
+                id: `#${2600 - i}`,
+                callKey: `call-${2600 - i}`,
+                timestampIso: new Date(NOW - i * 15_000).toISOString(),
+                ageMin: (i * 15) / 60,
+                source: i % 3 === 0 ? 'app' : i % 3 === 1 ? 'ide' : 'cli',
+                workspace: i === 0 ? '=EVIL_WS' : '/Users/alice/project-alpha',
+                sessionId: `sess-${(i % 9) + 1}`,
+                sessionHandle: `s:${(i % 9) + 1}`,
+                sessionTitle: i === 0 ? '＠Secret Payroll Formula' : `Feature Sprint ${(i % 9) + 1}`,
+                sessionAlias: `Session #${(i % 9) + 1}`,
+                isOrchestrator: i % 10 === 0,
+                model: i % 2 === 0 ? 'claude-sonnet-4-6' : 'gemini-3.1-pro-high',
+                uncachedInput: 4000 + (i % 500),
+                cacheReadTokens: i % 7 === 0 ? 0 : 16_000,
+                cacheCreation5mTokens: i % 7 === 0 ? 8000 : 0,
+                outputTokens: 600,
+                thinkingTokens: 200,
+                ttftSeconds: i % 25 === 0 ? 4.8 : 0.85,
+                streamingSeconds: 2.5,
+                idleSeconds: 12,
+                toolGapSeconds: 0.4,
+                contextDeltaTokens: i % 15 === 0 ? -12_000 : 2400,
+                rewound: i % 40 === 0,
+                compacted: i % 15 === 0,
+                status: i % 50 === 0 ? 'failed' : i % 30 === 0 ? 'retried' : 'ok',
+                toolCategory: i % 2 === 0 ? 'read' : 'exec',
+                costUsdWithCache: 0.025,
+                costUsdWithoutCache: 0.06,
+            }));
+
+            const slice = computeVirtualRowsSlice(rows.length, 3500);
+            expect(slice.mountedDataRows).toBeLessThanOrEqual(36);
+            expect(slice.totalDomRows).toBeLessThanOrEqual(60);
+
+            const html = buildRequestsTabContent(rows, {
+                metric: 'speed',
+                chartStyle: 'bar',
+                leaderDim: 'agent',
+                payloadOpen: true,
+                orchSplitOpen: true,
+                privacyMasked: true,
+                usePatterns: true,
+            });
+            expect(html).toContain('id="slot-activity"');
+            expect(html).toContain('id="req-ledger-heading"');
+            expect(html).toContain('id="togglePayloadBtn"');
+            expect(html).toContain('id="toggleOrchSplitBtn"');
+            expect(html).toContain('max-width:272px');
+            expect(html).not.toContain('Secret Payroll Formula');
+            expect(html).not.toContain('blur(4px)');
+            expect(html).not.toMatch(/(?<![a-z-])title="/);
+
+            const mountedTrCount = (html.match(/<tr\b/g) || []).length;
+            // 1 thead <tr> + <= 38 tbody <tr> = <= 39 <= 60 total <tr> elements
+            expect(mountedTrCount).toBeLessThanOrEqual(60);
+
+            // Narrow (<720px) keeps In (All) whole prompt and folds TTFT inline under Speed
+            const narrowVirt = renderRequestsVirtualRowsHtml(rows.slice(0, 5), { viewportWidthPx: 480 });
+            expect(narrowVirt.tbodyHtml).toContain('data-in-all="1"');
+            expect(narrowVirt.tbodyHtml).toContain('data-all="12000"');
+            expect(narrowVirt.tbodyHtml).toContain('data-all="20001"');
+            expect(narrowVirt.tbodyHtml).toContain('data-ttft-inline="1"');
+
+            // 0-match filter: honest 0 / $0.00; zero-evidence: '—'; unpriced: 'Unpriced' (never fake $0.00)
+            const zeroSum = summarizeFilteredRequests([], rows.length);
+            expect(zeroSum.count).toBe(0);
+            expect(zeroSum.totalTok).toBe(0);
+            const zeroHtml = buildRequestsTabContent(rows, { filter: { searchQuery: '__no_such_request__' } });
+            expect(zeroHtml).toContain('id="reqResetFiltersBtn"');
+            expect(zeroHtml).toContain('$0.00');
+
+            const noEvidenceRow: RequestLedgerRow = {
+                id: '#E0',
+                model: 'claude-sonnet-4-6',
+                uncachedInput: 0,
+                cacheReadTokens: 0,
+                outputTokens: 0,
+                costUsdWithCache: null,
+            };
+            const noEvSum = summarizeFilteredRequests([noEvidenceRow], 1);
+            expect(noEvSum.noEvidenceOnly).toBe(true);
+            expect(noEvSum.pricedSpendUsd).toBeNull();
+
+            const unpricedRow: RequestLedgerRow = {
+                id: '#U1',
+                model: 'custom-unpriced-v9',
+                uncachedInput: 5000,
+                outputTokens: 500,
+                tariff: null,
+                costUsdWithCache: null,
+                isPriceableUnpriced: true,
+            };
+            const unpricedHtml = buildRequestsTabContent([unpricedRow]);
+            expect(unpricedHtml).toMatch(/Unpriced|待设单价/);
+
+            // 7-metric chart: bar width <= 30px, post-stroke gap >= 1px, non-additive median bar + ticks, Fritsch-Carlson line
+            for (const metric of ['tokens', 'cost', 'requests', 'speed', 'ttft', 'ctxDelta', 'cache'] as const) {
+                const barSvg = buildRequestsChartSvg(rows.slice(0, 60), { metric, chartStyle: 'bar', hostWidthPx: 620 });
+                const widths = Array.from(barSvg.matchAll(/data-bar-bucket="\d+"[^>]*width="([0-9.]+)"/g)).map((m) => Number(m[1]));
+                for (const w of widths) {
+                    expect(w).toBeLessThanOrEqual(30);
+                }
+                if (metric === 'speed' || metric === 'ttft' || metric === 'cache') {
+                    expect(barSvg).toContain('data-req-median-bar=');
+                    expect(barSvg).toContain('data-req-median-tick=');
+                }
+                const lineSvg = buildRequestsChartSvg(rows.slice(0, 60), { metric, chartStyle: 'line', hostWidthPx: 620 });
+                expect(lineSvg).toContain('fill-opacity="0.15"');
+            }
+
+            // Opaque lent filter handle + dynamic privacy-masked label + full 2,600-row CSV export
+            const lbHtml = buildRequestsLeaderboardHtml(rows, { leaderDim: 'agent', privacyMasked: false });
+            expect(lbHtml).toContain('data-lb-pick="s:1"');
+            expect(resolveLentFilterLabel({ dim: 'agent', value: 's:1' }, rows, { privacyMasked: true })).toBe('Session #1');
+
+            const csvOut = buildRequestsExportCsv(filterAndSortRequests(rows), { privacyMasked: false });
+            expect(csvOut.rowCount).toBe(2600);
+            expect(csvOut.csv.split('\n')).toHaveLength(2601);
+            expect(csvOut.csv).toContain('"\'=EVIL_WS"');
+            expect(csvOut.csv).toContain('"\'＠Secret Payroll Formula"');
+
+            const maskedCsv = buildRequestsExportCsv(rows.slice(0, 3), { privacyMasked: true });
+            expect(maskedCsv.csv).not.toContain('Secret Payroll Formula');
+            expect(maskedCsv.csv).toContain('<workspace-1>');
+        });
+
+        it('drives browser Requests virtualizer controller with opaque lent filters and instant privacy purge', () => {
+            const tbody = {
+                innerHTML: '',
+                querySelector: () => null,
+                querySelectorAll: (sel: string) => (sel === 'tr' ? (tbody.innerHTML.match(/<tr\b/g) || []) : []),
+            };
+            const readout = { textContent: '', setAttribute: () => {} };
+            const container = {
+                clientWidth: 960,
+                addEventListener: () => {},
+                removeEventListener: () => {},
+                querySelector: (sel: string) => {
+                    if (sel === '#reqListBody') { return tbody; }
+                    if (sel === '#reqVirtualReadout' || sel === '#reqCountReadout') { return readout; }
+                    return null;
+                },
+            } as unknown as HTMLElement;
+
+            const sampleRows: RequestLedgerRow[] = Array.from({ length: 120 }, (_, i) => ({
+                id: `#${120 - i}`,
+                sessionId: i % 2 === 0 ? 'alpha' : 'beta',
+                sessionHandle: i % 2 === 0 ? 's:1' : 's:2',
+                sessionTitle: i % 2 === 0 ? 'Sensitive Alpha' : 'Sensitive Beta',
+                sessionAlias: i % 2 === 0 ? 'Session #1' : 'Session #2',
+                model: 'claude-sonnet-4-6',
+                uncachedInput: 2000,
+                outputTokens: 400,
+                costUsdWithCache: 0.01,
+            }));
+
+            const ctrl = mountRequestsVirtualizer({ container, initialRows: sampleRows, privacyMasked: false });
+            expect(ctrl.getMountedRowCount()).toBeLessThanOrEqual(60);
+            expect(tbody.innerHTML).toContain('Sensitive Alpha');
+
+            ctrl.setLentFilter({ dim: 'agent', value: 's:1' });
+            expect(ctrl.getFilteredRows()).toHaveLength(60);
+
+            ctrl.setPrivacyMasked(true);
+            expect(tbody.innerHTML).not.toContain('Sensitive Alpha');
+            expect(tbody.innerHTML).toContain('Session #1');
+            expect(ctrl.exportFullCsv().rowCount).toBe(60);
+            ctrl.dispose();
+        });
+
+        it('enforces Drawer 1 5-stage conserved Waterfall invariants (CC-24: safe-int ms, 0/0 vs missing stream, 0-width 0ms, concurrent_overlap)', () => {
+            // 300.75ms conserved integer split (thinking + decode === totalStreamingMs) + 0ms tool gap -> 0% width
+            const conserved = computeRequestWaterfall({
+                id: '#WF1',
+                model: 'claude-opus-4-6-thinking',
+                uncachedInput: 4000,
+                cacheReadTokens: 12_000,
+                outputTokens: 400,
+                thinkingTokens: 400,
+                idleSeconds: 5.0,
+                ttftSeconds: 0.5,
+                streamingSeconds: 0.30075,
+                toolGapSeconds: 0,
+                turnIndex: 2,
+            });
+            expect(conserved.totalStreamingMs).toBe(301);
+            expect((conserved.thinkingMsEst ?? 0) + (conserved.decodeMsEst ?? 0)).toBe(301);
+            expect(conserved.stages[4].durationMs).toBe(0);
+            expect(conserved.stages[4].barWidthPct).toBe(0);
+
+            const drawerHtml = buildRequestWaterfallDrawerHtml({
+                id: '#WF1',
+                model: 'claude-opus-4-6-thinking',
+                sessionTitle: 'Private Roadmap',
+                sessionAlias: 'Session #2',
+                uncachedInput: 4000,
+                cacheReadTokens: 12_000,
+                outputTokens: 400,
+                thinkingTokens: 400,
+                idleSeconds: -1.4, // concurrent_overlap
+                ttftSeconds: 0.5,
+                streamingSeconds: 0.30075,
+                toolGapSeconds: 0,
+                turnIndex: 2,
+            }, { privacyMasked: true });
+            expect(drawerHtml).toContain('data-gap-unavailable-reason="concurrent_overlap"');
+            expect(drawerHtml).toContain('id="wfJumpTurnKBtn"');
+            expect(drawerHtml).toContain('id="wfJumpCtxBtn"');
+            expect(drawerHtml).not.toContain('Private Roadmap');
+            expect(drawerHtml).not.toMatch(/(?<![a-z-])title="/);
+            // Stage 5 has 0ms -> data-wf-width="0.0" and zero .wf-stage-fill child inside stage 5
+            expect(drawerHtml).toMatch(/data-wf-stage="tool_gap_est"[\s\S]*?data-wf-width="0\.0"><\/div>/);
+
+            // 0/0 tokens with missing stream -> thinkingMsEst = 0
+            const zeroTokMissingStream = computeRequestWaterfall({
+                id: '#WF2',
+                model: 'gemini-3.1-pro-high',
+                outputTokens: 0,
+                thinkingTokens: 0,
+                streamingSeconds: null,
+                ttftSeconds: 0.4,
+            });
+            expect(zeroTokMissingStream.thinkingMsEst).toBe(0);
+
+            // Positive tokens with invalid/overflow stream (1e308s / -0.001s / NaN) -> null (never fake 0ms!)
+            const overflowStream = computeRequestWaterfall({
+                id: '#WF3',
+                model: 'gemini-3.1-pro-high',
+                outputTokens: 250,
+                thinkingTokens: 100,
+                ttftSeconds: -0.001,
+                streamingSeconds: 1e308,
+            });
+            expect(overflowStream.ttftMs).toBeNull();
+            expect(overflowStream.totalStreamingMs).toBeNull();
+            expect(overflowStream.thinkingMsEst).toBeNull();
+            expect(overflowStream.decodeMsEst).toBeNull();
+        });
+
+        it('computes Tab 3 Sessions depth-16 fork-deduped Roll-up vs single-window Context %, killed-worker persistence, 1:1 sparkline, Drawer 2, and Activity Bento', () => {
+            expect(MAX_SESSION_TREE_DEPTH).toBe(16);
+
+            // Build a 16-level deep tree with a forked child sharing 2 inherited calls + a killed worker
+            const chain: SessionTreeNode[] = [];
+            for (let d = 0; d <= 16; d++) {
+                const id = `node-${d}`;
+                const parentId = d === 0 ? null : `node-${d - 1}`;
+                const sharedPrefix = d === 1
+                    ? [
+                        { fingerprint: 'fp-root-0', costUsd: 0.10, tokens: 10_000 },
+                        { fingerprint: 'fp-root-1', costUsd: 0.10, tokens: 10_000 },
+                    ]
+                    : [];
+                chain.push({
+                    id,
+                    parentId,
+                    forkSourceId: d === 1 ? 'node-0' : null,
+                    title: `Worker Depth ${d}`,
+                    workerState: d === 2 ? 'killed' : d === 0 ? 'root' : 'waiting',
+                    usedK: 200,
+                    capK: 1000,
+                    calls: d === 0
+                        ? [
+                            { fingerprint: 'fp-root-0', costUsd: 0.10, tokens: 10_000 },
+                            { fingerprint: 'fp-root-1', costUsd: 0.10, tokens: 10_000 },
+                        ]
+                        : [...sharedPrefix, { fingerprint: `fp-own-${d}`, costUsd: 0.05, tokens: 5000 }],
+                    turns: [
+                        { step: 1, tsMs: 1_000_000, ctxK: 120, deltaK: 120, costUsd: 0.05, tools: [{ name: 'read_file', category: 'read', ms: 42 }] },
+                        { step: 2, tsMs: 1_120_000, ctxK: 80, deltaK: -40, compacted: true, costUsd: 0.05, tools: [{ name: 'run_command', category: 'exec', ms: 310 }] },
+                        { step: 3, tsMs: 2_000_000, ctxK: 70, deltaK: -10, rewound: true, costUsd: 0.02, tools: [] }, // >=5m gap ignored by focus timer!
+                    ],
+                });
+            }
+
+            const rollup = rollupSessionSubtreeMetrics('node-0', chain);
+            expect(rollup.maxObservedDepth).toBe(16);
+            expect(rollup.killedWorkerCount).toBe(1);
+            // 2 root calls + 16 unique descendant calls (the 2 inherited prefix calls on node-1 are deduplicated!)
+            expect(rollup.calls).toBe(18);
+            expect(rollup.costUsd).toBeCloseTo(0.20 + 16 * 0.05, 5);
+            // Context % remains strictly root's own single window (200 / 1000 = 20%), never summed across children
+            expect(rollup.singleWindowOnly).toBe(true);
+            expect(rollup.windowFillPct).toBe(20);
+
+            // Unproven fork without call sequence or inherited proof sets isPartialRollup = true
+            const partialRollup = rollupSessionSubtreeMetrics('p-root', [
+                { id: 'p-root', title: 'Root', calls: 4, selfCostUsd: 0.4, billedTokensK: 40, usedK: 100, capK: 500 },
+                { id: 'p-fork', parentId: 'p-root', forkSourceId: 'p-root', title: 'Fork', calls: 5, selfCostUsd: 0.5, billedTokensK: 50 },
+            ]);
+            expect(partialRollup.isPartialRollup).toBe(true);
+
+            // 1:1 turn staircase sparkline + Drawer 2 + Tree HTML
+            const spark = buildSessionStaircaseSparklineSvg(chain[0]);
+            expect((spark.match(/<circle\b/g) || [])).toHaveLength(3);
+            expect(spark).toContain('data-spark-marker="compaction"');
+            expect(spark).toContain('data-spark-marker="rewind"');
+
+            const drawer2 = buildTurnTrajectoryDrawerHtml(chain[0], 1, { privacyMasked: true, rollupMetrics: rollup });
+            expect(drawer2).toContain('data-turn-self-vs-rollup="true"');
+            expect(drawer2).toContain('310 ms');
+            expect(drawer2).toContain('id="turnOpenCtxBtn"');
+            expect(drawer2).not.toContain('Worker Depth 0');
+            expect(drawer2).not.toMatch(/(?<![a-z-])title="/);
+
+            const treeHtml = buildSessionsV2TreeHtml(chain.slice(0, 4), { billingBasis: 'rollup', privacyMasked: true });
+            expect(treeHtml).not.toContain('Worker Depth 0');
+            expect(treeHtml).not.toMatch(/(?<![a-z-])title="/);
+
+            // Activity Bento: <5m focus timer ignores >=5m pause and negative clock skew
+            const focus = computeActiveFocusDurationMs([
+                chain[0],
+                {
+                    id: 'skew-sess',
+                    title: 'Clock Skew',
+                    turns: [
+                        { step: 1, tsMs: 500_000, ctxK: 10 },
+                        { step: 2, tsMs: 400_000, ctxK: 20 }, // negative skew ignored
+                    ],
+                },
+            ]);
+            // Only the 120,000ms (<5m) gap between Turn 1 and Turn 2 of chain[0] counts
+            expect(focus.totalFocusMs).toBe(120_000);
+
+            // 3-mode 6-bin depth histogram sums strictly to N
+            const hist = computeSessionDepthHistogram(chain.slice(0, 5));
+            for (const mode of ['messages', 'length', 'tools'] as const) {
+                expect(hist[mode].vals.reduce((a, b) => a + b, 0)).toBe(5);
+            }
+
+            // realPath skill deduplication + 9-category Tool Mix + span-adaptive trend (<=100d, 101-371d, >371d)
+            const skills = dedupeLoadedSkills([
+                { slug: 'smart-search', realPath: '/Users/a/.agents/skills/smart-search/SKILL.md', calls: 4, tokensK: 8 },
+                { slug: 'smart-search-symlink', realPath: '/Users/a/.agents/skills/smart-search/SKILL.md', calls: 3, tokensK: 9 },
+            ]);
+            expect(skills).toHaveLength(1);
+            expect(skills[0].calls).toBe(7);
+
+            const toolMix = computeToolMixStats(chain.slice(0, 3));
+            expect(toolMix.categories).toHaveLength(9);
+            expect(toolMix.totalCalls).toBe(6);
+
+            const trend90 = buildSpanAdaptiveActivityTrendHtml(chain.slice(0, 2), { activitySpan: '90d', anchorDate: '2026-11-23' });
+            const trend371 = buildSpanAdaptiveActivityTrendHtml(chain.slice(0, 2), { activitySpan: '371d', anchorDate: '2026-11-23', a11yPatternOverlay: true });
+            const trend540 = buildSpanAdaptiveActivityTrendHtml(chain.slice(0, 2), { activitySpan: '540d', anchorDate: '2026-11-23' });
+            expect(trend90).toContain('data-trend-mode="daily-bars"');
+            expect(trend371).toContain('data-trend-mode="calendar-heatmap"');
+            expect(trend540).toContain('data-trend-mode="weekly-bars"');
+
+            const bentoHtml = buildSessionsActivityBentoHtml(chain.slice(0, 3), {
+                anchorDate: '2026-11-23',
+                a11yPatternOverlay: true,
+                loadedSkills: skills,
+            });
+            expect(bentoHtml).toContain('data-bento-kpi-grid="6"');
+            expect(bentoHtml).toContain('aria-label="Monday"');
+            expect(bentoHtml).not.toMatch(/(?<![a-z-])title="/);
+        });
+
+        it('renders Tab 5 Monday-aligned 53–54-column 371-day quartile heatmap across all 7 start weekdays and guards Calendar CSV export', () => {
+            const days = new Map<string, { totalTokens: number; calls: number; costUsd: number }>([
+                ['2026-11-20', { totalTokens: 25_000, calls: 4, costUsd: 0.45 }],
+                ['2026-11-21', { totalTokens: 80_000, calls: 9, costUsd: 1.25 }],
+                ['2026-11-22', { totalTokens: 190_000, calls: 15, costUsd: 3.10 }],
+                ['2026-11-23', { totalTokens: 420_000, calls: 28, costUsd: 7.80 }],
+            ]);
+
+            // Test 7 consecutive anchor dates so start-day weekday covers all 0..6 (Mon..Sun):
+            // 371 = 53 * 7, so leadPadCount === 0 (Monday start) -> 53 columns & 0 pads;
+            // leadPadCount in 1..6 (Tue..Sun start) -> 54 columns & leadPad + trailPad === 7.
+            const observedCols = new Set<number>();
+            for (let offset = 0; offset < 7; offset++) {
+                const anchor = new Date(2026, 10, 16 + offset);
+                const grid = buildRolling371HeatmapGrid(anchor, days, 'tokens');
+                expect(grid.totalCivilDays).toBe(371);
+                observedCols.add(grid.weekColumns);
+                if (grid.leadPadCount === 0) {
+                    expect(grid.weekColumns).toBe(53);
+                    expect(grid.trailPadCount).toBe(0);
+                } else {
+                    expect(grid.weekColumns).toBe(54);
+                    expect(grid.leadPadCount + grid.trailPadCount).toBe(7);
+                }
+            }
+            expect(observedCols.has(53)).toBe(true);
+            expect(observedCols.has(54)).toBe(true);
+
+            // Render HTML for a 54-column window with +CB patterns active
+            const hmHtml = buildRolling371HeatmapSectionHtml(days, '2026-11-24', {
+                metric: 'cost',
+                language: 'en',
+                a11yPatternOverlay: true,
+                unpricedModelCount: 2,
+            });
+            expect(hmHtml).toContain('data-rolling-371="true"');
+            expect(hmHtml).toContain('id="usageConclCtaBtn"');
+            expect((hmHtml.match(/data-heat-idx="\d+"/g) || [])).toHaveLength(371);
+            // Partial-week blank pads have aria-hidden="true" and zero tabindex
+            const padMatches = hmHtml.match(/<div aria-hidden="true" data-heat-pad="1"[^>]*>/g) || [];
+            expect(padMatches.length).toBe(7);
+            for (const padTag of padMatches) {
+                expect(padTag).not.toContain('tabindex');
+            }
+            // Full weekday ARIA & polarity-neutral legend (never "darker = more active")
+            for (const wd of ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']) {
+                expect(hmHtml).toContain(`aria-label="${wd}"`);
+            }
+            expect(hmHtml).toContain('Less');
+            expect(hmHtml).toContain('More');
+            expect(hmHtml.toLowerCase()).not.toContain('darker');
+            expect(hmHtml).toContain('url(#acm-pat-');
+            expect(hmHtml).not.toMatch(/(?<![a-z-])title="/);
+
+            // Usage & Cost CSV export uses shared escapeCsvCell on dangerous model identifiers
+            const exp = buildCalendarExportData(undefined, 2026, 11, {
+                now: new Date('2026-11-23T12:00:00Z'),
+                cliDays: [{
+                    date: '2026-11-23',
+                    calls: 2,
+                    inputTokens: 1000,
+                    outputTokens: 500,
+                    thinkingTokens: 0,
+                    cacheReadTokens: 0,
+                    cacheCreationTokens: 0,
+                    totalTokens: 1500,
+                    costUsd: 0.05,
+                    models: { '＝evil-model': { calls: 2, inputTokens: 1000, outputTokens: 500, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 1500, costUsd: 0.05 } },
+                }] as never,
+            });
+            expect(exp.csv).toContain('"\'＝evil-model:1500"');
+        });
+
+        it('enforces Tab 7 Settings v2 ring presets (26/28/30/32px), launcher OS hints, 8-state theme/+CB controls, and backup consent stripping', () => {
+            expect(COMPOSER_RING_SIZE_PX_MAP).toEqual({
+                compact: 26,
+                normal: 28,
+                large: 30,
+                xlarge: 32,
+            });
+
+            const stgMacHtml = buildSettingsContent(undefined, undefined, undefined, {
+                surface: 'app-sidecar',
+                settings: {
+                    composerRingSize: 'large',
+                    themeMode: 'auto',
+                    autoThemePair: 'paper-ink',
+                    a11yPatternOverlay: true,
+                    copyRegister: 'plain',
+                },
+                cdpStatus: {
+                    launcherStatus: { platform: 'darwin', installed: false, launcherPath: '/Applications/Antigravity (CDP).app' },
+                } as unknown as CdpStatus,
+            });
+            expect(stgMacHtml).toContain('id="composerRingSizeSelect"');
+            expect(stgMacHtml).toContain('26px');
+            expect(stgMacHtml).toContain('28px');
+            expect(stgMacHtml).toContain('30px');
+            expect(stgMacHtml).toContain('32px');
+            expect(stgMacHtml).toContain('Antigravity 悬浮增强启动器');
+            expect(stgMacHtml).toContain('Cancel');
+            expect(stgMacHtml).not.toMatch(/(?<![a-z-])title="/);
+
+            const stgWinHtml = buildSettingsContent(undefined, undefined, undefined, {
+                surface: 'app-sidecar',
+                cdpStatus: {
+                    launcherStatus: { platform: 'win32', installed: false, launcherPath: 'C:\\Users\\a\\Desktop\\Antigravity (CDP).lnk' },
+                } as unknown as CdpStatus,
+            });
+            expect(stgWinHtml).toMatch(/system tray|系统托盘/);
+
+            const stgLinuxHtml = buildSettingsContent(undefined, undefined, undefined, {
+                surface: 'app-sidecar',
+                cdpStatus: {
+                    launcherStatus: { platform: 'linux', installed: false, launcherPath: '~/.local/share/applications/antigravity-cdp.desktop' },
+                } as unknown as CdpStatus,
+            });
+            expect(stgLinuxHtml).toContain('StartupWMClass=Antigravity');
+            expect(stgLinuxHtml).toMatch(/Snap|Flatpak|AppImage/);
+
+            const stripped = sanitizePortableSettingsBackup({
+                displayCurrency: 'CAD',
+                themeMode: 'paper',
+                appTopBarEnabled: true,
+                appComposerRingEnabled: true,
+                cdpTopBarDensity: 'full',
+                cdpOverlayFontSize: 'large',
+                cdpOverlayHighContrast: true,
+                cdpOverlayAutoAttach: true,
+            });
+            expect(stripped.sanitized).toEqual({
+                displayCurrency: 'CAD',
+                themeMode: 'paper',
+            });
+            expect(stripped.strippedKeys.sort()).toEqual([
+                'appComposerRingEnabled',
+                'appTopBarEnabled',
+                'cdpOverlayAutoAttach',
+                'cdpOverlayFontSize',
+                'cdpOverlayHighContrast',
+                'cdpTopBarDensity',
+            ]);
         });
     });
 });

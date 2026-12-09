@@ -7,15 +7,19 @@ import {
     it,
 } from 'vitest';
 import {
+    getAvailableImageModelSpecs,
     getContextLimit,
     getModelBaseName,
     getModelDisplayName,
     getModelSpecs,
     getQuotaPoolKey,
     guessContextLimitSpec,
+    isImageGenerationModel,
+    KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS,
     type ModelConfig,
     type ModelSpec,
     normalizeModelDisplayName,
+    normalizeZeroDayModelDisplayName,
     registerResponseModelAlias,
     resolveModelId,
     setAvailableImageModelIds,
@@ -23,6 +27,7 @@ import {
     updateModelDisplayNames,
     updateModelSpec,
 } from '../src/models';
+import { inferZeroDayModelFamily } from '../src/core/model-catalog-sync';
 import {
     calculateCosts,
     costFromTokens,
@@ -231,6 +236,7 @@ describe('[models-registry]', () => {
                 'MODEL_PLACEHOLDER_M35',
                 'MODEL_PLACEHOLDER_M26',
                 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM',
+                'MODEL_PLACEHOLDER_M470',
                 'MODEL_PLACEHOLDER_M21',
                 'MODEL_PLACEHOLDER_M133',
             ]);
@@ -823,8 +829,8 @@ describe('[claude-55]', () => {
                 expect(findPricing(key), key).toBe(expected);
             }
             expect(expected).toEqual(model.family === 'Opus'
-                ? { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5, thinking: 20 }
-                : { input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50, thinking: 10 });
+                ? { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5, cacheWrite5m: 5, cacheWrite1h: 8, thinking: 20 }
+                : { input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50, cacheWrite5m: 2.50, cacheWrite1h: 4, thinking: 10 });
         });
 
         it('supports xhigh variant suffix on Claude 5.5 without leaking malformed names', () => {
@@ -1748,6 +1754,63 @@ describe('[hydrogen-ui]', () => {
             expect(html).not.toContain('<img');
             expect(html).toContain('&lt;img');
             expect(html).toContain('gemini-4-hydrogen-xhigh');
+        });
+    });
+
+    describe('Nano Banana 3 (MODEL_PLACEHOLDER_M470) & exact image model allowlist', () => {
+        afterEach(() => {
+            setAvailableImageModelIds([]);
+        });
+
+        it('registers Nano Banana 3 (M470) ahead of M21 with 131072/65536 limits and isolated image pool', () => {
+            expect(resolveModelId('gemini-nano-banana-3')).toBe('MODEL_PLACEHOLDER_M470');
+            expect(resolveModelId('Nano Banana 3')).toBe('MODEL_PLACEHOLDER_M470');
+            expect(resolveModelId('gemini-3.1-flash-image-preview')).toBe('MODEL_PLACEHOLDER_M21');
+            expect(getModelDisplayName('MODEL_PLACEHOLDER_M470')).toBe('Nano Banana 3');
+            expect(getQuotaPoolKey('MODEL_PLACEHOLDER_M470')).toBe('image:MODEL_PLACEHOLDER_M470');
+            expect(getContextLimit('MODEL_PLACEHOLDER_M470')).toBe(131_072);
+            expect(guessContextLimitSpec('gemini-nano-banana-3')).toEqual({
+                cpLimit: 0,
+                cpThreshold: 0,
+                maxTokens: 131_072,
+                supportsThinking: false,
+            });
+
+            const specs = getModelSpecs();
+            const m470Idx = specs.findIndex(s => s.placeholderId === 'MODEL_PLACEHOLDER_M470');
+            const m21Idx = specs.findIndex(s => s.placeholderId === 'MODEL_PLACEHOLDER_M21');
+            expect(m470Idx).toBeGreaterThan(-1);
+            expect(m21Idx).toBeGreaterThan(m470Idx);
+            expect(specs[m470Idx]).toMatchObject({
+                placeholderId: 'MODEL_PLACEHOLDER_M470',
+                modelId: 'gemini-nano-banana-3',
+                displayName: 'Nano Banana 3',
+                maxTokens: 131_072,
+                maxOutputTokens: 65_536,
+                isImageGeneration: true,
+                thinkingCapabilityReported: false,
+            });
+
+            setAvailableImageModelIds(['gemini-nano-banana-3', 'gemini-3.1-flash-image']);
+            expect(getAvailableImageModelSpecs().map(s => s.placeholderId)).toEqual([
+                'MODEL_PLACEHOLDER_M470',
+                'MODEL_PLACEHOLDER_M21',
+            ]);
+        });
+
+        it('matches KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS without false-positive substring image matching', () => {
+            for (const [slug, expectedLabel] of Object.entries(KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS)) {
+                expect(isImageGenerationModel(slug)).toBe(true);
+                expect(getQuotaPoolKey(slug)).toBe(`image:${resolveModelId(slug) || slug}`);
+                expect(normalizeModelDisplayName(slug)).toBe(expectedLabel);
+            }
+            // Text/vision models containing substring "image" MUST NOT be misclassified as image-generation models!
+            expect(isImageGenerationModel('gemini-4-image-understanding')).toBe(false);
+            expect(isImageGenerationModel('claude-vision-image-reader')).toBe(false);
+
+            // Zero-day brand & family inference
+            expect(normalizeZeroDayModelDisplayName('gemini-nano-banana-4')).toContain('Banana');
+            expect(inferZeroDayModelFamily('gemini-4-flash-image')).toBe('image');
         });
     });
 });

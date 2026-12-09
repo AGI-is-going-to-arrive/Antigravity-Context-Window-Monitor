@@ -14,9 +14,12 @@ export const CascadeStatus = {
 } as const;
 
 // ─── Image Generation Detection ───────────────────────────────────────────────
-// Keywords used to detect image generation steps (by step type or model name).
+// Legacy constants retained for backward compatibility; production detection uses
+// typed step checks (`isImageGenStep`) and exact catalog allowlists (`isImageGenerationModel`).
 
+/** @deprecated Superseded by typed `isImageGenStep` checks in `src/tracker.ts`. */
 export const IMAGE_GEN_STEP_KEYWORDS = ['IMAGE', 'GENERATE'] as const;
+/** @deprecated Superseded by exact catalog allowlists in `isImageGenerationModel` (`src/models.ts`). */
 export const IMAGE_GEN_MODEL_KEYWORDS = ['nano', 'banana', 'image'] as const;
 
 // ─── Token Estimation Constants ──────────────────────────────────────────────

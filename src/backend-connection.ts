@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { beginPollDiscovery } from './core/poll-coordinator';
 import {
     discoverLanguageServer,
     type DiscoverLanguageServerOptions,
@@ -126,19 +127,20 @@ export function discoverCurrentLanguageServer(
  * strict built-in extension hint affinity.
  */
 export function discoverPreferredBackend(
-    options: Omit<DiscoverLanguageServerOptions, 'hint'> = {},
+    options: Omit<DiscoverLanguageServerOptions, 'hint'> & { supportDir?: string } = {},
 ): Promise<LSInfo | null> {
+    const complete = beginPollDiscovery(options.signal, options.supportDir);
     if (options.preferredSurface === 'app') {
-        return discoverLanguageServer({ ...options, preferredSurface: 'app' });
+        return discoverLanguageServer({ ...options, preferredSurface: 'app' }).then(complete);
     }
     const hint = getActiveBackendHint();
     if (hint === null) {
         options.log?.('Current IDE backend is starting or restarting; waiting without selecting another instance');
-        return Promise.resolve(null);
+        return Promise.resolve(complete(null));
     }
     return discoverLanguageServer({
         ...options,
         preferredSurface: options.preferredSurface ?? 'ide',
         hint,
-    });
+    }).then(complete);
 }

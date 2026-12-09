@@ -5,8 +5,62 @@
 // IDLE: waiting for first usage detection
 // TRACKING: recording snapshots until cycle ends (resetTime passes or shifts)
 
-import { getQuotaPoolKey, ModelConfig } from './models';
+import { getQuotaPoolKey, ModelConfig, type QuotaInfo } from './models';
 import type { StateBucket } from './durable-state';
+import { parseStrictResetTimestamp } from './tracker';
+
+export type CachedModelConfig = Omit<ModelConfig, 'quotaInfo'> & {
+    quotaInfo?: { resetTime: string; remainingFraction?: number };
+};
+
+export function isKnownQuotaFraction(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+export function quotaResetTime(raw: string | undefined | null): string {
+    if (typeof raw !== 'string') { return ''; }
+    return parseStrictResetTimestamp(raw) === null ? '' : raw.trim().toUpperCase();
+}
+
+export function cachedQuotaConfigs(configs: readonly ModelConfig[]): CachedModelConfig[] {
+    return configs.map(({ quotaInfo, ...model }) => {
+        if (!quotaInfo) { return model; }
+        return {
+            ...model,
+            quotaInfo: {
+                resetTime: quotaResetTime(quotaInfo.resetTime),
+                ...(isKnownQuotaFraction(quotaInfo.remainingFraction)
+                    ? { remainingFraction: quotaInfo.remainingFraction }
+                    : {}),
+            },
+        };
+    });
+}
+
+/**
+ * Resolve a trackable quota fraction `[0, 1]` for `QuotaTracker`:
+ * - Explicit finite `[0, 1]` numbers are returned as-is.
+ * - `remainingFraction === undefined` on a present `quotaInfo` object means upstream LS omitted
+ *   the default float on an untouched 100% pool (`1.0`), provided `resetTime` is either omitted/empty
+ *   or a valid strict ISO reset timestamp.
+ * - Explicit `NaN`, out-of-range numbers, or malformed `resetTime` stay `null` (unknown) and are skipped.
+ */
+export function resolveTrackedQuotaFraction(quotaInfo: QuotaInfo | undefined): number | null {
+    if (!quotaInfo) { return null; }
+    if (isKnownQuotaFraction(quotaInfo.remainingFraction)) {
+        return quotaInfo.remainingFraction;
+    }
+    if (quotaInfo.remainingFraction === undefined) {
+        const rawReset = quotaInfo.resetTime;
+        if (rawReset === undefined || rawReset === null || (typeof rawReset === 'string' && rawReset.trim() === '')) {
+            return 1;
+        }
+        if (typeof rawReset === 'string' && parseStrictResetTimestamp(rawReset) !== null) {
+            return 1;
+        }
+    }
+    return null;
+}
 
 export type QuotaStateSource = StateBucket | { globalState: StateBucket };
 
@@ -137,7 +191,10 @@ export class QuotaTracker {
         // same moment, so resetTime equality alone is not sufficient.
         const poolByKey = new Map<string, ModelConfig[]>();
         for (const c of configs) {
-            const key = getQuotaPoolKey(c.model, c.quotaInfo?.resetTime);
+            const observedReset = resolveTrackedQuotaFraction(c.quotaInfo) !== null
+                ? quotaResetTime(c.quotaInfo?.resetTime)
+                : undefined;
+            const key = getQuotaPoolKey(c.model, observedReset);
             let pool = poolByKey.get(key);
             if (!pool) { pool = []; poolByKey.set(key, pool); }
             pool.push(c);
@@ -146,6 +203,7 @@ export class QuotaTracker {
         // (most usage evidence), then alphabetical label as tie-break.
         const poolSkip = new Set<string>();
         const poolLabelsForModel = new Map<string, string[]>();
+        const sharedReadings = new Map<string, QuotaInfo>();
         for (const pool of poolByKey.values()) {
             if (pool.length <= 1) { continue; }
             pool.sort((a, b) => {
@@ -163,14 +221,18 @@ export class QuotaTracker {
                     return aStart.localeCompare(bStart);
                 }
 
-                const fa = a.quotaInfo?.remainingFraction ?? 1;
-                const fb = b.quotaInfo?.remainingFraction ?? 1;
+                const fa = resolveTrackedQuotaFraction(a.quotaInfo) ?? Infinity;
+                const fb = resolveTrackedQuotaFraction(b.quotaInfo) ?? Infinity;
                 if (fa !== fb) { return fa - fb; } // lowest fraction first
                 return a.label.localeCompare(b.label);
             });
             // Collect all labels in this pool for the representative
             const allLabels = pool.map(c => c.label).sort();
             poolLabelsForModel.set(pool[0].model, allLabels);
+            if (resolveTrackedQuotaFraction(pool[0].quotaInfo) === null) {
+                const reading = pool.find(member => resolveTrackedQuotaFraction(member.quotaInfo) !== null)?.quotaInfo;
+                if (reading) { sharedReadings.set(pool[0].model, reading); }
+            }
             // First is representative; rest are skipped
             for (let i = 1; i < pool.length; i++) {
                 poolSkip.add(pool[i].model);
@@ -178,9 +240,11 @@ export class QuotaTracker {
         }
 
         for (const config of configs) {
-            if (!config.quotaInfo) { continue; }
-
             const modelId = config.model;
+            const quotaInfo = sharedReadings.get(modelId) ?? config.quotaInfo;
+            const fraction = resolveTrackedQuotaFraction(quotaInfo);
+            if (!quotaInfo || fraction === null) { continue; }
+            const resetTimeStr = quotaResetTime(quotaInfo.resetTime);
             const stateKey = `${emailPrefix}${modelId}`;
 
             // Skip non-representative pool members (same quota pool, different model)
@@ -188,14 +252,12 @@ export class QuotaTracker {
                 // Still update basic state so it stays in sync, but never enter tracking
                 const existing = this.modelStates.get(stateKey);
                 if (existing) {
-                    existing.lastFraction = config.quotaInfo.remainingFraction ?? 1;
-                    existing.lastResetTime = config.quotaInfo.resetTime || '';
+                    existing.lastFraction = fraction;
+                    existing.lastResetTime = resetTimeStr;
                 }
                 continue;
             }
 
-            // LS omits remainingFraction when quota is full (untouched) — default to 1
-            const fraction = config.quotaInfo.remainingFraction ?? 1;
             const percent = Math.round(fraction * 100);
 
             let ms = this.modelStates.get(stateKey);
@@ -204,17 +266,14 @@ export class QuotaTracker {
                     state: 'idle',
                     lastFraction: fraction,
                     last100Time: now,
-                    lastResetTime: config.quotaInfo.resetTime || '',
+                    lastResetTime: resetTimeStr,
                     currentSession: null,
-                    baselineResetTime: config.quotaInfo.resetTime || '',
+                    baselineResetTime: resetTimeStr,
                     idleSince: now,
                     knownWindowMs: 0,
                 };
                 this.modelStates.set(stateKey, ms);
             }
-
-            // Current API resetTime for this model
-            const resetTimeStr = config.quotaInfo.resetTime || '';
 
             // Migrate legacy state: old globalState lacks lastResetTime
             if (!ms.lastResetTime && ms.lastResetTime !== '') {
@@ -653,14 +712,15 @@ export class QuotaTracker {
     }
 
     private restore(): void {
-        this.history = this.state.get<QuotaSession[]>(STORAGE_KEY, []);
+        this.history = structuredClone(this.state.get<QuotaSession[]>(STORAGE_KEY, []));
         this.maxHistory = this.state.get<number>(MAX_HISTORY_KEY, DEFAULT_MAX_HISTORY);
         this.enabled = this.state.get<boolean>(ENABLED_KEY, true);
 
         const activeState = this.state.get<Record<string, ModelState> | undefined>(ACTIVE_KEY, undefined);
         if (activeState) {
             const now = new Date().toISOString();
-            for (const [modelId, ms] of Object.entries(activeState)) {
+            for (const [modelId, saved] of Object.entries(activeState)) {
+                const ms = structuredClone(saved);
                 // Backfill fields added in later versions
                 if (!ms.lastResetTime) { ms.lastResetTime = ''; }
                 if (!ms.baselineResetTime) { ms.baselineResetTime = ms.lastResetTime; }

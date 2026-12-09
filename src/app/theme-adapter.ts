@@ -261,7 +261,7 @@ export function getThemeAdapterStyles(): string {
         }
 
         @media (prefers-color-scheme: light) {
-            body[data-acm-surface="app-sidecar"]:not([data-acm-theme="dark"]):not([data-acm-theme="hc"]):not([data-acm-theme="hc-light"]):not(.vscode-dark) {
+            body[data-acm-surface="app-sidecar"]:not([data-acm-theme="dark"]):not([data-acm-theme="paper"]):not([data-acm-theme="ink"]):not([data-acm-theme="hc"]):not([data-acm-theme="hc-dark"]):not([data-acm-theme="hc-light"]):not(.vscode-dark) {
                 --vscode-editor-background: var(--background, #FAFBFC);
                 --vscode-editorWidget-background: var(--card, #FFFFFF);
                 --vscode-foreground: var(--foreground, #111318);

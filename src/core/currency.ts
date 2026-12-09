@@ -98,7 +98,7 @@ export interface CurrencyPreset {
     readonly microDecimals: number;
 }
 
-export const CURRENCY_PRESETS: Readonly<Record<CurrencyCode, CurrencyPreset>> = Object.freeze({
+export const CURRENCY_PRESETS: Readonly<Record<CurrencyCode, CurrencyPreset>> = /* @__PURE__ */ Object.freeze({
     USD: Object.freeze({
         code: 'USD',
         symbol: '$',

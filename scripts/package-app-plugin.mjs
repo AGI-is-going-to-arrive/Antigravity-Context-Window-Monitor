@@ -82,13 +82,10 @@ export const POST_README_TRIM_SIZE_CEILINGS = Object.freeze({
     appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),       // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
 });
 
-// Calibrated v1.18.4+ release limits, mandatory for candidates from 1.18 onward.
-// Accommodates dual-track QuotaCapEstimator + agy usage CLI adapter + Issue #89 ledger dedup
-// while keeping the strict 10-file allowlist and anti-bloat hygiene gates intact.
 export const RELEASE_STRICT_SIZE_CEILINGS = Object.freeze({
-    vsixUncompressedMaxBytes: Math.floor(1.80 * 1024 * 1024), // <= 1.80 MB calibrated v1.18.4+ release ceiling
-    vsixCompressedMaxBytes: 680 * 1024,                       // <= 680 KB calibrated v1.18.4+ release ceiling
-    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),           // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
+    vsixUncompressedMaxBytes: 1_887_436,
+    vsixCompressedMaxBytes: 696_320,
+    appZipMaxBytes: 713_031,
 });
 
 // Pre-Plan-C §4.3 blueprint VSIX estimate retained for transparent console comparison.
@@ -97,12 +94,22 @@ export const BLUEPRINT_VSIX_ESTIMATE_BYTES = Object.freeze({
     vsixCompressedBytes: 409_600,         // 400 KB pre-Plan-C §4.3 estimate
 });
 
-// The working tree stays on 1.17.x during Phase 5.5. Stamping a 1.18+
-// candidate must automatically enable the published release limits.
 export function requiresReleaseSize(version) {
     const match = /^(\d+)\.(\d+)\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/.exec(String(version));
     if (!match) { throw new Error(`Invalid package version: ${version}`); }
     return Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 18);
+}
+
+export function resolveSizeCeilings(version, options = {}) {
+    const strictSize = requiresReleaseSize(version) || Boolean(options.strictSize);
+    const enforceSizeCeilings = options.enforceSizeCeilings !== false;
+    const baseCeilings = strictSize ? RELEASE_STRICT_SIZE_CEILINGS : ARTIFACT_SIZE_CEILINGS;
+    const ceilings = { ...baseCeilings, ...options.sizeCeilings };
+    if (strictSize && (!enforceSizeCeilings || Object.entries(baseCeilings).some(([key, limit]) =>
+        !Number.isSafeInteger(ceilings[key]) || ceilings[key] <= 0 || ceilings[key] > limit))) {
+        throw new Error('Candidate artifact size ceilings may be tightened but not disabled or raised');
+    }
+    return { strictSize, enforceSizeCeilings, ceilings };
 }
 
 const README_TRIMMED_THRESHOLD_BYTES = 20_480; // <= 20 KB indicates Phase 4 README trim landed
@@ -492,7 +499,7 @@ function minifyStagedMainMjs(stagedMainPath) {
         loader: 'js',
         format: 'esm',
         minify: true,
-        target: 'node22',
+        target: 'node20',
         legalComments: 'none',
         charset: 'utf8',
     }).code;
@@ -715,13 +722,7 @@ export function packageAppPlugin(options = {}) {
     const requireBundled = Boolean(options.requireBundled);
     const manifest = readJsonNoBom(join(appPluginSrc, 'plugin.json'));
     const version = manifest.version;
-    const strictSize = requiresReleaseSize(version) || Boolean(options.strictSize);
-    const enforceSizeCeilings = options.enforceSizeCeilings !== false;
-    const baseCeilings = strictSize ? RELEASE_STRICT_SIZE_CEILINGS : ARTIFACT_SIZE_CEILINGS;
-    const ceilings = {
-        ...baseCeilings,
-        ...(options.sizeCeilings || {}),
-    };
+    const { strictSize, enforceSizeCeilings, ceilings } = resolveSizeCeilings(version, options);
 
     if (!existsSync(join(appPluginSrc, 'plugin.json'))) {
         throw new Error(`Missing app-plugin/plugin.json under ${repoRoot}`);
@@ -1028,7 +1029,7 @@ export function packageVsixToDist(options = {}) {
     const pkg = readJsonNoBom(join(repoRoot, 'package.json'));
     const name = String(pkg.name || PLUGIN_DIR_NAME).trim();
     const version = pkg.version;
-    requiresReleaseSize(version);
+    const strictSize = requiresReleaseSize(version);
     const vsixPath = join(distRoot, `${name}-${version}.vsix`);
     mkdirSync(distRoot, { recursive: true });
 
@@ -1055,6 +1056,10 @@ export function packageVsixToDist(options = {}) {
         vsixBuf = optimizedBuf;
     }
     const inspected = inspectZipBuffer(vsixBuf);
+    if (strictSize && (!inspected || inspected.entryCount === 0 || vsixBuf.length > RELEASE_STRICT_SIZE_CEILINGS.vsixCompressedMaxBytes
+        || inspected.uncompressedBytes > RELEASE_STRICT_SIZE_CEILINGS.vsixUncompressedMaxBytes)) {
+        throw new Error(`Invalid or oversized VSIX: ${vsixBuf.length} B compressed / ${inspected?.uncompressedBytes ?? 'unknown'} B raw`);
+    }
     return {
         vsixPath,
         version,

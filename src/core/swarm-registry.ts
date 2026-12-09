@@ -20,6 +20,8 @@
 // Zero VS Code, DOM, or external npm dependencies.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { fuseTopology, rollUpTopology, type IndependentEdge, type MemberHistory } from './topology-fusion';
+import { PollRpcFailure } from './poll-coordinator';
 import { performance } from 'node:perf_hooks';
 import type { GMCallEntry, GMConversationData } from '../gm/types';
 import { buildGMMatchKey } from '../gm/parser';
@@ -161,6 +163,7 @@ export interface SwarmGroupSummary {
 }
 
 export interface SwarmTopologySnapshot {
+    lineage?: ReturnType<typeof fuseTopology>;
     backendEpoch: number;
     nodesById: ReadonlyMap<string, SwarmMemberNode>;
     groupsByRootId: ReadonlyMap<string, SwarmGroupSummary>;
@@ -176,6 +179,7 @@ export interface SwarmTopologySnapshot {
 // ─── Allowlisted Manifest Data Structures ────────────────────────────────────
 
 export interface ParsedAllowedManifestMember {
+    addedBy?: string;
     memberName: string;
     conversationId: string;
     role?: string;
@@ -720,14 +724,17 @@ export function parseAllowedManifestJson(
         const model = boundedString(m.model, maxStr);
         const appliedModel = boundedString(m.applied_model, maxStr);
         const workspaceMode = boundedString(m.workspace_mode, 32);
-        const phase = boundedString(m.phase, 64);
-        const killed = m.killed === true || (typeof phase === 'string' && phase.toUpperCase() === 'KILLED');
+        const explicitPhase = boundedString(m.phase, 64);
+        const killed = m.killed === true || explicitPhase?.toUpperCase() === 'KILLED';
+        const phase = killed ? 'KILLED' : explicitPhase ?? boundedString(m.wake_mode, 64);
+        const addedBy = boundedString(m.added_by, maxStr);
         // Strictly display metadata only (never used for reveal/access grants)
         const workspaceDisplay = boundedString(m.workspace, maxStr);
 
         members.push({
             memberName,
             conversationId,
+            ...(addedBy ? { addedBy } : {}),
             ...(role ? { role } : {}),
             ...(model ? { model } : {}),
             ...(appliedModel ? { appliedModel } : {}),
@@ -897,6 +904,28 @@ interface CachedManifestEntry {
     historicalMembersById: Map<string, ParsedAllowedManifestMember>;
 }
 
+function groupLineage(edges: readonly IndependentEdge[], forks: ReadonlyMap<string, string>) {
+    const children = new Map<string, IndependentEdge[]>();
+    for (const edge of edges) {
+        const list = children.get(edge.parentId) ?? [];
+        list.push(edge); children.set(edge.parentId, list);
+    }
+    return { children, forks };
+}
+const lineageByGroup = new WeakMap<SwarmGroupSummary, ReturnType<typeof groupLineage>>();
+
+export function swarmLineageInventory(group: SwarmGroupSummary): { members: Set<string>; edges: IndependentEdge[] } {
+    const lineage = lineageByGroup.get(group);
+    const members = new Set<string>(), edges: IndependentEdge[] = [];
+    function visit(id: string, depth: number) {
+        if (depth > 16 || members.has(id)) { return; }
+        members.add(id);
+        for (const edge of lineage?.children.get(id) ?? []) { edges.push(edge); visit(edge.childId, depth + 1); }
+    }
+    visit(group.rootId, 0);
+    return { members, edges };
+}
+
 // ─── Authoritative Swarm & Subagent Topology Registry ────────────────────────
 
 export interface SwarmTopologyRegistryOptions {
@@ -904,6 +933,8 @@ export interface SwarmTopologyRegistryOptions {
     budgets?: Partial<SwarmScanBudgets>;
     fsOps?: SwarmManifestFsOps;
     now?: () => number;
+    sqliteDbPath?: string | null;
+    appSupportDir?: string;
 }
 
 export interface SweepManifestsOptions {
@@ -929,6 +960,8 @@ export class SwarmTopologyRegistry {
     private readonly budgets: SwarmScanBudgets;
     private readonly fsOps: SwarmManifestFsOps;
     private readonly nowFn: () => number;
+    private readonly sqliteDbPathOverride?: string | null;
+    private readonly appSupportDir?: string;
 
     private readonly manifestCache = new Map<string, CachedManifestEntry>();
     private readonly rpcLinksByKey = new Map<string, RpcTopologyLinkProjection>();
@@ -960,6 +993,8 @@ export class SwarmTopologyRegistry {
         };
         this.fsOps = options.fsOps ?? DEFAULT_FS_OPS;
         this.nowFn = options.now ?? (() => Date.now());
+        this.sqliteDbPathOverride = options.sqliteDbPath;
+        this.appSupportDir = options.appSupportDir;
         this.latestSnapshot = {
             backendEpoch: this.backendEpoch,
             nodesById: new Map(),
@@ -1019,7 +1054,7 @@ export class SwarmTopologyRegistry {
             const parentId = typeof link.parentCascadeId === 'string' ? link.parentCascadeId.trim() : '';
             const childId = typeof link.childCascadeId === 'string' ? link.childCascadeId.trim() : '';
             if (!parentId || !childId) { continue; }
-            const key = `${parentId}->${childId}`;
+            const key = JSON.stringify([childId, parentId]);
             const curRev = branchRevisionByCascade?.get(parentId) ?? link.branchRevision;
             if (link.branchRevision && curRev && link.branchRevision !== curRev) {
                 continue;
@@ -1377,6 +1412,8 @@ export class SwarmTopologyRegistry {
         }
 
         const trajectories = Array.isArray(input.trajectories) ? input.trajectories : [];
+        const evidence: IndependentEdge[] = [];
+        const forkParents = new Map<string, string>();
         const trajById = new Map<string, TopologyTrajectoryInput>();
         for (const t of trajectories) {
             const id = typeof t?.cascadeId === 'string' ? t.cascadeId.trim() : '';
@@ -1656,7 +1693,14 @@ export class SwarmTopologyRegistry {
             }
 
             const immediateCoordId = winningClaim.manifest.primaryCoordinatorId;
-            const isNestedHelper = immediateCoordId !== cid && nestedSubSwarmParent.has(immediateCoordId);
+            const manifestMembers = [...winningClaim.manifest.members, ...winningClaim.manifest.historicalMembers];
+            const parents = mem.addedBy ? new Set(manifestMembers.filter(member => member.memberName === mem.addedBy || member.conversationId === mem.addedBy).map(member => member.conversationId)) : null;
+            const addedParent = parents?.size === 1 ? [...parents][0] : undefined;
+            if (parents && (!addedParent || addedParent === cid)) { hasConflict = true; }
+            const isNestedHelper = immediateCoordId !== cid && (nestedSubSwarmParent.has(immediateCoordId) || Boolean(addedParent && addedParent !== immediateCoordId));
+            if (cid !== immediateCoordId && !hasConflict && !winningClaim.manifest.isStale) {
+                evidence.push({ childId: cid, parentId: addedParent ?? immediateCoordId, source: 'swarm_json', status: mem.killed ? 'killed' : undefined });
+            }
             const relationshipKind: SwarmRelationshipKind = isNestedHelper ? 'nested_helper' : 'swarm_member';
 
             // Duplicate name detection inside winning manifest
@@ -1673,7 +1717,7 @@ export class SwarmTopologyRegistry {
                 cascadeId: cid,
                 // Flat membership list establishes group membership, NOT necessarily direct parentage
                 // (except nested sub-swarm helpers whose immediate sub-swarm coordinator is known).
-                directParentId: isNestedHelper ? immediateCoordId : null,
+                directParentId: addedParent && addedParent !== cid ? addedParent : isNestedHelper ? immediateCoordId : null,
                 rootId: immediateCoordId,
                 relationshipKind,
                 evidenceSource: 'manifest',
@@ -1688,7 +1732,7 @@ export class SwarmTopologyRegistry {
                 workspaceMode: mem.workspaceMode,
                 ...(mem.workspaceDisplay ? { workspaceDisplay: mem.workspaceDisplay } : {}),
                 ...(isCoordNode ? { isCoordinator: true } : {}),
-                ...(isNestedHelper ? { subSwarmCoordinatorId: immediateCoordId } : {}),
+                ...(isNestedHelper ? { subSwarmCoordinatorId: addedParent ?? immediateCoordId } : {}),
                 ...(hasConflict ? { hasConflict: true, conflictDetails } : {}),
                 ...(winningClaim.manifest.isStale ? { isStaleManifest: true } : {}),
                 ...(hasUnknownRole ? { hasUnknownRole: true } : {}),
@@ -1698,6 +1742,7 @@ export class SwarmTopologyRegistry {
 
         // 3b. Merge RPC step link projections (confidence 0.9; supplies directParentId without overriding manifest coordinator)
         for (const link of this.rpcLinksByKey.values()) {
+            evidence.push({ childId: link.childCascadeId, parentId: link.parentCascadeId, source: 'rpc' });
             const existing = nodes.get(link.childCascadeId);
             const freshnessMs = Math.max(0, nowMs - link.observedAtMs);
             if (existing) {
@@ -1745,6 +1790,8 @@ export class SwarmTopologyRegistry {
             const roleClass = classifyAssignedRole(explicitRole);
             const fork = isTrajectoryFork(traj);
             const parentId = extractTrajectoryParentId(traj);
+            if (parentId) { evidence.push({ childId: cid, parentId, source: 'rpc', status: traj.killed ? 'killed' : undefined }); }
+            if (fork && parentId) { forkParents.set(cid, parentId); }
             const worktreeInfo = extractWorktreeParentCandidate(traj);
 
             if (existing) {
@@ -1872,7 +1919,7 @@ export class SwarmTopologyRegistry {
 
         // 4. Cycle-safe root resolution, nested helper promotion, orphan & deleted-coordinator detection
         const knownLiveOrManifestIds = new Set<string>([...trajById.keys(), ...nodes.keys()]);
-        const MAX_DEPTH = 32;
+        const MAX_DEPTH = 16;
 
         const resolveUpward = (startId: string): { rootId: string; cycleDetected: boolean; cyclePath: string[]; depth: number } => {
             const visited = new Set<string>([startId]);
@@ -2079,7 +2126,23 @@ export class SwarmTopologyRegistry {
                 }
             }
         }
+        let sqliteDbSource: string | null = null;
+        if (this.sqliteDbPathOverride !== undefined) {
+            sqliteDbSource = this.sqliteDbPathOverride;
+        } else if (this.fsOps === DEFAULT_FS_OPS) {
+            const brainRoot = resolveScopedBrainRoot(this.scope);
+            if (brainRoot) {
+                const candidate = path.join(path.dirname(brainRoot), 'conversation_summaries.db');
+                try {
+                    if (fs.existsSync(candidate)) { sqliteDbSource = candidate; }
+                } catch { /* ignore */ }
+            }
+        }
+        const lineage = fuseTopology(sqliteDbSource, evidence, this.appSupportDir ? { appSupportDir: this.appSupportDir } : undefined);
+        const groupIndex = groupLineage([...lineage.edges.values()].filter((edge): edge is IndependentEdge => edge.source === 'rpc' || edge.source === 'swarm_json'), forkParents);
+        for (const group of groupsByRootId.values()) { lineageByGroup.set(group, groupIndex); }
         const snapshot: SwarmTopologySnapshot = {
+            lineage,
             backendEpoch: this.backendEpoch,
             nodesById: nodes,
             groupsByRootId,
@@ -2207,6 +2270,7 @@ interface TrajectoryRpcAllowance {
 }
 
 const trajectoryAllowance = new AsyncLocalStorage<TrajectoryRpcAllowance | undefined>();
+export const trajectoryPollTick = (): object | undefined => trajectoryAllowance.getStore();
 const phaseRequestLimit = new AsyncLocalStorage<{ remaining: number; bytesRemaining: number }>();
 
 export interface TrajectoryPollBudgetSnapshot {
@@ -2294,7 +2358,7 @@ export function withTrajectoryRpcSlot<T>(
             || allowance.bytesLeft <= 0
             || performance.now() >= allowance.deadline
         ) {
-            throw new Error('Trajectory poll budget exhausted');
+            throw new PollRpcFailure('BYTE_BUDGET', 'Trajectory poll budget exhausted');
         }
         if (phase) { phase.remaining--; }
         allowance.requestsLeft--;
@@ -2307,7 +2371,7 @@ export function withTrajectoryRpcSlot<T>(
         try {
             const remainingMs = allowance.deadline - performance.now();
             if (remainingMs <= 0 || allowance.bytesLeft <= 0 || (phase && phase.bytesRemaining <= 0)) {
-                throw new Error('Trajectory poll budget exhausted');
+                throw new PollRpcFailure('BYTE_BUDGET', 'Trajectory poll budget exhausted');
             }
             return await request(Math.min(remainingMs, timeoutMs), count => {
                 if (phase) {
@@ -2766,13 +2830,22 @@ export function priceSwarmGroup(
     if (!group || !group.memberIds.length) { return null; }
     const memberIds = [...new Set([group.rootId, ...group.memberIds])];
     const members = new Set(memberIds);
+    const lineage = lineageByGroup.get(group);
+    const graph = swarmLineageInventory(group);
+    const histories = new Map<string, MemberHistory>();
     const calls: SwarmCostCallLike[] = [];
     for (const conv of conversations) {
-        if (!members.has(conv.cascadeId)) { continue; }
+        if (!members.has(conv.cascadeId) && !graph.members.has(conv.cascadeId)) { continue; }
+        const billed: MemberHistory['calls'][number][] = [];
         for (const c of conv.calls) {
             const steps = Array.isArray(c.stepIndices) ? c.stepIndices.filter(s => Number.isSafeInteger(s) && s >= 0) : [];
             if (!steps.length && c.startStepIndexReported !== false && Number.isSafeInteger(c.startStepIndex) && c.startStepIndex >= 0) {
                 steps.push(c.startStepIndex);
+            }
+            const costUsd = price(c);
+            if (lineage) {
+                billed.push({ fingerprint: c.executionId && steps.length ? buildGMMatchKey({ ...c, stepIndices: steps }) : '',
+                    inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens, cacheCreationTokens: c.cacheCreationTokens, costUsd });
             }
             calls.push({
                 // A single execution can cover many planner calls. Step identity also
@@ -2783,11 +2856,21 @@ export function priceSwarmGroup(
                 cascadeId: conv.cascadeId, model: c.model || c.modelDisplay,
                 createdAt: c.createdAt, startStepIndex: c.startStepIndex, inputTokens: c.inputTokens,
                 outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens, cacheCreationTokens: c.cacheCreationTokens,
-                thinkingTokens: c.thinkingTokens, costUsd: price(c),
+                thinkingTokens: c.thinkingTokens, costUsd,
             });
         }
+        const parentId = lineage?.forks.get(conv.cascadeId);
+        if (lineage && billed.length) { histories.set(conv.cascadeId, { calls: billed, ...(parentId ? { fork: { parentId } } : {}) }); }
     }
-    return aggregateSwarmGroupCost({ rootId: group.rootId, memberIds, calls });
+    const recorded = aggregateSwarmGroupCost({ rootId: group.rootId, memberIds, calls });
+    if (lineage) {
+        const rollup = rollUpTopology(group.rootId, graph.edges, histories);
+        if (group.isStaleManifest || group.hasConflict || recorded.duplicateCallsDeduplicated > 0 || memberIds.some(id => !graph.members.has(id))) {
+            rollup.costUsd = null; rollup.lineageCompleteness = 'partial'; rollup.isPartialRollup = true;
+        }
+        recorded.lineageRollup = rollup;
+    }
+    return recorded;
 }
 
 export interface SwarmCostCallLike {
@@ -2817,6 +2900,7 @@ export interface SwarmMemberDirectCost {
 }
 
 export interface SwarmGroupCostSummary {
+    lineageRollup?: ReturnType<typeof rollUpTopology>;
     rootId: string;
     directCostByMember: Record<string, SwarmMemberDirectCost>;
     coordinatorDirectCostUsd: number;

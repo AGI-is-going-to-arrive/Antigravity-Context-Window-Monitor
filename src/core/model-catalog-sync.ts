@@ -229,6 +229,7 @@ const BRAND_TOKEN_MAP: Readonly<Record<string, string>> = Object.freeze({
     lite: 'Lite',
     ultra: 'Ultra',
     nano: 'Nano',
+    banana: 'Banana',
     neon: 'Neon',
     hydrogen: 'Hydrogen',
     carbon: 'Carbon',
@@ -274,7 +275,12 @@ export function inferZeroDayModelFamily(
     const idLower = (modelId || '').trim().toLowerCase();
     const providerUpper = normalizeApiProvider(apiProvider).toUpperCase();
 
-    if (idLower.includes('imagen') || idLower.includes('image-gen') || idLower.includes('nano-banana')) {
+    if (
+        idLower.includes('imagen')
+        || idLower.includes('image-gen')
+        || idLower.includes('nano-banana')
+        || /(?:^|[-_])image(?:$|[-_])/.test(idLower)
+    ) {
         return 'image';
     }
     if (idLower.includes('claude') || idLower.includes('opus') || idLower.includes('sonnet') || idLower.includes('haiku')) {

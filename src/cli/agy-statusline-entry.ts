@@ -35,6 +35,7 @@ import {
     type PublishedMonitorObservation,
 } from '../core/context-display';
 import {
+    CURRENCY_CODES,
     formatCurrencyAmount,
     isValidCustomFxRate,
     normalizeCurrencyCode,
@@ -70,6 +71,10 @@ export interface AgyStatusLineCurrentUsage {
     cache_read_input_tokens?: number | null;
 }
 
+export type CliQuotaMode = 'left' | 'used';
+export type CliQuotaModeInput = 'left' | 'used' | 'remaining';
+export type CliStatusLineLang = 'en' | 'zh';
+
 export interface AgyStatusLineContextWindow {
     total_input_tokens?: number | null;
     total_output_tokens?: number | null;
@@ -78,6 +83,9 @@ export interface AgyStatusLineContextWindow {
     used_tokens?: number | null;
     used_percentage?: number | null;
     remaining_percentage?: number | null;
+    cache_hit_pct?: number | null;
+    cache_reuse_pct?: number | null;
+    cache_hit_rate?: number | null;
     current_usage?: AgyStatusLineCurrentUsage | null;
 }
 
@@ -107,6 +115,18 @@ export interface AgyStatusLineCost {
 }
 
 export interface AgyStatusLinePayload {
+    privacy_masked?: boolean;
+    show_cache?: boolean;
+    quota_mode?: CliQuotaModeInput | string | null;
+    lang?: CliStatusLineLang | 'zh-CN' | string | null;
+    currency?: CurrencyCode | string | null;
+    basis?: ContextDisplayBasis | string | null;
+    show_quota_value?: boolean;
+    show_title?: boolean;
+    cache_hit_pct?: number | null;
+    cache_reuse_pct?: number | null;
+    cache_hit_rate?: number | null;
+    cache_reuse_rate?: number | null;
     cwd?: string | null;
     session_id?: string | null;
     conversation_id?: string | null;
@@ -142,28 +162,44 @@ export interface AgyStatusLinePayload {
 }
 
 export interface StatusLineCliOptions {
+    privacyMask?: boolean;
+    privacyMaskExplicit?: boolean;
     currency?: CurrencyCode;
+    currencyExplicit?: boolean;
     customFxRate?: number | null;
     basis: ContextDisplayBasis;
+    basisExplicit?: boolean;
     noColor: boolean;
     forceColor: boolean;
     maxWidth?: number;
     maxStdinBytes: number;
     timeoutMs: number;
     showTitle: boolean;
+    showTitleExplicit?: boolean;
     showQuotaValue: boolean;
     showQuotaValueExplicit?: boolean;
+    showCache: boolean;
+    showCacheExplicit?: boolean;
+    quotaMode: CliQuotaMode;
+    quotaModeExplicit?: boolean;
+    lang: CliStatusLineLang;
+    langExplicit?: boolean;
     help: boolean;
     version: boolean;
 }
 
 export interface StatusLineFormatOptions {
+    privacyMask?: boolean;
     currency?: CurrencyCode | CurrencyConfig;
     basis?: ContextDisplayBasis;
     color?: boolean;
+    noColor?: boolean;
     maxWidth?: number;
     showTitle?: boolean;
     showQuotaValue?: boolean;
+    showCache?: boolean;
+    quotaMode?: CliQuotaModeInput;
+    lang?: CliStatusLineLang | 'zh-CN' | string;
     truncatedInput?: boolean;
 }
 
@@ -234,30 +270,154 @@ export function isDirectExecution(
     }
 }
 
-// ─── Terminal Control / Escape Sequence Sanitizer ────────────────────────────
+// ─── Terminal Control / OSC-8 / Escape Sequence Sanitizer & 2-Col Width ──────
 
-// Strips OSC, DCS/SOS/PM/APC, 7-bit/8-bit CSI, 2-byte ESC sequences, C0/DEL/C1 controls,
-// Unicode line separators, and bidi override controls.
+// Strips OSC-8 hyperlinks (`\x1b]8;params;uri\x07` and `\x1b]8;params;uri\x1b\\`, keeping ONLY
+// the visible link label text between open/close wrappers with 0 wrapper width), other OSC,
+// DCS/SOS/PM/APC, 7-bit/8-bit CSI, 2-byte ESC sequences, C0/DEL/C1 controls, Unicode line
+// separators, and bidi override controls (`CC-45`, `XP-22`).
+const OSC_8_RE = /(?:\x1b\]|\x9d)8;[^\x07\x9c]*?(?:\x07|\x1b\\|\x9c)/g;
 const OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g;
 const DCS_APC_RE = /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|\x07|$)/g;
 const CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?/g;
+const SGR_TOKEN_RE = /\x1b\[([0-9;]*)m/g;
 const ESC_TWO_BYTE_RE = /\x1b[@-Z\\-_]/g;
 const CONTROL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const zeroWidthCluster = /^[\p{Mark}\p{Cf}\u200D\uFE00-\uFE0F]+$/u;
+const regionalIndicatorPair = /\p{Regional_Indicator}{2}/u;
+const keycapSequence = /[0-9#*]\uFE0F?\u20E3/u;
+const emojiOrVs16Cluster = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F]/u;
+const wideEastAsian = /[\u1100-\u115F\u2329-\u232A\u2630-\u2637\u268A-\u268F\u2E80-\u2E99\u2E9B-\u2EF3\u2F00-\u2FD5\u2FF0-\u303E\u3041-\u3096\u3099-\u30FF\u3105-\u312F\u3131-\u318E\u3190-\u31E5\u31EF-\u321E\u3220-\u3247\u3250-\uA48C\uA490-\uA4C6\uA960-\uA97C\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE52\uFE54-\uFE66\uFE68-\uFE6B\uFF01-\uFF60\uFFE0-\uFFE6\u{16FE0}-\u{16FE4}\u{16FF0}-\u{16FF6}\u{17000}-\u{18CD5}\u{18CFF}-\u{18D1E}\u{18D80}-\u{18DF2}\u{1AFF0}-\u{1AFF3}\u{1AFF5}-\u{1AFFB}\u{1AFFD}-\u{1AFFE}\u{1B000}-\u{1B122}\u{1B132}\u{1B150}-\u{1B152}\u{1B155}\u{1B164}-\u{1B167}\u{1B170}-\u{1B2FB}\u{1D300}-\u{1D356}\u{1D360}-\u{1D376}\u{1F200}-\u{1F202}\u{1F210}-\u{1F23B}\u{1F240}-\u{1F248}\u{1F250}-\u{1F251}\u{1F260}-\u{1F265}\u{20000}-\u{2FFFD}\u{30000}-\u{3FFFD}]/u;
+
+/** Strip ANSI CSI, OSC-8 hyperlink wrappers (preserving visible link labels), DCS/APC, and 2-byte ESC codes. */
+export function stripTerminalEscapes(text: string): string {
+    if (!text) { return ''; }
+    return text
+        .replace(OSC_8_RE, '')
+        .replace(OSC_RE, '')
+        .replace(DCS_APC_RE, '')
+        .replace(CSI_RE, '')
+        .replace(ESC_TWO_BYTE_RE, '');
+}
+
+function clusterColumns(cluster: string): number {
+    if (!cluster || zeroWidthCluster.test(cluster)) { return 0; }
+    if (
+        wideEastAsian.test(cluster)
+        || regionalIndicatorPair.test(cluster)
+        || keycapSequence.test(cluster)
+        || emojiOrVs16Cluster.test(cluster)
+    ) {
+        return 2;
+    }
+    return 1;
+}
+
+/** Measure visible terminal display columns after stripping ANSI CSI and OSC-8 hyperlink wrappers. */
+export function measureTerminalDisplayWidth(line: string): number {
+    if (!line) { return 0; }
+    let columns = 0;
+    for (const { segment } of graphemes.segment(stripTerminalEscapes(line))) {
+        columns += clusterColumns(segment);
+    }
+    return columns;
+}
+
+function visibleLen(line: string): number {
+    return measureTerminalDisplayWidth(line);
+}
+
+function clipPlainText(text: string, limit: number): string {
+    if (limit <= 0) { return ''; }
+    let columns = 0;
+    let prefixEnd = 0;
+    for (const { segment, index } of graphemes.segment(text)) {
+        columns += clusterColumns(segment);
+        if (columns > limit) { return `${text.slice(0, prefixEnd).trimEnd()}…`; }
+        if (columns <= limit - 1) { prefixEnd = index + segment.length; }
+    }
+    return text;
+}
+
 /**
- * Strip ALL terminal escape sequences (OSC/DCS/CSI/ESC), newlines, carriage
+ * Clamp a styled (or plain) status line to `limit` visible terminal columns, stripping any OSC-8
+ * wrappers before measuring and re-emitting `\x1b[0m` whenever truncation cuts inside an active SGR span.
+ */
+function clipStyledTerminalLine(line: string, limit: number, color: boolean): string {
+    if (limit <= 0) { return ''; }
+    const withoutOsc = line
+        .replace(OSC_8_RE, '')
+        .replace(OSC_RE, '')
+        .replace(DCS_APC_RE, '');
+    if (!color) {
+        return clipPlainText(stripTerminalEscapes(withoutOsc), limit);
+    }
+    if (visibleLen(withoutOsc) <= limit) {
+        return withoutOsc;
+    }
+    if (limit === 1) {
+        return `\x1b[1m…\x1b[0m`;
+    }
+
+    // Walk SGR spans + visible grapheme clusters up to `limit - 1` columns, then append `…` + `\x1b[0m` if active
+    const budget = limit - 1;
+    let cols = 0;
+    let out = '';
+    let hasActiveSgr = false;
+    let cursor = 0;
+    SGR_TOKEN_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    const appendVisibleChunk = (rawChunk: string): boolean => {
+        const cleanChunk = rawChunk.replace(CSI_RE, '').replace(ESC_TWO_BYTE_RE, '');
+        for (const { segment } of graphemes.segment(cleanChunk)) {
+            const w = clusterColumns(segment);
+            if (cols + w > budget) {
+                return false;
+            }
+            out += segment;
+            cols += w;
+        }
+        return true;
+    };
+
+    while ((match = SGR_TOKEN_RE.exec(withoutOsc)) !== null) {
+        if (match.index > cursor) {
+            if (!appendVisibleChunk(withoutOsc.slice(cursor, match.index))) {
+                out = out.replace(/[ \t]+$/, '');
+                return `${out}…${hasActiveSgr ? '\x1b[0m' : ''}`;
+            }
+        }
+        const sgrSeq = match[0];
+        const sgrParams = match[1] ?? '';
+        out += sgrSeq;
+        hasActiveSgr = !(sgrParams === '' || sgrParams === '0');
+        cursor = match.index + sgrSeq.length;
+    }
+
+    if (cursor < withoutOsc.length) {
+        if (!appendVisibleChunk(withoutOsc.slice(cursor))) {
+            out = out.replace(/[ \t]+$/, '');
+            return `${out}…${hasActiveSgr ? '\x1b[0m' : ''}`;
+        }
+    }
+
+    out = out.replace(/[ \t]+$/, '');
+    return `${out}…${hasActiveSgr ? '\x1b[0m' : ''}`;
+}
+
+/**
+ * Strip ALL terminal escape sequences (OSC-8 wrappers/OSC/DCS/CSI/ESC), newlines, carriage
  * returns, C0/C1 control characters, and bidi overrides from untrusted input,
- * returning strictly single-line plain text.
+ * returning strictly single-line plain text clipped by grapheme terminal columns.
  */
 export function sanitizeTerminalText(raw: unknown, maxLength = 64): string {
     if (typeof raw !== 'string') {
         return '';
     }
-    const cleaned = raw
-        .replace(OSC_RE, '')
-        .replace(DCS_APC_RE, '')
-        .replace(CSI_RE, '')
-        .replace(ESC_TWO_BYTE_RE, '')
+    const cleaned = stripTerminalEscapes(raw)
         .replace(/[\r\n\t]+/g, ' ')
         .replace(CONTROL_AND_BIDI_RE, '')
         .replace(/\s+/g, ' ')
@@ -266,13 +426,43 @@ export function sanitizeTerminalText(raw: unknown, maxLength = 64): string {
     if (!cleaned) {
         return '';
     }
-    if (maxLength > 1 && cleaned.length > maxLength) {
-        return `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
-    }
-    return cleaned;
+    return clipPlainText(cleaned, maxLength);
 }
 
-// ─── CLI Argument & Env Parsing ──────────────────────────────────────────────
+// ─── CLI Argument, Env & Stdin Preference Normalization ─────────────────────
+
+function parseQuotaModeInput(raw: unknown): CliQuotaMode | null {
+    if (typeof raw !== 'string') { return null; }
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'left' || norm === 'remaining') { return 'left'; }
+    if (norm === 'used') { return 'used'; }
+    return null;
+}
+
+function parseCliLangInput(raw: unknown): CliStatusLineLang | null {
+    if (typeof raw !== 'string') { return null; }
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'zh' || norm === 'zh-cn' || norm === 'zh_cn' || /^zh[-_]/.test(norm)) {
+        return 'zh';
+    }
+    if (norm === 'en' || norm === 'en-us' || norm === 'en_us' || /^en[-_]/.test(norm)) {
+        return 'en';
+    }
+    return null;
+}
+
+function parseValidatedCurrencyInput(raw: unknown): CurrencyCode | null {
+    if (typeof raw !== 'string') { return null; }
+    const upper = raw.trim().toUpperCase();
+    return (CURRENCY_CODES as readonly string[]).includes(upper) ? (upper as CurrencyCode) : null;
+}
+
+function parseValidatedBasisInput(raw: unknown): ContextDisplayBasis | null {
+    if (typeof raw !== 'string') { return null; }
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'compaction' || norm === 'native') { return norm; }
+    return null;
+}
 
 export function parseStatusLineArgs(
     argv: readonly string[],
@@ -292,6 +482,12 @@ export function parseStatusLineArgs(
     const hasEnvQuotaVal = envQuotaValRaw === '1' || envQuotaValRaw === 'true' || envQuotaValRaw === '0' || envQuotaValRaw === 'false';
     const envShowQuotaVal = envQuotaValRaw === '1' || envQuotaValRaw === 'true';
 
+    const envShowCacheRaw = (env.ACM_SHOW_CACHE || '').trim().toLowerCase();
+    const envShowCache = envShowCacheRaw === '1' || envShowCacheRaw === 'true';
+
+    const envQuotaMode = parseQuotaModeInput(env.ACM_QUOTA_MODE);
+    const envLang = parseCliLangInput(env.ACM_LANG);
+
     const opts: StatusLineCliOptions = {
         currency: envCurrency ? normalizeCurrencyCode(envCurrency, 'USD') : 'USD',
         customFxRate: isValidCustomFxRate(envFx) ? envFx : null,
@@ -304,6 +500,9 @@ export function parseStatusLineArgs(
         showTitle: false,
         showQuotaValue: envShowQuotaVal,
         ...(hasEnvQuotaVal ? { showQuotaValueExplicit: true } : {}),
+        showCache: envShowCache,
+        quotaMode: envQuotaMode ?? 'left',
+        lang: envLang ?? 'en',
         help: false,
         version: false,
     };
@@ -320,18 +519,60 @@ export function parseStatusLineArgs(
         } else if (arg === '--color') {
             opts.forceColor = true;
             opts.noColor = false;
+        } else if (arg === '--privacy-mask') {
+            opts.privacyMask = true;
+            opts.privacyMaskExplicit = true;
+        } else if (arg === '--no-privacy-mask') {
+            opts.privacyMask = false;
+            opts.privacyMaskExplicit = true;
         } else if (arg === '--show-title') {
             opts.showTitle = true;
+            opts.showTitleExplicit = true;
+        } else if (arg === '--no-show-title') {
+            opts.showTitle = false;
+            opts.showTitleExplicit = true;
         } else if (arg === '--show-quota-value') {
             opts.showQuotaValue = true;
             opts.showQuotaValueExplicit = true;
         } else if (arg === '--no-show-quota-value') {
             opts.showQuotaValue = false;
             opts.showQuotaValueExplicit = true;
+        } else if (arg === '--show-cache') {
+            opts.showCache = true;
+            opts.showCacheExplicit = true;
+        } else if (arg === '--no-show-cache') {
+            opts.showCache = false;
+            opts.showCacheExplicit = true;
+        } else if (arg === '--quota-mode' && i + 1 < argv.length) {
+            const parsed = parseQuotaModeInput(argv[++i]);
+            if (parsed) {
+                opts.quotaMode = parsed;
+                opts.quotaModeExplicit = true;
+            }
+        } else if (arg.startsWith('--quota-mode=')) {
+            const parsed = parseQuotaModeInput(arg.slice('--quota-mode='.length));
+            if (parsed) {
+                opts.quotaMode = parsed;
+                opts.quotaModeExplicit = true;
+            }
+        } else if (arg === '--lang' && i + 1 < argv.length) {
+            const parsed = parseCliLangInput(argv[++i]);
+            if (parsed) {
+                opts.lang = parsed;
+                opts.langExplicit = true;
+            }
+        } else if (arg.startsWith('--lang=')) {
+            const parsed = parseCliLangInput(arg.slice('--lang='.length));
+            if (parsed) {
+                opts.lang = parsed;
+                opts.langExplicit = true;
+            }
         } else if (arg === '--currency' && i + 1 < argv.length) {
             opts.currency = normalizeCurrencyCode(argv[++i], 'USD');
+            opts.currencyExplicit = true;
         } else if (arg.startsWith('--currency=')) {
             opts.currency = normalizeCurrencyCode(arg.slice('--currency='.length), 'USD');
+            opts.currencyExplicit = true;
         } else if (arg === '--fx-rate' && i + 1 < argv.length) {
             const parsed = Number(argv[++i]);
             opts.customFxRate = isValidCustomFxRate(parsed) ? parsed : null;
@@ -341,9 +582,11 @@ export function parseStatusLineArgs(
         } else if (arg === '--basis' && i + 1 < argv.length) {
             const val = argv[++i].trim().toLowerCase();
             opts.basis = val === 'native' ? 'native' : 'compaction';
+            opts.basisExplicit = true;
         } else if (arg.startsWith('--basis=')) {
             const val = arg.slice('--basis='.length).trim().toLowerCase();
             opts.basis = val === 'native' ? 'native' : 'compaction';
+            opts.basisExplicit = true;
         } else if (arg === '--max-width' && i + 1 < argv.length) {
             const parsed = Number(argv[++i]);
             if (Number.isInteger(parsed) && parsed >= 32) {
@@ -815,6 +1058,52 @@ function extractWorkspaceName(payload: AgyStatusLinePayload | null): string {
     return sanitizeTerminalText(base, 28);
 }
 
+function extractCliCacheHitPct(payload: AgyStatusLinePayload | null): number | null {
+    if (!payload) { return null; }
+
+    for (const pctCandidate of [
+        payload.cache_hit_pct,
+        payload.cache_reuse_pct,
+        payload.context_window?.cache_hit_pct,
+        payload.context_window?.cache_reuse_pct,
+    ]) {
+        if (typeof pctCandidate === 'number' && Number.isFinite(pctCandidate) && pctCandidate >= 0 && pctCandidate <= 100) {
+            return pctCandidate;
+        }
+    }
+
+    for (const rateCandidate of [
+        payload.cache_hit_rate,
+        payload.cache_reuse_rate,
+        payload.context_window?.cache_hit_rate,
+    ]) {
+        if (typeof rateCandidate === 'number' && Number.isFinite(rateCandidate) && rateCandidate >= 0 && rateCandidate <= 1) {
+            return rateCandidate * 100;
+        }
+    }
+
+    const cu = payload.context_window?.current_usage;
+    if (cu && typeof cu === 'object') {
+        const cacheRead = finiteNonNeg(cu.cache_read_input_tokens);
+        const cacheCreate = finiteNonNeg(cu.cache_creation_input_tokens);
+        const freshIn = finiteNonNeg(cu.input_tokens);
+        if (cacheRead !== null) {
+            const denom = (freshIn ?? 0) + (cacheCreate ?? 0) + cacheRead;
+            if (denom > 0) {
+                return (cacheRead / denom) * 100;
+            }
+        }
+    }
+
+    return null;
+}
+
+function formatCliCachePctText(pct: number): string {
+    if (!Number.isFinite(pct) || pct < 0) { return UNAVAILABLE_MARKER; }
+    if (pct >= 99.95) { return '100%'; }
+    return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+}
+
 function countRunningSubagents(payload: AgyStatusLinePayload | null): number {
     if (!Array.isArray(payload?.subagents)) { return 0; }
     let running = 0;
@@ -857,27 +1146,70 @@ function healthColorCode(status: ContextHealthStatus): string {
  * Format a single-line status bar string from an `agy` stdin JSON payload.
  * Guarantees strictly ONE line with zero embedded newlines and zero unsanitized
  * terminal escape sequences.
+ *
+ * Enforces `explicit option/flag > validated stdin JSON preference > local CLI default`.
  */
 export function formatStatusLine(
     payload: AgyStatusLinePayload | null,
     options: StatusLineFormatOptions = {},
 ): string {
-    const color = Boolean(options.color);
-    const currencyInput = options.currency ?? 'USD';
-    const obs = buildStatusLineObservation(payload, { basis: options.basis });
+    const color = Boolean(options.color) && !options.noColor;
+    const stdinCurrency = parseValidatedCurrencyInput(payload?.currency);
+    const currencyInput: CurrencyCode | CurrencyConfig = options.currency ?? stdinCurrency ?? 'USD';
+    const stdinBasis = parseValidatedBasisInput(payload?.basis);
+    const effectiveBasis: ContextDisplayBasis = options.basis ?? stdinBasis ?? 'compaction';
+    const obs = buildStatusLineObservation(payload, { basis: effectiveBasis });
+
+    const explicitLang = parseCliLangInput(options.lang);
+    const stdinLang = parseCliLangInput(payload?.lang);
+    const lang: CliStatusLineLang = explicitLang ?? stdinLang ?? 'en';
+    const isZh = lang === 'zh';
+    const maskedToken = isZh ? '[已打码]' : '[Masked]';
+
+    const explicitQuotaMode = parseQuotaModeInput(options.quotaMode);
+    const stdinQuotaMode = parseQuotaModeInput(payload?.quota_mode);
+    const quotaMode: CliQuotaMode = explicitQuotaMode ?? stdinQuotaMode ?? 'left';
+    const hasExplicitQuotaMode = explicitQuotaMode !== null || stdinQuotaMode !== null;
+
+    const showCache = options.showCache !== undefined
+        ? options.showCache
+        : (typeof payload?.show_cache === 'boolean' ? payload.show_cache : false);
+    const showTitle = options.showTitle !== undefined
+        ? options.showTitle
+        : (typeof payload?.show_title === 'boolean' ? payload.show_title : false);
 
     const modelName = sanitizeTerminalText(payload?.model?.display_name || payload?.model?.id || '', 32)
         || (payload ? UNAVAILABLE_MARKER : 'ACM');
-    const workspaceName = extractWorkspaceName(payload);
-    const title = options.showTitle ? sanitizeTerminalText(payload?.conversation_title || '', 28) : '';
+    const mask = options.privacyMask !== undefined
+        ? options.privacyMask
+        : (payload?.privacy_masked === true);
+    const workspace = extractWorkspaceName(payload);
+    const workspaceName = workspace && mask ? maskedToken : workspace;
+    const title = showTitle && payload?.conversation_title
+        ? mask ? maskedToken : sanitizeTerminalText(payload.conversation_title, 28) : '';
     const agentState = sanitizeTerminalText(payload?.agent_state || '', 16).toLowerCase();
     const runningSubagents = countRunningSubagents(payload);
     const quotaSnap = extractCliQuotaSnapshot(payload);
-    const quotaPct = quotaSnap.pct;
-    const shouldRenderQuotaValue = options.showQuotaValue === true
-        || (options.showQuotaValue !== false && quotaSnap.hasExplicitUsd);
-    const quotaRemStr = shouldRenderQuotaValue
-        ? formatApproxCliCurrency(quotaSnap.remainingUsd, currencyInput)
+    const remPct = quotaSnap.pct;
+    const effectiveShowQuotaValue = options.showQuotaValue !== undefined
+        ? options.showQuotaValue
+        : (typeof payload?.show_quota_value === 'boolean' ? payload.show_quota_value : undefined);
+    const shouldRenderQuotaValue = effectiveShowQuotaValue === true
+        || (effectiveShowQuotaValue !== false && quotaSnap.hasExplicitUsd);
+
+    const displayQuotaUsd = (() => {
+        if (!shouldRenderQuotaValue) { return null; }
+        if (quotaMode !== 'used') { return quotaSnap.remainingUsd; }
+        if (quotaSnap.capUsd !== null && quotaSnap.remainingUsd !== null) {
+            return Math.max(0, quotaSnap.capUsd - quotaSnap.remainingUsd);
+        }
+        if (quotaSnap.capUsd !== null && quotaSnap.fraction !== null) {
+            return Math.max(0, (1 - quotaSnap.fraction) * quotaSnap.capUsd);
+        }
+        return null;
+    })();
+    const quotaValStr = shouldRenderQuotaValue
+        ? formatApproxCliCurrency(displayQuotaUsd, currencyInput)
         : '';
     const quotaCapStr = shouldRenderQuotaValue
         ? formatApproxCliCurrency(quotaSnap.capUsd, currencyInput)
@@ -914,30 +1246,57 @@ export function formatStatusLine(
     let quotaSegmentIdx = -1;
     let quotaColor = ANSI_GREEN;
     const quotaVariants: string[] = [];
-    if (quotaPct !== null) {
-        quotaColor = quotaPct <= 20 ? ANSI_RED : (quotaPct <= 40 ? ANSI_YELLOW : ANSI_GREEN);
-        if (quotaRemStr && quotaCapStr) {
-            quotaVariants.push(`Q ${quotaPct}% (${quotaRemStr}/${quotaCapStr})`);
-            quotaVariants.push(`Q ${quotaPct}% · ${quotaRemStr}`);
-        } else if (quotaRemStr) {
-            quotaVariants.push(`Q ${quotaPct}% · ${quotaRemStr}`);
+    if (remPct !== null) {
+        // Color always tracks remaining/used pressure regardless of left vs used display direction
+        quotaColor = remPct <= 20 ? ANSI_RED : (remPct <= 40 ? ANSI_YELLOW : ANSI_GREEN);
+        const displayPct = quotaMode === 'used'
+            ? (quotaSnap.fraction !== null ? Math.round((1 - quotaSnap.fraction) * 100) : Math.max(0, 100 - remPct))
+            : remPct;
+        const pctCore = isZh
+            ? (quotaMode === 'used' ? `已用 ${displayPct}%` : `剩 ${displayPct}%`)
+            : (quotaMode === 'used'
+                ? `${displayPct}% used`
+                : (hasExplicitQuotaMode ? `${displayPct}% left` : `${displayPct}%`));
+        if (quotaValStr && quotaCapStr) {
+            quotaVariants.push(`Q ${pctCore} (${quotaValStr}/${quotaCapStr})`);
+            quotaVariants.push(`Q ${pctCore} · ${quotaValStr}`);
+        } else if (quotaValStr) {
+            quotaVariants.push(`Q ${pctCore} · ${quotaValStr}`);
         } else if (quotaCapStr) {
-            quotaVariants.push(`Q ${quotaPct}% (Cap ${quotaCapStr})`);
+            quotaVariants.push(`Q ${pctCore} (Cap ${quotaCapStr})`);
         }
-        quotaVariants.push(`Q ${quotaPct}%`);
+        quotaVariants.push(`Q ${pctCore}`);
+        if (pctCore !== `${displayPct}%`) {
+            quotaVariants.push(`Q ${displayPct}%`);
+        }
         quotaSegmentIdx = segments.length;
         segments.push(paint(quotaVariants[0], quotaColor, color));
-    } else if (quotaRemStr || quotaCapStr) {
-        if (quotaRemStr && quotaCapStr) {
-            quotaVariants.push(`Q ${quotaRemStr}/${quotaCapStr}`);
-            quotaVariants.push(`Q ${quotaRemStr}`);
-        } else if (quotaRemStr) {
-            quotaVariants.push(`Q ${quotaRemStr}`);
+    } else if (quotaValStr || quotaCapStr) {
+        const dirWord = isZh
+            ? (quotaMode === 'used' ? '已用 ' : '剩 ')
+            : (quotaMode === 'used' ? 'used ' : (hasExplicitQuotaMode ? 'left ' : ''));
+        if (quotaValStr && quotaCapStr) {
+            quotaVariants.push(`Q ${dirWord}${quotaValStr}/${quotaCapStr}`);
+            quotaVariants.push(`Q ${dirWord}${quotaValStr}`);
+        } else if (quotaValStr) {
+            quotaVariants.push(`Q ${dirWord}${quotaValStr}`);
         } else {
             quotaVariants.push(`Q Cap ${quotaCapStr}`);
         }
         quotaSegmentIdx = segments.length;
         segments.push(paint(quotaVariants[0], ANSI_GREEN, color));
+    }
+
+    if (showCache) {
+        const cachePct = extractCliCacheHitPct(payload);
+        const cacheText = cachePct !== null ? formatCliCachePctText(cachePct) : UNAVAILABLE_MARKER;
+        const cacheLabel = isZh
+            ? `缓存 ${cacheText}`
+            : (cachePct !== null ? `${cacheText} cache` : `cache ${UNAVAILABLE_MARKER}`);
+        const cacheColor = cachePct === null
+            ? ANSI_DIM
+            : (cachePct >= 70 ? ANSI_GREEN : (cachePct >= 10 ? ANSI_CYAN : ANSI_YELLOW));
+        segments.push(paint(cacheLabel, cacheColor, color));
     }
 
     if (payload?.exceeds_200k_tokens === true) {
@@ -969,7 +1328,7 @@ export function formatStatusLine(
     const sep = paint(' | ', ANSI_DIM, color);
     let line = segments.join(sep);
 
-    // Respect optional maxWidth (compact quota variants, drop trailing segments, and hard-clamp ANSI-safely)
+    // Respect optional maxWidth (compact quota variants, drop trailing segments, and hard-clamp ANSI/OSC-8-safely)
     const effectiveMaxWidth = typeof options.maxWidth === 'number' && Number.isFinite(options.maxWidth) && options.maxWidth >= 32
         ? Math.floor(options.maxWidth)
         : (typeof payload?.terminal_width === 'number' && Number.isFinite(payload.terminal_width) && payload.terminal_width >= 32
@@ -977,7 +1336,6 @@ export function formatStatusLine(
             : undefined);
 
     if (effectiveMaxWidth !== undefined) {
-        const visibleLen = (s: string) => s.replace(CSI_RE, '').length;
         const active = [...segments];
         const minBeforeQuotaCompact = quotaSegmentIdx >= 0 ? quotaSegmentIdx + 1 : 3;
         while (active.length > minBeforeQuotaCompact && visibleLen(active.join(sep)) > effectiveMaxWidth) {
@@ -997,9 +1355,7 @@ export function formatStatusLine(
         }
         line = active.join(sep);
         if (visibleLen(line) > effectiveMaxWidth) {
-            const plain = line.replace(CSI_RE, '');
-            const clipped = `${plain.slice(0, Math.max(1, effectiveMaxWidth - 1)).trimEnd()}…`;
-            line = paint(clipped, ANSI_BOLD, color);
+            line = clipStyledTerminalLine(line, effectiveMaxWidth, color);
         }
     }
 
@@ -1013,8 +1369,9 @@ function formatHelpText(): string {
         '',
         'Usage:',
         '  agy-statusline.mjs [--currency <USD|CNY|EUR|JPY|GBP|KRW|HKD|TWD|CAD|AUD>] [--fx-rate <n>]',
-        '                     [--basis <compaction|native>] [--show-quota-value] [--no-color | --color]',
-        '                     [--show-title] [--max-width <cols>] [--timeout-ms <ms>] [--version] [--help]',
+        '                     [--basis <compaction|native>] [--quota-mode <left|used>] [--show-cache | --no-show-cache]',
+        '                     [--lang <en|zh>] [--show-quota-value | --no-show-quota-value] [--no-color | --color]',
+        '                     [--show-title] [--privacy-mask] [--max-width <cols>] [--timeout-ms <ms>] [--version] [--help]',
         '',
         'Reads official `agy` CLI statusLine JSON from stdin (64 KB cap, 1500 ms timeout) and',
         'prints strictly one sanitized status line. Configure in ~/.gemini/antigravity-cli/settings.json.',
@@ -1082,7 +1439,7 @@ export async function runStatusLineCli(options: {
         return writeLineHandlingEpipe(stdout, formatHelpText());
     }
     if (cliOpts.version) {
-        const ver = resolveRuntimeVersion({ fallbackVersion: FALLBACK_APP_VERSION });
+        const ver = resolveRuntimeVersion({ env, searchStartDir: '', fallbackVersion: FALLBACK_APP_VERSION });
         return writeLineHandlingEpipe(stdout, `agy-statusline ${ver}`);
     }
 
@@ -1090,20 +1447,58 @@ export async function runStatusLineCli(options: {
         maxBytes: cliOpts.maxStdinBytes,
         timeoutMs: cliOpts.timeoutMs,
     });
-    const payload = input.truncated ? null : parseStatusLinePayload(input.text);
+    const payload = input.truncated || input.timedOut ? null : parseStatusLinePayload(input.text);
+
+    // Enforce `explicit CLI flag > validated stdin JSON preference > env / local CLI default`
+    const stdinCurrency = parseValidatedCurrencyInput(payload?.currency);
+    const effectiveCurrencyCode: CurrencyCode = cliOpts.currencyExplicit
+        ? (cliOpts.currency ?? 'USD')
+        : (stdinCurrency ?? cliOpts.currency ?? 'USD');
     const currencyConfig: CurrencyConfig = {
-        code: cliOpts.currency ?? 'USD',
+        code: effectiveCurrencyCode,
         ...(cliOpts.customFxRate !== null && cliOpts.customFxRate !== undefined
-            ? { customRatePerUsd: cliOpts.customFxRate, customFxCurrency: cliOpts.currency ?? 'USD' }
+            ? { customRatePerUsd: cliOpts.customFxRate, customFxCurrency: effectiveCurrencyCode }
             : {}),
     };
+
+    const stdinBasis = parseValidatedBasisInput(payload?.basis);
+    const effectiveBasis: ContextDisplayBasis = cliOpts.basisExplicit
+        ? cliOpts.basis
+        : (stdinBasis ?? cliOpts.basis);
+
+    const stdinQuotaMode = parseQuotaModeInput(payload?.quota_mode);
+    const effectiveQuotaMode: CliQuotaMode | undefined = cliOpts.quotaModeExplicit
+        ? cliOpts.quotaMode
+        : (stdinQuotaMode ?? (cliOpts.quotaMode !== 'left' ? cliOpts.quotaMode : undefined));
+
+    const stdinLang = parseCliLangInput(payload?.lang);
+    const effectiveLang: CliStatusLineLang = cliOpts.langExplicit
+        ? cliOpts.lang
+        : (stdinLang ?? cliOpts.lang);
+
+    const effectiveShowCache: boolean = cliOpts.showCacheExplicit
+        ? cliOpts.showCache
+        : (typeof payload?.show_cache === 'boolean' ? payload.show_cache : cliOpts.showCache);
+
+    const effectiveShowTitle: boolean = cliOpts.showTitleExplicit
+        ? cliOpts.showTitle
+        : (typeof payload?.show_title === 'boolean' ? payload.show_title : cliOpts.showTitle);
+
+    const effectivePrivacyMask: boolean | undefined = cliOpts.privacyMaskExplicit
+        ? cliOpts.privacyMask
+        : undefined;
+
     const line = formatStatusLine(payload, {
         currency: currencyConfig,
-        basis: cliOpts.basis,
+        basis: effectiveBasis,
         color: shouldUseColor(cliOpts, env),
         maxWidth: cliOpts.maxWidth,
-        showTitle: cliOpts.showTitle,
+        showTitle: effectiveShowTitle,
+        privacyMask: effectivePrivacyMask,
         showQuotaValue: cliOpts.showQuotaValueExplicit ? cliOpts.showQuotaValue : undefined,
+        showCache: effectiveShowCache,
+        quotaMode: effectiveQuotaMode,
+        lang: effectiveLang,
         truncatedInput: input.truncated,
     });
 

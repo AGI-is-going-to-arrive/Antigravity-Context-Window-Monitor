@@ -29,14 +29,17 @@ import {
     MACOS_SYSTEM_APPLICATIONS_DIR,
     WINDOWS_DESKTOP_PS_SCRIPT,
     WINDOWS_EXE_REGISTRY_PS_SCRIPT,
+    WINDOWS_LOCALIZED_DESKTOP_NAMES,
     assertSafeMacOsBundleWriteTarget,
     buildLinuxBadgedSvg,
     buildLinuxDesktopEntry,
     buildLinuxLauncherScript,
     buildMacOsInfoPlist,
     buildMacOsLauncherScript as buildCoreMacOsLauncherScript,
+    buildWindowsBatchCommandSpec,
     buildWindowsExplorerRevealCommand,
     defaultCommandExists,
+    detectWindowsArglessAntigravityConflict,
     dirnameTargetPath,
     escapeFreedesktopExecArg,
     extractAntigravityExeFromLnkFile,
@@ -47,18 +50,34 @@ import {
     getWindowsExeFilesystemCandidates,
     isMacAppBundleInstalled,
     isOwnedMacCdpBundle,
+    isOwnedWindowsLegacyLauncherCmd,
+    isTransientLinuxAppImageMountPath,
     joinTargetPath,
     normalizePosixComparable,
+    normalizeWindows83Path,
     readMacBundleIdentifier,
     resolveCoreCdpLauncherPaths,
     resolveLauncherHomeDir,
+    resolveLinuxSnapPortFilePaths,
     resolveLinuxXdgDataHome,
+    resolveWindowsPowerShellExe,
     sanitizeLinuxXdgDir,
+    verifyWindowsShortcutFile,
+    type WindowsBatchCommandSpec,
     type WindowsExplorerRevealSpec,
+    type WindowsProcessSnapshotEntry,
+    type WindowsTrayConflictDetection,
 } from '../core/cdp-launcher-core';
 import type { CdpLauncherActionResult, CdpLauncherStatus } from './sidecar-types';
 
-export type { CdpLauncherActionResult, CdpLauncherStatus, WindowsExplorerRevealSpec };
+export type {
+    CdpLauncherActionResult,
+    CdpLauncherStatus,
+    WindowsBatchCommandSpec,
+    WindowsExplorerRevealSpec,
+    WindowsProcessSnapshotEntry,
+    WindowsTrayConflictDetection,
+};
 export {
     CDP_LAUNCHER_DISPLAY_NAME,
     LINUX_APPIMAGE_PROCESS_RE,
@@ -72,18 +91,27 @@ export {
     MACOS_SYSTEM_APPLICATIONS_DIR,
     WINDOWS_DESKTOP_PS_SCRIPT,
     WINDOWS_EXE_REGISTRY_PS_SCRIPT,
+    WINDOWS_LOCALIZED_DESKTOP_NAMES,
     buildLinuxBadgedSvg,
     buildLinuxDesktopEntry,
     buildLinuxLauncherScript,
     buildMacOsInfoPlist,
+    buildWindowsBatchCommandSpec,
     buildWindowsExplorerRevealCommand,
+    detectWindowsArglessAntigravityConflict,
     escapeFreedesktopExecArg,
     extractAntigravityExeFromLnkFile,
     getSafeCdpLaunchCommand,
     isOwnedMacCdpBundle,
+    isOwnedWindowsLegacyLauncherCmd,
+    isTransientLinuxAppImageMountPath,
+    normalizeWindows83Path,
     readMacBundleIdentifier,
+    resolveLinuxSnapPortFilePaths,
     resolveLinuxXdgDataHome,
+    resolveWindowsPowerShellExe,
     sanitizeLinuxXdgDir,
+    verifyWindowsShortcutFile,
 };
 
 export function buildMacOsLauncherScript(targetAppPath?: string): string {
@@ -160,6 +188,12 @@ export interface CdpLauncherOptions {
     ) => SpawnedLauncherProcessLike | undefined;
     /** Injectable PATH lookup for Linux `antigravity` / `xdg-open` / `flatpak` binary detection in tests. */
     commandExistsFn?: (cmd: string) => boolean;
+    /** Injectable Windows 8.3 short-path resolver (`fs.realpathSync.native` override for POSIX tests). */
+    realpathNativeFn?: (p: string) => string;
+    /** Optional injected running Windows process snapshot for non-killing tray conflict warnings (`XP-11`). */
+    runningProcesses?: readonly WindowsProcessSnapshotEntry[];
+    /** When `true` on `win32`, performs a read-only `Win32_Process` query for argless tray `Antigravity.exe` conflicts. */
+    checkRunningConflict?: boolean;
     /** Optional settle window (ms) for `revealCdpLauncherAsync` early-exit verification (default 150ms). */
     revealSettleMs?: number;
     /** Optional spawn timeout (ms) for `revealCdpLauncherAsync` (default 3000ms). */
@@ -282,11 +316,14 @@ function parseSingleLinePsOutput(raw: unknown): string | null {
  * Known Folder Move) and cache it at process level for >= 60s (`WINDOWS_DESKTOP_CACHE_TTL_MS`).
  */
 export async function resolveWindowsDesktopDirAsync(opts: CdpLauncherOptions = {}): Promise<string> {
+    const normWin = (p: string): string =>
+        normalizeWindows83Path(p, { platform: 'win32', realpathNativeFn: opts.realpathNativeFn });
     if (opts.desktopDir && opts.desktopDir.trim()) {
-        return opts.desktopDir.trim();
+        return normWin(opts.desktopDir.trim());
     }
     const env = opts.env ?? process.env;
-    const homeDir = resolveLauncherHomeDir(opts, 'win32');
+    const psExe = resolveWindowsPowerShellExe(opts.env);
+    const homeDir = normWin(resolveLauncherHomeDir(opts, 'win32'));
     const key = desktopCacheKey(homeDir);
     const nowFn = opts.now ?? (() => Date.now());
     const ttlMs = opts.desktopCacheTtlMs ?? WINDOWS_DESKTOP_CACHE_TTL_MS;
@@ -301,20 +338,20 @@ export async function resolveWindowsDesktopDirAsync(opts: CdpLauncherOptions = {
         return inFlight;
     }
 
-    const fallback = getFastWindowsDesktopFallback(homeDir, env);
+    const fallback = normWin(getFastWindowsDesktopFallback(homeDir, env));
     const promise = (async () => {
         let resolved = fallback;
         if (process.platform === 'win32' || typeof opts.execFileAsyncFn === 'function') {
             try {
                 const asyncRunner = createDefaultAsyncRunner(opts.execFileAsyncFn);
                 const raw = await asyncRunner(
-                    'powershell.exe',
+                    psExe,
                     ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_DESKTOP_PS_SCRIPT],
                     { env, windowsHide: true, stdio: 'pipe', timeout: 3_000, encoding: 'utf8' },
                 );
                 const cleaned = parseSingleLinePsOutput(raw);
                 if (cleaned) {
-                    resolved = cleaned;
+                    resolved = normWin(cleaned);
                 }
             } catch {
                 // Fallback cleanly to fast heuristic / %USERPROFILE%\Desktop
@@ -379,10 +416,14 @@ function resolveWindowsDesktopDirForAction(
     homeDir: string,
     env: NodeJS.ProcessEnv,
 ): string {
+    const normWin = (p: string): string =>
+        normalizeWindows83Path(p, { platform: 'win32', realpathNativeFn: opts.realpathNativeFn });
     if (opts.desktopDir && opts.desktopDir.trim()) {
-        return opts.desktopDir.trim();
+        return normWin(opts.desktopDir.trim());
     }
-    const key = desktopCacheKey(homeDir);
+    const psExe = resolveWindowsPowerShellExe(opts.env);
+    const normHome = normWin(homeDir);
+    const key = desktopCacheKey(normHome);
     const nowFn = opts.now ?? (() => Date.now());
     const ttlMs = opts.desktopCacheTtlMs ?? WINDOWS_DESKTOP_CACHE_TTL_MS;
     const cached = windowsDesktopDirCache.get(key);
@@ -390,18 +431,18 @@ function resolveWindowsDesktopDirForAction(
         return cached.dir;
     }
 
-    let resolved = getFastWindowsDesktopFallback(homeDir, env);
+    let resolved = normWin(getFastWindowsDesktopFallback(normHome, env));
     if (process.platform === 'win32' || typeof opts.execFileSyncFn === 'function') {
         try {
             const runner = createDefaultRunner(opts.execFileSyncFn);
             const raw = runner(
-                'powershell.exe',
+                psExe,
                 ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_DESKTOP_PS_SCRIPT],
                 { env, windowsHide: true, stdio: 'pipe', timeout: 3_000, encoding: 'utf8' },
             );
             const cleaned = parseSingleLinePsOutput(raw);
             if (cleaned) {
-                resolved = cleaned;
+                resolved = normWin(cleaned);
             }
         } catch {
             // Fallback cleanly to %USERPROFILE%\Desktop
@@ -468,14 +509,18 @@ export async function resolveWindowsAntigravityExeAsync(opts: CdpLauncherOptions
             if (process.platform === 'win32' || typeof opts.execFileAsyncFn === 'function') {
                 try {
                     const asyncRunner = createDefaultAsyncRunner(opts.execFileAsyncFn);
+                    const psExe = resolveWindowsPowerShellExe(opts.env);
                     const raw = await asyncRunner(
-                        'powershell.exe',
+                        psExe,
                         ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_EXE_REGISTRY_PS_SCRIPT],
                         { env, windowsHide: true, stdio: 'pipe', timeout: 3_000, encoding: 'utf8' },
                     );
                     const cleaned = parseSingleLinePsOutput(raw);
                     if (cleaned && /antigravity\.exe$/i.test(cleaned)) {
-                        found = cleaned;
+                        found = normalizeWindows83Path(cleaned, {
+                            platform: 'win32',
+                            realpathNativeFn: opts.realpathNativeFn,
+                        });
                     }
                 } catch {
                     // Best-effort registry fallback
@@ -1063,31 +1108,77 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
         }
 
         if (resolved.platform === 'win32' && resolved.winDesktopLnkPath && resolved.winStartMenuLnkPath) {
-            // Clean up legacy `.cmd` wrapper if present from earlier versions
-            if (resolved.winCmdPath && fs.existsSync(resolved.winCmdPath)) {
+            const runner = createDefaultRunner(effectiveOpts.execFileSyncFn);
+            const psExe = resolveWindowsPowerShellExe(effectiveOpts.env);
+            const targetExe = normalizeWindows83Path(resolved.targetAppPath, {
+                platform: 'win32',
+                realpathNativeFn: effectiveOpts.realpathNativeFn,
+            });
+            const stageSuffix = `.acm-stage-${process.pid}-${Date.now()}`;
+            const stagedDesktopLnk = `${resolved.winDesktopLnkPath}${stageSuffix}`;
+            const stagedStartMenuLnk = `${resolved.winStartMenuLnkPath}${stageSuffix}`;
+
+            const cleanupStagedLnks = () => {
+                for (const staged of [stagedDesktopLnk, stagedStartMenuLnk]) {
+                    try {
+                        if (fs.existsSync(staged)) {
+                            fs.rmSync(staged, { force: true });
+                        }
+                    } catch {
+                        // Best-effort staging rollback
+                    }
+                }
+            };
+
+            const psEnv: NodeJS.ProcessEnv = {
+                ...(effectiveOpts.env ?? process.env),
+                ACM_LNK_DESKTOP: stagedDesktopLnk,
+                ACM_LNK_STARTMENU: stagedStartMenuLnk,
+                ACM_TARGET_EXE: targetExe,
+                ACM_WORKDIR: dirnameTargetPath('win32', targetExe),
+                ACM_BADGE_ICON_PATH: resolved.winIconPath || '',
+            };
+
+            // Transactional `.lnk` staging (XP-10): create & validate both `.lnk` files first;
+            // roll back staged files and preserve any existing legacy `.cmd` on mid-creation failure!
+            try {
+                runner(
+                    psExe,
+                    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_SHORTCUT_PS_SCRIPT],
+                    { env: psEnv, windowsHide: true, stdio: 'pipe', timeout: 15_000 },
+                );
+
+                if (
+                    !verifyWindowsShortcutFile(stagedDesktopLnk, targetExe)
+                    || !verifyWindowsShortcutFile(stagedStartMenuLnk, targetExe)
+                ) {
+                    throw new Error(
+                        'Windows shortcut staging verification failed (missing or invalid .lnk target fingerprint)',
+                    );
+                }
+
+                fs.mkdirSync(path.dirname(resolved.winDesktopLnkPath), { recursive: true });
+                fs.mkdirSync(path.dirname(resolved.winStartMenuLnkPath), { recursive: true });
+                fs.renameSync(stagedDesktopLnk, resolved.winDesktopLnkPath);
+                fs.renameSync(stagedStartMenuLnk, resolved.winStartMenuLnkPath);
+            } catch (stageErr) {
+                cleanupStagedLnks();
+                throw stageErr;
+            }
+
+            // Clean up legacy `.cmd` wrapper ONLY after both `.lnk` files are verified & committed,
+            // and ONLY if the `.cmd` file carries our ACM launcher target fingerprint (XP-10)!
+            if (
+                resolved.winCmdPath
+                && fs.existsSync(resolved.winCmdPath)
+                && isOwnedWindowsLegacyLauncherCmd(resolved.winCmdPath)
+            ) {
                 try {
                     fs.rmSync(resolved.winCmdPath, { force: true });
                 } catch {
                     // Best-effort legacy cleanup
                 }
             }
-
-            const runner = createDefaultRunner(effectiveOpts.execFileSyncFn);
-            const targetExe = resolved.targetAppPath;
-            const psEnv: NodeJS.ProcessEnv = {
-                ...(effectiveOpts.env ?? process.env),
-                ACM_LNK_DESKTOP: resolved.winDesktopLnkPath,
-                ACM_LNK_STARTMENU: resolved.winStartMenuLnkPath,
-                ACM_TARGET_EXE: targetExe,
-                ACM_WORKDIR: dirnameTargetPath('win32', targetExe),
-                ACM_BADGE_ICON_PATH: resolved.winIconPath || '',
-            };
-
-            runner(
-                'powershell.exe',
-                ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_SHORTCUT_PS_SCRIPT],
-                { env: psEnv, windowsHide: true, stdio: 'pipe', timeout: 15_000 },
-            );
 
             // Clean up stale fallback Desktop `.lnk` if OneDrive redirected Desktop succeeded
             if (
@@ -1106,12 +1197,54 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
             // If plugin data dir is empty (e.g. legacy .cmd removed and .ico fell back), tidy it up
             cleanupEmptyDir(resolved.winCmdPath);
 
-            const status = inspectCdpLauncher({ ...effectiveOpts, desktopDir: resolved.winDesktopDir });
+            // Non-killing Windows system-tray argless `Antigravity.exe` conflict detection (XP-11)
+            let procSnapshot: readonly WindowsProcessSnapshotEntry[] = effectiveOpts.runningProcesses ?? [];
+            if (
+                procSnapshot.length === 0
+                && effectiveOpts.checkRunningConflict === true
+                && (process.platform === 'win32' || typeof effectiveOpts.execFileSyncFn === 'function')
+            ) {
+                try {
+                    const trayProbePs = [
+                        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);',
+                        '$p = @(Get-CimInstance Win32_Process -Filter "Name=\'Antigravity.exe\'" -ErrorAction SilentlyContinue |',
+                        '  ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; name=[string]$_.Name; commandLine=[string]$_.CommandLine } });',
+                        '$p | ConvertTo-Json -Compress',
+                    ].join(' ');
+                    const rawProcJson = runner(
+                        psExe,
+                        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', trayProbePs],
+                        { env: effectiveOpts.env ?? process.env, windowsHide: true, stdio: 'pipe', timeout: 2_500, encoding: 'utf8' },
+                    );
+                    const text = Buffer.isBuffer(rawProcJson)
+                        ? rawProcJson.toString('utf8')
+                        : (typeof rawProcJson === 'string' ? rawProcJson : '');
+                    const trimmed = text.replace(/^\uFEFF/, '').trim();
+                    if (trimmed) {
+                        const parsed = JSON.parse(trimmed) as unknown;
+                        procSnapshot = (Array.isArray(parsed) ? parsed : [parsed]) as WindowsProcessSnapshotEntry[];
+                    }
+                } catch {
+                    // Best-effort non-fatal tray check
+                }
+            }
+            const trayConflict = detectWindowsArglessAntigravityConflict(procSnapshot);
+
+            const baseStatus = inspectCdpLauncher({ ...effectiveOpts, desktopDir: resolved.winDesktopDir });
+            const status: CdpLauncherStatus = trayConflict.hasArglessConflict
+                ? {
+                    ...baseStatus,
+                    noteEn: `${baseStatus.noteEn} ${trayConflict.warningEn}`,
+                    noteZh: `${baseStatus.noteZh}${trayConflict.warningZh}`,
+                }
+                : baseStatus;
+            const baseMsgEn = `Created direct Windows CDP shortcuts (Desktop & Start Menu) pointing to Antigravity.exe --remote-debugging-port=0 at "${status.launcherPath}". Right-click "Antigravity (CDP)" to Pin to Taskbar (avoid pinning the running taskbar icon directly).`;
+            const baseMsgZh = `已创建直连 Antigravity.exe --remote-debugging-port=0 的 Windows 持久化快捷方式（桌面与开始菜单）："${status.launcherPath}"。可右键「Antigravity (CDP)」快捷方式直接「固定到任务栏」（无黑框闪烁；请勿右键运行中的任务栏图标固定）。`;
             return {
                 ok: true,
                 status,
-                messageEn: `Created direct Windows CDP shortcuts (Desktop & Start Menu) pointing to Antigravity.exe --remote-debugging-port=0 at "${status.launcherPath}". Right-click "Antigravity (CDP)" to Pin to Taskbar (avoid pinning the running taskbar icon directly).`,
-                messageZh: `已创建直连 Antigravity.exe --remote-debugging-port=0 的 Windows 持久化快捷方式（桌面与开始菜单）："${status.launcherPath}"。可右键「Antigravity (CDP)」快捷方式直接「固定到任务栏」（无黑框闪烁；请勿右键运行中的任务栏图标固定）。`,
+                messageEn: trayConflict.hasArglessConflict ? `${baseMsgEn} ${trayConflict.warningEn}` : baseMsgEn,
+                messageZh: trayConflict.hasArglessConflict ? `${baseMsgZh}${trayConflict.warningZh}` : baseMsgZh,
             };
         }
 
@@ -1570,14 +1703,20 @@ export function removeCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
         const status = inspectCdpLauncher(
             resolved.winDesktopDir ? { ...effectiveOpts, desktopDir: resolved.winDesktopDir } : effectiveOpts,
         );
+        const linuxUnpinEn = resolved.platform === 'linux' && removedAny
+            ? ' If you pinned "Antigravity (CDP)" to your Dock, Dash, or Favorites, please unpin that dock icon manually.'
+            : '';
+        const linuxUnpinZh = resolved.platform === 'linux' && removedAny
+            ? '如已将「Antigravity (CDP)」固定到停靠栏或收藏夹，请手动右键取消固定。'
+            : '';
         return {
             ok: true,
             status,
             messageEn: removedAny
-                ? `Removed persistent CDP launcher (${resolved.launcherPath}).`
+                ? `Removed persistent CDP launcher (${resolved.launcherPath}).${linuxUnpinEn}`
                 : `Persistent CDP launcher was not installed (${resolved.launcherPath}).`,
             messageZh: removedAny
-                ? `已移除持久化 CDP 启动器（${resolved.launcherPath}）。`
+                ? `已移除持久化 CDP 启动器（${resolved.launcherPath}）。${linuxUnpinZh}`
                 : `未检测到已安装的持久化 CDP 启动器（${resolved.launcherPath}）。`,
         };
     } catch (err) {

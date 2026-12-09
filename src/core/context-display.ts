@@ -899,3 +899,263 @@ export function formatObservationDiagnostic(
         observedAtMs: obs.observedAtMs,
     });
 }
+
+// ─── v2 Unified Session Display Projection & 4-Facet Health Engine ───────────
+
+export const DEFAULT_V2_CONTEXT_WARNING_PCT = 65;
+export const DEFAULT_V2_CONTEXT_CRITICAL_PCT = 85;
+
+export type ProjectedSessionWatermarkKind =
+    | 'long_ctx_200k_ref'
+    | 'billing_tier'
+    | 'compaction_line';
+
+export interface ProjectedSessionWatermark {
+    readonly id: string;
+    readonly kind: ProjectedSessionWatermarkKind;
+    readonly tokens: number;
+    readonly positionPct: number;
+    readonly exceeded: boolean;
+    readonly labelEn: string;
+    readonly labelZh: string;
+}
+
+export interface SessionHealthFacets {
+    /** 0..100 score weighted 0.30 */
+    readonly cacheEfficiencyScore: number;
+    /** 0..100 score weighted 0.20 */
+    readonly contextLeannessScore: number;
+    /** 0..100 score weighted 0.25 */
+    readonly turnGrowthPaceScore: number;
+    /** 0..100 score weighted 0.25 */
+    readonly reliabilityScore: number;
+}
+
+export interface ProjectSessionDisplayInput {
+    model?: string | null;
+    usedTokens: number | null | undefined;
+    compactionLimit: number | null | undefined;
+    nativeLimit?: number | null | undefined;
+    displayBasis?: ContextDisplayBasis;
+    hasTiered200kPricing?: boolean;
+    callCount?: number | null;
+    tokenCacheHitPct?: number | null;
+    errorCallCount?: number | null;
+    retryCount?: number | null;
+    turnContextDeltas?: readonly number[];
+    warningThresholdPct?: number;
+    criticalThresholdPct?: number;
+}
+
+export interface ProjectedSessionObservation {
+    readonly displayBasis: ContextDisplayBasis;
+    readonly usedTokens: number | null;
+    readonly activeLimitTokens: number | null;
+    readonly compactionLimitTokens: number | null;
+    readonly nativeLimitTokens: number | null;
+    readonly hasDualCap: boolean;
+    readonly activePct: number | null;
+    readonly activePctRaw: number | null;
+    readonly compactionPct: number | null;
+    readonly nativePct: number | null;
+    readonly geometryFillPct: number;
+    readonly isOverflow: boolean;
+    readonly pressureLevel: 'unknown' | 'normal' | 'warning' | 'critical' | 'overflow';
+    readonly watermarks: readonly ProjectedSessionWatermark[];
+    readonly medianPositiveTurnDeltaTokens: number | null;
+    readonly estTurnsToCompaction: number | null;
+    readonly healthScore: number | null;
+    readonly healthFacets: SessionHealthFacets | null;
+}
+
+function modelHasReal200kBillingTier(model: string | null | undefined, explicitFlag?: boolean): boolean {
+    if (typeof explicitFlag === 'boolean') {
+        return explicitFlag;
+    }
+    const raw = (model || '').trim().toLowerCase();
+    if (!raw) { return false; }
+    // Gemini 4 Carbon & Argon and Gemini 3.8/3.7/3.6 Flash & 3.1 Pro have >200K tiered list pricing;
+    // Gemini 4 Neon, Gemini 4 Hydrogen, and Claude Opus/Sonnet 5.5 are flat-rate up to 1M!
+    return /carbon|argon|m427|m43[78]|m667|m41[789]|m681|3\.[678]-flash|m31[89]|m32[02]|m29[89]|m300|m7[123]|3\.1-pro|gemini-pro-agent|m16\b|m36\b/i.test(raw);
+}
+
+function computeMedianPositive(values: readonly number[]): number | null {
+    const pos = values
+        .filter(v => typeof v === 'number' && Number.isFinite(v) && v > 0)
+        .sort((a, b) => a - b);
+    if (pos.length < 2) { return null; }
+    const mid = Math.floor(pos.length / 2);
+    return pos.length % 2 === 1
+        ? pos[mid]
+        : (pos[mid - 1] + pos[mid]) / 2;
+}
+
+function clamp0To100(v: number): number {
+    if (!Number.isFinite(v) || v <= 0) { return 0; }
+    if (v >= 100) { return 100; }
+    return v;
+}
+
+/**
+ * Single-source v2 session display projector (`512K ↔ 1M`, `200K Long-Ctx Ref` vs `200K Billing Tier`,
+ * headroom turns to compaction, and 4-facet weighted Health `0.30 / 0.20 / 0.25 / 0.25`).
+ */
+export function projectSessionDisplay(input: ProjectSessionDisplayInput): ProjectedSessionObservation {
+    const hasUsed = typeof input.usedTokens === 'number' && Number.isFinite(input.usedTokens) && input.usedTokens >= 0;
+    const usedTokens = hasUsed ? Math.round(input.usedTokens!) : null;
+    const cpLimit = normalizePositiveLimit(input.compactionLimit);
+    const natLimitRaw = normalizePositiveLimit(input.nativeLimit);
+    const natLimit = natLimitRaw !== null && cpLimit !== null
+        ? Math.max(natLimitRaw, cpLimit)
+        : (natLimitRaw ?? cpLimit);
+
+    const requestedBasis: ContextDisplayBasis = input.displayBasis === 'native' ? 'native' : 'compaction';
+    const activeLimitTokens = requestedBasis === 'native'
+        ? (natLimit ?? cpLimit)
+        : (cpLimit ?? natLimit);
+    const effectiveBasis: ContextDisplayBasis = requestedBasis === 'native' && natLimit !== null
+        ? 'native'
+        : 'compaction';
+
+    const hasDualCap = cpLimit !== null && natLimit !== null && cpLimit < natLimit;
+
+    const activePctRaw = usedTokens !== null && activeLimitTokens !== null && activeLimitTokens > 0
+        ? (usedTokens / activeLimitTokens) * 100
+        : null;
+    const activePct = activePctRaw !== null ? roundPct1(activePctRaw) : null;
+    const compactionPctRaw = usedTokens !== null && cpLimit !== null && cpLimit > 0
+        ? (usedTokens / cpLimit) * 100
+        : activePctRaw;
+    const compactionPct = compactionPctRaw !== null ? roundPct1(compactionPctRaw) : null;
+    const nativePct = usedTokens !== null && natLimit !== null && natLimit > 0
+        ? roundPct1((usedTokens / natLimit) * 100)
+        : null;
+
+    const geometryFillPct = clampGeometryPct(activePctRaw);
+    const isOverflow = (activePctRaw !== null && activePctRaw > 100)
+        || (compactionPctRaw !== null && compactionPctRaw > 100);
+
+    const warnPct = typeof input.warningThresholdPct === 'number' && Number.isFinite(input.warningThresholdPct)
+        ? input.warningThresholdPct
+        : DEFAULT_V2_CONTEXT_WARNING_PCT;
+    const critPct = typeof input.criticalThresholdPct === 'number' && Number.isFinite(input.criticalThresholdPct)
+        ? input.criticalThresholdPct
+        : DEFAULT_V2_CONTEXT_CRITICAL_PCT;
+
+    const pressurePct = compactionPctRaw ?? activePctRaw;
+    let pressureLevel: ProjectedSessionObservation['pressureLevel'] = 'unknown';
+    if (pressurePct !== null) {
+        if (pressurePct > 100) { pressureLevel = 'overflow'; }
+        else if (pressurePct >= critPct) { pressureLevel = 'critical'; }
+        else if (pressurePct >= warnPct) { pressureLevel = 'warning'; }
+        else { pressureLevel = 'normal'; }
+    }
+
+    // Build axis-aligned watermarks (`200K Long-Ctx Ref` vs `200K Billing Tier` + `Compaction Ceiling`)
+    const watermarks: ProjectedSessionWatermark[] = [];
+    if (activeLimitTokens !== null && activeLimitTokens > LONG_CONTEXT_200K_TOKENS) {
+        const isBillingTier = modelHasReal200kBillingTier(input.model, input.hasTiered200kPricing);
+        watermarks.push(Object.freeze({
+            id: isBillingTier ? 'tier_200k' : 'ref_200k',
+            kind: isBillingTier ? 'billing_tier' : 'long_ctx_200k_ref',
+            tokens: LONG_CONTEXT_200K_TOKENS,
+            positionPct: roundPct1((LONG_CONTEXT_200K_TOKENS / activeLimitTokens) * 100),
+            exceeded: usedTokens !== null && usedTokens > LONG_CONTEXT_200K_TOKENS,
+            labelEn: isBillingTier ? '200K Billing Tier' : '200K Long-Ctx Ref',
+            labelZh: isBillingTier ? '200K 阶梯计费线' : '200K 长上下文参考线',
+        }));
+    }
+    if (effectiveBasis === 'native' && hasDualCap && cpLimit !== null && activeLimitTokens !== null) {
+        watermarks.push(Object.freeze({
+            id: 'compaction_ceiling',
+            kind: 'compaction_line',
+            tokens: cpLimit,
+            positionPct: roundPct1((cpLimit / activeLimitTokens) * 100),
+            exceeded: usedTokens !== null && usedTokens >= cpLimit,
+            labelEn: 'Auto-Compaction Line',
+            labelZh: '自动压缩触发线',
+        }));
+    }
+
+    // Median positive per-turn delta & estimated turns remaining before compaction
+    const medianDelta = computeMedianPositive(input.turnContextDeltas ?? []);
+    const estTurnsToCompaction = medianDelta !== null && usedTokens !== null && cpLimit !== null
+        ? Math.floor(Math.max(0, cpLimit - usedTokens) / medianDelta)
+        : null;
+
+    // 4-Facet Weighted Health Score (`0.30 cache + 0.20 lean + 0.25 pace + 0.25 reliability`)
+    // Returns `null` on 0-call or unmeasured 0-token fresh sessions (never fabricates 100/100).
+    const callCount = typeof input.callCount === 'number' && Number.isFinite(input.callCount)
+        ? Math.floor(input.callCount)
+        : null;
+    const hasSessionActivity = callCount !== null
+        ? callCount > 0
+        : (usedTokens !== null && usedTokens > 0);
+
+    let healthScore: number | null = null;
+    let healthFacets: SessionHealthFacets | null = null;
+    if (hasSessionActivity) {
+        // Facet 1 (0.30): Cache Efficiency (`0..100`, neutral `75` on single-turn warm-up when cache hit is unreported)
+        const cacheEfficiencyScore = typeof input.tokenCacheHitPct === 'number' && Number.isFinite(input.tokenCacheHitPct)
+            ? clamp0To100((input.tokenCacheHitPct / 85) * 100)
+            : (callCount === 1 ? 75 : 60);
+
+        // Facet 2 (0.20): Context Leanness (`100` under 35% compaction pressure, tapering to `0` at 100%+)
+        const occPct = pressurePct ?? 0;
+        const contextLeannessScore = occPct <= 35
+            ? 100
+            : clamp0To100(100 - ((occPct - 35) / 65) * 100);
+
+        // Facet 3 (0.25): Turn Growth Pace (`100` when delta <= 3% of compaction ceiling, tapering to `0` at >= 20%)
+        let turnGrowthPaceScore = 85;
+        if (medianDelta !== null && cpLimit !== null && cpLimit > 0) {
+            const deltaPct = (medianDelta / cpLimit) * 100;
+            turnGrowthPaceScore = deltaPct <= 3
+                ? 100
+                : clamp0To100(100 - ((deltaPct - 3) / 17) * 100);
+        }
+
+        // Facet 4 (0.25): Reliability (`100` with 0 errors/retries, penalized per error/retry ratio)
+        const denomCalls = Math.max(1, callCount ?? 1);
+        const errCount = Math.max(0, Math.floor(input.errorCallCount ?? 0));
+        const retries = Math.max(0, Math.floor(input.retryCount ?? 0));
+        const faultPenalty = ((errCount * 2 + retries) / denomCalls) * 100;
+        const reliabilityScore = clamp0To100(100 - faultPenalty);
+
+        healthFacets = Object.freeze({
+            cacheEfficiencyScore: Math.round(cacheEfficiencyScore),
+            contextLeannessScore: Math.round(contextLeannessScore),
+            turnGrowthPaceScore: Math.round(turnGrowthPaceScore),
+            reliabilityScore: Math.round(reliabilityScore),
+        });
+        healthScore = Math.round(
+            clamp0To100(
+                0.30 * cacheEfficiencyScore
+                + 0.20 * contextLeannessScore
+                + 0.25 * turnGrowthPaceScore
+                + 0.25 * reliabilityScore,
+            ),
+        );
+    }
+
+    return Object.freeze({
+        displayBasis: effectiveBasis,
+        usedTokens,
+        activeLimitTokens,
+        compactionLimitTokens: cpLimit,
+        nativeLimitTokens: natLimit,
+        hasDualCap,
+        activePct,
+        activePctRaw,
+        compactionPct,
+        nativePct,
+        geometryFillPct,
+        isOverflow,
+        pressureLevel,
+        watermarks: Object.freeze(watermarks),
+        medianPositiveTurnDeltaTokens: medianDelta,
+        estTurnsToCompaction,
+        healthScore,
+        healthFacets,
+    });
+}

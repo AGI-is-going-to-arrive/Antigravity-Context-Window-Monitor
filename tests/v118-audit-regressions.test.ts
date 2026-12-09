@@ -5,7 +5,7 @@ import * as vm from 'vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
 import { getHostBridgeScript } from '../src/app/host-bridge';
-import { injectSidecarHeadAndScripts, isCommandAllowedForScope } from '../src/app/sidecar-server';
+import { createSidecarHandler, injectSidecarHeadAndScripts, isCommandAllowedForScope } from '../src/app/sidecar-server';
 import { getThemeAdapterStyles } from '../src/app/theme-adapter';
 import { createSidecarRuntimeProvider, type SidecarDocumentParams, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 import {
@@ -534,7 +534,7 @@ describe('v1.18.0 Wave 1 Core Bridge, Theme, IDE IPC, Onboarding & Audit Regress
                     platform: 'darwin',
                     homeDir: macHome,
                     systemAppsDir: readonlySys,
-                    appPath: '/Applications/Antigravity.app',
+                    appPath: path.join(macHome, 'Fixture.app'),
                 });
                 expect(macRes.ok).toBe(true);
                 expect(macRes.status.launcherPath).toContain(path.join(macHome, 'Applications', 'Antigravity (CDP).app'));
@@ -555,13 +555,17 @@ describe('v1.18.0 Wave 1 Core Bridge, Theme, IDE IPC, Onboarding & Audit Regress
         });
         providers.push(provider);
 
-        // Unmask win-1 only
-        const unm = await provider.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', masked: false });
-        expect(unm.ok).toBe(true);
-        const snap1 = await provider.getSnapshot({ viewMode: 'aux', windowId: 'win-1' });
-        const snap2 = await provider.getSnapshot({ viewMode: 'aux', windowId: 'win-2' });
-        expect(snap1.privacyMasked).toBe(false);
-        expect(snap2.privacyMasked).toBe(true);
+        const handler = createSidecarHandler(provider, { isSidecarEnv: true });
+        const panel = (boundWindowId: string) => ({ authScope: 'sdk' as const, subject: { verifiedPrincipalId: 'fixture', sessionId: 'session', boundWindowId } });
+        const snapshot = (windowId: string) => handler.handleSnapshotQuery({ viewMode: 'aux', windowId }, undefined, panel(windowId));
+        expect((await snapshot('win-1')).body).toMatchObject({ snapshot: { privacyMasked: true } });
+        const change = { command: 'setPrivacyMask', windowId: 'win-1', masked: false };
+        expect((await handler.handleActionPayload(change, panel('win-2'))).status).toBe(403);
+        expect(await handler.handleActionPayload(change, panel('win-1'))).toMatchObject({ status: 200, body: { ok: true, snapshot: { privacyMasked: false } } });
+        expect((await snapshot('win-1')).body).toMatchObject({ snapshot: { privacyMasked: false } });
+        expect((await snapshot('win-2')).body).toMatchObject({ snapshot: { privacyMasked: true } });
+        expect(await handler.handleSnapshotQuery({ windowId: 'win-1' }, undefined, panel('win-2'))).toMatchObject({ status: 403, body: null });
+        expect(await handler.handleSnapshotQuery({ windowId: 'win-1' })).toMatchObject({ status: 403, body: null });
     });
 
     it('P0-3 handoff (#8/#9): suffixRecovered + lastModelUsage publishes live context while non-recovered hasGaps stays incomplete', async () => {

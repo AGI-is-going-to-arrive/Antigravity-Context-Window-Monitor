@@ -31,6 +31,14 @@ export const MACOS_SYSTEM_APPLICATIONS_DIR = '/Applications';
 export const LINUX_CDP_ICON_FILENAME = 'antigravity-cdp.svg';
 export const LINUX_FLATPAK_APP_ID = 'com.google.Antigravity';
 
+export const WINDOWS_LOCALIZED_DESKTOP_NAMES = [
+    'Desktop',
+    '桌面',
+    'Bureau',
+    'Escritorio',
+    'デスクトップ',
+] as const;
+
 export const LINUX_FLATPAK_BOUNDARY_NOTE_EN =
     'Flatpak runs inside a user-controlled sandbox: launch via `flatpak run com.google.Antigravity --remote-debugging-port=0` (or its exported shim). Flatpak only sees directories granted by its sandbox permissions and stores DevToolsActivePort under `~/.var/app/com.google.Antigravity/config/Antigravity/`.';
 export const LINUX_FLATPAK_BOUNDARY_NOTE_ZH =
@@ -69,6 +77,8 @@ export interface CoreLauncherPathOptions {
     desktopDir?: string;
     /** Injectable PATH command lookup for Linux (`antigravity`, `flatpak`). */
     commandExistsFn?: (cmd: string) => boolean;
+    /** Injectable Windows 8.3 short-path resolver (`fs.realpathSync.native` override for POSIX tests). */
+    realpathNativeFn?: (p: string) => string;
     /** Injectable fs ops for hermetic tests. */
     fsOps?: CoreLauncherFsOps;
 }
@@ -273,8 +283,8 @@ export function resolveLinuxXdgConfigHome(
 export function isLinuxFlatpakTarget(targetAppPath: string | undefined): boolean {
     if (!targetAppPath) { return false; }
     const trimmed = targetAppPath.trim();
-    return trimmed.startsWith('flatpak:')
-        || /\/flatpak\/exports\/bin\/com\.google\.Antigravity$/i.test(trimmed);
+    return trimmed === `flatpak:${LINUX_FLATPAK_APP_ID}`
+        || /\/flatpak\/exports\/bin\/com\.google\.Antigravity$/.test(trimmed);
 }
 
 export function resolveLinuxFlatpakPortFilePath(
@@ -282,6 +292,19 @@ export function resolveLinuxFlatpakPortFilePath(
     appId = LINUX_FLATPAK_APP_ID,
 ): string {
     return path.posix.join(homeDir, '.var', 'app', appId, 'config', 'Antigravity', 'DevToolsActivePort');
+}
+
+export function resolveLinuxSnapPortFilePaths(homeDir: string): readonly [string, string] {
+    return [
+        path.posix.join(homeDir, 'snap', 'antigravity', 'current', '.config', 'Antigravity', 'DevToolsActivePort'),
+        path.posix.join(homeDir, 'snap', 'antigravity', 'common', '.config', 'Antigravity', 'DevToolsActivePort'),
+    ];
+}
+
+export function isTransientLinuxAppImageMountPath(candidate: string | undefined | null): boolean {
+    if (typeof candidate !== 'string') { return false; }
+    const trimmed = candidate.trim();
+    return /^\/tmp\/\.mount_[^/]+(?:\/|$)/i.test(trimmed);
 }
 
 export function detectLinuxFlatpakInstallation(options: {
@@ -367,7 +390,11 @@ export function findLinuxAppImageCandidate(
     if (typeof env.APPIMAGE === 'string' && env.APPIMAGE.trim()) {
         const candidate = env.APPIMAGE.trim();
         try {
-            if (LINUX_APPIMAGE_PROCESS_RE.test(candidate) && existsFn(candidate)) {
+            if (
+                !isTransientLinuxAppImageMountPath(candidate)
+                && LINUX_APPIMAGE_PROCESS_RE.test(candidate)
+                && existsFn(candidate)
+            ) {
                 return candidate;
             }
         } catch {
@@ -376,6 +403,7 @@ export function findLinuxAppImageCandidate(
     }
     const dirs = [
         joinTargetPath('linux', homeDir, 'Applications'),
+        joinTargetPath('linux', homeDir, 'Apps'),
         joinTargetPath('linux', homeDir, '.local', 'bin'),
     ];
     for (const dir of dirs) {
@@ -384,7 +412,7 @@ export function findLinuxAppImageCandidate(
             for (const entry of readdirFn(dir)) {
                 if (/antigravity.*\.appimage$/i.test(entry)) {
                     const full = joinTargetPath('linux', dir, entry);
-                    if (statFn(full).isFile()) {
+                    if (!isTransientLinuxAppImageMountPath(full) && statFn(full).isFile()) {
                         return full;
                     }
                 }
@@ -691,7 +719,135 @@ export function resolveMacSystemAppsDir(
     return MACOS_SYSTEM_APPLICATIONS_DIR;
 }
 
-// ─── Windows Program Files, OneDrive, .lnk & Verbatim Reveal Helpers ─────────
+// ─── Windows Program Files, OneDrive, 8.3 Paths, .lnk & Reveal Helpers ──────
+
+/**
+ * Resolve the absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`
+ * binary on Windows so CWD `powershell.exe` planting can never hijack invocation (`XP-08`).
+ */
+export function resolveWindowsPowerShellExe(env?: NodeJS.ProcessEnv): string {
+    const effectiveEnv = env ?? process.env;
+    const rawRoot = effectiveEnv.SystemRoot
+        || effectiveEnv.SYSTEMROOT
+        || effectiveEnv.WINDIR
+        || effectiveEnv.windir
+        || (env === undefined || process.platform === 'win32' ? 'C:\\Windows' : '');
+    const trimmed = typeof rawRoot === 'string' ? rawRoot.trim().replace(/[\\/]+$/, '') : '';
+    if (trimmed) {
+        return path.win32.join(trimmed, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    }
+    return 'powershell.exe';
+}
+
+/**
+ * Expand Windows 8.3 short-path segments (`YANGJU~1`, `PROGRA~1`, `ANTIGR~1`) via
+ * `fs.realpathSync.native` (or an injected resolver in POSIX cross-platform tests),
+ * walking up to the nearest existing ancestor when the leaf file does not exist yet (`XP-07`).
+ */
+export function normalizeWindows83Path(
+    rawPath: string,
+    options: {
+        platform?: NodeJS.Platform;
+        realpathNativeFn?: (p: string) => string;
+    } = {},
+): string {
+    if (typeof rawPath !== 'string') { return ''; }
+    const trimmed = rawPath.trim();
+    if (!trimmed) { return ''; }
+    const effectivePlatform = options.platform ?? process.platform;
+    if ((effectivePlatform !== 'win32' || process.platform !== 'win32') && !options.realpathNativeFn) {
+        return trimmed;
+    }
+    const nativeRealpath: ((p: string) => string) | undefined =
+        options.realpathNativeFn
+        ?? (typeof fs.realpathSync?.native === 'function' ? fs.realpathSync.native : fs.realpathSync);
+    if (!nativeRealpath) {
+        return trimmed;
+    }
+    try {
+        return nativeRealpath(trimmed);
+    } catch {
+        // Walk up to nearest existing parent directory so non-existent leaf `.lnk` files still expand 8.3 parents
+        const tailSegments: string[] = [];
+        let cursor = trimmed;
+        for (let depth = 0; depth < 24; depth++) {
+            const parent = path.win32.dirname(cursor);
+            const base = path.win32.basename(cursor);
+            if (!parent || parent === cursor || !base) {
+                break;
+            }
+            tailSegments.unshift(base);
+            cursor = parent;
+            try {
+                const resolvedParent = nativeRealpath(cursor);
+                if (resolvedParent) {
+                    return path.win32.join(resolvedParent, ...tailSegments);
+                }
+            } catch {
+                // Keep walking upward
+            }
+        }
+        return trimmed;
+    }
+}
+
+export interface WindowsBatchCommandSpec {
+    cmd: string;
+    args: ['/d', '/s', '/c', string];
+    options: {
+        windowsHide: true;
+        shell: false;
+        windowsVerbatimArguments: true;
+    };
+}
+
+/**
+ * Construct a metacharacter-safe `cmd.exe /d /s /c` invocation for `.cmd` / `.bat`
+ * wrappers under paths containing spaces, parentheses, or `&` (e.g.
+ * `C:\Program Files (x86)\R&D\agy-node.cmd`) (`XP-08`).
+ */
+export function buildWindowsBatchCommandSpec(
+    batchFilePath: string,
+    args: readonly string[] = [],
+    env?: NodeJS.ProcessEnv,
+): WindowsBatchCommandSpec {
+    if (typeof batchFilePath !== 'string' || !batchFilePath.trim()) {
+        throw new Error('Windows batch file path is required');
+    }
+    const cleanBatch = batchFilePath.trim();
+    if (/[\0\r\n"]/.test(cleanBatch)) {
+        throw new Error('Windows batch file path contains forbidden control or quote characters');
+    }
+    for (const arg of args) {
+        if (/[\0\r\n]/.test(arg)) {
+            throw new Error('Windows batch argument contains forbidden control characters');
+        }
+    }
+    const effectiveEnv = env ?? process.env;
+    const rawComSpec = effectiveEnv.ComSpec || effectiveEnv.COMSPEC || '';
+    const sysRoot = (
+        effectiveEnv.SystemRoot
+        || effectiveEnv.SYSTEMROOT
+        || effectiveEnv.WINDIR
+        || effectiveEnv.windir
+        || 'C:\\Windows'
+    ).trim().replace(/[\\/]+$/, '');
+    const cmdExe = rawComSpec.trim()
+        ? rawComSpec.trim()
+        : path.win32.join(sysRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+
+    const quoteBatchToken = (token: string): string => `"${token.replace(/"/g, '""')}"`;
+    const innerCmd = [quoteBatchToken(cleanBatch), ...args.map(quoteBatchToken)].join(' ');
+    return {
+        cmd: cmdExe,
+        args: ['/d', '/s', '/c', `"${innerCmd}"`],
+        options: {
+            windowsHide: true,
+            shell: false,
+            windowsVerbatimArguments: true,
+        },
+    };
+}
 
 export function getFastWindowsDesktopFallback(
     homeDir: string,
@@ -702,14 +858,27 @@ export function getFastWindowsDesktopFallback(
     const statFn = fsOps?.statSync ?? fs.statSync;
     for (const oneDriveRoot of [env.OneDrive, env.OneDriveCommercial, env.OneDriveConsumer]) {
         if (typeof oneDriveRoot === 'string' && oneDriveRoot.trim()) {
-            const candidate = joinTargetPath('win32', oneDriveRoot.trim(), 'Desktop');
-            try {
-                if (existsFn(candidate) && statFn(candidate).isDirectory()) {
-                    return candidate;
+            const root = oneDriveRoot.trim();
+            for (const desktopName of WINDOWS_LOCALIZED_DESKTOP_NAMES) {
+                const candidate = joinTargetPath('win32', root, desktopName);
+                try {
+                    if (existsFn(candidate) && statFn(candidate).isDirectory()) {
+                        return candidate;
+                    }
+                } catch {
+                    // ignore
                 }
-            } catch {
-                // ignore
             }
+        }
+    }
+    for (const desktopName of WINDOWS_LOCALIZED_DESKTOP_NAMES) {
+        const candidate = joinTargetPath('win32', homeDir, desktopName);
+        try {
+            if (existsFn(candidate) && statFn(candidate).isDirectory()) {
+                return candidate;
+            }
+        } catch {
+            // ignore
         }
     }
     return joinTargetPath('win32', homeDir, 'Desktop');
@@ -827,6 +996,154 @@ export function findWindowsAntigravityExeFromShortcuts(
 }
 
 /**
+ * Verify that a legacy `launch-antigravity-cdp.cmd` file carries our ACM launcher
+ * target fingerprint before removing it during `.cmd -> .lnk` migration (`XP-10`).
+ */
+export function isOwnedWindowsLegacyLauncherCmd(
+    cmdPath: string | undefined,
+    fsOps?: CoreLauncherFsOps,
+): boolean {
+    if (!cmdPath) { return false; }
+    const lstatFn = fsOps?.lstatSync ?? fs.lstatSync;
+    const readFileFn = fsOps?.readFileSync ?? fs.readFileSync;
+    try {
+        const st = lstatFn(cmdPath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > MAX_LNK_INSPECT_BYTES) {
+            return false;
+        }
+        const content = readFileFn(cmdPath, 'utf8');
+        return content.includes('Antigravity Context Monitor')
+            || (/antigravity\.exe/i.test(content) && content.includes('--remote-debugging-port'));
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Validate a newly staged Windows `.lnk` file before committing it into place
+ * and before deleting any legacy `.cmd` launcher (`XP-10`).
+ */
+export function verifyWindowsShortcutFile(
+    lnkPath: string | undefined,
+    expectedTargetExe?: string,
+    fsOps?: CoreLauncherFsOps,
+): boolean {
+    if (!lnkPath) { return false; }
+    const lstatFn = fsOps?.lstatSync ?? fs.lstatSync;
+    const readFileFn = fsOps?.readFileSync ?? fs.readFileSync;
+    try {
+        const st = lstatFn(lnkPath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_LNK_INSPECT_BYTES) {
+            return false;
+        }
+        const buf = readFileFn(lnkPath);
+        if (!Buffer.isBuffer(buf) || buf.length === 0) {
+            return false;
+        }
+        // Real MS Shell Link binary header starts with HeaderSize 0x0000004C (`4C 00 00 00`)
+        const isBinaryShellLink = buf.length >= 20
+            && buf[0] === 0x4c
+            && buf[1] === 0x00
+            && buf[2] === 0x00
+            && buf[3] === 0x00;
+        if (isBinaryShellLink) {
+            const extractedExe = extractAntigravityExeFromLnkBuffer(buf);
+            if (!extractedExe) {
+                return false;
+            }
+            if (expectedTargetExe && expectedTargetExe.trim()) {
+                const normExtracted = extractedExe.replace(/\//g, '\\').toLowerCase();
+                const normExpected = expectedTargetExe.trim().replace(/\//g, '\\').toLowerCase();
+                if (normExtracted !== normExpected && !normExtracted.endsWith('\\antigravity.exe')) {
+                    return false;
+                }
+            }
+            const decodedUtf16 = buf.toString('utf16le');
+            const decodedLatin1 = buf.toString('latin1');
+            if (
+                !decodedUtf16.includes('--remote-debugging-port')
+                && !decodedLatin1.includes('--remote-debugging-port')
+            ) {
+                return false;
+            }
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export interface WindowsProcessSnapshotEntry {
+    readonly pid?: number;
+    readonly name?: string;
+    readonly commandLine?: string;
+}
+
+export interface WindowsTrayConflictDetection {
+    readonly hasArglessConflict: boolean;
+    readonly hasCdpInstance: boolean;
+    readonly arglessPids: readonly number[];
+    readonly warningEn: string;
+    readonly warningZh: string;
+}
+
+/**
+ * Pure non-killing detector for a running argless `Antigravity.exe` instance
+ * (including minimized Windows system-tray resident instances) (`XP-11`).
+ * NEVER kills any process — produces user-facing tray quit instructions.
+ */
+export function detectWindowsArglessAntigravityConflict(
+    processes: readonly WindowsProcessSnapshotEntry[],
+): WindowsTrayConflictDetection {
+    const arglessPids: number[] = [];
+    let hasCdpInstance = false;
+
+    for (const proc of processes) {
+        if (!proc) { continue; }
+        const name = typeof proc.name === 'string' ? proc.name.trim() : '';
+        const cmd = typeof proc.commandLine === 'string' ? proc.commandLine.trim() : '';
+        const combined = `${name} ${cmd}`.trim();
+        if (!combined) { continue; }
+        if (
+            /(?:^|\s)["']?--type=/i.test(cmd)
+            || /\bantigravity[\s-]+(?:ide|tools)\b/i.test(combined)
+            || /\blanguage_server\b/i.test(combined)
+            || /\bantigravity-context-monitor\b/i.test(combined)
+        ) {
+            continue;
+        }
+        const isMainExe = /^antigravity\.exe$/i.test(name)
+            || /(?:^|[\\/"'])Antigravity\.exe(?=["'\s]|$)/i.test(cmd);
+        if (!isMainExe) { continue; }
+
+        if (/--remote-debugging-port(?:=|\s+)\d+/i.test(cmd)) {
+            hasCdpInstance = true;
+        } else {
+            if (typeof proc.pid === 'number' && Number.isSafeInteger(proc.pid) && proc.pid > 0) {
+                arglessPids.push(proc.pid);
+            } else {
+                arglessPids.push(0);
+            }
+        }
+    }
+
+    const hasArglessConflict = !hasCdpInstance && arglessPids.length > 0;
+    const realPids = arglessPids.filter(p => p > 0);
+    const pidSuffix = realPids.length > 0 ? ` (PID ${realPids.join(', ')})` : '';
+    return {
+        hasArglessConflict,
+        hasCdpInstance,
+        arglessPids: realPids,
+        warningEn: hasArglessConflict
+            ? `Notice: Antigravity.exe${pidSuffix} is currently running without --remote-debugging-port (check the Windows system tray / notification area). Quit Antigravity completely from the system tray before launching "Antigravity (CDP)", otherwise single-instance handoff will reuse the running argless process.`
+            : '',
+        warningZh: hasArglessConflict
+            ? `提示：检测到未开启 --remote-debugging-port 的 Antigravity.exe${pidSuffix} 正在运行（可能驻留在 Windows 系统托盘/通知区域）。请先从系统托盘右键完全退出 Antigravity，再启动「Antigravity (CDP)」，否则单实例复用会沿用无参进程。`
+            : '',
+    };
+}
+
+/**
  * Build a verbatim `explorer.exe` reveal spec: uses `['/select,', '"' + targetPath + '"']`
  * with `windowsVerbatimArguments: true` and `shell: false` so paths containing
  * spaces, commas, semicolons, or Unicode select cleanly without quote-escaping bugs.
@@ -894,8 +1211,8 @@ export function getCdpLauncherPlatformNotes(
     }
     if (platform === 'linux') {
         return {
-            noteEn: `Creates a zero-patch CDP-badged desktop entry at "${launcherPath}" and wrapper in ~/.local/bin/antigravity-cdp (handles standard/Snap/Flatpak/AppImage detection with non-killing conflict dialog and StartupWMClass=Antigravity). Pin "Antigravity (CDP)" from the Ubuntu Application Launcher / Show Apps ("Pin to Dash" / "Add to Favorites") rather than pinning the running Dock window icon. ${LINUX_FLATPAK_BOUNDARY_NOTE_EN}`,
-            noteZh: `在 "${launcherPath}" 创建带 CDP 角标的零侵入桌面入口并在 ~/.local/bin/antigravity-cdp 生成启动脚本（兼容标准安装/Snap/Flatpak/AppImage 检测、冲突时弹窗提醒绝不强杀，保留 StartupWMClass=Antigravity）。请在 Ubuntu「显示应用」菜单中搜索「Antigravity (CDP)」并选择「固定到停靠栏 / 添加到收藏夹」，切勿右键运行中的窗口图标固定。${LINUX_FLATPAK_BOUNDARY_NOTE_ZH}`,
+            noteEn: `Creates a zero-patch CDP-badged desktop entry at "${launcherPath}" and wrapper in ~/.local/bin/antigravity-cdp (handles standard/Snap/Flatpak/AppImage detection with non-killing conflict dialog, X11 StartupWMClass=Antigravity, and Wayland app_id=Antigravity). Pin "Antigravity (CDP)" from the Application Launcher / Show Apps ("Pin to Dash" / "Add to Favorites") rather than pinning the running Dock window icon. ${LINUX_FLATPAK_BOUNDARY_NOTE_EN}`,
+            noteZh: `在 "${launcherPath}" 创建带 CDP 角标的零侵入桌面入口并在 ~/.local/bin/antigravity-cdp 生成启动脚本（兼容标准安装/Snap/Flatpak/AppImage 检测、冲突时弹窗提醒绝不强杀，同时适配 X11 StartupWMClass=Antigravity 与 Wayland app_id=Antigravity）。请在「显示应用」菜单中搜索「Antigravity (CDP)」并选择「固定到停靠栏 / 添加到收藏夹」，切勿右键运行中的窗口图标固定。${LINUX_FLATPAK_BOUNDARY_NOTE_ZH}`,
         };
     }
     return {
@@ -967,11 +1284,9 @@ export function resolveCoreCdpLauncherPaths(opts: CoreLauncherPathOptions = {}):
         if (!targetAppPath) {
             const targetCandidates = [
                 ...(macSystemAppsDir ? [joinTargetPath('darwin', macSystemAppsDir, 'Antigravity.app')] : []),
-                '/Applications/Antigravity.app',
                 joinTargetPath('darwin', homeDir, 'Applications', 'Antigravity.app'),
             ];
-            targetAppPath = targetCandidates.find((p) => existsFn(p))
-                || (macSystemAppsDir ? joinTargetPath('darwin', macSystemAppsDir, 'Antigravity.app') : '/Applications/Antigravity.app');
+            targetAppPath = targetCandidates.find(candidate => existsFn(candidate)) ?? targetCandidates[0];
         }
 
         const auxiliaryPaths = macCandidateAppDirs.filter(
@@ -995,20 +1310,29 @@ export function resolveCoreCdpLauncherPaths(opts: CoreLauncherPathOptions = {}):
     }
 
     if (platform === 'win32') {
-        const localAppData = env.LOCALAPPDATA?.trim()
-            ? env.LOCALAPPDATA.trim()
-            : joinTargetPath('win32', homeDir, 'AppData', 'Local');
-        const appData = env.APPDATA?.trim()
-            ? env.APPDATA.trim()
-            : joinTargetPath('win32', homeDir, 'AppData', 'Roaming');
+        const normWin = (p: string): string =>
+            normalizeWindows83Path(p, { platform: 'win32', realpathNativeFn: opts.realpathNativeFn });
+        const normHomeDir = normWin(homeDir);
+        const localAppData = normWin(
+            env.LOCALAPPDATA?.trim()
+                ? env.LOCALAPPDATA.trim()
+                : joinTargetPath('win32', normHomeDir, 'AppData', 'Local'),
+        );
+        const appData = normWin(
+            env.APPDATA?.trim()
+                ? env.APPDATA.trim()
+                : joinTargetPath('win32', normHomeDir, 'AppData', 'Roaming'),
+        );
         const winDataDir = joinTargetPath('win32', localAppData, 'AntigravityContextMonitor');
         const winCmdPath = joinTargetPath('win32', winDataDir, 'launch-antigravity-cdp.cmd');
         const winIconPath = joinTargetPath('win32', winDataDir, 'antigravity-cdp.ico');
-        const winDesktopDir = opts.desktopDir?.trim()
-            ? opts.desktopDir.trim()
-            : getFastWindowsDesktopFallback(homeDir, env, fsOps);
+        const winDesktopDir = normWin(
+            opts.desktopDir?.trim()
+                ? opts.desktopDir.trim()
+                : getFastWindowsDesktopFallback(normHomeDir, env, fsOps),
+        );
         const winDesktopLnkPath = joinTargetPath('win32', winDesktopDir, `${CDP_LAUNCHER_DISPLAY_NAME}.lnk`);
-        const winFallbackDesktopLnkPath = joinTargetPath('win32', homeDir, 'Desktop', `${CDP_LAUNCHER_DISPLAY_NAME}.lnk`);
+        const winFallbackDesktopLnkPath = joinTargetPath('win32', normHomeDir, 'Desktop', `${CDP_LAUNCHER_DISPLAY_NAME}.lnk`);
         const winStartMenuLnkPath = joinTargetPath(
             'win32',
             appData,
@@ -1019,12 +1343,13 @@ export function resolveCoreCdpLauncherPaths(opts: CoreLauncherPathOptions = {}):
             `${CDP_LAUNCHER_DISPLAY_NAME}.lnk`,
         );
 
-        let targetAppPath = opts.appPath?.trim() || '';
+        let targetAppPath = opts.appPath?.trim() ? normWin(opts.appPath.trim()) : '';
         if (!targetAppPath) {
             const fsCandidates = getWindowsExeFilesystemCandidates(localAppData, env);
-            targetAppPath = fsCandidates.find((p) => existsFn(p))
-                || findWindowsAntigravityExeFromShortcuts(homeDir, appData, env, fsOps)
+            const rawTarget = fsCandidates.find((p) => existsFn(p))
+                || findWindowsAntigravityExeFromShortcuts(normHomeDir, appData, env, fsOps)
                 || joinTargetPath('win32', localAppData, 'Programs', 'Antigravity', 'Antigravity.exe');
+            targetAppPath = normWin(rawTarget);
         }
 
         const auxiliaryPaths = [winStartMenuLnkPath, winIconPath, winCmdPath];
@@ -1035,7 +1360,7 @@ export function resolveCoreCdpLauncherPaths(opts: CoreLauncherPathOptions = {}):
         return {
             platform,
             supported: true,
-            homeDir,
+            homeDir: normHomeDir,
             launcherPath: winDesktopLnkPath,
             targetAppPath,
             auxiliaryPaths,
@@ -1067,8 +1392,10 @@ export function resolveCoreCdpLauncherPaths(opts: CoreLauncherPathOptions = {}):
             LINUX_CDP_ICON_FILENAME,
         );
 
-        let targetAppPath = opts.appPath?.trim() || '';
+        const rawAppPath = opts.appPath?.trim() || '';
+        let targetAppPath = isTransientLinuxAppImageMountPath(rawAppPath) ? '' : rawAppPath;
         if (!targetAppPath) {
+            const durableAppImage = findLinuxAppImageCandidate(homeDir, env, fsOps);
             const candidates = getLinuxTargetCandidates(homeDir, env);
             const flatpakDetection = detectLinuxFlatpakInstallation({
                 homeDir,
@@ -1076,10 +1403,12 @@ export function resolveCoreCdpLauncherPaths(opts: CoreLauncherPathOptions = {}):
                 fsOps,
                 commandExistsFn: opts.commandExistsFn,
             });
-            targetAppPath = candidates.find((p) => existsFn(p))
-                || findLinuxAppImageCandidate(homeDir, env, fsOps)
-                || flatpakDetection.launchTarget
-                || 'antigravity';
+            targetAppPath = (isTransientLinuxAppImageMountPath(rawAppPath) && durableAppImage)
+                ? durableAppImage
+                : (candidates.find((p) => existsFn(p))
+                    || durableAppImage
+                    || flatpakDetection.launchTarget
+                    || 'antigravity');
         }
 
         return {
@@ -1283,8 +1612,9 @@ export function buildMacOsLauncherScript(targetAppPath = '/Applications/Antigrav
 }
 
 export function buildLinuxLauncherScript(targetAppPath?: string): string {
-    const rawTarget = targetAppPath && targetAppPath.trim() && targetAppPath.trim() !== 'antigravity'
-        ? targetAppPath.trim().replace(/[\r\n]+/g, '')
+    const trimmedTarget = targetAppPath ? targetAppPath.trim().replace(/[\r\n]+/g, '') : '';
+    const rawTarget = trimmedTarget && trimmedTarget !== 'antigravity' && !isTransientLinuxAppImageMountPath(trimmedTarget)
+        ? trimmedTarget
         : 'antigravity';
     const cleanTarget = rawTarget || 'antigravity';
 
@@ -1294,9 +1624,18 @@ export function buildLinuxLauncherScript(targetAppPath?: string): string {
         '',
         '# Zero-patch persistent CDP launcher generated by Antigravity Context Monitor.',
         '# Detects standard binary, Snap, Flatpak, and AppImage instances while excluding antigravity-cdp itself.',
-        '# Never terminates Antigravity — shows a friendly localized dialog if an argless instance is open.',
+        '# Never persists transient /tmp/.mount_* FUSE paths and never terminates Antigravity.',
         `DEFAULT_BIN=${escapeSingleQuotedPosix(cleanTarget)}`,
         'APP_BIN="${ANTIGRAVITY_BIN:-$DEFAULT_BIN}"',
+        'case "$APP_BIN" in',
+        '  /tmp/.mount_*)',
+        '    if [ -n "${APPIMAGE:-}" ] && [ -f "${APPIMAGE}" ]; then',
+        '      APP_BIN="$APPIMAGE"',
+        '    else',
+        '      APP_BIN="antigravity"',
+        '    fi',
+        '    ;;',
+        'esac',
         '',
         'is_zh_locale() {',
         '  loc="${ACM_LAUNCHER_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}"',
@@ -1420,6 +1759,7 @@ export function buildLinuxDesktopEntry(wrapperPath: string, iconValue = 'antigra
         'Terminal=false',
         'Categories=Development;IDE;',
         'StartupWMClass=Antigravity',
+        'X-Wayland-App-Id=Antigravity',
         '',
     ].join('\n');
 }
@@ -1457,11 +1797,18 @@ export function buildLinuxBadgedSvg(
     ].join('\n');
 }
 
-export const WINDOWS_DESKTOP_PS_SCRIPT =
-    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')";
+export const WINDOWS_DESKTOP_PS_SCRIPT = [
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$d = [Environment]::GetFolderPath(\'Desktop\')',
+    'if (-not $d) {',
+    '  $raw = (Get-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders" -Name Desktop -ErrorAction SilentlyContinue).Desktop',
+    '  if ($raw) { $d = [Environment]::ExpandEnvironmentVariables($raw) }',
+    '}',
+    'if ($d) { Write-Output $d }',
+].join('; ');
 
 export const WINDOWS_EXE_REGISTRY_PS_SCRIPT = [
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$paths = @(',
     '  "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*",',
     '  "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*",',

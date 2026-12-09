@@ -1050,7 +1050,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             expect(item.text).not.toContain('令牌');
             expect(hover).not.toContain('令牌');
             expect(hover).toContain('tokens');
-            expect(item.text).toContain('60.0 tok/s');
+            expect(item.text).toContain(lang === 'zh' ? '60.0 词元/秒' : '60.0 tok/s');
 
             if (lang === 'zh') {
                 expect(item.text).toContain('缓存 76.9%');
@@ -1277,8 +1277,8 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             expect(hover).toContain('**Retry Waste**');
             expect(hover).toContain('`429`');
             // 1-click footer with Activity, Cost, Refresh & trusted commands
-            expect(hover).toContain('antigravity-context-monitor.showDetails?%5B%22gmdata%22%5D');
-            expect(hover).toContain('antigravity-context-monitor.showDetails?%5B%22pricing%22%5D');
+            expect(hover).toContain('antigravity-context-monitor.showDetails?%5B%22requests%22%5D');
+            expect(hover).toContain('antigravity-context-monitor.showDetails?%5B%22usage%22%5D');
             expect(hover).toContain('command:antigravity-context-monitor.refresh');
             expect((md.isTrusted as { enabledCommands: string[] }).enabledCommands).toContain('antigravity-context-monitor.refresh');
 
@@ -1749,13 +1749,13 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             manager.refreshFromConfig();
             expect(totalSetterWrites()).toBe(0);
 
-            // Transition to active warning (>=50%) commits backgroundColor once; repeated polls commit 0
+            // Transition to active warning (>=65% v2 Graphite calm threshold) commits backgroundColor once; repeated polls commit 0
             const warningUsage = makeContextUsage({
                 model: 'MODEL_PLACEHOLDER_M535',
                 modelDisplayName: 'Gemini 4 Neon (XHigh)',
-                contextUsed: 120_000,
+                contextUsed: 130_000,
                 contextLimit: 200_000,
-                usagePercent: 60,
+                usagePercent: 65,
             });
             manager.update(warningUsage);
             expect(writes.backgroundColor).toBe(1);

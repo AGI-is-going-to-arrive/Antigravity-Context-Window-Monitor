@@ -4,6 +4,7 @@
  * and unit tests can import this module without an IDE host.
  */
 
+import { createHash } from 'node:crypto';
 import {
     DiagnosticAliasMap,
     formatObservationDiagnostic,
@@ -52,6 +53,62 @@ export {
     type LastUpdateCheckRecord,
     type OrchestratorPricingMode,
 } from '../durable-state';
+
+// ─── Per-Panel Window Isolation & Snapshot Representation Contracts ──────────
+
+const panelScope = Symbol('panelScope');
+export type PanelScope = 'sdk' | 'standalone';
+
+export interface SidecarSubject {
+    verifiedPrincipalId: string;
+    sessionId: string;
+    boundWindowId: string;
+    readonly [panelScope]?: PanelScope;
+}
+
+export function isSidecarSubject(value: unknown): value is SidecarSubject {
+    if (!value || typeof value !== 'object') { return false; }
+    const subject = value as Partial<SidecarSubject>;
+    return [subject.verifiedPrincipalId, subject.sessionId, subject.boundWindowId].every(id =>
+        typeof id === 'string' && id.length <= 256 && id.trim().length > 0 && id === id.trim() && !/[\x00-\x1f]/.test(id));
+}
+
+export function inPanelScope(subject: SidecarSubject, scope: PanelScope): SidecarSubject {
+    return { verifiedPrincipalId: subject.verifiedPrincipalId, sessionId: subject.sessionId, boundWindowId: subject.boundWindowId, [panelScope]: scope };
+}
+
+export function projectionWindowId(subject: SidecarSubject): string {
+    return 'win-' + createHash('sha256').update(JSON.stringify([
+        subject[panelScope], subject.verifiedPrincipalId, subject.sessionId, subject.boundWindowId,
+    ])).digest('hex');
+}
+
+export interface SnapshotDimensions {
+    stateRevision: number;
+    dataRevision: string | number | null;
+    selectionRevision: number;
+    selectedAccountKey: string;
+    effectivePollIntervalMs: number;
+    authScope: string;
+    subject: SidecarSubject;
+    viewMode: string;
+    includeTabs: boolean;
+    includeHtml: boolean;
+    privacyMasked: boolean;
+    language: string;
+    copyRegister: 'plain' | 'technical';
+}
+
+export function computeSnapshotRepresentationKey(ctx: SnapshotDimensions): string {
+    return createHash('sha256').update(JSON.stringify([
+        ctx.stateRevision, ctx.dataRevision, ctx.selectionRevision, ctx.selectedAccountKey, ctx.authScope,
+        ctx.subject.verifiedPrincipalId, ctx.subject.sessionId, ctx.subject.boundWindowId,
+        ctx.viewMode, ctx.includeTabs, ctx.includeHtml, ctx.privacyMasked, ctx.language, ctx.copyRegister, ctx.effectivePollIntervalMs,
+    ])).digest('hex');
+}
+
+export const snapshotDimensions = Symbol('snapshotDimensions');
+export const actionSubject = Symbol('actionSubject');
 
 /**
  * Forward-compatible v1.18 AppSettings extension fields shared between App sidecar
@@ -433,6 +490,9 @@ export interface SidecarRenderContext {
 }
 
 export interface SidecarSnapshotQuery {
+    subject?: SidecarSubject;
+    includeTabs?: boolean;
+    copyRegister?: 'plain' | 'technical';
     /** Active host conversation ID (deprecated on GET; ignored for focus mutation — use syncHostFocus). */
     conversationId?: string;
     /** Active workspace folder URIs (deprecated on GET; ignored for root mutation — use registerWorkspaces). */
@@ -469,6 +529,7 @@ export interface SidecarConversationOption {
 }
 
 export interface SidecarSnapshotPayload {
+    [snapshotDimensions]?: SnapshotDimensions;
     /** Rendered tab pane HTML fragments matching the webview incremental update contract. */
     tabs?: Record<string, string | boolean>;
     /** Formatted update clock time (24h HH:MM:SS). */
@@ -542,6 +603,7 @@ export type SidecarActionCommand =
     | (string & {});
 
 export interface SidecarActionRequest {
+    [actionSubject]?: { subject: SidecarSubject; authScope: string };
     command: SidecarActionCommand;
     [key: string]: unknown;
 }
@@ -564,6 +626,7 @@ export interface SidecarActionResponse {
 }
 
 export interface SidecarHealthResponse {
+    instanceId: string;
     buildId?: string;
     ok: true;
     version: string;
@@ -991,11 +1054,24 @@ const CUSTOM_VALIDATORS: Record<string, (v: unknown) => { ok: true; value: unkno
     subscriptionPlan: validateSubscriptionPlan,
     subscriptionMonthlyFee: validateSubscriptionMonthlyFee,
 };
+const LOCAL_BACKUP_KEYS = new Map([
+    'appComposerRingEnabled', 'appTopBarEnabled', 'cdpTopBarDensity', 'cdpOverlayEnabled',
+    'cdpOverlayFontSize', 'cdpOverlayHighContrast', 'cdpOverlayPort', 'cdpOverlayAutoLaunch',
+    'cdpAutoAttach', 'remoteDebuggingPort', 'setupCdpLauncher', 'autoCheckUpdates',
+].map(key => [key.toLowerCase(), key] as const));
+
+function localBackupKeyLabel(rawKey: string): string | undefined {
+    const key = rawKey.trim().toLowerCase();
+    return LOCAL_BACKUP_KEYS.get(key) ?? (key.startsWith('cdpoverlay') ? 'cdpOverlayUnknown' : undefined);
+}
+
 export const PORTABLE_SETTINGS_ALLOWLIST: readonly string[] = Object.freeze([
     ...BOOL_KEYS, ...Object.keys(INT_BOUNDS), ...Object.keys(ENUM_VALUES),
     ...Object.keys(CUSTOM_VALIDATORS), 'customFxCurrency',
-]);
+].filter(key => !localBackupKeyLabel(key)));
 const ALLOWLIST_SET = new Set<string>(PORTABLE_SETTINGS_ALLOWLIST);
+const BACKUP_ROOT_KEYS = new Set(['schemaVersion', 'kind', 'exportedAt', 'settings', 'customPricing']);
+const REPORTABLE_NONPORTABLE_KEYS = new Set(['csrfToken', 'lastUpdateCheck', 'workspaceUris', 'activeConversationId', 'stateFilePath']);
 const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface SettingsBackupPayload {
@@ -1008,7 +1084,7 @@ export interface SettingsBackupPayload {
 export interface ParsedSettingsBackupSuccess {
     ok: true;
     settingsPatch: Partial<AppSettingsWithV118>;
-    overlayPrefsPatch: { cdpOverlayFontSize?: CdpOverlayFontSizePreset; cdpOverlayHighContrast?: boolean };
+    overlayPrefsPatch: Readonly<Record<string, never>>;
     customPricing?: Record<string, ValidatedModelPricing>;
     appliedKeys: string[];
     strippedKeys: string[];
@@ -1044,14 +1120,27 @@ export function buildSettingsBackupJson(
     return { payload, json };
 }
 
-function hasProtoKey(obj: unknown, d = 0): boolean {
-    if (!obj || typeof obj !== 'object' || d > 8) { return false; }
-    return Array.isArray(obj) ? obj.some(v => hasProtoKey(v, d + 1)) : Object.keys(obj as Record<string, unknown>).some(k => PROTO_KEYS.has(k) || hasProtoKey((obj as Record<string, unknown>)[k], d + 1));
+function stripNonportableBackupKeys(root: Record<string, unknown>, stripped: Set<string>): boolean {
+    const pending: Record<string, unknown>[] = [root];
+    while (pending.length) {
+        const node = pending.pop()!;
+        for (const [key, value] of Object.entries(node)) {
+            if (PROTO_KEYS.has(key)) { return false; }
+            if (value !== null && typeof value === 'object') { pending.push(value as Record<string, unknown>); }
+            const localLabel = localBackupKeyLabel(key);
+            if (localLabel || (node === root && !BACKUP_ROOT_KEYS.has(key)) ||
+                (node === root.settings && !Array.isArray(node) && !ALLOWLIST_SET.has(key))) {
+                stripped.add(localLabel ?? (REPORTABLE_NONPORTABLE_KEYS.has(key) ? key : '<unknown>'));
+                delete node[key];
+            }
+        }
+    }
+    return true;
 }
 
 export function parseAndValidateSettingsBackup(rawInput: unknown): ParsedSettingsBackupResult {
-    const strippedKeys: string[] = [];
-    const fail = (error: string): ParsedSettingsBackupFailure => ({ ok: false, error, strippedKeys });
+    const stripped = new Set<string>();
+    const fail = (error: string): ParsedSettingsBackupFailure => ({ ok: false, error, strippedKeys: [...stripped].sort() });
     let rawStr = '';
     if (typeof rawInput === 'string') { rawStr = rawInput; }
     else if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
@@ -1065,26 +1154,22 @@ export function parseAndValidateSettingsBackup(rawInput: unknown): ParsedSetting
     let parsed: unknown;
     try { parsed = JSON.parse(rawStr); } catch { return fail('Invalid JSON'); }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return fail('Root must be object'); }
-    if (hasProtoKey(parsed)) { return fail('Forbidden prototype key'); }
-
     const root = parsed as Record<string, unknown>;
     if (root.schemaVersion !== SETTINGS_BACKUP_SCHEMA_VERSION) { return fail('Unsupported schemaVersion (expected 1)'); }
-    for (const k of Object.keys(root)) {
-        if (!['schemaVersion', 'kind', 'exportedAt', 'settings', 'customPricing'].includes(k)) { strippedKeys.push(k.slice(0, 64)); }
+    const hadPricingEntries = root.customPricing !== null && typeof root.customPricing === 'object' && Object.keys(root.customPricing).length > 0;
+    if (!stripNonportableBackupKeys(root, stripped)) {
+        return { ok: false, error: 'Forbidden prototype key', strippedKeys: [] };
     }
 
     const patch: Record<string, unknown> = {};
-    const overlayPrefsPatch: ParsedSettingsBackupSuccess['overlayPrefsPatch'] = {};
     const appliedKeys: string[] = [];
 
     if (root.settings !== undefined) {
         if (!root.settings || typeof root.settings !== 'object' || Array.isArray(root.settings)) { return fail('"settings" must be object'); }
         for (const [k, val] of Object.entries(root.settings as Record<string, unknown>)) {
-            if (!ALLOWLIST_SET.has(k)) { strippedKeys.push(k.slice(0, 64)); continue; }
             if (BOOL_KEYS.has(k)) {
                 if (typeof val !== 'boolean') { return fail(`Invalid ${k}`); }
                 patch[k] = val;
-                if (k === 'cdpOverlayHighContrast') { overlayPrefsPatch.cdpOverlayHighContrast = val; }
             } else if (INT_BOUNDS[k]) {
                 const [min, max] = INT_BOUNDS[k];
                 if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max) { return fail(`Invalid ${k}`); }
@@ -1092,7 +1177,6 @@ export function parseAndValidateSettingsBackup(rawInput: unknown): ParsedSetting
             } else if (ENUM_VALUES[k]) {
                 if (typeof val !== 'string' || !ENUM_VALUES[k].includes(val)) { return fail(`Invalid ${k}`); }
                 patch[k] = val;
-                if (k === 'cdpOverlayFontSize') { overlayPrefsPatch.cdpOverlayFontSize = val as CdpOverlayFontSizePreset; }
             } else if (CUSTOM_VALIDATORS[k]) {
                 const v = CUSTOM_VALIDATORS[k](val);
                 if (!v.ok) { return fail(v.error); }
@@ -1119,13 +1203,13 @@ export function parseAndValidateSettingsBackup(rawInput: unknown): ParsedSetting
     let customPricing: Record<string, ValidatedModelPricing> | undefined;
     if (root.customPricing !== undefined) {
         const res = validateCustomPricingOverrides(root.customPricing);
-        if (!res.ok) { return fail(res.error); }
-        customPricing = res.value;
+        if (!res.ok) { return fail('Invalid customPricing'); }
+        if (!hadPricingEntries || Object.keys(res.value).length) { customPricing = res.value; }
     }
     if (!appliedKeys.length && customPricing === undefined) { return fail('No valid portable settings'); }
     return {
-        ok: true, settingsPatch: patch as Partial<AppSettingsWithV118>, overlayPrefsPatch,
-        ...(customPricing !== undefined ? { customPricing } : {}), appliedKeys, strippedKeys,
+        ok: true, settingsPatch: patch as Partial<AppSettingsWithV118>, overlayPrefsPatch: {},
+        ...(customPricing !== undefined ? { customPricing } : {}), appliedKeys, strippedKeys: [...stripped].sort(),
     };
 }
 

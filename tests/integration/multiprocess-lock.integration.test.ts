@@ -1,8 +1,11 @@
 import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { promisify } from 'util';
+import { build } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseGMEntry } from '../../src/gm/parser';
 import {
     DurableState,
     DurableStateLockTimeoutError,
@@ -29,7 +32,57 @@ import {
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
-const COMPILED_DURABLE_STATE_PATH = path.join(REPO_ROOT, 'out', 'durable-state.js');
+
+function fixtureEnv(home: string): NodeJS.ProcessEnv {
+    return {
+        HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, PATH: home,
+        TMPDIR: home, TMP: home, TEMP: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home,
+        ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: path.join(home, 'state-v1.json'),
+        ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : {}),
+    };
+}
+
+const storageWorker = `
+    import assert from 'node:assert/strict';
+    import { existsSync, writeFileSync } from 'node:fs';
+    import { setTimeout as delay } from 'node:timers/promises';
+    import { DailyLedger } from './src/daily-ledger';
+    import { DurableState, registerLiveAccountEmail } from './src/durable-state';
+
+    async function main() {
+        const [role, deliveriesJson] = process.argv.slice(2);
+        const deliveries = JSON.parse(deliveriesJson);
+        if (role === 'reader') {
+            for (let i = 0; i < deliveries.length; i++) {
+                registerLiveAccountEmail(deliveries[i].account);
+                registerLiveAccountEmail('writer-' + i + '@example.invalid');
+            }
+        }
+        const state = new DurableState(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH, { maxRetryAttempts: 0 });
+        try {
+            const bucket = state.globalBucket();
+            const ledger = DailyLedger.restore(bucket.get('dailyLedgerState', null));
+            const billingDays = bucket.get('accountBillingDays', {});
+            if (role === 'reader') {
+                const saved = ledger.serialize();
+                const replay = ledger.recordCallsDetailed(deliveries);
+                return { pid: process.pid, saved, billingDays, replay: replay.statuses, afterReplay: ledger.serialize() };
+            }
+            const index = Number(role);
+            assert.equal(ledger.recordCalls([deliveries[index]]), 1);
+            writeFileSync('ready-' + index, '', { flag: 'wx' });
+            while (!deliveries.every((_, peer) => existsSync('ready-' + peer))) await delay(10);
+            const receipts = await Promise.all([
+                state.updateGlobalWithReceipt('dailyLedgerState', ledger.serialize()),
+                state.updateGlobalWithReceipt('accountBillingDays', { ...billingDays, ['writer-' + index + '@example.invalid']: index + 1 }),
+                state.flush(),
+            ]);
+            for (const receipt of receipts) assert.equal(receipt.committed, true, JSON.stringify(receipt));
+            return { pid: process.pid, index };
+        } finally { state.dispose(); }
+    }
+    main().then(result => console.log(JSON.stringify(result))).catch(error => { console.error(error); process.exitCode = 1; });
+`;
 
 function readJson(filePath: string): {
     version: number;
@@ -39,7 +92,7 @@ function readJson(filePath: string): {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
-describe('Real-System Integration: Multi-Process DurableState Locking, Update Lock & config.json CAS', () => {
+describe('Real-System Integration: Multi-Process DurableState Locking, Update Lock & Host-Owned Configuration', () => {
     const tracker = createTempDirTracker('acm-int-lock-');
     let tempDir: string;
 
@@ -56,71 +109,49 @@ describe('Real-System Integration: Multi-Process DurableState Locking, Update Lo
         return path.join(tempDir, name);
     }
 
-    it('survives real multi-process concurrent writes without corruption or orphan temp files', async () => {
-        expect(
-            fs.existsSync(COMPILED_DURABLE_STATE_PATH),
-            'Run `npm run compile` before real multi-process DurableState integration tests',
-        ).toBe(true);
-        const filePath = statePath('multiprocess.json');
-        const workerScript = `
-            const { DurableState } = require(${JSON.stringify(COMPILED_DURABLE_STATE_PATH)});
-            const [filePath, key, value, mapKey] = process.argv.slice(1);
-            (async () => {
-                const ds = new DurableState(filePath);
-                await ds.globalBucket().update(key, value);
-                await ds.globalBucket().update('accountBillingDays', { [mapKey]: Number(value) });
-                await ds.flush();
-            })();
-        `;
-
-        await Promise.all([
-            execFileAsync(process.execPath, ['-e', workerScript, filePath, 'procA', '11', 'a@test.local'], { windowsHide: true }),
-            execFileAsync(process.execPath, ['-e', workerScript, filePath, 'procB', '22', 'b@test.local'], { windowsHide: true }),
-        ]);
-
-        const raw = fs.readFileSync(filePath, 'utf8');
-        const parsed = JSON.parse(raw) as { global: Record<string, unknown> };
-        expect(parsed.global.procA).toBe('11');
-        expect(parsed.global.procB).toBe('22');
-        expect(parsed.global.accountBillingDays).toEqual({
-            'a@test.local': 11,
-            'b@test.local': 22,
+    it.each([2, 3])('commits all %i simultaneous ledger writers and deduplicates every delivery after restart', async count => {
+        const worker = path.join(tempDir, 'worker.cjs');
+        await build({ stdin: { contents: storageWorker, resolveDir: REPO_ROOT }, outfile: worker, bundle: true, platform: 'node', format: 'cjs', external: ['vscode'] });
+        const account = 'ledger@example.invalid';
+        const createdAt = new Date().toISOString();
+        const deliveries = Array.from({ length: count }, (_, index) => ({
+            account, dedupKey: `conversation|exec:run-${index}`, surface: index % 2 ? 'app' : 'ide',
+            call: parseGMEntry({ executionId: `run-${index}`, stepIndices: [index + 1], chatModel: {
+                model: 'MODEL_PLACEHOLDER_M132', usage: { inputTokens: String(11 + index), outputTokens: String(3 + index) },
+                chatStartMetadata: { createdAt },
+            } }),
+        }));
+        const run = async (role: string) => {
+            const { stdout } = await execFileAsync(process.execPath, [worker, role, JSON.stringify(deliveries)], {
+                cwd: tempDir, env: fixtureEnv(tempDir), windowsHide: true, timeout: 25_000,
+            });
+            return JSON.parse(stdout);
+        };
+        const writers = await Promise.allSettled(deliveries.map((_, index) => run(String(index))));
+        const pids = writers.map((result, index) => {
+            if (result.status === 'rejected') { throw result.reason; }
+            expect(result.value.index).toBe(index);
+            return result.value.pid;
         });
-        expect(fs.readdirSync(tempDir).filter(f => f.endsWith('.tmp') || f.endsWith('.lock'))).toEqual([]);
-    });
-
-    it('enforces real cross-process lock ownership & serialization across 3 concurrent child Node writers', async () => {
-        expect(fs.existsSync(COMPILED_DURABLE_STATE_PATH)).toBe(true);
-        const filePath = statePath('multiprocess-3way.json');
-        const workerScript = `
-            const { DurableState } = require(${JSON.stringify(COMPILED_DURABLE_STATE_PATH)});
-            const [filePath, workerId, billingDay] = process.argv.slice(1);
-            (async () => {
-                const ds = new DurableState(filePath, { debounceMs: 5 });
-                await ds.globalBucket().update('worker_' + workerId, Number(billingDay));
-                await ds.globalBucket().update('accountBillingDays', { [workerId + '@test.local']: Number(billingDay) });
-                const receipt = await ds.flush();
-                if (!receipt.committed) { process.exit(2); }
-                ds.dispose();
-            })();
-        `;
-
-        await Promise.all([
-            execFileAsync(process.execPath, ['-e', workerScript, filePath, 'w1', '5'], { windowsHide: true }),
-            execFileAsync(process.execPath, ['-e', workerScript, filePath, 'w2', '10'], { windowsHide: true }),
-            execFileAsync(process.execPath, ['-e', workerScript, filePath, 'w3', '15'], { windowsHide: true }),
-        ]);
-
-        const parsed = readJson(filePath);
-        expect(parsed.global.worker_w1).toBe(5);
-        expect(parsed.global.worker_w2).toBe(10);
-        expect(parsed.global.worker_w3).toBe(15);
-        expect(parsed.global.accountBillingDays).toEqual({
-            'w1@test.local': 5,
-            'w2@test.local': 10,
-            'w3@test.local': 15,
-        });
-        expect(fs.readdirSync(tempDir).filter(f => f.endsWith('.tmp') || f.endsWith('.lock'))).toEqual([]);
+        expect(readJson(statePath()).global).not.toHaveProperty('dailyLedgerState');
+        expect(fs.readFileSync(statePath(), 'utf8')).not.toContain('@example.invalid');
+        const reader = await run('reader');
+        expect(new Set([...pids, reader.pid]).size).toBe(count + 1);
+        expect(reader.saved.version).toBe(1);
+        expect(reader.billingDays).toEqual(Object.fromEntries(deliveries.map((_, index) => [`writer-${index}@example.invalid`, index + 1])));
+        const bucket = reader.saved.accounts[account];
+        expect(bucket).toMatchObject({ totalCalls: count, totalInputTokens: deliveries.reduce((sum, item) => sum + item.call.inputTokens, 0),
+            totalOutputTokens: deliveries.reduce((sum, item) => sum + item.call.outputTokens, 0) });
+        expect([...bucket.recordedCallIds].sort()).toEqual(deliveries.map(item => item.dedupKey).sort());
+        expect(bucket.recordedCalls).toHaveLength(count);
+        for (const entry of deliveries) {
+            expect(bucket.recordedCalls).toContainEqual(expect.objectContaining({ callId: entry.dedupKey, inputTokens: entry.call.inputTokens,
+                outputTokens: entry.call.outputTokens, surface: entry.surface }));
+        }
+        expect(reader.replay).toEqual(deliveries.map(() => 'duplicate'));
+        expect(reader.afterReplay).toEqual(reader.saved);
+        const files = fs.readdirSync(tempDir, { recursive: true }).map(String);
+        expect(files.filter(name => /\.(?:tmp|lock)(?:\.|$)|rollback\.pending\.gz$/.test(name))).toEqual([]);
     });
 
     it('reclaims stale locks owned by dead PIDs immediately while preserving active live-writer locks on timeout', async () => {
@@ -273,99 +304,65 @@ describe('Real-System Integration: Multi-Process DurableState Locking, Update Lo
         expect(fs.existsSync(lockPath)).toBe(false);
     });
 
-    it('retries config.json CAS merge when an external writer updates unrelated settings mid-flight and preserves both edits', async () => {
-        const installer = await import(INSTALLER_PATH);
-        const cfgPath = path.join(tempDir, 'config.json');
-        fs.writeFileSync(cfgPath, JSON.stringify({
-            plugins: {
-                'antigravity-context-monitor': { enabled: false },
-                'other-plugin': { enabled: true },
-            },
-            userSettings: { theme: 'dark' },
-        }, null, 2), 'utf8');
+    function seedHostConfig() {
+        const configPath = path.join(tempDir, '.gemini', 'config', 'config.json');
+        const config = { plugins: { [EXPECTED_PLUGIN_NAME]: { enabled: false }, other: { enabled: true } },
+            userSettings: { theme: 'dark' }, sidecars: { fixture: { permissions: ['read'] } } };
+        const bytes = JSON.stringify(config, null, 2) + '\n';
+        fs.mkdirSync(path.dirname(configPath), { recursive: true });
+        fs.writeFileSync(configPath, bytes);
+        return { configPath, config, bytes };
+    }
 
-        let injectedExternalEdit = false;
-        const res = installer.ensurePluginEnabled({
-            configPath: cfgPath,
-            allowCli: false,
-            onBeforeCommit: ({ attempt }: { attempt: number }) => {
-                if (attempt === 1 && !injectedExternalEdit) {
-                    injectedExternalEdit = true;
-                    // Simulate Antigravity host modifying an unrelated setting concurrently!
-                    fs.writeFileSync(cfgPath, JSON.stringify({
-                        plugins: {
-                            'antigravity-context-monitor': { enabled: false },
-                            'other-plugin': { enabled: false },
-                        },
-                        userSettings: { theme: 'light', concurrentKey: 'must-survive' },
-                    }, null, 2), 'utf8');
-                }
-            },
-        });
-
-        expect(res).toMatchObject({
-            updated: true,
-            enabled: true,
-            method: 'config-atomic-merge',
-            casAttempts: 2,
-        });
-        const finalCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        expect(finalCfg.plugins['antigravity-context-monitor'].enabled).toBe(true);
-        expect(finalCfg.plugins['other-plugin'].enabled).toBe(false);
-        expect(finalCfg.userSettings).toEqual({ theme: 'light', concurrentKey: 'must-survive' });
-        expect(fs.existsSync(`${cfgPath}.acm.lock`)).toBe(false);
+    it('delegates enablement to the fixture CLI without overwriting a concurrent host edit', async () => {
+        const { configPath, config, bytes } = seedHostConfig();
+        fs.writeFileSync(path.join(tempDir, 'plugin'), `
+            const fs = require('node:fs');
+            const assert = require('node:assert/strict');
+            const { setTimeout: delay } = require('node:timers/promises');
+            (async () => {
+                assert.deepEqual(process.argv.slice(2), ['enable', ${JSON.stringify(EXPECTED_PLUGIN_NAME)}]);
+                fs.writeFileSync('cli-ready', '');
+                while (!fs.existsSync('host-edited')) await delay(10);
+                const config = JSON.parse(fs.readFileSync(process.env.FIXTURE_CONFIG, 'utf8'));
+                config.plugins[process.argv[3]].enabled = true;
+                fs.writeFileSync(process.env.FIXTURE_CONFIG, JSON.stringify(config, null, 2) + '\\n');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+        `);
+        const registration = execFileAsync(process.execPath, ['--input-type=module', '-e', `
+            import { ensurePluginEnabled } from ${JSON.stringify(pathToFileURL(INSTALLER_PATH).href)};
+            console.log(JSON.stringify(ensurePluginEnabled({ agyBinary: process.execPath })));
+        `], { cwd: tempDir, env: { ...fixtureEnv(tempDir), FIXTURE_CONFIG: configPath }, timeout: 10_000, windowsHide: true });
+        const edit = async () => {
+            await vi.waitFor(() => expect(fs.existsSync(path.join(tempDir, 'cli-ready'))).toBe(true), { timeout: 4_000 });
+            expect(fs.readFileSync(configPath, 'utf8')).toBe(bytes);
+            config.plugins.other.enabled = false;
+            config.userSettings.theme = 'light';
+            fs.writeFileSync(configPath, JSON.stringify(config));
+            fs.writeFileSync(path.join(tempDir, 'host-edited'), '');
+        };
+        const [child, host] = await Promise.allSettled([registration, edit()] as const);
+        if (host.status === 'rejected') { throw host.reason; }
+        if (child.status === 'rejected') { throw child.reason; }
+        expect(JSON.parse(child.value.stdout)).toEqual({ configPath, updated: true, enabled: true, method: 'agy-cli' });
+        config.plugins[EXPECTED_PLUGIN_NAME].enabled = true;
+        expect(fs.readFileSync(configPath, 'utf8')).toBe(JSON.stringify(config, null, 2) + '\n');
+        expect(fs.readdirSync(path.dirname(configPath))).toEqual(['config.json']);
     });
 
-    it('refuses to clobber unrelated config.json settings on persistent concurrent conflict or active lock contention', async () => {
+    it('returns manual enablement without touching fixture configuration or its live lock when the CLI cannot enable', async () => {
         const installer = await import(INSTALLER_PATH);
-        const cfgPath = path.join(tempDir, 'config-conflict.json');
-        fs.writeFileSync(cfgPath, JSON.stringify({
-            plugins: { 'antigravity-context-monitor': { enabled: false } },
-            userSettings: { seq: 0 },
-        }, null, 2), 'utf8');
-
-        // Case A: Constant concurrent mutations exhaust CAS attempts -> refuses to clobber!
-        let seq = 0;
-        const conflictRes = installer.ensurePluginEnabled({
-            configPath: cfgPath,
-            allowCli: false,
-            maxCasAttempts: 3,
-            onBeforeCommit: () => {
-                seq += 1;
-                fs.writeFileSync(cfgPath, JSON.stringify({
-                    plugins: { 'antigravity-context-monitor': { enabled: false } },
-                    userSettings: { seq },
-                }, null, 2), 'utf8');
-            },
-        });
-        expect(conflictRes).toMatchObject({
-            updated: false,
-            enabled: null,
-            method: 'skipped-concurrent-conflict',
-        });
-        expect(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).userSettings.seq).toBe(3);
-
-        // Case B: Active lock held by current live PID -> skips cleanly without clobbering
-        const lockPath = `${cfgPath}.acm.lock`;
-        fs.writeFileSync(lockPath, JSON.stringify({
-            pid: process.pid,
-            owner: 'other-installer',
-            nonce: 'keep-locked',
-            acquiredAt: Date.now(),
-        }));
-        try {
-            const lockedRes = installer.ensurePluginEnabled({
-                configPath: cfgPath,
-                allowCli: false,
-                lockTimeoutMs: 50,
-            });
-            expect(lockedRes).toMatchObject({
-                updated: false,
-                enabled: null,
-                method: 'skipped-concurrent-lock',
-            });
-        } finally {
-            fs.rmSync(lockPath, { force: true });
-        }
+        const { configPath, bytes } = seedHostConfig();
+        const env = fixtureEnv(tempDir);
+        const unavailable = { configPath, updated: false, enabled: null, method: 'manual-enable-required' };
+        expect(installer.ensurePluginEnabled({ env, agyBinary: null })).toEqual(unavailable);
+        expect(fs.readFileSync(configPath, 'utf8')).toBe(bytes);
+        const lockPath = `${configPath}.acm.lock`;
+        const lock = JSON.stringify({ pid: process.pid, nonce: 'fixture-owner', acquiredAt: Date.now() });
+        fs.writeFileSync(lockPath, lock);
+        expect(installer.ensurePluginEnabled({ env, agyBinary: path.join(tempDir, 'missing-agy') })).toEqual(unavailable);
+        expect(fs.readFileSync(configPath, 'utf8')).toBe(bytes);
+        expect(fs.readFileSync(lockPath, 'utf8')).toBe(lock);
+        expect(fs.readdirSync(path.dirname(configPath)).sort()).toEqual(['config.json', 'config.json.acm.lock']);
     });
 });

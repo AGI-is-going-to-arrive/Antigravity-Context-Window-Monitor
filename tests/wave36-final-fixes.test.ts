@@ -6,7 +6,8 @@ import * as path from 'path';
 import vm from 'vm';
 import * as vscode from 'vscode';
 
-import { fetchTrajectorySteps, type LSInfo } from '../src/tracker';
+import { fetchTrajectorySteps, type TrajectorySummary } from '../src/tracker';
+import type { LSInfo } from '../src/discovery';
 import { CascadeStatus, StepType } from '../src/constants';
 import { DEFAULT_SWARM_POLL_BUDGET, withTrajectoryPollBudget } from '../src/core/swarm-registry';
 import { acquireFencedLockFile } from '../src/durable-state';
@@ -23,9 +24,43 @@ import { buildCalendarTabContent } from '../src/webview-calendar-tab';
 import { installPluginAtomic } from '../src/cli/install-app-plugin-entry';
 import { showMonitorPanel } from '../src/webview-panel';
 import type { GMCallEntry, GMSummary } from '../src/gm/types';
+import { startStandaloneServer, type StandaloneServerHandle } from '../src/app/sidecar-server';
+import type { CdpAmbientOverlayManagerOptions } from '../src/app/cdp-injector';
+import type { CdpLauncherStatus, CdpOverlayPayload, CdpStatus, SidecarActionRequest } from '../src/app/sidecar-types';
 
 const tmpDirs: string[] = [];
 const providers: SidecarRuntimeProvider[] = [];
+const servers: StandaloneServerHandle[] = [];
+
+async function pairPanel(provider: SidecarRuntimeProvider) {
+    const server = await startStandaloneServer({ renderHtml: provider.renderHtml, getSnapshot: provider.getSnapshot,
+        handleAction: provider.handleAction }, { host: '127.0.0.1', port: 0 });
+    servers.push(server);
+    const headers = { Origin: server.url, 'Content-Type': 'application/json' };
+    const pair = await fetch(`${server.url}/api/auth/pair`, { method: 'POST', headers,
+        body: JSON.stringify({ pairingCode: server.bootstrapPairing!.code }) });
+    expect(pair.status).toBe(200);
+    const { paired, sessionToken, boundWindowId } = await pair.json();
+    expect(paired).toBe(true);
+    const auth = { ...headers, 'X-Monitor-Session': sessionToken };
+    const send = (action: SidecarActionRequest) => fetch(`${server.url}/api/action`, { method: 'POST', headers: auth,
+        body: JSON.stringify({ windowId: boundWindowId, ...action }) });
+    return {
+        send,
+        async act(action: SidecarActionRequest) {
+            const response = await send(action);
+            expect(response.status).toBe(200);
+            const result = await response.json();
+            expect(result.ok).toBe(true);
+            return result;
+        },
+        async snapshot() {
+            const response = await fetch(`${server.url}/api/snapshot?windowId=${boundWindowId}&includeTabs=1`, { headers: auth });
+            expect(response.status).toBe(200);
+            return (await response.json()).snapshot;
+        },
+    };
+}
 
 function makeTmpDir(prefix: string): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -49,6 +84,7 @@ async function withHttpServer<T>(
 }
 
 afterEach(async () => {
+    while (servers.length) { await servers.pop()!.close(); }
     while (providers.length > 0) {
         const p = providers.pop()!;
         try { await p.dispose(); } catch { /* ignore */ }
@@ -136,12 +172,16 @@ describe('[wave36-final-fixes]', () => {
         });
     });
 
-    it('R3-P1-2: crashed 0-byte empty lockfile is reclaimed within production default timeout (2500ms / stale 5000ms)', async () => {
+    it('R3-P1-2: production defaults preserve an unidentified lock until its owner is proven dead', async () => {
         const tmp = makeTmpDir('acm-w36-lock-');
         const emptyLock = path.join(tmp, 'prod-default.lock');
         fs.writeFileSync(emptyLock, '', 'utf8');
-        // Production defaults (no staleMs/timeoutMs overrides) MUST reclaim within 2500ms
-        const handle = await acquireFencedLockFile(emptyLock);
+        const before = fs.statSync(emptyLock);
+        await expect(acquireFencedLockFile(emptyLock)).rejects.toMatchObject({code:'ELOCKDEFERRED'});
+        expect(fs.statSync(emptyLock).ino).toBe(before.ino);
+        expect(fs.readFileSync(emptyLock)).toHaveLength(0);
+        fs.writeFileSync(emptyLock, '999998:1000:fixture:local-fixture\n');
+        const handle = await acquireFencedLockFile(emptyLock, {hostId:'local-fixture',isPidAlive: pid => pid !== 999998});
         expect(handle.ownerToken).toBeTruthy();
         expect(await handle.verifyOwned()).toBe(true);
         await handle.release();
@@ -266,7 +306,10 @@ describe('[wave36-final-fixes]', () => {
             providers.push(provider);
             await provider.pollNow(true);
 
-            const snap = await provider.getSnapshot({ includeHtml: true, windowId: 'win-masked' });
+            const panel = await pairPanel(provider);
+            await panel.act({ command: 'syncHostFocus', conversationId: 'cid-app-secret', focusRevision: 1 });
+            const snap = await panel.snapshot();
+            expect(snap).toMatchObject({ activeConversationId: 'cid-app-secret', privacyMasked: true });
             const gmHtml = String(snap.tabs?.gm ?? '');
             expect(gmHtml).toContain('[Redacted]');
             expect(gmHtml).not.toContain('APP_PRIVATE_SYSTEM_PROSE_991');
@@ -427,15 +470,16 @@ describe('[wave36-final-fixes]', () => {
         providers.push(provider);
         await provider.pollNow(true);
 
-        // Register win-1 on cid-win1 (unmasked) and win-2 on cid-win2 (unmasked)
-        await provider.handleAction({ command: 'syncHostFocus', windowId: 'win-1', conversationId: 'cid-win1', focusRevision: 1, sourceInstanceId: 's1' });
-        await provider.handleAction({ command: 'syncHostFocus', windowId: 'win-2', conversationId: 'cid-win2', focusRevision: 1, sourceInstanceId: 's2', isFocusedPane: false });
-        await provider.handleAction({ command: 'setPrivacyMask', windowId: 'win-2', masked: false });
+        const first = await pairPanel(provider), second = await pairPanel(provider);
+        await second.act({ command: 'syncHostFocus', conversationId: 'cid-win2', focusRevision: 1, sourceInstanceId: 's2' });
+        expect(await second.act({ command: 'setPrivacyMask', masked: false })).toMatchObject({ snapshot: { privacyMasked: false } });
+        expect(await first.act({ command: 'syncHostFocus', conversationId: 'cid-win1', focusRevision: 1, sourceInstanceId: 's1' }))
+            .toMatchObject({ result: { accepted: true, activeConversationId: 'cid-win1' }, snapshot: { privacyMasked: true } });
 
         // copyContextReport for background win-2 MUST return win-2's data, never win-1's active repo/title!
-        const ctxW2 = await provider.handleAction({ command: 'copyContextReport', windowId: 'win-2' });
+        const ctxW2 = await second.act({ command: 'copyContextReport' });
         expect(ctxW2.ok).toBe(true);
-        const textW2 = String((ctxW2 as any).text || '');
+        const textW2 = String(ctxW2.text || '');
         expect(textW2).toContain('Win2 Safe Title');
         expect(textW2).not.toContain('win1-repo');
         expect(textW2).not.toContain('Win1 Secret Title');
@@ -568,22 +612,48 @@ describe('[wave36-final-fixes]', () => {
 
     it('R4-P1-2: setPrivacyMask/togglePrivacyMask pushes overlay immediately and settings/recheck/launcher pushes enforce masked common payload', async () => {
         const tmp = makeTmpDir('acm-w36-r4p12-');
-        const pushedPayloads: any[] = [];
-        const connectedStatus = { state: 'connected', composerEnabled: true, topBarEnabled: true };
+        const swarm = path.join(tmp, 'brain', 'cid-root', '.system_generated', 'swarm');
+        fs.mkdirSync(swarm, { recursive: true });
+        fs.writeFileSync(path.join(swarm, 'members.json'), JSON.stringify({ members: {
+            coordinator: { conversation_id: 'cid-root', role: 'coordinator' },
+            SecretSwarmWorkerTitle: { conversation_id: 'cid-worker', role: 'worker' },
+        } }));
+        const pushedPayloads: CdpOverlayPayload[] = [];
+        let resolveTarget: NonNullable<CdpAmbientOverlayManagerOptions['payloadForTarget']>;
+        const expectMaskedPush = () => {
+            expect(pushedPayloads.length).toBeGreaterThan(0);
+            for (const payload of pushedPayloads) {
+                expect(payload).toMatchObject({ privacyMask: true, privacyMasked: true, subjectCascadeId: 'cid-root' });
+                expect(payload.swarmSummary).toMatchObject({ rootTitle: 'Swarm Session', totalCount: 2 });
+                expect(JSON.stringify(payload)).not.toContain('SecretSwarm');
+            }
+        };
+        const connectedStatus: CdpStatus = { state: 'connected', composerEnabled: true, topBarEnabled: true,
+            platformGuide: { platform: 'linux', command: '', en: '', zh: '' } };
+        const launcher: CdpLauncherStatus = { platform: 'linux', supported: true, installed: true, launcherPath: '',
+            displayName: 'Fixture', targetAppFound: false, safeTerminalCommand: '', noteEn: '', noteZh: '' };
+        const createLauncher = vi.fn(() => ({ ok: true, messageEn: 'ok', messageZh: 'ok', status: launcher }));
+        const root: TrajectorySummary = { cascadeId: 'cid-root', trajectoryId: 'traj-root', summary: 'SecretSwarmRootTitle',
+            stepCount: 4, status: CascadeStatus.IDLE, lastModifiedTime: '2026-11-28T00:00:01Z', createdTime: '2026-11-27T23:00:00Z',
+            workspaceUris: [], requestedModel: 'MODEL_CLAUDE_4_SONNET', generatorModel: 'MODEL_CLAUDE_4_SONNET',
+            lastUserInputTime: '', lastUserInputStepIndex: -1, repositoryName: '', branchName: '', gitRootUri: '', gitOriginUrl: '' };
+        const worker = { ...root, cascadeId: 'cid-worker', trajectoryId: 'traj-worker', summary: 'SecretSwarmWorkerTitle',
+            stepCount: 2, lastModifiedTime: '2026-11-28T00:00:00Z' };
         const provider = createSidecarRuntimeProvider({
+            dataDir: tmp,
+            brainDir: path.join(tmp, 'brain'),
             statePath: path.join(tmp, 'state.json'),
             autoStart: false,
             disableCliScan: true,
+            enableAgyUsageAutoFallback: false,
+            enableAutoUpdateCheck: false,
             deps: {
                 homedir: () => tmp,
                 discoverLS: async () => ({ pid: 3001, csrfToken: 't', port: 40002, useTls: false }),
-                fetchFullUserStatus: async () => ({ configs: [], userInfo: null, quotaSummary: null }),
-                getAllTrajectories: async () => [
-                    { cascadeId: 'cid-root', summary: 'SecretSwarmRootTitle', stepCount: 4, status: CascadeStatus.IDLE, lastModifiedTime: '2026-11-28T00:00:01Z', workspaceUris: [] },
-                    { cascadeId: 'cid-worker', summary: 'SecretSwarmWorkerTitle', stepCount: 2, status: CascadeStatus.IDLE, lastModifiedTime: '2026-11-28T00:00:00Z', workspaceUris: [] },
-                ],
+                fetchFullUserStatus: async () => ({ ok: true, configs: [], userInfo: null }),
+                getAllTrajectories: async () => [root, worker],
                 getContextUsage: async (_ls, tr) => ({
-                    cascadeId: tr.cascadeId,
+                    ...tr,
                     title: tr.summary,
                     model: 'MODEL_CLAUDE_4_SONNET',
                     modelDisplayName: 'Claude Sonnet 4',
@@ -592,14 +662,15 @@ describe('[wave36-final-fixes]', () => {
                     totalToolCallOutputTokens: 0,
                     contextLimit: 200_000,
                     usagePercent: 10,
-                    stepCount: tr.stepCount,
-                    lastModifiedTime: tr.lastModifiedTime,
-                    status: tr.status,
                     isEstimated: false,
+                    tokenUsageSource: 'planner',
+                    lastModelUsage: null,
+                    estimatedDeltaSinceCheckpoint: 0,
+                    checkpointModel: '', checkpointCompressionDrop: 0, compressionDetected: false, hasGaps: false,
                     imageGenStepCount: 0,
                     imageGenerationModels: [],
-                    ...(tr.cascadeId === 'cid-root' ? { imageWorkflow: { linkedCascadeIds: ['cid-worker'], hasImageGeneration: false, totalImageSteps: 0, models: [] } } : {}),
-                } as any),
+                }),
+                refreshWorkflowImageUsage: async (_ls, usage) => usage,
                 fetchTrajectoryGeneratorMetadata: async () => [],
                 fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                 fetchOrchestratorSettings: async () => null,
@@ -607,48 +678,63 @@ describe('[wave36-final-fixes]', () => {
                 fetchAvailableModels: async () => null,
                 processActivity: async () => false,
                 fetchGM: async () => null,
-                createCdpLauncher: () => ({ ok: true, messageEn: 'ok', messageZh: 'ok', status: { supported: true, installed: true } } as any),
-                createCdpOverlayManager: (() => ({
-                    getStatus: () => connectedStatus,
-                    setToggles: async () => connectedStatus,
-                    updatePayload: async (p: any) => { pushedPayloads.push(p); return connectedStatus; },
-                    recheck: async () => connectedStatus,
-                    dispose: async () => {},
-                })) as any,
+                inspectCdpLauncher: () => launcher,
+                createCdpLauncher: createLauncher,
+                createCdpOverlayManager: ({ payloadForTarget }) => {
+                    if (!payloadForTarget) { throw new Error('Missing target payload callback'); }
+                    resolveTarget = payloadForTarget;
+                    return {
+                        getStatus: () => connectedStatus,
+                        setToggles: async () => connectedStatus,
+                        updatePayload: async payload => { pushedPayloads.push(payload); return connectedStatus; },
+                        recheck: async () => connectedStatus,
+                        dispose: async () => {},
+                    };
+                },
             },
         });
         providers.push(provider);
+        const { send, act } = await pairPanel(provider);
         await provider.pollNow(true);
-        await provider.handleAction({ command: 'syncHostFocus', windowId: 'win-1', conversationId: 'cid-root', focusRevision: 1, sourceInstanceId: 's1' });
-        await provider.handleAction({ command: 'togglePause', windowId: 'win-1' });
-        await provider.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', masked: false });
+        expect(provider.getSwarmTopology().groupsByRootId.get('cid-root')?.memberIds.slice().sort()).toEqual(['cid-root', 'cid-worker']);
+        const focus = await act({ command: 'syncHostFocus', conversationId: 'cid-root', focusRevision: 1, sourceInstanceId: 's1' });
+        expect(focus.result).toMatchObject({ accepted: true, activeConversationId: 'cid-root', windowId: expect.any(String) });
+        expect(await act({ command: 'togglePause' })).toMatchObject({ snapshot: { paused: true } });
+        expect((await send({ command: 'setPrivacyMask', windowId: 'not-paired', masked: false })).status).toBe(403);
+        expect(await act({ command: 'setPrivacyMask', masked: false })).toMatchObject({ snapshot: { privacyMasked: false } });
+        const privatePayload = provider.buildOverlayPayload();
+        expect(privatePayload).toMatchObject({ privacyMasked: false,
+            swarmSummary: { rootTitle: 'SecretSwarmRootTitle', members: expect.arrayContaining([expect.objectContaining({ name: 'SecretSwarmWorkerTitle' })]) } });
+        const unresolved = resolveTarget!('unbound-target', privatePayload);
+        expect(unresolved.privacyMasked).toBe(true);
+        expect(JSON.stringify(unresolved)).not.toContain('SecretSwarm');
 
         // 1. setPrivacyMask(true) and togglePrivacyMask while paused MUST immediately push overlay updates
         pushedPayloads.length = 0;
-        await provider.handleAction({ command: 'setPrivacyMask', windowId: 'win-1', masked: true });
-        expect(pushedPayloads.length).toBeGreaterThanOrEqual(1);
-        expect(JSON.stringify(pushedPayloads[pushedPayloads.length - 1].swarmSummary)).not.toContain('SecretSwarm');
+        expect(await act({ command: 'setPrivacyMask', masked: true })).toMatchObject({ snapshot: { privacyMasked: true } });
+        expectMaskedPush();
 
         pushedPayloads.length = 0;
-        await provider.handleAction({ command: 'togglePrivacyMask', windowId: 'win-1' });
-        expect(pushedPayloads.length).toBeGreaterThanOrEqual(1);
-        expect(JSON.stringify(pushedPayloads[pushedPayloads.length - 1].swarmSummary)).not.toContain('SecretSwarm');
+        expect(await act({ command: 'togglePrivacyMask' })).toMatchObject({ snapshot: { privacyMasked: false } });
+        expectMaskedPush();
 
         // 2. Active window is now UNMASKED, yet settings toggle / recheckCdp / setupCdpLauncher MUST still push masked common payload
         pushedPayloads.length = 0;
-        await provider.handleAction({ command: 'updateSetting', key: 'appTopBarEnabled', value: true, windowId: 'win-1' });
-        expect(pushedPayloads.length).toBeGreaterThanOrEqual(1);
-        expect(JSON.stringify(pushedPayloads[pushedPayloads.length - 1].swarmSummary)).not.toContain('SecretSwarm');
+        const enabled = await act({ command: 'updateSetting', key: 'appTopBarEnabled', value: true });
+        expect(enabled).toMatchObject({ ok: true });
+        expect(provider.getAppSettings().appTopBarEnabled).toBe(true);
+        expectMaskedPush();
 
         pushedPayloads.length = 0;
-        await provider.handleAction({ command: 'recheckCdp', windowId: 'win-1' });
-        expect(pushedPayloads.length).toBeGreaterThanOrEqual(1);
-        expect(JSON.stringify(pushedPayloads[pushedPayloads.length - 1].swarmSummary)).not.toContain('SecretSwarm');
+        await act({ command: 'recheckCdp' });
+        expectMaskedPush();
 
         pushedPayloads.length = 0;
-        await provider.handleAction({ command: 'setupCdpLauncher', windowId: 'win-1' });
-        expect(pushedPayloads.length).toBeGreaterThanOrEqual(1);
-        expect(JSON.stringify(pushedPayloads[pushedPayloads.length - 1].swarmSummary)).not.toContain('SecretSwarm');
+        expect((await send({ command: 'setupCdpLauncher' })).status).toBe(403);
+        expect(createLauncher).not.toHaveBeenCalled();
+        expect(await provider.handleAction({ command: 'setupCdpLauncher', windowId: focus.result.windowId })).toMatchObject({ ok: true });
+        expect(createLauncher).toHaveBeenCalledTimes(1);
+        expectMaskedPush();
     });
 
     it('R4-P1-3: preserves fulfilled final tail page from concurrent batch when prefix fails and retains prefixTailReserveBytes on short tail repair', async () => {
@@ -758,14 +844,15 @@ describe('[wave36-final-fixes]', () => {
             }
         };
         writeBundle(targetDir, '1.17.9', true);
-        writeBundle(sourceDir, '1.18.0', false); // Triggers post-swap validation failure
+        writeBundle(sourceDir, '1.18.0', true);
 
         let capturedBackupDir = '';
         expect(() => installPluginAtomic(sourceDir, targetDir, {
             skipLock: true,
             version: '1.18.0',
-            onBeforeSwap: ({ backupDir }) => {
+            onBeforeSwap: ({ backupDir, stagingDir }) => {
                 capturedBackupDir = backupDir;
+                fs.unlinkSync(path.join(stagingDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', 'sidecar-runtime.js'));
                 // Simulate corrupted/incomplete restore source so rollback validation fails
                 fs.rmSync(path.join(backupDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', 'sidecar-runtime.js'), { force: true });
             },

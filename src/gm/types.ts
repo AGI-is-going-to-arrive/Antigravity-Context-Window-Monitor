@@ -2,6 +2,7 @@
 // All type definitions for GM (Generator Metadata) tracking.
 
 import { MAX_TRAJECTORY_STEPS } from '../constants';
+import { count, projectionFailure } from '../core/v2-schemas';
 
 export function parseGeneratorStepIndex(value: unknown): number | null {
     const index = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
@@ -427,21 +428,9 @@ export function cloneConversationData(conversation: GMConversationData): GMConve
     };
 }
 
-// ─── Persistence Slimming ────────────────────────────────────────────────────
-// Strip heavy text/metadata fields at the serialization boundary.
-// Runtime data in memory is unaffected — only the on-disk JSON gets slimmed.
-// Heavy fields (chat content, prompt snippets, checkpoint full text, breakdown
-// trees, tool name lists, etc.) are re-fetched from the LS API on next startup.
-
-/**
- * Strip a single GMCallEntry down to its billing/identification skeleton.
- * Drops: systemPromptSnippet, promptSnippet, userMessageAnchors, aiSnippetsByStep,
- *        checkpointSummaries[].fullText, tokenBreakdownGroups, toolNames,
- *        promptSectionTitles, retryErrors, messageMetadataKeys, responseHeaderKeys.
- */
 export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
     return {
-        stepIndices: call.stepIndices,
+        stepIndices: [...call.stepIndices],
         executionId: call.executionId,
         model: call.model,
         modelDisplay: call.modelDisplay,
@@ -454,6 +443,8 @@ export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
         responseTokens: call.responseTokens,
         cacheReadTokens: call.cacheReadTokens,
         cacheCreationTokens: call.cacheCreationTokens,
+        ...(call.cacheReadTokensNullable !== undefined ? { cacheReadTokensNullable: call.cacheReadTokensNullable } : {}),
+        ...(call.cacheCreationTokensNullable !== undefined ? { cacheCreationTokensNullable: call.cacheCreationTokensNullable } : {}),
         ...(call.cacheTelemetryAvailable !== undefined ? { cacheTelemetryAvailable: call.cacheTelemetryAvailable } : {}),
         apiProvider: call.apiProvider,
         ttftSeconds: call.ttftSeconds,
@@ -461,77 +452,118 @@ export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
         credits: call.credits,
         creditType: call.creditType,
         hasError: call.hasError,
-        errorMessage: '',
+        errorMessage: call.errorMessage ? safeErrorMessage(call.errorMessage) : '',
         contextTokensUsed: call.contextTokensUsed,
-        completionConfig: null,
+        completionConfig: slimCompletion(call.completionConfig),
         systemPromptSnippet: '',
         toolCount: call.toolCount,
-        toolNames: [],
+        toolNames: (call.toolNames ?? []).map(() => ''),
         promptSectionTitles: [],
         promptSnippet: '',
-        promptSource: 'none',
-        messagePromptCount: 0,
-        messageMetadataKeys: [],
-        responseHeaderKeys: [],
-        userMessageAnchors: [],
+        promptSource: call.promptSource,
+        messagePromptCount: call.messagePromptCount,
+        messageMetadataKeys: (call.messageMetadataKeys ?? []).map(() => ''),
+        responseHeaderKeys: (call.responseHeaderKeys ?? []).map(() => ''),
+        userMessageAnchors: (call.userMessageAnchors ?? []).map(anchor => ({ stepIndex: anchor.stepIndex, text: '' })),
         aiSnippetsByStep: {},
         retries: call.retries,
         stopReason: call.stopReason,
         retryTokensIn: call.retryTokensIn,
         retryTokensOut: call.retryTokensOut,
         retryCredits: call.retryCredits,
-        retryErrors: [],
+        retryErrors: (call.retryErrors ?? []).map(safeErrorMessage),
         timeSinceLastInvocation: call.timeSinceLastInvocation,
-        tokenBreakdownGroups: [],
+        tokenBreakdownGroups: slimGroups(call.tokenBreakdownGroups ?? []),
         createdAt: call.createdAt,
         latestStableMessageIndex: call.latestStableMessageIndex,
         startStepIndex: call.startStepIndex,
         startStepIndexReported: call.startStepIndexReported,
         checkpointIndex: call.checkpointIndex,
-        checkpointSummaries: [],
-        systemContextItems: [],
+        checkpointSummaries: (call.checkpointSummaries ?? []).map(slimCheckpoint),
+        systemContextItems: (call.systemContextItems ?? []).map(slimItem),
         accountEmail: call.accountEmail,
-        ...(call.accountInferred ? { accountInferred: true } : {}),
-        toolCallsByStep: {},
+        ...(call.accountInferred !== undefined ? { accountInferred: call.accountInferred } : {}),
+        toolCallsByStep: Object.fromEntries(Object.entries(call.toolCallsByStep ?? {}).map(([index, names]) => [count(Number(index)), [...names]])),
         contextWindowCapacity: call.contextWindowCapacity,
         ...(call.executionModel ? { executionModel: call.executionModel } : {}),
+        ...(call.modelDisplayName !== undefined ? { modelDisplayName: call.modelDisplayName } : {}),
     };
 }
 
-/**
- * Slim a full GMSummary for file persistence.
- * Keeps: all aggregate numbers (modelBreakdown, totals, stopReasonCounts).
- * Strips: per-call text content, checkpoint full text, token breakdown trees.
- */
+const contextTypes = new Set(['checkpoint', 'context_injection', 'user_info', 'user_rules', 'mcp_servers', 'workflows', 'artifacts', 'ephemeral', 'system_preamble']);
+
+function slimCheckpoint(item: GMCheckpointSummary): GMCheckpointSummary {
+    return { checkpointNumber: count(item.checkpointNumber), stepIndex: count(item.stepIndex), tokens: count(item.tokens), fullText: '' };
+}
+
+function slimItem(item: GMSystemContextItem): GMSystemContextItem {
+    if (!contextTypes.has(item.type)) { return projectionFailure(); }
+    return { type: item.type, stepIndex: count(item.stepIndex), tokens: count(item.tokens), label: item.type, fullText: '',
+        ...(item.checkpointNumber !== undefined ? { checkpointNumber: count(item.checkpointNumber) } : {}) };
+}
+
+function slimGroups(groups: TokenBreakdownGroup[]): TokenBreakdownGroup[] {
+    return groups.map(group => ({ name: '', type: /^TOKEN_TYPE_[A-Z_]+$/.test(group.type) ? group.type : '', tokens: group.tokens,
+        children: group.children.map(child => ({ name: '', tokens: child.tokens })) }));
+}
+
+export function slimCompletion(config?: GMCompletionConfig | null): GMCompletionConfig | null {
+    if (!config) { return null; }
+    const { maxTokens, temperature, firstTemperature, topK, topP, numCompletions, stopPatternCount } = config;
+    return { maxTokens, temperature, firstTemperature, topK, topP, numCompletions, stopPatternCount };
+}
+
+export function slimModelStats(stats: GMModelStats): GMModelStats {
+    const { callCount, stepsCovered, totalInputTokens, totalOutputTokens, totalThinkingTokens, totalCacheRead, totalCacheCreation, totalCredits,
+        avgTTFT, minTTFT, maxTTFT, avgStreaming, cacheHitRate, ttftSampleCount, streamingSampleCount, timedOutputTokens, timedStreamingSeconds,
+        cacheHitCalls, responseModel, apiProvider, hasSystemPrompt, toolCount, totalRetries, errorCount, creditCallCount, exactCallCount,
+        placeholderOnlyCalls, contextWindowCapacity } = stats;
+    return { callCount, stepsCovered, totalInputTokens, totalOutputTokens, totalThinkingTokens, totalCacheRead, totalCacheCreation, totalCredits,
+        avgTTFT, minTTFT, maxTTFT, avgStreaming, cacheHitRate, ttftSampleCount, streamingSampleCount, timedOutputTokens, timedStreamingSeconds,
+        cacheHitCalls, responseModel, apiProvider, hasSystemPrompt, toolCount, totalRetries, errorCount, creditCallCount, exactCallCount,
+        placeholderOnlyCalls, contextWindowCapacity, promptSectionTitles: [], completionConfig: slimCompletion(stats.completionConfig) };
+}
+
+export function safeErrorMessage(message: string): string {
+    const status = /\(code\s+([1-5]\d\d)\)/.exec(message)?.[1];
+    if (status) { return `(code ${status})`; }
+    for (const code of ['RESOURCE_EXHAUSTED', 'UNAVAILABLE', 'INVALID_ARGUMENT', 'PERMISSION_DENIED', 'NOT_FOUND', 'DEADLINE_EXCEEDED', 'INTERNAL']) {
+        if (message.toUpperCase().includes(code)) { return code; }
+    }
+    return /stream.*error|unexpected.*EOF/i.test(message) ? 'stream_error' : /timeout/i.test(message) ? 'timeout' : 'unknown';
+}
+
 export function slimSummaryForPersistence(summary: GMSummary): GMSummary {
     return {
-        ...summary,
-        conversations: summary.conversations.map(conv => ({
-            ...conv,
-            calls: conv.calls.map(slimCallForPersistence),
-            checkpointSummaries: [],
-            systemContextItems: [],
-        })),
-        latestTokenBreakdown: [],
-        contextGrowth: summary.contextGrowth.map(p => ({ ...p })),
+        totalCalls: summary.totalCalls, totalStepsCovered: summary.totalStepsCovered, totalCredits: summary.totalCredits,
+        totalInputTokens: summary.totalInputTokens, totalOutputTokens: summary.totalOutputTokens, totalCacheRead: summary.totalCacheRead,
+        totalCacheCreation: summary.totalCacheCreation, totalThinkingTokens: summary.totalThinkingTokens, fetchedAt: summary.fetchedAt,
+        totalRetryTokens: summary.totalRetryTokens, totalRetryCredits: summary.totalRetryCredits, totalRetryCount: summary.totalRetryCount,
+        conversations: summary.conversations.map(slimConversationForPersistence),
+        latestTokenBreakdown: slimGroups(summary.latestTokenBreakdown),
+        contextGrowth: summary.contextGrowth.map(({step, tokens, model}) => ({ step, tokens, model })),
         modelBreakdown: Object.fromEntries(
-            Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, {
-                ...stats,
-                promptSectionTitles: [],
-                completionConfig: null,
-            }]),
+            Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, slimModelStats(stats)]),
         ),
         stopReasonCounts: { ...summary.stopReasonCounts },
         toolCallCounts: { ...summary.toolCallCounts },
+        retryErrorCodes: { ...summary.retryErrorCodes },
+        toolCallCountsByConv: summary.toolCallCountsByConv,
+        retryErrorCodesByConv: summary.retryErrorCodesByConv,
+        recentErrors: [], recentErrorEntries: [], uniqueErrors: [],
+        toolCatalog: summary.toolCatalog?.map(({name, firstSeen}) => ({ name, firstSeen })),
     };
 }
 
 /** Slim a GMConversationData for persistence (same logic as summary slimming). */
 export function slimConversationForPersistence(conversation: GMConversationData): GMConversationData {
     return {
-        ...conversation,
+        cascadeId: conversation.cascadeId, title: '', totalSteps: conversation.totalSteps, coveredSteps: conversation.coveredSteps,
+        coverageRate: conversation.coverageRate, lifetimeCalls: conversation.lifetimeCalls, accountCredits: conversation.accountCredits,
+        trajectoryId: conversation.trajectoryId, hydrated: conversation.hydrated, isRunning: conversation.isRunning,
+        deferTrailingInFlight: conversation.deferTrailingInFlight,
         calls: conversation.calls.map(slimCallForPersistence),
-        checkpointSummaries: [],
-        systemContextItems: [],
+        checkpointSummaries: conversation.checkpointSummaries.map(slimCheckpoint),
+        ...(conversation.systemContextItems !== undefined ? { systemContextItems: conversation.systemContextItems.map(slimItem) } : {}),
     };
 }

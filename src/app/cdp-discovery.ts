@@ -22,9 +22,12 @@ import {
     getCdpLauncherPlatformNotes,
     getSafeCdpLaunchCommand,
     isMacAppBundleInstalled,
+    normalizeWindows83Path,
     resolveCoreCdpLauncherPaths,
     resolveLinuxFlatpakPortFilePath,
+    resolveLinuxSnapPortFilePaths,
     resolveLinuxXdgConfigHome,
+    resolveWindowsPowerShellExe,
     type CoreLauncherPathOptions,
 } from '../core/cdp-launcher-core';
 import type { CdpLauncherStatus, CdpPlatformGuide, CdpStatus } from './sidecar-types';
@@ -43,6 +46,8 @@ export interface DevToolsPortDiscoveryOptions {
     customUserDataDir?: string;
     explicitPaths?: readonly string[];
     readFileSyncFn?: (filePath: string, encoding: 'utf8') => string;
+    /** Optional Windows 8.3 short-path resolver override for hermetic POSIX tests. */
+    realpathNativeFn?: (p: string) => string;
 }
 
 export interface DevToolsActivePortInfo {
@@ -72,7 +77,10 @@ export function resolveDevToolsActivePortPaths(options: DevToolsPortDiscoveryOpt
     };
 
     if (typeof options.customUserDataDir === 'string' && options.customUserDataDir.trim()) {
-        const customDir = options.customUserDataDir.trim();
+        const rawCustomDir = options.customUserDataDir.trim();
+        const customDir = platform === 'win32'
+            ? normalizeWindows83Path(rawCustomDir, { platform: 'win32', realpathNativeFn: options.realpathNativeFn })
+            : rawCustomDir;
         const pathApi = platform === 'win32' ? path.win32 : path.posix;
         // A known host profile is authoritative. Its missing port file cannot
         // authorize a sibling profile, even if that profile is running.
@@ -80,23 +88,31 @@ export function resolveDevToolsActivePortPaths(options: DevToolsPortDiscoveryOpt
     }
 
     if (typeof env.AGY_BROWSER_ACTIVE_PORT_FILE === 'string' && env.AGY_BROWSER_ACTIVE_PORT_FILE.trim()) {
-        pushUnique(env.AGY_BROWSER_ACTIVE_PORT_FILE);
+        const envPortFile = platform === 'win32'
+            ? normalizeWindows83Path(env.AGY_BROWSER_ACTIVE_PORT_FILE, { platform: 'win32', realpathNativeFn: options.realpathNativeFn })
+            : env.AGY_BROWSER_ACTIVE_PORT_FILE;
+        pushUnique(envPortFile);
     }
 
     if (platform === 'darwin') {
         pushUnique(path.posix.join(home, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'));
     } else if (platform === 'win32') {
+        const normWin = (p: string): string =>
+            normalizeWindows83Path(p, { platform: 'win32', realpathNativeFn: options.realpathNativeFn });
         const appData = typeof env.APPDATA === 'string' && env.APPDATA.trim()
-            ? env.APPDATA.trim()
+            ? normWin(env.APPDATA.trim())
             : '';
         if (appData) {
             pushUnique(path.win32.join(appData, 'Antigravity', 'DevToolsActivePort'));
         }
-        pushUnique(path.win32.join(home, 'AppData', 'Roaming', 'Antigravity', 'DevToolsActivePort'));
+        pushUnique(path.win32.join(normWin(home), 'AppData', 'Roaming', 'Antigravity', 'DevToolsActivePort'));
     } else {
         const xdgConfig = resolveLinuxXdgConfigHome(home, env);
         pushUnique(path.posix.join(xdgConfig, 'Antigravity', 'DevToolsActivePort'));
         pushUnique(resolveLinuxFlatpakPortFilePath(home));
+        for (const snapPortPath of resolveLinuxSnapPortFilePaths(home)) {
+            pushUnique(snapPortPath);
+        }
     }
     return paths;
 }
@@ -166,6 +182,8 @@ export interface InspectHostProcessOptions {
 }
 
 export interface InspectHostProcessAsyncOptions extends InspectHostProcessOptions {
+    env?: NodeJS.ProcessEnv;
+    realpathNativeFn?: (p: string) => string;
     readProcessEntryAsync?: (pid: number) => Promise<ProcessTableEntry | null>;
     execFileAsync?: (
         file: string,
@@ -454,7 +472,9 @@ export async function inspectAntigravityHostProcessAsync(
     const execAsync = options.execFileAsync ?? defaultExecFileAsync;
     const safeStartPid = Math.floor(startPid);
     const safeHops = Math.min(10, Math.max(1, Math.floor(maxHops)));
+    const psExe = resolveWindowsPowerShellExe(options.env);
     const psScript = [
+        '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);',
         `$p=${safeStartPid}; $seen=@{}; $out=@();`,
         `for($i=0; $i -lt ${safeHops} -and $p -gt 1 -and -not $seen.ContainsKey($p); $i++) {`,
         '  $seen[$p]=$true;',
@@ -468,7 +488,7 @@ export async function inspectAntigravityHostProcessAsync(
 
     try {
         const { stdout } = await execAsync(
-            'powershell.exe',
+            psExe,
             ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
             { timeout: timeoutMs, windowsHide: true },
         );
@@ -476,12 +496,22 @@ export async function inspectAntigravityHostProcessAsync(
         if (procTable.size === 0) {
             return { found: false, hasRemoteDebuggingFlag: false };
         }
-        return inspectAntigravityHostProcess({
+        const inspected = inspectAntigravityHostProcess({
             platform: 'win32',
             startPid: safeStartPid,
             maxHops: safeHops,
             readProcessEntry: (pid) => procTable.get(pid) ?? null,
         });
+        if (inspected.customUserDataDir) {
+            return {
+                ...inspected,
+                customUserDataDir: normalizeWindows83Path(inspected.customUserDataDir, {
+                    platform: 'win32',
+                    realpathNativeFn: options.realpathNativeFn,
+                }),
+            };
+        }
+        return inspected;
     } catch {
         return { found: false, hasRemoteDebuggingFlag: false };
     }

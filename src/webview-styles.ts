@@ -299,11 +299,18 @@ export function getStyles(): string {
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         .action-btn.spinning svg { animation: spin 550ms var(--ed-ease); }
 
-        /* ─── Zero-Scroll 6-Tab Bar ─── */
-        .tab-bar-wrapper { display: flex; align-items: center; position: relative; }
+        /* ─── Zero-Scroll 6/7-Tab Bar (Wide + 360x800 AUX_PANE Compact Icon + Short Label) ─── */
+        .tab-bar-wrapper {
+            display: flex;
+            align-items: center;
+            position: relative;
+            min-width: 0;
+            max-width: 100%;
+            overflow-x: clip;
+        }
         .tab-bar {
             display: grid;
-            grid-template-columns: repeat(6, minmax(0, 1fr));
+            grid-template-columns: repeat(7, minmax(0, 1fr));
             align-items: stretch;
             gap: 2px;
             padding: 0;
@@ -312,13 +319,24 @@ export function getStyles(): string {
             flex: 1;
             min-width: 0;
         }
+        .tab-bar[data-tab-count="7"],
+        .tab-bar.is-v2-seven-tabs,
+        #primaryTabNav .tab-bar,
+        #mainTablist {
+            display: grid;
+            grid-template-columns: repeat(7, minmax(0, 1fr));
+            gap: 2px;
+            min-width: 0;
+            max-width: 100%;
+            overflow: hidden;
+        }
         .tab-slider {
             position: absolute;
             top: auto;
             bottom: 0;
             height: 2px;
             border-radius: 2px 2px 0 0;
-            background: var(--ed-accent);
+            background: var(--ed-chrome-fill, var(--ed-accent));
             transition: left 200ms var(--ed-ease), width 200ms var(--ed-ease), opacity 150ms ease;
             pointer-events: none;
             z-index: 2;
@@ -336,6 +354,7 @@ export function getStyles(): string {
             display: inline-flex;
             align-items: center;
             justify-content: center;
+            gap: 5px;
             min-width: 0;
             border-radius: 6px 6px 0 0;
             white-space: nowrap;
@@ -345,10 +364,64 @@ export function getStyles(): string {
             z-index: 1;
             transition: color var(--ed-dur-fast) var(--ed-ease), background var(--ed-dur-fast) var(--ed-ease);
         }
-        .tab-btn .tab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-        .tab-btn .icon { display: none; }
-        .tab-btn.active { color: var(--ed-ink); font-weight: 600; }
+        .tab-btn .tab-label,
+        .tab-btn .tab-label-wide { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+        .tab-btn .tab-label-short { display: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+        .tab-btn .icon { display: none; width: 14px; height: 14px; flex-shrink: 0; }
+        .tab-btn .tab-icon { display: inline-block; width: 14px; height: 14px; flex-shrink: 0; }
+        .tab-btn.active,
+        .tab-btn[aria-selected="true"] { color: var(--ed-ink); font-weight: 600; }
+        .tab-btn:focus-visible {
+            outline: 2px solid var(--ed-accent);
+            outline-offset: -2px;
+        }
         .tab-btn:active { transform: scale(0.98); }
+
+        /* Narrow 360x800 AUX_PANE 7-Tab Responsive Layout: 14px icon + short label, 0 horizontal overflow */
+        #globalSessionPicker,
+        #mastheadContextBar,
+        .swarm-worker-card {
+            flex: 1 1 180px;
+            min-width: min(180px, 100%);
+            max-width: 100%;
+        }
+        @media (max-width: 640px) {
+            html, body {
+                overflow-x: hidden;
+                max-width: 100vw;
+            }
+            .tab-bar[data-tab-count="7"] .tab-btn,
+            .tab-bar.is-v2-seven-tabs .tab-btn,
+            #primaryTabNav .tab-btn,
+            #mainTablist .tab-btn {
+                flex-direction: column;
+                gap: 2px;
+                padding: 5px 1px 6px;
+                font-size: 10px;
+                line-height: 1.15;
+                min-height: 38px;
+                min-width: 0;
+            }
+            .tab-bar[data-tab-count="7"] .tab-btn .icon,
+            .tab-bar.is-v2-seven-tabs .tab-btn .icon,
+            #primaryTabNav .tab-btn .icon,
+            #mainTablist .tab-btn .icon,
+            .tab-btn .tab-icon {
+                display: block;
+                width: 14px;
+                height: 14px;
+            }
+            .tab-btn:has(.tab-label-short) .tab-label-wide {
+                display: none;
+            }
+            .tab-btn .tab-label-short {
+                display: block;
+                max-width: 100%;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+        }
 
         .tab-pane { display: none; }
         .tab-pane.active { display: block; animation: edTabIn 140ms var(--ed-ease); }
@@ -819,6 +892,7 @@ export function getStyles(): string {
             color: var(--ed-ink-muted);
         }
         .quota-bar-wrap {
+            position: relative;
             height: 6px;
             background: var(--ed-track);
             border-radius: var(--ed-radius-pill);

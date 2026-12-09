@@ -67,7 +67,7 @@ export class SwarmMemberInventory {
         await Promise.all(ready.slice(0, 2).map(async node => {
             const id = node.cascadeId;
             const sample: Sample = {
-                rootId: group.rootId, killed: Boolean(node.killed), nextAttempt: now + 30_000,
+                rootId: group.rootId, killed: Boolean(node.killed), nextAttempt: node.killed ? Infinity : now + 30_000,
                 summary: samples.get(id)?.summary,
             };
             samples.set(id, sample);

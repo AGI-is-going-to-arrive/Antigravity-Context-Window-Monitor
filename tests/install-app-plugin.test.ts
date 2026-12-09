@@ -3,9 +3,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { APPROVED_GITHUB_REPO_SLUG } from '../src/core/release-security';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
-const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
+const INSTALLER_PATH = process.env.ACM_TEST_INSTALLER_BUNDLE || path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
 const PACKAGER_PATH = path.join(REPO_ROOT, 'scripts', 'package-app-plugin.mjs');
 
 async function loadInstaller() {
@@ -14,6 +15,12 @@ async function loadInstaller() {
 
 async function loadPackager() {
     return import(PACKAGER_PATH);
+}
+
+function installerFixtureEnv(home: string): NodeJS.ProcessEnv {
+    return { HOME: home, USERPROFILE: home, APPDATA: path.join(home, 'Roaming'), LOCALAPPDATA: path.join(home, 'Local'),
+        PATH: path.join(home, 'empty-path'), ACM_MACOS_APPLICATIONS_DIR: path.join(home, 'SystemApps'),
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) };
 }
 
 function makeMinimalPluginEntries(version: string) {
@@ -115,6 +122,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(mod.parseInstallerArgs(['-h'])).toMatchObject({ help: true });
 
         expect(() => mod.parseInstallerArgs(['--unknown-flag'])).toThrow(/Unknown option/);
+        expect(() => mod.parseInstallerArgs(['--allow-missing-checksum'])).toThrow(/SHA256SUMS.txt is mandatory/);
         expect(() => mod.parseInstallerArgs(['--version', '../1.0.0'])).toThrow(/Invalid --version/);
         expect(() => mod.parseInstallerArgs(['--repo', 'https://evil.com/a/b'])).toThrow(/Invalid --repo/);
     });
@@ -310,6 +318,33 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(fs.readFileSync(path.join(target, 'external'), 'utf8')).toBe('keep');
     });
 
+    it('validates staging before replacement and rolls back only the failed first-install generation', async () => {
+        const mod = await loadInstaller();
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-first-swap-'));
+        tmpDirs.push(root);
+        const source = path.join(root, 'source');
+        const target = path.join(root, 'target');
+        createFakeInstalledPlugin(source, '1.18.4');
+        for (const replaced of [false, true]) {
+            expect(() => mod.installPluginAtomic(source, target, { renameDir(from: string, to: string) {
+                fs.renameSync(from, to);
+                if (replaced) {
+                    fs.renameSync(to, path.join(root, 'displaced'));
+                    fs.mkdirSync(to);
+                    fs.writeFileSync(path.join(to, 'keep'), 'other installer');
+                } else { fs.rmSync(path.join(to, 'plugin.json')); }
+            } })).toThrow(/missing plugin.json/);
+            expect(fs.existsSync(target)).toBe(replaced);
+        }
+        expect(fs.readFileSync(path.join(target, 'keep'), 'utf8')).toBe('other installer');
+        fs.rmSync(path.join(source, 'plugin.json'));
+        let swapped = false;
+        const empty = path.join(root, 'new-install');
+        expect(() => mod.installPluginAtomic(source, empty, { onBeforeSwap: () => { swapped = true; } })).toThrow(/missing plugin.json/);
+        expect(swapped).toBe(false);
+        expect(fs.existsSync(empty)).toBe(false);
+    });
+
     it.skipIf(process.platform === 'win32')('uses the selected home and PATH for all delegated agy commands', async () => {
         const mod = await loadInstaller();
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-agy-env-'));
@@ -342,10 +377,10 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         const lock = JSON.stringify({ pid: process.pid, owner: 'test', nonce: 'live', acquiredAt: 10 });
         fs.writeFileSync(lockPath, lock);
         expect(mod.ensurePluginEnabled({ configPath, lockTimeoutMs: 0, lockStaleMs: 1 }).method)
-            .toBe('skipped-concurrent-lock');
+            .toBe('manual-enable-required');
         expect(fs.readFileSync(lockPath, 'utf8')).toBe(lock);
         fs.unlinkSync(lockPath);
-        expect(mod.ensurePluginEnabled({ configPath }).method).toBe('skipped-invalid-config');
+        expect(mod.ensurePluginEnabled({ configPath }).method).toBe('manual-enable-required');
         expect(fs.readFileSync(configPath, 'utf8')).toBe(raw);
     });
 
@@ -451,7 +486,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(fs.readdirSync(path.dirname(targetDirOk))).toEqual(['antigravity-context-monitor']);
     });
 
-    it('enables plugin in config.json atomically without clobbering sibling user settings', async () => {
+    it('requests manual enablement without modifying absent, valid or malformed host config', async () => {
         const mod = await loadInstaller();
         const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-cfg-'));
         tmpDirs.push(tmpBase);
@@ -459,10 +494,9 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         // Missing config.json -> does not create a partial config file
         const missingCfg = path.join(tmpBase, 'missing-config.json');
         const resMissing = mod.ensurePluginEnabled({ configPath: missingCfg, allowCli: false });
-        expect(resMissing).toMatchObject({ updated: false, enabled: true, method: 'default-enabled' });
+        expect(resMissing).toMatchObject({ updated: false, enabled: null, method: 'manual-enable-required' });
         expect(fs.existsSync(missingCfg)).toBe(false);
 
-        // Existing config.json with disabled plugin + sibling state -> enables cleanly and preserves everything
         const cfgPath = path.join(tmpBase, 'config.json');
         const originalConfig = {
             plugins: {
@@ -477,13 +511,15 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
                 permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO',
             },
         };
-        fs.writeFileSync(cfgPath, JSON.stringify(originalConfig, null, 2), { encoding: 'utf8', mode: 0o600 });
+        const originalBytes = Buffer.from(JSON.stringify(originalConfig, null, 2) + '\r\n');
+        fs.writeFileSync(cfgPath, originalBytes, { mode: 0o600 });
 
         const resUpdated = mod.ensurePluginEnabled({ configPath: cfgPath, allowCli: false });
-        expect(resUpdated).toMatchObject({ updated: true, enabled: true, method: 'config-atomic-merge' });
+        expect(resUpdated).toMatchObject({ updated: false, enabled: null, method: 'manual-enable-required' });
 
         const updatedConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        expect(updatedConfig.plugins['antigravity-context-monitor']).toEqual({ enabled: true, customFlag: 'keep-me' });
+        expect(fs.readFileSync(cfgPath)).toEqual(originalBytes);
+        expect(updatedConfig).toEqual(originalConfig);
         expect(updatedConfig.plugins['other-plugin']).toEqual({ enabled: true });
         expect(updatedConfig.sidecars).toEqual(originalConfig.sidecars);
         expect(updatedConfig.userSettings).toEqual(originalConfig.userSettings);
@@ -492,7 +528,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         const badCfg = path.join(tmpBase, 'bad-config.json');
         fs.writeFileSync(badCfg, '{broken json', 'utf8');
         const resBad = mod.ensurePluginEnabled({ configPath: badCfg, allowCli: false });
-        expect(resBad).toMatchObject({ updated: false, enabled: null, method: 'skipped-invalid-config' });
+        expect(resBad).toMatchObject({ updated: false, enabled: null, method: 'manual-enable-required' });
         expect(fs.readFileSync(badCfg, 'utf8')).toBe('{broken json');
     });
 
@@ -567,7 +603,8 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(upgraded.checksumVerified).toBe(true);
         expect(upgraded.sha256).toBe(zipSha);
         expect(JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')).version).toBe('1.17.6');
-        expect(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).plugins['antigravity-context-monitor'].enabled).toBe(true);
+        expect(upgraded.registration.method).toBe('manual-enable-required');
+        expect(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).plugins).toEqual({});
         expect(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).userSettings).toEqual({ keep: 1 });
 
         // 3. Checksum mismatch rejects tampered download and preserves installed v1.17.6
@@ -620,11 +657,19 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         tmpDirs.push(tmpBase);
 
         const fakeHome = path.join(tmpBase, 'home');
-        const fakeEnv = { HOME: fakeHome };
+        const fakeEnv = installerFixtureEnv(fakeHome);
         const targetDir = mod.getDefaultTargetDir(fakeEnv, 'darwin');
         const configPath = mod.getDefaultConfigPath(fakeEnv, 'darwin');
         const sidecarLogPath = mod.getSidecarLogPath(fakeEnv, 'darwin');
         const cdpPortPath = mod.getDevToolsActivePortPath(fakeEnv, 'darwin');
+        const sidecarRoot = path.join(fakeHome, '.gemini', 'antigravity', 'sidecar_data', 'antigravity-context-monitor', 'context_monitor');
+        expect(sidecarLogPath).toBe(path.join(sidecarRoot, 'logs', 'sidecar.log'));
+        const instanceDir = path.join(sidecarRoot, 'data');
+        fs.mkdirSync(instanceDir, { recursive: true });
+        const instance = { instanceId: 'fixture-instance', pid: 42424, listeningPort: 54321, version: '1.17.5', buildId: 'old', processStartTime: 'fixture-start', heartbeatAtMs: Date.now() };
+        const storeInstance = (patch: Partial<typeof instance>) => fs.writeFileSync(path.join(instanceDir, 'runtime-instance.json'), JSON.stringify({ ...instance, ...patch }));
+        storeInstance({});
+        const fakeLauncher = { systemAppsDir: path.join(fakeHome, 'systemApps'), appPath: path.join(fakeHome, 'host.app') };
 
         createFakeInstalledPlugin(targetDir, '1.17.6');
         fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -634,7 +679,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         }), 'utf8');
 
         fs.mkdirSync(path.dirname(sidecarLogPath), { recursive: true });
-        fs.writeFileSync(sidecarLogPath, '[sidecar] listening on 127.0.0.1:54321\n', 'utf8');
+        fs.writeFileSync(sidecarLogPath, '[sidecar] listening on 127.0.0.1:54320\n', 'utf8');
 
         fs.mkdirSync(path.dirname(cdpPortPath), { recursive: true });
         fs.writeFileSync(cdpPortPath, '9222\n/devtools/browser/test-id\n', 'utf8');
@@ -644,10 +689,12 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         fs.writeFileSync(path.join(ideExtDir, 'package.json'), JSON.stringify({ version: '1.17.6' }), 'utf8');
 
         const status = await mod.collectStatus({
+            ...fakeLauncher,
             env: fakeEnv,
             platform: 'darwin',
             checkRemote: true,
             probeHealthFn: async (port: number) => ({
+                instanceId: instance.instanceId, buildId: instance.buildId,
                 ok: port === 54321,
                 surface: 'app-sidecar',
                 version: '1.17.5',
@@ -661,8 +708,8 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
                     tag_name: 'v1.17.11',
                     html_url: 'https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/tag/v1.17.11',
                     assets: [
-                        { name: 'antigravity-context-monitor-app-1.17.11.zip', browser_download_url: 'https://github.com/a/b/x.zip' },
-                        { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/a/b/SHA256SUMS.txt' },
+                        ...['antigravity-context-monitor-app-1.17.11.zip', 'SHA256SUMS.txt'].map(name => ({ name,
+                            browser_download_url: `https://github.com/${APPROVED_GITHUB_REPO_SLUG}/releases/download/v1.17.11/${name}` })),
                     ],
                 })),
             }),
@@ -711,12 +758,14 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         const runtimePackage = path.join(targetDir, 'sidecars', 'context_monitor', 'runtime', 'package.json');
         fs.writeFileSync(runtimePackage, JSON.stringify({ version: '1.17.6', buildId: 'on-disk', bundled: true }));
         const probe = (health: Record<string, unknown>) => mod.collectStatus({
-            env: fakeEnv, platform: 'darwin', probeCdpPort: false, probeHealthFn: async () => health,
+            ...fakeLauncher, env: fakeEnv, platform: 'darwin', probeCdpPort: false, probeHealthFn: async () => health,
         });
-        const info = { ok: true, surface: 'app-sidecar', version: '1.17.6', pid: 42 };
+        const info = { ok: true, surface: 'app-sidecar', instanceId: instance.instanceId, version: '1.17.6', pid: 42 };
+        storeInstance({ version: info.version, pid: info.pid, buildId: 'older' });
         expect((await probe({ ...info, surface: 'other' })).sidecar).toMatchObject({ processActive: false, runningPid: null });
-        expect((await probe(info)).sidecar.reloadRequired).toBe(true);
+        expect((await probe(info)).sidecar.healthStatus).toBe('unknown');
         expect((await probe({ ...info, buildId: 'older' })).sidecar.reloadRequired).toBe(true);
+        storeInstance({ version: info.version, pid: info.pid, buildId: 'on-disk' });
         expect((await probe({ ...info, buildId: 'on-disk' })).sidecar.reloadRequired).toBe(false);
 
         const cdpGuide = mod.runInstaller({ action: 'print-cdp-guide' }).guide;
@@ -744,14 +793,10 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         fs.mkdirSync(path.join(fakeApp, 'Contents', 'Resources'), { recursive: true });
         fs.writeFileSync(path.join(fakeApp, 'Contents', 'Resources', 'icon.icns'), 'icns');
 
+        const macOptions = { platform: 'darwin', homeDir: fakeHome, env: installerFixtureEnv(fakeHome), appPath: fakeApp,
+            execFileSyncFn: () => { throw new Error('fixture uses the raw icon'); } };
         // 1. Dry-run creates nothing
-        const dryRes = await mod.runInstallerAsync({
-            action: 'setup-cdp-launcher',
-            platform: 'darwin',
-            homeDir: fakeHome,
-            appPath: fakeApp,
-            dryRun: true,
-        });
+        const dryRes = await mod.runInstallerAsync({ ...macOptions, action: 'setup-cdp-launcher', dryRun: true });
         expect(dryRes).toMatchObject({
             action: 'setup-cdp-launcher',
             ok: true,
@@ -761,12 +806,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(fs.existsSync(dryRes.launcherPath)).toBe(false);
 
         // 2. Real setup creates ~/Applications/Antigravity (CDP).app and --status reports installed: true
-        const setupRes = await mod.runInstallerAsync({
-            action: 'setup-cdp-launcher',
-            platform: 'darwin',
-            homeDir: fakeHome,
-            appPath: fakeApp,
-        });
+        const setupRes = await mod.runInstallerAsync({ ...macOptions, action: 'setup-cdp-launcher' });
         expect(setupRes.ok).toBe(true);
         expect(setupRes.status.installed).toBe(true);
         const macLaunchPath = path.join(setupRes.launcherPath, 'Contents', 'MacOS', 'launch');
@@ -780,8 +820,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         }
 
         const statusInstalled = await mod.collectStatus({
-            env: { HOME: fakeHome },
-            platform: 'darwin',
+            ...macOptions,
             probeHealth: false,
             probeCdpPort: false,
         });
@@ -794,7 +833,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         // 3. CLI subprocess --status --json with isolated HOME returns cdpLauncher object
         const cliOut = execFileSync(process.execPath, [INSTALLER_PATH, '--status', '--json'], {
             encoding: 'utf8',
-            env: { ...process.env, HOME: fakeHome },
+            env: installerFixtureEnv(fakeHome),
         });
         const cliJson = JSON.parse(cliOut);
         expect(cliJson.cdpLauncher).toMatchObject({
@@ -804,12 +843,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(typeof cliJson.cdpLauncher.path).toBe('string');
 
         // 4. --remove-cdp-launcher removes launcher cleanly
-        const removeRes = await mod.runInstallerAsync({
-            action: 'remove-cdp-launcher',
-            platform: 'darwin',
-            homeDir: fakeHome,
-            appPath: fakeApp,
-        });
+        const removeRes = await mod.runInstallerAsync({ ...macOptions, action: 'remove-cdp-launcher' });
         expect(removeRes).toMatchObject({
             action: 'remove-cdp-launcher',
             ok: true,
@@ -821,11 +855,14 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
 
         // 5. Linux launcher via installer (including custom appPath with apostrophe & closing brace)
         const linuxHome = path.join(tmpBase, "linux user's home");
-        const trickyLinuxApp = "/opt/user's {dir}/anti}gravity/antigravity";
+        const trickyLinuxApp = path.join(linuxHome, "user's {dir}", 'anti}gravity', 'antigravity');
+        fs.mkdirSync(path.dirname(trickyLinuxApp), { recursive: true });
+        fs.writeFileSync(trickyLinuxApp, 'fixture');
         const linuxSetup = await mod.runInstallerAsync({
             action: 'setup-cdp-launcher',
             platform: 'linux',
             homeDir: linuxHome,
+            env: installerFixtureEnv(linuxHome),
             appPath: trickyLinuxApp,
         });
         expect(linuxSetup.ok).toBe(true);
@@ -843,6 +880,8 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             action: 'remove-cdp-launcher',
             platform: 'linux',
             homeDir: linuxHome,
+            env: installerFixtureEnv(linuxHome),
+            appPath: trickyLinuxApp,
         });
         expect(linuxRemove.removed).toBe(true);
         expect(linuxRemove.status.installed).toBe(false);
@@ -1015,26 +1054,22 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
 
         // 4. Linux SVG icon badge + update-desktop-database on setup & remove
         const linuxHome = path.join(tmpBase, 'linux-home');
-        const dbCalls: string[] = [];
-        const linuxSetup = installer.setupCdpLauncher({
-            platform: 'linux',
-            homeDir: linuxHome,
-            execFileSyncFn: (file: string) => { dbCalls.push(file); },
-        });
+        const dbCalls: Array<[string, readonly string[]]> = [];
+        const options = { platform: 'linux', env: installerFixtureEnv(linuxHome), homeDir: linuxHome, appPath: path.join(linuxHome, 'fixture-bin'),
+            execFileSyncFn: (file: string, args: readonly string[]) => { dbCalls.push([file, args]); } };
+        const linuxSetup = installer.setupCdpLauncher(options);
         const linuxSvg = path.join(linuxHome, '.local', 'share', 'icons', 'hicolor', 'scalable', 'apps', 'antigravity-cdp.svg');
         expect(linuxSetup.ok).toBe(true);
         expect(fs.existsSync(linuxSvg)).toBe(true);
         expect(fs.readFileSync(linuxSetup.launcherPath, 'utf8')).toContain(`Icon=${linuxSvg}`);
-        expect(dbCalls).toEqual(['update-desktop-database']);
+        const desktopDir = path.join(linuxHome, '.local', 'share', 'applications');
+        expect(linuxSetup.launcherPath).toBe(path.join(desktopDir, 'antigravity-cdp.desktop'));
+        expect(dbCalls).toEqual([['update-desktop-database', [desktopDir]]]);
 
-        const linuxRemove = installer.removeCdpLauncher({
-            platform: 'linux',
-            homeDir: linuxHome,
-            execFileSyncFn: (file: string) => { dbCalls.push(file); },
-        });
+        const linuxRemove = installer.removeCdpLauncher(options);
         expect(linuxRemove.removed).toBe(true);
         expect(fs.existsSync(linuxSvg)).toBe(false);
-        expect(dbCalls).toEqual(['update-desktop-database', 'update-desktop-database']);
+        expect(dbCalls).toEqual(Array(2).fill(['update-desktop-database', [desktopDir]]));
     });
 
     it('supports --local-dir, --no-remote-fallback, downloaded-file mode, and stdin-pipe mode outside repo checkout', async () => {
@@ -1067,7 +1102,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             execFileSync(process.execPath, [downloadedCopy, '--install', '--no-remote-fallback'], {
                 cwd: tmpBase,
                 encoding: 'utf8',
-                env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+                env: installerFixtureEnv(fakeHome),
                 stdio: ['ignore', 'pipe', 'pipe'],
             });
         } catch {
@@ -1082,7 +1117,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             {
                 cwd: tmpBase,
                 encoding: 'utf8',
-                env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+                env: installerFixtureEnv(fakeHome),
             },
         );
         expect(JSON.parse(fileInstallOut)).toMatchObject({
@@ -1095,7 +1130,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             cwd: tmpBase,
             input: fs.readFileSync(downloadedCopy),
             encoding: 'utf8',
-            env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+            env: installerFixtureEnv(fakeHome),
         });
         expect(JSON.parse(stdinStatusOut)).toMatchObject({
             action: 'status',

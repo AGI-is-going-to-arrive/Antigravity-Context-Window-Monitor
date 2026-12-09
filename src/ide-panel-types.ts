@@ -112,6 +112,14 @@ export interface PanelPayload {
     quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
     agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
     showQuotaValue?: boolean;
+    /** v2.1 Plain-first vs Developer technical terminology register. */
+    copyRegister?: 'plain' | 'technical';
+    /** v2.1 Primary theme mode ('auto' | 'paper' | 'ink' | 'light' | 'dark'). */
+    themeMode?: 'auto' | 'paper' | 'ink' | 'light' | 'dark';
+    /** v2.1 Auto OS theme pair ('light-dark' | 'paper-ink'). */
+    autoThemePair?: 'light-dark' | 'paper-ink';
+    /** v2.1 Orthogonal colorblind-safe SVG print pattern overlay. */
+    a11yPatternOverlay?: boolean;
 }
 
 // ─── Host Bridge Interface ───────────────────────────────────────────────────

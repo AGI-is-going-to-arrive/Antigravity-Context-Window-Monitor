@@ -1,6 +1,25 @@
 import * as fs from 'fs';
+import * as os from 'os';
+import { randomUUID } from 'node:crypto';
+import { cachedQuotaConfigs, isKnownQuotaFraction, quotaResetTime } from './quota-tracker';
+import {
+    attributedWorkspaceIds,
+    canonicalWorkspaceRoots,
+    IdePollCadence,
+    localIsoTimestamp,
+    type BoundWorkspaceBucket,
+} from './monitor-store';
+import {
+    inspectContextFileReadOnly,
+    inspectLocalImageTransient,
+    NO_STORE_HEADERS,
+    type CtxtextImageInspectionResult,
+    type CtxtextPageResult,
+} from './core/ctxtext-inspector';
+import { ROUTE_MAP } from './core/tab-routes';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { forgetPollBackend, registerPollBackend } from './core/poll-coordinator';
 import { LSInfo } from './discovery';
 import {
     discoverPreferredBackend,
@@ -82,7 +101,6 @@ import {
     filterTrajectoriesByWorkspaces,
     inspectMember,
     isSubagentTrajectory,
-    normalizeWorkspaceUri,
     resolveIdeAutoFollowConversation,
     retargetLockedRoot,
     selectConversation,
@@ -167,7 +185,7 @@ import {
 import { extractLegacyDataAsync, runLegacyMigrationOnceAsync } from './legacy-migration';
 import { mergeModelDNAState, PersistedModelDNA, restoreModelDNAState, serializeModelDNAState, type ModelDNAStoreState } from './model-dna-store';
 import type { StorageDiagnostics, UpdateStatusView } from './webview-settings-tab';
-import type { AccountSnapshot } from './activity-panel';
+import type { AccountSnapshot, ResetPool } from './webview-account-popover';
 import { isBillingDay, isBillingDaySetting } from './billing-day';
 import {
     comparePoolResetTimes,
@@ -261,9 +279,9 @@ let cachedModelConfigs: import('./models').ModelConfig[] = [];
 let cachedUserInfo: UserStatusInfo | null = null;
 let cachedOrchestratorSettings: OrchestratorSettings | null = null;
 let cachedQuotaSummary: UserQuotaSummary | null = null;
-let statusPollCount = 0;
-/** Refresh user status every N poll cycles (~10s at default 5s interval) */
-const STATUS_REFRESH_INTERVAL = 2;
+let pollCadence = new IdePollCadence();
+let loggedCatalog: string | undefined;
+let loggedPlan: string | undefined;
 let outputChannel: vscode.OutputChannel;
 let quotaTracker: QuotaTracker;
 let activityTracker: ActivityTracker;
@@ -275,9 +293,8 @@ let dailyLedger: DailyLedger;
 let monitorStore: MonitorStore;
 let durableState: DurableState;
 let durableGlobalState: StateBucket;
-let durableWorkspaceState: StateBucket;
 let durableFileGlobalState: StateBucket;
-let durableFileWorkspaceState: StateBucket;
+let durableFileWorkspaceState: BoundWorkspaceBucket;
 let persistedModelDNA: Record<string, PersistedModelDNA> = {};
 
 // ─── Multi-Account Snapshot State ─────────────────────────────────────────────
@@ -1283,6 +1300,7 @@ export const syncDurableStateFromDisk = syncFromDurableStateIfChanged;
 
 export const MONITOR_COMMAND_DESTINATIONS: ReadonlySet<string> = new Set([
     'overview',
+    'requests',
     'gm',
     'gmdata',
     'gm-data',
@@ -1290,17 +1308,75 @@ export const MONITOR_COMMAND_DESTINATIONS: ReadonlySet<string> = new Set([
     'sessions',
     'chats',
     'chat-history',
+    'context',
     'calendar',
     'usage',
     'cost',
     'pricing',
+    'quotas',
     'models',
     'profile',
     'account',
     'accounts',
     'settings',
     'about',
+    ...Object.keys(ROUTE_MAP),
 ]);
+
+/**
+ * Verified IDE host helper for Drawer 3 (`ctxtext`) live-disk read-only context inspection (`TOS-06b`).
+ */
+export function inspectIdeContextText(
+    targetPath: string,
+    options: {
+        sessionId?: string;
+        title?: string;
+        metadataLabel?: string;
+        continuationToken?: string | null;
+        mediaType?: 'text' | 'image';
+        privacyMasked?: boolean;
+        extraAllowedRoots?: readonly string[];
+    } = {},
+): CtxtextPageResult | CtxtextImageInspectionResult {
+    const masked = Boolean(options.privacyMasked);
+    const home = os.homedir();
+    const wsRoots = (vscode.workspace.workspaceFolders ?? [])
+        .map(f => f.uri?.fsPath)
+        .filter((p): p is string => typeof p === 'string' && p.length > 0);
+    const allowedRoots = [
+        ...wsRoots,
+        path.join(home, '.gemini'),
+        path.join(home, '.agents'),
+        ...(options.extraAllowedRoots ?? []),
+    ];
+    const principal = {
+        principalScope: 'ide_webview' as const,
+        verifiedPrincipalId: 'ide:antigravity-context-monitor',
+        sessionId: options.sessionId?.trim() || 'ide-panel-session',
+        allowedRoots,
+        privacyMasked: masked,
+    };
+    const isImage = options.mediaType === 'image' || /\.(?:png|jpe?g|webp|gif)$/i.test(targetPath);
+    if (isImage) {
+        return inspectLocalImageTransient({ principal, targetPath });
+    }
+    if (masked) {
+        const err = new Error('Context text inspection disabled while Privacy Mask is active') as Error & {
+            code?: string;
+            headers?: Readonly<Record<string, string>>;
+        };
+        err.code = 'ERR_PRIVACY_MASKED';
+        err.headers = NO_STORE_HEADERS;
+        throw err;
+    }
+    return inspectContextFileReadOnly({
+        principal,
+        targetPath,
+        title: options.title,
+        metadataLabel: options.metadataLabel,
+        continuationToken: options.continuationToken ?? null,
+    });
+}
 
 /**
  * Normalize the argument passed to `antigravity-context-monitor.showDetails`
@@ -1407,10 +1483,11 @@ export async function updateSharedAppSetting(
 
     switch (cleanKey) {
         case 'appComposerRingEnabled':
-            patch.appComposerRingEnabled = Boolean(value);
-            break;
         case 'appTopBarEnabled':
-            patch.appTopBarEnabled = Boolean(value);
+            if (typeof value !== 'boolean') {
+                return { ok: false, normalizedKey: cleanKey, error: `Expected boolean for ${cleanKey}` };
+            }
+            patch[cleanKey] = value;
             break;
         case 'appShowNativeHudBar':
             patch.appShowNativeHudBar = Boolean(value);
@@ -1932,6 +2009,20 @@ function triggerIdeBackgroundUpdateCheck(): void {
         .finally(() => { autoUpdateCheckInFlight = false; });
 }
 
+function getIdePollSupportDir(): string | undefined {
+    try {
+        const filePath = durableState?.getFilePath?.();
+        return typeof filePath === 'string' && filePath.trim() ? path.dirname(filePath) : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function registerIdePollBackend(ls: LSInfo | null | undefined, signal?: AbortSignal): void {
+    if (!ls) { return; }
+    registerPollBackend(ls, getIdePollSupportDir(), signal ?? abortController.signal);
+}
+
 /** Discover the Antigravity IDE language server (explicitly preferring IDE when both App + IDE run). */
 function discoverLanguageServer(
     workspaceUri?: string,
@@ -1943,6 +2034,12 @@ function discoverLanguageServer(
         signal,
         log: logger,
         preferredSurface: 'ide',
+        supportDir: getIdePollSupportDir(),
+    }).then((ls) => {
+        if (ls) {
+            registerIdePollBackend(ls, signal);
+        }
+        return ls;
     });
 }
 
@@ -2075,7 +2172,7 @@ export function selectPinnedConversation(cascadeId: string | null): void {
         trackedCascadeId = normalized;
     }
     clearActiveContextTelemetry();
-    if (durableFileWorkspaceState) {
+    if (durableFileWorkspaceState?.scope.workspaceKey) {
         void durableFileWorkspaceState.update('pinnedConversationId', pinnedConversationId);
     }
 }
@@ -2114,29 +2211,20 @@ export async function importIdeSettingsBackup(rawJson: unknown): Promise<{
     }
     const prevSettings = { ...sharedAppSettings };
     const prevPlan = sharedSubscriptionPlan;
-    const prevFont = sharedCdpOverlayFontSize;
-    const prevHc = sharedCdpOverlayHighContrast;
     const prevCustomPricing = pricingStore?.getCustom() ?? {};
 
     const appPatch: Partial<AppSettings> = {};
     const appliedKeys: string[] = [];
-    let nextFont = sharedCdpOverlayFontSize;
-    let nextHc = sharedCdpOverlayHighContrast;
-    let hasFont = false;
-    let hasHc = false;
     for (const [k, v] of Object.entries(parsed.settingsPatch)) {
-        if (k === 'cdpOverlayFontSize' && isCdpOverlayFontSize(v)) {
-            nextFont = v;
-            hasFont = true;
-            appliedKeys.push(k);
-        } else if (k === 'cdpOverlayHighContrast' && typeof v === 'boolean') {
-            nextHc = v;
-            hasHc = true;
-            appliedKeys.push(k);
-        } else {
-            (appPatch as Record<string, unknown>)[k] = v;
-            appliedKeys.push(k);
+        if (k === 'appComposerRingEnabled' || k === 'appTopBarEnabled' || k === 'cdpTopBarDensity' || k.startsWith('cdpOverlay')) {
+            parsed.strippedKeys.push(k);
+            continue;
         }
+        (appPatch as Record<string, unknown>)[k] = v;
+        appliedKeys.push(k);
+    }
+    if (!appliedKeys.length && parsed.customPricing === undefined) {
+        return { ok: false, appliedKeys, strippedKeys: parsed.strippedKeys, error: 'No valid portable settings' };
     }
     const prevLangPref = sharedAppSettings.languagePreference;
 
@@ -2148,12 +2236,6 @@ export async function importIdeSettingsBackup(rawJson: unknown): Promise<{
             const stagedPromises: Array<Promise<unknown>> = [];
             if (Object.keys(appPatch).length > 0) {
                 stagedPromises.push(durableState.patchAppSettingsWithReceipt(appPatch));
-            }
-            if (hasFont) {
-                stagedPromises.push(durableState.updateGlobalWithReceipt('cdpOverlayFontSize', nextFont));
-            }
-            if (hasHc) {
-                stagedPromises.push(durableState.updateGlobalWithReceipt('cdpOverlayHighContrast', nextHc));
             }
             if (appPatch.languagePreference) {
                 stagedPromises.push(durableState.updateGlobalWithReceipt('languagePreference', appPatch.languagePreference));
@@ -2179,8 +2261,6 @@ export async function importIdeSettingsBackup(rawJson: unknown): Promise<{
             if (appPatch.subscriptionPlan) {
                 sharedSubscriptionPlan = appPatch.subscriptionPlan;
             }
-            sharedCdpOverlayFontSize = nextFont;
-            sharedCdpOverlayHighContrast = nextHc;
             if (appPatch.languagePreference && isLanguagePreference(appPatch.languagePreference)) {
                 setLanguagePreferenceInMemory(appPatch.languagePreference, getIdeLocaleSources());
             }
@@ -2196,23 +2276,17 @@ export async function importIdeSettingsBackup(rawJson: unknown): Promise<{
                 setLanguagePreferenceInMemory(appPatch.languagePreference, getIdeLocaleSources());
             }
             sharedAppSettings = { ...sharedAppSettings, ...appPatch };
-            sharedCdpOverlayFontSize = nextFont;
-            sharedCdpOverlayHighContrast = nextHc;
         }
     } catch (err) {
         if (!durableCommitted) {
             sharedAppSettings = prevSettings;
             sharedSubscriptionPlan = prevPlan;
-            sharedCdpOverlayFontSize = prevFont;
-            sharedCdpOverlayHighContrast = prevHc;
             if (prevLangPref && isLanguagePreference(prevLangPref)) {
                 setLanguagePreferenceInMemory(prevLangPref, getIdeLocaleSources());
             }
             if (durableState) {
                 // Re-sync durableState from last committed disk state so staged dirty mutations are rolled back.
                 durableState.patchAppSettings(prevSettings);
-                if (hasFont) { void durableFileGlobalState?.update('cdpOverlayFontSize', prevFont); }
-                if (hasHc) { void durableFileGlobalState?.update('cdpOverlayHighContrast', prevHc); }
                 if (appPatch.languagePreference && prevLangPref) {
                     void durableFileGlobalState?.update('languagePreference', prevLangPref);
                     void durableFileGlobalState?.update('displayLanguage', prevLangPref === 'auto' ? undefined : prevLangPref);
@@ -2639,7 +2713,9 @@ const previousContextObservations = new Map<string, ContextObservation>();
 let firstPollDone = false;
 
 /** Prevents concurrent pollContextUsage() reentrance. */
-let isPolling = false;
+let activePoll: symbol | undefined;
+let accountingPoll: symbol | undefined;
+let archivalInFlight: Promise<DailyArchivalResult> | undefined;
 let hasSyncedCheckpointer = false;
 let isSyncingCheckpointer = false;
 /** Consecutive checkpointer sync attempts since the last successful sync or reconnect. */
@@ -3449,6 +3525,7 @@ function maybeTriggerIdeAutoAgyUsageFallback(nowMs = Date.now()): void {
     const flightMeta = { launchAccount, lsGeneration };
     inFlightIdeAgyLaunchMeta = flightMeta;
     void ideAgyUsageRunner.run({
+        pollBackend: cachedLsInfo ?? undefined,
         trigger: 'auto_fallback',
         nowMs,
         activeAccountEmail: launchAccount || null,
@@ -3486,6 +3563,7 @@ export async function calibrateIdeAgyUsage(options?: {
     let res: AgyUsageRunResult;
     try {
         res = await ideAgyUsageRunner.run({
+            pollBackend: cachedLsInfo ?? undefined,
             trigger: 'manual',
             nowMs,
             activeAccountEmail: callerAccount || null,
@@ -3993,8 +4071,8 @@ export async function fetchAndOverrideCheckpointerLimits(
 
         logMessage(`[Checkpointer Sync] Parsed the response but found no checkpointer overrides — will retry. Envelope keys: ${Object.keys(resp ?? {}).join(', ') || '(none)'}`);
         return false;
-    } catch (e: any) {
-        logMessage(`[Checkpointer Sync] Optional dynamic capture failed: ${e.message}. Using built-in static fallbacks.`);
+    } catch {
+        if (isCurrent()) { logMessage('[Checkpointer Sync] Optional catalog refresh failed. Using built-in static fallbacks.'); }
         return false;
     }
 }
@@ -4086,7 +4164,7 @@ function updateAccountSnapshot(
     }
 
     // Build resetPools sorted by resetTime (earliest first, chronologically by epoch ms)
-    const resetPools: import('./activity-panel').ResetPool[] = [];
+    const resetPools: ResetPool[] = [];
     const allResetTimes: string[] = [];
     for (const [, pool] of [...poolMap.entries()].sort((a, b) => comparePoolResetTimes(a[1].resetTime, b[1].resetTime))) {
         const resetTime = pool.resetTime;
@@ -4406,6 +4484,10 @@ function recordGMCallsIntoDailyLedgerDetailed(): { added: number; extracted: num
  * pending late-day queues.
  */
 async function performDailyArchival(force = false, activeLs?: LSInfo | null): Promise<DailyArchivalResult> {
+    const scope = monitorStore.scope;
+    const signal = abortController.signal;
+    const epoch = backendEpoch;
+    const isCurrent = () => !signal.aborted && monitorStore.isCurrent(scope) && epoch === backendEpoch;
     if (!force && dailyLedger && dailyLedger.hasData && dailyLedger.dateKey && dailyLedger.dateKey !== toLocalDateKey()) {
         lastArchivalDateKey = dailyLedger.dateKey;
     }
@@ -4421,12 +4503,12 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
         dailyLedger,
         surface: 'ide',
         preArchivalFlush: async () => {
-            if (lsForPreFlush && !disposed && gmTracker) {
+            if (lsForPreFlush && !disposed && gmTracker && isCurrent() && !accountingPoll) {
                 try {
-                    const trajs = lastTrajectories.length > 0
-                        ? lastTrajectories
-                        : await getAllTrajectories(lsForPreFlush, abortController.signal);
-                    if (trajs.length > 0) {
+                    const trajs = lastTrajectories.length > 0 ? lastTrajectories
+                        : pollCadence.claimTrajectoryRead(vscode.window.state?.focused !== false, performance.now())
+                            ? await getAllTrajectories(lsForPreFlush, signal) : [];
+                    if (trajs.length > 0 && isCurrent()) {
                         const gmSummary = await gmTracker.fetchAll(
                             lsForPreFlush,
                             trajs.map(t => ({
@@ -4440,15 +4522,16 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
                                 manifestMember: t.manifestMember,
                             })),
                             currentUsage?.cascadeId,
-                            abortController.signal,
+                            signal,
                         );
+                        if (!isCurrent()) { return; }
                         lastGMSummary = gmTracker.getDetailedSummary() || gmSummary;
                     }
                 } catch {
                     // Non-fatal: still flush already-cached GM calls below
                 }
             }
-            recordGMCallsIntoDailyLedgerDetailed();
+            if (isCurrent()) { recordGMCallsIntoDailyLedgerDetailed(); }
         },
         confirmPersist: confirmDurablePersist,
         persist: async (updates) => {
@@ -4466,7 +4549,7 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
             if (durableState) {
                 await durableState.flush();
             }
-            syncStatusBarTelemetry(true);
+            if (isCurrent()) { syncStatusBarTelemetry(true); }
         },
         log,
     };
@@ -4498,18 +4581,18 @@ export function activate(context: vscode.ExtensionContext): void {
     outputChannel = vscode.window.createOutputChannel('Antigravity Context Monitor');
     log('Extension activating...');
     const initialWorkspaceUris = getWorkspaceUris();
-    const workspaceKey = initialWorkspaceUris.length > 0
-        ? initialWorkspaceUris.map(u => normalizeWorkspaceUri(u, getWorkspaceNormOptions())).filter(Boolean).sort().join('|') || 'no-workspace'
-        : 'no-workspace';
-    windowId = `ide:${hashText(workspaceKey)}`;
+    lastPolledWorkspaceUri = buildWorkspaceSignature(initialWorkspaceUris);
+    windowId = `ide:${randomUUID()}`;
+    pollCadence = new IdePollCadence();
+    loggedCatalog = loggedPlan = undefined;
     swarmRegistryScopeKey = '';
     ensureSwarmRegistryForWorkspaces(initialWorkspaceUris);
     const customStatePath = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH?.trim() || undefined;
     durableState = new DurableState(customStatePath);
     durableGlobalState = durableState.globalBucket(context.globalState);
-    durableWorkspaceState = durableState.workspaceBucket(workspaceKey, context.workspaceState);
     durableFileGlobalState = durableState.globalBucket();
-    durableFileWorkspaceState = durableState.workspaceBucket(workspaceKey);
+    monitorStore = new MonitorStore(windowId);
+    durableFileWorkspaceState = monitorStore.bindWorkspace(durableState, initialWorkspaceUris, getWorkspaceNormOptions());
     quotaCapCoordinator = new QuotaCapStateCoordinator(durableState);
     ideAgyUsageRunner = ideAgyUsageTestOverride ?? createAgyUsageCliRunner();
     lsQuotaSummaryAvailable = false;
@@ -4587,12 +4670,10 @@ export function activate(context: vscode.ExtensionContext): void {
     initI18nForIde(context, durableGlobalState);
 
     // Restore persisted lastKnownModel from workspaceState
-    lastKnownModel = durableWorkspaceState.get<string>('lastKnownModel', '');
+    lastKnownModel = durableFileWorkspaceState.get<string>('lastKnownModel', '');
     if (lastKnownModel) {
         log(`Restored lastKnownModel from workspaceState: ${lastKnownModel}`);
     }
-    monitorStore = new MonitorStore();
-    monitorStore.init(durableFileWorkspaceState);
     const restoredMonitor = monitorStore.restore();
     currentUsage = restoredMonitor.currentUsage;
     allTrajectoryUsages = restoredMonitor.allUsages;
@@ -4778,17 +4859,20 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     // Restore cached user status from globalState for instant tooltip display
-    const savedConfigs = durableGlobalState.get<import('./models').ModelConfig[]>('cachedModelConfigs', []);
+    const savedConfigs = durableGlobalState.get<ReturnType<typeof cachedQuotaConfigs>>('cachedModelConfigs', []);
     const savedPlan = durableGlobalState.get<string>('cachedPlanName', '');
     const savedTier = durableGlobalState.get<string>('cachedTierName', '');
-    if (savedConfigs && savedConfigs.length > 0) {
+    if (Array.isArray(savedConfigs) && savedConfigs.length > 0) {
         // Seed the label table from the last known good configs so that everything running before the
         // first successful LS fetch (ledger restore, GM summary repair, the status bar) resolves model
         // names instead of writing raw placeholder strings into persisted keys. The live fetch below
         // overwrites this as soon as it lands.
-        updateModelDisplayNames(savedConfigs);
-        cachedModelConfigs = savedConfigs;
-        statusBar.setModelConfigs(savedConfigs);
+        cachedModelConfigs = savedConfigs.map(({ quotaInfo, ...model }) => quotaInfo ? { ...model, quotaInfo: {
+            resetTime: quotaResetTime(quotaInfo.resetTime),
+            remainingFraction: isKnownQuotaFraction(quotaInfo.remainingFraction) ? quotaInfo.remainingFraction : Number.NaN,
+        } } : model);
+        updateModelDisplayNames(cachedModelConfigs);
+        statusBar.setModelConfigs(cachedModelConfigs);
     }
     if (savedPlan) {
         statusBar.setPlanName(savedPlan, savedTier);
@@ -4836,7 +4920,6 @@ export function activate(context: vscode.ExtensionContext): void {
             statusBar.refreshFromConfig();
             // Revalidate the live connection. An unchanged backend retains its inspected member.
             lsRevalidationCounter = LS_REVALIDATION_INTERVAL;
-            statusPollCount = STATUS_REFRESH_INTERVAL;
             hasSyncedCheckpointer = false;
             checkpointerSyncAttempts = 0;
             consecutiveFailures = 0;
@@ -5058,12 +5141,9 @@ export function activate(context: vscode.ExtensionContext): void {
         // trajectories are re-filtered across ALL active multi-root workspace folders.
         vscode.workspace.onDidChangeWorkspaceFolders(() => {
             log('Workspace folders changed — marking repollNeeded and forcing LS re-discovery');
-            cachedLsInfo = null;
-            invalidateLiveModelMetadata();
-            ensureSwarmRegistryForWorkspaces(getWorkspaceUris());
-            trackedCascadeId = null;
-            trackedCascadeSinceMs = undefined;
-            lastPolledWorkspaceUri = undefined;
+            const roots = getWorkspaceUris();
+            if (lastPolledWorkspaceUri !== buildWorkspaceSignature(roots)) { activePoll = undefined; }
+            switchIdeWorkspace(roots);
             consecutiveFailures = 0;
             currentIntervalMs = baseIntervalMs;
             lsRevalidationCounter = 0;
@@ -5071,11 +5151,26 @@ export function activate(context: vscode.ExtensionContext): void {
             stalenessConfirmedIdle = false;
             repollNeeded = true;
             restartPolling();
-            if (!isPolling) {
+            if (!activePoll) {
                 void pollContextUsage();
             }
         })
     );
+
+    if (vscode.window.onDidChangeWindowState) {
+        context.subscriptions.push(vscode.window.onDidChangeWindowState(() => restartPolling()));
+    }
+
+    if (typeof vscode.window.onDidChangeActiveColorTheme === 'function') {
+        context.subscriptions.push(
+            vscode.window.onDidChangeActiveColorTheme(() => {
+                statusBar.refreshFromConfig();
+                if (isMonitorPanelVisible()) {
+                    updateMonitorPanel(makePanelPayload());
+                }
+            }),
+        );
+    }
 
     log(`Extension activated. Polling every ${intervalSec}s`);
 
@@ -5089,9 +5184,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export async function deactivate(): Promise<void> {
     disposed = true;
+    activePoll = undefined;
     repollNeeded = false;
     repollForceManual = false;
     hasHydratedSharedSettings = false;
+    forgetPollBackend(cachedLsInfo);
     cachedLsInfo = null;
     lastUpdateStatusView = null;
     lastContextBreakdownKey = '';
@@ -5301,16 +5398,23 @@ function applyFullUserStatusIfOk(
         statusBar.setStaleState(getCurrentStaleState());
     }
     if (applyLiveModelStatus(fullStatus)) {
-        log(`Updated model display names (${contextLabel}): ${fullStatus.configs.map(c => c.label).join(', ')}`);
+        const catalog = JSON.stringify(fullStatus.configs.map(config => JSON.stringify([config.model, config.label])).sort());
+        if (catalog !== loggedCatalog) {
+            loggedCatalog = catalog;
+            log(`Model catalog changed (${contextLabel}): ${fullStatus.configs.length} models`);
+        }
     }
     if (fullStatus.userInfo) {
         cachedUserInfo = fullStatus.userInfo;
         updateStatusBarCredits(fullStatus.userInfo);
         statusBar.setPlanName(fullStatus.userInfo.planName, fullStatus.userInfo.userTierName);
-        durableGlobalState.update('cachedModelConfigs', cachedModelConfigs);
+        void durableGlobalState.update('cachedModelConfigs', cachedQuotaConfigs(cachedModelConfigs)).then(undefined, err => {
+            log(`Failed to persist cached model configs: ${err instanceof Error ? err.name : 'Error'}`);
+        });
         durableGlobalState.update('cachedPlanName', fullStatus.userInfo.planName);
         durableGlobalState.update('cachedTierName', fullStatus.userInfo.userTierName);
-        log(`User plan (${contextLabel}): ${fullStatus.userInfo.planName}`);
+        const plan = JSON.stringify([fullStatus.userInfo.planName, fullStatus.userInfo.userTierName]);
+        if (plan !== loggedPlan) { loggedPlan = plan; log(`User plan changed (${contextLabel})`); }
         updateAccountSnapshot(fullStatus.userInfo, fullStatus.configs);
     }
     triggerLiveAuxiliaryMetadataRefresh(lsForAux, cachedModelConfigs, modelMetadataGeneration, abortController.signal);
@@ -5341,7 +5445,7 @@ async function fetchAllTrajectoriesViaPollCache(
     pollCache: PollRpcCache,
     ls: LSInfo,
     signal?: AbortSignal,
-): Promise<TrajectorySummary[]> {
+): Promise<TrajectorySummary[] | null> {
     return pollCache.getOrFetch(
         {
             backendEpoch,
@@ -5351,7 +5455,8 @@ async function fetchAllTrajectoriesViaPollCache(
             range: 'all',
             branchRevision: `epoch:${backendEpoch}`,
         },
-        (upstreamSignal) => getAllTrajectories(ls, upstreamSignal),
+        (upstreamSignal) => pollCadence.claimTrajectoryRead(vscode.window.state?.focused !== false, performance.now())
+            ? getAllTrajectories(ls, upstreamSignal) : Promise.resolve(null),
         signal,
     );
 }
@@ -5360,8 +5465,46 @@ function pollContextUsage(isManualRefresh = false): Promise<void> {
     return withTrajectoryPollBudget(DEFAULT_SWARM_POLL_BUDGET, () => runContextPoll(isManualRefresh));
 }
 
+function switchIdeWorkspace(uris: readonly string[]): void {
+    abortController.abort();
+    abortController = new AbortController();
+    forgetPollBackend(cachedLsInfo);
+    cachedLsInfo = null;
+    invalidateLiveModelMetadata();
+    swarmRegistryScopeKey = '';
+    ensureSwarmRegistryForWorkspaces(uris);
+    swarmPollScheduler = new SwarmPollScheduler();
+    durableFileWorkspaceState = monitorStore.bindWorkspace(durableState, uris, getWorkspaceNormOptions());
+    const restored = monitorStore.restore();
+    currentUsage = restored.currentUsage;
+    allTrajectoryUsages = restored.allUsages;
+    lastKnownModel = durableFileWorkspaceState.get('lastKnownModel', '');
+    pinnedConversationId = durableFileWorkspaceState.get<string | null>('pinnedConversationId', null);
+    lastPolledWorkspaceUri = buildWorkspaceSignature(uris);
+    lastTrajectories = [];
+    trackedCascadeId = lockedMainCascadeId = null;
+    trackedCascadeSinceMs = undefined;
+    firstPollDone = false;
+    lastActiveUsageReadAt = 0;
+    windowSelectionState = createWindowSelectionState({ windowId, backendEpoch, lockToMainAgent });
+    previousStepCounts.clear();
+    previousTrajectoryIds.clear();
+    previousContextObservations.clear();
+    previousBreakdownUsedTokens.clear();
+    compressionPersistCounters.clear();
+    knownSubagentCascadeIds.clear();
+    trajectoriesStaleGuard.reset();
+    activeRecoveryBrief = null;
+    latestSpeedMetric = null;
+    latestPromptCacheTtl = null;
+    lastRecordedCacheTtlCallKey = '';
+    promptCacheTtlTracker.reset();
+    statusBar.showInitializing();
+    if (isMonitorPanelVisible()) { updateMonitorPanel(makePanelPayload()); }
+}
+
 async function runContextPoll(isManualRefresh: boolean): Promise<void> {
-    if (isPolling) {
+    if (activePoll) {
         if (isManualRefresh) {
             repollNeeded = true;
             repollForceManual = true;
@@ -5371,43 +5514,51 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         }
         return;
     }
-    isPolling = true;
+    const workspaceUris = getWorkspaceUris();
+    if (lastPolledWorkspaceUri !== buildWorkspaceSignature(workspaceUris)) { switchIdeWorkspace(workspaceUris); }
+    if (!pollCadence.claimTrajectory(vscode.window.state?.focused !== false, performance.now())) { return; }
+    const owner = Symbol();
+    activePoll = owner;
     repollNeeded = false;
     repollForceManual = false;
     const pollCache = new PollRpcCache();
+    const scope = monitorStore.scope;
+    const signal = abortController.signal;
+    let pollEpoch = backendEpoch;
+    const boundWorkspace = durableFileWorkspaceState;
+    const stale = () => disposed || signal.aborted || !monitorStore.isCurrent(scope) || backendEpoch !== pollEpoch;
+    const invalidateBackend = () => { invalidateLiveModelMetadata(); pollEpoch = backendEpoch; };
+    const refreshStatus = async (ls: LSInfo, label: string) => {
+        if (!pollCadence.claimStatus(getLsAuthority(ls), vscode.window.state?.focused !== false, performance.now())) { return; }
+        try {
+            const fullStatus = await fetchFullStatusViaPollCache(pollCache, ls, signal);
+            if (stale()) { return; }
+            applyFullUserStatusIfOk(fullStatus, ls, label);
+            pollEpoch = backendEpoch;
+        } catch (error) {
+            if (stale()) { return; }
+            userStatusStaleGuard.recordFailure(error);
+            statusBar.setStaleState(getCurrentStaleState());
+        }
+    };
     let lsInfo = cachedLsInfo;
+    if (lsInfo) {
+        registerIdePollBackend(lsInfo, signal);
+    }
     const fetchMemberMetadata = (ls: LSInfo, id: string) => pollCache.getOrFetch(
         { backendEpoch, authority: getLsAuthority(ls), method: 'GetCascadeTrajectoryGeneratorMetadata', cascadeId: id, range: 'all', branchRevision: 'manifest-member' },
         signal => fetchTrajectoryGeneratorMetadataResult(ls, id, signal),
-        abortController.signal, { shouldCache: result => result.ok },
+        signal, { shouldCache: result => result.ok },
     );
     try {
         if (startupArchivalPromise) {
             await startupArchivalPromise;
+            if (stale()) { return; }
         }
 
         // 1. Determine multi-root workspace URIs for this window
-        const workspaceUris = getWorkspaceUris();
         const workspaceUri = workspaceUris[0];
         const normOpts = getWorkspaceNormOptions();
-        const workspaceSignature = buildWorkspaceSignature(workspaceUris, normOpts);
-        ensureSwarmRegistryForWorkspaces(workspaceUris);
-
-        // ─── Workspace URI Change Detection (fallback) ──────────────────
-        // If the workspace folder set changed since the last poll (e.g., user opened
-        // a different folder or added/removed a multi-root folder), invalidate the
-        // cached LS and tracked cascade so we re-discover and re-filter trajectories.
-        if (lastPolledWorkspaceUri !== undefined && lastPolledWorkspaceUri !== workspaceSignature) {
-            log(`Workspace folders changed: ${workspaceUris.length} registered roots — resetting LS cache`);
-            cachedLsInfo = null;
-            invalidateLiveModelMetadata();
-            lsInfo = null;
-            trackedCascadeId = null;
-            trackedCascadeSinceMs = undefined;
-            consecutiveIdlePolls = 0;
-            stalenessConfirmedIdle = false;
-        }
-        lastPolledWorkspaceUri = workspaceSignature;
 
         // Hot-reload shared DurableState changes written externally (e.g. by App Sidecar)
         syncFromDurableStateIfChanged(false);
@@ -5415,16 +5566,20 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         // 午夜归档必须在本轮轮询前半段执行（异步等待 preArchivalFlush 与持久化确认）：
         // 1. 不能被“无会话 / 无活跃对话”的提前 return 跳过
         // 2. 新一天的 GM / DailyLedger 记录必须建立在已 rollover 的干净状态上
-        await withoutTrajectoryPollBudget(() => performDailyArchival(false, lsInfo));
+        archivalInFlight ??= withoutTrajectoryPollBudget(() => performDailyArchival(false, lsInfo))
+            .finally(() => { archivalInFlight = undefined; });
+        await archivalInFlight;
+        if (stale()) { return; }
 
         // 2. Discover LS (with caching + fast hint-change reconnect + periodic revalidation)
         if (lsInfo) {
             const activeHint = getActiveBackendHint();
             if (!doesConnectionMatchActiveHint(lsInfo, activeHint)) {
                 log('Active IDE backend connection changed — forcing LS re-discovery');
+                forgetPollBackend(lsInfo);
                 cachedLsInfo = null;
                 lsInfo = null;
-                invalidateLiveModelMetadata();
+                invalidateBackend();
                 lsRevalidationCounter = 0;
                 consecutiveIdlePolls = 0;
                 stalenessConfirmedIdle = false;
@@ -5435,9 +5590,8 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
             if (isManualRefresh || statusBar.monitorStatus.state !== 'disconnected') {
                 statusBar.showInitializing();
             }
-            const discoveryEpoch = backendEpoch;
-            lsInfo = await discoverLanguageServer(workspaceUri, abortController.signal, log);
-            if (disposed || backendEpoch !== discoveryEpoch) {
+            lsInfo = await discoverLanguageServer(workspaceUri, signal, log);
+            if (stale()) {
                 log('Discarding stale LS discovery result after workspace/backend invalidation');
                 return;
             }
@@ -5449,57 +5603,40 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                 handleLsFailure('LS not found', true);
                 return;
             }
+            registerIdePollBackend(lsInfo, signal);
             resetBackoff();
             log(`LS found: pid=${lsInfo.pid} port=${lsInfo.port}, tls=${lsInfo.useTls}${lsInfo.hostname ? `, host=${lsInfo.hostname}` : ''}`);
 
             // Dynamically update model display names from GetUserStatus (verify fullStatus.ok === true)
-            try {
-                const fullStatus = await fetchFullStatusViaPollCache(pollCache, lsInfo, abortController.signal);
-                applyFullUserStatusIfOk(fullStatus, lsInfo, 'initial');
-            } catch (statusErr) {
-                userStatusStaleGuard.recordFailure(statusErr);
-                statusBar.setStaleState(getCurrentStaleState());
-            }
+            await refreshStatus(lsInfo, 'initial');
         } else {
             // ─── Periodic LS Connection Revalidation ─────────────────────────
             lsRevalidationCounter++;
             if (lsRevalidationCounter >= LS_REVALIDATION_INTERVAL) {
                 lsRevalidationCounter = 0;
                 try {
-                    const freshLs = await discoverLanguageServer(workspaceUri, abortController.signal, log);
+                    const freshLs = await discoverLanguageServer(workspaceUri, signal, log);
+                    if (stale()) { return; }
                     if (freshLs && !isSameBackendConnection(freshLs, lsInfo)) {
                         log(`⚠ LS connection changed: pid=${lsInfo.pid}→${freshLs.pid} port=${lsInfo.port}→${freshLs.port} tls=${lsInfo.useTls}→${freshLs.useTls}. Reconnecting to new LS.`);
+                        forgetPollBackend(lsInfo);
                         lsInfo = freshLs;
                         cachedLsInfo = freshLs;
-                        invalidateLiveModelMetadata();
+                        registerIdePollBackend(lsInfo, signal);
+                        invalidateBackend();
                         consecutiveIdlePolls = 0;
                         // Re-fetch user status from new LS (verify fullStatus.ok === true)
-                        try {
-                            const fullStatus = await fetchFullStatusViaPollCache(pollCache, lsInfo, abortController.signal);
-                            applyFullUserStatusIfOk(fullStatus, lsInfo, 'revalidation');
-                        } catch (statusErr) {
-                            userStatusStaleGuard.recordFailure(statusErr);
-                            statusBar.setStaleState(getCurrentStaleState());
-                        }
+                        await refreshStatus(lsInfo, 'revalidation');
                     }
                 } catch {
                     log('LS revalidation: discovery failed, keeping current connection');
                 }
             }
 
-            // Periodic refresh of user status (every STATUS_REFRESH_INTERVAL polls)
-            statusPollCount++;
-            if (statusPollCount >= STATUS_REFRESH_INTERVAL || !firstPollDone) {
-                statusPollCount = 0;
-                try {
-                    const fullStatus = await fetchFullStatusViaPollCache(pollCache, lsInfo, abortController.signal);
-                    applyFullUserStatusIfOk(fullStatus, lsInfo, 'periodic');
-                } catch (statusErr) {
-                    userStatusStaleGuard.recordFailure(statusErr);
-                    statusBar.setStaleState(getCurrentStaleState());
-                }
-            }
+            if (stale()) { return; }
+            await refreshStatus(lsInfo, 'periodic');
         }
+        if (stale()) { return; }
 
         // Dynamically override context limits once per LS connection, with BOUNDED retry on failure.
         if (lsInfo && !hasSyncedCheckpointer && !isSyncingCheckpointer
@@ -5524,30 +5661,34 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         // 3. Get all trajectories (deduplicated per poll via PollRpcCache)
         let trajectories: TrajectorySummary[];
         try {
-            trajectories = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, abortController.signal);
+            const listed = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, signal);
+            if (!listed || stale()) { return; }
+            trajectories = listed;
             trajectoriesStaleGuard.recordSuccess(trajectories);
             statusBar.setStaleState(getCurrentStaleState());
         } catch (err) {
+            if (stale()) { return; }
             log(`RPC failed, retrying discovery: ${err instanceof Error ? err.name : 'Error'}`);
             trajectoriesStaleGuard.recordFailure(err);
             statusBar.setStaleState(getCurrentStaleState());
-            invalidateLiveModelMetadata();
-            lsInfo = await discoverLanguageServer(workspaceUri, abortController.signal, log);
+            forgetPollBackend(lsInfo);
+            invalidateBackend();
+            if (vscode.window.state?.focused === false) { cachedLsInfo = null; return; }
+            lsInfo = await discoverLanguageServer(workspaceUri, signal, log);
+            if (stale()) { return; }
             cachedLsInfo = lsInfo;
             if (!lsInfo) {
                 handleLsFailure('LS connection lost', true);
                 return;
             }
+            registerIdePollBackend(lsInfo, signal);
             resetBackoff();
             // Verify fullStatus.ok === true on RPC-failure rediscovery path
-            try {
-                const fullStatus = await fetchFullStatusViaPollCache(pollCache, lsInfo, abortController.signal);
-                applyFullUserStatusIfOk(fullStatus, lsInfo, 'rediscovery');
-            } catch (statusErr) {
-                userStatusStaleGuard.recordFailure(statusErr);
-                statusBar.setStaleState(getCurrentStaleState());
-            }
-            trajectories = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, abortController.signal);
+            await refreshStatus(lsInfo, 'rediscovery');
+            if (stale()) { return; }
+            const listed = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, signal);
+            if (!listed || stale()) { return; }
+            trajectories = listed;
             trajectoriesStaleGuard.recordSuccess(trajectories);
             statusBar.setStaleState(getCurrentStaleState());
         }
@@ -5579,27 +5720,27 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         // ─── Staleness Heuristic ───────────────────────────────────────────
         if (qualifiedRunning.length === 0 && trackedCascadeId) {
             consecutiveIdlePolls++;
-            if (consecutiveIdlePolls >= STALE_LS_IDLE_THRESHOLD && !stalenessConfirmedIdle) {
+            if (consecutiveIdlePolls >= STALE_LS_IDLE_THRESHOLD && !stalenessConfirmedIdle && vscode.window.state?.focused !== false) {
                 log(`⚠ Staleness detected: tracked cascade ${diagnosticAliasMap.aliasConversation(trackedCascadeId)} has been IDLE for ${consecutiveIdlePolls} consecutive polls. Forcing LS re-discovery.`);
                 consecutiveIdlePolls = 0;
                 try {
-                    const freshLs = await discoverLanguageServer(workspaceUri, abortController.signal, log);
+                    const freshLs = await discoverLanguageServer(workspaceUri, signal, log);
+                    if (stale()) { return; }
                     if (freshLs && !isSameBackendConnection(freshLs, lsInfo)) {
                         log(`⚠ Stale LS confirmed: pid=${lsInfo.pid}→${freshLs.pid} port=${lsInfo.port}→${freshLs.port}. Reconnecting.`);
+                        forgetPollBackend(lsInfo);
                         lsInfo = freshLs;
                         cachedLsInfo = freshLs;
-                        invalidateLiveModelMetadata();
+                        registerIdePollBackend(lsInfo, signal);
+                        invalidateBackend();
                         lsRevalidationCounter = 0;
                         stalenessConfirmedIdle = false;
                         // Verify fullStatus.ok === true on staleness rediscovery path
-                        try {
-                            const fullStatus = await fetchFullStatusViaPollCache(pollCache, lsInfo, abortController.signal);
-                            applyFullUserStatusIfOk(fullStatus, lsInfo, 'staleness_rediscovery');
-                        } catch (statusErr) {
-                            userStatusStaleGuard.recordFailure(statusErr);
-                            statusBar.setStaleState(getCurrentStaleState());
-                        }
-                        trajectories = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, abortController.signal);
+                        await refreshStatus(lsInfo, 'staleness_rediscovery');
+                        if (stale()) { return; }
+                        const listed = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, signal);
+                        if (!listed || stale()) { return; }
+                        trajectories = listed;
                         lastTrajectories = trajectories;
                         qualifiedTrajectories = filterTrajectoriesByWorkspaces(trajectories, workspaceUris, normOpts);
                         qualifiedRunning = qualifiedTrajectories.filter(t => t.status === CascadeStatus.RUNNING);
@@ -5617,6 +5758,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         }
 
         // ─── Bounded Swarm Topology Sweep & Reconciliation (Remote-SSH/WSL safe) ─
+        if (stale()) { return; }
         const presentCascadeIds = new Set(trajectories.map(t => t.cascadeId));
         for (const cid of presentCascadeIds) {
             missingCascadeAbsenceCounts.delete(cid);
@@ -5643,6 +5785,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                 trackedCascadeId,
             ].filter((x): x is string => Boolean(x));
             await swarmRegistry.sweepManifests({ priorityCascadeIds: priorityIds });
+            if (stale()) { return; }
             lastSwarmTopology = swarmRegistry.reconcile({
                 backendEpoch,
                 trajectories,
@@ -5657,14 +5800,14 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
             // Non-fatal: continue with RPC trajectories if manifest sweep errors
         }
 
+        if (stale()) { return; }
         if (lastSwarmTopology) {
             const inspected = windowSelectionState.inspectedMemberId;
-            const epoch = backendEpoch;
             trajectories = await withTrajectoryRequestShare(() => swarmMemberInventory.expand(
                 trajectories, lastSwarmTopology!, [inspected, pinnedConversationId, windowSelectionState.lockedRootId, trackedCascadeId, qualifiedTrajectories[0]?.cascadeId],
-                inspected, id => readUnlistedMemberStepCount(lsInfo!, id, abortController.signal, fetchMemberMetadata), Date.now(),
+                inspected, id => readUnlistedMemberStepCount(lsInfo!, id, signal, fetchMemberMetadata), Date.now(),
             ));
-            if (epoch !== backendEpoch || abortController.signal.aborted) { return; }
+            if (stale()) { return; }
             for (const tr of trajectories) {
                 if (tr.manifestMember) {
                     missingCascadeAbsenceCounts.delete(tr.cascadeId);
@@ -5676,6 +5819,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         }
 
         // ─── Unified 3-Field Lock & Worker-Isolated Multi-Root IDE Selection ─
+        const workspaceIds = attributedWorkspaceIds(boundWorkspace.scope.roots, trajectories, normOpts);
         const newlyCreatedIds = firstPollDone
             ? new Set(trajectories.filter(t => !previousTrajectoryIds.has(t.cascadeId)).map(t => t.cascadeId))
             : undefined;
@@ -5720,8 +5864,8 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         if (resolved.pinnedFallback && pinnedConversationId) {
             log(`Pinned conversation ${diagnosticAliasMap.aliasConversation(pinnedConversationId)} no longer exists — returning to auto-follow`);
             pinnedConversationId = null;
-            if (durableFileWorkspaceState) {
-                void durableFileWorkspaceState.update('pinnedConversationId', null);
+            if (boundWorkspace.scope.workspaceKey) {
+                void boundWorkspace.update('pinnedConversationId', null);
             }
         }
         const newCandidateId = resolved.cascadeId;
@@ -5789,14 +5933,13 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         const persistedUsage = monitorStore.getSnapshot(activeTrajectory.cascadeId);
         const activeReadAge = Date.now() - lastActiveUsageReadAt;
         const recheckActive = isManualRefresh || !lastContextBreakdownKey || activeReadAge < 0 || activeReadAge >= ACTIVE_TELEMETRY_RECHECK_MS;
-        if (!recheckActive && hasSameUsageInputs(currentUsage, activeTrajectory)) {
-            currentUsage = await refreshWorkflowImageUsage(lsInfo, rehydrateUsageForDisplay(currentUsage), abortController.signal);
-        } else if (!recheckActive && hasSameUsageInputs(persistedUsage, activeTrajectory)) {
-            currentUsage = await refreshWorkflowImageUsage(lsInfo, rehydrateUsageForDisplay(persistedUsage), abortController.signal);
-        } else {
-            currentUsage = await getContextUsage(lsInfo, activeTrajectory, undefined, abortController.signal);
-            lastActiveUsageReadAt = Date.now();
-        }
+        const reusable = !recheckActive && hasSameUsageInputs(currentUsage, activeTrajectory) ? currentUsage
+            : !recheckActive && hasSameUsageInputs(persistedUsage, activeTrajectory) ? persistedUsage : null;
+        const usage = reusable ? await refreshWorkflowImageUsage(lsInfo, rehydrateUsageForDisplay(reusable), signal)
+            : await getContextUsage(lsInfo, activeTrajectory, undefined, signal);
+        if (stale()) { return; }
+        currentUsage = usage;
+        if (!reusable) { lastActiveUsageReadAt = Date.now(); }
         const linkedForActive = currentUsage.imageWorkflow?.linkedCascadeIds || [];
         if (linkedForActive.length > 0) {
             const rpcLinks: RpcTopologyLinkProjection[] = [];
@@ -5818,9 +5961,9 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         log(`  → contextUsed=${currentUsage.contextUsed} model=${currentUsage.model} steps=${currentUsage.stepCount} estimated=${currentUsage.isEstimated} ckpt_in=${currentUsage.lastModelUsage?.inputTokens ?? 'none'} ckpt_out=${currentUsage.lastModelUsage?.outputTokens ?? 'none'} estDelta=${currentUsage.estimatedDeltaSinceCheckpoint}`);
 
         // Track the model for idle-state display
-        if (currentUsage.model) {
+        if (currentUsage.model && workspaceIds.has(currentUsage.cascadeId)) {
             lastKnownModel = currentUsage.model;
-            durableWorkspaceState.update('lastKnownModel', lastKnownModel);
+            void boundWorkspace.update('lastKnownModel', lastKnownModel);
         }
 
         // ─── Compression Detection & Rewind/Compaction Boundary Recording ───
@@ -5933,9 +6076,10 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         branchRevision,
                     },
                     (upstreamSignal) => fetchTrajectoryGeneratorMetadataResult(lsInfo!, activeTrajectory!.cascadeId, upstreamSignal),
-                    abortController.signal,
+                    signal,
                     { shouldCache: (r) => r.ok },
                 );
+                if (stale()) { return; }
                 const embeddedSteps = currentUsage._fetchedSteps;
                 let stepsRes: FetchTrajectoryStepsResult = { ok: true, steps: [], hasGaps: false };
                 let rawSteps: Array<Record<string, unknown>> | undefined;
@@ -5958,9 +6102,10 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                             branchRevision,
                         },
                         (upstreamSignal) => fetchTrajectorySteps(lsInfo!, activeTrajectory!.cascadeId, activeTrajectory!.stepCount, upstreamSignal),
-                        abortController.signal,
+                        signal,
                         { shouldCache: (r) => r.ok && !r.hasGaps },
                     );
+                    if (stale()) { return; }
                     rawSteps = stepsRes.steps;
                 }
                 const stepsSuffixRecovered = Boolean(
@@ -6003,6 +6148,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
             }
         }
 
+        if (stale()) { return; }
         syncStatusBarTelemetry(false, currentUsage.cascadeId);
         const initialObservation = buildIdePublishedObservation(currentUsage, {
             gmEnhanced: gmEnhancedPre,
@@ -6033,15 +6179,15 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                 budget: { maxConcurrency: 3 },
                 pollMember: async (cid) => {
                     const t = scopedById.get(cid);
-                    if (!t) { return { ok: true, requestsUsed: 0, pagesUsed: 0 }; }
+                    if (!t || stale()) { return { ok: true, requestsUsed: 0, pagesUsed: 0 }; }
                     const cachedUsage = monitorStore.getSnapshot(t.cascadeId);
                     if (hasSameUsageInputs(cachedUsage, t)) {
-                        const refreshed = await refreshWorkflowImageUsage(lsInfo!, rehydrateUsageForDisplay(cachedUsage), abortController.signal);
+                        const refreshed = await refreshWorkflowImageUsage(lsInfo!, rehydrateUsageForDisplay(cachedUsage), signal);
                         usageById.set(cid, refreshed);
                         return { ok: true, requestsUsed: 0, pagesUsed: 0 };
                     }
                     try {
-                        const fetched = await getContextUsage(lsInfo!, t, undefined, abortController.signal);
+                        const fetched = await getContextUsage(lsInfo!, t, undefined, signal);
                         usageById.set(cid, fetched);
                         return { ok: true, requestsUsed: 1, pagesUsed: 1 };
                     } catch {
@@ -6049,6 +6195,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                     }
                 },
             }));
+            if (stale()) { return; }
         }
         allTrajectoryUsages = scopeTrajectories
             .map(t => usageById.get(t.cascadeId))
@@ -6079,11 +6226,13 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         if (bgRpcLinks.length > 0) {
             swarmRegistry.ingestRpcProjections(bgRpcLinks, backendEpoch);
         }
-        monitorStore.record(allTrajectoryUsages, currentUsage.cascadeId);
+        monitorStore.record(allTrajectoryUsages.filter(item => workspaceIds.has(item.cascadeId)),
+            workspaceIds.has(currentUsage.cascadeId) ? currentUsage.cascadeId : undefined, scope);
         allTrajectoryUsages = monitorStore.getAll();
 
         // 6c. Activity processing (merged — reuses already-fetched trajectories, no duplicate RPC)
-        if (activityTracker && lsInfo) {
+        if (activityTracker && lsInfo && !accountingPoll) {
+            accountingPoll = owner;
             try {
                 const groupRoot = swarmRegistry.resolveRootId(activeTrajectory.cascadeId) ?? activeTrajectory.cascadeId;
                 const groupIds = lastSwarmTopology?.groupsByRootId.get(groupRoot)?.memberIds ?? [];
@@ -6098,11 +6247,12 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         requestedModel: t.requestedModel,
                         generatorModel: t.generatorModel,
                     })),
-                    abortController.signal,
+                    signal,
                 )).catch(() => {
                     log('Activity refresh failed; continuing with model calls');
                     return false;
                 });
+                if (stale()) { return; }
 
                 // Fetch GM data (piggyback on same poll cycle)
                 let gmChanged = false;
@@ -6118,13 +6268,14 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                             lastModifiedTime: t.lastModifiedTime, trajectoryId: t.trajectoryId,
                             manifestMember: t.manifestMember, killed: t.killed })),
                         currentUsage?.cascadeId,
-                        abortController.signal,
+                        signal,
                         async id => requireGeneratorMetadata(await fetchMemberMetadata(lsInfo!, id)),
                     );
+                    if (stale()) { return; }
                     const detailedSummary = gmTracker.getDetailedSummary() || gmSummary;
                     gmChanged = hasGMSummaryChanged(prevSummary, detailedSummary);
                     lastGMSummary = detailedSummary;
-                    monitorStore.recordGMConversations(gmTracker.getAllConversationData());
+                    monitorStore.recordGMConversations(gmTracker.getAllConversationData().filter(item => workspaceIds.has(item.cascadeId)), scope);
                     if (gmChanged || !prevSummary) {
                         persistGMSummaryToFile(detailedSummary);
                         const mergedDNA = mergeModelDNAState(persistedModelDNA, detailedSummary);
@@ -6134,6 +6285,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         }
                     }
                 } catch { /* GM fetch failure is non-critical */ }
+                if (stale()) { return; }
 
                 // ── DailyLedger: record new GM calls via recordCallsDetailed + idempotent late-day flush ──
                 try {
@@ -6148,6 +6300,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                             sharedAppSettings.orchestratorPricingMode,
                             confirmDurablePersist,
                         );
+                        if (stale()) { return; }
                         if (lateFlushed > 0) {
                             durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
                         }
@@ -6158,6 +6311,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         log(`[DailyLedger] reconciled metadata/pricing for ${reconciled} recorded calls without adding calls`);
                     }
                 } catch { /* Ledger recording failure is non-critical */ }
+                if (stale()) { return; }
 
                 // ── DailyLedger: proactive settlement by resetTime ──
                 try {
@@ -6237,10 +6391,13 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                 }
             } catch (err) {
                 log(`Activity processing error: ${err instanceof Error ? err.name : 'Error'}`);
+            } finally {
+                accountingPoll = undefined;
             }
         }
 
         // 6e. Update WebView panel if visible (single unified refresh point)
+        if (stale()) { return; }
         if (isMonitorPanelVisible()) {
             updateMonitorPanel(makePanelPayload());
         }
@@ -6249,8 +6406,10 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         updateBaselines(trajectories);
 
     } catch (err) {
+        if (stale()) { return; }
         log(`Polling error: ${err instanceof Error ? err.name : 'Error'}`);
-        handleLsFailure(`Error: ${err}`);
+        handleLsFailure('Context poll failed');
+        forgetPollBackend(lsInfo ?? cachedLsInfo);
         lsInfo = null;
         cachedLsInfo = null;
         invalidateLiveModelMetadata();
@@ -6258,16 +6417,18 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         pollCache.clear();
         // Always run cached-account reset check — independent of polling success/failure.
         try {
-            checkCachedAccountResets();
+            if (!stale()) { checkCachedAccountResets(); }
         } catch (resetErr) {
             log(`[ResetCheck] ERROR: ${resetErr instanceof Error ? resetErr.name : 'Error'}`);
         }
-        isPolling = false;
-        if (repollNeeded && !disposed) {
-            const nextManual = repollForceManual;
-            repollNeeded = false;
-            repollForceManual = false;
-            void pollContextUsage(nextManual);
+        if (activePoll === owner) {
+            activePoll = undefined;
+            if (repollNeeded && !disposed) {
+                const nextManual = repollForceManual;
+                repollNeeded = false;
+                repollForceManual = false;
+                void pollContextUsage(nextManual);
+            }
         }
     }
 }
@@ -6341,7 +6502,7 @@ function schedulePoll(): void {
                 schedulePoll();
             }
         }
-    }, currentIntervalMs);
+    }, pollCadence.interval(currentIntervalMs, vscode.window.state?.focused !== false));
 }
 
 function restartPolling(): void {
@@ -6521,7 +6682,7 @@ function getStorageDiagnostics(): StorageDiagnostics {
 
 function log(message: string): void {
     if (!outputChannel) { return; }
-    const timestamp = new Date().toISOString().substring(11, 23);
+    const timestamp = localIsoTimestamp(new Date());
     outputChannel.appendLine(`[${timestamp}] ${message}`);
 }
 
@@ -6539,15 +6700,7 @@ function buildWorkspaceSignature(
     uris: readonly string[],
     normOpts: NormalizeWorkspaceUriOptions = getWorkspaceNormOptions(),
 ): string {
-    if (!uris || uris.length === 0) {
-        return '(none)';
-    }
-    const normalized = [...new Set(
-        uris
-            .map(u => normalizeWorkspaceUri(u, normOpts))
-            .filter(Boolean),
-    )].sort();
-    return normalized.length > 0 ? normalized.join('\0') : '(none)';
+    return JSON.stringify(canonicalWorkspaceRoots(uris, normOpts));
 }
 
 /** Collect all active workspace folder URIs in this IDE window (multi-root aware). */
@@ -6559,7 +6712,8 @@ export function getWorkspaceUris(): string[] {
     const uris: string[] = [];
     for (const folder of folders) {
         const uri = folder?.uri?.toString?.();
-        if (uri && !uris.includes(uri)) {
+        if (!uri) { return []; }
+        if (!uris.includes(uri)) {
             if (uri.startsWith('vscode-remote://')) {
                 log(`Remote workspace detected`);
             }

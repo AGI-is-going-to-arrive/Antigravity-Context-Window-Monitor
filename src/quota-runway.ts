@@ -58,11 +58,12 @@ export type QuotaRunwayStatus =
     | 'safe_until_reset'
     | 'at_risk'
     | 'exhausted'
+    | 'reset_time_unknown'
     | 'insufficient_data'
     | 'insufficient_history'
     | 'custom_model_isolated';
 
-export type QuotaHorizonWindow = '5h' | '7d';
+export type QuotaHorizonWindow = '5h' | '7d' | 'custom';
 export type QuotaWindowMode = '5h' | '7d' | 'tightest';
 export type QuotaDirectionMode = 'remaining' | 'used';
 
@@ -80,8 +81,10 @@ export interface WeeklyQuotaBucketKey {
 export interface HourlyQuotaObservationBucket {
     /** DST-safe physical UTC hour index (`Math.floor(timestampMs / 3_600_000)`). */
     hourEpoch: number;
-    /** Local calendar date (`'YYYY-MM-DD'`) at this hour's start. */
+    /** Local calendar date (`'YYYY-MM-DD'`) at this bucket's slice. */
     localDateKey: string;
+    /** Local UTC offset in minutes (`Date.prototype.getTimezoneOffset()` convention) for intra-hour DST disambiguation. */
+    utcOffsetMin?: number;
     firstTimestampMs: number;
     lastTimestampMs: number;
     /** Highest remaining fraction observed before drops in this hour bucket. */
@@ -210,7 +213,7 @@ export interface QuotaDisplayProjectionInput {
 
 export interface QuotaDisplayProjection {
     requestedWindowMode: QuotaWindowMode;
-    effectiveWindow: QuotaHorizonWindow | null;
+    effectiveWindow: '5h' | '7d' | null;
     selectedByTightest: boolean;
     directionMode: QuotaDirectionMode;
     remainingPct: number | null;
@@ -218,7 +221,7 @@ export interface QuotaDisplayProjection {
     displayPct: number | null;
     resetTimeMs: number | null;
     timeToResetMs: number | null;
-    windowTag: QuotaHorizonWindow | null;
+    windowTag: '5h' | '7d' | null;
     directionLabelEn: 'Remaining' | 'Used';
     directionLabelZh: '剩余' | '已用';
     windowLabelEn: '5-hour quota' | 'Weekly quota' | 'Quota';
@@ -390,7 +393,9 @@ function normalizeWeeklyPool(pool?: string | null): string {
 }
 
 function normalizeWeeklyWindow(window?: string | null): QuotaHorizonWindow {
-    return window === '7d' ? '7d' : '5h';
+    if (window === '7d' || window === 'weekly') { return '7d'; }
+    if (window === 'custom') { return 'custom'; }
+    return '5h';
 }
 
 function normalizeSurfaceTag(surface?: string | null): string | null {
@@ -424,9 +429,63 @@ export function formatLocalDateKeyForTz(
     return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
 }
 
+export function resolveUtcOffsetMinutes(
+    timestampMs: number,
+    tzOffsetResolver?: TimezoneOffsetResolver,
+): number {
+    if (tzOffsetResolver) {
+        const off = tzOffsetResolver(timestampMs);
+        return Number.isFinite(off) ? Math.round(off) : 0;
+    }
+    return new Date(timestampMs).getTimezoneOffset();
+}
+
 /**
- * Compute the physical length of a local calendar day in hours (`23` on spring-forward DST,
- * `24` on standard days, `25` on fall-back DST).
+ * Find the next split boundary `<= endMs` across:
+ * 1. Physical UTC hour boundary (`(floor(cursor / 3_600_000) + 1) * 3_600_000`)
+ * 2. Local civil midnight boundary (e.g. `Asia/Kolkata` `UTC+5:30` at `18:30Z`)
+ * 3. Intra-hour DST `utcOffsetMin` transition boundary (e.g. `Australia/Lord_Howe` `+10:30 <-> +11:00` at `:30Z`)
+ */
+export function findNextTimezoneAwareBoundaryMs(
+    cursorMs: number,
+    endMs: number,
+    tzOffsetResolver?: TimezoneOffsetResolver,
+): number {
+    const nextUtcHour = (Math.floor(cursorMs / HOUR_MS) + 1) * HOUR_MS;
+    const upper = Math.min(endMs, nextUtcHour);
+    if (upper <= cursorMs + 1) {
+        return upper;
+    }
+
+    const startOffset = resolveUtcOffsetMinutes(cursorMs, tzOffsetResolver);
+    const startDate = formatLocalDateKeyForTz(cursorMs, tzOffsetResolver);
+    const probeMs = upper - 1;
+    const endOffset = resolveUtcOffsetMinutes(probeMs, tzOffsetResolver);
+    const endDate = formatLocalDateKeyForTz(probeMs, tzOffsetResolver);
+
+    if (startOffset === endOffset && startDate === endDate) {
+        return upper;
+    }
+
+    // Binary search exact first millisecond in `(cursorMs, upper]` where civil date or UTC offset changes
+    let lo = cursorMs;
+    let hi = upper;
+    while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        const midOffset = resolveUtcOffsetMinutes(mid, tzOffsetResolver);
+        const midDate = formatLocalDateKeyForTz(mid, tzOffsetResolver);
+        if (midOffset === startOffset && midDate === startDate) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return hi;
+}
+
+/**
+ * Compute the physical length of a local calendar day in hours (`23` / `23.5` on spring-forward DST,
+ * `24` on standard days, `24.5` / `25` on fall-back DST — preserving fractional half-hour DST zones).
  */
 export function getLocalDayDurationHours(
     localDateKey: string,
@@ -442,13 +501,14 @@ export function getLocalDayDurationHours(
     if (!tzOffsetResolver) {
         const start = new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
         const next = new Date(y, m - 1, d + 1, 0, 0, 0, 0).getTime();
-        const hours = Math.round((next - start) / HOUR_MS);
+        const hours = Math.round(((next - start) / HOUR_MS) * 1000) / 1000;
         return Number.isFinite(hours) && hours > 0 ? hours : 24;
     }
 
     const resolveMidnightUtc = (yy: number, mm: number, dd: number): number => {
         const nominal = Date.UTC(yy, mm - 1, dd, 0, 0, 0, 0);
         let guess = nominal + tzOffsetResolver(nominal) * 60_000;
+        guess = nominal + tzOffsetResolver(guess) * 60_000;
         guess = nominal + tzOffsetResolver(guess) * 60_000;
         return guess;
     };
@@ -459,7 +519,7 @@ export function getLocalDayDurationHours(
         nextDate.getUTCMonth() + 1,
         nextDate.getUTCDate(),
     );
-    const hours = Math.round((nextUtc - startUtc) / HOUR_MS);
+    const hours = Math.round(((nextUtc - startUtc) / HOUR_MS) * 1000) / 1000;
     return Number.isFinite(hours) && hours > 0 ? hours : 24;
 }
 
@@ -487,7 +547,7 @@ export function projectQuotaDisplay(input: QuotaDisplayProjectionInput): QuotaDi
     const r5h = normalizeResetMs(input.window5h?.resetTimeMs);
     const r7d = normalizeResetMs(input.window7d?.resetTimeMs);
 
-    let effectiveWindow: QuotaHorizonWindow | null = null;
+    let effectiveWindow: '5h' | '7d' | null = null;
     let selectedByTightest = false;
     let chosenFraction: number | null = null;
     let resetTimeMs: number | null = null;
@@ -579,9 +639,11 @@ function mergeHourlyBucketsDedup(
         : Math.max(a.burnFraction, b.burnFraction, envelopeDrop);
     const activeMs = Math.min(HOUR_MS, Math.max(a.activeMs, b.activeMs));
     const surfaces = [...new Set([...(a.surfaces || []), ...(b.surfaces || [])])].sort();
+    const resolvedOffset = a.utcOffsetMin ?? b.utcOffsetMin;
     return {
         hourEpoch: a.hourEpoch,
         localDateKey: a.localDateKey || b.localDateKey,
+        ...(resolvedOffset !== undefined ? { utcOffsetMin: resolvedOffset } : {}),
         firstTimestampMs: Math.min(a.firstTimestampMs, b.firstTimestampMs),
         lastTimestampMs: Math.max(a.lastTimestampMs, b.lastTimestampMs),
         startFraction,
@@ -617,24 +679,37 @@ function cloneWeeklySeries(series: WeeklyQuotaSeriesState): WeeklyQuotaSeriesSta
     };
 }
 
+function bucketComposite3FieldKey(b: Pick<HourlyQuotaObservationBucket, 'localDateKey' | 'hourEpoch' | 'utcOffsetMin'>): string {
+    return `${b.localDateKey}|${b.hourEpoch * HOUR_MS}|${b.utcOffsetMin ?? 'na'}`;
+}
+
 function mergeWeeklySeriesStates(
     a: WeeklyQuotaSeriesState,
     b: WeeklyQuotaSeriesState,
     maxBuckets: number,
 ): WeeklyQuotaSeriesState {
-    const byHour = new Map<number, HourlyQuotaObservationBucket>();
+    const byKey = new Map<string, HourlyQuotaObservationBucket>();
     for (const bucket of a.buckets) {
-        byHour.set(bucket.hourEpoch, cloneHourlyBucket(bucket));
+        byKey.set(bucketComposite3FieldKey(bucket), cloneHourlyBucket(bucket));
     }
     for (const bucket of b.buckets) {
-        const existing = byHour.get(bucket.hourEpoch);
+        const k3 = bucketComposite3FieldKey(bucket);
+        const legacyMatchKey = bucket.utcOffsetMin === undefined
+            ? [...byKey.keys()].find(ek => ek.startsWith(`${bucket.localDateKey}|${bucket.hourEpoch * HOUR_MS}|`))
+            : (byKey.has(`${bucket.localDateKey}|${bucket.hourEpoch * HOUR_MS}|na`)
+                ? `${bucket.localDateKey}|${bucket.hourEpoch * HOUR_MS}|na`
+                : undefined);
+        const targetKey = byKey.has(k3) ? k3 : (legacyMatchKey ?? k3);
+        const existing = byKey.get(targetKey);
         if (!existing) {
-            byHour.set(bucket.hourEpoch, cloneHourlyBucket(bucket));
+            byKey.set(k3, cloneHourlyBucket(bucket));
         } else {
-            byHour.set(bucket.hourEpoch, mergeHourlyBucketsDedup(existing, bucket));
+            const merged = mergeHourlyBucketsDedup(existing, bucket);
+            byKey.delete(targetKey);
+            byKey.set(bucketComposite3FieldKey(merged), merged);
         }
     }
-    let buckets = [...byHour.values()].sort((x, y) => x.hourEpoch - y.hourEpoch);
+    let buckets = [...byKey.values()].sort((x, y) => (x.hourEpoch - y.hourEpoch) || (x.firstTimestampMs - y.firstTimestampMs));
     if (buckets.length > maxBuckets) {
         buckets = buckets.slice(buckets.length - maxBuckets);
     }
@@ -954,8 +1029,8 @@ export class QuotaRunwayTracker {
             // Reset timestamp is already elapsed; waiting for server rollover
             status = 'insufficient_data';
         } else {
-            // Unknown reset time while actively burning
-            status = 'at_risk';
+            // D05: Unknown reset time while actively burning -> explicit 'reset_time_unknown'
+            status = 'reset_time_unknown';
         }
 
         return {
@@ -1065,16 +1140,28 @@ export class QuotaRunwayTracker {
 
         const hourEpoch = Math.floor(ts / HOUR_MS);
         const localDateKey = formatLocalDateKeyForTz(ts, tzResolver);
+        const utcOffsetMin = resolveUtcOffsetMinutes(ts, tzResolver);
 
-        // Helper to locate or insert a physical UTC hour bucket
+        // Helper to locate or insert a 3-field `(localDateKey, hourEpoch, utcOffsetMin)` bucket
         const getOrCreateBucket = (
             hEpoch: number,
             sliceStartMs: number,
             sliceEndMs: number,
             initFraction: number,
+            explicitDateKey?: string,
+            explicitOffsetMin?: number,
         ): HourlyQuotaObservationBucket => {
-            const existing = series!.buckets.find(b => b.hourEpoch === hEpoch);
+            const targetDateKey = explicitDateKey ?? formatLocalDateKeyForTz(sliceStartMs, tzResolver);
+            const targetOffsetMin = explicitOffsetMin ?? resolveUtcOffsetMinutes(sliceStartMs, tzResolver);
+            const existing = series!.buckets.find(
+                b => b.hourEpoch === hEpoch
+                    && b.localDateKey === targetDateKey
+                    && (b.utcOffsetMin === undefined || b.utcOffsetMin === targetOffsetMin),
+            );
             if (existing) {
+                if (existing.utcOffsetMin === undefined) {
+                    existing.utcOffsetMin = targetOffsetMin;
+                }
                 existing.firstTimestampMs = Math.min(existing.firstTimestampMs, sliceStartMs);
                 existing.lastTimestampMs = Math.max(existing.lastTimestampMs, sliceEndMs);
                 if (surface && !existing.surfaces.includes(surface)) {
@@ -1085,7 +1172,8 @@ export class QuotaRunwayTracker {
             }
             const created: HourlyQuotaObservationBucket = {
                 hourEpoch: hEpoch,
-                localDateKey: formatLocalDateKeyForTz(hEpoch * HOUR_MS, tzResolver),
+                localDateKey: targetDateKey,
+                utcOffsetMin: targetOffsetMin,
                 firstTimestampMs: sliceStartMs,
                 lastTimestampMs: sliceEndMs,
                 startFraction: initFraction,
@@ -1097,13 +1185,13 @@ export class QuotaRunwayTracker {
                 surfaces: surface ? [surface] : [],
             };
             series!.buckets.push(created);
-            series!.buckets.sort((a, b) => a.hourEpoch - b.hourEpoch);
+            series!.buckets.sort((a, b) => (a.hourEpoch - b.hourEpoch) || (a.firstTimestampMs - b.firstTimestampMs));
             return created;
         };
 
         // First observation in this reset epoch
         if (series.lastObservedAtMs === null || series.lastFraction === null) {
-            const bucket = getOrCreateBucket(hourEpoch, ts, ts, fraction);
+            const bucket = getOrCreateBucket(hourEpoch, ts, ts, fraction, localDateKey, utcOffsetMin);
             bucket.localDateKey = localDateKey;
             bucket.observationCount += 1;
             if (input.userActivityEvidence === true) {
@@ -1118,7 +1206,11 @@ export class QuotaRunwayTracker {
 
         // Out-of-order / duplicate delayed observation from another host (e.g. IDE poll arriving after App)
         if (ts < series.lastObservedAtMs) {
-            const existing = series.buckets.find(b => b.hourEpoch === hourEpoch);
+            const existing = series.buckets.find(
+                b => b.hourEpoch === hourEpoch
+                    && b.localDateKey === localDateKey
+                    && (b.utcOffsetMin === undefined || b.utcOffsetMin === utcOffsetMin),
+            ) ?? series.buckets.find(b => b.hourEpoch === hourEpoch);
             if (existing) {
                 if (surface && !existing.surfaces.includes(surface)) {
                     existing.surfaces.push(surface);
@@ -1164,7 +1256,7 @@ export class QuotaRunwayTracker {
         }
 
         if (isFractionalReset) {
-            const bucket = getOrCreateBucket(hourEpoch, ts, ts, fraction);
+            const bucket = getOrCreateBucket(hourEpoch, ts, ts, fraction, localDateKey, utcOffsetMin);
             bucket.localDateKey = localDateKey;
             bucket.endFraction = fraction;
             bucket.hadFractionalReset = true;
@@ -1188,7 +1280,7 @@ export class QuotaRunwayTracker {
             // Do NOT attribute offline sleep/closed-laptop duration to activeMs, and do NOT fold
             // offline-gap drops into active burnFraction (unknown active duration would inflate
             // burnRatePctPerActiveHour and fabricate 0-activeMs days that distort avgActiveHoursPerDay).
-            const bucket = getOrCreateBucket(hourEpoch, ts, ts, fraction);
+            const bucket = getOrCreateBucket(hourEpoch, ts, ts, fraction, localDateKey, utcOffsetMin);
             bucket.localDateKey = localDateKey;
             bucket.observationCount += 1;
             bucket.endFraction = Math.min(bucket.endFraction, fraction);
@@ -1200,7 +1292,7 @@ export class QuotaRunwayTracker {
             }
         } else if (gapMs === 0) {
             // Simultaneous / duplicate timestamp (e.g. App + IDE polling the exact same second)
-            const bucket = getOrCreateBucket(hourEpoch, ts, ts, prevFraction);
+            const bucket = getOrCreateBucket(hourEpoch, ts, ts, prevFraction, localDateKey, utcOffsetMin);
             bucket.localDateKey = localDateKey;
             if (hasGenuineDrop) {
                 bucket.burnFraction += dropFraction;
@@ -1211,19 +1303,20 @@ export class QuotaRunwayTracker {
                 bucket.hasUserActivity = true;
             }
         } else {
-            // Contiguous online interval [prevTs, ts] — split cleanly across physical UTC hour boundaries
-            // so overnight sessions (e.g. 23:30 -> 00:30) and DST transitions attribute exact slices!
+            // Contiguous online interval [prevTs, ts] — split cleanly across physical UTC hour boundaries,
+            // local civil midnights (e.g. Kolkata UTC+5:30), AND intra-hour DST offset shifts (e.g. Lord Howe +10:30/+11:00)!
             let cursor = prevTs;
             while (cursor < ts) {
                 const sliceHour = Math.floor(cursor / HOUR_MS);
-                const nextHourBoundary = (sliceHour + 1) * HOUR_MS;
-                const sliceEnd = Math.min(ts, nextHourBoundary);
+                const sliceEnd = findNextTimezoneAwareBoundaryMs(cursor, ts, tzResolver);
                 const sliceMs = sliceEnd - cursor;
+                const sliceDateKey = formatLocalDateKeyForTz(cursor, tzResolver);
+                const sliceOffsetMin = resolveUtcOffsetMinutes(cursor, tzResolver);
                 const weight = gapMs > 0 ? sliceMs / gapMs : 1;
                 const sliceStartFrac = prevFraction - (hasGenuineDrop ? dropFraction * ((cursor - prevTs) / gapMs) : 0);
                 const sliceEndFrac = prevFraction - (hasGenuineDrop ? dropFraction * ((sliceEnd - prevTs) / gapMs) : 0);
 
-                const bucket = getOrCreateBucket(sliceHour, cursor, sliceEnd, sliceStartFrac);
+                const bucket = getOrCreateBucket(sliceHour, cursor, sliceEnd, sliceStartFrac, sliceDateKey, sliceOffsetMin);
                 if (sliceEnd === ts) {
                     bucket.observationCount += 1;
                 }
@@ -1389,9 +1482,10 @@ export class QuotaRunwayTracker {
         // Combine buckets across matching reset epochs within the lookback window.
         // Same-epoch duplicate buckets are already deduplicated; distinct reset epochs falling in the
         // same physical hour sum their disjoint epoch burns while capping hour activeMs at 1.0h!
-        const combinedByHour = new Map<number, {
+        const combinedBy3Field = new Map<string, {
             hourEpoch: number;
             localDateKey: string;
+            utcOffsetMin?: number;
             firstTimestampMs: number;
             lastTimestampMs: number;
             burnFraction: number;
@@ -1409,11 +1503,14 @@ export class QuotaRunwayTracker {
             for (const b of s.buckets) {
                 if (b.hourEpoch < cutoffHourEpoch || b.hourEpoch > nowHourEpoch) { continue; }
                 contributed = true;
-                const existing = combinedByHour.get(b.hourEpoch);
+                const dateKey = b.localDateKey || formatLocalDateKeyForTz(b.hourEpoch * HOUR_MS, tzResolver);
+                const k3 = `${dateKey}|${b.hourEpoch * HOUR_MS}|${b.utcOffsetMin ?? 'na'}`;
+                const existing = combinedBy3Field.get(k3);
                 if (!existing) {
-                    combinedByHour.set(b.hourEpoch, {
+                    combinedBy3Field.set(k3, {
                         hourEpoch: b.hourEpoch,
-                        localDateKey: b.localDateKey || formatLocalDateKeyForTz(b.hourEpoch * HOUR_MS, tzResolver),
+                        localDateKey: dateKey,
+                        ...(b.utcOffsetMin !== undefined ? { utcOffsetMin: b.utcOffsetMin } : {}),
                         firstTimestampMs: b.firstTimestampMs,
                         lastTimestampMs: b.lastTimestampMs,
                         burnFraction: b.burnFraction,
@@ -1437,7 +1534,7 @@ export class QuotaRunwayTracker {
             }
         }
 
-        const bucketsInWindow = [...combinedByHour.values()].sort((a, b) => a.hourEpoch - b.hourEpoch);
+        const bucketsInWindow = [...combinedBy3Field.values()].sort((a, b) => (a.hourEpoch - b.hourEpoch) || (a.firstTimestampMs - b.firstTimestampMs));
         const dailyMap = new Map<string, DailyQuotaObservationSummary>();
 
         let totalActiveMs = 0;
@@ -1602,7 +1699,7 @@ export class QuotaRunwayTracker {
         } else if (timeToResetMs === 0) {
             status = 'insufficient_data';
         } else {
-            status = 'at_risk';
+            status = 'reset_time_unknown';
         }
 
         return {
@@ -1818,6 +1915,9 @@ export class QuotaRunwayTracker {
                         localDateKey: typeof b.localDateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.localDateKey)
                             ? b.localDateKey
                             : formatLocalDateKeyForTz(Math.floor(b.hourEpoch) * HOUR_MS, tracker.tzOffsetResolver),
+                        ...(typeof b.utcOffsetMin === 'number' && Number.isFinite(b.utcOffsetMin)
+                            ? { utcOffsetMin: Math.round(b.utcOffsetMin) }
+                            : {}),
                         firstTimestampMs: Math.round(b.firstTimestampMs),
                         lastTimestampMs: Math.round(b.lastTimestampMs),
                         startFraction: typeof b.startFraction === 'number' && Number.isFinite(b.startFraction) ? clamp01(b.startFraction) : 1,
@@ -1827,7 +1927,7 @@ export class QuotaRunwayTracker {
                             ? Math.min(HOUR_MS, Math.round(b.activeMs))
                             : 0,
                         hasUserActivity: b.hasUserActivity === true,
-                        observationCount: typeof b.observationCount === 'number' && Number.isFinite(b.observationCount) && b.observationCount > 0
+                        observationCount: typeof b.observationCount === 'number' && Number.isFinite(b.observationCount) && b.observationCount >= 0
                             ? Math.round(b.observationCount)
                             : 1,
                         surfaces: Array.isArray(b.surfaces)
@@ -1839,7 +1939,7 @@ export class QuotaRunwayTracker {
                             : {}),
                     });
                 }
-                buckets.sort((a, b) => a.hourEpoch - b.hourEpoch);
+                buckets.sort((a, b) => (a.hourEpoch - b.hourEpoch) || (a.firstTimestampMs - b.firstTimestampMs));
                 const trimmedBuckets = buckets.length > tracker.maxWeeklyHourlyBuckets
                     ? buckets.slice(buckets.length - tracker.maxWeeklyHourlyBuckets)
                     : buckets;
@@ -2035,3 +2135,18 @@ export class StaleCacheGuard<T> {
         this.lastError = null;
     }
 }
+
+export {
+    buildQuotaBurnCurveSvg,
+    evaluateOlsQuotaRunway,
+    evaluateQuotaPaceDelta,
+    extractActiveBurnSegment,
+    normalizeQuotaCurvePoints,
+    type EvaluateOlsQuotaRunwayInput,
+    type NormalizedQuotaPoint,
+    type OlsQuotaRunwayResult,
+    type OlsQuotaRunwayState,
+    type QuotaBurnCurveSvgOptions,
+    type QuotaCurveSamplePoint,
+    type QuotaPaceStatus,
+} from './core/quota-curve';

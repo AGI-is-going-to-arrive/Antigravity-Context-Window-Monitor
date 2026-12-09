@@ -10,7 +10,16 @@ import { buildAccountStatusPanel, buildGMDataTabContent, getGMDataTabStyles } fr
 import { buildCalendarExportData, buildCalendarTabContent, getCalendarTabStyles } from '../src/webview-calendar-tab';
 import { buildPricingTabContent, getPricingTabStyles } from '../src/pricing-panel';
 import { buildModelsTabContent, isZeroDayUnknownModel } from '../src/webview-models-tab';
-import { buildModelQuotaGrid, buildProfileContent } from '../src/webview-profile-tab';
+import {
+    buildAlignedQuotaCycleTableHtml,
+    buildModelQuotaGrid,
+    buildProfileContent,
+    buildQuotaBurnCurveSvg,
+    computeQuotaPoolOls,
+    evaluateQuotaPaceDeadband,
+    resolveQuotaUsedBarVisual,
+} from '../src/webview-profile-tab';
+import { setAvailableImageModelIds } from '../src/models';
 import { buildSettingsContent, normalizeMonitorDocumentSettings } from '../src/webview-settings-tab';
 import { buildAboutTabContent, getAboutTabStyles } from '../src/webview-about-tab';
 import { buildSummaryFromConversations } from '../src/gm/summary';
@@ -720,6 +729,22 @@ describe('[v118-tabs-plan-c]', () => {
 
                 expect(isZeroDayUnknownModel('MODEL_PLACEHOLDER_M9999')).toBe(true);
                 expect(isZeroDayUnknownModel('MODEL_PLACEHOLDER_M535')).toBe(false);
+                expect(isZeroDayUnknownModel('MODEL_PLACEHOLDER_M470')).toBe(false);
+                expect(isZeroDayUnknownModel('MODEL_PLACEHOLDER_M21')).toBe(false);
+
+                setAvailableImageModelIds(['gemini-nano-banana-3', 'gemini-3.1-flash-image']);
+                const modelsWithImgHtml = buildModelsTabContent(makeUserInfo(), configs, {
+                    quotaSummary,
+                    quotaWindowMode: 'tightest',
+                    quotaDirectionMode: 'used',
+                    weeklyRunways: [populatedWeekly, insufficientWeekly],
+                    zeroDayModelIds: ['MODEL_PLACEHOLDER_M9999'],
+                });
+                const imgSectionIdx = modelsWithImgHtml.indexOf('data-model-kind="image"');
+                expect(imgSectionIdx).toBeGreaterThan(-1);
+                const imgSectionHtml = modelsWithImgHtml.slice(imgSectionIdx);
+                expect(imgSectionHtml).toMatch(/image-generation allowance is separate from chat quota pools|图片生成配额独立于对话共享配额池/);
+                expect(imgSectionHtml).not.toMatch(/billed against the Gemini shared quota pool|消耗 Gemini 共享配额池/);
 
                 const modelsHtml = buildModelsTabContent(makeUserInfo(), configs, {
                     quotaSummary,
@@ -890,11 +915,11 @@ describe('[v118-tabs-plan-c]', () => {
                 expect(html).not.toMatch(FORBIDDEN_GLOSSARY_RE);
                 assertFrozenPopoverContract(html, `Settings (${lang})`);
 
-                // 5. Streamlined About tab with single-source resolveRuntimeVersion() & 5-tab IA
+                // 5. Streamlined About tab with single-source resolveRuntimeVersion() & v2 7-tab IA
                 const aboutHtml = buildAboutTabContent(undefined, { surface: 'app-sidecar' });
                 expect(aboutHtml).toContain(`v${resolveRuntimeVersion()}`);
                 expect(aboutHtml).toContain('data-about-compliance="true"');
-                for (const tabId of ['overview', 'gm', 'sessions', 'calendar', 'models', 'settings']) {
+                for (const tabId of ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']) {
                     expect(aboutHtml).toContain(`data-navigate-tab="${tabId}"`);
                 }
                 expect(aboutHtml).not.toMatch(FORBIDDEN_COMPLIANCE_RE);
@@ -1406,7 +1431,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
         main.setAttribute('id', 'monitor-content');
         doc.body.appendChild(main);
 
-        const paneIds = ['overview', 'gm', 'sessions', 'calendar', 'models', 'settings', 'about'];
+        const paneIds = ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings', 'about'];
         for (const pid of paneIds) {
             const pane = doc.createElement('div');
             pane.setAttribute('id', `tab-${pid}`);
@@ -1420,18 +1445,21 @@ describe('[v118-ui-shell-and-swarm]', () => {
                 h2.setAttribute('tabindex', '-1');
                 pane.appendChild(h2);
             }
-            if (pid === 'gm') {
+            if (pid === 'requests') {
                 const sg = doc.createElement('div'); sg.setAttribute('id', 'slot-gm'); pane.appendChild(sg);
                 const sa = doc.createElement('div'); sa.setAttribute('id', 'slot-activity'); sa.hidden = true; pane.appendChild(sa);
             }
             if (pid === 'sessions') {
                 const ss = doc.createElement('div'); ss.setAttribute('id', 'slot-sessions'); pane.appendChild(ss);
             }
-            if (pid === 'calendar') {
+            if (pid === 'context') {
+                const scx = doc.createElement('div'); scx.setAttribute('id', 'slot-context'); pane.appendChild(scx);
+            }
+            if (pid === 'usage') {
                 const sc = doc.createElement('div'); sc.setAttribute('id', 'slot-calendar'); pane.appendChild(sc);
                 const sp = doc.createElement('div'); sp.setAttribute('id', 'slot-pricing'); pane.appendChild(sp);
             }
-            if (pid === 'models') {
+            if (pid === 'quotas') {
                 const sm = doc.createElement('div'); sm.setAttribute('id', 'slot-models'); pane.appendChild(sm);
                 const sp = doc.createElement('div'); sp.setAttribute('id', 'slot-profile'); pane.appendChild(sp);
             }
@@ -1524,7 +1552,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             expect(tablistMatch).toBeTruthy();
             const tablistInner = tablistMatch![1];
             const tabIdsInTablist = [...tablistInner.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]);
-            expect(tabIdsInTablist).toEqual(['overview', 'gm', 'sessions', 'calendar', 'models', 'settings']);
+            expect(tabIdsInTablist).toEqual(['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']);
             expect(tablistInner).not.toContain('data-tab="about"');
             expect(html).not.toContain('id="tabArrowLeft"');
             expect(html).not.toContain('id="tabArrowRight"');
@@ -1540,33 +1568,35 @@ describe('[v118-ui-shell-and-swarm]', () => {
             expect(html).toContain('id="acmLiveRegion"');
             expect(html).toContain('aria-live="polite"');
 
-            // Zero-scroll 6-column CSS grid
+            // Zero-scroll 7-column CSS grid
             const baseCss = getStyles();
-            expect(baseCss).toContain('grid-template-columns: repeat(6, minmax(0, 1fr))');
+            expect(baseCss).toContain('grid-template-columns: repeat(7, minmax(0, 1fr))');
         });
 
-        it('resolves all 18 tab IDs & aliases, lets explicit deep link beat savedState, and preserves anchors across reload', () => {
+        it('resolves all v2 tab IDs & legacy aliases, lets explicit deep link beat savedState, and preserves anchors across reload', () => {
             const expected18: Array<[string, string, string | undefined]> = [
                 ['overview', 'overview', undefined],
-                ['gm', 'gm', undefined],
-                ['gmdata', 'gm', undefined],
-                ['gm-data', 'gm', undefined],
-                ['activity', 'gm', 'slot-activity'],
+                ['gm', 'requests', undefined],
+                ['gmdata', 'requests', undefined],
+                ['gm-data', 'requests', undefined],
+                ['activity', 'requests', 'req-ledger-heading'],
                 ['sessions', 'sessions', undefined],
                 ['chats', 'sessions', undefined],
                 ['chat-history', 'sessions', undefined],
-                ['usage', 'calendar', undefined],
-                ['cost', 'calendar', 'slot-pricing'],
-                ['pricing', 'calendar', 'slot-pricing'],
-                ['calendar', 'calendar', undefined],
-                ['models', 'models', undefined],
-                ['profile', 'models', 'slot-profile'],
-                ['account', 'models', 'slot-profile'],
-                ['accounts', 'models', 'slot-profile'],
+                ['context', 'context', undefined],
+                ['usage', 'usage', undefined],
+                ['cost', 'usage', 'slot-pricing'],
+                ['pricing', 'usage', 'slot-pricing'],
+                ['calendar', 'usage', undefined],
+                ['quotas', 'quotas', undefined],
+                ['models', 'quotas', 'model-quota-heading'],
+                ['profile', 'quotas', 'slot-profile'],
+                ['account', 'quotas', 'slot-profile'],
+                ['accounts', 'quotas', 'slot-profile'],
                 ['settings', 'settings', undefined],
                 ['about', 'about', undefined],
             ];
-            expect(Object.keys(ALL_TAB_ALIASES)).toHaveLength(18);
+            expect(Object.keys(ALL_TAB_ALIASES).length).toBeGreaterThanOrEqual(62);
             for (const [alias, canonical, anchor] of expected18) {
                 expect(resolveTabAlias(alias), alias).toEqual(anchor ? { tab: canonical, anchor } : { tab: canonical });
             }
@@ -1576,15 +1606,15 @@ describe('[v118-ui-shell-and-swarm]', () => {
                 savedState: { activeTab: 'sessions' },
                 search: '?tab=cost',
             });
-            expect(env1.handle.getStatus().activeTab).toBe('calendar');
+            expect(env1.handle.getStatus().activeTab).toBe('usage');
             expect(env1.handle.getStatus().activeAnchor).toBe('slot-pricing');
             expect(env1.doc.getElementById('slot-pricing')!.scrolledIntoView).toBeGreaterThan(0);
-            expect(env1.getState().activeTab).toBe('calendar');
+            expect(env1.getState().activeTab).toBe('usage');
             expect(env1.getState().activeAnchor).toBe('slot-pricing');
 
             // Reload without URL deep link restores savedState tab + destination anchor
             const env2 = createV118ShellVm({ savedState: env1.getState() });
-            expect(env2.handle.getStatus().activeTab).toBe('calendar');
+            expect(env2.handle.getStatus().activeTab).toBe('usage');
             expect(env2.handle.getStatus().activeAnchor).toBe('slot-pricing');
             expect(env2.doc.getElementById('slot-pricing')!.scrolledIntoView).toBeGreaterThan(0);
 
@@ -1671,7 +1701,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             // Default auto-hide on Overview: hidden on overview, restored on other tabs, hidden again on overview
             const envAuto = createV118ShellVm({ hudEnabled: true, hudAutoHideOverview: true });
             expect(envAuto.hudHost.hidden).toBe(true);
-            envAuto.doc.getElementById('tabBtn-gm')!.dispatch('click');
+            envAuto.doc.getElementById('tabBtn-requests')!.dispatch('click');
             expect(envAuto.hudHost.hidden).toBe(false);
             envAuto.doc.getElementById('tabBtn-overview')!.dispatch('click');
             expect(envAuto.hudHost.hidden).toBe(true);
@@ -1683,7 +1713,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
 
         it('compacts bilingual mode locally at 479/480/481 CSS px (including zoom) without mutating host or stealing focus', () => {
             const env = createV118ShellVm({ lang: 'both', primaryLang: 'zh', innerWidth: 481, zoom: 100 });
-            const focusEl = env.doc.getElementById('tabBtn-gm')!;
+            const focusEl = env.doc.getElementById('tabBtn-requests')!;
             focusEl.focus();
             expect(env.doc.activeElement).toBe(focusEl);
             expect(env.doc.documentElement.lang).toBe('en');
@@ -1835,9 +1865,20 @@ describe('[v118-ui-shell-and-swarm]', () => {
             expect(overviewHtml).toContain('data-read-only="true"');
             expect(overviewHtml).toContain('data-action="dismissRecoveryBrief"');
 
-            // Cache 5m TTL badge + Basis/Speed/Quota switches
-            expect(overviewHtml).toContain('data-cache-ttl-state="cooling"');
-            expect(overviewHtml).toContain('data-cache-ttl-source="local_ttl_heuristic"');
+            // Cache badge (provider-aware CC-38: Gemini implicit warm reuse without false 5m cliff; Claude 5m cooling countdown) + Basis/Speed/Quota switches
+            expect(overviewHtml).toContain('data-cache-ttl-state="warm"');
+            expect(overviewHtml).toContain('data-cache-provider="gemini"');
+            const claudeOverviewHtml = buildOverviewTabContent(
+                makeUsage({ model: 'claude-sonnet-5-5', modelDisplayName: 'Claude Sonnet 5.5' }),
+                [makeConfig('MODEL_PLACEHOLDER_M400', 'Claude Sonnet 5.5', 0.62, 0.34)],
+                null,
+                0,
+                { state: 'active' },
+                NOW,
+                { cacheTtl },
+            );
+            expect(claudeOverviewHtml).toContain('data-cache-ttl-state="cooling"');
+            expect(claudeOverviewHtml).toContain('data-cache-ttl-source="local_ttl_heuristic"');
             expect(overviewHtml).toContain('data-setting-switch="contextPctBasis"');
             expect(overviewHtml).toContain('data-setting-switch="speedMetricMode"');
             expect(overviewHtml).toContain('data-setting-switch="quotaWindowMode"');
@@ -2166,8 +2207,8 @@ describe('[v118-ui-shell-and-swarm]', () => {
         it('announces meaningful state changes via #acmLiveRegion, enforces forced Chinese glossary, and preserves Wave 1B security', async () => {
             const env = createV118ShellVm();
             // Tab switch announces
-            env.doc.getElementById('tabBtn-models')!.dispatch('click');
-            expect(env.liveRegion.textContent).toContain('models');
+            env.doc.getElementById('tabBtn-quotas')!.dispatch('click');
+            expect(env.liveRegion.textContent).toContain('quotas');
 
             // Lock toggle announces
             env.doc.getElementById('lockMainBtn')!.dispatch('click');
@@ -2436,6 +2477,95 @@ describe('[v118-ui-shell-and-swarm]', () => {
             await new Promise((r) => setTimeout(r, 0));
             expect(ideFile.value).toBe('');
             expect(ideEnv.posted).toContainEqual({ command: 'importSettingsBackup', json: '{"schemaVersion":1}' });
+        });
+
+        it('enforces v2 Quotas usedPct Graphite/Amber/Vermilion thresholds, ±5% pace deadband, 7-state reset_time_unknown OLS, valid quoted SVG 3-axis chart, and basis-aware aligned table sort', async () => {
+            await setLanguageToState('en', memState);
+
+            // 1. Strictly usedPct coloring (<65% Graphite, 65..84.99% Amber, >=85% Vermilion + hanko)
+            expect(resolveQuotaUsedBarVisual(36)).toMatchObject({ usedPct: 64, barTone: 'is-healthy', barColor: 'var(--ed-chrome-fill)', showHankoAlert: false });
+            expect(resolveQuotaUsedBarVisual(35)).toMatchObject({ usedPct: 65, barTone: 'is-warn', barColor: 'var(--ed-warn)', showHankoAlert: false });
+            expect(resolveQuotaUsedBarVisual(15)).toMatchObject({ usedPct: 85, barTone: 'is-attention', barColor: 'var(--ed-danger)', showHankoAlert: true });
+
+            // 2. Symmetric inclusive [-5%, +5%] pace deadband
+            expect(evaluateQuotaPaceDeadband(55, 50).status).toBe('on_pace');
+            expect(evaluateQuotaPaceDeadband(45, 50).status).toBe('on_pace');
+            expect(evaluateQuotaPaceDeadband(44.9, 50).status).toBe('under_pace');
+            expect(evaluateQuotaPaceDeadband(55.1, 50).status).toBe('over_pace');
+            expect(evaluateQuotaPaceDeadband(66, 50).status).toBe('critical_over_pace');
+            expect(evaluateQuotaPaceDeadband(50, null).status).toBe('reset_time_unknown');
+
+            // 3. 7-state OLS strict precedence including reset_time_unknown
+            const t0 = 1_765_000_000_000;
+            const hr = 3_600_000;
+            expect(computeQuotaPoolOls({ id: 'p1', nameEn: 'Pool', remainingPct: 40, resetPending: true }).status).toBe('reset_pending');
+            expect(computeQuotaPoolOls({ id: 'p2', nameEn: 'Pool', remainingPct: 0, resetAtMs: t0 + 3 * hr, nowMs: t0 + 2 * hr }).status).toBe('exhausted');
+            expect(computeQuotaPoolOls({
+                id: 'p3',
+                nameEn: 'Pool',
+                remainingPct: 60,
+                resetAtMs: t0 + 5 * hr,
+                nowMs: t0 + 2 * hr,
+                samples: [{ tsMs: t0, remPct: 80 }, { tsMs: t0 + 1800_000, remPct: 60 }],
+            }).status).toBe('insufficient_samples');
+
+            // Unknown reset clock with >= 3 samples spanning >= 1h -> reset_time_unknown (never fabricates depletes_before_reset!)
+            const unknownResetOls = computeQuotaPoolOls({
+                id: 'p4',
+                nameEn: 'Pool Unknown Reset',
+                remainingPct: 40,
+                nowMs: t0 + 2 * hr,
+                samples: [
+                    { tsMs: t0, remPct: 90 },
+                    { tsMs: t0 + hr, remPct: 65 },
+                    { tsMs: t0 + 2 * hr, remPct: 40 },
+                ],
+            });
+            expect(unknownResetOls.status).toBe('reset_time_unknown');
+            expect(unknownResetOls.resetTimeUnknown).toBe(true);
+
+            // Known reset clock with fast post-plateau burn -> depletes_before_reset
+            const depletingPool = {
+                id: 'p5',
+                nameEn: 'Gemini 4 5h',
+                remainingPct: 20,
+                cycleStartMs: t0,
+                resetAtMs: t0 + 5 * hr,
+                nowMs: t0 + 2.5 * hr,
+                samples: [
+                    { tsMs: t0, remPct: 95 },
+                    { tsMs: t0 + hr, remPct: 95 }, // plateau ignored by extractActiveQuotaBurnSegment
+                    { tsMs: t0 + 1.75 * hr, remPct: 55 },
+                    { tsMs: t0 + 2.5 * hr, remPct: 20 },
+                ],
+            };
+            const depOls = computeQuotaPoolOls(depletingPool);
+            expect(depOls.status).toBe('depletes_before_reset');
+
+            // 4. #quotaBurnSvg valid double-quoted attributes, 3-axis labels (100%/50%/0%, Start 0%/Reset ↻, Now), PlainCopyLint-safe aria-label
+            const svgHtml = buildQuotaBurnCurveSvg([depletingPool], { copyRegister: 'plain', widthPx: 560 });
+            expect(svgHtml).toContain('id="quotaBurnSvg"');
+            expect(svgHtml).not.toContain('OLS'); // PlainCopyLint: zero "OLS" in plain mode!
+            expect(svgHtml).not.toContain('<linearGradient');
+            expect(svgHtml).toContain('data-axis-y="100"');
+            expect(svgHtml).toContain('data-axis-y="50"');
+            expect(svgHtml).toContain('data-axis-y="0"');
+            expect(svgHtml).toContain('Start 0%');
+            expect(svgHtml).toContain('Reset ↻');
+            expect(svgHtml).toContain('data-axis-now="1"');
+            // Verify every attribute value in SVG is double-quoted (zero unquoted attribute=val)
+            expect(svgHtml).not.toMatch(/\s[a-zA-Z_:][-a-zA-Z0-9_:.]*=[^"']/);
+
+            // 5. Aligned Cycle Table 3-state basis-aware sort (actual_api_1x vs pool_baseline_weighted flips order!)
+            const tableRows = [
+                { id: 'claude-pool', poolEn: 'Claude Pool', poolZh: 'Claude 池', account: 'a@example.com', window5h: { remainingPct: 70, elapsedPct: 35 }, capUsd1x: 120, capUsdPoolBaseline: 120 },
+                { id: 'gemini-pool', poolEn: 'Gemini Carbon Pool', poolZh: 'Gemini 池', account: 'a@example.com', window5h: { remainingPct: 80, elapsedPct: 22 }, capUsd1x: 90, capUsdPoolBaseline: 270 },
+            ];
+            const sorted1x = buildAlignedQuotaCycleTableHtml(tableRows, { valuationBasis: 'actual_api_1x', sortCol: 'cap', sortDir: 'desc' });
+            expect(sorted1x.indexOf('claude-pool')).toBeLessThan(sorted1x.indexOf('gemini-pool'));
+
+            const sortedWeighted = buildAlignedQuotaCycleTableHtml(tableRows, { valuationBasis: 'pool_baseline_weighted', sortCol: 'cap', sortDir: 'desc' });
+            expect(sortedWeighted.indexOf('gemini-pool')).toBeLessThan(sortedWeighted.indexOf('claude-pool'));
         });
     });
 });

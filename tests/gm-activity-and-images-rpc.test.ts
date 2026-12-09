@@ -1329,5 +1329,42 @@ describe('[image-steps]', () => {
             expect(usage.imageGenStepCount).toBe(1);
             expect(usage.lastModelUsage).toBeNull();
         });
+
+        it('recognizes Nano Banana 3 (MODEL_PLACEHOLDER_M470 / gemini-nano-banana-3) and external image slugs in trajectory steps without contaminating text usage', () => {
+            expect(isImageGenStep({ type: 'FUTURE_GENERATOR' }, 'MODEL_PLACEHOLDER_M470')).toBe(true);
+            expect(isImageGenStep({ type: 'FUTURE_GENERATOR' }, 'gemini-nano-banana-3')).toBe(true);
+            expect(isImageGenStep({ type: 'FUTURE_GENERATOR' }, 'gemini-nano-banana-2.1')).toBe(true);
+            expect(isImageGenStep({ type: 'FUTURE_GENERATOR' }, 'gemini-3-pro-image-preview')).toBe(true);
+
+            const usage = processSteps([
+                { type: StepType.USER_INPUT, userInput: { userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } } } },
+                {
+                    type: StepType.PLANNER_RESPONSE,
+                    metadata: {
+                        generatorModel: 'MODEL_PLACEHOLDER_M535',
+                        modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '16000', outputTokens: '240' },
+                    },
+                },
+                {
+                    type: 'CORTEX_STEP_TYPE_GENERATE_IMAGE',
+                    generateImage: { modelName: 'gemini-nano-banana-3' },
+                    metadata: {
+                        generatorModel: 'MODEL_PLACEHOLDER_M470',
+                        requestedModel: { model: 'MODEL_PLACEHOLDER_M470' },
+                        modelUsage: { model: 'MODEL_PLACEHOLDER_M470', inputTokens: '120', outputTokens: '1290' },
+                        toolCallOutputTokens: 32,
+                    },
+                },
+            ]);
+            expect(usage).toMatchObject({
+                model: 'MODEL_PLACEHOLDER_M535',
+                contextUsed: 16272,
+                totalOutputTokens: 240,
+                imageGenStepCount: 1,
+                totalToolCallOutputTokens: 32,
+                imageGenerationModels: ['MODEL_PLACEHOLDER_M470'],
+            });
+            expect(usage.lastModelUsage?.model).toBe('MODEL_PLACEHOLDER_M535');
+        });
     });
 });

@@ -36,7 +36,6 @@ import {
 } from './daily-ledger';
 import type { SwarmGroupCostSummary, SwarmTopologySnapshot } from './core/swarm-registry';
 import {
-    buildCalendarExportCsv,
     buildCalendarExportJson,
     buildCalendarExportMarkdown,
     cliDayRecordToDailyRecord,
@@ -64,14 +63,16 @@ import {
 import { buildQuotaCapUiSummary, type QuotaCapUiSummary } from './monitor-overview';
 import type { ModelPricing } from './pricing-store';
 import { ICON } from './webview-icons';
-import { esc, formatShortTime, richTipAttrs, slugKey } from './webview-helpers';
+import { esc, escapeCsvCell, formatShortTime, richTipAttrs, slugKey } from './webview-helpers';
 import { normalizeModelDisplayName } from './models';
 import { formatCachePercent, formatLatency, formatSpeed } from './telemetry-metrics';
+import { maskAccountText, maskedOutputKeys, maskQuotaCapOutput } from './core/privacy-mask';
 
 // ─── Public Types ────────────────────────────────────────────────────────────
 
 export type CalendarSourceFilter = 'all' | 'app' | 'ide' | 'cli';
 export type CalendarMetricMode = 'tokens' | 'cost';
+export type UsageHeatmapMetric = 'tokens' | 'calls' | 'cost';
 export type CalendarPeriodMode = 'daily' | 'weekly' | 'monthly' | 'year' | 'all';
 export type CalendarViewMode = 'heatmap' | 'monthGrid';
 
@@ -141,6 +142,14 @@ export interface CalendarRenderOptions {
     quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
     /** v1.18.4: Optional active account key for quota cap projection. */
     account?: string | null;
+    /** v2.0: Enable rolling 371-day Monday-aligned 53–54-column quartile heatmap in Daily view. */
+    rolling371?: boolean;
+    /** v2.0: Metric for the 371-day heatmap (`'tokens'` | `'calls'` | `'cost'`). */
+    heatmapMetric?: UsageHeatmapMetric;
+    /** v2.0: Orthogonal `+CB` colorblind-safe SVG pattern overlay on heatmap squares. */
+    a11yPatternOverlay?: boolean;
+    /** v2.0: Unpriced model count for the Usage & Cost Takeaway CTA banner. */
+    unpricedModelCount?: number;
 }
 
 export interface CalendarExportBundle {
@@ -625,7 +634,23 @@ function buildUnifiedDayMap(
         }
     }
 
+    if (options.privacyMasked) {
+        const modelKey = maskedOutputKeys([...filteredDays.values()].flatMap(day => Object.keys(day.models)));
+        for (const [date, day] of filteredDays) {
+            const models = Object.fromEntries(Object.entries(day.models).map(([key, stats]) => [modelKey(key), stats]));
+            filteredDays.set(date, { ...day, models });
+        }
+    }
     return { allSourceDays, filteredDays, availableSources, mergedRaw };
+}
+
+function calendarQuotaCaps(options: CalendarRenderOptions): QuotaCapUiSummary | null {
+    const summary = options.quotaCapSummary !== undefined ? options.quotaCapSummary
+        : options.quotaCapEstimator ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
+            account: options.account, displayCurrency: options.currency ?? 'USD',
+            privacyMask: options.privacyMasked, language: options.language,
+        }) : null;
+    return summary && options.privacyMasked ? maskQuotaCapOutput(summary) : summary;
 }
 
 function computeIntensityLevel(value: number, maxValue: number): 0 | 1 | 2 | 3 | 4 {
@@ -851,7 +876,389 @@ function filterDaysForRange(
     };
 }
 
-// ─── Public Export Data Builder ──────────────────────────────────────────────
+/**
+ * Shared OWASP-hardened RFC 4180 CSV export builder for Calendar / Usage & Cost (`TOS-12` / `ISS-024`).
+ * Uses `escapeCsvCell` from `src/webview-helpers.ts` to neutralize leading `=`, `+`, `-`, `@`, `|`,
+ * `\t`, `\r`, `\n`, ASCII control characters, zero-width prefixes, and fullwidth `＝`, `＋`, `－`, `＠`, `｜`.
+ */
+export function buildSafeUsageExportCsv(
+    days: readonly CalendarExportDayRow[],
+    meta: CalendarExportMetadata = {},
+): string {
+    const sorted = [...days].sort((a, b) => a.date.localeCompare(b.date));
+    const { preset, ratePerUsd } = resolveCurrencyConfig(meta.currency);
+    const localDecimals = preset.standardDecimals === 0 ? 2 : 4;
+
+    const header = [
+        'date',
+        'sources',
+        'is_live',
+        'calls',
+        'cycles',
+        'total_tokens',
+        'input_tokens',
+        'cache_read_tokens',
+        'cache_creation_tokens',
+        'output_tokens',
+        'thinking_tokens',
+        'estimated_cost_usd',
+        'currency',
+        'estimated_cost_local',
+        'credits',
+        'cache_hit_rate_pct',
+        'avg_ttft_sec',
+        'avg_tps',
+        'top_models',
+    ];
+
+    const rows: string[] = [header.join(',')];
+
+    for (const d of sorted) {
+        const totalTokens = d.totalTokens > 0 ? d.totalTokens : computeAdditiveTokens(d);
+        const safeCostUsd = Number.isFinite(d.estimatedCostUsd) && d.estimatedCostUsd > 0 ? d.estimatedCostUsd : 0;
+        const localCost = safeCostUsd * ratePerUsd;
+        const topModels = Object.entries(d.models || {})
+            .sort((a, b) => (b[1].totalTokens || 0) - (a[1].totalTokens || 0))
+            .slice(0, 5)
+            .map(([name, m]) => `${name}:${m.totalTokens || computeAdditiveTokens(m)}`)
+            .join('; ');
+
+        const cols = [
+            escapeCsvCell(d.date),
+            escapeCsvCell((d.sources || ['unknown']).join('|'), true),
+            d.isLive ? 'true' : 'false',
+            String(d.calls),
+            String(d.cycles),
+            String(totalTokens),
+            String(d.inputTokens),
+            String(d.cacheReadTokens),
+            String(d.cacheCreationTokens),
+            String(d.outputTokens),
+            String(d.thinkingTokens),
+            safeCostUsd.toFixed(6),
+            escapeCsvCell(preset.code),
+            localCost.toFixed(localDecimals),
+            String(d.credits),
+            d.cacheHitRate !== undefined && Number.isFinite(d.cacheHitRate) ? (d.cacheHitRate * 100).toFixed(1) : '',
+            d.avgTTFT !== undefined && Number.isFinite(d.avgTTFT) && d.avgTTFT > 0 ? d.avgTTFT.toFixed(3) : '',
+            d.avgGenTokPerSec !== undefined && Number.isFinite(d.avgGenTokPerSec) && d.avgGenTokPerSec > 0 ? d.avgGenTokPerSec.toFixed(1) : '',
+            escapeCsvCell(topModels, true),
+        ];
+        rows.push(cols.join(','));
+    }
+
+    return rows.join('\n') + '\n';
+}
+
+export interface QuartileHeatmapThresholds {
+    q1: number;
+    q2: number;
+    q3: number;
+}
+
+export function computeQuartileThresholds(values: readonly number[]): QuartileHeatmapThresholds {
+    const nonZero = values
+        .filter(v => typeof v === 'number' && Number.isFinite(v) && v > 0)
+        .sort((a, b) => a - b);
+    if (nonZero.length === 0) {
+        return { q1: 1, q2: 2, q3: 3 };
+    }
+    return {
+        q1: nonZero[Math.floor(nonZero.length * 0.25)] ?? nonZero[0],
+        q2: nonZero[Math.floor(nonZero.length * 0.50)] ?? nonZero[0],
+        q3: nonZero[Math.floor(nonZero.length * 0.75)] ?? nonZero[nonZero.length - 1],
+    };
+}
+
+export function computeQuartileHeatmapLevel(value: number, thresholds: QuartileHeatmapThresholds): 0 | 1 | 2 | 3 | 4 {
+    if (!Number.isFinite(value) || value <= 0) { return 0; }
+    if (value <= thresholds.q1) { return 1; }
+    if (value <= thresholds.q2) { return 2; }
+    if (value <= thresholds.q3) { return 3; }
+    return 4;
+}
+
+export interface Rolling371DaySlot {
+    kind: 'day' | 'pad';
+    col: number;
+    dow: number; // 0 = Monday .. 6 = Sunday
+    dayIndex: number | null; // 0..370 for civil days, null for partial-week pads
+    dateKey: string | null;
+    value: number;
+    level: 0 | 1 | 2 | 3 | 4;
+    calls: number;
+    totalTokens: number;
+    costUsd: number;
+}
+
+export interface Rolling371HeatmapGrid {
+    totalCivilDays: 371;
+    weekColumns: 53 | 54;
+    leadPadCount: number;
+    trailPadCount: number;
+    activeDaysCount: number;
+    longestStreak: number;
+    thresholds: QuartileHeatmapThresholds;
+    startDateKey: string;
+    endDateKey: string;
+    columns: Rolling371DaySlot[][];
+}
+
+/**
+ * Builds the exact Monday-aligned 371-day (53- or 54-column) quartile heatmap grid.
+ * - `53` columns when Day 1 is Monday (`leadPadCount = 0`, `trailPadCount = 0`)
+ * - `54` columns when Day 1 is Tue–Sun (`leadPadCount = 1..6`, `trailPadCount = (7 - ((leadPad + 371) % 7)) % 7`)
+ * - DST-safe local civil-date arithmetic via `addLocalDays`.
+ */
+export function buildRolling371HeatmapGrid(
+    anchorInput: Date | string,
+    dayLookup: ReadonlyMap<string, { totalTokens?: number; calls?: number; costUsd?: number }>,
+    metric: UsageHeatmapMetric = 'tokens',
+): Rolling371HeatmapGrid {
+    const anchorDate = typeof anchorInput === 'string'
+        ? (parseDateKeyLocal(anchorInput) ?? new Date())
+        : resolveNowDate(anchorInput);
+
+    const civilDays: Array<{
+        dayIndex: number;
+        dateKey: string;
+        dow: number;
+        value: number;
+        calls: number;
+        totalTokens: number;
+        costUsd: number;
+    }> = [];
+
+    for (let i = 0; i < 371; i++) {
+        const dt = addLocalDays(anchorDate, -(370 - i));
+        const dateKey = toLocalDateKey(dt);
+        const dow = (dt.getDay() + 6) % 7; // 0=Mon..6=Sun
+        const rec = dayLookup.get(dateKey);
+        const calls = Math.max(0, Number(rec?.calls) || 0);
+        const totalTokens = Math.max(0, Number(rec?.totalTokens) || 0);
+        const costUsd = Math.max(0, Number(rec?.costUsd) || 0);
+        const value = metric === 'calls'
+            ? calls
+            : metric === 'cost'
+                ? costUsd
+                : totalTokens;
+        civilDays.push({ dayIndex: i, dateKey, dow, value, calls, totalTokens, costUsd });
+    }
+
+    const thresholds = computeQuartileThresholds(civilDays.map(d => d.value));
+    const leadPadCount = civilDays[0].dow; // 0..6
+    const weekColumns = Math.ceil((leadPadCount + 371) / 7) as 53 | 54;
+    const trailPadCount = weekColumns * 7 - (leadPadCount + 371);
+
+    let activeDaysCount = 0;
+    let longestStreak = 0;
+    let curStreak = 0;
+    for (const d of civilDays) {
+        if (d.value > 0) {
+            activeDaysCount += 1;
+            curStreak += 1;
+            if (curStreak > longestStreak) { longestStreak = curStreak; }
+        } else {
+            curStreak = 0;
+        }
+    }
+
+    const columns: Rolling371DaySlot[][] = [];
+    for (let w = 0; w < weekColumns; w++) {
+        const col: Rolling371DaySlot[] = [];
+        for (let dow = 0; dow < 7; dow++) {
+            const idx = w * 7 + dow - leadPadCount;
+            if (idx < 0 || idx >= 371) {
+                col.push({
+                    kind: 'pad',
+                    col: w,
+                    dow,
+                    dayIndex: null,
+                    dateKey: null,
+                    value: 0,
+                    level: 0,
+                    calls: 0,
+                    totalTokens: 0,
+                    costUsd: 0,
+                });
+                continue;
+            }
+            const cd = civilDays[idx];
+            col.push({
+                kind: 'day',
+                col: w,
+                dow: cd.dow,
+                dayIndex: cd.dayIndex,
+                dateKey: cd.dateKey,
+                value: cd.value,
+                level: computeQuartileHeatmapLevel(cd.value, thresholds),
+                calls: cd.calls,
+                totalTokens: cd.totalTokens,
+                costUsd: cd.costUsd,
+            });
+        }
+        columns.push(col);
+    }
+
+    return {
+        totalCivilDays: 371,
+        weekColumns,
+        leadPadCount,
+        trailPadCount,
+        activeDaysCount,
+        longestStreak,
+        thresholds,
+        startDateKey: civilDays[0].dateKey,
+        endDateKey: civilDays[370].dateKey,
+        columns,
+    };
+}
+
+function heatmapPatternForLevel(level: 0 | 1 | 2 | 3 | 4): string {
+    if (level === 4) { return 'acm-pat-solid'; }
+    if (level === 3) { return 'acm-pat-danger-cross'; }
+    if (level === 2) { return 'acm-pat-warn-hatch'; }
+    return 'acm-pat-ochre';
+}
+
+const FULL_WEEKDAYS_EN = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
+const FULL_WEEKDAYS_ZH = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'] as const;
+
+/**
+ * Renders the v2 371-day Monday-aligned 53–54-column quartile heatmap section:
+ * - Exact 371 keyboard-focusable (`tabindex="0"`) civil-day cells (`min-width:24px; min-height:24px`)
+ * - 0 focusable blank cells (`<div aria-hidden="true" data-heat-pad="1">` for partial-week pads)
+ * - Full weekday `aria-label` (`Monday..Sunday` / `星期一..星期日`)
+ * - Polarity-neutral legend (`Less [h0..h4] More` / `少 [h0..h4] 多` — never `"darker = more active"`)
+ * - Zero native `title="..."` attributes (uses frozen `calRichTipRawAttrs` popover contract).
+ */
+export function buildRolling371HeatmapSectionHtml(
+    filteredDays: ReadonlyMap<string, { totalTokens?: number; calls?: number; costUsd?: number; isLive?: boolean }>,
+    anchorDate: Date | string,
+    options: {
+        metric?: UsageHeatmapMetric;
+        currency?: CurrencyInput;
+        selectedDate?: string;
+        todayKey?: string;
+        language?: Language;
+        a11yPatternOverlay?: boolean;
+        unpricedModelCount?: number;
+    } = {},
+): string {
+    const lang: Language = options.language ?? getLanguage();
+    const bi = (en: string, zh: string) => tBi(en, zh, ' / ', lang);
+    const biHtml = (en: string, zh: string) => tBiHtml(en, zh, ' / ', lang);
+    const metric: UsageHeatmapMetric = options.metric ?? 'tokens';
+    const currency: CurrencyInput = options.currency ?? 'USD';
+    const cbPatOn = Boolean(options.a11yPatternOverlay);
+    const grid = buildRolling371HeatmapGrid(anchorDate, filteredDays, metric);
+    const todayKey = options.todayKey || grid.endDateKey;
+    const selectedDate = options.selectedDate || '';
+
+    const monthLabels: string[] = [];
+    let lastMonth = -1;
+    for (let w = 0; w < grid.weekColumns; w++) {
+        const colSlots = grid.columns[w];
+        let headerSlot = colSlots.find(s => s.kind === 'day' && s.dateKey?.endsWith('-01'))
+            ?? colSlots.find(s => s.kind === 'day');
+        let mLbl = '';
+        if (headerSlot && headerSlot.dateKey) {
+            const mIdx = Number(headerSlot.dateKey.slice(5, 7)) - 1;
+            if (mIdx >= 0 && mIdx < 12 && mIdx !== lastMonth) {
+                lastMonth = mIdx;
+                mLbl = lang === 'zh' ? MONTH_NAMES_ZH[mIdx] : MONTH_NAMES_EN[mIdx];
+            }
+        }
+        if (mLbl) {
+            monthLabels.push(`<span class="cal-hm-month-label" style="grid-column:${w + 1}">${esc(mLbl)}</span>`);
+        }
+    }
+
+    const colHtmlList: string[] = [];
+    for (let w = 0; w < grid.weekColumns; w++) {
+        const slotHtmlList: string[] = [];
+        for (const slot of grid.columns[w]) {
+            if (slot.kind === 'pad' || !slot.dateKey || slot.dayIndex === null) {
+                slotHtmlList.push(`<div aria-hidden="true" data-heat-pad="1" data-dow="${slot.dow}" class="cal-hm-pad" style="min-width:24px;min-height:24px;opacity:0;pointer-events:none;"></div>`);
+                continue;
+            }
+            const dateStr = slot.dateKey;
+            const dayRec = filteredDays.get(dateStr);
+            const isTodayCell = dateStr === todayKey;
+            const isSelected = Boolean(selectedDate && selectedDate === dateStr);
+            const costText = slot.costUsd > 0 ? formatCostValue(slot.costUsd, currency) : '—';
+            const wdName = lang === 'zh' ? FULL_WEEKDAYS_ZH[slot.dow] : FULL_WEEKDAYS_EN[slot.dow];
+            const tipTitle = dayRec?.isLive ? `${dateStr} (${wdName}) · ${bi('Live', '实时')}` : `${dateStr} (${wdName})`;
+            const tipBody = slot.value > 0
+                ? `${formatTokensCompact(slot.totalTokens)} ${bi('tokens', 'tokens')} · ${costText} · ${slot.calls} ${bi('calls', '调用')}`
+                : bi('No recorded activity on this date.', '当日无活动记录。');
+            const tipMeta = bi(
+                `Quartile intensity level ${slot.level}/4 across 371 days.`,
+                `371 天四分位强度 ${slot.level}/4 档。`,
+            );
+            const aria = `${dateStr} (${wdName}) · ${slot.value > 0 ? `${formatTokensCompact(slot.totalTokens)} tokens · ${costText} · ${slot.calls} ${bi('calls', '调用')}` : bi('No activity', '无记录')}`;
+            const cls = `cal-hm-cell${slot.value > 0 ? ' has-data' : ''} cal-lvl-${slot.level}${isTodayCell ? ' is-today' : ''}${isSelected ? ' selected' : ''}${metric === 'cost' ? ' is-cost' : ''}`;
+            const patInner = (cbPatOn && slot.level > 0)
+                ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${heatmapPatternForLevel(slot.level)})"/></svg>`
+                : '';
+            slotHtmlList.push(`<button type="button" tabindex="0" class="${cls}" style="min-width:24px;min-height:24px;" data-action="calendarSelectDate" data-heat-idx="${slot.dayIndex}" data-heat-col="${w}" data-heat-lvl="${slot.level}" data-dow="${slot.dow}" data-cal-date="${esc(dateStr)}" data-cal-level="${slot.level}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(aria)}">${patInner}</button>`);
+        }
+        colHtmlList.push(`<div class="cal-hm-col" data-heat-week-col="${w}">${slotHtmlList.join('')}</div>`);
+    }
+
+    const weekdayAxisHtml = [0, 1, 2, 3, 4, 5, 6].map(dow => {
+        const shortLbl = lang === 'zh' ? DAY_HEADERS_ZH[dow] : DAY_HEADERS_EN[dow];
+        const fullLbl = bi(FULL_WEEKDAYS_EN[dow], FULL_WEEKDAYS_ZH[dow]);
+        return `<span class="cal-hm-day-label" data-weekday-idx="${dow}" aria-label="${esc(fullLbl)}" style="grid-row:${dow + 1}">${esc(shortLbl)}</span>`;
+    }).join('');
+
+    const legendSwatches = ([0, 1, 2, 3, 4] as const).map(lvl => {
+        const inner = (cbPatOn && lvl > 0)
+            ? `<svg width="100%" height="100%" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${heatmapPatternForLevel(lvl)})"/></svg>`
+            : '';
+        return `<span class="cal-hm-swatch cal-lvl-${lvl}${metric === 'cost' ? ' is-cost' : ''}" data-legend-lvl="${lvl}" aria-hidden="true">${inner}</span>`;
+    }).join('');
+
+    const legendTip = calRichTipAttrs(
+        'cal-hm-legend',
+        '5-Level Quartile Activity Scale',
+        '5 档四分位活动刻度',
+        'Non-zero days across the 371-day window are bucketed by quartiles (0.25 / 0.50 / 0.75) from Less (0) to More (4).',
+        '371 天窗口内的非零活跃日按四分位数（0.25 / 0.50 / 0.75）由少（0 档）到多（4 档）分档。',
+        bi,
+        '0 = none · 1 = ≤P25 · 2 = ≤P50 · 3 = ≤P75 · 4 = >P75.',
+        '0 档 = 无 · 1 档 = ≤P25 · 2 档 = ≤P50 · 3 档 = ≤P75 · 4 档 = >P75。',
+    );
+
+    const unpricedCount = Math.max(0, Number(options.unpricedModelCount) || 0);
+    const ctaBtnHtml = unpricedCount > 0
+        ? `<button type="button" id="usageConclCtaBtn" data-cta-mode="price" class="cal-export-btn">${biHtml(`Price ${unpricedCount} Unpriced ${unpricedCount === 1 ? 'Model' : 'Models'} →`, `补齐 ${unpricedCount} 个模型单价 →`)}</button>`
+        : `<button type="button" id="usageConclCtaBtn" data-cta-mode="export_bill" class="cal-export-btn">${biHtml('Export Current Bill (CSV) →', '导出当前账单 (CSV) →')}</button>`;
+
+    return `
+        <div class="cal-heatmap-section" data-cal-heatmap="true" data-rolling-371="true" data-week-cols="${grid.weekColumns}" data-civil-days="371">
+            <div class="cal-heatmap-head">
+                <span class="cal-heatmap-caption">${biHtml('371 Monday-Aligned Local Civil Days', '371 个本地日历日（周一对齐）')} (${grid.activeDaysCount}/371)</span>
+                ${ctaBtnHtml}
+                <div class="cal-hm-legend" role="group" aria-label="${esc(bi('Activity scale from Less to More', '活动量由少到多图例'))}"${legendTip}>
+                    <span class="cal-hm-legend-text">${biHtml('Less', '少')}</span>
+                    ${legendSwatches}
+                    <span class="cal-hm-legend-text">${biHtml('More', '多')}</span>
+                </div>
+            </div>
+            <div class="cal-heatmap-scroll" id="usageHeatmapScroller" tabindex="0" role="region" aria-label="${esc(bi('371-day Monday-aligned activity heatmap', '371 天周一对齐活动热力图'))}">
+                <div class="cal-heatmap-inner">
+                    <div class="cal-hm-months" style="--cal-hm-weeks:${grid.weekColumns}">
+                        ${monthLabels.join('')}
+                    </div>
+                    <div class="cal-hm-body">
+                        <div class="cal-hm-days">${weekdayAxisHtml}</div>
+                        <div class="cal-hm-grid">${colHtmlList.join('')}</div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+}
 
 /**
  * Build structured JSON, CSV & Markdown exports for the active Calendar filters & date range.
@@ -891,16 +1298,7 @@ export function buildCalendarExportData(
         subscription: options.subscription ?? null,
     };
 
-    const resolvedCapSummary: QuotaCapUiSummary | null = options.quotaCapSummary !== undefined
-        ? options.quotaCapSummary
-        : (options.quotaCapEstimator !== undefined && options.quotaCapEstimator !== null
-            ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
-                account: options.account,
-                displayCurrency: options.currency ?? 'USD',
-                privacyMask: options.privacyMasked,
-                language: options.language,
-            })
-            : null);
+    const resolvedCapSummary = calendarQuotaCaps(options);
 
     let json = buildCalendarExportJson(rows, meta);
     let markdown = buildCalendarExportMarkdown(rows, meta);
@@ -959,7 +1357,7 @@ export function buildCalendarExportData(
         rows,
         meta,
         json,
-        csv: buildCalendarExportCsv(rows, meta),
+        csv: buildSafeUsageExportCsv(rows, meta),
         markdown,
     };
 }
@@ -1043,18 +1441,34 @@ export function buildCalendarTabContent(
 
     if (periodMode === 'daily') {
         if (viewMode !== 'monthGrid') {
-            vizParts.push(buildHeatmapSection(
-                filteredDays,
-                todayDateOrMonthAnchor(filteredDays, currentYear, currentMonth, nowDate),
-                heatmapWeeks,
-                metricMode,
-                currency,
-                selectedDate,
-                todayKey,
-                lang,
-                bi,
-                biHtml,
-            ));
+            if (options.rolling371) {
+                vizParts.push(buildRolling371HeatmapSectionHtml(
+                    filteredDays,
+                    todayDateOrMonthAnchor(filteredDays, currentYear, currentMonth, nowDate),
+                    {
+                        metric: options.heatmapMetric ?? (metricMode === 'cost' ? 'cost' : 'tokens'),
+                        currency,
+                        selectedDate,
+                        todayKey,
+                        language: lang,
+                        a11yPatternOverlay: options.a11yPatternOverlay,
+                        unpricedModelCount: options.unpricedModelCount,
+                    },
+                ));
+            } else {
+                vizParts.push(buildHeatmapSection(
+                    filteredDays,
+                    todayDateOrMonthAnchor(filteredDays, currentYear, currentMonth, nowDate),
+                    heatmapWeeks,
+                    metricMode,
+                    currency,
+                    selectedDate,
+                    todayKey,
+                    lang,
+                    bi,
+                    biHtml,
+                ));
+            }
         }
         if (viewMode !== 'heatmap') {
             vizParts.push(buildMonthGridSection(
@@ -1080,16 +1494,7 @@ export function buildCalendarTabContent(
     }
 
     // Range Summary Footer (with active day avg, calendar daily avg, streak & collapsible Plan ROI + Quota Caps)
-    const resolvedCapSummary: QuotaCapUiSummary | null = options.quotaCapSummary !== undefined
-        ? options.quotaCapSummary
-        : (options.quotaCapEstimator !== undefined && options.quotaCapEstimator !== null
-            ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
-                account: options.account,
-                displayCurrency: currency,
-                privacyMask: options.privacyMasked,
-                language: lang,
-            })
-            : null);
+    const resolvedCapSummary = calendarQuotaCaps(options);
     vizParts.push(buildRangeSummaryFooter(
         range.days,
         range.spanDays,
@@ -1608,9 +2013,9 @@ function buildHeatmapSection(
     const legendTip = calRichTipAttrs(
         'cal-hm-legend',
         '5-Level Relative Intensity Scale',
-        '5 档相对强度色阶',
-        'Each square\'s shade is scaled relative to the highest-activity day in the visible heatmap window.',
-        '每个方格的颜色深浅按当前可见热力图窗口内的最高峰值日做相对分档。',
+        '5 档相对强度刻度',
+        'Each square\'s level (0–4) is scaled relative to the highest-activity day in the visible heatmap window from Less to More.',
+        '每个方格的档位（0–4）按当前可见热力图窗口内的最高峰值日由少到多做相对分档。',
         bi,
         '0 = none · 1 = <20% · 2 = 20–44% · 3 = 45–74% · 4 = ≥75% of peak.',
         '0 档 = 无 · 1 档 = <20% · 2 档 = 20–44% · 3 档 = 45–74% · 4 档 = ≥75% 峰值。',
@@ -1618,7 +2023,8 @@ function buildHeatmapSection(
 
     const dayAxisLabels = [0, 2, 4].map(idx => {
         const label = lang === 'zh' ? DAY_HEADERS_ZH[idx] : DAY_HEADERS_EN[idx];
-        return `<span class="cal-hm-day-label" style="grid-row:${idx + 1}">${esc(label)}</span>`;
+        const fullWeekday = bi(FULL_WEEKDAYS_EN[idx], FULL_WEEKDAYS_ZH[idx]);
+        return `<span class="cal-hm-day-label" aria-label="${esc(fullWeekday)}" style="grid-row:${idx + 1}">${esc(label)}</span>`;
     }).join('');
 
     return `
@@ -2725,7 +3131,8 @@ function buildCyclesDetailsHtml(
         const retryTag = safeCycleRetries > 0
             ? `<span class="cal-chip cal-chip-errors">${esc(String(safeCycleRetries))} ${biHtml('retries', '重试')}</span>`
             : '';
-        const triggerList = c.triggeredBy && c.triggeredBy.length > 0 ? c.triggeredBy.slice(0, 2).join(', ') : '';
+        const triggers = c.triggeredBy?.slice(0, 2) ?? [];
+        const triggerList = (privacyMasked ? triggers.map(maskAccountText) : triggers).join(', ');
         const triggerTip = triggerList ? calRichTipAttrs(
             `cal-cycle-reset-${dateStr}-${idx}`,
             'Cycle Settlement Trigger',

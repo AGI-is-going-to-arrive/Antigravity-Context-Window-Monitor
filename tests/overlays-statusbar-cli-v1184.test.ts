@@ -698,8 +698,8 @@ describe('[v1.18.4] 1. App CDP Overlays (cdp-overlay-types & cdp-overlay-main)',
         const topHost = dom.getTopBarHost()!;
         expect(topHost).not.toBeNull();
         const pills = findElements(topHost.shadowRoot, el => el.classList.contains('acm-bar-pill'));
-        // 4 telemetry pills (quota, context, speed, total) + 1 hidden overflow pill
-        expect(pills).toHaveLength(5);
+        // 4 telemetry pills (quota, context, speed, total) + 1 hidden parallel-team pill + 1 hidden overflow pill
+        expect(pills).toHaveLength(6);
         const visiblePrimaryPills = pills.filter(p => !p.classList.contains('is-hidden'));
         expect(visiblePrimaryPills).toHaveLength(4);
 

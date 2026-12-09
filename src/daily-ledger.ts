@@ -1129,6 +1129,8 @@ export class DailyLedger {
     #unclaimedLegacyExecCalls = new Map<string, LedgerRecordedCall[]>();
     /** Unclaimed pre-v1.18.4 bare `exec`-only ID counts from settled entries lacking `settledCalls` */
     #unclaimedLegacyExecCounts = new Map<string, number>();
+    /** Staged near-midnight NTP clock-rollback retry queue (`0 < callTsMs - nowMs <= 15m`) */
+    #pendingClockSkewCalls = new Map<string, { entry: LedgerCallEntry; defaultSurface: UsageSurface }>();
 
     constructor(dateKey?: string, surface?: UsageSurface) {
         this.#dateKey = dateKey || toLocalDateKey();
@@ -1272,11 +1274,33 @@ export class DailyLedger {
         const dayStartMs = dateKeyToStartOfDayMs(this.#dateKey);
         const nextDayStartMs = dateKeyToNextDayStartMs(this.#dateKey);
         const nowMs = Date.now();
+        const MAX_CLOCK_SKEW_RETRY_MS = 15 * 60 * 1000;
         const isWithinLateWindow = (callMs: number, callDateKey: string): boolean => {
             if (!callDateKey || callDateKey >= this.#dateKey) { return false; }
             const refMs = Math.max(nowMs, dayStartMs);
             return (refMs - callMs) <= LATE_CROSS_MIDNIGHT_WINDOW_MS;
         };
+
+        // Reconcile any previously staged NTP clock-rollback calls whose timestamp has now arrived
+        if (!isStaleWaitingForRollover && this.#pendingClockSkewCalls.size > 0) {
+            for (const [skewKey, queued] of [...this.#pendingClockSkewCalls.entries()]) {
+                const qMs = queued.entry.call.createdAt ? Date.parse(queued.entry.call.createdAt) : Number.NaN;
+                if (Number.isNaN(qMs)) {
+                    this.#pendingClockSkewCalls.delete(skewKey);
+                    continue;
+                }
+                if (dayStartMs > 0 && qMs >= dayStartMs && (nextDayStartMs <= 0 || qMs < nextDayStartMs)) {
+                    this.#pendingClockSkewCalls.delete(skewKey);
+                    this.#recordIntoAccountMap(this.#accounts, this.#dateKey, queued.entry, queued.defaultSurface, false);
+                } else if (dayStartMs > 0 && qMs < dayStartMs) {
+                    const qDateKey = toLocalDateKey(new Date(qMs));
+                    this.#pendingClockSkewCalls.delete(skewKey);
+                    if (isWithinLateWindow(qMs, qDateKey)) {
+                        this.#recordIntoLateDay(qDateKey, queued.entry, queued.defaultSurface);
+                    }
+                }
+            }
+        }
 
         for (const entry of entries) {
             const call = entry.call;
@@ -1315,7 +1339,16 @@ export class DailyLedger {
 
             if (dayStartMs > 0 && hasValidTs) {
                 if (nextDayStartMs > 0 && callMs >= nextDayStartMs) {
-                    statuses.push('rejected_terminal');
+                    const skewMs = callMs - nowMs;
+                    if (skewMs > 0 && skewMs <= MAX_CLOCK_SKEW_RETRY_MS) {
+                        const canonKey = canonicalLogicalCallId(entry.dedupKey || '');
+                        if (canonKey) {
+                            this.#pendingClockSkewCalls.set(canonKey, { entry, defaultSurface: fallbackSurface });
+                        }
+                        statuses.push('retryable');
+                    } else {
+                        statuses.push('rejected_terminal');
+                    }
                     continue;
                 }
                 if (callMs < dayStartMs) {
@@ -1361,6 +1394,24 @@ export class DailyLedger {
      */
     recordCalls(entries: LedgerCallEntry[], defaultSurface?: UsageSurface): number {
         return this.recordCallsDetailed(entries, defaultSurface).added;
+    }
+
+    /** Inspect staged near-midnight NTP clock-rollback calls awaiting clock catch-up / midnight rollover. */
+    get pendingClockSkewCalls(): ReadonlyArray<LedgerCallEntry> {
+        return [...this.#pendingClockSkewCalls.values()].map(item => item.entry);
+    }
+
+    /** Reconcile any staged NTP clock-rollback calls once system time catches up or dateKey rolls over. */
+    reconcilePendingClockSkewCalls(): number {
+        if (this.#pendingClockSkewCalls.size === 0) { return 0; }
+        const staged = [...this.#pendingClockSkewCalls.values()];
+        this.#pendingClockSkewCalls.clear();
+        let settledCount = 0;
+        for (const { entry, defaultSurface } of staged) {
+            const res = this.recordCallsDetailed([entry], defaultSurface);
+            settledCount += res.added;
+        }
+        return settledCount;
     }
 
     #recordIntoLateDay(
