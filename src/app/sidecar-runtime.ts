@@ -19,17 +19,25 @@ import { fileURLToPath } from 'url';
 import { currentAICredits } from '../account-credits';
 import { SwarmMemberInventory } from '../core/swarm-member-inventory';
 import { backendPollBreaker, forgetPollBackend, registerPollBackend } from '../core/poll-coordinator';
+import type { RequestHistory } from '../core/request-history';
 import { maskQuotaCapOutput, maskQuotaChipOutput } from '../core/privacy-mask';
+import {
+    buildDisplayMetadata, resolveDisplayPolicy, withDisplayMetadata,
+    type DisplayMetadata, type DisplayScope,
+} from '../core/display-identity';
 import {
     actionSubject,
     computeSnapshotRepresentationKey,
     isSidecarSubject,
     projectionWindowId,
     snapshotDimensions,
+    type SidecarSubject,
     type SnapshotDimensions,
 } from './sidecar-types';
 import { ActivityTracker, type ActivitySummary, type ActivityTrackerState, type StepEvent } from '../activity-tracker';
 import type { AccountSnapshot, ResetPool } from '../webview-account-popover';
+import { quotaGroupAt } from '../webview-profile-tab';
+import { quotaHealth } from '../client/browser/cdp-overlay-types';
 import {
     inspectContextFileReadOnly,
     inspectLocalImageTransient,
@@ -191,8 +199,11 @@ import {
 import {
     DEFAULT_APP_SETTINGS,
     DurableState,
+    isPanelAppearanceKey,
+    isPanelAppearanceValue,
     isUpdateAvailableForVersion,
     type AppSettings,
+    type PanelAppearanceSettings,
     type DurableStateCommitReceipt,
     type LastUpdateCheckRecord,
     type StateBucket,
@@ -344,6 +355,7 @@ import {
 import {
     buildMonitorDocumentHtml,
     buildMonitorTabsPayload,
+    type MonitorDocumentBuildParams,
     type MonitorTabId,
 } from '../webview-document';
 import type {
@@ -416,7 +428,7 @@ import {
 
 // ─── Public Contracts ────────────────────────────────────────────────────────
 
-export interface MonitorDocumentSettings {
+export interface MonitorDocumentSettings extends Partial<PanelAppearanceSettings> {
     pollingInterval: number;
     quotaNotificationThreshold: number;
     showContext: boolean;
@@ -437,6 +449,7 @@ export interface MonitorDocumentSettings {
     appShowNativeHudBar?: boolean;
     ideShowNativeHudBar?: boolean;
     nativeHudAutoHideOnOverview?: boolean;
+    showPanelHoverTooltips?: boolean;
     orchestratorPricingMode?: OrchestratorPricingMode;
     displayCurrency?: DisplayCurrencyCode;
     customFxRate?: number | null;
@@ -476,7 +489,7 @@ export interface SidecarStaleState {
     };
 }
 
-export interface MonitorDocumentV1175Extras {
+export interface MonitorDocumentV1175Extras extends Partial<DisplayMetadata> {
     surface?: 'ide' | 'app-sidecar';
     version?: string;
     contextBreakdown?: ContextBreakdownSnapshot | null;
@@ -519,6 +532,7 @@ export interface MonitorDocumentV1175Extras {
     quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
     agyUsageCliStatus?: Partial<AgyUsageCliUiStatus> | null;
     showQuotaValue?: boolean;
+    showPanelHoverTooltips?: boolean;
 }
 
 /**
@@ -528,6 +542,7 @@ export interface MonitorDocumentV1175Extras {
  * so integration across IDE and App surfaces stays seamless.
  */
 export interface SidecarDocumentParams extends MonitorDocumentV1175Extras {
+    historyState?: MonitorDocumentBuildParams['historyState'];
     copyRegister?: 'plain' | 'technical';
     surface: 'app-sidecar';
     version: string;
@@ -810,6 +825,7 @@ const DEFAULT_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     showCacheHit: false,
     showSessionCost: false,
     showQuotaValue: false,
+    showPanelHoverTooltips: true,
     tooltipDensity: 'auto',
     showModelInternalId: false,
     maxRecentSteps: 100,
@@ -1429,6 +1445,25 @@ export function createSidecarRuntimeProvider(
 
     // ── Full-Chain Privacy Mask & Opaque Account Handle Registry (SEC-04) ────
     const privacyMaskedByWindow = new Map<string, boolean>();
+    // The account mask starts on; ordinary local session labels start visible.
+    // Only explicit privacy actions override that default, never a cached client bit.
+    const strictDisplayByWindow = new Map<string, boolean>();
+    let strictDisplayDefault = false;
+    function displayScopeForWindow(
+        viewMode: SidecarViewMode, windowId?: string, authScope?: string, subject?: SidecarSubject, forceStrict = false,
+    ): DisplayScope {
+        return {
+            host: authScope === 'sdk' && viewMode !== 'standalone' ? 'sdk' : 'standalone',
+            windowId, subject, forceStrict,
+            explicitPrivacy: windowId ? strictDisplayByWindow.get(windowId) ?? strictDisplayDefault : true,
+        };
+    }
+    function readPanelHistory(scope: DisplayScope): RequestHistory | undefined {
+        // A bound panel can mask its labels without losing anonymous history. Forced masks stay closed.
+        return !disposed && !options.isRemoteHost && (!options.remoteAuthority || options.remoteAuthority === 'local')
+            && resolveDisplayPolicy({ ...scope, explicitPrivacy: false }) === 'local'
+            ? durableState.getRequestHistory() : undefined;
+    }
     function extractExplicitWindowId(rawWindowId?: unknown): string | undefined {
         return typeof rawWindowId === 'string' && rawWindowId.trim() ? rawWindowId.trim() : undefined;
     }
@@ -1584,7 +1619,7 @@ export function createSidecarRuntimeProvider(
     let unverifiedCliQuotaSummary: UserQuotaSummary | null = null;
 
     const promptCacheTtlTracker = new PromptCacheTtlTracker();
-    const recoveryBriefTracker = new CompactionRecoveryBriefTracker();
+    let recoveryBriefTracker = new CompactionRecoveryBriefTracker();
     recoveryBriefTracker.restoreDismissedKeys(globalState.get<string[]>('dismissedRecoveryBriefKeys', []));
     const diagnosticAliasMap = new DiagnosticAliasMap();
     let lastRecordedCacheTtlCallKey = '';
@@ -1618,6 +1653,7 @@ export function createSidecarRuntimeProvider(
         appShowNativeHudBar: initialAppSettings.appShowNativeHudBar ?? true,
         ideShowNativeHudBar: initialAppSettings.ideShowNativeHudBar ?? false,
         nativeHudAutoHideOnOverview: initialAppSettings.nativeHudAutoHideOnOverview ?? true,
+        showPanelHoverTooltips: initialAppSettings.showPanelHoverTooltips ?? true,
         cdpOverlayFontSize: normalizeCdpOverlayFontSize(globalState.get('cdpOverlayFontSize', 'normal')),
         cdpOverlayHighContrast: Boolean(globalState.get('cdpOverlayHighContrast', false)),
         appOnboardingDismissed: Boolean(initialAppSettings.appOnboardingDismissed),
@@ -1648,7 +1684,7 @@ export function createSidecarRuntimeProvider(
     );
     const suppressHostBrainScanInTests = Boolean(process.env.VITEST) && !hasExplicitBrainScope;
     const swarmMemberInventory = new SwarmMemberInventory();
-    const swarmRegistry = new SwarmTopologyRegistry({
+    const createSwarmRegistry = () => new SwarmTopologyRegistry({
         scope: {
             brainDir: options.brainDir,
             dataDir: options.dataDir,
@@ -1659,6 +1695,7 @@ export function createSidecarRuntimeProvider(
         budgets: options.swarmScanBudgets,
         now: deps.now,
     });
+    let swarmRegistry = createSwarmRegistry();
     const swarmPollScheduler = new SwarmPollScheduler({
         budget: options.swarmPollBudget,
         now: deps.now,
@@ -1752,6 +1789,12 @@ export function createSidecarRuntimeProvider(
     // ── Live Telemetry State ─────────────────────────────────────────────────
     let cachedLsInfo: LSInfo | null = null;
     let currentUsage: ContextUsage | null = null;
+    // A workspace snapshot has no account identity. After a switch only reuse
+    // objects recorded in this account, never mutate the historical store.
+    let accountReadings: WeakSet<ContextUsage> | undefined;
+    function liveReading(reading?: ContextUsage | null): ContextUsage | null {
+        return reading && (!accountReadings || accountReadings.has(reading)) ? reading : null;
+    }
     let allTrajectories: TrajectorySummary[] = [];
     let cachedModelConfigs: ModelConfig[] = [];
     let cachedUserInfo: UserStatusInfo | null = null;
@@ -1839,6 +1882,7 @@ export function createSidecarRuntimeProvider(
     let activityChangeSeq = 0;
     const MAX_SNAPSHOT_CACHE_ENTRIES = 8;
     const snapshotCache = new Map<string, SidecarSnapshotPayload>();
+    let cachedHistory: RequestHistory | undefined;
     let consecutiveFailures = 0;
     let statusPollCount = 0;
     let lsRevalidationCounter = 0;
@@ -2094,6 +2138,7 @@ export function createSidecarRuntimeProvider(
             appShowNativeHudBar: typeof d.appShowNativeHudBar === 'boolean' ? d.appShowNativeHudBar : (typeof d.showNativeHudBar === 'boolean' ? d.showNativeHudBar : DEFAULT_APP_SETTINGS.appShowNativeHudBar),
             ideShowNativeHudBar: typeof d.ideShowNativeHudBar === 'boolean' ? d.ideShowNativeHudBar : DEFAULT_APP_SETTINGS.ideShowNativeHudBar,
             nativeHudAutoHideOnOverview: typeof d.nativeHudAutoHideOnOverview === 'boolean' ? d.nativeHudAutoHideOnOverview : DEFAULT_APP_SETTINGS.nativeHudAutoHideOnOverview,
+            showPanelHoverTooltips: typeof d.showPanelHoverTooltips === 'boolean' ? d.showPanelHoverTooltips : DEFAULT_APP_SETTINGS.showPanelHoverTooltips,
             cdpOverlayFontSize: normalizeCdpOverlayFontSize(d.cdpOverlayFontSize ?? globalState.get<unknown>('cdpOverlayFontSize', 'normal')),
             cdpOverlayHighContrast: typeof d.cdpOverlayHighContrast === 'boolean' ? d.cdpOverlayHighContrast : Boolean(globalState.get<boolean>('cdpOverlayHighContrast', false)),
             appOnboardingDismissed: typeof d.appOnboardingDismissed === 'boolean' ? d.appOnboardingDismissed : Boolean(normalizedBase.appOnboardingDismissed),
@@ -2220,6 +2265,30 @@ export function createSidecarRuntimeProvider(
         }
         bumpStateRevision();
         return true;
+    }
+
+    const runBoundedWait = async (work: Promise<unknown>, capMs: number): Promise<void> => {
+        if (capMs <= 0) { return; }
+        let waitTimer: ReturnType<typeof setTimeout> | null = null;
+        const boundedWait = new Promise<void>((resolve) => {
+            waitTimer = setTimeout(resolve, capMs);
+            if (typeof (waitTimer as { unref?: () => void }).unref === 'function') {
+                (waitTimer as { unref: () => void }).unref();
+            }
+        });
+        try {
+            await Promise.race([work, boundedWait]);
+        } finally {
+            if (waitTimer) { clearTimeout(waitTimer); }
+        }
+    };
+
+    // Wait at the read boundary only. Privacy changes and clears must still
+    // take effect while a concurrent snapshot waits for the writer.
+    function syncPanelState() {
+        syncFromDurableStateIfChanged();
+        const pending = durableState.pendingHistoryPublication();
+        return pending && runBoundedWait(pending, 1_000).then(syncFromDurableStateIfChanged);
     }
 
     // Initial seed restore
@@ -2392,6 +2461,12 @@ export function createSidecarRuntimeProvider(
             void refreshCliUsageCacheAsync(force).catch(() => {});
         }
         return cachedCliDays;
+    }
+
+    function independentCliDays() {
+        return calendarSourceFilter === 'cli' && !disposed && !options.isRemoteHost
+            && (!options.remoteAuthority || options.remoteAuthority === 'local') && cachedCliDays.length
+            ? cachedCliDays : undefined;
     }
 
     function buildCalendarRenderOptions(nowMs = deps.now(), privacyMasked = true): CalendarRenderOptions {
@@ -2595,7 +2670,7 @@ export function createSidecarRuntimeProvider(
         const swarmWorkers = memberIds.map((cid, idx) => {
             const node = lastSwarmTopology.nodesById.get(cid);
             const tr = allTrajectories.find(t => t.cascadeId === cid);
-            const u = monitors.get(obs.windowId)?.store.getSnapshot(cid);
+            const u = liveReading(monitors.get(obs.windowId)?.store.getSnapshot(cid));
             const rawModel = node?.measuredModel || node?.assignedModel || u?.modelDisplayName || u?.model || '';
             const modelShort = rawModel ? normalizeModelDisplayName(rawModel).slice(0, 20) : '—';
             const workerState: 'working' | 'waiting' | 'stopped' | 'killed' | 'error' =
@@ -2633,7 +2708,7 @@ export function createSidecarRuntimeProvider(
             members: group.memberIds.slice(0, 8).map((cid, idx) => {
                 const node = lastSwarmTopology.nodesById.get(cid);
                 const tr = allTrajectories.find(t => t.cascadeId === cid);
-                const u = monitors.get(obs.windowId)?.store.getSnapshot(cid);
+                const u = liveReading(monitors.get(obs.windowId)?.store.getSnapshot(cid));
                 return {
                     name: masked ? (cid === rootId ? 'Root' : `Member #${idx + 1}`) : (node?.memberName || tr?.summary || cid.slice(0, 8)),
                     pct: obs.subjectCascadeId === cid ? obs.primaryPct : (node?.contextPct ?? (u && u.contextLimit > 0 ? Math.round((u.contextUsed / u.contextLimit) * 1000) / 10 : null)),
@@ -2653,7 +2728,8 @@ export function createSidecarRuntimeProvider(
         const newChat = active ? hostNewConversationPending : winState.observedHostFocus?.isNewConversation === true;
         const isPendingNew = Boolean(resolution.hostPending || (newChat && !winState.lockedRootId && !winState.inspectedMemberId));
         const subjectCascadeId = resolution.cascadeId ?? null;
-        const rootCascadeId = resolution.rootCascadeId ?? winState.lockedRootId ?? (subjectCascadeId ? (swarmRegistry.resolveRootId(subjectCascadeId) || subjectCascadeId) : null);
+        const rootCascadeId = !subjectCascadeId && accountReadings ? null
+            : resolution.rootCascadeId ?? winState.lockedRootId ?? (subjectCascadeId ? (swarmRegistry.resolveRootId(subjectCascadeId) || subjectCascadeId) : null);
         const node = subjectCascadeId ? swarmRegistry.getNode(subjectCascadeId) : undefined;
         const subjectKind: ObservationSubjectKind = node && subjectCascadeId && swarmRegistry.isKnownWorkerOrSubagent(subjectCascadeId)
             ? (node.relationshipKind === 'swarm_member' ? 'worker' : 'subagent')
@@ -2749,9 +2825,9 @@ export function createSidecarRuntimeProvider(
         }
         const ownMonitor = monitors.get(windowId);
         if (ownMonitor) {
-            return ownMonitor.store.getSnapshot(subjectId) ?? null;
+            return liveReading(ownMonitor.store.getSnapshot(subjectId));
         }
-        return monitors.get(activeWindowId)?.store.getSnapshot(subjectId)
+        return liveReading(monitors.get(activeWindowId)?.store.getSnapshot(subjectId))
             ?? (currentUsage?.cascadeId === subjectId ? currentUsage : null);
     }
 
@@ -2796,6 +2872,11 @@ export function createSidecarRuntimeProvider(
         const activeId = obs.subjectCascadeId ?? undefined, fresh = obs.isZeroStepFresh;
         const matchedUsage = !fresh && usage && activeId && usage.cascadeId === activeId ? usage : null;
         const matchedTd = active && !fresh && turnDiagnostics && matchedUsage && turnDiagnosticsCascadeId === matchedUsage.cascadeId ? turnDiagnostics : null;
+        // Only the active window owns the live breakdown. Another window may have its own cached reading.
+        const matchedBd = active && !fresh && !resolution.hostPending && activeId && contextBreakdownCascadeId === activeId
+            ? contextBreakdown
+            : null;
+        const compactionCount = matchedBd?.compactionCheckpoints.length || (matchedUsage?.compressionDetected ? 1 : 0);
         const costs = computeLiveCostSnapshot(uiGmSummary, activeId), currencyCfg = buildCurrencyConfig();
         const estCostUsd = obs.sessionCostUsd;
         const estCostFormatted = estCostUsd !== null ? formatCurrencyAmount(estCostUsd, { code: 'USD' }) : '—';
@@ -2900,35 +2981,38 @@ export function createSidecarRuntimeProvider(
                 ? monitorGroups.find(grp => grp.readings.some(r => r.model === activeModelId))
                 : undefined;
             let assignedCurrentSessionPool = false;
-            for (const g of monitorGroups) {
+            for (const raw of monitorGroups) {
+                // A weekly-only CLI fallback may coexist with an independently verified short window.
+                const short = isOverlayUsingUnverifiedCliSummary && raw.weeklyQuota && !raw.fiveHourQuota && raw.pool
+                    && userInfoVerifiedGeneration === modelMetadataGeneration
+                    ? cachedQuotaSummary?.groups.find(row => row.pool === raw.pool)?.fiveHour : null;
+                const g = quotaGroupAt(short?.resetTime && short.resetTime === raw.resetTime && short.remainingFraction === raw.minimum
+                    ? { ...raw, fiveHourQuota: short } : raw, nowMs);
                 const poolKey = g.pool || g.key;
                 const normPoolKey = poolKey.trim().toLowerCase();
                 const capPool = overlayCapSummary.pools[normPoolKey];
                 const isAct = !assignedCurrentSessionPool && Boolean(
                     exactMatchedGroup
-                        ? g === exactMatchedGroup
+                        ? raw === exactMatchedGroup
                         : (activePoolKey && normPoolKey === activePoolKey),
                 );
                 if (isAct) {
                     assignedCurrentSessionPool = true;
                 }
-                const hasVerified5hConfigReading = !hasUnverifiedBackendConfigs && g.minimum !== null && g.readings.length > 0;
-                const hasUnverified5hOverride = isOverlayUsingUnverifiedCliSummary
-                    && typeof g.fiveHourQuota?.remainingFraction === 'number'
-                    && Number.isFinite(g.fiveHourQuota.remainingFraction);
-                // Never pair unverified CLI `%` with a named account's `$` cap/remaining on overlay pills!
-                const allow5hUsd = !isOverlayUsingUnverifiedCliSummary
-                    ? (!isNamedOverlayAccount || !hasUnverifiedBackendConfigs)
-                    : (!hasUnverified5hOverride && hasVerified5hConfigReading);
-                const allow7dUsd = !isOverlayUsingUnverifiedCliSummary;
-                const f5 = g.fiveHourQuota?.remainingFraction ?? g.minimum;
+                const fiveHour = g.fiveHourQuota ?? (g.weeklyQuota ? undefined : { remainingFraction: g.minimum, resetTime: g.resetTime });
+                const f5 = fiveHour?.remainingFraction;
                 const p5 = typeof f5 === 'number' && f5 >= 0 && f5 <= 1 ? f5 * 100 : null;
-                const r5Iso = g.fiveHourQuota?.resetTime ?? g.resetTime ?? undefined;
+                const r5Iso = g.expired5h ? undefined : fiveHour?.resetTime ?? undefined;
                 const r5Cd = r5Iso ? resetCountdown(Date.parse(r5Iso), nowMs) : undefined;
                 const fw = g.weeklyQuota?.remainingFraction ?? null;
                 const pw = typeof fw === 'number' && fw >= 0 && fw <= 1 ? fw * 100 : null;
-                const rwIso = g.weeklyQuota?.resetTime ?? undefined;
+                const rwIso = g.expired7d ? undefined : g.weeklyQuota?.resetTime ?? undefined;
                 const rwCd = rwIso ? resetCountdown(Date.parse(rwIso), nowMs) : undefined;
+                // Never pair an expired, missing or unverified CLI reading with a named account's estimate.
+                const allow5hUsd = p5 !== null && (!isOverlayUsingUnverifiedCliSummary
+                    ? (!isNamedOverlayAccount || !hasUnverifiedBackendConfigs)
+                    : (!raw.fiveHourQuota && !hasUnverifiedBackendConfigs && g.minimum !== null && g.readings.length > 0));
+                const allow7dUsd = pw !== null && !isOverlayUsingUnverifiedCliSummary;
                 const effPct = p5 !== null && pw !== null ? Math.min(p5, pw) : (p5 ?? pw);
                 const wTag = pw !== null && (p5 === null || pw < p5) ? '7d' : (p5 !== null ? '5h' : undefined);
                 if (p5 !== null && (lowest5hPct === null || p5 < lowest5hPct)) {
@@ -2969,7 +3053,7 @@ export function createSidecarRuntimeProvider(
                     poolKey, label: g.label, modelChips: g.members.map(m => m.label).filter(Boolean),
                     remainingPct: p5, windowTag: g.fiveHourQuota ? '5h' : undefined, resetCountdown: r5Cd, resetAtIso: r5Iso,
                     weeklyRemainingPct: pw, weeklyResetCountdown: rwCd, isCurrentSessionModel: isAct,
-                    health: effPct === null ? 'unknown' : effPct <= 20 ? 'danger' : effPct < 50 ? 'warn' : 'good',
+                    health: quotaHealth(effPct === null ? null : 100 - effPct),
                     ...(allow5hUsd && capPool?.fiveHour.projection.isEstimated ? { fiveHourValueText: capPool.fiveHour.valueText } : {}),
                     ...(allow7dUsd && capPool?.weekly.projection.isEstimated ? { weeklyValueText: capPool.weekly.valueText } : {}),
                     ...(allow5hUsd && capPool?.fiveHour.compactChipValueText ? { fiveHourCompactValueText: capPool.fiveHour.compactChipValueText } : {}),
@@ -3008,14 +3092,6 @@ export function createSidecarRuntimeProvider(
                     primaryCompactWindow = '7d';
                     primaryCompactPoolKey = lowest7dPoolKey;
                     primaryCompactValueText = lowest7dAllowUsd ? (lowest7dCapPool?.weekly.compactChipValueText || undefined) : undefined;
-                } else if (sessionQuota5hPct !== null) {
-                    primaryCompactWindow = '5h';
-                    primaryCompactPoolKey = sessionResolvedPoolKey;
-                    primaryCompactValueText = sessionAllow5hUsd ? (sessionCapPool?.fiveHour.compactChipValueText || undefined) : undefined;
-                } else if (lowest5hPct !== null) {
-                    primaryCompactWindow = '5h';
-                    primaryCompactPoolKey = lowest5hPoolKey;
-                    primaryCompactValueText = lowest5hAllowUsd ? (lowest5hCapPool?.fiveHour.compactChipValueText || undefined) : undefined;
                 }
             } else {
                 if (sessionQuota5hPct !== null) {
@@ -3026,14 +3102,6 @@ export function createSidecarRuntimeProvider(
                     primaryCompactWindow = '5h';
                     primaryCompactPoolKey = lowest5hPoolKey;
                     primaryCompactValueText = lowest5hAllowUsd ? (lowest5hCapPool?.fiveHour.compactChipValueText || undefined) : undefined;
-                } else if (sessionQuotaWeeklyPct !== null) {
-                    primaryCompactWindow = '7d';
-                    primaryCompactPoolKey = sessionResolvedPoolKey;
-                    primaryCompactValueText = sessionAllow7dUsd ? (sessionCapPool?.weekly.compactChipValueText || undefined) : undefined;
-                } else if (lowest7dPct !== null) {
-                    primaryCompactWindow = '7d';
-                    primaryCompactPoolKey = lowest7dPoolKey;
-                    primaryCompactValueText = lowest7dAllowUsd ? (lowest7dCapPool?.weekly.compactChipValueText || undefined) : undefined;
                 }
             }
         }
@@ -3070,6 +3138,9 @@ export function createSidecarRuntimeProvider(
         const workerHandles = buildCdpV2WorkerHandles(obs, overlayMasked);
         const outPayload: CdpOverlayPayload & Record<string, unknown> = {
             updatedAt: new Date(nowMs).toISOString(), nextRefreshSec: clamp(settings.pollingInterval, 1, 60), language: overlayDisplayLanguage, theme: 'auto',
+            ...(appSettings.themeMode !== 'auto' ? { effectiveTheme: appSettings.themeMode } : {}),
+            autoThemePair: appSettings.autoThemePair, a11yPatternOverlay: appSettings.a11yPatternOverlay, copyRegister: appSettings.copyRegister,
+            ...(appSettings.showPanelHoverTooltips === false ? { showPanelHoverTooltips: false } : {}),
             privacyMask: overlayMasked, privacyMasked: overlayMasked,
             accountLabel: overlayMasked ? overlayCapSummary.displayAccount : (overlayEmail || null),
             cascadeId: obs.subjectCascadeId, subjectCascadeId: obs.subjectCascadeId, rootCascadeId: obs.rootCascadeId, subjectKind: obs.subjectKind,
@@ -3082,7 +3153,7 @@ export function createSidecarRuntimeProvider(
             speedSampleScope: obs.speedSampleScope, speedCallId: obs.speedCallId, displaySpeedTps: obs.displaySpeedTps, markers: top.markers,
             fontSizePreset, overlayFontSize: fontSizePreset, cdpOverlayFontSize: fontSizePreset,
             highContrast, overlayHighContrast: highContrast, cdpOverlayHighContrast: highContrast,
-            compactionDetected: Boolean(matchedUsage?.compressionDetected), checkpointCompressionDrop: matchedUsage?.checkpointCompressionDrop ?? null,
+            compactionDetected: compactionCount > 0, compactionCount, checkpointCompressionDrop: matchedUsage?.checkpointCompressionDrop ?? null,
             promptCacheTtlState: active ? latestPromptCacheTtl?.ttlEstimateState ?? 'unknown' : 'unknown', swarmSummary: buildCdpSwarmSummary(obs, overlayMasked),
             quotaWindowMode: appSettings.quotaWindowMode ?? '5h', quotaDirectionMode: appSettings.quotaDirectionMode ?? 'remaining',
             showQuotaValue: Boolean(appSettings.showQuotaValue),
@@ -3389,7 +3460,7 @@ export function createSidecarRuntimeProvider(
     }
 
     function resolveDisplayQuotaSummary(accountKey?: string | null): UserQuotaSummary | null {
-        if (accountKey && isInactiveCachedAccount(accountKey)) {
+        if ((hasUnverifiedBackendConfigs && currentAccountEmail) || (accountKey && isInactiveCachedAccount(accountKey))) {
             return null;
         }
         if (lsQuotaSummaryAvailable && cachedQuotaSummary) {
@@ -3674,12 +3745,42 @@ export function createSidecarRuntimeProvider(
     function handleAccountSwitchIfNeeded(newEmail: string): void {
         if (!newEmail) { return; }
         if (currentAccountEmail && currentAccountEmail !== newEmail) {
+            swarmRegistry = createSwarmRegistry();
             advanceAllWindowsBackendEpoch(backendEpoch + 1);
             invalidateLiveModelMetadata();
             baselineExpiredPoolsForAccount(currentAccountEmail);
             baselineExpiredPoolsForAccount(newEmail);
             currentAccountEmail = newEmail;
             gmTracker.setCurrentAccount(newEmail);
+            // Retire live projections before yielding to any new backend read.
+            // Pins, main locks and durable histories remain available.
+            accountReadings = new WeakSet();
+            const dismissed = recoveryBriefTracker.exportDismissedKeys();
+            recoveryBriefTracker = new CompactionRecoveryBriefTracker();
+            recoveryBriefTracker.restoreDismissedKeys(dismissed);
+            for (const handles of activeOverlayHandleStateByWindow.values()) {
+                handles.handleToCascadeId.clear();
+                handles.signature = '';
+            }
+            lastGMSummary = null;
+            lastSwarmTopology = swarmRegistry.getSnapshot();
+            lastSwarmGroupCost = null;
+            lastSwarmPollTick = null;
+            trajectoriesGuard.reset();
+            allTrajectories = [];
+            seenTrajectoryIds.clear();
+            knownSubagentIds.clear();
+            latestNewlyCreatedIds.clear();
+            hasCompletedInitialTrajectoryScan = false;
+            hostConversationId = trackedCascadeId = null;
+            hostConversationSource = null;
+            hostNewConversationPending = false;
+            selectionGeneration++;
+            selectionRevision++;
+            recomputeConversationResolution();
+            clearActiveConversationTelemetry(null, deps.now());
+            monitorStatus = { state: 'connecting' };
+            bumpStateRevision();
         } else if (!currentAccountEmail) {
             modelMetadataGeneration++;
             unverifiedCliQuotaSummary = null;
@@ -3715,7 +3816,7 @@ export function createSidecarRuntimeProvider(
         if (usedIds.size) { for (const p of poolMap.values()) { if (!p.hasUsage && p.modelIds.some(m => usedIds.has(m))) { p.hasUsage = true; } } }
         const resetPools: ResetPool[] = [], allResetTimes: string[] = [];
         for (const [, p] of [...poolMap.entries()].sort((a, b) => comparePoolResetTimes(a[1].resetTime, b[1].resetTime))) {
-            resetPools.push({ resetTime: p.resetTime, modelLabels: p.labels, modelIds: p.modelIds, hasUsage: p.hasUsage, remainingPercent: p.hasUsage && p.minFraction !== null ? Math.round(p.minFraction * 100) : undefined });
+            resetPools.push({ resetTime: p.resetTime, modelLabels: p.labels, modelIds: p.modelIds, hasUsage: p.hasUsage, remainingPercent: p.minFraction === null ? undefined : p.minFraction * 100 });
             if (p.resetTime && !allResetTimes.includes(p.resetTime)) { allResetTimes.push(p.resetTime); }
         }
         for (const [k, s] of accountSnapshots) { if (k !== email && s.isActive) { accountSnapshots.set(k, { ...s, isActive: false }); } }
@@ -3791,13 +3892,22 @@ export function createSidecarRuntimeProvider(
     }
 
     function applyFullUserStatus(fullStatus: FullUserStatus, nowMs: number): boolean {
+        const verifiedEmail = fullStatus.userInfo?.email?.trim() || '';
+        if (!verifiedEmail && currentAccountEmail) {
+            userInfoVerifiedGeneration = -1;
+            hasUnverifiedBackendConfigs = true;
+            cachedModelConfigs = [];
+            cachedQuotaSummary = null;
+            userStatusGuard.recordFailure('Account not verified');
+            return false;
+        }
+        userStatusGuard.recordSuccess(fullStatus, nowMs);
         if (fullStatus.configs.length === 0 && !fullStatus.userInfo) {
             userInfoVerifiedGeneration = -1;
             return false;
         }
         updateModelDisplayNames(fullStatus.configs, { authoritative: true });
         cachedModelConfigs = fullStatus.configs;
-        const verifiedEmail = fullStatus.userInfo?.email?.trim() || '';
         if (fullStatus.userInfo) {
             const cleanUserInfo: UserStatusInfo = { ...fullStatus.userInfo };
             delete cleanUserInfo._rawResponse;
@@ -3833,7 +3943,7 @@ export function createSidecarRuntimeProvider(
         nowMs: number,
         expectedEpoch: number,
         pollRpcCache?: PollRpcCache,
-    ): Promise<boolean> {
+    ): Promise<number> {
         const workspace = captureWorkspace();
         lastStatusAttemptAt = nowMs;
         try {
@@ -3846,23 +3956,26 @@ export function createSidecarRuntimeProvider(
                 )
                 : await deps.fetchFullUserStatus(ls, workspace.signal);
             if (!workspace.current(expectedEpoch)) {
-                return false;
+                return expectedEpoch;
             }
             if (!isFullUserStatusOk(fullStatus)) {
                 const errMsg = ('error' in fullStatus && typeof fullStatus.error === 'string' && fullStatus.error)
                     ? fullStatus.error
                     : 'GetUserStatus returned non-ok status';
                 userStatusGuard.recordFailure(errMsg);
-                return false;
+                return expectedEpoch;
             }
-            userStatusGuard.recordSuccess(fullStatus, nowMs);
             applyFullUserStatus(fullStatus, nowMs);
-            return true;
+            if (backendEpoch !== expectedEpoch && (appSettings.appComposerRingEnabled || appSettings.appTopBarEnabled)) {
+                pushOverlayPayloadAsync(nowMs);
+            }
+            // Only this accepted status may hand its poll into the new account epoch.
+            return backendEpoch;
         } catch (err) {
             if (workspace.current(expectedEpoch)) {
                 userStatusGuard.recordFailure(err);
             }
-            return false;
+            return expectedEpoch;
         }
     }
 
@@ -3895,6 +4008,7 @@ export function createSidecarRuntimeProvider(
                 deps.fetchUserQuotaSummary(ls, workspace.signal),
             ]);
             if (generation !== modelMetadataGeneration || !workspace.current(epoch)) { return; }
+            if (hasUnverifiedBackendConfigs && currentAccountEmail) { return; }
             const gotOrch = orchRes.status === 'fulfilled' && !!orchRes.value;
             const gotQuota = quotaRes.status === 'fulfilled' && !!quotaRes.value;
             lsQuotaSummaryAvailable = gotQuota;
@@ -4217,12 +4331,12 @@ export function createSidecarRuntimeProvider(
         if (fetchingTrackers.has(gmTracker)) { gmTracker = GMTracker.restore(gmTracker.serialize()); }
         if (fetchingActivity === activityTracker) { activityTracker = ActivityTracker.restore(activityTracker.serialize()); }
         clearActiveConversationTelemetry(null, deps.now());
-        currentUsage = monitors.get(activeWindowId)?.store.restore().currentUsage ?? null;
+        currentUsage = liveReading(monitors.get(activeWindowId)?.store.restore().currentUsage);
     }
 
     function resolveWindowState(winState: WindowSelectionState) {
         const active = winState.windowId === activeWindowId;
-        return selectConversation(winState, {
+        const result = selectConversation(winState, {
             trajectories: allTrajectories,
             backendEpoch,
             pinnedId: active ? pinnedConversationId : pinsByWindow.get(winState.windowId),
@@ -4236,6 +4350,10 @@ export function createSidecarRuntimeProvider(
             hostConversationPendingAllowed: !active || (hostConversationSource !== null && hostConversationSource !== 'env'),
             topologyResolveRootId: resolveTopologyRootId,
         });
+        if (accountReadings && !result.resolution.target && result.resolution.lockPendingUnavailable) {
+            return { ...result, resolution: { ...result.resolution, cascadeId: null, rootCascadeId: null } };
+        }
+        return result;
     }
 
     function recomputeConversationResolution(windowId = activeWindowId): ResolvedConversationTarget {
@@ -4482,7 +4600,7 @@ export function createSidecarRuntimeProvider(
             || expectedSelGen !== selectionGeneration;
 
         // 1. ContextUsage (computed into local variable — never mutated mid-await!)
-        const persistedUsage = workspace.binding?.store.getSnapshot(activeTrajectory.cascadeId) ?? null;
+        const persistedUsage = liveReading(workspace.binding?.store.getSnapshot(activeTrajectory.cascadeId));
         // GM and checkpoint payloads can settle after the idle summary stops advancing.
         const cacheAgeMs = rawTelemetryReadAt === null ? Infinity : nowMs - rawTelemetryReadAt;
         const reuseUsage = !force && cacheAgeMs >= 0 && cacheAgeMs < ACTIVE_TELEMETRY_RECHECK_MS;
@@ -4722,9 +4840,11 @@ export function createSidecarRuntimeProvider(
             Boolean(lastResolution.hostPending), hostNewConversationPending,
             currentUsage ? `${currentUsage.cascadeId}:${currentUsage.contextUsed}:${currentUsage.stepCount}:${currentUsage.model}:${currentUsage.modelDisplayName}:${currentUsage.status}:${currentUsage.lastModifiedTime}:${currentUsage.totalOutputTokens}:${currentUsage.totalToolCallOutputTokens}:${currentUsage.contextLimit}:${currentUsage.isEstimated ? 1 : 0}:${currentUsage.compressionDetected ? 1 : 0}:${currentUsage.imageGenStepCount}` : '',
             contextBreakdown?.usedTokens, contextBreakdown?.measurementState, contextBreakdown?.effectiveBudgetTokens, contextBreakdown?.nativeLimitTokens, Boolean(contextBreakdown?.hasDualCap),
+            contextBreakdownCascadeId, contextBreakdown?.compactionCheckpoints.map(cp => [cp.stepIndex, cp.beforeTokens, cp.afterTokens, cp.savedTokens]),
             turnDiagnostics?.totalTurns, turnDiagnostics?.lastTurnCacheHitPct, turnDiagnostics?.sessionCacheHitPct, turnDiagnostics?.lastTurnStartKind,
             isCustomModelActive,
-            allTrajectories.map(tr => `${tr.cascadeId}:${tr.status}:${tr.stepCount}:${tr.summary || ''}:${tr.lastModifiedTime || ''}`),
+            allTrajectories.map(tr => [tr.cascadeId, tr.status, tr.stepCount, tr.summary, tr.lastModifiedTime,
+                tr.workspaceUris, tr.gitRootUri, tr.repositoryName]),
             cachedUserInfo ? `${cachedUserInfo.email}:${cachedUserInfo.name}:${cachedUserInfo.planName}:${cachedUserInfo.userTierName}:${(cachedUserInfo.availableCredits || []).map(c => `${c.creditType}=${c.creditAmount}`).join(',')}` : '',
             selectedAccountKey,
             selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '',
@@ -4764,7 +4884,7 @@ export function createSidecarRuntimeProvider(
                     agySt.lastStatus, agySt.lastErrorMessage ?? '', lastAgyCliAccountVerified, lastAgyCliSource, unverifiedCliQuotaSummary,
                 ];
             })(),
-            appSettings.appShowNativeHudBar, appSettings.nativeHudAutoHideOnOverview, appSettings.cdpOverlayFontSize, appSettings.cdpOverlayHighContrast, Boolean(appSettings.appOnboardingDismissed),
+            appSettings.appShowNativeHudBar, appSettings.nativeHudAutoHideOnOverview, appSettings.showPanelHoverTooltips !== false, appSettings.cdpOverlayFontSize, appSettings.cdpOverlayHighContrast, Boolean(appSettings.appOnboardingDismissed),
             grp ? `${grp.rootId}:${grp.memberIds.length}:${grp.activeMemberIds.length}` : '',
             lastSwarmGroupCost ? `${lastSwarmGroupCost.rootId}:${lastSwarmGroupCost.inclusiveGroupCostUsd.toFixed(6)}:${lastSwarmGroupCost.uniqueCallCount}` : '',
             `${cdp.state}:${cdp.diagnosticCode ?? ''}:${cdp.composerEnabled}:${cdp.topBarEnabled}:${cdp.targetUrl ?? ''}:${cdp.targetTitle ?? ''}:${cdp.discoveredPort ?? ''}:${cdp.portFilePath ?? ''}:${cdp.errorMessage ?? ''}:${cdp.hostHasDebugFlag ?? ''}:${cdp.launcherStatus?.installed ? 1 : 0}:${cdp.launcherStatus?.launcherPath ?? ''}`,
@@ -4835,7 +4955,7 @@ export function createSidecarRuntimeProvider(
                         return;
                     }
                     pollEpoch = backendEpoch;
-                    await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
+                    pollEpoch = await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
                     if (!current()) { return; }
                     await Promise.allSettled([syncCheckpointerLimitsOnce(lsInfo, modelMetadataGeneration), refreshAuxiliaryMetadata(lsInfo, modelMetadataGeneration)]);
                 } else {
@@ -4850,7 +4970,7 @@ export function createSidecarRuntimeProvider(
                                 advanceAllWindowsBackendEpoch(backendEpoch + 1);
                                 pollEpoch = backendEpoch;
                                 invalidateLiveModelMetadata();
-                                await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
+                                pollEpoch = await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
                                 if (!current()) { return; }
                             }
                         } catch { /* keep current LS */ }
@@ -4866,13 +4986,13 @@ export function createSidecarRuntimeProvider(
                         || (nowMs - lastStatusAttemptAt >= minStatusRefreshMs)
                     ) {
                         statusPollCount = 0;
-                        await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
+                        pollEpoch = await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
                         if (!current()) { return; }
                         await Promise.allSettled([syncCheckpointerLimitsOnce(lsInfo, modelMetadataGeneration), refreshAuxiliaryMetadata(lsInfo, modelMetadataGeneration)]);
                     }
                 }
 
-                if (!current()) { return; }
+                if (!current() || (hasUnverifiedBackendConfigs && currentAccountEmail)) { return; }
                 let trajectories: TrajectorySummary[];
                 try {
                     trajectories = await fetchAllTraj(lsInfo, pollEpoch, pollRpcCache);
@@ -4894,8 +5014,8 @@ export function createSidecarRuntimeProvider(
                     lsInfo = rediscovered;
                     advanceAllWindowsBackendEpoch(backendEpoch + 1);
                     pollEpoch = backendEpoch;
-                    await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
-                    if (!current()) { return; }
+                    pollEpoch = await fetchAndApplyUserStatus(lsInfo, nowMs, pollEpoch, pollRpcCache);
+                    if (!current() || (hasUnverifiedBackendConfigs && currentAccountEmail)) { return; }
                     try {
                         trajectories = await fetchAllTraj(lsInfo, pollEpoch, pollRpcCache);
                         if (!current()) { return; }
@@ -4962,52 +5082,54 @@ export function createSidecarRuntimeProvider(
                     selectionRevision++;
                 }
                 const pollSelGen = selectionGeneration;
-                const activeTrajectory = findResolvedTrajectory(resolved);
-                if (resolved.hostPending || !activeTrajectory) {
+                const activeTrajectory = resolved.hostPending ? null : findResolvedTrajectory(resolved);
+                if (!activeTrajectory) {
                     clearActiveConversationTelemetry(resolved.hostPending ? resolved.cascadeId : null, nowMs);
                     if (!resolved.hostPending) {
                         monitorStatus = { state: 'empty' };
                     }
-                    observeAndPersistQuotaCaps(nowMs);
-                    return;
-                }
-
-                // 4. Fetch active conversation context usage, breakdown, turn diagnostics, runways
-                try {
-                    await refreshActiveConversationTelemetry(lsInfo, activeTrajectory, nowMs, pollEpoch, pollSelGen, pollRpcCache, isManualRefresh);
-                } catch {
-                    // An unavailable steps endpoint must not prevent independent GM updates.
-                    if (
-                        current()
-                        && selectionGeneration === pollSelGen
-                        && lastResolution.cascadeId === activeTrajectory.cascadeId
-                    ) {
-                        clearActiveConversationTelemetry(activeTrajectory.cascadeId, nowMs);
+                } else {
+                    // 4. Fetch active conversation context usage, breakdown, turn diagnostics, runways
+                    try {
+                        await refreshActiveConversationTelemetry(lsInfo, activeTrajectory, nowMs, pollEpoch, pollSelGen, pollRpcCache, isManualRefresh);
+                    } catch {
+                        // An unavailable steps endpoint must not prevent independent GM updates.
+                        if (
+                            current()
+                            && selectionGeneration === pollSelGen
+                            && lastResolution.cascadeId === activeTrajectory.cascadeId
+                        ) {
+                            clearActiveConversationTelemetry(activeTrajectory.cascadeId, nowMs);
+                        }
                     }
+
+                    if (!current()) { return; }
+
+                    // 5. Record usage snapshot in MonitorStore (guarded by epoch & selection generation)
+                    if (binding && currentUsage && selectionGeneration === pollSelGen && currentUsage.cascadeId === activeTrajectory.cascadeId && workspaceIds.has(currentUsage.cascadeId)) {
+                        binding.store.record([currentUsage], currentUsage.cascadeId, binding.scope);
+                        const recorded = binding.store.getSnapshot(currentUsage.cascadeId);
+                        if (recorded) { accountReadings?.add(recorded); }
+                    }
+
+                    // Coordinator and inspected members get the first background slots. Leave wire capacity for activity and GM.
+                    try {
+                        await withTrajectoryRequestShare(() => runSwarmSchedulerTick(lsInfo!, trajectories, nowMs, pollEpoch, pollRpcCache));
+                    } catch { /* topology samples are optional */ }
+                    if (!current()) { return; }
                 }
-
-                if (!current()) { return; }
-
-                // 5. Record usage snapshot in MonitorStore (guarded by epoch & selection generation)
-                if (binding && currentUsage && selectionGeneration === pollSelGen && currentUsage.cascadeId === activeTrajectory.cascadeId && workspaceIds.has(currentUsage.cascadeId)) {
-                    binding.store.record([currentUsage], currentUsage.cascadeId, binding.scope);
-                }
-
-                // Coordinator and inspected members get the first background slots. Leave wire capacity for activity and GM.
-                try {
-                    await withTrajectoryRequestShare(() => runSwarmSchedulerTick(lsInfo!, trajectories, nowMs, pollEpoch, pollRpcCache));
-                } catch { /* topology samples are optional */ }
-                if (!current()) { return; }
-                const groupIds = lastSwarmTopology.groupsByRootId.get(lastResolution.rootCascadeId ?? activeTrajectory.cascadeId)?.memberIds ?? [];
-                const telemetryOrder = orderTelemetryPoll(trajectories, [activeTrajectory.cascadeId, lastResolution.rootCascadeId,
+                // Pending focus blanks the context, but other listed conversations can still produce calls.
+                const activeId = activeTrajectory?.cascadeId;
+                const groupIds = lastSwarmTopology.groupsByRootId.get(lastResolution.rootCascadeId ?? activeId ?? '')?.memberIds ?? [];
+                const telemetryOrder = orderTelemetryPoll(trajectories, [activeId, lastResolution.rootCascadeId,
                     ...gmTracker.getUnmeasuredMemberIds(groupIds)], pollCount);
 
                 // 6. Activity + GM + DailyLedger pipeline (non-critical failures isolated; guarded across EVERY await)
                 try {
                     // The roster can discover a large historical transcript. Its
                     // cost comes from lightweight GM; do not replay old activity.
-                    const activityOrder = telemetryOrder.filter(tr => !tr.manifestMember || tr.cascadeId === activeTrajectory.cascadeId);
-                    const activityChanged = await withTrajectoryRequestShare(() => deps.processActivity
+                    const activityOrder = telemetryOrder.filter(tr => !tr.manifestMember || tr.cascadeId === activeId);
+                    const activityChanged = !!activeTrajectory && await withTrajectoryRequestShare(() => deps.processActivity
                         ? deps.processActivity(lsInfo!, activityOrder, workspace.signal)
                         : processTrackedActivity(
                             lsInfo!,
@@ -5025,13 +5147,13 @@ export function createSidecarRuntimeProvider(
                         activityChangeSeq++;
                     }
 
-                    if (isManualRefresh) {
-                        gmTracker.clearErrorBackoff(activeTrajectory.cascadeId);
+                    if (isManualRefresh && activeId) {
+                        gmTracker.clearErrorBackoff(activeId);
                     }
 
                     try {
                         const gmSummary = deps.fetchGM
-                            ? await deps.fetchGM(lsInfo, telemetryOrder, activeTrajectory.cascadeId, workspace.signal)
+                            ? await deps.fetchGM(lsInfo, telemetryOrder, activeId, workspace.signal)
                             : await fetchTrackedGM(
                                 lsInfo,
                                 telemetryOrder.map(tr => ({
@@ -5044,7 +5166,7 @@ export function createSidecarRuntimeProvider(
                                     stepCount: tr.stepCount,
                                     status: tr.status,
                                 })),
-                                activeTrajectory.cascadeId,
+                                activeId,
                                 workspace.signal,
                                 async id => requireGeneratorMetadata(await fetchGmMetaCached(lsInfo!, id, 'manifest-member', pollEpoch, pollRpcCache, workspace.signal)),
                             );
@@ -5075,7 +5197,7 @@ export function createSidecarRuntimeProvider(
                             dailyLedger.normalizeIfStaleEmpty();
                             const enrichedNew = enrichLedgerEntriesForIngestion(newEntries, {
                                 trajectories,
-                                activeCascadeId: activeTrajectory.cascadeId,
+                                activeCascadeId: activeId,
                                 fallbackAuthority: options.remoteAuthority || 'local',
                                 fallbackAccount: cachedUserInfo?.email || currentAccountEmail,
                             });
@@ -5125,8 +5247,8 @@ export function createSidecarRuntimeProvider(
                             activityTracker.injectGMData(lastGMSummary);
                         } catch { /* Non-critical timeline injection failure */ }
                         // Guard active-conversation mutations against mid-poll switch / epoch change
-                        const selectionStillCurrent =
-                            backendEpoch === pollEpoch
+                        const selectionStillCurrent = activeTrajectory !== null
+                            && backendEpoch === pollEpoch
                             && selectionGeneration === pollSelGen
                             && lastResolution.cascadeId === activeTrajectory.cascadeId;
                         if (selectionStillCurrent && currentUsage && currentUsage.cascadeId === activeTrajectory.cascadeId) {
@@ -5275,7 +5397,7 @@ export function createSidecarRuntimeProvider(
     function redactGMConversationDataForPrivacy(conv: GMConversationData): GMConversationData {
         return {
             ...conv,
-            title: redactTextForPrivacy(conv.title || ''),
+            title: '', // Replaced once by the panel-scoped display projection.
             calls: (conv.calls || []).map(redactGMCallForPrivacy),
             checkpointSummaries: redactCheckpoints(conv.checkpointSummaries || [])!,
             ...(Array.isArray(conv.systemContextItems) ? { systemContextItems: redactSysItems(conv.systemContextItems) } : {}),
@@ -5329,11 +5451,11 @@ export function createSidecarRuntimeProvider(
     }
 
     function redactUsageForPrivacy(u: ContextUsage | null): ContextUsage | null {
-        return u ? { ...u, title: redactTextForPrivacy(u.title || ''), repositoryName: u.repositoryName ? '[Redacted Repo]' : '', branchName: u.branchName ? '[Redacted Branch]' : '', gitOriginUrl: '', gitRootUri: '' } : null;
+        return u ? { ...u, title: '', repositoryName: '', branchName: '', gitOriginUrl: '', gitRootUri: '' } : null;
     }
 
     function redactTrajectoryForPrivacy(tr: TrajectorySummary): TrajectorySummary {
-        return { ...tr, summary: redactTextForPrivacy(tr.summary || ''), workspaceUris: (tr.workspaceUris || []).length > 0 ? ['[Redacted Workspace]'] : [], repositoryName: tr.repositoryName ? '[Redacted Repo]' : '', branchName: tr.branchName ? '[Redacted Branch]' : '', gitOriginUrl: '', gitRootUri: '' };
+        return { ...tr, summary: '', workspaceUris: [], trajectoryMetadata: undefined, repositoryName: '', branchName: '', gitOriginUrl: '', gitRootUri: '' };
     }
 
     function getPublishedCdpStatus(): CdpStatus {
@@ -5478,6 +5600,8 @@ export function createSidecarRuntimeProvider(
         langOverride?: Language,
         privacyMaskedOverride?: boolean,
         requestedWindowId?: string,
+        displayScope: DisplayScope = { host: 'standalone' },
+        requestHistory?: RequestHistory,
     ) {
         const lang = langOverride ?? getLanguage();
         const nowMs = deps.now();
@@ -5496,7 +5620,7 @@ export function createSidecarRuntimeProvider(
         const displayBreakdown = active && subjectId && contextBreakdownCascadeId === subjectId ? contextBreakdown : null;
         const displayDiagnostics = active && subjectId && turnDiagnosticsCascadeId === subjectId ? turnDiagnostics : null;
         const displayLock = Boolean(curWin.lockToMainAgent);
-        const options = active ? conversationOptions : buildConversationOptions(allTrajectories, subjectId, curWin.lockedRootId, {
+        const pickerOptions = active ? conversationOptions : buildConversationOptions(allTrajectories, subjectId, curWin.lockedRootId, {
             workspaceUris: windowRoots(winId), knownSubagentIds: getEffectiveKnownSubagentIds(), lang,
         });
         const uiGmSummary = getActiveUiGmSummary();
@@ -5544,8 +5668,8 @@ export function createSidecarRuntimeProvider(
         const outAllTrajectoryUsages = effectivePrivacyMasked ? allTrajectoryUsages.map(u => redactUsageForPrivacy(u)!) : allTrajectoryUsages;
         const outAllTrajectories = effectivePrivacyMasked ? allTrajectories.map(redactTrajectoryForPrivacy) : allTrajectories;
         const outConversationOptions: ConversationOption[] = effectivePrivacyMasked
-            ? options.map(opt => ({ ...opt, title: redactTextForPrivacy(opt.title), workspaceLabel: opt.workspaceLabel ? '[Redacted Workspace]' : '', ...(opt.branchName ? { branchName: '[Redacted Branch]' } : {}) }))
-            : options;
+            ? pickerOptions.map(opt => ({ ...opt, title: '', workspaceLabel: '', branchName: '' }))
+            : pickerOptions;
         const outContextBreakdown = effectivePrivacyMasked ? redactContextBreakdownForPrivacy(displayBreakdown) : displayBreakdown;
         const outGmSummary = effectivePrivacyMasked ? redactGMSummaryForPrivacy(uiGmSummary) : uiGmSummary;
         const outGmFullSummary = effectivePrivacyMasked ? redactGMSummaryForPrivacy(uiGmFullSummary) : uiGmFullSummary;
@@ -5564,9 +5688,27 @@ export function createSidecarRuntimeProvider(
         const outStorageDiag: StorageDiagnostics = effectivePrivacyMasked ? { ...rawStorageDiag, stateFilePath: '[Redacted State Path]' } : rawStorageDiag;
         const rawCdpStatus = getPublishedCdpStatus();
         const outCdpStatus = effectivePrivacyMasked ? redactCdpStatusForPrivacy(rawCdpStatus) : rawCdpStatus;
-        const rawDailyStoreSnap = dailyStore.serialize();
+        const publication = durableState.historyPublication;
+        const archiveState = publication.status === 'blocked' ? 'unavailable'
+            : publication.status === 'pending' ? (publication.generation ? 'unavailable' : 'checking') : undefined;
+        const archive = publication.status === 'ready' ? dailyStore : new DailyStore();
+        const rawDailyStoreSnap = archive.serialize();
+        const display = buildDisplayMetadata({
+            scope: displayScope, secret: privacyHandleSalt, language: lang,
+            fallbackAuthority: options.remoteAuthority ?? undefined,
+            protectedTerms: [activeEmail, currentAccountEmail || '', cachedUserInfo?.name || '', cachedUserInfo?.email || '',
+                ...Object.keys(billingDaysMap), ...[...accountSnapshots.values()].flatMap(s => [s.name || '', s.email])],
+        }, {
+            trajectories: allTrajectories,
+            requestHistory,
+            workspaceUris: windowRoots(winId), activeCascadeId: subjectId,
+            fallbacks: [usage ? [usage] : [], allTrajectoryUsages, Object.values(gmConversations),
+                uiGmFullSummary?.conversations ?? [], uiGmSummary?.conversations ?? [], pickerOptions],
+            active: rawTodayLedgerActive, settled: rawLedgerSettled, archive: rawDailyStoreSnap,
+            ledgerHandle: effectivePrivacyMasked ? opaqueLedgerIdentity : undefined,
+        });
         const outDailyStoreSnap = effectivePrivacyMasked ? redactDailyStoreSnapshotForPrivacy(rawDailyStoreSnap) : rawDailyStoreSnap;
-        const outDailyStore = effectivePrivacyMasked ? buildRedactedDailyStore(outDailyStoreSnap) : dailyStore;
+        const outDailyStore = effectivePrivacyMasked ? buildRedactedDailyStore(outDailyStoreSnap) : archive;
         const outDailyLedger: DailyLedger | { active: LedgerAccountBucket[]; settled: LedgerSettledEntry[] } = effectivePrivacyMasked
             ? { active: todayLedgerActive, settled: ledgerSettled }
             : dailyLedger;
@@ -5585,15 +5727,13 @@ export function createSidecarRuntimeProvider(
                 ...(maskedSwarmGroups ? { swarmGroups: maskedSwarmGroups } : {}),
             }
             : baseCalendarOptions;
+        calendarOptions.archiveState = archiveState;
+        calendarOptions.canExport = !archiveState || (publication.status === 'pending' && !!independentCliDays());
         const fullAppSettings = getFullAppSettings(effectivePrivacyMasked);
         const obs = publishCurrentObservation(nowMs, winId, resolution, usage);
-        const maskLabel = (raw: string | null) => raw ? (effectivePrivacyMasked ? redactTextForPrivacy(raw) : raw) : null;
-        const inspectedMemberLabel = maskLabel(
-            (curWin.inspectedMemberId && (lastSwarmTopology.nodesById.get(curWin.inspectedMemberId)?.memberName || allTrajectories.find(tr => tr.cascadeId === curWin.inspectedMemberId)?.summary || curWin.inspectedMemberId.slice(0, 8))) || null,
-        );
-        const retargetOfferTitle = maskLabel(
-            (curWin.retargetOfferId && (allTrajectories.find(tr => tr.cascadeId === curWin.retargetOfferId)?.summary || curWin.retargetOfferId.slice(0, 8))) || null,
-        );
+        const sessionLabel = (id?: string | null) => id ? display.displayIdentities.get(id)?.sessionLabel ?? null : null;
+        const inspectedMemberLabel = sessionLabel(curWin.inspectedMemberId);
+        const retargetOfferTitle = sessionLabel(curWin.retargetOfferId);
 
         const outWeeklyQuotaRunways: Record<string, WeeklyQuotaRunwayEstimate> = effectivePrivacyMasked
             ? Object.fromEntries(
@@ -5643,12 +5783,14 @@ export function createSidecarRuntimeProvider(
             ? sanitizeQuotaSummaryForPrivacy(rawDisplayQuotaSummary, redactTextForPrivacy)
             : rawDisplayQuotaSummary;
         const extras: MonitorDocumentV1175Extras = {
+            ...display,
             surface: 'app-sidecar',
             version,
             globalRules: outGlobalRules,
             quotaCapSummary,
             agyUsageCliStatus,
             showQuotaValue,
+            showPanelHoverTooltips: appSettings.showPanelHoverTooltips !== false,
             contextBreakdown: outContextBreakdown,
             turnDiagnostics: displayDiagnostics,
             quotaRunways: outQuotaRunways,
@@ -5685,11 +5827,11 @@ export function createSidecarRuntimeProvider(
                 lineage: undefined,
                 nodesById: new Map([...lastSwarmTopology.nodesById].map(([id, node]) => [id, {
                     ...node, workspaceDisplay: undefined, conflictDetails: undefined,
-                    memberName: node.memberName && redactTextForPrivacy(node.memberName),
+                    memberName: display.displayPolicy === 'strict' ? sessionLabel(id) ?? undefined : node.memberName && redactTextForPrivacy(node.memberName),
                     assignedRole: node.assignedRole && redactTextForPrivacy(node.assignedRole),
                 }])),
                 groupsByRootId: new Map([...lastSwarmTopology.groupsByRootId].map(([id, group]) => [id, {
-                    ...group, title: group.title && redactTextForPrivacy(group.title),
+                    ...group, title: sessionLabel(id) ?? undefined,
                 }])),
                 anomalies: lastSwarmTopology.anomalies.map(a => ({ ...a, detail: a.kind })),
             } : lastSwarmTopology,
@@ -5700,6 +5842,8 @@ export function createSidecarRuntimeProvider(
         const outOrchSettings = isInactiveSelected ? null : cachedOrchestratorSettings;
         const params: SidecarDocumentParams = {
             ...extras,
+            historyState: requestHistory ? archiveState : 'unavailable',
+            copyRegister: appSettings.copyRegister,
             surface: 'app-sidecar',
             version,
             viewMode, language: lang, lastUpdatedTime,
@@ -5724,7 +5868,10 @@ export function createSidecarRuntimeProvider(
             modelDNA: persistedModelDNA, isPaused, paused: isPaused,
             backendStatus: displayStatus, monitorStatus: displayStatus, now: nowMs, extras,
         };
-        return { params, resolution };
+        const projected = withDisplayMetadata(params, display);
+        extras.conversationOptions = projected.conversationOptions;
+        extras.calendarOptions = projected.calendarOptions;
+        return { params: projected, resolution };
     }
 
     function renderDocumentHtml(params: SidecarDocumentParams): string {
@@ -5796,7 +5943,7 @@ export function createSidecarRuntimeProvider(
         const reportAcct = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '';
         const report = formatContextTextReport({
             snapshot,
-            title: rawTitle ? (effectiveMasked ? redactTextForPrivacy(rawTitle) : rawTitle) : undefined,
+            title: effectiveMasked ? undefined : rawTitle,
             workspacePath: rawWs
                 ? (effectiveMasked ? '[Redacted Workspace]' : rawWs)
                 : undefined,
@@ -5877,7 +6024,7 @@ export function createSidecarRuntimeProvider(
         viewMode: SidecarViewMode,
         langOverride?: Language,
         useCache = false,
-        snapshotOpts?: SidecarSnapshotQuery,
+        snapshotOpts?: SidecarSnapshotQuery & { forceStrictDisplay?: boolean },
     ): SidecarSnapshotPayload {
         const prevLang = getLanguage();
         const effectiveLang = (langOverride && isLanguage(langOverride)) ? langOverride : prevLang;
@@ -5887,17 +6034,28 @@ export function createSidecarRuntimeProvider(
             ? snapshotOpts.privacyMasked
             : isPrivacyMaskedForWindow(explicitWinId);
         const effectiveAuthScope = (snapshotOpts?.authScope || 'default').trim() || 'default';
+        const displayScope = displayScopeForWindow(viewMode, explicitWinId, effectiveAuthScope,
+            snapshotOpts?.subject, snapshotOpts?.forceStrictDisplay);
+        const displayPolicy = resolveDisplayPolicy(displayScope);
         const effectiveIncludeHtml = Boolean(snapshotOpts?.includeHtml);
         const effectiveIncludeTabs = snapshotOpts?.includeTabs !== false;
+        const history = effectiveIncludeHtml || effectiveIncludeTabs ? readPanelHistory(displayScope) : undefined;
+        const cachePrefix = displayPolicy + ':' + (displayScope.forceStrict ? 'forced:' : history ? 'bound:' : '')
+            + durableState.historyPublication.status;
+        // Canonical calls can change independently of the live poll and its data revision.
+        if (history && history !== cachedHistory) {
+            snapshotCache.clear();
+            cachedHistory = history;
+        }
         const effectivePollIntervalMs = computeNextPollDelayMs();
         const windowSelectionRevision = effectiveWindowId === activeWindowId ? selectionRevision : getOrCreateWindowSelectionState(effectiveWindowId).selectionRevision;
         const dimensions: SnapshotDimensions | undefined = isSidecarSubject(snapshotOpts?.subject) ? {
             stateRevision, dataRevision, selectionRevision: windowSelectionRevision, selectedAccountKey: selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '',
             authScope: effectiveAuthScope, subject: snapshotOpts.subject, viewMode, includeTabs: effectiveIncludeTabs,
-            includeHtml: effectiveIncludeHtml, privacyMasked: effectivePrivacyMasked, language: effectiveLang,
-            copyRegister: snapshotOpts.copyRegister ?? 'plain', effectivePollIntervalMs,
+            includeHtml: effectiveIncludeHtml, privacyMasked: effectivePrivacyMasked, displayPolicy, language: effectiveLang,
+            copyRegister: snapshotOpts.copyRegister === 'technical' ? 'technical' : appSettings.copyRegister, effectivePollIntervalMs,
         } : undefined;
-        let cacheKey = dimensions && computeSnapshotRepresentationKey(dimensions);
+        let cacheKey = dimensions && cachePrefix + computeSnapshotRepresentationKey(dimensions);
 
         const cachedPayload = useCache && cacheKey ? snapshotCache.get(cacheKey) : undefined;
         if (cachedPayload && cacheKey) {
@@ -5920,12 +6078,12 @@ export function createSidecarRuntimeProvider(
             setLanguageInMemory(langOverride);
         }
         try {
-            const { params: docParams, resolution } = buildDocumentParams(viewMode, langOverride, effectivePrivacyMasked, effectiveWindowId);
+            const { params: docParams, resolution } = buildDocumentParams(viewMode, langOverride, effectivePrivacyMasked, effectiveWindowId, displayScope, history);
             if (dimensions && dimensions.dataRevision !== dataRevision) {
                 dimensions.dataRevision = dataRevision;
-                cacheKey = computeSnapshotRepresentationKey(dimensions);
+                cacheKey = cachePrefix + computeSnapshotRepresentationKey(dimensions);
             }
-            docParams.copyRegister = dimensions?.copyRegister ?? 'plain';
+            docParams.copyRegister = dimensions?.copyRegister ?? appSettings.copyRegister;
             const outConvOpts = docParams.conversationOptions || [];
             const conversations: SidecarConversationOption[] = outConvOpts.map(opt => ({
                 id: opt.cascadeId,
@@ -5937,6 +6095,7 @@ export function createSidecarRuntimeProvider(
             }));
 
             const dataSigHash = crypto.createHash('sha256')
+                .update(cachePrefix)
                 .update(computeDataSignature())
                 .update(`|${viewMode}|${effectiveLang}|${effectivePrivacyMasked ? 1 : 0}|${effectiveAuthScope}|${effectiveWindowId}|${effectiveIncludeHtml ? 1 : 0}|${dataRevision}|${windowSelectionRevision}`)
                 .digest('hex')
@@ -5950,6 +6109,8 @@ export function createSidecarRuntimeProvider(
                 language: docParams.language,
                 paused: isPaused,
                 privacyMasked: effectivePrivacyMasked,
+                displayPolicy,
+                displayLocalAvailable: docParams.displayLocalAvailable,
                 isStale: docParams.staleState?.isStale ?? false,
                 staleState: docParams.staleState ?? null,
                 activeConversationId: docParams.activeConversationId ?? null,
@@ -6145,6 +6306,7 @@ export function createSidecarRuntimeProvider(
             lockToMainAgent,
             subscriptionPlan,
             nativeHudAutoHideOnOverview: Boolean(appSettings.nativeHudAutoHideOnOverview),
+            showPanelHoverTooltips: appSettings.showPanelHoverTooltips !== false,
             customFxCurrency: appSettings.customFxCurrency ?? null,
             languagePreference: appSettings.languagePreference ?? 'auto',
             contextPctBasis: appSettings.contextPctBasis ?? 'compaction',
@@ -6207,6 +6369,11 @@ export function createSidecarRuntimeProvider(
     } {
         const sRec = settings as unknown as Record<string, unknown>;
         const aRec = appSettings as unknown as Record<string, unknown>;
+        if (isPanelAppearanceKey(key)) {
+            if (!isPanelAppearanceValue(key, value)) { return { ok: false, normalizedKey: key, error: `Invalid ${key}` }; }
+            sRec[key] = aRec[key] = value;
+            return { ok: true, normalizedKey: key, patch: { [key]: value } };
+        }
         if ((key === 'pollingInterval' || key === 'quotaNotificationThreshold' || key === 'calendarRetentionDays') && SETTINGS_INT_BOUNDS[key]) {
             const n = Number(value);
             if (!Number.isFinite(n)) { return { ok: false, normalizedKey: key, error: `Invalid ${key}` }; }
@@ -6223,6 +6390,11 @@ export function createSidecarRuntimeProvider(
             }
             sRec[key] = aRec[key] = value;
             return { ok: true, normalizedKey: key, patch: { [key]: value } };
+        }
+        if (key === 'showPanelHoverTooltips') {
+            if (typeof value !== 'boolean') { return { ok: false, normalizedKey: key, error: `Expected boolean for ${key}` }; }
+            settings.showPanelHoverTooltips = appSettings.showPanelHoverTooltips = value;
+            return { ok: true, normalizedKey: key, patch: { showPanelHoverTooltips: value } };
         }
         if (key === 'showModelInternalId' || key === 'ideShowNativeHudBar' || key === 'nativeHudAutoHideOnOverview' || key === 'autoCheckUpdates' || key === 'appOnboardingDismissed' || key === 'showQuotaValue') {
             const b = Boolean(value);
@@ -6443,6 +6615,10 @@ export function createSidecarRuntimeProvider(
         }
         if (pOrch) { await pOrch; }
         if (pPrice) { await pPrice; }
+        // Display preferences do not change the measured observation, but do change rendered tabs and ETags.
+        if (appliedKeys.some(key => isPanelAppearanceKey(key) || key === 'showPanelHoverTooltips')) {
+            bumpStateRevision();
+        }
         publishCurrentObservation(deps.now());
         if (anyOverlayChanged) {
             const p = syncOverlayTogglesIfChanged();
@@ -6463,21 +6639,6 @@ export function createSidecarRuntimeProvider(
         markClientActivity(false);
         syncFromDurableStateIfChanged();
         const renderStartMs = Date.now();
-        const runBoundedWait = async (work: Promise<void>, capMs: number): Promise<void> => {
-            if (capMs <= 0) { return; }
-            let waitTimer: ReturnType<typeof setTimeout> | null = null;
-            const boundedWait = new Promise<void>((resolve) => {
-                waitTimer = setTimeout(resolve, capMs);
-                if (typeof (waitTimer as { unref?: () => void }).unref === 'function') {
-                    (waitTimer as { unref: () => void }).unref();
-                }
-            });
-            try {
-                await Promise.race([work, boundedWait]);
-            } finally {
-                if (waitTimer) { clearTimeout(waitTimer); }
-            }
-        };
         if (pollCount === 0 && options.autoStart !== false) {
             const initialPoll = runPollCycle(false, ctx.authScope === 'sdk' && ctx.windowId === activeWindowId).catch((err) => {
                 log(`[sidecar-runtime] Initial renderHtml poll failed gracefully: ${err instanceof Error ? err.message : String(err)}`);
@@ -6492,17 +6653,20 @@ export function createSidecarRuntimeProvider(
             const syncWork = syncActiveTelemetryForResolved(recomputeConversationResolution(), backendEpoch, selectionGeneration, { clearIfNoTarget: false }).catch(() => {});
             await runBoundedWait(syncWork, remainingBudgetMs);
         }
+        await syncPanelState();
         const prevLang = getLanguage();
         const langOverride = ctx.lang && isLanguage(ctx.lang) ? ctx.lang : undefined;
         if (langOverride && langOverride !== prevLang) {
             setLanguageInMemory(langOverride);
         }
         try {
+            const scope = displayScopeForWindow(ctx.viewMode, ctx.windowId, ctx.authScope, ctx.subject, ctx.privacyMasked === true);
             const { params } = buildDocumentParams(
                 ctx.viewMode,
                 langOverride,
                 typeof ctx.privacyMasked === 'boolean' ? ctx.privacyMasked : undefined,
                 ctx.windowId,
+                scope, readPanelHistory(scope),
             );
             return renderDocumentHtml(params);
         } finally {
@@ -6521,7 +6685,7 @@ export function createSidecarRuntimeProvider(
         },
     ): Promise<SidecarSnapshotPayload> {
         if (!isSidecarSubject(query.subject)) { throw new Error('Verified panel session required'); }
-        syncFromDurableStateIfChanged();
+        await syncPanelState();
         // GET /api/snapshot is strictly read-only: ignore focus/workspace/pin/lock fields
         if (query.userActive === true) {
             markClientActivity(true);
@@ -6538,6 +6702,7 @@ export function createSidecarRuntimeProvider(
             windowId: projectionWindowId(query.subject),
             authScope: typeof query.authScope === 'string' ? query.authScope : undefined,
             privacyMasked: query.privacyMasked === true ? true : undefined,
+            forceStrictDisplay: query.privacyMasked === true,
         });
     }
 
@@ -6652,6 +6817,7 @@ export function createSidecarRuntimeProvider(
                         pushOverlayPayloadAsync();
                     }
                 } else if (winId !== activeWindowId) { recomputeConversationResolution(winId); }
+                await syncPanelState();
                 const winResolved = getOrCreateWindowSelectionState(winId);
                 return {
                     ok: true,
@@ -6719,6 +6885,16 @@ export function createSidecarRuntimeProvider(
             case 'setPrivacyMask':
             case 'togglePrivacyMask': {
                 const winId = reqWindowId;
+                const requestedPolicy = action.displayPolicy;
+                if (requestedPolicy !== undefined && (action.command !== 'setPrivacyMask' || action.masked !== true
+                    || (requestedPolicy !== 'local' && requestedPolicy !== 'strict'))) {
+                    return fail(400, 'Invalid display policy');
+                }
+                if (requestedPolicy === 'local' && resolveDisplayPolicy({
+                    ...displayScopeForWindow(viewMode, winId, panel?.authScope, panel?.subject), explicitPrivacy: false,
+                }) !== 'local') {
+                    return fail(403, 'A verified local panel is required');
+                }
                 const curWinMasked = isPrivacyMaskedForWindow(winId);
                 let nextMasked: boolean;
                 if (action.command === 'togglePrivacyMask') {
@@ -6737,9 +6913,13 @@ export function createSidecarRuntimeProvider(
                         return { ok: false, statusCode: 400, error: 'windowId is required to disable privacy mask' };
                     }
                     privacyMaskedByWindow.clear();
+                    strictDisplayDefault = true;
+                    strictDisplayByWindow.clear();
                 } else {
                     privacyMaskedByWindow.set(winId, nextMasked);
+                    strictDisplayByWindow.set(winId, requestedPolicy === undefined ? nextMasked : requestedPolicy === 'strict');
                 }
+                const displayPolicy = resolveDisplayPolicy(displayScopeForWindow(viewMode, winId, panel?.authScope, panel?.subject));
                 // Evict ALL cached HTML/snapshots immediately (especially on mask-on so unmasked cache never survives)
                 snapshotCache.clear();
                 dataRevision++;
@@ -6751,9 +6931,11 @@ export function createSidecarRuntimeProvider(
                         ...(winId ? { windowId: winId } : {}),
                         privacyMasked: nextMasked,
                         masked: nextMasked,
+                        displayPolicy,
                     },
                     messages: [{
                         command: 'privacyMaskState',
+                        ...(panel || requestedPolicy !== undefined ? { displayPolicy } : {}),
                         ...(winId ? { windowId: winId } : {}),
                         masked: nextMasked,
                         privacyMasked: nextMasked,
@@ -6768,6 +6950,7 @@ export function createSidecarRuntimeProvider(
 
             case 'refresh': {
                 await runPollCycle(true, verifiedWorkspaceWindow && reqWindowId === activeWindowId, true);
+                await syncPanelState();
                 return {
                     ok: true,
                     result: { refreshed: true, time: lastUpdatedTime },
@@ -6777,6 +6960,7 @@ export function createSidecarRuntimeProvider(
 
             case 'panelReady':
             case 'getSnapshot':
+                await syncPanelState();
                 return {
                     ok: true,
                     snapshot: actionSnapshot(),
@@ -6787,6 +6971,7 @@ export function createSidecarRuntimeProvider(
                 if (!tab) {
                     return { ok: false, statusCode: 400, error: 'Missing tab name' };
                 }
+                await syncPanelState();
                 return {
                     ok: true,
                     result: { tab },
@@ -7948,10 +8133,17 @@ export function createSidecarRuntimeProvider(
             case 'calendarExportMarkdown': {
                 const fmt = action.command === 'calendarExportCsv' ? 'csv' : (action.command === 'calendarExportMarkdown' ? 'markdown' : 'json');
                 const nowMs = deps.now();
+                const reqSrc = action.surfaceFilter ?? action.sourceFilter ?? action.source;
+                const scan = action.cliOnly && reqSrc === 'cli' ? independentCliDays() : undefined;
                 await refreshCliUsageCacheAsync(false);
+                await syncPanelState();
+                const { status } = durableState.historyPublication;
+                const cliOnly = status === 'pending' && scan && scan === independentCliDays();
+                if (((status === 'pending' || action.cliOnly) && !cliOnly) || status === 'blocked') {
+                    return fail(409, tBi('History unavailable. Refresh to retry.', '历史暂不可用，请刷新重试。'));
+                }
                 const liveMasked = getLiveReqMasked();
                 const baseOpts = buildCalendarRenderOptions(nowMs, liveMasked);
-                const reqSrc = action.surfaceFilter ?? action.sourceFilter ?? action.source;
                 const sourceFilter: CalendarSourceFilter = (reqSrc === 'all' || reqSrc === 'app' || reqSrc === 'ide' || reqSrc === 'cli') ? reqSrc : (baseOpts.sourceFilter ?? calendarSourceFilter);
                 const rawStart = String(action.startDate ?? action.rangeStart ?? '').trim();
                 const rawEnd = String(action.endDate ?? action.rangeEnd ?? '').trim();
@@ -7965,14 +8157,15 @@ export function createSidecarRuntimeProvider(
                     const emptyContent = fmt === 'json' ? '[]' : '';
                     return { ok: true, filename, content: emptyContent, mimeType, result: { filename, content: emptyContent, mimeType, rowCount: 0 } };
                 }
-                const exportStore = liveMasked ? buildRedactedDailyStore(redactDailyStoreSnapshotForPrivacy(dailyStore.serialize())) : dailyStore;
+                const exportStore = status !== 'ready' ? undefined
+                    : liveMasked ? buildRedactedDailyStore(redactDailyStoreSnapshotForPrivacy(dailyStore.serialize())) : dailyStore;
                 const mergedOpts: CalendarRenderOptions = {
-                    ...baseOpts, sourceFilter,
+                    ...(cliOnly ? { cliDays: scan, now: nowMs, currency: baseOpts.currency, privacyMasked: liveMasked } : baseOpts), sourceFilter,
                     ...(rawStart ? { rangeStart: rawStart } : {}), ...(rawEnd ? { rangeEnd: rawEnd } : {}),
                     ...(validSelectedDates ? { selectedDates: validSelectedDates } : {}),
                     ...(typeof action.selectedDate === 'string' ? { selectedDate: action.selectedDate.trim() } : {}),
                     ...(action.exportSelectedDateOnly === true ? { exportSelectedDateOnly: true } : {}),
-                    ...(liveMasked ? {
+                    ...(liveMasked && !cliOnly ? {
                         liveLedger: {
                             active: dailyLedger.getTodayActive().map(redactActiveLedgerBucket),
                             settled: dailyLedger.getSettledEntries().map(redactSettledLedgerEntry),

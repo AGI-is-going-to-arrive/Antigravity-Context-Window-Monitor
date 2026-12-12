@@ -654,6 +654,13 @@ export class GMTracker {
             }
 
             const cached = this._cache.get(t.cascadeId);
+            const trajectoryReplaced = !!t.trajectoryId && !!cached?.trajectoryId && cached.trajectoryId !== t.trajectoryId;
+            // Titles come from the trajectory list. A rename need not advance the
+            // step count or revision and must survive the idle/backoff fast paths.
+            // Retire only the stale observation. Keep ledger cursors for prefix
+            // reconciliation once the replacement successfully hydrates.
+            if (trajectoryReplaced) { this._cache.delete(t.cascadeId); }
+            else if (cached) { cached.title = t.title; }
             // Skip IDLE conversations that haven't changed AND already have calls data
             // (or settled at this stepCount after a real fetch during this process lifetime).
             // After restore (calls stripped for storage), cached.calls is empty and
@@ -672,7 +679,6 @@ export class GMTracker {
             const revision = `${t.trajectoryId || ''}|${t.lastModifiedTime || ''}`;
             const settled = this.#settledIdle.get(t.cascadeId);
             const revisionChanged = !!settled && settled.revision !== revision;
-            const trajectoryReplaced = !!t.trajectoryId && !!cached?.trajectoryId && cached.trajectoryId !== t.trajectoryId;
             if (justBecameIdle || revisionChanged || trajectoryReplaced || (cached && t.stepCount < cached.totalSteps)) {
                 this.#enrichedSnapshots.delete(t.cascadeId);
                 this.#settledIdle.delete(t.cascadeId);
@@ -881,7 +887,7 @@ export class GMTracker {
                 this._cache.set(t.cascadeId, {
                     cascadeId: t.cascadeId,
                     title: t.title,
-                    trajectoryId: t.trajectoryId,
+                    trajectoryId: t.trajectoryId || previous?.trajectoryId,
                     totalSteps: t.stepCount,
                     calls,
                     lifetimeCalls: calls.length,
@@ -915,10 +921,11 @@ export class GMTracker {
                 if (!isRunning) {
                     this.#recordIdleErrorBackoff(t.cascadeId, t.stepCount, revision, nowMs);
                 }
-                // Keep stale cache on error
-                if (!cached) {
+                // A replacement that failed to load is not a zero-call rewind.
+                if (!cached || trajectoryReplaced) {
                     this._cache.set(t.cascadeId, {
                         cascadeId: t.cascadeId,
+                        trajectoryId: t.trajectoryId,
                         title: t.title,
                         totalSteps: t.stepCount,
                         calls: [],

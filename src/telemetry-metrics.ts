@@ -17,7 +17,7 @@ import type { GMCallEntry, GMModelStats, GMSummary } from './gm/types';
 import { getContextLimit, getModelSpecs, normalizeModelDisplayName, resolveModelId } from './models';
 import {
     costFromTokens,
-    findPricingForDate,
+    createBatchPricingLookup,
     findPricingWithCustom,
     getOrchestratorPricingMode,
     selectPricingModel,
@@ -695,20 +695,26 @@ function resolveModelLabel(call: Pick<GMCallEntry, 'modelDisplay' | 'model' | 'r
     return (normalizeModelDisplayName(raw) || raw).trim();
 }
 
-function resolvePricingForCall(
-    call: Pick<GMCallEntry, 'model' | 'modelDisplay' | 'responseModel' | 'createdAt'>,
-    customPricing?: Record<string, ModelPricing>,
-    orchestratorPricingMode: OrchestratorPricingMode = getOrchestratorPricingMode(),
-): ModelPricing | null {
-    const custom = customPricing || {};
-    const fallback = selectPricingModel(call.modelDisplay || '', call.responseModel || '', custom);
-    const pricingModel = selectPricingModel(call.model || '', fallback, custom);
-    if (!pricingModel) { return null; }
-    if (call.createdAt) {
-        const dated = findPricingForDate(pricingModel, custom, call.createdAt, undefined, orchestratorPricingMode);
-        if (dated) { return dated; }
-    }
-    return findPricingWithCustom(pricingModel, custom, undefined, orchestratorPricingMode);
+type CallPriceLookup = (call: Pick<GMCallEntry, 'model' | 'modelDisplay' | 'responseModel' | 'createdAt'>) => ModelPricing | null;
+
+/** Model selection depends on all three labels. Never share across summaries,
+ * price edits or modes, and leave usage-time cutovers to the pricing store. */
+function createCallPriceLookup(
+    custom: Record<string, ModelPricing> = {},
+    mode: OrchestratorPricingMode = getOrchestratorPricingMode(),
+): CallPriceLookup {
+    const selected = new Map<string, string>();
+    const lookup = createBatchPricingLookup(custom, mode);
+    return call => {
+        const key = JSON.stringify([call.model, call.modelDisplay, call.responseModel]);
+        let model = selected.get(key);
+        if (model === undefined) {
+            const fallback = selectPricingModel(call.modelDisplay || '', call.responseModel || '', custom);
+            model = selectPricingModel(call.model || '', fallback, custom);
+            selected.set(key, model);
+        }
+        return model ? lookup(model, call.createdAt || '') : null;
+    };
 }
 
 function resolvePricingForModelKey(
@@ -1149,6 +1155,14 @@ export function computeCallTelemetry(
     cascadeIdOverride?: string,
     orchestratorPricingMode?: OrchestratorPricingMode,
 ): CallTelemetryPoint {
+    return projectCall(call, createCallPriceLookup(customPricing, orchestratorPricingMode), cascadeIdOverride);
+}
+
+function projectCall(
+    call: TelemetryCallInput,
+    resolvePricingForCall: CallPriceLookup,
+    cascadeIdOverride?: string,
+): CallTelemetryPoint {
     const cascadeId = cascadeIdOverride ?? call.cascadeId ?? '';
     const model = resolveModelLabel(call);
     const createdAt = call.createdAt || '';
@@ -1222,7 +1236,7 @@ export function computeCallTelemetry(
     // Cache read savings in USD — null when unpriced or no cache read (never fake $0.00)
     let estCacheSavingsUsd: number | null = null;
     if (cacheReadTokens > 0) {
-        const pricing = resolvePricingForCall(call, customPricing, orchestratorPricingMode);
+        const pricing = resolvePricingForCall(call);
         if (pricing) {
             const rateDiff = Math.max(0, pricing.input - pricing.cacheRead);
             estCacheSavingsUsd = (cacheReadTokens * rateDiff) / 1_000_000;
@@ -1465,21 +1479,20 @@ export function computeTelemetryAggregate(
     fallbackModelStats?: Record<string, GMModelStats> | readonly (GMModelStats & { modelName?: string })[],
     orchestratorPricingMode?: OrchestratorPricingMode,
 ): TelemetryAggregate {
-    const filteredCalls = calls.filter(c => !isInternalCompactionCall(c));
-
-    if (filteredCalls.length === 0) {
-        if (fallbackModelStats) {
-            const hasFallback = Array.isArray(fallbackModelStats)
-                ? fallbackModelStats.length > 0
-                : Object.keys(fallbackModelStats).length > 0;
-            if (hasFallback) {
-                return computeTelemetryAggregateFromModelStats(fallbackModelStats, customPricing, orchestratorPricingMode);
-            }
-        }
-        return createEmptyTelemetryAggregate();
+    const lookup = createCallPriceLookup(customPricing, orchestratorPricingMode);
+    const points: OrderedPoint[] = [];
+    for (const call of calls) {
+        if (isInternalCompactionCall(call)) { continue; }
+        const point = projectCall(call, lookup);
+        points.push({ point, ts: parseValidTimestamp(point.createdAt), order: points.length });
     }
+    return !points.length && fallbackModelStats
+        ? computeTelemetryAggregateFromModelStats(fallbackModelStats, customPricing, orchestratorPricingMode)
+        : aggregatePoints(points);
+}
 
-    const orderedPoints: OrderedPoint[] = [];
+function aggregatePoints(orderedPoints: readonly OrderedPoint[]): TelemetryAggregate {
+    if (!orderedPoints.length) { return createEmptyTelemetryAggregate(); }
     const hardValidSpeedPoints: OrderedPoint[] = [];
     const e2eValidSpeedPoints: OrderedPoint[] = [];
     const repSpeedPoints: CallTelemetryPoint[] = [];
@@ -1509,16 +1522,8 @@ export function computeTelemetryAggregate(
     let savingsUsdSum = 0;
     let pricedCacheReadCalls = 0;
 
-    for (let i = 0; i < filteredCalls.length; i++) {
-        const call = filteredCalls[i];
-        const point = computeCallTelemetry(call, customPricing, undefined, orchestratorPricingMode);
-        const ordered: OrderedPoint = {
-            point,
-            ts: parseValidTimestamp(point.createdAt),
-            order: i,
-        };
-        orderedPoints.push(ordered);
-
+    for (const ordered of orderedPoints) {
+        const { point } = ordered;
         totalFreshInputTokens += point.inputTokens;
         totalCacheReadTokens += point.cacheReadTokens;
         totalCacheCreationTokens += point.cacheCreationTokens;
@@ -1691,47 +1696,36 @@ export function computeTelemetrySummary(
     const conversations = Array.isArray(gmSummary.conversations) ? gmSummary.conversations : [];
     const modelBreakdown = gmSummary.modelBreakdown || {};
 
-    const allCalls: TelemetryCallInput[] = [];
-    const activeCalls: TelemetryCallInput[] = [];
-    const callsByModel = new Map<string, TelemetryCallInput[]>();
-
+    // One projection per retained call. All scopes preserve the same relative
+    // order, including tie-breaking for equal or missing timestamps.
+    const lookup = createCallPriceLookup(customPricing, orchestratorPricingMode);
+    const all: OrderedPoint[] = [];
+    const current: OrderedPoint[] = [];
+    const models = new Map<string, OrderedPoint[]>();
     for (const conv of conversations) {
-        const convCalls = Array.isArray(conv.calls) ? conv.calls : [];
+        if (!Array.isArray(conv.calls)) { continue; }
         const isActiveConv = !!activeCascadeId && conv.cascadeId === activeCascadeId;
-        for (const call of convCalls) {
-            const tagged: TelemetryCallInput = { ...call, cascadeId: conv.cascadeId };
-            allCalls.push(tagged);
-            if (isActiveConv) {
-                activeCalls.push(tagged);
-            }
-            const modelKey = resolveModelLabel(call);
-            if (modelKey) {
-                let list = callsByModel.get(modelKey);
-                if (!list) {
-                    list = [];
-                    callsByModel.set(modelKey, list);
-                }
-                list.push(tagged);
+        for (const call of conv.calls) {
+            if (isInternalCompactionCall(call)) { continue; }
+            const point = projectCall(call, lookup, conv.cascadeId);
+            const entry = { point, ts: parseValidTimestamp(point.createdAt), order: all.length };
+            all.push(entry);
+            if (isActiveConv) { current.push(entry); }
+            if (point.model) {
+                const group = models.get(point.model);
+                if (group) { group.push(entry); }
+                else { models.set(point.model, [entry]); }
             }
         }
     }
 
-    const overall = computeTelemetryAggregate(allCalls, customPricing, modelBreakdown, orchestratorPricingMode);
-
-    let active: TelemetryAggregate | null = null;
-    if (activeCascadeId && activeCalls.length > 0) {
-        const computedActive = computeTelemetryAggregate(activeCalls, customPricing, undefined, orchestratorPricingMode);
-        if (computedActive.totalCalls > 0) {
-            active = computedActive;
-        }
-    }
-
+    const overall = all.length
+        ? aggregatePoints(all)
+        : computeTelemetryAggregateFromModelStats(modelBreakdown, customPricing, orchestratorPricingMode);
+    const active = current.length ? (current.length === all.length ? overall : aggregatePoints(current)) : null;
     const byModel: Record<string, TelemetryAggregate> = {};
-    for (const [modelKey, modelCalls] of callsByModel) {
-        const agg = computeTelemetryAggregate(modelCalls, customPricing, undefined, orchestratorPricingMode);
-        if (agg.totalCalls > 0) {
-            byModel[modelKey] = agg;
-        }
+    for (const [modelKey, group] of models) {
+        byModel[modelKey] = group.length === all.length ? overall : aggregatePoints(group);
     }
     // Backfill any models present in modelBreakdown without hydrated per-call arrays
     for (const [rawKey, stats] of Object.entries(modelBreakdown)) {
@@ -2497,6 +2491,12 @@ export function classifyGmCallAnomalies<T extends TelemetryCallInput>(
     call: T,
     thresholds: GmAnomalyThresholds = {},
 ): GmCallAnomalyMatch<T> {
+    return classifyCall(call, thresholds, createCallPriceLookup(thresholds.customPricing, thresholds.orchestratorPricingMode));
+}
+
+function classifyCall<T extends TelemetryCallInput>(
+    call: T, thresholds: GmAnomalyThresholds, lookup: CallPriceLookup,
+): GmCallAnomalyMatch<T> {
     const slowTtftSeconds = typeof thresholds.slowTtftSeconds === 'number' && Number.isFinite(thresholds.slowTtftSeconds) && thresholds.slowTtftSeconds > 0
         ? thresholds.slowTtftSeconds
         : DEFAULT_GM_ANOMALY_THRESHOLDS.slowTtftSeconds;
@@ -2516,13 +2516,7 @@ export function classifyGmCallAnomalies<T extends TelemetryCallInput>(
         ? thresholds.highContextTokens
         : DEFAULT_GM_ANOMALY_THRESHOLDS.highContextTokens;
 
-    const point = computeCallTelemetry(
-        call,
-        thresholds.customPricing,
-        undefined,
-        thresholds.orchestratorPricingMode,
-    );
-
+    const point = projectCall(call, lookup);
     const anomalies: GmAnomalyKind[] = [];
 
     // 1. Error or retry
@@ -2554,7 +2548,7 @@ export function classifyGmCallAnomalies<T extends TelemetryCallInput>(
     if (typeof call.estimatedCost === 'number' && Number.isFinite(call.estimatedCost) && call.estimatedCost >= 0) {
         estimatedCostUsd = call.estimatedCost;
     } else {
-        const pricing = resolvePricingForCall(call, thresholds.customPricing, thresholds.orchestratorPricingMode);
+        const pricing = lookup(call);
         if (pricing) {
             estimatedCostUsd = costFromTokens({
                 inputTokens: point.inputTokens,
@@ -2624,8 +2618,9 @@ export function filterGmAnomalies<T extends TelemetryCallInput>(
     };
 
     const matches: GmCallAnomalyMatch<T>[] = [];
+    const lookup = createCallPriceLookup(options.customPricing, options.orchestratorPricingMode);
     for (const call of inspected) {
-        const evaluated = classifyGmCallAnomalies(call, options);
+        const evaluated = classifyCall(call, options, lookup);
         for (const kind of evaluated.anomalies) {
             countsByKind[kind] += 1;
         }

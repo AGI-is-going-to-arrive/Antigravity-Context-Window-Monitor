@@ -88,6 +88,7 @@ export interface CdpStatusLike {
 }
 
 export interface UpdateStatusLike {
+    requiresReload?: boolean;
     status?: string;
     latestVersion?: string;
     currentVersion?: string;

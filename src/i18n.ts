@@ -148,33 +148,33 @@ export async function showLanguagePicker(context: vscode.ExtensionContext, state
     const items: Array<vscode.QuickPickItem & { pref: LanguagePreference }> = [
         {
             pref: 'auto',
-            label: '$(globe) Auto / 自动（跟随系统）',
-            description: 'Follow IDE / system locale — 跟随系统语言',
-            detail: currentPreference === 'auto' ? `✅ Current / 当前 (${currentLanguage})` : '',
+            label: '$(globe) Auto / 自动',
+            description: 'Follow the IDE, then the system / 优先跟随 IDE，其次跟随系统',
+            detail: currentPreference === 'auto' ? `$(check) Current / 当前 (${currentLanguage})` : '',
         },
         {
             pref: 'zh',
-            label: '$(globe) 中文',
+            label: '$(globe) 简体中文',
             description: 'Chinese Only — 仅显示中文',
-            detail: currentPreference === 'zh' ? '✅ Current / 当前' : '',
+            detail: currentPreference === 'zh' ? '$(check) Current / 当前' : '',
         },
         {
             pref: 'en',
             label: '$(globe) English',
             description: 'English Only — 仅显示英文',
-            detail: currentPreference === 'en' ? '✅ Current / 当前' : '',
+            detail: currentPreference === 'en' ? '$(check) Current / 当前' : '',
         },
         {
             pref: 'both',
             label: '$(globe) Bilingual / 双语',
-            description: 'English + Chinese — 中英双语',
-            detail: currentPreference === 'both' ? '✅ Current / 当前' : '',
+            description: 'One language in narrow panels / 窄栏只显示主语言',
+            detail: currentPreference === 'both' ? '$(check) Current / 当前' : '',
         },
     ];
 
     const picked = await vscodeApi.window.showQuickPick(items, {
-        title: '📊 ' + tBi('Select Display Language', '选择显示语言'),
-        placeHolder: tBi('Pick a language for the context monitor UI', '选择上下文监控界面语言'),
+        title: tBi('Monitor language', '监控面板语言'),
+        placeHolder: tBi('Select a display language', '选择显示语言'),
         canPickMany: false,
     });
 

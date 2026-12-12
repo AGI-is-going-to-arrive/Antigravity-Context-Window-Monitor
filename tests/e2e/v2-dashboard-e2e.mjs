@@ -11,7 +11,7 @@
  *      & `0ms` cross-polarity cut) and all 3 persistent non-modal drawers (`request` Waterfall,
  *      `session` Turn-k trajectory, `context` `ctxtext` inspector) surviving 4s polling updates
  *      and restoring focus on `Escape`.
- *   3. `narrow_aux_and_m470` (6 checks): `360×800` narrow `AUX_PANE` zero-overflow layout
+ *   3. `narrow_aux_and_m470` (6 checks): `320×800` and `360×800` narrow `AUX_PANE` navigation
  *      and Nano Banana 3 (`MODEL_PLACEHOLDER_M470` / `gemini-nano-banana-3`, `131,072 / 65,536`)
  *      rendering ahead of `M21` with `Not reported by host` / `宿主未上报` thinking capability.
  *   4. `keyboard` (6 checks): `Home`, `ArrowRight`, `Enter` keyboard tab switching,
@@ -73,6 +73,59 @@ export function renderRestrictedFixture(bundle, lang, temp, env) {
     });
 }
 
+// Keep the fixture's real renderer, pricing and opaque handles across 4-second snapshots.
+// Only the test entrypoint uses this transport. No production module is patched.
+function renderDashboardFixture(params, render, renderTabs, hostSource) {
+    const updates = [1, 2, 3].map(tick => {
+        const advance = row => ({ ...row, stepCount: row.stepCount + tick });
+        const { contextBreakdown: context, gmSummary } = params;
+        const addTokens = item => ({ ...item, tokens: item.tokens + tick * 100 });
+        const tabs = renderTabs({
+            ...params,
+            now: params.now + 4000 * tick,
+            currentUsage: advance(params.currentUsage),
+            allTrajectoryUsages: params.allTrajectoryUsages.map(advance),
+            allTrajectories: params.allTrajectories.map(advance),
+            gmSummary: {
+                ...gmSummary,
+                conversations: gmSummary.conversations.map(conv => ({
+                    ...conv, calls: conv.calls.map(call => ({ ...call, retries: tick })),
+                })),
+            },
+            contextBreakdown: {
+                ...context, largestItems: context.largestItems.map(addTokens),
+                segments: context.segments.map(segment => ({ ...segment, topItems: segment.topItems.map(addTokens) })),
+            },
+        });
+        return {
+            command: 'updateTabs', privacyMasked: true, displayPolicy: 'strict',
+            time: '12:00:' + String(4 * tick).padStart(2, '0'),
+            tabs: { requests: tabs.requests, sessions: tabs.sessions, context: tabs.context },
+        };
+    });
+    const data = JSON.stringify(updates).replaceAll('<', '\\u003c');
+    return render({ ...params, extraHeadHtml: params.extraHeadHtml + '<script>(' + hostSource + ')(' + data + ')</script>' });
+}
+
+function offlinePanelHost(updates) {
+    let state = {};
+    const send = data => window.dispatchEvent(new MessageEvent('message', { source: window, data }));
+    window.acquireVsCodeApi = () => ({
+        getState: () => state,
+        setState: next => { state = next; },
+        postMessage(message) {
+            if (message.command === 'setAppSetting') {
+                const { key, value } = message;
+                queueMicrotask(() => send({ command: 'configSaved', key, value }));
+            } else if (message.command === 'refresh') {
+                const update = updates.shift();
+                if (!update) { throw new Error('Unexpected extra refresh'); }
+                setTimeout(() => send(update), 4000);
+            }
+        },
+    });
+}
+
 export async function runV2DashboardE2e(temp, runId) {
     temp = realpathSync(temp);
     const chrome = resolveChromiumPath();
@@ -122,6 +175,17 @@ export async function runV2DashboardE2e(temp, runId) {
         plugins: [{
             name: 'fresh-webview-client',
             setup(builder) {
+                builder.onResolve({ filter: /\/webview-document$/ }, ({ importer }) =>
+                    importer === join(root, 'tests/e2e/v2-render-fixture.ts')
+                        ? { path: 'dashboard-host', namespace: 'fixture' } : undefined);
+                builder.onLoad({ filter: /^dashboard-host$/, namespace: 'fixture' }, () => ({
+                    resolveDir: root,
+                    contents: `
+                        import { buildMonitorDocumentHtml as render, buildMonitorTabsPayload as tabs } from './src/webview-document';
+                        const build = ${renderDashboardFixture.toString()};
+                        export const buildMonitorDocumentHtml = params => build(params, render, tabs, ${JSON.stringify(offlinePanelHost.toString())});
+                    `,
+                }));
                 builder.onLoad({ filter: /client-bundles\.generated\.ts$/ }, () => ({
                     contents: [
                         `export const WEBVIEW_CLIENT_BUNDLE = ${JSON.stringify(js)};`,
@@ -173,6 +237,7 @@ export async function runV2DashboardE2e(temp, runId) {
         return reply.data;
     };
     const evaluate = expression => browser(['eval', '--stdin'], expression).result;
+    const page = (fn, ...values) => evaluate('(' + fn.toString() + ')(...' + JSON.stringify(values) + ')');
     const evidence = [];
     let opened = false;
 
@@ -193,6 +258,7 @@ export async function runV2DashboardE2e(temp, runId) {
 
             browser(['set', 'viewport', '1280', '860']);
             browser(['open', url]);
+            browser(['set', 'offline', 'on']);
 
             // Flow 1: All 7 primary tabs + topbar ⓘ About navigation & zero overflow at 1280x860 (10 checks)
             flow('navigation', check => {
@@ -233,115 +299,238 @@ export async function runV2DashboardE2e(temp, runId) {
                 );
             });
 
-            // Flow 2: SANROK Paper (#EDEAE4) & Ink (#1F2829) 0ms polarity cut + 12 +CB SVG patterns + 3 persistent drawers surviving 4s polls & Escape focus restoration (8 checks)
+            // Flow 2: sample the actual setting change at the window bubble phase, after
+            // the panel's delegated handler and before the next animation frame.
             flow('themes_and_drawers', check => {
-                const expectedBgByTheme = {
-                    paper: 'rgb(237, 234, 228)', // #EDEAE4
-                    ink: 'rgb(31, 40, 41)',      // #1F2829
+                const palette = {
+                    paper: ['rgb(237, 234, 228)', 'light', '#3B566B'],
+                    ink: ['rgb(31, 40, 41)', 'dark', '#86ACC4'],
+                    light: ['rgb(255, 255, 255)', 'light', '#E51986'],
+                    dark: ['rgb(20, 21, 22)', 'dark', '#FF72BC'],
                 };
-                for (const [themeId, withPattern] of [
-                    ['ink', false],
-                    ['paper', false],
-                    ['ink', true],
-                    ['paper', true],
-                    ['dark', true],
-                    ['light', true],
-                ]) {
-                    const applied = evaluate(`(() => {
-                        const prevDark = getComputedStyle(document.body).colorScheme === 'dark';
-                        const nextDark = ${JSON.stringify(themeId)} === 'ink' || ${JSON.stringify(themeId)} === 'dark';
-                        if (prevDark !== nextDark) {
-                            document.documentElement.setAttribute('data-polarity-switching', '1');
-                        }
-                        document.documentElement.setAttribute('data-acm-theme', ${JSON.stringify(themeId)});
-                        document.documentElement.setAttribute('data-theme', ${JSON.stringify(themeId)});
-                        document.body.setAttribute('data-acm-theme', ${JSON.stringify(themeId)});
-                        document.body.setAttribute('data-theme', ${JSON.stringify(themeId)});
-                        document.documentElement.setAttribute('data-a11y-pattern', ${withPattern ? "'true'" : "'false'"});
-                        document.body.setAttribute('data-a11y-pattern', ${withPattern ? "'true'" : "'false'"});
-                        void document.body.offsetWidth;
-                        const cs = getComputedStyle(document.body);
-                        const bg = cs.backgroundColor;
-                        const cutOk = prevDark !== nextDark ? cs.transitionDuration === '0s' : true;
-                        document.documentElement.removeAttribute('data-polarity-switching');
-                        const wantedBg = ${JSON.stringify(expectedBgByTheme[themeId] || '')};
-                        return Boolean(bg && bg !== 'rgba(0, 0, 0, 0)') && cutOk && (!wantedBg || bg === wantedBg);
-                    })()`);
-                    check(applied, true, `theme=${themeId} pattern=${withPattern}`);
+                const initialScheme = evaluate('getComputedStyle(document.body).colorScheme');
+                const sequence = initialScheme === 'dark' ? ['paper', 'ink', 'light', 'dark'] : ['ink', 'paper', 'dark', 'light'];
+                const byTheme = Object.fromEntries(sequence.map(name => [name, []]));
+                const measure = () => page(() => {
+                    window.themeAtChange = null;
+                    window.addEventListener('change', event => {
+                        const style = getComputedStyle(document.body);
+                        const sample = document.querySelector('#settingsGroupDisplay [data-partition-key="rules"] svg rect:last-child');
+                        const grid = Array.from(document.querySelectorAll('#ctxWaffleStage .wf-cell'));
+                        const unsplit = grid.filter(cell => cell.dataset.partitionKey === 'other');
+                        const replies = grid.filter(cell => cell.dataset.partitionKey === 'assistant_thinking');
+                        window.themeAtChange = {
+                            selected: event.target.value,
+                            theme: document.body.dataset.theme,
+                            surface: document.documentElement.dataset.acmTheme,
+                            scheme: style.colorScheme,
+                            background: style.backgroundColor,
+                            duration: style.transitionDuration,
+                            patterns: document.querySelector('#toggleA11yPatternOverlay').checked,
+                            series: style.getPropertyValue('--c1').trim(),
+                            fill: sample?.getAttribute('fill'),
+                            cells: grid.length,
+                            unsplit: unsplit.length,
+                            striped: unsplit.filter(cell => getComputedStyle(cell).backgroundImage.startsWith('repeating-linear-gradient(')).length,
+                            replies: replies.length,
+                            bayer: replies.filter(cell => cell.querySelector('rect[fill="url(#acm-pat-bayer)"]')).length,
+                            textured: document.querySelectorAll('#ctxWaffleStage .wf-cell rect[fill^="url(#acm-pat-"]').length,
+                        };
+                    }, { once: true });
+                });
+                const patternToggle = 'label:has(#toggleA11yPatternOverlay)';
+                for (const patterns of [false, true]) {
+                    if (patterns) { browser(['click', patternToggle]); }
+                    for (const theme of sequence) {
+                        measure();
+                        browser(['select', '#themeModeSelect', theme]);
+                        byTheme[theme].push(evaluate('window.themeAtChange'));
+                    }
                 }
+                for (const [theme, [background, scheme, series]] of Object.entries(palette)) {
+                    check(byTheme[theme], [false, true].map(patterns => ({
+                        selected: theme, theme, surface: theme, scheme, background, duration: '0s', patterns,
+                        series: patterns ? (scheme === 'dark' ? '#56B4E9' : '#005A8E') : series,
+                        fill: patterns ? 'url(#acm-pat-hatch45)' : 'var(--c3)',
+                        // The fixture reports 184,320 unsplit prompt tokens and 2,400 reply tokens.
+                        // All 400 cells are accounted for. Only the reply texture toggles.
+                        cells: 400, unsplit: 395, striped: 395, replies: 5,
+                        bayer: patterns ? 5 : 0, textured: patterns ? 5 : 0,
+                    })), theme + ' and patterned ' + theme + ' use the correct palette with a synchronous polarity cut');
+                }
+                browser(['click', patternToggle]);
+                browser(['select', '#themeModeSelect', 'auto']);
+                check(page(() => {
+                    const defs = Array.from(document.querySelectorAll('pattern[id^="acm-pat-"]'));
+                    return [new Set(defs.map(p => p.id)).size >= 12, defs.every(p => p.children.length > 0),
+                        document.querySelector('#toggleA11yPatternOverlay').checked,
+                        document.querySelector('#autoThemePairSelect').getBoundingClientRect().width > 0,
+                        getComputedStyle(document.body).colorScheme];
+                }), [true, true, false, true, initialScheme], '12 distinct SVG patterns, actual toggle off and return to Auto');
 
-                // Verify 12 colorblind-safe SVG <pattern> defs exist in document
-                check(
-                    evaluate('document.querySelectorAll("pattern[id^=\\"acm-pat-\\"]").length >= 12'),
-                    true,
-                    '12+ SVG pattern defs present',
-                );
-
-                // Exercise all 3 live persistent drawers (#acmPersistentDrawerRoot):
-                // 1) Request 5-stage Waterfall -> survives 4s updateTabs poll -> 2) Session Turn-k trajectory -> Escape -> 3) Context ctxtext inspector -> survives 4s poll -> Escape restores focus!
+                // Test the actual hit target, including when the fixture's unbound shield is disabled.
+                const hit = selector => page(sel => {
+                    const el = document.querySelector(sel);
+                    const r = el.getBoundingClientRect();
+                    return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+                }, selector);
+                const inspect = () => page(() => {
+                    const drawer = document.getElementById('acmPersistentDrawerRoot');
+                    const detail = drawer.querySelector('[data-req-id], [data-turn-drawer="true"], [data-ctx-inspector-item]');
+                    return {
+                        kind: !drawer.hidden && detail ? drawer.dataset.drawerKind : null,
+                        key: drawer.dataset.drawerKey,
+                        view: document.body.dataset.activeTab,
+                        request: detail?.dataset.reqId || detail?.dataset.requestId,
+                        session: detail?.dataset.sessionHandle,
+                        item: detail?.dataset.ctxInspectorItem,
+                        stages: Array.from(drawer.querySelectorAll('[data-wf-stage]'), el => el.dataset.wfStage),
+                        tokens: drawer.querySelector('#wfJumpCtxBtn')?.getAttribute('aria-expanded'),
+                        text: drawer.innerText,
+                    };
+                });
+                const refresh = time => {
+                    browser(['click', '#refreshBtn']);
+                    const accepted = page(expected => new Promise(resolve => {
+                        const clock = document.querySelector('.update-time');
+                        const changed = () => clock?.textContent.includes(expected);
+                        if (!clock || changed()) { resolve(Boolean(clock)); return; }
+                        const observer = new MutationObserver(() => {
+                            if (changed()) { observer.disconnect(); clearTimeout(timeout); resolve(true); }
+                        });
+                        const timeout = setTimeout(() => { observer.disconnect(); resolve(false); }, 10_000);
+                        observer.observe(clock, { childList: true, subtree: true, characterData: true });
+                    }), time);
+                    if (!accepted) { throw new Error(lang + ': no refresh received for ' + time); }
+                    return inspect();
+                };
+                const close = () => {
+                    browser(['press', 'Escape']);
+                    return page(() => {
+                        const focus = document.activeElement;
+                        return {
+                            closed: document.getElementById('acmPersistentDrawerRoot').hidden,
+                            id: focus?.id, row: focus?.dataset.openWf, session: focus?.dataset.sxOpen,
+                        };
+                    });
+                };
                 browser(['click', '#tabBtn-requests']);
-                evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
-                browser(['click', '#reqListBody tr[data-open-wf]']);
-                const reqSurvivedPoll = evaluate(`(() => {
-                    const d = document.getElementById('acmPersistentDrawerRoot');
-                    if (!d || d.hidden || d.getAttribute('data-drawer-kind') !== 'request') { return false; }
-                    if (!d.querySelector('[data-wf-stage]')) { return false; }
-                    window.dispatchEvent(new MessageEvent('message', { data: { command: 'updateTabs', time: '12:00:04', tabs: {} } }));
-                    return !d.hidden && d.getAttribute('data-drawer-kind') === 'request';
-                })()`);
-
-                browser(['click', '#wfJumpTurnKBtn']);
-                const sessOpened = evaluate(`(() => {
-                    const d = document.getElementById('acmPersistentDrawerRoot');
-                    return Boolean(d && !d.hidden && d.getAttribute('data-drawer-kind') === 'session' && d.querySelector('[data-turn-drawer="true"]'));
-                })()`);
+                browser(['hover', '[data-req-m="ctxDelta"]']);
+                const preview = page(() => {
+                    const tip = document.getElementById('acmRichTipPopover');
+                    return !tip.hidden && getComputedStyle(tip).pointerEvents === 'none';
+                });
+                const filtersReachable = hit('#reqMoreFiltersBtn');
+                browser(['click', '#reqMoreFiltersBtn']);
+                const expanded = evaluate('document.getElementById("reqMoreFiltersBtn").getAttribute("aria-expanded")');
+                browser(['click', '#reqMoreFiltersBtn']);
+                const row = page(() => {
+                    const el = document.querySelector('#reqListBody tr[data-open-wf]');
+                    return { request: el.dataset.openWf, session: el.dataset.sessionHandle };
+                });
+                const requestSelector = '#reqListBody tr[data-open-wf=' + JSON.stringify(row.request) + ']';
+                browser(['click', requestSelector]);
+                browser(['click', '#reqTableHeading .req-help']);
+                browser(['click', '#acmRichTipBody']);
+                const pinned = evaluate('document.querySelector("#acmRichTipPopover:not([hidden])")?.dataset.pinned');
                 browser(['press', 'Escape']);
-                const sessClosedOnEsc = evaluate('document.getElementById("acmPersistentDrawerRoot")?.hidden === true');
+                const tipFocus = page(() => document.getElementById('acmRichTipPopover').hidden
+                    && !document.getElementById('acmPersistentDrawerRoot').hidden
+                    && document.activeElement.matches('#reqTableHeading .req-help'));
+                browser(['click', '#wfJumpCtxBtn']);
+                const request = inspect();
+                const nextRequest = refresh('12:00:04');
+                const requestFocus = close();
+                const stages = ['idle_cache', 'ttft', 'thinking_est', 'decode_est', 'tool_gap_est'];
+                check([request, nextRequest].map(d => [d.view, d.kind, d.request, d.stages, d.tokens]).concat([
+                    [preview, filtersReachable, expanded, pinned, tipFocus],
+                    [request.key === nextRequest.key, request.text !== nextRequest.text, requestFocus.closed, requestFocus.row],
+                ]), [
+                    ['requests', 'request', row.request, stages, 'true'],
+                    ['requests', 'request', row.request, stages, 'true'],
+                    [true, true, 'true', 'true', true],
+                    [true, true, true, row.request],
+                ], 'hover passes through, pinned help owns Escape, five stages, refreshed tokens and exact row focus');
+
+                browser(['press', 'Enter']);
+                browser(['click', '#wfJumpTurnKBtn']);
+                const sessionDrawer = inspect();
+                const shieldHits = [hit('#displayPrivacyToggle')];
+                browser(['set', 'viewport', '360', '800']);
+                shieldHits.push(hit('#displayPrivacyToggle'));
+                browser(['set', 'viewport', '1280', '860']);
+                const nextSession = refresh('12:00:08');
+                const sessionFocus = close();
+                check([sessionDrawer, nextSession].map(d => [d.view, d.kind, d.session, d.request]).concat([
+                    shieldHits,
+                    [sessionDrawer.key === nextSession.key, sessionDrawer.text !== nextSession.text, sessionFocus.closed, sessionFocus.session],
+                ]), [
+                    ['sessions', 'session', row.session, row.request],
+                    ['sessions', 'session', row.session, row.request],
+                    [true, true],
+                    [true, true, true, row.session],
+                ], 'session drawer leaves shield reachable at both widths, preserves selection and returns focus');
 
                 browser(['click', '#tabBtn-context']);
-                evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
-                const hasCtxTrigger = evaluate('Boolean(document.querySelector("[data-action=\\"inspectContextItem\\"]"))');
-                let ctxLifecycleOk = false;
-                if (hasCtxTrigger) {
-                    browser(['click', '[data-action="inspectContextItem"]']);
-                    const ctxSurvived = evaluate(`(() => {
-                        const d = document.getElementById('acmPersistentDrawerRoot');
-                        if (!d || d.hidden || d.getAttribute('data-drawer-kind') !== 'context') { return false; }
-                        window.dispatchEvent(new MessageEvent('message', { data: { command: 'updateTabs', time: '12:00:08', tabs: {} } }));
-                        return !d.hidden && d.getAttribute('data-drawer-kind') === 'context';
-                    })()`);
-                    browser(['press', 'Escape']);
-                    const focusRestored = evaluate(`(() => {
-                        const d = document.getElementById('acmPersistentDrawerRoot');
-                        const ae = document.activeElement;
-                        return Boolean(d && d.hidden && ae && ae.getAttribute('data-action') === 'inspectContextItem');
-                    })()`);
-                    ctxLifecycleOk = Boolean(ctxSurvived && focusRestored);
-                }
-
-                check(
-                    Boolean(reqSurvivedPoll && sessOpened && sessClosedOnEsc && ctxLifecycleOk),
-                    true,
-                    'all 3 persistent drawers survive 4s polling and restore trigger focus on Escape',
-                );
+                const trigger = '#ctxLocateLargestBtn[data-action="inspectContextItem"]';
+                const item = page(selector => document.querySelector(selector).dataset.ctxItemId, trigger);
+                browser(['click', trigger]);
+                const context = inspect();
+                const nextContext = refresh('12:00:12');
+                const contextFocus = close();
+                check([context, nextContext].map(d => [d.view, d.kind, d.item]).concat([
+                    [context.key === nextContext.key, context.text !== nextContext.text, contextFocus.closed, contextFocus.id],
+                ]), [
+                    ['context', 'context', item],
+                    ['context', 'context', item],
+                    [true, true, true, 'ctxLocateLargestBtn'],
+                ], 'live context item refresh and focus restoration to the replacement trigger');
             });
 
-            // Flow 3: 360x800 narrow AUX_PANE zero-overflow + Nano Banana 3 (M470, 131,072 / 65,536) ahead of M21 with unreported thinking (6 checks)
+            // Flow 3: narrow navigation, viewport recovery and image model metadata.
             flow('narrow_aux_and_m470', check => {
-                browser(['set', 'viewport', '360', '800']);
+                const narrowTabs = [];
+                for (const width of [320, 360]) {
+                    browser(['set', 'viewport', String(width), '800']);
+                    const visited = [];
+                    for (const tab of ['overview', 'requests', 'sessions', 'context', 'usage', 'settings', 'quotas']) {
+                        browser(['click', '#tabBtn-' + tab]);
+                        const result = page(async (id, w) => {
+                            // The selected label changes weight, and the client restores
+                            // scroll and the tab indicator on consecutive frames.
+                            await document.fonts.ready;
+                            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                            const tabs = Array.from(document.querySelectorAll('#tabBar [role=tab]'));
+                            const visible = document.getElementById('tab-' + id);
+                            if (innerWidth !== w || document.documentElement.scrollWidth > w) { return id + ': overflow'; }
+                            if (document.body.dataset.activeTab !== id || visible.getBoundingClientRect().height <= 0
+                                || document.getElementById('tabBtn-' + id).getAttribute('aria-selected') !== 'true') {
+                                return id + ': activation';
+                            }
+                            const tops = tabs.map(t => t.getBoundingClientRect().top);
+                            if (tabs.length !== 7 || Math.max(...tops) - Math.min(...tops) > 1) { return id + ': tab row'; }
+                            for (const button of tabs) {
+                                const rect = button.getBoundingClientRect();
+                                const label = button.querySelector('.tab-label-short');
+                                if (rect.left < 0 || rect.right > w || rect.width < 36 || rect.height < 38
+                                    || !label?.textContent.trim() || !label.clientWidth || label.scrollWidth > label.clientWidth + 1
+                                    || label.getAttribute('aria-hidden') !== 'true'
+                                    || !button.querySelector('.tab-label-wide')?.textContent.trim()) {
+                                    return { id, clipped: button.id, rect: rect.toJSON(), label: label?.textContent,
+                                        width: label?.clientWidth, scroll: label?.scrollWidth, available: innerWidth,
+                                        text: button.querySelector('.tab-label-wide')?.textContent, hidden: label?.getAttribute('aria-hidden') };
+                                }
+                            }
+                            return id;
+                        }, tab, width);
+                        visited.push(result);
+                    }
+                    narrowTabs.push(visited);
+                }
                 check(evaluate('window.innerWidth'), 360, '360px width');
                 check(evaluate('window.innerHeight'), 800, '800px height');
-
-                browser(['click', '#tabBtn-quotas']);
-                check(
-                    evaluate(`(() => {
-                        const tops = Array.from(document.querySelectorAll('#tabBar [role=tab]')).map(b => Math.round(b.getBoundingClientRect().top));
-                        const singleRow = Math.max(...tops) - Math.min(...tops) <= 6;
-                        return document.documentElement.scrollWidth <= 360 && singleRow;
-                    })()`),
-                    true,
-                    'zero horizontal overflow & single-row 7-tab bar at 360px AUX_PANE',
-                );
+                check(narrowTabs, [320, 360].map(() => ['overview', 'requests', 'sessions', 'context', 'usage', 'settings', 'quotas']),
+                    'all seven tabs activate, remain legible and fit a single row at 320px and 360px');
                 check(
                     evaluate(`(() => {
                         const imgSpecs = document.getElementById('model-specs-image')?.textContent || '';

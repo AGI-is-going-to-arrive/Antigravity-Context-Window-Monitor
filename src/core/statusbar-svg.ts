@@ -15,6 +15,7 @@
  *   2. Combined Data URIs (`contextDataUri.length + quotaDataUri.length`) <= `3,200` chars
  */
 
+import { MONITOR_COLORS } from './monitor-colors';
 import {
     resolveEffectiveThemeId,
     resolveThemeTokenPalette,
@@ -144,6 +145,7 @@ export interface PrimaryQuotaSvgInput {
 }
 
 export interface StatusBarSvgArtifact {
+    readonly hasTimeMark?: boolean;
     readonly svgXml: string;
     readonly rawBase64: string;
     readonly dataUri: string;
@@ -258,22 +260,22 @@ function clampPct(value: number): number {
     return value;
 }
 
-function partitionHex(pal: SanrokTokenPalette, key: ContextSvgPartitionKey): string {
-    switch (key) {
-        case 'chat': return assertHexColor(pal.c1, '#456B94');
-        case 'skills': return assertHexColor(pal.c2, '#467564');
-        case 'rules': return assertHexColor(pal.c3, '#946B2D');
-        case 'tool_results': return assertHexColor(pal.c4, '#A85C48');
-        case 'tool_calls': return assertHexColor(pal.c5, '#46737E');
-        case 'system': return assertHexColor(pal.c6, '#6A7180');
-        case 'thinking': return assertHexColor(pal.c7, '#747D8C');
-    }
+function chartColors({ theme, palette }: ResolvedStatusBarTheme) {
+    const c = MONITOR_COLORS[theme === 'dark' || theme === 'hc-dark' || theme === 'ink' ? 'dark' : 'light'];
+    const print = theme === 'paper' || theme === 'ink';
+    return {
+        track: theme === 'light' || theme === 'dark' ? c.track : assertHexColor(palette.surfaceWell, c.track),
+        short: print ? assertHexColor(palette.c5, c.short) : c.short,
+        week: print ? assertHexColor(palette.c2, c.week) : c.week,
+        meter: print ? assertHexColor(palette.c1, c.meter) : c.meter,
+        surface: assertHexColor(palette.surface, c.paper),
+        border: assertHexColor(palette.controlBorder, c.stripe),
+        ink: assertHexColor(palette.ink, c.ink),
+        warn: assertHexColor(palette.warn, c.warning),
+        danger: assertHexColor(palette.danger, c.critical),
+    };
 }
 
-/**
- * Compact unwashed hex-resolved vector `<pattern>` XML matching `svg-print-patterns.ts` (`D09`, `CC-49`).
- * Zero `<linearGradient>`, zero `var(--*)`, opaque foreground vector marks (`>= 3.41:1` SC 1.4.11).
- */
 function buildPartitionPatternDef(
     key: Exclude<ContextSvgPartitionKey, 'chat'>,
     hex: string,
@@ -442,11 +444,8 @@ export function buildContextAnatomyBarSvg(
     const innerW = W - 2;
     const innerH = H - 2;
 
-    const surfaceHex = assertHexColor(pal.surface, '#171B22');
-    const wellHex = assertHexColor(pal.surfaceWell, '#1E232C');
-    const ctrlBorderHex = assertHexColor(pal.controlBorder, '#6D788D');
-    const inkHex = assertHexColor(pal.ink, '#EDF0F5');
-
+    const { surface: surfaceHex, track: wellHex, border: ctrlBorderHex, ink: inkHex, meter } = chartColors(resolved);
+    const series = [pal.c1, pal.c2, pal.c3, pal.c4, pal.c5, pal.c6, pal.c7];
     const used = typeof input.usedTokens === 'number' && Number.isFinite(input.usedTokens) && input.usedTokens > 0
         ? input.usedTokens
         : 0;
@@ -474,18 +473,16 @@ export function buildContextAnatomyBarSvg(
 
     for (const slice of slices) {
         const rawW = (slice.tokens / denom) * innerW;
-        if (rawW < 0.5) {
-            continue;
-        }
-        const x0 = Math.min(W - 1, Math.round(cursorX));
-        const x1 = Math.min(W - 1, Math.max(x0 + 1, Math.round(cursorX + rawW)));
-        const segW = x1 - x0;
+        const x0 = Math.round(cursorX);
         cursorX += rawW;
+        const segW = Math.min(W - 1, Math.round(cursorX)) - x0;
         if (segW <= 0) {
             continue;
         }
 
-        const hex = partitionHex(pal, slice.key);
+        const hex = slices.length === 1 && slice.key === 'chat'
+            ? meter
+            : assertHexColor(series[CONTEXT_SVG_PARTITION_ORDER.indexOf(slice.key)], meter);
         let fill = hex;
         if (slice.key !== 'chat' && texturedKeys.has(slice.key)) {
             const pat = buildPartitionPatternDef(slice.key, hex);
@@ -516,15 +513,16 @@ export function buildContextAnatomyBarSvg(
         ? `<path d="${ticksPath}" stroke="${surfaceHex}" stroke-width="2"/><path d="${ticksPath}" stroke="${inkHex}"/>`
         : '';
 
-    const defsTag = defsXml ? `<defs>${defsXml}</defs>` : '';
-    const trackXml = `<path d="M.5.5h${W - 1}v${H - 1}H.5z" fill="${wellHex}" stroke="${ctrlBorderHex}"/>`;
-    const svgXml = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${defsTag}${trackXml}${segsXml}${ticksXml}</svg>`;
+    const trackXml = resolved.theme === 'light' || resolved.theme === 'dark'
+        ? `<path d="M1 1h${innerW}v${innerH}H1z" fill="${wellHex}"/>`
+        : `<path d="M.5.5h${W - 1}v${H - 1}H.5z" fill="${wellHex}" stroke="${ctrlBorderHex}"/>`;
+    const svgXml = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${defsXml}${trackXml}${segsXml}${ticksXml}</svg>`;
     return toSvgArtifact(svgXml);
 }
 
 /**
  * Classify quota bar semantic severity strictly by `usedPct` (`ARCHITECTURE_DEV_SPEC.md` §1.2 & §5.2):
- * - `usedPct < 65%`  -> `'calm'` (`chromeFill` Graphite)
+ * - `usedPct < 65%`  -> `'calm'` (short or weekly color)
  * - `65% <= usedPct < 85%` -> `'warn'` (`warn` Amber)
  * - `usedPct >= 85%` -> `'danger'` (`danger` Hanko Vermilion)
  */
@@ -548,35 +546,34 @@ export function buildPrimaryQuotaBarSvg(
     const resolved: ResolvedStatusBarTheme = 'palette' in themeOptions
         ? themeOptions
         : resolveStatusBarTheme(themeOptions);
-    const pal = resolved.palette;
     const direction = input.directionMode === 'used' ? 'used' : 'remaining';
     const hasSecondary = Boolean(
         input.secondary
         && typeof input.secondary.remainingPct === 'number'
-        && Number.isFinite(input.secondary.remainingPct),
+        && Number.isFinite(input.secondary.remainingPct)
+        && input.secondary.remainingPct >= 0 && input.secondary.remainingPct <= 100,
     );
     const W = Math.max(64, Math.round(input.width ?? 108));
     const innerW = W - 2;
     const H = hasSecondary ? 16 : 10;
 
-    const surfaceHex = assertHexColor(pal.surface, '#171B22');
-    const wellHex = assertHexColor(pal.surfaceWell, '#1E232C');
-    const ctrlBorderHex = assertHexColor(pal.controlBorder, '#6D788D');
-    const inkHex = assertHexColor(pal.ink, '#EDF0F5');
-    const chromeHex = assertHexColor(pal.chromeFill, '#CBD5E1');
-    const warnHex = assertHexColor(pal.warn, '#D4A564');
-    const dangerHex = assertHexColor(pal.danger, '#DC7F71');
-
+    const {
+        surface: surfaceHex, track: wellHex, border: ctrlBorderHex, ink: inkHex,
+        short, week, warn: warnHex, danger: dangerHex,
+    } = chartColors(resolved);
     let needWarnPat = false;
     let needDangerPat = false;
     let fillsXml = '';
     let ticksPath = '';
 
-    const renderRow = (bar: QuotaWindowBarInput, yTop: number, barH: number) => {
+    const renderRow = (bar: QuotaWindowBarInput, yTop: number, barH: number, normal: string) => {
         const remPct = typeof bar.remainingPct === 'number' && Number.isFinite(bar.remainingPct)
-            ? clampPct(bar.remainingPct)
+            && bar.remainingPct >= 0 && bar.remainingPct <= 100
+            ? bar.remainingPct
             : null;
         if (remPct === null) {
+            // A short dash distinguishes an unavailable window from a measured empty track.
+            fillsXml += `<path d="M${Math.floor(W / 2) - 3} ${yTop + barH / 2}h6" stroke="${inkHex}"/>`;
             return;
         }
         const usedPct = clampPct(100 - remPct);
@@ -585,7 +582,7 @@ export function buildPrimaryQuotaBarSvg(
         const fillW = Math.round((displayPct / 100) * innerW);
 
         if (fillW > 0) {
-            let fill = chromeHex;
+            let fill = normal;
             if (tone === 'danger') {
                 if (resolved.a11yPatternOverlay) {
                     needDangerPat = true;
@@ -604,7 +601,7 @@ export function buildPrimaryQuotaBarSvg(
             fillsXml += `<path d="M1 ${yTop}h${fillW}v${barH}H1z" fill="${fill}"/>`;
         }
 
-        if (typeof bar.elapsedPct === 'number' && Number.isFinite(bar.elapsedPct)) {
+        if (typeof bar.elapsedPct === 'number' && bar.elapsedPct >= 0 && bar.elapsedPct <= 100) {
             const clampedElapsed = clampPct(bar.elapsedPct);
             const tickPct = direction === 'used' ? clampedElapsed : clampPct(100 - clampedElapsed);
             const tx = Math.max(2, Math.min(W - 2, Math.round(1 + (tickPct / 100) * innerW)));
@@ -613,10 +610,10 @@ export function buildPrimaryQuotaBarSvg(
     };
 
     if (hasSecondary && input.secondary) {
-        renderRow(input.primary, 1, 4);
-        renderRow(input.secondary, 11, 4);
+        renderRow(input.primary, 1, 4, short);
+        renderRow(input.secondary, 11, 4, week);
     } else {
-        renderRow(input.primary, 1, 8);
+        renderRow(input.primary, 1, 8, short);
     }
 
     let defsXml = '';
@@ -626,17 +623,18 @@ export function buildPrimaryQuotaBarSvg(
     if (needDangerPat) {
         defsXml += `<pattern id="x" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M0 0h6v6H0z" fill="${dangerHex}"/><path d="M0 0l6 6M6 0L0 6" stroke="${surfaceHex}"/></pattern>`;
     }
-    const defsTag = defsXml ? `<defs>${defsXml}</defs>` : '';
     const trackPath = hasSecondary
         ? `M.5.5h${W - 1}v5H.5zM.5 10.5h${W - 1}v5H.5z`
         : `M.5.5h${W - 1}v9H.5z`;
-    const trackXml = `<path d="${trackPath}" fill="${wellHex}" stroke="${ctrlBorderHex}"/>`;
+    const trackXml = resolved.theme === 'light' || resolved.theme === 'dark'
+        ? `<path d="M1 1h${innerW}${hasSecondary ? `v4H1zM1 11h${innerW}v4` : 'v8'}H1z" fill="${wellHex}"/>`
+        : `<path d="${trackPath}" fill="${wellHex}" stroke="${ctrlBorderHex}"/>`;
     const ticksXml = ticksPath
         ? `<path d="${ticksPath}" stroke="${surfaceHex}" stroke-width="2"/><path d="${ticksPath}" stroke="${inkHex}"/>`
         : '';
 
-    const svgXml = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${defsTag}${trackXml}${fillsXml}${ticksXml}</svg>`;
-    return toSvgArtifact(svgXml);
+    const svgXml = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${defsXml}${trackXml}${fillsXml}${ticksXml}</svg>`;
+    return { ...toSvgArtifact(svgXml), hasTimeMark: Boolean(ticksPath) };
 }
 
 /**

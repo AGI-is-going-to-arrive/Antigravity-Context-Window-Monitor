@@ -980,6 +980,16 @@ function sanitizeActionRequest(
 
     if (command === 'setPrivacyMask' || command === 'togglePrivacyMask') {
         const rawMasked = record.masked ?? record.privacyMasked ?? record.value;
+        const displayPolicy = record.displayPolicy;
+        if (displayPolicy !== undefined) {
+            if (command !== 'setPrivacyMask' || record.masked !== true
+                || (displayPolicy !== 'strict' && displayPolicy !== 'local')) {
+                return { ok: false, status: 400, error: 'Invalid display policy' };
+            }
+            if (displayPolicy === 'local' && (scope !== 'sdk' || viewMode === 'standalone')) {
+                return { ok: false, status: 403, error: 'Local labels require a verified SDK panel' };
+            }
+        }
         if (command === 'setPrivacyMask' && typeof rawMasked !== 'boolean') {
             return { ok: false, status: 400, error: 'setPrivacyMask requires boolean masked' };
         }
@@ -991,6 +1001,7 @@ function sanitizeActionRequest(
             action: {
                 command,
                 ...(typeof rawMasked === 'boolean' ? { masked: rawMasked, privacyMasked: rawMasked } : {}),
+                ...(displayPolicy !== undefined ? { displayPolicy } : {}),
                 ...(viewMode ? { viewMode } : {}),
                 ...(windowId ? { windowId } : {}),
             },
@@ -1437,9 +1448,12 @@ export function createSidecarHandler(
             ? privacyMasked
             : (bridgeLaunchNonce ? true : (!windowId ? true : undefined));
         // GET / and /full are strictly read-only projections: NEVER forward conversationId or workspaceUris from URL.
-        const ctx: SidecarRenderContext = {
+        const ctx: SidecarRenderContext & { subject?: SidecarSubject } = {
             viewMode,
             pathname: parsedUrl.pathname,
+            // The nonce bootstrap is still unauthenticated. Only a verified projection
+            // may carry a subject, never a caller-provided raw window identifier.
+            ...(!bridgeLaunchNonce ? { subject } : {}),
             ...(windowId ? { windowId } : {}),
             ...(authScope ? { authScope } : {}),
             ...(typeof effectiveMasked === 'boolean' ? { privacyMasked: effectiveMasked } : {}),
@@ -1454,6 +1468,9 @@ export function createSidecarHandler(
             themeAdapterCss: cachedThemeCss,
             hostBridgeScript: bridgeFor(subject, {
                 viewMode,
+                // sessionStorage is per window. Keep AUX_PANE and SIDEBAR separate.
+                // All other state remains bound to the single-use SDK session.
+                ...(bridgeLaunchNonce ? { strictDisplayKey: `${options.hostBridgeOptions?.storageKey ?? 'acm_panel'}:strict:${viewMode}` } : {}),
                 ...(bridgeLaunchNonce ? { launchNonce: bridgeLaunchNonce } : {}),
             }),
         });

@@ -523,6 +523,35 @@ export function getLocalDayDurationHours(
     return Number.isFinite(hours) && hours > 0 ? hours : 24;
 }
 
+/** Format a single dual-window quota fraction cleanly without falsely rounding 99.3% to 100% or sub-1% to 0%. */
+export function formatQuotaWindowPercent(fraction: number | null | undefined): string {
+    if (fraction === null || fraction === undefined || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+        return '—';
+    }
+    if (fraction >= 1) { return '100%'; }
+    if (fraction <= 0) { return '0%'; }
+    const pct = fraction * 100;
+    if (pct > 99) {
+        const floored = Math.min(99.9, Math.floor(pct * 10) / 10);
+        return `${floored.toFixed(1)}%`;
+    }
+    if (pct < 1) { return '<1%'; }
+    return `${Math.round(pct)}%`;
+}
+
+/** The displayed direction is already applied to pct (0–100). Keep rounding
+ * from moving a reading into the next alert band. Returns unescaped text. */
+export function formatQuotaLevelPercent(pct: number | null | undefined, used: boolean): string {
+    if (pct == null) { return '—'; }
+    const rounded = Math.round(pct);
+    const crosses = used
+        ? (rounded === 65 || rounded === 85) && pct < rounded
+        : (rounded === 35 || rounded === 15) && pct > rounded;
+    if (!crosses) { return formatQuotaWindowPercent(pct / 100); }
+    const precise = Number(pct.toFixed(2));
+    return `${precise === rounded ? (used ? '<' : '>') : ''}${precise}%`;
+}
+
 function validFractionOrNull(value: number | null | undefined): number | null {
     return typeof value === 'number' && value >= 0 && value <= 1 ? value : null;
 }

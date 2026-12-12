@@ -23,6 +23,10 @@ Before running any command, every AI agent **MUST** obey all 5 rules:
 
 ---
 
+### Choosing the source
+
+This branch describes an **unreleased v2 candidate**. The bootstrap script comes from `main`. `--from-github` and unpinned `--upgrade` select a GitHub Release. For a verified branch artifact use `--install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`. Before switching versions, retain the previous package and a consistent local copy of the monitor state and shards. A package rollback cannot restore data by itself. See [candidate checks and rollback](docs/magpie-upgrade-v2/USAGE-REDESIGN.md) and [1.18.5 history](docs/releases/1.18.5.md).
+
 ### Fast Agent Playbook (Choose Path A or B, Then Verify with C)
 
 #### (a) Install / Upgrade from GitHub Releases Without Cloning
@@ -59,14 +63,15 @@ Use one of these single commands (add `--version <x.y.z>` to pin a release, or `
 Run the status check after every install or upgrade:
 
 ```bash
-node scripts/install-app-plugin.mjs --status --check-remote
+node scripts/install-app-plugin.mjs --status --json
 ```
 
-Add `--json` for structured agent parsing. Confirm:
-- `appPlugin.installed === true`, `appPlugin.version` matches the target release, and `appPlugin.buildId` matches the expected bundle hash.
+Add `--check-remote` only for an intended GitHub comparison. Verify the following.
+- `appPlugin.installed === true`, `appPlugin.version` matches the selected package, and `appPlugin.buildId` matches the expected bundle hash.
 - `appPlugin.enabled === true` (and `agy plugin list --json` shows `antigravity-context-monitor` enabled when `agy` CLI is installed).
 - If `sidecar.reloadRequired === true` (on-disk version or `buildId` differs from the running sidecar), **do NOT kill Antigravity** — report the version/`buildId` change and hand the user `[Antigravity Context Monitor](customization://antigravity-context-monitor)` so they can toggle it **Off → On** safely.
-- Once the sidecar is active, provide `[Context Monitor](sidecar://antigravity-context-monitor/context_monitor/)` to open the side pane (`AUX_PANE`), or remind the user they can open **Plugins → Context Monitor** in the left sidebar (`SIDEBAR`) for the 6-tab dashboard (**Overview · Model Calls · Sessions · Usage & Cost · Models & Quotas · Settings** + topbar `ⓘ`). First-open App Overview also displays a dismissible **Overlays & CDP Quick Setup** banner, and the **Settings** tab opens with **Version & Updates** and includes **Overlays & CDP** alongside the **Antigravity Global Rules** editor. Check the path shown on the card before editing; the editor handles one global rules file at a time.
+- Check `sidecar.processActive`, `healthResponsive`, `runningVersion` and `runningBuildId`. A stopped or unresponsive sidecar needs follow-up even when `reloadRequired` is false. Only offer [Context Monitor](sidecar://antigravity-context-monitor/context_monitor/) for an active sidecar (`AUX_PANE`). **Plugins → Context Monitor** opens `SIDEBAR`.
+- The v2 tabs are **Overview · Requests · Sessions · Context · Usage & Cost · Quotas · Settings** plus topbar **ⓘ About**. Bound local panels show cleaned project names and session titles. Use the shield before screen sharing. Keep accounts and paths masked. **Settings → Appearance & Language** controls themes and hover help. **Overlays & CDP** is optional. Check the path before editing one **Antigravity Global Rules** file at a time.
 
 #### (d) Antigravity IDE (VSIX Extension) Install / Upgrade Path
 
@@ -111,6 +116,10 @@ If the user also uses **Antigravity IDE**:
 
 ---
 
+### 选择来源
+
+本分支为**未发布的 v2 候选版**。零克隆引导脚本来自 `main`。`--from-github` 和未锁定版本的 `--upgrade` 跟随 GitHub Release。使用本分支已核验产物时指定 `--install --local-dir dist/antigravity-context-monitor-app --no-remote-fallback`。跨版本前保留旧包和同一时点的监控器状态文件与分片副本。回退程序不会自动还原数据。详见[候选版核对与回退](docs/magpie-upgrade-v2/USAGE-REDESIGN.md)及 [1.18.5 回顾](docs/releases/1.18.5.md#中文)。
+
 ### 智能体快速执行路径
 
 #### (a) 无需克隆仓库，直接从 GitHub Releases 一键安装 / 升级
@@ -145,14 +154,15 @@ If the user also uses **Antigravity IDE**:
 #### (c) 安装后验收（`--status`）
 
 ```bash
-node scripts/install-app-plugin.mjs --status --check-remote
+node scripts/install-app-plugin.mjs --status --json
 ```
 
-可追加 `--json` 获取结构化输出。向用户汇报前请确认：
-- `appPlugin.installed === true`、`appPlugin.version` 与目标版本一致且 `appPlugin.buildId` 与预期构建标识一致；
+需要与 GitHub 比较时才追加 `--check-remote`。向用户汇报前逐项确认。
+- `appPlugin.installed === true`、`appPlugin.version` 与目标包版本一致且 `appPlugin.buildId` 与预期构建标识一致；
 - `appPlugin.enabled === true`（存在 `agy` 时也可用 `agy plugin list --json` 复核）；
 - 若 `sidecar.reloadRequired === true`（磁盘版本或 `buildId` 与运行中 Sidecar 不同），**切勿强杀 Antigravity**，请向用户提供 `[Antigravity Context Monitor](customization://antigravity-context-monitor)` 让其安全关闭再重新开启插件；
-- Sidecar 就绪后，可提供 `[Context Monitor](sidecar://antigravity-context-monitor/context_monitor/)` 一键打开侧栏视图（`AUX_PANE`），或提示用户在左侧导航 **Plugins → Context Monitor** 打开 6 主标签宽屏视图（**概览 · 模型调用 · 会话 · 用量与费用 · 模型与配额 · 设置** + 顶栏 `ⓘ`）。App 端首次打开概览页会显示可关闭的**悬浮层与 CDP 引导**横幅，**设置**页首项为**版本与更新**，另有**悬浮层与 CDP**卡片和 **Antigravity 全局规则**编辑器。编辑前请核对卡片显示的路径；编辑器每次只处理一个全局规则文件。
+- 核对 `sidecar.processActive`、`healthResponsive`、`runningVersion`、`runningBuildId`。即使 `reloadRequired` 为假，未运行或无响应仍需单独说明。仅在 Sidecar 就绪后提供 [Context Monitor](sidecar://antigravity-context-monitor/context_monitor/) 打开 `AUX_PANE`。从 **Plugins → Context Monitor** 打开 `SIDEBAR`。
+- v2 有**概览 · 请求 · 会话 · 上下文 · 用量与费用 · 配额 · 设置**七个主标签，顶栏 **ⓘ** 打开关于。已绑定的本机面板默认显示清理后的项目短名和会话标题，共享屏幕前点盾牌切到严格模式，保持账号和路径打码。主题与悬停提示在**设置 → 外观与语言**。**悬浮层与 CDP** 按需开启。编辑 **Antigravity 全局规则**前先核对路径，每次只处理一个文件。
 
 #### (d) Antigravity IDE（VSIX 扩展）安装 / 升级
 

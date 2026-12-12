@@ -15,8 +15,9 @@ import type { StorageDiagnostics, UpdateStatusView } from './webview-settings-ta
 import type { DailyStore } from './daily-store';
 import type { MonitorStatus, OverviewDestination, AgyUsageCliUiStatus, QuotaCapUiSummary } from './monitor-overview';
 import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
+import type { RequestHistory } from './core/request-history';
 import type { CalibrateAgyUsageActionPayload } from './core/quota-cap-runtime';
-import type { AppSettings, DurableStateCommitReceipt } from './durable-state';
+import type { AppSettings, DurableState, DurableStateCommitReceipt } from './durable-state';
 import type { PersistedModelDNA } from './model-dna-store';
 import type { ContextBreakdownSnapshot } from './context-breakdown';
 import type { TurnDiagnosticsSummary } from './turn-diagnostics';
@@ -162,6 +163,11 @@ export interface IdePanelHostBridge {
     updateSharedAppSetting(key: string, value: unknown): Promise<SharedAppSettingUpdateResult>;
     setSharedOrchestratorPricingMode(mode: OrchestratorPricingMode): Promise<SharedOrchestratorModeResult>;
     syncDurableStateFromDisk(refreshUi?: boolean): boolean;
+    getRequestHistory?(): RequestHistory | undefined;
+    getHistorySource?(): {
+        scope: object;
+        store: Pick<DurableState, 'historyPublication' | 'pendingHistoryPublication' | 'getCommitStatus'>;
+    } | undefined;
     getCachedCliUsageDays(force?: boolean): CliDailyUsageRecord[];
     checkIdeReleaseUpdates(force?: boolean): Promise<UpdateCheckResult>;
     getLastUpdateStatusView(): UpdateStatusView | null;

@@ -5,7 +5,6 @@ import {
     getCopyRegister,
     getLanguage,
     renderDualLayerHelpButtonHtml,
-    renderTakeawayBannerHtml,
     t,
     tBi,
     tHtml,
@@ -14,7 +13,7 @@ import {
     type CopyRegister,
 } from './i18n-core';
 import {
-    allocateWaffle400,
+    contextCategory,
     computeContextHealthScore,
     isClaudeFamilyModel,
     renderPartition7BarSvgHtml,
@@ -39,6 +38,7 @@ import {
     CONTEXT_FREE_SPACE_META,
     buildDotMatrix,
     getMeasurementNote,
+    type CompactionCheckpoint,
     type ContextBreakdownItem,
     type ContextBreakdownSnapshot,
     type ContextCategoryKey,
@@ -49,7 +49,7 @@ import type { GMCallEntry, GMConversationData } from './gm/types';
 import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
 import {
     buildQuotaCapUiSummary, extractOverviewTelemetry, formatCompactTokens, formatOverviewCost, formatOverviewSavings,
-    formatQuotaWindowPercent, getContextReading, getContextRemaining, quotaPercentage,
+    formatQuotaLevelPercent, getContextReading, getContextRemaining, quotaPercentage,
     resolveActiveOrchestratorRoute, selectMonitorQuotaGroups, usableCount,
     type AgyUsageCliUiStatus, type MonitorStatus, type OverviewTelemetryInput, type OverviewTelemetrySnapshot,
     type QuotaCapPoolUiSummary, type QuotaCapUiSummary, type QuotaCapWindowUiSummary,
@@ -84,6 +84,8 @@ import {
     type QuotaWindowMode,
 } from './quota-runway';
 import { formatResetAbsolute } from './reset-time';
+import { parsePositivePoolResetMs } from './pool-utils';
+import { quotaGroupAt } from './webview-profile-tab';
 import {
     formatCachePercent,
     formatLatency,
@@ -95,6 +97,8 @@ import {
 import type { ContextUsage } from './tracker';
 import type { CdpStatus } from './app/sidecar-types';
 import { ICON } from './webview-icons';
+import { buildOverviewActivity, getOverviewActivityStyles } from './webview-overview-activity';
+import type { RequestLedgerRow } from './webview-requests-tab';
 import { esc, richTipAttrs, tBiHtml, type RichTipSpec } from './webview-helpers';
 
 // ─── Pure Compression Stats Helper (shared with statusbar.ts, zero vscode) ───
@@ -133,6 +137,71 @@ export function calculateCompressionStats(usage: ContextUsage): CompressionStats
     }
 
     return null;
+}
+
+const MAX_COMPACTION_TIP_ITEMS = 8;
+
+function formatCompactionCheckpointLine(cp: CompactionCheckpoint): string {
+    const saved = Number.isFinite(cp.savedTokens) && cp.savedTokens > 0 ? cp.savedTokens : 0;
+    return `#${cp.stepIndex}: ${formatCompactTokens(cp.beforeTokens)} → ${formatCompactTokens(cp.afterTokens)} (−${formatCompactTokens(saved)})`;
+}
+
+function buildCompactionHistoryTipDetails(
+    checkpoints: readonly CompactionCheckpoint[],
+    effectiveCount: number,
+    compression?: CompressionStats | null,
+): { title: string; body: string; meta?: string } {
+    const title = tBi('Session Compactions', '会话压缩次数');
+    if (checkpoints.length > 0) {
+        const totalReclaimed = checkpoints.reduce(
+            (sum, cp) => sum + (Number.isFinite(cp.savedTokens) && cp.savedTokens > 0 ? cp.savedTokens : 0),
+            0,
+        );
+        const shown = checkpoints.length > MAX_COMPACTION_TIP_ITEMS
+            ? checkpoints.slice(-MAX_COMPACTION_TIP_ITEMS)
+            : checkpoints;
+        const hiddenEarlier = checkpoints.length - shown.length;
+        const header = hiddenEarlier > 0
+            ? tBi(
+                `Showing latest ${shown.length} of ${checkpoints.length} compaction checkpoints (+${hiddenEarlier} earlier):`,
+                `显示最近 ${shown.length} / ${checkpoints.length} 次压缩检查点（另有 ${hiddenEarlier} 次较早记录）：`,
+            )
+            : tBi(
+                `${checkpoints.length === 1 ? '1 compaction checkpoint recorded' : `${checkpoints.length} compaction checkpoints recorded`}:`,
+                `已记录 ${checkpoints.length} 次压缩检查点：`,
+            );
+        const lines = [header, ...shown.map(formatCompactionCheckpointLine)];
+        const meta = totalReclaimed > 0
+            ? tBi(
+                `Total reclaimed: −${formatNumber(totalReclaimed)} tokens`,
+                `累计释放：−${formatNumber(totalReclaimed)} tokens`,
+            )
+            : tBi(
+                `Checkpoints recorded: ${checkpoints.length}`,
+                `已记录检查点：${checkpoints.length} 个`,
+            );
+        return { title, body: lines.join('\n'), meta };
+    }
+    if (effectiveCount >= 1) {
+        const base = tBi(
+            'Auto-compaction detected in this session (earlier checkpoint steps are not available in the current trajectory window).',
+            '检测到本会话发生过自动压缩（当前轨迹窗口中暂未包含较早检查点步骤明细）。',
+        );
+        const dropMeta = compression && compression.dropTokens > 0
+            ? tBi(
+                `Latest drop: −${formatNumber(compression.dropTokens)} tokens (${number(compression.dropPercent, 1)}%)`,
+                `最近释放：−${formatNumber(compression.dropTokens)} tokens（${number(compression.dropPercent, 1)}%）`,
+            )
+            : undefined;
+        return { title, body: base, ...(dropMeta ? { meta: dropMeta } : {}) };
+    }
+    return {
+        title,
+        body: tBi(
+            'No auto-compaction has occurred in this session yet.',
+            '本会话尚未发生上下文自动压缩。',
+        ),
+    };
 }
 
 // ─── Shared v1.17.5 / v1.17.6 Types & Banner/Runway Helpers ─────────────────
@@ -215,6 +284,13 @@ export interface CompactionRecoveryBriefData {
 }
 
 export interface OverviewExtras extends OverviewTelemetryInput {
+    /** Window-scoped display handle for the usage shown in diagnostics. */
+    diagnosticsHandle?: string;
+    /** Same projection as the requests tab, including scoped labels and per-call prices. */
+    requests?: readonly RequestLedgerRow[];
+    historyNotice?: string;
+    /** Shared with Context and HUD for this subject and render only. Null means no readings. */
+    activeOverviewTelemetry?: OverviewTelemetrySnapshot | null;
     contextBreakdown?: ContextBreakdownSnapshot | null;
     quotaRunways?: Record<string, QuotaRunwayEstimate>;
     isCustomModelActive?: boolean;
@@ -300,7 +376,7 @@ export interface OverviewExtras extends OverviewTelemetryInput {
     copyRegister?: CopyRegister;
     /** v2.1: Orthogonal colorblind-safe SVG pattern overlay flag. */
     a11yPatternOverlay?: boolean;
-    /** v2.1: Optional 7+1 partition token map for Overview compact partition bar. */
+    /** v2.1: Optional raw partition counts for Overview compact partition bar. */
     partitionTokens?: Readonly<Partial<Record<string, number>>> | null;
     /** v2.1: Optional pre-computed remaining turns headroom estimate (`~N turns`). */
     headroomTurns?: number | null;
@@ -454,16 +530,19 @@ export function buildAppOnboardingBannerHtml(telemetry?: OverviewExtras): string
     const inst = Boolean(telemetry.cdpStatus?.launcherStatus?.installed);
     const reg: CopyRegister = telemetry.copyRegister ?? getCopyRegister();
     const badgeLabel = reg === 'technical'
-        ? tBiHtml('Overlays & CDP Setup', '悬浮层与 CDP 引导')
-        : tBiHtml('Floating Overlays Setup', '窗口浮条与进度环引导');
-    const bodyCopy = reg === 'technical'
-        ? tBiHtml('Enable optional Top Bar & Composer Ring via the zero-patch, auto-update-proof CDP Launcher.', '通过零魔改、抗自动更新的持久化 CDP 启动器开启顶部状态栏与输入框圆环。')
-        : tBiHtml('Enable optional Top Bar Pill & Composer Ring via the zero-patch, auto-update-proof Overlay Enhancer Launcher.', '通过零魔改、抗自动更新的悬浮增强启动器开启窗口右上角浮条与输入框进度环。');
+        ? tBiHtml('Overlays & CDP Setup', '悬浮层与 CDP 设置')
+        : tBiHtml('Optional window overlays', '可选功能 · 窗口浮条与进度环');
+    const bodyCopy = tBiHtml(
+        'The launcher adds a status bar and composer ring. The side panel works without it.',
+        '启动器可开启顶部状态栏和输入框进度环。侧栏可独立使用。',
+    );
     const btnCreateLabel = inst
         ? tBiHtml('Recreate Overlay Launcher', '重新创建启动器')
-        : tBiHtml('1-Click Create Overlay Launcher', '一键创建悬浮增强启动器');
+        : tBiHtml('Create overlay launcher', '创建悬浮增强启动器');
     const btnSettingsLabel = tBiHtml('Open Overlay Settings', '打开悬浮增强设置');
-    return `<section class="app-onboarding-banner" id="appOnboardingBanner" data-app-onboarding-banner="true" data-cdp-connected="${cdpOn}" data-launcher-installed="${inst}" aria-labelledby="app-onboarding-heading"><div class="app-onboarding-head"><span class="app-onboarding-badge">${ICON.bolt} <span>${badgeLabel}</span></span><h3 id="app-onboarding-heading" class="app-onboarding-title">${tBiHtml('Sidecar works zero-config — want persistent overlays too?', '核心侧栏已开箱即用 —— 想开启桌面常驻悬浮层吗？')}</h3></div><p class="app-onboarding-body">${bodyCopy}</p><div class="app-onboarding-actions"><button type="button" class="action-btn stg-btn-primary" id="onboardingSetupCdpBtn" data-action="setupCdpLauncher" data-feedback-id="onboardingFeedback"><span>${btnCreateLabel}</span></button><button type="button" class="action-btn" id="onboardingGoCdpBtn" data-action="openOverlaysCdpSettings"><span>${btnSettingsLabel}</span></button><button type="button" class="action-btn app-onboarding-dismiss-btn" id="onboardingDismissBtn" data-action="dismissAppOnboarding"><span>${tBiHtml("Don't show again", '不再提示')}</span></button><span id="onboardingFeedback" class="threshold-feedback" role="status"></span></div></section>`;
+    return `<details class="app-onboarding-banner" id="appOnboardingBanner" data-state-key="overview-onboarding" data-app-onboarding-banner="true" data-cdp-connected="${cdpOn}" data-launcher-installed="${inst}">
+        <summary id="app-onboarding-heading">${badgeLabel}</summary>
+        <p class="app-onboarding-body">${bodyCopy}</p><div class="app-onboarding-actions"><button type="button" class="action-btn stg-btn-primary" id="onboardingSetupCdpBtn" data-action="setupCdpLauncher" data-feedback-id="onboardingFeedback"><span>${btnCreateLabel}</span></button><button type="button" class="action-btn" id="onboardingGoCdpBtn" data-action="openOverlaysCdpSettings"><span>${btnSettingsLabel}</span></button><button type="button" class="action-btn app-onboarding-dismiss-btn" id="onboardingDismissBtn" data-action="dismissAppOnboarding"><span>${tBiHtml("Don't show again", '不再提示')}</span></button><span id="onboardingFeedback" class="threshold-feedback" role="status"></span></div></details>`;
 }
 
 export function buildStaleBannerHtml(staleState: MonitorStaleState | null | undefined, keyPrefix = 'stale'): string {
@@ -500,6 +579,7 @@ export function evaluateLowQuotaWarning(
     groups: readonly ModelQuotaGroup[],
     threshold: number | undefined,
     isCustomModelActive = false,
+    now = Date.now(),
 ): LowQuotaWarningState | null {
     if (isCustomModelActive) { return null; }
     if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold <= 0) {
@@ -508,7 +588,8 @@ export function evaluateLowQuotaWarning(
     const clampedThreshold = Math.min(99, Math.max(1, Math.round(threshold)));
     const triggered: LowQuotaWarningItem[] = [];
 
-    for (const group of groups) {
+    for (const raw of groups) {
+        const group = quotaGroupAt(raw, now);
         let minFrac: number | null = null;
         let windowLabel: string | undefined;
         let resetTime: string | null | undefined = group.resetTime;
@@ -528,7 +609,7 @@ export function evaluateLowQuotaWarning(
         if (group.weeklyQuota) {
             consider(group.weeklyQuota.remainingFraction, t('quota.weekly'), group.weeklyQuota.resetTime);
         }
-        if (minFrac === null && group.minimum !== null) {
+        if (!group.fiveHourQuota && !group.weeklyQuota && group.minimum !== null) {
             consider(group.minimum, undefined, group.resetTime);
         }
         if (minFrac === null) { continue; }
@@ -557,7 +638,9 @@ export function buildLowQuotaWarningBannerHtml(
     if (!warning || !Array.isArray(warning.pools) || warning.pools.length === 0) {
         return '';
     }
-    const poolChips = warning.pools.map((pool) => {
+    const pools = warning.pools.filter(pool => (parsePositivePoolResetMs(pool.resetTime) ?? Infinity) > now);
+    if (!pools.length) { return ''; }
+    const poolChips = pools.map((pool) => {
         const winPart = pool.windowLabel ? ` (${esc(pool.windowLabel)})` : '';
         const resetPart = pool.resetTime ? ` · ${formatResetDurationHtml(pool.resetTime, now)}` : '';
         return `<span class="low-quota-pool-chip" data-low-quota-pool="${esc(pool.poolKey)}">
@@ -593,7 +676,7 @@ export function buildLowQuotaWarningBannerHtml(
 type JargonKey = 'ttft' | 'dual-cap' | 'session-cost';
 
 const JARGON_CATALOG = `ttft\tFirst-Token Wait\t首字响应耗时\tWait time until the first output token.\t发出请求到收到首个返回词元的等待耗时。
-dual-cap\tAuto-Compact Line vs Max Capacity\t自动精简线 vs 最大容量\tAuto-compaction triggers before the physical model window fills.\t自动精简线早于底层模型最大物理窗口触发。
+dual-cap\tAuto-summary and capacity\t自动整理与总容量\tThe app may summarize older messages before the model window fills.\t应用可能在用满模型窗口前整理较早的消息。
 session-cost\tAPI Reference Cost\tAPI 参考费用\tEquivalent public API spend (reference only, not your bill).\t按公开单价折算的参考费用，并非实际订阅账单。`;
 
 const JARGON_MAP: Record<string, readonly [string, string, string, string]> = Object.fromEntries(
@@ -616,10 +699,10 @@ const TIER_200K_NOTICE_ZH = 'Gemini 4 在整个 1M 窗口内统一平价，无 >
 const CACHE_REUSE_PREFIX_EN = 'Real server-side Prompt Cache reuse: ';
 const CACHE_REUSE_PREFIX_ZH = '真实服务端提示词缓存复用：';
 
-const OVERVIEW_GLOSSARY_CATALOG = `Auto-Compact Line vs Max Capacity\t自动精简线 vs 最大容量\tAuto-Compact summarizes older turns; Max Capacity is the model's physical window.\t自动精简线触发早期对话总结；最大容量为模型物理窗口上限。
+const OVERVIEW_GLOSSARY_CATALOG = `Auto-summary guide (Auto-Compact)\t自动整理参考线（自动精简线）\tA guide to space left before the app summarizes older messages. Model capacity is a separate limit.\t估算整理较早消息前还能用多少空间。模型总容量是另一个上限。
 200K Long-Context Reference\t200K 长上下文参考线\tMarks 200K prompt depth for long-context awareness. {t200e}\t标记 200K 上下文深度参考位置。{t200z}
-Prompt Cache Reuse\t上文复用（对话缓存）\t{cpe}Gemini 4 retains automatic cache well past 5m with zero false cliff alarms.\t{cpz}Gemini 4 停顿超过 5 分钟仍可自动高比例复用，不误报过期。
-First-Token Wait & Output Speed\t首字响应与生成速度\tFirst-token wait measures initial delay; calls <20 tokens or <0.3s show Short sample.\t首字响应为首次输出等待耗时；输出过短记为短样本。
+Prompt Cache Reuse\t上文复用（对话缓存）\t{cpe}Gemini 4 can reuse input past 5m. The server reports actual reuse.\t{cpz}Gemini 4 停顿超过 5 分钟仍可能复用输入，以服务端记录为准。
+First-Token Wait & Output Speed\t首字响应与生成速度\tFirst-token wait measures initial delay. Very short outputs may not yield a reliable speed.\t首字响应为首次输出等待耗时；输出过短记为短样本。
 Quota Burn Pace & Forecast\t配额消耗节奏与预测\tCompares used % against elapsed cycle time (2-tone vertical tick).\t将已用比例与当前周期走过的时间刻度（双色竖线）对比。
 API Reference Cost\tAPI 参考费用\tPublic API rate estimate for value reference (not your subscription bill).\t按公开 API 单价折算的参考费用，并非实际订阅账单。`;
 
@@ -676,15 +759,15 @@ function buildObservationMarkersHtml(
     label: string,
     proj: SurfaceObservationProjection,
     watermarks: ContextDualWatermark | null,
+    pills: string[],
 ): string {
     const tone = observationHealthTone(proj);
     const baseMeter = meter(label, proj.geometryFillPct, proj.primaryPctText, tone);
     const markerItems: ContextThresholdMarker[] = proj.markers ? [...proj.markers] : [];
     const ticks: string[] = [];
-    const pills: string[] = [];
 
     for (const mk of markerItems) {
-        const leftPct = Math.max(2, Math.min(100, mk.positionPct));
+        const leftPct = Math.max(0, Math.min(100, mk.positionPct));
         const is200k = mk.id === 'tier_200k';
         const isCompaction = mk.id === 'compaction_limit';
         const tickCls = is200k
@@ -726,7 +809,7 @@ function buildObservationMarkersHtml(
 
     if (ticks.length === 0 && pills.length === 0) {
         if (proj.actualBasis === 'compaction' && watermarks) {
-            return buildDualWatermarkMeterHtml(label, proj.geometryFillPct, proj.primaryPctText, tone, watermarks);
+            return buildDualWatermarkMeterHtml(label, proj.geometryFillPct, proj.primaryPctText, tone, watermarks, pills);
         }
         return baseMeter;
     }
@@ -734,8 +817,7 @@ function buildObservationMarkersHtml(
     return `<div class="overview-meter-wrap" data-dual-watermark="true" data-marker-axis="${esc(proj.actualBasis)}">
         ${baseMeter}
         <div class="overview-meter-markers">${ticks.join('')}</div>
-    </div>
-    ${pills.length > 0 ? `<div class="overview-watermark-meta">${pills.join('')}</div>` : ''}`;
+    </div>`;
 }
 
 function buildD9SelectionBannersHtml(telemetry?: OverviewExtras): string {
@@ -964,12 +1046,12 @@ function ovSegSwitch(
     settingKey: string,
     activeValue: string,
     ariaLabel: string,
-    items: ReadonlyArray<{ val: string; labelHtml: string; tip?: string }>,
+    items: ReadonlyArray<{ val: string; labelHtml: string; tip?: string; disabled?: boolean }>,
     extraCls = '',
 ): string {
     const btns = items.map(it => {
         const active = activeValue === it.val;
-        return `<button type="button" class="ov-seg-btn${active ? ' is-active' : ''}" data-action="setOverviewSetting" data-setting-key="${settingKey}" data-setting-value="${it.val}" aria-pressed="${active}"${it.tip || ''}>${it.labelHtml}</button>`;
+        return `<button type="button" class="ov-seg-btn${active ? ' is-active' : ''}" data-action="setOverviewSetting" data-setting-key="${settingKey}" data-setting-value="${it.val}" aria-pressed="${active}"${it.disabled ? ' disabled' : ''}${it.tip || ''}>${it.labelHtml}</button>`;
     }).join('');
     return `<span class="ov-seg-switch${extraCls ? ` ${extraCls}` : ''}" role="group" data-setting-switch="${settingKey}" aria-label="${esc(ariaLabel)}">${btns}</span>`;
 }
@@ -1076,15 +1158,12 @@ function buildCompactionRecoveryBriefHtml(brief: CompactionRecoveryBriefData | n
 /**
  * SANROKstudio Graphite Quota Tone (`CC-38`, `CC-46`):
  * Evaluates strictly by `usedPct = 100 - remainingPercent`:
- * - `usedPct < 65%` (`remaining > 35%`) -> calm `'graphite'` (`--ed-chrome-fill`)
+ * - `usedPct < 65%` (`remaining > 35%`) -> normal period color
  * - `65% <= usedPct < 85%` (`15% < remaining <= 35%`) -> `'warn'` (`--ed-warn`)
  * - `usedPct >= 85%` (`remaining <= 15%`) -> `'attention'` (`--ed-danger`)
  */
 function quotaMeterTone(remainingPercent: number): MeterTone {
-    const usedPct = 100 - remainingPercent;
-    if (usedPct >= 85) { return 'attention'; }
-    if (usedPct >= 65) { return 'warn'; }
-    return 'graphite';
+    return contextMeterTone(100 - remainingPercent);
 }
 
 function meter(
@@ -1141,32 +1220,13 @@ function modelFamilyCountHtml(count: number): string {
 
 function formatResetDurationHtml(resetTime: string | null | undefined, now: number): string {
     if (!resetTime) { return tBiHtml('Reset time unavailable', '暂无重置时间'); }
-    const at = Date.parse(resetTime);
-    if (!Number.isFinite(at) || at <= 0 || !Number.isFinite(now)) {
+    const at = parsePositivePoolResetMs(resetTime);
+    if (at === null || !Number.isFinite(now)) {
         return tBiHtml('Reset time unavailable', '暂无重置时间');
     }
-    const minutes = Math.ceil((at - now) / 60_000);
-    let remaining: string;
-    if (minutes <= 0) {
-        remaining = tBiHtml('Reset time passed', '已到重置时间');
-    } else {
-        const hours = Math.floor(minutes / 60);
-        const days = Math.floor(hours / 24);
-        const remHours = hours % 24;
-        const remMinutes = minutes % 60;
-        if (days > 0) {
-            remaining = remHours > 0
-                ? tBiHtml(`${days}d ${remHours}h`, `${days} 天 ${remHours} 小时`)
-                : tBiHtml(`${days}d`, `${days} 天`);
-        } else if (hours > 0) {
-            remaining = remMinutes > 0
-                ? tBiHtml(`${hours}h ${remMinutes}m`, `${hours} 小时 ${remMinutes} 分钟`)
-                : tBiHtml(`${hours}h`, `${hours} 小时`);
-        } else {
-            remaining = tBiHtml(`${minutes}m`, `${minutes} 分钟`);
-        }
-    }
-    return `${remaining} · ${esc(formatResetAbsolute(resetTime))}`;
+    const remaining = at <= now ? tBiHtml('Awaiting update', '等待读取')
+        : `${tBiHtml('Reset in', '距重置')} ${formatRunwayDurationHtml(at - now)}`;
+    return `${remaining} <span class="ov-at">· ${esc(formatResetAbsolute(resetTime))}</span>`;
 }
 
 function quotaResetHtml(group: Pick<ModelQuotaGroup, 'resetDiffers' | 'resetTime'>, now: number): string {
@@ -1217,6 +1277,8 @@ function dualQuotaWindowHtml(
     win: QuotaWindowSummary,
     now: number,
     direction: QuotaDirectionMode,
+    tighter: boolean,
+    selected: boolean,
     winCap?: QuotaCapWindowUiSummary,
     poolCap?: QuotaCapPoolUiSummary,
     isNarrow360 = false,
@@ -1228,7 +1290,7 @@ function dualQuotaWindowHtml(
     const validFrac = typeof rawFrac === 'number' && Number.isFinite(rawFrac) && rawFrac >= 0 && rawFrac <= 1 ? rawFrac : null;
     const unknown = validFrac === null;
     const displayFrac = validFrac === null ? null : direction === 'used' ? 1 - validFrac : validFrac;
-    const pctText = displayFrac === null ? tBi('Unknown', '未知') : formatQuotaWindowPercent(displayFrac);
+    const pctText = displayFrac === null ? tBi('Unknown', '未知') : formatQuotaLevelPercent(displayFrac * 100, direction === 'used');
     const pctHtml = unknown ? `<span class="overview-quota-unknown">${tBiHtml('Unknown', '未知')}</span>` : `<strong>${esc(pctText)}</strong>`;
 
     // 2-Tone .q-elapsed tick + [-5%, +5%] pace deadband (`CC-46`)
@@ -1245,9 +1307,11 @@ function dualQuotaWindowHtml(
                 ? elapsedPct
                 : 100 - elapsedPct
             : null;
+    const tone = validFrac === null ? 'default' : quotaMeterTone(validFrac * 100);
+    const directionLabel = direction === 'used' ? tBi('Used', '已用') : tBi('Remaining', '剩余');
     const meterHtml = displayFrac === null || validFrac === null
         ? '<div class="overview-meter is-unknown" aria-hidden="true"></div>'
-        : meter(`${groupLabel} · ${labelPlain}`, displayFrac * 100, pctText, quotaMeterTone(validFrac * 100), tickPositionPct);
+        : meter(`${groupLabel} · ${labelPlain} · ${directionLabel}`, displayFrac * 100, pctText, tone, tickPositionPct);
 
     let paceRowHtml = '';
     if (validFrac !== null && elapsedPct !== null && !isNarrow360) {
@@ -1263,7 +1327,7 @@ function dualQuotaWindowHtml(
         paceRowHtml = `<p class="overview-meta q-pace-note" data-pace-delta="${delta}">${paceTextHtml}</p>`;
     }
 
-    const baseBody = `${labelPlain} · ${direction === 'used' ? tBi('Used', '已用') : tBi('Remaining', '剩余')} ${pctText}`;
+    const baseBody = `${labelPlain} · ${directionLabel} ${pctText}`;
     const capTip = winCap && poolCap ? buildQuotaCapTipDetails(winCap, poolCap) : null;
     const resetMeta = win.resetTime ? `${tBi('Reset', '重置')}: ${formatResetAbsolute(win.resetTime)}` : '';
     const combinedMeta = [resetMeta, capTip?.disclaimer || ''].filter(Boolean).join(' · ') || undefined;
@@ -1279,13 +1343,13 @@ function dualQuotaWindowHtml(
         : '';
     return `<div class="quota-dual-item" data-quota-window="${kind}"${winTipAttrs}>
         <div class="quota-dual-head">
-            <span class="quota-dual-label">${labelHtml}</span>
+            <span class="quota-dual-label"${selected ? ' aria-current="true"' : ''}>${labelHtml}${tighter ? ` · ${tBiHtml('Tighter', '较紧')}` : ''}</span>
             <span class="quota-dual-pct">${pctHtml}</span>
         </div>
         ${meterHtml}
+        <p class="overview-meta quota-dual-reset">${formatResetDurationHtml(win.resetTime, now)}</p>
         ${paceRowHtml}
         ${capRowHtml}
-        <p class="overview-meta quota-dual-reset">${formatResetDurationHtml(win.resetTime, now)}</p>
     </div>`;
 }
 
@@ -1593,16 +1657,12 @@ function measurementBadgeMeta(state: ContextMeasurementState): { cls: string; ht
     }
 }
 
-function categoryFallbackColor(key: ContextCategoryKey): string {
-    return CONTEXT_CATEGORY_META[key]?.fallbackColor || '#A8A29E';
-}
-
 function buildCategoryDrawerTemplateHtml(
     seg: ContextCategorySegment,
     fallbackItems: readonly ContextBreakdownItem[],
+    register: CopyRegister,
 ): string {
     const meta = CONTEXT_CATEGORY_META[seg.key];
-    const fallback = categoryFallbackColor(seg.key);
     const items = (seg.topItems && seg.topItems.length > 0)
         ? seg.topItems.slice(0, 3)
         : fallbackItems.filter(it => it.category === seg.key).slice(0, 3);
@@ -1617,8 +1677,8 @@ function buildCategoryDrawerTemplateHtml(
     return `<template data-ctx-drawer-cat="${seg.key}">
         <div class="ctx-drawer-head">
             <span class="ctx-drawer-title-wrap">
-                <span class="ctx-legend-swatch" style="background:var(${seg.colorToken}, ${fallback})" aria-hidden="true"></span>
-                <span class="ctx-drawer-title">${tBiHtml(seg.labelEn, seg.labelZh)}</span>
+                <span class="ctx-legend-swatch" style="background:var(${seg.colorToken})" aria-hidden="true"></span>
+                <span class="ctx-drawer-title">${esc(contextCategory(seg.key, register).label)}</span>
             </span>
             <button type="button" class="ctx-drawer-close" data-action="closeCtxDrawer" aria-label="${esc(tBi('Close category details', '关闭分类详情'))}">×</button>
         </div>
@@ -1671,6 +1731,7 @@ function buildFreeDrawerTemplateHtml(
 export function buildContextBreakdownCard(
     cb: ContextBreakdownSnapshot | null | undefined,
     watermarks?: ContextDualWatermark | null,
+    register = getCopyRegister(),
 ): string {
     if (!cb) { return ''; }
 
@@ -1715,16 +1776,25 @@ export function buildContextBreakdownCard(
         </div>
     </div>` : '';
 
-    // ── Compaction saved summary chip ──
-    const compactionChipHtml = latestCompaction && latestCompaction.savedTokens > 0
-        ? `<div class="ctx-compaction-chip" data-compaction-saved="${latestCompaction.savedTokens}"${richTipAttrs({
+    // ── Compaction count & saved summary chip (Issue #92) ──
+    const compactionCount = cb.compactionCheckpoints.length;
+    let compactionChipHtml = '';
+    if (latestCompaction && compactionCount > 0) {
+        const chipTip = buildCompactionHistoryTipDetails(cb.compactionCheckpoints, compactionCount);
+        const savedAttr = latestCompaction.savedTokens > 0
+            ? ` data-compaction-saved="${latestCompaction.savedTokens}"`
+            : '';
+        const savedDetailHtml = latestCompaction.savedTokens > 0
+            ? `<span class="ctx-compaction-label">${tBiHtml('Latest saved', '最近节省')}</span><strong>−${esc(formatCompactTokens(latestCompaction.savedTokens))} tokens</strong><span class="ctx-compaction-range">(${esc(formatCompactTokens(latestCompaction.beforeTokens))} → ${esc(formatCompactTokens(latestCompaction.afterTokens))})</span>`
+            : `<span class="ctx-compaction-range">(${esc(formatCompactTokens(latestCompaction.beforeTokens))} → ${esc(formatCompactTokens(latestCompaction.afterTokens))})</span>`;
+        compactionChipHtml = `<div class="ctx-compaction-chip" data-compaction-count="${compactionCount}"${savedAttr}${richTipAttrs({
             key: 'overview:ctx-compaction-saved',
-            title: tBi('Compaction Checkpoint Saved', '压缩检查点节省'),
-            body: `−${formatNumber(latestCompaction.savedTokens)} tokens (${formatCompactTokens(latestCompaction.beforeTokens)} → ${formatCompactTokens(latestCompaction.afterTokens)})`,
-            meta: `#${latestCompaction.stepIndex}`,
+            title: chipTip.title,
+            body: chipTip.body,
+            meta: chipTip.meta ?? `#${latestCompaction.stepIndex}`,
             focusable: true,
-        })}><span class="ctx-compaction-label">${tBiHtml('Compaction checkpoint saved', '压缩检查点节省')}</span><strong>−${esc(formatCompactTokens(latestCompaction.savedTokens))} tokens</strong><span class="ctx-compaction-range">(${esc(formatCompactTokens(latestCompaction.beforeTokens))} → ${esc(formatCompactTokens(latestCompaction.afterTokens))})</span></div>`
-        : '';
+        })}><span class="ctx-compaction-count-badge">${tBiHtml(`Compactions: ${compactionCount}`, `已压缩 ${compactionCount} 次`)}</span>${savedDetailHtml}</div>`;
+    }
 
     const isAwaiting = cb.measurementState === 'awaiting_generation' || cb.segments.length === 0;
 
@@ -1755,7 +1825,7 @@ export function buildContextBreakdownCard(
             const meta = CONTEXT_CATEGORY_META[seg.key];
             return richTipAttrs({
                 key,
-                title: tBi(seg.labelEn, seg.labelZh),
+                title: contextCategory(seg.key, register).label,
                 body: `${tBi(meta.descEn, meta.descZh)}\n${formatNumber(seg.tokens)} tokens · ${seg.pct.toFixed(1)}% ${tBi('of budget', '占压缩上限')} · ${seg.sharePct.toFixed(1)}% ${tBi('of used', '占当前已用')}`,
                 meta: tBi(
                     `${seg.itemCount} item(s) · Click to lock highlight & view top 3 items + trim tip`,
@@ -1772,15 +1842,14 @@ export function buildContextBreakdownCard(
 
         const segBarSlices = cb.segments.map((seg) => {
             const rawW = (seg.tokens / denom) * 100;
-            const widthPct = Math.max(0.8, Math.min(100, rawW));
-            const fallback = categoryFallbackColor(seg.key);
-            return `<span class="ctx-seg-slice" data-ctx-cat="${seg.key}" tabindex="0" role="button" aria-label="${esc(`${tBi(seg.labelEn, seg.labelZh)}: ${formatNumber(seg.tokens)} tokens (${seg.pct.toFixed(1)}%)`)}" style="width:${widthPct.toFixed(2)}%;background:var(${seg.colorToken}, ${fallback})"${makeCatTip(seg, `overview:ctx-bar:${seg.key}`)}></span>`;
+            const widthPct = Math.min(100, rawW);
+            return `<span class="ctx-seg-slice" data-ctx-cat="${seg.key}" tabindex="0" role="button" aria-label="${esc(`${contextCategory(seg.key, register).label}: ${formatNumber(seg.tokens)} tokens (${seg.pct.toFixed(1)}%)`)}" style="width:${widthPct}%;background:var(${seg.colorToken})"${makeCatTip(seg, `overview:ctx-bar:${seg.key}`)}></span>`;
         }).join('');
-        const freeSlice = freePct > 0.5
-            ? `<span class="ctx-seg-slice is-free" data-ctx-cat="free" tabindex="0" role="button" aria-label="${esc(`${tBi(CONTEXT_FREE_SPACE_META.labelEn, CONTEXT_FREE_SPACE_META.labelZh)}: ${formatNumber(freeTokens)} tokens`)}" style="width:${freePct.toFixed(2)}%"${makeFreeTip('overview:ctx-bar:free')}></span>`
+        const freeSlice = freePct > 0
+            ? `<span class="ctx-seg-slice is-free" data-ctx-cat="free" tabindex="0" role="button" aria-label="${esc(`${tBi(CONTEXT_FREE_SPACE_META.labelEn, CONTEXT_FREE_SPACE_META.labelZh)}: ${formatNumber(freeTokens)} tokens`)}" style="width:${freePct}%"${makeFreeTip('overview:ctx-bar:free')}></span>`
             : '';
 
-        const summarySpoken = `${tBi('Context composition', '上下文构成')}: ${formatCompactTokens(cb.usedTokens)} / ${formatCompactTokens(capacity)} (${cb.effectivePct.toFixed(1)}%), ${cb.segments.slice(0, 4).map(s => `${tBi(s.labelEn, s.labelZh)} ${s.pct.toFixed(1)}%`).join(', ')}`;
+        const summarySpoken = `${tBi('Context composition', '上下文构成')}: ${formatCompactTokens(cb.usedTokens)} / ${formatCompactTokens(capacity)} (${cb.effectivePct.toFixed(1)}%), ${cb.segments.slice(0, 4).map(s => `${contextCategory(s.key, register).label} ${s.pct.toFixed(1)}%`).join(', ')}`;
 
         // 20x5 = 100-dot matrix (adapts to 10x10 at <=420px via CSS)
         const dotCells = buildDotMatrix(cb.segments, cb.usedTokens, capacity, 100);
@@ -1790,7 +1859,6 @@ export function buildContextBreakdownCard(
             }
             const catKey = cell.category as ContextCategoryKey;
             const seg = segByKey.get(catKey);
-            const fallback = categoryFallbackColor(catKey);
             const dotTipAttrs = seg
                 ? makeCatTip(seg, `overview:ctx-dot:${cell.index}:${catKey}`)
                 : richTipAttrs({
@@ -1798,33 +1866,39 @@ export function buildContextBreakdownCard(
                     title: tBi(cell.labelEn, cell.labelZh),
                     body: tBi(CONTEXT_CATEGORY_META[catKey].descEn, CONTEXT_CATEGORY_META[catKey].descZh),
                 });
-            return `<span class="ctx-dot" data-ctx-cat="${catKey}" style="background:var(${cell.colorToken}, ${fallback})"${dotTipAttrs} aria-hidden="true"></span>`;
+            return `<span class="ctx-dot" data-ctx-cat="${catKey}" style="background:var(${cell.colorToken})"${dotTipAttrs} aria-hidden="true"></span>`;
         }).join('');
 
         // Interactive legend (only populated segments — never fake 0s)
         const legendHtml = cb.segments.map((seg) => {
-            const fallback = categoryFallbackColor(seg.key);
             return `<li class="ctx-legend-row"><button type="button" class="ctx-legend-item" data-ctx-cat="${seg.key}" aria-pressed="false"${makeCatTip(seg, `overview:ctx-legend:${seg.key}`)}>
-                <span class="ctx-legend-swatch" style="background:var(${seg.colorToken}, ${fallback})" aria-hidden="true"></span>
-                <span class="ctx-legend-name">${tBiHtml(seg.labelEn, seg.labelZh)}</span>
+                <span class="ctx-legend-swatch" style="background:var(${seg.colorToken})" aria-hidden="true"></span>
+                <span class="ctx-legend-name">${esc(contextCategory(seg.key, register).label)}</span>
                 <span class="ctx-legend-val">${esc(formatCompactTokens(seg.tokens))}</span>
                 <span class="ctx-legend-pct">${esc(seg.pct.toFixed(1))}%</span>
             </button></li>`;
         }).join('');
 
+        const freeLegend = freeTokens > 0 ? `<li class="ctx-legend-row"><button type="button" class="ctx-legend-item" data-ctx-cat="free" aria-pressed="false"${makeFreeTip('overview:ctx-legend:free')}>
+            <span class="ctx-legend-swatch" style="background:var(--ed-track)" aria-hidden="true"></span>
+            <span class="ctx-legend-name">${tBiHtml('Remaining', '剩余空间')}</span>
+            <span class="ctx-legend-val">${formatCompactTokens(freeTokens)}</span>
+            <span class="ctx-legend-pct">${freePct.toFixed(1)}%</span>
+        </button></li>` : '';
         const drawerTemplatesHtml = cb.segments
-            .map(seg => buildCategoryDrawerTemplateHtml(seg, cb.largestItems))
+            .map(seg => buildCategoryDrawerTemplateHtml(seg, cb.largestItems, register))
             .join('') + buildFreeDrawerTemplateHtml(cb.usedTokens, capacity, freeTokens, freePct, watermarks);
 
         vizHtml = `
+            <p class="overview-meta">${tBiHtml('Share of the auto-summary guide, including free space', '按自动整理参考线计算，含剩余空间')}</p>
             <div class="ctx-viz-bar-wrap">
-                <div class="ctx-seg-bar" role="img" aria-label="${esc(summarySpoken)}">${segBarSlices}${freeSlice}</div>
+                <div class="ctx-seg-bar" role="group" aria-label="${esc(summarySpoken)}">${segBarSlices}${freeSlice}</div>
             </div>
             <div class="ctx-viz-dots-wrap">
                 <div class="ctx-dot-matrix" role="img" aria-label="${esc(summarySpoken)}">${dotsHtml}</div>
             </div>
             <div class="ctx-selected-drawer" id="ctxSelectedDrawer" data-ctx-drawer-active="" hidden></div>
-            <ul class="ctx-legend" aria-label="${esc(tBi('Context category breakdown', '上下文分类明细'))}">${legendHtml}</ul>
+            <ul class="ctx-legend" aria-label="${esc(tBi('Context category breakdown', '上下文分类明细'))}">${legendHtml}${freeLegend}</ul>
             ${drawerTemplatesHtml}`;
     }
 
@@ -1838,11 +1912,10 @@ export function buildContextBreakdownCard(
             <ol class="ctx-largest-list">
                 ${cb.largestItems.slice(0, 5).map((item, idx) => {
         const meta = CONTEXT_CATEGORY_META[item.category];
-        const fallback = meta?.fallbackColor || '#A8A29E';
         const colorToken = meta?.colorToken || '--ctx-cat-other';
         const itemTipAttrs = richTipAttrs({
             key: `overview:ctx-largest:${idx}`,
-            title: meta ? tBi(meta.labelEn, meta.labelZh) : item.category,
+            title: contextCategory(item.category, register).label,
             body: `${item.title}\n${formatNumber(item.tokens)} tokens · ${item.pct.toFixed(1)}% ${tBi('of used', '占当前已用')}${item.budgetPct > 0 ? ` · ${item.budgetPct.toFixed(1)}% ${tBi('of budget', '占压缩上限')}` : ''}`,
             meta: item.stepIndex !== undefined
                 ? tBi(`From step #${item.stepIndex}`, `来自第 #${item.stepIndex} 步`)
@@ -1850,7 +1923,7 @@ export function buildContextBreakdownCard(
             focusable: true,
         });
         return `<li class="ctx-largest-row" data-ctx-cat="${item.category}"${itemTipAttrs}>
-                        <span class="ctx-legend-swatch" style="background:var(${colorToken}, ${fallback})" aria-hidden="true"></span>
+                        <span class="ctx-legend-swatch" style="background:var(${colorToken})" aria-hidden="true"></span>
                         <span class="ctx-largest-title">${esc(item.title)}</span>
                         <span class="ctx-largest-tokens">${esc(formatCompactTokens(item.tokens))}</span>
                         <span class="ctx-largest-pct">${esc(item.pct.toFixed(1))}%</span>
@@ -1900,15 +1973,16 @@ function buildDualWatermarkMeterHtml(
     spoken: string,
     tone: MeterTone,
     watermarks: ContextDualWatermark | null,
+    pills: string[],
+    native = false,
 ): string {
     const baseMeter = meter(label, percent, spoken, tone);
     if (!watermarks) { return baseMeter; }
 
     const markers: string[] = [];
-    const pills: string[] = [];
 
-    if (watermarks.showLongContextMarker && watermarks.longContextMarkerPctOfCompaction !== null) {
-        const leftPct = Math.max(2, Math.min(98, watermarks.longContextMarkerPctOfCompaction));
+    const leftPct = native ? watermarks.longContextMarkerPctOfPhysical : watermarks.longContextMarkerPctOfCompaction;
+    if (leftPct !== null) {
         const exceeded = watermarks.exceedsLongContextTier;
         const tierBody = exceeded
             ? tBi(`Context (${formatCompactTokens(watermarks.contextUsed)}) crossed 200K. ${TIER_200K_NOTICE_EN}`, `当前上下文（${formatCompactTokens(watermarks.contextUsed)}）已超过 200K。${TIER_200K_NOTICE_ZH}`)
@@ -1932,7 +2006,7 @@ function buildDualWatermarkMeterHtml(
         const compTitle = tBi('Auto-Compaction Ceiling', '自动压缩上限');
         const compTickAttrs = richTipAttrs({ key: 'overview:watermark:compaction-tick', title: compTitle, body: compBody });
         const compPillAttrs = richTipAttrs({ key: 'overview:watermark:compaction-pill', title: compTitle, body: compBody, focusable: true });
-        markers.push(`<span class="overview-watermark-tick is-compaction-cap" data-watermark="compaction-limit" style="left:100%"${compTickAttrs} aria-hidden="true"></span>`);
+        markers.push(`<span class="overview-watermark-tick is-compaction-cap" data-watermark="compaction-limit" style="left:${native ? watermarks.compactionMarkerPct : 100}%"${compTickAttrs} aria-hidden="true"></span>`);
         pills.push(`<span class="overview-watermark-pill" data-watermark-pill="compaction-limit"${compPillAttrs}>${tBiHtml('Compaction', '自动压缩上限')} ${esc(formatCompactTokens(watermarks.compactionLimit))} / ${tBiHtml('Native', '原生上限')} ${esc(formatCompactTokens(watermarks.physicalContextWindow))}</span>`);
     }
 
@@ -1940,7 +2014,7 @@ function buildDualWatermarkMeterHtml(
         return baseMeter;
     }
 
-    return `<div class="overview-meter-wrap" data-dual-watermark="true">${baseMeter}${markers.length > 0 ? `<div class="overview-meter-markers">${markers.join('')}</div>` : ''}</div>${pills.length > 0 ? `<div class="overview-watermark-meta">${pills.join('')}</div>` : ''}`;
+    return `<div class="overview-meter-wrap" data-dual-watermark="true">${baseMeter}${markers.length > 0 ? `<div class="overview-meter-markers">${markers.join('')}</div>` : ''}</div>`;
 }
 
 function buildTurnCacheSummaryHtml(turnCacheInfo: UserTurnCacheSummary | null | undefined): string {
@@ -1971,7 +2045,7 @@ function buildTurnCacheSummaryHtml(turnCacheInfo: UserTurnCacheSummary | null | 
             body: tBi(`Net context change: ${formatted} tokens.`, `本轮上下文净变化：${formatted} tokens。`),
             focusable: true,
         });
-        deltaHtml = `<span class="overview-turn-delta${latest.isCompactionDrop ? ' is-compaction' : ''}" data-turn-net-delta="${latest.netContextDeltaTokens}"${deltaTipAttrs}>${tBiHtml('Δ Context', '上下文净增长')} ${esc(formatted)}</span>`;
+        deltaHtml = `<span class="overview-turn-delta${latest.isCompactionDrop ? ' is-compaction' : ''}" data-turn-net-delta="${latest.netContextDeltaTokens}"${deltaTipAttrs}>${tBiHtml('Δ Context', '上下文净变化')} ${esc(formatted)}</span>`;
     }
     const switchHtml = latest.hadColdCacheSwitch
         ? `<span class="orch-cold-switch-pill"${richTipAttrs({
@@ -2002,31 +2076,19 @@ function resolveActiveConversationCalls(
 
 function sessionDetails(
     usage: ContextUsage,
-    v1176?: {
-        watermarks?: ContextDualWatermark | null;
+    reading: ReturnType<typeof getContextReading>,
+    v1176: {
+        diagnosticsHandle?: string;
         turnCacheHtml?: string;
-        orchestratorSplitHtml?: string;
         observationProjection?: SurfaceObservationProjection | null;
-        contextPctBasis?: ContextDisplayBasis;
         cacheTtlHtml?: string;
         handoffV2Html?: string;
         subjectBadgeHtml?: string;
-        copyRegister?: CopyRegister;
-        headroomTurns?: number | null;
-        compact7BarHtml?: string;
+        compactionCheckpoints?: readonly CompactionCheckpoint[] | null;
     },
-): string {
-    const obsProj = v1176?.observationProjection ?? null;
-    const legacyReading = getContextReading(usage);
-    const reading = obsProj
-        ? {
-            used: obsProj.usedTokens,
-            limit: obsProj.denominatorTokens,
-            percent: obsProj.primaryPct,
-        }
-        : legacyReading;
-    const remaining = getContextRemaining(reading.used, reading.limit);
-    const tokenUnit = 'tokens';
+): { live: string; diagnostics: string } {
+    const obsProj = v1176.observationProjection ?? null;
+    const tokenUnit = tBi('tokens', '词元');
     const compression = calculateCompressionStats(usage);
     const last = usage.lastModelUsage;
     const isPlanner = usage.tokenUsageSource === 'planner';
@@ -2053,10 +2115,6 @@ function sessionDetails(
             ${activeRoute.isCrossPool ? `<span class="orch-route-badge">${tBiHtml('Cross-pool', '跨配额池')}</span>` : ''}
         </div>`
         : '';
-    const contextLabel = tBi('Context used', '上下文占用');
-    const ratio = obsProj
-        ? obsProj.primaryPctText
-        : (reading.percent === null ? '—' : `${number(reading.percent, 1)}%`);
     const precisionTipAttrs = richTipAttrs({
         key: 'overview:precision-badge',
         title: usage.isEstimated ? tBi('Estimated Context Reading', '估算上下文读数') : tBi('Measured Context Reading', '实测上下文读数'),
@@ -2071,18 +2129,31 @@ function sessionDetails(
             ),
         focusable: true,
     });
-    const precisionHtml = `<span class="overview-precision-pill"${precisionTipAttrs}>${usage.isEstimated ? tBiHtml('Estimated', '估算') : tBiHtml('Measured', '实测')}</span>`;
-    const compactionNoticeHtml = obsProj?.compactionWarningActive
-        ? [tBiHtml(
-            `Approaching/exceeding auto-compaction ceiling${obsProj.compactionPct !== null ? ` (${obsProj.compactionPct.toFixed(1).replace(/\.0$/, '')}% of compaction limit)` : ''}`,
-            `接近或超过自动压缩上限${obsProj.compactionPct !== null ? `（已达自动压缩上限的 ${obsProj.compactionPct.toFixed(1).replace(/\.0$/, '')}%）` : ''}`,
-        )]
-        : [];
+    const precisionHtml = obsProj?.isIncomplete || obsProj?.isZeroStepFresh || reading.used === null ? '' : `<span class="overview-precision-pill"${precisionTipAttrs}>${usage.isEstimated ? tBiHtml('Estimated', '估算') : tBiHtml('Measured', '实测')}</span>`;
+    const compactionCheckpoints = v1176.compactionCheckpoints ?? [];
+    const effectiveCompactionCount = compactionCheckpoints.length > 0
+        ? compactionCheckpoints.length
+        : (!obsProj?.isZeroStepFresh && usage.compressionDetected ? 1 : 0);
+    const compactionTip = buildCompactionHistoryTipDetails(
+        compactionCheckpoints,
+        effectiveCompactionCount,
+        compression,
+    );
+    const compactionPillHtml = effectiveCompactionCount >= 1
+        ? `<span class="overview-precision-pill overview-compaction-pill" data-compaction-count="${effectiveCompactionCount}"${richTipAttrs({
+            key: 'overview:compaction-count',
+            title: compactionTip.title,
+            body: compactionTip.body,
+            ...(compactionTip.meta ? { meta: compactionTip.meta } : {}),
+            focusable: true,
+        })}>${compactionCheckpoints.length ? tBiHtml(`Compactions: ${effectiveCompactionCount}`, `已压缩 ${effectiveCompactionCount} 次`) : tBiHtml('Compactions: 1+', '至少已压缩 1 次')}</span>`
+        : '';
+    const over = obsProj ? obsProj.isOverflow : (reading.percent ?? 0) > 100;
     const warnings = [
         ...(usage.hasGaps ? [tBiHtml('Data may be incomplete (some step batches failed to load)', '数据可能不完整（部分步骤批次加载失败）')] : []),
-        ...(obsProj ? (obsProj.isOverflow ? [tBiHtml('Above the context limit', '已超过上下文上限')] : []) : (reading.percent !== null && reading.percent > 100
-            ? [tBiHtml('Above the context limit', '已超过上下文上限')] : [])),
-        ...compactionNoticeHtml,
+        ...(over ? [tBiHtml('Above the context limit', '已超过上下文上限')] : []),
+        ...(obsProj?.compactionWarningActive ? [tBiHtml('Near or above the auto-summary guide', '接近或已超过自动整理参考线')
+            + (obsProj.compactionPct === null ? '' : ` · ${number(obsProj.compactionPct, 1)}%`)] : []),
         ...(usage.imageGenerationIncomplete
             ? [tBiHtml('Image workflow data is incomplete', '图片工作流数据不完整')] : []),
     ];
@@ -2101,6 +2172,12 @@ function sessionDetails(
             key: 'overview:diag:steps',
             title: tBi('Steps', '步骤数'),
             body: tBi('Recorded conversation steps.', '会话记录总步骤数。'),
+        }),
+        metric(tBiHtml('Compactions', '压缩次数'), esc(number(effectiveCompactionCount)), {
+            key: 'overview:diag:compactions',
+            title: compactionTip.title,
+            body: compactionTip.body,
+            ...(compactionTip.meta ? { meta: compactionTip.meta } : {}),
         }),
     ];
     if (usage.compressionDetected) {
@@ -2153,61 +2230,15 @@ function sessionDetails(
     const checkpointId = !isPlanner && isShowModelShortId() && usage.checkpointModel
         ? ` · ${usage.checkpointModel.replace(/^MODEL_PLACEHOLDER_/, '')}` : '';
 
-    const obsAttrs = obsProj
-        ? ` data-observation-subject="${esc(obsProj.subjectCascadeId ?? '')}" data-observation-data-rev="${obsProj.dataRevision}" data-observation-pct="${esc(obsProj.primaryPctText)}" data-observation-denom="${obsProj.denominatorTokens ?? ''}" data-observation-basis="${esc(obsProj.actualBasis)}" data-observation-health="${esc(obsProj.healthStatus)}" data-observation-fill="${obsProj.geometryFillPct}" data-compaction-warning="${esc(obsProj.compactionWarningActive ? obsProj.compactionWarningLevel : 'none')}"`
-        : '';
-
-    const meterBlockHtml = obsProj
-        ? (obsProj.isIncomplete
-            ? `<p class="overview-meta" data-observation-incomplete="true">${tBiHtml('Context measurement unavailable', '暂无上下文计量')}</p>`
-            : buildObservationMarkersHtml(contextLabel, obsProj, v1176?.watermarks ?? null))
-        : (reading.percent === null
-            ? `<p class="overview-meta">${tBiHtml('Context measurement unavailable', '暂无上下文计量')}</p>`
-            : buildDualWatermarkMeterHtml(contextLabel, reading.percent, ratio, contextMeterTone(reading.percent), v1176?.watermarks ?? null));
-
-    const reg: CopyRegister = v1176?.copyRegister ?? getCopyRegister();
-    const activeBasis: ContextDisplayBasis = v1176?.contextPctBasis ?? obsProj?.requestedBasis ?? 'compaction';
-    const compCapLabel = v1176?.watermarks?.compactionLimit
-        ? formatCompactTokens(v1176.watermarks.compactionLimit)
-        : (reading.limit ? formatCompactTokens(reading.limit) : '512k');
-    const natCapLabel = v1176?.watermarks?.physicalContextWindow
-        ? formatCompactTokens(v1176.watermarks.physicalContextWindow)
-        : '1M';
-    const basisSwitchHtml = `<div class="ov-basis-row">${ovSegSwitch('contextPctBasis', activeBasis, tReg('ctx.basis.compaction', { cap: compCapLabel }, reg), [
-        { val: 'compaction', labelHtml: tRegHtml('ctx.basis.compaction', { cap: compCapLabel }, reg) },
-        { val: 'native', labelHtml: tRegHtml('ctx.basis.native', { cap: natCapLabel }, reg) },
-    ])}${renderDualLayerHelpButtonHtml('cap', { instanceKey: 'ov-cap' })}${v1176?.cacheTtlHtml || ''}</div>`;
-
-    const estHeadroomTurns =
-        v1176?.headroomTurns !== undefined && v1176.headroomTurns !== null
-            ? v1176.headroomTurns
-            : remaining && remaining.tokens > 0
-              ? Math.max(1, Math.round(remaining.tokens / Math.max(2500, Math.round((reading.used || 12000) / Math.max(1, usage.stepCount || 4)))))
-              : null;
-    const headroomHtml =
-        estHeadroomTurns !== null
-            ? ` · <span class="ov-headroom-pill" data-headroom-turns="${estHeadroomTurns}">${tRegHtml('ctx.headroom', { n: estHeadroomTurns }, reg)}</span>`
-            : '';
-
-    return `<div class="overview-session"${obsAttrs}>
-        ${v1176?.subjectBadgeHtml || ''}
-        ${usage.title ? `<p class="overview-session-title">${esc(usage.title)}</p>` : ''}
-        <p class="overview-meta">${modelLabel ? `${esc(modelLabel)} · ` : ''}${precisionHtml}</p>
-        ${routePillHtml}
-        ${basisSwitchHtml}
-        <div class="overview-reading">
-            <div><strong>${number(reading.used)}</strong><span> / ${number(reading.limit)} ${tokenUnit}</span></div>
-            <span class="overview-percent">${ratio}</span>
-        </div>
-        ${meterBlockHtml}
-        ${v1176?.compact7BarHtml || ''}
-        ${remaining !== null
-            ? `<p class="overview-meta">${tBiHtml('Remaining', '可用余量')} · ${number(remaining.tokens)} ${tokenUnit}${headroomHtml}</p>` : ''}
-        ${v1176?.turnCacheHtml || ''}
-        ${v1176?.handoffV2Html || ''}
-        ${v1176?.orchestratorSplitHtml || ''}
-        ${warnings.length ? `<ul class="overview-notices">${warnings.map(warning => `<li>${warning}</li>`).join('')}</ul>` : ''}
-        <details id="overview-session-diagnostics" class="overview-details" data-state-key="overview-diagnostics:${esc(usage.cascadeId)}">
+    const live = `<div class="ov-session-meta">
+        ${v1176.subjectBadgeHtml || ''}
+        ${esc(modelLabel)} ${precisionHtml} ${compactionPillHtml} ${v1176.cacheTtlHtml || ''}
+    </div>
+    ${routePillHtml}
+    ${v1176.turnCacheHtml || ''}
+    ${v1176.handoffV2Html || ''}
+    ${warnings.length ? `<ul class="overview-notices">${warnings.map(warning => `<li>${warning}</li>`).join('')}</ul>` : ''}`;
+    const diagnosticsHtml = `<details id="overview-session-diagnostics" class="overview-details" data-state-key="overview-diagnostics:${esc(v1176.diagnosticsHandle ?? '')}">
             <summary data-overview-focus="diagnostics"><span>${tBiHtml('Session diagnostics', '会话诊断')}</span></summary>
             <dl class="overview-metrics">${diagnostics.join('')}</dl>
             ${last ? `<h3>${isPlanner ? tBiHtml('Latest Model Usage', '最近模型用量') : tBiHtml('Last Checkpoint', '最近检查点')}${esc(checkpointId)}</h3>
@@ -2233,8 +2264,8 @@ function sessionDetails(
             body: tBi('Prompt tokens written into server-side cache for subsequent turns.', '本次新写入服务端缓存、供后续对话复用的提示词 Token。'),
         })}
                 </dl>` : ''}
-        </details>
-    </div>`;
+        </details>`;
+    return { live, diagnostics: diagnosticsHtml };
 }
 
 function action(tab: 'models' | 'gm' | 'gmdata' | 'settings', labelHtml: string, anchor?: string): string {
@@ -2291,7 +2322,7 @@ export function buildQuotaCard(
     );
 
     const quotaTitlePlain = quotaDirectionMode === 'used' ? t('quota.directionUsed') : t('quota.directionRemaining');
-    const quotaTitleHtml = quotaDirectionMode === 'used' ? tHtml('quota.directionUsed') : tHtml('quota.directionRemaining');
+    const quotaTitleHtml = quotaDirectionMode === 'used' ? tBiHtml('Quota used', '已用配额') : tBiHtml('Quota left', '剩余配额');
     const quotaControlsHtml = `<div class="ov-quota-controls" data-quota-window-mode="${quotaWindowMode}" data-quota-direction-mode="${quotaDirectionMode}">${ovSegSwitch('quotaWindowMode', quotaWindowMode, tBi('Quota window', '配额窗口'), [
         { val: '5h', labelHtml: tHtml('quota.window5h') },
         { val: '7d', labelHtml: tHtml('quota.window7d') },
@@ -2301,7 +2332,8 @@ export function buildQuotaCard(
         { val: 'used', labelHtml: tHtml('quota.directionUsed') },
     ])}</div>`;
 
-    const quotaRows = groups.map(group => {
+    const quotaRows = groups.map(raw => {
+        const group = quotaGroupAt(raw, now);
         const poolKey = group.pool || group.key;
         const poolCap = resolvedCapSummary?.pools[poolKey.toLowerCase()];
         const proj = projectQuotaDisplay({
@@ -2312,7 +2344,7 @@ export function buildQuotaCard(
                     remainingFraction: group.fiveHourQuota.remainingFraction,
                     resetTimeMs: group.fiveHourQuota.resetTime ? Date.parse(group.fiveHourQuota.resetTime) : null,
                 }
-                : (group.minimum !== null ? { remainingFraction: group.minimum, resetTimeMs: group.resetTime ? Date.parse(group.resetTime) : null } : null),
+                : (!group.weeklyQuota && group.minimum !== null ? { remainingFraction: group.minimum, resetTimeMs: group.resetTime ? Date.parse(group.resetTime) : null } : null),
             window7d: group.weeklyQuota
                 ? {
                     remainingFraction: group.weeklyQuota.remainingFraction,
@@ -2321,13 +2353,16 @@ export function buildQuotaCard(
                 : null,
             nowMs: now,
         });
-        const modeTagHtml = `<span class="ov-quota-mode-tag" data-quota-win-tag="${esc(proj.effectiveWindow ?? 'unknown')}" data-quota-dir-tag="${quotaDirectionMode}">${tBiHtml(proj.metricLabelEn, proj.metricLabelZh)}</span>`;
         const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
-        const band = proj.displayPct !== null && hasDualWindow
-            ? formatQuotaWindowPercent(proj.displayPct / 100)
-            : proj.displayPct !== null && (quotaDirectionMode === 'used' || quotaWindowMode !== '5h') ? `${proj.displayPct}%`
-            : quotaPercentage(group);
-        const unknownQuota = proj.isUnavailable;
+        const short = group.fiveHourQuota?.remainingFraction;
+        const week = group.weeklyQuota?.remainingFraction;
+        const compare = short != null && short >= 0 && short <= 1 && week != null && week >= 0 && week <= 1;
+        const selected = proj.isUnavailable ? null : proj.effectiveWindow === '7d' ? week : hasDualWindow ? short : group.minimum;
+        const unknownQuota = selected == null;
+        const fraction = unknownQuota ? null : quotaDirectionMode === 'used' ? 1 - selected : selected;
+        const band = !hasDualWindow && group.minimum !== group.maximum && quotaDirectionMode === 'remaining'
+            ? quotaPercentage(group) : formatQuotaLevelPercent(fraction === null ? null : fraction * 100, quotaDirectionMode === 'used');
+        const modeTagHtml = hasDualWindow && !unknownQuota ? '' : `<span class="ov-quota-mode-tag">${tBiHtml(proj.metricLabelEn, proj.metricLabelZh)}</span>`;
         const partial = (group.missingQuota && group.minimum !== null) || (group.missingReset && group.resetTime);
         const poolRoleTag = activeRoute?.isCrossPool && group.pool
             ? (activeRoute.plannerPool === group.pool
@@ -2349,23 +2384,24 @@ export function buildQuotaCard(
         const runwayEstimate = runways
             ? ((group.pool && runways[group.pool]) || runways[group.key])
             : undefined;
-        const runwayHtml = isCustomModelActive ? '' : formatRunwayBadgeHtml(runwayEstimate, 'overview');
+        const runwayHtml = isCustomModelActive || group.expired5h ? '' : formatRunwayBadgeHtml(runwayEstimate, 'overview');
 
-        const singleCapHtml = !hasDualWindow && poolCap
+        const singleCapHtml = !hasDualWindow && poolCap && poolCap.primaryWindow === proj.effectiveWindow
             ? `<div class="quota-cap-inline-row" data-quota-cap-window="${poolCap.primaryWindow}" data-quota-cap-provenance="${esc(poolCap.primary.projection.provenance)}"><span class="quota-cap-value">${esc(poolCap.primary.valueText)}</span>${poolCap.primary.baselineBadgeText ? `<span class="quota-cap-delta-badge is-${poolCap.primary.baselineTone}${isNarrow360 ? ' is-compact' : ''}" data-quota-cap-baseline="${esc(poolCap.primary.projection.comparison.status)}">${esc(isNarrow360 ? poolCap.primary.compactBaselineBadgeText : poolCap.primary.baselineBadgeText)}</span>` : ''}</div>`
             : '';
         const dualHtml = hasDualWindow
             ? `<div class="quota-dual-row">
-                ${group.fiveHourQuota ? dualQuotaWindowHtml(group.label, poolKey, '5h', group.fiveHourQuota, now, quotaDirectionMode, poolCap?.fiveHour, poolCap, isNarrow360) : ''}
-                ${group.weeklyQuota ? dualQuotaWindowHtml(group.label, poolKey, 'weekly', group.weeklyQuota, now, quotaDirectionMode, poolCap?.weekly, poolCap, isNarrow360) : ''}
+                ${group.fiveHourQuota ? dualQuotaWindowHtml(group.label, poolKey, '5h', group.fiveHourQuota, now, quotaDirectionMode, compare && short < week, proj.effectiveWindow === '5h', group.expired5h ? undefined : poolCap?.fiveHour, poolCap, isNarrow360) : ''}
+                ${group.weeklyQuota ? dualQuotaWindowHtml(group.label, poolKey, 'weekly', group.weeklyQuota, now, quotaDirectionMode, compare && week < short, proj.effectiveWindow === '7d', group.expired7d ? undefined : poolCap?.weekly, poolCap, isNarrow360) : ''}
             </div>`
-            : `${unknownQuota
+            : `${fraction === null || selected == null
                 ? '<div class="overview-meter is-unknown" aria-hidden="true"></div>'
-                : meter(`${group.label} · ${quotaTitlePlain}`, (proj.displayPct ?? (group.minimum! * 100)), band, quotaMeterTone((proj.remainingPct ?? (group.minimum! * 100))))}
+                : meter(`${group.label} · ${quotaTitlePlain}`, fraction * 100, band, quotaMeterTone(selected * 100))}
             ${singleCapHtml}
-            <p class="overview-meta">${quotaResetHtml(group, now)}${partial ? ` · ${tBiHtml('Partial data', '数据不完整')}` : ''}</p>`;
+            <p class="overview-meta">${quotaWindowMode === '7d' ? tBiHtml('Reset time unavailable', '暂无重置时间') : group.expired5h ? tBiHtml('Awaiting update', '等待读取') : quotaResetHtml(group, now)}${partial ? ` · ${tBiHtml('Partial data', '数据不完整')}` : ''}</p>`;
 
-        const primaryCapTip = poolCap ? buildQuotaCapTipDetails(poolCap.primary, poolCap) : null;
+        const primaryCapTip = poolCap && proj.effectiveWindow
+            ? buildQuotaCapTipDetails(proj.effectiveWindow === '7d' ? poolCap.weekly : poolCap.fiveHour, poolCap) : null;
         const basePoolBody = group.members.length ? tBi(
             `Shared quota pool grouping ${group.members.length === 1 ? '1 model' : `${group.members.length} models`} under one allowance (${unknownQuota ? 'remaining unavailable' : `${band} ${proj.directionLabelEn.toLowerCase()}`}).`,
             `共享配额池，共包含 ${group.members.length} 个模型，共用同一配额（${unknownQuota ? '暂无剩余数据' : `${proj.directionLabelZh} ${band}`}）。`,
@@ -2384,23 +2420,14 @@ export function buildQuotaCard(
             meta: primaryCapTip ? `${basePoolMeta} · ${primaryCapTip.disclaimer}` : basePoolMeta,
             focusable: true,
         });
-        const headingCapPill = hasDualWindow && poolCap && poolCap.primary.projection.isEstimated && !isNarrow360
-            ? `<span class="ov-quota-cap-secondary" data-quota-cap-primary="${poolCap.primaryWindow}">${esc(poolCap.primary.compactValueText)}</span>`
-            : '';
-        return `<li class="overview-quota-row${isNarrow360 ? ' is-narrow-360' : ''}" data-pool-key="${esc(poolKey)}">
+        return `<li class="overview-quota-row${isNarrow360 ? ' is-narrow-360' : ''}" data-pool-key="${esc(poolKey)}" data-quota-win-tag="${proj.effectiveWindow ?? 'unknown'}" data-quota-dir-tag="${quotaDirectionMode}">
             <div class="overview-quota-heading">
-                <div${poolHeadingTip}><h3>${esc(group.label)}${poolRoleTag}</h3>${group.members.length && !isNarrow360 ? `<span class="overview-meta ov-quota-secondary">${modelFamilyCountHtml(group.members.length)}</span>` : ''}</div>
-                <div class="overview-quota-reading">${modeTagHtml}${headingCapPill}
-                ${hasDualWindow
-                    ? (proj.displayPct !== null ? `<strong>${esc(band)}</strong>` : '')
-                    : (unknownQuota
-                        ? `<strong class="overview-quota-unknown">${tBiHtml('Unknown', '未知')}</strong>`
-                        : `<strong>${esc(band)}</strong>`)}
-                </div>
+                <div${poolHeadingTip}><h3>${esc(group.label)}${poolRoleTag}</h3></div>
+                <div class="overview-quota-reading">${modeTagHtml}${unknownQuota ? `<strong class="overview-quota-unknown">${tBiHtml('Unknown', '未知')}</strong>` : hasDualWindow ? '' : `<strong>${esc(band)}</strong>`}</div>
             </div>
             ${dualHtml}
             ${runwayHtml}
-            ${group.pool && group.members.length && !isNarrow360 ? `<p class="overview-model-families ov-quota-secondary">${group.members.map(member => esc(member.label)).join(' · ')}</p>` : ''}
+            ${group.members.length && !isNarrow360 ? `<details class="overview-model-families ov-quota-secondary" id="ov-pool-${esc(poolKey)}"><summary>${modelFamilyCountHtml(group.members.length)}</summary>${group.members.map(member => esc(member.label)).join(' · ')}</details>` : ''}
         </li>`;
     }).join('');
 
@@ -2416,10 +2443,10 @@ export function buildQuotaCard(
     return `<section class="overview-quota${isNarrow360 ? ' is-narrow-360' : ''}" aria-labelledby="overview-quota-heading">
                 <div class="overview-quota-top">
                     <h3 id="overview-quota-heading" class="overview-section-heading"><span>${quotaTitleHtml}</span></h3>
-                    ${quotaControlsHtml}
+                    ${action('models', tBiHtml('View quotas', '查看配额'))}
                 </div>
                 ${quotaBodyHtml}
-                ${action('models', tBiHtml('View models', '查看模型'))}
+                ${quotaControlsHtml}
             </section>`;
 }
 
@@ -2440,44 +2467,51 @@ export function buildOverviewTabContent(
     const connected = (status.state !== 'connecting' && status.state !== 'disconnected') || hasStaleFallbackData;
     const matchesObservation = !obsProjection || usage?.cascadeId === obsProjection.subjectCascadeId;
     const active = matchesObservation && (status.state === 'active' || hasStaleFallbackData) ? usage : null;
+    const scopedContextBreakdown = matchesObservation && !obsProjection?.isZeroStepFresh ? telemetry?.contextBreakdown : null;
     const isCustomModelActive = Boolean(telemetry?.isCustomModelActive);
     const activeCascadeId = obsProjection ? obsProjection.subjectCascadeId ?? undefined : (telemetry?.activeCascadeId ?? active?.cascadeId);
 
     const activeReading = obsProjection
         ? { used: obsProjection.usedTokens, limit: obsProjection.denominatorTokens, percent: obsProjection.primaryPct }
-        : (active ? getContextReading(active) : null);
+        : active ? getContextReading(active) : null;
     const resolvedWatermarks = active
         ? (telemetry?.watermarks !== undefined
             ? telemetry.watermarks
             : (activeReading && activeReading.used !== null && activeReading.limit !== null
                 ? computeContextWatermarks({
                     contextUsed: activeReading.used,
-                    compactionLimit: activeReading.limit,
-                    physicalContextWindow: telemetry?.contextBreakdown?.nativeLimitTokens,
+                    compactionLimit: telemetry?.observation?.compactionLimit ?? activeReading.limit,
+                    physicalContextWindow: telemetry?.observation?.nativeLimit ?? scopedContextBreakdown?.nativeLimitTokens,
                     model: active.model,
                 })
                 : null))
         : null;
 
-    const breakdownHtml = connected ? buildContextBreakdownCard(telemetry?.contextBreakdown, resolvedWatermarks) : '';
+    const compact = telemetry?.observation ? telemetry.observation.compactionLimit : activeReading?.limit;
+    const native = telemetry?.observation ? telemetry.observation.nativeLimit : scopedContextBreakdown?.nativeLimitTokens;
+    const contextPctBasis = obsProjection?.actualBasis ?? (native && (!compact || telemetry?.contextPctBasis === 'native') ? 'native' : 'compaction');
+    if (!obsProjection && activeReading && contextPctBasis === 'native' && native && native > 0) {
+        activeReading.limit = native;
+        activeReading.percent = activeReading.used === null ? null : activeReading.used / native * 100;
+    }
+    const breakdownHtml = connected ? buildContextBreakdownCard(scopedContextBreakdown, resolvedWatermarks, telemetry?.copyRegister) : '';
 
     const effectiveSessionCostUsd = obsProjection
         ? (obsProjection.isZeroStepFresh ? undefined : (obsProjection.sessionCostUsd ?? undefined))
-        : telemetry?.sessionCostUsd;
+        : activeCascadeId ? telemetry?.sessionCostUsd : undefined;
 
     const speedMetricMode: SpeedMetricMode = (obsProjection?.speedMode ?? telemetry?.speedMetricMode) === 'e2e' ? 'e2e' : 'decode';
-    const contextPctBasis: ContextDisplayBasis = telemetry?.contextPctBasis ?? obsProjection?.requestedBasis ?? 'compaction';
     const quotaWindowMode: QuotaWindowMode = telemetry?.quotaWindowMode === '7d' || telemetry?.quotaWindowMode === 'tightest' ? telemetry.quotaWindowMode : '5h';
     const quotaDirectionMode: QuotaDirectionMode = telemetry?.quotaDirectionMode === 'used' ? 'used' : 'remaining';
 
-    const telemetryData = connected && !obsProjection?.isZeroStepFresh
-        ? extractOverviewTelemetry(
+    const telemetryData = !connected || (obsProjection && (!obsProjection.subjectCascadeId || obsProjection.isZeroStepFresh))
+        ? null
+        : telemetry?.activeOverviewTelemetry !== undefined ? telemetry.activeOverviewTelemetry : extractOverviewTelemetry(
             telemetry?.gmSummary,
             activeCascadeId,
             telemetry?.customPricing,
             telemetry?.orchestratorPricingMode,
-        )
-        : null;
+        );
     const copyRegister: CopyRegister = telemetry?.copyRegister ?? getCopyRegister();
     const a11yPatternOverlay = Boolean(telemetry?.a11yPatternOverlay);
     const hasActiveSession = Boolean(active || (obsProjection && !obsProjection.isIncomplete));
@@ -2578,14 +2612,14 @@ export function buildOverviewTabContent(
     const subjectBadgeHtml = isInspectingWorker
         ? `<span class="swarm-role-badge is-worker" data-subject-badge="worker">${tHtml('swarm.inspectedWorker')}</span>`
         : (telemetry?.lockedRootId || resolvedSwarm || obsProjection?.subjectKind === 'main'
-            ? `<span class="swarm-role-badge is-root" data-subject-badge="root">${tHtml('swarm.rootLabel')}</span>`
+            ? `<span class="swarm-role-badge is-root" data-subject-badge="root">${copyRegister === 'technical' ? tHtml('swarm.rootLabel') : tBiHtml('Main', '主会话')}</span>`
             : '');
 
     const groups = connected ? selectMonitorQuotaGroups(configs, active?.model, telemetry?.quotaSummary) : [];
     const resolvedLowQuota = connected
         ? (telemetry?.lowQuotaWarning !== undefined
             ? (isCustomModelActive ? null : telemetry.lowQuotaWarning)
-            : evaluateLowQuotaWarning(groups, telemetry?.quotaNotificationThreshold, isCustomModelActive))
+            : evaluateLowQuotaWarning(groups, telemetry?.quotaNotificationThreshold, isCustomModelActive, now))
         : null;
     const lowQuotaBannerHtml = buildLowQuotaWarningBannerHtml(resolvedLowQuota, now);
     const activeRoute = active ? resolveActiveOrchestratorRoute(active) : null;
@@ -2630,104 +2664,108 @@ export function buildOverviewTabContent(
         focusable: true,
     });
 
-    const emptyObservationHtml = !active && obsProjection
-        ? `<div class="overview-session" data-observation-subject="${esc(obsProjection.subjectCascadeId ?? '')}" data-observation-data-rev="${obsProjection.dataRevision}" data-observation-pct="${esc(obsProjection.primaryPctText)}" data-observation-denom="${obsProjection.denominatorTokens ?? ''}" data-observation-basis="${esc(obsProjection.actualBasis)}" data-observation-health="${esc(obsProjection.healthStatus)}" data-observation-fill="${obsProjection.geometryFillPct}" data-compaction-warning="${esc(obsProjection.compactionWarningActive ? obsProjection.compactionWarningLevel : 'none')}">
-            ${subjectBadgeHtml}
-            <div class="overview-reading">
-                <div><strong>${number(obsProjection.usedTokens)}</strong><span> / ${number(obsProjection.denominatorTokens)} tokens</span></div>
-                <span class="overview-percent">${esc(obsProjection.primaryPctText)}</span>
-            </div>
-            ${obsProjection.isIncomplete
-                ? `<p class="overview-meta" data-observation-incomplete="true">${tBiHtml('Context measurement unavailable', '暂无上下文计量')}</p>`
-                : buildObservationMarkersHtml(tBi('Context used', '上下文占用'), obsProjection, resolvedWatermarks)}
-        </div>`
+    const obsAttrs = obsProjection
+        ? ` data-observation-subject="${esc(obsProjection.subjectCascadeId ?? '')}" data-observation-data-rev="${obsProjection.dataRevision}" data-observation-pct="${esc(obsProjection.primaryPctText)}" data-observation-denom="${obsProjection.denominatorTokens ?? ''}" data-observation-basis="${esc(obsProjection.actualBasis)}" data-observation-health="${esc(obsProjection.healthStatus)}" data-observation-fill="${obsProjection.geometryFillPct}" data-compaction-warning="${esc(obsProjection.compactionWarningActive ? obsProjection.compactionWarningLevel : 'none')}"`
         : '';
 
-    // Compact 7+1 mineral/pattern partition strip on Overview
-    let compact7BarHtml = '';
-    if (connected && activeReading && activeReading.used !== null && activeReading.limit !== null && activeReading.limit > 0) {
-        const partSource: Record<string, number> = {};
-        if (telemetry?.partitionTokens) {
-            Object.assign(partSource, telemetry.partitionTokens);
-        } else if (telemetry?.contextBreakdown?.segments) {
-            for (const seg of telemetry.contextBreakdown.segments) {
-                partSource[seg.key] = (partSource[seg.key] || 0) + seg.tokens;
-            }
-        }
-        const miniWaffle = allocateWaffle400(partSource, activeReading.used, activeReading.limit);
-        if (miniWaffle && miniWaffle.usedTokens > 0) {
-            compact7BarHtml = `<div class="ov-7bar-wrap" data-navigate-tab="context" role="button" tabindex="0" aria-label="${esc(tReg('ctx.cta.inspect', undefined, copyRegister))}">${renderPartition7BarSvgHtml({ allocation: miniWaffle, a11yPatternOverlay, heightPx: 10 })}</div>`;
-        }
-    }
-
-    // Data-Bound Takeaway CTA Banner + D14 #ovRestoreSessionsBtn 0-session fallback
-    let takeawayBannerHtml = '';
-    if (connected) {
-        if (!active && !obsProjection) {
-            takeawayBannerHtml = renderTakeawayBannerHtml({
-                tone: 'normal',
-                summaryHtml: tBiHtml(
-                    'No active conversation selected · Space Health: —',
-                    '当前未打开活跃对话 · 空间健康度：—',
-                ),
-                ctaLabel: tBi('Browse Recent Sessions →', '恢复或查看历史会话 →'),
-                ctaTargetId: 'ovRestoreSessionsBtn',
-                ctaActionAttr: 'data-action="restoreRecentSessions" data-navigate-tab="sessions"',
-            });
-        } else {
-            const pctVal = activeReading?.percent ?? 0;
-            const tone: 'normal' | 'warn' | 'danger' =
-                pctVal >= 85 ? 'danger' : pctVal >= 65 ? 'warn' : 'normal';
-            const ctaLabel =
-                pctVal >= 85
-                    ? tReg('ctx.cta.largest', undefined, copyRegister)
-                    : tReg('ctx.cta.inspect', undefined, copyRegister);
-            const ctaAttr =
-                pctVal >= 85
-                    ? 'data-navigate-tab="context" data-action="locateLargestContextItem"'
-                    : 'data-navigate-tab="context"';
-            const summaryHtml = tBiHtml(
-                `Window fill ${pctVal.toFixed(1)}% · Space Health ${healthEval.displayText}`,
-                `当前窗口占用 ${pctVal.toFixed(1)}% · 空间健康度 ${healthEval.displayText}`,
-            );
-            takeawayBannerHtml = renderTakeawayBannerHtml({
-                tone,
-                summaryHtml,
-                ctaLabel,
-                ctaActionAttr: ctaAttr,
-            });
-        }
-    }
-
+    const remaining = getContextRemaining(activeReading?.used ?? null, activeReading?.limit ?? null);
+    const nativeBasis = contextPctBasis === 'native';
+    const label = tBi('Context used', '上下文占用');
+    const ratio = obsProjection?.primaryPctText ?? (activeReading?.percent == null ? '—' : `${number(activeReading.percent, 1)}%`);
+    const pills: string[] = [];
+    const bar = activeReading?.percent == null
+        ? `<span class="overview-meta" data-observation-incomplete="true">${tBiHtml('Context measurement unavailable', '暂无上下文计量')}</span>`
+        : obsProjection ? buildObservationMarkersHtml(label, obsProjection, resolvedWatermarks, pills)
+        : buildDualWatermarkMeterHtml(label, activeReading.percent, ratio, contextMeterTone(activeReading.percent), resolvedWatermarks, pills, nativeBasis);
+    const estimate = (nativeBasis ? telemetry?.observation?.nativeLimitProvenance : telemetry?.observation?.compactionLimitProvenance) === 'model_guess';
+    const turns = telemetry?.headroomTurns;
+    const parts = connected && active && activeReading?.used && !obsProjection?.isIncomplete && !obsProjection?.isZeroStepFresh
+        ? renderPartition7BarSvgHtml({ partitions: telemetry?.partitionTokens ?? scopedContextBreakdown?.segments, a11yPatternOverlay, heightPx: 10 })
+        : '';
+    const basisSwitchHtml = ovSegSwitch('contextPctBasis', contextPctBasis, tBi('Compare against', '查看依据'), [
+        { val: 'compaction', labelHtml: tRegHtml('ctx.basis.compaction', { cap: compact ? formatCompactTokens(compact) : '—' }, copyRegister), disabled: !compact },
+        { val: 'native', labelHtml: tRegHtml('ctx.basis.native', { cap: native ? formatCompactTokens(native) : '—' }, copyRegister), disabled: !native || compact === native },
+    ]);
+    const summary = activeReading ? `<div class="overview-session"${obsAttrs}>
+        <div class="overview-reading">
+            <div>
+                <div class="ov-left">${nativeBasis ? tBiHtml('Capacity left', '按总容量还剩') : tBiHtml('Est. remaining', '预计还可用')}
+                <strong>${number(remaining?.tokens)}</strong> ${tBiHtml('tokens', '词元')}
+                ${renderDualLayerHelpButtonHtml('cap', { instanceKey: 'ov-cap' })}</div>
+                ${remaining ? `<p class="overview-meta">${nativeBasis ? tBiHtml('The app may summarize before this window fills.', '应用可能在用满前自动整理。') : tBiHtml('The app decides when to summarize.', '自动整理的时机由应用决定。')}
+                ${turns != null ? `<span class="ov-headroom-pill" data-headroom-turns="${turns}">${tRegHtml('ctx.headroom', { n: turns }, copyRegister)}</span>` : ''}</p>` : ''}
+            </div>
+            <div>${bar}
+                <div class="ov-scale"><span>${tBiHtml('Used', '已用')} <b>${number(activeReading.used)}${remaining ? ' · ' + esc(ratio) : ''}</b></span>
+                <span>${!activeReading.limit ? tBiHtml('Limit unknown', '上限未知') : `${nativeBasis ? tBiHtml('Capacity', '总容量') : tBiHtml('Guide', '参考线')} <b>${estimate ? '≈ ' : ''}${number(activeReading.limit)}</b>`}</span></div>
+            </div>
+        </div>
+    </div>` : '';
+    const measurement = activeReading ? `<details id="ovMeasurement">
+        <summary>${parts ? tBiHtml('Limits & breakdown', '查看依据与分项') : tBiHtml('Context limits', '查看计量依据')}</summary>
+        <div class="ov-basis-row">${basisSwitchHtml}
+        ${parts ? `<button type="button" class="ov-7bar-wrap" data-navigate-tab="context"><span>${tBiHtml('Category shares', '分项占比')}</span> ${parts}</button>` : ''}</div>
+        ${pills.length ? `<div class="overview-watermark-meta">${pills.join('')}</div>` : ''}
+    </details>` : '';
+    const activity = connected && telemetry?.requests
+        ? buildOverviewActivity(telemetry.requests, now, telemetry.displayCurrency, telemetry.historyNotice)
+        : '';
+    const directory = 'data-overview-drill="directory" data-navigate-tab="sessions"';
+    const urgent = (activeReading?.percent ?? 0) >= 85;
+    const contextLink = active || obsProjection?.subjectCascadeId
+        ? `<button type="button" class="ova-link" data-navigate-tab="context"${urgent ? ' data-action="locateLargestContextItem"' : ''}>${tRegHtml(urgent ? 'ctx.cta.largest' : 'ctx.cta.inspect', undefined, copyRegister)}</button>`
+        : `<button type="button" class="ova-link" id="ovRestoreSessionsBtn" data-action="restoreRecentSessions" ${directory}>${tBiHtml('Browse sessions', '查看历史会话')} →</button>`;
+    const sessionTitle = active?.title
+        ? `<span class="overview-session-title">${esc(active.title)}</span>`
+        : '';
+    const heading = sessionTitle && activeReading?.percent != null
+        ? sessionTitle
+        : tRegHtml('overview.title', undefined, copyRegister);
+    const session = active && activeReading ? sessionDetails(active, activeReading, {
+        diagnosticsHandle: telemetry?.diagnosticsHandle,
+        turnCacheHtml, observationProjection: obsProjection,
+        cacheTtlHtml, handoffV2Html: showBudgetWarning ? handoffV2Html : '',
+        subjectBadgeHtml, compactionCheckpoints: scopedContextBreakdown?.compactionCheckpoints,
+    }) : null;
+    const tools = [
+        !session || !showBudgetWarning ? handoffV2Html : '',
+        orchestratorSplitHtml, session?.diagnostics, breakdownHtml,
+    ].join('');
+    const support = `${telemetryHtml ? `<h3>${telemetryData?.primaryScope === 'active' ? tBiHtml('Current session', '当前会话') : tBiHtml('Performance', '性能与费用')}</h3>${telemetryHtml}` : ''}
+        ${!activity ? action('gm', tRegHtml('nav.requests', undefined, copyRegister)) : ''}
+        ${swarmLiveStripHtml}${appOnboardingBannerHtml}${glossaryHtml}`;
     const isRootLocked = Boolean(telemetry?.lockedRootId || telemetry?.lockToMainAgent);
     const lockRootControlHtml = `<span class="ov-lock-wrap"><button type="button" id="lockRootBtn" class="action-btn ov-lock-btn${isRootLocked ? ' is-active' : ''}" data-action="toggleLockToMain" aria-pressed="${isRootLocked}">${ICON.lock} <span>${tRegHtml('lock.toggle', undefined, copyRegister)}</span></button>${renderDualLayerHelpButtonHtml('rootLock', { instanceKey: 'ov-lock' })}</span>`;
 
     return `<section class="monitor-overview" data-monitor-overview data-monitor-state="${status.state}" aria-labelledby="overview-heading">
         <header class="overview-header">
-            <h2 id="overview-heading" data-overview-focus="heading" tabindex="-1">${tRegHtml('overview.title', undefined, copyRegister)}</h2>
-            <div class="ov-header-controls">
-                ${lockRootControlHtml}
-                ${connected && plan ? `<p class="overview-meta overview-plan-pill"${planTipAttrs}>${esc(plan)}</p>` : ''}
-            </div>
+            <h2 id="overview-heading" data-overview-focus="heading" tabindex="-1">${heading}</h2>
+            ${connected ? contextLink : ''}
         </header>
-        ${takeawayBannerHtml}
-        ${appOnboardingBannerHtml}
         ${staleBannerHtml}
         ${d9SelectionBannersHtml}
         ${lowQuotaBannerHtml}
         ${recoveryBriefHtml}
-        ${connected ? `<div class="overview-grid">
+        ${connected ? `<div class="overview-grid${activity ? ' has-activity' : ''}">
             <section class="overview-context" aria-labelledby="overview-context-heading">
-                <h3 id="overview-context-heading" class="overview-section-heading"><span class="overview-state-dot" aria-hidden="true"></span><span>${statusHeadingHtml(status.state)}</span></h3>
-                ${active ? sessionDetails(active, { watermarks: resolvedWatermarks, turnCacheHtml, orchestratorSplitHtml, observationProjection: obsProjection, contextPctBasis, cacheTtlHtml, handoffV2Html, subjectBadgeHtml, copyRegister, headroomTurns: telemetry?.headroomTurns, compact7BarHtml }) : `${emptyObservationHtml || `<p class="overview-empty">${emptyContextHtml}</p>`}${cacheTtlHtml}${turnCacheHtml}${handoffV2Html}${orchestratorSplitHtml}`}
-                ${breakdownHtml}
+                ${activeReading?.percent == null ? sessionTitle : ''}
+                ${summary}
+                <div class="ov-status"><h3 id="overview-context-heading" tabindex="-1" class="overview-section-heading"><span class="overview-state-dot" aria-hidden="true"></span><span>${statusHeadingHtml(status.state)}</span></h3>
+                ${session?.live ?? `${subjectBadgeHtml}${summary ? '' : `<p class="overview-empty">${emptyContextHtml}</p>`}${cacheTtlHtml}${turnCacheHtml}`}</div>
+                <div class="ov-more">${measurement}
+                    <div class="ov-header-controls">
+                        ${activity && active ? `<button type="button" class="ova-link" ${directory}>${tBiHtml('Sessions', '全部会话')} →</button>` : ''}
+                        ${lockRootControlHtml}
+                        ${connected && plan ? `<p class="overview-meta overview-plan-pill"${planTipAttrs}>${esc(plan)}</p>` : ''}
+                    </div>
+                </div>
             </section>
+            ${activity}
             ${quotaCardHtml}
+            ${tools ? `<div class="ova-tools">${tools}</div>` : ''}
+            ${activity ? `<div class="ova-support">${support}</div>` : ''}
         </div>
-        ${telemetryHtml}
-        ${action('gm', tRegHtml('nav.requests', undefined, copyRegister))}
-        ${swarmLiveStripHtml}
-        ${glossaryHtml}` : `<div class="overview-connection">
+        ${!activity ? support : ''}` : `<div class="overview-connection">
             <h3 class="overview-section-heading"><span class="overview-state-dot" aria-hidden="true"></span><span>${statusHeadingHtml(status.state)}</span></h3>
             <p class="overview-empty">${status.state === 'disconnected'
                 ? backendMessageHtml(status.backendIssue)
@@ -2749,20 +2787,12 @@ export function buildOverviewTabContent(
 export function getOverviewStyles(): string {
     return `
         .monitor-overview {
-            --overview-rule: var(--ed-border, var(--vscode-contrastBorder, var(--vscode-widget-border, #323C4C)));
-            --overview-muted: var(--ed-ink-muted, var(--vscode-descriptionForeground, var(--vscode-foreground)));
-            --overview-accent: var(--ed-accent, var(--vscode-textLink-foreground, #5B9CF6));
-            --overview-focus: var(--ed-accent, var(--vscode-focusBorder, var(--overview-accent)));
-            --overview-track: var(--ed-track, var(--vscode-scrollbarSlider-background, #232B38));
-            --overview-fill: var(--ed-accent, var(--vscode-progressBar-background, var(--overview-accent)));
-            --overview-good: var(--ed-good-fill, #10B981);
-            --overview-warn: var(--ed-warn-fill, #F59E0B);
-            --overview-attention: var(--ed-danger-fill, var(--vscode-editorError-foreground, #EF4444));
-            width: min(100%, 1120px);
+            font-variant-numeric: tabular-nums;
+            width: min(100%, 1072px);
             margin-inline: auto;
-            padding: clamp(16px, 3vw, 28px) clamp(12px, 3vw, 28px) 32px;
-            color: var(--ed-ink, var(--vscode-foreground));
-            line-height: 1.54;
+            padding-block: 4px 30px;
+            color: var(--ed-ink);
+            line-height: 1.5;
             overflow-wrap: anywhere;
         }
         .monitor-overview *, .monitor-overview *::before { box-sizing: border-box; }
@@ -2772,14 +2802,15 @@ export function getOverviewStyles(): string {
             justify-content: space-between;
             flex-wrap: wrap;
             gap: 8px 16px;
-            padding-bottom: 18px;
+            padding-bottom: clamp(10px, 1.8vh, 20px);
             margin: 0;
         }
         .overview-header h2 {
+            flex: 1 1 130px; min-width: 0;
             color: inherit;
             margin: 0;
             padding: 0;
-            font-size: clamp(1.3rem, 2.4vw, 1.5rem);
+            font-size: clamp(16px, 2.1vw, 22px);
             font-weight: 550;
             line-height: 1.24;
             letter-spacing: -.02em;
@@ -2791,47 +2822,74 @@ export function getOverviewStyles(): string {
             padding: 2px 10px;
             border-radius: var(--ed-radius-pill, 9999px);
             background: var(--ed-surface-well, transparent);
-            border: 1px solid var(--overview-rule);
-            color: var(--ed-ink-secondary, var(--overview-muted));
+            border: 1px solid var(--ed-border);
+            color: var(--ed-ink-secondary);
             font-size: .75rem;
             font-weight: 500;
         }
-        .overview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
-        .overview-grid:has(.overview-context details[open]) { align-items: start; }
-        .overview-context, .overview-quota, .overview-connection {
-            padding: 18px 20px;
-            min-width: 0;
-            background: var(--ed-surface, transparent);
-            border: 1px solid var(--overview-rule);
-            border-radius: var(--ed-radius-md, 10px);
+        .overview-grid {
+            --ov-gap: clamp(20px, 4vw, 52px);
+            display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 22px 0;
+        }
+        .overview-grid > * { min-width: 0; }
+        .overview-context { grid-column: 1 / -1; }
+        .ova-tools, .ova-support { border-top: 1px solid var(--ed-border); padding-top: 14px; }
+        @media (min-width: 840px) {
+            .overview-grid.has-activity { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: clamp(24px, 4vh, 52px) 0; }
+            .ova-activity, .has-activity .ova-tools { padding-right: var(--ov-gap); }
+            .has-activity .overview-quota { border-inline-start: 1px solid var(--ed-border); }
+            .has-activity :is(.overview-quota, .ova-support) { padding-left: var(--ov-gap); }
         }
         .monitor-overview h3 { margin: 0; padding: 0; color: inherit; font-size: .875rem; font-weight: 600; }
         .monitor-overview .overview-section-heading { display: flex; gap: 8px; align-items: center; font-size: .9375rem; }
-        .overview-state-dot { flex: 0 0 8px; height: 8px; border-radius: 50%; background: currentColor; color: var(--overview-muted); align-self: center; }
-        [data-monitor-state="active"] .overview-state-dot { color: var(--ed-good, var(--overview-good)); }
-        [data-monitor-state="disconnected"] .overview-state-dot { color: var(--ed-danger, var(--overview-attention)); }
+        .monitor-overview :is(.ova-heading, .overview-quota-top) h3 { font-size: clamp(16px, 1.6vw, 18px); }
+        .ov-status, .ov-session-meta, .ov-left, .ov-scale, .ov-more { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; }
+        .monitor-overview :is(.ov-status, .ov-status h3) { font-size: 12px; color: var(--ed-ink-secondary); }
+        .ov-status { margin-top: 6px; }
+        .ov-status .overview-notices { margin-block: 4px; }
+        .ov-more { justify-content: space-between; font-size: 13px; }
+        .ov-more details[open] { flex: 1 1 100%; }
+        .ov-more summary, .overview-model-families summary { min-height: 26px; line-height: 26px; color: var(--ed-accent); cursor: pointer; }
+        .monitor-overview .ov-more details { max-width: 100%; }
+        .monitor-overview .overview-reading .overview-meter-wrap { margin-top: 6px; }
+        .monitor-overview .overview-watermark-tick.is-tier-200k { background: var(--ed-focus); }
+        .overview-quota .quota-dual-reset, .overview-quota .q-pace-note { line-height: 1.4; }
+        .ov-status > :not(h3,.ov-session-meta) { width: 100%; }
+        .overview-state-dot { flex: 0 0 8px; height: 8px; border-radius: 50%; background: currentColor; color: var(--ed-ink-muted); align-self: center; }
+        [data-monitor-state="active"] .overview-state-dot { color: var(--ed-good); }
+        [data-monitor-state="disconnected"] .overview-state-dot { color: var(--ed-danger-text); }
         .monitor-overview p { margin: 0; }
-        .monitor-overview .overview-meta { color: var(--overview-muted); font-size: .75rem; }
-        .monitor-overview .overview-empty { color: var(--overview-muted); margin: 13px 0 17px; max-width: 45ch; }
-        .monitor-overview .overview-session-title { margin-top: 10px; font-size: .875rem; font-weight: 600; }
-        .overview-reading { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; margin-top: 16px; }
-        .overview-reading strong { font-size: clamp(1.45rem, 2.6vw, 1.75rem); line-height: 1.15; font-weight: 650; letter-spacing: -.025em; }
-        .overview-reading div > span { color: var(--overview-muted); font-size: .8125rem; }
-        .overview-reading, .overview-percent, .overview-quota-heading strong, .overview-metrics dd, .overview-telemetry-value, .overview-telemetry-sub { font-variant-numeric: tabular-nums lining-nums; }
-        .overview-percent { font-size: .9375rem; font-weight: 600; }
-        .overview-meter { position: relative; margin: 9px 0 8px; height: 6px; border-radius: var(--ed-radius-pill, 9999px); background: var(--overview-track); overflow: visible; }
-        .overview-meter span { display: block; height: 100%; border-radius: var(--ed-radius-pill, 9999px); background: var(--ed-chrome-fill, var(--overview-fill)); transition: width 260ms var(--ed-ease, cubic-bezier(0.2, 0, 0, 1)); }
-        .overview-meter.is-graphite span { background: var(--ed-chrome-fill, var(--overview-fill)); }
-        .overview-meter.is-healthy span { background: var(--ed-chrome-fill, var(--overview-good)); }
-        .overview-meter.is-warn span { background: var(--overview-warn); }
-        .overview-meter.is-attention span { background: var(--overview-attention); }
+        .monitor-overview .overview-meta { color: var(--ed-ink-muted); font-size: .75rem; }
+        .monitor-overview .overview-empty { color: var(--ed-ink-muted); margin: 13px 0 17px; max-width: 45ch; }
+        .monitor-overview .overview-session-title { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .overview-reading { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 6px 24px; align-items: start; margin-bottom: 12px; }
+        .ov-left { align-items: baseline; font-size: clamp(14px, 1.4vw, 16px); margin-bottom: 7px; gap: 3px 7px; }
+        .ov-left strong { color: var(--ed-highlight); font: 700 clamp(28px, 3.8vw, 48px)/1.14 var(--ed-numbers); letter-spacing: -.025em; }
+        .ov-left button { align-self: center; }
+        .ov-scale { justify-content: space-between; color: var(--ed-ink-secondary); font-size: 13px; }
+        .ov-scale b { font-size: clamp(14px, 1.25vw, 16px); color: var(--ed-ink); }
+        .overview-meter { position: relative; margin: 9px 0 8px; height: 7px; border-radius: 8px; background: var(--ed-track); }
+        .overview-reading .overview-meter { height: 9px; }
+        .overview-meter span { display: block; height: 100%; border-radius: inherit; background: var(--ed-meter); }
+        .overview-quota { --ed-meter: var(--ed-short); }
+        .overview-quota [data-quota-window="weekly"] { --ed-meter: var(--ed-week); }
+        .overview-quota :is(.quota-dual-item, .overview-quota-row):has(> .overview-meter.is-warn) :is(.quota-dual-pct, .overview-quota-reading strong) { color: var(--ed-warn-text); }
+        .overview-quota :is(.quota-dual-item, .overview-quota-row):has(> .overview-meter.is-attention) :is(.quota-dual-pct, .overview-quota-reading strong) { color: var(--ed-danger-text); }
+        .overview-meter.is-warn span { background: var(--ed-warn); }
+        .overview-meter.is-attention span { background: var(--ed-danger); }
         .ov-header-controls, .ov-lock-wrap { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
         .ov-lock-btn { height: 28px; padding: 0 10px; font-size: 11.5px; gap: 5px; }
         .ov-lock-btn.is-active { background: var(--ed-chrome-fill); color: var(--ed-cta-ink); border-color: var(--ed-chrome-fill); }
-        .ov-7bar-wrap { margin: 8px 0 6px; padding: 2px; border: 1px solid var(--overview-rule); border-radius: var(--ed-radius-xs, 4px); background: var(--ed-surface-well); cursor: pointer; }
+        .monitor-overview .ov-seg-switch { max-width: 100%; }
+        .monitor-overview .ov-seg-btn { white-space: normal; min-width: 0; overflow-wrap: anywhere; min-height: 26px; }
+        .ov-7bar-wrap { display: flex; align-items: center; gap: 8px; width: min(100%, 330px); min-height: 30px; padding: 0; border: 0; background: none; font: inherit; font-size: 12px; color: var(--ed-ink-secondary); cursor: pointer; }
+        .ov-7bar-wrap span { flex: none; }
+        .ov-7bar-wrap svg { min-width: 0; }
+        .ov-7bar-wrap:hover { color: var(--ed-accent); text-decoration: underline; }
+        .monitor-overview .ctx-seg-slice:focus-visible { outline-offset: -2px; }
         .ov-headroom-pill { font-weight: 600; color: var(--ed-ink); }
         .q-pace-note { margin-top: 2px; }
-        .overview-meter.is-unknown { opacity: .75; }
+        .overview-meter.is-unknown { background: none; border: 1px dashed var(--ed-unknown); }
         .overview-telemetry-strip {
             display: grid;
             grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2839,7 +2897,7 @@ export function getOverviewStyles(): string {
             margin: 12px 0 10px;
             padding: 10px 12px;
             background: var(--ed-surface-well, var(--vscode-editorWidget-background, transparent));
-            border: 1px solid var(--overview-rule);
+            border: 1px solid var(--ed-border);
             border-radius: var(--ed-radius-sm, 6px);
         }
         .overview-telemetry-strip.has-cost {
@@ -2860,7 +2918,7 @@ export function getOverviewStyles(): string {
             font-size: .72rem;
             font-weight: 500;
             line-height: 1.35;
-            color: var(--ed-ink-muted, var(--overview-muted));
+            color: var(--ed-ink-muted);
         }
         .overview-telemetry-value {
             display: block;
@@ -2872,10 +2930,10 @@ export function getOverviewStyles(): string {
             color: var(--ed-ink, var(--vscode-foreground));
         }
         .overview-telemetry-value.is-cache {
-            color: var(--ed-chart-cache, var(--ed-good, #34C3A4));
+            color: var(--ed-chart-cache);
         }
         .overview-telemetry-value.is-muted {
-            color: var(--ed-ink-muted, var(--overview-muted));
+            color: var(--ed-ink-muted);
             font-weight: 550;
         }
         .overview-telemetry-sub {
@@ -2884,73 +2942,92 @@ export function getOverviewStyles(): string {
             font-size: .72rem;
             font-weight: 500;
             line-height: 1.35;
-            color: var(--ed-ink-muted, var(--overview-muted));
+            color: var(--ed-ink-muted);
         }
         .overview-telemetry-sub.is-warm {
-            color: var(--ed-good, var(--overview-good));
+            color: var(--ed-good);
             font-weight: 550;
         }
         .overview-telemetry-sub.is-warming {
-            color: var(--ed-warn, var(--overview-warn));
+            color: var(--ed-warn-text);
             font-weight: 550;
         }
         .overview-telemetry-sub.is-cold {
-            color: var(--ed-ink-muted, var(--overview-muted));
+            color: var(--ed-ink-muted);
         }
         .monitor-overview .overview-telemetry-sub:is(.is-warm, .is-warming) :is(.bi-zh, .bi-sep) {
             color: inherit;
         }
-        .overview-quota-unknown { color: var(--overview-muted); font-weight: 500; font-size: .8125rem; }
-        .overview-notices { margin: 12px 0; padding-inline-start: 18px; font-size: .8125rem; color: var(--ed-warn, var(--overview-warn)); }
+        .overview-quota-unknown { color: var(--ed-unknown); font-weight: 500; font-size: .8125rem; }
+        .overview-notices { margin: 12px 0; padding-inline-start: 18px; font-size: .8125rem; color: var(--ed-warn-text); }
         .overview-quotas { padding: 0; margin: 6px 0 12px; list-style: none; }
-        .overview-quota-row { padding-block: 11px 12px; }
-        .overview-quota-row + .overview-quota-row { border-top: 1px solid var(--overview-rule); }
-        .overview-quota-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 6px 12px; }
+        .overview-quota-row { padding-block: 6px; }
+        .overview-quota .quota-dual-row { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+        .overview-quota .quota-dual-item { gap: 1px; }
+        .overview-quota [aria-current="true"] { color: var(--ed-ink); text-decoration: underline; text-underline-offset: 3px; }
+        .ov-at { display: inline-block; max-width: 100%; }
+        .overview-quota-reading:empty { display: none; }
+        .monitor-overview .overview-quota-top .overview-action { font-size: 13px; padding: 4px 0; }
+        .overview-quota .quota-dual-pct { font-size: clamp(17px, 1.7vw, 21px); }
+        .overview-quota .quota-dual-pct strong { font-weight: 700; }
+        .overview-quota .ov-quota-controls { justify-content: start; }
+        .overview-quota-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; }
         .overview-quota-heading > div { min-width: 0; }
         .overview-quota-reading { display: flex; flex-wrap: wrap; justify-content: end; align-items: baseline; gap: 4px 7px; }
         body .overview-quota-reading .ov-quota-mode-tag { white-space: normal; }
         .overview-quota-heading strong { flex: 0 0 auto; font-weight: 650; font-size: 1rem; }
-        .quota-cap-inline-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 6px; margin: 2px 0 3px; font-size: .72rem; color: var(--overview-muted); min-width: 0; }
+        .quota-cap-inline-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 6px; margin: 2px 0 3px; font-size: .72rem; color: var(--ed-ink-muted); min-width: 0; }
         .quota-cap-value { font-variant-numeric: tabular-nums lining-nums; overflow-wrap: anywhere; min-width: 0; }
-        .ov-quota-cap-secondary { font-size: .72rem; color: var(--overview-muted); font-variant-numeric: tabular-nums lining-nums; }
-        .quota-cap-delta-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--ed-radius-pill, 9999px); border: 1px solid var(--overview-rule); font-size: .68rem; font-weight: 600; line-height: 1.3; max-width: 100%; overflow-wrap: anywhere; }
-        .quota-cap-delta-badge.is-danger { color: var(--ed-danger, var(--overview-attention)); border-color: var(--ed-danger-border, currentColor); background: var(--ed-danger-tint, transparent); }
-        .quota-cap-delta-badge.is-good { color: var(--ed-good, var(--overview-good)); border-color: var(--ed-good-border, currentColor); background: var(--ed-good-tint, transparent); }
-        .quota-cap-delta-badge.is-warn { color: var(--ed-warn, var(--overview-warn)); border-color: var(--ed-warn-border, currentColor); background: var(--ed-warn-tint, transparent); }
-        .monitor-overview .overview-model-families { margin-top: 6px; color: var(--overview-muted); font-size: .75rem; }
-        .overview-details { margin: 15px 0 9px; border-block: 1px solid var(--overview-rule); padding: 0; }
-        .overview-details summary { padding-block: 8px; cursor: pointer; font-weight: 550; }
+        .quota-cap-delta-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--ed-radius-pill, 9999px); border: 1px solid var(--ed-border); font-size: .68rem; font-weight: 600; line-height: 1.3; max-width: 100%; overflow-wrap: anywhere; }
+        .quota-cap-delta-badge.is-danger { color: var(--ed-danger-text); border-color: var(--ed-danger-border, currentColor); background: var(--ed-danger-tint, transparent); }
+        .quota-cap-delta-badge.is-good { color: var(--ed-good); border-color: var(--ed-good-border, currentColor); background: var(--ed-good-tint, transparent); }
+        .quota-cap-delta-badge.is-warn { color: var(--ed-warn-text); border-color: var(--ed-warn-border, currentColor); background: var(--ed-warn-tint, transparent); }
+        .monitor-overview .overview-model-families { margin-top: 2px; color: var(--ed-ink-muted); font-size: .75rem; }
+        .overview-details { margin: 12px 0 0; padding: 0; }
+        .overview-details summary { padding-block: 8px; cursor: pointer; font-weight: 550; min-height: 30px; }
         .overview-metrics { margin: 4px 0 12px; }
         .overview-metric { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; padding-block: 3px; font-size: .8125rem; }
-        .overview-metric dt { color: var(--overview-muted); }
+        .overview-metric dt { color: var(--ed-ink-muted); }
         .overview-metric dd { max-width: 24ch; margin: 0; text-align: end; }
-        .overview-action { border: 1px solid transparent; font: inherit; font-weight: 550; background: transparent; color: var(--overview-accent); padding: 5px 8px; margin-inline-start: -8px; cursor: pointer; border-radius: var(--ed-radius-sm, 6px); display: inline-flex; align-items: center; gap: 6px; text-align: start; transition: background 150ms var(--ed-ease, ease-out), color 150ms var(--ed-ease, ease-out); }
+        .overview-action { border: 1px solid transparent; font: inherit; font-weight: 550; background: transparent; color: var(--ed-accent); padding: 5px 8px; margin-inline-start: -8px; cursor: pointer; border-radius: var(--ed-radius-sm, 6px); display: inline-flex; align-items: center; gap: 6px; text-align: start; transition: background 150ms var(--ed-ease, ease-out), color 150ms var(--ed-ease, ease-out); }
         .overview-action svg { flex-shrink: 0; transition: transform 150ms var(--ed-ease, ease-out); }
         .overview-action:hover { background: var(--ed-accent-tint, var(--vscode-toolbar-hoverBackground, transparent)); }
         .overview-action:hover svg { transform: translateX(2px); }
-        .monitor-overview :focus-visible { outline: 2px solid var(--overview-focus); outline-offset: 2px; }
-        .overview-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-top: 16px; padding: 14px 18px; background: var(--ed-surface, transparent); border: 1px solid var(--overview-rule); border-radius: var(--ed-radius-md, 10px); }
+        .monitor-overview :focus-visible { outline: 2px solid var(--ed-focus); outline-offset: 2px; }
+        .overview-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--ed-border); }
         .overview-footer p { display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: baseline; }
         @media (min-width: 681px) and (max-width: 980px), (max-width: 640px) {
             .overview-telemetry-strip,
             .overview-telemetry-strip.has-cost { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
-        @media (max-width: 680px) {
-            .overview-grid { grid-template-columns: minmax(0, 1fr); }
+        @media (max-width: 839px) {
+            .overview-quota { padding-top: 6px; }
+            .overview-quotas { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr)); gap: 16px; margin-top: 2px; }
+            .overview-quota .quota-dual-row { margin-top: 4px; gap: 6px; }
+            .overview-quota .quota-dual-head { gap: 0 4px; }
+            .overview-quota .quota-dual-reset { display: flex; flex-wrap: wrap; gap: 0 4px; }
+            .overview-quota .quota-dual-label { font-size: 12px; }
+            .overview-quota-row { padding-block: 2px; }
         }
-        @media (max-width: 420px) {
-            .overview-telemetry-strip { padding: 10px; gap: 10px; }
+        @media (max-width: 740px) {
+            .overview-reading { grid-template-columns: minmax(0, 1fr); }
+            .overview-header { gap: 0 8px; padding-bottom: 8px; }
+            .overview-grid { row-gap: 10px; }
+            .monitor-overview .overview-reading { margin: 0; gap: 4px; }
+            .monitor-overview .ov-more .ov-header-controls { gap: 3px; }
+            .ov-left { margin-bottom: 4px; }
         }
         @media (max-width: 360px) {
-            .overview-quota { padding: 12px 12px; }
-            .ov-quota-secondary, .ov-quota-cap-secondary { display: none; }
+            .overview-quotas { column-gap: 12px; }
+            .ov-quota-secondary { display: none; }
             .overview-quota-top, .ov-quota-controls { gap: 4px; }
             .quota-cap-inline-row { font-size: .68rem; gap: 2px 4px; }
         }
-        :is(.vscode-high-contrast, .vscode-high-contrast-light, [data-acm-theme="hc"], [data-acm-theme="hc-light"]) .overview-action { border-color: var(--overview-rule); margin-inline-start: 0; }
-        :is(.vscode-high-contrast, .vscode-high-contrast-light, [data-acm-theme="hc"], [data-acm-theme="hc-light"]) .overview-meter { outline: 1px solid var(--overview-rule); }
+        :is(.vscode-high-contrast, .vscode-high-contrast-light, [data-acm-theme="hc"], [data-acm-theme="hc-light"]) .overview-action { border-color: var(--ed-border); margin-inline-start: 0; }
+        :is(.vscode-high-contrast, .vscode-high-contrast-light, [data-acm-theme="hc"], [data-acm-theme="hc-light"]) .overview-meter { outline: 1px solid var(--ed-border); }
         @media (prefers-reduced-motion: reduce) {
-            .overview-action, .overview-action svg, .overview-meter span { transition: none; }
+            .overview-action, .overview-action svg { transition: none; }
         }
+        ${getOverviewActivityStyles()}
     `;
 }

@@ -1,13 +1,12 @@
 // ─── Pricing Tab Content Builder ─────────────────────────────────────────────
 // Renders the "Pricing" tab: cost estimation and editable pricing table.
 
-import { getLanguage, tBi } from './i18n';
+import { getCopyRegister, getLanguage, tBi } from './i18n';
 import type { GMSummary } from './gm-tracker';
 import {
     PricingStore,
     PRICING_LAST_UPDATED,
     calculateCosts,
-    findPricingWithCustom,
     resolvePricingDetail,
     calculateLedgerModelCosts,
     selectPricingModel,
@@ -307,6 +306,8 @@ export function buildCustomTariffModalHtml(
 }
 
 export interface PricingTabOptions {
+    /** Same clock as the host's monthly archive query. */
+    now?: number;
     /** Recorded ledger day for settled usage without individual call times. */
     ledgerDateKey?: string;
     orchestratorSettings?: OrchestratorSettings | null;
@@ -370,29 +371,14 @@ export function buildPricingTabContent(
     const mode: OrchestratorPricingMode = options?.orchestratorPricingMode
         ?? store.getOrchestratorPricingMode?.()
         ?? getOrchestratorPricingMode();
+    const now = new Date(options?.now ?? Date.now());
+    const technical = (options?.copyRegister ?? getCopyRegister()) === 'technical';
     const custom = store.getCustom();
     let pendingArchiveCost = 0;
     const hasActive = !!((todayLedgerActive && todayLedgerActive.some(b => b.totalCalls > 0)) || (summary && summary.totalCalls > 0));
     const hasSettled = !!(ledgerSettled && ledgerSettled.length > 0);
     const hasGM = hasActive || hasSettled;
     const parts: string[] = [];
-
-    // Upcoming verified price cutover banner (within 45 days)
-    const rateChangeBanner = buildUpcomingRateChangeBanner(Date.now());
-    if (rateChangeBanner) {
-        parts.push(rateChangeBanner);
-    }
-
-    // Active Orchestrator Pricing Banner & Mode Toggle (Mapped Base Pricing vs Strict Mode)
-    parts.push(buildActiveOrchestratorPricingCard(options?.orchestratorSettings, custom, mode));
-
-    if (hasUnmeteredImageUsage) {
-        const imagePricingUrl = resolveOfficialImagePricingUrl(options?.imageModelIds);
-        parts.push(`<section class="card image-cost-unavailable"><h2>${tBiHtml('Image generation costs', '图片生成费用')}</h2><p>${tBiHtml(
-            'Image generation was detected, but the IDE did not report separate image token or credit usage. The amounts below are known subtotals and exclude image-generation fees; image generation is not free.',
-            '已检测到图片生成，但 IDE 未上报图片独立的 Token 或积分用量。下方金额为已知小计，未计入图片生成费用，不代表生图免费。',
-        )}</p><a data-action="openExternalUrl" data-url="${esc(imagePricingUrl)}" href="${esc(imagePricingUrl)}" target="_blank" rel="noopener noreferrer">${tBiHtml('Official image pricing reference', '官方图片价格参考')}</a></section>`);
-    }
 
     const mergedRowsMap = new Map<string, ModelCostRow>();
     let activeGrandTotal = 0;
@@ -530,9 +516,25 @@ export function buildPricingTabContent(
 
     const currency: CurrencyInput = resolvePricingTabCurrency(options);
 
-    // Monthly total cost summary (always shown if breakdown data exists)
+    if (hasUnmeteredImageUsage) {
+        const url = esc(resolveOfficialImagePricingUrl(options?.imageModelIds));
+        parts.push(`<p class="prc-info-bar prc-info-warn image-cost-unavailable"><span>${tBiHtml(
+            'Estimates exclude image-generation fees because separate usage was unavailable.',
+            '未上报独立用量，估算未计入图片生成费用。',
+        )} <a data-action="openExternalUrl" data-url="${url}" href="${url}" target="_blank" rel="noopener noreferrer">${tBiHtml('Official image pricing reference', '官方图片价格参考')}</a></span></p>`);
+    }
+    const source = [
+        todayLedgerActive?.length ? tBi('Active ledger', '活动账本') : summary?.totalCalls ? tBi('Session summary', '会话汇总') : '',
+        hasSettled ? tBi('Settled cycles', '已结算周期') : '',
+    ].filter(Boolean).join(' + ');
+    const ledgerDay = /^\d{4}-\d{2}-\d{2}$/.test(options?.ledgerDateKey ?? '') ? options?.ledgerDateKey : '';
+    const scope = [ledgerDay, source].filter(Boolean).join(' · ');
+    parts.push(`<div class="prc-scope">${tBiHtml(
+        'API estimates · Separate from your subscription. Calendar filters do not apply below.',
+        '按 API 单价估算，与订阅扣费分开。以下金额不随日历筛选变化。',
+    )} · ${esc(resolveCurrencyConfig(currency).preset.code)}</div><div class="prc-overview">`);
     if (monthBreakdown) {
-        parts.push(buildMonthlyCostSummary(monthBreakdown, activeGrandTotal, rows, pendingArchiveCost, custom, hasUnmeteredImageUsage, mode, currency));
+        parts.push(buildMonthlyCostSummary(monthBreakdown, activeGrandTotal, rows, pendingArchiveCost, hasUnmeteredImageUsage, currency, now, scope));
     }
 
     // Highlight the actual called model's editor even if the response uses a
@@ -545,991 +547,158 @@ export function buildPricingTabContent(
         }
     }
 
-    if (hasGM && rows.length > 0) {
-        const fullTotal = activeGrandTotal + pendingArchiveCost;
-        const merged = store.getMerged();
-        parts.push(
-            buildCostPanel(rows, fullTotal, summary, ledgerSettled, todayLedgerActive, hasUnmeteredImageUsage, currency, options?.costBasis ?? 'with_cache'),
-            buildEditablePricingTable(calledModelKeys, merged, custom, mode),
-        );
-    } else {
-        // No GM data yet — still show the editable pricing table with defaults
-        parts.push(
-            `<p class="empty-msg">${tBiHtml(
-                'Cost analysis will appear after GM data is available. You can configure custom prices below.',
-                '费用分析将在 GM 数据可用后显示。您可以在下方配置自定义价格。',
-            )}</p>`,
-            buildDefaultPricingTable(store.getMerged(), custom, mode),
-        );
-    }
+    const hasCosts = hasGM && rows.length > 0;
+    parts.push(hasCosts
+        ? buildCostPanel(rows, activeGrandTotal + pendingArchiveCost, summary, ledgerSettled, todayLedgerActive, hasUnmeteredImageUsage, currency, options?.costBasis ?? 'with_cache', scope, technical)
+        : `<p class="prc-scope">${esc(scope)} ${tBiHtml('No model details in the current ledger.', '当前账本暂无可展示的模型明细。')}</p>`);
+
+    parts.push('</div>', buildUpcomingRateChangeBanner(now.getTime()));
+
+    const count = Object.keys(custom).length;
+    const merged = store.getMerged();
+    parts.push(`<details id="usagePricing" class="card usage-fold">
+        <summary>${tBiHtml('Adjust model prices & orchestrator estimates', '校准模型单价与编排估算')}
+            <small>${tBiHtml(`${count} custom · ${mode === 'strict' ? 'Strict' : 'Mapped'}`, `自定义 ${count} 项 · ${mode === 'strict' ? '严格模式' : '按底座估算'}`)}</small>
+        </summary>
+        ${buildActiveOrchestratorPricingCard(options?.orchestratorSettings, custom, mode)}
+        ${hasCosts ? buildEditablePricingTable(calledModelKeys, merged, custom, mode) : buildDefaultPricingTable(merged, custom, mode)}
+    </details>`);
 
     return parts.join('');
 }
 
 export function getPricingTabStyles(): string {
     return `
-    /* ── Cache Savings & Thinking Share Chips ── */
-    .cost-chip-saved {
-        background: var(--ed-good-tint);
-        color: var(--ed-good);
-        border-color: var(--ed-good-border);
+    /* Independent monthly archive and current ledger. */
+    .prc-overview { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--ed-gap); margin-top:var(--ed-gap); }
+    .prc-overview > * { min-width:0; }
+    .prc-monthly-header, .prc-monthly-header h2, .prc-monthly-grand, .prc-monthly-calendar-link, .cost-chips,
+    .cost-sub-header, .cost-legend, .cost-legend-item, .cost-detail-items, .cost-detail-item, .prc-edit-actions,
+    .prc-orch-head, .prc-orch-title, .prc-orch-toggle, .prc-orch-role-head, .prc-orch-role-model, .prc-orch-rates, .prc-edit-card-name {
+        display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px;
     }
-    .cost-detail-saved {
-        font-size: 0.72rem;
-        font-weight: 550;
-        color: var(--ed-good);
-        background: var(--ed-good-tint);
-        border: 1px solid var(--ed-good-border);
-        border-radius: var(--ed-radius-xs);
-        padding: 1px 6px;
-        font-variant-numeric: tabular-nums lining-nums;
+    .prc-monthly-header, .prc-orch-head { justify-content:space-between; gap:6px; }
+    .prc-monthly-header h2, .prc-overview h2.act-section-title, .prc-orch-title { margin:0; font-size:1.08rem; line-height:1.35; min-height:32px; }
+    .prc-monthly-header svg, .cost-sub-header svg, .prc-info-bar svg { width:15px; height:15px; color:var(--ed-accent-text); flex:none; }
+    .prc-monthly-grand, .cost-chips { gap:6px 14px; margin-block:10px; }
+    .prc-scope, .prc-unit-note, .prc-monthly-grand-label, .prc-monthly-grand-breakdown, .prc-monthly-note, .prc-monthly-empty,
+    .cost-legend, .cost-note, .cost-share-sub, .cost-chip, .prc-info-bar, .prc-orch-note, .prc-mapped-sub, .prc-orch-effort {
+        font-size:.81rem; line-height:1.55; color:var(--ed-ink-secondary);
     }
-    .cost-share-sub {
-        color: var(--ed-ink-muted);
-        font-size: 0.72rem;
+    .prc-monthly-grand-val, .cost-chip-total {
+        font-size:clamp(1.55rem,3vw,2.2rem); line-height:1.2; font-weight:700; letter-spacing:-.02em; color:var(--ed-highlight);
     }
+    .prc-monthly-grand-breakdown, .cost-chip-total { flex-basis:100%; }
+    .cost-chip-total small { font-size:.85rem; font-weight:600; letter-spacing:normal; color:var(--ed-warn-text); }
+    .prc-monthly-grand-val.is-unavailable, .prc-cost-unavailable { color:var(--ed-unknown); }
+    .prc-monthly-grand-label.is-partial, .prc-cost-partial-tag, .cost-note, .prc-info-warn, .prc-unpriced-badge { color:var(--ed-warn-text); }
+    .prc-monthly-note, .cost-note, .prc-scope { margin:6px 0; }
+    .prc-monthly-card, .cost-bar-row, .cost-detail-row, .prc-edit-row, .prc-orch-card { border-bottom:1px solid var(--ed-border); }
+    .prc-monthly-card > summary, .cost-bar-row {
+        display:grid; grid-template-columns:minmax(0,1fr) minmax(50px,1fr) fit-content(36%);
+        align-items:center; gap:5px 10px; padding:10px 0; font-size:.88rem;
+    }
+    .prc-monthly-card > summary { grid-template-columns:10px minmax(0,1fr) minmax(48px,1fr) fit-content(36%); }
+    .prc-monthly-card > summary::-webkit-details-marker { display:none; }
+    .prc-monthly-card > summary::before {
+        content:""; width:6px; height:6px; border-right:1.5px solid currentColor; border-bottom:1.5px solid currentColor;
+        transform:rotate(-45deg); color:var(--ed-accent-text);
+    }
+    .prc-monthly-card[open] > summary::before { transform:rotate(45deg); }
+    .prc-monthly-model-cost, .cost-bar-val, .cost-detail-total { font-weight:650; text-align:end; }
+    .prc-monthly-bar-wrap, .cost-bar-track {
+        display:flex; height:9px; border-radius:4px; overflow:hidden; background:var(--ed-track);
+    }
+    .prc-monthly-bar-fill { background:var(--ed-bar); }
+    .cost-seg-input { background:var(--c1); }
+    .cost-seg-output { background:var(--c4); }
+    .cost-seg-cache { background:var(--c2); }
+    .cost-seg-think { background:var(--c3); }
+    .cost-seg-historical { background:var(--ed-unknown); }
+    [data-a11y-pattern=true] :is(.cost-seg-cache,.cal-tok-seg.is-cache) { background-image:repeating-linear-gradient(45deg,transparent 0 3px,var(--ed-surface) 3px 4px); }
+    [data-a11y-pattern=true] :is(.cost-seg-output,.cal-tok-seg.is-output) { background-image:repeating-linear-gradient(90deg,transparent 0 2px,var(--ed-surface) 2px 3px); }
+    [data-a11y-pattern=true] :is(.cost-seg-think,.cal-tok-seg.is-cwrite) { background-image:repeating-linear-gradient(135deg,transparent 0 4px,var(--ed-surface) 4px 5px); }
+    .cost-sub-header { margin-top:18px; color:var(--ed-ink-secondary); font-size:.84rem; font-weight:600; }
+    .cost-legend { margin:8px 0; }
+    .cost-legend-item, .cost-detail-item { gap:5px; }
+    .cost-legend-dot { display:inline-block; width:9px; height:9px; border-radius:2px; }
+    .cost-detail-row { display:grid; grid-template-columns:1fr auto; align-items:start; gap:8px; padding-block:12px; font-size:.875rem; }
+    .cost-detail-total { grid-column:2; grid-row:1; max-width:10em; }
+    .cost-detail-items { grid-column:1/-1; color:var(--ed-ink-secondary); }
+    .cost-detail-saved, .cost-chip-saved { color:var(--ed-good-text); }
+    .prc-comparison { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; color:var(--ed-ink-secondary); font-size:.81rem; }
+    .prc-comparison strong { display:block; color:var(--ed-ink); font-size:1.08rem; }
+    .prc-info-bar { display:flex; align-items:flex-start; gap:8px; margin-block:12px; }
+    .prc-info-bar svg { margin-top:3px; color:inherit; }
+    .prc-info-bar-body ul { margin:0; padding-inline-start:16px; }
+    .prc-info-bar-body li + li { margin-top:6px; }
+    .image-cost-unavailable a { color:var(--ed-accent-text); text-decoration:underline; }
+    .usage-fold > summary {
+        cursor:pointer; color:var(--ed-accent-text); font-weight:600; padding-block:7px;
+        line-height:1.45; overflow-wrap:anywhere;
+    }
+    .usage-fold > summary small { margin-inline-start:10px; color:var(--ed-ink-muted); font-weight:450; }
+    .usage-fold > summary svg { width:1em; height:1em; margin-inline-end:6px; vertical-align:middle; }
 
-    /* ── Unmetered Image Cost Notice ── */
-    .image-cost-unavailable {
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-warn-border);
-        border-radius: var(--ed-radius-md);
-        padding: 14px 18px;
-        margin-bottom: 18px;
-    }
-    .image-cost-unavailable h2 {
-        font-size: 0.9375rem;
-        font-weight: 600;
-        color: var(--ed-warn);
-        margin: 0 0 6px;
-    }
-    .image-cost-unavailable p {
-        margin: 0 0 8px;
-        font-size: 0.8125rem;
-        line-height: 1.54;
-        color: var(--ed-ink-secondary);
-        max-width: 72ch;
-    }
-    .image-cost-unavailable a {
-        font-size: 0.8125rem;
-        font-weight: 550;
-        color: var(--ed-accent);
-        text-decoration: underline;
-        text-underline-offset: 0.2em;
-    }
-
-    /* ── Monthly Cost Summary (L1 Hero + L1 Ledger Card) ── */
-    .prc-monthly-section {
-        margin-bottom: 24px;
-    }
-    .prc-monthly-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 8px 12px;
-        margin-bottom: 12px;
-    }
-    .prc-monthly-header h2 {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        margin: 0;
-        font-size: 0.9375rem;
-        font-weight: 600;
-        line-height: 1.35;
-        letter-spacing: -0.012em;
-        color: var(--ed-ink);
-        min-width: 0;
-    }
-    .prc-monthly-header h2 svg {
-        width: 15px;
-        height: 15px;
-        color: var(--ed-accent);
-        flex-shrink: 0;
-    }
-    .prc-monthly-grand {
-        display: flex;
-        align-items: baseline;
-        flex-wrap: wrap;
-        gap: 8px 12px;
-        padding: 16px 20px;
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        margin-bottom: 12px;
-    }
-    .prc-monthly-grand-val {
-        font-family: var(--ed-sans);
-        font-size: 1.75rem;
-        font-weight: 650;
-        line-height: 1.15;
-        letter-spacing: -0.025em;
-        color: var(--ed-ink);
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-    .prc-monthly-grand-val.is-unavailable {
-        font-size: 1.05rem;
-        font-weight: 600;
-        color: var(--ed-ink-muted);
-        letter-spacing: 0;
-    }
-    .prc-monthly-grand-label {
-        font-size: 0.75rem;
-        font-weight: 500;
-        color: var(--ed-ink-muted);
-    }
-    .prc-monthly-grand-label.is-partial {
-        display: inline-flex;
-        align-items: center;
-        padding: 2px 9px;
-        border-radius: var(--ed-radius-pill);
-        background: var(--ed-warn-tint);
-        color: var(--ed-warn);
-        border: 1px solid var(--ed-warn-border);
-        font-size: 0.6875rem;
-        font-weight: 600;
-        line-height: 1.45;
-    }
-    .prc-monthly-grand-breakdown {
-        font-size: 0.75rem;
-        color: var(--ed-ink-muted);
-        margin-left: auto;
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-    .prc-monthly-models {
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        overflow: hidden;
-    }
-    .prc-monthly-card {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 10px 16px;
-        border-bottom: 1px solid var(--ed-border);
-        transition: background var(--ed-dur-fast) var(--ed-ease);
-        min-width: 0;
-    }
-    .prc-monthly-card:last-child {
-        border-bottom: none;
-    }
-    @media (hover: hover) {
-        .prc-monthly-card:hover {
-            background: var(--ed-surface-hover);
-        }
-    }
-    .prc-monthly-model-name {
-        font-weight: 600;
-        font-size: 0.8125rem;
-        color: var(--ed-ink);
-        flex: 0 1 15em;
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-    .prc-monthly-bar-wrap {
-        flex: 1;
-        min-width: 48px;
-        height: 6px;
-        background: var(--ed-track);
-        border-radius: var(--ed-radius-pill);
-        overflow: hidden;
-    }
-    .prc-monthly-bar-fill {
-        height: 100%;
-        border-radius: var(--ed-radius-pill);
-        background: var(--ed-accent);
-        transition: width 260ms var(--ed-ease);
-    }
-    .prc-monthly-model-cost {
-        font-weight: 650;
-        font-size: 0.8125rem;
-        color: var(--ed-ink);
-        min-width: 64px;
-        text-align: right;
-        flex-shrink: 0;
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-    .prc-cost-unavailable {
-        display: inline-flex;
-        align-items: center;
-        padding: 2px 8px;
-        border-radius: var(--ed-radius-xs);
-        background: var(--ed-surface-well);
-        border: 1px solid var(--ed-border);
-        color: var(--ed-ink-muted);
-        font-size: 0.6875rem;
-        font-weight: 550;
-        line-height: 1.4;
-        white-space: nowrap;
-    }
-    .prc-cost-partial-tag {
-        color: var(--ed-warn);
-        font-weight: 550;
-        font-size: 0.75rem;
-    }
-    .prc-monthly-note {
-        margin: 10px 0 0;
-        font-size: 0.75rem;
-        line-height: 1.5;
-        color: var(--ed-ink-muted);
-        display: flex;
-        align-items: flex-start;
-        gap: 6px;
-    }
-    .prc-monthly-note svg {
-        width: 13px;
-        height: 13px;
-        flex-shrink: 0;
-        margin-top: 2px;
-        color: var(--ed-ink-muted);
-    }
-    .prc-monthly-calendar-link {
-        appearance: none;
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        height: 30px;
-        padding: 0 11px;
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-control-border);
-        border-radius: var(--ed-radius-sm);
-        color: var(--ed-ink);
-        font-family: inherit;
-        font-size: 0.75rem;
-        font-weight: 550;
-        cursor: pointer;
-        transition: background var(--ed-dur-fast) var(--ed-ease), border-color var(--ed-dur-fast) var(--ed-ease), color var(--ed-dur-fast) var(--ed-ease), transform 100ms var(--ed-ease);
-    }
-    .prc-monthly-calendar-link svg {
-        width: 12px;
-        height: 12px;
-        color: var(--ed-accent);
-        flex-shrink: 0;
-    }
-    .prc-monthly-calendar-link:focus-visible {
-        outline: 2px solid var(--ed-accent);
-        outline-offset: 2px;
-    }
-    .prc-monthly-calendar-link:active { transform: scale(0.98); }
-    @media (hover: hover) {
-        .prc-monthly-calendar-link:hover {
-            background: var(--ed-surface-hover);
-            border-color: var(--ed-ink-muted);
-        }
-    }
-    .prc-monthly-empty {
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        color: var(--ed-ink-muted);
-        font-size: 0.8125rem;
-        text-align: center;
-        padding: 18px 16px;
-        margin: 0;
-    }
-
-    /* ── Unified Cost Panel (Distribution + Breakdown) ── */
-    .cost-panel {
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        padding: 16px 18px;
-        margin-bottom: 24px;
-    }
-    .cost-chips {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 6px;
-        margin-bottom: 14px;
-        padding-bottom: 12px;
-        border-bottom: 1px solid var(--ed-border);
-    }
-    .cost-chip {
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-        padding: 3px 10px;
-        border-radius: var(--ed-radius-pill);
-        border: 1px solid var(--ed-border);
-        background: var(--ed-surface-well);
-        color: var(--ed-ink-secondary);
-        font-size: 0.75rem;
-        font-weight: 500;
-        font-variant-numeric: tabular-nums lining-nums;
-        white-space: normal;
-        overflow-wrap: anywhere;
-        max-width: 100%;
-    }
-    .cost-chip-total {
-        background: var(--ed-accent-tint);
-        border-color: var(--ed-accent-border);
-        color: var(--ed-accent);
-        font-weight: 650;
-    }
-    .cost-chip-total.is-partial {
-        background: var(--ed-warn-tint);
-        border-color: var(--ed-warn-border);
-        color: var(--ed-warn);
-    }
-
-    /* Bar chart band inside L1 card */
-    .cost-bar-section {
-        padding: 2px 0 14px;
-        margin-bottom: 14px;
-        border-bottom: 1px solid var(--ed-border);
-    }
-    .cost-sub-header {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        font-size: 0.8125rem;
-        font-weight: 600;
-        color: var(--ed-ink);
-        margin-bottom: 10px;
-    }
-    .cost-sub-header svg {
-        width: 14px;
-        height: 14px;
-        color: var(--ed-accent);
-        flex-shrink: 0;
-    }
-    .cost-bar-row {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 5px 6px;
-        border-radius: var(--ed-radius-xs);
-        font-size: 0.8125rem;
-        transition: background var(--ed-dur-fast) var(--ed-ease);
-        min-width: 0;
-    }
-    @media (hover: hover) {
-        .cost-bar-row:hover {
-            background: var(--ed-surface-hover);
-        }
-    }
-    .cost-bar-label {
-        flex: 0 1 15em;
-        min-width: 0;
-        max-width: 18em;
-        font-weight: 600;
-        color: var(--ed-ink);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .cost-bar-track {
-        flex: 1;
-        min-width: 48px;
-        height: 10px;
-        border-radius: var(--ed-radius-pill);
-        background: var(--ed-track);
-        overflow: hidden;
-        display: flex;
-    }
-    .cost-bar-seg {
-        height: 100%;
-        min-width: 2px;
-        transition: width 260ms var(--ed-ease);
-    }
-    .cost-seg-input { background: var(--ed-chart-input); }
-    .cost-seg-output { background: var(--ed-chart-output); }
-    .cost-seg-cache { background: var(--ed-chart-cache); }
-    .cost-seg-think { background: var(--ed-chart-thinking); }
-    .cost-seg-historical { background: var(--ed-ink-muted); opacity: 0.55; }
-    .cost-bar-val {
-        min-width: 60px;
-        text-align: right;
-        font-weight: 650;
-        font-size: 0.8125rem;
-        color: var(--ed-ink);
-        flex-shrink: 0;
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-
-    /* Legend */
-    .cost-legend {
-        display: flex;
-        gap: 14px;
-        flex-wrap: wrap;
-        font-size: 0.75rem;
-        color: var(--ed-ink-secondary);
-        margin-top: 10px;
-        padding-top: 10px;
-        border-top: 1px solid var(--ed-border);
-    }
-    .cost-legend-item {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-    }
-    .cost-legend-dot {
-        width: 8px;
-        height: 8px;
-        border-radius: var(--ed-radius-pill);
-        flex-shrink: 0;
-    }
-
-    /* Per-model breakdown rows inside L1 card */
-    .cost-detail-section {
-        padding: 0;
-    }
-    .cost-detail-rows {
-        display: flex;
-        flex-direction: column;
-    }
-    .cost-detail-row {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 8px 6px;
-        border-bottom: 1px solid var(--ed-border);
-        font-size: 0.8125rem;
-        transition: background var(--ed-dur-fast) var(--ed-ease);
-        min-width: 0;
-    }
-    .cost-detail-row:last-child {
-        border-bottom: none;
-    }
-    @media (hover: hover) {
-        .cost-detail-row:hover {
-            background: var(--ed-surface-hover);
-        }
-    }
-    .cost-detail-name {
-        flex: 0 1 15em;
-        min-width: 0;
-        max-width: 18em;
-        font-weight: 600;
-        color: var(--ed-ink);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .cost-detail-items {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 6px;
-        flex: 1;
-        min-width: 0;
-    }
-    .cost-detail-item {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        color: var(--ed-ink-secondary);
-        font-size: 0.75rem;
-        font-variant-numeric: tabular-nums lining-nums;
-        padding: 2px 8px;
-        border-radius: var(--ed-radius-xs);
-        background: var(--ed-surface-well);
-        border: 1px solid var(--ed-border);
-    }
-    .cost-detail-total {
-        font-weight: 650;
-        color: var(--ed-ink);
-        min-width: 60px;
-        text-align: right;
-        flex-shrink: 0;
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-    .cost-note {
-        font-size: 0.75rem;
-        color: var(--ed-ink-muted);
-        margin: 10px 0 0;
-        line-height: 1.5;
-    }
-
-    /* ── Structured Info Bar (L2 inset notice, zero left stripe) ── */
-    .prc-info-bar {
-        display: flex;
-        gap: 10px;
-        margin-top: 14px;
-        padding: 10px 14px;
-        background: var(--ed-surface-well);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-sm);
-        font-size: 0.75rem;
-        color: var(--ed-ink-secondary);
-        line-height: 1.55;
-    }
-    .prc-info-bar svg {
-        flex-shrink: 0;
-        width: 14px;
-        height: 14px;
-        margin-top: 2px;
-        color: var(--ed-ink-muted);
-    }
-    .prc-info-bar-body {
-        flex: 1;
-        min-width: 0;
-    }
-    .prc-info-bar-body ul {
-        margin: 0;
-        padding: 0;
-        list-style: none;
-    }
-    .prc-info-bar-body li {
-        position: relative;
-        padding-left: 12px;
-    }
-    .prc-info-bar-body li::before {
-        content: '·';
-        position: absolute;
-        left: 2px;
-        color: var(--ed-ink-muted);
-        font-weight: 700;
-    }
-    .prc-info-bar-body li + li {
-        margin-top: 4px;
-    }
-    .prc-info-bar .prc-info-date {
-        font-family: var(--ed-mono);
-        font-weight: 600;
-        color: var(--ed-ink);
-    }
-    .prc-info-bar.prc-info-warn {
-        background: var(--ed-warn-tint);
-        border-color: var(--ed-warn-border);
-        color: var(--ed-ink-secondary);
-    }
-    .prc-info-bar.prc-info-warn svg {
-        color: var(--ed-warn);
-    }
-
-    /* ── Custom Pricing Editor (L1 card + aligned 32px controls) ── */
-    .prc-unit-note {
-        font-size: 0.78rem;
-        font-weight: 450;
-        color: var(--ed-ink-muted);
-    }
-    .prc-edit-section {
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        padding: 16px 18px;
-        margin-bottom: 24px;
-    }
-    .prc-edit-list {
-        display: flex;
-        flex-direction: column;
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-sm);
-        overflow: hidden;
-        margin-bottom: 14px;
-    }
-    .prc-edit-row {
-        display: grid;
-        grid-template-columns: minmax(10em, 17em) minmax(0, 1fr);
-        align-items: stretch;
-        background: var(--ed-surface);
-        border-bottom: 1px solid var(--ed-border);
-        transition: background var(--ed-dur-fast) var(--ed-ease);
-    }
-    .prc-edit-row:last-child {
-        border-bottom: none;
-    }
-    @media (hover: hover) {
-        .prc-edit-row:hover {
-            background: var(--ed-surface-hover);
-        }
-    }
-    .prc-edit-row-left {
-        display: flex;
-        align-items: center;
-        padding: 10px 12px;
-        border-right: 1px solid var(--ed-border);
-        background: var(--ed-surface-well);
-        min-width: 0;
-    }
-    .prc-edit-row.prc-edit-called .prc-edit-row-left {
-        background: var(--ed-accent-tint);
-    }
-    .prc-edit-card-name {
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 6px;
-        font-weight: 600;
-        font-size: 0.8125rem;
-        color: var(--ed-ink);
-        min-width: 0;
-        max-width: 100%;
-    }
-    .prc-edit-row.prc-edit-uncalled .prc-edit-card-name {
-        color: var(--ed-ink-secondary);
-        font-weight: 550;
-    }
-    .prc-edit-card-name-text {
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-    .prc-edit-row-right {
-        flex: 1;
-        min-width: 0;
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 8px 14px;
-        padding: 8px 12px;
-        align-items: center;
-    }
-    .prc-edit-field {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        min-width: 0;
-    }
-    .prc-edit-field-label {
-        font-size: 0.75rem;
-        font-weight: 500;
-        color: var(--ed-ink-muted);
-        overflow-wrap: break-word;
-        word-break: break-word;
-        flex: 0 1 6.5em;
-        min-width: 3.5em;
-    }
+    /* Keep labels next to real inputs, including when the price catalog reflows. */
+    .prc-edit-row, .prc-edit-row-right, .prc-edit-field, .prc-orch-grid { display:grid; gap:10px; min-width:0; }
+    .prc-edit-row { grid-template-columns:minmax(0,1fr); align-items:center; padding-block:14px; }
+    .prc-edit-card-name, .prc-orch-role-model { font-size:.92rem; font-weight:600; }
+    .prc-edit-card-name-text { min-width:0; }
+    .prc-edit-row-right { grid-template-columns:repeat(4,minmax(0,1fr)); }
+    .prc-edit-field { gap:4px; grid-template-rows:1fr auto; grid-template-columns:minmax(0,1fr); }
+    .prc-edit-field-label { font-size:.81rem; align-self:end; color:var(--ed-ink-secondary); }
     .prc-edit-input {
-        appearance: none;
-        width: 100%;
-        min-width: 56px;
-        height: 32px;
-        padding: 0 10px;
-        font-size: 0.8125rem;
-        font-family: inherit;
-        font-variant-numeric: tabular-nums lining-nums;
-        text-align: right;
-        background: var(--ed-surface-well);
-        border: 1px solid var(--ed-control-border);
-        border-radius: var(--ed-radius-sm);
-        color: var(--ed-ink);
-        transition: border-color var(--ed-dur-fast) var(--ed-ease), background var(--ed-dur-fast) var(--ed-ease);
+        min-width:0; width:100%; min-height:34px; padding:6px; border-radius:var(--ed-radius-sm);
+        border:1px solid var(--ed-control-border); background:var(--ed-surface-well); color:var(--ed-ink);
+        font:inherit; font-variant-numeric:tabular-nums;
     }
-    body:is(.vscode-light, [data-vscode-theme-kind="vscode-light"], [data-acm-theme="light"]) .prc-edit-input {
-        background: var(--ed-surface);
+    body:is(.vscode-light,[data-vscode-theme-kind="vscode-light"],[data-acm-theme="light"]) .prc-edit-input { background:var(--ed-surface); }
+    .prc-edit-input::placeholder { color:var(--ed-ink-muted); opacity:1; }
+    .prc-edit-input:invalid { border-color:var(--ed-danger); }
+    .prc-edit-actions { margin-block:14px; }
+    .prc-btn, .prc-orch-toggle-btn, .prc-monthly-calendar-link {
+        font:inherit; font-size:.84rem; min-height:32px; max-width:100%; border:1px solid var(--ed-control-border);
+        color:var(--ed-ink); background:none; border-radius:var(--ed-radius-sm); padding:5px 9px; overflow-wrap:anywhere;
     }
-    .prc-edit-input:focus-visible {
-        border-color: var(--ed-accent);
-        outline: 2px solid var(--ed-accent);
-        outline-offset: 1px;
+    .prc-monthly-calendar-link { color:var(--ed-accent-text); border-color:transparent; gap:6px; }
+    .prc-btn-primary { color:var(--ed-accent-ink); background:var(--ed-accent); border-color:var(--ed-accent); }
+    .prc-orch-toggle-btn.is-active { background:var(--ed-soft); color:var(--ed-accent-text); border-color:var(--ed-accent); font-weight:650; }
+    .prc-btn:disabled, .prc-edit-input:disabled { color:var(--ed-ink-muted); background:var(--ed-surface-well); cursor:default; }
+    #pricingResetBtn, .prc-feedback[role=alert] { color:var(--ed-danger-text); }
+    .prc-feedback { color:var(--ed-good-text); font-size:.88rem; }
+    .prc-feedback[role=alert] { opacity:1 !important; }
+    .prc-custom-badge, .prc-called-badge, .prc-mapped-badge, .prc-unpriced-badge {
+        display:inline-block; padding:2px 6px; border-radius:4px; font-size:.78rem; font-weight:500;
     }
-    @media (hover: hover) {
-        .prc-edit-input:hover:not(:disabled) {
-            border-color: var(--ed-ink-muted);
-        }
+    .prc-called-badge, .prc-custom-badge { background:var(--ed-soft); color:var(--ed-accent-text); }
+    .prc-mapped-badge { background:var(--ed-surface-well); color:var(--ed-ink-secondary); }
+    body .tab-pane :is(.prc-btn-primary,.prc-called-badge,.prc-custom-badge,.prc-mapped-badge,.cost-chip-total) :is(.bi-sep,.bi-zh) { color:inherit; }
+    .prc-orch-card { padding-block:12px; margin-bottom:18px; }
+    .prc-orch-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); margin-block:12px; }
+    .prc-orch-role { min-width:0; }
+    .prc-orch-role-head, .prc-orch-rates { color:var(--ed-ink-secondary); font-size:.81rem; }
+    .prc-orch-role-model { margin-block:4px; }
+    .prc-orch-note { margin:10px 0 0; }
+    #slot-pricing :focus-visible { outline:2px solid var(--ed-focus); outline-offset:1px; }
+    #slot-pricing .cost-bar-seg:focus-visible { outline-offset:-2px; }
+    @media (hover:hover) {
+        .prc-monthly-card > summary:hover, .cost-bar-row:hover, .prc-edit-row:hover { background:var(--ed-surface-hover); }
+        .prc-btn:enabled:hover, .prc-orch-toggle-btn:hover, .prc-monthly-calendar-link:hover { text-decoration:underline; }
     }
-    .prc-edit-input:disabled {
-        opacity: 0.45;
-        cursor: not-allowed;
+    @media (min-width:960px) {
+        .prc-overview:has(.prc-monthly-section):has(.cost-panel) { grid-template-columns:minmax(0,1fr) minmax(0,1.12fr); }
+        .prc-monthly-section + section { padding-inline-start:var(--ed-gap); border-inline-start:1px solid var(--ed-border); }
+        .prc-edit-row { grid-template-columns:minmax(0,1fr) minmax(0,2fr); }
     }
-    .prc-edit-actions {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-        align-items: center;
+    @media (max-width:959px) {
+        .prc-monthly-section + section { padding-top:var(--ed-gap); border-top:1px solid var(--ed-border); }
     }
-    .prc-btn {
-        appearance: none;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        height: 32px;
-        padding: 0 14px;
-        font-size: 0.78125rem;
-        font-family: inherit;
-        font-weight: 550;
-        border: 1px solid var(--ed-control-border);
-        border-radius: var(--ed-radius-sm);
-        background: var(--ed-surface);
-        color: var(--ed-ink);
-        cursor: pointer;
-        transition: background var(--ed-dur-fast) var(--ed-ease), border-color var(--ed-dur-fast) var(--ed-ease), color var(--ed-dur-fast) var(--ed-ease), transform 100ms var(--ed-ease);
-    }
-    @media (hover: hover) {
-        .prc-btn:hover:not(:disabled) {
-            background: var(--ed-surface-hover);
-            border-color: var(--ed-ink-muted);
-        }
-    }
-    .prc-btn:active:not(:disabled) { transform: scale(0.98); }
-    .prc-btn:focus-visible {
-        outline: 2px solid var(--ed-accent);
-        outline-offset: 2px;
-    }
-    .prc-btn:disabled {
-        opacity: 0.45;
-        cursor: not-allowed;
-    }
-    .prc-btn-primary {
-        background: var(--ed-accent);
-        border-color: transparent;
-        color: var(--ed-accent-ink);
-    }
-    @media (hover: hover) {
-        .prc-btn-primary:hover:not(:disabled) {
-            background: var(--ed-accent-hover);
-            border-color: transparent;
-            color: var(--ed-accent-ink);
-        }
-    }
-    .prc-btn-primary .bi-sep,
-    .prc-btn-primary .bi-zh {
-        color: inherit;
-        opacity: 0.82;
-    }
-    .prc-feedback {
-        font-size: 0.78125rem;
-        color: var(--ed-good);
-        font-weight: 600;
-        opacity: 0;
-        transition: opacity 220ms var(--ed-ease);
-    }
-    .prc-custom-badge,
-    .prc-called-badge,
-    .prc-mapped-badge,
-    .prc-unpriced-badge {
-        display: inline-flex;
-        align-items: center;
-        font-size: 0.6875rem;
-        font-weight: 600;
-        line-height: 1.4;
-        padding: 1px 7px;
-        border-radius: var(--ed-radius-pill);
-        border: 1px solid;
-        flex-shrink: 0;
-    }
-    .prc-custom-badge {
-        background: var(--ed-surface);
-        color: var(--ed-warn);
-        border-color: var(--ed-warn-border);
-    }
-    .prc-called-badge {
-        background: var(--ed-surface);
-        color: var(--ed-accent);
-        border-color: var(--ed-accent-border);
-    }
-    .prc-mapped-badge {
-        background: var(--ed-surface);
-        color: var(--ed-accent);
-        border-color: var(--ed-accent-border);
-    }
-    .prc-unpriced-badge {
-        background: var(--ed-surface);
-        color: var(--ed-ink-muted);
-        border-color: var(--ed-border-strong);
-    }
-    body .tab-pane :is(.prc-called-badge, .prc-custom-badge, .prc-mapped-badge, .cost-chip-total) :is(.bi-sep, .bi-zh) {
-        color: inherit;
-    }
-
-    /* ── Active Orchestrator Pricing Card & Mode Toggle ── */
-    .prc-orch-card {
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        padding: 14px 16px;
-        margin-bottom: 18px;
-    }
-    .prc-orch-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 8px 12px;
-        margin-bottom: 10px;
-    }
-    .prc-orch-title {
-        display: inline-flex;
-        align-items: center;
-        gap: 7px;
-        margin: 0;
-        font-size: 0.875rem;
-        font-weight: 600;
-        color: var(--ed-ink);
-    }
-    .prc-orch-title svg {
-        width: 15px;
-        height: 15px;
-        color: var(--ed-accent);
-        flex-shrink: 0;
-    }
-    .prc-orch-toggle {
-        display: inline-flex;
-        flex-wrap: wrap;
-        gap: 4px;
-        padding: 3px;
-        border-radius: var(--ed-radius-sm);
-        background: var(--ed-surface-well);
-        border: 1px solid var(--ed-border);
-    }
-    .prc-orch-toggle-btn {
-        appearance: none;
-        display: inline-flex;
-        align-items: center;
-        padding: 4px 10px;
-        border-radius: var(--ed-radius-xs);
-        border: 1px solid transparent;
-        background: transparent;
-        color: var(--ed-ink-secondary);
-        font-family: inherit;
-        font-size: 0.72rem;
-        font-weight: 550;
-        cursor: pointer;
-        transition: background var(--ed-dur-fast) var(--ed-ease), color var(--ed-dur-fast) var(--ed-ease), border-color var(--ed-dur-fast) var(--ed-ease);
-    }
-    .prc-orch-toggle-btn.is-active {
-        background: var(--ed-surface);
-        border-color: var(--ed-accent-border);
-        color: var(--ed-accent);
-        font-weight: 650;
-    }
-    .prc-orch-toggle-btn:focus-visible {
-        outline: 2px solid var(--ed-accent);
-        outline-offset: 1px;
-    }
-    .prc-orch-grid {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px;
-        margin-bottom: 10px;
-    }
-    .prc-orch-role {
-        background: var(--ed-surface-well);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-sm);
-        padding: 10px 12px;
-        display: flex;
-        flex-direction: column;
-        gap: 5px;
-        min-width: 0;
-    }
-    .prc-orch-role-head {
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 6px;
-        font-size: 0.72rem;
-        font-weight: 600;
-        color: var(--ed-ink-muted);
-    }
-    .prc-orch-role-model {
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 6px;
-        font-size: 0.8125rem;
-        font-weight: 600;
-        color: var(--ed-ink);
-        min-width: 0;
-    }
-    .prc-orch-effort {
-        display: inline-flex;
-        align-items: center;
-        padding: 1px 6px;
-        border-radius: var(--ed-radius-xs);
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        color: var(--ed-ink-secondary);
-        font-size: 0.6875rem;
-        font-weight: 550;
-    }
-    .prc-orch-rates {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px 10px;
-        font-size: 0.72rem;
-        color: var(--ed-ink-secondary);
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-    .prc-orch-note {
-        margin: 0;
-        font-size: 0.72rem;
-        line-height: 1.5;
-        color: var(--ed-ink-muted);
-    }
-    .prc-mapped-sub {
-        font-size: 0.6875rem;
-        font-weight: 500;
-        color: var(--ed-ink-muted);
-    }
-    @media (max-width: 640px) {
-        .prc-orch-grid {
-            grid-template-columns: minmax(0, 1fr);
-        }
-    }
-
-    /* ── Responsive Breakpoints (Zero Overflow down to 320px) ── */
-    @media (max-width: 640px) {
-        .prc-monthly-grand {
-            padding: 14px 16px;
-        }
-        .prc-monthly-grand-breakdown {
-            margin-left: 0;
-            flex-basis: 100%;
-        }
-        .prc-monthly-card,
-        .cost-bar-row {
-            flex-wrap: wrap;
-            gap: 6px 10px;
-        }
-        .prc-monthly-model-name,
-        .cost-bar-label {
-            flex: 1 1 100%;
-            max-width: 100%;
-            white-space: normal;
-            overflow-wrap: anywhere;
-        }
-        .cost-detail-row {
-            flex-wrap: wrap;
-        }
-        .cost-detail-name {
-            flex: 1 1 100%;
-            max-width: 100%;
-            white-space: normal;
-            overflow-wrap: anywhere;
-        }
-        .cost-detail-items {
-            flex-basis: 120px;
-        }
-        .prc-edit-row {
-            grid-template-columns: minmax(0, 1fr);
-        }
-        .prc-edit-row-left {
-            border-right: none;
-            border-bottom: 1px solid var(--ed-border);
-        }
-    }
-    @media (max-width: 440px) {
-        .prc-edit-row-right {
-            grid-template-columns: minmax(0, 1fr);
-        }
-        .prc-edit-section,
-        .cost-panel {
-            padding: 12px 14px;
-        }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-        .prc-monthly-card,
-        .prc-monthly-bar-fill,
-        .prc-monthly-calendar-link,
-        .cost-bar-row,
-        .cost-bar-seg,
-        .cost-detail-row,
-        .prc-edit-row,
-        .prc-edit-input,
-        .prc-btn,
-        .prc-orch-toggle-btn,
-        .prc-feedback {
-            transition: none;
-        }
+    @media (max-width:580px) {
+        .prc-edit-row-right, .cost-bar-row { grid-template-columns:repeat(2,minmax(0,1fr)); }
+        .prc-monthly-card > summary { grid-template-columns:10px minmax(0,1fr) minmax(0,1fr); }
+        .prc-monthly-bar-wrap, .cost-bar-track { grid-column:1/-1; grid-row:2; }
+        .cost-detail-row { grid-template-columns:minmax(0,1fr) minmax(0,.7fr); }
     }
     `;
 }
@@ -1782,6 +951,8 @@ function buildCostPanel(
     hasUnmeteredImageUsage = false,
     currency: CurrencyInput = 'USD',
     costBasis: PricingCostBasis = 'with_cache',
+    scope = '',
+    technical = false,
 ): string {
     const priced = rows.filter(r => r.pricing);
     const unpriced = rows.filter(r => !r.pricing);
@@ -1797,11 +968,11 @@ function buildCostPanel(
         : grandTotal;
 
     const topModel = priced.length > 0 ? priced[0] : null;
-    const totalCalls = (todayLedgerActive ? todayLedgerActive.reduce((s, e) => s + (e.totalCalls || 0), 0) : (summary?.totalCalls || 0))
+    const totalCalls = (todayLedgerActive?.length ? todayLedgerActive.reduce((s, e) => s + (e.totalCalls || 0), 0) : (summary?.totalCalls || 0))
         + (ledgerSettled ? ledgerSettled.reduce((s, e) => s + (e.totalCalls || 0), 0) : 0);
     const avgPerCall = totalCalls > 0 ? effectiveGrandTotal / totalCalls : 0;
     const isPartial = unpriced.length > 0 || hasUnmeteredImageUsage;
-    const allUnavailable = (unpriced.length > 0 && priced.length === 0 && grandTotal <= 0) || basisSummary.allNoEvidence;
+    const allUnavailable = !Number.isFinite(grandTotal) || (unpriced.length > 0 && priced.length === 0 && grandTotal <= 0) || (basisSummary.allNoEvidence && grandTotal <= 0);
 
     let totalCacheSavedUsd = 0;
     let totalThinkingCostUsd = 0;
@@ -1815,20 +986,16 @@ function buildCostPanel(
     }
 
     const resolvedCurrency = resolveCurrencyConfig(currency);
-    let html = `<h2 class="act-section-title"><span>${tBiHtml('Cost Analysis', '费用分析')}</span></h2>`;
+    let html = `<section><h2 class="act-section-title"><span>${tBiHtml('Current ledger', '当前账本')}</span></h2>
+        <div class="prc-scope">${esc(scope)}</div>`;
     html += `<div class="cost-panel" data-cost-basis="${costBasis}" data-currency="${esc(resolvedCurrency.preset.code)}" data-currency-symbol="${esc(resolvedCurrency.preset.symbol)}" data-fx-rate="${esc(String(resolvedCurrency.ratePerUsd))}" data-fx-custom="${resolvedCurrency.isCustomRate ? 'true' : 'false'}">`;
-    html += `<div class="prc-orch-toggle" role="group" aria-label="${esc(tBi('Pricing basis', '计价口径切换'))}" style="margin-bottom:10px;">
-        <button type="button" class="prc-orch-toggle-btn${costBasis === 'with_cache' ? ' is-active' : ''}" data-up="effective" aria-pressed="${costBasis === 'with_cache' ? 'true' : 'false'}">${tBiHtml('Est. Cost (w/ Cache)', '实际参考花费')} (${esc(basisSummary.effectiveDisplay)})</button>
-        <button type="button" class="prc-orch-toggle-btn${costBasis === 'uncached_list' ? ' is-active' : ''}" data-up="raw" aria-pressed="${costBasis === 'uncached_list' ? 'true' : 'false'}">${tBiHtml('Uncached List', '无缓存列表原价')} (${esc(basisSummary.uncachedDisplay)})</button>
-    </div>`;
-
     // ── Summary chips (inline, compact, frozen #acmRichTipPopover) ──
     html += '<div class="cost-chips">';
-    const totalLabel = basisSummary.allNoEvidence
+    const totalLabel = basisSummary.allNoEvidence && grandTotal <= 0
         ? '<span>—</span>'
         : allUnavailable
             ? `<span>${tBiHtml('Not available', '暂无法估算')}</span>`
-            : `<span>${esc(fmtCost(effectiveGrandTotal, currency))}${isPartial ? `+ · ${tBiHtml('Partial total', '已知小计')}` : ''}</span>`;
+            : `<span>${esc(fmtCost(effectiveGrandTotal, currency))}</span>${isPartial ? ` <small>${tBiHtml('Partial total', '已知小计')}</small>` : ''}`;
     const totalTip = allUnavailable
         ? richTipAttrs(
             'prc-cost-chip-total',
@@ -1862,7 +1029,7 @@ function buildCostPanel(
                 tBi('Sum of active today ledger + settled quota cycles', '口径：今日活跃账本 + 已结算配额周期之和'),
             );
     html += `<span class="cost-chip cost-chip-total${isPartial ? ' is-partial' : ''}" ${totalTip} tabindex="0">${totalLabel}</span>`;
-    if (topModel) {
+    if (topModel && Number.isFinite(topModel.totalCost)) {
         const topTip = richTipAttrs(
             'prc-cost-chip-top',
             tBi('Top Spender', '最高消费模型'),
@@ -1876,7 +1043,7 @@ function buildCostPanel(
         );
         html += `<span class="cost-chip" ${topTip} tabindex="0"><span>${esc(topModel.name)} ${esc(fmtCost(topModel.totalCost, currency))}</span></span>`;
     }
-    if (!isPartial) {
+    if (!isPartial && !allUnavailable && totalCalls > 0) {
         const avgTip = richTipAttrs(
             'prc-cost-chip-avg',
             tBi('Average Cost per Call', '平均单次调用费用'),
@@ -1885,8 +1052,8 @@ function buildCostPanel(
                 '当前统计窗口内平均每次模型调用折合的 API 参考费用。',
             ),
             tBi(
-                `Formula: ${fmtCost(grandTotal, currency)} ÷ ${totalCalls} ${totalCalls === 1 ? 'call' : 'calls'}`,
-                `计算公式：${fmtCost(grandTotal, currency)} ÷ ${totalCalls} 次调用`,
+                `Formula: ${fmtCost(effectiveGrandTotal, currency)} ÷ ${totalCalls} ${totalCalls === 1 ? 'call' : 'calls'}`,
+                `计算公式：${fmtCost(effectiveGrandTotal, currency)} ÷ ${totalCalls} 次调用`,
             ),
         );
         html += `<span class="cost-chip" ${avgTip} tabindex="0"><span>${esc(fmtCost(avgPerCall, currency))} ${tBiHtml('per call', '每次')}</span></span>`;
@@ -1913,7 +1080,7 @@ function buildCostPanel(
             ),
             tBi('Formula: cacheRead × (inputRate − cacheReadRate) ÷ 1M', '计算公式：缓存读取 Token × (输入单价 − 缓存读取单价) ÷ 1M'),
         );
-        html += `<span class="cost-chip cost-chip-saved" ${savedTip} tabindex="0"><span>${tBiHtml('Cache saved', '缓存省')} ${esc(totalSavedLabel)}</span></span>`;
+        html += `<span class="cost-chip cost-chip-saved" ${savedTip} tabindex="0"><span>${tBiHtml('Estimated cache difference', '缓存估算差额')} ${esc(totalSavedLabel)}</span></span>`;
     }
     if (totalThinkingCostUsd > 0 && grandTotal > 0) {
         const thinkSharePct = Math.round((totalThinkingCostUsd / grandTotal) * 100);
@@ -1944,7 +1111,7 @@ function buildCostPanel(
             ? tBi(`${unpriced.length} additional model(s) unpriced`, `另有 ${unpriced.length} 个模型暂未定价`)
             : tBi('All called models are priced', '所有已调用模型均有单价'),
     );
-    html += `<span class="cost-chip" ${modelsTip} tabindex="0"><span>${priced.length} ${tBiHtml(priced.length === 1 ? 'model' : 'models', '模型')}</span></span>`;
+    html += `<span class="cost-chip" ${modelsTip} tabindex="0"><span>${tBiHtml('Models priced', '已计价模型')} ${priced.length}/${rows.length}</span></span>`;
     if (totalCalls > 0) {
         const callsTip = richTipAttrs(
             'prc-cost-chip-calls',
@@ -1958,17 +1125,24 @@ function buildCostPanel(
     }
     html += '</div>';
 
+    if (!allUnavailable) {
+        html += `<div class="prc-comparison">
+            <div data-up="effective">${tBiHtml('With cache', '含缓存估算')} <strong>${esc(basisSummary.effectiveDisplay)}</strong></div>
+            <div data-up="raw">${tBiHtml('Uncached list', '无缓存原价')} <strong>${esc(basisSummary.uncachedDisplay)}</strong></div>
+        </div>`;
+    }
+
     // ── Bar chart (proportional per-model) ──
     const chartSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>`;
     const detailSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`;
-    if (priced.length > 0) {
+    if (priced.some(r => Number.isFinite(r.totalCost))) {
         html += `<div class="cost-bar-section">`;
-        html += `<div class="cost-sub-header">${chartSvg}<span>${tBiHtml('Cost Distribution', '费用分布')}</span></div>`;
-        const maxCost = priced[0].totalCost;
+        html += `<div class="cost-sub-header">${chartSvg}<span>${tBiHtml('By model · relative to highest cost', '各模型费用 · 按最高金额对比')}</span></div>`;
+        const maxCost = priced.reduce((max, r) => Math.max(max, r.totalCost || 0), 0);
         for (let ri = 0; ri < priced.length; ri++) {
             const r = priced[ri];
             const rowSlug = `${toSafeTipKey(r.name)}-${ri}`;
-            const pct = maxCost > 0 ? (r.totalCost / maxCost) * 100 : 0;
+            const pct = maxCost > 0 && r.totalCost > 0 ? (r.totalCost / maxCost) * 100 : 0;
             const total = r.totalCost || 1;
             const inputPct = (r.inputCost / total) * pct;
             const outputPct = (r.outputCost / total) * pct;
@@ -2041,11 +1215,11 @@ function buildCostPanel(
             html += `<div class="cost-bar-row">
                 <span class="cost-bar-label" ${barLabelTip} tabindex="0">${esc(r.name)}</span>
                 <div class="cost-bar-track">
-                    ${r.costBreakdownUnavailable ? `<div class="cost-bar-seg cost-seg-historical" style="width:${pct.toFixed(1)}%" ${segHistTip} tabindex="0"></div>` : `
-                    ${inputPct > 0 ? `<div class="cost-bar-seg cost-seg-input" style="width:${inputPct.toFixed(1)}%" ${segInTip} tabindex="0"></div>` : ''}
-                    ${outputPct > 0 ? `<div class="cost-bar-seg cost-seg-output" style="width:${outputPct.toFixed(1)}%" ${segOutTip} tabindex="0"></div>` : ''}
-                    ${cachePct > 0 ? `<div class="cost-bar-seg cost-seg-cache" style="width:${cachePct.toFixed(1)}%" ${segCacheTip} tabindex="0"></div>` : ''}
-                    ${thinkPct > 0 ? `<div class="cost-bar-seg cost-seg-think" style="width:${thinkPct.toFixed(1)}%" ${segThinkTip} tabindex="0"></div>` : ''}`}
+                    ${r.costBreakdownUnavailable ? `<div class="cost-bar-seg cost-seg-historical" style="width:${pct}%" ${segHistTip} tabindex="0"></div>` : `
+                    ${inputPct > 0 ? `<div class="cost-bar-seg cost-seg-input" style="width:${inputPct}%" ${segInTip} tabindex="0"></div>` : ''}
+                    ${outputPct > 0 ? `<div class="cost-bar-seg cost-seg-output" style="width:${outputPct}%" ${segOutTip} tabindex="0"></div>` : ''}
+                    ${cachePct > 0 ? `<div class="cost-bar-seg cost-seg-cache" style="width:${cachePct}%" ${segCacheTip} tabindex="0"></div>` : ''}
+                    ${thinkPct > 0 ? `<div class="cost-bar-seg cost-seg-think" style="width:${thinkPct}%" ${segThinkTip} tabindex="0"></div>` : ''}`}
                 </div>
                 <span class="cost-bar-val">${esc(fmtCost(r.totalCost, currency))}</span>
             </div>`;
@@ -2093,8 +1267,8 @@ function buildCostPanel(
 
     // ── Per-model cost breakdown ──
     if (priced.length > 0) {
-        html += `<div class="cost-detail-section">`;
-        html += `<div class="cost-sub-header">${detailSvg}<span>${tBiHtml('Cost Breakdown', '费用明细')}</span></div>`;
+        html += `<details class="cost-detail-section usage-fold" id="usageModelBreakdown">`;
+        html += `<summary>${detailSvg}${technical ? tBiHtml('Token cost breakdown', 'Token 费用明细') : tBiHtml('How costs add up', '费用明细')} · ${priced.length}</summary>`;
         html += '<div class="cost-detail-rows">';
         for (let ri = 0; ri < priced.length; ri++) {
             const r = priced[ri];
@@ -2158,24 +1332,24 @@ function buildCostPanel(
                 <div class="cost-detail-items">
                     ${r.costBreakdownUnavailable ? `<span class="cost-note">${tBiHtml('Historical total; token cost breakdown unavailable', '历史总费用；各类 Token 费用明细不可用')}</span>` : `
                     <span class="cost-detail-item" ${detInTip} tabindex="0">
-                        <span class="cost-legend-dot cost-seg-input"></span>${esc(fmtCost(r.inputCost, currency))}
+                        <span class="cost-legend-dot cost-seg-input"></span>${tBiHtml('Input', '输入')} ${esc(fmtCost(r.inputCost, currency))}
                     </span>
                     <span class="cost-detail-item" ${detOutTip} tabindex="0">
-                        <span class="cost-legend-dot cost-seg-output"></span>${esc(fmtCost(r.outputCost, currency))}
+                        <span class="cost-legend-dot cost-seg-output"></span>${tBiHtml('Output', '输出')} ${esc(fmtCost(r.outputCost, currency))}
                     </span>
                     <span class="cost-detail-item" ${detCacheTip} tabindex="0">
-                        <span class="cost-legend-dot cost-seg-cache"></span>${esc(fmtCost(r.cacheCost, currency))}
+                        <span class="cost-legend-dot cost-seg-cache"></span>${tBiHtml('Cache', '缓存')} ${esc(fmtCost(r.cacheCost, currency))}
                     </span>
                     ${r.thinkingTokens > 0 ? `<span class="cost-detail-item" ${detThinkTip} tabindex="0">
-                        <span class="cost-legend-dot cost-seg-think"></span>${esc(fmtCost(r.thinkingCost, currency))}${rowThinkShare > 0 ? ` <span class="cost-share-sub">(${rowThinkShare}%)</span>` : ''}
+                        <span class="cost-legend-dot cost-seg-think"></span>${tBiHtml('Thinking', '思考')} ${esc(fmtCost(r.thinkingCost, currency))}${rowThinkShare > 0 ? ` <span class="cost-share-sub">(${rowThinkShare}%)</span>` : ''}
                     </span>` : ''}
-                    ${rowSavedLabel ? `<span class="cost-detail-saved" ${detSavedTip} tabindex="0">${tBiHtml('Saved', '省')} ${esc(rowSavedLabel)}</span>` : ''}`}
+                    ${rowSavedLabel ? `<span class="cost-detail-saved" ${detSavedTip} tabindex="0">${tBiHtml('Est. difference', '估算差额')} ${esc(rowSavedLabel)}</span>` : ''}`}
                 </div>
                 <span class="cost-detail-total">${esc(fmtCost(r.totalCost, currency))}</span>
             </div>`;
         }
         html += '</div>';
-        html += '</div>'; // cost-detail-section
+        html += '</details>'; // cost-detail-section
     }
 
     // Unpriced models note
@@ -2191,12 +1365,12 @@ function buildCostPanel(
         )}</p>`;
     }
 
-    html += `<div class="prc-info-bar prc-info-warn">${PRC_INFO_SVG}<span class="prc-info-bar-body">${tBiHtml(
-        'Costs are API reference estimates based on the public per-1M pricing table below, not your actual Antigravity subscription bill.',
-        '以上费用基于下方公开每百万 Token API 参考价估算，并非你的 Antigravity 订阅实际账单。',
+    html += `<div class="prc-info-bar">${PRC_INFO_SVG}<span class="prc-info-bar-body">${tBiHtml(
+        'Estimates use published or custom rates. The cache comparison only covers priced models.',
+        '估算采用公开或自定义单价。缓存对比只统计可计价的模型。',
     )}</span></div>`;
 
-    html += '</div>';
+    html += '</div></section>';
     return html;
 }
 
@@ -2293,10 +1467,18 @@ function renderPricingEditorSection(
             '所有价格均以「美元 / 百万 Token」为单位，用于计算公开 API 参考估算值，与 Antigravity 订阅费用无关。',
         ),
     );
-    let html = `<h2 class="act-section-title"><span>${tBiHtml('Custom Pricing', '自定义价格')}</span> <span class="prc-unit-note" ${unitNoteTip} tabindex="0">(${tBiHtml('USD per 1M tokens', '每百万 tokens (USD)')})</span></h2><div class="prc-edit-section"><div class="prc-edit-list">`;
+    let html = `<h2 class="act-section-title"><span>${tBiHtml('Custom Pricing', '自定义价格')}</span> <span class="prc-unit-note" ${unitNoteTip} tabindex="0">(${tBiHtml('USD per 1M tokens', '每百万 tokens (USD)')})</span></h2><div class="prc-edit-section">
+        <p class="prc-scope">${tBiHtml('Enter all four rates per model. Leave a row blank to use its default. Changes affect estimates only.',
+            '每个模型请填全四项单价。整行留空则使用默认设置。修改只影响费用估算。')}</p><div class="prc-edit-list">`;
 
-    for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i];
+    // Keep active and overridden models visible, even when the rest of the catalog is closed.
+    const primary = entries.filter(e => e.isCalled || custom[e.responseModel]);
+    const ordered = primary.length ? [...primary, ...entries.filter(e => !e.isCalled && !custom[e.responseModel])] : entries;
+    for (let i = 0; i < ordered.length; i++) {
+        if (i && i === primary.length) {
+            html += `<details class="usage-fold" id="usagePriceCatalog"><summary>${tBiHtml('Other models', '其他模型')} · ${ordered.length - i}</summary>`;
+        }
+        const entry = ordered[i];
         const slug = `${toSafeTipKey(entry.responseModel)}-${i}`;
         const detail = resolvePricingDetail(entry.responseModel, custom, { orchestratorPricingMode: mode });
         const pricing = detail.pricing;
@@ -2337,15 +1519,16 @@ function renderPricingEditorSection(
             const value = pricing && !isMapped ? String(pricing[f]) : '';
             const placeholder = isMapped && pricing ? String(pricing[f]) : tBi('Not set', '未设置');
             const mappedAttr = isMapped && pricing ? ` data-mapped-value="${esc(String(pricing[f]))}"` : '';
-            html += `<div class="prc-edit-field"><span class="prc-edit-field-label">${tBiHtml(en, zh)}</span><input type="number" class="prc-edit-input pricing-input" data-model="${esc(entry.responseModel)}" data-field="${f}" data-original-value="${esc(value)}" data-was-custom="${isCustom ? '1' : '0'}" data-cache-write="${pricing?.cacheWrite ?? 0}"${mappedAttr} value="${esc(value)}" placeholder="${esc(placeholder)}" step="any" min="0" aria-label="${esc(entry.name)} ${esc(tBi(en, zh))}"></div>`;
+            html += `<label class="prc-edit-field"><span class="prc-edit-field-label">${tBiHtml(en, zh)}</span><input type="number" class="prc-edit-input pricing-input" data-model="${esc(entry.responseModel)}" data-field="${f}" data-original-value="${esc(value)}" data-was-custom="${isCustom ? '1' : '0'}" data-cache-write="${pricing?.cacheWrite ?? 0}"${mappedAttr} value="${esc(value)}" placeholder="${esc(placeholder)}" step="any" min="0" aria-label="${esc(entry.name)} ${esc(tBi(en, zh))}"></label>`;
         }
         html += `</div></div>`;
     }
 
-    const resetLine = isDefaultTable
-        ? tBiHtml('Clear all fields in a row to remove its override. Missing prices are not zero prices.', '清空一行全部字段可移除该自定义价格；缺失价格不代表免费。')
-        : tBiHtml('Reset restores built-in default prices. Clear all fields in a row to remove its override. Missing prices are not zero prices.', '“恢复默认”将还原内置价格。清空一行全部字段可移除该自定义价格；缺失价格不代表免费。');
-    html += `</div><div class="prc-edit-actions"><button type="button" class="prc-btn prc-btn-primary" id="pricingSaveBtn"><span>${tBiHtml('Save Prices', '保存价格')}</span></button><button type="button" class="prc-btn" id="pricingResetBtn"><span>${tBiHtml('Reset to Default', '恢复默认')}</span></button><span class="prc-feedback" id="pricingFeedback"></span></div>`;
+    if (primary.length && primary.length < ordered.length) { html += '</details>'; }
+    const resetLine = tBiHtml('To remove one override, clear its entire row and save. Missing prices are not zero prices.',
+        '清空整行再保存可移除该模型的自定义单价。缺少价格不代表免费。');
+    html += `</div><div class="prc-edit-actions"><button type="button" class="prc-btn prc-btn-primary" id="pricingSaveBtn"><span>${tBiHtml('Save Prices', '保存价格')}</span></button><details class="usage-fold"><summary>${tBiHtml('Restore defaults', '恢复默认')}</summary>
+        <button type="button" class="prc-btn" id="pricingResetBtn"><span>${tBiHtml('Remove all custom prices', '移除所有自定义价格')}</span></button></details><span class="prc-feedback" id="pricingFeedback" role="status"></span></div>`;
     html += `<div class="prc-info-bar">${PRC_INFO_SVG}<div class="prc-info-bar-body"><ul><li>${tBiHtml('Edit prices above and click Save. Changes persist across sessions.', '编辑上方价格后点击“保存”，修改跨会话持久化。')}</li><li>${resetLine}</li>${orchestratorPricingNote(mode)}${neonPricingNote()}${hydrogenPricingNote()}${carbonPricingNote()}${argonPricingNote()}<li>${tBiHtml('Built-in cache-write rates use the 5-minute TTL. Cache creation is excluded from cost estimates because the available telemetry cannot reliably identify creation tokens or the 1-hour TTL.', '内置缓存写入价格采用 5 分钟有效期。遥测无法可靠区分缓存创建 tokens 及 1 小时有效期，因此费用估算暂不计入缓存创建。')}</li><li>${tBiHtml('Default prices last updated:', '默认价格最后更新：')} <span class="prc-info-date">${PRICING_LAST_UPDATED}</span></li></ul></div></div></div>`;
     return html;
 }
@@ -2402,26 +1585,26 @@ function buildMonthlyCostSummary(
     currentCycleCost: number,
     currentCycleRows: ModelCostRow[],
     pendingArchiveCost: number,
-    customPricing: Record<string, ModelPricing>,
-    hasUnmeteredImageUsage = false,
-    mode: OrchestratorPricingMode = getOrchestratorPricingMode(),
-    currency: CurrencyInput = 'USD',
+    hasUnmeteredImageUsage: boolean,
+    currency: CurrencyInput,
+    now: Date,
+    scope: string,
 ): string {
     const monthEn = MONTH_NAMES_EN[breakdown.month - 1];
     const monthZh = MONTH_NAMES_ZH[breakdown.month - 1];
-    const now = new Date();
     const isCurrentMonth = breakdown.year === now.getFullYear() && breakdown.month === (now.getMonth() + 1);
 
     // Merge archived data with current live cycle
-    const mergedModels = new Map<string, { name: string; totalCost: number; calls: number; inputTokens: number; outputTokens: number; thinkingTokens: number }>();
+    const mergedModels = new Map<string, { name: string; totalCost: number; inputTokens: number; outputTokens: number; thinkingTokens: number }>();
 
-    // 1. Archived cycles from DailyStore
+    // The archive folds absent estimates into zero. Today's list price cannot verify a historic zero.
+    const unpricedNames = new Set<string>();
     for (const m of breakdown.models) {
         const cleanName = getModelBaseName(m.name) || m.name;
+        if (!Number.isFinite(m.totalCost) || m.totalCost <= 0) { unpricedNames.add(cleanName); }
         const existing = mergedModels.get(cleanName);
         if (existing) {
             existing.totalCost += m.totalCost;
-            existing.calls += m.calls;
             existing.inputTokens += m.inputTokens;
             existing.outputTokens += m.outputTokens;
             existing.thinkingTokens += m.thinkingTokens;
@@ -2429,7 +1612,6 @@ function buildMonthlyCostSummary(
             mergedModels.set(cleanName, {
                 name: cleanName,
                 totalCost: m.totalCost,
-                calls: m.calls,
                 inputTokens: m.inputTokens,
                 outputTokens: m.outputTokens,
                 thinkingTokens: m.thinkingTokens,
@@ -2441,10 +1623,10 @@ function buildMonthlyCostSummary(
     if (isCurrentMonth && currentCycleRows.length > 0) {
         for (const row of currentCycleRows) {
             const key = getModelBaseName(row.name) || row.name;
+            if (!row.pricing) { unpricedNames.add(key); }
             const existing = mergedModels.get(key);
             if (existing) {
                 existing.totalCost += row.totalCost;
-                existing.calls += row.inputTokens > 0 ? 1 : 0; // ModelCostRow is per-model aggregate; count as 1 active model entry
                 existing.inputTokens += row.inputTokens;
                 existing.outputTokens += row.outputTokens;
                 existing.thinkingTokens += row.thinkingTokens;
@@ -2452,7 +1634,6 @@ function buildMonthlyCostSummary(
                 mergedModels.set(key, {
                     name: key,
                     totalCost: row.totalCost,
-                    calls: 1,
                     inputTokens: row.inputTokens,
                     outputTokens: row.outputTokens,
                     thinkingTokens: row.thinkingTokens,
@@ -2462,26 +1643,18 @@ function buildMonthlyCostSummary(
     }
 
     const grandTotal = breakdown.grandTotal + (isCurrentMonth ? currentCycleCost : 0) + (isCurrentMonth ? pendingArchiveCost : 0);
-    const totalCycles = breakdown.cycleCount + (isCurrentMonth && currentCycleCost > 0 ? 1 : 0);
+    const includesCurrent = isCurrentMonth && (currentCycleRows.length > 0 || currentCycleCost + pendingArchiveCost > 0);
     const models = [...mergedModels.values()].sort((a, b) => b.totalCost - a.totalCost);
-    const unpricedNames = new Set(models
-        .filter(m => m.totalCost <= 0 && !findPricingWithCustom(m.name, customPricing, undefined, mode))
-        .map(m => m.name));
-    if (isCurrentMonth) {
-        for (const row of currentCycleRows) {
-            if (!row.pricing) { unpricedNames.add(getModelBaseName(row.name) || row.name); }
-        }
-    }
-    const maxCost = models.length > 0 ? models[0].totalCost : 1;
+    const maxCost = models.reduce((max, m) => Math.max(max, m.totalCost || 0), 0);
 
     // Determine if data is incomplete (started mid-month)
     let dataCoverageNote = '';
-    if (breakdown.earliestDate && isCurrentMonth) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(breakdown.earliestDate)) {
         const dayNum = parseInt(breakdown.earliestDate.split('-')[2], 10);
         if (dayNum > 1) {
             dataCoverageNote = tBiHtml(
-                `Data recorded from ${breakdown.earliestDate}. Earlier usage in this month is not tracked.`,
-                `数据从 ${breakdown.earliestDate} 开始记录。本月更早的用量未被追踪。`,
+                `First archived day · ${breakdown.earliestDate}`,
+                `本月最早归档日 · ${breakdown.earliestDate}`,
             );
         }
     }
@@ -2490,13 +1663,13 @@ function buildMonthlyCostSummary(
 
     // Header with title and calendar link
     html += `<div class="prc-monthly-header">
-        <h2>${DOLLAR_ICON} <span>${tBiHtml(`${monthEn} ${breakdown.year} Cost`, `${breakdown.year}年${monthZh}费用`)}</span></h2>
-        <button class="prc-monthly-calendar-link" data-switch-tab="calendar">
+        <h2>${DOLLAR_ICON} <span>${tBiHtml(`${monthEn} ${breakdown.year} estimate`, `${breakdown.year} 年 ${monthZh}估算费用`)}</span></h2>
+        <button type="button" class="prc-monthly-calendar-link" data-scroll-to="slot-calendar">
             ${CALENDAR_LINK_ICON} <span>${tBiHtml('View History', '查看历史')}</span>
         </button>
     </div>`;
 
-    if (models.length === 0 && grandTotal === 0) {
+    if (models.length === 0 && grandTotal === 0 && !breakdown.cycleCount && !includesCurrent) {
         html += `<p class="prc-monthly-empty">${tBiHtml(
             'No cost data recorded for this month yet.',
             '本月暂无费用数据。',
@@ -2506,88 +1679,48 @@ function buildMonthlyCostSummary(
     }
 
     // Grand total highlight
-    const archivedLabel = isCurrentMonth
-        ? tBiHtml(
-            `${breakdown.cycleCount} archived cycle${breakdown.cycleCount !== 1 ? 's' : ''} + current`,
-            `${breakdown.cycleCount} 个已归档周期 + 当前`,
-        )
-        : tBiHtml(
-            `${totalCycles} cycle${totalCycles !== 1 ? 's' : ''}`,
-            `${totalCycles} 个周期`,
-        );
+    const archivedLabel = tBiHtml(`${breakdown.cycleCount} archived cycles`, `已归档 ${breakdown.cycleCount} 个周期`)
+        + (includesCurrent ? ' + ' + esc(scope || tBi('current ledger', '当前账本')) : '');
+    const pricedCount = models.length - unpricedNames.size;
+    const allUnavailable = !Number.isFinite(grandTotal) || (!pricedCount && grandTotal <= 0);
+    const isPartial = unpricedNames.size > 0 || hasUnmeteredImageUsage || !!dataCoverageNote;
+    const coverage = models.length
+        ? tBiHtml(`Models without known gaps ${pricedCount}/${models.length}`, `估价无已知缺项 ${pricedCount}/${models.length} 个模型`)
+        : tBiHtml('No model breakdown', '无模型拆分');
 
-    const allUnavailable = unpricedNames.size === models.length && grandTotal <= 0;
-    const isPartial = unpricedNames.size > 0 || hasUnmeteredImageUsage;
-
-    const monthlyValTip = allUnavailable
-        ? richTipAttrs(
-            'prc-monthly-grand-val',
-            tBi('Monthly Cost Not Available', '本月费用暂无法估算'),
-            tBi(
-                'None of this month’s recorded models have verified public API rates or valid cutover timestamps yet.',
-                '本月已记录的模型均缺少已核实的公开 API 单价或调价日期，因此暂无法汇总估算。',
-            ),
-            tBi('Set custom overrides below to estimate unpriced usage', '可在下方设置自定义价格后重新估算'),
-        )
-        : richTipAttrs(
-            'prc-monthly-grand-val',
-            tBi('Monthly API Reference Estimate', '本月 API 参考估算总费用'),
-            tBi(
-                'Estimated USD equivalent based on public per-1M API list rates across the month — separate from your Antigravity subscription fee.',
-                '按各模型公开每百万 Token API 标价折算的本月参考费用，并非你的 Antigravity 订阅实际扣费。',
-            ),
-            isPartial
-                ? tBi('Partial total: excludes unpriced models or unmetered image generation', '已知小计：未计入缺少单价的模型或未计费生图用量')
-                : tBi('Includes archived calendar cycles plus current live usage', '汇总范围：已归档日历周期 + 当前活跃周期'),
-        );
-
-    const monthlyLabelTip = isPartial
-        ? richTipAttrs(
-            'prc-monthly-grand-label',
-            tBi('Partial Total', '已知小计'),
-            tBi(
-                'Shown whenever one or more models lack verified pricing/usage dates or unmetered image generation occurred.',
-                '当存在未定价模型、缺少调价日期或检测到未计费图片生成时，总额标示为已知小计。',
-            ),
-            tBi(
-                `${unpricedNames.size} unpriced model(s)${hasUnmeteredImageUsage ? ' + unmetered image usage' : ''}`,
-                `${unpricedNames.size} 个未定价模型${hasUnmeteredImageUsage ? ' + 未计费图片生成' : ''}`,
-            ),
-        )
-        : richTipAttrs(
-            'prc-monthly-grand-label',
-            tBi('Monthly Total', '本月总计'),
-            tBi(
-                'All recorded models in this month have verified, mapped-base, or custom API reference pricing.',
-                '本月所有已记录模型均已匹配官方、底座映射或自定义 API 参考单价。',
-            ),
-        );
-
+    const monthlyValTip = richTipAttrs(
+        'prc-monthly-grand-val',
+        tBi('Monthly API estimate', '按月估算的 API 费用'),
+        tBi('Archived amounts plus any included current ledger. Subscription fees are separate.',
+            '合并当月归档金额和纳入统计的当前账本，订阅费单独计算。'),
+    );
+    const monthlyLabelTip = richTipAttrs(
+        'prc-monthly-grand-label',
+        tBi('Estimate coverage', '估价覆盖范围'),
+        tBi('An archived zero can mean a missing amount. Coverage counts models, not individual calls.',
+            '归档里的零可能表示缺少金额。覆盖情况按模型统计，历史调用未必能逐次核实。'),
+    );
     const cyclesTip = richTipAttrs(
         'prc-monthly-cycles',
-        tBi('Archived Cycles + Current', '已归档周期 + 当前'),
-        tBi(
-            'Each archived cycle is a completed quota-reset window or finished day saved to Calendar history; "+ current" merges live unarchived usage.',
-            '每个已归档周期对应一次配额重置或跨日结算后写入日历的窗口，“+ 当前”会实时并入今日尚未归档的用量。',
-        ),
-        isCurrentMonth
-            ? tBi(`${breakdown.cycleCount} archived + live today`, `${breakdown.cycleCount} 个已归档周期 + 今日实时`)
-            : tBi(`${totalCycles} archived cycles`, `共 ${totalCycles} 个已归档周期`),
+        tBi('Archived cycles', '已归档周期'),
+        tBi('Each cycle ends at a quota reset or local midnight.', '按额度重置或本地午夜划分周期。'),
     );
-
     html += `<div class="prc-monthly-grand">
         <span class="prc-monthly-grand-val${allUnavailable ? ' is-unavailable' : ''}" ${monthlyValTip} tabindex="0">${allUnavailable ? tBiHtml('Not available', '暂无法估算') : esc(fmtCost(grandTotal, currency))}</span>
-        <span class="prc-monthly-grand-label${isPartial ? ' is-partial' : ''}" ${monthlyLabelTip} tabindex="0">${isPartial ? tBiHtml('Partial total', '已知小计') : tBiHtml('Total', '总计')}</span>
-        <span class="prc-monthly-grand-breakdown" ${cyclesTip} tabindex="0">${archivedLabel}</span>
+        <span class="prc-monthly-grand-label${isPartial ? ' is-partial' : ''}" ${monthlyLabelTip} tabindex="0">${isPartial && !allUnavailable ? tBiHtml('Partial total', '已知小计') + ' · ' : ''}${coverage}</span>
+        <span class="prc-monthly-grand-breakdown" ${cyclesTip} tabindex="0">${archivedLabel}${dataCoverageNote ? ' · ' + dataCoverageNote : ''}</span>
     </div>`;
+    if (models.length) {
+        html += `<div class="cost-sub-header">${tBiHtml('By model · relative to highest cost', '各模型费用 · 按最高金额对比')}</div>`;
+    }
 
     // Per-model rows with proportional bar
     html += `<div class="prc-monthly-models">`;
     for (let mi = 0; mi < models.length; mi++) {
         const m = models[mi];
         const mSlug = `${toSafeTipKey(m.name)}-${mi}`;
-        const isUnpriced = unpricedNames.has(m.name);
-        const pct = maxCost > 0 && m.totalCost > 0 ? Math.max(2, (m.totalCost / maxCost) * 100) : 0;
+        const isUnpriced = !Number.isFinite(m.totalCost) || unpricedNames.has(m.name);
+        const pct = maxCost > 0 && m.totalCost > 0 ? m.totalCost / maxCost * 100 : 0;
         const partialTagTip = richTipAttrs(
             `prc-monthly-partial-${mSlug}`,
             tBi('Partial Model Total', '该模型已知小计'),
@@ -2600,8 +1733,8 @@ function buildMonthlyCostSummary(
             `prc-monthly-unavail-${mSlug}`,
             tBi('Cost Unavailable', '费用暂不可用'),
             tBi(
-                'No verified public API rate applies to this model yet; enter a custom price below to estimate it.',
-                '此模型尚无核实的公开 API 单价，可在下方填写自定义价格以纳入估算。',
+                'The amount, rate or call date could not be verified.',
+                '无法核实金额、单价或调用日期。',
             ),
         );
         const costHtml = isUnpriced
@@ -2621,28 +1754,20 @@ function buildMonthlyCostSummary(
                 `输入 ${fmtTok(m.inputTokens)} · 输出 ${fmtTok(m.outputTokens)}${m.thinkingTokens > 0 ? ` · 思考 ${fmtTok(m.thinkingTokens)}` : ''}`,
             ),
         );
-        html += `<div class="prc-monthly-card">
-            <span class="prc-monthly-model-name" ${modelNameTip} tabindex="0">${esc(m.name)}</span>
-            <div class="prc-monthly-bar-wrap">
-                ${pct > 0 ? `<div class="prc-monthly-bar-fill" style="width:${pct.toFixed(1)}%"></div>` : ''}
-            </div>
-            <span class="prc-monthly-model-cost">${costHtml}</span>
-        </div>`;
+        html += `<details class="prc-monthly-card" id="prc-month-${mSlug}">
+            <summary><span class="prc-monthly-model-name" ${modelNameTip}>${esc(m.name)}</span>
+                <span class="prc-monthly-bar-wrap" aria-hidden="true">${pct > 0 ? `<span class="prc-monthly-bar-fill" style="width:${pct}%"></span>` : ''}</span>
+                <span class="prc-monthly-model-cost">${costHtml}</span>
+            </summary>
+            <div class="prc-scope">${tBiHtml('Input', '输入')} ${fmtTok(m.inputTokens)} · ${tBiHtml('Output', '输出')} ${fmtTok(m.outputTokens)} · ${tBiHtml('Thinking', '思考')} ${fmtTok(m.thinkingTokens)} Token</div>
+        </details>`;
     }
     html += `</div>`;
     if (unpricedNames.size > 0) {
         html += `<p class="prc-monthly-note"><span>${tBiHtml(
-            'This total is incomplete because some usage has no verified price or usage date.',
-            '部分用量缺少已核实价格或调用日期，因此此总费用尚不完整。',
+            'Some amounts, prices or call dates could not be verified.',
+            '部分金额、单价或调用日期无法核实。',
         )}</span></p>`;
-    }
-
-    // Data coverage note
-    if (dataCoverageNote) {
-        html += `<p class="prc-monthly-note">
-            <svg viewBox="0 0 16 16" width="12" height="12"><path fill="currentColor" d="M8 15A7 7 0 1 1 8 1a7 7 0 0 1 0 14m0 1A8 8 0 1 0 8 0a8 8 0 0 0 0 16"/><path fill="currentColor" d="m8.93 6.588-2.29.287-.082.38.45.083c.294.07.352.176.288.469l-.738 3.468c-.194.897.105 1.319.808 1.319.545 0 1.178-.252 1.465-.598l.088-.416c-.2.176-.492.246-.686.246-.275 0-.375-.193-.304-.533zM9 4.5a1 1 0 1 1-2 0 1 1 0 0 1 2 0"/></svg>
-            <span>${dataCoverageNote}</span>
-        </p>`;
     }
 
     html += `</section>`;

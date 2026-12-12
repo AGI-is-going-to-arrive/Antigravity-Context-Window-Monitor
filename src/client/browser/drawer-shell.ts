@@ -142,13 +142,15 @@ export function ensurePersistentDrawerDom(doc: Document = document): HTMLElement
  */
 export function createPersistentDrawerController(
     doc: Document = document,
+    onClose?: (kind: PersistentDrawerKind) => void,
 ): PersistentDrawerController {
     const rootEl = ensurePersistentDrawerDom(doc);
     let activeKey: string | null = null;
     let activeKind: PersistentDrawerKind | null = null;
     let lastTriggerSelector: string | null = null;
     let activeMaskedRenderer: DrawerOpenDescriptor['renderMasked'] | undefined;
-    let imeComposing = false;
+    let imeTarget: EventTarget | null = null;
+    const isImeComposing = () => !!imeTarget && imeTarget === doc.activeElement;
     let previewGeneration = 0;
     let previewAbortController: AbortController | null = null;
 
@@ -245,17 +247,14 @@ export function createPersistentDrawerController(
         options?: { fromPollTick?: boolean },
     ): void => {
         const isSameKey = activeKey === descriptor.key && !rootEl.hidden;
-        if (options?.fromPollTick && isSameKey && imeComposing) {
+        if (options?.fromPollTick && isSameKey && isImeComposing() && rootEl.contains(doc.activeElement)) {
             // Never interrupt active CJK/IME composition inside an open drawer during 4s polling
             return;
         }
 
         const preserved = isSameKey ? captureScrollAndDrafts() : null;
-        if (!options?.fromPollTick && descriptor.trigger !== undefined) {
-            const derived = deriveStableTriggerSelector(descriptor.trigger);
-            if (derived) {
-                lastTriggerSelector = derived;
-            }
+        if (!isSameKey || (!options?.fromPollTick && descriptor.trigger !== undefined)) {
+            lastTriggerSelector = deriveStableTriggerSelector(descriptor.trigger);
         }
         if (!isSameKey) {
             revokeTransientMediaInside(rootEl);
@@ -309,10 +308,11 @@ export function createPersistentDrawerController(
         rootEl.hidden = true;
         rootEl.removeAttribute('data-drawer-key');
         rootEl.removeAttribute('data-drawer-kind');
-        const bodyEl = doc.getElementById('acmPersistentDrawerBody');
-        if (bodyEl) {
-            bodyEl.innerHTML = '';
+        for (const suffix of ['Title', 'Subtitle', 'Body']) {
+            const el = doc.getElementById('acmPersistentDrawer' + suffix);
+            if (el) { el.innerHTML = ''; }
         }
+        const kind = activeKind;
         activeKey = null;
         activeKind = null;
         activeMaskedRenderer = undefined;
@@ -323,6 +323,8 @@ export function createPersistentDrawerController(
                 liveTrigger.focus({ preventScroll: true });
             }
         }
+        lastTriggerSelector = null;
+        if (kind) { onClose?.(kind); }
     };
 
     const beginPreviewRequest = (): { readonly signal: AbortSignal; readonly generation: number } => {
@@ -391,14 +393,15 @@ export function createPersistentDrawerController(
         }
     };
 
-    const onCompositionStart = (): void => {
-        imeComposing = true;
+    const onCompositionStart = (event: Event): void => {
+        imeTarget = event.target;
     };
-    const onCompositionEnd = (): void => {
-        imeComposing = false;
+    const onCompositionEnd = (event: Event): void => {
+        if (event.target === imeTarget) { imeTarget = null; }
     };
     const onKeyDown = (ev: KeyboardEvent): void => {
-        if (ev.key === 'Escape' && !rootEl.hidden && !imeComposing) {
+        if (ev.key === 'Escape' && !rootEl.hidden && !isImeComposing() && !ev.isComposing && !ev.defaultPrevented) {
+            ev.preventDefault();
             ev.stopPropagation();
             close({ restoreFocus: true });
         }
@@ -413,6 +416,7 @@ export function createPersistentDrawerController(
 
     doc.addEventListener('compositionstart', onCompositionStart, true);
     doc.addEventListener('compositionend', onCompositionEnd, true);
+    doc.addEventListener('focusout', onCompositionEnd, true);
     doc.addEventListener('keydown', onKeyDown);
     rootEl.addEventListener('click', onClick);
 
@@ -424,13 +428,14 @@ export function createPersistentDrawerController(
         getActiveKey: () => activeKey,
         getActiveKind: () => activeKind,
         getLastTriggerSelector: () => lastTriggerSelector,
-        isImeComposing: () => imeComposing,
+        isImeComposing,
         beginPreviewRequest,
         isCurrentPreviewGeneration,
         purgeForPrivacyMask,
         dispose: () => {
             doc.removeEventListener('compositionstart', onCompositionStart, true);
             doc.removeEventListener('compositionend', onCompositionEnd, true);
+            doc.removeEventListener('focusout', onCompositionEnd, true);
             doc.removeEventListener('keydown', onKeyDown);
             rootEl.removeEventListener('click', onClick);
             if (previewAbortController) {
@@ -741,8 +746,8 @@ export function applyThemeWithPolarityGuard(
         void rootEl.offsetWidth;
     }
 
-    rootEl.setAttribute('data-acm-theme', nextTheme);
-    rootEl.setAttribute('data-theme', nextTheme);
+    if (rootEl.getAttribute('data-acm-theme') !== nextTheme) { rootEl.setAttribute('data-acm-theme', nextTheme); }
+    if (rootEl.getAttribute('data-theme') !== nextTheme) { rootEl.setAttribute('data-theme', nextTheme); }
     if (options?.a11yPatternOverlay !== undefined) {
         const flag = options.a11yPatternOverlay ? 'true' : 'false';
         rootEl.setAttribute('data-a11y-pattern', flag);
@@ -787,40 +792,42 @@ export function bindSystemThemeMediaListeners(
 ): { syncNow: () => EffectiveThemeId; dispose: () => void } {
     const darkMq = typeof win.matchMedia === 'function' ? win.matchMedia('(prefers-color-scheme: dark)') : null;
     const forcedMq = typeof win.matchMedia === 'function' ? win.matchMedia('(forced-colors: active)') : null;
+    const contrastMq = typeof win.matchMedia === 'function' ? win.matchMedia('(prefers-contrast: more)') : null;
     const reducedMq = typeof win.matchMedia === 'function' ? win.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-    const detectHc = (): HighContrastThemeId | null => {
-        if (config.detectHostHighContrast) {
-            const custom = config.detectHostHighContrast();
-            if (custom) {
-                return custom;
-            }
-        }
-        const cls = config.rootEl.classList;
-        if (cls.contains('vscode-high-contrast-light')) {
-            return 'hc-light';
-        }
-        if (cls.contains('vscode-high-contrast')) {
-            return 'hc-dark';
-        }
-        if (forcedMq?.matches) {
-            return darkMq?.matches === false ? 'hc-light' : 'hc-dark';
-        }
+    const root = config.rootEl;
+    const html = root?.ownerDocument?.documentElement;
+    // Theme attributes written by this controller are outputs, never input to Auto.
+    const hostTheme = (): EffectiveThemeId | null => {
+        const kind = root.getAttribute('data-vscode-theme-kind')
+            || root.getAttribute('data-acm-host-theme') || html?.getAttribute('data-acm-host-theme');
+        const has = (id: string) => kind === id || kind === 'vscode-' + id || (!kind && root.classList?.contains('vscode-' + id));
+        if (has('high-contrast-light') || kind === 'hc-light') { return 'hc-light'; }
+        if (has('high-contrast') || kind === 'hc-dark' || kind === 'hc') { return 'hc-dark'; }
+        if (has('light')) { return 'light'; }
+        if (has('dark')) { return 'dark'; }
         return null;
     };
 
     const syncNow = (): EffectiveThemeId => {
         const settings = config.getSettings();
+        const host = hostTheme();
+        const prefersDark = host ? isDarkPolarityTheme(host) : (darkMq?.matches ?? true);
+        const highContrast = config.detectHostHighContrast?.()
+            ?? (host === 'hc-light' || host === 'hc-dark' ? host
+                : forcedMq?.matches || contrastMq?.matches ? (prefersDark ? 'hc-dark' : 'hc-light') : null);
         const effective = resolveEffectiveThemeId({
             themeMode: settings.themeMode,
             autoThemePair: settings.autoThemePair,
-            prefersDark: darkMq?.matches ?? true,
-            hostHighContrast: detectHc(),
+            prefersDark,
+            hostHighContrast: highContrast,
         });
-        applyThemeWithPolarityGuard(config.rootEl, effective, {
+        const options = {
             a11yPatternOverlay: settings.a11yPatternOverlay,
             prefersReducedMotion: reducedMq?.matches ?? false,
-        });
+        };
+        applyThemeWithPolarityGuard(root, effective, options);
+        if (html && html !== root) { applyThemeWithPolarityGuard(html, effective, options); }
         config.onEffectiveThemeChanged?.(effective);
         return effective;
     };
@@ -830,12 +837,18 @@ export function bindSystemThemeMediaListeners(
     };
     darkMq?.addEventListener?.('change', handler);
     forcedMq?.addEventListener?.('change', handler);
+    contrastMq?.addEventListener?.('change', handler);
+    const observer = typeof MutationObserver === 'function' && root ? new MutationObserver(handler) : null;
+    observer?.observe(root, { attributes: true, attributeFilter: ['class', 'data-vscode-theme-kind', 'data-acm-host-theme', 'data-acm-theme'] });
+    if (html) { observer?.observe(html, { attributes: true, attributeFilter: ['data-acm-host-theme'] }); }
 
     return {
         syncNow,
         dispose: () => {
             darkMq?.removeEventListener?.('change', handler);
             forcedMq?.removeEventListener?.('change', handler);
+            contrastMq?.removeEventListener?.('change', handler);
+            observer?.disconnect();
         },
     };
 }

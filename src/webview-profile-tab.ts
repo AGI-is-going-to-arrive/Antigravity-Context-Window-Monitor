@@ -14,13 +14,14 @@ import {
     formatQuotaCapProvenanceLabel,
     formatQuotaCapValueText,
     getLanguage,
+    getCopyRegister,
     t,
     tBi,
     tHtml,
 } from './i18n-core';
 import {
     buildQuotaCapUiSummary,
-    formatQuotaWindowPercent,
+    formatQuotaLevelPercent,
     sanitizeQuotaSummaryForPrivacy,
     type AgyUsageCliUiStatus,
     type QuotaCapPoolUiSummary,
@@ -37,7 +38,8 @@ import { formatResetAbsolute, formatResetCountdown } from './reset-time';
 import { ICON } from './webview-icons';
 import { esc, fritschCarlsonPath, richTipBiAttrs as richTipAttrs, slugKey, tBiHtml } from './webview-helpers';
 import { getDaysUntilBillingDay } from './billing-day';
-import { groupModelQuotas, type QuotaEffort } from './model-quota';
+import { groupModelQuotas, summarizeQuotaReadings, type ModelQuotaGroup, type QuotaEffort } from './model-quota';
+import { parsePositivePoolResetMs } from './pool-utils';
 
 export type QuotaValuationBasis = 'actual_api_1x' | 'pool_baseline_weighted';
 export type QuotaAlignedTableSortCol = 'pool' | 'used' | '7d' | 'cap';
@@ -112,6 +114,8 @@ export interface QuotaAlignedTableRow {
     tierLabel?: string;
     window5h?: { remainingPct: number; elapsedPct?: number | null } | null;
     window7d?: { remainingPct: number; elapsedPct?: number | null } | null;
+    expired5h?: boolean;
+    expired7d?: boolean;
     capUsd1x?: number | null;
     capUsdPoolBaseline?: number | null;
     cap7dUsd1x?: number | null;
@@ -130,50 +134,50 @@ export interface QuotaUsedBarVisual {
     showHankoAlert: boolean;
 }
 
-/**
- * Computes quota bar color and tone STRICTLY from `usedPct = 100 - remainingPct`
- * regardless of `Remaining First` vs `Used %` display direction:
- * - `usedPct < 65%`  -> Graphite (`var(--ed-chrome-fill)`, `is-healthy`)
- * - `65% <= usedPct < 85%` -> Amber (`var(--ed-warn)`, `is-warn`, `acm-pat-warn-hatch`)
- * - `usedPct >= 85%` -> Vermilion (`var(--ed-danger)`, `is-attention`, `acm-pat-danger-cross`, `.hanko-alert`)
- */
-export function resolveQuotaUsedBarVisual(remainingPct: number | null): QuotaUsedBarVisual {
-    if (remainingPct === null || !Number.isFinite(remainingPct)) {
-        return {
-            usedPct: null,
-            barTone: '',
-            barColor: '',
-            patternId: 'acm-pat-solid',
-            showHankoAlert: false,
-        };
-    }
-    const clampedRem = Math.max(0, Math.min(100, remainingPct));
-    const usedPct = Math.max(0, Math.min(100, Number((100 - clampedRem).toFixed(8))));
-    if (usedPct >= 85) {
-        return {
-            usedPct,
-            barTone: 'is-attention',
-            barColor: 'var(--ed-danger)',
-            patternId: 'acm-pat-danger-cross',
-            showHankoAlert: true,
-        };
-    }
-    if (usedPct >= 65) {
-        return {
-            usedPct,
-            barTone: 'is-warn',
-            barColor: 'var(--ed-warn)',
-            patternId: 'acm-pat-warn-hatch',
-            showHankoAlert: false,
-        };
-    }
+/** Severity follows consumption even when the bar shows what is left. */
+export function resolveQuotaUsedBarVisual(remainingPct: number | null, horizon: '5h' | '7d' = '5h'): QuotaUsedBarVisual {
+    const usedPct = remainingPct !== null && Number.isFinite(remainingPct) && remainingPct >= 0 && remainingPct <= 100
+        ? 100 - remainingPct : null;
+    const danger = usedPct !== null && usedPct >= 85;
+    const warn = usedPct !== null && usedPct >= 65;
     return {
         usedPct,
-        barTone: 'is-healthy',
-        barColor: 'var(--ed-chrome-fill)',
-        patternId: 'acm-pat-solid',
-        showHankoAlert: false,
+        barTone: danger ? 'is-attention' : warn ? 'is-warn' : usedPct === null ? '' : 'is-healthy',
+        barColor: danger ? 'var(--ed-danger)' : warn ? 'var(--ed-warn)' : usedPct === null ? ''
+            : horizon === '7d' ? 'var(--ed-week)' : 'var(--ed-short)',
+        patternId: danger ? 'acm-pat-danger-cross' : warn ? 'acm-pat-warn-hatch' : 'acm-pat-solid',
+        showHankoAlert: danger,
     };
+}
+
+/** Project only the live reading. Keep the original summary, reset and history intact. */
+export function quotaGroupAt(group: ModelQuotaGroup, now: number) {
+    // resetAt is a derived cache. Never borrow a picker time for an explicit window.
+    const windowAt = (win?: QuotaWindowSummary) => {
+        const at = parsePositivePoolResetMs(win?.resetTime);
+        const expired = at !== null && at <= now;
+        return { expired, reading: win && {
+            ...win, resetTime: at === null ? null : win.resetTime,
+            remainingFraction: expired ? null : win.remainingFraction,
+        } };
+    };
+    if (group.fiveHourQuota || group.weeklyQuota) {
+        const short = windowAt(group.fiveHourQuota);
+        const week = windowAt(group.weeklyQuota);
+        return { ...group, fiveHourQuota: short.reading, weeklyQuota: week.reading,
+            expired5h: short.expired, expired7d: week.expired };
+    }
+
+    // Legacy picker rows can have different resets. Recompute the range from
+    // current siblings and leave all original effort rows available for detail.
+    const current = group.readings.filter(r => !(r.resetAt != null && r.resetAt > 0 && r.resetAt <= now));
+    const summary = current.length === group.readings.length ? group : summarizeQuotaReadings(current);
+    const expired5h = group.readings.length
+        ? current.length < group.readings.length && summary.minimum === null
+        : (parsePositivePoolResetMs(group.resetTime) ?? Infinity) <= now;
+    return { ...group, expired5h, expired7d: false,
+        minimum: expired5h ? null : summary.minimum, maximum: expired5h ? null : summary.maximum,
+        resetTime: summary.missingReset ? null : summary.resetTime };
 }
 
 export function computeQuotaWindowElapsedPct(
@@ -704,7 +708,10 @@ export function buildQuotaBurnCurveSvg(
         const endFrac = ols.endFrac;
         const endVal = isLeft ? ols.endRem : (100 - ols.endRem);
         const defaultColor = qIdx === 0 ? 'var(--c1)' : qIdx === 1 ? 'var(--c2)' : 'var(--c3)';
-        const strokeCol = (100 - qLeftVal) >= 85 ? 'var(--ed-danger-text)' : (q.color || defaultColor);
+        const visual = resolveQuotaUsedBarVisual(q.remainingPct, q.windowKind === '7d' ? '7d' : '5h');
+        const strokeCol = visual.barTone === 'is-healthy'
+            ? q.color || (q.windowKind === '5h' || q.windowKind === '7d' ? visual.barColor : defaultColor)
+            : visual.barColor || 'var(--ed-unknown)';
 
         if (selected && fc.area) {
             curveAreas += `<path d="${fc.area}" fill="${esc(strokeCol)}" fill-opacity="0.15"></path>`;
@@ -748,10 +755,10 @@ export function buildQuotaBurnCurveSvg(
         + `<line x1="${pL}" y1="${yPct(50).toFixed(1)}" x2="${W - pR}" y2="${yPct(50).toFixed(1)}" stroke="var(--ed-border)"></line>`
         + `<line x1="${pL}" y1="${yPct(0).toFixed(1)}" x2="${W - pR}" y2="${yPct(0).toFixed(1)}" stroke="var(--ed-border)"></line>`
         + `<line data-even-pace-ref="1" x1="${pL}" y1="${yPct(isLeft ? 100 : 0).toFixed(1)}" x2="${W - pR}" y2="${yPct(isLeft ? 0 : 100).toFixed(1)}" stroke="var(--ed-ink-muted)" stroke-width="1.25" stroke-dasharray="5 4"></line>`
-        + `<line data-now-ref="1" x1="${selNowX.toFixed(1)}" y1="${pT}" x2="${selNowX.toFixed(1)}" y2="${H - pB}" stroke="var(--ed-chrome-fill)" stroke-width="1.2" stroke-dasharray="2 2"></line>`
+        + `<line data-now-ref="1" x1="${selNowX.toFixed(1)}" y1="${pT}" x2="${selNowX.toFixed(1)}" y2="${H - pB}" stroke="var(--ed-ink)" stroke-width="1.2" stroke-dasharray="2 2"></line>`
         + `<text data-axis-now="1" x="${Math.min(W - pR - 48, selNowX + 4).toFixed(1)}" y="${pT + 10}" font-size="11.5" fill="var(--ed-ink)" font-weight="600" class="tnum">${esc(nowLabel)}</text>`
         + `<line x1="${W - pR}" y1="${pT}" x2="${W - pR}" y2="${H - pB}" stroke="var(--ed-ink-muted)" stroke-width="1.3"></line>`
-        + `<line id="quotaCrosshairLine" x1="${crossX.toFixed(1)}" y1="${pT}" x2="${crossX.toFixed(1)}" y2="${H - pB}" stroke="var(--ed-accent)" stroke-width="1.2"${crossVisAttr}></line>`
+        + `<line id="quotaCrosshairLine" x1="${crossX.toFixed(1)}" y1="${pT}" x2="${crossX.toFixed(1)}" y2="${H - pB}" stroke="var(--ed-selected)" stroke-width="1.2"${crossVisAttr}></line>`
         + curveLines
         + `<circle id="quotaCrosshairDot" cx="${crossX.toFixed(1)}" cy="${crossY.toFixed(1)}" r="4.5" fill="var(--ed-surface)" stroke="var(--ed-ink)" stroke-width="1.8"${crossVisAttr}></circle>`
         + `<text data-axis-y="100" x="${pL - 6}" y="${(yPct(100) + 4).toFixed(1)}" text-anchor="end" font-size="11.5" fill="var(--ed-ink-muted)" class="tnum">100%</text>`
@@ -768,21 +775,21 @@ export function buildQuotaBurnCurveSvg(
 export function buildEmpiricalQuotaPoolDisclaimerHtml(copyRegister: 'plain' | 'technical' = 'plain'): string {
     const isTech = copyRegister === 'technical';
     const heading = isTech
-        ? tBi('Empirical Gemini Shared-Pool Weights & Non-Official Valuation Disclaimer:', 'Gemini 共享池实测扣额权重与非官方经验估值声明：')
-        : tBi('Empirical Shared-Pool Valuation Note (Community reference, non-official USD billing):', '实测共享池换算说明（社区经验参考，非官方美元账单承诺）：');
+        ? tBi('Gemini quota weights and valuation', 'Gemini 共享配额权重与估值')
+        : tBi('How Gemini estimates work', 'Gemini 配额如何估算');
     const body = isTech
         ? tBi(
             'Shared Gemini pool (calibrated 7d ≈ 4.000× 5h from 3.99996× paired sample): Carbon w=3.0 (4× Neon per token; Argon = 3.0× prior; Orchestrator inherits mapped base weight w=3/w=1), Neon/Hydrogen w=1.0, prompt-input-only cold-cache penalty = 20×. C_pool is a non-official empirical estimator; <=0% AI-credit overage multipliers remain explicitly unverified.',
             'Gemini 4 Carbon ($4/$0.20/$20) 与 Neon ($3/$0.15/$15)、Hydrogen ($1.50/$0.075/$7.50) 共享配额池（实测校准 7d ≈ 4.000× 5h，样本比 3.99996×）；Carbon 池内权重 w=3.0，提示词输入缓存未命中惩罚为 20×。池容量折算属社区实测经验模型而非官方计费承诺；<=0% 后 AI 积分抵扣倍率保持未证实标记。',
         )
         : tBi(
-            'Gemini 4 models share one pool (calibrated 7d ≈ 4.000× 5h): Carbon burns ~3× its own 1× API price in pool units (4× Neon per token), and 0% cold-cache misses burn 20× more pool quota on prompt input tokens than 95%-discounted warm reads (excluding output tokens). Dollar figures are empirical API-tariff equivalents rather than official USD guarantees; post-0% AI-credit overage ratios remain unverified.',
-            'Gemini 4 各模型共享同一配额池（实测校准 7 天池约为 5 小时池的 4.000 倍）：旗舰 Carbon 每消耗 $1 接口价约扣减 $3 池基准配额（每词元约为 Neon 的 4 倍）；0% 缓存未命中时，提示词输入词元扣额为 95% 缓存复用的 20 倍（不含输出词元）。所有美元折算基于公开接口单价反推，不代表官方承诺配额；配额归零后 AI 积分超额抵扣倍率尚未经实测证实。',
+            'We measure changes in shared Gemini 4 quota. Amounts are estimates based on API rates. Carbon uses about 3× its own rate or 4× Neon per token. Uncached input uses 20× the quota of cached input (95% discount). This excludes output. The AI credit rate after quota runs out is unverified.',
+            'Gemini 4 各模型共享配额。实测的是配额变动，金额按接口单价估算，不代表余额或账单。Carbon 按自身单价约 3 倍折算，每个词元约消耗 Neon 的 4 倍。输入命中缓存可节省 95%，未命中时约消耗 20 倍，此比例不适用于输出。配额用完后的 AI 积分抵扣比例尚未核实。',
         );
     return `<div class="card-2 px-3.5 py-2.5 text-xs space-y-1" data-quota-empirical-disclaimer="true" style="border-color:var(--ed-control-border);">
         <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-semibold">${esc(heading)}</span>
-            <span class="px-1.5 py-0.5 rounded tnum font-medium" style="background:var(--accent-soft);color:var(--ed-ink);">7d = 4.000× 5h · Carbon ~3× · Neon 1×</span>
+            <span class="px-1.5 py-0.5 rounded tnum font-medium" style="background:var(--ed-soft);color:var(--ed-ink);">7d ≈ 4× 5h · Carbon ~3× · Neon 1×</span>
         </div>
         <p style="color:var(--ed-ink-secondary);">${esc(body)}</p>
     </div>`;
@@ -840,38 +847,29 @@ export function buildAlignedQuotaCycleTableHtml(
     }
 
     const cols: ReadonlyArray<readonly [QuotaAlignedTableSortCol, string]> = [
-        ['pool', tBi('Pool / Account', '配额池 / 账号')],
-        ['used', tBi('5h Window (w/ Tick)', '5 小时窗口 (含刻度)')],
-        ['7d', tBi('7d Window (4× 5h)', '7 天窗口 (4× 5h)')],
-        ['cap', tBi('Valued Capacity / Credits', '折算满池容量 / 积分')],
+        ['pool', tBi('Group / Account', '模型组 / 账号')],
+        ['used', t('quota.window5h')],
+        ['7d', t('quota.window7d')],
+        ['cap', tBi('Estimated value / Credits', '估算总值 / 积分')],
     ];
 
     const theadHtml = cols.map(([colId, label]) => {
         const active = sortCol === colId && sortDir !== 'none';
         const arrow = !active ? '↕' : (sortDir === 'asc' ? '↑' : '↓');
-        return `<th scope="col"><button type="button" data-qsort="${colId}" data-qsort-dir="${active ? sortDir : 'none'}" class="inline-flex items-center gap-1 font-semibold cursor-pointer" style="color:${active ? 'var(--ed-ink)' : 'var(--ed-ink-muted)'};">${esc(label)} <span>${arrow}</span></button></th>`;
+        return `<th scope="col" aria-sort="${active ? sortDir === 'asc' ? 'ascending' : 'descending' : 'none'}"><button type="button" data-qsort="${colId}" data-qsort-dir="${active ? sortDir : 'none'}" class="inline-flex items-center gap-1 font-semibold cursor-pointer" style="color:${active ? 'var(--ed-ink)' : 'var(--ed-ink-muted)'};">${esc(label)} <span>${arrow}</span></button></th>`;
     }).join('');
 
-    const renderWinCell = (win: { remainingPct: number; elapsedPct?: number | null } | null | undefined): string => {
-        if (!win) { return '<span style="color:var(--ed-ink-muted);">—</span>'; }
-        const vis = resolveQuotaUsedBarVisual(win.remainingPct);
-        const shownPct = isLeft ? win.remainingPct : (vis.usedPct ?? 0);
-        const hasElapsed = typeof win.elapsedPct === 'number' && Number.isFinite(win.elapsedPct);
-        const tickLeft = hasElapsed ? (isLeft ? (100 - Number(win.elapsedPct)) : Number(win.elapsedPct)) : null;
-        const pace = evaluateQuotaPaceDeadband(vis.usedPct ?? 0, win.elapsedPct ?? null);
-        const deltaTxt = pace.deltaPct === null
-            ? '—'
-            : `${pace.deltaPct > 0 ? '+' : ''}${Math.round(pace.deltaPct)}%`;
-        const patFill = (cbPatOn && vis.usedPct !== null && vis.usedPct > 0)
-            ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${vis.patternId})"/></svg>`
-            : '';
-        return `<div class="space-y-1 min-w-[140px]">
-            <div class="flex justify-between"><strong>${esc(`${isLeft ? tBi('Left ', '剩 ') : tBi('Used ', '用 ')}${Math.round(shownPct)}%`)}</strong><span style="color:var(--ed-ink-muted);">(${esc(deltaTxt)})</span></div>
-            <div class="quota-bar-wrap relative h-1.5 rounded-full" style="background:var(--ed-border);">
-                <div class="quota-bar ${vis.barTone}" style="width:${Math.max(0, Math.min(100, shownPct)).toFixed(1)}%;background:${vis.barColor};">${patFill}</div>
-                ${tickLeft !== null ? `<div class="q-elapsed" style="left:${Math.max(0, Math.min(100, tickLeft)).toFixed(1)}%;"></div>` : ''}
-            </div>
-        </div>`;
+    const renderWinCell = (win: QuotaAlignedTableRow['window5h'], horizon: '5h' | '7d'): string => {
+        const rem = win?.remainingPct ?? null;
+        const vis = resolveQuotaUsedBarVisual(rem, horizon);
+        if (vis.usedPct === null) { return tBiHtml('Unknown', '未知'); }
+        const shown = isLeft ? rem : vis.usedPct;
+        const elapsed = win?.elapsedPct ?? null;
+        const delta = evaluateQuotaPaceDeadband(vis.usedPct, elapsed).deltaPct;
+        const label = isLeft ? tBi('Remaining', '剩余') : tBi('Used', '已用');
+        const text = `${label} ${formatQuotaLevelPercent(shown, !isLeft)}`;
+        return `<strong>${esc(text)}</strong> ${delta === null ? '—' : `(${delta > 0 ? '+' : ''}${Math.round(delta)}%)`}
+            ${quotaMeter(vis, shown, elapsed, isLeft, horizon, text, cbPatOn)}`;
     };
 
     const tbodyHtml = ordered.map((r, rIdx) => {
@@ -880,13 +878,13 @@ export function buildAlignedQuotaCycleTableHtml(
         const cap7d = resolveCap7d(r);
         const cap5hTxt = cap5h === null ? tBi('Unavailable', '不可用') : formatCurrencyAmount(cap5h, currencyCfg);
         const cap7dTxt = cap7d !== null ? ` · 7d ${formatCurrencyAmount(cap7d, currencyCfg)}` : '';
-        const forecastTxt = tBi(r.forecastTextEn || 'Safe until reset', r.forecastTextZh || '重置前充裕');
+        const forecastTxt = tBi(r.forecastTextEn || 'Unknown', r.forecastTextZh || '未知');
         return `<tr tabindex="0" data-aligned-quota-row="${esc(r.id)}" data-qpick="${esc(r.id)}">
             <td><div class="font-semibold">${esc(tBi(r.poolEn, r.poolZh))}</div><div class="text-xs" style="color:var(--ed-ink-muted);">${esc(r.tierLabel ? `${safeAcc} · ${r.tierLabel}` : safeAcc)}</div></td>
-            <td class="tnum">${renderWinCell(r.window5h)}</td>
-            <td class="tnum">${renderWinCell(r.window7d)}</td>
+            <td class="tnum">${r.expired5h ? tBiHtml('Awaiting update', '等待读取') : renderWinCell(r.window5h, '5h')}</td>
+            <td class="tnum">${r.expired7d ? tBiHtml('Awaiting update', '等待读取') : renderWinCell(r.window7d, '7d')}</td>
             <td class="tnum" data-valued-cap-basis="${basis}"><div><strong>5h ${esc(cap5hTxt)}</strong>${esc(cap7dTxt)}</div>${r.otherCredits ? `<div style="color:var(--ed-ink-muted);">${esc(r.otherCredits)}</div>` : ''}</td>
-            <td class="font-medium" style="color:${r.forecastTone || 'var(--ed-ink-secondary)'};">${esc(forecastTxt)}</td>
+            <td class="font-medium" style="color:${esc(r.forecastTone || 'var(--ed-ink-secondary)')};">${esc(forecastTxt)}</td>
         </tr>`;
     }).join('');
 
@@ -1084,14 +1082,14 @@ function formatModelTagTitle(title: string): { plain: string; html: string } {
         : { plain: title, html: esc(title) };
 }
 
-function creditExpiryHtml(days: number | null): string {
+export function creditReminderHtml(days: number | null): string {
     if (days === null || !Number.isFinite(days) || days < 0) {
-        return tBiHtml('Expiry date not set', '未设置到期日');
+        return tBiHtml('Reminder off', '未设置提醒');
     }
     if (days === 0) {
-        return tBiHtml('Expires today', '今日到期');
+        return tBiHtml('Reminder today', '今天是提醒日');
     }
-    return tBiHtml(days === 1 ? 'Expires in 1 day' : `Expires in ${days} days`, `${days} 天后到期`);
+    return tBiHtml(`Reminder in ${days}d`, `${days} 天后提醒`);
 }
 
 
@@ -1105,7 +1103,7 @@ export function buildProfileContent(
 ): string {
     if (!userInfo) {
         return `
-            <section class="card empty">
+            <section class="card profile-wait" role="status">
                 <h2>${ICON.user} <span>${tBiHtml('Profile', '账号')}</span></h2>
                 <p class="empty-desc">${tBiHtml(
             'Waiting for user data from the local service...',
@@ -1184,7 +1182,7 @@ function buildCreditSection(
     const day = billingDay || 0;
     const credits = currentAICredits(userInfo.availableCredits || []);
     const readings = credits.length ? credits : [{ creditType: '', creditAmount: null }];
-    const expiryHtml = creditExpiryHtml(getDaysUntilBillingDay(day));
+    const expiryHtml = creditReminderHtml(getDaysUntilBillingDay(day));
     const resolvedHandle = privacyMasked ? maskedControlHandle(accountHandle, 'acct-active') : accountHandle || userInfo.email || 'acct-active';
     const creditsHeadingTip = richTipAttrs(
         'profile-ai-credits-heading',
@@ -1197,10 +1195,10 @@ function buildCreditSection(
     );
     const billingDayTip = richTipAttrs(
         'profile-billing-day-label',
-        'Monthly Credits Expiry Day',
-        '每月积分到期日',
-        'A local day-of-month reminder (1–31) used by this monitor to calculate the expiry countdown.',
-        '由你手动设置的本地到期日提醒（每月 1–31 日），仅用于在本监控内计算倒计时。',
+        'Monthly credit reminder',
+        '每月积分提醒日',
+        'Set a reminder for a day of the month (1–31).',
+        '选择每月提醒的日期（1–31 日）。',
         'Stored locally only — does not change Google billing. Enter 0 to turn off the countdown.',
         '仅保存在本地，不会修改官方账单周期；填 0 可关闭倒计时。',
     );
@@ -1216,7 +1214,7 @@ function buildCreditSection(
                     <dd class="gai-value${c.creditAmount === null ? ' is-unreported' : ''}">${c.creditAmount === null ? tBiHtml('Not reported', '未上报') : esc(formatNumber(c.creditAmount))}</dd>
                 </div>`).join('')}
             </dl>
-            <label class="billing-day-label" for="profileBillingDayInput"${billingDayTip}>${tBiHtml('Monthly credits expiry day', '每月积分到期日')}</label>
+            <label class="billing-day-label" for="profileBillingDayInput"${billingDayTip}>${tBiHtml('Monthly credit reminder', '每月积分提醒日')}</label>
             <div class="billing-day-input-group">
                 <div class="num-spinner">
                     <button type="button" class="num-spinner-btn decrement" aria-label="${esc(tBi('Decrease day', '减小日期'))}">−</button>
@@ -1242,56 +1240,76 @@ function quotaEffortsHtml(efforts: QuotaEffort[]): string {
     );
 }
 
-function quotaResetLabel(resetTime: string, precise = false): string {
-    const now = Date.now();
+function quotaResetLabel(resetTime: string, precise = false, now = Date.now()): string {
     const countdown = Date.parse(resetTime) > now ? formatResetCountdown(resetTime, now) : '';
     const absolute = formatResetAbsolute(resetTime, { includeSeconds: precise });
-    return countdown ? `${countdown} · ${absolute}` : absolute;
+    return countdown ? `${tBi('Reset in', '距重置')} ${countdown} · ${absolute}`
+        : `${tBi('Awaiting update', '等待读取')} · ${absolute}`;
 }
 
 function quotaPercentage(fraction: number): string {
     return new Intl.NumberFormat(getLanguage() === 'zh' ? 'zh-CN' : 'en-US', { maximumFractionDigits: 8 }).format(fraction * 100);
 }
 
-function formatProjectedPct(pct: number | null): string {
-    if (pct === null || !Number.isFinite(pct)) { return tBi('Unknown', '未知'); }
-    return formatQuotaWindowPercent(Math.max(0, Math.min(1, pct / 100)));
+function quotaMeter(
+    vis: QuotaUsedBarVisual, pct: number | null, elapsed: number | null,
+    remaining: boolean, label: string, text: string, pattern: boolean,
+): string {
+    const tick = elapsed !== null && Number.isFinite(elapsed)
+        ? Math.max(0, Math.min(100, remaining ? 100 - elapsed : elapsed)) : null;
+    const width = pct === null ? null : Number(pct.toPrecision(14));
+    // Solid SVG patterns use the first chart color and would cover the window color.
+    const overlay = pct && vis.barTone !== 'is-healthy'
+        ? `<svg width="100%" height="100%" aria-hidden="true"${pattern ? '' : ' class="q-pattern-off"'}><rect width="100%" height="100%" fill="url(#${vis.patternId})"/></svg>` : '';
+    return `<div class="quota-bar-wrap${pct === null ? ' is-unknown' : ''}" role="progressbar" aria-label="${esc(label)}"
+        aria-valuemin="0" aria-valuemax="100"${pct === null ? '' : ` aria-valuenow="${width}"`} aria-valuetext="${esc(text)}">
+        ${pct === null ? '' : `<div class="quota-bar ${vis.barTone}" style="width:${width}%;background:${vis.barColor}">${overlay}</div>`}
+        ${pct === null || tick === null || elapsed === null ? '' : `<div class="q-elapsed" data-elapsed-pct="${elapsed.toFixed(1)}" style="left:${tick.toFixed(1)}%"></div>`}
+    </div>`;
+}
+
+function quotaWarning(vis: QuotaUsedBarVisual): string {
+    return vis.showHankoAlert
+        ? `<span class="hanko-alert">${tBiHtml('Used ≥85%', '已用 ≥85%')}</span>`
+        : vis.barTone === 'is-warn' ? `<span class="q-warn">${tBiHtml('Used ≥65%', '已用 ≥65%')}</span>` : '';
 }
 
 function renderQuotaCapBarControlsHtml(
-    poolKey: string,
-    horizon: '5h' | '7d',
-    winCap: QuotaCapWindowUiSummary | undefined,
+    poolKey: string, win: QuotaCapWindowUiSummary, technical: boolean, expired: boolean,
 ): string {
-    if (!winCap) { return ''; }
-    const pinBtnHtml = winCap.isPinned
-        ? `<button type="button" class="action-btn quota-cap-pin-btn is-pinned" data-action="unpinQuotaCapBaseline" data-pool="${esc(poolKey)}" data-window="${horizon}" aria-pressed="true"><span>${tHtml('quota.action.unpinBaseline')}</span></button>`
-        : `<button type="button" class="action-btn quota-cap-pin-btn" data-action="pinQuotaCapBaseline" data-pool="${esc(poolKey)}" data-window="${horizon}" aria-pressed="false"${winCap.canPin ? '' : ' disabled'}><span>${tHtml('quota.action.pinBaseline')}</span></button>`;
-    const deltaHtml = winCap.baselineBadgeText
-        ? `<span class="quota-cap-delta-badge is-${winCap.baselineTone}" data-quota-cap-baseline="${esc(winCap.projection.comparison.status)}">${esc(winCap.compactBaselineBadgeText || winCap.baselineBadgeText)}</span>`
+    const { window: horizon, projection: proj, isPinned } = win;
+    const pinLabel = technical ? tHtml(isPinned ? 'quota.action.unpinBaseline' : 'quota.action.pinBaseline')
+        : isPinned ? tBiHtml('Unpin reference', '取消固定参考值') : tBiHtml('Save as reference', '保存为参考值');
+    const delta = win.baselineBadgeText
+        ? `<span class="quota-cap-delta-badge is-${win.baselineTone}" data-quota-cap-baseline="${esc(proj.comparison.status)}">${esc(win.compactBaselineBadgeText || win.baselineBadgeText)}</span>`
         : '';
-    const notes = [winCap.mixShiftNote, winCap.partialUnpricedNote, winCap.overageFrozenNote].filter(Boolean);
-    const notesHtml = notes.length > 0
-        ? `<p class="quota-cap-subnote" data-quota-cap-note="${horizon}">${esc(notes.join(' · '))}</p>`
-        : '';
+    const notes = [win.mixShiftNote, win.partialUnpricedNote, win.overageFrozenNote].filter(Boolean);
+    const basis = !technical && proj.provenance === 'live_cycle' && proj.confidence !== 'preliminary'
+        ? tBi('Estimated from this period', '按本周期记录估算') : win.provenanceLabel;
+    const value = expired ? tBi('Awaiting update', '等待读取')
+        : proj.isEstimated ? formatQuotaCapValueText(proj, { lang: getLanguage() }) : win.valueText;
+    const paired = proj.pairedBurnFraction > 0
+        ? `<span>${tBiHtml('Observed change', '实测变动')} ${esc(win.pairedBurnPctText)} · ${esc(win.pairedCostFormatted)}</span>` : '';
     return `<div class="quota-cap-bar-meta" data-quota-cap-window="${horizon}">
-            <span class="quota-cap-value" data-quota-cap-value="${horizon}">${esc(winCap.valueText)}</span>
-            <span class="quota-cap-badges">
-                <span class="quota-cap-prov-pill is-${winCap.provenanceTone}" data-quota-cap-provenance="${esc(winCap.projection.provenance)}" data-quota-cap-confidence="${esc(winCap.projection.confidence)}">${esc(winCap.provenanceLabel)}</span>
-                ${deltaHtml}
-                ${pinBtnHtml}
-            </span>
-        </div>${notesHtml}`;
+        <strong class="quota-cap-value" data-quota-cap-value="${horizon}" id="q-value-${slugKey(poolKey)}-${horizon}">${horizon}${value === basis ? '' : ` · ${esc(value)}`}</strong>
+        <span class="quota-cap-badges">
+            <span class="quota-cap-prov-pill is-${win.provenanceTone}" data-quota-cap-provenance="${esc(proj.provenance)}" data-quota-cap-confidence="${esc(proj.confidence)}">${esc(basis)}</span>
+            ${delta}
+        </span>
+        ${paired}
+        <button type="button" class="action-btn quota-cap-pin-btn${isPinned ? ' is-pinned' : ''}" data-action="${isPinned ? 'unpin' : 'pin'}QuotaCapBaseline" data-pool="${esc(poolKey)}" data-window="${horizon}" id="q-pin-${slugKey(poolKey)}-${horizon}" aria-describedby="q-value-${slugKey(poolKey)}-${horizon}" aria-pressed="${isPinned}"${isPinned || win.canPin ? '' : ' disabled'}><span>${pinLabel}</span></button>
+        ${notes.length ? `<p class="quota-cap-subnote" data-quota-cap-note="${horizon}">${esc(notes.join(' · '))}</p>` : ''}
+    </div>`;
 }
 
-function renderPoolCycleHistoryDetailsHtml(poolKey: string, poolCap: QuotaCapPoolUiSummary | undefined): string {
+function renderPoolCycleHistoryDetailsHtml(poolKey: string, label: string, poolCap: QuotaCapPoolUiSummary | undefined): string {
     if (!poolCap) { return ''; }
     const h5 = poolCap.fiveHour;
     const h7 = poolCap.weekly;
     const combinedCycles = [
         ...h5.settledCycles.map(c => ({ ...c, winLabel: '5h' as const })),
         ...h7.settledCycles.map(c => ({ ...c, winLabel: '7d' as const })),
-    ].sort((a, b) => (b.settledAtMs || b.resetEpoch) - (a.settledAtMs || a.resetEpoch)).slice(0, 12);
+    ].sort((a, b) => (b.settledAtMs || b.resetEpoch) - (a.settledAtMs || a.resetEpoch));
 
     const refItems: string[] = [
         `<span class="quota-cycle-ref-chip"><strong>${tHtml('quota.baseline.rollingMedian')}:</strong> 5h ${esc(h5.rollingMedianFormatted ?? '—')} · 7d ${esc(h7.rollingMedianFormatted ?? '—')}</span>`,
@@ -1309,30 +1327,24 @@ function renderPoolCycleHistoryDetailsHtml(poolKey: string, poolCap: QuotaCapPoo
     const mixNote = h5.mixShiftNote || h7.mixShiftNote;
     const mixHtml = mixNote ? `<p class="quota-cap-mix-note" data-quota-mix-note="true">${esc(mixNote)}</p>` : '';
 
+    const headings = [tBi('Settled at', '结算时间'), tBi('Window', '周期'), tBi('Estimated total', '估算总值'),
+        tBi('Usage', '消耗'), tBi('Cache hit', '缓存命中'), tBi('Top model', '主力模型')];
     const tableHtml = combinedCycles.length > 0
-        ? `<div class="quota-cycle-table-wrap"><table class="quota-cycle-table">
-            <thead><tr>
-                <th>${tBiHtml('Settled At', '结算时间')}</th>
-                <th>${tBiHtml('Win', '窗口')}</th>
-                <th>${tHtml('quota.estApiEqvCap')}</th>
-                <th>${tBiHtml('Burn', '消耗')}</th>
-                <th>${tBiHtml('Cache Hit', '缓存命中')}</th>
-                <th>${tBiHtml('Dominant Model', '主力模型')}</th>
-            </tr></thead>
+        ? `<div class="quota-cycle-table-wrap"><table class="quota-cycle-table" aria-label="${esc(label)}">
+            <thead><tr>${headings.map(h => `<th scope="col">${esc(h)}</th>`).join('')}</tr></thead>
             <tbody>${combinedCycles.map(c => `<tr data-cycle-window="${c.winLabel}"${c.contaminated ? ' data-cycle-contaminated="true"' : ''}>
-                <td class="quota-cycle-mono">${esc(c.settledTimeText)}</td>
-                <td class="quota-cycle-mono">${c.winLabel}</td>
-                <td class="quota-cycle-mono"><strong>${esc(c.formattedCap)}</strong></td>
-                <td class="quota-cycle-mono">${esc(c.burnPctText)}</td>
-                <td class="quota-cycle-mono">${esc(c.cacheHitText)}</td>
-                <td>${esc(c.dominantModelLabel)}</td>
+                ${[c.settledTimeText, c.winLabel, c.formattedCap, c.burnPctText, c.cacheHitText, c.dominantModelLabel]
+                    .map((v, i) => `<td data-label="${esc(headings[i])}">${esc(v)}</td>`).join('')}
             </tr>`).join('')}</tbody>
         </table></div>`
         : `<p class="quota-cycle-empty">${tHtml('quota.insufficientHistory')}</p>`;
 
     return `
         <details class="model-quota-details quota-cycle-history-details" id="quota-cycle-history-${esc(slugKey(poolKey))}" data-state-key="quota-cycle-history:${esc(poolKey)}" data-pool="${esc(poolKey)}">
-            <summary><span>${tHtml('quota.cycleHistoryTitle')}</span></summary>
+            <summary id="q-history-${slugKey(poolKey)}">
+                <span aria-hidden="true">${tBiHtml(`View ${label} history`, `查看 ${label} 历史`)}</span>
+                <span class="sr-only">${esc(label)} · ${tHtml('quota.cycleHistoryTitle')}</span>
+            </summary>
             <div class="quota-cycle-history-body">
                 <div class="quota-cycle-ref-row">${refItems.join('')}</div>
                 ${mixHtml}
@@ -1342,100 +1354,56 @@ function renderPoolCycleHistoryDetailsHtml(poolKey: string, poolCap: QuotaCapPoo
         </details>`;
 }
 
+/** Keep the raw fraction for severity and geometry. The HUD projection rounds to two decimals. */
+function windowPercent(win?: QuotaWindowSummary): number | null {
+    const value = win?.remainingFraction;
+    return typeof value === 'number' && value >= 0 && value <= 1 ? value * 100 : null;
+}
+
 function renderDualWindowBar(
-    groupKey: string,
-    groupLabel: string,
-    kind: '5h' | 'weekly',
-    win: QuotaWindowSummary,
-    scopePrefix: string,
-    directionMode: QuotaDirectionMode = 'remaining',
-    isActiveFocusWindow = false,
-    rawPoolKey = groupKey,
-    winCap?: QuotaCapWindowUiSummary,
-    poolCap?: QuotaCapPoolUiSummary,
-    nowMs = Date.now(),
-    a11yPatternOverlay = false,
+    groupKey: string, label: string, kind: '5h' | 'weekly', win: QuotaWindowSummary | undefined,
+    remaining: boolean, primary: boolean, cap: QuotaCapWindowUiSummary | undefined,
+    nowMs: number, pattern: boolean, technical: boolean,
 ): string {
-    const horizon: '5h' | '7d' = kind === '5h' ? '5h' : '7d';
-    const proj = projectQuotaDisplay({
-        windowMode: horizon,
-        directionMode,
-        window5h: horizon === '5h' ? { remainingFraction: win.remainingFraction } : undefined,
-        window7d: horizon === '7d' ? { remainingFraction: win.remainingFraction } : undefined,
-    });
-    const labelHtml = kind === '5h' ? tHtml('quota.window5h') : tHtml('quota.window7d');
-    const labelPlain = kind === '5h' ? tBi('5-hour window', '5 小时窗口') : tBi('Weekly window', '每周窗口');
-    const dirLabelHtml = tBiHtml(proj.directionLabelEn, proj.directionLabelZh);
-    const remPct = proj.remainingPct;
-    const dispPct = proj.displayPct;
-    const barVis = resolveQuotaUsedBarVisual(remPct);
-    const barTone = barVis.barTone;
-    const barColor = barVis.barColor;
-    const elapsedPct = computeQuotaWindowElapsedPct(win.resetTime, kind, nowMs);
-    const tickLeftPct = elapsedPct !== null
-        ? (directionMode === 'used' ? elapsedPct : (100 - elapsedPct))
-        : null;
-    const hankoHtml = barVis.showHankoAlert && barVis.usedPct !== null
-        ? ` <span class="hanko-alert">${esc(tBi(`Used ${Math.round(barVis.usedPct)}% ≥85%`, `已用 ${Math.round(barVis.usedPct)}% ≥85%`))}</span>`
-        : '';
-    const cbPatternHtml = (a11yPatternOverlay && dispPct !== null && dispPct > 0)
-        ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${barVis.patternId})"/></svg>`
-        : '';
-    const pctEn = proj.isUnavailable
-        ? 'Unknown'
-        : `${formatProjectedPct(dispPct)} ${proj.directionLabelEn}`;
-    const pctZh = proj.isUnavailable
-        ? '未知'
-        : `${formatProjectedPct(dispPct)} ${proj.directionLabelZh}`;
-    const pctPlain = proj.isUnavailable
-        ? tBi('Unknown', '未知')
-        : `${formatProjectedPct(dispPct)} ${tBi(proj.directionLabelEn, proj.directionLabelZh)}`;
-    const pctHtml = proj.isUnavailable
-        ? `<span class="is-unknown">${tBiHtml('Unknown', '未知')}</span>`
-        : `<span class="quota-dual-pct-val">${esc(formatProjectedPct(dispPct))}</span> <span class="quota-dir-tag" data-quota-window-tag="${horizon}" data-quota-direction="${directionMode}">${dirLabelHtml}</span>`;
-    const parsedReset = win.resetTime ? Date.parse(win.resetTime) : Number.NaN;
-    const resetHtml = win.resetTime && Number.isFinite(parsedReset) && parsedReset > 0
-        ? `${tBiHtml('Reset', '重置')} ${esc(quotaResetLabel(win.resetTime))}`
+    const short = kind === '5h';
+    const horizon = short ? '5h' : '7d';
+    const rem = windowPercent(win);
+    const vis = resolveQuotaUsedBarVisual(rem, horizon);
+    const pct = remaining ? rem : vis.usedPct;
+    const passed = (parsePositivePoolResetMs(win?.resetTime) ?? Infinity) <= nowMs;
+    const value = passed ? tBi('Awaiting update', '等待读取')
+        : pct === null ? tBi('Unknown', '未知') : formatQuotaLevelPercent(pct, !remaining);
+    const period = technical ? t(short ? 'quota.window5h' : 'quota.window7d')
+        : short ? tBi('5h', '5 小时') : tBi('Weekly', '每周');
+    const dir = remaining ? t('quota.directionRemaining') : t('quota.directionUsed');
+    const elapsed = computeQuotaWindowElapsedPct(win?.resetTime, kind, nowMs);
+    const reset = win?.resetTime && elapsed !== null
+        ? esc(passed ? formatResetAbsolute(win.resetTime) : quotaResetLabel(win.resetTime, false, nowMs))
         : tBiHtml('Reset time unavailable', '暂无重置时间');
-    const bothWinEn = poolCap
-        ? `Both 5h and 7d rolling windows apply. ${QUOTA_CAP_DISCLAIMER_EN}`
-        : 'Both 5h and 7d rolling windows apply; whichever hits 0% remaining pauses this pool.';
-    const bothWinZh = poolCap
-        ? `5h 与 7d 双窗口同时生效。${QUOTA_CAP_DISCLAIMER_ZH}`
-        : '5h 与 7d 双窗口同时生效，任一归零即暂停。';
-    const deltaSuffix = winCap && winCap.projection.pairedBurnFraction > 0
-        ? `, Δ ${winCap.pairedCostFormatted}/${winCap.pairedBurnPctText}`
-        : '';
-    const capSuffixEn = winCap
-        ? ` · ${formatQuotaCapValueText(winCap.projection, { lang: 'en' })} (${formatQuotaCapProvenanceLabel(winCap.projection.provenance, winCap.projection.confidence, 'en')}${deltaSuffix})`
-        : '';
-    const capSuffixZh = winCap
-        ? ` · ${formatQuotaCapValueText(winCap.projection, { lang: 'zh' })}（${formatQuotaCapProvenanceLabel(winCap.projection.provenance, winCap.projection.confidence, 'zh')}${deltaSuffix}）`
-        : '';
-    const winTip = richTipAttrs(
-        `${scopePrefix}-win-${slugKey(groupKey)}-${kind === '5h' ? '5h' : 'weekly'}`,
-        `${groupLabel} · ${horizon} (${proj.directionLabelEn})`,
-        `${groupLabel} · ${horizon} 配额窗口（${proj.directionLabelZh}）`,
-        `${kind === '5h' ? 'Short-term 5h' : 'Weekly 7d'} shared quota (${pctEn}) for ${groupLabel}.${capSuffixEn}`,
-        `${groupLabel} 配额池共用的 ${horizon} 配额（${pctZh}）。${capSuffixZh}`,
-        bothWinEn,
-        bothWinZh,
+    const suffix = (lang: 'en' | 'zh') => {
+        if (!cap || passed) { return ''; }
+        const proj = cap.projection;
+        const source = !technical && proj.provenance === 'live_cycle' && proj.confidence === 'calibrated'
+            ? lang === 'en' ? 'Current Cycle estimate' : '按当前周期估算'
+            : formatQuotaCapProvenanceLabel(proj.provenance, proj.confidence, lang);
+        const change = proj.pairedBurnFraction > 0 ? `, Δ ${cap.pairedCostFormatted}/${cap.pairedBurnPctText}` : '';
+        return ` · ${formatQuotaCapValueText(proj, { lang })} (${source}${change})`;
+    };
+    const tip = richTipAttrs(
+        `models-quota-win-${groupKey}-${kind}`,
+        `${label} · ${horizon}`, `${label} · ${horizon}`,
+        `${remaining ? 'Remaining' : 'Used'} ${value}${suffix('en')}`,
+        `${remaining ? '剩余' : '已用'} ${value}${suffix('zh')}`,
+        cap ? QUOTA_CAP_DISCLAIMER_EN : undefined, cap ? QUOTA_CAP_DISCLAIMER_ZH : undefined,
     );
-    const capControlsHtml = renderQuotaCapBarControlsHtml(rawPoolKey, horizon, winCap);
-    return `
-        <div class="quota-dual-item${isActiveFocusWindow ? ' is-primary-window' : ''}" data-quota-window="${kind}" data-quota-horizon="${horizon}" data-quota-direction="${directionMode}"${winTip}>
-            <div class="quota-dual-head">
-                <span class="quota-dual-label">${labelHtml}${hankoHtml}</span>
-                <span class="quota-dual-pct">${pctHtml}</span>
-            </div>
-            <div class="quota-bar-wrap${dispPct === null ? ' is-unknown' : ''}" role="progressbar" aria-label="${esc(`${groupLabel} ${labelPlain} ${tBi(proj.directionLabelEn, proj.directionLabelZh)}`)}"
-                aria-valuemin="0" aria-valuemax="100"${dispPct === null ? '' : ` aria-valuenow="${dispPct}"`} aria-valuetext="${esc(pctPlain)}">
-                ${dispPct === null ? '' : `<div class="quota-bar ${barTone}" style="width:${dispPct}%;background:${barColor}">${cbPatternHtml}</div>`}
-                ${tickLeftPct !== null ? `<div class="q-elapsed" data-elapsed-pct="${elapsedPct!.toFixed(1)}" style="left:${Math.max(0, Math.min(100, tickLeftPct)).toFixed(1)}%;"></div>` : ''}
-            </div>
-            ${capControlsHtml}
-            <div class="model-card-meta"><span class="model-card-reset">${resetHtml}</span></div>
-        </div>`;
+    return `<div class="quota-dual-item${primary ? ' is-primary-window' : ''}" data-quota-window="${kind}" data-quota-horizon="${horizon}" data-quota-direction="${remaining ? 'remaining' : 'used'}"${tip}>
+        <div class="quota-dual-head">
+            <span class="quota-dual-label"><span aria-hidden="true">${short ? ICON.clock : ICON.usage}</span> ${esc(period)}</span>
+            <span class="quota-dual-pct"><span class="${pct === null ? 'is-unknown' : 'quota-dual-pct-val'}">${esc(value)}</span></span>
+        </div>
+        ${quotaMeter(vis, pct, elapsed, remaining, `${label} ${period} ${dir}`, `${value} ${dir}`, pattern)}
+        <div class="model-card-meta"><span class="model-card-reset">${reset}</span>${quotaWarning(vis)}</div>
+    </div>`;
 }
 
 export function buildModelQuotaGrid(
@@ -1502,24 +1470,28 @@ export function buildModelQuotaGrid(
         return undefined;
     };
 
-    const cards = groups.map((group, gIdx) => {
+    const remaining = directionMode === 'remaining';
+    const refNowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const currentGroups = groups.map(group => quotaGroupAt(group, refNowMs));
+    const pattern = Boolean(options.a11yPatternOverlay);
+    const technical = (options.copyRegister ?? getCopyRegister()) === 'technical';
+    const cards = options.quotaView === 'table' ? '' : currentGroups.map((group, gIdx) => {
         const groupSlug = `${gIdx}-${slugKey(group.key)}`;
         const minimum = group.minimum;
+        const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
         const primaryProj = projectQuotaDisplay({
             windowMode,
             directionMode,
             window5h: group.fiveHourQuota
                 ? { remainingFraction: group.fiveHourQuota.remainingFraction }
-                : (minimum !== null ? { remainingFraction: minimum } : undefined),
+                : (!hasDualWindow && minimum !== null ? { remainingFraction: minimum } : undefined),
             window7d: group.weeklyQuota
                 ? { remainingFraction: group.weeklyQuota.remainingFraction }
                 : undefined,
         });
-        const remPct = minimum === null ? null : Number((minimum * 100).toFixed(8));
-        const pct = primaryProj.displayPct;
+        const remPct = primaryProj.isUnavailable || minimum === null ? null : minimum * 100;
         const singleBarVis = resolveQuotaUsedBarVisual(remPct);
-        const barTone = singleBarVis.barTone;
-        const barColor = singleBarVis.barColor;
+        const pct = remaining ? remPct : singleBarVis.usedPct;
         const displayFrac = (frac: number) => directionMode === 'used' ? Math.max(0, 1 - frac) : frac;
         const lowLabel = minimum === null ? '' : quotaPercentage(displayFrac(directionMode === 'used' && group.maximum !== null ? group.maximum : minimum));
         const highLabel = group.maximum === null ? '' : quotaPercentage(displayFrac(directionMode === 'used' && minimum !== null ? minimum : group.maximum));
@@ -1531,10 +1503,11 @@ export function buildModelQuotaGrid(
             : `${winBadgeHtml} <span class="model-card-pct-val">${esc(percentagePlain)}</span>`;
         // Compare raw readings in the helper; retain a notice when a genuine
         // difference is smaller than the precision useful in a quota card.
-        const precisionNotice = group.quotaDiffers && lowLabel === highLabel
+        const precisionNotice = minimum !== null && minimum !== group.maximum && lowLabel === highLabel
             ? `<p class="model-quota-notice">${tBiHtml('Differences are below displayed precision.', '差异小于显示精度。')}</p>` : '';
-        const resetLabelHtml = group.resetDiffers ? tBiHtml('Reset times differ', '重置时间不同')
-            : group.resetTime ? `${tBiHtml('Reset', '重置')} ${esc(quotaResetLabel(group.resetTime))}`
+        const resetLabelHtml = group.expired5h ? tBiHtml('Awaiting update', '等待读取')
+            : group.resetDiffers ? tBiHtml('Reset times differ', '重置时间不同')
+            : group.resetTime ? esc(quotaResetLabel(group.resetTime, false, refNowMs))
                 : tBiHtml('Reset time unavailable', '暂无重置时间');
         const buildEffortsTip = (key: string, label: string, efforts: QuotaEffort[]) => {
             const listEn = efforts.map(e => ({ low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High' })[e]).join(' · ');
@@ -1577,13 +1550,13 @@ export function buildModelQuotaGrid(
         );
         const details = notices.length ? `
                 <p class="model-quota-notice"${noticeTip}>${notices.join(' · ')}</p>
-                <details class="model-quota-details">
-                    <summary><span>${tBiHtml('Readings by effort', '各档位读数')}</span></summary>
+                <details class="model-quota-details" id="quota-readings-${scopePrefix}-${groupSlug}">
+                    <summary id="q-effort-${groupSlug}"><span>${tBiHtml('Readings by effort', '各档位读数')}</span></summary>
                     <ul>${group.readings.map(reading => `
                         <li><span>${esc(reading.effort ? `${reading.familyLabel} (${quotaEffortLabel(reading.effort)})` : reading.label)}</span>
-                            <span>${reading.remaining === null ? tBiHtml('Unknown', '未知') : `${esc(quotaPercentage(displayFrac(reading.remaining)))}% (${tBiHtml(primaryProj.directionLabelEn, primaryProj.directionLabelZh)})`}</span>
+                            <span>${reading.remaining === null || (reading.resetAt !== null && reading.resetAt > 0 && reading.resetAt <= refNowMs) ? tBiHtml('Unknown', '未知') : `${esc(quotaPercentage(displayFrac(reading.remaining)))}% (${tBiHtml(primaryProj.directionLabelEn, primaryProj.directionLabelZh)})`}</span>
                             <span class="model-quota-reading-reset">${reading.resetTime
-            ? `${tBiHtml('Reset', '重置')} ${esc(quotaResetLabel(reading.resetTime, true))}`
+            ? esc(quotaResetLabel(reading.resetTime, true, refNowMs))
             : tBiHtml('Reset time unavailable', '暂无重置时间')}</span></li>`).join('')}
                     </ul>${precisionNotice}
                 </details>` : '';
@@ -1598,59 +1571,49 @@ export function buildModelQuotaGrid(
             group.pool ? `${group.label} · Shared Quota Pool` : group.label,
             group.pool ? `${group.label} · 共享配额池` : group.label,
             group.pool
-                ? 'All models listed in this card draw from one shared quota pool (5-hour and weekly limits apply across every member).'
-                : 'Independent model quota tracked separately from the main shared pools.',
+                ? 'Models in the group share both limits.'
+                : 'This model has its own quota.',
             group.pool
-                ? '该卡片下所有模型共用同一个配额池（5 小时与每周限额对池内全部成员共同生效）。'
-                : '独立计量的模型配额，不与主共享配额池混算。',
+                ? '同组模型共用短时与每周配额。'
+                : '该模型单独计算配额。',
             names ? `Included models: ${names}` : undefined,
             names ? `包含模型：${names}` : undefined,
         );
         const rawPoolKey = (group.pool || group.key).toLowerCase();
         const canonicalPoolKey = getQuotaPoolKey(group.pool || group.key) ?? rawPoolKey;
         const poolCap = resolvedCapSummary?.pools[canonicalPoolKey] ?? resolvedCapSummary?.pools[rawPoolKey];
-        const hasDualWindow = Boolean(group.fiveHourQuota || group.weeklyQuota);
-        const dualHeaderSummary = hasDualWindow
-            ? `<span class="model-card-pct${primaryProj.isUnavailable ? ' is-unknown' : ''}" data-quota-projected="true">${winBadgeHtml}${primaryProj.isUnavailable ? '' : ` <span class="model-card-pct-val">${esc(formatProjectedPct(primaryProj.displayPct))}</span>`}</span>`
-            : `<span class="model-card-pct${pct === null ? ' is-unknown' : ''}">${percentageHtml}</span>`;
-        const singleBarCapControls = !hasDualWindow && poolCap
-            ? renderQuotaCapBarControlsHtml(rawPoolKey, poolCap.primaryWindow, poolCap.primary)
-            : '';
-        const refRenderNowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
-        const cbPatOverlay = Boolean(options.a11yPatternOverlay);
-        const singleElapsedPct = !hasDualWindow ? computeQuotaWindowElapsedPct(group.resetTime, '5h', refRenderNowMs) : null;
-        const singleTickLeft = singleElapsedPct !== null
-            ? (directionMode === 'used' ? singleElapsedPct : (100 - singleElapsedPct))
-            : null;
-        const singleCbPatHtml = (cbPatOverlay && pct !== null && pct > 0)
-            ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${singleBarVis.patternId})"/></svg>`
-            : '';
-        const metersHtml = hasDualWindow
+        const effective = primaryProj.effectiveWindow;
+        const meters = hasDualWindow
             ? `<div class="quota-dual-row">
-                    ${group.fiveHourQuota ? renderDualWindowBar(groupSlug, group.label, '5h', group.fiveHourQuota, scopePrefix, directionMode, primaryProj.effectiveWindow === '5h', rawPoolKey, poolCap?.fiveHour, poolCap, refRenderNowMs, cbPatOverlay) : ''}
-                    ${group.weeklyQuota ? renderDualWindowBar(groupSlug, group.label, 'weekly', group.weeklyQuota, scopePrefix, directionMode, primaryProj.effectiveWindow === '7d', rawPoolKey, poolCap?.weekly, poolCap, refRenderNowMs, cbPatOverlay) : ''}
-                </div>`
-            : `<div class="quota-bar-wrap${pct === null ? ' is-unknown' : ''}" role="progressbar" aria-label="${esc(`${group.label} ${tBi(primaryProj.windowLabelEn, primaryProj.windowLabelZh)} ${tBi(primaryProj.directionLabelEn, primaryProj.directionLabelZh)}`)}"
-                    aria-valuemin="0" aria-valuemax="100"${pct === null ? '' : ` aria-valuenow="${pct}"`} aria-valuetext="${esc(`${percentagePlain} ${tBi(primaryProj.directionLabelEn, primaryProj.directionLabelZh)}`)}">
-                    ${pct === null ? '' : `<div class="quota-bar ${barTone}" style="width:${pct}%;background:${barColor}">${singleCbPatHtml}</div>`}
-                    ${singleTickLeft !== null ? `<div class="q-elapsed" data-elapsed-pct="${singleElapsedPct!.toFixed(1)}" style="left:${Math.max(0, Math.min(100, singleTickLeft)).toFixed(1)}%;"></div>` : ''}
-                </div>
-                ${singleBarCapControls}
-                <div class="model-card-meta"><span class="model-card-reset">${resetLabelHtml}</span></div>`;
-        const cycleHistoryHtml = renderPoolCycleHistoryDetailsHtml(rawPoolKey, poolCap);
-        return `
-            <div class="model-card" data-quota-family="${esc(group.key)}" data-quota-pool="${esc(rawPoolKey)}" data-quota-window-mode="${esc(windowMode)}" data-quota-direction="${esc(directionMode)}">
-                <div class="model-card-header">
-                    <span class="model-card-name">
-                        <span class="model-card-name-text"${groupNameTip}>${esc(group.label)}</span>${tagBadge}
-                    </span>
-                    ${dualHeaderSummary}
-                </div>
-                ${members}
-                ${metersHtml}
-                ${details}
-                ${cycleHistoryHtml}
+                ${renderDualWindowBar(groupSlug, group.label, '5h', group.fiveHourQuota, remaining, effective === '5h', poolCap?.fiveHour, refNowMs, pattern, technical)}
+                ${renderDualWindowBar(groupSlug, group.label, 'weekly', group.weeklyQuota, remaining, effective === '7d', poolCap?.weekly, refNowMs, pattern, technical)}
+            </div>`
+            : `<div class="q-single">
+                <span class="model-card-pct${pct === null ? ' is-unknown' : ''}">${percentageHtml}</span>
+                ${quotaMeter(singleBarVis, pct, computeQuotaWindowElapsedPct(group.resetTime, '5h', refNowMs), remaining,
+                    `${group.label} ${tBi(primaryProj.metricLabelEn, primaryProj.metricLabelZh)}`, percentagePlain, pattern)}
+                <div class="model-card-meta"><span class="model-card-reset">${resetLabelHtml}</span>${quotaWarning(singleBarVis)}</div>
             </div>`;
+        const expand = Boolean(poolCap || (hasDualWindow && members));
+        const row = `<span class="model-card-name">
+            <span class="model-card-name-text"${groupNameTip}>${esc(group.label)}</span>${tagBadge}
+            ${expand ? `<span class="q-action">${poolCap ? tBiHtml('Models & estimates', '模型与估算') : tBiHtml('Models', '适用模型')}</span>` : ''}
+        </span>${meters}`;
+        const caps = poolCap ? `${renderQuotaCapBarControlsHtml(rawPoolKey, poolCap.fiveHour, technical, group.expired5h)}
+            ${renderQuotaCapBarControlsHtml(rawPoolKey, poolCap.weekly, technical, group.expired7d)}
+            <p class="quota-cap-disclaimer">${tBiHtml(
+                'We measure quota changes. Local rates give an estimated value, separate from your balance and actual charges.',
+                '实测的是配额变动。金额按本地单价估算，不代表余额或实际扣费。',
+            )}</p>` : '';
+        const id = `quota-models-${group.pool || groupSlug}`;
+        return `<div class="model-card" data-quota-family="${esc(group.key)}" data-quota-pool="${esc(rawPoolKey)}" data-quota-window-mode="${esc(windowMode)}" data-quota-direction="${esc(directionMode)}" data-quota-effective-window="${effective ?? 'unknown'}">
+            ${expand ? `<details id="${id}">
+                <summary class="q-row" id="${id}-toggle">${row}</summary>
+                <div class="q-expand"><div>${members || tBiHtml('Model list unavailable', '暂未提供模型列表')}</div>${caps}</div>
+            </details>` : `<div class="q-row">${row}</div>${members}`}
+            ${details}
+            ${renderPoolCycleHistoryDetailsHtml(rawPoolKey, group.label, poolCap)}
+        </div>`;
     }).join('');
 
     const cliInFlight = Boolean(cliStatus?.inFlight);
@@ -1658,18 +1621,28 @@ export function buildModelQuotaGrid(
         ? Math.max(0, Math.round(cliStatus.cooldownRemainingMs))
         : 0;
     const cliCooldown = cooldownMs > 0;
-    const refNowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
     const cooldownDataAttrs = cliCooldown
         ? ` data-agy-cooldown-ms="${cooldownMs}" data-agy-cooldown-until="${Math.round(refNowMs + cooldownMs)}"`
         : '';
     const cliDisabledAttr = cliInFlight || cliCooldown
         ? ` disabled${cliInFlight ? ' aria-busy="true"' : ''}${cooldownDataAttrs}`
         : '';
-    const cliStatusTone = cliStatus?.lastStatus === 'ok'
-        ? ' is-good'
-        : (cliStatus?.lastStatus === 'binary_not_found' || cliStatus?.lastError
-            ? ' is-warn'
-            : '');
+    const cliStatusTone = cliStatus?.accountVerified === false || cliStatus?.lastError || cliStatus?.lastStatus === 'binary_not_found'
+        ? ' is-warn' : cliStatus?.lastStatus === 'ok' ? ' is-good' : '';
+    const status = cliStatus?.statusText ?? '';
+    const success = t('quota.agyUsage.calibrated', resolvedCapSummary?.effectiveLanguage);
+    let statusLabel = status;
+    if (!technical && status.startsWith(success)) {
+        if (cliStatus?.accountVerified === false) {
+            statusLabel = status === success ? t('quota.agyUsage.unverifiedAccount') : status.replace(`${success} · `, '');
+        } else if (status === success) {
+            statusLabel = tBi('Quota checked', '已核对');
+        }
+    }
+    const checkHelp = tBi(
+        'Runs agy usage --json locally to check both limits with the server. It updates readings without resetting quota or verifying estimates. The check times out after 15 seconds.',
+        '点击后在本机运行 agy usage --json，向服务端核对两段配额，最多等待 15 秒。只更新读数，不重置配额，也不核准估算金额。',
+    );
     const isolatedQuotaHtml = cliStatus?.isolatedQuotaText
         ? `<span id="agyUsageIsolatedReading" class="quota-cli-isolated" data-agy-isolated-quota="true">${tBiHtml(`CLI: ${cliStatus.isolatedQuotaText}`, `CLI 读数：${cliStatus.isolatedQuotaText}`)}</span>`
         : '';
@@ -1677,12 +1650,15 @@ export function buildModelQuotaGrid(
         ? `<div class="model-quota-calibrate-bar" data-agy-calibrate-bar="true">
                 <button type="button" class="action-btn quota-calibrate-btn${cliInFlight ? ' is-busy' : ''}" id="calibrateAgyUsageBtn" data-action="calibrateAgyUsage"${cliDisabledAttr}${richTipAttrs(
                     'models-quota-agy-calibrate',
-                    'Calibrate via agy usage',
-                    '通过 agy usage 校准配额',
-                    'Runs official agy usage --json locally (single-flight, 15s cap) to sync exact 5h & 7d server quota fractions.',
-                    '在本机运行官方 agy usage --json（单并发防抖，15 秒超时），同步精确的 5h 与 7d 服务端配额比例。',
-                )}>${ICON.refresh} <span>${cliInFlight ? tHtml('quota.agyUsage.calibrating') : tHtml('quota.agyUsage.calibrate')}</span></button>
-                <span id="agyUsageCalibrateStatus" class="quota-cli-status${cliStatusTone}" role="status" data-agy-cli-status="${esc(String(cliStatus?.lastStatus ?? (cliInFlight ? 'running' : 'idle')))}">${cliStatus?.statusText ? esc(cliStatus.statusText) : ''}</span>${isolatedQuotaHtml}
+                    'Check latest quota', '核对最新配额', checkHelp, checkHelp,
+                )}>${ICON.refresh} <span>${technical
+                    ? tHtml(cliInFlight ? 'quota.agyUsage.calibrating' : 'quota.agyUsage.calibrate')
+                    : cliInFlight ? tBiHtml('Checking…', '正在核对…') : tBiHtml('Check latest quota', '核对最新配额')}</span></button>
+                <details id="q-check-help">
+                    <summary id="q-check-info" aria-label="${esc(tBi('How the check works', '如何核对配额'))}">${ICON.help}</summary>
+                    ${esc(checkHelp)}
+                </details>
+                <span id="agyUsageCalibrateStatus" class="quota-cli-status${cliStatusTone}" role="status" data-agy-cli-status="${esc(String(cliStatus?.lastStatus ?? (cliInFlight ? 'running' : 'idle')))}">${esc(statusLabel)}</span>${isolatedQuotaHtml}
             </div>`
         : '';
 
@@ -1698,41 +1674,42 @@ export function buildModelQuotaGrid(
         ? `<div class="quota-v2-toolbar flex flex-wrap items-center justify-between gap-2" data-quota-v2-controls="true">
             <div class="btn-seg" role="group" aria-label="${esc(tBi('Quotas view layout', '配额展示布局'))}">
                 <button type="button" data-qv="cards" aria-pressed="${quotaView === 'cards'}">${esc(tBi('Cards', '卡片视图'))}</button>
-                <button type="button" data-qv="table" aria-pressed="${quotaView === 'table'}">${esc(tBi('Sortable Aligned Table (5h / 7d / Other)', '周期对齐排序表 (5h / 7d / 其他)'))}</button>
+                <button type="button" data-qv="table" aria-pressed="${quotaView === 'table'}">${esc(tBi('Sortable table', '排序表'))}</button>
             </div>
             <div class="btn-seg" role="group" aria-label="${esc(tBi('Quota valuation basis', '容量折算口径'))}">
-                <button type="button" data-qpb="actual_api_1x" aria-pressed="${valuationBasis === 'actual_api_1x'}">${esc(tBi('1× API-$', '按实测接口价 (1×)'))}</button>
-                <button type="button" data-qpb="pool_baseline_weighted" aria-pressed="${valuationBasis === 'pool_baseline_weighted'}">${esc(tBi('Pool-Baseline (Neon 1× Eqv)', '按池基准配额 (Neon 等效)'))}</button>
+                <button type="button" data-qpb="actual_api_1x" aria-pressed="${valuationBasis === 'actual_api_1x'}">${esc(tBi('API rates (1×)', '按接口单价 (1×)'))}</button>
+                <button type="button" data-qpb="pool_baseline_weighted" aria-pressed="${valuationBasis === 'pool_baseline_weighted'}">${esc(tBi('Weighted (Neon 1×)', '按共享权重 (Neon 1×)'))}</button>
             </div>
         </div>`
         : '';
     const disclaimerHtml = options.showEmpiricalDisclaimer
         ? buildEmpiricalQuotaPoolDisclaimerHtml(options.copyRegister ?? 'plain')
         : '';
-    const alignedRows: QuotaAlignedTableRow[] = groups.map((g, gi) => {
+    const alignedRows: QuotaAlignedTableRow[] = quotaView !== 'table' ? [] : currentGroups.map((g, gi) => {
         const pKey = (g.pool || g.key).toLowerCase();
         const pCap = resolvedCapSummary?.pools[pKey];
         const cap5h1x = pCap?.fiveHour.projection.impliedCapUsd ?? null;
         const cap7d1x = pCap?.weekly.projection.impliedCapUsd ?? null;
         const weightMult = pKey === 'gemini' ? 2.1 : 1.0;
+        const rem5 = g.fiveHourQuota || g.weeklyQuota ? windowPercent(g.fiveHourQuota)
+            : g.minimum === null ? null : g.minimum * 100;
+        const rem7 = windowPercent(g.weeklyQuota);
         return {
             id: `${gi}-${slugKey(g.key)}`,
             poolEn: g.label,
             poolZh: g.label,
             account: options.account || 'acct-active',
             accountAlias: `Account #${gi + 1}`,
-            window5h: g.fiveHourQuota && g.fiveHourQuota.remainingFraction !== null
-                ? {
-                    remainingPct: Number((g.fiveHourQuota.remainingFraction * 100).toFixed(2)),
-                    elapsedPct: computeQuotaWindowElapsedPct(g.fiveHourQuota.resetTime, '5h', refNowMs),
-                }
-                : (g.minimum !== null ? { remainingPct: Number((g.minimum * 100).toFixed(2)), elapsedPct: computeQuotaWindowElapsedPct(g.resetTime, '5h', refNowMs) } : null),
-            window7d: g.weeklyQuota && g.weeklyQuota.remainingFraction !== null
-                ? {
-                    remainingPct: Number((g.weeklyQuota.remainingFraction * 100).toFixed(2)),
-                    elapsedPct: computeQuotaWindowElapsedPct(g.weeklyQuota.resetTime, 'weekly', refNowMs),
-                }
-                : null,
+            expired5h: g.expired5h,
+            expired7d: g.expired7d,
+            window5h: rem5 === null ? null : {
+                remainingPct: rem5,
+                elapsedPct: computeQuotaWindowElapsedPct(g.fiveHourQuota ? g.fiveHourQuota.resetTime : g.resetTime, '5h', refNowMs),
+            },
+            window7d: rem7 === null ? null : {
+                remainingPct: rem7,
+                elapsedPct: computeQuotaWindowElapsedPct(g.weeklyQuota?.resetTime, 'weekly', refNowMs),
+            },
             capUsd1x: cap5h1x,
             capUsdPoolBaseline: cap5h1x !== null ? Number((cap5h1x * weightMult).toFixed(4)) : null,
             cap7dUsd1x: cap7d1x,
@@ -1762,9 +1739,10 @@ export function buildModelQuotaGrid(
     return `
         <section class="card model-quota-section" data-quota-window-mode="${esc(windowMode)}" data-quota-direction="${esc(directionMode)}" data-quota-valuation-basis="${esc(valuationBasis)}">
             <div class="model-quota-section-head">
-                <h2 id="model-quota-heading" tabindex="-1">${ICON.bolt} <span>${tBiHtml('Model Quota', '模型配额')}</span></h2>
+                <h2 id="model-quota-heading" tabindex="-1">${remaining ? tBiHtml('Remaining quota', '剩余配额') : tBiHtml('Quota used', '已用配额')}</h2>
                 ${calibrateBarHtml}
             </div>
+            ${groups.some(g => g.fiveHourQuota || g.weeklyQuota) ? `<p class="q-note">${tBiHtml('The two limits apply separately.', '两段限制分别生效，比例不能相加。')} ${remaining ? tBiHtml('Ticks mark time left.', '刻度表示剩余时间。') : tBiHtml('Ticks mark elapsed time.', '刻度表示已过时间。')}</p>` : ''}
             ${v2ControlsHtml}
             ${disclaimerHtml}
             ${bodyHtml}

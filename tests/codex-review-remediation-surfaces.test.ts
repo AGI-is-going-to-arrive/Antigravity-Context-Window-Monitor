@@ -1510,6 +1510,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
     });
 
     it('#20 (P2): enforces <= 20 total Markdown lines (counting --- dividers and blank lines) across compact, auto, and full densities in en, zh, and both', async () => {
+        vi.spyOn(Date, 'now').mockReturnValue(REF_NOW);
         let activeDensity: 'compact' | 'auto' | 'full' = 'full';
         vi.spyOn(vscode.workspace, 'getConfiguration').mockImplementation((section?: string) => ({
             get: <T>(key: string, fallback?: T) => {
@@ -1990,6 +1991,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const est = new QuotaCapEstimator();
         seedCalibratedAccount(est, 'alice@corp.example', 'gemini', 40);
         const gridHtml = buildModelQuotaGrid(makeModelConfigs(0.90, 0.90), {
+            nowMs: REF_NOW,
             quotaSummary: makeQuotaSummary(0.90, 0.95, 0.90, 0.95),
             quotaCapEstimator: est,
             account: 'alice@corp.example',

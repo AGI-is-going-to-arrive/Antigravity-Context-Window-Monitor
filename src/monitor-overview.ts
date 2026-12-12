@@ -157,6 +157,13 @@ export function selectMonitorQuotaGroups(
     });
 }
 
+// Picker values describe the legacy single window only. A dedicated short
+// window owns its reset too, even when the server omitted that timestamp.
+export function resolveShortQuotaWindow(group: ModelQuotaGroup) {
+    return group.fiveHourQuota ?? (group.weeklyQuota ? undefined
+        : { remainingFraction: group.minimum, resetTime: group.resetTime });
+}
+
 export function modelFamilyCountLabel(count: number): string {
     return tBi(count === 1 ? '1 model' : `${count} models`, `${count} 个模型`);
 }
@@ -274,21 +281,7 @@ export function resolveActiveOrchestratorRoute(usage: ContextUsage | null): Acti
     };
 }
 
-/** Format a single dual-window quota fraction cleanly without falsely rounding 99.3% to 100% or sub-1% to 0%. */
-export function formatQuotaWindowPercent(fraction: number | null | undefined): string {
-    if (fraction === null || fraction === undefined || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
-        return '—';
-    }
-    if (fraction >= 1) { return '100%'; }
-    if (fraction <= 0) { return '0%'; }
-    const pct = fraction * 100;
-    if (pct > 99) {
-        const floored = Math.min(99.9, Math.floor(pct * 10) / 10);
-        return `${floored.toFixed(1)}%`;
-    }
-    if (pct < 1) { return '<1%'; }
-    return `${Math.round(pct)}%`;
-}
+export { formatQuotaLevelPercent, formatQuotaWindowPercent } from './quota-runway';
 
 export interface OverviewTelemetrySnapshot {
     summary: SessionTelemetrySummary;
@@ -792,10 +785,11 @@ export function buildQuotaCapUiSummary(
     for (const g of groups) {
         const pKey = (g.pool || g.key || '').trim().toLowerCase();
         if (!pKey) { continue; }
+        const short = resolveShortQuotaWindow(g);
         fractionsByPool.set(pKey, {
-            fiveHour: g.fiveHourQuota ? g.fiveHourQuota.remainingFraction : g.minimum,
+            fiveHour: short?.remainingFraction ?? null,
             weekly: g.weeklyQuota ? g.weeklyQuota.remainingFraction : undefined,
-            fiveHourResetEpoch: parsePositivePoolResetMs(g.fiveHourQuota?.resetTime ?? g.resetTime),
+            fiveHourResetEpoch: parsePositivePoolResetMs(short?.resetTime),
             weeklyResetEpoch: parsePositivePoolResetMs(g.weeklyQuota?.resetTime),
             label: g.label,
         });

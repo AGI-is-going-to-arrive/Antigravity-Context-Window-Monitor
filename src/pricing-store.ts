@@ -426,10 +426,38 @@ export function findPricingForDate(
     base: Record<string, ModelPricing> = DEFAULT_PRICING,
     orchestratorPricingMode: OrchestratorPricingMode = getOrchestratorPricingMode(),
 ): ModelPricing | null {
-    const override = findPricingWithCustom(model, custom, {}, 'strict');
-    if (override) { return override; }
-    const pricing = findPricing(model, base, orchestratorPricingMode);
-    if (!pricing) { return null; }
+    return resolvePricingRule(model, custom, base, orchestratorPricingMode)(at);
+}
+
+type PricingRule = (at: PricingDate) => ModelPricing | null;
+
+/** Keep only model resolution in the batch. The exact usage instant (including
+ * its zone offset and invalid-date handling) is still evaluated on every call. */
+export function createBatchPricingLookup(
+    custom: Record<string, ModelPricing> = {},
+    mode: OrchestratorPricingMode = getOrchestratorPricingMode(),
+): (model: string, at: PricingDate) => ModelPricing | null {
+    const rules = new Map<string, PricingRule>();
+    return (model, at) => {
+        let rule = rules.get(model);
+        if (!rule) {
+            rule = resolvePricingRule(model, custom, DEFAULT_PRICING, mode);
+            rules.set(model, rule);
+        }
+        return rule(at);
+    };
+}
+
+function resolvePricingRule(
+    model: string,
+    custom: Record<string, ModelPricing>,
+    base: Record<string, ModelPricing>,
+    mode: OrchestratorPricingMode,
+): PricingRule {
+    const override = Object.keys(custom).length ? findPricingWithCustom(model, custom, {}, 'strict') : null;
+    if (override) { return () => override; }
+    const pricing = findPricing(model, base, mode);
+    if (!pricing) { return () => null; }
     // Check both immutable rate eras before reading dynamic default getters;
     // crossing midnight between two reads must not lose the family identity.
     const isCarbon = pricing === CARBON_INTRO_PRICING || pricing === CARBON_STANDARD_PRICING
@@ -441,25 +469,26 @@ export function findPricingForDate(
     const isFlash = pricing === FLASH_INTRO_PRICING || pricing === FLASH_STANDARD_PRICING
         || pricing === base['gemini-3.7-flash'] || pricing === base['gemini-3.8-flash'];
     const isClaude55 = pricing === base['claude-opus-5-5'] || pricing === base['claude-sonnet-5-5'];
-    if (isClaude55 && at !== '') {
-        const claudeTime = pricingTimestamp(at);
-        if (claudeTime !== null && claudeTime < CLAUDE_55_CACHE_WRITE_EFFECTIVE_MS) {
-            const { cacheWrite5m: _w5, cacheWrite1h: _w1, ...withoutSplitWrites } = pricing;
-            return withoutSplitWrites;
+    if (isClaude55) {
+        const { cacheWrite5m: _w5, cacheWrite1h: _w1, ...withoutSplitWrites } = pricing;
+        return at => {
+            const time = pricingTimestamp(at);
+            return time !== null && time < CLAUDE_55_CACHE_WRITE_EFFECTIVE_MS ? withoutSplitWrites : pricing;
+        };
+    }
+    if (!isCarbon && !isArgon && !isFlash36 && !isFlash) { return () => pricing; }
+    return at => {
+        const time = pricingTimestamp(at);
+        // An invalid historic timestamp is not evidence that today's rate applied.
+        if (time === null) { return null; }
+        if (isCarbon) { return time < CARBON_RATE_CHANGE ? CARBON_INTRO_PRICING : CARBON_STANDARD_PRICING; }
+        if (isArgon) { return time < ARGON_RATE_CHANGE ? ARGON_INTRO_PRICING : ARGON_STANDARD_PRICING; }
+        if (isFlash36) {
+            return time >= FLASH36_PROMO_START && time < FLASH_RATE_CHANGE
+                ? FLASH36_INTRO_PRICING : FLASH36_STANDARD_PRICING;
         }
-        return pricing;
-    }
-    if (!isCarbon && !isArgon && !isFlash36 && !isFlash) { return pricing; }
-    const time = pricingTimestamp(at);
-    // An invalid historic timestamp is not evidence that today's rate applied.
-    if (time === null) { return null; }
-    if (isCarbon) { return time < CARBON_RATE_CHANGE ? CARBON_INTRO_PRICING : CARBON_STANDARD_PRICING; }
-    if (isArgon) { return time < ARGON_RATE_CHANGE ? ARGON_INTRO_PRICING : ARGON_STANDARD_PRICING; }
-    if (isFlash36) {
-        return time >= FLASH36_PROMO_START && time < FLASH_RATE_CHANGE
-            ? FLASH36_INTRO_PRICING : FLASH36_STANDARD_PRICING;
-    }
-    return time < FLASH_RATE_CHANGE ? FLASH_INTRO_PRICING : FLASH_STANDARD_PRICING;
+        return time < FLASH_RATE_CHANGE ? FLASH_INTRO_PRICING : FLASH_STANDARD_PRICING;
+    };
 }
 
 /**
@@ -737,7 +766,8 @@ export function calculateUsageCosts(
     const fields = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens'] as const;
     // A retrieval/snapshot time is never a usage date. Only a caller supplying
     // an actual archived calendar day may price the otherwise undated remainder.
-    const pricing = findPricingForDate(model, custom, options.at ?? '', DEFAULT_PRICING, mode);
+    const lookup = createBatchPricingLookup(custom, mode);
+    const pricing = lookup(model, options.at ?? '');
     const detail = resolvePricingDetail(model, custom, { orchestratorPricingMode: mode });
     const usableCalls = (options.callCount === undefined || calls.length <= options.callCount)
         && fields.every(field => calls.every(call => Number.isFinite(call[field]) && call[field] >= 0)
@@ -746,7 +776,7 @@ export function calculateUsageCosts(
     const parts: CostBreakdown[] = [];
     if (usableCalls) {
         for (const call of calls) {
-            const callPricing = findPricingForDate(call.model || model, custom, call.createdAt, DEFAULT_PRICING, mode);
+            const callPricing = lookup(call.model || model, call.createdAt);
             if (!callPricing) { continue; }
             parts.push(tokenCostBreakdown(call, callPricing));
             for (const field of fields) { remainder[field] -= call[field]; }

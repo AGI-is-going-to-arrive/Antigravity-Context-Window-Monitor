@@ -5,8 +5,10 @@
 
 import {
     formatCurrencyAmount,
+    resolveCurrencyConfig,
     type CurrencyInput,
 } from './core/currency';
+import type { DisplayIdentity } from './core/display-identity';
 import { getLanguage, tBi } from './i18n-core';
 import {
     computeMedianNumber,
@@ -14,25 +16,28 @@ import {
     escapeCsvCell,
     formatFullDateTime,
     fritschCarlsonPath,
-    layoutGappedSvgSegments,
-    redactPrivacyString,
-    redactWorkspacePathString,
     richTipAttrs,
     sanitizeDurationMs,
     tBiHtml,
 } from './webview-helpers';
 
 export const REQUESTS_SAFE_TOK_CAP = 1_000_000_000_000; // 1e12 overflow guard
-export const REQUESTS_VIRTUAL_ROW_HEIGHT_PX = 35;
+export const REQUESTS_VIRTUAL_ROW_HEIGHT_PX = 50;
+export const REQUESTS_COMPACT_ROW_HEIGHT_PX = 74;
+
+/** Keep the row height and the scroll projection in lockstep, even in a narrow split view. */
+export function requestRowHeight(width?: number | null): number {
+    return width && width < 570 ? REQUESTS_COMPACT_ROW_HEIGHT_PX : REQUESTS_VIRTUAL_ROW_HEIGHT_PX;
+}
 export const REQUESTS_VIRTUAL_WINDOW_ROWS = 36; // + <= 2 spacer rows = <= 38 DOM rows (strictly <= 60)
 
 export type RequestMetricMode = 'tokens' | 'cost' | 'requests' | 'speed' | 'ttft' | 'ctxDelta' | 'cache';
-export type RequestChartStyle = 'bar' | 'line';
+export type RequestChartStyle = 'bar' | 'line' | 'stack';
 export type RequestTimeRange = '1h' | 'today' | '24h' | '7d' | '30d' | '90d' | 'all' | 'custom';
-export type RequestStatusFilter = 'all' | 'anomaly' | 'miss' | 'slow' | 'retry' | 'compact';
-export type RequestSourceSurface = 'app' | 'ide' | 'cli';
-export type RequestLeaderboardDimension = 'model' | 'agent' | 'tool';
-export type RequestSortColumn = 'time' | 'tokens' | 'ttft' | 'speed' | 'delta' | 'cost';
+export type RequestStatusFilter = 'all' | 'ok' | 'anomaly' | 'miss' | 'slow' | 'retry' | 'failed' | 'retried' | 'compact';
+export type RequestSourceSurface = 'app' | 'ide' | 'cli' | 'history';
+export type RequestLeaderboardDimension = 'model' | 'agent' | 'tool' | 'workspace';
+export type RequestSortColumn = 'time' | 'tokens' | 'ttft' | 'speed' | 'delta' | 'cost' | 'cache' | 'model' | 'session' | 'status';
 export type RequestSortDirection = 'asc' | 'desc';
 export type CopyRegisterMode = 'plain' | 'technical';
 
@@ -65,6 +70,8 @@ export interface RequestLentFilter {
 export interface RequestLedgerRow {
     readonly id: string;
     readonly callKey?: string;
+    /** Policy-scoped labels projected by the host. Never used as identities or masked CSV fields. */
+    readonly display?: DisplayIdentity;
     readonly timestampIso?: string;
     readonly timestampLabel?: string;
     readonly timestampMs?: number | null;
@@ -100,6 +107,8 @@ export interface RequestLedgerRow {
     readonly idleSeconds?: number | null;
     /** Post-call local tool execution gap in seconds. */
     readonly toolGapSeconds?: number | null;
+    /** Host estimate from contextWindowMetadata.estimatedTokensUsed. */
+    readonly contextTokensUsed?: number | null;
     readonly contextDeltaTokens?: number | null;
     readonly rewound?: boolean;
     readonly compacted?: boolean;
@@ -119,10 +128,71 @@ export interface RequestLedgerRow {
     readonly isPriceableUnpriced?: boolean;
 }
 
+// One projected identity per session and a small shared dictionary for model names.
+// Only opaque request handles and measured fields belong in the per-call tuples.
+export interface RequestHistoryTable {
+    models: string[];
+    tariffs?: RequestModelTariff[];
+    sessions: [DisplayIdentity, [
+        id: string, model: number, response: number | null, at: number | null,
+        input: number, output: number, thinking: number, read: number | null, write: number | null,
+        ttft: number | null, stream: number | null, error: boolean | null, retries: number | null, rate?: number | null,
+    ][]][];
+}
+
+export interface RequestRowsIsland {
+    rows: RequestLedgerRow[];
+    history?: RequestHistoryTable;
+    historyState?: 'checking' | 'unavailable';
+}
+
+export function requestHistoryNotice(state: RequestRowsIsland['historyState'], live = 0): string | undefined {
+    if (!state) { return; }
+    return (state === 'checking' ? tBi('Verifying history…', '正在核验历史…')
+        : tBi('History unavailable. Refresh to retry.', '历史暂不可用，请刷新重试。'))
+        + (live ? tBi(' Live requests only.', '仅显示实时请求。') : '');
+}
+
+/** Decode on both hosts and the client so SSR, filters and exports see the same rows. */
+export function decodeRequestRows({ rows, history, historyState }: RequestRowsIsland): RequestLedgerRow[] {
+    if (historyState) { return rows.filter(r => r.source !== 'history'); }
+    if (!history) { return rows; }
+    const result = rows.slice();
+    for (const [display, calls] of history.sessions) {
+        const { sessionHandle, workspaceHandle } = display;
+        for (const [id, model, response, timestampMs, uncachedInput, outputTokens, thinkingTokens, cacheReadTokens,
+            cacheCreationTokens, ttftSeconds, streamingSeconds, error, retries, rate] of calls) {
+            result.push({
+                id, callKey: id, source: 'history', display, sessionHandle, sessionId: sessionHandle, workspaceHandle,
+                model: history.models[model], responseModel: response == null ? undefined : history.models[response],
+                timestampMs, uncachedInput, outputTokens, thinkingTokens, cacheReadTokens, cacheCreationTokens,
+                cacheTelemetryAvailable: cacheReadTokens !== null || cacheCreationTokens !== null,
+                ttftSeconds, streamingSeconds, retries: retries ?? undefined,
+                status: error === true ? 'failed' : error === false ? (retries ? 'retried' : 'ok') : undefined,
+                tariff: rate == null || !timestampMs || response == null ? null : history.tariffs?.[rate] ?? null,
+                isPriceableUnpriced: false,
+            });
+        }
+    }
+    return result;
+}
+
+export function requestSourceLabel(source?: RequestSourceSurface): string {
+    return source === 'history' ? tBi('Local history', '本机历史') : source?.toUpperCase() ?? '';
+}
+
+export function recordedScope(rows: readonly RequestLedgerRow[]): string {
+    return rows.some(r => r.source === 'history')
+        ? tBi('Recorded locally · Includes local history across accounts. Costs are estimates, not charges.',
+            '本机已记录 · 含跨账号本机历史，费用为估算，非实际扣费。') : '';
+}
+
 export interface RequestFilterState {
     readonly timeRange?: RequestTimeRange;
     readonly customFrom?: string;
     readonly customTo?: string;
+    /** An exact, inclusive time interval selected in the chart, within the current range. */
+    readonly bucket?: { readonly fromMs: number; readonly toMs: number; readonly selected?: boolean } | null;
     readonly sourceFilter?: 'all' | RequestSourceSurface;
     readonly workspaceFilter?: string;
     readonly sessionFilter?: string;
@@ -167,6 +237,9 @@ export interface FilteredRequestsSummary {
     readonly failCount: number;
     readonly retryCount: number;
     readonly missCount: number;
+    readonly slowCount: number;
+    readonly ttftCount: number;
+    readonly unknownCount: number;
     readonly anomalyCount: number;
     readonly orchCount: number;
     readonly orchTok: number;
@@ -181,6 +254,7 @@ export interface FilteredRequestsSummary {
     readonly netSavePct: number | null;
     readonly reusePct: number | null;
     readonly reuseDisplay: string;
+    readonly speedSampleCount: number;
     readonly medSpeed: number | null;
     readonly medTtftSec: number | null;
 }
@@ -225,6 +299,7 @@ export interface RequestWaterfallResult {
 }
 
 export interface RequestsTabRenderOptions {
+    readonly historyNotice?: string;
     readonly filter?: RequestFilterState;
     readonly metric?: RequestMetricMode;
     readonly chartStyle?: RequestChartStyle;
@@ -238,6 +313,8 @@ export interface RequestsTabRenderOptions {
     readonly privacyMasked?: boolean;
     readonly copyRegister?: CopyRegisterMode;
     readonly usePatterns?: boolean;
+    readonly modelOrder?: readonly string[];
+    readonly parentBucket?: RequestFilterState['bucket'];
     readonly activeWaterfallRowId?: string | null;
     readonly emptySessionState?: boolean;
     readonly tariffs?: Readonly<Record<string, RequestModelTariff | null>>;
@@ -247,23 +324,15 @@ export interface RequestsTabRenderOptions {
     }>;
 }
 
-const MINERAL_SERIES_PALETTE = [
+const SERIES = [
     { stroke: 'var(--c1)', pat: 'acm-pat-solid', dash: 'none', kind: 'circle' as const, mark: '●' },
     { stroke: 'var(--c2)', pat: 'acm-pat-sage', dash: '6 3', kind: 'square' as const, mark: '■' },
     { stroke: 'var(--c3)', pat: 'acm-pat-hatch45', dash: '2 2', kind: 'triangle' as const, mark: '▲' },
     { stroke: 'var(--c4)', pat: 'acm-pat-bayer', dash: '8 3 2 3', kind: 'diamond' as const, mark: '◆' },
     { stroke: 'var(--c5)', pat: 'acm-pat-cross', dash: '12 3', kind: 'triangle' as const, mark: '▼' },
     { stroke: 'var(--c6)', pat: 'acm-pat-wash', dash: '4 4', kind: 'square' as const, mark: '✚' },
-    { stroke: 'var(--c7)', pat: 'acm-pat-dots', dash: '1 3', kind: 'circle' as const, mark: '★' },
+    { stroke: 'var(--ed-unknown)', pat: 'acm-pat-dots', dash: '1 3', kind: 'circle' as const, mark: '★' },
 ] as const;
-
-const PAYLOAD_PARTITION_STYLE: Record<'tool_results' | 'chat' | 'skills' | 'rules' | 'thinking', { color: string; pat: string }> = {
-    tool_results: { color: 'var(--c4)', pat: 'acm-pat-bayer' },
-    chat: { color: 'var(--c1)', pat: 'acm-pat-solid' },
-    skills: { color: 'var(--c2)', pat: 'acm-pat-sage' },
-    rules: { color: 'var(--c3)', pat: 'acm-pat-hatch45' },
-    thinking: { color: 'var(--c7)', pat: 'acm-pat-dots' },
-};
 
 const TOOL_CATEGORY_META: ReadonlyArray<{
     readonly id: RequestToolCategoryId;
@@ -301,17 +370,7 @@ function regCopy(
 
 /** Resolve speed unit strictly honoring `词元/秒` in `zh-CN` plain mode vs `tok/s` in technical/English. */
 export function formatSpeedUnitLabel(copyRegister: CopyRegisterMode = 'plain'): string {
-    if (copyRegister === 'technical') {
-        return 'tok/s';
-    }
-    const lang = getLanguage();
-    if (lang === 'zh') {
-        return '词元/秒';
-    }
-    if (lang === 'en') {
-        return 'tok/s';
-    }
-    return tBi('tok/s', '词元/秒');
+    return copyRegister === 'technical' ? 'tok/s' : tBi('tok/s', '词元/秒');
 }
 
 export function formatCompactTokens(tokens: number): string {
@@ -330,24 +389,15 @@ export function formatCompactTokens(tokens: number): string {
     return String(Math.round(tokens));
 }
 
+function endpointPct(numerator: number, denominator: number, decimals: 1 | 2): number {
+    if (numerator === 0) { return 0; }
+    if (numerator >= denominator) { return 100; }
+    const scale = 10 ** decimals;
+    return Math.max(1, Math.min(100 * scale - 1, Math.round(numerator / denominator * 100 * scale))) / scale;
+}
 function formatEndpointPreservingPct(numerator: number, denominator: number, decimals: 1 | 2): string | null {
-    if (!(denominator > 0) || !Number.isFinite(numerator) || numerator < 0) {
-        return null;
-    }
-    const ratio = Math.min(1, Math.max(0, numerator / denominator));
-    if (ratio === 0) {
-        return decimals === 2 ? '0.00%' : '0.0%';
-    }
-    if (ratio === 1) {
-        return decimals === 2 ? '100.00%' : '100.0%';
-    }
-    const rawPct = ratio * 100;
-    if (decimals === 2) {
-        const clamped = Math.min(99.99, Math.max(0.01, Math.round(rawPct * 100) / 100));
-        return `${clamped.toFixed(2)}%`;
-    }
-    const clamped = Math.min(99.9, Math.max(0.1, Math.round(rawPct * 10) / 10));
-    return `${clamped.toFixed(1)}%`;
+    return denominator > 0 && Number.isFinite(numerator) && numerator >= 0
+        ? endpointPct(numerator, denominator, decimals).toFixed(decimals) + '%' : null;
 }
 
 export function classifyRequestToolCategory(
@@ -365,9 +415,9 @@ export function classifyRequestToolCategory(
     if (c === 'mcp' || c === 'mcp_tool') { return 'mcp'; }
     if (c === 'other') { return 'other'; }
 
-    const text = Array.isArray(toolNames)
+    const text = (Array.isArray(toolNames)
         ? toolNames.join(' ')
-        : String(toolNames ?? rawCategory ?? '');
+        : String(toolNames ?? rawCategory ?? '')).replace(/[_-]/g, ' ');
     if (!text.trim()) { return 'other'; }
     if (/\b(?:exec|bash|cmd|command|shell|run|script|build|test|check|probe|verify)\b|命令|脚本|运行|测试/i.test(text)) { return 'exec'; }
     if (/\b(?:edit|patch|modify|replace|refactor)\b|改代码|修改/i.test(text)) { return 'edit'; }
@@ -419,23 +469,11 @@ export function normalizeRequestTokens(row: RequestLedgerRow): NormalizedRequest
  * - Zero counters qualify ONLY when `cacheTelemetryAvailable === true` and `totalPrompt > 0`.
  */
 export function isRequestCacheEligible(row: RequestLedgerRow, nt = normalizeRequestTokens(row)): boolean {
-    if (nt.totalPrompt <= 0) {
-        return false;
-    }
-    if (nt.cacheRead > 0 || nt.totalWrite > 0) {
-        return true;
-    }
-    return row.cacheTelemetryAvailable === true;
+    return nt.totalPrompt > 0 && (nt.cacheRead > 0 || nt.totalWrite > 0 || row.cacheTelemetryAvailable === true);
 }
 
 export function computeRequestCacheSharePct(row: RequestLedgerRow, nt = normalizeRequestTokens(row)): number | null {
-    if (!isRequestCacheEligible(row, nt) || nt.totalPrompt <= 0) {
-        return null;
-    }
-    const rawPct = (nt.cacheRead / nt.totalPrompt) * 100;
-    if (rawPct <= 0) { return 0; }
-    if (rawPct >= 100) { return 100; }
-    return Math.min(99.99, Math.max(0.01, Math.round(rawPct * 100) / 100));
+    return isRequestCacheEligible(row, nt) ? endpointPct(nt.cacheRead, nt.totalPrompt, 2) : null;
 }
 
 export function resolveRequestRowCost(
@@ -443,7 +481,7 @@ export function resolveRequestRowCost(
     tariffs?: Readonly<Record<string, RequestModelTariff | null>>,
 ): ResolvedRequestCost {
     const nt = normalizeRequestTokens(row);
-    if (!nt.hasAnyEvidence) {
+    if (!nt.hasAnyEvidence || (row.source === 'history' && !row.tariff)) {
         return { costWithCacheUsd: null, costWithoutCacheUsd: null, reason: 'no_evidence' };
     }
     if (typeof row.costUsdWithCache === 'number' && Number.isFinite(row.costUsdWithCache) && row.costUsdWithCache >= 0) {
@@ -487,16 +525,17 @@ export function resolveRequestRowCost(
     };
 }
 
-/**
- * Conserved 5-Stage Request Waterfall Calculator (`CC-24` / `ISS-037` / `PRD` §5.4.5).
- * Enforces:
- * 1. Post-`* 1000` `Number.isSafeInteger(ms) && ms >= 0` validation (`1e308s`, `-0.001s`, `NaN` -> `null`).
- * 2. `thinkingMsEst = 0` when `outputTokens === 0 && thinkingTokens === 0`, vs `null` when
- *    `streamingSeconds` is missing/invalid with `(outputTokens > 0 || thinkingTokens > 0)`.
- * 3. Exact conservation `thinkingMsEst + decodeMsEst === totalStreamingMs` whenever `totalStreamingMs !== null`.
- * 4. `0%` bar width (`barWidthPct = 0`) for `0ms` or `null` stages (never fake minimum width).
- * 5. `gapUnavailableReason = 'concurrent_overlap'` when `idleSeconds < 0`.
- */
+/** This is the same sampled streaming speed in the ledger, chart, exports and drawer.
+ * Avoid constructing five localized timing cards in a comparator or on every scroll. */
+function requestSpeed(row: RequestLedgerRow, nt = normalizeRequestTokens(row)): number | null {
+    const ms = sanitizeDurationMs(row.streamingSeconds);
+    const output = nt.outTotal || nt.thinking;
+    return ms !== null && ms >= 300 && output >= 20
+        ? Math.round((output / (ms / 1000)) * 10) / 10
+        : null;
+}
+
+/** Five stages share one measured timeline. Invalid durations remain null, never synthetic zeroes. */
 export function computeRequestWaterfall(
     row: RequestLedgerRow,
     options?: {
@@ -533,71 +572,29 @@ export function computeRequestWaterfall(
         thinkingMsEst = null;
         decodeMsEst = null;
     } else {
-        const clampedRatio = Math.min(1, Math.max(0, nt.thinking / effectiveOutputTotal));
-        const rawThinkMs = Math.min(totalStreamingMs, Math.max(0, Math.round(totalStreamingMs * clampedRatio)));
-        thinkingMsEst = rawThinkMs === 0 ? 0 : rawThinkMs;
-        const remDecode = Math.max(0, totalStreamingMs - thinkingMsEst);
-        decodeMsEst = remDecode === 0 ? 0 : remDecode;
+        const ratio = Math.min(1, nt.thinking / effectiveOutputTotal);
+        thinkingMsEst = Math.round(totalStreamingMs * ratio);
+        decodeMsEst = totalStreamingMs - thinkingMsEst;
     }
 
-    const decodeSpeedTokPerSec = (totalStreamingMs !== null && totalStreamingMs >= 300 && effectiveOutputTotal >= 20)
-        ? Math.round((effectiveOutputTotal / (totalStreamingMs / 1000)) * 10) / 10
-        : null;
+    const decodeSpeedTokPerSec = requestSpeed(row, nt);
 
-    let timingProvenance: WaterfallTimingProvenance;
-    let activeCallDurationMs: number | null = null;
-    let lowerBoundDurationMs: number | null = null;
-    if (ttftMs !== null && totalStreamingMs !== null && Number.isSafeInteger(ttftMs + totalStreamingMs)) {
-        timingProvenance = 'measured';
-        activeCallDurationMs = ttftMs + totalStreamingMs;
-    } else if (ttftMs !== null || totalStreamingMs !== null) {
-        timingProvenance = 'lower_bound';
-        const partial = (ttftMs ?? 0) + (totalStreamingMs ?? 0);
-        lowerBoundDurationMs = Number.isSafeInteger(partial) ? partial : null;
-    } else {
-        timingProvenance = 'unavailable';
-    }
+    const subtotal = (ttftMs ?? 0) + (totalStreamingMs ?? 0);
+    const measured = ttftMs !== null && totalStreamingMs !== null && Number.isSafeInteger(subtotal);
+    const timingProvenance = measured ? 'measured' : ttftMs === null && totalStreamingMs === null ? 'unavailable' : 'lower_bound';
+    const activeCallDurationMs = measured ? subtotal : null;
+    const lowerBoundDurationMs = timingProvenance === 'lower_bound' && Number.isSafeInteger(subtotal) ? subtotal : null;
 
-    const safeToolMs = toolGapMs ?? 0;
-    const rawTimelineTotal = (activeCallDurationMs ?? lowerBoundDurationMs ?? 0) + safeToolMs;
-    const validTimelineMs = Number.isSafeInteger(rawTimelineTotal) && rawTimelineTotal > 0 ? rawTimelineTotal : 0;
+    // Use one linear scale for all reported stages, including the pre-call gap.
+    // A missing stage contributes no painted length. Active time excludes both gaps.
+    const timeline = (idleMs ?? 0) + subtotal + (toolGapMs ?? 0);
+    const pct = (ms: number | null) => ms && Number.isSafeInteger(timeline) ? ms / timeline * 100 : 0;
 
-    const pctOfTimeline = (durMs: number | null): number => {
-        if (durMs === null || durMs <= 0 || validTimelineMs <= 0) {
-            return 0;
-        }
-        const rawW = (durMs / validTimelineMs) * 88;
-        return Math.max(1.8, rawW);
-    };
-
-    const rawW2 = pctOfTimeline(ttftMs);
-    const rawW3 = pctOfTimeline(thinkingMsEst);
-    const rawW4 = pctOfTimeline(decodeMsEst);
-    const rawW5 = pctOfTimeline(toolGapMs);
-    const sumActiveW = rawW2 + rawW3 + rawW4 + rawW5;
-    const scaleW = sumActiveW > 88 ? (88 / sumActiveW) : 1;
-    const w2 = rawW2 === 0 ? 0 : Number((rawW2 * scaleW).toFixed(2));
-    const w3 = rawW3 === 0 ? 0 : Number((rawW3 * scaleW).toFixed(2));
-    const w4 = rawW4 === 0 ? 0 : Number((rawW4 * scaleW).toFixed(2));
-    const w5 = rawW5 === 0 ? 0 : Number((rawW5 * scaleW).toFixed(2));
-
-    const fmtStageMs = (msVal: number | null): string => {
-        if (msVal === null) {
-            return tBi('Unavailable', '不可用');
-        }
-        return `${(msVal / 1000).toFixed(3)}s (${msVal.toLocaleString()} ms)`;
-    };
-
-    const idleDisp = idleMs === null
-        ? (isConcurrentOverlap
-            ? tBi('Unavailable (concurrent_overlap)', '不可用 (并发重叠)')
-            : tBi('Unavailable', '不可用'))
-        : fmtStageMs(idleMs);
+    const fmtStageMs = (ms: number | null) => ms === null
+        ? tBi('Unavailable', '不可用') : `${(ms / 1000).toFixed(3)}s (${ms.toLocaleString()} ms)`;
 
     const cacheEligible = isRequestCacheEligible(row, nt);
-    const hitStr = cacheEligible
-        ? (formatEndpointPreservingPct(nt.cacheRead, nt.totalPrompt, 2) ?? tBi('Unreported', '未上报'))
-        : tBi('Unreported', '未上报');
+    const hitStr = cacheEligible ? formatEndpointPreservingPct(nt.cacheRead, nt.totalPrompt, 2)! : tBi('Unreported', '未上报');
     const costInfo = resolveRequestRowCost(row, options?.tariffs);
     const hasPricePair = costInfo.costWithCacheUsd !== null
         && costInfo.costWithoutCacheUsd !== null
@@ -616,94 +613,76 @@ export function computeRequestWaterfall(
     }
 
     const stage1Detail = !cacheEligible
-        ? tBi('Cache telemetry unreported for this call', '该次调用未上报缓存复用统计')
+        ? tBi('Cache data unavailable', '缺少缓存记录')
         : (nt.totalWrite > 0 && nt.cacheRead === 0)
             ? `${cacheFinancialNote || tBi('Cache write warm-up', '缓存写入预热')} (${formatCompactTokens(nt.totalWrite)})`
             : `${tBi('Reused', '上文复用')} ${hitStr} (${formatCompactTokens(nt.cacheRead)} / ${tBi('new', '新增')} ${formatCompactTokens(nt.inNew)})${cacheFinancialNote ? ` · ${cacheFinancialNote}` : ''}`;
 
     const unit = formatSpeedUnitLabel(reg);
-    const toolsText = privacyMasked
+    const toolsText = row.source === 'history' ? '—' : privacyMasked
         ? tBi('[Masked]', '[已打码]')
         : ((row.toolNames && row.toolNames.length > 0) ? row.toolNames.join(', ') : tBi('None', '无'));
 
-    const stages: WaterfallStageBreakdown[] = [
+    let start = 0;
+    const stages: WaterfallStageBreakdown[] = ([
         {
-            stageIndex: 1,
             key: 'idle_cache',
-            label: regCopy(reg, '1. Pre-Call Pause & Cache Reuse', '1. Idle Gap & Cache State', '1. 提问前停顿与缓存复用', '1. Idle Gap & Cache State'),
+            label: regCopy(reg, 'Pause and cache reuse', 'Idle gap & cache', '请求前停顿与缓存复用', 'Idle gap & cache'),
             durationMs: idleMs,
-            durationText: idleDisp,
-            barStartPct: 0,
-            barWidthPct: idleMs !== null && idleMs > 0 ? 10 : 0,
-            colorCss: (!cacheEligible || nt.cacheRead === 0) ? 'var(--ed-warn)' : 'var(--ed-good)',
+            colorCss: !cacheEligible ? 'var(--ed-unknown)' : nt.cacheRead ? 'var(--ed-good)' : 'var(--ed-warn)',
             detailText: stage1Detail,
-            provenanceBadge: tBi('Exact', '精确'),
-            isSolidNode: true,
             gapUnavailableReason,
         },
         {
-            stageIndex: 2,
             key: 'ttft',
-            label: regCopy(reg, '2. First-Token Wait', '2. TTFT', '2. 等待首字响应', '2. TTFT (首字延迟)'),
+            label: regCopy(reg, 'Wait for first output', 'TTFT', '等待首次输出', 'TTFT (首字延迟)'),
             durationMs: ttftMs,
-            durationText: fmtStageMs(ttftMs),
-            barStartPct: 12,
-            barWidthPct: w2,
-            colorCss: ttftMs !== null && ttftMs >= 4000 ? 'var(--ed-warn)' : 'var(--c1)',
+            colorCss: isSlowWait(ttftMs) ? 'var(--ed-warn)' : 'var(--ed-bar)',
             detailText: ttftMs === null
-                ? tBi('First-token timestamp missing or invalid; omitted from timing bars', '首字等待时间戳缺失或非法，不作为有效耗时展示')
-                : tBi('Measured time from request dispatch to first streamed token', '发出请求到首个响应词元到达的真实等待时长'),
-            provenanceBadge: tBi('Exact', '精确'),
-            isSolidNode: true,
-            gapUnavailableReason: null,
+                ? tBi('No timing recorded', '缺少计时')
+                : tBi('From sending the request to the first output', '从发出请求到首次输出'),
         },
         {
-            stageIndex: 3,
             key: 'thinking_est',
-            label: regCopy(reg, '3. Internal Thinking (~Est.)', '3. Thinking (~Proportional Est.)', '3. 内部思考推演 (~估算)', '3. Thinking (~按词元占比估算)'),
+            label: regCopy(reg, 'Thinking (est.)', 'Thinking (proportional)', '思考（估算）', 'Thinking（按词元估算）'),
             durationMs: thinkingMsEst,
-            durationText: fmtStageMs(thinkingMsEst),
-            barStartPct: Number((12 + w2).toFixed(2)),
-            barWidthPct: w3,
-            colorCss: 'var(--c7)',
+            colorCss: 'var(--c3)',
             detailText: thinkingMsEst === null
-                ? tBi('Streaming duration invalid or unavailable; thinking split omitted', '流式总时长非法或缺失，无法估算思考分段')
-                : `${nt.thinking.toLocaleString()} ${tBi('thinking tokens (conserved split of stream time)', '思考词元（与正文共享流式总时长）')}`,
+                ? tBi('No output timing', '缺少输出时长')
+                : `${nt.thinking.toLocaleString()} ${tBi('thinking tokens (time split by token share)', '个思考词元，按词元占比分摊输出时长')}`,
             provenanceBadge: tBi('~Est. split', '~比例估算'),
             isSolidNode: false,
-            gapUnavailableReason: null,
         },
         {
-            stageIndex: 4,
             key: 'decode_est',
-            label: regCopy(reg, '4. Streaming Reply (~Est.)', '4. Streaming Decode (~Est.)', '4. 持续输出正文 (~估算)', '4. Streaming Decode (~估算)'),
+            label: regCopy(reg, 'Reply (est.)', 'Decode (est.)', '正文输出（估算）', 'Decode（估算）'),
             durationMs: decodeMsEst,
-            durationText: fmtStageMs(decodeMsEst),
-            barStartPct: Number((12 + w2 + w3).toFixed(2)),
-            barWidthPct: w4,
             colorCss: 'var(--c2)',
             detailText: decodeMsEst === null
-                ? tBi('Streaming duration invalid or unavailable; decode speed omitted', '流式总时长非法或缺失，生成速度不可用')
+                ? tBi('No output timing', '缺少输出时长')
                 : `${effectiveOutputTotal.toLocaleString()} ${tBi('output tokens', '输出词元')} · ${decodeSpeedTokPerSec !== null ? `${decodeSpeedTokPerSec.toFixed(1)} ${unit}` : '—'}`,
             provenanceBadge: tBi('~Est. split', '~比例估算'),
-            isSolidNode: true,
-            gapUnavailableReason: null,
         },
         {
-            stageIndex: 5,
             key: 'tool_gap_est',
-            label: regCopy(reg, '5. Local Tool Execution Gap (~Est.)', '5. Tool Execution Gap (~Est.)', '5. 本地工具执行间隔 (~估算)', '5. Local Tool Gap (~日志差值估算)'),
+            label: regCopy(reg, 'Tool gap (est.)', 'Tool gap (est.)', '工具调用间隔（估算）', 'Tool gap（日志估算）'),
             durationMs: toolGapMs,
-            durationText: fmtStageMs(toolGapMs),
-            barStartPct: Number((12 + w2 + w3 + w4).toFixed(2)),
-            barWidthPct: w5,
             colorCss: 'var(--c5)',
             detailText: `${tBi('Tools: ', '调用工具：')}${toolsText}`,
             provenanceBadge: tBi('~Transcript gap est.', '~本地日志估算'),
             isSolidNode: false,
-            gapUnavailableReason: null,
         },
-    ];
+    ] as const).map((stage, i) => {
+        const barStartPct = start;
+        const barWidthPct = pct(stage.durationMs);
+        start += barWidthPct;
+        return {
+            durationText: !i && isConcurrentOverlap
+                ? regCopy(reg, 'Calls overlap', 'concurrent_overlap', '请求有重叠', '并发重叠') : fmtStageMs(stage.durationMs),
+            stageIndex: (i + 1) as WaterfallStageBreakdown['stageIndex'], barStartPct, barWidthPct, isSolidNode: true,
+            gapUnavailableReason: null, provenanceBadge: tBi('Exact', '精确'), ...stage,
+        };
+    });
 
     return {
         idleMs,
@@ -721,37 +700,171 @@ export function computeRequestWaterfall(
     };
 }
 
-function resolveRowAgeMinutes(row: RequestLedgerRow, nowMs: number): number {
-    if (typeof row.ageMin === 'number' && Number.isFinite(row.ageMin) && row.ageMin >= 0) {
-        return row.ageMin;
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+
+function requestTimestamp(row: RequestLedgerRow, nowMs: number): number | null {
+    const ms = row.timestampMs ?? (row.timestampIso ? Date.parse(row.timestampIso) : NaN);
+    if (Number.isFinite(ms) && ms > 0 && ms <= 8.64e15) { return ms; }
+    if (row.source === 'history') { return null; }
+    return typeof row.ageMin === 'number' && Number.isFinite(row.ageMin) && row.ageMin >= 0
+        && row.ageMin * MINUTE_MS <= nowMs ? Math.round(nowMs - row.ageMin * MINUTE_MS) : null;
+}
+
+function requestTimeLabel(row: RequestLedgerRow): string {
+    if (row.timestampLabel) { return row.timestampLabel; }
+    const ts = requestTimestamp(row, 0);
+    if (!ts) { return row.source === 'history' ? tBi('Undated', '时间未知') : '—'; }
+    return formatFullDateTime(new Date(ts).toISOString(), { escapeInvalid: false });
+}
+
+function localDay(value?: string, end = false): number | null {
+    if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) { return null; }
+    const d = new Date(`${value}T00:00:00`);
+    if (!Number.isFinite(d.getTime()) || d.getDate() !== Number(value.slice(-2))) { return null; }
+    // Move by calendar day, not 24h (DST).
+    if (end) { d.setDate(d.getDate() + 1); }
+    return d.getTime() - (end ? 1 : 0);
+}
+
+function requestBounds(filter: RequestFilterState, nowMs: number): {
+    from: number | null;
+    to: number | null;
+} {
+    const range = filter.timeRange ?? 'all';
+    let from: number | null = null;
+    let to: number | null = null;
+    if (range === 'custom') {
+        from = localDay(filter.customFrom);
+        to = localDay(filter.customTo, true);
+    } else if (range !== 'all') {
+        const d = new Date(nowMs);
+        from = range === '1h' ? nowMs - 60 * MINUTE_MS : range === '24h' ? nowMs - DAY_MS
+            : new Date(d.getFullYear(), d.getMonth(), d.getDate() - ({ today: 0, '7d': 6, '30d': 29, '90d': 89 })[range]).getTime();
+        to = nowMs;
     }
-    const ts = typeof row.timestampMs === 'number' && Number.isFinite(row.timestampMs)
-        ? row.timestampMs
-        : (row.timestampIso ? Date.parse(row.timestampIso) : Number.NaN);
-    if (Number.isFinite(ts) && ts > 0) {
-        return Math.max(0, (nowMs - ts) / 60_000);
+    if (filter.bucket) {
+        from = Math.max(from ?? -Infinity, filter.bucket.fromMs);
+        to = Math.min(to ?? Infinity, filter.bucket.toMs);
     }
-    return 0;
+    return { from, to };
 }
 
 export function resolveSessionOpaqueHandle(row: RequestLedgerRow, sessionHandleMap?: ReadonlyMap<string, string>): string {
-    if (row.sessionHandle && row.sessionHandle.trim()) {
-        return row.sessionHandle.trim();
-    }
-    if (row.sessionId && sessionHandleMap?.has(row.sessionId)) {
-        return sessionHandleMap.get(row.sessionId)!;
-    }
-    return row.sessionId ? `s:${row.sessionId}` : 's:0';
+    return row.display?.sessionHandle || row.sessionHandle?.trim() || (row.sessionId && sessionHandleMap?.get(row.sessionId)) || 's:0';
 }
 
 export function resolveWorkspaceOpaqueHandle(row: RequestLedgerRow, wsHandleMap?: ReadonlyMap<string, string>): string {
-    if (row.workspaceHandle && row.workspaceHandle.trim()) {
-        return row.workspaceHandle.trim();
+    return row.display?.workspaceHandle || row.workspaceHandle?.trim() || (row.workspace && wsHandleMap?.get(row.workspace)) || 'w:0';
+}
+
+function sessionLabel(row: RequestLedgerRow, masked: boolean): string {
+    if (row.display?.sessionLabel) { return row.display.sessionLabel; }
+    if (!masked && (row.sessionTitle?.trim() || row.sessionAlias?.trim())) {
+        return row.sessionTitle?.trim() || row.sessionAlias!.trim();
     }
-    if (row.workspace && wsHandleMap?.has(row.workspace)) {
-        return wsHandleMap.get(row.workspace)!;
+    const handle = resolveSessionOpaqueHandle(row);
+    const suffix = handle === 's:0' ? '' : ` #${handle.slice(2, 8)}`;
+    return `${getLanguage() === 'zh' ? '会话' : 'Session'}${suffix}`;
+}
+
+function workspaceLabel(row: RequestLedgerRow, masked: boolean): string {
+    if (row.display?.workspaceLabel) { return row.display.workspaceLabel; }
+    const handle = resolveWorkspaceOpaqueHandle(row);
+    if (masked && handle !== 'w:0') {
+        return `${tBi('Project', '项目')} #${handle.slice(2, 8)}`;
     }
-    return row.workspace ? `w:${row.workspace}` : 'w:0';
+    if (!row.workspace || masked) { return tBi('No project', '无项目'); }
+    const path = row.workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || row.workspace;
+    try { return decodeURIComponent(path); } catch { return path; }
+}
+
+/** Normalize option keys once, before filtering. A filtered subset must never renumber a
+ * session or project. The host supplies opaque handles; local test/legacy rows may lack them. */
+export function prepareRequestLedgerRows(rows: readonly RequestLedgerRow[], masked: boolean): readonly RequestLedgerRow[] {
+    const sessions = new Map<string, string>();
+    const projects = new Map<string, string>();
+    const used = new Set<string>();
+    for (const r of rows) {
+        if (r.sessionHandle) {
+            used.add(r.sessionHandle);
+            if (r.sessionId) { sessions.set(r.sessionId, r.sessionHandle); }
+        }
+        if (r.workspaceHandle) {
+            used.add(r.workspaceHandle);
+            if (r.workspace) { projects.set(r.workspace, r.workspaceHandle); }
+        }
+    }
+    const handle = (map: Map<string, string>, prefix: string, raw?: string): string => {
+        if (!raw) { return `${prefix}:0`; }
+        const prev = map.get(raw);
+        if (prev) { return prev; }
+        let i = map.size + 1;
+        while (used.has(`${prefix}:${i}`)) { i++; }
+        const value = `${prefix}:${i}`;
+        map.set(raw, value);
+        used.add(value);
+        return value;
+    };
+    return rows.map(r => {
+        const sessionHandle = r.display?.sessionHandle || r.sessionHandle || handle(sessions, 's', r.sessionId);
+        const workspaceHandle = r.display?.workspaceHandle || r.workspaceHandle || handle(projects, 'w', r.workspace);
+        if (masked) {
+            // Neither a text search nor any export should be able to recover hidden strings.
+            const toolCategory = r.toolCategory || (r.toolNames?.length
+                ? classifyRequestToolCategory(undefined, r.toolNames) : undefined);
+            const alias = sessionLabel({ ...r, display: undefined, sessionHandle }, true);
+            return {
+                ...r, sessionHandle, workspaceHandle, sessionId: sessionHandle,
+                sessionTitle: alias, sessionAlias: alias, workspace: workspaceHandle === 'w:0'
+                    ? undefined : `<workspace-${workspaceHandle.replace(/^w:/, '')}>`,
+                toolNames: undefined, toolCategory, branchId: undefined,
+            };
+        }
+        return r.sessionHandle === sessionHandle && r.workspaceHandle === workspaceHandle
+            ? r : { ...r, sessionHandle, workspaceHandle };
+    });
+}
+
+function requestToolKey(row: RequestLedgerRow): string {
+    return row.toolCategory || row.toolNames?.length
+        ? classifyRequestToolCategory(row.toolCategory, row.toolNames) : 'none';
+}
+
+function deltaValue(row: RequestLedgerRow): number | null {
+    return typeof row.contextDeltaTokens === 'number' && Number.isFinite(row.contextDeltaTokens)
+        ? row.contextDeltaTokens : null;
+}
+
+function deltaText(value: number | null): string {
+    return value === null ? '—' : `≈${value > 0 ? '+' : value < 0 ? '−' : ''}${formatCompactTokens(Math.abs(value))}`;
+}
+
+export function requestStatus(row: RequestLedgerRow) {
+    if (row.source === 'history') { return row.status ?? 'unknown'; }
+    return row.status === 'failed' ? 'failed' : row.status === 'retried' || (row.retries ?? 0) > 0 ? 'retried' : 'ok';
+}
+
+function isSlowWait(ms: number | null): boolean {
+    return ms !== null && ms > 4000;
+}
+
+function failedOrRetried(row: RequestLedgerRow): boolean {
+    const status = requestStatus(row);
+    return status === 'failed' || status === 'retried' || (row.retries ?? 0) > 0;
+}
+
+function matchesStatus(row: RequestLedgerRow, status: RequestStatusFilter): boolean {
+    if (status === 'all') { return true; }
+    if (status === 'compact') { return Boolean(row.compacted); }
+    if (status === 'ok' || status === 'retried' || status === 'failed') { return requestStatus(row) === status; }
+    const retry = failedOrRetried(row);
+    if (status === 'retry') { return retry; }
+    const slow = isSlowWait(sanitizeDurationMs(row.ttftSeconds));
+    if (status === 'slow') { return slow; }
+    const nt = normalizeRequestTokens(row);
+    const miss = isRequestCacheEligible(row, nt) && nt.cacheRead === 0;
+    return status === 'miss' ? miss : retry || slow || miss;
 }
 
 export function filterAndSortRequests(
@@ -759,151 +872,59 @@ export function filterAndSortRequests(
     filter: RequestFilterState = {},
     tariffs?: Readonly<Record<string, RequestModelTariff | null>>,
 ): RequestLedgerRow[] {
-    const nowMs = typeof filter.nowMs === 'number' && Number.isFinite(filter.nowMs) ? filter.nowMs : Date.now();
-    const timeRange: RequestTimeRange = filter.timeRange ?? 'all';
-    const sourceFilter = filter.sourceFilter ?? 'all';
-    const workspaceFilter = filter.workspaceFilter ?? 'all';
-    const sessionFilter = filter.sessionFilter ?? 'all';
-    const modelFilter = filter.modelFilter ?? 'all';
-    const statusFilter: RequestStatusFilter = filter.statusFilter ?? 'all';
-    const lentFilter = filter.lentFilter ?? null;
-    const query = (filter.searchQuery ?? '').trim().toLowerCase();
-
-    const todayStartMs = (() => {
-        const d = new Date(nowMs);
-        return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    })();
-    const todayMaxAgeMin = Math.max(1, (nowMs - todayStartMs) / 60_000);
-    const customStartMs = filter.customFrom && /^\d{4}-\d{2}-\d{2}$/.test(filter.customFrom)
-        ? Date.parse(`${filter.customFrom}T00:00:00`)
-        : null;
-    const customEndMs = filter.customTo && /^\d{4}-\d{2}-\d{2}$/.test(filter.customTo)
-        ? Date.parse(`${filter.customTo}T23:59:59.999`)
-        : null;
-
-    const sessionIds = Array.from(new Set(rows.map((r) => r.sessionId).filter((s): s is string => Boolean(s))));
-    const sessionHandleMap = new Map(sessionIds.map((id, idx) => [id, `s:${idx + 1}`]));
-    const workspaces = Array.from(new Set(rows.map((r) => r.workspace).filter((w): w is string => Boolean(w))));
-    const wsHandleMap = new Map(workspaces.map((w, idx) => [w, `w:${idx + 1}`]));
-
-    const matched = rows.filter((row) => {
-        const ageMin = resolveRowAgeMinutes(row, nowMs);
-        if (timeRange === '1h' && ageMin > 60) { return false; }
-        if (timeRange === 'today' && ageMin > todayMaxAgeMin) { return false; }
-        if (timeRange === '24h' && ageMin > 1440) { return false; }
-        if (timeRange === '7d' && ageMin > 10_080) { return false; }
-        if (timeRange === '30d' && ageMin > 43_200) { return false; }
-        if (timeRange === '90d' && ageMin > 129_600) { return false; }
-        if (timeRange === 'custom') {
-            const rowTs = typeof row.timestampMs === 'number' && Number.isFinite(row.timestampMs)
-                ? row.timestampMs
-                : (row.timestampIso ? Date.parse(row.timestampIso) : (nowMs - ageMin * 60_000));
-            if (customStartMs !== null && Number.isFinite(customStartMs) && rowTs < customStartMs) { return false; }
-            if (customEndMs !== null && Number.isFinite(customEndMs) && rowTs > customEndMs) { return false; }
+    const now = typeof filter.nowMs === 'number' && Number.isFinite(filter.nowMs) ? filter.nowMs : Date.now();
+    const { from, to } = requestBounds(filter, now);
+    const query = filter.searchQuery?.trim().toLocaleLowerCase() || '';
+    const { sourceFilter, workspaceFilter, sessionFilter, modelFilter, lentFilter } = filter;
+    const byResponse = modelFilter && modelFilter !== 'all' && !rows.some(r => r.model === modelFilter);
+    const normalized = rows.some(r => !r.sessionHandle || !r.workspaceHandle) ? prepareRequestLedgerRows(rows, false) : rows;
+    const matched = normalized.filter(row => {
+        if (from !== null || to !== null || (row.source === 'history' && filter.timeRange === 'custom')) {
+            const ts = requestTimestamp(row, now);
+            if (ts === null || (from !== null && ts < from) || (to !== null && ts > to)) { return false; }
         }
-
-        if (sourceFilter !== 'all' && (row.source ?? 'app') !== sourceFilter) {
-            return false;
-        }
-        if (workspaceFilter !== 'all') {
-            const wsHandle = resolveWorkspaceOpaqueHandle(row, wsHandleMap);
-            if (wsHandle !== workspaceFilter && row.workspace !== workspaceFilter) {
-                return false;
-            }
-        }
-        if (sessionFilter !== 'all') {
-            const sHandle = resolveSessionOpaqueHandle(row, sessionHandleMap);
-            if (sHandle !== sessionFilter && row.sessionId !== sessionFilter) {
-                return false;
-            }
-        }
-        if (modelFilter !== 'all' && row.model !== modelFilter && row.responseModel !== modelFilter) {
-            return false;
-        }
-
-        const nt = normalizeRequestTokens(row);
-        const cacheEligible = isRequestCacheEligible(row, nt);
-        const isMiss = cacheEligible && nt.cacheRead === 0;
-        const ttftMs = sanitizeDurationMs(row.ttftSeconds);
-        const isSlow = ttftMs !== null && ttftMs > 4000;
-        const isRetryOrFail = row.status === 'failed' || row.status === 'retried' || (row.retries ?? 0) > 0;
-        const isCompact = Boolean(row.compacted);
-        const isAnomaly = isMiss || isSlow || isRetryOrFail;
-
-        if (statusFilter === 'anomaly' && !isAnomaly) { return false; }
-        if (statusFilter === 'miss' && !isMiss) { return false; }
-        if (statusFilter === 'slow' && !isSlow) { return false; }
-        if (statusFilter === 'retry' && !isRetryOrFail) { return false; }
-        if (statusFilter === 'compact' && !isCompact) { return false; }
-
+        if (sourceFilter && sourceFilter !== 'all' && row.source !== sourceFilter) { return false; }
+        if (workspaceFilter && workspaceFilter !== 'all' && row.workspaceHandle !== workspaceFilter && row.workspace !== workspaceFilter) { return false; }
+        if (sessionFilter && sessionFilter !== 'all' && row.sessionHandle !== sessionFilter && row.sessionId !== sessionFilter) { return false; }
+        if (modelFilter && modelFilter !== 'all' && row.model !== modelFilter && (!byResponse || row.responseModel !== modelFilter)) { return false; }
+        if (!matchesStatus(row, filter.statusFilter ?? 'all')) { return false; }
         if (lentFilter) {
-            if (lentFilter.dim === 'model' && row.model !== lentFilter.value && row.responseModel !== lentFilter.value) {
-                return false;
-            }
-            if (lentFilter.dim === 'agent') {
-                const sHandle = resolveSessionOpaqueHandle(row, sessionHandleMap);
-                if (sHandle !== lentFilter.value && row.sessionId !== lentFilter.value) {
-                    return false;
-                }
-            }
-            if (lentFilter.dim === 'tool') {
-                const cat = classifyRequestToolCategory(row.toolCategory, row.toolNames);
-                if (cat !== lentFilter.value) {
-                    return false;
-                }
-            }
+            const { dim, value } = lentFilter;
+            if (dim === 'model' && row.model !== value) { return false; }
+            if (dim === 'agent' && row.sessionHandle !== value && row.sessionId !== value) { return false; }
+            if (dim === 'workspace' && row.workspaceHandle !== value) { return false; }
+            if (dim === 'tool' && requestToolKey(row) !== value) { return false; }
         }
-
-        if (query) {
-            const hay = [
-                row.id,
-                row.model,
-                row.responseModel ?? '',
-                row.sessionTitle ?? '',
-                row.sessionAlias ?? '',
-                row.workspace ?? '',
-                ...(row.toolNames ?? []),
-            ].join(' ').toLowerCase();
-            if (!hay.includes(query)) {
-                return false;
-            }
-        }
-        return true;
+        if (!query) { return true; }
+        // History is searchable only by the projected labels and public call metadata.
+        const fields = row.source === 'history'
+            ? [row.display?.sessionLabel, row.display?.workspaceAttributed ? row.display.workspaceLabel : '']
+            : [sessionLabel(row, false), row.sessionAlias, row.workspace, workspaceLabel(row, false),
+                row.errorCode, ...(row.toolNames ?? [])];
+        return [row.id, row.model, row.responseModel, row.source, ...fields].join(' ').toLocaleLowerCase().includes(query);
     });
 
-    const sortCol: RequestSortColumn = filter.sortCol ?? 'time';
-    const sortDir: RequestSortDirection = filter.sortDir ?? 'desc';
-    const mult = sortDir === 'asc' ? 1 : -1;
-
-    return matched.slice().sort((a, b) => {
-        if (sortCol === 'tokens') {
-            return (normalizeRequestTokens(a).wholeTokens - normalizeRequestTokens(b).wholeTokens) * mult;
+    const dir = filter.sortDir === 'asc' ? 1 : -1;
+    const value = (row: RequestLedgerRow): number | string | null => {
+        switch (filter.sortCol ?? 'time') {
+            case 'time': return requestTimestamp(row, now);
+            case 'tokens': return normalizeRequestTokens(row).wholeTokens;
+            case 'ttft': return sanitizeDurationMs(row.ttftSeconds);
+            case 'speed': return requestSpeed(row);
+            case 'delta': return deltaValue(row);
+            case 'cost': return resolveRequestRowCost(row, tariffs).costWithCacheUsd;
+            case 'cache': return computeRequestCacheSharePct(row);
+            case 'model': return row.model;
+            case 'session': return sessionLabel(row, false);
+            case 'status': return { ok: 0, retried: 1, failed: 2, unknown: null }[requestStatus(row)];
         }
-        if (sortCol === 'ttft') {
-            const ta = sanitizeDurationMs(a.ttftSeconds) ?? -1;
-            const tb = sanitizeDurationMs(b.ttftSeconds) ?? -1;
-            return (ta - tb) * mult;
-        }
-        if (sortCol === 'speed') {
-            const sa = computeRequestWaterfall(a).decodeSpeedTokPerSec ?? -1;
-            const sb = computeRequestWaterfall(b).decodeSpeedTokPerSec ?? -1;
-            return (sa - sb) * mult;
-        }
-        if (sortCol === 'delta') {
-            const da = typeof a.contextDeltaTokens === 'number' && Number.isFinite(a.contextDeltaTokens) ? a.contextDeltaTokens : 0;
-            const db = typeof b.contextDeltaTokens === 'number' && Number.isFinite(b.contextDeltaTokens) ? b.contextDeltaTokens : 0;
-            return (da - db) * mult;
-        }
-        if (sortCol === 'cost') {
-            const ca = resolveRequestRowCost(a, tariffs).costWithCacheUsd ?? -1;
-            const cb = resolveRequestRowCost(b, tariffs).costWithCacheUsd ?? -1;
-            return (ca - cb) * mult;
-        }
-        // Default 'time': lower ageMin = newer = higher timestamp
-        const ageA = resolveRowAgeMinutes(a, nowMs);
-        const ageB = resolveRowAgeMinutes(b, nowMs);
-        return (ageB - ageA) * mult;
-    });
+    };
+    // Compute each sort key once. Keep unknowns at the end in either direction.
+    return matched.map(row => ({ row, key: value(row) })).sort(({ key: a }, { key: b }) => {
+        if (a === b) { return 0; }
+        if (a === null || b === null) { return a === null ? 1 : -1; }
+        return dir * (typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b)));
+    }).map(item => item.row);
 }
 
 export function summarizeFilteredRequests(
@@ -911,37 +932,6 @@ export function summarizeFilteredRequests(
     totalAvailableCount = filtered.length,
     tariffs?: Readonly<Record<string, RequestModelTariff | null>>,
 ): FilteredRequestsSummary {
-    if (filtered.length === 0) {
-        return {
-            count: 0,
-            totalAvailableCount,
-            totalTok: 0,
-            inNewTok: 0,
-            outTok: 0,
-            cacheReadTok: 0,
-            cacheWriteTok: 0,
-            failCount: 0,
-            retryCount: 0,
-            missCount: 0,
-            anomalyCount: 0,
-            orchCount: 0,
-            orchTok: 0,
-            orchGroups: [],
-            pricedSpendUsd: 0,
-            uncachedListSpendUsd: 0,
-            pricedCount: 0,
-            unpricedCount: 0,
-            priceableUnpricedModels: [],
-            noEvidenceCount: 0,
-            noEvidenceOnly: false,
-            netSavePct: null,
-            reusePct: null,
-            reuseDisplay: '—',
-            medSpeed: null,
-            medTtftSec: null,
-        };
-    }
-
     let totalTok = 0;
     let inNewTok = 0;
     let outTok = 0;
@@ -950,6 +940,8 @@ export function summarizeFilteredRequests(
     let failCount = 0;
     let retryCount = 0;
     let missCount = 0;
+    let slowCount = 0;
+    let unknownCount = 0;
     let anomalyCount = 0;
     let orchCount = 0;
     let orchTok = 0;
@@ -975,10 +967,10 @@ export function summarizeFilteredRequests(
         cacheReadTok += nt.cacheRead;
         cacheWriteTok += nt.totalWrite;
 
-        const isFail = row.status === 'failed';
-        const isRetry = row.status === 'retried' || (!isFail && (row.retries ?? 0) > 0);
-        if (isFail) { failCount += 1; }
-        if (isRetry) { retryCount += 1; }
+        const status = requestStatus(row);
+        if (status === 'failed') { failCount++; }
+        if (status === 'retried') { retryCount++; }
+        if (status === 'unknown') { unknownCount++; }
 
         const cacheEligible = isRequestCacheEligible(row, nt);
         const isMiss = cacheEligible && nt.cacheRead === 0;
@@ -989,18 +981,17 @@ export function summarizeFilteredRequests(
         }
 
         const ttftMs = sanitizeDurationMs(row.ttftSeconds);
-        const isSlow = ttftMs !== null && ttftMs > 4000;
+        const isSlow = isSlowWait(ttftMs);
+        if (isSlow) { slowCount++; }
         if (ttftMs !== null) {
             ttftsSec.push(ttftMs / 1000);
         }
-        if (isFail || isRetry || isMiss || isSlow) {
+        if (isSlow || isMiss || failedOrRetried(row)) {
             anomalyCount += 1;
         }
 
-        const wf = computeRequestWaterfall(row, { tariffs });
-        if (wf.decodeSpeedTokPerSec !== null) {
-            speeds.push(wf.decodeSpeedTokPerSec);
-        }
+        const speed = requestSpeed(row, nt);
+        if (speed !== null) { speeds.push(speed); }
 
         if (row.isOrchestrator) {
             orchCount += 1;
@@ -1027,8 +1018,8 @@ export function summarizeFilteredRequests(
     }
 
     const noEvidenceOnly = pricedCount === 0 && unpricedCount === 0 && noEvidenceCount > 0;
-    const pricedSpendUsd = pricedCount > 0 ? sumCostWithCache : null;
-    const uncachedListSpendUsd = pricedCount > 0 ? sumCostWithoutCache : null;
+    const pricedSpendUsd = pricedCount || !filtered.length ? sumCostWithCache : null;
+    const uncachedListSpendUsd = pricedCount || !filtered.length ? sumCostWithoutCache : null;
 
     let netSavePct: number | null = null;
     if (pricedCount > 0 && sumCostWithoutCache > 1e-12 && (cacheReadTok > 0 || cacheWriteTok > 0)) {
@@ -1060,7 +1051,7 @@ export function summarizeFilteredRequests(
         cacheWriteTok,
         failCount,
         retryCount,
-        missCount,
+        missCount, slowCount, unknownCount, ttftCount: ttftsSec.length,
         anomalyCount,
         orchCount,
         orchTok,
@@ -1075,293 +1066,337 @@ export function summarizeFilteredRequests(
         netSavePct,
         reusePct,
         reuseDisplay: reuseDisp,
+        speedSampleCount: speeds.length,
         medSpeed: computeMedianNumber(speeds),
         medTtftSec: computeMedianNumber(ttftsSec),
     };
 }
 
-/**
- * Render the 7-metric Bar / Fritsch-Carlson Monotone Line SVG chart for Tab 2 `Requests`.
- * Enforces bar width `<= 30 CSS px` (`bw <= 24`), post-stroke clear gap `>= 1px` (`stepGap = 3.4`, `stroke = 0.8`),
- * overall median neutral bar + per-series horizontal ticks on non-additive metrics, and `0.15` primary line wash.
- */
-export function buildRequestsChartSvg(
-    filtered: readonly RequestLedgerRow[],
-    options?: {
-        hostWidthPx?: number | null;
-        metric?: RequestMetricMode;
-        chartStyle?: RequestChartStyle;
-        timeRange?: RequestTimeRange;
-        usePatterns?: boolean;
-        currency?: CurrencyInput;
-        tariffs?: Readonly<Record<string, RequestModelTariff | null>>;
-        nowMs?: number;
-    },
+type RequestChartOptions = Pick<RequestsTabRenderOptions,
+    'metric' | 'chartStyle' | 'usePatterns' | 'currency' | 'tariffs' | 'copyRegister' | 'emptySessionState' | 'modelOrder' | 'parentBucket'> & RequestFilterState & {
+    readonly hostWidthPx?: number | null;
+};
+
+function metricLabel(metric: RequestMetricMode, reg: CopyRegisterMode = 'plain'): string {
+    switch (metric) {
+        case 'tokens': return regCopy(reg, 'Tokens', 'Tokens', '词元', 'Tokens');
+        case 'cost': return tBi('Est. cost', '估算费用');
+        case 'requests': return tBi('Requests', '请求数');
+        case 'speed': return tBi('Speed', '速度');
+        case 'ttft': return regCopy(reg, 'First output', 'TTFT', '首次输出', 'TTFT');
+        case 'ctxDelta': return regCopy(reg, 'Context change (est.)', 'Est. ctx Δ', '上下文变化估算', '上下文 Δ 估算');
+        case 'cache': return tBi('Cache reuse', '缓存复用');
+    }
+}
+
+function isMedian(metric: RequestMetricMode): boolean {
+    return metric === 'speed' || metric === 'ttft' || metric === 'cache' || metric === 'ctxDelta';
+}
+
+function metricValue(
+    rows: readonly RequestLedgerRow[], metric: RequestMetricMode, tariffs?: RequestsTabRenderOptions['tariffs'],
+): number | null {
+    if (!rows.length) { return null; }
+    if (metric === 'requests') { return rows.length; }
+    if (metric === 'tokens') { return rows.reduce((n, r) => n + normalizeRequestTokens(r).wholeTokens, 0); }
+    if (metric === 'cost') {
+        let subtotal: number | null = null;
+        for (const r of rows) {
+            const cost = resolveRequestRowCost(r, tariffs).costWithCacheUsd;
+            if (cost !== null) { subtotal = (subtotal ?? 0) + cost; }
+        }
+        return subtotal;
+    }
+    const values: number[] = [];
+    for (const r of rows) {
+        const value = metricSample(r, metric);
+        if (value !== null) { values.push(value); }
+    }
+    return computeMedianNumber(values);
+}
+
+function metricSample(r: RequestLedgerRow, metric: RequestMetricMode): number | null {
+    if (metric === 'speed') { return requestSpeed(r); }
+    if (metric === 'ctxDelta') { return deltaValue(r); }
+    if (metric === 'cache') { return computeRequestCacheSharePct(r); }
+    const ms = sanitizeDurationMs(r.ttftSeconds);
+    return ms === null ? null : ms / 1000;
+}
+
+function metricDisplay(
+    value: number | null, metric: RequestMetricMode, currency?: CurrencyInput, precise = false,
 ): string {
-    const metric: RequestMetricMode = options?.metric ?? 'tokens';
-    const chartStyle: RequestChartStyle = options?.chartStyle ?? 'bar';
-    const usePatterns = Boolean(options?.usePatterns);
-    const W = Math.round(Math.max(272, Math.min(860, options?.hostWidthPx || 620)));
-    const H = 176;
-    const padR = 14;
-    const padT = 16;
-    const padB = 26;
-
-    if (!filtered || filtered.length === 0) {
-        const emptyPadL = metric === 'cost' ? 64 : 46;
-        const emptyPlotW = Math.max(100, W - emptyPadL - padR);
-        const emptyPlotH = H - padT - padB;
-        return `<svg viewBox="0 0 ${W} ${H}" class="req-chart-svg" role="img" aria-label="${esc(tBi('No matching request data for current filter', '当前筛选无匹配请求数据'))}"><rect x="${emptyPadL}" y="${padT}" width="${emptyPlotW}" height="${emptyPlotH}" rx="4" fill="var(--ed-surface)" stroke="var(--ed-border)" stroke-dasharray="3 3"></rect><text x="${(emptyPadL + emptyPlotW / 2).toFixed(1)}" y="${(padT + emptyPlotH / 2 + 4).toFixed(1)}" text-anchor="middle" font-size="12" fill="var(--ed-ink-muted)">${esc(tBi('0 matching requests in current filter', '当前筛选条件下暂无请求记录 (0 条)'))}</text></svg>`;
+    if (value === null) { return '—'; }
+    switch (metric) {
+        case 'requests': return value.toLocaleString();
+        case 'tokens': return precise ? value.toLocaleString() : formatCompactTokens(value);
+        case 'ctxDelta': return precise ? `≈${value.toLocaleString()}` : deltaText(value);
+        case 'ttft': return `${value > 0 && value < 0.01 ? '<0.01' : value.toFixed(value > 4 && value < 4.005 ? 3 : 2)}s`;
+        case 'cache': return `${value.toFixed(2)}%`;
+        case 'speed': return value.toFixed(1);
+        case 'cost': return formatCurrencyAmount(value, currency, { mode: 'call', microStyle: 'precise' });
     }
+}
 
-    const nowMs = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
-    const bucketCount = 7;
-    const ages = filtered.map((r) => resolveRowAgeMinutes(r, nowMs));
-    const maxObservedAge = Math.max(60, ...ages);
-    const timeRange = options?.timeRange ?? 'all';
-    const spanMin = timeRange === '1h' ? 60
-        : timeRange === '24h' || timeRange === 'today' ? 1440
-        : timeRange === '7d' ? 10_080
-        : timeRange === '30d' ? 43_200
-        : timeRange === '90d' ? 129_600
-        : maxObservedAge;
-    const stepMin = Math.max(1, spanMin / bucketCount);
+function byVolume(rows: readonly RequestLedgerRow[]): string[] {
+    const totals = new Map<string, number>();
+    for (const r of rows) { totals.set(r.model, (totals.get(r.model) || 0) + normalizeRequestTokens(r).wholeTokens); }
+    return [...totals.keys()].sort((a, b) => totals.get(b)! - totals.get(a)! || a.localeCompare(b));
+}
 
-    const buckets = Array.from({ length: bucketCount }, (_, b) => {
-        const minAge = (bucketCount - 1 - b) * stepMin;
-        const lbl = b === bucketCount - 1
-            ? tBi('Now', '现在')
-            : spanMin <= 60
-                ? `-${Math.round(minAge)}m`
-                : spanMin <= 1440
-                    ? `-${Math.round(minAge / 60)}h`
-                    : `-${Math.max(1, Math.round(minAge / 1440))}d`;
-        return { lbl, rows: [] as RequestLedgerRow[] };
-    });
-
-    for (const r of filtered) {
-        const age = resolveRowAgeMinutes(r, nowMs);
-        let idx = Math.floor((spanMin - Math.min(spanMin, age)) / Math.max(1e-6, stepMin));
-        idx = Math.max(0, Math.min(bucketCount - 1, idx));
-        buckets[idx].rows.push(r);
+function groupRows(rows: readonly RequestLedgerRow[], key: (row: RequestLedgerRow) => string): Map<string, RequestLedgerRow[]> {
+    const groups = new Map<string, RequestLedgerRow[]>();
+    for (const row of rows) {
+        const k = key(row);
+        const g = groups.get(k);
+        if (g) { g.push(row); } else { groups.set(k, [row]); }
     }
+    return groups;
+}
 
-    const nonAdditive = metric === 'speed' || metric === 'ttft' || metric === 'cache' || metric === 'ctxDelta';
+function timeText(ms: number, span: number, long = false): string {
+    const d = new Date(ms);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const day = `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+    const time = `${pad(d.getHours())}:${pad(d.getMinutes())}` + (span < 10 * MINUTE_MS ? `:${pad(d.getSeconds())}` : '');
+    if (long) { return `${day} ${time}`; }
+    return span >= 2 * DAY_MS ? day : time;
+}
 
-    // Top-7 models by token volume
-    const modelTotals = new Map<string, number>();
-    for (const r of filtered) {
-        modelTotals.set(r.model, (modelTotals.get(r.model) ?? 0) + normalizeRequestTokens(r).wholeTokens);
+function intervalText(from: number, to: number): string {
+    const span = to - from;
+    const start = timeText(from, span, true);
+    const end = timeText(to, span, true);
+    return start === end ? start : `${start} – ${start.slice(0, 5) === end.slice(0, 5) ? end.slice(6) : end}`;
+}
+
+/** Match the chart, legend and ranking to the unfiltered ledger, never the visible rank. */
+function modelColor(name: string, order: readonly string[], rest = false) {
+    return SERIES[rest ? 6 : Math.max(0, order.indexOf(name)) % 7];
+}
+
+interface TimeBucket {
+    from: number;
+    to: number;
+    rows: RequestLedgerRow[];
+    label: string;
+}
+
+/** Use inclusive endpoints, including empty periods. Keep a selected interval intact
+ * when resizing, polling or drilling into a date supplied by Overview. */
+function timeBuckets(rows: readonly RequestLedgerRow[], width: number, opts: RequestChartOptions): TimeBucket[] {
+    const now = opts.nowMs ?? Date.now();
+    const pick = opts.bucket?.selected ? opts.bucket : null;
+    const bucket = pick ? opts.parentBucket : opts.bucket;
+    const bounds = requestBounds({ ...opts, bucket }, now);
+    const dated: { row: RequestLedgerRow; ts: number }[] = [];
+    let first = Infinity, last = -Infinity;
+    for (const row of rows) {
+        const ts = requestTimestamp(row, now);
+        if (ts === null) { continue; }
+        dated.push({ row, ts });
+        first = Math.min(first, ts);
+        last = Math.max(last, ts);
     }
-    const topModels = [...modelTotals.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 7)
-        .map(([m]) => m);
+    if (!dated.length) { return []; }
+    const from = Math.min(first, bounds.from ?? first);
+    const to = Math.max(last, bounds.to ?? last);
+    const span = Math.max(1, to - from + 1);
+    const target = Math.min(16, Math.floor((width - 55) / 38));
+    const starts: number[] = [];
+    const week = opts.timeRange === '7d' && !bucket;
+    const seconds = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800,
+        21600, 43200, 86400, 172800, 604800, 1209600, 2592000].find(s => s * 1000 * target >= span);
+    const step = week ? DAY_MS : seconds ? seconds * 1000 : Math.ceil(span / target);
+    for (let start = from; start <= to;) {
+        if (!pick || start < pick.fromMs || start > pick.toMs) { starts.push(start); }
+        if (week) {
+            const date = new Date(start);
+            start = date.setDate(date.getDate() + 1);
+        } else { start += step; }
+    }
+    if (pick) {
+        starts.push(pick.fromMs);
+        if (pick.toMs < to && !starts.includes(pick.toMs + 1)) { starts.push(pick.toMs + 1); }
+        starts.sort((a, b) => a - b);
+    }
+    const buckets: TimeBucket[] = starts.map((start, i) => ({
+        from: start, to: start === pick?.fromMs ? pick.toMs : i + 1 < starts.length ? starts[i + 1] - 1 : to,
+        label: step >= DAY_MS ? timeText(start, 2 * DAY_MS) : timeText(start, step * 2, span > DAY_MS),
+        rows: [],
+    }));
+    for (const { row, ts } of dated) { buckets.find(b => ts <= b.to)?.rows.push(row); }
+    return buckets;
+}
 
-    const evalBucketMetric = (rows: readonly RequestLedgerRow[]): number | null => {
-        if (rows.length === 0) {
-            return metric === 'cache' ? null : 0;
-        }
-        if (metric === 'tokens') {
-            return rows.reduce((acc, r) => acc + normalizeRequestTokens(r).wholeTokens / 1000, 0);
-        }
-        if (metric === 'cost') {
-            return rows.reduce((acc, r) => acc + (resolveRequestRowCost(r, options?.tariffs).costWithCacheUsd ?? 0), 0);
-        }
-        if (metric === 'requests') {
-            return rows.length;
-        }
-        if (metric === 'speed') {
-            const vals = rows
-                .map((r) => computeRequestWaterfall(r, { tariffs: options?.tariffs }).decodeSpeedTokPerSec)
-                .filter((v): v is number => v !== null && v > 0);
-            return computeMedianNumber(vals) ?? 0;
-        }
-        if (metric === 'ttft') {
-            const vals = rows
-                .map((r) => sanitizeDurationMs(r.ttftSeconds))
-                .filter((v): v is number => v !== null)
-                .map((ms) => ms / 1000);
-            return computeMedianNumber(vals) ?? 0;
-        }
-        if (metric === 'ctxDelta') {
-            const vals = rows
-                .map((r) => (typeof r.contextDeltaTokens === 'number' && Number.isFinite(r.contextDeltaTokens) ? r.contextDeltaTokens / 1000 : null))
-                .filter((v): v is number => v !== null);
-            return computeMedianNumber(vals) ?? 0;
-        }
-        // 'cache'
-        const shares = rows
-            .map((r) => computeRequestCacheSharePct(r))
-            .filter((v): v is number => v !== null);
-        return shares.length > 0 ? computeMedianNumber(shares) : null;
+function chartSeries(models: readonly string[]): Array<{ name: string; rest: boolean }> {
+    const grouped = models.length > SERIES.length;
+    const names = grouped ? models.slice(0, SERIES.length - 1) : models;
+    const series = names.map(name => ({ name, rest: false }));
+    if (grouped) { series.push({ name: tBi('Others', '其他模型'), rest: true }); }
+    return series;
+}
+
+/** Additive bars can show totals or stack all models (including the tail).
+ * Non-additive bars show the overall median with a per-model tick. Missing samples are gaps. */
+export function buildRequestsChartSvg(
+    filtered: readonly RequestLedgerRow[], options: RequestChartOptions = {},
+): string {
+    const metric = options.metric ?? 'tokens';
+    const chartStyle = options.chartStyle ?? 'bar';
+    const W = Math.round(Math.max(260, Math.min(1800, options.hostWidthPx || 700)));
+    const H = W < 440 ? 155 : 190;
+    const left = metric === 'cost' ? 68 : 48;
+    const right = 12;
+    const top = 20;
+    const bottom = H - 24;
+    const label = metricLabel(metric, options.copyRegister);
+    const empty = (msg: string) => {
+        const active = options.bucket;
+        return esc(msg) + (active?.selected
+            ? ` <button type="button" aria-pressed="true" data-req-bucket="0" data-req-count="${filtered.length}" data-req-from="${active.fromMs}" data-req-to="${active.toMs}">${tBiHtml('Clear interval', '撤销时段')}</button>` : '');
     };
-
-    const modelSeries = topModels.map((modelName, idx) => {
-        const pal = MINERAL_SERIES_PALETTE[idx % MINERAL_SERIES_PALETTE.length];
-        return {
-            label: modelName,
-            stroke: pal.stroke,
-            fill: usePatterns ? `url(#${pal.pat})` : pal.stroke,
-            dash: pal.dash,
-            kind: pal.kind,
-            wash: idx === 0,
-            vals: buckets.map((bk) => evalBucketMetric(bk.rows.filter((r) => r.model === modelName))),
-            hasRows: buckets.map((bk) => bk.rows.some((r) => r.model === modelName)),
-        };
-    });
-
-    const overallMed = buckets.map((bk) => evalBucketMetric(bk.rows));
-    const rawVals: Array<number | null> = nonAdditive
-        ? [...modelSeries.flatMap((ms) => ms.vals), ...overallMed]
-        : buckets.map((_, i) => modelSeries.reduce((acc, ms) => acc + (ms.vals[i] ?? 0), 0));
-    const finiteVals = rawVals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-    const minVal = finiteVals.length > 0 ? Math.min(0, ...finiteVals) : 0;
-    const rawPeak = finiteVals.length > 0 ? Math.max(0, ...finiteVals) : (metric === 'cache' ? 100 : 0);
-    const maxVal = metric === 'cache' && finiteVals.length === 0
-        ? 100
-        : (metric === 'cost' && rawPeak > 0 ? rawPeak * 1.14 : Math.max(0.1, rawPeak * 1.14));
-    const span = Math.max(1e-6, maxVal - minVal);
-
-    const tickLabels: string[] = [];
-    let maxTickChars = 0;
-    for (let g = 0; g <= 3; g++) {
-        const gv = maxVal - (span / 3) * g;
-        let lbl: string;
-        if (metric === 'tokens' || metric === 'ctxDelta') {
-            const sign = gv < -0.05 ? '-' : '';
-            const absK = Math.abs(gv);
-            lbl = absK < 0.05 ? '0' : absK >= 1000 ? `${sign}${(absK / 1000).toFixed(1)}M` : `${sign}${absK >= 50 ? Math.round(absK) : absK.toFixed(1)}K`;
-        } else if (metric === 'cost') {
-            lbl = formatCurrencyAmount(Math.abs(gv) < 1e-9 ? 0 : gv, options?.currency, { mode: 'standard' });
-        } else if (metric === 'cache') {
-            lbl = `${Math.round(gv)}%`;
-        } else if (metric === 'ttft') {
-            lbl = `${gv.toFixed(1)}s`;
-        } else {
-            lbl = Math.abs(gv) >= 1000 ? `${(gv / 1000).toFixed(1)}K` : (Math.abs(gv) >= 50 ? String(Math.round(gv)) : gv.toFixed(1));
-        }
-        tickLabels.push(lbl);
-        if (lbl.length > maxTickChars) {
-            maxTickChars = lbl.length;
-        }
+    if (!filtered.length) {
+        return empty(options.emptySessionState ? tBi('No activity yet', '暂无请求趋势') : tBi('No matches', '没有匹配的请求'));
     }
 
-    const padL = metric === 'cost' ? Math.max(64, Math.ceil(maxTickChars * 6.8) + 10) : 46;
-    const plotW = Math.max(120, W - padL - padR);
-    const plotH = H - padT - padB;
-    const yOf = (v: number): number => padT + plotH - ((v - minVal) / span) * plotH;
-    const zeroY = yOf(0);
-    const slotW = plotW / buckets.length;
-    const xOf = (i: number): number => padL + (i + 0.5) * slotW;
-    // Hard cap <= 24 CSS px (strictly <= 30 CSS px contract)
-    const bw = Math.min(24, Math.max(10, Math.floor(slotW * 0.56)));
-
-    let body = '';
-    for (let g = 0; g <= 3; g++) {
-        const gy = padT + (plotH / 3) * g;
-        body += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="var(--ed-border)" stroke-width="1"></line>`;
-        body += `<text x="${padL - 5}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="11.5" fill="var(--ed-ink-muted)" class="tnum">${esc(tickLabels[g])}</text>`;
-    }
-    if (minVal < 0) {
-        body += `<line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${W - padR}" y2="${zeroY.toFixed(1)}" stroke="var(--ed-control-border)" stroke-width="1" stroke-dasharray="3 2"></line>`;
-    }
-
-    const renderMarker = (kind: 'circle' | 'square' | 'diamond' | 'triangle', stroke: string, pt: { x: number; y: number }): string => {
-        if (kind === 'circle') {
-            return `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="2.8" fill="${stroke}" stroke="var(--ed-surface)" stroke-width="1"></circle>`;
-        }
-        if (kind === 'square') {
-            return `<rect x="${(pt.x - 2.5).toFixed(1)}" y="${(pt.y - 2.5).toFixed(1)}" width="5" height="5" fill="${stroke}" stroke="var(--ed-surface)" stroke-width="1"></rect>`;
-        }
-        if (kind === 'diamond') {
-            return `<polygon points="${pt.x.toFixed(1)},${(pt.y - 3.3).toFixed(1)} ${(pt.x + 3.3).toFixed(1)},${pt.y.toFixed(1)} ${pt.x.toFixed(1)},${(pt.y + 3.3).toFixed(1)} ${(pt.x - 3.3).toFixed(1)},${pt.y.toFixed(1)}" fill="${stroke}" stroke="var(--ed-surface)" stroke-width="0.9"></polygon>`;
-        }
-        return `<polygon points="${pt.x.toFixed(1)},${(pt.y - 3.3).toFixed(1)} ${(pt.x - 3.1).toFixed(1)},${(pt.y + 2.5).toFixed(1)} ${(pt.x + 3.1).toFixed(1)},${(pt.y + 2.5).toFixed(1)}" fill="${stroke}" stroke="var(--ed-surface)" stroke-width="0.9"></polygon>`;
+    const buckets = timeBuckets(filtered, W, options);
+    if (!buckets.length) { return empty(tBi('No dated requests', '没有带时间的请求')); }
+    const models = byVolume(filtered);
+    const order = options.modelOrder ?? models;
+    const series = chartSeries(models);
+    const picked = options.bucket?.selected ? buckets.findIndex(b => b.from === options.bucket!.fromMs) : -1;
+    const index = new Map(series.filter(s => !s.rest).map((s, i) => [s.name, i]));
+    const bucketRows = buckets.map(b => groupRows(b.rows, r => String(index.get(r.model) ?? series.length - 1)));
+    const data = series.map((s, idx) => ({
+        ...s,
+        color: modelColor(s.name, order, s.rest),
+        values: bucketRows.map(g => metricValue(g.get(String(idx)) ?? [], metric, options.tariffs)),
+    }));
+    const totals = buckets.map(b => metricValue(b.rows, metric, options.tariffs));
+    const values = [...data.flatMap(s => s.values), ...totals].filter((v): v is number => v !== null);
+    if (!values.length) { return empty(tBi('No data for this metric', '该指标暂无数据')); }
+    const median = isMedian(metric);
+    const money = resolveCurrencyConfig(options.currency);
+    const scale = metric === 'cost' ? money.ratePerUsd : 1;
+    const rawLo = Math.min(0, ...values) * scale;
+    const rawHi = Math.max(0, ...values) * scale;
+    if (!Number.isFinite(rawHi - rawLo)) { return empty(tBi('Out of range', '数值超出范围')); }
+    const rawStep = Math.max(1e-12, (rawHi - rawLo || 1) / (W < 440 ? 2 : 3));
+    const power = 10 ** Math.floor(Math.log10(rawStep));
+    const nice = ([1, 2, 2.5, 5, 10].find(n => n * power >= rawStep) || 10) * power;
+    const tick = metric === 'requests' ? Math.max(1, Math.ceil(nice)) : nice;
+    const lower = Math.floor(rawLo / tick);
+    const upper = Math.max(lower + 1, Math.ceil(rawHi / tick));
+    const y = (v: number) => bottom - ((v * scale / tick - lower) / (upper - lower)) * (bottom - top);
+    const baseline = y(0);
+    const step = (W - left - right) / buckets.length;
+    const center = (i: number) => left + (i + 0.5) * step;
+    const bw = Math.min(30, step * 0.62);
+    const axisLabel = (v: number): string => {
+        const abs = Math.abs(v);
+        const count = abs >= 1_000 ? formatCompactTokens(abs).replace(/\.0+(?=[KMB])/, '')
+            : abs > 0 && abs < 0.0001 ? abs.toExponential(1)
+            : String(Number(abs.toPrecision(4)));
+        const unit = metric === 'cache' ? '%' : metric === 'ttft' ? 's' : '';
+        return `${v < 0 ? '−' : ''}${metric === 'cost' ? money.preset.symbol : ''}${count}${unit}`;
     };
-
-    if (chartStyle === 'bar') {
-        const stepGap = 3.4; // Post-stroke clear gap = 3.4 - 0.8 = 2.6px >= 1px
-        const minSegH = 2.4;
-        buckets.forEach((bk, i) => {
-            if (bk.rows.length === 0) { return; }
-            const cx = xOf(i);
-            if (nonAdditive) {
-                const mv = overallMed[i];
-                if (mv !== null && Number.isFinite(mv)) {
-                    const my = yOf(Math.max(0, mv));
-                    const by = yOf(Math.min(0, mv));
-                    const bh = Math.max(2, Math.abs(by - my));
-                    body += `<rect data-req-median-bar="${i}" x="${(cx - bw / 2).toFixed(1)}" y="${Math.min(my, by).toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" rx="1.5" fill="var(--ed-surface)" stroke="var(--ed-control-border)" stroke-width="1"></rect>`;
+    const svg: string[] = [];
+    if (picked >= 0) {
+        svg.push(`<rect x="${left + picked * step}" width="${step}" height="${H}" fill="var(--ed-soft)"/>`);
+    }
+    for (let n = lower; n <= upper; n++) {
+        const cy = y(n * tick / scale);
+        svg.push(`<line x1="${left}" x2="${W - right}" y1="${cy}" y2="${cy}" stroke="${n ? 'var(--ed-border)' : 'var(--ed-control-border)'}"${n ? ' stroke-dasharray="3 3"' : ''}/>`,
+            `<text x="${left - 6}" y="${cy + 4}" text-anchor="end">${esc(axisLabel(n * tick))}</text>`);
+    }
+    if (chartStyle !== 'line') {
+        buckets.forEach((bucket, i) => {
+            const total = totals[i];
+            if (total === null || !bucket.rows.length) { return; }
+            const x = center(i);
+            if (median) {
+                const cy = y(total);
+                svg.push(`<rect data-req-median-bar="${i}" x="${x - bw / 2}" y="${Math.min(cy, baseline)}" width="${bw}" height="${Math.abs(baseline - cy)}" rx="2" fill="var(--ed-surface-active)" stroke="var(--ed-control-border)"/>`);
+                for (const s of data) {
+                    const value = s.values[i];
+                    if (value === null) { continue; }
+                    const tickY = y(value);
+                    svg.push(`<line data-req-median-tick="${esc(s.name)}" x1="${x - bw / 2}" x2="${x + bw / 2}" y1="${tickY}" y2="${tickY}" stroke="${s.color.stroke}" stroke-width="2.5"/>`);
                 }
-                for (const ms of modelSeries) {
-                    if (!ms.hasRows[i]) { continue; }
-                    const sv = ms.vals[i];
-                    if (sv === null || !Number.isFinite(sv)) { continue; }
-                    const sy = yOf(sv);
-                    body += `<line data-req-median-tick="${esc(ms.label)}" x1="${(cx - bw * 0.44).toFixed(1)}" y1="${sy.toFixed(1)}" x2="${(cx + bw * 0.44).toFixed(1)}" y2="${sy.toFixed(1)}" stroke="${ms.stroke}" stroke-width="2.4"></line>`;
+            } else if (total > 0) {
+                const segments = data.filter(s => (s.values[i] ?? 0) > 0);
+                let base = baseline;
+                const single = chartStyle === 'bar';
+                for (const s of segments) {
+                    const h = baseline - y(single ? total : s.values[i]!);
+                    const fill = single ? i === picked ? 'var(--ed-selected)' : 'var(--ed-bar)'
+                        : options.usePatterns ? `url(#${s.color.pat})` : s.color.stroke;
+                    svg.push(`<rect data-req-bar-seg="1" data-bar-bucket="${i}" x="${x - bw / 2}" y="${base - h}" width="${bw}" height="${h}" fill="${fill}"/>`);
+                    base -= h;
+                    if (single) { break; }
+                }
+                if (metric === 'requests' && total.toLocaleString().length * 8 < step) {
+                    svg.push(`<text class="req-amount" x="${x}" y="${base - 5}" text-anchor="middle">${total.toLocaleString()}</text>`);
                 }
             } else {
-                const activeSegs = modelSeries
-                    .map((ms) => ({ val: ms.vals[i] ?? 0, fill: ms.fill, stroke: ms.stroke }))
-                    .filter((sg) => sg.val > 0);
-                if (activeSegs.length === 0) { return; }
-                const totVal = activeSegs.reduce((acc, sg) => acc + sg.val, 0);
-                const totRawH = (totVal / span) * plotH;
-                const totalGaps = (activeSegs.length - 1) * stepGap;
-                const maxBodyBudget = Math.max(activeSegs.length * minSegH, plotH - totalGaps - 2);
-                const targetBodySum = Math.min(maxBodyBudget, Math.max(activeSegs.length * minSegH, totRawH - totalGaps));
-                let curBottom = zeroY - 0.4;
-                for (const seg of activeSegs) {
-                    const drawH = Math.max(minSegH, (seg.val / totVal) * targetBodySum);
-                    const segTop = curBottom - drawH;
-                    body += `<rect data-req-bar-seg="1" x="${(cx - bw / 2).toFixed(1)}" y="${segTop.toFixed(2)}" width="${bw}" height="${drawH.toFixed(2)}" rx="1" fill="${seg.fill}" stroke="${seg.stroke}" stroke-width="0.8"></rect>`;
-                    curBottom = segTop - stepGap;
-                }
+                svg.push(`<line x1="${x - bw / 2}" x2="${x + bw / 2}" y1="${baseline}" y2="${baseline}" stroke="var(--ed-ink-secondary)" stroke-width="2"/>`);
             }
         });
     } else {
-        for (const sr of modelSeries) {
-            const hasData = metric === 'cache'
-                ? sr.vals.some((v) => v !== null)
-                : sr.vals.some((v) => Boolean(v));
-            if (!hasData) { continue; }
-            const runs: Array<Array<{ x: number; y: number }>> = [];
-            let curRun: Array<{ x: number; y: number }> = [];
-            sr.vals.forEach((v, i) => {
-                if (v === null || !Number.isFinite(v)) {
-                    if (curRun.length > 0) {
-                        runs.push(curRun);
-                        curRun = [];
-                    }
-                } else {
-                    curRun.push({ x: xOf(i), y: yOf(v) });
+        // Split at missing data instead of drawing a false plunge to zero or interpolating over gaps.
+        data.forEach(({ color, values: points }, idx) => {
+            const run: { x: number; y: number }[] = [];
+            const flush = () => {
+                if (run.length >= 2) {
+                    const fc = fritschCarlsonPath(run, baseline);
+                    if (!idx) { svg.push(`<path d="${fc.area}" fill="${color.stroke}" fill-opacity="0.15"/>`); }
+                    svg.push(`<path d="${fc.line}" fill="none" stroke="${color.stroke}" stroke-width="2" stroke-dasharray="${color.dash}"/>`);
+                } else if (run.length && !idx) {
+                    svg.push(`<circle cx="${run[0].x}" cy="${run[0].y}" r="7" fill="${color.stroke}" fill-opacity="0.15"/>`);
                 }
+                for (const p of run) {
+                    const mark = color.kind === 'circle' ? `<circle r="3.1"/>`
+                        : color.kind === 'triangle' ? '<path d="M0,-4 L4,3 H-4 Z"/>'
+                        : `<rect x="-3" y="-3" width="6" height="6"${color.kind === 'diamond' ? ' transform="rotate(45)"' : ''}/>`;
+                    svg.push(`<g transform="translate(${p.x},${p.y})" fill="${color.stroke}" stroke="var(--ed-surface)" stroke-width="1">${mark}</g>`);
+                }
+                run.length = 0;
+            };
+            points.forEach((value, i) => {
+                if (value === null) { flush(); } else { run.push({ x: center(i), y: y(value) }); }
             });
-            if (curRun.length > 0) {
-                runs.push(curRun);
-            }
-            for (const runPts of runs) {
-                if (runPts.length >= 2) {
-                    const fc = fritschCarlsonPath(runPts, zeroY);
-                    if (sr.wash) {
-                        body += `<path d="${fc.area}" fill="${sr.stroke}" fill-opacity="0.15"></path>`;
-                    }
-                    const dashAttr = sr.dash !== 'none' ? ` stroke-dasharray="${sr.dash}"` : '';
-                    body += `<path d="${fc.line}" fill="none" stroke="${sr.stroke}" stroke-width="2"${dashAttr} stroke-linecap="round"></path>`;
-                }
-                for (const pt of runPts) {
-                    body += renderMarker(sr.kind, sr.stroke, pt);
-                }
-            }
-        }
+            flush();
+        });
     }
 
-    buckets.forEach((bk, i) => {
-        body += `<text x="${xOf(i).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="11.5" fill="var(--ed-ink-muted)" class="tnum">${esc(bk.lbl)}</text>`;
+    let lastLabelX = -Infinity;
+    const lastIdx = buckets.length - 1;
+    const firstPopulated = picked >= 0 ? picked : buckets.findIndex(b => b.rows.length > 0);
+    buckets.forEach((b, i) => {
+        const x = center(i);
+        const minSpace = b.label.length > 9 ? 84 : b.label.length > 5 ? 61 : 45;
+        if (i === lastIdx || (x - lastLabelX >= minSpace && center(lastIdx) - x >= minSpace)) {
+            const labelX = Math.max(left, Math.min(W - minSpace / 2, x));
+            svg.push(`<text x="${labelX}" y="${H - 5}" text-anchor="middle">${esc(b.label)}</text>`);
+            lastLabelX = x;
+        }
+        const display = metricDisplay(totals[i], metric, options.currency, true);
+        const unit = metric === 'speed' && totals[i] !== null ? ` ${formatSpeedUnitLabel(options.copyRegister)}` : '';
+        const samples = median || metric === 'cost'
+            ? b.rows.filter(r => (median ? metricSample(r, metric) : resolveRequestRowCost(r, options.tariffs).costWithCacheUsd) !== null).length
+            : b.rows.length;
+        const count = (samples < b.rows.length ? samples + '/' : '') + b.rows.length;
+        const detail = data.flatMap((s, j) => bucketRows[i].has(String(j))
+            ? [`${s.color.mark} ${s.name} ${metricDisplay(s.values[i], metric, options.currency, true)}`] : []);
+        const title = [intervalText(b.from, b.to), metric === 'requests' ? '' : `${label} ${display}${unit}`,
+            tBi(`${count} requests`, `${count} 次请求`), ...detail].filter(Boolean).join(' · ');
+        if (i === picked) {
+            svg.push(`<path d="M${left + i * step} ${H - 1}h${step}" stroke="var(--ed-selected)" stroke-width="3"/>`);
+        }
+        svg.push(`<rect class="req-chart-hit" data-req-bucket="${i}" data-req-count="${b.rows.length}" role="button" aria-pressed="${i === picked}" data-action="filterRequestBucket" data-req-from="${b.from}" data-req-to="${b.to}" tabindex="${i === firstPopulated ? '0' : '-1'}" aria-label="${esc(title)}" x="${left + i * step}" y="0" width="${step}" height="${H}" fill="transparent"/>`);
     });
-
-    return `<svg viewBox="0 0 ${W} ${H}" data-req-chart-metric="${metric}" data-req-chart-style="${chartStyle}" class="req-chart-svg" role="img" aria-label="${esc(tBi('Model requests multi-metric trend chart', '模型请求多指标趋势图'))}">${body}</svg>`;
+    return `<svg class="req-chart-svg" viewBox="0 0 ${W} ${H}" data-req-chart-metric="${metric}" data-req-chart-style="${chartStyle}" role="group" aria-label="${esc(tBi('Trend', '趋势') + ' · ' + label)}">${svg.join('')}</svg>`;
 }
 
 /**
@@ -1395,20 +1430,44 @@ export function computeVirtualRowsSlice(
 }
 
 /**
- * Render virtualized `<tbody>` HTML (`<= 38` mounted DOM `<tr>`s even for `2,500+` rows)
- * with narrow `< 720px` progressive folding (`data-all` combined `In (All)` & `data-ttft` inline subline).
+ * Status is textual on both layouts and independent of chart colors.
  */
+function statusHtml(row: RequestLedgerRow): string {
+    const status = requestStatus(row);
+    if (status === 'unknown') { return `<small data-state="unknown">${tBiHtml('Unknown', '未上报')}</small>`; }
+    const name = status === 'failed' ? tBiHtml('Failed', '失败') : status === 'retried' ? tBiHtml('Retry success', '重试后成功') : tBiHtml('Success', '直接成功');
+    return `<span class="req-state" data-state="${status}"><i aria-hidden="true"></i>${name}</span>`;
+}
+
+/** An estimate covers only priced calls, including genuine zero-cost calls. */
+export function estimateCoverage(priced: number, count: number, language = getLanguage()): string {
+    const missing = count - priced;
+    const coverage = priced + '/' + count;
+    return tBi(`Estimated ${coverage}`, `已估算 ${coverage}`, ' / ', language)
+        + (missing ? ' · ' + (priced
+            ? tBi(`${missing} unpriced ${missing === 1 ? 'call' : 'calls'} excluded`, `未计入 ${missing} 次未计价请求`, ' / ', language)
+            : tBi('Unknown cost', '费用未知', ' / ', language)) : '');
+}
+
+function costText(row: RequestLedgerRow, options: RequestsTabRenderOptions): string {
+    const cost = resolveRequestRowCost(row, options.tariffs);
+    return cost.reason === 'unpriced' ? tBi('Unpriced', '待设单价')
+        : cost.costWithCacheUsd === null ? tBi('Unknown', '未知')
+        : metricDisplay(cost.costWithCacheUsd, 'cost', options.currency);
+}
+
+function timingText(row: RequestLedgerRow): string {
+    const t = sanitizeDurationMs(row.ttftSeconds);
+    const stream = sanitizeDurationMs(row.streamingSeconds);
+    if (t === null && stream === null) { return '—'; }
+    const total = (t ?? 0) + (stream ?? 0);
+    return Number.isSafeInteger(total)
+        ? `${t === null || stream === null ? '≥' : ''}${metricDisplay(total / 1000, 'ttft')}` : '—';
+}
+
+/** Render at most 36 data rows and two measured spacers, with matching desktop and compact heights. */
 export function renderRequestsVirtualRowsHtml(
-    filtered: readonly RequestLedgerRow[],
-    options?: {
-        scrollTopPx?: number;
-        viewportWidthPx?: number | null;
-        currency?: CurrencyInput;
-        privacyMasked?: boolean;
-        copyRegister?: CopyRegisterMode;
-        activeWaterfallRowId?: string | null;
-        tariffs?: Readonly<Record<string, RequestModelTariff | null>>;
-    },
+    filtered: readonly RequestLedgerRow[], options: RequestsTabRenderOptions = {},
 ): {
     readonly tbodyHtml: string;
     readonly mountedDataRows: number;
@@ -1416,119 +1475,50 @@ export function renderRequestsVirtualRowsHtml(
     readonly startIdx: number;
     readonly endIdx: number;
 } {
-    const isNarrow = typeof options?.viewportWidthPx === 'number' && options.viewportWidthPx > 0 && options.viewportWidthPx < 720;
-    const privacyMasked = Boolean(options?.privacyMasked);
-    const reg: CopyRegisterMode = options?.copyRegister ?? 'plain';
-    const unit = formatSpeedUnitLabel(reg);
-
-    if (filtered.length === 0) {
-        return {
-            tbodyHtml: `<tr><td colspan="10" class="req-empty-cell">${tBiHtml('No matching requests found', '没有匹配的请求记录')}</td></tr>`,
-            mountedDataRows: 0,
-            totalDomRows: 1,
-            startIdx: 0,
-            endIdx: 0,
-        };
+    const masked = Boolean(options.privacyMasked);
+    const h = requestRowHeight(options.viewportWidthPx);
+    const slice = computeVirtualRowsSlice(filtered.length, options.scrollTopPx ?? 0, h);
+    if (!filtered.length) {
+        const message = options.emptySessionState ? options.historyNotice || tBi('No requests recorded yet', '尚无请求记录')
+            : tBi('No requests match these filters', '没有符合筛选条件的请求');
+        return { ...slice, tbodyHtml: `<tr><td colspan="10" class="req-empty-cell">${esc(message)}</td></tr>` };
     }
-
-    const slice = computeVirtualRowsSlice(filtered.length, options?.scrollTopPx ?? 0);
-    const sessionIds = Array.from(new Set(filtered.map((r) => r.sessionId).filter((s): s is string => Boolean(s))));
-    const sessionAliasMap = new Map(sessionIds.map((id, idx) => [id, `Session #${idx + 1}`]));
-
-    let html = slice.topPadPx > 0
-        ? `<tr aria-hidden="true" data-virtual-spacer="top"><td colspan="10" style="height:${slice.topPadPx}px;padding:0;border:0;"></td></tr>`
-        : '';
-
+    const spacer = (pos: string, height: number): string => height > 0
+        ? `<tr aria-hidden="true" data-virtual-spacer="${pos}"><td colspan="10" style="height:${height}px"></td></tr>` : '';
+    const firstVisible = Math.max(slice.startIdx, Math.min(slice.endIdx - 1, Math.ceil((options.scrollTopPx ?? 0) / h)));
+    const details = tBi('View request details', '查看请求详情');
+    let html = spacer('top', slice.topPadPx);
     for (let i = slice.startIdx; i < slice.endIdx; i++) {
         const r = filtered[i];
         const nt = normalizeRequestTokens(r);
-        const rowCachePct = computeRequestCacheSharePct(r, nt);
-        let hitHtml: string;
-        if (rowCachePct === null || nt.totalPrompt <= 0) {
-            hitHtml = `<span class="req-muted">${tBiHtml('N/A', '未上报')}</span>`;
-        } else if (nt.totalWrite > 0 && nt.cacheRead === 0) {
-            hitHtml = `<span class="req-danger">0.0%</span> <span class="req-cache-write-chip">${tBiHtml('Cache Write', '写入预热')}</span>`;
-        } else {
-            const disp = formatEndpointPreservingPct(nt.cacheRead, nt.totalPrompt, 1) ?? '0.0%';
-            const tone = rowCachePct <= 0 ? 'var(--ed-danger-text)' : rowCachePct >= 70 ? 'var(--ed-good-text)' : 'var(--ed-warn-text)';
-            hitHtml = `<span style="color:${tone};">${esc(disp)}</span>`;
-        }
-
-        const status = r.status ?? 'ok';
-        const statusBadge = status === 'failed'
-            ? `<span class="hanko-alert">× ${tBiHtml('Failed', '失败')}</span>`
-            : status === 'retried'
-                ? `<span style="color:var(--ed-warn-text);">↻ ${tBiHtml('Retried', '重试成功')}</span>`
-                : `<span style="color:var(--ed-good-text);">● ${tBiHtml('OK', '成功')}</span>`;
-
-        const deltaK = typeof r.contextDeltaTokens === 'number' && Number.isFinite(r.contextDeltaTokens)
-            ? r.contextDeltaTokens / 1000
-            : 0;
-        const deltaStr = r.rewound
-            ? `↺ ${tBi('Rewound', '已回退')}`
-            : `${deltaK >= 0 ? '+' : ''}${deltaK.toFixed(1)}K`;
-        const deltaColor = deltaK < 0
-            ? 'var(--ed-good-text)'
-            : r.rewound
-                ? 'var(--ed-warn-text)'
-                : 'var(--ed-ink)';
-
-        const fallbackAlias = r.sessionAlias || (r.sessionId ? sessionAliasMap.get(r.sessionId) : undefined) || `Session #${i + 1}`;
-        const srcLabel = privacyMasked
-            ? redactPrivacyString(r.sessionTitle || fallbackAlias, true, fallbackAlias)
-            : (r.sessionTitle || fallbackAlias);
-
-        const tsText = r.timestampLabel
-            || (r.timestampIso ? formatFullDateTime(r.timestampIso, { escapeInvalid: false }) : '—');
-        const costInfo = resolveRequestRowCost(r, options?.tariffs);
-        const costHtml = costInfo.costWithCacheUsd === null
-            ? (costInfo.reason === 'no_evidence'
-                ? '<span style="color:var(--ed-ink-muted);">—</span>'
-                : `<span style="color:var(--ed-warn-text);">${tBiHtml('Unpriced', '待设单价')}</span>`)
-            : esc(formatCurrencyAmount(costInfo.costWithCacheUsd, options?.currency, { mode: 'call' }));
-
-        const wf = computeRequestWaterfall(r, { tariffs: options?.tariffs });
-        const ttftText = wf.ttftMs !== null ? `${(wf.ttftMs / 1000).toFixed(2)}s` : '—';
-        const speedText = wf.decodeSpeedTokPerSec !== null ? `${wf.decodeSpeedTokPerSec.toFixed(1)} ${unit}` : '—';
-        const speedAndInlineTtftHtml = isNarrow
-            ? `${esc(speedText)}<span class="req-inline-ttft" data-ttft-inline="1"> · TTFT ${esc(ttftText)}</span>`
-            : esc(speedText);
-
-        // Narrow `< 720px` merges whole-prompt `In (All)` (`totalPrompt`) so uncached + cached input is never lost!
-        const promptColHtml = isNarrow
-            ? `<span data-in-all="1">${esc(formatCompactTokens(nt.totalPrompt))} (${tBiHtml('In All', '全输入')})</span> <span style="color:var(--ed-ink-muted);">+${esc(formatCompactTokens(nt.effectiveOut))}</span>`
-            : `${esc(formatCompactTokens(nt.totalPrompt))} <span style="color:var(--ed-ink-muted);">+${esc(formatCompactTokens(nt.effectiveOut))}</span>`;
-
-        const isActive = options?.activeWaterfallRowId === r.id;
-        const callKey = r.callKey || r.id;
-        const respModelDisp = r.responseModel && r.responseModel !== r.model && !r.model.toLowerCase().includes(r.responseModel.toLowerCase())
-            ? ` <small class="mono" style="opacity:.75;">(${esc(privacyMasked ? redactPrivacyString(r.responseModel, true, r.responseModel) : r.responseModel)})</small>`
-            : '';
-        html += `<tr class="req-vrow${isActive ? ' is-active-drawer-row' : ''}" tabindex="0" data-interactive-row="1" data-row-idx="${i}" data-call-key="${esc(callKey)}" data-open-wf="${esc(r.id)}">`
-            + `<td class="tnum font-mono">${esc(tsText)} <span style="color:var(--ed-ink-muted);">${esc(r.id)}</span></td>`
-            + `<td class="font-medium">${esc(srcLabel)}${r.isOrchestrator ? ` <span class="req-orch-badge">${tBiHtml('Orch', '调度')}</span>` : ''}</td>`
-            + `<td class="vp-hide-aux"${isNarrow ? ' hidden' : ''} style="color:var(--ed-ink-secondary);">${esc(r.model)}${respModelDisp}</td>`
-            + `<td class="tnum" data-all="${nt.totalPrompt}" data-uncached="${nt.inNew}">${promptColHtml}</td>`
-            + `<td class="tnum font-semibold"${isNarrow ? ' hidden' : ''}>${hitHtml}</td>`
-            + `<td class="vp-hide-aux tnum" data-ttft="${esc(ttftText)}"${isNarrow ? ' hidden' : ''} style="color:${wf.ttftMs !== null && wf.ttftMs >= 4000 ? 'var(--ed-warn-text)' : 'var(--ed-ink)'};">${esc(ttftText)}</td>`
-            + `<td class="tnum" data-ttft="${esc(ttftText)}">${speedAndInlineTtftHtml}</td>`
-            + `<td class="tnum font-medium" style="color:${deltaColor};">${esc(deltaStr)}</td>`
-            + `<td class="tnum font-semibold">${costHtml}</td>`
-            + `<td class="tnum">${statusBadge}</td>`
-            + `</tr>`;
+        const cache = isRequestCacheEligible(r, nt) ? formatEndpointPreservingPct(nt.cacheRead, nt.totalPrompt, 1) : null;
+        const ttft = sanitizeDurationMs(r.ttftSeconds);
+        const ttftText = esc(ttft === null ? tBi('No timing', '缺少计时') : metricDisplay(ttft / 1000, 'ttft'));
+        const time = requestTimeLabel(r);
+        const parts = /^(\d{4})-(\d\d-\d\d) (\d\d:\d\d:\d\d)/.exec(time);
+        const history = r.source === 'history';
+        const session = sessionLabel(r, masked || history);
+        const source = requestSourceLabel(r.source);
+        const historyProject = history && r.display?.workspaceAttributed && r.display.workspaceLabel;
+        const project = history ? historyProject || source : workspaceLabel(r, masked);
+        const model = r.responseModel && r.responseModel !== r.model ? r.responseModel : '';
+        const active = options.activeWaterfallRowId === r.id;
+        const delta = r.rewound ? tBi('Rewound', '回退') : deltaText(deltaValue(r));
+        const key = esc(r.id);
+        html += `<tr class="req-vrow${active ? ' is-active-drawer-row' : ''}" tabindex="-1" aria-rowindex="${i + 2}" data-interactive-row="1" data-row-idx="${i}" data-call-key="${esc(r.callKey || r.id)}" data-open-wf="${key}" data-session-handle="${esc(resolveSessionOpaqueHandle(r))}" data-workspace-handle="${esc(resolveWorkspaceOpaqueHandle(r))}" style="height:${h}px">`
+            + `<td class="rq-time"><span>${esc(parts?.[3] || time)}</span><small>${esc([parts?.[2], !history && source].filter(Boolean).join(' · '))}</small>${historyProject ? `<small>${esc(source)}</small>` : ''}</td>`
+            + `<td class="rq-session"><span>${esc(session)}</span><small>${esc(project)}</small></td>`
+            + `<td class="rq-model"><button type="button" tabindex="${i === firstVisible ? 0 : -1}" aria-label="${esc(r.model || '—')} · ${esc(time)} · #${i + 1} · ${esc(details)}" aria-controls="acmPersistentDrawerRoot" data-request-id="${key}">${esc(r.model || '—')}</button><small>${esc(model || (r.isOrchestrator ? tBi('Orchestrator', '调度') : ''))}</small></td>`
+            + `<td class="rq-status">${statusHtml(r)}</td>`
+            + `<td class="rq-ttft${isSlowWait(ttft) ? ' req-warn' : ''}" data-ttft="${ttftText}">${ttftText}</td>`
+            + `<td class="rq-tokens" data-all="${nt.totalPrompt}" data-uncached="${nt.inNew}"><span data-in-all="1">${formatCompactTokens(nt.totalPrompt)}</span><small>+ ${formatCompactTokens(nt.effectiveOut)}</small></td>`
+            + `<td class="rq-cache${cache && !nt.cacheRead ? ' req-warn' : ''}">${cache ?? '—'}</td>`
+            + `<td class="rq-speed"><span>${metricDisplay(requestSpeed(r, nt), 'speed')}</span><small data-ttft-inline="1">${ttftText}</small></td>`
+            + `<td class="rq-delta">${esc(delta)}</td>`
+            + `<td class="rq-cost"><small>${esc(timingText(r))}</small><span>${esc(costText(r, options))}</span></td></tr>`;
     }
-
-    if (slice.bottomPadPx > 0) {
-        html += `<tr aria-hidden="true" data-virtual-spacer="bottom"><td colspan="10" style="height:${slice.bottomPadPx}px;padding:0;border:0;"></td></tr>`;
-    }
-
-    return {
-        tbodyHtml: html,
-        mountedDataRows: slice.mountedDataRows,
-        totalDomRows: slice.totalDomRows,
-        startIdx: slice.startIdx,
-        endIdx: slice.endIdx,
-    };
+    html += spacer('bottom', slice.bottomPadPx);
+    return { ...slice, tbodyHtml: html };
 }
 
 /**
@@ -1566,43 +1556,38 @@ export function buildRequestsExportCsv(
         'Status',
     ].map((h) => escapeCsvCell(h)).join(',');
 
-    const sessionIds = Array.from(new Set(filtered.map((r) => r.sessionId).filter((s): s is string => Boolean(s))));
-    const sessionAliasMap = new Map(sessionIds.map((id, idx) => [id, `Session #${idx + 1}`]));
-    const workspaces = Array.from(new Set(filtered.map((r) => r.workspace).filter((w): w is string => Boolean(w))));
-    const wsIdxMap = new Map(workspaces.map((w, idx) => [w, idx + 1]));
-
+    const rows = prepareRequestLedgerRows(filtered, privacyMasked);
     const lines: string[] = [header];
-    for (let i = 0; i < filtered.length; i++) {
-        const r = filtered[i];
+    for (const r of rows) {
         const nt = normalizeRequestTokens(r);
-        const wf = computeRequestWaterfall(r, { tariffs: options?.tariffs });
+        const ttft = sanitizeDurationMs(r.ttftSeconds);
+        const stream = sanitizeDurationMs(r.streamingSeconds);
+        const speed = requestSpeed(r, nt);
         const costInfo = resolveRequestRowCost(r, options?.tariffs);
-        const fallbackAlias = r.sessionAlias || (r.sessionId ? sessionAliasMap.get(r.sessionId) : undefined) || `Session #${i + 1}`;
-        const convText = privacyMasked
-            ? redactPrivacyString(r.sessionTitle || fallbackAlias, true, fallbackAlias)
-            : (r.sessionTitle || fallbackAlias);
-        const wsText = redactWorkspacePathString(r.workspace || '', privacyMasked, r.workspace ? wsIdxMap.get(r.workspace) : undefined);
-        const tsText = r.timestampLabel || (r.timestampIso ? formatFullDateTime(r.timestampIso, { escapeInvalid: false }) : '');
+        // Masked CSV deliberately excludes even locally visible, host-projected display names.
+        const convText = privacyMasked ? sessionLabel({ ...r, display: undefined }, true) : sessionLabel(r, false);
+        const wsText = privacyMasked ? r.workspace ?? '' : r.display?.workspaceLabel ?? r.workspace ?? '';
+        const tsText = requestTimeLabel(r);
         const costCell = costInfo.costWithCacheUsd === null
             ? (costInfo.reason === 'no_evidence' ? '—' : 'UNPRICED')
             : costInfo.costWithCacheUsd.toFixed(6);
 
         lines.push([
-            escapeCsvCell(r.id),
+            escapeCsvCell(privacyMasked && !/^r:[a-f0-9]{24}$/.test(r.id) ? `Request #${lines.length}` : r.id),
             escapeCsvCell(tsText),
-            escapeCsvCell(r.source ?? 'app'),
+            escapeCsvCell(r.source ?? ''),
             escapeCsvCell(wsText),
             escapeCsvCell(convText),
             escapeCsvCell(r.model),
             escapeCsvCell(nt.inNew),
-            escapeCsvCell(nt.cacheRead),
-            escapeCsvCell(nt.totalWrite),
+            escapeCsvCell(r.source === 'history' && r.cacheReadTokens == null ? '' : nt.cacheRead),
+            escapeCsvCell(r.source === 'history' && r.cacheCreationTokens == null ? '' : nt.totalWrite),
             escapeCsvCell(nt.effectiveOut),
-            escapeCsvCell(wf.ttftMs !== null ? (wf.ttftMs / 1000).toFixed(3) : ''),
-            escapeCsvCell(wf.totalStreamingMs !== null ? (wf.totalStreamingMs / 1000).toFixed(3) : ''),
-            escapeCsvCell(wf.decodeSpeedTokPerSec !== null ? wf.decodeSpeedTokPerSec.toFixed(1) : ''),
+            escapeCsvCell(ttft !== null ? (ttft / 1000).toFixed(3) : ''),
+            escapeCsvCell(stream !== null ? (stream / 1000).toFixed(3) : ''),
+            escapeCsvCell(speed !== null ? speed.toFixed(1) : ''),
             escapeCsvCell(costCell),
-            escapeCsvCell(r.status ?? 'ok'),
+            escapeCsvCell(requestStatus(r)),
         ].join(','));
     }
 
@@ -1629,13 +1614,10 @@ export function buildRequestWaterfallDrawerHtml(
     const privacyMasked = Boolean(options?.privacyMasked);
     const wf = computeRequestWaterfall(row, options);
     const nt = normalizeRequestTokens(row);
-    const costInfo = resolveRequestRowCost(row, options?.tariffs);
     const unit = formatSpeedUnitLabel(reg);
 
     const cacheEligible = isRequestCacheEligible(row, nt);
-    const hitStr = cacheEligible
-        ? (formatEndpointPreservingPct(nt.cacheRead, nt.totalPrompt, 2) ?? tBi('Unreported', '未上报'))
-        : tBi('Unreported', '未上报');
+    const hitStr = cacheEligible ? formatEndpointPreservingPct(nt.cacheRead, nt.totalPrompt, 2)! : tBi('Unreported', '未上报');
 
     const activeHeadline = wf.activeCallDurationMs !== null
         ? `${(wf.activeCallDurationMs / 1000).toFixed(3)}s`
@@ -1643,446 +1625,468 @@ export function buildRequestWaterfallDrawerHtml(
     const activeSubline = wf.activeCallDurationMs !== null && wf.ttftMs !== null && wf.totalStreamingMs !== null
         ? `${(wf.ttftMs / 1000).toFixed(3)}s + ${(wf.totalStreamingMs / 1000).toFixed(3)}s (${wf.activeCallDurationMs.toLocaleString()} ms)`
         : (wf.timingProvenance === 'lower_bound'
-            ? tBi('Partial timing lower bound', '部分阶段已知下界')
+            ? tBi('Only part of the call was timed', '仅计入有记录的阶段')
             : tBi('Timing unavailable', '计时不可用'));
 
-    const deltaK = typeof row.contextDeltaTokens === 'number' && Number.isFinite(row.contextDeltaTokens)
-        ? row.contextDeltaTokens / 1000
-        : 0;
-    const deltaText = row.rewound
-        ? `↺ ${tBi('Rewound', '已回退')}`
-        : `${deltaK >= 0 ? '+' : ''}${deltaK.toFixed(1)}K`;
-    const costDisp = costInfo.costWithCacheUsd === null
-        ? (costInfo.reason === 'no_evidence' ? '—' : tBi('Unpriced', '待设单价'))
-        : formatCurrencyAmount(costInfo.costWithCacheUsd, options?.currency, { mode: 'call' });
-
-    const turnIdx = typeof row.turnIndex === 'number' && Number.isFinite(row.turnIndex) && row.turnIndex >= 0
-        ? Math.floor(row.turnIndex)
-        : 0;
-    const turnNum = turnIdx + 1;
-    const srcTitle = privacyMasked
-        ? redactPrivacyString(row.sessionTitle || row.sessionAlias || 'Session #1', true, row.sessionAlias || 'Session #1')
-        : (row.sessionTitle || row.sessionAlias || 'Session #1');
-    const branchId = row.branchId || 'main';
-    const sessionIdAttr = privacyMasked ? (row.sessionHandle || 's:1') : (row.sessionId || 's:1');
-
-    const stagesHtml = wf.stages.map((st) => {
-        const gapAttr = st.gapUnavailableReason
-            ? ` data-gap-unavailable-reason="${esc(st.gapUnavailableReason)}"`
-            : '';
-        // 0% width for 0ms / null stages — zero child fill element rendered when barWidthPct <= 0!
-        const clampedW = st.barWidthPct <= 0 ? 0 : Math.min(100 - st.barStartPct, st.barWidthPct);
-        const barFillHtml = clampedW > 0
-            ? `<div class="wf-stage-fill" data-wf-bar-width="${clampedW.toFixed(2)}" style="left:${Math.min(98, st.barStartPct).toFixed(1)}%;width:${clampedW.toFixed(1)}%;background:${st.colorCss};"></div>`
-            : '';
-        return `<div class="print-node${st.isSolidNode ? ' is-solid' : ''} card-2 wf-stage-card" data-wf-stage="${st.key}"${gapAttr}>`
-            + `<div class="wf-stage-head"><span class="font-semibold">${esc(st.label)}</span>`
-            + `<span class="wf-stage-meta"><span class="wf-prov-pill">${esc(st.provenanceBadge)}</span><strong class="tnum">${esc(st.durationText)}</strong></span></div>`
-            + `<div class="wf-stage-track" data-wf-track="1" data-wf-width="${clampedW.toFixed(1)}">${barFillHtml}</div>`
-            + `<div class="wf-stage-detail tnum">${esc(st.detailText)}</div>`
-            + `</div>`;
+    const history = row.source === 'history';
+    const session = sessionLabel(row, privacyMasked || history);
+    const project = history && !row.display?.workspaceAttributed ? '' : workspaceLabel(row, privacyMasked || history);
+    const sessionHandle = resolveSessionOpaqueHandle(row);
+    const key = esc(row.id);
+    const meta = [requestTimeLabel(row), requestSourceLabel(row.source), project].filter(Boolean).map(esc).join(' · ');
+    const metric = (en: string, zh: string, value: string) =>
+        `<div><dt>${tBiHtml(en, zh)}</dt><dd>${esc(value)}</dd></div>`;
+    const action = (id: string, label: string) =>
+        `<button type="button" data-req-copy="${id}">${esc(label)}</button>`;
+    const stages = wf.stages.map(st => {
+        const width = Math.max(0, Math.min(100 - st.barStartPct, st.barWidthPct));
+        const fill = width > 0 ? `<div class="wf-stage-fill" data-wf-bar-width="${width.toFixed(2)}" style="left:${st.barStartPct}%;width:${width}%;background:${st.colorCss}"></div>` : '';
+        const reason = st.gapUnavailableReason ? ` data-gap-unavailable-reason="${st.gapUnavailableReason}"` : '';
+        return `<div class="wf-stage-card" data-wf-stage="${st.key}"${reason}>`
+            + `<div class="wf-stage-head"><strong>${esc(st.label)}</strong><span>${esc(st.durationText)}</span></div>`
+            + `<div class="wf-stage-track" data-wf-track="1" data-wf-width="${width.toFixed(1)}">${fill}</div>`
+            + `<div class="wf-stage-detail">${esc(st.detailText)}</div></div>`;
     }).join('');
-
-    return `<div class="req-waterfall-drawer" data-drawer-kind="waterfall" data-req-id="${esc(row.id)}" data-timing-provenance="${wf.timingProvenance}">`
-        + `<header class="wf-drawer-header">`
-        + `<div class="wf-badge-row"><span class="wf-kind-badge">${esc(regCopy(reg, '5-Step Non-Overlapping Timing', '5-Stage Conserved Waterfall', '单次请求 5 步耗时拆分', '5 段非重叠原生瀑布'))}</span>`
-        + `<span class="wf-id-badge tnum mono">${esc(row.id)}${row.timestampLabel ? ` · ${esc(row.timestampLabel)}` : ''}</span></div>`
-        + `<h3 class="wf-drawer-title">${esc(srcTitle)} · ${esc(row.model)}</h3>`
-        + `</header>`
-        + `<div class="wf-kpi-grid tnum">`
-        + `<div class="card-2 wf-kpi"><span>${tBiHtml('Active Call Time', '模型活跃总耗时')}</span><strong>${esc(activeHeadline)}</strong><small>${esc(activeSubline)}</small></div>`
-        + `<div class="card-2 wf-kpi"><span>${tBiHtml('Cache Reuse', '缓存复用率')}</span><strong>${esc(hitStr)}</strong></div>`
-        + `<div class="card-2 wf-kpi"><span>${tBiHtml('Output Speed', '生成速度')}</span><strong>${esc(wf.decodeSpeedTokPerSec !== null ? `${wf.decodeSpeedTokPerSec.toFixed(1)} ${unit}` : '—')}</strong></div>`
-        + `<div class="card-2 wf-kpi"><span>${tBiHtml('Delta / Cost', '空间变化 / 花费')}</span><strong>${esc(`${deltaText} · ${costDisp}`)}</strong></div>`
-        + `</div>`
-        + `<div class="print-rail wf-stages-list">${stagesHtml}</div>`
-        + `<footer class="wf-drawer-footer">`
-        + `<span class="wf-readonly-note">${tBiHtml('Strictly local read-only telemetry; zero network interception', '全程本地只读元数据融合，不拦截任何网络流量')}</span>`
-        + `<div class="wf-deep-links">`
-        + `<button type="button" id="wfJumpTurnKBtn" class="action-btn" data-action="openSessionTurn" data-cascade-id="${esc(sessionIdAttr)}" data-branch-id="${esc(branchId)}" data-turn-index="${turnIdx}">${esc(tBi(`Open Session Turn ${turnNum} →`, `打开所属对话第 ${turnNum} 轮 →`))}</button>`
-        + `<button type="button" id="wfJumpCtxBtn" class="action-btn is-primary" data-action="openContextAtTurn" data-cascade-id="${esc(sessionIdAttr)}" data-branch-id="${esc(branchId)}" data-turn-index="${turnIdx}">${esc(tBi(`Context at Turn ${turnNum} →`, `查看第 ${turnNum} 轮空间构成 →`))}</button>`
-        + `</div></footer></div>`;
+    const retry = row.retries && row.retries > 0 ? tBi(`${row.retries} retries`, `重试 ${row.retries} 次`) : '';
+    const error = row.errorCode && /^[A-Za-z0-9_:.-]{1,48}$/.test(row.errorCode) ? row.errorCode : '';
+    const facts = [retry, error,
+        isSlowWait(wf.ttftMs) ? slowLabel() : '', cacheEligible && !nt.cacheRead ? tBi('Cache miss', '缓存未命中') : '', row.compacted ? tBi('Compacted', '已压缩') : '', row.rewound ? tBi('Rewound', '已回退') : ''].filter(Boolean);
+    const showSession = sessionHandle !== 's:0' || (!history && !privacyMasked && Boolean(row.sessionId));
+    return `<div class="req-waterfall-drawer" data-drawer-kind="waterfall" data-req-id="${key}" data-timing-provenance="${wf.timingProvenance}">`
+        + `<div class="wf-actions"><button type="button" data-action="closePersistentDrawer">← ${tBiHtml('Requests', '返回请求')}</button>`
+        + action('id', tBi('Copy ID', '复制编号')) + action('row', tBi('Copy row', '复制此行'))
+        + `<span id="reqDrawerFeedback" role="status"></span></div>`
+        + `<header><div class="wf-actions">${statusHtml(row)} ${facts.map(esc).join(' · ')}</div>`
+        + `<h3>${esc(session)}</h3><small>${meta}</small><small class="wf-id">${key}</small>`
+        + `<div>${tBiHtml('Requested', '请求模型')} · ${esc(row.model)}</div>`
+        + (row.responseModel && row.responseModel !== row.model ? `<div>${tBiHtml('Actual', '实际模型')} · ${esc(row.responseModel)}</div>` : '')
+        + `</header><dl class="wf-stats">`
+        + metric('First output', '等待首次输出', wf.ttftMs === null ? tBi('No timing', '缺少计时') : metricDisplay(wf.ttftMs / 1000, 'ttft'))
+        + metric('Active time', '请求耗时', activeHeadline)
+        + metric('Est. cost (1×)', '估算费用 (1×)', costText(row, options ?? {}))
+        + metric('Tokens', '词元总量', nt.hasAnyEvidence ? nt.wholeTokens.toLocaleString() : '—')
+        + metric('Cache reuse', '缓存复用', hitStr)
+        + metric('Speed', '生成速度', wf.decodeSpeedTokPerSec === null ? '—' : `${wf.decodeSpeedTokPerSec.toFixed(1)} ${unit}`)
+        + `</dl><div class="wf-actions">`
+        + `<button type="button" id="wfJumpCtxBtn" aria-controls="reqTokenDetail" aria-expanded="false">${tBiHtml('Token breakdown', '词元明细')} ▾</button>`
+        + `<button type="button" id="wfJumpTurnKBtn" data-action="openSessionTurn" data-request-id="${key}" data-session-handle="${esc(sessionHandle)}"${!history && !privacyMasked && row.sessionId ? ` data-cascade-id="${esc(row.sessionId)}"` : ''}${showSession ? '' : ' disabled'}>${tBiHtml('Open session', '打开所属会话')} →</button></div>`
+        + `<dl class="wf-stats" id="reqTokenDetail" hidden>`
+        + metric('Total input', '总输入', nt.totalPrompt.toLocaleString())
+        + metric('Output incl. thinking', '输出（含思考）', nt.effectiveOut.toLocaleString())
+        + metric('New input', '新输入', nt.inNew.toLocaleString())
+        + metric('Thinking', '思考', nt.thinking.toLocaleString())
+        + metric('Cache read', '缓存读取', cacheEligible ? nt.cacheRead.toLocaleString() : '—')
+        + metric('Cache write', '缓存写入', cacheEligible ? nt.totalWrite.toLocaleString() : '—')
+        + (typeof row.contextTokensUsed === 'number' && Number.isFinite(row.contextTokensUsed) && row.contextTokensUsed >= 0
+            ? metric('Context at request (estimated)', '请求时上下文（估算）', `≈${row.contextTokensUsed.toLocaleString()}`) : '')
+        + metric('Context change (estimated)', '上下文变化（估算）', metricDisplay(deltaValue(row), 'ctxDelta', undefined, true))
+        + `</dl><div class="wf-caption">${esc(activeSubline)}</div><div class="wf-stages-list">${stages}</div></div>`;
 }
 
 /**
  * Resolve dynamic lent-filter pill label from current `privacyMasked` state without ever caching raw session titles.
  */
-export function resolveLentFilterLabel(
-    lentFilter: RequestLentFilter,
-    allRows: readonly RequestLedgerRow[],
-    options?: { privacyMasked?: boolean; copyRegister?: CopyRegisterMode },
-): string {
-    const privacyMasked = Boolean(options?.privacyMasked);
-    const reg: CopyRegisterMode = options?.copyRegister ?? 'plain';
-    if (lentFilter.dim === 'model') {
-        return lentFilter.value;
-    }
-    if (lentFilter.dim === 'tool') {
-        const meta = TOOL_CATEGORY_META.find((c) => c.id === lentFilter.value) ?? TOOL_CATEGORY_META[TOOL_CATEGORY_META.length - 1];
-        return regCopy(reg, meta.pEn, meta.tEn, meta.pZh, meta.tZh);
-    }
-    const sessionIds = Array.from(new Set(allRows.map((r) => r.sessionId).filter((s): s is string => Boolean(s))));
-    const sessionHandleMap = new Map(sessionIds.map((id, idx) => [id, `s:${idx + 1}`]));
-    const idx = sessionIds.findIndex((id) => sessionHandleMap.get(id) === lentFilter.value || id === lentFilter.value);
-    const alias = idx >= 0 ? `Session #${idx + 1}` : 'Session #1';
-    if (privacyMasked) {
-        return alias;
-    }
-    const match = allRows.find((r) => resolveSessionOpaqueHandle(r, sessionHandleMap) === lentFilter.value || r.sessionId === lentFilter.value);
-    return match?.sessionTitle || match?.sessionAlias || alias;
+function rankKey(r: RequestLedgerRow, dim: RequestLeaderboardDimension): string {
+    if (dim === 'agent') { return resolveSessionOpaqueHandle(r); }
+    if (dim === 'workspace') { return resolveWorkspaceOpaqueHandle(r); }
+    return dim === 'tool' ? requestToolKey(r) : r.model;
 }
+
+function rankLabel(
+    key: string, dim: RequestLeaderboardDimension, row: RequestLedgerRow | undefined, options: RequestsTabRenderOptions,
+): string {
+    if (!row && options.historyNotice && dim !== 'tool') {
+        return dim === 'agent' ? tBi('Session', '会话') : dim === 'workspace' ? tBi('Project', '项目') : tBi('Model', '模型');
+    }
+    if (dim === 'model') { return key; }
+    if (dim === 'tool') {
+        if (key === 'none') { return tBi('No tool recorded', '无工具记录'); }
+        const meta = TOOL_CATEGORY_META.find(tool => tool.id === key) ?? TOOL_CATEGORY_META.at(-1)!;
+        return regCopy(options.copyRegister ?? 'plain', meta.pEn, meta.tEn, meta.pZh, meta.tZh);
+    }
+    if (!row) { return tBi('Unavailable', '已不在记录中'); }
+    return dim === 'workspace' ? workspaceLabel(row, !!options.privacyMasked) : sessionLabel(row, !!options.privacyMasked);
+}
+
+export function resolveLentFilterLabel(
+    lent: RequestLentFilter, rows: readonly RequestLedgerRow[], options: RequestsTabRenderOptions = {},
+): string {
+    const all = prepareRequestLedgerRows(rows, !!options.privacyMasked);
+    return rankLabel(lent.value, lent.dim, all.find(r => rankKey(r, lent.dim) === lent.value), options);
+}
+
+const dimField = { model: 'modelFilter', agent: 'sessionFilter', workspace: 'workspaceFilter' } as const;
 
 export function buildRequestsLeaderboardHtml(
     filtered: readonly RequestLedgerRow[],
-    options?: {
-        leaderDim?: RequestLeaderboardDimension;
-        lentFilter?: RequestLentFilter | null;
-        privacyMasked?: boolean;
-        copyRegister?: CopyRegisterMode;
-    },
+    options: RequestsTabRenderOptions & { lentFilter?: RequestLentFilter | null } = {},
 ): string {
-    const dim: RequestLeaderboardDimension = options?.leaderDim ?? 'model';
-    const privacyMasked = Boolean(options?.privacyMasked);
-    const reg: CopyRegisterMode = options?.copyRegister ?? 'plain';
-    const sessionIds = Array.from(new Set(filtered.map((r) => r.sessionId).filter((s): s is string => Boolean(s))));
-    const sessionHandleMap = new Map(sessionIds.map((id, idx) => [id, `s:${idx + 1}`]));
-    const sessionAliasMap = new Map(sessionIds.map((id, idx) => [id, `Session #${idx + 1}`]));
-
-    const buckets = new Map<string, { key: string; label: string; count: number; tok: number }>();
-    for (const r of filtered) {
-        let key = r.model;
-        let label = r.model;
-        if (dim === 'agent') {
-            key = resolveSessionOpaqueHandle(r, sessionHandleMap);
-            const alias = (r.sessionId && sessionAliasMap.get(r.sessionId)) || r.sessionAlias || 'Session #1';
-            label = privacyMasked
-                ? redactPrivacyString(r.sessionTitle || alias, true, alias)
-                : (r.sessionTitle || alias);
-        } else if (dim === 'tool') {
-            const catId = classifyRequestToolCategory(r.toolCategory, r.toolNames);
-            key = catId;
-            const meta = TOOL_CATEGORY_META.find((c) => c.id === catId) ?? TOOL_CATEGORY_META[TOOL_CATEGORY_META.length - 1];
-            label = regCopy(reg, meta.pEn, meta.tEn, meta.pZh, meta.tZh);
-        }
-        const prev = buckets.get(key) ?? { key, label, count: 0, tok: 0 };
-        prev.count += 1;
-        prev.tok += normalizeRequestTokens(r).wholeTokens;
-        buckets.set(key, prev);
-    }
-
-    const sorted = [...buckets.values()].sort((a, b) => b.tok - a.tok);
-    const top7 = sorted.slice(0, 7);
-    const restCount = Math.max(0, sorted.length - 7);
-    const maxTok = Math.max(1, top7[0]?.tok ?? 1);
-
-    const dimBtns = ([
-        ['model', tBi('Model', '模型')],
-        ['agent', tBi('Chat', '对话')],
-        ['tool', tBi('Tool', '工具')],
-    ] as const).map(([d, lbl]) =>
-        `<button type="button" data-lb-dim="${d}" aria-pressed="${dim === d ? 'true' : 'false'}">${esc(lbl)}</button>`,
-    ).join('');
-
-    const itemsHtml = top7.length === 0
-        ? `<div class="req-lb-empty">${tBiHtml('No ranking entries (0 matches)', '当前筛选无排行数据 (0 条)')}</div>`
-        : `<div class="req-lb-list tnum">${top7.map((it, idx) => {
-            const active = Boolean(options?.lentFilter && options.lentFilter.dim === dim && options.lentFilter.value === it.key);
-            const pct = Math.max(4, Math.round((it.tok / maxTok) * 100));
-            const color = MINERAL_SERIES_PALETTE[idx % MINERAL_SERIES_PALETTE.length].stroke;
-            return `<button type="button" data-lb-pick="${esc(it.key)}" aria-pressed="${active ? 'true' : 'false'}" class="req-lb-item${active ? ' is-active' : ''}">`
-                + `<div class="req-lb-row"><span data-lb-lbl class="truncate font-medium">${esc(it.label)}</span>`
-                + `<span data-lb-val class="req-lb-val">${it.count}× · ${esc(formatCompactTokens(it.tok))}</span></div>`
-                + `<div class="req-lb-track"><div data-lb-bar class="req-lb-fill" style="width:${pct}%;background:${color};"></div></div>`
-                + `</button>`;
-        }).join('')}${restCount > 0 ? `<div class="req-lb-more">${esc(tBi(`+${restCount} other entries`, `其他 (${restCount})`))}</div>` : ''}</div>`;
-
-    return `<aside class="req-leaderboard" id="reqLeaderboardHost" style="min-width:0;width:100%;max-width:272px;">`
-        + `<div class="req-lb-head"><span class="font-semibold">${tBiHtml('Top-7 Leaderboard', 'Top 排行联动筛选')}</span>`
-        + `<div class="btn-seg">${dimBtns}</div></div>`
-        + itemsHtml
-        + `</aside>`;
+    const dim = options.leaderDim ?? 'model';
+    const metric = options.metric ?? 'tokens';
+    const lent = options.lentFilter ?? options.filter?.lentFilter;
+    const selected = lent?.dim === dim ? lent.value : dim === 'tool' ? null : options.filter?.[dimField[dim]];
+    const rows = filtered.some(r => !r.sessionHandle || !r.workspaceHandle) ? prepareRequestLedgerRows(filtered, !!options.privacyMasked) : filtered;
+    const groups = groupRows(rows, r => rankKey(r, dim));
+    const models = options.modelOrder ?? byVolume(rows);
+    const ranked = [...groups].map(([key, items]) => ({
+        key, label: rankLabel(key, dim, items[0], options), count: items.length,
+        val: metricValue(items, metric, options.tariffs),
+    })).sort((a, b) => (b.val ?? -Infinity) - (a.val ?? -Infinity) || a.label.localeCompare(b.label)).slice(0, 7);
+    const max = Math.max(...ranked.map(x => Math.abs(x.val ?? 0))) || 1;
+    const dims = ([
+        ['model', tBi('Model', '模型')], ['agent', tBi('Session', '会话')],
+        ['workspace', tBi('Project', '项目')], ['tool', tBi('Tool', '工具')],
+    ] as const).map(([id, text]) =>
+        `<button type="button" data-lb-dim="${id}" aria-pressed="${id === dim}">${esc(text)}</button>`).join('');
+    const list = ranked.map(({ label, key, count, val }, idx) => {
+        const pal = dim === 'model' ? modelColor(key, models) : SERIES[idx];
+        const str = metricDisplay(val, metric, options.currency);
+        const tip = richTipAttrs({ key: `req-rank-${dim}-${idx}`, title: label, body:
+            `${tBi(`${count} requests`, `${count} 次请求`)} · ${metricLabel(metric)} ${str}` });
+        return `<button type="button" data-action="filterRequestRank" data-lb-pick="${esc(key)}" aria-pressed="${selected === key}" class="req-lb-item"${tip}>`
+            + `<span data-lb-lbl>${esc(label)}</span><strong data-lb-val>${esc(str)}</strong>`
+            + `<span class="req-lb-track"><i data-lb-bar style="width:${100 * Math.abs(val ?? 0) / max}%;background:${pal.stroke}"></i></span></button>`;
+    }).join('');
+    return `<aside class="req-leaderboard" id="reqLeaderboardHost" style="max-width:272px" aria-label="${esc(tBi('Top 7', '前 7 名'))}">`
+        + `<div class="rq-seg" role="group" aria-label="${esc(tBi('Rank by', '排行维度'))}">${dims}</div>`
+        + `<div class="req-lb-list" data-scroll-key="req-leaders">${list || `<span class="req-muted">${tBiHtml('No matches', '暂无排行')}</span>`}</div></aside>`;
 }
 
-/**
- * Full Tab 2 `Requests` SSR / Dynamic View Builder.
- * Preserves `#slot-activity` and `#req-ledger-heading` (`tabindex="-1"`) anchors for `tab-routes.ts`.
- */
-export function buildRequestsTabContent(
-    allRows: readonly RequestLedgerRow[],
-    options: RequestsTabRenderOptions = {},
-): string {
-    const reg: CopyRegisterMode = options.copyRegister ?? 'plain';
-    const privacyMasked = Boolean(options.privacyMasked);
-    const metric: RequestMetricMode = options.metric ?? 'tokens';
-    const chartStyle: RequestChartStyle = options.chartStyle ?? 'bar';
-    const filter = options.filter ?? {};
-    const filtered = options.emptySessionState
-        ? []
-        : filterAndSortRequests(allRows, filter, options.tariffs);
-    const sum = summarizeFilteredRequests(filtered, options.emptySessionState ? 0 : allRows.length, options.tariffs);
-    const unit = formatSpeedUnitLabel(reg);
+function statuses() {
+    return [
+        ['all', tBi('All', '全部')], ['ok', tBi('Success', '直接成功')], ['failed', tBi('Failed', '失败')], ['retried', tBi('Retry success', '重试后成功')],
+        ['anomaly', tBi('Combined', '组合筛选')], ['miss', tBi('Cache miss', '缓存未命中')],
+        ['slow', slowLabel()], ['retry', tBi('Failed or retried', '重试或失败')],
+        ['compact', tBi('Compacted', '已压缩')],
+    ] as const;
+}
 
-    // 1. Takeaway CTA Banner
-    let takeawayHtml: string;
-    if (options.emptySessionState || allRows.length === 0) {
-        takeawayHtml = `<div class="conclusion-bar" id="reqConclusionSlot">`
-            + `<span><strong>${tBiHtml('Takeaway: ', '结论：')}</strong>${tBiHtml('0-session empty state active; no model requests recorded yet.', '当前暂无模型请求记录（下方指标与图表均诚实归零）。')}</span>`
-            + `<button type="button" id="reqRestoreBtn" data-action="refresh" class="action-btn is-primary">${tBiHtml('Refresh Telemetry →', '立即同步请求 →')}</button>`
-            + `</div>`;
-    } else if (filtered.length === 0) {
-        takeawayHtml = `<div class="conclusion-bar" id="reqConclusionSlot">`
-            + `<span><strong>${tBiHtml('Takeaway: ', '结论：')}</strong>${tBiHtml('Current filter matches 0 requests (all KPIs, chart series, and rankings reflect 0 records).', '当前筛选条件匹配 0 条请求记录（下方指标与图表均已诚实归零）。')}</span>`
-            + `<button type="button" id="reqResetFiltersBtn" data-action="resetRequestFilters" class="action-btn is-primary">${tBiHtml('Reset Filters →', '重置筛选条件 →')}</button>`
-            + `</div>`;
-    } else {
-        const reuseNote = sum.reusePct === null
-            ? tBi('cache unreported', '缓存统计未上报')
-            : tBi(`${sum.reusePct.toFixed(2)}% token cache reuse`, `词元缓存复用达 ${sum.reusePct.toFixed(2)}%`);
-        const summaryMsg = (sum.failCount > 0 || sum.retryCount > 0 || sum.missCount > 0)
-            ? tBi(
-                `Across ${sum.count.toLocaleString()} filtered calls (${formatCompactTokens(sum.totalTok)}): ${sum.failCount} failed, ${sum.retryCount} retried, and ${sum.missCount} cold-cache misses; ${reuseNote}.`,
-                `当前筛选共 ${sum.count.toLocaleString()} 次请求（${formatCompactTokens(sum.totalTok)}）：含 ${sum.failCount} 次失败中断、${sum.retryCount} 次重试与 ${sum.missCount} 次缓存未命中，${reuseNote}。`,
-            )
-            : tBi(
-                `All ${sum.count.toLocaleString()} filtered calls (${formatCompactTokens(sum.totalTok)}) succeeded on first attempt with ${reuseNote}.`,
-                `当前筛选 ${sum.count.toLocaleString()} 次请求（${formatCompactTokens(sum.totalTok)}）全部一次成功，${reuseNote}。`,
-            );
-        const slowestRow = filtered.slice().sort((a, b) => (sanitizeDurationMs(b.ttftSeconds) ?? -1) - (sanitizeDurationMs(a.ttftSeconds) ?? -1))[0] || filtered[0];
-        const canFilterAnomalies = (filter.statusFilter ?? 'all') === 'all' && sum.anomalyCount > 0;
-        const canSetPrice = !canFilterAnomalies && sum.priceableUnpricedModels.length > 0;
-        const ctaLabel = canFilterAnomalies
-            ? tBi(`Filter Anomalies (${sum.anomalyCount}) →`, `仅看异常请求 (${sum.anomalyCount}) →`)
-            : canSetPrice
-                ? tBi(`Set Price (${sum.priceableUnpricedModels.length}) →`, `补齐未定价模型 (${sum.priceableUnpricedModels.length}) →`)
-                : tBi(`Inspect Slowest ${slowestRow.id} →`, `查看最慢请求 ${slowestRow.id} →`);
-        const ctaMode = canFilterAnomalies ? 'filter_anomalies' : canSetPrice ? 'set_price' : 'inspect_slowest';
-        takeawayHtml = `<div class="conclusion-bar" id="reqConclusionSlot">`
-            + `<span><strong>${tBiHtml('Takeaway: ', '结论：')}</strong>${esc(summaryMsg)}</span>`
-            + `<button type="button" id="reqJumpAnomalyBtn" data-req-cta="${ctaMode}" data-target-id="${esc(slowestRow.id)}" class="action-btn">${esc(ctaLabel)}</button>`
-            + `</div>`;
+function times() {
+    return [
+        ['all', tBi('All time', '全部时间')], ['1h', tBi('Last hour', '近 1 小时')], ['today', tBi('Today', '今天')],
+        ['24h', tBi('Last 24 hours', '近 24 小时')], ['7d', tBi('Last 7 days', '近 7 天')],
+        ['30d', tBi('Last 30 days', '近 30 天')], ['90d', tBi('Last 90 days', '近 90 天')],
+        ['custom', tBi('Custom dates', '自选日期')],
+    ] as const;
+}
+
+function columns(reg: CopyRegisterMode = 'plain') {
+    return [
+        ['time', tBi('Time', '时间')], ['session', tBi('Session', '会话 / 项目')], ['model', tBi('Model', '请求模型')],
+        ['status', tBi('Result', '结果')], ['ttft', metricLabel('ttft', reg)], ['tokens', tBi('In + out', '输入 + 输出')],
+        ['cache', tBi('Reuse', '复用率')], ['speed', formatSpeedUnitLabel(reg)],
+        ['delta', metricLabel('ctxDelta', reg)], ['cost', metricLabel('cost')],
+    ] as const;
+}
+
+function slowLabel(): string {
+    return tBi('First output after 4s', '首次输出等待超过 4 秒');
+}
+
+function period(f: RequestFilterState): string {
+    if (f.bucket) { return intervalText(f.bucket.fromMs, f.bucket.toMs); }
+    if (f.timeRange === 'custom' && (f.customFrom || f.customTo)) {
+        return (f.customFrom || '…') + ' – ' + (f.customTo || '…');
     }
+    return times().find(t => t[0] === (f.timeRange ?? 'all'))![1];
+}
 
-    // 2. Filter-Connected 5-KPI Strip (`#slot-activity` preserved & focusable!)
-    const okPct = sum.count > 0 ? `${(((sum.count - sum.failCount) / sum.count) * 100).toFixed(1)}% OK` : '—';
-    const spendDisplay = sum.count === 0
-        ? formatCurrencyAmount(0, options.currency, { mode: 'standard' })
-        : sum.pricedSpendUsd === null
-            ? (sum.noEvidenceOnly ? '—' : tBi('Unpriced', '待设单价'))
-            : `${formatCurrencyAmount(sum.pricedSpendUsd, options.currency, { mode: 'standard' })}${sum.unpricedCount > 0 ? '+' : ''}`;
+function timeChoices(f: RequestFilterState): string {
+    return (f.bucket ? `<option value="bucket" selected disabled>${esc(period(f))}</option>` : '')
+        + choices(times(), f.bucket ? undefined : f.timeRange);
+}
 
-    const isSurcharge = sum.netSavePct !== null && sum.netSavePct < -1e-9;
-    const saveSubline = sum.count === 0
-        ? '—'
-        : sum.noEvidenceOnly
-            ? tBi('No token evidence', '无词元计费凭证')
-            : sum.netSavePct === null
-                ? (sum.unpricedCount > 0 ? tBi(`${sum.unpricedCount} unpriced calls`, `${sum.unpricedCount} 条待设单价`) : '—')
-                : isSurcharge
-                    ? tBi(`Net cache write +${Math.abs(sum.netSavePct).toFixed(1)}%`, `缓存写入净投入 +${Math.abs(sum.netSavePct).toFixed(1)}%`)
-                    : tBi(`Net saved ${sum.netSavePct.toFixed(1)}%`, `按费率净省 ${sum.netSavePct.toFixed(1)}%`);
+function choices(entries: readonly (readonly [string, string])[], selected?: string): string {
+    return entries.map(([value, name]) =>
+        `<option value="${esc(value)}"${value === selected ? ' selected' : ''}>${esc(name)}</option>`).join('');
+}
 
-    const kpiHtml = `<div id="slot-activity" tabindex="-1" class="req-kpi-grid" data-req-kpi-slot="true">`
-        + `<div class="card-2 req-kpi"><div class="req-kpi-lbl">${tBiHtml('Filtered Volume', '筛选词元总量')}</div><div data-req-kpi-vol class="req-kpi-val tnum">${esc(formatCompactTokens(sum.totalTok))}</div><div class="req-kpi-sub tnum">${esc(formatCompactTokens(sum.inNewTok))} ${tBiHtml('in', '新发')} · ${esc(formatCompactTokens(sum.outTok))} ${tBiHtml('out', '输出')} · ${esc(formatCompactTokens(sum.cacheReadTok))} ${tBiHtml('cache', '复用')}</div></div>`
-        + `<div class="card-2 req-kpi"><div class="req-kpi-lbl">${tBiHtml('Filtered / Total', '筛选 / 总请求数')}</div><div data-req-kpi-cnt class="req-kpi-val tnum">${sum.count.toLocaleString()} <small>/ ${sum.totalAvailableCount.toLocaleString()}</small></div><div class="req-kpi-sub tnum"><span>${esc(okPct)}</span> · <span>${sum.failCount} ×</span> · ${sum.retryCount} ↻</div></div>`
-        + `<div class="card-2 req-kpi"><div class="req-kpi-lbl">${tBiHtml('Filtered Est. Spend (1×)', '筛选参考花费 (1×)')}</div><div data-req-kpi-spend class="req-kpi-val tnum">${esc(spendDisplay)}</div><div class="req-kpi-sub tnum">${esc(saveSubline)}</div></div>`
-        + `<div class="card-2 req-kpi"><div class="req-kpi-lbl">${tBiHtml('Token Reuse %', '上文缓存复用率')}</div><div data-req-kpi-reuse class="req-kpi-val tnum">${esc(sum.reuseDisplay)}</div><div class="req-kpi-sub">${tBiHtml('Excludes unreported aborts', '剔除未上报中断调用')}</div></div>`
-        + `<div class="card-2 req-kpi"><div class="req-kpi-lbl">${esc(regCopy(reg, 'Median Speed', 'Median Decode', '中位生成速度', '中位 Decode 速率'))}</div><div data-req-kpi-speed class="req-kpi-val tnum">${esc(sum.medSpeed === null ? '—' : `${sum.medSpeed.toFixed(1)} ${unit}`)}</div><div class="req-kpi-sub tnum">${esc(sum.medTtftSec === null ? '—' : regCopy(reg, `Median first token ${sum.medTtftSec.toFixed(2)}s`, `Median TTFT ${sum.medTtftSec.toFixed(2)}s`, `中位首字响应 ${sum.medTtftSec.toFixed(2)}s`, `Median TTFT ${sum.medTtftSec.toFixed(2)}s`))}</div></div>`
-        + `</div>`;
-
-    // 3. Collapsible "What Each Request Sends" Chip (collapsed by default)
-    const payloadOpen = Boolean(options.payloadOpen);
-    const shares = options.payloadShares ?? [
-        { key: 'tool_results' as const, pct: 48 },
-        { key: 'chat' as const, pct: 19 },
-        { key: 'skills' as const, pct: 14 },
-        { key: 'rules' as const, pct: 10 },
-        { key: 'thinking' as const, pct: 9 },
-    ];
-    const partName = (k: 'tool_results' | 'chat' | 'skills' | 'rules' | 'thinking'): string => {
-        if (k === 'tool_results') { return regCopy(reg, 'Tool outputs', 'Tool Results', '工具返回结果', 'Tool Results'); }
-        if (k === 'chat') { return regCopy(reg, 'Conversation', 'Chat History', '对话历史', 'Chat History'); }
-        if (k === 'skills') { return regCopy(reg, 'Tools & skills', 'Tools + Skills', '工具与技能', 'Tools + Skills'); }
-        if (k === 'rules') { return regCopy(reg, 'System & rules', 'System + Rules', '系统与规则', 'System + Rules'); }
-        return tBi('Thinking', '思考推演');
+export function requestFilterChoices(allRows: readonly RequestLedgerRow[], options: RequestsTabRenderOptions): Record<string, string> {
+    const f = options.filter ?? {};
+    const result: Record<string, string> = {
+        reqTimeRange: timeChoices(f),
+        reqSourceFilter: choices([['all', tBi('All sources', '全部来源')], ...[...new Set(allRows.map(x => x.source))]
+            .filter((s): s is RequestSourceSurface => !!s).sort().map(s => [s, requestSourceLabel(s)] as const)], f.sourceFilter),
+        reqSortSelect: choices(columns(options.copyRegister), f.sortCol),
     };
-    const payloadExpandedHtml = payloadOpen
-        ? (() => {
-            const gapped = layoutGappedSvgSegments(
-                shares.map((s) => ({
-                    ...s,
-                    weight: s.pct,
-                    strokeW: 0.5,
-                    color: PAYLOAD_PARTITION_STYLE[s.key].color,
-                    fill: options.usePatterns ? `url(#${PAYLOAD_PARTITION_STYLE[s.key].pat})` : PAYLOAD_PARTITION_STYLE[s.key].color,
-                })),
-                300,
-                1.5,
-            );
-            const rects = gapped.map((sg) =>
-                `<rect x="${sg.x.toFixed(2)}" y="0" width="${sg.w.toFixed(2)}" height="9" fill="${sg.fill}" stroke="${sg.color}" stroke-width="${sg.strokeW}"/>`,
-            ).join('');
-            const legend = shares.map((s) =>
-                `<span><i style="display:inline-block;width:8px;height:8px;background:${PAYLOAD_PARTITION_STYLE[s.key].color};"></i> ${esc(partName(s.key))} ${s.pct}%</span>`,
-            ).join(' ');
-            return `<div class="req-payload-expanded"><svg viewBox="0 0 300 9" preserveAspectRatio="none" style="width:100%;height:9px;">${rects}</svg><div class="req-payload-legend tnum">${legend}</div></div>`;
-        })()
-        : '';
+    const fields = [
+        ['model', 'reqModelFilter', tBi('All models', '全部模型')],
+        ['agent', 'reqSessionFilter', tBi('All sessions', '全部会话')],
+        ['workspace', 'reqWorkspaceFilter', tBi('All projects', '全部项目')],
+    ] as const;
+    for (const [dim, id, heading] of fields) {
+        const selected = f.lentFilter?.dim === dim ? f.lentFilter.value : f[dimField[dim]];
+        const labels = new Map<string, string>();
+        for (const r of allRows) {
+            const key = rankKey(r, dim);
+            if (!labels.has(key)) { labels.set(key, rankLabel(key, dim, r, options)); }
+        }
+        if (selected && selected !== 'all' && !labels.has(selected)) {
+            labels.set(selected, options.historyNotice ? rankLabel(selected, dim, undefined, options) : tBi('Unavailable', '已不在记录中'));
+        }
+        result[id] = choices([['all', heading], ...[...labels].sort((a, b) => a[1].localeCompare(b[1]))], selected);
+    }
+    return result;
+}
 
-    const payloadChipHtml = `<div id="reqPayloadSlot" class="card-2 req-payload-chip">`
-        + `<button type="button" id="togglePayloadBtn" aria-expanded="${payloadOpen ? 'true' : 'false'}" class="req-payload-btn">`
-        + `<span>${payloadOpen ? '▾' : '▸'}</span>`
-        + `<span>${esc(regCopy(reg, 'What Each Request Sends', 'Per-Request Payload Share', '每次发送内容占比', '单次请求载荷构成'))}</span>`
-        + `<span class="tnum" style="color:var(--ed-ink-muted);">· ${esc(`${partName(shares[0].key)} ${shares[0].pct}% · ${partName(shares[1].key)} ${shares[1].pct}%`)}</span>`
-        + `</button>`
-        + payloadExpandedHtml
-        + `</div>`;
-
-    // 4. 7-Metric Trend Chart + 272px Top-7 Leaderboard
-    const metricButtons = ([
-        ['tokens', regCopy(reg, 'Volume', 'Tokens', '用量', 'Tokens')],
-        ['cost', tBi('Cost', '花费')],
-        ['requests', tBi('Requests', '请求数')],
-        ['speed', tBi('Speed', '速度')],
-        ['ttft', regCopy(reg, 'First Token', 'TTFT', '首字响应', 'TTFT')],
-        ['ctxDelta', regCopy(reg, 'Space Δ', 'Context Δ', '空间增量', 'Context Δ')],
-        ['cache', tBi('Cache %', '缓存复用%')],
-    ] as const).map(([mKey, lbl]) =>
-        `<button type="button" data-req-m="${mKey}" aria-pressed="${metric === mKey ? 'true' : 'false'}">${esc(lbl)}</button>`,
-    ).join('');
-
-    const styleButtons = `<button type="button" data-req-s="bar" aria-pressed="${chartStyle === 'bar' ? 'true' : 'false'}">${tBiHtml('Bars', '柱状图')}</button>`
-        + `<button type="button" data-req-s="line" aria-pressed="${chartStyle === 'line' ? 'true' : 'false'}">${esc(regCopy(reg, 'Lines', 'Monotone-X', '折线图', 'Monotone-X'))}</button>`;
-
-    const chartSvgHtml = buildRequestsChartSvg(filtered, {
-        hostWidthPx: options.hostChartWidthPx ?? (options.viewportWidthPx && options.viewportWidthPx < 640 ? Math.min(304, options.viewportWidthPx - 32) : 620),
-        metric,
-        chartStyle,
-        timeRange: filter.timeRange,
-        usePatterns: options.usePatterns,
-        currency: options.currency,
-        tariffs: options.tariffs,
-        nowMs: filter.nowMs,
-    });
-    const leaderboardHtml = buildRequestsLeaderboardHtml(filtered, {
-        leaderDim: options.leaderDim,
-        lentFilter: filter.lentFilter,
-        privacyMasked,
-        copyRegister: reg,
-    });
-
-    // 5. Filter Toolbar, Lent Filter Pill & Expandable Orchestrator Split
-    const lentHtml = filter.lentFilter
-        ? `<button type="button" id="clearLentFilterBtn" data-lent-dim="${esc(filter.lentFilter.dim)}" data-lent-handle="${esc(filter.lentFilter.value)}" class="action-btn is-active">${esc(`${tBi('Leaderboard filter: ', '榜单筛选：')}${resolveLentFilterLabel(filter.lentFilter, allRows, { privacyMasked, copyRegister: reg })} ✕`)}</button>`
-        : '';
-
-    const statusBtns = ([
-        ['all', tBi('All Status', '全部状态')],
-        ['anomaly', tBi('Anomalies', '全部异常')],
-        ['miss', tBi('Cache Miss', '缓存未命中')],
-        ['slow', regCopy(reg, 'Slow First Token (>4s)', 'Slow TTFT (>4s)', '首字偏慢 (>4s)', '慢 TTFT (>4s)')],
-        ['retry', tBi('Retried / Failed', '重试与失败')],
-        ['compact', regCopy(reg, 'Auto-Compacted', 'Checkpoint', '自动精简记录', 'Checkpoint 压缩')],
-    ] as const).map(([fKey, lbl]) =>
-        `<button type="button" data-req-f="${fKey}" aria-pressed="${(filter.statusFilter ?? 'all') === fKey ? 'true' : 'false'}" class="action-btn">${esc(lbl)}</button>`,
-    ).join('');
-
-    const mainCount = sum.count - sum.orchCount;
-    const orchOpen = Boolean(options.orchSplitOpen);
-    const orchSplitBtn = `<button type="button" id="toggleOrchSplitBtn" aria-expanded="${orchOpen ? 'true' : 'false'}" class="action-btn tnum">${esc(regCopy(
-        reg,
-        `Main ${mainCount} · Background ${sum.orchCount} ${orchOpen ? '▴' : '▾'}`,
-        `Orchestrator Split: ${mainCount} / ${sum.orchCount} ${orchOpen ? '▴' : '▾'}`,
-        `主回复 ${mainCount} · 后台调度 ${sum.orchCount} ${orchOpen ? '▴' : '▾'}`,
-        `Orchestrator Split: ${mainCount} / ${sum.orchCount} ${orchOpen ? '▴' : '▾'}`,
-    ))}</button>`;
-
-    const orchSplitDrawer = orchOpen
-        ? `<div id="reqOrchSplitSlot" class="card-2 req-orch-split-panel tnum">`
-            + `<div><strong>${esc(regCopy(reg, 'Main Replies vs Background Routing Split: ', 'Orchestrator Sub-Model Call Split: ', '主对话与后台轻量调度分流明细：', 'Orchestrator Sub-Model Call Split: '))}</strong>`
-            + `${esc(tBi(
-                `Primary assistant replies: ${mainCount} (${formatCompactTokens(sum.totalTok - sum.orchTok)}) · Background routing calls: ${sum.orchCount} (${formatCompactTokens(sum.orchTok)})`,
-                `主对话回复 ${mainCount} 次（${formatCompactTokens(sum.totalTok - sum.orchTok)}） · 后台标题/摘要/路由调度 ${sum.orchCount} 次（${formatCompactTokens(sum.orchTok)}）`,
-            ))}</div>`
-            + (sum.orchGroups.length > 0
-                ? `<div class="req-orch-chips">${sum.orchGroups.map((og) => `<button type="button" data-orch-model="${esc(og.model)}" class="action-btn mono">${esc(og.model)}: <strong>${og.count}</strong> (${esc(formatCompactTokens(og.tok))})</button>`).join('')}</div>`
-                : '')
-            + `</div>`
-        : '<div id="reqOrchSplitSlot"></div>';
-
-    // 6. Virtualized Table (`#req-ledger-heading` focusable anchor + `<= 60` mounted DOM rows)
-    const isNarrow = typeof options.viewportWidthPx === 'number' && options.viewportWidthPx > 0 && options.viewportWidthPx < 720;
-    const virtual = renderRequestsVirtualRowsHtml(filtered, {
-        scrollTopPx: options.scrollTopPx,
-        viewportWidthPx: options.viewportWidthPx,
-        currency: options.currency,
-        privacyMasked,
-        copyRegister: reg,
-        activeWaterfallRowId: options.activeWaterfallRowId,
-        tariffs: options.tariffs,
-    });
-
-    const sortCol = filter.sortCol ?? 'time';
-    const sortDir = filter.sortDir ?? 'desc';
-    const sortHdr = (col: RequestSortColumn, en: string, zh: string): string => {
-        const active = sortCol === col;
-        const arrow = active ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ' ↕';
-        return `<button type="button" data-req-sort="${col}" class="req-sort-btn">${tBiHtml(en, zh)}<span class="tnum">${arrow}</span></button>`;
+function appliedFilters(rows: readonly RequestLedgerRow[], opts: RequestsTabRenderOptions): string {
+    const f = opts.filter ?? {};
+    const items: string[] = [];
+    const chip = (key: keyof RequestFilterState, label: string) => {
+        const id = key === 'lentFilter' ? ' id="clearLentFilterBtn"' : '';
+        items.push(`<button type="button"${id} data-req-clear="${key}" aria-label="${esc(tBi('Clear', '移除') + ' ' + label)}"><span>${esc(label)}</span> ×</button>`);
     };
+    if (f.timeRange && f.timeRange !== 'all') { chip('timeRange', period({ ...f, bucket: null })); }
+    if (f.bucket) { chip('bucket', intervalText(f.bucket.fromMs, f.bucket.toMs)); }
+    for (const dim of ['model', 'workspace', 'agent'] as const) {
+        const field = dimField[dim];
+        const value = f[field];
+        if (value && value !== 'all' && f.lentFilter?.dim !== dim) {
+            chip(field, rankLabel(value, dim, rows.find(r => rankKey(r, dim) === value), opts));
+        }
+    }
+    if (f.lentFilter) {
+        const { dim, value } = f.lentFilter;
+        chip('lentFilter', rankLabel(value, dim, rows.find(r => rankKey(r, dim) === value), opts));
+    }
+    if (f.statusFilter && f.statusFilter !== 'all') { chip('statusFilter', statuses().find(t => t[0] === f.statusFilter)![1]); }
+    if (f.sourceFilter && f.sourceFilter !== 'all') { chip('sourceFilter', requestSourceLabel(f.sourceFilter)); }
+    if (f.searchQuery) { chip('searchQuery', f.searchQuery); }
+    return items.join('');
+}
 
-    const waterfallHelpTip = richTipAttrs({
-        key: 'req-waterfall-help',
-        title: tBi('5-Stage Timing Breakdown', '单次请求 5 步耗时拆分'),
-        body: tBi(
-            'Click any request row to inspect Pre-Call Pause & Cache, First-Token Wait, Conserved Thinking/Decode split, and Tool Gap.',
-            '点击任意请求行可打开非模态抽屉，查看停顿与缓存、首字等待、守恒思考/正文拆分与工具执行间隔。',
-        ),
-        focusable: true,
+function statusButtons(f: RequestFilterState, sum: FilteredRequestsSummary, group: 'main' | 'more' | 'results') {
+    const buttons = statuses();
+    const known = sum.unknownCount < sum.count;
+    const counts: Partial<Record<RequestStatusFilter, string | number>> = {
+        failed: known ? sum.failCount : '—', retried: known ? sum.retryCount : '—', miss: sum.reusePct === null ? '—' : sum.missCount, anomaly: sum.anomalyCount,
+    };
+    return (group === 'more' ? buttons.slice(4) : buttons.slice(group === 'results' ? 2 : 0, 4)).map(([key, name]) => {
+        const val = group === 'main' ? undefined : counts[key];
+        const id = key === 'anomaly' ? ' id="reqJumpAnomalyBtn" data-req-cta="filter_anomalies"' : '';
+        return `<button type="button"${id} data-req-f="${key}" aria-pressed="${(f.statusFilter ?? 'all') === key}">${esc(name)}${val === undefined ? '' : ` <b>${val.toLocaleString()}</b>`}</button>`;
+    }).join('');
+}
+
+export function requestCountText(count: number, total: number, notice?: string): string {
+    return notice && !total ? '—' : `${count.toLocaleString()} / ${notice ? '—' : total.toLocaleString()}`;
+}
+
+function requestKpis(
+    rows: readonly RequestLedgerRow[], sum: FilteredRequestsSummary, options: RequestsTabRenderOptions,
+) {
+    const f = options.filter ?? {};
+    const { count, pricedCount, unpricedCount, pricedSpendUsd, speedSampleCount, ttftCount, slowCount } = sum;
+    const technical = options.copyRegister === 'technical';
+    const missing = count - pricedCount;
+    const n = pricedCount.toLocaleString(), m = missing.toLocaleString();
+    const coverage = !pricedCount || technical ? estimateCoverage(pricedCount, count)
+        : tBi(`${n} priced`, `按 ${n} 次估算`) + (missing ? tBi(` · ${m} unpriced`, `，另 ${m} 次缺少计价依据`) : '');
+    const spend = pricedSpendUsd === null ? (unpricedCount ? tBi('Unpriced', '待设单价') : '—')
+        : formatCurrencyAmount(pricedSpendUsd, options.currency) + (technical && missing ? '+' : '');
+    const hints: Record<RequestMetricMode, string> = {
+        tokens: tBi('Input includes cache reads and writes. Output includes thinking.', '输入含缓存读写，输出含思考词元。'),
+        requests: tBi('Matching / recorded', '符合筛选 / 已记录') + ' · ' + requestCountText(count, sum.totalAvailableCount, options.historyNotice),
+        cost: tBi('Only calls with known rates and usage are included.', '只计入有用量和单价的请求。'),
+        cache: tBi('Reused / measured input. Trend uses the per-call median.', '复用词元占有缓存记录的输入的比例。趋势按请求取中位数。'),
+        speed: tBi('Median for streams ≥300 ms and ≥20 tokens.', '输出至少 300 毫秒且不少于 20 个词元的请求，取速度中位数。'),
+        ttft: tBi('Median wait for first output. Slow requests can succeed.', '等待首次输出的时长中位数。等待较久的请求也可能成功。'),
+        ctxDelta: tBi('Median change in estimated session context use.', '同一会话上下文用量估算值的变化中位数。'),
+    };
+    const kpi = (key: RequestMetricMode, field: string, value: string, detail = '', label = metricLabel(key, options.copyRegister)) =>
+        `<button type="button" class="req-kpi" data-action="selectRequestMetric" data-req-m="${key}" aria-pressed="${(options.metric ?? 'tokens') === key}"${richTipAttrs({ key: `req-kpi-${key}`, title: label, body: hints[key], meta: tBi('Show trend and ranking', '切换趋势和排行') + (key === 'cost' ? ' · ' + hints.requests : '') })}>`
+        + `<span>${esc(label)}</span> <strong data-req-kpi-${field}>${esc(value)}</strong> <small>${esc(detail)}</small></button>`;
+    const timed = (n: number) => tBi(`${n.toLocaleString()} timed`, `计时 ${n.toLocaleString()} 次`);
+    const reqTotal = kpi('requests', 'cnt', count.toLocaleString(), tBi(count === 1 ? 'request' : 'requests', '次请求'), period(f));
+    const cost = '<div class="req-price">' + kpi('cost', 'spend', !count && options.historyNotice ? '—' : spend, count ? coverage : '',
+        metricLabel('cost') + ' · ' + resolveCurrencyConfig(options.currency).preset.code)
+        + (sum.priceableUnpricedModels.length
+            ? `<button type="button" data-req-cta="set_price" data-switch-tab="pricing">${tBiHtml('Set prices', '设置单价')} →</button>` : '') + '</div>';
+    const reqMetricsLabel = esc(missing ? tBi(`Metrics · ${n}/${count} priced`, `指标与费用 · 已估算 ${n}/${count}`) : tBi('Metrics & cost', '指标与费用'));
+    const slotActivityKpis = !count ? cost : `<button type="button" data-req-f="slow" aria-pressed="${f.statusFilter === 'slow'}">${esc(slowLabel())} <b>${ttftCount ? slowCount.toLocaleString() : '—'}</b></button>`
+        + kpi('ttft', 'ttft', metricDisplay(sum.medTtftSec, 'ttft'), ttftCount ? timed(ttftCount) : tBi('No timings', '缺少计时'),
+            technical ? tBi('Median TTFT', 'TTFT 中位数') : tBi('Typical wait', '通常等待'))
+        + cost
+        + `<div class="req-metrics">`
+        + kpi('tokens', 'vol', formatCompactTokens(sum.totalTok),
+            `${formatCompactTokens(sum.totalTok - sum.outTok)} ${tBi('in', '输入')} · ${formatCompactTokens(sum.outTok)} ${tBi('out', '输出')}`)
+        + kpi('cache', 'reuse', sum.reuseDisplay, tBi(`${formatCompactTokens(sum.cacheReadTok)} read`, `读取 ${formatCompactTokens(sum.cacheReadTok)}`))
+        + kpi('speed', 'speed', metricDisplay(sum.medSpeed, 'speed'), timed(speedSampleCount), formatSpeedUnitLabel(options.copyRegister))
+        + kpi('ctxDelta', 'delta', metricDisplay(metricValue(rows, 'ctxDelta'), 'ctxDelta'), technical ? tBi('Median', '中位数') : '') + '</div>';
+    return { reqTotal, slotActivityKpis, reqMetricsLabel };
+}
+
+function breakdown(sum: FilteredRequestsSummary, options: RequestsTabRenderOptions): string {
+    const tok = [
+        [tBi('New input', '新输入'), sum.inNewTok], [tBi('Cache read', '缓存读取'), sum.cacheReadTok],
+        [tBi('Cache write', '缓存写入'), sum.cacheWriteTok], [tBi('Output', '输出'), sum.outTok],
+    ] as const;
+    const input = tok.map(([name, value], i) => {
+        const pct = sum.totalTok ? value / sum.totalTok * 100 : 0;
+        return `<div><span>${esc(name)} <b>${value.toLocaleString()}</b></span><i style="width:${pct}%;background:var(--c${i + 1})"></i></div>`;
+    }).join('');
+    const shares = options.payloadShares?.filter(x => Number.isFinite(x.pct) && x.pct > 0 && x.pct <= 100);
+    let payload = '';
+    if (shares?.length && sum.count && sum.count === sum.totalAvailableCount) {
+        const labels = {
+            tool_results: tBi('Tool results', '工具结果'), chat: tBi('History', '会话历史'),
+            skills: tBi('Skills', '技能'), rules: tBi('Rules', '规则'), thinking: tBi('Thinking', '思考'),
+        };
+        payload = shares.map(({ key, pct }) => `${esc(labels[key])} ${pct}%`).join(' · ');
+    }
+    const savings = sum.netSavePct === null ? '' : sum.netSavePct >= 0
+        ? tBi(`Net saved ${sum.netSavePct.toFixed(1)}%`, `按费率净省 ${sum.netSavePct.toFixed(1)}%`)
+        : tBi(`Net extra cost ${(-sum.netSavePct).toFixed(1)}%`, `净增加费用 ${(-sum.netSavePct).toFixed(1)}%`);
+    return `<div class="req-token-grid">${input}</div>${esc([payload, savings].filter(Boolean).join(' · '))}`;
+}
+
+function buildHeadingRow(f: RequestFilterState, reg?: CopyRegisterMode): string {
+    return `<tr>${columns(reg).map(([id, label]) => {
+        const active = (f.sortCol ?? 'time') === id;
+        const dir = f.sortDir ?? 'desc';
+        const sort = active ? ` aria-sort="${dir === 'asc' ? 'ascending' : 'descending'}"` : '';
+        const heading = getLanguage() === 'both' ? esc(label).replace(' / ', '<br>') : esc(label);
+        return `<th class="rq-${id}" scope="col"${sort}><button type="button" data-req-sort="${id}">${heading}<span aria-hidden="true">${active ? dir === 'asc' ? '↑' : '↓' : '↕'}</span></button></th>`;
+    }).join('')}</tr>`;
+}
+
+function chartLegend(rows: readonly RequestLedgerRow[], options: RequestsTabRenderOptions): string {
+    const models = byVolume(rows);
+    return chartSeries(models).map(({ name, rest }) => {
+        const pal = modelColor(name, options.modelOrder ?? models, rest);
+        const dot = `<i style="color:${pal.stroke}">${pal.mark}</i>`;
+        return rest ? `<span>${dot} ${esc(name)}</span>`
+            : `<button type="button" data-req-model="${esc(name)}" aria-pressed="${options.filter?.modelFilter === name || (options.filter?.lentFilter?.dim === 'model' && options.filter.lentFilter.value === name)}">${dot} ${esc(name)}</button>`;
+    }).join('');
+}
+
+/** The SSR and browser both use this projection. Keep filter inputs outside the patchable
+ * regions so native selects, IME composition, selection offsets and dates survive polling. */
+export function buildRequestPanels(
+    all: readonly RequestLedgerRow[], rows: readonly RequestLedgerRow[], opts: RequestsTabRenderOptions,
+): Record<string, string> {
+    const f = opts.filter ?? {};
+    const metric = opts.metric ?? 'tokens';
+    const sum = summarizeFilteredRequests(rows, all.length, opts.tariffs);
+    const now = f.nowMs ?? Date.now();
+    const trend = f.bucket?.selected ? filterAndSortRequests(all, { ...f, bucket: opts.parentBucket }, opts.tariffs) : rows;
+    const dated = trend.filter(r => requestTimestamp(r, now) !== null);
+    const unknown = trend.length - dated.length;
+    const showChart = dated.length > 0;
+    opts = { ...opts, modelOrder: byVolume(all) };
+    const metricName = metricLabel(metric, opts.copyRegister);
+    const meta = [getLanguage() === 'both' ? metricName : tBi(`${metricName} trend`, `${metricName}趋势`)];
+    if (isMedian(metric)) { meta.push(tBi('Interval median', '分段中位数')); }
+    if (isMedian(metric) && showChart) {
+        const n = dated.filter(r => metricSample(r, metric) !== null).length;
+        meta.push(tBi(`${n} samples`, `${n} 个样本`));
+    }
+    if (metric === 'cost') { meta.push(tBi('Priced only', '仅已定价')); }
+    const status = sum.count ? statusButtons(f, sum, 'results') : '';
+    const calls = sum.count - sum.orchCount;
+    const groups = sum.orchGroups.map(g =>
+        `<button type="button" data-orch-model="${esc(g.model)}">${esc(g.model)} · ${g.count} · ${formatCompactTokens(g.tok)}</button>`).join('');
+    const history = rows.filter(r => r.source === 'history').length;
+    const note = [opts.historyNotice || (history ? tBi('Local history across accounts', '跨账号本机历史') + ' ' + history.toLocaleString()
+        + tBi(' · Estimates only', ' 次 · 费用为估算值') : ''),
+        sum.unknownCount ? tBi(`${sum.unknownCount} unknown results`, `${sum.unknownCount} 次结果未上报`) : ''].filter(Boolean).join(' · ');
+    const chartScope = [f.bucket?.selected ? tBi('Before interval filter', '筛选时段前') : '',
+        tBi(`${dated.length.toLocaleString()} dated`, `时间已知 ${dated.length.toLocaleString()} 次`),
+        unknown ? tBi(`${unknown.toLocaleString()} undated, excluded from chart`, `${unknown.toLocaleString()} 次时间未知，未入图`) : ''].filter(Boolean);
+    return {
+        reqTimeRange: timeChoices(f),
+        reqScope: esc(note),
+        ...(opts.historyNotice && !all.length ? { reqTotal: '', slotActivityKpis: '', reqMetricsLabel: '' } : requestKpis(rows, sum, opts)),
+        reqChartLabel: esc(meta.join(' · ')),
+        reqChartScope: trend.length ? esc(chartScope.join(' · ')) : '',
+        reqChartSvgHost: showChart ? buildRequestsChartSvg(dated, { ...f, ...opts, hostWidthPx: opts.hostChartWidthPx }) : '',
+        reqChartLegend: showChart ? chartLegend(dated, opts) : '',
+        reqRankSlot: rows.length ? buildRequestsLeaderboardHtml(rows, opts) : '',
+        reqFilterChipsSlot: appliedFilters(all, opts),
+        reqStatusOptions: statusButtons(f, sum, 'main'),
+        reqExtraStatus: !all.length ? '' : statusButtons(f, sum, 'more'),
+        reqSummaryStatus: status,
+        reqHistoryRetry: !all.length || opts.historyNotice ? `<button type="button" id="reqRestoreBtn">${tBiHtml('Refresh', '刷新')}</button>` : '',
+        reqThead: buildHeadingRow(f, opts.copyRegister),
+        reqPayloadSlot: breakdown(sum, opts),
+        reqOrchSplitSlot: `${esc(tBi(`Other calls ${calls} · Orchestrator ${sum.orchCount}`, `其他请求 ${calls} 次 · 后台调度 ${sum.orchCount} 次`))} ${groups}`,
+        reqOrchCount: String(sum.orchCount),
+    };
+}
+
+/** Preserve the historical activity and ledger route anchors in both hosts. */
+export function buildRequestsTabContent(
+    allRows: readonly RequestLedgerRow[], options: RequestsTabRenderOptions = {},
+): string {
+    const f: RequestFilterState = { nowMs: Date.now(), ...options.filter };
+    const rows = prepareRequestLedgerRows(options.emptySessionState ? [] : allRows, !!options.privacyMasked);
+    const filtered = filterAndSortRequests(rows, f, options.tariffs);
+    const opts = { ...options, metric: options.metric ?? 'requests', filter: f, emptySessionState: rows.length === 0 };
+    const panels = buildRequestPanels(rows, filtered, opts);
+    const dropdowns = requestFilterChoices(rows, opts);
+    const select = (id: string, name: string) => `<select id="${id}" aria-label="${esc(name)}">${dropdowns[id]}</select>`;
+    const box = (name: string, from: boolean) =>
+        `<label>${esc(name)}<input type="date" id="reqCustom${from ? 'From' : 'To'}" value="${esc((from ? f.customFrom : f.customTo) || '')}"></label>`;
+    const toggle = (id: string, target: string, name: string, open = false) =>
+        `<button type="button" id="${id}" aria-controls="${target}" aria-expanded="${open}" data-req-toggle="${target}">${name}<i aria-hidden="true"></i></button>`;
+    const style = (key: RequestChartStyle, name: string) =>
+        `<button type="button" data-req-s="${key}"${key === 'stack' && isMedian(opts.metric) ? ' hidden' : ''} aria-pressed="${(opts.chartStyle ?? 'bar') === key}">${esc(name)}</button>`;
+    const virtual = renderRequestsVirtualRowsHtml(filtered, opts);
+    const disabled = filtered.length && !opts.historyNotice ? '' : ' disabled';
+    const asc = f.sortDir === 'asc';
+    const label = tBi('Request details', '请求明细');
+    const help = richTipAttrs({
+        key: 'req-waterfall-help', title: label, pin: true,
+        body: tBi('Select a row for timing, usage and status. Use ↑ ↓ to navigate, Enter to inspect, Esc to return.',
+            '点击一行查看耗时、用量和状态。用 ↑ ↓ 移动，回车查看，Esc 返回。'),
     });
-
-    const readoutText = filtered.length === 0
-        ? `0 / ${sum.totalAvailableCount.toLocaleString()}`
-        : `${virtual.startIdx + 1}–${virtual.endIdx} / ${filtered.length.toLocaleString()} (${tBi('DOM ', '已挂载 ')}${virtual.mountedDataRows}${tBi(' rows', ' 行')})`;
-
-    return `<section class="req-tab-root" data-requests-tab="v2">`
-        + takeawayHtml
-        + kpiHtml
-        + payloadChipHtml
-        + `<div class="req-chart-split">`
-        + `<div class="card-2 req-chart-card">`
-        + `<div id="reqChartControlsSlot" class="req-chart-controls">`
-        + `<div class="btn-seg" role="group" aria-label="${esc(tBi('Trend metric', '趋势指标'))}">${metricButtons}</div>`
-        + `<div class="btn-seg" role="group" aria-label="${esc(tBi('Chart style', '图表样式'))}">${styleButtons}</div>`
-        + `</div>`
-        + `<div id="reqChartSvgHost">${chartSvgHtml}</div>`
-        + `</div>`
-        + leaderboardHtml
-        + `</div>`
+    const init = {
+        metric: opts.metric, chartStyle: opts.chartStyle, leaderDim: opts.leaderDim,
+        currency: opts.currency, filter: { ...f, nowMs: undefined }, copyRegister: opts.copyRegister,
+    };
+    return `<section class="req-tab-root" data-requests-tab="v2" data-req-state="${esc(JSON.stringify(init))}" data-req-lang="${getLanguage()}">`
+        + `<div class="req-tags"><div id="reqFilterChipsSlot">${panels.reqFilterChipsSlot}</div>`
+        + `<button type="button" id="reqResetFiltersBtn" data-req-reset${panels.reqFilterChipsSlot ? '' : ' hidden'}>${tBiHtml('Clear all', '清空筛选')}</button></div>`
+        + `<div id="slot-activity" tabindex="-1" data-req-kpi-slot="true" class="req-kpi-grid">`
+        + `<div id="reqTotal">${panels.reqTotal}</div><div id="reqSummaryStatus">${panels.reqSummaryStatus}</div>`
+        + `<div class="req-history"><span id="reqScope" role="status" data-req-scope>${panels.reqScope}</span><span id="reqHistoryRetry">${panels.reqHistoryRetry}</span><button type="button" id="reqToList">${esc(label)} ↓</button></div>`
+        + `<details id="reqExtraMetrics" open><summary id="reqMetricsLabel">${panels.reqMetricsLabel}</summary>`
+        + `<div id="slotActivityKpis">${panels.slotActivityKpis}</div></details></div>`
+        + `<div class="req-chart-split"><div class="req-chart-card"><div id="reqChartControlsSlot">`
+        + toggle('reqTrendToggle', 'reqChartStage', `<strong id="reqChartLabel">${panels.reqChartLabel}</strong>`, true)
+        + toggle('reqRankToggle', 'reqRankSlot', tBiHtml('Top 7', '排行'))
+        + `<div class="rq-seg" role="group" aria-label="${esc(tBi('Chart style', '图表样式'))}">`
+        + style('bar', tBi('Bars', '柱形图')) + style('stack', tBi('Stack', '按模型堆叠')) + style('line', tBi('Line', '折线图'))
+        + `</div></div><div id="reqChartScope">${panels.reqChartScope}</div><div id="reqChartStage">`
+        + `<div id="reqChartSvgHost">${panels.reqChartSvgHost}</div><div id="reqReadout" aria-live="polite" data-hint="${esc(tBi('Select a column to filter. Select again to clear.', '选一列筛选，再选一次撤销。'))}"></div>`
+        + `<div id="reqChartLegend">${panels.reqChartLegend}</div></div></div><div id="reqRankSlot">${panels.reqRankSlot}</div></div>`
+        + `<div class="req-ledger-card"><div id="req-ledger-heading" tabindex="-1">`
+        + `<strong id="reqTableHeading">${tBiHtml('Request details', '请求明细')} <button type="button" class="req-help" aria-label="${esc(tBi('Details help', '明细说明'))}"${help}>?</button></strong>`
+        + `<span id="reqCountReadout" role="status" data-mounted-rows="${virtual.mountedDataRows}" data-total-dom-rows="${virtual.totalDomRows}">${requestCountText(filtered.length, rows.length, opts.historyNotice)}</span>`
+        + `<div class="req-export"><button type="button" id="reqExportCsvBtn" data-action="exportRequestsCsv" aria-label="${esc(tBi('Copy filtered CSV', '复制筛选结果 CSV'))}"${disabled}><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M3 11H2V2h9v1"/></svg><span>${tBiHtml('Copy CSV', '复制 CSV')}</span></button>`
+        + `<button type="button" id="reqDownloadCsvBtn" aria-label="${esc(tBi('Export filtered CSV', '导出筛选结果 CSV'))}"${disabled}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8m-3-3 3 3 3-3M2 10v4h12v-4"/></svg><span>${tBiHtml('Export', '导出')}</span></button></div></div>`
         + `<div class="req-toolbar">`
-        + `<div class="req-search-export">`
-        + `<input id="reqSearchInput" type="search" value="${esc(filter.searchQuery ?? '')}" aria-label="${esc(tBi('Search requests', '搜索请求记录'))}" placeholder="${esc(tBi('Search chat, model, tool, or #ID...', '搜索会话、模型、工具或编号...'))}" />`
-        + `<button type="button" id="reqExportCsvBtn" data-action="exportRequestsCsv" class="action-btn">${tBiHtml('Export Full CSV', '导出全量 CSV')}</button>`
-        + `</div>`
-        + `<div id="reqFilterChipsSlot" class="req-filter-chips">${statusBtns}${lentHtml}${orchSplitBtn}</div>`
-        + orchSplitDrawer
-        + `</div>`
-        + `<div class="card-2 req-ledger-card">`
-        + `<div id="req-ledger-heading" tabindex="-1" class="req-ledger-head">`
-        + `<span id="reqTableHeading" class="font-semibold">${esc(regCopy(reg, 'Request History (Sortable · Click row for 5-step timing)', 'Virtualized Requests Ledger (Sortable · Non-Modal 5-Stage Waterfall)', '每次模型调用记录（点击列标题排序 · 点击任意行查看 5 步耗时拆分）', '虚拟化调用账本（支持列排序与非模态 5 段瀑布抽屉）'))} <button type="button" class="q-help-btn"${waterfallHelpTip}>?</button></span>`
-        + `<span id="reqCountReadout" class="tnum" data-mounted-rows="${virtual.mountedDataRows}" data-total-dom-rows="${virtual.totalDomRows}">${esc(readoutText)}</span>`
-        + `</div>`
-        + `<div id="requestsVirtualScroller" class="tbl-wrap" role="region" tabindex="0" aria-label="${esc(tBi('Virtualized model requests table', '模型请求虚拟滚动明细表'))}" style="max-height:380px;overflow-y:auto;">`
-        + `<table><thead id="reqThead"><tr>`
-        + `<th scope="col">${sortHdr('time', 'Time/ID', '时间/编号')}</th>`
-        + `<th scope="col">${tBiHtml('Source', '对话来源')}</th>`
-        + `<th scope="col" class="vp-hide-aux" data-all="1"${isNarrow ? ' hidden' : ''}>${tBiHtml('Model', '模型')}</th>`
-        + `<th scope="col" data-all="1">${sortHdr('tokens', isNarrow ? 'In (All)+Out' : 'Prompt+Out', isNarrow ? '全输入+输出' : '全提示+输出')}</th>`
-        + `<th scope="col"${isNarrow ? ' hidden' : ''}>${tBiHtml('Cache', '缓存复用')}</th>`
-        + `<th scope="col" class="vp-hide-aux" data-ttft="1"${isNarrow ? ' hidden' : ''}>${sortHdr('ttft', reg === 'plain' ? 'First Tok' : 'TTFT', reg === 'plain' ? '首字响应' : 'TTFT')}</th>`
-        + `<th scope="col">${sortHdr('speed', 'Speed', '速度')}</th>`
-        + `<th scope="col">${sortHdr('delta', 'Space Δ', '空间增量')}</th>`
-        + `<th scope="col">${sortHdr('cost', 'Cost', '花费')}</th>`
-        + `<th scope="col">${tBiHtml('Status', '状态')}</th>`
-        + `</tr></thead><tbody id="reqListBody">${virtual.tbodyHtml}</tbody></table>`
-        + `</div></div>`
-        + `</section>`;
+        + select('reqTimeRange', tBi('Time range', '时间范围'))
+        + `<input id="reqSearchInput" type="search" autocomplete="off" value="${esc(f.searchQuery ?? '')}" aria-label="${esc(tBi('Search requests', '搜索请求记录'))}" placeholder="${esc(tBi('Search model, session, project, tool or ID', '搜索模型、会话、项目、工具或编号'))}">`
+        + select('reqModelFilter', tBi('Model', '模型'))
+        + `<div class="req-pickers" id="reqPickers">`
+        + select('reqSessionFilter', tBi('Session', '会话'))
+        + select('reqWorkspaceFilter', tBi('Project', '项目')) + `</div>`
+        + toggle('reqMoreFiltersBtn', 'reqFilterMore', tBiHtml('More filters', '更多筛选'))
+        + `<div id="reqCustomDates"${f.timeRange === 'custom' ? '' : ' hidden'}>`
+        + box(tBi('From', '从'), true) + box(tBi('Through', '至'), false)
+        + `<span id="reqDateError" role="alert"></span></div>`
+        + `<div id="reqStatusOptions" class="rq-seg">${panels.reqStatusOptions}</div>`
+        + `<div id="reqFilterMore" hidden>${select('reqSourceFilter', tBi('Source', '来源'))}`
+        + `<div class="req-order">${select('reqSortSelect', tBi('Sort by', '排序'))}<button id="reqSortDirection" type="button" aria-label="${esc(asc ? tBi('Descending', '改为降序') : tBi('Ascending', '改为升序'))}">${asc ? '↑' : '↓'}</button></div>`
+        + `<div id="reqExtraStatus" class="rq-seg">${panels.reqExtraStatus}</div>`
+        + `<span>${tBiHtml('Combined counts each request once for failure, retry, first output after 4s or a cache miss. Includes successes.',
+            '组合筛选包括失败、重试、首次输出等待超过 4 秒或缓存未命中。含成功请求，重复命中只计一次。')}</span></div></div>`
+        + `<div id="reqFeedback" role="status"></div>`
+        + `<div id="requestsVirtualScroller" role="region" tabindex="0" aria-label="${esc(label)}"><table aria-labelledby="reqTableHeading" aria-rowcount="${filtered.length + 1}">`
+        + `<thead id="reqThead">${panels.reqThead}</thead><tbody id="reqListBody">${virtual.tbodyHtml}</tbody></table></div>`
+        + `<div class="req-more">` + toggle('togglePayloadBtn', 'reqPayloadSlot', tBiHtml('Token mix', '词元构成'), opts.payloadOpen)
+        + toggle('toggleOrchSplitBtn', 'reqOrchSplitSlot', `${tBiHtml('Orchestration', '后台调度')} <b id="reqOrchCount">${panels.reqOrchCount}</b>`, opts.orchSplitOpen)
+        + `<div class="req-edges"${filtered.length > 6 ? '' : ' hidden'}><button type="button" data-req-edge="first">${tBiHtml('First', '首条')} ↑</button><button type="button" data-req-edge="last">${tBiHtml('Last', '末条')} ↓</button></div>`
+        + `<div id="reqPayloadSlot"${opts.payloadOpen ? '' : ' hidden'}>${panels.reqPayloadSlot}</div><div id="reqOrchSplitSlot"${opts.orchSplitOpen ? '' : ' hidden'}>${panels.reqOrchSplitSlot}</div></div></div></section>`;
 }

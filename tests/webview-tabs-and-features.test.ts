@@ -44,7 +44,7 @@ import { getScript } from '../src/webview-script';
 import { getEditorialStyles } from '../src/webview-editorial-styles';
 import { showMonitorPanel } from '../src/webview-panel';
 import { getIdePanelHostBridge, registerIdePanelHostBridge } from '../src/ide-panel-types';
-import { t, translations } from '../src/i18n-core';
+import { t, tBiHtml, translations } from '../src/i18n-core';
 import {
     buildCalendarExportData,
     buildRolling371HeatmapGrid,
@@ -472,7 +472,10 @@ describe('[webview-v1175-features]', () => {
 
             expect(html).toContain('data-acm-surface="app-sidecar"');
             expect(html).toContain('id="conversationSwitcher"');
-            expect(html).toContain('value="conv-sub-002" selected');
+            const selected = /<option value="(s:[0-9a-f]{24})" selected[^>]*data-subagent="true"[^>]*>/.exec(html);
+            expect(selected).not.toBeNull();
+            expect(html).toContain('data-pinned-id="' + selected![1] + '"');
+            expect(html.includes('conv-sub-002')).toBe(false);
             expect(html).toContain('id="lockMainBtn"');
             expect(html).toContain('data-action="toggleLockMain"');
             expect(html).toContain('aria-pressed="true"');
@@ -2757,7 +2760,8 @@ describe('[webview-v1176-ui]', () => {
             expect(stgMacHtml).toContain('28px');
             expect(stgMacHtml).toContain('30px');
             expect(stgMacHtml).toContain('32px');
-            expect(stgMacHtml).toContain('Antigravity 悬浮增强启动器');
+            expect(stgMacHtml).toContain(`<span class="stg-cdp-launcher-title">${tBiHtml('CDP launcher', 'CDP 启动器', ' / ', 'both')}</span>`);
+            expect(stgMacHtml).toContain('aria-describedby="cdpLauncherImpact" id="cdpSetupLauncherBtn" data-action="setupCdpLauncher"');
             expect(stgMacHtml).toContain('Cancel');
             expect(stgMacHtml).not.toMatch(/(?<![a-z-])title="/);
 

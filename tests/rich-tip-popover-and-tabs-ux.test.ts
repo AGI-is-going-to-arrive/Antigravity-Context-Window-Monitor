@@ -30,7 +30,7 @@ import type { GMCallEntry, GMModelStats, GMSummary } from '../src/gm-tracker';
 import type { QuotaRunwayEstimate } from '../src/quota-runway';
 import { buildMonitorDocumentHtml, buildMonitorMastheadControlsHtml, buildNativeHudHtml } from '../src/webview-document';
 import { buildContextBreakdownCard, buildOverviewTabContent } from '../src/webview-overview-tab';
-import { getEditorialStyles } from '../src/webview-editorial-styles';
+import { getEditorialStyles, resolveThemeTokenPalette } from '../src/webview-editorial-styles';
 import { getStyles } from '../src/webview-styles';
 import { getScript } from '../src/webview-script';
 import { type AccountSnapshot, buildAccountStatusPanel, buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
@@ -923,14 +923,20 @@ describe('[rich-tip-popover-and-ctx]', () => {
     describe('Context Breakdown Overhaul: 4-Theme Palette, 10x10 Narrow Dot Matrix & Interactive Drawer', () => {
         it('defines all 9 distinct category hexes across Dark, Light, HC-Dark, and fixed HC-Light (+ forced-colors) and 10-col dot matrix at <=420px', () => {
             const css = getEditorialStyles();
+            const series = {
+                light: ['#E51986', '#007B9C', '#5C7A00', '#204BFF', '#BB5400', '#00825E', '#6C6E71', '#B5223D', '#875600'],
+                dark: ['#FF72BC', '#28D5FE', '#C1F629', '#769CFF', '#FF932D', '#46E6A0', '#A3A6AA', '#FF92A0', '#FFD071'],
+            };
+            for (const theme of ['light', 'dark'] as const) {
+                const p = resolveThemeTokenPalette(theme);
+                expect([p.c1, p.c2, p.c3, p.c4, p.c5, p.c6, p.c7, p.c8, p.c9]).toEqual(series[theme]);
+            }
             const expectedHexes = [
                 // SANROK Paper (#EDEAE4 ground + 9 mineral series)
                 '#EDEAE4', '#3B566B', '#4E6B58', '#876229', '#9E4B3B', '#42666C', '#66635B', '#736F66', '#855550', '#5D6B4D',
                 // SANROK Ink (#1F2829 ground + 9 mineral series)
                 '#1F2829', '#86ACC4', '#86AB93', '#D4AA6A', '#DC8B78', '#82ACB2', '#9EA8A5', '#889697', '#D1958C', '#9AB391',
-                // Light & Dark
-                '#456B94', '#467564', '#946B2D', '#A85C48', '#46737E', '#6A7180', '#747D8C', '#946071', '#637A4A',
-                '#7BA3CC', '#74AD99', '#D4A564', '#CF8974', '#73A6B3', '#9AA3B2', '#7D8799', '#C493A3', '#95B078',
+                ...series.light, ...series.dark,
                 // HC-Dark & HC-Light 15-token overrides + +CB colorblind series
                 '#000000', '#6FC3DF', '#0F4A85', '#005A8E', '#56B4E9',
             ];
@@ -1995,10 +2001,19 @@ describe('[tabs-data-ux-tooltips]', () => {
 
             assertFrozenRichTipContract(html, `Account Status (${language})`);
 
+            expect(html).not.toMatch(/data-popover-key="[^"]*(?:alice|bob|example-com)/i);
+            const masked = buildAccountStatusPanel(accounts.map((a, i) => ({
+                ...a, accountHandle: i ? 'acct_302' : 'acct_101',
+            })), {}, { privacyMasked: true });
+            assertFrozenRichTipContract(masked, `Masked account status (${language})`);
+            expect(masked).not.toMatch(/alice|bob|example[.-]com/i);
+            expect(masked).toContain('data-account-handle="acct_302"');
+            expect(masked).toMatch(/data-popover-key="acct-pool-quota-acct[-_]101-0-0"/);
+
             // Visible percentage next to .acct-quota-bar + rich tip on bar wrapper
             expect(html).toContain('class="acct-quota-wrap"');
             expect(html).toContain('class="acct-quota-pct">72%</span>');
-            expect(html).toContain('data-popover-key="acct-pool-quota-alice-example-com-0-0"');
+            expect(html).toContain('data-popover-key="acct-pool-quota-acct-0-0-0"');
 
             // +N hidden pool models lists the hidden model names in rich tip
             expect(html).toContain('class="acct-pool-more"');
@@ -2006,12 +2021,12 @@ describe('[tabs-data-ux-tooltips]', () => {
             expect(html).toContain('GPT-OSS 120B');
 
             // Active / Cached / Idle / Ready badges & Billing Day expiry rich tips
-            expect(html).toContain('data-popover-key="acct-status-alice-example-com-0"');
-            expect(html).toContain('data-popover-key="acct-status-bob-example-com-1"');
-            expect(html).toContain('data-popover-key="acct-pool-state-alice-example-com-0-1"');
-            expect(html).toContain('data-popover-key="acct-pool-state-alice-example-com-0-2"');
-            expect(html).toContain('data-popover-key="acct-expiry-alice-example-com-0"');
-            expect(html).toContain('data-popover-key="acct-expiry-bob-example-com-1"');
+            expect(html).toContain('data-popover-key="acct-status-acct-0-0"');
+            expect(html).toContain('data-popover-key="acct-status-acct-1-1"');
+            expect(html).toContain('data-popover-key="acct-pool-state-acct-0-0-1"');
+            expect(html).toContain('data-popover-key="acct-pool-state-acct-0-0-2"');
+            expect(html).toContain('data-popover-key="acct-expiry-acct-0-0"');
+            expect(html).toContain('data-popover-key="acct-expiry-acct-1-1"');
             expect(html).toContain(language === 'zh' ? '账单日' : 'billing day');
         });
 
@@ -2978,13 +2993,43 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 expect(html).toMatch(/侧边插件|Sidecar/);
                 expect(html).toContain('逐次请求分析');
                 expect(html).toContain('并行助手层级树');
-                expect(html).toContain('本地条目实时查看器');
+                expect(html).toContain('查看剩余空间，用地图或方格看当前构成');
                 expect(html).not.toContain('编排器设置');
             }
             if (lang !== 'zh') {
                 expect(html).toContain('Per-request analytics');
                 expect(html).toContain('conversation &amp; parallel helper trees');
-                expect(html).toContain('live disk item inspector');
+                expect(html).toContain('Check remaining space and explore the map or grid');
+            }
+        });
+
+        it.each([
+            ['plain', 'en'],
+            ['plain', 'zh'],
+            ['plain', 'both'],
+            ['technical', 'en'],
+            ['technical', 'zh'],
+            ['technical', 'both'],
+        ] as const)('describes current context and the two-step request action in %s %s', (copyRegister, lang) => {
+            setLanguageInMemory(lang);
+            const html = buildAboutTabContent('2.0.0', { surface: 'app-sidecar', copyRegister });
+            const cards = html.match(/<button\b[^>]*\bdata-navigate-tab="context"[^>]*>[\s\S]*?<\/button>/g) ?? [];
+            expect(cards).toHaveLength(1);
+            const card = cards[0] ?? '';
+            expect(card).not.toMatch(/health (?:ring|check)|simulator|live disk item inspector|ctxtext inspector/i);
+            expect(card).not.toMatch(/健康环|健康体检|模拟器|省空间建议模拟|本地条目实时查看器|按需流式预览/);
+
+            const text = card.replace(/<[^>]+>/g, '');
+            const technical = copyRegister === 'technical';
+            if (lang !== 'zh') {
+                expect(text).toContain(technical
+                    ? 'token usage, the active limit and the current breakdown'
+                    : 'remaining space and explore the map or grid');
+                expect(text).toContain('Select a point on the per-request estimate chart, then choose “View request”');
+            }
+            if (lang !== 'en') {
+                expect(text).toContain(technical ? '词元占用、当前上限和分类构成' : '剩余空间，用地图或方格看当前构成');
+                expect(text).toContain('在逐次请求占用估算图中选中一点，再点「查看请求」');
             }
         });
     });

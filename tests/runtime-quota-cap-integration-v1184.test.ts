@@ -879,6 +879,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             extension: { packageJSON: { version: '1.18.4' } },
         } as unknown as vscode.ExtensionContext;
 
+        // IDE observations must follow the same cycle and clock advances as the App.
+        vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
         activate(fakeCtx);
         await vi.waitFor(() => expect(trackerModule.getContextUsage).toHaveBeenCalled(), { timeout: 5000 });
 

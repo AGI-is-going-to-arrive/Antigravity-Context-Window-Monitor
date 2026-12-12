@@ -2360,7 +2360,34 @@ export function cliDayRecordToDailyRecord(cliDay: CliDailyUsageRecord): DailyRec
 
 // ─── Pure CSV & JSON Export Builders ─────────────────────────────────────────
 
-export interface CalendarExportModelRow {
+interface CalendarExportCost {
+    estimatedCostUsd: number | null;
+    /** Omitted for complete numeric amounts to preserve the v1 wire format. */
+    costStatus?: 'unknown' | 'partial';
+}
+
+export function calendarExportCost(usd: number | null, partial: boolean): CalendarExportCost {
+    if (usd === null || !Number.isFinite(usd) || usd < 0) {
+        return { estimatedCostUsd: null, costStatus: 'unknown' };
+    }
+    return { estimatedCostUsd: usd, ...(partial ? { costStatus: 'partial' } : {}) };
+}
+
+function knownUsd(row: CalendarExportCost): number | null {
+    const usd = row.estimatedCostUsd;
+    return row.costStatus !== 'unknown' && usd !== null && Number.isFinite(usd) && usd >= 0 ? usd : null;
+}
+
+// Both CSV writers retain their own escaping policies and the same 19 columns.
+// A labelled subtotal cannot silently enter spreadsheet sums as a complete price.
+export function calendarCsvCosts(row: CalendarExportCost, rate: number, decimals: number): [string, string] {
+    const usd = knownUsd(row);
+    if (usd === null) { return ['', '']; }
+    const label = row.costStatus === 'partial' ? 'Partial subtotal ' : '';
+    return [label + usd.toFixed(6), label + (usd * rate).toFixed(decimals)];
+}
+
+export interface CalendarExportModelRow extends CalendarExportCost {
     calls: number;
     inputTokens: number;
     outputTokens: number;
@@ -2368,11 +2395,10 @@ export interface CalendarExportModelRow {
     cacheReadTokens: number;
     cacheCreationTokens: number;
     totalTokens: number;
-    estimatedCostUsd: number;
     credits: number;
 }
 
-export interface CalendarExportDayRow {
+export interface CalendarExportDayRow extends CalendarExportCost {
     date: string;
     sources: UsageSurface[];
     calls: number;
@@ -2383,7 +2409,6 @@ export interface CalendarExportDayRow {
     cacheReadTokens: number;
     cacheCreationTokens: number;
     totalTokens: number;
-    estimatedCostUsd: number;
     credits: number;
     avgTTFT?: number;
     avgGenTokPerSec?: number;
@@ -2495,12 +2520,14 @@ export function buildCalendarExportJson(
     let cacheReadTokens = 0;
     let cacheCreationTokens = 0;
     let totalCredits = 0;
-    let peakDay: { date: string; totalTokens: number; estimatedCostUsd: number } | null = null;
-    const rawDayCosts: number[] = [];
+    let peakDay: ({ date: string; totalTokens: number } & CalendarExportCost) | null = null;
+    const rawDayCosts: (number | null)[] = [];
+    let partialDays = 0;
 
     for (const d of sorted) {
         const additive = d.totalTokens > 0 ? d.totalTokens : computeAdditiveTokens(d);
-        const safeCost = Number.isFinite(d.estimatedCostUsd) ? d.estimatedCostUsd : 0;
+        const safeCost = knownUsd(d);
+        if (d.costStatus === 'partial' && safeCost !== null) { partialDays++; }
         totalCalls += d.calls;
         totalTokens += additive;
         inputTokens += d.inputTokens;
@@ -2514,21 +2541,26 @@ export function buildCalendarExportJson(
             peakDay = {
                 date: d.date,
                 totalTokens: additive,
-                estimatedCostUsd: safeCost,
+                ...calendarExportCost(safeCost, d.costStatus === 'partial'),
             };
         }
     }
 
     // Sum raw USD first, then convert and round once (sum-before-round contract)
     const summedCost = sumAndConvertUsdAmounts(rawDayCosts, meta.currency);
-    const estimatedCostUsd = summedCost.totalUsd ?? 0;
-    const summaryCostRecord = buildCurrencyExportRecord(estimatedCostUsd, meta.currency);
+    const estimatedCostUsd = summedCost.totalUsd;
+    const incomplete = summedCost.unknownCount > 0 || partialDays > 0 || estimatedCostUsd === null;
 
     const activeDays = sorted.length;
     const spanDays = computeCalendarSpanDays(sorted, meta);
     const streaks = computeActivityStreaks(sorted.map(d => d.date), meta.rangeEnd);
-    const roi = estimateSubscriptionRoi(estimatedCostUsd, spanDays, meta.subscription, meta.currency);
+    const roi = incomplete ? null : estimateSubscriptionRoi(estimatedCostUsd, spanDays, meta.subscription, meta.currency);
     const localDecimals = preset.standardDecimals === 0 ? 2 : 4;
+    const amounts = (usd: number | null, partial: boolean) => ({
+        ...calendarExportCost(usd === null ? null : Number(usd.toFixed(6)), partial),
+        estimatedCostLocal: usd === null ? null : Number((usd * ratePerUsd).toFixed(localDecimals)),
+        cost: buildCurrencyExportRecord(usd, meta.currency),
+    });
 
     const payload = {
         schemaVersion: 1,
@@ -2552,14 +2584,13 @@ export function buildCalendarExportJson(
             thinkingTokens,
             cacheReadTokens,
             cacheCreationTokens,
-            estimatedCostUsd: Number(estimatedCostUsd.toFixed(6)),
-            estimatedCostLocal: Number((estimatedCostUsd * ratePerUsd).toFixed(localDecimals)),
-            cost: summaryCostRecord,
+            ...amounts(estimatedCostUsd, incomplete),
+            ...(incomplete ? { daysWithCost: summedCost.validCount, partialCostDays: partialDays } : {}),
             totalCredits,
             calendarDailyAvgTokens: Math.round(totalTokens / Math.max(1, spanDays)),
             activeDayAvgTokens: activeDays > 0 ? Math.round(totalTokens / activeDays) : 0,
-            calendarDailyAvgCostUsd: Number((estimatedCostUsd / Math.max(1, spanDays)).toFixed(6)),
-            activeDayAvgCostUsd: activeDays > 0 ? Number((estimatedCostUsd / activeDays).toFixed(6)) : 0,
+            calendarDailyAvgCostUsd: incomplete ? null : Number((estimatedCostUsd / Math.max(1, spanDays)).toFixed(6)),
+            activeDayAvgCostUsd: incomplete ? null : Number((estimatedCostUsd / activeDays).toFixed(6)),
             currentStreakDays: streaks.currentStreak,
             longestStreakDays: streaks.longestStreak,
             peakDay,
@@ -2571,8 +2602,6 @@ export function buildCalendarExportJson(
             } : null,
         },
         days: sorted.map(d => {
-            const safeCostUsd = Number.isFinite(d.estimatedCostUsd) ? d.estimatedCostUsd : 0;
-            const dayCostRecord = buildCurrencyExportRecord(safeCostUsd, meta.currency);
             return {
                 date: d.date,
                 sources: d.sources,
@@ -2585,9 +2614,7 @@ export function buildCalendarExportJson(
                 cacheCreationTokens: d.cacheCreationTokens,
                 outputTokens: d.outputTokens,
                 thinkingTokens: d.thinkingTokens,
-                estimatedCostUsd: Number(safeCostUsd.toFixed(6)),
-                estimatedCostLocal: Number((safeCostUsd * ratePerUsd).toFixed(localDecimals)),
-                cost: dayCostRecord,
+                ...amounts(knownUsd(d), d.costStatus === 'partial'),
                 credits: d.credits,
                 ...(d.cacheHitRate !== undefined ? { cacheHitRate: Number(d.cacheHitRate.toFixed(4)) } : {}),
                 ...(d.avgTTFT !== undefined ? { avgTTFT: Number(d.avgTTFT.toFixed(3)) } : {}),
@@ -2660,14 +2687,16 @@ export function buildCalendarExportMarkdown(
 
     for (const d of sorted) {
         const totalTokens = d.totalTokens > 0 ? d.totalTokens : computeAdditiveTokens(d);
-        const safeCostUsd = Number.isFinite(d.estimatedCostUsd) && d.estimatedCostUsd > 0 ? d.estimatedCostUsd : 0;
+        const usd = knownUsd(d);
+        const formatCost = (currency?: CurrencyInput) => usd === null ? 'Unknown'
+            : (d.costStatus === 'partial' ? 'Partial subtotal ' : '') + formatCurrencyAmount(usd, currency);
         const topModels = Object.entries(d.models || {})
             .sort((a, b) => (b[1].totalTokens || 0) - (a[1].totalTokens || 0))
             .slice(0, 5)
             .map(([name, m]) => `${name}:${m.totalTokens || computeAdditiveTokens(m)}`)
             .join('; ');
         lines.push(
-            `| ${escapeMarkdownCell(d.date)} | ${escapeMarkdownCell((d.sources || ['unknown']).join(', '))} | ${d.calls} | ${totalTokens} | ${formatCurrencyAmount(safeCostUsd, 'USD')} | ${formatCurrencyAmount(safeCostUsd, meta.currency)} | ${escapeMarkdownCell(topModels || '—')} |`,
+            `| ${escapeMarkdownCell(d.date)} | ${escapeMarkdownCell((d.sources || ['unknown']).join(', '))} | ${d.calls} | ${totalTokens} | ${formatCost('USD')} | ${formatCost(meta.currency)} | ${escapeMarkdownCell(topModels || '—')} |`,
         );
     }
 
@@ -2711,8 +2740,7 @@ export function buildCalendarExportCsv(
 
     for (const d of sorted) {
         const totalTokens = d.totalTokens > 0 ? d.totalTokens : computeAdditiveTokens(d);
-        const safeCostUsd = Number.isFinite(d.estimatedCostUsd) && d.estimatedCostUsd > 0 ? d.estimatedCostUsd : 0;
-        const localCost = safeCostUsd * ratePerUsd;
+        const [usd, local] = calendarCsvCosts(d, ratePerUsd, localDecimals);
         const topModels = Object.entries(d.models || {})
             .sort((a, b) => (b[1].totalTokens || 0) - (a[1].totalTokens || 0))
             .slice(0, 5)
@@ -2731,9 +2759,9 @@ export function buildCalendarExportCsv(
             String(d.cacheCreationTokens),
             String(d.outputTokens),
             String(d.thinkingTokens),
-            safeCostUsd.toFixed(6),
+            usd,
             escapeCsvCell(preset.code),
-            localCost.toFixed(localDecimals),
+            local,
             String(d.credits),
             d.cacheHitRate !== undefined && Number.isFinite(d.cacheHitRate) ? (d.cacheHitRate * 100).toFixed(1) : '',
             d.avgTTFT !== undefined && Number.isFinite(d.avgTTFT) && d.avgTTFT > 0 ? d.avgTTFT.toFixed(3) : '',

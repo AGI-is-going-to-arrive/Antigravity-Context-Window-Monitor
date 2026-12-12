@@ -556,6 +556,7 @@ describe('[model-quota]', () => {
     const state: StateBucket = { get: <T>(_key: string, fallback: T) => fallback, update: async () => {} };
 
     const RESET = '2026-11-12T01:00:00Z';
+    const activeWindow = { nowMs: Date.parse(RESET) - 3_600_000 };
 
     const CURRENT_IDS = ['M437', 'M427', 'M438', 'M418', 'M417', 'M419', 'M319', 'M318', 'M320',
         'M401', 'M402', 'M400', 'M404', 'M405', 'M403', 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM'];
@@ -749,7 +750,7 @@ describe('[model-quota]', () => {
 
     describe('quota differences and incomplete readings', () => {
         it('identifies the full model and effort in conflicting cross-family readings', () => {
-            const html = buildModelQuotaGrid([config('M438', 0.4), config('M419', 0.8)]);
+            const html = buildModelQuotaGrid([config('M438', 0.4), config('M419', 0.8)], activeWindow);
             expect(html.match(/class="model-card"/g)).toHaveLength(1);
             expect(html).toContain('40–80%');
             expect(html).toContain('<li><span>Gemini 4 Carbon (Low)</span>');
@@ -761,7 +762,7 @@ describe('[model-quota]', () => {
             const configs = [config('M438', 0.801), config('M437', 0.804), config('M427', 0.9)];
             const group = groupModelQuotas(configs)[0];
             expect(group).toMatchObject({ minimum: 0.801, maximum: 0.9, quotaDiffers: true });
-            const html = buildModelQuotaGrid(configs);
+            const html = buildModelQuotaGrid(configs, activeWindow);
             expect(html.match(/class="model-card"/g)).toHaveLength(1);
             expect(html).toContain('80.1–90%');
             expect(html).toContain('width:80.1%');
@@ -771,20 +772,20 @@ describe('[model-quota]', () => {
         });
 
         it.each([0.29, 0.58])('formats fraction %s without binary floating-point noise', fraction => {
-            const html = buildModelQuotaGrid([config('M438', fraction)]);
+            const html = buildModelQuotaGrid([config('M438', fraction)], activeWindow);
             expect(html).toContain(`>${Math.round(fraction * 100)}%</span>`);
             expect(html).toContain(`width:${Math.round(fraction * 100)}%`);
             expect(html).not.toMatch(/999999999|000000001/);
         });
 
         it('keeps a compact range for inexact binary fractions', () => {
-            const html = buildModelQuotaGrid([config('M438', 0.29), config('M437', 0.58)]);
+            const html = buildModelQuotaGrid([config('M438', 0.29), config('M437', 0.58)], activeWindow);
             expect(html).toContain('29–58%');
             expect(html).toContain('width:29%');
         });
 
         it('discloses a raw difference below the displayed precision', () => {
-            const html = buildModelQuotaGrid([config('M438', 0.7000000000001), config('M437', 0.7000000000002)]);
+            const html = buildModelQuotaGrid([config('M438', 0.7000000000001), config('M437', 0.7000000000002)], activeWindow);
             expect(html).toContain('>70%</span>');
             expect(html).toContain('Reported values differ');
             expect(html).toContain('Differences are below displayed precision.');
@@ -801,10 +802,25 @@ describe('[model-quota]', () => {
         it('compares reset instants across timezone spellings and exposes different instants', () => {
             const same = [config('M438', 0.8, RESET), config('M437', 0.8, '2026-11-12T12:00:00+11:00')];
             expect(groupModelQuotas(same)[0].resetDiffers).toBe(false);
-            expect(buildModelQuotaGrid(same)).not.toContain('<details');
+            expect(buildModelQuotaGrid(same, activeWindow)).not.toContain('<details');
             const different = [...same, config('M427', 0.8, '2026-11-12T01:00:01Z')];
             expect(groupModelQuotas(different)[0].resetDiffers).toBe(true);
-            expect(buildModelQuotaGrid(different)).toContain('Reset times differ');
+            expect(buildModelQuotaGrid(different, activeWindow)).toContain('Reset times differ');
+        });
+
+        it('retires a measured zero exactly at reset and waits for a fresh reading', () => {
+            const configs = [config('M438', 0)];
+            const resetMs = Date.parse(RESET);
+            const current = buildModelQuotaGrid(configs, { nowMs: resetMs - 1 });
+            expect(current).toContain('aria-valuenow="0"');
+            expect(current).toContain('Used ≥85%');
+            expect(current).not.toContain('Awaiting update');
+            for (const nowMs of [resetMs, resetMs + 1]) {
+                const expired = buildModelQuotaGrid(configs, { nowMs });
+                expect(expired).toContain('Awaiting update');
+                expect(expired).toContain('Unknown');
+                expect(expired).not.toMatch(/aria-valuenow=|Used ≥85%|Exhausted|>0%</);
+            }
         });
 
         it.each([
@@ -828,8 +844,9 @@ describe('[model-quota]', () => {
         it.each([NaN, Infinity, -Infinity, -0.1, 1.1])('renders invalid fraction %s as unknown without an invalid CSS width', fraction => {
             const configs = [config('M438', fraction)];
             expect(groupModelQuotas(configs)[0]).toMatchObject({ minimum: null, maximum: null, missingQuota: true });
-            const html = buildModelQuotaGrid(configs);
+            const html = buildModelQuotaGrid(configs, activeWindow);
             expect(html).toContain('Unknown');
+            expect(html).not.toContain('Awaiting update');
             expect(html).not.toContain('aria-valuenow=');
             expect(html).not.toContain('style="width:');
             expect(html).not.toMatch(/NaN|Infinity/);
@@ -851,13 +868,13 @@ describe('[model-quota]', () => {
     describe('quota card rendering', () => {
         it.each(['en', 'zh', 'both'] as Language[])('renders compact normal and explanatory incomplete cards in %s', async lang => {
             await setLanguageToState(lang, state);
-            const normal = buildModelQuotaGrid(['M427', 'M438', 'M437'].map(id => config(id)));
+            const normal = buildModelQuotaGrid(['M427', 'M438', 'M437'].map(id => config(id)), activeWindow);
             expect(normal.match(/class="model-card-pct"/g)).toHaveLength(1);
             expect(normal.match(/class="model-card-reset"/g)).toHaveLength(1);
             expect(normal).not.toContain('<details');
             expect(normal).toContain(tBiHtml('Low · Medium · High', '低 · 中 · 高'));
             expect(normal.replace(/<[^>]+>/g, '')).toContain(lang === 'en' ? 'Low · Medium · High' : lang === 'zh' ? '低 · 中 · 高' : 'Low · Medium · High / 低 · 中 · 高');
-            const incomplete = buildModelQuotaGrid([config('M438', 0.8), { ...config('M427'), quotaInfo: undefined }]);
+            const incomplete = buildModelQuotaGrid([config('M438', 0.8), { ...config('M427'), quotaInfo: undefined }], activeWindow);
             expect(incomplete).toContain(tBiHtml('Some quota or reset data is unavailable', '部分配额或重置数据缺失'));
             expect(incomplete).toContain(tBiHtml('Readings by effort', '各档位读数'));
         });

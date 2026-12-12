@@ -151,6 +151,253 @@ function normalizeArchivePath(p) {
     return p.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
+// ─── ZIP method 8 (RFC 1951) ─────────────────────────────────────────────────
+// The two large minified JS entries benefit from choosing matches by bit cost,
+// instead of always preferring a long match. This runs only at packaging time.
+// The archive still contains ordinary JS, readable with any ZIP implementation.
+
+// RFC 1951 §3.2.5. Each length or distance uses a Huffman symbol followed by
+// that symbol's extra bits. Code 285 encodes 258 without any extra bits.
+const LENGTH_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LENGTH_EXTRA = LENGTH_BASE.map((_, i) => i === 28 ? 0 : Math.max(0, (i >> 2) - 1));
+const DIST_EXTRA = Array.from({ length: 30 }, (_, i) => Math.max(0, (i >> 1) - 1));
+const DIST_BASE = DIST_EXTRA.map((bits, i) => i < 4 ? i + 1 : 1 + ((2 + (i & 1)) << bits));
+const LENGTH_CODE = Uint8Array.from({ length: 259 }, (_, n) => LENGTH_BASE.findLastIndex(base => base <= n));
+const DIST_CODE = Uint8Array.from({ length: 32769 }, (_, n) => DIST_BASE.findLastIndex(base => base <= n));
+const TREE_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// Build canonical Huffman codes. If a skewed tree exceeds the format limit,
+// rescale the weights and retry. Pad empty or singleton trees to two symbols.
+function huffman(frequencies, limit) {
+    let weights = frequencies.slice();
+    for (;;) {
+        const nodes = weights.map((weight, index) => ({ weight, index })).filter(n => n.weight);
+        if (nodes.length < 2) {
+            weights[weights.indexOf(0)] = 1;
+            continue;
+        }
+        nodes.sort((a, b) => b.weight - a.weight);
+        while (nodes.length > 1) {
+            const left = nodes.pop();
+            const right = nodes.pop();
+            const weight = left.weight + right.weight;
+            let pos = nodes.length;
+            while (pos && nodes[pos - 1].weight < weight) { pos--; }
+            nodes.splice(pos, 0, { weight, left, right });
+        }
+        const bits = weights.map(() => 0);
+        function walk(node, depth) {
+            if (node.left) {
+                walk(node.left, depth + 1);
+                walk(node.right, depth + 1);
+            } else {
+                bits[node.index] = depth;
+            }
+        }
+        walk(nodes[0], 0);
+        if (Math.max(...bits) > limit) {
+            weights = weights.map(w => Math.ceil(w / 2));
+            continue;
+        }
+        // The bit writer is LSB-first, but Huffman codes are emitted MSB-first.
+        const codes = bits.map(() => 0);
+        let code = 0;
+        for (let len = 1; len <= limit; len++) {
+            code <<= 1;
+            for (let i = 0; i < bits.length; i++) {
+                if (bits[i] !== len) { continue; }
+                for (let k = 0; k < len; k++) { codes[i] = (codes[i] << 1) | ((code >> k) & 1); }
+                code++;
+            }
+        }
+        return { bits, codes };
+    }
+}
+
+// RFC 1951 §3.2.7: encode the two code-length sequences as one RLE stream.
+function writeTrees(put, literals, distances) {
+    const nLit = Math.max(257, literals.bits.findLastIndex(Boolean) + 1);
+    const nDist = distances.bits.findLastIndex(Boolean) + 1;
+    const lengths = [...literals.bits.slice(0, nLit), ...distances.bits.slice(0, nDist)];
+    const counts = Array(19).fill(0);
+    const runs = [];
+    for (let i = 0; i < lengths.length;) {
+        const length = lengths[i];
+        let count = 1;
+        while (count < 138 && lengths[i + count] === length) { count++; }
+        let symbol = length, value = 0, bits = 0;
+        if (length === 0 && count >= 11) {
+            symbol = 18; value = count - 11; bits = 7;
+        } else if (length === 0 && count >= 3) {
+            symbol = 17; value = count - 3; bits = 3;
+        } else if (count >= 3 && length === lengths[i - 1]) {
+            count = Math.min(6, count);
+            symbol = 16; value = count - 3; bits = 2;
+        } else {
+            count = 1;
+        }
+        counts[symbol]++;
+        runs.push({ symbol, value, bits });
+        i += count;
+    }
+    const tree = huffman(counts, 7);
+    const nCodes = Math.max(4, TREE_ORDER.findLastIndex(i => tree.bits[i]) + 1);
+    put(nLit - 257, 5);
+    put(nDist - 1, 5);
+    put(nCodes - 4, 4);
+    for (let i = 0; i < nCodes; i++) { put(tree.bits[TREE_ORDER[i]], 3); }
+    for (const { symbol, value, bits } of runs) {
+        put(tree.codes[symbol], tree.bits[symbol]);
+        put(value, bits);
+    }
+}
+
+function findMatches(data, start, end) {
+    const prev = new Int32Array(32768);
+    const hash = new Int32Array(65536).fill(-1);
+    const lengths = [], distances = [];
+    const offsets = new Uint32Array(end - start + 1);
+    for (let i = Math.max(0, start - 32768); i < end - 2; i++) {
+        const key = (data[i] * 961 + data[i + 1] * 31 + data[i + 2]) & 65535;
+        let j = hash[key];
+        prev[i & 32767] = j;
+        hash[key] = i;
+        if (i < start) { continue; }
+        let max = 2;
+        const limit = Math.min(258, end - i);
+        // For each possible length, record just its closest match in the window.
+        for (let tries = 0; j >= 0 && i - j < 32768 && tries < 256; tries++, j = prev[j & 32767]) {
+            if (data[i + max] !== data[j + max]) { continue; }
+            let len = 0;
+            while (len < limit && data[i + len] === data[j + len]) { len++; }
+            if (len > max) {
+                lengths.push(len);
+                distances.push(i - j);
+                max = len;
+                if (len === limit) { break; }
+            }
+        }
+        offsets[i - start + 1] = lengths.length;
+    }
+    offsets.fill(lengths.length, Math.max(0, end - start - 2));
+    return { lengths, distances, offsets };
+}
+
+function symbolCosts(counts) {
+    const total = Math.max(1, counts.reduce((sum, n) => sum + n, 0));
+    return counts.map(n => Math.log2(total / Math.max(0.25, n)));
+}
+
+// Dynamic programming over one block. best[i] is the minimum estimated cost
+// from i to the end. Refine symbol costs from each pass's actual frequencies.
+// Block boundaries reset the trees, but retain the 32 KiB match window.
+function writeBlock(put, data, start, end, literalsOnly = false) {
+    const size = end - start;
+    const matches = literalsOnly ? null : findMatches(data, start, end);
+    let literalCost = Array(286).fill(8);
+    let distanceCost = Array(30).fill(5);
+    const best = new Float64Array(matches ? size + 1 : 0);
+    const step = new Uint16Array(size);
+    const distance = new Uint16Array(matches ? size : 0);
+    const literalCounts = Array(286).fill(0);
+    const distanceCounts = Array(30).fill(0);
+    if (!matches) {
+        for (let i = start; i < end; i++) { literalCounts[data[i]]++; }
+        step.fill(1);
+    }
+    for (let round = 0; matches && round < 6; round++) {
+        const { lengths, distances, offsets } = matches;
+        const lengthCosts = LENGTH_EXTRA.map((extra, i) => extra + literalCost[257 + i]);
+        for (let i = size - 1; i >= 0; i--) {
+            let cost = best[i + 1] + literalCost[data[i + start]], len = 1, d = 0;
+            let low = 3;
+            for (let k = offsets[i]; k < offsets[i + 1]; k++) {
+                const dist = distances[k], code = DIST_CODE[dist];
+                const base = distanceCost[code] + DIST_EXTRA[code];
+                for (; low <= lengths[k]; low++) {
+                    const candidate = base + lengthCosts[LENGTH_CODE[low]] + best[i + low];
+                    if (candidate < cost) { cost = candidate; len = low; d = dist; }
+                }
+            }
+            best[i] = cost;
+            step[i] = len;
+            distance[i] = d;
+        }
+        literalCounts.fill(0);
+        distanceCounts.fill(0);
+        for (let i = 0; i < size; i += step[i]) {
+            if (step[i] === 1) { literalCounts[data[i + start]]++; }
+            else {
+                literalCounts[257 + LENGTH_CODE[step[i]]]++;
+                distanceCounts[DIST_CODE[distance[i]]]++;
+            }
+        }
+        literalCost = symbolCosts(literalCounts);
+        distanceCost = symbolCosts(distanceCounts);
+    }
+    literalCounts[256]++; // end-of-block
+    const literals = huffman(literalCounts, 15);
+    const dists = huffman(distanceCounts, 15);
+    put(end === data.length ? 5 : 4, 3); // BFINAL and dynamic BTYPE
+    writeTrees(put, literals, dists);
+    for (let i = 0; i < size; i += step[i]) {
+        if (step[i] === 1) {
+            const byte = data[i + start];
+            put(literals.codes[byte], literals.bits[byte]);
+        } else {
+            const lc = LENGTH_CODE[step[i]], dc = DIST_CODE[distance[i]];
+            put(literals.codes[257 + lc], literals.bits[257 + lc]);
+            put(step[i] - LENGTH_BASE[lc], LENGTH_EXTRA[lc]);
+            put(dists.codes[dc], dists.bits[dc]);
+            put(distance[i] - DIST_BASE[dc], DIST_EXTRA[dc]);
+        }
+    }
+    put(literals.codes[256], literals.bits[256]);
+}
+
+function deflateZipEntry(data) {
+    const normal = deflateRawSync(data, { level: 9 });
+    // Bound packaging work. Tiny entries, already-compressed assets and long
+    // runs with extremely cheap LZ matches are better left to native zlib.
+    if (data.length < 8192 || data.length > 2 * 1024 * 1024
+        || normal.length * 8 < data.length || normal.length > data.length * 0.9) {
+        return normal;
+    }
+    const out = Buffer.alloc(normal.length);
+    let written = 0;
+    let pending = 0, bits = 0;
+    function put(value, count) {
+        pending |= value << bits;
+        bits += count;
+        while (bits >= 8) {
+            if (written < out.length) { out[written++] = pending & 255; }
+            pending >>>= 8;
+            bits -= 8;
+        }
+    }
+    // The initial Brotli table has a nearly uniform Base64 alphabet. Keep it
+    // out of the JS Huffman models. This is only a block boundary hint.
+    const blockSize = 32768;
+    let start = 0;
+    const tableEnd = data.indexOf('","base64")');
+    if (tableEnd > blockSize && data.subarray(0, 512).includes('Buffer.from("')) {
+        writeBlock(put, data, 0, tableEnd, true);
+        start = tableEnd;
+    }
+    while (start < data.length && written < normal.length) {
+        const end = Math.min(start + blockSize, data.length);
+        writeBlock(put, data, start, end);
+        start = end;
+    }
+    if (bits && written < out.length) { out[written++] = pending; }
+    if (written >= normal.length) { return normal; }
+    const candidate = out.subarray(0, written);
+    if (!inflateRawSync(candidate, { maxOutputLength: data.length }).equals(data)) {
+        throw new Error('ZIP compression round-trip mismatch');
+    }
+    return candidate;
+}
+
 /**
  * Pure Node zero-dependency PKZIP archive builder.
  * @param {Array<{ name: string, data: Buffer, mode?: number, mtime?: Date }>} entries
@@ -166,7 +413,7 @@ export function buildZipBuffer(entries) {
         const nameBuf = Buffer.from(nameStr, 'utf8');
         const rawData = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
         const checksum = crc32(rawData);
-        const deflated = deflateRawSync(rawData, { level: 9 });
+        const deflated = deflateZipEntry(rawData);
         const useDeflate = deflated.length < rawData.length;
         const method = useDeflate ? 8 : 0;
         const payload = useDeflate ? deflated : rawData;
@@ -304,11 +551,16 @@ function fromDosTimeDate(dosTime, dosDate) {
 }
 
 /**
- * Losslessly re-deflate a PKZIP/VSIX archive using standard RFC 1951 deflate level 9,
+ * Losslessly re-deflate a PKZIP/VSIX archive using RFC 1951 (zlib level 9 or smaller),
  * verifying every entry's CRC-32 and uncompressed length before returning.
  * Returns null if the archive cannot be safely re-compressed.
  */
 export function recompressZipBufferLevel9(buf) {
+    const entries = readVerifiedZipEntries(buf);
+    return entries ? buildZipBuffer(entries) : null;
+}
+
+function readVerifiedZipEntries(buf) {
     if (!Buffer.isBuffer(buf) || buf.length < 22) { return null; }
     let eocdOffset = -1;
     const minOffset = Math.max(0, buf.length - 65_557);
@@ -352,6 +604,10 @@ export function recompressZipBufferLevel9(buf) {
         if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
             return null;
         }
+        // A streamed entry can leave the local CRC blank until its data descriptor.
+        const localCrc = buf.readUInt32LE(localOffset + 14);
+        const usesDescriptor = (buf.readUInt16LE(localOffset + 6) & 8) !== 0;
+        if (localCrc !== expectedCrc && !(usesDescriptor && localCrc === 0)) { return null; }
         const localNameLen = buf.readUInt16LE(localOffset + 26);
         const localExtraLen = buf.readUInt16LE(localOffset + 28);
         const dataStart = localOffset + 30 + localNameLen + localExtraLen;
@@ -371,7 +627,7 @@ export function recompressZipBufferLevel9(buf) {
         });
     }
 
-    return buildZipBuffer(entries);
+    return entries;
 }
 
 // ─── Pure Node USTAR TAR.GZ Builder ──────────────────────────────────────────
@@ -883,8 +1139,8 @@ export function packageAppPlugin(options = {}) {
     if (foundVsixPath) {
         const vsixBuf = readFileSync(foundVsixPath);
         const inspected = inspectZipBuffer(vsixBuf);
-        if (!inspected) {
-            throw new Error(`VSIX artifact "${foundVsixPath}" is not a valid PKZIP archive.`);
+        if (!inspected || !readVerifiedZipEntries(vsixBuf)) {
+            throw new Error(`VSIX artifact "${foundVsixPath}" failed ZIP structure or CRC verification.`);
         }
         const readmeEntry = inspected
             ? inspected.entries.find((e) => e.name.toLowerCase() === 'extension/readme.md')
@@ -1051,7 +1307,10 @@ export function packageVsixToDist(options = {}) {
     }
     let vsixBuf = readFileSync(vsixPath);
     const optimizedBuf = recompressZipBufferLevel9(vsixBuf);
-    if (optimizedBuf && optimizedBuf.length < vsixBuf.length) {
+    if (!optimizedBuf) {
+        throw new Error('VSIX failed ZIP structure or CRC verification.');
+    }
+    if (optimizedBuf.length < vsixBuf.length) {
         writeFileSync(vsixPath, optimizedBuf);
         vsixBuf = optimizedBuf;
     }

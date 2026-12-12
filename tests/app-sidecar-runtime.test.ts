@@ -455,16 +455,20 @@ describe('[app-sidecar-runtime]', () => {
             });
 
             expect(discoveredOpts).toMatchObject({ preferredSurface: 'app' });
-            expect(html).toContain('app-sidecar:conv-main-0001');
             expect(capturedParams).not.toBeNull();
 
             const p = capturedParams!;
+            const activeHandle = p.activeConversationId;
+            expect(activeHandle).toMatch(/^s:[a-f0-9]{24}$/);
+            expect(html).toContain('app-sidecar:' + activeHandle);
+            expect(html).not.toContain('conv-main-0001');
+            expect(provider.getState().activeConversationId).toBe('conv-main-0001');
             expect(p.surface).toBe('app-sidecar');
             expect(p.version).toBe('1.17.5');
             expect(p.imagesBaseUri).toBeUndefined();
             expect(p.lastUpdatedTime).toMatch(/^\d{2}:\d{2}:\d{2}$/);
-            expect(p.data?.cascadeId).toBe('conv-main-0001');
-            expect(p.currentUsage?.cascadeId).toBe('conv-main-0001');
+            expect(p.data?.cascadeId).toBe(activeHandle);
+            expect(p.currentUsage?.cascadeId).toBe(activeHandle);
             expect(p.allTrajectories).toHaveLength(1);
             expect(p.userStatus.configs).toHaveLength(2);
             // Fail-closed privacy mask is ON by default: plaintext email & name are redacted before rendering
@@ -511,10 +515,11 @@ describe('[app-sidecar-runtime]', () => {
 
             // Conversation options & extras mirror
             expect(p.conversationOptions).toHaveLength(1);
-            expect(p.activeConversationId).toBe('conv-main-0001');
+            expect(p.conversationOptions?.[0].cascadeId).toBe(activeHandle);
+            expect(p.allTrajectories[0].cascadeId).toBe(activeHandle);
             expect(p.extras.imagesBaseUri).toBeUndefined();
             expect(p.extras.contextBreakdown).toBe(p.contextBreakdown);
-            expect(p.extras.observation?.subjectCascadeId).toBe('conv-main-0001');
+            expect(p.extras.observation?.subjectCascadeId).toBe(activeHandle);
         });
 
         it('renders full 9-tab Studio Telemetry Ledger via webview-document.ts by default with XSS escaping and per-request lang override', async () => {
@@ -578,11 +583,25 @@ describe('[app-sidecar-runtime]', () => {
             expect(html).not.toContain('acm-hero-metric');
             expect(html).toContain('data-lang="en"');
 
-            // Strict XSS escaping for untrusted titles, prompt section names, and workspace paths
-            expect(html).not.toContain('<script>alert("title-xss")</script>');
-            expect(html).not.toContain('<img src=x onerror=alert(1)>');
-            expect(html).not.toContain('<svg onload=alert("sec-xss")>');
-            expect(html).toContain('&lt;script&gt;alert(&quot;title-xss&quot;)&lt;/script&gt;');
+            // The unbound shell must not disclose the title even in escaped form.
+            expect(html).toContain('data-display-policy="strict"');
+            expect(html.includes('title-xss')).toBe(false);
+            expect(html.includes(xssTraj.cascadeId)).toBe(false);
+            // Exercise the same renderer with a verified SDK subject. Escaping
+            // must be tested where the title is actually presented.
+            const handler = createSidecarHandler(provider, { version: '2.0.0', isSidecarEnv: true });
+            const local = await handler.renderPage('sidebar', '/full?lang=en', fixtureSession, 'sdk');
+            expect(local.status).toBe(200);
+            expect(local.body).toContain('data-display-policy="local"');
+            expect(local.body).toContain('data-privacy-masked="true"');
+            expect(local.body).toContain('value="' + xssTraj.cascadeId + '"');
+            for (const output of [html, local.body]) {
+                expect(output).not.toContain('<script>alert("title-xss")</script>');
+                expect(output).not.toContain('<img src=x onerror=alert(1)>');
+                expect(output).not.toContain('<svg onload=alert("sec-xss")>');
+                expect(output).not.toContain(xssPath);
+            }
+            expect(local.body).toContain('&lt;script&gt;alert(&quot;title-xss&quot;)&lt;/script&gt;');
 
             // Custom injected renderDocument still receives full D9 SidecarDocumentParams
             const customProbe = createSidecarRuntimeProvider({
@@ -604,7 +623,9 @@ describe('[app-sidecar-runtime]', () => {
                 version: '1.17.5',
             });
             expect(capturedParams).not.toBeNull();
-            expect(customHtml).toContain('conv-main-0001');
+            expect(customHtml).toMatch(/<body>s:[a-f0-9]{24}<\/body>/);
+            expect(customHtml).not.toContain('conv-main-0001');
+            expect(customProbe.getState().activeConversationId).toBe('conv-main-0001');
         });
 
         it('recalculates today’s overview cost for settled calls under the active prices and strict mode', async () => {
@@ -1772,8 +1793,29 @@ describe('[w1b-app-runtime-hardening]', () => {
             const rows = ledger.match(/<tr class="req-vrow"[\s\S]*?<\/tr>/g) ?? [];
             expect(rows.length).toBeGreaterThanOrEqual(20);
             expect(rows[0]).toContain('worker-model');
-            expect(rows[1]).toContain('root-call-20');
-            expect(html).toContain('/ 22');
+            const island = /<template id="acmRequestsRowsJson"[^>]*>([\s\S]*?)<\/template>/.exec(html)?.[1];
+            expect(island).toBeTruthy();
+            const projected = JSON.parse(island!.replace(/&quot;/g, '"')).rows as Array<{
+                id: string; callKey: string; sessionHandle: string; timestampMs: number; responseModel: string;
+            }>;
+            const byId = new Map(projected.map(r => [r.id, r]));
+            expect(byId.size).toBe(22);
+            const visible = rows.map(row => byId.get(/data-call-key="(r:[a-f0-9]{24})"/.exec(row)?.[1] ?? ''));
+            expect(visible[0]?.timestampMs).toBe(Date.parse(member.calls[0].createdAt));
+            expect(visible[0]?.sessionHandle).not.toBe(visible[1]?.sessionHandle);
+            expect(visible.slice(1, 20).map(r => r?.timestampMs)).toEqual(
+                rootCalls.slice(-19).reverse().map(call => Date.parse(call.createdAt)),
+            );
+            expect(visible[1]?.responseModel).toBe(rootCalls[20].responseModel);
+            expect(visible[1]?.callKey).toBe(visible[1]?.id);
+            for (const raw of ['worker-new', 'root-call-20', root.cascadeId, worker.cascadeId]) {
+                expect(html.includes(raw), 'anonymous request document exposed ' + raw).toBe(false);
+            }
+            // This shell has no verified SDK subject. Only the live count is known.
+            expect(projected).toHaveLength(22);
+            expect(html).toMatch(/id="reqCountReadout"[^>]*>22 \/ —<\/span>/);
+            expect(html).toContain('Live requests only.');
+            expect(html).toMatch(/id="reqDownloadCsvBtn"[^>]* disabled/);
             expect(provider.getState().activeConversationId).toBe(root.cascadeId);
         });
 
@@ -2978,6 +3020,40 @@ describe('[w1b-app-runtime-hardening]', () => {
                 // Forged SDK session token fails closed with 403
                 const forgedSnap = await getSnapshot({ sdkSession: 'deadbeef'.repeat(8), viewMode: 'aux' });
                 expect(forgedSnap.status).toBe(403);
+
+                // Anonymous bootstrap, explicit window hints and direct SDK calls carry no local label grant.
+                for (const boot of [auxPage.body, sidebarPage.body]) {
+                    expect(boot).not.toContain(trajA.summary);
+                    expect(boot.includes(trajA.cascadeId)).toBe(false);
+                }
+                for (const hint of [{}, { windowId: auxWinId }]) {
+                    const direct = (await getSnapshot({ viewMode: 'aux', ...hint })).json().snapshot;
+                    expect(direct.displayPolicy).toBe('strict');
+                    expect(JSON.stringify(direct)).not.toContain(trajA.summary);
+                    expect(JSON.stringify(direct).includes(trajA.cascadeId)).toBe(false);
+                }
+                const readAux = { sdkSession: auxSession.sessionToken, windowId: auxWinId, viewMode: 'aux' };
+                const writeAux = { sdkSessionToken: auxSession.sessionToken, windowId: auxWinId, viewMode: 'aux' };
+                const initial = (await getSnapshot(readAux)).json();
+                expect(initial.snapshot).toMatchObject({ displayPolicy: 'local', privacyMasked: true, displayLocalAvailable: true });
+                expect(JSON.stringify(initial.snapshot.conversations)).toContain(trajA.summary);
+                expect(JSON.stringify(initial.snapshot)).not.toContain('alice@example.com');
+                const strictRead = (await getSnapshot({ ...readAux, privacyMasked: true, etag: initial.hash })).json();
+                expect(strictRead.snapshot.displayPolicy).toBe('strict');
+                expect(JSON.stringify(strictRead.snapshot)).not.toContain(trajA.summary);
+                expect((await getSnapshot(readAux)).json().snapshot.displayPolicy).toBe('local');
+                for (const invalid of [{ masked: false, displayPolicy: 'local' }, { masked: true, displayPolicy: 'other' }]) {
+                    expect((await postAction({ ...writeAux, command: 'setPrivacyMask', ...invalid })).status).toBe(400);
+                }
+                for (const displayPolicy of ['strict', 'local']) {
+                    const changed = await postAction({ ...writeAux, command: 'setPrivacyMask', masked: true, displayPolicy });
+                    expect(changed.status).toBe(200);
+                    expect(changed.json().snapshot).toMatchObject({ displayPolicy, privacyMasked: true });
+                    expect(JSON.stringify(changed.json()).includes(trajA.summary)).toBe(displayPolicy === 'local');
+                    const other = await getSnapshot({ sdkSession: sidebarSession.sessionToken, windowId: sidebarWinId, viewMode: 'sidebar' });
+                    expect(other.json().snapshot.displayPolicy).toBe('local');
+                    expect((await getSnapshot(readAux)).json().snapshot.displayPolicy).toBe(displayPolicy);
+                }
 
                 // 3. Per-panel privacy mask & focus state are isolated between sdk-aux-* and sdk-sidebar-*
                 const unmaskAux = await postAction({

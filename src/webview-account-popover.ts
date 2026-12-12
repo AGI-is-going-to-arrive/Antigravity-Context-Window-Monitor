@@ -13,9 +13,10 @@ import { currentAICredits, formatCreditTypeLabel } from './account-credits';
 import { maskAccountText, maskedControlHandle, maskQuotaCapOutput, maskQuotaChipOutput } from './core/privacy-mask';
 import type { CurrencyInput } from './core/currency';
 import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
-import { buildQuotaCapUiSummary, type QuotaCapUiSummary } from './monitor-overview';
+import { buildQuotaCapUiSummary, formatQuotaLevelPercent, type QuotaCapUiSummary } from './monitor-overview';
 import type { QuotaDirectionMode, QuotaWindowMode } from './quota-runway';
 import { formatResetCountdown, parseResetDate } from './reset-time';
+import { resolveQuotaUsedBarVisual, creditReminderHtml } from './webview-profile-tab';
 import { getDaysUntilBillingDay } from './billing-day';
 
 /** A quota reset pool — models sharing the same reset time. */
@@ -95,20 +96,6 @@ function formatCreditLabelHtml(creditType: string): string {
     return esc(localized);
 }
 
-function maskDisplayName(name: string | undefined, index: number): string {
-    if (!name || !name.trim()) {
-        return `${tReg('privacy.maskedToken')} #${index + 1}`;
-    }
-    return `${tReg('privacy.maskedToken')} #${index + 1}`;
-}
-
-function maskDisplayEmail(email: string | undefined): string {
-    if (!email || !email.trim()) {
-        return tReg('privacy.maskedToken');
-    }
-    return maskAccountText(email);
-}
-
 /**
  * Detect whether any account has a quota pool that is "Ready" (expired reset time with usage).
  * Used to show a ready indicator on the account popover trigger button.
@@ -121,7 +108,7 @@ export function hasAccountReadyPool(snapshots: AccountSnapshot[]): boolean {
                 continue;
             }
             const resetDate = parseResetDate(pool.resetTime);
-            if (resetDate && resetDate.getTime() - nowMs <= 0) {
+            if (resetDate && resetDate.getTime() > 0 && resetDate.getTime() <= nowMs) {
                 return true;
             }
         }
@@ -129,11 +116,7 @@ export function hasAccountReadyPool(snapshots: AccountSnapshot[]): boolean {
     return false;
 }
 
-/**
- * Build the account status panel HTML for the global floating popover.
- * Note: quota meter bars follow v2.1 Graphite `< 65%` used (`>= 36%` remaining) calm tone,
- * switching to warm amber (`65–84%` used / `16–35%` remaining) and terracotta (`>= 85%` used / `<= 15%` remaining).
- */
+/** Account snapshots describe reset groups. They do not establish a weekly window. */
 export function buildAccountStatusPanel(
     snapshots: AccountSnapshot[],
     billingDays: Record<string, number> = {},
@@ -151,9 +134,7 @@ export function buildAccountStatusPanel(
     const cards = sorted
         .map((snap, si) => {
             const opaqueHandle = maskedControlHandle(snap.accountHandle, `acct-${si}`);
-            const acctKey = privacyMasked
-                ? `${toSafeTipKey(opaqueHandle)}-${si}`
-                : `${toSafeTipKey(snap.email || 'acct')}-${si}`;
+            const acctKey = `${toSafeTipKey(opaqueHandle)}-${si}`;
             const indicatorClass = snap.isActive ? 'acct-indicator-active' : 'acct-indicator-cached';
             const planClass = getPlanClass(snap.planName || snap.tierName);
             const planLabelHtml =
@@ -171,126 +152,62 @@ export function buildAccountStatusPanel(
             if (pools.length > 0) {
                 const poolRows = pools
                     .map((pool, pi) => {
-                        const resetDate = parseResetDate(pool.resetTime);
-                        if (!resetDate) {
-                            return '';
-                        }
-                        const diffMs = resetDate.getTime() - nowMs;
-
-                        const maxShow = 3;
-                        const labels = privacyMasked
-                            ? pool.modelLabels.map(maskAccountText)
-                            : pool.modelLabels;
-                        const shown = labels.slice(0, maxShow);
-                        const hiddenLabels = labels.slice(maxShow);
-                        const extra = hiddenLabels.length;
-                        const modelChips = shown
-                            .map(
-                                (l, mi) =>
-                                    `<span class="acct-pool-model" ${richTipAttrs(
-                                        `acct-pool-model-${acctKey}-${pi}-${mi}`,
-                                        l,
-                                        tBi('Shared quota reset pool', '共享同一重置周期的配额池'),
-                                        tBi(`${labels.length} models in pool`, `该配额池共 ${labels.length} 个模型`),
-                                    )}>${esc(l)}</span>`,
-                            )
-                            .join('');
-                        const extraChip =
-                            extra > 0
-                                ? `<span class="acct-pool-more" ${richTipAttrs(
-                                      `acct-pool-more-${acctKey}-${pi}`,
-                                      tBi(`${extra} More Models in Pool`, `此配额池另外 ${extra} 个模型`),
-                                      hiddenLabels.join(', '),
-                                      tBi(
-                                          `Total ${labels.length} models share this reset timer`,
-                                          `共 ${labels.length} 个模型共享此配额窗口`,
-                                      ),
-                                  )} tabindex="0">+${extra}</span>`
-                                : '';
-
-                        const buildQuotaBar = (remPct: number | undefined): string => {
-                            if (remPct === undefined || !Number.isFinite(remPct)) {
-                                const unkTip = richTipAttrs(
-                                    `acct-pool-quota-${acctKey}-${pi}`,
-                                    tBi('Quota Not Reported', '未上报剩余配额'),
-                                    tBi('Host has not reported a remaining percentage for this pool yet.', '宿主尚未上报此配额池的剩余百分比。'),
-                                );
-                                return `<span class="acct-quota-wrap" ${unkTip} tabindex="0"><span class="acct-quota-bar"></span><span class="acct-quota-pct is-unknown">—</span></span>`;
-                            }
-                            const rem = Math.max(0, Math.min(100, Math.round(remPct)));
-                            const used = 100 - rem;
-                            // v2.1 SANROK Graphite rule: <65% used -> graphite, 65-84% -> warn, >=85% -> danger
-                            const colorClass =
-                                used >= 85
-                                    ? 'acct-quota-danger'
-                                    : used >= 65
-                                      ? 'acct-quota-warn'
-                                      : 'acct-quota-graphite';
-                            const pctToneClass =
-                                used >= 85 ? ' is-danger' : used >= 65 ? ' is-warn' : '';
-                            const quotaTip = richTipAttrs(
-                                `acct-pool-quota-${acctKey}-${pi}`,
-                                tBi(`${rem}% Remaining`, `剩余配额 ${rem}%`),
-                                tBi(
-                                    `Lowest remaining quota across the ${labels.length} models sharing this pool.`,
-                                    `该配额池内 ${labels.length} 个共享模型中当前的最低剩余配额。`,
-                                ),
-                                tBi(
-                                    `Resets at ${resetDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-                                    `重置时间：${resetDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-                                ),
-                            );
-                            return `<span class="acct-quota-wrap" ${quotaTip} tabindex="0"><span class="acct-quota-bar"><span class="acct-quota-fill ${colorClass}" style="width:${rem}%"></span></span><span class="acct-quota-pct${pctToneClass}">${rem}%</span></span>`;
-                        };
-
-                        if (pool.hasUsage === false) {
-                            const idleTip = richTipAttrs(
-                                `acct-pool-state-${acctKey}-${pi}`,
-                                tBi('Full Quota (Unused)', '满额未使用'),
-                                tBi('No usage recorded in this pool during the current window.', '本周期内该配额池尚未产生消耗。'),
-                            );
-                            return `<div class="acct-pool-row acct-pool-idle"><div class="acct-pool-models">${modelChips}${extraChip}</div><span class="acct-reset-countdown acct-reset-idle" ${idleTip} tabindex="0">${tBiHtml('Full', '满额')}</span></div>`;
-                        }
-
-                        if (diffMs <= 0) {
-                            const readyTip = richTipAttrs(
-                                `acct-pool-state-${acctKey}-${pi}`,
-                                tBi('Pool Reset Ready', '配额池已重置就绪'),
-                                tBi('Reset timestamp has passed; fresh quota is ready on the next call.', '重置时刻已过，下次调用即可刷新满额配额。'),
-                            );
-                            return `<div class="acct-pool-row"><div class="acct-pool-models">${modelChips}${extraChip}</div><span class="acct-reset-countdown acct-reset-countdown-expired" ${readyTip} tabindex="0">${tBiHtml('Ready', '已就绪')}</span></div>`;
-                        }
-
-                        const countdown = formatResetCountdown(pool.resetTime, nowMs);
-                        const warnClass = diffMs < 30 * 60 * 1000 ? ' acct-reset-countdown-warn' : '';
-                        return `<div class="acct-pool-row"><div class="acct-pool-models">${modelChips}${extraChip}</div><span class="acct-reset-countdown${warnClass}">${esc(countdown)}</span> ${buildQuotaBar(pool.remainingPercent)}</div>`;
-                    })
-                    .filter(Boolean)
-                    .join('');
-
+                        const reset = parseResetDate(pool.resetTime);
+                        const valid = reset && reset.getTime() > 0;
+                        const diff = valid ? reset.getTime() - nowMs : null;
+                        const labels = privacyMasked ? pool.modelLabels.map(maskAccountText) : pool.modelLabels;
+                        const key = `${acctKey}-${pi}`;
+                        const chips = labels.slice(0, 3).map((name, mi) =>
+                            `<span class="acct-pool-model" ${richTipAttrs(
+                                `acct-pool-model-${key}-${mi}`, name,
+                                tBi('Models with this reset time', '共用重置时间的模型'),
+                            )}>${esc(name)}</span>`,
+                        ).join('');
+                        const extra = labels.slice(3);
+                        const names = extra.length ? esc(extra.join(', ')) : '';
+                        const more = extra.length
+                            ? `<details><summary class="acct-pool-more" ${richTipAttrs(
+                                `acct-pool-more-${key}`, tBi('Other models', '其他模型'), extra.join(', '),
+                            )}>+${extra.length} ${tBiHtml('models', '个模型')}</summary>${names}</details>` : '';
+                        const models = `<div class="acct-pool-models">${chips}${more}</div>`;
+                        const expired = diff !== null && diff <= 0;
+                        const rem = pool.remainingPercent ?? null;
+                        const idle = pool.hasUsage === false;
+                        const state = expired ? tBi('Awaiting update', '等待读取')
+                            : diff === null ? tBi('Reset time unavailable', '暂无重置时间')
+                            : tBi('Reset', '重置') + ' ' + formatResetCountdown(pool.resetTime, nowMs);
+                        const meta = idle ? tBi('No recorded usage', '未记录到用量') : state;
+                        const resetTip = richTipAttrs(`acct-pool-state-${key}`, meta,
+                            valid ? reset.toLocaleString() : tBi('Reset time unavailable', '暂无重置时间'));
+                        const status = `<span class="acct-reset-countdown${diff !== null && diff > 0 && diff < 1800000 ? ' acct-reset-countdown-warn' : ''}" ${resetTip} tabindex="0">${esc(state)}</span>`;
+                        const vis = resolveQuotaUsedBarVisual(expired ? null : rem);
+                        const left = options?.quotaDirectionMode !== 'used';
+                        const pct = vis.usedPct === null ? null : left ? rem : vis.usedPct;
+                        const dir = left ? tBi('Remaining', '剩余') : tBi('Used', '已用');
+                        const value = pct === null ? tBi('Unknown', '未知') : formatQuotaLevelPercent(pct, !left);
+                        const tip = richTipAttrs(`acct-pool-quota-${key}`, `${dir} ${value}`,
+                            tBi('Based on the lowest remaining share in the group.', '按组内最低剩余比例显示。'));
+                        const bar = pct === null ? '' : `<span class="acct-quota-fill" style="width:${Number(pct.toPrecision(14))}%;background:${vis.barColor}"></span>`;
+                        return `<div class="acct-pool-row">${models}${status}
+                            <span class="acct-quota-wrap" ${tip} tabindex="0">${esc(dir)}
+                                <span class="acct-quota-bar">${bar}</span>
+                                <span class="acct-quota-pct${pct === null ? ' is-unknown' : vis.showHankoAlert ? ' is-danger' : vis.barTone === 'is-warn' ? ' is-warn' : ''}">${esc(value)}</span>
+                            </span>
+                        </div>`;
+                    }).join('');
                 resetHtml = `<div class="acct-pools">${poolRows}</div>`;
-            } else if (!snap.isActive) {
-                const cachedResetTip = richTipAttrs(
-                    `acct-reset-cached-${acctKey}`,
-                    tBi('Cached Snapshot', '已缓存快照'),
-                    tBi(
-                        'Saved locally from when this account was last signed in; live quota updates resume when you switch back to it.',
-                        '该账号当前未登录，此处显示的是上次在线时保存在本地的快照信息。',
-                    ),
-                );
-                resetHtml = `<div class="acct-reset"><span class="acct-tag-cached" ${cachedResetTip} tabindex="0">${tBiHtml('Cached', '已缓存')}</span></div>`;
             }
 
             const statusTag = snap.isActive
                 ? `<span class="acct-tag-active" ${richTipAttrs(
                       `acct-status-${acctKey}`,
                       tBi('Active Account', '当前在线账号'),
-                      tBi('Currently signed-in Antigravity account being polled live.', '当前已登录且正在实时轮询配额与数据的 Antigravity 账号。'),
+                      tBi('Signed in to Antigravity.', '当前登录的账号。'),
                   )}>${tBiHtml('Active', '在线')}</span>`
                 : `<span class="acct-tag-cached" ${richTipAttrs(
                       `acct-status-${acctKey}`,
                       tBi('Cached Account', '已缓存账号'),
-                      tBi('Previously signed-in account cached locally so you can track its reset timers while using another account.', '此前登录过并缓存在本地的账号快照，方便切号期间继续查看其重置倒计时。'),
+                      tBi('Saved locally at last sign-in.', '上次登录时保存在本机的记录。'),
                       snap.lastSeen ? tBi(`Last seen: ${snap.lastSeen}`, `上次同步：${snap.lastSeen}`) : undefined,
                   )} tabindex="0">${tBiHtml('Cached', '已缓存')}</span>`;
 
@@ -301,8 +218,8 @@ export function buildAccountStatusPanel(
                 ? `<button type="button" class="acct-delete-link acct-delete-btn" ${deleteAttrs} ${richTipAttrs(
                       `acct-delete-${acctKey}`,
                       tBi('Remove Cached Account', '移除缓存账号'),
-                      tBi('Deletes only the local cached snapshot for this inactive account; it does not sign out or affect your Google account.', '仅从本地缓存列表中移除此非活跃账号快照，不会退出登录或影响账号本身。'),
-                  )}>${tBiHtml('Remove', '移除')}</button>`
+                      tBi('Only removes this local snapshot. Your account stays signed in.', '仅移除本机记录，不会退出账号。'),
+                  )}>${tBiHtml('Remove local record', '移除本机记录')}</button>`
                 : '';
 
             const dedupedCredits =
@@ -338,17 +255,12 @@ export function buildAccountStatusPanel(
                 const daysLeft = getDaysUntilBillingDay(billingDay);
                 const expiryTip = richTipAttrs(
                     `acct-expiry-${acctKey}`,
-                    tBi('Estimated Subscription Renewal', '订阅到期倒计时'),
-                    tBi(
-                        `Calculated locally from your saved monthly billing day (day ${billingDay} of each month) — not fetched from Google billing.`,
-                        `根据你在本地设置的每月账单日（每月 ${billingDay} 日）推算，并非从 Google 账单服务器读取。`,
-                    ),
-                    tBi('Edit billing day in the Quotas tab', '可在「配额」页修改每月账单日'),
+                    tBi('Monthly credit reminder', '每月积分提醒日'),
+                    tBi(`Local billing day reminder (day ${billingDay}). Edit in Quotas.`,
+                        `按本机账单日（每月 ${billingDay} 日）提醒，可在配额页修改。`),
                 );
-                if (daysLeft === 0) {
-                    expiryChip = `<span class="acct-credit-chip acct-expiry-chip is-today" ${expiryTip} tabindex="0"><span>${tBiHtml('Expires today', '今日到期')}</span></span>`;
-                } else if (daysLeft !== null) {
-                    expiryChip = `<span class="acct-credit-chip acct-expiry-chip" ${expiryTip} tabindex="0"><span>${tBiHtml(`${daysLeft}d until expiry`, `${daysLeft} 天后到期`)}</span></span>`;
+                if (daysLeft !== null) {
+                    expiryChip = `<span class="acct-credit-chip acct-expiry-chip${daysLeft === 0 ? ' is-today' : ''}" ${expiryTip} tabindex="0">${creditReminderHtml(daysLeft)}</span>`;
                 }
             }
             const expiryRow = expiryChip ? `<div class="acct-credits">${expiryChip}</div>` : '';
@@ -418,14 +330,14 @@ export function buildAccountStatusPanel(
                 }
             }
             if (capChipItems.length > 0) {
-                quotaCapRow = `<div class="acct-credits acct-quota-caps" data-acct-quota-caps="true">${capChipItems.join('')}</div>`;
+                quotaCapRow = `<div class="acct-credits acct-quota-caps" data-acct-quota-caps="true">${tBiHtml('Estimated quota value, not a balance', '配额估算，非余额')}${capChipItems.join('')}</div>`;
             }
 
             const displayedName = privacyMasked
-                ? maskDisplayName(snap.name, si)
+                ? `${tReg('privacy.maskedToken')} #${si + 1}`
                 : snap.name || '—';
             const displayedEmail = privacyMasked
-                ? maskDisplayEmail(snap.email)
+                ? (snap.email?.trim() ? maskAccountText(snap.email) : tReg('privacy.maskedToken'))
                 : snap.email;
 
             return `<div class="acct-card">
@@ -435,8 +347,8 @@ export function buildAccountStatusPanel(
                 <span class="acct-email">${esc(displayedEmail)}</span>
                 <span class="acct-plan ${planClass}">${planLabelHtml}</span>
                 ${creditsRow}
-                ${quotaCapRow}
                 ${expiryRow}
+                ${quotaCapRow}
             </div>
             ${resetHtml}
         </div>`;
@@ -448,229 +360,38 @@ export function buildAccountStatusPanel(
 
 export function getAccountPopoverStyles(): string {
     return `
-    .acct-panel {
-        margin-bottom: 16px;
-        background: var(--ed-surface);
-        border: 1px solid var(--ed-border);
-        border-radius: var(--ed-radius-md);
-        overflow: hidden;
+    .acct-panel { overflow-wrap:anywhere; background:var(--ed-surface); font-size:13px; color:var(--ed-ink); font-variant-numeric:tabular-nums; }
+    .acct-panel-header,.acct-panel :is(.acct-card,.acct-name,.acct-credits,.acct-pool-row,.acct-pool-models,.acct-quota-wrap,.acct-credit-chip) {
+        display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0;
     }
-    .acct-panel-header {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 9px 14px;
-        background: var(--ed-surface-well);
-        border-bottom: 1px solid var(--ed-border);
-        font-size: 0.8125rem;
-        font-weight: 600;
-        color: var(--ed-ink);
-    }
-    .acct-panel-header svg {
-        width: 14px;
-        height: 14px;
-        color: var(--ed-accent);
-        flex-shrink: 0;
-    }
-    .acct-panel-count {
-        font-weight: 500;
-        font-size: 0.75rem;
-        color: var(--ed-ink-muted);
-        font-variant-numeric: tabular-nums lining-nums;
-    }
-    .acct-card {
-        display: flex;
-        align-items: flex-start;
-        gap: 10px;
-        padding: 10px 14px;
-        border-bottom: 1px solid var(--ed-border);
-        font-size: 0.8125rem;
-        min-width: 0;
-    }
-    .acct-card:last-child { border-bottom: none; }
-    .acct-indicator {
-        width: 8px;
-        height: 8px;
-        border-radius: var(--ed-radius-pill);
-        flex-shrink: 0;
-        margin-top: 5px;
-    }
-    .acct-indicator-active { background: var(--ed-good); }
-    .acct-indicator-cached { background: var(--ed-ink-muted); }
-    .acct-identity {
-        display: flex;
-        flex-direction: column;
-        gap: 3px;
-        min-width: 0;
-        flex: 1;
-    }
-    .acct-name {
-        font-weight: 600;
-        color: var(--ed-ink);
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 6px;
-        min-width: 0;
-    }
-    .acct-email {
-        font-family: var(--ed-mono);
-        font-size: 0.75rem;
-        color: var(--ed-ink-muted);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-    .acct-plan {
-        display: inline-flex;
-        align-items: center;
-        padding: 1px 8px;
-        border-radius: var(--ed-radius-pill);
-        font-size: 0.6875rem;
-        font-weight: 600;
-        line-height: 1.45;
-        align-self: flex-start;
-        width: fit-content;
-        border: 1px solid var(--ed-border);
-    }
-    .acct-plan-pro,
-    .acct-plan-ultra {
-        background: var(--ed-accent-tint);
-        color: var(--ed-accent);
-        border-color: var(--ed-accent-border);
-    }
-    .acct-plan-free {
-        background: var(--ed-surface-well);
-        color: var(--ed-ink-muted);
-        border-color: var(--ed-border);
-    }
-    .acct-plan-team {
-        background: var(--ed-good-soft);
-        color: var(--ed-good-text);
-        border-color: var(--ed-good);
-    }
-    .acct-pools {
-        flex-shrink: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 5px;
-        min-width: 0;
-    }
-    .acct-pool-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        justify-content: flex-end;
-    }
-    .acct-pool-models {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-        align-items: center;
-        justify-content: flex-end;
-    }
-    .acct-pool-model {
-        display: inline-block;
-        padding: 1px 6px;
-        border-radius: var(--ed-radius-xs);
-        font-size: 0.6875rem;
-        line-height: 1.5;
-        white-space: nowrap;
-        background: var(--ed-surface-well);
-        color: var(--ed-ink-secondary);
-        border: 1px solid var(--ed-border);
-        max-width: 150px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .acct-pool-more {
-        display: inline-block;
-        padding: 0 4px;
-        font-size: 0.6875rem;
-        color: var(--ed-ink-muted);
-    }
-    .acct-reset-countdown {
-        font-weight: 600;
-        font-size: 0.78125rem;
-        font-variant-numeric: tabular-nums lining-nums;
-        color: var(--ed-ink);
-        min-width: 4.5em;
-        text-align: right;
-        flex-shrink: 0;
-    }
-    .acct-reset-countdown-warn { color: var(--ed-warn-text); }
-    .acct-reset-countdown-expired { color: var(--ed-good-text); font-weight: 650; }
-    .acct-quota-bar {
-        width: 54px;
-        height: 6px;
-        border-radius: var(--ed-radius-pill);
-        background: var(--ed-border);
-        flex-shrink: 0;
-        overflow: hidden;
-        position: relative;
-    }
-    .acct-quota-fill {
-        position: absolute;
-        top: 0;
-        left: 0;
-        height: 100%;
-        border-radius: var(--ed-radius-pill);
-    }
-    .acct-quota-graphite { background: var(--ed-chrome-fill); }
-    .acct-quota-ok { background: var(--ed-chrome-fill); }
-    .acct-quota-warn { background: var(--ed-warn); }
-    .acct-quota-danger { background: var(--ed-danger); }
-    .acct-quota-wrap {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        flex-shrink: 0;
-    }
-    .acct-quota-pct {
-        font-size: 0.6875rem;
-        font-weight: 600;
-        color: var(--ed-ink-secondary);
-        font-variant-numeric: tabular-nums lining-nums;
-        min-width: 2.6em;
-        text-align: right;
-    }
-    .acct-quota-pct.is-warn { color: var(--ed-warn-text); }
-    .acct-quota-pct.is-danger { color: var(--ed-danger-text); }
-    .acct-quota-pct.is-unknown { color: var(--ed-ink-muted); font-weight: 500; }
-    .acct-delete-link {
-        font-size: 0.6875rem;
-        font-weight: 550;
-        color: var(--ed-danger-text);
-        cursor: pointer;
-        border: none;
-        background: none;
-        padding: 0 4px;
-        border-radius: var(--ed-radius-xs);
-        white-space: nowrap;
-    }
-    .acct-credits {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 5px;
-        margin-top: 2px;
-    }
-    .acct-credit-chip {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        padding: 2px 8px;
-        border-radius: var(--ed-radius-xs);
-        font-size: 0.6875rem;
-        line-height: 1.45;
-        white-space: nowrap;
-        background: var(--ed-surface-well);
-        color: var(--ed-ink-secondary);
-        border: 1px solid var(--ed-border);
-    }
-    .acct-credit-chip b {
-        color: var(--ed-ink);
-        font-weight: 650;
-        font-variant-numeric: tabular-nums lining-nums;
+    .acct-panel-header { position:sticky; top:0; z-index:1; padding:8px; background:var(--ed-surface); font-size:15px; font-weight:600; }
+    .acct-panel-header svg,.acct-pool-more { color:var(--ed-highlight); }
+    .acct-panel .acct-card { align-items:start; padding:14px 8px; border-top:1px solid var(--ed-border); gap:10px; }
+    .acct-indicator { width:8px; height:8px; border-radius:50%; margin-top:6px; background:var(--ed-ink-muted); }
+    .acct-indicator-active { background:var(--ed-good); }
+    .acct-panel .acct-identity,.acct-pools { display:grid; align-content:start; min-width:0; gap:5px; }
+    .acct-panel .acct-identity { flex:1 1 180px; }
+    .acct-panel .acct-pools { flex:2 1 360px; }
+    .acct-name,.acct-quota-pct,.acct-credit-chip b { font-weight:650; }
+    .acct-email,.acct-panel-count,.acct-credit-chip,.acct-pool-model,.acct-reset-countdown { font-size:12px; color:var(--ed-ink-secondary); }
+    .acct-plan,.acct-credit-chip,.acct-pool-model { padding:2px 6px; border-radius:var(--ed-radius-xs); background:var(--ed-surface-well); max-width:100%; }
+    .acct-plan { justify-self:start; font-size:12px; }
+    .acct-panel .acct-pool-models { flex:1 1 160px; }
+    .acct-panel .acct-pool-model { max-width:100%; }
+    .acct-pool-more,.acct-delete-link { cursor:pointer; min-height:var(--ed-control-height); }
+    .acct-delete-link { font:inherit; font-weight:500; border:0; background:none; }
+    .acct-pool-row + .acct-pool-row { border-top:1px solid var(--ed-border); padding-top:6px; }
+    .acct-reset-countdown-warn,.acct-quota-pct.is-warn { color:var(--ed-warn-text); }
+    .acct-delete-link,.acct-quota-pct.is-danger { color:var(--ed-danger-text); }
+    .acct-quota-pct.is-unknown { color:var(--ed-unknown); }
+    .acct-quota-bar { width:64px; height:7px; background:var(--ed-track); border-radius:7px; overflow:hidden; }
+    .acct-quota-fill { display:block; height:100%; }
+    .acct-quota-wrap { max-width:100%; font-size:12px; }
+    .acct-quota-pct { font-size:14px; }
+    @media(max-width:620px) { .acct-panel .acct-pool-models { flex-basis:100%; } }
+    @media(forced-colors:active) {
+        .acct-quota-bar,#slot-models .quota-bar-wrap { forced-color-adjust:none; background:Canvas; outline:1px solid CanvasText; }
+        .acct-quota-fill,#slot-models .quota-bar { background:Highlight!important; }
     }
     `;
 }

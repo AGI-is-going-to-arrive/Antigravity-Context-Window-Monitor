@@ -1,6 +1,9 @@
 /**
- * Strict browser/DOM interfaces for the independent CDP Shadow DOM overlay bundle.
+ * Shared wire types and pure quota selection. Keep DOM-only types in the renderer.
  */
+
+import { CDP_ACTION_BINDING_NAME, type CdpOverlayActionReceipt, type CdpOverlayBridgeAuth } from './cdp-overlay-bridge';
+export { CDP_ACTION_BINDING_NAME, type CdpOverlayActionReceipt } from './cdp-overlay-bridge';
 
 export type CdpOverlayFontSizePreset = 'compact' | 'normal' | 'large' | 'xlarge';
 export type CdpOverlayBaselineTone = 'good' | 'warn' | 'danger' | 'neutral';
@@ -108,7 +111,29 @@ export interface CdpOverlayV2Extension {
     readonly handoffBriefText?: string;
 }
 
-export interface CdpOverlayCompactBaseFields {
+type QuotaWindow = '5h' | '7d';
+type QuotaMode = QuotaWindow | 'tightest';
+
+export interface CompactOverlayOptions {
+    /** Display preference and origin of quotaUsedPct. Never infer a window from the percentage. */
+    readonly quotaMode?: QuotaMode;
+    readonly tightestWin?: QuotaWindow;
+    readonly pair?: 'light-dark' | 'paper-ink';
+    readonly noHover?: true;
+    readonly size?: CdpOverlayFontSizePreset;
+    readonly hc?: true;
+}
+
+export function validOverlayOptions(rec: Record<string, unknown>): boolean {
+    return (rec.quotaMode === undefined || rec.quotaMode === '5h' || rec.quotaMode === '7d' || rec.quotaMode === 'tightest')
+        && (rec.tightestWin === undefined || rec.tightestWin === '5h' || rec.tightestWin === '7d')
+        && (rec.pair === undefined || rec.pair === 'light-dark' || rec.pair === 'paper-ink')
+        && (rec.noHover === undefined || rec.noHover === true)
+        && (rec.hc === undefined || rec.hc === true)
+        && (rec.size === undefined || ['compact', 'normal', 'large', 'xlarge'].includes(rec.size as string));
+}
+
+export interface CdpOverlayCompactBaseFields extends CompactOverlayOptions {
     readonly compactFallback: true;
     readonly effectiveTheme: OverlayEffectiveThemeId;
     readonly a11yPatternOverlay: boolean;
@@ -119,27 +144,18 @@ export interface CdpOverlayCompactBaseFields {
     readonly quotaUsedPct: number | null;
     readonly quotaDir: 'remaining' | 'used';
     readonly activeWorkerCount: number;
+    readonly compactionCount?: number;
     readonly language?: 'en' | 'zh' | 'both' | string;
     readonly copyRegister?: OverlayCopyRegister;
 }
 
 /**
  * Discriminated compact fallback union (<= 640 UTF-8 bytes):
- * - authMode: 'bridge' REQUIRES non-empty loopback bridgeUrl AND non-empty 64-char bridgeToken
- * - authMode: 'inert' OMITS both bridgeUrl and bridgeToken
+ * - authMode: 'bridge' requires the fixed binding and/or loopback URL plus a 64-char token.
+ * - authMode: 'inert' omits all three fields.
  * - Partial credential pairs are rejected fail-closed!
  */
-export type CdpOverlayCompactFallbackEnvelope =
-    | (CdpOverlayCompactBaseFields & {
-        readonly authMode: 'bridge';
-        readonly bridgeUrl: string;
-        readonly bridgeToken: string;
-    })
-    | (CdpOverlayCompactBaseFields & {
-        readonly authMode: 'inert';
-        readonly bridgeUrl?: undefined;
-        readonly bridgeToken?: undefined;
-    });
+export type CdpOverlayCompactFallbackEnvelope = CdpOverlayCompactBaseFields & Readonly<CdpOverlayBridgeAuth>;
 
 export interface CdpOverlayQuotaPoolItem {
     poolKey?: string;
@@ -163,8 +179,85 @@ export interface CdpOverlayQuotaPoolItem {
     weeklyElapsedPct?: number | null;
 }
 
+export function validQuotaPct(value: unknown): value is number {
+    return typeof value === 'number' && value >= 0 && value <= 100;
+}
+
+export function quotaHealth(used: number | null) {
+    return used === null ? 'unknown' : used >= 85 ? 'danger' : used >= 65 ? 'warn' : 'good';
+}
+
+export function weeklyTag(tag?: string): boolean {
+    return tag === 'wk' || tag === '7d' || tag === 'weekly';
+}
+
+/** Old single-window pools can put the weekly measurement in remainingPct.
+ * Only the untagged legacy slot or an explicit short tag can serve as 5h. */
+export function poolQuotaPct(pool: CdpOverlayQuotaPoolItem, win: QuotaWindow): number | null {
+    const pct = win === '7d'
+        ? (weeklyTag(pool.windowTag) && pool.weeklyRemainingPct === undefined ? pool.remainingPct : pool.weeklyRemainingPct)
+        : (!pool.windowTag || pool.windowTag === '5h' ? pool.remainingPct : null);
+    return validQuotaPct(pct) ? pct : null;
+}
+
+/** Shared by the renderer and the final, bounded wire fallback. Fixed windows prefer
+ * the active model. The composer always asks for the lowest remaining across pools. */
+export function selectOverlayQuota(
+    p: Pick<CdpOverlayRuntimePayload, 'quotaPools' | 'fixedQuota' | 'sessionQuota5hPct' | 'sessionQuotaWeeklyPct'
+        | 'tightestQuotaPct' | 'tightestQuotaWindowTag' | 'tightestQuotaPoolKey'>,
+    mode: QuotaMode,
+) {
+    if (p.fixedQuota?.win === mode && validQuotaPct(p.fixedQuota.rem)) {
+        return { win: mode, rem: p.fixedQuota.rem, pool: null };
+    }
+    const pools = Array.isArray(p.quotaPools) ? p.quotaPools : [];
+    const current = pools.find(pool => pool?.isCurrentSessionModel) ?? null;
+    const tag = p.tightestQuotaWindowTag;
+    const source = weeklyTag(tag) ? '7d' : tag === '5h' ? '5h' : null;
+    const key = (v?: string) => typeof v === 'string' ? v.trim().toLowerCase() : '';
+    if (mode === 'tightest' && validQuotaPct(p.tightestQuotaPct)) {
+        const owner = key(p.tightestQuotaPoolKey);
+        const pool = source && pools.find(row => row && (!owner || key(row.poolKey) === owner)
+            && poolQuotaPct(row, source) === p.tightestQuotaPct);
+        return { win: source, rem: p.tightestQuotaPct, pool: pool ?? null } as const;
+    }
+    let rem: number | null = null;
+    let pool: CdpOverlayQuotaPoolItem | null = null;
+    let win: QuotaWindow | null = null;
+    for (const w of ['5h', '7d'] as const) {
+        if (mode !== 'tightest' && mode !== w) { continue; }
+        const session = w === '5h' ? p.sessionQuota5hPct : p.sessionQuotaWeeklyPct;
+        const value = session === undefined && current ? poolQuotaPct(current, w) : session;
+        if (validQuotaPct(value) && (rem === null || value < rem)) {
+            rem = value;
+            pool = current;
+            win = w;
+            if (mode !== 'tightest') { break; }
+        }
+        for (const row of pools) {
+            const pct = row && poolQuotaPct(row, w);
+            if (validQuotaPct(pct) && (rem === null || pct < rem)) {
+                rem = pct;
+                pool = row;
+                win = w;
+            }
+        }
+    }
+    if (rem === null && mode === source && validQuotaPct(p.tightestQuotaPct)) {
+        win = source;
+        rem = p.tightestQuotaPct;
+    }
+    return { win, rem, pool };
+}
+
 export interface CdpOverlayRuntimePayload {
     compactFallback?: false;
+    autoThemePair?: 'light-dark' | 'paper-ink';
+    showPanelHoverTooltips?: boolean;
+    tightestQuotaPoolKey?: string;
+    quotaPoolsTrimmed?: boolean;
+    /** Compact selection may come from a different pool than the current session. */
+    fixedQuota?: { win: QuotaWindow; rem: number };
     language?: 'en' | 'zh' | 'both' | string;
     copyRegister?: OverlayCopyRegister;
     theme?: 'light' | 'dark' | 'paper' | 'ink' | 'auto' | string;
@@ -192,6 +285,7 @@ export interface CdpOverlayRuntimePayload {
     tier200kMarkerPct?: number | null;
     compactionState?: 'idle' | 'recommended' | 'active' | 'compacted' | string;
     compactionDetected?: boolean;
+    compactionCount?: number | null;
     checkpointCompressionDrop?: number | null;
     lastCompactionAt?: string | number | null;
     outputSpeedTps?: number | null;
@@ -248,6 +342,7 @@ export interface CdpOverlayRuntimePayload {
     updatedAt?: string | number | null;
     nextRefreshSec?: number | null;
     bridgeUrl?: string;
+    bridgeBinding?: string;
     bridgeToken?: string;
     v2?: CdpOverlayV2Extension;
 }
@@ -318,25 +413,10 @@ export interface CdpOverlayGlobalHandle {
         payload: CdpOverlayWireEnvelope | null | undefined,
         toggles: CdpOverlayRuntimeToggles | null | undefined,
     ): CdpOverlayApplyResult;
+    deliverActionResult?(receipt: CdpOverlayActionReceipt): boolean;
     unmount(slot?: CdpOverlaySlot): { unmounted: CdpOverlaySlot };
     getStatus(): CdpOverlayStatus;
 }
-
-export interface WindowControlsOverlayLike {
-    visible?: boolean;
-    getTitlebarAreaRect(): DOMRectReadOnly;
-    addEventListener?(type: string, listener: EventListener): void;
-    removeEventListener?(type: string, listener: EventListener): void;
-}
-
-export interface NavigatorWithWco extends Navigator {
-    windowControlsOverlay?: WindowControlsOverlayLike;
-}
-
-export type PopoverCapableElement = HTMLElement & {
-    showPopover?: () => void;
-    hidePopover?: () => void;
-};
 
 const VALID_EFFECTIVE_THEMES: ReadonlySet<string> = new Set([
     'light',
@@ -397,7 +477,7 @@ export function decodeCompactFallbackEnvelope(
         return null;
     }
     const rec = candidate as Record<string, unknown>;
-    if (rec.compactFallback !== true) {
+    if (rec.compactFallback !== true || !validOverlayOptions(rec)) {
         return null;
     }
     if (typeof rec.effectiveTheme !== 'string' || !VALID_EFFECTIVE_THEMES.has(rec.effectiveTheme)) {
@@ -412,10 +492,10 @@ export function decodeCompactFallbackEnvelope(
     if (typeof rec.contextSeverity !== 'string' || !VALID_CONTEXT_SEVERITIES.has(rec.contextSeverity)) {
         return null;
     }
-    if (rec.quotaPrimaryPct !== null && (typeof rec.quotaPrimaryPct !== 'number' || !Number.isFinite(rec.quotaPrimaryPct))) {
+    if (rec.quotaPrimaryPct !== null && !validQuotaPct(rec.quotaPrimaryPct)) {
         return null;
     }
-    if (rec.quotaUsedPct !== null && (typeof rec.quotaUsedPct !== 'number' || !Number.isFinite(rec.quotaUsedPct))) {
+    if (rec.quotaUsedPct !== null && !validQuotaPct(rec.quotaUsedPct)) {
         return null;
     }
     if (rec.quotaDir !== 'remaining' && rec.quotaDir !== 'used') {
@@ -425,21 +505,25 @@ export function decodeCompactFallbackEnvelope(
         return null;
     }
 
+    if (rec.compactionCount !== undefined
+        && (typeof rec.compactionCount !== 'number' || !Number.isSafeInteger(rec.compactionCount) || rec.compactionCount < 0)) {
+        return null;
+    }
     const authMode = rec.authMode;
     const rawUrl = rec.bridgeUrl;
     const rawTok = rec.bridgeToken;
     if (authMode === 'bridge') {
         if (
-            typeof rawUrl !== 'string'
-            || !rawUrl.trim()
-            || !LOOPBACK_BRIDGE_URL_RE.test(rawUrl.trim())
+            (rec.bridgeBinding !== undefined && rec.bridgeBinding !== CDP_ACTION_BINDING_NAME)
+            || (rawUrl === undefined && rec.bridgeBinding === undefined)
+            || (rawUrl !== undefined && (typeof rawUrl !== 'string' || !LOOPBACK_BRIDGE_URL_RE.test(rawUrl.trim())))
             || typeof rawTok !== 'string'
             || !BRIDGE_TOKEN_64_RE.test(rawTok)
         ) {
             return null;
         }
     } else if (authMode === 'inert') {
-        if (rawUrl !== undefined || rawTok !== undefined) {
+        if (rawUrl !== undefined || rawTok !== undefined || rec.bridgeBinding !== undefined) {
             return null;
         }
     } else {

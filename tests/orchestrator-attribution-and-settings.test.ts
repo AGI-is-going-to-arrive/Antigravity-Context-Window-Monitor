@@ -1874,7 +1874,7 @@ describe('[webview-orchestrator-ui]', () => {
                 makeConfig('MODEL_PLACEHOLDER_M401'),
                 makeConfig('MODEL_OPENAI_GPT_OSS_120B_MEDIUM', { tagTitle: 'Notice' }),
             ];
-            const html = buildModelQuotaGrid(configs, { quotaSummary: SAMPLE_QUOTA_SUMMARY });
+            const html = buildModelQuotaGrid(configs, { quotaSummary: SAMPLE_QUOTA_SUMMARY, nowMs: NOW });
             expect(html).toContain('tag-notice');
             expect(html).toContain(lang === 'zh' ? '提示' : 'Notice');
             expect(html).toContain('class="quota-dual-row"');
@@ -1905,7 +1905,7 @@ describe('[webview-orchestrator-ui]', () => {
             expect(partialGroups.find(group => group.pool === 'gemini')?.members).toHaveLength(1);
             expect(partialGroups.find(group => group.pool === 'premium')?.members).toHaveLength(0);
             const overview = buildOverviewTabContent(null, [], null, 0, { state: 'idle' }, NOW, { quotaSummary: summary });
-            const models = buildModelQuotaGrid([], { quotaSummary: summary });
+            const models = buildModelQuotaGrid([], { quotaSummary: summary, nowMs: NOW });
             for (const panel of [overview, models]) {
                 expect(panel).not.toMatch(/Waiting for (?:model )?quota data|等待(?:模型)?配额数据/);
                 expect(panel).toContain('99.3%');
@@ -2040,7 +2040,7 @@ describe('[webview-orchestrator-ui]', () => {
             expect(overviewHtml).toContain('overview-meter is-unknown');
             expect(overviewHtml).toContain('&lt;1%');
 
-            const quotaHtml = buildModelQuotaGrid(configs, { quotaSummary: malformedQuotaSummary });
+            const quotaHtml = buildModelQuotaGrid(configs, { quotaSummary: malformedQuotaSummary, nowMs: NOW });
             expect(quotaHtml).not.toMatch(/NaN|width:150%|width:-20%|aria-valuenow="150"/);
             expect(quotaHtml).toContain('quota-bar-wrap is-unknown');
             expect(quotaHtml).toContain('Reset time unavailable');

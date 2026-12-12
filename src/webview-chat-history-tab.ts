@@ -12,12 +12,16 @@ import {
     fritschCarlsonPath,
     layoutGappedSvgSegments,
     redactPrivacyString,
-    redactWorkspacePathString,
     richTipAttrs,
     sanitizeDurationMs,
     tBiHtml,
     toSafeTipKey,
 } from './webview-helpers';
+import type { DisplayIdentity } from './core/display-identity';
+import type { RequestLedgerRow } from './webview-requests-tab';
+import { dayShift, defaultSessionFilters, projectSessionCall, selectSessions, stableSession, validSessionTime,
+    type SessionItem, type SessionsSource } from './webview-sessions-data';
+import { sessionsView } from './webview-sessions-view';
 import type { GMSummary, GMConversationData } from './gm-tracker';
 import { ICON } from './webview-icons';
 import { formatCurrencyAmount, resolveCurrencyConfig, type CurrencyInput } from './core/currency';
@@ -318,6 +322,9 @@ export interface SessionsBentoRenderOptions {
 }
 
 export interface ChatHistoryRenderOptions {
+    historyNotice?: string;
+    displayIdentities?: ReadonlyMap<string, DisplayIdentity>;
+    requests?: readonly RequestLedgerRow[];
     activeCascadeId?: string;
     swarmTopology?: SwarmTopologySnapshot | null;
     swarmOverview?: SwarmOverviewDisplayData | null;
@@ -357,8 +364,8 @@ interface HistoryEntry {
     title: string;
     titleHtml: string;
     workspaceLabel: string;
-    workspaceLabelHtml: string;
-    workspaceSubtitleHtml: string;
+    workspaceKey: string;
+    attributed: boolean;
     workspacePath: string;
     workspaceUri: string;
     repositoryName: string;
@@ -379,14 +386,6 @@ interface HistoryEntry {
     gmCredits: number;
     latestGMModel: string;
     latestRawResponseModel: string;
-}
-
-interface HistoryGroup {
-    key: string;
-    labelHtml: string;
-    subtitleHtml: string;
-    entries: HistoryEntry[];
-    isCurrentWorkspace: boolean;
 }
 
 function getAntigravityRoot(): string {
@@ -541,22 +540,6 @@ export function fileUriToPath(uri: string): string {
     return uri;
 }
 
-function getWorkspaceLabel(
-    workspaceUri: string,
-    repositoryName: string,
-): { label: string; labelHtml: string; subtitleHtml: string; localPath: string } {
-    const localPath = fileUriToPath(workspaceUri);
-    const cleanPath = localPath.replace(/[\\/]+$/, '');
-    const base = cleanPath ? path.basename(cleanPath) : '';
-    const resolvedName = base || repositoryName;
-    const label = resolvedName || sesBi(0);
-    const labelHtml = resolvedName ? esc(resolvedName) : sesBiHtml(0);
-    const subtitleHtml = repositoryName && repositoryName !== label
-        ? esc(repositoryName)
-        : (cleanPath ? esc(cleanPath) : sesBiHtml(1));
-    return { label, labelHtml, subtitleHtml, localPath: cleanPath };
-}
-
 function getGMStats(
     cascadeId: string,
     gmSummary: GMSummary | null,
@@ -603,15 +586,19 @@ function buildEntries(
     gmConversations: Record<string, GMConversationData> | undefined,
     currentWorkspaceUri?: string,
     antigravityRootOverride?: string,
-    privacyMasked = false,
+    options: ChatHistoryRenderOptions = {},
 ): HistoryEntry[] {
+    const { displayIdentities, privacyMasked } = options;
+    // Old standalone unmasked history callers predate the projected ledger.
+    const projected = Boolean(displayIdentities || options.requests || privacyMasked);
+    const workspaceIds = new Map<string, string>();
     const antigravityRoot = antigravityRootOverride || getAntigravityRoot();
     const normalizedCurrentWorkspace = currentWorkspaceUri ? normalizeUri(currentWorkspaceUri) : '';
     const currentRepoName = currentUsage?.repositoryName || '';
 
     return trajectories.map((trajectory, idx) => {
-        const workspaceUri = (Array.isArray(trajectory.workspaceUris) ? trajectory.workspaceUris[0] : '') || trajectory.gitRootUri || '';
-        const workspaceMeta = getWorkspaceLabel(workspaceUri, trajectory.repositoryName || '');
+        const workspaceUri = trajectory.workspaceUris?.find(uri => uri.trim()) || trajectory.gitRootUri || '';
+        const localPath = workspaceUri ? fileUriToPath(workspaceUri) : '';
         const normalizedWorkspace = workspaceUri ? normalizeUri(workspaceUri) : '';
         const gmStats = getGMStats(trajectory.cascadeId, gmSummary, gmConversations);
         const pbPath = path.join(antigravityRoot, 'conversations', `${trajectory.cascadeId}.pb`);
@@ -628,47 +615,34 @@ function buildEntries(
             ? localizedTrajLabel
             : (gmStats.latestModel || localizedTrajLabel);
 
-        const shortId = (trajectory.cascadeId || '').substring(0, 8);
-        const rawTitle = trajectory.summary || `${sesBi(2)} ${shortId}`;
-        const safeTitle = privacyMasked ? redactPrivacyString(rawTitle, true, `Session #${idx + 1}`) : rawTitle;
-        const safeTitleHtml = privacyMasked
-            ? esc(safeTitle)
-            : (trajectory.summary ? esc(trajectory.summary) : `${sesBiHtml(2)} ${esc(shortId)}`);
-        const safeWsLabel = privacyMasked
-            ? redactWorkspacePathString(workspaceMeta.label, true, idx + 1)
-            : workspaceMeta.label;
-        const safeWsPath = privacyMasked
-            ? (workspaceMeta.localPath ? redactWorkspacePathString(workspaceMeta.localPath, true, idx + 1) : '')
-            : workspaceMeta.localPath;
-        const safeRepo = privacyMasked
-            ? (trajectory.repositoryName ? redactPrivacyString(trajectory.repositoryName, true, `repo-${idx + 1}`) : '')
-            : (trajectory.repositoryName || '');
-        const safeBranch = privacyMasked
-            ? (trajectory.branchName ? redactPrivacyString(trajectory.branchName, true, 'branch') : '')
-            : (trajectory.branchName || '');
-
+        const display = displayIdentities?.get(trajectory.cascadeId);
+        const workspace = normalizedWorkspace || trajectory.repositoryName;
+        if (workspace && !workspaceIds.has(workspace)) { workspaceIds.set(workspace, 'local-' + (workspaceIds.size + 1)); }
+        const fallback = workspaceIds.get(workspace) ?? '';
+        const workspaceKey = display?.workspaceHandle || fallback;
+        const title = display?.sessionLabel || (!projected && trajectory.summary)
+            || tBi('Session', '会话') + ' #' + (idx + 1);
+        const label = display?.workspaceLabel || (!projected && (path.basename(localPath) || trajectory.repositoryName))
+            || (fallback ? tBi('Project', '项目') + ' #' + fallback.slice(6) : sesBi(0));
         return {
             cascadeId: trajectory.cascadeId,
-            title: safeTitle,
-            titleHtml: safeTitleHtml,
-            workspaceLabel: safeWsLabel,
-            workspaceLabelHtml: privacyMasked ? esc(safeWsLabel) : workspaceMeta.labelHtml,
-            workspaceSubtitleHtml: privacyMasked
-                ? (safeWsPath ? esc(safeWsPath) : workspaceMeta.subtitleHtml)
-                : workspaceMeta.subtitleHtml,
-            workspacePath: safeWsPath,
+            title,
+            titleHtml: esc(title),
+            workspaceLabel: label,
+            workspaceKey, attributed: Boolean(workspace),
+            workspacePath: privacyMasked ? '' : localPath,
             workspaceUri: privacyMasked ? '' : workspaceUri,
-            repositoryName: safeRepo,
-            branchName: safeBranch,
+            repositoryName: projected ? '' : trajectory.repositoryName || '',
+            branchName: privacyMasked ? '' : trajectory.branchName || '',
             status: (trajectory.status || 'UNKNOWN').replace('CASCADE_STATUS_', '').replace('CASCADE_RUN_STATUS_', ''),
             modelLabel: resolvedModelLabel,
             stepCount: trajectory.stepCount,
             createdTime: trajectory.createdTime,
             lastModifiedTime: trajectory.lastModifiedTime,
             lastUserInputTime: trajectory.lastUserInputTime,
-            isCurrentSession: currentUsage?.cascadeId === trajectory.cascadeId,
-            isCurrentWorkspace: !!normalizedCurrentWorkspace && normalizedWorkspace === normalizedCurrentWorkspace,
-            isCurrentRepo: !!currentRepoName && trajectory.repositoryName === currentRepoName,
+            isCurrentSession: (options.activeCascadeId ?? currentUsage?.cascadeId) === trajectory.cascadeId,
+            isCurrentWorkspace: display?.isCurrentWorkspace ?? (!!normalizedCurrentWorkspace && normalizedWorkspace === normalizedCurrentWorkspace),
+            isCurrentRepo: display?.isCurrentRepo ?? (!!currentRepoName && trajectory.repositoryName === currentRepoName),
             hasPb: existsCachedNonBlocking(pbPath),
             hasBrain: existsCachedNonBlocking(brainDir),
             hasRecording: existsCachedNonBlocking(recordingDir),
@@ -680,38 +654,6 @@ function buildEntries(
     }).sort((a, b) =>
         Date.parse(b.lastModifiedTime || '') - Date.parse(a.lastModifiedTime || ''),
     );
-}
-
-function buildGroups(entries: HistoryEntry[]): HistoryGroup[] {
-    const grouped = new Map<string, HistoryGroup>();
-    for (const entry of entries) {
-        const key = entry.workspacePath || entry.repositoryName || entry.workspaceLabel;
-        const existing = grouped.get(key);
-        if (existing) {
-            existing.entries.push(entry);
-            existing.isCurrentWorkspace = existing.isCurrentWorkspace || entry.isCurrentWorkspace;
-            continue;
-        }
-        grouped.set(key, {
-            key,
-            labelHtml: entry.workspaceLabelHtml,
-            subtitleHtml: entry.workspacePath
-                ? esc(entry.workspacePath)
-                : (entry.repositoryName ? esc(entry.repositoryName) : entry.workspaceSubtitleHtml),
-            entries: [entry],
-            isCurrentWorkspace: entry.isCurrentWorkspace,
-        });
-    }
-
-    return [...grouped.values()]
-        .sort((a, b) => {
-            if (a.isCurrentWorkspace !== b.isCurrentWorkspace) {
-                return a.isCurrentWorkspace ? -1 : 1;
-            }
-            const aLatest = Date.parse(a.entries[0]?.lastModifiedTime || '') || 0;
-            const bLatest = Date.parse(b.entries[0]?.lastModifiedTime || '') || 0;
-            return bLatest - aLatest;
-        });
 }
 
 // ── Inline SVG Icons ──
@@ -770,113 +712,9 @@ function fmtCompactDate(iso: string): string {
     return formatFullDateMinute(iso);
 }
 
-// ── Shortcut filter cards ──
-function renderShortcuts(entries: HistoryEntry[], currentUsage: ContextUsage | null): string {
-    const currentRepoName = currentUsage?.repositoryName || entries.find(e => e.isCurrentRepo)?.repositoryName || '';
-    const currentWorkspaceCount = entries.filter(e => e.isCurrentWorkspace).length;
-    const currentRepoCount = currentRepoName ? entries.filter(e => e.isCurrentRepo).length : 0;
-    const recordableCount = entries.filter(e => e.hasBrain || e.hasPb || e.hasRecording).length;
-
-    const cards = [
-        {
-            filter: 'current',
-            icon: ICON.folder,
-            titleHtml: sesBiHtml(13),
-            count: currentWorkspaceCount,
-            active: currentWorkspaceCount > 0,
-            tipTitle: sesBi(13),
-            tipBody: currentWorkspaceCount > 0
-                ? sesBi(14)
-                : sesBi(15),
-            tipMeta: sesBi(64, currentWorkspaceCount),
-        },
-        {
-            filter: 'currentrepo',
-            icon: ICON.git,
-            titleHtml: currentRepoName ? esc(currentRepoName) : sesBiHtml(16),
-            count: currentRepoCount,
-            active: currentRepoCount > 0,
-            tipTitle: currentRepoName || sesBi(16),
-            tipBody: currentRepoCount > 0
-                ? sesBi(17)
-                : sesBi(18),
-            tipMeta: sesBi(64, currentRepoCount),
-        },
-        {
-            filter: 'recordable',
-            icon: ICON.database,
-            titleHtml: sesBiHtml(19),
-            count: recordableCount,
-            active: recordableCount > 0,
-            tipTitle: sesBi(19),
-            tipBody: recordableCount > 0
-                ? sesBi(20)
-                : sesBi(21),
-            tipMeta: sesBi(22),
-        },
-    ];
-
-    return `
-        <div class="ses-shortcuts">
-            ${cards.map(card => {
-                const tipAttrs = richTipAttrs(`ses-shortcut-${card.filter}`, card.tipTitle, card.tipBody, card.tipMeta);
-                const btnHtml = `<button
-                    type="button"
-                    class="ses-shortcut${card.active ? '' : ' is-disabled'}"
-                    data-history-shortcut="${card.filter}"
-                    ${card.active ? tipAttrs : 'disabled'}
-                >
-                    <span class="ses-shortcut-icon">${card.icon}</span>
-                    <span class="ses-shortcut-title">${card.titleHtml}</span>
-                    <span class="ses-shortcut-count">${card.count}</span>
-                </button>`;
-                return card.active
-                    ? btnHtml
-                    : `<span class="rich-tip-disabled-wrap" ${tipAttrs} tabindex="0">${btnHtml}</span>`;
-            }).join('')}
-        </div>`;
-}
-
-// ── Compact toolbar (search + filters) ──
-function renderToolbar(): string {
-    const backupFilterTip = richTipAttrs(
-        'ses-filter-recordable',
-        sesBi(19),
-        sesBi(23),
-        sesBi(24),
-    );
-    return `
-        <div class="ses-toolbar">
-            <div class="ses-search-wrap">
-                ${ICON.search}
-                <input
-                    id="historySearchInput" aria-label="${esc(sesBi(25))}"
-                    class="ses-search-input"
-                    type="text"
-                    placeholder="${esc(sesBi(26))}"
-                    autocomplete="off"
-                    spellcheck="false"
-                />
-            </div>
-            <div class="ses-filters" role="group" aria-label="${esc(sesBi(27))}">
-                <button type="button" class="ses-filter-btn is-active" aria-pressed="true" data-history-filter="all"><span>${sesBiHtml(28)}</span></button>
-                <button type="button" class="ses-filter-btn" aria-pressed="false" data-history-filter="current"><span>${sesBiHtml(29)}</span></button>
-                <button type="button" class="ses-filter-btn" aria-pressed="false" data-history-filter="currentrepo"><span>${sesBiHtml(30)}</span></button>
-                <button type="button" class="ses-filter-btn" aria-pressed="false" data-history-filter="running"><span>${sesBiHtml(3)}</span></button>
-                <button type="button" class="ses-filter-btn" aria-pressed="false" data-history-filter="recordable" ${backupFilterTip}><span>${sesBiHtml(19)}</span></button>
-            </div>
-        </div>`;
-}
-
-// ── Single session row (compact card) ──
-function renderRow(entry: HistoryEntry, rowIdx: number): string {
-    const safeId = `${toSafeTipKey(entry.cascadeId.substring(0, 12))}-${rowIdx}`;
-    const shortId = (entry.cascadeId || '').substring(0, 8);
-    const searchCorpus = [
-        entry.title, entry.workspaceLabel, entry.workspacePath,
-        entry.repositoryName, entry.branchName, entry.modelLabel, entry.latestGMModel, entry.latestRawResponseModel,
-    ].join(' ').toLowerCase();
-
+// Keep routing IDs on native file actions. Only projected labels belong in tips.
+function renderManagement(entry: HistoryEntry, rowIdx: number, trigger: string): string {
+    const safeId = toSafeTipKey('history-' + rowIdx);
     const statusClass = entry.status === 'RUNNING' ? 'is-running'
         : entry.status === 'FINISHED' ? 'is-finished' : 'is-idle';
 
@@ -926,7 +764,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
             `ses-storage-records-${safeId}`,
             sesBi(33),
             sesBi(34),
-            `~/.gemini/antigravity/brain/${shortId}…`,
+            entry.title,
         );
         storageTags.push(`<span class="ses-storage-tag" ${brainTip} tabindex="0"><span>${sesBiHtml(33)}</span></span>`);
     }
@@ -935,7 +773,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
             `ses-storage-rec-${safeId}`,
             sesBi(35),
             sesBi(36),
-            `~/.gemini/antigravity/browser_recordings/${shortId}…`,
+            entry.title,
         );
         storageTags.push(`<span class="ses-storage-tag" ${recTip} tabindex="0"><span>${sesBiHtml(37)}</span></span>`);
     }
@@ -944,7 +782,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
             `ses-storage-pb-${safeId}`,
             sesBi(38),
             sesBi(39),
-            `~/.gemini/antigravity/conversations/${shortId}….pb`,
+            entry.title,
         );
         storageTags.push(`<span class="ses-storage-tag" ${pbTip} tabindex="0"><span>${sesBiHtml(38)}</span></span>`);
     }
@@ -983,7 +821,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
         `ses-act-records-${safeId}`,
         recordLabel,
         sesBi(44),
-        `~/.gemini/antigravity/brain/${shortId}…`,
+        entry.title,
     );
     const recordBtnHtml = `<button
                 type="button"
@@ -997,7 +835,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
         `ses-act-pb-${safeId}`,
         pbLabel,
         sesBi(45),
-        `~/.gemini/antigravity/conversations/${shortId}….pb`,
+        entry.title,
     );
     const pbDisabledTip = richTipAttrs(
         `ses-act-pb-${safeId}`,
@@ -1027,7 +865,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
             ${pbBtnHtml}
         </div>`;
 
-    const titleMetaParts = [`ID ${shortId || '—'}`];
+    const titleMetaParts: string[] = [];
     if (entry.modelLabel) {
         titleMetaParts.push(
             entry.latestRawResponseModel && entry.latestRawResponseModel !== entry.modelLabel
@@ -1050,7 +888,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
             `ses-badge-cur-${safeId}`,
             sesBi(49),
             sesBi(50),
-            `ID ${shortId || '—'}`,
+            entry.title,
         )}><span>${sesBiHtml(51)}</span></span>`
         : '';
 
@@ -1066,17 +904,12 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
     const statusInfo = getStatusBadgeTip(entry.status);
     const statusTip = richTipAttrs(`ses-badge-status-${safeId}`, statusInfo.title, statusInfo.body, statusInfo.meta);
 
-    return `
-        <article
-            class="ses-row${entry.isCurrentSession ? ' is-current' : ''}"
-            data-history-row="true"
-            data-search="${esc(searchCorpus)}"
-            data-current-workspace="${entry.isCurrentWorkspace ? 'true' : 'false'}"
-            data-current-repo="${entry.isCurrentRepo ? 'true' : 'false'}"
-            data-running="${entry.status === 'RUNNING' ? 'true' : 'false'}"
-            data-recordable="${entry.hasPb || entry.hasBrain || entry.hasRecording ? 'true' : 'false'}"
-        >
-            <div class="ses-row-head">
+    const runTip = entry.status === 'RUNNING' ? richTipAttrs(
+        'ses-grp-run-' + rowIdx, sesBi(55), sesBi(56),
+    ) : '';
+    return `<details class="sx-manage"><summary id="sx-manage-${trigger}" aria-label="${esc(tBi('Manage', '管理') + ' · ' + entry.title)}">${esc(tBi('Manage', '管理'))}</summary>
+        <div class="sx-files">
+            <div class="ses-row-head" ${runTip}>
                 <h3 class="ses-row-title" ${titleTip}>${entry.titleHtml}</h3>
                 <div class="ses-row-badges">
                     ${currentSessionBadge}
@@ -1090,49 +923,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
                 ${storageTags.length > 0 ? `<div class="ses-storage">${storageTags.join('')}</div>` : ''}
             </div>
             ${actions}
-        </article>`;
-}
-
-// ── Group (collapsible) ──
-function renderGroup(group: HistoryGroup, index: number, rowOffset: number): string {
-    const runningCount = group.entries.filter(e => e.status === 'RUNNING').length;
-    const openAttr = group.isCurrentWorkspace || index === 0 ? ' open' : '';
-    const wsGroupTip = richTipAttrs(
-        `ses-grp-ws-${index}`,
-        sesBi(13),
-        sesBi(53),
-    );
-    const countGroupTip = richTipAttrs(
-        `ses-grp-count-${index}`,
-        sesBi(54),
-        sesBi(69, group.entries.length, group.entries.length === 1 ? 'conversation' : 'conversations'),
-    );
-    const runGroupTip = richTipAttrs(
-        `ses-grp-run-${index}`,
-        sesBi(55),
-        sesBi(70, runningCount, runningCount === 1 ? 'conversation is' : 'conversations are'),
-        sesBi(56),
-    );
-
-    return `
-        <details class="collapsible ses-group" id="history-group-${index}"${openAttr}>
-            <summary>
-                <div class="ses-group-head">
-                    <div class="ses-group-labels">
-                        <span class="ses-group-title">${group.labelHtml}</span>
-                        <span class="ses-group-path">${group.subtitleHtml}</span>
-                    </div>
-                    <div class="ses-group-chips">
-                        ${group.isCurrentWorkspace ? `<span class="ses-group-chip is-ws" ${wsGroupTip}><span>${sesBiHtml(51)}</span></span>` : ''}
-                        <span class="ses-group-chip" ${countGroupTip}>${group.entries.length}</span>
-                        ${runningCount > 0 ? `<span class="ses-group-chip is-run" ${runGroupTip}><span>${runningCount} ${sesBiHtml(57)}</span></span>` : ''}
-                    </div>
-                </div>
-            </summary>
-            <div class="details-body ses-group-body">
-                ${group.entries.map((e, ei) => renderRow(e, rowOffset + ei)).join('')}
-            </div>
-        </details>`;
+        </div></details>`;
 }
 
 function renderSwarmHierarchyTree(trajectories: readonly TrajectorySummary[], options?: ChatHistoryRenderOptions): string {
@@ -1220,7 +1011,7 @@ function renderSwarmHierarchyTree(trajectories: readonly TrajectorySummary[], op
         const isCurrentGroup = g.rows.some(m => m.cascadeId === options?.activeCascadeId || m.cascadeId === options?.inspectedMemberId);
         const cost = overview?.rootId === g.rootId ? renderSwarmRecordedCost(overview, options?.displayCurrency) : '';
         const costLine = cost ? `<span class="swarm-group-cost">${cost}</span>` : '';
-        return `<details class="collapsible ses-swarm-group" id="sessions-swarm-group-${esc(g.rootId)}"${isCurrentGroup || groups.length === 1 ? ' open' : ''}><summary><div class="ses-group-head"><div class="ses-group-labels"><span class="ses-group-title swarm-member-name">${esc(g.title)}</span>${costLine}</div><div class="ses-group-chips"><span class="ses-group-chip">${g.rows.length}</span>${g.activeCount > 0 ? `<span class="ses-group-chip is-run">${g.activeCount} ${sesBiHtml(62)}</span>` : ''}</div></div></summary><ul class="swarm-tree-list">${g.rows.map(r => renderSwarmMemberItemHtml(r, { ...itemOpts, groupId: g.rootId })).join('')}</ul></details>`;
+        return `<details class="collapsible ses-swarm-group" id="sessions-swarm-group-${esc(g.rootId)}"${isCurrentGroup || groups.length === 1 ? ' open' : ''}><summary><div class="ses-group-head"><div class="ses-group-labels"><span class="ses-group-title swarm-member-name">${esc(options?.displayIdentities?.get(g.rootId)?.sessionLabel ?? (options?.displayIdentities ? tBi('Collaboration', '协作') : g.title))}</span>${costLine}</div><div class="ses-group-chips"><span class="ses-group-chip">${g.rows.length}</span>${g.activeCount > 0 ? `<span class="ses-group-chip is-run">${g.activeCount} ${sesBiHtml(62)}</span>` : ''}</div></div></summary><ul class="swarm-tree-list">${g.rows.map(r => renderSwarmMemberItemHtml(r, { ...itemOpts, groupId: g.rootId })).join('')}</ul></details>`;
     }).join('');
     const partialHtml = (overview?.partialCoverage || (overview && (overview.totalMemberCount ?? overview.members.length) >= 20))
         ? `<p class="swarm-partial-note" data-swarm-partial-coverage="true">${tHtml('swarm.partialCoverage')}</p>`
@@ -1608,9 +1399,10 @@ export function buildTurnTrajectoryDrawerHtml(
         rollupMetrics?: SessionSubtreeRollupResult | null;
     } = {},
 ): string {
-    const turns = Array.isArray(session.turns) && session.turns.length > 0
-        ? session.turns
-        : [{ step: 1, branch: 'main', askEn: session.title, askZh: session.titleZh || session.title, ctxK: session.usedK || 0, deltaK: session.usedK || 0, costUsd: session.selfCostUsd ?? 0, tools: [] }];
+    const turns = session.turns;
+    if (!turns?.length) {
+        return `<p class="empty-msg">${esc(tBi('No recorded turns', '暂无逐轮记录'))}</p>`;
+    }
     const idx = Math.max(0, Math.min(turns.length - 1, Math.floor(Number(turnIndex) || 0)));
     const cur = turns[idx];
     const currencyCfg = resolveCurrencyConfig(options.displayCurrency);
@@ -1619,16 +1411,16 @@ export function buildTurnTrajectoryDrawerHtml(
 
     const safeTitle = mask ? redactPrivacyString(session.title, true, 'Session [Redacted]') : session.title;
     const safeId = mask ? 'sess-****' : session.id;
-    const rawAsk = tBi(cur.askEn || cur.summary || session.title, cur.askZh || cur.summary || session.titleZh || session.title);
+    const rawAsk = tBi(cur.askEn || cur.summary || '—', cur.askZh || cur.summary || '—');
     const askText = mask ? redactPrivacyString(rawAsk, true, '[Turn summary redacted]') : rawAsk;
-    const deltaVal = typeof cur.deltaK === 'number' && Number.isFinite(cur.deltaK) ? cur.deltaK : 0;
-    const deltaStr = `${deltaVal >= 0 ? '+' : ''}${deltaVal.toFixed(1)}K`;
+    const deltaVal = typeof cur.deltaK === 'number' && Number.isFinite(cur.deltaK) ? cur.deltaK : null;
+    const deltaStr = deltaVal === null ? '—' : `${deltaVal >= 0 ? '+' : ''}${deltaVal.toFixed(1)}K`;
     const turnCostDisp = cur.unpriced && (cur.costUsd === null || cur.costUsd === undefined)
         ? tBi('Unpriced', '未定价')
         : (typeof cur.costUsd === 'number' && Number.isFinite(cur.costUsd))
             ? `${formatCurrencyAmount(cur.costUsd, currencyCfg, { mode: 'call' })}${cur.unpriced ? '+' : ''}`
             : '—';
-    const stepNum = typeof cur.step === 'number' && Number.isFinite(cur.step) ? cur.step : (idx + 1);
+    const stepNum = typeof cur.step === 'number' && Number.isFinite(cur.step) ? cur.step : '—';
     const stepHeading = isTech
         ? `Turn ${idx + 1}/${turns.length} · step_index=${stepNum}`
         : tBi(`Turn ${idx + 1} / ${turns.length} · Step ${stepNum}`, `第 ${idx + 1} / ${turns.length} 轮 · 步骤 ${stepNum}`);
@@ -1662,8 +1454,8 @@ export function buildTurnTrajectoryDrawerHtml(
     const railHtml = turns.map((tn, i) => {
         const rawNodeAsk = tBi(tn.askEn || tn.summary || `Turn ${i + 1}`, tn.askZh || tn.summary || `第 ${i + 1} 轮`);
         const safeNodeAsk = mask ? `[Turn ${i + 1}]` : rawNodeAsk;
-        const dVal = typeof tn.deltaK === 'number' && Number.isFinite(tn.deltaK) ? tn.deltaK : 0;
-        const dStr = `${dVal >= 0 ? '+' : ''}${dVal.toFixed(1)}K`;
+        const dVal = typeof tn.deltaK === 'number' && Number.isFinite(tn.deltaK) ? tn.deltaK : null;
+        const dStr = dVal === null ? '—' : `${dVal >= 0 ? '+' : ''}${dVal.toFixed(1)}K`;
         const marker = tn.compacted ? '↓ ' : tn.rewound ? '↺ ' : '';
         return `<button type="button" data-jump-turn="${i}" class="print-node ${i === idx ? 'is-solid' : ''} w-full text-left card-2 p-2.5 text-xs flex items-center justify-between gap-2 cursor-pointer" style="border-color:${i === idx ? 'var(--ed-chrome-fill)' : 'var(--ed-control-border)'};">
             <span class="truncate"><strong class="tnum mr-1.5">${i + 1}/${turns.length}</strong>${esc(marker + safeNodeAsk)}</span>
@@ -1690,19 +1482,19 @@ export function buildTurnTrajectoryDrawerHtml(
                 <span class="text-xs font-semibold">${esc(tBi('Turn Goal & Tool Durations', '本轮任务与工具耗时明细'))}</span>
                 ${cur.rewound
                     ? `<span class="text-xs px-2 py-0.5 rounded font-medium" style="background:var(--ed-warn-soft);color:var(--ed-warn-text);">↺ ${esc(tBi('Rewound (excluded from active space, kept in spend)', '已回退记录（不占当前空间，保留历史账单）'))}</span>`
-                    : `<span class="text-xs px-2 py-0.5 rounded font-medium" style="background:var(--ed-good-soft);color:var(--ed-good-text);">${esc(tBi('Active branch', '当前有效主线'))}</span>`}
+                    : ''}
             </div>
             <div class="text-sm font-medium">${esc(askText)}</div>
             ${toolsHtml ? `<div class="flex flex-wrap gap-1.5 text-xs tnum">${toolsHtml}</div>` : ''}
             <div class="grid grid-cols-3 gap-2 pt-2 border-t text-xs tnum" style="border-color:var(--ed-border);">
                 <div><span style="color:var(--ed-ink-muted);">${esc(tBi('Context', '当轮空间'))}</span><div class="font-bold">${(Number(cur.ctxK) || 0).toFixed(1)}K</div></div>
-                <div><span style="color:var(--ed-ink-muted);">${esc(tBi('Delta', '空间变化'))}</span><div class="font-bold" style="color:${deltaVal < 0 ? 'var(--ed-good-text)' : 'var(--ed-ink)'};">${esc(deltaStr)}</div></div>
+                <div><span style="color:var(--ed-ink-muted);">${esc(tBi('Delta', '空间变化'))}</span><div class="font-bold" style="color:${deltaVal !== null && deltaVal < 0 ? 'var(--ed-good-text)' : 'var(--ed-ink)'};">${esc(deltaStr)}</div></div>
                 <div><span style="color:var(--ed-ink-muted);">${esc(tBi('Turn Cost', '本轮花费'))}</span><div class="font-bold">${esc(turnCostDisp)}</div></div>
             </div>
         </div>
         <div class="print-rail space-y-1.5">${railHtml}</div>
         <div class="pt-2 flex justify-end">
-            <button type="button" id="turnOpenCtxBtn" class="btn-primary" data-cascade-id="${esc(safeId)}" data-branch-id="${esc(cur.branch || 'main')}" data-turn-index="${idx}">${esc(tBi(`Inspect Context at Turn ${idx + 1} →`, `查看第 ${idx + 1} 轮空间构成快照 →`))}</button>
+            <button type="button" id="turnOpenCtxBtn" class="btn-primary" data-cascade-id="${esc(safeId)}"${cur.branch && !mask ? ` data-branch-id="${esc(cur.branch)}"` : ''} data-turn-index="${idx}">${esc(tBi(`Inspect Context at Turn ${idx + 1} →`, `查看第 ${idx + 1} 轮空间构成快照 →`))}</button>
         </div>
     </section>`;
 }
@@ -2774,41 +2566,97 @@ export function buildSessionsV2TreeHtml(
     </section>`;
 }
 
-function synthesizeV2SessionsFromTrajectories(
-    entries: readonly HistoryEntry[],
-    currentUsage: ContextUsage | null,
-    options?: ChatHistoryRenderOptions,
-): SessionTreeNode[] {
-    const topo = options?.swarmTopology;
-    const overviewById = new Map((options?.swarmOverview?.members ?? []).map(m => [m.cascadeId, m]));
-    return entries.map(e => {
-        const tNode = topo?.nodesById.get(e.cascadeId);
-        const live = overviewById.get(e.cascadeId);
-        const usedK = e.isCurrentSession && currentUsage
-            ? Math.max(0, (currentUsage.contextUsed || 0) / 1000)
-            : (typeof live?.contextPct === 'number' ? (live.contextPct * 5.12) : 0);
-        return {
-            id: e.cascadeId,
-            title: e.title,
-            workspace: e.workspaceLabel,
-            workspacePath: e.workspacePath,
-            parentId: tNode?.directParentId ?? null,
-            killed: Boolean(tNode?.killed || live?.killed),
-            workerState: (tNode?.killed || live?.killed) ? 'killed' : undefined,
-            model: e.latestGMModel || e.modelLabel,
-            usedK,
-            capK: 512,
-            calls: e.gmCalls || Math.max(0, e.stepCount),
-            billedTokensK: usedK,
-            selfCostUsd: live?.directCostUsd ?? null,
-            unpricedCalls: live?.unpricedCalls ?? 0,
-            turnCount: Math.max(0, e.stepCount || e.gmCalls),
-            createdTime: e.createdTime,
-            lastModifiedTime: e.lastModifiedTime,
+function projectSessions(
+    entries: HistoryEntry[], trajectories: readonly TrajectorySummary[], usage: ContextUsage | null,
+    options: ChatHistoryRenderOptions,
+) {
+    const { displayIdentities, swarmTopology, requests = [] } = options;
+    const byCascade = new Map<string, SessionItem>();
+    const byKey = new Map<string, SessionItem>();
+    const management = new Map<string, HistoryEntry>();
+    const byId = new Map(trajectories.map(t => [t.cascadeId,t]));
+    const requestIdentity = new Map<string, DisplayIdentity>();
+    const requestHandles = new Map<string, string>();
+    for (const row of requests) {
+        if (row.sessionId && row.display) { requestIdentity.set(row.sessionId, row.display); }
+        if (row.sessionId && stableSession(row.sessionHandle)) { requestHandles.set(row.sessionId, row.sessionHandle); }
+    }
+    for (const entry of entries) {
+        if (byCascade.has(entry.cascadeId)) { continue; }
+        const display = displayIdentities?.get(entry.cascadeId) ?? requestIdentity.get(entry.cascadeId);
+        const key = display?.sessionHandle || requestHandles.get(entry.cascadeId) || 'local-' + (byKey.size + 1);
+        const current = usage?.cascadeId === entry.cascadeId ? usage : undefined;
+        const item: SessionItem = {
+            key, title: display?.sessionLabel || entry.title, project: display?.workspaceLabel || entry.workspaceLabel,
+            workspace: display?.workspaceHandle || entry.workspaceKey,
+            attributed: display?.workspaceAttributed ?? entry.attributed,
+            current: entry.isCurrentSession, running: entry.status === 'RUNNING',
+            here: entry.isCurrentWorkspace, repo: entry.isCurrentRepo, saved: entry.hasPb || entry.hasBrain || entry.hasRecording,
+            updated: validSessionTime(Date.parse(entry.lastModifiedTime)) ?? validSessionTime(Date.parse(entry.createdTime)),
+            model: entry.latestGMModel || entry.modelLabel, calls: [],
+            steps: Number.isFinite(entry.stepCount) && entry.stepCount >= 0 ? entry.stepCount : undefined,
+            used: current && Number.isFinite(current.contextUsed) && current.contextUsed >= 0 ? current.contextUsed : undefined,
+            limit: current && current.contextLimit > 0 ? current.contextLimit : undefined, estimated: current?.isEstimated,
         };
-    });
+        byCascade.set(entry.cascadeId,item);
+        byKey.set(key,item);
+        management.set(key,entry);
+    }
+    for (const [cid, item] of byCascade) {
+        const parent = swarmTopology?.nodesById.get(cid)?.directParentId || byId.get(cid)?.parentCascadeId;
+        if (parent && parent !== cid) { item.parent = byCascade.get(parent)?.key; }
+    }
+
+    // A saved call can outlive the host's trajectory index. Such sessions can be
+    // inspected but must never expose file actions for a fabricated cascade ID.
+    const seen = new Set<string>();
+    for (const row of requests) {
+        const handle = row.display?.sessionHandle || row.sessionHandle;
+        if (row.display && row.sessionHandle && handle !== row.sessionHandle) { continue; }
+        const exact = row.sessionId && byCascade.get(row.sessionId);
+        let item = stableSession(handle) ? byKey.get(handle) : exact || undefined;
+        if (stableSession(handle) && exact && exact.key !== handle) { continue; }
+        if (!item && stableSession(handle)) {
+            item = {
+                key: handle, title: row.display?.sessionLabel || tBi('Session','会话') + ' #' + handle.slice(2,8).toUpperCase(),
+                project: row.display?.workspaceLabel || sesBi(0), workspace: row.display?.workspaceHandle || '',
+                attributed: row.display?.workspaceAttributed ?? false,
+                updated: null, model: '', saved: false, here: false, current: false, running: false, repo: false, calls: [],
+            };
+            byKey.set(handle,item);
+        }
+        if (!item) { continue; }
+        if (row.source === 'history' && !item.calls.length) {
+            management.delete(item.key);
+            item.saved = false;
+            item.title = row.display?.sessionLabel || item.title;
+        }
+        const call = projectSessionCall(row, classifyToolCategory);
+        if (call.id) {
+            if (seen.has(call.id)) { continue; }
+            seen.add(call.id);
+        }
+        item.calls.push(call);
+    }
+    for (const item of byKey.values()) {
+        item.calls.sort((a,b) => (a.at ?? Infinity) - (b.at ?? Infinity));
+        if (item.updated === null) {
+            for (const call of item.calls) { if (call.at !== null) { item.updated = call.at; } }
+        }
+    }
+    const source: SessionsSource = {
+        items: [...byKey.values()], historyNotice: options.historyNotice, currency: options.displayCurrency, language: getLanguage(),
+        technical: options.copyRegister === 'technical',
+        today: dayShift(validSessionTime(Date.parse((options.anchorDate || '') + 'T12:00:00')) ?? Date.now()),
+    };
+    return { source, management };
 }
 
+function sessionsHeader(): string {
+    return `<header class="ed-pane-header"><h2 class="ed-pane-title">${tHtml('nav.sessions')}</h2></header>`;
+}
+
+/** Compatibility entry for callers with precomputed tree or Bento snapshots. */
 export function buildChatHistoryTabContent(
     trajectories: TrajectorySummary[],
     currentUsage: ContextUsage | null,
@@ -2816,76 +2664,77 @@ export function buildChatHistoryTabContent(
     gmConversations?: Record<string, GMConversationData>,
     currentWorkspaceUri?: string,
     antigravityRootOverride?: string,
-    options?: ChatHistoryRenderOptions,
+    options: ChatHistoryRenderOptions = {},
 ): string {
-    const header = `<header class="ed-pane-header"><h2 class="ed-pane-title">${tHtml('nav.sessions')}</h2></header>`;
-    const subview = options?.subview ?? 'tree';
-    const privacyMasked = Boolean(options?.privacyMasked);
+    const snapshot = !options.requests && options.v2Sessions?.length ? options.v2Sessions : undefined;
+    if (snapshot && options.subview === 'bento') {
+        return sessionsHeader() + buildSessionsActivityBentoHtml(snapshot, { ...options, requests: options.v2Requests })
+            + renderSwarmHierarchyTree(trajectories, options);
+    }
+    return renderSessions(trajectories, currentUsage, gmSummary, gmConversations, currentWorkspaceUri,
+        antigravityRootOverride, options, snapshot ? buildSessionsV2TreeHtml(snapshot, options) : '');
+}
 
-    if (subview === 'bento') {
-        const entriesForBento = trajectories && trajectories.length > 0
-            ? buildEntries(trajectories, currentUsage, gmSummary, gmConversations, currentWorkspaceUri, antigravityRootOverride, privacyMasked)
-            : [];
-        const bentoSessions = options?.v2Sessions ?? synthesizeV2SessionsFromTrajectories(entriesForBento, currentUsage, options);
-        const isTech = options?.copyRegister === 'technical';
-        const subviewBar = `<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div class="btn-seg" role="group" aria-label="${esc(tBi('Sessions subview', '会话页视图'))}">
-                <button type="button" data-sv="tree" aria-pressed="false">${esc(isTech ? tBi('Session Tree', '会话树 (Session Tree)') : tBi('Conversation Tree', '会话列表树'))}</button>
-                <button type="button" data-sv="bento" aria-pressed="true">${esc(isTech ? tBi('Activity Bento', '行为洞察 (Activity Bento)') : tBi('Usage Patterns', '习惯与工具洞察'))}</button>
-            </div>
-        </div>`;
-        return `${header}${subviewBar}${buildSessionsActivityBentoHtml(bentoSessions, {
-            displayCurrency: options?.displayCurrency,
-            privacyMasked,
-            copyRegister: options?.copyRegister,
-            a11yPatternOverlay: options?.a11yPatternOverlay,
-            useTextures: options?.useTextures,
-            bentoIncludeCache: options?.bentoIncludeCache,
-            histogramMetric: options?.histogramMetric,
-            activitySpan: options?.activitySpan,
-            anchorDate: options?.anchorDate,
-            requests: options?.v2Requests,
-            loadedSkills: options?.loadedSkills,
-            weeklyToolVolume: options?.weeklyToolVolume,
-            weeklyToolMedianMs: options?.weeklyToolMedianMs,
-        })}`;
+/** Shared IDE and SDK dashboard. An empty request ledger is a valid live snapshot. */
+export function buildSessionsDashboardContent(
+    trajectories: TrajectorySummary[],
+    currentUsage: ContextUsage | null,
+    gmSummary: GMSummary | null,
+    gmConversations: Record<string, GMConversationData> | undefined,
+    currentWorkspaceUri: string | undefined,
+    antigravityRootOverride: string | undefined,
+    options: ChatHistoryRenderOptions & { requests: readonly RequestLedgerRow[] },
+): string {
+    return renderSessions(trajectories, currentUsage, gmSummary, gmConversations, currentWorkspaceUri,
+        antigravityRootOverride, options, '');
+}
+
+function renderSessions(
+    trajectories: TrajectorySummary[],
+    currentUsage: ContextUsage | null,
+    gmSummary: GMSummary | null,
+    gmConversations: Record<string, GMConversationData> | undefined,
+    currentWorkspaceUri: string | undefined,
+    antigravityRootOverride: string | undefined,
+    options: ChatHistoryRenderOptions,
+    tree: string,
+): string {
+    const header = sessionsHeader();
+    const swarm = renderSwarmHierarchyTree(trajectories, options);
+    const entries = buildEntries(trajectories, currentUsage, gmSummary, gmConversations, currentWorkspaceUri, antigravityRootOverride, options);
+    const { source, management } = projectSessions(entries, trajectories, currentUsage, options);
+    const notice = options.historyNotice ? `<p role="status" data-sx-notice>${esc(options.historyNotice)}</p>`
+        : source.items.length && options.requests?.some(r => r.source === 'history')
+            ? `<small>${tBiHtml('Local history across accounts · Est. costs only', '含跨账号本机历史 · 费用为估算')}</small>` : '';
+    if (!source.items.length) {
+        const empty = options.requests ? tBi('No visible sessions. Open a session, then refresh.', '暂无可见会话。打开会话后刷新。') : sesBiHtml(63);
+        return header + tree + swarm + (notice || (tree ? '' : `<p class="empty-msg">${empty}</p>`));
     }
 
-    const swarmTreeHtml = renderSwarmHierarchyTree(trajectories, options);
-    const v2TreeHtml = options?.v2Sessions && options.v2Sessions.length > 0
-        ? buildSessionsV2TreeHtml(options.v2Sessions, options)
-        : '';
-    if (!trajectories || trajectories.length === 0) {
-        if (v2TreeHtml) {
-            return `${header}${v2TreeHtml}${swarmTreeHtml}`;
-        }
-        return `${header}${swarmTreeHtml}<p class="empty-msg">${sesBiHtml(63)}</p>`;
-    }
-
-    const entries = buildEntries(
-        trajectories,
-        currentUsage,
-        gmSummary,
-        gmConversations,
-        currentWorkspaceUri,
-        antigravityRootOverride,
-        privacyMasked,
-    );
-    const groups = buildGroups(entries);
-    let offset = 0;
-    const groupsHtml = groups.map((group, index) => {
-        const html = renderGroup(group, index, offset);
-        offset += group.entries.length;
-        return html;
+    const view = sessionsView(source);
+    const filters = defaultSessionFilters();
+    const selected = selectSessions(source, filters);
+    const analytics = view.analytics(selected, filters, { metric: 'tokens', top: 'tokens', histogram: 'requests' }, false);
+    const allRequests = esc(tBi('All requests','全部请求'));
+    const list = selected.results.map((result,index) => {
+        const { item } = result;
+        const entry = management.get(item.key);
+        const key = esc(item.key);
+        const trigger = toSafeTipKey(item.key.replace(':','-'));
+        const requests = stableSession(item.key) && item.calls.length
+            ? `<button type="button" id="sx-jump-${trigger}" class="sx-jump" data-sx-requests="${key}" aria-label="${allRequests} · ${esc(item.title)}">${allRequests} →</button>` : '';
+        return `<article class="sx-row" data-history-row="true" data-session-handle="${key}" data-workspace-handle="${esc(item.workspace)}" data-recordable="${item.saved}" data-current="${item.current}">
+            <button type="button" id="sx-open-${trigger}" class="sx-open" data-sx-open="${key}">${view.line(result)}</button>
+            ${requests}${entry ? renderManagement(entry,index,trigger) : ''}
+        </article>`;
     }).join('');
-
-    return `
-        ${header}
-        ${v2TreeHtml}
-        ${swarmTreeHtml}
-        ${renderShortcuts(entries, currentUsage)}
-        ${renderToolbar()}
-        <section class="ses-groups" id="historyGroups">
-            ${groupsHtml}
-        </section>`;
+    // JSON in an inert text node. Escaping the two HTML tokenizer delimiters
+    // also prevents a title from terminating the template or decoding entities.
+    const data = JSON.stringify(source).replace(/</g,'\\u003c').replace(/&/g,'\\u0026');
+    return `${header}${tree}<section data-sessions-v2="true" class="sx">
+        <template data-sx-source>${data}</template>${view.controls()}${notice}
+        <div data-sx-analytics>${analytics}</div>
+        <section data-sx-inline hidden></section>
+        ${view.listControls()}<div id="historyGroups">${list}</div>
+    </section>${swarm}`;
 }

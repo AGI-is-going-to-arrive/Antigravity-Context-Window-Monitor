@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
 import * as crypto from 'crypto';
+import { buildDisplayMetadata, withDisplayMetadata, type DisplayMetadata, type DisplayPolicy } from './core/display-identity';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -49,7 +50,7 @@ import {
     redactQuotaCapSummaryForPrivacy,
     type CalibrateAgyUsageActionPayload,
 } from './core/quota-cap-runtime';
-import { isUpdateAvailableForVersion, type AppSettings, type StateBucket } from './durable-state';
+import { isPanelAppearanceKey, isUpdateAvailableForVersion, panelAppearanceSettings, type AppSettings, type StateBucket } from './durable-state';
 import {
     formatContextTextReport,
     parseContextBreakdown,
@@ -466,6 +467,9 @@ const SAFE_CASCADE_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
 
 /** Fail-closed privacy mask state for the active IDE WebView panel (default: true). */
 let panelPrivacyMasked = true;
+// One monitor per IDE window. Keep only the strict choice across WebView
+// disposal in this extension host, never the account reveal or handshakes.
+let panelDisplayPolicy: DisplayPolicy = 'local';
 /** Per-panel ephemeral HMAC secret for irreversible opaque account handles. */
 let panelPrivacySecret = crypto.randomBytes(16);
 const emailToOpaqueHandle = new Map<string, string>();
@@ -486,10 +490,13 @@ export function isIdePanelPrivacyMasked(): boolean {
 
 /** Explicitly set IDE WebView privacy masking state (re-renders open panel if visible). */
 export function setIdePanelPrivacyMasked(masked: boolean): void {
+    historyEpoch++;
     panelPrivacyMasked = Boolean(masked);
+    panelDisplayPolicy = masked ? 'strict' : 'local';
     if (panel) {
         safePostMessage({
             command: 'privacyMaskState',
+            displayPolicy: panelDisplayPolicy,
             masked: panelPrivacyMasked,
             privacyMasked: panelPrivacyMasked,
         });
@@ -558,7 +565,7 @@ function escapeRegExpLiteral(value: string): string {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function collectSensitiveContext(): SensitiveRedactionContext {
+function collectSensitiveContext(includeArchive = true): SensitiveRedactionContext {
     const emails = new Set<string>();
     const names = new Set<string>();
     const paths = new Set<string>();
@@ -615,7 +622,7 @@ function collectSensitiveContext(): SensitiveRedactionContext {
             addEmail(call.accountEmail);
         }
     }
-    if (lastDailyStore) {
+    if (includeArchive && lastDailyStore) {
         const state = lastDailyStore.serialize();
         for (const rec of Object.values(state.records || {})) {
             for (const cycle of rec.cycles || []) {
@@ -789,7 +796,7 @@ function redactGMConversationDataForPrivacy(
 ): GMConversationData {
     return {
         ...conv,
-        title: scrubSensitiveText(conv.title || '', ctx),
+        title: '', // Replaced once by the panel-scoped display projection.
         calls: (conv.calls || []).map(call => redactGMCallForPrivacy(call, ctx)),
         ...(Array.isArray(conv.checkpointSummaries)
             ? { checkpointSummaries: conv.checkpointSummaries.map(cp => ({ ...cp, fullText: cp.fullText ? '[Redacted]' : '' })) }
@@ -912,9 +919,8 @@ function redactSettledLedgerEntryForPrivacy(entry: LedgerSettledEntry): LedgerSe
     };
 }
 
-function redactDailyStoreForPrivacy(store: DailyStore | undefined): DailyStore | undefined {
-    if (!store) { return undefined; }
-    const serialized = store.serialize();
+function redactDailyStoreForPrivacy(store: DailyStore | undefined, serialized = store?.serialize()): DailyStore | undefined {
+    if (!store || !serialized) { return undefined; }
     // Unlike an account control, an archive identifier never needs a reversible grant.
     const clone = new DailyStore(store.maxDays);
     clone.restoreSnapshot({
@@ -949,12 +955,12 @@ function redactContextBreakdownForPrivacy(
 
 function redactUsageForPrivacy(
     usage: ContextUsage | null,
-    ctx: SensitiveRedactionContext,
 ): ContextUsage | null {
     if (!usage) { return null; }
     return {
         ...usage,
-        title: scrubSensitiveText(usage.title || '', ctx),
+        title: '',
+        branchName: '',
         repositoryName: '',
         gitOriginUrl: '',
         gitRootUri: '',
@@ -1034,6 +1040,7 @@ function sanitizeConfigValue(key: string, value: unknown): unknown {
         case 'statusBar.showQuotaValue':
         case 'showQuotaValue':
         case 'showModelInternalId':
+        case 'showPanelHoverTooltips':
             return !!value;
         case 'quotaNotificationThreshold':
             return clamp(Number(value) || 0, 0, 99);
@@ -1041,14 +1048,6 @@ function sanitizeConfigValue(key: string, value: unknown): unknown {
             return clamp(Number(value) || 65, 40, 98);
         case 'contextCriticalPct':
             return clamp(Number(value) || 85, 41, 99);
-        case 'a11yPatternOverlay':
-            return !!value;
-        case 'themeMode':
-            return value === 'paper' || value === 'ink' || value === 'light' || value === 'dark' ? value : 'auto';
-        case 'autoThemePair':
-            return value === 'paper-ink' ? 'paper-ink' : 'light-dark';
-        case 'copyRegister':
-            return value === 'technical' ? 'technical' : 'plain';
         case 'composerRingSize':
             return value === 'compact' || value === 'large' || value === 'xlarge' ? value : 'normal';
         case 'cdpTopBarDensity':
@@ -1064,9 +1063,9 @@ function sanitizeConfigValue(key: string, value: unknown): unknown {
     }
 }
 
-function readIdeDocumentSettings(): MonitorDocumentSettings {
+function readIdeDocumentSettings(sync = true): MonitorDocumentSettings {
     const bridge = getIdePanelHostBridge();
-    bridge.syncDurableStateFromDisk(false);
+    if (sync) { bridge.syncDurableStateFromDisk(false); }
     const hydrated = bridge.isSharedAppSettingsHydrated();
     const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
     const shared = bridge.getSharedAppSettings();
@@ -1106,6 +1105,8 @@ function readIdeDocumentSettings(): MonitorDocumentSettings {
             appShowNativeHudBar: shared.appShowNativeHudBar,
             ideShowNativeHudBar: shared.ideShowNativeHudBar,
             nativeHudAutoHideOnOverview: shared.nativeHudAutoHideOnOverview,
+            showPanelHoverTooltips: shared.showPanelHoverTooltips !== false,
+            ...panelAppearanceSettings(shared),
             languagePreference: shared.languagePreference,
             contextPctBasis: shared.contextPctBasis,
             speedMetricMode: shared.speedMetricMode,
@@ -1142,6 +1143,11 @@ function readIdeDocumentSettings(): MonitorDocumentSettings {
         showCacheHit: cfg.get<boolean>('statusBar.showCacheHit', shared.showCacheHit ?? false),
         showSessionCost: cfg.get<boolean>('statusBar.showSessionCost', shared.showSessionCost ?? false),
         showQuotaValue: cfg.get<boolean>('showQuotaValue', shared.showQuotaValue ?? false),
+        showPanelHoverTooltips: cfg.get<boolean>('showPanelHoverTooltips', shared.showPanelHoverTooltips ?? true),
+        ...panelAppearanceSettings({
+            themeMode: cfg.get('themeMode'), autoThemePair: cfg.get('autoThemePair'),
+            copyRegister: cfg.get('copyRegister'), a11yPatternOverlay: cfg.get('a11yPatternOverlay'),
+        }, panelAppearanceSettings(shared)),
         tooltipDensity: parseTooltipDensity(cfg.get('statusBar.tooltipDensity', shared.tooltipDensity ?? 'auto')),
         showModelInternalId: cfg.get<boolean>('showModelInternalId', shared.showModelInternalId ?? false),
         maxRecentSteps,
@@ -1190,6 +1196,18 @@ export function getCurrentIdePanelHostNonce(): string {
 }
 
 function clearDisposedPanel(): void {
+    historyEpoch++;
+    queuedRender = undefined;
+    // A new panel may initially supply only a partial payload. Never let the
+    // previous panel's live calls shadow its freshly verified history.
+    lastGMSummary = lastGMFullSummary = null;
+    lastGMConversations = {};
+    lastTrajectories = [];
+    lastConversationOptions = [];
+    lastDailyStore = undefined;
+    lastCliDays = undefined;
+    lastTodayLedgerActive = [];
+    lastLedgerSettled = [];
     awaitingSelectionUpdate = false;
     panel = undefined;
     panelHostNonce = '';
@@ -1863,9 +1881,22 @@ function buildIdeCalendarOptions(
     docSettings: MonitorDocumentSettings,
     nowMs = Date.now(),
     redactPrivacy = false,
+    cliOnly?: CliDailyUsageRecord[],
 ): CalendarRenderOptions {
+    const options: CalendarRenderOptions = {
+        cliDays: cliOnly ?? lastCliDays ?? getIdePanelHostBridge().getCachedCliUsageDays(false),
+        sourceFilter: calendarSourceFilter,
+        metricMode: calendarMetricMode,
+        periodMode: calendarPeriodMode,
+        ...(calendarViewMode ? { viewMode: calendarViewMode } : {}),
+        ...(calendarSelectedDate ? { selectedDate: calendarSelectedDate } : {}),
+        currency: buildIdeCurrencyConfig(docSettings),
+        subscription: buildIdeSubscriptionConfig(docSettings),
+        privacyMasked: redactPrivacy,
+        now: nowMs,
+    };
+    if (cliOnly) { return options; }
     const customPricing = lastPricingStore?.getCustom() ?? lastCustomPricing;
-    const cliDays = lastCliDays !== undefined ? lastCliDays : getIdePanelHostBridge().getCachedCliUsageDays(false);
     const activeBuckets = redactPrivacy
         ? lastTodayLedgerActive.map(redactActiveLedgerBucketForPrivacy)
         : lastTodayLedgerActive;
@@ -1880,6 +1911,7 @@ function buildIdeCalendarOptions(
         : undefined;
     const calQuotaCapSummary = resolvePanelQuotaCapSummary(docSettings, nowMs, redactPrivacy);
     return {
+        ...options,
         liveLedger: {
             active: activeBuckets,
             settled: settledEntries,
@@ -1887,18 +1919,8 @@ function buildIdeCalendarOptions(
             defaultSurface: 'ide',
         },
         ...(maskedSwarmGroups ? { swarmGroups: maskedSwarmGroups } : {}),
-        cliDays,
-        sourceFilter: calendarSourceFilter,
-        metricMode: calendarMetricMode,
-        periodMode: calendarPeriodMode,
-        ...(calendarViewMode ? { viewMode: calendarViewMode } : {}),
-        ...(calendarSelectedDate ? { selectedDate: calendarSelectedDate } : {}),
-        currency: buildIdeCurrencyConfig(docSettings),
-        subscription: buildIdeSubscriptionConfig(docSettings),
         ...(calQuotaCapSummary ? { quotaCapSummary: calQuotaCapSummary } : {}),
-        privacyMasked: redactPrivacy,
         customPricing,
-        now: nowMs,
     };
 }
 
@@ -1947,9 +1969,14 @@ function cachePayload(p: PanelPayload): void {
     lastAllUsages = p.allTrajectoryUsages;
     if (p.allTrajectories) { lastTrajectories = p.allTrajectories; }
     lastConfigs = p.modelConfigs;
+    if (lastUserInfo?.email !== p.userInfo?.email) { historyEpoch++; }
     lastUserInfo = p.userInfo;
-    if (p.workspaceUri) { lastWorkspaceUri = p.workspaceUri; }
-    if (p.context) { extensionCtx = p.context; }
+    if ('workspaceUri' in p) { lastWorkspaceUri = p.workspaceUri ?? ''; }
+    if (p.context && p.context !== extensionCtx) {
+        historyEpoch++;
+        extensionCtx = p.context;
+        panelDisplayPolicy = 'local';
+    }
     if (p.activitySummary !== undefined) { lastActivitySummary = p.activitySummary; }
     if (p.gmSummary !== undefined) { lastGMSummary = p.gmSummary; }
     if (p.gmFullSummary !== undefined) { lastGMFullSummary = p.gmFullSummary; }
@@ -2003,7 +2030,6 @@ function cachePayload(p: PanelPayload): void {
  * Creates the panel on first call, reveals it on subsequent calls.
  */
 export function showMonitorPanel(p: PanelPayload): void {
-    getIdePanelHostBridge().syncDurableStateFromDisk(false);
     cachePayload(p);
 
     if (panel) {
@@ -2019,6 +2045,7 @@ export function showMonitorPanel(p: PanelPayload): void {
     // Fresh panel always starts fail-closed with privacy mask enabled and a fresh cryptographic host nonce.
     resetPanelPrivacyState();
     panelHostNonce = crypto.randomBytes(24).toString('hex');
+    const ownerNonce = panelHostNonce;
 
     panel = vscode.window.createWebviewPanel(
         'antigravityMonitor',
@@ -2091,9 +2118,11 @@ export function showMonitorPanel(p: PanelPayload): void {
         expanded?: boolean;
         masked?: boolean;
         privacyMasked?: boolean;
+        displayPolicy?: DisplayPolicy;
         source?: string;
         sourceFilter?: string;
         surfaceFilter?: string;
+        cliOnly?: boolean;
         metric?: string;
         period?: string;
         view?: string;
@@ -2131,6 +2160,7 @@ export function showMonitorPanel(p: PanelPayload): void {
         window?: string;
         impliedCapUsd?: number;
     }) => {
+        if (panelHostNonce !== ownerNonce) { return; }
         if (!msg.command && typeof msg.type === 'string') {
             msg = { ...msg, command: msg.type };
         }
@@ -2163,9 +2193,14 @@ export function showMonitorPanel(p: PanelPayload): void {
             } else {
                 nextMasked = !panelPrivacyMasked;
             }
+            if (msg.displayPolicy !== undefined && (msg.command !== 'setPrivacyMask' || msg.masked !== true
+                || (msg.displayPolicy !== 'strict' && msg.displayPolicy !== 'local'))) { return; }
+            historyEpoch++;
             panelPrivacyMasked = nextMasked;
+            panelDisplayPolicy = msg.displayPolicy ?? (nextMasked ? 'strict' : 'local');
             safePostMessage({
                 command: 'privacyMaskState',
+                displayPolicy: panelDisplayPolicy,
                 masked: panelPrivacyMasked,
                 privacyMasked: panelPrivacyMasked,
                 ...(panelPrivacyMasked ? { clearRevealedCache: true } : {}),
@@ -2240,7 +2275,7 @@ export function showMonitorPanel(p: PanelPayload): void {
             const reportCapSummary = getIdePanelHostBridge().getQuotaCapSummary?.({ privacyMasked: panelPrivacyMasked }) ?? lastQuotaCapSummary;
             const rawText = formatContextTextReport({
                 snapshot,
-                title: privacyCtx && lastUsage?.title ? scrubSensitiveText(lastUsage.title, privacyCtx) : lastUsage?.title,
+                title: privacyCtx ? undefined : lastUsage?.title,
                 workspacePath: privacyCtx ? undefined : (lastWorkspaceUri || undefined),
                 branchName: privacyCtx && lastUsage?.branchName ? scrubSensitiveText(lastUsage.branchName, privacyCtx) : (lastUsage?.branchName || undefined),
                 cacheHitPct: lastTurnDiagnostics?.lastTurnCacheHitPct ?? lastTurnDiagnostics?.sessionCacheHitPct ?? null,
@@ -2456,7 +2491,8 @@ export function showMonitorPanel(p: PanelPayload): void {
                     postCurrentTabs();
                 }
             }
-        } else if ((msg.command === 'setAppSetting' || msg.command === 'updateSetting') && msg.key) {
+        } else if (msg.key && (msg.command === 'setAppSetting' || msg.command === 'updateSetting'
+            || (msg.command === 'setConfig' && isPanelAppearanceKey(msg.key)))) {
             const bridge = getIdePanelHostBridge();
             const res = await bridge.updateSharedAppSetting(msg.key, msg.value);
             if (res.ok && res.committed !== false) {
@@ -2787,13 +2823,10 @@ export function showMonitorPanel(p: PanelPayload): void {
                 'statusBar.showQuotaValue',
                 'showQuotaValue',
                 'showModelInternalId',
+                'showPanelHoverTooltips',
                 'quotaNotificationThreshold',
                 'contextWarnPct',
                 'contextCriticalPct',
-                'themeMode',
-                'autoThemePair',
-                'a11yPatternOverlay',
-                'copyRegister',
                 'composerRingSize',
                 'cdpTopBarDensity',
                 'quotaValuationBasis',
@@ -3016,7 +3049,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 bridge.refreshStatusBarTelemetry();
                 if (panel) {
                     if (receipt.committed) {
-                        panel.webview.html = buildHtml(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+                        renderDocument();
                         safePostMessage({ command: 'pricingSaved' });
                     } else {
                         safePostMessage({
@@ -3036,7 +3069,7 @@ export function showMonitorPanel(p: PanelPayload): void {
             bridge.refreshStatusBarTelemetry();
             if (panel) {
                 if (receipt.committed) {
-                    panel.webview.html = buildHtml(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+                    renderDocument();
                     safePostMessage({ command: 'pricingReset' });
                 } else {
                     safePostMessage({
@@ -3050,37 +3083,37 @@ export function showMonitorPanel(p: PanelPayload): void {
             const rawSrc = msg.source !== undefined ? msg.source : msg.value;
             if (rawSrc === 'all' || rawSrc === 'app' || rawSrc === 'ide' || rawSrc === 'cli') {
                 calendarSourceFilter = rawSrc;
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             }
         } else if (msg.command === 'calendarSetMetric') {
             const rawMet = msg.metric !== undefined ? msg.metric : msg.value;
             if (rawMet === 'tokens' || rawMet === 'cost') {
                 calendarMetricMode = rawMet;
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             }
         } else if (msg.command === 'calendarSetPeriod') {
             const rawPer = msg.period !== undefined ? msg.period : msg.value;
             if (rawPer === 'daily' || rawPer === 'weekly' || rawPer === 'monthly' || rawPer === 'year' || rawPer === 'all') {
                 calendarPeriodMode = rawPer;
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             }
         } else if (msg.command === 'calendarSetView') {
             const rawView = msg.view !== undefined ? msg.view : msg.value;
             if (rawView === '' || rawView === null || rawView === undefined || rawView === 'both') {
                 calendarViewMode = undefined;
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             } else if (rawView === 'heatmap' || rawView === 'monthGrid') {
                 calendarViewMode = rawView;
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             }
         } else if (msg.command === 'calendarSelectDate') {
             const rawDate = msg.date;
             if (rawDate === null || rawDate === undefined || rawDate === '') {
                 calendarSelectedDate = '';
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             } else if (typeof rawDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawDate.trim())) {
                 calendarSelectedDate = rawDate.trim();
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             }
         } else if (msg.command === 'calendarJumpDate') {
             const rawDate = typeof msg.date === 'string' ? msg.date.trim() : '';
@@ -3094,7 +3127,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 }
                 calendarSelectedDate = rawDate;
                 calendarPeriodMode = 'daily';
-                postCurrentTabs();
+                postCurrentTabs(undefined, true);
             }
         } else if (
             msg.command === 'calendarExportCsv'
@@ -3104,15 +3137,31 @@ export function showMonitorPanel(p: PanelPayload): void {
             const fmt = msg.command === 'calendarExportCsv'
                 ? 'csv'
                 : (msg.command === 'calendarExportMarkdown' ? 'markdown' : 'json');
-            const docSettings = readIdeDocumentSettings();
-            const nowMs = Date.now();
-            const privacyCtx = panelPrivacyMasked ? collectSensitiveContext() : null;
-            const exportStore = panelPrivacyMasked ? redactDailyStoreForPrivacy(lastDailyStore) : lastDailyStore;
-            const baseOpts = buildIdeCalendarOptions(docSettings, nowMs, panelPrivacyMasked);
             const reqSrc = msg.surfaceFilter ?? msg.sourceFilter ?? msg.source;
             const effSource: CalendarSourceFilter = (reqSrc === 'all' || reqSrc === 'app' || reqSrc === 'ide' || reqSrc === 'cli')
-                ? reqSrc
-                : (baseOpts.sourceFilter ?? calendarSourceFilter);
+                ? reqSrc : calendarSourceFilter;
+            const read = syncHistoryRead();
+            const cliOnly = (reqSrc === undefined || reqSrc === 'cli') && (read.status === 'cleared' || msg.cliOnly)
+                ? independentCliDays(read) : undefined;
+            if (msg.cliOnly && !cliOnly) { return; }
+            const wait = !cliOnly && waitForHistory(read);
+            if (wait) {
+                const completed = await wait;
+                if (!canExportCalendar(read)) { return; }
+                if (!completed) {
+                    // A late publication can be ready again after the deadline. Never send the expired export.
+                    if (read.scope && read.store && panel?.visible && !isPaused) {
+                        safePostMessage({ command: 'calendarExportUnavailable' });
+                    }
+                    return;
+                }
+            } else if (!cliOnly && read.status !== 'ready') { return; }
+            const docSettings = readIdeDocumentSettings(false);
+            const nowMs = Date.now();
+            const privacyCtx = panelPrivacyMasked ? collectSensitiveContext(!cliOnly) : null;
+            const archive = cliOnly ? undefined : lastDailyStore;
+            const exportStore = panelPrivacyMasked ? redactDailyStoreForPrivacy(archive) : archive;
+            const baseOpts = buildIdeCalendarOptions(docSettings, nowMs, panelPrivacyMasked, cliOnly);
             const rawStart = typeof msg.startDate === 'string'
                 ? msg.startDate.trim()
                 : (typeof msg.rangeStart === 'string' ? msg.rangeStart.trim() : '');
@@ -3199,7 +3248,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                         ? { CSV: ['csv'] }
                         : (fmt === 'markdown' ? { Markdown: ['md'] } : { JSON: ['json'] }),
                 });
-                if (targetUri) {
+                if (targetUri && canExportCalendar(read, cliOnly)) {
                     if (typeof vscode.workspace.fs?.writeFile === 'function') {
                         await vscode.workspace.fs.writeFile(targetUri, Buffer.from(content, 'utf8'));
                     } else if (targetUri.fsPath) {
@@ -3212,12 +3261,17 @@ export function showMonitorPanel(p: PanelPayload): void {
                 }
             }
         } else if (msg.command === 'clearCalendarHistory' && lastDailyStore) {
+            const clearEpoch = ++historyEpoch;
+            queuedRender = undefined;
             lastDailyStore.clear();
             calendarSelectedDate = '';
+            // Evict request rows before waiting for the clear to reach disk.
+            renderCurrentPanel(false);
             await getIdePanelHostBridge().flushDurableState();
+            if (historyEpoch !== clearEpoch) { return; }
             refreshLocalStorageDiagnostics();
             if (panel) {
-                panel.webview.html = buildHtml(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+                renderDocument();
             }
         } else if (msg.command === 'switchCalendarMonth') {
             const { year, month } = msg;
@@ -3226,7 +3280,7 @@ export function showMonitorPanel(p: PanelPayload): void {
             calendarYear = year;
             calendarMonth = month;
             if (panel) {
-                panel.webview.html = buildHtml(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+                renderDocument();
             }
         } else if (msg.command === 'removeAccount' || msg.command === 'removeAccountSnapshot') {
             const rawRec = msg as Record<string, unknown>;
@@ -3238,13 +3292,13 @@ export function showMonitorPanel(p: PanelPayload): void {
                 await bridge.flushDurableState();
                 lastAccountSnapshots = updated;
                 if (panel) {
-                    panel.webview.html = buildHtml(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+                    renderDocument();
                 }
             }
         } else if (msg.command === 'clearToolCatalog') {
             await vscode.commands.executeCommand('antigravity-context-monitor.clearToolCatalog');
             if (panel) {
-                panel.webview.html = buildHtml(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+                renderDocument();
             }
         } else if (msg.command === 'dismissAppOnboarding') {
             const nextDismissed = msg.dismissed === undefined && msg.value === undefined
@@ -3507,11 +3561,11 @@ export function showMonitorPanel(p: PanelPayload): void {
     });
 
     panel.onDidChangeViewState((e) => {
+        if (panelHostNonce !== ownerNonce) { return; }
         try {
             void vscode.commands.executeCommand?.('setContext', 'antigravityContextMonitor.panelFocused', Boolean(e.webviewPanel.active));
         } catch { /* test mock without executeCommand */ }
         if (e.webviewPanel.visible) {
-            getIdePanelHostBridge().syncDurableStateFromDisk(false);
             if (!isPaused) { postCurrentTabs(); }
             sendPendingTab();
             scheduleIdeCdpProbeIfEnabled();
@@ -3519,13 +3573,14 @@ export function showMonitorPanel(p: PanelPayload): void {
     });
 
     panel.onDidDispose(() => {
+        if (panelHostNonce !== ownerNonce) { return; }
         try {
             void vscode.commands.executeCommand?.('setContext', 'antigravityContextMonitor.panelFocused', false);
         } catch { /* test mock without executeCommand */ }
         clearDisposedPanel();
     });
 
-    panel.webview.html = buildHtml(p.currentUsage, p.allTrajectoryUsages, p.modelConfigs, p.userInfo, isPaused, p.initialTab);
+    renderDocument(p.initialTab);
     scheduleIdeCdpProbeIfEnabled();
 }
 
@@ -3536,7 +3591,7 @@ function sendPendingTab(): void {
 export function refreshMonitorPanelLanguage(): void {
     if (!panel) { return; }
     panel.title = tBi('Antigravity Monitor', 'Antigravity 监控面板');
-    panel.webview.html = buildHtml(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+    renderDocument();
 }
 
 /**
@@ -3725,6 +3780,8 @@ function postSettingsControlSync(): void {
         appShowNativeHudBar: shared.appShowNativeHudBar,
         ideShowNativeHudBar: shared.ideShowNativeHudBar,
         nativeHudAutoHideOnOverview: shared.nativeHudAutoHideOnOverview,
+        showPanelHoverTooltips: docSettings.showPanelHoverTooltips !== false,
+        ...panelAppearanceSettings(docSettings),
         appOnboardingDismissed: Boolean(shared.appOnboardingDismissed),
         autoCheckUpdates: docSettings.autoCheckUpdates,
         orchestratorPricingMode: docSettings.orchestratorPricingMode,
@@ -3764,7 +3821,7 @@ export function syncMonitorPanelSettings(forceRefreshTabs = false): void {
     scheduleIdeCdpProbeIfEnabled();
 }
 
-type ExtendedDocumentParams = MonitorDocumentBuildParams & {
+type ExtendedDocumentParams = MonitorDocumentBuildParams & Partial<DisplayMetadata> & {
     privacyMasked?: boolean;
     accountHandle?: string;
     swarmTopology?: SwarmTopologySnapshot | null;
@@ -3774,15 +3831,12 @@ type ExtendedDocumentParams = MonitorDocumentBuildParams & {
 };
 
 function makeDocumentParams(
-    usage: ContextUsage | null,
-    allUsages: ContextUsage[],
-    configs: ModelConfig[],
-    userInfo: UserStatusInfo | null,
-    paused = false,
+    allowHistory: boolean,
     initialTab?: PanelPayload['initialTab'],
 ): ExtendedDocumentParams {
+    const usage = lastUsage, allUsages = lastAllUsages, configs = lastConfigs, userInfo = lastUserInfo, paused = isPaused;
     const bridge = getIdePanelHostBridge();
-    const docSettings = readIdeDocumentSettings();
+    const docSettings = readIdeDocumentSettings(false);
     const hydrated = bridge.isSharedAppSettingsHydrated();
     const shared = bridge.getSharedAppSettings();
     const effectiveAppSettings: Partial<AppSettings> & { subscriptionPlan?: SubscriptionPlanPresetId } = hydrated
@@ -3803,6 +3857,8 @@ function makeDocumentParams(
         : {
             ...shared,
             ...(lastAppSettings ?? {}),
+            ...panelAppearanceSettings(lastAppSettings, panelAppearanceSettings(docSettings)),
+            showPanelHoverTooltips: lastAppSettings?.showPanelHoverTooltips ?? docSettings.showPanelHoverTooltips,
             showNativeHudBar: lastAppSettings?.showNativeHudBar ?? docSettings.showNativeHudBar,
             orchestratorPricingMode: lastAppSettings?.orchestratorPricingMode ?? docSettings.orchestratorPricingMode,
             displayCurrency: lastAppSettings?.displayCurrency ?? docSettings.displayCurrency,
@@ -3857,8 +3913,27 @@ function makeDocumentParams(
         ? `<script>(function(){var n=${JSON.stringify(panelHostNonce)},s=document.currentScript;window.__ACM_CONSUME_HOST_NONCE__=function(){var v=n;n='';try{delete window.__ACM_CONSUME_HOST_NONCE__;}catch(_){window.__ACM_CONSUME_HOST_NONCE__=undefined;}return v;};if(s&&s.parentNode){s.parentNode.removeChild(s);}})();</script>`
         : undefined;
 
+    const privacyCtx = collectSensitiveContext();
+    const historyStore = allowHistory ? lastDailyStore : undefined;
+    const archive = historyStore?.serialize();
+    const display = buildDisplayMetadata({
+        scope: { host: 'ide', windowId: panelHostNonce, explicitPrivacy: panelDisplayPolicy === 'strict',
+            forceStrict: !!bridge.getHistorySource && !bridge.getHistorySource() },
+        secret: panelPrivacySecret, language: getLanguage(),
+        protectedTerms: [...privacyCtx.names, ...privacyCtx.emails, userInfo?.name || '', userInfo?.email || ''],
+    }, {
+        trajectories: lastTrajectories,
+        requestHistory: allowHistory && panel && panelHostNonce ? bridge.getRequestHistory?.() : undefined,
+        workspaceUris: vscode.workspace.workspaceFolders?.map(folder => folder.uri.toString()) ?? [lastWorkspaceUri],
+        activeCascadeId: lastPublishedObservation ? lastPublishedObservation.subjectCascadeId
+            : lastActiveConversationId ?? usage?.cascadeId,
+        fallbacks: [usage ? [usage] : [], allUsages, Object.values(lastGMConversations),
+            lastGMFullSummary?.conversations ?? [], lastGMSummary?.conversations ?? [], lastConversationOptions],
+        active: lastTodayLedgerActive, settled: lastLedgerSettled, archive,
+        ledgerHandle: panelPrivacyMasked ? opaqueArchiveIdentity : undefined,
+    });
     if (!panelPrivacyMasked) {
-        return {
+        return withDisplayMetadata<ExtendedDocumentParams>({
             surface: 'ide',
             version: getExtensionVersion(),
             privacyMasked: false,
@@ -3881,7 +3956,7 @@ function makeDocumentParams(
             gmConversations: lastGMConversations,
             pricingStore: lastPricingStore,
             customPricing: lastPricingStore?.getCustom() ?? lastCustomPricing,
-            dailyStore: lastDailyStore,
+            dailyStore: historyStore,
             storageDiagnostics: lastStorageDiagnostics,
             panelHintPrefs: getPanelHintPreferences(),
             zoomLevel: panelDurableState?.get<number>('panelZoomLevel', 100) ?? 100,
@@ -3920,14 +3995,13 @@ function makeDocumentParams(
             activeConversationId: lastActiveConversationId ?? usage?.cascadeId ?? null,
             pinnedConversationId: lastPinnedConversationId,
             lockToMainAgent: lastLockToMainAgent,
-        };
+        }, display);
     }
 
     // ─── SEC-04 Pre-Serialization Full-Chain Privacy Redaction ───────────────
     // Redact every identity, email (including 1-char local parts), billing map key,
     // workspace path, git URI, state path, and ledger/dailyStore/GM account tag
     // BEFORE handing parameters to any HTML/JSON serializer.
-    const privacyCtx = collectSensitiveContext();
     const redactedUserInfo: UserStatusInfo | null = userInfo
         ? {
             ...userInfo,
@@ -3998,22 +4072,23 @@ function makeDocumentParams(
     const redactedSettled = lastLedgerSettled.map(redactSettledLedgerEntryForPrivacy);
     const redactedTrajectories: TrajectorySummary[] = lastTrajectories.map(t => ({
         ...t,
-        summary: scrubSensitiveText(t.summary || '', privacyCtx),
+        summary: '',
+        trajectoryMetadata: undefined,
         workspaceUris: [],
         repositoryName: '',
         branchName: '',
         gitOriginUrl: '',
         gitRootUri: '',
     }));
-    const redactedUsage = redactUsageForPrivacy(usage, privacyCtx);
+    const redactedUsage = redactUsageForPrivacy(usage);
     const redactedAllUsages = allUsages
-        .map(u => redactUsageForPrivacy(u, privacyCtx))
+        .map(redactUsageForPrivacy)
         .filter((u): u is ContextUsage => u !== null);
     const redactedConversationOptions: ConversationOption[] = lastConversationOptions.map(opt => ({
         ...opt,
-        title: scrubSensitiveText(opt.title, privacyCtx),
+        title: '',
         workspaceLabel: '',
-        branchName: scrubSensitiveText(opt.branchName, privacyCtx),
+        branchName: '',
     }));
     const redactedStorageDiag: StorageDiagnostics | undefined = lastStorageDiagnostics
         ? {
@@ -4031,7 +4106,8 @@ function makeDocumentParams(
                     {
                         ...node,
                         ...(node.workspaceDisplay ? { workspaceDisplay: undefined } : {}),
-                        ...(node.memberName ? { memberName: scrubSensitiveText(node.memberName, privacyCtx) } : {}),
+                        ...(node.memberName ? { memberName: display.displayPolicy === 'strict'
+                            ? display.displayIdentities.get(id)?.sessionLabel : scrubSensitiveText(node.memberName, privacyCtx) } : {}),
                     },
                 ]),
             ),
@@ -4040,7 +4116,7 @@ function makeDocumentParams(
                     rootId,
                     {
                         ...group,
-                        ...(group.title ? { title: scrubSensitiveText(group.title, privacyCtx) } : {}),
+                        ...(group.title ? { title: display.displayIdentities.get(rootId)?.sessionLabel } : {}),
                     },
                 ]),
             ),
@@ -4078,7 +4154,7 @@ function makeDocumentParams(
         })
         : null;
 
-    return {
+    return withDisplayMetadata<ExtendedDocumentParams>({
         surface: 'ide',
         version: getExtensionVersion(),
         privacyMasked: true,
@@ -4101,7 +4177,7 @@ function makeDocumentParams(
         gmConversations: redactGMConversationsForPrivacy(lastGMConversations, privacyCtx),
         pricingStore: lastPricingStore,
         customPricing: lastPricingStore?.getCustom() ?? lastCustomPricing,
-        dailyStore: redactDailyStoreForPrivacy(lastDailyStore),
+        dailyStore: redactDailyStoreForPrivacy(historyStore, archive),
         storageDiagnostics: redactedStorageDiag,
         panelHintPrefs: getPanelHintPreferences(),
         zoomLevel: panelDurableState?.get<number>('panelZoomLevel', 100) ?? 100,
@@ -4139,7 +4215,7 @@ function makeDocumentParams(
         activeConversationId: lastActiveConversationId ?? usage?.cascadeId ?? null,
         pinnedConversationId: lastPinnedConversationId,
         lockToMainAgent: lastLockToMainAgent,
-    };
+    }, display);
 }
 
 function applyUnmaskedProfileFallback(
@@ -4167,9 +4243,119 @@ function applyUnmaskedProfileFallback(
     return unmaskedProfile + eocSuffix;
 }
 
-function postCurrentTabs(): void {
+// A writer can publish the receipts before the control marker. Share the wait, never
+// the data. Re-read even when reloadIfChanged reports an unchanged control payload.
+let historyEpoch = 0;
+function historyRead() {
+    const bridge = getIdePanelHostBridge();
+    const source = bridge.getHistorySource?.();
+    const publication = source?.store.historyPublication;
+    return {
+        bridge, nonce: panelHostNonce, epoch: historyEpoch, scope: source?.scope, store: source?.store,
+        generation: publication?.generation,
+        status: publication?.status ?? (bridge.getHistorySource ? 'blocked' : 'ready'),
+    };
+}
+type HistoryRead = ReturnType<typeof historyRead>;
+
+function syncHistoryRead(): HistoryRead {
+    try {
+        getIdePanelHostBridge().syncDurableStateFromDisk(false);
+    } catch {
+        // A failed read may already have advanced the generation. Do not use its previous grant.
+        return { ...historyRead(), status: 'blocked' };
+    }
+    return historyRead();
+}
+
+function sameReader(a: HistoryRead, b: HistoryRead): boolean {
+    return a.bridge === b.bridge && a.nonce === b.nonce && a.epoch === b.epoch
+        && a.scope === b.scope && a.store === b.store;
+}
+
+function independentCliDays(read: HistoryRead): CliDailyUsageRecord[] | undefined {
+    if (calendarSourceFilter !== 'cli' || !read.scope || (read.status !== 'pending'
+        && !(read.status === 'cleared' && read.store?.getCommitStatus().committed))) { return; }
+    // The panel and the scanner share the days array until the next scan.
+    const days = read.bridge.getCachedCliUsageDays(false);
+    return days.length && (!lastCliDays || days === lastCliDays) ? days : undefined;
+}
+
+function canExportCalendar(read: HistoryRead, cliOnly?: CliDailyUsageRecord[]): boolean {
+    if (!panel || !sameReader(read, historyRead())) { return false; }
+    const next = syncHistoryRead();
+    if (!sameReader(read, next) || next.generation !== read.generation) { return false; }
+    return cliOnly ? read.status === next.status && independentCliDays(next) === cliOnly : next.status === 'ready';
+}
+
+let publicationWait: { read: HistoryRead; done: Promise<boolean> } | undefined;
+function waitForHistory(read: HistoryRead): Promise<boolean> | undefined {
+    if (read.status !== 'pending') { return; }
+    const active = publicationWait;
+    if (active && active.read.store === read.store && active.read.generation === read.generation) {
+        return active.done;
+    }
+    const pending = read.store?.pendingHistoryPublication();
+    const done = new Promise<boolean>(resolve => {
+        // Before the first generation there may be no promise yet. Recheck once.
+        const timer = setTimeout(() => resolve(!pending), 1_000);
+        pending?.then(() => resolve(true), () => resolve(false)).finally(() => clearTimeout(timer));
+    });
+    publicationWait = { read, done };
+    void done.then(() => { if (publicationWait?.done === done) { publicationWait = undefined; } });
+    return done;
+}
+
+type DocumentRequest = { initialTab?: PanelPayload['initialTab'] };
+let queuedRender: { read: HistoryRead; done: Promise<boolean> } | undefined;
+
+function renderDocument(initialTab?: PanelPayload['initialTab']): void {
+    postCurrentTabs({ initialTab });
+}
+
+function postCurrentTabs(document?: DocumentRequest, calendarChange = false): void {
     if (!panel) { return; }
-    const params = makeDocumentParams(lastUsage, lastAllUsages, lastConfigs, lastUserInfo, isPaused);
+    const read = syncHistoryRead();
+    const done = waitForHistory(read);
+    if (done) {
+        if (queuedRender?.done === done && sameReader(queuedRender.read, read)) {
+            if (document || calendarChange) { renderCurrentPanel(false, document, 'checking'); }
+            return;
+        }
+        const job = queuedRender = { read, done };
+        // Evict the previous grant immediately. The completion only patches current tabs.
+        renderCurrentPanel(false, document, 'checking');
+        void done.then(ok => {
+            if (queuedRender !== job) { return; }
+            queuedRender = undefined;
+            if (!panel?.visible || isPaused || !sameReader(read, historyRead())) { return; }
+            const next = syncHistoryRead();
+            if (!sameReader(read, next)) { return; }
+            // A newer *verified* generation supersedes the one we waited for. Only build from it now.
+            const current = next.generation !== undefined && next.generation >= (read.generation ?? 0);
+            const verified = ok && current && next.status === 'ready';
+            renderCurrentPanel(verified, undefined, verified || next.status === 'cleared' ? undefined : 'unavailable');
+        });
+        return;
+    }
+    queuedRender = undefined;
+    renderCurrentPanel(read.status === 'ready', document, read.status === 'blocked' ? 'unavailable' : undefined);
+}
+
+function renderCurrentPanel(allowHistory: boolean, document?: DocumentRequest, historyState?: MonitorDocumentBuildParams['historyState']): void {
+    if (!panel) { return; }
+    const params = makeDocumentParams(allowHistory, document?.initialTab);
+    params.historyState = historyState;
+    if (params.calendarOptions && !allowHistory) {
+        const read = historyRead();
+        params.calendarOptions.archiveState = historyState;
+        if (!read.scope) { params.calendarOptions.cliDays = undefined; }
+        params.calendarOptions.canExport = !!independentCliDays(read);
+    }
+    if (document) {
+        panel.webview.html = buildHtml(params);
+        return;
+    }
     const tabs = buildMonitorTabsPayload(params);
     if (!panelPrivacyMasked) {
         tabs.profile = applyUnmaskedProfileFallback(tabs.profile, params);
@@ -4178,6 +4364,10 @@ function postCurrentTabs(): void {
         command: 'updateTabs',
         tabs,
         privacyMasked: panelPrivacyMasked,
+        displayPolicy: params.displayPolicy,
+        displayLocalAvailable: params.displayLocalAvailable,
+        showPanelHoverTooltips: params.appSettings?.showPanelHoverTooltips !== false,
+        ...panelAppearanceSettings(params.appSettings),
         time: formatClockTime(new Date(), getLanguage()),
         ...(params.cdpStatus ? { cdpStatus: params.cdpStatus } : {}),
         ...(params.updateStatus ? { updateStatus: params.updateStatus } : {}),
@@ -4192,15 +4382,7 @@ export function isMonitorPanelVisible(): boolean {
 
 // ─── HTML Builder (delegates directly to pure webview-document.ts) ───────────
 
-function buildHtml(
-    usage: ContextUsage | null,
-    allUsages: ContextUsage[],
-    configs: ModelConfig[],
-    userInfo: UserStatusInfo | null,
-    paused = false,
-    initialTab?: PanelPayload['initialTab'],
-): string {
-    const params = makeDocumentParams(usage, allUsages, configs, userInfo, paused, initialTab);
+function buildHtml(params: ExtendedDocumentParams): string {
     let html = buildMonitorDocumentHtml(params);
     if (!panelPrivacyMasked && params.userInfo && html.includes('id="privacyToggle" aria-pressed="true"')) {
         const billingDay = params.userInfo.email && params.billingDays

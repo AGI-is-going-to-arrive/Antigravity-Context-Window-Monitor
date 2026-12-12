@@ -1164,7 +1164,109 @@ function extractHostBridgePoolChunks(sourceCode, fileName = 'host-bridge.ts') {
     };
 }
 
-function buildBrowserPoolIndex(repoRoot) {
+// Both hosts render the initial rows; the browser renders subsequent updates.
+// Compile these pure modules once as a normal, statically linked JS function.
+// Pass locale functions from the consumer so language changes always use its
+// own i18n instance. No host modules may enter the browser dependency graph.
+const SHARED_UI_MODULES = [
+    'webview-requests-tab', 'webview-sessions-view', 'webview-sessions-data',
+    'webview-context-history', 'webview-helpers', 'core/currency',
+];
+const UI_LOCALE = 'tBi,tBiHtml,getLanguage,formatNumber,formatClockTime';
+
+async function buildSharedUi(repoRoot) {
+    const files = SHARED_UI_MODULES.map(name => join(repoRoot, 'src', name + '.ts'));
+    const locale = join(repoRoot, 'src', 'i18n-core.ts');
+    const compactor = createTemplateCompactorPlugin(repoRoot, { useCssPool: false, useBrowserPool: false });
+    // Get the actual JS export lists (excluding TS types) for the module facades.
+    const [metadata, result] = await Promise.all([
+        esbuild.build({
+            absWorkingDir: repoRoot, entryPoints: files, write: false, format: 'esm',
+            metafile: true, outdir: 'dist-stage/client',
+        }),
+        esbuild.build({
+            stdin: {
+                contents: SHARED_UI_MODULES.map(name => `export * from "./src/${name}";`).join('\n'),
+                resolveDir: repoRoot,
+            },
+            bundle: true, write: false, format: 'iife', globalName: '__acmUiApi',
+            platform: 'browser', target: ['es2022', 'chrome120'], charset: 'utf8',
+            minify: true, legalComments: 'none', metafile: true,
+            plugins: [{
+                name: 'shared-renderer-boundary',
+                setup(build) {
+                    build.onLoad({ filter: /.*/ }, ({ path }) => {
+                        if (path === locale) {
+                            return { contents: `export const {${UI_LOCALE}} = __acmLocale;` };
+                        }
+                        if (!files.includes(path)) { throw new Error('Unexpected shared UI input: ' + path); }
+                    });
+                },
+            }, compactor.plugin, createZeroRuntimeDepsPlugin([], 'shared-ui')],
+        }),
+    ]);
+    if (Object.values(result.metafile.outputs).some(output => output.imports.length)) {
+        throw new Error('[build-bundles] Shared UI must not import external modules.');
+    }
+    const source = sanitizeInlineScriptBundle(
+        `\nfunction __acmSharedUi(__acmLocale){"use strict";${result.outputFiles[0].text}return __acmUiApi}`,
+    );
+    assertValidJsSyntax(source, 'shared-ui');
+    const facades = new Map();
+    const seen = new Set();
+    for (const output of Object.values(metadata.metafile.outputs)) {
+        for (const name of output.exports) {
+            if (seen.has(name)) { throw new Error('Ambiguous shared UI export: ' + name); }
+            seen.add(name);
+        }
+        facades.set(resolve(repoRoot, output.entryPoint), output.exports);
+    }
+    const plugin = {
+        name: 'shared-renderer-imports',
+        setup(build) {
+            build.onResolve({ filter: /^virtual:acm-ui$/ }, () => ({ path: 'renderer', namespace: 'acm-ui' }));
+            build.onLoad({ filter: /.*/, namespace: 'acm-ui' }, () => ({
+                resolveDir: repoRoot,
+                contents: `import {${UI_LOCALE}} from "./src/i18n-core"; export default __acmSharedUi({${UI_LOCALE}});`,
+            }));
+            build.onLoad({ filter: /\.ts$/ }, ({ path }) => {
+                const names = facades.get(path);
+                if (names) {
+                    // The renderer's generated getters only read module bindings.
+                    // Let esbuild drop unused reads while keeping initialization eager.
+                    const bindings = names.map(name =>
+                        `export const ${name} = /* @__PURE__ */ (() => ui.${name})();`,
+                    );
+                    return { contents: ['import ui from "virtual:acm-ui";', ...bindings].join('\n') };
+                }
+            });
+        },
+    };
+    return { source, plugin };
+}
+
+// The browser asset ends with exactly the same plain JS as the CJS file.
+// Read only our own immutable bundle once during module initialization. Reject
+// a mismatched file (including a concurrent replacement) before rendering HTML.
+function sharedUiSuffix(shared) {
+    if (!shared) { return ''; }
+    const hash = createHash('sha256').update(shared.source).digest('hex');
+    const reader = [
+        'function __acmUiSource(){',
+        `const b=require("node:fs").readFileSync(__filename).subarray(-${Buffer.byteLength(shared.source)});`,
+        `if(require("node:crypto").createHash("sha256").update(b).digest("hex")!=="${hash}")throw Error("Shared UI checksum mismatch");`,
+        'return b.toString("utf8")}',
+    ].join('');
+    return '\n' + reader + shared.source;
+}
+
+async function hostSharedUi(repoRoot, options) {
+    if (options.shared) { return options.shared; }
+    if (!existsSync(join(repoRoot, 'src/client/generated/client-bundles.generated.ts'))) { return null; }
+    return buildSharedUi(repoRoot);
+}
+
+function buildBrowserPoolIndex(repoRoot, shared) {
     const clientAbsPath = resolve(repoRoot, 'src/client/generated/client-bundles.generated.ts').replace(/\\/g, '/');
     const hostBridgeAbsPath = resolve(repoRoot, 'src/app/host-bridge.ts').replace(/\\/g, '/');
     if (!existsSync(clientAbsPath)) { return null; }
@@ -1172,9 +1274,15 @@ function buildBrowserPoolIndex(repoRoot) {
     const clientSrc = readFileSync(clientAbsPath, 'utf8');
     const wvMatch = /export const WEBVIEW_CLIENT_BUNDLE = ("(?:[^"\\]|\\.)*");/.exec(clientSrc);
     const cdpMatch = /export const CDP_OVERLAY_CLIENT_BUNDLE = ("(?:[^"\\]|\\.)*");/.exec(clientSrc);
-    if (!wvMatch || !cdpMatch) { return null; }
+    if (!wvMatch || !cdpMatch) {
+        throw new Error('[build-bundles] Malformed generated client bundles. Rebuild the client first.');
+    }
 
     const wvCode = JSON.parse(wvMatch[1]);
+    if (shared && !wvCode.endsWith(shared.source)) {
+        throw new Error('[build-bundles] Shared UI and generated WebView differ. Rebuild the client first.');
+    }
+    const webview = shared ? wvCode.slice(0, -shared.source.length) : wvCode;
     const cdpCode = JSON.parse(cdpMatch[1]);
     const hbData = existsSync(hostBridgeAbsPath)
         ? extractHostBridgePoolChunks(readFileSync(hostBridgeAbsPath, 'utf8'), hostBridgeAbsPath)
@@ -1184,7 +1292,7 @@ function buildBrowserPoolIndex(repoRoot) {
     // so DEFLATE's 32 KB sliding window shares DOM/event/window identifiers across browser scripts,
     // while `sideEffects: false` lets esbuild tree-shake host-bridge & CDP out of IDE extension.js!
     const poolLines = [
-        `export const bWebview=${JSON.stringify(wvCode)};`,
+        `export const bWebview=${JSON.stringify(webview)}${shared ? '+__acmUiSource()' : ''};`,
         ...(hbData ? hbData.staticChunks.map((c) => `export const ${c.exportName}=${JSON.stringify(c.code)};`) : []),
         `export const bCdp=${JSON.stringify(cdpCode)};`,
     ];
@@ -1209,7 +1317,7 @@ function createTemplateCompactorPlugin(repoRoot = REPO_ROOT, options = {}) {
     const useBrowserPool = options.useBrowserPool !== false;
     const compactPlatformScripts = options.compactPlatformScripts !== false;
     const cssPool = useCssPool ? buildCssPoolIndex(repoRoot) : null;
-    const browserPool = useBrowserPool ? buildBrowserPoolIndex(repoRoot) : null;
+    const browserPool = useBrowserPool ? buildBrowserPoolIndex(repoRoot, options.shared) : null;
     const usedCssEntriesByFile = new Map();
     const usedBrowserEntriesByFile = new Map();
 
@@ -1457,6 +1565,7 @@ export async function buildClientBundles(options = {}) {
     const stageClientDir = join(repoRoot, 'dist-stage', 'client');
     const generatedTsPath = join(repoRoot, 'src', 'client', 'generated', 'client-bundles.generated.ts');
 
+    const shared = options.shared ?? await buildSharedUi(repoRoot);
     const clientCompactor = createTemplateCompactorPlugin(repoRoot, {
         useCssPool: false,
         useBrowserPool: false,
@@ -1476,7 +1585,7 @@ export async function buildClientBundles(options = {}) {
             legalComments: 'none',
             sourcemap: false,
             charset: 'utf8',
-            plugins: [clientCompactor.plugin, createZeroRuntimeDepsPlugin([], 'webview-client')],
+            plugins: [shared.plugin, clientCompactor.plugin, createZeroRuntimeDepsPlugin([], 'webview-client')],
         }),
         esbuild.build({
             entryPoints: [join(repoRoot, 'src', 'client', 'browser', 'cdp-overlay-main.ts')],
@@ -1503,7 +1612,7 @@ export async function buildClientBundles(options = {}) {
         throw new Error('[build-bundles] Empty CDP overlay client bundle output.');
     }
 
-    const webviewJs = sanitizeInlineScriptBundle(rawWebviewJs).trim();
+    const webviewJs = sanitizeInlineScriptBundle(rawWebviewJs).trim() + shared.source;
     const cdpJs = sanitizeInlineScriptBundle(rawCdpJs).trim();
     const cdpSourceCode = readFileSync(join(repoRoot, 'src', 'client', 'browser', 'cdp-overlay-main.ts'), 'utf8');
 
@@ -1619,9 +1728,15 @@ const TYPEOF_HELPER_MAP = Object.freeze({
 });
 const IDENT_BOUNDARY_RE = /[A-Za-z0-9_$]/;
 
+function canPoolText(text) {
+    // UTF-8 cannot round-trip a lone surrogate. In Unicode mode this range
+    // skips valid pairs, so supplementary characters remain poolable.
+    return !/[\0\uD800-\uDFFF]/u.test(text) && !/^[a-f0-9]{16}$/.test(text);
+}
+
 function toPureStaticJsonValue(node) {
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-        if (node.text.includes('\0') || /^[a-f0-9]{16}$/.test(node.text)) { return undefined; }
+        if (!canPoolText(node.text)) { return undefined; }
         return node.text;
     }
     if (ts.isNumericLiteral(node)) {
@@ -1679,7 +1794,9 @@ function toPureStaticJsonValue(node) {
  */
 export function packStaticText(bundle) {
     const tableVar = '__acmStaticText';
-    if (bundle.includes(tableVar)) { throw new Error('Static text binding collision'); }
+    if ([tableVar, '__acmPairs', '__acmZh', '__acmKeys'].some(name => bundle.includes(name))) {
+        throw new Error('Static text binding collision');
+    }
 
     const source = ts.createSourceFile('bundle.js', bundle, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 
@@ -1764,11 +1881,23 @@ export function packStaticText(bundle) {
         return true;
     }
 
+    // Direct bilingual label calls dominate the UI renderers. Keep the call
+    // itself in JS, but intern its two literal arguments as a single row.
+    // Never touch tagged templates, module specifiers or dynamic arguments.
+    function isLabelPair(node) {
+        return ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+            && node.expression.text !== 'require' && node.expression.text !== 'eval'
+            && node.arguments.length === 2
+            && node.arguments.every(arg => ts.isStringLiteralLike(arg) && canPoolText(arg.text))
+            && /[\u4e00-\u9fff]/.test(node.arguments[1].text);
+    }
+
+    const labelPairs = new Map();
     const propSavings = new Map();
     const propFreq = new Map();
     const strPreFreq = new Map();
     function scanProps(node) {
-        if (ts.isTaggedTemplateExpression(node)) { return; }
+        if (ts.isTaggedTemplateExpression(node) || isLabelPair(node)) { return; }
         if (isStaticJsonCandidate(node)) {
             const j = toPureStaticJsonValue(node);
             if (j !== undefined && !JSON.stringify(j).includes('\0')) { return; }
@@ -1776,7 +1905,7 @@ export function packStaticText(bundle) {
         if (ts.isTemplateExpression(node)) {
             const quasis = [node.head.text, ...node.templateSpans.map((sp) => sp.literal.text)];
             const staticBytes = quasis.reduce((sum, q) => sum + Buffer.byteLength(q), 0);
-            const hasForbidden = quasis.some((q) => q.includes('\0') || q.includes('\x01') || /^[a-f0-9]{16}$/.test(q));
+            const hasForbidden = quasis.some(q => !canPoolText(q) || q.includes('\x01'));
             if (!hasForbidden && (staticBytes >= 4 || quasis.length >= 3)) {
                 for (const sp of node.templateSpans) { scanProps(sp.expression); }
                 return;
@@ -1790,8 +1919,7 @@ export function packStaticText(bundle) {
         } else if (
             ts.isStringLiteralLike(node)
             && node.text.length >= 2
-            && !node.text.includes('\0')
-            && !/^[a-f0-9]{16}$/.test(node.text)
+            && canPoolText(node.text)
             && node.parent.name !== node
             && !ts.isExpressionStatement(node.parent)
             && !isRequireArg(node)
@@ -1829,24 +1957,45 @@ export function packStaticText(bundle) {
         .sort((a, b) => b[1] - a[1])
         .map(([k]) => k);
 
-    const poolIndex = new Map();
-    const poolKeys = [];
-    for (const k of chosenDestrList) {
-        poolIndex.set(k, poolKeys.length);
-        poolKeys.push(k);
+    // Keep the hot keys in local bindings. Thousands of additional unique
+    // bindings make the destructuring prologue expensive in both ZIPs. Group
+    // common prefixes within each tier for Brotli and use short base-36
+    // property names for the remaining repeated keys.
+    const destrCount = Math.min(chosenDestrList.length, 1536);
+    // Keep indices local to each kind of resource. Large stylesheets and
+    // browser assets otherwise split runs of related text in the Brotli input.
+    // Classification affects layout only. Never tokenize or rewrite the text.
+    const hotKeys = new Map(chosenDestrList.slice(0, destrCount).sort().map((key, i) => [key, i]));
+    // The prefixes for keys, prose, Chinese, HTML, CSS and scripts are also
+    // the leading characters of the emitted property names.
+    const strings = {
+        k: new Map(chosenDestrList.slice(destrCount).sort().map((key, i) => [key, i])),
+        p: new Map(), z: new Map(), h: new Map(), c: new Map(), s: new Map(),
+    };
+    const regexps = new Map();
+    const json = new Map();
+    const templates = new Map();
+
+    function intern(table, value) {
+        if (!table.has(value)) { table.set(value, table.size); }
+        return table.get(value);
     }
-    const destrCount = chosenDestrList.length;
-    function internStr(s) {
-        let idx = poolIndex.get(s);
-        if (idx === undefined) {
-            idx = poolKeys.length;
-            poolIndex.set(s, idx);
-            poolKeys.push(s);
-        }
-        return idx;
+
+    function stringGroup(value) {
+        if (strings.k.has(value)) { return 'k'; }
+        if (value.includes('window.')) { return 's'; }
+        if (value.includes('var(--')) { return 'c'; }
+        if (value.includes('<') && value.includes('>')) { return 'h'; }
+        if (/[\u4e00-\u9fff]/.test(value)) { return 'z'; }
+        if (value.includes(' ')) { return 'p'; }
+        return 'k';
     }
-    function refForIndex(idx) {
-        return idx < destrCount ? `__acmV${idx}` : `${tableVar}[${idx}]`;
+
+    function textRef(value) {
+        if (hotKeys.has(value)) { return `__acmV${hotKeys.get(value)}`; }
+        const group = stringGroup(value);
+        const index = intern(strings[group], value);
+        return `__acmKeys.${group}${index.toString(36)}`;
     }
 
     const rawEdits = [];
@@ -1892,6 +2041,20 @@ export function packStaticText(bundle) {
     function visit(node) {
         if (ts.isTaggedTemplateExpression(node)) { return; }
 
+        if (isLabelPair(node)) {
+            const [en, zh] = node.arguments;
+            const key = en.text + '\0' + zh.text;
+            if (!labelPairs.has(key)) {
+                labelPairs.set(key, { index: labelPairs.size, en: en.text, zh: zh.text });
+            }
+            visit(node.expression);
+            rawEdits.push({
+                start: en.getStart(source), end: zh.getEnd(),
+                rep: `...__acmPairs[${labelPairs.get(key).index}]`,
+            });
+            return;
+        }
+
         if (ts.isRegularExpressionLiteral(node) && node.text.length >= 7) {
             const raw = node.text;
             const slash = raw.lastIndexOf('/');
@@ -1910,7 +2073,7 @@ export function packStaticText(bundle) {
                     if (equiv) {
                         usedRegexHelper = true;
                         usedGlobals.add('RegExp');
-                        const idx = internStr(pat);
+                        const idx = intern(regexps, pat);
                         const s = node.getStart(source);
                         const e = node.getEnd();
                         const callCode = flags ? `__acmRE(${idx},${JSON.stringify(flags)})` : `__acmRE(${idx})`;
@@ -1951,10 +2114,10 @@ export function packStaticText(bundle) {
         if (ts.isTemplateExpression(node)) {
             const quasis = [node.head.text, ...node.templateSpans.map((sp) => sp.literal.text)];
             const staticBytes = quasis.reduce((sum, q) => sum + Buffer.byteLength(q), 0);
-            const hasForbidden = quasis.some((q) => q.includes('\0') || q.includes('\x01') || /^[a-f0-9]{16}$/.test(q));
+            const hasForbidden = quasis.some(q => !canPoolText(q) || q.includes('\x01'));
             if (!hasForbidden && (staticBytes >= 4 || quasis.length >= 3)) {
                 usedTplHelper = true;
-                const idx = internStr(quasis.join('\x01'));
+                const idx = intern(templates, quasis.join('\x01'));
                 const nStart = node.getStart(source);
                 const nEnd = node.getEnd();
                 const firstExpr = node.templateSpans[0].expression;
@@ -2058,7 +2221,7 @@ export function packStaticText(bundle) {
                 const js = JSON.stringify(j);
                 if (!js.includes('\0')) {
                     usedJsonParseHelper = true;
-                    const idx = internStr(js);
+                    const idx = intern(json, js);
                     const s = node.getStart(source);
                     const e = node.getEnd();
                     const [pre, post] = padIdent(s, e, `__acmJP(${idx}`, ')');
@@ -2113,7 +2276,7 @@ export function packStaticText(bundle) {
         if (isSafePropTarget(node)) {
             const propName = ts.isBindingElement(node) ? node.propertyName.text : node.name.text;
             if (chosenPropSet.has(propName)) {
-                const ref = refForIndex(internStr(propName));
+                const ref = textRef(propName);
                 if (ts.isPropertyAccessExpression(node)) {
                     visit(node.expression);
                     rawEdits.push({
@@ -2144,8 +2307,7 @@ export function packStaticText(bundle) {
         const fragment = ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node);
         if (
             (fragment || ts.isStringLiteralLike(node))
-            && !node.text.includes('\0')
-            && !/^[a-f0-9]{16}$/.test(node.text)
+            && canPoolText(node.text)
             && node.parent.name !== node
             && !ts.isExpressionStatement(node.parent)
             && !isRequireArg(node)
@@ -2155,7 +2317,7 @@ export function packStaticText(bundle) {
                 ? true
                 : byteLen >= (fragment ? 8 : 4);
             if (shouldPool) {
-                const ref = refForIndex(internStr(node.text));
+                const ref = textRef(node.text);
                 const start = node.getStart(source);
                 const end = node.getEnd();
                 if (fragment) {
@@ -2176,6 +2338,35 @@ export function packStaticText(bundle) {
     }
 
     visit(source);
+
+    // Preserve first-use order inside each group, so nearby renderers still
+    // get nearby IDs. Emit offsets only once, never at individual call sites.
+    const poolKeys = [...hotKeys.keys()];
+    const ranges = [];
+    function append(table) {
+        const start = poolKeys.length;
+        for (const value of table.keys()) { poolKeys.push(value); }
+        return start;
+    }
+
+    function appendStrings(prefix) {
+        const table = strings[prefix];
+        if (table.size) { ranges.push([prefix, append(table), table.size]); }
+    }
+
+    appendStrings('k');
+    const regexStart = append(regexps);
+    appendStrings('p');
+    const enStart = poolKeys.length;
+    for (const pair of labelPairs.values()) { poolKeys.push(pair.en); }
+    const zhStart = poolKeys.length;
+    for (const pair of labelPairs.values()) { poolKeys.push(pair.zh); }
+    appendStrings('z');
+    const jsonStart = append(json);
+    const templateStart = append(templates);
+    appendStrings('h');
+    appendStrings('c');
+    appendStrings('s');
     if (poolKeys.length === 0 || rawEdits.length === 0) {
         return bundle;
     }
@@ -2199,12 +2390,26 @@ export function packStaticText(bundle) {
             [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
             [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
             [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
+            // Smaller input blocks adapt to the transitions between resource types.
+            [zlibConstants.BROTLI_PARAM_LGBLOCK]: 16,
         },
     }).toString('base64');
 
     const declParts = [
         `${tableVar}=require("node:zlib").brotliDecompressSync(Buffer.from("${data}","base64")).toString("utf8").split("\\0")`,
     ];
+    if (labelPairs.size) {
+        declParts.push(`__acmPairs=Array.from({length:${labelPairs.size}},(_,i)=>[${tableVar}[${enStart}+i],${tableVar}[${zhStart}+i]])`);
+    }
+    if (ranges.length) {
+        // One dictionary without an intermediate array of [key, value] pairs.
+        declParts.push([
+            '__acmKeys=(()=>{const keys=Object.create(null);',
+            `for(const [prefix,start,size] of ${JSON.stringify(ranges)}){`,
+            `for(let i=0;i<size;i++)keys[prefix+i.toString(36)]=${tableVar}[start+i]}`,
+            'return keys})()',
+        ].join(''));
+    }
     if (destrCount > 0) {
         const vars = [];
         for (let i = 0; i < destrCount; i++) {
@@ -2225,13 +2430,13 @@ export function packStaticText(bundle) {
         const jpBase = usedChains.has('JSON.parse')
             ? '__acmJPa'
             : (usedGlobals.has('JSON') ? '__acmG_JSON.parse' : 'JSON.parse');
-        declParts.push(`__acmJP=k=>${jpBase}(${tableVar}[k])`);
+        declParts.push(`__acmJP=k=>${jpBase}(${tableVar}[${jsonStart}+k])`);
     }
     if (usedTplHelper) {
-        declParts.push(`__acmTC=[],__acmTpl=(k,...a)=>{let p=__acmTC[k]||(__acmTC[k]=${tableVar}[k].split("\\x01")),r=p[0];for(let i=0;i<a.length;i++)r+=\`\${a[i]}\${p[i+1]}\`;return r}`);
+        declParts.push(`__acmTC=[],__acmTpl=(k,...a)=>{let p=__acmTC[k]||(__acmTC[k]=${tableVar}[${templateStart}+k].split("\\x01")),r=p[0];for(let i=0;i<a.length;i++)r+=\`\${a[i]}\${p[i+1]}\`;return r}`);
     }
     if (usedRegexHelper) {
-        declParts.push(`__acmRC=[],__acmRE=(k,f="")=>f.includes("g")||f.includes("y")?new __acmG_RegExp(${tableVar}[k],f):(__acmRC[k]||(__acmRC[k]=new __acmG_RegExp(${tableVar}[k],f)))`);
+        declParts.push(`__acmRC=[],__acmRE=(k,f="")=>f.includes("g")||f.includes("y")?new __acmG_RegExp(${tableVar}[${regexStart}+k],f):(__acmRC[k]||(__acmRC[k]=new __acmG_RegExp(${tableVar}[${regexStart}+k],f)))`);
     }
     for (const [clsName, fnName] of Object.entries(NEW_HELPER_MAP)) {
         if (usedNewHelpers.has(clsName)) {
@@ -2260,10 +2465,19 @@ export async function buildIdeBundle(options = {}) {
     const stageIdeDir = options.stageIdeDir || join(repoRoot, 'dist-stage', 'ide');
     const outFile = join(stageIdeDir, 'extension.js');
     mkdirSync(stageIdeDir, { recursive: true });
-    const compactor = createTemplateCompactorPlugin(repoRoot);
+    const shared = await hostSharedUi(repoRoot, options);
+    const compactor = createTemplateCompactorPlugin(repoRoot, { shared });
 
     const result = await esbuild.build({
-        entryPoints: [join(repoRoot, 'src', 'extension.ts')],
+        // Match the App's explicit entry. The IDE calls the lifecycle hooks,
+        // and test-dist verifies real CLI ingestion via getCachedCliUsageDays.
+        // Source-only test hooks need not be roots of the production graph.
+        stdin: {
+            contents: "export { activate, deactivate, getCachedCliUsageDays } from './src/extension';",
+            resolveDir: repoRoot,
+            sourcefile: 'ide-bundle-entry.ts',
+            loader: 'ts',
+        },
         bundle: true,
         write: false,
         platform: 'node',
@@ -2279,6 +2493,7 @@ export async function buildIdeBundle(options = {}) {
             __ACM_APP_VERSION__: JSON.stringify(version),
         },
         plugins: [
+            ...(shared ? [shared.plugin] : []),
             compactor.plugin,
             createZeroRuntimeDepsPlugin(['vscode', 'node:sqlite'], 'ide-extension'),
         ],
@@ -2306,8 +2521,9 @@ export async function buildIdeBundle(options = {}) {
         legalComments: 'none',
         charset: 'utf8',
     }).code;
-    const buildId = computeBuildId(coreBundle);
-    const finalBundle = `${coreBundle}\nif(typeof module!=="undefined"&&module.exports){module.exports.ACM_BUILD_ID=${JSON.stringify(buildId)};module.exports.ACM_VERSION=${JSON.stringify(version)};}\n`;
+    const suffix = sharedUiSuffix(shared);
+    const buildId = computeBuildId(coreBundle + suffix);
+    const finalBundle = `${coreBundle}\nif(typeof module!=="undefined"&&module.exports){module.exports.ACM_BUILD_ID=${JSON.stringify(buildId)};module.exports.ACM_VERSION=${JSON.stringify(version)};}\n` + suffix;
     writeFileSync(outFile, finalBundle, 'utf8');
 
     const bytes = statSync(outFile).size;
@@ -2349,7 +2565,8 @@ export async function buildAppSidecarBundle(options = {}) {
     const serverShimFile = join(stageAppDir, 'sidecar-server.js');
     const runtimeShimFile = join(stageAppDir, 'sidecar-runtime.js');
     mkdirSync(stageAppDir, { recursive: true });
-    const compactor = createTemplateCompactorPlugin(repoRoot);
+    const shared = await hostSharedUi(repoRoot, options);
+    const compactor = createTemplateCompactorPlugin(repoRoot, { shared });
 
     // Explicit exports (never `import *` / `export *`) so esbuild cleanly tree-shakes
     // unreferenced server/runtime helpers such as createFallbackSidecarProvider.
@@ -2384,6 +2601,7 @@ export async function buildAppSidecarBundle(options = {}) {
             __ACM_APP_VERSION__: JSON.stringify(version),
         },
         plugins: [
+            ...(shared ? [shared.plugin] : []),
             compactor.plugin,
             createZeroRuntimeDepsPlugin(['node:sqlite'], 'app-sidecar', { allowLazyVscodeRequire: true }),
         ],
@@ -2410,7 +2628,7 @@ export async function buildAppSidecarBundle(options = {}) {
         target: 'node20',
         legalComments: 'none',
         charset: 'utf8',
-    }).code;
+    }).code + sharedUiSuffix(shared);
     writeFileSync(bundleFile, bundleContent, 'utf8');
     // A same-version fix in the sidecar entrypoint also requires a host reload.
     const entryHash = computeBuildId(readFileSync(join(repoRoot, 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs')));
@@ -2573,13 +2791,14 @@ export async function buildStatuslineBundle(options = {}) {
 }
 
 export async function buildAllBundles(options = {}) {
-    const client = await buildClientBundles(options);
+    const shared = await buildSharedUi(options.repoRoot || REPO_ROOT);
+    const client = await buildClientBundles({ ...options, shared });
     if (options.clientOnly) {
         return { client, ide: null, app: null, installer: null, statusline: null };
     }
     const [ide, app, installer, statusline] = await Promise.all([
-        buildIdeBundle(options),
-        buildAppSidecarBundle(options),
+        buildIdeBundle({ ...options, shared }),
+        buildAppSidecarBundle({ ...options, shared }),
         buildInstallerBundle(options),
         buildStatuslineBundle(options),
     ]);

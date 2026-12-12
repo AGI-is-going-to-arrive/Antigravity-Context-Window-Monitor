@@ -34,6 +34,8 @@ export interface HostBridgeOptions {
     autoPoll?: boolean;
     /** State storage namespace key for non-VS Code environments. */
     storageKey?: string;
+    /** Stable across SDK nonce rotation. Only a strict flag may use this tab-scoped key. */
+    strictDisplayKey?: string;
     /** Optional initial view mode hint ('aux' | 'sidebar' | 'standalone'). */
     viewMode?: 'aux' | 'sidebar' | 'standalone';
 }
@@ -427,8 +429,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     var root = document.documentElement;
     if (!root) { return null; }
     if (typeof root.getAttribute === 'function') {
-      var attrHint = normalizeThemeHint(root.getAttribute('data-theme'))
-        || normalizeThemeHint(root.getAttribute('data-color-scheme'))
+      var attrHint = normalizeThemeHint(root.getAttribute('data-color-scheme'))
         || normalizeThemeHint(root.getAttribute('data-acm-host-theme'));
       if (attrHint) { return attrHint; }
     }
@@ -512,6 +513,14 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     if (surface === 'vscode') { return; }
     var kind = resolveThemeFromHost();
     if (!kind) { return; }
+    // Host polarity is an input to the appearance controller, including on exit
+    // from high contrast. The controller owns the effective v2 theme and palette.
+    if (document.body && document.body.getAttribute('data-acm-host-theme') !== kind) {
+      document.body.setAttribute('data-acm-host-theme', kind);
+    }
+    if ((document.body && document.body.getAttribute('data-theme-mode'))
+        || (document.documentElement && typeof document.documentElement.getAttribute === 'function'
+          && document.documentElement.getAttribute('data-theme-mode'))) { return; }
     var existingTheme = (document.body && document.body.getAttribute('data-acm-theme'))
       || (document.documentElement && typeof document.documentElement.getAttribute === 'function' && document.documentElement.getAttribute('data-acm-theme'))
       || '';
@@ -616,7 +625,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
       });
       themeObserver.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ['style', 'class', 'data-theme', 'data-color-scheme', 'data-acm-host-theme'],
+        attributeFilter: ['style', 'class', 'data-color-scheme', 'data-acm-host-theme'],
         childList: true
       });
     } catch (_) { /* ignore */ }
@@ -750,24 +759,50 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
   var responseGeneration = 0;
   var lastAppliedGeneration = 0;
   var REMASK_STORAGE_KEY = 'antigravityContextMonitor.pendingRemask.' + STORAGE_KEY + '.' + windowId;
-  function readPendingRemask() {
-    if (nativeVsCodeApi) { return false; }
-    try { return !!(window.sessionStorage && window.sessionStorage.getItem(REMASK_STORAGE_KEY) === '1'); } catch (_) { return false; }
+  var STRICT_DISPLAY_KEY = surface === 'sidecar' ? ${JSON.stringify(options.strictDisplayKey ?? '').replace(/</g, '\\u003c')} : '';
+  function readPrivacyFlag(key) {
+    if (!key || nativeVsCodeApi) { return false; }
+    try { return window.sessionStorage && window.sessionStorage.getItem(key) === '1'; } catch (_) { return false; }
   }
-  function writePendingRemask(active) {
-    if (nativeVsCodeApi) { return; }
+  function writePrivacyFlag(key, active) {
+    if (!key || nativeVsCodeApi) { return; }
     try {
       if (!window.sessionStorage) { return; }
-      if (active) { window.sessionStorage.setItem(REMASK_STORAGE_KEY, '1'); }
-      else { window.sessionStorage.removeItem(REMASK_STORAGE_KEY); }
+      if (active) { window.sessionStorage.setItem(key, '1'); }
+      else { window.sessionStorage.removeItem(key); }
     } catch (_) { /* ignore */ }
   }
-  var persistedPendingRemask = readPendingRemask();
+  var persistedPendingRemask = readPrivacyFlag(STRICT_DISPLAY_KEY) || readPrivacyFlag(REMASK_STORAGE_KEY);
+  var restoringShield = null;
   var privacyGeneration = 0;
   var privacyChangePending = persistedPendingRemask;
   var requestedPrivacyMask = persistedPendingRemask ? true : null;
+  var requestedDisplayPolicy = persistedPendingRemask ? 'strict' : null;
   var privacyRetryTimer = null;
   var privacyRetryAttempts = 0;
+  function matchesPrivacyRequest(snapshot) {
+    if (!snapshot) { return false; }
+    if (typeof requestedPrivacyMask === 'boolean' && snapshot.privacyMasked !== requestedPrivacyMask) { return false; }
+    // A legacy response can acknowledge a remask, but it cannot grant local display.
+    if (requestedDisplayPolicy === 'strict') {
+      return snapshot.displayPolicy === 'strict' || snapshot.displayPolicy === undefined;
+    }
+    return requestedDisplayPolicy !== 'local' || snapshot.displayPolicy === 'local';
+  }
+  function retryPrivacyMask() {
+    var request = { command: 'setPrivacyMask', masked: true };
+    if (requestedDisplayPolicy === 'local') { request.displayPolicy = 'local'; }
+    return sendAction(request, { _isPrivacyRetry: true });
+  }
+  function acknowledgePrivacy() {
+    privacyChangePending = false;
+    privacyRetryAttempts = 0;
+    if (privacyRetryTimer) { clearTimeout(privacyRetryTimer); privacyRetryTimer = null; }
+    writePrivacyFlag(REMASK_STORAGE_KEY, false);
+    writePrivacyFlag(STRICT_DISPLAY_KEY, requestedDisplayPolicy === 'strict');
+    privacyGeneration = ++responseGeneration;
+    lastAppliedGeneration = privacyGeneration;
+  }
   var POLL_FETCH_TIMEOUT_MS = 15000;
   var configuredPollIntervalMs = DEFAULT_POLL_MS;
   var pollIntervalMs = DEFAULT_POLL_MS;
@@ -917,6 +952,12 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
   }
 
   function bridgeFetch(url, opts, clientActive) {
+    if (restoringShield) {
+      return restoringShield.then(function() {
+        if (privacyChangePending) { throw new Error('Privacy confirmation pending'); }
+        return bridgeFetch(url, opts, clientActive);
+      });
+    }
     if (!LAUNCH_NONCE && !launchNonceExchangePromise) {
       var direct = attachSdkSessionToCall(url, opts);
       return rawTransportFetch(direct.url, direct.opts, clientActive);
@@ -1091,6 +1132,8 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
         time: snapshot.time || '',
         snapshot: snapshot,
         privacyMasked: typeof snapshot.privacyMasked === 'boolean' ? snapshot.privacyMasked : undefined,
+        displayPolicy: snapshot.displayPolicy === 'local' ? 'local' : 'strict',
+        displayLocalAvailable: snapshot.displayLocalAvailable === true,
         activeConversationId: snapshot.activeConversationId !== undefined ? snapshot.activeConversationId : null,
         pinnedConversationId: snapshot.pinnedConversationId !== undefined ? snapshot.pinnedConversationId : (pinnedConversationId || null),
         lockToMainAgent: typeof snapshot.lockToMainAgent === 'boolean' ? snapshot.lockToMainAgent : lockToMainAgent,
@@ -1184,7 +1227,8 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
           scheduleFocusRetry();
         }
         if (data.snapshot && resObj && resObj.accepted === true && !pendingFocusEvent && epochCurrent
-            && !privacyChangePending && reqGen >= lastAppliedGeneration && reqGen >= privacyGeneration) {
+            && !privacyChangePending && reqGen >= lastAppliedGeneration && reqGen >= privacyGeneration
+            && (requestedDisplayPolicy !== 'strict' || matchesPrivacyRequest(data.snapshot))) {
           lastAppliedGeneration = reqGen;
           if (data.hash) { lastEtag = String(data.hash); }
           notifySnapshot(data.snapshot, data.hash || '');
@@ -1426,9 +1470,11 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
         // Monotonic generation check: drop out-of-order stale GET responses!
         if (reqGen < privacyGeneration) { return null; }
         if (privacyChangePending) {
-          if (!data || !data.snapshot || data.snapshot.privacyMasked !== requestedPrivacyMask) { return null; }
-          privacyChangePending = false;
-          if (data.snapshot.privacyMasked === true) { writePendingRemask(false); }
+          if (!data || !matchesPrivacyRequest(data.snapshot)) { return null; }
+          acknowledgePrivacy();
+          reqGen = privacyGeneration;
+        } else if (requestedDisplayPolicy === 'strict' && data && data.snapshot && !matchesPrivacyRequest(data.snapshot)) {
+          return null;
         }
         if (reqGen < lastAppliedGeneration) {
           return data;
@@ -1481,7 +1527,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
         var retryDelay = 500 * Math.pow(2, privacyRetryAttempts++);
         privacyRetryTimer = setTimeout(function() {
           privacyRetryTimer = null;
-          void sendAction({ command: 'setPrivacyMask', masked: true }, { _isPrivacyRetry: true });
+          if (actionGen === privacyGeneration && privacyChangePending) { void retryPrivacyMask(); }
         }, retryDelay);
       }
     } else {
@@ -1500,8 +1546,9 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
       return Promise.resolve({ ok: true });
     }
     if (msg.command === 'panelReady') {
+      if (restoringShield) { return restoringShield; }
       if (privacyChangePending && requestedPrivacyMask === true) {
-        return sendAction({ command: 'setPrivacyMask', masked: true }, { _isPrivacyRetry: true });
+        return retryPrivacyMask();
       }
       if (lastReceivedSnapshot && !privacyChangePending) {
         notifySnapshot(lastReceivedSnapshot, lastReceivedHash);
@@ -1547,7 +1594,10 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
       if (!(actionOpts && actionOpts._isPrivacyRetry)) { privacyRetryAttempts = 0; }
       privacyChangePending = true;
       requestedPrivacyMask = typeof msg.masked === 'boolean' ? msg.masked : msg.privacyMasked;
-      if (requestedPrivacyMask === true) { writePendingRemask(true); }
+      requestedDisplayPolicy = msg.displayPolicy === 'local' ? 'local'
+        : (requestedPrivacyMask === true || msg.displayPolicy === 'strict' ? 'strict' : null);
+      if (requestedPrivacyMask === true) { writePrivacyFlag(REMASK_STORAGE_KEY, true); }
+      if (requestedDisplayPolicy === 'strict') { writePrivacyFlag(STRICT_DISPLAY_KEY, true); }
       clearClientCaches();
     }
     if (msg.command === 'setPollingInterval' && typeof msg.value === 'number' && Number.isFinite(msg.value)) {
@@ -1582,22 +1632,23 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
       .then(function(res) { return res.json(); })
       .then(function(data) {
         if (actionGen < privacyGeneration || (privacyChangePending && !privacyAction)) { return { ok: false }; }
-        if (!data || typeof data !== 'object') { return { ok: false }; }
+        if (!data || typeof data !== 'object') {
+          if (privacyAction) { handlePrivacyActionFailure(actionGen); }
+          return { ok: false };
+        }
         if (privacyAction && data.ok) {
-          var confirmedMasked = !!(data.snapshot && data.snapshot.privacyMasked === true);
-          if (requestedPrivacyMask !== true || confirmedMasked) {
-            privacyChangePending = false;
-            privacyRetryAttempts = 0;
-            if (privacyRetryTimer) { clearTimeout(privacyRetryTimer); privacyRetryTimer = null; }
-            writePendingRemask(false);
-            privacyGeneration = ++responseGeneration;
+          if (matchesPrivacyRequest(data.snapshot)) {
+            acknowledgePrivacy();
             actionGen = privacyGeneration;
-            lastAppliedGeneration = actionGen;
           } else {
             handlePrivacyActionFailure(actionGen);
+            return { ok: false };
           }
         } else if (privacyAction && !data.ok) {
           handlePrivacyActionFailure(actionGen);
+          return { ok: false };
+        } else if (requestedDisplayPolicy === 'strict' && data.snapshot && !matchesPrivacyRequest(data.snapshot)) {
+          return { ok: false };
         }
         if (msg.command === 'openFileInAuxPane' && data.ok && typeof msg.uri === 'string'
             && sidecarApi && sidecarApi.ui && typeof sidecarApi.ui.toggleAuxPane === 'function') {
@@ -1670,7 +1721,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
           }
           // Monotonic generation check: suppress stale out-of-order POST repaints & unmasked PII during re-mask!
           if (data.snapshot && actionGen >= lastAppliedGeneration
-              && (!privacyChangePending || data.snapshot.privacyMasked === requestedPrivacyMask)) {
+              && (!privacyChangePending || matchesPrivacyRequest(data.snapshot))) {
             lastAppliedGeneration = actionGen;
             if (data.hash) { lastEtag = String(data.hash); }
             notifySnapshot(data.snapshot, data.hash || '');
@@ -1697,6 +1748,10 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
 
   // Subscribe to host conversation & workspace changes when inside Antigravity App Sidecar
   if (sidecarApi) {
+    // Pair first and reassert strict before the first focus POST or poll can request names.
+    if (STRICT_DISPLAY_KEY && persistedPendingRemask) {
+      restoringShield = retryPrivacyMask().finally(function() { restoringShield = null; });
+    }
     if (lastObservedConversationId) {
       focusRevision += 1;
       pendingFocusEvent = {
@@ -1776,7 +1831,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     } else if (surface !== 'vscode' && AUTO_POLL && !pollPaused) {
       markUserInteraction();
       if (privacyChangePending && requestedPrivacyMask === true && !privacyRetryTimer) {
-        void sendAction({ command: 'setPrivacyMask', masked: true }, { _isPrivacyRetry: true });
+        void retryPrivacyMask();
       }
       if (pendingFocusEvent) { void flushPendingFocusSync(); }
       if (pendingWorkspaceSync !== null) { void flushPendingWorkspaceRegistration(); }

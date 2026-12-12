@@ -7,6 +7,7 @@
 // Sidecar and pure Node tests can render Settings without VS Code.
 
 import { getLanguage, t, tBi, tHtml } from './i18n-core';
+import { PARTITION_VISUAL_META, renderPatternSwatchSvgHtml } from './core/svg-print-patterns';
 import type { ModelConfig } from './models';
 import { parseTooltipDensity } from './tooltip-budget';
 import {
@@ -115,6 +116,7 @@ export interface MonitorDocumentSettings {
     appOnboardingDismissed?: boolean;
     // v1.18.4 optional settings
     showQuotaValue?: boolean;
+    showPanelHoverTooltips?: boolean;
     // v2.0 optional settings
     composerRingSize?: 'compact' | 'normal' | 'large' | 'xlarge';
     themeMode?: 'auto' | 'paper' | 'ink' | 'light' | 'dark';
@@ -213,6 +215,11 @@ export const DEFAULT_MONITOR_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     activityMaxRecentSteps: 100,
     activityMaxArchives: 20,
     showQuotaValue: false,
+    showPanelHoverTooltips: true,
+    themeMode: 'auto',
+    autoThemePair: 'light-dark',
+    a11yPatternOverlay: false,
+    copyRegister: 'plain',
 };
 
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
@@ -335,6 +342,7 @@ export function normalizeMonitorDocumentSettings(
         ...(typeof src.showQuotaValue === 'boolean'
             ? { showQuotaValue: src.showQuotaValue }
             : {}),
+        showPanelHoverTooltips: src.showPanelHoverTooltips !== false,
         ...(src.composerRingSize === 'compact' || src.composerRingSize === 'normal' || src.composerRingSize === 'large' || src.composerRingSize === 'xlarge'
             ? { composerRingSize: src.composerRingSize }
             : {}),
@@ -410,6 +418,11 @@ function readOptionalVsCodeSettings(): Partial<MonitorDocumentSettings> {
             maxRecentSteps: cfg.get<number>('activity.maxRecentSteps', 100),
             maxArchives: cfg.get<number>('activity.maxArchives', 20),
             lockToMainAgent: cfg.get<boolean>('lockToMainAgent', false),
+            showPanelHoverTooltips: cfg.get<boolean>('showPanelHoverTooltips', true),
+            themeMode: cfg.get('themeMode', 'auto'),
+            autoThemePair: cfg.get('autoThemePair', 'light-dark'),
+            a11yPatternOverlay: cfg.get('a11yPatternOverlay', false),
+            copyRegister: cfg.get('copyRegister', 'plain'),
         };
     } catch {
         return {};
@@ -647,19 +660,19 @@ function getDefaultLauncherDisplayPath(platform?: string): string {
 function getDefaultLauncherNote(platform?: string): { en: string; zh: string } {
     if (platform === 'win32') {
         return {
-            en: 'Zero-patch direct .lnk shortcut on localized OneDrive Desktop (%OneDrive%\\桌面 / KnownFolder, survives auto-updates, no CMD flash). Quit any resident Antigravity.exe in the Windows system tray first so --remote-debugging-port=0 is not swallowed; right-click .lnk to Pin to Taskbar.',
-            zh: '零魔改直连 .lnk 快捷方式（适配本地化 OneDrive 桌面 %OneDrive%\\桌面，跨自动更新生效，无黑框闪烁）。启动前请先退出系统托盘常驻的 Antigravity.exe 以免吞掉调试端口参数；支持右键原生「固定到任务栏」。',
+            en: 'Exit Antigravity from the system tray first. You can pin the desktop shortcut to the taskbar.',
+            zh: '请先从系统托盘退出 Antigravity。可右键桌面快捷方式，将它固定到任务栏。',
         };
     }
     if (platform === 'linux') {
         return {
-            en: 'Zero-patch desktop launcher (StartupWMClass=Antigravity & Wayland app_id; auto-detects standard, Snap current/common DevToolsActivePort, Flatpak com.google.Antigravity, and $APPIMAGE with non-killing conflict notice). Pin "Antigravity (CDP)" from your app menu to Dock.',
-            zh: '零魔改桌面入口（配置 StartupWMClass=Antigravity 与 Wayland app_id，兼容标准安装、Snap current/common DevToolsActivePort、Flatpak com.google.Antigravity 与 $APPIMAGE 并提供非强杀冲突提示）。请从应用菜单固定到 Dock。',
+            en: 'The launcher detects standard, Snap, Flatpak and AppImage installs. Flatpak uses com.google.Antigravity and keeps its sandbox permissions. Desktop matching uses StartupWMClass=Antigravity on X11 and app_id=Antigravity on Wayland.',
+            zh: '启动器可识别标准安装、Snap、Flatpak 和 AppImage。Flatpak 使用 com.google.Antigravity，仍受沙箱权限限制。桌面通过 X11 的 StartupWMClass=Antigravity 或 Wayland 的 app_id=Antigravity 关联窗口。',
         };
     }
     return {
-        en: 'Zero-patch launcher saved to /Applications (or ~/Applications if read-only) with Cancel as the default confirmation button — survives auto-updates and waits cleanly through macOS\'s ~5s shutdown after Cmd+Q. Drag it from Finder into your Dock; NEVER right-click the running icon to choose "Keep in Dock".',
-        zh: '零魔改启动器优先写入 /Applications（无写权限时回退 ~/Applications），确认弹窗默认按钮为「取消（Cancel）」，跨自动更新持久生效并自动等待 Cmd+Q 后清理。请从访达拖入程序坞，切勿右键运行中图标选「在程序坞中保留」。',
+        en: 'Drag the launcher from Finder to the Dock. Avoid “Keep in Dock” on the running icon. The confirmation defaults to Cancel.',
+        zh: '从访达将启动器拖入程序坞。请勿在运行中图标上选「在程序坞中保留」。确认框默认选择「取消」。',
     };
 }
 
@@ -679,20 +692,24 @@ function buildCdpLauncherRowHtml(
         : sHtml('cdpLauncherCreateBtnText');
     const revealLabelHtml = sHtml(getRevealLauncherKey(resolvedPlatform));
     const defaultNote = getDefaultLauncherNote(resolvedPlatform);
-    const noteHtml = launcherStatus?.noteEn && launcherStatus?.noteZh
-        ? tBiHtml(launcherStatus.noteEn, launcherStatus.noteZh)
-        : tBiHtml(defaultNote.en, defaultNote.zh);
+    const noteHtml = tBiHtml(launcherStatus?.noteEn?.trim() || defaultNote.en, launcherStatus?.noteZh?.trim() || defaultNote.zh);
+    const launcherNote = `<p class="stg-cdp-launcher-note" id="cdpLauncherNote">${noteHtml}</p>`;
     return `
             <div class="stg-cdp-launcher-box" id="cdpLauncherBox">
                 <div class="stg-cdp-launcher-head">
-                    <span class="stg-cdp-launcher-title">${tBiHtml('Persistent CDP Launcher (Zero-Patch)', '持久化 CDP 启动器（零魔改）')}</span>
+                    <span class="stg-cdp-launcher-title">${tBiHtml('CDP launcher', 'CDP 启动器')}</span>
                     <span class="stg-cdp-launcher-status" id="cdpLauncherStatus" data-launcher-installed="${installed ? 'true' : 'false'}" data-launcher-platform="${esc(resolvedPlatform)}" data-launcher-path="${esc(displayPath)}">${statusBadgeHtml}<code class="stg-cdp-launcher-path">${esc(displayPath)}</code></span>
                 </div>
-                <p class="stg-cdp-launcher-note" id="cdpLauncherNote">${noteHtml}</p>
+                ${resolvedPlatform === 'linux' ? `
+                    <p>${tBiHtml('Pin “Antigravity (CDP)” from the applications menu. The running icon may open the regular app.', '请从应用菜单固定「Antigravity (CDP)」。固定运行中的图标可能会打开普通版。')}</p>
+                    <details class="stg-guide-details" id="settings-linux-launcher" data-state-key="settings-linux-launcher">
+                        <summary>${tBiHtml('Linux packages and desktop integration', 'Linux 安装方式与桌面集成')}</summary>
+                        ${launcherNote}
+                    </details>` : launcherNote}
                 <div class="storage-actions stg-cdp-launcher-actions">
-                    <button type="button" class="action-btn${installed ? '' : ' stg-btn-primary'}" id="cdpSetupLauncherBtn" data-action="setupCdpLauncher"><span>${setupLabelHtml}</span></button>
+                    <button type="button" class="action-btn${installed ? '' : ' stg-btn-primary'}" aria-describedby="cdpLauncherImpact" id="cdpSetupLauncherBtn" data-action="setupCdpLauncher"><span>${setupLabelHtml}</span></button>
                     <button type="button" class="action-btn${installed ? ' stg-btn-primary' : ''}" id="cdpRevealLauncherBtn" data-action="revealCdpLauncher" data-launcher-platform="${esc(resolvedPlatform)}"${installed ? '' : ' hidden'}>${ICON.folder} <span>${revealLabelHtml}</span></button>
-                    <button type="button" class="action-btn" id="cdpRemoveLauncherBtn" data-action="removeCdpLauncher"${installed ? '' : ' hidden'}><span>${tBiHtml('Remove Launcher', '移除启动器')}</span></button>
+                    <button type="button" class="action-btn" aria-describedby="cdpLauncherImpact" id="cdpRemoveLauncherBtn" data-action="removeCdpLauncher"${installed ? '' : ' hidden'}><span>${tBiHtml('Remove Launcher', '移除启动器')}</span></button>
                     <span id="cdpLauncherFeedback" class="threshold-feedback" role="status"></span>
                 </div>
             </div>`;
@@ -722,7 +739,20 @@ export function buildUpdateStatusPillHtml(
     };
     const mkTip = (title: string, body: string, meta?: string) =>
         ` data-popover-key="${tipKey}" data-tip-title="${esc(title)}" data-tip-body="${esc(body)}"${meta ? ` data-tip-meta="${esc(meta)}"` : ''}`;
-    if (updateAvailable && latestTag) {
+    const phase = updateStatus?.status;
+    const showUpgrade = updateAvailable && !!latestTag;
+    const progress = phase === 'checking' ? tBi('Checking…', '正在检查…')
+        : phase === 'applying' ? tBi('Updating files…', '正在更新文件…')
+            : phase === 'applied' || updateStatus?.requiresReload ? tBi('Files updated. Reload pending.', '文件已更新，待重新加载')
+                : '';
+    if (progress && phase !== 'error') {
+        return {
+            updateAvailable: showUpgrade,
+            latestTag,
+            pillHtml: `<span class="stg-status-pill" ${statusAttr(phase === 'checking' || phase === 'applying' ? phase : 'applied')} role="status">${esc(progress)}</span>`,
+        };
+    }
+    if (updateAvailable && latestTag && phase !== 'error') {
         const [bEn, bZh] = STG_SHARED_PAIRS.updateTipBodyAvailableTpl;
         const tip = mkTip(
             sBi('updateTipTitleAvailable'),
@@ -739,12 +769,12 @@ export function buildUpdateStatusPillHtml(
         const errDetail = updateStatus.error?.trim() || sBi('updateTipBodyErrorFallback');
         const tip = mkTip(sBi('updateTipTitleError'), errDetail, sBi('updateTipMetaError'));
         return {
-            updateAvailable: false,
+            updateAvailable: showUpgrade,
             latestTag,
             pillHtml: `<span class="stg-status-pill is-error" ${statusAttr('error')}${tip}>${sHtml('checkFailedText')}</span>`,
         };
     }
-    if (updateStatus?.status === 'up_to_date' || updateStatus?.status === 'not_modified' || (updateStatus?.checkedAt && !updateAvailable)) {
+    if (phase === 'up_to_date' || phase === 'not_modified') {
         const tip = mkTip(sBi('updateTipTitleOk'), sBi('updateTipBodyOk'));
         return {
             updateAvailable: false,
@@ -756,7 +786,7 @@ export function buildUpdateStatusPillHtml(
     return {
         updateAvailable: false,
         latestTag,
-        pillHtml: `<span class="stg-status-pill" ${statusAttr('idle')}${tip}>${isAbout ? sHtml('aboutReadyText') : fillVer('currentVerPillTpl', curTag)}</span>`,
+        pillHtml: `<span class="stg-status-pill" ${statusAttr('idle')}${tip}>${phase === 'throttled' ? tBiHtml('Check deferred', '暂缓检查') : tBiHtml('Updates not checked', '尚未检查更新')}</span>`,
     };
 }
 
@@ -777,11 +807,13 @@ function buildGlobalRulesCardHtml(
     const displayPath = privacyMasked ? maskedPath : (gr.path || maskedPath);
     const safeBytes = typeof gr.sizeBytes === 'number' && Number.isFinite(gr.sizeBytes) && gr.sizeBytes >= 0 ? gr.sizeBytes : 0;
     const estTok = Math.ceil(safeBytes / 3.4);
-    const sizeLabel = `${formatFileSize(safeBytes)} (~${estTok.toLocaleString()} tok)`;
+    const sizeLabel = grInput && !hasErr && ex && Number.isFinite(gr.sizeBytes) && gr.sizeBytes >= 0
+        ? `${formatFileSize(safeBytes)} (~${estTok.toLocaleString()} tok)` : '—';
     const stateClass = ex && !tooLarge && !hasErr ? 'is-ready' : 'is-missing';
-    const stateLabelHtml = hasErr ? sHtml('grInvalidPathText')
-        : tooLarge ? sHtml('grTooLargePillText')
-            : ex ? tBiHtml('Ready', '已存在') : sHtml('grMissingText');
+    const stateLabelHtml = !grInput ? tBiHtml('Not checked', '尚未核对')
+        : hasErr ? sHtml('grInvalidPathText')
+            : tooLarge ? sHtml('grTooLargePillText')
+                : ex ? tBiHtml('Not loaded', '尚未加载') : tBiHtml('New file on save', '保存时新建文件');
     const loadPrimary = ex && !tooLarge && !hasErr;
     const editorAttrs = (tooLarge || hasErr) ? ' disabled' : (ex ? ' readonly' : '');
     const ph = gr.error === 'SYMLINK_ESCAPE' ? sBi('grSymlinkErrorText')
@@ -809,27 +841,27 @@ function buildGlobalRulesCardHtml(
 
     return `<details class="stg-card stg-group" id="globalRulesCard" data-settings-group="global-rules" data-accent="rules" data-gr-loaded="${loaded}" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}" data-gr-max-bytes="${GLOBAL_RULES_MAX_BYTES}" data-gr-dirty-guard="4s" data-gr-blank-guard="true" data-gr-mtime-guard="true"${mtimeAttr}${shaAttr}>
         <summary class="stg-header"><span class="stg-header-icon">${ICON.file}</span><span class="stg-group-label">${tBiHtml('Antigravity Global Rules', 'Antigravity 全局规则')}</span></summary>
-        <span class="storage-path-state ${stateClass}" id="globalRulesState" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}"${hasErr ? ` data-gr-error="${esc(gr.error!)}"` : ''}><span>${stateLabelHtml}</span></span>
-        <p class="raw-desc">${tBiHtml('Edits one user-global file, preferring ~/.gemini/config/ over ~/.gemini/ and AGENTS.md over GEMINI.md within each directory.', '编辑一个用户全局规则文件：优先选择 ~/.gemini/config/，其次为 ~/.gemini/。同一目录中优先选择 AGENTS.md，其次为 GEMINI.md。')}</p>
+        <span class="storage-path-state ${stateClass}" id="globalRulesState" role="status" data-gr-exists="${ex}" data-gr-too-large="${tooLarge}"${hasErr ? ` data-gr-error="${esc(gr.error!)}"` : ''}><span>${stateLabelHtml}</span></span>
+        <p class="raw-desc">${tBiHtml('Edits affect all workspaces. Check the path first. A reload or file change can discard your draft.', '保存会影响所有工作区。请先核对路径。重新加载或切换文件可能丢失草稿。')}</p>
         <div class="stg-field" style="margin-bottom:8px">
-            <label for="globalRulesPathSelect">${tBiHtml('Target rules file (single file at a time)', '选择目标规则文件（每次处理单个文件）')}</label>
-            <select id="globalRulesPathSelect" class="stg-select" aria-label="${esc(tBi('Select global rules file path', '选择全局规则文件路径'))}">${pathOptionsHtml}</select>
+            <label for="globalRulesPathSelect">${tBiHtml('Rules file (one at a time)', '选择规则文件（一次一个）')}</label>
+            <select id="globalRulesPathSelect" class="stg-select" aria-describedby="globalRulesPathText">${pathOptionsHtml}</select>
         </div>
         <div class="storage-path-box"><code class="storage-path-text" id="globalRulesPathText" data-masked-path="${esc(maskedPath)}">${esc(displayPath)}</code></div>
         <div class="storage-actions stg-globalrules-actions">
             <button type="button" class="action-btn${loadPrimary ? ' stg-btn-primary' : ''}" id="globalRulesReloadBtn" data-action="readGlobalRulesFile">${ICON.refresh} <span>${loadPrimary ? sHtml('grLoadEditBtnText') : sHtml('grReloadBtnText')}</span></button>
             <button type="button" class="action-btn" id="globalRulesOpenBtn" data-action="openGlobalRulesFile">${ICON.file} <span>${tBiHtml('Open File', '打开文件')}</span></button>
             <button type="button" class="action-btn" id="globalRulesRevealBtn" data-action="revealGlobalRulesFile">${ICON.folder} <span>${tBiHtml('Reveal', '定位文件')}</span></button>
-            <button type="button" class="action-btn${loaded ? ' stg-btn-primary' : ''}" id="globalRulesSaveBtn" data-action="saveGlobalRulesFile"${loaded ? '' : ' disabled aria-disabled="true" data-gr-save-locked="true"'}><span>${tBiHtml('Save', '保存')}</span></button>
+            <button type="button" class="action-btn${loaded ? ' stg-btn-primary' : ''}" aria-describedby="globalRulesGuardNotice globalRulesPathText" id="globalRulesSaveBtn" data-action="saveGlobalRulesFile"${loaded ? '' : ' disabled aria-disabled="true" data-gr-save-locked="true"'}><span>${tBiHtml('Save', '保存')}</span></button>
             <span id="globalRulesFeedback" class="threshold-feedback" role="status"></span>
         </div>
-        <textarea id="globalRulesEditor" class="stg-globalrules-editor" rows="8" spellcheck="false" aria-label="${esc(tBi('Antigravity Global Rules', 'Antigravity 全局规则'))}" placeholder="${esc(ph)}"${editorAttrs}></textarea>
-        <p class="stg-hint-note" id="globalRulesGuardNotice" role="status">${tBiHtml('Check selected path before saving; saves verify on-disk mtime/revision, Blank-Save Guard prevents accidental empty wipes, and 4s pulses never clobber unsaved drafts.', '保存前请核对上方路径；保存时自动校验磁盘 mtime 冲突与空内容二次确认保护，4 秒轮询刷新不会覆盖未保存草稿。')}</p>
+        <textarea aria-describedby="globalRulesState globalRulesGuardNotice" id="globalRulesEditor" class="stg-globalrules-editor" rows="8" spellcheck="false" aria-label="${esc(tBi('Antigravity Global Rules', 'Antigravity 全局规则'))}" placeholder="${esc(ph)}"${editorAttrs}></textarea>
+        <p class="stg-hint-note" id="globalRulesGuardNotice" role="status">${tBiHtml('Load existing rules before editing. If the file changed elsewhere, review it again before saving. Clearing it requires confirmation.', '已有文件需先加载。文件在别处改过时，请重新核对后再保存。清空内容需要确认。')}</p>
         <div class="storage-stat-grid">
             <div class="storage-stat"><span class="storage-stat-val" id="globalRulesSizeVal">${esc(sizeLabel)}</span><span class="storage-stat-label">${tBiHtml('File Size (UTF-8)', '文件大小 (UTF-8)')}</span></div>
             <div class="storage-stat"><span class="storage-stat-val">${tBiHtml('All workspaces', '全部工作区')}</span><span class="storage-stat-label">${tBiHtml('Scope', '范围')}</span></div>
         </div>
-        <p class="stg-hint-note">${tBiHtml('On-demand load · 200 KiB cap · symlink-safe · idea by @gitstq.', '按需读取 · 200 KiB 上限 · 防符号链接越界 · 灵感来自 @gitstq。')}</p>
+        <p class="stg-hint-note">${tBiHtml('Up to 200 KiB. Symbolic links are blocked. Suggested by @gitstq.', '最多 200 KiB，不接受符号链接。建议来自 @gitstq。')}</p>
     </details>`;
 }
 
@@ -871,6 +903,7 @@ export function buildSettingsContent(
     const ideShowNativeHudBar = resolved.ideShowNativeHudBar ?? (isAppSidecar ? false : (resolved.showNativeHudBar ?? false));
     const activeSurfaceHudEnabled = isAppSidecar ? appShowNativeHudBar : ideShowNativeHudBar;
     const nativeHudAutoHideOnOverview = resolved.nativeHudAutoHideOnOverview ?? true;
+    const showPanelHoverTooltips = resolved.showPanelHoverTooltips !== false;
     const languagePreference = resolved.languagePreference ?? 'auto';
     const contextPctBasis: ContextDisplayBasis = resolved.contextPctBasis === 'native' ? 'native' : 'compaction';
     const speedMetricMode: SpeedDisplayMode = resolved.speedMetricMode === 'e2e' ? 'e2e' : 'decode';
@@ -883,9 +916,10 @@ export function buildSettingsContent(
     const cdpOverlayFontSize = resolved.cdpOverlayFontSize ?? 'normal';
     const composerRingSize: ComposerRingSizePreset = resolved.composerRingSize ?? 'normal';
     const themeMode = resolved.themeMode ?? 'auto';
-    const autoThemePair = resolved.autoThemePair ?? 'paper-ink';
+    const autoThemePair = resolved.autoThemePair ?? 'light-dark';
     const a11yPatternOverlay = Boolean(resolved.a11yPatternOverlay);
     const copyRegister = resolved.copyRegister ?? 'plain';
+    const technical = copyRegister === 'technical';
     const cdpOverlayHighContrast = !!resolved.cdpOverlayHighContrast;
     const appOnboardingDismissed = Boolean(resolved.appOnboardingDismissed);
     const privacyMasked = options?.privacyMasked !== false;
@@ -917,7 +951,11 @@ export function buildSettingsContent(
     const tabScrollHintEnabled = panelPrefs?.showTabScrollHint ?? true;
     const showScrollbar = panelPrefs?.showScrollbar ?? false;
     const showEndOfContent = panelPrefs?.showEndOfContent ?? true;
-    const stateFileSizeLabel = storage ? formatFileSize(storage.stateFileSizeBytes) : '0 B';
+    const unknown = tBi('Unknown', '未知');
+    const stateBytes = storage?.stateFileExists && Number.isFinite(storage.stateFileSizeBytes) && storage.stateFileSizeBytes >= 0
+        ? storage.stateFileSizeBytes : null;
+    const stateFileSizeLabel = storage?.stateFileExists === false ? tBi('No file', '文件不存在')
+        : stateBytes === null ? unknown : formatFileSize(stateBytes);
     const ideOnlyDisabledAttr = isAppSidecar ? ' disabled aria-disabled="true"' : '';
 
     // ── Shared Rich-Tip Attributes ──
@@ -952,6 +990,13 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
     const calRetentionTip = stgTip.calRetention;
     const maxRecentStepsTip = stgTip.maxRecentSteps;
     const maxArchivesTip = stgTip.maxArchives;
+    const panelHoverTipsTip = stgRichTipAttrs(
+        'settings-tip-panel-hover-tooltips',
+        t('settings.showPanelHoverTooltips', 'en'),
+        t('settings.showPanelHoverTooltips', 'zh'),
+        t('settings.showPanelHoverTooltipsHint', 'en'),
+        t('settings.showPanelHoverTooltipsHint', 'zh'),
+    );
     const renderToggleRow = (id: string, checked: boolean, labelHtml: string, inputAttrs = '', labelAttrs = ''): string =>
         `<label class="toggle-row"${labelAttrs}><input type="checkbox" id="${id}" class="toggle-cb"${inputAttrs}${checked ? ' checked' : ''} /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>${labelHtml}</span></label>`;
     const renderSelectField = (
@@ -961,7 +1006,8 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
         labelHtml: string,
         opts: ReadonlyArray<readonly [string, string]>,
         selected: string,
-    ): string => `<div class="stg-field"><label for="${id}">${labelHtml}</label><select id="${id}" class="stg-select" data-app-setting="${settingKey}" data-feedback-id="${feedbackId}">${opts.map(([v, txt]) => `<option value="${v}"${selected === v ? ' selected' : ''}>${esc(txt)}</option>`).join('')}</select></div>`;
+        fieldAttrs = '',
+    ): string => `<div class="stg-field"${fieldAttrs}><label for="${id}">${labelHtml}</label><select id="${id}" class="stg-select" data-app-setting="${settingKey}" data-feedback-id="${feedbackId}">${opts.map(([v, txt]) => `<option value="${v}"${selected === v ? ' selected' : ''}>${esc(txt)}</option>`).join('')}</select></div>`;
 
     const renderNumSpinner = (
         id: string,
@@ -983,77 +1029,86 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
     }).join('');
 
     const zoomPresetButtons = [80, 90, 100, 110, 120, 130]
-        .map(pct => `<button type="button" class="preset-btn zoom-preset${resolvedZoom === pct ? ' is-active' : ''}" data-zoom="${pct}">${pct}%</button>`)
+        .map(pct => `<button type="button" class="preset-btn zoom-preset${resolvedZoom === pct ? ' is-active' : ''}" data-zoom="${pct}" aria-pressed="${resolvedZoom === pct}">${pct}%</button>`)
         .join('\n                    ');
 
     const statusBarTitleHtml = isAppSidecar
         ? tBiHtml('Antigravity IDE Status Bar', 'Antigravity IDE 状态栏')
-        : tBiHtml('Status Bar Display', '状态栏显示');
-    const statusBarDescHtml = isAppSidecar
-        ? tBiHtml(
-            'These status bar toggles apply to the Antigravity IDE extension.',
-            '以下状态栏开关仅对 Antigravity IDE 扩展生效。',
-        )
-        : tBiHtml(
-            'Toggle which elements appear in the status bar.',
-            '控制状态栏显示哪些元素。',
-        );
+        : tBiHtml('IDE status bar', 'IDE 状态栏');
+    const statusBarOption = (id: string, checked: boolean, label: string, format: string, tip = '') =>
+        renderToggleRow(id, checked,
+            `<span id="${id}Label">${label}</span><code>${esc(format)}</code>`,
+            `${ideOnlyDisabledAttr} aria-labelledby="${id}Label"`, tip);
+    const showUsed = quotaDirectionMode === 'used';
 
     // ── Group 1: Display & Language ──
+    const patternPreview = (['skills', 'rules', 'thinking'] as const).map(key => {
+        const meta = PARTITION_VISUAL_META[key];
+        return `<span data-partition-key="${key}">${renderPatternSwatchSvgHtml({
+            patternId: meta.patternId, fallbackFill: meta.colorVar, usePattern: a11yPatternOverlay, widthPx: 18, heightPx: 14,
+        })}</span>`;
+    }).join(' ');
     const group1DisplayLanguage = `
-        <details class="stg-card stg-group" id="settingsGroupDisplay" data-settings-group="display-language" data-accent="display">
+        <details class="stg-card stg-group" id="settingsGroupDisplay" data-settings-group="display-language" data-accent="display" open>
             <summary class="stg-header">
                 <span class="stg-header-icon">${ICON.zoom}</span>
-                <span class="stg-group-label">${tHtml('settings.group.general')}</span>
+                <span class="stg-group-label">${tBiHtml('Appearance & Language', '外观与语言')}</span>
             </summary>
             <div class="stg-form-grid">
+                ${renderSelectField('themeModeSelect', 'themeMode', 'languagePreferenceFeedback', tBiHtml('Theme', '主题'), [
+                    ['auto', tBi('Follow Antigravity', '跟随 Antigravity')],
+                    ['light', tBi('Light', '浅色')],
+                    ['dark', tBi('Dark', '深色')],
+                    ['paper', tBi('Paper · Warm light', '宣纸 · 暖白')],
+                    ['ink', tBi('Ink · Warm dark', '松烟 · 暖黑')],
+                ], themeMode)}
+                ${renderSelectField('autoThemePairSelect', 'autoThemePair', 'languagePreferenceFeedback', tBiHtml('Light and dark pair', '跟随时切换主题'), [
+                    ['light-dark', tBi('Light / Dark', '浅色 / 深色')],
+                    ['paper-ink', tBi('Paper / Ink', '宣纸 / 松烟')],
+                ], autoThemePair, ' id="autoThemePairField"' + (themeMode === 'auto' ? '' : ' hidden'))}
                 <div class="stg-field">
                     <label for="languagePreferenceSelect">${tHtml('settings.languagePreference')}</label>
                     <select id="languagePreferenceSelect" class="stg-select" data-app-setting="languagePreference" data-feedback-id="languagePreferenceFeedback">
-                        <option value="auto"${languagePreference === 'auto' ? ' selected' : ''}>${esc(tBi('Auto (Follow System)', '自动（跟随系统）'))}</option>
+                        <option value="auto"${languagePreference === 'auto' ? ' selected' : ''}>${esc(tBi('Auto', '自动'))}</option>
                         <option value="en"${languagePreference === 'en' ? ' selected' : ''}>English</option>
                         <option value="zh"${languagePreference === 'zh' ? ' selected' : ''}>简体中文</option>
-                        <option value="both"${languagePreference === 'both' ? ' selected' : ''}>${esc(tBi('Bilingual (EN + ZH)', '中英双语'))}</option>
+                        <option value="both"${languagePreference === 'both' ? ' selected' : ''}>${esc(tBi('Bilingual', '中英双语'))}</option>
                     </select>
                 </div>
-                ${renderSelectField('themeModeSelect', 'themeMode', 'languagePreferenceFeedback', tBiHtml('Theme (8-State + Host HC Priority)', '主题模式（8 态含系统高对比优先）'), [
-                    ['auto', tBi('Auto (Follow Host / OS)', '自动（跟随宿主 / 系统）')],
-                    ['paper', tBi('SANROK Paper (Warm)', '宣纸（Paper 暖白）')],
-                    ['ink', tBi('SANROK Ink (Warm Dark)', '松烟（Ink 暖暗）')],
-                    ['light', tBi('Studio Light', '标准亮色（Light）')],
-                    ['dark', tBi('Studio Dark', '标准暗色（Dark）')],
-                ], themeMode)}
-                ${renderSelectField('autoThemePairSelect', 'autoThemePair', 'languagePreferenceFeedback', tBiHtml('Auto Theme Pair', '自动成对主题方案'), [
-                    ['paper-ink', tBi('Paper ↔ Ink', '宣纸 ↔ 松烟')],
-                    ['light-dark', tBi('Light ↔ Dark', '亮色 ↔ 暗色')],
-                ], autoThemePair)}
-                ${renderSelectField('copyRegisterSelect', 'copyRegister', 'languagePreferenceFeedback', tBiHtml('Wording Register', '文案语体风格'), [
-                    ['plain', tBi('Plain (Everyday)', '通俗直白')],
-                    ['technical', tBi('Technical (Developer)', '开发者术语')],
+                ${renderSelectField('copyRegisterSelect', 'copyRegister', 'languagePreferenceFeedback', tBiHtml('Wording', '指标用语'), [
+                    ['plain', tBi('Plain language', '通俗表达')],
+                    ['technical', tBi('Technical terms', '专业术语')],
                 ], copyRegister)}
             </div>
+            <p class="stg-hint-note" id="panelHighContrastNote" role="status" hidden>${tBiHtml('High contrast is active. Your theme will return when you turn it off.', '已启用高对比度。关闭后会恢复所选主题。')}</p>
+            <p class="stg-hint-note" aria-live="polite">
+                <span data-register-example="plain"${technical ? ' hidden' : ''}>${tBiHtml('Labels explain what the numbers mean.', '用日常说法解释指标。')}</span>
+                <span data-register-example="technical"${technical ? '' : ' hidden'}>${tBiHtml('Shows technical terms and units.', '显示专业术语和单位。')}</span>
+                ${tHtml('settings.narrowCompactNote')}
+            </p>
             <div class="toggle-group" style="margin-top:8px">
-                ${renderToggleRow('toggleA11yPatternOverlay', a11yPatternOverlay, tBiHtml('Colorblind-safe SVG pattern overlay (+CB, orthogonal to all 8 theme states)', '色觉友好正交几何纹理（+CB，可叠加任意 8 态主题）'), ' data-app-setting="a11yPatternOverlay" data-feedback-id="languagePreferenceFeedback"')}
+                ${renderToggleRow('toggleA11yPatternOverlay', a11yPatternOverlay, `${tBiHtml('Add chart patterns', '用纹理区分图表类别')} <span aria-hidden="true">${patternPreview}</span>`, ' data-app-setting="a11yPatternOverlay" data-feedback-id="languagePreferenceFeedback"')}
             </div>
-            <p class="stg-hint-note">${tHtml('settings.narrowCompactNote')}</p>
 
             <div class="stg-divider"></div>
 
             <div class="toggle-group">
                 ${renderToggleRow('toggleNativeHudBar', activeSurfaceHudEnabled, isAppSidecar ? tHtml('settings.hudApp') : tHtml('settings.hudIde'), ` data-app-setting="${isAppSidecar ? 'appShowNativeHudBar' : 'ideShowNativeHudBar'}" data-feedback-id="languagePreferenceFeedback"`, nativeHudTip)}
                 ${renderToggleRow(isAppSidecar ? 'toggleIdeNativeHudBar' : 'toggleAppNativeHudBar', isAppSidecar ? ideShowNativeHudBar : appShowNativeHudBar, isAppSidecar ? tHtml('settings.hudIde') : tHtml('settings.hudApp'), ` data-app-setting="${isAppSidecar ? 'ideShowNativeHudBar' : 'appShowNativeHudBar'}" data-feedback-id="languagePreferenceFeedback"`)}
-                ${renderToggleRow('toggleNativeHudAutoHide', nativeHudAutoHideOnOverview, `${tHtml('settings.hudAutoHideOverview')} (${tBiHtml('uncheck to Always Show', '取消勾选以始终显示')})`, ' data-app-setting="nativeHudAutoHideOnOverview" data-feedback-id="languagePreferenceFeedback"')}
+                ${renderToggleRow('toggleNativeHudAutoHide', nativeHudAutoHideOnOverview, tHtml('settings.hudAutoHideOverview'), ' data-app-setting="nativeHudAutoHideOnOverview" data-feedback-id="languagePreferenceFeedback"')}
+                ${renderToggleRow('togglePanelHoverTooltips', showPanelHoverTooltips, tHtml('settings.showPanelHoverTooltips'), ' data-app-setting="showPanelHoverTooltips" aria-describedby="panelHoverTooltipsHint" data-feedback-id="languagePreferenceFeedback"', panelHoverTipsTip)}
                 <span id="languagePreferenceFeedback" class="threshold-feedback" role="status"></span>
             </div>
+            <p class="stg-hint-note" id="panelHoverTooltipsHint">${tHtml('settings.showPanelHoverTooltipsHint')}</p>
 
             <div class="stg-divider"></div>
 
             <div class="setting-row">
-                <label for="zoomRange">${tBiHtml('Interface Zoom', '界面缩放')}</label>
+                <label for="zoomRange">${tBiHtml('Zoom (60–150%)', '缩放（60–150%）')}</label>
                 <div class="zoom-control">
                     <div class="zoom-presets">${zoomPresetButtons}</div>
                     <div class="zoom-slider-row">
-                        <input type="range" id="zoomRange" class="zoom-range" aria-label="${esc(tBi('Interface zoom', '界面缩放'))}" min="60" max="150" step="5" value="${resolvedZoom}" />
+                        <input type="range" id="zoomRange" class="zoom-range" aria-label="${esc(tBi('Zoom (60–150%)', '缩放（60–150%）'))}" min="60" max="150" step="5" value="${resolvedZoom}" />
                         <span class="zoom-value" id="zoomValue">${resolvedZoom}%</span>
                     </div>
                 </div>
@@ -1065,7 +1120,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
             </div>
 
             <div class="storage-actions" style="margin-top:8px">
-                <button type="button" class="action-btn" id="restoreTabScrollHint"${stgTip.panelTips}>${ICON.refresh} <span>${tBiHtml('Show Hint Now', '立即显示一次提示')}</span></button>
+                <button type="button" class="action-btn" id="restoreTabScrollHint"${stgTip.panelTips}>${ICON.refresh} <span>${tBiHtml('Show tab scroll hint', '显示标签滚动提示')}</span></button>
                 <span class="storage-path-state ${tabScrollHintEnabled ? 'is-ready' : 'is-missing'}" id="tabHintState"><span>${tabScrollHintEnabled ? sHtml('tabHintEnabledText') : sHtml('tabHintDisabledText')}</span></span>
                 <span id="panelHintFeedback" class="threshold-feedback" role="status"></span>
             </div>
@@ -1079,18 +1134,21 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     ${isAppSidecar ? `<span class="stg-ide-only-badge">${tBiHtml('IDE Only', '仅 IDE')}</span>` : ''}
                 </summary>
                 <div class="stg-card-details-body">
-                    <p class="raw-desc">${statusBarDescHtml}</p>
-                    <div class="toggle-group">
-                        ${renderToggleRow('toggleContext', showContext, `${tBiHtml('Context usage', '上下文用量')} <code>45k/1M</code>`, ideOnlyDisabledAttr)}
-                        ${renderToggleRow('toggleQuota', showQuota, `${tBiHtml('Quota remaining', '剩余配额')} <code>85%</code>`, ideOnlyDisabledAttr)}
-                        ${renderToggleRow('toggleCountdown', showResetCountdown, `${tBiHtml('Reset countdown', '重置倒计时')} <code>4h32m</code>`, ideOnlyDisabledAttr)}
-                        ${renderToggleRow('toggleAiCredits', showAiCredits, `${tBiHtml('AI Credits balance', 'AI 积分余额')} <code>14,701</code>`, ideOnlyDisabledAttr)}
-                        ${renderToggleRow('toggleSpeed', showSpeed, `${tBiHtml('Generation speed', '生成速度')} <code>64 tok/s</code>`, ideOnlyDisabledAttr)}
-                        ${renderToggleRow('toggleCacheHit', showCacheHit, `${tBiHtml('Prompt cache hit rate', '提示词缓存命中率')} <code>Cache 84%</code>`, ideOnlyDisabledAttr, stgTip.cacheHit)}
-                        ${renderToggleRow('toggleSessionCost', showSessionCost, `${tBiHtml('Session cost', '当前会话费用')} <code>$0.27</code>`, ideOnlyDisabledAttr)}
+                    <p class="raw-desc" id="statusBarFormatNote">
+                        ${isAppSidecar ? tBiHtml('Change these options in the IDE extension.', '请在 IDE 扩展中更改以下选项。') : ''}
+                        ${tBiHtml('Format preview only. Live values, units and currency may differ.', '数字仅演示显示格式，实际读数、单位和币种可能不同。')}
+                    </p>
+                    <div class="toggle-group" role="group" aria-describedby="statusBarFormatNote">
+                        ${statusBarOption('toggleContext', showContext, tBiHtml('Context usage', '上下文用量'), '45k/1M')}
+                        ${statusBarOption('toggleQuota', showQuota, tHtml(showUsed ? 'quota.directionUsed' : 'quota.directionRemaining'), showUsed ? '15%' : '85%')}
+                        ${statusBarOption('toggleCountdown', showResetCountdown, tBiHtml('Reset countdown', '重置倒计时'), '4h32m')}
+                        ${statusBarOption('toggleAiCredits', showAiCredits, tBiHtml('AI Credits balance', 'AI 积分余额'), '14,701')}
+                        ${statusBarOption('toggleSpeed', showSpeed, tBiHtml('Generation speed', '生成速度'), speedMetricMode === 'e2e' ? '64 tok/s E2E' : '64 tok/s')}
+                        ${statusBarOption('toggleCacheHit', showCacheHit, technical ? tBiHtml('Prompt cache hit rate', '提示词缓存命中率') : tBiHtml('Input reuse', '输入中已复用的比例'), 'Cache 84%', stgTip.cacheHit)}
+                        ${statusBarOption('toggleSessionCost', showSessionCost, tBiHtml('Session cost estimate', '会话估算费用'), '$0.27')}
                     </div>
                     <label class="stg-select-row" for="statusTooltipDensity"${stgTip.hoverDensity}>
-                        <span>${tBiHtml('Hover density', '悬停摘要密度')}</span>
+                        <span>${tBiHtml('Status bar tip detail', '状态栏提示详略')}</span>
                         <select id="statusTooltipDensity"${ideOnlyDisabledAttr}>
                             <option value="auto"${tooltipDensity === 'auto' ? ' selected' : ''}>${esc(tBi('Automatic', '自动'))}</option>
                             <option value="compact"${tooltipDensity === 'compact' ? ' selected' : ''}>${esc(tBi('Compact', '精简'))}</option>
@@ -1109,53 +1167,63 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                 <span class="stg-group-label">${tHtml('settings.group.telemetry')}</span>
             </summary>
             <div class="stg-form-grid">
-                ${renderSelectField('contextPctBasisSelect', 'contextPctBasis', 'telemetryMetricsFeedback', tBiHtml('Context % Basis', '上下文百分比基准'), [['compaction', tBi('Compaction Limit', '自动压缩上限')], ['native', tBi('Native Window Limit', '原生窗口上限')]], contextPctBasis)}
-                ${renderSelectField('speedMetricModeSelect', 'speedMetricMode', 'telemetryMetricsFeedback', tBiHtml('Speed Mode', '速度指标口径'), [['decode', tBi('Decode Speed', '生成解码速度')], ['e2e', tBi('Model-Call E2E', '模型调用 E2E 速度')]], speedMetricMode)}
-                ${renderSelectField('quotaWindowModeSelect', 'quotaWindowMode', 'telemetryMetricsFeedback', tBiHtml('Quota Window', '配额窗口'), [['5h', t('quota.window5h')], ['7d', t('quota.window7d')], ['tightest', t('quota.windowTightest')]], quotaWindowMode)}
-                ${renderSelectField('quotaDirectionModeSelect', 'quotaDirectionMode', 'telemetryMetricsFeedback', tBiHtml('Quota Direction', '配额显示方向'), [['remaining', tBi('Remaining %', '剩余配额 %')], ['used', tBi('Used %', '已用配额 %')]], quotaDirectionMode)}
+                ${renderSelectField('contextPctBasisSelect', 'contextPctBasis', 'telemetryMetricsFeedback', tBiHtml('Context compared with', '占用比例按什么算'), [
+                    ['compaction', technical ? t('context.basisCompaction') : tBi('Auto-summary guide', '自动整理参考线')],
+                    ['native', technical ? t('context.basisNative') : tBi('Model capacity', '模型总容量')],
+                ], contextPctBasis)}
+                ${renderSelectField('speedMetricModeSelect', 'speedMetricMode', 'telemetryMetricsFeedback', tBiHtml('Speed calculation', '速度按什么算'), [
+                    ['decode', technical ? t('speed.decode') : tBi('Output only', '只计输出时间')],
+                    ['e2e', technical ? t('speed.e2eModelCall') : tBi('Include initial wait', '含首次输出等待')],
+                ], speedMetricMode)}
+                ${renderSelectField('quotaWindowModeSelect', 'quotaWindowMode', 'telemetryMetricsFeedback', tBiHtml('Quota period', '配额周期'), [
+                    ['5h', tBi('5 hours', '5 小时')], ['7d', tBi('Weekly', '每周')],
+                    ['tightest', tBi('Less remaining', '按剩余较少的一项')],
+                ], quotaWindowMode)}
+                ${renderSelectField('quotaDirectionModeSelect', 'quotaDirectionMode', 'telemetryMetricsFeedback', tBiHtml('Show quota as', '配额显示'), [['remaining', tBi('Remaining %', '剩余配额 %')], ['used', tBi('Used %', '已用配额 %')]], quotaDirectionMode)}
             </div>
             <div class="toggle-group" style="margin-top:8px">
-                ${renderToggleRow('toggleShowQuotaValue', showQuotaValue, tHtml('settings.showQuotaValue'), ' data-app-setting="showQuotaValue" data-feedback-id="telemetryMetricsFeedback"', stgRichTipAttrs('settings-tip-show-quota-value', t('settings.showQuotaValue', 'en'), t('settings.showQuotaValue', 'zh'), t('settings.showQuotaValueHint', 'en'), t('settings.showQuotaValueHint', 'zh')))}
+                ${renderToggleRow('toggleShowQuotaValue', showQuotaValue, tHtml('settings.showQuotaValue'), ' data-app-setting="showQuotaValue" aria-describedby="quotaValueHint" data-feedback-id="telemetryMetricsFeedback"', stgRichTipAttrs('settings-tip-show-quota-value', t('settings.showQuotaValue', 'en'), t('settings.showQuotaValue', 'zh'), t('settings.showQuotaValueHint', 'en'), t('settings.showQuotaValueHint', 'zh')))}
             </div>
-            <p class="stg-hint-note">${tHtml('settings.showQuotaValueHint')}</p>
+            <p class="stg-hint-note" id="quotaValueHint">${tHtml('settings.showQuotaValueHint')}</p>
+            <p class="stg-hint-note">${tBiHtml('Display settings leave your model and both quota limits unchanged. Speeds exclude tool time.', '显示设置不改变模型或两项配额。速度计算不含工具执行时间。')}</p>
             <span id="telemetryMetricsFeedback" class="threshold-feedback" role="status"></span>
 
             <div class="stg-divider"></div>
 
             <div class="stg-form-grid">
                 <div class="stg-field">
-                    <label for="pollingInput"${stgTip.polling}>${tBiHtml('Polling interval (seconds)', '轮询间隔（秒）')}</label>
+                    <label for="pollingInput"${stgTip.polling}>${tBiHtml('Refresh interval (1–60 s)', '刷新间隔（1–60 秒）')}</label>
                     <div class="threshold-input-row">
                         ${renderNumSpinner('pollingInput', pollingInterval, 1, 60, 1, tBi('Decrease polling interval', '减小轮询间隔'), tBi('Increase polling interval', '增大轮询间隔'))}
-                        <button type="button" class="action-btn" id="pollingSaveBtn"><span>${tBiHtml('Save', '保存')}</span></button>
+                        <button type="button" class="action-btn" id="pollingSaveBtn" aria-label="${esc(tBi('Save refresh interval', '保存刷新间隔'))}"><span>${tBiHtml('Save', '保存')}</span></button>
                         <span id="pollingFeedback" class="threshold-feedback" role="status"></span>
                     </div>
                 </div>
                 <div class="stg-field">
-                    <label for="quotaNotifyInput">${tBiHtml('Low quota warning threshold (%)', '低配额警告阈值（%）')}</label>
+                    <label for="quotaNotifyInput">${tBiHtml('Alert below this quota (0–99%, 0 off)', '剩余配额低于此值时提醒（0–99%，0 关闭）')}</label>
                     <div class="threshold-input-row">
                         ${renderNumSpinner('quotaNotifyInput', quotaNotifyThreshold, 0, 99, 5, tBi('Decrease quota warning threshold', '降低配额警告阈值'), tBi('Increase quota warning threshold', '提高配额警告阈值'), '', false)}
-                        <button type="button" class="action-btn" id="quotaNotifySaveBtn"><span>${tBiHtml('Save', '保存')}</span></button>
+                        <button type="button" class="action-btn" id="quotaNotifySaveBtn" aria-label="${esc(tBi('Save quota alert', '保存配额提醒'))}"><span>${tBiHtml('Save', '保存')}</span></button>
                         <span id="quotaNotifyFeedback" class="threshold-feedback" role="status"></span>
                     </div>
                 </div>
             </div>
 
             <div class="toggle-group" style="margin-top:10px">
-                ${renderToggleRow('toggleLockMainAgent', lockToMainAgent, tBiHtml('Lock to Main Agent (ignore background subagents)', '锁定主会话（忽略后台子智能体）'), '', stgTip.lockMain)}
+                ${renderToggleRow('toggleLockMainAgent', lockToMainAgent, tBiHtml('Keep the main session in view', '固定查看主会话'), '', stgTip.lockMain)}
                 ${renderToggleRow('toggleModelInternalId', showModelInternalId, `${tBiHtml('Show model internal ID', '显示模型内部 ID')} <code>(M16)</code>`, '', stgTip.modelInternalId)}
             </div>
 
             <div class="stg-form-grid" style="margin-top:10px">
                 <div class="stg-field">
-                    <label for="activityMaxRecentStepsInput"${maxRecentStepsTip}>${tBiHtml('Max recent activity steps', '最近活动步骤上限')}</label>
+                    <label for="activityMaxRecentStepsInput"${maxRecentStepsTip}>${tBiHtml('Recent steps (10–500)', '保留最近活动（10–500 步）')}</label>
                     <div class="threshold-input-row">
                         ${renderNumSpinner('activityMaxRecentStepsInput', activityMaxRecentSteps, 10, 500, 10, tBi('Decrease max recent activity steps', '减小最近活动步骤上限'), tBi('Increase max recent activity steps', '增大最近活动步骤上限'), 'data-app-setting="activityMaxRecentSteps" data-setting-type="int" data-feedback-id="activityMaxRecentStepsFeedback"')}
                         <span id="activityMaxRecentStepsFeedback" class="threshold-feedback" role="status"></span>
                     </div>
                 </div>
                 <div class="stg-field">
-                    <label for="activityMaxArchivesInput"${maxArchivesTip}>${tBiHtml('Max archived activity sessions', '活动归档会话上限')}</label>
+                    <label for="activityMaxArchivesInput"${maxArchivesTip}>${tBiHtml('Archived sessions (1–100)', '保留活动归档（1–100 个会话）')}</label>
                     <div class="threshold-input-row">
                         ${renderNumSpinner('activityMaxArchivesInput', activityMaxArchives, 1, 100, 5, tBi('Decrease max archived activity sessions', '减小活动归档会话上限'), tBi('Increase max archived activity sessions', '增大活动归档会话上限'), 'data-app-setting="activityMaxArchives" data-setting-type="int" data-feedback-id="activityMaxArchivesFeedback"')}
                         <span id="activityMaxArchivesFeedback" class="threshold-feedback" role="status"></span>
@@ -1184,7 +1252,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
         <details class="stg-card stg-group" id="costCurrencyHistoryCard" data-settings-group="currency-pricing" data-accent="history">
             <summary class="stg-header">
                 <span class="stg-header-icon">${ICON.chart}</span>
-                <span class="stg-group-label">${tBiHtml('Currency & Pricing', '币种与费用计价')}</span>
+                <span class="stg-group-label">${tBiHtml('Currency, rates & subscription', '币种、汇率与订阅')}</span>
             </summary>
             <div class="stg-form-grid">
                 <div class="stg-field">
@@ -1194,8 +1262,8 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     </select>
                 </div>
                 <div class="stg-field">
-                    <label for="customFxRateInput"${customFxTip}>${tBiHtml('Custom FX rate (per 1 USD)', '自定义汇率（每 1 USD）')}</label>
-                    <input type="number" id="customFxRateInput" class="threshold-input"
+                    <label for="customFxRateInput"${customFxTip}>${tBiHtml('Exchange rate per USD', '自定义汇率（每 1 美元）')}</label>
+                    <input type="number" id="customFxRateInput" class="threshold-input" aria-describedby="fxRateHint"
                            data-app-setting="customFxRate" data-setting-type="nullable-float" data-custom-fx-currency="${esc(boundFxCurrency || '')}" data-feedback-id="customFxRateFeedback"
                            min="0.0001" max="100000" step="0.01"
                            value="${customFxRate !== null ? esc(String(customFxRate)) : ''}"
@@ -1203,24 +1271,25 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     <span id="customFxRateFeedback" class="threshold-feedback" role="status"></span>
                 </div>
             </div>
-            <p class="stg-hint-note">${tBiHtml('Custom FX rate is bound to the selected currency; leave blank for the built-in reference rate.', '自定义汇率绑定至当前币种，切换币种时不会误沿用旧汇率；留空使用内置参考汇率。')}</p>
+            <p id="fxRateHint" class="stg-hint-note">${tBiHtml('The rate applies only to this currency. Leave blank for the built-in reference rate.', '自定义汇率只用于所选币种，留空使用内置参考汇率。')}</p>
 
             <div class="stg-divider"></div>
 
             <div class="setting-row">
-                <label>${tBiHtml('Orchestrator pricing mode', '编排模型计费模式')}</label>
-                <div class="stg-seg-group" role="radiogroup" aria-label="${esc(tBi('Orchestrator pricing mode', '编排模型计费模式'))}">
-                    <button type="button" class="stg-seg-btn${orchestratorPricingMode === 'mapped' ? ' is-active' : ''}" id="stgOrchModeMapped" data-action="setOrchestratorPricingMode" data-mode="mapped" role="radio" aria-checked="${orchestratorPricingMode === 'mapped' ? 'true' : 'false'}"${orchMappedTip}>${tBiHtml('Mapped Base', '按底座估算')}</button>
-                    <button type="button" class="stg-seg-btn${orchestratorPricingMode === 'strict' ? ' is-active' : ''}" id="stgOrchModeStrict" data-action="setOrchestratorPricingMode" data-mode="strict" role="radio" aria-checked="${orchestratorPricingMode === 'strict' ? 'true' : 'false'}"${orchStrictTip}>${tBiHtml('Strict', '严格模式')}</button>
+                <label>${tBiHtml('Orchestrator cost estimate', '编排模型费用估算')}</label>
+                <div class="stg-seg-group" role="radiogroup" aria-describedby="orchScope" aria-label="${esc(tBi('Orchestrator cost estimate', '编排模型费用估算'))}">
+                    <button type="button" class="stg-seg-btn${orchestratorPricingMode === 'mapped' ? ' is-active' : ''}" id="stgOrchModeMapped" data-action="setOrchestratorPricingMode" data-mode="mapped" role="radio" aria-checked="${orchestratorPricingMode === 'mapped' ? 'true' : 'false'}"${orchMappedTip}>${tBiHtml('Use base rates', '按基础模型估算')}</button>
+                    <button type="button" class="stg-seg-btn${orchestratorPricingMode === 'strict' ? ' is-active' : ''}" id="stgOrchModeStrict" data-action="setOrchestratorPricingMode" data-mode="strict" role="radio" aria-checked="${orchestratorPricingMode === 'strict' ? 'true' : 'false'}"${orchStrictTip}>${tBiHtml('Custom rates only', '仅用自定义单价')}</button>
                 </div>
                 <span id="orchPricingModeFeedback" class="threshold-feedback" role="status"></span>
+                <p class="stg-hint-note" id="orchScope">${tBiHtml('With custom rates only, calls without a price are excluded from estimates.', '仅用自定义单价时，未填写价格的调用不计入估算。')}</p>
             </div>
 
             <div class="stg-divider"></div>
 
             <div class="stg-form-grid stg-form-grid-subscription">
                 <div class="stg-field stg-field-plan">
-                    <label for="subscriptionPlanSelect"${subRoiTip}>${tBiHtml('Subscription plan (ROI)', '订阅方案（ROI 参考）')}</label>
+                    <label for="subscriptionPlanSelect"${subRoiTip}>${tBiHtml('Compare plan fees', '对比订阅方案')}</label>
                     <select id="subscriptionPlanSelect" class="stg-select" data-app-setting="subscriptionPlan" data-feedback-id="subscriptionFeedback">
                         ${planOptionsHtml}
                     </select>
@@ -1241,7 +1310,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     <span id="subscriptionFeedback" class="threshold-feedback" role="status"></span>
                 </div>
             </div>
-            <p class="stg-hint-note">${tBiHtml('API Equivalent Reference Ratio, Not Actual Bill — Plan ROI is shown inside the collapsible Advanced section of Usage & Cost.', 'API 等效参考比，非实际账单 —— 订阅方案 ROI 参考已收敛至「用量与费用」页可折叠高级区。')}</p>
+            <p class="stg-hint-note">${tBiHtml('Usage & Cost compares API estimates with your plan fee. This changes neither your subscription nor your bill.', '在「用量与费用」中对比按 API 单价估算的费用和订阅月费。不会更改套餐或实际账单。')}</p>
         </details>`;
 
     // ── Group 4: Overlays & CDP ──
@@ -1258,22 +1327,22 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
         <details class="stg-card stg-group" id="settings-cdp-card" data-settings-group="overlays-cdp" data-accent="display">
             <summary class="stg-header">
                 <span class="stg-header-icon">${ICON.bolt}</span>
-                <span class="stg-group-label">${tHtml('settings.group.overlays')}</span>
+                <span class="stg-group-label">${tHtml('settings.group.overlays')} · ${tBiHtml('Optional', '可选')}</span>
             </summary>
             <div id="appOverlaysCard">
             ${cdpPillHtml}
-            <p class="raw-desc"><strong>${tBiHtml('Antigravity Floating Overlay Launcher', 'Antigravity 悬浮增强启动器')}</strong> — ${tBiHtml(
-        'Optional desktop overlays mount read-only Shadow DOM widgets via local Chrome DevTools Protocol (CDP) without modifying app.asar or host binaries.',
-        '可选桌面悬浮层仅在开启本机 Chrome 调试端口（CDP）后挂载只读 Shadow DOM 组件，零 app.asar 或宿主二进制修改。',
+            <p class="raw-desc" id="cdpScope">${tBiHtml(
+        'The panel and its status strip work without CDP. Optional App overlays, including Remote-SSH, need a local debugging port. Other local programs may access that port.',
+        '面板和顶部状态条无需 CDP。App 的可选悬浮层（含 Remote-SSH 窗口）需开启本机调试端口，其他本机程序也可能访问该端口。',
     )}</p>
             <div class="toggle-group">
-                ${renderToggleRow('toggleAppComposerRing', appComposerRingEnabled, tBiHtml('Composer Context Ring — Left of Turbo (CDP)', '输入框上下文环（Turbo 按钮左侧，需 CDP）'), ' data-app-setting="appComposerRingEnabled" data-feedback-id="appOverlaysFeedback"', composerRingTip)}
-                ${renderToggleRow('toggleAppTopBar', appTopBarEnabled, tBiHtml('Top-Right Status Bar & Quota Board (CDP)', '右上角常驻状态栏与配额看板（需 CDP）'), ' data-app-setting="appTopBarEnabled" data-feedback-id="appOverlaysFeedback"', topBarOverlayTip)}
-                ${renderToggleRow('toggleCdpOverlayHighContrast', cdpOverlayHighContrast, tBiHtml('Overlay High Contrast preset', '悬浮层高对比度档位'), ' data-app-setting="cdpOverlayHighContrast" data-feedback-id="appOverlaysFeedback"')}
+                ${renderToggleRow('toggleAppComposerRing', appComposerRingEnabled, tBiHtml('Show a ring beside the input', '显示输入框旁的圆环'), ' data-app-setting="appComposerRingEnabled" aria-describedby="cdpScope" data-feedback-id="appOverlaysFeedback"', composerRingTip)}
+                ${renderToggleRow('toggleAppTopBar', appTopBarEnabled, tBiHtml('Show the window bar and quota panel', '显示窗口右上角浮条与配额看板'), ' data-app-setting="appTopBarEnabled" aria-describedby="cdpScope" data-feedback-id="appOverlaysFeedback"', topBarOverlayTip)}
+                ${renderToggleRow('toggleCdpOverlayHighContrast', cdpOverlayHighContrast, tBiHtml('High contrast for overlays', '悬浮层使用高对比度'), ' data-app-setting="cdpOverlayHighContrast" data-feedback-id="appOverlaysFeedback"')}
             </div>
             <div class="stg-form-grid" style="margin-top:8px">
-                ${renderSelectField('cdpOverlayFontSizeSelect', 'cdpOverlayFontSize', 'appOverlaysFeedback', tBiHtml('Overlay font size', '悬浮层字号档位'), [['compact', tBi('Compact', '紧凑')], ['normal', tBi('Normal', '标准')], ['large', tBi('Large', '放大')]], cdpOverlayFontSize)}
-                ${renderSelectField('composerRingSizeSelect', 'composerRingSize', 'appOverlaysFeedback', tBiHtml('Composer Ring diameter (px)', '输入框圆环尺寸档位'), [
+                ${renderSelectField('cdpOverlayFontSizeSelect', 'cdpOverlayFontSize', 'appOverlaysFeedback', tBiHtml('Overlay font size', '悬浮层字号'), [['compact', tBi('Compact', '紧凑')], ['normal', tBi('Normal', '标准')], ['large', tBi('Large', '放大')]], cdpOverlayFontSize)}
+                ${renderSelectField('composerRingSizeSelect', 'composerRingSize', 'appOverlaysFeedback', tBiHtml('Composer Ring diameter (px)', '圆环直径（像素）'), [
                     ['compact', tBi('Compact (26px)', '紧凑 (26px)')],
                     ['normal', tBi('Default (28px)', '默认 (28px)')],
                     ['large', tBi('Large (30px)', '放大 (30px)')],
@@ -1286,9 +1355,10 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                 ${isAppSidecar ? `<button type="button" class="action-btn" id="settingsResetOnboardingBtn" data-action="resetAppOnboarding"${showResetOnboardingBtn ? '' : ' hidden'}><span>${tBiHtml('Show Overview Setup Tip', '在概览重新显示引导')}</span></button>` : ''}
                 <span id="appOverlaysFeedback" class="threshold-feedback" role="status"></span>
             </div>
+            <p class="stg-hint-note" id="cdpLauncherImpact">${tBiHtml('Creating the launcher only adds an entry. Save work before restarting the App from it. Removing it only removes the entry.', '创建启动器只添加入口。请先保存工作，再从该入口重新启动 App。移除启动器仅删除入口。')}</p>
             ${cdpLauncherRowHtml}
             <details id="settings-cdp-guide" class="stg-guide-details" data-state-key="settings-cdp-guide">
-                <summary>${tBiHtml('Technical details & manual terminal CDP launch guide (macOS / Windows / Linux)', '技术原理与手动终端 CDP 启动指引（macOS / Windows / Linux）')}</summary>
+                <summary>${tBiHtml('Manual CDP launch and technical details', '手动启动 CDP 与技术说明')}</summary>
                 <div class="stg-guide-body">
                     <p>${tBiHtml(
         'How it works: overlays mount read-only Shadow DOM widgets via Chrome DevTools Protocol (DevToolsActivePort) — zero app.asar or host binary modification, local loopback only.',
@@ -1324,11 +1394,13 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
     const storageSectionHtml = storage ? `
             <div class="stg-divider"></div>
             <div class="setting-row">
-                <label>${tBiHtml('Persistent Storage', '持久化存储')}</label>
+                <label>${tBiHtml('Monitor records', '监控记录位置')}</label>
                 <div class="storage-path-box">
                     <code class="storage-path-text">${esc(storage.stateFilePath)}</code>
                     <span class="storage-path-state ${storage.stateFileExists ? 'is-ready' : 'is-missing'}"><span>${storage.stateFileExists ? tBiHtml('Ready', '已存在') : tBiHtml('Missing', '不存在')}</span></span>
                 </div>
+                ${!isAppSidecar && stateBytes !== null && stateBytes >= storage.stateFileOpenWarnBytes
+                    ? `<p class="stg-hint-note" role="status">${tBiHtml('Opening a large file may stall the editor. Reveal it in its folder first.', '直接打开大文件可能导致编辑器卡顿。建议先在文件夹中定位。')}</p>` : ''}
                 <div class="storage-actions">
                     <button type="button" class="action-btn" id="copyStatePath">${ICON.copy} <span>${tBiHtml('Copy Path', '复制路径')}</span></button>
                     ${isAppSidecar ? '' : `<button type="button" class="action-btn" id="openStateFile">${ICON.file} <span>${tBiHtml('Open File', '打开文件')}</span></button>`}
@@ -1336,49 +1408,53 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     <span id="statePathFeedback" class="threshold-feedback" role="status"></span>
                 </div>
                 <div class="storage-stat-grid">
-                    <div class="storage-stat"><span class="storage-stat-val">${stateFileSizeLabel}</span><span class="storage-stat-label">${tBiHtml('File Size', '文件大小')}</span></div>
-                    <div class="storage-stat"><span class="storage-stat-val">${storage.calendarDayCount}</span><span class="storage-stat-label">${tBiHtml('Calendar Days', '日历天数')}</span></div>
+                    <div class="storage-stat"><span class="storage-stat-val">${esc(stateFileSizeLabel)}</span><span class="storage-stat-label">${tBiHtml('File Size', '文件大小')}</span></div>
+                    <div class="storage-stat"><span class="storage-stat-val">${Number.isInteger(storage.calendarDayCount) && storage.calendarDayCount >= 0 ? storage.calendarDayCount : esc(unknown)}</span><span class="storage-stat-label">${tBiHtml('Calendar Days', '日历天数')}</span></div>
                 </div>
             </div>` : '';
 
     const stateBudgetCeilingBytes = 1_572_864; // 1.5 MB hard ceiling
-    const stateWithinBudget = !storage || storage.stateFileSizeBytes <= stateBudgetCeilingBytes;
-    const orphanCount = Math.max(0, Number(options?.orphanBucketCount) || 0);
-    const ideGlobalStateMode = options?.ideGlobalStateMode ?? 'active';
+    const stateWithinBudget = stateBytes === null ? 'unknown' : String(stateBytes <= stateBudgetCeilingBytes);
+    const count = options?.orphanBucketCount;
+    const orphanCount = typeof count === 'number' && Number.isInteger(count) && count >= 0 ? count : null;
+    const ideGlobalStateMode = options?.ideGlobalStateMode ?? 'unknown';
+    const storageModeLabel = ideGlobalStateMode === 'deferred_coexistence'
+        ? tBi('Cleanup postponed', '旧版并存，暂缓清理')
+        : ideGlobalStateMode === 'active' ? tBi('Stored in separate files', '按会话分文件保存') : unknown;
     const group5DataBackupDiag = `
         <details class="stg-card stg-group" id="settingsBackupCard" data-settings-group="data-backup-diagnostics" data-accent="storage">
             <summary class="stg-header">
                 <span class="stg-header-icon">${ICON.database}</span>
                 <span class="stg-group-label">${tHtml('settings.group.backupDiag')}</span>
             </summary>
-            <div id="storageHealthCard" tabindex="-1" data-storage-health="true" data-state-within-budget="${stateWithinBudget ? 'true' : 'false'}" data-ide-global-state="${esc(ideGlobalStateMode)}">
+            <div id="storageHealthCard" tabindex="-1" data-storage-health="true" data-state-within-budget="${stateWithinBudget}" data-ide-global-state="${esc(ideGlobalStateMode)}">
                 <div class="storage-stat-grid" style="margin-bottom:10px">
-                    <div class="storage-stat"><span class="storage-stat-val">${esc(stateFileSizeLabel)} / 1.50 MB</span><span class="storage-stat-label">${tBiHtml('state-v1.json Budget', '主状态文件预算')}</span></div>
-                    <div class="storage-stat"><span class="storage-stat-val">${esc(ideGlobalStateMode === 'deferred_coexistence' ? tBi('Deferred Coexistence', '旧版并存暂缓清理') : tBi('Sharded (telemetry-v2/)', '代数分片已启用'))}</span><span class="storage-stat-label">${tBiHtml('Shard & IDE globalState', '分片与 IDE 存储状态')}</span></div>
+                    <div class="storage-stat"><span class="storage-stat-val">${esc(stateFileSizeLabel)} / 1.50 MB</span><span class="storage-stat-label">${technical ? 'state-v1.json' : tBiHtml('Main file size / limit', '主文件大小 / 上限')}</span></div>
+                    <div class="storage-stat"><span class="storage-stat-val">${esc(storageModeLabel)}</span><span class="storage-stat-label">${technical ? 'telemetry-v2 / IDE globalState' : tBiHtml('History storage', '历史记录存储状态')}</span></div>
                 </div>
                 <div class="storage-actions" style="margin-bottom:10px">
-                    <button type="button" class="action-btn" id="cleanOrphanBucketsBtn" data-action="cleanOrphanBuckets" data-orphan-count="${orphanCount}">${ICON.trash} <span>${tBiHtml(`Clean Orphan Buckets (${orphanCount})`, `清理失效临时桶 (${orphanCount})`)}</span></button>
+                    <button type="button" class="action-btn" id="cleanOrphanBucketsBtn" data-action="cleanOrphanBuckets" data-orphan-count="${orphanCount ?? ''}">${ICON.trash} <span>${tBiHtml('Remove unreferenced temporary files', '清理无引用的临时文件')}${orphanCount !== null ? ` (${orphanCount})` : ''}</span></button>
                 </div>
             </div>
             <div class="setting-row" data-backup-diagnostics="true">
-                <label>${tBiHtml('Settings Backup & Redacted Diagnostics', '设置备份与脱敏诊断包')}</label>
+                <label>${tBiHtml('Settings backup and diagnostics', '设置备份与脱敏诊断包')}</label>
                 <div class="storage-actions">
-                    <button type="button" class="action-btn" id="exportSettingsBackupBtn" data-action="exportSettingsBackup">${ICON.file} <span>${tHtml('settings.exportJsonBackup')}</span></button>
-                    <button type="button" class="action-btn" id="importSettingsBackupBtn" data-action="importSettingsBackup">${ICON.folder} <span>${tHtml('settings.importJsonBackup')}</span></button>
+                    <button type="button" class="action-btn" aria-describedby="backupScope" id="exportSettingsBackupBtn" data-action="exportSettingsBackup">${ICON.file} <span>${tHtml('settings.exportJsonBackup')}</span></button>
+                    <button type="button" class="action-btn" aria-describedby="backupScope" id="importSettingsBackupBtn" data-action="importSettingsBackup">${ICON.folder} <span>${tHtml('settings.importJsonBackup')}</span></button>
                     <input type="file" id="settingsBackupFileInput" accept=".json,application/json" hidden />
-                    <button type="button" class="action-btn" id="exportRedactedDiagBtn" data-action="exportRedactedDiagnostics">${ICON.shield} <span>${tHtml('settings.exportRedactedDiag')}</span></button>
+                    <button type="button" class="action-btn" aria-describedby="backupScope" id="exportRedactedDiagBtn" data-action="exportRedactedDiagnostics">${ICON.shield} <span>${tHtml('settings.exportRedactedDiag')}</span></button>
                     <span id="settingsBackupFeedback" class="threshold-feedback" role="status"></span>
                 </div>
-                <p class="stg-hint-note" data-backup-exclusions="true">${tBiHtml('Versioned allowlist (schema v1, ≤64 KB); strips machine-local consent flags (appTopBarEnabled, appComposerRingEnabled, cdpOverlay*, cdpTopBarDensity) on export and import.', '版本化白名单校验（schema v1，≤64 KB）；导出与导入时均自动剥离本机浮条授权项（appTopBarEnabled、appComposerRingEnabled、cdpOverlay*、cdpTopBarDensity）。')} ${tHtml('settings.backupExclusions')}</p>
+                <p id="backupScope" class="stg-hint-note" data-backup-exclusions="true">${tBiHtml('Import replaces included preferences only (JSON, ≤64 KB). Backups exclude chat history and local overlay consent.', '导入只覆盖文件中的偏好（JSON，最多 64 KB）。备份不含会话历史或本机悬浮层授权。')} ${tHtml('settings.backupExclusions')}</p>
             </div>
 
             <div class="stg-divider"></div>
 
             <div class="setting-row">
-                <label for="calendarRetentionInput"${calRetentionTip}>${tBiHtml('Calendar retention (days)', '日历历史保留天数')}</label>
+                <label for="calendarRetentionInput"${calRetentionTip}>${tBiHtml('Keep daily usage (30–3,650 days)', '保留每日用量（30–3,650 天）')}</label>
                 <div class="threshold-input-row">
                     ${renderNumSpinner('calendarRetentionInput', calendarRetentionDays, 30, 3650, 30, tBi('Decrease calendar retention days', '减少日历保留天数'), tBi('Increase calendar retention days', '增加日历保留天数'), 'data-app-setting="calendarRetentionDays" data-setting-type="int" data-feedback-id="calendarRetentionFeedback"')}
-                    <button type="button" class="action-btn" id="calendarRetentionSaveBtn"><span>${tBiHtml('Save', '保存')}</span></button>
+                    <button type="button" class="action-btn" id="calendarRetentionSaveBtn" aria-label="${esc(tBi('Save days to keep', '保存保留天数'))}"><span>${tBiHtml('Save', '保存')}</span></button>
                     <span id="calendarRetentionFeedback" class="threshold-feedback" role="status"></span>
                 </div>
             </div>
@@ -1391,13 +1467,16 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
     const tag = currentVersion.startsWith('v') ? currentVersion : `v${currentVersion}`;
     const buildIdBadge = options?.buildId ? ` <code class="spec-short-id" data-build-id="${esc(options.buildId)}">${esc(options.buildId)}</code>` : '';
     const liveness = options?.sidecarLivenessState;
-    const livenessNoteHtml = liveness === 'wedged'
-        ? `<p class="stg-hint-note" data-sidecar-liveness="wedged">${tBiHtml('Dual liveness probe: TCP port open but /api/health wedged — toggle Antigravity Context Monitor Off → On in Customizations (never force-kill host processes).', '双探针状态：端口已监听但 /api/health 无响应（wedged）—— 请在自定义面板将插件关闭再重新开启（切勿强杀宿主进程）。')}</p>`
-        : liveness === 'unknown'
-            ? `<p class="stg-hint-note" data-sidecar-liveness="unknown">${tBiHtml('Dual liveness probe: status unknown (standalone or non-loopback probe skipped).', '双探针状态：未知（独立模式或未探测）。')}</p>`
-            : `<p class="stg-hint-note" data-safe-reload-rule="true">${tBiHtml('Safe reload boundary: after upgrading files on disk, toggle Antigravity Context Monitor Off → On in Customizations (or Developer: Reload Window in IDE) — never force-quit running Antigravity host processes.', '安全重载边界：磁盘升级后请在自定义面板将插件「关闭 → 重新开启」（IDE 执行 Developer: Reload Window），切勿强杀运行中的宿主进程。')}</p>`;
+    const reload = isAppSidecar
+        ? tBiHtml('After upgrading, switch the plugin off and on in Customizations. Keep the App open.', '升级后在「自定义」中关闭再开启插件，无需退出 App。')
+        : tBiHtml('After upgrading, run Developer: Reload Window in the IDE.', '升级后在 IDE 执行 Developer: Reload Window。');
+    const serviceStatus = liveness === 'wedged'
+        ? tBiHtml('Monitor service is not responding.', '监控服务未响应。')
+        : liveness === 'unknown' ? tBiHtml('Service status unknown.', '暂时无法确认监控服务状态。')
+            : liveness === 'healthy' ? tBiHtml('Service responding.', '监控服务有响应。') : '';
+    const livenessNoteHtml = `<p class="stg-hint-note" data-safe-reload-rule="true"${liveness ? ` data-sidecar-liveness="${esc(liveness)}"` : ''}>${serviceStatus} ${reload}</p>`;
     const mixedPeerBannerHtml = options?.mixedVersionPeerDetected
-        ? `<p class="stg-hint-note" data-mixed-version-coexistence="true">${tBiHtml('Coexistence notice: detected a < 2.0.0 peer window. Non-destructive call union and 5m throttle are active (state-v1.json kept at version: 1).', '兼容提示：检测到 < 2.0.0 旧版窗口同时运行，已自动启用无损集合合并与 5 分钟节流（state-v1.json 保持 version: 1）。')}</p>`
+        ? `<p class="stg-hint-note" data-mixed-version-coexistence="true">${tBiHtml('An older window is open. Records are merged and writes are limited to preserve compatibility.', '检测到旧版窗口。为保持兼容，监控器会合并记录并限制写入频率。')}</p>`
         : '';
     const checkedAt = options?.updateStatus?.checkedAt;
     const checkedTime = typeof checkedAt === 'number' ? new Date(checkedAt) : null;
@@ -1405,13 +1484,13 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
     const openVsxUrl = 'https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor';
     const updates = `
         <section class="stg-card stg-updates" id="updatesSettingsCard" data-settings-group="version-updates">
-            <div class="stg-header"><span class="stg-header-icon">${ICON.refresh}</span>
+            <div class="stg-header">
                 <h2>${tBiHtml('Version & Updates', '版本与更新')}</h2>
                 ${updateInfo.pillHtml}
             </div>
             <div class="stg-update-summary">
-                <p>${tBiHtml('Installed', '已安装')} <strong>${esc(tag)}</strong>${buildIdBadge}
-                    <span class="stg-checked-at">${tBiHtml('Last checked', '上次检查')} <time id="settingsUpdateCheckedAt"${validTime ? ` datetime="${checkedTime.toISOString()}"` : ''}>${validTime ? esc(checkedTime.toLocaleString(getLanguage() === 'zh' ? 'zh-CN' : 'en-US')) : tBiHtml('Not checked yet', '尚未检查')}</time></span>
+                <p>${tBiHtml('Running', '当前运行版本')} <strong>${esc(tag)}</strong>${buildIdBadge}
+                    <span class="stg-checked-at">${tBiHtml('Last checked', '上次检查')} <time id="settingsUpdateCheckedAt"${validTime ? ` datetime="${checkedTime.toISOString()}"` : ''}>${validTime ? esc(checkedTime.toLocaleString(getLanguage() === 'zh' ? 'zh-CN' : 'en-US')) : ''}</time></span>
                 </p>
                 <div class="storage-actions">
                     <button type="button" class="action-btn" id="settingsCheckUpdatesBtn" data-action="checkForUpdates">${ICON.refresh} <span>${tBiHtml('Check for Updates', '检查更新')}</span></button>
@@ -1426,7 +1505,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
             <label class="toggle-row">
                 <input type="checkbox" id="toggleAutoCheckUpdates" class="toggle-cb" data-app-setting="autoCheckUpdates" data-feedback-id="updatesFeedback"${autoCheckUpdates ? ' checked' : ''} />
                 <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <span>${tBiHtml('Automatically check GitHub Releases for new versions', '自动检查 GitHub Releases 新版本')}</span>
+                <span>${tBiHtml('Check GitHub Releases automatically', '自动检查 GitHub Releases 更新')}</span>
             </label>
             <details id="settings-agent-install" class="stg-guide-details">
                 <summary>${tBiHtml('Install or upgrade with an AI agent', '通过 AI 智能体安装或升级')}</summary>
@@ -1438,4 +1517,78 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
         <div class="stg-column">${isAppSidecar ? group4OverlaysCdp : ''}${group1DisplayLanguage}${group2TelemetryMetrics}${isAppSidecar ? '' : group3CurrencyPricing}</div>
         <div class="stg-column">${isAppSidecar ? group3CurrencyPricing : group4OverlaysCdp}${groupGlobalRules}${group5DataBackupDiag}</div>
     </div>`;
+}
+
+export function getSettingsTabStyles(): string {
+    return `
+#tab-settings .stg-card {
+    box-shadow: none;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding-inline: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+#tab-settings .stg-column { gap: 0; }
+#tab-settings .stg-group { border-top: 1px solid var(--ed-border); }
+#tab-settings .stg-header { gap: 8px; }
+#tab-settings .stg-header-icon {
+    width: 18px;
+    height: 18px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+}
+#tab-settings .stg-group[open] > summary {
+    border: 0;
+    margin-bottom: 0;
+    color: var(--ed-highlight);
+}
+#tab-settings .stg-updates { padding-block: 0; }
+#tab-settings .stg-updates .stg-header { flex-wrap: wrap; }
+#tab-settings .stg-checked-at:not(:has(time[datetime])) { display: none; }
+#tab-settings .toggle-row { min-height: 36px; border-radius: 0; }
+#settings-ide-status-bar .toggle-row > span:last-child {
+    display: flex;
+    flex: 1;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+#settings-ide-status-bar code { margin-inline-start: auto; white-space: nowrap; }
+#settings-linux-launcher p { margin-top: 6px; font-size: .8125rem; color: var(--ed-ink-secondary); }
+#tab-settings .stg-update-summary strong {
+    color: var(--ed-highlight);
+    font-size: 1.25rem;
+    font-variant-numeric: tabular-nums;
+}
+#tab-settings .stg-hint-note { color: var(--ed-ink-secondary); max-width: 75ch; }
+#tab-settings .storage-path-text, #tab-settings .action-btn,
+#tab-settings .stg-seg-btn, #tab-settings .stg-status-pill {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+    height: auto;
+}
+#tab-settings :is(.action-btn,.stg-seg-btn,.preset-btn) { min-height: 32px; }
+
+#tab-settings .stg-seg-group, #tab-settings .storage-path-box { flex-wrap: wrap; }
+#tab-settings :is(.stg-seg-btn,.zoom-preset).is-active {
+    color: var(--ed-highlight);
+    background: var(--ed-soft);
+    border-color: currentColor;
+    font-weight: 650;
+}
+#tab-settings [data-sidecar-liveness="wedged"],
+#tab-settings [data-state-within-budget="false"] .storage-stat:first-child .storage-stat-val { color: var(--ed-danger-text); }
+#tab-settings :is(summary,button,select,textarea,input:not(.toggle-cb),a):focus-visible {
+    outline: 2px solid var(--ed-focus);
+    outline-offset: 2px;
+}
+#tab-settings .stg-field[hidden] { display: none; }
+@media (max-width: 899px) {
+    #tab-settings .stg-categories { gap: 0; grid-template-columns: minmax(0,1fr); }
+}
+`;
 }

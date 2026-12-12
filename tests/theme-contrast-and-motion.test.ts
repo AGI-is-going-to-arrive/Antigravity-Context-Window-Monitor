@@ -15,7 +15,10 @@ import {
     type PrimaryThemeId,
     type SanrokTokenPalette,
 } from '../src/webview-editorial-styles';
+import { buildInlineWidgetPreviewHtml } from '../src/webview-document';
 import { getStyles } from '../src/webview-styles';
+import { getRequestsTabStyles } from '../src/webview-requests-styles';
+import { buildRequestsChartSvg } from '../src/webview-requests-tab';
 import {
     ACM_PATTERN_IDS,
     ACM_PATTERN_SPECS,
@@ -389,12 +392,11 @@ describe('SANROKstudio 8-State + D08 HC Design System, D09 12 SVG Patterns & Fou
         expect(editorialCss).toContain('border-style: solid;');
         expect(editorialCss).toContain('backdrop-filter: none !important;');
         expect(editorialCss).toContain('[data-polarity-switching="1"]');
-        expect(editorialCss).toContain('max-width: 30px;');
-        expect(editorialCss).toContain('fill-opacity: 0.15;');
-        expect(editorialCss).toContain('font-size: 9.5px;');
         expect(editorialCss).toContain('min-width: 24px;');
         expect(editorialCss).toContain('min-height: 24px;');
+        expect(editorialCss).not.toContain('#acm-inline-root');
         expect(inlineCss).toContain(':where(#acm-inline-root)');
+        expect(buildInlineWidgetPreviewHtml().split(`<style>${inlineCss}</style>`)).toHaveLength(2);
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('Noto Sans CJK SC');
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('WenQuanYi Micro Hei');
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('Droid Sans Fallback');
@@ -420,6 +422,29 @@ describe('SANROKstudio 8-State + D08 HC Design System, D09 12 SVG Patterns & Fou
         expect(shouldSuppressPolarityTransition('paper', 'light', false)).toBe(false);
         expect(shouldSuppressPolarityTransition('ink', 'dark', false)).toBe(false);
         expect(shouldSuppressPolarityTransition('paper', 'light', true)).toBe(true);
+    });
+
+    it.each([360, 1200])('checks the rendered trend bars, line wash and axis labels at %ipx', hostWidthPx => {
+        const nowMs = new Date(2026, 9, 6, 12).getTime();
+        const rows = [5, 6].map(day => ({
+            id: String(day), model: 'Alpha', timestampMs: new Date(2026, 9, day, 10).getTime(), outputTokens: 100,
+        }));
+        const options = { timeRange: '7d', nowMs, hostWidthPx } as const;
+        const bars = buildRequestsChartSvg(rows, { ...options, chartStyle: 'bar' });
+        const line = buildRequestsChartSvg(rows, { ...options, chartStyle: 'line' });
+        // Only the painted segments are capped. The transparent hit targets span entire buckets.
+        const segments = bars.match(/<rect\b[^>]*\bdata-req-bar-seg="1"[^>]*>/g) ?? [];
+        expect(segments).toHaveLength(2);
+        for (const segment of segments) {
+            const width = Number(segment.match(/\swidth="([^"]+)"/)?.[1]);
+            expect(width).toBeGreaterThan(0);
+            expect(width).toBeLessThanOrEqual(30);
+        }
+        expect(line).toMatch(/<path\b[^>]*\sfill-opacity="0\.15"/);
+        for (const svg of [bars, line]) {
+            expect(svg).toMatch(/<svg class="req-chart-svg"[^>]*>[\s\S]*<text\b/);
+        }
+        expect(getRequestsTabStyles()).toMatch(/\.req-chart-svg text\s*\{[^}]*\bfont:\s*11px\s+var\(--ed-sans\)/);
     });
 
     it('resolves all 62 × 3 = 186 tab route spellings, 18 v1 aliases, D10 #lockRootBtn fallback, and D14 0-session fallback', () => {

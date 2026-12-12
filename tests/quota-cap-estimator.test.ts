@@ -755,7 +755,8 @@ describe('[quota-cap-estimator] Dual-track estimation, 6 guards, shrinkage/mix a
             expect(formatQuotaCapValueText(proj, { lang: 'en', compact: true })).toBe('~$40.00 / ~$50.00');
 
             expect(formatQuotaCapProvenanceLabel('live_cycle', 'preliminary', 'en')).toBe('Preliminary (<5% used)');
-            expect(formatQuotaCapProvenanceLabel('historical_median', 'calibrated', 'zh')).toBe('历史参考');
+            expect(formatQuotaCapProvenanceLabel('historical_median', 'calibrated', 'zh')).toBe('按以往周期估算');
+            expect(formatQuotaCapProvenanceLabel('historical_median', 'calibrated', 'en')).toBe('Estimated from past cycles');
             expect(formatQuotaCapBaselineBadge({ status: 'shrunk', deltaPct: -0.25 }, 'en')).toBe('Lower vs Baseline (-25%)');
             expect(formatQuotaCapMixShiftNote({ status: 'mix_shift_likely', mixNoteReason: 'cache_shift' }, 'zh')).toContain('提示词缓存');
             expect(formatRecentCallsScopeLabel('current_cycle', 'zh')).toBe('当前周期 / 今日');

@@ -2333,6 +2333,7 @@ describe('[monitor-overview]', () => {
 
     describe('status hover and overview', () => {
         it('offers allowlisted hover destinations and counts both Neon types in one pool', () => {
+            vi.spyOn(Date, 'now').mockReturnValue(now);
             const create = vi.spyOn(vscode.window, 'createStatusBarItem');
             const manager = new StatusBarManager();
             const item = create.mock.results[0].value as vscode.StatusBarItem;
@@ -2544,8 +2545,9 @@ describe('[monitor-overview]', () => {
             expect(html).toContain(tBiHtml('Live Conversation Status', '当前对话实时状态'));
             expect(text).toContain('Live Conversation Status / 当前对话实时状态');
             expect(html).toContain('Gemini 4 Neon (Extra High / 超高)');
-            expect(html).toContain(tBiHtml('View models', '查看模型'));
-            expect(text).toContain('View models / 查看模型');
+            const quotaAction = html.match(/<button [^>]*data-overview-target="models"[^>]*>[\s\S]*?<\/button>/)?.[0];
+            expect(quotaAction).toContain(tBiHtml('View quotas', '查看配额'));
+            expect(text).toContain('View quotas / 查看配额');
             expect(html).not.toContain('令牌');
             expect(html).not.toMatch(/NaN|Infinity|role="meter"/);
         });

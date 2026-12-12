@@ -11,9 +11,16 @@
  * - Checks BOTH `version` and content-hash `buildId` so same-version rebuilds hot-reinject cleanly.
  */
 
-import { projectQuotaDisplay } from '../../quota-runway';
+import { formatQuotaLevelPercent, projectQuotaDisplay } from '../../quota-runway';
 import {
+    CDP_ACTION_BINDING_NAME,
     decodeCompactFallbackEnvelope,
+    poolQuotaPct,
+    quotaHealth,
+    selectOverlayQuota,
+    validQuotaPct,
+    weeklyTag,
+    type CdpOverlayActionReceipt,
     type CdpOverlayApplyResult,
     type CdpOverlayBaselineTone,
     type CdpOverlayCompactFallbackEnvelope,
@@ -29,12 +36,25 @@ import {
     type CdpOverlaySwarmWorkerV2,
     type CdpOverlayWireEnvelope,
     type CdpTopBarViewKey,
-    type NavigatorWithWco,
     type OverlayCopyRegister,
     type OverlayEffectiveThemeId,
-    type PopoverCapableElement,
-    type WindowControlsOverlayLike,
 } from './cdp-overlay-types';
+
+interface WindowControlsOverlayLike {
+    visible?: boolean;
+    getTitlebarAreaRect(): DOMRectReadOnly;
+    addEventListener?(type: string, listener: EventListener): void;
+    removeEventListener?(type: string, listener: EventListener): void;
+}
+
+interface NavigatorWithWco extends Navigator {
+    windowControlsOverlay?: WindowControlsOverlayLike;
+}
+
+type PopoverCapableElement = HTMLElement & {
+    showPopover?: () => void;
+    hidePopover?: () => void;
+};
 
 interface CdpOverlayD9Marker {
     id: string;
@@ -52,7 +72,6 @@ interface CdpOverlayQuotaPoolWithWindows extends CdpOverlayQuotaPoolItem {
 }
 
 interface CdpOverlayD9Payload extends CdpOverlayRuntimePayload {
-    tightestQuotaPoolKey?: string;
     primaryCompactPoolKey?: string;
     primaryCompactWindow?: '5h' | '7d' | string;
     cascadeId?: string | null;
@@ -126,6 +145,7 @@ interface ComposerSlotRefs {
     titleEl: HTMLDivElement;
     healthBadge: HTMLSpanElement;
     pinBadge: HTMLSpanElement;
+    closeBtn: HTMLButtonElement;
     modelNameEl: HTMLDivElement;
     pctHeroEl: HTMLDivElement;
     meterFill: HTMLDivElement;
@@ -133,6 +153,7 @@ interface ComposerSlotRefs {
     tick200k: HTMLDivElement;
     capTokens: HTMLSpanElement;
     capWatermarks: HTMLSpanElement;
+    ringKey: HTMLDivElement;
     headroomEl: HTMLSpanElement;
     minibarWrap: HTMLDivElement;
     minibarSvg: SVGElement;
@@ -259,7 +280,7 @@ interface OverlayRuntimeState {
     focusRevision: number;
     focusDelivery: {
         key: string;
-        bridgeUrl: string;
+        channelKey: string;
         bridgeToken: string;
         revision: number;
         status: 'ready' | 'sending' | 'accepted';
@@ -342,7 +363,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     }
 
     function formatCompact(n: unknown): string {
-        if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) { return '0'; }
+        if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) { return '—'; }
         if (n >= 1e9) { return (n / 1e9).toFixed(1).replace(/\.0$/, '') + 'B'; }
         if (n >= 1e6) { return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M'; }
         if (n >= 1e3) { return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1).replace(/\.0$/, '') + 'k'; }
@@ -468,13 +489,13 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         rInner: number,
         rOuter: number,
         elapsedPct: number | null | undefined,
-    ): void {
-        if (!group || !halo || !core) { return; }
-        if (typeof elapsedPct !== 'number' || !Number.isFinite(elapsedPct)) {
+    ): boolean {
+        if (!group || !halo || !core) { return false; }
+        if (!validQuotaPct(elapsedPct)) {
             group.style.display = 'none';
-            return;
+            return false;
         }
-        const pct = clampNum(elapsedPct, 0, 100);
+        const pct = elapsedPct;
         const rad = (-90 + (pct / 100) * 360) * (Math.PI / 180);
         const cos = Math.cos(rad);
         const sin = Math.sin(rad);
@@ -491,6 +512,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         core.setAttribute('x2', x2);
         core.setAttribute('y2', y2);
         group.style.display = '';
+        return true;
+    }
+
+    function speedBasis(lang: string, e2e: boolean, reg: OverlayCopyRegister): string {
+        if (reg === 'technical') {
+            return e2e ? bi(lang, 'E2E', lang === 'both' ? '端到端' : '端到端 (E2E)')
+                : bi(lang, 'Decode', lang === 'both' ? '生成速率' : '生成速率 (Decode)');
+        }
+        return e2e ? bi(lang, 'Includes wait', '含首字等待') : bi(lang, 'Output only', '仅生成阶段');
     }
 
     function resolveCopyRegister(p: CdpOverlayRuntimePayload | null): OverlayCopyRegister {
@@ -682,6 +712,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             const cls = ((html && html.className) || '') + ' ' + ((body && body.className) || '');
             const dataTheme = (html && html.getAttribute('data-theme'))
                 || (body && body.getAttribute('data-theme'))
+                || (html && html.getAttribute('data-vscode-theme-kind'))
+                || (body && body.getAttribute('data-vscode-theme-kind'))
                 || (html && html.getAttribute('data-agy-theme'))
                 || (body && body.getAttribute('data-agy-theme'))
                 || '';
@@ -748,7 +780,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         if (norm === 'paper' || norm === 'ink' || norm === 'light' || norm === 'dark') {
             return norm;
         }
-        return basePolarity;
+        return payload?.autoThemePair === 'paper-ink' ? (basePolarity === 'light' ? 'paper' : 'ink') : basePolarity;
     }
 
     function resolveTopBarDensity(payload: CdpOverlayRuntimePayload | null): 'detailed' | 'minimal' {
@@ -934,7 +966,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             : (rawWin === '5h'
                 ? '5h'
                 : (rawWin === 'tightest'
-                    ? (p.tightestQuotaWindowTag === '7d' || (!p.tightestQuotaWindowTag && fallbackPool && fallbackPool.primaryWindow === '7d')
+                    ? (weeklyTag(p.tightestQuotaWindowTag) || (!p.tightestQuotaWindowTag && fallbackPool && fallbackPool.primaryWindow === '7d')
                         ? '7d'
                         : (p.tightestQuotaWindowTag === '5h' || (!p.tightestQuotaWindowTag && fallbackPool && fallbackPool.primaryWindow === '5h')
                             ? '5h'
@@ -966,9 +998,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             || cleanNonEmptyText(p.weeklyValueText)
             || cleanNonEmptyText(fallbackPool && fallbackPool.weeklyValueText);
         const hasWeeklyReading = typeof p.sessionQuotaWeeklyPct === 'number'
-            || pools.some(q => q && typeof q.weeklyRemainingPct === 'number');
+            || pools.some(q => q && poolQuotaPct(q, '7d') !== null);
         const has5hReading = typeof p.sessionQuota5hPct === 'number'
-            || pools.some(q => q && typeof q.remainingPct === 'number');
+            || pools.some(q => q && poolQuotaPct(q, '5h') !== null);
         if (effWin === '7d' && hasWeeklyReading && !sess7d) {
             return { valueText: '', subText: '' };
         }
@@ -1193,31 +1225,59 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return 0;
     }
 
-    function hasPartialBridgeCredentials(payload: Record<string, unknown> | null | undefined): boolean {
-        if (!payload) { return false; }
-        const hasUrl = payload.bridgeUrl !== undefined && payload.bridgeUrl !== null;
-        const hasTok = payload.bridgeToken !== undefined && payload.bridgeToken !== null;
-        return hasUrl !== hasTok;
+    const loopbackUrl = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/.*)?$/i;
+    function hasPartialBridgeCredentials(payload: Record<string, unknown>): boolean {
+        const binding = payload.bridgeBinding;
+        const url = payload.bridgeUrl;
+        const token = payload.bridgeToken;
+        if (binding !== undefined && (binding !== CDP_ACTION_BINDING_NAME
+            || typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token))) { return true; }
+        if (url !== undefined && (typeof url !== 'string' || !loopbackUrl.test(url.trim()))) { return true; }
+        if (binding === undefined && url === undefined) { return token !== undefined; }
+        return typeof token !== 'string' || !token.trim();
     }
 
-    function hasLoopbackBridge(payload: CdpOverlayRuntimePayload | null): payload is CdpOverlayRuntimePayload & { bridgeUrl: string; bridgeToken: string } {
-        if (!payload || hasPartialBridgeCredentials(payload as unknown as Record<string, unknown>)) {
-            return false;
-        }
-        return Boolean(
-            typeof payload.bridgeUrl === 'string'
-            && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/.*)?$/i.test(payload.bridgeUrl.trim())
-            && typeof payload.bridgeToken === 'string'
-            && payload.bridgeToken.trim().length > 0,
-        );
+    function actionBinding(payload: CdpOverlayRuntimePayload): ((raw: string) => void) | undefined {
+        if (payload.bridgeBinding !== CDP_ACTION_BINDING_NAME) { return undefined; }
+        try {
+            const binding = (window as unknown as Record<string, unknown>)[CDP_ACTION_BINDING_NAME];
+            return typeof binding === 'function' ? binding as (raw: string) => void : undefined;
+        } catch { return undefined; }
     }
 
-    interface BridgeActionReceipt {
-        accepted?: boolean;
-        ackFocusRevision?: number;
-        statusCode?: number;
-        code?: string;
-        error?: string;
+    function hasOverlayActionChannel(
+        payload: CdpOverlayRuntimePayload | null,
+    ): payload is CdpOverlayRuntimePayload & { bridgeToken: string } {
+        return Boolean(payload?.bridgeToken && (actionBinding(payload) || payload.bridgeUrl));
+    }
+
+    type BridgeActionReceipt = NonNullable<CdpOverlayActionReceipt['result']>
+        & Pick<CdpOverlayActionReceipt, 'statusCode' | 'code' | 'error'>;
+    type ActionOutcome = Omit<CdpOverlayActionReceipt, 'reqId'>;
+
+    interface PendingBindingCall {
+        command: string;
+        timer: ReturnType<typeof setTimeout>;
+        finish: (receipt?: ActionOutcome) => void;
+    }
+
+    const pendingBindingCalls = new Map<string, PendingBindingCall>();
+    let nextBindingReqSeq = 0;
+
+    function clearPendingBindingCalls(): void {
+        for (const pending of pendingBindingCalls.values()) { clearTimeout(pending.timer); }
+        pendingBindingCalls.clear();
+        state.focusDelivery = null;
+    }
+
+    function deliverActionResult(receipt: CdpOverlayActionReceipt): boolean {
+        if (!receipt || typeof receipt.reqId !== 'string' || typeof receipt.ok !== 'boolean') { return false; }
+        const pending = pendingBindingCalls.get(receipt.reqId);
+        if (!pending || (receipt.command !== undefined && receipt.command !== pending.command)) { return false; }
+        pendingBindingCalls.delete(receipt.reqId);
+        clearTimeout(pending.timer);
+        pending.finish(receipt);
+        return true;
     }
 
     function sendBridgeAction(
@@ -1228,68 +1288,68 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         extra?: Record<string, unknown>,
         onResult?: (ok: boolean, receipt?: BridgeActionReceipt) => void,
     ): void {
-        if (!hasLoopbackBridge(payload)) {
-            if (onResult) { onResult(false); }
+        if (!payload?.bridgeToken) {
+            onResult?.(false);
+            return;
+        }
+        const lang = payload.language || 'both';
+        const body = { ...extra, command, source };
+        const finish = (receipt?: ActionOutcome): void => {
+            if (state.payload?.bridgeToken !== payload.bridgeToken) { return; }
+            const ok = receipt?.ok === true;
+            if (feedbackEl) {
+                feedbackEl.textContent = !receipt ? bi(lang, 'Offline', '未连接')
+                    : receipt.statusCode === 409 || receipt.code === 'StaleMemberHandle' ? bi(lang, 'List updated', '列表已更新')
+                    : ok ? bi(lang, 'Sent', '已发送') : bi(lang, 'Unavailable', '不可用');
+            }
+            onResult?.(ok, receipt && {
+                ...receipt.result, statusCode: receipt.statusCode, code: receipt.code, error: receipt.error,
+            });
+        };
+        const binding = actionBinding(payload);
+        if (binding) {
+            const reqId = 'acm-' + (++nextBindingReqSeq) + '-' + Date.now();
+            const timer = setTimeout(() => {
+                if (pendingBindingCalls.delete(reqId)) { finish(); }
+            }, 4_000);
+            pendingBindingCalls.set(reqId, { command, timer, finish });
+            try {
+                binding(JSON.stringify({ ...body, reqId, token: payload.bridgeToken, origin: currentPageOriginAndHref().origin }));
+            } catch {
+                clearTimeout(timer);
+                if (pendingBindingCalls.delete(reqId)) { finish(); }
+            }
+            // A timed-out call could already have run. Never replay it on the other transport.
+            return;
+        }
+        if (!payload.bridgeUrl || !loopbackUrl.test(payload.bridgeUrl.trim())) {
+            finish();
             return;
         }
         try {
-            const bodyObj: Record<string, unknown> = { command, source };
-            if (extra && typeof extra === 'object') {
-                const extraKeys = Object.keys(extra);
-                for (let i = 0; i < extraKeys.length; i++) {
-                    const k = extraKeys[i];
-                    if (extra[k] !== undefined) {
-                        bodyObj[k] = extra[k];
-                    }
-                }
-            }
             const baseUrl = payload.bridgeUrl.trim().replace(/\/+$/, '');
             fetch(baseUrl + '/api/overlay/action', {
                 method: 'POST',
                 mode: 'cors',
                 credentials: 'omit',
+                redirect: 'error',
                 headers: {
                     'Content-Type': 'application/json',
                     'X-Monitor-Token': payload.bridgeToken,
                 },
-                body: JSON.stringify(bodyObj),
-            }).then(async (res) => {
-                const statusCode = res && typeof res.status === 'number' ? res.status : 0;
-                const isOk = Boolean(res && res.ok);
-                let body: Record<string, unknown> | null = null;
-                if (res && typeof res.json === 'function') {
-                    try { body = (await res.json()) as Record<string, unknown>; } catch { body = null; }
-                }
-                const errCode = body && typeof body.code === 'string' ? body.code : undefined;
-                if (feedbackEl) {
-                    if (statusCode === 409 || errCode === 'StaleMemberHandle') {
-                        feedbackEl.textContent = bi(payload.language || 'both', 'List updated', '列表已更新');
-                    } else {
-                        feedbackEl.textContent = isOk
-                            ? bi(payload.language || 'both', 'Sent', '已发送')
-                            : bi(payload.language || 'both', 'Unavailable', '不可用');
-                    }
-                }
-                if (onResult) {
-                    const resultObj = (body && typeof body.result === 'object' && body.result !== null)
-                        ? (body.result as BridgeActionReceipt)
-                        : {};
-                    onResult(isOk && (!body || body.ok === true), {
-                        ...resultObj,
-                        statusCode,
-                        code: errCode,
-                        error: body && typeof body.error === 'string' ? body.error : undefined,
-                    });
-                }
-            }).catch(() => {
-                if (feedbackEl) {
-                    feedbackEl.textContent = bi(payload.language || 'both', 'Offline', '未连接');
-                }
-                if (onResult) { onResult(false); }
-            });
-        } catch {
-            if (onResult) { onResult(false); }
-        }
+                body: JSON.stringify(body),
+            }).then(async res => {
+                let response: Partial<CdpOverlayActionReceipt> | undefined;
+                try { response = await res.json(); } catch { /* A body is optional for non-focus actions. */ }
+                finish({
+                    ok: Boolean(res?.ok && (!response || response.ok === true)),
+                    statusCode: res?.status,
+                    result: response?.result,
+                    code: response?.code,
+                    error: response?.error,
+                });
+            }).catch(() => finish());
+        } catch { finish(); }
     }
 
     function triggerWorkerInspectAction(
@@ -1310,7 +1370,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 auxBtn.click();
             }
         } catch { /* ignore */ }
-        if (!hasLoopbackBridge(payload)) { return; }
+        if (!hasOverlayActionChannel(payload)) { return; }
         const lang = payload.language || 'both';
         sendBridgeAction(
             payload,
@@ -1352,7 +1412,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 toggledHostSidebar = true;
             }
         } catch { /* ignore */ }
-        if (hasLoopbackBridge(payload)) {
+        if (hasOverlayActionChannel(payload)) {
             sendBridgeAction(payload, 'openPanel', source, feedbackEl, targetTab ? { targetTab } : undefined);
         } else if (toggledHostSidebar && feedbackEl) {
             feedbackEl.textContent = bi((payload && payload.language) || 'both', 'Opened', '已打开');
@@ -2169,7 +2229,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
     function syncHubConversationFocus(): void {
         if (!state.topBarEnabled && !state.composerEnabled) { return; }
-        if (!hasLoopbackBridge(state.payload)) { return; }
+        if (!hasOverlayActionChannel(state.payload)) { return; }
         const detected = detectHubConversationFocus();
         if (!detected) { return; }
         const key = detected.conversationId
@@ -2177,9 +2237,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             : (detected.isNewConversation ? 'new' : '');
         if (!key) { return; }
         const { bridgeUrl, bridgeToken } = state.payload;
+        const channelKey = actionBinding(state.payload) ? CDP_ACTION_BINDING_NAME : (bridgeUrl || '');
         let delivery = state.focusDelivery;
-        if (!delivery || delivery.key !== key || delivery.bridgeUrl !== bridgeUrl || delivery.bridgeToken !== bridgeToken) {
-            delivery = { key, bridgeUrl, bridgeToken, revision: ++state.focusRevision, status: 'ready' };
+        if (!delivery || delivery.key !== key || delivery.channelKey !== channelKey || delivery.bridgeToken !== bridgeToken) {
+            delivery = { key, channelKey, bridgeToken, revision: ++state.focusRevision, status: 'ready' };
             state.focusDelivery = delivery;
         }
         if (delivery.status !== 'ready') { return; }
@@ -2194,6 +2255,13 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             if (state.focusDelivery !== current) { return; }
             current.status = ok && receipt?.accepted === true && receipt.ackFocusRevision === current.revision
                 ? 'accepted' : 'ready';
+            // A reloaded Hub restarts its counter, but the Sidecar retains the window's last revision.
+            const acknowledged = receipt?.ackFocusRevision;
+            if (ok && receipt?.accepted === false && typeof acknowledged === 'number'
+                && Number.isSafeInteger(acknowledged) && acknowledged >= current.revision
+                && acknowledged < Number.MAX_SAFE_INTEGER) {
+                current.revision = state.focusRevision = acknowledged + 1;
+            }
         });
     }
 
@@ -2222,6 +2290,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         host.setAttribute('data-contrast', state.highContrast ? 'high' : 'normal');
         host.setAttribute('data-a11y-pattern', state.a11yPatternOverlay ? 'true' : 'false');
         host.setAttribute('data-density', state.topBarDensity);
+        host.setAttribute('data-hide-hover-tips', String(state.payload?.showPanelHoverTooltips === false));
     }
 
     function syncThemes(): void {
@@ -2341,6 +2410,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             state.composerRefs.popover.classList.remove('is-open');
             closeTopLayerPopover(state.composerRefs.popover);
             state.composerRefs.trigger.setAttribute('aria-expanded', 'false');
+            state.composerRefs.trigger.setAttribute('aria-pressed', 'false');
             if (clearPin) {
                 state.composerRefs.trigger.classList.remove('is-pinned');
                 state.composerRefs.pinBadge.style.display = 'none';
@@ -2373,6 +2443,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         trigger.setAttribute('aria-haspopup', 'dialog');
         trigger.setAttribute('aria-expanded', 'false');
         trigger.setAttribute('aria-label', 'Context window usage');
+        trigger.setAttribute('aria-pressed', 'false');
         // Preserve active chat composer focus on pointer interaction
         preventFocusStealOnMouseDown(trigger);
 
@@ -2430,7 +2501,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         svg.appendChild(track);
         svg.appendChild(arc);
         svg.appendChild(ringSegmentsGroup);
-        const pctCenter = el('span', 'acm-ring-pct acm-num', '0');
+        const pctCenter = el('span', 'acm-ring-pct acm-num', '—');
         trigger.appendChild(svg);
         trigger.appendChild(pctCenter);
 
@@ -2444,9 +2515,18 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const headRight = el('div', 'acm-pop-header-right');
         const healthBadge = el('span', 'acm-pill-badge is-good', 'Healthy');
         const pinBadge = el('span', 'acm-pill-badge is-accent', 'Pinned');
+        const closeBtn = el('button', 'acm-btn', '×');
+        closeBtn.type = 'button';
+        closeBtn.setAttribute('data-action', 'close');
+        closeBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            if (document.activeElement === host) { trigger.focus?.(); }
+            closeComposerPopover(true);
+        });
         pinBadge.style.display = 'none';
         headRight.appendChild(healthBadge);
         headRight.appendChild(pinBadge);
+        headRight.appendChild(closeBtn);
         head.appendChild(titleEl);
         head.appendChild(headRight);
 
@@ -2601,6 +2681,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         popover.appendChild(modelRow);
         popover.appendChild(meterWrap);
         popover.appendChild(meterCaption);
+        const ringKey = el('div', 'acm-ring-key acm-num');
+        popover.appendChild(ringKey);
         popover.appendChild(minibarWrap);
         popover.appendChild(handoffBanner);
         popover.appendChild(inspectRow);
@@ -2618,6 +2700,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         function openPop(): void {
             clearComposerHoverTimers();
+            if (!state.composerOpen) { popover.scrollTop = 0; }
             state.composerOpen = true;
             trigger.setAttribute('aria-expanded', 'true');
             positionPopoverNear(trigger, popover, true);
@@ -2628,7 +2711,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 clearTimeout(state.composerHideTimer);
                 state.composerHideTimer = null;
             }
-            if (state.composerOpen || state.composerPinned) {
+            if (state.payload?.showPanelHoverTooltips === false || state.composerOpen || state.composerPinned) {
                 return;
             }
             if (state.composerHoverOpenTimer) {
@@ -2660,7 +2743,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         trigger.addEventListener('mouseenter', scheduleOpenPopWithIntent);
         trigger.addEventListener('mouseleave', scheduleClosePop);
         trigger.addEventListener('focus', () => {
-            if (!state.composerOpen) {
+            if (!state.composerOpen && state.payload?.showPanelHoverTooltips !== false) {
                 openPop();
             }
         });
@@ -2676,12 +2759,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             }
         });
         popover.addEventListener('mouseleave', scheduleClosePop);
+        popover.addEventListener('focusin', clearComposerHoverTimers);
+        popover.addEventListener('focusout', scheduleClosePop);
 
         trigger.addEventListener('click', (ev) => {
             ev.stopPropagation();
             clearComposerHoverTimers();
             state.composerPinned = !state.composerPinned;
             trigger.classList.toggle('is-pinned', state.composerPinned);
+            trigger.setAttribute('aria-pressed', String(state.composerPinned));
             pinBadge.style.display = state.composerPinned ? '' : 'none';
             if (state.composerPinned) {
                 openPop();
@@ -2700,10 +2786,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 nav.clipboard.writeText(brief).then(() => {
                     actionFeedback.textContent = bi(lang, 'Copied', '已复制');
                 }).catch(() => {
-                    actionFeedback.textContent = bi(lang, 'Ready', '已生成');
+                    actionFeedback.textContent = bi(lang, 'Copy failed', '复制失败');
                 });
             } else {
-                actionFeedback.textContent = bi(lang, 'Copied', '已复制');
+                actionFeedback.textContent = bi(lang, 'Clipboard unavailable', '无法使用剪贴板');
             }
         });
 
@@ -2742,6 +2828,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             titleEl,
             healthBadge,
             pinBadge,
+            closeBtn,
             modelNameEl,
             pctHeroEl,
             meterFill,
@@ -2749,6 +2836,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             tick200k,
             capTokens,
             capWatermarks,
+            ringKey,
             headroomEl,
             minibarWrap,
             minibarSvg,
@@ -2826,7 +2914,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             || (typeof p.contextPct === 'number' && Number.isFinite(p.contextPct));
         const isIncomplete = p.isIncomplete === true
             || (!isZeroStepFresh && p.primaryPct === null && (p.healthStatus === 'incomplete' || p.primaryPctText === '—' || !hasNumericPct))
-            || (!isZeroStepFresh && !hasNumericPct && primaryDenom === null);
+            || (!isZeroStepFresh && !hasNumericPct);
 
         const compactionWarningLevel: 'none' | 'elevated' | 'critical' | 'overflow' =
             p.compactionWarningLevel === 'overflow' || p.compactionWarningLevel === 'critical' || p.compactionWarningLevel === 'elevated'
@@ -2982,7 +3070,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         const usedTokens = typeof p.contextUsedTokens === 'number' && Number.isFinite(p.contextUsedTokens) && p.contextUsedTokens >= 0
             ? p.contextUsedTokens
-            : 0;
+            : null;
         const secondarySuffix = actualBasis === 'compaction'
             && p.contextNativeLimit
             && primaryDenom
@@ -2995,7 +3083,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 ? (' (' + formatCompact(p.contextEffectiveLimit) + ' compact)')
                 : '');
         const capTokensText = formatCompact(usedTokens) + ' / ' + (primaryDenom !== null ? formatCompact(primaryDenom) : '—') + secondarySuffix;
-        const remainingTokens = primaryDenom !== null ? Math.max(0, primaryDenom - usedTokens) : null;
+        const remainingTokens = primaryDenom !== null && usedTokens !== null ? Math.max(0, primaryDenom - usedTokens) : null;
 
         return {
             isIncomplete: false,
@@ -3034,36 +3122,66 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         p: CdpOverlayRuntimePayload,
         view: ResolvedOverlayContextView,
         lang: string,
-    ): { state: 'idle' | 'recommended' | 'active' | 'compacted'; label: string; cls: string; tip: string } {
+    ): { state: 'idle' | 'recommended' | 'active' | 'compacted'; label: string; cls: string; tip: string; count: number } {
         const explicit = typeof p.compactionState === 'string' ? p.compactionState.trim().toLowerCase() : '';
+        const compactionCount = typeof p.compactionCount === 'number' && Number.isFinite(p.compactionCount) && p.compactionCount >= 1
+            ? Math.floor(p.compactionCount)
+            : 0;
+        const countTipSuffixEn = compactionCount >= 1 ? (' · Compactions: ' + compactionCount) : '';
+        const countTipSuffixZh = compactionCount >= 1 ? (' · 压缩次数：' + compactionCount) : '';
+
         if (explicit === 'active') {
             return {
                 state: 'active',
-                label: bi(lang, '/compact running', '正在执行 /compact'),
+                label: compactionCount >= 1
+                    ? bi(lang, '/compact running (×' + compactionCount + ')', '正在执行 /compact（已压缩 ' + compactionCount + ' 次）')
+                    : bi(lang, '/compact running', '正在执行 /compact'),
                 cls: 'acm-pill-badge is-accent acm-compact-badge acm-has-tip',
-                tip: bi(lang, 'Context compaction is currently in progress', '正在压缩上下文历史以释放窗口空间'),
+                tip: bi(
+                    lang,
+                    'Context compaction is currently in progress' + countTipSuffixEn,
+                    '正在压缩上下文历史以释放窗口空间' + countTipSuffixZh,
+                ),
+                count: compactionCount,
             };
         }
-        if (explicit === 'compacted' || p.compactionDetected === true) {
+        // The Sidecar reports compactionDetected for the rest of the session after any checkpoint.
+        // A historical count must not hide current window pressure.
+        if (explicit === 'recommended' || (explicit !== 'compacted' && (view.compactionWarningActive || view.severity === 'danger'))) {
+            return {
+                state: 'recommended',
+                label: compactionCount >= 1
+                    ? bi(lang, 'Suggest /compact (×' + compactionCount + ')', '建议执行 /compact（已压缩 ' + compactionCount + ' 次）')
+                    : bi(lang, 'Suggest /compact', '建议执行 /compact'),
+                cls: 'acm-pill-badge acm-compact-badge acm-has-tip ' + (view.severity === 'danger' ? 'is-danger' : 'is-warn'),
+                tip: bi(
+                    lang,
+                    'Context is nearing compaction threshold — consider running /compact' + countTipSuffixEn,
+                    '上下文接近自动压缩上限，建议适时执行 /compact' + countTipSuffixZh,
+                ),
+                count: compactionCount,
+            };
+        }
+        if (explicit === 'compacted' || p.compactionDetected === true || compactionCount > 0) {
             const drop = typeof p.checkpointCompressionDrop === 'number' && Number.isFinite(p.checkpointCompressionDrop) && p.checkpointCompressionDrop > 0
                 ? (' -' + formatCompact(p.checkpointCompressionDrop))
                 : '';
+            const baseLabel = compactionCount >= 1
+                ? bi(lang, 'Compacted ×' + compactionCount, '已压缩 ' + compactionCount + ' 次')
+                : bi(lang, 'Compacted (/compact)', '已压缩 (/compact)');
             return {
                 state: 'compacted',
-                label: bi(lang, 'Compacted (/compact)', '已压缩 (/compact)') + drop,
+                label: baseLabel + drop,
                 cls: 'acm-pill-badge is-good acm-compact-badge acm-has-tip',
-                tip: bi(lang, 'Recent /compact checkpoint reduced context footprint', '最近一次 /compact 压缩已释放上下文占用'),
+                tip: bi(
+                    lang,
+                    (drop ? 'Recent /compact checkpoint reduced context footprint' : 'Session context compacted earlier') + countTipSuffixEn,
+                    (drop ? '最近一次 /compact 压缩已释放上下文占用' : '本会话已触发上下文压缩') + countTipSuffixZh,
+                ),
+                count: compactionCount,
             };
         }
-        if (explicit === 'recommended' || view.compactionWarningActive || view.severity === 'danger') {
-            return {
-                state: 'recommended',
-                label: bi(lang, 'Suggest /compact', '建议执行 /compact'),
-                cls: 'acm-pill-badge acm-compact-badge acm-has-tip ' + (view.severity === 'danger' ? 'is-danger' : 'is-warn'),
-                tip: bi(lang, 'Context is nearing compaction threshold — consider running /compact', '上下文接近自动压缩上限，建议适时执行 /compact'),
-            };
-        }
-        return { state: 'idle', label: '', cls: 'acm-pill-badge acm-compact-badge', tip: '' };
+        return { state: 'idle', label: '', cls: 'acm-pill-badge acm-compact-badge', tip: '', count: 0 };
     }
 
     function renderV2SwarmWorkersInto(
@@ -3102,7 +3220,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         for (let i = 0; i < workers.length; i++) {
             const w = workers[i];
             if (!w || typeof w.name !== 'string') { continue; }
-            const canClick = Boolean(w.memberHandle && hasLoopbackBridge(payload));
+            const canClick = Boolean(w.memberHandle && hasOverlayActionChannel(payload));
             const row = canClick
                 ? el('button', w.isInspected ? 'acm-swarm-row is-clickable is-inspected' : 'acm-swarm-row is-clickable')
                 : el('div', w.isInspected ? 'acm-swarm-row is-inspected' : 'acm-swarm-row');
@@ -3229,8 +3347,6 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     function resolveQuotaDisplayConfig(p: CdpOverlayRuntimePayload, lang: string): {
         windowMode: '5h' | '7d' | 'tightest';
         directionMode: 'remaining' | 'used';
-        explicitWindow: boolean;
-        explicitDirection: boolean;
         directionLabel: string;
         windowModeLabel: string;
     } {
@@ -3238,8 +3354,6 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const rawDir = typeof p.quotaDirectionMode === 'string' ? p.quotaDirectionMode.trim().toLowerCase() : '';
         const windowMode: '5h' | '7d' | 'tightest' = rawWin === '7d' ? '7d' : (rawWin === '5h' ? '5h' : 'tightest');
         const directionMode: 'remaining' | 'used' = rawDir === 'used' ? 'used' : 'remaining';
-        const explicitWindow = rawWin === '5h' || rawWin === '7d' || rawWin === 'tightest';
-        const explicitDirection = rawDir === 'remaining' || rawDir === 'used';
         const directionLabel = directionMode === 'used'
             ? bi(lang, 'Used', '已用')
             : bi(lang, 'Remaining', '剩余');
@@ -3249,8 +3363,6 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return {
             windowMode,
             directionMode,
-            explicitWindow,
-            explicitDirection,
             directionLabel,
             windowModeLabel,
         };
@@ -3283,27 +3395,25 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.arc.classList.toggle('is-warn', view.severity === 'warn');
         r.arc.classList.toggle('is-danger', view.severity === 'danger');
 
-        // Outer Quota Arc (<65% usedPct Graphite, 65-84% warn, >=85% danger) + 2-tone .q-elapsed tick
-        let quotaUsedPct: number | null = null;
-        let quotaElapsedPct: number | null = null;
-        if (p.v2 && p.v2.quotaPace) {
-            quotaUsedPct = clampNum(p.v2.quotaPace.usedPct, 0, 100);
-            quotaElapsedPct = p.v2.quotaPace.elapsedPct;
-        } else if (typeof p.tightestQuotaPct === 'number' && Number.isFinite(p.tightestQuotaPct)) {
-            quotaUsedPct = clampNum(100 - p.tightestQuotaPct, 0, 100);
-        } else if (typeof p.sessionQuota5hPct === 'number' && Number.isFinite(p.sessionQuota5hPct)) {
-            quotaUsedPct = clampNum(100 - p.sessionQuota5hPct, 0, 100);
-        }
+        // The composer always shows consumption, independent of the top bar preference.
+        const tight = selectOverlayQuota(p, 'tightest');
+        const pace = p.v2?.quotaPace;
+        const usePace = pace && validQuotaPct(pace.usedPct) && (tight.rem === null || pace.usedPct >= 100 - tight.rem);
+        const win = usePace ? pace.win : tight.win;
+        const quotaUsedPct = usePace ? pace.usedPct : tight.rem === null ? null : 100 - tight.rem;
+        const quotaElapsedPct = usePace ? pace.elapsedPct : win === '7d' ? tight.pool?.weeklyElapsedPct : tight.pool?.elapsedPct;
+        r.quotaArc.setAttribute('data-quota-horizon', win || '');
         if (quotaUsedPct !== null) {
             const qOffset = OUTER_QUOTA_CIRC * (1 - quotaUsedPct / 100);
             r.quotaArc.setAttribute('stroke-dashoffset', qOffset.toFixed(2));
-            r.quotaArc.classList.toggle('is-warn', quotaUsedPct >= 65 && quotaUsedPct < 85);
-            r.quotaArc.classList.toggle('is-danger', quotaUsedPct >= 85);
+            const health = quotaHealth(quotaUsedPct);
+            r.quotaArc.classList.toggle('is-warn', health === 'warn');
+            r.quotaArc.classList.toggle('is-danger', health === 'danger');
         } else {
             r.quotaArc.setAttribute('stroke-dashoffset', OUTER_QUOTA_CIRC.toFixed(2));
             r.quotaArc.classList.remove('is-warn', 'is-danger');
         }
-        setRadialElapsedTick(
+        const hasOuterTick = setRadialElapsedTick(
             r.quotaElapsedGroup,
             r.quotaElapsedHalo,
             r.quotaElapsedCore,
@@ -3311,7 +3421,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             16,
             12.3,
             15.7,
-            quotaElapsedPct,
+            quotaUsedPct === null ? null : quotaElapsedPct,
         );
 
         // Inner 7-Segment Mineral Context Ring + 7+1 Mini Bar & Top-3 Items
@@ -3411,21 +3521,24 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.inspectSpaceBtn.style.display = p.v2 ? '' : 'none';
 
         r.pctCenter.textContent = view.ringCenterText;
-        r.trigger.setAttribute(
-            'aria-label',
-            bi(lang, 'Context usage', '上下文用量') + ' ' + view.pctText + ' · ' + view.badgeLabel,
-        );
-        r.popover.setAttribute(
-            'aria-label',
-            state.composerPinned
-                ? bi(lang, 'Context usage details (Pinned)', '上下文用量详情（冻结面板）')
-                : bi(lang, 'Context usage details', '上下文用量详情'),
-        );
+        const period = win === '7d' ? bi(lang, 'Outer · weekly used', '外环 · 每周已用')
+            : win === '5h' ? bi(lang, 'Outer · 5h used', '外环 · 5 小时已用')
+                : bi(lang, 'Outer · used (unknown window)', '外环 · 已用（时段未知）');
+        const outer = quotaUsedPct === null ? bi(lang, 'Outer · quota unavailable', '外环 · 暂无配额数据')
+            : period + ' ' + formatQuotaLevelPercent(quotaUsedPct, true);
+        r.ringKey.textContent = bi(lang, lang === 'both' ? 'Inner · context' : 'Inner · context used', '内环 · 上下文已用') + ' ' + view.pctText
+            + '\n' + outer
+            + (quotaUsedPct !== null && copyReg === 'technical'
+                ? ' · ' + bi(lang, 'Lowest remaining across pools', '取各池剩余最少的窗口') : '')
+            + (hasOuterTick ? '\n' + quotaTickLabel(lang, true) : '');
+        r.trigger.setAttribute('aria-label', r.ringKey.textContent + ' · ' + view.badgeLabel);
+        r.popover.setAttribute('aria-label', bi(lang, 'Context usage details', '上下文用量详情'));
+        r.closeBtn.setAttribute('aria-label', bi(lang, 'Close', '关闭'));
 
         r.titleEl.textContent = bi(lang, 'Usage', '用量');
         r.healthBadge.className = view.badgeCls;
         r.healthBadge.textContent = view.badgeLabel;
-        r.pinBadge.textContent = bi(lang, 'Pinned', '冻结面板');
+        r.pinBadge.textContent = bi(lang, 'Pinned', '已固定');
         r.modelNameEl.textContent = p.modelName || bi(lang, 'No active model', '暂无活跃模型');
         r.pctHeroEl.textContent = view.pctText;
         r.pctHeroEl.classList.toggle('is-warn', view.severity === 'warn');
@@ -3482,6 +3595,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         // `/compact` state indicator
         r.compactRow.setAttribute('data-compact-state', compactInfo.state);
+        if (compactInfo.count > 0) {
+            r.compactRow.setAttribute('data-compaction-count', String(compactInfo.count));
+        } else {
+            r.compactRow.removeAttribute?.('data-compaction-count');
+        }
         if (compactInfo.state !== 'idle') {
             r.compactRow.style.display = 'flex';
             r.compactLabel.textContent = bi(lang, 'Compaction (/compact)', '压缩状态 (/compact)');
@@ -3492,19 +3610,18 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             r.compactBadge.setAttribute('aria-label', compactInfo.label + ' — ' + compactInfo.tip);
         } else {
             r.compactRow.style.display = 'none';
+            r.compactBadge.textContent = '';
+            r.compactBadge.removeAttribute?.('data-tooltip');
+            r.compactBadge.removeAttribute?.('aria-label');
         }
 
         // Performance
         r.perfLabel.textContent = bi(lang, 'Performance', '性能');
-        r.speedModeTag.textContent = speedInfo.mode === 'e2e'
-            ? bi(lang, 'E2E', '端到端 E2E')
-            : bi(lang, 'Decode', '生成速率 Decode');
+        r.speedModeTag.textContent = speedBasis(lang, speedInfo.mode === 'e2e', copyReg);
         r.speedModeTag.setAttribute('data-speed-mode', speedInfo.mode);
-        r.kvSpeed.k.textContent = speedInfo.mode === 'e2e'
-            ? bi(lang, 'E2E Speed (Model Call)', '模型调用端到端速度')
-            : bi(lang, 'Output Speed (Decode)', '输出速度（Decode）');
+        r.kvSpeed.k.textContent = bi(lang, 'Output speed', '输出速度');
         r.kvAvgSpeed.k.textContent = bi(lang, 'Avg Output Speed', '平均速度');
-        r.kvTtft.k.textContent = bi(lang, 'First Token (TTFT)', '首字延迟');
+        r.kvTtft.k.textContent = bi(lang, copyReg === 'technical' ? 'First token (TTFT)' : 'First token', '首字延迟');
 
         clearChildren(r.kvSpeed.v);
         const composerSpeed = typeof p.displaySpeedTps === 'number' && Number.isFinite(p.displaySpeedTps) && p.displaySpeedTps > 0
@@ -3544,7 +3661,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.kvQuotaCap.k.textContent = bi(lang, 'Est. Quota Cap', '估算等效配额');
         r.kvInOut.k.textContent = bi(lang, 'Input / Output', '输入 / 输出');
         r.kvCacheRead.k.textContent = bi(lang, 'Cache Read', '缓存读取');
-        r.kvTotal.k.textContent = bi(lang, 'Current Chat Tokens', '当前会话总 Tokens');
+        r.kvTotal.k.textContent = bi(lang, 'Current Chat Tokens', '当前会话总词元');
 
         clearChildren(r.kvCost.v);
         const costStr = formatUsd(p.estCostUsd, p.estCostFormatted);
@@ -3575,7 +3692,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         // Bottom pill summary
         const summaryParts: string[] = [];
         if (typeof p.recentCacheHitPct === 'number' && Number.isFinite(p.recentCacheHitPct)) {
-            summaryParts.push('CH ' + Math.round(p.recentCacheHitPct) + '%');
+            summaryParts.push((copyReg === 'technical' ? 'CH' : bi(lang, 'Cache', '缓存命中')) + ' ' + Math.round(p.recentCacheHitPct) + '%');
         }
         if (p.isShortSample) {
             summaryParts.push(bi(lang, 'Short sample', '短样本'));
@@ -3593,7 +3710,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.openBtn.setAttribute('aria-label', openLabel);
         r.refreshBtn.textContent = refreshLabel;
         r.refreshBtn.setAttribute('aria-label', refreshLabel);
-        const hasBridge = hasLoopbackBridge(p);
+        const hasBridge = hasOverlayActionChannel(p);
         const canOpenDirectly = Boolean(findVisibleAuxSidebarToggle());
         r.openBtn.style.display = (hasBridge || canOpenDirectly) ? '' : 'none';
         r.refreshBtn.style.display = hasBridge ? '' : 'none';
@@ -3751,6 +3868,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         clearTopBarHoverTimers();
         const nextView = normalizeTopBarView(view);
         closeOverflowMenu();
+        if (state.topBarActiveView !== nextView) { state.topBarRefs.quotaPopover.scrollTop = 0; }
         state.topBarActiveView = nextView;
         state.topBarPinned = pin;
         state.topBarRefs.quotaPopover.setAttribute('data-active-view', nextView);
@@ -3801,7 +3919,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         quotaPill.setAttribute('aria-expanded', 'false');
         const qRing = makeMiniRing(false, true);
         const qPctText = el('span', '', '—');
-        const qWinTag = el('span', 'acm-bar-tag', '5h');
+        const qWinTag = el('span', 'acm-bar-tag', '');
         quotaPill.appendChild(qRing.svg);
         quotaPill.appendChild(qPctText);
         quotaPill.appendChild(qWinTag);
@@ -3813,7 +3931,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         ctxPill.setAttribute('aria-haspopup', 'dialog');
         ctxPill.setAttribute('aria-expanded', 'false');
         const cRing = makeMiniRing(true, false);
-        const cPctText = el('span', '', '0%');
+        const cPctText = el('span', '', '—');
         const cCacheDot = el('span', 'acm-cache-dot');
         cCacheDot.style.display = 'none';
         const cTurnsTag = el('span', 'acm-bar-tag', '');
@@ -3831,7 +3949,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         speedPill.setAttribute('aria-expanded', 'false');
 
         // 4. Cost / cumulative recorded tokens pill
-        const totalPill = el('button', 'acm-bar-pill acm-num', '0');
+        const totalPill = el('button', 'acm-bar-pill acm-num', '—');
         totalPill.type = 'button';
         totalPill.setAttribute('data-view', 'total');
         totalPill.setAttribute('aria-haspopup', 'dialog');
@@ -3921,6 +4039,16 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                     : slotKey;
                 openTopBarView(targetKey, getTopBarPillForView(targetKey), true);
             });
+            tabBtn.addEventListener('keydown', ev => {
+                const next = ev.key === 'ArrowRight' ? ti + 1 : ev.key === 'ArrowLeft' ? ti - 1
+                    : ev.key === 'Home' ? 0 : ev.key === 'End' ? -1 : null;
+                if (next === null || ev.ctrlKey || ev.metaKey || ev.altKey) { return; }
+                ev.preventDefault();
+                const n = TOPBAR_TAB_SLOTS.length;
+                const target = qpTabs[TOPBAR_TAB_SLOTS[(next + n) % n]];
+                target.focus();
+                target.click();
+            });
             qpTabs[slotKey] = tabBtn;
             if (slotKey === 'cost') {
                 qpTabs.total = tabBtn;
@@ -3972,8 +4100,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
 
         function bindTopBarPillHover(pill: HTMLButtonElement, viewKey: CdpTopBarViewKey): void {
+            const open = () => openTopBarView(viewKey === 'total' ? resolvePreferredCostViewKey(state.payload) : viewKey, pill, false);
             pill.addEventListener('mouseenter', () => {
-                if (state.topBarPinned) { return; }
+                if (state.topBarPinned || state.payload?.showPanelHoverTooltips === false) { return; }
                 if (state.topBarHoverCloseTimer) {
                     clearTimeout(state.topBarHoverCloseTimer);
                     state.topBarHoverCloseTimer = null;
@@ -3987,14 +4116,14 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 const isWarmSibling = nowMs <= state.topBarWarmUntilMs;
                 if (isAlreadyHoverOpen || isWarmSibling) {
                     state.topBarWarmUntilMs = nowMs + HOVER_WARM_SIBLING_WINDOW_MS;
-                    openTopBarView(viewKey, pill, false);
+                    open();
                     return;
                 }
                 state.topBarHoverOpenTimer = setTimeout(() => {
                     state.topBarHoverOpenTimer = null;
                     if (!state.topBarPinned) {
                         state.topBarWarmUntilMs = Date.now() + HOVER_WARM_SIBLING_WINDOW_MS;
-                        openTopBarView(viewKey, pill, false);
+                        open();
                     }
                 }, HOVER_INTENT_DELAY_MS);
             });
@@ -4004,34 +4133,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         bindTopBarPillHover(quotaPill, 'quota');
         bindTopBarPillHover(ctxPill, 'context');
         bindTopBarPillHover(speedPill, 'speed');
-        totalPill.addEventListener('mouseenter', () => {
-            if (state.topBarPinned) { return; }
-            const costView = resolvePreferredCostViewKey(state.payload);
-            if (state.topBarHoverCloseTimer) {
-                clearTimeout(state.topBarHoverCloseTimer);
-                state.topBarHoverCloseTimer = null;
-            }
-            if (state.topBarHoverOpenTimer) {
-                clearTimeout(state.topBarHoverOpenTimer);
-                state.topBarHoverOpenTimer = null;
-            }
-            const nowMs = Date.now();
-            const isAlreadyHoverOpen = state.topBarActiveView !== null && !state.topBarPinned;
-            const isWarmSibling = nowMs <= state.topBarWarmUntilMs;
-            if (isAlreadyHoverOpen || isWarmSibling) {
-                state.topBarWarmUntilMs = nowMs + HOVER_WARM_SIBLING_WINDOW_MS;
-                openTopBarView(costView, totalPill, false);
-                return;
-            }
-            state.topBarHoverOpenTimer = setTimeout(() => {
-                state.topBarHoverOpenTimer = null;
-                if (!state.topBarPinned) {
-                    state.topBarWarmUntilMs = Date.now() + HOVER_WARM_SIBLING_WINDOW_MS;
-                    openTopBarView(resolvePreferredCostViewKey(state.payload), totalPill, false);
-                }
-            }, HOVER_INTENT_DELAY_MS);
-        });
-        totalPill.addEventListener('mouseleave', scheduleTopBarHoverClose);
+        bindTopBarPillHover(totalPill, 'total');
         bindTopBarPillHover(teamPill, 'team');
 
         quotaPopover.addEventListener('mouseenter', () => {
@@ -4081,6 +4183,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         qpCloseBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
+            if (document.activeElement === host && state.topBarActiveView) {
+                const pill = getTopBarPillForView(state.topBarActiveView);
+                (pill && !pill.classList.contains('is-hidden') ? pill : overflowBtn).focus?.();
+            }
             closeTopBarPopover();
         });
 
@@ -4144,6 +4250,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const auxBtn = findVisibleAuxSidebarToggle();
         const auxOpen = Boolean(auxBtn && auxBtn.getAttribute('aria-expanded') === 'true');
         const wcoPx = computeWcoInsetPx(state.topBarAnchorMode === 'fixed');
+        let available = vw;
         let hideTotal = false;
         let hideSpeed = false;
         let hideCtx = false;
@@ -4212,6 +4319,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 freeSpace = Math.max(0, rightChromeLeft - leftObstruction - nativeBtnW - crumbReserve - 24);
             }
 
+            available = freeSpace;
             hideTotal = freeSpace < 340;
             hideSpeed = freeSpace < 275;
             hideCtx = freeSpace < 195;
@@ -4238,6 +4346,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                     }
                 }
             } catch { /* ignore */ }
+            available = effectiveWidth;
             const totalThreshold = auxOpen ? 1360 : 1120;
             const speedThreshold = auxOpen ? 1040 : 860;
             const ctxThreshold = auxOpen ? 760 : 620;
@@ -4252,6 +4361,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             }
         }
 
+        const both = !state.payload?.language || state.payload.language === 'both';
+        r.cluster.classList.toggle('is-roomy', available >= (both ? 690 : 510));
+        r.cluster.classList.toggle('is-narrow', available < (both ? 610 : 440));
         r.totalPill.classList.toggle('is-hidden', hideTotal);
         r.speedPill.classList.toggle('is-hidden', hideSpeed);
         r.ctxPill.classList.toggle('is-hidden', hideCtx);
@@ -4315,7 +4427,20 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
     }
 
+    function quotaLabel(lang: string, win: string, used: boolean, missing: boolean): string {
+        const en = win === '7d' ? 'Weekly quota' : win === '5h' ? '5-hour quota' : 'Quota';
+        const zh = win === '7d' ? '每周配额' : win === '5h' ? '5 小时配额' : '配额';
+        return bi(lang, en + (missing ? ' unavailable' : used ? ' used' : ' remaining'),
+            zh + (missing ? '暂无数据' : used ? '已用' : '剩余'))
+            + (win === 'tightest' && !missing ? bi(lang, ' (unknown window)', '（时段未知）') : '');
+    }
+
+    function quotaTickLabel(lang: string, used: boolean): string {
+        return used ? bi(lang, 'The mark shows elapsed time', '短线表示已过时间') : bi(lang, 'The mark shows time left', '短线表示剩余时间');
+    }
+
     function buildQuotaBarNode(
+        win: '5h' | '7d' | null,
         label: string,
         remainingPct: number | null | undefined,
         resetText: string,
@@ -4326,14 +4451,13 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const row = el('div', 'acm-qp-bar-row');
         const meta = el('div', 'acm-qp-bar-meta');
         const left = el('span', 'acm-k', label);
-        const hasNum = typeof remainingPct === 'number' && Number.isFinite(remainingPct) && remainingPct >= 0 && remainingPct <= 100;
-        const remClamped = hasNum ? clampNum(remainingPct, 0, 100) : null;
+        const remClamped = validQuotaPct(remainingPct) ? remainingPct : null;
         const displayPct = remClamped !== null
             ? (directionMode === 'used' ? clampNum(100 - remClamped, 0, 100) : remClamped)
             : null;
         const dirSuffix = displayPct !== null && directionLabel ? (' ' + directionLabel) : '';
         const cleanVal = cleanNonEmptyText(valueText);
-        const rightText = (displayPct !== null ? (Math.round(displayPct) + '%' + dirSuffix) : '—')
+        const rightText = formatQuotaLevelPercent(displayPct, directionMode === 'used') + dirSuffix
             + (cleanVal ? (' · ' + cleanVal) : '')
             + (resetText ? (' · ' + resetText) : '');
         const right = el('span', 'acm-v acm-num', rightText);
@@ -4342,11 +4466,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         const track = el('div', 'acm-qp-track');
         const fill = el('div', 'acm-qp-fill');
+        fill.setAttribute('data-quota-horizon', win || '');
         if (remClamped !== null && displayPct !== null) {
-            fill.style.width = displayPct.toFixed(1) + '%';
-            // Color severity ALWAYS reflects remaining headroom (danger < 20% remaining / > 80% used)
-            if (remClamped < 20) { fill.classList.add('is-danger'); }
-            else if (remClamped < 50) { fill.classList.add('is-warn'); }
+            fill.style.width = displayPct + '%';
+            const health = quotaHealth(100 - remClamped);
+            if (health === 'warn' || health === 'danger') { fill.classList.add('is-' + health); }
         } else {
             fill.style.width = '0%';
             fill.classList.add('is-unknown');
@@ -4401,6 +4525,17 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const qCfg = resolveQuotaDisplayConfig(p, lang);
         const masked = isOverlayPrivacyMasked(p);
         const currentPool = findCurrentSessionPool(p);
+        const used = qCfg.directionMode === 'used';
+        if (state.compactFallbackActive || p.quotaPoolsTrimmed) {
+            const selected = selectOverlayQuota(p, qCfg.windowMode);
+            const selectedLabel = quotaLabel(lang, selected.win ?? qCfg.windowMode, used, selected.rem === null);
+            body.appendChild(el('div', 'acm-qp-meta', bi(lang, 'Summary only · details in Quotas', '精简显示，可到配额页查看详情')));
+            body.appendChild(buildQuotaBarNode(selected.win, selectedLabel, selected.rem, '', qCfg.directionMode));
+            if (state.compactFallbackActive) { return; }
+        }
+        if (state.topBarRefs?.qRing.elapsedGroup?.style.display === '') {
+            body.appendChild(el('div', 'acm-qp-meta', quotaTickLabel(lang, used)));
+        }
 
         const sessionSec = el('div', 'acm-qp-section');
         const modeHead = el('div', 'acm-quota-mode-row');
@@ -4429,7 +4564,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             ? '7d'
             : (qCfg.windowMode === '5h'
                 ? '5h'
-                : (p.tightestQuotaWindowTag === '7d' || (!p.tightestQuotaWindowTag && curPoolPrimaryWin === '7d')
+                : (weeklyTag(p.tightestQuotaWindowTag) || (!p.tightestQuotaWindowTag && curPoolPrimaryWin === '7d')
                     ? '7d'
                     : (p.tightestQuotaWindowTag === '5h' || (!p.tightestQuotaWindowTag && curPoolPrimaryWin === '5h')
                         ? '5h'
@@ -4461,51 +4596,26 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         sessTop.appendChild(sessRight);
         sessionCard.appendChild(sessTop);
 
-        const sess5hPct = p.sessionQuota5hPct;
+        const sess5hPct = p.sessionQuota5hPct === undefined && currentPool
+            ? poolQuotaPct(currentPool, '5h') : p.sessionQuota5hPct;
+        const sessWeeklyPct = p.sessionQuotaWeeklyPct === undefined && currentPool
+            ? poolQuotaPct(currentPool, '7d') : p.sessionQuotaWeeklyPct;
         const sess5hVal = cleanNonEmptyText(p.sessionQuota5hValueText)
             || cleanNonEmptyText(p.fiveHourValueText)
             || cleanNonEmptyText(currentPool && currentPool.fiveHourValueText);
         const sess7dVal = cleanNonEmptyText(p.sessionQuotaWeeklyValueText)
             || cleanNonEmptyText(p.weeklyValueText)
             || cleanNonEmptyText(currentPool && currentPool.weeklyValueText);
-        const hasWeekly = (p.sessionQuotaWeeklyPct !== undefined && p.sessionQuotaWeeklyPct !== null) || Boolean(sess7dVal);
-        if (qCfg.windowMode === '7d' && hasWeekly) {
-            sessionCard.appendChild(buildQuotaBarNode(
-                bi(lang, '7d Weekly Quota', '7 天配额'),
-                p.sessionQuotaWeeklyPct,
-                p.sessionQuotaWeeklyReset || '',
-                qCfg.directionMode,
-                qCfg.directionLabel,
-                sess7dVal,
-            ));
-            sessionCard.appendChild(buildQuotaBarNode(
-                bi(lang, '5h Quota Window', '5 小时配额窗口'),
-                sess5hPct,
-                p.sessionQuota5hReset || '',
-                qCfg.directionMode,
-                qCfg.directionLabel,
-                sess5hVal,
-            ));
-        } else {
-            sessionCard.appendChild(buildQuotaBarNode(
-                bi(lang, '5h Quota Window', '5 小时配额窗口'),
-                sess5hPct,
-                p.sessionQuota5hReset || '',
-                qCfg.directionMode,
-                qCfg.directionLabel,
-                sess5hVal,
-            ));
-            if (hasWeekly) {
-                sessionCard.appendChild(buildQuotaBarNode(
-                    bi(lang, '7d Weekly Quota', '7 天配额'),
-                    p.sessionQuotaWeeklyPct,
-                    p.sessionQuotaWeeklyReset || '',
-                    qCfg.directionMode,
-                    qCfg.directionLabel,
-                    sess7dVal,
-                ));
-            }
-        }
+        const hasWeekly = validQuotaPct(sessWeeklyPct) || Boolean(sess7dVal);
+        const five = buildQuotaBarNode('5h', bi(lang, '5h Quota Window', '5 小时配额窗口'), sess5hPct,
+            p.sessionQuota5hReset || '', qCfg.directionMode, qCfg.directionLabel, sess5hVal);
+        const week = hasWeekly || qCfg.windowMode === '7d'
+            ? buildQuotaBarNode('7d', bi(lang, '7d Weekly Quota', '7 天配额'), sessWeeklyPct,
+                p.sessionQuotaWeeklyReset || '', qCfg.directionMode, qCfg.directionLabel, sess7dVal)
+            : null;
+        if (week && qCfg.windowMode === '7d') { sessionCard.appendChild(week); }
+        sessionCard.appendChild(five);
+        if (week && qCfg.windowMode !== '7d') { sessionCard.appendChild(week); }
         if (sessMixNote) {
             const mixEl = el('div', 'acm-qp-meta', sessMixNote);
             mixEl.setAttribute('data-quota-mix-note', 'session');
@@ -4518,6 +4628,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         poolsSec.appendChild(el('div', 'acm-qp-section-title', bi(lang, 'Shared Quota Pools', '共享配额池')));
         const poolList = el('div', 'acm-pool-list');
         const pools = Array.isArray(p.quotaPools) ? p.quotaPools : [];
+        if (pools.length === 0 && p.quotaPoolsTrimmed) { return; }
         if (pools.length === 0) {
             poolList.appendChild(el('div', 'acm-k', bi(lang, 'Waiting for quota pool telemetry...', '正在等待配额池数据...')));
         } else {
@@ -4539,17 +4650,21 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 if (poolBaseline) {
                     right.appendChild(buildBaselineBadgeNode(poolBaseline, pool.baselineTone, poolMixNote));
                 }
+                const short = poolQuotaPct(pool, '5h');
+                const week = poolQuotaPct(pool, '7d');
+                const weeklyReset = pool.weeklyResetCountdown ?? (weeklyTag(pool.windowTag) ? pool.resetCountdown : undefined);
                 const reading = projectQuotaDisplay({
                     windowMode: qCfg.windowMode, directionMode: qCfg.directionMode,
-                    window5h: { remainingFraction: typeof pool.remainingPct === 'number' ? pool.remainingPct / 100 : null },
-                    window7d: { remainingFraction: typeof pool.weeklyRemainingPct === 'number' ? pool.weeklyRemainingPct / 100 : null },
+                    window5h: { remainingFraction: short === null ? null : short / 100 },
+                    window7d: { remainingFraction: week === null ? null : week / 100 },
                 });
-                const activeRem = reading.remainingPct;
-                const activeReset = reading.effectiveWindow === '7d' ? pool.weeklyResetCountdown : pool.resetCountdown;
+                // Projection chooses the window, but rounds percentages to two decimals.
+                const activeRem = reading.effectiveWindow === '7d' ? week : reading.effectiveWindow === '5h' ? short : null;
+                const activeReset = reading.effectiveWindow === '7d' ? weeklyReset : pool.resetCountdown;
                 const pool5hVal = cleanNonEmptyText(pool.fiveHourValueText);
                 const pool7dVal = cleanNonEmptyText(pool.weeklyValueText);
-                const activeVal = reading.effectiveWindow === '7d' ? pool7dVal : pool5hVal;
-                const health = activeRem === null ? 'unknown' : activeRem >= 50 ? 'good' : activeRem >= 20 ? 'warn' : 'danger';
+                const activeVal = reading.effectiveWindow === '7d' ? pool7dVal : reading.effectiveWindow === '5h' ? pool5hVal : '';
+                const health = quotaHealth(activeRem === null ? null : 100 - activeRem);
                 const healthLabel = health === 'good'
                     ? bi(lang, 'Healthy', '充裕')
                     : (health === 'warn'
@@ -4560,30 +4675,21 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 card.appendChild(top);
 
                 card.appendChild(buildQuotaBarNode(
-                    bi(lang, reading.windowLabelEn, reading.windowLabelZh), activeRem,
+                    reading.effectiveWindow, bi(lang, reading.windowLabelEn, reading.windowLabelZh), activeRem,
                     reading.isUnavailable ? '' : activeReset || '', qCfg.directionMode, qCfg.directionLabel, activeVal,
                 ));
 
-                // When implied quota cap values are present on the secondary window, surface both 5h & 7d on the pool card
-                if (reading.effectiveWindow === '7d') {
-                    if (pool5hVal) {
-                        card.appendChild(buildQuotaBarNode(
-                            bi(lang, '5-hour quota', '5 小时配额'),
-                            pool.remainingPct,
-                            pool.resetCountdown || '',
-                            qCfg.directionMode,
-                            qCfg.directionLabel,
-                            pool5hVal,
-                        ));
-                    }
-                } else if (pool7dVal) {
+                // Keep other windows labelled, including a lone weekly reading
+                // when the requested short window has no measurement.
+                const secondaryIsShort = (reading.effectiveWindow ?? qCfg.windowMode) === '7d';
+                const other = secondaryIsShort ? short : week;
+                const value = secondaryIsShort ? pool5hVal : pool7dVal;
+                if (value || (reading.isUnavailable && other !== null)) {
                     card.appendChild(buildQuotaBarNode(
-                        bi(lang, 'Weekly quota', '每周配额'),
-                        pool.weeklyRemainingPct,
-                        pool.weeklyResetCountdown || '',
-                        qCfg.directionMode,
-                        qCfg.directionLabel,
-                        pool7dVal,
+                        secondaryIsShort ? '5h' : '7d',
+                        secondaryIsShort ? bi(lang, '5-hour quota', '5 小时配额') : bi(lang, 'Weekly quota', '每周配额'),
+                        other, other === null ? '' : (secondaryIsShort ? pool.resetCountdown : weeklyReset) || '',
+                        qCfg.directionMode, qCfg.directionLabel, value,
                     ));
                 }
 
@@ -4686,6 +4792,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         if (compactInfo.state !== 'idle') {
             const cRow = el('div', 'acm-compact-row');
             cRow.setAttribute('data-compact-state', compactInfo.state);
+            if (compactInfo.count > 0) {
+                cRow.setAttribute('data-compaction-count', String(compactInfo.count));
+            }
             cRow.appendChild(el('span', 'acm-k', bi(lang, 'Compaction (/compact)', '压缩状态 (/compact)')));
             const cBadge = el('span', compactInfo.cls, compactInfo.label);
             cBadge.setAttribute('tabindex', '0');
@@ -4711,7 +4820,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const tokCard = el('div', 'acm-qp-kv-card');
         tokCard.appendChild(buildQpKvRow(bi(lang, 'Input / Output', '输入 / 输出'), formatCompact(p.inputTokens) + ' / ' + formatCompact(p.outputTokens)));
         tokCard.appendChild(buildQpKvRow(bi(lang, 'Cache Read', '缓存读取'), formatCompact(p.cacheReadTokens)));
-        tokCard.appendChild(buildQpKvRow(bi(lang, 'Current Chat Total Tokens', '当前会话总 Tokens'), formatCompact(p.totalTokens)));
+        tokCard.appendChild(buildQpKvRow(bi(lang, 'Current Chat Total Tokens', '当前会话总词元'), formatCompact(p.totalTokens)));
         if (typeof p.contextNativeLimit === 'number' && p.contextNativeLimit > 0) {
             tokCard.appendChild(buildQpKvRow(bi(lang, 'Native Window Limit', '原生窗口上限'), formatCompact(p.contextNativeLimit)));
         }
@@ -4741,7 +4850,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const modeBadge = el(
             'span',
             'acm-pill-badge acm-has-tip acm-speed-mode-tag' + (speedInfo.mode === 'e2e' ? ' is-accent' : ''),
-            speedInfo.mode === 'e2e' ? bi(lang, 'E2E (Model Call)', '端到端 (E2E)') : bi(lang, 'Decode', '生成速率 (Decode)'),
+            speedBasis(lang, speedInfo.mode === 'e2e', resolveCopyRegister(p)),
         );
         modeBadge.setAttribute('data-speed-mode', speedInfo.mode);
         modeBadge.setAttribute('tabindex', '0');
@@ -4940,7 +5049,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const heroCard = el('div', 'acm-qp-hero-card');
 
         const heroTop = el('div', 'acm-qp-hero-top');
-        heroTop.appendChild(el('div', 'acm-qp-hero-label', bi(lang, 'Cumulative Recorded Tokens', '本机累计 Tokens')));
+        heroTop.appendChild(el('div', 'acm-qp-hero-label', bi(lang, 'Cumulative Recorded Tokens', '本机累计词元')));
         if (typeof p.cumulativeCostFormatted === 'string' && p.cumulativeCostFormatted.trim()) {
             const cumBadge = el('span', 'acm-pill-badge is-accent acm-num', p.cumulativeCostFormatted.trim());
             cumBadge.setAttribute('aria-label', bi(lang, 'Cumulative recorded cost', '本机累计费用') + ' ' + p.cumulativeCostFormatted.trim());
@@ -5047,7 +5156,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
         sessCard.appendChild(buildQpKvRow(bi(lang, 'Input / Output', '输入 / 输出'), formatCompact(p.inputTokens) + ' / ' + formatCompact(p.outputTokens)));
         sessCard.appendChild(buildQpKvRow(bi(lang, 'Cache Read', '缓存读取'), formatCompact(p.cacheReadTokens)));
-        sessCard.appendChild(buildQpKvRow(bi(lang, 'Current Chat Tokens', '当前会话总 Tokens'), formatCompact(p.totalTokens)));
+        sessCard.appendChild(buildQpKvRow(bi(lang, 'Current Chat Tokens', '当前会话总词元'), formatCompact(p.totalTokens)));
         sessSec.appendChild(sessCard);
         body.appendChild(sessSec);
     }
@@ -5101,12 +5210,12 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
         r.quotaPopover.setAttribute(
             'aria-label',
-            r.qpTitle.textContent + (state.topBarPinned ? (' · ' + bi(lang, 'Pinned', '冻结面板')) : ''),
+            r.qpTitle.textContent + (state.topBarPinned ? (' · ' + bi(lang, 'Pinned', '已固定')) : ''),
         );
         r.qpTabsBar.setAttribute('aria-label', bi(lang, 'Overlay detail views', '悬浮详情视图'));
 
         r.qpTabs.quota.textContent = lang === 'both' ? 'Quota 配额' : bi(lang, 'Quota', '配额');
-        r.qpTabs.context.textContent = lang === 'both' ? 'Ctx 上下文' : bi(lang, 'Context', '上下文');
+        r.qpTabs.context.textContent = lang === 'both' ? 'Context 上下文' : bi(lang, 'Context', '上下文');
         r.qpTabs.speed.textContent = lang === 'both' ? 'Speed 速度' : bi(lang, 'Speed', '速度');
         r.qpTabs.cost.setAttribute('data-tab-view', costTabViewAttr);
         r.qpTabs.cost.textContent = costTabViewAttr === 'cost'
@@ -5124,7 +5233,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.qpOpenBtn.setAttribute('aria-label', openLabel);
         r.qpCloseBtn.setAttribute('aria-label', closeLabel);
 
-        const hasBridge = hasLoopbackBridge(p);
+        const hasBridge = hasOverlayActionChannel(p);
         const canOpenDirectly = Boolean(findVisibleAuxSidebarToggle());
         r.qpRefreshBtn.style.display = hasBridge ? '' : 'none';
         r.qpOpenBtn.style.display = (hasBridge || canOpenDirectly) ? '' : 'none';
@@ -5163,99 +5272,36 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const speedInfo = resolveSpeedMode(p);
         applyObservationAttrs(state.topBarHost, ctxView, compactInfo.state);
 
-        // Select active quota percentage & window tag honoring `quotaWindowMode` (5h / 7d / tightest) & `quotaDirectionMode` (remaining / used)
-        const validPct = (pct: unknown): pct is number => typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct <= 100;
-        const currentSessionPool = findCurrentSessionPool(p);
-        const sessionAndPoolsWithOwner = (
-            current: number | null | undefined,
-            weekly: boolean,
-        ): { pct: number | null; pool: CdpOverlayQuotaPoolWithWindows | null } => {
-            if (validPct(current)) {
-                return { pct: current, pool: currentSessionPool };
-            }
-            let lowest: number | null = null;
-            let lowestPool: CdpOverlayQuotaPoolWithWindows | null = null;
-            for (const rawPool of (p.quotaPools || []) as CdpOverlayQuotaPoolWithWindows[]) {
-                const pct = weekly ? rawPool.weeklyRemainingPct : rawPool.remainingPct;
-                if (validPct(pct) && (lowest === null || pct < lowest)) {
-                    lowest = pct;
-                    lowestPool = rawPool;
-                }
-            }
-            return { pct: lowest, pool: lowestPool };
-        };
-        const findAggregateTightestPool = (weekly: boolean): CdpOverlayQuotaPoolWithWindows | null => {
-            const pools = (p.quotaPools || []) as CdpOverlayQuotaPoolWithWindows[];
-            const explicitKey = normalizeOverlayPoolKey(p.tightestQuotaPoolKey);
-            if (explicitKey) {
-                for (let i = 0; i < pools.length; i++) {
-                    if (pools[i] && normalizeOverlayPoolKey(pools[i].poolKey) === explicitKey) {
-                        return pools[i];
-                    }
-                }
-            }
-            let bestPct: number | null = null;
-            let bestPool: CdpOverlayQuotaPoolWithWindows | null = null;
-            for (let i = 0; i < pools.length; i++) {
-                const pool = pools[i];
-                if (!pool) { continue; }
-                const pct = weekly ? pool.weeklyRemainingPct : pool.remainingPct;
-                if (validPct(pct) && (bestPct === null || pct < bestPct)) {
-                    bestPct = pct;
-                    bestPool = pool;
-                }
-            }
-            return bestPool;
-        };
-        const weeklyTag = p.tightestQuotaWindowTag === '7d' || p.tightestQuotaWindowTag === 'wk';
-        const hasTaggedAggregate = typeof p.tightestQuotaPct === 'number' &&
-            (weeklyTag || p.tightestQuotaWindowTag === '5h');
-        const aggregateMode = qCfg.windowMode === 'tightest' && hasTaggedAggregate;
-        const aggPool = aggregateMode ? findAggregateTightestPool(weeklyTag) : null;
-        const cand5h = aggregateMode
-            ? { pct: weeklyTag ? null : p.tightestQuotaPct!, pool: weeklyTag ? null : aggPool }
-            : sessionAndPoolsWithOwner(p.sessionQuota5hPct, false);
-        const cand7d = aggregateMode
-            ? { pct: weeklyTag ? p.tightestQuotaPct! : null, pool: weeklyTag ? aggPool : null }
-            : sessionAndPoolsWithOwner(p.sessionQuotaWeeklyPct, true);
-        const p5 = cand5h.pct;
-        const p7 = cand7d.pct;
-        const selectedQuota = projectQuotaDisplay({
-            windowMode: qCfg.windowMode, directionMode: qCfg.directionMode,
-            window5h: { remainingFraction: typeof p5 === 'number' ? p5 / 100 : null },
-            window7d: { remainingFraction: typeof p7 === 'number' ? p7 / 100 : null },
-        });
-        const selectedPool = selectedQuota.effectiveWindow === '7d'
-            ? cand7d.pool
-            : (selectedQuota.effectiveWindow === '5h' ? cand5h.pool : null);
-        const selectedRemPct = selectedQuota.remainingPct;
-        const displayQuotaPct = selectedQuota.displayPct;
-        const compactQuotaVal = p.showQuotaValue === true
-            ? resolvePrimaryCompactQuotaValue(p, selectedPool, selectedQuota.effectiveWindow)
+        const { rem: selectedRemPct, win, pool: selectedPool } = selectOverlayQuota(p, qCfg.windowMode);
+        const used = qCfg.directionMode === 'used';
+        const displayQuotaPct = selectedRemPct === null ? null : (used ? 100 - selectedRemPct : selectedRemPct);
+        const compactQuotaVal = p.showQuotaValue === true && selectedRemPct !== null
+            ? resolvePrimaryCompactQuotaValue(p, selectedPool, win)
             : '';
-        const quotaUsedForColor = p.v2 && p.v2.quotaPace
-            ? clampNum(p.v2.quotaPace.usedPct, 0, 100)
-            : (selectedRemPct !== null ? clampNum(100 - selectedRemPct, 0, 100) : null);
+        const quotaUsedForColor = selectedRemPct === null ? null : 100 - selectedRemPct;
+        const pctStr = formatQuotaLevelPercent(displayQuotaPct, used);
+        r.qRing.arc.setAttribute('data-quota-horizon', win || '');
         if (selectedRemPct !== null && displayQuotaPct !== null && quotaUsedForColor !== null) {
             r.qRing.arc.setAttribute('stroke-dashoffset', (MINI_CIRC * (1 - displayQuotaPct / 100)).toFixed(2));
-            const isQuotaWarn = p.v2
-                ? (quotaUsedForColor >= 65 && quotaUsedForColor < 85)
-                : (selectedRemPct >= 20 && selectedRemPct < 50);
-            const isQuotaDanger = p.v2
-                ? (quotaUsedForColor >= 85)
-                : (selectedRemPct < 20);
+            const health = quotaHealth(quotaUsedForColor);
+            const isQuotaWarn = health === 'warn';
+            const isQuotaDanger = health === 'danger';
+            r.quotaPill.classList.toggle('is-warn', isQuotaWarn);
+            r.quotaPill.classList.toggle('is-danger', isQuotaDanger);
             r.qRing.arc.classList.toggle('is-warn', isQuotaWarn);
             r.qRing.arc.classList.toggle('is-danger', isQuotaDanger);
-            const pctStr = Math.round(displayQuotaPct) + '%';
             r.qPctText.textContent = compactQuotaVal ? (pctStr + ' · ' + compactQuotaVal) : pctStr;
         } else {
             r.qRing.arc.setAttribute('stroke-dashoffset', MINI_CIRC.toFixed(2));
+            r.quotaPill.classList.remove('is-warn', 'is-danger');
             r.qRing.arc.classList.remove('is-warn', 'is-danger');
             r.qPctText.textContent = compactQuotaVal ? ('— · ' + compactQuotaVal) : '—';
         }
-        const qElapsed = p.v2 && p.v2.quotaPace
-            ? p.v2.quotaPace.elapsedPct
-            : (selectedPool && typeof selectedPool.elapsedPct === 'number' ? selectedPool.elapsedPct : null);
+        const pace = p.v2?.quotaPace;
+        const elapsed = pace && pace.win === win && validQuotaPct(pace.usedPct) && quotaUsedForColor !== null
+            && Math.abs(pace.usedPct - quotaUsedForColor) < 0.01
+            ? pace.elapsedPct : win === '7d' ? selectedPool?.weeklyElapsedPct : selectedPool?.elapsedPct;
+        const qElapsed = validQuotaPct(elapsed) ? (used ? elapsed : 100 - elapsed) : null;
         setRadialElapsedTick(
             r.qRing.elapsedGroup,
             r.qRing.elapsedHalo,
@@ -5266,8 +5312,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             6.8,
             qElapsed,
         );
-        const selectedLabel = bi(lang, selectedQuota.metricLabelEn, selectedQuota.metricLabelZh);
+        const selectedLabel = quotaLabel(lang, win ?? qCfg.windowMode, used, selectedRemPct === null);
         r.qWinTag.textContent = selectedLabel;
+        const briefWin = win || (qCfg.windowMode === 'tightest' ? '' : qCfg.windowMode);
+        r.quotaPill.setAttribute('data-brief', briefWin + ' ' + (used ? bi(lang, 'used', '已用') : bi(lang, 'left', '剩余')));
         r.quotaPill.setAttribute('data-quota-window', qCfg.windowMode);
         r.quotaPill.setAttribute('data-quota-direction', qCfg.directionMode);
         r.quotaPill.setAttribute('data-show-quota-value', p.showQuotaValue === true ? 'true' : 'false');
@@ -5275,8 +5323,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             'aria-label',
             bi(lang, 'Model quota board', '模型配额面板')
             + ' · ' + selectedLabel
-            + (displayQuotaPct === null ? '' : ' ' + Math.round(displayQuotaPct) + '%')
-            + (compactQuotaVal ? (' · ' + compactQuotaVal) : ''),
+            + (displayQuotaPct === null ? '' : ' ' + pctStr)
+            + (compactQuotaVal ? (' · ' + compactQuotaVal) : '')
+            + (qElapsed !== null ? ' · ' + quotaTickLabel(lang, used) : ''),
         );
 
         r.cRing.arc.setAttribute('stroke-dashoffset', (MINI_CIRC * (1 - ctxView.geometryFillPct / 100)).toFixed(2));
@@ -5310,7 +5359,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             r.cTurnsTag.style.display = 'none';
         }
 
+        r.ctxPill.setAttribute('data-caption', bi(lang, 'Context used', '上下文已用'));
         r.ctxPill.setAttribute('aria-label', bi(lang, 'Context Usage', '上下文用量') + ' ' + ctxLabel + ' · ' + ctxView.badgeLabel);
+        r.ctxPill.classList.toggle('is-warn', ctxView.severity === 'warn');
+        r.ctxPill.classList.toggle('is-danger', ctxView.severity === 'danger');
         r.ctxPill.setAttribute('data-observation-pct', ctxView.pctText);
         r.ctxPill.setAttribute('data-observation-health', ctxView.healthStatus);
         r.ctxPill.setAttribute('data-compaction-warning', ctxView.compactionWarningActive ? ctxView.compactionWarningLevel : 'none');
@@ -5329,7 +5381,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             speedLabel = bi(lang, 'Short sample', '短样本');
             r.speedPill.classList.add('is-warn');
         } else if (typeof speedTps === 'number' && Number.isFinite(speedTps) && speedTps > 0) {
-            speedLabel = speedTps.toFixed(1) + ' ' + speedUnit + (speedInfo.mode === 'e2e' ? ' E2E' : '');
+            speedLabel = speedTps.toFixed(1) + ' ' + speedUnit + (speedInfo.mode === 'e2e'
+                ? ' ' + (copyReg === 'technical' ? 'E2E' : speedBasis(lang, true, copyReg)) : '');
             r.speedPill.classList.remove('is-warn');
         } else {
             speedLabel = '— ' + speedUnit;
@@ -5340,7 +5393,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.speedPill.setAttribute(
             'aria-label',
             bi(lang, 'Speed & Throughput', '生成速度与吞吐')
-            + ' (' + (speedInfo.mode === 'e2e' ? 'E2E' : 'Decode') + ') ' + speedLabel,
+            + ' · ' + speedLabel,
         );
 
         const cumStr = formatCompact(p.cumulativeRecordedTokens);
@@ -5522,10 +5575,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const activeHost = document.activeElement;
         if (state.composerOpen && state.composerRefs) {
             const shouldRestore = Boolean(state.composerHost && activeHost === state.composerHost);
-            closeComposerPopover(true);
             if (shouldRestore && typeof state.composerRefs.trigger.focus === 'function') {
                 try { state.composerRefs.trigger.focus(); } catch { /* ignore */ }
             }
+            closeComposerPopover(true);
         }
         if (state.topBarActiveView || state.overflowOpen) {
             const activeView = state.topBarActiveView;
@@ -5534,9 +5587,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             closeTopBarPopover();
             closeOverflowMenu();
             if (shouldRestore && state.topBarRefs) {
-                const targetTrigger = wasOverflow
-                    ? state.topBarRefs.overflowBtn
-                    : (activeView ? getTopBarPillForView(activeView) : null);
+                const target = activeView ? getTopBarPillForView(activeView) : null;
+                const targetTrigger = wasOverflow || !target || target.classList.contains('is-hidden')
+                    ? state.topBarRefs.overflowBtn : target;
                 if (targetTrigger && !targetTrigger.classList.contains('is-hidden') && typeof targetTrigger.focus === 'function') {
                     try { targetTrigger.focus(); } catch { /* ignore */ }
                 }
@@ -5824,7 +5877,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             window.removeEventListener('resize', onWindowResize);
             window.removeEventListener('popstate', onHubNavigationChange);
             window.removeEventListener('hashchange', onHubNavigationChange);
-            state.focusDelivery = null;
+            clearPendingBindingCalls();
             state.topBarWarmUntilMs = 0;
             try {
                 const wcoTarget = state.boundWcoTarget || (nav && nav.windowControlsOverlay);
@@ -5847,9 +5900,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     ensureWcoListenerBound();
 
     function compactEnvelopeToRuntimePayload(env: CdpOverlayCompactFallbackEnvelope): CdpOverlayRuntimePayload {
-        const remPct = env.quotaUsedPct !== null
-            ? clampNum(100 - env.quotaUsedPct, 0, 100)
-            : (env.quotaPrimaryPct !== null && env.quotaDir === 'remaining' ? clampNum(env.quotaPrimaryPct, 0, 100) : null);
+        const remPct = validQuotaPct(env.quotaUsedPct) ? 100 - env.quotaUsedPct : null;
+        const selected = validQuotaPct(env.quotaPrimaryPct)
+            ? (env.quotaDir === 'used' ? 100 - env.quotaPrimaryPct : env.quotaPrimaryPct) : null;
         const healthStatus: CdpOverlayD9Payload['healthStatus'] = env.contextSeverity === 'unavailable'
             ? 'incomplete'
             : (env.contextSeverity === 'overflow'
@@ -5860,8 +5913,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const out: CdpOverlayD9Payload = {
             language: env.language || 'both',
             copyRegister: env.copyRegister || 'plain',
-            effectiveTheme: env.effectiveTheme,
-            theme: isDarkPolarityThemeId(env.effectiveTheme) ? 'dark' : 'light',
+            effectiveTheme: env.pair ? undefined : env.effectiveTheme,
+            autoThemePair: env.pair,
+            highContrast: env.hc,
+            fontSizePreset: env.size,
+            showPanelHoverTooltips: env.noHover ? false : undefined,
             a11yPatternOverlay: env.a11yPatternOverlay,
             privacyMasked: env.privacyMasked,
             contextPct: env.contextPct === null ? undefined : env.contextPct,
@@ -5870,9 +5926,11 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             isIncomplete: env.contextSeverity === 'unavailable' || env.contextPct === null,
             healthStatus,
             quotaDirectionMode: env.quotaDir,
-            sessionQuota5hPct: remPct,
+            quotaWindowMode: env.quotaMode ?? 'tightest',
+            fixedQuota: selected !== null && (env.quotaMode === '5h' || env.quotaMode === '7d')
+                ? { win: env.quotaMode, rem: selected } : undefined,
             tightestQuotaPct: remPct,
-            tightestQuotaWindowTag: '5h',
+            tightestQuotaWindowTag: env.tightestWin,
             swarmSummary: env.activeWorkerCount > 0
                 ? {
                     activeCount: env.activeWorkerCount,
@@ -5881,7 +5939,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 }
                 : null,
         };
+        out.compactionCount = env.compactionCount;
         if (env.authMode === 'bridge') {
+            out.bridgeBinding = env.bridgeBinding;
             out.bridgeUrl = env.bridgeUrl;
             out.bridgeToken = env.bridgeToken;
         }
@@ -5903,6 +5963,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     win[GLOBAL_KEY] = {
         version: SCRIPT_VERSION,
         buildId: BUILD_ID,
+        deliverActionResult,
         applyState(rawPayload: CdpOverlayWireEnvelope | null | undefined, toggles: CdpOverlayRuntimeToggles | null | undefined): CdpOverlayApplyResult {
             const locInfo = currentPageOriginAndHref();
             let resolvedPayload: CdpOverlayRuntimePayload | null = state.payload;
@@ -5957,6 +6018,14 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 }
             }
 
+            if (resolvedPayload?.bridgeToken !== state.payload?.bridgeToken
+                || (!toggles?.appComposerRingEnabled && !toggles?.appTopBarEnabled)) {
+                clearPendingBindingCalls();
+            }
+            if (resolvedPayload?.showPanelHoverTooltips === false && state.payload?.showPanelHoverTooltips !== false) {
+                if (!state.topBarPinned) { closeTopBarPopover(); }
+                if (!state.composerPinned) { closeComposerPopover(false); }
+            }
             state.payload = resolvedPayload;
             state.compactFallbackActive = isCompact;
             const nextComposer = Boolean(toggles && toggles.appComposerRingEnabled);

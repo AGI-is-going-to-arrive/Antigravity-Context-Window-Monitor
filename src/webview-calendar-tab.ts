@@ -9,7 +9,7 @@
 // - Enhanced Click-Day Detail Drawer with token breakdown, model proportion bars & collapsible cycle history
 // - Safe two-step confirmation for Clear History; WCAG 2.1 AA compliant across Dark/Light/HC themes.
 
-import { getLanguage, tBi, tBiHtml, tHtml, type Language } from './i18n-core';
+import { getCopyRegister, getLanguage, tBi, tBiHtml, tHtml, type Language } from './i18n-core';
 import {
     computeAdditiveTokens,
     computeCycleTokenTotals,
@@ -34,10 +34,13 @@ import {
     type UsageSurface,
     type WorkspaceLeaderboardResult,
 } from './daily-ledger';
+import type { WorkspaceDisplayIdentity } from './core/display-identity';
 import type { SwarmGroupCostSummary, SwarmTopologySnapshot } from './core/swarm-registry';
 import {
     buildCalendarExportJson,
     buildCalendarExportMarkdown,
+    calendarCsvCosts,
+    calendarExportCost,
     cliDayRecordToDailyRecord,
     computeActivityStreaks,
     estimateSubscriptionRoi,
@@ -85,7 +88,11 @@ export interface CalendarLiveLedgerInput {
     defaultSurface?: UsageSurface;
 }
 
-export interface CalendarRenderOptions {
+interface CalendarSharedOptions {
+    copyRegister?: 'plain' | 'technical';
+    /** Daily publication is independent of permission to inspect individual requests. */
+    archiveState?: 'checking' | 'unavailable';
+    canExport?: boolean;
     /** Live DailyLedger instance or `{ active, settled, dateKey }` snapshot for real-time Today merge. */
     liveLedger?: DailyLedger | CalendarLiveLedgerInput | null;
     /** Optional scanned Antigravity CLI daily usage records. */
@@ -130,7 +137,9 @@ export interface CalendarRenderOptions {
     /** Optional pre-computed Swarm group cost summaries keyed by rootId. */
     swarmGroupCosts?: Record<string, SwarmGroupCostSummary>;
     swarmTopology?: SwarmTopologySnapshot;
-    /** When true, redact account emails and workspace project names in calendar drawers/leaderboard. */
+    /** Host projection keyed by the exact ledger workspace key. Never derive a label from that key. */
+    workspaceDisplayIdentities?: ReadonlyMap<string, WorkspaceDisplayIdentity>;
+    /** Mask account and session details independently of projected project labels. */
     privacyMasked?: boolean;
     /** Optional timezone label carried through export metadata. */
     timezone?: string;
@@ -142,15 +151,22 @@ export interface CalendarRenderOptions {
     quotaCapEstimator?: QuotaCapEstimator | QuotaCapPersistedState | null;
     /** v1.18.4: Optional active account key for quota cap projection. */
     account?: string | null;
+    /** v2.0: Orthogonal `+CB` colorblind-safe SVG pattern overlay on heatmap squares. */
+    a11yPatternOverlay?: boolean;
+}
+
+interface Rolling371Options {
     /** v2.0: Enable rolling 371-day Monday-aligned 53–54-column quartile heatmap in Daily view. */
     rolling371?: boolean;
     /** v2.0: Metric for the 371-day heatmap (`'tokens'` | `'calls'` | `'cost'`). */
     heatmapMetric?: UsageHeatmapMetric;
-    /** v2.0: Orthogonal `+CB` colorblind-safe SVG pattern overlay on heatmap squares. */
-    a11yPatternOverlay?: boolean;
     /** v2.0: Unpriced model count for the Usage & Cost Takeaway CTA banner. */
     unpricedModelCount?: number;
 }
+
+/** Reject preview options even when host settings arrive through object spreads. */
+export type CalendarRenderOptions = CalendarSharedOptions & { [K in keyof Rolling371Options]?: never };
+export type CalendarTabOptions = CalendarSharedOptions & Rolling371Options;
 
 export interface CalendarExportBundle {
     rows: CalendarExportDayRow[];
@@ -165,7 +181,6 @@ export interface CalendarExportBundle {
 const CALENDAR_ICON = '<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M3.5 0a.5.5 0 0 1 .5.5V1h8V.5a.5.5 0 0 1 1 0V1h1a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2V3a2 2 0 0 1 2-2h1V.5a.5.5 0 0 1 .5-.5M1 4v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V4z"/></svg>';
 const CHEVRON_LEFT = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M11.354 1.646a.5.5 0 0 1 0 .708L5.707 8l5.647 5.646a.5.5 0 0 1-.708.708l-6-6a.5.5 0 0 1 0-.708l6-6a.5.5 0 0 1 .708 0"/></svg>';
 const CHEVRON_RIGHT = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708"/></svg>';
-const EXPORT_ICON = ICON.file;
 
 const CAL_ICON = {
     calls: ICON.bolt,
@@ -220,10 +235,8 @@ function formatCostValue(usd: number, currency?: CurrencyInput): string {
     return formatCurrencyAmount(usd, currency, { zeroAsDash: true });
 }
 
-function formatCostChipValue(usd: number, currency?: CurrencyInput): string {
-    if (!Number.isFinite(usd) || usd <= 0) { return ''; }
-    const formatted = formatCurrencyAmount(usd, currency, { zeroAsDash: true });
-    return formatted === '—' ? '' : formatted;
+function recordedCost(day: { costUsd: number; hasCost?: boolean }, currency: CurrencyInput): string {
+    return day.hasCost && day.costUsd === 0 ? formatCurrencyAmount(0, currency) : formatCostValue(day.costUsd, currency);
 }
 
 function resolveNowDate(now?: Date | number): Date {
@@ -280,6 +293,8 @@ function getIsoWeekKey(dateStr: string): { key: string; label: string; startDate
 // ─── Normalized Day Aggregation (Source-Filtered & Additive) ─────────────────
 
 interface MergedCalendarGMModel {
+    hasCost: boolean;
+    incomplete: boolean;
     calls: number;
     credits: number;
     inputTokens: number;
@@ -302,6 +317,10 @@ interface MergedCalendarGMModel {
 }
 
 interface AggregatedCalendarDay {
+    /** Missing cost is not a measured zero. Never infer prices from the current catalog. */
+    hasCost: boolean;
+    incomplete: boolean;
+    partialModelCalls?: number;
     date: string;
     cycles: DailyCycleEntry[];
     cycleCount: number;
@@ -351,7 +370,8 @@ function filterCycleBySource(
             return null;
         }
         const surfTok = computeAdditiveTokens(surfStats);
-        const isPureMatchingSurface = surfaces.length === 1 && surfaces[0] === sourceFilter;
+        const isPureMatchingSurface = surfaces.length === 1 && surfaces[0] === sourceFilter
+            && (!cycle.gmTotalCalls || cycle.gmTotalCalls === surfStats.calls);
         let exactModels: Record<string, GMModelCycleStats> | undefined;
         if (isPureMatchingSurface) {
             exactModels = cycle.gmModelStats;
@@ -360,25 +380,34 @@ function filterCycleBySource(
                 c => normalizeUsageSurface(c.surface) === sourceFilter,
             );
             if (matchingCalls.length > 0) {
-                exactModels = {};
+                exactModels = Object.create(null) as Record<string, GMModelCycleStats>;
                 for (const c of matchingCalls) {
                     const key = c.modelId || 'unknown';
                     const entry = exactModels[key] || (exactModels[key] = {
                         calls: 0, credits: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0,
-                        cacheReadTokens: 0, cacheCreationTokens: 0, avgTTFT: 0, cacheHitRate: 0, estimatedCost: 0,
+                        cacheReadTokens: 0, cacheCreationTokens: 0, avgTTFT: 0, cacheHitRate: 0,
                     });
                     entry.calls += 1;
+                    entry.credits += safeInt(c.credits);
                     entry.inputTokens += safeInt(c.inputTokens);
                     entry.outputTokens += safeInt(c.outputTokens);
                     entry.thinkingTokens += safeInt(c.thinkingTokens);
                     entry.cacheReadTokens = (entry.cacheReadTokens || 0) + safeInt(c.cacheReadTokens);
                     entry.cacheCreationTokens = (entry.cacheCreationTokens || 0) + safeInt(c.cacheCreationTokens);
-                    entry.estimatedCost = (entry.estimatedCost || 0) + (c.unpriced ? 0 : safeCost(c.estimatedCost));
+                    if (!c.unpriced && Number.isFinite(c.estimatedCost) && c.estimatedCost >= 0) {
+                        entry.estimatedCost = (entry.estimatedCost ?? 0) + c.estimatedCost;
+                    }
                 }
             }
         }
         const filteredCycle: DailyCycleEntry = {
             ...cycle,
+            // computeCycleTokenTotals falls back to these fields on incomplete model rows.
+            totalInputTokens: surfStats.inputTokens,
+            totalOutputTokens: surfStats.outputTokens,
+            gmRetryCount: isPureMatchingSurface ? cycle.gmRetryCount : undefined,
+            triggeredBy: isPureMatchingSurface ? cycle.triggeredBy : undefined,
+            accountEmail: isPureMatchingSurface ? cycle.accountEmail : undefined,
             gmTotalCalls: surfStats.calls,
             gmTotalCredits: surfStats.credits,
             gmTotalTokens: surfStats.inputTokens + surfStats.outputTokens,
@@ -386,7 +415,10 @@ function filterCycleBySource(
             gmTotalCacheRead: surfStats.cacheReadTokens,
             gmTotalCacheCreation: surfStats.cacheCreationTokens,
             gmTotalThinkingTokens: surfStats.thinkingTokens,
-            estimatedCost: surfStats.estimatedCost > 0 ? surfStats.estimatedCost : undefined,
+            // Surface counters also use zero for missing prices. A matching archive
+            // amount is independent evidence for a real zero on a single surface.
+            estimatedCost: surfStats.estimatedCost > 0 || (isPureMatchingSurface && cycle.estimatedCost === 0)
+                ? surfStats.estimatedCost : undefined,
             gmModelStats: exactModels,
             surface: sourceFilter,
             surfaceBreakdown: { [sourceFilter]: surfStats },
@@ -412,6 +444,8 @@ function aggregateRecordForSource(
     let calls = 0;
     let credits = 0;
     let costUsd = 0;
+    let hasCost = false;
+    let incomplete = false;
     let inputTokens = 0;
     let outputTokens = 0;
     let thinkingTokens = 0;
@@ -433,6 +467,13 @@ function aggregateRecordForSource(
         calls += safeInt(c.gmTotalCalls);
         credits += safeInt(c.gmTotalCredits);
         costUsd += safeCost(c.estimatedCost);
+        const recorded = typeof c.estimatedCost === 'number' && Number.isFinite(c.estimatedCost) && c.estimatedCost >= 0;
+        hasCost ||= recorded;
+        const missingPrices = c.lateMergedCalls && new Set(Object.values(c.lateMergedCalls)
+            .filter(call => call.unpriced && (sourceFilter === 'all' || normalizeUsageSurface(call.surface) === sourceFilter))
+            .flatMap(call => [call.modelId, call.modelKey]));
+        incomplete ||= !recorded || !!missingPrices?.size || Object.values(c.workspaceBreakdown ?? {}).some(w =>
+            w.unpricedCalls > 0 && (sourceFilter === 'all' || w.bySurface?.[sourceFilter]?.calls === w.calls));
 
         const cTok = computeCycleTokenTotals(c);
         inputTokens += cTok.inputTokens;
@@ -445,14 +486,14 @@ function aggregateRecordForSource(
         if (c.gmModelStats) {
             for (const [rawName, gm] of Object.entries(c.gmModelStats)) {
                 const name = normalizeModelDisplayName(rawName) || rawName;
-                const g = mergedGM[name] || (mergedGM[name] = {
+                const g: MergedCalendarGMModel = mergedGM[name] || (mergedGM[name] = {
                     calls: 0, credits: 0,
                     inputTokens: 0, outputTokens: 0, thinkingTokens: 0,
                     cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0,
                     ttftSum: 0, ttftWeight: 0,
                     speedOutputSum: 0, speedTimeSum: 0, speedFallbackSum: 0, speedFallbackWeight: 0,
                     tokenCacheSum: 0, tokenCacheWeight: 0, legacyCacheSum: 0, legacyCacheWeight: 0,
-                    cost: 0,
+                    cost: 0, hasCost: false, incomplete: false,
                 });
                 const mIn = safeInt(gm.inputTokens);
                 const mOut = safeInt(gm.outputTokens);
@@ -469,6 +510,12 @@ function aggregateRecordForSource(
                 g.cacheCreationTokens += mCacheWrite;
                 g.totalTokens += mIn + mCacheRead + mCacheWrite + mOut;
                 g.cost += safeCost(gm.estimatedCost);
+                const priced = gm.estimatedCost !== undefined && Number.isFinite(gm.estimatedCost) && gm.estimatedCost >= 0;
+                g.hasCost ||= priced;
+                if (missingPrices?.has(rawName) || (!priced && gm.calls > 0)) {
+                    g.incomplete = true;
+                    incomplete = true;
+                }
 
                 if (Number.isFinite(gm.avgTTFT) && gm.avgTTFT > 0) {
                     const weight = gm.calls > 0 ? gm.calls : 1;
@@ -521,7 +568,9 @@ function aggregateRecordForSource(
     let daySpeedOut = 0, daySpeedTime = 0;
     let dayCacheSum = 0, dayCacheWeight = 0;
     let dayLegacyCacheSum = 0, dayLegacyCacheWeight = 0;
+    let modelCalls = 0;
     for (const g of Object.values(mergedGM)) {
+        modelCalls += g.calls;
         dayTtftSum += g.ttftSum;
         dayTtftWeight += g.ttftWeight;
         daySpeedOut += g.speedOutputSum;
@@ -532,6 +581,9 @@ function aggregateRecordForSource(
         dayLegacyCacheWeight += g.legacyCacheWeight;
     }
 
+    // A mixed archive may retain only some late calls for the selected source.
+    // Keep their individual metrics without presenting the subset as the entire day.
+    const partialModels = sourceFilter !== 'all' && modelCalls > 0 && modelCalls < calls;
     const avgTTFT = dayTtftWeight > 0 ? dayTtftSum / dayTtftWeight : undefined;
     const avgGenTokPerSec = daySpeedTime > 0 ? daySpeedOut / daySpeedTime : undefined;
     const cacheHitRate = dayCacheWeight > 0
@@ -540,7 +592,7 @@ function aggregateRecordForSource(
 
     return {
         date: record.date,
-        cycles: matchingCycles,
+        cycles: matchingCycles, hasCost, incomplete,
         cycleCount: matchingCycles.length,
         isLive,
         sources: [...surfaceSet],
@@ -553,9 +605,7 @@ function aggregateRecordForSource(
         cacheCreationTokens,
         totalTokens,
         costUsd,
-        avgTTFT,
-        avgGenTokPerSec,
-        cacheHitRate,
+        ...(partialModels ? { partialModelCalls: modelCalls } : { avgTTFT, avgGenTokPerSec, cacheHitRate }),
         models: mergedGM,
     };
 }
@@ -571,7 +621,7 @@ function toExportDayRow(day: AggregatedCalendarDay): CalendarExportDayRow {
             cacheReadTokens: g.cacheReadTokens,
             cacheCreationTokens: g.cacheCreationTokens,
             totalTokens: g.totalTokens,
-            estimatedCostUsd: g.cost,
+            ...calendarExportCost(g.hasCost ? g.cost : null, g.incomplete),
             credits: g.credits,
         };
     }
@@ -586,7 +636,7 @@ function toExportDayRow(day: AggregatedCalendarDay): CalendarExportDayRow {
         cacheReadTokens: day.cacheReadTokens,
         cacheCreationTokens: day.cacheCreationTokens,
         totalTokens: day.totalTokens,
-        estimatedCostUsd: day.costUsd,
+        ...calendarExportCost(day.hasCost ? day.costUsd : null, day.incomplete),
         credits: day.credits,
         avgTTFT: day.avgTTFT,
         avgGenTokPerSec: day.avgGenTokPerSec,
@@ -598,10 +648,9 @@ function toExportDayRow(day: AggregatedCalendarDay): CalendarExportDayRow {
 
 function buildUnifiedDayMap(
     store: DailyStore | undefined,
-    options: CalendarRenderOptions,
+    options: CalendarSharedOptions,
     nowDate: Date,
 ): {
-    allSourceDays: Map<string, AggregatedCalendarDay>;
     filteredDays: Map<string, AggregatedCalendarDay>;
     availableSources: Set<UsageSurface>;
     mergedRaw: Map<string, DailyRecord>;
@@ -616,14 +665,12 @@ function buildUnifiedDayMap(
     });
 
     const sourceFilter: CalendarSourceFilter = options.sourceFilter ?? 'all';
-    const allSourceDays = new Map<string, AggregatedCalendarDay>();
     const filteredDays = new Map<string, AggregatedCalendarDay>();
     const availableSources = new Set<UsageSurface>();
 
     for (const [date, record] of [...mergedRaw.entries()].sort(([a], [b]) => a.localeCompare(b))) {
         const allAgg = aggregateRecordForSource(record, 'all');
         if (allAgg) {
-            allSourceDays.set(date, allAgg);
             for (const s of allAgg.sources) { availableSources.add(s); }
         }
         const filteredAgg = sourceFilter === 'all'
@@ -641,10 +688,10 @@ function buildUnifiedDayMap(
             filteredDays.set(date, { ...day, models });
         }
     }
-    return { allSourceDays, filteredDays, availableSources, mergedRaw };
+    return { filteredDays, availableSources, mergedRaw };
 }
 
-function calendarQuotaCaps(options: CalendarRenderOptions): QuotaCapUiSummary | null {
+function calendarQuotaCaps(options: CalendarSharedOptions): QuotaCapUiSummary | null {
     const summary = options.quotaCapSummary !== undefined ? options.quotaCapSummary
         : options.quotaCapEstimator ? buildQuotaCapUiSummary(options.quotaCapEstimator, {
             account: options.account, displayCurrency: options.currency ?? 'USD',
@@ -665,10 +712,7 @@ function computeIntensityLevel(value: number, maxValue: number): 0 | 1 | 2 | 3 |
 
 function dayMetricValue(day: AggregatedCalendarDay | undefined, metricMode: CalendarMetricMode): number {
     if (!day) { return 0; }
-    if (metricMode === 'cost') {
-        return day.costUsd > 0 ? day.costUsd : (day.totalTokens > 0 ? 1e-6 : 0);
-    }
-    return day.totalTokens > 0 ? day.totalTokens : day.calls;
+    return metricMode === 'cost' ? day.costUsd : day.totalTokens;
 }
 
 const WEEKLY_CHART_WEEKS = 16;
@@ -915,8 +959,7 @@ export function buildSafeUsageExportCsv(
 
     for (const d of sorted) {
         const totalTokens = d.totalTokens > 0 ? d.totalTokens : computeAdditiveTokens(d);
-        const safeCostUsd = Number.isFinite(d.estimatedCostUsd) && d.estimatedCostUsd > 0 ? d.estimatedCostUsd : 0;
-        const localCost = safeCostUsd * ratePerUsd;
+        const [usd, local] = calendarCsvCosts(d, ratePerUsd, localDecimals);
         const topModels = Object.entries(d.models || {})
             .sort((a, b) => (b[1].totalTokens || 0) - (a[1].totalTokens || 0))
             .slice(0, 5)
@@ -935,9 +978,9 @@ export function buildSafeUsageExportCsv(
             String(d.cacheCreationTokens),
             String(d.outputTokens),
             String(d.thinkingTokens),
-            safeCostUsd.toFixed(6),
+            usd,
             escapeCsvCell(preset.code),
-            localCost.toFixed(localDecimals),
+            local,
             String(d.credits),
             d.cacheHitRate !== undefined && Number.isFinite(d.cacheHitRate) ? (d.cacheHitRate * 100).toFixed(1) : '',
             d.avgTTFT !== undefined && Number.isFinite(d.avgTTFT) && d.avgTTFT > 0 ? d.avgTTFT.toFixed(3) : '',
@@ -1143,6 +1186,7 @@ export function buildRolling371HeatmapSectionHtml(
         language?: Language;
         a11yPatternOverlay?: boolean;
         unpricedModelCount?: number;
+        exportScope?: CalendarExportScope;
     } = {},
 ): string {
     const lang: Language = options.language ?? getLanguage();
@@ -1179,7 +1223,7 @@ export function buildRolling371HeatmapSectionHtml(
         const slotHtmlList: string[] = [];
         for (const slot of grid.columns[w]) {
             if (slot.kind === 'pad' || !slot.dateKey || slot.dayIndex === null) {
-                slotHtmlList.push(`<div aria-hidden="true" data-heat-pad="1" data-dow="${slot.dow}" class="cal-hm-pad" style="min-width:24px;min-height:24px;opacity:0;pointer-events:none;"></div>`);
+                slotHtmlList.push(`<div aria-hidden="true" data-heat-pad="1" data-dow="${slot.dow}" class="cal-hm-pad" style="visibility:hidden"></div>`);
                 continue;
             }
             const dateStr = slot.dateKey;
@@ -1189,19 +1233,19 @@ export function buildRolling371HeatmapSectionHtml(
             const costText = slot.costUsd > 0 ? formatCostValue(slot.costUsd, currency) : '—';
             const wdName = lang === 'zh' ? FULL_WEEKDAYS_ZH[slot.dow] : FULL_WEEKDAYS_EN[slot.dow];
             const tipTitle = dayRec?.isLive ? `${dateStr} (${wdName}) · ${bi('Live', '实时')}` : `${dateStr} (${wdName})`;
-            const tipBody = slot.value > 0
+            const tipBody = dayRec
                 ? `${formatTokensCompact(slot.totalTokens)} ${bi('tokens', 'tokens')} · ${costText} · ${slot.calls} ${bi('calls', '调用')}`
                 : bi('No recorded activity on this date.', '当日无活动记录。');
             const tipMeta = bi(
                 `Quartile intensity level ${slot.level}/4 across 371 days.`,
                 `371 天四分位强度 ${slot.level}/4 档。`,
             );
-            const aria = `${dateStr} (${wdName}) · ${slot.value > 0 ? `${formatTokensCompact(slot.totalTokens)} tokens · ${costText} · ${slot.calls} ${bi('calls', '调用')}` : bi('No activity', '无记录')}`;
-            const cls = `cal-hm-cell${slot.value > 0 ? ' has-data' : ''} cal-lvl-${slot.level}${isTodayCell ? ' is-today' : ''}${isSelected ? ' selected' : ''}${metric === 'cost' ? ' is-cost' : ''}`;
+            const aria = `${dateStr} (${wdName}) · ${dayRec ? `${formatTokensCompact(slot.totalTokens)} tokens · ${costText} · ${slot.calls} ${bi('calls', '调用')}` : bi('No activity', '无记录')}`;
+            const cls = `cal-hm-cell${dayRec ? ' has-data' : ''} cal-lvl-${slot.level}${isTodayCell ? ' is-today' : ''}${isSelected ? ' selected' : ''}${metric === 'cost' ? ' is-cost' : ''}`;
             const patInner = (cbPatOn && slot.level > 0)
                 ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${heatmapPatternForLevel(slot.level)})"/></svg>`
                 : '';
-            slotHtmlList.push(`<button type="button" tabindex="0" class="${cls}" style="min-width:24px;min-height:24px;" data-action="calendarSelectDate" data-heat-idx="${slot.dayIndex}" data-heat-col="${w}" data-heat-lvl="${slot.level}" data-dow="${slot.dow}" data-cal-date="${esc(dateStr)}" data-cal-level="${slot.level}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(aria)}">${patInner}</button>`);
+            slotHtmlList.push(`<button type="button" class="${cls}" ${dayRec ? 'data-action="calendarSelectDate"' : 'disabled'} data-heat-idx="${slot.dayIndex}" data-heat-col="${w}" data-heat-lvl="${slot.level}" data-dow="${slot.dow}" data-cal-date="${esc(dateStr)}" data-cal-level="${slot.level}" aria-pressed="${isSelected}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(aria)}">${patInner}</button>`);
         }
         colHtmlList.push(`<div class="cal-hm-col" data-heat-week-col="${w}">${slotHtmlList.join('')}</div>`);
     }
@@ -1232,8 +1276,11 @@ export function buildRolling371HeatmapSectionHtml(
 
     const unpricedCount = Math.max(0, Number(options.unpricedModelCount) || 0);
     const ctaBtnHtml = unpricedCount > 0
-        ? `<button type="button" id="usageConclCtaBtn" data-cta-mode="price" class="cal-export-btn">${biHtml(`Price ${unpricedCount} Unpriced ${unpricedCount === 1 ? 'Model' : 'Models'} →`, `补齐 ${unpricedCount} 个模型单价 →`)}</button>`
-        : `<button type="button" id="usageConclCtaBtn" data-cta-mode="export_bill" class="cal-export-btn">${biHtml('Export Current Bill (CSV) →', '导出当前账单 (CSV) →')}</button>`;
+        ? `<button type="button" id="usageConclCtaBtn" data-cta-mode="price" data-scroll-to="usagePricing" class="cal-export-btn">${biHtml(`Price ${unpricedCount} Unpriced ${unpricedCount === 1 ? 'Model' : 'Models'} →`, `补齐 ${unpricedCount} 个模型单价 →`)}</button>`
+        : exportControls(options.exportScope ?? {
+            source: 'all', start: grid.startDateKey, end: grid.endDateKey,
+            range: `${grid.startDateKey} – ${grid.endDateKey}`,
+        }, bi, undefined, true);
 
     return `
         <div class="cal-heatmap-section" data-cal-heatmap="true" data-rolling-371="true" data-week-cols="${grid.weekColumns}" data-civil-days="371">
@@ -1269,7 +1316,7 @@ export function buildCalendarExportData(
     store?: DailyStore,
     year?: number,
     month?: number,
-    options: CalendarRenderOptions = {},
+    options: CalendarTabOptions = {},
 ): CalendarExportBundle {
     const nowDate = resolveNowDate(options.now);
     const currentYear = year ?? nowDate.getFullYear();
@@ -1278,13 +1325,7 @@ export function buildCalendarExportData(
     const heatmapWeeks = Math.min(53, Math.max(12, Math.floor(options.heatmapWeeks ?? 52)));
 
     const { filteredDays } = buildUnifiedDayMap(store, options, nowDate);
-    const range = filterDaysForRange(filteredDays, periodMode, currentYear, nowDate, heatmapWeeks, {
-        rangeStart: options.rangeStart,
-        rangeEnd: options.rangeEnd,
-        selectedDate: options.selectedDate,
-        exportSelectedDateOnly: options.exportSelectedDateOnly,
-        selectedDates: options.selectedDates,
-    });
+    const range = filterDaysForRange(filteredDays, periodMode, currentYear, nowDate, heatmapWeeks, options);
     const rows = range.days.map(toExportDayRow);
 
     const meta: CalendarExportMetadata = {
@@ -1364,12 +1405,80 @@ export function buildCalendarExportData(
 
 // ─── Public HTML Builder ─────────────────────────────────────────────────────
 
-/** Build the complete Studio-Telemetry Calendar & Activity Heatmap tab HTML. */
+/** Public calendar builder, including the opt-in rolling heatmap preview. */
 export function buildCalendarTabContent(
     store?: DailyStore,
     year?: number,
     month?: number,
+    options: CalendarTabOptions = {},
+): string {
+    const heatmap: typeof buildHeatmapSection = options.rolling371
+        ? (days, anchor, _weeks, metric, currency, selectedDate, todayKey, language, _bi, _biHtml, exportScope) =>
+            buildRolling371HeatmapSectionHtml(days, anchor, {
+                metric: options.heatmapMetric ?? metric,
+                currency, selectedDate, todayKey, language,
+                a11yPatternOverlay: options.a11yPatternOverlay,
+                unpricedModelCount: options.unpricedModelCount, exportScope,
+            })
+        : buildHeatmapSection;
+    return renderCalendar(store, year, month, options, heatmap);
+}
+
+/** App and IDE share the standard week-based heatmap. */
+export function buildCalendarDashboardContent(
+    store?: DailyStore,
+    year?: number,
+    month?: number,
     options: CalendarRenderOptions = {},
+): string {
+    return renderCalendar(store, year, month, options, buildHeatmapSection);
+}
+
+interface CalendarExportScope {
+    source: CalendarSourceFilter;
+    range: string;
+    start: string;
+    end: string;
+    dates?: string[];
+    cliOnly?: boolean;
+    disabled?: boolean;
+}
+
+type CalendarText = (en: string, zh: string) => string;
+function sourceLabel(source: CalendarSourceFilter, bi: CalendarText): string {
+    return source === 'all' ? bi('All sources', '全部来源') : source === 'app' ? 'App' : source.toUpperCase();
+}
+
+// Capture scope in the DOM. Highlighting a day never mutates the range buttons.
+function exportControls(scope: CalendarExportScope, bi: CalendarText, day?: string, csvOnly = false): string {
+    const period = day ? bi('This day only', '仅当天') : bi('Daily totals', '每日汇总');
+    const label = [bi('Export', '导出'), period, sourceLabel(scope.source, bi), day ?? scope.range].join(' · ');
+    const selected = day ?? scope.dates?.join(',');
+    const attrs = selected !== undefined ? `data-selected-dates="${esc(selected)}"`
+        : `data-start-date="${esc(scope.start)}" data-end-date="${esc(scope.end)}"`;
+    const state = scope.disabled ? bi('Unavailable', '暂不可导出') : !day && scope.dates?.length === 0 ? bi('0 rows', '0 行') : '';
+    const buttons = (csvOnly ? ['Csv'] : ['Markdown', 'Csv', 'Json']).map(action => {
+        const type = action.toLowerCase();
+        const name = action === 'Markdown' ? action : action.toUpperCase();
+        const key = csvOnly ? 'id="usageConclCtaBtn" data-cta-mode="export_bill"' : `data-${day ? 'day' : 'cal'}-export="${type}"`;
+        const tip = day || csvOnly ? '' : calRichTipRawAttrs('cal-export-' + (type === 'markdown' ? 'md' : type),
+            bi('Export ', '导出 ') + name, label, action === 'Json'
+                ? bi('Daily totals and model details', '每日汇总和模型明细')
+                : bi('Daily usage and estimated API cost', '每日用量和估算费用'));
+        return `<button type="button" class="cal-export-btn" data-action="calendarExport${action}" ${key}${scope.disabled ? ' disabled' : ''} aria-label="${esc(label)} · ${name}"${tip}>${name}</button>`;
+    });
+    return `<div class="cal-export-actions" role="group" aria-label="${esc(label)}"
+        data-surface-filter="${esc(scope.source)}"${scope.cliOnly ? ' data-cli-only' : ''} ${attrs}>
+        <span>${esc(label)}${state ? ' · ' + esc(state) : ''}</span>${buttons.join('')}
+    </div>`;
+}
+
+function renderCalendar(
+    store: DailyStore | undefined,
+    year: number | undefined,
+    month: number | undefined,
+    options: CalendarSharedOptions,
+    heatmap: typeof buildHeatmapSection,
 ): string {
     const lang: Language = options.language ?? getLanguage();
     const bi = (en: string, zh: string) => tBi(en, zh, ' / ', lang);
@@ -1380,14 +1489,14 @@ export function buildCalendarTabContent(
         || (options.swarmGroupCosts && Object.keys(options.swarmGroupCosts).length > 0)
         || (options.cliDays && options.cliDays.length > 0),
     );
-    if (!store && !hasExternalSources) {
+    if (!store && !hasExternalSources && !options.archiveState) {
         return `
             <section class="card empty">
                 <h2>${CALENDAR_ICON} <span>${biHtml('Calendar', '日历')}</span></h2>
                 <p class="empty-desc">${biHtml(
-            'Calendar data is not initialized yet.',
-            '日历数据尚未初始化。',
-        )}</p>
+            'Daily records are still loading.',
+            '正在准备每日记录。',
+        )}</p><button type="button" class="cal-export-btn" data-cal-retry>${biHtml('Refresh', '刷新')}</button>
             </section>`;
     }
 
@@ -1403,37 +1512,49 @@ export function buildCalendarTabContent(
     const heatmapWeeks = Math.min(53, Math.max(12, Math.floor(options.heatmapWeeks ?? 52)));
     const selectedDate = options.selectedDate || '';
 
-    const { allSourceDays, filteredDays, availableSources, mergedRaw } = buildUnifiedDayMap(store, options, nowDate);
+    const cliOnly = sourceFilter === 'cli' && options.canExport && options.cliDays?.length && (options.archiveState || !store);
+    const partial = !!options.archiveState && !cliOnly;
+    const { filteredDays, availableSources, mergedRaw } = buildUnifiedDayMap(
+        options.archiveState ? undefined : store, cliOnly ? { ...options, liveLedger: null } : options, nowDate,
+    );
     const todayAgg = filteredDays.get(todayKey);
     const hasLiveToday = Boolean(todayAgg?.isLive);
 
-    const range = filterDaysForRange(filteredDays, periodMode, currentYear, nowDate, heatmapWeeks, {
-        rangeStart: options.rangeStart,
-        rangeEnd: options.rangeEnd,
-        selectedDate: options.selectedDate,
-        exportSelectedDateOnly: options.exportSelectedDateOnly,
-        selectedDates: options.selectedDates,
-    });
+    const range = filterDaysForRange(filteredDays, periodMode, currentYear, nowDate, heatmapWeeks, options);
     const parts: string[] = [];
 
-    // ── 1. Dashboard Controls + 4-Card KPI Header ──
+    const empty = !partial && !filteredDays.size;
+    if (options.archiveState) {
+        const message = options.archiveState === 'checking' ? bi('Verifying daily history…', '正在核验日归档…')
+            : bi('Daily history unavailable.', '日归档暂不可用。');
+        const note = cliOnly ? bi('CLI logs only.', '仅显示 CLI 日志。')
+            : (filteredDays.size ? bi('Partial totals. ', '仅显示已知小计。') : '') + bi('Export paused.', '暂不可导出。');
+        parts.push(`<div class="req-history"><span id="calArchiveNotice" role="status">${esc(message + ' ' + note)}</span><button type="button" class="cal-export-btn" id="calArchiveRetry" data-cal-retry>${biHtml('Refresh', '刷新')}</button></div>`);
+    }
+    const technical = (options.copyRegister ?? getCopyRegister()) === 'technical';
+    const sourceName = sourceLabel(sourceFilter, bi);
+    const tokenUnit = technical ? 'Token' : '词元';
+    const dates = range.days.map(d => d.date);
+    const explicit = options.selectedDates !== undefined || !dates.length;
+    const rangeLabel = options.selectedDates !== undefined && dates.length ? dates.join(', ')
+        : !range.spanDays ? bi('Empty selection', '空选择')
+            : range.rangeStart === range.rangeEnd ? range.rangeStart : `${range.rangeStart} – ${range.rangeEnd}`;
+    const exportScope: CalendarExportScope = {
+        source: sourceFilter, range: rangeLabel, start: range.rangeStart, end: range.rangeEnd,
+        dates: explicit ? dates : undefined, cliOnly: !!cliOnly, disabled: partial || options.canExport === false,
+    };
+
     parts.push(buildControlsAndKpiCard({
-        filteredDays,
-        allSourceDays,
-        availableSources,
-        todayKey,
-        hasLiveToday,
-        currentYear,
-        currentMonth,
-        sourceFilter,
-        metricMode,
-        periodMode,
-        viewMode,
-        currency,
-        lang,
-        bi,
-        biHtml,
+        partial, technical, tokenUnit, sourceName, exportsHtml: exportControls(exportScope, bi),
+        filteredDays, availableSources, todayKey, hasLiveToday, currentYear, currentMonth,
+        sourceFilter, metricMode, periodMode, viewMode, currency, bi, biHtml,
     }));
+    if (empty) {
+        parts.push(`<details class="card usage-fold" id="calEmpty"><summary>${biHtml('No daily records for this source', '当前来源暂无每日记录')}
+            <small>${biHtml('Show calendar', '查看日历')}</small></summary>`);
+    }
+    // An incomplete archive cannot establish inactive days, range averages, streaks or rankings.
+    if (partial) { return parts.join(''); }
 
     // ── 2. Main Activity Visualization Card (Heatmap / Period Chart / Month Grid / Range Footer / Day Details) ──
     // Note: Redundant legacy "Usage Summary" card removed per D5 (superseded by 4-card KPI header + Range Summary Footer).
@@ -1441,34 +1562,19 @@ export function buildCalendarTabContent(
 
     if (periodMode === 'daily') {
         if (viewMode !== 'monthGrid') {
-            if (options.rolling371) {
-                vizParts.push(buildRolling371HeatmapSectionHtml(
-                    filteredDays,
-                    todayDateOrMonthAnchor(filteredDays, currentYear, currentMonth, nowDate),
-                    {
-                        metric: options.heatmapMetric ?? (metricMode === 'cost' ? 'cost' : 'tokens'),
-                        currency,
-                        selectedDate,
-                        todayKey,
-                        language: lang,
-                        a11yPatternOverlay: options.a11yPatternOverlay,
-                        unpricedModelCount: options.unpricedModelCount,
-                    },
-                ));
-            } else {
-                vizParts.push(buildHeatmapSection(
-                    filteredDays,
-                    todayDateOrMonthAnchor(filteredDays, currentYear, currentMonth, nowDate),
-                    heatmapWeeks,
-                    metricMode,
-                    currency,
-                    selectedDate,
-                    todayKey,
-                    lang,
-                    bi,
-                    biHtml,
-                ));
-            }
+            vizParts.push(heatmap(
+                filteredDays,
+                todayDateOrMonthAnchor(filteredDays, currentYear, currentMonth, nowDate),
+                heatmapWeeks,
+                metricMode,
+                currency,
+                selectedDate,
+                todayKey,
+                lang,
+                bi,
+                biHtml,
+                exportScope,
+            ));
         }
         if (viewMode !== 'heatmap') {
             vizParts.push(buildMonthGridSection(
@@ -1493,9 +1599,8 @@ export function buildCalendarTabContent(
         vizParts.push(buildAllTimeStripSection(filteredDays, metricMode, currency, todayKey, bi, biHtml));
     }
 
-    // Range Summary Footer (with active day avg, calendar daily avg, streak & collapsible Plan ROI + Quota Caps)
     const resolvedCapSummary = calendarQuotaCaps(options);
-    vizParts.push(buildRangeSummaryFooter(
+    const footer = buildRangeSummaryFooter(
         range.days,
         range.spanDays,
         todayKey,
@@ -1504,8 +1609,8 @@ export function buildCalendarTabContent(
         lang,
         bi,
         biHtml,
-        resolvedCapSummary,
-    ));
+        resolvedCapSummary, technical, rangeLabel,
+    );
 
     // Day Detail Drawers:
     // Emit drawers for all active days in the current month + selectedDate + todayKey + up to 60 recent active days
@@ -1528,12 +1633,12 @@ export function buildCalendarTabContent(
     for (const dateStr of [...detailDateSet].sort()) {
         const day = filteredDays.get(dateStr);
         if (day) {
-            detailPanels.push(buildDayDetail(day, dateStr, todayKey, currency, metricMode, selectedDate === dateStr, bi, biHtml, Boolean(options.privacyMasked)));
+            detailPanels.push(buildDayDetail(day, dateStr, todayKey, currency, metricMode, selectedDate === dateStr, bi, biHtml, exportControls(exportScope, bi, dateStr), technical, Boolean(options.privacyMasked)));
         }
     }
 
     const sectionTitleHtml = periodMode === 'daily'
-        ? biHtml('Activity Heatmap & Calendar', '活动热力图与日历')
+        ? biHtml('Daily activity', '每日趋势')
         : periodMode === 'weekly'
             ? biHtml('Weekly Activity', '每周活动统计')
             : periodMode === 'monthly'
@@ -1547,11 +1652,14 @@ export function buildCalendarTabContent(
             <div class="cal-card-head">
                 <h2>${CALENDAR_ICON} <span>${sectionTitleHtml}</span></h2>
             </div>
+            ${periodMode === 'daily' && !empty ? buildDailyTrend(filteredDays, nowDate, metricMode, currency, selectedDate, bi, biHtml, tokenUnit) : ''}
             ${vizParts.join('')}
             <div class="cal-details-host">
                 ${detailPanels.join('')}
             </div>
+            ${footer}
         </section>`);
+    if (empty) { parts.push('</details>'); }
 
     // ── 3. Workspace Project Leaderboard & Swarm Group Cost (Plan C / §5.2.5) ──
     const rangeDateKeys = new Set(range.days.map(d => d.date));
@@ -1565,7 +1673,7 @@ export function buildCalendarTabContent(
         surfaceFilter: sourceFilter,
         swarmGroups: options.swarmGroups,
     });
-    const leaderboardHtml = buildWorkspaceLeaderboardCard(leaderboard, currency, lang, Boolean(options.privacyMasked), bi, biHtml);
+    const leaderboardHtml = buildWorkspaceLeaderboardCard(leaderboard, currency, lang, options.workspaceDisplayIdentities, metricMode, biHtml);
     if (leaderboardHtml) {
         parts.push(leaderboardHtml);
     }
@@ -1590,7 +1698,7 @@ export function buildCalendarTabContent(
     }
 
     // ── 4. Safe Two-Step Clear History Action ──
-    if (store && store.totalDays > 0) {
+    if (!options.archiveState && store && store.totalDays > 0) {
         const confirming = Boolean(options.confirmingClear);
         parts.push(`
             <div class="cal-clear-section" data-cal-clear-wrap="true">
@@ -1598,21 +1706,21 @@ export function buildCalendarTabContent(
                     data-action="calendarClearArm" data-confirm-step="arm"
                     aria-expanded="${confirming ? 'true' : 'false'}"
                     aria-controls="calClearConfirmBar">
-                    ${ICON.trash} <span>${biHtml('Clear All Calendar History', '清空所有日历历史')}</span>
+                    ${ICON.trash} <span>${biHtml('Clear all archived days', '清空全部日历归档')}</span>
                 </button>
                 <div class="cal-clear-confirm" id="calClearConfirmBar" role="alertdialog" aria-label="${esc(bi('Confirm clearing calendar history', '确认清空日历历史'))}"${confirming ? '' : ' hidden'}>
                     <p class="cal-clear-confirm-text">${biHtml(
-            'Clear all archived calendar history? Today\'s live session data is kept, but archived days cannot be undone.',
-            '确认清空所有已归档日历历史？今日实时数据不受影响，但已归档日期清空后无法恢复。',
+            'Delete archived days for all sources and dates? Today\'s live usage stays. This cannot be undone.',
+            '将删除所有来源、所有日期的日历归档，无法撤销。今天正在记录的用量保留。',
         )}</p>
                     <div class="cal-clear-confirm-actions">
                         <button type="button" class="cal-clear-confirm-btn" id="confirmClearCalendarBtn"
                             data-action="calendarClearConfirm" data-confirm-step="confirm">
-                            <span>${biHtml('Confirm Clear', '确认清空')}</span>
+                            <span>${biHtml('Delete all archived days', '删除全部日历归档')}</span>
                         </button>
                         <button type="button" class="cal-clear-cancel-btn" id="cancelClearCalendarBtn"
                             data-action="calendarClearCancel" data-confirm-step="cancel">
-                            <span>${biHtml('Cancel', '取消')}</span>
+                            <span>${biHtml('Keep records', '保留记录')}</span>
                         </button>
                     </div>
                 </div>
@@ -1652,8 +1760,12 @@ function todayDateOrMonthAnchor(
 // ─── Section Builders ────────────────────────────────────────────────────────
 
 function buildControlsAndKpiCard(args: {
+    partial: boolean;
+    sourceName: string;
+    technical: boolean;
+    tokenUnit: string;
+    exportsHtml: string;
     filteredDays: Map<string, AggregatedCalendarDay>;
-    allSourceDays: Map<string, AggregatedCalendarDay>;
     availableSources: Set<UsageSurface>;
     todayKey: string;
     hasLiveToday: boolean;
@@ -1664,7 +1776,6 @@ function buildControlsAndKpiCard(args: {
     periodMode: CalendarPeriodMode;
     viewMode?: CalendarViewMode;
     currency: CurrencyInput;
-    lang: Language;
     bi: (en: string, zh: string) => string;
     biHtml: (en: string, zh: string) => string;
 }): string {
@@ -1685,7 +1796,7 @@ function buildControlsAndKpiCard(args: {
         { id: 'daily', en: 'Daily', zh: '每天' },
         { id: 'weekly', en: 'Weekly', zh: '每周' },
         { id: 'monthly', en: 'Monthly', zh: '每月' },
-        { id: 'year', en: 'This Year', zh: '今年' },
+        { id: 'year', en: String(currentYear), zh: String(currentYear) },
         { id: 'all', en: 'All-Time', zh: '累计总量' },
     ];
 
@@ -1744,8 +1855,8 @@ function buildControlsAndKpiCard(args: {
         '仅为等效 API 参考估值，并非实际订阅扣费。',
     );
     const metricPills = `
-        <button type="button" class="cal-pill-btn${metricMode === 'tokens' ? ' is-active' : ''}" data-action="calendarSetMetric" data-cal-metric="tokens" aria-pressed="${metricMode === 'tokens' ? 'true' : 'false'}"${tokensMetricTip}><span>${biHtml('Tokens', 'Token 统计')}</span></button>
-        <button type="button" class="cal-pill-btn${metricMode === 'cost' ? ' is-active' : ''}" data-action="calendarSetMetric" data-cal-metric="cost" aria-pressed="${metricMode === 'cost' ? 'true' : 'false'}"${costMetricTip}><span>${biHtml('API Cost', 'API 参考金额')}</span></button>`;
+        <button type="button" class="cal-pill-btn${metricMode === 'tokens' ? ' is-active' : ''}" data-action="calendarSetMetric" data-cal-metric="tokens" aria-pressed="${metricMode === 'tokens' ? 'true' : 'false'}"${tokensMetricTip}><span>${biHtml('Tokens', args.tokenUnit)}</span></button>
+        <button type="button" class="cal-pill-btn${metricMode === 'cost' ? ' is-active' : ''}" data-action="calendarSetMetric" data-cal-metric="cost" aria-pressed="${metricMode === 'cost' ? 'true' : 'false'}"${costMetricTip}><span>${args.technical ? biHtml('API cost', 'API 参考费用') : biHtml('Estimate', '估算费用')}</span></button>`;
 
     const periodPills = periodOptions.map(opt => {
         const active = periodMode === opt.id;
@@ -1754,15 +1865,17 @@ function buildControlsAndKpiCard(args: {
 
     const viewToggleHtml = periodMode === 'daily' ? `
         <div class="cal-control-group" role="group" aria-label="${esc(bi('Daily view mode', '视图模式'))}">
-            <button type="button" class="cal-pill-btn${viewMode !== 'monthGrid' ? ' is-active' : ''}" data-action="calendarSetView" data-cal-view="heatmap" aria-pressed="${viewMode !== 'monthGrid' ? 'true' : 'false'}"><span>${biHtml('Heatmap', '热力图')}</span></button>
-            <button type="button" class="cal-pill-btn${viewMode !== 'heatmap' ? ' is-active' : ''}" data-action="calendarSetView" data-cal-view="monthGrid" aria-pressed="${viewMode !== 'heatmap' ? 'true' : 'false'}"><span>${biHtml('Month Grid', '月历')}</span></button>
+            ${([['both', 'Both', '全部视图'], ['heatmap', 'Heatmap', '热力图'], ['monthGrid', 'Month', '月历']] as const).map(([id, en, zh]) => {
+                const active = (viewMode ?? 'both') === id;
+                return `<button type="button" class="cal-pill-btn${active ? ' is-active' : ''}" data-action="calendarSetView" data-cal-view="${id}" aria-pressed="${active}">${biHtml(en, zh)}</button>`;
+            }).join('')}
         </div>` : '';
 
     // ── Compute 4 KPI Cards: Total, Today, This Month, This Year ──
     const monthPrefix = `${currentYear}-${String(currentMonth).padStart(2, '0')}-`;
     const yearPrefix = `${currentYear}-`;
 
-    const acc = () => ({ tokens: 0, costUsd: 0, calls: 0, days: 0, cacheRead: 0, promptTotal: 0 });
+    const acc = () => ({ tokens: 0, costUsd: 0, hasCost: false, incomplete: false, costDays: 0, calls: 0, days: 0 });
     const kpiTotal = acc();
     const kpiToday = acc();
     const kpiMonth = acc();
@@ -1771,10 +1884,11 @@ function buildControlsAndKpiCard(args: {
     const addDay = (target: ReturnType<typeof acc>, d: AggregatedCalendarDay) => {
         target.tokens += d.totalTokens;
         target.costUsd += d.costUsd;
+        target.hasCost ||= d.hasCost;
+        if (d.hasCost) { target.costDays++; }
+        target.incomplete ||= d.incomplete;
         target.calls += d.calls;
         target.days++;
-        target.cacheRead += d.cacheReadTokens;
-        target.promptTotal += d.inputTokens + d.cacheReadTokens + d.cacheCreationTokens;
     };
 
     for (const d of filteredDays.values()) {
@@ -1784,20 +1898,10 @@ function buildControlsAndKpiCard(args: {
         if (d.date.startsWith(yearPrefix)) { addDay(kpiYear, d); }
     }
 
-    const fmtCardPrimary = (k: ReturnType<typeof acc>) => metricMode === 'cost'
-        ? (k.costUsd > 0 ? esc(formatCostValue(k.costUsd, currency)) : esc(formatCurrencyAmount(0, currency)))
-        : formatTokensCompact(k.tokens);
-
-    const fmtCardSecondary = (k: ReturnType<typeof acc>) => metricMode === 'cost'
-        ? `${formatTokensCompact(k.tokens)} ${bi('tokens', 'tokens')}`
-        : (k.costUsd > 0 ? formatCostValue(k.costUsd, currency) : '—');
-
-    const totalDailyAvg = kpiTotal.days > 0 ? formatTokensCompact(Math.round(kpiTotal.tokens / kpiTotal.days)) : '0';
-    const monthDailyAvg = kpiMonth.days > 0 ? formatTokensCompact(Math.round(kpiMonth.tokens / kpiMonth.days)) : '0';
-    const yearDailyAvg = kpiYear.days > 0 ? formatTokensCompact(Math.round(kpiYear.tokens / kpiYear.days)) : '0';
-    const todayCacheStr = kpiToday.promptTotal > 0
-        ? formatCachePercent(kpiToday.cacheRead / kpiToday.promptTotal)
-        : '';
+    const today = filteredDays.get(todayKey);
+    const todayCacheStr = today?.cacheHitRate !== undefined
+        && Object.values(today.models).some(model => model.tokenCacheWeight > 0)
+        ? formatCachePercent(today.cacheHitRate) : '';
 
     const livePillTip = calRichTipAttrs(
         'cal-live-today-pill',
@@ -1813,41 +1917,13 @@ function buildControlsAndKpiCard(args: {
         ? `<span class="cal-live-pill" role="status"${livePillTip}><span class="cal-live-dot" aria-hidden="true"></span><span>${biHtml('Live Today', '今日实时')}</span></span>`
         : '';
 
-    const unknownNoticeHtml = sourceFilter === 'all' && availableSources.has('unknown') && availableSources.size > 1
+    const unknownNoticeHtml = sourceFilter === 'all' && availableSources.has('unknown')
         ? `<p class="cal-source-note">${biHtml(
             'Legacy records without a surface tag are included under All (labeled Unlabeled).',
             '未记录来源标签的历史数据包含在「全部」中（标记为「未区分来源」）。',
         )}</p>`
         : '';
 
-    const mdExportTip = calRichTipAttrs(
-        'cal-export-md',
-        'Export Markdown',
-        '导出 Markdown',
-        'Exports a GitHub-Flavored Markdown table for the exact active filter, currency, and date range (empty selection exports empty).',
-        '按当前筛选、币种与日期范围导出 Markdown 表格（空选择导出为空）。',
-        bi,
-    );
-    const csvExportTip = calRichTipAttrs(
-        'cal-export-csv',
-        'Export CSV',
-        '导出 CSV',
-        'Downloads a spreadsheet-friendly CSV table for the currently selected source filter and time period.',
-        '导出当前筛选来源与时间区间内的每日汇总 CSV 表格文件。',
-        bi,
-        'Includes additive token breakdown, API reference cost, calls, and active models.',
-        '包含 Token 累加明细、API 参考费用、调用次数与活跃模型。',
-    );
-    const jsonExportTip = calRichTipAttrs(
-        'cal-export-json',
-        'Export JSON',
-        '导出 JSON',
-        'Downloads structured JSON telemetry for the currently selected source filter and time period.',
-        '导出当前筛选来源与时间区间内的结构化 JSON 遥测数据。',
-        bi,
-        'Includes metadata, per-day totals, and per-model breakdowns.',
-        '包含筛选元数据、每日汇总及按模型拆分明细。',
-    );
     const kpiAvgTip = (scope: 'total' | 'month' | 'year', daysCount: number) => calRichTipAttrs(
         `cal-kpi-meta-${scope}`,
         'Active Day Avg (KPI)',
@@ -1869,26 +1945,47 @@ function buildControlsAndKpiCard(args: {
         '缓存命中率 = 缓存读取 ÷（新输入 + 缓存读取 + 缓存写入）。',
     );
 
+    // Share only a state that applies to every populated period. Missing records
+    // and explicit zero amounts keep their own display and never imply a gap.
+    const periods = [kpiToday, kpiMonth, kpiYear, kpiTotal].filter(k => k.days);
+    const coverage = periods.length > 1 && periods.every(k => k.incomplete && k.hasCost)
+        ? biHtml('All estimates are partial totals.', '各期费用均为已知小计。')
+        : periods.length > 1 && periods.every(k => !k.hasCost)
+            ? biHtml('No estimates for these records.', '有记录的时段均暂无估价。') : '';
+    const card = (key: 'today' | 'month' | 'year' | 'total', label: string, k: ReturnType<typeof acc>) => {
+        const cost = recordedCost(k, currency);
+        const tokens = formatTokensCompact(k.tokens);
+        const primary = metricMode === 'cost' ? esc(cost) : tokens;
+        const secondary = metricMode === 'cost' ? tokens + ' ' + biHtml('tokens', args.tokenUnit) : esc(cost);
+        const notes: string[] = [];
+        if (k.incomplete && !coverage) {
+            notes.push(k.hasCost ? biHtml('Partial total', '已知小计') : biHtml('No estimate', '暂无估价'));
+        }
+        if (k.hasCost && k.costDays < k.days) {
+            notes.push(biHtml(`${k.costDays}/${k.days} days with amounts`, `${k.costDays}/${k.days} 天有金额`));
+        }
+        const describedBy = [args.partial && 'calArchiveNotice', k.days && coverage && 'calCostCoverage'].filter(Boolean).join(' ');
+        const meta = key === 'today'
+            ? todayCacheStr ? ` · ${biHtml('Cache', '缓存')} ${esc(todayCacheStr)}` : ''
+            : k.days ? ` · ${k.days}${biHtml('d', '天')} · ${formatTokensCompact(Math.round(k.tokens / k.days))}/${biHtml('active day', '活跃日')}` : '';
+        return `<article class="cal-kpi-card" data-cal-kpi="${key}"${describedBy ? ` aria-describedby="${describedBy}"` : ''}>
+            <div class="cal-kpi-label">${label}</div>
+            <div class="cal-kpi-val">${args.partial && !k.days ? '—' : primary}</div>
+            ${k.days ? `<div class="cal-kpi-sub">${secondary}</div>
+            ${notes.length ? `<div class="cal-cost-note">${notes.join(' · ')}</div>` : ''}
+            <div class="cal-kpi-meta"${key === 'today' ? kpiTodayTip : kpiAvgTip(key, k.days)}>${k.calls} ${biHtml('calls', '调用')}${meta}</div>`
+                : `<div class="cal-kpi-meta">${args.partial ? biHtml('Unknown', '未知') : biHtml('No records', '暂无记录')}</div>`}
+        </article>`;
+    };
+
     return `
         <section class="card cal-dashboard-card">
-            <div class="cal-dashboard-top">
-                <div class="cal-dashboard-title-row">
-                    <h2>${CALENDAR_ICON} <span>${biHtml('Activity Telemetry', '活动统计与热力图')}</span></h2>
-                    ${livePillHtml}
-                </div>
-                <div class="cal-export-actions" role="group" aria-label="${esc(bi('Export calendar data', '导出日历数据'))}">
-                    <button type="button" class="cal-export-btn" data-action="calendarExportMarkdown" data-cal-export="markdown" aria-label="${esc(bi('Export filtered range as Markdown', '导出当前筛选区间为 Markdown'))}"${mdExportTip}>
-                        ${EXPORT_ICON} <span>Markdown</span>
-                    </button>
-                    <button type="button" class="cal-export-btn" data-action="calendarExportCsv" data-cal-export="csv" aria-label="${esc(bi('Export filtered range as CSV', '导出当前筛选区间为 CSV'))}"${csvExportTip}>
-                        ${EXPORT_ICON} <span>CSV</span>
-                    </button>
-                    <button type="button" class="cal-export-btn" data-action="calendarExportJson" data-cal-export="json" aria-label="${esc(bi('Export filtered range as JSON', '导出当前筛选区间为 JSON'))}"${jsonExportTip}>
-                        ${EXPORT_ICON} <span>JSON</span>
-                    </button>
-                </div>
+            <div class="cal-dashboard-title-row">
+                <h2>${CALENDAR_ICON} <span>${biHtml('Usage ledger', '用量账本')} · ${esc(args.sourceName)}</span></h2>
+                ${livePillHtml}
+                <button type="button" class="cal-export-btn" data-scroll-to="slot-pricing">${biHtml('Monthly costs & prices', '月度费用与单价')}</button>
             </div>
-
+            <p class="cal-source-note">${todayKey} · ${biHtml('Coverage differs from Requests. Costs use API rates.', '统计范围与请求页不同。费用按 API 单价估算。')}</p>
             <div class="cal-controls-bar">
                 <div class="cal-control-group" role="group" aria-label="${esc(bi('Data source filter', '数据来源筛选'))}">
                     ${sourcePills}
@@ -1902,34 +1999,43 @@ function buildControlsAndKpiCard(args: {
                 ${viewToggleHtml}
             </div>
             ${unknownNoticeHtml}
+            ${coverage ? `<div id="calCostCoverage" class="cal-cost-note">${coverage}</div>` : ''}
 
             <div class="cal-kpi-grid">
-                <article class="cal-kpi-card" data-cal-kpi="total">
-                    <div class="cal-kpi-label">${biHtml('Total', '累计处理')}</div>
-                    <div class="cal-kpi-val">${fmtCardPrimary(kpiTotal)}</div>
-                    <div class="cal-kpi-sub">${esc(fmtCardSecondary(kpiTotal))}</div>
-                    <div class="cal-kpi-meta"${kpiAvgTip('total', kpiTotal.days)}>${kpiTotal.calls} ${biHtml('calls', '调用')} · ${kpiTotal.days}${biHtml('d', '天')} · ${totalDailyAvg}/${biHtml('d', '天')}</div>
-                </article>
-                <article class="cal-kpi-card${hasLiveToday ? ' is-live' : ''}" data-cal-kpi="today">
-                    <div class="cal-kpi-label">${biHtml('Today', '今日使用')}${hasLiveToday ? ` <span class="cal-kpi-live-tag">${biHtml('Live', '实时')}</span>` : ''}</div>
-                    <div class="cal-kpi-val">${fmtCardPrimary(kpiToday)}</div>
-                    <div class="cal-kpi-sub">${esc(fmtCardSecondary(kpiToday))}</div>
-                    <div class="cal-kpi-meta"${kpiTodayTip}>${kpiToday.calls} ${biHtml('calls', '调用')}${todayCacheStr ? ` · ${biHtml('Cache', '缓存')} ${esc(todayCacheStr)}` : ''}</div>
-                </article>
-                <article class="cal-kpi-card" data-cal-kpi="month">
-                    <div class="cal-kpi-label">${biHtml('This Month', '本月使用')}</div>
-                    <div class="cal-kpi-val">${fmtCardPrimary(kpiMonth)}</div>
-                    <div class="cal-kpi-sub">${esc(fmtCardSecondary(kpiMonth))}</div>
-                    <div class="cal-kpi-meta"${kpiAvgTip('month', kpiMonth.days)}>${kpiMonth.calls} ${biHtml('calls', '调用')} · ${kpiMonth.days}${biHtml('d', '天')} · ${monthDailyAvg}/${biHtml('d', '天')}</div>
-                </article>
-                <article class="cal-kpi-card" data-cal-kpi="year">
-                    <div class="cal-kpi-label">${biHtml('This Year', '年度使用')}</div>
-                    <div class="cal-kpi-val">${fmtCardPrimary(kpiYear)}</div>
-                    <div class="cal-kpi-sub">${esc(fmtCardSecondary(kpiYear))}</div>
-                    <div class="cal-kpi-meta"${kpiAvgTip('year', kpiYear.days)}>${kpiYear.calls} ${biHtml('calls', '调用')} · ${kpiYear.days}${biHtml('d', '天')} · ${yearDailyAvg}/${biHtml('d', '天')}</div>
-                </article>
+                ${card('today', biHtml('Today', '今天'), kpiToday)}
+                ${card('month', monthPrefix === todayKey.slice(0, 8) ? biHtml('This Month', '本月') : monthPrefix.slice(0, 7), kpiMonth)}
+                ${card('year', yearPrefix === todayKey.slice(0, 5) ? biHtml('This Year', '今年') : String(currentYear), kpiYear)}
+                ${card('total', biHtml('Total', '累计'), kpiTotal)}
             </div>
+            ${args.exportsHtml}
+            <div class="cal-source-note">${biHtml('Selecting a date keeps this range. Export one day in its details. JSON includes models.', '选日期不改变导出范围。单日导出见当天明细，JSON 含模型明细。')}</div>
         </section>`;
+}
+
+function buildDailyTrend(
+    days: Map<string, AggregatedCalendarDay>, now: Date, metric: CalendarMetricMode,
+    currency: CurrencyInput, selected: string, bi: (en: string, zh: string) => string,
+    biHtml: (en: string, zh: string) => string,
+    tokenUnit: string,
+): string {
+    const week = Array.from({ length: 7 }, (_, i) => {
+        const date = toLocalDateKey(addLocalDays(now, i - 6));
+        const day = days.get(date);
+        return { date, day, value: (metric === 'cost' ? day?.costUsd : day?.totalTokens) ?? 0 };
+    });
+    if (!week.some(d => d.day)) { return ''; }
+    const peak = Math.max(...week.map(d => d.value));
+    const columns = week.map(({ date, day, value }) => {
+        const label = day ? (metric === 'cost' ? recordedCost(day, currency) : formatTokensCompact(value)) : '—';
+        const body = day ? `${formatTokensCompact(day.totalTokens)} ${bi('tokens', tokenUnit)} · ${recordedCost(day, currency)} · ${day.calls} ${bi('calls', '调用')}` : bi('No activity', '无记录');
+        const attrs = day ? `data-action="calendarSelectDate"${calRichTipRawAttrs('trend-' + date, date, body)}` : 'disabled';
+        return `<button type="button" class="cal-trend-day${date === selected ? ' selected' : ''}" data-cal-date="${date}" aria-pressed="${date === selected}" ${attrs} aria-label="${esc(date + ' · ' + body)}">
+            <span>${esc(label)}</span><span class="cal-trend-track"><i style="height:${peak ? (value / peak * 100).toFixed(2) : 0}%"></i></span>
+            <span>${date.slice(5).replace('-', '/')}</span></button>`;
+    });
+    return `<div class="cal-trend"><div class="cal-heatmap-head">${biHtml('Last 7 days', '近 7 天')} · ${metric === 'cost' ? biHtml('API cost', '参考费用') : biHtml('Tokens', tokenUnit)}
+        <span>${biHtml('Select a day for details', '点选日期查看明细')}</span></div>
+        <div class="cal-trend-grid">${columns.join('')}</div></div>`;
 }
 
 function buildHeatmapSection(
@@ -1943,6 +2049,7 @@ function buildHeatmapSection(
     lang: Language,
     bi: (en: string, zh: string) => string,
     biHtml: (en: string, zh: string) => string,
+    _exportScope?: CalendarExportScope,
 ): string {
     // Align heatmap end to Sunday of anchorDate's ISO week via the shared window resolver
     const { startMonday } = resolveDailyHeatmapWindow(anchorDate, weeks);
@@ -1963,7 +2070,7 @@ function buildHeatmapSection(
     for (let w = 0; w < weeks; w++) {
         const colDate = addLocalDays(startMonday, w * 7);
         const m = colDate.getMonth();
-        if (m !== lastMonth) {
+        if (m !== lastMonth && (w > 0 || addLocalDays(colDate, 7).getMonth() === m)) {
             const mText = lang === 'zh' ? MONTH_NAMES_ZH[m] : MONTH_NAMES_EN[m];
             monthLabels.push(`<span class="cal-hm-month-label" style="grid-column:${w + 1}">${esc(mText)}</span>`);
             lastMonth = m;
@@ -1984,7 +2091,7 @@ function buildHeatmapSection(
 
             if (day) {
                 const level = computeIntensityLevel(dayMetricValue(day, metricMode), maxVal);
-                const costText = day.costUsd > 0 ? formatCostValue(day.costUsd, currency) : '—';
+                const costText = recordedCost(day, currency);
                 const tip = `${dateStr} · ${formatTokensCompact(day.totalTokens)} ${bi('tokens', 'tokens')} · ${costText} · ${day.calls} ${bi('calls', '调用')}${day.isLive ? ` · ${bi('Live', '实时')}` : ''}`;
                 const tipTitle = day.isLive ? `${dateStr} · ${bi('Live', '实时')}` : dateStr;
                 const tipBody = `${formatTokensCompact(day.totalTokens)} ${bi('tokens', 'tokens')} · ${costText} · ${day.calls} ${bi('calls', '调用')}`;
@@ -1993,7 +2100,7 @@ function buildHeatmapSection(
                     `相对强度 ${level}/4 档（对照当前窗口峰值）· 点击展开当日明细。`,
                 );
                 const cls = `cal-hm-cell has-data cal-lvl-${level}${isTodayCell ? ' is-today' : ''}${isSelected ? ' selected' : ''}${metricMode === 'cost' ? ' is-cost' : ''}`;
-                colCells.push(`<button type="button" class="${cls}" data-action="calendarSelectDate" data-cal-date="${esc(dateStr)}" data-cal-level="${level}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(tip)}"></button>`);
+                colCells.push(`<button type="button" class="${cls}" data-action="calendarSelectDate" data-cal-date="${esc(dateStr)}" data-cal-level="${level}" aria-pressed="${isSelected}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(tip)}"></button>`);
             } else {
                 const emptyTip = `${dateStr} · ${bi('No activity', '无记录')}`;
                 const emptyBody = isFuture
@@ -2030,14 +2137,14 @@ function buildHeatmapSection(
     return `
         <div class="cal-heatmap-section" data-cal-heatmap="true">
             <div class="cal-heatmap-head">
-                <span class="cal-heatmap-caption">${biHtml(`Last ${weeks} Weeks`, `近 ${weeks} 周活动热力图`)}</span>
+                <span class="cal-heatmap-caption">${biHtml(`${weeks} weeks · relative to peak`, `${weeks} 周 · 按峰值分档`)}</span>
                 <div class="cal-hm-legend" role="group" aria-label="${esc(bi('Activity intensity scale', '活动强度图例'))}"${legendTip}>
                     <span class="cal-hm-legend-text">${biHtml('Less', '较少')}</span>
                     ${legendCells}
                     <span class="cal-hm-legend-text">${biHtml('More', '较多')}</span>
                 </div>
             </div>
-            <div class="cal-heatmap-scroll" tabindex="0" role="region" aria-label="${esc(bi('52-week activity heatmap', '52 周活动热力图'))}">
+            <div class="cal-heatmap-scroll" tabindex="0" role="region" aria-label="${esc(bi(`${weeks}-week activity heatmap`, `${weeks} 周活动热力图`))}">
                 <div class="cal-heatmap-inner">
                     <div class="cal-hm-months" style="--cal-hm-weeks:${weeks}">
                         ${monthLabels.join('')}
@@ -2095,7 +2202,7 @@ function buildMonthGridSection(
         if (dayData) {
             const level = computeIntensityLevel(dayMetricValue(dayData, metricMode), maxMonthVal);
             const highActivity = dayData.calls > 20 || dayData.costUsd > 0.5 || level >= 3;
-            const costText = dayData.costUsd > 0 ? formatCostValue(dayData.costUsd, currency) : '—';
+            const costText = recordedCost(dayData, currency);
             const tooltip = `${dateStr} · ${formatTokensCompact(dayData.totalTokens)} ${bi('tokens', 'tokens')} · ${costText} · ${dayData.calls} ${bi('calls', '调用')}${dayData.isLive ? ` · ${bi('Live', '实时')}` : ''}`;
             const tipTitle = dayData.isLive ? `${dateStr} · ${bi('Live', '实时')}` : dateStr;
             const tipBody = `${formatTokensCompact(dayData.totalTokens)} ${bi('tokens', 'tokens')} · ${costText} · ${dayData.calls} ${bi('calls', '调用')}`;
@@ -2109,10 +2216,10 @@ function buildMonthGridSection(
                     `活动强度 ${level}/4 档（常规圆点）· 点击展开完整明细。`,
                 );
             const miniVal = metricMode === 'cost'
-                ? (dayData.costUsd > 0 ? formatCostValue(dayData.costUsd, currency) : formatTokensCompact(dayData.totalTokens))
+                ? costText
                 : formatTokensCompact(dayData.totalTokens);
             cells.push(`
-                <button type="button" class="cal-cell has-data cal-cell-lvl-${level}${todayClass}${selectedClass}${metricMode === 'cost' ? ' is-cost' : ''}" data-cal-date="${esc(dateStr)}" data-cal-level="${level}"${calRichTipRawAttrs(`cal-grid-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(tooltip)}">
+                <button type="button" class="cal-cell has-data cal-cell-lvl-${level}${todayClass}${selectedClass}${metricMode === 'cost' ? ' is-cost' : ''}" data-cal-date="${esc(dateStr)}" data-cal-level="${level}" aria-pressed="${!!selectedClass}"${calRichTipRawAttrs(`cal-grid-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(tooltip)}">
                     <span class="cal-day-num">${dayNum}</span>
                     <span class="cal-cell-mini">${esc(miniVal)}</span>
                     <span class="cal-dot${highActivity ? ' high-activity' : ''}" aria-hidden="true"></span>
@@ -2156,6 +2263,7 @@ function buildMonthGridSection(
 }
 
 interface PeriodBarDatum {
+    hasCost?: boolean;
     key: string;
     label: string;
     sublabel: string;
@@ -2177,7 +2285,7 @@ function buildPeriodBarsHtml(
     bi: (en: string, zh: string) => string,
     biHtml: (en: string, zh: string) => string,
 ): string {
-    const hasAny = bars.some(b => b.tokens > 0 || b.costUsd > 0 || b.calls > 0);
+    const hasAny = bars.some(b => b.activeDays > 0);
     if (!hasAny) {
         return `<p class="cal-summary-empty">${emptyTextHtml}</p>`;
     }
@@ -2195,15 +2303,13 @@ function buildPeriodBarsHtml(
 
     const rows = bars.map(b => {
         const v = metricVal(b);
-        const pct = maxVal > 0 ? Math.max(v > 0 ? 3 : 0, Math.round((v / maxVal) * 100)) : 0;
+        const pct = maxVal > 0 ? (v / maxVal) * 100 : 0;
         const isPeak = peakBar && peakBar.key === b.key && v > 0;
-        const valText = metricMode === 'cost'
-            ? (b.costUsd > 0 ? formatCostValue(b.costUsd, currency) : '—')
-            : formatTokensCompact(b.tokens);
-        const secondaryText = metricMode === 'cost'
+        const valText = !b.activeDays ? '—' : metricMode === 'cost' ? recordedCost(b, currency) : formatTokensCompact(b.tokens);
+        const secondaryText = !b.activeDays ? bi('No records', '暂无记录') : metricMode === 'cost'
             ? `${formatTokensCompact(b.tokens)} · ${b.calls} ${bi('calls', '调用')}`
-            : `${b.costUsd > 0 ? formatCostValue(b.costUsd, currency) : '—'} · ${b.calls} ${bi('calls', '调用')}`;
-        const costStr = b.costUsd > 0 ? formatCostValue(b.costUsd, currency) : '—';
+            : `${recordedCost(b, currency)} · ${b.calls} ${bi('calls', '调用')}`;
+        const costStr = recordedCost(b, currency);
         const tip = `${b.label} (${b.sublabel}) · ${formatTokensCompact(b.tokens)} ${bi('tokens', 'tokens')} · ${costStr} · ${b.calls} ${bi('calls', '调用')}`;
         const tipTitle = `${b.label} (${b.sublabel})`;
         const tipBody = `${formatTokensCompact(b.tokens)} ${bi('tokens', 'tokens')} · ${costStr} · ${b.calls} ${bi('calls', '调用')} · ${b.activeDays} ${bi('active days', '活跃天')}`;
@@ -2279,6 +2385,7 @@ function buildWeeklyChartSection(
         if (!bucket) { continue; }
         bucket.tokens += day.totalTokens;
         bucket.costUsd += day.costUsd;
+        bucket.hasCost ||= day.hasCost;
         bucket.calls += day.calls;
         bucket.activeDays++;
         if (!bucket.jumpDate || day.totalTokens > 0) {
@@ -2334,6 +2441,7 @@ function buildMonthlyChartSection(
         if (!bucket) { continue; }
         bucket.tokens += day.totalTokens;
         bucket.costUsd += day.costUsd;
+        bucket.hasCost ||= day.hasCost;
         bucket.calls += day.calls;
         bucket.activeDays++;
     }
@@ -2382,6 +2490,7 @@ function buildYearChartSection(
         if (!bucket) { continue; }
         bucket.tokens += day.totalTokens;
         bucket.costUsd += day.costUsd;
+        bucket.hasCost ||= day.hasCost;
         bucket.calls += day.calls;
         bucket.activeDays++;
     }
@@ -2421,6 +2530,7 @@ function buildAllTimeStripSection(
         days: number;
         peakDate: string;
         peakValue: number;
+        hasCost?: boolean;
     }>();
 
     let peakDay: AggregatedCalendarDay = allSorted[0];
@@ -2446,6 +2556,7 @@ function buildAllTimeStripSection(
         }
         span.tokens += d.totalTokens;
         span.costUsd += d.costUsd;
+        span.hasCost ||= d.hasCost;
         span.calls += d.calls;
         span.days++;
         if (val > span.peakValue) {
@@ -2455,7 +2566,7 @@ function buildAllTimeStripSection(
     }
 
     const spans = [...monthSpans.values()].sort((a, b) => a.ym.localeCompare(b.ym));
-    const useCostMetric = metricMode === 'cost' && spans.some(s => s.costUsd > 0);
+    const useCostMetric = metricMode === 'cost';
     const spanMetric = (s: typeof spans[number]) => useCostMetric ? s.costUsd : s.tokens;
     const spanGrandTotal = spans.reduce((sum, s) => sum + spanMetric(s), 0);
 
@@ -2463,12 +2574,13 @@ function buildAllTimeStripSection(
 
     const streaks = computeActivityStreaks(allSorted.map(d => d.date), todayKey);
 
+    const monthLinks: string[] = [];
     const segments = spans.map((s, idx) => {
         const val = spanMetric(s);
-        const share = spanGrandTotal > 0 ? (val / spanGrandTotal) * 100 : (100 / spans.length);
+        const share = spanGrandTotal > 0 ? (val / spanGrandTotal) * 100 : 0;
         const tone = idx % 4;
         const isPeak = s.ym === peakSpan.ym;
-        const costStr = s.costUsd > 0 ? formatCostValue(s.costUsd, currency) : '—';
+        const costStr = recordedCost(s, currency);
         const tip = `${s.ym} · ${share.toFixed(1)}% · ${formatTokensCompact(s.tokens)} ${bi('tokens', 'tokens')} · ${costStr} · ${s.days} ${bi('days', '天')}`;
         const segTitle = `${s.ym} · ${share.toFixed(1)}%`;
         const segBody = `${formatTokensCompact(s.tokens)} ${bi('tokens', 'tokens')} · ${costStr} · ${s.calls} ${bi('calls', '调用')} · ${s.days} ${bi('active days', '活跃天')}`;
@@ -2476,7 +2588,9 @@ function buildAllTimeStripSection(
             `Proportional share of all-time ${useCostMetric ? 'API reference cost' : 'tokens'} · Click to jump to ${s.ym}.`,
             `占历史累计${useCostMetric ? ' API 参考金额' : ' Token 总量'}的比例 · 点击跳转至 ${s.ym} 月历。`,
         );
-        return `<button type="button" class="cal-cum-seg cal-cum-tone-${tone}${isPeak ? ' is-peak' : ''}" style="flex-grow:${Math.max(1, Math.round(share * 10))}" data-cal-nav="jump" data-cal-year="${s.year}" data-cal-month="${s.month}"${calRichTipRawAttrs(`cal-cum-${s.ym}`, segTitle, segBody, segMeta)} aria-label="${esc(tip)}"><span class="cal-cum-seg-label">${share >= 10 ? esc(s.ym) : ''}</span></button>`;
+        const nav = `data-cal-nav="jump" data-cal-year="${s.year}" data-cal-month="${s.month}"`;
+        monthLinks.push(`<button type="button" class="cal-export-btn" ${nav} aria-label="${esc(tip)}">${s.ym} · ${esc(useCostMetric ? costStr : formatTokensCompact(s.tokens))}</button>`);
+        return share > 0 ? `<button type="button" class="cal-cum-seg cal-cum-tone-${tone}${isPeak ? ' is-peak' : ''}" style="width:${share}%" ${nav}${calRichTipRawAttrs(`cal-cum-${s.ym}`, segTitle, segBody, segMeta)} aria-label="${esc(tip)}"></button>` : '';
     }).join('');
 
     return `
@@ -2488,7 +2602,8 @@ function buildAllTimeStripSection(
             <div class="cal-cum-strip" role="group" aria-label="${esc(bi('All-time proportional cumulative activity', '累计总量占比条'))}">
                 ${segments}
             </div>
-            <div class="cal-peak-callouts">
+            <details id="calMonthLinks" class="usage-fold"><summary>${biHtml('Monthly amounts', '查看各月数值')}</summary>${monthLinks.join(' ')}</details>
+            <div class="cal-peak-callouts">${spanGrandTotal > 0 ? `
                 <button type="button" class="cal-peak-chip" data-action="calendarJumpDate" data-cal-date="${esc(peakDay.date)}">
                     <span class="cal-peak-chip-k">${biHtml('Peak Day', '单日峰值')}</span>
                     <strong class="cal-peak-chip-v">${esc(peakDay.date)}</strong>
@@ -2499,6 +2614,7 @@ function buildAllTimeStripSection(
                     <strong class="cal-peak-chip-v">${esc(peakSpan.ym)}</strong>
                     <span class="cal-peak-chip-m">${formatTokensCompact(peakSpan.tokens)}${peakSpan.costUsd > 0 ? ` · ${esc(formatCostValue(peakSpan.costUsd, currency))}` : ''}</span>
                 </button>
+                ` : ''}
                 <div class="cal-peak-chip is-static">
                     <span class="cal-peak-chip-k">${biHtml('Longest Streak', '最长连续活跃')}</span>
                     <strong class="cal-peak-chip-v">${streaks.longestStreak} ${biHtml('days', '天')}</strong>
@@ -2517,7 +2633,9 @@ function buildRangeSummaryFooter(
     lang: Language,
     bi: (en: string, zh: string) => string,
     biHtml: (en: string, zh: string) => string,
-    quotaCapSummary?: QuotaCapUiSummary | null,
+    quotaCapSummary: QuotaCapUiSummary | null,
+    technical: boolean,
+    rangeLabel: string,
 ): string {
     let totalTokens = 0;
     let totalCostUsd = 0;
@@ -2537,13 +2655,17 @@ function buildRangeSummaryFooter(
 
     const streaks = computeActivityStreaks(days.map(d => d.date), todayKey);
     const { preset } = resolveCurrencyConfig(currency);
+    const withCost = days.filter(d => d.hasCost).length;
+    const subtotal = days.some(d => d.incomplete);
     const costDisplay = totalCostUsd > 0
         ? (preset.code === 'USD'
             ? formatCostValue(totalCostUsd, currency)
             : formatDualCurrencyAmount(totalCostUsd, currency))
-        : '—';
+        : withCost ? formatCurrencyAmount(0, currency) : '—';
 
     const roi = estimateSubscriptionRoi(totalCostUsd, safeSpan, subscription, currency);
+    const complete = withCost > 0 && !subtotal;
+    const ratio = complete && roi?.roiMultiple != null ? `${roi.roiMultiple.toFixed(2)}×` : '—';
     const roiTip = calRichTipAttrs(
         'cal-range-roi',
         'Plan ROI Reference',
@@ -2564,14 +2686,14 @@ function buildRangeSummaryFooter(
     const roiHtml = (roi || hasCapData) ? `
         <details class="cal-roi-advanced" id="calPlanRoiAdvanced" data-cal-roi-advanced="true" data-state-key="cal-plan-roi-advanced">
             <summary class="cal-roi-advanced-summary">
-                <span>${biHtml('Advanced', '高级')} · ${roi ? tHtml('usage.planRoiTitle', lang) : tHtml('quota.estApiEqvCap', lang)}${roi && capPools.length > 0 ? ` · ${tHtml('quota.estApiEqvCap', lang)}` : ''}</span>
-                <span class="cal-roi-summary-pill">${roi ? (roi.roiMultiple !== null ? `${roi.roiMultiple.toFixed(2)}×` : '—') : esc(capPools.find(p => p.primary.projection.isEstimated)?.primary.projection.formattedCap || '—')}</span>
+                <span>${biHtml('Advanced', '高级')} · ${roi ? technical ? tHtml('usage.planRoiTitle', lang) : biHtml('Compared with prorated plan fee', '与按天折算的订阅费对比') : tHtml('quota.estApiEqvCap', lang)}${roi && capPools.length > 0 ? ` · ${tHtml('quota.estApiEqvCap', lang)}` : ''}</span>
+                <span class="cal-roi-summary-pill">${roi ? ratio : esc(capPools.find(p => p.primary.projection.isEstimated)?.primary.projection.formattedCap || '—')}</span>
             </summary>
             ${roi ? `<div class="cal-roi-banner" data-cal-roi="true"${roiTip}>
                 <span class="cal-roi-badge">
-                    <strong>${esc(bi(roi.planLabelEn, roi.planLabelZh))} ROI:</strong>
-                    ${roi.roiMultiple !== null ? `${roi.roiMultiple.toFixed(2)}×` : '—'}
-                    (${esc(formatCurrencyAmount(roi.apiReferenceValueUsd, currency))} / ${esc(formatCurrencyAmount(roi.proratedFeeUsd, currency))})
+                    <strong>${esc(bi(roi.planLabelEn, roi.planLabelZh))}${technical ? ' ROI' : ''}</strong>
+                    ${ratio} ${subtotal && withCost ? biHtml('Partial total', '已知小计') : ''}
+                    (${withCost ? esc(formatCurrencyAmount(roi.apiReferenceValueUsd, currency)) : '—'} / ${spanDays ? esc(formatCurrencyAmount(roi.proratedFeeUsd, currency)) : '—'})
                 </span>
                 <span class="cal-roi-note" data-roi-disclaimer="true">${biHtml('API Equivalent Reference Ratio, Not Actual Bill', 'API 等效参考比，非实际账单')}</span>
             </div>` : ''}
@@ -2621,6 +2743,7 @@ function buildRangeSummaryFooter(
 
     return `
         <footer class="cal-range-footer" aria-label="${esc(bi('Range summary', '区间统计摘要'))}">
+            <div class="cal-source-note">${biHtml('Daily totals', '每日汇总')} · ${esc(rangeLabel)}</div>
             <div class="cal-range-grid">
                 <div class="cal-range-item">
                     <div class="cal-range-label">${biHtml('Range Total', '区间合计')}</div>
@@ -2628,19 +2751,19 @@ function buildRangeSummaryFooter(
                     <div class="cal-range-sub">${totalCalls} ${biHtml('calls', '调用')}</div>
                 </div>
                 <div class="cal-range-item"${rangeCostTip}>
-                    <div class="cal-range-label">${biHtml('API Cost (Est.)', 'API 参考费用')}</div>
+                    <div class="cal-range-label">${subtotal && withCost ? biHtml('Partial total', '已知小计') : biHtml('API estimate', '估算费用')}</div>
                     <div class="cal-range-val">${esc(costDisplay)}</div>
-                    <div class="cal-range-sub">${esc(preset.code)}</div>
+                    <div class="cal-range-sub">${esc(preset.code)} · ${activeDays ? biHtml(`${withCost}/${activeDays} days with amounts`, `${withCost}/${activeDays} 天有金额`) : biHtml('No records', '暂无记录')}</div>
                 </div>
                 <div class="cal-range-item"${calAvgTip}>
                     <div class="cal-range-label">${biHtml('Calendar Daily Avg', '折合每天')}</div>
                     <div class="cal-range-val">${formatTokensCompact(calDailyAvgTok)}</div>
-                    <div class="cal-range-sub">${calDailyAvgCost > 0 ? esc(formatCostValue(calDailyAvgCost, currency)) : '—'} · ${safeSpan}${biHtml('d', '天')}</div>
+                    <div class="cal-range-sub">${complete ? esc(formatCurrencyAmount(calDailyAvgCost, currency)) : '—'} · ${safeSpan}${biHtml('d', '天')}</div>
                 </div>
                 <div class="cal-range-item"${activeAvgTip}>
                     <div class="cal-range-label">${biHtml(`Active Day Avg (${activeDays}d)`, `活跃日均 (${activeDays}天)`)}</div>
                     <div class="cal-range-val">${formatTokensCompact(activeDailyAvgTok)}</div>
-                    <div class="cal-range-sub">${activeDailyAvgCost > 0 ? esc(formatCostValue(activeDailyAvgCost, currency)) : '—'}</div>
+                    <div class="cal-range-sub">${complete ? esc(formatCurrencyAmount(activeDailyAvgCost, currency)) : '—'}</div>
                 </div>
                 <div class="cal-range-item"${streakTip}>
                     <div class="cal-range-label">${biHtml('Streak', '连续活跃')}</div>
@@ -2667,19 +2790,24 @@ function buildWorkspaceLeaderboardCard(
     leaderboard: WorkspaceLeaderboardResult,
     currency: CurrencyInput,
     lang: Language,
-    privacyMasked: boolean,
-    bi: (en: string, zh: string) => string,
+    identities: CalendarRenderOptions['workspaceDisplayIdentities'],
+    metric: CalendarMetricMode,
     biHtml: (en: string, zh: string) => string,
 ): string {
-    if (!leaderboard.rows || leaderboard.rows.length === 0) { return ''; }
-    const maxTok = Math.max(1, ...leaderboard.rows.map(r => r.totalTokens));
-    let attributedIndex = 0;
-    const rowsHtml = leaderboard.rows.map((row, idx) => {
-        if (!row.isUnattributed) { attributedIndex += 1; }
+    if (!leaderboard.rows.length) { return ''; }
+    const cost = metric === 'cost';
+    const value = (row: WorkspaceLeaderboardResult['rows'][number]) => cost ? row.knownCostUsd : row.totalTokens;
+    const max = leaderboard.rows.reduce((v, row) => Math.max(v, value(row)), 0);
+    const rows = cost ? leaderboard.rows : [...leaderboard.rows].sort((a, b) =>
+        Number(a.isUnattributed) - Number(b.isUnattributed) || b.totalTokens - a.totalTokens);
+    const rowsHtml = rows.map((row, idx) => {
+        const identity = row.isUnattributed ? undefined : identities?.get(row.workspaceKey);
+        const handle = identity && /^w:[a-f0-9]{24}$/.test(identity.workspaceHandle) ? identity.workspaceHandle : '';
+        const label = handle && identity?.workspaceLabel?.trim();
         const labelHtml = row.isUnattributed
             ? `<span class="cal-ws-name is-unattributed">${tHtml('usage.unattributed', lang)}</span>`
-            : `<span class="cal-ws-name">${esc(privacyMasked ? bi(`Project #${attributedIndex}`, `项目 #${attributedIndex}`) : row.displayLabel)}</span>`;
-        const barPct = row.totalTokens > 0 ? Math.max(4, Math.round((row.totalTokens / maxTok) * 100)) : 0;
+            : `<span class="cal-ws-name">${label ? esc(label) : biHtml(`Project #${idx + 1}`, `项目 #${idx + 1}`)}</span>`;
+        const barPct = max ? value(row) / max * 100 : 0;
         const costStr = row.knownCostUsd > 0
             ? formatCurrencyAmount(row.knownCostUsd, currency)
             : (row.unpricedCalls > 0 ? '—' : formatCurrencyAmount(0, currency));
@@ -2688,20 +2816,15 @@ function buildWorkspaceLeaderboardCard(
         const unpricedHtml = safeUnpricedCalls > 0
             ? `<span class="cal-ws-unpriced" data-unpriced-calls="${esc(String(safeUnpricedCalls))}">${esc(String(safeUnpricedCalls))} ${tHtml('swarm.unpricedCalls', lang)}</span>`
             : '';
-        const wsKeyAttr = privacyMasked && !row.isUnattributed ? `project-${attributedIndex}` : row.workspaceKey;
-        const tip = calRichTipAttrs(
-            `cal-ws-row-${idx}-${calSlugKey(wsKeyAttr)}`,
-            row.isUnattributed ? 'Unattributed Usage' : (privacyMasked ? `Project #${attributedIndex}` : row.displayLabel),
-            row.isUnattributed ? '未归属用量' : (privacyMasked ? `项目 #${attributedIndex}` : row.displayLabel),
-            row.isUnattributed ? 'Legacy/unattributed records kept explicit.' : `${safeCalls} calls · ${formatTokensCompact(row.totalTokens)} · ${costStr}.`,
-            row.isUnattributed ? '未归属记录单独展示，不按比例平摊。' : `${safeCalls} 次调用 · ${formatTokensCompact(row.totalTokens)} · ${costStr}。`,
-            bi,
-        );
-        return `<div class="cal-ws-row${row.isUnattributed ? ' is-unattributed' : ''}" data-workspace-key="${esc(wsKeyAttr)}" data-workspace-unattributed="${row.isUnattributed ? 'true' : 'false'}"${tip}>
-            <div class="cal-ws-head">${labelHtml}<span class="cal-ws-metrics"><span>${esc(String(safeCalls))} ${biHtml('calls', '调用')}</span><span>${esc(formatTokensCompact(row.totalTokens))}</span><strong>${esc(costStr)}</strong>${unpricedHtml}</span></div>
-            <div class="cal-ws-bar-track"><div class="cal-ws-bar-fill${row.isUnattributed ? ' is-unattributed' : ''}" style="width:${barPct}%"></div></div>
-        </div>`;
-    }).join('');
+        const key = handle ? ` id="cal-ws-${handle.slice(2)}" data-workspace-handle="${handle}"` : '';
+        return `<details class="cal-ws-row${row.isUnattributed ? ' is-unattributed' : ''}"${key} data-workspace-unattributed="${row.isUnattributed}">
+            <summary>
+                <span class="cal-ws-head">${labelHtml}<span class="cal-ws-metrics"><span>${safeCalls} ${biHtml('calls', '调用')}</span><span>${formatTokensCompact(row.totalTokens)} Token</span><strong>${esc(costStr)}</strong>${unpricedHtml}</span></span>
+                <span class="cal-ws-bar-track"><span class="cal-ws-bar-fill${row.isUnattributed ? ' is-unattributed' : ''}" style="width:${barPct}%"></span></span>
+            </summary>
+            <div class="cal-ws-metrics">${biHtml('Input', '输入')} ${formatTokensCompact(row.inputTokens)} · ${biHtml('Cache read', '缓存读取')} ${formatTokensCompact(row.cacheReadTokens)} · ${biHtml('Cache write', '缓存写入')} ${formatTokensCompact(row.cacheCreationTokens)} · ${biHtml('Output', '输出')} ${formatTokensCompact(row.outputTokens)}</div>
+        </details>`;
+    });
     const safeTotalUnpriced = safeCalInt(leaderboard.totals.unpricedCalls);
     const totalUnpricedBadge = safeTotalUnpriced > 0
         ? `<span class="cal-ws-unpriced">${esc(String(safeTotalUnpriced))} ${tHtml('swarm.unpricedCalls', lang)}</span>`
@@ -2709,9 +2832,11 @@ function buildWorkspaceLeaderboardCard(
     return `<section class="card cal-workspace-card" id="calWorkspaceLeaderboard" data-workspace-leaderboard="true">
         <div class="cal-card-head cal-ws-card-head">
             <h2>${ICON.folder} <span>${tHtml('usage.workspaceLeaderboard', lang)}</span></h2>
-            ${totalUnpricedBadge}
+            <span class="cal-ws-metrics">${cost ? biHtml('By known cost', '按已知费用') : biHtml('By tokens', '按 Token 用量')} · ${biHtml('Expand for details', '展开看明细')}${totalUnpricedBadge}</span>
         </div>
-        <div class="cal-ws-list">${rowsHtml}</div>
+        <div class="cal-ws-list">${rowsHtml.slice(0, 5).join('')}
+            ${rowsHtml.length > 5 ? `<details id="calMoreProjects" class="usage-fold"><summary>${biHtml('More projects', '更多项目')} · ${rowsHtml.length - 5}</summary>${rowsHtml.slice(5).join('')}</details>` : ''}
+        </div>
     </section>`;
 }
 
@@ -2754,7 +2879,7 @@ function buildSwarmGroupCostCard(
                 ? `<span class="cal-ws-unpriced">${tHtml('swarm.unpricedCalls', lang)}: ${safeMemberUnpriced}</span>`
                 : '';
             const amount = m.pricedCallCount > 0 ? safeCalNum(m.directCostUsd) : null;
-            return `<div class="cal-swarm-member" data-swarm-member="${esc(memberLabel)}"${amount !== null ? ` data-swarm-direct-cost="${amount}"` : ''}>
+            return `<div class="cal-swarm-member"${amount !== null ? ` data-swarm-direct-cost="${amount}"` : ''}>
                 <span class="cal-swarm-member-id">${esc(memberLabel)}</span>
                 <span class="cal-swarm-member-vals">${safeMemberCalls ? `<span>${safeMemberCalls} ${biHtml('calls', '次调用')}</span><strong>${esc(costText(m.directCostUsd, amount !== null))}</strong>` : tHtml('swarm.noCalls', lang)}${memberUnpriced}</span>
             </div>`;
@@ -2762,7 +2887,7 @@ function buildSwarmGroupCostCard(
         const safeUniqueCalls = safeCalInt(summary.uniqueCallCount);
         const safeGroupUnpriced = safeCalInt(summary.unpricedCallCount);
         const safeGroupTotal = safeCalNum(summary.inclusiveGroupCostUsd);
-        return `<div class="cal-swarm-group" data-swarm-source="${source}" data-swarm-root="${esc(privacyMasked ? groupAlias : rootId)}"${summary.pricedCallCount > 0 ? ` data-swarm-group-total="${safeGroupTotal}"` : ''} data-swarm-unpriced-calls="${safeGroupUnpriced}">
+        return `<div class="cal-swarm-group" data-swarm-source="${source}"${summary.pricedCallCount > 0 ? ` data-swarm-group-total="${safeGroupTotal}"` : ''} data-swarm-unpriced-calls="${safeGroupUnpriced}">
             <div class="cal-swarm-group-head">
                 <strong>${scopeLabel} · ${esc(displayRoot)}</strong>
                 <span class="cal-swarm-group-total"><strong>${esc(costText(safeGroupTotal, summary.pricedCallCount > 0))}</strong> · ${safeUniqueCalls} ${biHtml('unique calls', '次去重调用')}${safeGroupUnpriced > 0 ? ` · <span class="cal-ws-unpriced">${tHtml('swarm.unpricedCalls', lang)}: ${safeGroupUnpriced}</span>` : ''}</span>
@@ -2810,6 +2935,8 @@ function buildDayDetail(
     isOpen: boolean,
     bi: (en: string, zh: string) => string,
     biHtml: (en: string, zh: string) => string,
+    exportsHtml: string,
+    technical: boolean,
     privacyMasked = false,
 ): string {
     const todayBadge = dateStr === todayKey
@@ -2825,15 +2952,15 @@ function buildDayDetail(
         ? (preset.code === 'USD'
             ? formatCostValue(day.costUsd, currency)
             : formatDualCurrencyAmount(day.costUsd, currency))
-        : '';
+        : recordedCost(day, currency);
 
     // Token breakdown bar & pills (input / cacheRead / cacheCreation / output + thinking sub-note)
     const tokBreakdownHtml = day.totalTokens > 0 ? (() => {
         const denom = Math.max(1, day.totalTokens);
-        const inPct = Math.round((day.inputTokens / denom) * 100);
-        const crPct = Math.round((day.cacheReadTokens / denom) * 100);
-        const cwPct = Math.round((day.cacheCreationTokens / denom) * 100);
-        const outPct = Math.max(0, 100 - inPct - crPct - cwPct);
+        const inPct = day.inputTokens / denom * 100;
+        const crPct = day.cacheReadTokens / denom * 100;
+        const cwPct = day.cacheCreationTokens / denom * 100;
+        const outPct = day.outputTokens / denom * 100;
         const thinkNote = day.thinkingTokens > 0
             ? ` (${biHtml('Thinking', '思考')}: ${formatTokensCompact(day.thinkingTokens)})`
             : '';
@@ -2850,10 +2977,10 @@ function buildDayDetail(
         return `
             <div class="cal-token-breakdown" role="group" aria-label="${esc(bi('Token breakdown', 'Token 构成'))}"${tokBreakdownTip}>
                 <div class="cal-tok-bar" aria-hidden="true">
-                    ${day.inputTokens > 0 ? `<span class="cal-tok-seg is-input" style="width:${Math.max(1, inPct)}%"></span>` : ''}
-                    ${day.cacheReadTokens > 0 ? `<span class="cal-tok-seg is-cache" style="width:${Math.max(1, crPct)}%"></span>` : ''}
-                    ${day.cacheCreationTokens > 0 ? `<span class="cal-tok-seg is-cwrite" style="width:${Math.max(1, cwPct)}%"></span>` : ''}
-                    ${day.outputTokens > 0 ? `<span class="cal-tok-seg is-output" style="width:${Math.max(1, outPct)}%"></span>` : ''}
+                    ${day.inputTokens > 0 ? `<span class="cal-tok-seg is-input" style="width:${inPct}%"></span>` : ''}
+                    ${day.cacheReadTokens > 0 ? `<span class="cal-tok-seg is-cache" style="width:${crPct}%"></span>` : ''}
+                    ${day.cacheCreationTokens > 0 ? `<span class="cal-tok-seg is-cwrite" style="width:${cwPct}%"></span>` : ''}
+                    ${day.outputTokens > 0 ? `<span class="cal-tok-seg is-output" style="width:${outPct}%"></span>` : ''}
                 </div>
                 <div class="cal-tok-legend">
                     <span class="cal-tok-item"><span class="cal-tok-dot is-input" aria-hidden="true"></span>${biHtml('Input', '新输入')}: <strong>${formatTokensCompact(day.inputTokens)}</strong></span>
@@ -2864,7 +2991,7 @@ function buildDayDetail(
             </div>`;
     })() : '';
 
-    const mergedGMHtml = buildMergedGMRows(day.models, dateStr, currency, metricMode, bi, biHtml);
+    const mergedGMHtml = buildMergedGMRows(day.models, dateStr, currency, metricMode, bi, biHtml, technical);
     const cyclesHtml = buildCyclesDetailsHtml(day.cycles, dateStr, currency, bi, biHtml, privacyMasked);
     const dayGmCallsTip = calRichTipAttrs(
         `cal-day-gmcalls-${dateStr}`,
@@ -2901,41 +3028,47 @@ function buildDayDetail(
     const safeDayCalls = safeCalInt(day.calls);
     const safeDayCredits = safeCalNum(day.credits);
     return `
-        <div class="cal-detail${isOpen ? ' cal-detail-open' : ''}" id="cal-detail-${safeDateAttr}" style="display:${isOpen ? 'block' : 'none'}" data-cal-detail="${safeDateAttr}">
+        <div class="cal-detail${isOpen ? ' cal-detail-open' : ''}" id="cal-detail-${safeDateAttr}" style="display:${isOpen ? 'block' : 'none'}" data-cal-detail="${safeDateAttr}" tabindex="-1">
             <div class="cal-detail-header">
                 <span class="cal-detail-date">
                     ${CALENDAR_ICON} <span>${safeDateAttr}</span> ${todayBadge} ${liveBadge}
                 </span>
                 <span class="cal-detail-sources">${sourceBadges}</span>
+                <button type="button" class="cal-export-btn" data-action="calendarSelectDate" data-cal-date="${safeDateAttr}">${biHtml('Close day', '收起明细')}</button>
             </div>
+            ${exportsHtml}
             <div class="cal-day-summary">
                 ${safeDayCalls > 0 ? `
                 <div class="cal-day-total"${dayGmCallsTip}>
                     <div class="cal-day-total-val">${esc(String(safeDayCalls))}</div>
-                    <div class="cal-day-total-label">${biHtml('GM Calls', 'GM 调用')}</div>
+                    <div class="cal-day-total-label">${technical ? biHtml('GM Calls', 'GM 调用') : biHtml('Calls', '模型调用')}</div>
                 </div>` : ''}
                 ${day.totalTokens > 0 ? `
                 <div class="cal-day-total">
                     <div class="cal-day-total-val">${esc(formatTokensCompact(day.totalTokens))}</div>
-                    <div class="cal-day-total-label">${biHtml('Tokens', 'Tokens')}</div>
+                    <div class="cal-day-total-label">${biHtml('Tokens', technical ? 'Token' : '词元')}</div>
                 </div>` : ''}
                 ${dayCostStr ? `
                 <div class="cal-day-total"${dayCostTip}>
                     <div class="cal-day-total-val">${esc(dayCostStr)}</div>
-                    <div class="cal-day-total-label">${biHtml('API Cost', 'API 费用')}</div>
+                    <div class="cal-day-total-label">${day.incomplete && day.hasCost ? biHtml('Partial total', '已知小计') : biHtml('API estimate', '估算费用')}</div>
                 </div>` : ''}
                 ${safeDayCredits > 0 ? `
                 <div class="cal-day-total"${dayCreditsTip}>
                     <div class="cal-day-total-val">${esc(String(safeDayCredits))}</div>
                     <div class="cal-day-total-label">${biHtml('Credits', '积分')}</div>
                 </div>` : ''}
-                ${day.cacheHitRate !== undefined && day.cacheHitRate > 0 ? `
+                ${day.cacheHitRate !== undefined ? `
                 <div class="cal-day-total">
                     <div class="cal-day-total-val">${esc(formatCachePercent(day.cacheHitRate))}</div>
-                    <div class="cal-day-total-label">${biHtml('Cache Hit', '缓存命中')}</div>
+                    <div class="cal-day-total-label">${Object.values(day.models).some(m => m.tokenCacheWeight) ? biHtml('Input reused', '输入复用率') : biHtml('Calls with cache hits', '命中缓存的调用占比')}</div>
                 </div>` : ''}
             </div>
             ${tokBreakdownHtml}
+            ${day.partialModelCalls ? `<div class="cal-source-note">${biHtml(
+                `${day.partialModelCalls}/${day.calls} calls with model details`,
+                `${day.calls} 次调用中有 ${day.partialModelCalls} 次可查看模型明细`,
+            )}</div>` : ''}
             ${mergedGMHtml}
             ${cyclesHtml}
         </div>`;
@@ -2949,6 +3082,7 @@ function buildMergedGMRows(
     metricMode: CalendarMetricMode,
     bi: (en: string, zh: string) => string,
     biHtml: (en: string, zh: string) => string,
+    technical: boolean,
 ): string {
     const entries = Object.entries(merged).sort((a, b) => {
         if (metricMode === 'cost' && b[1].cost !== a[1].cost) {
@@ -2958,7 +3092,7 @@ function buildMergedGMRows(
     });
     if (entries.length === 0) { return ''; }
 
-    const totalShareDenom = entries.reduce((sum, [, ms]) => sum + (metricMode === 'cost' && ms.cost > 0 ? ms.cost : ms.totalTokens), 0);
+    const totalShareDenom = entries.reduce((sum, [, ms]) => sum + (metricMode === 'cost' ? ms.cost : ms.totalTokens), 0);
     const gmSummaryTip = calRichTipAttrs(
         `cal-gm-summary-label-${dateStr}`,
         'GM Summary (Per-Model Telemetry)',
@@ -2971,7 +3105,7 @@ function buildMergedGMRows(
     );
 
     let html = '<div class="cal-model-rows">';
-    html += `<div class="cal-gm-section-label"${gmSummaryTip}>${biHtml('GM Summary', 'GM 汇总')}</div>`;
+    html += `<div class="cal-gm-section-label"${gmSummaryTip}>${technical ? biHtml('GM Summary', 'GM 汇总') : biHtml('By model', '按模型查看')} · ${metricMode === 'cost' ? biHtml('Share of known model costs', '占已知模型费用') : biHtml('Share of model tokens', '占已统计模型用量')}</div>`;
     for (let idx = 0; idx < entries.length; idx++) {
         const [name, ms] = entries[idx];
         const rowKey = `${dateStr}-${idx}`;
@@ -3016,7 +3150,7 @@ function buildMergedGMRows(
                 'Formula: total output tokens ÷ total streaming duration across timed calls.',
                 '计算口径：计时调用的总输出 Token ÷ 总流式耗时。',
             );
-            chips.push(`<span class="cal-chip cal-chip-speed" aria-label="${esc(`${bi('Avg generation speed', '平均生成速度')}: ${formatSpeed(avgSpeed)}`)}"${speedTip}>${CAL_ICON.speed} <span>${esc(formatSpeed(avgSpeed))}</span></span>`);
+            chips.push(`<span class="cal-chip cal-chip-speed" aria-label="${esc(`${bi('Avg generation speed', '平均生成速度')}: ${formatSpeed(avgSpeed)}`)}"${speedTip}>${CAL_ICON.speed} <span>${biHtml('Avg', '平均')} ${esc(formatSpeed(avgSpeed))}</span></span>`);
         }
         const avgTTFT = ms.ttftWeight > 0 ? ms.ttftSum / ms.ttftWeight : 0;
         if (avgTTFT > 0) {
@@ -3030,13 +3164,13 @@ function buildMergedGMRows(
                 'Weighted by call count across timed calls.',
                 '按计时调用次数加权平均。',
             );
-            chips.push(`<span class="cal-chip cal-chip-ttft" aria-label="${esc(`${bi('Avg TTFT', '平均首字延迟')}: ${formatLatency(avgTTFT)}`)}"${ttftTip}>${CAL_ICON.clock} <span>${esc(formatLatency(avgTTFT))}</span></span>`);
+            chips.push(`<span class="cal-chip cal-chip-ttft" aria-label="${esc(`${bi('Avg TTFT', '平均首字延迟')}: ${formatLatency(avgTTFT)}`)}"${ttftTip}>${CAL_ICON.clock} <span>${technical ? 'TTFT' : biHtml('Avg first token', '平均首字等待')} ${esc(formatLatency(avgTTFT))}</span></span>`);
         }
         const hasTokenCache = ms.tokenCacheWeight > 0;
         const avgCache = hasTokenCache
             ? ms.tokenCacheSum / ms.tokenCacheWeight
             : (ms.legacyCacheWeight > 0 ? ms.legacyCacheSum / ms.legacyCacheWeight : 0);
-        if (avgCache > 0) {
+        if (hasTokenCache || ms.legacyCacheWeight > 0) {
             const cacheTip = calRichTipAttrs(
                 `cal-gm-cache-${rowKey}`,
                 'Prompt Cache Hit Rate',
@@ -3055,9 +3189,9 @@ function buildMergedGMRows(
                     ? '计算口径：按 Token 加权 — 缓存读取 ÷（新输入 + 缓存读取 + 缓存写入）。'
                     : '计算口径：旧版按调用占比回退（历史记录缺少 Token 级缓存读取字段）。',
             );
-            chips.push(`<span class="cal-chip cal-chip-cache" aria-label="${esc(`${bi('Prompt cache hit rate', '提示词缓存命中率')}: ${formatCachePercent(avgCache)}`)}"${cacheTip}>${CAL_ICON.cache} <span>${esc(formatCachePercent(avgCache))}</span></span>`);
+            chips.push(`<span class="cal-chip cal-chip-cache" aria-label="${esc(`${bi('Prompt cache hit rate', '提示词缓存命中率')}: ${formatCachePercent(avgCache)}`)}"${cacheTip}>${CAL_ICON.cache} <span>${hasTokenCache ? biHtml('Input reused', '输入复用') : biHtml('Calls with cache hits', '命中缓存的调用占比')} ${esc(formatCachePercent(avgCache))}</span></span>`);
         }
-        const costChip = formatCostChipValue(ms.cost, currency);
+        const costChip = ms.hasCost ? formatCurrencyAmount(ms.cost, currency) : '';
         if (costChip) {
             const costChipTip = calRichTipAttrs(
                 `cal-gm-cost-${rowKey}`,
@@ -3069,7 +3203,10 @@ function buildMergedGMRows(
                 'Reference estimate based on public per-1M rates — not actual subscription billing.',
                 '基于公开每百万 Token 标价估算，并非实际订阅账单。',
             );
-            chips.push(`<span class="cal-chip cal-chip-cost"${costChipTip}>${CAL_ICON.dollar} <span>${esc(costChip)}</span></span>`);
+            chips.push(`<span class="cal-chip cal-chip-cost"${costChipTip}>${CAL_ICON.dollar} <span>${esc(costChip)}${ms.incomplete ? ' · ' + biHtml('Partial total', '已知小计') : ''}</span></span>`);
+        }
+        if (!costChip) {
+            chips.push(`<span class="cal-chip">${biHtml('Estimate', '估算费用')} —</span>`);
         }
         if (ms.totalTokens > 0) {
             const breakdownTip = `${bi('Input', '新输入')} ${formatTokensCompact(ms.inputTokens)} + ${bi('Cache', '缓存')} ${formatTokensCompact(ms.cacheReadTokens + ms.cacheCreationTokens)} + ${bi('Output', '输出')} ${formatTokensCompact(ms.outputTokens)}${ms.thinkingTokens > 0 ? ` (${bi('Thinking', '思考')} ${formatTokensCompact(ms.thinkingTokens)})` : ''}`;
@@ -3085,23 +3222,24 @@ function buildMergedGMRows(
             chips.push(`<span class="cal-chip cal-chip-tokens"${tokensTip}><span>${formatTokensCompact(ms.totalTokens)} ${biHtml('tokens', 'tokens')}</span></span>`);
         }
 
-        const shareVal = metricMode === 'cost' && ms.cost > 0 ? ms.cost : ms.totalTokens;
-        const sharePct = totalShareDenom > 0 ? Math.min(100, Math.round((shareVal / totalShareDenom) * 100)) : 0;
+        const shareVal = metricMode === 'cost' ? ms.cost : ms.totalTokens;
+        const share = totalShareDenom > 0 ? shareVal / totalShareDenom * 100 : 0;
+        const sharePct = share > 0 && share < .1 ? '<0.1' : String(+share.toFixed(1));
         // NOTE: Keep all inner elements as <span> inside `.cal-model-row` so row parsing remains cleanly bounded by a single closing </div>.
-        const barSpan = sharePct > 0
-            ? `<span class="cal-model-bar" aria-hidden="true"><span class="cal-model-bar-fill" style="width:${Math.max(2, sharePct)}%"></span></span>`
+        const barSpan = share > 0
+            ? `<span class="cal-model-bar" aria-hidden="true"><span class="cal-model-bar-fill" style="width:${share}%"></span></span>`
             : '';
         const modelNameTip = calRichTipRawAttrs(
             `cal-gm-model-${rowKey}`,
             name,
-            bi(
-                `${sharePct}% share of ${dateStr}'s ${metricMode === 'cost' ? 'API reference cost' : 'total tokens'}.`,
-                `占 ${dateStr} 当日${metricMode === 'cost' ? ' API 参考费用' : '总 Token'}的 ${sharePct}%。`,
+            !ms.hasCost && metricMode === 'cost' ? bi('No model amount available', '无可核实的模型金额') : bi(
+                `${sharePct}% · ${metricMode === 'cost' ? 'known model costs' : 'model tokens'} · ${dateStr}`,
+                `${sharePct}% · ${metricMode === 'cost' ? '已知模型费用' : '模型用量'} · ${dateStr}`,
             ),
             `${ms.calls} ${bi('calls', '调用')} · ${formatTokensCompact(ms.totalTokens)} ${bi('tokens', 'tokens')}`,
         );
 
-        html += `<div class="cal-model-row"><span class="cal-model-name"${modelNameTip}>${esc(name)}${sharePct > 0 ? ` <span class="cal-model-share">${sharePct}%</span>` : ''}</span><span class="cal-model-chips">${chips.join('')}</span>${barSpan}</div>`;
+        html += `<div class="cal-model-row"><span class="cal-model-name"${modelNameTip}>${esc(name)}${share > 0 ? ` <span class="cal-model-share">${esc(sharePct)}%</span>` : ''}</span><span class="cal-model-chips">${chips.join('')}</span>${barSpan}</div>`;
     }
     html += '</div>';
     return html;
@@ -3120,10 +3258,10 @@ function buildCyclesDetailsHtml(
 
     const items = cycles.map((c, idx) => {
         const tok = computeCycleTokenTotals(c);
-        const startT = c.startTime ? formatShortTime(c.startTime) : '00:00:00';
-        const endT = c.isLive ? bi('Live', '实时') : (c.endTime ? formatShortTime(c.endTime) : '23:59:59');
+        const startT = c.startTime ? formatShortTime(c.startTime) : '—';
+        const endT = c.isLive ? bi('Live', '实时') : (c.endTime ? formatShortTime(c.endTime) : '—');
         const surfaces = getCycleSurfaces(c).map(s => formatSurfaceBadgeHtml(s, biHtml)).join('');
-        const costStr = safeCost(c.estimatedCost) > 0 ? formatCostValue(safeCost(c.estimatedCost), currency) : '';
+        const costStr = Number.isFinite(c.estimatedCost) ? formatCurrencyAmount(safeCost(c.estimatedCost), currency) : '';
         const acctTag = c.accountEmail && !privacyMasked ? `<span class="cal-account-tag">${esc(c.accountEmail)}</span>` : '';
         const safeCycleCalls = safeCalInt(c.gmTotalCalls);
         const safeCycleCredits = safeCalNum(c.gmTotalCredits);
@@ -3192,1351 +3330,213 @@ function buildCyclesDetailsHtml(
 /** Return calendar-specific CSS strictly using --ed-* Studio Telemetry Ledger tokens. */
 export function getCalendarTabStyles(): string {
     return `
-        /* ─── Calendar & Activity Heatmap (Studio Telemetry Ledger) ─────── */
-        body {
-            --cal-hm-0: var(--ed-surface-well);
-            --cal-hm-1: rgba(91, 156, 246, 0.24);
-            --cal-hm-2: rgba(91, 156, 246, 0.46);
-            --cal-hm-3: rgba(91, 156, 246, 0.72);
-            --cal-hm-4: var(--ed-accent);
-            --cal-hm-cost-1: rgba(52, 211, 153, 0.22);
-            --cal-hm-cost-2: rgba(52, 211, 153, 0.44);
-            --cal-hm-cost-3: rgba(52, 211, 153, 0.70);
-            --cal-hm-cost-4: var(--ed-good-fill);
+        #slot-calendar, #slot-pricing, #usagePricing, .cal-detail { scroll-margin-top:calc(var(--acm-topbar-h,118px) + 10px); }
+        #slot-calendar, #slot-pricing { overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+        #slot-calendar .card, #slot-pricing .card {
+            padding:0; border:0; border-radius:0; margin:0; background:none; box-shadow:none;
         }
-
-        body:is(.vscode-light, [data-vscode-theme-kind="vscode-light"], [data-acm-theme="light"]) {
-            --cal-hm-0: var(--ed-surface-well);
-            --cal-hm-1: rgba(29, 78, 216, 0.16);
-            --cal-hm-2: rgba(29, 78, 216, 0.36);
-            --cal-hm-3: rgba(29, 78, 216, 0.62);
-            --cal-hm-4: var(--ed-accent);
-            --cal-hm-cost-1: rgba(14, 116, 72, 0.16);
-            --cal-hm-cost-2: rgba(14, 116, 72, 0.36);
-            --cal-hm-cost-3: rgba(14, 116, 72, 0.62);
-            --cal-hm-cost-4: var(--ed-good-fill);
+        #slot-calendar > .card + .card, #slot-pricing #usagePricing, .cal-detail, .cal-range-footer {
+            border-top:1px solid var(--ed-border); padding-top:var(--ed-gap); margin-top:var(--ed-gap);
         }
-
-        /* ── Dashboard Controls & Export Header ─── */
-        .cal-dashboard-top {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 8px 12px;
-            margin-bottom: 12px;
+        #slot-calendar h2 { margin:0; }
+        .cal-dashboard-title-row, .cal-card-head, .cal-heatmap-head, .cal-detail-header, .cal-peak-banner,
+        .cal-cum-header, .cal-cycle-item, .cal-kpi-label, .cal-model-row, .cal-clear-confirm-actions {
+            display:flex; align-items:center; flex-wrap:wrap; gap:6px 12px;
         }
-
-        .cal-dashboard-title-row {
-            display: inline-flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 8px;
-            min-width: 0;
+        .cal-card-head, .cal-heatmap-head, .cal-detail-header, .cal-cum-header, .cal-model-row, .cal-cycle-item { justify-content:space-between; }
+        .cal-card-head, .cal-heatmap-head { margin-bottom:12px; }
+        .cal-dashboard-title-row .cal-export-btn { margin-inline-start:auto; }
+        .cal-source-note, .cal-live-pill, .cal-export-actions, .cal-kpi-meta, .cal-kpi-label,
+        .cal-heatmap-head, .cal-range-sub, .cal-range-label, .cal-day-total-label, .cal-cum-header,
+        .cal-peak-chip-k, .cal-peak-chip-m, .cal-peak-meta, .cal-detail-sources, .cal-model-share, .cal-cycle-item {
+            font-size:.81rem; color:var(--ed-ink-secondary); line-height:1.5;
         }
-
-        .cal-dashboard-title-row h2,
-        .cal-card-head h2 {
-            margin: 0;
-            min-width: 0;
+        .cal-source-note { margin:6px 0; }
+        .cal-live-pill, .cal-live-badge { color:var(--ed-good-text); }
+        .cal-live-dot, .cal-tok-dot, .cal-dot {
+            display:inline-block; width:7px; height:7px; border-radius:50%; background:currentColor;
         }
-
-        .cal-card-head {
-            margin-bottom: 12px;
+        .cal-export-actions, .cal-controls-bar, .cal-control-group, .cal-detail-date, .cal-detail-sources,
+        .cal-tok-legend, .cal-model-chips, .cal-cycle-meta, .cal-cycle-stats {
+            display:flex; align-items:center; gap:4px; flex-wrap:wrap;
         }
-
-        .cal-live-pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 2px 9px;
-            border-radius: var(--ed-radius-pill);
-            font-size: 11px;
-            font-weight: 600;
-            background: var(--ed-good-tint);
-            color: var(--ed-good);
-            border: 1px solid var(--ed-good-border);
+        .cal-export-actions { gap:4px 6px; border-top:1px solid var(--ed-border); padding-top:10px; margin-top:14px; }
+        .cal-export-actions > span { margin-inline-end:auto; }
+        .cal-controls-bar { gap:8px 16px; margin:12px 0 18px; }
+        .cal-control-group { gap:2px; }
+        .cal-pill-btn, .cal-export-btn, .cal-nav-btn, .cal-clear-btn, .cal-clear-confirm-btn, .cal-clear-cancel-btn {
+            min-height:32px; max-width:100%; padding:5px 9px; border:1px solid var(--ed-control-border);
+            border-radius:var(--ed-radius-sm); color:var(--ed-ink); font:inherit; font-size:.81rem;
+            background:transparent; cursor:pointer; white-space:normal; overflow-wrap:anywhere;
         }
-
-        .cal-live-dot {
-            width: 6px;
-            height: 6px;
-            border-radius: 50%;
-            background: var(--ed-good);
-            flex-shrink: 0;
+        .cal-pill-btn { border-color:transparent; padding-inline:7px; color:var(--ed-ink-secondary); }
+        .cal-pill-btn.is-active { background:var(--ed-soft); border-color:var(--ed-accent); color:var(--ed-accent-text); font-weight:650; }
+        .cal-export-btn:disabled { color:var(--ed-ink-muted); border-style:dashed; cursor:default; }
+        .cal-kpi-grid, .cal-range-grid, .cal-day-summary, .cal-peak-callouts {
+            display:grid; gap:var(--ed-gap); grid-template-columns:repeat(auto-fit,minmax(min(100%,130px),1fr));
+            align-items:start; margin-block:14px;
         }
-
-        .cal-export-actions {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            flex-shrink: 0;
+        .cal-kpi-grid { grid-template-columns:1.4fr repeat(3,1fr); }
+        .cal-kpi-card, .cal-range-item, .cal-day-total { min-width:0; }
+        .cal-cost-note { font-size:.8rem; }
+        .cal-cost-note, .cal-ws-unpriced { color:var(--ed-warn-text); }
+        .cal-kpi-val, .cal-range-val, .cal-day-total-val {
+            font-size:1.26rem; font-weight:700; line-height:1.2; margin-block:5px; letter-spacing:-.02em;
         }
+        [data-cal-kpi=today] .cal-kpi-val { font-size:clamp(1.55rem,3.7vw,2.65rem); color:var(--ed-highlight); }
+        .cal-kpi-sub { font-size:.95rem; font-weight:550; }
 
-        .cal-export-btn {
-            appearance: none;
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            height: 26px;
-            padding: 0 9px;
-            border-radius: var(--ed-radius-sm);
-            border: 1px solid var(--ed-control-border);
-            background: var(--ed-surface);
-            color: var(--ed-ink);
-            font: inherit;
-            font-size: 11.5px;
-            font-weight: 550;
-            cursor: pointer;
-            transition: background var(--ed-dur-fast) var(--ed-ease), border-color var(--ed-dur-fast) var(--ed-ease);
+        /* Seven-day trend and calendar. Keep the newest columns in view without reversing tab order. */
+        .cal-trend-grid, .cal-grid { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:3px; }
+        .cal-trend-day, .cal-cell, .cal-bar-row, .cal-peak-chip {
+            min-width:0; font:inherit; font-size:.81rem; padding:5px 0; background:none; border:0;
+            border-radius:var(--ed-radius-sm); color:inherit; overflow-wrap:anywhere;
         }
-
-        .cal-export-btn:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
-        }
-
-        @media (hover: hover) {
-            .cal-export-btn:hover {
-                background: var(--ed-surface-hover);
-                border-color: var(--ed-accent-border);
-            }
-        }
-
-        .cal-controls-bar {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 8px 10px;
-            margin-bottom: 12px;
-        }
-
-        .cal-control-group {
-            display: inline-flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 2px;
-            padding: 2px;
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            max-width: 100%;
-        }
-
-        .cal-pill-btn {
-            appearance: none;
-            background: transparent;
-            color: var(--ed-ink-muted);
-            border: 1px solid transparent;
-            border-radius: var(--ed-radius-xs);
-            padding: 4px 9px;
-            font: inherit;
-            font-size: 11.5px;
-            font-weight: 500;
-            cursor: pointer;
-            line-height: 1.3;
-            transition: background var(--ed-dur-fast) var(--ed-ease),
-                color var(--ed-dur-fast) var(--ed-ease),
-                border-color var(--ed-dur-fast) var(--ed-ease);
-        }
-
-        .cal-pill-btn.is-active {
-            background: var(--ed-surface);
-            color: var(--ed-ink);
-            font-weight: 600;
-            border-color: var(--ed-border-strong);
-            box-shadow: var(--ed-shadow-segment);
-        }
-
-        .cal-pill-btn:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
-        }
-
-        @media (hover: hover) {
-            .cal-pill-btn:not(.is-active):hover {
-                background: var(--ed-surface-hover);
-                color: var(--ed-ink);
-            }
-        }
-
-        .cal-source-note {
-            margin: 0 0 10px;
-            font-size: 11.5px;
-            color: var(--ed-ink-muted);
-        }
-
-        /* ── 4-Card KPI Header ─── */
-        .cal-kpi-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
-            gap: 10px;
-        }
-
-        .cal-kpi-card {
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            padding: 11px 12px;
-            min-width: 0;
-        }
-
-        .cal-kpi-card.is-live {
-            border-color: var(--ed-good-border);
-        }
-
-        .cal-kpi-label {
-            font-size: 11.5px;
-            font-weight: 550;
-            color: var(--ed-ink-secondary);
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 6px;
-        }
-
-        .cal-kpi-live-tag {
-            font-size: 10.5px;
-            font-weight: 600;
-            padding: 1px 6px;
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-good-tint);
-            color: var(--ed-good);
-            border: 1px solid var(--ed-good-border);
-        }
-
-        .cal-kpi-val {
-            font-size: 1.28rem;
-            font-weight: 650;
-            line-height: 1.2;
-            color: var(--ed-ink);
-            margin-top: 5px;
-            overflow-wrap: anywhere;
-        }
-
-        .cal-kpi-sub {
-            font-size: 12px;
-            font-weight: 550;
-            color: var(--ed-ink-secondary);
-            margin-top: 2px;
-        }
-
-        .cal-kpi-meta {
-            font-size: 11px;
-            color: var(--ed-ink-muted);
-            margin-top: 4px;
-            overflow-wrap: anywhere;
-        }
-
-        /* ── Overview Grid Helpers ─── */
-        .cal-overview-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
-            gap: 1px;
-            background: var(--ed-border);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            overflow: hidden;
-        }
-
-        .cal-overview-val {
-            font-weight: 650;
-            font-size: 1.08em;
-            line-height: 1.25;
-            color: var(--ed-ink);
-        }
-
-        /* ── 52-Week 5-Level Intensity Heatmap ─── */
-        .cal-heatmap-section {
-            margin-bottom: 16px;
-        }
-
-        .cal-heatmap-head {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 6px 12px;
-            margin-bottom: 8px;
-        }
-
-        .cal-heatmap-caption {
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--ed-ink-secondary);
-        }
-
-        .cal-hm-legend {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            font-size: 11px;
-            color: var(--ed-ink-muted);
-        }
-
-        .cal-hm-swatch {
-            display: inline-block;
-            width: 11px;
-            height: 11px;
-            border-radius: 2px;
-            border: 1px solid var(--ed-border);
-        }
-
-        .cal-heatmap-scroll {
-            overflow-x: auto;
-            overflow-y: hidden;
-            padding: 8px 6px 10px;
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            max-width: 100%;
-        }
-
-        .cal-heatmap-scroll:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
-        }
-
-        .cal-heatmap-inner {
-            display: inline-block;
-            min-width: max-content;
-        }
-
+        .cal-trend-day { display:flex; flex-direction:column; align-items:stretch; justify-content:end; }
+        .cal-trend-day > span:first-child { font-weight:650; }
+        .cal-trend-day:disabled { cursor:default; color:var(--ed-ink-muted); }
+        .cal-trend-track { height:96px; display:flex; align-items:end; margin-block:5px; border-bottom:1px solid var(--ed-border); }
+        .cal-trend-track i { background:var(--ed-bar); width:min(58%,44px); margin-inline:auto; border-radius:3px 3px 0 0; }
+        .cal-trend-day.selected i { background:var(--ed-selected); }
+        .cal-trend-day.selected, .cal-cell.selected { background:var(--ed-soft); box-shadow:inset 0 0 0 2px var(--ed-selected); }
+        .cal-heatmap-section { --cal-size:16px; min-width:0; margin-top:18px; }
+        .cal-heatmap-section[data-rolling-371] { --cal-size:24px; }
+        .cal-hm-legend { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
+        .cal-hm-swatch { width:12px; height:12px; border-radius:2px; }
+        .cal-heatmap-scroll { direction:rtl; padding:5px; max-width:100%; overflow:auto; scrollbar-color:var(--ed-control-border) var(--ed-track); }
+        .cal-heatmap-inner { direction:ltr; min-width:max-content; text-align:left; padding-inline-end:10px; }
+        .cal-hm-months, .cal-hm-col, .cal-hm-days { display:grid; gap:3px; }
         .cal-hm-months {
-            display: grid;
-            grid-template-columns: repeat(var(--cal-hm-weeks, 52), 13px);
-            gap: 3px;
-            padding-inline-start: 28px;
-            margin-bottom: 4px;
-            height: 14px;
-            align-items: end;
+            grid-template-columns:repeat(var(--cal-hm-weeks,52),var(--cal-size)); padding-inline-start:34px;
+            margin-bottom:5px; white-space:nowrap; color:var(--ed-ink-secondary); font-size:.75rem;
         }
-
-        .cal-hm-month-label {
-            font-size: 10px;
-            color: var(--ed-ink-muted);
-            white-space: nowrap;
-            line-height: 1;
-        }
-
-        .cal-hm-body {
-            display: flex;
-            align-items: flex-start;
-            gap: 4px;
-        }
-
+        .cal-hm-body, .cal-hm-grid { display:flex; gap:3px; }
+        .cal-hm-col, .cal-hm-days { grid-template-rows:repeat(7,var(--cal-size)); }
         .cal-hm-days {
-            display: grid;
-            grid-template-rows: repeat(7, 13px);
-            gap: 3px;
-            width: 24px;
-            flex-shrink: 0;
+            width:30px; position:sticky; left:0; z-index:1; background:var(--ed-surface); flex:none;
+            font-size:.75rem; color:var(--ed-ink-secondary); line-height:var(--cal-size);
         }
-
-        .cal-hm-day-label {
-            font-size: 10px;
-            color: var(--ed-ink-muted);
-            line-height: 13px;
-            text-align: end;
-        }
-
-        .cal-hm-grid {
-            display: flex;
-            gap: 3px;
-        }
-
-        .cal-hm-col {
-            display: grid;
-            grid-template-rows: repeat(7, 13px);
-            gap: 3px;
-        }
-
         .cal-hm-cell {
-            appearance: none;
-            display: block;
-            width: 13px;
-            height: 13px;
-            padding: 0;
-            border-radius: 2.5px;
-            border: 1px solid var(--ed-border);
-            background: var(--cal-hm-0);
-            cursor: default;
-            transition: transform 90ms var(--ed-ease), border-color var(--ed-dur-fast) var(--ed-ease);
+            appearance:none; padding:0; border:0; width:var(--cal-size); height:var(--cal-size); border-radius:3px;
         }
-
-        .cal-hm-cell.is-future { opacity: 0.35; }
-        .cal-hm-cell.has-data { cursor: pointer; }
-        .cal-hm-cell.is-today { border-color: var(--ed-ink); }
-        .cal-hm-cell.selected {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 1px;
+        .cal-hm-cell:disabled { opacity:1; cursor:default; }
+        .cal-hm-cell.is-future { opacity:.4; }
+        .cal-lvl-0 { background:var(--ed-surface-well); }
+        .cal-lvl-1 { background:color-mix(in srgb,var(--ed-bar) 22%,var(--ed-surface)); }
+        .cal-lvl-2 { background:color-mix(in srgb,var(--ed-bar) 46%,var(--ed-surface)); }
+        .cal-lvl-3 { background:color-mix(in srgb,var(--ed-bar) 72%,var(--ed-surface)); }
+        .cal-lvl-4 { background:var(--ed-bar); }
+        .cal-hm-cell.is-today { border:1px solid var(--ed-ink); }
+        .cal-hm-cell.has-data.cal-lvl-0 { border:1px dashed var(--ed-unknown); }
+        .cal-hm-cell.selected { outline:2px solid var(--ed-selected); outline-offset:1px; border:1px solid var(--ed-surface); }
+        [data-a11y-pattern=true] :is(.cal-lvl-1,.cal-lvl-2,.cal-lvl-3,.cal-lvl-4):not([data-heat-idx],[data-legend-lvl]) {
+            background-image:repeating-linear-gradient(135deg,transparent 0 var(--cal-step,7px),var(--ed-ink) var(--cal-step,7px) calc(var(--cal-step,7px) + 1px));
         }
-
-        .cal-hm-cell.has-data:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 1px;
-        }
-
-        @media (hover: hover) {
-            .cal-hm-cell.has-data:hover {
-                transform: scale(1.18);
-                border-color: var(--ed-ink);
-            }
-        }
-
-        .cal-lvl-0 { background: var(--cal-hm-0); }
-        .cal-lvl-1 { background: var(--cal-hm-1); border-color: transparent; }
-        .cal-lvl-2 { background: var(--cal-hm-2); border-color: transparent; }
-        .cal-lvl-3 { background: var(--cal-hm-3); border-color: transparent; }
-        .cal-lvl-4 { background: var(--cal-hm-4); border-color: transparent; }
-
-        .cal-lvl-1.is-cost { background: var(--cal-hm-cost-1); }
-        .cal-lvl-2.is-cost { background: var(--cal-hm-cost-2); }
-        .cal-lvl-3.is-cost { background: var(--cal-hm-cost-3); }
-        .cal-lvl-4.is-cost { background: var(--cal-hm-cost-4); }
-
-        /* ── Period Charts (Weekly / Monthly / Year) ─── */
-        .cal-peak-banner {
-            display: flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 6px 10px;
-            padding: 8px 12px;
-            margin-bottom: 10px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-accent-tint);
-            border: 1px solid var(--ed-accent-border);
-            font-size: 12px;
-            color: var(--ed-ink);
-        }
-
-        .cal-peak-label { color: var(--ed-ink-secondary); }
-        .cal-peak-meta { color: var(--ed-ink-secondary); }
-
-        .cal-bar-chart {
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-            margin-bottom: 14px;
-        }
-
-        .cal-bar-row {
-            appearance: none;
-            width: 100%;
-            display: grid;
-            grid-template-columns: minmax(76px, 118px) minmax(0, 1fr) minmax(88px, 136px);
-            align-items: center;
-            gap: 10px;
-            padding: 6px 8px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            color: var(--ed-ink);
-            font: inherit;
-            text-align: start;
-        }
-
-        .cal-bar-row.is-interactive { cursor: pointer; }
-        .cal-bar-row.is-peak { border-color: var(--ed-accent-border); }
-
-        .cal-bar-row.is-interactive:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
-        }
-
-        @media (hover: hover) {
-            .cal-bar-row.is-interactive:hover {
-                background: var(--ed-surface-hover);
-                border-color: var(--ed-accent-border);
-            }
-        }
-
-        .cal-bar-label {
-            display: flex;
-            flex-direction: column;
-            min-width: 0;
-        }
-
-        .cal-bar-title {
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--ed-ink);
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-
-        .cal-bar-sub {
-            font-size: 10.5px;
-            color: var(--ed-ink-muted);
-        }
-
-        .cal-bar-track {
-            display: block;
-            height: 8px;
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-track);
-            overflow: hidden;
-        }
-
-        .cal-bar-fill {
-            display: block;
-            height: 100%;
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-accent);
-        }
-
-        .cal-bar-fill.is-cost { background: var(--ed-good-fill); }
-
-        .cal-bar-val {
-            display: flex;
-            flex-direction: column;
-            align-items: flex-end;
-            min-width: 0;
-        }
-
-        .cal-bar-primary { font-size: 12px; font-weight: 650; color: var(--ed-ink); }
-        .cal-bar-secondary { font-size: 10.5px; color: var(--ed-ink-muted); }
-
-        /* ── All-Time Proportional Cumulative Strip ─── */
-        .cal-alltime-section { margin-bottom: 14px; }
-
-        .cal-cum-header {
-            display: flex;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 6px;
-            font-size: 12px;
-            color: var(--ed-ink-secondary);
-            margin-bottom: 8px;
-        }
-
-        .cal-cum-strip {
-            display: flex;
-            width: 100%;
-            height: 28px;
-            gap: 2px;
-            padding: 2px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            overflow: hidden;
-            margin-bottom: 10px;
-        }
-
-        .cal-cum-seg {
-            appearance: none;
-            border: 1px solid transparent;
-            border-radius: 3px;
-            padding: 0 4px;
-            min-width: 6px;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            color: var(--ed-accent-ink);
-            font: inherit;
-            font-size: 10.5px;
-            font-weight: 600;
-            overflow: hidden;
-        }
-
-        .cal-cum-tone-0 { background: var(--ed-chart-output); }
-        .cal-cum-tone-1 { background: var(--ed-chart-cache); }
-        .cal-cum-tone-2 { background: var(--ed-chart-thinking); }
-        .cal-cum-tone-3 { background: var(--ed-chart-input); }
-        .cal-cum-seg.is-peak { border-color: var(--ed-ink); }
-        .cal-cum-seg:focus-visible { outline: 2px solid var(--ed-accent); outline-offset: 1px; }
-
-        .cal-peak-callouts {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
-            gap: 8px;
-        }
-
-        .cal-peak-chip {
-            appearance: none;
-            display: flex;
-            flex-direction: column;
-            align-items: flex-start;
-            gap: 2px;
-            padding: 9px 11px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            color: var(--ed-ink);
-            font: inherit;
-            text-align: start;
-            cursor: pointer;
-        }
-
-        .cal-peak-chip.is-static { cursor: default; }
-        .cal-peak-chip:not(.is-static):focus-visible { outline: 2px solid var(--ed-accent); outline-offset: 2px; }
-        @media (hover: hover) {
-            .cal-peak-chip:not(.is-static):hover {
-                background: var(--ed-surface-hover);
-                border-color: var(--ed-accent-border);
-            }
-        }
-
-        .cal-peak-chip-k { font-size: 11px; color: var(--ed-ink-muted); }
-        .cal-peak-chip-v { font-size: 13px; font-weight: 650; color: var(--ed-ink); }
-        .cal-peak-chip-m { font-size: 11px; color: var(--ed-ink-secondary); }
-
-        /* ── Range Summary Footer & Plan ROI ─── */
-        .cal-range-footer {
-            margin-top: 12px;
-            padding-top: 12px;
-            border-top: 1px solid var(--ed-border);
-        }
-
-        .cal-range-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
-            gap: 1px;
-            background: var(--ed-border);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            overflow: hidden;
-        }
-
-        .cal-range-item {
-            background: var(--ed-surface-well);
-            padding: 9px 10px;
-            min-width: 0;
-        }
-
-        .cal-range-label {
-            font-size: 11px;
-            font-weight: 500;
-            color: var(--ed-ink-muted);
-            line-height: 1.3;
-        }
-
-        .cal-range-val {
-            font-size: 0.98rem;
-            font-weight: 650;
-            color: var(--ed-ink);
-            margin-top: 3px;
-            overflow-wrap: anywhere;
-        }
-
-        .cal-range-sub {
-            font-size: 11px;
-            color: var(--ed-ink-secondary);
-            margin-top: 2px;
-        }
-
-        .cal-roi-banner {
-            margin-top: 10px;
-            padding: 8px 11px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-good-tint);
-            border: 1px solid var(--ed-good-border);
-            display: flex;
-            flex-wrap: wrap;
-            align-items: baseline;
-            justify-content: space-between;
-            gap: 6px 12px;
-            font-size: 11.5px;
-        }
-
-        .cal-roi-badge {
-            color: var(--ed-good);
-            font-weight: 600;
-        }
-
-        .cal-roi-note {
-            color: var(--ed-ink-secondary);
-            font-size: 11px;
-        }
-
-        /* ── Month Navigation & 7-Column Grid ─── */
-        .cal-month-section { margin-top: 6px; }
-
-        .cal-nav {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 12px;
-            margin-bottom: 12px;
-        }
-
-        .cal-nav-btn {
-            appearance: none;
-            width: 28px;
-            height: 28px;
-            padding: 0;
-            background: var(--ed-surface);
-            border: 1px solid var(--ed-control-border);
-            border-radius: var(--ed-radius-sm);
-            color: var(--ed-ink);
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            flex-shrink: 0;
-            transition: background var(--ed-dur-fast) var(--ed-ease),
-                border-color var(--ed-dur-fast) var(--ed-ease),
-                color var(--ed-dur-fast) var(--ed-ease),
-                transform 100ms var(--ed-ease);
-        }
-
-        .cal-nav-btn:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
-        }
-
-        .cal-nav-btn:active { transform: scale(0.98); }
-
-        @media (hover: hover) {
-            .cal-nav-btn:hover {
-                background: var(--ed-surface-hover);
-                border-color: var(--ed-ink-muted);
-                color: var(--ed-ink);
-            }
-        }
-
-        .cal-month-label {
-            font-weight: 600;
-            font-size: 0.95em;
-            min-width: 116px;
-            text-align: center;
-            color: var(--ed-ink);
-        }
-
-        .cal-grid {
-            display: grid;
-            grid-template-columns: repeat(7, minmax(0, 1fr));
-            gap: 4px;
-            margin-bottom: 14px;
-        }
-
-        .cal-header-cell {
-            text-align: center;
-            font-size: 11.5px;
-            font-weight: 500;
-            color: var(--ed-ink-muted);
-            padding: 4px 2px 6px;
-            border-bottom: 1px solid var(--ed-border);
-            min-width: 0;
-            overflow-wrap: anywhere;
-        }
-
+        .cal-lvl-2 { --cal-step:5px; }
+        .cal-lvl-3 { --cal-step:3px; }
+        .cal-lvl-4 { --cal-step:2px; }
+        .cal-month-section { margin-top:14px; min-width:0; }
+        .cal-nav { display:flex; align-items:center; gap:10px; justify-content:space-between; margin-bottom:8px; }
+        .cal-nav-btn { min-width:32px; }
+        .cal-month-label, .cal-heatmap-caption { font-weight:650; }
+        .cal-header-cell, .cal-cell { text-align:center; color:var(--ed-ink-muted); }
+        .cal-header-cell, .cal-cell-mini { font-size:.75rem; }
+        .cal-cell-mini { max-width:100%; }
         .cal-cell {
-            position: relative;
-            min-width: 0;
-            min-height: 44px;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            gap: 2px;
-            padding: 4px 2px;
-            border-radius: var(--ed-radius-sm);
-            font: inherit;
-            font-size: 12.5px;
-            color: var(--ed-ink-muted);
-            background: transparent;
-            border: 1.5px solid transparent;
-            cursor: default;
-            transition: background var(--ed-dur-fast) var(--ed-ease),
-                border-color var(--ed-dur-fast) var(--ed-ease),
-                color var(--ed-dur-fast) var(--ed-ease),
-                transform 100ms var(--ed-ease);
+            min-height:44px; display:flex; flex-direction:column; align-items:center; gap:3px; justify-content:center;
+            border:1px solid transparent;
         }
+        .cal-cell.has-data { color:var(--ed-ink); background:var(--ed-surface-well); }
+        .cal-cell.today { border-color:var(--ed-control-border); text-decoration:underline; }
+        .cal-dot { color:var(--ed-bar); }
+        .cal-dot.high-activity { width:14px; border-radius:4px; }
+        .cal-cell.selected .cal-dot { color:var(--ed-selected); }
 
-        .cal-day-num { line-height: 1.1; }
-
-        .cal-cell-mini {
-            font-size: 10px;
-            line-height: 1.1;
-            color: var(--ed-ink-secondary);
-            max-width: 100%;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
+        /* Period and cumulative comparisons use the same scale as their labels. */
+        .cal-bar-row {
+            width:100%; display:grid; grid-template-columns:minmax(76px,1fr) 2fr minmax(92px,1fr);
+            align-items:center; text-align:left; gap:10px; padding:8px 4px;
         }
-
-        .cal-cell.has-data {
-            cursor: pointer;
-            color: var(--ed-ink);
-            font-weight: 550;
-            background: var(--ed-surface-well);
-            border-color: var(--ed-border);
+        .cal-bar-sub, .cal-bar-secondary { display:block; color:var(--ed-ink-secondary); font-size:.76rem; }
+        .cal-bar-val { text-align:right; }
+        .cal-bar-title, .cal-bar-primary { font-weight:600; }
+        .cal-bar-track, .cal-model-bar, .cal-cum-strip, .cal-tok-bar {
+            display:flex; background:var(--ed-track); border-radius:4px; height:8px; overflow:hidden;
         }
+        .cal-bar-fill, .cal-model-bar-fill { background:var(--ed-bar); }
+        .is-peak .cal-bar-fill { background:var(--ed-selected); }
+        .cal-cum-strip { height:24px; margin-top:10px; }
+        .cal-cum-seg { padding:0; border:0; min-width:0; }
+        .cal-cum-tone-0, .cal-tok-seg.is-input, .cal-tok-dot.is-input { background:var(--c1); }
+        .cal-cum-tone-1, .cal-tok-seg.is-cache, .cal-tok-dot.is-cache { background:var(--c2); }
+        .cal-cum-tone-2, .cal-tok-seg.is-cwrite, .cal-tok-dot.is-cwrite { background:var(--c3); }
+        .cal-cum-tone-3, .cal-tok-seg.is-output, .cal-tok-dot.is-output { background:var(--c4); }
+        .cal-cum-seg.is-peak { box-shadow:inset 0 0 0 1px var(--ed-ink); }
+        .cal-peak-chip { display:grid; gap:4px; text-align:start; padding:6px; }
+        .cal-peak-chip-v { font-size:1rem; }
+        .cal-peak-banner { background:var(--ed-soft); padding:8px; }
+        .cal-roi-banner { display:flex; flex-wrap:wrap; gap:8px; color:var(--ed-ink-secondary); font-size:.81rem; padding:8px; }
+        .cal-roi-badge { color:var(--ed-ink); }
 
-        .cal-cell.cal-cell-lvl-2 { background: var(--ed-accent-tint); border-color: var(--ed-accent-border); }
-        .cal-cell.cal-cell-lvl-3 { background: var(--ed-accent-tint); border-color: var(--ed-accent-border); }
-        .cal-cell.cal-cell-lvl-4 { background: var(--ed-accent-tint); border-color: var(--ed-accent); }
-        .cal-cell.is-cost.cal-cell-lvl-3,
-        .cal-cell.is-cost.cal-cell-lvl-4 { background: var(--ed-good-tint); border-color: var(--ed-good-border); }
-
-        .cal-cell.has-data:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
+        /* Selected day and exact per-model measurements. */
+        .cal-detail { padding:14px 0; }
+        .cal-detail-date, .cal-day-total-val { font-size:1.12rem; font-weight:650; }
+        .cal-detail-date .icon, .cal-clear-btn .icon { width:15px; height:15px; }
+        .cal-source-badge, .cal-today-badge, .cal-live-badge { padding:2px 5px; background:var(--ed-surface-well); border-radius:4px; font-size:.8rem; }
+        .cal-model-rows, .cal-cycles-details { margin-top:16px; }
+        .cal-model-row, .cal-cycle-item { padding-block:10px; border-bottom:1px solid var(--ed-border); }
+        .cal-model-name, .cal-gm-section-label, .cal-cycle-idx { font-weight:650; }
+        .cal-model-bar { flex-basis:100%; height:5px; }
+        .cal-tok-bar { height:12px; }
+        .cal-tok-legend { margin-top:8px; gap:5px 12px; font-size:.81rem; }
+        .cal-tok-dot { margin-inline-end:4px; }
+        .cal-chip, .cal-chip-speed, .cal-tok-item {
+            display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px;
+            color:var(--ed-ink-secondary); font-size:.81rem;
         }
-
-        .cal-cell.has-data:active { transform: scale(0.98); }
-
-        @media (hover: hover) {
-            .cal-cell.has-data:hover {
-                background: var(--ed-surface-hover);
-                border-color: var(--ed-accent-border);
+        .cal-model-chips, .cal-cycle-stats { gap:4px 12px; }
+        .cal-chip svg { width:13px; height:13px; flex:none; }
+        .cal-chip-cost, .cal-tok-item strong { font-weight:600; color:var(--ed-ink); }
+        .cal-cycles-summary { cursor:pointer; color:var(--ed-accent-text); padding-block:6px; }
+        .cal-clear-section { margin-top:var(--ed-gap); }
+        .cal-clear-btn, .cal-clear-confirm-btn, .cal-chip-errors { color:var(--ed-danger-text); }
+        .cal-clear-btn { display:inline-flex; align-items:center; gap:6px; }
+        .cal-clear-confirm { margin-block:10px; }
+        .cal-clear-confirm-btn { border-color:var(--ed-danger); }
+        #slot-calendar :focus-visible { outline:2px solid var(--ed-focus); outline-offset:1px; }
+        #slot-calendar .cal-cum-seg:focus-visible { outline-offset:-2px; }
+        @media (hover:hover) {
+            :is(.cal-export-btn,.cal-pill-btn:not(.is-active),.cal-nav-btn,.cal-bar-row,.cal-peak-chip,.cal-clear-btn,.cal-cell,.cal-trend-day):enabled:hover { background:var(--ed-soft); }
+            .cal-hm-cell:enabled:hover { outline:1px solid var(--ed-ink); }
+        }
+        :is([data-acm-theme^=hc],[data-vscode-theme-kind^=vscode-high-contrast]) :is(.cal-hm-cell,.cal-hm-swatch,.cal-bar-track,.cal-tok-bar,.cal-model-bar,.cal-cum-seg,.cal-cell.has-data) { border:1px solid var(--ed-control-border); }
+        @media (forced-colors:active) {
+            :is(.cal-cell,.cal-hm-cell,.cal-trend-day).selected { outline:2px solid Highlight; }
+            .cal-hm-cell.has-data, .cal-pill-btn.is-active { border:2px solid ButtonText; }
+        }
+        @media (min-width:940px) {
+            .cal-activity-card:has(.cal-trend):has(.cal-month-section) {
+                display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); column-gap:var(--ed-pad,24px);
             }
-        }
-
-        .cal-cell.today {
-            border-color: var(--ed-accent);
-            font-weight: 700;
-            color: var(--ed-ink);
-        }
-
-        .cal-cell.selected {
-            background: var(--ed-accent-tint);
-            border-color: var(--ed-accent);
-            color: var(--ed-ink);
-        }
-
-        .cal-cell.empty-cell {
-            border-color: transparent;
-            background: transparent;
-            pointer-events: none;
-        }
-
-        .cal-dot {
-            display: block;
-            width: 5px;
-            height: 5px;
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-accent);
-            flex-shrink: 0;
-        }
-
-        .cal-dot.high-activity {
-            width: 6px;
-            height: 6px;
-            background: var(--ed-good-fill);
-        }
-
-        /* ── Day Detail Drawer ─── */
-        .cal-detail {
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-md);
-            background: var(--ed-surface);
-            padding: 16px 18px;
-            margin-top: 12px;
-            min-width: 0;
-        }
-
-        .cal-detail-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 8px;
-            padding-bottom: 10px;
-            margin-bottom: 12px;
-            border-bottom: 1px solid var(--ed-border);
-        }
-
-        .cal-detail-date {
-            font-weight: 600;
-            font-size: 0.95em;
-            color: var(--ed-ink);
-            display: inline-flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 8px;
-        }
-
-        .cal-detail-date .icon {
-            width: 14px;
-            height: 14px;
-            color: var(--ed-accent);
-            flex-shrink: 0;
-        }
-
-        .cal-detail-sources {
-            display: inline-flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 5px;
-        }
-
-        .cal-source-badge {
-            display: inline-flex;
-            align-items: center;
-            padding: 1px 7px;
-            border-radius: var(--ed-radius-pill);
-            font-size: 11px;
-            font-weight: 600;
-            border: 1px solid var(--ed-border);
-            background: var(--ed-surface-well);
-            color: var(--ed-ink-secondary);
-        }
-
-        .cal-source-app {
-            background: var(--ed-accent-tint);
-            color: var(--ed-accent);
-            border-color: var(--ed-accent-border);
-        }
-
-        .cal-source-ide {
-            background: var(--ed-good-tint);
-            color: var(--ed-good);
-            border-color: var(--ed-good-border);
-        }
-
-        .cal-source-cli {
-            background: var(--ed-warn-tint);
-            color: var(--ed-warn);
-            border-color: var(--ed-warn-border);
-        }
-
-        .cal-today-badge,
-        .cal-live-badge {
-            display: inline-flex;
-            align-items: center;
-            padding: 2px 8px;
-            border-radius: var(--ed-radius-pill);
-            font-size: 11px;
-            font-weight: 600;
-            line-height: 1.4;
-        }
-
-        .cal-today-badge {
-            background: var(--ed-accent-tint);
-            color: var(--ed-accent);
-            border: 1px solid var(--ed-accent-border);
-        }
-
-        .cal-live-badge {
-            background: var(--ed-good-tint);
-            color: var(--ed-good);
-            border: 1px solid var(--ed-good-border);
-        }
-
-        .cal-day-summary {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
-            gap: 1px;
-            background: var(--ed-border);
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            overflow: hidden;
-            margin-bottom: 12px;
-        }
-
-        .cal-day-total {
-            text-align: center;
-            padding: 10px 8px;
-            background: var(--ed-surface-well);
-            min-width: 0;
-        }
-
-        .cal-day-total-val {
-            font-weight: 650;
-            font-size: 1.05em;
-            line-height: 1.25;
-            color: var(--ed-ink);
-            overflow-wrap: anywhere;
-        }
-
-        .cal-day-total-label {
-            font-size: 11.5px;
-            font-weight: 500;
-            color: var(--ed-ink-muted);
-            margin-top: 2px;
-            line-height: 1.35;
-        }
-
-        /* ── Token Breakdown Strip ─── */
-        .cal-token-breakdown {
-            margin-bottom: 12px;
-            padding: 9px 11px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-        }
-
-        .cal-tok-bar {
-            display: flex;
-            width: 100%;
-            height: 6px;
-            border-radius: var(--ed-radius-pill);
-            overflow: hidden;
-            background: var(--ed-track);
-            margin-bottom: 8px;
-        }
-
-        .cal-tok-seg { display: block; height: 100%; }
-        .cal-tok-seg.is-input, .cal-tok-dot.is-input { background: var(--ed-chart-input); }
-        .cal-tok-seg.is-cache, .cal-tok-dot.is-cache { background: var(--ed-chart-cache); }
-        .cal-tok-seg.is-cwrite, .cal-tok-dot.is-cwrite { background: var(--ed-chart-thinking); }
-        .cal-tok-seg.is-output, .cal-tok-dot.is-output { background: var(--ed-chart-output); }
-
-        .cal-tok-legend {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px 14px;
-            font-size: 11.5px;
-            color: var(--ed-ink-secondary);
-        }
-
-        .cal-tok-item {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-        }
-
-        .cal-tok-item strong { color: var(--ed-ink); font-weight: 600; }
-
-        .cal-tok-dot {
-            display: inline-block;
-            width: 7px;
-            height: 7px;
-            border-radius: 50%;
-            flex-shrink: 0;
-        }
-
-        /* ── Per-Model Breakdown, Proportion Bars & Semantic Chips ─── */
-        .cal-model-rows {
-            margin-top: 12px;
-            padding-top: 12px;
-            border-top: 1px solid var(--ed-border);
-        }
-
-        .cal-gm-section-label {
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--ed-ink-secondary);
-            margin-bottom: 8px;
-        }
-
-        .cal-model-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 6px 12px;
-            padding: 8px 4px;
-            font-size: 12.5px;
-            flex-wrap: wrap;
-            min-width: 0;
-        }
-
-        .cal-model-row + .cal-model-row {
-            border-top: 1px solid var(--ed-border);
-        }
-
-        .cal-model-name {
-            font-weight: 600;
-            color: var(--ed-ink);
-            flex: 0 1 16em;
-            min-width: 0;
-            overflow-wrap: anywhere;
-            word-break: break-word;
-        }
-
-        .cal-model-share {
-            font-size: 11px;
-            font-weight: 500;
-            color: var(--ed-ink-muted);
-            margin-inline-start: 4px;
-        }
-
-        .cal-model-chips {
-            display: flex;
-            gap: 6px;
-            flex-wrap: wrap;
-            min-width: 0;
-        }
-
-        .cal-model-bar {
-            display: block;
-            flex: 1 0 100%;
-            height: 4px;
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-track);
-            overflow: hidden;
-            margin-top: 2px;
-        }
-
-        .cal-model-bar-fill {
-            display: block;
-            height: 100%;
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-accent);
-        }
-
-        .cal-chip {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            padding: 2px 8px;
-            border-radius: var(--ed-radius-xs);
-            font-size: 11.5px;
-            font-weight: 550;
-            line-height: 1.45;
-            border: 1px solid var(--ed-border);
-            background: var(--ed-surface-well);
-            color: var(--ed-ink-secondary);
-            max-width: 100%;
-            white-space: nowrap;
-        }
-
-        .cal-chip svg { width: 11px; height: 11px; flex-shrink: 0; }
-        .cal-chip-tools { background: var(--ed-accent-tint); color: var(--ed-accent); border-color: var(--ed-accent-border); }
-        .cal-chip-tokens { background: var(--ed-good-tint); color: var(--ed-good); border-color: var(--ed-good-border); }
-        .cal-chip-cost { background: var(--ed-warn-tint); color: var(--ed-warn); border-color: var(--ed-warn-border); }
-        .cal-chip-errors { background: var(--ed-danger-tint); color: var(--ed-danger); border-color: var(--ed-danger-border); }
-        .cal-chip-speed { background: var(--ed-surface-well); color: var(--ed-accent); border-color: var(--ed-accent-border); }
-        .cal-chip-cache { background: var(--ed-surface-well); color: var(--ed-chart-cache); border-color: var(--ed-border-strong); }
-        .cal-chip-ttft { background: var(--ed-surface-well); color: var(--ed-ink-muted); border-color: var(--ed-border); }
-
-        .cal-model-chip {
-            font-size: 11.5px;
-            font-weight: 550;
-            padding: 2px 8px;
-            border-radius: var(--ed-radius-xs);
-            background: var(--ed-accent-tint);
-            color: var(--ed-accent);
-            border: 1px solid var(--ed-accent-border);
-            max-width: 100%;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-
-        .cal-account-tag {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            font-size: 11px;
-            font-weight: 600;
-            padding: 2px 8px;
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-accent-tint);
-            color: var(--ed-accent);
-            border: 1px solid var(--ed-accent-border);
-            margin-inline-start: 4px;
-            vertical-align: middle;
-        }
-
-        /* ── Collapsible Archived Cycles ─── */
-        .cal-cycles-details { margin-top: 12px; }
-
-        .cal-cycles-summary {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            cursor: pointer;
-            font-size: 12.5px;
-            font-weight: 550;
-            color: var(--ed-ink);
-            padding: 8px 10px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            list-style: none;
-            transition: background var(--ed-dur-fast) var(--ed-ease), border-color var(--ed-dur-fast) var(--ed-ease);
-        }
-
-        .cal-cycles-summary::-webkit-details-marker { display: none; }
-
-        .cal-cycles-summary::before {
-            content: '';
-            width: 6px;
-            height: 6px;
-            border-right: 1.5px solid var(--ed-ink-muted);
-            border-bottom: 1.5px solid var(--ed-ink-muted);
-            transform: rotate(-45deg);
-            transition: transform 160ms var(--ed-ease);
-            flex-shrink: 0;
-        }
-
-        .cal-cycles-details[open] > .cal-cycles-summary::before { transform: rotate(45deg); }
-
-        @media (hover: hover) {
-            .cal-cycles-summary:hover {
-                background: var(--ed-surface-hover);
-                border-color: var(--ed-border-strong);
+            .cal-activity-card > :is(.cal-card-head,.cal-details-host,.cal-range-footer) { grid-column:1/-1; }
+            .cal-activity-card:has(.cal-trend) .cal-month-section {
+                grid-column:2; grid-row:2 / span 2; margin:0; padding-inline-start:20px; border-inline-start:1px solid var(--ed-border);
             }
+            .cal-activity-card:not(:has(.cal-heatmap-section)) .cal-trend-track { height:180px; }
         }
-
-        .cal-cycles-summary:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
+        @media (max-width:760px) {
+            .cal-kpi-grid, .cal-range-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+            .cal-controls-bar { gap:6px; }
+            .cal-pill-btn { padding-inline:5px; }
         }
-
-        .cal-cycles-list {
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-            margin-top: 8px;
+        @media (max-width:540px), (pointer:coarse) {
+            .cal-heatmap-section { --cal-size:24px; }
+            .cal-trend-day { font-size:.75rem; }
+            .cal-cell-mini, .cal-header-cell .bi-sep { display:none; }
+            .cal-header-cell { display:grid; justify-content:center; }
+            .cal-bar-row { grid-template-columns:1fr 1fr; gap:4px; }
+            .cal-bar-track { grid-column:1/-1; grid-row:2; }
         }
-
-        .cal-cycle-item {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 6px 10px;
-            padding: 8px 10px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            border: 1px solid var(--ed-border);
-            font-size: 12px;
-        }
-
-        .cal-cycle-meta {
-            display: inline-flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 6px;
-        }
-
-        .cal-cycle-idx { font-weight: 650; color: var(--ed-ink); }
-        .cal-cycle-time { color: var(--ed-ink-secondary); }
-        .cal-cycle-stats { display: inline-flex; flex-wrap: wrap; gap: 5px; }
-
-        /* ── Two-Step Clear History Action ─── */
-        .cal-clear-section {
-            margin-top: 20px;
-            text-align: center;
-        }
-
-        .cal-clear-btn {
-            appearance: none;
-            height: 32px;
-            padding: 0 14px;
-            background: transparent;
-            border: 1px solid var(--ed-danger-border);
-            border-radius: var(--ed-radius-sm);
-            color: var(--ed-danger);
-            cursor: pointer;
-            font: inherit;
-            font-size: 12.5px;
-            font-weight: 550;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            gap: 6px;
-            max-width: 100%;
-            transition: background var(--ed-dur-fast) var(--ed-ease),
-                border-color var(--ed-dur-fast) var(--ed-ease),
-                transform 100ms var(--ed-ease);
-        }
-
-        .cal-clear-btn .icon { width: 13px; height: 13px; flex-shrink: 0; }
-        .cal-clear-btn:focus-visible { outline: 2px solid var(--ed-accent); outline-offset: 2px; }
-        .cal-clear-btn:active { transform: scale(0.98); }
-
-        @media (hover: hover) {
-            .cal-clear-btn:hover {
-                background: var(--ed-danger-tint);
-                border-color: var(--ed-danger);
-            }
-        }
-
-        .cal-clear-confirm {
-            margin: 10px auto 0;
-            max-width: 480px;
-            padding: 12px 14px;
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-danger-tint);
-            border: 1px solid var(--ed-danger-border);
-            text-align: start;
-        }
-
-        .cal-clear-confirm-text {
-            margin: 0 0 10px;
-            font-size: 12px;
-            color: var(--ed-ink);
-        }
-
-        .cal-clear-confirm-actions {
-            display: flex;
-            justify-content: flex-end;
-            gap: 8px;
-            flex-wrap: wrap;
-        }
-
-        .cal-clear-confirm-btn,
-        .cal-clear-cancel-btn {
-            appearance: none;
-            height: 28px;
-            padding: 0 12px;
-            border-radius: var(--ed-radius-sm);
-            font: inherit;
-            font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-        }
-
-        .cal-clear-confirm-btn {
-            background: var(--ed-danger-fill);
-            color: #FFFFFF;
-            border: 1px solid var(--ed-danger);
-        }
-
-        .cal-clear-cancel-btn {
-            background: var(--ed-surface);
-            color: var(--ed-ink);
-            border: 1px solid var(--ed-control-border);
-        }
-
-        .cal-clear-confirm-btn:focus-visible,
-        .cal-clear-cancel-btn:focus-visible {
-            outline: 2px solid var(--ed-accent);
-            outline-offset: 2px;
-        }
-
-        /* ── High-Contrast Mode Guarantees ─── */
-        body:is(.vscode-high-contrast, .vscode-high-contrast-light,
-            [data-vscode-theme-kind="vscode-high-contrast"], [data-vscode-theme-kind="vscode-high-contrast-light"],
-            [data-acm-theme="hc"], [data-acm-theme="hc-light"])
-            :is(.cal-hm-cell, .cal-hm-swatch, .cal-bar-track, .cal-tok-bar, .cal-model-bar, .cal-cum-seg) {
-            outline: 1px solid var(--ed-border);
-        }
-
-        /* ── Narrow Viewport Safeguards (320px zero-overflow) ─── */
-        @media (max-width: 440px) {
-            .cal-grid { gap: 3px; }
-            .cal-header-cell {
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                justify-content: center;
-                gap: 1px;
-                line-height: 1.2;
-                font-size: 11px;
-                padding: 4px 1px 6px;
-            }
-            .cal-header-cell .bi-sep { display: none; }
-            .cal-cell { min-height: 36px; font-size: 12px; padding: 3px 1px; }
-            .cal-cell-mini { display: none; }
-            .cal-detail { padding: 12px; }
-            .cal-bar-row {
-                grid-template-columns: minmax(64px, 84px) minmax(0, 1fr) minmax(68px, 92px);
-                gap: 6px;
-            }
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-            .cal-summary-btn,
-            .cal-pill-btn,
-            .cal-export-btn,
-            .cal-nav-btn,
-            .cal-cell,
-            .cal-hm-cell,
-            .cal-cycles-summary,
-            .cal-cycles-summary::before,
-            .cal-clear-btn {
-                transition: none;
-            }
-        }
-
     .cal-roi-advanced{margin-top:10px;border:1px solid var(--ed-border);border-radius:var(--ed-radius-sm);background:var(--ed-surface-well)}
 .cal-roi-advanced-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;cursor:pointer;font-size:12px;font-weight:550;color:var(--ed-ink-secondary);list-style:none}
 .cal-roi-advanced-summary::-webkit-details-marker{display:none}
@@ -4547,17 +3547,20 @@ export function getCalendarTabStyles(): string {
 .cal-quota-cap-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:var(--ed-radius-pill);background:var(--ed-surface);border:1px solid var(--ed-border);color:var(--ed-ink);font-variant-numeric:tabular-nums}
 .cal-ws-card-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
 .cal-ws-list,.cal-swarm-groups,.cal-swarm-members{display:flex;flex-direction:column;gap:8px}
-.cal-ws-row{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border:1px solid var(--ed-border);border-radius:var(--ed-radius-sm);background:var(--ed-surface-well)}
+.cal-ws-row{padding:var(--ed-gap-sm);border-bottom:1px solid var(--ed-border)}
+.cal-ws-row summary{cursor:pointer;color:var(--ed-accent-text)}
+.cal-ws-row .cal-ws-head{display:inline-flex;width:calc(100% - 21px);vertical-align:middle}
+.cal-ws-row[open]{background:var(--ed-surface-well)}
 .cal-ws-row.is-unattributed{border-style:dashed}
 .cal-ws-head,.cal-swarm-group-head,.cal-swarm-member{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12px}
 .cal-ws-name{font-weight:600;color:var(--ed-ink);overflow-wrap:anywhere}
 .cal-ws-name.is-unattributed{color:var(--ed-ink-muted);font-style:italic}
 .cal-ws-metrics,.cal-swarm-member-vals,.cal-swarm-split-meta{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:11.5px;color:var(--ed-ink-secondary);font-variant-numeric:tabular-nums}
-.cal-ws-bar-track{height:5px;border-radius:999px;overflow:hidden;background:var(--ed-surface)}
-.cal-ws-bar-fill{height:100%;background:var(--ed-accent);border-radius:999px}
+.cal-ws-bar-track{display:block;margin:5px 0 0 18px;height:5px;border-radius:999px;overflow:hidden;background:var(--ed-track)}
+.cal-ws-bar-fill{display:block;height:100%;background:var(--ed-bar);border-radius:999px}
 .cal-ws-bar-fill.is-unattributed{background:var(--ed-ink-muted)}
-.cal-ws-unpriced{padding:1px 6px;border-radius:var(--ed-radius-pill);font-size:10.5px;background:var(--ed-warn-tint);color:var(--ed-warn);border:1px solid var(--ed-warn-border)}
-.cal-swarm-group{padding:8px 10px;border:1px solid var(--ed-border);border-radius:var(--ed-radius-sm);background:var(--ed-surface-well);display:flex;flex-direction:column;gap:6px}
+.cal-ws-unpriced{padding:1px 6px;border-radius:var(--ed-radius-pill);font-size:10.5px;background:var(--ed-warn-tint);color:var(--ed-warn-text);border:1px solid var(--ed-warn-border)}
+.cal-swarm-group{padding-block:8px;border-bottom:1px solid var(--ed-border);display:flex;flex-direction:column;gap:6px}
 .cal-swarm-member{padding:4px 8px;border-radius:var(--ed-radius-xs);background:var(--ed-surface);border:1px solid var(--ed-border)}
 .cal-swarm-member-id,.cal-swarm-group-head strong{overflow-wrap:anywhere;min-width:0}
 .cal-swarm-note,.cal-swarm-group summary{font-size:12px;color:var(--ed-ink-secondary)}

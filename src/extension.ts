@@ -176,8 +176,12 @@ import {
     DEFAULT_APP_SETTINGS,
     DurableState,
     StateBucket,
+    PANEL_APPEARANCE_KEYS,
+    isPanelAppearanceKey,
+    isPanelAppearanceValue,
     isUpdateAvailableForVersion,
     normalizeAppSettings,
+    panelAppearanceSettings,
     type AppSettings,
     type DurableStateCommitReceipt,
     type LastUpdateCheckRecord,
@@ -577,7 +581,7 @@ const promptCacheTtlTracker = new PromptCacheTtlTracker();
 let lastRecordedCacheTtlCallKey = '';
 let latestPromptCacheTtl: PromptCacheTtlEvaluation | null = null;
 let latestSpeedMetric: WeightedSpeedMetricSummary | null = null;
-const recoveryBriefTracker = new CompactionRecoveryBriefTracker();
+let recoveryBriefTracker = new CompactionRecoveryBriefTracker();
 let activeRecoveryBrief: CompactionRecoveryBrief | null = null;
 const diagnosticAliasMap = new DiagnosticAliasMap();
 let lastGmCallActivityMs = 0;
@@ -980,6 +984,8 @@ const VSCODE_TO_APP_SETTING_MAP: ReadonlyArray<{
     { vscodeKey: 'autoCheckUpdates', appKey: 'autoCheckUpdates' },
     { vscodeKey: 'showNativeHudBar', appKey: 'showNativeHudBar' },
     { vscodeKey: 'nativeHudAutoHideOnOverview', appKey: 'nativeHudAutoHideOnOverview' },
+    { vscodeKey: 'showPanelHoverTooltips', appKey: 'showPanelHoverTooltips' },
+    ...PANEL_APPEARANCE_KEYS.map(key => ({ vscodeKey: key, appKey: key })),
     { vscodeKey: 'languagePreference', appKey: 'languagePreference' },
     { vscodeKey: 'contextPctBasis', appKey: 'contextPctBasis' },
     { vscodeKey: 'speedMetricMode', appKey: 'speedMetricMode' },
@@ -1052,6 +1058,18 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
     const hasRawDiskObj = Boolean(rawDisk && typeof rawDisk === 'object' && !Array.isArray(rawDisk));
     const diskNormalized = durableState.getAppSettings();
     const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+    const configuredAppearance = panelAppearanceSettings(
+        Object.fromEntries(PANEL_APPEARANCE_KEYS.map(key => [key, cfg.get(key)])),
+    );
+    const appearance = panelAppearanceSettings(rawDisk, configuredAppearance);
+    if (initialLoad) {
+        // An existing v1 settings object may predate these keys. Import only non-default IDE choices.
+        const missing = PANEL_APPEARANCE_KEYS.filter(key =>
+            rawDisk?.[key] === undefined && appearance[key] !== DEFAULT_APP_SETTINGS[key]);
+        if (missing.length) {
+            void durableState.patchAppSettingsWithReceipt(Object.fromEntries(missing.map(key => [key, appearance[key]])));
+        }
+    }
 
     // Reconcile orchestratorPricingMode between appSettings and PricingStore
     const explicitDiskOrch = hasRawDiskObj ? rawDisk!.orchestratorPricingMode : undefined;
@@ -1097,17 +1115,22 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
 
     const nextSettings: AppSettings = {
         ...diskNormalized,
+        ...appearance,
         lockToMainAgent: resolvedLock,
         legacyLockMigrated: diskNormalized.legacyLockMigrated || migratedLock.needsMigrationPersist,
         orchestratorPricingMode: resolvedOrchMode,
         subscriptionPlan: nextPlan,
         showNativeHudBar: resolvedNativeHud,
         ideShowNativeHudBar: resolvedNativeHud,
+        showPanelHoverTooltips: typeof rawDisk?.showPanelHoverTooltips === 'boolean'
+            ? diskNormalized.showPanelHoverTooltips
+            : cfg.get<boolean>('showPanelHoverTooltips', true),
     };
 
     // On initial load when DurableState has no appSettings yet, seed from VS Code config
     if (initialLoad && !hasRawDiskObj) {
         const seeded = normalizeAppSettings({
+            ...appearance,
             pollingInterval: cfg.get<number>('pollingInterval', 5),
             quotaNotificationThreshold: cfg.get<number>('quotaNotificationThreshold', 20),
             showContext: cfg.get<boolean>('statusBar.showContext', true),
@@ -1132,6 +1155,7 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
             showNativeHudBar: cfg.get<boolean>('showNativeHudBar', false),
             ideShowNativeHudBar: cfg.get<boolean>('showNativeHudBar', false),
             nativeHudAutoHideOnOverview: cfg.get<boolean>('nativeHudAutoHideOnOverview', true),
+            showPanelHoverTooltips: cfg.get<boolean>('showPanelHoverTooltips', true),
             languagePreference: cfg.get<string>('languagePreference', 'auto'),
             contextPctBasis: cfg.get<string>('contextPctBasis', 'compaction'),
             speedMetricMode: cfg.get<string>('speedMetricMode', 'decode'),
@@ -1482,6 +1506,17 @@ export async function updateSharedAppSetting(
     let refreshObservation = false;
 
     switch (cleanKey) {
+        case 'themeMode':
+        case 'autoThemePair':
+        case 'a11yPatternOverlay':
+        case 'copyRegister':
+            if (!isPanelAppearanceValue(cleanKey, value)) {
+                return { ok: false, normalizedKey: cleanKey, error: `Invalid ${cleanKey}` };
+            }
+            Object.assign(patch, { [cleanKey]: value });
+            vscodeMirrorKey = cleanKey;
+            vscodeMirrorValue = value;
+            break;
         case 'appComposerRingEnabled':
         case 'appTopBarEnabled':
             if (typeof value !== 'boolean') {
@@ -1506,6 +1541,14 @@ export async function updateSharedAppSetting(
             patch.nativeHudAutoHideOnOverview = Boolean(value);
             vscodeMirrorKey = 'nativeHudAutoHideOnOverview';
             vscodeMirrorValue = patch.nativeHudAutoHideOnOverview;
+            break;
+        case 'showPanelHoverTooltips':
+            if (typeof value !== 'boolean') {
+                return { ok: false, normalizedKey: cleanKey, error: `Expected boolean for ${cleanKey}` };
+            }
+            patch.showPanelHoverTooltips = value;
+            vscodeMirrorKey = 'showPanelHoverTooltips';
+            vscodeMirrorValue = patch.showPanelHoverTooltips;
             break;
         case 'languagePreference': {
             if (!isLanguagePreference(value)) {
@@ -2309,6 +2352,12 @@ export async function importIdeSettingsBackup(rawJson: unknown): Promise<{
     if (typeof appPatch.showModelInternalId === 'boolean') {
         setShowModelShortId(appPatch.showModelInternalId);
     }
+    if (appliedKeys.some(isPanelAppearanceKey)) {
+        mirrorVscodeKeysFromAppSettings(
+            { ...sharedAppSettings, ...panelAppearanceSettings(prevSettings) },
+            sharedAppSettings, sharedSubscriptionPlan, sharedSubscriptionPlan,
+        );
+    }
     if (typeof appPatch.calendarRetentionDays === 'number' && dailyStore) {
         dailyStore.setMaxDays(appPatch.calendarRetentionDays);
     }
@@ -2427,6 +2476,7 @@ export function exportIdeRedactedDiagnostics(nowMs = Date.now()) {
             : null,
         quotaRunway: runwayRows,
         preferences: {
+            ...panelAppearanceSettings(sharedAppSettings),
             languagePreference: sharedAppSettings.languagePreference,
             displayCurrency: sharedAppSettings.displayCurrency,
             contextPctBasis: sharedAppSettings.contextPctBasis,
@@ -2434,6 +2484,7 @@ export function exportIdeRedactedDiagnostics(nowMs = Date.now()) {
             quotaWindowMode: sharedAppSettings.quotaWindowMode,
             quotaDirectionMode: sharedAppSettings.quotaDirectionMode,
             nativeHudAutoHideOnOverview: sharedAppSettings.nativeHudAutoHideOnOverview,
+            showPanelHoverTooltips: sharedAppSettings.showPanelHoverTooltips !== false,
             orchestratorPricingMode: sharedAppSettings.orchestratorPricingMode,
         },
     });
@@ -2442,6 +2493,7 @@ export function exportIdeRedactedDiagnostics(nowMs = Date.now()) {
 }
 
 function bindIdePanelHostBridge(): void {
+    const canReadHistory = () => !disposed && !resolveIdeBrainRootScope(getWorkspaceUris()).isRemoteHost;
     registerIdePanelHostBridge({
         removeAccountSnapshot,
         getBillingDaysMap,
@@ -2458,6 +2510,9 @@ function bindIdePanelHostBridge(): void {
         setSharedOrchestratorPricingMode,
         flushDurableState,
         syncDurableStateFromDisk: syncFromDurableStateIfChanged,
+        getRequestHistory: () => canReadHistory() ? durableState?.getRequestHistory() : undefined,
+        getHistorySource: () => canReadHistory() && durableState && monitorStore
+            ? { scope: monitorStore.scope, store: durableState } : undefined,
         getCachedCliUsageDays,
         checkIdeReleaseUpdates,
         getLastUpdateStatusView,
@@ -2486,7 +2541,7 @@ function bindIdePanelHostBridge(): void {
         importSettingsBackup: importIdeSettingsBackup,
         exportRedactedDiagnostics: exportIdeRedactedDiagnostics,
         getCurrentObservationMeta: () => ({
-            subjectCascadeId: lastPublishedObservation?.subjectCascadeId ?? currentUsage?.cascadeId ?? trackedCascadeId ?? null,
+            subjectCascadeId: lastPublishedObservation?.subjectCascadeId ?? panelCascadeId() ?? null,
             dataRevision: lastPublishedObservation?.dataRevision ?? dataRevision,
             rootCascadeId: lastPublishedObservation?.rootCascadeId ?? windowSelectionState.lockedRootId ?? null,
         }),
@@ -3192,6 +3247,7 @@ let isIdeAccountSwitchInProgress = false;
 let inFlightIdeAgyLaunchMeta: { launchAccount: string; lsGeneration: number } | null = null;
 
 function resolveIdeDisplayQuotaSummary(): UserQuotaSummary | null {
+    if (hasUnverifiedIdeBackendConfigs && currentAccountEmail) { return null; }
     if (lsQuotaSummaryAvailable && cachedQuotaSummary) {
         return cachedQuotaSummary;
     }
@@ -3763,9 +3819,14 @@ export async function unpinIdeQuotaCapBaseline(
     return task;
 }
 
+// Keep the tracking target for the next poll, but don't present it as live after an empty list.
+function panelCascadeId(): string | undefined {
+    return currentUsage?.cascadeId ?? (statusBar?.monitorStatus?.state === 'empty' ? undefined : trackedCascadeId ?? undefined);
+}
+
 function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
     const gmSummary = gmTracker.getUiSummary();
-    const activeId = currentUsage?.cascadeId ?? trackedCascadeId ?? undefined;
+    const activeId = panelCascadeId();
     const costs = computeLiveCostSnapshot(gmSummary, activeId);
     const workspaceUris = getWorkspaceUris();
     const workspaceUri = workspaceUris[0];
@@ -3877,7 +3938,7 @@ function triggerLiveAuxiliaryMetadataRefresh(
                 fetchOrchestratorSettings(ls, configs, signal),
                 fetchUserQuotaSummary(ls, signal),
             ]);
-            if (generation !== modelMetadataGeneration || disposed) { return; }
+            if (generation !== modelMetadataGeneration || disposed || (hasUnverifiedIdeBackendConfigs && currentAccountEmail)) { return; }
             let updated = false;
             const gotOrch = orchRes.status === 'fulfilled' && !!orchRes.value;
             const gotQuota = quotaRes.status === 'fulfilled' && !!quotaRes.value;
@@ -3965,6 +4026,14 @@ export function applyLiveModelStatus(
     },
 ): boolean {
     if (fullStatus.ok === false) { return false; }
+    if (!fullStatus.userInfo?.email?.trim() && currentAccountEmail) {
+        userInfoVerifiedGeneration = -1;
+        hasUnverifiedIdeBackendConfigs = true;
+        cachedQuotaSummary = null;
+        handlers.replaceConfigs([]);
+        statusBar?.setQuotaSummary(null);
+        return false;
+    }
     if (fullStatus.configs.length === 0 && !fullStatus.userInfo) {
         userInfoVerifiedGeneration = -1;
         return false;
@@ -4168,9 +4237,7 @@ function updateAccountSnapshot(
     const allResetTimes: string[] = [];
     for (const [, pool] of [...poolMap.entries()].sort((a, b) => comparePoolResetTimes(a[1].resetTime, b[1].resetTime))) {
         const resetTime = pool.resetTime;
-        const remainingPct = pool.hasUsage && pool.minFraction !== null
-            ? Math.round(pool.minFraction * 100)
-            : undefined;
+        const remainingPct = pool.minFraction === null ? undefined : pool.minFraction * 100;
         resetPools.push({ resetTime, modelLabels: pool.labels, modelIds: pool.modelIds, hasUsage: pool.hasUsage, remainingPercent: remainingPct });
         if (resetTime && !allResetTimes.includes(resetTime)) {
             allResetTimes.push(resetTime);
@@ -4316,6 +4383,22 @@ function handleAccountSwitchIfNeeded(newEmail: string): boolean {
     if (!newEmail) { return false; }
     if (currentAccountEmail && currentAccountEmail !== newEmail) {
         invalidateLiveModelMetadata();
+        currentUsage = null;
+        trackedCascadeId = null;
+        lastTrajectories = [];
+        allTrajectoryUsages = [];
+        lastSwarmTopology = null;
+        resetConversationReadings();
+        const dismissed = recoveryBriefTracker.exportDismissedKeys();
+        recoveryBriefTracker = new CompactionRecoveryBriefTracker();
+        recoveryBriefTracker.restoreDismissedKeys(dismissed);
+        lastKnownModel = '';
+        lastWeeklyQuotaRunways = {};
+        if (typeof statusBar !== 'undefined') {
+            statusBar.setPromptCacheTtl(null);
+            statusBar.setWeeklyQuotaRunways({});
+            statusBar.showInitializing();
+        }
         log(`Account switch detected: ${diagnosticAliasMap.aliasLabel(currentAccountEmail)} → ${diagnosticAliasMap.aliasLabel(newEmail)}`);
 
         // Before switching, check both accounts for expired pools that need archival.
@@ -4328,6 +4411,7 @@ function handleAccountSwitchIfNeeded(newEmail: string): boolean {
 
         currentAccountEmail = newEmail;
         gmTracker.setCurrentAccount(newEmail);
+        lastGMSummary = null;
         if (typeof statusBar !== 'undefined') {
             statusBar.setCredits(null);
             statusBar.setPlanName('', '');
@@ -5014,8 +5098,12 @@ export function activate(context: vscode.ExtensionContext): void {
                 log('Model internal ID display setting updated');
             }
 
-            // Mirror any affected shared setting to DurableState (guarded against self-triggered loop)
-            if (pendingConfigSyncCount === 0 && e.affectsConfiguration('antigravityContextMonitor')) {
+            // A display edit may arrive while another preference is being mirrored.
+            // A mirrored value already equals sharedAppSettings and is ignored below.
+            const mirroring = pendingConfigSyncCount > 0;
+            const affectsShared = (key: string) => (!mirroring || key === 'showPanelHoverTooltips' || isPanelAppearanceKey(key))
+                && e.affectsConfiguration(`antigravityContextMonitor.${key}`);
+            if (e.affectsConfiguration('antigravityContextMonitor')) {
                 const cfgNow = vscode.workspace.getConfiguration('antigravityContextMonitor');
                 const patch: Partial<AppSettings> = {};
                 let anyChanged = false;
@@ -5023,7 +5111,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 let retentionChanged = false;
 
                 for (const { vscodeKey, appKey } of VSCODE_TO_APP_SETTING_MAP) {
-                    if (!e.affectsConfiguration(`antigravityContextMonitor.${vscodeKey}`)) { continue; }
+                    if (!affectsShared(vscodeKey)) { continue; }
                     const rawVal = cfgNow.get(vscodeKey);
                     const normPatch = normalizeAppSettings({ ...sharedAppSettings, [appKey]: rawVal });
                     const normalizedVal = normPatch[appKey];
@@ -5035,7 +5123,7 @@ export function activate(context: vscode.ExtensionContext): void {
                     }
                 }
 
-                if (e.affectsConfiguration('antigravityContextMonitor.cdpOverlayFontSize')) {
+                if (affectsShared('cdpOverlayFontSize')) {
                     const nextFont = normalizeCdpOverlayFontSize(cfgNow.get<string>('cdpOverlayFontSize', 'normal'));
                     if (nextFont !== sharedCdpOverlayFontSize) {
                         sharedCdpOverlayFontSize = nextFont;
@@ -5045,7 +5133,7 @@ export function activate(context: vscode.ExtensionContext): void {
                         if (isMonitorPanelVisible()) { syncMonitorPanelSettings(); }
                     }
                 }
-                if (e.affectsConfiguration('antigravityContextMonitor.cdpOverlayHighContrast')) {
+                if (affectsShared('cdpOverlayHighContrast')) {
                     const nextHc = Boolean(cfgNow.get<boolean>('cdpOverlayHighContrast', false));
                     if (nextHc !== sharedCdpOverlayHighContrast) {
                         sharedCdpOverlayHighContrast = nextHc;
@@ -5057,7 +5145,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 }
 
                 let planChanged = false;
-                if (e.affectsConfiguration('antigravityContextMonitor.subscriptionPlan')) {
+                if (affectsShared('subscriptionPlan')) {
                     const nextPlan = inferIdeSubscriptionPlan(cfgNow.get<string>('subscriptionPlan', 'none'), patch.subscriptionMonthlyFee ?? sharedAppSettings.subscriptionMonthlyFee);
                     if (nextPlan !== sharedSubscriptionPlan) {
                         sharedSubscriptionPlan = nextPlan;
@@ -5272,6 +5360,8 @@ export async function deactivate(): Promise<void> {
 function applyDisplayPrefs(): void {
     const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
     const { statusBarShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
+    statusBar.setThemePreferences(panelAppearanceSettings(sharedAppSettings));
+    statusBar.setCopyRegister(sharedAppSettings.copyRegister);
     statusBar.setDisplayPrefs({
         showContext: cfg.get<boolean>('statusBar.showContext', true),
         showQuota: cfg.get<boolean>('statusBar.showQuota', true),
@@ -5393,10 +5483,7 @@ function applyFullUserStatusIfOk(
         log(`GetUserStatus failed (${contextLabel})`);
         return false;
     }
-    userStatusStaleGuard.recordSuccess(fullStatus);
-    if (typeof statusBar !== 'undefined') {
-        statusBar.setStaleState(getCurrentStaleState());
-    }
+    const priorAccount = currentAccountEmail;
     if (applyLiveModelStatus(fullStatus)) {
         const catalog = JSON.stringify(fullStatus.configs.map(config => JSON.stringify([config.model, config.label])).sort());
         if (catalog !== loggedCatalog) {
@@ -5404,6 +5491,15 @@ function applyFullUserStatusIfOk(
             log(`Model catalog changed (${contextLabel}): ${fullStatus.configs.length} models`);
         }
     }
+    if (hasUnverifiedIdeBackendConfigs && currentAccountEmail) {
+        userStatusStaleGuard.recordFailure('Account not verified');
+        statusBar.setStaleState(getCurrentStaleState());
+        statusBar.refreshFromConfig();
+        if (isMonitorPanelVisible()) { updateMonitorPanel(makePanelPayload()); }
+        return false;
+    }
+    userStatusStaleGuard.recordSuccess(fullStatus);
+    statusBar.setStaleState(getCurrentStaleState());
     if (fullStatus.userInfo) {
         cachedUserInfo = fullStatus.userInfo;
         updateStatusBarCredits(fullStatus.userInfo);
@@ -5416,6 +5512,9 @@ function applyFullUserStatusIfOk(
         const plan = JSON.stringify([fullStatus.userInfo.planName, fullStatus.userInfo.userTierName]);
         if (plan !== loggedPlan) { loggedPlan = plan; log(`User plan changed (${contextLabel})`); }
         updateAccountSnapshot(fullStatus.userInfo, fullStatus.configs);
+    }
+    if (priorAccount && currentAccountEmail !== priorAccount && isMonitorPanelVisible()) {
+        updateMonitorPanel(makePanelPayload());
     }
     triggerLiveAuxiliaryMetadataRefresh(lsForAux, cachedModelConfigs, modelMetadataGeneration, abortController.signal);
     return true;
@@ -5484,9 +5583,15 @@ function switchIdeWorkspace(uris: readonly string[]): void {
     lastTrajectories = [];
     trackedCascadeId = lockedMainCascadeId = null;
     trackedCascadeSinceMs = undefined;
+    windowSelectionState = createWindowSelectionState({ windowId, backendEpoch, lockToMainAgent });
+    resetConversationReadings();
+    statusBar.showInitializing();
+    if (isMonitorPanelVisible()) { updateMonitorPanel(makePanelPayload()); }
+}
+
+function resetConversationReadings(): void {
     firstPollDone = false;
     lastActiveUsageReadAt = 0;
-    windowSelectionState = createWindowSelectionState({ windowId, backendEpoch, lockToMainAgent });
     previousStepCounts.clear();
     previousTrajectoryIds.clear();
     previousContextObservations.clear();
@@ -5499,8 +5604,6 @@ function switchIdeWorkspace(uris: readonly string[]): void {
     latestPromptCacheTtl = null;
     lastRecordedCacheTtlCallKey = '';
     promptCacheTtlTracker.reset();
-    statusBar.showInitializing();
-    if (isMonitorPanelVisible()) { updateMonitorPanel(makePanelPayload()); }
 }
 
 async function runContextPoll(isManualRefresh: boolean): Promise<void> {
@@ -5636,7 +5739,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
             if (stale()) { return; }
             await refreshStatus(lsInfo, 'periodic');
         }
-        if (stale()) { return; }
+        if (stale() || (hasUnverifiedIdeBackendConfigs && currentAccountEmail)) { return; }
 
         // Dynamically override context limits once per LS connection, with BOUNDED retry on failure.
         if (lsInfo && !hasSyncedCheckpointer && !isSyncingCheckpointer
@@ -5685,7 +5788,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
             resetBackoff();
             // Verify fullStatus.ok === true on RPC-failure rediscovery path
             await refreshStatus(lsInfo, 'rediscovery');
-            if (stale()) { return; }
+            if (stale() || (hasUnverifiedIdeBackendConfigs && currentAccountEmail)) { return; }
             const listed = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, signal);
             if (!listed || stale()) { return; }
             trajectories = listed;
@@ -5699,6 +5802,11 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         if (trajectories.length === 0) {
             const noConvLimit = getContextLimit(lastKnownModel);
             const noConvLimitStr = formatContextLimit(noConvLimit);
+            lastPublishedObservation = null;
+            latestPromptCacheTtl = null;
+            activeRecoveryBrief = null;
+            statusBar.setPublishedObservation(null);
+            statusBar.setPromptCacheTtl(null);
             syncStatusBarTelemetry(false, null);
             statusBar.showNoConversation(noConvLimitStr, lastKnownModel);
             currentUsage = null;
@@ -5737,7 +5845,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         stalenessConfirmedIdle = false;
                         // Verify fullStatus.ok === true on staleness rediscovery path
                         await refreshStatus(lsInfo, 'staleness_rediscovery');
-                        if (stale()) { return; }
+                        if (stale() || (hasUnverifiedIdeBackendConfigs && currentAccountEmail)) { return; }
                         const listed = await fetchAllTrajectoriesViaPollCache(pollCache, lsInfo, signal);
                         if (!listed || stale()) { return; }
                         trajectories = listed;

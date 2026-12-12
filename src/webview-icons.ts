@@ -1,40 +1,49 @@
-// ─── WebView SVG Icons ────────────────────────────────────────────────────────
-// Inline SVG icons used across webview tab builders.
-// Uses `fill="currentColor"` for theme-aware coloring.
+// Decorative marks share a 16-unit grid. Keep fill on the path because some
+// host and toolbar rules set fill on the outer SVG.
+function icon(path: string, size = 14, className = 'icon'): string {
+    return `<svg class="${className}" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="${path}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+const clock = icon('M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM8 4v4l3 1.5');
+const chat = icon('M2 2.5h12v9H8l-3.5 2.7v-2.7H2ZM5 6h6M5 8.5h3');
+const lens = 'M11.5 6.5a5 5 0 1 1-10 0 5 5 0 0 1 10 0ZM10 10l4.5 4.5';
+const lockBody = 'M3 7h10v7H3ZM8 10v1';
 
 export const ICON = {
-    chart: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M0 0h1v15h15v1H0zm14.817 3.113a.5.5 0 0 1 .07.704l-4.5 5.5a.5.5 0 0 1-.74.037L7.06 6.767l-3.656 5.027a.5.5 0 0 1-.808-.588l4-5.5a.5.5 0 0 1 .758-.06l2.609 2.61 4.15-5.073a.5.5 0 0 1 .704-.07"/></svg>',
-    clock: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71z"/><path fill="currentColor" d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0"/></svg>',
-    chat: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M14 1a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H4.414A2 2 0 0 0 3 11.586l-2 2V2a1 1 0 0 1 1-1zM2 0a2 2 0 0 0-2 2v12.793a.5.5 0 0 0 .854.353l2.853-2.853A1 1 0 0 1 4.414 12H14a2 2 0 0 0 2-2V2a2 2 0 0 0-2-2z"/></svg>',
-    compress: '<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 13.5V9.5H2M6 9.5l-4 4M10 2.5v4h4M10 6.5l4-4"/></svg>',
-    refresh: '<svg viewBox="0 0 16 16" width="14" height="14"><path fill="currentColor" d="M11.534 7h3.932a.25.25 0 0 1 .192.41l-1.966 2.36a.25.25 0 0 1-.384 0l-1.966-2.36a.25.25 0 0 1 .192-.41m-11 2H4.466a.25.25 0 0 0 .192-.41L2.692 6.23a.25.25 0 0 0-.384 0L.342 8.59A.25.25 0 0 0 .534 9"/><path fill="currentColor" d="M8 3c-1.552 0-2.94.707-3.857 1.818a.5.5 0 1 1-.771-.636A6.002 6.002 0 0 1 13.917 7H12.9A5 5 0 0 0 8 3M3.1 9a5.002 5.002 0 0 0 8.757 2.182.5.5 0 1 1 .771.636A6.002 6.002 0 0 1 2.083 9z"/></svg>',
-    bolt: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M5.52.359A.5.5 0 0 1 6 0h4a.5.5 0 0 1 .474.658L8.694 6H12.5a.5.5 0 0 1 .395.807l-7 9a.5.5 0 0 1-.873-.454L6.823 9H3.5a.5.5 0 0 1-.48-.641z"/></svg>',
-    user: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M8 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6m2-3a2 2 0 1 1-4 0 2 2 0 0 1 4 0m4 8c0 1-1 1-1 1H3s-1 0-1-1 1-4 6-4 6 3 6 4m-1-.004c-.001-.246-.154-.986-.832-1.664C11.516 10.68 10.289 10 8 10s-3.516.68-4.168 1.332c-.678.678-.83 1.418-.832 1.664z"/></svg>',
-    image: '<svg class="icon" viewBox="0 0 16 16" width="10" height="10"><path fill="currentColor" d="M6.002 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/><path fill="currentColor" d="M2.002 1a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm12 1a1 1 0 0 1 1 1v6.5l-3.777-1.947a.5.5 0 0 0-.577.093l-3.71 3.71-2.66-1.772a.5.5 0 0 0-.63.062L1.002 12V3a1 1 0 0 1 1-1z"/></svg>',
-    shield: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M5.338 1.59a61 61 0 0 0-2.837.856.48.48 0 0 0-.328.39c-.554 4.157.726 7.19 2.253 9.188a10.7 10.7 0 0 0 2.287 2.233c.346.244.652.42.893.533q.18.085.293.118a1 1 0 0 0 .101.025 1 1 0 0 0 .1-.025q.114-.034.294-.118c.24-.113.547-.29.893-.533a10.7 10.7 0 0 0 2.287-2.233c1.527-1.997 2.807-5.031 2.253-9.188a.48.48 0 0 0-.328-.39c-.651-.213-1.75-.56-2.837-.855C9.552 1.29 8.531 1.067 8 1.067c-.53 0-1.552.223-2.662.524zM5.072.56C6.157.265 7.31 0 8 0s1.843.265 2.928.56c1.11.3 2.229.655 2.887.87a1.54 1.54 0 0 1 1.044 1.262c.596 4.477-.787 7.795-2.465 9.99a11.8 11.8 0 0 1-2.517 2.453 7 7 0 0 1-1.048.625 2.5 2.5 0 0 1-.444.2 1 1 0 0 1-.385.063 1 1 0 0 1-.385-.063 2.5 2.5 0 0 1-.444-.2 7 7 0 0 1-1.048-.625 11.8 11.8 0 0 1-2.517-2.453C1.928 10.487.545 7.169 1.141 2.692A1.54 1.54 0 0 1 2.185 1.43 63 63 0 0 1 5.072.56"/></svg>',
-    git: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M15.698 7.287 8.712.302a1.03 1.03 0 0 0-1.457 0l-1.45 1.45 1.84 1.84a1.223 1.223 0 0 1 1.55 1.56l1.773 1.774a1.224 1.224 0 1 1-.733.693l-1.654-1.654v4.353a1.226 1.226 0 1 1-1.008-.036V5.889a1.226 1.226 0 0 1-.666-1.608L5.093 2.465l-4.79 4.79a1.03 1.03 0 0 0 0 1.457l6.986 6.986a1.03 1.03 0 0 0 1.457 0l6.953-6.953a1.031 1.031 0 0 0 0-1.457"/></svg>',
-    branch: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M11.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5m-2.25.75a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.5 2.5 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25M4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5M3.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0"/></svg>',
-    star: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M3.612 15.443c-.386.198-.824-.149-.746-.592l.83-4.73L.173 6.765c-.329-.314-.158-.888.283-.95l4.898-.696L7.538.792c.197-.39.73-.39.927 0l2.184 4.327 4.898.696c.441.062.612.636.282.95l-3.522 3.356.83 4.73c.078.443-.36.79-.746.592L8 13.187l-4.389 2.256z"/></svg>',
-    copy: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M4 1.5H3a2 2 0 0 0-2 2V14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V3.5a2 2 0 0 0-2-2h-1v1h1a1 1 0 0 1 1 1V14a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1h1z"/><path fill="currentColor" d="M9.5 1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5zm-3-1A1.5 1.5 0 0 0 5 1.5v1A1.5 1.5 0 0 0 6.5 4h3A1.5 1.5 0 0 0 11 2.5v-1A1.5 1.5 0 0 0 9.5 0z"/></svg>',
-    database: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M8 1C4.686 1 2 1.895 2 3v10c0 1.105 2.686 2 6 2s6-.895 6-2V3c0-1.105-2.686-2-6-2m0 1c3.105 0 5 .79 5 1s-1.895 1-5 1-5-.79-5-1 1.895-1 5-1m0 11c-3.105 0-5-.79-5-1V9.98C4.118 10.618 5.892 11 8 11s3.882-.382 5-1.02V12c0 .21-1.895 1-5 1m0-4c-3.105 0-5-.79-5-1V5.98C4.118 6.618 5.892 7 8 7s3.882-.382 5-1.02V8c0 .21-1.895 1-5 1"/></svg>',
-    file: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M4.75 1A1.75 1.75 0 0 0 3 2.75v10.5C3 14.216 3.784 15 4.75 15h6.5A1.75 1.75 0 0 0 13 13.25V5.56a1.75 1.75 0 0 0-.513-1.237L9.677 1.513A1.75 1.75 0 0 0 8.44 1zM9 2.06c.155.037.3.116.414.232l2.293 2.293c.116.115.195.259.232.414H9.75A.75.75 0 0 1 9 4.25z"/></svg>',
-    folder: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M1.75 2A1.75 1.75 0 0 0 0 3.75v8.5C0 13.216.784 14 1.75 14h12.5A1.75 1.75 0 0 0 16 12.25v-6.5A1.75 1.75 0 0 0 14.25 4H7.915a.75.75 0 0 1-.53-.22L6.28 2.72A1.75 1.75 0 0 0 5.043 2z"/></svg>',
-    timeline: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71z"/><path fill="currentColor" d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0"/></svg>',
-    trash: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5m2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5m3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0z"/><path fill="currentColor" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H5.5l1-1h3l1 1h2.5a1 1 0 0 1 1 1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4zM2.5 3h11V2h-11z"/></svg>',
-    zoom: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/><path fill="currentColor" d="M6 3a.5.5 0 0 1 .5.5V6H9a.5.5 0 0 1 0 1H6.5v2.5a.5.5 0 0 1-1 0V7H3a.5.5 0 0 1 0-1h2.5V3.5A.5.5 0 0 1 6 3"/></svg>',
-    search: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/></svg>',
-    externalLink: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M8.636 3.5a.5.5 0 0 0-.5-.5H1.5A1.5 1.5 0 0 0 0 4.5v10A1.5 1.5 0 0 0 1.5 16h10a1.5 1.5 0 0 0 1.5-1.5V7.864a.5.5 0 0 0-1 0V14.5a.5.5 0 0 1-.5.5h-10a.5.5 0 0 1-.5-.5v-10a.5.5 0 0 1 .5-.5h6.636a.5.5 0 0 0 .5-.5"/><path fill="currentColor" d="M16 .5a.5.5 0 0 0-.5-.5h-5a.5.5 0 0 0 0 1h3.793L6.146 9.146a.5.5 0 1 0 .708.708L15 1.707V5.5a.5.5 0 0 0 1 0z"/></svg>',
-    windows: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M2.5 4a.5.5 0 1 0 0-1 .5.5 0 0 0 0 1m2-.5a.5.5 0 1 1-1 0 .5.5 0 0 1 1 0m1 .5a.5.5 0 1 0 0-1 .5.5 0 0 0 0 1M1 2a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V3a1 1 0 0 0-1-1zm0 1h14v2H1zm0 3h14v7H1z"/></svg>',
-    heart: '<svg class="icon" viewBox="0 0 16 16"><path fill="currentColor" d="M8 14.25l-1.45-1.32C2.4 9.15 0 6.72 0 3.75 0 1.68 1.68 0 3.75 0 4.995 0 6.18.81 8 2.09 9.82.81 11.005 0 12.25 0 14.32 0 16 1.68 16 3.75c0 2.97-2.4 5.4-6.55 9.18L8 14.25z"/></svg>',
-    // v2.1 SANROKstudio 14px 1.4px-stroke linear 7-tab & utility icons
-    overview: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>',
-    requests: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12.5h12M4 9.5v-3M8 9.5v-6M12 9.5v-4.5"/></svg>',
-    sessions: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/></svg>',
-    context: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="1.5"/><path d="M8.5 2v12M2 8.5h6.5"/></svg>',
-    usage: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="12" height="10.5" rx="1.5"/><path d="M2 6.5h12M5.5 1.8v2.4M10.5 1.8v2.4"/></svg>',
-    quotas: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 11.5a5.5 5.5 0 1 1 11 0"/><path d="M8 8.5l2.8-2.8"/><circle cx="8" cy="9" r="1"/></svg>',
-    settings: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="var(--ed-surface, currentColor)"/><circle cx="10.5" cy="8" r="1.4" fill="var(--ed-surface, currentColor)"/><circle cx="6.5" cy="11.5" r="1.4" fill="var(--ed-surface, currentColor)"/></svg>',
-    about: '<svg class="icon tab-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.8"/><circle cx="8" cy="4.8" r="0.6" fill="currentColor" stroke="none"/></svg>',
-    help: '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M6.4 6.2a1.6 1.6 0 1 1 2.5 1.3c-.6.4-.9.8-.9 1.5"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/></svg>',
-    lock: '<svg class="icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.2 7V4.8a2.8 2.8 0 0 1 5.6 0V7"/></svg>',
+    chart: icon('M2 2v12h12M5 10V8M9 10V4M13 10V6'),
+    clock,
+    chat,
+    compress: icon('M2 2l4 4M2 6h4V2m8 12-4-4m0 4v-4h4M14 2l-4 4m0-4v4h4M2 14l4-4m0 4v-4H2'),
+    refresh: icon('M14 2v4h-4m4 0a6 6 0 1 0-.6 5'),
+    bolt: icon('M9.5 1 2.8 9H7l-.5 6 6.7-8H9Z'),
+    user: icon('M11 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM2.5 14a5.7 4.5 0 0 1 11 0'),
+    image: icon('M1.5 2.5h13v11h-13ZM2 12l4-5 3.5 4 2-2 3 3M11 5.5h.1', 10),
+    shield: icon('M8 1.3 2.5 3.4v4q0 4.5 5.5 7.3 5.5-2.8 5.5-7.3v-4ZM5.5 8l1.7 1.7 3.5-3.8'),
+    git: icon('M8 1 1 8l7 7 7-7ZM5 4l6 6M8 7v4'),
+    branch: icon('M4 5v6m0-1c0-4 8 0 8-5M6 3a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM14 3a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM6 13a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z'),
+    star: icon('M8 1.3l2 4.3 4.7.6-3.4 3.3.8 4.7L8 12l-4.1 2.2.8-4.7-3.4-3.3L6 5.6Z'),
+    copy: icon('M5.5 5.5h9v9h-9ZM2 10V2h8'),
+    database: icon('M2.5 4a5.5 2.5 0 1 0 11 0 5.5 2.5 0 1 0-11 0Zm0 0v8a5.5 2.5 0 0 0 11 0V4M2.5 8a5.5 2.5 0 0 0 11 0'),
+    file: icon('M3 1.5h6l4 4v9H3ZM9 2v4h4M6 9h4M6 11.5h3'),
+    folder: icon('M1.5 3h5l2 2h6v8.5h-13ZM2 7h12'),
+    timeline: clock,
+    trash: icon('M2 4h12M6 4V2h4v2M4 4l.5 10h7L12 4M7 7v4M9 7v4'),
+    zoom: icon(lens + 'M4 6.5h5M6.5 4v5'),
+    search: icon(lens),
+    externalLink: icon('M6 3H2v11h11v-4M9 2h5v5M14 2 7 9'),
+    windows: icon('M2 3l12-1.5v13L2 13ZM2 8h12M7 3v10'),
+    heart: icon('M8 14C6 12 1.5 9 1.5 5.5A3.5 3.5 0 0 1 8 3.7a3.5 3.5 0 0 1 6.5 1.8C14.5 9 10 12 8 14Z'),
+    overview: icon('M2 2h5v5H2ZM9 2h5v5H9ZM2 9h5v5H2ZM9 9h5v5H9Z'),
+    requests: icon('M2 12.5h12M4 9.5v-3M8 9.5v-6M12 9.5v-4.5'),
+    sessions: chat,
+    context: icon('M8 1.5a6.5 6.5 0 1 0 6.5 6.5H8ZM10.5 1.8a6.5 6.5 0 0 1 3.7 3.7h-3.7Z'),
+    usage: icon('M2 3h12v11H2ZM2 6.5h12M5 1.5v3m6-3v3'),
+    quotas: icon('M2 11.5a6 6 0 1 1 12 0M8 9l3-3M5 13h6'),
+    settings: icon('M2 4h2m3 0h7M2 8h7m3 0h2M2 12h3m3 0h6M4 2.5h3v3H4ZM9 6.5h3v3H9ZM5 10.5h3v3H5Z'),
+    about: icon('M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM8 7.5v4M8 4.5v.2'),
+    help: icon('M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM6 6a2 2 0 1 1 3 1.7Q8 8.2 8 9.3M8 11.5v.1'),
+    lock: icon(lockBody + 'M5 7V5a3 3 0 0 1 6 0v2'),
+    unlock: icon(lockBody + 'M5 7V5a3 3 0 0 1 5.6-1.5'),
+    close: icon('M4 4l8 8m0-8-8 8'),
+    chevron: icon('M4 6l4 4 4-4', 12, 'native-hud-toggle-chevron'),
 } as const;

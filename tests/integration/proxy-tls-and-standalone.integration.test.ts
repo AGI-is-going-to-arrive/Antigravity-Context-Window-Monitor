@@ -491,6 +491,17 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
             });
             expect(replayRes.status).toBe(401);
 
+            // The first authenticated snapshot wakes the poller. Wait for its
+            // first result before capturing the ETag for the unchanged snapshot.
+            await vi.waitFor(async () => {
+                const warm = await fetch(`${url}/api/snapshot`, {
+                    headers: { Authorization: `Bearer ${pairJson.sessionToken}` },
+                });
+                expect(warm.status).toBe(200);
+                const { snapshot } = await warm.json() as { snapshot: { meta: { pollCount: number } } };
+                expect(snapshot.meta.pollCount).toBeGreaterThan(0);
+            }, { timeout: 3_000, interval: 25 });
+
             const authSnap1 = await fetch(`${url}/api/snapshot`, {
                 headers: { Authorization: `Bearer ${pairJson.sessionToken}` },
             });

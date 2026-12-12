@@ -1141,6 +1141,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
                 calendarOptions: { sourceFilter: 'app' },
             });
             expect(tabsApp.calendar).toContain('data-swarm-group-cost="true"');
+            expect(tabsApp.calendar.includes('root-live')).toBe(false);
 
             const html = buildMonitorDocumentHtml(baseDocParams);
             expect(html).toContain('CA$');
@@ -1204,6 +1205,9 @@ describe('[wave2-ui-ux-and-audit]', () => {
             const ideTabs = buildMonitorTabsPayload({ ...baseParams, calendarOptions: { sourceFilter: 'all' } });
             expect(ideTabs.calendar).toContain('id="calSwarmGroupCost"');
             expect(ideTabs.calendar).toContain('data-swarm-group-cost="true"');
+            expect(ideTabs.calendar).toContain('data-swarm-group-total="0.5"');
+            expect(ideTabs.calendar).toContain('data-swarm-direct-cost="0.4"');
+            expect(/root-live|worker-1/.test(ideTabs.calendar)).toBe(false);
 
             const ideFiltered = buildMonitorTabsPayload({ ...baseParams, calendarOptions: { sourceFilter: 'ide' } });
             expect(ideFiltered.calendar).toContain('id="calSwarmGroupCost"');
@@ -1218,7 +1222,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
 
             const script = getHostBridgeScript({ autoPoll: false });
             const inlineProps: Record<string, string> = {};
-            const bodyAttrs: Record<string, string> = {};
+            const bodyAttrs: Record<string, string> = { 'html:data-theme': 'dark' };
             const winListeners: Record<string, Array<(ev: any) => void>> = {};
             const parentWin = { __isParent: true };
             let osLight = false;
@@ -1271,6 +1275,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
 
             // 1. /preload.js body #fafafa resolves light even if computed --vscode-editor-background is #0D1014
             expect(bodyAttrs['data-acm-theme']).toBe('light');
+            expect(bodyAttrs['data-acm-host-theme']).toBe('light');
 
             // 2. Dark cssVariables switches to dark, then kind-only light theme-change clears stale dark --background and switches to light
             for (const fn of winListeners.message || []) {
@@ -1295,6 +1300,17 @@ describe('[wave2-ui-ux-and-audit]', () => {
                 fn({ source: parentWin, origin: 'plugin://antigravity-context-monitor', data: { type: 'theme-change', payload: { theme: 'hc', cssVariables: { '--background': '#000000' } } } });
             }
             expect(bodyAttrs['data-acm-theme']).toBe('hc');
+            for (const mode of ['paper', 'ink', 'auto']) {
+                bodyAttrs['data-theme-mode'] = mode;
+                bodyAttrs['data-acm-theme'] = mode === 'auto' ? 'ink' : mode;
+                for (const theme of ['hc-light', 'hc', 'light', 'dark']) {
+                    for (const fn of winListeners.message || []) {
+                        fn({ source: parentWin, origin: 'plugin://antigravity-context-monitor', data: { type: 'theme-change', theme } });
+                    }
+                    expect(bodyAttrs['data-acm-host-theme']).toBe(theme);
+                    expect(bodyAttrs['data-acm-theme']).toBe(mode === 'auto' ? 'ink' : mode);
+                }
+            }
         });
 
         it('R2-P1-2: failed privacy re-mask keeps privacyChangePending blocking unmasked GETs and guards delayed error overwrite + non-active tabs', async () => {
@@ -1430,12 +1446,18 @@ describe('[wave2-ui-ux-and-audit]', () => {
             expect(saveBtn.disabled).toBe(true);
         });
 
-        it('R2-P1-13 + R2-P2-3/4/5/6: .action-btn[hidden], IDE acm:snapshot nonce gate, 320px 6-tab wrap, standalone onboarding CTA & non-optimistic dismiss, and Pricing currency tooltip', async () => {
+        it('R2-P1-13 + R2-P2-3/4/5/6: .action-btn[hidden], IDE acm:snapshot nonce gate, 320/360px 7-tab navigation, standalone onboarding CTA & non-optimistic dismiss, and Pricing currency tooltip', async () => {
             // R2-P1-13: .action-btn[hidden]
             expect(getStyles()).toContain('.action-btn[hidden] { display: none !important; }');
 
-            // R2-P2-4: 320px 6-tab 2-line wrap CSS
-            expect(getEditorialStyles()).toMatch(/@media\s*\(max-width:\s*360px\)[\s\S]*-webkit-line-clamp:\s*2/);
+            // R2-P2-4: The 320/360px pane keeps seven clickable tabs on one row.
+            // Full labels supply accessible names while only the compact text is painted.
+            const styles = getStyles();
+            expect(styles).toMatch(/\.tab-bar\s*\{[^}]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/);
+            const narrow = styles.slice(styles.indexOf('@media (max-width: 760px)'), styles.indexOf('@media (max-width: 680px)'));
+            expect(narrow).toMatch(/\.tab-btn\s*\{[^}]*min-height:\s*40px/);
+            expect(narrow).toMatch(/\.tab-label-wide\s*\{[^}]*clip-path:\s*inset\(50%\)/);
+            expect(narrow).toMatch(/\.tab-label-short\s*\{[^}]*display:\s*block[^}]*white-space:\s*nowrap/);
 
             // R2-P2-3: IDE acm:snapshot requires matching per-panel host nonce
             const ideEnv = createWave2Vm({ ideHostNonce: 'ide-secret-99', simulateVscodeParent: true });

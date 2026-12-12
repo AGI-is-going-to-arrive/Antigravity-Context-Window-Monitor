@@ -535,73 +535,79 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(weeklyEst.latestRemainingFraction).toBeCloseTo(0.65, 2);
 
         // StatusBarManager projections: default 5h/remaining -> 7d/used + E2E speed + weekly at_risk
-        const sb = new StatusBarManager();
-        sb.setDisplayPrefs({ showSpeed: true });
-        sb.setModelConfigs(makeFixtureModels(0.8));
-        sb.setQuotaSummary(makeFixtureQuotaSummary(0.8, 0.45));
-        sb.setTelemetry(makeFixtureGmSummary(), 'cascade-main-1111');
-        sb.update(makeFixtureUsage());
-        expect(vscodeState.statusBarItem.text).toContain('$(layers) 80%');
-        expect((vscodeState.statusBarItem.tooltip as { value: string }).value).toContain('Quota remaining');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.setSystemTime(clockMs);
+            const sb = new StatusBarManager();
+            sb.setDisplayPrefs({ showSpeed: true });
+            sb.setModelConfigs(makeFixtureModels(0.8));
+            sb.setQuotaSummary(makeFixtureQuotaSummary(0.8, 0.45));
+            sb.setTelemetry(makeFixtureGmSummary(), 'cascade-main-1111');
+            sb.update(makeFixtureUsage());
+            expect(vscodeState.statusBarItem.text).toContain('$(layers) 80%');
+            expect((vscodeState.statusBarItem.tooltip as { value: string }).value).toContain('Quota remaining');
 
-        sb.setQuotaDisplayModes({
-            quotaWindowMode: '7d',
-            quotaDirectionMode: 'used',
-            speedMetricMode: 'e2e',
-        });
-        sb.setWeeklyQuotaRunways({
-            gemini: {
-                account: 'alice.secret@example.com',
-                pool: 'gemini',
-                window: '7d',
-                resetEpoch: 0,
-                status: 'at_risk',
-                burnRatePctPerActiveHour: 5,
-                avgActiveHoursPerDay: 4,
-                projectedDailyBurnPct: 20,
-                estRemainingActiveHours: 9,
-                estExhaustMs: 36 * 3_600_000,
-                timeToResetMs: 96 * 3_600_000,
-                latestRemainingFraction: 0.45,
-                coverage: {
-                    activeHours: 4,
-                    activeHourBuckets: 4,
-                    activeDays: 2,
-                    observedSpanHours: 30,
-                    minActiveHours: 2,
-                    minActiveDays: 2,
-                    minSpanHours: 24,
-                    meetsThreshold: true,
+            sb.setQuotaDisplayModes({
+                quotaWindowMode: '7d',
+                quotaDirectionMode: 'used',
+                speedMetricMode: 'e2e',
+            });
+            sb.setWeeklyQuotaRunways({
+                gemini: {
+                    account: 'alice.secret@example.com',
+                    pool: 'gemini',
+                    window: '7d',
+                    resetEpoch: 0,
+                    status: 'at_risk',
+                    burnRatePctPerActiveHour: 5,
+                    avgActiveHoursPerDay: 4,
+                    projectedDailyBurnPct: 20,
+                    estRemainingActiveHours: 9,
+                    estExhaustMs: 36 * 3_600_000,
+                    timeToResetMs: 96 * 3_600_000,
+                    latestRemainingFraction: 0.45,
+                    coverage: {
+                        activeHours: 4,
+                        activeHourBuckets: 4,
+                        activeDays: 2,
+                        observedSpanHours: 30,
+                        minActiveHours: 2,
+                        minActiveDays: 2,
+                        minSpanHours: 24,
+                        meetsThreshold: true,
+                    },
+                    dailySummaries: [],
+                    offlineGapCount: 0,
+                    fractionalResetCount: 0,
+                    epochsConsidered: 1,
                 },
-                dailySummaries: [],
-                offlineGapCount: 0,
-                fractionalResetCount: 0,
-                epochsConsidered: 1,
-            },
-        });
-        sb.setPromptCacheTtl({
-            key: { account: 'a', backend: 'b', conversation: 'c', model: 'm', branch: 'main' },
-            compositeKey: 'a|b|c|m|main',
-            ttlEstimateState: 'cooling',
-            measuredCacheState: 'warm',
-            idleSeconds: 210,
-            remainingTtlSeconds: 90,
-            warnSeconds: 180,
-            expireSeconds: 300,
-            clockAnomaly: 'none',
-            possibleCauses: [],
-            measuredCacheHitRate: 0.85,
-            isHeuristic: true,
-        });
-        sb.update(makeFixtureUsage());
-        expect(vscodeState.statusBarItem.text).toContain('$(layers) Weekly quota used 55%');
-        expect(vscodeState.statusBarItem.text).toContain('E2E');
-        const tipVal = (vscodeState.statusBarItem.tooltip as { value: string }).value;
-        expect(tipVal).toContain('Quota used');
-        expect(tipVal).toContain('Speed (E2E) / TTFT');
-        expect(tipVal).toContain('model-call E2E 2/2');
-        expect(tipVal).toContain('5m TTL cooling');
-        sb.dispose();
+            });
+            sb.setPromptCacheTtl({
+                key: { account: 'a', backend: 'b', conversation: 'c', model: 'm', branch: 'main' },
+                compositeKey: 'a|b|c|m|main',
+                ttlEstimateState: 'cooling',
+                measuredCacheState: 'warm',
+                idleSeconds: 210,
+                remainingTtlSeconds: 90,
+                warnSeconds: 180,
+                expireSeconds: 300,
+                clockAnomaly: 'none',
+                possibleCauses: [],
+                measuredCacheHitRate: 0.85,
+                isHeuristic: true,
+            });
+            sb.update(makeFixtureUsage());
+            expect(vscodeState.statusBarItem.text).toContain('$(layers) Weekly quota used 55%');
+            expect(vscodeState.statusBarItem.text).toContain('E2E');
+            const tipVal = (vscodeState.statusBarItem.tooltip as { value: string }).value;
+            expect(tipVal).toContain('Quota used');
+            expect(tipVal).toContain('Speed (E2E) / TTFT');
+            expect(tipVal).toContain('model-call E2E 2/2');
+            expect(tipVal).toContain('5m TTL cooling');
+            sb.dispose();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('4. App Sidecar: Prompt Cache 5m TTL, Decode vs E2E speed, CDP enrichment, per-view language (incl. both), split HUD', async () => {

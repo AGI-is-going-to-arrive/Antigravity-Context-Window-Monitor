@@ -76,7 +76,8 @@ import {
     type StatusBarHoverSvgBundle,
     type StatusBarThemeOptions,
 } from './core/statusbar-svg';
-import { groupModelQuotas, type ModelQuotaGroup } from './model-quota';
+import type { ModelQuotaGroup } from './model-quota';
+import { quotaGroupAt } from './webview-profile-tab';
 import { formatResetCountdownFromMs } from './reset-time';
 import { getDaysUntilBillingDay } from './billing-day';
 import {
@@ -123,9 +124,10 @@ import {
     monitorBackendMessage,
     monitorStatusLabel,
     MONITOR_COMMAND,
-    quotaPercentage,
     quotaResetLabel,
     resetCountdown,
+    resolveShortQuotaWindow,
+    selectMonitorQuotaGroups,
     usableCount,
     type MonitorState,
     type MonitorStatus,
@@ -137,6 +139,7 @@ import {
     type MonitorStaleState,
 } from './webview-overview-tab';
 import {
+    formatQuotaLevelPercent,
     projectQuotaDisplay,
     type QuotaDirectionMode,
     type QuotaRunwayEstimate,
@@ -351,6 +354,29 @@ function validQuotaFraction(value: number | null | undefined): number | null {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
         ? value
         : null;
+}
+
+// A model-list sample is a legacy short-window reading only when neither
+// dedicated window exists. Never borrow the picker's reset for a reported window.
+function statusBarWindows(group: ModelQuotaGroup | undefined, nowMs: number, picker?: ModelConfig) {
+    const legacy = !group?.fiveHourQuota && !group?.weeklyQuota;
+    const reading = (fraction: number | null | undefined, reset?: string | null) => {
+        const resetTimeMs = validResetTimestamp(reset);
+        return {
+            remainingFraction: resetTimeMs !== null && resetTimeMs <= nowMs ? null : validQuotaFraction(fraction),
+            resetTimeMs,
+        };
+    };
+    const window = group && resolveShortQuotaWindow(group);
+    const picked = legacy ? picker?.quotaInfo : undefined;
+    const short = reading(validQuotaFraction(picked?.remainingFraction) ?? window?.remainingFraction,
+        picked?.resetTime || window?.resetTime);
+    const week = reading(group?.weeklyQuota?.remainingFraction, group?.weeklyQuota?.resetTime);
+    return { short, week, legacy };
+}
+
+function quotaLabel(fraction: number | null, used: boolean): string {
+    return formatQuotaLevelPercent(fraction === null ? null : used ? 100 - fraction * 100 : fraction * 100, used);
 }
 
 function validResetTimestamp(iso: string | null | undefined): number | null {
@@ -1170,9 +1196,7 @@ export class StatusBarManager {
         if (typeof explicit === 'string' && explicit.trim()) {
             return explicit.trim();
         }
-        const proj = effectiveWindow === '7d'
-            ? (entry.weekly ?? entry.fiveHour)
-            : (entry.fiveHour ?? entry.weekly);
+        const proj = effectiveWindow === '7d' ? entry.weekly : entry.fiveHour;
         if (!proj || !proj.isEstimated) {
             return '';
         }
@@ -1388,56 +1412,37 @@ export class StatusBarManager {
         const canonicalPool = id ? getQuotaPoolKey(id) : undefined;
         const sharedPool = canonicalPool !== id && (canonicalPool === 'gemini' || canonicalPool === 'premium')
             ? canonicalPool : undefined;
-        const allGroups = (id || this.pinnedQuotaPool) ? this.selectQuotaGroupsWithWindows(id) : [];
+        const allGroups = (id || this.pinnedQuotaPool) ? this.selectQuotaGroupsWithWindows(id, nowMs) : [];
         const matchedGroup = this.pinnedQuotaPool
             ? (allGroups.find(group => group.pool === this.pinnedQuotaPool || group.key === this.pinnedQuotaPool) ?? allGroups[0])
             : (id
                 ? allGroups.find(group => sharedPool ? group.pool === sharedPool : group.readings.some(reading => reading.model === id))
                 : undefined);
-        const liveFiveHour = validQuotaFraction(matchedGroup?.fiveHourQuota?.remainingFraction);
-        const fallbackFiveHour = validQuotaFraction(config?.quotaInfo?.remainingFraction) ?? matchedGroup?.minimum ?? null;
-        const fallbackReset = config?.quotaInfo?.resetTime || (matchedGroup?.resetDiffers ? undefined : matchedGroup?.resetTime ?? undefined);
-        const projInput5h = liveFiveHour !== null
-            ? { remainingFraction: liveFiveHour, resetTimeMs: validResetTimestamp(matchedGroup?.fiveHourQuota?.resetTime) }
-            : (fallbackFiveHour !== null ? { remainingFraction: fallbackFiveHour, resetTimeMs: validResetTimestamp(fallbackReset) } : null);
-        const projInput7d = matchedGroup && validQuotaFraction(matchedGroup.weeklyQuota?.remainingFraction) !== null
-            ? {
-                remainingFraction: validQuotaFraction(matchedGroup.weeklyQuota?.remainingFraction)!,
-                resetTimeMs: validResetTimestamp(matchedGroup.weeklyQuota?.resetTime),
-            }
-            : null;
-        const quotaProj = (projInput5h || projInput7d)
-            ? projectQuotaDisplay({
-                windowMode: this.quotaWindowMode,
-                directionMode: this.quotaDirectionMode,
-                window5h: projInput5h,
-                window7d: projInput7d,
-                nowMs,
-            })
-            : null;
+        const { short, week } = statusBarWindows(matchedGroup, nowMs, this.pinnedQuotaPool ? undefined : config);
+        const quotaProj = projectQuotaDisplay({
+            windowMode: this.quotaWindowMode,
+            directionMode: this.quotaDirectionMode,
+            window5h: short,
+            window7d: week,
+            nowMs,
+        });
+        const selected = quotaProj.effectiveWindow === '7d' ? week : quotaProj.effectiveWindow === '5h' ? short : null;
+        const remFrac = selected?.remainingFraction ?? null;
 
-        if (this.displayPrefs.showQuota && quotaProj && quotaProj.displayPct !== null) {
-            const pctStr = `${Math.round(quotaProj.displayPct)}%`;
-            const remFrac = quotaProj.remainingPct !== null ? quotaProj.remainingPct / 100 : null;
+        if (this.displayPrefs.showQuota && remFrac !== null) {
+            const pctStr = quotaLabel(remFrac, this.quotaDirectionMode === 'used');
             const compactVal = this.isShowQuotaValueEnabled()
                 ? this.resolveCompactBarQuotaValue(matchedGroup, sharedPool ?? id, quotaProj.effectiveWindow, remFrac)
                 : '';
-            if (compactVal) {
-                quota = this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
-                    ? `$(layers) Q${pctStr}·${compactVal}`
-                    : `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} Q${pctStr}·${compactVal}`;
-            } else {
-                quota = this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
-                    ? `$(layers) ${pctStr}`
-                    : `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} ${pctStr}`;
-            }
+            const value = compactVal ? `Q${pctStr}·${compactVal}` : pctStr;
+            quota = this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
+                ? `$(layers) ${value} ${tBi('left', '剩余')}`
+                : `$(layers) ${tBi(quotaProj.metricLabelEn, quotaProj.metricLabelZh)} ${value}`;
         }
         if (this.displayPrefs.showResetCountdown && id) {
-            const weeklySelected = quotaProj?.effectiveWindow === '7d' || this.quotaWindowMode === '7d';
-            const targetResetIso = quotaProj?.resetTimeMs
-                ? new Date(quotaProj.resetTimeMs).toISOString()
-                : weeklySelected ? matchedGroup?.weeklyQuota?.resetTime ?? undefined : matchedGroup?.fiveHourQuota?.resetTime ?? fallbackReset;
-            const barKey = `bar:${sharedPool ?? id}`;
+            const resetTimeMs = selected?.resetTimeMs;
+            const targetResetIso = resetTimeMs ? new Date(resetTimeMs).toISOString() : undefined;
+            const barKey = `bar:${matchedGroup?.key ?? id}:${quotaProj.effectiveWindow}`;
             reset = this.formatResetCountdown(targetResetIso, nowMs, barKey);
             if (reset) { activeBarKeys.add(barKey); }
         }
@@ -1494,7 +1499,8 @@ export class StatusBarManager {
         const state = monitorStatusLabel(this.monitorStatus.state);
         const spoken = text.filter(part => part !== state)
             .map(part => part
-                .replace('$(layers)', () => tBi('Quota remaining', '剩余配额'))
+                .replace('$(layers)', () => this.quotaWindowMode === '5h' && this.quotaDirectionMode === 'remaining'
+                    ? tBi('5-hour quota', '5 小时配额') : '')
                 .replace('$(clock)', () => tBi('Reset in', '距离重置还有'))
                 .replace('$(zap)', () => tBi('AI credits', 'AI 积分'))
                 .replace('$(pulse)', () => tBi('Speed', '生成速度'))
@@ -1521,16 +1527,10 @@ export class StatusBarManager {
         }
     }
 
-    private selectQuotaGroupsWithWindows(currentModel: string | undefined): ModelQuotaGroup[] {
-        const id = currentModel ? resolveModelId(currentModel) || currentModel : '';
-        return groupModelQuotas(this.cachedConfigs, this.cachedQuotaSummary)
+    private selectQuotaGroupsWithWindows(currentModel: string | undefined, nowMs: number): ModelQuotaGroup[] {
+        return selectMonitorQuotaGroups(this.cachedConfigs, currentModel, this.cachedQuotaSummary)
             .filter(g => g.minimum !== null || g.resetTime || g.resetDiffers || g.fiveHourQuota || g.weeklyQuota)
-            .sort((a, b) => {
-                const active = (group: ModelQuotaGroup) => id !== '' && group.readings.some(reading => reading.model === id);
-                return Number(active(b)) - Number(active(a))
-                    || (a.minimum ?? Infinity) - (b.minimum ?? Infinity)
-                    || a.label.localeCompare(b.label);
-            });
+            .map(group => quotaGroupAt(group, nowMs));
     }
 
     /** Render the budgeted Markdown hover tooltip (<= 20 content lines, <= 3500 chars). */
@@ -1542,7 +1542,9 @@ export class StatusBarManager {
         const status = this.monitorStatus;
         const usage = this.lastRender.kind === 'update' ? this.lastRender.usage : null;
         const connected = status.state !== 'connecting' && status.state !== 'disconnected';
-        const groups = connected ? this.selectQuotaGroupsWithWindows(usage?.model) : [];
+        const currentModel = this.lastRender.kind === 'idle' || this.lastRender.kind === 'noConversation'
+            ? this.lastRender.modelId : usage?.model;
+        const groups = connected ? this.selectQuotaGroupsWithWindows(currentModel, nowMs) : [];
 
         const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
         const density = resolveConfiguredDensity(cfg.get<string>('statusBar.tooltipDensity', 'auto'));
@@ -1617,7 +1619,7 @@ export class StatusBarManager {
                     full,
                     nowMs,
                     lang,
-                    groups.length > 0 && svgBundle?.withinBudget ? svgBundle.quota.dataUri : undefined,
+                    groups.length > 0 && svgBundle?.withinBudget ? svgBundle.quota : undefined,
                 ),
             );
 
@@ -1700,27 +1702,21 @@ export class StatusBarManager {
         let elapsed7dPct: number | null = null;
 
         if (primaryGroup) {
-            const fiveHourValid = validQuotaFraction(primaryGroup.fiveHourQuota?.remainingFraction);
-            const fallbackMin = validQuotaFraction(primaryGroup.minimum);
-            const frac5h = fiveHourValid ?? fallbackMin;
-            rem5hPct = frac5h !== null ? frac5h * 100 : null;
-
-            const rawReset5h = validResetTimestamp(primaryGroup.fiveHourQuota?.resetTime)
-                ?? (!primaryGroup.resetDiffers ? validResetTimestamp(primaryGroup.resetTime) : null);
-            if (rawReset5h !== null && rawReset5h > nowMs) {
-                const stabKey = validResetTimestamp(primaryGroup.fiveHourQuota?.resetTime) !== null
-                    ? `5h:${primaryGroup.key}`
-                    : `fb:${primaryGroup.key}`;
+            const { short, week, legacy } = statusBarWindows(primaryGroup, nowMs);
+            rem5hPct = short.remainingFraction === null ? null : short.remainingFraction * 100;
+            const rawReset5h = short.resetTimeMs;
+            if (rem5hPct !== null && rawReset5h !== null && rawReset5h > nowMs) {
+                const stabKey = `${legacy ? 'fb' : '5h'}:${primaryGroup.key}`;
                 const stabilizedReset = this.stabilizeResetMinute(stabKey, rawReset5h);
                 const FIVE_HOUR_MS = 5 * 3_600_000;
                 const remMs = Math.max(0, Math.min(FIVE_HOUR_MS, stabilizedReset - alignedNow));
                 elapsed5hPct = ((FIVE_HOUR_MS - remMs) / FIVE_HOUR_MS) * 100;
             }
 
-            const weeklyValid = validQuotaFraction(primaryGroup.weeklyQuota?.remainingFraction);
+            const weeklyValid = week.remainingFraction;
             if (weeklyValid !== null) {
                 rem7dPct = weeklyValid * 100;
-                const rawReset7d = validResetTimestamp(primaryGroup.weeklyQuota?.resetTime);
+                const rawReset7d = week.resetTimeMs;
                 if (rawReset7d !== null && rawReset7d > nowMs) {
                     const stabilized7d = this.stabilizeResetMinute(`wk:${primaryGroup.key}`, rawReset7d);
                     const SEVEN_DAY_MS = 7 * 24 * 3_600_000;
@@ -2187,7 +2183,7 @@ export class StatusBarManager {
 
         const lines: string[] = [
             `| ${title} | ${t('telemetry.sessionCost')} | ${tBi('Today / Ratio', '今日 / 占比')} | ${tBi('Detail', '详情')} |`,
-            '| :--- | ---: | ---: | :--- |',
+            '|:---|---:|---:|:---|',
             ...rows,
         ];
 
@@ -2206,7 +2202,7 @@ export class StatusBarManager {
         full: boolean,
         nowMs: number,
         lang: Language = this.resolveActiveLanguage(),
-        quotaSvgDataUri?: string,
+        quotaSvg?: StatusBarHoverSvgBundle['quota'],
     ): HoverSection {
         const maxPools = getMaxQuotaRows(full ? 'full' : 'auto', mode);
         const shown = groups.slice(0, maxPools);
@@ -2250,13 +2246,31 @@ export class StatusBarManager {
             return '';
         };
 
+        const rows = shown.map(group => {
+            const windows = statusBarWindows(group, nowMs);
+            const active = projectQuotaDisplay({
+                windowMode: this.quotaWindowMode, directionMode: this.quotaDirectionMode,
+                window5h: windows.short, window7d: windows.week,
+            }).effectiveWindow;
+            const capEntry = this.findQuotaCapEntryForGroup(group, group.pool || group.key);
+            const activeProj = active === '7d' ? capEntry?.weekly : active === '5h' ? capEntry?.fiveHour : null;
+            const source = capEntry?.provenanceText?.trim()
+                || (activeProj ? formatQuotaCapProvenanceLabel(activeProj.provenance, activeProj.confidence, lang) : '');
+            return { group, capEntry, activeProj, source, ...windows };
+        });
+        // Compare the original labels, never the shortened Markdown. A missing or
+        // different source must stay distinguishable from every other pool.
+        const sharedSource = rows.length > 1 && rows[0].source && rows.every(row => row.source === rows[0].source)
+            ? ` · ${formatInlineCode(rows[0].source, 44)}` : '';
         const hasWeekly = shown.some(g => g.weeklyQuota !== undefined);
-        const quotaSvgAlt = lang === 'zh' ? '配额进度' : 'Quota';
-        const quotaSvgInline = quotaSvgDataUri ? `![${quotaSvgAlt}](${quotaSvgDataUri}) ` : '';
-        const compactListLines: string[] = [
-            quotaSvgDataUri ? `${title} ![${quotaSvgAlt}](${quotaSvgDataUri})` : title,
-        ];
-        const nonSvgCompactListLines: string[] = [title];
+        const dual = rows[0]?.week.remainingFraction != null;
+        const quotaSvgAlt = dual ? '5h/7d' : '5h';
+        const tick = isUsedDir ? tBi('Elapsed time', '短线为已过时间', '/') : tBi('Time left', '短线为剩余时间', '/');
+        const key = quotaSvgAlt + (quotaSvg?.hasTimeMark ? ' · ' + (lang === 'zh' ? '' : 'Mark = ') + tick : '');
+        const quotaSvgInline = quotaSvg ? `![${quotaSvgAlt}](${quotaSvg.dataUri}) ` : '';
+        const listTitle = title + sharedSource;
+        const compactListLines: string[] = [quotaSvgInline ? `${listTitle} ${quotaSvgInline}*${key}*` : listTitle];
+        const nonSvgCompactListLines: string[] = [listTitle];
         const singleLineItems: string[] = [];
         const tableRows: string[] = [];
         const nonSvgTableRows: string[] = [];
@@ -2268,6 +2282,7 @@ export class StatusBarManager {
             liveRemFraction: number | null,
             compactValue: boolean,
         ): string => {
+            if (liveRemFraction === null && proj?.provenance !== 'custom_model_isolated') { return ''; }
             if (typeof explicitText === 'string' && explicitText.trim()) {
                 return formatHoverText(explicitText.trim(), compactValue ? 28 : 48);
             }
@@ -2301,69 +2316,55 @@ export class StatusBarManager {
             return formatHoverText(rendered, compactValue ? 28 : 54);
         };
 
-        for (let groupIdx = 0; groupIdx < shown.length; groupIdx++) {
-            const group = shown[groupIdx];
+        for (const [groupIdx, { group, capEntry, activeProj, source, short, week, legacy }] of rows.entries()) {
             const label = formatHoverText(group.label, mode === 'compact' ? 20 : 24);
             const role = roleSuffix(group);
             const isHighlighted = role.length > 0;
-            const capEntry = this.findQuotaCapEntryForGroup(group, group.pool || group.key);
-            const activeProj = this.quotaWindowMode === '7d'
-                ? (capEntry?.weekly ?? capEntry?.fiveHour)
-                : (capEntry?.fiveHour ?? capEntry?.weekly);
-            const rawProvText = capEntry?.provenanceText?.trim()
-                || (activeProj
-                    ? formatQuotaCapProvenanceLabel(activeProj.provenance, activeProj.confidence, lang)
-                    : '');
             const rawBaseBadge = capEntry?.baselineBadgeText?.trim()
                 || (activeProj && activeProj.comparison.status !== 'insufficient_history'
                     ? formatQuotaCapBaselineBadge(activeProj.comparison, lang)
                     : '');
             const rawMixNote = capEntry?.mixNoteText?.trim()
                 || (activeProj ? formatQuotaCapMixShiftNote(activeProj.comparison, lang) : '');
-            const provSuffix = rawProvText ? ` · ${formatInlineCode(rawProvText, 44)}` : '';
+            const provSuffix = source && !sharedSource ? ` · ${formatInlineCode(source, 44)}` : '';
             const baseSuffix = rawBaseBadge ? ` · ${formatInlineCode(rawBaseBadge, 56)}` : '';
-            const poolCell = `${isHighlighted ? `**${label}**` : label}${role}${provSuffix}${baseSuffix}`;
-            const fiveHourValid = validQuotaFraction(group.fiveHourQuota?.remainingFraction);
-            const fallbackMin = validQuotaFraction(group.minimum);
-            const fiveHourFraction = fiveHourValid ?? fallbackMin;
-            const fiveHourDisplayNum = fiveHourFraction !== null
-                ? Math.round((isUsedDir ? (1 - fiveHourFraction) : fiveHourFraction) * 100)
-                : null;
-            const fiveHourPct = !isUsedDir
-                ? (fiveHourValid !== null ? `${Math.round(fiveHourValid * 100)}%` : quotaPercentage(group))
-                : (fiveHourDisplayNum !== null ? `${fiveHourDisplayNum}%` : quotaPercentage(group));
+            const fiveHourFraction = short.remainingFraction;
+            const weeklyValid = week.remainingFraction;
+            // Keep a valid independent source visible if the server reports malformed
+            // windows, but never put that reading or its reset under a window label.
+            const malformed = [group.fiveHourQuota, group.weeklyQuota].some(w =>
+                w?.remainingFraction != null && validQuotaFraction(w.remainingFraction) === null);
+            const picker = malformed && fiveHourFraction === null && weeklyValid === null && group.minimum !== null
+                ? ` · ${tBi('Model list (window unknown)', '模型列表（时段未知）')} **${quotaLabel(group.minimum, isUsedDir)}**` : '';
+            const poolCell = `${isHighlighted ? `**${label}**` : label}${role}${provSuffix}${baseSuffix}${picker}`;
+            const fiveHourDisplayNum = fiveHourFraction === null ? null
+                : isUsedDir ? 100 - fiveHourFraction * 100 : fiveHourFraction * 100;
+            let fiveHourPct = quotaLabel(fiveHourFraction, isUsedDir);
+            if (legacy && group.quotaDiffers && group.maximum !== null && fiveHourFraction !== null) {
+                const other = quotaLabel(group.maximum, isUsedDir);
+                if (other !== fiveHourPct) {
+                    const [low, high] = isUsedDir ? [other, fiveHourPct] : [fiveHourPct, other];
+                    fiveHourPct = low.slice(0, -1) + '–' + high;
+                }
+            }
             const unicodeGauge = fiveHourDisplayNum !== null
                 ? `\`${buildUnicodeGauge(fiveHourDisplayNum, 6)}\` `
                 : '';
-            const primaryRowGauge = groupIdx === 0 && quotaSvgInline ? quotaSvgInline : unicodeGauge;
+            const firstSvg = groupIdx === 0 && quotaSvgInline;
+            const primaryRowGauge = firstSvg || unicodeGauge;
+            const direction = isUsedDir ? tBi('Used', '已用') : tBi('Remaining', '剩余');
+            const legend = firstSvg ? ` · *${full && hasWeekly ? direction + ' · ' : ''}${key}*` : '';
 
-            const fiveHourResetTs = validResetTimestamp(group.fiveHourQuota?.resetTime);
-            let reset5h: string;
-            if (fiveHourResetTs !== null) {
-                if (fiveHourResetTs > nowMs) {
-                    const key5h = `5h:${group.key}`;
-                    activeQuotaKeys.add(key5h);
-                    reset5h = this.formatStabilizedQuotaCountdown(key5h, fiveHourResetTs, nowMs);
-                } else {
-                    reset5h = tBi('Ready', '就绪');
-                }
-            } else if (!group.resetDiffers && group.resetTime) {
-                const fallbackResetTs = validResetTimestamp(group.resetTime);
-                if (fallbackResetTs !== null && fallbackResetTs > nowMs) {
-                    const keyFb = `fb:${group.key}`;
-                    activeQuotaKeys.add(keyFb);
-                    reset5h = this.formatStabilizedQuotaCountdown(keyFb, fallbackResetTs, nowMs);
-                } else {
-                    reset5h = quotaResetLabel(group, nowMs, false);
-                }
-            } else {
-                reset5h = quotaResetLabel(group, nowMs, false);
+            const fiveHourResetTs = short.resetTimeMs;
+            let reset5h = legacy ? quotaResetLabel(group, nowMs, false) : '—';
+            if (fiveHourResetTs !== null && fiveHourResetTs <= nowMs) {
+                reset5h = tBi('Ready', '就绪');
+            } else if (fiveHourResetTs !== null && fiveHourFraction !== null) {
+                const key5h = `${legacy ? 'fb' : '5h'}:${group.key}`;
+                activeQuotaKeys.add(key5h);
+                reset5h = this.formatStabilizedQuotaCountdown(key5h, fiveHourResetTs, nowMs);
             }
-
-            const weeklyValid = validQuotaFraction(group.weeklyQuota?.remainingFraction);
-            const weeklyDisplayNum = weeklyValid !== null
-                ? Math.round((isUsedDir ? (1 - weeklyValid) : weeklyValid) * 100)
-                : null;
+            const weeklyDisplay = quotaLabel(weeklyValid, isUsedDir);
             const tableCompactVal = lang === 'both' && !full;
             const val5hTable = formatProjectedWindowValue(capEntry?.fiveHour, capEntry?.fiveHourValueText, fiveHourFraction, tableCompactVal);
             const val7dTable = formatProjectedWindowValue(capEntry?.weekly, capEntry?.weeklyValueText, weeklyValid, tableCompactVal);
@@ -2371,8 +2372,8 @@ export class StatusBarManager {
             const val7dCompact = formatProjectedWindowValue(capEntry?.weekly, capEntry?.weeklyValueText, weeklyValid, true);
             const shortLabel = formatHoverText(group.label, 14);
             const short5hVal = val5hCompact ? ` (${val5hCompact})` : '';
-            const shortWeekly = hasWeekly && weeklyDisplayNum !== null
-                ? ` (${t('quota.weekly')} ${weeklyDisplayNum}%${val7dCompact ? ` ${val7dCompact}` : ''})`
+            const shortWeekly = hasWeekly && weeklyValid !== null
+                ? ` (${t('quota.weekly')} ${weeklyDisplay}${val7dCompact ? ` ${val7dCompact}` : ''})`
                 : '';
             const shortReset = shown.length <= 2 && reset5h ? ` · ${reset5h}` : '';
             singleLineItems.push(`${isHighlighted ? `**${shortLabel}**` : shortLabel} **${fiveHourPct}**${short5hVal}${shortWeekly}${shortReset}`);
@@ -2382,12 +2383,12 @@ export class StatusBarManager {
                 : '';
 
             if (hasWeekly) {
-                const weeklyPct = weeklyDisplayNum !== null
-                    ? `**${weeklyDisplayNum}%**`
+                const weeklyPct = weeklyValid !== null
+                    ? `**${weeklyDisplay}**`
                     : '—';
-                const weeklyResetTs = validResetTimestamp(group.weeklyQuota?.resetTime);
+                const weeklyResetTs = week.resetTimeMs;
                 let weeklyReset = '';
-                if (weeklyResetTs !== null && weeklyResetTs > nowMs) {
+                if (weeklyValid !== null && weeklyResetTs !== null && weeklyResetTs > nowMs) {
                     const keyWk = `wk:${group.key}`;
                     activeQuotaKeys.add(keyWk);
                     weeklyReset = this.formatStabilizedQuotaCountdown(keyWk, weeklyResetTs, nowMs);
@@ -2398,7 +2399,7 @@ export class StatusBarManager {
                 const cell5h = `${primaryRowGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
                 const nonSvgCell5h = `${unicodeGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
                 const cell7d = `${weeklyPct}${val7dTable ? ` *(${val7dTable})*` : ''}`;
-                tableRows.push(`| ${poolCell} | ${cell5h} | ${cell7d} | ${resetCell} |`);
+                tableRows.push(`| ${poolCell} | ${cell5h}${legend} | ${cell7d} | ${resetCell} |`);
                 nonSvgTableRows.push(`| ${poolCell} | ${nonSvgCell5h} | ${cell7d} | ${resetCell} |`);
                 const listRow = `$(layers) ${poolCell} · ${t('quota.fiveHour')} **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''}${weeklyValid !== null ? ` · ${t('quota.weekly')} ${weeklyPct}${val7dCompact ? ` (${val7dCompact})` : ''}` : ''} · ${reset5h}`;
                 compactListLines.push(listRow);
@@ -2406,7 +2407,7 @@ export class StatusBarManager {
             } else {
                 const cell5h = `${primaryRowGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
                 const nonSvgCell5h = `${unicodeGauge}**${fiveHourPct}**${val5hTable ? ` *(${val5hTable})*` : ''}`;
-                tableRows.push(`| ${poolCell} | ${cell5h} | ${reset5h}${mixCellSuffix} |`);
+                tableRows.push(`| ${poolCell} | ${cell5h}${legend} | ${reset5h}${mixCellSuffix} |`);
                 nonSvgTableRows.push(`| ${poolCell} | ${nonSvgCell5h} | ${reset5h}${mixCellSuffix} |`);
                 const listRow = `$(layers) ${poolCell} · **${fiveHourPct}**${val5hCompact ? ` (${val5hCompact})` : ''} · ${reset5h}`;
                 compactListLines.push(listRow);
@@ -2439,11 +2440,11 @@ export class StatusBarManager {
             };
         }
 
-        const firstColHeader = full ? tBi('Pool', '配额池') : title;
+        const firstColHeader = (full ? tBi('Pool', '配额池') : title) + sharedSource;
         const headerRow = hasWeekly
             ? `| ${firstColHeader} | ${t('quota.fiveHour')} | ${t('quota.weekly')} | ${tBi('Reset', '重置')} |`
             : `| ${firstColHeader} | ${isUsedDir ? tBi('Used', '已用') : tBi('Remaining', '剩余')} | ${tBi('Reset', '重置')} |`;
-        const alignRow = hasWeekly ? '| :--- | :--- | ---: | :--- |' : '| :--- | :--- | :--- |';
+        const alignRow = hasWeekly ? '|:---|:---|---:|:---|' : '|:---|:---|:---|';
 
         const lines = [headerRow, alignRow, ...tableRows];
         const nonSvgLines = [headerRow, alignRow, ...nonSvgTableRows];

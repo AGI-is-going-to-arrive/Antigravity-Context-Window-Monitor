@@ -1244,6 +1244,43 @@ describe('[sidecar-security]', () => {
             expect(JSON.parse(second.opts.body)).toMatchObject({ backendEpoch: 2, fromSdkCallback: true });
         });
 
+        it('fences local label repaints even when both snapshots have the same masked account flag', async () => {
+            const h = createBridgeHarness({ autoPoll: false });
+            const delivered: string[] = [];
+            h.bridge.onSnapshot((snap: { displayPolicy: string }) => delivered.push(snap.displayPolicy));
+            const response = (displayPolicy: string) => ({ ok: true, status: 200, json: async () => ({
+                ok: true, unchanged: false, snapshot: { displayPolicy, privacyMasked: true, tabs: { overview: displayPolicy } },
+            }) });
+            const action = (displayPolicy: string) => h.bridge.sendAction({ command: 'setPrivacyMask', masked: true, displayPolicy });
+            const pendingRead = h.bridge.pollNow(true);
+            const pendingWrite = action('strict');
+            const [stale, wrong] = h.fetchCalls.splice(0);
+            stale.resolve(response('local'));
+            wrong.resolve(response('local'));
+            expect(await pendingRead).toBeNull();
+            expect(await pendingWrite).toMatchObject({ ok: false });
+            expect(delivered).toEqual([]);
+            const retry = [...h.timers.values()].find(timer => timer.delay === 500);
+            expect(retry).toBeDefined();
+            retry!.fn();
+            const confirm = h.fetchCalls.shift()!;
+            expect(JSON.parse(confirm.opts.body)).toMatchObject({ command: 'setPrivacyMask', masked: true });
+            confirm.resolve(response('strict'));
+            await h.flushMicrotasks();
+            expect(delivered).toEqual(['strict']);
+            const late = h.bridge.pollNow(true);
+            h.fetchCalls.shift()!.resolve(response('local'));
+            await late;
+            expect(delivered).toEqual(['strict']);
+            const restore = action('local');
+            const restored = h.fetchCalls.shift()!;
+            expect(JSON.parse(restored.opts.body)).toMatchObject({ masked: true, displayPolicy: 'local' });
+            restored.resolve(response('local'));
+            await restore;
+            expect(delivered).toEqual(['strict', 'local']);
+            expect(h.dispatchedMessages.at(-1)?.data).toMatchObject({ displayPolicy: 'local', privacyMasked: true });
+        });
+
         it('discards an old export and a pending GET immediately when privacy is requested', async () => {
             const h = createBridgeHarness({ withSidecarApi: false });
             const output = h.bridge.sendAction({ command: 'calendarExportJson' });

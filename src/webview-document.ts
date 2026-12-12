@@ -23,8 +23,13 @@ import {
     type LanguagePreference,
     type PrimaryLanguage,
 } from './i18n-core';
+import { randomBytes } from 'node:crypto';
+import {
+    buildDisplayMetadata, currentDisplayMetadata, getRequestHistory, withDisplayMetadata, type DisplayIdentity, type DisplayMetadata,
+} from './core/display-identity';
 import type { ContextUsage, TrajectorySummary } from './tracker';
 import {
+    getModelDisplayName,
     localizePickerEffortLabel,
     resolveModelId,
     type FullUserStatus,
@@ -48,12 +53,15 @@ import type {
     SwarmGroupAttributionSpec,
 } from './daily-ledger';
 import { buildPricingTabContent, getPricingTabStyles } from './pricing-panel';
-import { findPricingForDate, getOrchestratorBaseMapping, PricingStore, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
-import type { GMConversationData, GMSummary } from './gm-tracker';
+import { createBatchPricingLookup, getOrchestratorBaseMapping, PricingStore, selectPricingModel, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
+import type { GMCallEntry, GMConversationData, GMSummary } from './gm-tracker';
+import { buildGMMatchKey, isValidCallTimestamp } from './gm/parser';
+import { extractValidStepAnchor } from './gm/tracker';
+import type { RequestHistoryCall } from './core/request-history';
 import { ICON } from './webview-icons';
 import { esc, richTipAttrs as docRichTipAttrs, tBiHtml } from './webview-helpers';
-import { buildModelsTabContent } from './webview-models-tab';
-import { buildProfileContent } from './webview-profile-tab';
+import { buildModelsTabContent, getModelsTabStyles } from './webview-models-tab';
+import { buildProfileContent, computeQuotaWindowElapsedPct, quotaGroupAt, resolveQuotaUsedBarVisual } from './webview-profile-tab';
 import {
     buildSettingsContent,
     DEFAULT_MONITOR_DOCUMENT_SETTINGS,
@@ -66,11 +74,13 @@ import {
 } from './webview-settings-tab';
 import { buildAboutTabContent, getAboutTabStyles } from './webview-about-tab';
 import {
-    buildCalendarTabContent,
+    buildCalendarDashboardContent,
     getCalendarTabStyles,
     type CalendarRenderOptions,
 } from './webview-calendar-tab';
-import { buildChatHistoryTabContent } from './webview-chat-history-tab';
+import { buildSessionsDashboardContent } from './webview-chat-history-tab';
+import { getRequestsTabStyles } from './webview-requests-styles';
+import { getSessionsStyles } from './webview-sessions-styles';
 import {
     allocateWaffle400,
     buildContextTabContent,
@@ -79,7 +89,13 @@ import {
 } from './webview-context-tab';
 import {
     buildRequestsTabContent,
+    classifyRequestToolCategory,
+    decodeRequestRows,
     formatSpeedUnitLabel,
+    requestHistoryNotice,
+    requestSourceLabel,
+    type RequestHistoryTable,
+    type RequestRowsIsland,
     type RequestLedgerRow,
     type RequestModelTariff,
 } from './webview-requests-tab';
@@ -111,9 +127,7 @@ import {
     getEditorialStyles,
     getInlineWidgetStyles,
     resolveEffectiveThemeId,
-    type AutoThemePair,
     type EffectiveThemeId,
-    type ThemeModeSetting,
 } from './webview-editorial-styles';
 import {
     buildOverviewTabContent,
@@ -134,6 +148,7 @@ import {
     buildQuotaCapUiSummary,
     extractOverviewTelemetry,
     formatCompactTokens,
+    formatQuotaLevelPercent,
     formatQuotaWindowPercent,
     getContextReading,
     resetCountdown,
@@ -159,7 +174,7 @@ import {
     type SpeedSampleEvaluation,
     type UserTurnCacheSummary,
 } from './orchestrator-attribution';
-import { formatCachePercent, formatLatency, formatSpeed } from './telemetry-metrics';
+import { formatCachePercent, formatLatency } from './telemetry-metrics';
 import {
     projectForNativeHud,
     type PublishedMonitorObservation,
@@ -176,7 +191,7 @@ import {
     type SubscriptionPlanPresetId,
 } from './core/pricing-validation';
 import type { SubscriptionConfig } from './cli-usage-scanner';
-import { isUpdateAvailableForVersion, type LastUpdateCheckRecord } from './durable-state';
+import { isUpdateAvailableForVersion, panelAppearanceSettings, type LastUpdateCheckRecord } from './durable-state';
 import type { AppSettingsWithV118, CdpStatus, UpdateCheckResult } from './app/sidecar-types';
 import type { GlobalRulesStatus } from './global-rules';
 
@@ -261,7 +276,8 @@ export type MonitorTabId =
     | 'accounts'
     | string;
 
-export interface MonitorDocumentV1175Extras {
+export interface MonitorDocumentV1175Extras extends Partial<DisplayMetadata> {
+    historyState?: RequestRowsIsland['historyState'];
     surface?: MonitorSurface;
     version?: string;
     contextBreakdown?: ContextBreakdownSnapshot | null;
@@ -280,6 +296,8 @@ export interface MonitorDocumentV1175Extras {
     calendarOptions?: CalendarRenderOptions;
     orchestratorPricingMode?: OrchestratorPricingMode;
     appSettings?: Partial<AppSettingsWithV118>;
+    /** Optional render-time register supplied by the authenticated snapshot. */
+    copyRegister?: CopyRegister;
     cdpStatus?: CdpStatus | null;
     updateStatus?: UpdateStatusView | UpdateCheckResult | null;
     lowQuotaWarning?: LowQuotaWarningState | null;
@@ -303,6 +321,7 @@ export interface MonitorDocumentV1175Extras {
     primaryCompactLang?: PrimaryLanguage;
     viewportWidthPx?: number | null;
     nativeHudAutoHideOnOverview?: boolean;
+    showPanelHoverTooltips?: boolean;
     swarmOverview?: SwarmOverviewDisplayData | null;
     swarmTopology?: SwarmTopologySnapshot | null;
     swarmGroupCost?: SwarmGroupCostSummary | null;
@@ -421,6 +440,9 @@ export interface MonitorShellParams {
 }
 
 export interface NativeHudBuildInput {
+    /** Reuse the current render's active-session reading. A null reading is already resolved. */
+    activeOverviewTelemetry?: ReturnType<typeof extractOverviewTelemetry>;
+    speedMetricMode?: SpeedMetricMode;
     quotaWindowMode?: QuotaWindowMode;
     quotaDirectionMode?: QuotaDirectionMode;
     usage: ContextUsage | null;
@@ -462,10 +484,6 @@ export interface NativeHudBuildInput {
 
 // ─── Internal Helpers ────────────────────────────────────────────────────────
 
-const LOCK_ICON_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>';
-const UNLOCK_ICON_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 4.6-1.3"/></svg>';
-const HUD_CHEVRON_SVG = '<svg class="native-hud-toggle-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
-
 function buildEocSentinel(): string {
     return `<div class="eoc-sentinel"><span class="eoc-sentinel-text">${tBiHtml('End of content', '已到底')}</span></div>`;
 }
@@ -475,6 +493,12 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
     const appS = params.appSettings ?? nested.appSettings;
     const pick = <K extends keyof MonitorDocumentV1175Extras>(k: K): MonitorDocumentV1175Extras[K] =>
         (params[k] !== undefined ? params[k] : nested[k]);
+    const appearance = panelAppearanceSettings({
+        ...params.settings,
+        ...appS,
+        themeMode: appS?.themeMode ?? (appS && 'theme' in appS ? appS.theme : params.settings?.themeMode),
+        copyRegister: pick('copyRegister') ?? appS?.copyRegister ?? params.settings?.copyRegister ?? getCopyRegister(),
+    });
     return {
         surface: params.surface ?? nested.surface ?? 'ide',
         version: pick('version'),
@@ -492,7 +516,8 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
         imagesBaseUri: pick('imagesBaseUri'),
         calendarOptions: pick('calendarOptions'),
         orchestratorPricingMode: pick('orchestratorPricingMode'),
-        appSettings: appS,
+        appSettings: { ...appS, ...appearance },
+        copyRegister: appearance.copyRegister,
         cdpStatus: pick('cdpStatus'),
         updateStatus: pick('updateStatus'),
         lowQuotaWarning: pick('lowQuotaWarning'),
@@ -501,6 +526,11 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
         speedSample: pick('speedSample'),
         orchestratorSplit: pick('orchestratorSplit'),
         privacyMasked: pick('privacyMasked') ?? true,
+        displayPolicy: pick('displayPolicy') ?? 'strict',
+        displayLocalAvailable: pick('displayLocalAvailable') === true,
+        displayIdentities: pick('displayIdentities'),
+        workspaceDisplayIdentities: pick('workspaceDisplayIdentities'),
+        displayRequestHandle: pick('displayRequestHandle'),
         accountHandle: pick('accountHandle'),
         observation: pick('observation'),
         inspectedMemberId: pick('inspectedMemberId'),
@@ -512,7 +542,10 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
         languagePreference: pick('languagePreference') ?? appS?.languagePreference,
         primaryCompactLang: pick('primaryCompactLang'),
         viewportWidthPx: pick('viewportWidthPx'),
-        nativeHudAutoHideOnOverview: pick('nativeHudAutoHideOnOverview') ?? appS?.nativeHudAutoHideOnOverview,
+        nativeHudAutoHideOnOverview: pick('nativeHudAutoHideOnOverview') ?? appS?.nativeHudAutoHideOnOverview ?? params.settings?.nativeHudAutoHideOnOverview,
+        showPanelHoverTooltips: pick('showPanelHoverTooltips')
+            ?? appS?.showPanelHoverTooltips
+            ?? params.settings?.showPanelHoverTooltips,
         swarmOverview: pick('swarmOverview'),
         swarmTopology: pick('swarmTopology'),
         swarmGroupCost: pick('swarmGroupCost'),
@@ -522,10 +555,10 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
         promptCacheTtl: pick('promptCacheTtl') ?? pick('cacheTtl'),
         weeklyRunways: pick('weeklyRunways') ?? pick('weeklyQuotaRunways'),
         weeklyQuotaRunways: pick('weeklyQuotaRunways'),
-        contextPctBasis: pick('contextPctBasis') ?? appS?.contextPctBasis,
-        speedMetricMode: pick('speedMetricMode') ?? appS?.speedMetricMode,
-        quotaWindowMode: pick('quotaWindowMode') ?? appS?.quotaWindowMode,
-        quotaDirectionMode: pick('quotaDirectionMode') ?? appS?.quotaDirectionMode,
+        contextPctBasis: pick('contextPctBasis') ?? appS?.contextPctBasis ?? params.settings?.contextPctBasis,
+        speedMetricMode: pick('speedMetricMode') ?? appS?.speedMetricMode ?? params.settings?.speedMetricMode,
+        quotaWindowMode: pick('quotaWindowMode') ?? appS?.quotaWindowMode ?? params.settings?.quotaWindowMode,
+        quotaDirectionMode: pick('quotaDirectionMode') ?? appS?.quotaDirectionMode ?? params.settings?.quotaDirectionMode,
         globalRules: pick('globalRules'),
         cspNonce: pick('cspNonce'),
         quotaCapSummary: pick('quotaCapSummary'),
@@ -676,61 +709,128 @@ function safeJsonForDataScript(value: unknown): string {
         .replace(/\u2029/g, '\\u2029');
 }
 
-function formatConversationOptionLabel(opt: ConversationOption, privacyMasked = false, index = 0): string {
+function formatConversationOptionLabel(opt: ConversationOption, index: number, display?: DisplayIdentity): string {
     const tags: string[] = [];
     if (opt.isRunning) { tags.push(tBi('Running', '运行中')); }
     if (opt.isSubagent) { tags.push(tBi('Subagent', '子智能体')); }
     if (opt.isLockedMain) { tags.push(tBi('Main', '主会话')); }
-    if (opt.workspaceLabel) {
-        tags.push(privacyMasked ? tReg('privacy.maskedToken') : truncateText(opt.workspaceLabel, 18));
-    }
-    const rawTitle = privacyMasked
-        ? `${tReg('privacy.maskedToken')} #${index + 1}`
-        : (opt.title || opt.cascadeId.slice(0, 8));
+    if (display?.workspaceLabel) { tags.push(truncateText(display.workspaceLabel, 24)); }
+    const rawTitle = display?.sessionLabel || tBi('Session', '会话') + ' #' + (index + 1);
     const titlePart = truncateText(rawTitle, 38);
     return tags.length > 0 ? `${titlePart} [${tags.join(' · ')}]` : titlePart;
 }
 
-function buildRequestTariffsMap(
-    modelNames: readonly string[],
-    customPricing: Record<string, ModelPricing>,
-    orchestratorPricingMode: OrchestratorPricingMode | undefined,
-    nowMs: number,
-): Record<string, RequestModelTariff | null> {
-    const out: Record<string, RequestModelTariff | null> = {};
-    const dateIso = new Date(nowMs).toISOString();
-    for (const rawModel of modelNames) {
-        if (!rawModel || Object.prototype.hasOwnProperty.call(out, rawModel)) { continue; }
-        const resolvedId = resolveModelId(rawModel) || rawModel;
-        const priced = findPricingForDate(rawModel, customPricing, dateIso, undefined, orchestratorPricingMode)
-            ?? findPricingForDate(resolvedId, customPricing, dateIso, undefined, orchestratorPricingMode);
-        if (!priced) {
-            out[rawModel] = null;
-            continue;
+/** Per-render pricing and model resolution. Rate selection still sees the exact usage instant. */
+function requestModelLookup(custom: Record<string, ModelPricing>, mode?: OrchestratorPricingMode) {
+    const lookup = createBatchPricingLookup(custom, mode);
+    const models = new Map<string, { modelLabel: string; resolvedId: string; billing: string; isOrchestrator: boolean }>();
+    const tariffs = new WeakMap<ModelPricing, RequestModelTariff>();
+    return (call: Pick<GMCallEntry, 'model' | 'modelDisplay' | 'responseModel' | 'createdAt'>) => {
+        const key = JSON.stringify([call.model, call.modelDisplay, call.responseModel]);
+        let meta = models.get(key);
+        if (!meta) {
+            const resolvedId = resolveModelId(call.model) || call.model || call.responseModel || 'unknown';
+            const fallback = selectPricingModel(call.modelDisplay || '', call.responseModel || '', custom);
+            meta = {
+                modelLabel: call.modelDisplay || resolvedId,
+                resolvedId,
+                billing: selectPricingModel(call.model || '', fallback, custom),
+                isOrchestrator: getOrchestratorBaseMapping(resolvedId) !== null,
+            };
+            models.set(key, meta);
         }
-        const pRec = priced as ModelPricing & { cacheWrite5m?: number; cacheWrite1h?: number };
-        out[rawModel] = {
-            inUsd: priced.input,
-            outUsd: priced.output,
-            cacheReadUsd: priced.cacheRead,
-            cacheWrite5mUsd: pRec.cacheWrite5m ?? priced.cacheWrite,
-            cacheWrite1hUsd: pRec.cacheWrite1h ?? (pRec.cacheWrite5m !== undefined ? pRec.cacheWrite5m * 1.6 : priced.cacheWrite),
-            thinkingUsd: priced.thinking ?? priced.output,
-        };
+        const price = meta.billing ? lookup(meta.billing, call.createdAt || '') : null;
+        if (!price) { return { ...meta, tariff: null }; }
+        let tariff = tariffs.get(price);
+        if (!tariff) {
+            tariff = {
+                inUsd: price.input, outUsd: price.output, cacheReadUsd: price.cacheRead,
+                cacheWrite5mUsd: price.cacheWrite5m ?? price.cacheWrite,
+                cacheWrite1hUsd: price.cacheWrite1h ?? price.cacheWrite5m ?? price.cacheWrite,
+                thinkingUsd: price.thinking ?? price.output,
+            };
+            tariffs.set(price, tariff);
+        }
+        return { ...meta, tariff };
+    };
+}
+
+function measuredCacheTokens(call: RequestHistoryCall) {
+    const nullable = call.cacheReadTokensNullable !== undefined || call.cacheCreationTokensNullable !== undefined;
+    const measure = (value?: number | null) => call.cacheTelemetryAvailable !== false
+        && typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+    const read = measure(nullable ? call.cacheReadTokensNullable : call.cacheReadTokens);
+    const created = measure(nullable ? call.cacheCreationTokensNullable : call.cacheCreationTokens);
+    return { cacheReadTokens: read, cacheCreationTokens: created, cacheTelemetryAvailable: read !== null || created !== null };
+}
+
+/** Live calls replace the entire stored cascade, even when the new trajectory is shorter.
+ * Join keys stay on the host. Estimates require an exact response model, a valid timestamp and an applicable rate. No fallback surface, tool or context projection. */
+function encodeRequestHistory(display: DisplayMetadata, live: RequestLedgerRow[], now: number,
+    modelFor: ReturnType<typeof requestModelLookup>): RequestHistoryTable | undefined {
+    const history = getRequestHistory(display);
+    if (!history.length) { return; }
+    const taken = new Set(live.map(r => r.sessionHandle));
+    const models = new Map<string, number>();
+    const tariffs = new Map<RequestModelTariff, number>();
+    const index = <T>(map: Map<T, number>, key: T) => {
+        if (!map.has(key)) { map.set(key, map.size); }
+        return map.get(key)!;
+    };
+    const sessions: RequestHistoryTable['sessions'] = [];
+    for (const conv of history) {
+        const identity = display.displayIdentities.get(conv.cascadeId);
+        if (!identity || taken.has(identity.sessionHandle)) { continue; }
+        taken.add(identity.sessionHandle);
+        const seen = new Set<string>();
+        const calls: RequestHistoryTable['sessions'][number][1] = [];
+        for (const c of conv.calls) {
+            const step = extractValidStepAnchor(c.stepIndices);
+            const fingerprint = JSON.stringify(c.executionId && step !== null ? [c.executionId, step]
+                : [c.executionId, c.createdAt, c.inputTokens, c.outputTokens, c.thinkingTokens, c.cacheReadTokens]);
+            if (seen.has(fingerprint)) { continue; }
+            seen.add(fingerprint);
+            const at = isValidCallTimestamp(c.createdAt) ? Date.parse(c.createdAt) : NaN;
+            const timestamp = at >= Date.UTC(2000, 0, 1) && at <= now ? at : null;
+            const exact = c.modelAccuracy === 'exact' && c.responseModel;
+            // Only the response identifies the historical model. Never price a requested fallback.
+            const rate = timestamp && exact && modelFor({
+                model: exact, modelDisplay: '', responseModel: exact, createdAt: c.createdAt,
+            }).tariff;
+            const cache = measuredCacheTokens(c);
+            calls.push([
+                display.displayRequestHandle(identity.sessionHandle, fingerprint),
+                index(models, c.modelDisplay || resolveModelId(c.model) || c.model || tBi('Unknown', '未知模型')),
+                exact ? index(models, exact) : null, timestamp,
+                c.inputTokens, c.outputTokens, c.thinkingTokens, cache.cacheReadTokens, cache.cacheCreationTokens,
+                c.ttftSeconds > 0 ? c.ttftSeconds : null, c.streamingSeconds > 0 ? c.streamingSeconds : null,
+                c.hasError ?? null, c.retries ?? null, rate ? index(tariffs, rate) : null,
+            ]);
+        }
+        if (calls.length) {
+            // Put the distinguishing code before the text that narrow tables truncate.
+            const code = '#' + identity.sessionHandle.slice(2, 8).toUpperCase();
+            const name = identity.sessionLabel;
+            const generated = /^(?:历史|History) · /.test(name) && name.endsWith(' · ' + code);
+            const detail = generated ? name.split(' · ').slice(1, -1).join(' · ') : name;
+            const sessionLabel = [code, display.displayPolicy === 'local' && detail, requestSourceLabel('history')]
+                .filter(Boolean).join(' · ');
+            sessions.push([{ ...identity, sessionLabel }, calls]);
+        }
     }
-    return out;
+    return sessions.length ? { models: [...models.keys()], tariffs: [...tariffs.keys()], sessions } : undefined;
 }
 
 function buildRequestLedgerRowsFromTelemetry(options: {
     gmSummary: GMSummary | null;
     gmConversations: Record<string, GMConversationData>;
-    allTrajectories: readonly TrajectorySummary[];
+    display: DisplayMetadata;
     surface: MonitorSurface;
     privacyMasked: boolean;
     nowMs: number;
-    tariffs: Record<string, RequestModelTariff | null>;
+    modelFor: ReturnType<typeof requestModelLookup>;
 }): RequestLedgerRow[] {
-    const { gmSummary, gmConversations, allTrajectories, surface, privacyMasked, nowMs, tariffs } = options;
+    const { gmSummary, gmConversations, surface, privacyMasked, nowMs, display, modelFor } = options;
     const convMap = new Map<string, GMConversationData>();
     if (gmSummary?.conversations) {
         for (const c of gmSummary.conversations) {
@@ -742,29 +842,19 @@ function buildRequestLedgerRowsFromTelemetry(options: {
             convMap.set(cid, c);
         }
     }
-    const trajById = new Map<string, TrajectorySummary>();
-    for (const tr of allTrajectories) {
-        if (tr?.cascadeId) { trajById.set(tr.cascadeId, tr); }
-    }
-
     const rows: RequestLedgerRow[] = [];
-    const reqSource: 'app' | 'ide' = surface === 'app-sidecar' ? 'app' : 'ide';
-    let sessionOrdinal = 0;
-
+    const reqSource = surface === 'app-sidecar' ? 'app' : 'ide';
     for (const [cascadeId, conv] of convMap.entries()) {
-        sessionOrdinal += 1;
-        const sessionHandle = `s:${sessionOrdinal}`;
-        const tr = trajById.get(cascadeId);
-        const rawTitle = tr?.summary || conv.title || cascadeId.slice(0, 8);
-        const sessionTitle = privacyMasked ? `${tReg('privacy.maskedToken')} #${sessionOrdinal}` : rawTitle;
-        const rawWs = tr?.workspaceUris?.[0] || '';
+        const identity = display.displayIdentities.get(cascadeId);
+        if (!identity) { continue; }
+        const { sessionHandle, workspaceHandle } = identity;
         const calls = conv.calls ?? [];
+        const seenSteps = new Set<number>();
+        const occurrences = new Map<string, number>();
         let prevCtxUsed: number | null = null;
-
         for (let idx = 0; idx < calls.length; idx++) {
             const call = calls[idx];
-            const modelLabel = call.modelDisplay || resolveModelId(call.model) || call.model || 'unknown';
-            const resolvedModelId = resolveModelId(call.model) || call.model || modelLabel;
+            const { modelLabel, resolvedId, isOrchestrator, tariff } = modelFor(call);
             const tsMs = call.createdAt ? Date.parse(call.createdAt) : NaN;
             const validTsMs = Number.isFinite(tsMs) ? tsMs : null;
             const ctxUsed = typeof call.contextTokensUsed === 'number' && call.contextTokensUsed > 0
@@ -774,13 +864,25 @@ function buildRequestLedgerRowsFromTelemetry(options: {
             if (ctxUsed !== null) {
                 prevCtxUsed = ctxUsed;
             }
-            const callId = call.executionId
-                ? `${cascadeId.slice(0, 8)}:${call.executionId}:${idx}`
-                : `${cascadeId.slice(0, 8)}:step-${call.startStepIndex ?? idx}:${idx}`;
-            const uncachedIn = Math.max(
-                0,
-                (call.inputTokens ?? 0) - (call.cacheReadTokens ?? 0) - (call.cacheCreationTokens ?? 0),
-            );
+            const steps = call.stepIndices ?? [];
+            const fingerprint = call.executionId
+                ? buildGMMatchKey({ executionId: call.executionId, stepIndices: steps, model: call.model, responseModel: call.responseModel })
+                : JSON.stringify([steps, call.startStepIndex, call.model, call.createdAt]);
+            const ordinal = occurrences.get(fingerprint) ?? 0;
+            occurrences.set(fingerprint, ordinal + 1);
+            const callId = display.displayRequestHandle(sessionHandle, JSON.stringify([fingerprint, ordinal]));
+            // GM metadata can broadcast the entire conversation's tool dictionary to
+            // multiple requests. Count only invocations on this request's own steps.
+            const tools: string[] = [];
+            for (const step of steps) {
+                const names = call.toolCallsByStep?.[step];
+                if (!names?.length || seenSteps.has(step)) { continue; }
+                seenSteps.add(step);
+                for (const name of names) {
+                    if (typeof name === 'string' && name.trim()) { tools.push(name); }
+                }
+            }
+            const cache = measuredCacheTokens(call);
             rows.push({
                 id: callId,
                 callKey: callId,
@@ -788,37 +890,32 @@ function buildRequestLedgerRowsFromTelemetry(options: {
                 timestampMs: validTsMs,
                 ageMin: validTsMs !== null ? Math.max(0, (nowMs - validTsMs) / 60_000) : undefined,
                 source: reqSource,
-                workspace: privacyMasked ? (rawWs ? '[Masked]' : undefined) : (rawWs || undefined),
-                workspaceHandle: 'w:1',
-                sessionId: privacyMasked ? sessionHandle : cascadeId,
-                sessionHandle,
-                sessionTitle,
-                isOrchestrator: getOrchestratorBaseMapping(resolvedModelId) !== null,
+                display: identity, workspaceHandle, sessionHandle, sessionId: sessionHandle,
+                isOrchestrator,
                 model: privacyMasked ? maskAccountText(modelLabel) : modelLabel,
-                responseModel: privacyMasked
-                    ? maskAccountText(call.responseModel || resolvedModelId)
-                    : (call.responseModel || resolvedModelId),
-                uncachedInput: uncachedIn,
-                cacheReadTokens: call.cacheReadTokens ?? 0,
-                cacheCreationTokens: call.cacheCreationTokens ?? 0,
-                cacheTelemetryAvailable: (call.inputTokens ?? 0) > 0 || (call.cacheReadTokens ?? 0) > 0 || (call.cacheCreationTokens ?? 0) > 0,
-                outputTokens: call.outputTokens ?? 0,
-                thinkingTokens: call.thinkingTokens ?? 0,
+                responseModel: privacyMasked ? maskAccountText(call.responseModel || resolvedId) : (call.responseModel || resolvedId),
+                // Input is the new (uncached) portion. Cache reads and writes are additive.
+                uncachedInput: call.inputTokens ?? null,
+                ...cache,
+                outputTokens: call.outputTokens ?? null,
+                thinkingTokens: call.thinkingTokens ?? null,
                 ttftSeconds: typeof call.ttftSeconds === 'number' && call.ttftSeconds > 0 ? call.ttftSeconds : null,
                 streamingSeconds: typeof call.streamingSeconds === 'number' && call.streamingSeconds > 0 ? call.streamingSeconds : null,
                 idleSeconds: typeof call.timeSinceLastInvocation === 'number' && Number.isFinite(call.timeSinceLastInvocation)
                     ? call.timeSinceLastInvocation
                     : null,
                 contextDeltaTokens: deltaTok,
+                contextTokensUsed: ctxUsed,
                 compacted: (call.checkpointSummaries?.length ?? 0) > 0,
                 status: call.hasError ? 'failed' : ((call.retries ?? 0) > 0 ? 'retried' : 'ok'),
                 retries: call.retries ?? 0,
                 errorCode: call.hasError ? 'RPC_ERROR' : undefined,
-                toolNames: call.toolNames ?? [],
+                ...(tools.length ? { toolCategory: classifyRequestToolCategory(undefined, tools) } : {}),
+                ...(!privacyMasked && display.displayPolicy === 'local' && tools.length ? { toolNames: tools } : {}),
                 turnIndex: idx + 1,
-                tariff: tariffs[modelLabel] !== undefined ? tariffs[modelLabel] : tariffs[call.model],
-                isPriceableUnpriced: (tariffs[modelLabel] === null || tariffs[call.model] === null)
-                    && ((call.inputTokens ?? 0) > 0 || (call.outputTokens ?? 0) > 0 || (call.thinkingTokens ?? 0) > 0),
+                tariff,
+                isPriceableUnpriced: !tariff && ((call.inputTokens ?? 0) > 0 || (call.outputTokens ?? 0) > 0
+                    || (cache.cacheReadTokens ?? 0) > 0 || (cache.cacheCreationTokens ?? 0) > 0),
             });
         }
     }
@@ -834,7 +931,12 @@ function buildRequestLedgerRowsFromTelemetry(options: {
 export function buildNativeHudHtml(input: NativeHudBuildInput): string {
     const now = input.now ?? Date.now();
     const obsProj = input.observation ? projectForNativeHud(input.observation) : null;
-    const legacyReading = input.usage ? getContextReading(input.usage) : null;
+    const activeCascadeId = obsProj ? obsProj.subjectCascadeId : input.activeCascadeId ?? input.usage?.cascadeId;
+    const usage = input.usage?.cascadeId === activeCascadeId ? input.usage : null;
+    const current = !!activeCascadeId && !obsProj?.isZeroStepFresh && !obsProj?.isIncomplete;
+    const copyReg = input.copyRegister ?? getCopyRegister();
+    const plain = copyReg === 'plain';
+    const legacyReading = !obsProj && usage ? getContextReading(usage) : null;
     const reading = obsProj
         ? {
             used: obsProj.usedTokens,
@@ -876,44 +978,51 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         ? obsProj.primaryPctText
         : (rawPct !== null && Number.isFinite(rawPct) ? `${Math.round(rawPct)}%` : '—');
 
-    const watermarks = input.watermarks !== undefined
-        ? input.watermarks
-        : (input.usage && reading && reading.used !== null && reading.limit !== null
-            ? computeContextWatermarks({
-                contextUsed: reading.used,
-                compactionLimit: reading.limit,
-                physicalContextWindow: input.contextBreakdown?.nativeLimitTokens,
-                model: input.usage.model,
-            })
-            : null);
-
     const ctxDetails: string[] = [];
+    const native = obsProj?.actualBasis === 'native';
+    const missing = tBi('Not reported', '未上报');
+    const usedLimit = reading && reading.used !== null && reading.limit !== null
+        ? `${formatCompactTokens(reading.used)} / ${formatCompactTokens(reading.limit)}` : '';
+    const basis = (isNative: boolean, cap: string) =>
+        tReg(isNative ? 'ctx.basis.native' : 'ctx.basis.compaction', { cap }, copyReg);
     if (reading && reading.used !== null && reading.limit !== null) {
-        ctxDetails.push(`${tBi('Context', '上下文')}: ${formatCompactTokens(reading.used)} / ${formatCompactTokens(reading.limit)}`);
+        ctxDetails.push(basis(native, usedLimit));
+        if (obsProj?.secondaryDenominatorTokens) {
+            ctxDetails.push(basis(!native, formatCompactTokens(obsProj.secondaryDenominatorTokens)));
+        }
+        const watermarks = obsProj || !usage ? null : input.watermarks !== undefined ? input.watermarks : computeContextWatermarks({
+            contextUsed: reading.used, compactionLimit: reading.limit,
+            physicalContextWindow: input.contextBreakdown?.nativeLimitTokens, model: usage.model,
+        });
+        if (watermarks?.hasDistinctPhysicalWindow) {
+            ctxDetails.push(basis(true, formatCompactTokens(watermarks.physicalContextWindow)));
+        }
+        if (obsProj?.markers.some(m => m.id === 'tier_200k') || watermarks?.showLongContextMarker) {
+            ctxDetails.push(reading.used > 200_000 ? tBi('> 200k tier', '已超 200k 阶梯') : tBi('≤ 200k tier', '未超 200k 阶梯'));
+        }
     }
-    if (watermarks?.hasDistinctPhysicalWindow) {
-        ctxDetails.push(`${t('context.basisNative')}: ${formatCompactTokens(watermarks.physicalContextWindow)}`);
-    }
-    if (watermarks?.showLongContextMarker) {
-        ctxDetails.push(watermarks.exceedsLongContextTier ? tBi('> 200k tier', '已超 200k 阶梯') : tBi('Below 200k tier', '低于 200k 阶梯'));
-    }
+    const pressure = ringTone === ' is-danger' ? tBi('High', '高危')
+        : ringTone === ' is-warn' ? tBi('Elevated', '预警') : '';
+    const compaction = native && obsProj?.compactionWarningActive
+        ? `${tBi('Auto-summary', '自动整理')} ${obsProj.compactionPct}%` : '';
+    const ctxNote = [pressure, compaction].filter(Boolean).join(' · ');
+    const ctxDetail = ctxDetails.join(' · ') || (obsProj?.isZeroStepFresh ? tBi('New conversation', '新会话') : missing);
     const ctxTipAttr = docRichTipAttrs({
         key: 'hud:chip:context',
-        title: tBi('Context Usage', '上下文占用'),
-        body: ctxDetails.join(' · ') || tBi('Context vs auto-compaction ceiling.', '按自动压缩上限计算的上下文占用。'),
-        meta: tBi('<65% normal · ≥65% warn · ≥80% danger', '<65% 正常 · ≥65% 预警 · ≥80% 高危'),
-        focusable: true,
+        title: tBi('Context used', '上下文已用'),
+        body: ctxDetail,
+        // A published observation carries the actual level, not its configurable thresholds.
+        meta: obsProj ? ctxNote : tBi(`Warn ≥${warnThreshold}% · High ≥${critThreshold}%`, `预警 ≥${warnThreshold}% · 高危 ≥${critThreshold}%`),
     });
 
-    // Telemetry (Speed with Short sample guard, TTFT, Cache Hit %)
-    const activeCascadeId = obsProj ? obsProj.subjectCascadeId : (input.activeCascadeId ?? input.usage?.cascadeId);
-    const telemetry = obsProj && (!obsProj.subjectCascadeId || obsProj.isZeroStepFresh)
+    const telemetry = obsProj && !current
         ? null
+        : input.activeOverviewTelemetry !== undefined ? input.activeOverviewTelemetry
         : extractOverviewTelemetry(input.gmSummary, activeCascadeId ?? undefined, input.customPricing, input.orchestratorPricingMode);
-    const primary = telemetry?.primary ?? null;
-    const speedSample = obsProj?.isZeroStepFresh
+    const primary = current && telemetry?.primaryScope === 'active' ? telemetry.primary : null;
+    const speedSample = !current
         ? null
-        : (input.speedSample
+        : ((usage ? input.speedSample : null)
             ?? primary?.latestSpeedSample
             ?? (primary?.latestCall
                 ? evaluateSpeedSample({
@@ -923,42 +1032,44 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                 })
                 : null));
 
-    const copyReg: CopyRegister = input.copyRegister ?? getCopyRegister();
     const speedUnitStr = formatSpeedUnitLabel(copyReg);
     const fmtHudSpeed = (tps: number): string => `${tps.toFixed(1)} ${speedUnitStr}`;
+    const e2e = (obsProj?.speedMode ?? input.speedMetricMode) === 'e2e';
+    const avgSpeed = e2e ? primary?.weightedEndToEndTokPerSec : primary?.weightedGenTokPerSec;
+    const effectiveSpeed = obsProj ? obsProj.displaySpeedTps
+        : e2e ? primary?.latestEndToEndTokPerSec ?? avgSpeed : primary && telemetry?.speedPrimary;
+    const speedTitle = plain
+        ? e2e ? tBi('Including first-token wait', '含首字等待') : tBi('Output speed', '输出速度')
+        : t(e2e ? 'speed.e2eModelCall' : 'speed.decode');
     let speedValHtml = '—';
     let speedChipCls = ' is-muted';
     let speedAttr = '';
-    let speedTip = '';
-    let speedTipBody = tBi('Streaming token speed.', '流式输出速度。');
-    const effectiveSpeedPrimary = obsProj ? obsProj.displaySpeedTps : (telemetry?.speedPrimary ?? null);
-    if (!obsProj && speedSample?.isWaitingTtft) {
-        speedValHtml = copyReg === 'plain' ? tBiHtml('Waiting first token', '等待首字') : tBiHtml('Waiting TTFT', '等待首字');
+    let speedTip = missing;
+    if (effectiveSpeed != null && (obsProj || !(speedSample?.isWaitingTtft || speedSample?.isShortSample))) {
+        const unit = plain ? tBiHtml('tok/s', '词元/秒') : speedUnitStr;
+        speedValHtml = `${effectiveSpeed.toFixed(1)} ${unit}`;
+        speedChipCls = '';
+        speedTip = avgSpeed != null ? `${tBi('Avg', '均值')} ${fmtHudSpeed(avgSpeed)}` : speedTitle;
+        if (obsProj?.speedSampleScope === 'conversation_weighted') {
+            speedValHtml = `${tBiHtml('Avg', '均值')} ${speedValHtml}`;
+        }
+    } else if (speedSample?.isWaitingTtft) {
+        speedValHtml = tBiHtml(plain ? 'Waiting first token' : 'Waiting TTFT', '等待首字');
         speedAttr = ' data-hud-speed="waiting-ttft"';
         speedTip = tBi('Waiting for first token', '等待首字输出');
-        speedTipBody = speedTip;
-    } else if (!obsProj && speedSample?.isShortSample) {
+    } else if (speedSample?.isShortSample) {
         speedValHtml = tBiHtml('Short sample', '短样本');
         speedAttr = ' data-hud-speed="short-sample"';
         speedTip = speedSample.rawSpeed !== null
-            ? `${tBi('Raw', '原始')}: ${fmtHudSpeed(speedSample.rawSpeed)}`
-            : tBi('<16 tokens or <0.3s', '<16 词元 或 <0.3s');
-        speedTipBody = speedTip;
-    } else if (effectiveSpeedPrimary !== null && effectiveSpeedPrimary !== undefined) {
-        speedValHtml = esc(fmtHudSpeed(effectiveSpeedPrimary));
-        speedChipCls = '';
-        speedTip = primary?.weightedGenTokPerSec != null ? `${tBi('Avg', '均值')}: ${fmtHudSpeed(primary.weightedGenTokPerSec)}` : '';
-        if (speedTip) { speedTipBody = `${speedTipBody}\n${speedTip}`; }
+            ? `${tBi('Raw output', '原始输出')}: ${fmtHudSpeed(speedSample.rawSpeed)}`
+            : tBi('<16 tokens or <0.3s', '<16 词元或 <0.3s');
     }
     const speedTipAttr = docRichTipAttrs({
-        key: 'hud:chip:speed',
-        title: obsProj?.speedMode === 'e2e' ? t('speed.e2eModelCall') : t('speed.decode'),
-        body: speedTipBody,
-        meta: obsProj?.speedMode === 'e2e' ? 'outputTokens / (TTFT + streamingSeconds)' : 'outputTokens / streamingSeconds',
-        focusable: true,
+        key: 'hud:chip:speed', title: speedTitle, body: speedTip,
+        meta: plain ? '' : e2e ? 'outputTokens / (TTFT + streamingSeconds)' : 'outputTokens / streamingSeconds',
     });
 
-    const ttftVal = telemetry ? formatLatency(telemetry.ttftPrimary) : '—';
+    const ttftVal = primary && !speedSample?.isWaitingTtft ? formatLatency(telemetry?.ttftPrimary) : '—';
     const ttftCls = ttftVal === '—' ? ' is-muted' : '';
     const ttftDetails = [
         primary?.avgTtftSeconds != null ? `${tBi('Avg', '均值')}: ${formatLatency(primary.avgTtftSeconds)}` : '',
@@ -968,9 +1079,8 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
     ].filter(Boolean);
     const ttftTipAttr = docRichTipAttrs({
         key: 'hud:chip:ttft',
-        title: t('speed.ttft'),
-        body: ttftDetails.join(' · ') || tBi('Time to first token.', '等待首个输出 Token 耗时。'),
-        focusable: true,
+        title: plain ? tBi('First token', '首字响应') : t('speed.ttft'),
+        body: ttftDetails.join(' · ') || missing,
     });
 
     const cacheVal = primary ? formatCachePercent(primary.tokenCacheHitRate) : '—';
@@ -980,23 +1090,15 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         title: tBi('Prompt Cache Hit', '缓存命中率'),
         body: primary && primary.totalPromptTokens > 0
             ? `${formatCompactTokens(primary.totalCacheReadTokens)} / ${formatCompactTokens(primary.totalPromptTokens)} tokens · ${primary.cachedCallCount}/${primary.totalCalls}`
-            : tBi('Server-side prompt cache reuse.', '服务端提示词缓存复用。'),
-        focusable: true,
+            : missing,
     });
 
     // Cost (selected display currency)
-    const obsSessionCostUsd = obsProj
-        ? obsProj.sessionCostUsd
-        : (typeof input.sessionCostUsd === 'number' && Number.isFinite(input.sessionCostUsd) && input.sessionCostUsd >= 0
-            ? input.sessionCostUsd
-            : null);
-    const primaryCostUsd = typeof obsSessionCostUsd === 'number' && Number.isFinite(obsSessionCostUsd) && obsSessionCostUsd >= 0
-        ? obsSessionCostUsd
-        : (obsProj
-            ? null
-            : (typeof input.todayCostUsd === 'number' && Number.isFinite(input.todayCostUsd) && input.todayCostUsd >= 0
-                ? input.todayCostUsd
-                : null));
+    const nonNegative = (v?: number | null) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+    const session = nonNegative(obsProj ? obsProj.sessionCostUsd : input.sessionCostUsd);
+    const today = nonNegative(input.todayCostUsd);
+    const todayOnly = !obsProj && session === null && today !== null;
+    const primaryCostUsd = todayOnly ? today : session;
     const { preset: currencyPreset } = resolveCurrencyConfig(input.displayCurrency);
     const costDisplay = primaryCostUsd !== null ? formatCurrencyAmount(primaryCostUsd, input.displayCurrency) : '—';
     const costCls = costDisplay === '—' ? ' is-muted' : '';
@@ -1005,15 +1107,14 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         : tBi('No priced calls yet.', '暂无计价调用。');
     const costTipAttr = docRichTipAttrs({
         key: 'hud:chip:cost',
-        title: tBi('API Reference Cost', 'API 参考费用'),
+        title: todayOnly ? tBi('Today’s estimate', '今日估算') : tBi('Session estimate', '当前会话估算'),
         body: costRefLine,
-        meta: tBi('Reference estimate only.', '仅作参考费用估算。'),
-        focusable: true,
+        meta: tBi('API reference, not a bill.', '按 API 参考价估算，非实扣。'),
     });
 
     // Tightest Quota % + reset tag + optional v1.18.4 implied `$` value
     const quotaGroups = selectMonitorQuotaGroups(input.privacyMasked ? maskModelConfigOutput(input.modelConfigs) : input.modelConfigs,
-        input.usage?.model, input.privacyMasked ? sanitizeQuotaSummaryForPrivacy(input.quotaSummary, maskAccountText) : input.quotaSummary);
+        usage?.model, input.privacyMasked ? sanitizeQuotaSummaryForPrivacy(input.quotaSummary, maskAccountText) : input.quotaSummary);
     const rawHudCapSummary: QuotaCapUiSummary | null = input.quotaCapSummary !== undefined
         ? input.quotaCapSummary
         : (input.quotaCapEstimator !== undefined && input.quotaCapEstimator !== null
@@ -1033,111 +1134,124 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
     const isWideHudViewport = input.viewportWidthPx === undefined || input.viewportWidthPx === null || input.viewportWidthPx > 480;
     const showHudChipQuotaValue = Boolean((input.showQuotaValue ?? resolvedHudCapSummary?.showQuotaValue) && isWideHudViewport);
 
-    const quotaRows = quotaGroups.map(group => {
-        const fiveHour = group.fiveHourQuota;
-        const weekly = group.weeklyQuota;
+    const awaiting = tBi('Awaiting update', '等待读取');
+    const quotaRows = quotaGroups.map(raw => {
+        const group = quotaGroupAt(raw, now);
+        // A picker-only sample can stand in for the legacy single window,
+        // never for a missing short window beside a reported weekly quota.
+        const fiveHour = group.fiveHourQuota ?? (group.weeklyQuota ? undefined
+            : { remainingFraction: group.minimum, resetTime: group.resetTime });
         const quota = projectQuotaDisplay({
             windowMode: input.quotaWindowMode ?? '5h',
             directionMode: input.quotaDirectionMode ?? 'remaining',
-            window5h: fiveHour ?? { remainingFraction: group.minimum },
-            window7d: weekly,
+            window5h: fiveHour, window7d: group.weeklyQuota,
         });
-        const reset = quota.effectiveWindow === '7d' ? weekly?.resetTime : fiveHour?.resetTime ?? group.resetTime;
-        const label = quota.displayPct === null ? '—' : `${tBi(quota.metricLabelEn, quota.metricLabelZh)} ${formatQuotaWindowPercent(quota.displayPct / 100)}`;
-        const poolKey = (group.pool || group.key || '').toLowerCase();
-        const poolCap = resolvedHudCapSummary?.pools[poolKey];
-        return { group, quota, reset, label, poolKey, poolCap };
+        const weekly = quota.effectiveWindow === '7d';
+        const win = weekly ? group.weeklyQuota : fiveHour;
+        // Use the same raw reading as the Quotas page, even just before a threshold.
+        const remaining = quota.effectiveWindow ? win?.remainingFraction ?? null : null;
+        const used = quota.directionMode === 'used';
+        const pct = remaining === null ? '' : formatQuotaLevelPercent(used ? 100 - remaining * 100 : remaining * 100, used);
+        const pending = quota.isUnavailable && ((quota.requestedWindowMode !== '7d' && group.expired5h)
+            || (quota.requestedWindowMode !== '5h' && group.expired7d));
+        const label = pending ? `${tBi(quota.windowLabelEn, quota.windowLabelZh)} · ${awaiting}`
+            : `${tBi(quota.metricLabelEn, quota.metricLabelZh)} ${pct}`.trim();
+        const pool = resolvedHudCapSummary?.pools[(group.pool || group.key).toLowerCase()];
+        return { group, quota, remaining, pct, label, pending, reset: win?.resetTime, pool, cap: weekly ? pool?.weekly : pool?.fiveHour };
     });
-    let tightestQuotaHtml = '—';
-    let tightestQuotaCls = ' is-muted';
-    let tightestQuotaTip = '';
-    let quotaElapsedPct: number | null = null;
+    let quotaHtml = '—';
+    let quotaCls = ' is-muted';
+    let quotaTip = tBi('Waiting for quota data.', '等待配额数据。');
+    let quotaNote = '';
+    let shownGroup = '';
+    let quotaLabel = tBiHtml('Quota', '配额');
     if (input.isCustomModelActive) {
-        tightestQuotaHtml = tBiHtml('BYOK', '自定义');
-        tightestQuotaCls = '';
-        tightestQuotaTip = tBi('Custom / BYOK model isolated', '自定义模型配额独立');
+        quotaHtml = tBiHtml(plain ? 'Custom' : 'BYOK', '自定义');
+        quotaCls = '';
+        quotaTip = tBi('Custom model quota is separate.', '自定义模型配额独立。');
     } else {
-        const lowest = quotaRows.filter(row => row.quota.remainingPct !== null)
-            .sort((a, b) => a.quota.remainingPct! - b.quota.remainingPct!)[0];
+        const lowest = quotaRows.filter(r => r.remaining !== null).sort((a, b) => a.remaining! - b.remaining!)[0];
         if (lowest) {
-            const remaining = lowest.quota.remainingPct!;
-            const usedPct = Math.max(0, Math.min(100, 100 - remaining));
-            const resetMs = lowest.reset ? Date.parse(lowest.reset) : NaN;
-            const winDurationMs = lowest.quota.effectiveWindow === '7d' ? 7 * 24 * 3_600_000 : 5 * 3_600_000;
-            if (Number.isFinite(resetMs) && resetMs > now) {
-                quotaElapsedPct = Math.max(0, Math.min(100, ((winDurationMs - (resetMs - now)) / winDurationMs) * 100));
-            } else if (Number.isFinite(resetMs) && resetMs <= now) {
-                quotaElapsedPct = 100;
-            }
-            const reset = Number.isFinite(resetMs) ? resetCountdown(resetMs, now) : '';
-            const activeWinCap = lowest.quota.effectiveWindow === '7d' ? lowest.poolCap?.weekly : lowest.poolCap?.fiveHour;
-            const chipVal = showHudChipQuotaValue && activeWinCap?.compactChipValueText
-                ? `<span class="native-hud-chip-cap" data-hud-quota-value="true"> · ${esc(activeWinCap.compactChipValueText)}</span>`
-                : '';
-            const elapsedTickHtml = quotaElapsedPct !== null
-                ? `<span class="native-hud-quota-track" aria-hidden="true"><span class="native-hud-quota-fill" style="width:${usedPct.toFixed(1)}%"></span><span class="q-elapsed" style="left:${quotaElapsedPct.toFixed(1)}%"></span></span>`
-                : '';
-            tightestQuotaHtml = `${esc(lowest.label)}${chipVal}${elapsedTickHtml}`;
-            // Strict usedPct coloring (<65% Graphite/good, 65–84% Warn, >=85% Danger)
-            tightestQuotaCls = usedPct >= 85 ? ' is-danger' : usedPct >= 65 ? ' is-warn' : ' is-good';
-            const capTipSuffix = activeWinCap?.projection.isEstimated ? ` · ${activeWinCap.valueText}` : '';
-            tightestQuotaTip = `${lowest.group.label}: ${lowest.label}${capTipSuffix}${reset ? ` · ${reset}` : ''}`;
+            const { group, quota, remaining, pct, label, reset, cap } = lowest;
+            const horizon = quota.effectiveWindow!;
+            const weekly = horizon === '7d';
+            const vis = resolveQuotaUsedBarVisual(remaining! * 100, horizon);
+            const used = Number(vis.usedPct!.toPrecision(14));
+            const elapsed = computeQuotaWindowElapsedPct(reset, weekly ? 'weekly' : '5h', now);
+            const chipVal = showHudChipQuotaValue && cap?.compactChipValueText
+                ? `<span class="native-hud-chip-cap" data-hud-quota-value="true"> · ${esc(cap.compactChipValueText)}</span>` : '';
+            const showRemaining = quota.directionMode === 'remaining';
+            const period = weekly ? tBiHtml('Week', '每周') : '5h';
+            const usedText = tBiHtml('used', '已用');
+            // The elapsed-time tick shares an axis with consumption. Keep the
+            // used value adjacent to the fill even when the user asks for remaining.
+            const pattern = vis.barTone === 'is-healthy' ? '' :
+                `<svg aria-hidden="true" width="100%" height="100%"><rect width="100%" height="100%" fill="url(#${vis.patternId})"/></svg>`;
+            const meter = elapsed === null ? '' : ` <span style="white-space:nowrap"><span class="native-hud-quota-track" data-quota-horizon="${horizon}" aria-hidden="true"><span class="native-hud-quota-fill" style="width:${used}%">${pattern}</span><span class="q-elapsed" style="left:${elapsed}%"></span></span>${showRemaining ? ` ${usedText} ${esc(formatQuotaLevelPercent(used, true))}` : ''}</span>`;
+            shownGroup = group.key;
+            quotaLabel = esc(group.label);
+            quotaHtml = `${period} ${showRemaining ? tBiHtml('left', '剩余') : usedText} ${esc(pct)}${chipVal}${meter}`;
+            quotaCls = vis.showHankoAlert ? ' is-danger' : vis.barTone === 'is-warn' ? ' is-warn' : ' is-good';
+            const resetMs = Date.parse(reset || '');
+            const countdown = resetCountdown(resetMs, now);
+            const resetText = resetMs > now ? `${tBi('Resets in', '距重置')} ${countdown}` : countdown;
+            const tick = elapsed === null ? '' : ` · ${tBi('Tick: time elapsed', '刻度为已过时间')} ${formatQuotaWindowPercent(elapsed / 100)}`;
+            const alert = remaining === 0 ? tBi('Exhausted', '已用尽') : vis.showHankoAlert ? tBi('Very low', '即将用尽') : vis.barTone === 'is-warn' ? tBi('Low', '偏低') : '';
+            quotaNote = [group.label, label, alert, resetText].filter(Boolean).join(' · ') + tick;
+            quotaTip = quotaNote + (cap?.projection.isEstimated ? ` · ${cap.valueText}` : '');
+        } else if (quotaRows.some(row => row.pending)) {
+            quotaLabel = input.quotaWindowMode === '7d' ? tBiHtml('Week', '每周')
+                : input.quotaWindowMode === 'tightest' ? quotaLabel : '5h';
+            quotaHtml = tBiHtml('Awaiting update', '等待读取');
+            quotaTip = tBi('The reset time has passed. Refresh to check this cycle.', '已到重置时间，请刷新以读取本周期配额。');
         }
     }
     const quotaTipAttr = docRichTipAttrs({
         key: 'hud:chip:quota',
-        title: tBi('Model quota', '模型配额'),
-        body: tightestQuotaTip || tBi('Waiting for quota data.', '等待配额数据。'),
-        focusable: true,
+        title: shownGroup ? tBi('Lowest remaining quota', '剩余最少的配额') : tBi('Model quota', '模型配额'),
+        body: quotaTip,
     });
 
-    const teamHelperCount = input.swarmOverview
-        ? Math.max(0, (input.swarmOverview.members?.length ?? 0))
-        : (input.swarmTopology
-            ? Math.max(0, [...input.swarmTopology.nodesById.values()].filter(n => n.directParentId !== null).length)
-            : 0);
-    const teamChipCls = teamHelperCount > 0 ? ' is-good' : ' is-muted';
+    const group = input.swarmOverview;
+    const team = group && (group.rootId === activeCascadeId || group.members.some(m => m.cascadeId === activeCascadeId))
+        ? group : deriveSwarmOverviewFromTopology(input.swarmTopology, activeCascadeId ?? undefined, null, null);
+    const teamHelperCount = team ? team.members.filter(m => m.cascadeId !== team.rootId).length : current && input.swarmTopology ? 0 : null;
+    const teamChipCls = teamHelperCount ? ' is-good' : ' is-muted';
     const teamTipAttr = docRichTipAttrs({
         key: 'hud:chip:team',
-        title: copyReg === 'plain' ? tBi('Parallel Helpers', '并行协作助手') : tBi('Swarm Workers', 'Swarm 子代理'),
-        body: teamHelperCount > 0
-            ? tBi(`${teamHelperCount} parallel helper(s) linked to this conversation.`, `当前对话关联 ${teamHelperCount} 个并行协作子任务。`)
-            : tBi('Single-chat mode (0 parallel helpers).', '单对话模式（暂无并行子任务）。'),
-        focusable: true,
+        title: plain ? tBi('Parallel helpers', '协作助手') : tBi('Swarm workers', 'Swarm 子代理'),
+        body: teamHelperCount === null ? missing : tBi(`${teamHelperCount} helpers, excluding the main session.`, `关联 ${teamHelperCount} 个助手，不含主会话。`),
     });
 
     // Turn cache start (for expanded micro-breakdown drawer)
-    let turnCache = input.turnCacheInfo ?? null;
-    if (!turnCache && activeCascadeId) {
+    let turnCache = current && usage ? input.turnCacheInfo ?? null : null;
+    if (!turnCache && current && activeCascadeId) {
         const calls = input.gmConversations?.[activeCascadeId]?.calls
             ?? input.gmSummary?.conversations?.find(c => c.cascadeId === activeCascadeId)?.calls
             ?? [];
         if (calls.length > 0) {
             turnCache = analyzeUserTurnCacheStates(calls, {
-                orchestratorConfig: input.usage?.orchestratorConfig,
-                orchestratorHistory: input.usage?.orchestratorHistory,
+                orchestratorConfig: usage?.orchestratorConfig,
+                orchestratorHistory: usage?.orchestratorHistory,
                 orchestratorSettings: input.orchestratorSettings,
                 orchestratorPricingMode: input.orchestratorPricingMode,
             });
         }
     }
 
-    const rawModelLabel = input.usage
-        ? localizePickerEffortLabel(resolveModelId(input.usage.model) || input.usage.model, input.usage.modelDisplayName, getLanguage())
-        : tBi('No active conversation', '无活跃会话');
-    const modelLabel = input.privacyMasked && input.usage ? maskAccountText(rawModelLabel) : rawModelLabel;
-    const activeRoute = input.usage ? resolveActiveOrchestratorRoute(input.usage) : null;
-    const rawRouteText = activeRoute ? ` · ${activeRoute.plannerLabel} → ${activeRoute.executorLabel}` : '';
-    const routeText = input.privacyMasked && rawRouteText ? maskAccountText(rawRouteText) : rawRouteText;
+    const model = obsProj?.measuredModel || usage?.model;
+    const rawModelLabel = model
+        ? localizePickerEffortLabel(resolveModelId(model) || model, model === usage?.model && usage.modelDisplayName || getModelDisplayName(model), getLanguage())
+        : activeCascadeId ? tBi('Model not reported', '模型未上报') : tBi('No active conversation', '无活跃会话');
+    const activeRoute = current && usage ? resolveActiveOrchestratorRoute(usage) : null;
+    const route = activeRoute ? ` · ${activeRoute.plannerLabel} → ${activeRoute.executorLabel}` : '';
+    const worker = obsProj?.subjectKind === 'worker' || obsProj?.subjectKind === 'subagent';
+    const modelLabel = input.privacyMasked ? maskAccountText(rawModelLabel + route) : rawModelLabel + route;
 
-    const topSegmentsText = input.contextBreakdown && input.contextBreakdown.segments.length > 0
-        ? input.contextBreakdown.segments
-            .slice(0, 3)
-            .map(s => `${tBi(s.labelEn, s.labelZh)} ${formatCompactTokens(s.tokens)}`)
-            .join(' · ')
-        : (reading && reading.used !== null && reading.limit !== null
-            ? `${formatCompactTokens(reading.used)} / ${formatCompactTokens(reading.limit)} tokens`
-            : tBi('Awaiting context telemetry', '等待上下文数据'));
+    const segments = current && usage && !obsProj?.isIncomplete ? input.contextBreakdown?.segments : null;
+    const topSegmentsText = segments?.length
+        ? segments.slice(0, 3).map(s => `${tBi(s.labelEn, s.labelZh)} ${formatCompactTokens(s.tokens)}`).join(' · ')
+        : ctxDetail;
 
     const turnCacheLabel = turnCache?.latestTurn && turnCache.latestTurn.cacheStart !== 'unknown'
         ? (() => {
@@ -1146,29 +1260,23 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                 ? tBi('Warm', '热缓存')
                 : lt.cacheStart === 'partial'
                     ? tBi('Partial', '部分命中')
-                    : tBi('Cold', '冷启动');
+                    : tBi('Cold', '未命中');
             const deltaStr = lt.netContextDeltaTokens !== null
                 ? ` · Δ ${lt.netContextDeltaTokens >= 0 ? '+' : '−'}${formatCompactTokens(Math.abs(lt.netContextDeltaTokens))}`
                 : '';
             return `${stateStr}${lt.cacheHitPct !== null ? ` (${lt.cacheHitPct.toFixed(0)}%)` : ''}${deltaStr}`;
         })()
-        : cacheVal;
+        : tBi('Turn not reported', '本轮未上报');
 
-    const todayCostDisplay = typeof input.todayCostUsd === 'number' && Number.isFinite(input.todayCostUsd) && input.todayCostUsd >= 0
-        ? formatCurrencyAmount(input.todayCostUsd, input.displayCurrency)
-        : null;
-    const sessionCostDisplay = typeof obsSessionCostUsd === 'number' && Number.isFinite(obsSessionCostUsd) && obsSessionCostUsd >= 0
-        ? formatCurrencyAmount(obsSessionCostUsd, input.displayCurrency)
-        : null;
-
-    const quotaSummaryText = input.isCustomModelActive
-        ? tBi('Custom model isolated', '自定义模型配额独立')
-        : quotaRows.length > 0
-            ? quotaRows.slice(0, 3).map(row => `${row.group.label} ${row.label}`).join(' · ')
-            : '—';
+    const quotaSummaryText = input.isCustomModelActive ? quotaTip
+        : [quotaNote, ...quotaRows.filter(row => row.group.key !== shownGroup)
+            .map(row => `${row.group.label} ${row.label}`)].filter(Boolean).slice(0, 3).join(' · ') || quotaTip;
     const hudDrawerCapsText = !input.isCustomModelActive && resolvedHudCapSummary
         ? Object.values(resolvedHudCapSummary.pools)
-            .map(p => `${p.label}: 5h ${p.fiveHour.compactValueText} · 7d ${p.weekly.compactValueText}`)
+            .map(p => {
+                const group = quotaRows.find(row => row.pool === p)?.group;
+                return `${p.label}: 5h ${group?.expired5h ? awaiting : p.fiveHour.compactValueText} · 7d ${group?.expired7d ? awaiting : p.weekly.compactValueText}`;
+            })
             .join(' | ')
         : '';
 
@@ -1176,63 +1284,61 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
         ? ` data-observation-subject="${esc(obsProj.subjectCascadeId ?? '')}" data-observation-data-rev="${obsProj.dataRevision}" data-observation-pct="${esc(obsProj.primaryPctText)}" data-observation-denom="${obsProj.denominatorTokens ?? ''}" data-observation-basis="${esc(obsProj.actualBasis)}" data-observation-health="${esc(obsProj.healthStatus)}" data-observation-fill="${obsProj.geometryFillPct}" data-compaction-warning="${esc(obsProj.compactionWarningActive ? obsProj.compactionWarningLevel : 'none')}"`
         : '';
 
-    return `<section class="native-hud-bar" id="nativeHudBar" data-native-hud="true" data-hud-expanded="false"${hudObsAttrs} aria-label="${esc(tBi('Ambient telemetry HUD', '顶部紧凑遥测 HUD'))}">
+    return `<section class="native-hud-bar" id="nativeHudBar" data-native-hud="true" data-hud-expanded="false"${hudObsAttrs} aria-label="${esc(tBi('Session and quota summary', '会话与配额简栏'))}">
         <div class="native-hud-strip">
             <div class="native-hud-metrics">
-                <button type="button" class="native-hud-chip${ringTone}" data-hud-metric="context" data-hud-target-tab="context"${ctxTipAttr}>
+                <button type="button" class="native-hud-chip${ringTone}" data-hud-metric="context" data-hud-target-tab="context" data-navigate-tab="context"${ctxTipAttr}>
                     <svg class="native-hud-ring-svg" viewBox="0 0 24 24" aria-hidden="true">
                         <circle class="native-hud-ring-track" cx="12" cy="12" r="8"></circle>
                         <circle class="native-hud-ring-fill" cx="12" cy="12" r="8" stroke-dasharray="${ringCircumference.toFixed(2)}" stroke-dashoffset="${ringOffset.toFixed(2)}"></circle>
                     </svg>
-                    <span class="native-hud-chip-label">${tBiHtml('Ctx', '上下文')}</span>
-                    <span class="native-hud-chip-val">${esc(ctxPctText)}</span>
+                    <span class="native-hud-chip-label">${tBiHtml('Context', '上下文')}</span>
+                    <span class="native-hud-chip-val">${esc(ctxPctText)}</span>${compaction ? `<span class="sr-only">${esc(compaction)}</span>` : ''}
                 </button>
-                <button type="button" class="native-hud-chip${speedChipCls}" data-hud-metric="speed" data-hud-target-tab="requests"${speedAttr}${speedTipAttr}>
+                <button type="button" class="native-hud-chip${speedChipCls}" data-hud-metric="speed" data-hud-target-tab="requests" data-navigate-tab="requests"${speedAttr}${speedTipAttr}>
                     <span class="native-hud-chip-label">${tBiHtml('Speed', '速度')}</span>
                     <span class="native-hud-chip-val">${speedValHtml}</span>
-                    <span class="native-hud-ttft-inline${ttftCls}" data-hud-metric="ttft"${ttftTipAttr}> · <span class="native-hud-chip-val">${esc(ttftVal)}</span></span>
+                    <span class="native-hud-ttft-inline${ttftCls}" data-hud-metric="ttft" data-navigate-tab="requests"${ttftTipAttr}> · <span class="native-hud-chip-val"><span class="sr-only">${tBiHtml('First token', '首字响应')}</span>${esc(ttftVal)}</span></span>
                 </button>
-                <button type="button" class="native-hud-chip${cacheCls}" data-hud-metric="cache" data-hud-target-tab="context"${cacheTipAttr}>
+                <button type="button" class="native-hud-chip${cacheCls}" data-hud-metric="cache" data-hud-target-tab="context" data-navigate-tab="context"${cacheTipAttr}>
                     <span class="native-hud-chip-label">${tBiHtml('Cache', '缓存')}</span>
                     <span class="native-hud-chip-val">${esc(cacheVal)}</span>
                 </button>
-                <button type="button" class="native-hud-chip${costCls}" data-hud-metric="cost" data-hud-target-tab="usage"${costTipAttr}>
-                    <span class="native-hud-chip-label">${tBiHtml('Cost', '费用')}</span>
-                    <span class="native-hud-chip-val">${esc(costDisplay)}</span>
+                <button type="button" class="native-hud-chip${costCls}" data-hud-metric="cost" data-hud-target-tab="usage" data-navigate-tab="usage"${costTipAttr}>
+                    <span class="native-hud-chip-label">${todayOnly ? tBiHtml('Today', '今日') : tBiHtml('Cost', '费用')}</span>
+                    <span class="native-hud-chip-val">${primaryCostUsd === null ? '—' : `≈${esc(costDisplay)}`}</span>
                 </button>
-                <button type="button" class="native-hud-chip${tightestQuotaCls}" data-hud-metric="quota" data-hud-target-tab="quotas"${quotaTipAttr}>
-                    <span class="native-hud-chip-label">${tBiHtml('Quota', '配额')}</span>
-                    <span class="native-hud-chip-val">${tightestQuotaHtml}</span>
+                <button type="button" class="native-hud-chip${quotaCls}" data-hud-metric="quota" data-hud-target-tab="quotas" data-navigate-tab="quotas"${quotaTipAttr}>
+                    <span class="native-hud-chip-label"${shownGroup ? ' style="flex:none;max-width:7em;white-space:normal"' : ''}>${quotaLabel}</span>
+                    <span class="native-hud-chip-val">${quotaHtml}</span>
                 </button>
-                <button type="button" class="native-hud-chip${teamChipCls}" data-hud-metric="team" data-hud-target-tab="sessions" data-hud-team-count="${teamHelperCount}"${teamTipAttr}>
+                <button type="button" class="native-hud-chip${teamChipCls}" data-hud-metric="team" data-hud-target-tab="sessions" data-navigate-tab="sessions" data-hud-team-count="${teamHelperCount ?? ''}"${teamTipAttr}>
                     <span class="native-hud-chip-label">${copyReg === 'plain' ? tBiHtml('Team', '协作') : tBiHtml('Swarm', 'Swarm')}</span>
-                    <span class="native-hud-chip-val tnum">${teamHelperCount}</span>
+                    <span class="native-hud-chip-val tnum">${teamHelperCount ?? '—'}</span>
                 </button>
             </div>
             <button type="button" class="native-hud-toggle" id="nativeHudToggle"
                 data-action="toggleNativeHud" aria-expanded="false" aria-controls="nativeHudDrawer"
-                aria-label="${esc(tBi('Toggle HUD micro-breakdown', '展开或收起 HUD 明细'))}">
+                aria-label="${esc(tBi('Toggle details', '展开或收起明细'))}">
                 <span>${tBiHtml('Details', '明细')}</span>
-                ${HUD_CHEVRON_SVG}
+                ${ICON.chevron}
             </button>
         </div>
         <div class="native-hud-drawer" id="nativeHudDrawer" data-hud-masked="${input.privacyMasked ? 'true' : 'false'}" hidden>
             <div class="native-hud-drawer-head">
-                <span class="native-hud-drawer-model">${esc(modelLabel)}${esc(routeText)}</span>
-                ${reading && reading.used !== null && reading.limit !== null
-            ? `<span>${esc(formatCompactTokens(reading.used))} / ${esc(formatCompactTokens(reading.limit))} tokens</span>`
-            : ''}
+                <span class="native-hud-drawer-model">${worker ? `${esc(t('swarm.inspectedWorker'))} · ` : ''}${esc(modelLabel)}</span>
+                ${usedLimit ? `<span>${esc(usedLimit)} ${tBiHtml('tokens', '词元')}</span>` : ''}
             </div>
             <div class="native-hud-drawer-grid">
                 <div class="native-hud-card">
                     <span class="native-hud-card-label">${tBiHtml('Context Breakdown', '上下文构成')}</span>
-                    <span class="native-hud-card-val">${esc(ctxPctText)}</span>
+                    <span class="native-hud-card-val">${esc(ctxPctText)}${ctxNote ? ` · ${esc(ctxNote)}` : ''}</span>
                     <span class="native-hud-card-sub">${esc(topSegmentsText)}</span>
                 </div>
                 <div class="native-hud-card">
                     <span class="native-hud-card-label">${copyReg === 'plain' ? tBiHtml('Speed & First Token', '速度与首字响应') : tBiHtml('Speed & TTFT', '速度与首字延迟')}</span>
                     <span class="native-hud-card-val">${speedValHtml} · ${esc(ttftVal)}</span>
-                    <span class="native-hud-card-sub">${esc(speedTip || (primary?.weightedGenTokPerSec ? `${tBi('Avg', '均值')} ${fmtHudSpeed(primary.weightedGenTokPerSec)}` : '—'))}</span>
+                    <span class="native-hud-card-sub">${esc(speedTip)}</span>
                 </div>
                 <div class="native-hud-card">
                     <span class="native-hud-card-label">${tBiHtml('Prompt Cache & Turn', '提示词缓存与轮次')}</span>
@@ -1240,8 +1346,8 @@ export function buildNativeHudHtml(input: NativeHudBuildInput): string {
                     <span class="native-hud-card-sub">${esc(turnCacheLabel)}</span>
                 </div>
                 <div class="native-hud-card">
-                    <span class="native-hud-card-label">${tBiHtml('Cost & Quotas', '费用与配额')}</span>
-                    <span class="native-hud-card-val">${esc(sessionCostDisplay || costDisplay)}${todayCostDisplay && sessionCostDisplay ? ` (${tBi('Today', '今日')} ${esc(todayCostDisplay)})` : ''}</span>
+                    <span class="native-hud-card-label">${tBiHtml('Estimates & quotas', '费用估算与配额')}</span>
+                    <span class="native-hud-card-val">${tBiHtml('Session', '会话')} ${esc(session === null ? '—' : costDisplay)}${today !== null ? ` · ${tBiHtml('Today', '今日')} ${esc(formatCurrencyAmount(today, input.displayCurrency))}` : ''}</span>
                     <span class="native-hud-card-sub">${esc(quotaSummaryText)}</span>
                     ${hudDrawerCapsText ? `<span class="native-hud-card-sub native-hud-quota-caps" data-hud-quota-caps="true">${esc(hudDrawerCapsText)}</span>` : ''}
                 </div>
@@ -1267,12 +1373,14 @@ export function buildMonitorMastheadControlsHtml(extras: MonitorDocumentV1175Ext
     const locked = Boolean(extras.lockToMainAgent);
     const currentLang = getLanguage();
 
-    const privacyMasked = extras.privacyMasked !== false;
-    const activeOption = activeId ? options.find(o => o.cascadeId === activeId) : undefined;
+    const identities = currentDisplayMetadata(extras)?.displayIdentities;
+    const activeOption = activeId ? identities?.get(activeId) : undefined;
     const followSuffix = !pinnedId && activeOption
-        ? ` · ${privacyMasked ? tReg('privacy.maskedToken') : truncateText(activeOption.title || activeId.slice(0, 8), 24)}`
+        ? ` · ${truncateText(activeOption.sessionLabel, 30)}`
         : '';
-    const followLabel = `${tBi('Follow Active', '跟随活跃会话')}${followSuffix}`;
+    const follow = currentLang === 'both' && extras.primaryCompactLang
+        ? tBi('Follow Active', '跟随活跃会话', ' / ', extras.primaryCompactLang) : tBi('Follow Active', '跟随活跃会话');
+    const followLabel = follow + followSuffix;
 
     const optionTags: string[] = [
         `<option value=""${!pinnedId ? ' selected' : ''}>${esc(followLabel)}</option>`,
@@ -1280,10 +1388,10 @@ export function buildMonitorMastheadControlsHtml(extras: MonitorDocumentV1175Ext
     for (let idx = 0; idx < options.length; idx++) {
         const opt = options[idx];
         const isSelected = Boolean(pinnedId && opt.cascadeId === pinnedId);
-        const label = formatConversationOptionLabel(opt, privacyMasked, idx);
-        const opaqueIdx = `s:${idx + 1}`;
+        const display = identities?.get(opt.cascadeId);
+        const label = formatConversationOptionLabel(opt, idx, display);
         optionTags.push(
-            `<option value="${esc(opt.cascadeId)}"${isSelected ? ' selected' : ''} data-session-handle="${opaqueIdx}" data-subagent="${opt.isSubagent ? 'true' : 'false'}" data-active="${opt.isActive ? 'true' : 'false'}">${esc(label)}</option>`,
+            `<option value="${esc(opt.cascadeId)}"${isSelected ? ' selected' : ''} data-session-handle="${esc(display?.sessionHandle ?? '')}" data-workspace-handle="${esc(display?.workspaceHandle ?? '')}" data-subagent="${opt.isSubagent ? 'true' : 'false'}" data-active="${opt.isActive ? 'true' : 'false'}">${esc(label)}</option>`,
         );
     }
 
@@ -1306,7 +1414,7 @@ export function buildMonitorMastheadControlsHtml(extras: MonitorDocumentV1175Ext
     const lockTipAttrs = docRichTipAttrs({
         key: 'topbar:lock-main',
         title: tBi('Lock to Main Agent', '锁定主会话'),
-        body: tBi('Ignore background subagents and stay on the main conversation.', '忽略后台子智能体，保持聚焦主会话。'),
+        body: tBi('Stay on the main session while assistants work in the background.', '后台助手继续运行，面板保持显示主会话。'),
         meta: locked ? tBi('Locked', '已锁定') : tBi('Unlocked', '未锁定'),
     });
 
@@ -1329,7 +1437,7 @@ export function buildMonitorMastheadControlsHtml(extras: MonitorDocumentV1175Ext
             </label>
             <button type="button" class="lock-main-btn${locked ? ' is-locked' : ''}" id="lockMainBtn"
                 data-action="toggleLockMain" aria-pressed="${locked ? 'true' : 'false'}"${lockTipAttrs}>
-                ${locked ? LOCK_ICON_SVG : UNLOCK_ICON_SVG}
+                ${locked ? ICON.lock : ICON.unlock}
                 <span>${tBiHtml('Lock to Main Agent', '锁定主会话')}</span>
             </button>
         </div>
@@ -1387,14 +1495,37 @@ function resolveDailyLedgerBuckets(params: MonitorDocumentBuildParams): {
     };
 }
 
+const fallbackDisplaySecret = randomBytes(32);
+
 /**
  * Build incremental tab HTML fragments (shared by initial document build,
  * VS Code `updateTabs` messages, and App Sidecar `/api/snapshot`).
  */
 export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): MonitorTabsPayload {
-    const extras = resolveExtras(params);
+    let extras = resolveExtras(params);
+    let display = currentDisplayMetadata(extras);
+    if (!display) {
+        // Headless fixtures, legacy callers and mismatched snapshots never get
+        // a local label grant. Rebuild aliases without retaining any old labels.
+        const current = params.currentUsage ?? params.data;
+        display = buildDisplayMetadata({
+            scope: { host: 'standalone' }, secret: fallbackDisplaySecret, language: getLanguage(),
+        }, {
+            trajectories: params.allTrajectories ?? [],
+            fallbacks: [current ? [current] : [], params.allTrajectoryUsages ?? [], Object.values(params.gmConversations ?? {}),
+                params.gmFullSummary?.conversations ?? [], params.gmSummary?.conversations ?? [], extras.conversationOptions ?? []],
+            active: [], settled: [],
+        });
+        params = withDisplayMetadata({ ...params, conversationOptions: extras.conversationOptions }, display);
+        extras = resolveExtras(params);
+        display = currentDisplayMetadata(extras) ?? display;
+    }
     const rawUsage = params.currentUsage !== undefined ? params.currentUsage : (params.data ?? null);
     const usage = extras.observation && extras.observation.subjectCascadeId !== rawUsage?.cascadeId ? null : rawUsage;
+    // Overview, Context and the HUD must all discard the previous subject's checkpoints.
+    const scopedContextBreakdown = extras.observation && (!usage || extras.observation.isZeroStepFresh)
+        ? null
+        : extras.contextBreakdown;
     const monitorStatus = normalizeMonitorStatus(params.monitorStatus ?? params.backendStatus, usage);
     const allUsages = params.allTrajectoryUsages ?? (usage ? [usage] : []);
     const allTrajectories = params.allTrajectories ?? [];
@@ -1424,7 +1555,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
     const gmFullSummary = params.gmFullSummary ?? gmSummary;
     const gmConversations = params.gmConversations ?? {};
     const { store: pricingStore, customPricing } = resolvePricingStore(params);
-    const dailyStore = resolveDailyStore(params);
+    const dailyStore = extras.calendarOptions?.archiveState ? undefined : resolveDailyStore(params);
     const now = params.now ?? Date.now();
     const nowDate = new Date(now);
     const calYear = params.calendarYear ?? nowDate.getFullYear();
@@ -1469,6 +1600,66 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             })
             : null);
     const resolvedQuotaCapSummary = rawQuotaCapSummary && privacyMasked ? maskQuotaCapOutput(rawQuotaCapSummary) : rawQuotaCapSummary;
+    const appSettingsRec = (extras.appSettings ?? {}) as Record<string, unknown>;
+    const settingsRec = (params.settings ?? {}) as Record<string, unknown>;
+    const copyRegister = extras.copyRegister ?? getCopyRegister();
+    const a11yPatternOverlay = extras.appSettings?.a11yPatternOverlay === true;
+    const contextWarnPct = typeof (appSettingsRec.contextWarnPct ?? settingsRec.contextWarnPct) === 'number'
+        ? Number(appSettingsRec.contextWarnPct ?? settingsRec.contextWarnPct)
+        : 65;
+    const contextCriticalPct = typeof (appSettingsRec.contextCriticalPct ?? settingsRec.contextCriticalPct) === 'number'
+        ? Number(appSettingsRec.contextCriticalPct ?? settingsRec.contextCriticalPct)
+        : 85;
+
+    const modelFor = requestModelLookup(customPricing, orchestratorPricingMode);
+    const liveRows = buildRequestLedgerRowsFromTelemetry({
+        gmSummary: gmFullSummary ?? gmSummary,
+        gmConversations,
+        display, modelFor,
+        surface: extras.surface ?? 'ide',
+        privacyMasked,
+        nowMs: now,
+    });
+    const historyNotice = requestHistoryNotice(params.historyState, liveRows.length);
+    const island = { rows: liveRows, history: historyNotice ? undefined : encodeRequestHistory(display, liveRows, now, modelFor),
+        historyState: params.historyState, currency: displayCurrency };
+    const requestRows = decodeRequestRows(island);
+    const isEmptySessionState = !usage && allTrajectories.length === 0 && requestRows.length === 0;
+    const requestsDataIsland = `<template id="acmRequestsRowsJson" data-requests-island="true" hidden>${safeJsonForDataScript(island)}</template>`;
+    const hasContextProseItems = [
+        ...(gmSummary?.conversations ?? []),
+        ...Object.values(gmConversations),
+    ].some((conv) =>
+        (conv?.checkpointSummaries?.length ?? 0) > 0
+        || (conv?.systemContextItems?.length ?? 0) > 0
+        || (conv?.calls ?? []).some(
+            (call) => (call.checkpointSummaries?.length ?? 0) > 0 || (call.systemContextItems?.length ?? 0) > 0,
+        ),
+    );
+    const maskedProseSentinelHtml = privacyMasked && hasContextProseItems
+        ? '<span class="sr-only" data-masked-context-items="true">[Redacted]</span>'
+        : '';
+    const requestsHtml = buildRequestsTabContent(requestRows, {
+        historyNotice,
+        viewportWidthPx: extras.viewportWidthPx,
+        currency: displayCurrency,
+        privacyMasked,
+        copyRegister,
+        usePatterns: a11yPatternOverlay,
+        emptySessionState: isEmptySessionState,
+        filter: { nowMs: now },
+    }) + maskedProseSentinelHtml + requestsDataIsland;
+
+    const activeConvCalls = resolvedActiveCascadeId && !extras.observation?.isZeroStepFresh
+        ? (gmConversations[resolvedActiveCascadeId]?.calls
+            ?? gmSummary?.conversations?.find(c => c.cascadeId === resolvedActiveCascadeId)?.calls
+            ?? [])
+        : [];
+    // All three surfaces use the same account-scoped summary and pricing for this render.
+    const activeOverviewTelemetry = extras.observation && (!extras.observation.subjectCascadeId || extras.observation.isZeroStepFresh)
+        ? null
+        : extractOverviewTelemetry(gmSummary, resolvedActiveCascadeId, customPricing, orchestratorPricingMode);
+
     const overviewHtml = buildOverviewTabContent(
         usage,
         modelConfigs,
@@ -1477,6 +1668,8 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         monitorStatus,
         now,
         {
+            requests: requestRows, historyNotice, copyRegister, a11yPatternOverlay, activeOverviewTelemetry,
+            diagnosticsHandle: usage ? display.displayIdentities.get(usage.cascadeId)?.sessionHandle : undefined,
             gmSummary,
             gmConversations,
             customPricing,
@@ -1487,7 +1680,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             quotaSummary,
             todayCostUsd: params.todayCostUsd,
             sessionCostUsd: params.sessionCostUsd,
-            contextBreakdown: extras.contextBreakdown,
+            contextBreakdown: scopedContextBreakdown,
             quotaRunways: extras.quotaRunways,
             isCustomModelActive: extras.isCustomModelActive,
             staleState: extras.staleState,
@@ -1501,6 +1694,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             orchestratorSplit: extras.orchestratorSplit,
             observation: extras.observation,
             inspectedMemberId: extras.inspectedMemberId,
+            lockToMainAgent: extras.lockToMainAgent,
             inspectedMemberLabel: extras.inspectedMemberLabel,
             lockedRootId: extras.lockedRootId,
             lockPendingUnavailable: extras.lockPendingUnavailable,
@@ -1531,101 +1725,20 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             showQuotaValue: extras.showQuotaValue,
         },
     );
-
-    const appSettingsRec = (extras.appSettings ?? {}) as Record<string, unknown>;
-    const settingsRec = (params.settings ?? {}) as Record<string, unknown>;
-    const copyRegister: CopyRegister =
-        (appSettingsRec.copyRegister === 'technical' || settingsRec.copyRegister === 'technical')
-            ? 'technical'
-            : getCopyRegister();
-    const a11yPatternOverlay = Boolean(
-        appSettingsRec.a11yPatternOverlay ?? settingsRec.a11yPatternOverlay ?? false,
-    );
-    const contextWarnPct = typeof (appSettingsRec.contextWarnPct ?? settingsRec.contextWarnPct) === 'number'
-        ? Number(appSettingsRec.contextWarnPct ?? settingsRec.contextWarnPct)
-        : 65;
-    const contextCriticalPct = typeof (appSettingsRec.contextCriticalPct ?? settingsRec.contextCriticalPct) === 'number'
-        ? Number(appSettingsRec.contextCriticalPct ?? settingsRec.contextCriticalPct)
-        : 85;
-
-    const allModelNamesForTariffs = new Set<string>();
-    for (const c of (gmFullSummary ?? gmSummary)?.conversations ?? []) {
-        for (const call of c.calls ?? []) {
-            if (call.model) { allModelNamesForTariffs.add(call.model); }
-            if (call.modelDisplay) { allModelNamesForTariffs.add(call.modelDisplay); }
-        }
-    }
-    for (const c of Object.values(gmConversations)) {
-        for (const call of c?.calls ?? []) {
-            if (call.model) { allModelNamesForTariffs.add(call.model); }
-            if (call.modelDisplay) { allModelNamesForTariffs.add(call.modelDisplay); }
-        }
-    }
-    const requestTariffs = buildRequestTariffsMap(
-        [...allModelNamesForTariffs],
-        customPricing,
-        orchestratorPricingMode,
-        now,
-    );
-    const requestRows = buildRequestLedgerRowsFromTelemetry({
-        gmSummary: gmFullSummary ?? gmSummary,
-        gmConversations,
-        allTrajectories,
-        surface: extras.surface ?? 'ide',
-        privacyMasked,
-        nowMs: now,
-        tariffs: requestTariffs,
-    });
-    const isEmptySessionState = !usage && allTrajectories.length === 0 && requestRows.length === 0;
-    const requestsDataIsland = `<template id="acmRequestsRowsJson" data-requests-island="true" hidden>${esc(safeJsonForDataScript({
-        rows: requestRows,
-        tariffs: requestTariffs,
-    }))}</template>`;
-    const hasContextProseItems = [
-        ...(gmSummary?.conversations ?? []),
-        ...Object.values(gmConversations),
-    ].some((conv) =>
-        (conv?.checkpointSummaries?.length ?? 0) > 0
-        || (conv?.systemContextItems?.length ?? 0) > 0
-        || (conv?.calls ?? []).some(
-            (call) => (call.checkpointSummaries?.length ?? 0) > 0 || (call.systemContextItems?.length ?? 0) > 0,
-        ),
-    );
-    const maskedProseSentinelHtml = privacyMasked && hasContextProseItems
-        ? '<span class="sr-only" data-masked-context-items="true">[Redacted]</span>'
-        : '';
-    const requestsHtml = buildRequestsTabContent(requestRows, {
-        viewportWidthPx: extras.viewportWidthPx,
-        currency: displayCurrency,
-        privacyMasked,
-        copyRegister,
-        usePatterns: a11yPatternOverlay,
-        emptySessionState: isEmptySessionState,
-        tariffs: requestTariffs,
-        filter: { nowMs: now },
-    }) + maskedProseSentinelHtml + requestsDataIsland;
-
-    const activeConvCalls = resolvedActiveCascadeId
-        ? (gmConversations[resolvedActiveCascadeId]?.calls
-            ?? gmSummary?.conversations?.find(c => c.cascadeId === resolvedActiveCascadeId)?.calls
-            ?? [])
-        : [];
-    const activeOverviewTelemetry = extractOverviewTelemetry(
-        gmSummary,
-        resolvedActiveCascadeId,
-        customPricing,
-        orchestratorPricingMode,
-    );
     const contextReading = usage ? getContextReading(usage) : null;
     const contextBasis: 'compaction' | 'native' = extras.contextPctBasis === 'native' ? 'native' : 'compaction';
-    const contextHtml = buildContextTabContent({
+    const contextOptions = {
+        requests: liveRows,
+        activeIdentity: resolvedActiveCascadeId ? display.displayIdentities.get(resolvedActiveCascadeId) : undefined,
+        observation: extras.observation,
+        displayPolicy: display.displayPolicy,
         usedTokens: extras.observation
             ? (extras.observation.isIncomplete ? null : extras.observation.usedTokens)
-            : (contextReading?.used ?? (extras.contextBreakdown ? extras.contextBreakdown.usedTokens : null)),
-        compactionLimitTokens: extras.observation?.compactionLimit ?? contextReading?.limit ?? extras.contextBreakdown?.effectiveBudgetTokens ?? null,
-        nativeLimitTokens: extras.observation?.nativeLimit ?? extras.contextBreakdown?.nativeLimitTokens ?? null,
+            : (contextReading?.used ?? scopedContextBreakdown?.usedTokens ?? null),
+        compactionLimitTokens: extras.observation?.compactionLimit ?? contextReading?.limit ?? scopedContextBreakdown?.effectiveBudgetTokens ?? null,
+        nativeLimitTokens: extras.observation?.nativeLimit ?? scopedContextBreakdown?.nativeLimitTokens ?? null,
         basis: contextBasis,
-        legacyBreakdown: extras.contextBreakdown ?? null,
+        legacyBreakdown: scopedContextBreakdown ?? null,
         modelId: usage?.model ?? null,
         modelLabel: usage?.modelDisplayName ?? null,
         sessionCallCount: activeConvCalls.length,
@@ -1637,23 +1750,22 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         a11yPatternOverlay,
         privacyMasked,
         copyRegister,
-    });
+    };
+    const contextHtml = buildContextTabContent(contextOptions);
 
-    const chatsHtml = buildChatHistoryTabContent(
-        allTrajectories,
-        usage,
-        gmSummary,
-        gmConversations,
-        workspaceUri,
-        undefined,
-        {
-            swarmTopology: extras.swarmTopology,
-            swarmOverview,
-            inspectedMemberId: extras.inspectedMemberId,
-            lockedRootId: extras.lockedRootId,
-            displayCurrency,
-            privacyMasked,
-        },
+    const chatOptions = {
+        historyNotice,
+        swarmTopology: extras.swarmTopology,
+        swarmOverview,
+        inspectedMemberId: extras.inspectedMemberId,
+        lockedRootId: extras.lockedRootId,
+        displayCurrency, privacyMasked, copyRegister, a11yPatternOverlay,
+        requests: requestRows,
+        displayIdentities: extras.displayIdentities,
+        activeCascadeId: resolvedActiveCascadeId ?? undefined,
+    };
+    const chatsHtml = buildSessionsDashboardContent(
+        allTrajectories, usage, gmSummary, gmConversations, workspaceUri, undefined, chatOptions,
     );
 
     const monthCosts = pricingStore && dailyStore?.getMonthCostBreakdown(nowDate.getFullYear(), nowDate.getMonth() + 1);
@@ -1669,6 +1781,8 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             {
                 orchestratorSettings: params.orchestratorSettings,
                 ledgerDateKey: params.ledgerDateKey,
+                now,
+                copyRegister,
                 orchestratorPricingMode,
                 currency: displayCurrency,
             },
@@ -1676,6 +1790,9 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         : `<p class="empty-msg">${tBiHtml('Initializing...', '初始化中...')}</p>`;
 
     const modelsHtml = buildModelsTabContent(userInfo, modelConfigs, {
+        copyRegister,
+        a11yPatternOverlay,
+        nowMs: now,
         orchestratorSettings: params.orchestratorSettings,
         quotaSummary,
         customPricing,
@@ -1708,6 +1825,8 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         ? { [extras.swarmGroupCost.rootId]: extras.swarmGroupCost }
         : undefined;
     const defaultCalendarOptions: CalendarRenderOptions = {
+        copyRegister,
+        a11yPatternOverlay,
         ...(hasLiveLedgerData
             ? {
                 liveLedger: {
@@ -1728,30 +1847,35 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         ...(resolvedQuotaCapSummary ? { quotaCapSummary: resolvedQuotaCapSummary } : {}),
         now,
     };
-    const mergedCalendarOptions: CalendarRenderOptions = extras.calendarOptions
-        ? { ...defaultCalendarOptions, ...extras.calendarOptions, privacyMasked: privacyMasked || extras.calendarOptions.privacyMasked === true }
-        : defaultCalendarOptions;
+    const mergedCalendarOptions = {
+        ...defaultCalendarOptions, ...extras.calendarOptions,
+        privacyMasked: privacyMasked || extras.calendarOptions?.privacyMasked === true,
+        workspaceDisplayIdentities: display.workspaceDisplayIdentities,
+    };
 
-    const calendarHtml = buildCalendarTabContent(dailyStore, calYear, calMonth, mergedCalendarOptions);
+    const calendarHtml = buildCalendarDashboardContent(dailyStore, calYear, calMonth, mergedCalendarOptions);
     const profileHtml = buildProfileContent(userInfo, activeBillingDay, {
         privacyMasked,
         accountHandle: activeAccountHandle || undefined,
     });
     const aboutHtml = buildAboutTabContent(extras.version, {
         surface: extras.surface ?? 'ide',
+        copyRegister,
         updateStatus: resolvedUpdateStatus,
         now,
     });
 
     const surfaceNativeHudSetting = extras.surface === 'app-sidecar'
-        ? extras.appSettings?.appShowNativeHudBar
-        : extras.appSettings?.ideShowNativeHudBar;
+        ? extras.appSettings?.appShowNativeHudBar ?? params.settings?.appShowNativeHudBar
+        : extras.appSettings?.ideShowNativeHudBar ?? params.settings?.ideShowNativeHudBar;
     const showNativeHudBar = surfaceNativeHudSetting
         ?? extras.appSettings?.showNativeHudBar
         ?? params.settings?.showNativeHudBar
         ?? (extras.surface === 'app-sidecar');
     const nativeHudHtml = showNativeHudBar
         ? buildNativeHudHtml({
+            activeOverviewTelemetry,
+            speedMetricMode: extras.speedMetricMode,
             quotaWindowMode: extras.quotaWindowMode,
             quotaDirectionMode: extras.quotaDirectionMode,
             usage,
@@ -1763,7 +1887,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
             sessionCostUsd: params.sessionCostUsd,
             todayCostUsd: params.todayCostUsd,
             displayCurrency,
-            contextBreakdown: extras.contextBreakdown,
+            contextBreakdown: scopedContextBreakdown,
             isCustomModelActive: extras.isCustomModelActive,
             activeCascadeId: resolvedActiveCascadeId,
             speedSample: extras.speedSample,
@@ -1795,7 +1919,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         quotaDirectionMode: extras.quotaDirectionMode,
     };
 
-    return {
+    const tabs: MonitorTabsPayload = {
         overview: overviewHtml + eoc,
         requests: requestsHtml,
         gm: requestsHtml,
@@ -1815,6 +1939,11 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         mastheadControls: buildMonitorMastheadControlsHtml(extras),
         nativeHud: nativeHudHtml,
     };
+    // Keep legacy property reads, but send each large HTML fragment only once per poll.
+    if (island.history) {
+        for (const key of ['gm', 'gmdata', 'chats']) { Object.defineProperty(tabs, key, { enumerable: false }); }
+    }
+    return tabs;
 }
 
 /**
@@ -1855,22 +1984,13 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
         : (extras.appSettings?.nativeHudAutoHideOnOverview !== undefined
             ? Boolean(extras.appSettings.nativeHudAutoHideOnOverview)
             : true);
+    const rawShowPanelHoverTooltips = extras.showPanelHoverTooltips ?? extras.appSettings?.showPanelHoverTooltips;
+    const showPanelHoverTooltips = rawShowPanelHoverTooltips !== false;
 
-    const appSettingsObj = (extras.appSettings ?? {}) as Record<string, unknown>;
-    const rawThemeMode = typeof appSettingsObj.themeMode === 'string'
-        ? appSettingsObj.themeMode
-        : (typeof appSettingsObj.theme === 'string' ? appSettingsObj.theme : 'auto');
-    const themeMode: ThemeModeSetting = (
-        rawThemeMode === 'paper'
-        || rawThemeMode === 'ink'
-        || rawThemeMode === 'light'
-        || rawThemeMode === 'dark'
-    )
-        ? rawThemeMode
-        : 'auto';
-    const autoThemePair: AutoThemePair = appSettingsObj.autoThemePair === 'paper-ink' ? 'paper-ink' : 'light-dark';
-    const a11yPatternOverlay = Boolean(appSettingsObj.a11yPatternOverlay);
-    const copyRegister: CopyRegister = appSettingsObj.copyRegister === 'technical' ? 'technical' : getCopyRegister();
+    const { themeMode, autoThemePair, a11yPatternOverlay, copyRegister } = panelAppearanceSettings({
+        ...extras.appSettings,
+        copyRegister: extras.copyRegister ?? extras.appSettings?.copyRegister ?? getCopyRegister(),
+    });
     const effectiveTheme: EffectiveThemeId = resolveEffectiveThemeId({
         themeMode,
         autoThemePair,
@@ -1883,46 +2003,31 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
     const initialTabAttr = resolvedInitial ? ` data-initial-tab="${esc(resolvedInitial.tab)}"` : '';
     const initialAnchorAttr = initialAnchor ? ` data-initial-anchor="${esc(initialAnchor)}"` : '';
 
-    const isMainActive = (id: CanonicalMainTabId): boolean => activeView === id;
-    const settingsTabTipAttrs = docRichTipAttrs({
-        key: 'nav:tab:settings',
-        title: tBi('Settings', '设置'),
-        body: tBi(
-            'Overlays & CDP setup, 8-state Paper/Ink/Light/Dark themes, display language & currency, Global Rules, and updates.',
-            '配置悬浮增强启动器、宣纸/松烟/亮色/暗色 8 态主题、语言与币种、全局规则与版本更新。',
-        ),
-    });
-    const tabIconById: Readonly<Record<CanonicalMainTabId, string>> = {
-        overview: ICON.overview,
-        requests: ICON.requests,
-        sessions: ICON.sessions,
-        context: ICON.context,
-        usage: ICON.usage,
-        quotas: ICON.quotas,
-        settings: ICON.settings,
+    const hints: Record<CanonicalMainTabId, string> = {
+        overview: tBi('Current conversation, recent requests and quotas.', '查看当前会话、近期请求和配额。'),
+        requests: tBi('Find slow, retried or failed requests.', '查找耗时较长、重试或失败的请求。'),
+        sessions: tBi('Browse sessions and their requests by project.', '按项目查看会话和相关请求。'),
+        context: tBi('See what takes up space and when it changed.', '查看上下文构成和占用变化。'),
+        usage: tBi('Daily usage, estimated costs and pricing.', '按日查看用量、估算费用和计价依据。'),
+        quotas: tBi('Check model groups, quota periods and resets.', '查看各模型组的配额周期和重置时间。'),
+        settings: tBi('Theme, language, currency, overlays, Global Rules and updates.', '管理主题、语言、币种、悬浮层、全局规则和版本更新。'),
     };
-    const tabColorById: Readonly<Record<CanonicalMainTabId, string>> = {
-        overview: 'blue',
-        requests: 'orange',
-        sessions: 'cyan',
-        context: 'teal',
-        usage: 'blue',
-        quotas: 'green',
-        settings: 'slate',
-    };
-    const firstTabFocusFallback = !CANONICAL_MAIN_TABS.includes(activeView as CanonicalMainTabId);
-    const mainTabButtonsHtml = CANONICAL_TABS.map((tab, idx) => {
-        const active = isMainActive(tab.id);
-        const tabIndex = active || (firstTabFocusFallback && idx === 0) ? '0' : '-1';
-        const extraAttrs = tab.id === 'settings' ? settingsTabTipAttrs : '';
-        const wideLabelHtml = tRegHtml(tab.glossaryKey, undefined, copyRegister);
-        const shortLabel = viewLang === 'zh' ? tab.shortZh : tab.shortEn;
-        return `<button type="button" class="tab-btn${active ? ' active' : ''}" id="tabBtn-${tab.id}" role="tab" data-tab="${tab.id}" data-color="${tabColorById[tab.id]}" aria-selected="${active ? 'true' : 'false'}" aria-controls="tab-${tab.id}" tabindex="${tabIndex}"${active ? ' aria-current="page"' : ''}${extraAttrs}><span class="tab-icon icon" aria-hidden="true">${tabIconById[tab.id]}</span><span class="tab-label tab-label-wide">${wideLabelHtml}</span><span class="tab-label-short" aria-hidden="true">${esc(shortLabel)}</span></button>`;
-    }).join('\n        ');
-
     const aboutActive = activeView === 'about';
-    const freezeLabel = t('panel.freeze');
-    const unfreezeLabel = t('panel.unfreeze');
+    const compactZh = currentLang === 'both' ? primaryCompactLang === 'zh' : currentLang === 'zh';
+    const mainTabButtonsHtml = CANONICAL_TABS.map(({ id, glossaryKey, shortZh, shortEn }, idx) => {
+        const active = activeView === id;
+        const tabIndex = active || (aboutActive && idx === 0) ? 0 : -1;
+        const name = tReg(glossaryKey, undefined, copyRegister);
+        const short = compactZh ? shortZh : shortEn;
+        const tip = docRichTipAttrs({ key: `nav:tab:${id}`, title: name, body: hints[id] });
+        const alias = name.includes(short) ? '' : ` aria-label="${esc(name)} · ${esc(short)}"`;
+        return `<button type="button" class="tab-btn${active ? ' active' : ''}" id="tabBtn-${id}" role="tab" data-tab="${id}" aria-selected="${active}" aria-controls="tab-${id}" tabindex="${tabIndex}"${active ? ' aria-current="page"' : ''}${alias}${tip}><span class="tab-icon icon" aria-hidden="true">${ICON[id]}</span><span class="tab-label tab-label-wide">${tRegHtml(glossaryKey, undefined, copyRegister)}</span><span class="tab-label-short" aria-hidden="true">${esc(short)}</span></button>`;
+    }).join('');
+    const plain = copyRegister === 'plain';
+    const freezeLabel = plain ? tBi('Pause updates', '暂停刷新') : t('panel.freeze');
+    const unfreezeLabel = plain ? tBi('Resume updates', '继续刷新') : t('panel.unfreeze');
+    const pauseHint = tBi('Pause automatic updates in this panel.', '暂停这个面板的自动刷新。');
+    const pausedText = plain ? tBi('Paused', '已暂停') : tBi('FROZEN', '已冻结');
     const frozenHint = t('panel.frozenHint');
     const requestsSlotHtml = typeof tabs.requests === 'string'
         ? tabs.requests
@@ -1960,10 +2065,15 @@ ${getCalendarTabStyles()}
 ${getOrchestratorAttributionStyles()}
 ${getAboutTabStyles()}
 ${getEditorialStyles()}
+${getModelsTabStyles()}
+${getSessionsStyles()}
+${getRequestsTabStyles()}
+.native-hud-quota-fill svg { display:none; }
+body[data-a11y-pattern="true"] .native-hud-quota-fill svg { display:block; }
 </style>
 ${extras.extraHeadHtml || ''}
 </head>
-<body data-editorial="true" data-acm-surface="${surface}" data-acm-theme="${effectiveTheme}" data-theme="${effectiveTheme}" data-theme-mode="${themeMode}" data-auto-theme-pair="${autoThemePair}" data-a11y-pattern="${a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${copyRegister}" data-lang="${currentLang}" data-lang-pref="${esc(langPref)}" data-primary-lang="${primaryCompactLang}" data-view-lang="${viewLang}" data-active-tab="${activeView}" data-hud-auto-hide-overview="${hudAutoHideOnOverview ? 'true' : 'false'}"${initialTabAttr}${initialAnchorAttr}${imagesAttr} data-privacy-default="true" data-privacy-masked="${privacyMasked ? 'true' : 'false'}" data-zoom="${zoomLevel}" data-tab-hint-enabled="false" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}" data-hide-eoc="${panelHintPrefs.showEndOfContent ? 'false' : 'true'}">
+<body data-editorial="true" data-acm-surface="${surface}" data-acm-theme="${effectiveTheme}" data-theme="${effectiveTheme}" data-theme-mode="${themeMode}" data-auto-theme-pair="${autoThemePair}" data-a11y-pattern="${a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${copyRegister}" data-lang="${currentLang}" data-lang-pref="${esc(langPref)}" data-primary-lang="${primaryCompactLang}" data-view-lang="${viewLang}" data-active-tab="${activeView}" data-hud-auto-hide-overview="${hudAutoHideOnOverview ? 'true' : 'false'}" data-hide-hover-tips="${showPanelHoverTooltips ? 'false' : 'true'}"${initialTabAttr}${initialAnchorAttr}${imagesAttr} data-display-policy="${extras.displayPolicy === 'local' ? 'local' : 'strict'}" data-display-local-available="${extras.displayLocalAvailable === true}" data-privacy-default="true" data-privacy-masked="${privacyMasked ? 'true' : 'false'}" data-zoom="${zoomLevel}" data-tab-hint-enabled="false" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}" data-hide-eoc="${panelHintPrefs.showEndOfContent ? 'false' : 'true'}">
     ${buildSvgPatternDefsHtml()}
     <div class="panel-topbar">
         <header class="topbar-title">
@@ -1973,29 +2083,37 @@ ${extras.extraHeadHtml || ''}
                     <span class="topbar-brand-text">${tBiHtml('Antigravity Monitor', 'Antigravity 监控面板')}</span>
                 </h1>
                 <div class="acct-popover-anchor">
-                    <button type="button" class="acct-popover-trigger" id="acctPopoverTrigger" aria-expanded="false" aria-controls="acctPopoverPanel">
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5.5 21a6.5 6.5 0 0 1 13 0"/><path d="M16.5 6.5l2 -2M18 8l2.5 -1M18.5 4.5L20 2.5" opacity="0.5"/></svg>
+                    <button type="button" class="acct-popover-trigger" id="acctPopoverTrigger" aria-expanded="false" aria-controls="acctPopoverPanel"${docRichTipAttrs({
+                        key: 'topbar:account', title: tBi('Account Panel', '账号面板'),
+                        body: tBi('View account status and quota resets.', '查看账号状态和配额重置时间。'),
+                    })}>
+                        ${ICON.user}
                         <span>${tBiHtml('Account Panel', '账号面板')}</span>
                         ${hasAccountReadyPool(accountSnapshots) ? '<span class="acct-popover-dot" aria-hidden="true"></span>' : ''}
                     </button>
                 </div>
             </div>
             <div class="header-actions">
-                <div class="lang-switcher">
-                    <button type="button" class="lang-btn${currentLang === 'zh' ? ' active' : ''}" data-lang="zh">中文</button>
-                    <button type="button" class="lang-btn${currentLang === 'en' ? ' active' : ''}" data-lang="en">EN</button>
-                    <button type="button" class="lang-btn${currentLang === 'both' ? ' active' : ''}" data-lang="both">${tBiHtml('Both', '双语')}</button>
+                <div class="lang-switcher" role="group" aria-label="${esc(tBi('Language', '语言'))}">
+                    <button type="button" class="lang-btn${currentLang === 'zh' ? ' active' : ''}" data-lang="zh" aria-pressed="${currentLang === 'zh'}">中文</button>
+                    <button type="button" class="lang-btn${currentLang === 'en' ? ' active' : ''}" data-lang="en" aria-pressed="${currentLang === 'en'}">EN</button>
+                    <button type="button" class="lang-btn${currentLang === 'both' ? ' active' : ''}" data-lang="both" aria-pressed="${currentLang === 'both'}">${tBiHtml('Both', '双语')}</button>
                 </div>
+                <button type="button" class="action-btn topbar-util-btn${extras.displayPolicy !== 'local' ? ' active' : ''}" id="displayPrivacyToggle"
+                    aria-pressed="${extras.displayPolicy !== 'local'}" aria-label="${esc(tBi('Hide session and project names', '隐藏会话和项目名称'))}"
+                    data-popover-key="topbar:display-privacy" data-tip-title="${esc(tBi('Privacy mode', '隐私模式'))}"
+                    data-tip-body="${esc(tBi('Hide session and project names when sharing your screen. Accounts and paths stay masked.', '共享屏幕时隐藏会话和项目名称。账号和完整路径继续受保护。'))}"
+                    ${extras.displayLocalAvailable ? '' : 'disabled'}>${ICON.shield}</button>
                 <button type="button" class="action-btn${paused ? ' paused' : ''}" id="pauseBtn"
                     aria-pressed="${paused}" aria-label="${esc(paused ? unfreezeLabel : freezeLabel)}"
                     data-label-pause="${esc(freezeLabel)}"
                     data-label-resume="${esc(unfreezeLabel)}"
-                    data-label-paused="${esc(tBi('FROZEN', '已冻结'))}"
-                    data-tip-body-pause="${esc(tBi('Freeze panel polling.', '冻结面板轮询。'))}"
+                    data-label-paused="${esc(pausedText)}"
+                    data-tip-body-pause="${esc(pauseHint)}"
                     data-tip-body-resume="${esc(frozenHint)}"
                     data-popover-key="topbar:pause"
                     data-tip-title="${esc(paused ? unfreezeLabel : freezeLabel)}"
-                    data-tip-body="${esc(paused ? frozenHint : tBi('Freeze panel polling.', '冻结面板轮询。'))}">
+                    data-tip-body="${esc(paused ? frozenHint : pauseHint)}">
                     <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">${paused
             ? '<path fill="currentColor" d="M11.596 8.697l-6.363 3.692c-.54.313-1.233-.066-1.233-.697V4.308c0-.63.692-1.01 1.233-.696l6.363 3.692a.802.802 0 0 1 0 1.393"/>'
             : '<path fill="currentColor" d="M5.5 3.5A1.5 1.5 0 0 1 7 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5m5 0A1.5 1.5 0 0 1 12 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5"/>'
@@ -2004,7 +2122,7 @@ ${extras.extraHeadHtml || ''}
                 <button type="button" class="action-btn" id="refreshBtn" aria-label="${esc(tBi('Refresh', '刷新'))}"
                     data-popover-key="topbar:refresh"
                     data-tip-title="${esc(tBi('Refresh Now', '立即刷新'))}"
-                    data-tip-body="${esc(tBi('Fetch latest telemetry now.', '立即拉取最新遥测数据。'))}">
+                    data-tip-body="${esc(tBi('Check the latest readings.', '读取最新数据。'))}">
                     ${ICON.refresh}
                 </button>
                 <button type="button" class="action-btn topbar-util-btn${aboutActive ? ' active' : ''}" id="topbarAboutBtn"
@@ -2013,9 +2131,9 @@ ${extras.extraHeadHtml || ''}
                     data-popover-key="topbar:about"
                     data-tip-title="${esc(tBi('About Antigravity Monitor', '关于 Antigravity 监控面板'))}"
                     data-tip-body="${esc(tBi('Version, supported features, privacy, and project links.', '查看运行版本、各项功能、隐私说明与开源项目链接。'))}">
-                    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 15A7 7 0 1 1 8 1a7 7 0 0 1 0 14m0 1A8 8 0 1 0 8 0a8 8 0 0 0 0 16"/><path fill="currentColor" d="m8.93 6.588-2.29.287-.082.38.45.083c.294.07.352.176.288.469l-.738 3.468c-.194.897.105 1.319.808 1.319.545 0 1.178-.252 1.465-.598l.088-.416c-.2.176-.492.246-.686.246-.275 0-.375-.193-.304-.533zM9 4.5a1 1 0 1 1-2 0 1 1 0 0 1 2 0"/></svg>
+                    ${ICON.about}
                 </button>
-                <span class="update-time">${paused ? `<span class="paused-indicator">${tBiHtml('FROZEN', '已冻结')}</span>` : ''} ${esc(lastUpdatedTime)}</span>
+                <span class="update-time">${paused ? `<span class="paused-indicator">${esc(pausedText)}</span>` : ''} ${esc(lastUpdatedTime)}</span>
             </div>
         </header>
 
@@ -2063,8 +2181,8 @@ ${extras.extraHeadHtml || ''}
     </div>
     <div class="tab-pane${activeView === 'usage' ? ' active' : ''}" id="tab-usage" role="tabpanel" aria-labelledby="tabBtn-usage">
         <span id="tab-calendar" data-legacy-pane-alias="usage" hidden></span>
-        <div class="tab-slot" id="slot-calendar" data-tab-slot="calendar">${calendarSlotHtml}</div>
-        <div class="tab-slot tab-slot-secondary" id="slot-pricing" data-tab-slot="pricing">${tabs.pricing}</div>
+        <div class="tab-slot" id="slot-calendar" tabindex="-1" data-tab-slot="calendar">${calendarSlotHtml}</div>
+        <div class="tab-slot tab-slot-secondary" id="slot-pricing" tabindex="-1" data-tab-slot="pricing">${tabs.pricing}</div>
         ${eoc}
     </div>
     <div class="tab-pane${activeView === 'quotas' ? ' active' : ''}" id="tab-quotas" role="tabpanel" aria-labelledby="tabBtn-quotas">
@@ -2088,7 +2206,7 @@ ${extras.extraHeadHtml || ''}
                 <h3 class="acm-drawer-title" id="acmPersistentDrawerTitle"></h3>
                 <p class="acm-drawer-subtitle" id="acmPersistentDrawerSubtitle" hidden></p>
             </div>
-            <button type="button" class="acm-drawer-close-btn" id="acmPersistentDrawerCloseBtn" data-action="closePersistentDrawer" aria-label="${esc(tBi('Close', '关闭'))}">✕</button>
+            <button type="button" class="acm-drawer-close-btn" id="acmPersistentDrawerCloseBtn" data-action="closePersistentDrawer" aria-label="${esc(tBi('Close', '关闭'))}">${ICON.close}</button>
         </div>
         <div class="acm-drawer-body" id="acmPersistentDrawerBody" data-scroll-key="drawer-body"></div>
     </aside>
@@ -2096,14 +2214,14 @@ ${extras.extraHeadHtml || ''}
     <div id="acmRichTipPopover" class="acm-rich-tip" role="tooltip" hidden data-pinned="false" data-placement="top" aria-hidden="true">
         <div class="acm-rich-tip-head" id="acmRichTipHead" hidden>
             <div class="acm-rich-tip-title" id="acmRichTipTitle"></div>
-            <button type="button" class="acm-rich-tip-close" id="acmRichTipClose" aria-label="${esc(tBi('Close tip', '关闭说明'))}" hidden>×</button>
+            <button type="button" class="acm-rich-tip-close" id="acmRichTipClose" aria-label="${esc(tBi('Close tip', '关闭说明'))}" hidden>${ICON.close}</button>
         </div>
         <div class="acm-rich-tip-body" id="acmRichTipBody"></div>
         <div class="acm-rich-tip-meta" id="acmRichTipMeta" hidden></div>
     </div>
     <script type="application/json" id="acmTipCatalog"${scriptNonceAttr}>${tipCatalogJson}</script>
     <script${scriptNonceAttr}>
-        ${getScript()}
+        ${getScript({ copyRegister })}
     </script>
     ${extras.extraBodyEndHtml || ''}
 </body>
@@ -2149,6 +2267,7 @@ export function buildMonitorDocumentHtml(params: MonitorDocumentBuildParams): st
         extras.appSettings
         || extras.languagePreference !== undefined
         || extras.nativeHudAutoHideOnOverview !== undefined
+        || extras.showPanelHoverTooltips !== undefined
         || extras.contextPctBasis !== undefined
         || extras.speedMetricMode !== undefined
         || extras.quotaWindowMode !== undefined
@@ -2158,6 +2277,7 @@ export function buildMonitorDocumentHtml(params: MonitorDocumentBuildParams): st
             ...(extras.appSettings ?? {}),
             ...(extras.languagePreference !== undefined ? { languagePreference: extras.languagePreference } : {}),
             ...(extras.nativeHudAutoHideOnOverview !== undefined ? { nativeHudAutoHideOnOverview: extras.nativeHudAutoHideOnOverview } : {}),
+            ...(extras.showPanelHoverTooltips !== undefined ? { showPanelHoverTooltips: extras.showPanelHoverTooltips } : {}),
             ...(extras.contextPctBasis !== undefined ? { contextPctBasis: extras.contextPctBasis } : {}),
             ...(extras.speedMetricMode !== undefined ? { speedMetricMode: extras.speedMetricMode } : {}),
             ...(extras.quotaWindowMode !== undefined ? { quotaWindowMode: extras.quotaWindowMode } : {}),
@@ -2213,6 +2333,7 @@ export interface InlineWidgetPreviewOptions {
     readonly limitTokens?: number | null;
     readonly partitions?: Readonly<Partial<Record<ContentPartitionKey, number>>> | null;
     readonly quotaRemainingPct?: number;
+    readonly quotaHorizon?: '5h' | '7d';
     readonly quotaElapsedPct?: number;
     readonly speedTps?: number;
     readonly ttftMs?: number;
@@ -2261,10 +2382,10 @@ export function buildInlineWidgetPreviewHtml(options: InlineWidgetPreviewOptions
         return `<button type="button" class="inline-legend-btn" data-partition-key="${pk}" style="min-width:24px;min-height:24px;"><span>${esc(lbl)}</span><span class="tnum">${count}</span></button>`;
     }).join('');
 
-    const qRem = options.quotaRemainingPct ?? (quotaPreset === 'alert' ? 12 : 68);
+    const qRem = Math.min(100, Math.max(0, options.quotaRemainingPct ?? (quotaPreset === 'alert' ? 12 : 68)));
     const qUsed = Math.max(0, Math.min(100, 100 - qRem));
     const qElap = options.quotaElapsedPct ?? (quotaPreset === 'alert' ? 45 : 35);
-    const qColor = qUsed >= 85 ? 'var(--ed-danger)' : (qUsed >= 65 ? 'var(--ed-warn)' : 'var(--ed-chrome-fill)');
+    const qColor = resolveQuotaUsedBarVisual(qRem, options.quotaHorizon).barColor;
     const speedUnit = formatSpeedUnitLabel(reg);
     const speedTps = options.speedTps ?? 48.2;
     const ttftSec = ((options.ttftMs ?? 620) / 1000).toFixed(2);
@@ -2287,8 +2408,8 @@ export function buildInlineWidgetPreviewHtml(options: InlineWidgetPreviewOptions
     </section>
     <section data-inline-pane="quotas" data-quota-preset="${quotaPreset}"${activeTab === 'quotas' ? '' : ' hidden'}>
         <div class="inline-quota-row">
-            <span class="tnum">${esc(tBi(`${qRem}% left`, `剩 ${qRem}%`))}</span>
-            <div class="inline-quota-bar" style="position:relative;height:6px;background:var(--ed-surface-well);border:1px solid var(--ed-control-border);">
+            <span class="tnum">${tBiHtml('Used', '已用')} ${esc(formatQuotaLevelPercent(qUsed, true))}</span>
+            <div class="inline-quota-bar" style="position:relative;height:6px;background:var(--ed-track);border:1px solid var(--ed-control-border);">
                 <div style="width:${qUsed.toFixed(1)}%;height:100%;background:${qColor};"></div>
                 <span class="wm-tick q-elapsed" style="left:${qElap.toFixed(1)}%;"></span>
             </div>

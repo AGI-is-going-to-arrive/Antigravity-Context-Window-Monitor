@@ -270,7 +270,7 @@ turn.warmStart\tWarm Start\t热缓存启动
 turn.lastTurnCache\tLast-Turn Cache\t上轮缓存
 turn.sessionCache\tSession Cache\t会话缓存
 quota.runway\tQuota Runway\t配额续航
-quota.safeBeforeReset\tSafe Before Reset\t重置前充裕
+quota.safeBeforeReset\tLikely to last until reset\t预计可用至重置
 quota.exhaustsIn\tExhausts In\t预计耗尽
 quota.cachedStale\tCached / Stale\t缓存数据（待刷新）
 quota.customModelIsolated\tCustom Model Isolated\t自定义模型（配额独立）
@@ -316,11 +316,11 @@ speed.e2eModelCall\tE2E Speed (Model Call)\t模型调用 E2E 速度
 speed.e2eScopeHint\tModel-call level: output / (TTFT + streaming), excluding tool execution\t模型调用级：输出 /（首字延迟 + 流式耗时），不含工具执行耗时
 speed.ttft\tTTFT\t首字延迟
 speed.sampleCoverage\tSample Coverage\t有效样本覆盖
-speed.waiting\tWaiting for first token\t等待首字延迟
+speed.waiting\tWaiting for first output\t正在等待首次输出
 speed.shortSample\tShort sample\t短样本
 speed.missing\tSpeed unavailable\t暂无速度数据
 speed.phaseBar\tCall Latency Breakdown\t模型调用阶段耗时
-modelCalls.filterAnomaly\tAnomalies Only\t仅看异常调用
+modelCalls.filterAnomaly\tFailures, retries, long waits or no reuse\t失败、重试、等待较久或未复用
 modelCalls.filterAll\tAll Model Calls\t全部模型调用
 quota.window5h\t5-hour window\t5 小时窗口
 quota.window7d\tWeekly window\t每周窗口
@@ -336,7 +336,7 @@ context.basisNative\tNative Window Limit\t原生窗口上限
 context.compactionWarning\tApproaching Auto-Compaction Limit\t临近自动压缩上限
 panel.freeze\tFreeze Panel\t冻结面板
 panel.unfreeze\tResume Live Updates\t解除冻结面板
-panel.frozenHint\tPanel frozen — live polling paused\t已冻结面板，暂停实时刷新
+panel.frozenHint\tRefresh paused. Requests can still run.\t面板已暂停刷新，请求仍可继续。
 usage.workspaceLeaderboard\tWorkspace Project Leaderboard\t工作区项目用量榜
 usage.unattributed\tUnattributed\t未归属
 usage.planRoiTitle\tPlan ROI Reference\t订阅方案 ROI 参考
@@ -360,15 +360,15 @@ swarm.backToMain\tBack to Main\t返回主会话
 swarm.retarget\tRetarget Lock Here\t切换锁定到此会话
 swarm.retargetPrompt\tNew main conversation detected in another pane\t另一分屏检测到新的主会话
 swarm.pendingUnavailable\tPending / Unavailable\t待确认 / 暂不可用
-swarm.directCost\tMember Direct Cost\t单成员直接费用
-swarm.groupCost\tRecorded group cost\t已记录的整组费用
+swarm.directCost\tMember cost estimate\t该成员估算费用
+swarm.groupCost\tGroup cost estimate\t整组估算费用
 swarm.noCalls\tNo calls recorded\t暂无调用记录
 swarm.noPrice\tNo reference price\t暂无参考价
 swarm.costCoverage\tMembers with recorded calls\t有调用记录的成员
 swarm.unpricedCalls\tUnpriced Calls\t未定价调用数
 swarm.assignedModel\tAssigned Model\t分配模型
 swarm.measuredModel\tMeasured Model\t实测调用模型
-swarm.partialCoverage\tPartial coverage (round-robin refresh)\t部分成员已刷新（公平轮转调度中）
+swarm.partialCoverage\tSome members still refreshing\t部分成员仍在刷新
 swarm.lastObserved\tLast Observed\t最近观测时间
 handoff.previewTitle\tHandoff v2 Preview\t交接提示词 v2 预览
 handoff.readOnlyNotice\tRead-only preview — review before copying; never auto-injected\t只读预览：请核对后手动复制，绝不自动注入
@@ -376,55 +376,55 @@ compaction.recoveryTitle\tCompaction Recovery Brief\t压缩恢复摘要
 compaction.recoverySubtitle\tRead-only summary for the latest compaction event\t最近一次上下文压缩事件的只读恢复摘要
 compaction.dismissBrief\tDismiss Brief\t收起恢复摘要
 settings.group.general\tGeneral & Language\t常规与语言
-settings.group.telemetry\tTelemetry & Metrics\t遥测与指标口径
+settings.group.telemetry\tMetrics, refresh & alerts\t指标、刷新与提醒
 settings.group.overlays\tOverlays & CDP\t悬浮层与 CDP
 settings.group.costHistory\tCost, Currency & History\t费用、币种与历史
-settings.group.backupDiag\tBackup, Diagnostics & Updates\t备份、诊断与更新
-settings.languagePreference\tLanguage Preference\t显示语言偏好
+settings.group.backupDiag\tStorage, backup & diagnostics\t存储、备份与诊断
+settings.languagePreference\tLanguage\t显示语言
 settings.languageAuto\tAuto (Follow System)\t自动（跟随系统）
 settings.languageEn\tEnglish\tEnglish（仅英文）
 settings.languageZh\tChinese (Simplified)\t中文
 settings.languageBoth\tBilingual (EN + ZH)\t中英双语
-settings.narrowCompactNote\tBilingual mode automatically compacts to your primary language in narrow panes (<=480px) without changing this setting.\t双语模式在窄栏视图（<=480px）中会自动紧凑为单语，仅作用于当前视图，不会修改此偏好设置。
-settings.exportJsonBackup\tExport Settings JSON\t导出设置 JSON 备份
-settings.importJsonBackup\tImport Settings JSON\t导入设置 JSON 备份
-settings.exportRedactedDiag\tExport Redacted Diagnostics\t导出脱敏诊断包
-settings.backupExclusions\tCredentials, release metadata, local paths, permissions, and live session IDs are excluded automatically.\t已自动排除凭据、发布元数据、本机路径、权限授予与在线会话 ID。
-settings.hudApp\tApp Native Compact HUD\tApp 原生精简 HUD
-settings.hudIde\tIDE Native Compact HUD\tIDE 原生精简 HUD
-settings.hudAutoHideOverview\tAuto-hide HUD on Overview tab\t在概览页自动隐藏 HUD
+settings.narrowCompactNote\tNarrow panels (≤480 px) show one language. Your bilingual setting stays saved.\t宽度不超过 480 像素时只显示主语言，仍保留双语设置。
+settings.exportJsonBackup\tBack up settings\t备份设置
+settings.importJsonBackup\tImport settings\t从文件恢复设置
+settings.exportRedactedDiag\tExport redacted diagnostics\t导出脱敏诊断包
+settings.backupExclusions\tExcludes credentials, permissions, paths, release details and live session IDs. Review diagnostics before sharing.\t不含凭据、授权、路径、版本信息和在线会话 ID。分享诊断包前请先检查内容。
+settings.hudApp\tApp panel status strip\tApp 面板顶部状态条
+settings.hudIde\tIDE panel status strip\tIDE 面板顶部状态条
+settings.hudAutoHideOverview\tHide the strip on Overview\t在概览页隐藏状态条
 settings.privacyMask\tPrivacy Mask (Hide Account & Paths)\t隐私遮罩（隐藏账号与路径）
 a11y.statusRegionLabel\tMonitor status announcements\t监控状态无障碍播报
 a11y.tabChanged\tSwitched view\t已切换视图
-a11y.panelFrozen\tPanel frozen\t已冻结面板
-a11y.panelResumed\tPanel live updates resumed\t已解除冻结面板，恢复实时刷新
+a11y.panelFrozen\tPanel refresh paused\t已暂停刷新（冻结面板）
+a11y.panelResumed\tPanel refresh resumed\t已继续刷新
 a11y.lockAnchored\tLocked to root conversation\t已锁定主会话
 a11y.lockReleased\tConversation lock released\t已解除主会话锁定
-a11y.workerInspected\tInspecting swarm member; root lock preserved\t正在查看子成员，主会话锁定保持不变
+a11y.workerInspected\tViewing a helper. Main session stays pinned.\t正在查看并行助手，仍固定主会话
 a11y.returnedToMain\tReturned to main conversation\t已返回主会话
 a11y.settingsSaved\tSettings saved\t设置已保存
 a11y.settingsSaveFailed\tFailed to save settings\t设置保存失败
 a11y.popoverDismissHint\tPress Escape to close details\t按 Esc 关闭详情浮层
-a11y.privacyMasked\tPrivacy mask enabled; account details hidden\t已开启隐私遮罩，账号与路径已隐藏
-a11y.privacyRevealed\tPrivacy mask disabled\t已关闭隐私遮罩
+a11y.privacyMasked\tAccount details and paths hidden\t已隐藏账号和路径
+a11y.privacyRevealed\tAccount details and paths may be visible\t账号和路径可能可见
 quota.estApiEqvCap\tEst. API-Eqv Cap\t估算 API 等效配额
 quota.estRemainingValue\tEst. Remaining Value\t估算剩余等效配额
 quota.estUsedValue\tEst. Used Value\t估算已用等效配额
-quota.capDisclaimer\tAPI-equivalent estimate from local token rates — not an official Google dollar cap or actual bill.\t基于本地 Token 单价推算的 API 等效配额参考，并非 Google 官方美元上限或实际账单。
-quota.provenance.live\tCurrent Cycle\t当前周期实测
+quota.capDisclaimer\tBased on local API rates. Check the provider for actual limits and charges.\t按本地 API 单价估算，实际配额和账单以服务商为准。
+quota.provenance.live\tCurrent Cycle estimate\t按本周期记录估算
 quota.provenance.preliminary\tPreliminary (<5% used)\t初步估算（已用 <5%）
-quota.provenance.historical\tHistorical Ref\t历史参考
+quota.provenance.historical\tEstimated from past cycles\t按以往周期估算
 quota.provenance.pinned\tPinned Baseline\t已固定基线
-quota.provenance.calibrating\tCalibrating\t待采样
+quota.provenance.calibrating\tAwaiting readings\t等待读数
 quota.cycleHistoryTitle\tCycle Quota History\t配额周期历史记录
 quota.partialUnpricedNote\tIncludes unpriced model calls; excluded from baseline median.\t含未定价模型调用，已排除出基线中位数统计。
 quota.overageFrozenNote\tFrozen at 0% remaining so AI Credit overages do not inflate cap.\t剩余 0% 时已冻结累计，避免超量 AI 积分拉高估算配额上限。
-quota.baseline.shrunk\tLower vs Baseline\t低于基线（疑似缩水）
-quota.baseline.expanded\tHigher vs Baseline\t高于基线（配额提升）
-quota.baseline.stable\tOn Baseline\t与基线一致
-quota.baseline.mixShift\tWorkload Mix Shift\t调用结构变化
-quota.baseline.mixCacheNote\tPrompt cache hit rate shifted >=20% vs baseline; API-equivalent value per quota point varies with cache reuse.\t提示词缓存命中率较基线变化 >=20%，单位配额对应的 API 等效费用随缓存复用率波动。
-quota.baseline.mixModelNote\tDominant model changed vs baseline; internal pool weights can differ from public API list rates.\t主力模型调用较基线发生变化，池内不同模型的配额折算权重可能与公开 API 标价不同。
+quota.baseline.shrunk\tLower vs Baseline\t估值低于参考值
+quota.baseline.expanded\tHigher vs Baseline\t估值高于参考值
+quota.baseline.stable\tNear baseline\t估值接近参考值
+quota.baseline.mixShift\tUsage mix changed\t模型或复用比例有变化
+quota.baseline.mixCacheNote\tInput reuse changed by at least 20 percentage points. This affects the estimate per quota point.\t提示词缓存复用比例与参考值相差至少 20 个百分点，会影响每点配额的折算金额。
+quota.baseline.mixModelNote\tThe most-used model changed. Quota weights may differ from API rates.\t主要使用的模型变了。各模型的配额权重可能与 API 标价不同。
 quota.baseline.rollingMedian\tRolling Median\t滚动中位数基线
 quota.action.pinBaseline\tPin Baseline\t固定为基线
 quota.action.unpinBaseline\tUnpin Baseline\t取消固定基线
@@ -434,8 +434,10 @@ quota.agyUsage.calibrated\tSynced fresh server quota via agy usage\t已通过 ag
 quota.agyUsage.notFound\tagy CLI not found on this machine\t本机未检测到 agy CLI
 quota.agyUsage.cooldown\tPlease wait before running agy usage again\t请稍候再重新运行 agy usage
 quota.agyUsage.unverifiedAccount\tCLI account unverified — isolated from multi-account history\tCLI 账号未核验，已与多账号历史隔离
-settings.showQuotaValue\tShow Estimated Quota Value (~$)\t显示估算等效配额价值（~$）
-settings.showQuotaValueHint\tDisplay API-equivalent remaining/cap values on status bar, HUD, and quota bars once calibrated.\t校准完成后在状态栏、HUD 与配额条上显示 API 等效剩余/总配额参考值。
+settings.showQuotaValue\tShow estimated quota value\t显示配额折算金额
+settings.showQuotaValueHint\tWhen available, the status bar, panel strip and quota bars show estimates based on API rates. See your provider for actual charges.\t有足够记录时，状态栏、面板顶部和配额条会显示按 API 单价折算的估值。实际账单以服务商为准。
+settings.showPanelHoverTooltips\tShow panel hover tooltips\t显示面板悬停浮动提示
+settings.showPanelHoverTooltipsHint\tWhen off, click a help icon or pinnable badge, or press Enter or Space to see details.\t关闭后仍可点击问号或可固定的徽章查看说明，也可按 Enter 或空格键。
 modelCalls.scopeCurrentCycle\tCurrent Cycle / Today\t当前周期 / 今日
 modelCalls.scopeActiveSession\tActive Session\t当前活跃会话
 modelCalls.scopeAllRetained\tAll Retained History\t全部留存记录
@@ -951,6 +953,14 @@ export const V2_GLOSSARY_KEYS = [
 
 export type GlossaryKey = (typeof V2_GLOSSARY_KEYS)[number];
 
+// The browser repaints only this heading. Keep its copy independent of the full glossary.
+const OVERVIEW_TITLE: GlossaryEntry = {
+    zhPlain: '当前对话实时状态',
+    zhTechnical: '实时总控台 (Mission Control)',
+    enPlain: 'Live Conversation Status',
+    enTechnical: 'Live Mission Control',
+};
+
 /** Canonical 56 × 4 = 224 Unified Glossary Catalog (`ARCHITECTURE_DEV_SPEC.md` §6.5.B). */
 export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
     'nav.overview': {
@@ -1001,12 +1011,7 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enPlain: 'About',
         enTechnical: 'About',
     },
-    'overview.title': {
-        zhPlain: '当前对话实时状态',
-        zhTechnical: '实时总控台 (Mission Control)',
-        enPlain: 'Live Conversation Status',
-        enTechnical: 'Live Mission Control',
-    },
+    'overview.title': OVERVIEW_TITLE,
     'lock.toggle': {
         zhPlain: '锁定主对话',
         zhTechnical: '锁定 Root 会话 (Lock-to-Main)',
@@ -1027,16 +1032,16 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: '← Back to Coordinator',
     },
     'ctx.basis.compaction': {
-        zhPlain: '自动精简线 {cap}',
-        zhTechnical: '压缩阈值 {cap} (Compaction)',
-        enPlain: 'Auto-Compact {cap}',
-        enTechnical: 'Compaction Cap {cap}',
+        zhPlain: '自动整理前 {cap}',
+        zhTechnical: '压缩上限 {cap}',
+        enPlain: 'Auto-summary {cap}',
+        enTechnical: 'Compaction limit {cap}',
     },
     'ctx.basis.native': {
-        zhPlain: '最大容量 {cap}',
-        zhTechnical: '原生窗口 {cap} (Native)',
-        enPlain: 'Max Capacity {cap}',
-        enTechnical: 'Native Window {cap}',
+        zhPlain: '模型总容量 {cap}',
+        zhTechnical: '原生窗口 {cap}',
+        enPlain: 'Model capacity {cap}',
+        enTechnical: 'Native window {cap}',
     },
     'ctx.cta.inspect': {
         zhPlain: '查看空间明细 →',
@@ -1052,9 +1057,9 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
     },
     'ctx.view.map': {
         zhPlain: '面积图',
-        zhTechnical: 'Squarified Treemap (share^0.35)',
-        enPlain: 'Area Map',
-        enTechnical: 'Squarified Treemap (share^0.35)',
+        zhTechnical: '按词元占比的矩形树图',
+        enPlain: 'Area map',
+        enTechnical: 'Token-weighted treemap',
     },
     'ctx.view.grid': {
         zhPlain: '方格图',
@@ -1069,22 +1074,22 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: 'Exact (Host RPC)',
     },
     'ctx.prov.reconciled': {
-        zhPlain: '估算 (真值总和对齐)',
+        zhPlain: '估算（按总量校准）',
         zhTechnical: '~估算 (字节权重锚定总和)',
-        enPlain: 'Estimated (Reconciled to Exact Total)',
+        enPlain: 'Estimate aligned to total',
         enTechnical: '~Est. (Byte-Weighted Reconciled)',
     },
     'ctx.headroom': {
-        zhPlain: '预计还可对话 ~{n} 轮',
+        zhPlain: '预计还可聊 {n} 轮',
         zhTechnical: '预测余量 ~{n} turns',
-        enPlain: '~{n} turns remaining',
+        enPlain: 'About {n} turns left',
         enTechnical: '~{n} turns headroom',
         isProse: true,
     },
     'ctx.health.facets': {
-        zhPlain: '缓存复用 · 起步轻重 · 增长节奏 · 运行稳定',
+        zhPlain: '输入复用 · 整理前占用 · 增长速度 · 成功率',
         zhTechnical: 'Cache · Lean Start · Pace · Reliability',
-        enPlain: 'Cache Reuse · Light Start · Growth Pace · Stability',
+        enPlain: 'Input reuse · Starting size · Growth · Success rate',
         enTechnical: 'Cache · Lean Start · Pace · Reliability',
     },
     'ctx.tuning.title': {
@@ -1106,37 +1111,37 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: '{v} tok/s',
     },
     'perf.speedTtft': {
-        zhPlain: '生成速度 {v} 词元/秒 · 首字响应 {ttft}',
+        zhPlain: '生成速度 {v} 词元/秒 · 首次输出等待 {ttft}',
         zhTechnical: '解码速率 {v} tok/s · TTFT {ttft}',
-        enPlain: 'Output Speed {v} tok/s · First Token {ttft}',
+        enPlain: 'Output {v} tok/s · First output after {ttft}',
         enTechnical: 'Decode {v} tok/s · TTFT {ttft}',
         isProse: true,
     },
     'cache.gemini': {
-        zhPlain: '上次输入复用 {p}% · 自动记忆 · 停顿 {age} 仍有效',
+        zhPlain: '上次输入复用 {p}% · 已间隔 {age}',
         zhTechnical: '实证隐式 LRU 复用 {p}% · 停顿 {age}',
-        enPlain: 'Last input reused {p}% · Auto-cached · active ({age})',
+        enPlain: 'Last input reuse {p}% · {age} idle',
         enTechnical: 'Implicit LRU reuse {p}% · {age} idle',
         isProse: true,
     },
     'cache.claude5m': {
-        zhPlain: '上次输入复用 {p}% · 临时记忆（约 5 分钟窗口）',
+        zhPlain: '上次输入复用 {p}% · 预计缓存约 5 分钟',
         zhTechnical: '临时缓存 {p}% (Ephemeral ~5m 预估)',
-        enPlain: 'Last input reused {p}% · Short-term (~5m est.)',
+        enPlain: 'Last input reuse {p}% · About 5 min of caching',
         enTechnical: 'Ephemeral ~5m reuse {p}%',
         isProse: true,
     },
     'cache.claude1h': {
-        zhPlain: '上次输入复用 {p}% · 长时记忆（1 小时窗口）',
+        zhPlain: '上次输入复用 {p}% · 缓存周期 1 小时',
         zhTechnical: '1h 显式缓存 {p}% (Ephemeral 1h)',
-        enPlain: 'Last input reused {p}% · 1h cache window',
+        enPlain: 'Last input reuse {p}% · 1-hour cache',
         enTechnical: 'Ephemeral 1h reuse {p}%',
         isProse: true,
     },
     'cache.unreported': {
-        zhPlain: '该模型未提供缓存复用统计',
+        zhPlain: '未提供输入复用数据',
         zhTechnical: '未上报缓存遥测（聚合分母已剔除）',
-        enPlain: 'Cache reuse not reported by model',
+        enPlain: 'Input reuse unavailable',
         enTechnical: 'Unreported cache telemetry (excluded)',
         isProse: true,
     },
@@ -1159,9 +1164,9 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: 'Stacked/Marker Bars / Monotone-X',
     },
     'req.metrics.7': {
-        zhPlain: '用量 · 花费 · 请求数 · 速度 · 首字响应 · 空间增量 · 缓存复用%',
+        zhPlain: '用量 · 估算费用 · 请求数 · 速度 · 首次输出等待 · 占用变化 · 输入复用',
         zhTechnical: 'Tokens · Cost · Count · Decode · TTFT · Context Δ · Cache %',
-        enPlain: 'Volume · Cost · Requests · Speed · First Token · Space Δ · Cache %',
+        enPlain: 'Usage · Est. cost · Requests · Speed · Initial wait · Context change · Input reuse',
         enTechnical: 'Tokens · Cost · Count · Decode · TTFT · Context Δ · Cache %',
     },
     'wf.stages.5': {
@@ -1189,9 +1194,9 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: 'Session Tree ↔ Activity Bento',
     },
     'sess.badges': {
-        zhPlain: '含回退记录 · 已自动精简',
+        zhPlain: '有回退记录 · 已自动整理',
         zhTechnical: 'Rewind 分支回退 · Checkpoint 压缩',
-        enPlain: 'Rewound · Auto-Compacted',
+        enPlain: 'Rewound · Auto-summarized',
         enTechnical: 'Branch Rewind · Checkpoint Compaction',
     },
     'sess.toolCats.9': {
@@ -1201,15 +1206,15 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: 'Read · Exec · Edit · Grep · Write · Glob · Subagent · MCP · Other',
     },
     'usage.heatmap': {
-        zhPlain: '过去一年活跃度（53 周）',
-        zhTechnical: '53 周四分位用量热力图 (Quartile)',
-        enPlain: 'Past Year Activity (53 Weeks)',
-        enTechnical: '53-Week Quartile Heatmap',
+        zhPlain: '按日查看用量',
+        zhTechnical: '每日用量热力图（四分位）',
+        enPlain: 'Daily usage',
+        enTechnical: 'Daily usage heatmap (quartiles)',
     },
     'usage.costToggle': {
-        zhPlain: '实际参考花费（含缓存优惠） ↔ 无缓存列表原价（省 {p}%）',
+        zhPlain: '含缓存估价 ↔ 未复用时的估价（相差 {p}%）',
         zhTechnical: '含缓存 API 等效费用 ↔ 无缓存基准原价',
-        enPlain: 'Est. Cost (w/ Cache) ↔ Uncached List ({p}% saved)',
+        enPlain: 'Est. cost with reuse ↔ Without reuse ({p}% difference)',
         enTechnical: 'With-Cache API Equiv. ↔ Uncached Base',
     },
     'quota.direction': {
@@ -1219,37 +1224,37 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: 'Left ↔ Used',
     },
     'quota.pace.under': {
-        zhPlain: '消耗比时间进度慢 {p}%（配额充裕）',
-        zhTechnical: 'Pace -{p}%（低于均匀线）',
-        enPlain: '{p}% under even pace (comfortable)',
-        enTechnical: 'Pace -{p}%',
+        zhPlain: '消耗落后时间进度 {p} 个百分点',
+        zhTechnical: '已用 − 时间 = −{p} 个百分点',
+        enPlain: 'Usage trails elapsed time by {p} percentage points',
+        enTechnical: 'Pace −{p} pp',
         isProse: true,
     },
     'quota.pace.on': {
-        zhPlain: '消耗与时间进度一致',
-        zhTechnical: 'Pace 0%（贴合均匀线）',
-        enPlain: 'Right on even pace',
-        enTechnical: 'Pace 0%',
+        zhPlain: '消耗与时间进度接近',
+        zhTechnical: '已用与时间进度相差不超过 5 个百分点',
+        enPlain: 'Usage near even pace',
+        enTechnical: 'Pace within ±5 pp',
         isProse: true,
     },
     'quota.pace.over': {
-        zhPlain: '消耗比时间进度快 {p}%（注意节奏）',
-        zhTechnical: 'Pace +{p}%（高于均匀线）',
-        enPlain: '{p}% ahead of even pace (watch burn)',
-        enTechnical: 'Pace +{p}%',
+        zhPlain: '消耗超出时间进度 {p} 个百分点',
+        zhTechnical: '已用 − 时间 = +{p} 个百分点',
+        enPlain: 'Usage leads elapsed time by {p} percentage points',
+        enTechnical: 'Pace +{p} pp',
         isProse: true,
     },
     'quota.eta.safe': {
-        zhPlain: '按当前静默节奏可撑至重置',
+        zhPlain: '按当前速度预计可用至重置',
         zhTechnical: 'Active/EWMA OLS：预计撑过重置',
-        enPlain: 'On current quiet pace, lasts until reset',
+        enPlain: 'Likely to last until reset',
         enTechnical: 'Active/EWMA OLS: lasts past reset',
         isProse: true,
     },
     'quota.eta.deplete': {
-        zhPlain: '按当前消耗节奏预计 {time} 用完',
+        zhPlain: '按当前速度预计 {time} 用完',
         zhTechnical: 'Active/EWMA OLS：预计 {time} 耗尽',
-        enPlain: 'At current burn pace, runs out {time}',
+        enPlain: 'May run out {time} at this pace',
         enTechnical: 'Active/EWMA OLS: depletes {time}',
         isProse: true,
     },
@@ -1266,16 +1271,16 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: 'TopBar CDP Pill · Composer Ring · IDE Status Bar · #nativeHudHost · agy-statusline',
     },
     'settings.themes': {
-        zhPlain: '亮色 · 暗色 · 宣纸 · 松烟',
+        zhPlain: '浅色 · 深色 · 宣纸 · 松烟',
         zhTechnical: 'Light · Dark · Paper · Ink',
         enPlain: 'Light · Dark · Paper · Ink',
         enTechnical: 'Light · Dark · Paper · Ink',
     },
     'settings.a11y': {
-        zhPlain: '色觉友好纹理',
-        zhTechnical: '色觉友好纹理 (Okabe-Ito + SVG Pattern)',
-        enPlain: 'Colorblind-Safe Patterns',
-        enTechnical: 'A11y Patterns (Okabe-Ito + SVG)',
+        zhPlain: '图表加纹理',
+        zhTechnical: '图表纹理（SVG Pattern）',
+        enPlain: 'Chart patterns',
+        enTechnical: 'Chart patterns (SVG)',
     },
     'settings.register': {
         zhPlain: '通俗直白 ↔ 开发者术语',
@@ -1290,10 +1295,10 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
         enTechnical: 'Zero-Patch Persistent CDP Launcher',
     },
     'settings.storage': {
-        zhPlain: '本地数据占用与清理',
-        zhTechnical: 'Phase-0 存储分片健康与死桶清理',
-        enPlain: 'Local Storage & Cleanup',
-        enTechnical: 'Phase-0 Sharded Storage & GC',
+        zhPlain: '本机记录与清理',
+        zhTechnical: '分片存储与清理',
+        enPlain: 'Local records & cleanup',
+        enTechnical: 'Sharded storage & cleanup',
     },
     'privacy.maskedToken': {
         zhPlain: '[已打码]',
@@ -1395,6 +1400,13 @@ export function tReg(
     return `${en} / ${zh}`;
 }
 
+export function tOverviewTitleHtml(register: CopyRegister, lang: Language): string {
+    const { enTechnical, zhTechnical, enPlain, zhPlain } = OVERVIEW_TITLE;
+    return register === 'technical'
+        ? tBiHtml(enTechnical, zhTechnical, ' / ', lang)
+        : tBiHtml(enPlain, zhPlain, ' / ', lang);
+}
+
 export function tRegHtml(
     key: GlossaryKey,
     params?: InterpolationParams,
@@ -1469,264 +1481,172 @@ export const DUAL_LAYER_TIP_TOPICS = [
 export type DualLayerTipTopic = (typeof DUAL_LAYER_TIP_TOPICS)[number];
 
 const QUOTA_WEIGHTS_TIP: DualLayerTipCopy = {
-    titleZh: '共享配额池与模型扣额倍率',
-    titleEn: 'Shared Pool & Model Deduction Weights',
-    plainSummaryZh:
-        'Gemini 4 各模型共享同一配额池（实测校准 7 天池约为 5 小时池的 4.000 倍）：Neon 与 Hydrogen 按 1 倍接口参考价扣额，Carbon 每花 1 美元接口价约扣减 3 倍池配额（每词元约为 Neon 的 4 倍）；0% 缓存未命中时，提示词输入词元消耗为 95% 缓存折扣读入的 20 倍（不含输出词元）。',
-    plainSummaryEn:
-        'Gemini 4 models share one pool (calibrated 7d ≈ 4.000x 5h): Neon & Hydrogen deduct at 1x API list price, whereas Carbon deducts ~3x per API dollar (~4x Neon per token). Cold cache misses cost 20x on prompt input tokens vs 95%-discounted warm reads (excluding output tokens).',
-    whenToCareZh:
-        '什么时候关注：大量使用 Carbon 时，按 1 倍接口价折算的表观配额上限会从 ~$600/$2,400 变为 ~$200/$800（Ultra 20x），属模型权重差异而非账号降额。',
-    whenToCareEn:
-        'When to care: Heavy Carbon usage lowers 1x API-dollar apparent caps (~$600/$2,400 Neon -> ~$200/$800 Carbon on Ultra 20x) due to model weight, not an account quota cut.',
-    techProvenanceZh:
-        '池基准容量 C_pool = Σ(w_m·Δcost_m)/ΣΔq (w_Neon=w_Hydrogen=1, w_Carbon=3, w_Argon=3 先验；Orchestrator 继承对应底座权重 w=3/w=1，未定价路由标为部分/不可用；Opus 5.5 $4/$0.20/$20、Sonnet 5.5 $2/$0.10/$10) · 声明：模型权重与 4.000× 池比属客户端实测经验模型，非官方承诺',
-    techProvenanceEn:
-        'Pool baseline C_pool = sum(w_m * dCost_m) / sum(dQ) (w_Neon=w_Hydrogen=1, w_Carbon=3, w_Argon=3 prior; Orchestrator inherits mapped base weight w=3/w=1, unpriced routes mark partial/unavailable; Opus 5.5 $4/$0.20/$20, Sonnet 5.5 $2/$0.10/$10) · Disclaimer: weights and 4.000x ratio are empirical client estimates, not official guarantees',
+    titleZh: '同组模型如何共用配额',
+    titleEn: 'How models share quota',
+    plainSummaryZh: '同组模型共用配额。5 小时和每周分别计算，各有重置时间。使用前先看哪项剩得少。',
+    plainSummaryEn: 'Models in a group share quota. The 5-hour and weekly limits reset separately. Check which has less left.',
+    whenToCareZh: '模型组合和输入复用会影响折算金额。估值下降不代表服务商降低了配额。',
+    whenToCareEn: 'Model mix and input reuse affect the estimate. A lower value does not establish a quota cut.',
+    techProvenanceZh: '经验折算 C_pool = Σ(w_m·Δcost_m)/ΣΔq。Neon、Hydrogen 权重 1，Carbon、Argon 先验 3，编排模型取对应底座。周池约为短时池 4 倍属经验值。未定价时可能仅能部分估算。',
+    techProvenanceEn: 'Empirical C_pool = Σ(w_m·Δcost_m)/ΣΔq. Neon and Hydrogen use 1, Carbon and Argon a prior of 3. Orchestrator follows the base. The 4× weekly ratio is empirical. Unpriced routes can limit coverage.',
 };
 
 export const DUAL_LAYER_TIPS: Readonly<Record<DualLayerTipTopic, DualLayerTipCopy>> = {
     cache: {
-        titleZh: '上文复用节省（对话缓存）',
-        titleEn: 'Prompt Cache Reuse',
-        plainSummaryZh:
-            '系统会自动记住前面聊过的内容，下次提问只需计费新增部分，速度更快且费用低约 85%–95%。Gemini 4 停顿 8 分钟甚至 1 小时后通常仍能高比例复用，不会在 5 分钟时误报过期。',
-        plainSummaryEn:
-            'Prior conversation history is reused automatically, cutting latency and cost by ~85%–95%. Gemini 4 retains automatic cache well past 5m with zero false cliff alarms.',
-        whenToCareZh:
-            '什么时候关注：连续出现 0% 复用且首字等待变慢时，说明提示词前缀发生了变动。',
-        whenToCareEn:
-            'When to care: Repeated 0% misses paired with slow first-token wait mean the prompt prefix changed.',
-        techProvenanceZh:
-            '供应商感知实证缓存 · 复用率 = cacheRead / sum(eligible.totalPrompt)（剔除未上报与 0 词元中断调用）· 本机 18,148 组样本（Gemini 17,317 + Claude 177 + 其他 654）',
-        techProvenanceEn:
-            'Provider-Aware Empirical Cache · cacheRead / sum(eligible.totalPrompt) (excluding unreported/0-tok aborts) · n=18,148 pairs (17,317 Gemini + 177 Claude + 654 other)',
+        titleZh: '输入中已复用的比例',
+        titleEn: 'Input reuse',
+        plainSummaryZh: '模型可从缓存读取部分输入。只统计有读数的请求。读数为零也计入，未提供的另算。',
+        plainSummaryEn: 'Models can read some input from cache. The calculation includes reported zeros and excludes missing readings.',
+        whenToCareZh: '复用比例不能直接换算为节省的费用、时间或空间。连续为零时可核对模型和输入是否变动。',
+        whenToCareEn: 'Reuse alone cannot tell you how much money, time or space you saved. For repeated zeros, check for model or input changes.',
+        techProvenanceZh: '按输入词元加权。ΣcacheRead / Σ(input + cacheRead + cacheWrite)，剔除未上报与零词元中断请求。',
+        techProvenanceEn: 'Input-weighted ΣcacheRead / Σ(input + cacheRead + cacheWrite). Excludes missing readings and zero-token aborts.',
     },
     speed: {
-        titleZh: '生成速度与首字响应',
-        titleEn: 'Output Speed & First Token',
-        plainSummaryZh:
-            '生成速度指模型开始输出后的流畅度（每秒输出多少词元）；首字响应指发出消息后看到第一个词元等了多久。',
-        plainSummaryEn:
-            'Output speed measures streaming flow once text begins (tokens per second); first-token wait measures initial delay after sending.',
-        whenToCareZh:
-            '什么时候关注：首字响应超过 4 秒通常与缓存未命中、长上文预热或上游排队有关。',
-        whenToCareEn:
-            'When to care: >4s first-token wait usually indicates a cold cache, large prompt prefill, or upstream queue.',
-        techProvenanceZh:
-            '解码速率 = outputTotal / (totalStreamingMs / 1000)（需 >=300ms 且 >=20 词元保护）· 首字延迟 = GM ttftSeconds',
-        techProvenanceEn:
-            'Decode Speed = outputTotal / (totalStreamingMs / 1000) (>=300ms & >=20 tok guard) · First-token = GM ttftSeconds',
+        titleZh: '生成速度与首次输出等待',
+        titleEn: 'Output speed and initial wait',
+        plainSummaryZh: '生成速度按开始输出后每秒生成的词元数计算。首次输出等待从请求发出算起。',
+        plainSummaryEn: 'Output speed counts tokens per second after output starts. Initial wait starts when the request is sent.',
+        whenToCareZh: '“等待超过 4 秒”是筛选条件。请求等得久也可能成功。',
+        whenToCareEn: 'A wait over 4 seconds is a filter. The request may still succeed.',
+        techProvenanceZh: '解码速度 = 输出词元 / 流式秒数。模型调用 E2E 另计首字延迟 TTFT，不含工具执行。短样本规则依视图而异。',
+        techProvenanceEn: 'Decode = output tokens / streaming seconds. Model-call E2E includes TTFT and excludes tool execution. Short-sample rules vary by view.',
     },
     cap: {
-        titleZh: '自动精简线与最大容量（含 200K 长上文参考线）',
-        titleEn: 'Auto-Compact Line vs Max Capacity (200K Ref)',
-        plainSummaryZh:
-            '对话接近 512K 时，Antigravity 会自动总结早期消息腾出空间（自动精简）；模型底层最大窗口为 1M，默认按 512K 观察能更准确预估剩余可聊轮数，同时标出 200K 长上下文参考线（Gemini 4 全程 1M 统一平价，无 >200K 阶梯涨价）。',
-        plainSummaryEn:
-            'Near 512K, Antigravity automatically summarizes older turns. Defaulting to 512K gives realistic turns-remaining estimates while marking the 200K long-context reference (Gemini 4 is flat-priced across 1M with no >200K surcharge).',
-        whenToCareZh:
-            '什么时候关注：达到 65% 变暖黄提醒，达到 85% 变朱红警示，建议裁剪大输出或手动精简。',
-        whenToCareEn:
-            'When to care: Warm amber at >=65%, terracotta alert at >=85%.',
-        techProvenanceZh:
-            '双基准投影 ProjectedSessionObservation · compactionLimit (512K) vs nativeLimit (1M) · Gemini 4 全 1M 窗口平价无阶梯加价，刻度仅作 200K 长上下文参考线',
-        techProvenanceEn:
-            'ProjectedSessionObservation · compactionLimit (512K) vs nativeLimit (1M) · Gemini 4 is flat across 1M (zero >200K tier surcharge); 200K tick is a long-context reference only',
+        titleZh: '自动整理参考线与模型总容量',
+        titleEn: 'Auto-summary guide and model capacity',
+        plainSummaryZh: '对话变长时，应用可能概括较早的内容。参考线用于估算整理前的余量，实际时间由应用决定。',
+        plainSummaryEn: 'The app may summarize older messages as a chat grows. The guide estimates room before that happens. The app decides when.',
+        whenToCareZh: '切换依据只改变占比和余量的计算。模型设置和对话内容不变。20 万词元刻度仅供参考。',
+        whenToCareEn: 'Switching the basis recalculates the percentage and room left. Your model and messages stay the same. The 200K marker is for reference.',
+        techProvenanceZh: '占用 ÷ 所选上限（compactionLimit 或 nativeLimit）。完整观测默认按所选占比和整理占比中较高者在 65% / 80% 提醒。概览仅有基础读数时按 65% / 85% 提醒。',
+        techProvenanceEn: 'Usage ÷ compactionLimit or nativeLimit. Full observations default to 65% / 80% on the higher of selected and compaction usage. Overview uses 65% / 85% for basic readings alone.',
     },
     pace: {
-        titleZh: '消耗节奏与耗尽预测',
-        titleEn: 'Burn Pace & Run-Out Forecast',
-        plainSummaryZh:
-            '把已经用掉的配额比例与当前周期走过的时间比例对比。带双色描边的竖线是「均匀时间刻度」：留在安全侧说明配额充裕，超出较多则可能提前用完。',
-        plainSummaryEn:
-            'Compares quota consumed against elapsed cycle time. The 2-tone vertical tick marks an even schedule; staying on the safe side means quota lasts until reset.',
-        whenToCareZh:
-            '什么时候关注：消耗比时间进度快超过 15% 且提示预计提前用完时，可分流部分子任务到轻量模型。',
-        whenToCareEn:
-            'When to care: Shift routine subtasks to lighter models when burn runs >15% ahead and forecasts early depletion.',
-        techProvenanceZh:
-            '进度条颜色严格按已用占比 (<65% 石墨色 / 65–84% 暖黄 / >=85% 朱红) · Pace = 已用% - 时间% (±5% 静默死区) · 账号隔离活跃段/EWMA 回归预测 (tZero > nowMs)',
-        techProvenanceEn:
-            'Bar tone strictly by usedPct (<65% Graphite / 65–84% Warn / >=85% Danger) · Pace = used% - elapsed% (±5% deadband) · Account-isolated Active-Segment/EWMA OLS (tZero > nowMs)',
+        titleZh: '配额消耗与重置时间',
+        titleEn: 'Quota usage and resets',
+        plainSummaryZh: '5 小时和每周配额分别计算。条形表示配额比例，刻度表示周期时间进度。',
+        plainSummaryEn: 'The 5-hour and weekly limits are separate. A bar shows quota, and its tick tracks time in that cycle.',
+        whenToCareZh: '已用比例超过已过时间比例时，按当前速度可能提前用完。预测会随用量变化。',
+        whenToCareEn: 'If usage outpaces elapsed time, quota may run out before reset. Forecasts change with usage.',
+        techProvenanceZh: '按已用占比 65% / 85% 分档。节奏差 = 已用% − 已过时间%，±5 个百分点内视为接近。按账号和活跃段做 EWMA / OLS 预测。',
+        techProvenanceEn: 'Used quota thresholds are 65% / 85%. Pace = used% − elapsed%, with a ±5 pp tolerance. Active-segment EWMA / OLS forecasts are account-specific.',
     },
     treemap: {
-        titleZh: '面积图与 400 格方格图',
-        titleEn: 'Area Map & 400-Cell Block Grid',
-        plainSummaryZh:
-            '将当前对话占用的空间拆为 7 类内容加剩余可用空间。面积图适度放大微小分类以便点击查看，方格图严格按 400 个等比例小格展示真实占比。',
-        plainSummaryEn:
-            'Splits context into 7 content partitions plus free space. Area Map gently boosts tiny slices for easy clicking; Block Grid shows exact 1/400 proportional cells.',
-        whenToCareZh:
-            '什么时候关注：当「工具返回结果」超过总占用一半时，优先减少整文件大段读取或长日志输出。',
-        whenToCareEn:
-            'When to care: Trim large file reads or verbose logs once Tool Outputs exceed 50% of used space.',
-        techProvenanceZh:
-            '2 层 Squarified Treemap (min(1, share)^0.35 感知缓动，>=100% 溢出时 Free=0) ↔ Hamilton 最大余数严格 400 格 Waffle 分配器 · 混合分区标注“估算 (真值总和对齐)”',
-        techProvenanceEn:
-            '2-level Squarified Treemap (min(1, share)^0.35 easing, Free=0 on >=100% overflow) ↔ Hamilton exact-400 Waffle allocator · Hybrid slices badged Reconciled Estimate',
+        titleZh: '占用构成与方格图',
+        titleEn: 'Context shares and grid',
+        plainSummaryZh: '各类占比按分类词元合计计算。暂时无法细分的内容也计入占用。空闲空间另算。',
+        plainSummaryEn: 'Shares use the sum of category tokens. Unclassified content counts as used. Free space is separate.',
+        whenToCareZh: '分类合计可能与当前占用不同。小项即使分不到一格，也能在清单中找到。',
+        whenToCareEn: 'The category total can differ from current usage. Check the list for items too small to fill a cell.',
+        techProvenanceZh: '矩形树图面积按词元数线性分配。400 格用最大余数法分配整格，格数有取整误差。',
+        techProvenanceEn: 'Treemap area scales linearly with tokens. The 400-cell grid rounds shares using the largest remainder method.',
     },
     rollup: {
-        titleZh: '含并行助手合计与单窗口占比',
-        titleEn: 'Parallel Team Totals vs Single-Window Fill',
-        plainSummaryZh:
-            '主对话派出多个并行助手协同工作时，开启「含并行助手合计」会汇总主对话与全部助手（含已结束助手）的累计计费用量与花费；但「空间占比」始终只看各窗口自身容量。',
-        plainSummaryEn:
-            'Sums cumulative billed tokens and cost across the main chat and all parallel helpers (including completed/killed helpers), while keeping window fill % strictly per-window.',
-        whenToCareZh:
-            '什么时候关注：评估一次多助手协作任务的真实总费用时开启合计。',
-        whenToCareEn:
-            'When to care: Enable team totals to audit true end-to-end multi-agent spend without distorting single-window occupancy.',
-        techProvenanceZh:
-            '三级只读 WAL 感知 SQLite (conversation_summaries.parent_conversation_id) + topology-edges.json 历史账本 · 已终止助手保留历史计费且分叉前祖先零重复计费',
-        techProvenanceEn:
-            '3-tier WAL-aware read-only SQLite (conversation_summaries.parent_conversation_id) + topology-edges.json · Preserves killed-worker spend with zero fork double-billing',
+        titleZh: '主会话与并行助手的合计',
+        titleEn: 'Main session and helper totals',
+        plainSummaryZh: '合计包含有记录的助手用量和估算费用。上下文占比按各自会话计算。',
+        plainSummaryEn: 'Totals include recorded helper usage and estimated costs. Each session has its own context percentage.',
+        whenToCareZh: '先核对已记录的成员和可计价请求。缺少记录时，合计只反映已知部分。',
+        whenToCareEn: 'Check which members and priced requests are included. Missing records limit coverage.',
+        techProvenanceZh: '按 conversation_summaries.parent_conversation_id 和 topology-edges.json 关联成员，保留已结束成员的记录。',
+        techProvenanceEn: 'Uses conversation_summaries.parent_conversation_id and topology-edges.json to link members, including completed helpers.',
     },
     health: {
-        titleZh: '对话空间 4 项健康体检',
-        titleEn: '4-Facet Session Health Check',
-        plainSummaryZh:
-            '综合评估当前对话的缓存复用效率、起步固定负担轻重、每轮空间增长节奏以及调用成功率，给出 0–100 的直观评分。',
-        plainSummaryEn:
-            'Evaluates cache reuse efficiency, initial baseline lightness, per-turn growth pace, and reply stability on a calm 0–100 scale.',
-        whenToCareZh:
-            '什么时候关注：低于 75 分通常意味着单轮塞入了超大工具结果或频繁出现重试。',
-        whenToCareEn:
-            'When to care: Scores under 75 usually point to oversized tool outputs or repeated retries.',
-        techProvenanceZh:
-            '加权评分 = 0.30×缓存复用 + 0.20×起步轻重 + 0.25×增长节奏 + 0.25×运行稳定（0 会话空状态返回“暂无数据”，绝不伪造 100 分）',
-        techProvenanceEn:
-            'Weighted score = 0.30*Cache + 0.20*LeanStart + 0.25*Pace + 0.25*Reliability (returns no_data when 0 sessions exist, never fake 100/100)',
+        titleZh: '会话评分',
+        titleEn: 'Session score',
+        plainSummaryZh: '按输入复用、整理前占用、占用增速与失败和重试情况估算，满分 100。',
+        plainSummaryEn: 'The score out of 100 combines input reuse, context pressure, growth and reliability.',
+        whenToCareZh: '分数变化时查看各项读数，单看总分无法判断原因。',
+        whenToCareEn: 'Check each measure when the score changes. The total alone cannot explain why.',
+        techProvenanceZh: '权重依次为 30%、20%、25%、25%。没有会话时不评分。',
+        techProvenanceEn: 'Weights are 30%, 20%, 25% and 25%, respectively. No sessions means no score.',
     },
     simulator: {
-        titleZh: '省空间建议模拟',
-        titleEn: 'Space-Saving Simulator',
-        plainSummaryZh:
-            '根据当前模型的真实窗口大小与缓存折扣率，对比在不同位置执行历史精简及裁剪超长工具输出时的预计花费与等待时间，找到最划算的整理时机。',
-        plainSummaryEn:
-            'Uses the active model window cap and cache tariff to compare compaction thresholds and tool-output pruning levels, highlighting the most economical balance.',
-        whenToCareZh:
-            '什么时候关注：长对话超过推荐整理线后，每轮携带的旧日志会让后续消耗明显上升。',
-        whenToCareEn:
-            'When to care: Past the recommended threshold, carrying stale tool logs compounds downstream token spend.',
-        techProvenanceZh:
-            '按 compactionLimit 动态缩放阈值区间 (0.45..0.92 × compactionLimit：512K 模型 230K–471K；200K Claude 模型 90K–184K) + 工具输出裁剪档位 + 模型专属缓存费率',
-        techProvenanceEn:
-            'compactionLimit-scaled thresholds (0.45..0.92 * compactionLimit: 230K–471K on 512K Gemini; 90K–184K on 200K Claude) + tool-pruning knob + model-specific cache tariff',
+        titleZh: '估算整理效果',
+        titleEn: 'Estimate the effect of summarizing',
+        plainSummaryZh: '按当前模型比较不同整理时机与缩短工具输出后的估计用量。',
+        plainSummaryEn: 'Compare estimated usage for different summary times and shorter tool output on this model.',
+        whenToCareZh: '模拟不会更改会话或模型设置。',
+        whenToCareEn: 'Simulation leaves the chat and model settings unchanged.',
+        techProvenanceZh: '按 0.45–0.92 × compactionLimit 比较工具输出裁剪档位与模型缓存费率。',
+        techProvenanceEn: 'Uses 0.45–0.92 × compactionLimit, tool-output pruning levels and model cache rates.',
     },
     waterfall: {
-        titleZh: '单次请求 5 步耗时拆分',
-        titleEn: '5-Stage Request Timing Breakdown',
-        plainSummaryZh:
-            '把一次模型回复拆成「提问前停顿与缓存复用 → 等待首字响应 → 内部思考推演(~估) → 持续输出正文(~估) → 本地工具执行间隔」5 个不重叠阶段。',
-        plainSummaryEn:
-            'Splits each reply into 5 non-overlapping stages: Pre-call Pause & Cache -> First-Token Wait -> Thinking (~Est) -> Streaming (~Est) -> Local Tool Gap.',
-        whenToCareZh:
-            '什么时候关注：可快速区分“模型首字慢”、“思考长”还是“本地命令执行慢”。',
-        whenToCareEn:
-            'When to care: Pinpoints whether slowness came from cold-cache prefill, deep thinking, or slow local shell/file tools.',
+        titleZh: '一次请求花了多久',
+        titleEn: 'Request timing',
+        plainSummaryZh: '有记录时可查看首次输出等待和持续输出时间。思考与正文的耗时按比例估算。',
+        plainSummaryEn: 'Where available, compare initial wait and streaming time. Thinking and reply times are estimates.',
+        whenToCareZh: '请求之间的间隔可能包含其他活动，无法据此断定工具执行了多久。',
+        whenToCareEn: 'Gaps between requests may include other activity and cannot establish tool runtime.',
         techProvenanceZh:
             '能量守恒拆分：thinkingMsEst = round(streamMs × clamp(thinking/output,0,1))，decodeMsEst = max(0, streamMs - thinkingMsEst)；活跃耗时 = TTFT + streamMs（零双重累加，0ms 阶段宽度 0%）',
         techProvenanceEn:
             'Conserved split: thinkingMsEst = round(streamMs * clamp(thinking/output,0,1)), decodeMsEst = max(0, streamMs - thinkingMsEst); active = TTFT + streamMs (zero double-add, 0% width for 0ms)',
     },
     rootLock: {
-        titleZh: '主对话焦点锁定',
-        titleEn: 'Main Conversation Focus Lock',
-        plainSummaryZh:
-            '当后台有多个并行助手同时刷新时，开启「锁定主对话」可稳住当前面板不被后台助手抢走画面；需要看某个助手时可临时点开查看，一键即可返回主对话。',
-        plainSummaryEn:
-            'Keeps your dashboard anchored on the main chat while background helpers stream updates. Click any helper to inspect temporarily and return in one click.',
-        whenToCareZh:
-            '什么时候关注：运行多智能体并行任务时建议保持开启。',
-        whenToCareEn:
-            'When to care: Keep enabled during multi-agent runs so background activity never hijacks your view.',
-        techProvenanceZh:
-            'v1.18.4 零回归三字段状态机 SwarmFocusLockState { observedHostFocus, lockedRootId, inspectedMemberId } · 检视子代理绝不篡改宿主活跃焦点',
-        techProvenanceEn:
-            'Preserved v1.18.4 3-field state machine SwarmFocusLockState { observedHostFocus, lockedRootId, inspectedMemberId } · Inspecting workers never mutates host focus',
+        titleZh: '固定查看主会话',
+        titleEn: 'Pin the main session',
+        plainSummaryZh: '固定后，助手在后台更新时面板仍显示主会话。可以临时查看助手，再返回主会话。',
+        plainSummaryEn: 'Background updates keep the main session in view. You can inspect a helper and return.',
+        whenToCareZh: '切换查看对象不会停止其他会话。',
+        whenToCareEn: 'Changing the view keeps other sessions running.',
+        techProvenanceZh: 'SwarmFocusLockState 分别记录 observedHostFocus、lockedRootId 与 inspectedMemberId，不改宿主焦点。',
+        techProvenanceEn: 'SwarmFocusLockState tracks observedHostFocus, lockedRootId and inspectedMemberId separately without changing host focus.',
     },
     orchestrator: {
-        titleZh: '主对话与后台调度分流',
-        titleEn: 'Main Replies vs Background Routing Split',
-        plainSummaryZh:
-            '区分真正回答你问题的主模型调用与系统自动生成的标题、摘要或轻量路由调用，避免轻量后台请求拉低平均上下文或干扰耗时判断。',
-        plainSummaryEn:
-            'Separates primary assistant replies from lightweight background title, summary, or routing calls so averages stay accurate.',
-        whenToCareZh:
-            '什么时候关注：核对真实对话轮次与单轮平均开销时查看。',
-        whenToCareEn:
-            'When to care: Check when auditing true interactive turns vs background housekeeping calls.',
+        titleZh: '主回复与后台请求',
+        titleEn: 'Replies and background requests',
+        plainSummaryZh: '自动生成标题、摘要或选择模型也可能发起请求。',
+        plainSummaryEn: 'Generating a title or summary or selecting a model can also create requests.',
+        whenToCareZh: '一次提问可能对应多次请求。查看平均耗时前请核对范围。',
+        whenToCareEn: 'One prompt can lead to several requests. Check the scope before comparing average times.',
         techProvenanceZh:
             '保留 v1.18.4 Orchestrator Split 分流口径 · 0 词元中断与后台轻量路由调用不重置主分支缓存停顿计时器',
         techProvenanceEn:
             'Preserved v1.18.4 Orchestrator Split · 0-token aborts and background routing calls never reset main-branch cache idle timers',
     },
     focusTime: {
-        titleZh: '连续活跃专注时长',
-        titleEn: 'Continuous Active Focus Time',
-        plainSummaryZh:
-            '统计相邻两次操作间隔在 5 分钟以内的连续协作时段总和，自动跳过离开电脑或长时间挂机的空白间隔。',
-        plainSummaryEn:
-            'Sums active work intervals where consecutive actions occur within 5 minutes, excluding idle breaks and overnight pauses.',
-        whenToCareZh:
-            '什么时候关注：回顾每日或每周真实高密度 AI 协作投入时长。',
-        whenToCareEn:
-            'When to care: Useful for reviewing actual hands-on AI collaboration hours per day or week.',
-        techProvenanceZh:
-            '仅累加满足 0 <= gapMs < 300,000 的相邻事件间隔（防御系统时钟回拨负间隔与跨午夜夏令时跳变）',
-        techProvenanceEn:
-            'Accumulates strictly 0 <= gapMs < 300,000 intervals (guarded against negative clock-skew rollback and DST transitions)',
+        titleZh: '连续活动时长',
+        titleEn: 'Active time',
+        plainSummaryZh: '只合计间隔不足 5 分钟的相邻活动之间的时间。',
+        plainSummaryEn: 'Only gaps under 5 minutes between consecutive activities count.',
+        whenToCareZh: '这段时间可能包含等待，无法衡量专注程度。',
+        whenToCareEn: 'This can include waiting time. It does not measure attention.',
+        techProvenanceZh: '只计入 0 ≤ gapMs < 300000 的时间段。',
+        techProvenanceEn: 'Includes only 0 ≤ gapMs < 300000.',
     },
     storage: {
-        titleZh: '本地分片存储与版本兼容',
-        titleEn: 'Local Sharded Storage & Version Safety',
-        plainSummaryZh:
-            '把历史统计拆分为按对话独立保存的轻量小文件，主状态文件始终保持在 1.5 MB 以下，且不保存任何聊天原文或密钥明文，同时与旧版窗口平稳共存。',
-        plainSummaryEn:
-            'Stores history in compact per-chat metadata shards, keeping the main state file well under 1.5 MB with zero raw prompt text and full backward compatibility.',
-        whenToCareZh:
-            '什么时候关注：多开 IDE 与桌面端窗口时，可显著降低磁盘写入与内存占用。',
-        whenToCareEn:
-            'When to care: Eliminates multi-window disk write storms and IDE state size warnings.',
-        techProvenanceZh:
-            'state-v1.json 保持 version: 1 (<=1,500,000 B，实测 ~420 KB) + telemetry-v2/conversations/<id>.g<gen>.json 无损代数分片 + manifest.json 两阶段原子提交',
-        techProvenanceEn:
-            'state-v1.json kept at version: 1 (<=1,500,000 B, ~420 KB typical) + lossless generation-addressed telemetry-v2/conversations/<id>.g<gen>.json shards + two-phase manifest commit',
+        titleZh: '记录保存在何处',
+        titleEn: 'Where records are stored',
+        plainSummaryZh: '历史记录按会话分文件保存在本机。主文件大小不包含这些记录文件。',
+        plainSummaryEn: 'The monitor stores local history in separate session files. Their sizes are excluded from the main file size.',
+        whenToCareZh: '设置备份只包含偏好，无法恢复会话历史。',
+        whenToCareEn: 'Settings backups contain preferences only and cannot restore session history.',
+        techProvenanceZh: 'state-v1.json 保留 version 1。telemetry-v2 通过 manifest.json 引用各会话分片。',
+        techProvenanceEn: 'state-v1.json stays at version 1. In telemetry-v2, manifest.json references per-session shards.',
     },
     quotaWeights: QUOTA_WEIGHTS_TIP,
     quotaValuationBasis: QUOTA_WEIGHTS_TIP,
     payload: {
-        titleZh: '每次请求发送内容构成',
-        titleEn: 'Per-Request Upstream Payload Mix',
-        plainSummaryZh:
-            '每次向模型提问时，系统会把历史对话、之前工具读取的结果、项目规则和技能目录一起打包发送。了解哪部分占比最大，能帮你精准瘦身。',
-        plainSummaryEn:
-            'Every request bundles prior chat turns, earlier tool outputs, rules, and skill summaries. Seeing each share helps pinpoint what to trim.',
-        whenToCareZh:
-            '什么时候关注：当工具返回结果占比长期超过 50% 时，可在空间页开启工具输出裁剪。',
-        whenToCareEn:
-            'When to care: Enable tool-output pruning in Context when tool outputs exceed 50% of upstream tokens.',
-        techProvenanceZh:
-            '基于当前筛选请求集的提示词词元加权归因 · 默认折叠单行芯片避免首屏信息过载',
-        techProvenanceEn:
-            'Prompt-token-weighted attribution across active filtered requests · Collapsed single-line chip by default',
+        titleZh: '每次请求的输入构成',
+        titleEn: 'Input per request',
+        plainSummaryZh: '输入可能包含历史消息、工具结果、规则和技能说明。',
+        plainSummaryEn: 'Input may include chat history, tool results, rules and skill descriptions.',
+        whenToCareZh: '查看占比较大的项目时，请同时核对统计范围。',
+        whenToCareEn: 'Check the scope when reviewing large items.',
+        techProvenanceZh: '按筛选内请求的输入词元数加权。',
+        techProvenanceEn: 'Weighted by input tokens across filtered requests.',
     },
     privacy: {
-        titleZh: '本地只读与真字符串脱敏',
-        titleEn: 'Local Read-Only & Pre-DOM Redaction',
-        plainSummaryZh:
-            '所有统计均在本地只读完成，绝不修改主程序或拦截网络；开启「截图打码」会在文字进入页面和导出文件前直接替换为脱敏标记，而非可被还原的模糊滤镜。',
-        plainSummaryEn:
-            'All analytics run locally read-only with zero binary edits or network interception. Privacy Mask replaces sensitive strings before DOM rendering or export instead of reversible CSS blur.',
-        whenToCareZh:
-            '什么时候关注：截图分享到社区或提交问题反馈前一键开启「截图打码」。',
-        whenToCareEn:
-            'When to care: Toggle Privacy Mask on before sharing screenshots or exporting CSV/backup files.',
-        techProvenanceZh:
-            '零 CSS blur() · 渲染前字符串替换 [已打码]/[Masked] + 切换时同步重绘/清空打开抽屉与隐藏微抽屉 + 无条件擦除结构化密钥/环境变量/Refresh Token',
-        techProvenanceEn:
-            'Zero CSS blur() · Pre-DOM string redaction + immediate re-render/purge of open drawers & hidden microdrawers + unconditional JSON/ENV/refresh-token scrubbing',
+        titleZh: '共享屏幕前的隐私保护',
+        titleEn: 'Privacy when sharing your screen',
+        plainSummaryZh: '在已绑定的本机面板中，严格模式会隐藏项目名和会话标题。账号与路径另有遮罩。',
+        plainSummaryEn: 'Strict mode hides project names and session titles in a linked local panel. Accounts and paths have separate masking.',
+        whenToCareZh: '共享前请核对当前画面。分享导出文件前另行检查内容。',
+        whenToCareEn: 'Review the screen before sharing. Check exported files separately.',
+        techProvenanceZh: '在渲染前替换敏感文本，切换时清理旧视图。显示偏好不会扩大本机历史读取权限。',
+        techProvenanceEn: 'Redacts text before rendering and clears stale views on change. Display preferences grant no additional history access.',
     },
 };
 

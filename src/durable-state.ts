@@ -47,6 +47,7 @@ import {
     type CanonicalTelemetryTotals,
 } from './core/v2-state-projection';
 import { buildSummaryFromConversations } from './gm/summary';
+import { canonicalRequestHistory, EMPTY_HISTORY, type RequestHistory } from './core/request-history';
 import {
     slimConversationForPersistence,
     slimSummaryForPersistence,
@@ -132,6 +133,45 @@ export type SpeedMetricMode = 'decode' | 'e2e';
 export type QuotaWindowMode = '5h' | '7d' | 'tightest';
 export type QuotaDirectionMode = 'remaining' | 'used';
 
+export const PANEL_APPEARANCE_ENUMS = {
+    themeMode: ['auto', 'light', 'dark', 'paper', 'ink'],
+    autoThemePair: ['light-dark', 'paper-ink'],
+    copyRegister: ['plain', 'technical'],
+} as const;
+
+export interface PanelAppearanceSettings {
+    themeMode: typeof PANEL_APPEARANCE_ENUMS.themeMode[number];
+    autoThemePair: typeof PANEL_APPEARANCE_ENUMS.autoThemePair[number];
+    a11yPatternOverlay: boolean;
+    copyRegister: typeof PANEL_APPEARANCE_ENUMS.copyRegister[number];
+}
+
+export const PANEL_APPEARANCE_KEYS = ['themeMode', 'autoThemePair', 'a11yPatternOverlay', 'copyRegister'] as const;
+
+export function isPanelAppearanceKey(key: string): key is keyof PanelAppearanceSettings {
+    return PANEL_APPEARANCE_KEYS.some(k => k === key);
+}
+
+export function isPanelAppearanceValue<K extends keyof PanelAppearanceSettings>(
+    key: K, value: unknown,
+): value is PanelAppearanceSettings[K] {
+    if (key === 'a11yPatternOverlay') { return typeof value === 'boolean'; }
+    return PANEL_APPEARANCE_ENUMS[key as keyof typeof PANEL_APPEARANCE_ENUMS].some(v => v === value);
+}
+
+/** Shared by both hosts. Persist the mode, never the current OS polarity or forced colors. */
+export function panelAppearanceSettings(raw: unknown, fallback: PanelAppearanceSettings = DEFAULT_APP_SETTINGS): PanelAppearanceSettings {
+    const src = isPlainObject(raw) ? raw : {};
+    function pick<K extends keyof PanelAppearanceSettings>(key: K): PanelAppearanceSettings[K] {
+        const value = src[key];
+        return isPanelAppearanceValue(key, value) ? value : fallback[key];
+    }
+    return {
+        themeMode: pick('themeMode'), autoThemePair: pick('autoThemePair'),
+        a11yPatternOverlay: pick('a11yPatternOverlay'), copyRegister: pick('copyRegister'),
+    };
+}
+
 export interface LastUpdateCheckRecord {
     checkedAt: number;
     latestVersion?: string | null;
@@ -159,7 +199,7 @@ export function isUpdateAvailableForVersion(
     return typeof lastUpdateCheck.hasUpdate === 'boolean' ? lastUpdateCheck.hasUpdate : false;
 }
 
-export interface AppSettings {
+export interface AppSettings extends PanelAppearanceSettings {
     // Existing shared settings (v1.17.5 and earlier)
     pollingInterval: number;
     quotaNotificationThreshold: number;
@@ -209,9 +249,16 @@ export interface AppSettings {
     showQuotaValue?: boolean;
     statusBarShowQuotaValue?: boolean;
     statusbarShowQuotaValue?: boolean;
+
+    // v1.18.5 panel hover tooltip preference (Issue #91)
+    showPanelHoverTooltips: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = Object.freeze({
+    themeMode: 'auto',
+    autoThemePair: 'light-dark',
+    a11yPatternOverlay: false,
+    copyRegister: 'plain',
     pollingInterval: 5,
     quotaNotificationThreshold: 20,
     showContext: true,
@@ -257,6 +304,8 @@ export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = Object.freeze({
     showQuotaValue: false,
     statusBarShowQuotaValue: false,
     statusbarShowQuotaValue: false,
+
+    showPanelHoverTooltips: true,
 });
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -317,7 +366,7 @@ const APP_SETTINGS_BOOL_KEYS = [
     'showContext', 'showQuota', 'showResetCountdown', 'showAiCredits', 'showSpeed',
     'showCacheHit', 'showSessionCost', 'showModelInternalId', 'lockToMainAgent',
     'appComposerRingEnabled', 'appTopBarEnabled', 'autoCheckUpdates', 'showNativeHudBar',
-    'ideShowNativeHudBar', 'nativeHudAutoHideOnOverview', 'appOnboardingDismissed', 'legacyLockMigrated',
+    'ideShowNativeHudBar', 'nativeHudAutoHideOnOverview', 'showPanelHoverTooltips', 'appOnboardingDismissed', 'legacyLockMigrated',
 ] as const;
 
 /**
@@ -391,6 +440,7 @@ export function normalizeAppSettings(raw: unknown): AppSettings {
     return {
         ...DEFAULT_APP_SETTINGS,
         ...boolOverrides,
+        ...panelAppearanceSettings(src),
         pollingInterval: clampInt(src.pollingInterval, DEFAULT_APP_SETTINGS.pollingInterval, 1, 60),
         quotaNotificationThreshold: clampInt(src.quotaNotificationThreshold, DEFAULT_APP_SETTINGS.quotaNotificationThreshold, 0, 99),
         tooltipDensity,
@@ -495,6 +545,7 @@ function readLegacyEnvelope(bytes: Buffer): DurableStateFile {
     return rawEnvelope(object(parsed) ? {global: {}, workspaces: {}, ...parsed} : parsed);
 }
 const LOCK_ACQUIRE_TIMEOUT_MS = 2_500;
+const LOCK_BACKOFF_MS = [15, 35, 80, 180, 400];
 const MAX_MERGE_DEPTH = 6;
 let fenceSequence = 0;
 
@@ -2601,6 +2652,7 @@ export interface DurableStateOptions {
 }
 
 interface DiskView {
+    historyReceipt?: string;
     bytes: Buffer | null;
     disk: DurableStateFile;
     data: DurableStateFile;
@@ -3047,7 +3099,7 @@ export async function acquireFencedLockFile(
             attempt++;
             const jitter = Math.floor(Math.random() * 8);
             const remaining = Math.max(1, deadlineMono - getObservedClockMs());
-            await sleep(Math.min([15, 35, 80, 180, 400][Math.min(attempt - 1, 4)] + jitter, remaining));
+            await sleep(Math.min(LOCK_BACKOFF_MS[Math.min(attempt - 1, LOCK_BACKOFF_MS.length - 1)] + jitter, remaining));
         }
     }
 }
@@ -3082,6 +3134,9 @@ interface DurableCore {
     rt: string;
     gn: number;
     cg: Generation | null;
+    // cg is also a speculative read/repair cache. A matching completed read grants display access.
+    historyReceipt?: string;
+    disposed?: boolean;
     pa: number;
     rs?: string;
     ic: boolean;
@@ -3351,7 +3406,9 @@ function inspectDiskState(
     const published = readOptional(path.join(root, 'control-published.json'))?.toString('utf8') === JSON.stringify(generation.receipt.checksum);
     if (!bytes && generation.manifest.sourceDigest !== digest('')) { throw storageError('EMISSINGCONTROL'); }
     if (!bytes || (!published && diskDigest === generation.manifest.sourceDigest) || diskDigest === currentOverlay.lastObservedEnvelopeSha256) {
-        return { bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil: currentOverlay.legacyWriterActiveUntilMs };
+        const historyReceipt = published && floor === curGen && !damagedOverlay && generation.primaryOK && generation.imageOK
+            && maybeKey && digest(maybeKey) === generation.manifest.installationKeyDigest ? generation.receipt.checksum : undefined;
+        return { bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil: currentOverlay.legacyWriterActiveUntilMs, historyReceipt };
     }
     if (floor > curGen) { throw storageError('ELEGACYCONFLICT'); }
     const input = structuredClone(disk);
@@ -3590,8 +3647,11 @@ function noteCoreSettings(s: DurableCore, key: string, value: unknown): void {
 
 function readCoreForHost(s: DurableCore, before = publicationStamp(s.fp, s.rt)): DurableStateFile {
     let data: DurableStateFile;
+    s.historyReceipt = undefined;
     try {
-        data = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; }).data;
+        const view = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; });
+        data = view.data;
+        s.historyReceipt = view.historyReceipt;
         s.ic = false;
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EINVALIDSTATE') { throw error; }
@@ -3919,8 +3979,10 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             clearDirtyMapsUpTo(s.m, targetVersion);
             s.ic = false;
             s.rs = stamp;
+            s.historyReceipt = !live ? generation.receipt.checksum : undefined;
             writeSucceeded = true;
         } catch (err) {
+            s.historyReceipt = undefined;
             failureCode = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
                 ? (err as { code: string }).code
                 : undefined;
@@ -4218,11 +4280,47 @@ export class DurableState {
     }
 
     getFilePath(): string { return this._s.fp; }
+    /** Receipts can advance before control-published.json. Wait only after a
+     * mismatched or torn read, then let the host revalidate via reloadIfChanged. */
+    pendingHistoryPublication(): Promise<unknown> | undefined {
+        const s = this._s;
+        if (!s.cg || this.historyPublication.status !== 'pending') { return; }
+        if (s.fi) { return s.fi; }
+        // A peer holds the control lock through publication. Never acquire it on a read.
+        return (async () => {
+            for (const ms of LOCK_BACKOFF_MS) {
+                if (!fs.existsSync(`${s.fp}.lock`)) { break; }
+                await sleep(ms);
+            }
+        })();
+    }
+
+    /** A clear takes effect immediately, even while a writer is publishing. No shard data leaves this check. */
+    get historyPublication(): { generation: number; status: 'ready' | 'pending' | 'cleared' | 'blocked' } {
+        const s = this._s, daily = s.dt.global.dailyStoreState;
+        // Before the first projection, detect work to verify without granting legacy rows.
+        const migrating = !s.cg && Object.values(s.dt.workspaces).some(({ monitorSnapshotState: snapshot }) =>
+            object(snapshot) && object(snapshot.gmConversations) && Object.values(snapshot.gmConversations)
+                .some(c => object(c) && Array.isArray(c.calls) && c.calls.length));
+        const status = s.disposed || s.ic ? 'blocked'
+            : object(daily) && object(daily.records) && !Object.keys(daily.records).length ? 'cleared'
+            : migrating || !s.rs || (s.cg && s.historyReceipt !== s.cg.receipt.checksum) ? 'pending' : 'ready';
+        return { generation: s.gn, status };
+    }
+
+    /** Last fully accepted local generation only. Never consult legacy buckets or the filesystem here. */
+    getRequestHistory(): RequestHistory {
+        const generation = this._s.cg;
+        return generation && this.historyPublication.status === 'ready'
+            ? canonicalRequestHistory(generation, this) : EMPTY_HISTORY;
+    }
+
     exists(): boolean { return fs.existsSync(this._s.fp); }
     hasPendingWrites(): boolean { return this._s.pv > this._s.wv; }
 
     dispose(): void {
         const s = this._s;
+        s.disposed = true;
         s.bw.clear();
         clearCoreTimers(s);
         if (s.wt.size > 0) {

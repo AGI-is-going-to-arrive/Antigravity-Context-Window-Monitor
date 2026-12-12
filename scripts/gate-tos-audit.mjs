@@ -18,7 +18,7 @@
  *       non-loopback `rejectUnauthorized: false` ban, and `process.env` proxy/TLS mutation ban
  *       (including computed bracket writes, `delete process.env[...]`, and `Object.assign(process.env, ...)`).
  *   (5) Positive read-only ConnectRPC method allowlist across `src/` & `app-plugin/`.
- *   (6) Strict 2-method `ALLOWED_CDP_METHODS === {'Page.enable', 'Runtime.evaluate'}` verification
+ *   (6) Strict 5-method overlay CDP allowlist verification (including the fixed action binding)
  *       and zero-forbidden-API scan of `cdp-overlay-main.ts` + compiled CDP overlay bundle.
  *   (7) Credential & internal host file literal denylist (`plan.json`, `board.jsonl`,
  *       `oauth_creds.json`, `application_default_credentials.json`, `Login Data`, `Cookies`,
@@ -59,6 +59,14 @@ export const ALLOWED_CONNECT_RPC_METHODS = new Set([
     'GetMendelFlags',
     'GetStatus',
 ]);
+
+const REQUIRED_OVERLAY_CDP_METHODS = [
+    'Page.enable',
+    'Page.getFrameTree',
+    'Runtime.addBinding',
+    'Runtime.enable',
+    'Runtime.evaluate',
+];
 
 const LOOPBACK_NETWORK_MODULES = new Set([
     'src/rpc-client.ts',
@@ -750,10 +758,9 @@ export function auditSourceText(filePath, sourceText) {
                 // Rule (6): Verify `ALLOWED_CDP_METHODS` in `cdp-injector.ts`
                 if (varName === 'ALLOWED_CDP_METHODS') {
                     sawAllowedCdpMethodsExport = true;
-                    const resolvedSet = setVal ?? new Set();
-                    const sorted = [...resolvedSet].sort();
-                    if (setVal === null || sorted.length !== 2 || sorted[0] !== 'Page.enable' || sorted[1] !== 'Runtime.evaluate') {
-                        flag('TOS-05', node, 'ALLOWED_CDP_METHODS must strictly equal {"Page.enable", "Runtime.evaluate"}');
+                    if (setVal === null || setVal.size !== REQUIRED_OVERLAY_CDP_METHODS.length
+                        || !REQUIRED_OVERLAY_CDP_METHODS.every(method => setVal.has(method))) {
+                        flag('TOS-05', node, `ALLOWED_CDP_METHODS must strictly equal ${JSON.stringify(REQUIRED_OVERLAY_CDP_METHODS)}`);
                     }
                 }
 

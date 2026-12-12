@@ -1530,6 +1530,16 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
             const tabsMsgs = posted.filter(m => m.command === 'updateTabs');
             expect(tabsMsgs.length).toBeGreaterThanOrEqual(1);
             assertZeroSentinelLeak('all posted messages (updateTabs + syncSettingsControls)', JSON.stringify(posted));
+            expect(tabsMsgs.at(-1)).toMatchObject({ displayPolicy: 'local', privacyMasked: true });
+            for (const displayPolicy of ['strict', 'local']) {
+                posted.length = 0;
+                await onMessage({ command: 'setPrivacyMask', masked: true, displayPolicy });
+                const update = posted.find(m => m.command === 'updateTabs');
+                expect(update).toMatchObject({ displayPolicy, privacyMasked: true });
+                expect(isIdePanelPrivacyMasked()).toBe(true);
+                assertZeroSentinelLeak('independent local display', JSON.stringify(posted));
+                expect(JSON.stringify(update?.tabs).includes('secret-workspace-7741')).toBe(displayPolicy === 'local');
+            }
 
             // 3. Copy / Handoff / State path / arbitrary copyText actions: ZERO sentinel leaks
             copiedTexts.length = 0;

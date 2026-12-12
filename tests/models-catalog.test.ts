@@ -1704,7 +1704,7 @@ describe('[hydrogen-ui]', () => {
         it.each(['en', 'zh', 'both'] as Language[])('localizes Extra in pool membership and expanded readings in %s', async language => {
             await setLanguageToState(language, state);
             const configs = hydrogenIds.map((id, i) => config(id, i === 3 ? 0.2 : 0.8));
-            const html = buildModelQuotaGrid(configs);
+            const html = buildModelQuotaGrid(configs, { nowMs: Date.parse('2026-11-13T23:00:00Z') });
             const effortListText = language === 'en' ? 'Low · Medium · High · Extra High'
                 : language === 'zh' ? '低 · 中 · 高 · 超高' : 'Low · Medium · High · Extra High / 低 · 中 · 高 · 超高';
             const extra = language === 'en' ? 'Extra High' : language === 'zh' ? '超高' : 'Extra High / 超高';

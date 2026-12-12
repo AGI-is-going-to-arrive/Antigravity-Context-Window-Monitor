@@ -21,17 +21,20 @@ import {
 } from '../../core/tab-routes';
 import type { DualLayerTipTopic } from '../../i18n-core';
 import type { CtxInspectorDrawerData } from '../../webview-context-tab';
-import type { AutoThemePair, EffectiveThemeId, ThemeModeSetting } from '../../webview-editorial-styles';
-import type { RequestLedgerRow, RequestModelTariff } from '../../webview-requests-tab';
+import { mountPanelAppearance } from './panel-appearance';
+import { clearDisplayFilters, createDisplayPrivacyController, type DisplayPolicy, type DisplayPrivacyUpdate } from './display-privacy';
+import type { CurrencyInput } from '../../core/currency';
+import { esc } from '../../webview-helpers';
+import { decodeRequestRows, type RequestLedgerRow, type RequestModelTariff, type RequestRowsIsland } from '../../webview-requests-tab';
 import { mountContextTabController, type ContextTabClientController } from './context-treemap';
 import {
-    applyThemeWithPolarityGuard,
-    bindSystemThemeMediaListeners,
     createPersistentDrawerController,
     createSingleOpenPopoverManager,
     type PersistentDrawerController,
     type SingleOpenPopoverManager,
 } from './drawer-shell';
+import { mountSessionsController, type SessionsController } from './sessions-controller';
+import { matchesSessionRequest, stableSession } from '../../webview-sessions-data';
 import { mountRequestsVirtualizer, type RequestsVirtualizerHandle } from './requests-virtualizer';
 import type {
     AcmWindowGlobal,
@@ -60,27 +63,32 @@ interface RichTipData {
     key: string;
 }
 
-interface IncrementalUpdatePayload {
+interface IncrementalUpdatePayload extends DisplayPrivacyUpdate {
     tabs?: Record<string, unknown>;
     time?: string;
     mastheadControls?: string;
     nativeHud?: string;
     privacyMasked?: boolean;
+    showPanelHoverTooltips?: boolean;
     cdpStatus?: CdpStatusLike;
     updateStatus?: UpdateStatusLike;
     globalRules?: Record<string, unknown>;
-    snapshot?: {
+    snapshot?: DisplayPrivacyUpdate & {
         tabs?: Record<string, unknown>;
         time?: string;
         privacyMasked?: boolean;
         lockToMainAgent?: boolean;
+        showPanelHoverTooltips?: boolean;
         cdpStatus?: CdpStatusLike;
         updateStatus?: UpdateStatusLike;
+        appSettings?: Record<string, unknown>;
+        settings?: Record<string, unknown>;
         data?: {
             cdpStatus?: CdpStatusLike;
             updateStatus?: UpdateStatusLike;
             globalRules?: Record<string, unknown>;
             appSettings?: Record<string, unknown>;
+            settings?: Record<string, unknown>;
         };
         meta?: {
             overlayTargetTab?: {
@@ -296,6 +304,25 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     let savedState: WebviewSavedState = vscode.getState() || {};
+    const diagnosticsPrefix = 'overview-diagnostics:';
+    const legacyDiagnostic = (key: string) => key.startsWith(diagnosticsPrefix)
+        && !stableSession(key.slice(diagnosticsPrefix.length));
+    // Migrate before any other preference can write back the old state. Only
+    // the host's current picker and management rows can bind a legacy ID.
+    const legacyKeys = Object.keys(savedState.detailsOpen || {}).filter(legacyDiagnostic);
+    if (legacyKeys.length) {
+        const open = { ...savedState.detailsOpen };
+        for (const el of document.querySelectorAll<HTMLElement>('option[data-session-handle], [data-history-action="record"]')) {
+            const id = el.dataset.cascadeId || el.getAttribute('value');
+            const handle = el.closest<HTMLElement>('[data-session-handle]')?.dataset.sessionHandle;
+            if (!id || !stableSession(handle)) { continue; }
+            const old = open[diagnosticsPrefix + id];
+            if (typeof old === 'boolean') { open[diagnosticsPrefix + handle] ??= old; }
+        }
+        for (const key of legacyKeys) { delete open[key]; }
+        savedState = { ...savedState, detailsOpen: open };
+        vscode.setState(savedState);
+    }
 
     function triggerClientDownload(filename?: string, content?: string, mimeType?: string): boolean {
         try {
@@ -544,7 +571,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         reanchorRichTipPopover();
     }
 
-    function syncUpdateStatusUi(updateStatus: UpdateStatusLike | null | undefined): void {
+    function syncUpdateStatusUi(updateStatus: UpdateStatusLike | null | undefined): string | undefined {
         if (!updateStatus || typeof updateStatus !== 'object') { return; }
         const rawLatest = typeof updateStatus.latestVersion === 'string' ? updateStatus.latestVersion.trim() : '';
         const latestTag = rawLatest ? (rawLatest.charAt(0) === 'v' ? rawLatest : ('v' + rawLatest)) : '';
@@ -555,17 +582,27 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             || updateStatus.hasUpdate
             || updateStatus.status === 'update_available',
         );
-        const isErr = Boolean(updateStatus.status === 'error' || updateStatus.error);
-        const isUpToDate = Boolean(updateStatus.status === 'up_to_date' || updateStatus.status === 'not_modified' || (updateStatus.checkedAt && !hasUpd));
-
-        const statusCode = (hasUpd && latestTag) ? 'update_available'
-            : (isErr ? 'error' : (isUpToDate ? 'up_to_date' : 'idle'));
+        const phase = updateStatus.status;
+        const statusCode = phase === 'error' || updateStatus.error ? 'error'
+            : phase === 'checking' || phase === 'applying' ? phase
+            : phase === 'applied' || updateStatus.requiresReload ? 'applied'
+            : hasUpd && latestTag ? 'update_available'
+            : !hasUpd && (phase === 'up_to_date' || phase === 'not_modified'
+                || (!phase && latestTag && updateStatus.checkedAt)) ? 'up_to_date' : 'idle';
+        const label = statusCode === 'checking' ? pickLocalizedText('Checking…', '正在检查…')
+            : statusCode === 'applying' ? pickLocalizedText('Updating files…', '正在更新文件…')
+            : statusCode === 'applied' ? pickLocalizedText('Files updated. Reload pending.', '文件已更新，待重新加载')
+            : statusCode === 'idle' ? phase === 'throttled' ? pickLocalizedText('Check deferred', '暂缓检查')
+                : pickLocalizedText('Updates not checked', '尚未检查更新')
+            : statusCode === 'error' ? strings.checkFailedText
+            : statusCode === 'update_available' ? strings.updateAvailablePillTpl.replace(/\{ver\}/g, () => latestTag)
+            : curTag ? strings.upToDatePillTpl.replace(/\{ver\}/g, () => curTag) : strings.upToDateText;
         const pillClass = statusCode === 'update_available' ? 'stg-status-pill is-update'
             : (statusCode === 'error' ? 'stg-status-pill is-error'
                 : (statusCode === 'up_to_date' ? 'stg-status-pill is-uptodate' : 'stg-status-pill'));
         const tipTitle = statusCode === 'update_available' ? strings.updateTipTitleAvailable
-            : (statusCode === 'error' ? strings.updateTipTitleError
-                : (statusCode === 'up_to_date' ? strings.updateTipTitleOk : strings.updateTipTitleIdle));
+            : statusCode === 'error' ? strings.updateTipTitleError
+            : statusCode === 'up_to_date' ? strings.updateTipTitleOk : label;
         const tipBody = statusCode === 'update_available' ? strings.updateTipBodyAvailableTpl.replace(/\{ver\}/g, () => latestTag)
             : (statusCode === 'error' ? (updateStatus.error ? String(updateStatus.error) : strings.updateTipBodyErrorFallback)
                 : (statusCode === 'up_to_date' ? strings.updateTipBodyOk : strings.updateTipBodyIdle));
@@ -574,9 +611,9 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
         function applyPillRichTip(el: Element, key: string): void {
             el.removeAttribute('title');
-            el.setAttribute('data-popover-key', key);
+            el.setAttribute('data-popover-key', key + '-update-status-pill');
             el.setAttribute('data-tip-title', tipTitle);
-            el.setAttribute('data-tip-body', tipBody);
+            el.setAttribute('data-tip-body', statusCode === 'checking' || statusCode === 'applying' || statusCode === 'applied' ? label : tipBody);
             if (tipMeta) { el.setAttribute('data-tip-meta', tipMeta); }
             else { el.removeAttribute('data-tip-meta'); }
         }
@@ -585,16 +622,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (settingsPill) {
             settingsPill.className = pillClass;
             settingsPill.setAttribute('data-update-status', statusCode);
-            if (statusCode === 'update_available') {
-                settingsPill.textContent = strings.updateAvailablePillTpl.replace(/\{ver\}/g, () => latestTag);
-            } else if (statusCode === 'error') {
-                settingsPill.textContent = strings.checkFailedText;
-            } else if (statusCode === 'up_to_date') {
-                settingsPill.textContent = curTag ? strings.upToDatePillTpl.replace(/\{ver\}/g, () => curTag) : strings.upToDateText;
-            } else if (curTag) {
-                settingsPill.textContent = strings.currentVerPillTpl.replace(/\{ver\}/g, () => curTag);
-            }
-            applyPillRichTip(settingsPill, 'settings:update-status');
+            settingsPill.textContent = label;
+            applyPillRichTip(settingsPill, 'settings');
         }
 
         const upgradeButton = byId('settingsUpgradeNowBtn');
@@ -611,19 +640,12 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const ap = aboutPills[api];
             ap.className = pillClass;
             ap.setAttribute('data-about-update-status', statusCode);
-            if (statusCode === 'update_available') {
-                ap.textContent = strings.updateAvailablePillTpl.replace(/\{ver\}/g, () => latestTag);
-            } else if (statusCode === 'error') {
-                ap.textContent = strings.checkFailedText;
-            } else if (statusCode === 'up_to_date') {
-                ap.textContent = strings.aboutUpToDatePlainText;
-            } else {
-                ap.textContent = strings.aboutReadyText;
-            }
-            applyPillRichTip(ap, 'about:update-status');
+            ap.textContent = statusCode === 'up_to_date' ? strings.aboutUpToDatePlainText : label;
+            applyPillRichTip(ap, 'about');
         }
 
         reanchorRichTipPopover();
+        return label;
     }
 
     function copyTextSafe(text: unknown): Promise<boolean> {
@@ -674,7 +696,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const cards = document.querySelectorAll('.ctx-breakdown-card');
         for (let ci = 0; ci < cards.length; ci++) {
             cards[ci].setAttribute('data-viz-mode', resolved);
-            const btns = cards[ci].querySelectorAll('[data-ctx-viz]');
+            const btns = cards[ci].querySelectorAll('button[data-ctx-viz]');
             for (let bi = 0; bi < btns.length; bi++) {
                 const isMatch = btns[bi].getAttribute('data-ctx-viz') === resolved;
                 btns[bi].classList.toggle('is-active', isMatch);
@@ -705,10 +727,12 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         el.style.opacity = text ? '1' : '0';
     }
 
+    const feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
     function flashFeedback(id: string, text: string, delay: number): void {
+        cancelTrackedTimeout(feedbackTimers.get(id));
         setFeedback(id, text);
         if (!delay || delay <= 0) { return; }
-        scheduleTimeout(() => { setFeedback(id, ''); }, delay);
+        feedbackTimers.set(id, scheduleTimeout(() => { setFeedback(id, ''); }, delay));
     }
 
     function flashProfileBillingFeedback(text: string, isError: boolean): void {
@@ -739,79 +763,101 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     const lastTabHtmls: Record<string, string> = {};
     const eocVisibleTabs: Record<string, boolean> = {};
     let currentViewLang = (document.body && (document.body.getAttribute('data-view-lang') || document.body.getAttribute('data-lang'))) || 'both';
-    let globalImeComposing = false;
-    addTrackedListener(document, 'compositionstart', () => { globalImeComposing = true; }, true);
-    addTrackedListener(document, 'compositionend', () => { globalImeComposing = false; }, true);
+    let composingTarget: EventTarget | null = null;
+    let pendingSessions: string | undefined;
+    addTrackedListener(document, 'compositionstart', e => { composingTarget = e.target; }, true);
+    addTrackedListener(document, 'compositionend', e => {
+        if (composingTarget === e.target) { composingTarget = null; }
+    }, true);
+    // Bubble after the session controller has committed the input. Only the latest
+    // accepted session patch may replace the composing field.
+    addTrackedListener(document, 'compositionend', flushPendingSessions);
+    function flushPendingSessions(): void {
+        if (pendingSessions === undefined) { return; }
+        const pane = resolveIncrementalPatchTarget('sessions').el;
+        const html = pendingSessions;
+        pendingSessions = undefined;
+        if (!pane) { return; }
+        const input = pane.querySelector<HTMLInputElement>('#historySearchInput');
+        const focused = input && input === document.activeElement;
+        pane.innerHTML = html;
+        lastTabHtmls.sessions = html;
+        sessionsCtrl?.refresh();
+        applyPrivacyMask();
+        const next = pane.querySelector<HTMLInputElement>('#historySearchInput');
+        if (focused && next) {
+            next.focus({ preventScroll: true });
+            next.setSelectionRange(input.selectionStart, input.selectionEnd);
+        }
+    }
 
     // ─── Persistent Non-Modal Drawer, Single-Open Popover & Polarity Theme Guards ───
     let persistentDrawer: PersistentDrawerController | null = null;
     let singlePopoverMgr: SingleOpenPopoverManager | null = null;
     let contextTabCtrl: ContextTabClientController | null = null;
+    type RequestVisit = { handle: string; id: string; restore: ReturnType<RequestsVirtualizerHandle['captureView']>; y: number };
+    let contextOrigin: RequestVisit | null = null;
+    let sessionOrigin: RequestVisit | null = null;
+    let locatedFrom: RequestVisit | null = null;
+    let sessionsCtrl: SessionsController | null = null;
     let requestsTabCtrl: RequestsVirtualizerHandle | null = null;
+    let reviewRequestScope = false;
     let ctxtextReqCounter = 0;
     const pendingCtxtextResolvers = new Map<number, (data: CtxInspectorDrawerData | null) => void>();
 
     try {
         if (document.body) {
-            persistentDrawer = createPersistentDrawerController(document);
+            persistentDrawer = createPersistentDrawerController(document, kind => {
+                if (kind === 'session') { sessionOrigin = null; }
+            });
             singlePopoverMgr = createSingleOpenPopoverManager(document);
         }
     } catch { /* synthetic mock DOM without full body support */ }
 
-    let currentThemeMode: ThemeModeSetting = ((document.body?.getAttribute('data-theme-mode')
-        || savedState.themeMode
-        || 'auto') as ThemeModeSetting);
-    let currentAutoThemePair: AutoThemePair = ((document.body?.getAttribute('data-auto-theme-pair')
-        || savedState.autoThemePair
-        || 'light-dark') as AutoThemePair);
-    let currentA11yPatterns: boolean = document.body?.getAttribute('data-a11y-pattern') === 'true'
-        || Boolean(savedState.a11yPatternOverlay);
-    let currentCopyRegister: 'plain' | 'technical' =
-        (document.body?.getAttribute('data-copy-register') === 'technical' || savedState.copyRegister === 'technical')
-            ? 'technical'
-            : 'plain';
-    let currentEffectiveTheme: string = document.body?.getAttribute('data-acm-theme') || 'dark';
-
-    let systemThemeCtrl: { syncNow: () => EffectiveThemeId; dispose: () => void } | null = null;
-    try {
-        if (document.body) {
-            systemThemeCtrl = bindSystemThemeMediaListeners({
-                rootEl: document.body,
-                getSettings: () => ({
-                    themeMode: currentThemeMode,
-                    autoThemePair: currentAutoThemePair,
-                    a11yPatternOverlay: currentA11yPatterns,
-                }),
-                onEffectiveThemeChanged: (eff) => {
-                    currentEffectiveTheme = eff;
-                    if (document.documentElement) {
-                        applyThemeWithPolarityGuard(document.documentElement, eff, {
-                            a11yPatternOverlay: currentA11yPatterns,
-                        });
-                    }
-                },
-            }, window);
-            if (document.body.hasAttribute('data-acm-theme')) {
-                systemThemeCtrl.syncNow();
+    let currentRequestIsland: ReturnType<typeof parseRequestsIslandFromRoot> = null;
+    const appearance = mountPanelAppearance({
+        doc: document,
+        send: (key, value, done) => sendBridgeOrPost({ command: 'setAppSetting', key, value },
+            result => done(Boolean(result && result.ok !== false && result.committed !== false)), () => done(false)),
+        onFailed: () => flashFeedback('languagePreferenceFeedback', a11yStrings.settingsSaveFailed || 'Error', 2400),
+        onChartChange: (copyRegister, usePatterns) => {
+            syncQuotaLabels();
+            if (currentRequestIsland && requestsTabCtrl) {
+                requestsTabCtrl.updateRows(currentRequestIsland.rows, {
+                    historyState: currentRequestIsland.historyState,
+                    copyRegister, usePatterns, tariffs: currentRequestIsland.tariffs, currency: currentRequestIsland.currency,
+                    privacyMasked: isAccountMasked(),
+                });
             }
-        }
-    } catch { /* synthetic mock DOM */ }
+        },
+    });
+    const displayPrivacy = createDisplayPrivacyController(document, bridge?.surface === 'standalone');
+    if (displayPrivacy.policy === 'strict' && byId('displayPrivacyToggle')) {
+        clearDisplayFilters(savedState, document);
+        vscode.setState(savedState);
+    }
 
     function parseRequestsIslandFromRoot(container: ParentNode | null): {
         rows: RequestLedgerRow[];
+        historyState?: RequestRowsIsland['historyState'];
         tariffs?: Record<string, RequestModelTariff | null>;
+        currency?: CurrencyInput;
     } | null {
         if (!container || typeof container.querySelector !== 'function') { return null; }
         const tpl = container.querySelector('#acmRequestsRowsJson') as HTMLTemplateElement | null;
         const raw = (tpl?.content?.textContent || tpl?.textContent || '').trim();
         if (!raw) { return null; }
         try {
-            const parsed = JSON.parse(raw) as {
-                rows?: RequestLedgerRow[];
+            const parsed = JSON.parse(raw) as RequestRowsIsland & {
                 tariffs?: Record<string, RequestModelTariff | null>;
+                currency?: CurrencyInput;
             };
             if (Array.isArray(parsed?.rows)) {
-                return { rows: parsed.rows, tariffs: parsed.tariffs };
+                const rows = decodeRequestRows(parsed);
+                if (rows.some(r => typeof r?.id !== 'string' || typeof r.model !== 'string')) { return null; }
+                const state = container.querySelector('[data-req-state]')?.getAttribute('data-req-state');
+                const currency = parsed.currency ?? (state ? (JSON.parse(state) as { currency?: CurrencyInput }).currency : undefined);
+                return { rows, tariffs: parsed.tariffs, currency, historyState: parsed.historyState };
             }
         } catch { /* ignore malformed island */ }
         return null;
@@ -924,6 +970,99 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         });
     }
 
+    function hasRequest(handle: string, id?: string): boolean {
+        return (id === undefined || /^r:[a-f0-9]{24}$/.test(id))
+            && !!currentRequestIsland?.rows.some(row => matchesSessionRequest(row, handle, id));
+    }
+
+    const contextHandle = () => byId('slot-context')?.querySelector<HTMLElement>('.ctx-v2-tab')?.dataset.sessionHandle;
+    const accountHandle = () => byId('profileBillingDayInput')?.getAttribute('data-account-handle');
+
+    function clearVisits(): void {
+        sessionOrigin = locatedFrom = contextOrigin = null;
+        byId('reqReturnToFilter')?.remove();
+    }
+
+    function focusRequest(handle: string, id: string): boolean {
+        return activeTab === 'requests' && hasRequest(handle, id)
+            && !!requestsTabCtrl?.getFilteredRows().some(row => matchesSessionRequest(row, handle, id))
+            && requestsTabCtrl.focusRowById(id);
+    }
+
+    function returnToRequests(handle: string, id: string): boolean {
+        const origin = sessionOrigin ?? locatedFrom;
+        if (!origin || origin.handle !== handle || origin.id !== id || !hasRequest(handle, id)
+            || !origin.restore(id)) { return false; }
+        locatedFrom = null;
+        byId('reqReturnToFilter')?.remove();
+        if (!sessionOrigin) { persistentDrawer?.close({ restoreFocus: false }); }
+        switchTab('requests', true);
+        sessionOrigin = null;
+        const y = origin.y;
+        raf(() => {
+            if (activeTab !== 'requests' || !hasRequest(handle, id)) { return; }
+            window.scrollTo?.(0, y);
+            focusRequest(handle, id);
+        });
+        return true;
+    }
+
+    function openSessionRequests(handle: string, id?: string): boolean {
+        if (!requestsTabCtrl || !hasRequest(handle, id)) { return false; }
+        const origin = id && sessionOrigin?.handle === handle && byId('sx-return') ? sessionOrigin : null;
+        const context = origin && contextOrigin;
+        clearVisits();
+        persistentDrawer?.close({ restoreFocus: false });
+        requestsTabCtrl.setFilter({ timeRange: 'all', sessionFilter: handle }, true);
+        if (origin) {
+            locatedFrom = origin;
+            const back = document.createElement('button');
+            back.type = 'button';
+            back.id = 'reqReturnToFilter';
+            back.textContent = pickLocalizedText('Back to original filters', '返回原筛选');
+            byId('reqMoreFiltersBtn')?.before(back);
+        }
+        switchTab('requests', true);
+        contextOrigin = context;
+        raf(() => {
+            if (activeTab !== 'requests') { return; }
+            if (!id || !focusRequest(handle, id)) { window.scrollTo?.(0, 0); }
+        });
+        return true;
+    }
+
+    function openContextRequest(handle: string, id: string): boolean {
+        if (!requestsTabCtrl || handle !== contextHandle() || !hasRequest(handle, id)) { return false; }
+        persistentDrawer?.close({ restoreFocus: false });
+        clearVisits();
+        contextOrigin = { handle, id, restore: requestsTabCtrl.captureView(), y: tabScrolls.requests || 0 };
+        requestsTabCtrl.setFilter({ timeRange: 'all', sessionFilter: handle }, true);
+        switchTab('requests', true);
+        raf(() => {
+            if (activeTab !== 'requests' || contextOrigin?.id !== id) { return; }
+            if (focusRequest(handle, id)) {
+                const row = byId('reqListBody')?.querySelector<HTMLElement>(`[data-open-wf="${id}"]`);
+                if (row) { row.click(); return; }
+            }
+            returnToContext();
+            const status = byId('ctxRequestStatus');
+            if (status) { status.textContent = currentViewLang === 'zh' ? '该请求已不可用。' : 'Request unavailable.'; }
+        });
+        return true;
+    }
+
+    function returnToContext(): void {
+        const origin = contextOrigin;
+        persistentDrawer?.close({ restoreFocus: false });
+        if (origin && hasRequest(origin.handle, origin.id) && contextHandle() === origin.handle) {
+            contextTabCtrl?.selectRequest(origin.id);
+        }
+        switchTab('context', true);
+        raf(() => {
+            if (activeTab === 'context') { byId('ctxOpenRequest')?.focus({ preventScroll: true }); }
+        });
+    }
+
     function ensureV2TabControllersMounted(): void {
         try {
             const ctxContainer = byId('slot-context') || byId('tab-context');
@@ -932,78 +1071,59 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     container: ctxContainer,
                     drawer: persistentDrawer || undefined,
                     onRequestItemPreview: requestCtxtextPreviewFromHost,
+                    onOpenRequest: openContextRequest,
+                    onDeferredPatch: html => {
+                        lastTabHtmls.context = html;
+                        applyPrivacyMask();
+                        syncMetricControls({});
+                        reanchorRichTipPopover();
+                    },
                 });
             }
             const reqContainer = byId('slot-requests') || byId('slot-gm') || byId('tab-requests');
             if (reqContainer && !requestsTabCtrl && reqContainer.querySelector('.req-tab-root[data-requests-tab="v2"]')) {
-                const island = parseRequestsIslandFromRoot(reqContainer);
+                const island = currentRequestIsland = parseRequestsIslandFromRoot(reqContainer);
                 requestsTabCtrl = mountRequestsVirtualizer({
                     container: reqContainer,
+                    reviewScope: reviewRequestScope,
                     initialRows: island?.rows ?? [],
+                    historyState: island ? island.historyState : 'unavailable',
                     tariffs: island?.tariffs,
+                    currency: island?.currency,
                     privacyMasked: isAccountMasked(),
-                    copyRegister: currentCopyRegister,
-                    usePatterns: currentA11yPatterns,
-                    onOpenWaterfallDrawer: (row, triggerSelector, drawerHtml) => {
+                    copyRegister: appearance.settings.copyRegister,
+                    usePatterns: appearance.settings.a11yPatternOverlay,
+                    onOpenWaterfallDrawer: (row, triggerSelector, drawerHtml, fromPollTick) => {
+                        if (!fromPollTick) { hideRichTip(true); }
+                        const back = contextOrigin
+                            ? `<button type="button" id="ctxBackToContext">← ${pickLocalizedText('Back to context', '返回上下文')}</button>`
+                            : '';
                         persistentDrawer?.openOrPatch({
                             key: `req-wf:${row.id}`,
                             kind: 'request',
-                            titleHtml: row.model || row.id,
-                            bodyHtml: drawerHtml,
+                            titleHtml: esc(row.model || row.id),
+                            bodyHtml: back + drawerHtml,
                             trigger: triggerSelector,
-                        });
+                        }, { fromPollTick });
                     },
-                    onExportCsv: ({ csv }) => {
-                        if (bridge && typeof bridge.copyText === 'function') {
-                            void bridge.copyText(csv);
-                        } else {
-                            vscode.postMessage({ command: 'copyText', text: csv.slice(0, 4096) });
-                        }
-                    },
+                    onCopyText: copyTextSafe,
+                    onExportCsv: ({ csv }) => copyTextSafe(csv),
+                });
+                reviewRequestScope = false;
+            }
+            const sessions = byId('slot-sessions') || byId('slot-chats') || byId('tab-sessions');
+            if (sessions && sessions.querySelector('[data-sessions-v2]')) {
+                sessionsCtrl ??= mountSessionsController({
+                    container: sessions,
+                    drawer: persistentDrawer ?? undefined,
+                    onOpenRequests: openSessionRequests,
+                    onReturnToRequests: returnToRequests,
                 });
             }
+            sessionsCtrl?.refresh();
         } catch { /* ignore in minimal mock VMs */ }
     }
     ensureV2TabControllersMounted();
-
-    addTrackedListener(document, 'click', (ev: Event) => {
-        const target = ev.target instanceof Element ? ev.target : null;
-        if (!target) { return; }
-        const ctxJump = target.closest<HTMLElement>('[data-action="openContextAtTurn"], #turnOpenCtxBtn');
-        if (ctxJump) {
-            switchTab('context', true);
-            return;
-        }
-        const turnBtn = target.closest<HTMLElement>('[data-action="openSessionTurn"], [data-open-sess], [data-spark-turn]');
-        if (turnBtn && persistentDrawer) {
-            const sid = turnBtn.getAttribute('data-cascade-id')
-                || turnBtn.getAttribute('data-open-sess')
-                || turnBtn.getAttribute('data-spark-key')
-                || 's:1';
-            const turnIdx = Math.max(0, Number(turnBtn.getAttribute('data-turn-index') || turnBtn.getAttribute('data-spark-turn') || '0') || 0);
-            const masked = isAccountMasked();
-            const dispSid = masked ? '[Masked]' : sid.replace(/[<>&"]/g, '');
-            const turnNum = turnIdx + 1;
-            const renderTurnBody = (isMasked: boolean) => {
-                const safeLabel = isMasked ? '[Masked]' : dispSid;
-                return `<section class="turn-trajectory-drawer" data-turn-drawer="true" data-session-id="${safeLabel}" data-turn-index="${turnIdx}">`
-                    + `<div class="card-2" style="padding:10px 12px;"><div style="font-weight:600;">Turn ${turnNum} · ${safeLabel}</div>`
-                    + `<div style="font-size:12px;color:var(--ed-ink-muted);margin-top:4px;">Branch: main · Active trajectory snapshot</div>`
-                    + `<div style="margin-top:10px;"><button type="button" id="turnOpenCtxBtn" class="action-btn is-primary" data-action="openContextAtTurn">Context →</button></div></div></section>`;
-            };
-            persistentDrawer.openOrPatch({
-                key: `sess-turn:${sid}:${turnIdx}`,
-                kind: 'session',
-                titleHtml: `Turn ${turnNum} · ${dispSid}`,
-                bodyHtml: renderTurnBody(masked),
-                trigger: turnBtn,
-                renderMasked: () => ({
-                    titleHtml: `Turn ${turnNum} · [Masked]`,
-                    bodyHtml: renderTurnBody(true),
-                }),
-            });
-        }
-    });
 
     function hasRealTabControlOrPane(tabId: string): boolean {
         const pane = byId('tab-' + tabId);
@@ -1264,6 +1384,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         focusTab?: boolean,
         restoring?: boolean,
         explicitAnchor?: string,
+        priceTarget?: HTMLElement | null,
     ): void {
         const route = resolveTargetRoute(rawTabName, explicitAnchor);
         if (!route) { return; }
@@ -1278,7 +1399,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const selectedControl = selectedMain || selectedUtil;
         if (!restoring && activeTab === tabName && activeAnchor === targetAnchor) {
             if (focusTab && selectedControl && typeof selectedControl.focus === 'function') {
-                selectedControl.focus({ preventScroll: true });
+                focusAfterTipDismiss(selectedControl);
             }
             if (targetAnchor) { scrollToAnchor(targetAnchor); }
             return;
@@ -1290,6 +1411,18 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         s.tabScrolls = ts;
 
         const prevTab = activeTab;
+        const fromSession = prevTab === 'sessions' && tabName === 'requests' && !!sessionOrigin;
+        if (prevTab !== tabName && (persistentDrawer?.getActiveKind() === 'context'
+            || (prevTab === 'requests' && persistentDrawer?.getActiveKind() === 'request')
+            || (prevTab === 'sessions' && persistentDrawer?.getActiveKind() === 'session'))) {
+            persistentDrawer?.close({ restoreFocus: false });
+        }
+        if (contextOrigin && !(tabName === 'sessions' && sessionOrigin) && !fromSession
+            && (tabName !== 'requests' || prevTab === 'sessions')) {
+            ts.requests = contextOrigin.y;
+            contextOrigin.restore();
+            contextOrigin = null;
+        }
         if (prevTab !== tabName && memberNavigation) { cancelMemberNavigation(); }
         activeTab = tabName;
         activeAnchor = targetAnchor;
@@ -1316,6 +1449,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         for (let j = 0; j < tabPanes.length; j++) {
             tabPanes[j].classList.toggle('active', tabPanes[j].id === 'tab-' + tabName);
         }
+        if (tabName === 'requests') { requestsTabCtrl?.syncScroll(); }
 
         s.activeTab = tabName;
         s.activeAnchor = targetAnchor;
@@ -1327,7 +1461,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             try { selectedMain.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' }); } catch { /* ignore */ }
         }
         if (focusTab && selectedControl && typeof selectedControl.focus === 'function') {
-            selectedControl.focus({ preventScroll: true });
+            focusAfterTipDismiss(selectedControl);
         }
 
         updateTabSlider();
@@ -1338,6 +1472,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
 
         tabScrolls = ts;
+        // A request-specific destination replaces the generic monthly-cost scroll.
+        if (priceTarget) {
+            let closed;
+            while ((closed = priceTarget.closest<HTMLDetailsElement>('details:not([open])'))) { closed.open = true; }
+            priceTarget.scrollIntoView({ block: 'center', behavior: 'instant' });
+            focusAfterTipDismiss(priceTarget);
+            return;
+        }
         const targetY = ts[tabName] || 0;
         raf(() => {
             if (activeTab !== tabName) { return; }
@@ -1380,12 +1522,20 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             pop.removeAttribute('aria-labelledby');
             pop.removeAttribute('tabindex');
             pop.setAttribute('data-pinned', 'false');
+            pop.classList.remove('is-preview');
             pop.setAttribute('aria-hidden', 'true');
         }
         richTipActiveEl = null;
         richTipActiveKey = '';
         richTipPinned = false;
         richTipPointerInsidePop = false;
+    }
+
+    function dismissRichTipWithFocus(): void {
+        const prevEl = richTipActiveEl;
+        const prevKey = richTipActiveKey;
+        hideRichTip(true);
+        returnFocusAfterRichTipDismiss(prevEl, prevKey);
     }
 
     function focusAfterTipDismiss(el: HTMLElement): void {
@@ -1491,6 +1641,102 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         return pop;
     }
 
+    function areHoverTipsEnabled(): boolean {
+        return !document.body || document.body.getAttribute('data-hide-hover-tips') !== 'true';
+    }
+
+    let savedHoverTips = areHoverTipsEnabled();
+    let hoverPending = false;
+    let hoverTipsSaveSeq = 0;
+    function applyHoverTipsPreference(allow: boolean, optimistic = false): void {
+        if (!optimistic) { savedHoverTips = allow; hoverPending = false; }
+        if (document.body && areHoverTipsEnabled() !== allow) {
+            document.body.setAttribute('data-hide-hover-tips', String(!allow));
+            contextTabCtrl?.syncHoverTips();
+        }
+        const cbEl = byId('togglePanelHoverTooltips') as HTMLInputElement | null;
+        if (cbEl) {
+            cbEl.checked = allow;
+        }
+        if (!allow && richTipActiveEl && !richTipPinned) {
+            hideRichTip(true);
+        }
+    }
+
+    // The overview switches and settings selects edit the same host preference.
+    const metricKeys = ['contextPctBasis', 'speedMetricMode', 'quotaWindowMode', 'quotaDirectionMode'];
+    const metricSelect = (key: string) => byId(key + 'Select') as HTMLSelectElement | null;
+    const confirmedMetrics = Object.fromEntries(metricKeys.map(key => [key, metricSelect(key)?.value]));
+    type MetricEdit = { value: string; tab: string; next?: MetricEdit };
+    const metricPending = new Map<string, MetricEdit>();
+    const metricBridge = bridge && bridge.surface !== 'vscode' && typeof bridge.sendAction === 'function';
+
+    // A host may acknowledge a preference before it publishes the corresponding
+    // readings. Never relabel the capacity displayed by the current projection.
+    function syncMetricControls(settings: Record<string, unknown>): void {
+        for (const key of metricKeys) {
+            const setting = settings[key];
+            if (typeof setting === 'string') { confirmedMetrics[key] = setting; }
+            const ctx = key === 'contextPctBasis' && byId('slot-context')?.querySelector<HTMLElement>('.ctx-v2-tab');
+            const value = ctx && ctx.querySelector('[data-setting-key="contextPctBasis"]')
+                ? ctx.dataset.ctxBasis : confirmedMetrics[key];
+            if (typeof value !== 'string') { continue; }
+            const select = metricSelect(key);
+            if (select && select.value !== value) { select.value = value; }
+            if (key === 'contextPctBasis') { continue; }
+            for (const button of document.querySelectorAll('[data-setting-key="' + key + '"]')) {
+                const chosen = button.getAttribute('data-setting-value') === value;
+                button.classList.toggle('is-active', chosen);
+                button.setAttribute('aria-pressed', String(chosen));
+            }
+        }
+    }
+
+    function metricFeedback(key: string, tab: string, message: string): void {
+        const id = 'metric-' + key;
+        byId(id)?.remove();
+        flashFeedback('telemetryMetricsFeedback', message, 3200);
+        if (!message || tab === 'settings') { return; }
+        const group = byId('tab-' + tab)?.querySelector('[data-setting-switch="' + key + '"]');
+        if (!group) { return; }
+        const note = document.createElement('span');
+        note.id = id;
+        note.setAttribute('role', 'status');
+        note.textContent = message;
+        group.after(note);
+        scheduleTimeout(() => note.remove(), 3200);
+    }
+
+    function finishMetric(key: string, edit: MetricEdit, ok: boolean): void {
+        if (metricPending.get(key) !== edit || !isMounted) { return; }
+        metricPending.delete(key);
+        if (ok && edit.tab) { confirmedMetrics[key] = edit.value; }
+        syncMetricControls({});
+        if (edit.next && (!edit.tab || !ok || edit.next.value !== edit.value)) {
+            saveMetric(key, edit.next);
+        } else if (edit.tab) {
+            metricFeedback(key, edit.tab, ok ? '' : a11yStrings.settingsSaveFailed || 'Failed to save settings');
+            if (ok) { announcePolite(a11yStrings.settingsSaved); }
+        }
+    }
+
+    // IDE receipts carry a key but no request ID. Serialize each preference and
+    // keep only the user's latest change while a receipt is outstanding.
+    function saveMetric(key: string, edit: MetricEdit): void {
+        if (!metricKeys.includes(key)) { return; }
+        syncMetricControls({});
+        const current = metricPending.get(key);
+        if (current) {
+            current.next = current.value === edit.value && current.tab ? undefined : edit;
+            return;
+        }
+        metricPending.set(key, edit);
+        metricFeedback(key, edit.tab, pickLocalizedText('Saving…', '正在保存…'));
+        sendBridgeOrPost({ command: 'setAppSetting', key, value: edit.value },
+            reply => finishMetric(key, edit, !!reply && reply.ok !== false && reply.committed !== false),
+            () => finishMetric(key, edit, false));
+    }
+
     function suppressNativeTitle(el: Element | null): void {
         if (!el || typeof el.getAttribute !== 'function' || typeof el.removeAttribute !== 'function') { return; }
         const nativeTitle = el.getAttribute('title');
@@ -1522,7 +1768,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return false;
         }
         const tag = (el.tagName || '').toUpperCase();
-        if (tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY') {
+        if (tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY' || tag === 'LABEL') {
             return false;
         }
         const actionAttrs = [
@@ -1536,7 +1782,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         const nonPinIds: Record<string, 1> = {
             pauseBtn: 1, refreshBtn: 1, topbarAboutBtn: 1,
-            acctPopoverTrigger: 1, privacyToggle: 1,
+            acctPopoverTrigger: 1, privacyToggle: 1, displayPrivacyToggle: 1,
             copyRawJson: 1, copyAllErrors: 1, pricingSaveBtn: 1, pricingResetBtn: 1,
             clearToolCatalogBtn: 1, profileBillingDaySaveBtn: 1, copyStatePath: 1,
             openStateFile: 1, revealStateFile: 1, restoreTabScrollHint: 1,
@@ -1563,6 +1809,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
         const prevScrollTop = pop.scrollTop || 0;
         pop.setAttribute('data-pinned', pinned ? 'true' : 'false');
+        // Click-open help cards reuse this node without being pinned.
+        pop.classList.toggle('is-preview', !pinned);
         if (pinned) {
             pop.setAttribute('role', 'dialog');
             pop.setAttribute('aria-modal', 'false');
@@ -1871,20 +2119,49 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         });
     }
 
-    // ─── Calendar: Restore expanded date after refresh ───
-    const calSelectedDate = savedState.calendarSelectedDate || '';
-    if (calSelectedDate) {
-        const restorePanel = document.querySelector<HTMLElement>('[data-cal-detail="' + calSelectedDate + '"]');
-        const restoreCell = document.querySelector<HTMLElement>('.cal-cell.has-data[data-cal-date="' + calSelectedDate + '"]');
-        if (restorePanel) {
-            restorePanel.style.display = 'block';
-            restorePanel.style.animation = 'none';
-            restorePanel.classList.add('cal-detail-open');
+    // Keep local selections (including an explicit close) authoritative across polling.
+    // Older heatmap dates need a host round trip before their drawer exists.
+    let pendingCalendarReveal = '';
+    let calendarOrigin: { selector: string; y: number } | undefined;
+    const priceKey = (el: HTMLInputElement) => JSON.stringify([el.getAttribute('data-model'), el.getAttribute('data-field')]);
+    const resetDrafts = new Map<string, string>();
+    const calSourceSelector = '[data-action="calendarFilterSource"][aria-pressed="true"]';
+    function calendarExportFailed(trigger?: HTMLElement): void {
+        const error = byId('calExportError') || document.createElement('span');
+        error.id = 'calExportError';
+        error.setAttribute('role', 'alert');
+        (trigger?.isConnected ? trigger : byId('slot-calendar')?.querySelector('.cal-export-actions'))?.after(error);
+        error.textContent = pickLocalizedText('Export unavailable. Refresh and try again.', '暂时无法导出，请刷新后重试。');
+    }
+    function syncCalendarDay(date: string | undefined): void {
+        if (date === undefined || (date && !/^\d{4}-\d{2}-\d{2}$/.test(date))) { return; }
+        const panel = date ? byId('cal-detail-' + date) : null;
+        for (const el of Array.from(document.querySelectorAll<HTMLElement>('.cal-detail-open'))) {
+            if (el !== panel) {
+                el.classList.remove('cal-detail-open');
+                el.style.display = 'none';
+            }
         }
-        if (restoreCell) {
-            restoreCell.classList.add('selected');
+        for (const cell of Array.from(document.querySelectorAll('.cal-cell.has-data, .cal-hm-cell.has-data, .cal-trend-day'))) {
+            const selected = !!date && cell.getAttribute('data-cal-date') === date;
+            cell.classList.toggle('selected', selected);
+            cell.setAttribute('aria-pressed', String(selected));
+        }
+        if (!panel) { return; }
+        panel.style.display = 'block';
+        panel.classList.add('cal-detail-open');
+        if (pendingCalendarReveal === date) {
+            pendingCalendarReveal = '';
+            raf(() => {
+                const current = byId('cal-detail-' + date);
+                if (activeTab === 'usage' && current?.classList.contains('cal-detail-open')) {
+                    current.focus({ preventScroll: true });
+                    current.scrollIntoView?.({ block: 'start' });
+                }
+            });
         }
     }
+    syncCalendarDay(savedState.calendarSelectedDate);
     for (let ti = 0; ti < tabBtns.length; ti++) {
         const btn = tabBtns[ti];
         addTrackedListener(btn, 'click', () => {
@@ -1958,111 +2235,39 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
     });
 
+    function detailKey(det: HTMLDetailsElement): string {
+        const key = det.dataset?.stateKey || det.id;
+        if (det.id === 'overview-session-diagnostics' && !key.startsWith(diagnosticsPrefix)) { return ''; }
+        return legacyDiagnostic(key) ? '' : key;
+    }
+
+    function saveDetails(details: Iterable<HTMLDetailsElement>): void {
+        const state = vscode.getState() || {};
+        const open = state.detailsOpen ||= {};
+        for (const det of details) {
+            const key = detailKey(det);
+            if (key) { open[key] = det.open; }
+        }
+        vscode.setState(state);
+    }
+
     function restoreDetailsState(rootState: WebviewSavedState): void {
         const ds = (rootState && rootState.detailsOpen) || {};
         const dd = document.querySelectorAll<HTMLDetailsElement>('details[id]');
         for (let di = 0; di < dd.length; di++) {
             const det = dd[di];
             if (det.getAttribute('data-details-bound') === 'true') { continue; }
-            const stateKey = (det.dataset && det.dataset.stateKey) || det.id;
-            if (Object.prototype.hasOwnProperty.call(ds, stateKey)) {
+            const stateKey = detailKey(det);
+            if (stateKey && Object.prototype.hasOwnProperty.call(ds, stateKey)) {
                 det.open = !!ds[stateKey];
             }
             det.addEventListener('toggle', function(this: HTMLDetailsElement) {
                 if (this.isConnected === false) { return; }
-                const s = vscode.getState() || {};
-                const dso = s.detailsOpen || {};
-                dso[(this.dataset && this.dataset.stateKey) || this.id] = this.open;
-                s.detailsOpen = dso;
-                vscode.setState(s);
+                saveDetails([this]);
             });
             det.setAttribute('data-details-bound', 'true');
         }
     }
-
-    function bindHistoryCatalog(): void {
-        const searchInput = byId('historySearchInput') as HTMLInputElement | null;
-        const filterBtns = document.querySelectorAll<HTMLElement>('.ses-filter-btn');
-        if (!searchInput && filterBtns.length === 0) { return; }
-
-        const state = vscode.getState() || {};
-        let activeFilter = state.historyFilter || 'all';
-        if (searchInput) {
-            searchInput.value = state.historySearch || '';
-        }
-
-        function applyHistoryFilters(): void {
-            for (let fi = 0; fi < filterBtns.length; fi++) {
-                const selected = filterBtns[fi].dataset.historyFilter === activeFilter;
-                filterBtns[fi].classList.toggle('is-active', selected);
-                filterBtns[fi].setAttribute('aria-pressed', String(selected));
-            }
-            const query = searchInput ? (searchInput.value || '').toLowerCase().trim() : '';
-            const rows = document.querySelectorAll<HTMLElement>('[data-history-row="true"]');
-            for (let ri = 0; ri < rows.length; ri++) {
-                const row = rows[ri];
-                const searchText = (row.getAttribute('data-search') || '').toLowerCase();
-                const matchesSearch = !query || searchText.indexOf(query) !== -1;
-                let matchesFilter = true;
-                if (activeFilter === 'current') {
-                    matchesFilter = row.getAttribute('data-current-workspace') === 'true';
-                } else if (activeFilter === 'currentrepo') {
-                    matchesFilter = row.getAttribute('data-current-repo') === 'true';
-                } else if (activeFilter === 'running') {
-                    matchesFilter = row.getAttribute('data-running') === 'true';
-                } else if (activeFilter === 'recordable') {
-                    matchesFilter = row.getAttribute('data-recordable') === 'true';
-                }
-                row.hidden = !(matchesSearch && matchesFilter);
-            }
-
-            const groups = document.querySelectorAll<HTMLElement>('.ses-group');
-            for (let gi = 0; gi < groups.length; gi++) {
-                const visibleRows = groups[gi].querySelectorAll('[data-history-row="true"]:not([hidden])');
-                groups[gi].hidden = visibleRows.length === 0;
-            }
-        }
-
-        if (searchInput && searchInput.getAttribute('data-history-bound') !== 'true') {
-            searchInput.addEventListener('input', function(this: HTMLInputElement) {
-                const s = vscode.getState() || {};
-                s.historySearch = this.value || '';
-                vscode.setState(s);
-                applyHistoryFilters();
-            });
-            searchInput.setAttribute('data-history-bound', 'true');
-        }
-
-        for (let fi = 0; fi < filterBtns.length; fi++) {
-            if (filterBtns[fi].getAttribute('data-history-bound') !== 'true') {
-                filterBtns[fi].addEventListener('click', function(this: HTMLElement) {
-                    activeFilter = this.dataset.historyFilter || 'all';
-                    const s = vscode.getState() || {};
-                    s.historyFilter = activeFilter;
-                    vscode.setState(s);
-                    applyHistoryFilters();
-                });
-                filterBtns[fi].setAttribute('data-history-bound', 'true');
-            }
-        }
-
-        const shortcutBtns = document.querySelectorAll<HTMLElement>('[data-history-shortcut]');
-        for (let si = 0; si < shortcutBtns.length; si++) {
-            if (shortcutBtns[si].getAttribute('data-history-bound') !== 'true') {
-                shortcutBtns[si].addEventListener('click', function(this: HTMLElement) {
-                    activeFilter = this.dataset.historyShortcut || 'all';
-                    const s = vscode.getState() || {};
-                    s.historyFilter = activeFilter;
-                    vscode.setState(s);
-                    applyHistoryFilters();
-                });
-                shortcutBtns[si].setAttribute('data-history-bound', 'true');
-            }
-        }
-
-        applyHistoryFilters();
-    }
-    bindHistoryCatalog();
 
     // Restore model stats error toggle state (default: hidden)
     if (savedState.modelStatsShowErrors) {
@@ -2149,16 +2354,20 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         applyGmAnomalyFilter();
     }
 
-    function applyPinBaselineState(btn: HTMLButtonElement, pinned: boolean, announceMsg?: string): void {
+    const quotaCopy = (key: string) => extraStrings[extraStrings.quotaCopyRegister
+        && appearance.settings.copyRegister !== extraStrings.quotaCopyRegister ? key + 'Alt' : key];
+    const pinButtons = '[data-action="pinQuotaCapBaseline"], [data-action="unpinQuotaCapBaseline"]';
+    function pinLabel(btn: HTMLButtonElement, pinned: boolean): void {
+        setBtnLabel(btn, quotaCopy(pinned ? 'unpinBaselineText' : 'pinBaselineText') || (pinned ? 'Unpin' : 'Pin'));
+    }
+
+    function applyPinBaselineState(btn: HTMLButtonElement, pinned: boolean): void {
         btn.disabled = false;
         btn.removeAttribute('data-pin-pending');
         btn.setAttribute('data-action', pinned ? 'unpinQuotaCapBaseline' : 'pinQuotaCapBaseline');
         btn.setAttribute('aria-pressed', String(pinned));
         btn.classList.toggle('is-pinned', pinned);
-        setBtnLabel(btn, pinned ? (extraStrings.unpinBaselineText || 'Unpin Baseline') : (extraStrings.pinBaselineText || 'Pin Baseline'));
-        if (announceMsg) {
-            announcePolite(announceMsg);
-        }
+        pinLabel(btn, pinned);
     }
 
     function applyPinQuotaCapReply(payload: Record<string, unknown> | null): void {
@@ -2166,20 +2375,21 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const pool = typeof payload.pool === 'string' ? payload.pool.trim().toLowerCase() : '';
         const winRaw = typeof payload.window === 'string' ? payload.window.trim().toLowerCase() : '5h';
         const win = winRaw === '7d' || winRaw === 'weekly' ? '7d' : '5h';
-        const ok = payload.ok !== false;
+        if (!pool || !['5h', '7d', 'weekly'].includes(winRaw)) { return; }
+        const ok = payload.ok !== false && payload.committed !== false;
         const action = payload.action === 'unpinQuotaCapBaseline' ? 'unpinQuotaCapBaseline' : 'pinQuotaCapBaseline';
         const desiredPinned = typeof payload.pinned === 'boolean'
             ? payload.pinned
             : (ok ? action === 'pinQuotaCapBaseline' : action === 'unpinQuotaCapBaseline');
         const errMsg = !ok
             ? (String(payload.error || payload.errorMessage || a11yStrings.settingsSaveFailed || 'Failed to update baseline'))
-            : (desiredPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText));
-        const buttons = document.querySelectorAll<HTMLButtonElement>('[data-action="pinQuotaCapBaseline"], [data-action="unpinQuotaCapBaseline"]');
+            : (desiredPinned ? (quotaCopy('baselinePinnedText') || strings.savedText) : (quotaCopy('baselineUnpinnedText') || strings.resetText));
+        const buttons = document.querySelectorAll<HTMLButtonElement>(pinButtons);
         for (let i = 0; i < buttons.length; i++) {
             const b = buttons[i];
             const bPool = (b.getAttribute('data-pool') || '').trim().toLowerCase();
             const bWin = b.getAttribute('data-window') === '7d' ? '7d' : '5h';
-            if ((!pool || bPool === pool) && bWin === win) {
+            if (bPool === pool && bWin === win) {
                 applyPinBaselineState(b, desiredPinned);
             }
         }
@@ -2189,6 +2399,28 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     let agyCooldownTimerArmedForUntil = 0;
+    let checkingQuota = false;
+    let checkSequence = 0;
+    function syncQuotaLabels(): void {
+        for (const b of document.querySelectorAll<HTMLButtonElement>(pinButtons)) {
+            pinLabel(b, b.getAttribute('aria-pressed') === 'true');
+        }
+        const btn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
+        if (!btn) { return; }
+        const busy = checkingQuota || btn.getAttribute('aria-busy') === 'true';
+        const text = quotaCopy(busy ? 'agyCalibratingText' : 'agyCalibrateBtnText');
+        if (text) { setBtnLabel(btn, text); }
+        if (checkingQuota) {
+            btn.disabled = true;
+            btn.setAttribute('aria-busy', 'true');
+            btn.classList.add('is-busy');
+            const status = byId('agyUsageCalibrateStatus');
+            if (status && text) {
+                status.textContent = text;
+                status.setAttribute('data-agy-cli-status', 'running');
+            }
+        }
+    }
 
     function armAgyCooldownButtonTimer(explicitCooldownMs?: number): void {
         const btn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
@@ -2200,7 +2432,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             : -1;
         let targetUntilMs = 0;
         if (remainingMs < 0) {
-            const rawUntil = Number(btn.getAttribute('data-agy-cooldown-until') || '');
+            const rawUntil = Number(btn.getAttribute('data-agy-cooldown-until') || '') || agyCooldownTimerArmedForUntil;
             const rawCooldown = Number(btn.getAttribute('data-agy-cooldown-ms') || '');
             if (isFinite(rawUntil) && rawUntil > 0) {
                 targetUntilMs = Math.round(rawUntil);
@@ -2230,12 +2462,13 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         agyCooldownTimerArmedForUntil = targetUntilMs;
         scheduleTimeout(() => {
+            if (agyCooldownTimerArmedForUntil !== targetUntilMs) { return; }
             agyCooldownTimerArmedForUntil = 0;
             const latestBtn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
             if (latestBtn && latestBtn.getAttribute('aria-busy') !== 'true') {
-                const latestUntil = Number(latestBtn.getAttribute('data-agy-cooldown-until') || '');
+                const latestUntil = Number(latestBtn.getAttribute('data-agy-cooldown-until') || '') || targetUntilMs;
                 if (isFinite(latestUntil) && latestUntil > Date.now() + 50) {
-                    armAgyCooldownButtonTimer();
+                    armAgyCooldownButtonTimer(latestUntil - Date.now());
                     return;
                 }
                 latestBtn.disabled = false;
@@ -2248,28 +2481,34 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     function applyAgyCalibrateReply(payload: Record<string, unknown> | null): void {
         const btn = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
         const statusEl = byId('agyUsageCalibrateStatus');
-        const stCode = typeof payload?.status === 'string' ? payload.status : (payload?.ok === false ? 'error' : 'ok');
+        checkingQuota = false;
+        const stCode = typeof payload?.status === 'string' ? payload.status : (payload?.ok ? 'ok' : 'error');
         const cooldownMs = typeof payload?.cooldownRemainingMs === 'number' && isFinite(payload.cooldownRemainingMs)
             ? Math.max(0, Math.round(payload.cooldownRemainingMs))
             : 0;
         if (btn) {
             btn.removeAttribute('aria-busy');
             btn.classList.remove('is-busy');
-            setBtnLabel(btn, extraStrings.agyCalibrateBtnText || 'Calibrate via agy usage');
+            setBtnLabel(btn, quotaCopy('agyCalibrateBtnText') || 'Check latest quota');
             armAgyCooldownButtonTimer(cooldownMs);
         }
         const locMsg = pickLocalizedText(payload?.messageEn as string | undefined, payload?.messageZh as string | undefined);
-        let msgText = locMsg;
+        const ok = stCode === 'ok' && payload?.ok !== false;
+        const simple = ok && payload?.accountVerified === true && !payload.error
+            && payload.messageEn === 'Calibrated quota snapshot via agy usage.'
+            && payload.messageZh === '已通过 agy usage 校准配额快照。';
+        let msgText = simple && appearance.settings.copyRegister === 'plain' ? '' : locMsg;
         if (!msgText) {
             if (stCode === 'binary_not_found') { msgText = extraStrings.agyNotFoundText || 'agy CLI not found'; }
             else if (stCode === 'cooldown') { msgText = extraStrings.agyCooldownText || 'Cooldown active'; }
-            else if (payload && payload.ok === false) { msgText = String(payload.error || payload.errorMessage || strings.grFailedText || 'Calibration failed'); }
-            else { msgText = extraStrings.agyCalibratedText || strings.savedText || 'Calibrated'; }
+            else if (!ok) { msgText = String(payload?.error || payload?.errorMessage || strings.grFailedText || 'Calibration failed'); }
+            else if (payload?.accountVerified === false) { msgText = pickLocalizedText('Account not verified', '账号未核验'); }
+            else { msgText = quotaCopy('agyCalibratedText') || strings.savedText || 'Calibrated'; }
         }
         if (statusEl) {
             statusEl.textContent = msgText;
             statusEl.setAttribute('data-agy-cli-status', stCode);
-            statusEl.className = 'quota-cli-status' + (stCode === 'ok' ? ' is-good' : (payload?.ok === false ? ' is-warn' : ''));
+            statusEl.className = 'quota-cli-status' + (ok && payload?.accountVerified === true ? ' is-good' : ' is-warn');
         }
         announcePolite(msgText);
     }
@@ -2289,7 +2528,13 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         addTrackedListener(window, 'scroll', () => {
             topbar.classList.toggle('scrolled', window.scrollY > 8);
         }, { passive: true });
-        addTrackedListener(window, 'resize', syncTopbarHeight, { passive: true });
+        if (typeof ResizeObserver !== 'undefined') {
+            const observer = new ResizeObserver(syncTopbarHeight);
+            observer.observe(topbar);
+            cleanups.push(() => observer.disconnect());
+        } else {
+            addTrackedListener(window, 'resize', syncTopbarHeight, { passive: true });
+        }
         topbar.classList.toggle('scrolled', window.scrollY > 8);
         syncTopbarHeight();
     }
@@ -2321,7 +2566,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         ? parseInt(document.body.dataset.zoom, 10)
         : 0;
     zoomLevel = bodyZoom || savedState.zoomLevel || 100;
-    function applyZoom(level: number): void {
+    function applyZoom(level: number, save = true): void {
         zoomLevel = level;
         if (document.body && document.body.style) {
             (document.body.style as unknown as Record<string, string>).zoom = (level / 100).toString();
@@ -2332,12 +2577,16 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (rangeEl) { rangeEl.value = String(level); }
         const presets = document.querySelectorAll<HTMLElement>('.zoom-preset');
         for (let zi = 0; zi < presets.length; zi++) {
-            presets[zi].classList.toggle('is-active', parseInt(presets[zi].dataset.zoom || '', 10) === level);
+            const selected = parseInt(presets[zi].dataset.zoom || '', 10) === level;
+            presets[zi].classList.toggle('is-active', selected);
+            presets[zi].setAttribute('aria-pressed', String(selected));
         }
-        const s = vscode.getState() || {};
-        s.zoomLevel = level;
-        vscode.setState(s);
-        vscode.postMessage({ command: 'setZoomLevel', value: level });
+        if (save) {
+            const s = vscode.getState() || {};
+            s.zoomLevel = level;
+            vscode.setState(s);
+            vscode.postMessage({ command: 'setZoomLevel', value: level });
+        }
         syncPerViewCompactLanguage();
         raf(() => {
             updateTabSlider();
@@ -2346,26 +2595,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         });
     }
-    if (zoomLevel !== 100) { applyZoom(zoomLevel); }
-    const zoomPresets = document.querySelectorAll<HTMLElement>('.zoom-preset');
-    for (let zpi = 0; zpi < zoomPresets.length; zpi++) {
-        const zp = zoomPresets[zpi];
-        addTrackedListener(zp, 'click', () => {
-            applyZoom(parseInt(zp.dataset.zoom || '100', 10));
-        });
-        if (parseInt(zp.dataset.zoom || '', 10) === zoomLevel) {
-            zp.classList.add('is-active');
-        }
-    }
-    const zoomRange = byId('zoomRange') as HTMLInputElement | null;
-    if (zoomRange) {
-        zoomRange.value = String(zoomLevel);
-        addTrackedListener(zoomRange, 'input', () => {
-            applyZoom(parseInt(zoomRange.value, 10));
-        });
-    }
-    const zoomValEl = byId('zoomValue');
-    if (zoomValEl) { zoomValEl.textContent = zoomLevel + '%'; }
+    if (zoomLevel !== 100) { applyZoom(zoomLevel, false); }
+    addTrackedListener(document.body, 'input', e => {
+        const input = e.target as HTMLInputElement;
+        if (input.id === 'zoomRange') { applyZoom(Number(input.value)); }
+    });
 
     // ─── Settings: Status Bar Toggles ───
     const tooltipDensitySelect = byId('statusTooltipDensity') as HTMLSelectElement | null;
@@ -2743,7 +2977,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const ab = byId('tab-about');
         if (ab) { hosts.add(ab); }
         for (const s of Array.from(document.querySelectorAll<HTMLElement>('[data-tab-slot]'))) {
-            hosts.add(s);
+            if (!s.querySelector('[data-tab-slot]')) { hosts.add(s); }
         }
         hosts.forEach((host) => {
             host.textContent = '';
@@ -2764,25 +2998,80 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         });
     }
 
-    function sendPrivacyMaskUpdate(masked: boolean): void {
+    function sendPrivacyMaskUpdate(masked: boolean, displayPolicy?: DisplayPolicy): void {
         const seq = ++privacyOpSeq;
         if (!masked) { privacyRemaskState = ''; }
+        const failed = () => {
+            if (!masked || seq !== privacyOpSeq || !isAccountMasked()) { return; }
+            if (displayPolicy) { displayPrivacy.fail(); }
+            renderPrivacyRemaskPlaceholder(true);
+        };
         sendBridgeOrPost(
-            { command: 'setPrivacyMask', masked, privacyMasked: masked },
-            (p) => { if (masked && seq === privacyOpSeq && isAccountMasked() && p && p.ok === false) { renderPrivacyRemaskPlaceholder(true); } },
-            () => { if (masked && seq === privacyOpSeq && isAccountMasked()) { renderPrivacyRemaskPlaceholder(true); } },
+            displayPolicy ? { command: 'setPrivacyMask', masked: true, displayPolicy }
+                : { command: 'setPrivacyMask', masked, privacyMasked: masked },
+            result => { if (!result || result.ok === false) { failed(); } }, failed,
         );
     }
 
+    function acceptPrivacyUpdate(update: DisplayPrivacyUpdate): boolean {
+        const masked = typeof update.masked === 'boolean' ? update.masked : update.privacyMasked;
+        if (privacyRemaskState && masked === false) { return false; }
+        const wasLocal = displayPrivacy.policy === 'local';
+        const revoked = update.displayLocalAvailable === false
+            && (wasLocal || document.body?.getAttribute('data-display-local-available') === 'true');
+        if (revoked) { reviewRequestScope = true; }
+        if (revoked && update.displayPolicy === 'local') {
+            // Authorization was withdrawn. Never apply a contradictory local-name frame.
+            displayPrivacy.accept({ displayLocalAvailable: false, displayPolicy: 'strict', masked: true });
+            setPrivacyMaskLocalState(true);
+            purgeRevealedPrivacyData();
+            applyPrivacyMask();
+            return false;
+        }
+        if (!displayPrivacy.accept(update)) { return false; }
+        const wasMasked = isAccountMasked();
+        if (typeof masked === 'boolean') { setPrivacyMaskLocalState(masked); }
+        if (revoked || (wasLocal && update.displayPolicy !== 'local') || (masked === true && !wasMasked)) {
+            purgeRevealedPrivacyData();
+        }
+        applyPrivacyMask();
+        return true;
+    }
+
     function purgeRevealedPrivacyData(): void {
+        privacyOpSeq++;
+        reviewRequestScope ||= !!requestsTabCtrl?.hasScope() || !!(contextOrigin || sessionOrigin || locatedFrom);
+        clearVisits();
+        if (metricBridge) { metricPending.clear(); }
+        for (const edit of metricPending.values()) { edit.tab = ''; edit.next = undefined; }
+        lastPoliteAnnouncement = '';
+        resetDrafts.clear();
+        calendarOrigin = undefined;
+        pendingCalendarReveal = '';
+        checkingQuota = false;
+        sessionsCtrl?.purge();
         lastHandledSnapshotRef = null;
+        currentRequestIsland = null;
+        const state = vscode.getState() || {};
+        clearDisplayFilters(state, document);
+        vscode.setState(state);
+        savedState = state;
+        composingTarget = null;
+        pendingSessions = undefined;
+        handoffPreviewSeq++;
+        handoffPreviewPendingSeq = 0;
+        handoffPreviewPendingSubject = '';
         pendingCtxtextResolvers.forEach((resolve) => {
             try { resolve(null); } catch { /* ignore */ }
         });
         pendingCtxtextResolvers.clear();
-        try { persistentDrawer?.purgeForPrivacyMask({ activeTabId: activeTab }); } catch { /* ignore */ }
+        // Keep slot and settings containers intact so the confirmed snapshot can repopulate them.
+        try { persistentDrawer?.close({ restoreFocus: false }); persistentDrawer?.purgeForPrivacyMask(); } catch { /* ignore */ }
         try { singlePopoverMgr?.closeAll({ restoreFocus: false }); } catch { /* ignore */ }
-        try { requestsTabCtrl?.setPrivacyMasked(true); } catch { /* ignore */ }
+        try {
+            requestsTabCtrl?.updateRows([], { privacyMasked: true, historyState: 'checking' });
+            requestsTabCtrl?.resetAllFilters();
+        } catch { /* ignore */ }
         for (const key in lastTabHtmls) {
             if (Object.prototype.hasOwnProperty.call(lastTabHtmls, key)) { delete lastTabHtmls[key]; }
         }
@@ -2825,11 +3114,15 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             content: '',
         });
         const slots = document.querySelectorAll(
-            '[data-tab-slot], #tab-overview, #tab-about, #mastheadContextBar, #nativeHudHost, '
+            '#tab-overview, #tab-about, #mastheadContextBar, #nativeHudHost, '
+            + '#acmPersistentDrawerTitle, #acmPersistentDrawerSubtitle, #acmPersistentDrawerBody, '
             + '#acmRichTipBody, #acmRichTipMeta, #acmRichTipTitle, #acmLiveRegion, '
             + '.storage-path-text:not(#globalRulesPathText), #cdpLauncherNote, #cdpDiagnosticHint, #tab-settings [role="status"].threshold-feedback',
         );
         for (const el of Array.from(slots)) { el.innerHTML = ''; }
+        for (const el of Array.from(document.querySelectorAll('[data-tab-slot]'))) {
+            if (!el.querySelector('[data-tab-slot]')) { el.innerHTML = ''; }
+        }
         contextTabCtrl?.dispose();
         contextTabCtrl = null;
         requestsTabCtrl?.dispose();
@@ -2871,15 +3164,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const msg = extractTrustedHostMessage(event);
         if (!msg) { return; }
         if (msg.command === 'privacyMaskState' || msg.command === 'privacyMaskUpdated') {
-            const hostMasked = typeof msg.masked === 'boolean'
-                ? msg.masked
-                : (typeof msg.privacyMasked === 'boolean' ? msg.privacyMasked : isAccountMasked());
-            const prevMasked = isAccountMasked();
-            setPrivacyMaskLocalState(hostMasked);
-            if (hostMasked && !prevMasked) {
-                purgeRevealedPrivacyData();
-            }
-            applyPrivacyMask();
+            acceptPrivacyUpdate(msg);
             return;
         }
         if (msg.command === 'setPaused' && pauseBtn) {
@@ -2922,11 +3207,27 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (msg.command === 'panelPrefUpdated' && msg.key === 'panelShowEndOfContent' && document.body) {
             document.body.setAttribute('data-hide-eoc', msg.value ? 'false' : 'true');
         }
-        if (msg.command === 'configSaved' || msg.command === 'configSaveFailed') {
+        if (msg.command === 'configSaved' || msg.command === 'configSaveFailed' || msg.command === 'settingsSaved') {
             const failed = msg.command === 'configSaveFailed' || msg.ok === false;
-            const fbGroups = 'polling:pollingInterval|quotaNotify:quotaNotificationThreshold|statePath:statePath|panelHint:panelShowTabScrollHint|appOverlays:appComposerRingEnabled,appTopBarEnabled,showNativeHudBar,appShowNativeHudBar,ideShowNativeHudBar,nativeHudAutoHideOnOverview,cdpOverlayFontSize,cdpOverlayHighContrast|languagePreference:languagePreference|telemetryMetrics:contextPctBasis,speedMetricMode,quotaWindowMode,quotaDirectionMode|updates:autoCheckUpdates|orchPricingMode:orchestratorPricingMode|customFxRate:displayCurrency,customFxRate|subscription:subscriptionPlan,subscriptionMonthlyFee,subscriptionCurrency|calendarRetention:calendarRetentionDays|activityMaxRecentSteps:activityMaxRecentSteps|activityMaxArchives:activityMaxArchives';
+            if (typeof msg.key === 'string' && metricKeys.includes(msg.key)) {
+                const edit = metricPending.get(msg.key);
+                if (!metricBridge && edit && (msg.value === undefined || msg.value === edit.value)) {
+                    finishMetric(msg.key, edit, !failed);
+                }
+                if (metricBridge || edit || failed) { return; }
+            }
+            appearance.saved(msg.key, !failed);
+            if (msg.key === 'showPanelHoverTooltips') {
+                const value = msg.value ?? msg.showPanelHoverTooltips;
+                applyHoverTipsPreference(failed ? savedHoverTips
+                    : typeof value === 'boolean' ? value : areHoverTipsEnabled());
+            } else if (!failed && typeof msg.showPanelHoverTooltips === 'boolean') {
+                applyHoverTipsPreference(msg.showPanelHoverTooltips);
+            }
+            const fbGroups = 'polling:pollingInterval|quotaNotify:quotaNotificationThreshold|statePath:statePath|panelHint:panelShowTabScrollHint|appOverlays:appComposerRingEnabled,appTopBarEnabled,cdpOverlayFontSize,cdpOverlayHighContrast|languagePreference:languagePreference,showNativeHudBar,appShowNativeHudBar,ideShowNativeHudBar,nativeHudAutoHideOnOverview,showPanelHoverTooltips,themeMode,autoThemePair,a11yPatternOverlay,copyRegister|telemetryMetrics:showQuotaValue,contextPctBasis,speedMetricMode,quotaWindowMode,quotaDirectionMode|updates:autoCheckUpdates|orchPricingMode:orchestratorPricingMode|customFxRate:displayCurrency,customFxRate|subscription:subscriptionPlan,subscriptionMonthlyFee,subscriptionCurrency|calendarRetention:calendarRetentionDays|activityMaxRecentSteps:activityMaxRecentSteps|activityMaxArchives:activityMaxArchives';
             let fbId: string | undefined;
             if (typeof msg.key === 'string') {
+                if (msg.key.startsWith('statusBar.') || toggleKeys.includes(msg.key)) { fbId = 'languagePreferenceFeedback'; }
                 for (const g of fbGroups.split('|')) {
                     const [pfx, keys] = g.split(':');
                     if (keys.split(',').indexOf(msg.key) >= 0) { fbId = pfx + 'Feedback'; break; }
@@ -2934,6 +3235,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
             if (msg.key === 'accountBillingDay') {
                 flashProfileBillingFeedback(failed ? strings.invalidBillingDayText : '\u2713', failed);
+            }
+            if (failed && msg.key === 'customPricing') {
+                resetDrafts.clear();
+                byId('pricingFeedback')?.setAttribute('role', 'alert');
+                fbId = 'pricingFeedback';
             }
             if (fbId) {
                 flashFeedback(fbId, failed ? (String(msg.error || '') || a11yStrings.settingsSaveFailed || 'Error') : '\u2713', 2400);
@@ -2973,11 +3279,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             announcePolite(text);
         }
         if (msg.command === 'updateCheckResult') {
-            const updMsg = msg.error
-                ? (String(msg.error) || strings.checkFailedText)
-                : (msg.hasUpdate || msg.updateAvailable ? strings.updateAvailableText : strings.upToDateText);
-            syncUpdateStatusUi((msg.updateStatus || msg) as UpdateStatusLike);
-            flashFeedback('updatesFeedback', updMsg, 3500);
+            const label = syncUpdateStatusUi((msg.updateStatus || msg) as UpdateStatusLike);
+            flashFeedback('updatesFeedback', String(msg.error || label || strings.checkFailedText), 3500);
         }
         if (msg.command === 'cdpStatusResult') {
             const cdpRecheckEl = byId('cdpRecheckBtn') as HTMLButtonElement | null;
@@ -2999,6 +3302,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             flashFeedback('updatesFeedback', applyMsg, 4500);
         }
         if (msg.command === 'syncSettingsControls') {
+            appearance.sync(msg);
+            syncMetricControls(msg);
             for (const p of 'toggleContext:showContext,toggleQuota:showQuota,toggleCountdown:showResetCountdown,toggleAiCredits:showAiCredits,toggleSpeed:showSpeed,toggleCacheHit:showCacheHit,toggleSessionCost:showSessionCost,toggleModelInternalId:showModelInternalId,toggleAppComposerRing:appComposerRingEnabled,toggleAppTopBar:appTopBarEnabled,toggleNativeHudBar:showNativeHudBar,toggleAppNativeHudBar:appShowNativeHudBar,toggleIdeNativeHudBar:ideShowNativeHudBar,toggleNativeHudAutoHide:nativeHudAutoHideOnOverview,toggleCdpHighContrast:cdpOverlayHighContrast,toggleCdpOverlayHighContrast:cdpOverlayHighContrast,toggleAutoCheckUpdates:autoCheckUpdates,toggleShowQuotaValue:showQuotaValue'.split(',')) {
                 const [id, k] = p.split(':');
                 if (typeof msg[k] === 'boolean') { const cbEl = byId(id) as HTMLInputElement | null; if (cbEl) { cbEl.checked = msg[k] as boolean; } }
@@ -3007,14 +3312,19 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 document.body.setAttribute('data-hud-auto-hide-overview', String(msg.nativeHudAutoHideOnOverview));
                 syncNativeHudVisibility();
             }
+            if (typeof msg.showPanelHoverTooltips === 'boolean') {
+                applyHoverTipsPreference(msg.showPanelHoverTooltips);
+            }
             const curSurface = document.body ? document.body.getAttribute('data-acm-surface') : '';
             const splitHudBool = curSurface === 'app-sidecar' ? msg.appShowNativeHudBar : msg.ideShowNativeHudBar;
             if (typeof splitHudBool === 'boolean') {
                 const hh = byId('nativeHudHost');
                 if (hh) { hh.setAttribute('data-hud-enabled', String(splitHudBool)); }
+                const cb = byId('toggleNativeHudBar') as HTMLInputElement | null;
+                if (cb) { cb.checked = splitHudBool; }
                 syncNativeHudVisibility();
             }
-            for (const p of 'languagePreferenceSelect:languagePreference,contextPctBasisSelect:contextPctBasis,speedMetricModeSelect:speedMetricMode,quotaWindowModeSelect:quotaWindowMode,quotaDirectionModeSelect:quotaDirectionMode,cdpOverlayFontSizeSelect:cdpOverlayFontSize,statusTooltipDensity:tooltipDensity,displayCurrencySelect:displayCurrency,subscriptionCurrencySelect:subscriptionCurrency,subscriptionPlanSelect:subscriptionPlan'.split(',')) {
+            for (const p of 'languagePreferenceSelect:languagePreference,cdpOverlayFontSizeSelect:cdpOverlayFontSize,statusTooltipDensity:tooltipDensity,displayCurrencySelect:displayCurrency,subscriptionCurrencySelect:subscriptionCurrency,subscriptionPlanSelect:subscriptionPlan'.split(',')) {
                 const [id, k] = p.split(':');
                 if (typeof msg[k] === 'string') { const sEl = byId(id) as HTMLSelectElement | null; if (sEl) { sEl.value = msg[k] as string; } }
             }
@@ -3063,6 +3373,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     composerOn: typeof msg.appComposerRingEnabled === 'boolean' ? msg.appComposerRingEnabled : undefined,
                 });
             }
+        }
+        if (msg.command === 'calendarExportUnavailable' || (msg.command === 'calendarExportResult' && msg.ok === false)) {
+            calendarExportFailed();
+            return;
         }
         if (msg.command === 'copyActionResult') {
             if (msg.ok) {
@@ -3153,6 +3467,22 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     document.body.setAttribute('data-hud-auto-hide-overview', String(value));
                 }
                 syncNativeHudVisibility();
+            } else if (key === 'showPanelHoverTooltips') {
+                const seq = ++hoverTipsSaveSeq;
+                hoverPending = true;
+                applyHoverTipsPreference(inputEl.checked, true);
+                const onFailure = () => {
+                    if (seq !== hoverTipsSaveSeq) { return; }
+                    applyHoverTipsPreference(savedHoverTips);
+                    const error = a11yStrings.settingsSaveFailed || 'Failed to save settings';
+                    if (fbId) { flashFeedback(fbId, error, 2400); }
+                    announcePolite(error);
+                };
+                sendBridgeOrPost({ command: 'setAppSetting', key, value }, result => {
+                    if (!result || result.ok === false || result.committed === false) { onFailure(); }
+                    else if (seq === hoverTipsSaveSeq) { applyHoverTipsPreference(!!value); }
+                }, onFailure);
+                return;
             }
         } else if (el.tagName === 'SELECT') {
             const selectEl = el as HTMLSelectElement;
@@ -3189,6 +3519,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 value = raw;
             }
         }
+        if (appearance.commit(key, value)) { return; }
+        if (metricKeys.includes(key) && typeof value === 'string') { saveMetric(key, { value, tab: activeTab }); return; }
         if (key === 'showQuotaValue') {
             sendBridgeOrPost({ command: 'setAppSetting', type: 'updateSetting', key, value }, () => {});
         } else {
@@ -3270,7 +3602,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         for (let ci = 0; ci < cards.length; ci++) {
             const card = cards[ci];
             const drawer = (card.querySelector('#ctxSelectedDrawer') || card.querySelector('.ctx-selected-drawer')) as HTMLElement | null;
-            const legendBtns = card.querySelectorAll('.ctx-legend-item[data-ctx-cat]');
+            const legendBtns = card.querySelectorAll('.ctx-legend-item[data-ctx-cat], .ctx-seg-slice[data-ctx-cat]');
             if (!lockedCtxCat) {
                 if (drawer) {
                     drawer.hidden = true;
@@ -3366,9 +3698,13 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             cancelRichTipHide();
             return;
         }
-        if (richTipPinned) { return; }
         const tipTrigger = typeof target.closest === 'function' ? target.closest<HTMLElement>(RICH_TIP_SEL) : null;
         if (tipTrigger) {
+            suppressNativeTitle(tipTrigger);
+            for (let cur: Element | null = target; cur && cur !== tipTrigger; cur = cur.parentElement) {
+                suppressNativeTitle(cur);
+            }
+            if (richTipPinned || !areHoverTipsEnabled()) { return; }
             if (tipTrigger !== richTipActiveEl || !pop || pop.hidden) {
                 showRichTip(tipTrigger, false);
             } else {
@@ -3401,7 +3737,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const target = e.target instanceof Element ? e.target : null;
         if (!target) { return; }
         setCtxHighlight(target, true);
-        if (richTipPinned || restoringTipFocus) { return; }
+        if (richTipPinned || restoringTipFocus || !areHoverTipsEnabled()) { return; }
         const tipTrigger = typeof target.closest === 'function' ? target.closest<HTMLElement>(RICH_TIP_SEL) : null;
         if (tipTrigger) {
             showRichTip(tipTrigger, false);
@@ -3430,29 +3766,31 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         }
     });
+    // A pinned tip owns Escape before the drawer's document bubble listener.
     addTrackedListener(document, 'keydown', (ev: Event) => {
         const e = ev as KeyboardEvent;
-        if (e.key === 'Escape') {
+        if (e.key !== 'Escape' || !richTipPinned || e.isComposing || composingTarget) { return; }
+        e.stopPropagation();
+        dismissRichTipWithFocus();
+    }, true);
+    addTrackedListener(document, 'keydown', (ev: Event) => {
+        const e = ev as KeyboardEvent;
+        if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && !composingTarget) {
             const pop = byId('acmRichTipPopover');
             if (pop && !pop.hidden) {
-                const prevEl = richTipActiveEl;
-                const prevKey = richTipActiveKey;
-                const wasPinned = richTipPinned;
-                const hadFocusInside = Boolean(
-                    document.activeElement
-                    && (document.activeElement === pop || (pop.contains && pop.contains(document.activeElement))),
-                );
-                hideRichTip(true);
-                if (wasPinned || hadFocusInside) {
-                    returnFocusAfterRichTipDismiss(prevEl, prevKey);
-                }
+                if (document.activeElement && pop.contains(document.activeElement)) { dismissRichTipWithFocus(); }
+                else { hideRichTip(true); }
                 e.stopPropagation();
                 return;
             }
-            if (lockedCtxCat) {
+            if (lockedCtxCat && activeTab === 'overview') {
                 setLockedCtxCategory('');
                 e.stopPropagation();
                 return;
+            }
+            if (activeTab === 'usage') {
+                if (byId('calClearConfirmBar')?.hidden === false) { byId('cancelClearCalendarBtn')?.click(); }
+                else { document.activeElement?.closest?.('.cal-detail-open')?.querySelector<HTMLElement>('[data-action="calendarSelectDate"]')?.click(); }
             }
         }
         if (e.key === 'Enter' || e.key === ' ') {
@@ -3525,10 +3863,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
         // ── Rich Tip Popover close / inside / outside / click-to-pin ──
         if (target.closest('#acmRichTipClose')) {
-            const prevEl = richTipActiveEl;
-            const prevKey = richTipActiveKey;
-            hideRichTip(true);
-            returnFocusAfterRichTipDismiss(prevEl, prevKey);
+            dismissRichTipWithFocus();
             return;
         }
         const activePopEl = byId('acmRichTipPopover');
@@ -3601,6 +3936,45 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return;
         }
 
+        const drill = target.closest<HTMLElement>('[data-overview-drill]');
+        if (drill) {
+            const { overviewDrill, navigateTab, reqFrom, reqTo, reqModel, reqStatus, reqSource } = drill.dataset;
+            const fromMs = Number(reqFrom);
+            const toMs = Number(reqTo);
+            const hasRange = reqFrom && reqTo && Number.isSafeInteger(fromMs) && Number.isSafeInteger(toMs)
+                && fromMs > 0 && fromMs <= toMs;
+            if (overviewDrill === 'directory' || overviewDrill === 'sessions') {
+                const all = overviewDrill === 'directory';
+                if (!all && (!hasRange || !sessionsCtrl || toMs >= 8.64e15)) { return; }
+                // A late IME commit belongs to the old search, never to the new directory.
+                const field = byId('historySearchInput');
+                if (field && composingTarget === field) {
+                    composingTarget = null;
+                    if (pendingSessions === undefined) { field.replaceWith(field.cloneNode()); }
+                }
+                flushPendingSessions();
+                persistentDrawer?.close({ restoreFocus: false });
+                sessionsCtrl?.showDirectory(all ? null : { from: fromMs, to: toMs });
+            } else if (requestsTabCtrl && overviewDrill === 'requests' && hasRange && toMs < 8.64e15) {
+                if (reqStatus !== undefined && reqStatus !== 'failed' && reqStatus !== 'retried') { return; }
+                if (reqSource !== undefined && reqSource !== 'all' && reqSource !== 'app' && reqSource !== 'ide'
+                    && reqSource !== 'cli' && reqSource !== 'history') { return; }
+                clearVisits();
+                persistentDrawer?.close({ restoreFocus: false });
+                // Replace conflicting search, session, time, rank and status constraints in a single render.
+                requestsTabCtrl.setFilter({
+                    timeRange: 'all',
+                    bucket: { fromMs, toMs },
+                    sourceFilter: reqSource || 'all',
+                    modelFilter: reqModel || 'all',
+                    statusFilter: reqStatus || 'all',
+                }, true);
+            } else { return; }
+            switchTab(navigateTab, true);
+            raf(() => { if (activeTab === navigateTab) { window.scrollTo?.(0, 0); } });
+            return;
+        }
+
         const overviewAction = target.closest<HTMLElement>('[data-overview-target]');
         if (overviewAction) {
             switchTab(overviewAction.dataset.overviewTarget, true, false, overviewAction.dataset.overviewAnchor);
@@ -3609,14 +3983,16 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
         const switchLink = target.closest<HTMLElement>('[data-switch-tab]');
         if (switchLink) {
-            switchTab(switchLink.dataset.switchTab);
+            const price = switchLink.dataset.reqCta === 'set_price' ? requestsTabCtrl?.pricingTarget() : null;
+            switchTab(switchLink.dataset.switchTab, false, false, undefined, price);
             return;
         }
 
         const scrollLink = target.closest<HTMLElement>('[data-scroll-to]');
         if (scrollLink) {
             e.preventDefault();
-            const scrollTarget = scrollLink.dataset.scrollTo ? byId(scrollLink.dataset.scrollTo) : null;
+            const targetId = scrollLink.dataset.scrollTo;
+            const scrollTarget = targetId ? byId(targetId) : null;
             if (scrollTarget) {
                 cancelInitialScrollRestore();
                 const disclosure = scrollTarget.closest('details');
@@ -3627,6 +4003,16 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return;
         }
 
+        if (target.closest('[data-action="locateLargestContextItem"]')) {
+            switchTab('context', true);
+            raf(() => {
+                if (activeTab !== 'context') { return; }
+                const largest = byId('ctxLocateLargestBtn');
+                if (largest) { largest.click(); }
+                else { byId('tab-context-heading')?.focus(); }
+            });
+            return;
+        }
         const navCard = target.closest<HTMLElement>('[data-navigate-tab], [data-hud-target-tab]');
         if (navCard) {
             const dest = navCard.getAttribute('data-hud-target-tab') || navCard.dataset?.navigateTab;
@@ -3645,51 +4031,58 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         }
 
-        // ── 8-State SANROK Theme, `+CB` Pattern & Copy Register Controls ──
+        const zoom = target.closest<HTMLElement>('.zoom-preset')?.dataset.zoom;
+        if (zoom) { applyZoom(Number(zoom)); return; }
         const themeBtn = target.closest<HTMLElement>('[data-action="setThemeMode"][data-theme-mode]');
-        if (themeBtn) {
-            const nextMode = (themeBtn.getAttribute('data-theme-mode') || 'auto') as ThemeModeSetting;
-            currentThemeMode = nextMode;
-            if (document.body) { document.body.setAttribute('data-theme-mode', nextMode); }
-            systemThemeCtrl?.syncNow();
-            const st = vscode.getState() || {};
-            st.themeMode = nextMode;
-            vscode.setState(st);
-            sendBridgeOrPost({ command: 'setConfig', key: 'themeMode', value: nextMode }, () => {});
-            return;
-        }
-        const a11yPatBtn = target.closest<HTMLElement>('[data-action="toggleA11yPatterns"]');
-        if (a11yPatBtn) {
-            currentA11yPatterns = !currentA11yPatterns;
-            a11yPatBtn.setAttribute('aria-pressed', String(currentA11yPatterns));
-            systemThemeCtrl?.syncNow();
-            const st = vscode.getState() || {};
-            st.a11yPatternOverlay = currentA11yPatterns;
-            vscode.setState(st);
-            sendBridgeOrPost({ command: 'setConfig', key: 'a11yPatternOverlay', value: currentA11yPatterns }, () => {});
+        if (themeBtn) { appearance.commit('themeMode', themeBtn.getAttribute('data-theme-mode')); return; }
+        if (target.closest('[data-action="toggleA11yPatterns"]')) {
+            appearance.commit('a11yPatternOverlay', !appearance.settings.a11yPatternOverlay);
             return;
         }
         const copyRegBtn = target.closest<HTMLElement>('[data-action="setCopyRegister"][data-copy-register]');
-        if (copyRegBtn) {
-            const nextReg = copyRegBtn.getAttribute('data-copy-register') === 'technical' ? 'technical' : 'plain';
-            currentCopyRegister = nextReg;
-            if (document.body) { document.body.setAttribute('data-copy-register', nextReg); }
-            const st = vscode.getState() || {};
-            st.copyRegister = nextReg;
-            vscode.setState(st);
-            sendBridgeOrPost({ command: 'setConfig', key: 'copyRegister', value: nextReg }, () => {});
+        if (copyRegBtn) { appearance.commit('copyRegister', copyRegBtn.getAttribute('data-copy-register')); return; }
+
+        if (target.closest('[data-req-reset]') && locatedFrom) { clearVisits(); }
+        if (target.closest('#reqReturnToFilter') && locatedFrom) {
+            if (!returnToRequests(locatedFrom.handle, locatedFrom.id)) {
+                locatedFrom = null;
+                byId('reqReturnToFilter')?.remove();
+                setFeedback('reqFeedback', pickLocalizedText('The original request no longer matches.', '原请求已不再匹配。'));
+                byId('req-ledger-heading')?.focus();
+            }
             return;
         }
-
-        // ── Cross-Drawer Deep Links (`Waterfall` -> `Sessions`/`Context`, `Sessions` -> `Context`) ──
-        const wfCtxBtn = target.closest<HTMLElement>('#wfJumpCtxBtn, #turnOpenCtxBtn');
-        if (wfCtxBtn) {
+        if (target.closest('#ctxBackToContext')) {
+            returnToContext();
+            return;
+        }
+        const contextLink = target.closest<HTMLElement>('[data-action="openContextAtTurn"], #turnOpenCtxBtn');
+        if (contextLink) {
+            persistentDrawer?.close({ restoreFocus: false });
+            if (contextLink.dataset.requestId) { contextTabCtrl?.selectRequest(contextLink.dataset.requestId); }
             switchTab('context', true);
             return;
         }
-        const wfTurnBtn = target.closest<HTMLElement>('#wfJumpTurnKBtn');
-        if (wfTurnBtn) {
-            switchTab('sessions', true);
+        const sessionJump = target.closest<HTMLElement>('[data-action="openSessionTurn"]');
+        if (sessionJump) {
+            const { sessionHandle, requestId } = sessionJump.dataset;
+            // A stale waterfall and a new poll may disagree. Match both keys
+            // against the current ledger AND the sessions snapshot before moving.
+            if (activeTab === 'requests' && sessionHandle && requestId && requestsTabCtrl && hasRequest(sessionHandle, requestId)
+                && requestsTabCtrl.getFilteredRows().some(r => matchesSessionRequest(r, sessionHandle, requestId))
+                && sessionsCtrl?.openSession(sessionHandle, requestId)) {
+                sessionOrigin = { handle: sessionHandle, id: requestId, restore: requestsTabCtrl.captureView(), y: window.scrollY };
+                switchTab('sessions', false);
+            } else {
+                const status = byId('sessionJumpStatus') || document.createElement('p');
+                status.id = 'sessionJumpStatus';
+                status.setAttribute('role', 'status');
+                status.textContent = pickLocalizedText(
+                    'This request is missing from the current session data. Refresh and try again.',
+                    '当前会话记录中未找到这条请求。请刷新后重试。',
+                );
+                sessionJump.after(status);
+            }
             return;
         }
 
@@ -3771,18 +4164,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (ovSetBtn) {
             const sKey = ovSetBtn.getAttribute('data-setting-key') || '';
             const sVal = ovSetBtn.getAttribute('data-setting-value') || '';
-            if (sKey && sVal) {
-                const grp = ovSetBtn.closest('[data-setting-switch]');
-                if (grp) {
-                    const sibs = grp.querySelectorAll('[data-action="setOverviewSetting"]');
-                    for (let si = 0; si < sibs.length; si++) {
-                        const isMatch = sibs[si] === ovSetBtn;
-                        sibs[si].classList.toggle('is-active', isMatch);
-                        sibs[si].setAttribute('aria-pressed', String(isMatch));
-                    }
-                }
-                vscode.postMessage({ command: 'setAppSetting', key: sKey, value: sVal });
-            }
+            if (sKey && sVal) { saveMetric(sKey, { value: sVal, tab: activeTab }); }
             return;
         }
 
@@ -3887,7 +4269,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
 
         // ── Context Composition Visualization Mode Toggle ──
-        const ctxVizBtn = target.closest('[data-ctx-viz]');
+        const ctxVizBtn = target.closest('button[data-ctx-viz]');
         if (ctxVizBtn) {
             const nextViz: 'bar' | 'dots' = ctxVizBtn.getAttribute('data-ctx-viz') === 'dots' ? 'dots' : 'bar';
             const vs = vscode.getState() || {};
@@ -3959,7 +4341,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             } catch {
                 const feedback = byId('pricingFeedback');
                 if (feedback) {
-                    feedback.textContent = strings.invalidPricingText;
+                    flashFeedback('pricingFeedback', strings.invalidPricingText, 0);
                     feedback.setAttribute('role', 'alert');
                 }
                 return;
@@ -3970,7 +4352,22 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
         // ── Pricing Reset ──
         if (target.closest('#pricingResetBtn')) {
+            resetDrafts.clear();
+            for (const input of document.querySelectorAll<HTMLInputElement>('.pricing-input')) {
+                if (input.value !== input.defaultValue) { resetDrafts.set(priceKey(input), input.value); }
+            }
             vscode.postMessage({ command: 'resetPricing' });
+            return;
+        }
+
+        const cleanup = target.closest('#cleanOrphanBucketsBtn');
+        if (cleanup) {
+            const reason = byId('cleanupUnavailable') || document.createElement('span');
+            reason.id = 'cleanupUnavailable';
+            reason.setAttribute('role', 'status');
+            cleanup.after(reason);
+            reason.textContent = pickLocalizedText('This host does not support cleanup. No files were removed.',
+                '当前宿主尚未提供清理功能，未删除任何文件。');
             return;
         }
 
@@ -4006,8 +4403,19 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
 
         // ── Privacy Mask Toggle (unmask requests host re-render; re-mask immediately purges DOM & caches with safe retry) ──
+        if (target.closest('#displayPrivacyToggle')) {
+            const policy = displayPrivacy.begin();
+            if (!policy) { return; }
+            setPrivacyMaskLocalState(true);
+            purgeRevealedPrivacyData();
+            applyPrivacyMask();
+            sendPrivacyMaskUpdate(true, policy);
+            return;
+        }
         if (target.closest('#privacyToggle')) {
+            if (displayPrivacy.pending) { return; }
             const nextMasked = !isAccountMasked();
+            displayPrivacy.accountAction(nextMasked);
             setPrivacyMaskLocalState(nextMasked);
             if (nextMasked) { purgeRevealedPrivacyData(); }
             applyPrivacyMask();
@@ -4017,7 +4425,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         if (target.closest('[data-action="retryPrivacyRemask"]')) {
             renderPrivacyRemaskPlaceholder(false);
-            sendPrivacyMaskUpdate(true);
+            sendPrivacyMaskUpdate(true, displayPrivacy.pending);
             return;
         }
 
@@ -4238,34 +4646,27 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const btn = target.closest('[data-action="' + cmd + '"]');
             if (btn) { vscode.postMessage({ command: cmd, [key]: btn.getAttribute(attr) || def }); return; }
         }
-        const calExportBtn = target.closest('[data-action="calendarExportMarkdown"], [data-action="calendarExportCsv"], [data-action="calendarExportJson"]');
+        if (target.closest('[data-cal-retry]')) { refreshBtn?.click(); return; }
+        const calExportBtn = target.closest<HTMLButtonElement>('[data-action="calendarExportMarkdown"], [data-action="calendarExportCsv"], [data-action="calendarExportJson"]');
         if (calExportBtn) {
-            const exportCmd = calExportBtn.getAttribute('data-action');
-            const exportPayload: Record<string, unknown> = { command: exportCmd };
-            const startDate = calExportBtn.getAttribute('data-start-date');
-            const endDate = calExportBtn.getAttribute('data-end-date');
-            const selectedDatesRaw = calExportBtn.getAttribute('data-selected-dates');
-            const surfaceFilter = calExportBtn.getAttribute('data-surface-filter');
+            if (calExportBtn.disabled) { return; }
+            const exportPayload: Record<string, unknown> = { command: calExportBtn.dataset.action };
+            // Capture the displayed source and range before either host can await a refresh.
+            const scope = calExportBtn.closest<HTMLElement>('[data-surface-filter]') ?? calExportBtn;
+            const { startDate, endDate, selectedDates, surfaceFilter } = scope.dataset;
             if (startDate) { exportPayload.startDate = startDate; }
             if (endDate) { exportPayload.endDate = endDate; }
-            if (selectedDatesRaw !== null) {
-                exportPayload.selectedDates = selectedDatesRaw ? selectedDatesRaw.split(',').filter(Boolean) : [];
-            }
+            if (selectedDates !== undefined) { exportPayload.selectedDates = selectedDates.split(',').filter(Boolean); }
             if (surfaceFilter) { exportPayload.surfaceFilter = surfaceFilter; }
-            if (bridge && bridge.surface !== 'vscode' && typeof bridge.sendAction === 'function') {
-                bridge.sendAction(exportPayload).then((res) => {
-                    const payload = (res && res.result ? res.result : res) as Record<string, unknown> | null;
-                    if (payload && typeof payload.content === 'string') {
-                        triggerClientDownload(
-                            payload.filename as string | undefined,
-                            payload.content,
-                            payload.mimeType as string | undefined,
-                        );
-                    }
-                });
-            } else {
-                vscode.postMessage(exportPayload);
-            }
+            if (scope.hasAttribute('data-cli-only')) { exportPayload.cliOnly = true; }
+            const epoch = privacyOpSeq;
+            const failed = () => { if (epoch === privacyOpSeq) { calendarExportFailed(calExportBtn); } };
+            byId('calExportError')?.remove();
+            sendBridgeOrPost(exportPayload, payload => {
+                if (epoch !== privacyOpSeq) { return; }
+                if (!payload || payload.ok === false || typeof payload.content !== 'string'
+                    || !triggerClientDownload(payload.filename as string, payload.content, payload.mimeType as string)) { failed(); }
+            }, failed);
             return;
         }
 
@@ -4277,6 +4678,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 const nextOpen = confirmBar.hidden;
                 confirmBar.hidden = !nextOpen;
                 calClearArmBtn.setAttribute('aria-expanded', String(nextOpen));
+                if (nextOpen) { byId('cancelClearCalendarBtn')?.focus(); }
             }
             return;
         }
@@ -4299,67 +4701,38 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             return;
         }
 
-        // ── Calendar Jump Date ──
-        const calJumpBtn = target.closest('[data-action="calendarJumpDate"]');
-        if (calJumpBtn) {
-            const jumpDate = calJumpBtn.getAttribute('data-cal-date') || '';
-            if (jumpDate) {
-                const js = vscode.getState() || {};
-                js.calendarSelectedDate = jumpDate;
-                vscode.setState(js);
-                const parts = jumpDate.split('-');
-                const jYr = parts.length >= 2 ? parseInt(parts[0], 10) : 0;
-                const jMo = parts.length >= 2 ? parseInt(parts[1], 10) : 0;
-                const jumpPanel = document.querySelector<HTMLElement>('[data-cal-detail="' + jumpDate + '"]');
-                if (jumpPanel) {
-                    const allJumpPanels = document.querySelectorAll<HTMLElement>('[data-cal-detail]');
-                    for (let jpi = 0; jpi < allJumpPanels.length; jpi++) {
-                        const isTarget = allJumpPanels[jpi] === jumpPanel;
-                        allJumpPanels[jpi].classList.toggle('cal-detail-open', isTarget);
-                        allJumpPanels[jpi].style.display = isTarget ? 'block' : 'none';
-                    }
-                    jumpPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                }
-                vscode.postMessage({ command: 'calendarJumpDate', date: jumpDate, year: jYr || undefined, month: jMo || undefined });
+        const dayCell = target.closest('[data-action="calendarJumpDate"], [data-action="calendarSelectDate"], .cal-cell.has-data');
+        if (dayCell) {
+            const date = dayCell.getAttribute('data-cal-date') || '';
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { return; }
+            const jump = dayCell.getAttribute('data-action') === 'calendarJumpDate';
+            const next = !jump && byId('cal-detail-' + date)?.classList.contains('cal-detail-open') ? '' : date;
+            if (next) {
+                const kind = ['cal-cell', 'cal-hm-cell', 'cal-trend-day', 'cal-peak-chip'].find(c => dayCell.classList.contains(c));
+                calendarOrigin = { selector: (kind ? '.' + kind : '[data-action="calendarJumpDate"]') + '[data-cal-date="' + date + '"]', y: window.scrollY };
             }
-            return;
-        }
-
-        // ── Date Cell / Heatmap Cell Click ──
-        const cell = target.closest('[data-action="calendarSelectDate"], .cal-cell.has-data');
-        if (cell) {
-            const date = cell.getAttribute('data-cal-date');
-            if (!date) { return; }
-            let newSelected = '';
-            let matchedLocalPanel = false;
-            const allPanels = document.querySelectorAll<HTMLElement>('[data-cal-detail]');
-            for (let pi = 0; pi < allPanels.length; pi++) {
-                const p = allPanels[pi];
-                if (p.getAttribute('data-cal-detail') === date) {
-                    matchedLocalPanel = true;
-                    const isHidden = !p.classList.contains('cal-detail-open');
-                    p.classList.toggle('cal-detail-open', isHidden);
-                    p.style.display = isHidden ? 'block' : 'none';
-                    cell.classList.toggle('selected', isHidden);
-                    if (isHidden) { newSelected = date; }
+            const state = vscode.getState() || {};
+            state.calendarSelectedDate = next;
+            vscode.setState(state);
+            cancelInitialScrollRestore();
+            pendingCalendarReveal = next;
+            syncCalendarDay(next);
+            if (!next && dayCell.closest('.cal-detail')) {
+                const origin = calendarOrigin;
+                calendarOrigin = undefined;
+                const day = origin && document.querySelector<HTMLElement>(origin.selector);
+                if (origin && day?.getClientRects().length) {
+                    window.scrollTo?.(0, origin.y);
+                    focusAfterTipDismiss(day);
                 } else {
-                    p.classList.remove('cal-detail-open');
-                    p.style.display = 'none';
+                    const sameDay = Array.from(document.querySelectorAll<HTMLElement>('button[data-cal-date="' + date + '"]:enabled'))
+                        .find(el => el.getClientRects().length);
+                    (sameDay || document.querySelector<HTMLElement>(calSourceSelector))?.focus();
                 }
             }
-            if (!matchedLocalPanel) {
-                newSelected = date;
-            }
-            const allCells = document.querySelectorAll('.cal-cell.has-data, .cal-hm-cell.has-data');
-            for (let oi = 0; oi < allCells.length; oi++) {
-                if (allCells[oi] !== cell) {
-                    allCells[oi].classList.remove('selected');
-                }
-            }
-            const cs = vscode.getState() || {};
-            cs.calendarSelectedDate = newSelected;
-            vscode.setState(cs);
-            vscode.postMessage({ command: 'calendarSelectDate', date: newSelected || null });
+            vscode.postMessage(jump
+                ? { command: 'calendarJumpDate', date, year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) }
+                : { command: 'calendarSelectDate', date: next || null });
             return;
         }
 
@@ -4408,41 +4781,21 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
 
         // ── Quota Cap Pin / Unpin Baseline & agy usage Calibration ──
-        const pinCapBtn = target.closest<HTMLButtonElement>('[data-action="pinQuotaCapBaseline"], [data-action="unpinQuotaCapBaseline"]');
+        const pinCapBtn = target.closest<HTMLButtonElement>(pinButtons);
         if (pinCapBtn) {
-            if (pinCapBtn.disabled) { return; }
-            const cmd = pinCapBtn.getAttribute('data-action') === 'unpinQuotaCapBaseline'
-                ? 'unpinQuotaCapBaseline'
-                : 'pinQuotaCapBaseline';
-            const pool = pinCapBtn.getAttribute('data-pool') || '';
-            const winAttr = pinCapBtn.getAttribute('data-window') === '7d' ? '7d' : '5h';
-            if (!pool) { return; }
+            const cmd = pinCapBtn.getAttribute('data-action');
+            const pool = pinCapBtn.getAttribute('data-pool');
+            const period = pinCapBtn.getAttribute('data-window');
+            if (pinCapBtn.disabled || !pool || (period !== '5h' && period !== '7d')) { return; }
             pinCapBtn.disabled = true;
-            const prevPinned = cmd === 'unpinQuotaCapBaseline';
-            const nextPinned = cmd === 'pinQuotaCapBaseline';
-            sendBridgeOrPost({ command: cmd, type: cmd, pool, window: winAttr }, (payload) => {
-                if (payload && payload.ok !== false) {
-                    applyPinBaselineState(
-                        pinCapBtn,
-                        nextPinned,
-                        nextPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText),
-                    );
-                } else {
-                    applyPinBaselineState(
-                        pinCapBtn,
-                        prevPinned,
-                        String(payload?.error || payload?.errorMessage || a11yStrings.settingsSaveFailed || 'Failed to update baseline'),
-                    );
+            const epoch = privacyOpSeq;
+            const finish = (reply: Record<string, unknown> | null) => {
+                if (epoch === privacyOpSeq) {
+                    applyPinQuotaCapReply({ ...(reply ?? { ok: false }), action: cmd, pool, window: period });
                 }
-            }, () => {
-                applyPinBaselineState(pinCapBtn, prevPinned);
-            }, () => {
-                pinCapBtn.setAttribute('data-pin-pending', 'true');
-                applyPinBaselineState(
-                    pinCapBtn,
-                    nextPinned,
-                    nextPinned ? (extraStrings.baselinePinnedText || strings.savedText) : (extraStrings.baselineUnpinnedText || strings.resetText),
-                );
+            };
+            sendBridgeOrPost({ command: cmd, type: cmd, pool, window: period }, finish, () => finish(null), () => {
+                applyPinBaselineState(pinCapBtn, cmd === 'pinQuotaCapBaseline');
                 pinCapBtn.setAttribute('data-pin-pending', 'true');
             });
             return;
@@ -4451,30 +4804,15 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const calibrateAgyBtn = target.closest<HTMLButtonElement>('[data-action="calibrateAgyUsage"]');
         if (calibrateAgyBtn) {
             if (calibrateAgyBtn.disabled) { return; }
-            calibrateAgyBtn.disabled = true;
-            calibrateAgyBtn.setAttribute('aria-busy', 'true');
-            calibrateAgyBtn.classList.add('is-busy');
-            setBtnLabel(calibrateAgyBtn, extraStrings.agyCalibratingText || 'Running agy usage…');
-            const statusEl = byId('agyUsageCalibrateStatus');
-            if (statusEl) {
-                statusEl.textContent = extraStrings.agyCalibratingText || 'Running agy usage…';
-                statusEl.setAttribute('data-agy-cli-status', 'running');
-            }
-            sendBridgeOrPost({ command: 'calibrateAgyUsage', type: 'calibrateAgyUsage' }, (payload) => {
-                applyAgyCalibrateReply(payload);
-            }, () => {
-                applyAgyCalibrateReply({ ok: false, status: 'spawn_error' });
-            }, () => {
-                scheduleTimeout(() => {
-                    const b = byId('calibrateAgyUsageBtn') as HTMLButtonElement | null;
-                    if (b && b.getAttribute('aria-busy') === 'true') {
-                        b.disabled = false;
-                        b.removeAttribute('aria-busy');
-                        b.classList.remove('is-busy');
-                        setBtnLabel(b, extraStrings.agyCalibrateBtnText || 'Calibrate via agy usage');
-                    }
-                }, 15500);
-            });
+            checkingQuota = true;
+            syncQuotaLabels();
+            const seq = ++checkSequence;
+            const epoch = privacyOpSeq;
+            const finish = (payload: Record<string, unknown> | null) => {
+                if (checkingQuota && seq === checkSequence && epoch === privacyOpSeq) { applyAgyCalibrateReply(payload); }
+            };
+            sendBridgeOrPost({ command: 'calibrateAgyUsage', type: 'calibrateAgyUsage' }, finish,
+                () => finish(null), () => scheduleTimeout(() => finish(null), 15500));
             return;
         }
 
@@ -4626,26 +4964,28 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const nextChips = nextBar.querySelectorAll<HTMLElement>('.native-hud-metrics > [data-hud-metric]');
         const curChips = curBar.querySelectorAll<HTMLElement>('.native-hud-metrics > [data-hud-metric]');
         if (nextChips.length > 0 && nextChips.length === curChips.length) {
-            for (const attr of Array.from(nextBar.attributes || [])) {
-                if (attr.name !== 'data-hud-expanded') {
-                    curBar.setAttribute(attr.name, attr.value);
+            const syncAttrs = (cur: HTMLElement, next: HTMLElement) => {
+                for (const { name } of Array.from(cur.attributes || [])) {
+                    if (name.startsWith('data-') && !next.hasAttribute(name)) { cur.removeAttribute(name); }
                 }
-            }
+                for (const { name, value } of Array.from(next.attributes || [])) {
+                    if (name !== 'data-hud-expanded' && name !== 'hidden') { cur.setAttribute(name, value); }
+                }
+            };
+            syncAttrs(curBar, nextBar);
             for (let i = 0; i < nextChips.length; i++) {
                 const nc = nextChips[i];
                 const cc = curChips[i];
-                cc.className = nc.className;
-                for (const attr of Array.from(nc.attributes || [])) {
-                    cc.setAttribute(attr.name, attr.value);
-                }
+                syncAttrs(cc, nc);
                 if (cc.innerHTML !== nc.innerHTML) {
                     cc.innerHTML = nc.innerHTML;
                 }
             }
             const nextDrawer = nextBar.querySelector<HTMLElement>('#nativeHudDrawer');
             const curDrawer = curBar.querySelector<HTMLElement>('#nativeHudDrawer');
-            if (nextDrawer && curDrawer && curDrawer.innerHTML !== nextDrawer.innerHTML) {
-                curDrawer.innerHTML = nextDrawer.innerHTML;
+            if (nextDrawer && curDrawer) {
+                syncAttrs(curDrawer, nextDrawer);
+                if (curDrawer.innerHTML !== nextDrawer.innerHTML) { curDrawer.innerHTML = nextDrawer.innerHTML; }
             }
             hudHostEl.setAttribute('data-hud-enabled', 'true');
             return;
@@ -4655,23 +4995,40 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     function applyIncrementalUpdate(msg: IncrementalUpdatePayload): void {
-        if (!msg || !msg.tabs) { return; }
-        const hasHostMask = typeof msg.privacyMasked === 'boolean' || (msg.snapshot && typeof msg.snapshot.privacyMasked === 'boolean');
-        if (hasHostMask) {
-            const nextHostMask = typeof msg.privacyMasked === 'boolean' ? msg.privacyMasked : Boolean(msg.snapshot && msg.snapshot.privacyMasked);
-            // Fail-closed: never allow a stale unmasked snapshot to repaint while re-mask is pending/failed!
-            if (privacyRemaskState && !nextHostMask) { return; }
-            const prevMaskState = isAccountMasked();
-            setPrivacyMaskLocalState(nextHostMask);
-            if (nextHostMask && !prevMaskState) {
+        if (!msg) { return; }
+        const snap = msg.snapshot;
+        if (msg.tabs || msg.privacyMasked !== undefined || snap?.privacyMasked !== undefined || snap?.displayPolicy !== undefined
+            || msg.displayPolicy !== undefined || msg.displayLocalAvailable === false || snap?.displayLocalAvailable === false) {
+            if (!acceptPrivacyUpdate({
+                privacyMasked: msg.privacyMasked ?? snap?.privacyMasked,
+                displayPolicy: msg.displayPolicy ?? snap?.displayPolicy,
+                displayLocalAvailable: msg.displayLocalAvailable ?? snap?.displayLocalAvailable,
+            })) { lastHandledSnapshotRef = null; return; }
+        }
+        const liveHoverTips = msg.showPanelHoverTooltips ?? extractShowPanelHoverTooltips(snap);
+        if (typeof liveHoverTips === 'boolean' && !hoverPending) { applyHoverTipsPreference(liveHoverTips); }
+        const liveSettings = snap?.data?.appSettings ?? snap?.appSettings ?? snap?.data?.settings ?? snap?.settings;
+        appearance.sync(liveSettings ?? msg);
+        if (!msg.tabs) {
+            if (liveSettings) { syncMetricControls(liveSettings); }
+            return;
+        }
+        const tabs = msg.tabs;
+        const profile = tabs.profile ?? tabs.account ?? tabs.accounts;
+        if (typeof profile === 'string' && profile !== lastTabHtmls.profile && accountHandle()) {
+            const next = document.createElement('template');
+            next.innerHTML = profile;
+            if (next.content.querySelector('#profileBillingDayInput')?.getAttribute('data-account-handle') !== accountHandle()) {
+                reviewRequestScope = true;
                 purgeRevealedPrivacyData();
             }
         }
-        const tabs = msg.tabs;
+        const priorSubject = contextHandle();
         const visibleEocTabs = captureVisibleEocTabs();
         const changedTabKeys: string[] = [];
 
-        const scrollableSelectors = ['.raw-json', '.act-timeline', '.details-body', '.cp-viewer', '.cp-card-body'];
+        const heatmapLeft = document.querySelector('.cal-heatmap-scroll')?.scrollLeft;
+        const scrollableSelectors = ['.prc-edit-list', '.raw-json', '.act-timeline', '.details-body', '.cp-viewer', '.cp-card-body'];
         const savedScrolls: Record<string, number> = {};
         for (let ss = 0; ss < scrollableSelectors.length; ss++) {
             const sel = scrollableSelectors[ss];
@@ -4701,11 +5058,29 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const resolved = resolveIncrementalPatchTarget(key);
             const pane = resolved.el;
             if (!pane || patchedSlots.has(resolved.slotKey)) { continue; }
+            if (resolved.slotKey === 'sessions') { pendingSessions = undefined; }
             if (lastTabHtmls[resolved.slotKey] === tabHtml) { continue; }
 
-            // Guard active CJK IME composition inside this pane across 4s polling ticks (`ISS-050`)
-            const activeInPane = document.activeElement as HTMLElement | null;
-            if (globalImeComposing && activeInPane && typeof pane.contains === 'function' && pane.contains(activeInPane)) {
+            // Request rows are patched independently of the search control, even during IME composition.
+            const inComposition = composingTarget && document.activeElement
+                && typeof pane.contains === 'function' && pane.contains(document.activeElement);
+            const isRequestPane = resolved.slotKey === 'gm' || resolved.slotKey === 'requests';
+            if (inComposition && !isRequestPane && resolved.slotKey !== 'context') {
+                if (resolved.slotKey === 'sessions' || resolved.slotKey === 'pricing') {
+                    const staging = document.createElement('template');
+                    staging.innerHTML = tabHtml;
+                    if (resolved.slotKey === 'sessions') {
+                        pendingSessions = tabHtml;
+                        const notice = staging.content.querySelector('[data-sx-notice]');
+                        if (notice) { sessionsCtrl?.withhold(notice); }
+                    } else {
+                        // The month is outside the price editor. Withdraw it even during IME input.
+                        const month = staging.content.querySelector('.prc-monthly-section');
+                        pane.querySelector('.prc-monthly-section')?.remove();
+                        if (month) { pane.querySelector('.prc-overview')?.prepend(month); }
+                    }
+                    delete lastTabHtmls[resolved.slotKey];
+                }
                 continue;
             }
             patchedSlots.add(resolved.slotKey);
@@ -4713,57 +5088,66 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             // Keyed v2 Context Tab in-place patcher (`context-treemap.ts`)
             if (resolved.slotKey === 'context' && contextTabCtrl) {
                 if (contextTabCtrl.patchInPlace(tabHtml)) {
+                    if (composingTarget instanceof Element && !composingTarget.isConnected) { composingTarget = null; }
                     lastTabHtmls[resolved.slotKey] = tabHtml;
                     changedTabKeys.push(resolved.paneName);
-                    continue;
+                } else {
+                    // A later frame may revert to the version currently on screen.
+                    delete lastTabHtmls[resolved.slotKey];
                 }
+                continue;
             }
 
             // Keyed v2 Requests Virtualizer in-place row updater (`requests-virtualizer.ts`)
-            if ((resolved.slotKey === 'gm' || resolved.slotKey === 'requests') && requestsTabCtrl && pane.querySelector?.('.req-tab-root[data-requests-tab="v2"]')) {
+            if (isRequestPane && requestsTabCtrl && pane.querySelector?.('.req-tab-root[data-requests-tab="v2"]')) {
                 const staging = document.createElement('div');
                 staging.innerHTML = tabHtml;
-                const island = parseRequestsIslandFromRoot(staging);
-                if (island) {
-                    requestsTabCtrl.updateRows(island.rows, {
-                        privacyMasked: isAccountMasked(),
-                        copyRegister: currentCopyRegister,
-                        usePatterns: currentA11yPatterns,
-                        tariffs: island.tariffs,
-                    });
-                    lastTabHtmls[resolved.slotKey] = tabHtml;
-                    changedTabKeys.push(resolved.paneName);
-                    continue;
-                }
+                // Even during IME composition, a missing or invalid island revokes the old rows.
+                const island = currentRequestIsland = parseRequestsIslandFromRoot(staging);
+                const live = pane.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
+                const incoming = staging.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
+                if (live?.content) { live.content.textContent = island ? incoming?.content.textContent ?? '' : ''; }
+                requestsTabCtrl.updateRows(island?.rows ?? [], {
+                    historyState: island ? island.historyState : 'unavailable',
+                    currency: island?.currency,
+                    privacyMasked: isAccountMasked(),
+                    copyRegister: appearance.settings.copyRegister,
+                    usePatterns: appearance.settings.a11yPatternOverlay,
+                    tariffs: island?.tariffs,
+                });
+                lastTabHtmls[resolved.slotKey] = tabHtml;
+                changedTabKeys.push(resolved.paneName);
+                continue;
             }
 
+            if (inComposition) { continue; }
+            if (isRequestPane) {
+                requestsTabCtrl?.dispose();
+                requestsTabCtrl = null;
+                currentRequestIsland = null;
+            }
             const isPricingSlot = resolved.slotKey === 'pricing';
             const isProfileSlot = resolved.slotKey === 'profile';
             const isOverviewSlot = resolved.slotKey === 'overview';
-            const pricingDrafts = new Map<string, { value: string; focused: boolean }>();
+            const pricingDrafts = new Map<string, string>();
+            const priceNotice = isPricingSlot && byId('pricingFeedback');
+            const focusedPrice = isPricingSlot && document.activeElement?.classList.contains('pricing-input')
+                ? priceKey(document.activeElement as HTMLInputElement) : '';
             if (isPricingSlot) {
                 pane.querySelectorAll<HTMLInputElement>('.pricing-input').forEach((input) => {
                     if (input.value !== (input.getAttribute('data-original-value') || '')) {
-                        const identity = JSON.stringify([input.getAttribute('data-model'), input.getAttribute('data-field')]);
-                        pricingDrafts.set(identity, { value: input.value, focused: input === document.activeElement });
+                        pricingDrafts.set(priceKey(input), input.value);
                     }
                 });
             }
             const activeEl = document.activeElement as HTMLElement | null;
-            const focusedId = activeEl && pane.contains(activeEl) && activeEl.id && /^[A-Za-z0-9_-]+$/.test(activeEl.id)
-                ? activeEl.id
-                : '';
+            const focused = activeEl && pane.contains(activeEl) ? activeEl : null;
+            const summary = focused?.tagName === 'SUMMARY' && !focused.id;
+            const focusedId = summary ? focused.parentElement?.id : focused?.id;
+            const dayFocus = resolved.slotKey === 'calendar' && focused?.dataset.calDate ? focused : null;
             const overviewFocus = isOverviewSlot && activeEl && pane.contains(activeEl)
                 ? (activeEl.dataset ? activeEl.dataset.overviewFocus : undefined)
                 : undefined;
-            const diagnostics = isOverviewSlot ? pane.querySelector<HTMLDetailsElement>('#overview-session-diagnostics') : null;
-            if (diagnostics && diagnostics.dataset && diagnostics.dataset.stateKey) {
-                const overviewState = vscode.getState() || {};
-                const openDetails = overviewState.detailsOpen || {};
-                openDetails[diagnostics.dataset.stateKey] = diagnostics.open;
-                overviewState.detailsOpen = openDetails;
-                vscode.setState(overviewState);
-            }
             let savedHandoffPreview: { s: string; r: string; v: string; d: boolean; f: boolean } | null = null;
             if (isOverviewSlot) {
                 const ob = pane.querySelector<HTMLElement>('#handoffV2PreviewBox');
@@ -4787,18 +5171,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const privacyFocused = isProfileSlot && document.activeElement && document.activeElement.id === 'privacyToggle';
             // Native toggle events are queued. Snapshot the actual disclosure before replacing
             // its node, even when polling wins the race with that event.
-            const swarmDetails = pane.querySelectorAll<HTMLDetailsElement>('.swarm-member-details[id], .ses-swarm-group[id], .swarm-ended[id], .quota-cycle-history-details[id]');
-            if (swarmDetails.length) {
-                const detailsState = vscode.getState() || {};
-                const open = detailsState.detailsOpen || {};
-                for (const detail of Array.from(swarmDetails)) {
-                    const dKey = (detail.dataset && detail.dataset.stateKey) || detail.id;
-                    if (dKey) { open[dKey] = detail.open; }
-                }
-                detailsState.detailsOpen = open;
-                vscode.setState(detailsState);
-            }
+            const boundDetails = pane.querySelectorAll<HTMLDetailsElement>('details[id]');
+            if (boundDetails.length) { saveDetails(boundDetails); }
             pane.innerHTML = tabHtml;
+            if (isPricingSlot || focusedId) { restoreDetailsState(vscode.getState() || {}); }
             if (resolved.unhideWhenNonEmpty) {
                 pane.hidden = !tabHtml.trim();
             }
@@ -4856,33 +5232,68 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     if (overviewHeading) { overviewHeading.focus({ preventScroll: true }); }
                 }
             }
-            if (pricingDrafts.size) {
+            if (priceNotice && priceNotice.textContent) { byId('pricingFeedback')?.replaceWith(priceNotice); }
+            if (pricingDrafts.size || focusedPrice) {
                 pane.querySelectorAll<HTMLInputElement>('.pricing-input').forEach((input) => {
-                    const identity = JSON.stringify([input.getAttribute('data-model'), input.getAttribute('data-field')]);
+                    const identity = priceKey(input);
                     const draft = pricingDrafts.get(identity);
-                    if (draft) {
-                        input.value = draft.value;
-                        if (draft.focused) { input.focus({ preventScroll: true }); }
-                    }
+                    if (draft !== undefined) { input.value = draft; }
+                    if (focusedPrice === identity) { input.focus({ preventScroll: true }); }
                 });
             }
+            if (dayFocus) {
+                const date = dayFocus.dataset.calDate;
+                const next = Array.from(pane.querySelectorAll<HTMLElement>('button[data-cal-date]:enabled'))
+                    .find(el => el.dataset.calDate === date && el.classList[0] === dayFocus.classList[0]);
+                (next || pane.querySelector<HTMLElement>(calSourceSelector))?.focus({ preventScroll: true });
+            }
             if (focusedId && (!document.activeElement || !pane.contains(document.activeElement))) {
-                const restoredEl = pane.querySelector<HTMLElement>('#' + focusedId);
-                if (restoredEl && !restoredEl.hidden && typeof restoredEl.focus === 'function') {
-                    restoredEl.focus({ preventScroll: true });
+                const owner = byId(focusedId);
+                const restoredEl = summary ? owner?.querySelector<HTMLElement>('summary') : owner;
+                if (restoredEl && pane.contains(restoredEl) && !restoredEl.hidden && typeof restoredEl.focus === 'function') {
+                    focusAfterTipDismiss(restoredEl);
                 }
             }
             lastTabHtmls[resolved.slotKey] = tabHtml;
             changedTabKeys.push(resolved.paneName);
+        }
+        if (changedTabKeys.includes('settings')) {
+            appearance.syncControls();
+            applyHoverTipsPreference(areHoverTipsEnabled(), true);
+            applyZoom(zoomLevel, false);
+        }
+        if (liveSettings || changedTabKeys.includes('settings') || typeof tabs.context === 'string') {
+            syncMetricControls(liveSettings ?? {});
         }
         if (changedTabKeys.length > 0 && privacyRemaskState) {
             privacyRemaskState = '';
             privacyOpSeq++;
         }
         if (changedTabKeys.indexOf('models') >= 0 || changedTabKeys.indexOf('quotas') >= 0) {
-            armAgyCooldownButtonTimer();
+            syncQuotaLabels();
         }
         ensureV2TabControllersMounted();
+
+        // A visit is local to one authorized projection. Neither an old row index
+        // nor a matching title can grant access to a newly selected subject.
+        if (priorSubject !== contextHandle()) {
+            const edit = metricPending.get('contextPctBasis');
+            if (edit && metricBridge) { metricPending.delete('contextPctBasis'); }
+            else if (edit) { edit.tab = ''; edit.next = undefined; }
+            if (contextOrigin || sessionOrigin || locatedFrom) {
+                clearVisits();
+                persistentDrawer?.close({ restoreFocus: false });
+            }
+        } else if (contextOrigin && !hasRequest(contextOrigin.handle, contextOrigin.id)) {
+            clearVisits();
+            byId('ctxBackToContext')?.remove();
+        } else {
+            if (sessionOrigin && (!hasRequest(sessionOrigin.handle, sessionOrigin.id) || !byId('sx-return'))) {
+                sessionOrigin = null;
+            }
+            if (locatedFrom && !hasRequest(locatedFrom.handle, locatedFrom.id)) { clearVisits(); }
+        }
+        if (!sessionOrigin) { byId('sx-return')?.remove(); }
 
         // Patch masthead context controls without disrupting an open <select> dropdown.
         const nextMasthead = typeof tabs.mastheadControls === 'string'
@@ -4962,16 +5373,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         }
 
-        const calSel = (vscode.getState() || {}).calendarSelectedDate || '';
-        if (calSel) {
-            const calPanel = document.querySelector<HTMLElement>('[data-cal-detail="' + calSel + '"]');
-            const calCell = document.querySelector<HTMLElement>('.cal-cell.has-data[data-cal-date="' + calSel + '"]');
-            if (calPanel) {
-                calPanel.style.display = 'block';
-                calPanel.style.animation = 'none';
-                calPanel.classList.add('cal-detail-open');
-            }
-            if (calCell) { calCell.classList.add('selected'); }
+        if (patchedSlots.has('calendar')) {
+            const heatmap = document.querySelector('.cal-heatmap-scroll');
+            if (heatmap && heatmapLeft !== undefined) { heatmap.scrollLeft = heatmapLeft; }
+            syncCalendarDay((vscode.getState() || {}).calendarSelectedDate);
         }
 
         applyPrivacyMask();
@@ -5027,7 +5432,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 setEditorValue: false,
             });
         }
-        const las = msg.snapshot?.data?.appSettings as Record<string, unknown> | undefined;
+        const las = (msg.snapshot?.data?.appSettings || msg.snapshot?.appSettings) as Record<string, unknown> | undefined;
         syncAppOnboardingBannerUi(las && typeof las === 'object' ? {
             dismissed: typeof las.appOnboardingDismissed === 'boolean' ? las.appOnboardingDismissed : undefined,
             topBarOn: typeof las.appTopBarEnabled === 'boolean' ? las.appTopBarEnabled : undefined,
@@ -5044,7 +5449,6 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         reanchorRichTipPopover();
         updateTabSlider();
         if (refreshBtn) { refreshBtn.classList.remove('spinning'); }
-        bindHistoryCatalog();
         bindEocObserver();
         raf(() => { initErrorOverflow(); });
 
@@ -5058,7 +5462,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             if (cardsGrid2) { cardsGrid2.classList.remove('model-stats-show-errors'); }
         }
         applyRecentCallsScope();
-    armAgyCooldownButtonTimer();
+        armAgyCooldownButtonTimer();
     }
 
     // ─── Listen for verified extension & host-bridge tab/pricing messages ───
@@ -5072,12 +5476,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 vscode.postMessage({ command: 'tabShown', requestId: msg.requestId });
             }
         } else if (msg && (msg.command === 'pricingSaved' || msg.command === 'pricingReset')) {
-            const fb = byId('pricingFeedback');
-            if (fb) {
-                fb.textContent = msg.command === 'pricingSaved' ? strings.savedText : strings.resetText;
-                fb.style.opacity = '1';
-                scheduleTimeout(() => { fb.style.opacity = '0'; }, 2000);
+            if (msg.command === 'pricingReset') {
+                for (const input of document.querySelectorAll<HTMLInputElement>('.pricing-input')) {
+                    if (resetDrafts.get(priceKey(input)) === input.value) { input.value = input.defaultValue; }
+                }
+                resetDrafts.clear();
             }
+            byId('pricingFeedback')?.setAttribute('role', 'status');
+            flashFeedback('pricingFeedback', msg.command === 'pricingSaved' ? strings.savedText : strings.resetText, 2000);
         } else if (msg && msg.command === 'ctxtextResult') {
             const reqId = typeof msg.requestId === 'number' ? msg.requestId : -1;
             const pending = pendingCtxtextResolvers.get(reqId);
@@ -5122,6 +5528,23 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     });
 
     // ─── Listen for Antigravity App Sidecar custom snapshot events ───
+    function extractShowPanelHoverTooltips(snap?: IncrementalUpdatePayload['snapshot']): boolean | undefined {
+        if (!snap || typeof snap !== 'object') { return undefined; }
+        const candidates = [
+            snap.data?.appSettings?.showPanelHoverTooltips,
+            snap.appSettings?.showPanelHoverTooltips,
+            snap.data?.settings?.showPanelHoverTooltips,
+            snap.settings?.showPanelHoverTooltips,
+            snap.showPanelHoverTooltips,
+        ];
+        for (const candidate of candidates) {
+            if (typeof candidate === 'boolean') {
+                return candidate;
+            }
+        }
+        return undefined;
+    }
+
     addTrackedListener(window, 'acm:snapshot', (event: Event) => {
         if (!isTrustedSnapshotCustomEvent(event)) { return; }
         const customEv = event as CustomEvent;
@@ -5138,6 +5561,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             });
         } else if (snap) {
             lastHandledSnapshotRef = snap;
+            applyIncrementalUpdate({ snapshot: snap });
             maybeHandleOverlayTargetTab(snap);
         }
     });
@@ -5170,12 +5594,15 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     function unmount(): void {
         if (!isMounted) { return; }
         isMounted = false;
+        clearVisits();
         hideRichTip(true);
         try { contextTabCtrl?.dispose(); contextTabCtrl = null; } catch { /* ignore */ }
+        try { sessionsCtrl?.dispose(); sessionsCtrl = null; } catch { /* ignore */ }
         try { requestsTabCtrl?.dispose(); requestsTabCtrl = null; } catch { /* ignore */ }
+        currentRequestIsland = null;
         try { singlePopoverMgr?.dispose(); singlePopoverMgr = null; } catch { /* ignore */ }
         try { persistentDrawer?.dispose(); persistentDrawer = null; } catch { /* ignore */ }
-        try { systemThemeCtrl?.dispose(); systemThemeCtrl = null; } catch { /* ignore */ }
+        appearance.dispose();
         if (_eocObserver) {
             try { _eocObserver.disconnect(); } catch { /* ignore */ }
             _eocObserver = null;
@@ -5208,7 +5635,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             privacyMasked: isAccountMasked(),
             mounted: isMounted,
             drawerOpen: persistentDrawer?.isOpen() ?? false,
-            effectiveTheme: currentEffectiveTheme,
+            effectiveTheme: appearance.effectiveTheme,
         }),
     };
     win.__ACM_WEBVIEW_CLIENT__ = handle;

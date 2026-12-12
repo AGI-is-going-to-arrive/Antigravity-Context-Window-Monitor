@@ -3310,11 +3310,14 @@ describe('[app-cdp-p3a-polish]', () => {
             expect(quotaBody).toContain('配额');
             expect(quotaBody).toContain('38% 已用');
 
-            // Context view + Composer popover include: 原生窗口上限, /compact indicator, Swarm summary, 当前会话费用, 冻结面板, 冷启动
+            // Pinning keeps the composer details open while readings continue to update.
             const compTrigger = compSr.querySelector('.acm-ring-trigger')!;
-            compTrigger.click(); // pin -> shows 冻结面板
+            compTrigger.click();
             const compText = compSr.collectText();
-            expect(compText).toContain('冻结面板');
+            expect(compTrigger.getAttribute('aria-expanded')).toBe('true');
+            expect(compTrigger.getAttribute('aria-pressed')).toBe('true');
+            expect(compText).toContain('已固定');
+            expect(compSr.querySelector('.acm-pct-hero')!.textContent).toBe('24%');
             expect(compText).toContain('原生窗口上限');
             expect(compText).toContain('已压缩 (/compact) -48k');
             expect(compText).toContain('冷启动');
@@ -3333,13 +3336,13 @@ describe('[app-cdp-p3a-polish]', () => {
             expect(ctxBody).toContain('2/3 活跃');
             expect(topSr.querySelector('.acm-qp-footer')!.collectText()).toContain('当前会话费用');
 
-            // Speed view includes E2E tag + 首字延迟 + 模型调用
+            // Plain language explains that E2E includes the wait for the first token.
             const speedPill = topSr.querySelector('[data-view="speed"]')!;
             expect(speedPill.getAttribute('data-speed-mode')).toBe('e2e');
-            expect(speedPill.collectText()).toContain('E2E');
+            expect(speedPill.collectText()).toContain('含首字等待');
             speedPill.click();
             const speedBody = topSr.querySelector('.acm-qp-body')!.collectText();
-            expect(speedBody).toContain('端到端 (E2E)');
+            expect(speedBody).toContain('含首字等待');
             expect(speedBody).toContain('首字延迟');
             expect(speedBody).toContain('近期模型调用');
 
@@ -3363,6 +3366,9 @@ describe('[app-cdp-p3a-polish]', () => {
                 dom.ctx,
             );
             ctxPill.click();
+            expect(compTrigger.getAttribute('aria-expanded')).toBe('true');
+            expect(compTrigger.getAttribute('aria-pressed')).toBe('true');
+            expect(compSr.querySelector('.acm-pct-hero')!.textContent).toBe('0%');
             expect(compSr.collectText()).toContain('0%');
             expect(compSr.collectText()).toContain('Healthy');
             expect(topSr.querySelector('.acm-qp-body')!.collectText()).toContain('Healthy');
@@ -3378,6 +3384,22 @@ describe('[app-cdp-p3a-polish]', () => {
             expect(compSr.collectText()).not.toContain('Healthy');
             expect(topSr.querySelector('.acm-qp-body')!.collectText()).toContain('Unknown');
             expect(topSr.querySelector('.acm-qp-body')!.collectText()).not.toContain('Healthy');
+            expect(compSr.querySelector('.acm-pct-hero')!.textContent).toBe('—');
+            compTrigger.click();
+            expect(compTrigger.getAttribute('aria-expanded')).toBe('false');
+            expect(compTrigger.getAttribute('aria-pressed')).toBe('false');
+
+            vm.runInContext(
+                buildOverlayUpdateScript(
+                    makePayload({ language: 'zh', copyRegister: 'technical', speedMode: 'e2e' }),
+                    { appComposerRingEnabled: true, appTopBarEnabled: true },
+                ),
+                dom.ctx,
+            );
+            expect(speedPill.getAttribute('data-speed-mode')).toBe('e2e');
+            expect(speedPill.collectText()).toContain('E2E');
+            speedPill.click();
+            expect(topSr.querySelector('.acm-qp-body')!.collectText()).toContain('端到端 (E2E)');
 
             // Compact preset + /compact running + forced-colors auto-detection + strict Trusted Types check
             const hcDom = createPolishHarness({ matchMediaMap: { '(forced-colors: active)': true } });

@@ -6,11 +6,14 @@
  * - Every DOM and SVG node is constructed strictly via `document.createElement`,
  *   `document.createElementNS`, `textContent`, and `setAttribute`.
  * - All styles are isolated inside Shadow DOM roots so host styles never bleed in or out.
- * - Quick actions communicate ONLY with the authenticated `127.0.0.1` loopback bridge
- *   using the 256-bit `X-Monitor-Token` header.
+ * - Quick actions use the authenticated CDP binding or loopback HTTP bridge.
+ *   Both transports require the current target's 256-bit grant.
  */
 
 import { createHash } from 'node:crypto';
+import type { CdpOverlayActionReceipt } from '../client/browser/cdp-overlay-bridge';
+export { CDP_ACTION_BINDING_NAME, type CdpOverlayActionReceipt } from '../client/browser/cdp-overlay-bridge';
+import { MONITOR_COLORS } from '../core/monitor-colors';
 import { getRuntimeVersion } from '../core/version';
 import {
     LINUX_SAFE_CJK_FONT_STACK,
@@ -78,6 +81,8 @@ function formatSanrokSeriesVars(series: SanrokSeriesOverlay): string {
  * Shared SANROKstudio 8-State + D08 High-Contrast CSS tokens matching DESIGN.md & ARCHITECTURE_DEV_SPEC.md.
  */
 export function getSharedOverlayThemeCss(): string {
+    const dataColors = (c: typeof MONITOR_COLORS[keyof typeof MONITOR_COLORS]) =>
+        `--ed-meter:${c.meter};--ed-short:${c.short};--ed-week:${c.week};--ed-track:${c.track};--ed-unknown:${c.unknown};--ed-focus:${c.focus};`;
     const darkVars = formatSanrokPaletteVars(SANROK_BASE_PALETTES.dark);
     const lightVars = formatSanrokPaletteVars(SANROK_BASE_PALETTES.light);
     const paperVars = formatSanrokPaletteVars(SANROK_BASE_PALETTES.paper);
@@ -93,8 +98,8 @@ export function getSharedOverlayThemeCss(): string {
   --acm-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", var(--acm-sans-cjk);
   --acm-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace;
 
-  /* SANROKstudio 42-token Dark Mineral Scale (Default) */
 ${darkVars}
+${dataColors(MONITOR_COLORS.dark)}
 
   /* Compatibility aliases bridged to SANROKstudio tokens */
   --acm-bg: var(--ed-bg);
@@ -102,7 +107,7 @@ ${darkVars}
   --acm-surface-solid: var(--ed-surface);
   --acm-well: var(--ed-surface-well);
   --acm-hover: var(--ed-surface-active);
-  --acm-track: var(--ed-surface-active);
+  --acm-track: var(--ed-track);
   --acm-border: var(--ed-border);
   --acm-border-strong: var(--ed-border);
   --acm-control-border: var(--ed-control-border);
@@ -114,7 +119,7 @@ ${darkVars}
   --acm-accent: var(--ed-accent);
   --acm-accent-hover: var(--ed-chrome-fill);
   --acm-accent-ink: var(--ed-cta-ink);
-  --acm-accent-tint: rgba(123, 163, 204, 0.14);
+  --acm-accent-tint: var(--ed-surface-active);
   --acm-accent-border: var(--ed-accent);
 
   --acm-good: var(--ed-good-text);
@@ -153,6 +158,8 @@ ${darkVars}
   font-size: var(--acm-fs-md);
   line-height: 1.45;
   color: var(--acm-ink);
+  font-variant-numeric: tabular-nums lining-nums;
+  overflow-wrap: anywhere;
   color-scheme: dark;
   -webkit-font-smoothing: antialiased;
   box-sizing: border-box;
@@ -220,7 +227,7 @@ ${darkVars}
 :host([data-theme="light"]),
 :host([data-acm-theme="light"]) {
 ${lightVars}
-  --acm-accent-tint: rgba(69, 107, 148, 0.11);
+${dataColors(MONITOR_COLORS.light)}
   color-scheme: light;
 }
 
@@ -259,6 +266,17 @@ ${hcLightVars}
   color-scheme: light;
 }
 
+:host([data-acm-theme="ink"]), :host([data-acm-theme="paper"]) {
+  --ed-meter: var(--c1);
+  --ed-short: var(--c5);
+  --ed-week: var(--c2);
+}
+:host([data-contrast="high"]), :host([data-acm-theme="ink"]), :host([data-acm-theme="paper"]) {
+  --ed-track: var(--ed-surface-well);
+  --ed-focus: var(--ed-ink);
+  --ed-unknown: var(--ed-ink-muted);
+}
+
 /* Orthogonal +CB Color-Blind Okabe-Ito Series Overlay */
 :host([data-a11y-pattern="true"]) {
 ${cbDarkVars}
@@ -277,33 +295,31 @@ ${getSharedOverlayCoreCss()}
 
 export function getSharedOverlayCoreCss(): string {
     return `
-/* Paper, Ink & High-Contrast strictly enforce zero drop-shadow and zero backdrop blur */
-:host([data-theme="paper"]) .acm-popover,
-:host([data-theme="paper"]) .acm-quota-popover,
-:host([data-theme="paper"]) .acm-overflow-menu,
-:host([data-theme="paper"]) .acm-bar-cluster,
-:host([data-acm-theme="paper"]) .acm-popover,
-:host([data-acm-theme="paper"]) .acm-quota-popover,
-:host([data-acm-theme="paper"]) .acm-overflow-menu,
-:host([data-acm-theme="paper"]) .acm-bar-cluster,
-:host([data-theme="ink"]) .acm-popover,
-:host([data-theme="ink"]) .acm-quota-popover,
-:host([data-theme="ink"]) .acm-overflow-menu,
-:host([data-theme="ink"]) .acm-bar-cluster,
-:host([data-acm-theme="ink"]) .acm-popover,
-:host([data-acm-theme="ink"]) .acm-quota-popover,
-:host([data-acm-theme="ink"]) .acm-overflow-menu,
-:host([data-acm-theme="ink"]) .acm-bar-cluster,
-:host([data-contrast="high"]) .acm-popover,
-:host([data-contrast="high"]) .acm-quota-popover,
-:host([data-contrast="high"]) .acm-overflow-menu,
-:host([data-contrast="high"]) .acm-bar-cluster {
-  box-shadow: none !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+.acm-num, button { font-variant-numeric: tabular-nums lining-nums; }
+.acm-popover, .acm-quota-popover {
+  overscroll-behavior: contain;
+  scroll-padding: 90px 0 12px;
+  scrollbar-color: var(--acm-control-border) var(--acm-surface);
+}
+.acm-btn[data-action="close"] {
+  min-width: var(--acm-btn-h);
+  font-size: 16px;
+}
+@media (min-height: 420px) {
+  .acm-pop-header, .acm-qp-head {
+    position: sticky;
+    top: -14px;
+    z-index: 4;
+    padding: 10px 0 5px;
+    margin-top: -10px;
+    background: var(--acm-surface);
+  }
 }
 
-/* Opposite-polarity flash suppression (CC-51: synchronous 0ms cut, cleared next rAF) */
+[data-quota-horizon] { --quota-color: var(--ed-unknown); }
+[data-quota-horizon="5h"] { --quota-color: var(--ed-short); }
+[data-quota-horizon="7d"] { --quota-color: var(--ed-week); }
+
 :host([data-polarity-switching="1"]),
 :host([data-polarity-switching="1"]) *,
 :host([data-polarity-switching="1"]) *::before,
@@ -316,10 +332,6 @@ export function getSharedOverlayCoreCss(): string {
   border-width: 0;
   border-style: solid;
   border-color: var(--ed-border);
-}
-
-.acm-num {
-  font-variant-numeric: tabular-nums lining-nums;
 }
 
 .acm-mono {
@@ -352,7 +364,7 @@ export function getSharedOverlayCoreCss(): string {
 }
 
 .acm-btn:focus-visible {
-  outline: 2px solid var(--acm-accent);
+  outline: 2px solid var(--ed-focus);
   outline-offset: 2px;
 }
 
@@ -410,7 +422,7 @@ export function getSharedOverlayCoreCss(): string {
 }
 
 .acm-pill-badge.acm-has-tip:focus-visible {
-  outline: 1.5px solid var(--acm-accent);
+  outline: 1.5px solid var(--ed-focus);
   outline-offset: 2px;
 }
 
@@ -428,12 +440,12 @@ export function getSharedOverlayCoreCss(): string {
   background: var(--acm-surface-solid);
   color: var(--acm-ink);
   font-family: var(--acm-sans);
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   font-weight: 500;
   line-height: 1.38;
   white-space: normal;
   text-align: left;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.30);
+  box-shadow: var(--acm-shadow);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -441,7 +453,7 @@ export function getSharedOverlayCoreCss(): string {
   transition: opacity 120ms var(--acm-ease);
 }
 
-.acm-pill-badge.acm-has-tip:hover::after,
+:host(:not([data-hide-hover-tips="true"])) .acm-pill-badge.acm-has-tip:hover::after,
 .acm-pill-badge.acm-has-tip:focus-visible::after {
   opacity: 1;
   visibility: visible;
@@ -453,6 +465,21 @@ export function getSharedOverlayCoreCss(): string {
   justify-content: space-between;
   gap: 8px;
   margin-top: 6px;
+}
+
+.acm-compact-row[data-compact-state] {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.acm-compact-row .acm-compact-badge {
+  max-width: 100%;
+  min-width: 0;
+  margin-inline-start: auto;
+  border-radius: 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 
 .acm-swarm-sec {
@@ -512,7 +539,7 @@ export function getSharedOverlayCoreCss(): string {
 }
 
 .acm-swarm-row.is-clickable:focus-visible {
-  outline: 2px solid var(--acm-accent);
+  outline: 2px solid var(--ed-focus);
   outline-offset: 1px;
 }
 
@@ -635,10 +662,13 @@ export function getSharedOverlayCoreCss(): string {
     background: Highlight !important;
     forced-color-adjust: none;
   }
+  .acm-ring-quota-arc,
+  .acm-ring-seg,
   .acm-ring-arc,
   .acm-mini-arc {
     stroke: Highlight !important;
   }
+  .acm-ring-quota-track,
   .acm-ring-track,
   .acm-mini-track {
     stroke: CanvasText !important;
@@ -659,7 +689,7 @@ export function getSharedOverlayCoreCss(): string {
 }
 
 /**
- * Shadow DOM stylesheet for the Composer Context Ring and frosted-glass hover/pinned popover.
+ * Shadow DOM stylesheet for the Composer Context Ring and hover/pinned popover.
  */
 export function getComposerOverlayCss(): string {
     return `${getSharedOverlayThemeCss()}
@@ -686,7 +716,8 @@ export function getComposerOverlayCss(): string {
   padding: 0;
   border-radius: 9999px;
   border: 1px solid transparent;
-  background: transparent;
+  background: var(--acm-surface);
+  font-family: var(--acm-sans);
   color: var(--acm-ink);
   cursor: pointer;
   transition: background 150ms var(--acm-ease), border-color 150ms var(--acm-ease);
@@ -703,7 +734,7 @@ export function getComposerOverlayCss(): string {
 }
 
 .acm-ring-trigger:focus-visible {
-  outline: 2px solid var(--acm-accent);
+  outline: 2px solid var(--ed-focus);
   outline-offset: 2px;
 }
 
@@ -718,14 +749,13 @@ export function getComposerOverlayCss(): string {
   fill: none;
   stroke: var(--acm-track);
   stroke-width: 1.3;
-  opacity: 0.78;
 }
 
 .acm-ring-quota-arc {
   fill: none;
-  stroke: var(--ed-chrome-fill);
+  stroke: var(--quota-color);
   stroke-width: 1.3;
-  stroke-linecap: round;
+  stroke-linecap: butt;
   transition: stroke-dashoffset 220ms var(--acm-ease), stroke 180ms var(--acm-ease);
 }
 
@@ -740,9 +770,9 @@ export function getComposerOverlayCss(): string {
 
 .acm-ring-arc {
   fill: none;
-  stroke: var(--ed-chrome-fill);
+  stroke: var(--ed-meter);
   stroke-width: 2.2;
-  stroke-linecap: round;
+  stroke-linecap: butt;
   transition: stroke-dashoffset 220ms var(--acm-ease), stroke 180ms var(--acm-ease);
 }
 
@@ -794,8 +824,6 @@ export function getComposerOverlayCss(): string {
   border-radius: 12px;
   border: 1px solid var(--acm-border-strong);
   background: var(--acm-surface);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
-  backdrop-filter: blur(18px) saturate(150%);
   box-shadow: var(--acm-shadow);
   color: var(--acm-ink);
   display: none;
@@ -805,6 +833,13 @@ export function getComposerOverlayCss(): string {
   display: block;
 }
 
+.acm-pop-header, .acm-pop-header-right, .acm-actions, .acm-kv {
+  flex-wrap: wrap;
+}
+.acm-kv .acm-v, .acm-kv .acm-k {
+  white-space: normal;
+  max-width: 100%;
+}
 .acm-pop-header {
   display: flex;
   align-items: center;
@@ -822,6 +857,7 @@ export function getComposerOverlayCss(): string {
 
 .acm-pop-header-right {
   display: flex;
+  margin-left: auto;
   align-items: center;
   gap: 6px;
 }
@@ -843,10 +879,16 @@ export function getComposerOverlayCss(): string {
   white-space: nowrap;
 }
 
+.acm-ring-key {
+  white-space: pre-line;
+  font-size: var(--acm-fs-base);
+  color: var(--acm-ink-secondary);
+  margin-bottom: 9px;
+}
 .acm-pct-hero {
-  font-size: 13px;
+  font-size: var(--acm-fs-hero);
   font-weight: 700;
-  color: var(--acm-ink);
+  color: var(--ed-accent);
   flex-shrink: 0;
 }
 
@@ -864,8 +906,8 @@ export function getComposerOverlayCss(): string {
 
 .acm-meter-fill {
   height: 100%;
-  border-radius: 9999px;
-  background: var(--acm-accent);
+  border-radius: 2px;
+  background: var(--ed-meter);
   transition: width 220ms var(--acm-ease), background 180ms var(--acm-ease);
 }
 
@@ -905,7 +947,7 @@ export function getComposerOverlayCss(): string {
 }
 
 .acm-watermark-tick:focus-visible {
-  outline: 1.5px solid var(--acm-accent);
+  outline: 1.5px solid var(--ed-focus);
   outline-offset: 1px;
   border-radius: 3px;
 }
@@ -924,12 +966,12 @@ export function getComposerOverlayCss(): string {
   background: var(--acm-surface-solid);
   color: var(--acm-ink);
   font-family: var(--acm-sans);
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   font-weight: 550;
   line-height: 1.3;
   white-space: normal;
   text-align: left;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--acm-shadow);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -949,7 +991,7 @@ export function getComposerOverlayCss(): string {
   transform: none;
 }
 
-.acm-watermark-tick:hover::after,
+:host(:not([data-hide-hover-tips="true"])) .acm-watermark-tick:hover::after,
 .acm-watermark-tick:focus-visible::after {
   opacity: 1;
   visibility: visible;
@@ -960,7 +1002,7 @@ export function getComposerOverlayCss(): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   color: var(--acm-ink-muted);
   margin-bottom: 10px;
 }
@@ -972,7 +1014,7 @@ export function getComposerOverlayCss(): string {
 }
 
 .acm-section-label {
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   font-weight: 600;
   color: var(--acm-ink-muted);
   margin-bottom: 5px;
@@ -1031,7 +1073,7 @@ export function getComposerOverlayCss(): string {
 }
 
 .acm-summary-text {
-  font-size: 11px;
+  font-size: var(--acm-fs-pill);
   font-weight: 550;
   color: var(--acm-ink-secondary);
   overflow: hidden;
@@ -1041,6 +1083,11 @@ export function getComposerOverlayCss(): string {
 
 .acm-actions {
   display: flex;
+  position: sticky;
+  bottom: -12px;
+  padding-block: 5px 8px;
+  z-index: 3;
+  background: var(--acm-surface);
   align-items: center;
   gap: 6px;
   margin-top: 9px;
@@ -1117,6 +1164,8 @@ export function getTopBarOverlayCss(): string {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+  min-width: 0;
+  max-width: min(100%, calc(100vw - 20px));
   gap: 5px;
   -webkit-app-region: no-drag;
   position: relative;
@@ -1137,13 +1186,12 @@ export function getTopBarOverlayCss(): string {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
+  min-width: 0;
   gap: 4px;
   padding: 2px 4px;
   border-radius: 8px;
   border: 1px solid var(--acm-border);
   background: var(--acm-surface);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
   -webkit-app-region: no-drag;
 }
 
@@ -1165,6 +1213,30 @@ export function getTopBarOverlayCss(): string {
   transition: background 140ms var(--acm-ease), border-color 140ms var(--acm-ease);
 }
 
+.acm-bar-pill[data-view="quota"] { min-width: 0; }
+.acm-bar-pill[data-view="quota"] span:first-of-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 4ch;
+}
+.acm-bar-cluster.is-narrow [data-view="quota"] .acm-bar-tag { display: none; }
+:host([data-density="detailed"]) .is-roomy [data-caption]::after,
+:host([data-density="detailed"]) .is-narrow [data-brief]::after {
+  content: attr(data-caption);
+  font-weight: 500;
+  color: var(--acm-ink-secondary);
+}
+:host([data-density="detailed"]) .is-narrow [data-brief]::after {
+  content: attr(data-brief);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.acm-bar-pill + .acm-bar-pill:not(:hover):not(.is-active) {
+  border-inline-start: 1px solid var(--acm-border);
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+
 .acm-bar-pill:hover {
   background: var(--acm-hover);
   border-color: var(--acm-border-strong);
@@ -1176,7 +1248,7 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-bar-pill:focus-visible {
-  outline: 2px solid var(--acm-accent);
+  outline: 2px solid var(--ed-focus);
   outline-offset: 1px;
 }
 
@@ -1185,9 +1257,12 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-bar-tag {
-  font-size: 10px;
+  font-size: var(--acm-fs-pill);
   font-weight: 500;
-  color: var(--acm-ink-muted);
+  color: var(--acm-ink-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .acm-bar-pill.is-warn {
@@ -1214,13 +1289,13 @@ export function getTopBarOverlayCss(): string {
 
 .acm-mini-arc {
   fill: none;
-  stroke: var(--ed-chrome-fill);
+  stroke: var(--quota-color);
   stroke-width: 2.2;
-  stroke-linecap: round;
+  stroke-linecap: butt;
   transition: stroke-dashoffset 220ms var(--acm-ease), stroke 180ms var(--acm-ease);
 }
 
-.acm-mini-arc.is-accent { stroke: var(--ed-chrome-fill); }
+[data-view="context"] .acm-mini-arc:not(.is-warn):not(.is-danger) { stroke: var(--ed-meter); }
 .acm-mini-arc.is-warn { stroke: var(--ed-warn); }
 .acm-mini-arc.is-danger { stroke: var(--ed-danger); }
 
@@ -1275,8 +1350,6 @@ export function getTopBarOverlayCss(): string {
   border-radius: 10px;
   border: 1px solid var(--acm-border-strong);
   background: var(--acm-surface);
-  -webkit-backdrop-filter: blur(16px) saturate(150%);
-  backdrop-filter: blur(16px) saturate(150%);
   box-shadow: var(--acm-shadow);
   display: none;
 }
@@ -1298,7 +1371,7 @@ export function getTopBarOverlayCss(): string {
   border: 1px solid transparent;
   background: transparent;
   font-family: var(--acm-sans);
-  font-size: 11px;
+  font-size: var(--acm-fs-pill);
   color: var(--acm-ink-secondary);
   text-align: left;
   cursor: pointer;
@@ -1312,7 +1385,7 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-overflow-row:focus-visible {
-  outline: 2px solid var(--acm-accent);
+  outline: 2px solid var(--ed-focus);
   outline-offset: 1px;
 }
 
@@ -1334,8 +1407,6 @@ export function getTopBarOverlayCss(): string {
   border-radius: 12px;
   border: 1px solid var(--acm-border-strong);
   background: var(--acm-surface);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
-  backdrop-filter: blur(18px) saturate(150%);
   box-shadow: var(--acm-shadow);
   color: var(--acm-ink);
   display: none;
@@ -1367,6 +1438,7 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-head-actions {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -1388,19 +1460,20 @@ export function getTopBarOverlayCss(): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 24px;
-  padding: 0 5px;
+  min-height: 26px;
+  padding: 3px 0;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--acm-ink-secondary);
   font-family: var(--acm-sans);
-  font-size: 11px;
+  font-size: clamp(11px, 3.3vw, var(--acm-fs-pill));
   font-weight: 550;
   cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  word-break: keep-all;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
   transition: background 140ms var(--acm-ease), border-color 140ms var(--acm-ease), color 140ms var(--acm-ease);
 }
 
@@ -1410,14 +1483,14 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-tab.is-active {
-  background: var(--acm-surface-solid);
-  border-color: var(--acm-border-strong);
-  color: var(--acm-ink);
+  background: var(--acm-accent-tint);
+  border-bottom: 2px solid var(--acm-accent);
+  color: var(--acm-accent);
   font-weight: 650;
 }
 
 .acm-qp-tab:focus-visible {
-  outline: 2px solid var(--acm-accent);
+  outline: 2px solid var(--ed-focus);
   outline-offset: 1px;
 }
 
@@ -1430,8 +1503,24 @@ export function getTopBarOverlayCss(): string {
   margin-top: 11px;
 }
 
+.acm-qp-section + .acm-qp-section, .acm-pool-card + .acm-pool-card {
+  padding-top: 10px;
+  border-top: 1px solid var(--acm-border);
+}
+
+.acm-qp-head, .acm-qp-session-model, .acm-qp-bar-meta, .acm-pool-top, .acm-pool-right,
+.acm-meter-caption, .acm-qp-kv-row, .acm-qp-head-actions, .acm-qp-hero-metric-row {
+  flex-wrap: wrap;
+}
+.acm-pool-right, .acm-qp-head-actions, .acm-qp-bar-meta .acm-v, .acm-qp-kv-row .acm-v {
+  max-width: 100%;
+  white-space: normal;
+}
+.acm-qp-bar-meta .acm-k { white-space: normal; }
+.acm-qp-bar-row + .acm-qp-bar-row { margin-top: 4px; }
+
 .acm-qp-section-title {
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   font-weight: 600;
   color: var(--acm-ink-muted);
   margin-bottom: 7px;
@@ -1463,10 +1552,6 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-hero-card {
-  padding: 11px 12px;
-  border-radius: 9px;
-  background: var(--acm-well);
-  border: 1px solid var(--acm-border);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1510,7 +1595,7 @@ export function getTopBarOverlayCss(): string {
 .acm-qp-hero-value.is-danger { color: var(--acm-danger); }
 
 .acm-qp-hero-unit {
-  font-size: 11px;
+  font-size: var(--acm-fs-pill);
   font-weight: 550;
   color: var(--acm-ink-muted);
   margin-left: 5px;
@@ -1521,7 +1606,7 @@ export function getTopBarOverlayCss(): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   color: var(--acm-ink-muted);
 }
 
@@ -1535,8 +1620,8 @@ export function getTopBarOverlayCss(): string {
 
 .acm-qp-meter-fill {
   height: 100%;
-  border-radius: 9999px;
-  background: var(--acm-accent);
+  border-radius: 2px;
+  background: var(--ed-meter);
   transition: width 220ms var(--acm-ease), background 180ms var(--acm-ease);
 }
 
@@ -1576,7 +1661,7 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-watermark-tick:focus-visible {
-  outline: 1.5px solid var(--acm-accent);
+  outline: 1.5px solid var(--ed-focus);
   outline-offset: 1px;
   border-radius: 3px;
 }
@@ -1595,12 +1680,12 @@ export function getTopBarOverlayCss(): string {
   background: var(--acm-surface-solid);
   color: var(--acm-ink);
   font-family: var(--acm-sans);
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   font-weight: 550;
   line-height: 1.3;
   white-space: normal;
   text-align: left;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--acm-shadow);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -1620,7 +1705,7 @@ export function getTopBarOverlayCss(): string {
   transform: none;
 }
 
-.acm-qp-watermark-tick:hover::after,
+:host(:not([data-hide-hover-tips="true"])) .acm-qp-watermark-tick:hover::after,
 .acm-qp-watermark-tick:focus-visible::after {
   opacity: 1;
   visibility: visible;
@@ -1633,10 +1718,6 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-stat-card {
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--acm-well);
-  border: 1px solid var(--acm-border);
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1644,7 +1725,7 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-stat-label {
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   color: var(--acm-ink-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1661,7 +1742,7 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-stat-sub {
-  font-size: 10.5px;
+  font-size: var(--acm-fs-pill);
   color: var(--acm-ink-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1669,10 +1750,6 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-kv-card {
-  padding: 4px 11px;
-  border-radius: 9px;
-  background: var(--acm-well);
-  border: 1px solid var(--acm-border);
   display: flex;
   flex-direction: column;
 }
@@ -1701,7 +1778,7 @@ export function getTopBarOverlayCss(): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--acm-fs-pill);
   color: var(--acm-ink);
 }
 
@@ -1722,10 +1799,6 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-qp-session-card {
-  padding: 10px 11px;
-  border-radius: 9px;
-  background: var(--acm-well);
-  border: 1px solid var(--acm-border);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1751,20 +1824,19 @@ export function getTopBarOverlayCss(): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--acm-fs-pill);
 }
 
 .acm-qp-track {
-  height: 5px;
-  border-radius: 9999px;
+  height: 6px;
+  border-radius: 2px;
   background: var(--acm-track);
   overflow: hidden;
 }
 
 .acm-qp-fill {
   height: 100%;
-  border-radius: 9999px;
-  background: var(--acm-good-fill);
+  background: var(--quota-color);
   transition: width 220ms var(--acm-ease);
 }
 
@@ -1778,15 +1850,8 @@ export function getTopBarOverlayCss(): string {
   gap: 8px;
 }
 
-.acm-pool-card {
-  padding: 9px 11px;
-  border-radius: 9px;
-  background: var(--acm-well);
-  border: 1px solid var(--acm-border);
-}
-
-.acm-pool-card.is-current {
-  border-color: var(--acm-accent-border);
+.acm-pool-card.is-current .acm-pool-name {
+  color: var(--acm-accent);
 }
 
 .acm-pool-top {
@@ -1840,7 +1905,7 @@ export function getTopBarOverlayCss(): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--acm-fs-pill);
   color: var(--acm-ink-muted);
 }
 
@@ -1932,6 +1997,25 @@ export function buildOverlayBootstrapScript(config: CdpOverlayBootstrapConfig = 
 
 export interface OverlayUpdateScriptOptions {
     expectedBuildId?: string;
+}
+
+export interface OverlayActionReceiptScriptOptions {
+    globalKey?: string;
+}
+
+/** Deliver a binding receipt to the current overlay, without evaluating page-supplied code. */
+export function buildOverlayActionReceiptScript(
+    receipt: CdpOverlayActionReceipt,
+    options: OverlayActionReceiptScriptOptions = {},
+): string {
+    return `(function() {
+  var rt = window[${safeJsonForScript(options.globalKey || CDP_RUNTIME_GLOBAL_KEY)}];
+  var delivered = false;
+  if (rt && typeof rt.deliverActionResult === 'function') {
+    try { delivered = Boolean(rt.deliverActionResult(${safeJsonForScript(receipt)})); } catch (_e) {}
+  }
+  return { ok: delivered, origin: window.location && window.location.origin || '' };
+})();`;
 }
 
 /**

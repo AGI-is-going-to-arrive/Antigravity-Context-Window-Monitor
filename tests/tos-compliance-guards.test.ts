@@ -5,7 +5,7 @@
  * Implements all 7 mandatory runtime + negative-control verification suites plus consolidated
  * unique projection edge cases (`compound supportedMimeTypes`, `null accountBillingDays`,
  * `backup consent stripping`):
- *   1. `TOS-05(a)+(b)` & `TOS-09(d)`: 2-method positive CDP allowlist (`ECDPFORBIDDENMETHOD`),
+ *   1. `TOS-05(a)+(b)` & `TOS-09(d)`: 5-method positive CDP allowlist (`ECDPFORBIDDENMETHOD`),
  *      AST/compiled-bundle scan of `cdp-overlay-main.ts`, default-off overlays, and backup consent-key stripping.
  *   2. `TOS-06` + `TOS-12` + Projection Edge Cases: Canary secret/prompt/email zero-persistence across
  *      `state-v1.json`, `telemetry-v2/**`, and gunzipped `v1-rollback.json.gz` (zero `v2StorageMeta.owners`
@@ -180,11 +180,13 @@ describe('Antigravity ToS Clause 6, Account Safety & Privacy Compliance Guards (
         }
     });
 
-    // ── 1. TOS-05(a)+(b) & TOS-09(d): CDP 2-Method Allowlist, Bundle Scan & Consent Strip ──
-    describe('1. TOS-05(a)+(b) & TOS-09(d): Positive 2-method CDP allowlist, bundle scan & consent stripping', () => {
+    // ── 1. TOS-05(a)+(b) & TOS-09(d): CDP Allowlist, Bundle Scan & Consent Strip ──
+    describe('1. TOS-05(a)+(b) & TOS-09(d): Positive 5-method CDP allowlist, bundle scan & consent stripping', () => {
+        const permitted = ['Page.enable', 'Page.getFrameTree', 'Runtime.addBinding', 'Runtime.enable', 'Runtime.evaluate'];
+
         it('rejects all non-allowlisted CDP methods with ECDPFORBIDDENMETHOD before frame serialization', async () => {
             expect(injector.ALLOWED_CDP_METHODS).toBeInstanceOf(Set);
-            expect([...injector.ALLOWED_CDP_METHODS].sort()).toEqual(['Page.enable', 'Runtime.evaluate']);
+            expect([...injector.ALLOWED_CDP_METHODS].sort()).toEqual(permitted);
             expect(injector.isLoopbackUrl('http://127.0.0.1:45123')).toBe(true);
             expect(injector.isLoopbackUrl('https://evil.example/cdp')).toBe(false);
 
@@ -197,11 +199,42 @@ describe('Antigravity ToS Clause 6, Account Safety & Privacy Compliance Guards (
                 'Input.insertText',
                 'Page.captureScreenshot',
                 'Target.createTarget',
+                'Runtime.callFunctionOn',
+                'Runtime.removeBinding',
+                'Page.addScriptToEvaluateOnNewDocument',
             ];
             for (const method of forbiddenCdpMethods) {
                 await expect(
                     Promise.resolve().then(() => unopened.send(method)),
                 ).rejects.toMatchObject({ code: 'ECDPFORBIDDENMETHOD' });
+            }
+        });
+
+        it('limits CDP setup to empty parameters and the single fixed overlay binding', () => {
+            const client = Object.create(injector.CdpWebSocketClient.prototype) as injector.CdpWebSocketClient;
+            const denied = expect.objectContaining({ code: 'ECDPFORBIDDENMETHOD' });
+            for (const method of ['Page.enable', 'Page.getFrameTree', 'Runtime.enable']) {
+                expect(() => client.send(method, { extra: true })).toThrow(denied);
+            }
+            for (const params of [
+                {}, { name: 'anotherBinding' }, { name: '__acmOverlayActionV1', executionContextId: 1 },
+                { name: '__acmOverlayActionV1', executionContextName: 'world' },
+                Object.defineProperty({}, 'name', { get() { throw new Error('unexpected accessor'); } }),
+            ]) {
+                expect(() => client.send('Runtime.addBinding', params)).toThrow(denied);
+            }
+            expect(() => client.send('Runtime.evaluate', { expression: '1 + 1' })).toThrow(denied);
+        });
+
+        it('requires exactly the five overlay CDP methods in the gate, including indirect Set declarations', () => {
+            const audit = (methods: string[]) => auditSourceText('src/app/cdp-injector.ts',
+                `const overlayMethods = new Set(${JSON.stringify(methods)}); export const ALLOWED_CDP_METHODS = new Set(overlayMethods);`);
+            expect(audit(permitted)).toEqual([]);
+            expect(audit([...permitted, 'Runtime.callFunctionOn'])).toContainEqual(expect.stringContaining('TOS-05'));
+            for (const method of permitted) {
+                const incomplete = permitted.filter(item => item !== method);
+                expect(audit(incomplete)).toContainEqual(expect.stringContaining('TOS-05'));
+                expect(audit([...incomplete, 'Runtime.callFunctionOn'])).toContainEqual(expect.stringContaining('TOS-05'));
             }
         });
 

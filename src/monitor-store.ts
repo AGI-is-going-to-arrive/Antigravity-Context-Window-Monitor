@@ -271,7 +271,7 @@ function sameGMConversationSnapshot(prev: GMConversationData, next: GMConversati
         const latestModel = latestCall?.responseModel || latestCall?.modelDisplay || latestCall?.model || '';
         return [
             conversation.cascadeId,
-            conversation.title,
+            conversation.trajectoryId,
             conversation.totalSteps,
             conversation.coveredSteps,
             conversation.coverageRate,
@@ -362,6 +362,8 @@ export class MonitorStore {
             const prev = this._snapshots.get(usage.cascadeId);
             const next = { ...usage };
             if (prev && sameUsageSnapshot(prev, next)) {
+                // A rename is a live display change only. Never flush telemetry for it.
+                if (prev.title !== next.title) { this._snapshots.set(usage.cascadeId, next); }
                 continue;
             }
             this._snapshots.set(usage.cascadeId, next);
@@ -383,6 +385,9 @@ export class MonitorStore {
         for (const conversation of conversations) {
             const prev = this._gmConversations.get(conversation.cascadeId);
             if (prev && sameGMConversationSnapshot(prev, conversation)) {
+                if (prev.title !== conversation.title) {
+                    this._gmConversations.set(conversation.cascadeId, { ...prev, title: conversation.title });
+                }
                 continue;
             }
             this._gmConversations.set(conversation.cascadeId, conversation);
@@ -448,7 +453,7 @@ export class MonitorStore {
 
         const snapshots: Record<string, ContextUsage> = {};
         for (const [cascadeId, usage] of this._snapshots) {
-            snapshots[cascadeId] = usage;
+            snapshots[cascadeId] = { ...usage, title: '' };
         }
         const gmConversations: Record<string, GMConversationData> = {};
         for (const [cascadeId, conversation] of this._gmConversations) {

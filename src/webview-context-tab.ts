@@ -1,43 +1,35 @@
-/**
- * Tab 4 `Context` Content Builder, Exact-400 Hamilton Waffle Allocator (`D16`),
- * 2-Level `share^0.35` Squarified Treemap Layout, 4-Facet Session Health Ring,
- * `compactionLimit`-Anchored Space-Saving Simulator, and `ctxtext` Drawer 3 Builder.
- *
- * Pure TypeScript module (zero DOM globals — compiles cleanly under both
- * `tsconfig.json` and `tsconfig.client.json`).
- */
-
+/** Context window, request history and the current attribution snapshot. */
 import {
     PARTITION_VISUAL_META,
-    PARTITION_VISUAL_ORDER,
+    TOOL_CATEGORY_PATTERN_IDS,
     renderPatternOverlaySvgHtml,
-    renderPatternSwatchSvgHtml,
     type AcmPatternId,
     type ContextPartitionVisualKey,
 } from './core/svg-print-patterns';
-import {
-    formatCurrencyAmount,
-    type CurrencyInput,
-} from './core/currency';
-import {
-    formatNumber,
-    getCopyRegister,
-    renderDualLayerHelpButtonHtml,
-    renderTakeawayBannerHtml,
-    tBi,
-    tReg,
-    tRegHtml,
-    type CopyRegister,
-} from './i18n-core';
-import { ICON } from './webview-icons';
+import type { CurrencyInput } from './core/currency';
+import type { DisplayIdentity, DisplayPolicy } from './core/display-identity';
+import type { PublishedMonitorObservation } from './core/context-display';
+import { formatNumber, getCopyRegister, tBi, tRegHtml, type CopyRegister } from './i18n-core';
 import { esc, tBiHtml } from './webview-helpers';
+import { contextPoints, displayCount, recentCache, renderHistory } from './webview-context-history';
+import type { RequestLedgerRow } from './webview-requests-tab';
+import { stableSession } from './webview-sessions-data';
+export { getContextTabStyles } from './webview-context-styles';
 
 /** Structural adapter for v1.17.5 `ContextBreakdownSnapshot` (keeps client bundle isolated from `tracker.ts`). */
 export interface LegacyContextBreakdownLike {
     readonly usedTokens: number;
     readonly effectiveBudgetTokens: number;
     readonly nativeLimitTokens: number;
+    readonly measurementState?: string;
+    readonly attributionSource?: string;
+    readonly compactionCheckpoints?: readonly {
+        readonly beforeTokens: number;
+        readonly afterTokens: number;
+        readonly stepIndex: number;
+    }[];
     readonly segments: ReadonlyArray<{
+        readonly topItems?: LegacyContextBreakdownLike['largestItems'];
         readonly key: string;
         readonly tokens: number;
     }>;
@@ -73,7 +65,7 @@ export function safeClampTokens(value: unknown): number {
 function fmtCompactTok(n: number): string {
     const v = safeClampTokens(n);
     if (v >= 1_000_000) {
-        return `${(v / 1_000_000).toFixed(v % 1_000_000 === 0 ? 0 : 2).replace(/\.?0+$/, '')}M`;
+        return `${(v / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
     }
     if (v >= 1_000) {
         return `${(v / 1_000).toFixed(v >= 100_000 ? 0 : 1).replace(/\.0$/, '')}K`;
@@ -98,238 +90,91 @@ function fmtDiskKb(bytes: number | null | undefined): string {
     return `${kb.toFixed(1)} KB`;
 }
 
-/** Maps legacy v1 9-category keys or v2 7+1 keys into canonical `ContentPartitionKey`. */
-export function mapCategoryToPartitionKey(rawKey: string): ContentPartitionKey {
-    switch (rawKey) {
-        case 'chat':
-        case 'user':
-        case 'assistant':
-            return 'chat';
-        case 'skills':
-            return 'skills';
-        case 'rules':
-        case 'rules_skills':
-            return 'rules';
-        case 'tool_results':
-        case 'tools':
-            return 'tool_results';
-        case 'tool_calls':
-        case 'subagents':
-        case 'media':
-        case 'other':
-            return 'tool_calls';
-        case 'thinking':
-            return 'thinking';
-        case 'system':
-        case 'plugins_mcp':
-        default:
-            return 'system';
-    }
+/** Retain the native keys. The seven-slot inline widget cannot express the full breakdown. */
+export function mapCategoryToPartitionKey(rawKey: string) {
+    if (Object.hasOwn(sourceLabels, rawKey)) { return rawKey as keyof typeof sourceLabels; }
+    if (CONTENT_PARTITION_ORDER.includes(rawKey as ContentPartitionKey)) { return rawKey as ContentPartitionKey; }
+    if (rawKey === 'assistant') { return 'assistant_thinking'; }
+    return rawKey === 'media' ? 'media_files' : 'other';
 }
-
-// ─── D16 Exact-400 Hamilton Waffle Allocator ─────────────────────────────────
 
 export interface WafflePartitionInput {
     readonly key: string;
     readonly tokens: number;
 }
 
-export interface Waffle400Allocation {
+type CellKey = ContextPartitionVisualKey | keyof typeof sourceLabels;
+type Totals = Record<ContextPartitionVisualKey, number> & Partial<Record<CellKey, number>>;
+
+export interface Waffle400Allocation<K extends CellKey = CellKey> {
     readonly totalCells: 400;
     readonly usedTokens: number;
     readonly limitTokens: number;
     readonly freeTokens: number;
     readonly isOverflow: boolean;
-    readonly reconciledTokens: Readonly<Record<ContextPartitionVisualKey, number>>;
-    readonly counts: Readonly<Record<ContextPartitionVisualKey, number>>;
-    readonly cells: readonly ContextPartitionVisualKey[];
+    /** Original attribution, never scaled to the window or padded with system tokens. */
+    readonly categories: readonly Category[];
+    readonly reconciledTokens: Readonly<Totals>;
+    readonly counts: Readonly<Totals>;
+    readonly cells: readonly K[];
 }
 
-/**
- * Exact-400 Hamilton largest-remainder waffle allocator (`D16`, `CC-40`):
- * - Negative / non-finite `usedTokens` or `limitTokens <= 0` -> `null`.
- * - No-evidence `(empty, null)` -> `null`.
- * - Literal `usedTokens === 0` -> exact `400` `'free'` cells.
- * - Caps EACH merged partition key AND `usedTokens`/`limitTokens` at `SAFE_TOK_CAP = 1e12`.
- * - Reconciles positive residual `usedTokens - sum(7 partitions)` into `'system'`.
- * - On `>= 100%` overflow (`usedTokens >= limitTokens`), sets `freeTokens = 0` (`free` cells = `0`).
- * - Always guarantees `cells.length === 400` and `sum(Object.values(counts)) === 400`.
- */
+type Partitions = readonly WafflePartitionInput[] | Readonly<Partial<Record<string, number>>> | null | undefined;
+
+function collectCategories(raw: Partitions, reg: CopyRegister) {
+    const byKey = new Map<string, Category>();
+    const entries: readonly WafflePartitionInput[] = Array.isArray(raw)
+        ? raw : Object.entries(raw ?? {}).map(([key, tokens]) => ({ key, tokens }));
+    for (const part of entries) {
+        if (!part || !safeClampTokens(part.tokens) || part.key === 'free') { continue; }
+        const c = contextCategory(part.key, reg);
+        c.tokens = safeClampTokens((byKey.get(c.key)?.tokens ?? 0) + part.tokens);
+        byKey.set(c.key, c);
+    }
+    return byKey;
+}
+
+/** A fixed seven-key inline preview still gets only the keys it can render. */
+export function allocateWaffle400<P extends Partitions>(
+    partitions: P, usedTokens: number | null | undefined, limitTokens: number | null | undefined,
+): Waffle400Allocation<keyof P extends ContentPartitionKey ? ContextPartitionVisualKey : CellKey> | null;
 export function allocateWaffle400(
-    partitions: readonly WafflePartitionInput[] | Readonly<Partial<Record<string, number>>> | null | undefined,
+    partitions: Partitions,
     usedTokens: number | null | undefined,
     limitTokens: number | null | undefined,
 ): Waffle400Allocation | null {
-    if (
-        usedTokens === null ||
-        usedTokens === undefined ||
-        typeof usedTokens !== 'number' ||
-        !Number.isFinite(usedTokens) ||
-        usedTokens < 0
-    ) {
-        return null;
+    if (typeof usedTokens !== 'number' || !Number.isFinite(usedTokens) || usedTokens < 0 ||
+        typeof limitTokens !== 'number' || !Number.isFinite(limitTokens) || limitTokens <= 0) { return null; }
+    const used = safeClampTokens(usedTokens);
+    const limit = Math.max(1, safeClampTokens(limitTokens));
+    const free = Math.max(0, limit - used);
+    const categories = used ? [...collectCategories(partitions, getCopyRegister()).values()] : [];
+    const tokens: Totals = { chat: 0, skills: 0, rules: 0, tool_results: 0, tool_calls: 0, system: 0, thinking: 0, free };
+    // Keep D16's residual convention only for the fixed legacy preview. Native
+    // categories retain their own counters, and unattributed space stays unknown.
+    const residual = categories.some(c => !CONTENT_PARTITION_ORDER.includes(c.key as ContentPartitionKey)) ? 'other' : 'system';
+    const sum = categories.reduce((n, c) => n + c.tokens, 0);
+    let gap = used;
+    for (const c of categories) {
+        const n = sum > used ? Math.floor(c.tokens * (used / sum)) : c.tokens;
+        tokens[c.key] = n;
+        gap -= n;
     }
-    if (
-        limitTokens === null ||
-        limitTokens === undefined ||
-        typeof limitTokens !== 'number' ||
-        !Number.isFinite(limitTokens) ||
-        limitTokens <= 0
-    ) {
-        return null;
+    if (gap) { tokens[residual] = (tokens[residual] ?? 0) + gap; }
+    const order = Object.keys(tokens) as CellKey[];
+    const counts = { ...tokens };
+    const cells: CellKey[] = [];
+    for (const q of allocateCells(order, k => tokens[k] ?? 0, used + free)) {
+        counts[q.key] = q.flo;
+        for (let i = 0; i < q.flo; i++) { cells.push(q.key); }
     }
-
-    const clampedUsed = Math.min(SAFE_TOK_CAP, Math.floor(usedTokens));
-    const clampedLimit = Math.max(1, Math.min(SAFE_TOK_CAP, Math.floor(limitTokens)));
-
-    const merged: Record<ContentPartitionKey, number> = {
-        chat: 0,
-        skills: 0,
-        rules: 0,
-        tool_results: 0,
-        tool_calls: 0,
-        system: 0,
-        thinking: 0,
-    };
-
-    if (Array.isArray(partitions)) {
-        for (const entry of partitions) {
-            if (!entry || typeof entry.key !== 'string' || entry.key === 'free') {
-                continue;
-            }
-            const pk = mapCategoryToPartitionKey(entry.key);
-            merged[pk] = Math.min(SAFE_TOK_CAP, merged[pk] + safeClampTokens(entry.tokens));
-        }
-    } else if (partitions && typeof partitions === 'object') {
-        for (const [k, v] of Object.entries(partitions)) {
-            if (k === 'free') {
-                continue;
-            }
-            const pk = mapCategoryToPartitionKey(k);
-            merged[pk] = Math.min(SAFE_TOK_CAP, merged[pk] + safeClampTokens(v));
-        }
-    }
-
-    // Literal 0-used session -> 400 free cells
-    if (clampedUsed === 0) {
-        const zeroCounts: Record<ContextPartitionVisualKey, number> = {
-            chat: 0,
-            skills: 0,
-            rules: 0,
-            tool_results: 0,
-            tool_calls: 0,
-            system: 0,
-            thinking: 0,
-            free: 400,
-        };
-        const zeroToks: Record<ContextPartitionVisualKey, number> = {
-            ...zeroCounts,
-            free: clampedLimit,
-        };
-        return {
-            totalCells: 400,
-            usedTokens: 0,
-            limitTokens: clampedLimit,
-            freeTokens: clampedLimit,
-            isOverflow: false,
-            reconciledTokens: zeroToks,
-            counts: zeroCounts,
-            cells: new Array<ContextPartitionVisualKey>(400).fill('free'),
-        };
-    }
-
-    let sum7 = 0;
-    for (const k of CONTENT_PARTITION_ORDER) {
-        sum7 += merged[k];
-    }
-
-    if (sum7 < clampedUsed) {
-        merged.system = Math.min(SAFE_TOK_CAP, merged.system + (clampedUsed - sum7));
-        sum7 = CONTENT_PARTITION_ORDER.reduce((acc, k) => acc + merged[k], 0);
-    } else if (sum7 > clampedUsed && sum7 > 0) {
-        const scale = clampedUsed / sum7;
-        let scaledSum = 0;
-        for (const k of CONTENT_PARTITION_ORDER) {
-            merged[k] = Math.floor(merged[k] * scale);
-            scaledSum += merged[k];
-        }
-        if (scaledSum < clampedUsed) {
-            merged.system += clampedUsed - scaledSum;
-        }
-        sum7 = clampedUsed;
-    }
-
-    const isOverflow = clampedUsed > clampedLimit;
-    const freeTokens = clampedUsed >= clampedLimit ? 0 : clampedLimit - clampedUsed;
-    const denom = clampedUsed >= clampedLimit ? sum7 : clampedLimit;
-
-    const reconciledTokens: Record<ContextPartitionVisualKey, number> = {
-        ...merged,
-        free: freeTokens,
-    };
-
-    const rawQuotas = PARTITION_VISUAL_ORDER.map((key, orderIndex) => {
-        const tok = reconciledTokens[key];
-        const exact = denom > 0 && tok > 0 ? (tok / denom) * 400 : 0;
-        const flo = Math.floor(exact);
-        return {
-            key,
-            orderIndex,
-            tok,
-            flo,
-            rem: exact - flo,
-        };
-    });
-
-    let assigned = rawQuotas.reduce((acc, q) => acc + q.flo, 0);
-    let remainingCells = 400 - assigned;
-
-    const byRemainder = [...rawQuotas].sort(
-        (a, b) => b.rem - a.rem || b.tok - a.tok || a.orderIndex - b.orderIndex,
-    );
-    for (let i = 0; i < byRemainder.length && remainingCells > 0; i += 1) {
-        if (byRemainder[i].tok > 0 || i === byRemainder.length - 1) {
-            byRemainder[i].flo += 1;
-            remainingCells -= 1;
-        }
-    }
-    if (remainingCells > 0) {
-        byRemainder[0].flo += remainingCells;
-    }
-
-    const counts = {
-        chat: 0,
-        skills: 0,
-        rules: 0,
-        tool_results: 0,
-        tool_calls: 0,
-        system: 0,
-        thinking: 0,
-        free: 0,
-    } as Record<ContextPartitionVisualKey, number>;
-
-    const cells: ContextPartitionVisualKey[] = [];
-    for (const key of PARTITION_VISUAL_ORDER) {
-        const q = rawQuotas.find((r) => r.key === key)!;
-        counts[key] = q.flo;
-        for (let c = 0; c < q.flo; c += 1) {
-            cells.push(key);
-        }
-    }
-
     return {
-        totalCells: 400,
-        usedTokens: clampedUsed,
-        limitTokens: clampedLimit,
-        freeTokens,
-        isOverflow,
-        reconciledTokens,
-        counts,
-        cells,
+        totalCells: 400, usedTokens: used, limitTokens: limit, freeTokens: free, isOverflow: used > limit,
+        categories, reconciledTokens: tokens, counts, cells,
     };
 }
 
-// ─── 2-Level Perceptual `share^0.35` Squarified Treemap Layout ───────────────
+// ─── 2-Level Squarified Treemap Layout ──────────────────────────────────────
 
 export interface TreemapInputNode {
     readonly id: string;
@@ -374,110 +219,46 @@ export interface TreemapPartitionTile extends TreemapRect {
     readonly children: readonly TreemapChildTile[];
 }
 
-interface WeightedNode<T> {
-    readonly area: number;
-    readonly payload: T;
-}
-
-function worstAspectRatio(rowAreas: readonly number[], shortSide: number): number {
-    if (rowAreas.length === 0 || shortSide <= 0) {
-        return Number.POSITIVE_INFINITY;
-    }
-    let sum = 0;
-    let minA = Number.POSITIVE_INFINITY;
-    let maxA = 0;
-    for (const a of rowAreas) {
-        sum += a;
-        if (a < minA) {
-            minA = a;
+/** Largest first. Extend each strip while doing so improves its worst aspect ratio. */
+function squarifyBoxes<T extends { readonly tokens: number }>(nodes: readonly T[], bounds: TreemapRect) {
+    const ordered = nodes.filter(n => Number.isFinite(n.tokens) && n.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+    const out: Array<{ rect: TreemapRect; payload: T }> = [];
+    let { x, y, w, h } = bounds;
+    if (!ordered.length) { return out; }
+    const unit = w * h / ordered.reduce((n, c) => n + c.tokens, 0);
+    for (let i = 0; i < ordered.length && w > 0 && h > 0;) {
+        const side = Math.min(w, h);
+        const largest = ordered[i].tokens * unit;
+        let area = 0;
+        let worst = Infinity;
+        let end = i;
+        for (; end < ordered.length; end++) {
+            const smallest = ordered[end].tokens * unit;
+            const square = ((area + smallest) / side) ** 2;
+            const ratio = Math.max(largest / square, square / smallest);
+            if (ratio > worst) { break; }
+            worst = ratio;
+            area += smallest;
         }
-        if (a > maxA) {
-            maxA = a;
+        const thickness = area / side;
+        const across = w >= h;
+        let offset = 0;
+        for (; i < end; i++) {
+            const payload = ordered[i];
+            const size = payload.tokens * unit / thickness;
+            const rect = across ? { x, y: y + offset, w: thickness, h: size }
+                : { x: x + offset, y, w: size, h: thickness };
+            out.push({ rect, payload });
+            offset += size;
         }
-    }
-    if (sum <= 0 || minA <= 0) {
-        return Number.POSITIVE_INFINITY;
-    }
-    const s2 = sum * sum;
-    const w2 = shortSide * shortSide;
-    return Math.max((w2 * maxA) / s2, s2 / (w2 * minA));
-}
-
-function squarifyBoxes<T>(
-    nodes: readonly WeightedNode<T>[],
-    bounds: TreemapRect,
-): ReadonlyArray<{ readonly rect: TreemapRect; readonly payload: T }> {
-    const positive = nodes.filter((n) => n.area > 0);
-    if (positive.length === 0 || bounds.w <= 0 || bounds.h <= 0) {
-        return [];
-    }
-    const totalWeight = positive.reduce((s, n) => s + n.area, 0);
-    const totalArea = bounds.w * bounds.h;
-    const scaled = positive
-        .map((n) => ({
-            area: (n.area / totalWeight) * totalArea,
-            payload: n.payload,
-        }))
-        .sort((a, b) => b.area - a.area);
-
-    const out: Array<{ readonly rect: TreemapRect; readonly payload: T }> = [];
-    let rect = { ...bounds };
-    let row: Array<{ readonly area: number; readonly payload: T }> = [];
-
-    const layoutRow = (currentRow: ReadonlyArray<{ readonly area: number; readonly payload: T }>): void => {
-        const rowArea = currentRow.reduce((s, item) => s + item.area, 0);
-        const horizontalSplit = rect.w >= rect.h;
-        if (horizontalSplit) {
-            const stripW = rect.h > 0 ? rowArea / rect.h : 0;
-            let cursorY = rect.y;
-            for (const item of currentRow) {
-                const itemH = stripW > 0 ? item.area / stripW : 0;
-                out.push({
-                    rect: { x: rect.x, y: cursorY, w: stripW, h: itemH },
-                    payload: item.payload,
-                });
-                cursorY += itemH;
-            }
-            rect = { x: rect.x + stripW, y: rect.y, w: Math.max(0, rect.w - stripW), h: rect.h };
-        } else {
-            const stripH = rect.w > 0 ? rowArea / rect.w : 0;
-            let cursorX = rect.x;
-            for (const item of currentRow) {
-                const itemW = stripH > 0 ? item.area / stripH : 0;
-                out.push({
-                    rect: { x: cursorX, y: rect.y, w: itemW, h: stripH },
-                    payload: item.payload,
-                });
-                cursorX += itemW;
-            }
-            rect = { x: rect.x, y: rect.y + stripH, w: rect.w, h: Math.max(0, rect.h - stripH) };
-        }
-    };
-
-    for (const item of scaled) {
-        const shortSide = Math.min(rect.w, rect.h);
-        if (row.length === 0) {
-            row.push(item);
-            continue;
-        }
-        const currentAreas = row.map((r) => r.area);
-        const nextAreas = [...currentAreas, item.area];
-        if (worstAspectRatio(nextAreas, shortSide) <= worstAspectRatio(currentAreas, shortSide)) {
-            row.push(item);
-        } else {
-            layoutRow(row);
-            row = [item];
-        }
-    }
-    if (row.length > 0) {
-        layoutRow(row);
+        if (across) { x += thickness; w -= thickness; }
+        else { y += thickness; h -= thickness; }
     }
     return out;
 }
 
 /**
- * Computes the 2-level perceptual `min(1, share)^0.35` Squarified Treemap layout
- * (`CC-40`, `ARCHITECTURE_DEV_SPEC.md` §6.4).
+ * Both levels use token counts as linear area weights.
  * When `usedTokens >= limitTokens` (`>= 100%` overflow), `free` slice is `0`.
  */
 export function squarifyLayout(
@@ -489,8 +270,6 @@ export function squarifyLayout(
     const safeUsed = safeClampTokens(usedTokens);
     const safeLimit = Math.max(1, safeClampTokens(limitTokens));
     const isOverflowOrFull = safeUsed >= safeLimit;
-    const denom = isOverflowOrFull ? Math.max(1, safeUsed) : safeLimit;
-
     const filtered = nodes.filter(
         (n) => n.tokens > 0 && !(isOverflowOrFull && n.partitionKey === 'free'),
     );
@@ -498,14 +277,7 @@ export function squarifyLayout(
         return [];
     }
 
-    const weighted: WeightedNode<TreemapInputNode>[] = filtered.map((n) => {
-        const share = Math.min(1, Math.max(0, n.tokens / denom));
-        // Perceptual easing min(1, share)^0.35 keeps tiny Rules/Skills slices clickable
-        const easedWeight = Math.pow(share, 0.35);
-        return { area: Math.max(0.0001, easedWeight), payload: n };
-    });
-
-    const topBoxes = squarifyBoxes(weighted, bounds);
+    const topBoxes = squarifyBoxes(filtered, bounds);
     return topBoxes.map(({ rect, payload }) => {
         const meta = PARTITION_VISUAL_META[payload.partitionKey];
         const shareLimit = (payload.tokens / safeLimit) * 100;
@@ -513,21 +285,10 @@ export function squarifyLayout(
 
         let childTiles: TreemapChildTile[] = [];
         if (payload.children && payload.children.length > 1 && rect.w >= 18 && rect.h >= 22) {
-            const headerOffset = Math.min(8, rect.h * 0.28);
-            const innerBounds: TreemapRect = {
-                x: rect.x + 0.6,
-                y: rect.y + headerOffset,
-                w: Math.max(0, rect.w - 1.2),
-                h: Math.max(0, rect.h - headerOffset - 0.6),
-            };
-            const childWeighted = payload.children
-                .filter((ch) => ch.tokens > 0)
-                .slice(0, 6)
-                .map((ch) => ({
-                    area: Math.pow(Math.min(1, ch.tokens / Math.max(1, payload.tokens)), 0.35),
-                    payload: ch,
-                }));
-            childTiles = squarifyBoxes(childWeighted, innerBounds).map((cb) => ({
+            // A partial child list may cover only its own fraction of the parent.
+            const children = payload.children.filter(c => c.tokens > 0).slice(0, 6);
+            const fraction = Math.min(1, children.reduce((n, c) => n + c.tokens, 0) / payload.tokens);
+            childTiles = squarifyBoxes(children, { ...rect, w: rect.w * fraction }).map((cb) => ({
                 id: cb.payload.id,
                 parentPartition: payload.partitionKey,
                 label: cb.payload.label,
@@ -873,37 +634,38 @@ export {
 
 // ─── Compact 7+1 Partition Bar SVG (shared with Tab 1 Overview) ──────────────
 
+// Keep the same category order and denominator on the Overview strip and ring.
+function orderedParts(categories: readonly Category[]) {
+    return [...categories].sort((a, b) => (a.slot || 10) - (b.slot || 10));
+}
+
+function stripe(id: string) {
+    return `<defs><pattern id="${id}" patternUnits="userSpaceOnUse" width="9" height="9" patternTransform="rotate(30)">
+        <rect width="9" height="9" fill="var(--ed-other)"/><rect width="2" height="9" fill="var(--ed-stripe)"/></pattern></defs>`;
+}
+
+function paint(c: Category, other = 'cx-stripe') {
+    const color = c.slot ? c.color : `url(#${other})`;
+    return `style="--cx-color:${color};--cx-pattern:${c.slot ? 'url(#' + c.pattern + ')' : color}"`;
+}
+
 export function renderPartition7BarSvgHtml(options: {
-    readonly allocation: Waffle400Allocation;
+    readonly allocation?: Waffle400Allocation;
+    readonly partitions?: Partitions;
     readonly a11yPatternOverlay?: boolean;
     readonly heightPx?: number;
 }): string {
-    const { allocation } = options;
-    const usePat = Boolean(options.a11yPatternOverlay);
+    const categories = options.allocation?.categories ?? [...collectCategories(options.partitions, getCopyRegister()).values()];
+    const total = categories.reduce((n, c) => n + c.tokens, 0);
+    if (!total) { return ''; }
     const h = options.heightPx ?? 14;
-    const totalW = 360;
-    const activeKeys = PARTITION_VISUAL_ORDER.filter((k) => allocation.reconciledTokens[k] > 0);
-    if (activeKeys.length === 0) {
-        return '';
-    }
-    const gap = activeKeys.length > 1 ? 1.2 : 0; // >= 1px post-stroke gap!
-    const usableW = Math.max(10, totalW - gap * (activeKeys.length - 1));
-    const denom = activeKeys.reduce((s, k) => s + allocation.reconciledTokens[k], 0) || 1;
-
-    let cursorX = 0;
-    const rects = activeKeys.map((key, idx) => {
-        const meta = PARTITION_VISUAL_META[key];
-        const rawW = (allocation.reconciledTokens[key] / denom) * usableW;
-        const w = idx === activeKeys.length - 1 ? Math.max(1, totalW - cursorX) : Math.max(1.5, rawW);
-        const x = cursorX;
-        cursorX += w + gap;
-        const fill = usePat || key === 'free' ? `url(#${meta.patternId})` : meta.colorVar;
-        const baseBg = `<rect x="${x.toFixed(2)}" y="0" width="${w.toFixed(2)}" height="${h}" fill="var(--ed-surface)"/>`;
-        const fg = `<rect x="${x.toFixed(2)}" y="0" width="${w.toFixed(2)}" height="${h}" fill="${fill}" data-partition-slice="${key}"/>`;
-        return `${baseBg}${fg}`;
+    let x = 0;
+    const rects = orderedParts(categories).map(c => {
+        const start = x;
+        x += c.tokens;
+        return `<rect data-partition-slice="${c.key}" x="${360 * start / total}" width="${360 * c.tokens / total}" height="${h}" ${paint(c, 'cx-strip-stripe')} fill="var(--cx-${options.a11yPatternOverlay ? 'pattern' : 'color'})"/>`;
     });
-
-    return `<svg class="ctx-7bar-svg" viewBox="0 0 ${totalW} ${h}" width="100%" height="${h}" preserveAspectRatio="none" role="img" aria-label="${esc(tBi('7+1 context partition bar', '7+1 空间占用分布条'))}">${rects.join('')}</svg>`;
+    return `<svg class="ctx-7bar-svg" viewBox="0 0 360 ${h}" width="100%" height="${h}" preserveAspectRatio="none" role="img" aria-label="${esc(tBi('Shares of the category total', '各类占分项合计的比例'))}">${stripe('cx-strip-stripe')}${rects.join('')}</svg>`;
 }
 
 // ─── Tab 4 `Context` Full Content Builder ────────────────────────────────────
@@ -919,12 +681,16 @@ export interface ContextExplorerItem {
 }
 
 export interface ContextTabBuildInput {
+    readonly activeIdentity?: DisplayIdentity;
+    readonly requests?: readonly RequestLedgerRow[];
+    readonly observation?: PublishedMonitorObservation | null;
+    readonly displayPolicy?: DisplayPolicy;
     readonly usedTokens: number | null;
     readonly compactionLimitTokens: number | null;
     readonly nativeLimitTokens?: number | null;
     readonly basis?: 'compaction' | 'native';
-    readonly vizMode?: 'map' | 'grid';
-    readonly partitions?: Readonly<Partial<Record<string, number>>> | readonly WafflePartitionInput[] | null;
+    readonly vizMode?: 'ring' | 'map' | 'grid';
+    readonly partitions?: Partitions;
     readonly items?: readonly ContextExplorerItem[];
     /** Optional legacy v1.17.5 `ContextBreakdownSnapshot` auto-adapted if `partitions`/`items` omitted. */
     readonly legacyBreakdown?: LegacyContextBreakdownLike | null;
@@ -939,810 +705,375 @@ export interface ContextTabBuildInput {
     readonly a11yPatternOverlay?: boolean;
     readonly privacyMasked?: boolean;
     readonly copyRegister?: CopyRegister;
-    /** Optional historical turn-`k` inspection badge (`null` = live latest turn). */
+    /** Only selects an observed request, never changes the snapshot. */
     readonly inspectedTurnIndex?: number | null;
 }
 
-function adaptLegacyBreakdown(
-    cb: LegacyContextBreakdownLike | null | undefined,
-    privacyMasked: boolean,
-): {
-    partitions: Record<ContentPartitionKey, number>;
-    items: ContextExplorerItem[];
-} {
-    const partitions: Record<ContentPartitionKey, number> = {
-        chat: 0,
-        skills: 0,
-        rules: 0,
-        tool_results: 0,
-        tool_calls: 0,
-        system: 0,
-        thinking: 0,
-    };
-    const items: ContextExplorerItem[] = [];
-    if (!cb) {
-        return { partitions, items };
-    }
-    for (const seg of cb.segments) {
-        const pk = mapCategoryToPartitionKey(seg.key);
-        partitions[pk] += safeClampTokens(seg.tokens);
-    }
-    const rawItems = cb.largestItems || [];
-    rawItems.forEach((it, idx) => {
-        const pk = mapCategoryToPartitionKey(it.category);
-        items.push({
-            id: `ctx-item-${idx}-${pk}`,
-            title: privacyMasked ? `${tReg('privacy.maskedToken')} #${idx + 1}` : it.title,
-            partitionKey: pk,
-            tokens: safeClampTokens(it.tokens),
-            stepIndex: it.stepIndex ?? null,
-            provenance: 'reconciled_estimate',
-        });
-    });
-    return { partitions, items };
-}
-
-export function buildContextTabContent(input: ContextTabBuildInput): string {
-    const reg: CopyRegister = input.copyRegister ?? getCopyRegister();
-    const masked = Boolean(input.privacyMasked);
-    const usePatterns = Boolean(input.a11yPatternOverlay);
-    const basis = input.basis === 'native' ? 'native' : 'compaction';
-    const vizMode = input.vizMode === 'grid' ? 'grid' : 'map';
-
-    const cb = input.legacyBreakdown;
-    const compactionCap =
-        safeClampTokens(input.compactionLimitTokens) ||
-        safeClampTokens(cb?.effectiveBudgetTokens) ||
-        512_000;
-    const nativeCap =
-        safeClampTokens(input.nativeLimitTokens) ||
-        safeClampTokens(cb?.nativeLimitTokens) ||
-        Math.max(compactionCap, 1_000_000);
-    const activeLimit = basis === 'native' ? nativeCap : compactionCap;
-
-    const rawUsed =
-        input.usedTokens !== undefined ? input.usedTokens : (cb ? cb.usedTokens : null);
-    const adapted = adaptLegacyBreakdown(cb, masked);
-    const partitionsSource = input.partitions ?? adapted.partitions;
-    const waffle = allocateWaffle400(partitionsSource, rawUsed, activeLimit);
-
-    // 0-session / no-evidence empty state
-    if (!waffle) {
-        const emptyHealth = computeContextHealthScore({ hasActiveSession: false });
-        return `<section class="ctx-v2-tab" data-ctx-tab="true" data-ctx-empty="true" aria-labelledby="tab-context-heading">
-            <header class="ctx-v2-header">
-                <h2 id="tab-context-heading" class="ed-pane-title" tabindex="-1">${tRegHtml('nav.context', undefined, reg)}</h2>
-                <span class="ctx-health-empty-chip">${tBiHtml('Health', '健康度')} <strong>${esc(emptyHealth.displayText)}</strong></span>
-            </header>
-            <div class="card empty">
-                <p>${tBiHtml(
-                    'Open an active Antigravity conversation to inspect its 7-category space anatomy and item explorer.',
-                    '打开任意 Antigravity 对话后即可查看 7 类空间构成、方格图与本地条目明细。',
-                )}</p>
-            </div>
-        </section>`;
-    }
-
-    const explorerItems: ContextExplorerItem[] =
-        input.items && input.items.length > 0
-            ? input.items.map((it, idx) => ({
-                  ...it,
-                  title: masked ? `${tReg('privacy.maskedToken', undefined, reg)} #${idx + 1}` : it.title,
-              }))
-            : adapted.items.length > 0
-              ? adapted.items
-              : CONTENT_PARTITION_ORDER.filter((k) => waffle.reconciledTokens[k] > 0).map((k) => ({
-                    id: `partition-root-${k}`,
-                    title:
-                        reg === 'technical'
-                            ? tBi(PARTITION_VISUAL_META[k].techEn, PARTITION_VISUAL_META[k].techZh)
-                            : tBi(PARTITION_VISUAL_META[k].plainEn, PARTITION_VISUAL_META[k].plainZh),
-                    partitionKey: k,
-                    tokens: waffle.reconciledTokens[k],
-                    provenance: 'reconciled_estimate' as const,
-                }));
-
-    const sortedByTokens = [...explorerItems].sort((a, b) => b.tokens - a.tokens);
-    const largestItem = sortedByTokens[0] ?? null;
-
-    const pctOfLimit = (waffle.usedTokens / activeLimit) * 100;
-    const rulesPct = (waffle.reconciledTokens.rules / activeLimit) * 100;
-
-    // 1. Data-Bound Takeaway CTA Banner
-    const takeawayTone: 'normal' | 'warn' | 'danger' =
-        pctOfLimit >= 85 ? 'danger' : pctOfLimit >= 65 ? 'warn' : 'normal';
-    const rulesOverweight = rulesPct >= 25 && (!largestItem || largestItem.partitionKey === 'rules');
-    const takeawaySummaryHtml = largestItem
-        ? tBiHtml(
-              `Used ${fmtCompactTok(waffle.usedTokens)} / ${fmtCompactTok(activeLimit)} (${pctOfLimit.toFixed(1)}%) · Largest item: ${largestItem.title} (${fmtCompactTok(largestItem.tokens)})`,
-              `当前占用 ${fmtCompactTok(waffle.usedTokens)} / ${fmtCompactTok(activeLimit)}（${pctOfLimit.toFixed(1)}%）· 最大占用项：${largestItem.title}（${fmtCompactTok(largestItem.tokens)}）`,
-          )
-        : tBiHtml(
-              `Used ${fmtCompactTok(waffle.usedTokens)} / ${fmtCompactTok(activeLimit)} (${pctOfLimit.toFixed(1)}%)`,
-              `当前占用 ${fmtCompactTok(waffle.usedTokens)} / ${fmtCompactTok(activeLimit)}（${pctOfLimit.toFixed(1)}%）`,
-          );
-    const takeawayHtml = renderTakeawayBannerHtml({
-        tone: takeawayTone,
-        summaryHtml: takeawaySummaryHtml,
-        ctaLabel: rulesOverweight
-            ? tBi('Edit Global Rules →', '编辑全局规则 →')
-            : tReg('ctx.cta.largest', undefined, reg),
-        ctaTargetId: 'ctxLocateLargestBtn',
-        ctaActionAttr: rulesOverweight
-            ? 'data-navigate-tab="global-rules"'
-            : `data-action="inspectContextItem" data-ctx-item-id="${esc(largestItem?.id ?? '')}"`,
-        disabled: !rulesOverweight && !largestItem,
-    });
-
-    // Historical turn-k banner when inspecting a historical turn
-    const turnBannerHtml =
-        typeof input.inspectedTurnIndex === 'number'
-            ? `<div class="overview-d9-banner" data-ctx-historical-turn="${input.inspectedTurnIndex}">
-                <span>${tBiHtml(`Inspecting historical Turn #${input.inspectedTurnIndex}`, `正在查看第 #${input.inspectedTurnIndex} 轮历史快照`)}</span>
-                <button type="button" class="action-btn" data-action="returnToLiveContextTurn">${tBiHtml('← Return to Latest Turn', '← 返回最新轮次')}</button>
-            </div>`
-            : '';
-
-    // 2. Controls Row: Basis (512K <-> 1M) & Viz Mode (Area Map <-> Block Grid) + Overflow Hanko Badge
-    const overflowBadgeHtml = waffle.isOverflow
-        ? `<span class="hanko-alert" data-ctx-overflow="true">${tBiHtml(
-              `Overflow ${pctOfLimit.toFixed(1)}%`,
-              `超出上限 ${pctOfLimit.toFixed(1)}%`,
-          )}</span>`
-        : '';
-
-    const controlsBarHtml = `<div class="ctx-v2-toolbar">
-        <div class="ctx-v2-toolbar-left">
-            <h2 id="tab-context-heading" class="ed-pane-title" tabindex="-1">${tRegHtml('nav.context', undefined, reg)}</h2>
-            ${renderDualLayerHelpButtonHtml('treemap', { instanceKey: 'ctx-head' })}
-            ${overflowBadgeHtml}
-        </div>
-        <div class="ctx-v2-toolbar-right">
-            <span class="ov-seg-switch" role="group" aria-label="${esc(tBi('Capacity basis', '容量基准'))}">
-                <button type="button" class="ov-seg-btn${basis === 'compaction' ? ' is-active' : ''}" data-action="setOverviewSetting" data-setting-key="contextPctBasis" data-setting-value="compaction" aria-pressed="${basis === 'compaction'}">${tRegHtml('ctx.basis.compaction', { cap: fmtCompactTok(compactionCap) }, reg)}</button>
-                <button type="button" class="ov-seg-btn${basis === 'native' ? ' is-active' : ''}" data-action="setOverviewSetting" data-setting-key="contextPctBasis" data-setting-value="native" aria-pressed="${basis === 'native'}">${tRegHtml('ctx.basis.native', { cap: fmtCompactTok(nativeCap) }, reg)}</button>
-            </span>
-            <span class="ov-seg-switch" role="group" aria-label="${esc(tBi('Space chart mode', '空间图表模式'))}">
-                <button type="button" class="ov-seg-btn${vizMode === 'map' ? ' is-active' : ''}" data-action="setContextVizMode" data-ctx-viz-mode="map" aria-pressed="${vizMode === 'map'}">${tRegHtml('ctx.view.map', undefined, reg)}</button>
-                <button type="button" class="ov-seg-btn${vizMode === 'grid' ? ' is-active' : ''}" data-action="setContextVizMode" data-ctx-viz-mode="grid" aria-pressed="${vizMode === 'grid'}">${tRegHtml('ctx.view.grid', undefined, reg)}</button>
-            </span>
-        </div>
-    </div>`;
-
-    // 3. 2-Level Squarified Treemap (non-nested sibling <button>s!) + 360px 2-col [data-compact-tile="1"] cards + 400-cell Hamilton Waffle
-    const treemapNodes: TreemapInputNode[] = PARTITION_VISUAL_ORDER.map((pk) => {
-        const meta = PARTITION_VISUAL_META[pk];
-        const children =
-            pk === 'free'
-                ? []
-                : sortedByTokens
-                      .filter((it) => it.partitionKey === pk)
-                      .slice(0, 4)
-                      .map((it) => ({
-                          id: it.id,
-                          label: it.title,
-                          tokens: it.tokens,
-                          diskBytes: it.diskBytes,
-                      }));
+function allocateCells<T>(keys: readonly T[], tokens: (key: T) => number, denom: number) {
+    const rawQuotas = keys.map((key, orderIndex) => {
+        const tok = tokens(key);
+        const exact = denom > 0 && tok > 0 ? (tok / denom) * 400 : 0;
+        const flo = Math.floor(exact);
         return {
-            id: `tm-part-${pk}`,
-            partitionKey: pk,
-            label: reg === 'technical' ? tBi(meta.techEn, meta.techZh) : tBi(meta.plainEn, meta.plainZh),
-            tokens: waffle.reconciledTokens[pk],
-            provenance: meta.defaultProvenance,
-            children,
+            key,
+            orderIndex,
+            tok,
+            flo,
+            rem: exact - flo,
         };
     });
 
-    const tiles = squarifyLayout(treemapNodes, waffle.usedTokens, activeLimit);
-    const siblingTileButtons: string[] = [];
-    for (const tile of tiles) {
-        const isFree = tile.partitionKey === 'free';
-        const patOverlay = renderPatternOverlaySvgHtml(
-            tile.patternId,
-            tile.colorVar,
-            usePatterns || isFree,
-            'tm-tile-pat-svg',
-        );
-        siblingTileButtons.push(
-            `<button type="button" class="tm-tile${isFree ? ' is-free' : ''}" data-partition-key="${tile.partitionKey}" data-drawer-trigger-key="tm:${tile.partitionKey}" style="left:${tile.x.toFixed(2)}%;top:${tile.y.toFixed(2)}%;width:${tile.w.toFixed(2)}%;height:${tile.h.toFixed(2)}%" aria-label="${esc(`${tile.label}: ${fmtCompactTok(tile.tokens)} (${tile.shareOfLimitPct.toFixed(1)}%)`)}">${patOverlay}<span class="tm-tile-caption"><span class="tm-tile-name">${esc(tile.label)}</span><span class="tm-tile-val">${esc(fmtCompactTok(tile.tokens))} · ${esc(tile.shareOfLimitPct.toFixed(1))}%</span></span></button>`,
-        );
-        for (const ch of tile.children) {
-            siblingTileButtons.push(
-                `<button type="button" class="tm-tile tm-child-tile" data-action="inspectContextItem" data-ctx-item-id="${esc(ch.id)}" data-partition-key="${ch.parentPartition}" style="left:${ch.x.toFixed(2)}%;top:${ch.y.toFixed(2)}%;width:${ch.w.toFixed(2)}%;height:${ch.h.toFixed(2)}%" aria-label="${esc(`${ch.label}: ${fmtCompactTok(ch.tokens)}`)}"><span class="tm-child-label">${esc(ch.label)}</span></button>`,
-            );
+    const assigned = rawQuotas.reduce((acc, q) => acc + q.flo, 0);
+    let remainingCells = 400 - assigned;
+
+    const byRemainder = [...rawQuotas].sort(
+        (a, b) => b.rem - a.rem || b.tok - a.tok || a.orderIndex - b.orderIndex,
+    );
+    for (let i = 0; i < byRemainder.length && remainingCells > 0; i += 1) {
+        if (byRemainder[i].tok > 0 || i === byRemainder.length - 1) {
+            byRemainder[i].flo += 1;
+            remainingCells -= 1;
         }
     }
+    if (remainingCells > 0) {
+        byRemainder[0].flo += remainingCells;
+    }
 
-    // Responsive 360px 2-column compact tile grid (`[data-compact-tile="1"]`) with real SVG <pattern> fills (`CC-49`)
-    const compactTilesHtml = PARTITION_VISUAL_ORDER.filter((pk) => waffle.reconciledTokens[pk] > 0)
-        .map((pk) => {
-            const meta = PARTITION_VISUAL_META[pk];
-            const tok = waffle.reconciledTokens[pk];
-            const pct = (tok / activeLimit) * 100;
-            const labelHtml =
-                reg === 'technical'
-                    ? tBiHtml(meta.techEn, meta.techZh)
-                    : tBiHtml(meta.plainEn, meta.plainZh);
-            return `<button type="button" class="ctx-compact-tile" data-compact-tile="1" data-partition-key="${pk}" data-drawer-trigger-key="compact:${pk}">
-                ${renderPatternSwatchSvgHtml({ patternId: meta.patternId, fallbackFill: meta.colorVar, usePattern: usePatterns || pk === 'free', widthPx: 14, heightPx: 14, className: 'ctx-compact-swatch' })}
-                <span class="ctx-compact-body">
-                    <span class="ctx-compact-name">${labelHtml}</span>
-                    <span class="ctx-compact-num">${esc(fmtCompactTok(tok))} · ${esc(pct.toFixed(1))}%</span>
-                </span>
-            </button>`;
-        })
-        .join('');
-
-    // Exact 400-cell Hamilton Waffle (`50×8` wide / `25×16` narrow)
-    const waffleCellsHtml = waffle.cells
-        .map((pk, idx) => {
-            const meta = PARTITION_VISUAL_META[pk];
-            const fillSvg = renderPatternOverlaySvgHtml(
-                meta.patternId,
-                meta.colorVar,
-                usePatterns || pk === 'free',
-                'wf-cell-svg',
-            );
-            return `<span class="wf-cell${pk === 'free' ? ' is-free' : ''}" data-wf-idx="${idx}" data-partition-key="${pk}">${fillSvg}</span>`;
-        })
-        .join('');
-
-    // 7+1 Accessible >= 24x24px Interactive Legend Buttons
-    const legendButtonsHtml = PARTITION_VISUAL_ORDER.map((pk) => {
-        const meta = PARTITION_VISUAL_META[pk];
-        const tok = waffle.reconciledTokens[pk];
-        const cellsCount = waffle.counts[pk];
-        const labelHtml =
-            reg === 'technical'
-                ? tBiHtml(meta.techEn, meta.techZh)
-                : tBiHtml(meta.plainEn, meta.plainZh);
-        return `<button type="button" class="ctx-v2-legend-btn" data-action="filterContextPartition" data-partition-key="${pk}" aria-pressed="false">
-            ${renderPatternSwatchSvgHtml({ patternId: meta.patternId, fallbackFill: meta.colorVar, usePattern: usePatterns || pk === 'free', widthPx: 12, heightPx: 12 })}
-            <span class="ctx-v2-legend-label">${labelHtml}</span>
-            <strong class="ctx-v2-legend-val">${esc(fmtCompactTok(tok))}</strong>
-            <span class="ctx-v2-legend-cells">(${cellsCount}/400)</span>
-        </button>`;
-    }).join('');
-
-    const vizCardHtml = `<section class="card ctx-v2-viz-card" data-ctx-viz-active="${vizMode}">
-        <div class="ctx-treemap-stage"${vizMode === 'grid' ? ' hidden' : ''} id="ctxTreemapStage">
-            <div class="ctx-treemap-canvas" role="group" aria-label="${esc(tReg('ctx.view.map', undefined, reg))}">${siblingTileButtons.join('')}</div>
-            <div class="ctx-compact-grid">${compactTilesHtml}</div>
-        </div>
-        <div class="ctx-waffle-stage"${vizMode === 'map' ? ' hidden' : ''} id="ctxWaffleStage">
-            <div class="ctx-waffle-400" role="img" aria-label="${esc(tReg('ctx.view.grid', undefined, reg))}" data-cell-count="${waffle.cells.length}">${waffleCellsHtml}</div>
-        </div>
-        <div class="ctx-v2-legend" role="group" aria-label="${esc(tBi('7+1 partition filter legend', '7+1 分类筛选图例'))}">${legendButtonsHtml}</div>
-    </section>`;
-
-    // 4. 4-Facet Session Health Check + Space-Saving Simulator Row
-    const baselineOverheadPct =
-        ((waffle.reconciledTokens.system +
-            waffle.reconciledTokens.rules +
-            waffle.reconciledTokens.skills) /
-            activeLimit) *
-        100;
-    const health = computeContextHealthScore({
-        hasActiveSession: true,
-        callCount: input.sessionCallCount ?? 1,
-        cacheHitPct: input.cacheHitPct,
-        baselineOverheadPct,
-        avgDeltaTokensPerTurn: input.avgDeltaTokensPerTurn,
-        errorOrRetryCount: input.errorOrRetryCount,
-    });
-    const ringCircumference = 2 * Math.PI * 26;
-    const ringOffset =
-        health.score !== null
-            ? ringCircumference * (1 - health.score / 100)
-            : ringCircumference;
-    const ringStroke =
-        health.score !== null && health.score < 65
-            ? 'var(--ed-danger)'
-            : health.score !== null && health.score < 80
-              ? 'var(--ed-warn)'
-              : 'var(--ed-chrome-fill)';
-
-    const healthCardHtml = `<section class="card ctx-v2-health-card" aria-labelledby="ctx-health-heading">
-        <div class="ctx-card-title-row">
-            <h3 id="ctx-health-heading">${tBiHtml('Session Space Health', '对话空间健康度')}</h3>
-            ${renderDualLayerHelpButtonHtml('health', { instanceKey: 'ctx-health' })}
-        </div>
-        <div class="ctx-health-body">
-            <svg class="ctx-health-ring-svg" width="68" height="68" viewBox="0 0 68 68" aria-hidden="true">
-                <circle cx="34" cy="34" r="26" fill="none" stroke="var(--ed-border)" stroke-width="5"/>
-                <circle cx="34" cy="34" r="26" fill="none" stroke="${ringStroke}" stroke-width="5" stroke-linecap="round" stroke-dasharray="${ringCircumference.toFixed(2)}" stroke-dashoffset="${ringOffset.toFixed(2)}" transform="rotate(-90 34 34)"/>
-                <text x="34" y="38" text-anchor="middle" fill="var(--ed-ink)" font-size="14" font-weight="650">${esc(health.score !== null ? String(health.score) : '—')}</text>
-            </svg>
-            <div class="ctx-health-facets">
-                <p class="ctx-health-facets-caption">${tRegHtml('ctx.health.facets', undefined, reg)}</p>
-                <div class="ctx-health-facet-bars">
-                    <span>${tBiHtml('Cache', '缓存')} <strong>${health.cacheScore}</strong></span>
-                    <span>${tBiHtml('Start', '起步')} <strong>${health.leanStartScore}</strong></span>
-                    <span>${tBiHtml('Pace', '增长')} <strong>${health.paceScore}</strong></span>
-                    <span>${tBiHtml('Stability', '稳定')} <strong>${health.reliabilityScore}</strong></span>
-                </div>
-            </div>
-        </div>
-    </section>`;
-
-    const sim = computeSpaceSavingSimulation({
-        compactionLimitTokens: compactionCap,
-        usedTokens: waffle.usedTokens,
-        toolResultsTokens: waffle.reconciledTokens.tool_results,
-        sessionCallCount: input.sessionCallCount ?? 12,
-        modelId: input.modelId,
-        selectedTrimLevel: input.selectedTrimLevel,
-    });
-    const svgW = 320;
-    const svgH = 96;
-    const padX = 24;
-    const padY = 14;
-    const minCost = Math.min(...sim.points.map((p) => p.projectedCostUsd));
-    const maxCost = Math.max(minCost + 0.0001, ...sim.points.map((p) => p.projectedCostUsd));
-    const chartPts = sim.points.map((pt, i) => {
-        const x = padX + (i / Math.max(1, sim.points.length - 1)) * (svgW - padX * 2);
-        const y =
-            padY +
-            (1 - (pt.projectedCostUsd - minCost) / (maxCost - minCost)) * (svgH - padY * 2 - 12);
-        return { x, y, pt };
-    });
-    const linePath = buildFritschCarlsonSvgPath(chartPts);
-    const baselineY = svgH - padY - 10;
-    const areaPath = linePath
-        ? `${linePath} L${chartPts[chartPts.length - 1].x.toFixed(1)},${baselineY.toFixed(1)} L${chartPts[0].x.toFixed(1)},${baselineY.toFixed(1)} Z`
-        : '';
-
-    const trimButtonsHtml = TOOL_OUTPUT_TRIM_LEVELS.map((lvl) => {
-        const active = sim.selectedTrimLevel === lvl;
-        const lbl = lvl === 'off' ? tBiHtml('Off', '不裁剪') : esc(fmtCompactTok(lvl));
-        return `<button type="button" class="ov-seg-btn${active ? ' is-active' : ''}" data-action="setSimulatorTrimLevel" data-trim-level="${lvl}" aria-pressed="${active}">${lbl}</button>`;
-    }).join('');
-
-    const claudeCompareHtml = sim.claudeTtlComparison
-        ? `<div class="ctx-claude-ttl-compare" data-claude-ttl-compare="true">
-            <span>${tBiHtml('50+ Call Long-Session Cache Window Comparison:', '50+ 次调用长会话缓存窗口对比：')}</span>
-            <strong>5m ${esc(formatCurrencyAmount(sim.claudeTtlComparison.fiveMinCostUsd, input.displayCurrency))} vs 1h ${esc(formatCurrencyAmount(sim.claudeTtlComparison.oneHourCostUsd, input.displayCurrency))}</strong>
-        </div>`
-        : '';
-
-    const simulatorCardHtml = `<section class="card ctx-v2-sim-card" data-sim-compaction-cap="${sim.activeCompactionLimit}" aria-labelledby="ctx-sim-heading">
-        <div class="ctx-card-title-row">
-            <h3 id="ctx-sim-heading">${tRegHtml('ctx.tuning.title', undefined, reg)}</h3>
-            ${renderDualLayerHelpButtonHtml('simulator', { instanceKey: 'ctx-sim' })}
-        </div>
-        <p class="ctx-sim-rec">${tBiHtml(
-            `Recommended auto-compact line: ${sim.recommendedPoint.thresholdLabel} (range ${fmtCompactTok(sim.minThresholdTokens)}–${fmtCompactTok(sim.maxThresholdTokens)}) · Est. ${formatCurrencyAmount(sim.recommendedPoint.projectedCostUsd, input.displayCurrency)}`,
-            `推荐精简位置：${sim.recommendedPoint.thresholdLabel}（当前模型区间 ${fmtCompactTok(sim.minThresholdTokens)}–${fmtCompactTok(sim.maxThresholdTokens)}）· 预计参考花费 ${formatCurrencyAmount(sim.recommendedPoint.projectedCostUsd, input.displayCurrency)}`,
-        )}</p>
-        <div class="ctx-sim-trim-row">
-            <span>${tBiHtml('Tool output trim:', '超长工具输出裁剪：')}</span>
-            <span class="ov-seg-switch" role="group" aria-label="${esc(tBi('Tool output trim level', '工具输出裁剪档位'))}">${trimButtonsHtml}</span>
-        </div>
-        <svg class="ctx-sim-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" role="img" aria-label="${esc(tReg('ctx.tuning.title', undefined, reg))}">
-            ${areaPath ? `<path class="acm-svg-area-wash" d="${areaPath}" fill="var(--c1)" fill-opacity="0.15"/>` : ''}
-            ${linePath ? `<path d="${linePath}" fill="none" stroke="var(--c1)" stroke-width="1.6"/>` : ''}
-            ${chartPts
-                .map(
-                    ({ x, y, pt }) =>
-                        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${pt.isRecommended ? '3.6' : '2.2'}" fill="${pt.isRecommended ? 'var(--ed-chrome-fill)' : 'var(--c1)'}" stroke="var(--ed-surface)" stroke-width="1"/><text class="acm-svg-axis-label" x="${x.toFixed(1)}" y="${svgH - 4}" text-anchor="middle">${esc(pt.thresholdLabel)}</text>`,
-                )
-                .join('')}
-        </svg>
-        ${claudeCompareHtml}
-    </section>`;
-
-    // 5. 7+1 Honest Attribution Summary Table (`Exact` vs `Estimated (Reconciled to Exact Total)`)
-    const partitionRowsHtml = PARTITION_VISUAL_ORDER.map((pk) => {
-        const meta = PARTITION_VISUAL_META[pk];
-        const tok = waffle.reconciledTokens[pk];
-        const sharePct = (tok / activeLimit) * 100;
-        const provHtml =
-            meta.defaultProvenance === 'exact'
-                ? tRegHtml('ctx.prov.exact', undefined, reg)
-                : tRegHtml('ctx.prov.reconciled', undefined, reg);
-        const labelHtml =
-            reg === 'technical'
-                ? tBiHtml(meta.techEn, meta.techZh)
-                : tBiHtml(meta.plainEn, meta.plainZh);
-        const partBytes = explorerItems
-            .filter((it) => it.partitionKey === (pk as ContentPartitionKey))
-            .reduce((acc, it) => acc + (typeof it.diskBytes === 'number' ? it.diskBytes : 0), 0);
-        return `<tr data-partition-summary-row="${pk}">
-            <td>${renderPatternSwatchSvgHtml({ patternId: meta.patternId, fallbackFill: meta.colorVar, usePattern: usePatterns || pk === 'free', widthPx: 11, heightPx: 11 })} <span>${labelHtml}</span></td>
-            <td class="ctx-num">${esc(formatNumber(tok))}</td>
-            <td class="ctx-num">${esc(sharePct.toFixed(1))}%</td>
-            <td class="ctx-num">${pk === 'free' ? '—' : esc(fmtDiskKb(partBytes || null))}</td>
-            <td><span class="ctx-prov-pill is-${meta.defaultProvenance}">${provHtml}</span></td>
-        </tr>`;
-    }).join('');
-
-    // 6. Searchable / Sortable Per-Item Explorer Table (no top-5 hard cap!)
-    const itemRowsHtml = sortedByTokens
-        .map((it) => {
-            const meta = PARTITION_VISUAL_META[it.partitionKey];
-            const sharePct = (it.tokens / activeLimit) * 100;
-            const partLabel =
-                reg === 'technical'
-                    ? tBiHtml(meta.techEn, meta.techZh)
-                    : tBiHtml(meta.plainEn, meta.plainZh);
-            return `<tr class="ctx-explorer-row" data-ctx-explorer-row="true" data-ctx-item-id="${esc(it.id)}" data-partition-key="${it.partitionKey}" data-tokens="${it.tokens}" data-bytes="${it.diskBytes ?? 0}" data-title="${esc(it.title.toLowerCase())}">
-                <td>
-                    <button type="button" class="ctx-item-open-btn" data-action="inspectContextItem" data-ctx-item-id="${esc(it.id)}">${esc(it.title)}</button>
-                </td>
-                <td>${partLabel}</td>
-                <td class="ctx-num">${esc(formatNumber(it.tokens))} (${esc(sharePct.toFixed(1))}%)</td>
-                <td class="ctx-num">${esc(fmtDiskKb(it.diskBytes))}</td>
-            </tr>`;
-        })
-        .join('');
-
-    const explorerTableHtml = `<section class="card ctx-v2-table-card" aria-labelledby="ctx-explorer-heading">
-        <div class="ctx-explorer-head">
-            <h3 id="ctx-explorer-heading">${tBiHtml('7+1 Partition Attribution & Item Explorer', '7+1 空间归因汇总与全量条目检索')}</h3>
-            <input type="search" id="ctxItemSearchInput" class="ctx-search-input" data-draft-key="ctxItemSearchInput" placeholder="${esc(tBi('Search file, rule, skill, or tool item...', '搜索文件、规则、技能或工具输出条目...'))}" aria-label="${esc(tBi('Search context items', '搜索上下文条目'))}" />
-        </div>
-        <div class="quota-cycle-table-wrap">
-            <table class="quota-cycle-table ctx-summary-table">
-                <thead>
-                    <tr>
-                        <th>${tBiHtml('Category', '空间分类')}</th>
-                        <th class="ctx-num">${tBiHtml('Token Volume', '词元占用')}</th>
-                        <th class="ctx-num">${tBiHtml('Window %', '窗口占比')}</th>
-                        <th class="ctx-num">${tBiHtml('Disk Size', '本地大小')}</th>
-                        <th>${tBiHtml('Precision', '计量来源')}</th>
-                    </tr>
-                </thead>
-                <tbody>${partitionRowsHtml}</tbody>
-            </table>
-        </div>
-        <div class="quota-cycle-table-wrap ctx-items-table-wrap" data-scroll-key="ctx-items-table">
-            <table class="quota-cycle-table ctx-items-table">
-                <thead>
-                    <tr>
-                        <th>${tBiHtml('Item Name', '条目名称')}</th>
-                        <th>${tBiHtml('Category', '所属分类')}</th>
-                        <th class="ctx-num">${tBiHtml('Est. Volume', '估算占用')}</th>
-                        <th class="ctx-num">${tBiHtml('Disk Size', '本地字节')}</th>
-                    </tr>
-                </thead>
-                <tbody id="ctxExplorerTableBody">${itemRowsHtml}</tbody>
-            </table>
-        </div>
-    </section>`;
-
-    return `<section class="ctx-v2-tab" data-ctx-tab="true" data-ctx-basis="${basis}" data-ctx-viz="${vizMode}" aria-labelledby="tab-context-heading">
-        ${takeawayHtml}
-        ${turnBannerHtml}
-        ${controlsBarHtml}
-        ${vizCardHtml}
-        <div class="ctx-v2-bento-row">
-            ${healthCardHtml}
-            ${simulatorCardHtml}
-        </div>
-        ${explorerTableHtml}
-    </section>`;
+    return rawQuotas;
 }
 
-export function getContextTabStyles(): string {
-    return `
-        .ctx-v2-tab {
-            max-width: var(--ed-column, 1120px);
-            margin-inline: auto;
-            padding: 4px 0 28px;
-            display: flex;
-            flex-direction: column;
-            gap: 12px;
-            min-width: 0;
+// Stable visual identities independent of rank, missing groups and display basis.
+const sourceLabels = {
+    other: ['Unclassified', '暂时无法细分', 0],
+    rules_skills: ['Rules & skills', '规则与技能', 1],
+    tools: ['Tools & results', '工具与结果', 2],
+    system: ['System prompt', '系统提示', 3],
+    assistant_thinking: ['Replies & reasoning', '回复与思考', 4],
+    subagents: ['Subagents', '子助手', 5],
+    plugins_mcp: ['Plugins & external tools', '插件与外部工具', 6],
+    user: ['User messages', '用户消息', 7],
+    media_files: ['Files & media', '文件与媒体', 9],
+} as const;
+
+interface Category {
+    key: ReturnType<typeof mapCategoryToPartitionKey>;
+    label: string;
+    color: string;
+    pattern: AcmPatternId;
+    slot: number;
+    tokens: number;
+}
+
+export function contextCategory(raw: string, reg: CopyRegister = getCopyRegister()): Category {
+    const key = mapCategoryToPartitionKey(raw);
+    if (Object.hasOwn(sourceLabels, key)) {
+        const [en, zh, slot] = sourceLabels[key as keyof typeof sourceLabels];
+        const label = reg === 'technical' && key === 'plugins_mcp' ? tBi('Plugins & MCP', '插件与 MCP')
+            : reg === 'technical' && key === 'subagents' ? tBi('Subagents', '子智能体') : tBi(en, zh);
+        return { key, label, slot, tokens: 0, color: slot ? `var(--c${slot})` : 'var(--ed-other)',
+            pattern: slot ? TOOL_CATEGORY_PATTERN_IDS[slot - 1] : 'acm-pat-free' };
+    }
+    // Legacy labels remain distinct. In particular rules and the native
+    // system prompt must not both inherit the old third color slot.
+    const slot = { rules: 1, tool_results: 2, system: 3, thinking: 4, tool_calls: 5, skills: 6, chat: 7 }[key as ContentPartitionKey];
+    const meta = PARTITION_VISUAL_META[key as ContentPartitionKey];
+    const label = reg === 'technical' ? tBi(meta.techEn, meta.techZh) : tBi(meta.plainEn, meta.plainZh);
+    return { key, label, slot, color: `var(--c${slot})`, pattern: TOOL_CATEGORY_PATTERN_IDS[slot - 1], tokens: 0 };
+}
+
+interface Detail {
+    category: Category;
+    id: string;
+    title: string;
+    tokens: number;
+    step: number | null;
+    bytes: number | null;
+    exact: boolean;
+}
+
+function snapshot(input: ContextTabBuildInput, reg: CopyRegister) {
+    const cb = input.legacyBreakdown;
+    const byKey = collectCategories(input.partitions ?? cb?.segments, reg);
+    // Per-category top items and the global top five overlap. Keep duplicate
+    // occurrences *within* a source, e.g. two same-sized tool outputs.
+    const candidates = [...(cb?.largestItems ?? [])];
+    const unmatched = [...candidates];
+    for (const seg of cb?.segments ?? []) {
+        for (const item of seg.topItems ?? []) {
+            const i = unmatched.findIndex(x => x.category === item.category && x.stepIndex === item.stepIndex
+                && x.tokens === item.tokens && x.title === item.title);
+            if (i < 0) { candidates.push(item); } else { unmatched.splice(i, 1); }
         }
-        .ctx-v2-toolbar,
-        .ctx-v2-header,
-        .ctx-explorer-head,
-        .ctx-card-title-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 8px 12px;
-        }
-        .ctx-v2-toolbar-left,
-        .ctx-v2-toolbar-right {
-            display: inline-flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 8px;
-            min-width: 0;
-        }
-        .ctx-treemap-canvas {
-            position: relative;
-            width: 100%;
-            height: 256px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            overflow: hidden;
-        }
-        .tm-tile {
-            position: absolute;
-            display: flex;
-            flex-direction: column;
-            justify-content: flex-start;
-            align-items: flex-start;
-            padding: 6px 8px;
-            border: 1px solid var(--ed-surface);
-            background: var(--ed-surface);
-            color: var(--ed-ink);
-            cursor: pointer;
-            overflow: hidden;
-            text-align: start;
-        }
-        .tm-tile-pat-svg,
-        .wf-cell-svg {
-            position: absolute;
-            inset: 0;
-            width: 100%;
-            height: 100%;
-            pointer-events: none;
-        }
-        .tm-tile-caption {
-            position: relative;
-            z-index: 2;
-            display: inline-flex;
-            flex-direction: column;
-            gap: 1px;
-            max-width: 100%;
-            padding: 2px 5px;
-            border-radius: var(--ed-radius-xs);
-            background: color-mix(in srgb, var(--ed-surface) 90%, transparent);
-            color: var(--ed-ink);
-            font-size: 11px;
-            line-height: 1.3;
-        }
-        .tm-tile-name {
-            font-weight: 650;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            max-width: 100%;
-        }
-        .tm-tile-val {
-            color: var(--ed-ink-secondary);
-            font-variant-numeric: tabular-nums;
-            font-size: 10.5px;
-        }
-        .tm-child-tile {
-            z-index: 3;
-            padding: 2px 4px;
-            border: 1px dashed var(--ed-control-border);
-            background: color-mix(in srgb, var(--ed-surface) 86%, transparent);
-            font-size: 10px;
-        }
-        .tm-child-label {
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            max-width: 100%;
-        }
-        .ctx-compact-grid {
-            display: none;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 6px;
-        }
-        .ctx-compact-tile {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            min-height: 44px;
-            padding: 7px 9px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface);
-            color: var(--ed-ink);
-            cursor: pointer;
-            min-width: 0;
-            text-align: start;
-        }
-        .ctx-compact-body {
-            display: flex;
-            flex-direction: column;
-            min-width: 0;
-            font-size: 11px;
-        }
-        .ctx-compact-name {
-            font-weight: 600;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-        .ctx-compact-num {
-            color: var(--ed-ink-muted);
-            font-variant-numeric: tabular-nums;
-            font-size: 10.5px;
-        }
-        .ctx-waffle-400 {
-            display: grid;
-            grid-template-columns: repeat(50, minmax(0, 1fr));
-            gap: 2px;
-            padding: 8px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-        }
-        .wf-cell {
-            position: relative;
-            aspect-ratio: 1 / 1;
-            min-height: 6px;
-            border-radius: 1.5px;
-            background: var(--ed-surface);
-            overflow: hidden;
-        }
-        .wf-cell.is-free {
-            border: 1px solid var(--ed-border);
-        }
-        .ctx-v2-legend {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-            margin-top: 10px;
-        }
-        .ctx-v2-legend-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            min-width: 24px;
-            min-height: 26px;
-            padding: 3px 8px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            color: var(--ed-ink);
-            font-size: 11.5px;
-            cursor: pointer;
-        }
-        .ctx-v2-legend-btn[aria-pressed="true"] {
-            border-color: var(--ed-control-border);
-            background: var(--ed-surface-active);
-            font-weight: 600;
-        }
-        .ctx-v2-legend-cells {
-            color: var(--ed-ink-muted);
-            font-size: 10.5px;
-            font-variant-numeric: tabular-nums;
-        }
-        .ctx-v2-bento-row {
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
-            gap: 12px;
-        }
-        .ctx-health-body {
-            display: flex;
-            align-items: center;
-            gap: 14px;
-            margin-top: 8px;
-        }
-        .ctx-health-facets-caption {
-            font-size: 11.5px;
-            color: var(--ed-ink-secondary);
-            margin-bottom: 6px;
-        }
-        .ctx-health-facet-bars {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px 10px;
-            font-size: 11.5px;
-            color: var(--ed-ink-muted);
-        }
-        .ctx-sim-rec {
-            font-size: 12px;
-            color: var(--ed-ink-secondary);
-            margin: 6px 0 8px;
-        }
-        .ctx-sim-trim-row {
-            display: flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 6px 8px;
-            font-size: 11.5px;
-            margin-bottom: 8px;
-        }
-        .ctx-search-input {
-            min-width: min(240px, 100%);
-            height: 30px;
-            padding: 0 10px;
-            border: 1px solid var(--ed-control-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            color: var(--ed-ink);
-            font-size: 12px;
-        }
-        .ctx-items-table-wrap {
-            margin-top: 10px;
-            max-height: 320px;
-            overflow-y: auto;
-        }
-        .ctx-item-open-btn {
-            color: var(--ed-ink);
-            font-weight: 550;
-            text-decoration: underline;
-            text-underline-offset: 2px;
-            cursor: pointer;
-        }
-        .ctx-num {
-            text-align: end !important;
-            font-variant-numeric: tabular-nums;
-        }
-        .ctx-inspector-live-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 4px 9px;
-            margin-bottom: 10px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-pill);
-            background: var(--ed-surface-well);
-            font-size: 11.5px;
-            color: var(--ed-ink-secondary);
-        }
-        .ctx-inspector-stats,
-        .ctx-inspector-actions {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px 8px;
-            margin-bottom: 10px;
-        }
-        .ctx-inspector-chip {
-            padding: 2px 8px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-xs);
-            background: var(--ed-surface-well);
-            font-size: 11.5px;
-        }
-        .ctx-mcp-meta-grid {
-            display: grid;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 8px;
-            padding: 10px;
-            margin-bottom: 10px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-surface-well);
-            font-size: 11.5px;
-        }
-        .ctx-mcp-meta-grid > div {
-            display: flex;
-            justify-content: space-between;
-            gap: 8px;
-        }
-        .ctx-inspector-pre {
-            padding: 10px;
-            margin: 0 0 12px;
-            border: 1px solid var(--ed-border);
-            border-radius: var(--ed-radius-sm);
-            background: var(--ed-cli-bg, var(--ed-surface-well));
-            color: var(--ed-ink);
-            font-family: var(--ed-mono);
-            font-size: 11.5px;
-            line-height: 1.5;
-            max-height: 360px;
-            overflow: auto;
-            white-space: pre-wrap;
-            overflow-wrap: anywhere;
-        }
-        @media (max-width: 680px) {
-            .ctx-v2-bento-row {
-                grid-template-columns: minmax(0, 1fr);
-            }
-        }
-        @media (max-width: 480px) {
-            .ctx-treemap-canvas {
-                display: none;
-            }
-            .ctx-compact-grid {
-                display: grid;
-            }
-            .ctx-waffle-400 {
-                grid-template-columns: repeat(25, minmax(0, 1fr));
-            }
-        }
-    `;
+    }
+    const rawItems: readonly (Omit<ContextExplorerItem, 'partitionKey' | 'id'> & { partitionKey: string })[] =
+        input.items ?? candidates.map(it => ({ ...it, partitionKey: it.category }));
+    const details: Detail[] = [];
+    // The parser can report only a prompt total and the last reply, with no
+    // prompt sections. Do not reclassify that prompt as tools or system.
+    const totalsOnly = cb?.measurementState === 'measured' && cb.attributionSource === 'steps'
+        && !input.items && !input.partitions && candidates.length > 0 && candidates.every(it =>
+            (it.category === 'other' && it.title === 'Measured prompt context'
+                || it.category === 'assistant_thinking' && it.title === 'Latest assistant output')
+            && byKey.has(it.category));
+    if (totalsOnly) {
+        const prompt = byKey.get('other');
+        if (prompt) { prompt.label = tBi('Prompt (unsplit)', '提示词（未细分）'); }
+        const output = byKey.get('assistant_thinking');
+        if (output) { output.label = tBi('Last reply', '最近回复'); }
+    }
+    const sequence = new Map<string, number>();
+    for (const item of rawItems) {
+        const cat = byKey.get(mapCategoryToPartitionKey(item.partitionKey));
+        const tokens = safeClampTokens(item.tokens);
+        if (!cat || !tokens) { continue; }
+        const step = typeof item.stepIndex === 'number' && Number.isSafeInteger(item.stepIndex) && item.stepIndex >= 0 ? item.stepIndex : null;
+        const stem = `${cat.key}-${step ?? 'n'}`;
+        const ordinal = 1 + (sequence.get(stem) ?? 0);
+        sequence.set(stem, ordinal);
+        const named = !totalsOnly && input.privacyMasked === false && input.displayPolicy === 'local';
+        const place = step === null ? '' : ' · ' + tBi(`Step ${step}`, `步骤 ${step}`);
+        const alias = cat.label + place + (!totalsOnly && (ordinal > 1 || step === null) ? ` #${ordinal}` : '');
+        details.push({
+            category: cat, id: `ctx-${stem}-${ordinal}`, tokens, step, exact: (totalsOnly && cat.tokens === tokens) || item.provenance === 'exact',
+            title: named && item.title ? item.title : alias,
+            bytes: typeof item.diskBytes === 'number' && Number.isSafeInteger(item.diskBytes) && item.diskBytes >= 0 ? item.diskBytes : null,
+        });
+    }
+    const categories = [...byKey.values()].sort((a, b) => b.tokens - a.tokens);
+    const total = categories.reduce((sum, c) => sum + c.tokens, 0);
+    return { categories, total, totalsOnly, details: details.sort((a, b) => b.tokens - a.tokens) };
+}
+
+function percent(n: number, d: number): string {
+    const p = n * 100 / d;
+    if (p > 0 && p < 0.1) { return '<0.1%'; }
+    if (p < 100 && p > 99.9) { return '>99.9%'; }
+    return (p > 0 && p < 100 ? p.toFixed(1) : p.toFixed(1).replace(/\.0$/, '')) + '%';
+}
+
+function composition(input: ContextTabBuildInput, data: ReturnType<typeof snapshot>, used: number, limit: number) {
+    const { categories, total, details, totalsOnly } = data;
+    const largest = categories[0];
+    const sorted = orderedParts(categories);
+    const viz = input.vizMode ?? 'ring';
+    const patterns = !!input.a11yPatternOverlay;
+    const paintVar = patterns ? 'var(--cx-pattern)' : 'var(--cx-color)';
+    const swatch = (c: Category) =>
+        `<svg width="12" height="12" aria-hidden="true"><rect width="12" height="12" rx="3" ${paint(c)} fill="${paintVar}"/></svg>`;
+    const mode = (key: typeof viz, title: string) =>
+        `<button type="button" data-action="setContextVizMode" data-ctx-viz-mode="${key}" aria-pressed="${key === viz}">${esc(title)}</button>`;
+    const action = (c: Category) =>
+        `data-action="filterContextPartition" data-partition-key="${c.key}" aria-pressed="false"`;
+    // Draw actual arcs, including a complete circle for a single reported category.
+    // The list provides a full-size keyboard/touch target even for subpixel segments.
+    const point = (v: number) => {
+        const angle = Math.PI * 2 * v / total;
+        return `${150 + 136 * Math.sin(angle)} ${150 - 136 * Math.cos(angle)}`;
+    };
+    let cursor = 0;
+    const arcs = sorted.map(c => {
+        const start = point(cursor);
+        cursor += c.tokens;
+        const shape = c.tokens === total ? 'circle cx="150" cy="150" r="136"'
+            : `path d="M${start} A136 136 0 ${c.tokens > total / 2 ? 1 : 0} 1 ${point(cursor)}"`;
+        return `<${shape} data-partition-key="${c.key}" ${paint(c)} stroke="${paintVar}"/>`;
+    }).join('');
+    const boxes = squarifyBoxes(categories, { x: 0, y: 0, w: 300, h: 240 });
+    const tiles = boxes.map(({ rect: r, payload: c }) =>
+        `<rect class="tm-tile" data-compact-tile="1" data-partition-key="${c.key}" x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" ${paint(c)} fill="${paintVar}"/>`).join('');
+    const cells = allocateCells(categories, c => c.tokens, total).map(({ key: c, flo }) =>
+        `<span class="wf-cell" data-partition-key="${c.key}" style="--cx-color:${c.slot ? c.color : 'var(--ed-other,var(--c8))'}">${patterns ? renderPatternOverlaySvgHtml(c.pattern, c.color, true) : ''}</span>`.repeat(flo)).join('');
+    const other = categories.find(c => !c.slot);
+    const note = totalsOnly && total !== used && other?.tokens === used
+        ? tBi('Includes the last reply. Window usage above counts only the prompt.', '此处含最近回复，上方占用仅计提示词。')
+        : total !== used ? tBi('Shares use the category sum, which differs from usage.', '分项合计与当前占用不同，占比按分项合计计算。')
+        : tBi('Shares exclude remaining space.', '占比不含剩余空间。');
+    const caption = total === used && other && !totalsOnly
+        ? `<b>${formatNumber(other.tokens)}</b> ${tBiHtml('tokens are unclassified and included in the total.', '词元暂时无法细分，已计入总量。')}`
+        : `${tBiHtml('Shares of', '占比按')} <b>${formatNumber(total)}</b> ${tBiHtml('tokens', '词元计算')}<br>${esc(note)}`;
+    const source = input.legacyBreakdown?.attributionSource;
+    const technical = (input.copyRegister ?? getCopyRegister()) === 'technical';
+    let basis = tBi('Category counts', '分类计数');
+    if (totalsOnly) { basis = tBi('Reported', '已上报'); }
+    else if (source === 'steps' || source === 'prompt_sections' || source === 'token_breakdown') {
+        basis = !technical ? tBi('Estimate', '估算')
+            : source === 'steps' ? tBi('Estimated from steps', '按步骤估算')
+            : source === 'token_breakdown' ? tBi('Group estimate', '按分组估算')
+            : tBi('Estimated from prompt sections', '按提示词分段估算');
+    }
+    const lead = details[0];
+    const locate = lead
+        ? `<button type="button" id="ctxLocateLargestBtn" data-action="inspectContextItem" data-ctx-item-id="${lead.id}">${tBiHtml('Largest item', '最大条目')} · ${formatNumber(lead.tokens)}</button>`
+        : `<button type="button" id="ctxLocateLargestBtn" ${action(largest)}>${tBiHtml('Largest category', '最大类别')} · ${esc(largest.label)}</button>`;
+    const legend = [...categories].sort((a, b) => a.slot - b.slot).map(c => {
+        const amount = formatNumber(c.tokens);
+        const share = percent(c.tokens, total);
+        const hasItems = details.some(d => d.category === c);
+        return `<button type="button" class="ctx-v2-legend-btn" id="cx-choice-${c.key}" ${action(c)} data-ctx-filter="${c.key}"
+            aria-label="${esc([c.label, amount, share].join(' · '))}" aria-expanded="false" aria-controls="cx-part-${c.key}">
+            ${swatch(c)}<span>${esc(c.label)}</span><b>${amount}</b><span>${esc(share)}</span></button>
+            <div class="cx-part" id="cx-part-${c.key}">
+            ${limit ? `${tBiHtml('Share of limit', '占所选上限')} ${esc(percent(c.tokens, limit))} · ` : ''}
+            ${hasItems
+                ? `<button type="button" data-action="showContextItems" id="cx-show-${c.key}">${tBiHtml('View items', '查看条目')}</button>`
+                : tBiHtml('No items reported', '暂无条目')}</div>`;
+    }).join('');
+    const visual = `<section class="cx-panel ctx-v2-viz-card" data-ctx-viz-active="${viz}">
+        <div class="cx-line"><div class="cx-group"><h3>${tBiHtml('Current breakdown', '占用构成')}</h3><small>${esc(basis)}</small></div>
+        <div class="cx-group" role="group" aria-label="${tBi('Breakdown view', '构成视图')}">
+        ${mode('ring', tBi('Ring', '环图'))}${mode('map', tBi('Map', '地图'))}${mode('grid', tBi('400 cells', '400 格'))}</div></div>
+        <svg width="0" height="0" aria-hidden="true" style="position:absolute">${stripe('cx-stripe')}</svg>
+        <div class="cx-visual">
+        <div class="cx-figure">
+        <div id="ctxRingStage" aria-hidden="true" data-largest="${largest.key}"${viz === 'ring' ? '' : ' hidden'}>
+            <svg viewBox="0 0 300 300" fill="none" stroke-width="26" stroke-linecap="butt">${arcs}</svg>
+            <div class="cx-center"><span>${esc(largest.label)}</span><b>${esc(percent(largest.tokens, total))}</b></div></div>
+        <div id="ctxTreemapStage"${viz === 'map' ? '' : ' hidden'}><svg viewBox="0 0 300 240" class="cx-map" aria-hidden="true">${tiles}</svg></div>
+        <div id="ctxWaffleStage"${viz === 'grid' ? '' : ' hidden'}><div class="ctx-waffle-400" aria-hidden="true" data-cell-count="400">${cells}</div>
+        <div class="cx-note">${tBiHtml('0.25% per cell, rounded by category. Tiny shares may have no cells.', '每格 0.25%，按类别取整。小项可能不足一格。')}</div></div>
+        <div class="cx-caption">${caption}</div></div>
+        <div class="cx-legend" role="group" aria-label="${tBi('Filter item details by category', '按类别筛选条目')}">${legend}</div>
+        </div>
+        ${lead ? '' : `<div class="cx-line cx-note">${tBiHtml('Category totals only', '仅提供分类合计')}${locate}</div>`}
+    </section>`;
+    const items = lead ? `<div class="cx-line cx-explore"><h3>${tBiHtml('Current items', '当前条目明细')}</h3>${locate}</div>
+        ${explorer(details, limit, swatch)}` : '';
+    return { visual, items };
+}
+
+function explorer(details: Detail[], limit: number, swatch: (c: Category) => string) {
+    const rows = details.map((it, i) => {
+        const title = esc(it.title);
+        const category = esc(it.category.label);
+        const share = limit > 0 ? esc(percent(it.tokens, limit)) : '—';
+        return `<tr data-ctx-explorer-row="true" data-partition-key="${it.category.key}" data-ctx-item-id="${it.id}"
+            data-title="${title}" data-category-tokens="${it.category.tokens}" data-tokens="${it.tokens}" data-step="${it.step ?? ''}" data-bytes="${it.bytes ?? ''}"
+            data-measure="${it.exact ? 'exact' : 'estimate'}"${i >= 8 ? ' hidden' : ''}>
+            <td><button type="button" class="ctx-item-open-btn" id="open-${it.id}" data-action="inspectContextItem"
+              data-ctx-item-id="${it.id}">${swatch(it.category)}<span>${title}</span></button></td>
+            <td class="cx-cat-name">${category}</td>
+            <td>${it.exact ? '' : '≈ ' }${formatNumber(it.tokens)}</td><td>${share}</td>
+            <td class="cx-bytes">${fmtDiskKb(it.bytes)}</td></tr>`;
+    }).join('');
+    const sort = (key: string, name: string) =>
+        `<option value="${key}">${esc(name)}</option>`;
+    const hint = tBi('Search item or category', '搜索条目或类别');
+    return `<div class="cx-line cx-tools">
+        <input id="ctxItemSearchInput" type="search" autocomplete="off" aria-label="${esc(hint)}" placeholder="${esc(hint)}">
+        <select id="ctxItemSort" aria-label="${tBi('Sort items', '排序方式')}">
+        ${sort('desc', tBi('Largest first', '占用从大到小'))}${sort('asc', tBi('Smallest first', '占用从小到大'))}
+        ${sort('title', tBi('Name', '按名称'))}${sort('category', tBi('Category', '按类别'))}
+        ${details.some(it => it.step !== null) ? sort('step', tBi('Step', '按步骤')) : ''}
+        ${details.some(it => it.bytes !== null) ? sort('bytes', tBi('Disk size', '按文件大小')) : ''}</select>
+        <button type="button" data-action="clearContextFilter" hidden>${tBiHtml('Clear filters', '清除筛选')}</button></div>
+        <div class="cx-line cx-note"><span>${tBiHtml('Reported items only', '仅列已提供的条目')}${details.some(it => !it.exact) ? tBiHtml(' · ≈ estimate', ' · ≈ 估算') : ''}</span><span id="ctxMatchCount" aria-live="polite">${Math.min(8, details.length)} / ${details.length}</span></div>
+        <div class="cx-table" data-scroll-key="ctx-items-table"><table>
+        <thead><tr><th>${tBiHtml('Item', '条目')}</th><th class="cx-cat-name">${tBiHtml('Category', '类别')}</th>
+        <th>${tBiHtml('Tokens', '占用')}</th><th>${tBiHtml('% of limit', '占上限')}</th><th class="cx-bytes">${tBiHtml('Disk', '本地大小')}</th></tr></thead>
+        <tbody id="ctxExplorerTableBody">${rows}</tbody></table></div>
+        <p class="cx-note" id="ctxNoMatch" hidden>${tBiHtml('No matching reported items.', '已提供的条目中无匹配项。')}</p>
+        <button type="button" id="ctxShowAll" aria-controls="ctxExplorerTableBody" aria-expanded="false"${details.length > 8 ? '' : ' hidden'}>
+        <span>${tBiHtml('Show all', '显示全部')} <b>${details.length}</b></span><span hidden>${tBiHtml('Show first 8', '收起至前 8 条')}</span></button>`;
+}
+
+function compressionSummary(cb: LegacyContextBreakdownLike | null | undefined) {
+    const records = cb?.compactionCheckpoints ?? [];
+    const cp = records[records.length - 1];
+    if (!cp) { return ''; }
+    const before = safeClampTokens(cp.beforeTokens);
+    const after = safeClampTokens(cp.afterTokens);
+    const change = after - before;
+    const approximate = cb?.measurementState === 'estimated_post_compaction' ? '≈ ' : '';
+    const text = [cp.beforeTokens, cp.afterTokens].every(n => Number.isSafeInteger(n) && n >= 0) ? `${formatNumber(before)} → ${approximate}${formatNumber(after)} (${approximate}${change > 0 ? '+' : ''}${formatNumber(change)})`
+        : tBi('Before/after counts unavailable', '前后计数不完整');
+    return `<div class="cx-compression"><b>${tBiHtml('Last compression', '最近压缩')}</b> ${esc(text)}
+        · ${tBiHtml(records.length === 1 ? '1 checkpoint' : `${records.length} checkpoints`, `共 ${records.length} 个检查点`)}</div>`;
+}
+
+function readingLabel(input: ContextTabBuildInput): string {
+    const state = input.legacyBreakdown?.measurementState;
+    const source = input.observation?.tokenSource;
+    if (source === 'zero_step_fresh') { return tBi('New session', '新会话'); }
+    if (state === 'estimated_post_compaction') { return tBi('Post-compression estimate', '压缩后估算'); }
+    if (state === 'estimated_rewind') { return tBi('Rewind estimate', '回退后估算'); }
+    if (source === 'step_estimate') { return tBi('Step estimate', '步骤估算'); }
+    if (source === 'breakdown_buckets') { return tBi('Category sum', '分项合计'); }
+    if (source === 'gm_usage' || state === 'measured') { return tBi('Measured', '实测'); }
+    return tBi('Session reading', '会话读数');
+}
+
+export function buildContextTabContent(input: ContextTabBuildInput): string {
+    const reg = input.copyRegister ?? getCopyRegister();
+    const obs = input.observation;
+    const cb = obs?.isZeroStepFresh ? null : input.legacyBreakdown;
+    const rawUsed = obs ? (obs.isIncomplete ? null : obs.usedTokens) : input.usedTokens;
+    const used = typeof rawUsed === 'number' && Number.isFinite(rawUsed) && rawUsed >= 0 ? safeClampTokens(rawUsed) : null;
+    const compact = safeClampTokens(obs ? obs.compactionLimit : input.compactionLimitTokens ?? cb?.effectiveBudgetTokens);
+    const native = safeClampTokens(obs ? obs.nativeLimit : input.nativeLimitTokens ?? cb?.nativeLimitTokens);
+    const requested = obs?.actualBasis ?? input.basis;
+    const basis = native && (!compact || requested === 'native') ? 'native' : 'compaction';
+    const limit = basis === 'native' ? native : compact;
+    const dual = compact && native && compact !== native;
+    const identity = input.activeIdentity;
+    const handle = stableSession(identity?.sessionHandle) ? identity.sessionHandle : '';
+    const local = input.displayPolicy === 'local';
+    const sessionLabel = handle && local ? identity?.sessionLabel : undefined;
+    const points = !obs?.isZeroStepFresh ? contextPoints(input.requests ?? [], handle) : [];
+    const latest = points[points.length - 1];
+    const selected = input.inspectedTurnIndex != null ? points.find(p => p.turn === input.inspectedTurnIndex) : undefined;
+    const free = used !== null && limit ? Math.max(0, limit - used) : null;
+    const over = used !== null && limit ? Math.max(0, used - limit) : 0;
+    const provenance = basis === 'native' ? obs?.nativeLimitProvenance : obs?.compactionLimitProvenance;
+    const estimate = provenance === 'model_guess' ? '≈ ' : '';
+    const technical = reg === 'technical';
+    const model = basis === 'native';
+    const scale = model ? tBi('Capacity', '总容量') : dual ? tBi('Guide', '参考线') : tBi('Auto-summary guide', '自动整理参考线');
+    const capButton = (key: 'compaction' | 'native', label: string) =>
+        `<button type="button" data-action="setOverviewSetting" data-setting-key="contextPctBasis" data-setting-value="${key}" aria-pressed="${basis === key}">${esc(label)}</button>`;
+    const switcher = dual ? `<div class="cx-group" role="group" aria-label="${tBi('Compare against', '查看依据')}" data-setting-switch="contextPctBasis">
+        ${capButton('compaction', technical ? tBi('Compaction limit', '压缩上限') : tBi('Auto-summary', '自动整理前'))}
+        ${capButton('native', technical ? tBi('Native window', '原生窗口') : tBi('Model capacity', '模型总容量'))}</div>` : '';
+    const empty = used === null && !points.length && !handle && !obs?.subjectCascadeId;
+    const header = `<header class="cx-line"><h2 id="tab-context-heading" tabindex="-1">${sessionLabel ? esc(sessionLabel) : tRegHtml('nav.context', undefined, reg)}</h2>${switcher}</header>`;
+    const warning = obs?.compactionWarningLevel;
+    const tone = over || warning === 'critical' || warning === 'overflow' ? 'danger' : warning === 'elevated' ? 'warn' : '';
+    const message = over ? `<b data-ctx-overflow="true">${tBiHtml('Over by', '已超出')} ${formatNumber(over)}</b> `
+        : tone ? `<b>${warning === 'overflow' ? tBiHtml('Past the auto-summary guide.', '已超过自动整理参考线。')
+            : tBiHtml('Near the auto-summary guide.', '已接近自动整理参考线。')}</b> ` : '';
+    const note = used === null ? tBi('Current usage unavailable.', '当前用量未知。')
+        : !limit ? ''
+        : model ? tBi('The app may summarize before this window fills.', '应用可能在用满前自动整理。')
+        : tBi('The app decides when to summarize.', '自动整理的时机由应用决定。');
+    const summary = `<section class="cx-summary" data-tone="${tone}">
+        <div class="cx-capacity">
+            <div class="cx-remaining">${model ? tBiHtml('Capacity left', '按总容量还剩') : tBiHtml('Est. remaining', '预计还可用')}
+            <strong>${displayCount(free)}</strong> ${tBiHtml('tokens', '词元')}</div>
+            <div class="cx-meter">
+            ${used !== null && limit ? `<div class="cx-track" aria-hidden="true"><i style="width:${Math.min(100, used / limit * 100)}%"></i></div>` : ''}
+            <div class="cx-line"><span>${tBiHtml('Used', '已用')} <b>${displayCount(used)}${used !== null && limit ? ' · ' + esc(percent(used, limit)) : ''}</b>
+            ${used !== null ? `<small>${esc(readingLabel(input))}</small>` : ''}</span>
+            <span>${limit ? `${esc(scale)} <b>${estimate}${formatNumber(limit)}</b>` : tBiHtml('Limit unknown', '上限未知')}</span></div></div>
+        </div>
+        <div class="cx-note">${message}${esc(note)}</div>
+        <details id="ctxBasisHelp"><summary id="ctxBasisInfo">${tBiHtml('How it works', '计算说明')}</summary>
+        ${tBiHtml('Tokens are units of content. Space left = limit − usage, down to zero. Switching limits only changes the comparison. Shares use the sum of categories.',
+            '词元与字数不一一对应。余量为上限减已用量，最低为零。切换只改变余量和占用比例。构成按分类合计计算。')}
+        ${dual ? `<div>${tBiHtml('Auto-summary guide', '自动整理参考线')} ${obs?.compactionLimitProvenance === 'model_guess' ? '≈ ' : ''}${formatNumber(compact)}
+        · ${tBiHtml('Model capacity', '模型总容量')} ${obs?.nativeLimitProvenance === 'model_guess' ? '≈ ' : ''}${formatNumber(native)}</div>` : ''}
+        </details>
+        ${latest ? `<button type="button" id="ctxHistoryLink" data-scroll-to="ctxHistory">${points.some(p => p.delta !== null)
+            ? tBiHtml('View changes by request', '查看每次变化') : tBiHtml('View request readings', '查看请求读数')}</button>` : ''}</section>`;
+    const data = used ? snapshot(input, reg) : null;
+    const breakdown = data?.total && used ? composition(input, data, used, limit) : null;
+    const visual = breakdown?.visual ?? (used === null ? '' : `<div class="cx-panel cx-note">${used === 0 ? tBiHtml('No context used yet.', '当前会话尚未占用上下文。')
+        : tBiHtml('Only the total is available. Category counts were not reported.', '只有当前用量，暂无分类数据。')}</div>`);
+    const history = `<template id="ctxRequestPoints">${esc(JSON.stringify(points))}</template>
+        <div id="ctxHistory"${latest ? ' tabindex="-1" role="region" aria-labelledby="ctxHistoryHeading"' : ''}>${renderHistory(points, selected?.id)}</div>
+        ${recentCache(latest, reg)}${compressionSummary(cb)}`;
+    const body = empty
+        ? `<div class="cx-panel">${tBiHtml('Open an Antigravity conversation to see its context window.', '打开 Antigravity 会话后，即可查看上下文窗口。')}</div>`
+        : summary + visual + history + (breakdown?.items ?? '');
+    return `<section class="ctx-v2-tab" data-ctx-tab="true" data-ctx-empty="${empty}" data-session-handle="${handle}"
+        data-ctx-basis="${basis}" data-ctx-limit="${limit}" data-ctx-viz="${input.vizMode ?? 'ring'}"
+        data-ctx-local="${local}" data-ctx-masked="${input.privacyMasked !== false}" aria-labelledby="tab-context-heading">${header}${body}</section>`;
 }

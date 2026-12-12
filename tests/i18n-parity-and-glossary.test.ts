@@ -1224,12 +1224,14 @@ describe('[cross-platform-i18n-helpers]', () => {
             // Prose entries in 'both' mode fold to primary host language ('en' on fr-FR, 'zh' on zh-CN)
             setDefaultHostLocaleHints({ vscodeLanguage: 'fr-FR' });
             expect(tReg('quota.eta.safe', undefined, 'plain', 'both')).toBe(
-                'On current quiet pace, lasts until reset',
+                'Likely to last until reset',
             );
+            expect(tReg('quota.eta.safe', undefined, 'technical', 'both')).toBe('Active/EWMA OLS: lasts past reset');
             setDefaultHostLocaleHints({ vscodeLanguage: 'zh-CN' });
             expect(tReg('quota.eta.safe', undefined, 'plain', 'both')).toBe(
-                '按当前静默节奏可撑至重置',
+                '按当前速度预计可用至重置',
             );
+            expect(tReg('quota.eta.safe', undefined, 'technical', 'both')).toBe('Active/EWMA OLS：预计撑过重置');
             // Short labels in 'both' mode emit structured bilingual HTML
             expect(tRegHtml('nav.context', undefined, 'plain', 'both')).toContain('class="bi-zh"');
 

@@ -26,11 +26,14 @@ import {
     type ModelPricing,
     type OrchestratorPricingMode,
 } from './pricing-store';
-import type {
-    QuotaDirectionMode,
-    QuotaRunwayEstimate,
-    QuotaWindowMode,
-    WeeklyQuotaRunwayEstimate,
+import {
+    DEFAULT_MIN_WEEKLY_ACTIVE_DAYS,
+    DEFAULT_MIN_WEEKLY_ACTIVE_HOURS,
+    DEFAULT_MIN_WEEKLY_SPAN_HOURS,
+    type QuotaDirectionMode,
+    type QuotaRunwayEstimate,
+    type QuotaWindowMode,
+    type WeeklyQuotaRunwayEstimate,
 } from './quota-runway';
 import { ICON } from './webview-icons';
 import {
@@ -779,51 +782,18 @@ function buildRunwayItemTipAttrs(poolKey: string, estimate: QuotaRunwayEstimate)
     const rateStr = typeof estimate.burnRatePctPerHour === 'number' && Number.isFinite(estimate.burnRatePctPerHour) && estimate.burnRatePctPerHour > 0
         ? `${estimate.burnRatePctPerHour.toFixed(1)}%/h`
         : '';
-    if (estimate.status === 'safe_until_reset') {
-        return richTipAttrs(
-            `models-runway-${slugKey(poolKey)}`,
-            `${poolName} · Safe Before Reset`,
-            `${poolName} · 重置前充裕`,
-            'At your current burn rate, remaining quota is projected to last past the next reset time.',
-            '按近期消耗速率估算，当前剩余配额足以支撑到下次配额重置。',
-            `Calculated from a 45-minute rolling usage window${rateStr ? ` (${rateStr})` : ''} vs the pool reset countdown.`,
-            `基于最近 45 分钟滚动窗口消耗速率${rateStr ? `（${rateStr}）` : ''}与重置倒计时对比得出。`,
-        );
-    }
-    if (estimate.status === 'at_risk') {
-        return richTipAttrs(
-            `models-runway-${slugKey(poolKey)}`,
-            `${poolName} · Quota At Risk`,
-            `${poolName} · 配额预计提前耗尽`,
-            'At your current burn rate, this quota pool may reach 0% before the next scheduled reset.',
-            '按近期消耗速率估算，该配额池可能在下次重置前提前归零。',
-            `Based on a 45-minute rolling usage window${rateStr ? ` (${rateStr})` : ''} compared against the reset countdown.`,
-            `基于最近 45 分钟滚动窗口消耗速率${rateStr ? `（${rateStr}）` : ''}与重置倒计时对比得出。`,
-        );
-    }
-    if (estimate.status === 'exhausted') {
-        return richTipAttrs(
-            `models-runway-${slugKey(poolKey)}`,
-            `${poolName} · Quota Exhausted`,
-            `${poolName} · 配额已耗尽`,
-            'Remaining quota for this shared pool is 0% until the reset window completes (unless AI Credit overages are enabled).',
-            '该共享配额池剩余配额已降至 0%，需等待窗口重置（除非已开启 AI 积分超额）。',
-            'Monitored over a 45-minute rolling window.',
-            '按 45 分钟滚动窗口持续追踪。',
-        );
-    }
+    const [en, zh] = estimate.status === 'safe_until_reset'
+        ? ['Likely to last until reset at this rate.', '按近期消耗速度，预计能用到重置。']
+        : estimate.status === 'at_risk'
+            ? ['May run out before reset.', '重置前可能用完。']
+            : estimate.status === 'exhausted'
+                ? ['No quota left. Extra calls may use AI credits if enabled.', '配额已用完。若允许超额使用，可继续消耗 AI 积分。']
+                : estimate.recoveredRecently
+                    ? ['Just reset. Waiting for new usage.', '刚重置，等待新用量。']
+                    : ['Too little usage to forecast.', '记录不足，暂时无法预测。'];
     return richTipAttrs(
-        `models-runway-${slugKey(poolKey)}`,
-        `${poolName} · Burn Rate`,
-        `${poolName} · 消耗速率`,
-        estimate.recoveredRecently
-            ? 'Quota recently increased after a reset; runway will resume once new consumption is observed.'
-            : 'Recent quota burn rate measured over a 45-minute rolling window (not enough drop yet to forecast exhaustion).',
-        estimate.recoveredRecently
-            ? '配额刚经历重置恢复，待出现新消耗后会重新估算续航。'
-            : '按最近 45 分钟滚动窗口统计的消耗速率（当前下降样本较少，暂不预测耗尽时间）。',
-        rateStr ? `Current observed rate: ${rateStr}.` : 'Rolling 45-minute window vs reset countdown.',
-        rateStr ? `当前观测速率：${rateStr}。` : '采用 45 分钟滚动窗口与重置倒计时对比。',
+        `models-runway-${slugKey(poolKey)}`, poolName, poolName, en, zh,
+        `45-minute window ${rateStr}`, `最近 45 分钟 ${rateStr}`,
     );
 }
 
@@ -841,16 +811,13 @@ function buildModelsRunwayStrip(runways?: Record<string, QuotaRunwayEstimate>): 
     if (items.length === 0) { return ''; }
     const headingTip = richTipAttrs(
         'models-runway-heading',
-        'Quota Runway',
-        '配额续航',
-        'Predicts whether each shared quota pool will last until its next reset based on recent consumption speed.',
-        '根据近期配额消耗速度，预测各共享配额池能否平稳撑到下次重置。',
-        'Uses a 45-minute rolling burn-rate window (%/h) compared against the pool reset countdown.',
-        '计算口径：45 分钟滚动窗口消耗速率（%/h）对比配额重置倒计时。',
+        'Quota forecast', '配额预测',
+        'Compares the last 45 minutes of usage with time to reset.',
+        '按最近 45 分钟的用量估算配额能否用到重置。',
     );
-    return `<section class="card models-runway-card" aria-label="${esc(tBi('Quota Runway', '配额续航'))}">
+    return `<section class="card models-runway-card" aria-label="${esc(tBi('Quota forecast', '配额预测'))}">
         <div class="models-runway-head">
-            <h3${headingTip}>${ICON.clock} <span>${tBiHtml('Quota Runway', '配额续航')}</span></h3>
+            <h3${headingTip}>${ICON.clock} <span>${tBiHtml('Quota forecast', '配额预测')}</span></h3>
         </div>
         <div class="models-runway-grid acm-runway-grid">${items.join('')}</div>
     </section>`;
@@ -872,45 +839,47 @@ function buildWeeklyQuotaPaceCard(
         ? list.map((est, idx) => {
             const poolName = formatRunwayPoolName(est.pool);
             const cov = est.coverage;
-            const covStr = `${cov.activeHours.toFixed(1)}h / ${cov.minActiveHours}h · ${cov.activeDays}/${cov.minActiveDays}d`;
-            const isInsufficient = est.status === 'insufficient_history' || est.status === 'insufficient_data' || !cov.meetsThreshold;
+            const covStr = `${cov.activeHours.toFixed(1)}h / ${cov.minActiveHours}h · ${cov.activeDays}/${cov.minActiveDays}d · ${tBi('Span', '跨度')} ${cov.observedSpanHours}/${cov.minSpanHours}h`;
+            const isInsufficient = est.status === 'insufficient_history' || est.status === 'insufficient_data' || (!cov.meetsThreshold && est.status !== 'exhausted');
             const statusTone = isInsufficient
                 ? 'is-insufficient'
                 : est.status === 'safe_until_reset'
                     ? 'is-safe'
                     : est.status === 'at_risk'
                         ? 'is-risk'
-                        : 'is-exhausted';
+                        : est.status === 'exhausted' ? 'is-exhausted' : 'is-insufficient';
             const detailHtml = isInsufficient
                 ? `<span class="weekly-pace-badge is-insufficient" data-weekly-status="insufficient_history">${tHtml('quota.insufficientHistory')}</span><span class="weekly-pace-meta">${tHtml('quota.activeHoursSample')}: ${esc(covStr)}</span>`
                 : `<span class="weekly-pace-badge ${statusTone}" data-weekly-status="${esc(est.status)}">${est.status === 'safe_until_reset'
-                    ? tBiHtml('On Pace (Safe)', '节奏安全')
+                    ? tBiHtml('Likely to last until reset', '预计能用到重置')
                     : est.status === 'at_risk'
                         ? tBiHtml('At Risk Before Reset', '重置前可能耗尽')
-                        : tBiHtml('Exhausted', '已耗尽')}</span>`
+                        : est.status === 'exhausted' ? tBiHtml('Exhausted', '已耗尽')
+                            : est.status === 'reset_time_unknown' ? tBiHtml('Reset time unavailable', '暂无重置时间')
+                                : tHtml('quota.customModelIsolated')}</span>`
                 + `<span class="weekly-pace-meta">${tHtml('quota.burnRate')}: ${est.burnRatePctPerActiveHour !== null ? `${est.burnRatePctPerActiveHour.toFixed(1)}%/h` : '—'} · ${est.projectedDailyBurnPct !== null ? `${est.projectedDailyBurnPct.toFixed(1)}%/d` : '—'} · ${esc(covStr)}</span>`;
             const tip = richTipAttrs(
                 `models-weekly-pace-${idx}-${slugKey(est.pool)}`,
                 `${poolName} · Weekly Pace`,
                 `${poolName} · 周节奏`,
-                isInsufficient ? `Insufficient active-hours history (${covStr}).` : `Active-hours burn pace (${covStr}, offline gaps excluded).`,
-                isInsufficient ? `活跃时长历史不足（${covStr}）。` : `按实测活跃时段估算（${covStr}，排除离线空洞）。`,
+                isInsufficient ? `Insufficient active-hours history (${covStr}).` : `Based on active hours (${covStr}, offline gaps excluded).`,
+                isInsufficient ? `活跃时长历史不足（${covStr}）。` : `按实测活跃时段估算（${covStr}，不计离线时间）。`,
             );
             return `<div class="models-runway-item weekly-pace-item" data-weekly-pool="${esc(est.pool)}" data-weekly-meets-threshold="${cov.meetsThreshold ? 'true' : 'false'}"${tip}><span class="models-runway-pool">${esc(poolName)} (${esc(est.window)})</span><div class="weekly-pace-body">${detailHtml}</div></div>`;
         }).join('')
-        : `<div class="models-runway-item weekly-pace-item" data-weekly-meets-threshold="false" data-weekly-status="insufficient_history"><span class="weekly-pace-badge is-insufficient">${tHtml('quota.insufficientHistory')}</span><span class="weekly-pace-meta">${tHtml('quota.activeHoursSample')}: ≥2h / ≥2d</span></div>`;
+        : `<div class="models-runway-item weekly-pace-item" data-weekly-meets-threshold="false" data-weekly-status="insufficient_history"><span class="weekly-pace-badge is-insufficient">${tHtml('quota.insufficientHistory')}</span><span class="weekly-pace-meta">${tBiHtml('Minimum activity', '至少活跃')} ${DEFAULT_MIN_WEEKLY_ACTIVE_HOURS}h / ${DEFAULT_MIN_WEEKLY_ACTIVE_DAYS}d · ${tBiHtml('Minimum span', '记录至少跨越')} ${DEFAULT_MIN_WEEKLY_SPAN_HOURS}h</span></div>`;
 
     const headTip = richTipAttrs(
         'models-weekly-pace-heading',
         'Weekly Active-Hours Quota Pace Forecast',
         '周活跃时长节奏预测',
-        'Uses persisted hourly active buckets (excluding offline gaps), or shows Insufficient history below threshold.',
-        '基于持久化活跃小时样本（排除离线空洞）预测周节奏；覆盖不足时显示「历史不足」。',
+        'Based on recorded active hours, excluding offline time.',
+        '用活跃时段的记录估算本周用量，不计离线时间。',
     );
 
     return `<section class="card models-weekly-pace-card" id="modelsWeeklyPaceCard" data-weekly-forecast="true" aria-label="${esc(tBi('Weekly Active-Hours Forecast', '周活跃时长节奏预测'))}">
         <div class="models-runway-head">
-            <h3${headTip}>${ICON.clock} <span>${tHtml('quota.weeklyActiveForecast')}</span></h3>
+            <h3${headTip}>${ICON.clock} <span>${tBiHtml('Weekly usage forecast', '本周用量预测')}</span></h3>
         </div>
         <div class="models-runway-grid acm-runway-grid">${itemsHtml}</div>
     </section>`;
@@ -930,54 +899,18 @@ export function buildModelsTabContent(
         parts.push(staleHtml);
     }
 
-    // 1. Default Model Card
-    const defaultModelHtml = buildDefaultModelCard(userInfo);
-    if (defaultModelHtml) {
-        parts.push(defaultModelHtml);
-    }
-
-    // 1b. Orchestrator Settings Card (live Jetbox + Mendel roles + effective per-1M rates)
-    const orchestratorSettingsHtml = buildOrchestratorSettingsCard(options.orchestratorSettings, {
-        customPricing: options.customPricing,
-        orchestratorPricingMode: options.orchestratorPricingMode,
-    });
-    if (orchestratorSettingsHtml) {
-        parts.push(orchestratorSettingsHtml);
-    }
-
     // 2. Personal Model Quota Grid (dual-window 5h + Weekly + Runway + Weekly Active-Hours Forecast + Custom-Model Isolation)
     const quotaHtml = buildModelQuotaGrid(sortedConfigs, {
-        quotaSummary: options.quotaSummary,
-        quotaWindowMode: options.quotaWindowMode,
-        quotaDirectionMode: options.quotaDirectionMode,
-        quotaCapSummary: options.quotaCapSummary,
-        quotaCapEstimator: options.quotaCapEstimator,
-        agyUsageCliStatus: options.agyUsageCliStatus,
-        displayCurrency: options.displayCurrency,
-        customFxRate: options.customFxRate,
-        ...(Object.prototype.hasOwnProperty.call(options, 'customFxCurrency') ? { customFxCurrency: options.customFxCurrency } : {}),
-        privacyMasked: options.privacyMasked,
+        ...options,
         account: options.account ?? userInfo?.email,
-        isCustomModelActive: options.isCustomModelActive,
-        viewportWidthPx: options.viewportWidthPx,
         showAgyCalibrate: true,
-        quotaValuationBasis: options.quotaValuationBasis,
-        quotaView: options.quotaView,
-        quotaSortCol: options.quotaSortCol,
-        quotaSortDir: options.quotaSortDir,
-        quotaCurves: options.quotaCurves,
-        selectedQuotaCurveId: options.selectedQuotaCurveId,
-        copyRegister: options.copyRegister,
-        a11yPatternOverlay: options.a11yPatternOverlay,
-        showEmpiricalDisclaimer: options.showEmpiricalDisclaimer,
-        nowMs: options.nowMs,
     });
     if (options.isCustomModelActive) {
         parts.push(buildCustomModelBannerHtml());
         const byokSummaryTip = richTipAttrs(
             'models-byok-pools-summary',
-            'BYOK / Custom Model Isolation',
-            'BYOK / 自定义模型配额隔离',
+            'Custom provider',
+            '自定义模型',
             'BYOK (Bring Your Own Key) and custom-* models use your own API provider and do not consume Google Antigravity shared quota pools.',
             'BYOK（自带 API 密钥）与 custom-* 自定义模型走独立接口，不消耗 Google Antigravity 共享配额池。',
             'Pools are collapsed and low-quota alerts are suppressed while this session is active.',
@@ -988,15 +921,17 @@ export function buildModelsTabContent(
             ${quotaHtml}
         </details>`);
     } else {
-        const runwayHtml = buildModelsRunwayStrip(options.quotaRunways);
-        if (runwayHtml) {
-            parts.push(runwayHtml);
-        }
-        const weeklyPaceHtml = buildWeeklyQuotaPaceCard(options.weeklyRunways, options.quotaSummary);
-        if (weeklyPaceHtml) {
-            parts.push(weeklyPaceHtml);
-        }
-        parts.push(quotaHtml);
+        parts.push(quotaHtml, buildModelsRunwayStrip(options.quotaRunways),
+            buildWeeklyQuotaPaceCard(options.weeklyRunways, options.quotaSummary));
+    }
+
+    const roles = buildOrchestratorSettingsCard(options.orchestratorSettings, {
+        customPricing: options.customPricing,
+        orchestratorPricingMode: options.orchestratorPricingMode,
+    });
+    parts.push(buildDefaultModelCard(userInfo));
+    if (roles) {
+        parts.push(`<details id="modelRoles" class="usage-fold"><summary>${tBiHtml('Orchestrator, executor & rates', '编排、执行模型与费率')}</summary>${roles}</details>`);
     }
 
     // 3. Official Model Info Grid
@@ -1057,4 +992,90 @@ export function buildModelsTabContent(
     }
 
     return parts.join('');
+}
+
+/** Shared quotas pane, including its account slot. */
+export function getModelsTabStyles(): string {
+    return `
+    #slot-models :is(.models-runway-card,.models-weekly-pace-card,.models-runway-item) { padding:0; border:0; background:none; }
+    #slot-models .model-quota-section + .card { margin-top:var(--ed-gap); }
+    #slot-models .weekly-pace-item { align-items:start; }
+    #slot-models .model-quota-section { overflow-wrap:anywhere; }
+    #q-check-info { display:grid; place-items:center; cursor:pointer; color:var(--ed-highlight); width:30px; height:30px; list-style:none; }
+    #q-check-help[open] { max-width:60ch; }
+    #slot-models .quota-calibrate-btn { white-space:normal; height:auto; }
+    #model-quota-heading { font-size:clamp(19px,2vw,25px); }
+    .q-note { color:var(--ed-ink-secondary); margin:0 0 16px; }
+    #slot-models .model-grid { display:block; border-bottom:1px solid var(--ed-border); }
+    #slot-models .model-card {
+        --q-gap:clamp(12px,4vw,52px); background:none; border:0; border-radius:0;
+        border-top:1px solid var(--ed-border); padding:16px 0;
+    }
+    #slot-models :is(.q-row,.q-expand) {
+        display:grid; grid-template-columns:minmax(0,1fr) repeat(2,minmax(0,1.1fr)); align-items:center;
+        gap:12px var(--q-gap); padding:18px; border-radius:12px;
+    }
+    summary.q-row { list-style:none; cursor:pointer; }
+    .q-row::-webkit-details-marker { display:none; }
+    @media(hover:hover) { summary.q-row:hover { background:var(--ed-surface-well); } }
+    [open] > .q-row { background:var(--ed-soft); }
+    .q-action { color:var(--ed-highlight); font-size:13px; }
+    .q-action::after { content:""; display:inline-block; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); margin:0 8px 3px; }
+    [open] > .q-row .q-action::after { transform:rotate(225deg); margin-bottom:0; }
+    #slot-models .model-card-name { flex-direction:column; align-items:start; font:620 clamp(19px,2vw,23px)/1.35 var(--ed-numbers); letter-spacing:-.02em; gap:12px; }
+    #slot-models .quota-dual-row,.q-single { grid-column:2/-1; min-width:0; }
+    #slot-models .quota-dual-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:3px var(--q-gap); margin:0; }
+    #slot-models .quota-dual-item { display:grid; grid-row:span 3; grid-template-rows:subgrid; row-gap:3px; }
+    #slot-models .quota-dual-head { align-items:center; }
+    .q-row .icon { color:var(--ed-highlight); vertical-align:middle; }
+    #slot-models .quota-dual-pct { font-family:var(--ed-numbers,inherit); font-size:clamp(24px,3vw,35px); font-weight:650; line-height:1.35; font-variant-numeric:tabular-nums; letter-spacing:-.025em; }
+    #slot-models .quota-dual-pct .is-unknown { color:var(--ed-unknown); font-size:.68em; }
+    #slot-models .quota-bar-wrap { margin:8px 0; height:clamp(8px,1vw,9px); }
+    #slot-models .quota-bar-wrap.is-unknown { opacity:1; outline:1px dashed var(--ed-unknown); outline-offset:-1px; }
+    #slot-models .quota-bar { border-radius:0; }
+    body:not([data-a11y-pattern="true"]) #slot-models .q-pattern-off,
+    body[data-a11y-pattern="false"] #slot-models .quota-bar svg { display:none; }
+    #slot-models summary.q-row [data-tip-body] { cursor:pointer; }
+    #slot-models .model-card-meta { flex-wrap:wrap; align-items:start; gap:4px; margin:0; }
+    #slot-models .model-card-reset { color:var(--ed-ink-secondary); font-size:clamp(12px,1.1vw,14px); }
+    #slot-models :is(.q-warn,.quota-cap-mix-note,.is-warn) { color:var(--ed-warn-text); }
+    #slot-models :is(.hanko-alert,.quota-cap-delta-badge.is-danger) { color:var(--ed-danger-text); }
+    #slot-models .q-expand { background:var(--ed-surface-well); align-items:start; }
+    #slot-models .quota-cap-bar-meta { display:grid; justify-items:start; justify-content:stretch; margin:0; font-size:13px; }
+    #slot-models .q-expand > * { min-width:0; }
+    #slot-models .quota-cap-value { font-size:15px; color:var(--ed-ink); }
+    #slot-models .quota-cap-disclaimer { grid-column:1/-1; font-size:12px; color:var(--ed-ink-secondary); }
+    #slot-models :is(.quota-cap-pin-btn,.model-quota-details > summary) { min-height:var(--ed-control-height); font-size:13px; white-space:normal; }
+    #slot-models .model-quota-details { border:0; padding:0 1%; margin:0; }
+    #slot-models .model-quota-details > summary { flex-wrap:nowrap; }
+    #slot-models .quota-cycle-history-details .sr-only { white-space:normal; }
+    #slot-models .model-quota-details > summary::before { flex:none; }
+    #slot-models .quota-cycle-table { font-size:12px; }
+    #slot-models .quota-cycle-table :is(th,td) { white-space:normal; }
+    #slot-models .quota-cycle-table td:nth-child(3) { font-weight:650; }
+    @media(max-width:740px) {
+        #slot-models :is(.q-row,.q-expand) { grid-template-columns:repeat(2,minmax(0,1fr)); padding:4px; }
+        #slot-models .q-expand { padding:12px; margin-top:12px; }
+        #slot-models :is(.q-row > *,.q-expand > :first-child) { grid-column:1/-1; }
+        #slot-models .model-card-name { flex-direction:row; align-items:center; justify-content:space-between; }
+        #slot-models .quota-cycle-table thead { position:absolute; clip-path:inset(100%); width:1px; height:1px; overflow:hidden; }
+        #slot-models .quota-cycle-table tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border-bottom:1px solid var(--ed-border); }
+        #slot-models .quota-cycle-table td { border:0; }
+        #slot-models .quota-cycle-table td::before { content:attr(data-label); display:block; color:var(--ed-ink-secondary); font-weight:400; }
+    }
+    @media(max-width:440px) {
+        #slot-models .q-expand { grid-template-columns:minmax(0,1fr); }
+        #slot-models .quota-dual-head { gap:2px; }
+        #slot-models .q-row { padding-inline:0; }
+        body[data-lang="both"] #slot-models .quota-dual-head { display:grid; justify-content:stretch; }
+        #slot-models .quota-dual-pct { margin-left:auto; }
+        #slot-models .model-quota-details li { grid-template-columns:1fr; }
+    }
+    #slot-models .spec-catalog-summary { min-height: var(--ed-control-height); padding-block: 0; }
+    #slot-profile .profile-body-grid { gap: var(--ed-gap); }
+    #slot-profile :is(.profile-identity,.profile-ai) { padding: var(--ed-pad); overflow-wrap: anywhere; }
+    #slot-profile .profile-wait { display:flex; flex-wrap:wrap; gap:var(--ed-gap-sm); align-items:center; }
+    #slot-profile .profile-wait > * { margin:0; }
+    #slot-profile .profile-wait p { color:var(--ed-ink-muted); font-size:.8125rem; }
+    `;
 }

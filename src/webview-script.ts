@@ -1,4 +1,4 @@
-import { t, tBi } from './i18n';
+import { type CopyRegister, getCopyRegister, t, tBi } from './i18n';
 import { CDP_DIAG_SHARED, STG_SHARED_PAIRS } from './webview-settings-tab';
 import {
     SUBSCRIPTION_PLAN_PRESET_ORDER,
@@ -65,14 +65,14 @@ openedText\t✓\tOpened\t已打开
 revealedText\t✓\tRevealed\t已定位
 openFailedText\t\tOpen failed\t打开失败
 revealFailedText\t\tReveal failed\t定位失败
-invalidBillingDayText\t\tInvalid\t无效
+invalidBillingDayText\t\tCheck the value\t请核对输入值
 invalidPricingText\t\tEnter a non-negative price in every field of each row, or clear the entire row.\t请为每行的所有字段填写非负价格，或清空整行。
 checkingUpdatesText\t\tChecking...\t正在检查...
 upgradingText\t\tUpgrading...\t正在升级...
 upToDateText\t✓\tUp to date\t已是最新
 updateAvailableText\t\tUpdate available\t有可用更新
-upgradeDoneText\t✓\tUpgraded — reload to apply\t升级完成，重启后生效
-exportedText\t✓\tExported\t已导出
+upgradeDoneText\t✓\tFiles updated. Reload the plugin.\t文件已更新，请重新加载插件
+exportedText\t\tExport requested\t已请求导出
 cdpCheckingText\t\tChecking CDP...\t正在检测 CDP...
 cdpLauncherCreatingText\t\tCreating launcher...\t正在生成启动器...
 cdpLauncherRemovingText\t\tRemoving launcher...\t正在移除启动器...
@@ -81,12 +81,12 @@ closeTipAriaText\t\tClose tip\t关闭说明
 grLoadedText\t✓\tLoaded\t已加载
 grFailedText\t\tAction failed\t操作失败
 grStandaloneBlockedText\t\tRequires App sidecar or IDE window (blocked in standalone browser).\t仅限 App 侧栏或 IDE 窗口内操作（独立预览已禁用）。
-privacyRemaskingText\t\tRefreshing masked view…\t正在刷新隐私遮罩视图…
-privacyRemaskFailedText\t\tRe-mask refresh failed — sensitive data stays hidden.\t隐私遮罩刷新失败，敏感数据已保持隐藏。
+privacyRemaskingText\t\tHiding private details…\t正在隐藏隐私信息…
+privacyRemaskFailedText\t\tRefresh failed. Private details remain hidden.\t隐私遮罩刷新失败，敏感数据已保持隐藏。
 privacyRetryBtnText\t\tRetry\t重试
-handoffStaleRevisionText\t\tContext updated — click Handoff v2 Preview again to refresh.\t上下文已更新，请重新点击「交接提示词 v2 预览」刷新。`;
+handoffStaleRevisionText\t\tContext changed. Reopen the handoff preview.\t上下文已变动，请重新打开交接预览。`;
 
-function buildWebviewClientConfig(buildIdOverride?: string): WebviewClientConfigPayload {
+function buildWebviewClientConfig({ buildId, copyRegister = getCopyRegister() }: WebviewScriptOptions): WebviewClientConfigPayload {
     const d = CDP_DIAG_SHARED;
     const stringsMap: Record<string, string> = {};
     for (const [k, [en, zh]] of Object.entries(STG_SHARED_PAIRS)) {
@@ -109,17 +109,23 @@ function buildWebviewClientConfig(buildIdOverride?: string): WebviewClientConfig
     stringsMap.cdpDiagEvalErrorTpl = tBi(d.evalErrorEn, d.evalErrorZh);
     stringsMap.cdpDiagConnectedTpl = tBi(d.connectedEn, d.connectedZh);
     stringsMap.emptyAccountPopoverHtml = `<p class="empty-msg">${tBi('No account data yet.', '暂无账号数据。')}</p>`;
-    stringsMap.pinBaselineText = t('quota.action.pinBaseline');
-    stringsMap.unpinBaselineText = t('quota.action.unpinBaseline');
-    stringsMap.baselinePinnedText = `✓ ${t('quota.provenance.pinned')}`;
-    stringsMap.baselineUnpinnedText = `✓ ${t('quota.action.unpinBaseline')}`;
-    stringsMap.agyCalibrateBtnText = t('quota.agyUsage.calibrate');
-    stringsMap.agyCalibratingText = t('quota.agyUsage.calibrating');
-    stringsMap.agyCalibratedText = t('quota.agyUsage.calibrated');
+    // A register change can arrive before the next full shell render.
+    stringsMap.quotaCopyRegister = copyRegister;
+    const quotaCopy = (key: string, plain: string, technical: string) => {
+        stringsMap[key] = copyRegister === 'technical' ? technical : plain;
+        stringsMap[key + 'Alt'] = copyRegister === 'technical' ? plain : technical;
+    };
+    quotaCopy('pinBaselineText', tBi('Save as reference', '保存为参考值'), t('quota.action.pinBaseline'));
+    quotaCopy('unpinBaselineText', tBi('Unpin reference', '取消固定参考值'), t('quota.action.unpinBaseline'));
+    quotaCopy('baselinePinnedText', tBi('Reference saved', '已保存参考值'), t('quota.provenance.pinned'));
+    quotaCopy('baselineUnpinnedText', tBi('Reference unpinned', '已取消固定参考值'), tBi('Unpinned baseline', '已取消固定基线'));
+    quotaCopy('agyCalibrateBtnText', tBi('Check latest quota', '核对最新配额'), t('quota.agyUsage.calibrate'));
+    quotaCopy('agyCalibratingText', tBi('Checking…', '正在核对…'), t('quota.agyUsage.calibrating'));
+    quotaCopy('agyCalibratedText', tBi('Quota checked', '已核对'), t('quota.agyUsage.calibrated'));
     stringsMap.agyNotFoundText = t('quota.agyUsage.notFound');
     stringsMap.agyCooldownText = t('quota.agyUsage.cooldown');
     return {
-        buildId: buildIdOverride || WEBVIEW_CLIENT_BUILD_ID,
+        buildId: buildId || WEBVIEW_CLIENT_BUILD_ID,
         subscriptionPlanPlaceholders: SUBSCRIPTION_PLAN_PLACEHOLDERS,
         defaultSubscriptionFeePlaceholder: DEFAULT_SUBSCRIPTION_FEE_PLACEHOLDER,
         a11y: {
@@ -139,8 +145,8 @@ function buildWebviewClientConfig(buildIdOverride?: string): WebviewClientConfig
             privacyRevealed: t('a11y.privacyRevealed'),
             backupImported: tBi('Settings backup imported', '设置备份已导入'),
             backupImportFailed: tBi('Settings backup import failed', '设置备份导入失败'),
-            handoffLoading: tBi('Generating Handoff v2 preview...', '正在生成交接提示词 v2 预览...'),
-            handoffFailed: tBi('Unable to generate Handoff v2 preview', '无法生成交接提示词 v2 预览'),
+            handoffLoading: tBi('Preparing handoff preview…', '正在生成交接预览…'),
+            handoffFailed: tBi('Could not prepare handoff preview', '无法生成交接预览'),
         },
         strings: stringsMap as unknown as WebviewClientBootstrapConfig['strings'],
     };
@@ -148,6 +154,7 @@ function buildWebviewClientConfig(buildIdOverride?: string): WebviewClientConfig
 
 export interface WebviewScriptOptions {
     buildId?: string;
+    copyRegister?: CopyRegister;
 }
 
 /**
@@ -156,6 +163,6 @@ export interface WebviewScriptOptions {
  * (`src/client/browser/webview-main.ts`) with safe inline JSON serialization.
  */
 export function getScript(options: WebviewScriptOptions = {}): string {
-    const config = buildWebviewClientConfig(options.buildId);
+    const config = buildWebviewClientConfig(options);
     return `(function(){${WEBVIEW_CLIENT_BUNDLE};return __ACM_WEBVIEW_FACTORY__.mountWebviewClient(${safeJsonForInlineScript(config)});})();`;
 }

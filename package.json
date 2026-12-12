@@ -264,6 +264,34 @@
           "default": true,
           "description": "Automatically hide the Native Ambient HUD bar while viewing the Overview tab / 在概览页自动隐藏原生精简 HUD 状态条"
         },
+        "antigravityContextMonitor.showPanelHoverTooltips": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show floating rich tooltips on mouse hover inside the monitor panel. When disabled, click a help icon or badge or press Enter/Space to see details. / 在监控面板中鼠标悬停指标与徽章时自动显示浮动详情卡片。取消勾选可减少窄栏悬停干扰，仍可点击或按 Enter/Space 查看 ? 帮助图标与可固定徽章详情。"
+        },
+        "antigravityContextMonitor.themeMode": {
+          "type": "string",
+          "enum": ["auto", "light", "dark", "paper", "ink"],
+          "default": "auto",
+          "description": "Panel theme. Auto follows the host. High contrast always takes priority. / 面板主题。自动模式跟随宿主，高对比度始终优先。"
+        },
+        "antigravityContextMonitor.autoThemePair": {
+          "type": "string",
+          "enum": ["light-dark", "paper-ink"],
+          "default": "light-dark",
+          "description": "Light and dark themes used in Auto mode. / 自动模式下使用的浅色与深色主题组合。"
+        },
+        "antigravityContextMonitor.a11yPatternOverlay": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add patterns to charts so categories can be distinguished without relying on color. / 为图表添加纹理，方便通过图案区分类别。"
+        },
+        "antigravityContextMonitor.copyRegister": {
+          "type": "string",
+          "enum": ["plain", "technical"],
+          "default": "plain",
+          "description": "Use plain language or technical terms for metrics and explanations. / 指标和说明使用通俗表达或专业术语。"
+        },
         "antigravityContextMonitor.languagePreference": {
           "type": "string",
           "enum": [

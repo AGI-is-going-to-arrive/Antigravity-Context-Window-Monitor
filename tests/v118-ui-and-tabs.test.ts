@@ -5,6 +5,7 @@ import {
     describe,
     expect,
     it,
+    vi,
 } from 'vitest';
 import { buildAccountStatusPanel, buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
 import { buildCalendarExportData, buildCalendarTabContent, getCalendarTabStyles } from '../src/webview-calendar-tab';
@@ -52,11 +53,28 @@ import {
 } from '../src/webview-overview-tab';
 import { buildChatHistoryTabContent } from '../src/webview-chat-history-tab';
 import { getScript } from '../src/webview-script';
+import { buildDisplayMetadata, withDisplayMetadata } from '../src/core/display-identity';
 import { getStyles } from '../src/webview-styles';
 import { getEditorialStyles } from '../src/webview-editorial-styles';
 import { getLanguage } from '../src/i18n-core';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
 import type { GMSummary } from '../src/gm-tracker';
+
+// Exercise the current pane state code without regenerating shared build artifacts.
+vi.mock('../src/client/generated/client-bundles.generated', async importOriginal => {
+    const { buildSync } = await import('esbuild');
+    const { resolve } = await import('node:path');
+    const client = buildSync({
+        entryPoints: [resolve(__dirname, '../src/client/browser/webview-main.ts')],
+        bundle: true, write: false, minify: true, platform: 'browser', format: 'iife',
+        globalName: '__ACM_WEBVIEW_FACTORY__', target: ['es2022', 'chrome120'], charset: 'utf8',
+    });
+    return {
+        ...await importOriginal<typeof import('../src/client/generated/client-bundles.generated')>(),
+        WEBVIEW_CLIENT_BUNDLE: client.outputFiles[0].text,
+        WEBVIEW_CLIENT_BUILD_ID: 'v118-shell-test',
+    };
+});
 
 describe('[v118-tabs-plan-c]', () => {
     const langState: StateBucket = {
@@ -467,6 +485,9 @@ describe('[v118-tabs-plan-c]', () => {
                 };
 
                 const html = buildCalendarTabContent(store, 2026, 11, {
+                    workspaceDisplayIdentities: new Map([['/Users/dev/alpha-project', {
+                        workspaceLabel: 'alpha-project', workspaceHandle: 'w:' + 'a'.repeat(24),
+                    }]]),
                     currency: 'CAD',
                     subscription: { planId: 'google-ai-pro', monthlyFee: 19.99, currency: 'USD' },
                     swarmGroupCosts,
@@ -478,6 +499,9 @@ describe('[v118-tabs-plan-c]', () => {
                 expect(html).toContain('id="calWorkspaceLeaderboard"');
                 expect(html).toContain('data-workspace-leaderboard="true"');
                 expect(html).toContain('alpha-project');
+                expect(html).toContain(`data-workspace-handle="w:${'a'.repeat(24)}"`);
+                expect(html).not.toContain('/Users/dev');
+                expect(html).not.toContain('data-workspace-key');
                 expect(html).toContain('data-workspace-unattributed="true"');
                 expect(html).toContain(lang === 'zh' ? '未归属' : 'Unattributed');
                 expect(html).toContain('data-unpriced-calls="1"');
@@ -507,6 +531,22 @@ describe('[v118-tabs-plan-c]', () => {
                     now: new Date(2026, 10, 27, 12, 0, 0),
                 });
                 expect(maskedHtml).not.toContain('alpha-project');
+                expect(maskedHtml).not.toMatch(/data-workspace-(key|handle)|dev|swarm-root-1|worker-a/);
+                const projected = buildCalendarTabContent(store, 2026, 11, {
+                    privacyMasked: true, language: lang, now: new Date(2026, 10, 27),
+                    workspaceDisplayIdentities: new Map([['/Users/dev/alpha-project', {
+                        workspaceLabel: 'Local <Name>', workspaceHandle: 'w:' + 'b'.repeat(24),
+                    }]]),
+                });
+                expect(projected).toContain('Local &lt;Name&gt;');
+                expect(projected).not.toMatch(/alpha-project|alice@example|dev|Local <Name>/);
+                const invalid = buildCalendarTabContent(store, 2026, 11, {
+                    language: lang, now: new Date(2026, 10, 27),
+                    workspaceDisplayIdentities: new Map([['/Users/dev/alpha-project', {
+                        workspaceLabel: 'Do not show', workspaceHandle: 'w:invalid',
+                    }]]),
+                });
+                expect(invalid).not.toMatch(/data-workspace-handle|dev|alpha-project|Do not show/);
                 expect(maskedHtml).not.toContain('alice@example.com');
                 expect(maskedHtml).toContain(lang === 'zh' ? '项目 #1' : 'Project #1');
 
@@ -618,6 +658,54 @@ describe('[v118-tabs-plan-c]', () => {
             expect(emptySingleExport.rows).toHaveLength(0);
         });
 
+        it('keeps daily navigation available on an empty calendar and links active days across views', () => {
+            const now = new Date(2026, 10, 27, 12);
+            const store = new DailyStore();
+            const empty = buildCalendarTabContent(store, 2026, 11, { now });
+            expect(empty).toMatch(/<details [^>]*id="calEmpty"[^>]*><summary>/);
+            expect(empty).toContain('data-action="calendarFilterSource"');
+            expect(empty).not.toContain('class="cal-trend"');
+            store.restoreSnapshot({ version: 1, records: {
+                '2026-11-27': { date: '2026-11-27', cycles: [{
+                    startTime: now.toISOString(), endTime: now.toISOString(), surface: 'ide',
+                    totalReasoning: 0, totalToolCalls: 0, totalErrors: 0, totalInputTokens: 80,
+                    totalOutputTokens: 20, estSteps: 1, modelNames: [],
+                    gmTotalCalls: 1, gmTotalTokens: 100, estimatedCost: 0.42,
+                }] },
+            } });
+            const html = buildCalendarTabContent(store, 2026, 11, {
+                now, metricMode: 'cost', selectedDate: '2026-11-27', rolling371: true,
+            });
+            expect(html.match(/class="cal-trend-day[ "]/g)).toHaveLength(7);
+            expect(html).toMatch(/class="cal-trend-day selected"[^>]*calendarSelectDate[^>]*>\s*<span>\$0.42/);
+            expect(html).toMatch(/class="cal-hm-cell has-data [^"]*selected/);
+            expect(html).toMatch(/class="cal-cell has-data [^"]*selected/);
+            expect(html.match(/<button [^>]*data-heat-idx="\d+"[^>]*>/g)?.filter(tag => !tag.includes('disabled'))).toHaveLength(1);
+            expect(html).toContain('data-cal-view="both" aria-pressed="true"');
+            expect(html).toContain('id="cal-detail-2026-11-27" style="display:block"');
+        });
+
+        it('keeps model pricing editable but collapsed, including when no calls have arrived', () => {
+            const store = new PricingStore();
+            const gm = buildSummaryFromConversations([{
+                cascadeId: 'prices', title: 'Cost', totalSteps: 1, calls: [makeGmCall()],
+            }]);
+            for (const summary of [null, gm]) {
+                const html = buildPricingTabContent(summary, store);
+                const start = html.indexOf('<details id="usagePricing" class="card usage-fold">');
+                expect(start).toBeGreaterThan(0);
+                expect(html.slice(0, start)).not.toContain('pricing-input');
+                expect(html.indexOf('prc-edit-input pricing-input')).toBeGreaterThan(start);
+                expect(html.match(/id="pricingSaveBtn"/g)).toHaveLength(1);
+                expect(html.match(/id="pricingResetBtn"/g)).toHaveLength(1);
+                if (summary) {
+                    expect(html.indexOf('class="cost-panel"')).toBeGreaterThan(0);
+                    expect(html.indexOf('class="cost-panel"')).toBeLessThan(start);
+                    expect(html).toContain('id="usagePriceCatalog"');
+                }
+            }
+        });
+
         it('pricing-panel.ts formats all 10 currencies incl. CAD (CA$/A$/$) and enforces currency-bound customFxRate', async () => {
             await setLanguageToState('en', langState);
             const pricingStore = new PricingStore();
@@ -668,6 +756,7 @@ describe('[v118-tabs-plan-c]', () => {
             async (lang) => {
                 await setLanguageToState(lang, langState);
 
+                const nowMs = Date.parse('2026-11-27T10:00:00Z');
                 const quotaSummary: UserQuotaSummary = {
                     groups: [{
                         pool: 'gemini',
@@ -734,6 +823,7 @@ describe('[v118-tabs-plan-c]', () => {
 
                 setAvailableImageModelIds(['gemini-nano-banana-3', 'gemini-3.1-flash-image']);
                 const modelsWithImgHtml = buildModelsTabContent(makeUserInfo(), configs, {
+                    nowMs,
                     quotaSummary,
                     quotaWindowMode: 'tightest',
                     quotaDirectionMode: 'used',
@@ -747,6 +837,7 @@ describe('[v118-tabs-plan-c]', () => {
                 expect(imgSectionHtml).not.toMatch(/billed against the Gemini shared quota pool|消耗 Gemini 共享配额池/);
 
                 const modelsHtml = buildModelsTabContent(makeUserInfo(), configs, {
+                    nowMs,
                     quotaSummary,
                     quotaWindowMode: 'tightest',
                     quotaDirectionMode: 'used',
@@ -788,6 +879,7 @@ describe('[v118-tabs-plan-c]', () => {
 
                 // Single-window quota grid also labels window + direction while preserving >72%</span>
                 const gridHtml = buildModelQuotaGrid([makeModelConfig({ quotaInfo: { remainingFraction: 0.72, resetTime: '2026-11-27T15:00:00.000Z' } })], {
+                    nowMs,
                     quotaWindowMode: '5h',
                     quotaDirectionMode: 'remaining',
                 });
@@ -1351,6 +1443,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
         initialTabAttr?: string;
         initialAnchorAttr?: string;
         savedState?: Record<string, unknown>;
+        onStateWrite?: (state: Record<string, unknown>) => void;
         search?: string;
         hash?: string;
         bridge?: Record<string, unknown>;
@@ -1494,7 +1587,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             clearTimeout: () => {},
             acquireVsCodeApi: () => ({
                 getState: () => stateObj,
-                setState: (next: Record<string, unknown>) => { stateObj = next; },
+                setState: (next: Record<string, unknown>) => { opts.onStateWrite?.(next); stateObj = next; },
                 postMessage: (m: Record<string, unknown>) => { posted.push(m); },
             }),
             addEventListener: (type: string, fn: (e: any) => void) => {
@@ -1901,6 +1994,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             });
             expect(scoped.overview).toContain('id="overviewSwarmStrip"');
             expect(scoped.overview).not.toContain('data-swarm-partial-coverage="true"');
+            expect(/root-coord-1|worker-1|worker-2|nested-helper-1|Wave 3B Swarm/.test(JSON.stringify(scoped))).toBe(false);
             const unrelated = buildMonitorTabsPayload({ currentUsage: makeUsage({ cascadeId: 'unrelated' }), swarmTopology: topo });
             expect(unrelated.overview).not.toContain('id="overviewSwarmStrip"');
             const trajectories: TrajectorySummary[] = [];
@@ -1919,6 +2013,66 @@ describe('[v118-ui-shell-and-swarm]', () => {
             // Long worker name 320px wrapping CSS guard
             expect(getEditorialStyles()).toMatch(/\.swarm-member-name\s*\{[^}]*overflow-wrap:\s*anywhere/);
             expect(buildSwarmLiveStripHtml(null)).toBe('');
+        });
+
+        it('keys diagnostics by the displayed usage handle, independent of titles and active picker changes', () => {
+            const subject = makeUsage({ cascadeId: 'private-root' });
+            const other = makeUsage({ cascadeId: 'private-peer' });
+            const display = buildDisplayMetadata({
+                scope: { host: 'ide', windowId: 'one', explicitPrivacy: true },
+                language: 'en', secret: Buffer.alloc(32, 8),
+            }, { trajectories: [], fallbacks: [[subject, other]], active: [], settled: [] });
+            for (const currentUsage of [subject, other]) {
+                const params = withDisplayMetadata({ currentUsage, activeConversationId: other.cascadeId }, display);
+                const { overview } = buildMonitorTabsPayload(params);
+                const handle = display.displayIdentities.get(currentUsage.cascadeId)!.sessionHandle;
+                expect(overview).toContain('data-state-key="overview-diagnostics:' + handle + '"');
+            }
+        });
+
+        it.each(['app-sidecar', 'ide'] as const)('migrates only mapped diagnostics before the first %s state write', surface => {
+            const prefix = 'overview-diagnostics:';
+            const a = 's:' + 'a'.repeat(24);
+            const b = 's:' + 'b'.repeat(24);
+            const writes: string[] = [];
+            const env = createV118ShellVm({
+                surface, savedState: { zoomLevel: 110, detailsOpen: {
+                    [prefix + 'private-current']: true, [prefix + 'private-stale']: true,
+                    [prefix + 'private-peer']: true, [prefix + b]: false, 'overview-glossary': true,
+                } },
+                onStateWrite: state => writes.push(JSON.stringify(state)),
+                beforeRun: doc => {
+                    for (const [id, handle] of [['private-current', a], ['private-peer', b]]) {
+                        const option = doc.createElement('option');
+                        option.setAttribute('value', id);
+                        option.setAttribute('data-session-handle', handle);
+                        doc.body.appendChild(option);
+                    }
+                    const detail = doc.createElement('details');
+                    detail.setAttribute('id', 'overview-session-diagnostics');
+                    detail.setAttribute('data-state-key', prefix + a);
+                    doc.getElementById('tab-overview')!.appendChild(detail);
+                },
+            });
+            const detail = env.doc.getElementById('overview-session-diagnostics')!;
+            expect(detail.open).toBe(true);
+            expect(env.getState()).toMatchObject({ zoomLevel: 110, detailsOpen: {
+                [prefix + a]: true, [prefix + b]: false, 'overview-glossary': true,
+            } });
+            detail.open = false;
+            // A poll can replace this pane before the browser delivers the toggle.
+            env.win.dispatchWin('message', { origin: 'http://127.0.0.1:43210', source: env.win,
+                data: { command: 'updateTabs', tabs: { overview: '<section>refresh</section>' } } });
+            expect(env.getState().detailsOpen).toHaveProperty(prefix + a, false);
+            detail.open = true;
+            detail.dispatch('toggle');
+            expect(env.getState().detailsOpen).toHaveProperty(prefix + a, true);
+            detail.setAttribute('data-state-key', prefix + 'private-obsolete');
+            detail.open = false;
+            detail.dispatch('toggle');
+            expect(env.getState().detailsOpen).toMatchObject({ [prefix + a]: true, [prefix + b]: false });
+            expect(writes.length).toBeGreaterThan(0);
+            expect(writes.join('')).not.toContain('private-');
         });
 
         it('keeps a newly expanded member through a poll that arrives before the native toggle event', () => {
@@ -2479,13 +2633,17 @@ describe('[v118-ui-shell-and-swarm]', () => {
             expect(ideEnv.posted).toContainEqual({ command: 'importSettingsBackup', json: '{"schemaVersion":1}' });
         });
 
-        it('enforces v2 Quotas usedPct Graphite/Amber/Vermilion thresholds, ±5% pace deadband, 7-state reset_time_unknown OLS, valid quoted SVG 3-axis chart, and basis-aware aligned table sort', async () => {
+        it('enforces v2 Quotas usedPct horizon/warning/danger thresholds, ±5% pace deadband, 7-state reset_time_unknown OLS, valid quoted SVG 3-axis chart, and basis-aware aligned table sort', async () => {
             await setLanguageToState('en', memState);
 
-            // 1. Strictly usedPct coloring (<65% Graphite, 65..84.99% Amber, >=85% Vermilion + hanko)
-            expect(resolveQuotaUsedBarVisual(36)).toMatchObject({ usedPct: 64, barTone: 'is-healthy', barColor: 'var(--ed-chrome-fill)', showHankoAlert: false });
+            // 1. Normal colors distinguish horizons. Both use the same severity thresholds.
+            expect(resolveQuotaUsedBarVisual(36)).toMatchObject({ usedPct: 64, barTone: 'is-healthy', barColor: 'var(--ed-short)', showHankoAlert: false });
+            expect(resolveQuotaUsedBarVisual(36, '7d')).toMatchObject({ usedPct: 64, barTone: 'is-healthy', barColor: 'var(--ed-week)', showHankoAlert: false });
             expect(resolveQuotaUsedBarVisual(35)).toMatchObject({ usedPct: 65, barTone: 'is-warn', barColor: 'var(--ed-warn)', showHankoAlert: false });
             expect(resolveQuotaUsedBarVisual(15)).toMatchObject({ usedPct: 85, barTone: 'is-attention', barColor: 'var(--ed-danger)', showHankoAlert: true });
+            for (const remaining of [35, 15]) {
+                expect(resolveQuotaUsedBarVisual(remaining, '7d')).toEqual(resolveQuotaUsedBarVisual(remaining));
+            }
 
             // 2. Symmetric inclusive [-5%, +5%] pace deadband
             expect(evaluateQuotaPaceDeadband(55, 50).status).toBe('on_pace');
