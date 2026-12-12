@@ -1157,11 +1157,11 @@ export function buildRolling371HeatmapGrid(
     };
 }
 
-function heatmapPatternForLevel(level: 0 | 1 | 2 | 3 | 4): string {
-    if (level === 4) { return 'acm-pat-solid'; }
-    if (level === 3) { return 'acm-pat-danger-cross'; }
-    if (level === 2) { return 'acm-pat-warn-hatch'; }
-    return 'acm-pat-ochre';
+// Keep the swatch and cell identical across live texture changes. Higher levels use CSS.
+export function heatmapTexture(level: number): string {
+    return level === 1
+        ? '<svg width="100%" height="100%" aria-hidden="true"><rect width="100%" height="100%" fill="url(#acm-pat-ochre)"/></svg>'
+        : '';
 }
 
 const FULL_WEEKDAYS_EN = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
@@ -1194,7 +1194,6 @@ export function buildRolling371HeatmapSectionHtml(
     const biHtml = (en: string, zh: string) => tBiHtml(en, zh, ' / ', lang);
     const metric: UsageHeatmapMetric = options.metric ?? 'tokens';
     const currency: CurrencyInput = options.currency ?? 'USD';
-    const cbPatOn = Boolean(options.a11yPatternOverlay);
     const grid = buildRolling371HeatmapGrid(anchorDate, filteredDays, metric);
     const todayKey = options.todayKey || grid.endDateKey;
     const selectedDate = options.selectedDate || '';
@@ -1242,9 +1241,7 @@ export function buildRolling371HeatmapSectionHtml(
             );
             const aria = `${dateStr} (${wdName}) · ${dayRec ? `${formatTokensCompact(slot.totalTokens)} tokens · ${costText} · ${slot.calls} ${bi('calls', '调用')}` : bi('No activity', '无记录')}`;
             const cls = `cal-hm-cell${dayRec ? ' has-data' : ''} cal-lvl-${slot.level}${isTodayCell ? ' is-today' : ''}${isSelected ? ' selected' : ''}${metric === 'cost' ? ' is-cost' : ''}`;
-            const patInner = (cbPatOn && slot.level > 0)
-                ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${heatmapPatternForLevel(slot.level)})"/></svg>`
-                : '';
+            const patInner = heatmapTexture(slot.level);
             slotHtmlList.push(`<button type="button" class="${cls}" ${dayRec ? 'data-action="calendarSelectDate"' : 'disabled'} data-heat-idx="${slot.dayIndex}" data-heat-col="${w}" data-heat-lvl="${slot.level}" data-dow="${slot.dow}" data-cal-date="${esc(dateStr)}" data-cal-level="${slot.level}" aria-pressed="${isSelected}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(aria)}">${patInner}</button>`);
         }
         colHtmlList.push(`<div class="cal-hm-col" data-heat-week-col="${w}">${slotHtmlList.join('')}</div>`);
@@ -1257,9 +1254,7 @@ export function buildRolling371HeatmapSectionHtml(
     }).join('');
 
     const legendSwatches = ([0, 1, 2, 3, 4] as const).map(lvl => {
-        const inner = (cbPatOn && lvl > 0)
-            ? `<svg width="100%" height="100%" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${heatmapPatternForLevel(lvl)})"/></svg>`
-            : '';
+        const inner = heatmapTexture(lvl);
         return `<span class="cal-hm-swatch cal-lvl-${lvl}${metric === 'cost' ? ' is-cost' : ''}" data-legend-lvl="${lvl}" aria-hidden="true">${inner}</span>`;
     }).join('');
 
@@ -2100,7 +2095,7 @@ function buildHeatmapSection(
                     `相对强度 ${level}/4 档（对照当前窗口峰值）· 点击展开当日明细。`,
                 );
                 const cls = `cal-hm-cell has-data cal-lvl-${level}${isTodayCell ? ' is-today' : ''}${isSelected ? ' selected' : ''}${metricMode === 'cost' ? ' is-cost' : ''}`;
-                colCells.push(`<button type="button" class="${cls}" data-action="calendarSelectDate" data-cal-date="${esc(dateStr)}" data-cal-level="${level}" aria-pressed="${isSelected}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(tip)}"></button>`);
+                colCells.push(`<button type="button" class="${cls}" data-action="calendarSelectDate" data-cal-date="${esc(dateStr)}" data-cal-level="${level}" aria-pressed="${isSelected}"${calRichTipRawAttrs(`cal-hm-${dateStr}`, tipTitle, tipBody, tipMeta)} aria-label="${esc(tip)}">${heatmapTexture(level)}</button>`);
             } else {
                 const emptyTip = `${dateStr} · ${bi('No activity', '无记录')}`;
                 const emptyBody = isFuture
@@ -2115,7 +2110,7 @@ function buildHeatmapSection(
     }
 
     const legendCells = [0, 1, 2, 3, 4]
-        .map(lvl => `<span class="cal-hm-swatch cal-lvl-${lvl}${metricMode === 'cost' ? ' is-cost' : ''}" aria-hidden="true"></span>`)
+        .map(lvl => `<span class="cal-hm-swatch cal-lvl-${lvl}${metricMode === 'cost' ? ' is-cost' : ''}" aria-hidden="true">${heatmapTexture(lvl)}</span>`)
         .join('');
     const legendTip = calRichTipAttrs(
         'cal-hm-legend',
@@ -3427,14 +3422,16 @@ export function getCalendarTabStyles(): string {
         .cal-lvl-3 { background:color-mix(in srgb,var(--ed-bar) 72%,var(--ed-surface)); }
         .cal-lvl-4 { background:var(--ed-bar); }
         .cal-hm-cell.is-today { border:1px solid var(--ed-ink); }
-        .cal-hm-cell.has-data.cal-lvl-0 { border:1px dashed var(--ed-unknown); }
         .cal-hm-cell.selected { outline:2px solid var(--ed-selected); outline-offset:1px; border:1px solid var(--ed-surface); }
-        [data-a11y-pattern=true] :is(.cal-lvl-1,.cal-lvl-2,.cal-lvl-3,.cal-lvl-4):not([data-heat-idx],[data-legend-lvl]) {
-            background-image:repeating-linear-gradient(135deg,transparent 0 var(--cal-step,7px),var(--ed-ink) var(--cal-step,7px) calc(var(--cal-step,7px) + 1px));
+        .cal-lvl-1 svg { display:none; pointer-events:none; border-radius:inherit; }
+        [data-a11y-pattern=true] .cal-lvl-1 svg { display:block; }
+        [data-a11y-pattern=true] :is(.cal-lvl-2,.cal-lvl-3) {
+            --cal-hatch:repeating-linear-gradient(135deg,var(--ed-bar) 0 2px,transparent 2px 5px);
+            background:var(--cal-hatch) var(--ed-surface);
         }
-        .cal-lvl-2 { --cal-step:5px; }
-        .cal-lvl-3 { --cal-step:3px; }
-        .cal-lvl-4 { --cal-step:2px; }
+        [data-a11y-pattern=true] .cal-lvl-3 {
+            background-image:var(--cal-hatch),repeating-linear-gradient(45deg,var(--ed-bar) 0 2px,transparent 2px 5px);
+        }
         .cal-month-section { margin-top:14px; min-width:0; }
         .cal-nav { display:flex; align-items:center; gap:10px; justify-content:space-between; margin-bottom:8px; }
         .cal-nav-btn { min-width:32px; }
@@ -3504,15 +3501,26 @@ export function getCalendarTabStyles(): string {
         .cal-clear-confirm { margin-block:10px; }
         .cal-clear-confirm-btn { border-color:var(--ed-danger); }
         #slot-calendar :focus-visible { outline:2px solid var(--ed-focus); outline-offset:1px; }
-        #slot-calendar .cal-cum-seg:focus-visible { outline-offset:-2px; }
+        #slot-calendar .cal-cum-seg:focus-visible { outline-color:var(--ed-surface); outline-offset:-2px; }
         @media (hover:hover) {
             :is(.cal-export-btn,.cal-pill-btn:not(.is-active),.cal-nav-btn,.cal-bar-row,.cal-peak-chip,.cal-clear-btn,.cal-cell,.cal-trend-day):enabled:hover { background:var(--ed-soft); }
-            .cal-hm-cell:enabled:hover { outline:1px solid var(--ed-ink); }
+            .cal-hm-cell:enabled:hover:not(.selected) { outline:1px solid var(--ed-ink); }
         }
         :is([data-acm-theme^=hc],[data-vscode-theme-kind^=vscode-high-contrast]) :is(.cal-hm-cell,.cal-hm-swatch,.cal-bar-track,.cal-tok-bar,.cal-model-bar,.cal-cum-seg,.cal-cell.has-data) { border:1px solid var(--ed-control-border); }
+        .cal-hm-cell.has-data.cal-lvl-0 { border:1px dashed var(--ed-unknown); }
         @media (forced-colors:active) {
+            :is(.cal-hm-cell,.cal-hm-swatch) {
+                forced-color-adjust:none; --ed-bar:CanvasText; --ed-surface:Canvas; --ed-surface-well:Canvas;
+                --ed-ink:CanvasText; --ed-focus:Highlight; --ed-unknown:CanvasText; --ed-control-border:CanvasText;
+            }
+            [data-a11y-pattern=true] .cal-lvl-1 svg { display:none; }
+            [data-a11y-pattern=true] .cal-lvl-1 { background:radial-gradient(CanvasText 1.25px,Canvas 1.25px) 0 0/6px 6px; }
+            :is(.cal-trend-track i,.cal-dot,.cal-bar-fill,.cal-model-bar-fill,.cal-ws-bar-fill,.cal-cum-seg) {
+                forced-color-adjust:none; background:CanvasText!important; --ed-surface:Canvas;
+            }
+            .cal-cum-seg + .cal-cum-seg { border-inline-start:1px solid Canvas; }
             :is(.cal-cell,.cal-hm-cell,.cal-trend-day).selected { outline:2px solid Highlight; }
-            .cal-hm-cell.has-data, .cal-pill-btn.is-active { border:2px solid ButtonText; }
+            .cal-hm-cell.has-data:not(.cal-lvl-0), .cal-pill-btn.is-active { border:2px solid ButtonText; }
         }
         @media (min-width:940px) {
             .cal-activity-card:has(.cal-trend):has(.cal-month-section) {

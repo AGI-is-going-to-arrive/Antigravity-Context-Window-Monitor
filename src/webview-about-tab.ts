@@ -243,7 +243,7 @@ export function getAboutTabStyles(): string {
     white-space: pre-wrap;
     font-size: .8125rem;
 }
-.about-github-link, .about-ack-link { color: var(--ed-accent); text-decoration: underline; text-underline-offset: .2em; }
+.about-github-link, .about-ack-link { color: var(--ed-accent-text); text-decoration: underline; text-underline-offset: .2em; }
 .about-github-link { width: fit-content; max-width: 100%; min-height: 32px; }
 .about-ack-list { margin: 0; padding-inline-start: 18px; }
 .about-ack-item { padding-block: 5px; }

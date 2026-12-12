@@ -2849,7 +2849,7 @@ export function getOverviewStyles(): string {
         .ov-status .overview-notices { margin-block: 4px; }
         .ov-more { justify-content: space-between; font-size: 13px; }
         .ov-more details[open] { flex: 1 1 100%; }
-        .ov-more summary, .overview-model-families summary { min-height: 26px; line-height: 26px; color: var(--ed-accent); cursor: pointer; }
+        .ov-more summary, .overview-model-families summary { min-height: 26px; line-height: 26px; color: var(--ed-accent-text); cursor: pointer; }
         .monitor-overview .ov-more details { max-width: 100%; }
         .monitor-overview .overview-reading .overview-meter-wrap { margin-top: 6px; }
         .monitor-overview .overview-watermark-tick.is-tier-200k { background: var(--ed-focus); }
@@ -2885,7 +2885,7 @@ export function getOverviewStyles(): string {
         .ov-7bar-wrap { display: flex; align-items: center; gap: 8px; width: min(100%, 330px); min-height: 30px; padding: 0; border: 0; background: none; font: inherit; font-size: 12px; color: var(--ed-ink-secondary); cursor: pointer; }
         .ov-7bar-wrap span { flex: none; }
         .ov-7bar-wrap svg { min-width: 0; }
-        .ov-7bar-wrap:hover { color: var(--ed-accent); text-decoration: underline; }
+        .ov-7bar-wrap:hover { color: var(--ed-accent-text); text-decoration: underline; }
         .monitor-overview .ctx-seg-slice:focus-visible { outline-offset: -2px; }
         .ov-headroom-pill { font-weight: 600; color: var(--ed-ink); }
         .q-pace-note { margin-top: 2px; }
@@ -2896,7 +2896,7 @@ export function getOverviewStyles(): string {
             gap: 10px 12px;
             margin: 12px 0 10px;
             padding: 10px 12px;
-            background: var(--ed-surface-well, var(--vscode-editorWidget-background, transparent));
+            background: var(--ed-surface-well);
             border: 1px solid var(--ed-border);
             border-radius: var(--ed-radius-sm, 6px);
         }
@@ -2927,9 +2927,10 @@ export function getOverviewStyles(): string {
             font-weight: 650;
             line-height: 1.25;
             letter-spacing: -.012em;
-            color: var(--ed-ink, var(--vscode-foreground));
+            color: var(--ed-ink);
         }
         .overview-telemetry-value.is-cache {
+            --ed-chart-cache: var(--ed-chart-cache-text);
             color: var(--ed-chart-cache);
         }
         .overview-telemetry-value.is-muted {
@@ -2945,7 +2946,7 @@ export function getOverviewStyles(): string {
             color: var(--ed-ink-muted);
         }
         .overview-telemetry-sub.is-warm {
-            color: var(--ed-good);
+            color: var(--ed-good-text);
             font-weight: 550;
         }
         .overview-telemetry-sub.is-warming {
@@ -2980,7 +2981,7 @@ export function getOverviewStyles(): string {
         .quota-cap-value { font-variant-numeric: tabular-nums lining-nums; overflow-wrap: anywhere; min-width: 0; }
         .quota-cap-delta-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--ed-radius-pill, 9999px); border: 1px solid var(--ed-border); font-size: .68rem; font-weight: 600; line-height: 1.3; max-width: 100%; overflow-wrap: anywhere; }
         .quota-cap-delta-badge.is-danger { color: var(--ed-danger-text); border-color: var(--ed-danger-border, currentColor); background: var(--ed-danger-tint, transparent); }
-        .quota-cap-delta-badge.is-good { color: var(--ed-good); border-color: var(--ed-good-border, currentColor); background: var(--ed-good-tint, transparent); }
+        .quota-cap-delta-badge.is-good { color: var(--ed-good-text); border-color: var(--ed-good-border, currentColor); background: var(--ed-good-tint, transparent); }
         .quota-cap-delta-badge.is-warn { color: var(--ed-warn-text); border-color: var(--ed-warn-border, currentColor); background: var(--ed-warn-tint, transparent); }
         .monitor-overview .overview-model-families { margin-top: 2px; color: var(--ed-ink-muted); font-size: .75rem; }
         .overview-details { margin: 12px 0 0; padding: 0; }
@@ -2989,9 +2990,9 @@ export function getOverviewStyles(): string {
         .overview-metric { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; padding-block: 3px; font-size: .8125rem; }
         .overview-metric dt { color: var(--ed-ink-muted); }
         .overview-metric dd { max-width: 24ch; margin: 0; text-align: end; }
-        .overview-action { border: 1px solid transparent; font: inherit; font-weight: 550; background: transparent; color: var(--ed-accent); padding: 5px 8px; margin-inline-start: -8px; cursor: pointer; border-radius: var(--ed-radius-sm, 6px); display: inline-flex; align-items: center; gap: 6px; text-align: start; transition: background 150ms var(--ed-ease, ease-out), color 150ms var(--ed-ease, ease-out); }
+        .overview-action { border: 1px solid transparent; font: inherit; font-weight: 550; background: transparent; color: var(--ed-accent-text); padding: 5px 8px; margin-inline-start: -8px; cursor: pointer; border-radius: var(--ed-radius-sm, 6px); display: inline-flex; align-items: center; gap: 6px; text-align: start; transition: background 150ms var(--ed-ease, ease-out), color 150ms var(--ed-ease, ease-out); }
         .overview-action svg { flex-shrink: 0; transition: transform 150ms var(--ed-ease, ease-out); }
-        .overview-action:hover { background: var(--ed-accent-tint, var(--vscode-toolbar-hoverBackground, transparent)); }
+        .overview-action:hover { background: var(--ed-soft); }
         .overview-action:hover svg { transform: translateX(2px); }
         .monitor-overview :focus-visible { outline: 2px solid var(--ed-focus); outline-offset: 2px; }
         .overview-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--ed-border); }

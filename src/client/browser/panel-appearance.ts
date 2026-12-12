@@ -78,17 +78,21 @@ export function mountPanelAppearance(options: {
     const pending = new Map<Key, Value>();
     let effective: EffectiveThemeId = 'dark';
     let disposed = false;
+    function syncContrastNote(): void {
+        const note = doc.getElementById('panelHighContrastNote');
+        if (note) { note.hidden = effective !== 'hc-dark' && effective !== 'hc-light'; }
+    }
     const theme = bindSystemThemeMediaListeners({
         rootEl: body,
         getSettings: () => state,
         onEffectiveThemeChanged: next => {
             effective = next;
-            const note = doc.getElementById('panelHighContrastNote');
-            if (note) { note.hidden = next !== 'hc-dark' && next !== 'hc-light'; }
+            syncContrastNote();
         },
     });
 
     function syncControls(): void {
+        syncContrastNote();
         for (const key of ['themeMode', 'autoThemePair', 'copyRegister'] as const) {
             const select = doc.getElementById(key + 'Select') as HTMLSelectElement | null;
             if (select && select.value !== state[key]) { select.value = state[key]; }

@@ -82,7 +82,7 @@ export function getRequestsTabStyles(): string {
 .req-metrics {grid-area:metrics;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:10px; border-top:1px solid var(--ed-border);padding-top:6px}
 .req-metrics small {display:block}
 .req-history {display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-#reqToList {margin-left:auto; border:0;color:var(--ed-accent);background:none}
+#reqToList {margin-left:auto; border:0;color:var(--ed-accent-text);background:none}
 .req-tab-root:has(#slotActivityKpis:empty) :is(#reqToList,#reqExtraMetrics,.req-chart-split,.req-ledger-card),
 .req-chart-split:has(#reqChartScope:empty),#reqChartStage:has(#reqChartSvgHost:empty),
 .req-ledger-card:has(.req-empty-cell) :is(#reqThead,.req-more,.req-order) {display:none}
@@ -132,7 +132,7 @@ export function getRequestsTabStyles(): string {
 .req-tab-root .req-order {display:none}
 .req-export {margin-left:auto}
 .req-export svg {display:none;width:14px;height:14px;stroke:currentColor;stroke-width:1.4;fill:none;stroke-linecap:round;stroke-linejoin:round}
-#reqDownloadCsvBtn {color:var(--ed-accent);border-color:var(--ed-accent)}
+#reqDownloadCsvBtn {color:var(--ed-accent-text);border-color:var(--ed-accent)}
 #reqDrawerFeedback:has(textarea) {width:100%;min-width:0}
 :is(#reqDrawerFeedback,#reqFeedback) textarea {display:block; width:100%; margin-top:5px; resize:vertical; font:11px var(--ed-mono); background:var(--ed-surface); color:var(--ed-ink); border:1px solid var(--ed-control-border)}
 #reqFeedback:not(:empty) {padding:5px 12px 8px; color:var(--ed-ink-secondary); text-align:right}
@@ -180,6 +180,7 @@ export function getRequestsTabStyles(): string {
 .req-vrow .rq-cost small,.req-vrow .rq-speed small {display:none}
 #requestsVirtualScroller .req-warn {color:var(--ed-warn-text)}
 .req-state {color:var(--ed-ok);font-weight:550}
+:is(.req-vrow,.req-waterfall-drawer) small[data-state=unknown] {color:var(--ed-unknown)}
 .req-vrow .rq-session>span {font-weight:600}
 body[data-view-lang="both"] .req-vrow .req-state :is(.bi-en,.bi-zh) {color:inherit;font-size:11px}
 body[data-view-lang="both"] .req-vrow .req-state .bi-sep {display:none}
@@ -306,7 +307,9 @@ body[data-view-lang="both"] .req-vrow .req-state {white-space:normal;line-height
 @media (forced-colors:active) {
     .req-tab-root [aria-pressed=true] {outline:2px solid Highlight;outline-offset:-2px}
     .req-chart-hit:focus,.req-chart-hit[aria-pressed=true] {stroke:Highlight}
-    .req-chart-svg :is(rect:not(.req-chart-hit),path,line),.wf-stage-fill,[data-lb-bar] {forced-color-adjust:none}
+    .req-state i,.req-token-grid i {forced-color-adjust:none;background:CanvasText!important}
+    .req-chart-svg,#reqChartLegend i {forced-color-adjust:none;background:var(--ed-surface)}
+    .req-chart-svg :is(rect:not(.req-chart-hit),path,line,g,circle),.wf-stage-track,.wf-stage-fill,.req-lb-track,[data-lb-bar] {forced-color-adjust:none}
 }
 `;
 }

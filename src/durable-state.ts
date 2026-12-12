@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { defaultPaletteProfile, mutatePalette, parsePaletteProfile, type PaletteProfile } from './core/palette-profile';
 import {
     applySettings,
     buildOverlay,
@@ -28,6 +29,7 @@ import {
     retireGenerations,
     settingTouches,
     storageError,
+    syncDirectory,
     unpackOverlay,
     type Fence,
     type Generation,
@@ -478,6 +480,27 @@ interface DurableStateFile {
     version: 1;
     global: DurableGlobalState;
     workspaces: Record<string, Record<string, unknown>>;
+}
+
+type PaletteResult = { profile?: PaletteProfile; error?: 'invalid' | 'conflict' | 'storage' };
+interface PaletteCommit {
+    base: PaletteProfile;
+    candidate: PaletteProfile;
+    committed?: boolean;
+    conflict?: boolean;
+    checksum?: string;
+}
+
+function storedPalette(global: DurableGlobalState): PaletteProfile | undefined {
+    const raw = global.appSettings?.paletteProfile;
+    return raw === undefined ? defaultPaletteProfile() : parsePaletteProfile(raw);
+}
+
+function publicSettings(value: unknown): unknown {
+    if (!object(value) || !hasOwn(value, 'paletteProfile')) { return value; }
+    const settings = { ...value };
+    delete settings.paletteProfile;
+    return settings;
 }
 
 const DEEP_MERGE_OBJECT_KEYS = new Set<string>([
@@ -3530,6 +3553,11 @@ function mergeStateWithDisk(
             ? mergeConcurrentValue(k, baseData.global[k], merged.global[k], localSnapshot.global[k])
             : deepClone(localSnapshot.global[k]);
     }
+    // Whole-object migrations, restores and stale snapshots cannot replace
+    // the reserved slot, even when the current value is from a newer schema.
+    const palette = diskData.global.appSettings?.paletteProfile;
+    if (palette !== undefined) { (merged.global.appSettings ??= {}).paletteProfile = deepClone(palette); }
+    else if (merged.global.appSettings) { delete merged.global.appSettings.paletteProfile; }
 
     for (const [wsKey, seededMap] of maps.sw) {
         const localWs = localSnapshot.workspaces[wsKey];
@@ -3589,6 +3617,9 @@ function reconcileInMemoryAfterMerge(
         if (k === 'v2StorageMeta') { continue; }
         const dirtyVer = maps.dg.get(k);
         if (k === 'appSettings' && dirtyVer !== undefined && dirtyVer > targetVersion && isPlainObject(v) && isPlainObject(data.global[k])) {
+            // A newer whole-object update owns its pending value. Replacing it
+            // with the just-committed palette would discard the queued update.
+            if (![...maps.da.values()].includes(dirtyVer)) { continue; }
             const reconciled: Record<string, unknown> = deepClone(v);
             const currentLocal = data.global[k] as Record<string, unknown>;
             for (const [fieldKey, fieldVer] of maps.da) {
@@ -3715,10 +3746,11 @@ function setCoreValue(
     isExplicitWrite = true,
 ): Promise<DurableStateCommitReceipt> {
     const nextVersion = s.pv + 1;
+    if (key === 'appSettings') { value = publicSettings(value); }
     if (isExplicitWrite) { registerLiveAccountEmailsFromValue(value); }
     value = frozenCopy(value);
     validWrite(value);
-    if (['__proto__', 'constructor', 'prototype', 'v2StorageMeta'].includes(key)) { throw storageError('ERESERVEDKEY'); }
+    if (['__proto__', 'constructor', 'prototype', 'v2StorageMeta', 'paletteProfile'].includes(key)) { throw storageError('ERESERVEDKEY'); }
     if (kind === 'global') {
         let effectiveValue = value;
         if (isExplicitWrite) {
@@ -3762,7 +3794,7 @@ function createCoreBucket(s: DurableCore, kind: 'global' | 'workspace', workspac
             if (kind === 'global') { s.ue.delete(key); }
             const bucket = workspaceKey || '__default__';
             const source = kind === 'global' ? s.dt.global : hasOwn(s.dt.workspaces, bucket) ? s.dt.workspaces[bucket] : {};
-            if (hasOwn(source, key)) { return frozenCopy(source[key]) as T; }
+            if (hasOwn(source, key)) { return frozenCopy(key === 'appSettings' ? publicSettings(source[key]) : source[key]) as T; }
             if (s.ic || !fallback || !MEMENTO_FALLBACK_ALLOWLIST.has(key)) { return defaultValue; }
             const fallbackValue = fallback.get<T>(key, defaultValue);
             if (!mirrorable(key, fallbackValue)) { return defaultValue; }
@@ -3777,10 +3809,11 @@ function createCoreBucket(s: DurableCore, kind: 'global' | 'workspace', workspac
     };
 }
 
-async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
+async function flushCore(s: DurableCore, palette?: PaletteCommit, resume?: string): Promise<DurableStateCommitReceipt> {
     if (s.fi) { return await s.fi; }
-    if (s.pv <= s.wv) { return getCoreCommitStatus(s); }
+    if (!palette && !resume && s.pv <= s.wv) { return getCoreCommitStatus(s); }
 
+    const priorReceipt = palette && getCoreCommitStatus(s);
     const targetVersion = s.pv;
     const localSnapshot = deepClone(s.dt);
     const dirtyAppSnap = new Map(s.m.da);
@@ -3810,6 +3843,24 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             const expectedBytes = initialStamp === '-' ? null : await fs.promises.readFile(s.fp);
             if (await controlStamp(s.fp) !== initialStamp) { throw storageError('ELOCKLOST'); }
             const view = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; }, expectedBytes);
+            // A publication retry is pinned to one already decided head. It
+            // cannot merge legacy input, authorize a new decision or run CAS.
+            if (resume) {
+                const head = view.generation;
+                if (s.disposed || head?.receipt.checksum !== resume || view.legacyUntil) { throw storageError('ELOCKLOST'); }
+                const { control, overlay, sourceDigest } = head.manifest;
+                const target = digest(JSON.stringify(envelopeWithFence(control, head.receipt.generation)));
+                if (overlay.legacyWriterActiveUntilMs || overlay.lastObservedEnvelopeSha256 !== target
+                    || ![sourceDigest, target].includes(digest(expectedBytes ?? ''))) { throw storageError('ELOCKLOST'); }
+            }
+            if (palette) {
+                const current = storedPalette(view.data.global);
+                if (!current || s.disposed || view.legacyUntil > Date.now()) { throw storageError(); }
+                if (current.rev !== palette.base.rev || !deepEqual(current, palette.base)) {
+                    palette.conflict = true;
+                    throw storageError('EPALETTECONFLICT');
+                }
+            }
             const fence: Fence = async () => {
                 for (let offset = 0; offset < locks.length; offset += 16) {
                     if (!(await Promise.all(locks.slice(offset, offset + 16).map(lock => lock.verifyOwned()))).every(Boolean)) { throw storageError('ELOCKLOST'); }
@@ -3829,10 +3880,13 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             let originalRollback: JsonMap | undefined;
             if (!view.generation) {
                 const original = migrationProjection(view.disk, key);
+                const settings = rawEnvelope(original.rollback).global.appSettings;
+                if (settings) { delete settings.paletteProfile; }
                 verifyRollbackEnvelope(original.rollback);
                 originalRollback = original.rollback;
             }
             const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion, s.m, dirtyAppSnap);
+            if (palette) { (merged.global.appSettings ??= {}).paletteProfile = palette.candidate; }
             if (view.legacyUntil > Date.now() && view.bytes) {
                 const settings = mergePendingSettings(view.data.global, snapshotBaseData.global, localSnapshot.global, touches, fs.statSync(s.fp).mtimeMs);
                 for (const name of ['appSettings', 'languagePreference', 'customModelPricing']) {
@@ -3844,9 +3898,9 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
                     merged.global[k] = mergeLegacyGlobalKey(k, view.data.global[k], snapshotBaseData.global[k], localSnapshot.global[k]);
                 }
             }
-            const nextGen = (view.generation?.receipt.generation ?? 0) + 1;
+            const nextGen = (view.generation?.receipt.generation ?? 0) + (resume ? 0 : 1);
             const nowMsForPrune = Date.now();
-            if (!s.m.dg.has('__workspacePrune__') && nowMsForPrune - s.pa >= 60_000) {
+            if (!resume && !s.m.dg.has('__workspacePrune__') && nowMsForPrune - s.pa >= 60_000) {
                 s.pa = nowMsForPrune;
                 pruneWorkspaceMapOnEnvelope(merged, s.bw.values(), nextGen, nowMsForPrune);
             }
@@ -3893,6 +3947,7 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             await sourceFence();
             const lockedBytes = readOptional(s.fp);
             if (expectedBytes ? !lockedBytes?.equals(expectedBytes) : lockedBytes !== null) { throw storageError('ELOCKLOST'); }
+            if (resume && loadGeneration(s.rt, nextGen, view.generation)?.receipt.checksum !== resume) { throw storageError('ELOCKLOST'); }
             if (view.generation) { await repairGeneration(s.rt, view.generation, sourceFence); }
             const control = rawEnvelope(projection.control);
             verifyRollbackEnvelope(projection.rollback);
@@ -3901,6 +3956,7 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
                 control.global.v2StorageMeta = { ...(object(control.global.v2StorageMeta) ? control.global.v2StorageMeta : {}), sweptMementoScopes: swept };
             }
             const restored = rawEnvelope(restoreWorkspaceState(projection.control, projection.shards, key));
+            if (palette && !deepEqual(restored.global.appSettings?.paletteProfile, palette.candidate)) { throw storageError('EV1PARITY'); }
             const slimBytes = JSON.stringify(envelopeWithFence(projection.control, nextGen));
             if (!parseStateFile(slimBytes) || Buffer.byteLength(slimBytes) > 1_500_000) { throw storageError('ECONTROLBUDGET'); }
             const now = Date.now();
@@ -3910,6 +3966,7 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
                 && canonical(view.generation.shards) === canonical(projection.shards)
                 && view.overlay?.legacyWriterActiveUntilMs === (live ? view.legacyUntil : 0)
                 && (!view.bytes || digest(view.bytes) === view.overlay.lastObservedEnvelopeSha256 || digest(view.bytes) === view.generation.manifest.sourceDigest);
+            if (resume && !noOp) { throw storageError('ELOCKLOST'); }
             const sourceDigest = digest(expectedBytes ?? '');
             const sourceMeta = view.disk.global.v2StorageMeta;
             const diskFence = object(sourceMeta) ? Number(sourceMeta.lastWriterFence) : 0;
@@ -3948,6 +4005,7 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             const generation = noOp && view.generation ? view.generation : await commitGeneration(
                 s.rt, view.generation, projection, sourceDigest, totals, sourceFence, validate,
                 backup ? Buffer.byteLength(JSON.stringify(originalRollback)) + backup.length : 0, overlay, backupDigest, keyDigest,
+                palette ? checksum => { palette.checksum = checksum; } : undefined,
             );
             s.cg = generation;
             s.gn = generation.receipt.generation;
@@ -3960,6 +4018,13 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             if (readOptional(overlayFile)?.toString('utf8') !== persistedOverlay) { await publish(overlayFile, [persistedOverlay], sourceFence); }
             const finalBytes = noOp ? JSON.stringify(envelopeWithFence(generation.manifest.control, generation.receipt.generation)) : slimBytes;
             if (!live && view.bytes?.toString('utf8') !== finalBytes) { await publish(s.fp, [finalBytes], sourceFence); }
+            if (resume) {
+                // A previous rename may have succeeded just before a directory
+                // sync failed. Re-establish the barriers even for matching bytes.
+                for (const dir of [path.join(s.rt, 'receipts-a'), path.join(s.rt, 'receipts-b'), path.dirname(s.fp), s.rt]) {
+                    syncDirectory(dir);
+                }
+            }
             const completedFile = path.join(s.rt, 'control-published.json');
             const completed = JSON.stringify(generation.receipt.checksum);
             if (readOptional(completedFile)?.toString('utf8') !== completed) { await publish(completedFile, [completed], fence); }
@@ -3968,6 +4033,10 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             const stamp = publicationStamp(s.fp, s.rt);
             const observed = readOptional(s.fp);
             if (live ? !expectedBytes?.equals(observed ?? Buffer.alloc(0)) : observed?.toString('utf8') !== finalBytes) { throw storageError('ELOCKLOST'); }
+            if (palette || resume) {
+                const checked = inspectDiskState(s.fp, s.rt, false, s.gn, generation, () => {}, observed);
+                if (checked.historyReceipt !== generation.receipt.checksum) { throw storageError('ELOCKLOST'); }
+            }
             await fence();
             if (publicationStamp(s.fp, s.rt) !== stamp) { throw storageError('ELOCKLOST'); }
             const prevBaseGlobal = s.bd.global;
@@ -3983,17 +4052,31 @@ async function flushCore(s: DurableCore): Promise<DurableStateCommitReceipt> {
             writeSucceeded = true;
         } catch (err) {
             s.historyReceipt = undefined;
+            if (palette || resume) { s.rs = undefined; }
             failureCode = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
                 ? (err as { code: string }).code
                 : undefined;
             if (['ENOSPC', 'EROFS', 'EDQUOT'].includes(failureCode ?? '')) { s.cu = monotonicNowMs() + 300_000; }
             if (failureCode === 'EINVALIDSTATE') { s.ic = true; }
             failureMessage = 'Durable state not committed';
-            console.warn('[Antigravity Context Monitor] Durable state not committed:', failureCode ?? 'ESTORAGEUNAVAILABLE');
+            if (!palette && !resume) { console.warn('[Antigravity Context Monitor] Durable state not committed:', failureCode ?? 'ESTORAGEUNAVAILABLE'); }
         } finally {
             for (const lock of locks.reverse()) { await lock.release(); }
         }
 
+        if (palette && priorReceipt) {
+            // This one-shot transaction owns no ordinary revisions. A flush
+            // waiting on the shared writer must still drain its own updates.
+            palette.committed = writeSucceeded;
+            s.fi = null;
+            if (!s.tm && s.pv > s.wv) { void flushCore(s); }
+            return priorReceipt;
+        }
+        if (resume && !writeSucceeded) {
+            s.fi = null;
+            if (!s.tm && s.pv > s.wv) { void flushCore(s); }
+            return makeCommitReceipt(false, s.wv, s.pv, 'failed', false, failureMessage, failureCode);
+        }
         let receipt: DurableStateCommitReceipt;
         if (writeSucceeded) {
             s.cf = 0;
@@ -4140,6 +4223,48 @@ export class DurableState {
 
     getAppSettings(): AppSettings {
         return normalizeAppSettings(this.globalBucket().get<unknown>('appSettings', null));
+    }
+
+    /** Last accepted snapshot. Call reloadIfChanged before a fresh editor read. */
+    getPaletteProfile(): PaletteProfile {
+        return storedPalette(this._s.bd.global) ?? defaultPaletteProfile();
+    }
+
+    async applyPaletteMutation(expectedRev: number, change: unknown): Promise<PaletteResult> {
+        const s = this._s;
+        if (!Number.isSafeInteger(expectedRev) || expectedRev < 0) { return { error: 'invalid' }; }
+        const failed = { error: 'storage' } as const;
+        try {
+            if (s.disposed) { return failed; }
+            if (this.reloadIfChanged()) { s.ec = true; }
+            const base = storedPalette(s.bd.global);
+            if (!base) { return failed; }
+            if (base.rev !== expectedRev) { return { error: 'conflict' }; }
+            // Validate the original descriptors before any await or clone. The
+            // model rebuilds an independent candidate, bound to this exact base.
+            const candidate = mutatePalette(base, change);
+            if (!candidate) { return { error: 'invalid' }; }
+            const write: PaletteCommit = { base, candidate };
+            // Reserve the same writer synchronously after draining prior work.
+            // The candidate never enters the dirty maps or a debounced save.
+            while (s.fi || s.pv > s.wv) {
+                if (!(await this.flush()).committed) { return failed; }
+            }
+            if (s.disposed) { return failed; }
+            await flushCore(s, write);
+            if (write.committed) { return { profile: candidate }; }
+            // The first durable receipt decides the mutation, but is not an
+            // acknowledgement. Complete publication once, never replay CAS.
+            if (this.reloadIfChanged()) { s.ec = true; }
+            if (write.checksum && s.cg?.receipt.checksum === write.checksum
+                && deepEqual(s.bd.global.appSettings?.paletteProfile, candidate)) {
+                if (s.fi || s.pv > s.wv || s.disposed) { return failed; }
+                const receipt = await flushCore(s, undefined, write.checksum);
+                if (!receipt.committed && this.reloadIfChanged()) { s.ec = true; }
+                if (receipt.committed && s.historyReceipt === write.checksum) { return { profile: candidate }; }
+            }
+            return { error: write.conflict ? 'conflict' : 'storage' };
+        } catch { return failed; }
     }
 
     getQuotaCapState(): QuotaCapPersistedState {
@@ -4336,6 +4461,16 @@ export class DurableState {
         const s = this._s;
         clearCoreTimers(s);
         let lastReceipt = getCoreCommitStatus(s);
+        // A reopened writer may finish an interrupted publication without an
+        // unrelated preference update. Getters and history reads stay passive.
+        if (!s.fi && s.pv === s.wv && !s.disposed && !s.ic && s.cg && !s.historyReceipt
+            && storedPalette(s.bd.global)?.rev && !s.cg.manifest.overlay.legacyWriterActiveUntilMs) {
+            lastReceipt = await flushCore(s, undefined, s.cg.receipt.checksum);
+            if (!lastReceipt.committed) {
+                try { if (this.reloadIfChanged()) { s.ec = true; } }
+                catch { return lastReceipt; }
+            }
+        }
         while (s.fi || s.pv > s.wv) {
             lastReceipt = await (s.fi ?? flushCore(s));
             if (!lastReceipt.committed) { break; }

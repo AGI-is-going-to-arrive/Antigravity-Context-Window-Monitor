@@ -5,6 +5,7 @@ export function getSessionsStyles(): string {
 .sx { container:sessions / inline-size; display:grid; grid-template-columns:minmax(0,1fr); gap:var(--ed-gap-sm) }
 .sx :is(div,article,span,details,button,select,input), .sx-detail :is(div,button) { min-width:0 }
 .sx [hidden], .sx :is([data-sx-error],.sx-chips):empty, .sx-detail [data-sx-error]:empty { display:none }
+[data-sx-status] { color:var(--ed-unknown) }
 .sx [data-sx-error], .sx-detail [data-sx-error], [data-sx-status=failed] { color:var(--ed-danger-text) }
 [data-sx-status=retried] { color:var(--ed-warn-text) }
 [data-sx-status=ok] { color:var(--ed-good-text) }
@@ -65,6 +66,7 @@ export function getSessionsStyles(): string {
 .sx-heat { display:grid; grid-template-columns:auto repeat(24,minmax(0,1fr)); gap:2px; margin:var(--ed-gap-sm) 0 }
 .sx-heat small { font-size:10px }
 .sx-heat button { padding:0; min-height:16px; background:color-mix(in srgb,var(--ed-bar) var(--sx-weight),var(--ed-surface-well)); border-radius:2px; border:0 }
+body:not([data-a11y-pattern=true]) :is([data-adaptive-cal-lvl],[data-bento-heat-lvl]) { background:var(--sx-heat) }
 .sx-list-tools { margin-top:4px }
 .sx-list-tools h3 { margin-inline-end:auto }
 .sx-list-tools h3 span { font-weight:500; color:var(--ed-ink-muted) }

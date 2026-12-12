@@ -881,8 +881,9 @@ function composition(input: ContextTabBuildInput, data: ReturnType<typeof snapsh
     const boxes = squarifyBoxes(categories, { x: 0, y: 0, w: 300, h: 240 });
     const tiles = boxes.map(({ rect: r, payload: c }) =>
         `<rect class="tm-tile" data-compact-tile="1" data-partition-key="${c.key}" x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" ${paint(c)} fill="${paintVar}"/>`).join('');
+    // Unclassified usage always keeps its own CSS stripes, including on first paint.
     const cells = allocateCells(categories, c => c.tokens, total).map(({ key: c, flo }) =>
-        `<span class="wf-cell" data-partition-key="${c.key}" style="--cx-color:${c.slot ? c.color : 'var(--ed-other,var(--c8))'}">${patterns ? renderPatternOverlaySvgHtml(c.pattern, c.color, true) : ''}</span>`.repeat(flo)).join('');
+        `<span class="wf-cell" data-partition-key="${c.key}" style="--cx-color:${c.color}">${patterns && c.slot ? renderPatternOverlaySvgHtml(c.pattern, c.color, true) : ''}</span>`.repeat(flo)).join('');
     const other = categories.find(c => !c.slot);
     const note = totalsOnly && total !== used && other?.tokens === used
         ? tBi('Includes the last reply. Window usage above counts only the prompt.', '此处含最近回复，上方占用仅计提示词。')

@@ -1080,6 +1080,7 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     ['technical', tBi('Technical terms', '专业术语')],
                 ], copyRegister)}
             </div>
+            <div id="paletteEditor"></div>
             <p class="stg-hint-note" id="panelHighContrastNote" role="status" hidden>${tBiHtml('High contrast is active. Your theme will return when you turn it off.', '已启用高对比度。关闭后会恢复所选主题。')}</p>
             <p class="stg-hint-note" aria-live="polite">
                 <span data-register-example="plain"${technical ? ' hidden' : ''}>${tBiHtml('Labels explain what the numbers mean.', '用日常说法解释指标。')}</span>

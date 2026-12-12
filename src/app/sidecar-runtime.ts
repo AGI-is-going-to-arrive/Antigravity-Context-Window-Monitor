@@ -20,6 +20,7 @@ import { currentAICredits } from '../account-credits';
 import { SwarmMemberInventory } from '../core/swarm-member-inventory';
 import { backendPollBreaker, forgetPollBackend, registerPollBackend } from '../core/poll-coordinator';
 import type { RequestHistory } from '../core/request-history';
+import { paletteView, type PaletteView } from '../core/palette-profile';
 import { maskQuotaCapOutput, maskQuotaChipOutput } from '../core/privacy-mask';
 import {
     buildDisplayMetadata, resolveDisplayPolicy, withDisplayMetadata,
@@ -507,6 +508,7 @@ export interface MonitorDocumentV1175Extras extends Partial<DisplayMetadata> {
     calendarOptions?: CalendarRenderOptions;
     orchestratorPricingMode?: OrchestratorPricingMode;
     appSettings?: Partial<AppSettingsWithV118>;
+    paletteView?: PaletteView;
     cdpStatus?: CdpStatus | null;
     updateStatus?: UpdateStatusView | UpdateCheckResult | null;
     privacyMasked?: boolean;
@@ -1592,6 +1594,7 @@ export function createSidecarRuntimeProvider(
     pricingStore.init(globalState);
 
     const initialAppSettings = durableState.getAppSettings();
+    let appliedPalette = paletteView(durableState.getPaletteProfile());
     const dailyStore = new DailyStore(initialAppSettings.calendarRetentionDays);
     dailyStore.init(globalState, { maxDays: initialAppSettings.calendarRetentionDays });
     dailyStore.backfillMissingCosts(pricingStore.getCustom());
@@ -1760,6 +1763,8 @@ export function createSidecarRuntimeProvider(
             token: overlayBridgeToken,
         }),
         payloadForTarget: (targetId) => {
+            // A target may reattach while telemetry is idle or paused.
+            if (!disposed) { syncFromDurableStateIfChanged(); }
             const winId = `cdp:${targetId}`;
             const target = windowSelectionStates.get(winId);
             if (!target?.observedHostFocus) { return buildCdpOverlayPayload(deps.now(), activeWindowId, true); }
@@ -2238,9 +2243,22 @@ export function createSidecarRuntimeProvider(
         }
     }
 
+    function syncAppliedPalette(): boolean {
+        // Another reader or a local write may already have advanced the
+        // published baseline without leaving a reload notification for us.
+        const profile = durableState.getPaletteProfile();
+        if (profile.rev === appliedPalette.rev) { return false; }
+        appliedPalette = paletteView(profile);
+        bumpStateRevision();
+        if (!disposed && (appSettings.appComposerRingEnabled || appSettings.appTopBarEnabled)) {
+            pushOverlayPayloadAsync();
+        }
+        return true;
+    }
+
     function syncFromDurableStateIfChanged(): boolean {
         const changed = durableState.reloadIfChanged();
-        if (!changed) { return false; }
+        if (!changed) { return syncAppliedPalette(); }
         initI18nFromState(globalState, appLocaleSources);
         pricingStore.init(globalState);
         const reloadedAppSettings = durableState.getAppSettings();
@@ -2263,7 +2281,7 @@ export function createSidecarRuntimeProvider(
             dailyLedger = DailyLedger.restore(diskLedger);
             dailyLedger.setSurface('app');
         }
-        bumpStateRevision();
+        if (!syncAppliedPalette()) { bumpStateRevision(); }
         return true;
     }
 
@@ -2860,7 +2878,7 @@ export function createSidecarRuntimeProvider(
         return true;
     }
 
-    function buildCdpOverlayPayload(nowMs = deps.now(), windowId = activeWindowId, privacyMaskedOverride?: boolean): CdpOverlayPayload {
+    function buildOverlayBusinessPayload(nowMs = deps.now(), windowId = activeWindowId, privacyMaskedOverride?: boolean): CdpOverlayPayload {
         const lang = getLanguage(), customPricing = pricingStore.getCustom(), orchMode = appSettings.orchestratorPricingMode;
         const overlayMasked = typeof privacyMaskedOverride === 'boolean' ? privacyMaskedOverride : isPrivacyMaskedForWindow(windowId);
         const active = windowId === activeWindowId;
@@ -3197,6 +3215,13 @@ export function createSidecarRuntimeProvider(
             omittedWorkerCount: workerHandles.omittedWorkerCount,
         };
         return outPayload;
+    }
+
+    // Only the Node injector needs the applied view. Direct SDK consumers
+    // receive the business payload without even a non-enumerable identity.
+    function buildCdpOverlayPayload(nowMs: number, windowId: string, masked: boolean): CdpOverlayPayload {
+        const payload = buildOverlayBusinessPayload(nowMs, windowId, masked);
+        return Object.defineProperty(payload, 'paletteView', { value: appliedPalette });
     }
 
     function pushOverlayPayloadAsync(nowMs = deps.now()): void {
@@ -3832,6 +3857,7 @@ export function createSidecarRuntimeProvider(
     function persistQuotaRunwaysIfDue(nowMs: number, forcePersist = false): void {
         if (!runwayStateDirty || (!forcePersist && lastRunwayPersistMs > 0 && nowMs - lastRunwayPersistMs < QUOTA_RUNWAY_PERSIST_INTERVAL_MS)) { return; }
         durableState.reloadIfChanged();
+        if (!disposed) { syncAppliedPalette(); }
         mergeDiskRunwayIntoTracker();
         const snap = quotaRunwayTracker.serialize();
         void globalState.update('quotaRunwayState', snap);
@@ -5811,6 +5837,7 @@ export function createSidecarRuntimeProvider(
             calendarOptions,
             orchestratorPricingMode: appSettings.orchestratorPricingMode,
             appSettings: fullAppSettings,
+            paletteView: appliedPalette,
             cdpStatus: outCdpStatus,
             updateStatus: effectivePrivacyMasked && lastUpdateStatusView?.error ? { ...lastUpdateStatusView, error: updateCheckFailedMsg() } : lastUpdateStatusView,
             privacyMasked: effectivePrivacyMasked,
@@ -6097,6 +6124,7 @@ export function createSidecarRuntimeProvider(
             const dataSigHash = crypto.createHash('sha256')
                 .update(cachePrefix)
                 .update(computeDataSignature())
+                .update(JSON.stringify(appliedPalette))
                 .update(`|${viewMode}|${effectiveLang}|${effectivePrivacyMasked ? 1 : 0}|${effectiveAuthScope}|${effectiveWindowId}|${effectiveIncludeHtml ? 1 : 0}|${dataRevision}|${windowSelectionRevision}`)
                 .digest('hex')
                 .slice(0, 24);
@@ -6142,6 +6170,7 @@ export function createSidecarRuntimeProvider(
                     sessionCostUsd: docParams.sessionCostUsd,
                     settings: docParams.settings,
                     appSettings: docParams.appSettings,
+                    paletteView: docParams.paletteView,
                     orchestratorPricingMode: docParams.orchestratorPricingMode,
                     cdpStatus: docParams.cdpStatus,
                     updateStatus: docParams.updateStatus,
@@ -6342,6 +6371,8 @@ export function createSidecarRuntimeProvider(
         subscriptionPlan = plan;
         lockToMainAgent = hydrated.lockToMainAgent;
         syncSettingsMirrorFromAppSettings();
+        // patchAppSettingsWithReceipt can merge a concurrent palette write.
+        syncAppliedPalette();
         return flushReceipt;
     }
 
@@ -6350,6 +6381,7 @@ export function createSidecarRuntimeProvider(
         return {
             command: 'syncSettingsControls',
             ...syncBase,
+            paletteView: appliedPalette,
             lockToMainAgent,
             subscriptionPlan,
             cdpStatus: masked ? redactCdpStatusForPrivacy(getPublishedCdpStatus()) : getPublishedCdpStatus(),
@@ -6707,6 +6739,31 @@ export function createSidecarRuntimeProvider(
     }
 
     async function handleAction(action: SidecarActionRequest): Promise<SidecarActionHttpBody> {
+        if (action.command === 'palette') {
+            const panel = action[actionSubject];
+            if (disposed || !panel?.paletteEditor || panel.authScope !== 'sdk' || !isSidecarSubject(panel.subject)
+                || (action.viewMode !== 'aux' && action.viewMode !== 'sidebar')
+                || action.windowId !== projectionWindowId(panel.subject)) {
+                return { ok: false, statusCode: 403, error: 'Verified panel session required' };
+            }
+            // Reply only to this POST. Never put the library in a snapshot,
+            // a generic settings result or an event broadcast to other panels.
+            const receipt = { type: 'paletteResult', requestId: action.requestId };
+            try {
+                syncFromDurableStateIfChanged();
+                if (!Object.hasOwn(action, 'change')) {
+                    return { ok: true, result: { ...receipt, profile: durableState.getPaletteProfile() } };
+                }
+                if (typeof action.expectedRev !== 'number') {
+                    return { ok: false, statusCode: 200, result: { ...receipt, error: 'invalid' } };
+                }
+                const result = await durableState.applyPaletteMutation(action.expectedRev, action.change);
+                syncAppliedPalette();
+                return { ok: !!result.profile, statusCode: 200, result: { ...receipt, ...result } };
+            } catch {
+                return { ok: false, statusCode: 200, result: { ...receipt, error: 'storage' } };
+            }
+        }
         const isPassiveReadAction = action.command === 'ping' || action.command === 'getSnapshot';
         if (!isPassiveReadAction) {
             markClientActivity(action.command !== 'refresh');
@@ -8337,6 +8394,10 @@ export function createSidecarRuntimeProvider(
         await durableState.flush();
     }
 
+    // Seed lastPayload for the first target even before a successful LS poll.
+    if (appSettings.appComposerRingEnabled || appSettings.appTopBarEnabled) {
+        pushOverlayPayloadAsync();
+    }
     if (options.autoStart !== false) {
         scheduleNextPoll();
         triggerBackgroundUpdateCheck();
@@ -8355,7 +8416,7 @@ export function createSidecarRuntimeProvider(
         resolveOverlayTargetId: (token, origin, command) => overlayManager.resolveBridgeTargetId?.(token, origin, command) ?? undefined,
         handleOverlayAction,
         getCdpStatus: getPublishedCdpStatus,
-        buildOverlayPayload: (nowMs?: number) => buildCdpOverlayPayload(nowMs),
+        buildOverlayPayload: (nowMs?: number) => buildOverlayBusinessPayload(nowMs),
         getLatestObservation: () => latestObservation,
         getWindowSelectionState: (windowId?: string) => ({ ...getOrCreateWindowSelectionState(windowId ?? activeWindowId) }),
         getSwarmTopology: () => lastSwarmTopology,

@@ -430,7 +430,8 @@ function resolvePaintToken(
 
 /**
  * Returns the inner `<defs>...</defs>` XML containing all 12 canonical `acm-pat-*`
- * `<pattern>` elements (`ARCHITECTURE_DEV_SPEC.md` §6.4). Can be inlined inside
+ * `<pattern>` elements (`ARCHITECTURE_DEV_SPEC.md` §6.4) plus the calendar's
+ * low activity dots on a solid ground. Can be inlined inside
  * Shadow DOM `<svg>` roots or wrapped via `buildSvgPatternDefsHtml()`.
  */
 export function buildSvgPatternDefsInnerXml(options?: BuildSvgPatternDefsOptions): string {
@@ -489,6 +490,10 @@ export function buildSvgPatternDefsInnerXml(options?: BuildSvgPatternDefsOptions
     <pattern id="acm-pat-grid" width="6" height="6" patternUnits="userSpaceOnUse">
       ${washRect(6, 6, 'var(--c9)', 0.18)}
       <path d="M0 3H6M3 0V6" stroke="${c('var(--c9)')}" stroke-width="0.95"/>
+    </pattern>
+    <pattern id="acm-pat-ochre" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="${c('var(--ed-surface)')}"/>
+      <circle cx="3" cy="3" r="1.25" fill="${c('var(--ed-bar)')}"/>
     </pattern>
   </defs>`;
 }

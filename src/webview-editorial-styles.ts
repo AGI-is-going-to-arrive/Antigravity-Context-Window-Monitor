@@ -1,271 +1,17 @@
-import { MONITOR_COLORS } from './core/monitor-colors';
+import {
+    defaultPaletteCss, isDarkPolarityTheme,
+    type EffectiveThemeId, type HighContrastThemeId, type PrimaryThemeId,
+} from './core/palette-resolver';
 
-export type PrimaryThemeId = 'paper' | 'ink' | 'light' | 'dark';
-export type HighContrastThemeId = 'hc-dark' | 'hc-light';
-export type EffectiveThemeId = PrimaryThemeId | HighContrastThemeId;
+export {
+    SANROK_BASE_PALETTES, SANROK_CB_SERIES, SANROK_HC_OVERRIDES,
+    isDarkPolarityTheme, paletteToCssVariablesMap, resolveThemeTokenPalette,
+    type EffectiveThemeId, type HighContrastThemeId, type PrimaryThemeId,
+    type SanrokTokenPalette, type SanrokSeriesOverlay, type HighContrastOverride15,
+} from './core/palette-resolver';
+
 export type ThemeModeSetting = 'auto' | PrimaryThemeId;
 export type AutoThemePair = 'light-dark' | 'paper-ink';
-
-const PANEL_THEMES: readonly EffectiveThemeId[] = ['dark', 'light', 'paper', 'ink', 'hc-dark', 'hc-light'];
-
-/** Complete 42-token SANROKstudio palette schema (`ARCHITECTURE_DEV_SPEC.md` §6.3.B). */
-export interface SanrokTokenPalette {
-    readonly bg: string;
-    readonly surface: string;
-    readonly surfaceWell: string;
-    readonly surfaceActive: string;
-    readonly cliBg: string;
-    readonly border: string;
-    readonly controlBorder: string;
-    readonly ink: string;
-    readonly inkSecondary: string;
-    readonly inkMuted: string;
-    readonly inkFaint: string;
-    readonly chromeFill: string;
-    readonly chromeSub: string;
-    readonly ctaInk: string;
-    readonly accent: string;
-    readonly good: string;
-    readonly goodText: string;
-    readonly goodSoft: string;
-    readonly warn: string;
-    readonly warnText: string;
-    readonly warnSoft: string;
-    readonly danger: string;
-    readonly dangerText: string;
-    readonly dangerSoft: string;
-    readonly c1: string;
-    readonly c2: string;
-    readonly c3: string;
-    readonly c4: string;
-    readonly c5: string;
-    readonly c6: string;
-    readonly c7: string;
-    readonly c8: string;
-    readonly c9: string;
-    readonly h0: string;
-    readonly h1: string;
-    readonly h2: string;
-    readonly h3: string;
-    readonly h4: string;
-    readonly hStroke: string;
-    readonly shadowCard: string;
-    readonly shadowSeg: string;
-    readonly shadowPop: string;
-}
-
-export type SanrokSeriesOverlay = Readonly<
-    Pick<SanrokTokenPalette, 'c1' | 'c2' | 'c3' | 'c4' | 'c5' | 'c6' | 'c7' | 'c8' | 'c9'>
->;
-
-/** Exact 15 token keys overridden by `D08` High-Contrast modes (`42 - 15 = 27` inherited). */
-export type HighContrastOverride15 = Readonly<
-    Pick<
-        SanrokTokenPalette,
-        | 'bg'
-        | 'surface'
-        | 'surfaceWell'
-        | 'surfaceActive'
-        | 'border'
-        | 'controlBorder'
-        | 'ink'
-        | 'inkSecondary'
-        | 'inkMuted'
-        | 'inkFaint'
-        | 'chromeFill'
-        | 'ctaInk'
-        | 'shadowCard'
-        | 'shadowSeg'
-        | 'shadowPop'
-    >
->;
-
-// Keep the 42-slot host contract shared by the IDE, Sidecar and CDP surfaces.
-// In particular, the status icons need literal colours rather than CSS variables.
-function standardPalette(scheme: keyof typeof MONITOR_COLORS): SanrokTokenPalette {
-    const c = MONITOR_COLORS[scheme];
-    const dark = scheme === 'dark';
-    return {
-        bg: c.bg, surface: c.paper, surfaceWell: c.pane, surfaceActive: c.soft, cliBg: c.pane,
-        border: c.line, controlBorder: c.stripe,
-        // Muted labels also sit on a 16% series wash over the well. Six RGB
-        // steps darker keeps the light theme above 4.5:1 even with patterns.
-        ink: c.ink, inkSecondary: c.sub, inkMuted: dark ? c.muted : '#5C5F64', inkFaint: c.muted,
-        chromeFill: c.accent, chromeSub: c.sub, ctaInk: c.bg, accent: c.accent,
-        good: c.ok, goodText: c.ok, goodSoft: dark ? 'rgba(136,219,168,.12)' : 'rgba(35,114,69,.06)',
-        warn: c.warning, warnText: c.retry, warnSoft: dark ? 'rgba(255,193,79,.12)' : 'rgba(157,87,0,.07)',
-        // At 18/255 alpha the rounded dark wash falls just below 4.5:1 on soft.
-        danger: c.critical, dangerText: c.fail, dangerSoft: dark ? 'rgba(255,132,138,.067)' : 'rgba(197,18,41,.06)',
-        c1: c.c1, c2: c.c2, c3: c.c3, c4: c.c4, c5: c.c5, c6: c.c6,
-        c7: c.stripe, c8: c.fail, c9: c.retry,
-        h0: c.c0, h1: dark ? c.soft : c.line,
-        h2: dark ? c.stripe : c.week, h3: c.c3, h4: c.accent, hStroke: c.stripe,
-        shadowCard: 'none', shadowSeg: 'none',
-        shadowPop: dark ? '0 10px 30px #0006' : '0 8px 28px #191A1C1F',
-    };
-}
-
-export const SANROK_BASE_PALETTES: Readonly<Record<PrimaryThemeId, SanrokTokenPalette>> = {
-    paper: {
-        bg: '#EDEAE4',
-        surface: '#EAE7E0',
-        surfaceWell: '#E4E0D8',
-        surfaceActive: '#DDD8CE',
-        cliBg: '#E1DED6',
-        border: '#CAC7C1',
-        controlBorder: '#7A766E',
-        ink: '#2B2A24',
-        inkSecondary: '#4A4841',
-        inkMuted: '#534F49',
-        inkFaint: '#76726A',
-        chromeFill: '#2F3A3C',
-        chromeSub: '#525C59',
-        ctaInk: '#ECFAFB',
-        accent: '#596B5C',
-        good: '#3F634D',
-        goodText: '#2D523B',
-        goodSoft: 'rgba(45, 82, 59, 0.11)',
-        warn: '#8A5E24',
-        warnText: '#694514',
-        warnSoft: 'rgba(138, 94, 36, 0.12)',
-        danger: '#A64336',
-        dangerText: '#872F23',
-        dangerSoft: 'rgba(166, 67, 54, 0.10)',
-        c1: '#3B566B',
-        c2: '#4E6B58',
-        c3: '#876229',
-        c4: '#9E4B3B',
-        c5: '#42666C',
-        c6: '#66635B',
-        c7: '#736F66',
-        c8: '#855550',
-        c9: '#5D6B4D',
-        h0: '#E2DED6',
-        h1: '#C5CEC6',
-        h2: '#97AA9C',
-        h3: '#596B5C',
-        h4: '#2F3A3C',
-        hStroke: '#76726A',
-        shadowCard: 'none',
-        shadowSeg: 'none',
-        shadowPop: 'none',
-    },
-    ink: {
-        bg: '#1F2829',
-        surface: '#253031',
-        surfaceWell: '#283435',
-        surfaceActive: '#2F3C3D',
-        cliBg: '#192122',
-        border: '#3B4445',
-        controlBorder: '#7D8A8B',
-        ink: '#EEF3F1',
-        inkSecondary: '#C6D0CE',
-        inkMuted: '#B4BEBF',
-        inkFaint: '#828F90',
-        chromeFill: '#E2E3DC',
-        chromeSub: '#9FB0AD',
-        ctaInk: '#1B1A15',
-        accent: '#869E8B',
-        good: '#7BAE8F',
-        goodText: '#9BD1AF',
-        goodSoft: 'rgba(123, 174, 143, 0.13)',
-        warn: '#D4A55E',
-        warnText: '#EAC07E',
-        warnSoft: 'rgba(212, 165, 94, 0.14)',
-        danger: '#D97766',
-        dangerText: '#F7A698',
-        dangerSoft: 'rgba(217, 119, 102, 0.14)',
-        c1: '#86ACC4',
-        c2: '#86AB93',
-        c3: '#D4AA6A',
-        c4: '#DC8B78',
-        c5: '#82ACB2',
-        c6: '#9EA8A5',
-        c7: '#889697',
-        c8: '#D1958C',
-        c9: '#9AB391',
-        h0: '#293536',
-        h1: '#3B4E49',
-        h2: '#567063',
-        h3: '#869E8B',
-        h4: '#D8DDD4',
-        hStroke: '#828F90',
-        shadowCard: 'none',
-        shadowSeg: 'none',
-        shadowPop: 'none',
-    },
-    light: standardPalette('light'),
-    dark: standardPalette('dark'),
-} as const;
-
-export const SANROK_CB_SERIES: Readonly<{
-    readonly lightGround: SanrokSeriesOverlay;
-    readonly darkGround: SanrokSeriesOverlay;
-}> = {
-    lightGround: {
-        c1: '#005A8E',
-        c2: '#006B4F',
-        c3: '#8A5D00',
-        c4: '#A64600',
-        c5: '#1B6CA3',
-        c6: '#526073',
-        c7: '#8C436D',
-        c8: '#7A4E00',
-        c9: '#2E6930',
-    },
-    darkGround: {
-        c1: '#56B4E9',
-        c2: '#34D399',
-        c3: '#E69F00',
-        c4: '#F28149',
-        c5: '#93C5FD',
-        c6: '#98A6B8',
-        c7: '#E29CC4',
-        c8: '#F0B469',
-        c9: '#8ED18A',
-    },
-} as const;
-
-/** Exact 15-token High-Contrast overrides (`D08`). */
-export const SANROK_HC_OVERRIDES: Readonly<{
-    readonly hcDark15: HighContrastOverride15;
-    readonly hcLight15: HighContrastOverride15;
-}> = {
-    hcDark15: {
-        bg: '#000000',
-        surface: '#0A0A0A',
-        surfaceWell: '#121212',
-        surfaceActive: '#1F1F1F',
-        border: '#6FC3DF',
-        controlBorder: '#FFFFFF',
-        ink: '#FFFFFF',
-        inkSecondary: '#F0F0F0',
-        inkMuted: '#E0E0E0',
-        inkFaint: '#C8C8C8',
-        chromeFill: '#FFFFFF',
-        ctaInk: '#000000',
-        shadowCard: 'none',
-        shadowSeg: 'none',
-        shadowPop: 'none',
-    },
-    hcLight15: {
-        bg: '#FFFFFF',
-        surface: '#FFFFFF',
-        surfaceWell: '#F5F5F5',
-        surfaceActive: '#EAEAEA',
-        border: '#0F4A85',
-        controlBorder: '#000000',
-        ink: '#000000',
-        inkSecondary: '#141414',
-        inkMuted: '#242424',
-        inkFaint: '#404040',
-        chromeFill: '#000000',
-        ctaInk: '#FFFFFF',
-        shadowCard: 'none',
-        shadowSeg: 'none',
-        shadowPop: 'none',
-    },
-} as const;
 
 export const LINUX_SAFE_CJK_FONT_STACK =
     '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback", sans-serif';
@@ -295,45 +41,6 @@ export function resolveEffectiveThemeId(options: ResolveEffectiveThemeOptions): 
 }
 
 /**
- * Deterministic 42-token resolution (`D08`):
- * - `hc-dark` inherits `27/42` tokens from `dark` (+ `CB_DARK_9` when `a11yPatternOverlay`) + `15` `hcDark15`.
- * - `hc-light` inherits `27/42` tokens from `light` (+ `CB_LIGHT_9` when `a11yPatternOverlay`) + `15` `hcLight15`.
- */
-export function resolveThemeTokenPalette(
-    theme: EffectiveThemeId,
-    a11yPatternOverlay = false,
-): SanrokTokenPalette {
-    if (theme === 'hc-dark') {
-        return {
-            ...SANROK_BASE_PALETTES.dark,
-            ...(a11yPatternOverlay ? SANROK_CB_SERIES.darkGround : {}),
-            ...SANROK_HC_OVERRIDES.hcDark15,
-        };
-    }
-    if (theme === 'hc-light') {
-        return {
-            ...SANROK_BASE_PALETTES.light,
-            ...(a11yPatternOverlay ? SANROK_CB_SERIES.lightGround : {}),
-            ...SANROK_HC_OVERRIDES.hcLight15,
-        };
-    }
-    const isDarkGround = theme === 'ink' || theme === 'dark';
-    const cbOverlay = a11yPatternOverlay
-        ? isDarkGround
-            ? SANROK_CB_SERIES.darkGround
-            : SANROK_CB_SERIES.lightGround
-        : {};
-    return {
-        ...SANROK_BASE_PALETTES[theme],
-        ...cbOverlay,
-    };
-}
-
-export function isDarkPolarityTheme(theme: EffectiveThemeId): boolean {
-    return theme === 'ink' || theme === 'dark' || theme === 'hc-dark';
-}
-
-/**
  * Opposite-polarity switches (`Paper/Light/hc-light` <-> `Ink/Dark/hc-dark`) or
  * `prefers-reduced-motion: reduce` cut synchronously in `0ms` (`[data-polarity-switching="1"]`);
  * same-polarity switches (`Paper <-> Light`, `Ink <-> Dark`) glide over `260ms linear` (`CC-51`).
@@ -347,133 +54,6 @@ export function shouldSuppressPolarityTransition(
         return true;
     }
     return isDarkPolarityTheme(prevTheme) !== isDarkPolarityTheme(nextTheme);
-}
-
-export function paletteToCssVariablesMap(
-    palette: SanrokTokenPalette,
-): Readonly<Record<string, string>> {
-    return {
-        '--ed-bg': palette.bg,
-        '--ed-surface': palette.surface,
-        '--ed-surface-well': palette.surfaceWell,
-        '--ed-surface-active': palette.surfaceActive,
-        '--ed-cli-bg': palette.cliBg,
-        '--ed-border': palette.border,
-        '--ed-control-border': palette.controlBorder,
-        '--ed-ink': palette.ink,
-        '--ed-ink-secondary': palette.inkSecondary,
-        '--ed-ink-muted': palette.inkMuted,
-        '--ed-ink-faint': palette.inkFaint,
-        '--ed-chrome-fill': palette.chromeFill,
-        '--ed-chrome-sub': palette.chromeSub,
-        '--ed-cta-ink': palette.ctaInk,
-        '--ed-accent': palette.accent,
-        '--ed-good': palette.good,
-        '--ed-good-text': palette.goodText,
-        '--ed-good-soft': palette.goodSoft,
-        '--ed-warn': palette.warn,
-        '--ed-warn-text': palette.warnText,
-        '--ed-warn-soft': palette.warnSoft,
-        '--ed-danger': palette.danger,
-        '--ed-danger-text': palette.dangerText,
-        '--ed-danger-soft': palette.dangerSoft,
-        '--c1': palette.c1,
-        '--c2': palette.c2,
-        '--c3': palette.c3,
-        '--c4': palette.c4,
-        '--c5': palette.c5,
-        '--c6': palette.c6,
-        '--c7': palette.c7,
-        '--c8': palette.c8,
-        '--c9': palette.c9,
-        '--h0': palette.h0,
-        '--h1': palette.h1,
-        '--h2': palette.h2,
-        '--h3': palette.h3,
-        '--h4': palette.h4,
-        '--h-stroke': palette.hStroke,
-        '--ed-shadow-card': palette.shadowCard,
-        '--ed-shadow-seg': palette.shadowSeg,
-        '--ed-shadow-pop': palette.shadowPop,
-    };
-}
-
-// The panel and embedded preview also need independent data and interaction roles.
-// Use neutral track grounds in HC so the structural border cannot obscure a bar end.
-function renderPaletteTokenCssLines(theme: EffectiveThemeId): string {
-    const p = resolveThemeTokenPalette(theme);
-    const c = MONITOR_COLORS[isDarkPolarityTheme(theme) ? 'dark' : 'light'];
-    const print = theme === 'paper' || theme === 'ink';
-    const hc = theme === 'hc-light' || theme === 'hc-dark';
-    const variables = {
-        ...paletteToCssVariablesMap(p),
-        '--ed-highlight': print ? p.ink : c.highlight,
-        '--ed-soft': p.surfaceActive,
-        '--ed-meter': print ? p.c1 : c.meter,
-        '--ed-short': print ? p.c5 : c.short,
-        '--ed-week': print ? p.c2 : c.week,
-        '--ed-bar': print ? p.c1 : c.bar,
-        '--ed-selected': print ? p.c4 : c.selected,
-        '--ed-track': hc || print ? p.surfaceWell : c.track,
-        '--ed-focus': hc || print ? p.ink : c.focus,
-        '--ed-other': hc || print ? p.surfaceWell : c.c0,
-        '--ed-stripe': p.controlBorder,
-        '--ed-unknown': hc || print ? p.inkMuted : c.unknown,
-        '--ed-ok': p.goodText,
-        '--ed-retry': p.warnText,
-        '--ed-fail': p.dangerText,
-    };
-    return Object.entries(variables).map(([k, v]) => `${k}: ${v};`).join('\n');
-}
-
-function renderSeriesOverlayCssLines(overlay: SanrokSeriesOverlay): string {
-    return Object.entries(overlay)
-        .map(([k, v]) => `--${k}: ${v};`)
-        .join('\n');
-}
-
-/**
- * Give the dashboard a single palette per state. The bridge can change data-acm-theme
- * before data-theme, and IDE theme classes survive an explicit user selection.
- * Effective attributes therefore have low specificity, an explicit mode or the
- * active host pair wins next, and HC wins last. Apply +CB with the same selectors
- * and specificity as its ground so a previous series cannot leak into a new theme.
- */
-function renderPanelPalette(theme: EffectiveThemeId): string {
-    const dark = isDarkPolarityTheme(theme);
-    const scheme = dark ? 'dark' : 'light';
-    const effective = `[data-acm-theme="${theme}"], :not([data-acm-theme])[data-theme="${theme}"]`;
-    const selectors = [`:is(html, body):where(${effective})`];
-    const hc = theme === 'hc-dark' || theme === 'hc-light';
-    if (hc) {
-        const kind = dark ? 'vscode-high-contrast' : 'vscode-high-contrast-light';
-        selectors.push(`body:is(.${kind}, [data-vscode-theme-kind="${kind}"], [data-acm-theme="${theme}"]${dark ? ', [data-acm-theme="hc"]' : ''})`);
-    } else {
-        const pair = theme === 'ink' || theme === 'paper'
-            ? '[data-auto-theme-pair="paper-ink"]'
-            : ':not([data-auto-theme-pair="paper-ink"])';
-        const host = `.vscode-${scheme}, [data-vscode-theme-kind="vscode-${scheme}"]`;
-        selectors.push(
-            `body[data-theme-mode="${theme}"]`,
-            `body[data-theme-mode="auto"]:where(${pair}):where(${host})`,
-        );
-        if (theme === 'light' || theme === 'dark') {
-            selectors.push(`body:where(${host}):where(:not([data-theme-mode], [data-acm-theme], [data-theme]))`);
-        }
-        if (theme === 'dark') { selectors.push('body'); }
-    }
-    const series = dark ? SANROK_CB_SERIES.darkGround : SANROK_CB_SERIES.lightGround;
-    const pattern = ':where([data-a11y-pattern="true"], [data-a11y-pattern="1"])';
-    return `
-        ${selectors.join(',\n        ')} {
-${renderPaletteTokenCssLines(theme)}
-            color-scheme: ${scheme};
-            ${theme === 'paper' || theme === 'ink' ? '--ed-accent-text: color-mix(in srgb, var(--ed-accent) 70%, var(--ed-ink));' : ''}
-            ${hc ? '--ctx-cat-free: var(--ed-bg); --ctx-cat-free-border: var(--ed-border);' : ''}
-        }
-        ${selectors.map(s => s + pattern).join(',\n        ')} {
-${renderSeriesOverlayCssLines(series)}
-        }`;
 }
 
 /**
@@ -500,19 +80,7 @@ export function getInlineWidgetStyles(): string {
             color: var(--ed-ink);
             background: var(--ed-bg);
         }
-${PANEL_THEMES.map(theme => {
-    const dark = isDarkPolarityTheme(theme);
-    const scope = `:where(#acm-inline-root:is([data-acm-theme="${theme}"], :not([data-acm-theme])[data-theme="${theme}"]))`;
-    return `
-        ${scope} {
-${renderPaletteTokenCssLines(theme)}
-            color-scheme: ${dark ? 'dark' : 'light'};
-            box-shadow: var(--ed-shadow-card);
-        }
-        ${scope}:where([data-a11y-pattern="true"], [data-a11y-pattern="1"]) {
-${renderSeriesOverlayCssLines(dark ? SANROK_CB_SERIES.darkGround : SANROK_CB_SERIES.lightGround)}
-        }`;
-}).join('\n')}
+${defaultPaletteCss(true)}
     `;
 }
 
@@ -609,7 +177,7 @@ export function getEditorialStyles(): string {
             transition: background-color var(--ed-polarity-glide), color var(--ed-polarity-glide), border-color var(--ed-polarity-glide);
         }
 
-${PANEL_THEMES.map(renderPanelPalette).join('\n')}
+${defaultPaletteCss(false)}
 ${getEditorialBaseStyles()}
     `;
 }
@@ -1289,7 +857,7 @@ export function getEditorialBaseStyles(): string {
             border-radius: var(--ed-radius-sm);
             background: var(--ed-accent-tint);
             border: 1px solid var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             font-size: 12px;
             line-height: 1.4;
             overflow-wrap: anywhere;
@@ -1313,7 +881,7 @@ export function getEditorialBaseStyles(): string {
             border-radius: var(--ed-radius-pill);
             background: var(--ed-surface);
             border: 1px solid var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             font-size: 11px;
             font-weight: 600;
             line-height: 1.35;
@@ -1353,7 +921,7 @@ export function getEditorialBaseStyles(): string {
         body .tab-pane .orch-mode-pill.is-custom {
             background: var(--ed-accent-tint);
             border-color: var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
         }
         body .tab-pane .orch-role-list {
             display: grid;
@@ -1394,7 +962,7 @@ export function getEditorialBaseStyles(): string {
         body .tab-pane .orch-role-status.is-custom {
             background: var(--ed-accent-tint);
             border-color: var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
         }
         body .tab-pane .orch-role-value {
             display: flex;
@@ -1833,7 +1401,7 @@ export function getEditorialBaseStyles(): string {
             font-size: 12px;
         }
         body .ctx-cap-pct {
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             font-weight: 650;
             font-size: 11.5px;
         }
@@ -2049,7 +1617,7 @@ export function getEditorialBaseStyles(): string {
             line-height: 1.45;
         }
         body .ctx-drawer-tip strong {
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             font-weight: 650;
         }
         body .ctx-legend {
@@ -2374,7 +1942,7 @@ export function getEditorialBaseStyles(): string {
             display: inline-flex;
             align-self: flex-start;
             font-weight: 650;
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
         }
         body .custom-model-desc {
             color: var(--ed-ink-secondary);
@@ -2507,7 +2075,7 @@ export function getEditorialBaseStyles(): string {
         }
         body .native-hud-ring-fill {
             fill: none;
-            stroke: var(--ed-meter);
+            stroke: var(--ed-ring);
             stroke-width: 2.4;
             transition: stroke-dashoffset var(--ed-dur-med) var(--ed-ease);
         }
@@ -2755,11 +2323,11 @@ export function getEditorialBaseStyles(): string {
         }
         body .jargon-tip:hover {
             border-color: var(--ed-accent);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
         }
         body .jargon-tip:focus-visible {
             border-color: var(--ed-accent);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             outline: 2px solid var(--ed-accent);
             outline-offset: 2px;
         }
@@ -3103,7 +2671,7 @@ export function getEditorialBaseStyles(): string {
         body .stg-seg-btn.is-active {
             background: var(--ed-surface);
             border-color: var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             font-weight: 650;
             box-shadow: var(--ed-shadow-segment);
         }
@@ -3365,10 +2933,10 @@ export function getEditorialBaseStyles(): string {
         body .quota-cap-prov-pill, body .quota-cap-delta-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--ed-radius-pill); border: 1px solid var(--ed-border); background: var(--ed-surface-well); font-size: 10.5px; font-weight: 600; line-height: 1.35; max-width: 100%; overflow-wrap: anywhere; }
         body .quota-cap-prov-pill.is-good, body .quota-cap-delta-badge.is-good { color: var(--ed-good-text); border-color: var(--ed-good-border); background: var(--ed-good-tint); }
         body .quota-cap-prov-pill.is-warn, body .quota-cap-delta-badge.is-warn { color: var(--ed-warn-text); border-color: var(--ed-warn-border); background: var(--ed-warn-tint); }
-        body .quota-cap-prov-pill.is-accent { color: var(--ed-accent); border-color: var(--ed-accent-border); background: var(--ed-accent-tint); }
+        body .quota-cap-prov-pill.is-accent { color: var(--ed-accent-text); border-color: var(--ed-accent-border); background: var(--ed-accent-tint); }
         body .quota-cap-delta-badge.is-danger { color: var(--ed-danger-text); border-color: var(--ed-danger-border); background: var(--ed-danger-tint); }
         body .quota-cap-pin-btn { height: auto; min-height: 24px; padding: 1px 6px; font-size: 10.5px; border-radius: var(--ed-radius-pill); }
-        body .quota-cap-pin-btn.is-pinned { border-color: var(--ed-accent-border); background: var(--ed-accent-tint); color: var(--ed-accent); }
+        body .quota-cap-pin-btn.is-pinned { border-color: var(--ed-accent-border); background: var(--ed-accent-tint); color: var(--ed-accent-text); }
         body .quota-cap-subnote, body .quota-cap-mix-note, body .quota-cap-disclaimer, body .quota-cycle-empty { margin: 4px 0 0; font-size: 11px; color: var(--ed-ink-muted); line-height: 1.4; overflow-wrap: anywhere; }
         body .quota-cap-mix-note { color: var(--ed-warn-text); }
         body .quota-cycle-history-body { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }

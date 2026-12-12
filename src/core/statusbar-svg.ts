@@ -15,7 +15,8 @@
  *   2. Combined Data URIs (`contextDataUri.length + quotaDataUri.length`) <= `3,200` chars
  */
 
-import { MONITOR_COLORS } from './monitor-colors';
+import { normalizePaletteView, type PaletteColors, type PaletteView } from './palette-profile';
+import { MONITOR_COLORS, resolveNativePalette } from './palette-resolver';
 import {
     resolveEffectiveThemeId,
     resolveThemeTokenPalette,
@@ -71,6 +72,7 @@ export type HostColorThemeInput =
     | undefined;
 
 export interface StatusBarThemeOptions {
+    readonly paletteView?: PaletteView;
     /** User-configured theme mode (`'auto' | 'paper' | 'ink' | 'light' | 'dark'`). */
     readonly themeMode?: ThemeModeSetting | string | null;
     /** User-configured auto polarity pair (`'light-dark' | 'paper-ink'`). */
@@ -86,6 +88,9 @@ export interface StatusBarThemeOptions {
 export interface ResolvedStatusBarTheme {
     readonly theme: EffectiveThemeId;
     readonly palette: SanrokTokenPalette;
+    /** A chart override does not opt the native status text into a custom colour. */
+    readonly hoverColors?: PaletteColors;
+    readonly colors?: PaletteColors;
     readonly a11yPatternOverlay: boolean;
     /** True when vector print `<pattern>` textures apply (`+CB` or `paper`/`ink` print themes). */
     readonly usePrintTextures: boolean;
@@ -223,12 +228,15 @@ export function resolveStatusBarTheme(options: StatusBarThemeOptions = {}): Reso
         });
     }
 
-    const palette = resolveThemeTokenPalette(theme, a11yPatternOverlay);
+    const view = options.paletteView && normalizePaletteView(options.paletteView);
+    const paint = resolveNativePalette(view, theme, a11yPatternOverlay);
+    const palette = paint?.tokens ?? resolveThemeTokenPalette(theme, a11yPatternOverlay);
     const usePrintTextures = a11yPatternOverlay || theme === 'paper' || theme === 'ink';
 
     return {
         theme,
         palette,
+        ...(paint?.hasHighlight ? { colors: paint.colors } : paint ? { hoverColors: paint.colors } : {}),
         a11yPatternOverlay,
         usePrintTextures,
         hostHighContrast,
@@ -260,9 +268,9 @@ function clampPct(value: number): number {
     return value;
 }
 
-function chartColors({ theme, palette }: ResolvedStatusBarTheme) {
-    const c = MONITOR_COLORS[theme === 'dark' || theme === 'hc-dark' || theme === 'ink' ? 'dark' : 'light'];
-    const print = theme === 'paper' || theme === 'ink';
+function chartColors({ theme, palette, hoverColors, colors = hoverColors }: ResolvedStatusBarTheme) {
+    const c = colors ?? MONITOR_COLORS[theme === 'dark' || theme === 'hc-dark' || theme === 'ink' ? 'dark' : 'light'];
+    const print = !colors && (theme === 'paper' || theme === 'ink');
     return {
         track: theme === 'light' || theme === 'dark' ? c.track : assertHexColor(palette.surfaceWell, c.track),
         short: print ? assertHexColor(palette.c5, c.short) : c.short,

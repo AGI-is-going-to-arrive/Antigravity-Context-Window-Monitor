@@ -6,7 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import * as vscode from 'vscode';
-import { tBi, getLanguage, setLanguage, isLanguage, formatClockTime } from './i18n';
+import { tBi, getLanguage, getLanguagePreference, setLanguage, isLanguage, formatClockTime } from './i18n';
 import { ContextUsage, TrajectorySummary } from './tracker';
 import { ModelConfig, UserStatusInfo, normalizeModelDisplayName, type OrchestratorSettings, type UserQuotaSummary } from './models';
 import { ActivitySummary } from './activity-tracker';
@@ -22,6 +22,7 @@ import {
     getIdePanelHostBridge,
     type PanelPayload,
 } from './ide-panel-types';
+import { parsePaletteFile, type PaletteView } from './core/palette-profile';
 import type { LedgerAccountBucket, LedgerRecordedCall, LedgerSettledEntry, WorkspaceUsageStats } from './daily-ledger';
 import { PricingStore, ModelPricing, normalizeOrchestratorPricingMode, type OrchestratorPricingMode } from './pricing-store';
 import { GMSummary, GMConversationData } from './gm-tracker';
@@ -50,7 +51,7 @@ import {
     redactQuotaCapSummaryForPrivacy,
     type CalibrateAgyUsageActionPayload,
 } from './core/quota-cap-runtime';
-import { isPanelAppearanceKey, isUpdateAvailableForVersion, panelAppearanceSettings, type AppSettings, type StateBucket } from './durable-state';
+import { isPanelAppearanceKey, isUpdateAvailableForVersion, panelAppearanceSettings, type AppSettings, type PanelAppearanceSettings, type StateBucket } from './durable-state';
 import {
     formatContextTextReport,
     parseContextBreakdown,
@@ -1196,6 +1197,7 @@ export function getCurrentIdePanelHostNonce(): string {
 }
 
 function clearDisposedPanel(): void {
+    invalidatePanelDocument();
     historyEpoch++;
     queuedRender = undefined;
     // A new panel may initially supply only a partial payload. Never let the
@@ -1739,13 +1741,13 @@ function isDisposedWebviewError(err: unknown): boolean {
  * VS Code currently throws disposed WebView errors synchronously from postMessage().
  * Keep this as a sync try/catch so non-disposed failures preserve their call stack.
  */
-function safePostMessage(message: unknown): void {
+function safePostMessage(message: unknown): Thenable<boolean> | undefined {
     if (!panel) { return; }
     const outbound = panelHostNonce && message && typeof message === 'object' && !Array.isArray(message)
         ? { ...(message as Record<string, unknown>), __acmHostNonce: panelHostNonce }
         : message;
     try {
-        panel.webview.postMessage(outbound);
+        return panel.webview.postMessage(outbound);
     } catch (err) {
         if (isDisposedWebviewError(err)) {
             clearDisposedPanel();
@@ -1753,6 +1755,181 @@ function safePostMessage(message: unknown): void {
         }
         throw err;
     }
+}
+
+/** Appearance changes must not advance a paused panel's telemetry or history grant. */
+export function syncMonitorPanelPalette(paletteView: PaletteView, appearance: PanelAppearanceSettings): void {
+    if (panel?.visible) { safePostMessage({ command: 'syncSettingsControls', paletteView, ...appearance }); }
+}
+
+function refreshRevealedPanel(): void {
+    if (!isPaused) { postCurrentTabs(); return; }
+    const bridge = getIdePanelHostBridge();
+    bridge.syncDurableStateFromDisk(false);
+    const view = bridge.getPaletteView?.();
+    if (view) { syncMonitorPanelPalette(view, panelAppearanceSettings(bridge.getSharedAppSettings())); }
+}
+
+// The extension host only knows the theme kind. Sample the two workbench
+// tokens through the client's existing one-shot IDE API acquisition. Keep
+// the API private and never send arbitrary CSS or a theme identifier.
+const statusBarBootstrap = `
+if (!window.__ACM_BRIDGE__ && typeof acquireVsCodeApi === 'function') {
+    window.__ACM_BRIDGE__ = { surface: 'vscode', asVsCodeApi() {
+        delete window.__ACM_BRIDGE__;
+        const api = acquireVsCodeApi();
+        const root = document.documentElement;
+        const report = () => {
+            try {
+                const style = getComputedStyle(root);
+                const read = key => {
+                    const value = style.getPropertyValue('--vscode-statusBar-' + key).trim();
+                    return /^#[0-9a-f]{6}$/i.test(value) ? value : '';
+                };
+                api.postMessage({ command: 'statusBarSurface', background: read('background'),
+                    noFolderBackground: read('noFolderBackground') });
+            } catch {}
+        };
+        if (root && typeof getComputedStyle === 'function') {
+            report();
+            if (typeof MutationObserver === 'function' && root.nodeType === 1) {
+                new MutationObserver(report).observe(root, { attributes: true, attributeFilter: ['style'] });
+            }
+        }
+        return api;
+    }};
+}`;
+
+let paletteDocument = 0;
+let languageCheck: { requestId: string; finish(allowed: boolean): void } | undefined;
+let pickingLanguage: { cancelled: boolean } | undefined;
+let savingLanguage: Promise<unknown> | undefined;
+
+export function cancelLanguageCheck(): void {
+    if (pickingLanguage) { pickingLanguage.cancelled = true; }
+    languageCheck?.finish(false);
+}
+
+function invalidatePanelDocument(): void {
+    paletteDocument++;
+    cancelLanguageCheck();
+}
+
+function checkLanguageChange(): Promise<boolean> {
+    const requestId = crypto.randomBytes(16).toString('hex');
+    const timeout = 2000;
+    const until = Date.now() + timeout;
+    return new Promise(resolve => {
+        const finish = (allowed: boolean) => {
+            if (languageCheck?.requestId !== requestId) { return; }
+            clearTimeout(timer);
+            languageCheck = undefined;
+            resolve(allowed && Date.now() <= until);
+        };
+        const timer = setTimeout(() => finish(false), timeout);
+        languageCheck = { requestId, finish };
+        Promise.resolve(safePostMessage({ command: 'checkLanguageChange', requestId, until })).then(
+            sent => { if (!sent) { finish(false); } }, () => finish(false),
+        );
+    });
+}
+
+/** A native picker must not persist a choice before its owning document agrees. */
+export async function pickMonitorLanguage(): Promise<void> {
+    if (pickingLanguage) { return; }
+    const owner = panel;
+    const request = { cancelled: false };
+    const previous = getLanguagePreference();
+    const current = () => owner === panel && !request.cancelled
+        && (!owner || owner.visible) && previous === getLanguagePreference();
+    if (!current()) {
+        void vscode.window.showWarningMessage(tBi('Show the monitor panel before switching languages.', '请先显示监控面板再切换语言。'));
+        return;
+    }
+    pickingLanguage = request;
+    let asked = false;
+    try {
+        const options = [
+            ['auto', 'Auto / 自动', 'Follow IDE, then system / 跟随 IDE，其次跟随系统'],
+            ['zh', '简体中文', 'Chinese only / 仅显示中文'],
+            ['en', 'English', 'English only / 仅显示英文'],
+            ['both', 'Bilingual / 双语', 'One language in narrow panels / 窄栏只显示主语言'],
+        ];
+        const pick = await vscode.window.showQuickPick(options.map(([pref, label, description]) => ({
+            pref, label: '$(globe) ' + label, description,
+            detail: pref === previous ? '$(check) Current / 当前' : '',
+        })), { title: tBi('Monitor language', '监控面板语言'), placeHolder: tBi('Select a display language', '选择显示语言') });
+        if (!pick || pick.pref === previous || !current()) { return; }
+        if (owner) {
+            asked = true;
+            if (!await checkLanguageChange() || !current()) { return; }
+        }
+        const write = getIdePanelHostBridge().updateSharedAppSetting('languagePreference', pick.pref);
+        savingLanguage = write;
+        const result = await write.catch(() => undefined);
+        if (!result?.ok || !result.committed) {
+            void vscode.window.showWarningMessage(tBi('Could not save the language.', '未能保存语言设置。'));
+        } else if (owner && owner === panel) {
+            refreshMonitorPanelLanguage();
+            asked = false;
+        }
+    } finally {
+        pickingLanguage = undefined;
+        savingLanguage = undefined;
+        if (asked && owner === panel) {
+            void Promise.resolve(safePostMessage({ command: 'checkLanguageChange' })).catch(() => {});
+        }
+    }
+}
+
+async function handlePaletteCommand(msg: Record<string, unknown>, ownerNonce: string): Promise<void> {
+    const document = paletteDocument;
+    const current = () => panel?.visible && panelHostNonce === ownerNonce && document === paletteDocument;
+    if (!current() || Object.getPrototypeOf(msg) !== Object.prototype || !Object.hasOwn(msg, 'command')) { return; }
+    if (msg.command === 'exportPalette') {
+        try {
+            const item = Object.hasOwn(msg, 'json') && typeof msg.json === 'string'
+                && Object.keys(msg).length === 2 && parsePaletteFile(msg.json);
+            if (item) {
+                const target = await vscode.window.showSaveDialog({
+                    defaultUri: vscode.Uri.file(path.join(os.homedir(), 'acm-palette-v1.json')),
+                    filters: { JSON: ['json'] },
+                });
+                if (!target || !current()) { return; }
+                if (target.scheme === 'file' && !target.authority && /\.json$/i.test(target.fsPath)) {
+                    await vscode.workspace.fs.writeFile(target, Buffer.from(JSON.stringify({ v: 1, ...item }), 'utf8'));
+                    return;
+                }
+            }
+        } catch { /* Never surface the target path or file contents. */ }
+        if (current()) { void vscode.window.showWarningMessage(tBi('Could not export palette.', '无法导出配色。')); }
+        return;
+    }
+
+    const { requestId, expectedRev, change } = msg;
+    if (!Object.hasOwn(msg, 'requestId') || typeof requestId !== 'string' || !/^[a-zA-Z0-9._-]{1,80}$/.test(requestId)) { return; }
+    const bridge = getIdePanelHostBridge();
+    const write = Object.hasOwn(msg, 'expectedRev') || Object.hasOwn(msg, 'change');
+    const invalid = { error: 'invalid' } as const;
+    const failed = { error: 'storage' } as const;
+    const request = async () => {
+        if ((msg.type !== undefined && msg.type !== 'palette')
+            || Object.keys(msg).some(k => !['command', 'type', 'requestId', 'expectedRev', 'change'].includes(k))) {
+            return invalid;
+        }
+        if (write) {
+            if (typeof expectedRev !== 'number' || !Number.isSafeInteger(expectedRev) || expectedRev < 0
+                || !Object.hasOwn(msg, 'change') || !Object.hasOwn(msg, 'expectedRev') || !change) { return invalid; }
+            return bridge.applyPaletteMutation?.(expectedRev, change) ?? failed;
+        }
+        bridge.syncDurableStateFromDisk(false);
+        const profile = bridge.getPaletteProfile?.();
+        return profile ? { profile } : failed;
+    };
+    const result = await request().catch(() => failed);
+    // A late write belongs to the original document, never its replacement.
+    if (current()) { safePostMessage({ command: 'paletteResult', type: 'paletteResult', requestId, ...result }); }
+    if (write) { bridge.syncDurableStateFromDisk(false); }
 }
 
 /** When true, auto-refresh updates are buffered but not rendered. */
@@ -2036,7 +2213,7 @@ export function showMonitorPanel(p: PanelPayload): void {
         const wasVisible = panel.visible;
         if (p.initialTab) { pendingTab = { tab: p.initialTab, requestId: ++nextTabRequest }; }
         panel.reveal(undefined, false);
-        if (!isPaused) { postCurrentTabs(); }
+        refreshRevealedPanel();
         if (wasVisible || panel.visible) { sendPendingTab(); }
         scheduleIdeCdpProbeIfEnabled();
         return;
@@ -2152,7 +2329,8 @@ export function showMonitorPanel(p: PanelPayload): void {
         day?: number;
         tab?: string;
         dismissed?: boolean;
-        requestId?: number;
+        requestId?: number | string;
+        allowed?: boolean;
         createOnly?: boolean;
         expectedRulesPath?: unknown;
         type?: string;
@@ -2160,12 +2338,27 @@ export function showMonitorPanel(p: PanelPayload): void {
         window?: string;
         impliedCapUsd?: number;
     }) => {
-        if (panelHostNonce !== ownerNonce) { return; }
+        if (panelHostNonce !== ownerNonce || !msg || typeof msg !== 'object') { return; }
+        if (msg.command === 'languageChangeChecked') {
+            if (languageCheck && msg.requestId === languageCheck.requestId) {
+                languageCheck.finish(panel?.visible === true && msg.allowed === true && Object.keys(msg).length === 3);
+            }
+            return;
+        }
+        if (msg.command === 'statusBarSurface' && panel?.visible) {
+            const { background, noFolderBackground } = msg as Record<string, unknown>;
+            getIdePanelHostBridge().setStatusBarSurface?.(vscode.workspace.workspaceFolders?.length ? background : noFolderBackground);
+            return;
+        }
+        if (msg.command === 'palette' || msg.command === 'exportPalette') {
+            return handlePaletteCommand(msg, ownerNonce);
+        }
         if (!msg.command && typeof msg.type === 'string') {
             msg = { ...msg, command: msg.type };
         }
         if (msg.command === 'panelReady') {
-            if (!isPaused) { postCurrentTabs(); }
+            cancelLanguageCheck();
+            refreshRevealedPanel();
             sendPendingTab();
             scheduleIdeCdpProbeIfEnabled();
         } else if (msg.command === 'tabShown') {
@@ -2213,6 +2406,7 @@ export function showMonitorPanel(p: PanelPayload): void {
                 console.warn('[Antigravity Context Monitor] Ignoring invalid language switch request:', msg.lang);
                 return;
             }
+            cancelLanguageCheck();
             const bridge = getIdePanelHostBridge();
             bridge.markDisplayLanguageModified();
             await setLanguage(msg.lang, extensionCtx, panelDurableState);
@@ -2493,8 +2687,10 @@ export function showMonitorPanel(p: PanelPayload): void {
             }
         } else if (msg.key && (msg.command === 'setAppSetting' || msg.command === 'updateSetting'
             || (msg.command === 'setConfig' && isPanelAppearanceKey(msg.key)))) {
+            if (msg.key === 'languagePreference') { cancelLanguageCheck(); }
             const bridge = getIdePanelHostBridge();
             const res = await bridge.updateSharedAppSetting(msg.key, msg.value);
+            if (panelHostNonce !== ownerNonce) { return; }
             if (res.ok && res.committed !== false) {
                 lastAppSettings = bridge.getSharedAppSettings();
                 lastOrchestratorPricingMode = lastAppSettings.orchestratorPricingMode;
@@ -2540,6 +2736,12 @@ export function showMonitorPanel(p: PanelPayload): void {
                 }
                 if (panel) {
                     safePostMessage({ command: 'configSaved', key: res.normalizedKey });
+                    if (res.normalizedKey === 'languagePreference') {
+                        // The header, document language and client strings live
+                        // outside updateTabs. Rebuild only on a committed change.
+                        refreshMonitorPanelLanguage('settings');
+                        return;
+                    }
                     if (isOverlayToggle && lastCdpStatus) {
                         const outboundCdp = panelPrivacyMasked
                             ? redactCdpStatusForPrivacy(lastCdpStatus, collectSensitiveContext())
@@ -2559,6 +2761,12 @@ export function showMonitorPanel(p: PanelPayload): void {
                     key: res.normalizedKey || msg.key,
                     error: res.error || 'Failed to persist setting',
                 });
+                if (msg.key === 'languagePreference') {
+                    safePostMessage({
+                        command: 'syncSettingsControls',
+                        languagePreference: bridge.getSharedAppSettings().languagePreference,
+                    });
+                }
             }
         } else if (msg.command === 'pinQuotaCapBaseline' || msg.command === 'unpinQuotaCapBaseline') {
             const rawPool = typeof msg.pool === 'string' ? msg.pool.trim().toLowerCase() : '';
@@ -3566,9 +3774,13 @@ export function showMonitorPanel(p: PanelPayload): void {
             void vscode.commands.executeCommand?.('setContext', 'antigravityContextMonitor.panelFocused', Boolean(e.webviewPanel.active));
         } catch { /* test mock without executeCommand */ }
         if (e.webviewPanel.visible) {
-            if (!isPaused) { postCurrentTabs(); }
+            if (e.webviewPanel.active === false) { cancelLanguageCheck(); }
+            refreshRevealedPanel();
             sendPendingTab();
             scheduleIdeCdpProbeIfEnabled();
+        } else {
+            // A hidden panel can lose its script context without being disposed.
+            invalidatePanelDocument();
         }
     });
 
@@ -3580,7 +3792,10 @@ export function showMonitorPanel(p: PanelPayload): void {
         clearDisposedPanel();
     });
 
-    renderDocument(p.initialTab);
+    // A replacement panel opened during the write gets one fresh first paint.
+    const render = () => { if (panelHostNonce === ownerNonce) { renderDocument(p.initialTab); } };
+    if (savingLanguage) { void savingLanguage.then(render, render); }
+    else { render(); }
     scheduleIdeCdpProbeIfEnabled();
 }
 
@@ -3588,10 +3803,10 @@ function sendPendingTab(): void {
     if (pendingTab) { safePostMessage({ command: 'switchToTab', ...pendingTab }); }
 }
 
-export function refreshMonitorPanelLanguage(): void {
+export function refreshMonitorPanelLanguage(initialTab?: PanelPayload['initialTab']): void {
     if (!panel) { return; }
     panel.title = tBi('Antigravity Monitor', 'Antigravity 监控面板');
-    renderDocument();
+    renderDocument(initialTab);
 }
 
 /**
@@ -3761,6 +3976,7 @@ function postSettingsControlSync(): void {
         : rawCdpStatus;
     safePostMessage({
         command: 'syncSettingsControls',
+        paletteView: bridge.getPaletteView?.(),
         pollingInterval: docSettings.pollingInterval,
         quotaNotificationThreshold: docSettings.quotaNotificationThreshold,
         showContext: docSettings.showContext,
@@ -3910,7 +4126,7 @@ function makeDocumentParams(
         panelPrivacyMasked,
     );
     const ideHostNonceBootstrapHtml = panelHostNonce
-        ? `<script>(function(){var n=${JSON.stringify(panelHostNonce)},s=document.currentScript;window.__ACM_CONSUME_HOST_NONCE__=function(){var v=n;n='';try{delete window.__ACM_CONSUME_HOST_NONCE__;}catch(_){window.__ACM_CONSUME_HOST_NONCE__=undefined;}return v;};if(s&&s.parentNode){s.parentNode.removeChild(s);}})();</script>`
+        ? `<script>(function(){var n=${JSON.stringify(panelHostNonce)},s=document.currentScript;window.__ACM_CONSUME_HOST_NONCE__=function(){var v=n;n='';try{delete window.__ACM_CONSUME_HOST_NONCE__;}catch(_){window.__ACM_CONSUME_HOST_NONCE__=undefined;}return v;};if(s&&s.parentNode){s.parentNode.removeChild(s);}${statusBarBootstrap}})();</script>`
         : undefined;
 
     const privacyCtx = collectSensitiveContext();
@@ -3935,6 +4151,7 @@ function makeDocumentParams(
     if (!panelPrivacyMasked) {
         return withDisplayMetadata<ExtendedDocumentParams>({
             surface: 'ide',
+            paletteView: bridge.getPaletteView?.(),
             version: getExtensionVersion(),
             privacyMasked: false,
             globalRules: unmaskedGlobalRulesMeta,
@@ -4156,6 +4373,7 @@ function makeDocumentParams(
 
     return withDisplayMetadata<ExtendedDocumentParams>({
         surface: 'ide',
+        paletteView: bridge.getPaletteView?.(),
         version: getExtensionVersion(),
         privacyMasked: true,
         globalRules: maskedGlobalRulesMeta,
@@ -4353,6 +4571,7 @@ function renderCurrentPanel(allowHistory: boolean, document?: DocumentRequest, h
         params.calendarOptions.canExport = !!independentCliDays(read);
     }
     if (document) {
+        invalidatePanelDocument();
         panel.webview.html = buildHtml(params);
         return;
     }
@@ -4362,6 +4581,7 @@ function renderCurrentPanel(allowHistory: boolean, document?: DocumentRequest, h
     }
     safePostMessage({
         command: 'updateTabs',
+        paletteView: params.paletteView,
         tabs,
         privacyMasked: panelPrivacyMasked,
         displayPolicy: params.displayPolicy,

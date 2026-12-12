@@ -707,10 +707,14 @@ export function buildQuotaBurnCurveSvg(
         const anchorVal = lastObsPt ? lastObsPt.val : (isLeft ? qLeftVal : (100 - qLeftVal));
         const endFrac = ols.endFrac;
         const endVal = isLeft ? ols.endRem : (100 - ols.endRem);
-        const defaultColor = qIdx === 0 ? 'var(--c1)' : qIdx === 1 ? 'var(--c2)' : 'var(--c3)';
         const visual = resolveQuotaUsedBarVisual(q.remainingPct, q.windowKind === '7d' ? '7d' : '5h');
+        const defaultColor = q.windowKind === '5h' || q.windowKind === '7d'
+            ? visual.barColor : qIdx === 0 ? 'var(--c1)' : qIdx === 1 ? 'var(--c2)' : 'var(--c3)';
+        // Only series tokens can override a healthy curve. Never pass arbitrary SVG paint to the panel.
+        const series = typeof q.color === 'string' && /^var\(--(?:c[1-9]|ed-(?:short|week|bar|selected))\)$/.test(q.color)
+            ? q.color : defaultColor;
         const strokeCol = visual.barTone === 'is-healthy'
-            ? q.color || (q.windowKind === '5h' || q.windowKind === '7d' ? visual.barColor : defaultColor)
+            ? series
             : visual.barColor || 'var(--ed-unknown)';
 
         if (selected && fc.area) {
@@ -862,7 +866,7 @@ export function buildAlignedQuotaCycleTableHtml(
     const renderWinCell = (win: QuotaAlignedTableRow['window5h'], horizon: '5h' | '7d'): string => {
         const rem = win?.remainingPct ?? null;
         const vis = resolveQuotaUsedBarVisual(rem, horizon);
-        if (vis.usedPct === null) { return tBiHtml('Unknown', '未知'); }
+        if (vis.usedPct === null) { return `<span class="is-unknown">${tBiHtml('Unknown', '未知')}</span>`; }
         const shown = isLeft ? rem : vis.usedPct;
         const elapsed = win?.elapsedPct ?? null;
         const delta = evaluateQuotaPaceDeadband(vis.usedPct, elapsed).deltaPct;
@@ -879,12 +883,15 @@ export function buildAlignedQuotaCycleTableHtml(
         const cap5hTxt = cap5h === null ? tBi('Unavailable', '不可用') : formatCurrencyAmount(cap5h, currencyCfg);
         const cap7dTxt = cap7d !== null ? ` · 7d ${formatCurrencyAmount(cap7d, currencyCfg)}` : '';
         const forecastTxt = tBi(r.forecastTextEn || 'Unknown', r.forecastTextZh || '未知');
+        const tone = !r.forecastTextEn && !r.forecastTextZh ? 'var(--ed-unknown)'
+            : typeof r.forecastTone === 'string' && /^var\(--ed-(?:ink(?:-secondary|-muted)?|(?:warn|danger|good)-text|ok|retry|fail|unknown)\)$/.test(r.forecastTone)
+                ? r.forecastTone : 'var(--ed-ink-secondary)';
         return `<tr tabindex="0" data-aligned-quota-row="${esc(r.id)}" data-qpick="${esc(r.id)}">
             <td><div class="font-semibold">${esc(tBi(r.poolEn, r.poolZh))}</div><div class="text-xs" style="color:var(--ed-ink-muted);">${esc(r.tierLabel ? `${safeAcc} · ${r.tierLabel}` : safeAcc)}</div></td>
             <td class="tnum">${r.expired5h ? tBiHtml('Awaiting update', '等待读取') : renderWinCell(r.window5h, '5h')}</td>
             <td class="tnum">${r.expired7d ? tBiHtml('Awaiting update', '等待读取') : renderWinCell(r.window7d, '7d')}</td>
             <td class="tnum" data-valued-cap-basis="${basis}"><div><strong>5h ${esc(cap5hTxt)}</strong>${esc(cap7dTxt)}</div>${r.otherCredits ? `<div style="color:var(--ed-ink-muted);">${esc(r.otherCredits)}</div>` : ''}</td>
-            <td class="font-medium" style="color:${esc(r.forecastTone || 'var(--ed-ink-secondary)')};">${esc(forecastTxt)}</td>
+            <td class="font-medium" style="color:${esc(tone)};">${esc(forecastTxt)}</td>
         </tr>`;
     }).join('');
 

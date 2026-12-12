@@ -22,6 +22,8 @@ import type { RequestLedgerRow } from './webview-requests-tab';
 import { dayShift, defaultSessionFilters, projectSessionCall, selectSessions, stableSession, validSessionTime,
     type SessionItem, type SessionsSource } from './webview-sessions-data';
 import { sessionsView } from './webview-sessions-view';
+import { TOOL_CATEGORY_PATTERN_IDS, renderPatternSwatchSvgHtml } from './core/svg-print-patterns';
+import { heatmapTexture } from './webview-calendar-tab';
 import type { GMSummary, GMConversationData } from './gm-tracker';
 import { ICON } from './webview-icons';
 import { formatCurrencyAmount, resolveCurrencyConfig, type CurrencyInput } from './core/currency';
@@ -1374,7 +1376,7 @@ export function buildSessionStaircaseSparklineSvg(
     }
 
     const hitNodes = pts.map((p, i) => {
-        const fill = p.isComp ? 'var(--ed-good)' : p.isRew ? 'var(--ed-warn)' : 'var(--ed-chrome-fill)';
+        const fill = p.isComp ? 'var(--ed-good)' : p.isRew ? 'var(--ed-warn)' : 'var(--ed-bar)';
         const r = (p.isComp || p.isRew || i === pts.length - 1) ? 3.3 : 2.2;
         const markerKind = p.isComp ? 'compaction' : p.isRew ? 'rewind' : 'turn';
         const markerPrefix = p.isComp ? '↓ ' : p.isRew ? '↺ ' : '';
@@ -1383,7 +1385,7 @@ export function buildSessionStaircaseSparklineSvg(
         return `<circle data-spark-key="${esc(optKey)}" data-spark-turn="${p.turnIdx}" data-spark-marker="${markerKind}" tabindex="0" role="button" aria-label="${esc(aria)}" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="var(--ed-surface)" stroke-width="1" class="cursor-pointer"><title>${esc(tip)}</title></circle>`;
     }).join('');
 
-    return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="shrink-0" data-staircase-sparkline="true" data-turn-count="${n}" role="group" aria-label="${esc(tBi('Turn staircase sparkline (1:1 exact turn nodes)', '对话阶梯增长曲线（节点与轮次 1:1 严格对应）'))}"><path d="${d}" fill="none" stroke="var(--ed-chrome-fill)" stroke-width="1.5"></path>${hitNodes}</svg>`;
+    return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="shrink-0" data-staircase-sparkline="true" data-turn-count="${n}" role="group" aria-label="${esc(tBi('Turn staircase sparkline (1:1 exact turn nodes)', '对话阶梯增长曲线（节点与轮次 1:1 严格对应）'))}"><path d="${d}" fill="none" stroke="var(--ed-bar)" stroke-width="1.5"></path>${hitNodes}</svg>`;
 }
 
 /**
@@ -1466,7 +1468,7 @@ export function buildTurnTrajectoryDrawerHtml(
     return `<section class="turn-trajectory-drawer space-y-3" data-turn-drawer="true" data-session-id="${esc(safeId)}" data-turn-index="${idx}">
         <header class="space-y-1">
             <div class="flex flex-wrap items-center gap-1.5">
-                <span class="text-xs px-1.5 py-0.5 rounded font-medium" style="background:var(--accent-soft);color:var(--ed-ink);">${esc(tBi('Turn-by-Turn Trajectory', '对话逐轮回看'))}</span>
+                <span class="text-xs px-1.5 py-0.5 rounded font-medium" style="background:var(--ed-soft);color:var(--ed-ink);">${esc(tBi('Turn-by-Turn Trajectory', '对话逐轮回看'))}</span>
                 <span class="text-xs px-1.5 py-0.5 rounded tnum" style="background:var(--ed-surface);border:1px solid var(--ed-border);">${esc(tBi(`Turn ${idx + 1} / ${turns.length}`, `第 ${idx + 1} / ${turns.length} 轮`))}</span>
             </div>
             <h3 class="text-sm font-semibold">${esc(`${safeTitle} (${safeId})`)}</h3>
@@ -1748,18 +1750,16 @@ const TOOL_CATEGORY_DEFS: ReadonlyArray<{
     labelZh: string;
     techLabelEn: string;
     techLabelZh: string;
-    color: string;
-    patternId: string;
 }> = [
-    { id: 'read', labelEn: 'Read File', labelZh: '读取文件', techLabelEn: 'Read / View', techLabelZh: 'Read / View', color: 'var(--c1)', patternId: 'acm-pat-solid' },
-    { id: 'exec', labelEn: 'Run Command', labelZh: '运行命令', techLabelEn: 'Exec / Shell', techLabelZh: 'Exec / Shell', color: 'var(--c2)', patternId: 'acm-pat-sage' },
-    { id: 'edit', labelEn: 'Edit Code', labelZh: '修改代码', techLabelEn: 'Edit / Patch', techLabelZh: 'Edit / Patch', color: 'var(--c3)', patternId: 'acm-pat-ochre' },
-    { id: 'grep', labelEn: 'Search Text', labelZh: '检索文本', techLabelEn: 'Grep / Search', techLabelZh: 'Grep / Search', color: 'var(--c4)', patternId: 'acm-pat-plum' },
-    { id: 'write', labelEn: 'Write File', labelZh: '写入文件', techLabelEn: 'Write / Create', techLabelZh: 'Write / Create', color: 'var(--c5)', patternId: 'acm-pat-sienna' },
-    { id: 'glob', labelEn: 'Find Paths', labelZh: '查找路径', techLabelEn: 'Glob / List', techLabelZh: 'Glob / List', color: 'var(--c6)', patternId: 'acm-pat-olive' },
-    { id: 'subagent', labelEn: 'Delegate Helper', labelZh: '派发子助手', techLabelEn: 'Subagent / Swarm', techLabelZh: 'Subagent / Swarm', color: 'var(--c7)', patternId: 'acm-pat-warn-hatch' },
-    { id: 'mcp', labelEn: 'MCP Tool', labelZh: 'MCP 扩展', techLabelEn: 'MCP / Resource', techLabelZh: 'MCP / Resource', color: 'var(--c8)', patternId: 'acm-pat-solid' },
-    { id: 'other', labelEn: 'Other Tool', labelZh: '其他工具', techLabelEn: 'Other', techLabelZh: 'Other', color: 'var(--c9)', patternId: 'acm-pat-free' },
+    { id: 'read', labelEn: 'Read File', labelZh: '读取文件', techLabelEn: 'Read / View', techLabelZh: 'Read / View' },
+    { id: 'exec', labelEn: 'Run Command', labelZh: '运行命令', techLabelEn: 'Exec / Shell', techLabelZh: 'Exec / Shell' },
+    { id: 'edit', labelEn: 'Edit Code', labelZh: '修改代码', techLabelEn: 'Edit / Patch', techLabelZh: 'Edit / Patch' },
+    { id: 'grep', labelEn: 'Search Text', labelZh: '检索文本', techLabelEn: 'Grep / Search', techLabelZh: 'Grep / Search' },
+    { id: 'write', labelEn: 'Write File', labelZh: '写入文件', techLabelEn: 'Write / Create', techLabelZh: 'Write / Create' },
+    { id: 'glob', labelEn: 'Find Paths', labelZh: '查找路径', techLabelEn: 'Glob / List', techLabelZh: 'Glob / List' },
+    { id: 'subagent', labelEn: 'Delegate Helper', labelZh: '派发子助手', techLabelEn: 'Subagent / Swarm', techLabelZh: 'Subagent / Swarm' },
+    { id: 'mcp', labelEn: 'MCP Tool', labelZh: 'MCP 扩展', techLabelEn: 'MCP / Resource', techLabelZh: 'MCP / Resource' },
+    { id: 'other', labelEn: 'Other Tool', labelZh: '其他工具', techLabelEn: 'Other', techLabelZh: 'Other' },
 ];
 
 export function classifyToolCategory(rawCategory?: string, rawLabel?: string): SessionToolCategoryId {
@@ -1836,7 +1836,7 @@ export function computeToolMixStats(
     }
 
     const totalCalls = Array.from(buckets.values()).reduce((acc, b) => acc + b.calls, 0);
-    const categories: SessionToolMixCategoryStat[] = TOOL_CATEGORY_DEFS.map(def => {
+    const categories: SessionToolMixCategoryStat[] = TOOL_CATEGORY_DEFS.map((def, index) => {
         const b = buckets.get(def.id)!;
         const exactPct = totalCalls > 0 ? (b.calls / totalCalls) * 100 : 0;
         const pct = totalCalls > 0 ? Math.round(exactPct) : 0;
@@ -1845,6 +1845,8 @@ export function computeToolMixStats(
         const medMs = Math.round(computeMedianNumber(sortedMs) ?? 0);
         return {
             ...def,
+            color: `var(--c${index + 1})`,
+            patternId: TOOL_CATEGORY_PATTERN_IDS[index],
             calls: b.calls,
             exactPct,
             pct,
@@ -1920,13 +1922,6 @@ function civilIsoAtOffset(anchor: { y: number; m: number; d: number }, daysBack:
     const dd = String(dt.getDate()).padStart(2, '0');
     const mondayDow = (dt.getDay() + 6) % 7;
     return { iso: `${yyyy}-${mm}-${dd}`, mondayDow };
-}
-
-function heatmapPatternIdForLevel(level: number): string {
-    if (level >= 4) { return 'acm-pat-solid'; }
-    if (level === 3) { return 'acm-pat-danger-cross'; }
-    if (level === 2) { return 'acm-pat-warn-hatch'; }
-    return 'acm-pat-ochre';
 }
 
 export function buildSpanAdaptiveActivityTrendHtml(
@@ -2055,13 +2050,8 @@ export function buildSpanAdaptiveActivityTrendHtml(
                 const item = calItems[idx];
                 const v = item.v;
                 const lvl = v <= 0 ? 0 : v <= q1 ? 1 : v <= q2 ? 2 : v <= q3 ? 3 : 4;
-                const patId = heatmapPatternIdForLevel(lvl);
-                const bg = (cbPatOn && lvl > 0) ? 'background:var(--ed-surface);' : `background:var(--h${lvl});`;
                 const bd = lvl > 0 ? 'border:1px solid var(--h-stroke);' : 'border:1px dashed var(--ed-control-border);';
-                const inner = (cbPatOn && lvl > 0)
-                    ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${patId})"/></svg>`
-                    : '';
-                cells += `<div data-adaptive-cal-lvl="${lvl}" data-dow="${item.dow}" class="w-2.5 h-2.5 rounded-[1.5px] shrink-0 overflow-hidden" style="${bg}${bd}" role="img" aria-label="${esc(`${item.iso}: ${v}`)}">${inner}</div>`;
+                cells += `<div data-adaptive-cal-lvl="${lvl}" data-dow="${item.dow}" class="w-2.5 h-2.5 rounded-[1.5px] shrink-0 overflow-hidden cal-lvl-${lvl}" style="--sx-heat:var(--h${lvl});${bd}" role="img" aria-label="${esc(`${item.iso}: ${v}`)}">${heatmapTexture(lvl)}</div>`;
             }
             colsHtml += `<div class="flex flex-col gap-[1.5px] shrink-0">${cells}</div>`;
         }
@@ -2314,14 +2304,9 @@ export function buildSessionsActivityBentoHtml(
             const cnt = matrixCounts[r][c];
             const ratio = matrixMax > 0 ? cnt / matrixMax : 0;
             const lvl = cnt <= 0 ? 0 : ratio <= 0.25 ? 1 : ratio <= 0.50 ? 2 : ratio <= 0.75 ? 3 : 4;
-            const patId = heatmapPatternIdForLevel(lvl);
-            const bgStyle = (cbPatOn && lvl > 0) ? 'background:var(--ed-surface);' : `background:var(--h${lvl});`;
             const borderStyle = lvl > 0 ? 'border:1px solid var(--h-stroke);' : 'border:1px dashed var(--ed-control-border);';
-            const innerHtml = (cbPatOn && lvl > 0)
-                ? `<svg width="100%" height="100%" class="block w-full h-full pointer-events-none" aria-hidden="true"><rect width="100%" height="100%" fill="url(#${patId})"/></svg>`
-                : '';
             const hrStr = `${String(c).padStart(2, '0')}:00`;
-            heatCells += `<div class="h-3.5 rounded-[2px] flex items-center justify-center overflow-hidden" data-bento-heat-lvl="${lvl}" data-dow="${r}" data-hour="${c}" style="${bgStyle}${borderStyle}" role="img" aria-label="${esc(`${daysFull[r]} ${hrStr} — ${tBi('Activity level', '活跃等级')} ${lvl} (${cnt})`)}">${innerHtml}</div>`;
+            heatCells += `<div class="h-3.5 rounded-[2px] flex items-center justify-center overflow-hidden cal-lvl-${lvl}" data-bento-heat-lvl="${lvl}" data-dow="${r}" data-hour="${c}" style="--sx-heat:var(--h${lvl});${borderStyle}" role="img" aria-label="${esc(`${daysFull[r]} ${hrStr} — ${tBi('Activity level', '活跃等级')} ${lvl} (${cnt})`)}">${heatmapTexture(lvl)}</div>`;
         }
     }
 
@@ -2383,13 +2368,17 @@ export function buildSessionsActivityBentoHtml(
         return `<rect x="${sg.x.toFixed(2)}" y="0" width="${sg.w.toFixed(2)}" height="11" fill="${sg.fill}" stroke="${sg.stroke}" stroke-width="${sg.strokeW}"><title>${esc(`${lbl} ${tc.pct}% (${durTip})`)}</title></rect>`;
     }).join('');
 
-    const toolCardsHtml = toolMix.categories.map(tc => {
+    const toolCardsHtml = toolMix.categories.map((tc, index) => {
+        const swatch = renderPatternSwatchSvgHtml({
+            patternId: TOOL_CATEGORY_PATTERN_IDS[index], fallbackFill: tc.color, usePattern: tex,
+            widthPx: 10, heightPx: 10, className: 'shrink-0',
+        });
         const lbl = isTech ? tBi(tc.techLabelEn, tc.techLabelZh) : tBi(tc.labelEn, tc.labelZh);
         const durStr = (tc.calls === 0 || tc.measuredCount === 0)
             ? '—'
             : `${tBi('Total', '累计')} ${formatToolDurationMs(tc.totalMs)} · ${tBi('Med', '中位')} ${formatToolDurationMs(tc.medMs)}`;
         const isTop = tc.id === toolMix.topCategory.id && tc.calls > 0;
-        return `<div data-tool-cat="${esc(tc.id)}" class="flex flex-wrap items-center justify-between gap-1 px-2 py-1 rounded border" style="background:var(--ed-surface);border-color:${isTop ? 'var(--ed-chrome-fill)' : 'var(--ed-control-border)'};"><span class="flex items-center gap-1.5 min-w-0"><span class="w-2.5 h-2.5 rounded-sm shrink-0" style="background:${tc.color};"></span><span class="truncate">${esc(lbl)}</span></span><span class="shrink-0"><strong>${tc.pct}%</strong> <span style="color:var(--ed-ink-muted);">· ${esc(durStr)}</span></span></div>`;
+        return `<div data-tool-cat="${esc(tc.id)}" class="flex flex-wrap items-center justify-between gap-1 px-2 py-1 rounded border" style="background:var(--ed-surface);border-color:${isTop ? 'var(--ed-chrome-fill)' : 'var(--ed-control-border)'};"><span class="flex items-center gap-1.5 min-w-0">${swatch}<span class="truncate">${esc(lbl)}</span></span><span class="shrink-0"><strong>${tc.pct}%</strong> <span style="color:var(--ed-ink-muted);">· ${esc(durStr)}</span></span></div>`;
     }).join('');
 
     return `<section class="sessions-bento space-y-3" data-sessions-bento="true">

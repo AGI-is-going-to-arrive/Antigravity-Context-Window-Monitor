@@ -12,8 +12,11 @@
 
 import { createHash } from 'node:crypto';
 import type { CdpOverlayActionReceipt } from '../client/browser/cdp-overlay-bridge';
+import { CDP_PAINT_SLOTS, validOverlayPaint } from '../client/browser/cdp-overlay-types';
 export { CDP_ACTION_BINDING_NAME, type CdpOverlayActionReceipt } from '../client/browser/cdp-overlay-bridge';
 import { MONITOR_COLORS } from '../core/monitor-colors';
+import { normalizePaletteView } from '../core/palette-profile';
+import { resolveNativePalette } from '../core/palette-resolver';
 import { getRuntimeVersion } from '../core/version';
 import {
     LINUX_SAFE_CJK_FONT_STACK,
@@ -25,7 +28,7 @@ import {
     type SanrokSeriesOverlay,
     type SanrokTokenPalette,
 } from '../webview-editorial-styles';
-import type { CdpOverlayBoundedEnvelope } from './cdp-injector';
+import type { CdpOverlayBoundedEnvelope, CdpOverlayExtendedPayload } from './cdp-injector';
 import type { CdpOverlayPayload, CdpOverlayToggles } from './sidecar-types';
 import {
     CDP_OVERLAY_CLIENT_BUILD_ID,
@@ -77,6 +80,28 @@ function formatSanrokSeriesVars(series: SanrokSeriesOverlay): string {
         .join('\n');
 }
 
+// A paint message includes every RGB slot. Keep the original translucent
+// badges and control colours on a chart-only edit. Style queries read the
+// resolved shadow host, without extra wire fields or page-level selectors.
+function projectedControls(mode: 'light' | 'dark'): string {
+    const p = SANROK_BASE_PALETTES[mode];
+    const host = `:host([data-acm-paint][data-acm-theme="${mode}"])`;
+    return `
+@container not (style(--ed-surface: ${p.surface}) and style(--ed-surface-well: ${p.surfaceWell}) and style(--ed-surface-active: ${p.surfaceActive}) and style(--ed-good-text: ${p.goodText}) and style(--ed-warn-text: ${p.warnText})) {
+  ${host} > * {
+    --acm-good-tint: var(--ed-surface);
+    --acm-warn-tint: var(--ed-surface);
+    --acm-danger-tint: var(--ed-surface);
+  }
+}
+@container not style(--ed-accent: ${p.accent}) {
+  ${host} .acm-btn.is-primary { --acm-accent-ink: var(--ed-surface); }
+}
+@container not style(--ed-ink-muted: ${p.inkMuted}) {
+  ${host} .acm-cache-dot { --ed-ink-faint: var(--ed-ink-muted); }
+}`;
+}
+
 /**
  * Shared SANROKstudio 8-State + D08 High-Contrast CSS tokens matching DESIGN.md & ARCHITECTURE_DEV_SPEC.md.
  */
@@ -108,6 +133,11 @@ ${dataColors(MONITOR_COLORS.dark)}
   --acm-well: var(--ed-surface-well);
   --acm-hover: var(--ed-surface-active);
   --acm-track: var(--ed-track);
+  --ed-ring: var(--ed-meter);
+  --ed-inner: var(--ed-meter);
+  --ed-outer: var(--ed-short);
+  --ed-outer-week: var(--ed-week);
+  --ed-highlight: var(--ed-accent);
   --acm-border: var(--ed-border);
   --acm-border-strong: var(--ed-border);
   --acm-control-border: var(--ed-control-border);
@@ -117,6 +147,8 @@ ${dataColors(MONITOR_COLORS.dark)}
   --acm-ink-muted: var(--ed-ink-muted);
 
   --acm-accent: var(--ed-accent);
+  --acm-accent-text: var(--acm-accent);
+  --ed-accent-text: var(--acm-accent-text);
   --acm-accent-hover: var(--ed-chrome-fill);
   --acm-accent-ink: var(--ed-cta-ink);
   --acm-accent-tint: var(--ed-surface-active);
@@ -270,6 +302,7 @@ ${hcLightVars}
   --ed-meter: var(--c1);
   --ed-short: var(--c5);
   --ed-week: var(--c2);
+  --ed-accent-text: color-mix(in srgb, var(--ed-accent) 70%, var(--ed-ink));
 }
 :host([data-contrast="high"]), :host([data-acm-theme="ink"]), :host([data-acm-theme="paper"]) {
   --ed-track: var(--ed-surface-well);
@@ -288,6 +321,18 @@ ${cbDarkVars}
 :host([data-acm-theme="paper"][data-a11y-pattern="true"]),
 :host([data-acm-theme="hc-light"][data-a11y-pattern="true"]) {
 ${cbLightVars}
+}
+
+${projectedControls('light')}
+${projectedControls('dark')}
+:host([data-acm-paint]:is([data-acm-theme="light"], [data-acm-theme="dark"])) {
+  --ed-chrome-fill: var(--ed-accent);
+  --ed-chrome-sub: var(--ed-ink-secondary);
+  --ed-good: var(--ed-good-text);
+}
+:host([data-acm-paint][data-a11y-pattern="false"]:is([data-acm-theme="light"], [data-acm-theme="dark"])) {
+  --c7: var(--ed-control-border);
+  --c9: var(--ed-warn-text);
 }
 ${getSharedOverlayCoreCss()}
 `.trim();
@@ -319,6 +364,10 @@ export function getSharedOverlayCoreCss(): string {
 [data-quota-horizon] { --quota-color: var(--ed-unknown); }
 [data-quota-horizon="5h"] { --quota-color: var(--ed-short); }
 [data-quota-horizon="7d"] { --quota-color: var(--ed-week); }
+:host([data-acm-paint]) .acm-key {
+  border-inline-start: 5px solid;
+  padding-inline-start: 5px;
+}
 
 :host([data-polarity-switching="1"]),
 :host([data-polarity-switching="1"]) *,
@@ -411,7 +460,7 @@ export function getSharedOverlayCoreCss(): string {
 
 .acm-pill-badge.is-accent {
   background: var(--acm-accent-tint);
-  color: var(--acm-accent);
+  color: var(--ed-accent-text);
   border-color: var(--acm-accent-border);
 }
 
@@ -759,6 +808,8 @@ export function getComposerOverlayCss(): string {
   transition: stroke-dashoffset 220ms var(--acm-ease), stroke 180ms var(--acm-ease);
 }
 
+.acm-ring-quota-arc[data-quota-horizon="5h"] { --quota-color: var(--ed-outer); }
+.acm-ring-quota-arc[data-quota-horizon="7d"] { --quota-color: var(--ed-outer-week); }
 .acm-ring-quota-arc.is-warn { stroke: var(--ed-warn); }
 .acm-ring-quota-arc.is-danger { stroke: var(--ed-danger); }
 
@@ -770,7 +821,7 @@ export function getComposerOverlayCss(): string {
 
 .acm-ring-arc {
   fill: none;
-  stroke: var(--ed-meter);
+  stroke: var(--ed-inner);
   stroke-width: 2.2;
   stroke-linecap: butt;
   transition: stroke-dashoffset 220ms var(--acm-ease), stroke 180ms var(--acm-ease);
@@ -785,6 +836,8 @@ export function getComposerOverlayCss(): string {
   stroke-linecap: butt;
   transition: stroke-dasharray 220ms var(--acm-ease), stroke-dashoffset 220ms var(--acm-ease);
 }
+:host([data-acm-paint]) .acm-ring-arc.is-warn + .acm-ring-segments .acm-ring-seg { stroke: var(--ed-warn); }
+:host([data-acm-paint]) .acm-ring-arc.is-danger + .acm-ring-segments .acm-ring-seg { stroke: var(--ed-danger); }
 
 .q-elapsed-halo {
   stroke: var(--ed-surface);
@@ -888,7 +941,7 @@ export function getComposerOverlayCss(): string {
 .acm-pct-hero {
   font-size: var(--acm-fs-hero);
   font-weight: 700;
-  color: var(--ed-accent);
+  color: var(--ed-highlight);
   flex-shrink: 0;
 }
 
@@ -1295,7 +1348,7 @@ export function getTopBarOverlayCss(): string {
   transition: stroke-dashoffset 220ms var(--acm-ease), stroke 180ms var(--acm-ease);
 }
 
-[data-view="context"] .acm-mini-arc:not(.is-warn):not(.is-danger) { stroke: var(--ed-meter); }
+[data-view="context"] .acm-mini-arc:not(.is-warn):not(.is-danger) { stroke: var(--ed-ring); }
 .acm-mini-arc.is-warn { stroke: var(--ed-warn); }
 .acm-mini-arc.is-danger { stroke: var(--ed-danger); }
 
@@ -1485,7 +1538,7 @@ export function getTopBarOverlayCss(): string {
 .acm-qp-tab.is-active {
   background: var(--acm-accent-tint);
   border-bottom: 2px solid var(--acm-accent);
-  color: var(--acm-accent);
+  color: var(--ed-accent-text);
   font-weight: 650;
 }
 
@@ -1589,7 +1642,7 @@ export function getTopBarOverlayCss(): string {
   color: var(--acm-ink);
 }
 
-.acm-qp-hero-value.is-accent { color: var(--acm-accent); }
+.acm-qp-hero-value.is-accent { color: var(--ed-highlight); }
 .acm-qp-hero-value.is-good { color: var(--acm-good); }
 .acm-qp-hero-value.is-warn { color: var(--acm-warn); }
 .acm-qp-hero-value.is-danger { color: var(--acm-danger); }
@@ -1784,7 +1837,7 @@ export function getTopBarOverlayCss(): string {
 
 .acm-qp-roi-label {
   font-weight: 600;
-  color: var(--acm-accent);
+  color: var(--acm-accent-text);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1851,7 +1904,7 @@ export function getTopBarOverlayCss(): string {
 }
 
 .acm-pool-card.is-current .acm-pool-name {
-  color: var(--acm-accent);
+  color: var(--acm-accent-text);
 }
 
 .acm-pool-top {
@@ -1997,6 +2050,38 @@ export function buildOverlayBootstrapScript(config: CdpOverlayBootstrapConfig = 
 
 export interface OverlayUpdateScriptOptions {
     expectedBuildId?: string;
+    paint?: string | null;
+}
+
+/** Node only. Resolve both polarities before the per-target envelope is trimmed. */
+export function overlayPaint(payload: CdpOverlayBoundedEnvelope): string | null {
+    if (!('paletteView' in payload) || !Object.hasOwn(payload, 'paletteView')) { return null; }
+    const view = normalizePaletteView(payload.paletteView);
+    if (view.base === 'neon' && !Object.keys(view.light).length && !Object.keys(view.dark).length) {
+        return null;
+    }
+    const theme = payload.v2?.effectiveTheme || payload.effectiveTheme || payload.theme || 'auto';
+    const print = theme === 'paper' || theme === 'ink' || (theme === 'auto' && payload.autoThemePair === 'paper-ink');
+    const pattern = payload.v2?.a11yPatternOverlay === true || payload.a11yPatternOverlay === true;
+    let hex = '';
+    const modes = print ? ['paper', 'ink'] as const : ['light', 'dark'] as const;
+    for (const mode of modes) {
+        // A one-sided Neon edit must leave the opposite side on its original
+        // stylesheet, including print, pattern and translucent badge rules.
+        const paint = resolveNativePalette(view, mode, pattern);
+        if (!paint) {
+            hex += '000000'.repeat(Object.keys(CDP_PAINT_SLOTS).length);
+            continue;
+        }
+        const { colors, outerWeek } = paint;
+        for (const role of Object.values(CDP_PAINT_SLOTS)) {
+            const rgb = role === 'outerWeek' ? outerWeek : colors[role];
+            if (!/^#[0-9a-fA-F]{6}$/.test(rgb)) { return null; }
+            hex += rgb.slice(1);
+        }
+    }
+    const paint = '1' + Buffer.from(hex, 'hex').toString('base64');
+    return validOverlayPaint(paint) ? paint : null;
 }
 
 export interface OverlayActionReceiptScriptOptions {
@@ -2026,6 +2111,11 @@ export function buildOverlayUpdateScript(
     toggles: CdpOverlayToggles,
     options: OverlayUpdateScriptOptions = {},
 ): string {
+    // Direct callers can pass the private, even non-enumerable view. Only the
+    // manager may omit an unchanged paint after a successful delivery.
+    const { paletteView: _view, paletteProfile: _profile, paint: _paint, ...business } =
+        payload as CdpOverlayExtendedPayload & { paint?: unknown; paletteProfile?: unknown };
+    const paint = Object.hasOwn(options, 'paint') ? options.paint : overlayPaint(payload);
     const buildCheck = options.expectedBuildId
         ? `if (rt.buildId !== ${safeJsonForScript(options.expectedBuildId)}) { return { ok: false, missingRuntime: true, buildIdMismatch: true }; }`
         : '';
@@ -2033,9 +2123,10 @@ export function buildOverlayUpdateScript(
   var rt = window[${safeJsonForScript(CDP_RUNTIME_GLOBAL_KEY)}];
   if (!rt || typeof rt.applyState !== 'function') { return { ok: false, missingRuntime: true }; }
   ${buildCheck}
-  return rt.applyState(${safeJsonForScript(payload)}, ${safeJsonForScript({
+  return rt.applyState(${safeJsonForScript(business)}, ${safeJsonForScript({
       appComposerRingEnabled: Boolean(toggles.appComposerRingEnabled),
       appTopBarEnabled: Boolean(toggles.appTopBarEnabled),
+      paint: paint === undefined || validOverlayPaint(paint) ? paint : null,
   })});
 })();`;
 }

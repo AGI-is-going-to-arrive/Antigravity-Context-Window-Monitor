@@ -205,7 +205,7 @@ export function getStyles(): string {
             border-radius: var(--ed-radius-xs);
             background: var(--ed-accent-tint);
             border: 1px solid var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             font-size: 0.86em;
             font-weight: 600;
             margin-inline-end: 6px;
@@ -510,7 +510,7 @@ export function getStyles(): string {
         .acct-popover-trigger.is-open {
             background: var(--ed-accent-tint);
             border-color: var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
         }
         .acct-popover-trigger.is-open svg { color: var(--ed-accent); }
         .acct-popover-dot {
@@ -599,7 +599,7 @@ export function getStyles(): string {
         }
         .info-badge {
             background: var(--ed-accent-tint);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             border-color: var(--ed-accent-border);
         }
 
@@ -628,6 +628,10 @@ export function getStyles(): string {
             transition: background var(--ed-dur-fast) var(--ed-ease);
         }
         .collapsible summary::-webkit-details-marker { display: none; }
+        /* Keep the focus indicator inside disclosure cards with clipped edges. */
+        :is(.collapsible, .profile-technical, .stg-group) > summary:focus-visible {
+            outline-offset: -2px;
+        }
         .collapsible summary::before {
             content: '';
             display: inline-block;
@@ -667,7 +671,7 @@ export function getStyles(): string {
             border-radius: var(--ed-radius-pill);
             background: var(--ed-accent-tint);
             border: 1px solid var(--ed-accent-border);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             font-size: 0.94em;
             overflow-wrap: anywhere;
         }
@@ -1004,6 +1008,7 @@ export function getStyles(): string {
         .model-quota-details summary::before {
             content: '';
             display: inline-block;
+            flex-shrink: 0;
             width: 5px;
             height: 5px;
             border-right: 1.5px solid var(--ed-ink-muted);
@@ -1087,7 +1092,7 @@ export function getStyles(): string {
             padding: 2px 9px;
             border-radius: var(--ed-radius-pill);
             background: var(--ed-accent-tint);
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             border: 1px solid var(--ed-accent-border);
             font-size: 11.5px;
             font-weight: 600;
@@ -1154,7 +1159,7 @@ export function getStyles(): string {
             row-gap: 2px;
             font-size: 12px;
             font-weight: 550;
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             text-decoration: none;
             padding: 4px 8px;
             border-radius: var(--ed-radius-sm);
@@ -1545,8 +1550,8 @@ export function getStyles(): string {
             height: 4px;
             border-radius: var(--ed-radius-pill);
             background: var(--ed-track);
-            outline: none;
         }
+        .zoom-range:focus-visible { outline: 2px solid var(--ed-focus); outline-offset: 6px; }
         .zoom-range::-webkit-slider-thumb {
             -webkit-appearance: none;
             appearance: none;
@@ -1562,7 +1567,7 @@ export function getStyles(): string {
             font-family: var(--ed-mono);
             font-size: 12.5px;
             font-weight: 650;
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             min-width: 3.5em;
             text-align: right;
         }
@@ -1822,7 +1827,7 @@ export function getStyles(): string {
             background: var(--ed-good-tint);
         }
         .ses-badge.is-workspace {
-            color: var(--ed-accent);
+            color: var(--ed-accent-text);
             border-color: var(--ed-accent-border);
             background: var(--ed-accent-tint);
         }

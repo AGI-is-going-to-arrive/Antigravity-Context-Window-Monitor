@@ -66,6 +66,7 @@ export interface AcmHostBridgeLike {
     isTrustedHostEvent?(event: Event): boolean;
     clearClientCaches?(): void;
     copyText?(text: string): Promise<boolean> | boolean;
+    downloadFile?(filename: string, content: string, mimeType: string): boolean;
     sendAction?(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 

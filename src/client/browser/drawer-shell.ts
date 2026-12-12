@@ -750,7 +750,7 @@ export function applyThemeWithPolarityGuard(
     if (rootEl.getAttribute('data-theme') !== nextTheme) { rootEl.setAttribute('data-theme', nextTheme); }
     if (options?.a11yPatternOverlay !== undefined) {
         const flag = options.a11yPatternOverlay ? 'true' : 'false';
-        rootEl.setAttribute('data-a11y-pattern', flag);
+        if (rootEl.getAttribute('data-a11y-pattern') !== flag) { rootEl.setAttribute('data-a11y-pattern', flag); }
     }
 
     if (suppress) {

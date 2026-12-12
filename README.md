@@ -92,7 +92,7 @@ Check remaining 5h and weekly quotas, reset times and individual model readings.
 [![Quotas](docs/images/en/models-quotas.webp)](docs/images/en/models-quotas.webp)
 
 ### Settings
-Choose theme, patterns, language and terminology. Check the selected Global Rules path before editing. Blank-save and concurrent edit guards protect the file. Keep a local backup.
+Open **Appearance & Language → [Palette](docs/magpie-upgrade-v2/PALETTES.md#english)** to preview all 36 light/dark pairs or edit your own. Choose theme, patterns, language and terminology here too. Check the selected Global Rules path before editing. Blank-save and concurrent edit guards protect the file. Keep a local backup.
 [![Settings](docs/images/en/settings-global-rules.webp)](docs/images/en/settings-global-rules.webp)
 
 ### Antigravity IDE

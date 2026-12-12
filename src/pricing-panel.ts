@@ -615,9 +615,9 @@ export function getPricingTabStyles(): string {
     .cost-seg-cache { background:var(--c2); }
     .cost-seg-think { background:var(--c3); }
     .cost-seg-historical { background:var(--ed-unknown); }
-    [data-a11y-pattern=true] :is(.cost-seg-cache,.cal-tok-seg.is-cache) { background-image:repeating-linear-gradient(45deg,transparent 0 3px,var(--ed-surface) 3px 4px); }
-    [data-a11y-pattern=true] :is(.cost-seg-output,.cal-tok-seg.is-output) { background-image:repeating-linear-gradient(90deg,transparent 0 2px,var(--ed-surface) 2px 3px); }
-    [data-a11y-pattern=true] :is(.cost-seg-think,.cal-tok-seg.is-cwrite) { background-image:repeating-linear-gradient(135deg,transparent 0 4px,var(--ed-surface) 4px 5px); }
+    [data-a11y-pattern=true] :is(.cost-seg-cache,.cal-tok-seg.is-cache,.cal-tok-dot.is-cache) { background-image:repeating-linear-gradient(45deg,transparent 0 3px,var(--ed-surface) 3px 4px); }
+    [data-a11y-pattern=true] :is(.cost-seg-output,.cal-tok-seg.is-output,.cal-tok-dot.is-output) { background-image:repeating-linear-gradient(90deg,transparent 0 2px,var(--ed-surface) 2px 3px); }
+    [data-a11y-pattern=true] :is(.cost-seg-think,.cal-tok-seg.is-cwrite,.cal-tok-dot.is-cwrite) { background-image:repeating-linear-gradient(135deg,transparent 0 4px,var(--ed-surface) 4px 5px); }
     .cost-sub-header { margin-top:18px; color:var(--ed-ink-secondary); font-size:.84rem; font-weight:600; }
     .cost-legend { margin:8px 0; }
     .cost-legend-item, .cost-detail-item { gap:5px; }
@@ -653,7 +653,7 @@ export function getPricingTabStyles(): string {
         border:1px solid var(--ed-control-border); background:var(--ed-surface-well); color:var(--ed-ink);
         font:inherit; font-variant-numeric:tabular-nums;
     }
-    body:is(.vscode-light,[data-vscode-theme-kind="vscode-light"],[data-acm-theme="light"]) .prc-edit-input { background:var(--ed-surface); }
+    body[data-acm-theme="light"] .prc-edit-input { background:var(--ed-surface); }
     .prc-edit-input::placeholder { color:var(--ed-ink-muted); opacity:1; }
     .prc-edit-input:invalid { border-color:var(--ed-danger); }
     .prc-edit-actions { margin-block:14px; }
@@ -681,7 +681,13 @@ export function getPricingTabStyles(): string {
     .prc-orch-role-model { margin-block:4px; }
     .prc-orch-note { margin:10px 0 0; }
     #slot-pricing :focus-visible { outline:2px solid var(--ed-focus); outline-offset:1px; }
-    #slot-pricing .cost-bar-seg:focus-visible { outline-offset:-2px; }
+    #slot-pricing .cost-bar-seg:focus-visible { outline-color:var(--ed-surface); outline-offset:-2px; }
+    @media (forced-colors:active) {
+        :is(.prc-monthly-bar-fill,.cost-bar-seg,.cost-legend-dot,.cal-tok-seg,.cal-tok-dot) {
+            forced-color-adjust:none; background-color:CanvasText!important; --ed-surface:Canvas;
+        }
+        :is(.cost-bar-seg,.cal-tok-seg) + * { border-inline-start:1px solid Canvas; }
+    }
     @media (hover:hover) {
         .prc-monthly-card > summary:hover, .cost-bar-row:hover, .prc-edit-row:hover { background:var(--ed-surface-hover); }
         .prc-btn:enabled:hover, .prc-orch-toggle-btn:hover, .prc-monthly-calendar-link:hover { text-decoration:underline; }

@@ -76,6 +76,7 @@ import {
     type StatusBarHoverSvgBundle,
     type StatusBarThemeOptions,
 } from './core/statusbar-svg';
+import { contrastRatio } from './core/palette-resolver';
 import type { ModelQuotaGroup } from './model-quota';
 import { quotaGroupAt } from './webview-profile-tab';
 import { formatResetCountdownFromMs } from './reset-time';
@@ -724,6 +725,8 @@ export class StatusBarManager {
     private cachedObservation: PublishedMonitorObservation | null = null;
     private cachedContextPartitions: Partial<Record<ContextSvgPartitionKey, number>> | null = null;
     private explicitThemePrefs: StatusBarThemeOptions = {};
+    private statusBarSurface: string | undefined;
+    private resolvedTheme?: { key: string; value: ResolvedStatusBarTheme };
     private explicitCopyRegister: CopyRegister | undefined;
     private explicitLanguagePref: LanguagePreference | undefined;
     private explicitContextWarnPct: number | undefined;
@@ -738,6 +741,7 @@ export class StatusBarManager {
     private committedName: string | undefined;
     private hasCommittedBackgroundColor = false;
     private committedBackgroundColorId: string | undefined;
+    private committedForeground: string | undefined;
     private committedText: string | undefined;
     private committedAriaLabel: string | undefined;
     private committedAriaRole: string | undefined;
@@ -756,6 +760,7 @@ export class StatusBarManager {
                 onDidChangeActiveColorTheme?: (listener: (theme?: { kind?: number }) => void) => { dispose(): void };
             }
         ).onDidChangeActiveColorTheme?.((theme) => {
+            this.statusBarSurface = undefined;
             const win = vscode.window as unknown as { activeColorTheme?: { kind?: number } };
             this.lastEventHostThemeKind = (
                 typeof theme?.kind === 'number' && theme.kind !== win.activeColorTheme?.kind
@@ -775,8 +780,36 @@ export class StatusBarManager {
     }
 
     /** Optional programmatic override for 8-state theme / `+CB` pattern overlay settings. */
-    setThemePreferences(prefs: StatusBarThemeOptions | null): void {
+    setThemePreferences(prefs: StatusBarThemeOptions | null): boolean {
+        if (JSON.stringify(this.explicitThemePrefs) === JSON.stringify(prefs ?? {})) { return false; }
         this.explicitThemePrefs = prefs ? { ...prefs } : {};
+        this.resolvedTheme = undefined;
+        this.refreshFromConfig();
+        return true;
+    }
+
+    setStatusBarSurface(value: unknown, force = false): void {
+        const color = typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : undefined;
+        if (!force && color === this.statusBarSurface) { return; }
+        this.statusBarSurface = color;
+        this.refreshFromConfig();
+    }
+
+    // Host polarity alone cannot distinguish a light bar from a blue or
+    // dark bar. Leave the native foreground intact without an opaque ground.
+    private readableForeground(theme: ResolvedStatusBarTheme): string | undefined {
+        if (!theme.colors || this.lastRender.kind === 'initializing' || this.lastRender.kind === 'disconnected') {
+            return;
+        }
+        let bg = this.statusBarSurface;
+        if (!bg) {
+            const custom = vscode.workspace.getConfiguration('workbench').get<Record<string, unknown>>('colorCustomizations');
+            if (!custom || Object.keys(custom).some(k => k.startsWith('['))) { return; }
+            const color = custom[vscode.workspace.workspaceFolders?.length ? 'statusBar.background' : 'statusBar.noFolderBackground'];
+            if (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color)) { return; }
+            bg = color;
+        }
+        return contrastRatio(theme.colors.highlight, bg) >= 4.5 ? theme.colors.highlight : undefined;
     }
 
     /** Optional programmatic override for `copyRegister: 'plain' | 'technical'`. */
@@ -818,13 +851,18 @@ export class StatusBarManager {
         const a11yPatternOverlay = this.explicitThemePrefs.a11yPatternOverlay !== undefined
             ? this.explicitThemePrefs.a11yPatternOverlay
             : (typeof cfgCb === 'boolean' ? cfgCb : false);
-        return resolveStatusBarTheme({
+        const key = JSON.stringify([hostKind, themeMode, autoThemePair, a11yPatternOverlay]);
+        if (this.resolvedTheme?.key === key) { return this.resolvedTheme.value; }
+        const value = resolveStatusBarTheme({
             hostThemeKind: hostKind,
             themeMode,
             autoThemePair,
             a11yPatternOverlay,
             explicitTheme: this.explicitThemePrefs.explicitTheme,
+            paletteView: this.explicitThemePrefs.paletteView,
         });
+        this.resolvedTheme = { key, value };
+        return value;
     }
 
     private resolveActiveLanguage(): Language {
@@ -1483,6 +1521,12 @@ export class StatusBarManager {
         this.commitName(t('statusBar.name'));
 
         const nextBgId = backgroundColor?.id;
+        const theme = this.getResolvedTheme();
+        const foreground = backgroundColor ? undefined : this.readableForeground(theme);
+        if (this.committedForeground !== foreground) {
+            this.committedForeground = foreground;
+            this.statusBarItem.color = foreground;
+        }
         if (!this.hasCommittedBackgroundColor || this.committedBackgroundColorId !== nextBgId) {
             this.hasCommittedBackgroundColor = true;
             this.committedBackgroundColorId = nextBgId;
@@ -1517,7 +1561,7 @@ export class StatusBarManager {
             };
         }
 
-        const nextTooltipValue = this.buildHoverMarkdown(nowMs);
+        const nextTooltipValue = this.buildHoverMarkdown(nowMs, theme);
         if (this.committedTooltipValue !== nextTooltipValue) {
             this.committedTooltipValue = nextTooltipValue;
             const tooltip = new vscode.MarkdownString(nextTooltipValue);
@@ -1538,7 +1582,7 @@ export class StatusBarManager {
         return this.buildHoverMarkdown(nowMs);
     }
 
-    private buildHoverMarkdown(nowMs: number): string {
+    private buildHoverMarkdown(nowMs: number, resolvedTheme = this.getResolvedTheme()): string {
         const status = this.monitorStatus;
         const usage = this.lastRender.kind === 'update' ? this.lastRender.usage : null;
         const connected = status.state !== 'connecting' && status.state !== 'disconnected';
@@ -1552,7 +1596,6 @@ export class StatusBarManager {
         const zoom = Number.isFinite(rawZoom) ? rawZoom : 0;
         const lang = this.resolveActiveLanguage();
         const copyRegister = this.resolveActiveCopyRegister();
-        const resolvedTheme = this.getResolvedTheme();
         const mode = resolveEffectiveMode(density, zoom, groups.length, lang);
         const full = density === 'full';
         logDensityDiagOnce(zoom, density, mode, groups.length, lang);

@@ -1171,8 +1171,11 @@ function intervalText(from: number, to: number): string {
 }
 
 /** Match the chart, legend and ranking to the unfiltered ledger, never the visible rank. */
-function modelColor(name: string, order: readonly string[], rest = false) {
-    return SERIES[rest ? 6 : Math.max(0, order.indexOf(name)) % 7];
+function modelColor(name: string, order: readonly string[], patterns = false, rest = false) {
+    const slot = rest ? 6 : Math.max(0, order.indexOf(name)) % 7;
+    const color = SERIES[slot];
+    // The seventh series uses the neutral B35 mark normally, but its SVG dots use c7.
+    return patterns && slot === 6 ? { ...color, stroke: 'var(--c7)' } : color;
 }
 
 interface TimeBucket {
@@ -1270,7 +1273,7 @@ export function buildRequestsChartSvg(
     const bucketRows = buckets.map(b => groupRows(b.rows, r => String(index.get(r.model) ?? series.length - 1)));
     const data = series.map((s, idx) => ({
         ...s,
-        color: modelColor(s.name, order, s.rest),
+        color: modelColor(s.name, order, options.usePatterns, s.rest),
         values: bucketRows.map(g => metricValue(g.get(String(idx)) ?? [], metric, options.tariffs)),
     }));
     const totals = buckets.map(b => metricValue(b.rows, metric, options.tariffs));
@@ -1739,7 +1742,7 @@ export function buildRequestsLeaderboardHtml(
     ] as const).map(([id, text]) =>
         `<button type="button" data-lb-dim="${id}" aria-pressed="${id === dim}">${esc(text)}</button>`).join('');
     const list = ranked.map(({ label, key, count, val }, idx) => {
-        const pal = dim === 'model' ? modelColor(key, models) : SERIES[idx];
+        const pal = dim === 'model' ? modelColor(key, models, options.usePatterns) : SERIES[idx];
         const str = metricDisplay(val, metric, options.currency);
         const tip = richTipAttrs({ key: `req-rank-${dim}-${idx}`, title: label, body:
             `${tBi(`${count} requests`, `${count} 次请求`)} · ${metricLabel(metric)} ${str}` });
@@ -1953,7 +1956,7 @@ function buildHeadingRow(f: RequestFilterState, reg?: CopyRegisterMode): string 
 function chartLegend(rows: readonly RequestLedgerRow[], options: RequestsTabRenderOptions): string {
     const models = byVolume(rows);
     return chartSeries(models).map(({ name, rest }) => {
-        const pal = modelColor(name, options.modelOrder ?? models, rest);
+        const pal = modelColor(name, options.modelOrder ?? models, options.usePatterns, rest);
         const dot = `<i style="color:${pal.stroke}">${pal.mark}</i>`;
         return rest ? `<span>${dot} ${esc(name)}</span>`
             : `<button type="button" data-req-model="${esc(name)}" aria-pressed="${options.filter?.modelFilter === name || (options.filter?.lentFilter?.dim === 'model' && options.filter.lentFilter.value === name)}">${dot} ${esc(name)}</button>`;

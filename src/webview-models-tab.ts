@@ -1029,12 +1029,18 @@ export function getModelsTabStyles(): string {
     #slot-models .quota-dual-head { align-items:center; }
     .q-row .icon { color:var(--ed-highlight); vertical-align:middle; }
     #slot-models .quota-dual-pct { font-family:var(--ed-numbers,inherit); font-size:clamp(24px,3vw,35px); font-weight:650; line-height:1.35; font-variant-numeric:tabular-nums; letter-spacing:-.025em; }
-    #slot-models .quota-dual-pct .is-unknown { color:var(--ed-unknown); font-size:.68em; }
+    #slot-models .is-unknown { color:var(--ed-unknown); }
+    #slot-models .quota-dual-pct .is-unknown { font-size:.68em; }
     #slot-models .quota-bar-wrap { margin:8px 0; height:clamp(8px,1vw,9px); }
     #slot-models .quota-bar-wrap.is-unknown { opacity:1; outline:1px dashed var(--ed-unknown); outline-offset:-1px; }
     #slot-models .quota-bar { border-radius:0; }
     body:not([data-a11y-pattern="true"]) #slot-models .q-pattern-off,
     body[data-a11y-pattern="false"] #slot-models .quota-bar svg { display:none; }
+    @media (forced-colors:active) {
+        #slot-models .quota-bar-wrap.is-unknown { outline-color:CanvasText; }
+        #slot-models .quota-bar svg { display:none; }
+        #slot-models .q-elapsed { background:CanvasText; border-color:Canvas; }
+    }
     #slot-models summary.q-row [data-tip-body] { cursor:pointer; }
     #slot-models .model-card-meta { flex-wrap:wrap; align-items:start; gap:4px; margin:0; }
     #slot-models .model-card-reset { color:var(--ed-ink-secondary); font-size:clamp(12px,1.1vw,14px); }

@@ -189,7 +189,11 @@ function slots(global: JsonMap): JsonMap {
         const value = global[group];
         if (group !== 'languagePreference' && object(value)) {
             result[JSON.stringify([group])] = 'object';
-            for (const [key, field] of Object.entries(value)) { result[JSON.stringify([group, key])] = field; }
+            for (const [key, field] of Object.entries(value)) {
+                // Only the fenced palette transaction owns this slot. Never
+                // duplicate it in legacy merge bases or resolve it by mtime.
+                if (group !== 'appSettings' || key !== 'paletteProfile') { result[JSON.stringify([group, key])] = field; }
+            }
         } else { result[JSON.stringify([group])] = value; }
     }
     return result;
@@ -287,6 +291,9 @@ export function applySettings(global: JsonMap, disk: JsonMap, overlay: Overlay, 
                 return fields[0] === group && fields.length === 2 ? [[fields[1], value]] : [];
             }),
         );
+    }
+    if (object(global.appSettings) && owns(global.appSettings, 'paletteProfile')) {
+        result.appSettings = { ...(object(result.appSettings) ? result.appSettings : {}), paletteProfile: global.appSettings.paletteProfile };
     }
     return result;
 }
@@ -578,17 +585,16 @@ export function loadGeneration(root: string, minimum = 0, cached?: Generation | 
 
 async function publishReceipts(root: string, record: Receipt, fence: Fence): Promise<void> {
     const bytes = JSON.stringify(record);
-    const touchedDirs: string[] = [];
     for (const stream of streamNames) {
         const directory = path.join(root, stream);
         privateDirectory(directory);
         const file = path.join(directory, `${record.generation}.json`);
         if (readOptional(file)?.toString('utf8') !== bytes) {
-            await publish(file, [bytes], fence, { syncParentDir: false });
-            touchedDirs.push(directory);
+            // Finish each stream's directory barrier before attempting its
+            // twin. A failed second rename must not strand the first barrier.
+            await publish(file, [bytes], fence);
         }
     }
-    for (const directory of touchedDirs) { syncDirectory(directory); }
     for (const stream of streamNames) {
         if (fs.readFileSync(path.join(root, stream, `${record.generation}.json`), 'utf8') !== bytes) { throw storageError(); }
     }
@@ -605,6 +611,7 @@ export async function repairGeneration(root: string, generation: Generation, fen
     }
     const current = path.join(root, 'manifest.json');
     if (digest(readOptional(current) ?? '') !== record.primary) {
+        if (readHistory(root).at(-1)?.checksum !== record.checksum) { throw storageError('ELOCKLOST'); }
         await publish(current, [manifestBytes], fence, { syncParentDir: false });
         rootTouched = true;
     }
@@ -630,6 +637,7 @@ export async function commitGeneration(
     overlay = buildOverlay((previous?.receipt.generation ?? 0) + 1, sourceDigest, 0, {}, {}, null, 0, Date.now()),
     rollbackDigest = '',
     installationKeyDigest = '',
+    onPrepared?: (checksum: string) => void,
 ): Promise<Generation> {
     const generation = (previous?.receipt.generation ?? 0) + 1;
     const history = readHistory(root);
@@ -713,6 +721,7 @@ export async function commitGeneration(
     syncDirectory(root);
 
     manifestFrom(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'), record);
+    onPrepared?.(record.checksum);
     await publishReceipts(root, record, fence);
 
     return { manifest, shards: stagedShards, receipt: record, primaryOK: true, imageOK: true };

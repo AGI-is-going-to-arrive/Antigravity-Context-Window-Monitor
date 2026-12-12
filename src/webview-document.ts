@@ -123,6 +123,9 @@ import {
 } from './core/privacy-mask';
 import { getScript } from './webview-script';
 import { getStyles } from './webview-styles';
+import { paletteEditorStyles } from './webview-palette-styles';
+import { normalizePaletteView, type PaletteView } from './core/palette-profile';
+import { paletteCss } from './core/palette-resolver';
 import {
     getEditorialStyles,
     getInlineWidgetStyles,
@@ -296,6 +299,8 @@ export interface MonitorDocumentV1175Extras extends Partial<DisplayMetadata> {
     calendarOptions?: CalendarRenderOptions;
     orchestratorPricingMode?: OrchestratorPricingMode;
     appSettings?: Partial<AppSettingsWithV118>;
+    /** Only the committed active colors. The editor requests the library separately. */
+    paletteView?: PaletteView;
     /** Optional render-time register supplied by the authenticated snapshot. */
     copyRegister?: CopyRegister;
     cdpStatus?: CdpStatus | null;
@@ -517,6 +522,7 @@ function resolveExtras(params: MonitorDocumentBuildParams): MonitorDocumentV1175
         calendarOptions: pick('calendarOptions'),
         orchestratorPricingMode: pick('orchestratorPricingMode'),
         appSettings: { ...appS, ...appearance },
+        paletteView: pick('paletteView'),
         copyRegister: appearance.copyRegister,
         cdpStatus: pick('cdpStatus'),
         updateStatus: pick('updateStatus'),
@@ -2048,6 +2054,7 @@ export function buildMonitorShellHtml(params: MonitorShellParams): string {
         : '';
     const scriptNonceAttr = safeCspNonce ? ` nonce="${esc(safeCspNonce)}"` : '';
     const tipCatalogJson = safeJsonForDataScript(DUAL_LAYER_TIPS);
+    const palette = normalizePaletteView(extras.paletteView);
 
     return `<!DOCTYPE html>
 <html lang="${htmlLang}" data-acm-theme="${effectiveTheme}" data-theme="${effectiveTheme}" data-theme-mode="${themeMode}" data-auto-theme-pair="${autoThemePair}" data-a11y-pattern="${a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${copyRegister}" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}">
@@ -2068,9 +2075,13 @@ ${getEditorialStyles()}
 ${getModelsTabStyles()}
 ${getSessionsStyles()}
 ${getRequestsTabStyles()}
+${paletteEditorStyles()}
+#paletteLanguageHint { grid-column: 1 / -1; }
+#paletteLanguageHint:empty { display: none; }
 .native-hud-quota-fill svg { display:none; }
 body[data-a11y-pattern="true"] .native-hud-quota-fill svg { display:block; }
 </style>
+<style id="acm-palette" data-view="${esc(JSON.stringify(palette))}">${paletteCss(palette)}</style>
 ${extras.extraHeadHtml || ''}
 </head>
 <body data-editorial="true" data-acm-surface="${surface}" data-acm-theme="${effectiveTheme}" data-theme="${effectiveTheme}" data-theme-mode="${themeMode}" data-auto-theme-pair="${autoThemePair}" data-a11y-pattern="${a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${copyRegister}" data-lang="${currentLang}" data-lang-pref="${esc(langPref)}" data-primary-lang="${primaryCompactLang}" data-view-lang="${viewLang}" data-active-tab="${activeView}" data-hud-auto-hide-overview="${hudAutoHideOnOverview ? 'true' : 'false'}" data-hide-hover-tips="${showPanelHoverTooltips ? 'false' : 'true'}"${initialTabAttr}${initialAnchorAttr}${imagesAttr} data-display-policy="${extras.displayPolicy === 'local' ? 'local' : 'strict'}" data-display-local-available="${extras.displayLocalAvailable === true}" data-privacy-default="true" data-privacy-masked="${privacyMasked ? 'true' : 'false'}" data-zoom="${zoomLevel}" data-tab-hint-enabled="false" data-hide-scrollbar="${panelHintPrefs.showScrollbar ? 'false' : 'true'}" data-hide-eoc="${panelHintPrefs.showEndOfContent ? 'false' : 'true'}">
@@ -2148,6 +2159,7 @@ ${extras.extraHeadHtml || ''}
     </nav>
     </div>
 
+    <div id="paletteLanguageHint" role="alert"></div>
     <div class="acct-popover-dropdown" id="acctPopoverPanel" hidden>
         <div class="acct-popover-body" id="acctPopoverBody">
             ${tabs.accountPopover || (accountSnapshots.length > 0 ? buildAccountStatusPanel(accountSnapshots, billingDays, {
@@ -2324,6 +2336,7 @@ export function buildMonitorDocumentHtml(params: MonitorDocumentBuildParams): st
 
 export interface InlineWidgetPreviewOptions {
     readonly theme?: EffectiveThemeId;
+    readonly paletteView?: PaletteView;
     readonly a11yPatternOverlay?: boolean;
     readonly copyRegister?: CopyRegister;
     readonly privacyMasked?: boolean;
@@ -2394,7 +2407,7 @@ export function buildInlineWidgetPreviewHtml(options: InlineWidgetPreviewOptions
         : (options.cliLinePreview ?? `antigravity · Neon · 42% · ${tBi(`${qRem}% left`, `剩 ${qRem}%`)}`);
 
     return `<div id="acm-inline-root" data-acm-theme="${theme}" data-theme="${theme}" data-a11y-pattern="${options.a11yPatternOverlay ? 'true' : 'false'}" data-copy-register="${reg}" data-privacy-masked="${masked ? 'true' : 'false'}">
-    <style>${getInlineWidgetStyles()}</style>
+    <style>${getInlineWidgetStyles()}${paletteCss(normalizePaletteView(options.paletteView), true)}</style>
     ${buildSvgPatternDefsHtml({ svgId: 'acmInlinePatternDefs' })}
     <div class="inline-widget-tabs" role="tablist" aria-label="${esc(tBi('Inline preview tabs', '内联小组件分区'))}">
         <button type="button" role="tab" data-inline-tab="context" aria-selected="${activeTab === 'context' ? 'true' : 'false'}">${tRegHtml('nav.context', undefined, reg)}</button>

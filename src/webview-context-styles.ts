@@ -83,7 +83,6 @@ export function getContextTabStyles(): string {
 .ctx-v2-tab .wf-cell { min-width:0; min-height:0; overflow:hidden; background:var(--cx-color); }
 .ctx-v2-tab .wf-cell[data-partition-key=other] { background:var(--ctx-cat-other); }
 .ctx-v2-tab .wf-cell:has(svg) { background:var(--ed-surface); }
-.ctx-v2-tab .wf-cell[data-partition-key=other] rect { fill:url(#cx-stripe); }
 .ctx-v2-tab .wf-cell.is-selected { outline:1px solid var(--ed-ink); outline-offset:-1px; }
 [data-a11y-pattern=false] rect[style*="--cx-pattern"] { fill:var(--cx-color); }
 [data-a11y-pattern=true] rect[style*="--cx-pattern"] { fill:var(--cx-pattern); }

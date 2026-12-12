@@ -300,7 +300,7 @@ export function getOverviewActivityStyles(): string {
     .ova-track, .ova-track i { display: block; height: 5px; border-radius: 3px; background: var(--ed-track); }
     [data-a11y-pattern="true"] .ova-chart i { box-shadow: inset 0 -1px var(--ed-surface); }
     @media (forced-colors: active) {
-        .ova-stack i, .ova-track i, .monitor-overview .overview-meter span { forced-color-adjust: none; background: CanvasText !important; }
+        .ova-stack i, .ova-track i, .ova-model i, .overview-state-dot, .monitor-overview .overview-meter span { forced-color-adjust: none; background: CanvasText !important; }
     }
     .monitor-overview .ova-support .overview-telemetry-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); border: none; padding: 0; background: none; }
     .monitor-overview #appOnboardingBanner { display: block; padding: var(--ed-gap-sm) 0; background: none; margin: var(--ed-gap) 0 0; border: 0; border-top: 1px solid var(--ed-border); border-radius: 0; }

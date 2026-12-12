@@ -5,6 +5,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { PaletteView } from '../core/palette-profile';
 import {
     DiagnosticAliasMap,
     formatObservationDiagnostic,
@@ -261,6 +262,8 @@ export interface CdpOverlayQuotaPool {
 }
 
 export interface CdpOverlayPayload {
+    /** Node only. The injector projects this to bounded RGB before transport. */
+    paletteView?: PaletteView;
     updatedAt: string;
     nextRefreshSec?: number;
     language: 'en' | 'zh' | 'both';
@@ -586,6 +589,7 @@ export type SidecarSnapshotResponse =
     | SidecarSnapshotChangedResponse;
 
 export type SidecarActionCommand =
+    | 'palette'
     | 'syncHostFocus'
     | 'registerWorkspaces'
     | 'setPrivacyMask'
@@ -619,7 +623,7 @@ export type SidecarActionCommand =
     | (string & {});
 
 export interface SidecarActionRequest {
-    [actionSubject]?: { subject: SidecarSubject; authScope: string };
+    [actionSubject]?: { subject: SidecarSubject; authScope: string; paletteEditor?: true };
     command: SidecarActionCommand;
     [key: string]: unknown;
 }

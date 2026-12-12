@@ -99,6 +99,7 @@ export const CDP_ALLOWED_OVERLAY_COMMANDS: ReadonlySet<CdpAllowedOverlayCommand>
 
 /** Host-privileged commands restricted strictly to Antigravity App `sdk` scope. */
 export const SDK_ONLY_ACTION_COMMANDS: ReadonlySet<string> = new Set([
+    'palette',
     'applyPluginUpdate',
     'setupCdpLauncher',
     'removeCdpLauncher',
@@ -861,12 +862,14 @@ interface StandaloneSessionRecord {
 
 interface SdkPanelSessionRecord {
     subject: SidecarSubject;
+    viewMode?: SidecarViewMode;
     tokenHash: Buffer;
     createdAtMs: number;
 }
 
 interface PendingLaunchNonceRecord {
     nonceSha256: string;
+    viewMode?: SidecarViewMode;
     expiresAtMs: number;
     scope: 'sdk' | 'standalone';
     windowHint: string;
@@ -1102,7 +1105,7 @@ export function createSidecarHandler(
         scope?: 'sdk' | 'standalone';
         windowHint?: string;
         ttlMs?: number;
-    } = {}): {
+    } = {}, viewMode?: SidecarViewMode): {
         nonce: string;
         nonceSha256: string;
         expiresAtMs: number;
@@ -1123,6 +1126,7 @@ export function createSidecarHandler(
         const expiresAtMs = nowMs + ttlMs;
         registerLaunchNonceRecord({
             nonceSha256,
+            viewMode,
             expiresAtMs,
             scope,
             windowHint,
@@ -1220,6 +1224,7 @@ export function createSidecarHandler(
         }, 'sdk');
         sdkSessions.set(sessionId, {
             subject,
+            viewMode: consumed.entry.viewMode,
             tokenHash: sha256Buf(sessionToken),
             createdAtMs: consumed.nowMs,
         });
@@ -1422,7 +1427,7 @@ export function createSidecarHandler(
             const windowHint = viewMode === 'sidebar'
                 ? `sdk-sidebar-${crypto.randomUUID()}`
                 : `sdk-aux-${crypto.randomUUID()}`;
-            const minted = mintLaunchNonce({ scope: 'sdk', windowHint });
+            const minted = mintLaunchNonce({ scope: 'sdk', windowHint }, viewMode);
             bridgeLaunchNonce = minted.nonce;
             effectiveSubject = inPanelScope({
                 verifiedPrincipalId: sdkPrincipal,
@@ -1597,7 +1602,8 @@ export function createSidecarHandler(
             return { status: 400, body: { ok: false, error: 'Action payload must be a JSON object' } };
         }
         const record = rawBody as Record<string, unknown>;
-        const command = typeof record.command === 'string' ? record.command.trim() : '';
+        const command = record.type === 'palette' ? 'palette'
+            : typeof record.command === 'string' ? record.command.trim() : '';
         if (!command || command.length > 128) {
             return { status: 400, body: { ok: false, error: 'Missing or invalid action command' } };
         }
@@ -1613,6 +1619,35 @@ export function createSidecarHandler(
             };
         }
 
+        if (command === 'palette') {
+            // Only a live, nonce-exchanged page may access the library. SDK
+            // fallback identities reconstructed from a window ID cannot edit.
+            const session = sdkSessions.get(subject.sessionId);
+            if (authScope !== 'sdk' || session?.subject !== requestCtx.subject
+                || (session.viewMode !== 'aux' && session.viewMode !== 'sidebar')
+                || record.viewMode !== session.viewMode || record.windowId !== subject.boundWindowId) {
+                return { status: 403, body: { ok: false, error: 'Verified panel session required' } };
+            }
+            const { requestId } = record;
+            if (typeof requestId !== 'string' || !/^[a-zA-Z0-9._-]{1,80}$/.test(requestId)) {
+                return { status: 400, body: { ok: false } };
+            }
+            const write = Object.hasOwn(record, 'change');
+            const fields = ['type', 'requestId', 'viewMode', 'windowId'];
+            if (write) { fields.push('expectedRev', 'change'); }
+            if (Object.hasOwn(record, 'command')) { fields.push('command'); }
+            const proto = Object.getPrototypeOf(record);
+            if (record.type !== command || (Object.hasOwn(record, 'command') && record.command !== command)
+                || (proto !== Object.prototype && proto !== null) || Reflect.ownKeys(record).length !== fields.length
+                || fields.some(key => {
+                    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+                    return !descriptor?.enumerable || !Object.hasOwn(descriptor, 'value');
+                })
+                || (write && (typeof record.expectedRev !== 'number' || !Number.isSafeInteger(record.expectedRev) || record.expectedRev < 0))) {
+                return { status: 200, body: { ok: false, result: { type: 'paletteResult', requestId, error: 'invalid' } } };
+            }
+        }
+
         const validated = sanitizeActionRequest({ ...record, windowId: projectionWindowId(subject) }, command, authScope);
         if (!validated.ok) {
             return { status: validated.status, body: { ok: false, error: validated.error } };
@@ -1624,7 +1659,9 @@ export function createSidecarHandler(
         );
 
         try {
-            Object.defineProperty(validated.action, actionSubject, { value: { subject, authScope } });
+            Object.defineProperty(validated.action, actionSubject, {
+                value: { subject, authScope, ...(command === 'palette' ? { paletteEditor: true } : {}) },
+            });
             const response = await provider.handleAction(validated.action) as SidecarActionHttpBody | undefined;
             // Always derive the subject/view/language/privacy-bound validator ETag so POST and GET
             // produce identical ETag validators (never let an unwrapped provider hash break binding).

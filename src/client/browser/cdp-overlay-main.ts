@@ -14,10 +14,12 @@
 import { formatQuotaLevelPercent, projectQuotaDisplay } from '../../quota-runway';
 import {
     CDP_ACTION_BINDING_NAME,
+    CDP_PAINT_SLOTS,
     decodeCompactFallbackEnvelope,
     poolQuotaPct,
     quotaHealth,
     selectOverlayQuota,
+    validOverlayPaint,
     validQuotaPct,
     weeklyTag,
     type CdpOverlayActionReceipt,
@@ -348,6 +350,12 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             }
         }
         return node;
+    }
+
+    function legendLabel(text: string, color: string): HTMLSpanElement {
+        const label = el('span', 'acm-key', text);
+        label.style.borderInlineStartColor = color;
+        return label;
     }
 
     function bi(lang: string | undefined, en: string, zh: string): string {
@@ -816,8 +824,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         ) {
             return false;
         }
-        // For highContrast === 'auto', undefined, or overlayHighContrast === false (default off),
-        // honor host VS Code high-contrast classes and OS accessibility preferences.
+        // Only auto follows host and OS contrast. The forced-colors stylesheet
+        // still protects text and controls when the explicit theme is normal.
         try {
             const html = document.documentElement;
             const body = document.body;
@@ -2279,6 +2287,31 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         syncHubConversationFocus();
     }
 
+    // Only trusted local names and freshly formatted #RRGGBB values reach CSS.
+    // Keep both polarities while HC is active, so media changes need no roundtrip.
+    const paintNames = Object.keys(CDP_PAINT_SLOTS).map(k => (/^c\d$/.test(k) ? '--' : '--ed-') + k);
+    const painted = new WeakMap<HTMLElement, string>();
+    const themeMedia: MediaQueryList[] = [];
+    let paintRgb = '';
+    function applyPaint(host: HTMLElement, dark: boolean): void {
+        const offset = dark ? paintNames.length * 3 : 0;
+        const half = paintRgb.slice(offset, offset + paintNames.length * 3);
+        const rgb = !state.highContrast && /[^\x00]/.test(half) ? half : '';
+        if ((painted.get(host) || '') === rgb) { return; }
+        if (rgb) {
+            paintNames.forEach((name, i) => {
+                const start = i * 3;
+                const color = rgb.charCodeAt(start) << 16 | rgb.charCodeAt(start + 1) << 8 | rgb.charCodeAt(start + 2);
+                host.style.setProperty(name, '#' + color.toString(16).padStart(6, '0').toUpperCase());
+            });
+            host.setAttribute('data-acm-paint', '1');
+        } else {
+            for (const name of paintNames) { host.style.removeProperty(name); }
+            host.removeAttribute('data-acm-paint');
+        }
+        painted.set(host, rgb);
+    }
+
     function applyHostThemeAttributes(host: HTMLElement | null, basePolarity: 'light' | 'dark', suppressTransition: boolean): void {
         if (!host) { return; }
         if (suppressTransition) {
@@ -2289,6 +2322,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         host.setAttribute('data-font-size', state.fontSizePreset);
         host.setAttribute('data-contrast', state.highContrast ? 'high' : 'normal');
         host.setAttribute('data-a11y-pattern', state.a11yPatternOverlay ? 'true' : 'false');
+        applyPaint(host, basePolarity === 'dark');
         host.setAttribute('data-density', state.topBarDensity);
         host.setAttribute('data-hide-hover-tips', String(state.payload?.showPanelHoverTooltips === false));
     }
@@ -3526,12 +3560,26 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 : bi(lang, 'Outer · used (unknown window)', '外环 · 已用（时段未知）');
         const outer = quotaUsedPct === null ? bi(lang, 'Outer · quota unavailable', '外环 · 暂无配额数据')
             : period + ' ' + formatQuotaLevelPercent(quotaUsedPct, true);
-        r.ringKey.textContent = bi(lang, lang === 'both' ? 'Inner · context' : 'Inner · context used', '内环 · 上下文已用') + ' ' + view.pctText
-            + '\n' + outer
+        const inner = bi(lang, lang === 'both' ? 'Inner · context' : 'Inner · context used', '内环 · 上下文已用') + ' ' + view.pctText;
+        const outerLine = outer
             + (quotaUsedPct !== null && copyReg === 'technical'
                 ? ' · ' + bi(lang, 'Lowest remaining across pools', '取各池剩余最少的窗口') : '')
             + (hasOuterTick ? '\n' + quotaTickLabel(lang, true) : '');
-        r.trigger.setAttribute('aria-label', r.ringKey.textContent + ' · ' + view.badgeLabel);
+        const keyText = inner + '\n' + outerLine;
+        if (paintRgb) {
+            const tone = (health: string, normal: string) => health === 'warn' ? 'var(--ed-warn)'
+                : health === 'danger' ? 'var(--ed-danger)'
+                    : health === 'unknown' || health === 'incomplete' ? 'var(--ed-unknown)' : normal;
+            const outerColor = win === '7d' ? 'var(--ed-outer-week)' : win === '5h' ? 'var(--ed-outer)' : 'var(--ed-unknown)';
+            clearChildren(r.ringKey);
+            r.ringKey.appendChild(r.arc.style.display === 'none' && view.severity === 'normal'
+                ? el('span', '', inner) : legendLabel(inner, tone(view.severity, 'var(--ed-inner)')));
+            r.ringKey.appendChild(el('span', '', '\n'));
+            r.ringKey.appendChild(legendLabel(outerLine, tone(quotaHealth(quotaUsedPct), outerColor)));
+        } else {
+            r.ringKey.textContent = keyText;
+        }
+        r.trigger.setAttribute('aria-label', keyText + ' · ' + view.badgeLabel);
         r.popover.setAttribute('aria-label', bi(lang, 'Context usage details', '上下文用量详情'));
         r.closeBtn.setAttribute('aria-label', bi(lang, 'Close', '关闭'));
 
@@ -5004,7 +5052,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                         fill: usePat ? ('url(#' + patId + ')') : colorVar,
                     }));
                     wx += wPct;
-                    legend.appendChild(el('span', '', stageLabels[si] + ' ' + formatTtft(ms)));
+                    legend.appendChild(legendLabel(stageLabels[si] + ' ' + formatTtft(ms), colorVar));
                 }
                 wfCard.appendChild(wfSvg);
                 wfCard.appendChild(legend);
@@ -5724,6 +5772,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     }
 
     function ensureObserversRunning(): void {
+        if (!themeMedia.length && window.matchMedia) {
+            for (const query of ['(prefers-color-scheme: light)', '(forced-colors: active)', '(prefers-contrast: more)']) {
+                try {
+                    const media = window.matchMedia(query);
+                    media.addEventListener?.('change', syncThemes);
+                    themeMedia.push(media);
+                } catch { /* Attribute observation remains available. */ }
+            }
+        }
         ensureWcoListenerBound();
         if (!state.domObserver && typeof MutationObserver !== 'undefined' && document.body) {
             state.domObserver = new MutationObserver((records) => {
@@ -5827,6 +5884,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
     function stopObserversIfIdle(): void {
         if (state.composerEnabled || state.topBarEnabled) { return; }
+        for (const media of themeMedia.splice(0)) { media.removeEventListener?.('change', syncThemes); }
         if (state.domObserver) { state.domObserver.disconnect(); state.domObserver = null; }
         if (state.themeObserver) { state.themeObserver.disconnect(); state.themeObserver = null; }
         if (state.layoutObserver) { state.layoutObserver.disconnect(); state.layoutObserver = null; state.observedLayoutNodes = []; }
@@ -5871,6 +5929,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
         stopObserversIfIdle();
         if (slot === 'all') {
+            paintRgb = '';
             document.removeEventListener('click', onGlobalClick, true);
             document.removeEventListener('keydown', onGlobalKeyDown, true);
             document.removeEventListener('transitionend', onTransitionEnd, true);
@@ -5970,7 +6029,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             let isCompact = state.compactFallbackActive;
 
             if (rawPayload !== null && rawPayload !== undefined) {
-                if (typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+                if (typeof rawPayload !== 'object' || Array.isArray(rawPayload)
+                    || 'paletteView' in rawPayload || 'paletteProfile' in rawPayload || 'paint' in rawPayload) {
                     return {
                         ok: false,
                         version: SCRIPT_VERSION,
@@ -6021,6 +6081,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             if (resolvedPayload?.bridgeToken !== state.payload?.bridgeToken
                 || (!toggles?.appComposerRingEnabled && !toggles?.appTopBarEnabled)) {
                 clearPendingBindingCalls();
+                paintRgb = '';
             }
             if (resolvedPayload?.showPanelHoverTooltips === false && state.payload?.showPanelHoverTooltips !== false) {
                 if (!state.topBarPinned) { closeTopBarPopover(); }
@@ -6030,6 +6091,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             state.compactFallbackActive = isCompact;
             const nextComposer = Boolean(toggles && toggles.appComposerRingEnabled);
             const nextTopBar = Boolean(toggles && toggles.appTopBarEnabled);
+            if ((nextComposer || nextTopBar) && toggles && Object.hasOwn(toggles, 'paint')) {
+                const paint = toggles.paint;
+                paintRgb = validOverlayPaint(paint) ? atob(paint.slice(1)) : '';
+            }
 
             if (!nextComposer && state.composerEnabled) {
                 unmountSlot('composer');

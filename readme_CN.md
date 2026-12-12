@@ -92,7 +92,7 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 [![配额](docs/images/zh/models-quotas.webp)](docs/images/zh/models-quotas.webp)
 
 ### 设置
-切换主题、纹理、语言和术语。编辑全局规则前先核对当前路径，保留空保存拦截、冲突保护与本地备份。
+在**外观与语言 → [配色方案](docs/magpie-upgrade-v2/PALETTES.md#中文)**预览 36 套浅深配色或自定义颜色。这里也可切换主题、纹理、语言和术语。编辑全局规则前先核对当前路径，保留空保存拦截、冲突保护与本地备份。
 [![设置](docs/images/zh/settings-global-rules.webp)](docs/images/zh/settings-global-rules.webp)
 
 ### Antigravity IDE

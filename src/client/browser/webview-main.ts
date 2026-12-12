@@ -22,6 +22,7 @@ import {
 import type { DualLayerTipTopic } from '../../i18n-core';
 import type { CtxInspectorDrawerData } from '../../webview-context-tab';
 import { mountPanelAppearance } from './panel-appearance';
+import { createPaletteBridge, patchPaletteSettings } from './palette-bridge';
 import { clearDisplayFilters, createDisplayPrivacyController, type DisplayPolicy, type DisplayPrivacyUpdate } from './display-privacy';
 import type { CurrencyInput } from '../../core/currency';
 import { esc } from '../../webview-helpers';
@@ -64,6 +65,7 @@ interface RichTipData {
 }
 
 interface IncrementalUpdatePayload extends DisplayPrivacyUpdate {
+    paletteView?: unknown;
     tabs?: Record<string, unknown>;
     time?: string;
     mastheadControls?: string;
@@ -74,6 +76,7 @@ interface IncrementalUpdatePayload extends DisplayPrivacyUpdate {
     updateStatus?: UpdateStatusLike;
     globalRules?: Record<string, unknown>;
     snapshot?: DisplayPrivacyUpdate & {
+        paletteView?: unknown;
         tabs?: Record<string, unknown>;
         time?: string;
         privacyMasked?: boolean;
@@ -84,6 +87,7 @@ interface IncrementalUpdatePayload extends DisplayPrivacyUpdate {
         appSettings?: Record<string, unknown>;
         settings?: Record<string, unknown>;
         data?: {
+            paletteView?: unknown;
             cdpStatus?: CdpStatusLike;
             updateStatus?: UpdateStatusLike;
             globalRules?: Record<string, unknown>;
@@ -831,6 +835,12 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         },
     });
+    const palette = createPaletteBridge({
+        bridge, vscode, sendBridgeOrPost, download: triggerClientDownload,
+        language: () => currentViewLang === 'zh' || currentViewLang === 'en' ? currentViewLang : 'both',
+    });
+    const syncPaletteVisibility = () => palette.show(activeTab === 'settings' && !document.hidden);
+    addTrackedListener(document, 'visibilitychange', syncPaletteVisibility);
     const displayPrivacy = createDisplayPrivacyController(document, bridge?.surface === 'standalone');
     if (displayPrivacy.policy === 'strict' && byId('displayPrivacyToggle')) {
         clearDisplayFilters(savedState, document);
@@ -1450,6 +1460,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             tabPanes[j].classList.toggle('active', tabPanes[j].id === 'tab-' + tabName);
         }
         if (tabName === 'requests') { requestsTabCtrl?.syncScroll(); }
+        syncPaletteVisibility();
 
         s.activeTab = tabName;
         s.activeAnchor = targetAnchor;
@@ -2043,6 +2054,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 isCompact = true;
             }
         }
+        const languageChanged = currentViewLang !== nextViewLang;
         currentViewLang = nextViewLang;
         const documentLang = nextViewLang === 'zh' ? 'zh-CN' : 'en';
         if (document.documentElement && document.documentElement.lang !== documentLang) {
@@ -2055,6 +2067,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (document.body.getAttribute('data-compact-lang') !== compactFlag) {
             document.body.setAttribute('data-compact-lang', compactFlag);
         }
+        if (languageChanged) { syncPaletteVisibility(); }
     }
 
     // Explicit deep link (URL or unconsumed data-initial-tab) beats saved tab state once;
@@ -2082,6 +2095,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         syncNativeHudVisibility();
     }
     syncPerViewCompactLanguage();
+    syncPaletteVisibility();
     raf(() => { updateTabSlider(); });
     if (document.fonts && document.fonts.ready) {
         document.fonts.ready.then(() => {
@@ -2672,6 +2686,19 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     // ─── Language Switcher ───
+    let confirmedLanguage = document.body?.getAttribute('data-lang-pref') || 'auto';
+    function blockLanguageChange(control?: HTMLElement): boolean {
+        if (!palette.hasDraft) { return false; }
+        flashFeedback('paletteLanguageHint', pickLocalizedText(
+            'Apply or cancel your palette changes first.', '请先应用或取消配色修改。'), 5000);
+        if (!control) { return true; }
+        if (control.tagName === 'SELECT') {
+            (control as HTMLSelectElement).value = confirmedLanguage;
+            control.scrollIntoView({ block: 'center' });
+        }
+        focusAfterTipDismiss(control);
+        return true;
+    }
     const switcher = document.querySelector('.lang-switcher');
     if (switcher) {
         addTrackedListener(switcher, 'click', (e: Event) => {
@@ -2680,7 +2707,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 ? rawTarget
                 : (rawTarget && rawTarget.parentElement ? rawTarget.parentElement : null);
             const btn = target && typeof target.closest === 'function' ? target.closest<HTMLElement>('.lang-btn') : null;
-            if (btn && btn.dataset && btn.dataset.lang) {
+            if (btn && btn.dataset && btn.dataset.lang && !blockLanguageChange(btn)) {
                 vscode.postMessage({ command: 'switchLanguage', lang: btn.dataset.lang });
             }
         });
@@ -3163,6 +3190,20 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const event = ev as MessageEvent;
         const msg = extractTrustedHostMessage(event);
         if (!msg) { return; }
+        if ((msg.type ?? msg.command) === 'paletteResult') {
+            palette.receive(msg);
+            return;
+        }
+        if (ideHostNonce && msg.command === 'checkLanguageChange') {
+            const { requestId } = msg;
+            if (requestId && Date.now() > Number(msg.until)) { return; }
+            const allowed = !!requestId && !blockLanguageChange();
+            // Hold off new edits during the host commit. An empty check releases the editor.
+            const editor = byId('paletteEditor');
+            if (editor) { editor.inert = allowed; }
+            if (requestId) { vscode.postMessage({ command: 'languageChangeChecked', requestId, allowed }); }
+            return;
+        }
         if (msg.command === 'privacyMaskState' || msg.command === 'privacyMaskUpdated') {
             acceptPrivacyUpdate(msg);
             return;
@@ -3303,6 +3344,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         if (msg.command === 'syncSettingsControls') {
             appearance.sync(msg);
+            palette.sync(msg.paletteView);
             syncMetricControls(msg);
             for (const p of 'toggleContext:showContext,toggleQuota:showQuota,toggleCountdown:showResetCountdown,toggleAiCredits:showAiCredits,toggleSpeed:showSpeed,toggleCacheHit:showCacheHit,toggleSessionCost:showSessionCost,toggleModelInternalId:showModelInternalId,toggleAppComposerRing:appComposerRingEnabled,toggleAppTopBar:appTopBarEnabled,toggleNativeHudBar:showNativeHudBar,toggleAppNativeHudBar:appShowNativeHudBar,toggleIdeNativeHudBar:ideShowNativeHudBar,toggleNativeHudAutoHide:nativeHudAutoHideOnOverview,toggleCdpHighContrast:cdpOverlayHighContrast,toggleCdpOverlayHighContrast:cdpOverlayHighContrast,toggleAutoCheckUpdates:autoCheckUpdates,toggleShowQuotaValue:showQuotaValue'.split(',')) {
                 const [id, k] = p.split(':');
@@ -3329,6 +3371,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 if (typeof msg[k] === 'string') { const sEl = byId(id) as HTMLSelectElement | null; if (sEl) { sEl.value = msg[k] as string; } }
             }
             if (typeof msg.lockToMainAgent === 'boolean') { syncLockMainVisual(msg.lockToMainAgent); }
+            if (typeof msg.languagePreference === 'string') { confirmedLanguage = msg.languagePreference; }
             if (typeof msg.orchestratorPricingMode === 'string') { syncOrchestratorPricingModeVisual(msg.orchestratorPricingMode); }
             if (typeof msg.subscriptionPlan === 'string') { syncSubscriptionFeePlaceholder(msg.subscriptionPlan); }
             if (typeof msg.pollingInterval === 'number') { const el = byId('pollingInput') as HTMLInputElement | null; if (el) { el.value = String(msg.pollingInterval); } }
@@ -3446,6 +3489,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (!el || typeof el.getAttribute !== 'function') { return; }
         const key = el.getAttribute('data-app-setting');
         if (!key) { return; }
+        if (key === 'languagePreference' && blockLanguageChange(el)) { return; }
         const fbId = el.getAttribute('data-feedback-id') || '';
         const inputEl = el as HTMLInputElement;
         let value: unknown;
@@ -5009,16 +5053,21 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (typeof liveHoverTips === 'boolean' && !hoverPending) { applyHoverTipsPreference(liveHoverTips); }
         const liveSettings = snap?.data?.appSettings ?? snap?.appSettings ?? snap?.data?.settings ?? snap?.settings;
         appearance.sync(liveSettings ?? msg);
+        palette.sync(msg.paletteView ?? snap?.data?.paletteView ?? snap?.paletteView);
         if (!msg.tabs) {
             if (liveSettings) { syncMetricControls(liveSettings); }
             return;
         }
         const tabs = msg.tabs;
+        // Only stage fragments from this verified host update, after the privacy check.
+        function stageTab(tabHtml: string): DocumentFragment {
+            const staging = document.createElement('template');
+            staging.innerHTML = tabHtml;
+            return staging.content;
+        }
         const profile = tabs.profile ?? tabs.account ?? tabs.accounts;
         if (typeof profile === 'string' && profile !== lastTabHtmls.profile && accountHandle()) {
-            const next = document.createElement('template');
-            next.innerHTML = profile;
-            if (next.content.querySelector('#profileBillingDayInput')?.getAttribute('data-account-handle') !== accountHandle()) {
+            if (stageTab(profile).querySelector('#profileBillingDayInput')?.getAttribute('data-account-handle') !== accountHandle()) {
                 reviewRequestScope = true;
                 purgeRevealedPrivacyData();
             }
@@ -5067,15 +5116,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const isRequestPane = resolved.slotKey === 'gm' || resolved.slotKey === 'requests';
             if (inComposition && !isRequestPane && resolved.slotKey !== 'context') {
                 if (resolved.slotKey === 'sessions' || resolved.slotKey === 'pricing') {
-                    const staging = document.createElement('template');
-                    staging.innerHTML = tabHtml;
+                    const staging = stageTab(tabHtml);
                     if (resolved.slotKey === 'sessions') {
                         pendingSessions = tabHtml;
-                        const notice = staging.content.querySelector('[data-sx-notice]');
+                        const notice = staging.querySelector('[data-sx-notice]');
                         if (notice) { sessionsCtrl?.withhold(notice); }
                     } else {
                         // The month is outside the price editor. Withdraw it even during IME input.
-                        const month = staging.content.querySelector('.prc-monthly-section');
+                        const month = staging.querySelector('.prc-monthly-section');
                         pane.querySelector('.prc-monthly-section')?.remove();
                         if (month) { pane.querySelector('.prc-overview')?.prepend(month); }
                     }
@@ -5100,8 +5148,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
             // Keyed v2 Requests Virtualizer in-place row updater (`requests-virtualizer.ts`)
             if (isRequestPane && requestsTabCtrl && pane.querySelector?.('.req-tab-root[data-requests-tab="v2"]')) {
-                const staging = document.createElement('div');
-                staging.innerHTML = tabHtml;
+                const staging = stageTab(tabHtml);
                 // Even during IME composition, a missing or invalid island revokes the old rows.
                 const island = currentRequestIsland = parseRequestsIslandFromRoot(staging);
                 const live = pane.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
@@ -5173,7 +5220,12 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             // its node, even when polling wins the race with that event.
             const boundDetails = pane.querySelectorAll<HTMLDetailsElement>('details[id]');
             if (boundDetails.length) { saveDetails(boundDetails); }
-            pane.innerHTML = tabHtml;
+            if (resolved.slotKey === 'settings') {
+                // Keep the live draft on malformed updates. Never reparse or cache a rejected fragment.
+                if (key !== 'settings' || !patchPaletteSettings(pane, stageTab(tabHtml))) { continue; }
+            } else {
+                pane.innerHTML = tabHtml;
+            }
             if (isPricingSlot || focusedId) { restoreDetailsState(vscode.getState() || {}); }
             if (resolved.unhideWhenNonEmpty) {
                 pane.hidden = !tabHtml.trim();
@@ -5258,7 +5310,9 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             changedTabKeys.push(resolved.paneName);
         }
         if (changedTabKeys.includes('settings')) {
+            confirmedLanguage = (byId('languagePreferenceSelect') as HTMLSelectElement | null)?.value ?? confirmedLanguage;
             appearance.syncControls();
+            syncPaletteVisibility();
             applyHoverTipsPreference(areHoverTipsEnabled(), true);
             applyZoom(zoomLevel, false);
         }
@@ -5603,6 +5657,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         try { singlePopoverMgr?.dispose(); singlePopoverMgr = null; } catch { /* ignore */ }
         try { persistentDrawer?.dispose(); persistentDrawer = null; } catch { /* ignore */ }
         appearance.dispose();
+        palette.dispose();
         if (_eocObserver) {
             try { _eocObserver.disconnect(); } catch { /* ignore */ }
             _eocObserver = null;

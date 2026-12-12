@@ -69,8 +69,8 @@ import {
     getLanguage,
     initI18nForIde,
     initI18nFromState,
+    setLanguagePreference,
     setLanguageToState,
-    showLanguagePicker,
     tBi,
 } from './i18n';
 import { isLanguagePreference, setLanguagePreferenceInMemory } from './i18n-core';
@@ -150,8 +150,11 @@ export { OPEN_VSX_EXTENSION_URL };
 import {
     getOpaqueAccountHandle,
     showMonitorPanel,
+    cancelLanguageCheck,
+    pickMonitorLanguage,
     refreshMonitorPanelLanguage,
     updateMonitorPanel,
+    syncMonitorPanelPalette,
     syncMonitorPanelSettings,
     isMonitorPanelVisible,
     setPanelDurableState,
@@ -186,6 +189,7 @@ import {
     type DurableStateCommitReceipt,
     type LastUpdateCheckRecord,
 } from './durable-state';
+import { paletteView, type PaletteView } from './core/palette-profile';
 import { extractLegacyDataAsync, runLegacyMigrationOnceAsync } from './legacy-migration';
 import { mergeModelDNAState, PersistedModelDNA, restoreModelDNAState, serializeModelDNAState, type ModelDNAStoreState } from './model-dna-store';
 import type { StorageDiagnostics, UpdateStatusView } from './webview-settings-tab';
@@ -601,6 +605,7 @@ const previousBreakdownUsedTokens = new Map<string, number>();
 const CLI_SCAN_TTL_MS = 60_000;
 
 let sharedAppSettings: AppSettings = { ...DEFAULT_APP_SETTINGS, showNativeHudBar: false, ideShowNativeHudBar: false };
+let confirmedPalette: PaletteView | undefined;
 let sharedSubscriptionPlan: SubscriptionPlanPresetId = 'none';
 let lastSyncedDiskAppSettings: AppSettings | null = null;
 let hasHydratedSharedSettings = false;
@@ -995,6 +1000,30 @@ const VSCODE_TO_APP_SETTING_MAP: ReadonlyArray<{
     { vscodeKey: 'statusBar.showQuotaValue', appKey: 'statusBarShowQuotaValue' },
 ];
 
+// A host notification can precede or follow completion of update(). Only
+// suppress our own values, so an unrelated IDE edit still reaches the store.
+const displayMirrors = new Map<string, Set<unknown>>();
+
+async function mirrorIdeSetting(cfg: vscode.WorkspaceConfiguration, key: string, value: unknown): Promise<void> {
+    if (key !== 'languagePreference' && !isPanelAppearanceKey(key)) {
+        return cfg.update(key, value, vscode.ConfigurationTarget?.Global);
+    }
+    if (displayMirrors.has(key)) { return; }
+    const sent = new Set<unknown>();
+    displayMirrors.set(key, sent);
+    try {
+        // The same key may be superseded by the App during an IDE write.
+        // Finish that write first, then mirror the newest value in order.
+        do {
+            value = sharedAppSettings[key];
+            sent.add(value);
+            await cfg.update(key, value, vscode.ConfigurationTarget?.Global);
+        } while (!disposed && displayMirrors.get(key) === sent && value !== sharedAppSettings[key]);
+    } finally {
+        if (displayMirrors.get(key) === sent) { displayMirrors.delete(key); }
+    }
+}
+
 function mirrorVscodeKeysFromAppSettings(
     prev: AppSettings | null,
     next: AppSettings,
@@ -1039,7 +1068,7 @@ function mirrorVscodeKeysFromAppSettings(
 
     pendingConfigSyncCount++;
     void Promise.allSettled(
-        updates.map(([k, v]) => Promise.resolve(cfg.update(k, v, vscode.ConfigurationTarget?.Global))),
+        updates.map(([k, v]) => mirrorIdeSetting(cfg, k, v)),
     ).finally(() => {
         pendingConfigSyncCount = Math.max(0, pendingConfigSyncCount - 1);
     });
@@ -1228,6 +1257,18 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
     return { changed, prevSettings };
 }
 
+// A silent reload (or our own publication) can consume the disk change before
+// the next poll. Keep appearance current even with paused or absent telemetry.
+function syncIdeAppearance(): void {
+    if (disposed || !durableState || !statusBar) { return; }
+    const profile = durableState.getPaletteProfile();
+    if (confirmedPalette?.rev !== profile.rev) { confirmedPalette = paletteView(profile); }
+    const appearance = panelAppearanceSettings(sharedAppSettings);
+    if (statusBar.setThemePreferences({ ...appearance, paletteView: confirmedPalette })) {
+        syncMonitorPanelPalette(confirmedPalette, appearance);
+    }
+}
+
 /**
  * Check whether the shared DurableState file was modified externally (e.g. by
  * Antigravity App Sidecar or another IDE window) and re-hydrate all shared
@@ -1236,7 +1277,10 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
 export function syncFromDurableStateIfChanged(refreshUi = true): boolean {
     if (!durableState || !durableFileGlobalState) { return false; }
     const reloaded = durableState.reloadIfChanged();
-    if (!reloaded) { return false; }
+    if (!reloaded) {
+        syncIdeAppearance();
+        return false;
+    }
 
     const prevLang = getLanguage();
     initI18nFromState(durableFileGlobalState, getIdeLocaleSources());
@@ -1259,6 +1303,7 @@ export function syncFromDurableStateIfChanged(refreshUi = true): boolean {
     }
 
     const { prevSettings } = hydrateSharedAppSettingsFromDisk(false);
+    syncIdeAppearance();
 
     if (dailyStore) {
         dailyStore.init(durableGlobalState, { maxDays: sharedAppSettings.calendarRetentionDays });
@@ -1451,6 +1496,15 @@ export async function flushDurableState(): Promise<DurableStateCommitReceipt> {
     return durableState.flush();
 }
 
+// A patch returns the settings captured before its debounced save. Another
+// writer can commit while we await that receipt, even for a different key.
+// Consume external changes normally, then use the live merged settings.
+function acceptCommittedSettings(): void {
+    if (syncFromDurableStateIfChanged(false)) { return; }
+    sharedAppSettings = durableState.getAppSettings();
+    lastSyncedDiskAppSettings = { ...sharedAppSettings };
+}
+
 export async function setSharedOrchestratorPricingMode(
     mode: OrchestratorPricingMode,
 ): Promise<{ ok: boolean; committed: boolean; receipt: DurableStateCommitReceipt; error?: string }> {
@@ -1463,9 +1517,8 @@ export async function setSharedOrchestratorPricingMode(
         const writeRes = await durableState.patchAppSettingsWithReceipt({ orchestratorPricingMode: normalized });
         const flushReceipt = await durableState.flush();
         receipt = flushReceipt.committed ? writeRes.receipt : flushReceipt;
-        sharedAppSettings = writeRes.settings;
         if (receipt.committed && flushReceipt.committed) {
-            lastSyncedDiskAppSettings = { ...sharedAppSettings };
+            acceptCommittedSettings();
         } else {
             log(`[DurableState] Failed to commit orchestratorPricingMode: ${flushReceipt.status}`);
         }
@@ -1555,7 +1608,7 @@ export async function updateSharedAppSetting(
                 return { ok: false, normalizedKey: cleanKey, error: 'Invalid languagePreference' };
             }
             patch.languagePreference = value;
-            setLanguagePreferenceInMemory(value, getIdeLocaleSources());
+            markDisplayLanguageModified();
             vscodeMirrorKey = 'languagePreference';
             vscodeMirrorValue = value;
             break;
@@ -1902,30 +1955,27 @@ export async function updateSharedAppSetting(
             return { ok: false, normalizedKey: cleanKey, error: `Unknown setting key: ${cleanKey}` };
     }
 
-    sharedAppSettings = { ...sharedAppSettings, ...patch };
     let commitReceipt: DurableStateCommitReceipt = makeMemoryCommittedReceipt();
     if (durableState) {
-        const writeRes = await durableState.patchAppSettingsWithReceipt(patch);
-        let planReceipt: DurableStateCommitReceipt = makeMemoryCommittedReceipt();
-        if (durableFileGlobalState && (mirrorPlan !== undefined || patch.subscriptionPlan !== undefined)) {
-            planReceipt = await durableState.updateGlobalWithReceipt('subscriptionPlan', sharedSubscriptionPlan);
-        }
+        const write = durableState.patchAppSettingsWithReceipt(patch);
+        // Stage the compatibility keys in the same publication. A delayed
+        // receipt must not rewrite a newer language selected in another panel.
+        const languageWrites: Promise<DurableStateCommitReceipt>[] = [];
         if (durableFileGlobalState && patch.languagePreference !== undefined) {
-            await durableState.updateGlobalWithReceipt('languagePreference', patch.languagePreference);
-            await durableState.updateGlobalWithReceipt(
+            languageWrites.push(durableState.updateGlobalWithReceipt('languagePreference', patch.languagePreference));
+            languageWrites.push(durableState.updateGlobalWithReceipt(
                 'displayLanguage',
                 patch.languagePreference === 'auto' ? undefined : patch.languagePreference,
-            );
+            ));
+        }
+        const writeRes = await write;
+        const receipts = languageWrites.length ? await Promise.all(languageWrites) : [];
+        if (durableFileGlobalState && (mirrorPlan !== undefined || patch.subscriptionPlan !== undefined)) {
+            receipts.push(await durableState.updateGlobalWithReceipt('subscriptionPlan', sharedSubscriptionPlan));
         }
         const flushReceipt = await durableState.flush();
-        sharedAppSettings = writeRes.settings;
-        const allCommitted = writeRes.receipt.committed && planReceipt.committed && flushReceipt.committed;
-        commitReceipt = !writeRes.receipt.committed
-            ? writeRes.receipt
-            : (!planReceipt.committed ? planReceipt : flushReceipt);
-        if (allCommitted) {
-            lastSyncedDiskAppSettings = { ...sharedAppSettings };
-        } else {
+        commitReceipt = [writeRes.receipt, ...receipts].find(receipt => !receipt.committed) ?? flushReceipt;
+        if (!commitReceipt.committed) {
             log(`[DurableState] Failed to commit setting '${normalizedKey}': ${commitReceipt.status}`);
             return {
                 ok: false,
@@ -1934,6 +1984,21 @@ export async function updateSharedAppSetting(
                 receipt: commitReceipt,
                 error: commitReceipt.error || `Failed to persist setting '${normalizedKey}' to disk`,
             };
+        }
+        acceptCommittedSettings();
+    } else {
+        sharedAppSettings = { ...sharedAppSettings, ...patch };
+    }
+    if (patch.languagePreference !== undefined) {
+        const preference = sharedAppSettings.languagePreference;
+        if (extensionContext?.globalState) {
+            // Keep the IDE fallback in step with the durable choice, including
+            // clearing a previous explicit display language on return to Auto.
+            await setLanguagePreference(preference, extensionContext).catch(() => {
+                log('[IDE] Could not mirror the saved language to extension state');
+            });
+        } else {
+            setLanguagePreferenceInMemory(preference, getIdeLocaleSources());
         }
     }
 
@@ -1959,7 +2024,7 @@ export async function updateSharedAppSetting(
             pendingConfigSyncCount++;
             try {
                 await Promise.allSettled(
-                    cfgWrites.map(([k, v]) => Promise.resolve(cfg.update(k, v, vscode.ConfigurationTarget?.Global))),
+                    cfgWrites.map(([k, v]) => mirrorIdeSetting(cfg, k, v)),
                 );
             } finally {
                 pendingConfigSyncCount = Math.max(0, pendingConfigSyncCount - 1);
@@ -2019,9 +2084,8 @@ export async function checkIdeReleaseUpdates(force = true): Promise<UpdateCheckR
         if (durableState) {
             const writeRes = await durableState.patchAppSettingsWithReceipt({ lastUpdateCheck: record });
             const flushReceipt = await durableState.flush();
-            sharedAppSettings = writeRes.settings;
             if (writeRes.receipt.committed && flushReceipt.committed) {
-                lastSyncedDiskAppSettings = { ...sharedAppSettings };
+                acceptCommittedSettings();
             }
         } else {
             sharedAppSettings = { ...sharedAppSettings, lastUpdateCheck: record };
@@ -2130,11 +2194,10 @@ export function setLockToMainAgent(locked?: boolean): boolean {
         void durableState.patchAppSettingsWithReceipt({
             lockToMainAgent: next,
             legacyLockMigrated: true,
-        }).then(async ({ settings, receipt }) => {
-            sharedAppSettings = settings;
+        }).then(async ({ receipt }) => {
             const flushReceipt = await durableState.flush();
             if (receipt.committed && flushReceipt.committed) {
-                lastSyncedDiskAppSettings = { ...settings };
+                acceptCommittedSettings();
             }
         });
     }
@@ -2184,11 +2247,10 @@ export function retargetLockedRootConversation(newRootId: string): WindowSelecti
         void durableState.patchAppSettingsWithReceipt({
             lockToMainAgent: true,
             legacyLockMigrated: true,
-        }).then(async ({ settings, receipt }) => {
-            sharedAppSettings = settings;
+        }).then(async ({ receipt }) => {
             const flushReceipt = await durableState.flush();
             if (receipt.committed && flushReceipt.committed) {
-                lastSyncedDiskAppSettings = { ...settings };
+                acceptCommittedSettings();
             }
         });
     }
@@ -2510,6 +2572,12 @@ function bindIdePanelHostBridge(): void {
         setSharedOrchestratorPricingMode,
         flushDurableState,
         syncDurableStateFromDisk: syncFromDurableStateIfChanged,
+        getPaletteView: () => confirmedPalette,
+        setStatusBarSurface: color => { if (!disposed) { statusBar?.setStatusBarSurface(color); } },
+        getPaletteProfile: () => disposed ? undefined : durableState?.getPaletteProfile(),
+        applyPaletteMutation: (rev, change) => disposed || !durableState
+            ? Promise.resolve({ error: 'storage' })
+            : durableState.applyPaletteMutation(rev, change),
         getRequestHistory: () => canReadHistory() ? durableState?.getRequestHistory() : undefined,
         getHistorySource: () => canReadHistory() && durableState && monitorStore
             ? { scope: monitorStore.scope, store: durableState } : undefined,
@@ -5011,15 +5079,7 @@ export function activate(context: vscode.ExtensionContext): void {
             restartPolling();
             pollContextUsage(true);
         }),
-        vscode.commands.registerCommand('antigravity-context-monitor.switchLanguage', () => {
-            showLanguagePicker(context, durableGlobalState).then(async () => {
-                markDisplayLanguageModified();
-                await flushDurableState();
-                // Rebuild statusBar and WebView to reflect new language immediately
-                statusBar.refreshFromConfig();
-                refreshMonitorPanelLanguage();
-            });
-        }),
+        vscode.commands.registerCommand('antigravity-context-monitor.switchLanguage', pickMonitorLanguage),
         vscode.commands.registerCommand('antigravity-context-monitor.showActivityPanel', () => {
             showMonitorPanel(makePanelPayload({ context, initialTab: 'gmdata' }));
         }),
@@ -5070,6 +5130,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // Listen for config changes (and mirror shared v1.17.6 settings into DurableState for App ↔ IDE sync)
     context.subscriptions.push(
         vscode.workspace.onDidChangeConfiguration(e => {
+            if (e.affectsConfiguration('workbench.colorCustomizations')) {
+                statusBar.setStatusBarSurface(undefined, true);
+            }
             if (e.affectsConfiguration('antigravityContextMonitor.pollingInterval')) {
                 const newConfig = vscode.workspace.getConfiguration('antigravityContextMonitor');
                 const newIntervalSec = Math.max(1, newConfig.get<number>('pollingInterval', 5));
@@ -5113,6 +5176,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 for (const { vscodeKey, appKey } of VSCODE_TO_APP_SETTING_MAP) {
                     if (!affectsShared(vscodeKey)) { continue; }
                     const rawVal = cfgNow.get(vscodeKey);
+                    if (displayMirrors.get(vscodeKey)?.has(rawVal)) { continue; }
                     const normPatch = normalizeAppSettings({ ...sharedAppSettings, [appKey]: rawVal });
                     const normalizedVal = normPatch[appKey];
                     if (sharedAppSettings[appKey] !== normalizedVal) {
@@ -5204,13 +5268,12 @@ export function activate(context: vscode.ExtensionContext): void {
                     }
                     sharedAppSettings = { ...sharedAppSettings, ...patch };
                     if (durableState) {
-                        void durableState.patchAppSettings(patch).then(async (updated) => {
-                            sharedAppSettings = updated;
-                            lastSyncedDiskAppSettings = { ...updated };
+                        void durableState.patchAppSettingsWithReceipt(patch).then(async ({ receipt }) => {
                             if (planChanged && durableFileGlobalState) {
                                 await durableFileGlobalState.update('subscriptionPlan', sharedSubscriptionPlan);
                             }
-                            await durableState.flush();
+                            const flushed = await durableState.flush();
+                            if (receipt.committed && flushed.committed) { acceptCommittedSettings(); }
                         });
                     }
                     applyDisplayPrefs();
@@ -5228,6 +5291,7 @@ export function activate(context: vscode.ExtensionContext): void {
         // so an active poll never drops the change, and force full re-discovery so
         // trajectories are re-filtered across ALL active multi-root workspace folders.
         vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            statusBar.setStatusBarSurface(undefined, true);
             log('Workspace folders changed — marking repollNeeded and forcing LS re-discovery');
             const roots = getWorkspaceUris();
             if (lastPolledWorkspaceUri !== buildWorkspaceSignature(roots)) { activePoll = undefined; }
@@ -5246,7 +5310,10 @@ export function activate(context: vscode.ExtensionContext): void {
     );
 
     if (vscode.window.onDidChangeWindowState) {
-        context.subscriptions.push(vscode.window.onDidChangeWindowState(() => restartPolling()));
+        context.subscriptions.push(vscode.window.onDidChangeWindowState(state => {
+            restartPolling();
+            if (state?.focused && !disposed) { syncFromDurableStateIfChanged(false); }
+        }));
     }
 
     if (typeof vscode.window.onDidChangeActiveColorTheme === 'function') {
@@ -5272,10 +5339,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export async function deactivate(): Promise<void> {
     disposed = true;
+    cancelLanguageCheck();
+    confirmedPalette = undefined;
     activePoll = undefined;
     repollNeeded = false;
     repollForceManual = false;
     hasHydratedSharedSettings = false;
+    displayMirrors.clear();
     forgetPollBackend(cachedLsInfo);
     cachedLsInfo = null;
     lastUpdateStatusView = null;
@@ -5360,7 +5430,7 @@ export async function deactivate(): Promise<void> {
 function applyDisplayPrefs(): void {
     const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
     const { statusBarShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
-    statusBar.setThemePreferences(panelAppearanceSettings(sharedAppSettings));
+    syncIdeAppearance();
     statusBar.setCopyRegister(sharedAppSettings.copyRegister);
     statusBar.setDisplayPrefs({
         showContext: cfg.get<boolean>('statusBar.showContext', true),

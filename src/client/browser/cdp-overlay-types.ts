@@ -33,6 +33,25 @@ export const CDP_OVERLAY_ENVELOPE_HARD_LIMIT_EXCLUSIVE = 1843;
 export const CDP_OVERLAY_ENVELOPE_SOFT_TARGET_BYTES = 1800;
 export const CDP_COMPACT_FALLBACK_MAX_BYTES = 640;
 
+// Version 1: light, then dark. Each RGB occupies exactly four base64 characters.
+// An all-zero half (impossible with locked status colours) means native defaults.
+// The wire never carries CSS property names, IDs or a palette library.
+export const CDP_PAINT_SLOTS = Object.freeze({
+    surface: 'paper', 'surface-well': 'pane', 'surface-active': 'soft', border: 'line',
+    ink: 'ink', 'ink-secondary': 'sub', 'ink-muted': 'muted', accent: 'accent', highlight: 'highlight',
+    'control-border': 'stripe', focus: 'focus', track: 'track', meter: 'meter', short: 'short', week: 'week',
+    ring: 'ring', inner: 'inner', outer: 'outer', 'outer-week': 'outerWeek',
+    c1: 'c1', c2: 'c2', c3: 'c3', c4: 'c4', c5: 'c5', c6: 'c6',
+    'good-text': 'ok', 'warn-text': 'retry', warn: 'warning', danger: 'critical', unknown: 'unknown',
+} as const);
+export const CDP_PAINT_MAX_BYTES = 256;
+
+export function validOverlayPaint(value: unknown): value is string {
+    return typeof value === 'string' && value.length === 241
+        && value.length + ',"paint":""'.length <= CDP_PAINT_MAX_BYTES
+        && /^1[A-Za-z0-9+/]{240}$/.test(value);
+}
+
 export interface CdpOverlaySwarmMemberItem {
     name: string;
     pct?: number | null;
@@ -125,7 +144,8 @@ export interface CompactOverlayOptions {
 }
 
 export function validOverlayOptions(rec: Record<string, unknown>): boolean {
-    return (rec.quotaMode === undefined || rec.quotaMode === '5h' || rec.quotaMode === '7d' || rec.quotaMode === 'tightest')
+    return !('paletteView' in rec || 'paletteProfile' in rec || 'paint' in rec)
+        && (rec.quotaMode === undefined || rec.quotaMode === '5h' || rec.quotaMode === '7d' || rec.quotaMode === 'tightest')
         && (rec.tightestWin === undefined || rec.tightestWin === '5h' || rec.tightestWin === '7d')
         && (rec.pair === undefined || rec.pair === 'light-dark' || rec.pair === 'paper-ink')
         && (rec.noHover === undefined || rec.noHover === true)
@@ -353,6 +373,8 @@ export type CdpOverlayPayload = CdpOverlayRuntimePayload;
 export interface CdpOverlayRuntimeToggles {
     appComposerRingEnabled?: boolean;
     appTopBarEnabled?: boolean;
+    /** Omitted on unchanged ticks. Null explicitly restores the built-in stylesheet. */
+    paint?: string | null;
 }
 
 export interface CdpOverlayMountConfig {

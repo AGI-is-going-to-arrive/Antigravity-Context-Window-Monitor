@@ -28,7 +28,8 @@ import { builtinModules } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
+import { arrayConsumers, canCompactHost, compactHostLocals } from './bundle-locals.mjs';
+import { staticTableExpressions } from './bundle-dictionary.mjs';
 import * as esbuild from 'esbuild';
 import { transform as lightningTransform } from 'lightningcss';
 import ts from 'typescript';
@@ -1175,7 +1176,11 @@ const SHARED_UI_MODULES = [
 const UI_LOCALE = 'tBi,tBiHtml,getLanguage,formatNumber,formatClockTime';
 
 async function buildSharedUi(repoRoot) {
-    const files = SHARED_UI_MODULES.map(name => join(repoRoot, 'src', name + '.ts'));
+    // Older standalone renderer fixtures have no palette modules. An actual
+    // import of a missing file must still fail resolution.
+    const modules = [...SHARED_UI_MODULES, ...['core/palette-profile', 'core/palette-resolver']
+        .filter(name => existsSync(join(repoRoot, 'src', name + '.ts')))];
+    const files = modules.map(name => join(repoRoot, 'src', name + '.ts'));
     const locale = join(repoRoot, 'src', 'i18n-core.ts');
     const compactor = createTemplateCompactorPlugin(repoRoot, { useCssPool: false, useBrowserPool: false });
     // Get the actual JS export lists (excluding TS types) for the module facades.
@@ -1186,7 +1191,7 @@ async function buildSharedUi(repoRoot) {
         }),
         esbuild.build({
             stdin: {
-                contents: SHARED_UI_MODULES.map(name => `export * from "./src/${name}";`).join('\n'),
+                contents: modules.map(name => `export * from "./src/${name}";`).join('\n'),
                 resolveDir: repoRoot,
             },
             bundle: true, write: false, format: 'iife', globalName: '__acmUiApi',
@@ -1593,6 +1598,7 @@ export async function buildClientBundles(options = {}) {
             write: false,
             format: 'iife',
             globalName: '__ACM_CDP_OVERLAY_FACTORY__',
+            metafile: true,
             platform: 'browser',
             target: ['es2022', 'chrome120'],
             minify: true,
@@ -1603,6 +1609,10 @@ export async function buildClientBundles(options = {}) {
         }),
     ]);
 
+    const paletteInput = /(?:^|\/)core\/palette-(?:profile|resolver|data)\.ts$/;
+    if (Object.keys(cdpResult.metafile.inputs).some(path => paletteInput.test(path.replace(/\\/g, '/')))) {
+        throw new Error('[build-bundles] CDP must consume the projected palette only.');
+    }
     const rawWebviewJs = webviewResult.outputFiles[0]?.text ?? '';
     const rawCdpJs = cdpResult.outputFiles[0]?.text ?? '';
     if (!rawWebviewJs.trim()) {
@@ -1793,12 +1803,16 @@ function toPureStaticJsonValue(node) {
  * stays ordinary inspectable CommonJS.
  */
 export function packStaticText(bundle) {
+    const source = ts.createSourceFile('bundle.js', bundle, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    return packHostText(source, table => table.encodedExpression ?? table.originalExpression);
+}
+
+function packHostText(source, selectTable) {
+    const bundle = source.text;
     const tableVar = '__acmStaticText';
     if ([tableVar, '__acmPairs', '__acmZh', '__acmKeys'].some(name => bundle.includes(name))) {
         throw new Error('Static text binding collision');
     }
-
-    const source = ts.createSourceFile('bundle.js', bundle, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 
     function isRequireArg(node) {
         const p = node.parent;
@@ -1871,7 +1885,8 @@ export function packStaticText(bundle) {
         if (!(ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node))) {
             return false;
         }
-        if (node.getEnd() - node.getStart(source) < 14) {
+        // Small literals cost less inline than a pooled index plus JSON.parse.
+        if (node.getEnd() - node.getStart(source) < 48) {
             return false;
         }
         const p = node.parent;
@@ -1937,13 +1952,15 @@ export function packStaticText(bundle) {
     );
     const singleLongPropSet = new Set(
         [...propFreq.entries()]
-            .filter(([k, count]) => count === 1 && k.length >= 12 && !destrPropSet.has(k))
+            .filter(([k, count]) => count === 1 && k.length >= 8 && !destrPropSet.has(k))
             .map(([k]) => k),
     );
     const chosenPropSet = new Set([...destrPropSet, ...singleLongPropSet]);
+    // Keep scarce short bindings for heavily reused strings. Other text
+    // still uses the usual group-local table or an inline literal.
     const chosenRepeatedStrSet = new Set(
         [...strPreFreq.entries()]
-            .filter(([k, count]) => count >= 3 && count * (JSON.stringify(k).length - 2) >= 10)
+            .filter(([, count]) => count >= 16)
             .map(([k]) => k),
     );
     const combinedDestrMap = new Map();
@@ -2364,8 +2381,10 @@ export function packStaticText(bundle) {
     appendStrings('z');
     const jsonStart = append(json);
     const templateStart = append(templates);
+    const verbatimStart = poolKeys.length;
     appendStrings('h');
     appendStrings('c');
+    const verbatimEnd = poolKeys.length;
     appendStrings('s');
     if (poolKeys.length === 0 || rawEdits.length === 0) {
         return bundle;
@@ -2384,20 +2403,8 @@ export function packStaticText(bundle) {
     }
     chunks.push(bundle.slice(offset));
 
-    const rawPayload = Buffer.from(poolKeys.join('\0'), 'utf8');
-    const data = brotliCompressSync(rawPayload, {
-        params: {
-            [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
-            [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
-            [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
-            // Smaller input blocks adapt to the transitions between resource types.
-            [zlibConstants.BROTLI_PARAM_LGBLOCK]: 16,
-        },
-    }).toString('base64');
-
-    const declParts = [
-        `${tableVar}=require("node:zlib").brotliDecompressSync(Buffer.from("${data}","base64")).toString("utf8").split("\\0")`,
-    ];
+    const table = staticTableExpressions(poolKeys, verbatimStart, verbatimEnd);
+    const declParts = [`${tableVar}=${selectTable(table, hotKeys)}`];
     if (labelPairs.size) {
         declParts.push(`__acmPairs=Array.from({length:${labelPairs.size}},(_,i)=>[${tableVar}[${enStart}+i],${tableVar}[${zhStart}+i]])`);
     }
@@ -2459,6 +2466,53 @@ export function packStaticText(bundle) {
     return `"use strict";const ${declParts.join(',')};\n${bodyNoStrict}`;
 }
 
+function tableInitializer(code) {
+    const source = ts.createSourceFile('packed.js', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const statement = source.statements[1];
+    const expression = statement && ts.isVariableStatement(statement)
+        && statement.declarationList.declarations[0]?.initializer;
+    if (!expression || !ts.isCallExpression(expression)) { throw new Error('[build-bundles] Missing static table'); }
+    return expression;
+}
+
+function minifyHost(raw, suffix, inputPaths) {
+    const source = ts.createSourceFile('bundle.js', raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const compact = canCompactHost(source);
+    // The Base64 alphabet and extra decoder bindings would otherwise change
+    // esbuild's global name allocation. Minify the original table first.
+    let table, keys;
+    const packed = packHostText(source, (variants, hotKeys) => {
+        keys = hotKeys;
+        table = variants;
+        return variants.originalExpression;
+    });
+    const minify = code => esbuild.transformSync(code, {
+        format: 'cjs',
+        loader: 'js',
+        minify: true,
+        target: 'node20',
+        legalComments: 'none',
+        charset: 'utf8',
+    }).code;
+    let core = minify(packed);
+    if (table?.encodedExpression) {
+        const original = tableInitializer(core);
+        if (original.getText() !== table.originalExpression) {
+            throw new Error('[build-bundles] Unexpected static table initializer');
+        }
+        const encoded = tableInitializer(minify(`"use strict";const table=${table.encodedExpression};`));
+        core = core.slice(0, original.getStart()) + encoded.getText() + core.slice(original.end);
+    }
+    if (!compact) { return core; }
+    // Only the two synthetic entry points and the shared renderer facade
+    // lack a TS file. Unknown inputs must not inherit array method evidence.
+    const files = inputPaths.filter(path => path !== 'acm-ui:renderer'
+        && !/(?:^|\/)(?:sidecar|ide)-bundle-entry\.ts$/.test(path));
+    const consumers = files.every(path => path.endsWith('.ts') && existsSync(path))
+        ? arrayConsumers(files) : new Set();
+    return compactHostLocals(core, suffix, { consumers, keys });
+}
+
 export async function buildIdeBundle(options = {}) {
     const repoRoot = options.repoRoot || REPO_ROOT;
     const version = readPackageVersion(repoRoot);
@@ -2513,17 +2567,11 @@ export async function buildIdeBundle(options = {}) {
     }
 
     const rawBundle = result.outputFiles[0]?.text ?? '';
-    const coreBundle = esbuild.transformSync(packStaticText(rawBundle), {
-        format: 'cjs',
-        loader: 'js',
-        minify: true,
-        target: 'node20',
-        legalComments: 'none',
-        charset: 'utf8',
-    }).code;
     const suffix = sharedUiSuffix(shared);
+    const coreBundle = minifyHost(rawBundle, suffix, inputPaths);
     const buildId = computeBuildId(coreBundle + suffix);
     const finalBundle = `${coreBundle}\nif(typeof module!=="undefined"&&module.exports){module.exports.ACM_BUILD_ID=${JSON.stringify(buildId)};module.exports.ACM_VERSION=${JSON.stringify(version)};}\n` + suffix;
+    assertValidJsSyntax(finalBundle, 'ide-host');
     writeFileSync(outFile, finalBundle, 'utf8');
 
     const bytes = statSync(outFile).size;
@@ -2621,14 +2669,9 @@ export async function buildAppSidecarBundle(options = {}) {
     }
 
     const rawBundleContent = readFileSync(bundleFile, 'utf8');
-    const bundleContent = esbuild.transformSync(packStaticText(rawBundleContent), {
-        format: 'cjs',
-        loader: 'js',
-        minify: true,
-        target: 'node20',
-        legalComments: 'none',
-        charset: 'utf8',
-    }).code + sharedUiSuffix(shared);
+    const suffix = sharedUiSuffix(shared);
+    const bundleContent = minifyHost(rawBundleContent, suffix, inputPaths) + suffix;
+    assertValidJsSyntax(bundleContent, 'app-host');
     writeFileSync(bundleFile, bundleContent, 'utf8');
     // A same-version fix in the sidecar entrypoint also requires a host reload.
     const entryHash = computeBuildId(readFileSync(join(repoRoot, 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs')));

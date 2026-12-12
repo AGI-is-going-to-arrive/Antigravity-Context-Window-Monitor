@@ -1332,11 +1332,11 @@ export function getOrchestratorAttributionStyles(): string {
         flex-shrink: 0;
     }
     .orch-role-badge.is-orchestrator {
-        color: var(--ed-accent);
+        color: var(--ed-accent-text);
         border-color: var(--ed-accent-border);
     }
     .orch-role-badge.is-executor {
-        color: var(--ed-good);
+        color: var(--ed-good-text);
         border-color: var(--ed-good-border);
     }
     .orch-role-badge.is-subagent {
@@ -1344,7 +1344,7 @@ export function getOrchestratorAttributionStyles(): string {
         border-color: var(--ed-border-strong);
     }
     .orch-cold-switch-pill {
-        color: var(--ed-warn);
+        color: var(--ed-warn-text);
         border-color: var(--ed-warn-border);
     }
     .rc-role-wrap {
@@ -1414,7 +1414,7 @@ export function getOrchestratorAttributionStyles(): string {
         font-variant-numeric: tabular-nums lining-nums;
     }
     .orch-split-meta-pill.is-total {
-        color: var(--ed-accent);
+        color: var(--ed-accent-text);
         border-color: var(--ed-accent-border);
         background: var(--ed-surface);
         font-weight: 650;
@@ -1435,6 +1435,9 @@ export function getOrchestratorAttributionStyles(): string {
     .orch-split-bar-exec {
         background: var(--ed-good);
         height: 100%;
+    }
+    @media (forced-colors: active) {
+        .orch-split-bar > span { forced-color-adjust: none; background: CanvasText; }
     }
     .orch-split-rows {
         display: flex;
@@ -1480,7 +1483,7 @@ export function getOrchestratorAttributionStyles(): string {
     .orch-split-mapped-tag {
         font-size: 0.65rem;
         font-weight: 550;
-        color: var(--ed-accent);
+        color: var(--ed-accent-text);
     }
     .orch-split-cold-note {
         display: flex;

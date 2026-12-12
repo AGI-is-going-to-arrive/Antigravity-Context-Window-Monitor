@@ -45,6 +45,7 @@ import {
     buildOverlayActionReceiptScript,
     buildOverlayBootstrapScript,
     buildOverlayUnmountScript,
+    overlayPaint,
     safeJsonForScript,
     buildOverlayUpdateScript,
     type CdpOverlayActionReceipt,
@@ -595,6 +596,7 @@ export function serializeBoundedOverlayEnvelope(
 
     const candidate: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(rawRecord)) {
+        if (k === 'paletteView' || k === 'paletteProfile' || k === 'paint') { continue; }
         if (val !== undefined && k !== 'bridgeUrl' && k !== 'bridgeToken' && k !== 'bridgeBinding' && k !== 'v2') {
             candidate[k] = val;
         }
@@ -2516,6 +2518,7 @@ interface AttachedHubTarget {
     allowedOrigin: string;
     client: CdpClientLike;
     bootstrapped: boolean;
+    confirmedPaint?: { grant: OverlayTargetGrant; authenticated: boolean; value: string | null };
     grant: OverlayTargetGrant;
     bindingReady: boolean;
     mainFrameId?: string;
@@ -2817,12 +2820,12 @@ export function createCdpAmbientOverlayManager(
     // A page can navigate between target discovery and Runtime.evaluate.
     // Check the actual document origin in the same evaluation as the operation.
     type OverlayOperation = 'bootstrap' | 'composer' | 'topbar' | 'all'
-        | { update: CdpOverlayBoundedEnvelope } | { receipt: CdpOverlayActionReceipt };
+        | { update: CdpOverlayBoundedEnvelope; paint?: string | null } | { receipt: CdpOverlayActionReceipt };
     function evaluateOnHub<T = unknown>(entry: AttachedHubTarget, operation: OverlayOperation, timeoutMs?: number): Promise<T> {
         const expression = operation === 'bootstrap' ? buildOverlayBootstrapScript()
             : typeof operation === 'string' ? buildOverlayUnmountScript(operation)
             : 'receipt' in operation ? buildOverlayActionReceiptScript(operation.receipt)
-            : buildOverlayUpdateScript(operation.update, toggles, { expectedBuildId: CDP_OVERLAY_BUILD_ID });
+            : buildOverlayUpdateScript(operation.update, toggles, { expectedBuildId: CDP_OVERLAY_BUILD_ID, paint: operation.paint });
         const guarded = `(function(){ if (window.location.origin !== ${safeJsonForScript(entry.allowedOrigin)}) {
             return { ok: false, origin: window.location.origin };
         } return ${expression} })()`;
@@ -2841,6 +2844,31 @@ export function createCdpAmbientOverlayManager(
             bridgeBinding: binding,
         };
         return serializeBoundedOverlayEnvelope(targetPayload);
+    }
+
+    async function updateTarget(entry: AttachedHubTarget, scoped: CdpOverlayExtendedPayload) {
+        const { grant, confirmedPaint } = entry;
+        if (activeGrants.get(entry.targetId) !== grant) { return; }
+        // The private view may be non-enumerable. Resolve it on this target's
+        // original payload before building either bounded business envelope.
+        const value = overlayPaint(scoped);
+        const { paletteView: _view, ...business } = scoped;
+        const update = buildTargetEnvelope(entry, business);
+        const authenticated = Boolean(update.bridgeToken);
+        const unchanged = confirmedPaint?.grant === grant && confirmedPaint.authenticated === authenticated
+            && confirmedPaint.value === value;
+        const result = await evaluateOnHub<{ ok?: boolean; missingRuntime?: boolean; origin?: string }>(
+            entry, { update, paint: unchanged ? undefined : value },
+        );
+        if (activeGrants.get(entry.targetId) !== grant) { return; }
+        // Check the reply even on the one-shot re-bootstrap after a build change.
+        if (typeof result?.origin === 'string' && result.origin && result.origin !== entry.allowedOrigin) {
+            log(`[CDP Overlay] Origin changed on target ${entry.targetId} (${entry.allowedOrigin} -> ${result.origin}); revoking grant`);
+            await detachTarget(entry.targetId, true);
+            return;
+        }
+        entry.confirmedPaint = result?.ok === true ? { grant, authenticated, value } : undefined;
+        return result;
     }
 
     function handleBindingCalled(entry: AttachedHubTarget, params?: Record<string, unknown>): void {
@@ -3270,33 +3298,23 @@ export function createCdpAmbientOverlayManager(
             }
             try {
                 if (!entry.bootstrapped || (forceRetry && !lastPayload)) {
+                    entry.confirmedPaint = undefined;
                     await evaluateOnHub(entry, 'bootstrap');
                     entry.bootstrapped = true;
                 }
                 if (lastPayload) {
                     const scopedPayload = options.payloadForTarget?.(tid, lastPayload) ?? lastPayload;
-                    const enrichedPayload = buildTargetEnvelope(entry, scopedPayload);
-                    const res = await evaluateOnHub<{
-                        ok?: boolean;
-                        missingRuntime?: boolean;
-                        buildIdMismatch?: boolean;
-                        origin?: string;
-                    }>(entry, { update: enrichedPayload });
+                    const res = await updateTarget(entry, scopedPayload);
 
-                    // Detect cross-origin navigation -> revoke grant IMMEDIATELY and detach!
-                    if (res && typeof res.origin === 'string' && res.origin && res.origin !== entry.allowedOrigin) {
-                        log(`[CDP Overlay] Origin changed on target ${tid} (${entry.allowedOrigin} -> ${res.origin}); revoking grant`);
-                        await detachTarget(tid, true);
-                        continue;
-                    }
+                    if (activeGrants.get(tid) !== entry.grant) { continue; }
 
                     // If Hub reloaded or bundle buildId drifted between ticks, rotate per-target credential and re-bootstrap once.
                     if (res && res.missingRuntime) {
                         revokeGrantForTarget(tid);
                         entry.grant = mintGrantForTarget(tid, entry.allowedOrigin, entry.targetUrl);
                         await evaluateOnHub(entry, 'bootstrap');
-                        const rotatedPayload = buildTargetEnvelope(entry, scopedPayload);
-                        await evaluateOnHub(entry, { update: rotatedPayload });
+                        await updateTarget(entry, scopedPayload);
+                        if (activeGrants.get(tid) !== entry.grant) { continue; }
                     }
                 }
                 anySuccess = true;

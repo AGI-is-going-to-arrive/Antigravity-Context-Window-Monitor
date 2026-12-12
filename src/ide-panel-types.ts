@@ -18,6 +18,7 @@ import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap
 import type { RequestHistory } from './core/request-history';
 import type { CalibrateAgyUsageActionPayload } from './core/quota-cap-runtime';
 import type { AppSettings, DurableState, DurableStateCommitReceipt } from './durable-state';
+import type { PaletteProfile, PaletteView } from './core/palette-profile';
 import type { PersistedModelDNA } from './model-dna-store';
 import type { ContextBreakdownSnapshot } from './context-breakdown';
 import type { TurnDiagnosticsSummary } from './turn-diagnostics';
@@ -163,6 +164,10 @@ export interface IdePanelHostBridge {
     updateSharedAppSetting(key: string, value: unknown): Promise<SharedAppSettingUpdateResult>;
     setSharedOrchestratorPricingMode(mode: OrchestratorPricingMode): Promise<SharedOrchestratorModeResult>;
     syncDurableStateFromDisk(refreshUi?: boolean): boolean;
+    getPaletteView?(): PaletteView | undefined;
+    setStatusBarSurface?(color: unknown): void;
+    getPaletteProfile?(): PaletteProfile | undefined;
+    applyPaletteMutation?: DurableState['applyPaletteMutation'];
     getRequestHistory?(): RequestHistory | undefined;
     getHistorySource?(): {
         scope: object;
