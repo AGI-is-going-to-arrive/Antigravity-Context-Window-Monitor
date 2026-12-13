@@ -82,8 +82,7 @@ import { quotaGroupAt } from './webview-profile-tab';
 import { formatResetCountdownFromMs } from './reset-time';
 import { getDaysUntilBillingDay } from './billing-day';
 import {
-    computeStepCacheHitRate,
-    computeStepSpeed,
+    computeCallTelemetry,
     computeTelemetrySummary,
     formatCachePercent,
     formatLatency,
@@ -227,6 +226,7 @@ export interface LatestCallSnapshot {
     streamingSeconds: number | null;
     totalSeconds: number | null;
     speedTokPerSec: number | null;
+    endToEndTokPerSec: number | null;
     status: 'ok' | 'retried' | 'error';
     retries: number;
 }
@@ -343,6 +343,10 @@ function monitorStateIcon(state: MonitorState): string {
     }
 }
 
+function suppressSessionTelemetry(projection?: SurfaceObservationProjection | null): boolean {
+    return Boolean(projection?.isZeroStepFresh || projection?.isIncomplete);
+}
+
 function hasTelemetryReading(agg: TelemetryAggregate): boolean {
     return agg.totalCalls > 0 && (
         (agg.latestGenTokPerSec ?? agg.weightedGenTokPerSec) !== null
@@ -423,12 +427,9 @@ export function buildLatestCallSnapshot(
     const pricing = findPricingForDate(pricingModel, customPricing, call.createdAt || '');
     const costUsd = pricing ? costFromTokens(call, pricing) : null;
 
-    const ttftSeconds = Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0 ? call.ttftSeconds : null;
-    const streamingSeconds = Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0 ? call.streamingSeconds : null;
-    const totalSum = (ttftSeconds ?? 0) + (streamingSeconds ?? 0);
-    const totalSeconds = totalSum > 0 ? totalSum : null;
-    const speedTokPerSec = computeStepSpeed(call.outputTokens, call.streamingSeconds);
-    const cacheHitRate = computeStepCacheHitRate(call.inputTokens, call.cacheReadTokens, call.cacheCreationTokens);
+    const telemetry = computeCallTelemetry(call, customPricing);
+    const { ttftSeconds, streamingSeconds } = telemetry;
+    const totalSeconds = ttftSeconds !== null && streamingSeconds !== null ? ttftSeconds + streamingSeconds : null;
 
     const status: LatestCallSnapshot['status'] = call.hasError
         ? 'error'
@@ -444,13 +445,14 @@ export function buildLatestCallSnapshot(
         outputTokens: Math.max(0, call.outputTokens || 0),
         thinkingTokens: Math.max(0, call.thinkingTokens || 0),
         cacheReadTokens: Math.max(0, call.cacheReadTokens || 0),
-        cacheHitRate,
+        cacheHitRate: telemetry.promptCacheHitRate,
         costUsd,
         isUnpriced: !pricing,
         ttftSeconds,
         streamingSeconds,
         totalSeconds,
-        speedTokPerSec,
+        speedTokPerSec: telemetry.totalGenTokPerSec,
+        endToEndTokPerSec: telemetry.endToEndTokPerSec,
         status,
         retries: Math.max(0, call.retries || 0),
     };
@@ -461,11 +463,11 @@ function computeHoverExtras(
     activeCascadeId: string | undefined,
     customPricing: Record<string, ModelPricing>,
 ): ComputedHoverExtras {
-    const activeConv = activeCascadeId
-        ? gmSummary.conversations.find(c => c.cascadeId === activeCascadeId)
+    const activeId = activeCascadeId?.trim();
+    const activeConv = activeId
+        ? gmSummary.conversations.find(conversation => conversation.cascadeId === activeId)
         : undefined;
-    const allCalls = gmSummary.conversations.flatMap(c => c.calls);
-    const primaryCalls = activeConv && activeConv.calls.length > 0 ? activeConv.calls : allCalls;
+    const primaryCalls = activeId ? activeConv?.calls ?? [] : gmSummary.conversations.flatMap(conversation => conversation.calls);
 
     // Pick newest call by createdAt (fallback to array order)
     let latestCallEntry: GMCallEntry | null = null;
@@ -514,12 +516,15 @@ function computeHoverExtras(
 
     // Retry waste across session
     let retryWaste: RetryWasteSummary | null = null;
-    const totalRetryCount = Math.max(0, gmSummary.totalRetryCount || 0);
+    const useSummaryTotals = !activeId || (activeConv && gmSummary.conversations.length === 1);
+    const totalRetryCount = useSummaryTotals
+        ? Math.max(0, gmSummary.totalRetryCount || 0)
+        : primaryCalls.reduce((count, call) => count + Math.max(0, call.retries || 0), 0);
     if (totalRetryCount > 0) {
         let wasteCost = 0;
         let hasWasteCost = false;
         let retryTokSum = 0;
-        for (const c of allCalls) {
+        for (const c of primaryCalls) {
             const rIn = Math.max(0, c.retryTokensIn || 0);
             const rOut = Math.max(0, c.retryTokensOut || 0);
             if (rIn + rOut <= 0) { continue; }
@@ -531,11 +536,12 @@ function computeHoverExtras(
                 hasWasteCost = true;
             }
         }
-        const errEntries = Object.entries(gmSummary.retryErrorCodes || {})
+        const errorCodes = useSummaryTotals ? gmSummary.retryErrorCodes : gmSummary.retryErrorCodesByConv?.[activeId];
+        const errEntries = Object.entries(errorCodes || {})
             .sort((a, b) => b[1] - a[1]);
         retryWaste = {
             retryCount: totalRetryCount,
-            retryTokens: Math.max(retryTokSum, gmSummary.totalRetryTokens || 0),
+            retryTokens: useSummaryTotals ? Math.max(retryTokSum, gmSummary.totalRetryTokens || 0) : retryTokSum,
             estWasteCostUsd: hasWasteCost && wasteCost > 0 ? wasteCost : null,
             topErrorCode: errEntries[0]?.[0] || '',
         };
@@ -842,8 +848,7 @@ export class StatusBarManager {
             ? this.explicitThemePrefs.hostThemeKind
             : (this.lastEventHostThemeKind ?? liveActiveKind);
         const themeMode = this.explicitThemePrefs.themeMode
-            ?? cfg.get<string | undefined>('themeMode', undefined)
-            ?? 'auto';
+            ?? cfg.get<string | undefined>('themeMode', undefined);
         const autoThemePair = this.explicitThemePrefs.autoThemePair
             ?? cfg.get<string | undefined>('autoThemePair', undefined)
             ?? 'light-dark';
@@ -1422,7 +1427,7 @@ export class StatusBarManager {
 
     private effectiveSessionCost(projection?: SurfaceObservationProjection | null): number | null {
         if (projection) {
-            if (projection.isZeroStepFresh || projection.isIncomplete) {
+            if (suppressSessionTelemetry(projection)) {
                 return null;
             }
             if (projection.sessionCostUsd !== null && Number.isFinite(projection.sessionCostUsd) && projection.sessionCostUsd > 0) {
@@ -1487,12 +1492,11 @@ export class StatusBarManager {
         this.pruneStabilizedResetKeys('bar:', activeBarKeys);
         const credits = this.displayPrefs.showAiCredits && this.cachedCreditsTotal !== null
             ? `$(zap) ${formatNumber(this.cachedCreditsTotal)}` : '';
-        const primary = this.cachedTelemetry?.primary;
+        const primary = suppressSessionTelemetry(projection) ? undefined : this.cachedTelemetry?.primary;
         const aggSpeed = primary ? selectAggregateSpeedMetric(primary, this.speedMetricMode) : null;
         const fallbackSpeed = aggSpeed ? (aggSpeed.latestTokPerSec ?? aggSpeed.weightedTokPerSec) : null;
-        const speed = projection
-            ? (projection.isZeroStepFresh ? null : (projection.displaySpeedTps ?? fallbackSpeed))
-            : fallbackSpeed;
+        const publishedSpeed = projection?.speedMode === this.speedMetricMode ? projection.displaySpeedTps : null;
+        const speed = publishedSpeed ?? fallbackSpeed;
         const activeLang = this.resolveActiveLanguage();
         const activeRegister = this.resolveActiveCopyRegister();
         const speedModeSuffix = this.speedMetricMode === 'e2e' ? ' E2E' : '';
@@ -1500,7 +1504,6 @@ export class StatusBarManager {
             ? `$(pulse) ${formatSpeedForRegister(speed, activeLang, activeRegister)}${speedModeSuffix}` : '';
         const cacheLabel = activeLang === 'zh' ? '缓存' : 'Cache';
         const cacheSegment = this.displayPrefs.showCacheHit
-            && !projection?.isZeroStepFresh
             && primary
             && primary.totalPromptTokens > 0
             && primary.tokenCacheHitRate !== null
@@ -1642,13 +1645,15 @@ export class StatusBarManager {
 
         if (connected) {
             // P3: Latest Call (1-line summary in auto; full 4-col table in full)
-            const latestSection = this.buildLatestCallSection(mode, full, lang, copyRegister);
+            const projection = usage ? this.getActiveObservationProjection(usage) : null;
+            const extras = suppressSessionTelemetry(projection) ? null : this.cachedExtras;
+            const latestSection = this.buildLatestCallSection(extras?.latestCall, mode, full, lang, copyRegister);
             if (latestSection) {
                 sections.push(latestSection);
             }
 
             // P1: Session & Today Cost + Cache + Speed Ledger (+ Orchestrator Split)
-            const kpiSection = this.buildSessionKpiSection(usage, mode, full, lang, copyRegister);
+            const kpiSection = this.buildSessionKpiSection(usage, projection, extras, mode, full, lang, copyRegister);
             if (kpiSection) {
                 sections.push(kpiSection);
             }
@@ -1667,7 +1672,7 @@ export class StatusBarManager {
             );
 
             // P4: Smart Event-Driven Alerts + AI Credits
-            const alertsSection = this.buildAlertsSection(usage, mode, full, nowMs);
+            const alertsSection = this.buildAlertsSection(usage, extras?.retryWaste, mode, full, nowMs);
             if (alertsSection) {
                 sections.push(alertsSection);
             }
@@ -1978,12 +1983,12 @@ export class StatusBarManager {
     }
 
     private buildLatestCallSection(
+        latest: LatestCallSnapshot | null | undefined,
         mode: EffectiveMode,
         full: boolean,
         lang: Language = this.resolveActiveLanguage(),
         copyRegister: CopyRegister = this.resolveActiveCopyRegister(),
     ): HoverSection | null {
-        const latest = this.cachedExtras?.latestCall;
         if (!latest || mode === 'compact') { return null; }
 
         const canonicalId = resolveModelId(latest.rawModel) || latest.rawModel;
@@ -2011,8 +2016,10 @@ export class StatusBarManager {
             : t('telemetry.unpriced');
         const ttftStr = latest.ttftSeconds !== null ? formatLatency(latest.ttftSeconds) : '—';
         const totalStr = latest.totalSeconds !== null ? formatLatency(latest.totalSeconds) : '—';
-        const speedStr = latest.speedTokPerSec !== null
-            ? `**${formatSpeedForRegister(latest.speedTokPerSec, lang, copyRegister)}**`
+        const isEndToEnd = this.speedMetricMode === 'e2e';
+        const speed = isEndToEnd ? latest.endToEndTokPerSec : latest.speedTokPerSec;
+        const speedStr = speed !== null
+            ? `**${formatSpeedForRegister(speed, lang, copyRegister)}**${isEndToEnd ? ' E2E' : ''}`
             : '—';
         const timingSpeedCell = `${ttftStr} / ${totalStr} · ${speedStr}`;
 
@@ -2042,17 +2049,19 @@ export class StatusBarManager {
 
     private buildSessionKpiSection(
         usage: ContextUsage | null,
+        projection: SurfaceObservationProjection | null,
+        extras: ComputedHoverExtras | null,
         mode: EffectiveMode,
         full: boolean,
         lang: Language = this.resolveActiveLanguage(),
         copyRegister: CopyRegister = this.resolveActiveCopyRegister(),
     ): HoverSection | null {
         const fmtSpd = (val: number) => formatSpeedForRegister(val, lang, copyRegister);
-        const telemetry = this.cachedTelemetry;
+        const telemetry = suppressSessionTelemetry(projection) ? null : this.cachedTelemetry;
         const primary = telemetry?.primary;
         const hasTel = !!(primary && hasTelemetryReading(primary));
-        const sessionCost = this.effectiveSessionCost();
-        const sessionUnpriced = !!(this.cachedCostSnapshot.sessionHasUnpriced || this.cachedExtras?.sessionHasUnpriced);
+        const sessionCost = this.effectiveSessionCost(projection);
+        const sessionUnpriced = !suppressSessionTelemetry(projection) && !!(this.cachedCostSnapshot.sessionHasUnpriced || extras?.sessionHasUnpriced);
         const todayCostRaw = this.cachedCostSnapshot.todayCostUsd;
         const todayCost = todayCostRaw !== undefined && todayCostRaw !== null && Number.isFinite(todayCostRaw) && todayCostRaw > 0
             ? todayCostRaw
@@ -2132,8 +2141,8 @@ export class StatusBarManager {
             const detailParts: string[] = [
                 `${formatTokenCount(primary.totalCacheReadTokens)}/${formatTokenCount(primary.totalPromptTokens)} tokens`,
             ];
-            if (this.cachedExtras?.blendedInputUsdPerMillion !== null && this.cachedExtras?.blendedInputUsdPerMillion !== undefined) {
-                detailParts.push(`${t('telemetry.blendedInput')} ${this.formatDisplayPerMillion(this.cachedExtras.blendedInputUsdPerMillion)}`);
+            if (extras?.blendedInputUsdPerMillion !== null && extras?.blendedInputUsdPerMillion !== undefined) {
+                detailParts.push(`${t('telemetry.blendedInput')} ${this.formatDisplayPerMillion(extras.blendedInputUsdPerMillion)}`);
             }
             if (full && primary.totalCacheCreationTokens > 0) {
                 detailParts.push(`${tBi('write', '写入')} ${formatTokenCount(primary.totalCacheCreationTokens)}`);
@@ -2196,9 +2205,9 @@ export class StatusBarManager {
         if (rows.length === 0) { return null; }
 
         // Optional Orchestrator Planner vs Executor Split (as a GFM table row so zero extra blank lines are emitted)
-        if (this.cachedExtras && this.cachedExtras.primaryCalls.length > 0) {
+        if (extras && extras.primaryCalls.length > 0) {
             const split = computeOrchestratorSplit(
-                this.cachedExtras.primaryCalls,
+                extras.primaryCalls,
                 {
                     orchestratorConfig: usage?.orchestratorConfig,
                     orchestratorHistory: usage?.orchestratorHistory,
@@ -2507,6 +2516,7 @@ export class StatusBarManager {
 
     private buildAlertsSection(
         usage: ContextUsage | null,
+        retry: RetryWasteSummary | null | undefined,
         mode: EffectiveMode,
         full: boolean,
         nowMs: number,
@@ -2577,7 +2587,6 @@ export class StatusBarManager {
         }
 
         // 3. Retry / Error Waste Alert (only when retries occurred)
-        const retry = this.cachedExtras?.retryWaste;
         if (retry && retry.retryCount > 0) {
             const wasteCostStr = retry.estWasteCostUsd !== null
                 ? ` (${this.formatDisplayCost(retry.estWasteCostUsd)})`

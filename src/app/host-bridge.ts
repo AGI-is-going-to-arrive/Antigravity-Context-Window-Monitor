@@ -810,6 +810,8 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
   var pendingImmediateWakePoll = false;
   var pendingForceFullPoll = false;
   var pollPaused = false;
+  var providerPaused = false;
+  var pausedAtGeneration = 0;
   var pollTimer = null;
   var pollInFlight = false;
   var consecutivePollErrors = 0;
@@ -968,8 +970,22 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     });
   }
 
-  function dispatchWebviewMessage(msg) {
+  function dispatchWebviewMessage(msg, generation) {
     if (!msg || typeof msg !== 'object') { return; }
+    if (generation < lastAppliedGeneration && (msg.command || msg.type) === 'syncSettingsControls') {
+      msg = Object.assign({}, msg);
+      var latest = lastReceivedSnapshot || {};
+      var data = latest.data || {};
+      var controls = Object.assign({}, data, latest.settings, data.settings, latest.appSettings, data.appSettings);
+      if (typeof latest.lockToMainAgent === 'boolean') { controls.lockToMainAgent = latest.lockToMainAgent; }
+      for (var key of Object.keys(msg)) {
+        if (key === 'command' || key === 'type') { continue; }
+        if (Object.prototype.hasOwnProperty.call(controls, key) && controls[key] !== msg[key]) { delete msg[key]; }
+      }
+      delete msg.displayCurrency;
+      delete msg.customFxRate;
+      delete msg.customFxCurrency;
+    }
     var normalized = msg;
     if (typeof msg.type === 'string' && !msg.command) {
       normalized = Object.assign({ command: msg.type }, msg);
@@ -1068,7 +1084,14 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
       knownBackendEpoch = snapshot.meta.backendEpoch;
     }
     if (typeof snapshot.paused === 'boolean') {
-      pollPaused = snapshot.paused;
+      if (surface === 'sidecar') {
+        if (providerPaused !== snapshot.paused) {
+          providerPaused = snapshot.paused;
+          if (!pollPaused) { dispatchWebviewMessage({ command: 'setPaused', paused: providerPaused }); }
+        }
+      } else {
+        pollPaused = snapshot.paused;
+      }
       if (pollPaused && pollTimer) {
         clearTimeout(pollTimer);
         pollTimer = null;
@@ -1227,6 +1250,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
           scheduleFocusRetry();
         }
         if (data.snapshot && resObj && resObj.accepted === true && !pendingFocusEvent && epochCurrent
+            && (surface !== 'sidecar' || (!pollPaused && reqGen > pausedAtGeneration))
             && !privacyChangePending && reqGen >= lastAppliedGeneration && reqGen >= privacyGeneration
             && (requestedDisplayPolicy !== 'strict' || matchesPrivacyRequest(data.snapshot))) {
           lastAppliedGeneration = reqGen;
@@ -1469,6 +1493,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
         consecutivePollErrors = 0;
         // Monotonic generation check: drop out-of-order stale GET responses!
         if (reqGen < privacyGeneration) { return null; }
+        if (reqGen <= pausedAtGeneration) { return null; }
         if (privacyChangePending) {
           if (!data || !matchesPrivacyRequest(data.snapshot)) { return null; }
           acknowledgePrivacy();
@@ -1544,6 +1569,15 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     if (nativeVsCodeApi) {
       nativeVsCodeApi.postMessage(msg);
       return Promise.resolve({ ok: true });
+    }
+    if (surface === 'sidecar' && msg.command === 'togglePause') {
+      pollPaused = typeof msg.paused === 'boolean' ? msg.paused : !(pollPaused || providerPaused);
+      if (pollPaused) { pausedAtGeneration = responseGeneration; }
+      var paused = pollPaused || providerPaused;
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      dispatchWebviewMessage({ command: 'setPaused', paused: paused });
+      if (!pollPaused && !document.hidden) { void pollSnapshot(true); }
+      return Promise.resolve({ ok: true, result: { paused: paused } });
     }
     if (msg.command === 'panelReady') {
       if (restoringShield) { return restoringShield; }
@@ -1699,7 +1733,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
               if (mKind === 'downloadFile' && typeof m.content === 'string') {
                 triggerFileDownload(m.filename, m.content, m.mimeType);
               }
-              dispatchWebviewMessage(m);
+              dispatchWebviewMessage(m, actionGen);
             }
           }
           // Forward structured action responses even when returned only in data.result or top-level.
@@ -1709,7 +1743,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
           if (structuredCandidate) {
             var sKind = structuredCandidate.command || structuredCandidate.type;
             if ((sKind === 'updateCheckResult' || sKind === 'pluginUpdateResult' || sKind === 'cdpStatusResult' || sKind === 'cdpLauncherResult' || sKind === 'configSaved' || sKind === 'syncSettingsControls' || sKind === 'privacyMaskState' || sKind === 'appOnboardingDismissed' || sKind === 'globalRulesFileContent' || sKind === 'globalRulesSaveResult' || sKind === 'globalRulesActionResult') && !dispatchedTypes[sKind]) {
-              dispatchWebviewMessage(structuredCandidate);
+              dispatchWebviewMessage(structuredCandidate, actionGen);
               dispatchedTypes[sKind] = true;
             }
           }

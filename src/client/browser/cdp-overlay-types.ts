@@ -61,8 +61,8 @@ export interface CdpOverlaySwarmMemberItem {
 
 export interface CdpOverlaySwarmSummary {
     rootTitle?: string;
-    activeCount: number;
-    totalCount: number;
+    activeCount: number | null;
+    totalCount?: number;
     members: CdpOverlaySwarmMemberItem[];
 }
 
@@ -141,10 +141,16 @@ export interface CompactOverlayOptions {
     readonly noHover?: true;
     readonly size?: CdpOverlayFontSizePreset;
     readonly hc?: true;
+    readonly activeWorkerCount: number | null;
+    readonly totalWorkerCount?: number;
 }
 
 export function validOverlayOptions(rec: Record<string, unknown>): boolean {
+    const active = rec.activeWorkerCount;
+    const total = rec.totalWorkerCount;
     return !('paletteView' in rec || 'paletteProfile' in rec || 'paint' in rec)
+        && (active === null ? typeof total === 'number' && total > 0 : typeof active === 'number' && Number.isSafeInteger(active) && active >= 0)
+        && (total === undefined || (typeof total === 'number' && Number.isSafeInteger(total) && total >= (typeof active === 'number' ? active : 0)))
         && (rec.quotaMode === undefined || rec.quotaMode === '5h' || rec.quotaMode === '7d' || rec.quotaMode === 'tightest')
         && (rec.tightestWin === undefined || rec.tightestWin === '5h' || rec.tightestWin === '7d')
         && (rec.pair === undefined || rec.pair === 'light-dark' || rec.pair === 'paper-ink')
@@ -163,7 +169,6 @@ export interface CdpOverlayCompactBaseFields extends CompactOverlayOptions {
     readonly quotaPrimaryPct: number | null;
     readonly quotaUsedPct: number | null;
     readonly quotaDir: 'remaining' | 'used';
-    readonly activeWorkerCount: number;
     readonly compactionCount?: number;
     readonly language?: 'en' | 'zh' | 'both' | string;
     readonly copyRegister?: OverlayCopyRegister;
@@ -523,10 +528,6 @@ export function decodeCompactFallbackEnvelope(
     if (rec.quotaDir !== 'remaining' && rec.quotaDir !== 'used') {
         return null;
     }
-    if (typeof rec.activeWorkerCount !== 'number' || !Number.isSafeInteger(rec.activeWorkerCount) || rec.activeWorkerCount < 0) {
-        return null;
-    }
-
     if (rec.compactionCount !== undefined
         && (typeof rec.compactionCount !== 'number' || !Number.isSafeInteger(rec.compactionCount) || rec.compactionCount < 0)) {
         return null;

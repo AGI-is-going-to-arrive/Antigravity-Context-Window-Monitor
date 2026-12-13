@@ -21,7 +21,7 @@ import type {
     ToolCatalogEntry,
 } from './types';
 import { cloneConversationData, cloneTokenBreakdownGroups, slimSummaryForPersistence } from './types';
-import { scrubErrorState } from '../core/v2-state-projection';
+import { isHashedAccountId, scrubErrorState } from '../core/v2-state-projection';
 import {
     parseGMEntry,
     maybeEnrichCallsFromTrajectory,
@@ -493,7 +493,7 @@ export class GMTracker {
     private _hasFetchedCalls = true;
 
     constructor(options?: { now?: () => number }) {
-        this.#now = options?.now ?? Date.now;
+        this.#now = options?.now ?? (() => Date.now());
         this.#trackerStartedAtMs = this.#now();
     }
 
@@ -969,13 +969,22 @@ export class GMTracker {
             throw new Error('RPC aborted');
         }
 
-        this.#lastFetchedAt = new Date().toISOString();
+        const prevFetchedAt = this.#lastFetchedAt;
+        const prevSummary = this._lastSummary;
+        const candidateFull = this._buildSummary(true, true);
+        const same = !!prevSummary
+            && JSON.stringify({ ...normalizeGMSummary(prevSummary), fetchedAt: '' })
+                === JSON.stringify({ ...normalizeGMSummary(candidateFull), fetchedAt: '' });
+        if (!prevFetchedAt || !same) {
+            this.#lastFetchedAt = new Date(this.#now()).toISOString();
+            candidateFull.fetchedAt = this.#lastFetchedAt;
+        }
 
         this._hasFetchedCalls = true;
         // _lastSummary stores the FULL cross-account summary so that
         // serialize() → restore() → getArchivalSummary() can fall back to
         // the complete picture even after calls[] are stripped.
-        this._lastSummary = this._buildSummary(true, true);
+        this._lastSummary = candidateFull;
         // Return account-filtered view for the UI.
         return this._buildSummary();
     }
@@ -2800,6 +2809,44 @@ export class GMTracker {
         }
 
         return tracker;
+    }
+
+    rebindRestoredAccount(ownerId: string, email: string): void {
+        if (!isHashedAccountId(ownerId) || !email || ownerId === email) { return; }
+        if (this.#currentAccountEmail === ownerId) { this.#currentAccountEmail = email; }
+        for (const [callKey, owner] of this.#callAccountMap) {
+            if (owner === ownerId) { this.#callAccountMap.set(callKey, email); }
+        }
+        const rebindCalls = (conversation: GMConversationData) => {
+            for (const call of conversation.calls) {
+                if (call.accountEmail === ownerId) { call.accountEmail = email; }
+            }
+        };
+        this._cache.forEach(rebindCalls);
+        this._lastSummary?.conversations.forEach(rebindCalls);
+        const prefix = `${ownerId}|`;
+        for (const [key, cutoff] of this._archivedAccountModelCutoffs) {
+            if (!key.startsWith(prefix)) { continue; }
+            const target = email + key.slice(ownerId.length);
+            const current = this._archivedAccountModelCutoffs.get(target);
+            if (!current || Date.parse(cutoff) > Date.parse(current)) {
+                this._archivedAccountModelCutoffs.set(target, cutoff);
+            }
+            this._archivedAccountModelCutoffs.delete(key);
+        }
+        for (const key of this.#exactArchivedAccountModels) {
+            if (key.startsWith(prefix)) {
+                this.#exactArchivedAccountModels.add(email + key.slice(ownerId.length));
+                this.#exactArchivedAccountModels.delete(key);
+            }
+        }
+        for (const records of [this.#persistedRetryErrorCodesByAccount, this.#persistedRecentErrorsByAccount,
+            this.#persistedUniqueErrorsByAccount, this.#persistedToolCatalogByAccount]) {
+            if (Object.hasOwn(records, ownerId) && !Object.hasOwn(records, email)) {
+                records[email] = records[ownerId];
+                delete records[ownerId];
+            }
+        }
     }
 
     /** Set the current account email. New calls will be tagged with this. */

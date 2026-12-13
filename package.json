@@ -272,8 +272,8 @@
         "antigravityContextMonitor.themeMode": {
           "type": "string",
           "enum": ["auto", "light", "dark", "paper", "ink"],
-          "default": "auto",
-          "description": "Panel theme. Auto follows the host. High contrast always takes priority. / 面板主题。自动模式跟随宿主，高对比度始终优先。"
+          "default": "light",
+          "description": "The panel starts in Light. Auto follows the host. High contrast always takes priority. / 面板默认浅色。自动模式跟随宿主，高对比度始终优先。"
         },
         "antigravityContextMonitor.autoThemePair": {
           "type": "string",

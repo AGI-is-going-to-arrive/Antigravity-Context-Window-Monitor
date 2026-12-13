@@ -54,7 +54,7 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 
 ### 3. 按需开启的可选增强（零二进制修改）
 
-- **持久化 CDP 悬浮层（App 端，默认关闭）：** 核心侧边面板（`AUX_PANE` / `SIDEBAR`）与 原生 HUD 完全无需 CDP。**设置 → 悬浮层与 CDP** 提供**一键生成持久化启动器**（支持 `26/28/30/32px` 输入框圆环尺寸预设；或运行 `node scripts/install-app-plugin.mjs --setup-cdp-launcher`），详见 [CDP 悬浮层指南](docs/zh/cdp-overlays.md)。
+- **App 悬浮层（默认关闭）。** 两个侧边面板和原生 HUD 都不需要 CDP。要启用可选顶栏和输入框圆环，请选**设置 → 悬浮层与 CDP → 一键生成持久化启动器**，或运行 `node scripts/install-app-plugin.mjs --setup-cdp-launcher`。详见 [CDP 悬浮层指南](docs/zh/cdp-overlays.md)和[兼容性检查](docs/magpie-upgrade-v2/USAGE-REDESIGN.md#compat)。
 - **可选只读 `agy` CLI `statusLine`：** 在 `~/.gemini/antigravity-cli/settings.json` 中指向 `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs`（支持 `--show-quota-value`、`--show-cache`、`--quota-mode <left|used>`、`--lang <en|zh>`、`--privacy-mask`），详见 [CLI 状态行与遥测指南](docs/zh/telemetry-and-pricing.md)。
 
 ## v2.0.0 更新亮点
@@ -92,15 +92,15 @@ antigravity-ide --install-extension antigravity-context-monitor-<version>.vsix -
 [![配额](docs/images/zh/models-quotas.webp)](docs/images/zh/models-quotas.webp)
 
 ### 设置
-在**外观与语言 → [配色方案](docs/magpie-upgrade-v2/PALETTES.md#中文)**预览 36 套浅深配色或自定义颜色。这里也可切换主题、纹理、语言和术语。编辑全局规则前先核对当前路径，保留空保存拦截、冲突保护与本地备份。
+App 和 IDE 默认使用**浅色**主题和 **02 白底彩色**，保留已保存的偏好。打开**设置 → 外观与语言 → [配色方案](docs/magpie-upgrade-v2/PALETTES.md#中文)**，从 36 套配色中点选预览，再点**应用**。想用深色或跟随 Antigravity，在**主题**中单独选择。编辑全局规则前先核对当前路径，保留空保存拦截、冲突保护与本地备份。
 [![设置](docs/images/zh/settings-global-rules.webp)](docs/images/zh/settings-global-rules.webp)
 
 ### Antigravity IDE
-从 IDE 状态栏查看 8 态 Base64 SVG 悬停卡（`<= 2,400 / 3,200 / 5,200` 三级原子预算）与完整 7 标签 Webview 面板。
+在面板中固定会话，或选择**跟随活跃会话**。将鼠标悬停在 IDE 状态栏上查看详情。要在状态栏直接显示生成速度、输入复用比例或会话估算费用，请在**设置 → 外观与语言 → IDE 状态栏**中开启对应选项。
 [![Antigravity IDE](docs/images/zh/ide-light.webp)](docs/images/zh/ide-light.webp)
 
 ### App 悬浮层
-默认提供零 CDP 的 6 胶囊 `#nativeHudHost` 原生状态条；按需开启 `< 1,843 B` 5 标签顶栏胶囊组与 `26–32px` 7 弧段输入框圆环。
+点开可选顶栏或输入框圆环，查看上下文、生成速度、首字延迟、缓存命中率和估算费用。看到**精简显示**时，请打开面板查看详情。暂停一个 App 面板的自动刷新，不影响另一个面板。
 [![App 悬浮层](docs/images/zh/cdp-overlays.webp)](docs/images/zh/cdp-overlays.webp)
 
 ## 阈值速查与常见排错

@@ -18,9 +18,13 @@ const custom = {
     dark: { inner: '#FFEEBB', short: '#FFEEDD', week: '#BBFFEE', c2: '#FFEEDD', muted: '#000000' },
 };
 
-it('preserves B35 on reset and invalid input, including the display-only light label correction', () => {
+it('falls back to Pop on invalid input without changing explicit Neon rendering', () => {
     const fallback = normalizePaletteView({ ...custom, activeId: 'silver', rev: 9 });
-    for (const draft of [neon, fallback]) {
+    expect(fallback.base).toBe('pop');
+    for (const inline of [false, true]) {
+        expect(paletteCss(fallback, inline)).toContain('--ed-meter: #0090B5;');
+    }
+    for (const draft of [neon, normalizePaletteView({ ...neon, activeId: 'neon', rev: 0 })]) {
         for (const inline of [false, true]) { expect(paletteCss(draft, inline)).toBe(''); }
         for (const mode of ['light', 'dark'] as const) {
             expect(MONITOR_COLORS[mode]).toEqual(palettePresets[34][mode]);

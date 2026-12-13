@@ -66,17 +66,17 @@ export function mountPanelAppearance(options: {
     const { doc } = options;
     const body = doc.body;
     const state: Appearance = {
-        themeMode: 'auto', autoThemePair: 'light-dark', a11yPatternOverlay: false, copyRegister: 'plain',
+        themeMode: 'light', autoThemePair: 'light-dark', a11yPatternOverlay: false, copyRegister: 'plain',
     };
     const mode = body?.getAttribute('data-theme-mode');
-    if (mode === 'paper' || mode === 'ink' || mode === 'dark' || mode === 'light') { state.themeMode = mode; }
+    if (mode === 'paper' || mode === 'ink' || mode === 'dark' || mode === 'auto') { state.themeMode = mode; }
     if (body?.getAttribute('data-auto-theme-pair') === 'paper-ink') { state.autoThemePair = 'paper-ink'; }
     if (body?.getAttribute('data-copy-register') === 'technical') { state.copyRegister = 'technical'; }
     state.a11yPatternOverlay = body?.getAttribute('data-a11y-pattern') === 'true';
     const confirmed = { ...state };
     let paintedPatterns = state.a11yPatternOverlay;
     const pending = new Map<Key, Value>();
-    let effective: EffectiveThemeId = 'dark';
+    let effective: EffectiveThemeId = 'light';
     let disposed = false;
     function syncContrastNote(): void {
         const note = doc.getElementById('panelHighContrastNote');

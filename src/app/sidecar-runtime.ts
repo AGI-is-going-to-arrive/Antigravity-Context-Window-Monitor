@@ -239,7 +239,6 @@ import {
     resolvePerViewEffectiveLanguage,
     setLanguageInMemory,
     setLanguagePreferenceInMemory,
-    setLanguageToState,
     t,
     tBi,
     type Language,
@@ -313,6 +312,8 @@ import { formatResetCountdown } from '../reset-time';
 import { rpcCall } from '../rpc-client';
 import {
     computeWeightedSpeedMetric,
+    evaluateModelCallSpeed,
+    isInternalCompactionCall,
     PromptCacheTtlTracker,
     type PromptCacheTtlEvaluation,
     type WeightedSpeedMetricSummary,
@@ -1353,6 +1354,20 @@ export function defaultOpenExternalUrl(rawUrl: string): Promise<void> {
     return runExecSpec(() => buildOpenExternalUrlCommand(rawUrl, process.platform));
 }
 
+const QUOTA_RUNWAY_IDLE_HEARTBEAT_MS = 15 * 60_000;
+function runwaySubstantiveSig(s: SerializedQuotaRunwayState): string {
+    const pools = Object.entries(s.pools ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, p]) => {
+        const l = p.samples.at(-1);
+        return [k, p.samples.length, l?.remainingFraction ?? null, l?.resetTimeMs ?? null, p.lastResetTimeMs ?? null, p.recoveredAtMs ?? null];
+    });
+    const weekly = Object.entries(s.weeklyBuckets ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, w]) => {
+        const b = w.buckets.at(-1);
+        return [k, w.key, w.lastFraction ?? null, w.lastResetTimeMs ?? null, w.offlineGapCount, w.fractionalResetCount, w.buckets.length,
+            b ? [b.hourEpoch, b.localDateKey, b.utcOffsetMin, b.startFraction, b.endFraction, b.burnFraction, b.hasUserActivity, b.activeMs, b.surfaces] : null];
+    });
+    return JSON.stringify([pools, weekly]);
+}
+
 // ─── Runtime Engine Factory ──────────────────────────────────────────────────
 
 /**
@@ -1584,7 +1599,10 @@ export function createSidecarRuntimeProvider(
         fetchingTrackers.add(tracker);
         try { return await tracker.fetchAll(...args); } finally { fetchingTrackers.delete(tracker); }
     }
-    let lastGMSummary: GMSummary | null = globalState.get<GMSummary | null>('gmDetailedSummary', gmTracker.getCachedSummary());
+    const savedGmDetailedSummary = globalState.get<GMSummary | null>('gmDetailedSummary', null);
+    let lastGMSummary: GMSummary | null = savedGmDetailedSummary ?? gmTracker.getCachedSummary();
+    let hasPersistedInitialGm = savedGmDetailedSummary !== null;
+    let pendingActivityGmPersist = false;
 
     let persistedModelDNA: Record<string, PersistedModelDNA> = restoreModelDNAState(
         globalState.get<ModelDNAStoreState | null>('modelDNAState', null),
@@ -1721,6 +1739,7 @@ export function createSidecarRuntimeProvider(
     let cliScanInFlight: Promise<CliDailyUsageRecord[]> | null = null;
     let lastRunwayPersistMs = 0;
     let runwayStateDirty = false;
+    let lastPersistedRunwaySig: string | null = null;
 
     // ── Update Checker & Self-Updater State ──────────────────────────────────
     let lastUpdateStatusView: UpdateStatusView | null = null;
@@ -2401,6 +2420,11 @@ export function createSidecarRuntimeProvider(
                 void globalState.update('gmTrackerState', gmTracker.serialize());
                 void globalState.update('dailyLedgerState', dailyLedger.serialize());
                 void globalState.update('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary) : null);
+                if (isActualRollover || lastGMSummary !== null) {
+                    if (lastGMSummary !== null) { hasPersistedInitialGm = true; }
+                    lastActivityPersistTime = deps.now();
+                    pendingActivityGmPersist = false;
+                }
                 bumpStateRevision();
                 if (withAsyncPreFlush && isActualRollover) {
                     await durableState.flush();
@@ -2796,7 +2820,7 @@ export function createSidecarRuntimeProvider(
             const speedEval = primary?.latestSpeedSample ?? (latestCall ? evaluateSpeedSample(latestCall) : null);
             const pos = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0;
             if (!speedEval?.isShortSample && !speedEval?.isWaitingTtft) {
-                const latestVal = requestedSpeedMode === 'e2e' ? ss.latestTokPerSec : speedEval?.displaySpeed;
+                const latestVal = requestedSpeedMode === 'e2e' ? latestCall?.endToEndTokPerSec : speedEval?.displaySpeed;
                 const weightedVal = pos(ss.weightedTokPerSec) ? ss.weightedTokPerSec : (requestedSpeedMode === 'decode' ? primary?.weightedGenTokPerSec : null);
                 if (pos(latestVal)) { displaySpeedTps = Math.round((latestVal as number) * 10) / 10; speedSampleScope = 'latest_call'; speedCallId = latestCall?.createdAt || null; }
                 else if (pos(weightedVal)) { displaySpeedTps = Math.round((weightedVal as number) * 10) / 10; speedSampleScope = 'conversation_weighted'; }
@@ -2909,12 +2933,15 @@ export function createSidecarRuntimeProvider(
         const primary = telemetry?.primary ?? null, latestCall = primary?.latestCall ?? null;
         const speedEval = primary?.latestSpeedSample ?? (latestCall ? evaluateSpeedSample(latestCall) : null);
         const activeConvCalls = ready && activeId ? (uiGmSummary?.conversations.find(c => c.cascadeId === activeId)?.calls ?? []) : [];
+        const averageSpeed = obs.speedMode === 'e2e' ? primary?.weightedEndToEndTokPerSec : primary?.weightedGenTokPerSec;
         let peakOutputSpeedTps: number | null = null;
         let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheCreationTokens = 0;
         for (const c of activeConvCalls) {
-            const ev = evaluateSpeedSample(c);
-            if (!ev.isShortSample && !ev.isWaitingTtft && typeof ev.displaySpeed === 'number' && Number.isFinite(ev.displaySpeed) && ev.displaySpeed > 0 && (peakOutputSpeedTps === null || ev.displaySpeed > peakOutputSpeedTps)) {
-                peakOutputSpeedTps = ev.displaySpeed;
+            const speed = obs.speedMode === 'e2e'
+                ? (isInternalCompactionCall(c) ? null : evaluateModelCallSpeed(c).e2eDisplaySpeed)
+                : evaluateSpeedSample(c).displaySpeed;
+            if (speed !== null && speed > 0 && (peakOutputSpeedTps === null || speed > peakOutputSpeedTps)) {
+                peakOutputSpeedTps = speed;
             }
             inputTokens += c.inputTokens || 0; outputTokens += c.outputTokens || 0;
             cacheReadTokens += c.cacheReadTokens || 0; cacheCreationTokens += c.cacheCreationTokens || 0;
@@ -3192,7 +3219,7 @@ export function createSidecarRuntimeProvider(
             modelName: matchedUsage?.modelDisplayName || (obs.measuredModel ? normalizeModelDisplayName(obs.measuredModel) : ''),
             contextUsedTokens, contextEffectiveLimit, contextNativeLimit, contextPct: top.primaryPct ?? 0,
             compactionThresholdPct, tier200kMarkerPct, outputSpeedTps: liveOutputSpeedTps,
-            avgOutputSpeedTps: active && latestSpeedMetric?.weightedTokPerSec != null ? Math.round(latestSpeedMetric.weightedTokPerSec * 10) / 10 : (primary?.weightedGenTokPerSec ?? null),
+            avgOutputSpeedTps: averageSpeed == null ? null : Math.round(averageSpeed * 10) / 10,
             peakOutputSpeedTps, recentCallCount: !fresh && activeConvCalls.length > 0 ? activeConvCalls.length : null,
             isShortSample: Boolean(speedEval?.isShortSample), isWaitingTtft: Boolean(speedEval?.isWaitingTtft),
             ttftMs: telemetry?.ttftPrimary != null ? Math.round(telemetry.ttftPrimary * 1000) : null,
@@ -3769,6 +3796,22 @@ export function createSidecarRuntimeProvider(
 
     function handleAccountSwitchIfNeeded(newEmail: string): void {
         if (!newEmail) { return; }
+        const ownerId = currentAccountEmail !== newEmail ? durableState.restoredAccountId(newEmail) : null;
+        if (ownerId) {
+            gmTracker.rebindRestoredAccount(ownerId, newEmail);
+            dailyLedger.rebindRestoredAccount(ownerId, newEmail);
+            const snapshot = accountSnapshots.get(ownerId);
+            if (snapshot && !accountSnapshots.has(newEmail)) {
+                accountSnapshots.delete(ownerId);
+                accountSnapshots.set(newEmail, { ...snapshot, email: newEmail });
+            }
+            if (Object.hasOwn(billingDaysMap, ownerId) && !Object.hasOwn(billingDaysMap, newEmail)) {
+                billingDaysMap[newEmail] = billingDaysMap[ownerId];
+                delete billingDaysMap[ownerId];
+            }
+            if (selectedAccountKey === ownerId) { selectedAccountKey = newEmail; }
+            if (currentAccountEmail === ownerId) { currentAccountEmail = newEmail; }
+        }
         if (currentAccountEmail && currentAccountEmail !== newEmail) {
             swarmRegistry = createSwarmRegistry();
             advanceAllWindowsBackendEpoch(backendEpoch + 1);
@@ -3855,7 +3898,10 @@ export function createSidecarRuntimeProvider(
     }
 
     function persistQuotaRunwaysIfDue(nowMs: number, forcePersist = false): void {
-        if (!runwayStateDirty || (!forcePersist && lastRunwayPersistMs > 0 && nowMs - lastRunwayPersistMs < QUOTA_RUNWAY_PERSIST_INTERVAL_MS)) { return; }
+        if (!runwayStateDirty) { return; }
+        const sig = runwaySubstantiveSig(quotaRunwayTracker.serialize());
+        const minMs = lastPersistedRunwaySig === null || sig !== lastPersistedRunwaySig ? QUOTA_RUNWAY_PERSIST_INTERVAL_MS : QUOTA_RUNWAY_IDLE_HEARTBEAT_MS;
+        if (!forcePersist && lastRunwayPersistMs > 0 && nowMs - lastRunwayPersistMs < minMs) { return; }
         durableState.reloadIfChanged();
         if (!disposed) { syncAppliedPalette(); }
         mergeDiskRunwayIntoTracker();
@@ -3864,6 +3910,7 @@ export function createSidecarRuntimeProvider(
         if (snap.weeklyBuckets && Object.keys(snap.weeklyBuckets).length > 0) {
             void globalState.update('quotaRunwayWeeklyBuckets', snap.weeklyBuckets);
         }
+        lastPersistedRunwaySig = runwaySubstantiveSig(snap);
         lastRunwayPersistMs = nowMs;
         runwayStateDirty = false;
     }
@@ -5177,6 +5224,8 @@ export function createSidecarRuntimeProvider(
                         gmTracker.clearErrorBackoff(activeId);
                     }
 
+                    let gmChanged = false;
+
                     try {
                         const gmSummary = deps.fetchGM
                             ? await deps.fetchGM(lsInfo, telemetryOrder, activeId, workspace.signal)
@@ -5206,6 +5255,7 @@ export function createSidecarRuntimeProvider(
                             }
                             const mergedDNA = mergeModelDNAState(persistedModelDNA, detailed);
                             if (mergedDNA.changed) {
+                                gmChanged = true;
                                 persistedModelDNA = mergedDNA.entries;
                                 void globalState.update('modelDNAState', serializeModelDNAState(persistedModelDNA));
                             }
@@ -5230,15 +5280,18 @@ export function createSidecarRuntimeProvider(
                             const detailedRec = dailyLedger.recordCallsDetailed(enrichedNew, 'app');
                             gmTracker.markLedgerEntriesRecorded(newEntries, detailedRec.statuses);
                             if (detailedRec.added > 0) {
+                                gmChanged = true;
                                 lastGmCallActivityMs = deps.now();
                                 void globalState.update('dailyLedgerState', dailyLedger.serialize());
                             }
                         }
                         if (revertedCascadeIds.length > 0) {
+                            gmChanged = true;
                             void globalState.update('dailyLedgerState', dailyLedger.serialize());
                         }
                         const reconciled = dailyLedger.reconcileRecordedCalls(gmTracker.getLedgerReconciliationEntries());
                         if (reconciled > 0) {
+                            gmChanged = true;
                             void globalState.update('dailyLedgerState', dailyLedger.serialize());
                         }
                         if (dailyLedger.getLateDaySnapshots().length > 0) {
@@ -5253,6 +5306,7 @@ export function createSidecarRuntimeProvider(
                             );
                             if (!current()) { return; }
                             if (flushedLate > 0) {
+                                gmChanged = true;
                                 void globalState.update('dailyLedgerState', dailyLedger.serialize());
                                 bumpStateRevision();
                             }
@@ -5268,9 +5322,10 @@ export function createSidecarRuntimeProvider(
                         }
                     }
 
+                    let timelineChanged = false;
                     if (lastGMSummary) {
                         try {
-                            activityTracker.injectGMData(lastGMSummary);
+                            timelineChanged = activityTracker.injectGMData(lastGMSummary);
                         } catch { /* Non-critical timeline injection failure */ }
                         // Guard active-conversation mutations against mid-poll switch / epoch change
                         const selectionStillCurrent = activeTrajectory !== null
@@ -5298,13 +5353,19 @@ export function createSidecarRuntimeProvider(
                         }
                     }
 
-                    if (activityChanged || nowMs - lastActivityPersistTime > 30_000) {
+                    if (activityChanged || timelineChanged || gmChanged || (!hasPersistedInitialGm && lastGMSummary !== null)) {
+                        pendingActivityGmPersist = true;
+                    }
+
+                    if (activityChanged || (!hasPersistedInitialGm && pendingActivityGmPersist) || (pendingActivityGmPersist && (lastActivityPersistTime === 0 || nowMs - lastActivityPersistTime > 30_000))) {
                         void globalState.update('activityTrackerState', activityTracker.serialize());
                         void globalState.update('gmTrackerState', gmTracker.serialize());
-                        if (lastGMSummary) {
-                            void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary));
-                        }
                         lastActivityPersistTime = nowMs;
+                        pendingActivityGmPersist = false;
+                        if (lastGMSummary) {
+                            hasPersistedInitialGm = true;
+                            try { void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary)); } catch { /* ignore partial fixtures */ }
+                        }
                     }
                 } catch {
                     // Isolate non-critical activity/GM errors so core context & quota stay live
@@ -7042,16 +7103,8 @@ export function createSidecarRuntimeProvider(
                 if (!isLanguage(lang)) {
                     return { ok: false, statusCode: 400, error: 'Invalid language' };
                 }
-                const prevLang = getLanguage();
-                setLanguageInMemory(lang);
-                const pLang = durableState.updateGlobalWithReceipt('displayLanguage', lang);
-                const receipt = await durableState.flush();
-                if (!receipt.committed) {
-                    setLanguageInMemory(prevLang);
-                    return makeCommitFailureResponse('displayLanguage', receipt);
-                }
-                await pLang;
-                void setLanguageToState(lang, globalState);
+                const batch = await commitSettingsBatch([['languagePreference', lang]], { fallbackKey: 'displayLanguage' });
+                if (!batch.ok) { return batchErr(batch); }
                 lastUpdatedTime = formatClockTime(new Date(lastPollAtMs || deps.now()), lang);
                 recomputeConversationResolution();
                 bumpStateRevision();
@@ -7411,9 +7464,24 @@ export function createSidecarRuntimeProvider(
                 const key = typeof action.key === 'string' ? action.key.trim() : '';
                 if (!key) { return fail(400, 'Missing setting key'); }
                 const prevEffectiveLang = getLanguage();
-                const batch = await commitSettingsBatch([[key, action.value]]);
-                if (!batch.ok) { return batchErr(batch); }
-                const normKey = batch.appliedKeys[0] || key;
+                let normKey = key;
+                if (key === 'customFxRate' && action.expectedCurrency !== undefined) {
+                    const rate = validateCustomFxRate(action.value);
+                    if (!rate.ok) { return fail(400, rate.error); }
+                    if (!isCurrencyCode(action.expectedCurrency)) { return fail(400, 'Invalid currency'); }
+                    const receipt = await durableState.applyCustomFxRate(action.expectedCurrency, rate.value);
+                    syncFromDurableStateIfChanged();
+                    if (!receipt.committed) {
+                        if (receipt.errorCode !== 'EFXCONFLICT') { return makeCommitFailureResponse(key, receipt, reqMasked); }
+                        const error = tBi('Currency changed.', '币种已更改。');
+                        return fail(409, error, { messages: [{ command: 'configSaveFailed', key, error }, buildSyncSettingsControlsMessage(reqMasked)], snapshot: actionSnapshot() });
+                    }
+                    if (appSettings.appComposerRingEnabled || appSettings.appTopBarEnabled) { pushOverlayPayloadAsync(); }
+                } else {
+                    const batch = await commitSettingsBatch([[key, action.value]]);
+                    if (!batch.ok) { return batchErr(batch); }
+                    normKey = batch.appliedKeys[0] || key;
+                }
                 const langChanged = getLanguage() !== prevEffectiveLang;
                 if (normKey === 'autoCheckUpdates' && appSettings.autoCheckUpdates) { triggerBackgroundUpdateCheck(); }
                 const cdpStatus = getPublishedCdpStatus();
@@ -8379,6 +8447,15 @@ export function createSidecarRuntimeProvider(
         scheduledPollDelayMs = 0;
         abortController.abort();
         workspaceController.abort();
+        if (pendingActivityGmPersist) {
+            try {
+                void globalState.update('activityTrackerState', activityTracker.serialize());
+                void globalState.update('gmTrackerState', gmTracker.serialize());
+                if (lastGMSummary) { void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary)); }
+            } catch { /* ignore partial fixtures */ }
+            lastActivityPersistTime = deps.now();
+            pendingActivityGmPersist = false;
+        }
         persistQuotaRunwaysIfDue(deps.now(), true);
         const coordWithShutdown = quotaCapCoordinator as QuotaCapStateCoordinator & {
             checkpointForShutdown?: (ds: DurableState) => void;
@@ -8392,6 +8469,9 @@ export function createSidecarRuntimeProvider(
             await overlayManager.dispose();
         } catch { /* ignore */ }
         await durableState.flush();
+        lastPersistedRunwaySig = null;
+        hasPersistedInitialGm = false;
+        pendingActivityGmPersist = false;
     }
 
     // Seed lastPayload for the first target even before a successful LS poll.

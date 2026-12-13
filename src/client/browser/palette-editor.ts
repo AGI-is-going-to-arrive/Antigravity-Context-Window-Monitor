@@ -372,7 +372,7 @@ export function createPaletteEditor(options: Options) {
         const body = element('div', 'pe-body');
         host.toggleAttribute('data-open', open);
         expand(title, body, 'paletteWorkspace', open);
-        host.replaceChildren(heading, body);
+        host.replaceChildren(heading, element('div', 'pe-note', t('点选配色预览，再点“应用”。明暗在“主题”中单独设置。|Pick a palette to preview, then select Apply. Set light or dark separately under Theme.')), body);
         const update = () => {
             title.disabled = busy() || !!prompt;
             current.textContent = t('已应用|Applied') + ' · ' + label(profile?.rev === view.rev ? find(view.activeId) :
@@ -399,8 +399,8 @@ export function createPaletteEditor(options: Options) {
         const actions = element('div', 'pe-actions');
         const picked = element('b', 'pe-fill');
         const listButton = btn('choose', '选择配色|Choose', () => { listOpen = !listOpen; paint(); }, 'pe-link');
-        const defaults = btn('default', '↶ 默认 35|↶ Default 35', () => guard(() => {
-            load(find('neon')!);
+        const defaults = btn('default', '↶ 默认 02|↶ Default 02', () => guard(() => {
+            load(find(defaultPaletteProfile().activeId)!);
             listOpen = true;
             build();
             repaint();

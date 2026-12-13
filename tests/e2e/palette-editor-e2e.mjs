@@ -5,7 +5,8 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
@@ -34,7 +35,7 @@ async function bundleFixture() {
                 const base = app ? 'neon' : 'silver';
                 process.stdout.write(buildMonitorDocumentHtml({
                     surface: app ? 'app-sidecar' : 'ide', languagePreference: lang, primaryCompactLang: lang,
-                    initialTab: 'overview', privacyMasked: true, appSettings: { themeMode: 'light' },
+                    initialTab: 'overview', privacyMasked: true,
                     paletteView: { rev: 7, activeId: base, base, light: {}, dark: {} },
                     cspNonce: 'PaletteFixture',
                     extraHeadHtml: '<meta http-equiv="Content-Security-Policy" content="img-src data:">' +
@@ -61,6 +62,7 @@ async function bundleFixture() {
 
 // Only replace the transport. Queue the actual outbound payloads and reply explicitly.
 function offlineHost(app) {
+    document.documentElement.dataset.acmHostTheme = 'dark';
     const out = [], downloads = [], errors = [], states = [];
     let state = {};
     addEventListener('error', event => errors.push(event.message));
@@ -177,6 +179,8 @@ async function exerciseEditor(buildId) {
         check(document.body.dataset.acmSurface === (app ? 'app-sidecar' : 'ide'), 'Wrong surface');
         check(confirmed().activeId === profile.activeId && confirmed().rev === 7, 'Missing initial view');
         check(Boolean(paint()) === !app && Boolean(meter()), 'Initial palette CSS');
+        check(document.body.dataset.acmTheme === 'light' && get('#themeModeSelect').value === 'light'
+            && getComputedStyle(document.body).backgroundColor === 'rgb(255, 255, 255)', 'Dark host replaced default Light');
         const settings = get('#tab-settings').innerHTML;
         idle();
         tab('settings');
@@ -337,7 +341,7 @@ async function exerciseEditor(buildId) {
         check(!choices().length && usable(pe('clear')), 'Empty personal list');
         input('group', 'all');
         const ids = choices();
-        check(ids.length === 36 && ids[34] === 'neon' && new Set(ids).size === 36, 'B35 catalogue');
+        check(ids.length === 36 && ids[1] === 'pop' && ids[34] === 'neon' && new Set(ids).size === 36, 'Palette catalogue');
         const groups = Array.from(pe('group').options, option => option.value).filter(v => v !== 'all' && v !== 'mine');
         const grouped = groups.flatMap(group => { input('group', group); return choices(); });
         check(groups.length === 6 && grouped.join() === ids.join(), 'Overlapping or missing groups');
@@ -616,8 +620,21 @@ async function exerciseEditor(buildId) {
         await commit(copy, added.id, [saved, added]);
 
         begin('reset, cancel to latest committed view, ignore stale snapshots');
+        check(pe('default').textContent === (app ? '↶ 默认 02' : '↶ Default 02'), 'Wrong default label');
         press('default');
-        check(checked() === 'neon' && !paint() && confirmed().activeId === added.id, 'Reset was not a preview');
+        check(checked() === 'pop' && meter() === '#0090B5' && confirmed().activeId === added.id, 'Reset was not a preview');
+        for (const [scene, reading, label] of [
+            ['unknown', '—', app ? '暂无数据' : 'No data'],
+            ['warning', '84%', app ? '预警' : 'Warning'],
+            ['critical', '96%', app ? '接近上限' : 'Near limit'],
+        ]) {
+            input('scene', scene);
+            const sample = get('.pe-preview .pe-sample');
+            check(sample.querySelector('.pe-ring').textContent === reading && sample.textContent.includes(label),
+                'Missing Pop preview status: ' + scene);
+            check(confirmed().activeId === added.id && meter() === '#0090B5', 'Sample changed applied palette');
+        }
+        input('scene', 'meter');
         idle();
         press('cancel');
         check(meter().toUpperCase() === '#382945', 'Cancel reset lost custom palette');
@@ -625,10 +642,16 @@ async function exerciseEditor(buildId) {
         press('default');
         press('apply');
         const reset = take('apply');
-        check(reset.message.change.id === 'neon', 'Wrong default');
-        await commit(reset, 'neon');
+        check(reset.message.change.id === 'pop', 'Wrong default');
+        await commit(reset, 'pop');
         input('group', 'mine');
-        check(choices().length === 2 && !paint(), 'Reset removed library');
+        check(choices().length === 2 && meter() === '#0090B5', 'Reset removed library');
+        send({ command: 'syncSettingsControls', themeMode: 'auto' });
+        check(get('#themeModeSelect').value === 'auto' && meter() === '#3CD4FC', 'Follow did not select dark Pop');
+        press('default');
+        check(!usable(pe('apply')) && document.body.dataset.themeMode === 'auto' && meter() === '#3CD4FC', 'Reset changed theme');
+        send({ command: 'syncSettingsControls', themeMode: 'light' });
+        input('group', 'mine');
         pick(saved.id);
         const remote = { rev: 14, activeId: 'rose', base: 'rose', light: {}, dark: {} };
         send({ command: 'syncSettingsControls', paletteView: remote });
@@ -661,10 +684,8 @@ const chrome = [
 ].find(path => path && existsSync(path));
 assert.ok(chrome, 'Set ACM_GATE_CHROMIUM to an existing Chrome or Chromium binary');
 const fixture = await bundleFixture();
-const scratch = join(root, 'dist/theme-v2-work/test-editor');
-mkdirSync(scratch, { recursive: true });
 for (const lang of ['zh', 'en']) {
-    const dir = mkdtempSync(join(scratch, 'run-'));
+    const dir = mkdtempSync(join(tmpdir(), 'acm-palette-editor-'));
     try {
         const env = {
             HOME: dir, USERPROFILE: dir, APPDATA: dir, LOCALAPPDATA: dir, TMP: dir, TEMP: dir, TMPDIR: dir,

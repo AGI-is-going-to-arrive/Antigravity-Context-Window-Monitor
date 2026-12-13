@@ -32,7 +32,7 @@ export const paletteEditableRoles: readonly PaletteRole[] = Object.freeze(palett
     role => !['ok', 'retry', 'fail', 'warning', 'critical', 'unknown'].includes(role),
 ));
 
-const defaultId = 'neon';
+const defaultId = 'pop';
 const columns = [
     'bg', 'paper', 'pane', 'line', 'track', 'c0',
     'muted', 'ok', 'retry', 'stripe', 'warning', 'critical', 'unknown',
@@ -332,7 +332,7 @@ function builtinView(base: string, rev: number): PaletteView {
     return { rev, activeId: base, base, light: {}, dark: {} };
 }
 
-export function normalizePaletteView(value: unknown): PaletteView {
+export function parsePaletteView(value: unknown): PaletteView | undefined {
     if (fields(value, ['rev', 'activeId', ...draftKeys]) && revision(value.rev)) {
         const { activeId, rev } = value;
         const draft = parseDraft(value);
@@ -341,7 +341,10 @@ export function normalizePaletteView(value: unknown): PaletteView {
             return { rev, activeId, ...draft };
         }
     }
-    return builtinView(defaultId, 0);
+}
+
+export function normalizePaletteView(value: unknown): PaletteView {
+    return parsePaletteView(value) ?? builtinView(defaultId, 0);
 }
 
 export function paletteView(profile: PaletteProfile): PaletteView {

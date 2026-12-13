@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { defaultPaletteProfile, palettePresets, paletteView } from '../src/core/palette-profile';
-import { resolvePalette } from '../src/core/palette-resolver';
+import { paletteCss, resolvePalette } from '../src/core/palette-resolver';
 
 const scripts = join(__dirname, '..', 'scripts');
 const locals = import(join(scripts, 'bundle-locals.mjs'));
@@ -201,6 +201,9 @@ function hash(input: string | Buffer): string {
     return createHash('sha256').update(input).digest('hex').slice(0, 16);
 }
 
+const staticCss = ':root { --name: "Paper  宣纸 \u0084"; color: var(--ink); }';
+const staticHtml = '<pre>  A &amp; B\n  中文🌏</pre><svg><text xml:space="preserve">中  EN</text></svg>';
+
 function rendererFixture(repoRoot: string, text: string) {
     const src = join(repoRoot, 'src');
     const browser = join(src, 'client', 'browser');
@@ -227,15 +230,17 @@ function rendererFixture(repoRoot: string, text: string) {
         'export {WEBVIEW_CLIENT_BUNDLE as client, CDP_OVERLAY_CLIENT_BUNDLE as overlay}',
         'from "./client/generated/client-bundles.generated";',
         'export const text=' + JSON.stringify(text) + ';',
+        'export const styles=' + JSON.stringify(staticCss) + ';',
+        'export const markup=' + JSON.stringify(staticHtml) + ';',
     ].join('\n'));
     writeFileSync(join(src, 'extension.ts'), [
-        'import {client,text,probe} from "./host";',
-        'export function activate(){return [probe(),client,text]}',
+        'import {client,text,probe,styles,markup} from "./host";',
+        'export function activate(){return [probe(),client,text,styles,markup,""]}',
         'export function deactivate(){} export function getCachedCliUsageDays(){return []}',
     ].join('\n'));
     writeFileSync(join(src, 'app', 'sidecar-server.ts'), [
-        'import {client,text,probe,overlay} from "../host";',
-        'export function createSidecarHandler(){return [probe(),client,text,overlay]}',
+        'import {client,text,probe,overlay,styles,markup} from "../host";',
+        'export function createSidecarHandler(){return [probe(),client,text,overlay,styles,markup,""]}',
         'export function startStandaloneServer(){}',
     ].join('\n'));
     writeFileSync(join(src, 'app', 'sidecar-runtime.ts'), 'export function createSidecarRuntimeProvider(){}');
@@ -260,9 +265,9 @@ describe('Production CJS and the shared palette renderer', () => {
             expect(offset).toBeGreaterThan(0);
             const shared = webview.slice(offset);
             const view = paletteView(defaultPaletteProfile());
-            expect(view.base).toBe('neon');
+            expect(view.base).toBe('pop');
             expect(palettePresets).toHaveLength(36);
-            const expected = [view, palettePresets, resolvePalette(view, 'light'), resolvePalette(view, 'dark'), ''];
+            const expected = [view, palettePresets, resolvePalette(view, 'light'), resolvePalette(view, 'dark'), paletteCss(view)];
             expect(runInNewContext(webview + '\n__ACM_WEBVIEW_FACTORY__.probe()')).toEqual(expected);
 
             const sidecar = readFileSync(app.bundleFile, 'utf8');
@@ -281,14 +286,17 @@ describe('Production CJS and the shared palette renderer', () => {
                 expect(shim).toMatchObject({ ACM_BUILD_ID: app.buildId, ACM_VERSION: app.version });
             }
             expect(host).toMatchObject({ ACM_BUILD_ID: ide.buildId, ACM_VERSION: ide.version });
-            expect(server.createSidecarHandler()).toEqual([expected, webview, text, overlay]);
-            expect(host.activate()).toEqual([expected, webview, text]);
+            expect(server.createSidecarHandler()).toEqual([expected, webview, text, overlay, staticCss, staticHtml, '']);
+            expect(host.activate()).toEqual([expected, webview, text, staticCss, staticHtml, '']);
             for (const [label, code] of [['app', sidecar], ['ide', extension]]) {
                 expect(code.endsWith(shared)).toBe(true);
                 expect(code.split('\nfunction __acmSharedUi(')).toHaveLength(2);
                 const payload = /Buffer\.from\("([^"]+)","base64"\)/.exec(code)![1];
                 const bytes = brotliDecompressSync(Buffer.from(payload, 'base64'));
                 expect(code).toContain(createHash('sha256').update(bytes).digest('hex'));
+                const encodedRows = bytes.toString().split('\x03')[2].split('\0');
+                expect(encodedRows.includes(staticCss)).toBe(false);
+                expect(encodedRows.includes(staticHtml)).toBe(false);
                 bytes[0] = bytes[0] === 97 ? 98 : 97;
                 const badTable = join(repoRoot, label + '-table.cjs');
                 writeFileSync(badTable, code.replace(payload, brotliCompressSync(bytes).toString('base64')));
@@ -298,6 +306,8 @@ describe('Production CJS and the shared palette renderer', () => {
                 expect(() => require(badTail)).toThrow(/Shared UI checksum mismatch/);
             }
 
+            expect((await buildAppSidecarBundle({ repoRoot })).buildId).toBe(app.buildId);
+            expect((await buildIdeBundle({ repoRoot })).buildId).toBe(ide.buildId);
             appendFileSync(resolver, '\nexport const extraPaletteFixture = "changed";');
             await expect(buildIdeBundle({ repoRoot })).rejects.toThrow(/Shared UI and generated WebView differ/);
             appendFileSync(cdp, '\nexport {palettePresets} from "../../core/palette-profile";');

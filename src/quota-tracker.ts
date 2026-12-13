@@ -126,6 +126,7 @@ const ACTIVE_KEY = 'quotaActiveTracking';
 const MAX_HISTORY_KEY = 'quotaMaxHistory';
 const ENABLED_KEY = 'quotaTrackingEnabled';
 const DEFAULT_MAX_HISTORY = 20;
+const IDLE_HEARTBEAT_PERSIST_INTERVAL_MS = 30 * 60_000;
 
 // ─── Tracking Strategy ───────────────────────────────────────────────────────
 // Usage detection:
@@ -148,6 +149,12 @@ function getUsableKnownWindowMs(knownWindowMs: number, currentTimeToResetMs: num
     return knownWindowMs;
 }
 
+function serializeSubstantiveActiveState(states: ReadonlyMap<string, ModelState>): string {
+    return JSON.stringify([...states.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([id, ms]) => [id, ms.state, ms.lastFraction, ms.lastResetTime, ms.baselineResetTime, ms.currentSession]));
+}
+
 // ─── QuotaTracker ─────────────────────────────────────────────────────────────
 
 export class QuotaTracker {
@@ -157,6 +164,12 @@ export class QuotaTracker {
     private enabled: boolean = true;
     private state: StateBucket;
     private _onQuotaReset?: (modelIds: string[], cutoffTime?: string) => void;
+    #savedHistory: string | undefined;
+    #savedMaxHistory: number | undefined;
+    #savedEnabled: boolean | undefined;
+    #savedActiveSub: string | undefined;
+    #savedActiveFull: string | undefined;
+    #lastPersistAt = 0;
 
     constructor(contextOrState: QuotaStateSource, state?: StateBucket) {
         this.state = state || ('globalState' in contextOrState ? contextOrState.globalState : contextOrState);
@@ -436,7 +449,7 @@ export class QuotaTracker {
             resetCutoffTimes.sort();
             this._onQuotaReset(resetModels, resetCutoffTimes[0]);
         }
-        this.persist();
+        this.persist(nowMs, false);
     }
 
     /** Get all currently tracking sessions (not yet archived). */
@@ -488,7 +501,10 @@ export class QuotaTracker {
     /** Enable or disable tracking. */
     setEnabled(val: boolean): void {
         this.enabled = val;
-        this.state.update(ENABLED_KEY, val);
+        if (this.#savedEnabled !== val) {
+            this.state.update(ENABLED_KEY, val);
+            this.#savedEnabled = val;
+        }
     }
 
     /** Archive active tracking sessions for a specific account whose quota has expired.
@@ -689,36 +705,62 @@ export class QuotaTracker {
         }
     }
 
-    private persist(): void {
-        this.state.update(STORAGE_KEY, this.history);
-        this.state.update(MAX_HISTORY_KEY, this.maxHistory);
-        this.state.update(ENABLED_KEY, this.enabled);
-
-        // Serialize active tracking state — ALL fields must be persisted
+    private buildActiveState(): Record<string, ModelState> {
         const activeState: Record<string, ModelState> = {};
-        for (const [modelId, ms] of this.modelStates.entries()) {
-            activeState[modelId] = {
-                state: ms.state,
-                lastFraction: ms.lastFraction,
-                last100Time: ms.last100Time,
-                lastResetTime: ms.lastResetTime,
-                currentSession: ms.currentSession,
-                baselineResetTime: ms.baselineResetTime,
-                idleSince: ms.idleSince,
-                knownWindowMs: ms.knownWindowMs,
+        for (const [id, ms] of this.modelStates.entries()) {
+            activeState[id] = {
+                state: ms.state, lastFraction: ms.lastFraction, last100Time: ms.last100Time,
+                lastResetTime: ms.lastResetTime, currentSession: ms.currentSession,
+                baselineResetTime: ms.baselineResetTime, idleSince: ms.idleSince, knownWindowMs: ms.knownWindowMs,
             };
         }
-        this.state.update(ACTIVE_KEY, activeState);
+        return activeState;
+    }
+
+    private persist(nowMs = Date.now(), force = true): void {
+        const historyJson = JSON.stringify(this.history);
+        const activeSubJson = serializeSubstantiveActiveState(this.modelStates);
+        if (!force
+            && historyJson === this.#savedHistory
+            && this.maxHistory === this.#savedMaxHistory
+            && this.enabled === this.#savedEnabled
+            && activeSubJson === this.#savedActiveSub
+            && this.#lastPersistAt > 0
+            && nowMs - this.#lastPersistAt < IDLE_HEARTBEAT_PERSIST_INTERVAL_MS) {
+            return;
+        }
+        const activeState = this.buildActiveState();
+        const activeFullJson = JSON.stringify(activeState);
+        if (historyJson !== this.#savedHistory) { this.state.update(STORAGE_KEY, this.history); }
+        if (this.maxHistory !== this.#savedMaxHistory) { this.state.update(MAX_HISTORY_KEY, this.maxHistory); }
+        if (this.enabled !== this.#savedEnabled) { this.state.update(ENABLED_KEY, this.enabled); }
+        if (activeFullJson !== this.#savedActiveFull) { this.state.update(ACTIVE_KEY, activeState); }
+        this.#savedHistory = historyJson;
+        this.#savedMaxHistory = this.maxHistory;
+        this.#savedEnabled = this.enabled;
+        this.#savedActiveFull = activeFullJson;
+        this.#savedActiveSub = activeSubJson;
+        this.#lastPersistAt = nowMs;
     }
 
     private restore(): void {
-        this.history = structuredClone(this.state.get<QuotaSession[]>(STORAGE_KEY, []));
-        this.maxHistory = this.state.get<number>(MAX_HISTORY_KEY, DEFAULT_MAX_HISTORY);
-        this.enabled = this.state.get<boolean>(ENABLED_KEY, true);
+        const rawHistory = this.state.get<QuotaSession[] | undefined>(STORAGE_KEY, undefined);
+        this.history = Array.isArray(rawHistory) ? structuredClone(rawHistory) : [];
+        this.#savedHistory = Array.isArray(rawHistory) ? JSON.stringify(this.history) : undefined;
+
+        const rawMax = this.state.get<number | undefined>(MAX_HISTORY_KEY, undefined);
+        const hasMax = typeof rawMax === 'number' && Number.isFinite(rawMax);
+        this.maxHistory = hasMax ? rawMax : DEFAULT_MAX_HISTORY;
+        this.#savedMaxHistory = hasMax ? this.maxHistory : undefined;
+
+        const rawEnabled = this.state.get<boolean | undefined>(ENABLED_KEY, undefined);
+        this.enabled = typeof rawEnabled === 'boolean' ? rawEnabled : true;
+        this.#savedEnabled = typeof rawEnabled === 'boolean' ? this.enabled : undefined;
 
         const activeState = this.state.get<Record<string, ModelState> | undefined>(ACTIVE_KEY, undefined);
-        if (activeState) {
-            const now = new Date().toISOString();
+        if (activeState && typeof activeState === 'object') {
+            const nowDate = new Date();
+            const now = nowDate.toISOString();
             for (const [modelId, saved] of Object.entries(activeState)) {
                 const ms = structuredClone(saved);
                 // Backfill fields added in later versions
@@ -736,9 +778,12 @@ export class QuotaTracker {
                 if (ms.currentSession && !ms.currentSession.cycleResetTime) {
                     ms.currentSession.cycleResetTime = ms.lastResetTime;
                 }
-                this.sanitizeModelState(modelId, ms, new Date());
+                this.sanitizeModelState(modelId, ms, nowDate);
                 this.modelStates.set(modelId, ms);
             }
+            this.#savedActiveSub = serializeSubstantiveActiveState(this.modelStates);
+            this.#savedActiveFull = JSON.stringify(this.buildActiveState());
+            this.#lastPersistAt = nowDate.getTime();
         }
     }
 }

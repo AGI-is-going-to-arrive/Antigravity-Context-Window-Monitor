@@ -8,9 +8,11 @@ Open **+** or **Plugins → Context Monitor** in the App, or press `Cmd+Alt+M` /
 
 ### Try a palette
 
-1. Search by number or name. Each of the **36 presets** has a light and a dark version. **35 Neon** is the default. Selecting a palette previews it in Settings. Check **Applied** for the current choice.
+Without saved preferences, App and IDE start with **02 Pop** on **Light**, even on a dark host. System high contrast temporarily overrides the selection.
+
+1. Search by number or name and select a palette to preview it. Each of the **36 presets** has a light and a dark version. Check **Applied** for the current choice.
 2. **Live preview** uses sample readings. Try **Warning** or **No data**. The inner ring shows context used. The outer ring shows quota used for **5 h** or **Weekly**, while the quota bars show how much is left. Use **Expand** to compare light and dark outside high contrast.
-3. Choose **Apply** to switch or **Cancel** to leave the applied palette in place. To go back to Neon, choose **Default 35 → Apply**. Your saved palettes stay in the list.
+3. Choose **Apply** to switch or **Cancel** to keep your current palette. **Default 02 → Apply** restores Pop without changing the theme or deleting saved palettes. For a white background, set **Theme → Light**. For Neon, search for **35** and choose **Apply**.
 
 Before switching languages, **Apply** any pending palette changes (**Save & apply** for edits) or choose **Cancel** to discard them.
 
@@ -44,9 +46,11 @@ App 从侧栏 **+** 或 **Plugins → Context Monitor** 打开面板。IDE 按 `
 
 ### 试选配色
 
-1. 按编号或名称搜索。**36 套内置方案各有浅、深两版**，默认 **35 霓虹**。点选后在设置页试色，当前使用哪套看“已应用”。
+没有已保存的偏好时，App 和 IDE 默认使用 **02 白底彩色**和**浅色**主题，即使宿主是深色也显示白底。系统高对比度会暂时覆盖所选外观。
+
+1. 按编号或名称搜索，点选即可预览。**36 套内置方案各有浅、深两版**，当前使用哪套看“已应用”。
 2. **实时预览**用的是样例读数。可切换“预警”或“暂无数据”。内环显示上下文已用量，外环显示 5 小时或每周配额的已用量，配额条显示剩余量。未启用高对比时，点**放大**对照浅深两版。
-3. 点**应用**切换，点**取消**保留已应用的方案。要恢复霓虹，点**默认 35 → 应用**，已保存的自定义方案仍会保留。
+3. 点**应用**切换，点**取消**保留已应用的方案。点**默认 02 → 应用**只恢复配色，不改变主题，也不删除自定义方案。要显示白底，请另选**主题 → 浅色**。喜欢霓虹可搜索 **35**，选中后点**应用**。
 
 切换语言前，若有未确认的配色修改，请先点**应用**（调色后为**保存并应用**），或点**取消**放弃修改。
 

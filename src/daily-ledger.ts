@@ -2461,6 +2461,36 @@ export class DailyLedger {
         return result;
     }
 
+    rebindRestoredAccount(ownerId: string, email: string): void {
+        if (!ownerId || !email || ownerId === email) { return; }
+        const maps = [this.#accounts, ...this.#lateDays.values()];
+        if (maps.some(accounts => accounts.has(ownerId) && accounts.has(email))) { return; }
+        for (const accounts of maps) {
+            const bucket = accounts.get(ownerId);
+            if (!bucket) { continue; }
+            accounts.delete(ownerId);
+            accounts.set(email, bucket);
+        }
+        const suffix = `|acct:${ownerId}`;
+        const rebindId = (id: string) => id.endsWith(suffix) ? id.slice(0, -ownerId.length) + email : id;
+        for (const { holder, calls, ids } of this.#allCallContainers()) {
+            if (holder.accountEmail !== ownerId) { continue; }
+            holder.accountEmail = email;
+            if (ids) { holder.recordedCallIds = ids.map(rebindId); }
+            for (const call of calls ?? []) {
+                if (call.account === ownerId) { call.account = email; }
+                call.callId = rebindId(call.callId);
+            }
+        }
+        for (const ids of [this.#allRecordedIds, this.#lateRecordedIds]) {
+            for (const id of ids) {
+                if (!id.endsWith(suffix)) { continue; }
+                ids.add(rebindId(id));
+                ids.delete(id);
+            }
+        }
+    }
+
     /** Get active (unsettled) data for all accounts */
     getTodayActive(): LedgerAccountBucket[] {
         return [...this.#accounts.values()].filter(b => b.totalCalls > 0);

@@ -24,7 +24,7 @@ import type { CtxInspectorDrawerData } from '../../webview-context-tab';
 import { mountPanelAppearance } from './panel-appearance';
 import { createPaletteBridge, patchPaletteSettings } from './palette-bridge';
 import { clearDisplayFilters, createDisplayPrivacyController, type DisplayPolicy, type DisplayPrivacyUpdate } from './display-privacy';
-import type { CurrencyInput } from '../../core/currency';
+import { CURRENCY_PRESETS, isCurrencyCode, isValidCustomFxRate, normalizeCurrencyCode, type CurrencyInput } from '../../core/currency';
 import { esc } from '../../webview-helpers';
 import { decodeRequestRows, type RequestLedgerRow, type RequestModelTariff, type RequestRowsIsland } from '../../webview-requests-tab';
 import { mountContextTabController, type ContextTabClientController } from './context-treemap';
@@ -65,6 +65,9 @@ interface RichTipData {
 }
 
 interface IncrementalUpdatePayload extends DisplayPrivacyUpdate {
+    displayCurrency?: unknown;
+    customFxCurrency?: unknown;
+    customFxRate?: unknown;
     paletteView?: unknown;
     tabs?: Record<string, unknown>;
     time?: string;
@@ -1682,6 +1685,59 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     const metricPending = new Map<string, MetricEdit>();
     const metricBridge = bridge && bridge.surface !== 'vscode' && typeof bridge.sendAction === 'function';
 
+    const fxSelect = () => byId('displayCurrencySelect') as HTMLSelectElement | null;
+    const fxInput = () => byId('customFxRateInput') as HTMLInputElement | null;
+    let currency = normalizeCurrencyCode(fxSelect()?.value);
+    let confirmedRate = fxInput()?.value || '';
+    let fxDraft: { currency: string; value: string } | undefined;
+    let fxPending = '';
+    let fxFailed = false;
+
+    function syncCurrencyControls(data?: { displayCurrency?: unknown; customFxRate?: unknown; customFxCurrency?: unknown }): void {
+        const select = fxSelect(), input = fxInput();
+        if (!select || !input) { return; }
+        if (isCurrencyCode(data?.displayCurrency)) {
+            const next = normalizeCurrencyCode(data.displayCurrency);
+            if (currency !== next) { confirmedRate = ''; }
+            currency = next;
+        }
+        if (data && Object.prototype.hasOwnProperty.call(data, 'customFxRate') && data.customFxRate !== undefined) {
+            confirmedRate = currency !== 'USD' && isValidCustomFxRate(data.customFxRate)
+                && (data.customFxCurrency === undefined || data.customFxCurrency === currency) ? String(data.customFxRate) : '';
+        }
+        const conflict = fxDraft && fxDraft.currency !== currency ? fxDraft.currency : '';
+        if (fxPending !== 'displayCurrency') { select.value = currency; }
+        select.disabled = !!fxPending;
+        input.readOnly = !!fxPending || !!conflict || currency === 'USD';
+        const raw = fxDraft?.value ?? confirmedRate;
+        if (input.value !== raw) { input.value = raw; }
+        input.dataset.customFxCurrency = fxDraft?.currency ?? (confirmedRate ? currency : '');
+        input.placeholder = String(CURRENCY_PRESETS[currency].defaultRatePerUsd);
+        const hint = conflict ? pickLocalizedText(`Switch back to ${conflict} to retry, or press Esc to discard.`,
+            `切回 ${conflict} 重试，或按 Esc 放弃草稿。`) : fxFailed ? (fxDraft ? pickLocalizedText(
+            'Not saved. Enter to retry, Esc to discard.', '未保存。Enter 重试，Esc 放弃。') : a11yStrings.settingsSaveFailed || 'Error') : '';
+        const feedback = byId('customFxRateFeedback');
+        if (feedback && (hint || feedback.getAttribute('role') === 'alert')) {
+            feedback.setAttribute('role', hint ? 'alert' : 'status');
+            feedback.style.color = hint ? 'var(--ed-danger-text)' : '';
+            flashFeedback(feedback.id, hint, 0);
+        }
+    }
+
+    function finishCurrency(key: string, ok: boolean): void {
+        if (!isMounted || fxPending !== key) { return; }
+        fxPending = '';
+        fxFailed = !ok || (key === 'displayCurrency' && !!fxDraft);
+        if (ok && key === 'customFxRate' && fxDraft?.currency === currency) {
+            if (!metricBridge) { confirmedRate = fxDraft.value; }
+            fxDraft = undefined;
+        }
+        syncCurrencyControls();
+        if (!fxDraft && ok) { flashFeedback('customFxRateFeedback', strings.savedText, 2000); }
+    }
+
+    syncCurrencyControls();
+
     // A host may acknowledge a preference before it publishes the corresponding
     // readings. Never relabel the capacity displayed by the current projection.
     function syncMetricControls(settings: Record<string, unknown>): void {
@@ -2613,6 +2669,12 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     addTrackedListener(document.body, 'input', e => {
         const input = e.target as HTMLInputElement;
         if (input.id === 'zoomRange') { applyZoom(Number(input.value)); }
+        if (input.id === 'customFxRateInput' && !input.readOnly) {
+            fxDraft = input.value === confirmedRate && !input.validity.badInput ? undefined : { currency, value: input.value };
+            fxFailed = false;
+            flashFeedback('customFxRateFeedback', '', 0);
+            syncCurrencyControls();
+        }
     });
 
     // ─── Settings: Status Bar Toggles ───
@@ -3250,6 +3312,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         if (msg.command === 'configSaved' || msg.command === 'configSaveFailed' || msg.command === 'settingsSaved') {
             const failed = msg.command === 'configSaveFailed' || msg.ok === false;
+            if (msg.key === 'displayCurrency' || msg.key === 'customFxRate') {
+                if (!metricBridge) { finishCurrency(msg.key, !failed); }
+                return;
+            }
             if (typeof msg.key === 'string' && metricKeys.includes(msg.key)) {
                 const edit = metricPending.get(msg.key);
                 if (!metricBridge && edit && (msg.value === undefined || msg.value === edit.value)) {
@@ -3265,7 +3331,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             } else if (!failed && typeof msg.showPanelHoverTooltips === 'boolean') {
                 applyHoverTipsPreference(msg.showPanelHoverTooltips);
             }
-            const fbGroups = 'polling:pollingInterval|quotaNotify:quotaNotificationThreshold|statePath:statePath|panelHint:panelShowTabScrollHint|appOverlays:appComposerRingEnabled,appTopBarEnabled,cdpOverlayFontSize,cdpOverlayHighContrast|languagePreference:languagePreference,showNativeHudBar,appShowNativeHudBar,ideShowNativeHudBar,nativeHudAutoHideOnOverview,showPanelHoverTooltips,themeMode,autoThemePair,a11yPatternOverlay,copyRegister|telemetryMetrics:showQuotaValue,contextPctBasis,speedMetricMode,quotaWindowMode,quotaDirectionMode|updates:autoCheckUpdates|orchPricingMode:orchestratorPricingMode|customFxRate:displayCurrency,customFxRate|subscription:subscriptionPlan,subscriptionMonthlyFee,subscriptionCurrency|calendarRetention:calendarRetentionDays|activityMaxRecentSteps:activityMaxRecentSteps|activityMaxArchives:activityMaxArchives';
+            const fbGroups = 'polling:pollingInterval|quotaNotify:quotaNotificationThreshold|statePath:statePath|panelHint:panelShowTabScrollHint|appOverlays:appComposerRingEnabled,appTopBarEnabled,cdpOverlayFontSize,cdpOverlayHighContrast|languagePreference:languagePreference,showNativeHudBar,appShowNativeHudBar,ideShowNativeHudBar,nativeHudAutoHideOnOverview,showPanelHoverTooltips,themeMode,autoThemePair,a11yPatternOverlay,copyRegister|telemetryMetrics:showQuotaValue,contextPctBasis,speedMetricMode,quotaWindowMode,quotaDirectionMode|updates:autoCheckUpdates|orchPricingMode:orchestratorPricingMode|subscription:subscriptionPlan,subscriptionMonthlyFee,subscriptionCurrency|calendarRetention:calendarRetentionDays|activityMaxRecentSteps:activityMaxRecentSteps|activityMaxArchives:activityMaxArchives';
             let fbId: string | undefined;
             if (typeof msg.key === 'string') {
                 if (msg.key.startsWith('statusBar.') || toggleKeys.includes(msg.key)) { fbId = 'languagePreferenceFeedback'; }
@@ -3345,6 +3411,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (msg.command === 'syncSettingsControls') {
             appearance.sync(msg);
             palette.sync(msg.paletteView);
+            syncCurrencyControls(msg);
             syncMetricControls(msg);
             for (const p of 'toggleContext:showContext,toggleQuota:showQuota,toggleCountdown:showResetCountdown,toggleAiCredits:showAiCredits,toggleSpeed:showSpeed,toggleCacheHit:showCacheHit,toggleSessionCost:showSessionCost,toggleModelInternalId:showModelInternalId,toggleAppComposerRing:appComposerRingEnabled,toggleAppTopBar:appTopBarEnabled,toggleNativeHudBar:showNativeHudBar,toggleAppNativeHudBar:appShowNativeHudBar,toggleIdeNativeHudBar:ideShowNativeHudBar,toggleNativeHudAutoHide:nativeHudAutoHideOnOverview,toggleCdpHighContrast:cdpOverlayHighContrast,toggleCdpOverlayHighContrast:cdpOverlayHighContrast,toggleAutoCheckUpdates:autoCheckUpdates,toggleShowQuotaValue:showQuotaValue'.split(',')) {
                 const [id, k] = p.split(':');
@@ -3366,7 +3433,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 if (cb) { cb.checked = splitHudBool; }
                 syncNativeHudVisibility();
             }
-            for (const p of 'languagePreferenceSelect:languagePreference,cdpOverlayFontSizeSelect:cdpOverlayFontSize,statusTooltipDensity:tooltipDensity,displayCurrencySelect:displayCurrency,subscriptionCurrencySelect:subscriptionCurrency,subscriptionPlanSelect:subscriptionPlan'.split(',')) {
+            for (const p of 'languagePreferenceSelect:languagePreference,cdpOverlayFontSizeSelect:cdpOverlayFontSize,statusTooltipDensity:tooltipDensity,subscriptionCurrencySelect:subscriptionCurrency,subscriptionPlanSelect:subscriptionPlan'.split(',')) {
                 const [id, k] = p.split(':');
                 if (typeof msg[k] === 'string') { const sEl = byId(id) as HTMLSelectElement | null; if (sEl) { sEl.value = msg[k] as string; } }
             }
@@ -3376,7 +3443,6 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             if (typeof msg.subscriptionPlan === 'string') { syncSubscriptionFeePlaceholder(msg.subscriptionPlan); }
             if (typeof msg.pollingInterval === 'number') { const el = byId('pollingInput') as HTMLInputElement | null; if (el) { el.value = String(msg.pollingInterval); } }
             if (typeof msg.quotaNotificationThreshold === 'number') { const el = byId('quotaNotifyInput') as HTMLInputElement | null; if (el) { el.value = String(msg.quotaNotificationThreshold); } }
-            if (Object.prototype.hasOwnProperty.call(msg, 'customFxRate')) { const el = byId('customFxRateInput') as HTMLInputElement | null; if (el) { el.value = (typeof msg.customFxRate === 'number' && isFinite(msg.customFxRate)) ? String(msg.customFxRate) : ''; } }
             if (Object.prototype.hasOwnProperty.call(msg, 'subscriptionMonthlyFee')) { const el = byId('subscriptionFeeInput') as HTMLInputElement | null; if (el) { el.value = (typeof msg.subscriptionMonthlyFee === 'number' && isFinite(msg.subscriptionMonthlyFee)) ? String(msg.subscriptionMonthlyFee) : ''; } }
             for (const p of 'calendarRetentionInput:calendarRetentionDays,activityMaxRecentStepsInput:activityMaxRecentSteps,activityMaxArchivesInput:activityMaxArchives'.split(',')) {
                 const [id, k] = p.split(':');
@@ -3492,6 +3558,27 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (key === 'languagePreference' && blockLanguageChange(el)) { return; }
         const fbId = el.getAttribute('data-feedback-id') || '';
         const inputEl = el as HTMLInputElement;
+        if (key === 'customFxRate' || key === 'displayCurrency') {
+            const rate = key === 'customFxRate';
+            if (fxPending || (rate && inputEl.readOnly)) { return; }
+            if (rate && inputEl.validity.badInput) { inputEl.reportValidity(); return; }
+            const value = rate ? (inputEl.value === '' ? null : inputEl.valueAsNumber) : inputEl.value;
+            if (rate) {
+                if (!fxDraft && inputEl.value === confirmedRate) { return; }
+                fxDraft = { currency: fxDraft?.currency ?? currency, value: inputEl.value };
+                if (fxDraft.currency !== currency || (value !== null && !isValidCustomFxRate(value))) {
+                    fxFailed = true;
+                    syncCurrencyControls();
+                    return;
+                }
+            }
+            fxPending = key;
+            fxFailed = false;
+            syncCurrencyControls();
+            sendBridgeOrPost({ command: 'setAppSetting', key, value, ...(rate ? { expectedCurrency: currency } : {}) },
+                result => finishCurrency(key, !!result?.ok && result.committed !== false), () => finishCurrency(key, false));
+            return;
+        }
         let value: unknown;
         if (inputEl.type === 'checkbox') {
             value = !!inputEl.checked;
@@ -3630,6 +3717,13 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     });
     addTrackedListener(document.body, 'keydown', (ev: Event) => {
         const e = ev as KeyboardEvent;
+        if (e.key === 'Escape' && e.target === fxInput() && !fxPending && fxDraft) {
+            e.preventDefault();
+            fxDraft = undefined;
+            fxFailed = false;
+            syncCurrencyControls();
+            return;
+        }
         if (e.key !== 'Enter') { return; }
         const target = e.target as HTMLElement | null;
         if (target && target.tagName === 'INPUT' && typeof target.getAttribute === 'function' && target.getAttribute('data-app-setting')) {
@@ -5054,6 +5148,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         const liveSettings = snap?.data?.appSettings ?? snap?.appSettings ?? snap?.data?.settings ?? snap?.settings;
         appearance.sync(liveSettings ?? msg);
         palette.sync(msg.paletteView ?? snap?.data?.paletteView ?? snap?.paletteView);
+        syncCurrencyControls(liveSettings ?? msg);
         if (!msg.tabs) {
             if (liveSettings) { syncMetricControls(liveSettings); }
             return;
@@ -5221,6 +5316,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const boundDetails = pane.querySelectorAll<HTMLDetailsElement>('details[id]');
             if (boundDetails.length) { saveDetails(boundDetails); }
             if (resolved.slotKey === 'settings') {
+                if (fxDraft && focusedId === 'customFxRateInput') { continue; }
                 // Keep the live draft on malformed updates. Never reparse or cache a rejected fragment.
                 if (key !== 'settings' || !patchPaletteSettings(pane, stageTab(tabHtml))) { continue; }
             } else {
@@ -5311,6 +5407,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         if (changedTabKeys.includes('settings')) {
             confirmedLanguage = (byId('languagePreferenceSelect') as HTMLSelectElement | null)?.value ?? confirmedLanguage;
+            syncCurrencyControls();
             appearance.syncControls();
             syncPaletteVisibility();
             applyHoverTipsPreference(areHoverTipsEnabled(), true);

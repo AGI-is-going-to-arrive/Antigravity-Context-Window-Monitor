@@ -1,10 +1,18 @@
-# Opt-In Zero-Patch CDP Overlays & Persistent Launchers (`v1.18.4`)
+# App overlays and the CDP launcher
 
-[简体中文](zh/cdp-overlays.md)
+[简体中文](zh/cdp-overlays.md) · [Home](../README.md)
 
-Core **Antigravity App** Sidecar views (`AUX_PANE` and `SIDEBAR`) and the **Native Panel Compact HUD** work natively with **zero CDP flags**. Desktop floating overlays (**Composer Context Ring** and **Top-Right 4-View Status Bar**) are strictly opt-in (both default `OFF`) and require **zero modification** of `app.asar`, `Info.plist`, `language_server`, or host binaries.
+In the **v2 candidate**, open **+** for the narrow panel (`AUX_PANE`) or **Plugins → Context Monitor** for the wide panel (`SIDEBAR`). Both panels and their native status strip (HUD) work without CDP. The two optional overlays appear in the **App workspace**, not inside the panel.
 
-## 1. 1-Click Zero-Patch Persistent Launchers (Auto-Update Proof)
+In **Settings → Overlays & CDP**, choose **Show a ring beside the input** or **Show the window bar and quota panel**, or both. Both are off by default. They require a local debugging port that other local programs may also access. No host binaries are modified.
+
+## The panel works but the overlays are missing
+
+1. Check the two switches and read the message above **Recheck CDP**. **CDP Inactive** alone does not identify the cause. **Installed** refers to the launcher, not the running App.
+2. If no main window was found, open a workspace with a chat input, let it load and click **Recheck CDP**. This retries the selected overlays, not the ordinary panel refresh. It does not change switches, create a launcher or restart the App.
+3. If the App started without CDP or the message says the previous connection is stale, reloading the plugin with **Off → On** cannot change how the App started. Save your work, quit the App yourself (`Cmd+Q` on macOS) and reopen it with the existing **Antigravity (CDP)** launcher. No need to recreate it. Once the workspace loads, recheck and look for the controls you enabled. Never force-quit an active chat.
+
+## Create, locate or remove a launcher
 
 Create or remove the persistent launcher from **Settings → Overlays & CDP** (**Create Persistent Launcher** / **Reveal in Finder / Explorer / Folder** / **Remove Launcher**) or via CLI:
 
@@ -20,7 +28,7 @@ node scripts/install-app-plugin.mjs --print-cdp-guide
 | **Windows** | OneDrive-aware Desktop & Start Menu direct `.lnk` shortcuts + `CDP`-badged `.ico` | Points directly to `Antigravity.exe --remote-debugging-port=0` with `WindowStyle=1` (native Pin to Taskbar, zero CMD flash); automatically cleans up legacy `launch-antigravity-cdp.cmd`. |
 | **Linux** | `~/.local/share/applications/antigravity-cdp.desktop` + `~/.local/bin/antigravity-cdp` + `~/.local/share/icons/hicolor/scalable/apps/antigravity-cdp.svg` | Detects running standard, Snap, and AppImage Antigravity processes while excluding helpers/IDE, shows a non-killing conflict notice (`zenity` → `kdialog` → `notify-send` → `stderr`), sets `StartupWMClass=Antigravity`, escapes Freedesktop `Exec=`, and runs best-effort `update-desktop-database`. |
 
-## 2. Manual Terminal Relaunch (Zero Binary Patching)
+## Manual launch and recheck
 
 Always **quit Antigravity App completely first** (never kill an active session from an AI agent):
 - **macOS (`Cmd+Q`, wait ~5s for background `language_server` teardown):**
@@ -41,19 +49,24 @@ Always **quit Antigravity App completely first** (never kill an active session f
   ```
 Then open **Settings → Overlays & CDP** and click **Recheck CDP**.
 
-## 3. v1.18.x Overlay UX, Implied Quota Caps & Stability Upgrades
+## Read and compare the overlays
 
-- **Unified Observation Parity (D9):** Both the Composer Context Ring and Top-Right Status Bar render from the exact same `PublishedMonitorObservation` as Overview and Native HUD (matching `subjectCascadeId`, `dataRevision`, denominator basis, overflow text, and Swarm member summary inside the Context popover).
-- **Passive Implied Quota Cap Readouts (`v1.18.4`):** Keeps the compact 4-pill Top-Bar layout intact by default (D4), appending ` · ~$…` on the `Quota` pill only when `antigravityContextMonitor.showQuotaValue` is enabled. Inside the `Quota`, `Total`, and Composer Ring popovers, displays `5h` and `7d` implied API-equivalent remaining/cap values (`Est. Quota Cap` / `估算等效配额`), provenance and baseline comparison badges, and workload-mix shift notes strictly via Trusted-Types-safe `textContent`.
-- **Split-Pane Focus Preservation (`?focused=` / `%2B`):** Explicitly parses `?focused=` and encoded `%2B` split-pane parameters via a single unified `isInsideUnfocusedPane` helper, and guards overlay trigger `mousedown` with `e.preventDefault()` so clicking pills or rings never steals focus from the active chat composer.
-- **Zero Streaming Reflow Churn:** Narrows `MutationObserver` scope to skip streaming assistant message body mutations; uses `250ms` hover-intent before opening popovers and `350ms` sibling grace for instant cross-pill switching across the 4 TopBar views (`Quota`, `Context`, `Speed`, `Total`).
-- **Layout, Accessibility & Presets:** Top Layer popovers (`popover="manual"`) escape host stacking contexts; inline Windows WCO `computeWcoInsetPx(false) === 0` avoids blank gaps; adds `compact` / `normal` / `large` font-size presets (`cdpOverlayFontSize`), high-contrast palette toggle (`cdpOverlayHighContrast`), localized `aria-label` attributes, and honest `0%` / `—` rendering (never mislabeling unknown readings as `Healthy`).
-- **Full 18-Alias `openPanel` Routing:** Clicking **Open Panel** routes seamlessly across the six main tabs (`overview`, `gm`, `sessions`, `calendar`, `models`, `settings`), the About utility (`about`), and all historical aliases (`gmdata`, `gm-data`, `activity`, `chats`, `chat-history`, `usage`, `cost`, `pricing`, `profile`, `account`, `accounts`).
+Click the **ring** beside the chat input for usage details. In the **top-right bar**, click the speed reading or open **Quota → Speed**. In a narrow window use **··· (More telemetry) → Speed**. Clicks still work with hover tips off. The panel HUD’s **Speed** button opens **Requests**, not the floating Speed view.
 
-## 4. Multi-Window Security & Dock Self-Heal (`src/app/cdp-injector.ts`)
+Compare the same chat or Swarm member after the same refresh. Check the model and whether context is measured against the compaction limit or the native window. A confirmed empty chat can show `0%`; `—` means no reading is available.
 
-- **Positive Hub Identification:** Requires positive host/browser-session/Hub matching rather than attaching to arbitrary loopback tabs. Explicit `--remote-debugging-port=<N>` takes precedence over stale `DevToolsActivePort` files; Sidecar/DevTools targets are explicitly excluded.
-- **Per-Target Origin-Bound Grants:** Each attached Hub window receives an isolated, Origin-bound, minimal-capability `X-Monitor-Token` credential (`POST /api/overlay/action`, `16 KB` body limit, command allowlist: `openPanel`, `refresh`, `togglePause`, `focusConversation`). Credentials are immediately revoked on target navigation, detach, toggle-off, or restart.
-- **Pure Trusted-Types Shadow DOM:** Zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Every overlay bundle carries a content-hash `CDP_OVERLAY_BUILD_ID` for automatic hot-swap on rebuilds.
-- **2.5s `no_hub_target` Dock Self-Heal:** When all macOS Antigravity windows are closed (keeping the app resident in the Dock) and a new window is reopened, the injector uses a fast `2.5s` recovery backoff (`DEFAULT_FAST_RECOVER_BACKOFF_MS`) so overlays reattach smoothly without manual intervention.
-- **Zero-Probe Off State:** While both overlay toggles are `OFF`, the Sidecar performs zero CDP port scans, zero OS process probes, and zero WebSocket connections.
+| Reading | What to compare |
+| --- | --- |
+| Speed | **Latest call** is one sample. **Chat weighted** and **Avg** use total output divided by total time across valid samples. Decode uses streaming time; end-to-end also includes time to first token (TTFT). **Waiting for first token** and **Short sample** are not zero speed. |
+| Cache | **Recent Cache Hit** normally describes the first model call of the latest turn. Below 10% counts as **Cold**. The average and HUD use the share of prompt tokens read from cache across measured calls in this chat. A cold start can coexist with a high average. If cache reads were not reported, the first call can still show `0%`; that alone does not prove a miss. |
+| Quota | The bar follows your chosen window and direction. The outer ring shows **used** for the window with the least remaining across pools. **5-hour remaining** and **weekly used** need not add up to 100%. Optional dollar figures are estimates, not bills. |
+
+For large Swarms, the overlays prioritize the current model, context, speed, TTFT, cache, usage, cost and active/total counts over member names and pool details. **Summary only** means details were omitted, not that activity stopped. Check **Quotas** for pool details and **Requests** for individual calls.
+
+Use **Settings → Appearance & Language → [Palette](magpie-upgrade-v2/PALETTES.md#english) → Apply** to change colors. The default is **02 Pop** on **Light** unless you saved a preference. Theme is separate. **Overlays & CDP** controls size and high contrast.
+
+## Multiple windows and connection limits
+
+The monitor checks that a window belongs to the current Antigravity Hub session before connecting. It excludes Sidecar and DevTools windows and prefers an explicit launch port over stale launch information. Each window has separate, origin-bound permission to open the panel, refresh, pause or resume updates, and sync chat focus. Navigation, disconnection, disabling overlays or restarting revokes that permission. The overlays use Trusted Types-compatible Shadow DOM and a content hash identifies each build.
+
+If the App stays in the macOS Dock with all windows closed, the monitor retries about every 2.5 seconds while waiting for a workspace window. With both switches off, the overlays stop checking for the host and making CDP connections. See [Telemetry and pricing](telemetry-and-pricing.md).

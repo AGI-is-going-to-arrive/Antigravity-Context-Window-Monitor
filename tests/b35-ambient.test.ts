@@ -256,18 +256,19 @@ describe('B35 ambient readings and bounds', () => {
     it.each(['light', 'dark'] as const)('uses the %s data colors and mirrors time independently of usage', themeMode => {
         const c = MONITOR_COLORS[themeMode];
         const rows = { width: 102, primary: { remainingPct: 84, elapsedPct: 55 }, secondary: { remainingPct: 37, elapsedPct: 60 } };
-        const svg = buildStatusBarHoverSvgs({ usedTokens: 42, limitTokens: 100, width: 102 }, rows, { themeMode });
+        const options = { themeMode, paletteView: { base: 'neon', activeId: 'neon', rev: 1, light: {}, dark: {} } };
+        const svg = buildStatusBarHoverSvgs({ usedTokens: 42, limitTokens: 100, width: 102 }, rows, options);
         expect(svg.context.svgXml).toContain(`M1 1h42v8H1z" fill="${c.meter}`);
         expect(svg.quota.svgXml).toContain(`M1 1h84v4H1z" fill="${c.short}`);
         expect(svg.quota.svgXml).toContain(`M1 11h37v4H1z" fill="${c.week}`);
         expect(svg.quota.svgXml).toContain('M46 0v6M41 10v6');
-        const used = buildPrimaryQuotaBarSvg({ ...rows, directionMode: 'used' }, { themeMode }).svgXml;
+        const used = buildPrimaryQuotaBarSvg({ ...rows, directionMode: 'used' }, options).svgXml;
         expect(used).toContain('M1 1h16v4');
         expect(used).toContain('M1 11h63v4');
         expect(used).toContain('M56 0v6M61 10v6');
         expect(svg.quota.hasTimeMark).toBe(true);
         expect(buildPrimaryQuotaBarSvg({ primary: { remainingPct: 84 } }).hasTimeMark).toBe(false);
-        const alerts = buildPrimaryQuotaBarSvg({ primary: { remainingPct: 35 }, secondary: { remainingPct: 15 } }, { themeMode }).svgXml;
+        const alerts = buildPrimaryQuotaBarSvg({ primary: { remainingPct: 35 }, secondary: { remainingPct: 15 } }, options).svgXml;
         expect(alerts).toContain(c.warning);
         expect(alerts).toContain(c.critical);
         for (const css of [getComposerOverlayCss(), getTopBarOverlayCss()]) {

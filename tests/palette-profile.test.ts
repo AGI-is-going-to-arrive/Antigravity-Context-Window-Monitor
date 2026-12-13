@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
     defaultPaletteProfile, exportPaletteFile, mutatePalette, normalizePaletteView, paletteEditableRoles,
-    palettePresets, paletteRawColors, paletteView, parsePaletteFile, parsePaletteProfile,
+    palettePresets, paletteRawColors, paletteView, parsePaletteFile, parsePaletteProfile, parsePaletteView,
     type PaletteItem, type PaletteProfile, type PaletteRole,
 } from '../src/core/palette-profile';
 
@@ -17,7 +17,7 @@ const item: PaletteItem = { id: 'u-12345678', ...draft };
 const file = { v: 1, ...draft };
 const json = JSON.stringify(file);
 const initial = defaultPaletteProfile();
-const view = { rev: 0, activeId: 'neon', base: 'neon', light: {}, dark: {} };
+const view = { rev: 0, activeId: 'pop', base: 'pop', light: {}, dark: {} };
 
 it('matches the numbered catalogue and both calibrated 36 × 31 originals, before display correction', () => {
     // SHA-256 of the ordered UTF-8 JSON arrays from the approved B catalogue (2026-12-13).
@@ -108,12 +108,15 @@ describe('single palette transfer', () => {
 });
 
 describe('palette library and active view', () => {
-    it('defaults to B35 and drops invalid or over-scoped views in full', () => {
-        expect(initial).toEqual({ v: 1, rev: 0, activeId: 'neon', items: [] });
+    it('defaults to 02 Pop and drops invalid or over-scoped views in full', () => {
+        expect(initial).toEqual({ v: 1, rev: 0, activeId: 'pop', items: [] });
+        expect(palettePresets[1]).toMatchObject({ id: 'pop', no: 2, name: '白底彩色' });
         expect(paletteView(initial)).toEqual(view);
+        expect(parsePaletteView(view)).toEqual(view);
         for (const value of [null, undefined, [], {}, initial, { ...view, base: 'missing' },
             { ...view, activeId: 'silver' }, { ...view, light: item.light }, { ...view, activeId: item.id, name: item.name },
             { ...view, activeId: item.id, dark: { c2: '#BAD' } }]) {
+            expect(parsePaletteView(value)).toBeUndefined();
             expect(normalizePaletteView(value)).toEqual(view);
         }
         for (const rev of [-1, 0.1, NaN, Infinity, '0', Number.MAX_SAFE_INTEGER + 1]) {
@@ -157,7 +160,7 @@ describe('palette library and active view', () => {
         expect(paletteView(switched)).toEqual({ ...view, rev: 5, activeId: 'silver', base: 'silver' });
         expect(mutatePalette(switched, { op: 'delete', id: item.id })).toEqual({ ...initial, rev: 6, activeId: 'silver' });
         expect(active).toEqual({ v: 1, rev: 2, activeId: item.id, items: [item] });
-        expect(saved).toEqual({ v: 1, rev: 1, activeId: 'neon', items: [item] });
+        expect(saved).toEqual({ v: 1, rev: 1, activeId: 'pop', items: [item] });
     });
 
     it('rejects prototype chains, hidden data, getters and sparse lists without invoking user code', () => {

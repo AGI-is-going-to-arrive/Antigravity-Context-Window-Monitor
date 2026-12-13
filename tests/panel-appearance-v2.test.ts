@@ -13,7 +13,8 @@ import {
 import { activate, deactivate, flushDurableState, getSharedAppSettings, syncFromDurableStateIfChanged } from '../src/extension';
 import { getCopyRegister, getLanguage, setCopyRegisterInMemory, setLanguageInMemory, type Language } from '../src/i18n-core';
 import { showMonitorPanel } from '../src/webview-panel';
-import { buildSettingsContent } from '../src/webview-settings-tab';
+import { buildSettingsContent, normalizeMonitorDocumentSettings } from '../src/webview-settings-tab';
+import { resolveEffectiveThemeId } from '../src/webview-editorial-styles';
 import { bindSystemThemeMediaListeners } from '../src/client/browser/drawer-shell';
 import { mountPanelAppearance } from '../src/client/browser/panel-appearance';
 import { buildPublishedMonitorObservation } from '../src/core/context-display';
@@ -23,7 +24,7 @@ import { buildMonitorDocumentHtml, buildMonitorTabsPayload, buildNativeHudHtml }
 import { MiniElement } from './helpers/rich-tip-contract';
 
 const plain: PanelAppearanceSettings = {
-    themeMode: 'auto', autoThemePair: 'light-dark', a11yPatternOverlay: false, copyRegister: 'plain',
+    themeMode: 'light', autoThemePair: 'light-dark', a11yPatternOverlay: false, copyRegister: 'plain',
 };
 const custom: PanelAppearanceSettings = {
     themeMode: 'ink', autoThemePair: 'paper-ink', a11yPatternOverlay: true, copyRegister: 'technical',
@@ -66,6 +67,33 @@ afterEach(async () => {
 });
 
 describe('Shared panel appearance', () => {
+    it.each(['app-sidecar', 'ide'] as const)('renders 02 Pop on white before scripts run on %s', surface => {
+        const html = buildMonitorDocumentHtml({ surface });
+        for (const tag of ['html', 'body']) {
+            expect(html).toMatch(new RegExp(`<${tag} [^>]*data-acm-theme="light"[^>]*data-theme-mode="light"`));
+        }
+        expect(html).toMatch(/id="themeModeSelect"[^>]*>[^<]*(?:<option[^>]*>[^<]*<\/option>)*<option value="light" selected/);
+        expect(html).toMatch(/id="autoThemePairField" hidden/);
+        const paint = html.match(/<style id="acm-palette" data-view="([^"]+)">([\s\S]*?)<\/style>/)!;
+        expect(JSON.parse(paint[1].replaceAll('&quot;', '"'))).toEqual({ activeId: 'pop', base: 'pop', rev: 0, light: {}, dark: {} });
+        expect(paint[2]).toContain('--ed-meter: #0090B5;');
+    });
+
+    it.each([undefined, 'light', 'auto', 'dark', 'paper', 'ink'])('mounts %s on a dark host without saving or losing the selected mode', mode => {
+        const body = new MiniElement('body');
+        body.setAttribute('data-acm-theme', 'light');
+        body.setAttribute('data-acm-host-theme', 'dark');
+        if (mode) { body.setAttribute('data-theme-mode', mode); }
+        const doc = { body, getElementById: () => null, querySelectorAll: () => [] };
+        vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) });
+        const send = vi.fn();
+        const ctrl = mountPanelAppearance({ doc: doc as unknown as Document, onFailed: vi.fn(), onChartChange: vi.fn(), send });
+        expect(ctrl.settings.themeMode).toBe(mode ?? 'light');
+        expect(ctrl.effectiveTheme).toBe(mode === 'auto' ? 'dark' : mode ?? 'light');
+        expect(send).not.toHaveBeenCalled();
+        ctrl.dispose();
+    });
+
     it('keeps a settings-only document, its controls and its incremental views on one register and palette', () => {
         setLanguageInMemory('en');
         setCopyRegisterInMemory('technical');
@@ -193,6 +221,9 @@ describe('Shared panel appearance', () => {
     it('uses the same defaults for old storage and the IDE schema, and validates portable values', () => {
         const props = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).contributes.configuration.properties;
         expect(panelAppearanceSettings(normalizeAppSettings({}))).toEqual(plain);
+        expect(resolveEffectiveThemeId({ prefersDark: true })).toBe('light');
+        expect(resolveEffectiveThemeId({ hostHighContrast: 'hc-dark' })).toBe('hc-dark');
+        expect(normalizeMonitorDocumentSettings({}).themeMode).toBe('light');
         for (const key of PANEL_APPEARANCE_KEYS) {
             const prop = props['antigravityContextMonitor.' + key];
             expect(prop.default).toBe(plain[key]);
@@ -235,10 +266,55 @@ describe('Shared panel appearance', () => {
         expect(JSON.parse(readFileSync(statePath, 'utf8')).global.v2StorageMeta.epoch).toBe(2);
     });
 
+    it('checks rate edits and clears against the currency under the shared publication lock', async () => {
+        const writer = new DurableState(statePath, { debounceMs: 0 });
+        const peer = new DurableState(statePath, { debounceMs: 0 });
+        try {
+            await writer.patchAppSettings({ displayCurrency: 'CAD' });
+            await peer.patchAppSettings({ displayCurrency: 'JPY', customFxRate: 151, showQuotaValue: true });
+            expect(writer.getAppSettings().displayCurrency).toBe('CAD');
+            for (const rate of [1.4, null]) {
+                expect(await writer.applyCustomFxRate('CAD', rate)).toMatchObject({ committed: false, errorCode: 'EFXCONFLICT' });
+            }
+            expect(peer.reloadIfChanged()).toBe(false);
+            const other = writer.patchAppSettingsWithReceipt({ copyRegister: 'technical' });
+            expect((await writer.applyCustomFxRate('JPY', 153)).committed).toBe(true);
+            expect((await other).receipt.committed).toBe(true);
+            expect(peer.reloadIfChanged()).toBe(true);
+            expect(peer.getAppSettings()).toMatchObject({
+                displayCurrency: 'JPY', customFxCurrency: 'JPY', customFxRate: 153, copyRegister: 'technical', showQuotaValue: true,
+            });
+        } finally { writer.dispose(); peer.dispose(); }
+    });
+
+    it('rejects a stale sidebar rate after an AUX switch and supports retry, clear and legacy messages', async () => {
+        app = openApp();
+        const set = (key: string, value: unknown, expectedCurrency?: unknown) => app!.handleAction({
+            command: 'setAppSetting', key, value, expectedCurrency, viewMode: key === 'displayCurrency' ? 'aux' : 'sidebar',
+        });
+        expect((await set('displayCurrency', 'CAD')).ok).toBe(true);
+        expect((await set('customFxRate', 1.38)).ok).toBe(true);
+        expect((await set('displayCurrency', 'JPY')).ok).toBe(true);
+        const prior = { displayCurrency: 'JPY', customFxRate: null, customFxCurrency: null };
+        const stale = await set('customFxRate', 1.4, 'CAD');
+        expect(stale).toMatchObject({ ok: false, statusCode: 409, snapshot: { data: { appSettings: prior } } });
+        expect(stale.messages).toContainEqual(expect.objectContaining({ command: 'configSaveFailed', key: 'customFxRate' }));
+        expect(stale.messages).toContainEqual(expect.objectContaining({ command: 'syncSettingsControls', ...prior }));
+        expect(await set('customFxRate', 1.4, 'invalid')).toMatchObject({ ok: false, statusCode: 400 });
+        expect(app.getDurableState().getAppSettings()).toMatchObject(prior);
+        const saved = { displayCurrency: 'JPY', customFxRate: 148, customFxCurrency: 'JPY' };
+        expect(await set('customFxRate', 148, 'JPY')).toMatchObject({ ok: true, snapshot: { data: { appSettings: saved } } });
+        expect(await set('customFxRate', null, 'CAD')).toMatchObject({ ok: false, statusCode: 409 });
+        expect(app.getDurableState().getAppSettings()).toMatchObject(saved);
+        expect((await set('customFxRate', null, 'JPY')).ok).toBe(true);
+        expect(app.getDurableState().getAppSettings()).toMatchObject(prior);
+    });
+
     it('invalidates cached App snapshots, rejects a bad batch atomically, and survives reopen on both entrypoints', async () => {
         app = openApp();
         const before = await app.getSnapshot(query);
-        const invalid = await app.handleAction({ command: 'updateSettings', settings: { themeMode: 'light', a11yPatternOverlay: 'false' } });
+        expect(app.buildOverlayPayload()).toMatchObject({ effectiveTheme: 'light' });
+        const invalid = await app.handleAction({ command: 'updateSettings', settings: { themeMode: 'dark', a11yPatternOverlay: 'false' } });
         expect(invalid).toMatchObject({ ok: false, statusCode: 400 });
         expect(app.getAppSettings()).toMatchObject(plain);
         const update = await app.handleAction({ command: 'updateSettings', settings: custom });

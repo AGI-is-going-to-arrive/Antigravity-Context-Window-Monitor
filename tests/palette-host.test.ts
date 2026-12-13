@@ -152,7 +152,7 @@ describe('palette editor host boundaries', () => {
             expect(response.json()).toEqual({ ok: false, result: { ...reply, error: 'invalid' } });
         }
         expect((await post({ ...side, ...read })).json()).toEqual({
-            ok: true, result: { ...reply, profile: { v: 1, rev: 0, activeId: 'neon', items: [] } },
+            ok: true, result: { ...reply, profile: { v: 1, rev: 0, activeId: 'pop', items: [] } },
         });
     });
 
@@ -160,6 +160,10 @@ describe('palette editor host boundaries', () => {
         const { post, snapshot, connect } = await appRoutes();
         const aux = await connect('aux');
         const ide = idePanel();
+        expect((await snapshot(aux)).json().snapshot).toMatchObject({ data: {
+            appSettings: { themeMode: 'light' },
+            paletteView: { rev: 0, activeId: 'pop', base: 'pop', light: {}, dark: {} },
+        } });
         const saved = await post({ ...aux, ...write });
         expect(saved.status).toBe(200);
         expect(saved.json()).toEqual({ ok: true, result: { ...reply, profile: committed } });

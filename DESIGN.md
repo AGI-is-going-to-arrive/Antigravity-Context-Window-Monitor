@@ -1,6 +1,6 @@
 ---
 name: Antigravity Context Window Monitor
-description: Layout B, Neon 35 for Light and Dark, Paper and Ink, high contrast and optional chart patterns. Local CJK and Latin type, tabular numerals, Plain and Technical wording.
+description: Layout B, 02 Pop on Light by default, Dark, Paper and Ink, high contrast and optional chart patterns. Local CJK and Latin type, tabular numerals, Plain and Technical wording.
 colors:
   sanrok-paper-canvas: "#EDEAE4"
   sanrok-paper-surface: "#EAE7E0"
@@ -191,7 +191,7 @@ components:
 
 **v2.0 candidate design targets.** Use the [current usage and acceptance guide](docs/magpie-upgrade-v2/USAGE-REDESIGN.md) with the rendered App Sidecar and IDE Webview. The old Magpie 0.1.5853 plan and static prototypes predate the 0.1.6250 observations. The colors and dimensions below are design targets. Record verification separately.
 
-**Layout B · Neon 35 (霓虹).** In the IDE Webview and App Sidecar, lead with the answer to the current question. Pair the largest figure with its unit, subject and time range or limit. Use space and thin rules to divide related rows. Keep the most useful detail one click, tap or key activation away. Let tables, settings and diagnostics expand in place. The seven tabs and three non-modal drawers keep their existing routes.
+**Layout B · 02 Pop (白底彩色).** In the IDE Webview and App Sidecar, lead with the answer to the current question. Pair the largest figure with its unit, subject and time range or limit. Use space and thin rules to divide related rows. Keep the most useful detail one click, tap or key activation away. Let tables, settings and diagnostics expand in place. The seven tabs and three non-modal drawers keep their existing routes.
 
 This is an **Operate-mode** instrument. Keep status, scope and recovery visible without hover. Separate a confirmed zero, no matches, pending verification and an unavailable reading. Show the next useful action beside the explanation. Preserve selectable text, accessible names and focus in the narrow pane.
 
@@ -204,7 +204,7 @@ This is an **Operate-mode** instrument. Keep status, scope and recovery visible 
 
 **Key Characteristics:**
 - Studio-neutral 4-tier surface hierarchy (`Canvas → Surface → Well → Floating Overlay`) harmonizing cleanly with VS Code / Antigravity Light, Dark, and High-Contrast chrome.
-- Use lime for the main reading and actions, pink for normal context use, cyan for five hours and green for the week. Label each series. Pair alerts with words or symbols.
+- Use the active palette’s reading, action, context and quota roles. Label each series, even when the colors match. Pair alerts with words or symbols.
 - Zero-Songti CJK/Latin font engineering with structured bilingual subordination that preserves exact DOM `textContent` and accessibility names.
 - Tactile, brisk micro-interactions (`150–240ms`), universal keyboard focus rings, strict `prefers-reduced-motion` support, and zero horizontal overflow from `320px` to `1440px`.
 
@@ -212,7 +212,7 @@ This is an **Operate-mode** instrument. Keep status, scope and recovery visible 
 
 ## Colors
 
-[`MONITOR_COLORS.light` and `.dark`](src/core/monitor-colors.ts) define the standard pair. **Neon 35** is the design reference for these two themes. The [theme adapter](src/webview-editorial-styles.ts) maps the same values into the panel and the host palette. Use roles even where two values match.
+The [palette catalogue](src/core/palette-profile.ts) defaults to **02 Pop**. In Light it uses white (`#FFFFFF`), dark readings (`#191A1C`), cyan context and five-hour quota (`#0090B5`), pink weekly quota (`#D93380`) and gold trend columns (`#B17B00`). The [resolver](src/core/palette-resolver.ts) applies the selected palette over the calibrated **35 Neon** base. The `neon-*` tokens and tables below document that base, not the first-run selection. Use roles even where two values match.
 
 ### Primary (Interactive Accent)
 
@@ -476,7 +476,7 @@ Because `src/webview-panel.ts` injects base `getStyles()`, per-tab styles, and f
 2. Strip hardcoded dark/light `rgba(255,255,255,...)`, `rgba(0,0,0,...)`, `#ea580c`, `#fb923c`, and `backdrop-filter: blur(...)` overrides wherever `--ed-*` tokens apply.
 3. Preserve all existing interactive IDs, `data-*` attributes, and ARIA attributes relied upon by `webview-script.ts` and `tests/installed-ide-ui.cjs`.
 4. **Harness & Copy Alignment Notes (from QA/Audit):**
-   - Compare the effective page and content colors to the Light and Dark values above. Check fixed themes against opposing host classes, Paper and Ink, both high-contrast modes and transitions with patterns enabled.
+   - Compare the effective colors with the selected palette, including 02 Pop on first use. Check fixed themes against opposing host classes, Paper and Ink, both high-contrast modes and transitions with patterns enabled.
    - Check accessible names on steppers, status and duration labels, calendar empty states, weekdays and About text in English, Chinese and bilingual mode. Keep `tBi()` separators out of the individual translations.
 
 ---
@@ -514,7 +514,7 @@ Use `src/core/tab-routes.ts` for routes. Keep `gm`, `calendar` and `models` as a
 - **Quota windows.** Label the direction and reset for each window separately. The tick tracks time left or elapsed in the same direction as the quota bar. Preserve model differences. Keep model specs, estimate basis and cycle history accessible and account details masked by default. **Check latest quota** uses `agy usage` where available. A check updates readings only. Show sample and reset limitations beside forecasts. Keep pool estimates separate from API prices, credits and subscription charges.
 
 #### 7. Settings (`settings` — `src/webview-settings-tab.ts`) & Topbar `ⓘ About` (`about` — `src/webview-about-tab.ts`)
-- **Settings.** Keep Version & Updates first. **Appearance & Language** defaults to Follow Antigravity (Light / Dark), with Paper / Ink as an alternate pair and four fixed choices. High contrast overrides temporarily. Keep patterns and terminology independent. With hover cards off, explicit `?` help remains keyboard accessible. Keep opt-in Overlays & CDP, pricing, telemetry, path-checked Global Rules and backup controls separate.
+- **Settings.** Keep Version & Updates first. **Appearance & Language** defaults to Light and 02 Pop unless saved preferences exist. **Default 02** previews Pop; **Apply** confirms the palette without changing the theme. Follow Antigravity remains optional. High contrast overrides temporarily. Keep patterns and terminology independent. With hover cards off, explicit `?` help remains keyboard accessible. Keep opt-in Overlays & CDP, pricing, telemetry, path-checked Global Rules and backup controls separate.
 - **Topbar `ⓘ About`:** 7-tab IA directory, 1-sentence `AGENTS.md` prompt, supported host badges, objective Antigravity ToS Clause 6 & technical boundaries, and community credits.
 
 ---

@@ -1114,9 +1114,10 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
                 platform: 'win32',
                 realpathNativeFn: effectiveOpts.realpathNativeFn,
             });
-            const stageSuffix = `.acm-stage-${process.pid}-${Date.now()}`;
-            const stagedDesktopLnk = `${resolved.winDesktopLnkPath}${stageSuffix}`;
-            const stagedStartMenuLnk = `${resolved.winStartMenuLnkPath}${stageSuffix}`;
+            const stageName = `${CDP_LAUNCHER_DISPLAY_NAME}.acm-stage-${process.pid}-${Date.now()}.lnk`;
+            const stagePath = (destination: string) => joinTargetPath('win32', dirnameTargetPath('win32', destination), stageName);
+            const stagedDesktopLnk = stagePath(resolved.winDesktopLnkPath);
+            const stagedStartMenuLnk = stagePath(resolved.winStartMenuLnkPath);
 
             const cleanupStagedLnks = () => {
                 for (const staged of [stagedDesktopLnk, stagedStartMenuLnk]) {

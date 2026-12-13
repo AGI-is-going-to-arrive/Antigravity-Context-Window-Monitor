@@ -577,9 +577,11 @@ let lastSwarmTopology: SwarmTopologySnapshot | null = null;
 const missingCascadeAbsenceCounts = new Map<string, number>();
 const confirmedDeletedCascadeIds = new Set<string>();
 const cascadeCompactionBoundaries = new Map<string, GMCompactionBoundary>();
+const QUOTA_RUNWAY_IDLE_HEARTBEAT_MS = 15 * 60_000;
 let quotaRunwayTracker = new QuotaRunwayTracker();
 let lastRunwayPersistMs = 0;
 let runwayStateDirty = false;
+let lastPersistedRunwaySig: string | null = null;
 let lastWeeklyQuotaRunways: Record<string, WeeklyQuotaRunwayEstimate> = {};
 const promptCacheTtlTracker = new PromptCacheTtlTracker();
 let lastRecordedCacheTtlCallKey = '';
@@ -1549,6 +1551,7 @@ export async function setSharedOrchestratorPricingMode(
 export async function updateSharedAppSetting(
     key: string,
     value: unknown,
+    expectedCurrency?: unknown,
 ): Promise<{ ok: boolean; normalizedKey: string; committed?: boolean; receipt?: DurableStateCommitReceipt; error?: string }> {
     const cleanKey = key.trim();
     const patch: Partial<AppSettings> = {};
@@ -1731,6 +1734,12 @@ export async function updateSharedAppSetting(
             const validated = validateCustomFxRate(value);
             if (!validated.ok) {
                 return { ok: false, normalizedKey: cleanKey, error: validated.error };
+            }
+            if (expectedCurrency !== undefined) {
+                syncFromDurableStateIfChanged(false);
+                if (expectedCurrency !== sharedAppSettings.displayCurrency) {
+                    return { ok: false, normalizedKey, committed: false, error: tBi('Currency changed.', '币种已更改。') };
+                }
             }
             const bound = bindCustomFxRate(sharedAppSettings.displayCurrency, validated.value);
             patch.customFxRate = bound.customFxRate;
@@ -1957,7 +1966,9 @@ export async function updateSharedAppSetting(
 
     let commitReceipt: DurableStateCommitReceipt = makeMemoryCommittedReceipt();
     if (durableState) {
-        const write = durableState.patchAppSettingsWithReceipt(patch);
+        const write = cleanKey === 'customFxRate' && expectedCurrency !== undefined
+            ? durableState.applyCustomFxRate(expectedCurrency, patch.customFxRate ?? null).then(receipt => ({ receipt }))
+            : durableState.patchAppSettingsWithReceipt(patch);
         // Stage the compatibility keys in the same publication. A delayed
         // receipt must not rewrite a newer language selected in another panel.
         const languageWrites: Promise<DurableStateCommitReceipt>[] = [];
@@ -1975,6 +1986,10 @@ export async function updateSharedAppSetting(
         }
         const flushReceipt = await durableState.flush();
         commitReceipt = [writeRes.receipt, ...receipts].find(receipt => !receipt.committed) ?? flushReceipt;
+        if (commitReceipt.errorCode === 'EFXCONFLICT') {
+            syncFromDurableStateIfChanged(false);
+            return { ok: false, normalizedKey, committed: false, error: tBi('Currency changed.', '币种已更改。') };
+        }
         if (!commitReceipt.committed) {
             log(`[DurableState] Failed to commit setting '${normalizedKey}': ${commitReceipt.status}`);
             return {
@@ -1986,6 +2001,9 @@ export async function updateSharedAppSetting(
             };
         }
         acceptCommittedSettings();
+        if (cleanKey === 'customFxRate' && expectedCurrency !== undefined) {
+            vscodeMirrorValue = sharedAppSettings.customFxRate;
+        }
     } else {
         sharedAppSettings = { ...sharedAppSettings, ...patch };
     }
@@ -2271,7 +2289,10 @@ function clearActiveContextTelemetry(): void {
 /** Pin a specific conversation ID or pass null/empty to return to Follow Active. */
 export function selectPinnedConversation(cascadeId: string | null): void {
     const normalized = typeof cascadeId === 'string' && cascadeId.trim() ? cascadeId.trim() : null;
-    windowSelectionState = clearInspect(windowSelectionState);
+    const cleared = clearInspect(windowSelectionState);
+    windowSelectionState = normalized !== pinnedConversationId && cleared === windowSelectionState
+        ? { ...cleared, selectionRevision: cleared.selectionRevision + 1 }
+        : cleared;
     pinnedConversationId = normalized;
     if (normalized) {
         trackedCascadeId = normalized;
@@ -2654,11 +2675,24 @@ function mergeDiskQuotaRunwaysIntoIdeTracker(): void {
     }
 }
 
+function runwaySubstantiveSig(s: SerializedQuotaRunwayState): string {
+    const pools = Object.entries(s.pools ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, p]) => {
+        const l = p.samples.at(-1);
+        return [k, p.samples.length, l?.remainingFraction ?? null, l?.resetTimeMs ?? null, p.lastResetTimeMs ?? null, p.recoveredAtMs ?? null];
+    });
+    const weekly = Object.entries(s.weeklyBuckets ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, w]) => {
+        const b = w.buckets.at(-1);
+        return [k, w.key, w.lastFraction ?? null, w.lastResetTimeMs ?? null, w.offlineGapCount, w.fractionalResetCount, w.buckets.length,
+            b ? [b.hourEpoch, b.localDateKey, b.utcOffsetMin, b.startFraction, b.endFraction, b.burnFraction, b.hasUserActivity, b.activeMs, b.surfaces] : null];
+    });
+    return JSON.stringify([pools, weekly]);
+}
+
 function persistIdeQuotaRunwaysIfDue(nowMs = Date.now(), forcePersist = false): void {
     if (!durableFileGlobalState || !runwayStateDirty) { return; }
-    if (!forcePersist && lastRunwayPersistMs > 0 && (nowMs - lastRunwayPersistMs) < 30_000) {
-        return;
-    }
+    const sig = runwaySubstantiveSig(quotaRunwayTracker.serialize());
+    const minMs = lastPersistedRunwaySig === null || sig !== lastPersistedRunwaySig ? 30_000 : QUOTA_RUNWAY_IDLE_HEARTBEAT_MS;
+    if (!forcePersist && lastRunwayPersistMs > 0 && (nowMs - lastRunwayPersistMs) < minMs) { return; }
     durableState?.reloadIfChanged();
     mergeDiskQuotaRunwaysIntoIdeTracker();
     const serialized = quotaRunwayTracker.serialize();
@@ -2666,6 +2700,7 @@ function persistIdeQuotaRunwaysIfDue(nowMs = Date.now(), forcePersist = false): 
     if (serialized.weeklyBuckets && Object.keys(serialized.weeklyBuckets).length > 0) {
         void durableFileGlobalState.update('quotaRunwayWeeklyBuckets', serialized.weeklyBuckets);
     }
+    lastPersistedRunwaySig = runwaySubstantiveSig(serialized);
     lastRunwayPersistMs = nowMs;
     runwayStateDirty = false;
 }
@@ -4449,6 +4484,24 @@ export function setAccountBillingDay(email: string, day: number): boolean {
  */
 function handleAccountSwitchIfNeeded(newEmail: string): boolean {
     if (!newEmail) { return false; }
+    const ownerId = currentAccountEmail !== newEmail ? durableState.restoredAccountId(newEmail) : null;
+    if (ownerId) {
+        gmTracker.rebindRestoredAccount(ownerId, newEmail);
+        dailyLedger.rebindRestoredAccount(ownerId, newEmail);
+        const snapshot = accountSnapshots.get(ownerId);
+        if (snapshot && !accountSnapshots.has(newEmail)) {
+            accountSnapshots.delete(ownerId);
+            accountSnapshots.set(newEmail, { ...snapshot, email: newEmail });
+        }
+        if (Object.hasOwn(billingDaysMap, ownerId) && !Object.hasOwn(billingDaysMap, newEmail)) {
+            billingDaysMap[newEmail] = billingDaysMap[ownerId];
+            delete billingDaysMap[ownerId];
+        }
+        if (currentAccountEmail === ownerId) {
+            currentAccountEmail = newEmail;
+            applyDisplayPrefs();
+        }
+    }
     if (currentAccountEmail && currentAccountEmail !== newEmail) {
         invalidateLiveModelMetadata();
         currentUsage = null;
@@ -4737,6 +4790,9 @@ export function activate(context: vscode.ExtensionContext): void {
     windowId = `ide:${randomUUID()}`;
     pollCadence = new IdePollCadence();
     loggedCatalog = loggedPlan = undefined;
+    lastPersistedRunwaySig = null;
+    lastRunwayPersistMs = 0;
+    runwayStateDirty = false;
     swarmRegistryScopeKey = '';
     ensureSwarmRegistryForWorkspaces(initialWorkspaceUris);
     const customStatePath = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH?.trim() || undefined;
@@ -5387,6 +5443,9 @@ export async function deactivate(): Promise<void> {
     }
     cachedUserInfo = null;
     cachedModelConfigs = [];
+    lastPersistedRunwaySig = null;
+    lastRunwayPersistMs = 0;
+    runwayStateDirty = false;
     currentAccountEmail = '';
     isIdeAccountSwitchInProgress = false;
     inFlightIdeAgyLaunchMeta = null;
@@ -5699,7 +5758,9 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
     const signal = abortController.signal;
     let pollEpoch = backendEpoch;
     const boundWorkspace = durableFileWorkspaceState;
-    const stale = () => disposed || signal.aborted || !monitorStore.isCurrent(scope) || backendEpoch !== pollEpoch;
+    let selectedRevision: number | undefined;
+    const stale = () => disposed || signal.aborted || !monitorStore.isCurrent(scope) || backendEpoch !== pollEpoch
+        || (selectedRevision !== undefined && windowSelectionState.selectionRevision !== selectedRevision);
     const invalidateBackend = () => { invalidateLiveModelMetadata(); pollEpoch = backendEpoch; };
     const refreshStatus = async (ls: LSInfo, label: string) => {
         if (!pollCadence.claimStatus(getLsAuthority(ls), vscode.window.state?.focused !== false, performance.now())) { return; }
@@ -6108,6 +6169,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         log(`Selected: (${diagnosticAliasMap.aliasConversation(activeTrajectory.cascadeId)}) reason=${selectionReason} status=${activeTrajectory.status}`);
 
         // 5. Get context usage for selected trajectory
+        selectedRevision = windowSelectionState.selectionRevision;
         const persistedUsage = monitorStore.getSnapshot(activeTrajectory.cascadeId);
         const activeReadAge = Date.now() - lastActiveUsageReadAt;
         const recheckActive = isManualRefresh || !lastContextBreakdownKey || activeReadAge < 0 || activeReadAge >= ACTIVE_TELEMETRY_RECHECK_MS;
@@ -6161,8 +6223,8 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
 
         // ── Pre-enhance with cached GM data to prevent step→GM flickering ──
         let gmEnhancedPre = false;
-        if (lastGMSummary && trackedCascadeId) {
-            gmEnhancedPre = applyGMContextToUsage(currentUsage, getLatestGMContextUsed(lastGMSummary, trackedCascadeId));
+        if (lastGMSummary && currentUsage.cascadeId) {
+            gmEnhancedPre = applyGMContextToUsage(currentUsage, getLatestGMContextUsed(lastGMSummary, currentUsage.cascadeId));
         }
 
         if (!branchChanged && !currentUsage.compressionDetected) {
@@ -6528,8 +6590,8 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                 if (lastGMSummary) {
                     timelineChanged = activityTracker.injectGMData(lastGMSummary);
 
-                    if (currentUsage && trackedCascadeId) {
-                        const gmCtx = getLatestGMContextUsed(lastGMSummary, trackedCascadeId);
+                    if (currentUsage?.cascadeId) {
+                        const gmCtx = getLatestGMContextUsed(lastGMSummary, currentUsage.cascadeId);
                         const oldUsed = currentUsage.contextUsed;
                         if (applyGMContextToUsage(currentUsage, gmCtx)) {
                             gmEnhancedStatusBar = true;

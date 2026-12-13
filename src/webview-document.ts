@@ -2359,7 +2359,7 @@ export interface InlineWidgetPreviewOptions {
  * Quotas Calm/Alert, 5-Stage Waterfall, and Ambient Ring/HUD/IDE Hover/Pure-Stdin CLI).
  */
 export function buildInlineWidgetPreviewHtml(options: InlineWidgetPreviewOptions = {}): string {
-    const theme: EffectiveThemeId = options.theme ?? 'paper';
+    const theme: EffectiveThemeId = options.theme ?? 'light';
     const usePatterns = Boolean(options.a11yPatternOverlay) || theme === 'paper' || theme === 'ink';
     const reg: CopyRegister = options.copyRegister ?? getCopyRegister();
     const masked = Boolean(options.privacyMasked);

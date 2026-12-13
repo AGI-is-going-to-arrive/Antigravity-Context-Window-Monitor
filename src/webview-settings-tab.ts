@@ -216,7 +216,7 @@ export const DEFAULT_MONITOR_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     activityMaxArchives: 20,
     showQuotaValue: false,
     showPanelHoverTooltips: true,
-    themeMode: 'auto',
+    themeMode: 'light',
     autoThemePair: 'light-dark',
     a11yPatternOverlay: false,
     copyRegister: 'plain',
@@ -346,9 +346,8 @@ export function normalizeMonitorDocumentSettings(
         ...(src.composerRingSize === 'compact' || src.composerRingSize === 'normal' || src.composerRingSize === 'large' || src.composerRingSize === 'xlarge'
             ? { composerRingSize: src.composerRingSize }
             : {}),
-        ...(src.themeMode === 'auto' || src.themeMode === 'paper' || src.themeMode === 'ink' || src.themeMode === 'light' || src.themeMode === 'dark'
-            ? { themeMode: src.themeMode }
-            : {}),
+        themeMode: src.themeMode === 'auto' || src.themeMode === 'paper' || src.themeMode === 'ink' || src.themeMode === 'light' || src.themeMode === 'dark'
+            ? src.themeMode : DEFAULT_MONITOR_DOCUMENT_SETTINGS.themeMode,
         ...(src.autoThemePair === 'paper-ink' || src.autoThemePair === 'light-dark'
             ? { autoThemePair: src.autoThemePair }
             : {}),
@@ -419,7 +418,7 @@ function readOptionalVsCodeSettings(): Partial<MonitorDocumentSettings> {
             maxArchives: cfg.get<number>('activity.maxArchives', 20),
             lockToMainAgent: cfg.get<boolean>('lockToMainAgent', false),
             showPanelHoverTooltips: cfg.get<boolean>('showPanelHoverTooltips', true),
-            themeMode: cfg.get('themeMode', 'auto'),
+            themeMode: cfg.get('themeMode', DEFAULT_MONITOR_DOCUMENT_SETTINGS.themeMode),
             autoThemePair: cfg.get('autoThemePair', 'light-dark'),
             a11yPatternOverlay: cfg.get('a11yPatternOverlay', false),
             copyRegister: cfg.get('copyRegister', 'plain'),
@@ -915,7 +914,7 @@ export function buildSettingsContent(
     );
     const cdpOverlayFontSize = resolved.cdpOverlayFontSize ?? 'normal';
     const composerRingSize: ComposerRingSizePreset = resolved.composerRingSize ?? 'normal';
-    const themeMode = resolved.themeMode ?? 'auto';
+    const themeMode = resolved.themeMode ?? DEFAULT_MONITOR_DOCUMENT_SETTINGS.themeMode!;
     const autoThemePair = resolved.autoThemePair ?? 'light-dark';
     const a11yPatternOverlay = Boolean(resolved.a11yPatternOverlay);
     const copyRegister = resolved.copyRegister ?? 'plain';

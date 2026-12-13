@@ -303,13 +303,13 @@ export async function runV2DashboardE2e(temp, runId) {
             // the panel's delegated handler and before the next animation frame.
             flow('themes_and_drawers', check => {
                 const palette = {
-                    paper: ['rgb(237, 234, 228)', 'light', '#3B566B'],
-                    ink: ['rgb(31, 40, 41)', 'dark', '#86ACC4'],
-                    light: ['rgb(255, 255, 255)', 'light', '#E51986'],
-                    dark: ['rgb(20, 21, 22)', 'dark', '#FF72BC'],
+                    paper: ['rgb(237, 234, 228)', 'light', '#007594'],
+                    ink: ['rgb(31, 40, 41)', 'dark', '#31CEFF'],
+                    light: ['rgb(255, 255, 255)', 'light', '#007B9B'],
+                    dark: ['rgb(20, 21, 22)', 'dark', '#31CEFF'],
                 };
-                const initialScheme = evaluate('getComputedStyle(document.body).colorScheme');
-                const sequence = initialScheme === 'dark' ? ['paper', 'ink', 'light', 'dark'] : ['ink', 'paper', 'dark', 'light'];
+                const hostScheme = evaluate(`matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'`);
+                const sequence = ['ink', 'paper', 'dark', 'light'];
                 const byTheme = Object.fromEntries(sequence.map(name => [name, []]));
                 const measure = () => page(() => {
                     window.themeAtChange = null;
@@ -366,7 +366,7 @@ export async function runV2DashboardE2e(temp, runId) {
                         document.querySelector('#toggleA11yPatternOverlay').checked,
                         document.querySelector('#autoThemePairSelect').getBoundingClientRect().width > 0,
                         getComputedStyle(document.body).colorScheme];
-                }), [true, true, false, true, initialScheme], '12 distinct SVG patterns, actual toggle off and return to Auto');
+                }), [true, true, false, true, hostScheme], '12 distinct SVG patterns, actual toggle off and switch to Auto');
 
                 // Test the actual hit target, including when the fixture's unbound shield is disabled.
                 const hit = selector => page(sel => {

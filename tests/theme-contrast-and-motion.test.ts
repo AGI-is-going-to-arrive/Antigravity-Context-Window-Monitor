@@ -16,6 +16,7 @@ import {
     type SanrokTokenPalette,
 } from '../src/webview-editorial-styles';
 import { buildInlineWidgetPreviewHtml } from '../src/webview-document';
+import { paletteCss } from '../src/core/palette-resolver';
 import { getStyles } from '../src/webview-styles';
 import { getRequestsTabStyles } from '../src/webview-requests-styles';
 import { buildRequestsChartSvg } from '../src/webview-requests-tab';
@@ -396,7 +397,10 @@ describe('SANROKstudio 8-State + D08 HC Design System, D09 12 SVG Patterns & Fou
         expect(editorialCss).toContain('min-height: 24px;');
         expect(editorialCss).not.toContain('#acm-inline-root');
         expect(inlineCss).toContain(':where(#acm-inline-root)');
-        expect(buildInlineWidgetPreviewHtml().split(`<style>${inlineCss}</style>`)).toHaveLength(2);
+        const inlinePreview = buildInlineWidgetPreviewHtml();
+        const popCss = paletteCss({ base: 'pop', light: {}, dark: {} }, true);
+        expect(inlinePreview).toContain('id="acm-inline-root" data-acm-theme="light"');
+        expect(inlinePreview.split(`<style>${inlineCss}${popCss}</style>`)).toHaveLength(2);
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('Noto Sans CJK SC');
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('WenQuanYi Micro Hei');
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('Droid Sans Fallback');

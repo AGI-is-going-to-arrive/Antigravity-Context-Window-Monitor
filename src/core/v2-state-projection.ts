@@ -569,7 +569,7 @@ function transformLedgerAccountMap(accountsObj: ProjectionRecord, mapOwner: (own
     return out;
 }
 
-function transformDailyLedgerAccounts(ledgerObj: ProjectionRecord, mapOwner: (owner: string) => string): ProjectionRecord {
+export function transformDailyLedgerAccounts(ledgerObj: ProjectionRecord, mapOwner: (owner: string) => string): ProjectionRecord {
     if (ledgerObj.version !== 1) { return projectionFailure(); }
     const out: ProjectionRecord = { ...ledgerObj, version: 1 };
     if (ledgerObj.accounts !== undefined) { out.accounts = transformLedgerAccountMap(record(ledgerObj.accounts), mapOwner); }

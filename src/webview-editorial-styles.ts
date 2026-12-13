@@ -28,9 +28,9 @@ export function resolveEffectiveThemeId(options: ResolveEffectiveThemeOptions): 
     if (options.hostHighContrast === 'hc-dark' || options.hostHighContrast === 'hc-light') {
         return options.hostHighContrast;
     }
-    const mode = options.themeMode ?? 'auto';
-    if (mode === 'paper' || mode === 'ink' || mode === 'light' || mode === 'dark') {
-        return mode;
+    const mode = options.themeMode;
+    if (mode !== 'auto') {
+        return mode === 'paper' || mode === 'ink' || mode === 'dark' ? mode : 'light';
     }
     const pair = options.autoThemePair ?? 'light-dark';
     const dark = options.prefersDark === true;

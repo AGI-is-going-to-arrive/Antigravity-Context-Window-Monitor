@@ -41,7 +41,7 @@ afterEach(async () => {
     rmSync(dir, { recursive: true, force: true });
 });
 
-const empty = { v: 1, rev: 0, activeId: 'neon', items: [] };
+const empty = { v: 1, rev: 0, activeId: 'pop', items: [] };
 function item(n = 1): PaletteItem {
     return {
         id: 'u-' + String(n).padStart(8, '0'), name: 'Canary ' + n, base: 'neon',
@@ -53,6 +53,20 @@ const first = { v: 1, rev: 1, activeId: item().id, items: [item()] };
 const second = { ...first, activeId: item(2).id, rev: 2, items: [item(), item(2)] };
 
 describe('palette commits in the shared App and IDE state file', () => {
+    it('preserves explicit Neon and Follow across settings writes and a restart', async () => {
+        const app = open();
+        expect(app.getAppSettings().themeMode).toBe('light');
+        expect(app.getPaletteProfile()).toEqual(empty);
+        await app.patchAppSettings({ themeMode: 'auto', autoThemePair: 'paper-ink' });
+        const saved = { ...empty, activeId: 'neon', rev: 1 };
+        expect(await app.applyPaletteMutation(0, { op: 'apply', id: 'neon' })).toEqual({ profile: saved });
+        const ide = open();
+        await ide.patchAppSettings({ displayCurrency: 'CAD' });
+        const reopened = open();
+        expect(reopened.getPaletteProfile()).toEqual(saved);
+        expect(reopened.getAppSettings()).toMatchObject({ themeMode: 'auto', autoThemePair: 'paper-ink' });
+    });
+
     it('migrates legacy settings with a fixture request, keeping the library out of history and rollback', async () => {
         const call = parseGMEntry({ executionId: 'fixture-run', stepIndices: [1], chatModel: {
             model: 'gemini-4-carbon', usage: { inputTokens: 19, outputTokens: 11 },

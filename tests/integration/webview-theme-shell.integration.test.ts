@@ -22,9 +22,10 @@ const chrome = [
 ].find((path): path is string => Boolean(path && existsSync(path)));
 
 function fixture(): string {
+    const pop = { base: 'pop', light: {}, dark: {} };
     const themes = ['paper', 'ink', 'light', 'dark', 'hc-light', 'hc-dark'] as const;
     const expected = Object.fromEntries(themes.map(theme => [
-        theme, [false, true].map(cb => paletteToCssVariablesMap(resolveThemeTokenPalette(theme, cb))),
+        theme, [false, true].map(cb => paletteToCssVariablesMap(resolveThemeTokenPalette(theme, cb, pop))),
     ]));
     const shell = buildMonitorShellHtml({
         extras: { surface: 'ide' },
@@ -55,6 +56,10 @@ function fixture(): string {
             const css = getComputedStyle(body);
             const attr = body.dataset;
             const root = document.documentElement;
+            body.className = 'vscode-dark';
+            check(attr.themeMode === 'light' && root.dataset.themeMode === 'light', 'expected fixed Light');
+            check(css.backgroundColor === 'rgb(255, 255, 255)' && css.getPropertyValue('--ed-meter').trim() === '#0090B5',
+                'expected white Pop before client initialization on a dark host');
             root.dataset.polaritySwitching = '1';
             root.style.setProperty('--background', '#123456');
             root.style.setProperty('--foreground', '#654321');

@@ -547,7 +547,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
     function formatPct(pct: unknown): string {
         if (typeof pct !== 'number' || !Number.isFinite(pct)) { return '—'; }
-        return Math.round(pct) + '%';
+        return pct.toFixed(1).replace(/\.0$/, '') + '%';
     }
 
     function formatUsd(usd: unknown, preformatted?: string): string {
@@ -644,6 +644,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 : (tcState === 'cold' ? bi(lang, 'Cold', '冷启动') : '—'));
         if (band) {
             badgeEl.setAttribute('data-empirical-band', band);
+        } else {
+            badgeEl.removeAttribute?.('data-empirical-band');
         }
         const tip = getTurnCacheTooltip(lang, tcState);
         badgeEl.setAttribute('tabindex', '0');
@@ -718,10 +720,13 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             const html = document.documentElement;
             const body = document.body;
             const cls = ((html && html.className) || '') + ' ' + ((body && body.className) || '');
+            const kind = (html && html.getAttribute('data-vscode-theme-kind'))
+                || (body && body.getAttribute('data-vscode-theme-kind'));
+            if (/\b(?:vscode-high-contrast-light|hc-light)\b/i.test(kind || cls)) { return 'light'; }
+            if (/\b(?:vscode-high-contrast|hc-dark)\b/i.test(kind || cls)) { return 'dark'; }
             const dataTheme = (html && html.getAttribute('data-theme'))
                 || (body && body.getAttribute('data-theme'))
-                || (html && html.getAttribute('data-vscode-theme-kind'))
-                || (body && body.getAttribute('data-vscode-theme-kind'))
+                || kind
                 || (html && html.getAttribute('data-agy-theme'))
                 || (body && body.getAttribute('data-agy-theme'))
                 || '';
@@ -780,11 +785,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const explicitTop = payload ? payload.effectiveTheme : undefined;
         const explicitRaw = explicitV2 || explicitTop || (payload ? payload.theme : undefined) || '';
         const norm = String(explicitRaw).trim().toLowerCase();
-        if (highContrast || norm === 'hc-dark' || norm === 'hc-light') {
-            if (norm === 'hc-light' || norm === 'light' || norm === 'paper') { return 'hc-light'; }
-            if (norm === 'hc-dark' || norm === 'dark' || norm === 'ink') { return 'hc-dark'; }
-            return basePolarity === 'light' ? 'hc-light' : 'hc-dark';
-        }
+        if (norm === 'hc-dark' || norm === 'hc-light') { return norm; }
+        if (highContrast) { return basePolarity === 'light' ? 'hc-light' : 'hc-dark'; }
         if (norm === 'paper' || norm === 'ink' || norm === 'light' || norm === 'dark') {
             return norm;
         }
@@ -835,7 +837,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 || (html && html.getAttribute('data-contrast'))
                 || (body && body.getAttribute('data-contrast'))
                 || '';
-            if (/\b(?:vscode-high-contrast|vscode-high-contrast-light|high-contrast)\b/i.test(cls + ' ' + kind)) {
+            if (/\b(?:vscode-high-contrast|high-contrast|hc-light|hc-dark)\b/i.test(cls + ' ' + kind)) {
                 return true;
             }
             if (typeof window.matchMedia === 'function') {
@@ -2328,10 +2330,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     }
 
     function syncThemes(): void {
-        const rawTheme = state.payload ? state.payload.theme : undefined;
-        const detectedPolarity = detectHostTheme(rawTheme === 'light' || rawTheme === 'dark' ? rawTheme : undefined);
         const fontSize = resolveFontSizePreset(state.payload);
         const highContrast = detectHostHighContrast(state.payload);
+        const detectedPolarity = detectHostTheme(highContrast ? undefined : state.payload?.theme);
         const nextEffective = resolveEffectiveOverlayTheme(state.payload, detectedPolarity, highContrast);
         const nextBasePolarity: 'light' | 'dark' = isDarkPolarityThemeId(nextEffective) ? 'dark' : 'light';
         const prevEffective = state.effectiveTheme;
@@ -3145,11 +3146,17 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         };
     }
 
-    function resolveSpeedMode(p: CdpOverlayRuntimePayload): { mode: 'decode' | 'e2e'; explicit: boolean } {
-        const raw = (p as CdpOverlayD9Payload).speedMode || p.speedMetricMode;
-        if (raw === 'e2e') { return { mode: 'e2e', explicit: true }; }
-        if (raw === 'decode') { return { mode: 'decode', explicit: true }; }
-        return { mode: 'decode', explicit: false };
+    function resolveSpeed(payload: CdpOverlayRuntimePayload, lang: string) {
+        const { displaySpeedTps, speedSampleScope } = payload as CdpOverlayD9Payload;
+        const mode = (payload.speedMode || payload.speedMetricMode) === 'e2e' ? 'e2e' : 'decode';
+        const reading = typeof displaySpeedTps === 'number' && Number.isFinite(displaySpeedTps) && displaySpeedTps > 0
+            ? displaySpeedTps : payload.outputSpeedTps;
+        const tps = speedSampleScope !== 'none' && !payload.isWaitingTtft
+            && typeof reading === 'number' && Number.isFinite(reading) && reading > 0 ? reading : null;
+        const scope = tps === null || payload.isShortSample ? ''
+            : speedSampleScope === 'latest_call' ? bi(lang, 'Latest call', '最近一次调用')
+                : speedSampleScope === 'conversation_weighted' ? bi(lang, 'Chat weighted', '会话加权') : '';
+        return { mode, tps, scope };
     }
 
     function resolveCompactionIndicator(
@@ -3218,6 +3225,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return { state: 'idle', label: '', cls: 'acm-pill-badge acm-compact-badge', tip: '', count: 0 };
     }
 
+    function v2SwarmCount(payload: CdpOverlayRuntimePayload): string {
+        const workers = payload.v2?.swarmWorkers;
+        const omitted = payload.v2?.omittedWorkerCount || 0;
+        if (!Array.isArray(workers) || (!workers.length && !omitted)) { return ''; }
+        const total = payload.swarmSummary?.totalCount ?? workers.length + omitted;
+        const active = payload.swarmSummary?.activeCount ?? (omitted > 0 ? '—' : workers.filter(worker => worker?.state === 'working').length);
+        return active + '/' + total;
+    }
+
     function renderV2SwarmWorkersInto(
         container: HTMLElement,
         payload: CdpOverlayRuntimePayload,
@@ -3227,24 +3243,18 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         staleNoticeEl: HTMLElement | null,
     ): boolean {
         const v2 = payload.v2;
-        if (!v2 || !Array.isArray(v2.swarmWorkers) || (v2.swarmWorkers.length === 0 && (v2.omittedWorkerCount || 0) <= 0)) {
-            return false;
-        }
+        const count = v2SwarmCount(payload);
+        if (!v2 || !count) { return false; }
         clearChildren(container);
         const workers = v2.swarmWorkers;
         const omitted = typeof v2.omittedWorkerCount === 'number' && v2.omittedWorkerCount > 0 ? Math.round(v2.omittedWorkerCount) : 0;
-        const totalCount = workers.length + omitted;
-        let activeCount = 0;
-        for (let i = 0; i < workers.length; i++) {
-            if (workers[i] && workers[i].state === 'working') { activeCount += 1; }
-        }
 
         const head = el('div', 'acm-swarm-head');
         head.appendChild(el('div', source === 'topbar' ? 'acm-qp-section-title' : 'acm-section-label', bi(lang, 'Swarm Members', '多智能体成员')));
         head.appendChild(el(
             'span',
             'acm-pill-badge is-accent acm-num',
-            activeCount + '/' + totalCount + ' ' + bi(lang, 'active', '活跃'),
+            count + ' ' + bi(lang, 'active', '活跃'),
         ));
         container.appendChild(head);
 
@@ -3316,8 +3326,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             : members.length;
         const activeCount = swarmSummary && typeof swarmSummary.activeCount === 'number' && Number.isFinite(swarmSummary.activeCount)
             ? Math.max(0, Math.round(swarmSummary.activeCount))
-            : 0;
-        if (!swarmSummary || (totalCount <= 0 && members.length === 0)) {
+            : null;
+        if (!swarmSummary || (totalCount <= 0 && !activeCount && members.length === 0)) {
             return false;
         }
 
@@ -3326,7 +3336,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         head.appendChild(el(
             'span',
             'acm-pill-badge is-accent acm-num',
-            activeCount + '/' + totalCount + ' ' + bi(lang, 'active', '活跃'),
+            (activeCount ?? '—') + (totalCount > 0 ? '/' + totalCount : '') + ' ' + bi(lang, 'active', '活跃'),
         ));
         container.appendChild(head);
 
@@ -3420,7 +3430,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const lang = p.language || 'both';
         const view = resolveOverlayContextView(p, lang);
         const compactInfo = resolveCompactionIndicator(p, view, lang);
-        const speedInfo = resolveSpeedMode(p);
+        const speedInfo = resolveSpeed(p, lang);
         applyObservationAttrs(state.composerHost, view, compactInfo.state);
 
         const copyReg = resolveCopyRegister(p);
@@ -3587,7 +3597,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.healthBadge.className = view.badgeCls;
         r.healthBadge.textContent = view.badgeLabel;
         r.pinBadge.textContent = bi(lang, 'Pinned', '已固定');
-        r.modelNameEl.textContent = p.modelName || bi(lang, 'No active model', '暂无活跃模型');
+        r.modelNameEl.textContent = state.compactFallbackActive ? bi(lang, 'Summary only', '精简显示')
+            : p.modelName || bi(lang, 'No active model', '暂无活跃模型');
         r.pctHeroEl.textContent = view.pctText;
         r.pctHeroEl.classList.toggle('is-warn', view.severity === 'warn');
         r.pctHeroEl.classList.toggle('is-danger', view.severity === 'danger');
@@ -3667,19 +3678,17 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.perfLabel.textContent = bi(lang, 'Performance', '性能');
         r.speedModeTag.textContent = speedBasis(lang, speedInfo.mode === 'e2e', copyReg);
         r.speedModeTag.setAttribute('data-speed-mode', speedInfo.mode);
-        r.kvSpeed.k.textContent = bi(lang, 'Output speed', '输出速度');
+        r.kvSpeed.k.textContent = bi(lang, 'Output speed', '输出速度') + (speedInfo.scope ? ' · ' + speedInfo.scope : '');
         r.kvAvgSpeed.k.textContent = bi(lang, 'Avg Output Speed', '平均速度');
         r.kvTtft.k.textContent = bi(lang, copyReg === 'technical' ? 'First token (TTFT)' : 'First token', '首字延迟');
 
         clearChildren(r.kvSpeed.v);
-        const composerSpeed = typeof p.displaySpeedTps === 'number' && Number.isFinite(p.displaySpeedTps) && p.displaySpeedTps > 0
-            ? p.displaySpeedTps
-            : p.outputSpeedTps;
+        const composerSpeed = speedInfo.tps;
         if (p.isWaitingTtft) {
             r.kvSpeed.v.appendChild(el('span', 'acm-pill-badge is-warn', bi(lang, 'Waiting', '等待首字')));
         } else if (p.isShortSample) {
             r.kvSpeed.v.appendChild(el('span', 'acm-pill-badge is-warn', bi(lang, 'Short sample', '短样本')));
-            if (typeof composerSpeed === 'number' && Number.isFinite(composerSpeed) && composerSpeed > 0) {
+            if (composerSpeed !== null) {
                 r.kvSpeed.v.appendChild(el('span', 'acm-v-sub', '(' + composerSpeed.toFixed(1) + ')'));
             }
         } else {
@@ -3740,11 +3749,13 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         // Bottom pill summary
         const summaryParts: string[] = [];
         if (typeof p.recentCacheHitPct === 'number' && Number.isFinite(p.recentCacheHitPct)) {
-            summaryParts.push((copyReg === 'technical' ? 'CH' : bi(lang, 'Cache', '缓存命中')) + ' ' + Math.round(p.recentCacheHitPct) + '%');
+            summaryParts.push((copyReg === 'technical' ? 'CH' : bi(lang, 'Cache', '缓存命中')) + ' ' + formatPct(p.recentCacheHitPct));
         }
-        if (p.isShortSample) {
+        if (p.isWaitingTtft) {
+            summaryParts.push(bi(lang, 'Waiting', '等待首字'));
+        } else if (p.isShortSample) {
             summaryParts.push(bi(lang, 'Short sample', '短样本'));
-        } else if (typeof composerSpeed === 'number' && Number.isFinite(composerSpeed) && composerSpeed > 0) {
+        } else if (composerSpeed !== null) {
             summaryParts.push(formatTps(composerSpeed, lang, copyReg));
         }
         if (costStr !== '—') {
@@ -3803,8 +3814,13 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return view === 'cost' || view === 'total';
     }
 
+    function resolveCostScope(payload: CdpOverlayRuntimePayload | null) {
+        const scope = payload?.v2?.topBarCostScope ?? payload?.topBarCostScope;
+        return scope === 'today' || scope === 'session' ? scope : null;
+    }
+
     function resolvePreferredCostViewKey(payload: CdpOverlayRuntimePayload | null): 'cost' | 'total' {
-        return payload && payload.v2 ? 'cost' : 'total';
+        return resolveCostScope(payload) ? 'cost' : 'total';
     }
 
     function normalizeTopBarView(view: string | null | undefined): CdpTopBarViewKey {
@@ -4776,7 +4792,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         heroCard.setAttribute('data-compact-state', compactInfo.state);
 
         const heroTop = el('div', 'acm-qp-hero-top');
-        heroTop.appendChild(el('div', 'acm-qp-hero-label', p.modelName || bi(lang, 'No active model', '暂无活跃模型')));
+        heroTop.appendChild(el('div', 'acm-qp-hero-label', state.compactFallbackActive ? bi(lang, 'Summary only', '精简显示')
+            : p.modelName || bi(lang, 'No active model', '暂无活跃模型')));
         heroTop.appendChild(el('span', view.badgeCls, view.badgeLabel));
         heroCard.appendChild(heroTop);
 
@@ -4856,7 +4873,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         body.appendChild(heroSec);
 
         // Optional lightweight Swarm member summary inside existing Context Popover (ZERO new permanent views!)
-        if (p.swarmSummary && (p.swarmSummary.totalCount > 0 || (Array.isArray(p.swarmSummary.members) && p.swarmSummary.members.length > 0))) {
+        if (p.swarmSummary) {
             const swarmSec = el('div', 'acm-qp-section acm-swarm-sec');
             if (renderSwarmSummaryInto(swarmSec, p.swarmSummary, lang, true)) {
                 body.appendChild(swarmSec);
@@ -4886,15 +4903,12 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     }
 
     function renderTopBarSpeedView(p: CdpOverlayRuntimePayload, lang: string, body: HTMLElement): void {
-        const speedInfo = resolveSpeedMode(p);
-        const dp = p as CdpOverlayD9Payload;
-        const activeSpeed = typeof dp.displaySpeedTps === 'number' && Number.isFinite(dp.displaySpeedTps) && dp.displaySpeedTps > 0
-            ? dp.displaySpeedTps
-            : p.outputSpeedTps;
+        const speedInfo = resolveSpeed(p, lang);
+        const activeSpeed = speedInfo.tps;
 
         const heroSec = el('div', 'acm-qp-section');
         const headRow = el('div', 'acm-quota-mode-row');
-        headRow.appendChild(el('div', 'acm-qp-section-title', bi(lang, 'Live Output Speed', '实时生成速度')));
+        headRow.appendChild(el('div', 'acm-qp-section-title', bi(lang, 'Output speed', '输出速度')));
         const modeBadge = el(
             'span',
             'acm-pill-badge acm-has-tip acm-speed-mode-tag' + (speedInfo.mode === 'e2e' ? ' is-accent' : ''),
@@ -4916,12 +4930,14 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const heroTop = el('div', 'acm-qp-hero-top');
         heroTop.appendChild(el('div', 'acm-qp-hero-label', p.modelName || bi(lang, 'Output Throughput', '输出吞吐')));
         let statusBadge: HTMLSpanElement;
-        if (p.isWaitingTtft) {
+        if (state.compactFallbackActive) {
+            statusBadge = el('span', 'acm-pill-badge', bi(lang, 'Summary only', '精简显示'));
+        } else if (p.isWaitingTtft) {
             statusBadge = el('span', 'acm-pill-badge is-warn', bi(lang, 'Waiting for first token', '等待首字'));
         } else if (p.isShortSample) {
             statusBadge = el('span', 'acm-pill-badge is-warn', bi(lang, 'Short sample', '短样本'));
-        } else if (typeof activeSpeed === 'number' && Number.isFinite(activeSpeed) && activeSpeed > 0) {
-            statusBadge = el('span', 'acm-pill-badge is-good', bi(lang, 'Live', '实时'));
+        } else if (activeSpeed !== null) {
+            statusBadge = el('span', 'acm-pill-badge is-good', speedInfo.scope || bi(lang, 'Live', '实时'));
         } else {
             statusBadge = el('span', 'acm-pill-badge', bi(lang, 'Idle', '空闲'));
         }
@@ -4934,7 +4950,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             metricRow.appendChild(el('div', 'acm-qp-hero-value is-warn', bi(lang, 'Waiting...', '等待首字...')));
         } else if (p.isShortSample) {
             const shortVal = el('div', 'acm-qp-hero-value is-warn acm-num', bi(lang, 'Short sample', '短样本'));
-            if (typeof activeSpeed === 'number' && Number.isFinite(activeSpeed) && activeSpeed > 0) {
+            if (activeSpeed !== null) {
                 shortVal.appendChild(el('span', 'acm-qp-hero-unit', '(' + formatTps(activeSpeed, lang, copyReg) + ')'));
             }
             metricRow.appendChild(shortVal);
@@ -5240,8 +5256,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const ctxView = resolveOverlayContextView(p, lang);
         const cumStr = formatCompact(p.cumulativeRecordedTokens);
         const costStr = formatUsd(p.estCostUsd, p.estCostFormatted);
-        const hasV2 = Boolean(p.v2);
-        const costTabViewAttr = (hasV2 || view === 'cost') ? 'cost' : 'total';
+        const costTabViewAttr = view === 'cost' ? 'cost' : resolvePreferredCostViewKey(p);
 
         if (view === 'context') {
             r.qpTitle.textContent = bi(lang, 'Context Usage', '上下文用量');
@@ -5317,7 +5332,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const ctxView = resolveOverlayContextView(p, lang);
         const compactInfo = resolveCompactionIndicator(p, ctxView, lang);
         const qCfg = resolveQuotaDisplayConfig(p, lang);
-        const speedInfo = resolveSpeedMode(p);
+        const speedInfo = resolveSpeed(p, lang);
         applyObservationAttrs(state.topBarHost, ctxView, compactInfo.state);
 
         const { rem: selectedRemPct, win, pool: selectedPool } = selectOverlayQuota(p, qCfg.windowMode);
@@ -5395,6 +5410,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             r.cCacheDot.setAttribute('data-cache-band', cacheBand);
             r.cCacheDot.style.display = '';
         } else {
+            r.cCacheDot.removeAttribute?.('data-cache-band');
             r.cCacheDot.style.display = 'none';
         }
         const ctxTurns = p.v2 && p.v2.contextMini && typeof p.v2.contextMini.headroomTurns === 'number' && Number.isFinite(p.v2.contextMini.headroomTurns)
@@ -5404,6 +5420,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             r.cTurnsTag.textContent = lang === 'en' ? ('~' + ctxTurns + 't') : ('~' + ctxTurns + ' 轮');
             r.cTurnsTag.style.display = '';
         } else {
+            r.cTurnsTag.textContent = '';
             r.cTurnsTag.style.display = 'none';
         }
 
@@ -5419,16 +5436,14 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         let speedLabel: string;
         const copyReg = resolveCopyRegister(p);
         const speedUnit = formatSpeedUnit(lang, copyReg);
-        const speedTps = typeof p.displaySpeedTps === 'number' && Number.isFinite(p.displaySpeedTps) && p.displaySpeedTps > 0
-            ? p.displaySpeedTps
-            : p.outputSpeedTps;
+        const speedTps = speedInfo.tps;
         if (p.isWaitingTtft) {
             speedLabel = bi(lang, 'Waiting', '等待首字');
             r.speedPill.classList.add('is-warn');
         } else if (p.isShortSample) {
             speedLabel = bi(lang, 'Short sample', '短样本');
             r.speedPill.classList.add('is-warn');
-        } else if (typeof speedTps === 'number' && Number.isFinite(speedTps) && speedTps > 0) {
+        } else if (speedTps !== null) {
             speedLabel = speedTps.toFixed(1) + ' ' + speedUnit + (speedInfo.mode === 'e2e'
                 ? ' ' + (copyReg === 'technical' ? 'E2E' : speedBasis(lang, true, copyReg)) : '');
             r.speedPill.classList.remove('is-warn');
@@ -5441,37 +5456,29 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         r.speedPill.setAttribute(
             'aria-label',
             bi(lang, 'Speed & Throughput', '生成速度与吞吐')
-            + ' · ' + speedLabel,
+            + ' · ' + speedLabel + (speedInfo.scope ? ' · ' + speedInfo.scope : ''),
         );
 
-        const cumStr = formatCompact(p.cumulativeRecordedTokens);
-        const costScopeRaw = (p.v2 && p.v2.topBarCostScope) || p.topBarCostScope || '';
-        const costScope = costScopeRaw === 'today' ? 'today' : (costScopeRaw === 'session' ? 'session' : '');
-        let totalPillDisplay = cumStr;
-        if (p.v2 && costScope) {
-            const scopedCost = costScope === 'today'
-                ? cleanNonEmptyText(p.todayCostFormatted)
-                : cleanNonEmptyText(p.estCostFormatted);
-            if (scopedCost) {
-                totalPillDisplay = scopedCost;
-            }
+        const costScope = resolveCostScope(p);
+        const totalPillDisplay = costScope === 'today' ? cleanNonEmptyText(p.todayCostFormatted) || '—'
+            : costScope === 'session' ? formatUsd(p.estCostUsd, p.estCostFormatted) : formatCompact(p.cumulativeRecordedTokens);
+        const costLabel = costScope === 'today' ? bi(lang, 'Today Cost', '今日费用') : bi(lang, 'Current Chat Cost', '当前会话费用');
+        if (costScope) {
             r.totalPill.setAttribute('data-cost-scope', costScope);
+        } else {
+            r.totalPill.removeAttribute?.('data-cost-scope');
         }
         r.totalPill.textContent = totalPillDisplay;
-        r.totalPill.setAttribute('aria-label', bi(lang, 'Total Usage & Cost', '本机累计用量与费用') + ' ' + totalPillDisplay);
+        r.totalPill.setAttribute('aria-label', (costScope ? costLabel : bi(lang, 'Total Usage & Cost', '本机累计用量与费用')) + ' ' + totalPillDisplay);
 
         // Optional Team badge pill when v2 swarm workers are active
-        const v2Workers = p.v2 && Array.isArray(p.v2.swarmWorkers) ? p.v2.swarmWorkers : [];
-        const totalTeamCount = v2Workers.length + ((p.v2 && p.v2.omittedWorkerCount) || 0);
-        if (totalTeamCount > 0) {
-            let workingCount = 0;
-            for (let wi = 0; wi < v2Workers.length; wi++) {
-                if (v2Workers[wi] && v2Workers[wi].state === 'working') { workingCount += 1; }
-            }
-            r.teamPill.textContent = workingCount + '/' + totalTeamCount;
-            r.teamPill.setAttribute('aria-label', bi(lang, 'Team & Swarm', '多智能体协作') + ' ' + workingCount + '/' + totalTeamCount);
+        const teamCount = v2SwarmCount(p);
+        r.teamPill.textContent = teamCount;
+        if (teamCount) {
+            r.teamPill.setAttribute('aria-label', bi(lang, 'Team & Swarm', '多智能体协作') + ' ' + teamCount);
             r.teamPill.classList.remove('is-hidden');
         } else {
+            r.teamPill.removeAttribute?.('aria-label');
             r.teamPill.classList.add('is-hidden');
         }
 
@@ -5495,7 +5502,8 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         }
         r.overflowMenu.appendChild(makeOverflowItem('context', bi(lang, 'Context', '上下文用量'), ctxLabel));
         r.overflowMenu.appendChild(makeOverflowItem('speed', bi(lang, 'Speed', '生成速度'), speedLabel));
-        r.overflowMenu.appendChild(makeOverflowItem('total', bi(lang, 'Recorded Total', '本机已记录'), cumStr));
+        r.overflowMenu.appendChild(makeOverflowItem(resolvePreferredCostViewKey(p),
+            costScope ? costLabel : bi(lang, 'Recorded Total', '本机已记录'), totalPillDisplay));
         const ovBoardBtn = el('button', 'acm-btn', bi(lang, 'Model Quota Board', '模型配额面板'));
         ovBoardBtn.type = 'button';
         ovBoardBtn.setAttribute('role', 'menuitem');
@@ -5981,7 +5989,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             privacyMasked: env.privacyMasked,
             contextPct: env.contextPct === null ? undefined : env.contextPct,
             primaryPct: env.contextPct,
-            primaryPctText: env.contextPct === null ? '—' : (Math.round(env.contextPct) + '%'),
+            primaryPctText: formatPct(env.contextPct),
             isIncomplete: env.contextSeverity === 'unavailable' || env.contextPct === null,
             healthStatus,
             quotaDirectionMode: env.quotaDir,
@@ -5990,10 +5998,10 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 ? { win: env.quotaMode, rem: selected } : undefined,
             tightestQuotaPct: remPct,
             tightestQuotaWindowTag: env.tightestWin,
-            swarmSummary: env.activeWorkerCount > 0
+            swarmSummary: (env.activeWorkerCount ?? 0) > 0 || (env.totalWorkerCount ?? 0) > 0
                 ? {
                     activeCount: env.activeWorkerCount,
-                    totalCount: env.activeWorkerCount,
+                    totalCount: env.totalWorkerCount,
                     members: [],
                 }
                 : null,

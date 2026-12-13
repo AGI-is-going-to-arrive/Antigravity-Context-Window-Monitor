@@ -51,7 +51,7 @@ import {
     type CdpOverlayActionReceipt,
 } from './cdp-overlay-assets';
 import { ROUTE_MAP } from '../core/tab-routes';
-import { selectOverlayQuota, validOverlayOptions, validQuotaPct, type CompactOverlayOptions } from '../client/browser/cdp-overlay-types';
+import { poolQuotaPct, selectOverlayQuota, validOverlayOptions, validQuotaPct, type CompactOverlayOptions } from '../client/browser/cdp-overlay-types';
 import type { CdpOverlayBridgeAuth } from '../client/browser/cdp-overlay-bridge';
 import type {
     CacheProviderModel,
@@ -215,7 +215,6 @@ export interface CdpOverlayCompactBaseFields extends CompactOverlayOptions {
     readonly quotaPrimaryPct: number | null;
     readonly quotaUsedPct: number | null;
     readonly quotaDir: 'remaining' | 'used';
-    readonly activeWorkerCount: number;
     readonly compactionCount?: number;
     readonly language?: 'en' | 'zh' | 'both';
     readonly copyRegister?: CopyRegister;
@@ -340,13 +339,12 @@ export function capOverlayStringUtf8(
     if (typeof raw !== 'string' || !raw || maxUtf8Bytes <= 0) {
         return '';
     }
-    const segments: Iterable<string> = GRAPHEME_SEGMENTER
-        ? Array.from(GRAPHEME_SEGMENTER.segment(raw), s => s.segment)
-        : Array.from(raw);
+    const segments = GRAPHEME_SEGMENTER?.segment(raw) ?? raw;
     let out = '';
     let usedBytes = 0;
     let usedCols = 0;
-    for (const seg of segments) {
+    for (const segment of segments) {
+        const seg = typeof segment === 'string' ? segment : segment.segment;
         const segBytes = Buffer.byteLength(seg, 'utf8');
         if (usedBytes + segBytes > maxUtf8Bytes) {
             break;
@@ -409,10 +407,6 @@ export function validateCompactFallbackEnvelope(
     if (rec.quotaDir !== 'remaining' && rec.quotaDir !== 'used') {
         throw invalidCompactFallbackError('Invalid quotaDir in compact fallback envelope');
     }
-    if (typeof rec.activeWorkerCount !== 'number' || !Number.isSafeInteger(rec.activeWorkerCount) || rec.activeWorkerCount < 0) {
-        throw invalidCompactFallbackError('Invalid activeWorkerCount in compact fallback envelope');
-    }
-
     if (rec.compactionCount !== undefined
         && (typeof rec.compactionCount !== 'number' || !Number.isSafeInteger(rec.compactionCount) || rec.compactionCount < 0)) {
         throw invalidCompactFallbackError('Invalid compactionCount in compact fallback envelope');
@@ -469,9 +463,6 @@ function deriveEffectiveThemeForFallback(payload: CdpOverlayExtendedPayload): Ef
     if (payload.effectiveTheme && VALID_EFFECTIVE_THEMES.has(payload.effectiveTheme)) {
         return payload.effectiveTheme;
     }
-    if (payload.highContrast === true || payload.cdpOverlayHighContrast === true || payload.overlayHighContrast === true) {
-        return payload.theme === 'light' ? 'hc-light' : 'hc-dark';
-    }
     if (payload.theme === 'light') { return 'light'; }
     return 'dark';
 }
@@ -491,6 +482,21 @@ function deriveContextSeverityForFallback(
     if (contextPct >= critPct) { return 'critical'; }
     if (contextPct >= warnPct || payload.healthStatus === 'elevated' || payload.compactionWarningLevel === 'elevated') { return 'warning'; }
     return 'normal';
+}
+
+function overlayWorkerCounts(payload: CdpOverlayExtendedPayload) {
+    if (payload.swarmSummary) {
+        const { activeCount, totalCount } = payload.swarmSummary;
+        return { activeCount, totalCount, members: [] };
+    }
+    const workers = payload.v2?.swarmWorkers ?? [];
+    const omitted = payload.v2?.omittedWorkerCount ?? 0;
+    if (!workers.length && !omitted) { return null; }
+    return {
+        activeCount: omitted ? null : workers.filter(worker => worker.state === 'working').length,
+        totalCount: workers.length + omitted,
+        members: [],
+    };
 }
 
 function buildCompactFallbackFromPayload(
@@ -527,9 +533,7 @@ function buildCompactFallbackFromPayload(
     const size = payload.composerRingSize ?? payload.cdpOverlayFontSize ?? payload.overlayFontSize ?? payload.fontSizePreset;
     const auto = !payload.effectiveTheme && !payload.v2 && (!payload.theme || payload.theme === 'auto');
 
-    const activeWorkerCount = payload.v2
-        ? payload.v2.swarmWorkers.filter(w => w.state === 'working').length
-        : Math.max(0, Math.round(payload.swarmSummary?.activeCount ?? 0));
+    const counts = overlayWorkerCounts(payload);
 
     const lang = payload.language === 'en' || payload.language === 'zh' || payload.language === 'both'
         ? payload.language
@@ -555,7 +559,8 @@ function buildCompactFallbackFromPayload(
         ...(payload.showPanelHoverTooltips === false ? { noHover: true } : {}),
         ...(size && size !== 'normal' ? { size } : {}),
         ...(payload.highContrast === true || payload.cdpOverlayHighContrast === true || payload.overlayHighContrast === true ? { hc: true } : {}),
-        activeWorkerCount,
+        activeWorkerCount: counts ? counts.activeCount : 0,
+        ...(counts ? { totalWorkerCount: counts.totalCount } : {}),
         ...(typeof payload.compactionCount === 'number' && Number.isSafeInteger(payload.compactionCount) && payload.compactionCount > 0
             ? { compactionCount: payload.compactionCount } : {}),
         ...(lang ? { language: lang } : {}),
@@ -563,6 +568,86 @@ function buildCompactFallbackFromPayload(
     };
 
     return validateCompactFallbackEnvelope({ ...base, ...auth }, maxBytes);
+}
+
+function projectOverlayReadings(
+    payload: CdpOverlayExtendedPayload,
+    candidate: Record<string, unknown>,
+    hardLimitExclusive: number,
+): CdpOverlayExtendedPayload | null {
+    const mode = payload.quotaWindowMode ?? 'tightest';
+    const outer = selectOverlayQuota(payload, 'tightest');
+    const selected = mode === 'tightest' ? outer : selectOverlayQuota(payload, mode);
+    const current = payload.quotaPools?.find(pool => pool.isCurrentSessionModel);
+    const short = payload.sessionQuota5hPct === undefined && current ? poolQuotaPct(current, '5h') : payload.sessionQuota5hPct;
+    const weekly = payload.sessionQuotaWeeklyPct === undefined && current ? poolQuotaPct(current, '7d') : payload.sessionQuotaWeeklyPct;
+    const fixed = mode !== 'tightest' && selected.rem !== null && selected.rem !== (mode === '5h' ? short : weekly);
+    const owner = selected.pool?.poolKey ?? (mode === 'tightest' ? payload.tightestQuotaPoolKey : undefined);
+    const matchingValue = selected.rem !== null && (!payload.primaryCompactWindow || payload.primaryCompactWindow === selected.win)
+        && (!payload.primaryCompactPoolKey || payload.primaryCompactPoolKey.trim().toLowerCase() === owner?.trim().toLowerCase());
+    const model = payload.modelName ?? '';
+    const view: Record<string, unknown> = {
+        bridgeBinding: candidate.bridgeBinding, bridgeUrl: candidate.bridgeUrl, bridgeToken: candidate.bridgeToken,
+        theme: payload.theme === 'auto' ? undefined : payload.theme,
+        effectiveTheme: payload.v2?.effectiveTheme ?? payload.effectiveTheme,
+        copyRegister: payload.v2?.copyRegister ?? payload.copyRegister,
+        a11yPatternOverlay: payload.v2?.a11yPatternOverlay || payload.a11yPatternOverlay,
+        highContrast: payload.highContrast ?? payload.cdpOverlayHighContrast ?? payload.overlayHighContrast,
+        fontSizePreset: payload.composerRingSize ?? payload.cdpOverlayFontSize ?? payload.overlayFontSize ?? payload.fontSizePreset,
+        topBarDensity: payload.v2?.topBarDensity ?? payload.topBarDensity ?? payload.cdpTopBarDensity,
+        topBarCostScope: payload.v2?.topBarCostScope ?? payload.topBarCostScope,
+        privacyMasked: payload.privacyMask || payload.privacyMasked,
+        modelName: Buffer.byteLength(model) > 96 ? capOverlayStringUtf8(model, 93) + '…' : model,
+        primaryPct: payload.primaryPct,
+        compactionWarningLevel: payload.compactionWarningLevel === 'none' ? undefined : payload.compactionWarningLevel,
+        compactionPct: payload.compactionWarningActive ? payload.compactionPct : undefined,
+        speedMode: payload.speedMode ?? payload.speedMetricMode,
+        displaySpeedTps: payload.displaySpeedTps !== payload.outputSpeedTps ? payload.displaySpeedTps : undefined,
+        swarmSummary: overlayWorkerCounts(payload) ?? undefined,
+        sessionQuota5hPct: short, sessionQuotaWeeklyPct: weekly,
+        tightestQuotaPct: outer.rem, tightestQuotaWindowTag: outer.win ?? undefined,
+        fixedQuota: fixed ? { win: mode, rem: selected.rem } : undefined,
+        quotaPoolsTrimmed: payload.quotaPools?.length ? true : undefined,
+    };
+    for (const key of [
+        'language', 'autoThemePair', 'showPanelHoverTooltips', 'subjectCascadeId', 'dataRevision',
+        'actualBasis', 'primaryPctText', 'contextPct', 'healthStatus', 'contextUsedTokens', 'contextEffectiveLimit', 'contextNativeLimit',
+        'compactionCount', 'speedSampleScope', 'outputSpeedTps', 'avgOutputSpeedTps', 'peakOutputSpeedTps', 'recentCallCount',
+        'ttftMs', 'recentCacheHitPct', 'avgCacheHitPct', 'turnCacheState', 'inputTokens', 'outputTokens', 'cacheReadTokens',
+        'totalTokens', 'estCostUsd', 'todayTokens', 'cumulativeRecordedTokens', 'quotaWindowMode', 'quotaDirectionMode', 'showQuotaValue',
+    ] as const) {
+        if (candidate[key] != null) { view[key] = candidate[key]; }
+    }
+    for (const key of ['isIncomplete', 'isZeroStepFresh', 'isShortSample', 'isWaitingTtft'] as const) {
+        if (payload[key]) { view[key] = true; }
+    }
+    if (payload.compactionWarningActive && !view.compactionWarningLevel) { view.compactionWarningActive = true; }
+
+    let usedBytes = Buffer.byteLength(JSON.stringify(view));
+    if (usedBytes >= hardLimitExclusive) { return null; }
+    const offer = (key: keyof CdpOverlayExtendedPayload, limit: number) => {
+        const value = payload[key];
+        if (value == null || (typeof value === 'string' && value.length > limit - usedBytes)) { return; }
+        const addedBytes = Buffer.byteLength(JSON.stringify({ [key]: value })) - 1;
+        if (usedBytes + addedBytes > limit) { return; }
+        view[key] = value;
+        usedBytes += addedBytes;
+    };
+    const limit = hardLimitExclusive - 1;
+    for (const key of ['todayCostFormatted', 'localCostFormatted', 'estCostFormatted', 'cumulativeCostFormatted'] as const) {
+        offer(key, limit);
+    }
+    if (matchingValue) { offer('primaryCompactValueText', limit); }
+    const weeklyFirst = selected.win === '7d';
+    offer(weeklyFirst ? 'sessionQuotaWeeklyReset' : 'sessionQuota5hReset', limit);
+    for (const key of [
+        weeklyFirst ? 'sessionQuota5hReset' : 'sessionQuotaWeeklyReset', 'nextRefreshSec', 'primaryPctRaw',
+        'compactionThresholdPct', 'tier200kMarkerPct', 'sessionQuota5hValueText', 'sessionQuotaWeeklyValueText',
+        'updatedAt', 'checkpointCompressionDrop', 'sessionCount', 'recordedDaysCount', 'subscriptionRoiSummary',
+    ] as const) {
+        offer(key, Math.min(limit, CDP_OVERLAY_ENVELOPE_SOFT_TARGET_BYTES));
+    }
+    return Buffer.byteLength(JSON.stringify(view)) < hardLimitExclusive ? view as unknown as CdpOverlayExtendedPayload : null;
 }
 
 /**
@@ -596,7 +681,8 @@ export function serializeBoundedOverlayEnvelope(
 
     const candidate: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(rawRecord)) {
-        if (k === 'paletteView' || k === 'paletteProfile' || k === 'paint') { continue; }
+        if (k === 'paletteView' || k === 'paletteProfile' || k === 'paint'
+            || k === 'swarmWorkers' || k === 'handleGen' || k === 'omittedWorkerCount') { continue; }
         if (val !== undefined && k !== 'bridgeUrl' && k !== 'bridgeToken' && k !== 'bridgeBinding' && k !== 'v2') {
             candidate[k] = val;
         }
@@ -605,6 +691,11 @@ export function serializeBoundedOverlayEnvelope(
         if (auth.bridgeUrl) { candidate.bridgeUrl = auth.bridgeUrl; }
         if (auth.bridgeBinding) { candidate.bridgeBinding = auth.bridgeBinding; }
         candidate.bridgeToken = auth.bridgeToken;
+    }
+    if (candidate.isIncomplete && !candidate.isZeroStepFresh && candidate.totalTokens === 0) {
+        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'totalTokens']) {
+            if (candidate[key] === 0) { delete candidate[key]; }
+        }
     }
 
     type MutableV2 = {
@@ -644,7 +735,8 @@ export function serializeBoundedOverlayEnvelope(
     };
 
     let mutableV2: MutableV2 | undefined;
-    const ext = (finalTargetPayload as CdpOverlayExtendedPayload).v2;
+    const payload = finalTargetPayload as CdpOverlayExtendedPayload;
+    const ext = payload.v2;
     if (ext && typeof ext === 'object') {
         const cappedWorkers: CdpOverlaySwarmWorkerWire[] = Array.isArray(ext.swarmWorkers)
             ? ext.swarmWorkers.map((w) => ({
@@ -732,6 +824,9 @@ export function serializeBoundedOverlayEnvelope(
                 return candidate as unknown as CdpOverlayExtendedPayload;
             }
         }
+        if (mutableV2.swarmWorkers.length && !payload.swarmSummary && !mutableV2.omittedWorkerCount) {
+            candidate.swarmSummary = overlayWorkerCounts(payload);
+        }
         while (mutableV2.swarmWorkers.length > 0 && byteLen() >= hardLimitExclusive) {
             mutableV2.swarmWorkers.pop();
             mutableV2.omittedWorkerCount += 1;
@@ -755,10 +850,14 @@ export function serializeBoundedOverlayEnvelope(
         }
     }
 
-    // Shed bulky legacy v1 detail arrays, null optional fields, and redundant alias keys before dropping to emergency compactFallback
+    if (payload.primaryPct !== undefined && payload.subjectCascadeId !== undefined) {
+        return projectOverlayReadings(payload, candidate, hardLimitExclusive)
+            ?? buildCompactFallbackFromPayload(payload, auth, maxCompactBytes);
+    }
+
+    if (payload.swarmSummary) { candidate.swarmSummary = overlayWorkerCounts(payload); }
     for (const legacyDropKey of [
         'topCategories',
-        'swarmSummary',
         'estQuotaCapSummary',
         'markers',
         'cascadeId',
@@ -794,7 +893,6 @@ export function serializeBoundedOverlayEnvelope(
     if (Array.isArray(candidate.quotaPools) && candidate.quotaPools.length > 0) {
         // Drop details from other pools first. Never switch a fixed-window reading
         // just because its owner was last in the list.
-        const payload = finalTargetPayload as CdpOverlayExtendedPayload;
         const mode = payload.quotaWindowMode ?? 'tightest';
         const preferred = selectOverlayQuota(payload, mode);
         const tightest = mode === 'tightest' ? preferred : selectOverlayQuota(payload, 'tightest');

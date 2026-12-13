@@ -161,7 +161,7 @@ export interface IdePanelHostBridge {
     getWindowSelectionState?(): WindowSelectionState | null;
     getSharedAppSettings(): AppSettings;
     isSharedAppSettingsHydrated(): boolean;
-    updateSharedAppSetting(key: string, value: unknown): Promise<SharedAppSettingUpdateResult>;
+    updateSharedAppSetting(key: string, value: unknown, expectedCurrency?: unknown): Promise<SharedAppSettingUpdateResult>;
     setSharedOrchestratorPricingMode(mode: OrchestratorPricingMode): Promise<SharedOrchestratorModeResult>;
     syncDurableStateFromDisk(refreshUi?: boolean): boolean;
     getPaletteView?(): PaletteView | undefined;

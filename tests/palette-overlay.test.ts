@@ -173,6 +173,53 @@ const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const auth = { bridgeUrl: 'http://127.0.0.1:45678', bridgeToken: 'b'.repeat(64) };
 
 describe('Overlay geometry and precedence', () => {
+    it('respects the sample scope on each refresh without losing the legacy speed fallback', () => {
+        const app = hub();
+        const [composer, bar] = app.show(payload({ outputSpeedTps: 84.7 }));
+        const speed = bar.querySelector('[data-view="speed"]')!;
+        speed.click();
+        for (const [scope, tps, expected] of [
+            ['latest_call', 248.3, '248.3 tok/s'], ['conversation_weighted', 76, '76.0 tok/s'],
+            ['none', null, '—'], [undefined, null, '84.7 tok/s'],
+        ] as const) {
+            app.show(payload({ speedSampleScope: scope, displaySpeedTps: tps, outputSpeedTps: 84.7 }));
+            expect(speed.textContent).toBe(expected === '—' ? '— tok/s' : expected);
+            expect(bar.querySelector('.acm-qp-hero-value')?.textContent).toBe(expected);
+            expect(composer.querySelector('.acm-kv')?.querySelector('.acm-v')?.textContent).toBe(expected);
+        }
+    });
+
+    it('keeps full swarm counts on both surfaces when worker details are omitted, then clears old target data', () => {
+        const app = hub();
+        const data: CdpOverlayExtendedPayload = {
+            ...payload(),
+            swarmSummary: { activeCount: 7, totalCount: 9, members: [] },
+            v2: {
+                handleGen: 3, topBarDensity: 'detailed', topBarCostScope: 'session', effectiveTheme: 'ink',
+                a11yPatternOverlay: false, copyRegister: 'plain', contextWarnPct: 65, contextCriticalPct: 85,
+                cacheState: { providerModel: 'gemini_implicit_lru', band: 'high', lastHitPct: 95, idleSec: 3, remSec: 70 },
+                contextMini: null, quotaPace: null, recentCallsSparkline: [], omittedWorkerCount: 8,
+                swarmWorkers: [{ memberHandle: 'w0', state: 'working', name: 'First', ctxPct: 24, modelShort: 'Fixture' }],
+            },
+        };
+        const [composer, bar] = app.show(data);
+        const team = bar.querySelector('[data-team-pill]')!;
+        team.click();
+        expect(team.textContent).toBe('7/9');
+        for (const shadow of [composer, bar]) {
+            expect(shadow.querySelector('.acm-swarm-sec')?.querySelector('.acm-swarm-head')?.textContent).toContain('7/9 active');
+        }
+        app.show({ ...data, swarmSummary: null });
+        expect(team.textContent).toBe('—/9');
+        app.show(payload({ subjectCascadeId: 'other' }));
+        expect(team.textContent).toBe('');
+        expect(team.hasAttribute('aria-label')).toBe(false);
+        expect(bar.querySelector('[data-cost-scope]')).toBeNull();
+        expect(bar.querySelector('[data-cache-band]')).toBeNull();
+        expect(composer.querySelector('[data-empirical-band]')).toBeNull();
+        for (const shadow of [composer, bar]) { expect(shadow.querySelector('[data-member-handle]')).toBeNull(); }
+    });
+
     it('uses seven data segments and matching legend slots when a context breakdown is available', () => {
         const app = hub();
         for (const pattern of [false, true]) {
@@ -318,6 +365,30 @@ describe('Overlay geometry and precedence', () => {
         }
     });
 
+    it.each([false, true])('uses host polarity for HC unless an HC theme is explicit (compact=%s)', compact => {
+        const app = hub();
+        for (const [hostMode, opposite, print] of [['dark', 'light', 'paper'], ['light', 'dark', 'ink']] as const) {
+            app.body.className = 'vscode-' + hostMode;
+            for (const effectiveTheme of [undefined, print, opposite]) {
+                app.show(payload({ theme: opposite, effectiveTheme, highContrast: true }), compact);
+                for (const host of app.hosts()) {
+                    expect(host.getAttribute('data-acm-theme')).toBe('hc-' + hostMode);
+                    expect(host.hasAttribute('data-acm-paint')).toBe(false);
+                }
+            }
+            app.force(true);
+            app.show(payload({ theme: opposite, effectiveTheme: print }), compact);
+            expect(app.runtime.getStatus().effectiveTheme).toBe('hc-' + hostMode);
+            app.show(payload({ effectiveTheme: `hc-${opposite}` }), compact);
+            expect(app.runtime.getStatus().effectiveTheme).toBe('hc-' + opposite);
+            app.force(false);
+            app.body.setAttribute('data-vscode-theme-kind', hostMode === 'dark' ? 'vscode-high-contrast-light' : 'vscode-high-contrast');
+            app.show(payload({ effectiveTheme: hostMode }), compact);
+            expect(app.runtime.getStatus().effectiveTheme).toBe('hc-' + opposite);
+            app.body.removeAttribute('data-vscode-theme-kind');
+        }
+    });
+
     it.each([false, true])('restores the correct automatic print polarity after HC and clears unedited Neon (compact=%s)', compact => {
         const app = hub();
         const auto = payload({ theme: 'auto', autoThemePair: 'paper-ink', a11yPatternOverlay: true });
@@ -386,6 +457,14 @@ describe('Palette wire boundaries', () => {
         const app = hub();
         const { paletteView: _private, ...data } = payload(auth);
         const valid = overlayPaint(payload())!;
+        expect(overlayPaint(payload({ paletteView: base('pop') }))).not.toBeNull();
+        for (const view of [undefined, base('not-a-preset'), { ...custom, rev: -1 }]) {
+            app.show(payload());
+            const invalid = payload({ paletteView: view });
+            expect(overlayPaint(invalid)).toBeNull();
+            app.show(invalid);
+            for (const host of app.hosts()) { expect(host.hasAttribute('data-acm-paint')).toBe(false); }
+        }
         for (const invalid of ['#112233;url(x)', '#123', '#11223300', 'red', '#12345G', '#123456\n']) {
             const input = payload({ paletteView: edit({ inner: invalid }, custom.dark) });
             expect(overlayPaint(input)).toBeNull();

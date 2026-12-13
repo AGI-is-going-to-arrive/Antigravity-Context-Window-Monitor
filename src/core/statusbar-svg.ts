@@ -172,7 +172,7 @@ function normalizeThemeMode(raw: unknown): ThemeModeSetting {
     if (raw === 'paper' || raw === 'ink' || raw === 'light' || raw === 'dark' || raw === 'auto') {
         return raw;
     }
-    return 'auto';
+    return 'light';
 }
 
 function normalizeAutoPair(raw: unknown): AutoThemePair {
@@ -228,7 +228,7 @@ export function resolveStatusBarTheme(options: StatusBarThemeOptions = {}): Reso
         });
     }
 
-    const view = options.paletteView && normalizePaletteView(options.paletteView);
+    const view = normalizePaletteView(options.paletteView);
     const paint = resolveNativePalette(view, theme, a11yPatternOverlay);
     const palette = paint?.tokens ?? resolveThemeTokenPalette(theme, a11yPatternOverlay);
     const usePrintTextures = a11yPatternOverlay || theme === 'paper' || theme === 'ink';

@@ -1807,7 +1807,7 @@ export function packStaticText(bundle) {
     return packHostText(source, table => table.encodedExpression ?? table.originalExpression);
 }
 
-function packHostText(source, selectTable) {
+function packHostText(source, selectTable, { encodeMarkupAndStyles = false } = {}) {
     const bundle = source.text;
     const tableVar = '__acmStaticText';
     if ([tableVar, '__acmPairs', '__acmZh', '__acmKeys'].some(name => bundle.includes(name))) {
@@ -2403,7 +2403,9 @@ function packHostText(source, selectTable) {
     }
     chunks.push(bundle.slice(offset));
 
-    const table = staticTableExpressions(poolKeys, verbatimStart, verbatimEnd);
+    const table = encodeMarkupAndStyles
+        ? staticTableExpressions(poolKeys, 0, 0)
+        : staticTableExpressions(poolKeys, verbatimStart, verbatimEnd);
     const declParts = [`${tableVar}=${selectTable(table, hotKeys)}`];
     if (labelPairs.size) {
         declParts.push(`__acmPairs=Array.from({length:${labelPairs.size}},(_,i)=>[${tableVar}[${enStart}+i],${tableVar}[${zhStart}+i]])`);
@@ -2485,7 +2487,7 @@ function minifyHost(raw, suffix, inputPaths) {
         keys = hotKeys;
         table = variants;
         return variants.originalExpression;
-    });
+    }, { encodeMarkupAndStyles: true });
     const minify = code => esbuild.transformSync(code, {
         format: 'cjs',
         loader: 'js',

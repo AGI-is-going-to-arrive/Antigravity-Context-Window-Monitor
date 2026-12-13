@@ -36,6 +36,8 @@ async function openSdk(handler: Handler, storage: Map<string, string>, view: 'au
     if (!bridgeJs) { throw new Error('Missing SDK bridge'); }
     const events: string[] = [];
     const snapshots: SidecarSnapshotPayload[] = [];
+    const messages: Action[] = [];
+    let visibilityChanged: () => void;
     const clipboard: string[] = [];
     const reload = vi.fn();
     const sidecar = {
@@ -52,7 +54,10 @@ async function openSdk(handler: Handler, storage: Map<string, string>, view: 'au
         },
     };
     const window = {
-        sidecar, location: { pathname: path, search: '', reload }, addEventListener: vi.fn(), dispatchEvent: vi.fn(),
+        sidecar, location: { pathname: path, search: '', reload }, addEventListener: vi.fn(),
+        dispatchEvent(event: { data?: Action }) {
+            if (event.data) { messages.push(event.data); }
+        },
         sessionStorage: {
             getItem: (k: string) => storage.get(k) ?? null,
             setItem: (k: string, value: string) => storage.set(k, value),
@@ -62,7 +67,10 @@ async function openSdk(handler: Handler, storage: Map<string, string>, view: 'au
     const element = { getAttribute: () => null, setAttribute: vi.fn(), removeAttribute: vi.fn(),
         style: { setProperty: vi.fn(), getPropertyValue: () => '', removeProperty: vi.fn() } };
     const document = {
-        hidden: false, body: element, documentElement: element, addEventListener: vi.fn(),
+        hidden: false, body: element, documentElement: element,
+        addEventListener(type: string, listener: () => void) {
+            if (type === 'visibilitychange') { visibilityChanged = listener; }
+        },
         getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
     };
     const bridge = runInNewContext(bridgeJs + '\nwindow.__ACM_BRIDGE__', {
@@ -71,14 +79,123 @@ async function openSdk(handler: Handler, storage: Map<string, string>, view: 'au
     }) as {
         windowId: string;
         sendAction(action: Action): Promise<{ ok: boolean }>;
-        pollNow(): Promise<unknown>;
+        pollNow(forceFull?: boolean): Promise<unknown>;
         onSnapshot(cb: (snapshot: SidecarSnapshotPayload) => void): void;
     };
     bridge.onSnapshot(snapshot => snapshots.push(snapshot));
     await bridge.sendAction({ command: 'panelReady' });
     await bridge.pollNow();
-    return { bridge, snapshots, events, clipboard, reload };
+    const hide = (hidden: boolean) => { document.hidden = hidden; visibilityChanged(); };
+    const polls = () => events.filter(command => command === 'GET').length;
+    const pauses = () => messages.filter(message => message.command === 'setPaused').map(message => message.paused);
+    return { bridge, snapshots, events, clipboard, reload, messages, pauses, hide, polls };
 }
+
+it('keeps receipts and unrelated settings without replaying stale theme or currency controls', async () => {
+    const dir = tmp.make();
+    const provider = createSidecarRuntimeProvider({
+        statePath: join(dir, 'state-v1.json'), autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
+        deps: { homedir: () => dir, discoverLS: async () => null },
+    });
+    try {
+        const handler = createSidecarHandler(provider, { isSidecarEnv: true, hostBridgeOptions: { autoPoll: false } });
+        const panel = await openSdk(handler, new Map());
+        const send = panel.bridge.sendAction;
+        const handle = handler.handleActionPayload;
+        const post = vi.spyOn(handler, 'handleActionPayload');
+        post.mockImplementationOnce(async (...args) => {
+            const reply = await handle(...args);
+            await send({ command: 'updateSettings', settings: {
+                displayCurrency: 'JPY', themeMode: 'dark', showPanelHoverTooltips: false,
+            } });
+            return reply;
+        });
+        const receipt = await send({ command: 'setAppSetting', key: 'pollingInterval', value: 9 });
+        expect(receipt.ok).toBe(true);
+        expect(panel.messages).toContainEqual(expect.objectContaining({ command: 'configSaved', key: 'pollingInterval' }));
+        const settings = panel.messages.filter(message => message.command === 'syncSettingsControls');
+        expect(settings.map(message => message.displayCurrency)).toEqual(['JPY', undefined]);
+        expect(settings.map(message => message.themeMode)).toEqual(['dark', undefined]);
+        expect(settings.map(message => message.showPanelHoverTooltips)).toEqual([false, undefined]);
+        expect(settings.at(-1)).toMatchObject({ pollingInterval: 9 });
+        expect(settings.at(-1)).not.toHaveProperty('customFxRate');
+        expect(settings.at(-1)).not.toHaveProperty('customFxCurrency');
+
+        post.mockImplementationOnce(async () => {
+            await panel.bridge.pollNow();
+            return { status: 409, body: { ok: false, messages: [{ command: 'configSaveFailed', key: 'customFxRate' }],
+                result: { type: 'syncSettingsControls', displayCurrency: 'CAD', customFxRate: 1.4, customFxCurrency: 'CAD',
+                    themeMode: 'light', pollingInterval: 9, panelShowScrollbar: true } } };
+        });
+        expect((await send({ command: 'setAppSetting', key: 'customFxRate', value: 1.4 })).ok).toBe(false);
+        expect(panel.messages.at(-2)).toMatchObject({ command: 'configSaveFailed', key: 'customFxRate' });
+        expect(panel.messages.at(-1)).toEqual({ command: 'syncSettingsControls', type: 'syncSettingsControls',
+            pollingInterval: 9, panelShowScrollbar: true });
+    } finally { await provider.dispose(); }
+});
+
+it('pauses each App bridge independently while allowing manual refresh and observing provider pause changes', async () => {
+    const dir = tmp.make();
+    const provider = createSidecarRuntimeProvider({
+        statePath: join(dir, 'state-v1.json'), autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
+        deps: { homedir: () => dir, discoverLS: async () => null },
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+        const handler = createSidecarHandler(provider, { isSidecarEnv: true });
+        const aux = await openSdk(handler, new Map());
+        const sidebar = await openSdk(handler, new Map(), 'sidebar');
+        const tick = () => vi.advanceTimersByTimeAsync(16_000);
+        const toggle = { command: 'togglePause' };
+        await provider.handleAction({ command: 'switchCalendarMonth', year: 2024, month: 1 });
+        const frames = aux.snapshots.length;
+        const pending = aux.bridge.pollNow(false);
+        await aux.bridge.sendAction(toggle);
+        await pending;
+        expect(aux.snapshots).toHaveLength(frames);
+        expect(aux.pauses()).toEqual([true]);
+        expect(provider.getState().isPaused).toBe(false);
+        expect(aux.events).not.toContain('togglePause');
+        const auxPolls = aux.polls(), sidebarPolls = sidebar.polls();
+        aux.hide(true);
+        aux.hide(false);
+        await aux.bridge.sendAction({ command: 'refresh' });
+        expect(aux.snapshots.length).toBeGreaterThan(frames);
+        await tick();
+        expect(aux.polls()).toBe(auxPolls);
+        expect(sidebar.polls()).toBeGreaterThan(sidebarPolls);
+        expect(sidebar.pauses()).toEqual([]);
+
+        await sidebar.bridge.sendAction(toggle);
+        const held = sidebar.polls();
+        aux.hide(true);
+        await aux.bridge.sendAction(toggle);
+        await tick();
+        expect(aux.polls()).toBe(auxPolls);
+        aux.hide(false);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(aux.polls()).toBeGreaterThan(auxPolls);
+        expect(aux.pauses()).toEqual([true, false]);
+        expect(sidebar.polls()).toBe(held);
+
+        await provider.handleAction(toggle);
+        await tick();
+        expect(aux.pauses().at(-1)).toBe(true);
+        await sidebar.bridge.sendAction({ command: 'refresh' });
+        await sidebar.bridge.sendAction(toggle);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sidebar.polls()).toBeGreaterThan(held);
+        expect(sidebar.pauses().at(-1)).toBe(true);
+        expect(provider.getState().isPaused).toBe(true);
+        await provider.handleAction(toggle);
+        await tick();
+        expect(aux.pauses().at(-1)).toBe(false);
+        expect(sidebar.pauses().at(-1)).toBe(false);
+    } finally {
+        vi.useRealTimers();
+        await provider.dispose();
+    }
+});
 
 describe('v2 panel privacy lifetime', () => {
     it('reasserts strict before SDK focus and polling after language reload, isolated by window and pane', async () => {

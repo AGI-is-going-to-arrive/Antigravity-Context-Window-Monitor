@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import { createSidecarRuntimeProvider } from '../../src/app/sidecar-runtime';
+import { inPanelScope } from '../../src/app/sidecar-types';
+import { getHostBridgeScript } from '../../src/app/host-bridge';
 import { buildDisplayMetadata, withDisplayMetadata } from '../../src/core/display-identity';
 import { DailyStore } from '../../src/daily-store';
 import { parseGMEntry } from '../../src/gm/parser';
@@ -20,7 +23,10 @@ vi.mock('../../src/client/generated/client-bundles.generated', async () => {
         bundle: true, write: false, minify: true, platform: 'browser', format: 'iife',
         globalName: '__ACM_WEBVIEW_FACTORY__', target: ['es2022', 'chrome120'],
     });
-    return { WEBVIEW_CLIENT_BUNDLE: client.outputFiles[0].text, WEBVIEW_CLIENT_BUILD_ID: 'offline-dashboard' };
+    return {
+        WEBVIEW_CLIENT_BUNDLE: client.outputFiles[0].text, WEBVIEW_CLIENT_BUILD_ID: 'offline-dashboard',
+        CDP_OVERLAY_CLIENT_BUILD_ID: 'offline-overlay', CDP_OVERLAY_CLIENT_BUNDLE: '',
+    };
 });
 
 const chrome = [
@@ -198,6 +204,145 @@ function fixture(lang: 'en' | 'zh', store: DailyStore) {
 }
 
 describe.skipIf(!chrome)('Dashboard scope in offline Chromium', () => {
+    it.each(['app-sidecar', 'ide'] as const)('keeps %s rates bound to their edited currency across two panel snapshots', async surface => {
+        const dir = mkdtempSync(join(tmpdir(), 'acm-rate-'));
+        const provider = createSidecarRuntimeProvider({
+            statePath: join(dir, 'state.json'), autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
+            enableAgyUsageAutoFallback: false, deps: { homedir: () => dir, discoverLS: async () => null },
+        });
+        try {
+            const frame = async (displayCurrency: string) => {
+                const reply = await provider.handleAction({ command: 'setAppSetting', key: 'displayCurrency', value: displayCurrency, viewMode: 'aux' });
+                expect(reply.ok).toBe(true);
+                const { tabs, data } = await provider.getSnapshot({
+                    subject: inPanelScope({ verifiedPrincipalId: 'fixture', boundWindowId: 'panel', sessionId: 'sidebar' }, 'sdk'),
+                    viewMode: 'sidebar', authScope: 'sdk', includeTabs: true,
+                });
+                expect(tabs).not.toHaveProperty('settings');
+                expect(tabs?.requests?.includes('data-req-m="cost"')).toBe(true);
+                expect(data?.appSettings).toMatchObject({ displayCurrency });
+                return { tabs: { requests: tabs?.requests }, data: { appSettings: data?.appSettings }, privacyMasked: true, displayPolicy: 'strict' };
+            };
+            const frames = [await frame('CAD'), await frame('JPY')];
+            const app = surface === 'app-sidecar';
+            const html = buildMonitorDocumentHtml({
+                surface, initialTab: 'settings', privacyMasked: true, appSettings: { displayCurrency: 'CAD' },
+                extraHeadHtml: `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+                <script>
+                const sent = [], frames = ${JSON.stringify(frames).replaceAll('<', '\\u003c')};
+                let index = 0, reply;
+                const app = ${app};
+                if (app) {
+                    window.sidecar = { fetch: async (url, options) => ({ ok: true, status: 200, json: async () => {
+                        if (!options.body) return { unchanged: false, snapshot: structuredClone(frames[index]) };
+                        sent.push(JSON.parse(options.body));
+                        return new Promise(resolve => reply = resolve);
+                    } }) };
+                } else {
+                    window.acquireVsCodeApi = () => ({ getState: () => ({}), setState() {}, postMessage: message => sent.push(message) });
+                }
+                </script>${app ? `<script>${getHostBridgeScript({ autoPoll: false, viewMode: 'sidebar' })}</script>` : ''}`,
+                extraBodyEndHtml: `<script>
+                (async () => {
+                    const errors = [];
+                    const check = (ok, message) => { if (!ok) errors.push(message); };
+                    const field = id => document.getElementById(id);
+                    const select = field('displayCurrencySelect'), input = field('customFxRateInput');
+                    const feedback = field('customFxRateFeedback');
+                    const edit = value => { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); };
+                    const key = value => input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: value }));
+                    const post = data => window.dispatchEvent(new MessageEvent('message', { data }));
+                    const changes = () => sent.filter(message => message.key === 'customFxRate');
+                    const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+                    const update = async next => {
+                        index = next;
+                        if (app) await window.__ACM_BRIDGE__.pollNow(true);
+                        else post({ command: 'updateTabs', tabs: frames[index].tabs, ...frames[index].data.appSettings, privacyMasked: true });
+                        await settle();
+                    };
+                    const finish = async (ok, customFxRate, setting = 'customFxRate') => {
+                        const result = { command: ok ? 'configSaved' : 'configSaveFailed', key: setting };
+                        const sync = { command: 'syncSettingsControls', ...frames[index].data.appSettings,
+                            customFxCurrency: customFxRate ? 'JPY' : null, customFxRate };
+                        if (app) reply({ ok, messages: [result, sync] });
+                        else { post(result); post(sync); }
+                        await settle();
+                    };
+                    field('costCurrencyHistoryCard').open = true;
+                    await settle();
+                    await update(0);
+                    check(input.placeholder === '1.38' && select.value === 'CAD', 'initial CAD');
+                    await update(1);
+                    check(document.querySelector('[data-req-m=cost] span').textContent.includes('JPY'), 'JPY header');
+                    check(input.placeholder === '154' && select.value === 'JPY' && !input.value, 'JPY settings');
+                    await update(0);
+                    input.focus();
+                    edit('1.4');
+                    await update(1);
+                    key('Enter');
+                    check(select.value === 'JPY' && input.value === '1.4' && input.readOnly && !changes().length
+                        && feedback.textContent.includes('CAD') && input.dataset.customFxCurrency === 'CAD', 'unsubmitted CAD draft');
+                    await update(0);
+                    key('Enter');
+                    await settle();
+                    check(changes().at(-1)?.expectedCurrency === 'CAD' && changes().at(-1)?.value === 1.4, 'CAD retry');
+                    Object.assign(frames[1].data.appSettings, { customFxCurrency: 'JPY', customFxRate: 150 });
+                    await update(1);
+                    await finish(false, app ? 141 : 150);
+                    check(input.readOnly && input.value === '1.4' && feedback.getAttribute('role') === 'alert', 'stale reply');
+                    key('Escape');
+                    check(!input.readOnly && input.value === '150' && input.dataset.customFxCurrency === 'JPY', 'use latest JPY');
+                    edit('');
+                    input.dispatchEvent(new Event('change', { bubbles: true }));
+                    await settle();
+                    check(changes().at(-1)?.expectedCurrency === 'JPY' && changes().at(-1)?.value === null, 'JPY clear');
+                    await finish(true, null);
+                    check(!input.value && !input.readOnly && !input.dataset.customFxCurrency, 'clear confirmed');
+                    edit('152');
+                    key('Enter');
+                    key('Enter');
+                    await settle();
+                    check(changes().length === 3 && changes().at(-1)?.value === 152, 'no duplicate write');
+                    await finish(true, 152);
+                    check(input.value === '152' && !input.readOnly && select.value === 'JPY', 'JPY saved');
+                    if (app) {
+                        edit('153');
+                        key('Enter');
+                        await settle();
+                        frames[1].data.appSettings.customFxRate = 156;
+                        await update(1);
+                        await finish(true, 153);
+                        check(input.value === '156' && !input.readOnly, 'late receipt replaced newer JPY rate: ' + input.value);
+                    }
+                    for (const accepted of [false, true]) {
+                        const prior = input.value;
+                        select.value = 'CAD';
+                        select.dispatchEvent(new Event('change', { bubbles: true }));
+                        await settle();
+                        check(select.disabled && input.readOnly && sent.at(-1).value === 'CAD' && !sent.at(-1).expectedCurrency, 'switch pending');
+                        if (accepted) index = 0;
+                        await finish(accepted, accepted ? null : Number(prior), 'displayCurrency');
+                        check(!select.disabled && !input.readOnly && select.value === (accepted ? 'CAD' : 'JPY')
+                            && input.value === (accepted ? '' : prior) && input.placeholder === (accepted ? '1.38' : '154'), 'switch receipt');
+                    }
+                    parent.document.body.textContent = JSON.stringify(errors);
+                })().catch(error => parent.document.body.textContent = 'failed-' + error.message);
+                </script>`,
+            });
+            const path = join(dir, 'rates.html');
+            writeFileSync(path, `<!doctype html><body><iframe width="${app ? 360 : 1100}" height="800" srcdoc="${html.replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"></iframe>`);
+            const output = execFileSync(chrome!, [
+                '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
+                '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic',
+                '--user-data-dir=' + join(dir, 'profile'), '--virtual-time-budget=2000', '--dump-dom', pathToFileURL(path).href,
+            ], { encoding: 'utf8', timeout: 17_000, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+            expect(output.match(/<body>([^<]*)<\/body>/)?.[1] ?? output.slice(-160)).toBe('[]');
+        } finally {
+            await provider.dispose();
+            rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+        }
+    });
+
     it.each([['zh', 320], ['en', 1100]] as const)('keeps visible exports and IME edits across refresh (%s, %i)', (lang, width) => {
         const dir = mkdtempSync(join(tmpdir(), 'acm-scope-'));
         const previous = getLanguage();

@@ -8,6 +8,7 @@ import type { Language } from '../src/i18n';
 import { getLanguage, setLanguage, tBi } from '../src/i18n';
 import type { GMCallEntry, GMConversationData, GMSummary } from '../src/gm/types';
 import type { ContextUsage } from '../src/tracker';
+import { buildPublishedMonitorObservation } from '../src/core/context-display';
 import { StatusBarManager } from '../src/statusbar';
 import {
     applyLineBudget,
@@ -799,6 +800,79 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
         expect(item.text).not.toContain('Cache');
         expect((item.tooltip as vscode.MarkdownString).value).not.toContain('Speed & Prompt Cache');
 
+        manager.dispose();
+    });
+
+    it('keeps an empty or missing active conversation isolated without losing today or idle telemetry', () => {
+        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
+        const manager = new StatusBarManager();
+        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const summary = makeGMSummary([
+            makeConv('previous', [makeGMCall({ retries: 1, retryTokensIn: 500 })]),
+            makeConv('empty', []),
+        ]);
+        summary.totalRetryCount = 1;
+        summary.totalRetryTokens = 500;
+        manager.setDisplayPrefs({ showSessionCost: true, showCacheHit: true, showSpeed: true });
+        manager.setTelemetry(summary, 'previous');
+        manager.update(makeContextUsage({ cascadeId: 'previous' }));
+        expect(item.text).toContain('$(credit-card)');
+        expect(manager.buildRichTooltip()).toContain('**Latest Call**');
+
+        for (const [cascadeId, fresh, incomplete] of [
+            ['empty', false, false], ['missing', false, false], ['previous', true, false], ['previous', false, true],
+        ] as const) {
+            const usage = makeContextUsage({ cascadeId, ...(fresh ? { stepCount: 0, contextUsed: 0 } : {}) });
+            manager.setTelemetry(summary, cascadeId);
+            manager.setCostSnapshot({ sessionCostUsd: null, todayCostUsd: 2.50 });
+            manager.update(usage, buildPublishedMonitorObservation({
+                backendEpoch: 1, windowId: 'ide', selectionRevision: 1, dataRevision: 1,
+                subjectCascadeId: cascadeId, usedTokens: usage.contextUsed, compactionLimit: usage.contextLimit,
+                isZeroStepFresh: fresh, isIncomplete: incomplete, sessionCostUsd: null,
+            }));
+            expect(item.text).not.toMatch(/credit-card|tok\/s|Cache/);
+            const hover = manager.buildRichTooltip();
+            expect(hover).toContain('| Cost | — | **$2.50** | — |');
+            expect(hover).not.toMatch(/Latest Call|Retry Waste|tok\/s|Prompt Cache \| \*\*/);
+        }
+
+        manager.setTelemetry(summary);
+        manager.showIdle();
+        expect(item.text).toContain('$(credit-card)');
+        expect(item.text).toContain('64.2 tok/s');
+        expect(manager.buildRichTooltip()).toContain('**Latest Call**');
+        manager.dispose();
+    });
+
+    it('uses the selected speed mode for the latest call and preserves missing timing and cache readings', () => {
+        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
+        const manager = new StatusBarManager();
+        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const call = makeGMCall({ outputTokens: 2000, ttftSeconds: 10, streamingSeconds: 10 });
+        manager.setDisplayPrefs({ showSpeed: true, showCacheHit: true });
+        manager.setTelemetry(makeGMSummary([makeConv('conv-1', [call])]), 'conv-1');
+        manager.update(makeContextUsage(), buildPublishedMonitorObservation({
+            backendEpoch: 1, windowId: 'ide', selectionRevision: 1, dataRevision: 1,
+            subjectCascadeId: 'conv-1', usedTokens: 45000, compactionLimit: 200000,
+            speedMode: 'decode', displaySpeedTps: 200,
+        }));
+        expect(manager.buildRichTooltip()).toContain('10.00s / 20.00s · **200.0 tok/s**');
+        manager.setQuotaDisplayModes({ speedMetricMode: 'e2e' });
+        manager.refreshFromConfig();
+        expect(item.text).toContain('100.0 tok/s E2E');
+        expect(manager.buildRichTooltip()).toContain('10.00s / 20.00s · **100.0 tok/s** E2E');
+        expect(manager.buildRichTooltip()).not.toContain('200.0 tok/s');
+
+        const missing = { ...call, ttftSeconds: 0, cacheReadTokens: 0, cacheTelemetryAvailable: false };
+        manager.setTelemetry(makeGMSummary([makeConv('conv-1', [missing])]), 'conv-1');
+        manager.refreshFromConfig();
+        expect(item.text).not.toMatch(/tok\/s|Cache/);
+        expect(manager.buildRichTooltip()).toContain('— / — · —');
+        expect(manager.buildRichTooltip()).not.toMatch(/tok\/s|0\.00%/);
+
+        manager.setTelemetry(makeGMSummary([makeConv('conv-1', [{ ...missing, cacheTelemetryAvailable: true }])]), 'conv-1');
+        manager.refreshFromConfig();
+        expect(manager.buildRichTooltip()).toContain('**0.00%**');
         manager.dispose();
     });
 

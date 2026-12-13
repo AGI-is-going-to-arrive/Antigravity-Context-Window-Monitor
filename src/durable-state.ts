@@ -41,11 +41,13 @@ import {
     clearLiveAccountEmailsForTesting,
     computeAccountHmacId,
     formatAccountDisplayLabel,
+    getLiveAccountEmails,
     mergeConversationCallsLossless,
     projectWorkspaceState,
     registerLiveAccountEmail,
     registerLiveAccountEmailsFromValue,
     restoreWorkspaceState,
+    transformDailyLedgerAccounts,
     type CanonicalTelemetryTotals,
 } from './core/v2-state-projection';
 import { buildSummaryFromConversations } from './gm/summary';
@@ -257,7 +259,7 @@ export interface AppSettings extends PanelAppearanceSettings {
 }
 
 export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = Object.freeze({
-    themeMode: 'auto',
+    themeMode: 'light',
     autoThemePair: 'light-dark',
     a11yPatternOverlay: false,
     copyRegister: 'plain',
@@ -491,6 +493,13 @@ interface PaletteCommit {
     checksum?: string;
 }
 
+interface FxCommit {
+    expectedCurrency: DisplayCurrencyCode;
+    rate: number | null;
+    committed?: boolean;
+    conflict?: boolean;
+}
+
 function storedPalette(global: DurableGlobalState): PaletteProfile | undefined {
     const raw = global.appSettings?.paletteProfile;
     return raw === undefined ? defaultPaletteProfile() : parsePaletteProfile(raw);
@@ -606,31 +615,16 @@ function deepClone<T>(value: T): T {
     }
 }
 
-function deepEqual(a: unknown, b: unknown): boolean {
+function deepEqual(a: unknown, b: unknown, ignoreUndef = false): boolean {
     if (Object.is(a, b)) { return true; }
-    if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
-        return false;
-    }
+    if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') { return false; }
     if (Array.isArray(a) || Array.isArray(b)) {
-        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
-            return false;
-        }
-        for (let i = 0; i < a.length; i++) {
-            if (!deepEqual(a[i], b[i])) { return false; }
-        }
-        return true;
+        return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => deepEqual(v, b[i], ignoreUndef));
     }
-    const objA = a as Record<string, unknown>;
-    const objB = b as Record<string, unknown>;
-    const keysA = Object.keys(objA);
-    const keysB = Object.keys(objB);
-    if (keysA.length !== keysB.length) { return false; }
-    for (const k of keysA) {
-        if (!hasOwn(objB, k) || !deepEqual(objA[k], objB[k])) {
-            return false;
-        }
-    }
-    return true;
+    const objA = a as Record<string, unknown>, objB = b as Record<string, unknown>;
+    const keysA = ignoreUndef ? Object.keys(objA).filter(k => objA[k] !== undefined) : Object.keys(objA);
+    const keysB = ignoreUndef ? Object.keys(objB).filter(k => objB[k] !== undefined) : Object.keys(objB);
+    return keysA.length === keysB.length && keysA.every(k => hasOwn(objB, k) && deepEqual(objA[k], objB[k], ignoreUndef));
 }
 
 function parseStateFile(raw: string): DurableStateFile | null {
@@ -698,6 +692,8 @@ function mergePlainObjects3Way(
     return result;
 }
 
+export const ACCOUNT_SNAPSHOT_TIMESTAMP_COALESCE_MS = 30 * 60_000;
+
 function isAccountSnapshotArray(value: unknown): value is Array<Record<string, unknown>> {
     return Array.isArray(value)
         && value.every(item => isPlainObject(item) && typeof item.email === 'string' && item.email.length > 0);
@@ -715,6 +711,55 @@ function accountSnapshotTimestampMs(snap: Record<string, unknown>): number {
     return -Infinity;
 }
 
+function accountSnapshotEmailMap(value: unknown): Map<string, Record<string, unknown>> | null {
+    if (!isAccountSnapshotArray(value)) { return null; }
+    const map = new Map(value.map(item => [item.email as string, item] as const));
+    return map.size === value.length ? map : null;
+}
+
+function sameAccountSnapshotData(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+    const strip = ({ lastSeen: _l, savedAt: _s, capturedAt: _c, name: _n, ...rest }: Record<string, unknown>) => rest;
+    return deepEqual(strip(left), strip(right), true);
+}
+
+export function areAccountSnapshotsSubstantivelyEqual(a: unknown, b: unknown): boolean {
+    const mapA = accountSnapshotEmailMap(a), mapB = accountSnapshotEmailMap(b);
+    if (!mapA || !mapB || mapA.size !== mapB.size) { return false; }
+    for (const [email, itemA] of mapA) {
+        const itemB = mapB.get(email);
+        if (!itemB || !sameAccountSnapshotData(itemA, itemB)) { return false; }
+    }
+    return true;
+}
+
+export function isAccountSnapshotTimestampWithinCoalesceWindow(
+    committed: unknown,
+    incoming: unknown,
+    windowMs = ACCOUNT_SNAPSHOT_TIMESTAMP_COALESCE_MS,
+): boolean {
+    if (!(windowMs > 0) || !areAccountSnapshotsSubstantivelyEqual(committed, incoming)) { return false; }
+    const byEmail = accountSnapshotEmailMap(committed)!;
+    return (incoming as Array<Record<string, unknown>>).every(inc => {
+        const com = byEmail.get(inc.email as string);
+        const comTs = com ? accountSnapshotTimestampMs(com) : -Infinity, incTs = accountSnapshotTimestampMs(inc);
+        return Number.isFinite(comTs) && Number.isFinite(incTs) && Math.abs(incTs - comTs) < windowMs;
+    });
+}
+
+function normalizeForNoOp(key: string, value: unknown): unknown {
+    if (key === 'appSettings') { return publicSettings(value); }
+    if (key === 'accountSnapshots' && isAccountSnapshotArray(value)) { return value.map(({ name: _n, ...rest }) => rest); }
+    if (key === 'cachedModelConfigs' && Array.isArray(value)) {
+        return value.map(item => isPlainObject(item) && hasOwn(item, 'tagDescription') && item.tagDescription !== undefined
+            ? { ...item, tagDescription: '' } : item);
+    }
+    return value;
+}
+
+function samePersisted(key: string, current: unknown, incoming: unknown): boolean {
+    return deepEqual(normalizeForNoOp(key, current), normalizeForNoOp(key, incoming), true);
+}
+
 function mergeAccountSnapshotArrays3Way(
     base: unknown,
     disk: Array<Record<string, unknown>>,
@@ -723,7 +768,16 @@ function mergeAccountSnapshotArrays3Way(
     const toMap = (arr: unknown) => isAccountSnapshotArray(arr)
         ? Object.fromEntries(arr.map(x => [x.email as string, x]))
         : undefined;
-    return Object.values(mergeRecordMap3Way(toMap(base), toMap(disk)!, toMap(local)!, (bS, dS, lS) => {
+    const baseMap = toMap(base), diskMap = toMap(disk)!, localMap = toMap(local)!;
+    for (const [email, prior] of Object.entries(baseMap ?? {})) {
+        const diskUnchanged = hasOwn(diskMap, email) && sameAccountSnapshotData(prior, diskMap[email]);
+        const localUnchanged = hasOwn(localMap, email) && sameAccountSnapshotData(prior, localMap[email]);
+        if (diskUnchanged !== localUnchanged) {
+            const unchanged = diskUnchanged ? diskMap : localMap;
+            unchanged[email] = prior;
+        }
+    }
+    return Object.values(mergeRecordMap3Way(baseMap, diskMap, localMap, (bS, dS, lS) => {
         if (deepEqual(dS, lS) || (bS && deepEqual(bS, dS))) { return deepClone(lS); }
         if (bS && deepEqual(bS, lS)) { return deepClone(dS); }
         const dTs = accountSnapshotTimestampMs(dS), lTs = accountSnapshotTimestampMs(lS);
@@ -1637,6 +1691,16 @@ function mergeRecordMap3Way(
         else if (inDisk) { result[key] = deepClone(dVal); }
     }
     return result;
+}
+
+function rebindLedgerOwner(value: unknown, ownerId: string, email: string): unknown {
+    if (!isPlainObject(value) || value.version !== 1) { return value; }
+    const days = isPlainObject(value.lateDays) ? Object.values(value.lateDays) : [];
+    const buckets = [value.accounts, ...days].filter(isPlainObject);
+    if (buckets.some(accounts => hasOwn(accounts, ownerId) && hasOwn(accounts, email))) { return value; }
+    const matched = buckets.some(accounts => hasOwn(accounts, ownerId))
+        || (Array.isArray(value.settled) && value.settled.some(entry => entry?.accountEmail === ownerId));
+    return matched ? transformDailyLedgerAccounts(value, owner => owner === ownerId ? email : owner) : value;
 }
 
 function mergeLedgerAccountsMap3Way(
@@ -2676,6 +2740,7 @@ export interface DurableStateOptions {
 
 interface DiskView {
     historyReceipt?: string;
+    synced: boolean;
     bytes: Buffer | null;
     disk: DurableStateFile;
     data: DurableStateFile;
@@ -3162,6 +3227,7 @@ interface DurableCore {
     disposed?: boolean;
     pa: number;
     rs?: string;
+    sy: boolean;
     ic: boolean;
     cu: number;
     sf: number;
@@ -3179,6 +3245,7 @@ interface DurableCore {
     ls: string;
     bw: Map<string, WorkspaceBinding>;
     m: DirtyMapsView;
+    df: Set<string>;
     ue: Map<string, { base: unknown; disk: unknown }>;
     ec: boolean;
     tm?: ReturnType<typeof setTimeout>;
@@ -3416,7 +3483,7 @@ function inspectDiskState(
             const pending = readOptional(path.join(root, 'manifest.g1.json'));
             if (pending && JSON.parse(pending.toString('utf8')).sourceDigest !== digest('')) { throw storageError(); }
         }
-        return { bytes, data: disk, disk, generation, overlay, legacyUntil: 0 };
+        return { synced: bytes === null, bytes, data: disk, disk, generation, overlay, legacyUntil: 0 };
     }
     onGeneration(generation);
     const curGen = generation.receipt.generation;
@@ -3431,7 +3498,8 @@ function inspectDiskState(
     if (!bytes || (!published && diskDigest === generation.manifest.sourceDigest) || diskDigest === currentOverlay.lastObservedEnvelopeSha256) {
         const historyReceipt = published && floor === curGen && !damagedOverlay && generation.primaryOK && generation.imageOK
             && maybeKey && digest(maybeKey) === generation.manifest.installationKeyDigest ? generation.receipt.checksum : undefined;
-        return { bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil: currentOverlay.legacyWriterActiveUntilMs, historyReceipt };
+        const synced = Boolean(published && !damagedOverlay && generation.primaryOK && generation.imageOK);
+        return { synced, bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil: currentOverlay.legacyWriterActiveUntilMs, historyReceipt };
     }
     if (floor > curGen) { throw storageError('ELEGACYCONFLICT'); }
     const input = structuredClone(disk);
@@ -3477,7 +3545,7 @@ function inspectDiskState(
     restored.global = combined;
     restored.workspaces = mergeLegacyWorkspaces(restored.workspaces, control?.workspaces, baseFull?.workspaces, sanitized.workspaces);
     const legacyUntil = Math.min(Date.now() + 300_000, Math.max(currentOverlay.legacyWriterActiveUntilMs, mtimeMs + 300_000));
-    return { bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil };
+    return { synced: false, bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil };
 }
 
 function mergeStateWithDisk(
@@ -3595,6 +3663,8 @@ function reconcileInMemoryAfterMerge(
     prevBaseGlobal: Record<string, unknown>,
     maps: DirtyMapsView,
     unseenExt: Map<string, { base: unknown; disk: unknown }>,
+    deferredGlobal?: ReadonlySet<string>,
+    diskGlobalBeforeMerge?: Record<string, unknown>,
 ): boolean {
     let extChanged = false;
     const pending = { ...merged, global: { ...merged.global, v2StorageMeta: deepClone(merged.global.v2StorageMeta) } };
@@ -3609,7 +3679,7 @@ function reconcileInMemoryAfterMerge(
     if (pending.global.v2StorageMeta !== undefined) { data.global.v2StorageMeta = pending.global.v2StorageMeta; }
     else { delete data.global.v2StorageMeta; }
     for (const key of Object.keys(data.global)) {
-        if (key !== 'v2StorageMeta' && !hasOwn(merged.global, key) && (maps.dg.get(key) ?? 0) <= targetVersion) {
+        if (key !== 'v2StorageMeta' && !hasOwn(merged.global, key) && (maps.dg.get(key) ?? 0) <= targetVersion && !deferredGlobal?.has(key)) {
             delete data.global[key];
         }
     }
@@ -3632,6 +3702,18 @@ function reconcileInMemoryAfterMerge(
             continue;
         }
         if (dirtyVer === undefined || dirtyVer <= targetVersion) {
+            if (deferredGlobal?.has(k) && hasOwn(data.global, k)) {
+                if (k === 'accountSnapshots' && isAccountSnapshotArray(v) && isAccountSnapshotArray(data.global[k])) {
+                    const nextVal = mergeAccountSnapshotArrays3Way(prevBaseGlobal[k], v, data.global[k]);
+                    if (dirtyVer === undefined && !deepEqual(prevBaseGlobal[k], diskGlobalBeforeMerge ? diskGlobalBeforeMerge[k] : v)) {
+                        const existing = unseenExt.get(k);
+                        unseenExt.set(k, { base: existing ? existing.base : deepClone(prevBaseGlobal[k]), disk: deepClone(v) });
+                    }
+                    if (!deepEqual(data.global[k], nextVal)) { extChanged = true; }
+                    data.global[k] = nextVal;
+                }
+                continue;
+            }
             if (dirtyVer === undefined && DEEP_MERGE_OBJECT_KEYS.has(k) && !deepEqual(prevBaseGlobal[k], v)) {
                 const existing = unseenExt.get(k);
                 unseenExt.set(k, { base: existing ? existing.base : deepClone(prevBaseGlobal[k]), disk: deepClone(v) });
@@ -3676,6 +3758,23 @@ function noteCoreSettings(s: DurableCore, key: string, value: unknown): void {
     for (const [slot, time] of settingTouches({ [key]: s.dt.global[key] }, { [key]: value }, Date.now())) { s.st.set(slot, time); }
 }
 
+function withDeferredDirty(maps: DirtyMapsView, deferred: ReadonlySet<string>, global: Record<string, unknown>, ver: number): DirtyMapsView {
+    if (!deferred.size) { return maps; }
+    const dg = new Map(maps.dg);
+    for (const k of deferred) { if (hasOwn(global, k) && !dg.has(k)) { dg.set(k, ver); } }
+    return { ...maps, dg };
+}
+
+function pruneDeferred(s: DurableCore): void {
+    for (const k of [...s.df]) {
+        if (!hasOwn(s.dt.global, k) || (hasOwn(s.bd.global, k) && samePersisted(k, s.bd.global[k], s.dt.global[k]))) { s.df.delete(k); }
+    }
+}
+
+function settledOrPendingReceipt(s: DurableCore): Promise<DurableStateCommitReceipt> {
+    return s.pv > s.wv ? waitForCommitCore(s, s.pv) : Promise.resolve(getCoreCommitStatus(s));
+}
+
 function readCoreForHost(s: DurableCore, before = publicationStamp(s.fp, s.rt)): DurableStateFile {
     let data: DurableStateFile;
     s.historyReceipt = undefined;
@@ -3683,9 +3782,11 @@ function readCoreForHost(s: DurableCore, before = publicationStamp(s.fp, s.rt)):
         const view = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; });
         data = view.data;
         s.historyReceipt = view.historyReceipt;
+        s.sy = view.synced;
         s.ic = false;
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EINVALIDSTATE') { throw error; }
+        s.sy = false;
         s.ic = true;
         data = { version: 1, global: {}, workspaces: {} };
     }
@@ -3704,9 +3805,28 @@ function getCoreCommitStatus(s: DurableCore): DurableStateCommitReceipt {
     return makeCommitReceipt(false, s.wv, s.pv, active ? 'pending' : 'failed', retryScheduled, s.le, s.lc);
 }
 
+function waitForCommitCore(s: DurableCore, targetRevision = s.pv): Promise<DurableStateCommitReceipt> {
+    const target = Math.max(0, Math.floor(targetRevision));
+    if (s.wv >= target) {
+        return Promise.resolve(s.ic ? getCoreCommitStatus(s) : makeCommitReceipt(true, s.wv, s.pv, 'committed', false));
+    }
+    if (!s.fi && !s.tm && !s.rtm && s.cf > 0) {
+        return Promise.resolve(makeCommitReceipt(false, s.wv, s.pv, 'failed', false, s.le, s.lc));
+    }
+    return new Promise<DurableStateCommitReceipt>(resolve => {
+        const waiters = s.wt.get(target) || [];
+        waiters.push(resolve);
+        s.wt.set(target, waiters);
+    });
+}
+
 function scheduleCoreSave(s: DurableCore, telemetry = false): Promise<DurableStateCommitReceipt> {
     if (!s.rtm && s.cf > s.mr) { s.cf = 0; }
     const version = ++s.pv;
+    if (s.df.size) {
+        for (const k of s.df) { if (hasOwn(s.dt.global, k) && !s.m.dg.has(k)) { s.m.dg.set(k, version); } }
+        s.df.clear();
+    }
     const pending = new Promise<DurableStateCommitReceipt>(resolve => {
         const waiters = s.wt.get(version) || [];
         waiters.push(resolve);
@@ -3751,10 +3871,12 @@ function setCoreValue(
     value = frozenCopy(value);
     validWrite(value);
     if (['__proto__', 'constructor', 'prototype', 'v2StorageMeta', 'paletteProfile'].includes(key)) { throw storageError('ERESERVEDKEY'); }
+    const canShortCircuit = isExplicitWrite && s.sy && !s.ic && s.cf === 0 && s.rs !== undefined;
     if (kind === 'global') {
         let effectiveValue = value;
+        const unseen = isExplicitWrite ? s.ue.get(key) : undefined;
+        const hadUnseenExternal = Boolean(isExplicitWrite && unseen && supportedAccounting(key, value));
         if (isExplicitWrite) {
-            const unseen = s.ue.get(key);
             if (unseen && supportedAccounting(key, value)) {
                 s.ue.delete(key);
                 effectiveValue = mergeConcurrentValue(key, unseen.base, unseen.disk, value);
@@ -3763,6 +3885,20 @@ function setCoreValue(
                 effectiveValue = normalizeQuotaCapPersistedState(effectiveValue);
             }
         }
+        if (canShortCircuit && !hadUnseenExternal) {
+            if (!s.m.sg.has(key) && (hasOwn(s.dt.global, key) ? samePersisted(key, s.dt.global[key], effectiveValue) : effectiveValue === undefined)) {
+                return settledOrPendingReceipt(s);
+            }
+            if (key === 'accountSnapshots' && !(s.fi && s.m.dg.has(key)) && hasOwn(s.bd.global, key)
+                && isAccountSnapshotTimestampWithinCoalesceWindow(s.bd.global[key], effectiveValue)) {
+                s.dt.global[key] = effectiveValue;
+                s.m.sg.delete(key);
+                if (s.pv > s.wv && !s.fi) { s.m.dg.set(key, s.pv); s.df.delete(key); }
+                else { s.df.add(key); }
+                return settledOrPendingReceipt(s);
+            }
+        }
+        s.df.delete(key);
         noteCoreSettings(s, key, effectiveValue);
         s.dt.global[key] = effectiveValue;
         if (isExplicitWrite) {
@@ -3773,6 +3909,12 @@ function setCoreValue(
         }
     } else {
         const bucketKey = workspaceKey || '__default__';
+        if (canShortCircuit && !s.m.sw.get(bucketKey)?.has(key)) {
+            const ws = hasOwn(s.dt.workspaces, bucketKey) ? s.dt.workspaces[bucketKey] : undefined;
+            if (ws && hasOwn(ws, key) ? deepEqual(ws[key], value, true) : value === undefined) {
+                return settledOrPendingReceipt(s);
+            }
+        }
         ensureWorkspace(s.dt.workspaces, bucketKey)[key] = value;
         if (isExplicitWrite) {
             let wsDirty = s.m.dw.get(bucketKey);
@@ -3803,20 +3945,25 @@ function createCoreBucket(s: DurableCore, kind: 'global' | 'workspace', workspac
         },
         update: async (key: string, value: unknown): Promise<void> => {
             const receipt = await setCoreValue(s, kind, key, value, workspaceKey, true);
-            if (receipt.committed && fallback && mirrorable(key, value)) { await fallback.update(key, value); }
+            if (receipt.committed && fallback && mirrorable(key, value) && !deepEqual(fallback.get(key, undefined), value)) {
+                await fallback.update(key, value);
+            }
             return receipt as unknown as void;
         },
     };
 }
 
-async function flushCore(s: DurableCore, palette?: PaletteCommit, resume?: string): Promise<DurableStateCommitReceipt> {
+async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit, resume?: string): Promise<DurableStateCommitReceipt> {
     if (s.fi) { return await s.fi; }
-    if (!palette && !resume && s.pv <= s.wv) { return getCoreCommitStatus(s); }
+    if (!transaction && !resume && s.pv <= s.wv) { return getCoreCommitStatus(s); }
 
-    const priorReceipt = palette && getCoreCommitStatus(s);
+    const palette = transaction && 'base' in transaction ? transaction : undefined;
+    const fx = transaction && 'expectedCurrency' in transaction ? transaction : undefined;
+    const priorReceipt = transaction && getCoreCommitStatus(s);
     const targetVersion = s.pv;
     const localSnapshot = deepClone(s.dt);
     const dirtyAppSnap = new Map(s.m.da);
+    const deferredSnap = new Set(s.df);
     const snapshotBaseData = deepClone(s.bd);
     const imports = new Map(s.li);
     const touches = new Map(s.st);
@@ -3885,13 +4032,22 @@ async function flushCore(s: DurableCore, palette?: PaletteCommit, resume?: strin
                 verifyRollbackEnvelope(original.rollback);
                 originalRollback = original.rollback;
             }
-            const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion, s.m, dirtyAppSnap);
+            const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion,
+                resume ? s.m : withDeferredDirty(s.m, deferredSnap, localSnapshot.global, targetVersion), dirtyAppSnap);
             if (palette) { (merged.global.appSettings ??= {}).paletteProfile = palette.candidate; }
             if (view.legacyUntil > Date.now() && view.bytes) {
                 const settings = mergePendingSettings(view.data.global, snapshotBaseData.global, localSnapshot.global, touches, fs.statSync(s.fp).mtimeMs);
                 for (const name of ['appSettings', 'languagePreference', 'customModelPricing']) {
                     if (Object.hasOwn(settings, name)) { merged.global[name] = settings[name]; } else { delete merged.global[name]; }
                 }
+            }
+            if (fx) {
+                if (s.disposed || normalizeAppSettings(merged.global.appSettings).displayCurrency !== fx.expectedCurrency) {
+                    fx.conflict = true;
+                    throw storageError('EFXCONFLICT');
+                }
+                const { customFxRate, customFxCurrency } = bindCustomFxRate(fx.expectedCurrency, fx.rate);
+                Object.assign(merged.global.appSettings ??= {}, { customFxRate, customFxCurrency });
             }
             for (const k of ['gmTrackerState', 'gmDetailedSummary', 'activityTrackerState']) {
                 if (s.m.dg.has(k) && !deepEqual(view.data.global[k], snapshotBaseData.global[k]) && !deepEqual(view.data.global[k], localSnapshot.global[k])) {
@@ -4042,32 +4198,34 @@ async function flushCore(s: DurableCore, palette?: PaletteCommit, resume?: strin
             const prevBaseGlobal = s.bd.global;
             s.bd = frozenCopy(restored);
             s.ls = JSON.stringify(restored);
-            if (reconcileInMemoryAfterMerge(s.dt, restored, targetVersion, prevBaseGlobal, s.m, s.ue)) { s.ec = true; }
+            if (reconcileInMemoryAfterMerge(s.dt, restored, targetVersion, prevBaseGlobal, s.m, s.ue, s.df, view.data.global)) { s.ec = true; }
+            pruneDeferred(s);
             for (const [scope, source] of imports) { if (s.li.get(scope) === source) { s.li.delete(scope); } }
             for (const [slot, time] of touches) { if (s.st.get(slot) === time) { s.st.delete(slot); } }
             clearDirtyMapsUpTo(s.m, targetVersion);
+            s.sy = true;
             s.ic = false;
             s.rs = stamp;
             s.historyReceipt = !live ? generation.receipt.checksum : undefined;
             writeSucceeded = true;
         } catch (err) {
             s.historyReceipt = undefined;
-            if (palette || resume) { s.rs = undefined; }
+            if (transaction || resume) { s.rs = undefined; }
             failureCode = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
                 ? (err as { code: string }).code
                 : undefined;
             if (['ENOSPC', 'EROFS', 'EDQUOT'].includes(failureCode ?? '')) { s.cu = monotonicNowMs() + 300_000; }
             if (failureCode === 'EINVALIDSTATE') { s.ic = true; }
             failureMessage = 'Durable state not committed';
-            if (!palette && !resume) { console.warn('[Antigravity Context Monitor] Durable state not committed:', failureCode ?? 'ESTORAGEUNAVAILABLE'); }
+            if (!transaction && !resume) { console.warn('[Antigravity Context Monitor] Durable state not committed:', failureCode ?? 'ESTORAGEUNAVAILABLE'); }
         } finally {
             for (const lock of locks.reverse()) { await lock.release(); }
         }
 
-        if (palette && priorReceipt) {
+        if (transaction && priorReceipt) {
             // This one-shot transaction owns no ordinary revisions. A flush
             // waiting on the shared writer must still drain its own updates.
-            palette.committed = writeSucceeded;
+            transaction.committed = writeSucceeded;
             s.fi = null;
             if (!s.tm && s.pv > s.wv) { void flushCore(s); }
             return priorReceipt;
@@ -4112,6 +4270,7 @@ export class DurableState {
             gn: 0,
             cg: null,
             pa: 0,
+            sy: false,
             ic: false,
             cu: 0,
             sf: Infinity,
@@ -4129,6 +4288,7 @@ export class DurableState {
             ls: '',
             bw: new Map(),
             m: { dg: new Map(), da: new Map(), dw: new Map(), sg: new Map(), sw: new Map(), db: new Map() },
+            df: new Set(),
             ue: new Map(),
             ec: false,
             cf: 0,
@@ -4141,6 +4301,38 @@ export class DurableState {
         s.bd = frozenCopy(s.dt);
         s.ls = JSON.stringify(s.dt);
         this._s = s;
+    }
+
+    restoredAccountId(email: string): string | null {
+        const generation = this._s.cg;
+        if (!generation || this._s.disposed || this._s.ic) { return null; }
+        registerLiveAccountEmail(email);
+        if (!getLiveAccountEmails().includes(email)) { return null; }
+        try {
+            const key = readInstallationKey(this._s.rt);
+            if (digest(key) !== generation.manifest.installationKeyDigest) { return null; }
+            const ownerId = computeAccountHmacId(email, key);
+            const state = this._s;
+            const previous = state.bd.global.dailyLedgerState;
+            const baseline = rebindLedgerOwner(previous, ownerId, email);
+            const current = state.dt.global.dailyLedgerState;
+            const local = rebindLedgerOwner(current, ownerId, email);
+            const pending = state.ue.get('dailyLedgerState');
+            if (pending) {
+                const base = rebindLedgerOwner(pending.base, ownerId, email);
+                const disk = rebindLedgerOwner(pending.disk, ownerId, email);
+                if (base !== pending.base || disk !== pending.disk) { state.ue.set('dailyLedgerState', { base, disk }); }
+            }
+            if (baseline !== previous) {
+                const global = Object.freeze({ ...state.bd.global, dailyLedgerState: frozenCopy(baseline) });
+                state.bd = Object.freeze({ ...state.bd, global });
+                state.ls = JSON.stringify(state.bd);
+            }
+            if (local !== current) { state.dt.global.dailyLedgerState = local; }
+            return ownerId;
+        } catch {
+            return null;
+        }
     }
 
     globalBucket(fallback?: StateBucket, identity?: MementoScopeIdentity): StateBucket {
@@ -4180,6 +4372,11 @@ export class DurableState {
             if (!['monitorSnapshotState', 'lastKnownModel', 'pinnedConversationId', 'lockToMainAgent'].includes(key)) { throw storageError('ERESERVEDKEY'); }
             const owned = frozenCopy(value);
             validWrite(owned);
+            const existing = read();
+            if (s.sy && !s.ic && s.cf === 0 && s.rs !== undefined && existing
+                && (hasOwn(existing, key) ? deepEqual(existing[key], owned, true) : owned === undefined)) {
+                return settledOrPendingReceipt(s);
+            }
             const bucket = mutableWorkspaceBucket(s.dt.global, roots);
             const dirty = s.m.db.get(workspaceKey) ?? new Map<string, number>();
             s.m.db.set(workspaceKey, dirty);
@@ -4346,6 +4543,21 @@ export class DurableState {
         return (await this.patchAppSettingsWithReceipt(patch)).settings;
     }
 
+    async applyCustomFxRate(expectedCurrency: unknown, rate: number | null): Promise<DurableStateCommitReceipt> {
+        const state = this._s;
+        const failed = (code: string) => makeCommitReceipt(false, state.wv, state.pv, 'failed', false, undefined, code);
+        if (!isCurrencyCode(expectedCurrency) || (rate !== null && !isValidCustomFxRate(rate))) { return failed('EINVALIDFX'); }
+        while (state.fi || state.pv > state.wv) {
+            const receipt = await this.flush();
+            if (!receipt.committed) { return receipt; }
+        }
+        if (state.disposed) { return failed('ESTORAGEUNAVAILABLE'); }
+        const write: FxCommit = { expectedCurrency: normalizeCurrencyCode(expectedCurrency), rate };
+        await flushCore(state, write);
+        if (!write.committed) { return failed(write.conflict ? 'EFXCONFLICT' : 'ESTORAGEUNAVAILABLE'); }
+        return makeCommitReceipt(true, state.wv, state.pv, 'committed', false);
+    }
+
     async patchAppSettingsWithReceipt(
         patch: Partial<AppSettings>,
     ): Promise<{ settings: AppSettings; receipt: DurableStateCommitReceipt }> {
@@ -4389,19 +4601,7 @@ export class DurableState {
     getCommitStatus(): DurableStateCommitReceipt { return getCoreCommitStatus(this._s); }
 
     waitForCommit(targetRevision = this._s.pv): Promise<DurableStateCommitReceipt> {
-        const s = this._s;
-        const target = Math.max(0, Math.floor(targetRevision));
-        if (s.wv >= target) {
-            return Promise.resolve(s.ic ? getCoreCommitStatus(s) : makeCommitReceipt(true, s.wv, s.pv, 'committed', false));
-        }
-        if (!s.fi && !s.tm && !s.rtm && s.cf > 0) {
-            return Promise.resolve(makeCommitReceipt(false, s.wv, s.pv, 'failed', false, s.le, s.lc));
-        }
-        return new Promise<DurableStateCommitReceipt>(resolve => {
-            const waiters = s.wt.get(target) || [];
-            waiters.push(resolve);
-            s.wt.set(target, waiters);
-        });
+        return waitForCommitCore(this._s, targetRevision);
     }
 
     getFilePath(): string { return this._s.fp; }
@@ -4447,6 +4647,7 @@ export class DurableState {
         const s = this._s;
         s.disposed = true;
         s.bw.clear();
+        s.df.clear();
         clearCoreTimers(s);
         if (s.wt.size > 0) {
             resolveWaitersUpTo(
@@ -4488,9 +4689,9 @@ export class DurableState {
         const serialized = JSON.stringify(diskData);
         if (serialized === s.ls) { return hadBufferedExternal; }
         const prevBaseGlobal = s.bd.global;
-        const merged = mergeStateWithDisk(diskData, s.dt, s.bd, s.pv, s.m);
+        const merged = mergeStateWithDisk(diskData, s.dt, s.bd, s.pv, withDeferredDirty(s.m, s.df, s.dt.global, s.pv));
         for (const [key, value] of Object.entries(merged.global)) {
-            if (!s.m.dg.has(key) && DEEP_MERGE_OBJECT_KEYS.has(key) && !deepEqual(prevBaseGlobal[key], value)) {
+            if (!s.m.dg.has(key) && DEEP_MERGE_OBJECT_KEYS.has(key) && !deepEqual(prevBaseGlobal[key], s.df.has(key) ? diskData.global[key] : value)) {
                 const existing = s.ue.get(key);
                 s.ue.set(key, { base: existing ? existing.base : deepClone(prevBaseGlobal[key]), disk: deepClone(value) });
             }
@@ -4498,6 +4699,7 @@ export class DurableState {
         s.dt = merged;
         s.bd = frozenCopy(diskData);
         s.ls = serialized;
+        pruneDeferred(s);
         return true;
     }
 }

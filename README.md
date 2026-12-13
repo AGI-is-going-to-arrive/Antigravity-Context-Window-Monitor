@@ -54,7 +54,7 @@ Reload the IDE window (`Developer: Reload Window`). Open the panel anytime with 
 
 ### 3. Optional Opt-In Enhancements (Zero Binary Patching)
 
-- **Persistent CDP Overlays (App, default `OFF`):** Core Sidecar (`AUX_PANE` / `SIDEBAR`) and Native HUD work with zero CDP. **Settings → Overlays & CDP** provides 1-click **Create Persistent Launcher** (`26/28/30/32px` Composer Ring presets; or run `node scripts/install-app-plugin.mjs --setup-cdp-launcher`). See [v2 overlay behavior](docs/magpie-upgrade-v2/USAGE-REDESIGN.md#compat) and the [v1.18.4 launcher guide](docs/cdp-overlays.md).
+- **App overlays (off by default).** Neither Sidecar panel nor the native HUD needs CDP. For the optional TopBar and Composer Ring, choose **Settings → Overlays & CDP → Create Persistent Launcher** or run `node scripts/install-app-plugin.mjs --setup-cdp-launcher`. See the [CDP overlay guide](docs/cdp-overlays.md) and [compatibility checks](docs/magpie-upgrade-v2/USAGE-REDESIGN.md#compat).
 - **Opt-In `agy` CLI `statusLine`:** Point `~/.gemini/antigravity-cli/settings.json` at `~/.gemini/config/plugins/antigravity-context-monitor/bin/agy-statusline.mjs` (`--show-quota-value`, `--show-cache`, `--quota-mode <left|used>`, `--lang <en|zh>`, `--privacy-mask`). See [v1.18.4 CLI guide](docs/telemetry-and-pricing.md).
 
 ## Highlights in v2.0.0
@@ -92,15 +92,15 @@ Check remaining 5h and weekly quotas, reset times and individual model readings.
 [![Quotas](docs/images/en/models-quotas.webp)](docs/images/en/models-quotas.webp)
 
 ### Settings
-Open **Appearance & Language → [Palette](docs/magpie-upgrade-v2/PALETTES.md#english)** to preview all 36 light/dark pairs or edit your own. Choose theme, patterns, language and terminology here too. Check the selected Global Rules path before editing. Blank-save and concurrent edit guards protect the file. Keep a local backup.
+App and IDE start with **02 Pop** on **Light** unless you’ve saved a preference. Open **Settings → Appearance & Language → [Palette](docs/magpie-upgrade-v2/PALETTES.md#english)**, preview one of 36 presets, then choose **Apply**. Set **Theme** separately to use Dark or Follow Antigravity. Check the selected Global Rules path before editing. Blank-save and concurrent edit guards protect the file. Keep a local backup.
 [![Settings](docs/images/en/settings-global-rules.webp)](docs/images/en/settings-global-rules.webp)
 
 ### Antigravity IDE
-Inspect the 8-state Base64 SVG status-bar hover (`<= 2,400 / 3,200 / 5,200` caps) and full 7-tab Webview alongside your editor.
+Pin a conversation in the panel or choose **Follow Active**. Hover over the IDE status bar for details. To show speed, input reuse or estimated session cost directly on the bar, enable them in **Settings → Appearance & Language → IDE status bar**.
 [![Antigravity IDE](docs/images/en/ide-light.webp)](docs/images/en/ide-light.webp)
 
 ### App overlays
-Use the zero-CDP 6-chip `#nativeHudHost` bar, or opt into the `< 1,843 B` 5-tab TopBar pill cluster and `26–32px` 7-arc Composer Ring.
+Click the optional TopBar or Composer Ring to check context, speed, first-token latency, cache reuse and estimated cost. If you see **Summary only**, open the panel for details. Pausing automatic updates in one App panel leaves the other running.
 [![App overlays](docs/images/en/cdp-overlays.webp)](docs/images/en/cdp-overlays.webp)
 
 ## Thresholds & Quick Troubleshooting
@@ -126,7 +126,7 @@ Use the zero-CDP 6-chip `#nativeHudHost` bar, or opt into the `< 1,843 B` 5-tab 
 
 ## Guides and license
 
-Maintained by **AGI-is-going-to-arrive**. [Architecture](docs/architecture.md) · [Telemetry, pricing and CLI status line (v1.18.4)](docs/telemetry-and-pricing.md) · [CDP overlays (v1.18.4)](docs/cdp-overlays.md) · [Design system](DESIGN.md) · [Product specification](PRODUCT.md) · [MIT License](LICENSE)
+Maintained by **AGI-is-going-to-arrive**. [Architecture](docs/architecture.md) · [Telemetry, pricing and CLI status line (v1.18.4)](docs/telemetry-and-pricing.md) · [CDP overlays](docs/cdp-overlays.md) · [Design system](DESIGN.md) · [Product specification](PRODUCT.md) · [MIT License](LICENSE)
 
 ## Acknowledgments
 

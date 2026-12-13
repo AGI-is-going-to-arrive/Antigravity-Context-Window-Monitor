@@ -130,13 +130,13 @@ describe('IDE palette settings', () => {
         const pair = set('autoThemePair', 'paper-ink');
         try {
             await firstOnDisk;
-            await set('themeMode', 'light');
-            expect(getSharedAppSettings().themeMode).toBe('light');
+            await set('themeMode', 'auto');
+            expect(getSharedAppSettings().themeMode).toBe('auto');
         } finally {
             release();
             await pair;
         }
-        const expected = { autoThemePair: 'paper-ink', themeMode: 'light' };
+        const expected = { autoThemePair: 'paper-ink', themeMode: 'auto' };
         const disk = new DurableState(file);
         try { expect(disk.getAppSettings()).toMatchObject(expected); }
         finally { disk.dispose(); }
@@ -144,5 +144,28 @@ describe('IDE palette settings', () => {
             .toEqual(['themeMode', 'autoThemePair']);
         expect(getSharedAppSettings()).toMatchObject(expected);
         expect(messages.filter(m => m.command === 'syncSettingsControls').at(-1)).toMatchObject(expected);
+    });
+
+    it('rejects a stale IDE currency without overwriting an App rate, then accepts an explicit retry', async () => {
+        await set('displayCurrency', 'CAD');
+        const app = new DurableState(file, { debounceMs: 0 });
+        try {
+            await app.patchAppSettings({ displayCurrency: 'JPY', customFxRate: 151 });
+            const edit = { command: 'setAppSetting', key: 'customFxRate', expectedCurrency: 'CAD', value: 1.4 };
+            messages.length = 0;
+            await receive(edit);
+            expect(messages).toContainEqual(expect.objectContaining({ command: 'configSaveFailed', key: 'customFxRate' }));
+            expect(messages).not.toContainEqual(expect.objectContaining({ command: 'configSaved', key: 'customFxRate' }));
+            for (const command of ['syncSettingsControls', 'updateTabs']) {
+                expect(messages).toContainEqual(expect.objectContaining({ command, displayCurrency: 'JPY', customFxCurrency: 'JPY', customFxRate: 151 }));
+            }
+            await receive({ ...edit, expectedCurrency: 'JPY', value: 150 });
+            expect(messages).toContainEqual(expect.objectContaining({ command: 'configSaved', key: 'customFxRate' }));
+            app.reloadIfChanged();
+            expect(app.getAppSettings()).toMatchObject({ displayCurrency: 'JPY', customFxCurrency: 'JPY', customFxRate: 150 });
+            await receive({ ...edit, expectedCurrency: 'JPY', value: null });
+            app.reloadIfChanged();
+            expect(app.getAppSettings()).toMatchObject({ displayCurrency: 'JPY', customFxCurrency: null, customFxRate: null });
+        } finally { app.dispose(); }
     });
 });

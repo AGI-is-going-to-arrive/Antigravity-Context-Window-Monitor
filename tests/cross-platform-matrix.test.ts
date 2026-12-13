@@ -324,11 +324,12 @@ describe('[app-cdp-launcher]', () => {
                     fs.mkdirSync(path.dirname(options.env.ACM_BADGE_ICON_PATH), { recursive: true });
                     fs.writeFileSync(options.env.ACM_BADGE_ICON_PATH, Buffer.from([0, 0, 1, 0, 1, 0]));
                 }
-                for (const p of [options?.env?.ACM_LNK_DESKTOP, options?.env?.ACM_LNK_STARTMENU]) {
-                    if (p) {
-                        fs.mkdirSync(path.dirname(p), { recursive: true });
-                        fs.writeFileSync(p, 'mock-direct-lnk', 'utf8');
+                for (const shortcut of [options?.env?.ACM_LNK_DESKTOP, options?.env?.ACM_LNK_STARTMENU]) {
+                    if (!shortcut || path.extname(shortcut).toLowerCase() !== '.lnk') {
+                        throw new Error('WScript.Shell.CreateShortcut requires a .lnk path for an executable shortcut');
                     }
+                    fs.mkdirSync(path.dirname(shortcut), { recursive: true });
+                    fs.writeFileSync(shortcut, 'mock-direct-lnk', 'utf8');
                 }
                 return '';
             };
@@ -360,7 +361,7 @@ describe('[app-cdp-launcher]', () => {
                 },
             });
 
-            expect(created.ok).toBe(true);
+            expect(created.ok, created.error).toBe(true);
             expect(created.status.installed).toBe(true);
             expect(created.status.launcherPath).toBe(path.join(fakeOneDriveDesktop, 'Antigravity (CDP).lnk'));
             expect(execCalls).toHaveLength(2);
@@ -388,11 +389,18 @@ describe('[app-cdp-launcher]', () => {
             // Env vars passed safely to transactional shortcut staging (.acm-stage-<pid>) before atomic rename
             expect(execCalls[1].env?.ACM_TARGET_EXE).toBe(fakeExe);
             expect(execCalls[1].env?.ACM_WORKDIR).toBe(path.dirname(fakeExe));
-            expect(execCalls[1].env?.ACM_LNK_DESKTOP).toContain(path.join(fakeOneDriveDesktop, 'Antigravity (CDP).lnk.acm-stage-'));
 
             const iconPath = path.join(fakeLocalAppData, 'AntigravityContextMonitor', 'antigravity-cdp.ico');
             const desktopLnk = path.join(fakeOneDriveDesktop, 'Antigravity (CDP).lnk');
             const startMenuLnk = path.join(fakeAppData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Antigravity (CDP).lnk');
+            for (const [staged, destination] of [
+                [execCalls[1].env?.ACM_LNK_DESKTOP, desktopLnk],
+                [execCalls[1].env?.ACM_LNK_STARTMENU, startMenuLnk],
+            ] as const) {
+                expect(path.dirname(staged ?? '')).toBe(path.dirname(destination));
+                expect(path.basename(staged ?? '')).toMatch(/\.acm-stage-\d+-\d+\.lnk$/);
+                expect(fs.existsSync(staged ?? '')).toBe(false);
+            }
             // Legacy .cmd and stale %USERPROFILE%\Desktop shortcut are cleaned up during setup!
             expect(fs.existsSync(legacyCmdPath)).toBe(false);
             expect(fs.existsSync(staleFallbackDesktopLnk)).toBe(false);

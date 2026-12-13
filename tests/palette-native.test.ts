@@ -88,6 +88,22 @@ afterEach(() => {
 });
 
 describe('VS Code status bar and Markdown hover', () => {
+    it('starts with light Pop graphics even on dark hosts, without forcing text onto unknown backgrounds', () => {
+        const { manager, item, hover } = managerFixture();
+        try {
+            manager.setThemePreferences({ hostThemeKind: 'dark' });
+            manager.update(usage());
+            expect(manager.getResolvedTheme()).toMatchObject({ theme: 'light', colors: { bg: '#FFFFFF', meter: '#0090B5' } });
+            expect(hover()[0]).toContain('#0090B5');
+            expect(item.color).toBeUndefined();
+            manager.setThemePreferences({ hostThemeKind: 'dark', themeMode: 'auto' });
+            expect(manager.getResolvedTheme()).toMatchObject({ theme: 'dark', colors: { meter: '#3CD4FC' } });
+            manager.setThemePreferences({ hostThemeKind: 'hc-dark' });
+            expect(manager.getResolvedTheme().theme).toBe('hc-dark');
+            expect(manager.getResolvedTheme().colors).toBeUndefined();
+        } finally { manager.dispose(); }
+    });
+
     it('projects every preset into the native item and hover without recoloring the host background', () => {
         expect(palettePresets).toHaveLength(36);
         const { manager, item, hover } = managerFixture();
@@ -185,9 +201,9 @@ describe('IDE SVG controls', () => {
                         expect(Buffer.from(chart.dataUri.split(',')[1], 'base64').toString()).toBe(chart.svgXml);
                         expect(chart.svgXml).not.toMatch(/var\(|currentColor|<script|href=|u-87654321/i);
                     }
-                    if (theme.startsWith('hc-') || paletteView.activeId === 'neon') {
-                        const legacy = buildStatusBarHoverSvgs(input, windows, { ...options, paletteView: undefined });
-                        expect(charts.map(row => row.dataUri)).toEqual([legacy.context.dataUri, legacy.quota.dataUri]);
+                    if (theme.startsWith('hc-') || paletteView.activeId === 'pop') {
+                        const fallback = buildStatusBarHoverSvgs(input, windows, { ...options, paletteView: undefined });
+                        expect(charts.map(row => row.dataUri)).toEqual([fallback.context.dataUri, fallback.quota.dataUri]);
                     }
                 }
             }
@@ -231,7 +247,7 @@ describe('IDE SVG controls', () => {
         for (const updates of [{ inner: '#542483' }, { ring: '#542483' }, { outer: '#542483' }, { meter: 'url(x)' }]) {
             const edited = edit(updates, {});
             for (const theme of themes) {
-                const opts = { explicitTheme: theme };
+                const opts = { explicitTheme: theme, paletteView: preset(updates.meter ? 'pop' : 'neon') };
                 const a = buildStatusBarHoverSvgs(context, windows, opts);
                 const b = buildStatusBarHoverSvgs(context, windows, { ...opts, paletteView: edited });
                 expect(b.context.svgXml).toBe(a.context.svgXml);
@@ -243,7 +259,7 @@ describe('IDE SVG controls', () => {
     it('preserves the textured Neon print hover when the only edit is to a ring', () => {
         const changed: string[] = [];
         for (const theme of ['paper', 'ink'] as const) {
-            const options = { explicitTheme: theme, a11yPatternOverlay: true };
+            const options = { explicitTheme: theme, a11yPatternOverlay: true, paletteView: preset('neon') };
             const prior = buildStatusBarHoverSvgs(context, windows, options);
             for (const role of ['ring', 'inner', 'outer'] as const) {
                 const view = edit({ [role]: '#532280' }, { [role]: '#F1D4FF' });

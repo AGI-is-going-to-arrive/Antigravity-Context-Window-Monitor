@@ -2288,6 +2288,7 @@ export function showMonitorPanel(p: PanelPayload): void {
         text?: string;
         value?: unknown;
         key?: string;
+        expectedCurrency?: unknown;
         action?: string;
         mode?: string;
         url?: string;
@@ -2689,7 +2690,9 @@ export function showMonitorPanel(p: PanelPayload): void {
             || (msg.command === 'setConfig' && isPanelAppearanceKey(msg.key)))) {
             if (msg.key === 'languagePreference') { cancelLanguageCheck(); }
             const bridge = getIdePanelHostBridge();
-            const res = await bridge.updateSharedAppSetting(msg.key, msg.value);
+            const res = msg.key === 'customFxRate' && msg.expectedCurrency !== undefined
+                ? await bridge.updateSharedAppSetting(msg.key, msg.value, msg.expectedCurrency)
+                : await bridge.updateSharedAppSetting(msg.key, msg.value);
             if (panelHostNonce !== ownerNonce) { return; }
             if (res.ok && res.committed !== false) {
                 lastAppSettings = bridge.getSharedAppSettings();
@@ -2761,6 +2764,11 @@ export function showMonitorPanel(p: PanelPayload): void {
                     key: res.normalizedKey || msg.key,
                     error: res.error || 'Failed to persist setting',
                 });
+                if (msg.key === 'customFxRate' || msg.key === 'displayCurrency') {
+                    lastAppSettings = bridge.getSharedAppSettings();
+                    postSettingsControlSync();
+                    postCurrentTabs();
+                }
                 if (msg.key === 'languagePreference') {
                     safePostMessage({
                         command: 'syncSettingsControls',
@@ -4582,6 +4590,9 @@ function renderCurrentPanel(allowHistory: boolean, document?: DocumentRequest, h
     safePostMessage({
         command: 'updateTabs',
         paletteView: params.paletteView,
+        displayCurrency: params.appSettings?.displayCurrency,
+        customFxRate: params.appSettings?.customFxRate,
+        customFxCurrency: params.appSettings?.customFxCurrency,
         tabs,
         privacyMasked: panelPrivacyMasked,
         displayPolicy: params.displayPolicy,

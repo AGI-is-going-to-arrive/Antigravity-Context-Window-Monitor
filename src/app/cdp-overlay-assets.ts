@@ -15,7 +15,7 @@ import type { CdpOverlayActionReceipt } from '../client/browser/cdp-overlay-brid
 import { CDP_PAINT_SLOTS, validOverlayPaint } from '../client/browser/cdp-overlay-types';
 export { CDP_ACTION_BINDING_NAME, type CdpOverlayActionReceipt } from '../client/browser/cdp-overlay-bridge';
 import { MONITOR_COLORS } from '../core/monitor-colors';
-import { normalizePaletteView } from '../core/palette-profile';
+import { parsePaletteView } from '../core/palette-profile';
 import { resolveNativePalette } from '../core/palette-resolver';
 import { getRuntimeVersion } from '../core/version';
 import {
@@ -2056,7 +2056,8 @@ export interface OverlayUpdateScriptOptions {
 /** Node only. Resolve both polarities before the per-target envelope is trimmed. */
 export function overlayPaint(payload: CdpOverlayBoundedEnvelope): string | null {
     if (!('paletteView' in payload) || !Object.hasOwn(payload, 'paletteView')) { return null; }
-    const view = normalizePaletteView(payload.paletteView);
+    const view = parsePaletteView(payload.paletteView);
+    if (!view) { return null; }
     if (view.base === 'neon' && !Object.keys(view.light).length && !Object.keys(view.dark).length) {
         return null;
     }
