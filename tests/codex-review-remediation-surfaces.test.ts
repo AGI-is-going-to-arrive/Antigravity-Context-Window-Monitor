@@ -3181,6 +3181,11 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // 2. #R3.5 & #R3.11b in IDE (`extension.ts`)
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'r3-ide-5-11.json');
+        // Keep the background migration's markDone flush out of the two pin
+        // receipts below. Otherwise the injected failure may hit migration.
+        fs.writeFileSync(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH, JSON.stringify({
+            version: 1, global: { legacyMigrationDone: true }, workspaces: {},
+        }));
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue({ ls: null, candidates: [] } as never);
         await activate(makeVscodeContext());
         applyLiveModelStatus({
