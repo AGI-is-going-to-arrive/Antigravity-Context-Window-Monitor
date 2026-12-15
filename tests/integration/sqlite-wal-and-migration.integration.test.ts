@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     CliUsageScanner,
     decodeCliGenMetadataBlob,
@@ -14,6 +14,7 @@ import {
 } from '../helpers/factories';
 
 type DatabaseSyncCtor = new (p: string, opts?: { readOnly?: boolean }) => {
+    location(): string | null;
     exec(sql: string): void;
     prepare(sql: string): { run(...args: unknown[]): void };
     close(): void;
@@ -271,6 +272,18 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
             fs.chmodSync(convDir, 0o555);
         }
 
+        // Inspect the private DB after SQLite closes it but before the scanner
+        // removes it. A writable connection can checkpoint even under query_only.
+        const original = [roDbPath, roWalPath].map(p => fs.readFileSync(p));
+        const intact: boolean[] = [];
+        const close = DatabaseSync.prototype.close;
+        const spy = vi.spyOn(DatabaseSync.prototype, 'close').mockImplementation(function (this: InstanceType<DatabaseSyncCtor>) {
+            const file = this.location();
+            close.call(this);
+            if (file && path.basename(file) === path.basename(roDbPath)) {
+                intact.push(file !== roDbPath && fs.readFileSync(file).equals(original[0]));
+            }
+        });
         try {
             const syncScanner = new CliUsageScanner();
             const syncRes = syncScanner.scan({ cliRootDir: readonlyRoot, now, maxAgeDays: 30 });
@@ -284,7 +297,6 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
             expect(syncRes.days[1].inputTokens).toBe(25_000);
             expect(fs.readdirSync(convDir).sort()).toEqual(['sess-active-wal.db', 'sess-active-wal.db-wal']);
 
-            const original = [roDbPath, roWalPath].map(p => fs.readFileSync(p));
             const asyncScanner = new CliUsageScanner();
             const asyncRes = await asyncScanner.scanAsync({ cliRootDir: readonlyRoot, now, maxAgeDays: 30 });
             expect(fs.readFileSync(roDbPath).equals(original[0])).toBe(true);
@@ -294,7 +306,9 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
             expect(asyncRes.days[0].inputTokens).toBe(40_000);
             expect(asyncRes.days[1].inputTokens).toBe(25_000);
             expect(fs.readdirSync(convDir).sort()).toEqual(['sess-active-wal.db', 'sess-active-wal.db-wal']);
+            expect(intact).toEqual([true, true]);
         } finally {
+            spy.mockRestore();
             if (process.platform !== 'win32') {
                 fs.chmodSync(convDir, 0o755);
                 fs.chmodSync(roDbPath, 0o644);

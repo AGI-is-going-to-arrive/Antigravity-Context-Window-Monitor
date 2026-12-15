@@ -1241,7 +1241,9 @@ function openSqliteReadOnlySnapshotSync(
             fs.chmodSync(snapWalPath, 0o600);
         } catch { /* ignore on platforms without POSIX chmod */ }
 
-        const db = new DatabaseSync(snapDbPath, { readOnly: false });
+        // query_only alone still lets the last writable connection checkpoint
+        // WAL pages on close. Keep the private directory writable for -shm.
+        const db = new DatabaseSync(snapDbPath, { readOnly: true });
         try {
             db.exec?.('PRAGMA query_only=ON;');
         } catch { /* ignore if custom wrapper lacks exec */ }
@@ -1305,7 +1307,8 @@ async function openSqliteReadOnlySnapshotAsync(
         await fs.promises.chmod(snapDbPath, 0o600).catch(() => {});
         await fs.promises.chmod(snapWalPath, 0o600).catch(() => {});
 
-        const db = new DatabaseSync(snapDbPath, { readOnly: false });
+        // Read the live WAL without checkpointing it into the clone on close.
+        const db = new DatabaseSync(snapDbPath, { readOnly: true });
         try {
             db.exec?.('PRAGMA query_only=ON;');
         } catch { /* ignore */ }
