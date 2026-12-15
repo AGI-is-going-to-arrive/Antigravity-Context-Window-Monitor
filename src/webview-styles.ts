@@ -1708,6 +1708,37 @@ export function getStyles(): string {
             outline: none;
             min-width: 0;
         }
+        .ses-query {
+            display: flex;
+            flex: 1 1 325px;
+            min-width: 0;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .ses-query select, .ses-query button {
+            height: 32px;
+            padding: 0 8px;
+            min-width: 0;
+            max-width: 100%;
+            border: 1px solid var(--ed-control-border);
+            border-radius: var(--ed-radius-sm);
+            background: var(--ed-input-bg);
+            color: var(--ed-ink);
+            font: inherit;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        .ses-query select { flex: 1 1 110px; text-overflow: ellipsis; }
+        .ses-query #historyModel { flex-grow: 2; }
+        .ses-query #historyCount {
+            color: var(--ed-ink-muted);
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+        .ses-query button:hover { color: var(--ed-accent); }
+        .ses-row[hidden], .ses-group[hidden], #historyEmpty[hidden], .ses-group.is-filtered .is-run { display: none !important; }
         .ses-filters {
             display: flex;
             flex-wrap: wrap;
@@ -2007,6 +2038,7 @@ export function getStyles(): string {
         @media (max-width: 640px) {
             .ses-shortcuts { grid-template-columns: minmax(0, 1fr); }
             .ses-toolbar { flex-direction: column; align-items: stretch; }
+            .ses-query { flex: 0 1 auto; }
             .ses-search-wrap { flex: 1 1 auto; }
             .ses-group-head { flex-direction: column; align-items: flex-start; gap: 6px; }
             .ses-row-head { flex-direction: column; }

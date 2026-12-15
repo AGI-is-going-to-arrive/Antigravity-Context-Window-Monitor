@@ -19,6 +19,7 @@ import { fileURLToPath } from 'url';
 import { currentAICredits } from '../account-credits';
 import { SwarmMemberInventory } from '../core/swarm-member-inventory';
 import { ActivityTracker, type ActivitySummary, type ActivityTrackerState, type StepEvent } from '../activity-tracker';
+import { HistoryArchive } from '../history-archive';
 import type { AccountSnapshot, ResetPool } from '../activity-panel';
 import { isBillingDay, isBillingDaySetting } from '../billing-day';
 import {
@@ -1521,6 +1522,7 @@ export function createSidecarRuntimeProvider(
 
     const initialAppSettings = durableState.getAppSettings();
     const dailyStore = new DailyStore(initialAppSettings.calendarRetentionDays);
+    const historyArchive = new HistoryArchive();
     dailyStore.init(globalState, { maxDays: initialAppSettings.calendarRetentionDays });
     dailyStore.backfillMissingCosts(pricingStore.getCustom());
 
@@ -5327,6 +5329,7 @@ export function createSidecarRuntimeProvider(
         const rawCdpStatus = overlayManager.getStatus();
         const outCdpStatus = effectivePrivacyMasked ? redactCdpStatusForPrivacy(rawCdpStatus) : rawCdpStatus;
         const rawDailyStoreSnap = dailyStore.serialize();
+        historyArchive.refresh(rawDailyStoreSnap, activityTracker.getArchives());
         const outDailyStoreSnap = effectivePrivacyMasked ? redactDailyStoreSnapshotForPrivacy(rawDailyStoreSnap) : rawDailyStoreSnap;
         const outDailyStore = effectivePrivacyMasked ? buildRedactedDailyStore(outDailyStoreSnap) : dailyStore;
         const outDailyLedger: DailyLedger | { active: LedgerAccountBucket[]; settled: LedgerSettledEntry[] } = effectivePrivacyMasked
@@ -5492,14 +5495,14 @@ export function createSidecarRuntimeProvider(
         if (options.renderDocument) {
             return options.renderDocument(params);
         }
-        return buildMonitorDocumentHtml(params);
+        return buildMonitorDocumentHtml({ ...params, historyArchive });
     }
 
     function renderTabsPayload(params: SidecarDocumentParams): Record<string, string | boolean> {
         if (options.renderTabs) {
             return options.renderTabs(params);
         }
-        return buildMonitorTabsPayload(params);
+        return buildMonitorTabsPayload({ ...params, historyArchive });
     }
 
     function buildQuotaSummaryLines(lang: Language = getLanguage(), accountKey?: string): ContextQuotaSummaryLine[] {
@@ -7582,9 +7585,16 @@ export function createSidecarRuntimeProvider(
             }
             case 'calendarSelectDate': {
                 const v = action.date;
+                const previous = calendarSelectedDate;
                 if (v === null || v === undefined || v === '') { calendarSelectedDate = ''; }
                 else if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.trim())) { calendarSelectedDate = v.trim(); }
                 else { return fail(400, 'Invalid calendar date (expected YYYY-MM-DD)'); }
+                if (calendarSelectedDate !== previous) { bumpStateRevision(); }
+                // The client already opened the drawer. Acknowledge the selection
+                // without rebuilding and returning every other dashboard tab.
+                if (action.detailRendered === true) {
+                    return { ok: true, result: { selectedDate: calendarSelectedDate || null } };
+                }
                 return { ok: true, result: { selectedDate: calendarSelectedDate || null }, snapshot: actionSnapshot() };
             }
             case 'calendarJumpDate': {

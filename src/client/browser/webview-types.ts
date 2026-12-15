@@ -37,6 +37,8 @@ export interface WebviewSavedState {
     detailsOpen?: Record<string, boolean>;
     historySearch?: string;
     historyFilter?: string;
+    historyDay?: string;
+    historyModel?: string;
     modelStatsShowErrors?: boolean;
     gmAnomalyFilter?: string;
     zoomLevel?: number;

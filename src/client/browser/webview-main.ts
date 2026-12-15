@@ -14,6 +14,7 @@
  */
 
 import { collectPricingInputOverrides, type PricingInputLike } from '../pricing-overrides';
+import { HistoryIndex, type HistoryFacet } from '../history-index';
 import type {
     AcmWindowGlobal,
     CdpLauncherStatusLike,
@@ -1561,18 +1562,49 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     // ─── Calendar: Restore expanded date after refresh ───
-    const calSelectedDate = savedState.calendarSelectedDate || '';
-    if (calSelectedDate) {
-        const restorePanel = document.querySelector<HTMLElement>('[data-cal-detail="' + calSelectedDate + '"]');
-        const restoreCell = document.querySelector<HTMLElement>('.cal-cell.has-data[data-cal-date="' + calSelectedDate + '"]');
-        if (restorePanel) {
-            restorePanel.style.display = 'block';
-            restorePanel.style.animation = 'none';
-            restorePanel.classList.add('cal-detail-open');
+    // A snapshot replaces the calendar card, so its identity is the invalidation
+    // boundary. Clicking an already-rendered day only touches two dates.
+    let calendarRoot: HTMLElement | null = null;
+    const dayPanels = new Map<string, HTMLElement>();
+    const dayCells = new Map<string, HTMLElement[]>();
+    let openDay = '';
+    function focusCalendarDay(date: string, restoring = false): HTMLElement | undefined {
+        const card = document.querySelector<HTMLElement>('.cal-activity-card');
+        if (card !== calendarRoot) {
+            calendarRoot = card;
+            dayPanels.clear();
+            dayCells.clear();
+            openDay = '';
+            card?.querySelectorAll<HTMLElement>('[data-cal-detail]').forEach(panel => {
+                const key = panel.getAttribute('data-cal-detail') || '';
+                dayPanels.set(key, panel);
+                if (panel.classList.contains('cal-detail-open')) { openDay = key; }
+            });
+            card?.querySelectorAll<HTMLElement>('.cal-cell.has-data, .cal-hm-cell.has-data').forEach(cell => {
+                const key = cell.getAttribute('data-cal-date') || '';
+                const list = dayCells.get(key) || [];
+                list.push(cell);
+                dayCells.set(key, list);
+                if (cell.classList.contains('selected')) { openDay = key; }
+            });
         }
-        if (restoreCell) {
-            restoreCell.classList.add('selected');
+        const panel = dayPanels.get(date);
+        if (openDay !== date) {
+            const prev = dayPanels.get(openDay);
+            if (prev) { prev.classList.remove('cal-detail-open'); prev.style.display = 'none'; }
+            for (const cell of dayCells.get(openDay) || []) { cell.classList.remove('selected'); }
+            openDay = date;
+            for (const cell of dayCells.get(date) || []) { cell.classList.add('selected'); }
+            if (panel) {
+                panel.style.animation = restoring ? 'none' : '';
+                panel.style.display = 'block';
+                panel.classList.add('cal-detail-open');
+            }
         }
+        return panel;
+    }
+    if (savedState.calendarSelectedDate !== undefined) {
+        focusCalendarDay(savedState.calendarSelectedDate, true);
     }
     for (let ti = 0; ti < tabBtns.length; ti++) {
         const btn = tabBtns[ti];
@@ -1669,87 +1701,110 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
     }
 
+    const boundCatalogs = new WeakSet<HTMLElement>();
     function bindHistoryCatalog(): void {
-        const searchInput = byId('historySearchInput') as HTMLInputElement | null;
-        const filterBtns = document.querySelectorAll<HTMLElement>('.ses-filter-btn');
-        if (!searchInput && filterBtns.length === 0) { return; }
-
-        const state = vscode.getState() || {};
-        let activeFilter = state.historyFilter || 'all';
-        if (searchInput) {
-            searchInput.value = state.historySearch || '';
-        }
-
-        function applyHistoryFilters(): void {
-            for (let fi = 0; fi < filterBtns.length; fi++) {
-                const selected = filterBtns[fi].dataset.historyFilter === activeFilter;
-                filterBtns[fi].classList.toggle('is-active', selected);
-                filterBtns[fi].setAttribute('aria-pressed', String(selected));
-            }
-            const query = searchInput ? (searchInput.value || '').toLowerCase().trim() : '';
-            const rows = document.querySelectorAll<HTMLElement>('[data-history-row="true"]');
-            for (let ri = 0; ri < rows.length; ri++) {
-                const row = rows[ri];
-                const searchText = (row.getAttribute('data-search') || '').toLowerCase();
-                const matchesSearch = !query || searchText.indexOf(query) !== -1;
-                let matchesFilter = true;
-                if (activeFilter === 'current') {
-                    matchesFilter = row.getAttribute('data-current-workspace') === 'true';
-                } else if (activeFilter === 'currentrepo') {
-                    matchesFilter = row.getAttribute('data-current-repo') === 'true';
-                } else if (activeFilter === 'running') {
-                    matchesFilter = row.getAttribute('data-running') === 'true';
-                } else if (activeFilter === 'recordable') {
-                    matchesFilter = row.getAttribute('data-recordable') === 'true';
+        const root = byId('historyGroups');
+        const search = byId('historySearchInput') as HTMLInputElement | null;
+        if (!root || !search || boundCatalogs.has(root)) { return; }
+        const day = byId('historyDay') as HTMLSelectElement | null;
+        const model = byId('historyModel') as HTMLSelectElement | null;
+        const count = byId('historyCount');
+        const empty = byId('historyEmpty');
+        const buttons = document.querySelectorAll<HTMLElement>('.ses-filter-btn');
+        const rows = Array.from(root.querySelectorAll<HTMLElement>('[data-history-row="true"]'));
+        const parents = rows.map(r => r.closest<HTMLElement>('.ses-group'));
+        const groupCounts = new Map<HTMLElement, { total: number; shown: number; badge: HTMLElement | null }>();
+        const index = new HistoryIndex(rows.map((row, id) => {
+            const group = parents[id];
+            if (group) {
+                let stats = groupCounts.get(group);
+                if (!stats) {
+                    stats = { total: 0, shown: 0, badge: group.querySelector('[data-session-count]') };
+                    groupCounts.set(group, stats);
                 }
-                row.hidden = !(matchesSearch && matchesFilter);
+                stats.total++;
+                stats.shown++;
             }
+            const flags: string[] = [];
+            if (row.dataset.currentWorkspace === 'true') { flags.push('current'); }
+            if (row.dataset.currentRepo === 'true') { flags.push('currentrepo'); }
+            if (row.dataset.running === 'true') { flags.push('running'); }
+            if (row.dataset.recordable === 'true') { flags.push('recordable'); }
+            let facets: HistoryFacet[] = [];
+            try {
+                const values = JSON.parse(row.dataset.historyFacets || '[]');
+                if (Array.isArray(values)) {
+                    facets = values.filter(item => Array.isArray(item) && item.length === 2
+                        && typeof item[0] === 'string' && typeof item[1] === 'string');
+                }
+            } catch { /* tolerate old markup */ }
+            return { text: row.dataset.search || '', flags, facets };
+        }));
+        const state = vscode.getState() || {};
+        let active = state.historyFilter || 'all';
+        search.value = state.historySearch || '';
+        if (day) { day.value = state.historyDay || ''; if (day.selectedIndex < 0) { day.value = ''; } }
+        if (model) { model.value = state.historyModel || ''; if (model.selectedIndex < 0) { model.value = ''; } }
 
-            const groups = document.querySelectorAll<HTMLElement>('.ses-group');
-            for (let gi = 0; gi < groups.length; gi++) {
-                const visibleRows = groups[gi].querySelectorAll('[data-history-row="true"]:not([hidden])');
-                groups[gi].hidden = visibleRows.length === 0;
+        let visible = index.find('', '', 'all', '');
+        const changed = new Set<HTMLElement>();
+        function show(id: number, on: boolean): void {
+            rows[id].hidden = !on;
+            const group = parents[id];
+            if (group) {
+                groupCounts.get(group)!.shown += on ? 1 : -1;
+                changed.add(group);
             }
         }
-
-        if (searchInput && searchInput.getAttribute('data-history-bound') !== 'true') {
-            searchInput.addEventListener('input', function(this: HTMLInputElement) {
-                const s = vscode.getState() || {};
-                s.historySearch = this.value || '';
-                vscode.setState(s);
-                applyHistoryFilters();
+        function apply(save: boolean): void {
+            const date = day?.value || '';
+            const name = model?.value || '';
+            const text = search!.value || '';
+            if (save) {
+                vscode.setState({ ...vscode.getState(), historyFilter: active, historySearch: text,
+                    historyDay: date, historyModel: name });
+            }
+            const next = index.find(date, name, active, text);
+            if (next !== visible) {
+                for (const id of visible) { if (!next.has(id)) { show(id, false); } }
+                for (const id of next) { if (!visible.has(id)) { show(id, true); } }
+                for (const group of changed) {
+                    const { shown, total, badge } = groupCounts.get(group)!;
+                    if (group.hidden !== !shown) { group.hidden = !shown; }
+                    group.classList.toggle('is-filtered', shown < total);
+                    if (badge) { badge.textContent = shown === total ? String(total) : shown + ' / ' + total; }
+                }
+                changed.clear();
+                visible = next;
+            }
+            for (const button of buttons) {
+                const selected = button.dataset.historyFilter === active;
+                button.classList.toggle('is-active', selected);
+                button.setAttribute('aria-pressed', String(selected));
+            }
+            if (count) { count.textContent = next.size + ' / ' + rows.length; }
+            if (empty) { empty.hidden = next.size !== 0; }
+        }
+        search.addEventListener('input', () => apply(true));
+        day?.addEventListener('change', () => apply(true));
+        model?.addEventListener('change', () => apply(true));
+        byId('historyReset')?.addEventListener('click', () => {
+            active = 'all';
+            search.value = '';
+            if (day) { day.value = ''; }
+            if (model) { model.value = ''; }
+            apply(true);
+        });
+        for (const button of document.querySelectorAll<HTMLElement>('[data-history-filter], [data-history-shortcut]')) {
+            button.addEventListener('click', () => {
+                active = button.dataset.historyFilter || button.dataset.historyShortcut || 'all';
+                apply(true);
             });
-            searchInput.setAttribute('data-history-bound', 'true');
         }
-
-        for (let fi = 0; fi < filterBtns.length; fi++) {
-            if (filterBtns[fi].getAttribute('data-history-bound') !== 'true') {
-                filterBtns[fi].addEventListener('click', function(this: HTMLElement) {
-                    activeFilter = this.dataset.historyFilter || 'all';
-                    const s = vscode.getState() || {};
-                    s.historyFilter = activeFilter;
-                    vscode.setState(s);
-                    applyHistoryFilters();
-                });
-                filterBtns[fi].setAttribute('data-history-bound', 'true');
-            }
-        }
-
-        const shortcutBtns = document.querySelectorAll<HTMLElement>('[data-history-shortcut]');
-        for (let si = 0; si < shortcutBtns.length; si++) {
-            if (shortcutBtns[si].getAttribute('data-history-bound') !== 'true') {
-                shortcutBtns[si].addEventListener('click', function(this: HTMLElement) {
-                    activeFilter = this.dataset.historyShortcut || 'all';
-                    const s = vscode.getState() || {};
-                    s.historyFilter = activeFilter;
-                    vscode.setState(s);
-                    applyHistoryFilters();
-                });
-                shortcutBtns[si].setAttribute('data-history-bound', 'true');
-            }
-        }
-
-        applyHistoryFilters();
+        // Incremental renders replace the pane's children in one operation. An
+        // unrelated tab refresh keeps both the DOM rows and this index valid.
+        boundCatalogs.add(root);
+        apply(false);
     }
     bindHistoryCatalog();
 
@@ -3927,16 +3982,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 const parts = jumpDate.split('-');
                 const jYr = parts.length >= 2 ? parseInt(parts[0], 10) : 0;
                 const jMo = parts.length >= 2 ? parseInt(parts[1], 10) : 0;
-                const jumpPanel = document.querySelector<HTMLElement>('[data-cal-detail="' + jumpDate + '"]');
-                if (jumpPanel) {
-                    const allJumpPanels = document.querySelectorAll<HTMLElement>('[data-cal-detail]');
-                    for (let jpi = 0; jpi < allJumpPanels.length; jpi++) {
-                        const isTarget = allJumpPanels[jpi] === jumpPanel;
-                        allJumpPanels[jpi].classList.toggle('cal-detail-open', isTarget);
-                        allJumpPanels[jpi].style.display = isTarget ? 'block' : 'none';
-                    }
-                    jumpPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                }
+                focusCalendarDay(jumpDate)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                 vscode.postMessage({ command: 'calendarJumpDate', date: jumpDate, year: jYr || undefined, month: jMo || undefined });
             }
             return;
@@ -3947,36 +3993,16 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (cell) {
             const date = cell.getAttribute('data-cal-date');
             if (!date) { return; }
-            let newSelected = '';
-            let matchedLocalPanel = false;
-            const allPanels = document.querySelectorAll<HTMLElement>('[data-cal-detail]');
-            for (let pi = 0; pi < allPanels.length; pi++) {
-                const p = allPanels[pi];
-                if (p.getAttribute('data-cal-detail') === date) {
-                    matchedLocalPanel = true;
-                    const isHidden = !p.classList.contains('cal-detail-open');
-                    p.classList.toggle('cal-detail-open', isHidden);
-                    p.style.display = isHidden ? 'block' : 'none';
-                    cell.classList.toggle('selected', isHidden);
-                    if (isHidden) { newSelected = date; }
-                } else {
-                    p.classList.remove('cal-detail-open');
-                    p.style.display = 'none';
-                }
-            }
-            if (!matchedLocalPanel) {
-                newSelected = date;
-            }
-            const allCells = document.querySelectorAll('.cal-cell.has-data, .cal-hm-cell.has-data');
-            for (let oi = 0; oi < allCells.length; oi++) {
-                if (allCells[oi] !== cell) {
-                    allCells[oi].classList.remove('selected');
-                }
-            }
+            const panel = byId('cal-detail-' + date);
+            const newSelected = panel?.classList.contains('cal-detail-open') ? '' : date;
+            const local = focusCalendarDay(newSelected);
             const cs = vscode.getState() || {};
             cs.calendarSelectedDate = newSelected;
             vscode.setState(cs);
-            vscode.postMessage({ command: 'calendarSelectDate', date: newSelected || null });
+            vscode.postMessage({
+                command: 'calendarSelectDate', date: newSelected || null,
+                detailRendered: !newSelected || Boolean(local),
+            });
             return;
         }
 
@@ -4459,17 +4485,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         }
 
-        const calSel = (vscode.getState() || {}).calendarSelectedDate || '';
-        if (calSel) {
-            const calPanel = document.querySelector<HTMLElement>('[data-cal-detail="' + calSel + '"]');
-            const calCell = document.querySelector<HTMLElement>('.cal-cell.has-data[data-cal-date="' + calSel + '"]');
-            if (calPanel) {
-                calPanel.style.display = 'block';
-                calPanel.style.animation = 'none';
-                calPanel.classList.add('cal-detail-open');
-            }
-            if (calCell) { calCell.classList.add('selected'); }
-        }
+        const calSel = vscode.getState()?.calendarSelectedDate;
+        if (calSel !== undefined) { focusCalendarDay(calSel, true); }
 
         applyPrivacyMask();
 

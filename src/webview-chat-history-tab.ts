@@ -6,6 +6,8 @@ import { ContextUsage, TrajectorySummary, getModelDisplayName, normalizeUri } fr
 import { localizePickerEffortLabel, normalizeModelDisplayName, resolveModelId } from './models';
 import { esc, formatFullDateMinute, formatFullDateTime, richTipAttrs, tBiHtml, toSafeTipKey } from './webview-helpers';
 import type { GMSummary, GMConversationData } from './gm-tracker';
+import type { HistoryFacet } from './client/history-index';
+import { localDay, type HistoryArchive } from './history-archive';
 import { ICON } from './webview-icons';
 import type { CurrencyInput } from './core/currency';
 import type { SwarmMemberNode, SwarmTopologySnapshot } from './core/swarm-registry';
@@ -88,6 +90,7 @@ const sesBi = (idx: number, ...a: Array<string | number | undefined>): string =>
 const sesBiHtml = (idx: number, ...a: Array<string | number | undefined>): string => tBiHtml(fmt_sesBi(SES_BI_ROWS[idx][0], a), fmt_sesBi(SES_BI_ROWS[idx][1], a));
 
 export interface ChatHistoryRenderOptions {
+    historyArchive?: HistoryArchive;
     activeCascadeId?: string;
     swarmTopology?: SwarmTopologySnapshot | null;
     swarmOverview?: SwarmOverviewDisplayData | null;
@@ -102,6 +105,7 @@ interface HistoryGMStats {
     credits: number;
     latestModel: string;
     latestRawResponseModel: string;
+    facets: HistoryFacet[];
 }
 
 interface HistoryEntry {
@@ -131,6 +135,7 @@ interface HistoryEntry {
     gmCredits: number;
     latestGMModel: string;
     latestRawResponseModel: string;
+    facets: HistoryFacet[];
 }
 
 interface HistoryGroup {
@@ -310,22 +315,47 @@ function getWorkspaceLabel(
 }
 
 function getGMStats(
-    cascadeId: string,
-    gmSummary: GMSummary | null,
-    gmConversations?: Record<string, GMConversationData>,
+    live: GMConversationData | undefined,
+    saved: GMConversationData | undefined,
+    trajectory: TrajectorySummary,
+    modelLabel: string,
+    archive?: HistoryArchive,
 ): HistoryGMStats {
-    const conversation = gmSummary?.conversations.find(item => item.cascadeId === cascadeId)
-        || gmConversations?.[cascadeId]
-        || null;
-    if (!conversation || conversation.calls.length === 0) {
-        return { calls: 0, credits: 0, latestModel: '', latestRawResponseModel: '' };
+    const calls = live?.calls || saved?.calls || [];
+    // Live summaries may only cover the most recent turns. Use the union for
+    // searches, but keep the original source of counts and credits.
+    const facts = new Map(archive?.facets(trajectory.cascadeId));
+    const fallbackDay = localDay(trajectory.lastModifiedTime) || localDay(trajectory.createdTime);
+    const legacy = new Map<string, HistoryFacet | null>();
+    for (const list of saved?.calls && saved.calls !== calls ? [calls, saved.calls] : [calls]) {
+        for (const call of list) {
+            const model = call.modelDisplay || call.responseModel || call.model || '';
+            const date = localDay(call.createdAt) || archive?.day(trajectory.cascadeId, call) || '';
+            facts.set(date + '|' + model, [date, model]);
+            // Old ledgers group multiple steps by execution. Only infer a pair
+            // when the entire execution has one unambiguous day and model.
+            const exec = call.executionId;
+            if (!archive || !exec) { continue; }
+            const oldDay = archive.legacyDay(trajectory.cascadeId, exec);
+            if (!oldDay) { continue; }
+            const prior = legacy.get(exec);
+            const ambiguous = !model || (date && date !== oldDay) || prior === null || (prior && prior[1] !== model);
+            legacy.set(exec, ambiguous ? null : [oldDay, model]);
+        }
     }
-
+    for (const pair of legacy.values()) {
+        if (pair) { facts.set(pair.join('|'), pair); }
+    }
+    // Missing call timestamps are not proof a particular model ran that day.
+    const facets = [...facts.values()];
+    if (modelLabel && !facets.some(([, model]) => model)) { facets.push(['', modelLabel]); }
+    if (fallbackDay && !facets.some(([day]) => day)) { facets.push([fallbackDay, '']); }
     let credits = 0;
-    for (const call of conversation.calls) {
+    for (const call of calls) {
         credits += call.credits;
     }
-    const latestCall = conversation.calls[conversation.calls.length - 1];
+    const latestCall = calls[calls.length - 1];
+    if (!latestCall) { return { calls: 0, credits: 0, latestModel: '', latestRawResponseModel: '', facets }; }
     const isRawPlaceholder = (v: string): boolean => /^MODEL_[A-Z0-9_]+$/i.test((v || '').trim());
     const lang = getLanguage();
     const resolvedLatestId = resolveModelId(latestCall.model || latestCall.modelDisplay || latestCall.responseModel || '') || latestCall.model || '';
@@ -339,12 +369,12 @@ function getGMStats(
     const friendlyLatest = resolvedLatestId && baseLatest
         ? localizePickerEffortLabel(resolvedLatestId, baseLatest, lang)
         : baseLatest;
-
     return {
-        calls: conversation.calls.length,
+        calls: calls.length,
         credits,
         latestModel: friendlyLatest,
         latestRawResponseModel: latestCall.responseModel || '',
+        facets,
     };
 }
 
@@ -355,16 +385,20 @@ function buildEntries(
     gmConversations: Record<string, GMConversationData> | undefined,
     currentWorkspaceUri?: string,
     antigravityRootOverride?: string,
+    archive?: HistoryArchive,
 ): HistoryEntry[] {
     const antigravityRoot = antigravityRootOverride || getAntigravityRoot();
     const normalizedCurrentWorkspace = currentWorkspaceUri ? normalizeUri(currentWorkspaceUri) : '';
     const currentRepoName = currentUsage?.repositoryName || '';
+    const byId = new Map<string, GMConversationData>();
+    for (const conv of gmSummary?.conversations || []) {
+        if (!byId.has(conv.cascadeId)) { byId.set(conv.cascadeId, conv); }
+    }
 
     return trajectories.map((trajectory) => {
         const workspaceUri = (Array.isArray(trajectory.workspaceUris) ? trajectory.workspaceUris[0] : '') || trajectory.gitRootUri || '';
         const workspaceMeta = getWorkspaceLabel(workspaceUri, trajectory.repositoryName || '');
         const normalizedWorkspace = workspaceUri ? normalizeUri(workspaceUri) : '';
-        const gmStats = getGMStats(trajectory.cascadeId, gmSummary, gmConversations);
         const pbPath = path.join(antigravityRoot, 'conversations', `${trajectory.cascadeId}.pb`);
         const brainDir = path.join(antigravityRoot, 'brain', trajectory.cascadeId);
         const recordingDir = path.join(antigravityRoot, 'browser_recordings', trajectory.cascadeId);
@@ -375,6 +409,7 @@ function buildEntries(
         const localizedTrajLabel = resolvedTrajId && rawTrajLabel
             ? localizePickerEffortLabel(resolvedTrajId, rawTrajLabel, lang)
             : rawTrajLabel;
+        const gmStats = getGMStats(byId.get(trajectory.cascadeId), gmConversations?.[trajectory.cascadeId], trajectory, localizedTrajLabel, archive);
         const resolvedModelLabel = (localizedTrajLabel && !/^MODEL_[A-Z0-9_]+$/i.test(localizedTrajLabel))
             ? localizedTrajLabel
             : (gmStats.latestModel || localizedTrajLabel);
@@ -395,6 +430,7 @@ function buildEntries(
             branchName: trajectory.branchName || '',
             status: (trajectory.status || 'UNKNOWN').replace('CASCADE_STATUS_', '').replace('CASCADE_RUN_STATUS_', ''),
             modelLabel: resolvedModelLabel,
+            facets: gmStats.facets,
             stepCount: trajectory.stepCount,
             createdTime: trajectory.createdTime,
             lastModifiedTime: trajectory.lastModifiedTime,
@@ -571,7 +607,16 @@ function renderShortcuts(entries: HistoryEntry[], currentUsage: ContextUsage | n
 }
 
 // ── Compact toolbar (search + filters) ──
-function renderToolbar(): string {
+function renderToolbar(entries: readonly HistoryEntry[]): string {
+    const days = new Set<string>();
+    const models = new Set<string>();
+    for (const entry of entries) {
+        for (const [date, model] of entry.facets) {
+            if (date) { days.add(date); }
+            if (model) { models.add(model); }
+        }
+    }
+    const option = (s: string) => `<option value="${esc(s)}">${esc(s)}</option>`;
     const backupFilterTip = richTipAttrs(
         'ses-filter-recordable',
         sesBi(19),
@@ -591,6 +636,18 @@ function renderToolbar(): string {
                     spellcheck="false"
                 />
             </div>
+            <div class="ses-query">
+                <select id="historyDay" aria-label="${esc(tBi('Activity date', '活动日期'))}">
+                    <option value="">${esc(tBi('All dates', '全部日期'))}</option>
+                    ${[...days].sort().reverse().map(option).join('')}
+                </select>
+                <select id="historyModel" aria-label="${esc(tBi('Model', '模型'))}">
+                    <option value="">${esc(tBi('All models', '全部模型'))}</option>
+                    ${[...models].sort((a, b) => a.localeCompare(b)).map(option).join('')}
+                </select>
+                <span id="historyCount" role="status" aria-live="polite"></span>
+                <button type="button" id="historyReset">${tBiHtml('Reset', '重置')}</button>
+            </div>
             <div class="ses-filters" role="group" aria-label="${esc(sesBi(27))}">
                 <button type="button" class="ses-filter-btn is-active" aria-pressed="true" data-history-filter="all"><span>${sesBiHtml(28)}</span></button>
                 <button type="button" class="ses-filter-btn" aria-pressed="false" data-history-filter="current"><span>${sesBiHtml(29)}</span></button>
@@ -608,6 +665,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
     const searchCorpus = [
         entry.title, entry.workspaceLabel, entry.workspacePath,
         entry.repositoryName, entry.branchName, entry.modelLabel, entry.latestGMModel, entry.latestRawResponseModel,
+        ...new Set(entry.facets.flat().filter(Boolean)),
     ].join(' ').toLowerCase();
 
     const statusClass = entry.status === 'RUNNING' ? 'is-running'
@@ -803,6 +861,7 @@ function renderRow(entry: HistoryEntry, rowIdx: number): string {
         <article
             class="ses-row${entry.isCurrentSession ? ' is-current' : ''}"
             data-history-row="true"
+            data-history-facets="${esc(JSON.stringify(entry.facets))}"
             data-search="${esc(searchCorpus)}"
             data-current-workspace="${entry.isCurrentWorkspace ? 'true' : 'false'}"
             data-current-repo="${entry.isCurrentRepo ? 'true' : 'false'}"
@@ -857,7 +916,7 @@ function renderGroup(group: HistoryGroup, index: number, rowOffset: number): str
                     </div>
                     <div class="ses-group-chips">
                         ${group.isCurrentWorkspace ? `<span class="ses-group-chip is-ws" ${wsGroupTip}><span>${sesBiHtml(51)}</span></span>` : ''}
-                        <span class="ses-group-chip" ${countGroupTip}>${group.entries.length}</span>
+                        <span class="ses-group-chip" data-session-count ${countGroupTip}>${group.entries.length}</span>
                         ${runningCount > 0 ? `<span class="ses-group-chip is-run" ${runGroupTip}><span>${runningCount} ${sesBiHtml(57)}</span></span>` : ''}
                     </div>
                 </div>
@@ -977,6 +1036,7 @@ export function buildChatHistoryTabContent(
         gmConversations,
         currentWorkspaceUri,
         antigravityRootOverride,
+        options?.historyArchive,
     );
     const groups = buildGroups(entries);
     let offset = 0;
@@ -990,7 +1050,8 @@ export function buildChatHistoryTabContent(
         ${header}
         ${swarmTreeHtml}
         ${renderShortcuts(entries, currentUsage)}
-        ${renderToolbar()}
+        ${renderToolbar(entries)}
+        <p id="historyEmpty" class="empty-msg" hidden>${tBiHtml('No matching sessions', '没有匹配的会话')}</p>
         <section class="ses-groups" id="historyGroups">
             ${groupsHtml}
         </section>`;

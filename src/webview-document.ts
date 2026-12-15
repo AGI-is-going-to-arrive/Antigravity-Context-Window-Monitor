@@ -66,6 +66,7 @@ import {
     type CalendarRenderOptions,
 } from './webview-calendar-tab';
 import { buildChatHistoryTabContent } from './webview-chat-history-tab';
+import type { HistoryArchive } from './history-archive';
 import { DailyStore, type DailyStoreState } from './daily-store';
 import { getScript } from './webview-script';
 import { getStyles } from './webview-styles';
@@ -291,6 +292,7 @@ export interface MonitorDocumentV1175Extras {
 }
 
 export interface MonitorDocumentBuildParams extends MonitorDocumentV1175Extras {
+    historyArchive?: HistoryArchive;
     /** Active conversation context usage (IDE name). */
     currentUsage?: ContextUsage | null;
     /** Alias for `currentUsage` accepted from App Sidecar runtime. */
@@ -1316,6 +1318,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         workspaceUri,
         undefined,
         {
+            historyArchive: params.historyArchive,
             swarmTopology: extras.swarmTopology,
             swarmOverview,
             inspectedMemberId: extras.inspectedMemberId,

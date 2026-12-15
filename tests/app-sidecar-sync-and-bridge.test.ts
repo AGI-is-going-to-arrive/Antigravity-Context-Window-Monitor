@@ -754,7 +754,17 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             expect((await provider.handleAction({ command: 'calendarSetMetric', metric: 'cost' })).ok).toBe(true);
             expect((await provider.handleAction({ command: 'calendarSetPeriod', period: 'daily' })).ok).toBe(true);
             expect((await provider.handleAction({ command: 'calendarSetView', view: 'heatmap' })).ok).toBe(true);
-            expect((await provider.handleAction({ command: 'calendarSelectDate', date: '2026-11-22' })).ok).toBe(true);
+            const day = { command: 'calendarSelectDate', date: '2026-11-22' };
+            expect(await provider.handleAction(day)).toMatchObject({ ok: true, snapshot: expect.any(Object) });
+            const local = await provider.handleAction({ ...day, detailRendered: true });
+            expect(local).toMatchObject({ ok: true, result: { selectedDate: day.date } });
+            expect(local).not.toHaveProperty('snapshot');
+            expect(await provider.handleAction({ ...day, date: null, detailRendered: true }))
+                .toMatchObject({ ok: true, result: { selectedDate: null } });
+            expect(await provider.handleAction({ ...day, date: 'bad', detailRendered: true }))
+                .toMatchObject({ ok: false, statusCode: 400 });
+            expect(await provider.handleAction({ ...day, detailRendered: 'yes' }))
+                .toMatchObject({ ok: true, snapshot: expect.any(Object) });
             expect((await provider.handleAction({ command: 'calendarJumpDate', date: '2026-11-22', year: 2026, month: 11 })).ok).toBe(true);
 
             const csvRes = await provider.handleAction({ command: 'calendarExportCsv' }) as Record<string, any>;
