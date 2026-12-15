@@ -164,7 +164,7 @@ describe('[gm-timestamps]', () => {
             cacheOf(tracker).set('timestamp-fixture', conversation(parseGMEntry(rawCall())));
             vi.mocked(rpcCall).mockResolvedValueOnce({ generatorMetadata: [rawCall()] });
             vi.mocked(rpcCall).mockResolvedValueOnce({ trajectory: { steps: [planner()] } });
-            await tracker.fetchAll(ls, [{ cascadeId: 'timestamp-fixture', stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE' }]);
+            await tracker.fetchAll(ls, [{ cascadeId: 'timestamp-fixture', title: 'Fixture', stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE' }]);
             const call = tracker.getAllConversationData()[0].calls[0];
             expect(call.createdAt).toBe(timestamp);
             expect(findPricingForDate(call.model, {}, call.createdAt)?.input).toBe(2);

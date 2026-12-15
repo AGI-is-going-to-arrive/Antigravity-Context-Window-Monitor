@@ -1,133 +1,140 @@
 #!/usr/bin/env node
-/* Backward-compatible thin E2E entrypoint for Antigravity IDE / WebView UI checks.
- * Delegates all harness logic, isolated temp fixture & destructive-action guards,
- * dual-side host + browser fixed-clock injection (`2026-12-01` UTC pre/post), and
- * modular v1.18.0 5-tab + Swarm + Plan C assertion suites to `tests/e2e/*`.
- *
- * Usage:
- *   node tests/installed-ide-ui.cjs --help
- *   node tests/installed-ide-ui.cjs --verify-guards [--clock <ISO|pre|post>]
- *   node tests/installed-ide-ui.cjs --dry-run [--clock <ISO|pre|post>] [--clock-matrix]
- *   node tests/installed-ide-ui.cjs --native [--app <IDE app name>] [--window-id <window id>]
- *   node tests/installed-ide-ui.cjs [--installed <extension directory>] [--smoke] [--clock <ISO|pre|post>] [--clock-matrix]
- *   node tests/installed-ide-ui.cjs --screenshot <output PNG file> [--screenshot-tab <view>] [--screenshot-theme <dark|light|vscode-*>] [--screenshot-lang <both|en|zh>] [--overwrite]
- *   node tests/installed-ide-ui.cjs --screenshots-dir <output directory> [--screenshot-theme <dark|light|both|vscode-*>] [--screenshot-lang <both|en|zh>] [--overwrite]
- */
+// Opt-in native smoke test. Only the disposable profile loads the locally built VSIX.
 'use strict';
 
-const harness = require('./e2e/ide-ui-harness.cjs');
-const cases = require('./e2e/ide-ui-cases.cjs');
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 
-async function runDryRunOrGuardChecks(args) {
-    const guardReport = harness.runDestructiveGuardSelfTest();
-    const explicitClock = harness.parseFixedClockIso(args.clock);
+const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const real = fs.realpathSync.native;
 
-    // Verify browser clock shim generation for both pre & post 2026-12-01 UTC regimes
-    const preParsed = harness.parseFixedClockIso(harness.CLOCK_REGIMES.pre);
-    const postParsed = harness.parseFixedClockIso(harness.CLOCK_REGIMES.post);
-    const preShim = harness.buildBrowserClockShimScript(preParsed.iso);
-    const postShim = harness.buildBrowserClockShimScript(postParsed.iso);
-    if (
-        !preShim.includes(preParsed.iso)
-        || !preShim.includes(String(preParsed.epochMs))
-        || !postShim.includes(postParsed.iso)
-        || !postShim.includes(String(postParsed.epochMs))
-    ) {
-        throw new Error('Browser fixed-clock shim failed sanity check.');
+async function waitUntil(check, message, timeout) {
+    const deadline = Date.now() + timeout;
+    while (!check()) {
+        if (Date.now() >= deadline) { throw new Error(message); }
+        await delay(100);
     }
-
-    let dualClockReport = null;
-    if (args['dry-run'] || args['clock-matrix'] || args.clock) {
-        const fixtureEnv = harness.createIsolatedFixtureEnv({
-            prefix: 'acm-ide-dryrun-',
-            fixtureDir: args['fixture-dir'],
-        });
-        try {
-            const installedDir = args.installed ? harness.resolveInstalledPath(args) : null;
-            const panel = harness.loadInstalledPanel(harness.MANIFEST, installedDir, harness.REPO_ROOT, fixtureEnv);
-            const clockIso = explicitClock ? explicitClock.iso : harness.CLOCK_REGIMES.pre;
-            const clockMs = Date.parse(clockIso);
-            const resetTime = new Date(clockMs + 3_600_000).toISOString();
-            const { neon, configs, claude } = cases.buildModelCatalogFixture(panel, resetTime);
-            const cleanUsage = {
-                cascadeId: 'dryrun-coord-1',
-                title: 'Dry-run dual-clock fixture',
-                model: neon[4].placeholderId,
-                modelDisplayName: neon[4].displayName,
-                contextUsed: 214_500,
-                contextLimit: 512_000,
-                stepCount: 8,
-                isEstimated: false,
-                hasGaps: false,
-            };
-            const fixtures = cases.buildEditorialFixtures(cleanUsage, [neon[4], claude], panel.modules, resetTime, clockMs, fixtureEnv);
-            dualClockReport = await cases.runDualClockHostSelfTest(
-                panel,
-                configs,
-                cleanUsage,
-                fixtures.populated.gmSummary,
-                fixtures.v1173.quotaSummary,
-                fixtureEnv,
-            );
-        } finally {
-            fixtureEnv.cleanup();
-        }
-    }
-
-    console.log(JSON.stringify({
-        ok: true,
-        mode: args['dry-run'] ? 'dry-run' : 'verify-guards',
-        version: harness.MANIFEST.version,
-        requestedClock: explicitClock ? explicitClock.iso : null,
-        destructiveGuard: guardReport,
-        dualClockHostAndBrowserShim: dualClockReport || {
-            pre: harness.CLOCK_REGIMES.pre,
-            post: harness.CLOCK_REGIMES.post,
-            browserShimVerified: true,
-        },
-    }, null, 2));
 }
 
+// The IDE's --extensionTestsPath loader invokes run() in its extension host.
+exports.run = async function run() {
+    const vscode = require('vscode');
+    const profile = __dirname;
+    const report = path.join(profile, 'result.json');
+    const expected = JSON.parse(fs.readFileSync(path.join(profile, 'expected.json'), 'utf8'));
+    try {
+        assert.equal(real(os.homedir()), real(path.join(profile, 'home')), 'Unexpected monitor data directory');
+        assert.equal(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH, path.join(profile, 'home/state-v1.json'));
+        assert.equal(process.env.ANTIGRAVITY_CLI_DATA_DIR, path.join(profile, 'home/cli'));
+        const ext = vscode.extensions.getExtension(expected.id);
+        assert.ok(ext, 'Extension missing from test host');
+        assert.equal(real(ext.extensionPath), real(expected.location), 'The test resolved another installation');
+        assert.equal(ext.packageJSON.version, expected.version);
+        assert.equal(digest(path.join(ext.extensionPath, 'dist-stage/ide/extension.js')), expected.hash);
+
+        await ext.activate();
+        assert.ok(ext.isActive, 'Activation failed');
+        const commands = await vscode.commands.getCommands(true);
+        for (const id of expected.commands) { assert.ok(commands.includes(id), 'Missing command ' + id); }
+
+        const panels = () => vscode.window.tabGroups.all.flatMap(g => g.tabs)
+            .filter(t => t.input?.viewType?.includes('antigravityMonitor'));
+        await vscode.commands.executeCommand('antigravity-context-monitor.showDetails', 'overview');
+        await waitUntil(() => panels().length === 1, 'Monitor did not open', 15000);
+        await vscode.commands.executeCommand('antigravity-context-monitor.refresh');
+        await vscode.commands.executeCommand('antigravity-context-monitor.showDetails', 'requests');
+        assert.equal(panels().length, 1, 'The second command should reuse the panel');
+        fs.writeFileSync(report, JSON.stringify({
+            passed: true, host: vscode.env.appName, version: vscode.version,
+            extension: ext.packageJSON.version, commands: expected.commands.length,
+        }), { flag: 'wx' });
+    } catch (error) {
+        fs.writeFileSync(report, JSON.stringify({ passed: false, message: error.message }));
+        throw error;
+    }
+};
+
 async function main() {
-    const args = harness.parseCliArgs(process.argv.slice(2));
-    if (args.help) {
-        console.log(harness.formatUsage());
+    if (process.argv.includes('--help')) {
+        console.log('npm run test:ide opens a temporary Antigravity IDE test window for the verified local VSIX.');
+        console.log('Set ACM_IDE_CLI to the IDE executable on Windows or to a custom CLI path on macOS/Linux.');
         return;
     }
-    if (args['verify-guards'] || args['dry-run']) {
-        await runDryRunOrGuardChecks(args);
-        return;
+    assert.equal(process.argv.length, 2, 'Unexpected option. Use --help for the current native smoke test.');
+    const cli = process.env.ACM_IDE_CLI || 'antigravity-ide';
+    if (process.platform === 'win32') {
+        assert.ok(path.isAbsolute(cli) && /\.exe$/i.test(cli), 'Set ACM_IDE_CLI to the Antigravity IDE executable');
     }
-
-    // Validate optional `--clock` and `--fixture-dir` up front (fail-closed)
-    if (args.clock) {
-        harness.parseFixedClockIso(args.clock);
+    const root = path.resolve(__dirname, '..');
+    const pkg = require('../package.json');
+    const file = pkg.name + '-' + pkg.version + '.vsix';
+    const archive = path.join(root, 'dist', file);
+    const sums = fs.readFileSync(path.join(root, 'dist/SHA256SUMS.txt'), 'utf8').trim().split(/\r?\n/);
+    assert.deepEqual(sums.filter(line => line.endsWith('  ' + file)), [digest(archive) + '  ' + file],
+        'Build and verify the VSIX with --require-all before running the IDE smoke test');
+    const hash = digest(path.join(root, 'dist-stage/ide/extension.js'));
+    const id = pkg.publisher + '.' + pkg.name;
+    const dir = real(fs.mkdtempSync(path.join(os.tmpdir(), 'acm-native-ide-')));
+    const home = path.join(dir, 'home');
+    const data = path.join(dir, 'profile');
+    const extensions = path.join(dir, 'extensions');
+    const location = path.join(extensions, id.toLowerCase() + '-' + pkg.version);
+    const runner = path.join(dir, 'runner.cjs');
+    const report = path.join(dir, 'result.json');
+    // Do not inherit a real state path, CLI database, IPC hook or client credentials.
+    const system = ['PATH', 'LANG', 'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'DISPLAY',
+        'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY'];
+    const env = {
+        ...Object.fromEntries(system.filter(key => process.env[key]).map(key => [key, process.env[key]])),
+        HOME: home, USERPROFILE: home,
+        APPDATA: path.join(home, 'AppData/Roaming'), LOCALAPPDATA: path.join(home, 'AppData/Local'),
+        XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, XDG_STATE_HOME: home, XDG_DATA_HOME: home,
+        ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: path.join(home, 'state-v1.json'),
+        ANTIGRAVITY_CLI_DATA_DIR: path.join(home, 'cli'),
+    };
+    const base = ['--user-data-dir', data, '--extensions-dir', extensions];
+    // Avoid cmd.exe quoting and shell expansion when invoking the Windows CLI.
+    if (process.platform === 'win32') {
+        base.unshift(path.join(path.dirname(cli), 'resources/app/out/cli.js'));
+        env.ELECTRON_RUN_AS_NODE = '1';
     }
-    if (args['fixture-dir']) {
-        harness.assertIsolatedFixtureDir(args['fixture-dir'], { label: '--fixture-dir' });
-    }
-
-    const installedDir = harness.resolveInstalledPath(args);
-    const { packageJSON, files, layout } = harness.checkInstall(installedDir, harness.REPO_ROOT, harness.MANIFEST);
-    console.log(`Installed ${harness.EXTENSION_ID} ${packageJSON.version}: ${files} JS entry/files verified (${layout})`);
-
-    if (args.native) {
-        cases.runNativeSmoke(args);
-    } else {
-        await cases.runBrowserMatrix(args, packageJSON, installedDir);
+    const invoke = (...args) => execFileSync(cli, [...base, ...args], { cwd: dir, env, encoding: 'utf8' });
+    let started = false;
+    try {
+        for (const folder of [env.APPDATA, env.LOCALAPPDATA, extensions, path.join(data, 'User')]) {
+            fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+        }
+        fs.writeFileSync(path.join(data, 'User/settings.json'), JSON.stringify({
+            'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'workbench.startupEditor': 'none',
+            'extensions.autoCheckUpdates': false, 'extensions.autoUpdate': false, 'window.restoreWindows': 'none',
+        }));
+        fs.copyFileSync(__filename, runner);
+        fs.writeFileSync(path.join(dir, 'expected.json'), JSON.stringify({
+            id, location, version: pkg.version, hash, commands: pkg.contributes.commands.map(c => c.command),
+        }));
+        invoke('--install-extension', archive);
+        assert.equal(digest(path.join(location, 'dist-stage/ide/extension.js')), hash, 'Installed bundle mismatch');
+        started = true;
+        invoke('--extensionDevelopmentPath=' + location, '--extensionTestsPath=' + runner,
+            '--new-window', '--skip-welcome', '--skip-release-notes', '--disable-updates', '--wait');
+        await waitUntil(() => fs.existsSync(report), 'No result from the extension test host', 60000);
+        const result = JSON.parse(fs.readFileSync(report, 'utf8'));
+        assert.equal(result.passed, true, result.message);
+        console.log(JSON.stringify(result));
+    } finally {
+        if (!started || fs.existsSync(report)) {
+            fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+        } else {
+            console.error('Test profile retained because the host may still be running:', dir);
+        }
     }
 }
 
 if (require.main === module) {
-    main().catch(error => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    });
+    main().catch(error => { console.error(error.message); process.exitCode = 1; });
 }
-
-module.exports = {
-    harness,
-    cases,
-    main,
-    runDryRunOrGuardChecks,
-};

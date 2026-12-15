@@ -1,33 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
-import * as os from 'node:os';
+import { createHash } from 'node:crypto';
 import {
     CliUsageScanner,
     decodeCliGenMetadataBlob,
 } from '../../src/cli-usage-scanner';
 import { extractLegacyDataAsync } from '../../src/legacy-migration';
-import type { buildTestGenMetadataBlob as buildFixtureBlob } from '../helpers/factories';
-
-function varint(value: number): number[] {
-    const bytes: number[] = [];
-    while (value >= 128) { bytes.push((value % 128) + 128); value = Math.floor(value / 128); }
-    return [...bytes, value];
-}
-const pbVarint = (field: number, value: number) => Buffer.from([...varint(field * 8), ...varint(value)]);
-const pbBytes = (field: number, value: Uint8Array | string) => {
-    const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : value;
-    return Buffer.concat([Buffer.from([...varint(field * 8 + 2), ...varint(bytes.length)]), bytes]);
-};
-const buildTestGenMetadataBlob: typeof buildFixtureBlob = call => {
-    const usage = Buffer.concat([pbVarint(2, call.inputTokens), pbVarint(3, call.outputTokens), pbVarint(4, call.cacheCreationTokens ?? 0),
-        pbVarint(5, call.cacheReadTokens ?? 0), pbVarint(9, call.thinkingTokens ?? 0)]);
-    const fields = [pbBytes(4, usage), pbBytes(19, call.responseModel ?? ''), pbBytes(21, call.modelDisplayName ?? ''),
-        pbBytes(11, Buffer.concat([pbVarint(1, call.ttftSec ?? 0), pbVarint(2, call.ttftNanos ?? 0)])),
-        pbBytes(12, Buffer.concat([pbVarint(1, call.streamSec ?? 0), pbVarint(2, call.streamNanos ?? 0)]))];
-    if (call.createdAtSec) { fields.push(pbBytes(9, pbBytes(4, pbVarint(1, call.createdAtSec)))); }
-    return Buffer.concat([pbBytes(1, Buffer.concat(fields)), pbBytes(2, Buffer.from((call.stepIndices ?? []).flatMap(varint))), pbBytes(4, call.executionId ?? '')]);
-};
+import { readSqliteRows } from '../../src/core/sqlite-readonly';
+import { SwarmTopologyRegistry } from '../../src/core/swarm-registry';
+import { buildTestGenMetadataBlob, createTempDirTracker, pbBytes, pbVarint } from '../helpers/factories';
 
 type DatabaseSyncCtor = new (p: string, opts?: { readOnly?: boolean }) => {
     exec(sql: string): void;
@@ -40,16 +22,9 @@ function requireNodeSqlite(): DatabaseSyncCtor {
     return (require('node:sqlite') as { DatabaseSync: DatabaseSyncCtor }).DatabaseSync;
 }
 
-describe('Real-System Integration: Disposable SQLite Migration & Unwritable Active-WAL CLI Scanner', () => {
-    const roots: string[] = [];
-    const tracker = { make(prefix: string) {
-        const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-        roots.push(root); return root;
-    } };
-
-    afterEach(() => {
-        for (const root of roots.splice(0)) { fs.rmSync(root, { recursive: true, force: true }); }
-    });
+describe('SQLite migration, usage and topology on disposable databases', () => {
+    const tracker = createTempDirTracker();
+    afterEach(() => tracker.cleanup());
 
     it('extracts only the extension fields from a producer-sealed SQLite backup; never imports the writable original', async () => {
         const DatabaseSync = requireNodeSqlite();
@@ -219,101 +194,204 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         expect(r2.cacheHits).toBe(2);
         expect(r2.cacheMisses).toBe(0);
         expect(r2.sqliteCalls).toBe(2);
+        fs.writeFileSync(`${dbPath}-journal`, 'pending transaction');
+        expect(scanner.scan({ cliRootDir: root, now, appSupportDir: root })).toMatchObject({
+            sqliteLineageStatus: 'degraded_fallback', sqliteCalls: 0, preservedLastComplete: true,
+        });
+        fs.unlinkSync(`${dbPath}-journal`);
         const unproven = new CliUsageScanner().scan({ cliRootDir: root, now, sqliteOpen: null });
         expect(unproven).toMatchObject({ sqliteLineageStatus: 'degraded_fallback', status: 'unsupported', sqliteCalls: 0, evidenceSources: ['json'], days: [{ calls: 2 }] });
     });
 
-    it('rejects unproven WAL copies even when read-only, fresh and independently readable', async () => {
+    it('reads checkpointed and new rows from a large live WAL without snapshots, respecting explicit budgets', async () => {
         const DatabaseSync = requireNodeSqlite();
-        const writerDir = tracker.make('acm-wal-writer-');
-        const readonlyRoot = tracker.make('acm-wal-ro-');
-        const convDir = path.join(readonlyRoot, 'conversations');
-        fs.mkdirSync(convDir, { recursive: true });
-
-        const now = new Date(2026, 10, 20, 12, 0, 0);
-        const ts1Sec = Math.floor(new Date(2026, 10, 19, 14, 0, 0).getTime() / 1000);
-        const ts2Sec = Math.floor(new Date(2026, 10, 20, 11, 30, 0).getTime() / 1000);
-
-        const committedBlob = buildTestGenMetadataBlob({
-            executionId: 'wal-committed-1',
-            inputTokens: 40_000,
-            outputTokens: 8_000,
-            cacheReadTokens: 100_000,
-            responseModel: 'gemini-4-neon',
-            modelDisplayName: 'Gemini 4 Neon (High)',
-            createdAtSec: ts1Sec,
+        const root = tracker.make('acm-live-wal-');
+        const dir = path.join(root, 'conversations');
+        fs.mkdirSync(dir);
+        const file = path.join(dir, 'live.db');
+        const opts = { cliRootDir: root, appSupportDir: root };
+        const initiallyEmpty = new CliUsageScanner();
+        expect(initiallyEmpty.scan(opts)).toMatchObject({ status: 'empty', days: [] });
+        const writer = new DatabaseSync(file);
+        const fingerprint = () => [file, `${file}-wal`].map(name => {
+            const { ino, size, mtimeMs } = fs.statSync(name);
+            return [ino, size, mtimeMs, createHash('sha256').update(fs.readFileSync(name)).digest('hex')];
         });
-        const uncheckpointedBlob = buildTestGenMetadataBlob({
-            executionId: 'wal-uncheckpointed-2',
-            inputTokens: 25_000,
-            outputTokens: 5_000,
-            cacheReadTokens: 60_000,
-            responseModel: 'gemini-4-neon',
-            modelDisplayName: 'Gemini 4 Neon (High)',
-            createdAtSec: ts2Sec,
+        try {
+            writer.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                CREATE TABLE padding (data BLOB);`);
+            const insert = writer.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+            const append = (idx: number) => insert.run(idx, buildTestGenMetadataBlob({
+                executionId: `call-${idx}`, inputTokens: 100, outputTokens: 5,
+                responseModel: 'test', createdAtSec: Math.floor(Date.now() / 1000),
+            }));
+            append(0);
+            writer.exec('PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO padding VALUES (zeroblob(16777216));');
+            append(1);
+            expect(fs.statSync(`${file}-wal`).size).toBeGreaterThan(16 * 1024 * 1024);
+            const scanner = new CliUsageScanner();
+            const initial = fingerprint();
+            expect(scanner.scan(opts)).toMatchObject({ status: 'ok', sqliteCalls: 2 });
+            expect(fingerprint()).toEqual(initial);
+            // A commit between two pages must only become visible in the next transaction.
+            const snapshot = readSqliteRows(file, reader => {
+                const count = () => reader.prepare('SELECT count(*) AS n FROM gen_metadata').all()[0].n;
+                const before = count();
+                append(2);
+                return [before, count()];
+            }, opts);
+            expect(snapshot).toEqual({ sqliteLineageStatus: 'tier1_live', rows: [2, 2] });
+            const updated = fingerprint();
+            const [normal, limited] = await Promise.all([
+                scanner.scanAsync(opts), scanner.scanAsync({ ...opts, maxFileBytes: 1024 }),
+            ]);
+            expect(normal).toMatchObject({ status: 'ok', sqliteCalls: 3, rowsProcessed: 3 });
+            expect(limited).toMatchObject({ status: 'budget_exceeded', sqliteCalls: 0, evidenceSources: [] });
+            expect(initiallyEmpty.scan({ ...opts, maxTotalBytes: 1024 })).toMatchObject({
+                status: 'budget_exceeded', days: [], preservedLastComplete: false,
+            });
+            expect(fingerprint()).toEqual(updated);
+            expect(fs.existsSync(path.join(root, 'ephemeral-sqlite-tmp'))).toBe(false);
+            fs.mkdirSync(path.join(root, 'usage'));
+            fs.writeFileSync(path.join(root, 'usage', 'fallback.jsonl'), JSON.stringify({
+                execution_id: 'fallback', created_at: new Date().toISOString(), model: 'test',
+                usage: { input_tokens: 7, output_tokens: 5 },
+            }));
+            expect(await initiallyEmpty.scanAsync({ ...opts, maxTotalBytes: 1024 })).toMatchObject({
+                status: 'budget_exceeded', sqliteCalls: 0, evidenceSources: ['json'], days: [{ totalTokens: 12 }], preservedLastComplete: false,
+            });
+        } finally {
+            writer.close();
+        }
+        // The same bytes would require a full snapshot once the writer checkpoints and closes.
+        expect(fs.statSync(file).size).toBeGreaterThan(16 * 1024 * 1024);
+        expect(initiallyEmpty.scan(opts)).toMatchObject({
+            status: 'budget_exceeded', sqliteCalls: 0, days: [{ totalTokens: 12 }], preservedLastComplete: false,
         });
+        expect(fs.existsSync(path.join(root, 'ephemeral-sqlite-tmp'))).toBe(false);
+    });
 
-        const writerDbPath = path.join(writerDir, 'sess-active-wal.db');
-        const writerDb = new DatabaseSync(writerDbPath);
+    it('reuses a sealed topology projection only while the file identity and backend are unchanged', () => {
+        const DatabaseSync = requireNodeSqlite();
+        const root = tracker.make('acm-topology-');
+        const file = path.join(root, 'conversation_summaries.db');
+        const scratch = path.join(root, 'ephemeral-sqlite-tmp');
+        const create = (name: string, parent: string) => {
+            const db = new DatabaseSync(name);
+            try {
+                db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT)');
+                db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run('child', parent);
+            } finally { db.close(); }
+            fs.utimesSync(name, 1700000000, 1700000000);
+        };
+        create(file, 'a');
+        const registry = new SwarmTopologyRegistry({ sqliteDbPath: file, appSupportDir: root });
+        const parents = (backendEpoch: number) => [...registry.reconcile({ backendEpoch }).lineage!.edges.values()]
+            .map(edge => edge.parentId);
+        expect(parents(1)).toEqual(['a']);
+        fs.rmdirSync(scratch);
+        expect(parents(1)).toEqual(['a']);
+        expect(fs.existsSync(scratch)).toBe(false);
+        create(`${file}.new`, 'b');
+        fs.renameSync(`${file}.new`, file);
+        expect(parents(1)).toEqual(['b']);
+        fs.rmdirSync(scratch);
+        expect(parents(2)).toEqual(['b']);
+        expect(fs.readdirSync(scratch)).toEqual([]);
+        fs.unlinkSync(file);
+        expect(parents(2)).toEqual([]);
+    });
+
+    it('recognizes a fresh WAL beside an old DB but rejects it without SHM', async () => {
+        const DatabaseSync = requireNodeSqlite();
+        const root = tracker.make('acm-wal-ro-');
+        const dir = path.join(root, 'conversations');
+        fs.mkdirSync(dir);
+        const file = path.join(dir, 'copy.db');
+        const original = path.join(root, 'writer.db');
+        const writer = new DatabaseSync(original);
+        const now = new Date();
         try {
-            writerDb.exec(`
-                PRAGMA journal_mode=WAL;
-                PRAGMA wal_autocheckpoint=0;
-                CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0);
-                CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
-            `);
-            writerDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(0, committedBlob, committedBlob.length);
-            writerDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-            writerDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, uncheckpointedBlob, uncheckpointedBlob.length);
-
-            const writerWalPath = `${writerDbPath}-wal`;
-            expect(fs.existsSync(writerWalPath)).toBe(true);
-            expect(fs.statSync(writerWalPath).size).toBeGreaterThan(0);
-
-            const roDbPath = path.join(convDir, 'sess-active-wal.db');
-            const roWalPath = `${roDbPath}-wal`;
-            fs.copyFileSync(writerDbPath, roDbPath);
-            fs.copyFileSync(writerWalPath, roWalPath);
-
-            const staleDate = new Date(now.getTime() - 500 * 86_400_000);
-            fs.utimesSync(roDbPath, staleDate, staleDate);
-            fs.utimesSync(roWalPath, now, now);
-        } finally {
-            writerDb.close();
-        }
-
-        const roDbPath = path.join(convDir, 'sess-active-wal.db');
-        const roWalPath = `${roDbPath}-wal`;
-        if (process.platform !== 'win32') {
-            fs.chmodSync(roDbPath, 0o444);
-            fs.chmodSync(roWalPath, 0o444);
-            fs.chmodSync(convDir, 0o555);
-        }
-
-        try {
-            const syncScanner = new CliUsageScanner();
-            const syncRes = syncScanner.scan({ cliRootDir: readonlyRoot, now, maxAgeDays: 30 });
-            expect(syncRes.status).toBe('degraded_fallback');
-            expect(syncRes.available).toBe(true);
-            expect(syncRes.filesScanned).toBe(1);
-            expect(syncRes.days).toEqual([]);
-            expect(syncRes.sqliteCalls).toBe(0);
-            expect(syncRes.rowsProcessed).toBe(0);
-            expect(fs.readdirSync(convDir).sort()).toEqual(['sess-active-wal.db', 'sess-active-wal.db-wal']);
-
-            const asyncScanner = new CliUsageScanner();
-            const asyncRes = await asyncScanner.scanAsync({ cliRootDir: readonlyRoot, now, maxAgeDays: 30 });
-            expect(asyncRes.status).toBe('degraded_fallback');
-            expect(asyncRes.days).toEqual([]);
-            expect(asyncRes.sqliteCalls).toBe(0);
-            expect(fs.readdirSync(convDir).sort()).toEqual(['sess-active-wal.db', 'sess-active-wal.db-wal']);
-        } finally {
-            if (process.platform !== 'win32') {
-                fs.chmodSync(convDir, 0o755);
-                fs.chmodSync(roDbPath, 0o644);
-                fs.chmodSync(roWalPath, 0o644);
+            writer.exec('PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)');
+            const insert = writer.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+            for (const idx of [0, 1]) {
+                insert.run(idx, buildTestGenMetadataBlob({
+                    executionId: `row-${idx}`, inputTokens: 100, outputTokens: 7,
+                    responseModel: 'test', createdAtSec: Math.floor(now.getTime() / 1000),
+                }));
+                if (!idx) { writer.exec('PRAGMA wal_checkpoint(TRUNCATE)'); }
             }
+            fs.copyFileSync(original, file);
+            fs.copyFileSync(`${original}-wal`, `${file}-wal`);
+            fs.utimesSync(file, 0, 0);
+        } finally { writer.close(); }
+
+        if (process.platform !== 'win32') {
+            fs.chmodSync(file, 0o444);
+            fs.chmodSync(`${file}-wal`, 0o444);
+            fs.chmodSync(dir, 0o555);
         }
+        try {
+            const options = { cliRootDir: root, appSupportDir: root, now, maxAgeDays: 30 };
+            for (const result of [new CliUsageScanner().scan(options), await new CliUsageScanner().scanAsync(options)]) {
+                expect(result).toMatchObject({
+                    status: 'degraded_fallback', available: true, filesScanned: 1, days: [], sqliteCalls: 0, rowsProcessed: 0,
+                });
+                expect(fs.readdirSync(dir).sort()).toEqual(['copy.db', 'copy.db-wal']);
+            }
+        } finally {
+            if (process.platform !== 'win32') { fs.chmodSync(dir, 0o755); }
+        }
+    });
+
+    it('advances a cold scan past sealed databases with bad schemas or too many rows and recovers after repair', async () => {
+        const DatabaseSync = requireNodeSqlite();
+        const root = tracker.make('acm-cold-scan-');
+        const dir = path.join(root, 'conversations');
+        fs.mkdirSync(dir);
+        const file = (index: number) => path.join(dir, `session-${index}.db`);
+        const now = new Date(2026, 10, 20, 12);
+        const seed = (index: number, rows: number) => {
+            const db = new DatabaseSync(file(index));
+            try {
+                if (!rows) { db.exec('CREATE TABLE other(idx INTEGER PRIMARY KEY, data BLOB)'); return; }
+                db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)');
+                const insert = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+                for (let i = 0; i < rows; i++) {
+                    insert.run(i, buildTestGenMetadataBlob({
+                        executionId: `call-${index}-${i}`, inputTokens: 10, outputTokens: 1, responseModel: 'test',
+                        createdAtSec: now.getTime() / 1000,
+                    }));
+                }
+            } finally { db.close(); }
+        };
+        for (let i = 0; i < 12; i++) { seed(i, i === 0 ? 0 : i === 1 ? 3 : 1); }
+        fs.mkdirSync(path.join(root, 'usage'));
+        fs.writeFileSync(path.join(root, 'usage', 'backup.jsonl'), JSON.stringify({
+            execution_id: 'json-only', created_at: now.toISOString(), model: 'test',
+            usage: { input_tokens: 7, output_tokens: 5 },
+        }));
+        const scanner = new CliUsageScanner();
+        const maxTotalBytes = fs.statSync(file(0)).size * 3 + 1024;
+        const opts = { cliRootDir: root, appSupportDir: root, maxTotalBytes, maxRowsPerFile: 2, now };
+        for (let round = 0; round < 4; round++) {
+            const res = round % 2 ? await scanner.scanAsync(opts) : scanner.scan(opts);
+            expect(res.bytesRead).toBeLessThanOrEqual(maxTotalBytes);
+            expect(res.evidenceSources).toContain('json');
+        }
+        expect(await scanner.scanAsync(opts)).toMatchObject({
+            status: 'budget_exceeded', sqliteLineageStatus: 'degraded_fallback', errorsSkipped: 2,
+            bytesRead: 0, sqliteCalls: 10, days: [{ calls: 11, totalTokens: 122 }],
+        });
+        fs.unlinkSync(file(1));
+        seed(1, 1);
+        expect(scanner.scan(opts)).toMatchObject({ status: 'degraded_fallback', errorsSkipped: 1, sqliteCalls: 11 });
+        fs.unlinkSync(file(0));
+        seed(0, 1);
+        expect(await scanner.scanAsync(opts)).toMatchObject({ status: 'ok', sqliteCalls: 12, days: [{ calls: 13 }] });
+        expect(scanner.scan(opts)).toMatchObject({ status: 'ok', bytesRead: 0 });
+        expect(fs.readdirSync(path.join(root, 'ephemeral-sqlite-tmp'))).toEqual([]);
     });
 
     it('enforces row/byte/time budgets without replaying SQLite rows from an earlier completed scan', async () => {
@@ -402,7 +480,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         expect(timeBudgetRes.days[0].calls).toBe(12);
     });
 
-    it('W1A-FIX-8 #5: reports degraded unavailable status (never ok) on partial unreadable files and enforces steps-table row budget', async () => {
+    it('reports partial access failures and enforces the steps-table row budget', async () => {
         if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
             const root = tracker.make('acm-partial-unavail-');
             const usageDir = path.join(root, 'usage');

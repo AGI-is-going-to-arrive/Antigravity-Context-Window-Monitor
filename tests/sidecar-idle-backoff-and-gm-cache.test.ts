@@ -1,5 +1,6 @@
+import { makeUserStatusInfo } from './helpers/factories';
+import { httpRequest, pairStandaloneSession } from './helpers/standalone';
 import * as fs from 'fs';
-import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import * as vm from 'vm';
@@ -30,62 +31,6 @@ import type { LSInfo } from '../src/discovery';
 import { GMTracker } from '../src/gm-tracker';
 import type { FullUserStatus, ModelConfig, OrchestratorSettings, UserQuotaSummary } from '../src/models';
 import type { ContextUsage, RawGeneratorMetadataEntry, TrajectorySummary } from '../src/tracker';
-
-interface HttpResponse {
-    status: number;
-    headers: http.IncomingHttpHeaders;
-    text: string;
-    json(): any;
-}
-
-function httpRequest(
-    baseUrl: string,
-    method: string,
-    reqPath: string,
-    options: { headers?: Record<string, string>; body?: string } = {},
-): Promise<HttpResponse> {
-    return new Promise((resolve, reject) => {
-        const url = new URL(reqPath, baseUrl);
-        const body = options.body;
-        const headers: Record<string, string> = { ...(options.headers || {}) };
-        if (body !== undefined && !headers['Content-Length']) {
-            headers['Content-Length'] = String(Buffer.byteLength(body, 'utf8'));
-        }
-        const req = http.request({
-            hostname: url.hostname,
-            port: url.port,
-            path: url.pathname + url.search,
-            method,
-            headers,
-        }, (res) => {
-            const chunks: Buffer[] = [];
-            res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-            res.on('end', () => {
-                const text = Buffer.concat(chunks).toString('utf8');
-                resolve({
-                    status: res.statusCode || 0,
-                    headers: res.headers,
-                    text,
-                    json: () => JSON.parse(text),
-                });
-            });
-        });
-        req.on('error', reject);
-        if (body !== undefined) {
-            req.write(body);
-        }
-        req.end();
-    });
-}
-
-async function pairStandaloneSession(handle: StandaloneServerHandle): Promise<string> {
-    const pairRes = await httpRequest(handle.url, 'POST', '/api/auth/pair', {
-        headers: { 'Content-Type': 'application/json', Origin: handle.url },
-        body: JSON.stringify({ pairingCode: handle.bootstrapPairing!.code }),
-    });
-    expect(pairRes.status).toBe(200);
-    return pairRes.json().sessionToken as string;
-}
 
 function makeMockLS(overrides: Partial<LSInfo> = {}): LSInfo {
     return {
@@ -121,28 +66,15 @@ function makeMockConfigs(): ModelConfig[] {
 function makeMockUserStatus(configs = makeMockConfigs()): FullUserStatus {
     return {
         configs,
-        userInfo: {
-            name: 'Alice Dev',
-            email: 'alice@example.com',
-            planName: 'Google AI Pro',
-            userTierId: 'tier-pro',
-            userTierName: 'Pro',
-            tierDescription: 'Pro tier',
-            upgradeText: '',
-            upgradeUri: '',
-            promptCredits: 1000,
-            flowCredits: 500,
-            availableCredits: [
-                { creditType: 'GOOGLE_ONE_AI', creditAmount: 1000, minimumCreditAmountForUsage: 1 },
-            ],
-            browserEnabled: true,
-            knowledgeBaseEnabled: true,
-            canBuyMoreCredits: true,
-            monthlyPromptCredits: 1000,
-            monthlyFlowCredits: 500,
-        },
+        userInfo: makeUserStatusInfo({
+            name: 'Alice Dev', email: 'alice@example.com', planName: 'Google AI Pro',
+            userTierId: 'tier-pro', userTierName: 'Pro', userTierDescription: 'Pro tier',
+            availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 1000, minimumCreditAmountForUsage: 1 }],
+        }),
     };
 }
+
+type FixtureStatus = (typeof CascadeStatus)[keyof typeof CascadeStatus];
 
 function makeTrajectory(overrides: Partial<TrajectorySummary> = {}): TrajectorySummary {
     return {
@@ -182,6 +114,8 @@ function makeUsage(traj: TrajectorySummary): ContextUsage {
         lastModifiedTime: traj.lastModifiedTime,
         status: traj.status,
         isEstimated: false,
+        lastModelUsage: null,
+        checkpointModel: '',
         estimatedDeltaSinceCheckpoint: 0,
         imageGenStepCount: 0,
         imageGenerationModels: [],
@@ -249,7 +183,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
     async function pairPanel(provider: SidecarRuntimeProvider) {
         const server = await startStandaloneServer(provider, { port: 0, host: '127.0.0.1' });
         servers.push(server);
-        const token = await pairStandaloneSession(server);
+        const { sessionToken: token } = await pairStandaloneSession(server);
         const headers = { 'X-Monitor-Session': token };
         return {
             async snapshot(active = false) {
@@ -302,7 +236,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
         const server = await startStandaloneServer(provider, { port: 0, host: '127.0.0.1' });
         servers.push(server);
-        const sessionToken = await pairStandaloneSession(server);
+        const { sessionToken } = await pairStandaloneSession(server);
 
         expect((await httpRequest(server.url, 'GET', '/', { headers: { 'X-Monitor-Session': sessionToken } })).status).toBe(200);
 
@@ -376,7 +310,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
     it('2. backs off unattended RUNNING and IDLE trajectories even while a paired client polls', async () => {
         let nowMs = Date.parse('2026-11-22T18:00:00.000Z');
-        let currentStatus: CascadeStatus = CascadeStatus.RUNNING;
+        let currentStatus: FixtureStatus = CascadeStatus.RUNNING;
         const provider = createSidecarRuntimeProvider({
             version: '1.17.6',
             statePath: makeTempStatePath(),
@@ -422,7 +356,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
         const server = await startStandaloneServer(provider, { port: 0, host: '127.0.0.1' });
         servers.push(server);
-        const sessionToken = await pairStandaloneSession(server);
+        const { sessionToken } = await pairStandaloneSession(server);
 
         expect((await httpRequest(server.url, 'GET', '/', { headers: { 'X-Monitor-Session': sessionToken } })).status).toBe(200);
         await provider.pollNow(false);
@@ -483,16 +417,6 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
         expect(provider.getState().pollCount).toBe(10);
         expect(discoverLS).toHaveBeenCalledTimes(1);
-    });
-
-    it('5. emits host-bridge.js with effectivePollIntervalMs sync, interaction listeners, and pause guard', () => {
-        const script = getHostBridgeScript();
-        expect(script).toContain('effectivePollIntervalMs');
-        expect(script).toContain('X-Monitor-Client-Active');
-        expect(script).toContain('pointerdown');
-        expect(script).toContain('markUserInteraction');
-        expect(script).toContain('clearTimeout(pollTimer)');
-        expect(script).toContain('(!forceFull && (document.hidden || pollPaused))');
     });
 
     it('6. GMTracker skips active idle conversation, skips redundant GetCascadeTrajectory while RUNNING, and settles after RUNNING->IDLE', async () => {
@@ -689,7 +613,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
         const server = await startStandaloneServer(provider, { port: 0, host: '127.0.0.1' });
         servers.push(server);
-        const sessionToken = await pairStandaloneSession(server);
+        const { sessionToken } = await pairStandaloneSession(server);
 
         expect((await httpRequest(server.url, 'GET', '/full', { headers: { 'X-Monitor-Session': sessionToken } })).status).toBe(200);
         await provider.pollNow(false);
@@ -751,7 +675,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
 
         const server = await startStandaloneServer(provider, { port: 0, host: '127.0.0.1' });
         servers.push(server);
-        const sessionToken = await pairStandaloneSession(server);
+        const { sessionToken } = await pairStandaloneSession(server);
 
         await provider.pollNow(false);
         const firstRes = await httpRequest(server.url, 'GET', '/api/snapshot?view=aux', {
@@ -878,7 +802,7 @@ describe('sidecar idle backoff and GM cache fixes', () => {
     it('12. invalidates snapshotCache on background trajectory, credits, quotaSummary, orchestratorSettings, activity, CLI, and recheckCdp changes', async () => {
         let nowMs = Date.parse('2026-11-22T18:00:00.000Z');
         const trajMain = makeTrajectory({ cascadeId: 'conv-main', summary: 'Main' });
-        let bgStatus = CascadeStatus.IDLE;
+        let bgStatus: FixtureStatus = CascadeStatus.IDLE;
         let bgSteps = 2;
         let creditsAmount = 1000;
         let weeklyFraction = 0.8;

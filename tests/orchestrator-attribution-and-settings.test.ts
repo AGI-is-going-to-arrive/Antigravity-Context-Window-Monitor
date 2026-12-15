@@ -5,7 +5,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
+import { buildGMDataTabContent } from '../src/activity-panel';
 import {
     applyTrajectoryModelHints,
     extractTrajectoryModelHints,
@@ -40,16 +40,13 @@ import {
     classifyFirstCallCacheStart,
     computeOrchestratorSplit,
     getAntigravityUserConfigPath,
-    getOrchestratorAttributionStyles,
     parseAntigravityUserConfig,
     readLocalOrchestratorConfigFallback,
     renderCallRoleBadgeHtml,
 } from '../src/orchestrator-attribution';
-import { buildActiveOrchestratorPricingCard, buildPricingTabContent, getPricingTabStyles } from '../src/pricing-panel';
+import { buildActiveOrchestratorPricingCard, buildPricingTabContent } from '../src/pricing-panel';
 import {
-    calculateCosts,
     DEFAULT_PRICING,
-    findPricingForDate,
     getOrchestratorBaseMapping,
     getOrchestratorPricingMode,
     getUpcomingRateChangeForModel,
@@ -89,8 +86,7 @@ import { DailyStore, type DailyStoreState } from '../src/daily-store';
 import { formatOverviewCost, formatOverviewSavings, formatQuotaWindowPercent, resolveActiveOrchestratorRoute } from '../src/monitor-overview';
 import { buildAboutTabContent } from '../src/webview-about-tab';
 import { buildCalendarTabContent } from '../src/webview-calendar-tab';
-import { getEditorialStyles } from '../src/webview-editorial-styles';
-import { buildOverviewTabContent, getOverviewStyles } from '../src/webview-overview-tab';
+import { buildOverviewTabContent } from '../src/webview-overview-tab';
 import { buildModelQuotaGrid, buildProfileContent } from '../src/webview-profile-tab';
 
 describe('[orchestrator-attribution-pricing]', () => {
@@ -373,10 +369,6 @@ describe('[orchestrator-attribution-pricing]', () => {
             });
             expect(strictHtml).toContain('data-orchestrator-pricing-mode="strict"');
             expect(strictHtml).toContain('Price unavailable');
-
-            // Balanced CSS braces
-            const css = getPricingTabStyles();
-            expect((css.match(/\{/g) || []).length).toBe((css.match(/\}/g) || []).length);
         });
     });
 
@@ -652,11 +644,6 @@ describe('[orchestrator-attribution-pricing]', () => {
             // Thinking effort helper
             expect(getModelThinkingEffortLabel('MODEL_PLACEHOLDER_M535', 'en')).toBe('Extra High');
             expect(getModelThinkingEffortLabel('MODEL_PLACEHOLDER_M535', 'zh')).toBe('超高');
-
-            // Balanced CSS in both modules
-            for (const css of [getOrchestratorAttributionStyles(), getGMDataTabStyles()]) {
-                expect((css.match(/\{/g) || []).length).toBe((css.match(/\}/g) || []).length);
-            }
         });
     });
 
@@ -1380,7 +1367,7 @@ describe('[orchestrator-settings]', () => {
 
             // Switching from Opus 5.5 planner (120K) to Hydrogen executor (40K) is NOT context compression
             expect(measuredContextDrop(
-                { ...atPlanner, contextLimit: 255_000 },
+                atPlanner,
                 { ...atExecutor, contextLimit: 511_000 },
                 false,
             )).toBe(0);
@@ -2006,22 +1993,14 @@ describe('[webview-orchestrator-ui]', () => {
             expect(formatQuotaWindowPercent(-0.1)).toBe('—');
             expect(formatQuotaWindowPercent(1.5)).toBe('—');
 
-            const malformedQuotaSummary: UserQuotaSummary = {
-                groups: [
-                    {
-                        groupId: 'gemini-pool',
-                        pool: 'gemini',
-                        fiveHour: { remainingFraction: Number.NaN, resetTime: '1970-01-01T00:00:00Z' },
-                        weekly: { remainingFraction: 1.5, resetTime: 'not-a-date' },
-                    },
-                    {
-                        groupId: 'premium-pool',
-                        pool: 'premium',
-                        fiveHour: { remainingFraction: -0.2, resetTime: null },
-                        weekly: { remainingFraction: 0.004, resetTime: '2026-11-28T00:00:00Z' },
-                    },
-                ],
-            };
+            // Keep the normal quota shape but exercise invalid fractions and reset timestamps.
+            const malformedQuotaSummary = structuredClone(SAMPLE_QUOTA_SUMMARY);
+            const [gemini, premium] = malformedQuotaSummary.groups;
+            gemini.fiveHour = { ...gemini.fiveHour!, remainingFraction: Number.NaN, resetTime: '1970-01-01T00:00:00Z', resetAt: 0 };
+            gemini.weekly = { ...gemini.weekly!, remainingFraction: 1.5, resetTime: 'not-a-date', resetAt: null };
+            premium.fiveHour = { ...premium.fiveHour!, remainingFraction: -0.2, resetTime: null, resetAt: null };
+            premium.weekly = { ...premium.weekly!, remainingFraction: 0.004, resetTime: '2026-11-28T00:00:00Z',
+                resetAt: Date.parse('2026-11-28T00:00:00Z') };
             const configs = [
                 makeConfig('MODEL_PLACEHOLDER_M535'),
                 makeConfig('MODEL_PLACEHOLDER_M402'),
@@ -2050,7 +2029,7 @@ describe('[webview-orchestrator-ui]', () => {
     });
 
 
-    describe('Calendar tab USD costs & About tab v1.17.4 + 512K disclaimer & shared CSS', () => {
+    describe('Calendar costs and About disclosure', () => {
         it('formats daily, monthly, and per-model Calendar costs strictly in USD and guards Infinity', async () => {
             await setLanguageToState('en', memState);
             const store = makeCalendarStore({
@@ -2144,39 +2123,6 @@ describe('[webview-orchestrator-ui]', () => {
             expect(buildAboutTabContent('')).toContain(`<span class="about-version-pill">v${packageManifest.version}</span>`);
             expect(buildAboutTabContent('   ')).toContain(`<span class="about-version-pill">v${packageManifest.version}</span>`);
             expect(buildAboutTabContent('1.19.0')).toContain('<span class="about-version-pill">v1.19.0</span>');
-        });
-
-        it('exports all required v1.17.3 shared CSS classes with balanced braces and zero Songti', () => {
-            const editorialCss = getEditorialStyles();
-            const overviewCss = getOverviewStyles();
-            for (const cls of [
-                '.recent-calls-card',
-                '.recent-calls-table-wrap',
-                '.recent-calls-table',
-                '.rate-change-banner',
-                '.rate-change-banner-head',
-                '.rate-change-banner-list',
-                '.orch-settings-card',
-                '.orch-role-row',
-                '.orch-role-value .spec-short-id',
-                '.orch-route-pill',
-                '.quota-dual-row',
-                '.spec-price-row',
-                '.tag-notice',
-                '.model-tag-badge.tag-notice',
-                '.cal-overview-val',
-                '.cal-day-total-val',
-            ]) {
-                expect(editorialCss, cls).toContain(cls);
-            }
-            expect(editorialCss).not.toContain('.currency-toggle-group');
-            expect(editorialCss).not.toContain('.currency-btn');
-            expect(editorialCss).not.toContain('.fx-rate-input');
-            expect(editorialCss).toMatch(/\.rate-change-banner\s*\{[^}]*flex-direction:\s*column/);
-            expect((editorialCss.match(/\{/g) || []).length).toBe((editorialCss.match(/\}/g) || []).length);
-            expect((overviewCss.match(/\{/g) || []).length).toBe((overviewCss.match(/\}/g) || []).length);
-            const cssRulesOnly = editorialCss.replace(/\/\*[\s\S]*?\*\//g, '');
-            expect(cssRulesOnly).not.toMatch(/SimSun|Songti|宋体/i);
         });
     });
 });

@@ -43,6 +43,8 @@ import {
     parseAndValidateSettingsBackup,
     PORTABLE_SETTINGS_ALLOWLIST,
     projectionWindowId,
+    type CdpOverlayPayload,
+    type SidecarActionResponse,
 } from '../src/app/sidecar-types';
 import * as backendConnection from '../src/backend-connection';
 import { formatStatusLine, type AgyStatusLinePayload } from '../src/cli/agy-statusline-entry';
@@ -83,7 +85,9 @@ import {
     setIdeAgyUsageRunnerForTesting,
     unpinIdeQuotaCapBaseline,
 } from '../src/extension';
-import type { GMCallEntry, GMConversationData, GMSummary } from '../src/gm/types';
+import { buildSummaryFromConversations } from '../src/gm/summary';
+import { makeGMCall, makeModelConfig } from './helpers/factories';
+import { makeTrajectory, makeUsage } from './helpers/host-sync';
 import { setLanguage, setLanguageInMemory } from '../src/i18n';
 import type { FullUserStatus, ModelConfig, UserQuotaSummary, UserStatusInfo } from '../src/models';
 import { buildQuotaCapUiSummary, formatIsolatedAgyQuotaSummaryText, sanitizeQuotaSummaryForPrivacy } from '../src/monitor-overview';
@@ -259,23 +263,56 @@ function makeSeededDailyStoreState(days: string[], accountEmail: string, surface
 
 function makeModelConfigs(geminiFrac = 0.85, premiumFrac = 0.90): ModelConfig[] {
     return [
-        {
-            model: 'MODEL_PLACEHOLDER_M535',
-            modelId: 'gemini-4-neon',
-            label: 'Gemini 4 Neon (XHigh)',
-            supportsImages: true,
-            allowedTiers: ['TEAMS_TIER_PRO'],
+        makeModelConfig('MODEL_PLACEHOLDER_M535', {
+            modelId: 'gemini-4-neon', label: 'Gemini 4 Neon (XHigh)', allowedTiers: ['TEAMS_TIER_PRO'],
             quotaInfo: { remainingFraction: geminiFrac, resetTime: RESET_5H },
-        },
-        {
-            model: 'MODEL_PLACEHOLDER_M401',
-            modelId: 'claude-opus-5-5',
-            label: 'Claude Opus 5.5 (Medium)',
-            supportsImages: true,
-            allowedTiers: ['TEAMS_TIER_PRO'],
+        }),
+        makeModelConfig('MODEL_PLACEHOLDER_M401', {
+            modelId: 'claude-opus-5-5', label: 'Claude Opus 5.5 (Medium)', allowedTiers: ['TEAMS_TIER_PRO'],
             quotaInfo: { remainingFraction: premiumFrac, resetTime: RESET_5H },
-        },
+        }),
     ];
+}
+
+function idleTrajectory(cascadeId: string, summary: string, stepCount: number): TrajectorySummary {
+    return {
+        ...makeTrajectory(cascadeId), trajectoryId: cascadeId.replace(/^conv-/, 'traj-'), summary, stepCount,
+        status: 'CASCADE_RUN_STATUS_IDLE', lastModifiedTime: '2026-12-04T05:55:00.000Z',
+        createdTime: '2026-12-04T05:50:00.000Z', lastUserInputTime: '2026-12-04T05:51:00.000Z',
+        lastUserInputStepIndex: 0, workspaceUris: [], repositoryName: '', gitRootUri: '', branchName: '',
+    };
+}
+
+function geminiUsage(trajectory: TrajectorySummary): ContextUsage {
+    return {
+        ...makeUsage(trajectory), modelDisplayName: 'Gemini 4 Neon (XHigh)',
+        contextUsed: 48_000, contextLimit: 512_000, usagePercent: (48_000 / 512_000) * 100,
+        totalOutputTokens: 1_200, totalToolCallOutputTokens: 400,
+    };
+}
+
+function exportContent(response: SidecarActionResponse): string {
+    const result = response.result;
+    if (!response.ok || !result || typeof result !== 'object' || !('content' in result) || typeof result.content !== 'string') {
+        throw new Error('Expected a successful calendar export');
+    }
+    // The transport also supplies the same content for older clients.
+    expect(response).toMatchObject({ content: result.content });
+    return result.content;
+}
+
+function fixtureRunner(methods: Pick<AgyUsageCliRunner, 'isRunning' | 'getStatus' | 'run'>): AgyUsageCliRunner {
+    return Object.assign(createAgyUsageCliRunner({ existsSync: () => false }), methods);
+}
+
+// The host represents unavailable amounts with null. The renderer accepts omitted labels.
+function overlayForClient(payload: CdpOverlayPayload): CdpOverlayRuntimePayload {
+    return {
+        ...payload,
+        localCostFormatted: payload.localCostFormatted ?? undefined,
+        todayCostFormatted: payload.todayCostFormatted ?? undefined,
+        cumulativeCostFormatted: payload.cumulativeCostFormatted ?? undefined,
+    };
 }
 
 function makeQuotaSummary(gemini5h = 0.85, gemini7d = 0.92, premium5h = 0.90, premium7d = 0.88): UserQuotaSummary {
@@ -984,7 +1021,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'ide-race.json');
 
         let pendingResolve: ((res: AgyUsageRunResult) => void) | null = null;
-        const slowRunner = {
+        const slowRunner = fixtureRunner({
             isRunning: () => pendingResolve !== null,
             getStatus: () => ({
                 inFlight: pendingResolve !== null,
@@ -999,7 +1036,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             run: (_opts?: AgyUsageRunOptions) => new Promise<AgyUsageRunResult>((resolve) => {
                 pendingResolve = resolve;
             }),
-        } as unknown as AgyUsageCliRunner;
+        });
 
         setIdeAgyUsageRunnerForTesting(slowRunner, false);
         activateFixtureIde();
@@ -1088,34 +1125,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         tmpDirs.push(tmp);
         let clockMs = REF_NOW;
         const ls: LSInfo = { pid: 4242, port: 51234, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
-        const traj: TrajectorySummary = {
-            cascadeId: 'conv-idle-1',
-            trajectoryId: 'traj-idle-1',
-            summary: 'Idle Poll Check',
-            stepCount: 4,
-            status: 'CASCADE_RUN_STATUS_IDLE',
-            lastModifiedTime: '2026-12-04T05:55:00.000Z',
-        };
-        const usage: ContextUsage = {
-            cascadeId: 'conv-idle-1',
-            title: 'Idle Poll Check',
-            model: 'MODEL_PLACEHOLDER_M535',
-            modelDisplayName: 'Gemini 4 Neon (XHigh)',
-            contextUsed: 48_000,
-            contextLimit: 512_000,
-            usagePercent: (48_000 / 512_000) * 100,
-            stepCount: 4,
-            lastModifiedTime: '2026-12-04T05:55:00.000Z',
-            status: 'CASCADE_RUN_STATUS_IDLE',
-            isEstimated: false,
-            totalOutputTokens: 1200,
-            totalToolCallOutputTokens: 400,
-            imageGenStepCount: 0,
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            createdTime: '2026-12-04T05:50:00.000Z',
-        };
+        const traj = idleTrajectory('conv-idle-1', 'Idle Poll Check', 4);
+        const usage = geminiUsage(traj);
 
         const runtime = createSidecarRuntimeProvider({
             statePath: path.join(tmp, 'idle-sig.json'),
@@ -1242,7 +1253,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // Sidecar full & non-contiguous `selectedDates` JSON & Markdown exports
         const sidecarFullJsonRes = await runtime.handleAction({ command: 'calendarExportJson' });
         expect(sidecarFullJsonRes.ok).toBe(true);
-        const parsedFullSidecarJson = JSON.parse(String(sidecarFullJsonRes.content));
+        const parsedFullSidecarJson = JSON.parse(exportContent(sidecarFullJsonRes));
         expect(parsedFullSidecarJson.summary.activeDays).toBe(3);
         expect(parsedFullSidecarJson.summary.quotaPoolCaps.gemini.fiveHour.impliedCapUsd).toBeCloseTo(45, 4);
 
@@ -1251,7 +1262,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             selectedDates: ['2026-12-01', '2026-12-03'],
         });
         expect(sidecarJsonRes.ok).toBe(true);
-        const parsedSidecarJson = JSON.parse(String(sidecarJsonRes.content));
+        const parsedSidecarJson = JSON.parse(exportContent(sidecarJsonRes));
         expect(parsedSidecarJson.summary.activeDays).toBe(2);
         expect(parsedSidecarJson.summary.quotaPoolCaps).toBeDefined();
         expect(parsedSidecarJson.summary.quotaPoolCaps.gemini.fiveHour.impliedCapUsd).toBeCloseTo(45, 4);
@@ -1261,8 +1272,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             selectedDates: ['2026-12-01', '2026-12-03'],
         });
         expect(sidecarMdRes.ok).toBe(true);
-        expect(String(sidecarMdRes.content)).toContain('## Estimated Quota Pool Caps');
-        expect(String(sidecarMdRes.content)).toContain('~$45.00');
+        const markdown = exportContent(sidecarMdRes);
+        expect(markdown).toContain('## Estimated Quota Pool Caps');
+        expect(markdown).toContain('~$45.00');
         await runtime.dispose();
 
         // IDE MonitorPanel `calendarExportJson` & `calendarExportMarkdown` with non-contiguous `selectedDates`
@@ -1532,128 +1544,45 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         manager.setCredits(25_000);
         manager.setModelConfigs([
             ...makeModelConfigs(0.65, 0.80),
-            {
-                model: 'MODEL_PLACEHOLDER_M21',
+            makeModelConfig('MODEL_PLACEHOLDER_M21', {
                 label: 'Gemini 3.1 Flash Image',
-                supportsImages: true,
-                allowedTiers: [],
                 quotaInfo: { remainingFraction: 0.50, resetTime: RESET_5H },
-            },
+            }),
         ]);
         manager.setQuotaSummary(makeQuotaSummary(0.65, 0.82, 0.80, 0.94));
 
-        const calls: GMCallEntry[] = [
-            {
-                executionId: 'p1',
-                stepIndices: [1],
-                model: 'MODEL_PLACEHOLDER_M401',
-                modelDisplay: 'Claude Opus 5.5 (Medium)',
-                responseModel: 'claude-opus-5-5',
-                modelAccuracy: 'exact',
-                inputTokens: 15_000,
-                outputTokens: 600,
-                responseTokens: 400,
-                thinkingTokens: 200,
-                cacheReadTokens: 85_000,
-                cacheCreationTokens: 5_000,
-                credits: 0,
-                ttftSeconds: 1.2,
-                streamingSeconds: 4.0,
-                retries: 0,
-                retryTokensIn: 0,
-                retryTokensOut: 0,
-                hasError: false,
-                errorMessages: [],
-                stopReason: 'STOP',
-                userMessageAnchors: [],
-                createdAt: '2026-12-04T05:58:00.000Z',
-            },
-            {
-                executionId: 'e1',
-                stepIndices: [2],
-                model: 'MODEL_PLACEHOLDER_M535',
-                modelDisplay: 'Gemini 4 Neon (XHigh)',
-                responseModel: 'gemini-4-neon',
-                modelAccuracy: 'exact',
-                inputTokens: 12_000,
-                outputTokens: 900,
-                responseTokens: 700,
-                thinkingTokens: 200,
-                cacheReadTokens: 120_000,
-                cacheCreationTokens: 0,
-                credits: 0,
-                ttftSeconds: 0.8,
-                streamingSeconds: 5.0,
-                retries: 2,
-                retryTokensIn: 8_000,
-                retryTokensOut: 0,
-                hasError: false,
-                errorMessages: [],
-                stopReason: 'STOP',
-                userMessageAnchors: [],
+        const calls = [
+            makeGMCall({
+                executionId: 'p1', stepIndices: [1], model: 'MODEL_PLACEHOLDER_M401',
+                modelDisplay: 'Claude Opus 5.5 (Medium)', responseModel: 'claude-opus-5-5',
+                inputTokens: 15_000, outputTokens: 600, responseTokens: 400, thinkingTokens: 200,
+                cacheReadTokens: 85_000, cacheCreationTokens: 5_000, credits: 0,
+                ttftSeconds: 1.2, streamingSeconds: 4, createdAt: '2026-12-04T05:58:00.000Z',
+            }),
+            makeGMCall({
+                executionId: 'e1', stepIndices: [2], model: 'MODEL_PLACEHOLDER_M535',
+                modelDisplay: 'Gemini 4 Neon (XHigh)', responseModel: 'gemini-4-neon', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                inputTokens: 12_000, outputTokens: 900, responseTokens: 700, thinkingTokens: 200,
+                cacheReadTokens: 120_000, cacheCreationTokens: 0, credits: 0,
+                ttftSeconds: 0.8, streamingSeconds: 5, retries: 2, retryTokensIn: 8_000, retryErrors: ['429', '429'],
                 createdAt: '2026-12-04T05:59:00.000Z',
-            },
+            }),
         ];
-        const conv: GMConversationData = {
-            cascadeId: 'conv-full-budget',
-            title: 'Full Density Budget Verification',
-            totalSteps: 8,
-            coveredSteps: 2,
-            lifetimeCalls: 2,
-            calls,
-            modelBreakdown: {},
-            checkpointSummaries: [],
-            systemContextItems: [],
-        };
-        const gmSummary: GMSummary = {
-            conversations: [conv],
-            totalCalls: 2,
-            totalSteps: 8,
-            totalCredits: 0,
-            totalInputTokens: 27_000,
-            totalOutputTokens: 1_500,
-            totalCacheRead: 205_000,
-            totalCacheCreation: 5_000,
-            totalThinkingTokens: 400,
-            totalResponseTokens: 1_100,
-            modelBreakdown: {},
-            fetchedAt: new Date(REF_NOW).toISOString(),
-            totalRetryCount: 2,
-            totalRetryTokens: 8_000,
-            totalRetryCredits: 0,
-            retryErrorCodes: { '429': 2 },
-            exactCallCount: 2,
-            placeholderOnlyCalls: 0,
-            toolCallCounts: {},
-            toolCatalog: [],
-            uniqueErrors: [],
-        };
-        manager.setTelemetry(gmSummary, 'conv-full-budget');
+        const traj = idleTrajectory('conv-full-budget', 'Full Density Budget Verification', 8);
+        const gmSummary = buildSummaryFromConversations([{
+            cascadeId: traj.cascadeId, title: traj.summary, totalSteps: traj.stepCount, coveredSteps: 2,
+            coverageRate: 0.25, calls, checkpointSummaries: [],
+        }], new Date(REF_NOW).toISOString());
+        // One of two calls retried twice. The summary counts affected calls.
+        expect(gmSummary).toMatchObject({ totalCalls: 2, totalRetryCount: 1, totalRetryTokens: 8_000 });
+        manager.setTelemetry(gmSummary, traj.cascadeId);
         manager.setCostSnapshot({ sessionCostUsd: 1.45, todayCostUsd: 6.80 });
 
         const usage: ContextUsage = {
-            cascadeId: 'conv-full-budget',
-            title: 'Full Density Budget Verification',
-            model: 'MODEL_PLACEHOLDER_M401',
-            modelDisplayName: 'Claude Opus 5.5 (Medium)',
-            orchestratorConfig: {
-                planModel: 'MODEL_PLACEHOLDER_M401',
-                executionModel: 'MODEL_PLACEHOLDER_M535',
-            },
-            contextUsed: 64_000,
-            contextLimit: 200_000,
-            usagePercent: 32,
-            stepCount: 8,
-            lastModifiedTime: '2026-12-04T05:59:00.000Z',
-            status: 'CASCADE_RUN_STATUS_IDLE',
-            isEstimated: false,
-            totalOutputTokens: 1_500,
-            totalToolCallOutputTokens: 800,
-            imageGenStepCount: 0,
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            createdTime: '2026-12-04T05:50:00.000Z',
+            ...makeUsage(traj), model: calls[0].model, modelDisplayName: calls[0].modelDisplay,
+            orchestratorConfig: { planModel: calls[0].model, executionModel: calls[1].model },
+            contextUsed: 64_000, contextLimit: 200_000, usagePercent: 32,
+            lastModifiedTime: calls[1].createdAt, totalOutputTokens: 1_500, totalToolCallOutputTokens: 800,
         };
 
         const ctx = makeVscodeContext();
@@ -1675,51 +1604,28 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         manager.dispose();
     });
 
-    it('#21 (P2): guards out-of-range settledAtMs / resetEpoch without throwing RangeError: Invalid time value', () => {
-        const corruptedState: QuotaCapPersistedState = {
-            version: 1,
-            activeCycles: {},
-            settledCycles: {
-                'alice@corp.example|gemini|5h': [
-                    {
-                        resetEpoch: 1e25,
-                        settledAtMs: 1e25,
-                        pairedCostUsd: 4,
-                        pairedBurnFraction: 0.1,
-                        impliedCapUsd: 40,
-                        confidence: 'calibrated',
-                        cacheHitPct: 0.8,
-                        outputSharePct: 0.1,
-                        dominantModel: 'gemini-4-neon',
-                        contaminated: null,
-                    },
-                    {
-                        resetEpoch: Number.POSITIVE_INFINITY,
-                        settledAtMs: Number.POSITIVE_INFINITY,
-                        pairedCostUsd: 5,
-                        pairedBurnFraction: 0.1,
-                        impliedCapUsd: 50,
-                        confidence: 'calibrated',
-                        cacheHitPct: null,
-                        outputSharePct: null,
-                        dominantModel: null,
-                        contaminated: null,
-                    },
-                ],
-            },
-            pinnedBaselines: {},
+    it('#21 discards invalid persisted epochs and renders invalid live timestamps as unavailable', () => {
+        const account = 'alice@corp.example';
+        const key = { account, pool: 'gemini', window: '5h' as const };
+        const valid = {
+            resetEpoch: REF_NOW, settledAtMs: REF_NOW, pairedCostUsd: 4, pairedBurnFraction: 0.1,
+            impliedCapUsd: 40, confidence: 'calibrated' as const, cacheHitPct: 0.8, outputSharePct: 0.1,
+            dominantModel: 'gemini-4-neon', contaminated: null,
         };
+        const invalid = [1e25, Infinity, NaN].map(epoch => ({ ...valid, resetEpoch: epoch, settledAtMs: epoch }));
+        const state: QuotaCapPersistedState = {
+            version: 1, activeCycles: {}, pinnedBaselines: {},
+            settledCycles: { [account + '|gemini|5h']: [valid, ...invalid] },
+        };
+        const estimator = QuotaCapEstimator.deserialize(state);
+        expect(estimator.getSettledHistory(key)).toMatchObject([{ resetEpoch: REF_NOW }]);
 
-        expect(() => buildQuotaCapUiSummary(corruptedState, {
-            account: 'alice@corp.example',
-            nowMs: REF_NOW,
-        })).not.toThrow();
-
-        const summary = buildQuotaCapUiSummary(corruptedState, {
-            account: 'alice@corp.example',
-            nowMs: REF_NOW,
-        });
-        expect(summary.pools.gemini.fiveHour.settledCycles.every(c => c.settledTimeText === '—')).toBe(true);
+        // Deserialization filters corrupt entries, so exercise the display guard independently.
+        vi.spyOn(estimator, 'getSettledHistory').mockReturnValue([valid, ...invalid]);
+        const cycles = buildQuotaCapUiSummary(estimator, { account }).pools.gemini.fiveHour.settledCycles;
+        expect(cycles.map(c => c.settledTimeText)).toEqual([
+            '—', '—', '—', formatFullDateMinute(new Date(REF_NOW).toISOString()),
+        ]);
     });
 
     it('#22 (P2): isolates inactive selected account in App Sidecar from active live quota and rolls back failed IDE Pin button via pinQuotaCapBaselineResult', async () => {
@@ -1967,15 +1873,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         // 2. `buildChatHistoryTabContent` escapes invalid `createdTime` ONCE in `data-tip-body` (never `&amp;lt;`)
         const sessionsHtml = buildChatHistoryTabContent(
-            [{
-                cascadeId: 'conv-escape-check',
-                trajectoryId: 'traj-escape-check',
-                summary: 'Session Tooltip Escape Check',
-                stepCount: 3,
-                status: 'CASCADE_RUN_STATUS_IDLE',
-                createdTime: 'corrupt<tag>',
-                lastModifiedTime: '2026-12-04T05:30:00.000Z',
-            }],
+            [{ ...idleTrajectory('conv-escape-check', 'Session Tooltip Escape Check', 3),
+                createdTime: 'corrupt<tag>', lastModifiedTime: '2026-12-04T05:30:00.000Z' }],
             null,
             null,
             undefined,
@@ -2028,16 +1927,10 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // Account A observed at 0.80 with a resetTime ALREADY in the past (`hasUsage: true`),
         // so switching to Account B triggers `baselineExpiredPoolsForAccount('alice@corp.example')`!
         const expiredResetIso = new Date(Date.now() - 60_000).toISOString();
-        const aliceConfigs: ModelConfig[] = [
-            {
-                model: 'MODEL_PLACEHOLDER_M535',
-                modelId: 'gemini-4-neon',
-                label: 'Gemini 4 Neon (XHigh)',
-                supportsImages: true,
-                allowedTiers: ['TEAMS_TIER_PRO'],
-                quotaInfo: { remainingFraction: 0.80, resetTime: expiredResetIso },
-            },
-        ];
+        const aliceConfigs = [makeModelConfig('MODEL_PLACEHOLDER_M535', {
+            modelId: 'gemini-4-neon', label: 'Gemini 4 Neon (XHigh)', allowedTiers: ['TEAMS_TIER_PRO'],
+            quotaInfo: { remainingFraction: 0.80, resetTime: expiredResetIso },
+        })];
         expect(applyLiveModelStatus({
             ok: true,
             configs: aliceConfigs,
@@ -2052,16 +1945,10 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // Switch to Account B at 0.25 (future reset) -> `baselineExpiredPoolsForAccount` fires for Alice,
         // yet Alice's estimator series MUST remain at 0.80 (NEVER polluted by Bob's 0.25)!
         const futureResetIso = new Date(Date.now() + 7_200_000).toISOString();
-        const bobConfigs: ModelConfig[] = [
-            {
-                model: 'MODEL_PLACEHOLDER_M535',
-                modelId: 'gemini-4-neon',
-                label: 'Gemini 4 Neon (XHigh)',
-                supportsImages: true,
-                allowedTiers: ['TEAMS_TIER_PRO'],
-                quotaInfo: { remainingFraction: 0.25, resetTime: futureResetIso },
-            },
-        ];
+        const bobConfigs = [makeModelConfig('MODEL_PLACEHOLDER_M535', {
+            modelId: 'gemini-4-neon', label: 'Gemini 4 Neon (XHigh)', allowedTiers: ['TEAMS_TIER_PRO'],
+            quotaInfo: { remainingFraction: 0.25, resetTime: futureResetIso },
+        })];
         expect(applyLiveModelStatus({
             ok: true,
             configs: bobConfigs,
@@ -2191,7 +2078,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchUserQuotaSummary: async () => null,
                 fetchOrchestratorSettings: async () => null,
                 getAllTrajectories: async () => [],
-                agyUsageRunner: {
+                agyUsageRunner: fixtureRunner({
                     isRunning: () => pendingSidecarCli !== null,
                     getStatus: () => ({
                         inFlight: pendingSidecarCli !== null,
@@ -2204,14 +2091,16 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                         lastBinaryPath: '/usr/local/bin/agy',
                     }),
                     run: () => new Promise<AgyUsageRunResult>((resolve) => { pendingSidecarCli = resolve; }),
-                } as unknown as AgyUsageCliRunner,
+                }),
             },
         });
 
         await requestFixtureRefresh(sidecar);
         // Check #39.12a: masked snapshot scrubs pre-cached `quotaCapsByPool`!
         const maskedInitialSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', privacyMasked: true, subject: fixturePanel });
-        expect(maskedInitialSnap.data.accountSnapshots?.some(account => account.planName === 'Ultra')).toBe(true);
+        expect(maskedInitialSnap.data).toMatchObject({
+            accountSnapshots: expect.arrayContaining([expect.objectContaining({ planName: 'Ultra' })]),
+        });
         expect(JSON.stringify(maskedInitialSnap)).not.toContain('bob.secret@corp.example');
 
         // Unmask window `win-1`, launch slow `calibrateAgyUsage`, then RE-MASK `win-1` BEFORE CLI resolves!
@@ -2230,7 +2119,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             cooldownRemainingMs: 10_000,
             cachedFromAtMs: REF_NOW + 40,
             accountVerified: true,
-            accountScope: 'cli_explicit_email',
+            accountScope: 'caller_verified',
             estimatorAccountKey: 'alice.secret@corp.example',
         });
         const postRemaskActionRes = await inFlightCal;
@@ -2282,7 +2171,6 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const frozenSummary = buildQuotaCapUiSummary(est, {
             account: 'alice@corp.example',
             configs: makeModelConfigs(0.50, 0.50),
-            nowMs: REF_NOW,
             privacyMasked: false,
         });
         expect(frozenSummary.pools.gemini.fiveHour.projection.remainingFraction).toBe(0);
@@ -2295,7 +2183,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         let resolveCoalesced: ((res: AgyUsageRunResult) => void) | null = null;
         let inFlightPromise: Promise<AgyUsageRunResult> | null = null;
-        const coalescingRunner: AgyUsageCliRunner = {
+        const coalescingRunner = fixtureRunner({
             isRunning: () => inFlightPromise !== null,
             getStatus: () => ({
                 inFlight: inFlightPromise !== null,
@@ -2318,7 +2206,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 }
                 return inFlightPromise;
             },
-        };
+        });
         setIdeAgyUsageRunnerForTesting(coalescingRunner, false);
         activateFixtureIde();
 
@@ -2367,7 +2255,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             cooldownRemainingMs: 10_000,
             cachedFromAtMs: REF_NOW + 80,
             accountVerified: true,
-            accountScope: 'cli_explicit_email',
+            accountScope: 'caller_verified',
             estimatorAccountKey: 'bob@corp.example',
         });
         const [res1, res2] = await Promise.all([caller1, caller2]);
@@ -2544,36 +2432,43 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             rangeEnd: '2026-12-03',
         });
         expect(expRes.ok).toBe(true);
-        const parsed = JSON.parse(String(expRes.content));
+        const content = exportContent(expRes);
+        const parsed = JSON.parse(content);
         // Intersected `selectedDates` with `2026-12-02..2026-12-03` -> strictly 2 days!
         expect(parsed.summary.activeDays).toBe(2);
         expect(parsed.days.map((d: { date: string }) => d.date)).toEqual(['2026-12-02', '2026-12-03']);
         // JSON property keys `"quotaPoolCaps"` & `"impliedCapUsd"` stay 100% intact while raw email is scrubbed!
         expect(parsed.summary.quotaPoolCaps).toBeDefined();
         expect(parsed.summary.quotaPoolCaps.gemini.fiveHour.impliedCapUsd).toBeCloseTo(45, 4);
-        expect(String(expRes.content)).not.toContain('cap@corp.example');
+        expect(content).not.toContain('cap@corp.example');
         await runtime.dispose();
     });
 
-    it('#39.28 (P2): declares resource scope on statusBar.showQuotaValue, passes folder resourceUri to getConfiguration, and preserves explicit user settings on passive startup hydration', async () => {
+    it('reads quota settings at their declared scopes and preserves explicit choices on startup', async () => {
         const pkgJson = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
         expect(pkgJson.contributes.configuration.properties['antigravityContextMonitor.statusBar.showQuotaValue'].scope).toBe('resource');
 
         const folderUri = vscode.Uri.file('/workspace/folder-a');
-        (vscode.workspace as unknown as { workspaceFolders?: Array<{ uri: vscode.Uri }> }).workspaceFolders = [{ uri: folderUri }];
+        const workspace = vscode.workspace as { workspaceFolders?: ReadonlyArray<{ uri: vscode.Uri }> };
+        const initialFolders = workspace.workspaceFolders;
+        panelDisposers.push(() => { workspace.workspaceFolders = initialFolders; });
+        workspace.workspaceFolders = [{ uri: folderUri }];
 
         let capturedScopeUri: unknown;
+        const scopeWarnings: string[] = [];
         const updatedKeys: Array<[string, unknown]> = [];
         vi.spyOn(vscode.workspace, 'getConfiguration').mockImplementation((_section?: string, scope?: unknown) => {
-            if (scope !== undefined) { capturedScopeUri = scope; }
             return {
                 get: <T>(key: string, fallback?: T) => {
+                    if ((key === 'statusBar.showQuotaValue' && scope === undefined)
+                        || (key === 'showQuotaValue' && scope != null)) { scopeWarnings.push(key); }
                     if (key === 'showQuotaValue') { return true as T; }
                     if (key === 'statusBar.showQuotaValue') { return false as T; }
                     return fallback as T;
                 },
                 inspect: <T>(key: string) => {
                     if (key === 'statusBar.showQuotaValue') {
+                        capturedScopeUri = scope;
                         return {
                             key,
                             defaultValue: false as unknown as T,
@@ -2592,6 +2487,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             statusBarShowQuotaValue: false,
         });
         expect(capturedScopeUri).toBe(folderUri);
+        workspace.workspaceFolders = undefined;
+        resolveIdeEffectiveShowQuotaValue();
+        expect(capturedScopeUri).toBeNull();
 
         // Passive startup hydration with `statusBarShowQuotaValue: true` on disk must NOT overwrite explicit `globalValue: false`!
         const tmp = makeTempDir();
@@ -2605,6 +2503,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = statePath;
         updatedKeys.length = 0;
         activateFixtureIde();
+        expect(scopeWarnings).toEqual([]);
         expect(updatedKeys.some(([k]) => k === 'statusBar.showQuotaValue')).toBe(false);
     });
 
@@ -2655,30 +2554,13 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchUserQuotaSummary: async () => makeQuotaSummary(0.80, 0.92, 0.90, 0.95),
                 fetchOrchestratorSettings: async () => null,
                 getAllTrajectories: async () => [{
-                    cascadeId: 'conv-img',
-                    trajectoryId: 'traj-img',
-                    summary: 'Image Session',
-                    stepCount: 2,
-                    status: 'CASCADE_RUN_STATUS_IDLE',
+                    ...idleTrajectory('conv-img', 'Image Session', 2), requestedModel: 'MODEL_PLACEHOLDER_M21',
+                    generatorModel: 'MODEL_PLACEHOLDER_M21', lastModifiedTime: '2026-12-04T05:59:00.000Z',
                 }],
-                getContextUsage: async () => ({
-                    cascadeId: 'conv-img',
-                    title: 'Image Session',
-                    model: 'MODEL_PLACEHOLDER_M21',
-                    modelDisplayName: 'Gemini 3.1 Flash Image',
-                    contextUsed: 10_000,
-                    contextLimit: 128_000,
-                    usagePercent: 7.8,
-                    stepCount: 2,
-                    lastModifiedTime: '2026-12-04T05:59:00.000Z',
-                    status: 'CASCADE_RUN_STATUS_IDLE',
-                    isEstimated: false,
-                    totalOutputTokens: 200,
-                    totalToolCallOutputTokens: 0,
-                    imageGenStepCount: 1,
-                    compressionDetected: false,
-                    checkpointCompressionDrop: 0,
-                    hasGaps: false,
+                getContextUsage: async (_ls, trajectory) => ({
+                    ...makeUsage(trajectory), modelDisplayName: 'Gemini 3.1 Flash Image',
+                    contextUsed: 10_000, contextLimit: 128_000, usagePercent: 7.8,
+                    totalOutputTokens: 200, totalToolCallOutputTokens: 0, imageGenStepCount: 1,
                 }),
                 fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                 fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
@@ -3087,7 +2969,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchUserQuotaSummary: async () => lsQuota,
                 fetchOrchestratorSettings: async () => null,
                 getAllTrajectories: async () => [],
-                agyUsageRunner: {
+                agyUsageRunner: fixtureRunner({
                     isRunning: () => false,
                     getStatus: () => ({
                         inFlight: false,
@@ -3132,7 +3014,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                             estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
                         };
                     },
-                },
+                }),
             },
         });
 
@@ -3526,7 +3408,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchAvailableModels: async () => null,
                 fetchOrchestratorSettings: async () => null,
                 getAllTrajectories: async () => [],
-                agyUsageRunner: {
+                agyUsageRunner: fixtureRunner({
                     isRunning: () => false,
                     getStatus: () => ({
                         inFlight: false,
@@ -3552,7 +3434,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                         accountScope: 'unverified_cli',
                         estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
                     }),
-                },
+                }),
             },
         });
 
@@ -3644,7 +3526,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // #62.4: Applying `mixedOverlay` (`quotaWindowMode: '7d'`, unverified 7d `25%`, verified 5h `~$90`) to CDP runtime
         // MUST NOT fall back to unlabelled `5h` `~$90` inside TopBar `'total'` Est. Quota Cap!
         const mixedHarness = createOverlayHarness();
-        mixedHarness.handle.applyState(mixedOverlay, { appTopBarEnabled: true, appComposerRingEnabled: false });
+        mixedHarness.handle.applyState(overlayForClient(mixedOverlay), { appTopBarEnabled: true, appComposerRingEnabled: false });
         const mixedTopHost = mixedHarness.doc.getElementById(CDP_TOPBAR_HOST_ID)!;
         const mixedTotalPill = findOverlayEls(mixedTopHost.shadowRoot, el => el.getAttribute('data-view') === 'total')[0];
         for (const fn of mixedTotalPill.listeners.get('click') ?? []) {
@@ -3662,7 +3544,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(tightestMixedOverlay.tightestQuotaWindowTag).toBe('7d');
         expect(tightestMixedOverlay.estQuotaCapSummary).toBeUndefined();
         mixedHarness.handle.applyState(
-            { ...tightestMixedOverlay, estQuotaCapSummary: 'Gemini: ~$90.00 / ~$100.00 left' },
+            { ...overlayForClient(tightestMixedOverlay), estQuotaCapSummary: 'Gemini: ~$90.00 / ~$100.00 left' },
             { appTopBarEnabled: true, appComposerRingEnabled: false },
         );
         expect(findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
@@ -3702,7 +3584,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         });
         const pPin1 = sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '5h', impliedCapUsd: 100 });
         const pPin2 = sidecar.handleAction({ command: 'pinQuotaCapBaseline', pool: 'premium', window: '5h', impliedCapUsd: 140 });
-        await Promise.race([sidecarFlushGateReady, pPin1.then(() => { throw new Error('First Sidecar pin did not reach the flush gate'); })]);
+        await Promise.race([sidecarFlushGateReady, Promise.resolve(pPin1).then(() => { throw new Error('First Sidecar pin did not reach the flush gate'); })]);
         // Switch selected account to Bob WHILE `pPin1` is still awaiting flush and `pPin2` is queued behind it!
         const selected = await sidecar.handleAction({ command: 'selectAccount', email: 'bob@corp.example' });
         releaseSidecarPin1();
@@ -3736,35 +3618,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // #71.2: Active Gemini session (`5h: 60%` `Current Cycle` + `7d: 80%` `Pinned Baseline`, so `gemini.primaryWindow === '5h'`)
         // while Claude/GPT has `7d: 20%` in `quotaWindowMode: 'tightest'` (`displayedOverlayWin === '7d'`):
         // `sidecar71.buildOverlayPayload` exposes `7d`'s `Pinned Baseline` provenance, AND `cdp-overlay-main` never leaks `fallbackPool`'s `5h` provenance/badge!
-        const activeGemTraj = {
-            cascadeId: 'conv-gem-71',
-            title: 'Active Gemini Session',
-            stepCount: 4,
-            status: 'CASCADE_RUN_STATUS_IDLE',
-            requestedModel: 'MODEL_PLACEHOLDER_M535',
-            createdTime: '2026-12-04T05:50:00.000Z',
-            lastModifiedTime: '2026-12-04T05:55:00.000Z',
-        };
-        const activeGemUsage: ContextUsage = {
-            cascadeId: 'conv-gem-71',
-            title: 'Active Gemini Session',
-            model: 'MODEL_PLACEHOLDER_M535',
-            modelDisplayName: 'Gemini 4 Neon (XHigh)',
-            contextUsed: 48_000,
-            contextLimit: 512_000,
-            usagePercent: (48_000 / 512_000) * 100,
-            stepCount: 4,
-            lastModifiedTime: '2026-12-04T05:55:00.000Z',
-            status: 'CASCADE_RUN_STATUS_IDLE',
-            isEstimated: false,
-            totalOutputTokens: 1_200,
-            totalToolCallOutputTokens: 400,
-            imageGenStepCount: 0,
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            createdTime: '2026-12-04T05:50:00.000Z',
-        };
+        const activeGemTraj = idleTrajectory('conv-gem-71', 'Active Gemini Session', 4);
+        const activeGemUsage = geminiUsage(activeGemTraj);
         const sidecar71 = createSidecarRuntimeProvider({
             statePath: path.join(tmp, 'r71-cross-pool-tightest.json'),
             autoStart: false,
@@ -3815,27 +3670,23 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         const crossPoolTightest = sidecar71.buildOverlayPayload(REF_NOW);
         expect(crossPoolTightest.tightestQuotaWindowTag).toBe('7d');
         expect(crossPoolTightest.sessionQuotaProvenanceText).toContain('Pinned');
+        // primaryWindow is supplied by the host even though older browser types omit it.
+        const mismatchedPool: CdpOverlayPayload['quotaPools'][number] = {
+            poolKey: 'gemini', label: 'Gemini', modelChips: [], remainingPct: 60, weeklyRemainingPct: 80,
+            isCurrentSessionModel: true, primaryWindow: '5h', fiveHourValueText: '~$60.00 left / ~$100.00 est.',
+            weeklyValueText: '~$200.00 left / ~$250.00 est.', provenanceText: 'Current Cycle',
+            baselineBadgeText: 'Lower vs Baseline (-20%)',
+        };
         const mixedHarness = createOverlayHarness();
         mixedHarness.handle.applyState(
             {
-                ...crossPoolTightest,
+                ...overlayForClient(crossPoolTightest),
                 estQuotaCapSummary: undefined,
                 sessionQuotaProvenanceText: undefined,
                 provenanceText: undefined,
                 sessionQuotaBaselineBadgeText: undefined,
                 baselineBadgeText: undefined,
-                quotaPools: [{
-                    poolKey: 'gemini',
-                    label: 'Gemini',
-                    remainingPct: 60,
-                    weeklyRemainingPct: 80,
-                    isCurrentSessionModel: true,
-                    primaryWindow: '5h',
-                    fiveHourValueText: '~$60.00 left / ~$100.00 est.',
-                    weeklyValueText: '~$200.00 left / ~$250.00 est.',
-                    provenanceText: 'Current Cycle',
-                    baselineBadgeText: 'Lower vs Baseline (-20%)',
-                }],
+                quotaPools: [mismatchedPool],
             },
             { appTopBarEnabled: true, appComposerRingEnabled: false },
         );
@@ -3864,22 +3715,11 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         mixedHarness.handle.applyState(
             {
-                ...crossPoolTightest,
+                ...overlayForClient(crossPoolTightest),
                 sessionQuotaProvenanceText: 'Pinned Baseline',
                 sessionQuotaBaselineBadgeText: undefined,
                 baselineBadgeText: undefined,
-                quotaPools: [{
-                    poolKey: 'gemini',
-                    label: 'Gemini',
-                    remainingPct: 60,
-                    weeklyRemainingPct: 80,
-                    isCurrentSessionModel: true,
-                    primaryWindow: '5h',
-                    fiveHourValueText: '~$60.00 left / ~$100.00 est.',
-                    weeklyValueText: '~$200.00 left / ~$250.00 est.',
-                    provenanceText: 'Current Cycle',
-                    baselineBadgeText: 'Lower vs Baseline (-20%)',
-                }],
+                quotaPools: [mismatchedPool],
             },
             { appTopBarEnabled: true, appComposerRingEnabled: false },
         );

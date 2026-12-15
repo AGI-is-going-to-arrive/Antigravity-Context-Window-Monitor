@@ -11,6 +11,7 @@ export const StepType = {
 
 export const CascadeStatus = {
     RUNNING: 'CASCADE_RUN_STATUS_RUNNING',
+    IDLE: 'CASCADE_RUN_STATUS_IDLE',
 } as const;
 
 // ─── Image Generation Detection ───────────────────────────────────────────────

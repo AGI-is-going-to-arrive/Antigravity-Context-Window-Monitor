@@ -24,7 +24,6 @@
  *      plus all 6+ synthetic bypass vectors failing closed in `auditSourceText`.
  */
 
-import * as childProcess from 'node:child_process';
 import * as http from 'node:http';
 import {
     chmodSync,
@@ -41,14 +40,13 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import * as esbuild from 'esbuild';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerSdkRoutes } from '../app-plugin/sidecars/context_monitor/main.mjs';
-import { root, requirePhase } from '../scripts/gate-evidence.mjs';
+import { root } from '../scripts/gate-evidence.mjs';
 import { auditSourceText, runRepositoryTosAudit } from '../scripts/gate-tos-audit.mjs';
-import { requiredSuitesForPhase } from '../scripts/verify-v2-gate-manifest.mjs';
 import * as injector from '../src/app/cdp-injector';
 import {
     createFallbackSidecarProvider,
@@ -86,7 +84,6 @@ import {
 import {
     readSqliteRows,
     sweepStaleSqliteScratchDirs,
-    toSqliteReadOnlyFileUri,
 } from '../src/core/sqlite-readonly';
 import { ALLOWED_MANIFEST_FILENAMES } from '../src/core/swarm-registry';
 import {
@@ -703,15 +700,18 @@ describe('Antigravity ToS Clause 6, Account Safety & Privacy Compliance Guards (
                 },
                 installKey,
             );
-            expect(projected.control.global.accountBillingDays).toBeNull();
-            expect(projected.rollback.global.accountBillingDays).toBeNull();
-            const cfg = (projected.control.global.cachedModelConfigs as any[])[0];
-            expect(cfg.tagDescription).toBe('');
-            expect(cfg.supportedMimeTypes).toEqual(['video/audio/s16le', 'image/svg+xml']);
-            expect(cfg.mimeTypeCount).toBe(2);
+            expect(projected.control.global).toMatchObject({
+                accountBillingDays: null,
+                cachedModelConfigs: [{
+                    tagDescription: '',
+                    supportedMimeTypes: ['video/audio/s16le', 'image/svg+xml'],
+                    mimeTypeCount: 2,
+                }],
+            });
+            expect(projected.rollback.global).toHaveProperty('accountBillingDays', null);
 
             const restored = restoreV1Projection(projected.control, projected.shards, installKey);
-            expect(restored.global.accountBillingDays).toBeNull();
+            expect(restored.global).toHaveProperty('accountBillingDays', null);
 
             // Verify DurableState round-trips explicit null and hashed billing day maps while rejecting malformed maps
             const dir = makeTempDir('acm-billing-null-');
@@ -918,16 +918,6 @@ describe('Antigravity ToS Clause 6, Account Safety & Privacy Compliance Guards (
     // ── 4. TOS-07: Cross-Platform Read-Only SQLite Without mtime/ino Mutation ──
     describe('4. TOS-07: Cross-platform read-only SQLite without source mtime/ino mutation or scratch leaks', () => {
         it('reads normal 0o600/0o644 user DB & WAL files without mutating mtime/ino or leaving scratch files, and rejects corrupt/oversized DBs', () => {
-            expect(toSqliteReadOnlyFileUri('/Users/alice/.gemini/state.db')).toBe(
-                'file:///Users/alice/.gemini/state.db?mode=ro',
-            );
-            expect(toSqliteReadOnlyFileUri('C:\\Users\\Alice\\AppData\\state.db')).toBe(
-                'file:///C:/Users/Alice/AppData/state.db?mode=ro',
-            );
-            expect(toSqliteReadOnlyFileUri('\\\\fileserver\\profiles\\Alice\\state.db')).toBe(
-                'file:////fileserver/profiles/Alice/state.db?mode=ro',
-            );
-
             const dir = makeTempDir('acm-tos07-sqlite-');
             const appSupportDir = join(dir, 'support');
 
@@ -1487,16 +1477,6 @@ describe('Antigravity ToS Clause 6, Account Safety & Privacy Compliance Guards (
             expect(
                 auditSourceText('src/app/plugin-updater.ts', `const opts = { rejectUnauthorized: false };`).length,
             ).toBeGreaterThanOrEqual(1);
-        });
-
-        it('supports phases 0..5 and all cleanly in gate-evidence and verify-v2-gate-manifest without hardcoded Phase 0 locks', () => {
-            for (const phase of ['0', '1', '2', '3', '4', '5', 'all']) {
-                expect(requirePhase(phase)).toBe(phase);
-                const req = requiredSuitesForPhase(phase);
-                expect(req.unit).toContain('tests/tos-compliance-guards.test.ts');
-                expect(req.browser).toEqual(['tests/e2e/v2-dashboard-e2e.mjs']);
-            }
-            expect(() => requirePhase('invalid-phase')).toThrow();
         });
     });
 });

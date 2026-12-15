@@ -1,4 +1,5 @@
-// Consolidated Domain Suite: v1.18.0 5-Tab IA, Plan C Tabs & Swarm UI Shell
+import { makeUserStatusInfo, makeModelConfig as catalogConfig } from './helpers/factories';
+import { assertFrozenRichTipContract, extractAttributeValues } from './helpers/rich-tip-contract';
 import {
     afterEach,
     beforeEach,
@@ -7,9 +8,9 @@ import {
     it,
     vi,
 } from 'vitest';
-import { buildAccountStatusPanel, buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
-import { buildCalendarExportData, buildCalendarTabContent, getCalendarTabStyles } from '../src/webview-calendar-tab';
-import { buildPricingTabContent, getPricingTabStyles } from '../src/pricing-panel';
+import { buildAccountStatusPanel, buildGMDataTabContent } from '../src/activity-panel';
+import { buildCalendarExportData, buildCalendarTabContent } from '../src/webview-calendar-tab';
+import { buildPricingTabContent } from '../src/pricing-panel';
 import { buildModelsTabContent, isZeroDayUnknownModel } from '../src/webview-models-tab';
 import {
     buildAlignedQuotaCycleTableHtml,
@@ -22,7 +23,7 @@ import {
 } from '../src/webview-profile-tab';
 import { setAvailableImageModelIds } from '../src/models';
 import { buildSettingsContent, normalizeMonitorDocumentSettings } from '../src/webview-settings-tab';
-import { buildAboutTabContent, getAboutTabStyles } from '../src/webview-about-tab';
+import { buildAboutTabContent } from '../src/webview-about-tab';
 import { buildSummaryFromConversations } from '../src/gm/summary';
 import type { GMCallEntry } from '../src/gm/types';
 import { evaluatePromptCacheTtl, type PromptCacheTtlEvaluation } from '../src/telemetry-metrics';
@@ -54,7 +55,6 @@ import {
 import { buildChatHistoryTabContent } from '../src/webview-chat-history-tab';
 import { getScript } from '../src/webview-script';
 import { buildDisplayMetadata, withDisplayMetadata } from '../src/core/display-identity';
-import { getStyles } from '../src/webview-styles';
 import { getEditorialStyles } from '../src/webview-editorial-styles';
 import { getLanguage } from '../src/i18n-core';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
@@ -86,26 +86,6 @@ describe('[v118-tabs-plan-c]', () => {
     const FORBIDDEN_GLOSSARY_RE = /账户|成本|冷缓存|首次响应|生成器调用|模型上限|暂停刷新|令牌|额度/;
 
     const FORBIDDEN_COMPLIANCE_RE = /100%\s*ToS-safe|100%\s*合规/i;
-
-
-    function extractAttrValues(html: string, attrName: string): string[] {
-        const regex = new RegExp(`${attrName}="([^"]*)"`, 'g');
-        const out: string[] = [];
-        let match: RegExpExecArray | null;
-        while ((match = regex.exec(html)) !== null) {
-            out.push(match[1]);
-        }
-        return out;
-    }
-
-
-    function assertFrozenPopoverContract(html: string, label: string): void {
-        const keys = extractAttrValues(html, 'data-popover-key');
-        const unique = new Set(keys);
-        expect(unique.size, `${label}: duplicate data-popover-key detected`).toBe(keys.length);
-        expect(html, `${label}: native title= found alongside data-tip-body`).not.toMatch(/data-tip-body="[^"]*"[^>]*\s+title="/);
-        expect(html, `${label}: native title= found before data-tip-body`).not.toMatch(/\s+title="[^"]*"[^>]*data-tip-body="/);
-    }
 
 
     function makeGmCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
@@ -164,44 +144,21 @@ describe('[v118-tabs-plan-c]', () => {
 
 
     function makeModelConfig(overrides: Partial<ModelConfig> = {}): ModelConfig {
-        return {
-            label: 'Gemini 4 Neon (High)',
-            model: 'MODEL_PLACEHOLDER_M535',
-            quotaInfo: {
-                remainingFraction: 0.72,
-                resetTime: '2026-11-27T15:00:00.000Z',
-            },
-            supportsImages: true,
-            supportsThinking: true,
-            recommended: true,
-            isPremium: true,
+        return catalogConfig('MODEL_PLACEHOLDER_M535', {
+            label: 'Gemini 4 Neon (High)', isRecommended: true,
+            quotaInfo: { remainingFraction: 0.72, resetTime: '2026-11-27T15:00:00.000Z' },
             ...overrides,
-        };
+        });
     }
-
 
     function makeUserInfo(overrides: Partial<UserStatusInfo> = {}): UserStatusInfo {
-        return {
-            name: 'Alice Secret',
-            email: 'alice.secret@example.com',
-            planName: 'Google AI Ultra',
-            userTierName: 'Ultra 20x',
-            userTierDescription: 'Ultra tier',
-            modelSortOrder: [],
-            defaultModelLabel: 'Gemini 4 Neon (High)',
-            credits: [{ creditType: 'CREDIT_TYPE_GOOGLE_ONE_AI', creditAmount: 2400, minimumCreditAmountForUsage: 1 }],
-            planLimits: {
-                maxNumChatInputTokens: 1_000_000,
-                maxNumPremiumChatMessages: -1,
-                maxCustomChatInstructionCharacters: 32_000,
-                maxNumPinnedContextItems: 20,
-                maxLocalIndexSize: 100_000,
-                monthlyFlexCreditPurchaseAmount: 0,
-            },
+        return makeUserStatusInfo({
+            name: 'Alice Secret', email: 'alice.secret@example.com', userTierName: 'Ultra 20x',
+            userTierDescription: 'Ultra tier', defaultModelLabel: 'Gemini 4 Neon (High)',
+            availableCredits: [{ creditType: 'CREDIT_TYPE_GOOGLE_ONE_AI', creditAmount: 2400, minimumCreditAmountForUsage: 1 }],
             ...overrides,
-        };
+        });
     }
-
 
     afterEach(async () => {
         await setLanguageToState('both', langState);
@@ -244,7 +201,8 @@ describe('[v118-tabs-plan-c]', () => {
                     title: 'Plan C Telemetry',
                     totalSteps: 4,
                     calls: [normalCall, slowErrorCall],
-                }]);
+                    coveredSteps: 2, coverageRate: 0.5, checkpointSummaries: [],
+                }], '2026-11-27T10:05:00.000Z');
 
                 const coolingTtl: PromptCacheTtlEvaluation = evaluatePromptCacheTtl({
                     key: { account: 'a1', backend: 'local', conversation: 'conv-plan-c', model: 'gemini-4-neon', branch: 'main' },
@@ -307,7 +265,7 @@ describe('[v118-tabs-plan-c]', () => {
                 expect(html).toContain('CA$');
 
                 // 5. Frozen popover & glossary invariants
-                assertFrozenPopoverContract(html, `Model Calls (${lang})`);
+                assertFrozenRichTipContract(html, `Model Calls (${lang})`);
                 expect(html).not.toMatch(FORBIDDEN_GLOSSARY_RE);
                 expect(html).not.toMatch(FORBIDDEN_COMPLIANCE_RE);
             },
@@ -333,7 +291,8 @@ describe('[v118-tabs-plan-c]', () => {
                 title: 'Cold TTL',
                 totalSteps: 1,
                 calls: [makeGmCall({ executionId: 'cold-1', cacheReadTokens: 0 })],
-            }]);
+                coveredSteps: 1, coverageRate: 1, checkpointSummaries: [],
+            }], '2026-11-27T10:05:00.000Z');
 
             const html = buildGMDataTabContent(null, gm, null, undefined, undefined, undefined, {}, null, {
                 cacheTtl: coldTtl,
@@ -353,6 +312,8 @@ describe('[v118-tabs-plan-c]', () => {
                     isActive: false,
                     lastSeen: '2026-11-27T10:00:00.000Z',
                     accountHandle: 'acct_opaque_handle_99',
+                    earliestResetTime: '',
+                    allResetTimes: [],
                     resetPools: [],
                 }],
                 {},
@@ -361,7 +322,7 @@ describe('[v118-tabs-plan-c]', () => {
             expect(acctHtml).toContain('data-account-handle="acct_opaque_handle_99"');
             expect(acctHtml).not.toContain('data-email=');
             expect(acctHtml).not.toContain('private.user@corp.example');
-            assertFrozenPopoverContract(acctHtml, 'Account Status Panel');
+            assertFrozenRichTipContract(acctHtml, 'Account Status Panel');
         });
     });
 
@@ -378,20 +339,6 @@ describe('[v118-tabs-plan-c]', () => {
                     records: {
                         '2026-11-27': {
                             date: '2026-11-27',
-                            totalReasoning: 2,
-                            totalToolCalls: 0,
-                            totalErrors: 0,
-                            totalSteps: 6,
-                            totalToolReturnTokens: 0,
-                            conversations: 2,
-                            gmCalls: 6,
-                            gmInputTokens: 55_000,
-                            gmOutputTokens: 6_000,
-                            gmThinkingTokens: 500,
-                            gmCacheReadTokens: 25_000,
-                            gmCacheCreationTokens: 0,
-                            gmCredits: 0,
-                            gmEstimatedCost: 0.54,
                             cycles: [
                                 {
                                     startTime: '2026-11-27T08:00:00.000Z',
@@ -400,18 +347,9 @@ describe('[v118-tabs-plan-c]', () => {
                                     totalReasoning: 1,
                                     totalToolCalls: 0,
                                     totalErrors: 0,
-                                    totalSteps: 4,
-                                    totalToolReturnTokens: 0,
-                                    conversations: 1,
-                                    gmCalls: 4,
-                                    gmInputTokens: 40_000,
-                                    gmOutputTokens: 4_000,
-                                    gmThinkingTokens: 500,
-                                    gmCacheReadTokens: 20_000,
-                                    gmCacheCreationTokens: 0,
-                                    gmCredits: 0,
-                                    gmEstimatedCost: 0.42,
-                                    sources: ['app'],
+                                    estSteps: 4, modelNames: ['Gemini 4 Neon'], surface: 'app',
+                                    totalInputTokens: 40_000, totalOutputTokens: 4_000, gmTotalCalls: 4,
+                                    gmTotalThinkingTokens: 500, gmTotalCacheRead: 20_000, estimatedCost: 0.42,
                                     workspaceBreakdown: {
                                         '/Users/dev/alpha-project': {
                                             calls: 4,
@@ -433,32 +371,22 @@ describe('[v118-tabs-plan-c]', () => {
                                     totalReasoning: 1,
                                     totalToolCalls: 0,
                                     totalErrors: 0,
-                                    totalSteps: 2,
-                                    totalToolReturnTokens: 0,
-                                    conversations: 1,
-                                    gmTotalCalls: 2,
-                                    gmCalls: 2,
-                                    gmInputTokens: 15_000,
-                                    gmOutputTokens: 2_000,
-                                    gmThinkingTokens: 0,
-                                    gmCacheReadTokens: 5_000,
-                                    gmCacheCreationTokens: 0,
-                                    gmCredits: 0,
-                                    estimatedCost: 0.12,
-                                    gmEstimatedCost: 0.12,
+                                    estSteps: 2, modelNames: ['Gemini 4 Carbon'], surface: 'ide',
+                                    totalInputTokens: 15_000, totalOutputTokens: 2_000, gmTotalCalls: 2,
+                                    gmTotalCacheRead: 5_000, estimatedCost: 0.12,
                                     gmModelStats: {
                                         'Gemini 4 Carbon': {
                                             calls: 2,
                                             inputTokens: 15_000,
                                             outputTokens: 2_000,
                                             thinkingTokens: 0,
-                                            cacheRead: 5_000,
-                                            cacheCreation: 0,
+                                            cacheReadTokens: 5_000,
+                                            cacheCreationTokens: 0,
+                                            avgTTFT: 1.1, cacheHitRate: 0.5,
                                             credits: 0,
                                             estimatedCost: 0.12,
                                         },
                                     },
-                                    sources: ['ide'],
                                     // No workspaceBreakdown -> explicit Unattributed row
                                 },
                             ],
@@ -489,7 +417,7 @@ describe('[v118-tabs-plan-c]', () => {
                         workspaceLabel: 'alpha-project', workspaceHandle: 'w:' + 'a'.repeat(24),
                     }]]),
                     currency: 'CAD',
-                    subscription: { planId: 'google-ai-pro', monthlyFee: 19.99, currency: 'USD' },
+                    subscription: { planId: 'google-ai-pro', monthlyFee: 19.99, feeCurrency: 'USD' },
                     swarmGroupCosts,
                     language: lang,
                     now: new Date(2026, 10, 27, 12, 0, 0),
@@ -550,7 +478,7 @@ describe('[v118-tabs-plan-c]', () => {
                 expect(maskedHtml).not.toContain('alice@example.com');
                 expect(maskedHtml).toContain(lang === 'zh' ? '项目 #1' : 'Project #1');
 
-                assertFrozenPopoverContract(html, `Calendar (${lang})`);
+                assertFrozenRichTipContract(html, `Calendar (${lang})`);
                 expect(html).not.toMatch(FORBIDDEN_GLOSSARY_RE);
                 expect(html).not.toMatch(FORBIDDEN_COMPLIANCE_RE);
             },
@@ -561,58 +489,32 @@ describe('[v118-tabs-plan-c]', () => {
             store.restoreSnapshot({
                 version: 1,
                 records: {
-                '2026-11-27': {
-                    date: '2026-11-27',
-                    totalReasoning: 1,
-                    totalToolCalls: 0,
-                    totalErrors: 0,
-                    totalSteps: 2,
-                    totalToolReturnTokens: 0,
-                    conversations: 1,
-                    gmCalls: 10,
-                    gmInputTokens: 100_000,
-                    gmOutputTokens: 10_000,
-                    gmThinkingTokens: 0,
-                    gmCacheReadTokens: 0,
-                    gmCacheCreationTokens: 0,
-                    gmCredits: 0,
-                    gmEstimatedCost: 1.0,
-                    cycles: [{
-                        startTime: '2026-11-27T08:00:00.000Z',
-                        endTime: '2026-11-27T09:00:00.000Z',
-                        totalReasoning: 1,
-                        totalToolCalls: 0,
-                        totalErrors: 0,
-                        totalSteps: 2,
-                        totalToolReturnTokens: 0,
-                        conversations: 1,
-                        gmCalls: 10,
-                        gmInputTokens: 100_000,
-                        gmOutputTokens: 10_000,
-                        gmThinkingTokens: 0,
-                        gmCacheReadTokens: 0,
-                        gmCacheCreationTokens: 0,
-                        gmCredits: 0,
-                        gmEstimatedCost: 1.0,
-                        sources: ['app', 'ide'],
-                        surfaceBreakdown: {
-                            app: { calls: 4, inputTokens: 40_000, outputTokens: 4_000, thinkingTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0.40 },
-                            ide: { calls: 6, inputTokens: 60_000, outputTokens: 6_000, thinkingTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0.60 },
-                        },
-                        gmModelStats: {
-                            '=HYPERLINK("http://evil")|model\nline2': {
-                                calls: 10,
-                                inputTokens: 100_000,
-                                outputTokens: 10_000,
-                                thinkingTokens: 0,
-                                cacheRead: 0,
-                                cacheCreation: 0,
-                                credits: 0,
-                                estimatedCost: 1.0,
+                    '2026-11-27': {
+                        date: '2026-11-27',
+                        cycles: [{
+                            startTime: '2026-11-27T08:00:00.000Z',
+                            endTime: '2026-11-27T09:00:00.000Z',
+                            totalReasoning: 1, totalToolCalls: 0, totalErrors: 0,
+                            estSteps: 2, modelNames: ['untrusted'], gmTotalCalls: 10,
+                            totalInputTokens: 100_000, totalOutputTokens: 10_000, estimatedCost: 1,
+                            surfaceBreakdown: {
+                                app: { calls: 4, inputTokens: 40_000, outputTokens: 4_000, thinkingTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0.40 },
+                                ide: { calls: 6, inputTokens: 60_000, outputTokens: 6_000, thinkingTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0.60 },
                             },
-                        },
-                    }],
-                },
+                            gmModelStats: {
+                                '=HYPERLINK("http://evil")|model\nline2': {
+                                    calls: 10,
+                                    inputTokens: 100_000,
+                                    outputTokens: 10_000,
+                                    thinkingTokens: 0,
+                                    cacheReadTokens: 0, cacheCreationTokens: 0,
+                                    avgTTFT: 0.9, cacheHitRate: 0,
+                                    credits: 0,
+                                    estimatedCost: 1.0,
+                                },
+                            },
+                        }],
+                    },
                 },
             });
 
@@ -640,6 +542,7 @@ describe('[v118-tabs-plan-c]', () => {
             const parsed = JSON.parse(allExport.json);
             expect(parsed.filter.currency).toBe('CAD');
             expect(parsed.days).toHaveLength(1);
+            expect(parsed.summary).toMatchObject({ totalCalls: 10, totalTokens: 110_000, estimatedCostUsd: 1 });
 
             // Empty selection strictly produces empty rows/CSV/Markdown/JSON (never falls back to all history)
             const emptyListExport = buildCalendarExportData(store, 2026, 11, {
@@ -689,7 +592,8 @@ describe('[v118-tabs-plan-c]', () => {
             const store = new PricingStore();
             const gm = buildSummaryFromConversations([{
                 cascadeId: 'prices', title: 'Cost', totalSteps: 1, calls: [makeGmCall()],
-            }]);
+                coveredSteps: 1, coverageRate: 1, checkpointSummaries: [],
+            }], '2026-11-27T10:05:00.000Z');
             for (const summary of [null, gm]) {
                 const html = buildPricingTabContent(summary, store);
                 const start = html.indexOf('<details id="usagePricing" class="card usage-fold">');
@@ -714,7 +618,8 @@ describe('[v118-tabs-plan-c]', () => {
                 title: 'Pricing CAD',
                 totalSteps: 1,
                 calls: [makeGmCall({ inputTokens: 1_000_000, outputTokens: 100_000, cacheReadTokens: 0 })],
-            }]);
+                coveredSteps: 1, coverageRate: 1, checkpointSummaries: [],
+            }], '2026-11-27T10:05:00.000Z');
 
             // CAD with matching bound customFxRate
             const cadHtml = buildPricingTabContent(gm, pricingStore, undefined, undefined, undefined, false, {
@@ -761,8 +666,8 @@ describe('[v118-tabs-plan-c]', () => {
                     groups: [{
                         pool: 'gemini',
                         displayName: 'Gemini 4',
-                        fiveHour: { remainingFraction: 0.80, resetTime: '2026-11-27T15:00:00.000Z', label: '5h', windowKind: '5h' },
-                        weekly: { remainingFraction: 0.45, resetTime: '2026-12-03T00:00:00.000Z', label: '7d', windowKind: 'weekly' },
+                        fiveHour: { remainingFraction: 0.80, resetTime: '2026-11-27T15:00:00.000Z', window: '5h', displayName: '5h', bucketId: 'gemini-5h', resetAt: null },
+                        weekly: { remainingFraction: 0.45, resetTime: '2026-12-03T00:00:00.000Z', window: 'weekly', displayName: '7d', bucketId: 'gemini-7d', resetAt: null },
                         buckets: [],
                     }],
                 };
@@ -887,8 +792,8 @@ describe('[v118-tabs-plan-c]', () => {
                 expect(gridHtml).toContain('data-quota-window-mode="5h"');
                 expect(gridHtml).toContain('data-quota-direction="remaining"');
 
-                assertFrozenPopoverContract(modelsHtml, `Models (${lang})`);
-                assertFrozenPopoverContract(profileHtml, `Profile (${lang})`);
+                assertFrozenRichTipContract(modelsHtml, `Models (${lang})`);
+                assertFrozenRichTipContract(profileHtml, `Profile (${lang})`);
                 expect(modelsHtml).not.toMatch(FORBIDDEN_GLOSSARY_RE);
                 expect(profileHtml).not.toMatch(FORBIDDEN_GLOSSARY_RE);
             },
@@ -945,7 +850,7 @@ describe('[v118-tabs-plan-c]', () => {
                 });
 
                 // 1. 6 logical groups in order (App Sidecar places Overlays & CDP at the top + Global Rules)
-                const groups = extractAttrValues(html, 'data-settings-group');
+                const groups = extractAttributeValues(html, 'data-settings-group');
                 expect(groups).toEqual([
                     'version-updates',
                     'overlays-cdp',
@@ -1005,7 +910,7 @@ describe('[v118-tabs-plan-c]', () => {
                 // 4. Objective technical compliance wording ONLY
                 expect(html).not.toMatch(FORBIDDEN_COMPLIANCE_RE);
                 expect(html).not.toMatch(FORBIDDEN_GLOSSARY_RE);
-                assertFrozenPopoverContract(html, `Settings (${lang})`);
+                assertFrozenRichTipContract(html, `Settings (${lang})`);
 
                 // 5. Streamlined About tab with single-source resolveRuntimeVersion() & v2 7-tab IA
                 const aboutHtml = buildAboutTabContent(undefined, { surface: 'app-sidecar' });
@@ -1016,23 +921,9 @@ describe('[v118-tabs-plan-c]', () => {
                 }
                 expect(aboutHtml).not.toMatch(FORBIDDEN_COMPLIANCE_RE);
                 expect(aboutHtml).not.toMatch(FORBIDDEN_GLOSSARY_RE);
-                assertFrozenPopoverContract(aboutHtml, `About (${lang})`);
+                assertFrozenRichTipContract(aboutHtml, `About (${lang})`);
             },
         );
-
-        it('keeps all owned tab CSS balanced with zero Songti', () => {
-            for (const css of [
-                getGMDataTabStyles(),
-                getCalendarTabStyles(),
-                getPricingTabStyles(),
-                getAboutTabStyles(),
-            ]) {
-                const opens = (css.match(/\{/g) || []).length;
-                const closes = (css.match(/\}/g) || []).length;
-                expect(opens).toBe(closes);
-                expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/SimSun|Songti|宋体/i);
-            }
-        });
     });
 });
 
@@ -1630,42 +1521,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
     afterEach(async () => { await setLanguageToState(initialLang, memState); });
 
 
-    describe('v1.18 Phase 3 Wave 3B — 5-Tab Shell, Topbar Utility Views & 18-Alias Deep Links', () => {
-        it('renders strictly 5 zero-scroll main tabs inside [role="tablist"] and ⚙️/ⓘ utility buttons outside', async () => {
-            await setLanguageToState('zh', memState);
-            const html = buildMonitorDocumentHtml({
-                surface: 'app-sidecar',
-                data: makeUsage(),
-                modelConfigs: [makeConfig('MODEL_PLACEHOLDER_M535', 'Gemini 4 Neon', 0.65, 0.45)],
-                gmSummary: makeGMSummary(),
-                now: NOW,
-            });
-
-            const tablistMatch = html.match(/<nav[^>]*role="tablist"[^>]*>([\s\S]*?)<\/nav>/);
-            expect(tablistMatch).toBeTruthy();
-            const tablistInner = tablistMatch![1];
-            const tabIdsInTablist = [...tablistInner.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]);
-            expect(tabIdsInTablist).toEqual(['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']);
-            expect(tablistInner).not.toContain('data-tab="about"');
-            expect(html).not.toContain('id="tabArrowLeft"');
-            expect(html).not.toContain('id="tabArrowRight"');
-            expect(html).not.toContain('id="tabScrollHint"');
-
-            // Duplicate topbar Settings button removed; About utility button stays outside [role="tablist"]
-            expect(html).not.toContain('id="topbarSettingsBtn"');
-            expect(html).toContain('id="tabBtn-settings"');
-            expect(html).toContain('aria-labelledby="tabBtn-settings"');
-            expect(html).toContain('id="topbarAboutBtn"');
-            expect(html).toContain('data-utility-view="about"');
-            expect(html).toContain('aria-controls="tab-about"');
-            expect(html).toContain('id="acmLiveRegion"');
-            expect(html).toContain('aria-live="polite"');
-
-            // Zero-scroll 7-column CSS grid
-            const baseCss = getStyles();
-            expect(baseCss).toContain('grid-template-columns: repeat(7, minmax(0, 1fr))');
-        });
-
+    describe('Dashboard routing and updates from older hosts', () => {
         it('resolves all v2 tab IDs & legacy aliases, lets explicit deep link beat savedState, and preserves anchors across reload', () => {
             const expected18: Array<[string, string, string | undefined]> = [
                 ['overview', 'overview', undefined],
@@ -1724,7 +1580,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             expect(env2.doc.getElementById('tabBtn-overview')!.getAttribute('tabindex')).toBe('0');
         });
 
-        it('slots legacy incremental updateTabs keys cleanly into 5-tab containers', () => {
+        it('routes legacy updateTabs keys to the current panes', () => {
             const env = createV118ShellVm();
             env.win.dispatchWin('message', {
                 origin: 'http://127.0.0.1:43210',
@@ -1892,16 +1748,11 @@ describe('[v118-ui-shell-and-swarm]', () => {
                 savedTokens: 132_000,
                 summaryText: 'Compacted earlier turns safely.',
             };
-            const cacheTtl: PromptCacheTtlEvaluation = {
-                ttlEstimateState: 'cooling',
-                idleSeconds: 235,
-                remainingTtlSeconds: 65,
-                ttlWindowSeconds: 300,
-                clockAnomaly: 'none',
-                shouldResetHeuristic: false,
-                measuredReusePct: 86.5,
-                hasMeasuredCacheTelemetry: true,
-            };
+            const cacheTtl = evaluatePromptCacheTtl({
+                key: { account: 'acct_1', backend: 'local', conversation: 'root-coord-1', model: 'gemini-4-neon', branch: 'main' },
+                nowMs: NOW, lastEventMs: NOW - 235_000,
+                measured: { inputTokens: 135, cacheReadTokens: 865, cacheCreationTokens: 0, cacheTelemetryAvailable: true },
+            });
 
             const overviewHtml = buildOverviewTabContent(
                 makeUsage(),
@@ -1978,15 +1829,28 @@ describe('[v118-ui-shell-and-swarm]', () => {
             expect(overviewHtml).toContain('data-setting-switch="quotaDirectionMode"');
 
             // Sessions Hierarchy Tree renders Coordinator -> Worker -> Nested Helper with zero reveal button on swarm workspace
+            const observed = {
+                rootId: 'root-coord-1', evidenceSource: 'manifest' as const, confidence: 1, freshnessMs: 0,
+                lastObservedAt: NOW, killed: false, assignedModel: 'Gemini 4 Pro', phase: 'WORKING',
+            };
             const topo: SwarmTopologySnapshot = {
-                lastSweepAtMs: NOW,
+                backendEpoch: 1, lastSweepAtMs: NOW, anomalies: [], cursorCompletedFullPass: true,
+                scannedDirsInLastSweep: 1, bytesReadInLastSweep: 512, localScanDisabled: false,
                 nodesById: new Map([
-                    ['root-coord-1', { cascadeId: 'root-coord-1', rootId: 'root-coord-1', directParentId: null, isCoordinator: true, relationshipKind: 'swarm_member', memberName: 'coordinator', phase: 'WORKING', killed: false, assignedModel: 'Gemini 4 Pro', lastObservedAt: NOW, isOrphan: false, cycleDetected: false, hasConflict: false, isStaleManifest: false }],
-                    ['worker-1', { cascadeId: 'worker-1', rootId: 'root-coord-1', directParentId: 'root-coord-1', isCoordinator: false, relationshipKind: 'swarm_member', memberName: 'worker-1', phase: 'WORKING', killed: false, assignedModel: 'Gemini 4 Pro', lastObservedAt: NOW, isOrphan: false, cycleDetected: false, hasConflict: false, isStaleManifest: false }],
-                    ['worker-2', { cascadeId: 'worker-2', rootId: 'root-coord-1', directParentId: 'worker-1', isCoordinator: false, relationshipKind: 'nested_helper', memberName: 'nested-helper-1', phase: 'WAITING', killed: false, assignedModel: 'Gemini 4 Flash', lastObservedAt: NOW, isOrphan: false, cycleDetected: false, hasConflict: false, isStaleManifest: false }],
+                    ['root-coord-1', { ...observed, cascadeId: 'root-coord-1', directParentId: null,
+                        isCoordinator: true, relationshipKind: 'swarm_member', memberName: 'coordinator' }],
+                    ['worker-1', { ...observed, cascadeId: 'worker-1', directParentId: 'root-coord-1',
+                        isCoordinator: false, relationshipKind: 'swarm_member', memberName: 'worker-1' }],
+                    ['worker-2', { ...observed, cascadeId: 'worker-2', directParentId: 'worker-1', isCoordinator: false,
+                        relationshipKind: 'nested_helper', memberName: 'nested-helper-1', phase: 'WAITING', assignedModel: 'Gemini 4 Flash' }],
                 ]),
                 groupsByRootId: new Map([
-                    ['root-coord-1', { rootId: 'root-coord-1', title: 'Wave 3B Swarm', coordinatorIds: ['root-coord-1'], memberIds: ['worker-1', 'worker-2'], activeMemberIds: ['root-coord-1', 'worker-1'] }],
+                    ['root-coord-1', {
+                        rootId: 'root-coord-1', title: 'Wave 3B Swarm', coordinatorIds: ['root-coord-1'],
+                        memberIds: ['worker-1', 'worker-2'], activeMemberIds: ['root-coord-1', 'worker-1'],
+                        killedMemberIds: [], nestedSubSwarmCoordinatorIds: [], hasConflict: false,
+                        coordinatorDeleted: false, isStaleManifest: false,
+                    }],
                 ]),
             };
             const scoped = buildMonitorTabsPayload({

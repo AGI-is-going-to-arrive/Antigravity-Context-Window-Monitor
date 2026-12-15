@@ -26,8 +26,8 @@
  *   D. Extracted standalone `install-app-plugin.mjs`: verifies BOTH downloaded-file mode
  *      AND stdin-pipe mode (`--status --json`, `--print-cdp-guide`, `--install --local-dir`
  *      + `--no-remote-fallback` into isolated temp `HOME`), fails closed without local dir
- *      under `--no-remote-fallback`, AND simulates upgrading from a v1.17.11 previous-release
- *      layout while preserving unrelated `config.json` keys.
+ *      under `--no-remote-fallback`, upgrades a legacy v1.17.11 layout without changing
+ *      `config.json`, and runs the released v1.18.5 installer against the new package.
  *   E. Extracted `bin/agy-statusline.mjs`: pipes redacted fixtures into the extracted binary
  *      outside the repo and verifies single-line output, ANSI/OSC/newline stripping,
  *      `NO_COLOR=1`, 10-currency (`CAD` -> `CA$`), and explicit `—` missing-metric markers.
@@ -1163,7 +1163,7 @@ export class SidecarApp {
         });
 
         // ── Check D: Extracted standalone install-app-plugin.mjs (file + stdin + v1.17.11 upgrade) ──
-        await runCheck('D', 'Extracted install-app-plugin.mjs (downloaded-file mode, stdin-pipe mode, --local-dir + --no-remote-fallback, v1.17.11 upgrade)', async () => {
+        await runCheck('D', 'Installer: file, stdin, local-only, v1.17.11 upgrade and v1.18.5 bootstrap', async () => {
             const installerBytes = readFileSync(downloadedInstallerPath);
 
             // 1. Downloaded-file mode
@@ -1256,7 +1256,9 @@ export class SidecarApp {
             writeFileSync(join(prevPluginDir, 'plugin.json'), JSON.stringify({ name: PLUGIN_NAME, version: '1.17.11' }, null, 2));
             writeFileSync(join(prevPluginDir, 'sidecars', 'context_monitor', 'sidecar.json'), JSON.stringify({ command: 'node', args: ['main.mjs'] }));
             writeFileSync(join(prevPluginDir, 'sidecars', 'context_monitor', 'main.mjs'), '// legacy v1.17.11 main\n');
-            writeFileSync(join(prevPluginDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', 'sidecar-server.js'), 'module.exports={legacy:true};\n');
+            for (const entry of ['sidecar-server.js', 'sidecar-runtime.js']) {
+                writeFileSync(join(prevPluginDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', entry), 'module.exports={legacy:true};\n');
+            }
             writeFileSync(join(prevPluginDir, 'sidecars', 'context_monitor', 'runtime', 'src', 'images', 'monitor-overview.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
             mkdirSync(dirname(prevConfigPath), { recursive: true });
             writeFileSync(prevConfigPath, JSON.stringify({
@@ -1295,11 +1297,13 @@ export class SidecarApp {
 
             // Exercise the released installer itself against the extracted candidate.
             // Pin the release commit so a moved tag or working-tree edit cannot replace it.
-            const legacyInstaller = join(tempRoot, 'downloaded', 'v1.17.11-installer.mjs');
-            const legacyBytes = execFileSync('git', [
-                'show', '93cd3e9cd3382a1174537f365ee5b9f664cca9f9:scripts/install-app-plugin.mjs',
+            const legacyInstaller = join(tempRoot, 'downloaded', 'v1.18.5-installer.mjs');
+            const previous = spawnSync('git', [
+                'show', '9fa9d722017782e6dbf40aa1c222ac92f36a5cd3:scripts/install-app-plugin.mjs',
             ], { cwd: REPO_ROOT });
-            writeFileSync(legacyInstaller, legacyBytes);
+            assert.equal(previous.status, 0,
+                'Bootstrap check requires a Git checkout with v1.18.5 history (git fetch origin tag v1.18.5).');
+            writeFileSync(legacyInstaller, previous.stdout);
             const legacyHome = join(tempRoot, 'home-released-installer');
             const legacyResult = spawnSync(native.binary, [
                 ...native.args, realpathSync(legacyInstaller), '--install', '--source', appTarGzPluginDir, '--no-remote-fallback', '--json',

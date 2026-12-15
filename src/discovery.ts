@@ -845,8 +845,8 @@ export function selectMatchingHubRecords(
  * Select the LS process line for the current workspace (and optional preferred surface).
  *
  * PRIORITY ORDER (Antigravity 1.22.2+ / 2.34+ compatibility):
- * - When `preferredSurface === 'app'`: App standalone hub -> agy hub -> shared LS -> workspace match -> first
- * - When `preferredSurface === 'ide'`: agy hub -> non-App IDE LS -> App standalone hub -> first
+ * - When a surface is requested, prefer candidates classified as that surface.
+ * - Within that surface and on fallback: agy hub -> shared LS -> workspace match -> first
  * - When `preferredSurface` is omitted: agy hub -> shared LS (no workspace_id) -> workspace match -> first
  */
 export function selectMatchingProcessLine(
@@ -861,9 +861,13 @@ export function selectMatchingProcessLine(
         return lines[0];
     }
 
-    if (preferredSurface === 'app') {
-        const appHub = lines.find(isAppStandaloneHubProcess);
-        if (appHub) { return appHub; }
+    // Both App and IDE can advertise --standalone --subclient_type=hub.
+    // Likewise an agy hub may belong to the CLI instead of this IDE.
+    if (preferredSurface) {
+        const preferred = lines.filter(line => classifyProcessSurface(line) === preferredSurface);
+        if (preferred.length) {
+            return preferred.find(isAgyHubProcess) ?? selectLegacyOrSharedLine(preferred, workspaceUri);
+        }
     }
 
     const hub = lines.find(isAgyHubProcess);

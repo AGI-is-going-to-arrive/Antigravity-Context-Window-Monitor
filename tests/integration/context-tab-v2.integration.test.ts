@@ -1,8 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chrome, renderOffline } from '../helpers/offline-chromium';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { buildSync } from 'esbuild';
 import { describe, expect, it } from 'vitest';
 import { getLanguage, setLanguageInMemory } from '../../src/i18n-core';
@@ -10,14 +7,6 @@ import { buildContextTabContent, getContextTabStyles } from '../../src/webview-c
 import { getEditorialStyles } from '../../src/webview-editorial-styles';
 import { buildSvgPatternDefsHtml } from '../../src/core/svg-print-patterns';
 
-const chrome = [
-    process.env.ACM_GATE_CHROMIUM,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
-    ...[process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean)
-        .map(root => join(root!, 'Google/Chrome/Application/chrome.exe')),
-].find((path): path is string => !!path && existsSync(path));
 
 function fixture(lang: 'en' | 'zh') {
     const sessionHandle = 's:' + 'a'.repeat(24);
@@ -132,22 +121,13 @@ function fixture(lang: 'en' | 'zh') {
 
 describe.skipIf(!chrome)('Offline Chromium context controls', () => {
     it.each(['en', 'zh'] as const)('keeps accessible context controls and scoped state across polls (%s)', lang => {
-        const dir = mkdtempSync(join(tmpdir(), 'acm-context-ui-'));
         const previous = getLanguage();
         try {
             setLanguageInMemory(lang);
-            const path = join(dir, 'context.html');
-            const srcdoc = fixture(lang).replaceAll('&', '&amp;').replaceAll('"', '&quot;');
-            writeFileSync(path, `<!doctype html><body><iframe width="1210" height="800" srcdoc="${srcdoc}"></iframe>`);
-            const result = execFileSync(chrome!, [
-                '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-                '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic',
-                '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(path).href,
-            ], { encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+            const result = renderOffline(fixture(lang), 1210);
             expect(result.slice(-250)).toContain('<body>context-ok</body>');
         } finally {
             setLanguageInMemory(previous);
-            rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
         }
     });
 });

@@ -529,12 +529,10 @@ describe('src/core/cdp-launcher-core — cross-platform launcher core helpers', 
         const linuxScript = buildLinuxLauncherScript(`flatpak:${LINUX_FLATPAK_APP_ID}`);
         expect(linuxScript).toContain('exec flatpak run "$FLATPAK_APP_ID" --remote-debugging-port=0');
 
-        const home = makeTempDir('acm-linux-home-');
-        const flatpakShim = path.join(home, '.local', 'share', 'flatpak', 'exports', 'bin', LINUX_FLATPAK_APP_ID);
-        fs.mkdirSync(path.dirname(flatpakShim), { recursive: true });
-        fs.writeFileSync(flatpakShim, '#!/bin/sh\n', 'utf8');
-
-        const fp = detectLinuxFlatpakInstallation({ homeDir: home, env: { HOME: home } });
+        const home = '/home/test';
+        const flatpakShim = path.posix.join(home, '.local', 'share', 'flatpak', 'exports', 'bin', LINUX_FLATPAK_APP_ID);
+        const fsOps = { existsSync: (candidate: string) => candidate === flatpakShim };
+        const fp = detectLinuxFlatpakInstallation({ homeDir: home, env: { HOME: home }, fsOps });
         expect(fp.detected).toBe(true);
         expect(fp.launchTarget).toBe(flatpakShim);
         expect(fp.sandboxPortFilePath).toContain('.var/app/com.google.Antigravity/config/Antigravity/DevToolsActivePort');
@@ -542,9 +540,9 @@ describe('src/core/cdp-launcher-core — cross-platform launcher core helpers', 
         const resolved = resolveCoreCdpLauncherPaths({
             platform: 'linux',
             homeDir: home,
-            env: { HOME: home, XDG_DATA_HOME: 'relative/invalid' },
+            env: { HOME: home, XDG_DATA_HOME: 'relative/invalid' }, fsOps,
         });
-        expect(resolved.linuxXdgDataHome).toBe(path.join(home, '.local', 'share'));
+        expect(resolved.linuxXdgDataHome).toBe('/home/test/.local/share');
         expect(resolved.linuxIsFlatpak).toBe(true);
     });
 

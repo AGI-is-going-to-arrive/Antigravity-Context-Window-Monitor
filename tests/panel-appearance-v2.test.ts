@@ -341,6 +341,7 @@ describe('Shared panel appearance', () => {
         const fixture = new DurableState(statePath, { debounceMs: 0 });
         await fixture.updateGlobalWithReceipt('legacyMigrationDone', true);
         await fixture.patchAppSettings({ displayCurrency: 'CAD' });
+        fixture.dispose();
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
         const config: Record<string, unknown> = { autoCheckUpdates: false, themeMode: 'paper' };
         vi.spyOn(vscode.workspace, 'getConfiguration').mockReturnValue({
@@ -389,12 +390,17 @@ describe('Shared panel appearance', () => {
             expect(getSharedAppSettings().themeMode).toBe('dark');
             expect((await flushDurableState()).committed).toBe(true);
             expect((await app.getSnapshot(query)).data).toMatchObject({ appSettings: { themeMode: 'dark' } });
+            // A poll can consume the App commit before handleAction resolves. Capture
+            // the actual IDE event across that boundary, then repeat the poll on purpose.
+            sent.length = 0;
             const result = await app.handleAction({ command: 'updateSettings', settings: plain });
             expect(result.ok).toBe(true);
-            sent.length = 0;
-            expect(syncFromDurableStateIfChanged()).toBe(true);
+            expect(app.getAppSettings()).toMatchObject({ ...plain, displayCurrency: 'CAD' });
+            syncFromDurableStateIfChanged(false);
+            expect(getSharedAppSettings()).toMatchObject({ ...plain, displayCurrency: 'CAD' });
             expect(config).toMatchObject(plain);
             expect(sent).toContainEqual(expect.objectContaining({ command: 'syncSettingsControls', ...plain }));
+            expect(syncFromDurableStateIfChanged()).toBe(false);
             await message({ command: 'setConfig', key: 'themeMode', value: 'unsupported' });
             expect(sent).toContainEqual(expect.objectContaining({ command: 'configSaveFailed', key: 'themeMode' }));
             expect(new DurableState(statePath).getAppSettings()).toMatchObject(plain);

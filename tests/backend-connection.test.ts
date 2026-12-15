@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import * as vscode from 'vscode';
+import type { Extension } from 'vscode';
 import {
     getActiveBackendHint,
     discoverCurrentLanguageServer,
@@ -8,7 +8,10 @@ import {
 } from '../src/backend-connection';
 import { discoverLanguageServer, type LSInfo } from '../src/discovery';
 
-const getExtension = vi.spyOn(vscode.extensions, 'getExtension');
+// The built-in API can be incomplete while the IDE is starting.
+type Backend = Pick<Extension<unknown>, 'isActive'> & Partial<Pick<Extension<unknown>, 'exports' | 'activate'>>;
+const getExtension = vi.hoisted(() => vi.fn<(id: string) => Backend | undefined>());
+vi.mock('vscode', () => ({ extensions: { getExtension }, workspace: {} }));
 vi.mock('../src/discovery', () => ({ discoverLanguageServer: vi.fn().mockResolvedValue(null) }));
 
 afterEach(() => {

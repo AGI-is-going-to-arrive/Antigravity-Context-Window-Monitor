@@ -417,6 +417,17 @@ export class MonitorStore {
         return Object.fromEntries(this._gmConversations.entries());
     }
 
+    /** The workspace cache establishes membership only. Its restored calls and
+     * the tracker's startup baseline are not live telemetry. Only the current
+     * UI summary can supply calls here, even when the cascade ID is reused. */
+    getLiveGMConversations(active: readonly GMConversationData[] = []): Record<string, GMConversationData> {
+        return Object.fromEntries(active.filter(conversation => {
+            const stored = this._gmConversations.get(conversation.cascadeId);
+            return stored && conversation.calls.length && (!stored.trajectoryId || !conversation.trajectoryId
+                || stored.trajectoryId === conversation.trajectoryId);
+        }).map(conversation => [conversation.cascadeId, conversation]));
+    }
+
     private _trim(): boolean {
         const sorted = sortByLastModified([...this._snapshots.values()]);
         if (sorted.length <= MAX_SNAPSHOTS) {

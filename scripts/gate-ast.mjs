@@ -1,24 +1,11 @@
 #!/usr/bin/env node
-/**
- * Static TypeScript AST Test Hygiene & Completed-Matcher Verifier (`gate-ast.mjs`).
- *
- * Replaces private `@vitest/runner` / `chai.Assertion.prototype` monkeypatching with
- * deterministic TypeScript AST analysis across all test suites under `tests/`:
- *   - Rejects bare `expect(x)` / `expect.soft(x)` / `expect.poll(x)` without a completed matcher call.
- *   - Rejects unconditional `.skip`, `.todo`, `.only`, and `.fails` modifiers (permitting OS-conditional
- *     `.skipIf(...)` and `.runIf(...)`).
- *   - Rejects temporary `tests/phase0-*.test.ts` bloat files.
- *   - Counts completed matcher invocations per file and per `it(...)` / `test(...)` declaration.
- */
-
+// Static hygiene and source inventory only. Vitest owns runtime assertions.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { filesUnder, platforms, root } from './gate-evidence.mjs';
-
-const COMPLETED_MATCHER_RE = /^(?:to(?:Be(?:CloseTo|Defined|Falsy|GreaterThan(?:OrEqual)?|InstanceOf|LessThan(?:OrEqual)?|NaN|Null|OneOf|Truthy|TypeOf|Undefined)?|Contain(?:Equal)?|(?:Strict)?Equal|Have(?:Length|Property|Keys|BeenCalled(?:Once|Times|With)?|Been(?:Last|Nth)CalledWith|Resolved(?:Times|With)?|Returned(?:Times|With)?)|Match(?:Object|Snapshot|InlineSnapshot|FileSnapshot)?|Satisfy|Throw(?:Error(?:Matching(?:Inline)?Snapshot)?)?))$/;
 
 export function inspectTests(source, file = 'fixture.ts') {
     const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
@@ -102,7 +89,7 @@ export function inspectTests(source, file = 'fixture.ts') {
                 ? parent.name.text
                 : (ts.isStringLiteralLike(unwrap(parent.argumentExpression)) ? unwrap(parent.argumentExpression).text : '?');
             if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) {
-                return COMPLETED_MATCHER_RE.test(name ?? '');
+                return /^to[A-Z]/.test(name) && name !== 'toString';
             }
             if (!['not', 'resolves', 'rejects'].includes(name)) {
                 break;
@@ -138,14 +125,16 @@ export function inspectTests(source, file = 'fixture.ts') {
 
     function collectedOn(node, steps) {
         let selected = [...platforms];
-        let conditional = steps.includes('skipIf') || steps.includes('runIf');
+        const conditional = steps.includes('skipIf') || steps.includes('runIf');
         if (conditional && ts.isCallExpression(node.expression) && node.expression.arguments.length > 0) {
             const condArg = node.expression.arguments[0];
             const inferred = inferConditionPlatforms(condArg, steps.includes('skipIf'));
             if (inferred) {
                 selected = selected.filter(p => inferred.includes(p));
-            } else {
-                selected = /\bpowerShell\b/i.test(condArg.getText(tree)) ? ['win32'] : [];
+            } else if (file === 'tests/integration/shell-launchers.integration.test.ts'
+                && steps.includes('runIf') && ts.isIdentifier(condArg) && condArg.text === 'powerShell') {
+                // POSIX runners can lack PowerShell. A complete Windows run must exercise it.
+                selected = ['win32'];
             }
         }
         for (let child = node; child.parent; child = child.parent) {
@@ -162,35 +151,12 @@ export function inspectTests(source, file = 'fixture.ts') {
         return { platforms: selected, conditional };
     }
 
-    function countMatchersInNode(rootNode) {
-        let count = 0;
-        function walkSub(sub) {
-            if (ts.isCallExpression(sub)) {
-                const [base, ...steps] = chain(sub.expression);
-                if (
-                    base === 'expect'
-                    && (!steps.length || (steps.length === 1 && ['soft', 'poll'].includes(steps[0])))
-                    && hasCompletedMatcher(sub)
-                ) {
-                    count += 1;
-                }
-            }
-            ts.forEachChild(sub, walkSub);
-        }
-        if (rootNode) { walkSub(rootNode); }
-        return count;
-    }
-
-    let fileCompletedMatchers = 0;
-
     function visit(node) {
         if (ts.isCallExpression(node)) {
             const [base, ...steps] = chain(node.expression);
             const line = tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1;
             if (base === 'expect' && (!steps.length || (steps.length === 1 && ['soft', 'poll'].includes(steps[0])))) {
-                if (hasCompletedMatcher(node)) {
-                    fileCompletedMatchers += 1;
-                } else {
+                if (!hasCompletedMatcher(node)) {
                     errors.push(`${file}:${line}: expect without a completed matcher chain`);
                 }
             }
@@ -198,21 +164,19 @@ export function inspectTests(source, file = 'fixture.ts') {
                 if (steps.some(step => ['skip', 'todo', 'only', 'fails'].includes(step))) {
                     errors.push(`${file}:${line}: forbidden ${base}.${steps.join('.')}`);
                 }
-                if (['it', 'test'].includes(base) && (!steps.length || ts.isCallExpression(node.expression)) && node.arguments.length >= 2) {
+                const direct = steps.every(step => ['concurrent', 'sequential'].includes(step));
+                if (['it', 'test'].includes(base) && (direct || ts.isCallExpression(node.expression)) && node.arguments.length >= 2) {
                     const label = node.arguments[0];
-                    const fnBody = node.arguments[1];
                     const parameterized = steps.includes('each') || steps.includes('for');
                     const table = parameterized && ts.isCallExpression(node.expression) && node.expression.arguments.length
                         ? unwrap(node.expression.arguments[0])
                         : null;
                     const { platforms: allowedPlatforms, conditional } = collectedOn(node, steps);
-                    const directMatchers = countMatchersInNode(fnBody);
                     declarations.push({
                         line,
                         end: tree.getLineAndCharacterOfPosition(label.getStart(tree)).line + 1,
                         platforms: allowedPlatforms,
                         conditional,
-                        astMatchers: directMatchers,
                         count: table && ts.isArrayLiteralExpression(table) && !table.elements.some(ts.isSpreadElement)
                             ? table.elements.length
                             : undefined,
@@ -225,62 +189,35 @@ export function inspectTests(source, file = 'fixture.ts') {
     }
 
     visit(tree);
-    // Backfill file-level helper assertions for cases delegating assertions to shared helpers in the same file
-    for (const decl of declarations) {
-        if (decl.astMatchers === 0 && fileCompletedMatchers > 0) {
-            decl.astMatchers = 1;
-        }
-    }
-
-    return { errors, declarations, completedMatchers: fileCompletedMatchers };
+    return { errors, declarations };
 }
 
 export function testInventory() {
-    const files = filesUnder('tests').filter(name => /\.[cm]?[jt]sx?$/.test(name));
-    const map = new Map();
-    for (const file of files) {
+    const entries = new Map();
+    for (const file of filesUnder('tests').filter(name => /\.[cm]?[jt]sx?$/.test(name))) {
         const entry = inspectTests(readFileSync(join(root, file), 'utf8'), file);
-        if (/^tests\/phase0-.*\.test\.ts$/.test(file)) {
-            entry.errors.push(`${file}:1: legacy phase0-*.test.ts bloat file must be consolidated and deleted`);
+        const runner = /^tests\/[^/]+\.test\.ts$/.test(file) ? 'unit'
+            : /^tests\/integration\/.+\.integration\.test\.ts$/.test(file) ? 'integration' : null;
+        if (runner && !entry.declarations.length) {
+            entry.errors.push(`${file}: no test declarations`);
+        } else if (!runner && /\.(?:spec|test)\.[cm]?[jt]sx?$/.test(file)) {
+            entry.errors.push(`${file}: test file excluded by both Vitest projects`);
         }
-        map.set(file, entry);
+        entries.set(file, { ...entry, runner });
     }
-    return map;
-}
-
-export function runAstGateCheck() {
-    // Self-check negative controls first
-    assert.deepEqual(inspectTests('expect(1).toBe(1)').errors, []);
-    assert.equal(inspectTests('expect(1).toBe(1)').completedMatchers, 1);
-    assert.equal(inspectTests('expect(1)').errors.length, 1, 'Bare expect negative control failed');
-    assert.equal(inspectTests('it.skip("x", () => { expect(1).toBe(1); })').errors.length, 1, 'it.skip negative control failed');
-
-    const inventory = testInventory();
-    const errors = [...inventory.values()].flatMap(entry => entry.errors);
-    const totalFiles = inventory.size;
-    const totalDeclarations = [...inventory.values()].reduce((sum, e) => sum + e.declarations.length, 0);
-    const totalMatchers = [...inventory.values()].reduce((sum, e) => sum + e.completedMatchers, 0);
-
-    return {
-        ok: errors.length === 0,
-        totalFiles,
-        totalDeclarations,
-        totalMatchers,
-        errors,
-    };
+    return entries;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-    const result = runAstGateCheck();
-    if (!result.ok) {
-        console.error(`[gate-ast] FAILED with ${result.errors.length} violation(s):`);
-        for (const err of result.errors.slice(0, 40)) {
-            console.error(`  - ${err}`);
-        }
+    assert.deepEqual(inspectTests('expect(1).toBe(1)').errors, []);
+    assert.equal(inspectTests('expect(1)').errors.length, 1);
+    assert.equal(inspectTests('it.skip("x", () => {})').errors.length, 1);
+    const entries = [...testInventory().values()];
+    const errors = entries.flatMap(entry => entry.errors);
+    if (errors.length) {
+        console.error(errors.join('\n'));
         process.exitCode = 1;
     } else {
-        console.log(
-            `[gate-ast] PASSED (${result.totalFiles} test files, ${result.totalDeclarations} test declarations, ${result.totalMatchers} completed AST matchers, 0 phase0-* bloat files).`,
-        );
+        console.log(`[gate-ast] Checked ${entries.filter(entry => entry.runner).length} test files for static errors.`);
     }
 }

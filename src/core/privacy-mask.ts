@@ -9,6 +9,26 @@ import type { PinnedQuotaCapBaseline } from './quota-cap-estimator';
 
 const UNVERIFIED_CLI_KEY = 'unverified_cli';
 
+/** Remote workspaces can use a different path syntax than the UI host. */
+export function addSensitivePathVariants(paths: Set<string>, raw?: string | null): void {
+    let value = typeof raw === 'string' ? raw.trim() : '';
+    if (value.length < 3) { return; }
+    paths.add(value);
+    if (/^file:\/\//i.test(value)) {
+        try {
+            const uri = new URL(value);
+            value = (uri.hostname ? '//' + uri.hostname : '') + decodeURIComponent(uri.pathname);
+            if (value.length >= 3) { paths.add(value); }
+        } catch { return; }
+    }
+    if (/^\/?[a-z]:[\\/]|^(?:\\\\|\/\/)/i.test(value)) {
+        const win = value.replace(/^\/([a-z]:)/i, '$1').replace(/\//g, '\\');
+        paths.add(win);
+        paths.add(win.replace(/\\/g, '/'));
+        paths.add(win.replace(/\\/g, '\\\\'));
+    }
+}
+
 export function maskAccountText(text: string): string {
     return text.includes('@')
         ? text.replace(/[\w.%+-]+@[\w-]+(?:\.[\w-]+)*/g, '****@redacted')

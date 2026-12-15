@@ -19,6 +19,7 @@ import {
     SETTINGS_BACKUP_MAX_BYTES,
 } from '../src/app/sidecar-types';
 import { DailyStore } from '../src/daily-store';
+import { FALLBACK_APP_VERSION } from '../src/core/version';
 import { acquireFencedLockFile, DEFAULT_APP_SETTINGS, DurableState, normalizeAppSettings } from '../src/durable-state';
 import { buildIdePublishedObservation, resolveMonitorCommandDestination } from '../src/extension';
 import { getCurrentIdePanelHostNonce, ideCdpLauncherActions, showMonitorPanel, updateMonitorPanel } from '../src/webview-panel';
@@ -48,6 +49,7 @@ describe('v1.18.0 Wave 1 Core Bridge, Theme, IDE IPC, Onboarding & Audit Regress
         const rawHtml = '<!DOCTYPE html><html><head><title>T</title></head><body><main id="monitor-content"><div class="tab-pane active" id="tab-overview">   </div></main></body></html>';
         const injected = injectSidecarHeadAndScripts(rawHtml, {
             viewMode: 'aux',
+            isSidecarEnv: true,
             hostBridgeScript: minifiedWithDollar,
         });
 
@@ -333,7 +335,7 @@ describe('v1.18.0 Wave 1 Core Bridge, Theme, IDE IPC, Onboarding & Audit Regress
         expect(dismissRes.result).toMatchObject({ appOnboardingDismissed: true, dismissed: true, committed: true });
         expect(dismissRes.messages?.some(m => m.command === 'appOnboardingDismissed' && m.dismissed === true)).toBe(true);
 
-        await p1.renderHtml({ viewMode: 'aux' });
+        await p1.renderHtml({ viewMode: 'aux', pathname: '/', isSidecarEnv: true, version: FALLBACK_APP_VERSION });
         expect(capturedParams!.appSettings?.appOnboardingDismissed).toBe(true);
         await p1.dispose();
         providers.pop();

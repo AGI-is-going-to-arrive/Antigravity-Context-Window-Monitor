@@ -1,4 +1,5 @@
 // Consolidated Gate Suite #8: Cross-Platform Matrix (Windows, macOS, Linux, WSL & Remote-SSH)
+import { windowsLauncherLink } from './helpers/factories';
 import {
     afterEach,
     beforeEach,
@@ -7,16 +8,9 @@ import {
     it,
     vi,
 } from 'vitest';
-import {
-    formatNumber,
-    getLanguage,
-    setLanguageToState,
-    t,
-    tBi,
-    tBiHtml,
-} from '../src/i18n';
-import { fetchFullUserStatus, normalizeUri, parseStrictResetTimestamp, parseUserQuotaSummary } from '../src/tracker';
-import { execFileSync, spawn } from 'child_process';
+import { getLanguage, setLanguageToState } from '../src/i18n';
+import { normalizeUri } from '../src/tracker';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -79,9 +73,6 @@ import {
 } from '../src/app/cdp-discovery';
 import { getSharedOverlayThemeCss, LINUX_SAFE_CJK_FONT_STACK } from '../src/app/cdp-overlay-assets';
 import { EventEmitter } from 'events';
-import * as http from 'http';
-import * as https from 'https';
-import * as net from 'net';
 import {
     detectPathCaseSensitivity,
     normalizeWorkspaceUri,
@@ -91,50 +82,6 @@ import {
     resolveScopedBrainRoot,
     safeReadManifestFile,
 } from '../src/core/swarm-registry';
-import * as zlib from 'zlib';
-import {
-    acquirePluginUpdateLock,
-    ALLOWED_RELEASE_HOSTS,
-    APPROVED_GITHUB_REPO_SLUG,
-    assertReleaseVersionMatches,
-    assertSafeArchiveEntryPath,
-    compareSemver,
-    computeSha256Hex,
-    crc32,
-    EXPECTED_PLUGIN_NAME,
-    extractZipSafe,
-    getPluginUpdateLockPath,
-    isNewerVersion,
-    lookupSha256Sum,
-    parseSemver,
-    parseSha256Sums,
-    validateApprovedReleaseAssetUrl,
-    validateExtractedPluginBundle,
-    validateReleaseIdentity,
-    validateReleaseUrl,
-    verifyBufferSha256,
-} from '../src/core/release-security';
-import {
-    applyAppPluginUpdate,
-    checkForUpdates,
-    defaultHttpsTransport,
-    establishHttpConnectTunnel,
-    fetchAllowedHttps,
-    GITHUB_RELEASES_ATOM_URL,
-    type HttpsRequestTransport,
-    isGitHubRateLimitResponse,
-    isHostBypassedByNoProxy,
-    parseReleasesAtomLatest,
-    resolveApprovedRelease,
-    resolveHttpsProxyUrl,
-} from '../src/app/plugin-updater';
-import type { PluginReleaseInfo } from '../src/app/sidecar-types';
-import { ALLOWED_EXTERNAL_URL_HOSTS, validateExternalUrl } from '../src/core/external-url';
-import { buildPricingTabContent } from '../src/pricing-panel';
-import { PricingStore } from '../src/pricing-store';
-import { buildAboutTabContent } from '../src/webview-about-tab';
-import { buildProfileContent } from '../src/webview-profile-tab';
-import type { UserStatusInfo } from '../src/models';
 
 describe('[cross-platform-uri-normalization]', () => {
     const initialLanguage = getLanguage();
@@ -177,7 +124,7 @@ describe('[app-cdp-launcher]', () => {
 
         beforeEach(() => {
             clearWindowsLauncherCaches();
-            tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-cdp-launcher-test-'));
+            tempRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'acm-cdp-launcher-test-')));
         });
 
         afterEach(() => {
@@ -287,6 +234,52 @@ describe('[app-cdp-launcher]', () => {
             expect(fs.existsSync(path.join(fakeIconDir, 'icon.icns'))).toBe(true);
         });
 
+        it('keeps a newly written macOS launcher when Applications folders alias the same directory', () => {
+            const apps = path.join(tempRoot, 'system');
+            fs.mkdirSync(apps);
+            fs.symlinkSync(apps, path.join(tempRoot, 'Applications'), 'junction');
+            const result = createCdpLauncher({
+                platform: 'darwin', homeDir: tempRoot, systemAppsDir: apps,
+                appPath: path.join(tempRoot, 'Antigravity.app'), execFileSyncFn: () => {},
+            });
+            expect(result).toMatchObject({ ok: true, status: { installed: true } });
+            expect(fs.existsSync(path.join(apps, 'Antigravity (CDP).app', 'Contents', 'MacOS', 'launch'))).toBe(true);
+        });
+
+        it('migrates old wrapper links on a redirected Desktop, leaving a same-named foreign icon intact', () => {
+            const desktop = path.join(tempRoot, 'OneDrive', 'Desktop');
+            fs.mkdirSync(desktop, { recursive: true });
+            fs.symlinkSync(desktop, path.join(tempRoot, 'Desktop'), 'junction');
+            const options = {
+                platform: 'win32' as const, homeDir: tempRoot, desktopDir: desktop,
+                appPath: path.join(tempRoot, 'Antigravity.exe'), env: { USERPROFILE: tempRoot },
+            };
+            const paths = resolveCdpLauncherPaths(options);
+            const old = paths.winCmdPath!;
+            fs.mkdirSync(path.dirname(old), { recursive: true });
+            fs.writeFileSync(old, buildWindowsLauncherCmd(options.appPath));
+            const foreign = Buffer.from([0, 0, 1, 0, 1, 0]);
+            fs.writeFileSync(paths.winIconPath!, foreign);
+            const description = 'Launch Antigravity with CDP remote debugging enabled (zero-patch)';
+            const wrapper = Buffer.concat([windowsLauncherLink(old).subarray(0, 76), Buffer.from(`${old}\0${description}`, 'utf16le')]);
+            for (const link of [paths.winDesktopLnkPath!, paths.winStartMenuLnkPath!]) {
+                fs.mkdirSync(path.dirname(link), { recursive: true });
+                fs.writeFileSync(link, wrapper);
+            }
+            const created = createCdpLauncher({ ...options, execFileSyncFn: (_cmd, _args, opts) => {
+                const env = opts!.env!;
+                expect(env.ACM_BADGE_ICON_PATH).toBe('');
+                for (const link of [env.ACM_LNK_DESKTOP!, env.ACM_LNK_STARTMENU!]) {
+                    fs.writeFileSync(link, windowsLauncherLink(env.ACM_TARGET_EXE));
+                }
+            } });
+            expect(created).toMatchObject({ ok: true, status: { installed: true } });
+            expect(fs.existsSync(old)).toBe(false);
+            expect(fs.readFileSync(paths.winDesktopLnkPath!)).toEqual(windowsLauncherLink(options.appPath));
+            expect(removeCdpLauncher(options).status.installed).toBe(false);
+            expect(fs.readFileSync(paths.winIconPath!)).toEqual(foreign);
+        });
+
         it('creates direct Windows Desktop & Start Menu .lnk shortcuts targeting Antigravity.exe, supports OneDrive Desktop, cleans legacy .cmd, and generates CDP-badged .ico with fallback', () => {
             const fakeHome = path.join(tempRoot, 'win-home');
             const fakeOneDriveDesktop = path.join(fakeHome, 'OneDrive', 'Desktop');
@@ -302,9 +295,9 @@ describe('[app-cdp-launcher]', () => {
             fs.writeFileSync(legacyCmdPath, buildWindowsLauncherCmd(fakeExe), 'utf8');
             const staleFallbackDesktopLnk = path.join(fakeHome, 'Desktop', 'Antigravity (CDP).lnk');
             fs.mkdirSync(path.dirname(staleFallbackDesktopLnk), { recursive: true });
-            fs.writeFileSync(staleFallbackDesktopLnk, 'stale-lnk', 'utf8');
 
             const winEnv = {
+                SystemRoot: 'C:\\Windows',
                 USERPROFILE: fakeHome,
                 LOCALAPPDATA: fakeLocalAppData,
                 APPDATA: fakeAppData,
@@ -322,24 +315,28 @@ describe('[app-cdp-launcher]', () => {
                 // Simulate PowerShell creating badged .ico + direct .lnk files
                 if (options?.env?.ACM_BADGE_ICON_PATH) {
                     fs.mkdirSync(path.dirname(options.env.ACM_BADGE_ICON_PATH), { recursive: true });
-                    fs.writeFileSync(options.env.ACM_BADGE_ICON_PATH, Buffer.from([0, 0, 1, 0, 1, 0]));
+                    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+                    const header = Buffer.from('00000100010001010000010020000000000016000000', 'hex');
+                    header.writeUInt32LE(png.length, 14);
+                    fs.writeFileSync(options.env.ACM_BADGE_ICON_PATH, Buffer.concat([header, png]));
                 }
                 for (const shortcut of [options?.env?.ACM_LNK_DESKTOP, options?.env?.ACM_LNK_STARTMENU]) {
                     if (!shortcut || path.extname(shortcut).toLowerCase() !== '.lnk') {
                         throw new Error('WScript.Shell.CreateShortcut requires a .lnk path for an executable shortcut');
                     }
                     fs.mkdirSync(path.dirname(shortcut), { recursive: true });
-                    fs.writeFileSync(shortcut, 'mock-direct-lnk', 'utf8');
+                    fs.writeFileSync(shortcut, Buffer.concat([windowsLauncherLink(options?.env?.ACM_TARGET_EXE),
+                        Buffer.from(options?.env?.ACM_BADGE_ICON_PATH ?? '', 'utf16le')]));
                 }
                 return '';
             };
 
             // Before setup: inspectCdpLauncher is strictly non-blocking (never spawns sync powershell.exe during polling)
-            fs.rmSync(staleFallbackDesktopLnk, { force: true });
             const before = inspectCdpLauncher({
                 platform: 'win32',
                 homeDir: fakeHome,
                 env: winEnv,
+                desktopDir: path.join(fakeHome, 'Desktop'),
                 execFileSyncFn: mockWinRunner,
             });
             expect(before.supported).toBe(true);
@@ -348,7 +345,7 @@ describe('[app-cdp-launcher]', () => {
             expect(before.launcherPath).toBe(path.join(fakeHome, 'Desktop', 'Antigravity (CDP).lnk'));
 
             // Re-seed stale fallback desktop .lnk before create
-            fs.writeFileSync(staleFallbackDesktopLnk, 'stale-lnk', 'utf8');
+            fs.writeFileSync(staleFallbackDesktopLnk, windowsLauncherLink(fakeExe));
 
             const execCalls: Array<{ file: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
             const created = createCdpLauncher({
@@ -365,9 +362,10 @@ describe('[app-cdp-launcher]', () => {
             expect(created.status.installed).toBe(true);
             expect(created.status.launcherPath).toBe(path.join(fakeOneDriveDesktop, 'Antigravity (CDP).lnk'));
             expect(execCalls).toHaveLength(2);
-            expect(execCalls[0].file).toBe('powershell.exe');
+            const powerShell = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+            expect(execCalls[0].file).toBe(powerShell);
             expect(execCalls[0].args[execCalls[0].args.length - 1]).toBe(WINDOWS_DESKTOP_PS_SCRIPT);
-            expect(execCalls[1].file).toBe('powershell.exe');
+            expect(execCalls[1].file).toBe(powerShell);
             expect(execCalls[1].args).toContain('-NoProfile');
             expect(execCalls[1].args).toContain('-NonInteractive');
 
@@ -415,8 +413,8 @@ describe('[app-cdp-launcher]', () => {
             expect(legacyCmdContent).not.toMatch(/\btaskkill\b/i);
 
             // Seed legacy .cmd + stale fallback desktop .lnk again and verify remove cleans EVERYTHING including .ico & empty data dir
-            fs.writeFileSync(legacyCmdPath, 'legacy', 'utf8');
-            fs.writeFileSync(staleFallbackDesktopLnk, 'stale', 'utf8');
+            fs.writeFileSync(legacyCmdPath, legacyCmdContent);
+            fs.writeFileSync(staleFallbackDesktopLnk, windowsLauncherLink(fakeExe));
             const removed = removeCdpLauncher({
                 platform: 'win32',
                 homeDir: fakeHome,
@@ -475,8 +473,7 @@ describe('[app-cdp-launcher]', () => {
             const desktopContent = fs.readFileSync(desktopPath, 'utf8');
             expect(desktopContent).toContain('[Desktop Entry]');
             expect(desktopContent).toContain(`Name=${CDP_LAUNCHER_DISPLAY_NAME}`);
-            expect(desktopContent).toContain(wrapperPath);
-            expect(desktopContent).toContain('%U');
+            expect(desktopContent).toContain(`Exec=${escapeFreedesktopExecArg(wrapperPath)} %U`);
 
             const removed = removeCdpLauncher(options);
             expect(removed.ok).toBe(true);
@@ -554,7 +551,7 @@ describe('[app-cdp-launcher]', () => {
                     for (const p of [options?.env?.ACM_LNK_DESKTOP, options?.env?.ACM_LNK_STARTMENU]) {
                         if (p) {
                             fs.mkdirSync(path.dirname(p), { recursive: true });
-                            fs.writeFileSync(p, 'mock-lnk', 'utf8');
+                            fs.writeFileSync(p, windowsLauncherLink(options?.env?.ACM_TARGET_EXE));
                         }
                     }
                 },
@@ -765,7 +762,7 @@ describe('[app-cdp-launcher]', () => {
         it('detects Linux standard/Snap/AppImage processes (excluding antigravity-cdp), shows non-killing dialog fallback (zenity -> kdialog -> notify-send -> stderr), creates/removes SVG badge, and runs update-desktop-database', () => {
             const fakeHome = path.join(tempRoot, 'linux-adv-home');
             const fakeBinDir = path.join(fakeHome, 'opt-antigravity');
-            const fakeBin = path.join(fakeBinDir, 'antigravity');
+            const fakeBin = path.join(fakeBinDir, 'antigravity').replaceAll('\\', '/');
             fs.mkdirSync(fakeBinDir, { recursive: true });
             fs.writeFileSync(fakeBin, '#!/bin/sh\necho "LAUNCHED:$*"\n', 'utf8');
             if (process.platform !== 'win32') {
@@ -871,7 +868,7 @@ describe('[w1a-cross-platform-launchers-and-wrappers]', () => {
 
         beforeEach(() => {
             clearWindowsLauncherCaches();
-            tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-w1a-sec-hard-'));
+            tempRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'acm-w1a-sec-hard-')));
         });
 
         afterEach(() => {
@@ -1029,7 +1026,7 @@ describe('[w1a-cross-platform-launchers-and-wrappers]', () => {
                 }
 
                 // Valid absolute XDG_DATA_HOME is respected
-                const absXdg = path.join(tempRoot, 'valid xdg 100%');
+                const absXdg = '/home/test/valid xdg 100%';
                 expect(resolveLinuxXdgDataHome(linuxHome, { XDG_DATA_HOME: absXdg })).toBe(absXdg);
 
                 // Spaces & % escaping in .desktop Exec=
@@ -1041,16 +1038,16 @@ describe('[w1a-cross-platform-launchers-and-wrappers]', () => {
                 expect(desktopEntry).toContain('Exec="/home/alice/my apps/100%% ready/antigravity-cdp" %U');
 
                 // Flatpak export discovery, launch command, boundary notes, and live process detection
-                const flatpakBin = path.join(absXdg, 'flatpak', 'exports', 'bin', LINUX_FLATPAK_APP_ID);
-                fs.mkdirSync(path.dirname(flatpakBin), { recursive: true });
-                fs.writeFileSync(flatpakBin, '#!/bin/sh\nexit 0\n', 'utf8');
+                const flatpakBin = path.posix.join(absXdg, 'flatpak', 'exports', 'bin', LINUX_FLATPAK_APP_ID);
                 const resolvedFlatpak = resolveCoreCdpLauncherPaths({
                     platform: 'linux',
                     homeDir: linuxHome,
                     env: { HOME: linuxHome, XDG_DATA_HOME: absXdg },
-                    fsOps: { existsSync: candidate => candidate.startsWith(tempRoot + path.sep) && fs.existsSync(candidate) },
+                    fsOps: { existsSync: candidate => candidate === flatpakBin },
                 });
                 expect(resolvedFlatpak.targetAppPath).toBe(flatpakBin);
+                expect(resolvedFlatpak.launcherPath).toBe(absXdg + '/applications/antigravity-cdp.desktop');
+                expect(resolvedFlatpak.linuxIsFlatpak).toBe(true);
 
                 const flatpakInspect = inspectCdpLauncher({
                     platform: 'linux',
@@ -1089,32 +1086,12 @@ describe('[w1a-cross-platform-launchers-and-wrappers]', () => {
 });
 
 describe('[supply-chain-cross-platform-launchers]', () => {
-    const REPO_ROOT = path.resolve(__dirname, '..');
-
-    const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
-
-    const INSTALLER_SH_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.sh');
-
-    const PACKAGER_PATH = path.join(REPO_ROOT, 'scripts', 'package-app-plugin.mjs');
-
-    const MAIN_MJS_PATH = path.join(REPO_ROOT, 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs');
-
-
-    interface TestZipEntry {
-        name: string;
-        data: Buffer | string;
-        method?: 0 | 8;
-        unixMode?: number;
-        hostOs?: number;
-    }
-
-
     describe('Phase 1 Wave 1A: Cross-Platform Launchers', () => {
         let tempRoot: string;
 
         beforeEach(() => {
             clearWindowsLauncherCaches();
-            tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-p1-sec-'));
+            tempRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'acm-p1-sec-')));
         });
 
         afterEach(() => {
@@ -1231,25 +1208,23 @@ describe('[supply-chain-cross-platform-launchers]', () => {
                     APPDATA: path.join(fakeHome, 'AppData', 'Roaming'),
                 };
 
-                // 1. Sync polling MUST NEVER invoke execFileSyncFn
+                // Seed the async runner before the first synchronous poll. Native
+                // Windows starts a background refresh on this same cache miss.
                 const syncSpy = vi.fn(() => { throw new Error('sync powershell forbidden during polling'); });
                 let fakeNow = 1_000_000;
-                const poll1 = inspectCdpLauncher({
-                    platform: 'win32',
-                    homeDir: fakeHome,
-                    env: winEnv,
-                    execFileSyncFn: syncSpy,
-                    now: () => fakeNow,
-                });
-                expect(syncSpy).not.toHaveBeenCalled();
-                expect(poll1.launcherPath).toBe(path.join(fakeHome, 'Desktop', 'Antigravity (CDP).lnk'));
-
-                // 2. Async warmup populates process cache for >= 60s
                 let asyncCalls = 0;
                 const asyncRunner = async () => {
                     asyncCalls++;
                     return `${fakeOneDriveDesktop}\r\n`;
                 };
+                const poll1 = inspectCdpLauncher({
+                    platform: 'win32', homeDir: fakeHome, env: winEnv,
+                    appPath: path.join(fakeHome, 'Antigravity.exe'),
+                    execFileSyncFn: syncSpy, execFileAsyncFn: asyncRunner, now: () => fakeNow,
+                });
+                expect(syncSpy).not.toHaveBeenCalled();
+                expect(poll1.launcherPath).toBe(path.join(fakeHome, 'Desktop', 'Antigravity (CDP).lnk'));
+
                 const resolvedDesktop = await resolveWindowsDesktopDirAsync({
                     homeDir: fakeHome,
                     env: winEnv,
@@ -1347,16 +1322,20 @@ describe('[supply-chain-cross-platform-launchers]', () => {
                 expect(LINUX_APPIMAGE_PROCESS_RE.test('/usr/bin/chrome')).toBe(false);
 
                 const fakeHome = path.join(tempRoot, 'linux-xdg-home');
+                // A Windows drive path is not an absolute XDG directory. Exercise the native
+                // filesystem fallback there and the custom XDG directory on POSIX.
                 const xdgDataHome = path.join(tempRoot, 'custom-xdg-data');
+                const expected = process.platform === 'win32' ? path.join(fakeHome, '.local', 'share') : xdgDataHome;
                 const created = createCdpLauncher({
                     platform: 'linux',
                     homeDir: fakeHome,
                     env: { HOME: fakeHome, XDG_DATA_HOME: xdgDataHome },
                     appPath: path.join(fakeHome, 'fixture-bin'),
+                    execFileSyncFn: vi.fn(),
                 });
                 expect(created.ok).toBe(true);
-                expect(created.status.launcherPath).toBe(path.join(xdgDataHome, 'applications', 'antigravity-cdp.desktop'));
-                expect(fs.existsSync(path.join(xdgDataHome, 'icons', 'hicolor', 'scalable', 'apps', 'antigravity-cdp.svg'))).toBe(true);
+                expect(created.status.launcherPath).toBe(path.join(expected, 'applications', 'antigravity-cdp.desktop'));
+                expect(fs.existsSync(path.join(expected, 'icons', 'hicolor', 'scalable', 'apps', 'antigravity-cdp.svg'))).toBe(true);
 
                 // Verify generated script includes localized EN/ZH detection (live POSIX sh execution in tests/integration/shell-launchers.integration.test.ts)
                 const scriptStr = buildLinuxLauncherScript('/opt/Antigravity/antigravity');
@@ -1391,7 +1370,7 @@ describe('[section-6-cross-platform-corner-case-matrix]', () => {
         expect(winCmd).not.toMatch(/\btaskkill\b/i);
 
         // 3. OneDrive Desktop offline/failing async probe falls back cleanly to USERPROFILE\Desktop without throwing
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-s6-win-'));
+        const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'acm-s6-win-')));
         try {
             const winEnv = {
                 USERPROFILE: tmpRoot,
@@ -1752,7 +1731,7 @@ describe('[section-6-cross-platform-corner-case-matrix]', () => {
                     for (const p of [options?.env?.ACM_LNK_DESKTOP, options?.env?.ACM_LNK_STARTMENU]) {
                         if (p) {
                             fs.mkdirSync(path.dirname(p), { recursive: true });
-                            fs.writeFileSync(p, 'valid-staged-lnk', 'utf8');
+                            fs.writeFileSync(p, windowsLauncherLink(options?.env?.ACM_TARGET_EXE));
                         }
                     }
                     return '';
@@ -1784,7 +1763,7 @@ describe('[section-6-cross-platform-corner-case-matrix]', () => {
                     for (const p of [options?.env?.ACM_LNK_DESKTOP, options?.env?.ACM_LNK_STARTMENU]) {
                         if (p) {
                             fs.mkdirSync(path.dirname(p), { recursive: true });
-                            fs.writeFileSync(p, 'valid-staged-lnk', 'utf8');
+                            fs.writeFileSync(p, windowsLauncherLink(options?.env?.ACM_TARGET_EXE));
                         }
                     }
                     return '';

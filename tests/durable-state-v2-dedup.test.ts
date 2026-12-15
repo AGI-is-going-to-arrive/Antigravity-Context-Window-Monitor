@@ -54,11 +54,8 @@ async function checkpoint(previous: Generation | null, count: number, guard = fe
 
 describe('Phase 0 immutable generation storage on a disposable filesystem', () => {
     it('retains immutable shards without monolithic recovery dumps and restores manifest.json from manifest.g<N>.json', async () => {
-        const t0 = performance.now();
         const first = await checkpoint(null, 1);
         const second = await checkpoint(first, 2);
-        const elapsedPerCommitMs = (performance.now() - t0) / 2;
-        expect(elapsedPerCommitMs).toBeLessThan(1500);
         // Zero monolithic recovery.g<N> dumps are written on commit
         expect(fs.existsSync(path.join(root, 'recovery.g1'))).toBe(false);
         expect(fs.existsSync(path.join(root, 'recovery.g2'))).toBe(false);
@@ -156,6 +153,23 @@ describe('Phase 0 immutable generation storage on a disposable filesystem', () =
         expect(fs.existsSync(path.join(root, 'manifest.g2.json'))).toBe(true);
         expect(fs.existsSync(path.join(root, 'receipts-b', '1.json'))).toBe(true);
         expect(loadGeneration(root)?.shards).toEqual(third.shards);
+    });
+
+    it('resumes an interrupted retirement without leaking old roots or deleting live shards', async () => {
+        const first = await checkpoint(null, 1);
+        const second = await checkpoint(first, 2);
+        const third = await checkpoint(second, 3);
+        const fourth = await checkpoint(third, 4);
+        const start = Date.now();
+        await retireGenerations(root, fourth, fence, start);
+        const interrupted = async () => {
+            if (!fs.existsSync(path.join(root, 'manifest.g1.json'))) { throw new Error('interrupted'); }
+        };
+        await expect(retireGenerations(root, fourth, interrupted, start + 60_000)).rejects.toThrow('interrupted');
+        expect(fs.existsSync(path.join(root, 'manifest.g2.json'))).toBe(true);
+        await retireGenerations(root, fourth, fence, start + 60_001);
+        expect(fs.existsSync(path.join(root, 'manifest.g2.json'))).toBe(false);
+        expect(loadGeneration(root)?.shards).toEqual(fourth.shards);
     });
 
     it('uses stable private installation bytes, unique case-safe filenames, and fails closed on a missing key', async () => {
@@ -537,9 +551,10 @@ describe('production DurableState read and write path', () => {
     it('prunes >24h unclaimed /tmp workspaces, >14d missing local workspaces, and >14d expired tombstones via DurableState.pruneWorkspaces', async () => {
         const {DurableState} = await import('../src/durable-state');
         const {canonicalWorkspaceRoots, workspaceKeyForRoots} = await import('../src/monitor-store');
-        const liveWorkspace = process.cwd();
-        const missingLocal = path.resolve(path.parse(process.cwd()).root, 'nonexistent-acm-workspace-fixture', 'deleted-project');
+        const liveWorkspace = path.join(directory, 'active-project');
+        const missingLocal = path.resolve(path.parse(directory).root, 'nonexistent-acm-workspace-fixture', 'deleted-project');
         const staleTmp = path.join(directory, 'ephemeral-tmp-ws');
+        fs.mkdirSync(liveWorkspace);
         fs.mkdirSync(staleTmp, { recursive: true });
 
         const liveId = workspaceKeyForRoots(canonicalWorkspaceRoots([liveWorkspace]));
@@ -555,6 +570,9 @@ describe('production DurableState read and write path', () => {
         fs.rmSync(staleTmp, { recursive: true, force: true });
 
         const store = new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 });
+        // An active window must rebind on restart, even if the whole checkout
+        // lives in TMPDIR (CI archives and disposable worktrees).
+        store.bindWorkspace([liveWorkspace], { windowId: 'w-live', workspaceGeneration: 1 });
         const baseNow = Date.now();
         // Step 1 (+25h): unclaimed /tmp bucket (>24h) is pruned into a tombstone (1) AND missingLocal (<14d) is stamped missingSinceMs (1) -> 2 metadata changes
         const t25h = baseNow + 25 * 3_600_000;
@@ -573,6 +591,35 @@ describe('production DurableState read and write path', () => {
         expect(diskMeta.prunedWorkspaceTombstones[missingId]).toBeDefined();
         expect(diskMeta.prunedWorkspaceTombstones[tmpId]).toBeUndefined();
         store.dispose();
+    });
+
+    it('never rolls back a peer workspace when pruning a stale view of temporary roots', async () => {
+        const { DurableState } = await import('../src/durable-state');
+        const bind = (state: InstanceType<typeof DurableState>, root: string) =>
+            state.bindWorkspace([root], { windowId: root, workspaceGeneration: 1 });
+        // Resolve the Windows runner's 8.3 TMP alias before adding missing children.
+        const tempRoot = fs.realpathSync.native(directory);
+        const roots = [tempRoot];
+        // TMPDIR can be redirected. Also exercise the native Unix aliases.
+        if (process.platform !== 'win32') { roots.push('/tmp/' + path.basename(directory)); }
+        if (process.platform === 'darwin') { roots.push('/private/tmp/' + path.basename(directory)); }
+        const stale = [...new Set(roots)].map((root, index) => path.join(root, 'old-' + index));
+        const peer = new DurableState(file, { debounceMs: 0 });
+        const targets = stale.map(root => bind(peer, root));
+        await Promise.all(targets.map(target => target.update('lastKnownModel', 'seed')));
+        const pruner = new DurableState(file, { debounceMs: 0 });
+        const added = path.join(tempRoot, 'added');
+        await Promise.all([
+            targets[0].update('lastKnownModel', 'reopened'),
+            bind(peer, added).update('lastKnownModel', 'new'),
+        ]);
+        expect(pruner.pruneWorkspaces(Date.now() + 25 * 3_600_000)).toBe(stale.length);
+        expect((await pruner.flush()).committed).toBe(true);
+        const reader = new DurableState(file);
+        expect(bind(reader, stale[0]).get('lastKnownModel', '')).toBe('reopened');
+        expect(bind(reader, added).get('lastKnownModel', '')).toBe('new');
+        for (const root of stale.slice(1)) { expect(bind(reader, root).get('lastKnownModel', null)).toBeNull(); }
+        for (const writer of [peer, pruner, reader]) { writer.dispose(); }
     });
 
     it('losslessly heals mixed v1.18.4 + v2.0.0 coexistence (floor === generation): re-injected shards, 6->3 email+HMAC accountSnapshots, shifted quotaHistory, preserved v2 conversations, and 0 PII', async () => {

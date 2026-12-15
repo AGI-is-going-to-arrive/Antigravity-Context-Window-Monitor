@@ -280,6 +280,8 @@ export interface QuotaRunwayTrackerOptions {
 }
 
 export interface QuotaEstimateOptions {
+    /** Omit only for legacy, unscoped data. An empty account has no verified samples. */
+    account?: string;
     modelId?: string;
     modelLabel?: string;
     isCustomModel?: boolean;
@@ -386,6 +388,30 @@ const HOUR_MS = 3_600_000;
 function normalizeWeeklyAccount(account?: string | null): string {
     const clean = typeof account === 'string' ? account.trim().toLowerCase() : '';
     return clean || 'default';
+}
+
+// The short rolling window used to have one entry per pool across all
+// accounts. Keep those entries readable without assigning them to a user.
+const poolSeparator = '|5h|';
+function rollingOwner(account: string): string {
+    const owner = normalizeWeeklyAccount(account);
+    return owner !== 'default' && owner !== 'unverified_cli' && !owner.includes('|') ? owner : '';
+}
+
+function rollingKey(pool: string, account?: string): string {
+    if (account === undefined) { return pool; }
+    const owner = rollingOwner(account);
+    return pool && owner ? owner + poolSeparator + pool : '';
+}
+
+export function rollingPoolName(key: string): string {
+    const split = key.indexOf(poolSeparator);
+    return split > 0 ? key.slice(split + poolSeparator.length) : key;
+}
+
+export function mapRollingPoolOwner(key: string, map: (owner: string) => string): string {
+    const split = key.indexOf(poolSeparator);
+    return split > 0 ? map(key.slice(0, split)) + key.slice(split) : key;
 }
 
 function normalizeWeeklyPool(pool?: string | null): string {
@@ -835,6 +861,7 @@ export class QuotaRunwayTracker {
     private readonly tzOffsetResolver?: TimezoneOffsetResolver;
     private readonly pools = new Map<string, QuotaPoolHistory>();
     private readonly weeklySeries = new Map<string, WeeklyQuotaSeriesState>();
+    private readonly restoredOwners = new Map<string, string>();
 
     constructor(options: QuotaRunwayTrackerOptions = {}) {
         const opt = (v: number | undefined, ok: boolean, def: number, round = false) =>
@@ -868,8 +895,10 @@ export class QuotaRunwayTracker {
         remainingFraction: number,
         timestampMs: number,
         resetTimeMs?: number | null,
+        account?: string,
     ): void {
-        const key = (poolKey || '').trim();
+        const name = (poolKey || '').trim();
+        const key = rollingKey(name, account);
         if (!key) { return; }
         if (!Number.isFinite(remainingFraction) || !Number.isFinite(timestampMs) || timestampMs < 0) {
             return;
@@ -882,7 +911,7 @@ export class QuotaRunwayTracker {
         const existing = this.pools.get(key);
         if (!existing || existing.samples.length === 0) {
             this.pools.set(key, {
-                poolKey: key,
+                poolKey: name,
                 samples: [{ remainingFraction: fraction, timestampMs: ts, resetTimeMs: resetMs }],
                 lastObservedAtMs: ts,
                 lastResetTimeMs: resetMs,
@@ -966,7 +995,7 @@ export class QuotaRunwayTracker {
             return est('custom_model_isolated');
         }
 
-        const history = this.pools.get(key);
+        const history = this.pools.get(rollingKey(key, options.account));
         if (!history || history.samples.length === 0) {
             return est('insufficient_data');
         }
@@ -1072,21 +1101,22 @@ export class QuotaRunwayTracker {
         };
     }
 
-    /** Compute estimates for all tracked pools. */
+    /** Only publish pool names for the requested account, never storage keys. */
     estimateAll(
         nowMs?: number,
         options: QuotaEstimateOptions = {},
     ): Record<string, QuotaRunwayEstimate> {
         const result: Record<string, QuotaRunwayEstimate> = {};
-        for (const poolKey of this.pools.keys()) {
+        for (const [key, { poolKey }] of this.pools) {
+            if (key !== rollingKey(poolKey, options.account)) { continue; }
             result[poolKey] = this.estimate(poolKey, nowMs, options);
         }
         return result;
     }
 
     /** Inspect a defensive copy of a pool's sample history. */
-    getPoolHistory(poolKey: string): QuotaPoolHistory | null {
-        const entry = this.pools.get((poolKey || '').trim());
+    getPoolHistory(poolKey: string, account?: string): QuotaPoolHistory | null {
+        const entry = this.pools.get(rollingKey((poolKey || '').trim(), account));
         if (!entry) { return null; }
         return {
             poolKey: entry.poolKey,
@@ -1101,7 +1131,9 @@ export class QuotaRunwayTracker {
     clear(poolKey?: string): void {
         if (poolKey !== undefined) {
             const clean = poolKey.trim();
-            this.pools.delete(clean);
+            for (const [key, history] of this.pools) {
+                if (history.poolKey === clean) { this.pools.delete(key); }
+            }
             for (const [sk, series] of [...this.weeklySeries.entries()]) {
                 if (series.key.pool === clean) {
                     this.weeklySeries.delete(sk);
@@ -1752,6 +1784,19 @@ export class QuotaRunwayTracker {
         };
     }
 
+    /** A cold reader only knows the stored HMAC. After host verification, also
+     * recognize the same alias in in-flight snapshots from the other host. */
+    rebindRestoredAccount(ownerId: string, email: string): void {
+        const account = rollingOwner(email);
+        if (!ownerId || ownerId === account || !account) { return; }
+        this.restoredOwners.set(ownerId, account);
+        const pools = Object.fromEntries([...this.pools].filter(([key]) => key.startsWith(ownerId + poolSeparator)));
+        const weeklyBuckets = Object.fromEntries([...this.weeklySeries].filter(([, series]) => series.key.account === ownerId));
+        for (const key of Object.keys(pools)) { this.pools.delete(key); }
+        for (const key of Object.keys(weeklyBuckets)) { this.weeklySeries.delete(key); }
+        this.mergeFrom({ version: 1, pools, weeklyBuckets });
+    }
+
     /**
      * Merge another tracker or serialized snapshot into this instance idempotently
      * (deduplicating concurrent App + IDE observations across both 45m pools and weekly series).
@@ -1763,12 +1808,18 @@ export class QuotaRunwayTracker {
 
         // Merge 45m rolling pools
         if (snap.pools && typeof snap.pools === 'object') {
-            for (const [poolKey, incoming] of Object.entries(snap.pools)) {
+            for (const [stored, incoming] of Object.entries(snap.pools)) {
                 if (!incoming || !Array.isArray(incoming.samples) || incoming.samples.length === 0) { continue; }
+                const poolKey = mapRollingPoolOwner(stored, owner => this.restoredOwners.get(owner) ?? owner);
                 const existing = this.pools.get(poolKey);
-                if (!existing) {
+                // A peer snapshot may predate the most recent quota recovery
+                // or reset. Respect the same boundary as the durable merge.
+                const shift = existing?.lastResetTimeMs != null && incoming.lastResetTimeMs != null
+                    ? incoming.lastResetTimeMs - existing.lastResetTimeMs : 0;
+                if (shift < -this.resetRolloverToleranceMs) { continue; }
+                if (!existing || shift > this.resetRolloverToleranceMs) {
                     this.pools.set(poolKey, {
-                        poolKey: incoming.poolKey || poolKey,
+                        poolKey: rollingPoolName(poolKey),
                         samples: incoming.samples.map(s => ({ ...s })),
                         lastObservedAtMs: incoming.lastObservedAtMs,
                         lastResetTimeMs: incoming.lastResetTimeMs,
@@ -1792,7 +1843,10 @@ export class QuotaRunwayTracker {
                         });
                     }
                 }
-                const mergedSamples = [...byTs.values()].sort((a, b) => a.timestampMs - b.timestampMs);
+                const recovered = Math.max(existing.recoveredAtMs ?? 0, incoming.recoveredAtMs ?? 0);
+                const mergedSamples = [...byTs.values()].filter(sample => sample.timestampMs >= recovered)
+                    .sort((a, b) => a.timestampMs - b.timestampMs);
+                if (!mergedSamples.length) { continue; }
                 existing.samples = mergedSamples.length > this.maxSamplesPerPool
                     ? mergedSamples.slice(mergedSamples.length - this.maxSamplesPerPool)
                     : mergedSamples;
@@ -1813,8 +1867,10 @@ export class QuotaRunwayTracker {
 
         // Merge bounded weekly observation series with deduplication
         if (snap.weeklyBuckets && typeof snap.weeklyBuckets === 'object') {
-            for (const incoming of Object.values(snap.weeklyBuckets)) {
-                if (!incoming || !incoming.key || !Array.isArray(incoming.buckets)) { continue; }
+            for (const saved of Object.values(snap.weeklyBuckets)) {
+                if (!saved || !saved.key || !Array.isArray(saved.buckets)) { continue; }
+                const account = this.restoredOwners.get(saved.key.account);
+                const incoming = account ? { ...saved, key: { ...saved.key, account } } : saved;
                 const canonicalKey = buildWeeklyQuotaSeriesKey(incoming.key);
                 const existing = this.findWeeklySeries(incoming.key);
                 if (!existing) {
@@ -1903,7 +1959,7 @@ export class QuotaRunwayTracker {
                     : null;
 
                 tracker.pools.set(poolKey.trim(), {
-                    poolKey: poolKey.trim(),
+                    poolKey: rollingPoolName(poolKey.trim()),
                     samples: trimmed,
                     lastObservedAtMs,
                     lastResetTimeMs,

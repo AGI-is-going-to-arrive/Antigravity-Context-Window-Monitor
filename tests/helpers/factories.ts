@@ -104,6 +104,8 @@ export interface TestZipEntry {
     method?: 0 | 8;
     unixMode?: number;
     hostOs?: number;
+    flags?: number;
+    corruptCrc?: boolean;
 }
 
 export function buildTestZip(entries: readonly TestZipEntry[]): Buffer {
@@ -116,7 +118,8 @@ export function buildTestZip(entries: readonly TestZipEntry[]): Buffer {
         const rawData = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
         const method = entry.method ?? 8;
         const payload = method === 8 ? zlib.deflateRawSync(rawData) : rawData;
-        const checksum = crc32(rawData);
+        const checksum = entry.corruptCrc ? (crc32(rawData) ^ 0xdeadbeef) >>> 0 : crc32(rawData);
+        const flags = entry.flags ?? 0x0800;
         const unixMode = (entry.unixMode ?? 0o100644) & 0xffff;
         const hostOs = entry.hostOs ?? 3;
         const externalAttrs = (unixMode << 16) >>> 0;
@@ -124,7 +127,7 @@ export function buildTestZip(entries: readonly TestZipEntry[]): Buffer {
         const local = Buffer.alloc(30);
         local.writeUInt32LE(0x04034b50, 0);
         local.writeUInt16LE(20, 4);
-        local.writeUInt16LE(0x0800, 6);
+        local.writeUInt16LE(flags, 6);
         local.writeUInt16LE(method, 8);
         local.writeUInt32LE(checksum, 14);
         local.writeUInt32LE(payload.length, 18);
@@ -136,7 +139,7 @@ export function buildTestZip(entries: readonly TestZipEntry[]): Buffer {
         central.writeUInt32LE(0x02014b50, 0);
         central.writeUInt16LE(((hostOs & 0xff) << 8) | 20, 4);
         central.writeUInt16LE(20, 6);
-        central.writeUInt16LE(0x0800, 8);
+        central.writeUInt16LE(flags, 8);
         central.writeUInt16LE(method, 10);
         central.writeUInt32LE(checksum, 16);
         central.writeUInt32LE(payload.length, 20);
@@ -305,7 +308,10 @@ export function makeGMCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
         responseTokens: 400,
         cacheReadTokens: 16000,
         cacheCreationTokens: 1000,
-        toolOutputTokens: 0,
+        modelAccuracy: 'exact',
+        creditType: 'CREDIT_TYPE_GOOGLE_ONE_AI',
+        hasError: false,
+        errorMessage: '',
         credits: 1,
         ttftSeconds: 0.72,
         streamingSeconds: 5.0,
@@ -316,18 +322,33 @@ export function makeGMCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
             firstTemperature: 0.4,
             topK: 40,
             topP: 0.95,
-            stopPatterns: ['</final>'],
+            stopPatternCount: 1,
+            numCompletions: 1,
         },
-        hasSystemPrompt: true,
+        toolNames: [],
+        promptSnippet: '',
+        promptSource: 'none',
+        messagePromptCount: 0,
+        messageMetadataKeys: [],
+        responseHeaderKeys: [],
+        userMessageAnchors: [],
+        aiSnippetsByStep: {},
         toolCount: 19,
         promptSectionTitles: ['System Preamble', 'Tool Definitions'],
         systemPromptSnippet: 'You are an expert assistant.',
         createdAt: todayIso,
         contextTokensUsed: 24500,
-        maxContextTokens: 200000,
-        tokenBreakdown: [
-            { name: 'System Prompt', tokens: 6000 },
-            { name: 'Conversation', tokens: 18500 },
+        contextWindowCapacity: 200000,
+        timeSinceLastInvocation: 0,
+        latestStableMessageIndex: 0,
+        startStepIndex: 0,
+        checkpointIndex: 0,
+        checkpointSummaries: [],
+        systemContextItems: [],
+        toolCallsByStep: {},
+        tokenBreakdownGroups: [
+            { name: 'System Prompt', type: 'TOKEN_TYPE_SYSTEM_PROMPT', tokens: 6000, children: [] },
+            { name: 'Conversation', type: 'TOKEN_TYPE_CONVERSATION', tokens: 18500, children: [] },
         ],
         retries: 0,
         retryTokensIn: 0,
@@ -419,4 +440,41 @@ export function buildTestGenMetadataBlob(opts: {
         topParts.push(pbBytes(4, opts.executionId));
     }
     return Buffer.concat(topParts);
+}
+
+// Older CLI records used different field numbers for model labels and wrote explicit zeroes.
+export function buildLegacyGenMetadataBlob(opts: {
+    executionId: string;
+    stepIndices: number[];
+    inputTokens: number;
+    outputTokens: number;
+    thinkingTokens?: number;
+    cacheReadTokens?: number;
+    responseModel?: string;
+    modelDisplayName?: string;
+    createdAtSec: number;
+}): Uint8Array {
+    const usage = Buffer.concat([
+        pbVarint(2, opts.inputTokens), pbVarint(3, opts.outputTokens),
+        pbVarint(5, opts.cacheReadTokens ?? 0), pbVarint(9, opts.thinkingTokens ?? 0),
+    ]);
+    const model = Buffer.concat([
+        pbBytes(4, usage), pbBytes(6, opts.responseModel ?? 'gemini-4-neon-high'),
+        pbBytes(9, pbBytes(4, pbVarint(1, opts.createdAtSec))),
+        pbBytes(13, opts.modelDisplayName ?? 'Gemini 4 Neon (High)'),
+    ]);
+    const fields = [pbBytes(1, model)];
+    if (opts.stepIndices.length) {
+        fields.push(pbBytes(2, Buffer.from(opts.stepIndices.flatMap(encodeVarint))));
+    }
+    fields.push(pbBytes(4, opts.executionId));
+    return new Uint8Array(Buffer.concat(fields));
+}
+
+// Minimal bytes needed for launcher ownership checks. No shortcut is installed on the real desktop.
+export function windowsLauncherLink(target: string | undefined): Buffer {
+    if (!target) { throw new Error('Missing shortcut target'); }
+    const header = Buffer.alloc(76);
+    header.write('4c0000000114020000000000c000000000000046', 'hex');
+    return Buffer.concat([header, Buffer.from(`${target}\0--remote-debugging-port=0\0`, 'utf16le')]);
 }

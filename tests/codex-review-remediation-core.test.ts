@@ -1,3 +1,4 @@
+import { buildLegacyGenMetadataBlob, makeGMCall as fixtureCall } from './helpers/factories';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -52,10 +53,9 @@ import {
 import {
     GMTracker,
     ledgerDedupKey,
-    type GMCallEntry,
-    type GMConversationData,
-    type GMSummary,
 } from '../src/gm/tracker';
+import { buildSummaryFromConversations } from '../src/gm/summary';
+import type { GMCallEntry, GMConversationData } from '../src/gm/types';
 import {
     DailyLedger,
     toLocalDateKey,
@@ -79,129 +79,18 @@ import type { ModelConfig } from '../src/models';
 
 // ─── Test Helpers ────────────────────────────────────────────────────────────
 
-function encodeVarint(n: number): number[] {
-    const out: number[] = [];
-    let v = BigInt(Math.max(0, Math.floor(n)));
-    while (v >= 0x80n) {
-        out.push(Number((v & 0x7fn) | 0x80n));
-        v >>= 7n;
-    }
-    out.push(Number(v));
-    return out;
-}
-
-function encodeTag(fieldNo: number, wireType: number): number[] {
-    return encodeVarint((fieldNo << 3) | wireType);
-}
-
-function encodeString(fieldNo: number, str: string): number[] {
-    const bytes = Array.from(Buffer.from(str, 'utf8'));
-    return [...encodeTag(fieldNo, 2), ...encodeVarint(bytes.length), ...bytes];
-}
-
-function encodeSubmessage(fieldNo: number, inner: number[]): number[] {
-    return [...encodeTag(fieldNo, 2), ...encodeVarint(inner.length), ...inner];
-}
-
-function encodePackedSteps(fieldNo: number, steps: number[]): number[] {
-    const packed: number[] = [];
-    for (const s of steps) {
-        packed.push(...encodeVarint(s));
-    }
-    return encodeSubmessage(fieldNo, packed);
-}
-
-function buildGenMetadataBlob(opts: {
-    executionId: string;
-    stepIndices: number[];
-    inputTokens: number;
-    outputTokens: number;
-    thinkingTokens?: number;
-    cacheReadTokens?: number;
-    responseModel?: string;
-    modelDisplayName?: string;
-    createdAtSec: number;
-}): Uint8Array {
-    const usage = [
-        ...encodeTag(2, 0), ...encodeVarint(opts.inputTokens),
-        ...encodeTag(3, 0), ...encodeVarint(opts.outputTokens),
-        ...encodeTag(5, 0), ...encodeVarint(opts.cacheReadTokens ?? 0),
-        ...encodeTag(9, 0), ...encodeVarint(opts.thinkingTokens ?? 0),
-    ];
-    const ts = [...encodeTag(1, 0), ...encodeVarint(opts.createdAtSec)];
-    const csm = encodeSubmessage(4, ts);
-    const cm = [
-        ...encodeSubmessage(4, usage),
-        ...encodeString(6, opts.responseModel ?? 'gemini-4-neon-high'),
-        ...encodeSubmessage(9, csm),
-        ...encodeString(13, opts.modelDisplayName ?? 'Gemini 4 Neon (High)'),
-    ];
-    const root = [
-        ...encodeSubmessage(1, cm),
-        ...(opts.stepIndices.length > 0 ? encodePackedSteps(2, opts.stepIndices) : []),
-        ...encodeString(4, opts.executionId),
-    ];
-    return new Uint8Array(root);
-}
-
 function makeGMCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
-    return {
-        stepIndices: overrides.stepIndices ?? [1],
-        executionId: overrides.executionId !== undefined ? overrides.executionId : 'exec-default',
-        model: overrides.model ?? 'MODEL_PLACEHOLDER_M532',
-        modelDisplay: overrides.modelDisplay ?? 'Gemini 4 Neon (High)',
-        responseModel: overrides.responseModel ?? 'gemini-4-neon-high',
-        modelAccuracy: 'exact',
-        inputTokens: overrides.inputTokens !== undefined ? overrides.inputTokens : 2_000,
-        outputTokens: overrides.outputTokens !== undefined ? overrides.outputTokens : 400,
-        thinkingTokens: overrides.thinkingTokens !== undefined ? overrides.thinkingTokens : 100,
-        responseTokens: overrides.responseTokens !== undefined ? overrides.responseTokens : 300,
-        cacheReadTokens: overrides.cacheReadTokens !== undefined ? overrides.cacheReadTokens : 20_000,
-        cacheCreationTokens: overrides.cacheCreationTokens !== undefined ? overrides.cacheCreationTokens : 0,
-        apiProvider: overrides.apiProvider ?? 'API_PROVIDER_GOOGLE_GEMINI',
-        ttftSeconds: overrides.ttftSeconds !== undefined ? overrides.ttftSeconds : 0.9,
-        streamingSeconds: overrides.streamingSeconds !== undefined ? overrides.streamingSeconds : 2.0,
-        credits: overrides.credits !== undefined ? overrides.credits : 0,
-        creditType: '',
-        hasError: overrides.hasError ?? false,
-        errorMessage: overrides.errorMessage ?? '',
-        contextTokensUsed: overrides.contextTokensUsed ?? 22_000,
-        completionConfig: null,
-        systemPromptSnippet: '',
-        toolCount: 0,
-        toolNames: [],
-        promptSectionTitles: [],
-        promptSnippet: '',
-        promptSource: 'none',
-        messagePromptCount: 0,
-        messageMetadataKeys: [],
-        responseHeaderKeys: [],
-        userMessageAnchors: [],
-        aiSnippetsByStep: {},
-        retries: overrides.retries ?? 0,
-        stopReason: overrides.stopReason !== undefined ? overrides.stopReason : 'STOP_REASON_END_TURN',
-        retryTokensIn: 0,
-        retryTokensOut: 0,
-        retryCredits: 0,
-        retryErrors: [],
-        timeSinceLastInvocation: 0,
-        tokenBreakdownGroups: [],
-        createdAt: overrides.createdAt !== undefined ? overrides.createdAt : '2026-12-04T09:15:30.000Z',
-        latestStableMessageIndex: 0,
-        startStepIndex: overrides.startStepIndex ?? 0,
-        checkpointIndex: 0,
-        checkpointSummaries: [],
-        systemContextItems: [],
-        accountEmail: overrides.accountEmail !== undefined ? overrides.accountEmail : 'alice@corp.com',
-        ...(overrides.accountInferred !== undefined ? { accountInferred: overrides.accountInferred } : {}),
-        toolCallsByStep: overrides.toolCallsByStep ?? {},
-        toolCallCounts: {},
-        contextWindowCapacity: overrides.contextWindowCapacity ?? 512_000,
-        isRetry: false,
-        retryOf: '',
-        ttft: 900,
-        streamDuration: 2000,
-    };
+    return fixtureCall({
+        executionId: 'exec-default', stepIndices: [1],
+        model: 'MODEL_PLACEHOLDER_M532', modelDisplay: 'Gemini 4 Neon (High)', responseModel: 'gemini-4-neon-high',
+        inputTokens: 2_000, outputTokens: 400, thinkingTokens: 100, responseTokens: 300,
+        cacheReadTokens: 20_000, cacheCreationTokens: 0, apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+        ttftSeconds: 0.9, streamingSeconds: 2, credits: 0, creditType: '', contextTokensUsed: 22_000,
+        completionConfig: null, systemPromptSnippet: '', toolCount: 0, promptSectionTitles: [],
+        stopReason: 'STOP_REASON_END_TURN', tokenBreakdownGroups: [], contextWindowCapacity: 512_000,
+        createdAt: '2026-12-04T09:15:30.000Z', accountEmail: 'alice@corp.com',
+        ...overrides,
+    });
 }
 
 function makeLedgerRecordedCall(overrides: Partial<LedgerRecordedCall> & { callId: string }): LedgerRecordedCall {
@@ -232,6 +121,22 @@ function makeLedgerRecordedCall(overrides: Partial<LedgerRecordedCall> & { callI
     };
 }
 
+function ledgerWithCall(call: LedgerRecordedCall): DailyLedger {
+    const account = call.account!;
+    return DailyLedger.restore({
+        version: 1, dateKey: toLocalDateKey(new Date(call.createdAtMs)), settled: [],
+        accounts: {
+            [account]: {
+                accountEmail: account, totalCalls: 1, modelStats: {},
+                totalInputTokens: call.inputTokens, totalOutputTokens: call.outputTokens,
+                totalThinkingTokens: call.thinkingTokens, totalCacheRead: call.cacheReadTokens,
+                totalCacheCreation: call.cacheCreationTokens, totalCredits: call.credits,
+                totalEstimatedCost: call.estimatedCost, recordedCallIds: [call.callId], recordedCalls: [call],
+            },
+        },
+    });
+}
+
 function makeConversationData(id: string, calls: GMCallEntry[], lifetimeCalls?: number): GMConversationData {
     return {
         cascadeId: id,
@@ -252,10 +157,23 @@ function makeConversationData(id: string, calls: GMCallEntry[], lifetimeCalls?: 
 describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
     const tmpDirs: string[] = [];
 
-    function useLedgerDay() {
+    function quotaWriter(methods: Pick<DurableState,
+        'getQuotaCapState' | 'updateQuotaCapState' | 'updateQuotaCapStateWithReceipt' | 'flush'>): DurableState {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-quota-receipt-'));
+        tmpDirs.push(dir);
+        const writer = new DurableState(path.join(dir, 'state.json'));
+        onTestFinished(() => writer.dispose());
+        return Object.assign(writer, methods);
+    }
+
+    function useLedgerDay(): number {
+        // DailyLedger buckets by local date. Derive the calls and wall clock from
+        // one local morning so they cannot straddle midnight on UTC−10 or UTC+14.
+        const start = new Date(2026, 11, 4, 9).getTime();
         vi.useFakeTimers({ toFake: ['Date'] });
-        vi.setSystemTime(new Date('2026-12-04T10:00:00Z'));
+        vi.setSystemTime(start + 60_000);
         onTestFinished(() => { vi.useRealTimers(); });
+        return start;
     }
 
     function sealedCallFixture(root: string, name: string, blobs: Uint8Array[]): string {
@@ -584,7 +502,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
 
     describe('#6 (P1): Catalog-only M530 calls settle with Gemini & cross-host shared-pool merge canonicalizes', () => {
         it('expands picker-only Gemini modelIds in DailyLedger and canonicalizes shared-pool settled merges', () => {
-            useLedgerDay();
+            const t0 = useLedgerDay();
             const ledger = new DailyLedger(toLocalDateKey(), 'app');
             const m530Call = makeGMCall({
                 executionId: 'teamwork-m530',
@@ -592,7 +510,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 model: 'MODEL_PLACEHOLDER_M530',
                 modelDisplay: 'Gemini 4 Hydrogen Tiered (High)',
                 responseModel: 'gemini-4-hydrogen-tiered-high',
-                createdAt: '2026-12-04T09:00:00.000Z',
+                createdAt: new Date(t0).toISOString(),
                 accountEmail: 'alice@corp.com',
             });
             ledger.recordCallsDetailed([{
@@ -606,7 +524,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const pickerGeminiIds = ['MODEL_PLACEHOLDER_M16', 'MODEL_PLACEHOLDER_M18'];
             expect(ledger.hasActiveCallsForPool(pickerGeminiIds, 'alice@corp.com')).toBe(true);
 
-            const cutoffMs = Date.parse('2026-12-04T09:30:00.000Z');
+            const cutoffMs = t0 + 30 * 60_000;
             const settled = ledger.settleForQuotaReset(pickerGeminiIds, 'alice@corp.com', cutoffMs);
             expect(settled).not.toBeNull();
             expect(settled!.totalCalls).toBe(1);
@@ -859,7 +777,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#8c: GMTracker.restore clears post-baseline duplicate bare exec:<E> on baseline-straddling turns & Step #2 never steals skipped Step #1 legacy slot', () => {
-            useLedgerDay();
+            const t0 = useLedgerDay();
             // 1. Baseline-straddling turn in GMTracker.restore (baseline = 1, idx 0 pre-baseline & idx 1 post-baseline share exec:straddle)
             const baseState = new GMTracker().serialize();
             const restoredTracker = GMTracker.restore({
@@ -873,13 +791,13 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(restoredTracker._ledgerPositions.get('conv-straddle')).toBe(1);
 
             // 2. Step #2 with identical tokens & timestamp must NEVER claim Step #1's bare legacy slot when execStepOrdinal > 0
-            const ledger = new DailyLedger('2026-12-04', 'app');
+            const ledger = new DailyLedger(toLocalDateKey(), 'app');
             const step1 = makeGMCall({
                 executionId: 'equal-tok-turn',
                 stepIndices: [1],
                 inputTokens: 5_000,
                 outputTokens: 300,
-                createdAt: '2026-12-04T09:00:00.000Z',
+                createdAt: new Date(t0).toISOString(),
             });
             ledger.recordCallsDetailed([{
                 call: step1,
@@ -894,7 +812,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 stepIndices: [2],
                 inputTokens: 5_000,
                 outputTokens: 300,
-                createdAt: '2026-12-04T09:00:00.000Z',
+                createdAt: new Date(t0).toISOString(),
             });
             const step2Res = ledger.recordCallsDetailed([{
                 call: step2SameTokens,
@@ -1047,46 +965,21 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 calls: [],
             });
 
-            const gmSummary: GMSummary = {
-                conversations: [
-                    makeConversationData('conv-mixed', [
-                        makeGMCall({ executionId: 'ancient-undated', stepIndices: [1], createdAt: '', accountEmail: 'alice@corp.com' }),
-                        makeGMCall({ executionId: 'ancient-dated', stepIndices: [2], createdAt: new Date(cycleStartMs - 3600_000).toISOString(), accountEmail: 'alice@corp.com' }),
-                        makeGMCall({ executionId: 'in-cycle-dated-1', stepIndices: [3], createdAt: new Date(cycleStartMs + 10_000).toISOString(), accountEmail: 'alice@corp.com' }),
-                        makeGMCall({ executionId: 'in-cycle-sandwiched-undated', stepIndices: [4], createdAt: '', accountEmail: 'alice@corp.com' }),
-                        makeGMCall({ executionId: 'in-cycle-dated-2', stepIndices: [5], createdAt: new Date(cycleStartMs + 20_000).toISOString(), accountEmail: 'alice@corp.com' }),
-                    ]),
-                    makeConversationData('conv-standalone-undated', [
-                        makeGMCall({ executionId: 'unbounded-undated', stepIndices: [1], createdAt: '', accountEmail: 'alice@corp.com' }),
-                    ]),
-                    makeConversationData('conv-ownerless', [
-                        makeGMCall({ executionId: 'ownerless-call', stepIndices: [1], createdAt: new Date(cycleStartMs + 15_000).toISOString(), accountEmail: '' }),
-                    ]),
-                ],
-                totalCalls: 7,
-                totalInputTokens: 14_000,
-                totalOutputTokens: 2_800,
-                totalThinkingTokens: 700,
-                totalResponseTokens: 2_100,
-                totalCacheRead: 0,
-                totalCacheCreation: 0,
-                totalCredits: 0,
-                modelBreakdown: {},
-                fetchedAt: cycleStartMs + 30_000,
-                totalSteps: 14,
-                totalCoveredSteps: 7,
-                overallCoverage: 1,
-                totalRetries: 0,
-                totalRetryTokens: 0,
-                totalRetryCredits: 0,
-                retryBreakdown: {},
-                toolUsage: {},
-                promptSectionTitles: [],
-                contextGrowth: [],
-                recentErrors: [],
-                uniqueErrors: [],
-                subagentSpawns: 0,
-            };
+            const gmSummary = buildSummaryFromConversations([
+                makeConversationData('conv-mixed', [
+                    makeGMCall({ executionId: 'ancient-undated', stepIndices: [1], createdAt: '', accountEmail: 'alice@corp.com' }),
+                    makeGMCall({ executionId: 'ancient-dated', stepIndices: [2], createdAt: new Date(cycleStartMs - 3600_000).toISOString(), accountEmail: 'alice@corp.com' }),
+                    makeGMCall({ executionId: 'in-cycle-dated-1', stepIndices: [3], createdAt: new Date(cycleStartMs + 10_000).toISOString(), accountEmail: 'alice@corp.com' }),
+                    makeGMCall({ executionId: 'in-cycle-sandwiched-undated', stepIndices: [4], createdAt: '', accountEmail: 'alice@corp.com' }),
+                    makeGMCall({ executionId: 'in-cycle-dated-2', stepIndices: [5], createdAt: new Date(cycleStartMs + 20_000).toISOString(), accountEmail: 'alice@corp.com' }),
+                ]),
+                makeConversationData('conv-standalone-undated', [
+                    makeGMCall({ executionId: 'unbounded-undated', stepIndices: [1], createdAt: '', accountEmail: 'alice@corp.com' }),
+                ]),
+                makeConversationData('conv-ownerless', [
+                    makeGMCall({ executionId: 'ownerless-call', stepIndices: [1], createdAt: new Date(cycleStartMs + 15_000).toISOString(), accountEmail: '' }),
+                ]),
+            ], new Date(cycleStartMs + 30_000).toISOString());
 
             const mutableIndexDuplicate = makeLedgerRecordedCall({
                 callId: 'conv-mixed:0|exec%3Ain-cycle-dated-1%7Cstep%3A3',
@@ -1111,23 +1004,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                         }],
                     }],
                 }),
-                dailyLedger: {
-                    active: [{
-                        accountEmail: 'alice@corp.com',
-                        totalCalls: 1,
-                        totalInputTokens: 2_000,
-                        totalOutputTokens: 400,
-                        totalThinkingTokens: 100,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: 2.0,
-                        modelStats: {},
-                        recordedCallIds: [mutableIndexDuplicate.callId],
-                        recordedCalls: [mutableIndexDuplicate],
-                    }],
-                    settled: [],
-                },
+                dailyLedger: ledgerWithCall(mutableIndexDuplicate),
                 gmSummary,
                 nowMs: cycleStartMs + 30_000,
             });
@@ -1250,21 +1127,12 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                         }],
                     }],
                 }),
-                gmSummary: {
-                    conversations: [makeConversationData('c-gap', [
-                        makeGMCall({
-                            executionId: 'gap-call',
-                            stepIndices: [1],
-                            createdAt: new Date(afterGapMs - 5_000).toISOString(),
-                            accountEmail: 'alice@corp.com',
-                        }),
-                    ])],
-                    totalCalls: 1, totalInputTokens: 2000, totalOutputTokens: 400, totalThinkingTokens: 100,
-                    totalResponseTokens: 300, totalCacheRead: 0, totalCacheCreation: 0, totalCredits: 0,
-                    modelBreakdown: {}, fetchedAt: afterGapMs, totalSteps: 2, totalCoveredSteps: 1, overallCoverage: 1,
-                    totalRetries: 0, totalRetryTokens: 0, totalRetryCredits: 0, retryBreakdown: {}, toolUsage: {},
-                    promptSectionTitles: [], contextGrowth: [], recentErrors: [], uniqueErrors: [], subagentSpawns: 0,
-                },
+                gmSummary: buildSummaryFromConversations([
+                    makeConversationData('c-gap', [makeGMCall({
+                        executionId: 'gap-call', stepIndices: [1],
+                        createdAt: new Date(afterGapMs - 5_000).toISOString(), accountEmail: 'alice@corp.com',
+                    })]),
+                ], new Date(afterGapMs).toISOString()),
                 nowMs: afterGapMs,
             });
             expect(coordinator.persistIfDirty(durable)).toBe(true);
@@ -1283,14 +1151,14 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             fs.mkdirSync(brainDir, { recursive: true });
 
             const tsSec = Math.floor(new Date(2026, 11, 4, 11, 0, 0).getTime() / 1000);
-            const steplessDb0 = buildGenMetadataBlob({
+            const steplessDb0 = buildLegacyGenMetadataBlob({
                 executionId: 'stepless-db-turn',
                 stepIndices: [],
                 inputTokens: 1_000,
                 outputTokens: 100,
                 createdAtSec: tsSec,
             });
-            const steplessDb1 = buildGenMetadataBlob({
+            const steplessDb1 = buildLegacyGenMetadataBlob({
                 executionId: 'stepless-db-turn',
                 stepIndices: [],
                 inputTokens: 2_000,
@@ -1300,7 +1168,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(decodeCliGenMetadataBlob(steplessDb0, 'sess-13', 0, 0)?.dedupKey).toBe('exec:stepless-db-turn|row:0');
             expect(decodeCliGenMetadataBlob(steplessDb1, 'sess-13', 1, 0)?.dedupKey).toBe('exec:stepless-db-turn|row:1');
 
-            const mixedDbStep1 = buildGenMetadataBlob({
+            const mixedDbStep1 = buildLegacyGenMetadataBlob({
                 executionId: 'mixed-turn',
                 stepIndices: [1],
                 inputTokens: 3_000,
@@ -1400,23 +1268,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     ...standaloneConfig,
                     quotaInfo: { remainingFraction: 0.65, resetTime: resetIso },
                 }],
-                dailyLedger: {
-                    active: [{
-                        accountEmail: 'alice@corp.com',
-                        totalCalls: 1,
-                        totalInputTokens: 2000,
-                        totalOutputTokens: 400,
-                        totalThinkingTokens: 0,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: 2.5,
-                        modelStats: {},
-                        recordedCallIds: [standaloneCall.callId],
-                        recordedCalls: [standaloneCall],
-                    }],
-                    settled: [],
-                },
+                dailyLedger: ledgerWithCall(standaloneCall),
                 nowMs: t0 + 10_000,
             });
 
@@ -2401,14 +2253,14 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const iso = new Date(sec * 1000).toISOString();
 
             // Session s1: .db has stepless exec-A (100/50) + stepless exec-E1 (200/80)
-            const blobA = buildGenMetadataBlob({
+            const blobA = buildLegacyGenMetadataBlob({
                 executionId: 'exec-A',
                 stepIndices: [],
                 inputTokens: 100,
                 outputTokens: 50,
                 createdAtSec: sec,
             });
-            const blobE1 = buildGenMetadataBlob({
+            const blobE1 = buildLegacyGenMetadataBlob({
                 executionId: 'exec-E1',
                 stepIndices: [],
                 inputTokens: 200,
@@ -2471,7 +2323,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     costUsd: 25,
                     isPriced: true,
                     timestampMs: t0 + 5_000,
-                    modelKey: 'secret-corp-model-baseline',
+                    model: 'secret-corp-model-baseline',
                     inputTokens: 10_000,
                     outputTokens: 5_000,
                 }],
@@ -2508,35 +2360,18 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     groups: [{
                         pool: 'gemini',
                         displayName: 'Gemini Models',
-                        fiveHour: { bucketId: 'g-5h', remainingFraction: 0.60, resetTime: r2, resetAt: null },
-                        weekly: null,
+                        fiveHour: { bucketId: 'g-5h', displayName: '5h', window: '5h', remainingFraction: 0.60, resetTime: r2, resetAt: null },
                         buckets: [],
                     }],
                 },
-                cliInfo: {
-                    available: true,
-                    source: 'agy_cli',
-                    accountVerified: false,
-                    accountScope: 'unverified_cli',
-                    lastFetchedAt: new Date(t0 + 70_000).toISOString(),
-                    status: 'ok',
-                    manualCooldownRemainingMs: 0,
+                agyUsageCliStatus: {
+                    source: 'manual', accountVerified: false, lastStatus: 'ok', lastSuccessAtMs: t0 + 70_000,
+                    statusText: 'CLI ok for secret-user@corp.internal',
                     isolatedQuotaText: 'Quota for secret-user@corp.internal on secret-corp-model-subject: 60%',
                 },
             });
             rawUi.pools.gemini.label = 'Pool secret-corp-model-subject';
-            rawUi.agyUsageCliStatus = {
-                available: true,
-                source: 'agy_cli',
-                accountVerified: false,
-                accountScope: 'unverified_cli',
-                lastFetchedAt: new Date(t0 + 70_000).toISOString(),
-                status: 'ok',
-                manualCooldownRemainingMs: 0,
-                lastError: null,
-                statusText: 'CLI ok for secret-user@corp.internal',
-                isolatedQuotaText: 'Quota for secret-user@corp.internal on secret-corp-model-subject: 60%',
-            };
+            expect(rawUi.agyUsageCliStatus?.isolatedQuotaText).toContain('secret-user@corp.internal');
             expect(rawUi.pools.gemini.fiveHour.projection.comparison.baselineDominantModel).toBe('secret-corp-model-baseline');
             expect(rawUi.pools.gemini.fiveHour.projection.comparison.subjectDominantModel).toBe('secret-corp-model-subject');
 
@@ -2556,8 +2391,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#R3.6a, #R3.6b & #R3.6c: skips accountInferred LedgerRecordedCalls, defers RUNNING streaming GM calls, and supports injected GMTracker clock + live post-switch manifestMember turns', async () => {
-            useLedgerDay();
-            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            const t0 = useLedgerDay();
             const dateKey = toLocalDateKey(new Date(t0));
             const ledger = new DailyLedger(dateKey);
 
@@ -2571,7 +2405,6 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                         executionId: 'inf-1',
                         stepIndices: [1],
                         model: 'MODEL_PLACEHOLDER_M37',
-                        estimatedCost: 5.0,
                         accountEmail: 'alice@corp.com',
                         accountInferred: true,
                         createdAt: new Date(t0 + 1_000).toISOString(),
@@ -2585,7 +2418,6 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                         executionId: 'ver-1',
                         stepIndices: [1],
                         model: 'MODEL_PLACEHOLDER_M37',
-                        estimatedCost: 2.0,
                         accountEmail: 'alice@corp.com',
                         createdAt: new Date(t0 + 2_000).toISOString(),
                     }),
@@ -2614,28 +2446,14 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                         thinkingTokens: 0,
                         streamingSeconds: 0,
                         stopReason: '',
-                        estimatedCost: 0.50,
                         accountEmail: 'alice@corp.com',
                         createdAt: new Date(t0 + 6_000).toISOString(),
                     }),
                 ]),
                 isRunning: true,
             };
-            const gmSummary: GMSummary = {
-                conversations: [runningConv],
-                totalCalls: 1,
-                totalSteps: 1,
-                totalInputTokens: 1_000,
-                totalOutputTokens: 15,
-                totalThinkingTokens: 0,
-                totalCacheRead: 0,
-                totalCacheCreation: 0,
-                totalCredits: 0,
-                modelBreakdown: {},
-                fetchedAt: new Date(t0 + 6_500).toISOString(),
-                coveredSteps: 1,
-                coverageRate: 1,
-            };
+            const gmSummary = buildSummaryFromConversations([runningConv], new Date(t0 + 6_500).toISOString());
+            expect(gmSummary?.conversations[0].isRunning).toBe(true);
 
             const callsMap = collectPoolCallsForQuotaCap({
                 accountEmail: 'alice@corp.com',
@@ -2644,7 +2462,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     settled: restoredLedger.serialize().settled ?? [],
                 },
                 gmSummary,
-                activeCycleStartedAtByPool: new Map([['gemini', t0]]),
+                activeCycleStartedAtByPool: { gemini: t0 },
                 nowMs: t0 + 7_000,
             });
             const collected = callsMap.get('gemini') ?? [];
@@ -2942,7 +2760,6 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     stepIndices: [1],
                     inputTokens: 1_000,
                     outputTokens: 100,
-                    estimatedCost: 0.05,
                     accountEmail: 'alice@corp.com',
                     createdAt: new Date(t0 + 2_000).toISOString(),
                 }),
@@ -3120,15 +2937,15 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const premSnap = coord.estimator.getPinSnapshot(keyPrem);
             coord.estimator.pinBaseline(keyPrem, { impliedCapUsd: 100, resetEpoch: Date.parse(r1), label: 'PremPinShouldRollback' });
 
-            const failingDs = {
+            const failingDs = quotaWriter({
                 getQuotaCapState: () => coord.estimator.serialize(),
-                updateQuotaCapState: async (s: unknown) => normalizePersistedState(s),
-                updateQuotaCapStateWithReceipt: async (s: unknown) => ({
+                updateQuotaCapState: async s => normalizePersistedState(s),
+                updateQuotaCapStateWithReceipt: async s => ({
                     state: normalizePersistedState(s),
                     receipt: { committed: false, revision: 1, pendingRevision: 2, status: 'failed' as const, retryScheduled: false },
                 }),
                 flush: async () => ({ committed: false, revision: 1, pendingRevision: 2, status: 'failed' as const, retryScheduled: false }),
-            } as unknown as DurableState;
+            });
 
             const failedReceipt = await coord.persistAndFlush(failingDs, premSnap);
             expect(failedReceipt.committed).toBe(false);
@@ -3379,8 +3196,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#R3.19: preserves dominant.unpriced at $0, upgrades unknown surface & settled timing telemetry, protects unhydrated GM stubs, and reserves exact CliUsageScanner JSONL matches in Pass 1', async () => {
-            useLedgerDay();
-            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            const t0 = useLedgerDay();
             const dateKey = toLocalDateKey(new Date(t0));
 
             // 1. `chooseRicherRecordedCall` preserves `dominant.unpriced === true` at $0 in both merge directions
@@ -3514,7 +3330,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             fs.mkdirSync(path.join(cliDir, 'sessions'), { recursive: true });
             const sec = Math.floor(t0 / 1000);
             const iso = new Date(sec * 1000).toISOString();
-            const blobStep2 = buildGenMetadataBlob({
+            const blobStep2 = buildLegacyGenMetadataBlob({
                 executionId: 'exec-pass1',
                 stepIndices: [2],
                 inputTokens: 100,
@@ -3851,7 +3667,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const collected = collectPoolCallsForQuotaCap({
                 accountEmail: 'bob@corp.com',
                 gmSummary: summary,
-                activeCycleStartedAtByPool: new Map([['gemini', t0 + 20_000]]),
+                activeCycleStartedAtByPool: { gemini: t0 + 20_000 },
                 nowMs: t0 + 30_000,
             }).get('gemini') ?? [];
             expect(collected).toHaveLength(1);
@@ -3859,8 +3675,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#53.5 & #53.11: DailyLedger.restore active execStepOrdinal > 0 never suppresses ID-only settled Call #1, and single-call surface upgrade initializes surfaceBreakdown on multi-call buckets', () => {
-            useLedgerDay();
-            const t0 = Date.parse('2026-12-04T10:00:00.000Z');
+            const t0 = useLedgerDay();
             const dateKey = toLocalDateKey(new Date(t0));
 
             // 1. #53.5: ID-only settled bare `c1|exec%3Asplit` (Call #1) + active `c1|exec%3Asplit%7Cstep%3A5` (`execStepOrdinal: 1`, Call #2)
@@ -3973,15 +3788,15 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 resetEpoch: r1,
                 label: 'PeerPremPin',
             };
-            const dsPartialFlush = {
+            const dsPartialFlush = quotaWriter({
                 getQuotaCapState: () => mergedWithPeer,
-                updateQuotaCapState: async (s: unknown) => normalizePersistedState(s),
+                updateQuotaCapState: async s => normalizePersistedState(s),
                 updateQuotaCapStateWithReceipt: async () => ({
                     state: mergedWithPeer,
                     receipt: { committed: true, revision: 1, pendingRevision: 2, status: 'committed' as const, retryScheduled: false },
                 }),
                 flush: async () => ({ committed: false, revision: 1, pendingRevision: 2, status: 'failed' as const, retryScheduled: false }),
-            } as unknown as DurableState;
+            });
 
             const rec1 = await coord1.persistAndFlush(dsPartialFlush, { seriesKey: 'alice@corp.com|gemini|5h', prevPin: null });
             expect(rec1.committed).toBe(true);
@@ -3992,10 +3807,10 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const coord2 = new QuotaCapStateCoordinator();
             const snapGem = coord2.estimator.getPinSnapshot(keyGem);
             coord2.estimator.pinBaseline(keyGem, { impliedCapUsd: 100, resetEpoch: r1, label: 'ShouldRollback' });
-            let rolledBackArg: unknown = null;
-            const dsLivePeerBase = {
+            let rolledBackArg: Parameters<DurableState['updateQuotaCapState']>[0] | null = null;
+            const dsLivePeerBase = quotaWriter({
                 getQuotaCapState: () => mergedWithPeer,
-                updateQuotaCapState: async (s: unknown) => {
+                updateQuotaCapState: async s => {
                     rolledBackArg = s;
                     return normalizePersistedState(s);
                 },
@@ -4004,7 +3819,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     receipt: { committed: false, revision: 0, pendingRevision: 1, status: 'failed' as const, retryScheduled: false },
                 }),
                 flush: async () => ({ committed: false, revision: 0, pendingRevision: 1, status: 'failed' as const, retryScheduled: false }),
-            } as unknown as DurableState;
+            });
 
             const rec2 = await coord2.persistAndFlush(dsLivePeerBase, snapGem);
             expect(rec2.committed).toBe(false);
@@ -4021,7 +3836,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             fs.mkdirSync(path.join(cliDir, 'sessions'), { recursive: true });
             const sec = Math.floor(t0 / 1000);
             const iso = new Date(sec * 1000).toISOString();
-            const blobStep2 = buildGenMetadataBlob({
+            const blobStep2 = buildLegacyGenMetadataBlob({
                 executionId: 'exec-buf',
                 stepIndices: [2],
                 inputTokens: 100,
@@ -4114,7 +3929,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             const collected = collectPoolCallsForQuotaCap({
                 accountEmail: 'bob@corp.com',
                 gmSummary: summary2,
-                activeCycleStartedAtByPool: new Map([['gemini', t0 + 15_000]]),
+                activeCycleStartedAtByPool: { gemini: t0 + 15_000 },
                 nowMs: t0 + 30_000,
             }).get('gemini') ?? [];
             expect(collected).toHaveLength(1);

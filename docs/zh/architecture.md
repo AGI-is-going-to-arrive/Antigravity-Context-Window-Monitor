@@ -1,51 +1,50 @@
-# Antigravity 监控插件架构（v2.0.0）
+# 架构与本地存储
 
-[English](../architecture.md) · [中文首页](../../readme_CN.md)
+[English](../architecture.md) · [安装](../../AGENTS.md#中文) · [指标](telemetry-and-pricing.md) · [验证](../qa/verification.md)
 
-Antigravity App 通过原生 Sidecar（`AUX_PANE` `/` 与 `SIDEBAR` `/full`）加载插件，Antigravity IDE 通过 VSIX 加载扩展，可选的 `agy` 命令行状态栏（`agy-statusline.mjs`）从当前终端会话的标准输入只读解析数据。三端共享同一套零外部 npm 运行时依赖的 TypeScript 核心架构。
+## 从宿主到面板
 
-## 1. 纯共享核心模块（`src/core/*`）
+| 宿主 | 入口 | 职责 |
+| --- | --- | --- |
+| App Sidecar | [main.mjs](../../app-plugin/sidecars/context_monitor/main.mjs)、[服务端](../../src/app/sidecar-server.ts)、[运行时](../../src/app/sidecar-runtime.ts) | 按宿主窗口绑定面板。`/` 提供 `AUX_PANE` 窄面板，`/full` 提供 `SIDEBAR` 宽面板。 |
+| IDE 扩展 | [激活入口](../../src/extension.ts)、[面板](../../src/webview-panel.ts)、[状态栏](../../src/statusbar.ts) | 跟踪该窗口的焦点，渲染 Webview，更新原生状态栏。 |
+| CLI | [状态行](../../src/cli/agy-statusline-entry.ts)、[用量扫描](../../src/cli-usage-scanner.ts) | 可选状态行只读取当前标准输入。监控器可另行扫描本地 CLI 记录，计入每日账本。 |
 
-`src/core/` 下的所有模块均保持**零 `vscode` 运行时导入**与**零外部 npm 运行时依赖**：
+[后端发现](../../src/discovery.ts)定位本机语言服务。[RPC 客户端](../../src/rpc-client.ts)和[轮询协调器](../../src/core/poll-coordinator.ts)减少多个进程对同一后端的重复请求。暂停一个面板后，其他面板、后台协调和健康检查仍可继续运行。
 
-| 模块 | 职责 |
+监控器区分宿主当前焦点、固定的主会话和正在查看的成员。[上下文读数](../../src/core/context-display.ts)属于选定对象与窗口。切换对象时应使旧读数失效。[请求历史](../../src/core/request-history.ts)和[每日账本](../../src/daily-ledger.ts)按各自的数据来源汇总。
+
+两端共用[面板渲染](../../src/webview-document.ts)、[浏览器端源码](../../src/client/browser)和[标签路由](../../src/core/tab-routes.ts)。旧链接 `gm`、`calendar` 和 `models` 分别进入请求、用量与费用、配额。修改浏览器端源码后运行 `npm run build:bundles` 更新生成文件。发布包运行时无需额外 npm 包。
+
+## 数据与权限
+
+- [显示策略](../../src/core/display-identity.ts)取决于面板绑定和授权。已绑定的本机面板默认隐藏账号与完整路径，可以显示清理后的标题和项目短名。盾牌可将名称替换为别名，独立网页始终使用严格模式。显示设置不会改变已导出的文件。
+- 监控器从本机读取遥测。[更新模块](../../src/app/plugin-updater.ts)可向 GitHub 查询版本和下载安装包。[可选 CDP 悬浮层](cdp-overlays.md)连接本机调试端口，其他本机程序也可能访问该端口。两个 App 面板均无需 CDP。
+- [全局规则编辑器](../../src/global-rules.ts)可以修改选定的用户规则文件。先核对路径并备份，遇到并发修改请重新加载。仓库中的 `AGENTS.md` 在此编辑器中只读。不得覆写宿主的 `config.json` 启用插件。
+
+<a id="backup"></a>
+
+## 存储、升级与回退
+
+[DurableState](../../src/durable-state.ts) 的默认目录如下。若设置了 `ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH`，实际使用的是该变量指定的**文件**路径，自定义文件名也可能改变配套分片目录名。复制前先在两端核实位置。
+
+| 系统 | 监控器默认数据目录 |
 | --- | --- |
-| `src/core/context-display.ts` | 构建深度冻结的 `PublishedMonitorObservation`（`512K ↔ 1M`、`200K 长上下文参考线`、四维加权健康度 `0.30/0.20/0.25/0.25`、`~N 轮` 剩余空间），同源投影至概览、原生 HUD、CDP 顶栏、CDP 输入框双环与 IDE 状态栏。 |
-| `src/core/transcript-scanner.ts` | 可恢复 `16 MiB`/拍 UTF-8 `StringDecoder` 流式 JSONL 扫描器（`20 MB` 超长行词法恢复、`256 KiB` 头部 + `15.75 MiB` 尾部快速窗口与全量回填、`realpathSync` 边界保护、`10 * post <= 7 * pre` 完整压缩判定、`O(n)` 分支回退切分与 `computeInheritedCallFingerprintCounts` 分支继承前缀指纹）。 |
-| `src/core/static-context-sizer.ts` | 按规范化 `slug` 优先、`realpathSync` `(dev, ino)` 次之对静态技能前言去重计量，避免与 `tool_results` 中的 `SKILL.md` 正文重复统计。 |
-| `src/core/context-anatomy.ts`、`context-tuning.ts` | 零 `NaN` 的 `7+1` 最大余额上下文分区融合、双层 `share^0.35` 树图（Squarified Treemap）布局、精确 `400` 格华夫图（`allocateWaffle400`）与 `0.45..0.92 × compactionLimit` 压缩线锚定瘦身模拟器。 |
-| `src/core/ctxtext-inspector.ts` | `TOS-06b` 上下文条目检查器：校验已绑定会话与 `realpathSync` 路径边界，在分页前通过 `>= 512 B` 滑动窗口执行 18 类流式密钥脱敏，输出 6 字段 `mcp_config.json` 结构化摘要，支持 `<= 20,000` 字素安全分页与 `<= 256 KiB` 纯内存瞬态图片预览（`Cache-Control: no-store`）。 |
-| `src/core/empirical-cache.ts` | 32 态实证提示词缓存引擎，支持 `2026-10-07` Claude Opus/Sonnet 5.5 分期 `cacheWrite5m`/`1h`（`$5/$8` 与 `$2.50/$4`）、复用率/留存率/净节省率解耦（`净缓存写入 +X%`）及 Gemini 4 `<1h / 1–2h / 2–6h / >=6h` 与 Claude `~5m` / `1h@2,700s` 温区。 |
-| `src/core/quota-cap-estimator.ts`、`quota-cap-runtime.ts` | 双口径（`actual_api_1x` ↔ `pool_baseline_weighted`，`w_Carbon=3`、`w_Argon=3`、`w_Neon=1`、`w_Hydrogen=1`、`7d = 4.0× 5h`）被动 5 小时/每周配额估值器，带浮点容差 `L1 >= 0.15 - 1e-9` 结构变化提示、`60m` 周窗口宽限、固定基线与无损三方合并。 |
-| `src/core/quota-curve.ts` | `'5h' \| '7d' \| 'custom'` 四段序列键、含 `reset_time_unknown` 的 7 态严格序 OLS 耗尽预测、`±5%` 步速死区与 `#quotaBurnSvg` 三轴消耗曲线生成。 |
-| `src/core/sharded-json-store.ts`、`v2-state-projection.ts`、`v2-schemas.ts` | 代际分片存储 `telemetry-v2/`（脏分片 `<shard>.g<gen>.json`、`manifest.g<gen>.json`、`manifest.prev.json`、双高水位回执、`>= 2` 次检查点 / `>= 60s` GC 宽限、`v1-rollback.json.gz`）、无损 `v1.18.4 -> v2.0.0` 迁移与 `acct-<hmac>` 零明文邮箱落盘。 |
-| `src/core/sqlite-readonly.ts` | 跨平台（`darwin`/`linux`/`win32`）三级只读 SQLite 门禁：一级在线 WAL 只读（`readOnly: true`、`query_only=ON`、`trusted_schema=OFF`、`cell_size_check=ON`、`busy_timeout=250`），二/三级在 `<appSupportDir>/ephemeral-sqlite-tmp/<uuid>`（位于 `telemetry-v2/` 之外）建立 `0o700` 无 WAL 私有快照（`finally` 同步删除、启动清理 `>60s` 孤儿副本、未恢复 WAL 自动 `degraded_fallback`）。 |
-| `src/core/swarm-registry.ts`、`swarm-member-inventory.ts`、`topology-fusion.ts` | 只读白名单 `members.json` / `swarm.json` 注册表（单文件 `<= 512 KB`）、五源纯元数据 DAG 拓扑融合（SQL 零 `title` 读取、16 层防环、`topology-edges.json` 保留已终止 `killed` 成员）与公平预算调度器 `SwarmPollScheduler`。 |
-| `src/core/poll-coordinator.ts`、`runtime-instance.ts` | 零子进程跨进程轮询租约 `shared-rpc-lease.json`（基于已认证 `(pid, port, useTls, sha256(csrfToken))` HMAC + `process.kill(pid, 0)`，覆盖 `GetUserStatus` `45s`、`RetrieveUserQuotaSummary` `45s`、`JetboxSubscribeToState` `45s`、`GetMendelFlags` `60s`、`GetAvailableModels` `5m` 与 `agy usage` `5m`）、`401/403` 流式熔断与 `<= 4.5s` 套接字归属校验。 |
-| `src/core/svg-print-patterns.ts`、`statusbar-svg.ts`、`tab-routes.ts` | 12 种不透明 `acm-pat-*` 色盲安全矢量 `<pattern>`（图形对比度 `>= 3.00:1`）、8 态十六进制预解析 Base64 状态栏悬停 SVG（`2,400 / 3,200 / 5,200` 三级原子上限）与覆盖 7 主标签 + `about` 的 `186` 种深链路由解析器。 |
-| `src/core/privacy-mask.ts`、`currency.ts`、`agy-usage-cli.ts`、`model-catalog-sync.ts`、`pricing-validation.ts`、`cdp-launcher-core.ts`、`release-security.ts`、`external-url.ts`、`version.ts` | 浏览器/Node 通用隐私脱敏、10 币种契约（含 `CAD`）、`agy usage --json` 调用器、零日模型与 Nano Banana 3（`M470`）目录同步、自定义单价校验、三平台持久化启动器、HTTPS `443` GitHub `SHA256SUMS.txt` 供应链校验、外部链接白名单与统一版本解析。 |
+| macOS | `~/Library/Application Support/Antigravity Context Monitor/` |
+| Windows | `%APPDATA%\Antigravity Context Monitor\` |
+| Ubuntu / Linux | `$XDG_STATE_HOME/antigravity-context-monitor/`，未指定有效目录时用 `~/.local/state/antigravity-context-monitor/` |
 
-## 2. 统一冻结观测（`PublishedMonitorObservation`）与模型目录同步
+1. **升级前保存工作，保留旧包。** 备份期间避免 App 和 IDE 同时写入监控器状态。必要时停用两端插件，或使用同一时点的文件系统快照。仅暂停一个面板无法阻止其他写入。切勿强制退出宿主。
+2. **成套备份。** 同时保留 `state-v1.json` 和已有的完整 `telemetry-v2/` 目录，包括 `installation.key`、清单、提交记录及各代分片。副本应私下保存在插件目录之外。标识符经过哈希处理，文件内容仍可能含有敏感信息。请勿将密钥或状态文件发到 issue。
+3. **升级后再恢复使用。** 按[安装指引](../../AGENTS.md#中文)为两端安装兼容版本，核对运行构建、设置、近期请求和历史合计。校验失败时保留备份和现场。
+4. **需要降级时**，先另存新版状态。在两端均停止写入时，配套恢复旧包和升级前的完整状态。早期构建可能无法读取新增分片。恢复后将看不到备份时点之后的变更。不要手工拼接不同代次的分片，也不要让旧版直接打开新数据。切勿为修复监控器历史而删除宿主数据库。
 
-每轮采集发布唯一冻结的 `PublishedMonitorObservation`，包含窗口作用域、实测模型、`512K ↔ 1M` 双上限（含 `200K 长上下文参考线` 与压缩线）、`~N 轮` 剩余空间、四维健康度、解码/端到端速度（中文通俗 `词元/秒` ↔ 术语 `tok/s`）、实证缓存读数与 10 币种会话费用。App Sidecar 与 IDE 统一通过 `applyModelCatalogSync` 同步实时模型目录，原生注册新一代主力图片生成模型 **Nano Banana 3**（`MODEL_PLACEHOLDER_M470` / `gemini-nano-banana-3`，`131,072` 上下文 / `65,536` 最大输出，`flags = 'I'`，独立 `image:MODEL_PLACEHOLDER_M470` 配额池，排序优先于并存的 `M21` `gemini-3.1-flash-image`）以及 Gemini 4 全系与 Claude 5.5 分期缓存写入费率。[遥测与计价](telemetry-and-pricing.md)
+### 哪些情况仍会写盘
 
-## 3. 窗口焦点、三字段根锁定与 16 层分支去重会话树
+[v2 存储转换](../../src/core/v2-state-projection.ts)将控制文件和历史分开。大型工作区快照和配额账本各自保存为分片，更新时间戳或预测时可以复用原有内容。[存储模块](../../src/core/sharded-json-store.ts)写入变化的分片并提交配套元数据。`manifest.prev.json` 和 `v1-rollback.json.gz` 可辅助故障恢复，不能替代完整备份。首次迁移可能产生较多写入。
 
-跨端偏好通过 `state-v1.json` 共享，每个窗口独立维护 `{ observedHostFocus, lockedRootId, inspectedMemberId }`：
-1. **主会话绝对锁定：** 开启锁定后，后台成员活动、空白新对话和短暂缺失均不会抢占焦点；查看子成员时仅设置 `inspectedMemberId`，点击**返回主会话**即刻恢复原根会话。
-2. **16 层分支前缀去重（`汇总 ↔ 自身`）：** `topology-fusion.ts` 与 `webview-chat-history-tab.ts` 支持最多 16 层防环遍历，利用 `inheritedCallFingerprintCounts` 扣除 fork 子成员继承的历史前缀调用，确保 `汇总` 费用每笔调用仅计一次，同时行内上下文 `%` 严格反映单窗口实时水位并保留已终止（`killed`）成员记录。
+重复的相同读数无需重新保存。账号快照仅时间戳变化且在 30 分钟窗口内时，可并入后续保存。新调用、配额或账号变化仍可能触发提交。这减少了 [#94](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/94) 报告的空闲重写。
 
-## 4. 7 主标签 + 3 常驻抽屉、SANROKstudio 8 态视觉与 5 大常驻表面
+针对 [#95](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/95)，[SQLite 读取模块](../../src/core/sqlite-readonly.ts)对满足条件的活动数据库及已有的预写日志（`-wal`）、共享内存（`-shm`）直接只读查询，避免反复复制活动数据库和预写日志。没有 WAL 的稳定数据库仍可能使用短期私有快照。数据库较多时，启动后可能需要多轮扫描，后续可复用未变文件的读取结果。macOS 上，同一磁盘卷内符合条件的大型独立数据库会优先尝试写时复制克隆。无法使用克隆时，私有快照仍可能需要完整复制。来源不安全、正忙、运行时不支持或超出预算时，可能只能看到部分数据或上次的读数。请保留 SQLite 配套文件，稍后重试。
 
-- **7 主标签 + 3 常驻非模态抽屉：** `src/webview-document.ts` 统一渲染 **1. 概览 · 2. 请求 · 3. 会话 · 4. 上下文 · 5. 用量与费用 · 6. 配额 · 7. 设置** + 顶栏 **`ⓘ 关于`** 及 `<aside id="acmPersistentDrawerRoot">`（抽屉 1：守恒五段请求瀑布流；抽屉 2：`Turn k / N` 逐轮轨迹；抽屉 3：`ctxtext` 预脱敏原文/媒体检查）。`webview-main.ts` 执行 4 秒键值增量 DOM 刷新，保留中文输入法组词、焦点、虚拟表滚动锚点（`requests-virtualizer.ts`）、未保存草稿与打开的抽屉（`drawer-shell.ts`），并无缝兼容全部 18 个 v1 历史深链别名。
-- **SANROKstudio 8 态设计系统：** 主题和配色独立。没有已保存的偏好时，App 和 IDE 默认使用浅色主题和 **02 白底彩色**。[配色解析器](../../src/core/palette-resolver.ts)为浅色、深色、宣纸和松烟提供色值，高对比度优先。保留 12 种不透明 SVG 纹理、明暗瞬切和通俗／术语双语词表。
-- **5 大常驻表面（A1–A5）：** A1 可选 App 顶栏有配额、上下文、速度、费用／累计和协作五个标签，跳转成员时校验 `handleGen`（`409 StaleMemberHandle`）。A2 可选输入框双环有 `26/28/30/32px` 四档，内环显示上下文，外环显示剩余比例最低窗口的已用量，不随 A1 所选窗口和方向变化。A3 IDE 状态栏 + 8 态 Base64 SVG 悬停卡（`2,400 / 3,200 / 5,200` 三级原子上限 + 7 标签跳转底栏）；A4 零 CDP 的 6 胶囊 `#nativeHudHost` 原生状态条；A5 纯 stdin `agy-statusline.mjs`（支持 `--show-cache`、`--quota-mode`、`--lang`、`--privacy-mask`、OSC-8 剥离与双列字素宽度）。[可选 CDP 悬浮层](cdp-overlays.md)
-- **A1/A2 共享载荷：** [序列化器](../../src/app/cdp-injector.ts)将每个窗口的 UTF-8 整包限制为最多 1,842 字节。多成员会话超长时，优先保留观测对象、数据版本、模型、上下文、速度、首字延迟、缓存、用量、费用和配额，先裁剪成员与配额池明细。活跃人数和总人数取完整摘要，不从可见列表推算；未知数值保留为未知。紧急回退 `compactFallback` 不超过 640 字节。
-
-## 5. 独立浏览器包、零明文 PII 分片存储与 Antigravity ToS 第 6 条边界
-
-- **零运行时依赖构建与硬字节预算：** 浏览器端代码（`src/client/*`）经 `tsconfig.client.json` 独立类型检查后由 `esbuild` 打包并嵌入 16 位 `buildId`。生产宿主包通过 `scripts/build-bundles.mjs` 将静态 HTML 和 CSS 也纳入原有 Brotli 文本字典，构建时按顺序逐条比对解码结果和原文，宿主启动时还原文本表。打包与 `npm run test:dist` 严格约束 IDE VSIX 压缩 `<= 696,320 B`（`680 KiB`）/ 解压 `<= 1,887,436 B`（`1.80 MiB`）、App ZIP `<= 713,031 B`（`696.3 KiB`）并生成 `dist/SHA256SUMS.txt`。
-- **合并写入（#94）：** App 和 IDE 在 GM 汇总未变时保留 `fetchedAt`。仅账号快照时间戳变化时，可随其他提交写入，或在满 30 分钟后的轮询中保存。配额跟踪的空闲心跳为 30 分钟；有待保存的配额预测通常在实质变化后按最短 30 秒间隔保存，否则间隔 15 分钟。退出时可补写待保存内容。三方合并时，仅时间戳更新不能覆盖另一端对账号的实质修改或删除。
-- **账号恢复：** [DurableState](../../src/durable-state.ts) 核对安装密钥与已保存的分片代际后，才将当前账号与对应的哈希标识匹配。两端在内存中重新关联相应的 GM 记录、每日账本及迟到调用的合并基线，避免把重启误判为切换账号。未匹配时保留独立归属。
-- **单次面板令牌与多窗口会话隔离（`TOS-08`）：** `sidecar-server.ts` 通过 `pendingLaunchNonces`（`MAX=32`，60 秒有效）为原生 `sidecar_sdk`（`/` 与 `/full` 正常返回 HTTP `200` 并完成单面板会话绑定）及独立回环 HTTP（`POST /api/session/exchange` 签发 `HttpOnly; SameSite=Strict; Path=/` Cookie，重放返回 `403`）提供多窗口隔离。
-- **代际分片零明文 PII 存储与跨进程租约（`TOS-06`、`TOS-10`、`TOS-12`）：** `state-v1.json` 维持 `"version": 1` 轻量控制文件（`<= 1.5 MB`），重型历史按代写入 `telemetry-v2/`，磁盘与回滚包全链路采用 `acct-<hmac>`（零明文邮箱反查表，RPC 边界丢弃 `_rawResponse`）；开启隐私遮罩即时清空未脱敏 DOM 与抽屉，CSV 导出统一经 OWASP `escapeCsvCell` 防护；`poll-coordinator.ts` 在零子进程调用下执行活跃 `>= 60s` / 空闲 `>= 180s` 轮询下限与无消费方 `0 RPC/min` 休眠，全仓受 `scripts/gate-tos-audit.mjs` 10 规则 AST/产物门禁保护。
+CLI 用量扫描默认每轮共用 64 MiB 预算，活动库、WAL 和共享内存文件的大小合并计入剩余额度。独立快照和 JSON 另有每文件 16 MiB 的默认限制。这些数值只适用于 CLI 用量扫描。即使连接只读，SQLite 也可能更新已有共享内存文件中的读取标记。读取模块会跳过 WAL 配套文件不全或存在回滚日志的来源，扫描结果可保留上次完整结果或只显示已核实的来源。

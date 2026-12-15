@@ -21,6 +21,7 @@ import {
     mergeGMModelStats,
 } from '../src/gm-tracker';
 import { MonitorStore } from '../src/monitor-store';
+import { makeTrajectory, makeUsage } from './helpers/host-sync';
 import type { ContextUsage } from '../src/tracker';
 
 describe('[gm-agent-hub]', () => {
@@ -818,9 +819,9 @@ describe('[context-compression]', () => {
         });
 
         it('re-evaluates cached inferred reductions instead of persisting a transient warning forever', () => {
-            const cached = { ...measured, cascadeId: 'test', stepCount: 2, lastModifiedTime: 'now',
+            const cached: ContextUsage = { ...makeUsage(makeTrajectory('test')), ...measured, stepCount: 2, lastModifiedTime: 'now',
                 imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-                status: 'CASCADE_RUN_STATUS_IDLE', compressionDetected: true, checkpointCompressionDrop: 0 } as ContextUsage;
+                status: 'CASCADE_RUN_STATUS_IDLE', compressionDetected: true, checkpointCompressionDrop: 0 };
             expect(hasSameUsageInputs(cached, cached)).toBe(false);
             expect(hasSameUsageInputs({ ...cached, compressionDetected: false }, cached)).toBe(true);
         });

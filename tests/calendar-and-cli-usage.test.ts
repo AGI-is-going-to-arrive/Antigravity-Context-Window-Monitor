@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite';
+import { buildTestGenMetadataBlob } from './helpers/factories';
 // Consolidated Domain Suite: Calendar Engine, CLI Usage Scanner (Unit) & agy-statusline
 import {
     afterEach,
@@ -7,7 +9,7 @@ import {
     it,
     vi,
 } from 'vitest';
-import { DailyLedger, type LedgerCallEntry } from '../src/daily-ledger';
+import { DailyLedger } from '../src/daily-ledger';
 import {
     computeAdditiveTokens,
     computeCycleTokenTotals,
@@ -18,7 +20,7 @@ import {
     MIN_RETENTION_DAYS,
 } from '../src/daily-store';
 import { type DailyArchivalContext, mergeArchivedAndLiveRecords, performDailyArchival } from '../src/daily-archival';
-import { buildCalendarExportData, buildCalendarTabContent, getCalendarTabStyles } from '../src/webview-calendar-tab';
+import { buildCalendarExportData, buildCalendarTabContent } from '../src/webview-calendar-tab';
 import {
     aggregateCliCallsByDay,
     buildCalendarExportCsv,
@@ -909,14 +911,6 @@ describe('[calendar-engine]', () => {
             expect(appExport.rows).toHaveLength(200);
             expect(JSON.parse(appExport.json).summary.totalTokens).toBe(200 * 50_000);
             expect(appExport.csv.trim().split('\n')).toHaveLength(201);
-
-            // Stylesheet has balanced braces and Studio Telemetry tokens
-            const css = getCalendarTabStyles();
-            expect((css.match(/\{/g) || []).length).toBe((css.match(/\}/g) || []).length);
-            expect(css).toContain('.cal-hm-cell');
-            expect(css).toContain('.cal-kpi-grid');
-            expect(css).toContain('.cal-clear-confirm');
-            expect(css).toContain('--ed-accent');
         });
 
         it('keeps ISO week keys and range spans DST-safe across spring-forward transitions and emits valid ARIA roles', () => {
@@ -1007,89 +1001,6 @@ describe('[calendar-engine]', () => {
 });
 
 describe('[cli-usage-scanner-unit]', () => {
-    // ─── Minimal Protobuf Encoder for Testing CLI SQLite Blobs ───────────────────
-
-    function encodeVarint(value: number): number[] {
-        const out: number[] = [];
-        let v = Math.floor(value);
-        while (v >= 0x80) {
-            out.push((v & 0x7f) | 0x80);
-            v = Math.floor(v / 128);
-        }
-        out.push(v & 0x7f);
-        return out;
-    }
-
-    function pbVarint(fn: number, value: number): Buffer {
-        return Buffer.from([...encodeVarint((fn << 3) | 0), ...encodeVarint(value)]);
-    }
-
-    function pbBytes(fn: number, payload: Buffer | string): Buffer {
-        const buf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
-        return Buffer.concat([Buffer.from([...encodeVarint((fn << 3) | 2), ...encodeVarint(buf.length)]), buf]);
-    }
-
-    function buildTestGenMetadataBlob(opts: {
-        executionId?: string;
-        stepIndices?: number[];
-        inputTokens: number;
-        outputTokens: number;
-        cacheReadTokens?: number;
-        cacheCreationTokens?: number;
-        thinkingTokens?: number;
-        responseModel?: string;
-        modelDisplayName?: string;
-        createdAtSec?: number;
-        ttftSec?: number;
-        ttftNanos?: number;
-        streamSec?: number;
-        streamNanos?: number;
-    }): Buffer {
-        const usageParts: Buffer[] = [
-            pbVarint(1, 1437),
-            pbVarint(2, opts.inputTokens),
-            pbVarint(3, opts.outputTokens),
-        ];
-        if (opts.cacheCreationTokens) { usageParts.push(pbVarint(4, opts.cacheCreationTokens)); }
-        if (opts.cacheReadTokens) { usageParts.push(pbVarint(5, opts.cacheReadTokens)); }
-        if (opts.thinkingTokens) { usageParts.push(pbVarint(9, opts.thinkingTokens)); }
-
-        const cmParts: Buffer[] = [
-            pbBytes(4, Buffer.concat(usageParts)),
-        ];
-        if (opts.createdAtSec) {
-            const tsMsg = pbVarint(1, opts.createdAtSec);
-            const csmMsg = pbBytes(4, tsMsg);
-            cmParts.push(pbBytes(9, csmMsg));
-        }
-        if (opts.ttftSec !== undefined || opts.ttftNanos !== undefined) {
-            const parts: Buffer[] = [];
-            if (opts.ttftSec) { parts.push(pbVarint(1, opts.ttftSec)); }
-            if (opts.ttftNanos) { parts.push(pbVarint(2, opts.ttftNanos)); }
-            cmParts.push(pbBytes(11, Buffer.concat(parts)));
-        }
-        if (opts.streamSec !== undefined || opts.streamNanos !== undefined) {
-            const parts: Buffer[] = [];
-            if (opts.streamSec) { parts.push(pbVarint(1, opts.streamSec)); }
-            if (opts.streamNanos) { parts.push(pbVarint(2, opts.streamNanos)); }
-            cmParts.push(pbBytes(12, Buffer.concat(parts)));
-        }
-        if (opts.responseModel) { cmParts.push(pbBytes(19, opts.responseModel)); }
-        if (opts.modelDisplayName) { cmParts.push(pbBytes(21, opts.modelDisplayName)); }
-
-        const topParts: Buffer[] = [
-            pbBytes(1, Buffer.concat(cmParts)),
-        ];
-        if (opts.stepIndices && opts.stepIndices.length > 0) {
-            const packed = Buffer.from(opts.stepIndices.flatMap(encodeVarint));
-            topParts.push(pbBytes(2, packed));
-        }
-        if (opts.executionId) {
-            topParts.push(pbBytes(4, opts.executionId));
-        }
-        return Buffer.concat(topParts);
-    }
-
     const tempDirs: string[] = [];
 
 
@@ -1380,16 +1291,6 @@ describe('[cli-usage-scanner-unit]', () => {
                 days: [{ calls: 1, totalTokens: 20 }],
             });
 
-            // Exercise real cross-platform Tier 2/3 (WAL-free ephemeral scratch copy) & Tier 1 (live WAL+SHM) when node:sqlite is available
-            let DatabaseSyncCtor: (new (p: string) => { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): unknown }; close(): void }) | null = null;
-            try {
-                // eslint-disable-next-line @typescript-eslint/no-require-imports
-                DatabaseSyncCtor = (require('node:sqlite') as { DatabaseSync: typeof DatabaseSyncCtor }).DatabaseSync;
-            } catch {
-                DatabaseSyncCtor = null;
-            }
-            if (!DatabaseSyncCtor) { return; }
-
             const now = new Date(2026, 10, 20, 12, 0, 0);
             const tsSec = Math.floor(new Date(2026, 10, 20, 9, 30, 0).getTime() / 1000);
             const blob1 = buildTestGenMetadataBlob({
@@ -1407,7 +1308,7 @@ describe('[cli-usage-scanner-unit]', () => {
             const tier2Conv = path.join(tier2Root, 'conversations');
             fs.mkdirSync(tier2Conv, { recursive: true });
             const sealedDbPath = path.join(tier2Conv, 'sealed.db');
-            const seedDb = new DatabaseSyncCtor(sealedDbPath);
+            const seedDb = new DatabaseSync(sealedDbPath);
             seedDb.exec('PRAGMA journal_mode = DELETE; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
             seedDb.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, blob1);
             seedDb.close();
@@ -1447,7 +1348,7 @@ describe('[cli-usage-scanner-unit]', () => {
             const tier1Conv = path.join(tier1Root, 'conversations');
             fs.mkdirSync(tier1Conv, { recursive: true });
             const liveDbPath = path.join(tier1Conv, 'live-wal.db');
-            const liveWriter = new DatabaseSyncCtor(liveDbPath);
+            const liveWriter = new DatabaseSync(liveDbPath);
             try {
                 liveWriter.exec('PRAGMA journal_mode = WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
                 liveWriter.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, blob1);

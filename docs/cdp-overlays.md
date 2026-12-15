@@ -2,7 +2,7 @@
 
 [简体中文](zh/cdp-overlays.md) · [Home](../README.md)
 
-In the **v2 candidate**, open **+** for the narrow panel (`AUX_PANE`) or **Plugins → Context Monitor** for the wide panel (`SIDEBAR`). Both panels and their native status strip (HUD) work without CDP. The two optional overlays appear in the **App workspace**, not inside the panel.
+In Antigravity App, open **+** for the narrow panel (`AUX_PANE`) or **Plugins → Context Monitor** for the wide panel (`SIDEBAR`). Both panels and their native status strip (HUD) work without CDP. The two optional overlays appear in the **App workspace**, not inside the panel.
 
 In **Settings → Overlays & CDP**, choose **Show a ring beside the input** or **Show the window bar and quota panel**, or both. Both are off by default. They require a local debugging port that other local programs may also access. No host binaries are modified.
 
@@ -14,19 +14,21 @@ In **Settings → Overlays & CDP**, choose **Show a ring beside the input** or *
 
 ## Create, locate or remove a launcher
 
-Create or remove the persistent launcher from **Settings → Overlays & CDP** (**Create Persistent Launcher** / **Reveal in Finder / Explorer / Folder** / **Remove Launcher**) or via CLI:
+Open **Settings → Overlays & CDP** to create, locate or remove the launcher. From a trusted checkout, run only the command for the action you want.
 
-```bash
-node scripts/install-app-plugin.mjs --setup-cdp-launcher
-node scripts/install-app-plugin.mjs --remove-cdp-launcher
-node scripts/install-app-plugin.mjs --print-cdp-guide
-```
+| Action | Command |
+| --- | --- |
+| Show instructions | `node scripts/install-app-plugin.mjs --print-cdp-guide` |
+| Create a launcher | `node scripts/install-app-plugin.mjs --setup-cdp-launcher` |
+| Remove the launcher | `node scripts/install-app-plugin.mjs --remove-cdp-launcher` |
 
-| Platform | Generated Artifacts | Behavior & Safety Notes |
-| --- | --- | --- |
-| **macOS** | `/Applications/Antigravity (CDP).app` (falls back to `~/Applications/Antigravity (CDP).app`, cleaning up stale duplicates) | Native `CDP`-badged `.icns` icon, `LSUIElement=true`, foreground-activated confirmation dialog with **`Cancel` as the default button** (safe against accidental Enter), Automation TCC fallback alert, and a 15-second race-free teardown wait loop before passing `--remote-debugging-port=0`. **Dock pinning:** drag `Antigravity (CDP).app` from Finder onto the Dock — do **not** click *Options → Keep in Dock* on the running `Antigravity` icon. |
-| **Windows** | OneDrive-aware Desktop & Start Menu direct `.lnk` shortcuts + `CDP`-badged `.ico` | Points directly to `Antigravity.exe --remote-debugging-port=0` with `WindowStyle=1` (native Pin to Taskbar, zero CMD flash); automatically cleans up legacy `launch-antigravity-cdp.cmd`. |
-| **Linux** | `~/.local/share/applications/antigravity-cdp.desktop` + `~/.local/bin/antigravity-cdp` + `~/.local/share/icons/hicolor/scalable/apps/antigravity-cdp.svg` | Detects running standard, Snap, and AppImage Antigravity processes while excluding helpers/IDE, shows a non-killing conflict notice (`zenity` → `kdialog` → `notify-send` → `stderr`), sets `StartupWMClass=Antigravity`, escapes Freedesktop `Exec=`, and runs best-effort `update-desktop-database`. |
+| Platform | Launcher location and behavior |
+| --- | --- |
+| macOS | `/Applications/Antigravity (CDP).app`, with `~/Applications/` as a fallback. The dialog defaults to **Cancel**. After confirmation, the launcher waits up to 15 seconds for the previous instance to exit. To pin it, drag the generated app from Finder to the Dock. |
+| Windows | Desktop and Start Menu shortcuts point directly to `Antigravity.exe` with the debugging flag. The launcher supports OneDrive desktops. Pin the generated shortcut to the taskbar. |
+| Ubuntu / Linux | `~/.local/share/applications/antigravity-cdp.desktop`, `~/.local/bin/antigravity-cdp` and an SVG icon. The launcher checks for existing instances, including Snap and AppImage. |
+
+Removing a launcher leaves the current process running. To stop exposing the debugging port, save your work, quit the App yourself and reopen it from the regular icon. Disabling the overlays alone does not close the host’s debugging port.
 
 ## Manual launch and recheck
 

@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
 export const platforms = ['darwin', 'linux', 'win32'];
-export const VALID_PHASES = Object.freeze(['0', '1', '2', '3', '4', '5', 'all']);
+// Older reports could substitute static matcher estimates for runtime counts.
+export const reportSchema = 3;
 export const filenames = {
     unit: 'vitest-unit.json',
     integration: 'vitest-integration.json',
@@ -51,19 +52,10 @@ export function inputDigest() {
         'src', 'tests', '__mocks__', 'scripts', 'assets', 'app-plugin',
         'package.json', 'package-lock.json', 'AGENTS.md', 'README.md',
         'readme_CN.md', 'CHANGELOG.md', 'tsconfig.json', 'tsconfig.client.json',
-        '.vscodeignore', 'docs', 'LICENSE', 'DESIGN.md', 'PRODUCT.md',
+        'tsconfig.tests.json', '.gitattributes', '.vscodeignore', 'docs', 'LICENSE', 'DESIGN.md', 'PRODUCT.md',
     ];
     const configs = readdirSync(root).filter(name => /^vitest.*\.mts$/.test(name) || name === '.github');
     return sourceDigest(root, [...fixed, ...configs]);
-}
-
-export function requirePhase(phase = 'all') {
-    const normalized = String(phase ?? 'all').trim().toLowerCase();
-    assert.ok(
-        VALID_PHASES.includes(normalized),
-        `Invalid gate phase "${phase}" (expected one of: ${VALID_PHASES.join(', ')})`,
-    );
-    return normalized;
 }
 
 export function checkRunId(id) {
@@ -74,20 +66,19 @@ export function checkRunId(id) {
     );
 }
 
-export function beginReport(runner, runId = process.env.ACM_GATE_RUN_ID, explicitPhase = process.env.ACM_PHASE ?? 'all') {
+export function beginReport(runner, runId = process.env.ACM_GATE_RUN_ID) {
     checkRunId(runId);
     if (process.env.ACM_GATE_RUN_ID) {
         assert.equal(runId, process.env.ACM_GATE_RUN_ID, 'Runner must inherit ACM_GATE_RUN_ID');
     }
-    const phase = requirePhase(explicitPhase);
+    assert.ok(Object.hasOwn(filenames, runner), 'Unknown runner');
     assert.ok(platforms.includes(process.platform), `Unsupported platform: ${process.platform}`);
     const digest = inputDigest();
     if (process.env.ACM_GATE_INPUT_DIGEST) {
         assert.equal(digest, process.env.ACM_GATE_INPUT_DIGEST, 'Coordinator input digest mismatch');
     }
     return {
-        schema: 2,
-        phase,
+        schema: reportSchema,
         runner,
         runId,
         inputDigest: digest,
@@ -111,15 +102,4 @@ export function finishReport(outputPath, header, result) {
     writeFileSync(resolve(outputPath), JSON.stringify(report) + '\n', { flag: 'wx', mode: 0o600 });
     assert.equal(finalDigest, header.inputDigest, 'Inputs changed during execution; evidence rejected');
     return report;
-}
-
-export function applicable(_file, _name, platform, declaration) {
-    assert.ok(platforms.includes(platform), 'Unknown native platform');
-    if (declaration?.conditional) {
-        return declaration.platforms ? declaration.platforms.includes(platform) : false;
-    }
-    if (Array.isArray(declaration?.platforms)) {
-        return declaration.platforms.includes(platform);
-    }
-    return true;
 }

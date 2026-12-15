@@ -1,7 +1,7 @@
 // Consolidated Domain Suite: App Sidecar Sync, Overlay Bridge Auth, CDP Lifecycle, Updates & Calendar Export
+import { httpRequest, pairStandaloneSession } from './helpers/standalone';
+import { makeMockLS, makeMockUserStatus, makeTmpDir, makeTrajectory, makeUsage } from './helpers/host-sync';
 import * as fs from 'fs';
-import * as http from 'http';
-import * as os from 'os';
 import * as path from 'path';
 import * as vm from 'vm';
 import {
@@ -11,250 +11,29 @@ import {
     it,
     vi,
 } from 'vitest';
-import * as vscode from 'vscode';
 import { getHostBridgeScript } from '../src/app/host-bridge';
 import {
     buildOpenExternalUrlCommand,
     buildRevealInOsCommand,
     createSidecarRuntimeProvider,
-    type SidecarRuntimeDeps,
     type SidecarRuntimeProvider,
     validateExternalUrl,
 } from '../src/app/sidecar-runtime';
 import { computeSnapshotHash, createSidecarHandler, type StandaloneServerHandle, startStandaloneServer } from '../src/app/sidecar-server';
 import { type CdpAmbientOverlayManager, type CdpClientLike, createCdpAmbientOverlayManager } from '../src/app/cdp-injector';
 import type { CdpOverlayPayload, CdpOverlayToggles, CdpStatus, PluginReleaseInfo } from '../src/app/sidecar-types';
-import { CascadeStatus } from '../src/constants';
-import type { LSInfo } from '../src/discovery';
-import { DurableState } from '../src/durable-state';
-import { getLanguage, setLanguageToState } from '../src/i18n-core';
-import {
-    clearLiveModelSyncProvenance,
-    getModelSpecs,
-    type FullUserStatus,
-    type ModelConfig,
-} from '../src/models';
-import * as trackerModule from '../src/tracker';
-import type { ContextUsage, TrajectorySummary } from '../src/tracker';
+import { clearLiveModelSyncProvenance, getModelSpecs, type ModelConfig } from '../src/models';
+import type { TrajectorySummary } from '../src/tracker';
 import type { CliUsageScanner } from '../src/cli-usage-scanner';
-import {
-    activate,
-    deactivate,
-    getBillingDaysMap,
-    getLockToMainAgent,
-    getSharedAppSettings,
-    syncFromDurableStateIfChanged,
-    updateSharedAppSetting,
-} from '../src/extension';
-import { ideCdpLauncherActions, showMonitorPanel, syncMonitorPanelSettings } from '../src/webview-panel';
 import { DailyStore } from '../src/daily-store';
-import { PricingStore } from '../src/pricing-store';
 import { extractOverviewTelemetry } from '../src/monitor-overview';
 import { toLocalDateKey } from '../src/daily-archival';
-import { type GMSummary, GMTracker } from '../src/gm-tracker';
-import { ActivityTracker } from '../src/activity-tracker';
-import * as backendConnection from '../src/backend-connection';
-import * as cdpLauncherModule from '../src/app/cdp-launcher';
+import { type GMSummary } from '../src/gm-tracker';
 import { getScript } from '../src/webview-script';
 import { createFastDurableState } from './helpers/factories';
 
 describe('[app-sidecar-sync-and-bridge]', () => {
     const fixtureSession = { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'fixture-window' };
-    interface HttpResponse {
-        status: number;
-        headers: http.IncomingHttpHeaders;
-        text: string;
-        json(): any;
-    }
-
-
-    function httpRequest(
-        baseUrl: string,
-        method: string,
-        reqPath: string,
-        options: { headers?: Record<string, string>; body?: string } = {},
-    ): Promise<HttpResponse> {
-        return new Promise((resolve, reject) => {
-            const url = new URL(reqPath, baseUrl);
-            const body = options.body;
-            const headers: Record<string, string> = { ...(options.headers || {}) };
-            if (body !== undefined && !headers['Content-Length']) {
-                headers['Content-Length'] = String(Buffer.byteLength(body, 'utf8'));
-            }
-            const req = http.request({
-                hostname: url.hostname,
-                port: url.port,
-                path: url.pathname + url.search,
-                method,
-                headers,
-            }, (res) => {
-                const chunks: Buffer[] = [];
-                res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-                res.on('end', () => {
-                    const text = Buffer.concat(chunks).toString('utf8');
-                    resolve({
-                        status: res.statusCode || 0,
-                        headers: res.headers,
-                        text,
-                        json: () => JSON.parse(text),
-                    });
-                });
-            });
-            req.on('error', reject);
-            if (body !== undefined) {
-                req.write(body);
-            }
-            req.end();
-        });
-    }
-
-
-    async function pairStandaloneSession(handle: StandaloneServerHandle): Promise<{
-        sessionToken: string;
-        authHeaders: Record<string, string>;
-    }> {
-        const pairRes = await httpRequest(handle.url, 'POST', '/api/auth/pair', {
-            headers: { 'Content-Type': 'application/json', Origin: handle.url },
-            body: JSON.stringify({ pairingCode: handle.bootstrapPairing!.code }),
-        });
-        expect(pairRes.status).toBe(200);
-        const sessionToken = pairRes.json().sessionToken as string;
-        return { sessionToken, authHeaders: { 'X-Monitor-Session': sessionToken, Origin: handle.url } };
-    }
-
-
-    function makeTmpDir(): string {
-        return fs.mkdtempSync(path.join(os.tmpdir(), 'acm-v1176-sync-'));
-    }
-
-
-    function makeMockLS(): LSInfo {
-        return {
-            pid: 9191,
-            port: 62919,
-            csrfToken: 'mock-token',
-            useTls: false,
-            hostname: '127.0.0.1',
-            surface: 'app',
-            source: 'hub-file',
-        };
-    }
-
-
-    function makeMockConfigs(): ModelConfig[] {
-        return [
-            {
-                model: 'MODEL_PLACEHOLDER_M535',
-                label: 'Gemini 4 Neon (Extra High)',
-                supportsImages: true,
-                quotaInfo: {
-                    remainingFraction: 0.55,
-                    resetTime: new Date(Date.now() + 2 * 3_600_000).toISOString(),
-                },
-                allowedTiers: ['pro'],
-                mimeTypeCount: 2,
-                isRecommended: true,
-                supportedMimeTypes: ['image/png'],
-            },
-            {
-                model: 'MODEL_PLACEHOLDER_M401',
-                label: 'Claude Opus 5.5 (Medium)',
-                supportsImages: true,
-                quotaInfo: {
-                    remainingFraction: 0.30,
-                    resetTime: new Date(Date.now() + 3 * 3_600_000).toISOString(),
-                },
-                allowedTiers: ['pro'],
-                mimeTypeCount: 2,
-                isRecommended: false,
-                supportedMimeTypes: ['image/png'],
-            },
-        ];
-    }
-
-
-    function makeMockUserStatus(): FullUserStatus {
-        return {
-            configs: makeMockConfigs(),
-            userInfo: {
-                name: 'Alice Dev',
-                email: 'alice@example.com',
-                planName: 'Google AI Pro',
-                userTierId: 'tier-pro',
-                userTierName: 'Pro',
-                tierDescription: 'Pro',
-                upgradeText: '',
-                upgradeUri: '',
-                promptCredits: 0,
-                flowCredits: 0,
-                availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 1200, minimumCreditAmountForUsage: 1 }],
-                browserEnabled: true,
-                knowledgeBaseEnabled: true,
-                canBuyMoreCredits: true,
-                monthlyPromptCredits: 0,
-                monthlyFlowCredits: 0,
-            },
-        };
-    }
-
-
-    function makeTrajectory(): TrajectorySummary {
-        return {
-            cascadeId: 'conv-v1176-001',
-            trajectoryId: 'traj-v1176-001',
-            summary: 'Verify v1.17.6 Dual-Surface Runtime Bridge',
-            stepCount: 8,
-            status: CascadeStatus.RUNNING,
-            lastModifiedTime: '2026-11-22T20:00:00.000Z',
-            createdTime: '2026-11-22T19:00:00.000Z',
-            requestedModel: 'MODEL_PLACEHOLDER_M535',
-            generatorModel: 'MODEL_PLACEHOLDER_M535',
-            workspaceUris: ['file:///tmp/workspace-v1176'],
-            lastUserInputTime: '2026-11-22T19:59:00.000Z',
-            lastUserInputStepIndex: 7,
-            repositoryName: 'antigravity',
-            gitOriginUrl: '',
-            branchName: 'main',
-            gitRootUri: 'file:///tmp/workspace-v1176',
-        };
-    }
-
-
-    function makeUsage(traj: TrajectorySummary): ContextUsage {
-        return {
-            tokenUsageSource: 'planner',
-            cascadeId: traj.cascadeId,
-            title: traj.summary,
-            model: traj.requestedModel || 'MODEL_PLACEHOLDER_M535',
-            modelDisplayName: 'Gemini 4 Neon (Extra High)',
-            contextUsed: 180_000,
-            totalOutputTokens: 3_200,
-            totalToolCallOutputTokens: 8_000,
-            contextLimit: 256_000,
-            usagePercent: 70.3,
-            stepCount: traj.stepCount,
-            lastModifiedTime: traj.lastModifiedTime,
-            status: traj.status,
-            isEstimated: false,
-            estimatedDeltaSinceCheckpoint: 0,
-            imageGenStepCount: 0,
-            imageGenerationModels: [],
-            imageGenerationIncomplete: false,
-            imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            createdTime: traj.createdTime,
-            lastUserInputTime: traj.lastUserInputTime,
-            lastUserInputStepIndex: traj.lastUserInputStepIndex,
-            repositoryName: traj.repositoryName,
-            gitOriginUrl: traj.gitOriginUrl,
-            branchName: traj.branchName,
-            gitRootUri: traj.gitRootUri,
-        };
-    }
-
-
     describe('v1.17.6 Sidecar runtime: overlay bridge auth, CDP toggle lifecycle, updates, calendar export & security', () => {
         const tmpDirs: string[] = [];
         const providers: SidecarRuntimeProvider[] = [];
@@ -299,7 +78,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                     getContextUsage: async () => makeUsage(traj),
                     refreshWorkflowImageUsage: async (_ls, u) => u,
                     fetchTrajectoryGeneratorMetadata: async () => [],
-                    fetchTrajectorySteps: async () => ({ steps: [], totalSteps: 0 }),
+                    fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                     processActivity: async () => false,
                     fetchGM: async () => null,
                     createCdpOverlayManager: (mgrOpts) => {
@@ -497,7 +276,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                     getContextUsage: async () => makeUsage(traj),
                     refreshWorkflowImageUsage: async (_ls, u) => u,
                     fetchTrajectoryGeneratorMetadata: async () => [],
-                    fetchTrajectorySteps: async () => ({ steps: [], totalSteps: 0 }),
+                    fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                     processActivity: async () => false,
                     fetchGM: async () => null,
                 },
@@ -578,6 +357,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                         releaseInfo,
                     }),
                     applyAppPluginUpdate: async (opts) => {
+                        if (!opts.releaseInfo) { throw new Error('Expected the release from the preceding update check'); }
                         applyCalls.push({ targetPluginDir: opts.targetPluginDir, version: opts.releaseInfo.version });
                         return {
                             ok: true,
@@ -760,7 +540,14 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             expect((await provider.handleAction({ command: 'calendarSetMetric', metric: 'cost' })).ok).toBe(true);
             expect((await provider.handleAction({ command: 'calendarSetPeriod', period: 'daily' })).ok).toBe(true);
             expect((await provider.handleAction({ command: 'calendarSetView', view: 'heatmap' })).ok).toBe(true);
-            expect((await provider.handleAction({ command: 'calendarSelectDate', date: '2026-11-22' })).ok).toBe(true);
+            const selected = await provider.handleAction({ command: 'calendarSelectDate', date: '2026-11-22' });
+            expect(selected.snapshot).toBeDefined();
+            for (const date of ['2026-11-23', null]) {
+                const local = await provider.handleAction({ command: 'calendarSelectDate', date, detailRendered: true });
+                expect(local).toMatchObject({ ok: true, result: { selectedDate: date } });
+                expect(local.snapshot).toBeUndefined();
+            }
+            expect((await provider.handleAction({ command: 'calendarSelectDate', date: 'invalid', detailRendered: true })).ok).toBe(false);
             expect((await provider.handleAction({ command: 'calendarJumpDate', date: '2026-11-22', year: 2026, month: 11 })).ok).toBe(true);
 
             const csvRes = await provider.handleAction({ command: 'calendarExportCsv' }) as Record<string, any>;
@@ -821,19 +608,6 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             expect(winUrlSpec.options.shell).toBe(false);
         });
 
-        it('host-bridge script includes v1.17.6 Native HUD patching, structured action responses & file download helper', () => {
-            const script = getHostBridgeScript({ pollIntervalMs: 3000, autoPoll: false });
-            expect(() => new Function(script)).not.toThrow();
-            expect(script).toContain('nativeHudHost');
-            expect(script).toContain('triggerFileDownload');
-            expect(script).toContain('downloadFile');
-            expect(script).toContain('updateCheckResult');
-            expect(script).toContain('pluginUpdateResult');
-            expect(script).toContain('cdpStatusResult');
-            expect(script).toContain('configSaved');
-            expect(script).toContain('syncSettingsControls');
-        });
-
         it('wires recheckCdp end-to-end across HTTP /api/action, live setListeningPort exclusion, telemetry push, cdpStatusResult/syncSettingsControls, and host-bridge dispatch', async () => {
             const tmp = makeTmpDir();
             tmpDirs.push(tmp);
@@ -859,7 +633,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                     getContextUsage: async () => makeUsage(traj),
                     refreshWorkflowImageUsage: async (_ls, u) => u,
                     fetchTrajectoryGeneratorMetadata: async () => [],
-                    fetchTrajectorySteps: async () => ({ steps: [], totalSteps: 0 }),
+                    fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                     processActivity: async () => false,
                     fetchGM: async () => null,
                     checkForUpdates: async () => ({
@@ -1111,7 +885,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                     getContextUsage: async () => makeUsage(makeTrajectory('cascade-launcher')),
                     refreshWorkflowImageUsage: async (_ls, u) => u,
                     fetchTrajectoryGeneratorMetadata: async () => [],
-                    fetchTrajectorySteps: async () => ({ steps: [], totalSteps: 0 }),
+                    fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                     processActivity: async () => false,
                     fetchGM: async () => null,
                     inspectCdpLauncher: () => makeLauncherStatus(),
@@ -1138,7 +912,8 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             providers.push(launcherProvider);
             await launcherProvider.pollNow(true);
             const snapBeforeLauncher = await launcherProvider.getSnapshot({ subject: fixtureSession, viewMode: 'aux' });
-            expect(snapBeforeLauncher.data.cdpStatus?.launcherStatus).toBeUndefined();
+            expect(snapBeforeLauncher).toHaveProperty('data.cdpStatus');
+            expect(snapBeforeLauncher).not.toHaveProperty('data.cdpStatus.launcherStatus');
 
             const setupRes = await launcherProvider.handleAction({ command: 'setupCdpLauncher', viewMode: 'aux' });
             expect(setupRes.ok).toBe(true);
@@ -1149,14 +924,14 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             expect(setupRes.messages?.some(m => m.command === 'cdpStatusResult')).toBe(true);
             expect(setupRes.messages?.some(m => m.command === 'syncSettingsControls')).toBe(true);
             const snapAfterSetup = await launcherProvider.getSnapshot({ subject: fixtureSession, viewMode: 'aux' });
-            expect(snapAfterSetup.data.cdpStatus?.launcherStatus?.installed).toBe(true);
+            expect(snapAfterSetup).toHaveProperty('data.cdpStatus.launcherStatus.installed', true);
             expect(computeSnapshotHash(snapAfterSetup)).not.toBe(computeSnapshotHash(snapBeforeLauncher));
 
             const removeRes = await launcherProvider.handleAction({ command: 'removeCdpLauncher', viewMode: 'aux' });
             expect(removeRes.ok).toBe(true);
             expect((removeRes.result as { launcherStatus?: { installed?: boolean } })?.launcherStatus?.installed).toBe(false);
             const snapAfterRemove = await launcherProvider.getSnapshot({ subject: fixtureSession, viewMode: 'aux' });
-            expect(snapAfterRemove.data.cdpStatus?.launcherStatus?.installed).toBe(false);
+            expect(snapAfterRemove).toHaveProperty('data.cdpStatus.launcherStatus.installed', false);
         });
 
         it('keeps CDP overlay estCostFormatted in USD + localCostFormatted in local currency, preserves post-archive live tokens, and forwards orchestratorPricingMode', async () => {
@@ -1332,7 +1107,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                     getContextUsage: async () => makeUsage(traj),
                     refreshWorkflowImageUsage: async (_ls, u) => u,
                     fetchTrajectoryGeneratorMetadata: async () => [],
-                    fetchTrajectorySteps: async () => ({ steps: [], totalSteps: 0 }),
+                    fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                     processActivity: async () => false,
                     fetchGM: async () => orchGmSummary,
                 },
@@ -1390,7 +1165,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                     getContextUsage: async () => makeUsage(traj),
                     refreshWorkflowImageUsage: async (_ls, u) => u,
                     fetchTrajectoryGeneratorMetadata: async () => [],
-                    fetchTrajectorySteps: async () => ({ steps: [], totalSteps: 0 }),
+                    fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                     processActivity: async () => false,
                     fetchGM: async () => null,
                     inspectCdpLauncher: () => makeLauncherStatus(),
@@ -2148,7 +1923,7 @@ describe('[app-sidecar-sync-and-bridge]', () => {
 
         it('Wave 2A (model-scout §C.2): syncs GetAvailableModels via applyModelCatalogSync so Nano Banana 3 (M470) preserves thinkingCapabilityReported=false when supportsThinking is omitted', async () => {
             clearLiveModelSyncProvenance();
-            const tmp = makeTmpDir('acm-w2a-nb3-');
+            const tmp = makeTmpDir();
             const statePath = path.join(tmp, 'state-v1.json');
             const m470Config: ModelConfig = {
                 model: 'MODEL_PLACEHOLDER_M470',

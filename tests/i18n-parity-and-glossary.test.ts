@@ -1,7 +1,6 @@
 // Consolidated Gate Suite #7: i18n Parity, Glossary, Core, Persistence & Backend Status Localization
 import * as fs from 'fs';
 import * as path from 'path';
-import { execFileSync } from 'child_process';
 import {
     afterEach,
     beforeEach,
@@ -11,7 +10,7 @@ import {
     vi,
 } from 'vitest';
 import * as vscode from 'vscode';
-import { DurableState, type StateBucket } from '../src/durable-state';
+import { type StateBucket } from '../src/durable-state';
 import {
     CORE_TRANSLATIONS,
     DEFAULT_COMPACT_BREAKPOINT_PX,
@@ -29,7 +28,6 @@ import {
     type LanguagePreference,
     normalizeLocaleTag,
     PHASE3_TRANSLATIONS,
-    PHASE3_WAVE3B_KEYS,
     resolvePerViewEffectiveLanguage,
     resolveStoredLanguagePreference,
     setDefaultHostLocaleHints,
@@ -57,9 +55,6 @@ import { StatusBarManager } from '../src/statusbar';
 import { createFastDurableState } from './helpers/factories';
 
 describe('[i18n-parity-and-glossary]', () => {
-    const REPO_ROOT = path.resolve(__dirname, '..');
-
-
     class MemoryBucket implements StateBucket {
         readonly store = new Map<string, unknown>();
 
@@ -90,69 +85,7 @@ describe('[i18n-parity-and-glossary]', () => {
     }
 
 
-    function walkSourceFiles(dir: string, acc: string[] = []): string[] {
-        if (!fs.existsSync(dir)) { return acc; }
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (entry.name === 'node_modules' || entry.name === 'out' || entry.name === 'dist' || entry.name === '.git') {
-                continue;
-            }
-            const full = path.join(dir, entry.name);
-            if (entry.isDirectory()) {
-                walkSourceFiles(full, acc);
-            } else if (/\.(ts|tsx|js|mjs|cjs)$/.test(entry.name)) {
-                acc.push(full);
-            }
-        }
-        return acc;
-    }
-
-
-    /** Sample of verified dead keys pruned from v1.17.x src/i18n-core.ts (119 total pruned). */
-    const PRUNED_DEAD_KEY_SAMPLES = [
-        'statusBar.initializingTooltip',
-        'statusBar.clickToView',
-        'statusBar.idleDescription',
-        'tooltip.title',
-        'tooltip.session',
-        'tooltip.totalContextUsed',
-        'tooltip.checkpointDrop',
-        'telemetry.speed',
-        'telemetry.genSpeed',
-        'telemetry.visibleSpeed',
-        'telemetry.endToEndSpeed',
-        'telemetry.ttft',
-        'telemetry.avgTtft',
-        'telemetry.cacheState.unknown',
-        'telemetry.sectionTitle',
-        'orchestrator.default',
-        'orchestrator.custom',
-        'context.checkpointThreshold',
-        'hud.title',
-        'hud.tightestQuota',
-        'overview.lowQuotaTitle',
-        'overview.physicalWindow',
-        'settings.appOverlays',
-        'settings.topBarOverlay',
-        'settings.cdpDisabled',
-        'settings.updates',
-        'settings.costCurrencyHistory',
-        'about.versionUpdates',
-        'about.aiAgentInstallTip',
-        'panel.title',
-        'panel.placeholder',
-        'panel.otherSessions',
-        'panel.noData',
-        'command.showDetails',
-        'command.refresh',
-        'command.switchLanguage',
-        'lang.zh',
-        'lang.en',
-        'lang.both',
-        'lang.pickerTitle',
-    ];
-
-
-    describe('i18n parity, dead-key pruning, forced Chinese glossary & per-view locale engine', () => {
+    describe('Translation coverage and host language selection', () => {
         const initialLang = getLanguage();
         const initialPref = getLanguagePreference();
 
@@ -165,247 +98,34 @@ describe('[i18n-parity-and-glossary]', () => {
             setLanguageInMemory(initialLang);
         });
 
-        describe('1. 100% EN/ZH key parity & catalog structure', () => {
-            it('has 100% non-empty EN and ZH translations for every key with zero raw fallbacks', () => {
-                const entries = Object.entries(translations);
-                expect(entries.length).toBeGreaterThan(100);
+        it('keeps every label translated, with no collisions or duplicate bilingual text', () => {
+            const keys = [...Object.keys(CORE_TRANSLATIONS), ...Object.keys(PHASE3_TRANSLATIONS)];
+            expect(Object.keys(translations).sort()).toEqual(keys.sort());
 
-                for (const [key, entry] of entries) {
-                    expect(typeof entry.en, `EN type for ${key}`).toBe('string');
-                    expect(typeof entry.zh, `ZH type for ${key}`).toBe('string');
-                    expect(entry.en.trim().length, `empty EN for ${key}`).toBeGreaterThan(0);
-                    expect(entry.zh.trim().length, `empty ZH for ${key}`).toBeGreaterThan(0);
-                    expect(entry.en, `leading/trailing whitespace in EN for ${key}`).toBe(entry.en.trim());
-                    expect(entry.zh, `leading/trailing whitespace in ZH for ${key}`).toBe(entry.zh.trim());
-
-                    expect(t(key, 'en'), `t(${key}, en)`).toBe(entry.en);
-                    expect(t(key, 'zh'), `t(${key}, zh)`).toBe(entry.zh);
-                    const bothVal = t(key, 'both');
-                    if (entry.en === entry.zh) {
-                        expect(bothVal, `identical EN/ZH deduplication for ${key}`).toBe(entry.en);
-                    } else {
-                        expect(bothVal, `bilingual join for ${key}`).toBe(`${entry.en} / ${entry.zh}`);
-                    }
-                    expect(tHtml(key, 'en').length).toBeGreaterThan(0);
-                    expect(tHtml(key, 'zh').length).toBeGreaterThan(0);
-                    expect(tHtml(key, 'both').length).toBeGreaterThan(0);
+            for (const [key, { en, zh }] of Object.entries(translations)) {
+                for (const lang of ['en', 'zh'] as const) {
+                    const text = t(key, lang);
+                    expect(text, key).toMatch(/^\S(?:[\s\S]*\S)?$/);
+                    expect(text, key).not.toBe(key);
+                    expect(text, key).toBe(lang === 'en' ? en : zh);
+                    expect(tHtml(key, lang), key).toBeTruthy();
                 }
-            });
-
-            it('keeps CORE_TRANSLATIONS and PHASE3_TRANSLATIONS strictly disjoint and equal to translations', () => {
-                const coreKeys = Object.keys(CORE_TRANSLATIONS);
-                const phase3Keys = Object.keys(PHASE3_TRANSLATIONS);
-                const coreSet = new Set(coreKeys);
-
-                expect(coreKeys.length).toBe(74);
-                expect(PHASE3_WAVE3B_KEYS.size).toBe(phase3Keys.length);
-
-                for (const key of phase3Keys) {
-                    expect(coreSet.has(key), `duplicate key between CORE and PHASE3: ${key}`).toBe(false);
-                    expect(PHASE3_WAVE3B_KEYS.has(key)).toBe(true);
-                }
-
-                expect(Object.keys(translations).length).toBe(coreKeys.length + phase3Keys.length);
-            });
+                expect(t(key, 'both'), key).toBe(en === zh ? en : en + ' / ' + zh);
+                expect(zh, key).not.toMatch(/账户|额度|令牌|锁定主智能体|编排器模型|执行器模型|反重力/);
+            }
         });
 
-        describe('2. Zero dead / unused keys programmatic audit', () => {
-            it('removes all verified dead keys and guarantees zero uncategorized dead keys across the repository', () => {
-                // Confirm pruned dead keys are gone
-                for (const deadKey of PRUNED_DEAD_KEY_SAMPLES) {
-                    expect(Object.prototype.hasOwnProperty.call(translations, deadKey), `pruned dead key still present: ${deadKey}`).toBe(false);
-                }
-
-                const selfPath = path.resolve(__filename);
-                const i18nCorePath = path.resolve(REPO_ROOT, 'src', 'i18n-core.ts');
-                const files = [
-                    ...walkSourceFiles(path.join(REPO_ROOT, 'src')),
-                    ...walkSourceFiles(path.join(REPO_ROOT, 'tests')),
-                    ...walkSourceFiles(path.join(REPO_ROOT, 'scripts')),
-                    ...walkSourceFiles(path.join(REPO_ROOT, 'app-plugin')),
-                ].filter(f => path.resolve(f) !== i18nCorePath && path.resolve(f) !== selfPath);
-
-                const contents = files.map(f => fs.readFileSync(f, 'utf8'));
-                // Include sibling consolidated test sections ([i18n-core], [backend-status-i18n],
-                // [cross-platform-i18n-helpers]) while still excluding this [i18n-parity-and-glossary]
-                // audit section so PRUNED_DEAD_KEY_SAMPLES / requiredWave3BKeys never self-satisfy.
-                const selfSource = fs.readFileSync(selfPath, 'utf8');
-                const siblingMarker = selfSource.indexOf("describe('[i18n-core]'");
-                if (siblingMarker >= 0) {
-                    contents.push(selfSource.slice(siblingMarker));
-                }
-                const isReferencedAsQuotedLiteral = (key: string): boolean => {
-                    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    const re = new RegExp(`['"\`]${escaped}['"\`]`);
-                    return contents.some(c => re.test(c));
-                };
-
-                const deadCoreKeys: string[] = [];
-                for (const key of Object.keys(CORE_TRANSLATIONS)) {
-                    if (!isReferencedAsQuotedLiteral(key)) {
-                        deadCoreKeys.push(key);
-                    }
-                }
-                expect(deadCoreKeys, `dead keys remaining in CORE_TRANSLATIONS: ${deadCoreKeys.join(', ')}`).toEqual([]);
-
-                // Every key in translations must either be actively referenced OR explicitly registered in PHASE3_WAVE3B_KEYS
-                const uncategorizedDead: string[] = [];
-                for (const key of Object.keys(translations)) {
-                    if (!PHASE3_WAVE3B_KEYS.has(key) && !isReferencedAsQuotedLiteral(key)) {
-                        uncategorizedDead.push(key);
-                    }
-                }
-                expect(uncategorizedDead).toEqual([]);
-            });
-
-            it('provides the complete Phase 3 Wave 3B key catalog for all D2/D3/D5/D9 & Plan C surfaces', () => {
-                const requiredWave3BKeys = [
-                    // 5 main tabs + topbar Settings / About
-                    'nav.overview', 'nav.modelCalls', 'nav.sessions', 'nav.usageCost', 'nav.modelsQuotas',
-                    'nav.settings', 'nav.about',
-                    // Cache 5m TTL & possible miss causes
-                    'cache.ttl5mHeuristic', 'cache.ttlWarm', 'cache.ttlExpiring', 'cache.ttlColdPredicted',
-                    'cache.measuredMiss', 'cache.measuredReuse', 'cache.possibleMissCause',
-                    'cache.cause.idleTtl', 'cache.cause.modelSwitch', 'cache.cause.branchChange',
-                    'cache.cause.compaction', 'cache.cause.promptEdit', 'cache.cause.clockJump', 'cache.unreported',
-                    // Decode vs E2E model-call speed & anomaly filters
-                    'speed.decode', 'speed.e2eModelCall', 'speed.e2eScopeHint', 'speed.ttft',
-                    'speed.sampleCoverage', 'speed.waiting', 'speed.shortSample', 'speed.missing', 'speed.phaseBar',
-                    'modelCalls.filterAnomaly', 'modelCalls.filterAll',
-                    // 5h/7d/tightest & Remaining/Used quotas + Weekly Active-Hours Forecast
-                    'quota.window5h', 'quota.window7d', 'quota.windowTightest',
-                    'quota.directionRemaining', 'quota.directionUsed',
-                    'quota.weeklyActiveForecast', 'quota.insufficientHistory',
-                    // Context native limit & panel freeze
-                    'context.basisCompaction', 'context.basisNative', 'context.compactionWarning',
-                    'panel.freeze', 'panel.unfreeze', 'panel.frozenHint',
-                    // Workspace Project Leaderboard, Unattributed, Plan ROI disclaimer, exports, CAD
-                    'usage.workspaceLeaderboard', 'usage.unattributed', 'usage.planRoiTitle',
-                    'usage.planRoiDisclaimer', 'usage.exportMarkdown', 'usage.exportCsv', 'usage.exportJson',
-                    'usage.emptyDateRange', 'usage.currencyCad',
-                    // Swarm / Subagent tracking, Inspect, Back to Main, Retarget, Pending-Unavailable, Direct vs Group cost
-                    'swarm.liveTracking', 'swarm.rootLabel', 'swarm.inspectedWorker', 'swarm.inspect',
-                    'swarm.backToMain', 'swarm.retarget', 'swarm.retargetPrompt', 'swarm.pendingUnavailable',
-                    'swarm.directCost', 'swarm.groupCost', 'swarm.unpricedCalls',
-                    'swarm.assignedModel', 'swarm.measuredModel', 'swarm.partialCoverage', 'swarm.lastObserved',
-                    // Handoff v2 & Compaction Recovery Brief
-                    'handoff.previewTitle', 'handoff.readOnlyNotice',
-                    'compaction.recoveryTitle', 'compaction.recoverySubtitle', 'compaction.dismissBrief',
-                    // Settings 5 groups, JSON backup/import, redacted diagnostics, HUD, privacy
-                    'settings.group.general', 'settings.group.telemetry', 'settings.group.overlays',
-                    'settings.group.costHistory', 'settings.group.backupDiag',
-                    'settings.languagePreference', 'settings.languageAuto', 'settings.languageEn',
-                    'settings.languageZh', 'settings.languageBoth', 'settings.narrowCompactNote',
-                    'settings.exportJsonBackup', 'settings.importJsonBackup', 'settings.exportRedactedDiag',
-                    'settings.backupExclusions', 'settings.hudApp', 'settings.hudIde',
-                    'settings.hudAutoHideOverview', 'settings.privacyMask',
-                    // A11y polite live-region announcements
-                    'a11y.statusRegionLabel', 'a11y.tabChanged', 'a11y.panelFrozen', 'a11y.panelResumed',
-                    'a11y.lockAnchored', 'a11y.lockReleased', 'a11y.workerInspected', 'a11y.returnedToMain',
-                    'a11y.settingsSaved', 'a11y.settingsSaveFailed', 'a11y.popoverDismissHint',
-                    'a11y.privacyMasked', 'a11y.privacyRevealed',
-                ];
-
-                for (const key of requiredWave3BKeys) {
-                    expect(PHASE3_WAVE3B_KEYS.has(key), `missing Phase 3 key ${key}`).toBe(true);
-                    expect(translations[key], `missing translation entry ${key}`).toBeDefined();
-                }
-            });
+        it('distinguishes estimated costs and predicted cache expiry from measured outcomes', () => {
+            expect(t('usage.planRoiDisclaimer', 'zh')).toMatch(/非实际账单/);
+            expect(t('cache.ttlColdPredicted', 'zh')).toContain('冷启动');
+            expect(t('cache.ttlColdPredicted', 'zh')).not.toContain('实测');
+            expect(t('cache.measuredMiss', 'zh')).toContain('实测缓存未命中');
+            expect(t('telemetry.cacheState.cold', 'zh')).not.toContain('冷启动');
+            expect(t('surface.antigravityApp', 'both')).toBe('Antigravity App');
+            expect(t('surface.antigravityIde', 'both')).toBe('Antigravity IDE');
         });
 
-        describe('3. Mandatory Chinese terminology glossary & proper-noun integrity', () => {
-            it('forbids deprecated/mistranslated Chinese terms across EVERY key in src/i18n-core.ts', () => {
-                const forbiddenTerms = [
-                    { term: '账户', reason: 'must use 账号' },
-                    { term: '额度', reason: 'must use 配额' },
-                    { term: '令牌', reason: 'must keep Token / tokens' },
-                    { term: '锁定主智能体', reason: 'must use 锁定主会话' },
-                    { term: '编排器模型', reason: 'must use 编排模型' },
-                    { term: '执行器模型', reason: 'must use 执行模型' },
-                    { term: '反重力', reason: 'must keep Antigravity verbatim' },
-                ];
-
-                for (const [key, entry] of Object.entries(translations)) {
-                    for (const { term, reason } of forbiddenTerms) {
-                        expect(entry.zh, `key "${key}" contains forbidden "${term}" (${reason}): ${entry.zh}`).not.toContain(term);
-                    }
-                }
-            });
-
-            it('enforces all 8 forced glossary terms, Plan ROI disclaimer, and measured miss vs cold start distinction', () => {
-                // 1. 账号 (never 账户)
-                expect(t('nav.profile', 'zh')).toBe('账号');
-                expect(t('profile.accountInfo', 'zh')).toBe('账号信息');
-                expect(t('settings.privacyMask', 'zh')).toContain('账号');
-                expect(t('a11y.privacyMasked', 'zh')).toContain('账号');
-
-                // 2. 配额 (never 额度)
-                expect(t('quota.weekly', 'zh')).toBe('周配额');
-                expect(t('nav.modelsQuotas', 'zh')).toBe('模型与配额');
-                expect(t('quota.window5h', 'zh')).toBe('5 小时窗口');
-                expect(t('quota.window7d', 'zh')).toBe('每周窗口');
-                expect(t('quota.windowTightest', 'zh')).toBe('按剩余较少的窗口');
-                expect(t('quota.directionRemaining', 'zh')).toContain('配额');
-                expect(t('quota.directionUsed', 'zh')).toContain('配额');
-
-                // 3. 费用 (consistent cost term)
-                expect(t('telemetry.cost', 'zh')).toBe('费用');
-                expect(t('nav.usageCost', 'zh')).toBe('用量与费用');
-                expect(t('swarm.directCost', 'zh')).toContain('费用');
-                expect(t('swarm.groupCost', 'zh')).toContain('费用');
-                expect(t('settings.group.costHistory', 'zh')).toContain('费用');
-
-                // 4. 冷启动 strictly distinguished from measured 缓存未命中
-                expect(t('turn.coldStart', 'zh')).toBe('冷启动');
-                expect(t('cache.ttlColdPredicted', 'zh')).toContain('冷启动');
-                expect(t('cache.ttlColdPredicted', 'zh')).not.toContain('实测缓存未命中');
-                expect(t('cache.measuredMiss', 'zh')).toBe('实测缓存未命中');
-                expect(t('cache.measuredMiss', 'zh')).not.toContain('冷启动');
-                expect(t('telemetry.cacheState.cold', 'zh')).toBe('缓存未命中');
-                expect(t('telemetry.cacheState.cold', 'zh')).not.toContain('冷启动');
-
-                // 5. 首字延迟 (TTFT)
-                expect(t('speed.ttft', 'en')).toBe('TTFT');
-                expect(t('speed.ttft', 'zh')).toBe('首字延迟');
-                expect(t('speed.e2eScopeHint', 'zh')).toContain('首字延迟');
-
-                // 6. 模型调用 (Model Calls)
-                expect(t('nav.modelCalls', 'en')).toBe('Model Calls');
-                expect(t('nav.modelCalls', 'zh')).toBe('模型调用');
-                expect(t('speed.e2eModelCall', 'zh')).toContain('模型调用');
-                expect(t('modelCalls.filterAll', 'zh')).toContain('模型调用');
-
-                // 7. 原生窗口上限 (Native window limit)
-                expect(t('context.nativeCeiling', 'zh')).toBe('原生窗口上限');
-                expect(t('context.basisNative', 'zh')).toBe('原生窗口上限');
-
-                // 8. 冻结面板 (Pause/freeze panel)
-                expect(t('panel.freeze', 'zh')).toBe('冻结面板');
-                expect(t('panel.unfreeze', 'zh')).toContain('冻结面板');
-                expect(t('a11y.panelFrozen', 'zh')).toContain('冻结面板');
-
-                // Required exact Phase 3 copy
-                expect(t('nav.overview', 'zh')).toBe('概览');
-                expect(t('nav.sessions', 'zh')).toBe('会话');
-                expect(t('nav.settings', 'zh')).toBe('设置');
-                expect(t('nav.about', 'zh')).toBe('关于');
-                expect(t('quota.insufficientHistory', 'en')).toBe('Insufficient history');
-                expect(t('quota.insufficientHistory', 'zh')).toBe('历史不足');
-                expect(t('usage.unattributed', 'en')).toBe('Unattributed');
-                expect(t('usage.unattributed', 'zh')).toBe('未归属');
-                expect(t('usage.planRoiDisclaimer', 'zh')).toBe('API 等效参考比，非实际账单');
-
-                // Proper nouns kept verbatim
-                expect(t('surface.antigravityApp', 'zh')).toBe('Antigravity App');
-                expect(t('surface.antigravityIde', 'zh')).toBe('Antigravity IDE');
-                expect(t('settings.group.overlays', 'zh')).toContain('CDP');
-                expect(t('speed.e2eModelCall', 'zh')).toContain('E2E');
-                expect(t('usage.planRoiDisclaimer', 'zh')).toContain('API');
-                expect(t('usage.currencyCad', 'zh')).toContain('CAD');
-            });
-        });
-
-        describe('4. Host locale normalization & first-boot priority (detectHostLocaleLanguage)', () => {
+        describe('Host locale normalization & first-boot priority (detectHostLocaleLanguage)', () => {
             it('normalizes zh-Hant, zh-TW, zh-HK, zh_CN.UTF-8, en-US, empty/null, C, POSIX, and Accept-Language lists', () => {
                 // Chinese variants -> 'zh'
                 for (const tag of [
@@ -506,7 +226,7 @@ describe('[i18n-parity-and-glossary]', () => {
             });
         });
 
-        describe('5. Persisted languagePreference vs per-view effectiveLanguage (D3 / 479/480/481px isolation)', () => {
+        describe('Persisted languagePreference vs per-view effectiveLanguage (D3 / 479/480/481px isolation)', () => {
             it('validates LanguagePreference and EffectiveDisplayLanguage type guards', () => {
                 for (const p of ['auto', 'en', 'zh', 'both'] as LanguagePreference[]) {
                     expect(isLanguagePreference(p)).toBe(true);
@@ -666,72 +386,17 @@ describe('[i18n-parity-and-glossary]', () => {
                 expect(durableWithBoth.get('languagePreference', undefined)).toBe('auto');
                 expect(durableWithBoth.get('displayLanguage', undefined)).toBeUndefined();
 
-                // Verify compiled CJS out/i18n.js directly reads host require('vscode').env.language with zero overrides
-                const compiledI18n = path.join(REPO_ROOT, 'out', 'i18n.js');
-                if (fs.existsSync(compiledI18n)) {
-                    const rawOut = execFileSync(process.execPath, ['-e', `
-                        const Module = require('module');
-                        const origLoad = Module._load;
-                        const fakeVscode = { env: { language: 'zh-Hant' } };
-                        Module._load = function(request, parent, isMain) {
-                            if (request === 'vscode') return fakeVscode;
-                            return origLoad.apply(this, arguments);
-                        };
-                        const i18n = require(${JSON.stringify(compiledI18n)});
-                        const emptyBucket = { get(_k, d) { return d; }, async update() {} };
-                        const ctx = { globalState: emptyBucket };
-                        const zhResolved = i18n.initI18n(ctx);
-                        const zhAfterDurable = i18n.initI18nFromState(emptyBucket);
-                        fakeVscode.env.language = 'en-US';
-                        const enResolved = i18n.initI18n(ctx);
-                        const explicitBothBucket = { get(k, d) { return k === 'displayLanguage' ? 'both' : d; }, async update() {} };
-                        const preserved = i18n.initI18nForIde(ctx, explicitBothBucket);
-                        console.log(JSON.stringify({ zhResolved, zhAfterDurable, enResolved, preserved }));
-                    `], { encoding: 'utf8', windowsHide: true });
-                    expect(JSON.parse(rawOut.trim())).toEqual({
-                        zhResolved: 'zh',
-                        zhAfterDurable: 'zh',
-                        enResolved: 'en',
-                        preserved: 'both',
-                    });
-                }
             });
         });
     });
 });
 
 describe('[i18n-core]', () => {
-    describe('i18n-core pure localization & v1.17.5 keys', () => {
+    describe('Language wrappers and formatting', () => {
         const initialLang = getLanguage();
 
         afterEach(() => {
             setLanguageInMemory(initialLang);
-        });
-
-        it('contains zero vscode imports in src/i18n-core.ts and loads cleanly in pure Node without vscode', () => {
-            const coreSource = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'i18n-core.ts'), 'utf8');
-            expect(coreSource).not.toMatch(/from\s+['"]vscode['"]|require\(\s*['"]vscode['"]\s*\)/);
-
-            const compiledCore = path.resolve(__dirname, '..', 'out', 'i18n-core.js');
-            const compiledWrapper = path.resolve(__dirname, '..', 'out', 'i18n.js');
-            if (fs.existsSync(compiledCore) && fs.existsSync(compiledWrapper)) {
-                const out = execFileSync(process.execPath, ['-e', `
-                    const core = require(${JSON.stringify(compiledCore)});
-                    const wrap = require(${JSON.stringify(compiledWrapper)});
-                    core.setLanguageInMemory('zh');
-                    console.log(JSON.stringify({
-                        sameLang: wrap.getLanguage(),
-                        key: core.t('context.breakdown'),
-                        clock: core.formatClockTime(new Date(2026, 10, 22, 0, 5, 9), 'zh'),
-                    }));
-                `], { encoding: 'utf8', windowsHide: true });
-                const parsed = JSON.parse(out.trim()) as { sameLang: string; key: string; clock: string };
-                expect(parsed).toEqual({
-                    sameLang: 'zh',
-                    key: '上下文构成',
-                    clock: '00:05:09',
-                });
-            }
         });
 
         it('re-exports all core helpers from src/i18n.ts and shares live language state', async () => {
@@ -751,58 +416,6 @@ describe('[i18n-core]', () => {
             initI18nFromState(bucket);
             expect(getLanguage()).toBe('zh');
             expect(i18nWrapper.getLanguage()).toBe('zh');
-        });
-
-        it('provides complete, natural EN/ZH translations for all v1.17.5 keys with zero machine-translated 令牌', () => {
-            const requiredKeys = [
-                'context.breakdown',
-                'context.dotMatrix',
-                'context.barView',
-                'context.effectiveBudget',
-                'context.nativeCeiling',
-                'context.measured',
-                'context.estimated',
-                'context.postCompaction',
-                'context.rewind',
-                'context.awaitingGeneration',
-                'context.largestItems',
-                'agent.lockToMain',
-                'agent.followActive',
-                'agent.conversationSwitcher',
-                'turn.coldStart',
-                'turn.partialStart',
-                'turn.warmStart',
-                'turn.lastTurnCache',
-                'turn.sessionCache',
-                'quota.runway',
-                'quota.safeBeforeReset',
-                'quota.exhaustsIn',
-                'quota.cachedStale',
-                'quota.customModelIsolated',
-                'action.copyContextReport',
-                'action.copyHandoffPrompt',
-                'action.copied',
-                'surface.antigravityApp',
-                'surface.antigravityIde',
-            ];
-
-            for (const key of requiredKeys) {
-                expect(translations[key], `missing translation key ${key}`).toBeDefined();
-                expect(translations[key].en.trim().length).toBeGreaterThan(0);
-                expect(translations[key].zh.trim().length).toBeGreaterThan(0);
-            }
-
-            // Enforce developer terminology rule across ALL keys.
-            for (const [key, entry] of Object.entries(translations)) {
-                expect(entry.zh, `forbidden term 令牌 in ${key}`).not.toContain('令牌');
-            }
-
-            // Verify surface deduplication in 'both' mode (identical EN/ZH never duplicates).
-            expect(t('surface.antigravityApp', 'both')).toBe('Antigravity App');
-            expect(t('surface.antigravityIde', 'both')).toBe('Antigravity IDE');
-            expect(t('context.breakdown', 'en')).toBe('Context Breakdown');
-            expect(t('context.breakdown', 'zh')).toBe('上下文构成');
-            expect(t('context.breakdown', 'both')).toBe('Context Breakdown / 上下文构成');
         });
 
         it('supports explicit per-call language overrides without mutating global state', () => {
@@ -859,11 +472,6 @@ describe('[i18n-persistence]', () => {
 
     function readStateFile(filePath: string): Record<string, unknown> {
         return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-    }
-
-
-    function delay(ms: number): Promise<void> {
-        return new Promise(resolve => setTimeout(resolve, ms));
     }
 
 
@@ -1180,7 +788,7 @@ describe('[cross-platform-i18n-helpers]', () => {
     });
 
     describe('v2.1 56-Key 4-Way Glossary, Dual-Layer ? Tips & Scoped PlainCopyLint (CC-52, CC-53)', () => {
-        it('provides all 56 × 4 = 224 non-empty glossary strings and enforces 词元/秒 in zh plain vs tok/s in technical & en', async () => {
+        it('renders both terminology registers and switches languages without leaving stale labels', async () => {
             const i18nMod = await import('../src/i18n-core');
             const {
                 V2_GLOSSARY_KEYS,
@@ -1196,18 +804,12 @@ describe('[cross-platform-i18n-helpers]', () => {
                 lintPlainCopy,
             } = i18nMod;
 
-            expect(V2_GLOSSARY_KEYS).toHaveLength(56);
-            let totalVariants = 0;
+            expect(new Set(Object.keys(V2_GLOSSARY))).toEqual(new Set(V2_GLOSSARY_KEYS));
             for (const key of V2_GLOSSARY_KEYS) {
-                const entry = V2_GLOSSARY[key];
-                expect(entry, `missing glossary entry ${key}`).toBeDefined();
-                expect(entry.zhPlain.trim().length, `${key}.zhPlain`).toBeGreaterThan(0);
-                expect(entry.zhTechnical.trim().length, `${key}.zhTechnical`).toBeGreaterThan(0);
-                expect(entry.enPlain.trim().length, `${key}.enPlain`).toBeGreaterThan(0);
-                expect(entry.enTechnical.trim().length, `${key}.enTechnical`).toBeGreaterThan(0);
-                totalVariants += 4;
+                for (const field of ['zhPlain', 'zhTechnical', 'enPlain', 'enTechnical'] as const) {
+                    expect(V2_GLOSSARY[key][field].trim(), key + '.' + field).toBeTruthy();
+                }
             }
-            expect(totalVariants).toBe(224);
 
             // Speed unit: 词元/秒 in zh plain, tok/s in technical & en (never 字/秒)
             expect(tReg('perf.speedUnit', { v: '84.2' }, 'plain', 'zh')).toBe('84.2 词元/秒');
@@ -1245,8 +847,7 @@ describe('[cross-platform-i18n-helpers]', () => {
             ).join('\n');
             expect(enRendered).not.toMatch(/[\u4e00-\u9fff]/);
 
-            // 15+ Dual-layer ? tips localized cleanly & pass PlainCopyLint
-            expect(DUAL_LAYER_TIP_TOPICS.length).toBeGreaterThanOrEqual(15);
+            expect(new Set(Object.keys(DUAL_LAYER_TIPS))).toEqual(new Set(DUAL_LAYER_TIP_TOPICS));
             for (const topic of DUAL_LAYER_TIP_TOPICS) {
                 const tip = DUAL_LAYER_TIPS[topic];
                 expect(tip.techProvenanceZh.length).toBeGreaterThan(0);

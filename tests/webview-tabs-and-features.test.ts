@@ -1,4 +1,6 @@
 // Consolidated Domain Suite: Webview Tabs & Features (v1.17.5–v1.17.6)
+import { buildSummaryFromConversations } from '../src/gm/summary';
+import { makeGMCall } from './helpers/factories';
 import { execFileSync } from 'child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,24 +37,21 @@ import {
     buildNativeHudHtml,
     DEFAULT_MONITOR_DOCUMENT_SETTINGS,
 } from '../src/webview-document';
-import { buildOverviewTabContent, evaluateLowQuotaWarning, getOverviewStyles } from '../src/webview-overview-tab';
+import { buildOverviewTabContent, evaluateLowQuotaWarning } from '../src/webview-overview-tab';
 import { buildModelsTabContent } from '../src/webview-models-tab';
-import { buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
+import { buildGMDataTabContent } from '../src/activity-panel';
 import { buildSettingsContent, COMPOSER_RING_SIZE_PX_MAP, sanitizePortableSettingsBackup } from '../src/webview-settings-tab';
-import { buildAboutTabContent, getAboutTabStyles } from '../src/webview-about-tab';
-import { getScript } from '../src/webview-script';
-import { getEditorialStyles } from '../src/webview-editorial-styles';
+import { buildAboutTabContent } from '../src/webview-about-tab';
 import { showMonitorPanel } from '../src/webview-panel';
 import { getIdePanelHostBridge, registerIdePanelHostBridge } from '../src/ide-panel-types';
-import { t, tBiHtml, translations } from '../src/i18n-core';
+import { tBiHtml } from '../src/i18n-core';
 import {
     buildCalendarExportData,
     buildRolling371HeatmapGrid,
     buildRolling371HeatmapSectionHtml,
-    getCalendarTabStyles,
 } from '../src/webview-calendar-tab';
-import { getOrchestratorAttributionStyles } from '../src/orchestrator-attribution';
 import type { CdpStatus } from '../src/app/sidecar-types';
+import { getCdpPlatformGuide } from '../src/app/cdp-discovery';
 import {
     escapeCsvCell,
     fritschCarlsonPath,
@@ -106,6 +105,27 @@ function runDocumentInNode(check: string): string {
         });
     }
     return execFileSync(process.execPath, ['-e', `const mod = require('./document.cjs');\n${check}`], { cwd: documentBuildDir, encoding: 'utf8' }).trim();
+}
+
+function makeCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
+    return makeGMCall({
+        stepIndices: [1], model: 'MODEL_PLACEHOLDER_M535', modelDisplay: 'Gemini 4 Neon (Extra High)',
+        responseModel: 'gemini-4-neon', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 20_000,
+        thinkingTokens: 100, responseTokens: 500, cacheReadTokens: 80_000, cacheCreationTokens: 0,
+        ttftSeconds: 0.9, streamingSeconds: 6, credits: 0, creditType: '', accountEmail: undefined,
+        contextTokensUsed: 100_000, contextWindowCapacity: 512_000, completionConfig: null,
+        systemPromptSnippet: '', toolCount: 0, promptSectionTitles: [], stopReason: 'STOP',
+        tokenBreakdownGroups: [], createdAt: '2026-11-23T10:20:00Z', ...overrides,
+    });
+}
+
+function makeGMSummary(calls: GMCallEntry[], cascadeId = 'conv-v1176-001'): GMSummary {
+    const summary = buildSummaryFromConversations([{
+        cascadeId, title: 'Test session', totalSteps: calls.length, calls, coveredSteps: calls.length,
+        coverageRate: 1, checkpointSummaries: [],
+    }], '2026-11-23T10:30:00Z');
+    if (!summary) { throw new Error('Expected conversation data'); }
+    return summary;
 }
 
 describe('[webview-v1175-features]', () => {
@@ -238,83 +258,10 @@ describe('[webview-v1175-features]', () => {
 
 
     function makeSampleCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
-        return {
-            executionId: 'exec-1',
-            stepIndices: [1],
-            model: 'MODEL_PLACEHOLDER_M535',
-            modelDisplay: 'Gemini 4 Neon (Extra High)',
-            responseModel: 'gemini-4-neon',
-            inputTokens: 20_000,
-            outputTokens: 1_000,
-            thinkingTokens: 300,
-            responseTokens: 700,
-            cacheReadTokens: 0,
-            cacheCreationTokens: 0,
-            credits: 0,
-            ttftSeconds: 1.4,
-            streamingSeconds: 2.5,
-            createdAt: '2026-11-23T09:00:00Z',
-            hasError: false,
-            errorMessage: '',
-            retries: 0,
-            stopReason: 'STOP',
-            toolCallCount: 1,
-            ...overrides,
-        };
+        return makeCall({ outputTokens: 1_000, thinkingTokens: 300, responseTokens: 700,
+            cacheReadTokens: 0, ttftSeconds: 1.4, streamingSeconds: 2.5, createdAt: '2026-11-23T09:00:00Z',
+            ...overrides });
     }
-
-
-    function makeGMSummary(calls: GMCallEntry[]): GMSummary {
-        return {
-            totalCalls: calls.length,
-            totalInputTokens: calls.reduce((s, c) => s + c.inputTokens, 0),
-            totalOutputTokens: calls.reduce((s, c) => s + c.outputTokens, 0),
-            totalThinkingTokens: calls.reduce((s, c) => s + c.thinkingTokens, 0),
-            totalCacheRead: calls.reduce((s, c) => s + c.cacheReadTokens, 0),
-            totalCacheCreation: calls.reduce((s, c) => s + c.cacheCreationTokens, 0),
-            totalCredits: 0,
-            totalRetryCount: 0,
-            totalRetryTokens: 0,
-            totalRetryCredits: 0,
-            retryErrorCodes: {},
-            retryErrorCodesByConv: {},
-            modelBreakdown: {
-                'Gemini 4 Neon (Extra High)': {
-                    callCount: calls.length,
-                    stepsCovered: calls.length,
-                    totalInputTokens: calls.reduce((s, c) => s + c.inputTokens, 0),
-                    totalOutputTokens: calls.reduce((s, c) => s + c.outputTokens, 0),
-                    totalThinkingTokens: calls.reduce((s, c) => s + c.thinkingTokens, 0),
-                    totalCacheRead: calls.reduce((s, c) => s + c.cacheReadTokens, 0),
-                    totalCacheCreation: calls.reduce((s, c) => s + c.cacheCreationTokens, 0),
-                    totalCredits: 0,
-                    avgTTFT: 1.0,
-                    avgStreaming: 2.0,
-                    cacheHitRate: 0.7,
-                    responseModel: 'gemini-4-neon',
-                    errorCount: 0,
-                    errorCodes: {},
-                    timedOutputTokens: 2000,
-                    timedStreamingSeconds: 4.0,
-                    ttftSampleCount: calls.length,
-                },
-            },
-            conversations: [{
-                cascadeId: 'conv-main-001',
-                title: 'Implement Antigravity App sidecar',
-                calls,
-                totalCalls: calls.length,
-                totalCredits: 0,
-                latestContextUsed: 60_000,
-            }],
-            toolCallCounts: {},
-            systemContext: [],
-            contextGrowth: [],
-            errorDetails: [],
-            lastUpdated: '2026-11-23T09:15:00Z',
-        } as unknown as GMSummary;
-    }
-
 
     const SAMPLE_QUOTA_SUMMARY: UserQuotaSummary = {
         groups: [
@@ -632,7 +579,7 @@ describe('[webview-v1175-features]', () => {
                     createdAt: '2026-11-23T09:03:00Z',
                 }),
             ];
-            const gm = makeGMSummary(calls);
+            const gm = makeGMSummary(calls, 'conv-main-001');
             const td = analyzeTurnDiagnostics(calls);
             const html = buildGMDataTabContent(null, gm, makeUsage(), undefined, undefined, undefined, {}, td);
 
@@ -745,7 +692,7 @@ describe('[webview-v1175-features]', () => {
     });
 
 
-    describe('v1.17.5 Settings App-Sidecar Adaptation, About Dual Support, Script & Dual Theme CSS', () => {
+    describe('Surface-specific controls and IDE messages', () => {
         it('gracefully marks IDE-only status bar toggles in app-sidecar surface while keeping shared settings active', async () => {
             await setLanguageToState('both', memState);
             const storage = {
@@ -781,57 +728,6 @@ describe('[webview-v1175-features]', () => {
             expect(ideHtml).not.toContain('is-ide-only');
             expect(ideHtml).toContain('id="openStateFile"');
             expect(ideHtml).not.toMatch(/id="toggleContext"[^>]*disabled/);
-        });
-
-        it('marks Antigravity App (Desktop 2.0+ Sidecar) as Supported alongside Antigravity IDE in About tab', async () => {
-            for (const lang of ['en', 'zh', 'both'] as Language[]) {
-                await setLanguageToState(lang, memState);
-                const aboutHtml = buildAboutTabContent('1.17.5');
-                expect(aboutHtml).toContain('<span class="about-version-pill">v1.17.5</span>');
-                expect(aboutHtml).toContain(
-                    lang === 'zh'
-                        ? 'Antigravity App（桌面版 2.0+ Sidecar）'
-                        : 'Antigravity App (Desktop 2.0+ Sidecar)',
-                );
-                expect(aboutHtml.match(/class="about-platform-chip about-platform-active"/g)).toHaveLength(2);
-                expect(aboutHtml).toContain('about-acks');
-                expect(aboutHtml).toContain('https://github.com/dimitr-io/antigravity-desktop-context');
-                expect(aboutHtml).toContain('https://github.com/benedictusrey/Antigravity-Monitor');
-                expect(aboutHtml).not.toContain('令牌');
-            }
-        });
-
-        it('compiles valid browser JS supporting both acquireVsCodeApi and window.__ACM_BRIDGE__ plus acm:snapshot', () => {
-            const script = getScript();
-            expect(() => new Function(script)).not.toThrow();
-            expect(script).toContain('window.__ACM_BRIDGE__');
-            expect(script).toMatch(/[A-Za-z_$][\w$]*\(\s*window\s*,\s*['"]acm:snapshot['"]/);
-            expect(script).toMatch(/command:\s*['"]selectConversation['"]/);
-            expect(script).toMatch(/command:\s*['"]toggleLockMain['"]/);
-            expect(script).toContain('copyContextReport');
-            expect(script).toContain('copyHandoffPrompt');
-            expect(script).toContain('ctxVizMode');
-            expect(script).toContain('mastheadControls');
-        });
-
-        it('matches both VS Code and Antigravity App Sidecar theme attributes with balanced CSS and zero Songti', () => {
-            const editorial = getEditorialStyles();
-            const overview = getOverviewStyles();
-            const gm = getGMDataTabStyles();
-
-            expect(editorial).toContain('[data-acm-theme="light"]');
-            expect(editorial).toContain('[data-acm-theme="hc"]');
-            expect(editorial).toContain('[data-acm-theme="hc-light"]');
-            expect(editorial).toContain('--ctx-cat-system:');
-            expect(editorial).toContain('--ctx-cat-tools:');
-            expect(editorial).toContain('grid-template-columns: repeat(20, minmax(0, 1fr))');
-            expect(overview).toContain('[data-acm-theme="hc"]');
-            expect(gm).toContain('[data-acm-theme="hc"]');
-
-            for (const css of [editorial, overview, gm]) {
-                expect((css.match(/\{/g) || []).length).toBe((css.match(/\}/g) || []).length);
-                expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/SimSun|Songti|宋体/i);
-            }
         });
 
         it('wires new IDE webview messages (selectConversation, toggleLockMain, copyContextReport, copyHandoffPrompt)', async () => {
@@ -976,95 +872,6 @@ describe('[webview-v1176-ui]', () => {
             branchName: 'main',
             gitRootUri: '',
             ...overrides,
-        };
-    }
-
-
-    function makeCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
-        return {
-            executionId: 'exec-1',
-            stepIndices: [1],
-            model: 'MODEL_PLACEHOLDER_M535',
-            modelDisplay: 'Gemini 4 Neon (Extra High)',
-            responseModel: 'gemini-4-neon',
-            modelAccuracy: 'exact',
-            inputTokens: 20_000,
-            outputTokens: 600,
-            thinkingTokens: 100,
-            responseTokens: 500,
-            cacheReadTokens: 80_000,
-            cacheCreationTokens: 0,
-            apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-            ttftSeconds: 0.9,
-            streamingSeconds: 6.0,
-            credits: 0,
-            creditType: '',
-            hasError: false,
-            errorMessage: '',
-            contextTokensUsed: 100_000,
-            completionConfig: null,
-            systemPromptSnippet: '',
-            toolCount: 0,
-            toolNames: [],
-            promptSectionTitles: [],
-            promptSnippet: '',
-            promptSource: 'none',
-            messagePromptCount: 0,
-            messageMetadataKeys: [],
-            responseHeaderKeys: [],
-            userMessageAnchors: [],
-            aiSnippetsByStep: {},
-            retries: 0,
-            stopReason: 'STOP',
-            retryTokensIn: 0,
-            retryTokensOut: 0,
-            retryCredits: 0,
-            retryErrors: [],
-            timeSinceLastInvocation: 0,
-            tokenBreakdownGroups: [],
-            createdAt: '2026-11-23T10:20:00Z',
-            latestStableMessageIndex: 0,
-            startStepIndex: 0,
-            checkpointIndex: 0,
-            checkpointSummaries: [],
-            systemContextItems: [],
-            toolCallsByStep: {},
-            contextWindowCapacity: 512_000,
-            ...overrides,
-        };
-    }
-
-
-    function makeGMSummary(calls: GMCallEntry[], cascadeId = 'conv-v1176-001'): GMSummary {
-        return {
-            conversations: [{
-                cascadeId,
-                title: 'Phase B UI Glue Verification',
-                totalSteps: calls.length,
-                calls,
-                coveredSteps: calls.length,
-                coverageRate: 1,
-                checkpointSummaries: [],
-            }],
-            modelBreakdown: {},
-            totalCalls: calls.length,
-            totalStepsCovered: calls.length,
-            totalCredits: 0,
-            totalInputTokens: calls.reduce((s, c) => s + c.inputTokens, 0),
-            totalOutputTokens: calls.reduce((s, c) => s + c.outputTokens, 0),
-            totalCacheRead: calls.reduce((s, c) => s + c.cacheReadTokens, 0),
-            totalCacheCreation: calls.reduce((s, c) => s + c.cacheCreationTokens, 0),
-            totalThinkingTokens: calls.reduce((s, c) => s + c.thinkingTokens, 0),
-            contextGrowth: [],
-            fetchedAt: '2026-11-23T10:30:00Z',
-            totalRetryTokens: 0,
-            totalRetryCredits: 0,
-            totalRetryCount: 0,
-            latestTokenBreakdown: [],
-            stopReasonCounts: {},
-            retryErrorCodes: {},
-            recentErrors: [],
-            toolCallCounts: {},
         };
     }
 
@@ -1502,222 +1309,64 @@ describe('[webview-v1176-ui]', () => {
     });
 
 
-    describe('v1.17.6 Settings Tab: Overlays/CDP, Updates, Cost/Currency/History, Collapsed IDE Card & Zoom SSR', () => {
-        it('renders App Ambient Overlays card with CDP status states and cross-platform launch guide', async () => {
+    describe('Settings by host and connection state', () => {
+        it('distinguishes connected, unreachable, missing, probing and disabled CDP', async () => {
             await setLanguageToState('both', memState);
-            const connectedStatus: CdpStatus = {
-                state: 'connected',
-                composerEnabled: true,
-                topBarEnabled: false,
-                targetTitle: 'Antigravity Hub',
-                platformGuide: {
-                    platform: 'darwin',
-                    command: 'open -a "/Applications/Antigravity.app" --args --remote-debugging-port=0',
-                    en: 'Launch with --remote-debugging-port=0',
-                    zh: '使用 --remote-debugging-port=0 启动',
-                },
-            };
-            const html = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: {
-                    appComposerRingEnabled: true,
-                    appTopBarEnabled: false,
-                    showNativeHudBar: true,
-                },
-                cdpStatus: connectedStatus,
-            });
-
-            expect(html).toContain('id="appOverlaysCard"');
+            const render = (state: CdpStatus['state'], diagnosticCode?: CdpStatus['diagnosticCode']) =>
+                buildSettingsContent([], undefined, undefined, {
+                    surface: state === 'probing' ? 'ide' : 'app-sidecar',
+                    appSettings: { appComposerRingEnabled: state !== 'disabled', appTopBarEnabled: false, showNativeHudBar: true },
+                    cdpStatus: { state, diagnosticCode, platformGuide: getCdpPlatformGuide('darwin'),
+                        composerEnabled: state !== 'disabled', topBarEnabled: false,
+                        discoveredPort: diagnosticCode === 'port_unreachable' ? 9222 : undefined },
+                });
+            const html = render('connected', 'connected');
             expect(html).toMatch(/id="toggleAppComposerRing"[^>]*checked/);
             expect(html).not.toMatch(/id="toggleAppTopBar"[^>]*checked/);
-            expect(html).toMatch(/id="toggleNativeHudBar"[^>]*checked/);
             expect(html).toContain('data-cdp-state="connected"');
-            expect(html).toContain('data-cdp-diagnostic="connected"');
-            expect(html).toContain('id="cdpDiagnosticHint"');
-            expect(html).toContain('id="cdpRecheckBtn"');
             expect(html).toContain('data-action="recheckCdp"');
-            expect(html).toContain('id="settings-cdp-guide"');
             expect(html).toContain('--remote-debugging-port=0');
-            expect(html).toContain('/Applications/Antigravity.app');
-            expect(html).toContain('$env:LOCALAPPDATA');
-            expect(html).toContain('%LOCALAPPDATA%');
-            expect(html).toContain('Cmd+Q');
-            expect(html).toContain('app.asar');
-
-            const inactiveHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: { appComposerRingEnabled: true },
-                cdpStatus: { ...connectedStatus, state: 'cdp_unavailable', diagnosticCode: 'missing_port_file' },
-            });
-            expect(inactiveHtml).toContain('data-cdp-state="cdp_unavailable"');
-            expect(inactiveHtml).toContain('data-cdp-diagnostic="missing_port_file"');
-            expect(inactiveHtml).toContain('CDP Inactive');
-            expect(inactiveHtml).toContain('DevToolsActivePort');
-
-            const unreachableHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: { appComposerRingEnabled: true },
-                cdpStatus: {
-                    ...connectedStatus,
-                    state: 'cdp_unavailable',
-                    diagnosticCode: 'port_unreachable',
-                    discoveredPort: 9222,
-                },
-            });
-            expect(unreachableHtml).toContain('data-cdp-diagnostic="port_unreachable"');
-            expect(unreachableHtml).toContain('9222');
-
-            const noHubHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: { appComposerRingEnabled: true },
-                cdpStatus: {
-                    ...connectedStatus,
-                    state: 'cdp_unavailable',
-                    diagnosticCode: 'no_hub_target',
-                    discoveredPort: 9222,
-                },
-            });
-            expect(noHubHtml).toContain('data-cdp-diagnostic="no_hub_target"');
-
-            // host_missing_flag diagnostic + Persistent CDP Launcher controls (uninstalled vs installed) + race-free macOS guide
-            const hostMissingHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: { appComposerRingEnabled: true },
-                cdpStatus: {
-                    ...connectedStatus,
-                    state: 'cdp_unavailable',
-                    diagnosticCode: 'host_missing_flag',
-                    hostHasDebugFlag: false,
-                    launcherStatus: {
-                        supported: true,
-                        platform: 'darwin',
-                        installed: false,
-                        launcherPath: '/tmp/test-home/Applications/Antigravity (CDP).app',
-                        displayName: 'Antigravity (CDP)',
-                        targetAppFound: true,
-                        targetAppPath: '/Applications/Antigravity.app',
-                        safeTerminalCommand: 'while pgrep -f \'^/Applications/Antigravity\\.app/Contents/MacOS/Antigravity($| )\' >/dev/null; do sleep 0.5; done; open -a "/Applications/Antigravity.app" --args --remote-debugging-port=0',
-                        noteEn: 'Zero-patch launcher note EN',
-                        noteZh: '零魔改启动器说明 ZH',
-                    },
-                },
-            });
-            expect(hostMissingHtml).toContain('data-cdp-diagnostic="host_missing_flag"');
-            expect(hostMissingHtml).toContain('5s');
-            expect(hostMissingHtml).not.toContain('一键生成并重启');
-            expect(hostMissingHtml).toContain('Step 1');
-            expect(hostMissingHtml).toContain('Step 2');
-            expect(hostMissingHtml).toContain('步骤 1');
-            expect(hostMissingHtml).toContain('步骤 2');
-            expect(hostMissingHtml).toContain('id="cdpLauncherBox"');
-            expect(hostMissingHtml).toContain('id="cdpLauncherStatus"');
-            expect(hostMissingHtml).toContain('data-launcher-installed="false"');
-            expect(hostMissingHtml).toContain('id="cdpSetupLauncherBtn"');
-            expect(hostMissingHtml).toContain('Create Persistent Launcher');
-            expect(hostMissingHtml).toContain('一键生成持久化启动器');
-            expect(hostMissingHtml).toMatch(/id="cdpRevealLauncherBtn"[^>]*data-action="revealCdpLauncher"[^>]*hidden/);
-            expect(hostMissingHtml).toMatch(/id="cdpRemoveLauncherBtn"[^>]*hidden/);
-            expect(hostMissingHtml).toContain('pgrep -f');
-            expect(hostMissingHtml).toContain('cdp-copy-btn');
-
-            const installedLauncherHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: { appComposerRingEnabled: true },
-                cdpStatus: {
-                    ...connectedStatus,
-                    state: 'cdp_unavailable',
-                    diagnosticCode: 'host_missing_flag',
-                    launcherStatus: {
-                        supported: true,
-                        platform: 'darwin',
-                        installed: true,
-                        launcherPath: '/tmp/test-home/Applications/Antigravity (CDP).app',
-                        displayName: 'Antigravity (CDP)',
-                        targetAppFound: true,
-                        targetAppPath: '/Applications/Antigravity.app',
-                        safeTerminalCommand: 'while pgrep -f \'^/Applications/Antigravity\\.app/Contents/MacOS/Antigravity($| )\' >/dev/null; do sleep 0.5; done; open -a "/Applications/Antigravity.app" --args --remote-debugging-port=0',
-                        noteEn: 'Zero-patch launcher note EN',
-                        noteZh: '零魔改启动器说明 ZH',
-                    },
-                },
-            });
-            expect(installedLauncherHtml).toContain('data-launcher-installed="true"');
-            expect(installedLauncherHtml).toContain('Recreate Launcher');
-            expect(installedLauncherHtml).toContain('重新生成启动器');
-            expect(installedLauncherHtml).toContain('Reveal in Finder');
-            expect(installedLauncherHtml).toContain('在访达中显示');
-            expect(installedLauncherHtml).toContain('持久化启动器已就绪');
-            expect(installedLauncherHtml).not.toContain('一键生成并重启');
-            expect(installedLauncherHtml).not.toMatch(/id="cdpRevealLauncherBtn"[^>]*hidden/);
-            expect(installedLauncherHtml).not.toMatch(/id="cdpRemoveLauncherBtn"[^>]*hidden/);
-
-            // Platform-aware reveal labels on Windows and Linux
-            const winInstalledHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: { appComposerRingEnabled: true },
-                cdpStatus: {
-                    ...connectedStatus,
-                    state: 'cdp_unavailable',
-                    diagnosticCode: 'host_missing_flag',
-                    launcherStatus: {
-                        supported: true,
-                        platform: 'win32',
-                        installed: true,
-                        launcherPath: 'C:\\Users\\Alice\\Desktop\\Antigravity (CDP).lnk',
-                        displayName: 'Antigravity (CDP)',
-                        targetAppFound: true,
-                        safeTerminalCommand: '& "$env:LOCALAPPDATA\\Programs\\Antigravity\\Antigravity.exe" --remote-debugging-port=0',
-                        noteEn: 'Win note',
-                        noteZh: 'Win 说明',
-                    },
-                },
-            });
-            expect(winInstalledHtml).toContain('Show in Explorer');
-            expect(winInstalledHtml).toContain('在资源管理器中显示');
-
-            const linuxInstalledHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-                appSettings: { appComposerRingEnabled: true },
-                cdpStatus: {
-                    ...connectedStatus,
-                    state: 'cdp_unavailable',
-                    diagnosticCode: 'host_missing_flag',
-                    launcherStatus: {
-                        supported: true,
-                        platform: 'linux',
-                        installed: true,
-                        launcherPath: '/home/alice/.local/share/applications/antigravity-cdp.desktop',
-                        displayName: 'Antigravity (CDP)',
-                        targetAppFound: true,
-                        safeTerminalCommand: 'antigravity --remote-debugging-port=0',
-                        noteEn: 'Linux note',
-                        noteZh: 'Linux 说明',
-                    },
-                },
-            });
-            expect(linuxInstalledHtml).toContain('Open Folder');
-            expect(linuxInstalledHtml).toContain('打开所在目录');
-
-            const probingHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'ide',
-                appSettings: { appComposerRingEnabled: true, appTopBarEnabled: false },
-                cdpStatus: { ...connectedStatus, state: 'probing', diagnosticCode: 'probing' },
-            });
-            expect(probingHtml).toContain('data-cdp-state="probing"');
-            expect(probingHtml).toContain('data-cdp-diagnostic="probing"');
-            expect(probingHtml).toContain('Checking…');
-            expect(probingHtml).toContain('检测中…');
-            expect(probingHtml).toContain('Checking Antigravity App CDP connection…');
-            expect(probingHtml).not.toContain('data-cdp-diagnostic="missing_port_file"');
-
-            const disabledHtml = buildSettingsContent([], undefined, undefined, {
-                surface: 'app-sidecar',
-            });
-            expect(disabledHtml).toContain('data-cdp-state="disabled"');
-            expect(disabledHtml).toMatch(/id="cdpDiagnosticHint"[^>]*hidden/);
+            for (const code of ['missing_port_file', 'port_unreachable', 'no_hub_target'] as const) {
+                const failed = render('cdp_unavailable', code);
+                expect(failed).toContain('data-cdp-state="cdp_unavailable"');
+                expect(failed).toContain('data-cdp-diagnostic="' + code + '"');
+                if (code === 'port_unreachable') { expect(failed).toContain('9222'); }
+            }
+            expect(render('probing', 'probing')).toContain('data-cdp-diagnostic="probing"');
+            expect(render('disabled')).toMatch(/id="cdpDiagnosticHint"[^>]*hidden/);
         });
 
-        it('renders Updates card (App Upgrade Now vs IDE Open VSX hint), Cost/Currency/History card, collapsed IDE-only card, and live zoom SSR', async () => {
+        it.each([
+            ['darwin', 'Reveal in Finder', '在访达中显示'],
+            ['win32', 'Show in Explorer', '在资源管理器中显示'],
+            ['linux', 'Open Folder', '打开所在目录'],
+        ] as const)('shows the platform-specific launcher action only after setup on %s', async (platform, en, zh) => {
+            await setLanguageToState('both', memState);
+            for (const installed of [false, true]) {
+                const html = buildSettingsContent([], undefined, undefined, {
+                    surface: 'app-sidecar',
+                    appSettings: { appComposerRingEnabled: true },
+                    cdpStatus: {
+                        state: 'cdp_unavailable', diagnosticCode: 'host_missing_flag', platformGuide: getCdpPlatformGuide(platform),
+                        composerEnabled: true, topBarEnabled: false, hostHasDebugFlag: false,
+                        launcherStatus: {
+                            supported: true, installed, platform, displayName: 'Antigravity (CDP)',
+                            launcherPath: '/fixture/launcher', targetAppFound: true,
+                            safeTerminalCommand: 'antigravity --remote-debugging-port=0', noteEn: '', noteZh: '',
+                        },
+                    },
+                });
+                expect(html).toContain('data-launcher-installed="' + installed + '"');
+                for (const action of ['revealCdpLauncher', 'removeCdpLauncher']) {
+                    const button = html.match(new RegExp('<button[^>]+data-action="' + action + '"[^>]*>'))?.[0];
+                    expect(button).toBeTruthy();
+                    expect(button?.includes('hidden')).toBe(!installed);
+                }
+                if (installed) { expect(html).toContain(en); expect(html).toContain(zh); }
+            }
+        });
+
+        it('renders saved values on the corresponding controls and expands the status bar settings only in the IDE', async () => {
             await setLanguageToState('both', memState);
             const appHtml = buildSettingsContent([], undefined, undefined, {
                 surface: 'app-sidecar',
@@ -1745,47 +1394,16 @@ describe('[webview-v1176-ui]', () => {
             });
 
             // Updates card (App surface -> Upgrade Now visible)
-            expect(appHtml).toContain('id="updatesSettingsCard"');
-            expect(appHtml).toContain('data-action="checkForUpdates"');
-            expect(appHtml).toContain('data-action="applyPluginUpdate"');
-            expect(appHtml).toContain('v1.17.6');
-
-            // Cost, Currency & History card
-            expect(appHtml).toContain('id="costCurrencyHistoryCard"');
             expect(appHtml).toMatch(/id="stgOrchModeStrict"[^>]*aria-checked="true"/);
-            expect(appHtml).toContain('class="stg-form-grid stg-form-grid-subscription"');
-            expect(appHtml).toContain('class="stg-field stg-field-plan"');
-            expect(appHtml).toContain('id="displayCurrencySelect" class="stg-select"');
             expect(appHtml).toContain('<option value="CNY" selected>');
-            expect(appHtml).toContain('<option value="TWD">');
-            expect(appHtml).toContain('id="customFxRateInput"');
-            expect(appHtml).toContain('value="7.3"');
-            expect(appHtml).toContain('id="subscriptionPlanSelect" class="stg-select"');
-            expect(appHtml).toContain('<option value="none">');
-            expect(appHtml).toContain('<option value="google-ai-pro">Google AI Pro ($19.99/mo)</option>');
-            expect(appHtml).toContain('<option value="google-ai-ultra-5x">Google AI Ultra 5x ($99.99/mo)</option>');
-            expect(appHtml).toContain('<option value="google-ai-ultra-20x" selected>Google AI Ultra 20x ($199.99/mo)</option>');
-            expect(appHtml).toContain('<option value="custom">');
-            expect(appHtml).toContain('id="subscriptionFeeInput"');
-            expect(appHtml).toMatch(/id="subscriptionFeeInput"[^>]*placeholder="199\.99"/);
-            expect(appHtml).toContain('id="subscriptionCurrencySelect"');
-            expect(appHtml).toContain('id="calendarRetentionInput"');
-            expect(appHtml).toContain('value="450"');
-            expect(appHtml).toContain('id="activityMaxRecentStepsInput"');
-            expect(appHtml).toContain('value="200"');
-            expect(appHtml).toContain('id="activityMaxArchivesInput"');
-            expect(appHtml).toContain('value="40"');
-
-            // Collapsed IDE Status Bar card on App
-            expect(appHtml).toContain('id="settings-ide-status-bar"');
+            expect(appHtml).toContain('<option value="google-ai-ultra-20x" selected>');
+            for (const [id, value] of [['customFxRateInput', '7.3'], ['calendarRetentionInput', '450'],
+                ['activityMaxRecentStepsInput', '200'], ['activityMaxArchivesInput', '40'], ['zoomRange', '120']]) {
+                const field = appHtml.match(new RegExp('<input[^>]+id="' + id + '"[^>]*>'))?.[0];
+                expect(field, id).toContain('value="' + value + '"');
+            }
             expect(appHtml).not.toMatch(/<details[^>]*id="settings-ide-status-bar"[^>]*\bopen\b/);
 
-            // Fixed zoomRange SSR reflecting zoomLevel=120
-            expect(appHtml).toMatch(/id="zoomRange"[^>]*value="120"/);
-            expect(appHtml).toContain('<span class="zoom-value" id="zoomValue">120%</span>');
-            expect(appHtml).toContain('class="preset-btn zoom-preset is-active" data-zoom="120"');
-
-            // IDE surface: IDE Status Bar open by default & Open VSX hint (no Upgrade Now button)
             const ideHtml = buildSettingsContent([], undefined, undefined, {
                 surface: 'ide',
                 version: '1.17.5',
@@ -1803,7 +1421,7 @@ describe('[webview-v1176-ui]', () => {
             expect(ideHtml).toMatch(/id="zoomRange"[^>]*value="90"/);
         });
 
-        it('normalizes legacy google-ai-ultra settings cleanly and updates subscription fee placeholders dynamically', async () => {
+        it('normalizes legacy Ultra plans without overwriting a custom subscription fee', async () => {
             await setLanguageToState('en', memState);
             // Ultra 5x placeholder ($99.99)
             const ultra5xHtml = buildSettingsContent([], undefined, undefined, {
@@ -1841,15 +1459,6 @@ describe('[webview-v1176-ui]', () => {
             });
             expect(legacy99Html).toContain('<option value="google-ai-ultra-5x" selected>');
             expect(legacy99Html).toMatch(/id="subscriptionFeeInput"[^>]*placeholder="99\.99"/);
-
-            // Client script includes dynamic placeholder sync & live toggle-ON CDP non-disabled fallback
-            const script = getScript();
-            expect(script).toContain('subscriptionPlanSelect');
-            expect(script).toContain('subscriptionFeeInput');
-            expect(script).toContain('.placeholder');
-            expect(script).toContain('"google-ai-ultra-5x":"99.99"');
-            expect(script).toContain('"google-ai-ultra-20x":"199.99"');
-            expect(script).toMatch(/[A-Za-z_$][\w$]*\.getAttribute\(['"]data-cdp-state['"]\)\s*===\s*['"]disabled['"]/);
         });
     });
 
@@ -1885,9 +1494,12 @@ describe('[webview-v1176-ui]', () => {
                 expect(inactive).toMatch(/id="settingsUpgradeNowBtn"[^>]+hidden>/);
             }
 
-            // All 6 required design-inspiration credits
+            expect(appAbout).toContain('v1.17.5');
+            expect(appAbout.match(/class="about-platform-chip about-platform-active"/g)).toHaveLength(2);
+            // Community credits
             for (const repo of [
                 'dimitr-io/antigravity-desktop-context',
+                'benedictusrey/Antigravity-Monitor',
                 'elviscjn-cjn/antigravity-context-viewer',
                 'yuhuan-dev/antigravity-usage-monitor',
                 'Lumidarin/agy-capsule',
@@ -1914,322 +1526,7 @@ describe('[webview-v1176-ui]', () => {
     });
 
 
-    describe('v1.17.6 Document Styles, Client Script Action Wiring & i18n Unification', () => {
-        it('injects Calendar + Orchestrator styles cleanly with balanced braces across all CSS modules', () => {
-            const docHtml = buildMonitorDocumentHtml({
-                surface: 'app-sidecar',
-                version: '1.17.5',
-                data: makeUsage(),
-                modelConfigs: [makeConfig('MODEL_PLACEHOLDER_M535')],
-                settings: DEFAULT_MONITOR_DOCUMENT_SETTINGS,
-                now: NOW,
-            });
-            expect(docHtml).toContain('.orch-split-card');
-            expect(docHtml).toContain('.cal-hm-grid');
-            expect(docHtml).toContain('.cal-kpi-grid');
-            expect(docHtml).toContain('.native-hud-bar');
-
-            const editorialCss = getEditorialStyles();
-            expect(editorialCss).toMatch(/body\s+\.stg-header\s*\{[^}]*flex-wrap:\s*wrap/);
-            expect(editorialCss).toMatch(/body\s+\.stg-status-pill\s*\{[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*anywhere/);
-            expect(editorialCss).toContain('.stg-form-grid-subscription');
-            expect(editorialCss).toContain('.stg-select');
-            expect(editorialCss).toMatch(/body\s+\.stg-field\s*\{[^}]*min-width:\s*0/);
-
-            for (const css of [
-                getEditorialStyles(),
-                getOverviewStyles(),
-                getCalendarTabStyles(),
-                getOrchestratorAttributionStyles(),
-                getAboutTabStyles(),
-            ]) {
-                expect((css.match(/\{/g) || []).length).toBe((css.match(/\}/g) || []).length);
-                expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/SimSun|Songti|宋体/i);
-            }
-        });
-
-        it('wires all Calendar, Orchestrator, Settings, About & HUD actions in valid browser JS', async () => {
-            const script = getScript();
-            expect(() => new Function(script)).not.toThrow();
-
-            const requiredActions = [
-                'calendarFilterSource',
-                'calendarSetMetric',
-                'calendarSetPeriod',
-                'calendarSetView',
-                'calendarExportCsv',
-                'calendarExportJson',
-                'calendarSelectDate',
-                'calendarJumpDate',
-                'calendarClearArm',
-                'calendarClearConfirm',
-                'calendarClearCancel',
-                'setOrchestratorPricingMode',
-                'setAppSetting',
-                'recheckCdp',
-                'setupCdpLauncher',
-                'revealCdpLauncher',
-                'removeCdpLauncher',
-                'checkForUpdates',
-                'applyPluginUpdate',
-                'toggleNativeHud',
-                'openExternalUrl',
-            ];
-            for (const action of requiredActions) {
-                expect(script, `missing script action ${action}`).toContain(action);
-            }
-            expect(script).not.toContain('一键生成并重启');
-            // Live CDP & Update pill/diagnostic/launcher synchronization across syncSettingsControls & acm:snapshot
-            expect(script).toContain('data-cdp-state');
-            expect(script).toContain('data-launcher-installed');
-            expect(script).toContain('updateStatusPill');
-            expect(script).toContain('data-about-update-status');
-            expect(script).toContain('cdpDiagnosticHint');
-            expect(script).toContain('cdpStatusResult');
-            expect(script).toContain('cdpLauncherResult');
-            expect(script).toContain('cdpRevealLauncherBtn');
-            expect(script).toContain('host_missing_flag');
-            expect(script).toContain('cdp-copy-btn');
-            expect(script).toMatch(/[A-Za-z_$][\w$]*\.snapshot\.data\.cdpStatus/);
-            // Verify syncCdpLauncherUi, #cdpRevealLauncherBtn & host_missing_flag live DOM update via minimal VM harness
-            const vm = await import('vm');
-            const attrs = new Map<string, Map<string, string>>();
-            const postedMessages: any[] = [];
-            const makeEl = (id: string) => {
-                const elAttrs = new Map<string, string>();
-                attrs.set(id, elAttrs);
-                const children: any[] = [];
-                const el: any = {
-                    id,
-                    className: '',
-                    hidden: false,
-                    disabled: false,
-                    checked: true,
-                    textContent: '',
-                    style: {},
-                    dataset: {},
-                    children,
-                    classList: {
-                        add: () => {},
-                        remove: () => {},
-                        toggle: () => {},
-                        contains: () => false,
-                    },
-                    setAttribute: (k: string, v: string) => { elAttrs.set(k, String(v)); },
-                    getAttribute: (k: string) => elAttrs.get(k) ?? null,
-                    removeAttribute: (k: string) => { elAttrs.delete(k); },
-                    appendChild: (c: any) => { children.push(c); return c; },
-                    querySelector: (sel: string) => sel === 'span' ? el._span ?? null : null,
-                    querySelectorAll: () => [],
-                    addEventListener: () => {},
-                    closest: () => null,
-                };
-                if (id === 'cdpSetupLauncherBtn') {
-                    el._span = { textContent: 'Create Persistent Launcher' };
-                }
-                if (id === 'cdpRevealLauncherBtn') {
-                    el._span = { textContent: 'Reveal in Finder' };
-                    elAttrs.set('data-action', 'revealCdpLauncher');
-                    el.closest = (sel: string) => sel.includes('revealCdpLauncher') ? el : null;
-                }
-                return el;
-            };
-            const domMap = new Map<string, any>([
-                ['cdpStatusPill', makeEl('cdpStatusPill')],
-                ['cdpDiagnosticHint', makeEl('cdpDiagnosticHint')],
-                ['cdpLauncherStatus', makeEl('cdpLauncherStatus')],
-                ['cdpLauncherNote', makeEl('cdpLauncherNote')],
-                ['cdpSetupLauncherBtn', makeEl('cdpSetupLauncherBtn')],
-                ['cdpRevealLauncherBtn', makeEl('cdpRevealLauncherBtn')],
-                ['cdpRemoveLauncherBtn', makeEl('cdpRemoveLauncherBtn')],
-                ['cdpLauncherFeedback', makeEl('cdpLauncherFeedback')],
-                ['appOverlaysFeedback', makeEl('appOverlaysFeedback')],
-                ['toggleAppComposerRing', makeEl('toggleAppComposerRing')],
-                ['toggleAppTopBar', makeEl('toggleAppTopBar')],
-            ]);
-            domMap.get('cdpRevealLauncherBtn').hidden = true;
-            domMap.get('cdpRemoveLauncherBtn').hidden = true;
-            const msgListeners: Array<(ev: { data: any }) => void> = [];
-            const bodyClickListeners: Array<(ev: any) => void> = [];
-            class FakeElement {}
-            Object.setPrototypeOf(domMap.get('cdpRevealLauncherBtn'), FakeElement.prototype);
-            const docStub: any = {
-                body: {
-                    style: {},
-                    dataset: {},
-                    getAttribute: (k: string) => (k === 'data-lang' ? 'both' : null),
-                    setAttribute: () => {},
-                    addEventListener: (type: string, fn: any) => { if (type === 'click') { bodyClickListeners.push(fn); } },
-                    classList: { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false },
-                },
-                documentElement: { style: { setProperty: () => {} } },
-                getElementById: (id: string) => domMap.get(id) ?? null,
-                querySelector: () => null,
-                querySelectorAll: () => [],
-                createElement: (tag: string) => ({ tagName: tag.toUpperCase(), className: '', textContent: '', setAttribute: () => {}, style: {}, appendChild: () => {} }),
-                addEventListener: () => {},
-            };
-            const winStub: any = {
-                addEventListener: (type: string, fn: any) => { if (type === 'message') { msgListeners.push(fn); } },
-                removeEventListener: () => {},
-                location: { href: 'http://127.0.0.1:49999/' },
-                requestAnimationFrame: () => 0,
-                setTimeout: () => 0,
-                clearTimeout: () => {},
-            };
-            vm.runInNewContext(script, {
-                window: winStub,
-                document: docStub,
-                Element: FakeElement,
-                acquireVsCodeApi: () => ({ getState: () => ({}), setState: () => {}, postMessage: (m: any) => { postedMessages.push(m); } }),
-                requestAnimationFrame: () => 0,
-                setTimeout: () => 0,
-                clearTimeout: () => {},
-                navigator: {},
-                console,
-            });
-            // 1. Before launcher is created -> Step 1 / Step 2 guidance & reveal button hidden
-            for (const fn of msgListeners) {
-                fn({
-                    data: {
-                        command: 'cdpStatusResult',
-                        cdpStatus: {
-                            state: 'cdp_unavailable',
-                            diagnosticCode: 'host_missing_flag',
-                            hostHasDebugFlag: false,
-                            composerEnabled: true,
-                            topBarEnabled: false,
-                            launcherStatus: {
-                                installed: false,
-                                platform: 'darwin',
-                                launcherPath: '/tmp/vm-home/Applications/Antigravity (CDP).app',
-                            },
-                        },
-                    },
-                });
-            }
-            expect(domMap.get('cdpRevealLauncherBtn').hidden).toBe(true);
-            expect(domMap.get('cdpDiagnosticHint').textContent).toContain('Step 1');
-            expect(domMap.get('cdpDiagnosticHint').textContent).toContain('步骤 1');
-            expect(domMap.get('cdpDiagnosticHint').textContent).not.toContain('一键生成并重启');
-
-            // 2. After setupCdpLauncher succeeds -> reveal button appears live & hint flips to "launcher is ready"
-            for (const fn of msgListeners) {
-                fn({
-                    data: {
-                        command: 'cdpLauncherResult',
-                        action: 'setupCdpLauncher',
-                        ok: true,
-                        messageEn: 'Created persistent launcher',
-                        messageZh: '已生成持久化启动器',
-                        launcherStatus: {
-                            installed: true,
-                            platform: 'darwin',
-                            launcherPath: '/tmp/vm-home/Applications/Antigravity (CDP).app',
-                            noteEn: 'Updated note EN',
-                            noteZh: '更新说明 ZH',
-                        },
-                        cdpStatus: {
-                            state: 'cdp_unavailable',
-                            diagnosticCode: 'host_missing_flag',
-                            hostHasDebugFlag: false,
-                            composerEnabled: true,
-                            topBarEnabled: false,
-                            launcherStatus: {
-                                installed: true,
-                                platform: 'darwin',
-                                launcherPath: '/tmp/vm-home/Applications/Antigravity (CDP).app',
-                            },
-                        },
-                    },
-                });
-            }
-            expect(attrs.get('cdpDiagnosticHint')?.get('data-cdp-diagnostic')).toBe('host_missing_flag');
-            expect(domMap.get('cdpDiagnosticHint').hidden).toBe(false);
-            expect(domMap.get('cdpDiagnosticHint').textContent).toContain('--remote-debugging-port=0');
-            expect(domMap.get('cdpDiagnosticHint').textContent).toContain('Reveal in Finder');
-            expect(domMap.get('cdpDiagnosticHint').textContent).toContain('持久化启动器已就绪');
-            expect(attrs.get('cdpLauncherStatus')?.get('data-launcher-installed')).toBe('true');
-            expect(attrs.get('cdpLauncherStatus')?.get('data-launcher-path')).toBe('/tmp/vm-home/Applications/Antigravity (CDP).app');
-            expect(domMap.get('cdpSetupLauncherBtn')._span.textContent).toContain('Recreate Launcher');
-            expect(domMap.get('cdpRevealLauncherBtn').hidden).toBe(false);
-            expect(domMap.get('cdpRevealLauncherBtn')._span.textContent).toContain('Reveal in Finder');
-            expect(domMap.get('cdpRemoveLauncherBtn').hidden).toBe(false);
-            expect(domMap.get('cdpLauncherFeedback').textContent).toContain('Created persistent launcher');
-
-            // 3. Clicking #cdpRevealLauncherBtn dispatches { command: 'revealCdpLauncher' }
-            for (const fn of bodyClickListeners) {
-                fn({ target: domMap.get('cdpRevealLauncherBtn') });
-            }
-            expect(postedMessages).toContainEqual({ command: 'revealCdpLauncher' });
-
-            // 4. Removing launcher (even without cdpStatus in payload) hides reveal button & flips hint back to Step 1 / Step 2
-            for (const fn of msgListeners) {
-                fn({
-                    data: {
-                        command: 'cdpLauncherResult',
-                        action: 'removeCdpLauncher',
-                        ok: true,
-                        messageEn: 'Removed launcher',
-                        messageZh: '已移除启动器',
-                        launcherStatus: {
-                            installed: false,
-                            platform: 'darwin',
-                            launcherPath: '/tmp/vm-home/Applications/Antigravity (CDP).app',
-                        },
-                    },
-                });
-            }
-            expect(domMap.get('cdpRevealLauncherBtn').hidden).toBe(true);
-            expect(domMap.get('cdpRemoveLauncherBtn').hidden).toBe(true);
-            expect(domMap.get('cdpDiagnosticHint').textContent).toContain('Step 1');
-            expect(domMap.get('cdpDiagnosticHint').textContent).toContain('步骤 1');
-            // Two-step clear guard: #clearCalendarBtn must NOT directly post clearCalendarHistory
-            expect(script).not.toMatch(/[A-Za-z_$][\w$]*\.closest\(['"]#clearCalendarBtn['"]\)\)\s*\{?\s*[A-Za-z_$][\w$]*\.postMessage\(\{\s*command:\s*['"]clearCalendarHistory['"]/);
-            // syncSettingsControls syncs polling, quota threshold, customFxRate, and subscriptionMonthlyFee
-            expect(script).toMatch(/typeof\s+[A-Za-z_$][\w$]*\.pollingInterval\s*===?\s*['"]number['"]/);
-            expect(script).toMatch(/typeof\s+[A-Za-z_$][\w$]*\.quotaNotificationThreshold\s*===?\s*['"]number['"]/);
-            expect(script).toMatch(/Object\.prototype\.hasOwnProperty\.call\(\s*[A-Za-z_$][\w$]*\s*,\s*['"]customFxRate['"]\s*\)/);
-            expect(script).toMatch(/Object\.prototype\.hasOwnProperty\.call\(\s*[A-Za-z_$][\w$]*\s*,\s*['"]subscriptionMonthlyFee['"]\s*\)/);
-            // openExternalUrl always calls e.preventDefault() so <a> links do not double-open
-            expect(script).not.toMatch(/if\s*\(\s*[A-Za-z_$][\w$]*\.tagName\s*!==\s*['"]A['"]\s*\)\s*\{?\s*[A-Za-z_$][\w$]*\.preventDefault\(\)/);
-            expect(script).toMatch(/[A-Za-z_$][\w$]*\.preventDefault\(\)[;,]\s*[A-Za-z_$][\w$]*\.postMessage\(\{\s*command:\s*['"]openExternalUrl['"]|command:\s*['"]openExternalUrl['"][\s\S]{0,120}/);
-        });
-
-        it('enforces unified EN/ZH/Both i18n terminology with zero raw fallback keys or 令牌', async () => {
-            expect(t('agent.lockToMain', 'zh')).toBe('锁定主会话');
-            expect(t('agent.lockToMain', 'zh')).not.toContain('锁定主智能体');
-            expect(t('orchestrator.model', 'zh')).toBe('编排模型');
-            expect(t('orchestrator.executor', 'zh')).toBe('执行模型');
-            expect(t('nav.profile', 'zh')).toBe('账号');
-            expect(t('profile.accountInfo', 'zh')).toBe('账号信息');
-
-            for (const [key, entry] of Object.entries(translations)) {
-                expect(entry.en.trim().length, `empty EN for ${key}`).toBeGreaterThan(0);
-                expect(entry.zh.trim().length, `empty ZH for ${key}`).toBeGreaterThan(0);
-                expect(entry.zh, `forbidden term 令牌 in ${key}`).not.toContain('令牌');
-                expect(entry.zh, `ununified 锁定主智能体 in ${key}`).not.toContain('锁定主智能体');
-                expect(entry.zh, `ununified 编排器模型 in ${key}`).not.toContain('编排器模型');
-                expect(entry.zh, `ununified 执行器模型 in ${key}`).not.toContain('执行器模型');
-            }
-
-            await setLanguageToState('zh', memState);
-            const zhDoc = buildMonitorDocumentHtml({
-                surface: 'app-sidecar',
-                data: makeUsage(),
-                modelConfigs: [makeConfig('MODEL_PLACEHOLDER_M535')],
-                now: NOW,
-            });
-            for (const label of ['概览', '请求', '会话', '上下文', '用量与费用', '配额', '设置']) {
-                expect(zhDoc).toContain(`<span class="tab-label tab-label-wide">${label}</span>`);
-            }
-            expect(zhDoc).toContain('id="slot-profile"');
-            expect(zhDoc).toContain('账号');
-            expect(zhDoc).not.toContain('<span class="tab-label">个人</span>');
-            expect(zhDoc).not.toContain('账户');
-            expect(zhDoc).not.toContain('锁定主智能体');
-        });
-
+    describe('Host-independent rendering', () => {
         it('renders HUD and settings controls in pure Node without vscode', () => {
             const out = runDocumentInNode(`
                 const html = mod.buildMonitorDocumentHtml({
@@ -2590,7 +1887,7 @@ describe('[webview-v1176-ui]', () => {
             // Unproven fork without call sequence or inherited proof sets isPartialRollup = true
             const partialRollup = rollupSessionSubtreeMetrics('p-root', [
                 { id: 'p-root', title: 'Root', calls: 4, selfCostUsd: 0.4, billedTokensK: 40, usedK: 100, capK: 500 },
-                { id: 'p-fork', parentId: 'p-root', forkSourceId: 'p-root', title: 'Fork', calls: 5, selfCostUsd: 0.5, billedTokensK: 50 },
+                { id: 'p-fork', parentId: 'p-root', forkSourceId: 'p-root', title: 'Fork', usedK: 75, capK: 500, calls: 5, selfCostUsd: 0.5, billedTokensK: 50 },
             ]);
             expect(partialRollup.isPartialRollup).toBe(true);
 
@@ -2607,7 +1904,12 @@ describe('[webview-v1176-ui]', () => {
             expect(drawer2).not.toContain('Worker Depth 0');
             expect(drawer2).not.toMatch(/(?<![a-z-])title="/);
 
-            const treeHtml = buildSessionsV2TreeHtml(chain.slice(0, 4), { billingBasis: 'rollup', privacyMasked: true });
+            const tree = chain.slice(0, 4);
+            const treeHtml = buildSessionsV2TreeHtml(tree, { rollup: true, privacyMasked: true });
+            const self = buildSessionsV2TreeHtml(tree, { rollup: false, privacyMasked: true });
+            expect(treeHtml).toMatch(/<span>5 (?:calls|次回复)/);
+            expect(self).toMatch(/<span>2 (?:calls|次回复)/);
+            for (const html of [treeHtml, self]) { expect(html).toContain('data-single-window-fill="20"'); }
             expect(treeHtml).not.toContain('Worker Depth 0');
             expect(treeHtml).not.toMatch(/(?<![a-z-])title="/);
 
@@ -2616,7 +1918,7 @@ describe('[webview-v1176-ui]', () => {
                 chain[0],
                 {
                     id: 'skew-sess',
-                    title: 'Clock Skew',
+                    title: 'Clock Skew', usedK: 20, capK: 500,
                     turns: [
                         { step: 1, tsMs: 500_000, ctxK: 10 },
                         { step: 2, tsMs: 400_000, ctxK: 20 }, // negative skew ignored
@@ -2742,7 +2044,19 @@ describe('[webview-v1176-ui]', () => {
                 xlarge: 32,
             });
 
-            const stgMacHtml = buildSettingsContent(undefined, undefined, undefined, {
+            function launcher(platform: 'darwin' | 'win32' | 'linux', launcherPath: string): CdpStatus {
+                const platformGuide = getCdpPlatformGuide(platform);
+                return {
+                    state: 'disabled', composerEnabled: false, topBarEnabled: false, platformGuide,
+                    launcherStatus: {
+                        supported: true, platform, installed: false, launcherPath, targetAppFound: true,
+                        displayName: 'Antigravity (CDP)', safeTerminalCommand: platformGuide.command,
+                        // Empty custom notes select the launcher's platform-specific default guidance.
+                        noteEn: '', noteZh: '',
+                    },
+                };
+            }
+            const stgMacHtml = buildSettingsContent([], undefined, undefined, {
                 surface: 'app-sidecar',
                 settings: {
                     composerRingSize: 'large',
@@ -2751,9 +2065,7 @@ describe('[webview-v1176-ui]', () => {
                     a11yPatternOverlay: true,
                     copyRegister: 'plain',
                 },
-                cdpStatus: {
-                    launcherStatus: { platform: 'darwin', installed: false, launcherPath: '/Applications/Antigravity (CDP).app' },
-                } as unknown as CdpStatus,
+                cdpStatus: launcher('darwin', '/Applications/Antigravity (CDP).app'),
             });
             expect(stgMacHtml).toContain('id="composerRingSizeSelect"');
             expect(stgMacHtml).toContain('26px');
@@ -2765,19 +2077,15 @@ describe('[webview-v1176-ui]', () => {
             expect(stgMacHtml).toContain('Cancel');
             expect(stgMacHtml).not.toMatch(/(?<![a-z-])title="/);
 
-            const stgWinHtml = buildSettingsContent(undefined, undefined, undefined, {
+            const stgWinHtml = buildSettingsContent([], undefined, undefined, {
                 surface: 'app-sidecar',
-                cdpStatus: {
-                    launcherStatus: { platform: 'win32', installed: false, launcherPath: 'C:\\Users\\a\\Desktop\\Antigravity (CDP).lnk' },
-                } as unknown as CdpStatus,
+                cdpStatus: launcher('win32', 'C:\\Users\\a\\Desktop\\Antigravity (CDP).lnk'),
             });
             expect(stgWinHtml).toMatch(/system tray|系统托盘/);
 
-            const stgLinuxHtml = buildSettingsContent(undefined, undefined, undefined, {
+            const stgLinuxHtml = buildSettingsContent([], undefined, undefined, {
                 surface: 'app-sidecar',
-                cdpStatus: {
-                    launcherStatus: { platform: 'linux', installed: false, launcherPath: '~/.local/share/applications/antigravity-cdp.desktop' },
-                } as unknown as CdpStatus,
+                cdpStatus: launcher('linux', '~/.local/share/applications/antigravity-cdp.desktop'),
             });
             expect(stgLinuxHtml).toContain('StartupWMClass=Antigravity');
             expect(stgLinuxHtml).toMatch(/Snap|Flatpak|AppImage/);

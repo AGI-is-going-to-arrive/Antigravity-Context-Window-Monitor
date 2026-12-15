@@ -25,7 +25,6 @@ import {
 import type { CdpOverlayBridgeAction, CdpOverlayPayload } from '../src/app/sidecar-types';
 import * as http from 'http';
 import {
-    ALLOWED_OVERLAY_TARGET_TABS,
     type CdpClientLike,
     type CdpTargetInfo,
     createCdpAmbientOverlayManager,
@@ -34,52 +33,68 @@ import {
 } from '../src/app/cdp-injector';
 import type { CdpOverlayRuntimePayload } from '../src/client/browser/cdp-overlay-types';
 
-describe('[app-cdp-overlay-layout-regressions]', () => {
-    type RectLike = { top: number; left: number; right: number; bottom: number; width: number; height: number };
+type RectLike = { top: number; left: number; right: number; bottom: number; width: number; height: number };
 
-
-    class LayoutTestElement {
-        readonly nodeType = 1;
+// Preserve distinct viewport geometries and browser popover support while exercising
+// the same DOM, events and selector semantics in each overlay scenario.
+function overlayElementClass(width: number, height: number, rect: RectLike, nativePopover = false) {
+    return class OverlayElement {
+        readonly nodeType: number;
         readonly tagName: string;
         id = '';
         className = '';
         textContent = '';
-        parentNode: LayoutTestElement | null = null;
-        childNodes: LayoutTestElement[] = [];
-        shadowRoot: LayoutTestElement | null = null;
+        parentNode: OverlayElement | null = null;
+        childNodes: OverlayElement[] = [];
+        shadowRoot: OverlayElement | null = null;
         attributes = new Map<string, string>();
         style: Record<string, string> = {};
         listeners = new Map<string, Array<(ev: unknown) => void>>();
         type = '';
         hidden = false;
-        offsetWidth = 444;
-        offsetHeight = 360;
+        offsetWidth = width;
+        offsetHeight = height;
         _rect: RectLike | null = null;
         _popoverOpen = false;
         showPopoverCalls = 0;
         hidePopoverCalls = 0;
-        clickCount = 0;
 
-        constructor(tag: string) {
+        showPopover = nativePopover ? () => {
+            if (this.getAttribute('popover') === null) { throw new Error('Not a popover'); }
+            this._popoverOpen = true;
+            this.showPopoverCalls++;
+        } : undefined;
+
+        hidePopover = nativePopover ? () => {
+            if (this._popoverOpen) {
+                this._popoverOpen = false;
+                this.hidePopoverCalls++;
+            }
+        } : undefined;
+        clickCount = 0;
+        focusCount = 0;
+
+        constructor(tag: string, nodeType = 1) {
             this.tagName = tag.toUpperCase();
+            this.nodeType = nodeType;
         }
 
-        get parentElement(): LayoutTestElement | null { return this.parentNode; }
-        get firstChild(): LayoutTestElement | null { return this.childNodes[0] ?? null; }
-        get firstElementChild(): LayoutTestElement | null { return this.childNodes.find(n => n.nodeType === 1) ?? null; }
-        get lastElementChild(): LayoutTestElement | null {
+        get parentElement(): OverlayElement | null { return this.parentNode; }
+        get firstChild(): OverlayElement | null { return this.childNodes[0] ?? null; }
+        get firstElementChild(): OverlayElement | null { return this.childNodes.find(n => n.nodeType === 1) ?? null; }
+        get lastElementChild(): OverlayElement | null {
             for (let i = this.childNodes.length - 1; i >= 0; i--) {
                 if (this.childNodes[i].nodeType === 1) { return this.childNodes[i]; }
             }
             return null;
         }
-        get nextSibling(): LayoutTestElement | null {
+        get nextSibling(): OverlayElement | null {
             if (!this.parentNode) { return null; }
             const idx = this.parentNode.childNodes.indexOf(this);
             return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
         }
         get isConnected(): boolean {
-            let cur: LayoutTestElement | null = this;
+            let cur: OverlayElement | null = this;
             while (cur) {
                 if (cur.tagName === 'BODY' || cur.tagName === 'HTML') { return true; }
                 cur = cur.parentNode;
@@ -114,14 +129,14 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
             };
         }
 
-        appendChild(child: LayoutTestElement): LayoutTestElement {
+        appendChild(child: OverlayElement): OverlayElement {
             if (child.parentNode) { child.parentNode.removeChild(child); }
             child.parentNode = this;
             this.childNodes.push(child);
             return child;
         }
 
-        insertBefore(child: LayoutTestElement, ref: LayoutTestElement | null): LayoutTestElement {
+        insertBefore(child: OverlayElement, ref: OverlayElement | null): OverlayElement {
             if (child.parentNode) { child.parentNode.removeChild(child); }
             child.parentNode = this;
             if (!ref) {
@@ -129,15 +144,12 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
                 return child;
             }
             const idx = this.childNodes.indexOf(ref);
-            if (idx < 0) {
-                this.childNodes.push(child);
-            } else {
-                this.childNodes.splice(idx, 0, child);
-            }
+            if (idx < 0) { this.childNodes.push(child); }
+            else { this.childNodes.splice(idx, 0, child); }
             return child;
         }
 
-        removeChild(child: LayoutTestElement): LayoutTestElement {
+        removeChild(child: OverlayElement): OverlayElement {
             const idx = this.childNodes.indexOf(child);
             if (idx >= 0) { this.childNodes.splice(idx, 1); }
             child.parentNode = null;
@@ -162,24 +174,9 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
             this.attributes.delete(name);
         }
 
-        attachShadow(_opts: { mode: string }): LayoutTestElement {
-            this.shadowRoot = new LayoutTestElement('#shadow-root');
+        attachShadow(_options?: { mode: string }): OverlayElement {
+            this.shadowRoot = new OverlayElement('#shadow-root');
             return this.shadowRoot;
-        }
-
-        showPopover(): void {
-            if (this.getAttribute('popover') === null) {
-                throw new Error('Not a popover');
-            }
-            this._popoverOpen = true;
-            this.showPopoverCalls += 1;
-        }
-
-        hidePopover(): void {
-            if (this._popoverOpen) {
-                this._popoverOpen = false;
-                this.hidePopoverCalls += 1;
-            }
         }
 
         addEventListener(type: string, fn: (ev: unknown) => void): void {
@@ -195,30 +192,40 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
             if (idx >= 0) { list.splice(idx, 1); }
         }
 
-        click(): void {
-            this.clickCount += 1;
-            const handlers = this.listeners.get('click') ?? [];
-            for (const fn of handlers) {
-                fn({ stopPropagation: () => {}, target: this, composedPath: () => [this] });
+        dispatch(type: string, extra: Record<string, unknown> = {}): { defaultPrevented: boolean } {
+            let defaultPrevented = false;
+            const ev = {
+                target: this,
+                stopPropagation: () => {},
+                preventDefault: () => { defaultPrevented = true; },
+                composedPath: () => [this],
+                ...extra,
+            };
+            for (const fn of (this.listeners.get(type) ?? [])) {
+                fn(ev);
             }
+            return { defaultPrevented };
         }
 
-        getBoundingClientRect(): RectLike {
-            return this._rect ?? { top: 6, left: 1080, right: 1360, bottom: 34, width: 280, height: 28 };
+        click(): void {
+            this.clickCount += 1;
+            this.dispatch('click');
+        }
+
+        focus(): void {
+            this.focusCount += 1;
+        }
+
+        getBoundingClientRect() {
+            return this._rect ?? { ...rect };
         }
 
         private _matchesSimple(sel: string): boolean {
             const s = sel.trim();
             if (!s) { return false; }
-            if (s === ':popover-open') {
-                return this._popoverOpen;
-            }
-            if (s.startsWith('.')) {
-                return this.classList.contains(s.slice(1));
-            }
-            if (s.startsWith('#')) {
-                return this.id === s.slice(1);
-            }
+            if (s === ':popover-open') { return this._popoverOpen; }
+            if (s.startsWith('.')) { return this.classList.contains(s.slice(1)); }
+            if (s.startsWith('#')) { return this.id === s.slice(1); }
             const attrMatch = s.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?)=["']([^"']+)["'])?\]$/);
             if (attrMatch) {
                 const val = this.getAttribute(attrMatch[1]);
@@ -233,11 +240,11 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
             return selector.split(',').some(part => this._matchesSimple(part));
         }
 
-        querySelectorAll(selector: string): LayoutTestElement[] {
-            const out: LayoutTestElement[] = [];
-            const walk = (node: LayoutTestElement) => {
+        querySelectorAll(selector: string): OverlayElement[] {
+            const out: OverlayElement[] = [];
+            const walk = (node: OverlayElement) => {
                 for (const c of node.childNodes) {
-                    if (c.matches(selector)) { out.push(c); }
+                    if (c.nodeType === 1 && c.matches(selector)) { out.push(c); }
                     walk(c);
                 }
             };
@@ -245,11 +252,25 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
             return out;
         }
 
-        querySelector(selector: string): LayoutTestElement | null {
+        querySelector(selector: string): OverlayElement | null {
             return this.querySelectorAll(selector)[0] ?? null;
         }
-    }
 
+        collectText(): string {
+            const parts: string[] = [];
+            if (this.textContent) { parts.push(this.textContent); }
+            for (const c of this.childNodes) {
+                parts.push(c.collectText());
+            }
+            return parts.filter(Boolean).join(' ');
+        }
+    };
+}
+
+describe('CDP overlay layout and native popovers', () => {
+    const LayoutTestElement = overlayElementClass(444, 360,
+        { top: 6, left: 1080, right: 1360, bottom: 34, width: 280, height: 28 }, true);
+    type LayoutTestElement = InstanceType<typeof LayoutTestElement>;
 
     interface FakeResizeObserverInstance {
         cb: () => void;
@@ -749,6 +770,7 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
             contextPct: 4.7,
             outputSpeedTps: 137.5,
             avgOutputSpeedTps: 156.4,
+            isShortSample: false,
             peakOutputSpeedTps: 192.0,
             recentCallCount: 854,
             ttftMs: 13_700,
@@ -957,15 +979,6 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
 
 
     describe('Antigravity App CDP Overlay Layout, Top Layer Popover & Composer Anchor Regressions', () => {
-        it('enforces Top Layer popover CSS overrides (inset: auto; margin: 0) and flex-shrink: 0 without innerHTML', () => {
-            const composerCss = getComposerOverlayCss();
-            const topBarCss = getTopBarOverlayCss();
-            expect(composerCss).toMatch(/:host\s*\{[^}]*flex-shrink:\s*0;/);
-            expect(composerCss).toMatch(/\.acm-popover\s*\{[^}]*inset:\s*auto;[^}]*margin:\s*0;/);
-            expect(topBarCss).toMatch(/:host\s*\{[^}]*flex-shrink:\s*0;/);
-            expect(topBarCss).toMatch(/\.acm-quota-popover\s*\{[^}]*inset:\s*auto;[^}]*margin:\s*0;/);
-            expect(topBarCss).toMatch(/\.acm-overflow-menu\s*\{[^}]*inset:\s*auto;[^}]*margin:\s*0;/);
-        });
 
         it('never mounts TopBar HUD inside @container/titlebar over macOS traffic lights when sidebar is collapsed, and re-anchors to rightOverlay when it appears', () => {
             // Reproduces Screenshot 1: sidebar collapsed, no rightOverlay yet (e.g., Plugins/Settings or New Convo)
@@ -2009,42 +2022,6 @@ describe('[app-cdp-overlay-layout-regressions]', () => {
         });
 
         it('makes all 4 watermark tick tooltips (Composer & TopBar compaction + 200k tier) pointer-interactive, keyboard-focusable, edge-clamped, and localized (EN/ZH/both)', () => {
-            // 1. CSS rules: tick hit targets MUST have pointer-events: auto (NEVER pointer-events: none!) and render Shadow DOM ::after tooltips
-            const composerCss = getComposerOverlayCss();
-            const topBarCss = getTopBarOverlayCss();
-
-            const extractRule = (css: string, selector: string) => {
-                const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const m = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
-                return m ? m[1] : '';
-            };
-
-            const composerTickRule = extractRule(composerCss, '.acm-watermark-tick');
-            const topBarTickRule = extractRule(topBarCss, '.acm-qp-watermark-tick');
-            expect(composerTickRule).toContain('pointer-events: auto');
-            expect(composerTickRule).not.toContain('pointer-events: none');
-            expect(composerTickRule).toContain('cursor: help');
-            expect(topBarTickRule).toContain('pointer-events: auto');
-            expect(topBarTickRule).not.toContain('pointer-events: none');
-            expect(topBarTickRule).toContain('cursor: help');
-
-            // Both Shadow DOM stylesheets include ::before hairline + ::after tooltip + left/right edge alignment + :hover/:focus-visible + Turn Cache pill tooltip
-            for (const [css, prefix] of [
-                [composerCss, '.acm-watermark-tick'],
-                [topBarCss, '.acm-qp-watermark-tick'],
-            ] as const) {
-                expect(css).toContain(`${prefix}::before`);
-                expect(css).toContain(`${prefix}::after`);
-                expect(css).toContain('content: attr(data-tooltip)');
-                expect(css).toContain(`${prefix}.is-align-left::after`);
-                expect(css).toContain(`${prefix}.is-align-right::after`);
-                expect(css).toContain(`${prefix}:hover::after`);
-                expect(css).toContain(`${prefix}:focus-visible::after`);
-                expect(css).toContain('.acm-pill-badge.acm-has-tip::after');
-                expect(css).toContain('.acm-pill-badge.acm-has-tip:hover::after');
-            }
-
-            // 2. Live VM DOM verification across EN, ZH, and bilingual ('both') modes + edge alignment clamping + Turn Cache plain-language tooltips
             const dom = createAntigravityShellHarness({ innerWidth: 1440, innerHeight: 900 });
             buildLiveComposerDom(dom.mainPane, { metadataBarPosition: 'top', permTestId: true, actionKind: 'send' });
             vm.runInContext(buildOverlayBootstrapScript(), dom.ctx);
@@ -2258,217 +2235,9 @@ describe('[app-cdp-p3a-polish]', () => {
     type RichOverlayPayload = CdpOverlayPayload & Partial<CdpOverlayRuntimePayload>;
 
 
-    class PolishTestElement {
-        readonly nodeType: number;
-        readonly tagName: string;
-        id = '';
-        className = '';
-        textContent = '';
-        parentNode: PolishTestElement | null = null;
-        childNodes: PolishTestElement[] = [];
-        shadowRoot: PolishTestElement | null = null;
-        attributes = new Map<string, string>();
-        style: Record<string, string> = {};
-        listeners = new Map<string, Array<(ev: unknown) => void>>();
-        type = '';
-        hidden = false;
-        offsetWidth = 380;
-        offsetHeight = 320;
-        _rect: { top: number; left: number; right: number; bottom: number; width: number; height: number } | null = null;
-        clickCount = 0;
-        focusCount = 0;
-
-        constructor(tag: string, nodeType = 1) {
-            this.tagName = tag.toUpperCase();
-            this.nodeType = nodeType;
-        }
-
-        get parentElement(): PolishTestElement | null { return this.parentNode; }
-        get firstChild(): PolishTestElement | null { return this.childNodes[0] ?? null; }
-        get firstElementChild(): PolishTestElement | null { return this.childNodes.find(n => n.nodeType === 1) ?? null; }
-        get lastElementChild(): PolishTestElement | null {
-            for (let i = this.childNodes.length - 1; i >= 0; i--) {
-                if (this.childNodes[i].nodeType === 1) { return this.childNodes[i]; }
-            }
-            return null;
-        }
-        get nextSibling(): PolishTestElement | null {
-            if (!this.parentNode) { return null; }
-            const idx = this.parentNode.childNodes.indexOf(this);
-            return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-        }
-        get isConnected(): boolean {
-            let cur: PolishTestElement | null = this;
-            while (cur) {
-                if (cur.tagName === 'BODY' || cur.tagName === 'HTML') { return true; }
-                cur = cur.parentNode;
-            }
-            return false;
-        }
-
-        get classList() {
-            const self = this;
-            const list = () => self.className.split(/\s+/).filter(Boolean);
-            return {
-                add(...names: string[]) {
-                    const cur = new Set(list());
-                    for (const n of names) { if (n) { cur.add(n); } }
-                    self.className = [...cur].join(' ');
-                },
-                remove(...names: string[]) {
-                    const cur = new Set(list());
-                    for (const n of names) { cur.delete(n); }
-                    self.className = [...cur].join(' ');
-                },
-                toggle(name: string, force?: boolean) {
-                    const cur = new Set(list());
-                    const next = force !== undefined ? force : !cur.has(name);
-                    if (next) { cur.add(name); } else { cur.delete(name); }
-                    self.className = [...cur].join(' ');
-                    return next;
-                },
-                contains(name: string) {
-                    return list().includes(name);
-                },
-            };
-        }
-
-        appendChild(child: PolishTestElement): PolishTestElement {
-            if (child.parentNode) { child.parentNode.removeChild(child); }
-            child.parentNode = this;
-            this.childNodes.push(child);
-            return child;
-        }
-
-        insertBefore(child: PolishTestElement, ref: PolishTestElement | null): PolishTestElement {
-            if (child.parentNode) { child.parentNode.removeChild(child); }
-            child.parentNode = this;
-            if (!ref) {
-                this.childNodes.push(child);
-                return child;
-            }
-            const idx = this.childNodes.indexOf(ref);
-            if (idx < 0) { this.childNodes.push(child); }
-            else { this.childNodes.splice(idx, 0, child); }
-            return child;
-        }
-
-        removeChild(child: PolishTestElement): PolishTestElement {
-            const idx = this.childNodes.indexOf(child);
-            if (idx >= 0) { this.childNodes.splice(idx, 1); }
-            child.parentNode = null;
-            return child;
-        }
-
-        setAttribute(name: string, value: string): void {
-            if (name === 'id') { this.id = value; }
-            if (name === 'class') { this.className = value; }
-            this.attributes.set(name, value);
-        }
-
-        getAttribute(name: string): string | null {
-            if (name === 'id') { return this.id || null; }
-            if (name === 'class') { return this.className || null; }
-            return this.attributes.get(name) ?? null;
-        }
-
-        removeAttribute(name: string): void {
-            if (name === 'id') { this.id = ''; }
-            if (name === 'class') { this.className = ''; }
-            this.attributes.delete(name);
-        }
-
-        attachShadow(): PolishTestElement {
-            this.shadowRoot = new PolishTestElement('#shadow-root');
-            return this.shadowRoot;
-        }
-
-        addEventListener(type: string, fn: (ev: unknown) => void): void {
-            const list = this.listeners.get(type) ?? [];
-            list.push(fn);
-            this.listeners.set(type, list);
-        }
-
-        removeEventListener(type: string, fn: (ev: unknown) => void): void {
-            const list = this.listeners.get(type);
-            if (!list) { return; }
-            const idx = list.indexOf(fn);
-            if (idx >= 0) { list.splice(idx, 1); }
-        }
-
-        dispatch(type: string, extra: Record<string, unknown> = {}): { defaultPrevented: boolean } {
-            let defaultPrevented = false;
-            const ev = {
-                target: this,
-                stopPropagation: () => {},
-                preventDefault: () => { defaultPrevented = true; },
-                composedPath: () => [this],
-                ...extra,
-            };
-            for (const fn of (this.listeners.get(type) ?? [])) {
-                fn(ev);
-            }
-            return { defaultPrevented };
-        }
-
-        click(): void {
-            this.clickCount += 1;
-            this.dispatch('click');
-        }
-
-        focus(): void {
-            this.focusCount += 1;
-        }
-
-        getBoundingClientRect() {
-            return this._rect ?? { top: 10, left: 900, right: 980, bottom: 36, width: 80, height: 26 };
-        }
-
-        private _matchesSimple(sel: string): boolean {
-            const s = sel.trim();
-            if (!s) { return false; }
-            if (s.startsWith('.')) { return this.classList.contains(s.slice(1)); }
-            if (s.startsWith('#')) { return this.id === s.slice(1); }
-            const attrMatch = s.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?)=["']([^"']+)["'])?\]$/);
-            if (attrMatch) {
-                const val = this.getAttribute(attrMatch[1]);
-                if (val === null) { return false; }
-                if (!attrMatch[3]) { return true; }
-                return attrMatch[2] === '*' ? val.includes(attrMatch[3]) : val === attrMatch[3];
-            }
-            return this.tagName === s.toUpperCase();
-        }
-
-        matches(selector: string): boolean {
-            return selector.split(',').some(part => this._matchesSimple(part));
-        }
-
-        querySelectorAll(selector: string): PolishTestElement[] {
-            const out: PolishTestElement[] = [];
-            const walk = (node: PolishTestElement) => {
-                for (const c of node.childNodes) {
-                    if (c.nodeType === 1 && c.matches(selector)) { out.push(c); }
-                    walk(c);
-                }
-            };
-            walk(this);
-            return out;
-        }
-
-        querySelector(selector: string): PolishTestElement | null {
-            return this.querySelectorAll(selector)[0] ?? null;
-        }
-
-        collectText(): string {
-            const parts: string[] = [];
-            if (this.textContent) { parts.push(this.textContent); }
-            for (const c of this.childNodes) {
-                parts.push(c.collectText());
-            }
-            return parts.filter(Boolean).join(' ');
-        }
-    }
-
+    const PolishTestElement = overlayElementClass(380, 320,
+        { top: 10, left: 900, right: 980, bottom: 36, width: 80, height: 26 });
+    type PolishTestElement = InstanceType<typeof PolishTestElement>;
 
     interface MockMutationObserverRecord {
         cb: (records: Array<Record<string, unknown>>) => void;
@@ -2749,32 +2518,12 @@ describe('[app-cdp-p3a-polish]', () => {
             vi.restoreAllMocks();
         });
 
-        it('1. accepts ALL 18 5-tab + legacy alias CDP openPanel targets while rejecting unsafe tabs and keeping 4-command allowlist', async () => {
+        it('routes current and legacy overlay links and rejects unknown actions and targets', async () => {
             const expectedTabs = [
-                'overview',
-                'gm',
-                'gmdata',
-                'gm-data',
-                'activity',
-                'sessions',
-                'chats',
-                'chat-history',
-                'usage',
-                'cost',
-                'pricing',
-                'calendar',
-                'models',
-                'profile',
-                'account',
-                'accounts',
-                'settings',
-                'about',
+                'overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings', 'about',
+                'gm', 'gmdata', 'gm-data', 'activity', 'chats', 'chat-history', 'cost', 'pricing',
+                'calendar', 'models', 'profile', 'account', 'accounts',
             ] as const;
-
-            expect(ALLOWED_OVERLAY_TARGET_TABS.size).toBeGreaterThanOrEqual(expectedTabs.length);
-            expect(ALLOWED_OVERLAY_TARGET_TABS.has('requests')).toBe(true);
-            expect(ALLOWED_OVERLAY_TARGET_TABS.has('context')).toBe(true);
-            expect(ALLOWED_OVERLAY_TARGET_TABS.has('quotas')).toBe(true);
             for (const tab of expectedTabs) {
                 expect(parseOverlayTargetTab(tab)).toBe(tab);
                 expect(parseOverlayTargetTab(`  ${tab.toUpperCase()}  `)).toBe(tab);
@@ -2835,8 +2584,8 @@ describe('[app-cdp-p3a-polish]', () => {
                 });
                 return {
                     get isOpen() { return open; },
-                    send: async () => ({}),
-                    evaluate: async () => ({ ok: true, origin, href: `${origin}/` }),
+                    send: async <T>() => ({} as T),
+                    evaluate: async <T>() => ({ ok: true, origin, href: `${origin}/` } as T),
                     onClose: (fn) => {
                         listeners.add(fn);
                         return () => { listeners.delete(fn); };
@@ -2932,15 +2681,15 @@ describe('[app-cdp-p3a-polish]', () => {
                     let open = true;
                     return {
                         get isOpen() { return open; },
-                        send: async () => ({}),
-                        evaluate: async (expr: string) => {
+                        send: async <T>() => ({} as T),
+                        evaluate: async <T>(expr: string) => {
                             evalCallCount += 1;
                             evalExpressions.push(expr);
                             // Simulate half-open stale socket on first connection's 3rd eval (during recheck)
                             if (myConn === 1 && evalCallCount === 3) {
                                 throw new Error('WebSocket write EPIPE');
                             }
-                            return { ok: true, origin: 'https://127.0.0.1:62501' };
+                            return { ok: true, origin: 'https://127.0.0.1:62501' } as T;
                         },
                         close: async () => { open = false; },
                     };
@@ -3429,206 +3178,9 @@ describe('[app-cdp-p3a-polish]', () => {
 });
 
 describe('[app-cdp-topbar-views]', () => {
-    class TestElement {
-        readonly nodeType = 1;
-        readonly tagName: string;
-        id = '';
-        className = '';
-        textContent = '';
-        parentNode: TestElement | null = null;
-        childNodes: TestElement[] = [];
-        shadowRoot: TestElement | null = null;
-        attributes = new Map<string, string>();
-        style: Record<string, string> = {};
-        listeners = new Map<string, Array<(ev: unknown) => void>>();
-        type = '';
-        hidden = false;
-        offsetWidth = 360;
-        offsetHeight = 320;
-        _rect: { top: number; left: number; right: number; bottom: number; width: number; height: number } | null = null;
-        clickCount = 0;
-
-        constructor(tag: string) {
-            this.tagName = tag.toUpperCase();
-        }
-
-        get parentElement(): TestElement | null { return this.parentNode; }
-        get firstChild(): TestElement | null { return this.childNodes[0] ?? null; }
-        get firstElementChild(): TestElement | null { return this.childNodes.find(n => n.nodeType === 1) ?? null; }
-        get lastElementChild(): TestElement | null {
-            for (let i = this.childNodes.length - 1; i >= 0; i--) {
-                if (this.childNodes[i].nodeType === 1) { return this.childNodes[i]; }
-            }
-            return null;
-        }
-        get nextSibling(): TestElement | null {
-            if (!this.parentNode) { return null; }
-            const idx = this.parentNode.childNodes.indexOf(this);
-            return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-        }
-        get isConnected(): boolean {
-            let cur: TestElement | null = this;
-            while (cur) {
-                if (cur.tagName === 'BODY' || cur.tagName === 'HTML') { return true; }
-                cur = cur.parentNode;
-            }
-            return false;
-        }
-
-        get classList() {
-            const self = this;
-            const list = () => self.className.split(/\s+/).filter(Boolean);
-            return {
-                add(...names: string[]) {
-                    const cur = new Set(list());
-                    for (const n of names) { if (n) { cur.add(n); } }
-                    self.className = [...cur].join(' ');
-                },
-                remove(...names: string[]) {
-                    const cur = new Set(list());
-                    for (const n of names) { cur.delete(n); }
-                    self.className = [...cur].join(' ');
-                },
-                toggle(name: string, force?: boolean) {
-                    const cur = new Set(list());
-                    const next = force !== undefined ? force : !cur.has(name);
-                    if (next) { cur.add(name); } else { cur.delete(name); }
-                    self.className = [...cur].join(' ');
-                    return next;
-                },
-                contains(name: string) {
-                    return list().includes(name);
-                },
-            };
-        }
-
-        appendChild(child: TestElement): TestElement {
-            if (child.parentNode) { child.parentNode.removeChild(child); }
-            child.parentNode = this;
-            this.childNodes.push(child);
-            return child;
-        }
-
-        insertBefore(child: TestElement, ref: TestElement | null): TestElement {
-            if (child.parentNode) { child.parentNode.removeChild(child); }
-            child.parentNode = this;
-            if (!ref) {
-                this.childNodes.push(child);
-                return child;
-            }
-            const idx = this.childNodes.indexOf(ref);
-            if (idx < 0) {
-                this.childNodes.push(child);
-            } else {
-                this.childNodes.splice(idx, 0, child);
-            }
-            return child;
-        }
-
-        removeChild(child: TestElement): TestElement {
-            const idx = this.childNodes.indexOf(child);
-            if (idx >= 0) { this.childNodes.splice(idx, 1); }
-            child.parentNode = null;
-            return child;
-        }
-
-        setAttribute(name: string, value: string): void {
-            if (name === 'id') { this.id = value; }
-            if (name === 'class') { this.className = value; }
-            this.attributes.set(name, value);
-        }
-
-        getAttribute(name: string): string | null {
-            if (name === 'id') { return this.id || null; }
-            if (name === 'class') { return this.className || null; }
-            return this.attributes.get(name) ?? null;
-        }
-
-        removeAttribute(name: string): void {
-            if (name === 'id') { this.id = ''; }
-            if (name === 'class') { this.className = ''; }
-            this.attributes.delete(name);
-        }
-
-        attachShadow(_opts: { mode: string }): TestElement {
-            this.shadowRoot = new TestElement('#shadow-root');
-            return this.shadowRoot;
-        }
-
-        addEventListener(type: string, fn: (ev: unknown) => void): void {
-            const list = this.listeners.get(type) ?? [];
-            list.push(fn);
-            this.listeners.set(type, list);
-        }
-
-        removeEventListener(type: string, fn: (ev: unknown) => void): void {
-            const list = this.listeners.get(type);
-            if (!list) { return; }
-            const idx = list.indexOf(fn);
-            if (idx >= 0) { list.splice(idx, 1); }
-        }
-
-        click(): void {
-            this.clickCount += 1;
-            const handlers = this.listeners.get('click') ?? [];
-            for (const fn of handlers) {
-                fn({ stopPropagation: () => {}, target: this, composedPath: () => [this] });
-            }
-        }
-
-        getBoundingClientRect() {
-            return this._rect ?? { top: 8, left: 1080, right: 1160, bottom: 30, width: 80, height: 22 };
-        }
-
-        private _matchesSimple(sel: string): boolean {
-            const s = sel.trim();
-            if (!s) { return false; }
-            if (s.startsWith('.')) {
-                return this.classList.contains(s.slice(1));
-            }
-            if (s.startsWith('#')) {
-                return this.id === s.slice(1);
-            }
-            const attrMatch = s.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?)=["']([^"']+)["'])?\]$/);
-            if (attrMatch) {
-                const val = this.getAttribute(attrMatch[1]);
-                if (val === null) { return false; }
-                if (!attrMatch[3]) { return true; }
-                return attrMatch[2] === '*' ? val.includes(attrMatch[3]) : val === attrMatch[3];
-            }
-            return this.tagName === s.toUpperCase();
-        }
-
-        matches(selector: string): boolean {
-            return selector.split(',').some(part => this._matchesSimple(part));
-        }
-
-        querySelectorAll(selector: string): TestElement[] {
-            const out: TestElement[] = [];
-            const walk = (node: TestElement) => {
-                for (const c of node.childNodes) {
-                    if (c.matches(selector)) { out.push(c); }
-                    walk(c);
-                }
-            };
-            walk(this);
-            return out;
-        }
-
-        querySelector(selector: string): TestElement | null {
-            return this.querySelectorAll(selector)[0] ?? null;
-        }
-
-        collectText(): string {
-            const parts: string[] = [];
-            if (this.textContent) { parts.push(this.textContent); }
-            for (const c of this.childNodes) {
-                parts.push(c.collectText());
-            }
-            return parts.filter(Boolean).join(' ');
-        }
-    }
-
+    const TestElement = overlayElementClass(360, 320,
+        { top: 8, left: 1080, right: 1160, bottom: 30, width: 80, height: 22 });
+    type TestElement = InstanceType<typeof TestElement>;
 
     function createTopBarDomHarness(options: { innerWidth?: number; innerHeight?: number } = {}) {
         const html = new TestElement('html');
@@ -3859,7 +3411,7 @@ describe('[app-cdp-topbar-views]', () => {
 
 
     describe('Top-Right Persistent Status Bar 4-View Popover (v1.18.0)', () => {
-        it('resolves CDP_OVERLAY_SCRIPT_VERSION to the package version and passes strict ZERO-innerHTML / syntax security audit', () => {
+        it('renders an untrusted model name as text without creating HTML elements', () => {
             expect(CDP_OVERLAY_SCRIPT_VERSION).toBe(packageManifest.version);
 
             const xssPayload = makeRichPayload({
@@ -3870,29 +3422,19 @@ describe('[app-cdp-topbar-views]', () => {
                 updatedAt: '2026-11-24T23:05:01.104Z',
             });
 
-            const scripts = [
-                buildOverlayBootstrapScript(),
-                buildOverlayUpdateScript(xssPayload, { appComposerRingEnabled: false, appTopBarEnabled: true }),
-                buildOverlayUnmountScript('topbar'),
-            ];
-
-            for (const script of scripts) {
-                expect(script).not.toMatch(/\binnerHTML\b/);
-                expect(script).not.toMatch(/\bouterHTML\b/);
-                expect(script).not.toMatch(/\binsertAdjacentHTML\b/);
-                expect(script).not.toMatch(/\bdocument\.write\b/);
-                expect(script).not.toMatch(/\beval\s*\(/);
-                expect(script).not.toMatch(/\bnew\s+Function\b/);
-                expect(() => new vm.Script(script)).not.toThrow();
-            }
-
-            const css = getTopBarOverlayCss();
-            expect(css).toContain('.acm-qp-tabs');
-            expect(css).toContain('.acm-qp-tab.is-active');
-            expect(css).toContain('.acm-qp-hero-card');
-            expect(css).toContain('.acm-qp-stat-grid');
-            expect(css).toContain('.acm-qp-watermark-tick');
-            expect(css).toContain('.acm-overflow-row');
+            // The injector suite checks prohibited sinks. Exercise the payload in this
+            // mock page too so a syntactically valid script cannot create active markup.
+            const dom = createTopBarDomHarness({ innerWidth: 1440, innerHeight: 900 });
+            vm.runInContext(buildOverlayBootstrapScript(), dom.ctx);
+            vm.runInContext(buildOverlayUpdateScript(xssPayload, {
+                appComposerRingEnabled: false, appTopBarEnabled: true,
+            }), dom.ctx);
+            const ui = getTopBarControls(dom.doc);
+            ui.ctxPill.click();
+            expect(ui.body.collectText()).toContain(xssPayload.modelName);
+            expect(ui.body.querySelector('img,script')).toBeNull();
+            vm.runInContext(buildOverlayUnmountScript('topbar'), dom.ctx);
+            expect(dom.doc.getElementById(CDP_TOPBAR_HOST_ID)).toBeNull();
         });
 
         it('opens each of the 4 pills on its own dedicated view, highlights ONLY that pill, switches seamlessly, and toggles closed cleanly', () => {

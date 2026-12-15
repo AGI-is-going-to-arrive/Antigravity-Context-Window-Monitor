@@ -1,3 +1,4 @@
+import { evaluatePromptCacheTtl } from '../src/telemetry-metrics';
 import { FALLBACK_APP_VERSION } from '../src/core/version';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -19,13 +20,16 @@ import {
 } from '../src/app/sidecar-types';
 import { createSidecarRuntimeProvider, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 import { CascadeStatus } from '../src/constants';
-import { DailyLedger, UNATTRIBUTED_WORKSPACE_KEY, aggregateWorkspaceLeaderboard } from '../src/daily-ledger';
+import { DailyLedger, UNATTRIBUTED_WORKSPACE_KEY, aggregateWorkspaceLeaderboard, type LedgerCallEntry } from '../src/daily-ledger';
 import { DailyStore } from '../src/daily-store';
 import { DurableState } from '../src/durable-state';
 import { QuotaRunwayTracker } from '../src/quota-runway';
 import { buildCalendarExportMarkdown } from '../src/cli-usage-scanner';
 import type { LSInfo } from '../src/discovery';
 import type { GMSummary } from '../src/gm-tracker';
+import { buildSummaryFromConversations } from '../src/gm/summary';
+import { makeGMCall, makeModelConfig, makeUserStatusInfo } from './helpers/factories';
+import { makeUsage } from './helpers/host-sync';
 import type { ModelConfig, UserQuotaSummary, UserStatusInfo } from '../src/models';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
 import { StatusBarManager } from '../src/statusbar';
@@ -170,151 +174,80 @@ function makeFixtureLs(): LSInfo {
     };
 }
 
+const model = 'MODEL_PLACEHOLDER_M37';
+const modelLabel = 'Gemini 3.1 Pro (High)';
+
 function makeFixtureModels(frac5h = 0.8): ModelConfig[] {
-    return [
-        {
-            model: 'MODEL_PLACEHOLDER_M37',
-            label: 'Gemini 3.1 Pro (High)',
-            quotaInfo: {
-                remainingFraction: frac5h,
-                resetTime: '2026-11-27T18:00:00.000Z',
-            },
-        },
-    ];
+    return [makeModelConfig(model, {
+        label: modelLabel,
+        quotaInfo: { remainingFraction: frac5h, resetTime: '2026-11-27T18:00:00.000Z' },
+    })];
 }
 
 function makeFixtureQuotaSummary(frac5h = 0.8, frac7d = 0.45): UserQuotaSummary {
-    return {
-        groups: [
-            {
-                pool: 'gemini',
-                displayName: 'Gemini',
-                modelIds: ['MODEL_PLACEHOLDER_M37'],
-                fiveHour: { remainingFraction: frac5h, resetTime: '2026-11-27T18:00:00.000Z' },
-                weekly: { remainingFraction: frac7d, resetTime: '2026-12-03T00:00:00.000Z' },
-            },
-        ],
-    } as unknown as UserQuotaSummary;
+    const bucket = (window: string, remainingFraction: number, resetTime: string) => ({
+        bucketId: 'gemini-' + window, window, displayName: window, remainingFraction, resetTime, resetAt: Date.parse(resetTime),
+    });
+    const fiveHour = bucket('5h', frac5h, '2026-11-27T18:00:00.000Z');
+    const weekly = bucket('weekly', frac7d, '2026-12-03T00:00:00.000Z');
+    return { groups: [{ pool: 'gemini', displayName: 'Gemini', fiveHour, weekly, buckets: [fiveHour, weekly] }] };
 }
 
 function makeFixtureUser(): UserStatusInfo {
-    return {
-        name: 'Alice Secret',
-        email: 'alice.secret@example.com',
-        planName: 'Pro',
-        userTierName: 'Tier 1',
-        availableCredits: [],
-    };
-}
-
-function makeFixtureUsage(overrides: Partial<ContextUsage> = {}): ContextUsage {
-    return {
-        cascadeId: 'cascade-main-1111',
-        title: 'Secret Repo Investigation',
-        model: 'MODEL_PLACEHOLDER_M37',
-        modelDisplayName: 'Gemini 3.1 Pro (High)',
-        contextUsed: 120_000,
-        contextLimit: 200_000,
-        usagePercent: 60,
-        stepCount: 12,
-        status: CascadeStatus.IDLE,
-        lastModifiedTime: '2026-11-27T12:00:00.000Z',
-        isEstimated: false,
-        totalOutputTokens: 2400,
-        totalToolCallOutputTokens: 800,
-        estimatedDeltaSinceCheckpoint: 0,
-        compressionDetected: false,
-        checkpointCompressionDrop: 0,
-        hasGaps: false,
-        imageGenStepCount: 0,
-        repositoryName: 'private-repo',
-        branchName: 'feat/secret-branch',
-        gitOriginUrl: 'https://github.com/secretorg/private-repo.git',
-        gitRootUri: 'file:///Users/secretuser/private-repo',
-        ...overrides,
-    };
+    return makeUserStatusInfo({
+        name: 'Alice Secret', email: 'alice.secret@example.com', planName: 'Pro', userTierName: 'Tier 1',
+        userTierId: 'pro', defaultModelLabel: modelLabel, availableCredits: [],
+    });
 }
 
 function makeFixtureTrajectories(): TrajectorySummary[] {
+    const shared = {
+        status: CascadeStatus.IDLE, requestedModel: model, generatorModel: model,
+        createdTime: '2026-11-27T10:00:00.000Z', lastUserInputTime: '2026-11-27T11:25:00.000Z', lastUserInputStepIndex: 0,
+    };
+    const workspace = 'file:///Users/secretuser/private-repo';
     return [
         {
-            cascadeId: 'cascade-main-1111',
-            summary: 'Secret Repo Investigation',
-            stepCount: 12,
-            status: CascadeStatus.IDLE,
-            lastModifiedTime: '2026-11-27T12:00:00.000Z',
-            workspaceUris: ['file:///Users/secretuser/private-repo'],
-            repositoryName: 'private-repo',
-            branchName: 'feat/secret-branch',
-            requestedModel: 'MODEL_PLACEHOLDER_M37',
-            generatorModel: 'MODEL_PLACEHOLDER_M37',
+            ...shared, cascadeId: 'cascade-main-1111', trajectoryId: 'main-1111', summary: 'Secret Repo Investigation',
+            stepCount: 12, lastModifiedTime: '2026-11-27T12:00:00.000Z', workspaceUris: [workspace],
+            repositoryName: 'private-repo', branchName: 'feat/secret-branch', gitRootUri: workspace,
+            gitOriginUrl: 'https://github.com/secretorg/private-repo.git',
         },
         {
-            cascadeId: 'cascade-other-2222',
-            summary: 'Unrelated Chat',
-            stepCount: 4,
-            status: CascadeStatus.IDLE,
-            lastModifiedTime: '2026-11-27T11:30:00.000Z',
-            workspaceUris: [],
-            requestedModel: 'MODEL_PLACEHOLDER_M37',
-            generatorModel: 'MODEL_PLACEHOLDER_M37',
+            ...shared, cascadeId: 'cascade-other-2222', trajectoryId: 'other-2222', summary: 'Unrelated Chat',
+            stepCount: 4, lastModifiedTime: '2026-11-27T11:30:00.000Z', workspaceUris: [],
+            repositoryName: '', branchName: '', gitRootUri: '', gitOriginUrl: '',
         },
     ];
 }
 
-function makeFixtureGmSummary(createdAtIso = '2026-11-27T12:00:00.000Z'): GMSummary {
-    const call1 = {
-        executionId: 'exec-1',
-        model: 'MODEL_PLACEHOLDER_M37',
-        modelDisplay: 'Gemini 3.1 Pro (High)',
-        responseModel: 'gemini-3.1-pro',
-        modelAccuracy: 'exact' as const,
-        inputTokens: 10_000,
-        outputTokens: 1_000,
-        cacheReadTokens: 80_000,
-        cacheCreationTokens: 0,
-        thinkingTokens: 0,
-        ttftSeconds: 1.0,
-        streamingSeconds: 4.0,
-        credits: 2,
-        retries: 0,
-        hasError: false,
-        createdAt: createdAtIso,
-        accountEmail: 'alice.secret@example.com',
-        stepIndices: [1],
-    };
-    const call2 = {
-        ...call1,
-        executionId: 'exec-2',
-        outputTokens: 500,
-        ttftSeconds: 3.0,
-        streamingSeconds: 2.0,
-        createdAt: '2026-11-27T12:00:30.000Z',
-        stepIndices: [2],
-    };
+function makeFixtureUsage(trajectory = makeFixtureTrajectories()[0]): ContextUsage {
     return {
-        totalCalls: 2,
-        totalInputTokens: 20_000,
-        totalOutputTokens: 1_500,
-        totalCacheRead: 160_000,
-        totalCacheCreation: 0,
-        totalThinkingTokens: 0,
-        totalCredits: 4,
-        totalRetryCount: 0,
-        totalRetryTokens: 0,
-        retryErrorCodes: {},
-        toolCallCounts: { SENTINEL_UNRELATED_GLOBAL_TOOL: 99 },
-        modelBreakdown: {},
-        conversations: [
-            {
-                cascadeId: 'cascade-main-1111',
-                title: 'Secret Repo Investigation',
-                totalSteps: 12,
-                calls: [call1, call2],
-                checkpointSummaries: [],
-            },
-        ],
-    } as unknown as GMSummary;
+        ...makeUsage(trajectory), modelDisplayName: modelLabel,
+        contextUsed: 120_000, contextLimit: 200_000, usagePercent: 60,
+        totalOutputTokens: 2400, totalToolCallOutputTokens: 800,
+    };
+}
+
+function makeFixtureGmSummary(createdAtIso = '2026-11-27T12:00:00.000Z'): GMSummary {
+    const main = makeFixtureTrajectories()[0];
+    const first = makeGMCall({
+        executionId: 'exec-1', stepIndices: [1], model, modelDisplay: modelLabel, responseModel: 'gemini-3.1-pro',
+        inputTokens: 10_000, outputTokens: 1_000, responseTokens: 1_000, cacheReadTokens: 80_000,
+        cacheCreationTokens: 0, thinkingTokens: 0, ttftSeconds: 1, streamingSeconds: 4, credits: 2,
+        createdAt: createdAtIso, accountEmail: 'alice.secret@example.com',
+    });
+    const second = {
+        ...first, executionId: 'exec-2', stepIndices: [2], outputTokens: 500, responseTokens: 500,
+        ttftSeconds: 3, streamingSeconds: 2, createdAt: new Date(Date.parse(createdAtIso) + 30_000).toISOString(),
+    };
+    const summary = buildSummaryFromConversations([{
+        cascadeId: main.cascadeId, title: main.summary, totalSteps: main.stepCount,
+        calls: [first, second], coveredSteps: 2, coverageRate: 2 / main.stepCount, checkpointSummaries: [],
+    }], second.createdAt);
+    if (!summary) { throw new Error('Fixture requires a populated model summary'); }
+    summary.toolCallCounts = { SENTINEL_UNRELATED_GLOBAL_TOOL: 99 };
+    return summary;
 }
 
 describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
@@ -389,56 +322,19 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
             { cascadeId: 'chat-b', workspaceUris: ['vscode-remote://ssh-remote%2Bprod-box/srv/app'] },
             { cascadeId: 'chat-unscoped', workspaceUris: [] },
         ];
+        const entry = (cascadeId: string, index: number, inputTokens: number, outputTokens: number,
+            credits: number, accountEmail?: string): LedgerCallEntry => ({
+            dedupKey: `${cascadeId}|exec-${index}`, cascadeId,
+            call: makeGMCall({
+                executionId: `exec-${index}`, model, modelDisplay: modelLabel, responseModel: 'gemini-3.1-pro',
+                inputTokens, outputTokens, responseTokens: outputTokens, cacheReadTokens: 0, cacheCreationTokens: 0,
+                thinkingTokens: 0, credits, createdAt: callTimestamp((index - 1) * 5), accountEmail,
+            }),
+        });
         const rawEntries = [
-            {
-                dedupKey: 'chat-a|exec-1',
-                cascadeId: 'chat-a',
-                call: {
-                    model: 'MODEL_PLACEHOLDER_M37',
-                    modelDisplay: 'Gemini 3.1 Pro (High)',
-                    responseModel: 'gemini-3.1-pro',
-                    inputTokens: 1000,
-                    outputTokens: 200,
-                    cacheReadTokens: 0,
-                    cacheCreationTokens: 0,
-                    thinkingTokens: 0,
-                    credits: 1,
-                    createdAt: callTimestamp(0),
-                    accountEmail: 'alice@example.com',
-                },
-            },
-            {
-                dedupKey: 'chat-b|exec-2',
-                cascadeId: 'chat-b',
-                call: {
-                    model: 'MODEL_PLACEHOLDER_M37',
-                    modelDisplay: 'Gemini 3.1 Pro (High)',
-                    responseModel: 'gemini-3.1-pro',
-                    inputTokens: 3000,
-                    outputTokens: 500,
-                    cacheReadTokens: 0,
-                    cacheCreationTokens: 0,
-                    thinkingTokens: 0,
-                    credits: 2,
-                    createdAt: callTimestamp(5),
-                },
-            },
-            {
-                dedupKey: 'chat-unscoped|exec-3',
-                cascadeId: 'chat-unscoped',
-                call: {
-                    model: 'MODEL_PLACEHOLDER_M37',
-                    modelDisplay: 'Gemini 3.1 Pro (High)',
-                    responseModel: 'gemini-3.1-pro',
-                    inputTokens: 400,
-                    outputTokens: 100,
-                    cacheReadTokens: 0,
-                    cacheCreationTokens: 0,
-                    thinkingTokens: 0,
-                    credits: 0,
-                    createdAt: callTimestamp(10),
-                },
-            },
+            entry('chat-a', 1, 1000, 200, 1, 'alice@example.com'),
+            entry('chat-b', 2, 3000, 500, 2),
+            entry('chat-unscoped', 3, 400, 100, 0),
         ];
 
         const enriched = enrichLedgerEntriesForIngestion(rawEntries, {
@@ -462,7 +358,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         try {
             vi.setSystemTime(new Date(2026, 10, 27, 12));
-            const rec = ledger.recordCallsDetailed(enriched as Parameters<DailyLedger['recordCallsDetailed']>[0], 'app');
+            const rec = ledger.recordCallsDetailed(enriched, 'app');
             expect(rec.added).toBe(3);
         } finally {
             vi.useRealTimers();
@@ -501,7 +397,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                 fetchOrchestratorSettings: async () => null,
                 fetchAvailableModels: async () => null,
                 getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async () => makeFixtureUsage(),
+                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
                 fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
                 fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                 processActivity: async () => false,
@@ -526,8 +422,8 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(savedRunway).toBeTruthy();
         expect(savedWeekly).toBeTruthy();
 
-        const combined = combineSerializedRunwayWithWeekly(savedRunway as never, savedWeekly as never);
-        const restored = QuotaRunwayTracker.deserialize(combined as never);
+        const combined = combineSerializedRunwayWithWeekly(savedRunway, savedWeekly);
+        const restored = QuotaRunwayTracker.deserialize(combined);
         const weeklyEst = restored.estimateWeekly(
             { account: 'alice.secret@example.com', pool: 'gemini', window: '7d' },
             clockMs,
@@ -582,20 +478,12 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                     epochsConsidered: 1,
                 },
             });
-            sb.setPromptCacheTtl({
+            sb.setPromptCacheTtl(evaluatePromptCacheTtl({
                 key: { account: 'a', backend: 'b', conversation: 'c', model: 'm', branch: 'main' },
-                compositeKey: 'a|b|c|m|main',
-                ttlEstimateState: 'cooling',
-                measuredCacheState: 'warm',
-                idleSeconds: 210,
-                remainingTtlSeconds: 90,
-                warnSeconds: 180,
-                expireSeconds: 300,
-                clockAnomaly: 'none',
-                possibleCauses: [],
-                measuredCacheHitRate: 0.85,
-                isHeuristic: true,
-            });
+                lastEventMs: Date.now() - 210_000,
+                nowMs: Date.now(),
+                measured: { inputTokens: 15, cacheReadTokens: 85, cacheCreationTokens: 0, cacheTelemetryAvailable: true },
+            }));
             sb.update(makeFixtureUsage());
             expect(vscodeState.statusBarItem.text).toContain('$(layers) Weekly quota used 55%');
             expect(vscodeState.statusBarItem.text).toContain('E2E');
@@ -635,7 +523,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                 fetchOrchestratorSettings: async () => null,
                 fetchAvailableModels: async () => null,
                 getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async () => makeFixtureUsage(),
+                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
                 fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
                 fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                 processActivity: async () => false,
@@ -745,7 +633,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                 fetchOrchestratorSettings: async () => null,
                 fetchAvailableModels: async () => null,
                 getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async () => makeFixtureUsage(),
+                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
                 fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
                 fetchTrajectorySteps: async () => ({
                     ok: true,
@@ -871,7 +759,8 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                 fetchOrchestratorSettings: async () => null,
                 fetchAvailableModels: async () => null,
                 getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async () => makeFixtureUsage({
+                getContextUsage: async (_, tr) => ({
+                    ...makeFixtureUsage(tr),
                     compressionDetected: true,
                     checkpointCompressionDrop: 90_000,
                 }),
@@ -990,12 +879,14 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(rt.getAppSettings().displayCurrency).toBe('CAD'); // untouched!
         await rt.dispose();
 
-        // Verify buildSettingsBackupJson directly excludes non-allowlisted properties
-        const rawBuilt = buildSettingsBackupJson({
+        // Include an extra, non-portable credential to prove exports only pick portable settings.
+        const rawSettings = {
             displayCurrency: 'EUR',
             lastUpdateCheck: { checkedAt: 1, latestVersion: '2.0.0' },
             csrfToken: 'secret',
-        } as never);
+        } as const;
+        const rawBuilt = buildSettingsBackupJson(rawSettings);
+        expect(rawBuilt.payload.settings.displayCurrency).toBe('EUR');
         expect(rawBuilt.json).not.toContain('lastUpdateCheck');
         expect(rawBuilt.json).not.toContain('csrfToken');
     });
@@ -1020,7 +911,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
                 fetchOrchestratorSettings: async () => null,
                 fetchAvailableModels: async () => null,
                 getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async () => makeFixtureUsage(),
+                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
                 fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
                 fetchTrajectorySteps: async () => ({
                     ok: true, hasGaps: false,
@@ -1064,7 +955,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
             counters: { pollCount: 3 },
             freshness: { isStale: true, lastError: 'ECONNREFUSED /Users/alice/secret alice@corp.io' },
         });
-        expect(diag.diagnostics.freshness.errorCode).toBe('ECONNREFUSED');
+        expect(diag.diagnostics.freshness).toHaveProperty('errorCode', 'ECONNREFUSED');
         expect(diag.json).not.toContain('/Users/alice');
         expect(diag.json).not.toContain('alice@corp.io');
     });
@@ -1159,29 +1050,13 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(mdText).toContain('Gemini \\| Preview');
 
         // Direct markdown escaper test
+        const totals = {
+            calls: 1, inputTokens: 10, outputTokens: 5, thinkingTokens: 0, cacheReadTokens: 0,
+            cacheCreationTokens: 0, totalTokens: 15, estimatedCostUsd: 0.01, credits: 0,
+        };
         const escapedDirect = buildCalendarExportMarkdown([{
-            date: '2026-11-27',
-            sources: ['app'],
-            calls: 1,
-            inputTokens: 10,
-            outputTokens: 5,
-            thinkingTokens: 0,
-            cacheReadTokens: 0,
-            cacheCreationTokens: 0,
-            totalTokens: 15,
-            estimatedCostUsd: 0.01,
-            models: {
-                'Model | [evil](https://x.test) <script>': {
-                    calls: 1,
-                    inputTokens: 10,
-                    outputTokens: 5,
-                    thinkingTokens: 0,
-                    cacheReadTokens: 0,
-                    cacheCreationTokens: 0,
-                    totalTokens: 15,
-                    estimatedCostUsd: 0.01,
-                },
-            },
+            ...totals, date: '2026-11-27', sources: ['app'], cycles: 1,
+            models: { 'Model | [evil](https://x.test) <script>': totals },
         }], {
             sourceFilter: 'all',
             periodMode: 'daily',
@@ -1238,7 +1113,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
 
         const ideDiag = exportIdeRedactedDiagnostics(Date.parse('2026-11-27T12:00:00.000Z'));
         expect(ideDiag.diagnostics.surface).toBe('ide');
-        expect(ideDiag.diagnostics.buildIds.webviewClient).toBeTruthy();
+        expect(ideDiag.diagnostics.buildIds).toMatchObject({ webviewClient: expect.stringMatching(/\S/) });
         expect(ideDiag.content).not.toContain('/Users/secretuser');
 
         const dismissRes = await dismissIdeRecoveryBrief('cascade-main-1111:m:single:main:12');

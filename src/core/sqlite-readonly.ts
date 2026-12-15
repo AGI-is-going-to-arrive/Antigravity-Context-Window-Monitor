@@ -1,24 +1,14 @@
-// ─── Cross-Platform Zero-Write Read-Only SQLite Reader (TOS-07 & D11) ────────
-// Supports darwin, linux, and win32 with zero host DB/directory side effects:
-// - Tier 1 (Live WAL): On Node >= 22.5, when `.db`, `.db-wal`, and `.db-shm` ALL
-//   pre-exist and are readable (and no `-journal` exists, non-EROFS mount), opens
-//   `{ readOnly: true }` with `trusted_schema=OFF; cell_size_check=ON; query_only=ON; busy_timeout=250`
-//   (zero writes and zero SHM creation).
-// - Tier 2/3 (WAL-free / Sealed DB): When NO `-wal` and NO `-journal` exist, copies
-//   `.db` into `<appSupportDir>/ephemeral-sqlite-tmp/<runUuid>/` (`0o700`, strictly
-//   outside `telemetry-v2/**`), verifies pre- and post-copy that zero `-wal`/`-journal`
-//   appeared and `(size, mtimeMs, ino)` of `.db` remained identical (zero cross-file WAL
-//   tear — strictly obeying D11!), opens `{ readOnly: true }` + `query_only=ON`, unlinks
-//   synchronously in `finally`, and sweeps `>60s` dead-PID orphan scratch dirs on startup.
-// - Unrecovered WAL (`-wal` without `-shm`), active `-journal`, copy race, `SQLITE_BUSY`,
-//   or missing `node:sqlite` fail closed to `degraded_fallback` (`0` rows).
+// Read active WAL databases in a single read-only transaction. SQLite can update
+// reader marks in the existing SHM file. Never copy a live DB and WAL separately.
+// A WAL-free database is opened only on a verified private copy, so opening a
+// closed WAL-mode database cannot recreate sidecars in its original directory.
 
 import * as fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
 
 export interface SqliteStatementReader {
     all(...params: unknown[]): Array<Record<string, unknown>>;
@@ -31,8 +21,8 @@ export interface SqliteDatabaseLike {
 }
 
 export type SqliteReader = Pick<SqliteDatabaseLike, 'prepare'>;
-export type SqliteReadTier = 'tier1_live' | 'tier2_sealed_backup' | 'tier3_atomic_snapshot';
-export type SqliteDegradedReason = 'unsupported' | 'unverified_source' | 'busy' | 'read_failed' | 'byte_budget';
+export type SqliteReadTier = 'tier1_live' | 'tier2_sealed_backup';
+export type SqliteDegradedReason = 'unsupported' | 'unverified_source' | 'busy' | 'read_failed' | 'byte_budget' | 'invalid_data';
 
 export type SqliteReadResult<Row> =
     | { sqliteLineageStatus: SqliteReadTier; rows: Row[] }
@@ -43,40 +33,12 @@ export interface ReadSqliteOptions {
     appSupportDir?: string;
     /** Maximum total DB (+ WAL + SHM) bytes allowed before failing closed with `'byte_budget'`. */
     maxBytes?: number;
+    /** Additional limit for files that must be copied to private scratch space. */
+    maxSnapshotBytes?: number;
+    /** Charge a private copy before SQLite opens it, even if opening or querying fails. */
+    onSnapshotBytes?: (bytes: number) => void;
     /** Optional injectable SQLite opener for deterministic unit tests (`null` simulates missing `node:sqlite`). */
     sqliteOpen?: ((target: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike) | null;
-}
-
-/**
- * Preserves BOTH backslash (`\\server\share\...`) AND forward-slash (`//server/share/...`) UNC authorities
- * — including `\\localhost\...`, `//localhost/...`, and `\\?\UNC\...` — as 4-slash `file:////server/share/...`.
- */
-export function toSqliteReadOnlyFileUri(dbPath: string, opts?: { immutable?: boolean }): string {
-    let raw = String(dbPath || '');
-    if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(raw)) {
-        raw = '\\\\' + raw.slice(8);
-    } else if (/^(?:\\\\\?\\|\/\/\?\/)[A-Za-z]:[\\/]/.test(raw)) {
-        raw = raw.slice(4);
-    }
-    const uncMatch = /^(?:\\\\|\/\/)([^\\/?*]+)([\\/].*)$/.exec(raw);
-    const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(raw);
-    let base: string;
-    if (uncMatch) {
-        const host = encodeURIComponent(uncMatch[1]);
-        const segments = uncMatch[2].split(/[\\/]/).filter(Boolean).map(s => encodeURIComponent(s));
-        base = `file:////${host}/${segments.join('/')}`;
-    } else if (driveMatch) {
-        const drive = driveMatch[1].toUpperCase();
-        const segments = driveMatch[2].split(/[\\/]/).filter(Boolean).map(s => encodeURIComponent(s));
-        base = `file:///${drive}:/${segments.join('/')}`;
-    } else {
-        const u = pathToFileURL(path.resolve(raw));
-        base = u.hostname && u.hostname.toLowerCase() !== 'localhost'
-            ? `file:////${u.hostname}${u.pathname}`
-            : u.href;
-    }
-    const immutable = Boolean(opts?.immutable);
-    return `${base}?mode=ro${immutable ? '&immutable=1' : ''}`;
 }
 
 type NativeDatabaseSyncCtor = new (filename: string, options?: { readOnly?: boolean }) => SqliteDatabaseLike;
@@ -85,7 +47,8 @@ let cachedNativeSqlite: NativeDatabaseSyncCtor | null | undefined;
 function loadNativeSqlite(): NativeDatabaseSyncCtor | null {
     if (cachedNativeSqlite !== undefined) { return cachedNativeSqlite; }
     const [major, minor] = process.versions.node.split('.').map(Number);
-    if (major < 22 || (major === 22 && minor < 5)) {
+    // Earlier experimental builds provided DatabaseSync but ignored readOnly.
+    if (major < 22 || (major === 22 && minor < 12) || (major === 23 && minor < 2)) {
         cachedNativeSqlite = null;
         return null;
     }
@@ -203,11 +166,89 @@ function allocateScratchDir(appSupportDir: string): string {
 }
 
 function safeLstat(filePath: string): fs.Stats | null {
+    return fs.lstatSync(filePath, { throwIfNoEntry: false }) ?? null;
+}
+
+function fileStamp(stat: fs.Stats): string {
+    return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, stat.mode].join(':');
+}
+
+function stageSingleFile(source: string, destination: string, expected: fs.Stats): void {
+    // libuv's FICLONE falls back to a full copy on macOS. Reserve the native
+    // APFS clone for large files (at most 64 attempts per default CLI scan).
+    let cloned = false;
+    if (process.platform === 'darwin' && expected.size >= 1024 * 1024
+        && fs.statSync(path.dirname(destination)).dev === expected.dev) {
+        if (safeLstat(destination)) { throw new Error('Unexpected SQLite snapshot destination'); }
+        try {
+            // -n never overwrites and -P copies a raced link as a link, rejected below.
+            execFileSync('/bin/cp', ['-cnP', source, destination], { env: {}, stdio: 'ignore', timeout: 1000 });
+            cloned = true;
+        } catch (error) {
+            if (safeLstat(destination)) { throw error; } // No retry over a partial copy.
+        }
+    }
+    if (!cloned) {
+        const input = fs.openSync(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        try {
+            if (fileStamp(fs.fstatSync(input)) !== fileStamp(expected)) { throw new Error('SQLite source changed'); }
+            const fdPath = `/proc/self/fd/${input}`;
+            if (process.platform === 'linux' && fs.existsSync(fdPath)) {
+                fs.copyFileSync(fdPath, destination, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+            } else {
+                const output = fs.openSync(destination, 'wx', 0o600);
+                try {
+                    const buffer = Buffer.allocUnsafe(Math.min(expected.size, 128 * 1024));
+                    for (let left = expected.size; left > 0;) {
+                        const n = fs.readSync(input, buffer, 0, Math.min(left, buffer.length), null);
+                        if (!n) { throw new Error('Incomplete SQLite snapshot'); }
+                        fs.writeFileSync(output, buffer.subarray(0, n));
+                        left -= n;
+                    }
+                } finally { fs.closeSync(output); }
+            }
+        } finally { fs.closeSync(input); }
+    }
+    const copy = safeLstat(destination);
+    if (!copy?.isFile() || copy.nlink !== 1 || copy.size !== expected.size
+        || (copy.dev === expected.dev && copy.ino === expected.ino)
+        || (process.getuid && copy.uid !== process.getuid())) {
+        throw new Error('Invalid SQLite snapshot identity');
+    }
+    if (process.platform !== 'win32' && (copy.mode & 0o777) !== 0o600) {
+        const fd = fs.openSync(destination, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        try { fs.fchmodSync(fd, 0o600); } finally { fs.closeSync(fd); }
+    }
+}
+
+function inspectSource(target: string) {
+    const db = safeLstat(target);
+    if (!db?.isFile() || safeLstat(`${target}-journal`)) { return null; }
+    const wal = safeLstat(`${target}-wal`);
+    const shm = safeLstat(`${target}-shm`);
+    // Missing or incomplete shared memory can make SQLite attempt WAL recovery.
+    if (wal || shm) {
+        if (!wal?.isFile() || !shm?.isFile() || shm.size < 32_768 || isReadOnlyFilesystemMount(target)) {
+            return null;
+        }
+        fs.accessSync(`${target}-wal`, fs.constants.R_OK);
+        fs.accessSync(`${target}-shm`, fs.constants.R_OK);
+    }
+    fs.accessSync(target, fs.constants.R_OK);
+    return {
+        db, wal,
+        totalBytes: db.size + (wal?.size ?? 0) + (shm?.size ?? 0),
+        identity: [db, wal, shm].map(stat => stat && `${stat.dev}:${stat.ino}`).join('|'),
+        signature: JSON.stringify([target, fileStamp(db), wal && fileStamp(wal), shm && fileStamp(shm)]),
+    };
+}
+
+/** Recheck sidecars even on cache hits. A journal or missing SHM invalidates prior evidence. */
+export function sqliteSourceSignature(source: string): string | null {
     try {
-        return fs.lstatSync(filePath);
-    } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') { return null; }
-        throw err;
+        return inspectSource(source)?.signature ?? null;
+    } catch {
+        return null;
     }
 }
 
@@ -279,102 +320,52 @@ export function readSqliteRows<Row>(
     let db: SqliteDatabaseLike | undefined;
 
     try {
-        const dbStat = safeLstat(target);
-        if (!dbStat || !dbStat.isFile() || dbStat.isSymbolicLink()) {
+        const files = inspectSource(target);
+        if (!files) {
             return { sqliteLineageStatus: 'degraded_fallback', reason: 'unverified_source', rows: [] };
         }
-
-        const walPath = `${target}-wal`;
-        const shmPath = `${target}-shm`;
-        const journalPath = `${target}-journal`;
-        const walStat = safeLstat(walPath);
-        const shmStat = safeLstat(shmPath);
-        const journalStat = safeLstat(journalPath);
-
-        if (journalStat !== null) {
-            // Active rollback journal indicates an in-flight or crashed rollback transaction -> fail closed (D11).
-            return { sqliteLineageStatus: 'degraded_fallback', reason: 'unverified_source', rows: [] };
-        }
-
-        // Custom injected opener (used by deterministic unit tests)
-        if (customOpen) {
-            const totalBytes = dbStat.size + (walStat?.size ?? 0) + (shmStat?.size ?? 0);
-            if (totalBytes > maxBytes) {
-                return { sqliteLineageStatus: 'degraded_fallback', reason: 'byte_budget', rows: [] };
-            }
-            const tier: SqliteReadTier = walStat && shmStat ? 'tier1_live' : 'tier2_sealed_backup';
-            db = customOpen(target, { readOnly: true });
-            db.exec?.('PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON; PRAGMA temp_store = MEMORY; PRAGMA query_only = ON; PRAGMA busy_timeout = 250; BEGIN DEFERRED;');
-            const rows = query(db, totalBytes);
-            db.exec?.('COMMIT;');
-            return { sqliteLineageStatus: tier, rows };
-        }
-
-        if (!hasValidSqliteHeader(target, dbStat)) {
-            return { sqliteLineageStatus: 'degraded_fallback', reason: 'unverified_source', rows: [] };
-        }
-
-        if (walStat !== null) {
-            // WAL present: Tier 1 is ONLY safe when both -wal and -shm pre-exist as regular readable files on a non-EROFS mount!
-            // If -shm is missing, opening would either create -shm in the host directory or risk a torn multi-file copy (D11).
-            if (!walStat.isFile() || walStat.isSymbolicLink()
-                || !shmStat || !shmStat.isFile() || shmStat.isSymbolicLink()
-                || isReadOnlyFilesystemMount(target)) {
-                return { sqliteLineageStatus: 'degraded_fallback', reason: 'unverified_source', rows: [] };
-            }
-            const totalBytes = dbStat.size + walStat.size + shmStat.size;
-            if (totalBytes > maxBytes) {
-                return { sqliteLineageStatus: 'degraded_fallback', reason: 'byte_budget', rows: [] };
-            }
-            fs.accessSync(target, fs.constants.R_OK);
-            fs.accessSync(walPath, fs.constants.R_OK);
-            fs.accessSync(shmPath, fs.constants.R_OK);
-
-            db = new NativeCtor!(target, { readOnly: true });
-            db.exec?.('PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON; PRAGMA temp_store = MEMORY; PRAGMA query_only = ON; PRAGMA busy_timeout = 250; BEGIN DEFERRED;');
-            const rows = query(db, totalBytes);
-            db.exec?.('COMMIT;');
-            return { sqliteLineageStatus: 'tier1_live', rows };
-        }
-
-        // Tier 2/3 (WAL-free / Quiescent Single-File DB):
-        // Zero -wal and zero -journal exist. Copy single .db into private 0o700 scratch dir outside telemetry-v2/**,
-        // and verify pre/post copy that NO -wal/-journal appeared and (size, mtimeMs, ino) of .db stayed identical (D11!).
-        if (dbStat.size > maxBytes) {
+        const { db: dbStat, wal, totalBytes, signature } = files;
+        if (totalBytes > maxBytes || (!wal && dbStat.size > (options.maxSnapshotBytes ?? Infinity))) {
             return { sqliteLineageStatus: 'degraded_fallback', reason: 'byte_budget', rows: [] };
         }
-        fs.accessSync(target, fs.constants.R_OK);
-
-        scratchDir = allocateScratchDir(options.appSupportDir ?? defaultAppSupportDir());
-        const scratchDbPath = path.join(scratchDir, 'snapshot.db');
-
-        const preCopyStat = safeLstat(target);
-        if (!preCopyStat || !preCopyStat.isFile() || preCopyStat.isSymbolicLink()
-            || safeLstat(walPath) !== null || safeLstat(journalPath) !== null) {
-            return { sqliteLineageStatus: 'degraded_fallback', reason: 'busy', rows: [] };
+        if (!customOpen && !hasValidSqliteHeader(target, dbStat)) {
+            return { sqliteLineageStatus: 'degraded_fallback', reason: 'unverified_source', rows: [] };
         }
 
-        fs.copyFileSync(target, scratchDbPath);
-        try { fs.chmodSync(scratchDbPath, 0o600); } catch { /* ignore on win32 */ }
-
-        const postCopyStat = safeLstat(target);
-        if (!postCopyStat
-            || safeLstat(walPath) !== null
-            || safeLstat(journalPath) !== null
-            || postCopyStat.size !== preCopyStat.size
-            || postCopyStat.mtimeMs !== preCopyStat.mtimeMs
-            || postCopyStat.ino !== preCopyStat.ino) {
-            return { sqliteLineageStatus: 'degraded_fallback', reason: 'busy', rows: [] };
+        let openTarget = target;
+        if (!customOpen && !wal) {
+            scratchDir = allocateScratchDir(options.appSupportDir ?? defaultAppSupportDir());
+            openTarget = path.join(scratchDir, 'snapshot.db');
+            if (sqliteSourceSignature(target) !== signature) {
+                return { sqliteLineageStatus: 'degraded_fallback', reason: 'busy', rows: [] };
+            }
+            options.onSnapshotBytes?.(dbStat.size);
+            stageSingleFile(target, openTarget, dbStat);
         }
 
-        db = new NativeCtor!(scratchDbPath, { readOnly: true });
+        db = customOpen ? customOpen(openTarget, { readOnly: true }) : new NativeCtor!(openTarget, { readOnly: true });
+        // A copied source must be unchanged. Live SQLite transactions can safely
+        // observe concurrent appends, provided the same files are still in place.
+        const current = customOpen ? files : inspectSource(target);
+        if (!current || (wal ? current.identity !== files.identity : current.signature !== signature)) {
+            return { sqliteLineageStatus: 'degraded_fallback', reason: 'busy', rows: [] };
+        }
+        if (current.totalBytes > maxBytes) {
+            return { sqliteLineageStatus: 'degraded_fallback', reason: 'byte_budget', rows: [] };
+        }
         db.exec?.('PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON; PRAGMA temp_store = MEMORY; PRAGMA query_only = ON; PRAGMA busy_timeout = 250; BEGIN DEFERRED;');
-        const rows = query(db, preCopyStat.size);
+        const rows = query(db, current.totalBytes);
         db.exec?.('COMMIT;');
-        return { sqliteLineageStatus: 'tier2_sealed_backup', rows };
+        return { sqliteLineageStatus: wal ? 'tier1_live' : 'tier2_sealed_backup', rows };
     } catch (error) {
         if (isSqliteBusyError(error)) {
             return { sqliteLineageStatus: 'degraded_fallback', reason: 'busy', rows: [] };
+        }
+        // SQLITE_ERROR (e.g. unsupported schema), SQLITE_CORRUPT and SQLITE_NOTADB
+        // are stable for an unchanged sealed source. Never memoize I/O or lock errors.
+        const failure = error as { code?: string; errcode?: number };
+        if (scratchDir && failure?.code === 'ERR_SQLITE_ERROR' && [1, 11, 26].includes(failure.errcode ?? 0)) {
+            return { sqliteLineageStatus: 'degraded_fallback', reason: 'invalid_data', rows: [] };
         }
         return { sqliteLineageStatus: 'degraded_fallback', reason: 'read_failed', rows: [] };
     } finally {

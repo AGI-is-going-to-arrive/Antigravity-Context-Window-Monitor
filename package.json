@@ -384,6 +384,7 @@
     "compile": "npm run build:bundles",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:client": "tsc --noEmit -p tsconfig.client.json",
+    "typecheck:tests": "tsc --noEmit -p tsconfig.tests.json",
     "build:bundles": "node scripts/build-bundles.mjs",
     "watch": "tsc -watch -p ./",
     "test": "vitest run",
@@ -391,6 +392,7 @@
     "test:all": "npm test && vitest run --config vitest.integration.config.mts",
     "test:watch": "vitest",
     "test:dist": "node scripts/test-dist.mjs",
+    "test:ide": "node tests/installed-ide-ui.cjs",
     "gate:tos": "node scripts/gate-tos-audit.mjs",
     "gate:ast": "node scripts/gate-ast.mjs",
     "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v2.0.0 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v2.0.0"

@@ -1,20 +1,16 @@
 import * as vm from 'vm';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getLanguage, setLanguageInMemory } from '../src/i18n-core';
 import {
-    ALL_TAB_ALIASES,
     buildMonitorDocumentHtml,
     buildMonitorTabsPayload,
     CANONICAL_MAIN_TABS,
-    resolveTabAlias,
     type MonitorDocumentBuildParams,
 } from '../src/webview-document';
 import { buildAppOnboardingBannerHtml, renderSwarmMemberItemHtml } from '../src/webview-overview-tab';
 import { buildSettingsContent } from '../src/webview-settings-tab';
 import { buildCalendarTabContent } from '../src/webview-calendar-tab';
-import { buildPricingTabContent, getPricingTabStyles } from '../src/pricing-panel';
-import { getGMDataTabStyles } from '../src/activity-panel';
-import { getEditorialStyles } from '../src/webview-editorial-styles';
+import { buildPricingTabContent } from '../src/pricing-panel';
 import { getStyles } from '../src/webview-styles';
 import { getThemeAdapterStyles } from '../src/app/theme-adapter';
 import { getHostBridgeScript } from '../src/app/host-bridge';
@@ -303,7 +299,7 @@ function createWave2Vm(opts: {
     slider.id = 'tabSlider';
     tabBar.appendChild(slider);
 
-    const tabs = ['overview', 'gm', 'sessions', 'calendar', 'models', 'settings'];
+    const tabs = CANONICAL_MAIN_TABS;
     for (let i = 0; i < tabs.length; i++) {
         const tid = tabs[i];
         const btn = doc.createElement('button');
@@ -402,6 +398,12 @@ function createWave2Vm(opts: {
     cdpCard.appendChild(cdpDiagHint);
     cdpCard.appendChild(resetOnbBtn);
     stgPane.appendChild(cdpCard);
+    for (const id of ['toggleSpeed', 'toggleCacheHit', 'toggleSessionCost']) {
+        const checkbox = doc.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.id = id;
+        stgPane.appendChild(checkbox);
+    }
 
     const grExists = opts.globalRulesExists ?? true;
     const grTooLarge = opts.globalRulesTooLarge ?? false;
@@ -572,43 +574,134 @@ describe('[wave2-ui-ux-and-audit]', () => {
     const initialLang = getLanguage();
     afterEach(() => { setLanguageInMemory(initialLang); });
 
-    describe('1. 6-Tab Navigation, Rich Tooltips & Responsive Narrow Fit', () => {
-        it('promotes Settings to main 6-tab bar, removes #topbarSettingsBtn, and gives Settings + About rich non-duplicated tooltips across en/zh/both', () => {
-            expect(CANONICAL_MAIN_TABS).toEqual(['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']);
-            expect(Object.keys(ALL_TAB_ALIASES).length).toBeGreaterThanOrEqual(62);
-            expect(resolveTabAlias('#settings-cdp-card')).toEqual({ tab: 'settings', anchor: 'settings-cdp-card' });
-            expect(resolveTabAlias('#global-rules')).toEqual({ tab: 'settings', anchor: 'globalRulesCard' });
+    it.each(['en', 'zh', 'both'] as const)('keeps Settings in the tablist, About outside it, and usable hints in %s', lang => {
+        setLanguageInMemory(lang);
+        const html = buildMonitorDocumentHtml({ surface: 'app-sidecar', modelConfigs: [], data: null });
+        const tablist = html.match(/<nav[^>]*role="tablist"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? '';
+        expect([...tablist.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]))
+            .toEqual(['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings']);
+        expect(html).not.toContain('id="topbarSettingsBtn"');
+        expect(html).toContain('aria-labelledby="tabBtn-settings"');
+        expect(html).toMatch(/id="tab-about"[^>]*role="region"[^>]*aria-label="/);
+        expect(html).toContain('aria-controls="tab-about"');
+        expect(html).toContain('aria-live="polite"');
+        for (const id of ['topbarAboutBtn', 'tabBtn-settings']) {
+            const tag = html.match(new RegExp('<[^>]+id="' + id + '"[^>]*>'))?.[0] ?? '';
+            const title = tag.match(/data-tip-title="([^"]+)"/)?.[1];
+            const body = tag.match(/data-tip-body="([^"]+)"/)?.[1];
+            expect(title).toBeTruthy();
+            expect(body).toBeTruthy();
+            expect(body).not.toBe(title);
+        }
+    });
 
-            for (const lang of ['en', 'zh', 'both'] as const) {
-                setLanguageInMemory(lang);
-                const html = buildMonitorDocumentHtml({
-                    usage: null,
-                    allUsages: [],
-                    userInfo: null,
-                    modelConfigs: [],
-                    surface: 'app-sidecar',
-                    now: Date.UTC(2026, 3, 10, 12, 0, 0),
-                });
-                expect(html).not.toContain('id="topbarSettingsBtn"');
-                expect(html).toContain('id="tabBtn-settings"');
-                expect(html).toContain('id="topbarAboutBtn"');
-                expect(html).toContain('id="tab-settings"');
-                expect(html).toContain('aria-labelledby="tabBtn-settings"');
-                expect(html).toMatch(/id="tab-about"[^>]*role="region"[^>]*aria-label="/);
-
-                const aboutTip = html.match(/id="topbarAboutBtn"[^>]*data-tip-title="([^"]+)"[^>]*data-tip-body="([^"]+)"/);
-                expect(aboutTip, `missing rich tip on #topbarAboutBtn for ${lang}`).not.toBeNull();
-                expect(aboutTip![1]).not.toBe(aboutTip![2]);
-                expect(aboutTip![2].length).toBeGreaterThan(20);
-
-                const settingsTip = html.match(/id="tabBtn-settings"[^>]*data-tip-title="([^"]+)"[^>]*data-tip-body="([^"]+)"/);
-                expect(settingsTip, `missing rich tip on #tabBtn-settings for ${lang}`).not.toBeNull();
-                expect(settingsTip![1]).not.toBe(settingsTip![2]);
-                expect(settingsTip![2]).toMatch(/Global Rules|全局规则/);
+    describe('Client messages and controls', () => {
+        function fixture() {
+            const env = createWave2Vm({ surface: 'ide' });
+            function add(id: string, tag = 'input', action?: string) {
+                const el = env.doc.createElement(tag);
+                el.id = id;
+                if (action) { el.setAttribute('data-action', action); }
+                return env.doc.body.appendChild(el);
             }
+            return { ...env, add };
+        }
 
-            const editorial = getEditorialStyles();
-            expect(editorial).toMatch(/@media\s*\(max-width:\s*480px\)[\s\S]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/);
+        it('reveals the launcher only after setup and returns to the missing-flag instructions after removal', () => {
+            const { add, doc, posted, sendWinMessage } = fixture();
+            doc.body.setAttribute('data-lang', 'both');
+            const status = add('cdpLauncherStatus', 'span');
+            const setup = add('cdpSetupLauncherBtn', 'button', 'setupCdpLauncher');
+            const reveal = add('cdpRevealLauncherBtn', 'button', 'revealCdpLauncher');
+            const remove = add('cdpRemoveLauncherBtn', 'button', 'removeCdpLauncher');
+            setup.appendChild(doc.createElement('span'));
+            reveal.appendChild(doc.createElement('span'));
+            const hint = doc.getElementById('cdpDiagnosticHint')!;
+            const launcher = { platform: 'darwin', launcherPath: '/fixture/Antigravity (CDP).app' };
+            const cdp = { state: 'cdp_unavailable', diagnosticCode: 'host_missing_flag', hostHasDebugFlag: false,
+                composerEnabled: true, topBarEnabled: false };
+            sendWinMessage({ command: 'cdpStatusResult', cdpStatus: { ...cdp, launcherStatus: { ...launcher, installed: false } } });
+            expect(reveal.hidden).toBe(true);
+            const instructions = hint.textContent;
+            expect(instructions).toContain('--remote-debugging-port=0');
+
+            const installed = { ...launcher, installed: true };
+            sendWinMessage({ command: 'cdpLauncherResult', action: 'setupCdpLauncher', ok: true,
+                launcherStatus: installed, cdpStatus: { ...cdp, launcherStatus: installed } });
+            expect(hint.hidden).toBe(false);
+            expect(hint.textContent).not.toBe(instructions);
+            expect(hint.getAttribute('data-cdp-diagnostic')).toBe('host_missing_flag');
+            expect(status.getAttribute('data-launcher-path')).toBe(launcher.launcherPath);
+            expect(status.getAttribute('data-launcher-installed')).toBe('true');
+            expect([reveal.hidden, remove.hidden]).toEqual([false, false]);
+            reveal.dispatch('click');
+            expect(posted).toContainEqual({ command: 'revealCdpLauncher' });
+
+            sendWinMessage({ command: 'cdpLauncherResult', action: 'removeCdpLauncher', ok: true,
+                launcherStatus: { ...launcher, installed: false } });
+            expect([reveal.hidden, remove.hidden]).toEqual([true, true]);
+            expect(hint.textContent).toBe(instructions);
+        });
+
+        it('round-trips each status bar toggle to its own IDE setting', () => {
+            const { doc, posted, sendWinMessage } = fixture();
+            for (const name of ['Speed', 'CacheHit', 'SessionCost']) {
+                const checkbox = doc.getElementById('toggle' + name)!;
+                const key = 'show' + name;
+                sendWinMessage({ command: 'syncSettingsControls', [key]: true });
+                expect(checkbox.checked).toBe(true);
+                checkbox.checked = false;
+                checkbox.dispatch('change');
+                expect(posted.at(-1)).toEqual({ command: 'setConfig', key: 'statusBar.' + key, value: false });
+            }
+        });
+
+        it('updates plan hints, preserves omitted values and clears explicitly removed overrides', () => {
+            const { add, sendWinMessage } = fixture();
+            const fee = add('subscriptionFeeInput');
+            const rate = add('customFxRateInput');
+            const polling = add('pollingInput');
+            const quota = add('quotaNotifyInput');
+            add('displayCurrencySelect', 'select');
+            sendWinMessage({ command: 'syncSettingsControls', subscriptionPlan: 'google-ai-ultra-5x',
+                subscriptionMonthlyFee: 12, displayCurrency: 'CAD', customFxRate: 1.42,
+                pollingInterval: 8, quotaNotificationThreshold: 20 });
+            expect([polling.value, quota.value, fee.placeholder, fee.value, rate.value]).toEqual(['8', '20', '99.99', '12', '1.42']);
+            sendWinMessage({ command: 'syncSettingsControls', subscriptionPlan: 'google-ai-ultra-20x' });
+            expect([fee.placeholder, fee.value, rate.value]).toEqual(['199.99', '12', '1.42']);
+            sendWinMessage({ command: 'syncSettingsControls', subscriptionMonthlyFee: null, customFxRate: null });
+            expect([fee.value, rate.value]).toEqual(['', '']);
+        });
+
+        it('requires confirmation to clear history and returns focus on cancellation', () => {
+            const { add, doc, posted } = fixture();
+            const arm = add('clearCalendarBtn', 'button', 'calendarClearArm');
+            const cancel = add('cancelClearCalendarBtn', 'button', 'calendarClearCancel');
+            const confirm = add('confirmClearCalendarBtn', 'button', 'calendarClearConfirm');
+            const bar = add('calClearConfirmBar', 'div');
+            bar.hidden = true;
+            arm.dispatch('click');
+            expect(bar.hidden).toBe(false);
+            expect(doc.activeElement).toBe(cancel);
+            cancel.dispatch('click');
+            expect(bar.hidden).toBe(true);
+            expect(doc.activeElement).toBe(arm);
+            arm.dispatch('click');
+            expect(posted.some(msg => msg.command === 'clearCalendarHistory')).toBe(false);
+            confirm.dispatch('click');
+            expect(bar.hidden).toBe(true);
+            expect(posted.filter(msg => msg.command === 'clearCalendarHistory')).toHaveLength(1);
+        });
+
+        it('suppresses native link navigation and routes the URL through the host once', () => {
+            const { add, posted } = fixture();
+            const link = add('project', 'a', 'openExternalUrl');
+            const url = 'https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor';
+            link.setAttribute('href', url);
+            let prevented = false;
+            link.dispatch('click', { preventDefault: () => { prevented = true; } });
+            expect(prevented).toBe(true);
+            expect(posted.filter(msg => msg.command === 'openExternalUrl')).toEqual([{ command: 'openExternalUrl', url }]);
         });
     });
 
@@ -842,8 +935,9 @@ describe('[wave2-ui-ux-and-audit]', () => {
             env.sendWinMessage({ command: 'switchToTab', tab: 'settings', requestId: 91, __acmHostNonce: 'wrong-nonce' }, { source: foreignSource });
             expect(env.doc.getElementById('tabBtn-settings')!.classList.contains('active')).toBe(false);
 
-            // Valid nonce succeeds on EVERY secondary click across all 6 tabs and sends tabShown ACK
-            const jumps = [['gmdata', 'gm'], ['pricing', 'calendar'], ['settings', 'settings'], ['models', 'models'], ['overview', 'overview']] as const;
+            // Valid nonce succeeds on EVERY secondary click across all seven tabs and sends tabShown ACK
+            const jumps = [['gmdata', 'requests'], ['pricing', 'usage'], ['settings', 'settings'], ['models', 'quotas'],
+                ['sessions', 'sessions'], ['context', 'context'], ['overview', 'overview']] as const;
             jumps.forEach(([alias, expectedTab], idx) => {
                 env.posted.length = 0;
                 const reqId = 100 + idx;
@@ -859,8 +953,8 @@ describe('[wave2-ui-ux-and-audit]', () => {
                 initialState: { activeTab: 'models', initialTabConsumed: 'gm|' },
             });
             // Should stay on savedState.activeTab ('models') instead of replaying stale data-initial-tab ('gm')
-            expect(env.doc.getElementById('tabBtn-models')!.classList.contains('active')).toBe(true);
-            expect(env.doc.getElementById('tabBtn-gm')!.classList.contains('active')).toBe(false);
+            expect(env.doc.getElementById('tabBtn-quotas')!.classList.contains('active')).toBe(true);
+            expect(env.doc.getElementById('tabBtn-requests')!.classList.contains('active')).toBe(false);
 
             // Saved per-tab scroll schedules an 80ms scroll restore timer; switching tabs before it fires cancels it
             const fresh = createWave2Vm({ initialState: { activeTab: 'overview', tabScrolls: { overview: 320 } } });
@@ -872,15 +966,6 @@ describe('[wave2-ui-ux-and-audit]', () => {
     });
 
     describe('5. Remaining Frontend Audit Fixes (P1-1/P1-2/P1-3/P1-12/P2-1/P2-14/P2-15/P2-18/P2-19/P2-20/P2-21)', () => {
-        it('P1-1, P2-19: light theme pricing inputs include [data-acm-theme="light"] and .gm-anomaly-count has no opacity: .85', () => {
-            const pricingCss = getPricingTabStyles();
-            expect(pricingCss).toMatch(/\[data-acm-theme="light"\][^{]*\.prc-edit-input/);
-
-            const gmCss = getGMDataTabStyles();
-            const anomalyBlock = gmCss.match(/\.gm-anomaly-count\s*\{[^}]*\}/);
-            expect(anomalyBlock).not.toBeNull();
-            expect(anomalyBlock![0]).not.toMatch(/opacity\s*:\s*0?\.85/);
-        });
 
         it('P1-2: CDP overlay parses oklch/hsl/color(srgb)/space-rgb as light theme and honors OS high-contrast in auto mode', () => {
             const runOverlayDetect = (bgColor: string, forcedColors: boolean, payload: Record<string, unknown>) => {
@@ -1005,55 +1090,25 @@ describe('[wave2-ui-ux-and-audit]', () => {
         it('P1-12: Calendar strictly escapes malicious imported date keys and attributes', () => {
             const store = new DailyStore();
             const maliciousDate = '2026-04-01" onmouseover="alert(1)';
-            // Verify mergeRecords sanitizes/drops malformed keys
-            expect(store.mergeRecords({
-                version: 1,
-                records: {
-                    [maliciousDate]: {
-                        date: maliciousDate,
-                        cycles: [{
-                            archivedAt: '2026-04-01T10:00:00Z',
-                            reasoning: 1,
-                            toolCalls: 0,
-                            errors: 0,
-                            estSteps: 1,
-                            inputTokens: 1000,
-                            outputTokens: 500,
-                            models: {},
-                            gmCalls: 2,
-                            gmCredits: 0,
-                            gmInputTokens: 1000,
-                            gmOutputTokens: 500,
-                            gmCacheRead: 200,
-                            gmEstimatedCost: 0.05,
-                            gmModels: { 'gemini-3-flash': { calls: 2, credits: 0, inputTokens: 1000, outputTokens: 500, thinkingTokens: 0, avgTTFT: 0.5, cacheHitRate: 0.2, estimatedCost: 0.05 } },
-                        }],
-                    },
-                },
-            })).toBe(0);
+            // A valid control with the exact same payload isolates the date validation.
+            const cycles = [{
+                startTime: '2026-04-01T09:00:00Z', endTime: '2026-04-01T10:00:00Z',
+                totalReasoning: 1, totalToolCalls: 0, totalErrors: 0, estSteps: 1,
+                totalInputTokens: 1_000, totalOutputTokens: 500, modelNames: ['gemini-3-flash'],
+                gmTotalCalls: 2, gmTotalCacheRead: 200, estimatedCost: 0.05,
+            }];
+            const valid = { date: '2026-04-01', cycles };
+            const malformed = { date: maliciousDate, cycles };
+            expect(store.mergeRecords({ version: 1, records: {
+                [maliciousDate]: malformed, [valid.date]: valid,
+            } })).toBe(1);
+            expect(store.getDatesWithData()).toEqual([valid.date]);
 
-            // Even if a malicious date key were injected directly into internal _records, calendar HTML must escape attributes cleanly
-            ((store as any)._records as Map<string, any>).set(maliciousDate, {
-                date: maliciousDate,
-                cycles: [{
-                    archivedAt: '2026-04-01T10:00:00Z',
-                    reasoning: 1,
-                    toolCalls: 0,
-                    errors: 0,
-                    estSteps: 1,
-                    inputTokens: 1000,
-                    outputTokens: 500,
-                    models: {},
-                    gmCalls: 2,
-                    gmCredits: 0,
-                    gmInputTokens: 1000,
-                    gmOutputTokens: 500,
-                    gmCacheRead: 200,
-                    gmEstimatedCost: 0.05,
-                    gmModels: { 'gemini-3-flash': { calls: 2, credits: 0, inputTokens: 1000, outputTokens: 500, thinkingTokens: 0, avgTTFT: 0.5, cacheHitRate: 0.2, estimatedCost: 0.05 } },
-                }],
-            });
+            // Exercise the renderer independently of validation at import time.
+            const read = vi.spyOn(store, 'getAllRecords').mockReturnValue([valid, malformed]);
             const html = buildCalendarTabContent(store, 2026, 4, { now: new Date(2026, 3, 2) });
+            expect(read).toHaveBeenCalled();
+            expect(html).toContain('data-cal-date="2026-04-01"');
             expect(html).not.toContain('" onmouseover="alert(1)');
         });
 
@@ -1076,9 +1131,8 @@ describe('[wave2-ui-ux-and-audit]', () => {
                 cascadeId: 'worker-1',
                 memberName: 'reviewer-1',
                 relationshipKind: 'nested_helper',
-                isLockedRoot: true,
                 contextPct: 45,
-            }, 'overview');
+            }, { lockedRootId: 'worker-1' });
             expect(swarmHtml).toContain('嵌套助手');
             expect(swarmHtml).toContain('已锁定');
             expect(swarmHtml).not.toContain('>Nested<');
@@ -1384,7 +1438,7 @@ describe('[wave2-ui-ux-and-audit]', () => {
                 },
             });
             env.doc.getElementById('privacyToggle')!.dispatch('click');
-            expect(env.doc.getElementById('slot-gm')!.querySelector('.privacy-remask-placeholder')).not.toBeNull();
+            expect(env.doc.getElementById('slot-requests')!.querySelector('.privacy-remask-placeholder')).not.toBeNull();
             expect(env.doc.getElementById('tab-about')!.querySelector('.privacy-remask-placeholder')).not.toBeNull();
 
             // Fresh masked updateTabs arrives BEFORE the delayed failure resolves

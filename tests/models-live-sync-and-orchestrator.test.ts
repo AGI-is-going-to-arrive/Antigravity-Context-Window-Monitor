@@ -36,19 +36,10 @@ import { rpcCall } from '../src/rpc-client';
 import { QuotaTracker } from '../src/quota-tracker';
 import { StatusBarManager } from '../src/statusbar';
 import type * as vscode from 'vscode';
-import { buildGMDataTabContent } from '../src/activity-panel';
 import { DailyLedger } from '../src/daily-ledger';
 import { applyTrajectoryModelHints, buildGMMatchKey, maybeEnrichCallsFromTrajectory, parseGMEntry } from '../src/gm/parser';
 import { buildSummaryFromConversations } from '../src/gm/summary';
-import {
-    formatNumber,
-    getLanguage,
-    type Language,
-    setLanguageToState,
-    t,
-    tBi,
-    tBiHtml,
-} from '../src/i18n';
+import { getLanguage, type Language, setLanguageToState } from '../src/i18n';
 import { getModelDNAKey } from '../src/model-dna-store';
 import { groupModelQuotas } from '../src/model-quota';
 import { buildPricingTabContent } from '../src/pricing-panel';
@@ -56,7 +47,6 @@ import { calculateCosts, DEFAULT_PRICING, findPricingWithCustom, PricingStore } 
 import { buildModelInfoGrid, buildModelsTabContent } from '../src/webview-models-tab';
 import {
     fetchFullUserStatus,
-    normalizeUri,
     parseStrictResetTimestamp,
     parseUserQuotaSummary,
     processSteps,

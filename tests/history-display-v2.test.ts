@@ -154,6 +154,23 @@ describe('bound local request history', () => {
         expect(missing.tabs.requests).not.toMatch(/data-req-cta="set_price"|data-req-bucket=/);
     });
 
+    it('retains equal-size calls without execution IDs across models and sessions', () => {
+        const first = { ...base, executionId: '', stepIndices: [1] };
+        const second = { ...first, stepIndices: [2], model: 'gemini-4-argon',
+            modelDisplay: 'Gemini 4 Argon', responseModel: 'gemini-4-argon' };
+        const other = { cascadeId: 'another-session', calls: [base] };
+        const { rows, sessions } = render([{ cascadeId, calls: [first, second, base] }, other]);
+        expect(new Set(rows.map(row => row.id)).size).toBe(4);
+        expect(sessions && selectSessions(sessions, defaultSessionFilters()).totals.requests).toBe(4);
+        expect(summarizeOverviewActivity(rows, now).total.count).toBe(4);
+        expect(buildRequestsExportCsv(rows).csv.trim().split(/\r?\n/)).toHaveLength(5);
+
+        const refreshed = render([other, { cascadeId, calls: [
+            { ...second, outputTokens: 700 }, { ...first, stepIndices: [1, 5] }, base,
+        ] }]);
+        expect(refreshed.rows.map(row => row.id)).toEqual([rows[3].id, rows[1].id, rows[0].id, rows[2].id]);
+    });
+
     it('keeps 10k records virtual and sends one copy of each tab', () => {
         const data = Array.from({ length: 100 }, (_, n) => ({ cascadeId: 'private-' + n,
             calls: Array.from({ length: 100 }, (_, i) => ({ ...base, stepIndices: [i], createdAt: i % 3 ? '' : base.createdAt })) }));

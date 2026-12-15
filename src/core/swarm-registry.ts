@@ -20,7 +20,7 @@
 // Zero VS Code, DOM, or external npm dependencies.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { fuseTopology, rollUpTopology, type IndependentEdge, type MemberHistory } from './topology-fusion';
+import { fuseTopology, rollUpTopology, type IndependentEdge, type MemberHistory, type TopologySqliteCache } from './topology-fusion';
 import { PollRpcFailure } from './poll-coordinator';
 import { performance } from 'node:perf_hooks';
 import type { GMCallEntry, GMConversationData } from '../gm/types';
@@ -964,6 +964,7 @@ export class SwarmTopologyRegistry {
     private readonly appSupportDir?: string;
 
     private readonly manifestCache = new Map<string, CachedManifestEntry>();
+    private readonly sqliteCache: TopologySqliteCache = {};
     private readonly rpcLinksByKey = new Map<string, RpcTopologyLinkProjection>();
     private readonly lastBranchRevisionByCascade = new Map<string, string>();
     private readonly sweepAnomalies: TopologyAnomaly[] = [];
@@ -1019,6 +1020,7 @@ export class SwarmTopologyRegistry {
     public setBackendEpoch(epoch: number): void {
         if (epoch !== this.backendEpoch) {
             this.backendEpoch = epoch;
+            this.sqliteCache.entry = undefined;
             this.rpcLinksByKey.clear();
             this.lastBranchRevisionByCascade.clear();
         }
@@ -2138,7 +2140,7 @@ export class SwarmTopologyRegistry {
                 } catch { /* ignore */ }
             }
         }
-        const lineage = fuseTopology(sqliteDbSource, evidence, this.appSupportDir ? { appSupportDir: this.appSupportDir } : undefined);
+        const lineage = fuseTopology(sqliteDbSource, evidence, { appSupportDir: this.appSupportDir }, this.sqliteCache);
         const groupIndex = groupLineage([...lineage.edges.values()].filter((edge): edge is IndependentEdge => edge.source === 'rpc' || edge.source === 'swarm_json'), forkParents);
         for (const group of groupsByRootId.values()) { lineageByGroup.set(group, groupIndex); }
         const snapshot: SwarmTopologySnapshot = {

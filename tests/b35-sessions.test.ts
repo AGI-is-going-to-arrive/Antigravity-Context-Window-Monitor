@@ -51,6 +51,13 @@ describe('B35 session scopes', () => {
         expect(full).toContain(id(5));
     });
 
+    it('matches a model and a local day on the same request, even when the session spans both days', () => {
+        const bucket = dayShift(date, 1) + '-' + dayShift(date, 2);
+        const pick = (model: string) => selectSessions(source, { ...defaultSessionFilters(), bucket, model });
+        expect(pick('B').results).toHaveLength(0);
+        expect(pick('A').results.flatMap(row => row.calls.map(c => c.id))).toEqual([id(4)]);
+    });
+
     it('does not infer recency from an untimed request or substitute another call for a stale id', () => {
         const view = sessionsView(source);
         expect(view.detail(item)).toContain('data-request-id="' + id(4) + '"');

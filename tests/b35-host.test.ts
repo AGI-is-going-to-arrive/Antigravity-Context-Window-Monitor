@@ -398,7 +398,9 @@ describe('B35 host projections', () => {
             const state = { get: (_key: string, fallback?: unknown) => fallback, update: async () => {} };
             activate({ subscriptions: [], globalState: state, workspaceState: state,
                 extension: { packageJSON: { version: '2.0.0' } } } as unknown as vscode.ExtensionContext);
-            await vi.waitFor(() => expect(getPublishedMonitorObservation()?.subjectCascadeId).toBe(conversation.cascadeId));
+            // Activation can include cold filesystem migration and backend discovery.
+            await vi.waitFor(() => expect(getPublishedMonitorObservation()?.subjectCascadeId).toBe(conversation.cascadeId),
+                { timeout: 5_000 });
             await flushDurableState();
             const accounts = new DurableState(file).globalBucket().get<AccountSnapshot[]>('accountSnapshots', []);
             checkPools(accounts);

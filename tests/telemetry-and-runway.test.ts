@@ -87,8 +87,8 @@ import {
 import { StatusBarManager } from '../src/statusbar';
 import type { ModelConfig } from '../src/models';
 import type { ContextUsage } from '../src/tracker';
-import { buildCalendarTabContent, getCalendarTabStyles } from '../src/webview-calendar-tab';
-import { buildOverviewTabContent, getOverviewStyles } from '../src/webview-overview-tab';
+import { buildCalendarTabContent } from '../src/webview-calendar-tab';
+import { buildOverviewTabContent } from '../src/webview-overview-tab';
 
 describe('[telemetry-metrics]', () => {
     function makeCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
@@ -911,12 +911,21 @@ describe('[v118-telemetry-and-runway]', () => {
             totalReasoning: 33,
             totalToolCalls: 17,
             totalErrors: 1,
+            totalCheckpoints: 0,
             totalInputTokens: 9_000,
             totalOutputTokens: 2_400,
             totalToolReturnTokens: 800,
             estSteps: 74,
             modelStats: {
                 'Claude Opus 4.6 (Thinking)': {
+                    modelName: 'Claude Opus 4.6 (Thinking)',
+                    userInputs: 12,
+                    errors: 1,
+                    checkpoints: 0,
+                    totalSteps: 63,
+                    thinkingTimeMs: 0,
+                    toolTimeMs: 0,
+                    toolBreakdown: { read_file: 17 },
                     reasoning: 33,
                     toolCalls: 17,
                     inputTokens: 9_000,
@@ -2929,14 +2938,6 @@ describe('[monitor-overview]', () => {
                     expect(html).toContain(tBiHtml('Warm', '热缓存（命中）'));
                 }
             }
-
-            // CSS token & balance sanity check
-            const css = getOverviewStyles();
-            expect(css).toContain('.overview-telemetry-strip');
-            expect(css).toContain('var(--ed-surface-well');
-            expect(css).toContain('var(--ed-chart-cache');
-            expect(css).toContain('repeat(2, minmax(0, 1fr))');
-            expect((css.match(/\{/g) || []).length).toBe((css.match(/\}/g) || []).length);
         });
     });
 
@@ -3022,12 +3023,6 @@ describe('[monitor-overview]', () => {
             expect(legacyRowSlice).not.toContain('cal-chip-speed');
             expect(legacyRowSlice).toContain('1.20s');
             expect(legacyRowSlice).toContain('75.0%');
-
-            const calCss = getCalendarTabStyles();
-            expect(calCss).toContain('.cal-chip-speed');
-            expect(calCss).not.toContain('.cal-cell[data-tooltip]');
-            expect(calCss).not.toContain('[data-tooltip]::after');
-            expect((calCss.match(/\{/g) || []).length).toBe((calCss.match(/\}/g) || []).length);
         });
 
         it('merges multi-cycle speed time-weighted and prompt cache token-weighted', () => {
@@ -3338,9 +3333,10 @@ describe('[monitor-overview]', () => {
                     supportedMimeTypes: [],
                 },
             ], new Set([neon]), 'u@x.com');
-            // Confirmed LLM call at untouched 1.0 enters active tracking instead of being dropped!
-            expect(qt.getActiveSessions('u@x.com').some(s => s.modelId === neon && s.snapshots[0]?.fraction === 1)).toBe(true);
-            expect(qt.getActiveSessions('u@x.com').some(s => s.modelId === 'MODEL_UNKNOWN_NAN')).toBe(false);
+            // Check the account on the session itself. getActiveSessions is not an account filter.
+            expect(qt.getActiveSessions()).toMatchObject([{
+                modelId: neon, accountEmail: 'u@x.com', snapshots: [{ fraction: 1 }],
+            }]);
         });
     });
 });

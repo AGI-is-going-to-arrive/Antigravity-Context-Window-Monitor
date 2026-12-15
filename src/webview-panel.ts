@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { addSensitivePathVariants } from './core/privacy-mask';
 import * as vscode from 'vscode';
 import { tBi, getLanguage, getLanguagePreference, setLanguage, isLanguage, formatClockTime } from './i18n';
 import { ContextUsage, TrajectorySummary } from './tracker';
@@ -583,17 +584,7 @@ function collectSensitiveContext(includeArchive = true): SensitiveRedactionConte
         const s = typeof val === 'string' ? val.trim() : '';
         if (s.length >= 2) { names.add(s); }
     };
-    const addPathLike = (val?: string | null) => {
-        const s = typeof val === 'string' ? val.trim() : '';
-        if (!s || s.length < 3) { return; }
-        paths.add(s);
-        if (/^file:\/\//i.test(s)) {
-            try {
-                const fsP = fileURLToPath(s);
-                if (fsP && fsP.length >= 3) { paths.add(fsP); }
-            } catch { /* ignore */ }
-        }
-    };
+    const addPathLike = (val?: string | null) => addSensitivePathVariants(paths, val);
 
     addEmail(lastUserInfo?.email);
     addName(lastUserInfo?.name);
@@ -703,6 +694,9 @@ function scrubSensitiveText(text: string, ctx: SensitiveRedactionContext): strin
     // 3. Replace known workspace/home/state paths (longest first)
     const sortedPaths = [...ctx.paths].sort((a, b) => b.length - a.length);
     for (const p of sortedPaths) {
+        // Linux launcher targets can be bare commands (e.g. "antigravity").
+        // Do not case-fold those into ordinary product titles such as "Antigravity Hub".
+        const flags = /^(?:file:\/\/|[a-z]:[\\/]|\/|\\\\)/i.test(p) ? 'gi' : 'g';
         const variants = new Set<string>([p]);
         try {
             const encoded = encodeURI(p);
@@ -710,7 +704,7 @@ function scrubSensitiveText(text: string, ctx: SensitiveRedactionContext): strin
         } catch { /* ignore */ }
         for (const variant of variants) {
             if (variant.length < 3) { continue; }
-            out = out.replace(new RegExp(escapeRegExpLiteral(variant), 'g'), '[redacted-path]');
+            out = out.replace(new RegExp(escapeRegExpLiteral(variant), flags), '[redacted-path]');
         }
     }
 
@@ -725,7 +719,7 @@ function scrubSensitiveText(text: string, ctx: SensitiveRedactionContext): strin
 
 function redactStateFilePath(rawPath: string): string {
     if (!rawPath) { return ''; }
-    const base = path.basename(rawPath) || 'state-v1.json';
+    const base = path.win32.basename(rawPath) || 'state-v1.json';
     return `[redacted]/${base}`;
 }
 
@@ -2305,6 +2299,7 @@ export function showMonitorPanel(p: PanelPayload): void {
         period?: string;
         view?: string;
         date?: string | null;
+        detailRendered?: boolean;
         startDate?: string;
         endDate?: string;
         rangeStart?: string;
@@ -3326,11 +3321,10 @@ export function showMonitorPanel(p: PanelPayload): void {
             const rawDate = msg.date;
             if (rawDate === null || rawDate === undefined || rawDate === '') {
                 calendarSelectedDate = '';
-                postCurrentTabs(undefined, true);
             } else if (typeof rawDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawDate.trim())) {
                 calendarSelectedDate = rawDate.trim();
-                postCurrentTabs(undefined, true);
-            }
+            } else { return; }
+            if (msg.detailRendered !== true) { postCurrentTabs(undefined, true); }
         } else if (msg.command === 'calendarJumpDate') {
             const rawDate = typeof msg.date === 'string' ? msg.date.trim() : '';
             if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {

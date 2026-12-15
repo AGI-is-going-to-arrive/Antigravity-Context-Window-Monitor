@@ -1,3 +1,4 @@
+import { buildLegacyGenMetadataBlob, makeGMCall as fixtureCall } from './helpers/factories';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -40,11 +41,8 @@ import {
     computeSuffixMinValidTimestamps,
     extractValidStepAnchor,
     ledgerDedupKey,
-    type GMCallEntry,
-    type GMConversationData,
-    type GMSummary,
-    type GMTrackerState,
 } from '../src/gm/tracker';
+import type { GMCallEntry, GMConversationData, GMSummary, GMTrackerState } from '../src/gm/types';
 import {
     DailyLedger,
     aggregateWorkspaceLeaderboard,
@@ -81,131 +79,18 @@ import { buildChatHistoryTabContent } from '../src/webview-chat-history-tab';
 import { getEditorialStyles } from '../src/webview-editorial-styles';
 import { getLanguage, setLanguageInMemory } from '../src/i18n-core';
 
-// ─── Protobuf wire helpers for CLI SQLite gen_metadata blobs ────────────────
-
-function encodeVarint(n: number): number[] {
-    const out: number[] = [];
-    let v = BigInt(Math.max(0, Math.floor(n)));
-    while (v >= 0x80n) {
-        out.push(Number((v & 0x7fn) | 0x80n));
-        v >>= 7n;
-    }
-    out.push(Number(v));
-    return out;
-}
-
-function encodeTag(fieldNo: number, wireType: number): number[] {
-    return encodeVarint((fieldNo << 3) | wireType);
-}
-
-function encodeString(fieldNo: number, str: string): number[] {
-    const bytes = Array.from(Buffer.from(str, 'utf8'));
-    return [...encodeTag(fieldNo, 2), ...encodeVarint(bytes.length), ...bytes];
-}
-
-function encodeSubmessage(fieldNo: number, inner: number[]): number[] {
-    return [...encodeTag(fieldNo, 2), ...encodeVarint(inner.length), ...inner];
-}
-
-function encodePackedSteps(fieldNo: number, steps: number[]): number[] {
-    const packed: number[] = [];
-    for (const s of steps) {
-        packed.push(...encodeVarint(s));
-    }
-    return encodeSubmessage(fieldNo, packed);
-}
-
-function buildGenMetadataBlob(opts: {
-    executionId: string;
-    stepIndices: number[];
-    inputTokens: number;
-    outputTokens: number;
-    thinkingTokens?: number;
-    cacheReadTokens?: number;
-    responseModel?: string;
-    modelDisplayName?: string;
-    createdAtSec: number;
-}): Uint8Array {
-    const usage = [
-        ...encodeTag(2, 0), ...encodeVarint(opts.inputTokens),
-        ...encodeTag(3, 0), ...encodeVarint(opts.outputTokens),
-        ...encodeTag(5, 0), ...encodeVarint(opts.cacheReadTokens ?? 0),
-        ...encodeTag(9, 0), ...encodeVarint(opts.thinkingTokens ?? 0),
-    ];
-    const ts = [...encodeTag(1, 0), ...encodeVarint(opts.createdAtSec)];
-    const csm = encodeSubmessage(4, ts);
-    const cm = [
-        ...encodeSubmessage(4, usage),
-        ...encodeString(6, opts.responseModel ?? 'gemini-4-neon-high'),
-        ...encodeSubmessage(9, csm),
-        ...encodeString(13, opts.modelDisplayName ?? 'Gemini 4 Neon (High)'),
-    ];
-    const root = [
-        ...encodeSubmessage(1, cm),
-        ...(opts.stepIndices.length > 0 ? encodePackedSteps(2, opts.stepIndices) : []),
-        ...encodeString(4, opts.executionId),
-    ];
-    return new Uint8Array(root);
-}
-
 function makeCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
-    return {
-        stepIndices: overrides.stepIndices ?? [1],
-        executionId: overrides.executionId !== undefined ? overrides.executionId : 'exec-default',
-        model: overrides.model ?? 'MODEL_PLACEHOLDER_M532',
-        modelDisplay: overrides.modelDisplay ?? 'Gemini 4 Neon (High)',
-        responseModel: overrides.responseModel ?? 'gemini-4-neon-high',
-        modelAccuracy: 'exact',
-        inputTokens: overrides.inputTokens ?? 2_000,
-        outputTokens: overrides.outputTokens ?? 400,
-        thinkingTokens: overrides.thinkingTokens ?? 100,
-        responseTokens: overrides.responseTokens ?? 300,
-        cacheReadTokens: overrides.cacheReadTokens ?? 20_000,
-        cacheCreationTokens: overrides.cacheCreationTokens ?? 0,
-        apiProvider: overrides.apiProvider ?? 'API_PROVIDER_GOOGLE_GEMINI',
-        ttftSeconds: overrides.ttftSeconds ?? 0.9,
-        streamingSeconds: overrides.streamingSeconds ?? 2.0,
-        credits: overrides.credits ?? 0,
-        creditType: '',
-        hasError: overrides.hasError ?? false,
-        errorMessage: overrides.errorMessage ?? '',
-        contextTokensUsed: overrides.contextTokensUsed ?? 22_000,
-        completionConfig: null,
-        systemPromptSnippet: '',
-        toolCount: 0,
-        toolNames: [],
-        promptSectionTitles: [],
-        promptSnippet: '',
-        promptSource: 'none',
-        messagePromptCount: 0,
-        messageMetadataKeys: [],
-        responseHeaderKeys: [],
-        userMessageAnchors: [],
-        aiSnippetsByStep: {},
-        retries: overrides.retries ?? 0,
-        stopReason: overrides.stopReason ?? 'STOP_REASON_END_TURN',
-        retryTokensIn: 0,
-        retryTokensOut: 0,
-        retryCredits: 0,
-        retryErrors: [],
-        timeSinceLastInvocation: 0,
-        tokenBreakdownGroups: [],
-        createdAt: overrides.createdAt !== undefined ? overrides.createdAt : '2026-12-04T09:15:30.000Z',
-        latestStableMessageIndex: 0,
-        startStepIndex: overrides.startStepIndex ?? 0,
-        checkpointIndex: 0,
-        checkpointSummaries: [],
-        systemContextItems: [],
-        accountEmail: overrides.accountEmail ?? 'user@example.com',
-        toolCallsByStep: overrides.toolCallsByStep ?? {},
-        toolCallCounts: {},
-        contextWindowCapacity: overrides.contextWindowCapacity ?? 512_000,
-        isRetry: false,
-        retryOf: '',
-        ttft: 900,
-        streamDuration: 2000,
-        toolCalls: [],
-    } as GMCallEntry;
+    return fixtureCall({
+        executionId: 'exec-default', stepIndices: [1],
+        model: 'MODEL_PLACEHOLDER_M532', modelDisplay: 'Gemini 4 Neon (High)', responseModel: 'gemini-4-neon-high',
+        inputTokens: 2_000, outputTokens: 400, thinkingTokens: 100, responseTokens: 300,
+        cacheReadTokens: 20_000, cacheCreationTokens: 0, apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+        ttftSeconds: 0.9, streamingSeconds: 2, credits: 0, creditType: '', contextTokensUsed: 22_000,
+        completionConfig: null, systemPromptSnippet: '', toolCount: 0, promptSectionTitles: [],
+        stopReason: 'STOP_REASON_END_TURN', tokenBreakdownGroups: [], contextWindowCapacity: 512_000,
+        createdAt: '2026-12-04T09:15:30.000Z', accountEmail: 'user@example.com',
+        ...overrides,
+    });
 }
 
 function makeConversation(cascadeId: string, calls: GMCallEntry[], title = 'Swarm Session'): GMConversationData {
@@ -219,14 +104,6 @@ function makeConversation(cascadeId: string, calls: GMCallEntry[], title = 'Swar
         coverageRate: 0.8,
         checkpointSummaries: [],
         systemContextItems: [],
-    };
-}
-
-function makeMockGlobalState(lang: 'en' | 'zh' | 'both' = 'en') {
-    const store = new Map<string, unknown>([['language', lang]]);
-    return {
-        get: <T>(key: string, fallback?: T): T => (store.has(key) ? (store.get(key) as T) : (fallback as T)),
-        update: async (key: string, val: unknown) => { store.set(key, val); },
     };
 }
 
@@ -534,6 +411,7 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
                 fetchedAt: mkIso(90),
                 latestTokenBreakdown: [],
                 stopReasonCounts: {},
+                toolCallCounts: {},
                 totalRetryTokens: 0,
                 totalRetryCredits: 0,
                 totalRetryCount: 0,
@@ -589,13 +467,13 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
         it('deduplicates 1-to-1 in DailyStore.mergeLateCallsIntoCycle and collapses mixed-version 3-way merge call lists', () => {
             // 1. DailyStore 48h archived cycle migration
             const legacyCycle: DailyCycleEntry = {
-                cycleStart: '2026-12-03T00:00:00.000Z',
-                cycleEnd: '2026-12-03T23:59:59.000Z',
+                startTime: '2026-12-03T00:00:00.000Z',
+                endTime: '2026-12-03T23:59:59.000Z',
                 modelNames: ['Gemini 4 Neon (High)'],
                 totalReasoning: 2,
                 totalToolCalls: 4,
                 totalErrors: 0,
-                totalEstSteps: 6,
+                estSteps: 6,
                 totalInputTokens: 2_000,
                 totalOutputTokens: 400,
                 gmTotalCalls: 1,
@@ -742,7 +620,7 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
             fs.mkdirSync(brainLogDir, { recursive: true });
 
             const tsSec = Math.floor(new Date(2026, 11, 4, 11, 0, 0).getTime() / 1000);
-            const blobStep1 = buildGenMetadataBlob({
+            const blobStep1 = buildLegacyGenMetadataBlob({
                 executionId: 'cli-shared-turn',
                 stepIndices: [4],
                 inputTokens: 12_000,
@@ -750,7 +628,7 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
                 cacheReadTokens: 40_000,
                 createdAtSec: tsSec,
             });
-            const blobStep2 = buildGenMetadataBlob({
+            const blobStep2 = buildLegacyGenMetadataBlob({
                 executionId: 'cli-shared-turn',
                 stepIndices: [8, 9],
                 inputTokens: 28_000,
@@ -1078,6 +956,7 @@ describe('[v1.18.4] Issue #89 Multi-Step Deduplication, Upgrade Migration, Model
                 fetchedAt: todayIso,
                 latestTokenBreakdown: [],
                 stopReasonCounts: {},
+                toolCallCounts: {},
                 totalRetryTokens: 0,
                 totalRetryCredits: 0,
                 totalRetryCount: 0,

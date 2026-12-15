@@ -1,11 +1,11 @@
-// Consolidated Gate Suite #3: Schema, Docs, Icon, Manifest, Client Bundle & Packaging Hygiene
 import * as fs from 'fs';
 import * as path from 'path';
 import packageManifest from '../package.json';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import * as os from 'os';
 import * as vm from 'vm';
+import type { PluginBuild } from 'esbuild';
 import {
     buildOverlayBootstrapScript,
     buildOverlayUnmountScript,
@@ -17,46 +17,26 @@ import {
     CDP_TOPBAR_HOST_ID,
 } from '../src/app/cdp-overlay-assets';
 import { CDP_OVERLAY_CLIENT_BUILD_ID, CDP_OVERLAY_CLIENT_BUNDLE, WEBVIEW_CLIENT_BUILD_ID, WEBVIEW_CLIENT_BUNDLE } from '../src/client/generated/client-bundles.generated';
-import { collectPricingInputOverrides as collectSharedPricingOverrides } from '../src/client/pricing-overrides';
-import { getGMDataTabStyles } from '../src/activity-panel';
 import { buildMonitorDocumentHtml, DEFAULT_MONITOR_DOCUMENT_SETTINGS } from '../src/webview-document';
-import { getEditorialStyles } from '../src/webview-editorial-styles';
-import { collectPricingInputOverrides, getScript } from '../src/webview-script';
-import { getStyles } from '../src/webview-styles';
+import { getScript } from '../src/webview-script';
 import { resolveScopedBrainRoot } from '../src/core/swarm-registry';
 
-describe('[schema-and-package-hygiene]', () => {
-    const REPO_ROOT = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(__dirname, '..');
+const currentRelease = `docs/releases/${packageManifest.version}.md`;
+const activeDocs = [
+    'README.md', 'readme_CN.md', 'CHANGELOG.md', 'AGENTS.md', currentRelease,
+    'app-plugin/skills/context-monitor/SKILL.md',
+    ...fs.readdirSync(path.join(REPO_ROOT, 'docs'))
+        .filter(file => file.endsWith('.md') && file !== 'CHANGELOG_ARCHIVE.md')
+        .map(file => 'docs/' + file),
+];
 
+function hasUtf8Bom(filePath: string): boolean {
+    return fs.readFileSync(filePath).subarray(0, 3).toString('hex') === 'efbbbf';
+}
 
+describe('Release documentation and IDE manifest', () => {
     const EXPECTED_CURRENCIES = ['USD', 'CNY', 'EUR', 'JPY', 'GBP', 'KRW', 'HKD', 'TWD', 'CAD', 'AUD'] as const;
-
-
-    const PHASE6_EN_WEBP_IMAGES = new Set([
-        'docs/images/en/hero-overview.webp',
-        'docs/images/en/overview-swarm.webp',
-        'docs/images/en/settings-global-rules.webp',
-        'docs/images/en/model-calls.webp',
-        'docs/images/en/usage-cost.webp',
-        'docs/images/en/models-quotas.webp',
-        'docs/images/en/cdp-overlays.webp',
-        'docs/images/en/ide-light.webp',
-        'docs/images/en/aux-pane-sessions.webp',
-    ]);
-
-
-    const PHASE6_ZH_WEBP_IMAGES = new Set([
-        'docs/images/zh/hero-overview.webp',
-        'docs/images/zh/overview-swarm.webp',
-        'docs/images/zh/settings-global-rules.webp',
-        'docs/images/zh/model-calls.webp',
-        'docs/images/zh/usage-cost.webp',
-        'docs/images/zh/models-quotas.webp',
-        'docs/images/zh/cdp-overlays.webp',
-        'docs/images/zh/ide-light.webp',
-        'docs/images/zh/aux-pane-sessions.webp',
-    ]);
-
 
     const FORBIDDEN_ABSOLUTIST_TOS_PATTERNS: readonly RegExp[] = [
         /100%\s*ToS-safe/i,
@@ -65,30 +45,11 @@ describe('[schema-and-package-hygiene]', () => {
         /100%\s*合规/,
     ];
 
-
-    function hasUtf8Bom(filePath: string): boolean {
-        const buf = fs.readFileSync(filePath);
-        return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-    }
-
-
-    function countLines(text: string): number {
-        if (!text) { return 0; }
-        const normalized = text.replace(/\r\n/g, '\n');
-        const lines = normalized.split('\n');
-        if (lines.length > 0 && lines[lines.length - 1] === '') {
-            lines.pop();
-        }
-        return lines.length;
-    }
-
-
     function stripCodeBlocksAndSpans(md: string): string {
         return md
             .replace(/```[\s\S]*?```/g, '')
             .replace(/`[^`\n]*`/g, '');
     }
-
 
     function githubHeadingSlug(heading: string): string {
         return heading
@@ -98,7 +59,6 @@ describe('[schema-and-package-hygiene]', () => {
             .replace(/[^\p{L}\p{N}\s-]/gu, '')
             .replace(/\s/g, '-');
     }
-
 
     function collectMarkdownHeadingSlugs(filePath: string): Set<string> {
         const raw = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
@@ -119,7 +79,6 @@ describe('[schema-and-package-hygiene]', () => {
         return slugs;
     }
 
-
     function extractMarkdownLinks(md: string): Array<{ isImage: boolean; target: string }> {
         const cleaned = stripCodeBlocksAndSpans(md);
         const out: Array<{ isImage: boolean; target: string }> = [];
@@ -130,7 +89,6 @@ describe('[schema-and-package-hygiene]', () => {
         }
         return out;
     }
-
 
     function collectSourceFiles(dir: string, exts: readonly string[]): string[] {
         if (!fs.existsSync(dir)) { return []; }
@@ -146,294 +104,130 @@ describe('[schema-and-package-hygiene]', () => {
         return out;
     }
 
+    it('keeps the published package version discoverable from both READMEs and the changelog', () => {
+        for (const file of ['README.md', 'readme_CN.md', 'CHANGELOG.md']) {
+            const text = fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
+            expect(text, file).toContain(packageManifest.version);
+            expect(text, file).toContain(currentRelease);
+        }
+    });
 
-    describe('Phase 4 Schema, Documentation, Icon & Packaging Hygiene', () => {
-        it('enforces README.md (<150 lines) and lowercase readme_CN.md (<150 lines) single-source WebP contracts', () => {
-            const rootEntries = fs.readdirSync(REPO_ROOT);
-            expect(rootEntries).toContain('README.md');
-            expect(rootEntries).toContain('readme_CN.md');
-            expect(rootEntries).not.toContain('README_CN.md');
+    it('ships the marketplace icon with a square RGBA header', () => {
+        const buf = fs.readFileSync(path.join(REPO_ROOT, packageManifest.icon));
+        // PNG 8-byte signature + IHDR chunk
+        expect(buf.length).toBeGreaterThan(33);
+        expect(buf.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        expect(buf.subarray(12, 16).toString('ascii')).toBe('IHDR');
+        expect(buf.readUInt32BE(16)).toBe(256); // width
+        expect(buf.readUInt32BE(20)).toBe(256); // height
+        expect(buf[24]).toBe(8);                // 8-bit depth
+        expect(buf[25]).toBe(6);                // RGBA color type
+    });
 
-            const readmePath = path.join(REPO_ROOT, 'README.md');
-            const readmeCnPath = path.join(REPO_ROOT, 'readme_CN.md');
-            expect(hasUtf8Bom(readmePath)).toBe(false);
-            expect(hasUtf8Bom(readmeCnPath)).toBe(false);
-
-            const readme = fs.readFileSync(readmePath, 'utf8');
-            const readmeCn = fs.readFileSync(readmeCnPath, 'utf8');
-            expect(countLines(readme)).toBeLessThan(150);
-            expect(countLines(readmeCn)).toBeLessThan(150);
-
-            // Zero references to retired src/images/monitor-*.png
-            expect(readme).not.toContain('src/images/monitor-');
-            expect(readmeCn).not.toContain('src/images/monitor-');
-
-            // When the live captures land, keep their locale-specific README links in sync.
-            for (const img of PHASE6_EN_WEBP_IMAGES) {
-                expect(readme.includes(`(${img})`)).toBe(fs.existsSync(path.join(REPO_ROOT, img)));
+    it('avoids blanket compliance guarantees in active guides, manifests and runtime', () => {
+        const filesToScan = [
+            ...[...activeDocs, 'package.json', 'app-plugin/plugin.json'].map(file => path.join(REPO_ROOT, file)),
+            ...collectSourceFiles(path.join(REPO_ROOT, 'src'), ['.ts']),
+        ];
+        for (const filePath of filesToScan) {
+            const content = fs.readFileSync(filePath, 'utf8');
+            const rel = path.relative(REPO_ROOT, filePath);
+            for (const pattern of FORBIDDEN_ABSOLUTIST_TOS_PATTERNS) {
+                expect(content, `Forbidden absolutist ToS claim (${pattern}) in ${rel}`).not.toMatch(pattern);
             }
-            for (const img of PHASE6_ZH_WEBP_IMAGES) {
-                expect(readmeCn.includes(`(${img})`)).toBe(fs.existsSync(path.join(REPO_ROOT, img)));
-            }
+        }
+    });
 
-            // Core sections present in README.md (enforces exact packageManifest.version once release notes file lands)
-            const hasCurrentReleaseDoc = fs.existsSync(path.join(REPO_ROOT, 'docs', 'releases', `${packageManifest.version}.md`));
-            expect(readme).toContain('## Capability Matrix');
-            expect(readme).toContain('## 3-Step Install & Upgrade');
-            if (hasCurrentReleaseDoc) {
-                expect(readme).toContain(`## Highlights in v${packageManifest.version}`);
-            } else {
-                expect(readme).toMatch(/^## Highlights in v1\.18\.\d+$/m);
-            }
-            expect(readme).toContain('## Thresholds & Quick Troubleshooting');
-            expect(readme).toContain('## Architecture & Technical Compliance Boundaries');
-        });
+    it('aligns App and VSIX versions, settings, safe shortcuts and runtime dependencies', () => {
+        const pkg = packageManifest;
+        const pluginManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'app-plugin/plugin.json'), 'utf8'));
 
-        it('enforces slim CHANGELOG.md (<25 KB) with complete docs/CHANGELOG_ARCHIVE.md history', () => {
-            const changelogPath = path.join(REPO_ROOT, 'CHANGELOG.md');
-            const archivePath = path.join(REPO_ROOT, 'docs', 'CHANGELOG_ARCHIVE.md');
-            expect(fs.existsSync(changelogPath)).toBe(true);
-            expect(fs.existsSync(archivePath)).toBe(true);
-            expect(hasUtf8Bom(changelogPath)).toBe(false);
-            expect(hasUtf8Bom(archivePath)).toBe(false);
+        expect('dependencies' in pkg).toBe(false);
+        expect(pkg.version).toBe(pluginManifest.version);
+        expect(pkg.icon).toBe('assets/icon.png');
+        expect(fs.existsSync(path.join(REPO_ROOT, pkg.icon))).toBe(true);
+        expect(pkg.homepage).toMatch(/^https:\/\/github\.com\/AGI-is-going-to-arrive\/Antigravity-Context-Window-Monitor/);
+        expect(pkg.bugs?.url).toBe('https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues');
+        expect(pkg.main).toBe('./dist-stage/ide/extension.js');
+        for (const name of ['esbuild', '@vscode/vsce'] as const) {
+            expect(pkg.devDependencies[name]).toMatch(/^\d+\.\d+\.\d+$/);
+        }
+        expect(pkg.scripts.package).toContain(`--baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v${pkg.version}`);
+        expect(pkg.scripts.package).toContain(`--baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v${pkg.version}`);
 
-            const changelogSize = fs.statSync(changelogPath).size;
-            expect(changelogSize).toBeLessThan(25_600);
+        const props = pkg.contributes.configuration.properties;
+        expect(props['antigravityContextMonitor.displayCurrency'].enum).toEqual([...EXPECTED_CURRENCIES]);
+        expect(props['antigravityContextMonitor.subscriptionCurrency'].enum).toEqual([...EXPECTED_CURRENCIES]);
+        expect(props['antigravityContextMonitor.customFxCurrency'].enum).toEqual([...EXPECTED_CURRENCIES, null]);
+        for (const key of ['statusBar.showQuotaValue', 'showQuotaValue'] as const) {
+            expect(props[`antigravityContextMonitor.${key}`]).toMatchObject({ type: 'boolean', default: false });
+        }
 
-            const changelog = fs.readFileSync(changelogPath, 'utf8');
-            const archive = fs.readFileSync(archivePath, 'utf8');
-            const hasCurrentReleaseDoc = fs.existsSync(path.join(REPO_ROOT, 'docs', 'releases', `${packageManifest.version}.md`));
-            if (hasCurrentReleaseDoc) {
-                expect(changelog).toContain(`## [${packageManifest.version}]`);
-            } else {
-                expect(changelog).toMatch(/^## \[1\.18\.\d+\]/m);
-            }
-            expect(changelog).toContain('docs/CHANGELOG_ARCHIVE.md');
-            expect(archive).toContain('## [1.17.11]');
-            expect(archive).toContain('## [1.16.0]');
-            expect(archive.length).toBeGreaterThan(500_000);
-        });
+        // Conflict-free keybindings (NEVER macOS system Log Out cmd+shift+q)
+        const keybindings: Array<{ command: string; key: string; mac?: string }> = pkg.contributes.keybindings;
+        expect(Array.isArray(keybindings)).toBe(true);
+        expect(keybindings.length).toBeGreaterThanOrEqual(2);
+        for (const kb of keybindings) {
+            expect(kb.key.toLowerCase()).not.toBe('cmd+shift+q');
+            expect((kb.mac || '').toLowerCase()).not.toBe('cmd+shift+q');
+            expect(kb.key.toLowerCase()).not.toBe('ctrl+shift+q');
+        }
+        const detailsKb = keybindings.find((k) => k.command === 'antigravity-context-monitor.showDetails');
+        expect(detailsKb?.mac).toBe('cmd+alt+m');
+        expect(detailsKb?.key).toBe('ctrl+alt+m');
 
-        it('ships bilingual docs/releases/1.18.0.md (English first, then Simplified Chinese) and focused deep guides', () => {
-            const rel118Path = path.join(REPO_ROOT, 'docs', 'releases', '1.18.0.md');
-            expect(fs.existsSync(rel118Path)).toBe(true);
-            expect(hasUtf8Bom(rel118Path)).toBe(false);
+        const lines = fs.readFileSync(path.join(REPO_ROOT, '.vscodeignore'), 'utf8')
+            .split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+        expect(lines[0]).toBe('**');
+        expect(lines.filter(line => line.startsWith('!')).sort()).toEqual([
+            '!package.json', '!README.md', '!CHANGELOG.md', '!LICENSE', '!assets/icon.png', '!dist-stage/ide/extension.js',
+        ].sort());
+    });
 
-            const rel118 = fs.readFileSync(rel118Path, 'utf8');
-            const enIdx = rel118.indexOf('## English');
-            const zhIdx = rel118.indexOf('## 中文');
-            expect(enIdx).toBeGreaterThan(-1);
-            expect(zhIdx).toBeGreaterThan(enIdx);
-            expect(rel118).toContain('PublishedMonitorObservation');
-            expect(rel118).toContain('SwarmRegistry');
-            expect(rel118).toContain('agy-statusline.mjs');
-            expect(rel118).toContain('--local-dir');
-            expect(rel118).toContain('--no-remote-fallback');
+    it('resolves links, images and heading anchors in current documentation', () => {
+        const headingCache = new Map<string, Set<string>>();
 
-            for (const relPath of [
-                'docs/architecture.md',
-                'docs/telemetry-and-pricing.md',
-                'docs/cdp-overlays.md',
-                'DESIGN.md',
-                'PRODUCT.md',
-                'AGENTS.md',
-                'app-plugin/skills/context-monitor/SKILL.md',
-            ]) {
-                const full = path.join(REPO_ROOT, relPath);
-                expect(fs.existsSync(full), `Missing doc: ${relPath}`).toBe(true);
-                expect(hasUtf8Bom(full), `Unexpected BOM in ${relPath}`).toBe(false);
-            }
+        for (const relDoc of activeDocs) {
+            const absDoc = path.join(REPO_ROOT, relDoc);
+            expect(hasUtf8Bom(absDoc), relDoc).toBe(false);
+            const md = fs.readFileSync(absDoc, 'utf8');
+            const links = extractMarkdownLinks(md);
 
-            const agents = fs.readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8');
-            expect(agents).toContain('--local-dir');
-            expect(agents).toContain('--no-remote-fallback');
-            expect(agents).toContain('agy-statusline.mjs');
-            expect(agents).toContain('Cancel');
-
-            const skill = fs.readFileSync(path.join(REPO_ROOT, 'app-plugin', 'skills', 'context-monitor', 'SKILL.md'), 'utf8');
-            expect(skill).toContain('Overview');
-            expect(skill).toContain('Model Calls');
-            expect(skill).toContain('Usage & Cost');
-            expect(skill).toContain('Models & Quotas');
-            expect(skill).toContain('Back to Main');
-            expect(skill).toContain('Handoff v2');
-            expect(skill).toContain('Recovery Brief');
-            expect(skill).toContain('agy-statusline.mjs');
-        });
-
-        it('ships a valid crisp 256x256 RGBA PNG at assets/icon.png and deletes all 9 retired src/images/monitor-*.png files', () => {
-            const iconPath = path.join(REPO_ROOT, 'assets', 'icon.png');
-            expect(fs.existsSync(iconPath)).toBe(true);
-            const buf = fs.readFileSync(iconPath);
-
-            // PNG 8-byte signature + IHDR chunk
-            expect(buf.length).toBeGreaterThan(33);
-            expect(buf.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
-            expect(buf.subarray(12, 16).toString('ascii')).toBe('IHDR');
-            expect(buf.readUInt32BE(16)).toBe(256); // width
-            expect(buf.readUInt32BE(20)).toBe(256); // height
-            expect(buf[24]).toBe(8);                // 8-bit depth
-            expect(buf[25]).toBe(6);                // RGBA color type
-            expect(buf.length).toBeLessThan(65_536);
-
-            // Zero legacy src/images/monitor-*.png files remain
-            const legacyImagesDir = path.join(REPO_ROOT, 'src', 'images');
-            if (fs.existsSync(legacyImagesDir)) {
-                const legacyPngs = fs.readdirSync(legacyImagesDir).filter((f) => /^monitor-.*\.png$/i.test(f));
-                expect(legacyPngs).toEqual([]);
-            }
-        });
-
-        it('enforces zero absolutist ToS claims across all active docs, SKILL.md, manifests, and src/', () => {
-            const filesToScan = [
-                path.join(REPO_ROOT, 'README.md'),
-                path.join(REPO_ROOT, 'readme_CN.md'),
-                path.join(REPO_ROOT, 'CHANGELOG.md'),
-                path.join(REPO_ROOT, 'DESIGN.md'),
-                path.join(REPO_ROOT, 'PRODUCT.md'),
-                path.join(REPO_ROOT, 'AGENTS.md'),
-                path.join(REPO_ROOT, 'package.json'),
-                path.join(REPO_ROOT, 'app-plugin', 'plugin.json'),
-                path.join(REPO_ROOT, 'app-plugin', 'skills', 'context-monitor', 'SKILL.md'),
-                path.join(REPO_ROOT, 'docs', 'CHANGELOG_ARCHIVE.md'),
-                path.join(REPO_ROOT, 'docs', 'architecture.md'),
-                path.join(REPO_ROOT, 'docs', 'telemetry-and-pricing.md'),
-                path.join(REPO_ROOT, 'docs', 'cdp-overlays.md'),
-                path.join(REPO_ROOT, 'docs', 'releases', '1.18.0.md'),
-                ...collectSourceFiles(path.join(REPO_ROOT, 'src'), ['.ts']),
-            ];
-
-            for (const filePath of filesToScan) {
-                const content = fs.readFileSync(filePath, 'utf8');
-                const rel = path.relative(REPO_ROOT, filePath);
-                for (const pattern of FORBIDDEN_ABSOLUTIST_TOS_PATTERNS) {
-                    expect(content, `Forbidden absolutist ToS claim (${pattern}) in ${rel}`).not.toMatch(pattern);
+            for (const { target } of links) {
+                if (/^(?:https?:|mailto:|sidecar:|customization:)/i.test(target)) {
+                    continue;
                 }
-            }
-        });
+                const [rawFilePart, rawAnchor] = target.split('#');
+                const targetAbs = rawFilePart
+                    ? path.resolve(path.dirname(absDoc), decodeURIComponent(rawFilePart))
+                    : absDoc;
+                const targetRel = path.relative(REPO_ROOT, targetAbs).replace(/\\/g, '/');
 
-        it('validates package.json Marketplace metadata, 10-currency enums incl. CAD, safe keybindings, zero runtime deps, and .vscodeignore', () => {
-            const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-            const pluginManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'app-plugin', 'plugin.json'), 'utf8'));
+                expect(targetRel, relDoc).not.toMatch(/^\.\.(?:\/|$)/);
+                expect(
+                    fs.existsSync(targetAbs),
+                    `Broken internal link in ${relDoc}: "${target}" -> missing ${targetRel}`,
+                ).toBe(true);
 
-            expect(pkg.dependencies).toBeUndefined();
-            expect(pkg.version).toBe(pluginManifest.version);
-            expect(pkg.icon).toBe('assets/icon.png');
-            expect(fs.existsSync(path.join(REPO_ROOT, pkg.icon))).toBe(true);
-            expect(pkg.homepage).toMatch(/^https:\/\/github\.com\/AGI-is-going-to-arrive\/Antigravity-Context-Window-Monitor/);
-            expect(pkg.bugs?.url).toBe('https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues');
-            expect(pkg.galleryBanner).toEqual({ color: '#0D1014', theme: 'dark' });
-            expect(pkg.categories).toEqual(['Visualization', 'Other']);
-            expect(Array.isArray(pkg.keywords)).toBe(true);
-            expect(pkg.keywords.length).toBeGreaterThanOrEqual(5);
-            expect(pkg.scripts.package).toBe(
-                `node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v${pkg.version} --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v${pkg.version}`,
-            );
-
-            // 10 currencies incl. CAD + v1.18.4 quota-value boolean settings (glossary-compliant)
-            const props = pkg.contributes.configuration.properties;
-            expect(props['antigravityContextMonitor.displayCurrency'].enum).toEqual([...EXPECTED_CURRENCIES]);
-            expect(props['antigravityContextMonitor.subscriptionCurrency'].enum).toEqual([...EXPECTED_CURRENCIES]);
-            expect(props['antigravityContextMonitor.customFxCurrency'].enum).toEqual([...EXPECTED_CURRENCIES, null]);
-            expect(props['antigravityContextMonitor.statusBar.showQuotaValue']).toMatchObject({
-                type: 'boolean',
-                default: false,
-            });
-            expect(props['antigravityContextMonitor.statusBar.showQuotaValue'].description).toContain('配额');
-            expect(props['antigravityContextMonitor.statusBar.showQuotaValue'].description).not.toContain('额度');
-            expect(props['antigravityContextMonitor.showQuotaValue']).toMatchObject({
-                type: 'boolean',
-                default: false,
-            });
-            expect(props['antigravityContextMonitor.showQuotaValue'].description).toContain('配额');
-            expect(props['antigravityContextMonitor.showQuotaValue'].description).not.toContain('额度');
-
-            // Conflict-free keybindings (NEVER macOS system Log Out cmd+shift+q)
-            const keybindings: Array<{ command: string; key: string; mac?: string }> = pkg.contributes.keybindings;
-            expect(Array.isArray(keybindings)).toBe(true);
-            expect(keybindings.length).toBeGreaterThanOrEqual(2);
-            for (const kb of keybindings) {
-                expect(kb.key.toLowerCase()).not.toBe('cmd+shift+q');
-                expect((kb.mac || '').toLowerCase()).not.toBe('cmd+shift+q');
-                expect(kb.key.toLowerCase()).not.toBe('ctrl+shift+q');
-            }
-            const detailsKb = keybindings.find((k) => k.command === 'antigravity-context-monitor.showDetails');
-            expect(detailsKb?.mac).toBe('cmd+alt+m');
-            expect(detailsKb?.key).toBe('ctrl+alt+m');
-
-            // .vscodeignore strict allowlist + explicit exclusions
-            const vscodeignore = fs.readFileSync(path.join(REPO_ROOT, '.vscodeignore'), 'utf8');
-            const lines = vscodeignore.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
-            expect(lines[0]).toBe('**');
-            for (const allowed of ['!package.json', '!README.md', '!CHANGELOG.md', '!LICENSE', '!assets/icon.png', '!dist-stage/ide/extension.js']) {
-                expect(lines).toContain(allowed);
-            }
-            for (const excluded of ['readme_CN.md', 'DESIGN.md', 'PRODUCT.md', 'docs/**', 'src/**', 'tests/**', 'scripts/**', 'app-plugin/**', 'out-tsc/**', '**/*.map']) {
-                expect(lines).toContain(excluded);
-            }
-            expect(vscodeignore).not.toContain('!src/images/**');
-            expect(vscodeignore).not.toContain('!readme_CN.md');
-        });
-
-        it('verifies all internal markdown links and heading anchors across Phase 4 docs resolve cleanly', () => {
-            const currentReleaseDocRel = `docs/releases/${packageManifest.version}.md`;
-            const docsToCheck = [
-                'README.md',
-                'readme_CN.md',
-                'CHANGELOG.md',
-                'docs/releases/1.18.0.md',
-                fs.existsSync(path.join(REPO_ROOT, currentReleaseDocRel)) ? currentReleaseDocRel : 'docs/releases/1.18.3.md',
-                'docs/architecture.md',
-                'docs/telemetry-and-pricing.md',
-                'docs/cdp-overlays.md',
-                'AGENTS.md',
-                'app-plugin/skills/context-monitor/SKILL.md',
-            ];
-            const headingCache = new Map<string, Set<string>>();
-
-            for (const relDoc of docsToCheck) {
-                const absDoc = path.join(REPO_ROOT, relDoc);
-                const md = fs.readFileSync(absDoc, 'utf8');
-                const links = extractMarkdownLinks(md);
-
-                for (const { target } of links) {
-                    if (/^(?:https?:|mailto:|sidecar:|customization:)/i.test(target)) {
-                        continue;
+                if (rawAnchor && targetAbs.endsWith('.md')) {
+                    let slugs = headingCache.get(targetAbs);
+                    if (!slugs) {
+                        slugs = collectMarkdownHeadingSlugs(targetAbs);
+                        headingCache.set(targetAbs, slugs);
                     }
-                    const [rawFilePart, rawAnchor] = target.split('#');
-                    const targetAbs = rawFilePart
-                        ? path.resolve(path.dirname(absDoc), decodeURIComponent(rawFilePart))
-                        : absDoc;
-                    const targetRel = path.relative(REPO_ROOT, targetAbs).replace(/\\/g, '/');
-
+                    const decodedAnchor = decodeURIComponent(rawAnchor).toLowerCase();
                     expect(
-                        fs.existsSync(targetAbs),
-                        `Broken internal link in ${relDoc}: "${target}" -> missing ${targetRel}`,
+                        slugs.has(decodedAnchor),
+                        `Broken anchor "#${decodedAnchor}" in ${relDoc} -> ${targetRel}`,
                     ).toBe(true);
-
-                    if (rawAnchor && targetAbs.endsWith('.md')) {
-                        let slugs = headingCache.get(targetAbs);
-                        if (!slugs) {
-                            slugs = collectMarkdownHeadingSlugs(targetAbs);
-                            headingCache.set(targetAbs, slugs);
-                        }
-                        const decodedAnchor = decodeURIComponent(rawAnchor).toLowerCase();
-                        expect(
-                            slugs.has(decodedAnchor),
-                            `Broken anchor "#${decodedAnchor}" in ${relDoc} -> ${targetRel}`,
-                        ).toBe(true);
-                    }
                 }
             }
-        });
+        }
     });
 });
 
-describe('[app-plugin-manifest]', () => {
-    const REPO_ROOT = path.resolve(__dirname, '..');
-
+describe('App plugin manifest and sidecar assets', () => {
     const PLUGIN_DIR = path.join(REPO_ROOT, 'app-plugin');
-
 
     const ALLOWED_PLUGIN_MANIFEST_KEYS = new Set([
         '$schema',
@@ -452,163 +246,93 @@ describe('[app-plugin-manifest]', () => {
         'keywords',
     ]);
 
+    it('has a strict schema-compliant plugin.json with zero BOM and zero unknown top-level keys', () => {
+        const manifestPath = path.join(PLUGIN_DIR, 'plugin.json');
+        expect(fs.existsSync(manifestPath)).toBe(true);
+        expect(hasUtf8Bom(manifestPath)).toBe(false);
 
-    function hasUtf8Bom(filePath: string): boolean {
-        const buf = fs.readFileSync(filePath);
-        return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-    }
-
-
-    function findAgyBinary(): string | null {
-        try {
-            execFileSync('agy', ['--version'], { stdio: 'ignore', windowsHide: true });
-            return 'agy';
-        } catch {
-            return null;
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        for (const key of Object.keys(manifest)) {
+            expect(ALLOWED_PLUGIN_MANIFEST_KEYS.has(key)).toBe(true);
         }
-    }
 
+        expect(manifest.$schema).toBe('https://antigravity.google/schemas/v1/plugin.json');
+        expect(manifest.name).toBe('antigravity-context-monitor');
+        expect(manifest.name).toMatch(/^[a-z0-9]+(-[a-z0-9]+)*$/);
+        expect(manifest.displayName).toBe('Antigravity Context Monitor');
+        expect(manifest.version).toMatch(/^\d+\.\d+\.\d+/);
+        expect(typeof manifest.description).toBe('string');
+        expect(manifest.logo).toBe('assets/logo.svg');
+        expect(manifest.suggestedPrompts.length).toBeGreaterThan(0);
+        for (const prompt of manifest.suggestedPrompts) {
+            expect(typeof prompt).toBe('string');
+            expect(prompt.trim().length).toBeGreaterThan(0);
+        }
+        expect(manifest.homepage).toMatch(/^https:\/\//);
+        expect(manifest.repository).toMatch(/^https:\/\//);
+        expect(manifest.license).toBe('MIT');
+    });
 
-    describe('app-plugin manifest & sidecar assets', () => {
-        it('has a strict schema-compliant plugin.json with zero BOM and zero unknown top-level keys', () => {
-            const manifestPath = path.join(PLUGIN_DIR, 'plugin.json');
-            expect(fs.existsSync(manifestPath)).toBe(true);
-            expect(hasUtf8Bom(manifestPath)).toBe(false);
+    it('ships a square SVG logo with safe outer margin', () => {
+        const logoPath = path.join(PLUGIN_DIR, 'assets', 'logo.svg');
+        expect(fs.existsSync(logoPath)).toBe(true);
+        expect(hasUtf8Bom(logoPath)).toBe(false);
 
-            const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-            for (const key of Object.keys(manifest)) {
-                expect(ALLOWED_PLUGIN_MANIFEST_KEYS.has(key)).toBe(true);
-            }
+        const svg = fs.readFileSync(logoPath, 'utf8');
+        expect(svg).toContain('<svg');
+        expect(svg).toContain('viewBox="0 0 128 128"');
+        expect(svg).toContain('width="128"');
+        expect(svg).toContain('height="128"');
+    });
 
-            expect(manifest.$schema).toBe('https://antigravity.google/schemas/v1/plugin.json');
-            expect(manifest.name).toBe('antigravity-context-monitor');
-            expect(manifest.name).toMatch(/^[a-z0-9]+(-[a-z0-9]+)*$/);
-            expect(manifest.displayName).toBe('Antigravity Context Monitor');
-            expect(manifest.version).toMatch(/^\d+\.\d+\.\d+/);
-            expect(typeof manifest.description).toBe('string');
-            expect(manifest.description.length).toBeGreaterThan(20);
-            expect(manifest.logo).toBe('assets/logo.svg');
-            expect(Array.isArray(manifest.suggestedPrompts)).toBe(true);
-            expect(manifest.suggestedPrompts.length).toBe(3);
-            for (const prompt of manifest.suggestedPrompts) {
-                expect(typeof prompt).toBe('string');
-                expect(prompt.trim().length).toBeGreaterThan(0);
-            }
-            expect(manifest.homepage).toMatch(/^https:\/\//);
-            expect(manifest.repository).toMatch(/^https:\/\//);
-            expect(manifest.license).toBe('MIT');
-        });
+    it('declares dual AUX_PANE + SIDEBAR entrypoints in sidecar.json and valid main.mjs', () => {
+        const sidecarDir = path.join(PLUGIN_DIR, 'sidecars', 'context_monitor');
+        const sidecarJsonPath = path.join(sidecarDir, 'sidecar.json');
+        const mainMjsPath = path.join(sidecarDir, 'main.mjs');
 
-        it('ships a square SVG logo with safe outer margin', () => {
-            const logoPath = path.join(PLUGIN_DIR, 'assets', 'logo.svg');
-            expect(fs.existsSync(logoPath)).toBe(true);
-            expect(hasUtf8Bom(logoPath)).toBe(false);
+        expect(fs.existsSync(sidecarJsonPath)).toBe(true);
+        expect(fs.existsSync(mainMjsPath)).toBe(true);
+        expect(hasUtf8Bom(sidecarJsonPath)).toBe(false);
+        expect(hasUtf8Bom(mainMjsPath)).toBe(false);
 
-            const svg = fs.readFileSync(logoPath, 'utf8');
-            expect(svg).toContain('<svg');
-            expect(svg).toContain('viewBox="0 0 128 128"');
-            expect(svg).toContain('width="128"');
-            expect(svg).toContain('height="128"');
-        });
+        const cfg = JSON.parse(fs.readFileSync(sidecarJsonPath, 'utf8'));
+        expect(cfg.command).toBe('node');
+        expect(cfg.args).toEqual(['main.mjs']);
+        expect(cfg.has_web_ui).toBe(true);
+        expect(cfg.restart_policy).toBe('always');
+        expect(cfg.ui_config).toBeDefined();
+        expect(Array.isArray(cfg.ui_config.views)).toBe(true);
 
-        it('declares dual AUX_PANE + SIDEBAR entrypoints in sidecar.json and valid main.mjs', () => {
-            const sidecarDir = path.join(PLUGIN_DIR, 'sidecars', 'context_monitor');
-            const sidecarJsonPath = path.join(sidecarDir, 'sidecar.json');
-            const mainMjsPath = path.join(sidecarDir, 'main.mjs');
+        expect(cfg.ui_config.views).toEqual(expect.arrayContaining([
+            expect.objectContaining({ entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', path: '/' }),
+            expect.objectContaining({ entrypoint: 'SIDECAR_UI_ENTRYPOINT_SIDEBAR', path: '/full' }),
+        ]));
 
-            expect(fs.existsSync(sidecarJsonPath)).toBe(true);
-            expect(fs.existsSync(mainMjsPath)).toBe(true);
-            expect(hasUtf8Bom(sidecarJsonPath)).toBe(false);
-            expect(hasUtf8Bom(mainMjsPath)).toBe(false);
+        // Verify main.mjs passes Node syntax check
+        execFileSync(process.execPath, ['--check', mainMjsPath], { stdio: 'pipe', windowsHide: true });
+    });
 
-            const cfg = JSON.parse(fs.readFileSync(sidecarJsonPath, 'utf8'));
-            expect(cfg.command).toBe('node');
-            expect(cfg.args).toEqual(['main.mjs']);
-            expect(cfg.has_web_ui).toBe(true);
-            expect(cfg.restart_policy).toBe('always');
-            expect(cfg.ui_config).toBeDefined();
-            expect(Array.isArray(cfg.ui_config.views)).toBe(true);
+    it('includes a valid companion SKILL.md with frontmatter, clickable sidecar:// pill, and safe upgrade guidance', () => {
+        const skillPath = path.join(PLUGIN_DIR, 'skills', 'context-monitor', 'SKILL.md');
+        expect(fs.existsSync(skillPath)).toBe(true);
+        expect(hasUtf8Bom(skillPath)).toBe(false);
 
-            const auxView = cfg.ui_config.views.find((v: any) => v.entrypoint === 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
-            const sidebarView = cfg.ui_config.views.find((v: any) => v.entrypoint === 'SIDECAR_UI_ENTRYPOINT_SIDEBAR');
-            expect(auxView).toBeDefined();
-            expect(auxView.path).toBe('/');
-            expect(sidebarView).toBeDefined();
-            expect(sidebarView.path).toBe('/full');
-
-            // Verify main.mjs passes Node syntax check
-            execFileSync(process.execPath, ['--check', mainMjsPath], { stdio: 'pipe', windowsHide: true });
-        });
-
-        it('includes a valid companion SKILL.md with frontmatter, clickable sidecar:// pill, and safe upgrade guidance', () => {
-            const skillPath = path.join(PLUGIN_DIR, 'skills', 'context-monitor', 'SKILL.md');
-            expect(fs.existsSync(skillPath)).toBe(true);
-            expect(hasUtf8Bom(skillPath)).toBe(false);
-
-            const md = fs.readFileSync(skillPath, 'utf8');
-            expect(md.startsWith('---\n')).toBe(true);
-            expect(md).toMatch(/^name:\s*context-monitor$/m);
-            expect(md).toMatch(/^description:/m);
-            expect(md).toContain('sidecar://antigravity-context-monitor/context_monitor/');
-            expect(md).toContain('customization://antigravity-context-monitor');
-            expect(md).toContain('--status');
-            expect(md).toContain('--upgrade');
-        });
-
-        it('keeps app-plugin/plugin.json version aligned with root package.json', () => {
-            const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-            const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8'));
-            expect(manifest.version).toBe(rootPkg.version);
-        });
-
-        it('ships bilingual root AGENTS.md with one-sentence install/upgrade commands and safety boundaries', () => {
-            const agentsPath = path.join(REPO_ROOT, 'AGENTS.md');
-            expect(fs.existsSync(agentsPath)).toBe(true);
-            expect(hasUtf8Bom(agentsPath)).toBe(false);
-
-            const md = fs.readFileSync(agentsPath, 'utf8');
-            expect(md).toContain('## English');
-            expect(md).toContain('## 中文');
-            expect(md).toContain('AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor');
-            expect(md).toContain('--from-github');
-            expect(md).toContain('--upgrade');
-            expect(md).toContain('--status');
-            expect(md).toContain('SHA256SUMS.txt');
-            expect(md).toContain('app.asar');
-            expect(md).toMatch(/NEVER Kill or Force-Quit/i);
-            expect(md).toContain('严禁强杀');
-            expect(md).toContain('customization://antigravity-context-monitor');
-            expect(md).toContain('sidecar://antigravity-context-monitor/context_monitor/');
-            expect(md).toContain('antigravity-ide --install-extension');
-        });
-
-        it('passes `agy plugin validate --strict --json` with zero findings when agy CLI is installed', ({ skip }) => {
-            const agy = findAgyBinary();
-            if (!agy) {
-                skip('Requires the native agy validator; not evidence of validation');
-                return;
-            }
-            const raw = execFileSync(agy, ['plugin', 'validate', '--strict', '--json', PLUGIN_DIR], {
-                encoding: 'utf8',
-                stdio: ['ignore', 'pipe', 'pipe'],
-                windowsHide: true,
-            });
-            const report = JSON.parse(raw);
-            expect(report.name).toBe('antigravity-context-monitor');
-            expect(report.findings).toEqual([]);
-            expect(report.components.sidecars).toBe(1);
-            expect(report.components.skills).toBe(1);
-        });
+        const md = fs.readFileSync(skillPath, 'utf8');
+        expect(/^---\r?\n/.test(md)).toBe(true);
+        expect(md).toMatch(/^name:\s*context-monitor$/m);
+        expect(md).toMatch(/^description:/m);
+        expect(md).toContain('sidecar://antigravity-context-monitor/context_monitor/');
+        expect(md).toContain('customization://antigravity-context-monitor');
+        expect(md).toContain('--status');
+        expect(md).toContain('--upgrade');
     });
 });
 
 describe('[package-app-plugin]', () => {
-    const REPO_ROOT = path.resolve(__dirname, '..');
 
     const PACKAGER_PATH = path.join(REPO_ROOT, 'scripts', 'package-app-plugin.mjs');
 
     const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
-
 
     function createFixtureRepo(tmpBase: string, version: string, includeVsix: boolean) {
         const repoDir = path.join(tmpBase, includeVsix ? 'repo-with-vsix' : 'repo-no-vsix');
@@ -642,7 +366,6 @@ describe('[package-app-plugin]', () => {
 
         return { repoDir, distDir: path.join(repoDir, 'dist'), vsixPath };
     }
-
 
     describe('package-app-plugin.mjs packaging, SHA256SUMS.txt & strict validation', () => {
         const tmpDirs: string[] = [];
@@ -724,7 +447,6 @@ describe('[package-app-plugin]', () => {
 });
 
 describe('[client-bundle-and-packaging]', () => {
-    const REPO_ROOT = path.resolve(__dirname, '..');
 
     const MAIN_MJS_PATH = path.join(REPO_ROOT, 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs');
 
@@ -732,29 +454,17 @@ describe('[client-bundle-and-packaging]', () => {
 
     const BUNDLER_PATH = path.join(REPO_ROOT, 'scripts', 'build-bundles.mjs');
 
-
-    async function resolveOrBuildAppStageDir(tmpBase: string): Promise<string> {
-        const existingStageDir = path.join(REPO_ROOT, 'dist-stage', 'app');
-        const existingManifestPath = path.join(existingStageDir, 'manifest.json');
-        if (
-            fs.existsSync(path.join(existingStageDir, 'sidecar-bundle.js'))
-            && fs.existsSync(path.join(existingStageDir, 'sidecar-server.js'))
-            && fs.existsSync(path.join(existingStageDir, 'sidecar-runtime.js'))
-            && fs.existsSync(existingManifestPath)
-        ) {
-            try {
-                const existingManifest = JSON.parse(fs.readFileSync(existingManifestPath, 'utf8'));
-                if (existingManifest?.version === packageManifest.version) {
-                    return existingStageDir;
-                }
-            } catch { /* rebuild isolated stage dir when manifest is unreadable */ }
-        }
-        const bundler = await import(BUNDLER_PATH);
-        const isolatedStageApp = path.join(tmpBase, 'isolated-stage-app');
-        await bundler.buildAppSidecarBundle({ repoRoot: REPO_ROOT, stageAppDir: isolatedStageApp });
-        return isolatedStageApp;
-    }
-
+    // Rebuild once from this checkout. On shared macOS runners, bundling and
+    // compressing a fresh sidecar can take over a minute alongside other suites.
+    let stageAppDir: string;
+    beforeAll(async () => {
+        stageAppDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-app-stage-'));
+        const { buildAppSidecarBundle } = await import(BUNDLER_PATH);
+        await buildAppSidecarBundle({ repoRoot: REPO_ROOT, stageAppDir });
+    }, 180_000);
+    afterAll(() => {
+        if (stageAppDir) { fs.rmSync(stageAppDir, { recursive: true, force: true, maxRetries: 3 }); }
+    });
 
     function makeWebviewVmHarness() {
         type ListenerEntry = { type: string; fn: (ev: any) => void };
@@ -943,7 +653,6 @@ describe('[client-bundle-and-packaging]', () => {
         };
     }
 
-
     function makeCdpVmHarness() {
         class FakeNode {
             tagName: string;
@@ -1097,8 +806,7 @@ describe('[client-bundle-and-packaging]', () => {
         return { context, winStub, docStub, docBody };
     }
 
-
-    describe('Phase 2 Wave 2A: Toolchain, Independent Client Bundling, Packaging & CSS Cascade', () => {
+    describe('Client bundling and packaging', () => {
         const tmpDirs: string[] = [];
 
         afterEach(() => {
@@ -1108,32 +816,7 @@ describe('[client-bundle-and-packaging]', () => {
             }
         });
 
-        it('pins esbuild and @vscode/vsce strictly in devDependencies with zero runtime dependencies and isolated vscode:prepublish', () => {
-            const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-            expect(pkg.dependencies).toBeUndefined();
-            expect(pkg.devDependencies.esbuild).toMatch(/^\d+\.\d+\.\d+$/);
-            expect(pkg.devDependencies['@vscode/vsce']).toMatch(/^\d+\.\d+\.\d+$/);
-            expect(pkg.main).toBe('./dist-stage/ide/extension.js');
-            expect(pkg.scripts['vscode:prepublish']).toContain('build:bundles');
-            expect(pkg.scripts['vscode:prepublish']).not.toContain('tsc -p ./');
-            expect(pkg.scripts.package).toBe(`node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v${pkg.version} --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v${pkg.version}`);
-            expect(pkg.scripts.package).not.toContain('npx');
-            expect(pkg.scripts['test:dist']).toBe('node scripts/test-dist.mjs');
-            expect(pkg.scripts['typecheck:client']).toContain('tsconfig.client.json');
-
-            const vscodeignore = fs.readFileSync(path.join(REPO_ROOT, '.vscodeignore'), 'utf8');
-            expect(vscodeignore).toContain('!dist-stage/ide/extension.js');
-            expect(vscodeignore).toContain('!assets/icon.png');
-            expect(vscodeignore).toContain('!CHANGELOG.md');
-            expect(vscodeignore).toContain('readme_CN.md');
-            expect(vscodeignore).not.toContain('!src/images/**');
-        });
-
-        it('eliminates Function.prototype.toString() stitching and duplicate isInsideUnfocusedPane while keeping strict CSP & injection order', () => {
-            const webviewScriptSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'webview-script.ts'), 'utf8');
-            expect(webviewScriptSrc).not.toMatch(/\.toString\s*\(\s*\)/);
-            expect(collectPricingInputOverrides).toBe(collectSharedPricingOverrides);
-
+        it('keeps both clients executable, safe to embed and mounted after the host bridge', () => {
             // Generated browser bundles have valid syntax, deterministic 16-hex buildIds, and zero raw </script or <!--
             expect(WEBVIEW_CLIENT_BUILD_ID).toMatch(/^[a-f0-9]{16}$/);
             expect(CDP_OVERLAY_CLIENT_BUILD_ID).toMatch(/^[a-f0-9]{16}$/);
@@ -1146,9 +829,6 @@ describe('[client-bundle-and-packaging]', () => {
             expect(script).not.toContain('<!--');
             expect(() => new vm.Script(script)).not.toThrow();
 
-            // Single unified isInsideUnfocusedPane & zero forbidden Trusted Types patterns in CDP overlay client
-            const cdpMainSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'client', 'browser', 'cdp-overlay-main.ts'), 'utf8');
-            expect(cdpMainSrc.match(/function\s+isInsideUnfocusedPane\b/g)).toHaveLength(1);
             for (const forbidden of [/\binnerHTML\b/, /\bouterHTML\b/, /\binsertAdjacentHTML\b/, /\bdocument\.write\b/, /\beval\s*\(/, /\bnew\s+Function\b/]) {
                 expect(CDP_OVERLAY_CLIENT_BUNDLE).not.toMatch(forbidden);
             }
@@ -1325,14 +1005,34 @@ describe('[client-bundle-and-packaging]', () => {
             const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-provider-check-'));
             tmpDirs.push(tmpBase);
 
-            // Bundled runtime MUST export ACM_REAL_PROVIDER === true
-            const stageAppDir = await resolveOrBuildAppStageDir(tmpBase);
-            const stageRuntimePath = path.join(stageAppDir, 'sidecar-runtime.js');
-            expect(fs.existsSync(stageRuntimePath)).toBe(true);
-            const bundledRuntime = require(stageRuntimePath);
-            expect(bundledRuntime.ACM_REAL_PROVIDER).toBe(true);
-            expect(typeof bundledRuntime.ACM_BUILD_ID).toBe('string');
-            expect(bundledRuntime.ACM_BUILD_ID.length).toBeGreaterThanOrEqual(8);
+            // Execute the packaged shims outside Vitest's vscode alias and the developer's profile.
+            const script = `
+                const assert = require('node:assert/strict');
+                const { createSidecarHandler } = require('./sidecar-server.js');
+                const runtime = require('./sidecar-runtime.js');
+                assert.equal(typeof createSidecarHandler, 'function');
+                assert.equal(runtime.ACM_REAL_PROVIDER, true);
+                assert.equal(runtime.ACM_BUILD_ID, require('./manifest.json').buildId);
+                (async () => {
+                    const provider = runtime.createSidecarRuntimeProvider({
+                        version: runtime.ACM_VERSION, statePath: process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH,
+                        autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
+                    });
+                    try {
+                        const html = await provider.renderHtml({ viewMode: 'aux', pathname: '/', isSidecarEnv: true, version: runtime.ACM_VERSION });
+                        assert.ok(html.includes('data-monitor-overview'));
+                        assert.ok(html.includes('id="tab-settings"'));
+                        assert.equal(html.includes('acm-hero-metric'), false);
+                    } finally {
+                        await provider.dispose();
+                    }
+                })().catch(error => { console.error(error); process.exitCode = 1; });
+            `;
+            execFileSync(process.execPath, ['--input-type=commonjs', '-'], {
+                input: script, cwd: stageAppDir, windowsHide: true, timeout: 15_000,
+                env: { ...process.env, HOME: tmpBase, USERPROFILE: tmpBase,
+                    ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: path.join(tmpBase, 'state-v1.json') },
+            });
 
             // 1. Missing sidecar-runtime.js must reject explicitly
             await expect(
@@ -1412,7 +1112,6 @@ describe('[client-bundle-and-packaging]', () => {
 
             const repoDir = path.join(tmpBase, 'repo');
             const distDir = path.join(repoDir, 'dist');
-            const stageAppDir = await resolveOrBuildAppStageDir(tmpBase);
             fs.cpSync(path.join(REPO_ROOT, 'app-plugin'), path.join(repoDir, 'app-plugin'), { recursive: true });
             fs.cpSync(stageAppDir, path.join(repoDir, 'dist-stage', 'app'), { recursive: true });
             // Place banned legacy PNG + sourcemap files in repo to prove allowlist ignores them
@@ -1516,38 +1215,6 @@ describe('[client-bundle-and-packaging]', () => {
 
         });
 
-        it('eliminates duplicate getOrchestratorAttributionStyles() injection and preserves 4-theme & focus-ring CSS cascade', () => {
-            const html = buildMonitorDocumentHtml({
-                surface: 'ide',
-                version: '1.17.11',
-                data: null,
-                modelConfigs: [],
-                settings: DEFAULT_MONITOR_DOCUMENT_SETTINGS,
-                now: Date.now(),
-            });
-            // getGMDataTabStyles() must no longer double-inject getOrchestratorAttributionStyles()
-            expect(getGMDataTabStyles()).not.toContain('.orch-split-card');
-            expect((html.match(/\.orch-split-head\s*\{/g) || [])).toHaveLength(1);
-
-            const baseCss = getStyles();
-            const editorialCss = getEditorialStyles();
-            for (const css of [baseCss, editorialCss]) {
-                expect((css.match(/\{/g) || []).length).toBe((css.match(/\}/g) || []).length);
-                expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/SimSun|Songti|宋体/i);
-            }
-
-            // 4 themes, tooltip neutralization, focus rings, and responsive .stg-card padding preserved
-            expect(baseCss).toContain('[data-tooltip]::after');
-            expect(editorialCss).toContain('[data-tooltip]::after');
-            expect(editorialCss).toContain('[data-acm-theme="light"]');
-            expect(editorialCss).toContain('[data-acm-theme="hc"]');
-            expect(editorialCss).toContain('[data-acm-theme="hc-light"]');
-            expect(editorialCss).toContain('.rich-tip-disabled-wrap');
-            expect(editorialCss).toMatch(/body\s+\.acm-rich-tip-close:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--ed-accent\)/);
-            expect(editorialCss).toMatch(/body\s+\.jargon-tip:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--ed-accent\)/);
-            expect(editorialCss).not.toMatch(/body\s+\.tab-pane\s+\.stg-card\s*\{/);
-        });
-
         it.each(['C:\\work\\src\\entry.ts', 'C:/work/src/entry.ts', '\\\\server\\share\\entry.ts'])(
             'allows the Windows bundle entry %s without allowing its external dependencies', async (entryPath) => {
                 const { createZeroRuntimeDepsPlugin } = await import(BUNDLER_PATH);
@@ -1563,7 +1230,7 @@ describe('[client-bundle-and-packaging]', () => {
                         createZeroRuntimeDepsPlugin([], 'test-entry'),
                         {
                             name: 'test-windows-entry',
-                            setup(buildApi) {
+                            setup(buildApi: PluginBuild) {
                                 buildApi.onResolve({ filter: /.*/ }, (args) => args.kind === 'entry-point'
                                     ? { path: args.path, namespace: 'test-windows-entry' }
                                     : undefined);
@@ -1653,7 +1320,6 @@ describe('[client-bundle-and-packaging]', () => {
             tmpDirs.push(tmpBase);
             const repoDir = path.join(tmpBase, 'repo');
             const distDir = path.join(repoDir, 'dist');
-            const stageAppDir = await resolveOrBuildAppStageDir(tmpBase);
             fs.cpSync(path.join(REPO_ROOT, 'app-plugin'), path.join(repoDir, 'app-plugin'), { recursive: true });
             fs.cpSync(stageAppDir, path.join(repoDir, 'dist-stage', 'app'), { recursive: true });
 

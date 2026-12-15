@@ -54,7 +54,8 @@ describe('v2 display scope regressions', () => {
     });
 
     it('keeps explicit snapshots in the compatibility entry only, including an empty live ledger', () => {
-        const args = [[live], null, null, undefined, undefined, undefined] as const;
+        const trajectories = [live];
+        const args = [trajectories, null, null, undefined, undefined, undefined] as const;
         const v2Sessions = [{ id: 'snapshot', title: 'Legacy', usedK: 1 }];
         const opts = { v2Sessions, subview: 'bento' as const };
         expect(buildChatHistoryTabContent(...args, opts)).toContain('data-sessions-bento');

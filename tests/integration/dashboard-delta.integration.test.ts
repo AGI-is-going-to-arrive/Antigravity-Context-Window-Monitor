@@ -1,8 +1,7 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chrome, renderOffline } from '../helpers/offline-chromium';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { createSidecarRuntimeProvider } from '../../src/app/sidecar-runtime';
 import { inPanelScope } from '../../src/app/sidecar-types';
@@ -29,14 +28,6 @@ vi.mock('../../src/client/generated/client-bundles.generated', async () => {
     };
 });
 
-const chrome = [
-    process.env.ACM_GATE_CHROMIUM,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
-    ...[process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean)
-        .map(root => join(root!, 'Google/Chrome/Application/chrome.exe')),
-].find((path): path is string => !!path && existsSync(path));
 
 const now = new Date(2026, 10, 27, 12);
 const dates = ['2026-11-24', '2026-11-26'];
@@ -204,7 +195,7 @@ function fixture(lang: 'en' | 'zh', store: DailyStore) {
 }
 
 describe.skipIf(!chrome)('Dashboard scope in offline Chromium', () => {
-    it.each(['app-sidecar', 'ide'] as const)('keeps %s rates bound to their edited currency across two panel snapshots', async surface => {
+    it.each(['app-sidecar', 'ide'] as const)('keeps %s currency edits and tab navigation working across panel snapshots', async surface => {
         const dir = mkdtempSync(join(tmpdir(), 'acm-rate-'));
         const provider = createSidecarRuntimeProvider({
             statePath: join(dir, 'state.json'), autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
@@ -219,9 +210,13 @@ describe.skipIf(!chrome)('Dashboard scope in offline Chromium', () => {
                     viewMode: 'sidebar', authScope: 'sdk', includeTabs: true,
                 });
                 expect(tabs).not.toHaveProperty('settings');
-                expect(tabs?.requests?.includes('data-req-m="cost"')).toBe(true);
-                expect(data?.appSettings).toMatchObject({ displayCurrency });
-                return { tabs: { requests: tabs?.requests }, data: { appSettings: data?.appSettings }, privacyMasked: true, displayPolicy: 'strict' };
+                const requests = tabs?.requests;
+                expect(requests).toContain('data-req-m="cost"');
+                if (!data || typeof data !== 'object' || !('appSettings' in data)) {
+                    throw new Error('Missing app settings in the sidebar snapshot');
+                }
+                expect(data.appSettings).toMatchObject({ displayCurrency });
+                return { tabs: { requests }, data: { appSettings: data.appSettings }, privacyMasked: true, displayPolicy: 'strict' };
             };
             const frames = [await frame('CAD'), await frame('JPY')];
             const app = surface === 'app-sidecar';
@@ -325,17 +320,29 @@ describe.skipIf(!chrome)('Dashboard scope in offline Chromium', () => {
                         check(!select.disabled && !input.readOnly && select.value === (accepted ? 'CAD' : 'JPY')
                             && input.value === (accepted ? '' : prior) && input.placeholder === (accepted ? '1.38' : '154'), 'switch receipt');
                     }
+                    // About is a utility view. Re-selecting it should leave
+                    // primary tabs operable, including after a host refresh.
+                    for (const tab of document.querySelectorAll('#tabBar .tab-btn')) {
+                        tab.click();
+                        check(tab.getAttribute('aria-selected') === 'true' &&
+                            field('tab-' + tab.dataset.tab).classList.contains('active'), 'tab ' + tab.dataset.tab);
+                    }
+                    const about = field('topbarAboutBtn');
+                    about.click();
+                    about.click();
+                    await update(0);
+                    check(about.getAttribute('aria-pressed') === 'true' &&
+                        field('tab-about').offsetHeight > 0, 'About after refresh');
+                    field('tabBtn-overview').click();
+                    await settle();
+                    check(about.getAttribute('aria-pressed') === 'false' && !field('tab-about').offsetHeight &&
+                        field('tabBtn-overview').getAttribute('aria-selected') === 'true' &&
+                        field('tab-overview').offsetHeight > 0, 'Overview after About');
                     parent.document.body.textContent = JSON.stringify(errors);
                 })().catch(error => parent.document.body.textContent = 'failed-' + error.message);
                 </script>`,
             });
-            const path = join(dir, 'rates.html');
-            writeFileSync(path, `<!doctype html><body><iframe width="${app ? 360 : 1100}" height="800" srcdoc="${html.replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"></iframe>`);
-            const output = execFileSync(chrome!, [
-                '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-                '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic',
-                '--user-data-dir=' + join(dir, 'profile'), '--virtual-time-budget=2000', '--dump-dom', pathToFileURL(path).href,
-            ], { encoding: 'utf8', timeout: 17_000, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+            const output = renderOffline(html, app ? 360 : 1100, 800, 2000);
             expect(output.match(/<body>([^<]*)<\/body>/)?.[1] ?? output.slice(-160)).toBe('[]');
         } finally {
             await provider.dispose();
@@ -344,7 +351,6 @@ describe.skipIf(!chrome)('Dashboard scope in offline Chromium', () => {
     });
 
     it.each([['zh', 320], ['en', 1100]] as const)('keeps visible exports and IME edits across refresh (%s, %i)', (lang, width) => {
-        const dir = mkdtempSync(join(tmpdir(), 'acm-scope-'));
         const previous = getLanguage();
         try {
             setLanguageInMemory(lang);
@@ -356,14 +362,7 @@ describe.skipIf(!chrome)('Dashboard scope in offline Chromium', () => {
                     estSteps: 1, modelNames: [], gmTotalCalls: 1, gmTotalTokens: 100, estimatedCost: 0.42,
                 }] }]),
             ) });
-            const html = fixture(lang, store).replaceAll('&', '&amp;').replaceAll('"', '&quot;');
-            const file = join(dir, 'page.html');
-            writeFileSync(file, `<!doctype html><body><iframe width="${width}" height="600" srcdoc="${html}"></iframe>`);
-            const output = execFileSync(chrome!, [
-                '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-                '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic',
-                '--user-data-dir=' + join(dir, 'profile'), '--virtual-time-budget=1200', '--dump-dom', pathToFileURL(file).href,
-            ], { encoding: 'utf8', timeout: 17_000, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+            const output = renderOffline(fixture(lang, store), width, 600, 1200);
             const result = output.match(/<body>([^<]*)<\/body>/)?.[1] ?? output.slice(-160);
             expect(result.slice(0, 160)).toMatch(/^\{/);
             const { errors, commands } = JSON.parse(result) as { errors: string[]; commands: {
@@ -387,7 +386,6 @@ describe.skipIf(!chrome)('Dashboard scope in offline Chromium', () => {
             }
         } finally {
             setLanguageInMemory(previous);
-            rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
         }
     });
 });

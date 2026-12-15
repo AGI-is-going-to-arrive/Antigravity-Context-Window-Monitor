@@ -241,7 +241,7 @@ describe('B35 ambient readings and bounds', () => {
 
     it('rejects invalid compact origins and preserves known zero, missing data and health', () => {
         const env = serializeBoundedOverlayEnvelope({ ...sample, quotaWindowMode: '7d', sessionQuotaWeeklyPct: 0,
-            tightestQuotaPct: 0, contextPct: 81, healthStatus: 'high_pressure' });
+            tightestQuotaPct: 0, contextPct: 81, healthStatus: 'high_pressure' } satisfies CdpOverlayExtendedPayload);
         expect(env).toMatchObject({ quotaPrimaryPct: 0, quotaUsedPct: 100, contextSeverity: 'critical' });
         const missing = serializeBoundedOverlayEnvelope({ ...sample, quotaPools: [], sessionQuota5hPct: null,
             tightestQuotaWindowTag: undefined, isIncomplete: true, contextPct: 0 });

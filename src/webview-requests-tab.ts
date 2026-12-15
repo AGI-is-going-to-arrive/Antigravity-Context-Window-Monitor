@@ -437,9 +437,11 @@ export function normalizeRequestTokens(row: RequestLedgerRow): NormalizedRequest
     const split5m = safeTok(row.cacheCreation5mTokens);
     const split1h = safeTok(row.cacheCreation1hTokens);
     const residualCreate = Math.max(0, aggCreate - split5m - split1h);
-    const w5m = split5m + (row.inferredWriteTtl === '1h' ? 0 : residualCreate);
+    // Unclassified cache creation contributes to volume and reuse. It cannot
+    // establish a write tariff or a corresponding uncached list price.
+    const w5m = split5m + (row.inferredWriteTtl === '5m' ? residualCreate : 0);
     const w1h = split1h + (row.inferredWriteTtl === '1h' ? residualCreate : 0);
-    const totalWrite = w5m + w1h;
+    const totalWrite = split5m + split1h + residualCreate;
     const outTotal = safeTok(row.outputTokens);
     const thinking = safeTok(row.thinkingTokens);
     const responseOut = Math.max(0, outTotal - thinking);
@@ -490,6 +492,9 @@ export function resolveRequestRowCost(
             : row.costUsdWithCache;
         return { costWithCacheUsd: row.costUsdWithCache, costWithoutCacheUsd: list, reason: 'priced' };
     }
+    if (!nt.inNew && !nt.cacheRead && !nt.effectiveOut && !nt.w5m && !nt.w1h) {
+        return { costWithCacheUsd: null, costWithoutCacheUsd: null, reason: 'no_evidence' };
+    }
     const resolvedTariff = row.tariff !== undefined
         ? row.tariff
         : (tariffs && Object.prototype.hasOwnProperty.call(tariffs, row.model)
@@ -501,20 +506,23 @@ export function resolveRequestRowCost(
         return { costWithCacheUsd: null, costWithoutCacheUsd: null, reason: 'unpriced' };
     }
     const readUsd = typeof resolvedTariff.cacheReadUsd === 'number' ? resolvedTariff.cacheReadUsd : resolvedTariff.inUsd;
-    const write5mUsd = typeof resolvedTariff.cacheWrite5mUsd === 'number' ? resolvedTariff.cacheWrite5mUsd : resolvedTariff.inUsd;
-    const write1hUsd = typeof resolvedTariff.cacheWrite1hUsd === 'number' ? resolvedTariff.cacheWrite1hUsd : write5mUsd;
+    const write5mUsd = resolvedTariff.cacheWrite5mUsd;
+    const write1hUsd = resolvedTariff.cacheWrite1hUsd;
+    if ((nt.w5m && write5mUsd == null) || (nt.w1h && write1hUsd == null)) {
+        return { costWithCacheUsd: null, costWithoutCacheUsd: null, reason: 'unpriced' };
+    }
     const thinkUsd = typeof resolvedTariff.thinkingUsd === 'number' ? resolvedTariff.thinkingUsd : resolvedTariff.outUsd;
 
     const outCostPer1M = nt.responseOut * resolvedTariff.outUsd + nt.thinking * thinkUsd;
     const costWithCacheUsd = (
         nt.inNew * resolvedTariff.inUsd
         + nt.cacheRead * readUsd
-        + nt.w5m * write5mUsd
-        + nt.w1h * write1hUsd
+        + nt.w5m * (write5mUsd ?? 0)
+        + nt.w1h * (write1hUsd ?? 0)
         + outCostPer1M
     ) / 1_000_000;
     const costWithoutCacheUsd = (
-        nt.totalPrompt * resolvedTariff.inUsd
+        (nt.inNew + nt.cacheRead + nt.w5m + nt.w1h) * resolvedTariff.inUsd
         + outCostPer1M
     ) / 1_000_000;
 
@@ -949,6 +957,7 @@ export function summarizeFilteredRequests(
 
     let sumCostWithCache = 0;
     let sumCostWithoutCache = 0;
+    let hasPricedCache = false;
     let pricedCount = 0;
     let unpricedCount = 0;
     let noEvidenceCount = 0;
@@ -1012,6 +1021,7 @@ export function summarizeFilteredRequests(
             }
         } else {
             pricedCount += 1;
+            hasPricedCache ||= nt.cacheRead > 0 || nt.w5m > 0 || nt.w1h > 0;
             sumCostWithCache += costInfo.costWithCacheUsd;
             sumCostWithoutCache += costInfo.costWithoutCacheUsd ?? costInfo.costWithCacheUsd;
         }
@@ -1022,7 +1032,7 @@ export function summarizeFilteredRequests(
     const uncachedListSpendUsd = pricedCount || !filtered.length ? sumCostWithoutCache : null;
 
     let netSavePct: number | null = null;
-    if (pricedCount > 0 && sumCostWithoutCache > 1e-12 && (cacheReadTok > 0 || cacheWriteTok > 0)) {
+    if (hasPricedCache && sumCostWithoutCache > 1e-12) {
         const rawPct = ((sumCostWithoutCache - sumCostWithCache) / sumCostWithoutCache) * 100;
         const rounded = Math.round(rawPct * 10) / 10;
         if (Number.isFinite(rounded)) {
@@ -1890,7 +1900,8 @@ function requestKpis(
     const hints: Record<RequestMetricMode, string> = {
         tokens: tBi('Input includes cache reads and writes. Output includes thinking.', '输入含缓存读写，输出含思考词元。'),
         requests: tBi('Matching / recorded', '符合筛选 / 已记录') + ' · ' + requestCountText(count, sum.totalAvailableCount, options.historyNotice),
-        cost: tBi('Only calls with known rates and usage are included.', '只计入有用量和单价的请求。'),
+        cost: tBi('Estimates use known rates and usage. Cache writes without a known lifetime are excluded.',
+            '仅按已知用量和单价估算。缓存写入的有效期不明时，估算不含写入费。'),
         cache: tBi('Reused / measured input. Trend uses the per-call median.', '复用词元占有缓存记录的输入的比例。趋势按请求取中位数。'),
         speed: tBi('Median for streams ≥300 ms and ≥20 tokens.', '输出至少 300 毫秒且不少于 20 个词元的请求，取速度中位数。'),
         ttft: tBi('Median wait for first output. Slow requests can succeed.', '等待首次输出的时长中位数。等待较久的请求也可能成功。'),

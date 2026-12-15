@@ -1,3 +1,4 @@
+import { makeModelConfig, makeUserStatusInfo } from './helpers/factories';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CURRENCY_CODES } from '../src/core/currency';
 import { QUOTA_CAP_DISCLAIMER_EN, QuotaCapEstimator } from '../src/core/quota-cap-estimator';
@@ -41,7 +42,6 @@ import { getEditorialStyles } from '../src/webview-editorial-styles';
 import { getScript } from '../src/webview-script';
 import { mountWebviewClient } from '../src/client/browser/webview-main';
 import type { ModelConfig, UserQuotaSummary, UserStatusInfo } from '../src/models';
-import { DailyStore } from '../src/daily-store';
 
 const REF_NOW = Date.parse('2026-12-04T10:30:00.000Z');
 const RESET_5H = '2026-12-04T14:30:00.000Z';
@@ -49,30 +49,24 @@ const RESET_7D = '2026-12-10T10:30:00.000Z';
 
 function makeConfigs(): ModelConfig[] {
     return [
-        {
-            model: 'MODEL_PLACEHOLDER_M535',
+        makeModelConfig('MODEL_PLACEHOLDER_M535', {
             modelId: 'gemini-4-neon',
             label: 'Gemini 4 Neon',
-            supportsImages: true,
             allowedTiers: ['TEAMS_TIER_ULTRA'],
             quotaInfo: { remainingFraction: 0.90, resetTime: RESET_5H },
-        },
-        {
-            model: 'MODEL_PLACEHOLDER_M530',
+        }),
+        makeModelConfig('MODEL_PLACEHOLDER_M530', {
             modelId: 'gemini-4-hydrogen-tiered-high',
             label: 'Gemini 4 Hydrogen (Tiered High)',
-            supportsImages: true,
             allowedTiers: ['TEAMS_TIER_ULTRA'],
             quotaInfo: { remainingFraction: 0.90, resetTime: RESET_5H },
-        },
-        {
-            model: 'MODEL_PLACEHOLDER_M37',
+        }),
+        makeModelConfig('MODEL_PLACEHOLDER_M37', {
             modelId: 'claude-sonnet-4-6',
             label: 'Claude Sonnet 4.6',
-            supportsImages: true,
             allowedTiers: ['TEAMS_TIER_ULTRA'],
             quotaInfo: { remainingFraction: 1.0, resetTime: '' },
-        },
+        }),
     ];
 }
 
@@ -262,14 +256,13 @@ function makeSeededEstimator(account = 'alice.secret@example.com'): QuotaCapEsti
 }
 
 function makeUserInfo(email = 'alice.secret@example.com'): UserStatusInfo {
-    return {
+    return makeUserStatusInfo({
         name: 'Alice Secret',
         email,
         planName: 'Google AI Ultra',
         userTierName: 'Ultra',
         userTierDescription: 'Ultra Tier',
         defaultModelLabel: 'Gemini 4 Neon',
-        defaultModelId: 'MODEL_PLACEHOLDER_M535',
         modelSortOrder: ['Gemini 4 Neon', 'Gemini 4 Hydrogen (Tiered High)', 'Claude Sonnet 4.6'],
         availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 5000, minimumCreditAmountForUsage: 0 }],
         planLimits: {
@@ -280,7 +273,7 @@ function makeUserInfo(email = 'alice.secret@example.com'): UserStatusInfo {
             maxLocalIndexSize: 100_000,
             monthlyFlexCreditPurchaseAmount: 0,
         },
-    };
+    });
 }
 
 // ─── Minimal DOM Harness for Direct TypeScript `mountWebviewClient` Verification ─
@@ -768,7 +761,6 @@ describe('[webview-quota-cap-v1184] Panels, HUD, Settings, Exports & Client Inte
 
     describe('3. Models & Quotas Tab (webview-models-tab.ts & webview-profile-tab.ts)', () => {
         it('renders provenance pills, baseline badges, Pin/Unpin buttons, agy usage calibrate button, mix-shift note, and Cycle Quota History table', () => {
-            const est = makeSeededEstimator('alice.secret@example.com');
             // Trigger a mix-shift on Gemini 7d by adding two historical cycles with Claude/different cache hit
             const histEst = makeSeededEstimator('alice.secret@example.com');
             const g7Ep1 = Date.parse('2026-11-19T10:30:00.000Z');
@@ -872,35 +864,18 @@ describe('[webview-quota-cap-v1184] Panels, HUD, Settings, Exports & Client Inte
     describe('4. Usage & Cost ROI/Export, Settings, Account Popover & /context Report', () => {
         it('surfaces 5h & 7d pool caps in #calPlanRoiAdvanced + JSON/MD exports, Settings toggle, Account popover & /context report', () => {
             const est = makeSeededEstimator('alice.secret@example.com');
+            const usage = { calls: 5, inputTokens: 50_000, outputTokens: 10_000, thinkingTokens: 2_000,
+                cacheReadTokens: 100_000, cacheCreationTokens: 0, estimatedCost: 4.5, credits: 2 };
             const cliDays = [{
-                date: '2026-12-04',
-                calls: 5,
-                inputTokens: 50_000,
-                outputTokens: 10_000,
-                thinkingTokens: 2_000,
-                cacheReadTokens: 100_000,
-                cacheCreationTokens: 0,
-                totalTokens: 160_000,
-                estimatedCostUsd: 4.5,
-                models: {
-                    'gemini-4-neon': {
-                        calls: 5,
-                        inputTokens: 50_000,
-                        outputTokens: 10_000,
-                        thinkingTokens: 2_000,
-                        cacheReadTokens: 100_000,
-                        cacheCreationTokens: 0,
-                        totalTokens: 160_000,
-                        estimatedCostUsd: 4.5,
-                    },
-                },
+                ...usage, date: '2026-12-04', sessions: 1, surface: 'cli' as const, totalTokens: 160_000,
+                models: { 'gemini-4-neon': { ...usage, avgTTFT: 0.8, cacheHitRate: 0.6 } },
             }];
 
             const calHtml = buildCalendarTabContent(undefined, 2026, 12, {
                 cliDays,
                 now: REF_NOW,
                 currency: 'CAD',
-                subscription: { planId: 'google-ai-ultra-20x', monthlyFeeUsd: 199.99 },
+                subscription: { planId: 'google-ai-ultra-20x', monthlyFee: 199.99, feeCurrency: 'USD' },
                 quotaCapEstimator: est,
                 account: 'alice.secret@example.com',
                 language: 'both',
@@ -913,11 +888,12 @@ describe('[webview-quota-cap-v1184] Panels, HUD, Settings, Exports & Client Inte
                 cliDays,
                 now: REF_NOW,
                 currency: 'CAD',
-                subscription: { planId: 'google-ai-ultra-20x', monthlyFeeUsd: 199.99 },
+                subscription: { planId: 'google-ai-ultra-20x', monthlyFee: 199.99, feeCurrency: 'USD' },
                 quotaCapEstimator: est,
                 account: 'alice.secret@example.com',
             });
             const parsedJson = JSON.parse(exported.json);
+            expect(parsedJson.summary.estimatedCostUsd).toBe(4.5);
             expect(parsedJson.summary.quotaPoolCaps.gemini.fiveHour.impliedCapUsd).toBeCloseTo(39, 2);
             expect(parsedJson.summary.quotaPoolCaps.gemini.fiveHour.formattedCap).toBe('~CA$53.82');
             expect(parsedJson.summary.quotaPoolCaps.gemini.disclaimer).toBe(QUOTA_CAP_DISCLAIMER_EN);
@@ -947,7 +923,7 @@ describe('[webview-quota-cap-v1184] Panels, HUD, Settings, Exports & Client Inte
                 resetPools: [{
                     pool: 'gemini',
                     resetTime: RESET_5H,
-                    modelLabels: ['Gemini 4 Neon'],
+                    modelLabels: ['Gemini 4 Neon'], modelIds: ['MODEL_PLACEHOLDER_M535'],
                     hasUsage: true,
                     remainingPercent: 90,
                 }],

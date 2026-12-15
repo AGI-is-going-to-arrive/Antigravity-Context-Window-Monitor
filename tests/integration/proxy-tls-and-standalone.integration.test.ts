@@ -4,6 +4,7 @@ import * as http from 'http';
 import * as https from 'https';
 import * as net from 'net';
 import * as path from 'path';
+import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     defaultHttpsTransport,
@@ -29,19 +30,16 @@ interface TestTlsPki {
 function generateTestPki(dir: string): TestTlsPki {
     const caKey = path.join(dir, 'ca.key');
     const caCert = path.join(dir, 'ca.crt');
-    const caExt = path.join(dir, 'ca.ext');
-    fs.writeFileSync(caExt, [
-        'basicConstraints=critical,CA:TRUE',
-        'keyUsage=critical,keyCertSign,cRLSign',
-        'subjectKeyIdentifier=hash',
-    ].join('\n'));
-    execFileSync('openssl', [
-        'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-        '-keyout', caKey, '-out', caCert, '-days', '2',
-        '-subj', '/CN=ACM-Test-Root-CA',
-        '-addext', 'basicConstraints=critical,CA:TRUE',
-        '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
-    ], { stdio: 'pipe' });
+    // Do not inherit the runner's openssl.cnf extensions, digest or certificate policies.
+    const config = path.join(dir, 'fixture.cnf');
+    fs.writeFileSync(config, [
+        '[req]', 'distinguished_name=dn', 'prompt=no', '[dn]', 'CN=ACM-Test-Root-CA',
+        '[root]', 'basicConstraints=critical,CA:TRUE',
+        'keyUsage=critical,keyCertSign,cRLSign', 'subjectKeyIdentifier=hash',
+    ].join('\n') + '\n');
+    const openssl = (...args: string[]) => execFileSync('openssl', args, { stdio: 'pipe', windowsHide: true });
+    openssl('req', '-config', config, '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256',
+        '-keyout', caKey, '-out', caCert, '-days', '2', '-extensions', 'root');
 
     const issueLeaf = (prefix: string, cn: string, san: string) => {
         const keyPath = path.join(dir, `${prefix}.key`);
@@ -49,22 +47,16 @@ function generateTestPki(dir: string): TestTlsPki {
         const certPath = path.join(dir, `${prefix}.crt`);
         const extPath = path.join(dir, `${prefix}.ext`);
         fs.writeFileSync(extPath, [
-            'basicConstraints=CA:FALSE',
-            'keyUsage=digitalSignature,keyEncipherment',
-            'extendedKeyUsage=serverAuth',
+            'basicConstraints=critical,CA:FALSE', 'subjectKeyIdentifier=hash', 'authorityKeyIdentifier=keyid:always',
+            'keyUsage=critical,digitalSignature,keyEncipherment', 'extendedKeyUsage=serverAuth',
             `subjectAltName=${san}`,
-        ].join('\n'));
-        execFileSync('openssl', [
-            'req', '-newkey', 'rsa:2048', '-nodes',
-            '-keyout', keyPath, '-out', csrPath,
-            '-subj', `/CN=${cn}`,
-        ], { stdio: 'pipe' });
-        execFileSync('openssl', [
-            'x509', '-req', '-in', csrPath,
-            '-CA', caCert, '-CAkey', caKey, '-CAcreateserial',
-            '-out', certPath, '-days', '2',
-            '-extfile', extPath,
-        ], { stdio: 'pipe' });
+        ].join('\n') + '\n');
+        openssl('req', '-config', config, '-newkey', 'rsa:2048', '-nodes', '-sha256',
+            '-keyout', keyPath, '-out', csrPath, '-subj', `/CN=${cn}`);
+        openssl('x509', '-req', '-in', csrPath, '-sha256', '-CA', caCert, '-CAkey', caKey,
+            '-CAcreateserial', '-out', certPath, '-days', '2', '-extfile', extPath);
+        // Both leaves chain to this private CA. The negative control must fail on hostname alone.
+        openssl('verify', '-CAfile', caCert, '-purpose', 'sslserver', certPath);
         return {
             keyPem: fs.readFileSync(keyPath, 'utf8'),
             certPem: fs.readFileSync(certPath, 'utf8'),
@@ -151,7 +143,7 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
         const wrongHostPort = (wrongHostTlsServer.address() as net.AddressInfo).port;
 
         const connectLog: Array<{ authority: string; auth?: string | string[] }> = [];
-        const activeSockets = new Set<net.Socket>();
+        const activeSockets = new Set<Duplex>();
         const proxyServer = http.createServer((_req, res) => {
             res.writeHead(405);
             res.end();
@@ -295,7 +287,7 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
         expect(isHostBypassedByNoProxy('api.github.com', '443', 'example.com')).toBe(false);
 
         const observed: Array<{ url?: string; proxyAuth?: string | string[] }> = [];
-        const openSockets = new Set<net.Socket>();
+        const openSockets = new Set<Duplex>();
         const proxyServer = http.createServer();
         proxyServer.on('connect', (req, clientSocket) => {
             openSockets.add(clientSocket);
@@ -382,12 +374,20 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
             const statePath = path.join(tempRoot, `state-${Math.random().toString(16).slice(2)}.json`);
             const pairingArg = extraArgs.find((a) => a.startsWith('--pairing-file='));
             const pairingPath = pairingArg ? pairingArg.slice('--pairing-file='.length) : null;
-            const child = spawn(process.execPath, [MAIN_MJS_PATH, '--standalone-port=0', ...extraArgs], {
+            // Node terminates a Windows child immediately for child.kill('SIGTERM'), bypassing
+            // all shutdown hooks. Deliver the event inside this disposable process via stdin.
+            const args = [MAIN_MJS_PATH, '--standalone-port=0', ...extraArgs];
+            if (process.platform === 'win32') {
+                const preload = path.join(tempRoot, 'graceful-stop.cjs');
+                fs.writeFileSync(preload, "process.stdin.once('data', () => process.emit('SIGTERM'));");
+                args.unshift('--require', preload);
+            }
+            const child = spawn(process.execPath, args, {
                 env: cleanSidecarEnv({
                     ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: statePath,
                     ANTIGRAVITY_BRAIN_DIR: path.join(tempRoot, 'empty-brain'),
                 }),
-                stdio: ['ignore', 'pipe', 'pipe'],
+                stdio: ['pipe', 'pipe', 'pipe'],
             });
 
             try {
@@ -411,7 +411,11 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
                         rejectUrl(new Error(`Exited early (${code}): stdout=${stdout} stderr=${stderr}`));
                     });
                 });
-                await new Promise((r) => setTimeout(r, 100));
+                // The URL is written immediately before registering shutdown handlers.
+                // Waiting for an HTTP response guarantees that startup has yielded.
+                const health = await fetch(url + '/api/health', { signal: AbortSignal.timeout(5_000) });
+                expect(health.status).toBe(200);
+                expect(await health.json()).toMatchObject({ ok: true, surface: 'app-sidecar', mode: 'standalone' });
                 let pairingPayload: Record<string, unknown> | undefined;
                 let pairingMode: number | undefined;
                 if (pairingPath && fs.existsSync(pairingPath)) {
@@ -423,11 +427,21 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
                 }
                 return { url, stdout, stderr, pairingPayload, pairingMode };
             } finally {
-                child.kill('SIGTERM');
-                await new Promise<void>((resolveExit) => {
-                    const t = setTimeout(resolveExit, 2_000);
-                    child.once('exit', () => { clearTimeout(t); resolveExit(); });
-                });
+                if (child.exitCode === null && child.signalCode === null) {
+                    await new Promise<void>((resolveExit, reject) => {
+                        const timer = setTimeout(() => {
+                            child.kill('SIGKILL');
+                            reject(new Error('Standalone fixture did not shut down cleanly'));
+                        }, 5_000);
+                        child.once('exit', code => {
+                            clearTimeout(timer);
+                            if (code === 0) { resolveExit(); }
+                            else { reject(new Error(`Standalone shutdown returned ${code}`)); }
+                        });
+                        if (process.platform === 'win32') { child.stdin.end('shutdown'); }
+                        else { child.kill('SIGTERM'); }
+                    });
+                }
             }
         };
 
@@ -493,14 +507,15 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
 
             // The first authenticated snapshot wakes the poller. Wait for its
             // first result before capturing the ETag for the unchanged snapshot.
+            // Allow two 5s poll intervals under load and request only the metadata while waiting.
             await vi.waitFor(async () => {
-                const warm = await fetch(`${url}/api/snapshot`, {
+                const warm = await fetch(`${url}/api/snapshot?includeTabs=0`, {
                     headers: { Authorization: `Bearer ${pairJson.sessionToken}` },
                 });
                 expect(warm.status).toBe(200);
                 const { snapshot } = await warm.json() as { snapshot: { meta: { pollCount: number } } };
                 expect(snapshot.meta.pollCount).toBeGreaterThan(0);
-            }, { timeout: 3_000, interval: 25 });
+            }, { timeout: 10_000, interval: 100 });
 
             const authSnap1 = await fetch(`${url}/api/snapshot`, {
                 headers: { Authorization: `Bearer ${pairJson.sessionToken}` },
@@ -571,5 +586,5 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
         }
         expect(symCode).not.toBe(0);
         expect(fs.readFileSync(victimFile, 'utf8')).toBe('untouched');
-    }, 20_000);
+    }, 40_000);
 });

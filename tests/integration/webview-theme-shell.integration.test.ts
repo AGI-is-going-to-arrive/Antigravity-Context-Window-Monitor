@@ -1,8 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { chrome, renderOffline } from '../helpers/offline-chromium';
 import { describe, expect, it } from 'vitest';
 import { getThemeAdapterStyles } from '../../src/app/theme-adapter';
 import {
@@ -12,14 +8,6 @@ import { paletteToCssVariablesMap, resolveThemeTokenPalette } from '../../src/we
 
 // Exercise Chromium's cascade, including media queries and custom-property cycles.
 // No host process, live account, client bundle execution or browser download.
-const chrome = [
-    process.env.ACM_GATE_CHROMIUM,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
-    ...[process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean)
-        .map(base => join(base!, 'Google/Chrome/Application/chrome.exe')),
-].find((path): path is string => Boolean(path && existsSync(path)));
 
 function fixture(): string {
     const pop = { base: 'pop', light: {}, dark: {} };
@@ -141,22 +129,7 @@ function fixture(): string {
 
 describe.skipIf(!chrome)('Shared dashboard styles in offline Chromium', () => {
     it.each([360, 1200])('keeps both host palettes, HUD and tab labels consistent at %ipx', width => {
-        const dir = mkdtempSync(join(tmpdir(), 'acm-theme-'));
-        try {
-            const path = join(dir, 'panel.html');
-            // Desktop Chrome can clamp --window-size to 500px. A frame guarantees
-            // that the narrow test really enters the 360px Webview breakpoint.
-            const srcdoc = fixture().replaceAll('&', '&amp;').replaceAll('"', '&quot;');
-            writeFileSync(path, `<!doctype html><body><iframe width="${width}" height="840" srcdoc="${srcdoc}"></iframe>`);
-            const html = execFileSync(chrome!, [
-                '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-                '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic',
-                '--user-data-dir=' + join(dir, 'profile'),
-                '--dump-dom', pathToFileURL(path).href,
-            ], { encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-            expect(html.match(/theme-check=(\d+:\[[^<]*\])\s*<\/body>/)?.[1], html.slice(-400)).toBe(width + ':[]');
-        } finally {
-            rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-        }
+        const html = renderOffline(fixture(), width, 840);
+        expect(html.match(/theme-check=(\d+:\[[^<]*\])\s*<\/body>/)?.[1], html.slice(-400)).toBe(width + ':[]');
     });
 });

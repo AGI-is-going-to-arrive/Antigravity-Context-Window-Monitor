@@ -31,6 +31,7 @@ import {
     resolveModelId,
 } from './models';
 import {
+    CascadeStatus,
     StepType,
     SYSTEM_PROMPT_OVERHEAD,
     USER_INPUT_OVERHEAD,
@@ -2258,7 +2259,7 @@ async function readChildImageWorkflow(ls: LSInfo, cascadeId: string, signal?: Ab
     const key = `${generation}:${ls.pid}:${ls.port}:${ls.useTls}:${ls.csrfToken}:${cascadeId}`;
     const cached = imageWorkflowCache.get(key);
     // Running/unknown children are re-read every poll even when their parent is idle.
-    if (cached && !cached.incomplete && cached.status === 'CASCADE_RUN_STATUS_IDLE'
+    if (cached && !cached.incomplete && cached.status === CascadeStatus.IDLE
         && Date.now() - cached.fetchedAt < IMAGE_IDLE_CACHE_MS) { return cached; }
     const pending = imageWorkflowPending.get(key);
     if (pending) { return pending; }

@@ -1,8 +1,10 @@
+import { windowsLauncherLink } from './helpers/factories';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { escapeFreedesktopExecArg } from '../src/core/cdp-launcher-core';
 import { APPROVED_GITHUB_REPO_SLUG } from '../src/core/release-security';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -301,8 +303,17 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         createFakeInstalledPlugin(source, '1.18.0');
         fs.mkdirSync(other);
         fs.writeFileSync(path.join(other, 'notes'), 'keep');
-        expect(() => mod.installPluginAtomic(source, other)).toThrow(/unrecognized plugin destination/);
-        expect(() => mod.runInstaller({ action: 'uninstall', target: other })).toThrow(/unrecognized plugin destination/);
+        const rejectForeign = () => {
+            expect(() => mod.installPluginAtomic(source, other)).toThrow(/unrecognized plugin destination/);
+            expect(() => mod.runInstaller({ action: 'uninstall', target: other })).toThrow(/unrecognized plugin destination/);
+        };
+        rejectForeign();
+        fs.writeFileSync(path.join(other, 'plugin.json'), JSON.stringify({ name: 'antigravity-context-monitor' }));
+        rejectForeign();
+        fs.copyFileSync(path.join(source, 'plugin.json'), path.join(other, 'plugin.json'));
+        rejectForeign();
+        fs.symlinkSync(path.join(source, 'sidecars'), path.join(other, 'sidecars'), 'junction');
+        rejectForeign();
         expect(fs.readFileSync(path.join(other, 'notes'), 'utf8')).toBe('keep');
         createFakeInstalledPlugin(target, '1.17.11');
         let backup = '';
@@ -316,6 +327,27 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         })).toThrow(/rollback failed.*Target .*present.*Backup .*present/i);
         expect(JSON.parse(fs.readFileSync(path.join(backup, 'plugin.json'), 'utf8')).version).toBe('1.17.11');
         expect(fs.readFileSync(path.join(target, 'external'), 'utf8')).toBe('keep');
+    });
+
+    it('rejects overlapping source and install trees before staging or delegating, including directory aliases', async () => {
+        const mod = await loadInstaller();
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-nested-'));
+        tmpDirs.push(home);
+        const env = installerFixtureEnv(home);
+        const target = mod.getDefaultTargetDir(env);
+        const source = path.join(target, 'local-build');
+        const alias = path.join(home, 'linked-source');
+        createFakeInstalledPlugin(target, '1.18.5');
+        createFakeInstalledPlugin(source, '2.0.0');
+        fs.symlinkSync(source, alias, 'junction');
+        for (const input of [source, target, alias]) {
+            expect(() => mod.installPluginAtomic(input, target)).toThrow(/separate directories/);
+            expect(() => mod.runInstaller({ action: 'upgrade', source: input, env, useCli: true })).toThrow(/separate directories/);
+        }
+        expect(() => mod.installPluginAtomic(source, path.join(alias, 'created', 'nested'))).toThrow(/separate directories/);
+        expect(fs.existsSync(path.join(source, 'created'))).toBe(false);
+        expect(JSON.parse(fs.readFileSync(path.join(source, 'plugin.json'), 'utf8')).version).toBe('2.0.0');
+        expect(JSON.parse(fs.readFileSync(path.join(target, 'plugin.json'), 'utf8')).version).toBe('1.18.5');
     });
 
     it('validates staging before replacement and rolls back only the failed first-install generation', async () => {
@@ -406,6 +438,67 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(swap).toEqual({ previousVersion: '1.17.5', replaced: true });
         expect(JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')).version).toBe('1.17.6');
         expect(fs.readdirSync(path.dirname(targetDir))).toEqual(['antigravity-context-monitor']);
+    });
+
+    it('checks every restored v1.17.11 file after a locked swap without relaxing incoming package validation', async () => {
+        const mod = await loadInstaller();
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-old-layout-'));
+        tmpDirs.push(root);
+        const target = path.join(root, 'installed');
+        const source = path.join(root, 'new');
+        createFakeInstalledPlugin(target, '1.17.11');
+        createFakeInstalledPlugin(source, '2.0.0');
+        const runtime = path.join(target, 'sidecars/context_monitor/runtime');
+        fs.unlinkSync(path.join(runtime, 'out/app/sidecar-bundle.js'));
+        fs.writeFileSync(path.join(runtime, 'out/webview-document.js'), 'legacy renderer');
+        fs.writeFileSync(path.join(runtime, 'package.json'), JSON.stringify({
+            name: 'antigravity-context-monitor-app-runtime', private: true, version: '1.17.11',
+        }));
+        expect(() => mod.installPluginAtomic(target, path.join(root, 'fresh'))).toThrow(/missing .*sidecar-bundle/);
+        for (const corrupt of [false, true]) {
+            let backup = '';
+            const update = () => mod.installPluginAtomic(source, target, {
+                renameDir: () => { throw Object.assign(new Error('locked'), { code: 'EBUSY' }); },
+                onBeforeSwap({ backupDir, stagingDir }: { backupDir: string; stagingDir: string }) {
+                    backup = backupDir;
+                    fs.unlinkSync(path.join(stagingDir, 'sidecars/context_monitor/runtime/out/app/sidecar-runtime.js'));
+                },
+                rollbackRenameFile(from: string, to: string) {
+                    fs.renameSync(from, to);
+                    if (corrupt && to.endsWith('main.mjs')) { fs.appendFileSync(to, 'broken'); }
+                },
+            });
+            expect(update).toThrow(corrupt ? /Restored files differ/ : /missing .*sidecar-runtime/);
+            expect(fs.existsSync(backup)).toBe(corrupt);
+            expect(fs.readFileSync(path.join(corrupt ? backup : target, 'sidecars/context_monitor/main.mjs'), 'utf8'))
+                .toBe('console.log("ok");\n');
+        }
+    });
+
+    it('leaves a replacement directory untouched when a locked target changes during staging', async () => {
+        const mod = await loadInstaller();
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-locked-target-'));
+        tmpDirs.push(root);
+        const source = path.join(root, 'source');
+        const target = path.join(root, 'installed');
+        const original = path.join(root, 'displaced');
+        createFakeInstalledPlugin(source, '2.0.0');
+        createFakeInstalledPlugin(target, '1.18.5');
+        let backup = '';
+        expect(() => mod.installPluginAtomic(source, target, {
+            renameDir: () => { throw Object.assign(new Error('locked'), { code: 'EBUSY' }); },
+            onBeforeSwap: ({ backupDir }: { backupDir: string }) => {
+                backup = backupDir;
+                fs.renameSync(target, original);
+                fs.mkdirSync(target);
+                fs.writeFileSync(path.join(target, 'foreign.txt'), 'keep');
+            },
+        })).toThrow(/plugin destination changed/i);
+        expect(fs.readdirSync(target)).toEqual(['foreign.txt']);
+        expect(fs.readFileSync(path.join(target, 'foreign.txt'), 'utf8')).toBe('keep');
+        for (const dir of [original, backup]) {
+            expect(JSON.parse(fs.readFileSync(path.join(dir, 'plugin.json'), 'utf8')).version).toBe('1.18.5');
+        }
     });
 
     it('Issue #79: installPluginAtomic falls back to transactional in-place swap & rollback under Windows EBUSY directory locks', async () => {
@@ -875,7 +968,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             execFileSync('sh', ['-n', linuxWrapperPath], { stdio: 'pipe' });
         }
         const linuxDesktopText = fs.readFileSync(linuxSetup.launcherPath, 'utf8');
-        expect(linuxDesktopText).toContain(`Exec="${linuxWrapperPath}" %U`);
+        expect(linuxDesktopText).toContain(`Exec=${escapeFreedesktopExecArg(linuxWrapperPath)} %U`);
         const linuxRemove = await mod.runInstallerAsync({
             action: 'remove-cdp-launcher',
             platform: 'linux',
@@ -955,7 +1048,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         const installer = await loadInstaller();
         const coreLauncherMod = await import('../src/core/cdp-launcher-core');
         const launcherMod = await import('../src/app/cdp-launcher');
-        const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-parity-'));
+        const tmpBase = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'acm-parity-')));
         tmpDirs.push(tmpBase);
 
         // 1. Exact single-source parity with src/core/cdp-launcher-core.ts AND parity with src/app/cdp-launcher.ts
@@ -1016,7 +1109,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         const winRoaming = path.join(winHome, 'AppData', 'Roaming');
         const legacyCmd = path.join(winLocal, 'AntigravityContextMonitor', 'launch-antigravity-cdp.cmd');
         fs.mkdirSync(path.dirname(legacyCmd), { recursive: true });
-        fs.writeFileSync(legacyCmd, '@echo off\r\n', 'utf8');
+        fs.writeFileSync(legacyCmd, '@echo off\r\nrem Antigravity Context Monitor\r\n', 'utf8');
 
         const winEnv = { USERPROFILE: winHome, LOCALAPPDATA: winLocal, APPDATA: winRoaming };
         const winRunner = (_file: string, args: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
@@ -1027,7 +1120,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             for (const p of [opts?.env?.ACM_LNK_DESKTOP, opts?.env?.ACM_LNK_STARTMENU]) {
                 if (p) {
                     fs.mkdirSync(path.dirname(p), { recursive: true });
-                    fs.writeFileSync(p, 'lnk', 'utf8');
+                    fs.writeFileSync(p, windowsLauncherLink(opts?.env?.ACM_TARGET_EXE));
                 }
             }
             return '';
@@ -1043,6 +1136,9 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(winSetup.launcherPath).toBe(path.join(winOneDriveDesktop, 'Antigravity (CDP).lnk'));
         expect(fs.existsSync(legacyCmd)).toBe(false);
 
+        const customScript = '@echo off\r\necho Custom local launcher\r\n';
+        fs.mkdirSync(path.dirname(legacyCmd), { recursive: true });
+        fs.writeFileSync(legacyCmd, customScript);
         const winRemove = installer.removeCdpLauncher({
             platform: 'win32',
             homeDir: winHome,
@@ -1051,6 +1147,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         });
         expect(winRemove.removed).toBe(true);
         expect(winRemove.status.installed).toBe(false);
+        expect(fs.readFileSync(legacyCmd, 'utf8')).toBe(customScript);
 
         // 4. Linux SVG icon badge + update-desktop-database on setup & remove
         const linuxHome = path.join(tmpBase, 'linux-home');

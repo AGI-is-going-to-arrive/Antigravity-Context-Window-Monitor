@@ -374,7 +374,7 @@ export async function resolveWindowsDesktopDirAsync(opts: CdpLauncherOptions = {
  * Force an asynchronous refresh of the cached Windows Desktop folder path.
  */
 export async function refreshWindowsDesktopDirCache(opts: CdpLauncherOptions = {}): Promise<string> {
-    const homeDir = resolveLauncherHomeDir(opts, 'win32');
+    const homeDir = normalizeWindows83Path(resolveLauncherHomeDir(opts, 'win32'), { platform: 'win32', realpathNativeFn: opts.realpathNativeFn });
     windowsDesktopDirCache.delete(desktopCacheKey(homeDir));
     return resolveWindowsDesktopDirAsync(opts);
 }
@@ -390,7 +390,7 @@ export function getCachedWindowsDesktopDir(opts: CdpLauncherOptions = {}): strin
         return opts.desktopDir.trim();
     }
     const env = opts.env ?? process.env;
-    const homeDir = resolveLauncherHomeDir(opts, 'win32');
+    const homeDir = normalizeWindows83Path(resolveLauncherHomeDir(opts, 'win32'), { platform: 'win32', realpathNativeFn: opts.realpathNativeFn });
     const key = desktopCacheKey(homeDir);
     const nowFn = opts.now ?? (() => Date.now());
 
@@ -756,6 +756,8 @@ export const WINDOWS_SHORTCUT_PS_SCRIPT = [
     '  $sc.Description = "Launch Antigravity with CDP remote debugging enabled (zero-patch)"',
     '  if ($iconLoc) { $sc.IconLocation = $iconLoc }',
     '  $sc.Save()',
+    '  $saved = $ws.CreateShortcut($lnkPath)',
+    '  if ($saved.TargetPath -ine $env:ACM_TARGET_EXE -or $saved.Arguments -ne $sc.Arguments) { throw "Invalid shortcut target or arguments" }',
     '}',
 ].join('\n');
 
@@ -860,7 +862,7 @@ function findLinuxOriginalIcon(
     xdgDataHome?: string,
 ): { mimeType: 'image/png' | 'image/svg+xml'; base64: string } | undefined {
     const candidates: string[] = [];
-    if (targetAppPath && targetAppPath.includes('/')) {
+    if (targetAppPath && path.isAbsolute(targetAppPath)) {
         const binDir = path.dirname(targetAppPath);
         candidates.push(
             path.join(binDir, 'antigravity.png'),
@@ -911,6 +913,7 @@ function writeLinuxBadgedIcon(
     xdgDataHome?: string,
 ): boolean {
     try {
+        if (!managedLauncherPath(iconPath)) { return false; }
         fs.mkdirSync(path.dirname(iconPath), { recursive: true });
         const embedded = findLinuxOriginalIcon(homeDir, targetAppPath, xdgDataHome);
         fs.writeFileSync(iconPath, buildLinuxBadgedSvg(embedded), 'utf8');
@@ -1012,7 +1015,7 @@ function writeMacOsBundleAt(appDir: string, targetAppPath: string, opts: CdpLaun
     }
 }
 
-function resolveEffectiveLauncherOpts(opts: CdpLauncherOptions): {
+export function resolveEffectiveLauncherOpts(opts: CdpLauncherOptions): {
     effectiveOpts: CdpLauncherOptions;
     resolved: ResolvedCdpLauncherPaths;
 } {
@@ -1057,6 +1060,39 @@ function buildLauncherFailureResult(
     };
 }
 
+/** Redirected Desktop or Applications folders can have two names for the same object. */
+function distinctLauncherFiles(a: string, b: string): boolean {
+    try {
+        if (fs.realpathSync.native(a) === fs.realpathSync.native(b)) { return false; }
+        const left = fs.statSync(a, { bigint: true });
+        const right = fs.statSync(b, { bigint: true });
+        return left.ino !== 0n && right.ino !== 0n && (left.dev !== right.dev || left.ino !== right.ino);
+    } catch {
+        return false;
+    }
+}
+
+// Refuse to follow an existing link or overwrite a user's same-named file.
+function managedLauncherPath(file: string, paths?: ResolvedCdpLauncherPaths): boolean {
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!st) { return true; }
+    if (!st.isFile() || st.nlink > 1 || st.size > MAX_EMBEDDED_ICON_BYTES * 2) { return false; }
+    if (file.endsWith('.lnk')) { return verifyWindowsShortcutFile(file, undefined, undefined, { legacyCmd: paths?.winCmdPath }); }
+    if (file.endsWith('.cmd')) { return isOwnedWindowsLegacyLauncherCmd(file); }
+    const data = fs.readFileSync(file);
+    if (file.endsWith('.ico')) {
+        // The generated single PNG-in-ICO must also be referenced by an ACM shortcut.
+        return data.length > 30 && data.subarray(0, 6).equals(Buffer.from([0, 0, 1, 0, 1, 0]))
+            && data.readUInt32LE(18) === 22 && data.readUInt32LE(14) === data.length - 22
+            && data.subarray(22, 30).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+            && [paths?.winDesktopLnkPath, paths?.winFallbackDesktopLnkPath, paths?.winStartMenuLnkPath]
+                .some(link => verifyWindowsShortcutFile(link, undefined, undefined, { icon: file }));
+    }
+    if (file.endsWith('.svg')) { return data.includes('>CDP</text>') && data.includes('<svg'); }
+    if (file.endsWith('.desktop')) { return data.includes(`Name=${CDP_LAUNCHER_DISPLAY_NAME}`) && data.includes('antigravity-cdp'); }
+    return data.includes('DEFAULT_BIN=') && data.includes('--remote-debugging-port=0');
+}
+
 export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherActionResult {
     const { effectiveOpts, resolved } = resolveEffectiveLauncherOpts(opts);
     if (!resolved.supported) {
@@ -1064,6 +1100,10 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
     }
 
     try {
+        for (const file of [resolved.winDesktopLnkPath, resolved.winStartMenuLnkPath,
+            resolved.linuxWrapperPath, resolved.linuxDesktopEntryPath]) {
+            if (file && !managedLauncherPath(file, resolved)) { throw new Error(`Refusing to overwrite unrecognized file: ${file}`); }
+        }
         if (resolved.platform === 'darwin' && resolved.macPreferredAppDir) {
             const primaryDir = resolved.macPreferredAppDir;
             const fallbackDir = resolved.macUserAppDir ?? primaryDir;
@@ -1084,11 +1124,10 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
 
             // Auto-remove stale `Antigravity (CDP).app` in the alternate candidate dir ONLY
             // after verifying it is not a symlink and matches our exact CFBundleIdentifier.
-            const createdNorm = normalizePosixComparable(createdDir);
+            if (!isMacAppBundleInstalled(createdDir)) { throw new Error('Created launcher is incomplete'); }
             for (const candidate of resolved.macCandidateAppDirs ?? []) {
                 if (
-                    normalizePosixComparable(candidate) !== createdNorm
-                    && isOwnedMacCdpBundle(candidate)
+                    isOwnedMacCdpBundle(candidate) && distinctLauncherFiles(candidate, createdDir)
                 ) {
                     try {
                         fs.rmSync(candidate, { recursive: true, force: true });
@@ -1099,6 +1138,7 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
             }
 
             const status = inspectCdpLauncher({ ...effectiveOpts, preferredMacAppDir: createdDir });
+            if (!status.installed || !isMacAppBundleInstalled(createdDir)) { throw new Error('Created launcher is missing'); }
             return {
                 ok: true,
                 status,
@@ -1137,7 +1177,8 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
                 ACM_LNK_STARTMENU: stagedStartMenuLnk,
                 ACM_TARGET_EXE: targetExe,
                 ACM_WORKDIR: dirnameTargetPath('win32', targetExe),
-                ACM_BADGE_ICON_PATH: resolved.winIconPath || '',
+                ACM_BADGE_ICON_PATH: resolved.winIconPath && managedLauncherPath(resolved.winIconPath, resolved)
+                    ? resolved.winIconPath : '',
             };
 
             // Transactional `.lnk` staging (XP-10): create & validate both `.lnk` files first;
@@ -1160,33 +1201,39 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
 
                 fs.mkdirSync(path.dirname(resolved.winDesktopLnkPath), { recursive: true });
                 fs.mkdirSync(path.dirname(resolved.winStartMenuLnkPath), { recursive: true });
-                fs.renameSync(stagedDesktopLnk, resolved.winDesktopLnkPath);
-                fs.renameSync(stagedStartMenuLnk, resolved.winStartMenuLnkPath);
+                // Windows can lock the second destination after staging. Keep the previous
+                // Desktop link until both renames succeed and never roll back a replacement.
+                const desktop = resolved.winDesktopLnkPath;
+                const backup = stagedDesktopLnk + '.bak';
+                const staged = fs.lstatSync(stagedDesktopLnk, { bigint: true });
+                const hadDesktop = fs.existsSync(desktop);
+                if (hadDesktop) { fs.copyFileSync(desktop, backup, fs.constants.COPYFILE_EXCL); }
+                try {
+                    fs.renameSync(stagedDesktopLnk, desktop);
+                    fs.renameSync(stagedStartMenuLnk, resolved.winStartMenuLnkPath);
+                } catch (error) {
+                    const live = fs.lstatSync(desktop, { bigint: true, throwIfNoEntry: false });
+                    if (live && live.ino && live.ino === staged.ino && live.dev === staged.dev) {
+                        if (hadDesktop) { fs.renameSync(backup, desktop); }
+                        else { fs.unlinkSync(desktop); }
+                    } else if (hadDesktop && fs.existsSync(stagedDesktopLnk)) {
+                        fs.unlinkSync(backup);
+                    }
+                    throw error;
+                }
+                if (hadDesktop) {
+                    try { fs.unlinkSync(backup); } catch { /* keep the prior link if still locked */ }
+                }
             } catch (stageErr) {
                 cleanupStagedLnks();
                 throw stageErr;
             }
 
-            // Clean up legacy `.cmd` wrapper ONLY after both `.lnk` files are verified & committed,
-            // and ONLY if the `.cmd` file carries our ACM launcher target fingerprint (XP-10)!
-            if (
-                resolved.winCmdPath
-                && fs.existsSync(resolved.winCmdPath)
-                && isOwnedWindowsLegacyLauncherCmd(resolved.winCmdPath)
-            ) {
-                try {
-                    fs.rmSync(resolved.winCmdPath, { force: true });
-                } catch {
-                    // Best-effort legacy cleanup
-                }
-            }
-
             // Clean up stale fallback Desktop `.lnk` if OneDrive redirected Desktop succeeded
             if (
                 resolved.winFallbackDesktopLnkPath
-                && resolved.winFallbackDesktopLnkPath.toLowerCase() !== resolved.winDesktopLnkPath.toLowerCase()
-                && fs.existsSync(resolved.winDesktopLnkPath)
-                && fs.existsSync(resolved.winFallbackDesktopLnkPath)
+                && distinctLauncherFiles(resolved.winFallbackDesktopLnkPath, resolved.winDesktopLnkPath)
+                && managedLauncherPath(resolved.winFallbackDesktopLnkPath, resolved)
             ) {
                 try {
                     fs.rmSync(resolved.winFallbackDesktopLnkPath, { force: true });
@@ -1195,6 +1242,13 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
                 }
             }
 
+            if (!verifyWindowsShortcutFile(resolved.winDesktopLnkPath, targetExe)
+                || !verifyWindowsShortcutFile(resolved.winStartMenuLnkPath, targetExe)) {
+                throw new Error('Missing or invalid installed Windows shortcut');
+            }
+            if (resolved.winCmdPath && isOwnedWindowsLegacyLauncherCmd(resolved.winCmdPath)) {
+                try { fs.rmSync(resolved.winCmdPath, { force: true }); } catch { /* locked legacy file */ }
+            }
             // If plugin data dir is empty (e.g. legacy .cmd removed and .ico fell back), tidy it up
             cleanupEmptyDir(resolved.winCmdPath);
 
@@ -1278,6 +1332,7 @@ export function createCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
             runLinuxUpdateDesktopDatabase(applicationsDir, effectiveOpts);
 
             const status = inspectCdpLauncher(effectiveOpts);
+            if (!status.installed) { throw new Error('Created launcher is missing'); }
             return {
                 ok: true,
                 status,
@@ -1657,7 +1712,7 @@ export function revealCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
     }
 }
 
-export function removeCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherActionResult {
+export function removeCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherActionResult & { removed?: boolean } {
     const { effectiveOpts, resolved } = resolveEffectiveLauncherOpts(opts);
     if (!resolved.supported) {
         return buildUnsupportedLauncherResult(inspectCdpLauncher(effectiveOpts), 'remove', '移除');
@@ -1667,6 +1722,7 @@ export function removeCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
         let removedAny = false;
         const removeIfPresent = (target: string | undefined, recursive: boolean) => {
             if (!target || !fs.existsSync(target)) { return; }
+            if (!recursive && !managedLauncherPath(target, resolved)) { return; }
             fs.rmSync(target, { recursive, force: true });
             removedAny = true;
         };
@@ -1681,6 +1737,8 @@ export function removeCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
                 }
             }
         } else if (resolved.platform === 'win32') {
+            // Validate the icon against the installed links before removing them.
+            removeIfPresent(resolved.winIconPath, false);
             removeIfPresent(resolved.winDesktopLnkPath, false);
             if (
                 resolved.winFallbackDesktopLnkPath
@@ -1689,7 +1747,6 @@ export function removeCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
                 removeIfPresent(resolved.winFallbackDesktopLnkPath, false);
             }
             removeIfPresent(resolved.winStartMenuLnkPath, false);
-            removeIfPresent(resolved.winIconPath, false);
             removeIfPresent(resolved.winCmdPath, false);
             cleanupEmptyDir(resolved.winCmdPath);
         } else if (resolved.platform === 'linux') {
@@ -1713,6 +1770,7 @@ export function removeCdpLauncher(opts: CdpLauncherOptions = {}): CdpLauncherAct
         return {
             ok: true,
             status,
+            removed: removedAny,
             messageEn: removedAny
                 ? `Removed persistent CDP launcher (${resolved.launcherPath}).${linuxUnpinEn}`
                 : `Persistent CDP launcher was not installed (${resolved.launcherPath}).`,

@@ -303,7 +303,7 @@ describe('[agy-usage-cli] Cross-platform agy usage --json adapter & parseUserQuo
                 isExecutableFile: () => true,
                 timeoutMs: 500,
                 execFileImpl: (_f, _a, _o, cb) => {
-                    const err = Object.assign(new Error('Command timed out'), { killed: true, signal: 'SIGTERM' });
+                    const err = Object.assign(new Error('Command timed out'), { killed: true, signal: 'SIGTERM' as const });
                     cb(err, '', '');
                 },
             });

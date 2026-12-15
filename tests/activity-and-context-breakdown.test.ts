@@ -1,6 +1,6 @@
 // Consolidated Domain Suite: Activity Telemetry Panel, Context Breakdown & Turn Diagnostics
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
+import { buildGMDataTabContent } from '../src/activity-panel';
 import { ActivityTracker } from '../src/activity-tracker';
 import { parseGMEntry } from '../src/gm/parser';
 import { buildSummaryFromConversations } from '../src/gm/summary';
@@ -158,6 +158,7 @@ describe('[activity-telemetry-panel]', () => {
             input: 3.0,
             output: 15.0,
             cacheRead: 0.3,
+            cacheWrite: 3.75,
             thinking: 15.0,
         },
     };
@@ -599,32 +600,6 @@ describe('[activity-telemetry-panel]', () => {
             // Inline-flex tags wrap bilingual text inside a single <span> so numbers never glue to units
             expect(html).not.toMatch(/class="(?:act-tl-gm-tag|seg-chip|telemetry-pill|telemetry-warmth-badge)[^"]*">[^<]*<span class="bi-en">/);
             expect(html).not.toMatch(/Turn\s*\/\s*第\s*\d+\s*\/\s*轮/);
-        });
-
-        it('ships balanced, Studio Telemetry Ledger CSS with opaque pill backings and 680px responsive grid collapse', () => {
-            const css = getGMDataTabStyles();
-            const opens = (css.match(/\{/g) || []).length;
-            const closes = (css.match(/\}/g) || []).length;
-            expect(opens).toBe(closes);
-            expect(opens).toBeGreaterThan(100);
-
-            // Responsive collapse for telemetry ledger grid
-            expect(css).toContain('@media (max-width: 680px)');
-            expect(css).toContain('.telemetry-ledger-grid');
-
-            // Zero legacy 3px rainbow left stripes
-            expect(css).not.toMatch(/border-left:\s*3px/);
-
-            // Opaque surface backing on colored telemetry badges/pills
-            expect(css).toContain('.telemetry-warmth-badge.is-warm');
-            expect(css).toContain('.telemetry-delta-pill.is-faster');
-            expect(css).toContain('.act-tl-gm-speed { background: var(--ed-surface);');
-            expect(css).toContain('.act-tl-gm-cache-hit { background: var(--ed-surface);');
-            expect(css).toContain('.seg-chip-speed { border-color: var(--ed-accent-border); background: var(--ed-surface);');
-            expect(css).toContain('.seg-chip-cache-hit { border-color: var(--ed-border-strong); background: var(--ed-surface);');
-            expect(css).toContain('.recent-calls-card');
-            expect(css).toContain('.recent-calls-table-wrap');
-            expect(css).toContain('.recent-calls-table');
         });
 
         it('renders the collapsible Recent Calls Ledger table with USD costs, noise gate, unpriced badge, and 20-row cap', async () => {

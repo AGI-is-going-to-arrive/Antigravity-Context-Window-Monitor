@@ -1,0 +1,4 @@
+# Keep installer checksums, shebangs and cross-platform test reports reproducible.
+* text=auto eol=lf
+*.png binary
+*.webp binary

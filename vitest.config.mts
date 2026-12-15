@@ -6,6 +6,9 @@ const vscodeMockPath = fileURLToPath(new URL('./__mocks__/vscode.ts', import.met
 export default defineConfig({
     test: {
         name: 'unit',
+        allowOnly: false,
+        expect: { requireAssertions: true },
+        setupFiles: ['./tests/helpers/assertion-evidence.ts'],
         includeTaskLocation: true,
         include: ['tests/*.test.ts'],
         testTimeout: 20_000,

@@ -15,7 +15,7 @@
  *   - stdin pipe (`node - ... < acm-install.mjs` or `node --input-type=module - ...`)
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
     chmodSync,
@@ -33,7 +33,6 @@ import {
     rmSync,
     statSync,
     unlinkSync,
-    utimesSync,
     writeFileSync,
     type Stats,
 } from 'node:fs';
@@ -41,7 +40,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import * as net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import * as tls from 'node:tls';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -55,25 +54,33 @@ import {
     MACOS_CDP_LAUNCHER_BUNDLE_ID,
     MACOS_SYSTEM_APPLICATIONS_DIR,
     WINDOWS_DESKTOP_PS_SCRIPT,
-    assertSafeMacOsBundleWriteTarget,
     buildLinuxBadgedSvg,
     buildLinuxDesktopEntry,
     buildLinuxLauncherScript,
     buildMacOsInfoPlist,
     buildMacOsLauncherScript,
-    defaultCommandExists,
-    dirnameTargetPath,
-    getFastWindowsDesktopFallback,
     getSafeCdpLaunchCommand,
-    isMacAppBundleInstalled,
     isOwnedMacCdpBundle,
-    joinTargetPath,
-    normalizePosixComparable,
     readMacBundleIdentifier,
-    resolveCoreCdpLauncherPaths,
     resolveLinuxXdgConfigHome,
-    type CoreResolvedLauncherPaths,
 } from '../core/cdp-launcher-core';
+import {
+    createCdpLauncher,
+    inspectCdpLauncher as inspectLauncher,
+    removeCdpLauncher as removeLauncher,
+    resolveEffectiveLauncherOpts,
+    type CdpLauncherOptions,
+    type CdpLauncherStatus,
+} from '../app/cdp-launcher';
+export {
+    MACOS_ICON_BADGE_JXA,
+    WINDOWS_DESKTOP_CACHE_TTL_MS,
+    WINDOWS_SHORTCUT_PS_SCRIPT,
+    clearWindowsDesktopDirCache,
+    getCachedWindowsDesktopDir,
+    resolveCdpLauncherPaths,
+    resolveWindowsDesktopDirAsync,
+} from '../app/cdp-launcher';
 import {
     ALLOWED_RELEASE_HOSTS,
     APPROVED_GITHUB_REPO_SLUG,
@@ -142,8 +149,6 @@ export const buildMacOsLauncherPlist = buildMacOsInfoPlist;
 
 const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 const USER_AGENT = `Antigravity-Context-Monitor-Installer/${resolveRuntimeVersion({ fallbackVersion: FALLBACK_APP_VERSION })}`;
-const MAX_EMBEDDED_ICON_BYTES = 2 * 1024 * 1024;
-export const WINDOWS_DESKTOP_CACHE_TTL_MS = 60_000;
 
 // ─── Entrypoint & Checkout Detection (Downloaded-File & Stdin Safe) ──────────
 
@@ -239,16 +244,63 @@ function isOwnedPluginManifestFile(manifestPath: string): boolean {
     }
 }
 
-/** Only replace our own installation or a fresh, empty destination. */
+/** Check the installed layout shared by v1.17.5+ and v2. A checkout's app-plugin/
+ *  has the same manifest, but no installed runtime and must never be removed. */
+function isInstalledMonitor(dir: string): boolean {
+    const regular = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isFile() === true;
+    try {
+        const manifest = join(dir, 'plugin.json');
+        if (!regular(manifest)) { return false; }
+        const plugin = readJsonNoBom(manifest);
+        if (plugin.name !== PLUGIN_DIR_NAME || !parseSemver(plugin.version)) { return false; }
+        let current = dir;
+        for (const part of ['sidecars', 'context_monitor', 'runtime', 'out', 'app']) {
+            current = join(current, part);
+            if (!lstatSync(current, { throwIfNoEntry: false })?.isDirectory()) { return false; }
+        }
+        const sidecar = join(dir, 'sidecars', 'context_monitor');
+        const definition = join(sidecar, 'sidecar.json');
+        if (!regular(definition) || !regular(join(sidecar, 'main.mjs'))) { return false; }
+        const launch = readJsonNoBom(definition);
+        return launch.command === 'node' && Array.isArray(launch.args) && launch.args[0] === 'main.mjs'
+            && regular(join(current, 'sidecar-server.js')) && regular(join(current, 'sidecar-runtime.js'));
+    } catch {
+        return false;
+    }
+}
+
 function assertPluginTarget(targetDir: string, allowEmpty = false): void {
     const target = lstatSync(targetDir, { throwIfNoEntry: false });
     if (!target) { return; }
     if (target.isDirectory() && !target.isSymbolicLink()) {
-        const manifestPath = join(targetDir, 'plugin.json');
-        if (lstatSync(manifestPath, { throwIfNoEntry: false })?.isFile() && isOwnedPluginManifestFile(manifestPath)) { return; }
+        if (isInstalledMonitor(targetDir)) { return; }
         if (allowEmpty && readdirSync(targetDir).length === 0) { return; }
     }
     throw new Error(`Refusing to modify an unrecognized plugin destination: ${targetDir}`);
+}
+
+/** Resolve aliases without creating a missing install directory inside the source. */
+function physicalPath(dir: string): string {
+    const full = resolve(dir);
+    let ancestor = full;
+    while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
+        const parent = dirname(ancestor);
+        if (parent === ancestor) { throw new Error(`Cannot resolve plugin path: ${dir}`); }
+        ancestor = parent;
+    }
+    return join(realpathSync.native(ancestor), relative(ancestor, full));
+}
+
+function assertSeparatePluginPaths(source: string, target: string): void {
+    const contains = (base: string, other: string) => {
+        const rel = relative(base, other);
+        return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+    };
+    const from = physicalPath(source);
+    const to = physicalPath(target);
+    if (contains(from, to) || contains(to, from) || contains(source, target) || contains(target, source)) {
+        throw new Error('Source and plugin destination must be separate directories. Neither may contain the other.');
+    }
 }
 
 function isVerifiedRepoCheckout(candidateRoot: string): boolean {
@@ -445,23 +497,18 @@ export function parseInstallerArgs(argv: readonly string[]): ParsedInstallerArgs
             opts.noRemoteFallback = true;
         } else if (arg === '--help' || arg === '-h') {
             opts.help = true;
-        } else if (arg === '--local-dir') {
-            if (i + 1 >= argv.length) { throw new Error('Missing value for --local-dir.'); }
-            opts.localDir = resolve(argv[++i]);
+        } else if (arg === '--local-dir' || arg === '--source' || arg === '--target') {
+            const value = argv[++i];
+            if (!value?.trim() || value.startsWith('--')) { throw new Error(`Missing value for ${arg}.`); }
+            opts[arg === '--local-dir' ? 'localDir' : arg === '--source' ? 'source' : 'target'] = resolve(value);
         } else if (arg.startsWith('--local-dir=')) {
             const val = arg.slice('--local-dir='.length).trim();
             if (!val) { throw new Error('Missing value for --local-dir.'); }
             opts.localDir = resolve(val);
-        } else if (arg === '--source') {
-            if (i + 1 >= argv.length) { throw new Error('Missing value for --source.'); }
-            opts.source = resolve(argv[++i]);
         } else if (arg.startsWith('--source=')) {
             const val = arg.slice('--source='.length).trim();
             if (!val) { throw new Error('Missing value for --source.'); }
             opts.source = resolve(val);
-        } else if (arg === '--target') {
-            if (i + 1 >= argv.length) { throw new Error('Missing value for --target.'); }
-            opts.target = resolve(argv[++i]);
         } else if (arg.startsWith('--target=')) {
             const val = arg.slice('--target='.length).trim();
             if (!val) { throw new Error('Missing value for --target.'); }
@@ -943,10 +990,7 @@ function isStagingTempFilename(name: string): boolean {
 }
 
 function sleepSync(ms: number): void {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-        // bounded short retry backoff for Windows file locks
-    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 function renameWithRetry(
@@ -1142,9 +1186,35 @@ function swapDirectoryContentsTransactionallySync(
     pruneEmptyDirsSync(targetDir, targetDir, rmdirDirFn);
 }
 
+// Only for an existing install being restored. v1.17.5–11 predate both
+// sidecar-bundle.js and the runtime's bundled flag. Never use this for incoming packages.
+function legacyInstallDigest(dir: string, version: string | null): string | undefined {
+    if (!version || !/^1\.17\.(?:[5-9]|10|11)$/.test(version)) { return; }
+    const runtime = join(dir, 'sidecars', 'context_monitor', 'runtime');
+    const manifest = join(runtime, 'package.json');
+    if (!lstatSync(manifest, { throwIfNoEntry: false })?.isFile()
+        || !lstatSync(join(runtime, 'out', 'webview-document.js'), { throwIfNoEntry: false })?.isFile()
+        || existsSync(join(runtime, 'out', 'app', 'sidecar-bundle.js'))) { return; }
+    const meta = readJsonNoBom(manifest);
+    if (meta.name !== 'antigravity-context-monitor-app-runtime' || meta.version !== version
+        || meta.private !== true || meta.bundled !== undefined) { return; }
+    const files = listRelativeFilesSync(dir).sort();
+    if (files.length > MAX_ZIP_ENTRIES) { throw new Error('Too many files in legacy installation'); }
+    let bytes = 0;
+    const hashes = files.map(name => {
+        const file = join(dir, name);
+        const stat = lstatSync(file);
+        bytes += stat.size;
+        if (!stat.isFile() || bytes > MAX_EXTRACTED_BYTES) { throw new Error('Cannot verify legacy installation'); }
+        return [name, computeSha256Hex(readFileSync(file))];
+    });
+    return computeSha256Hex(Buffer.from(JSON.stringify(hashes)));
+}
+
 function rollbackTransactionalSwapSync(
     targetDir: string,
     backupDir: string,
+    verifyRestored: () => void,
     stamp: string,
     swapState: SyncTransactionalSwapState,
     rollbackRenameFileFn: (src: string, dest: string) => void = renameSync,
@@ -1213,16 +1283,14 @@ function rollbackTransactionalSwapSync(
     pruneEmptyDirsSync(targetDir, targetDir, rmdirDirFn);
 
     if (failedFiles.length === 0) {
-        if (existsSync(join(backupDir, 'plugin.json'))) {
-            try {
-                validateExtractedPluginBundle(targetDir);
-            } catch (err) {
-                return {
-                    ok: false,
-                    failedFiles: ['<bundle-validation>'],
-                    error: `Rollback validation failed (backup preserved): ${err instanceof Error ? err.message : String(err)}`,
-                };
-            }
+        try {
+            verifyRestored();
+        } catch (err) {
+            return {
+                ok: false,
+                failedFiles: ['<bundle-validation>'],
+                error: `Rollback validation failed (backup preserved): ${err instanceof Error ? err.message : String(err)}`,
+            };
         }
         try { rmSyncWithRetry(swapState.obsoleteDir, { recursive: true, force: true }, 4, rmPathFn); } catch { /* ignore */ }
         try { rmSyncWithRetry(backupDir, { recursive: true, force: true }, 4, rmPathFn); } catch { /* ignore */ }
@@ -1287,6 +1355,36 @@ function acquireExclusiveLockSync(
     }
 }
 
+function directoryGeneration(dir: string): string | null {
+    const stat = lstatSync(dir, { bigint: true });
+    return stat.isDirectory() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
+}
+
+/** Detach the complete package first. A locked Windows directory must stay usable on failure. */
+function removePluginDirectory(target: string): void {
+    const generation = directoryGeneration(target);
+    if (!generation) { throw new Error(`Cannot verify plugin directory identity: ${target}`); }
+    const retired = join(dirname(target), `.${basename(target)}.uninstall-${randomBytes(10).toString('hex')}`);
+    try {
+        renameWithRetry(target, retired);
+    } catch (error) {
+        if (!isRetryableFsLockError(error)) { throw error; }
+        throw new Error(`Plugin directory is locked or not writable: ${target}. Toggle the plugin Off in Customizations and retry --uninstall.`, { cause: error });
+    }
+    try {
+        if (directoryGeneration(retired) !== generation) { throw new Error('Plugin destination changed'); }
+        assertPluginTarget(retired);
+    } catch (error) {
+        if (!existsSync(target)) { renameWithRetry(retired, target); }
+        throw new Error(`Uninstall aborted. Replacement preserved at ${existsSync(retired) ? retired : target}.`, { cause: error });
+    }
+    try {
+        rmSyncWithRetry(retired, { recursive: true, force: true });
+    } catch (error) {
+        throw new Error(`Plugin detached. Could not finish removing files at ${retired}.`, { cause: error });
+    }
+}
+
 export function installPluginAtomic(
     sourceDir: string,
     targetDir: string,
@@ -1308,6 +1406,7 @@ export function installPluginAtomic(
         rmPath?: (targetPath: string, opts?: { recursive?: boolean; force?: boolean }) => void;
     } = {},
 ): { previousVersion: string | null; replaced: boolean } {
+    assertSeparatePluginPaths(sourceDir, targetDir);
     const parentDir = dirname(targetDir);
     mkdirSync(parentDir, { recursive: true });
 
@@ -1319,7 +1418,7 @@ export function installPluginAtomic(
             staleMs: options.lockStaleMs,
         });
 
-    const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const stamp = `${process.pid}-${Date.now()}-${randomBytes(10).toString('hex')}`;
     const stagingDir = join(parentDir, `.${basename(targetDir)}.staging-${stamp}`);
     const backupDir = join(parentDir, `.${basename(targetDir)}.bak-${stamp}`);
     const obsoleteDir = join(parentDir, `.${basename(targetDir)}.obsolete-${stamp}`);
@@ -1331,12 +1430,27 @@ export function installPluginAtomic(
     const rmPathFn = options.rmPath ?? rmSync;
 
     let previousVersion: string | null = null;
+    let previousLegacyDigest: string | undefined;
+    function verifyRestored(): void {
+        if (!previousVersion) { return; } // Previously empty directory.
+        if (previousLegacyDigest) {
+            if (legacyInstallDigest(targetDir, previousVersion) !== previousLegacyDigest) {
+                throw new Error('Restored files differ from the previous legacy installation');
+            }
+        } else {
+            validateExtractedPluginBundle(targetDir, { expectedVersion: previousVersion });
+        }
+    }
     let movedExistingToBackup = false;
     let copiedExistingToBackup = false;
+    let inPlaceSwapStarted = false;
+    let originalGeneration: string | null | undefined;
     let createdTargetGeneration: ReturnType<typeof directoryGeneration> | undefined;
-    function directoryGeneration(dir: string) {
-        const stat = lstatSync(dir, { bigint: true });
-        return stat.isDirectory() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
+    const targetGeneration = () => existsSync(targetDir) ? directoryGeneration(targetDir) : undefined;
+    function checkLock(): void {
+        if (lockHandle && readJsonNoBom(lockHandle.lockPath).nonce !== lockHandle.nonce) {
+            throw new Error('Lost plugin update lock before filesystem swap');
+        }
     }
     function targetIsCreatedGeneration(): boolean {
         return Boolean(createdTargetGeneration && directoryGeneration(targetDir) === createdTargetGeneration);
@@ -1349,6 +1463,7 @@ export function installPluginAtomic(
     };
     try {
         assertPluginTarget(targetDir, true);
+        originalGeneration = targetGeneration();
         if (existsSync(join(targetDir, 'plugin.json'))) {
             try {
                 previousVersion = String(readJsonNoBom(join(targetDir, 'plugin.json')).version || '').trim() || null;
@@ -1357,6 +1472,7 @@ export function installPluginAtomic(
             }
         }
 
+        previousLegacyDigest = legacyInstallDigest(targetDir, previousVersion);
         copyDirectoryRealFiles(sourceDir, stagingDir);
 
         if (options.needsRuntimeCopy) {
@@ -1402,7 +1518,10 @@ export function installPluginAtomic(
             writeFileSync(join(runtimeDir, 'package.json'), JSON.stringify(runtimePkg, null, 2) + '\n', 'utf8');
         }
 
-        validateExtractedPluginBundle(stagingDir, { expectedVersion: options.version });
+        const staged = validateExtractedPluginBundle(stagingDir, { expectedVersion: options.version });
+        checkLock();
+        if (targetGeneration() !== originalGeneration) { throw new Error('Plugin destination changed during staging'); }
+        assertPluginTarget(targetDir, true);
         if (existsSync(targetDir)) {
             try {
                 renameWithRetry(targetDir, backupDir, 4, renameDirFn);
@@ -1423,7 +1542,11 @@ export function installPluginAtomic(
             options.onBeforeSwap({ stagingDir, targetDir, backupDir });
         }
 
+        checkLock();
         if (copiedExistingToBackup) {
+            if (targetGeneration() !== originalGeneration) { throw new Error('Plugin destination changed during installation'); }
+            assertPluginTarget(targetDir, true);
+            inPlaceSwapStarted = true;
             swapDirectoryContentsTransactionallySync(
                 stagingDir,
                 targetDir,
@@ -1440,9 +1563,7 @@ export function installPluginAtomic(
         }
 
         // Verify required runtime entries & manifest parity BEFORE deleting backupDir/obsoleteDir.
-        validateExtractedPluginBundle(targetDir, {
-            ...(options.version ? { expectedVersion: options.version } : {}),
-        });
+        validateExtractedPluginBundle(targetDir, { expectedVersion: staged.version });
 
         const replaced = movedExistingToBackup || copiedExistingToBackup;
         if (replaced) {
@@ -1456,6 +1577,10 @@ export function installPluginAtomic(
         try { rmSyncWithRetry(stagingDir, { recursive: true, force: true }, 4, rmPathFn); } catch { /* ignore */ }
         if (movedExistingToBackup) {
             try {
+                if (directoryGeneration(backupDir) !== originalGeneration) { throw new Error('Backup identity changed'); }
+                if (previousVersion && readJsonNoBom(join(backupDir, 'plugin.json')).version !== previousVersion) {
+                    throw new Error('Backup version changed');
+                }
                 let targetRemoved = true;
                 if (existsSync(targetDir)) {
                     if (!targetIsCreatedGeneration()) {
@@ -1479,9 +1604,7 @@ export function installPluginAtomic(
                         obsoleteDir: rbObs,
                     };
                     swapDirectoryContentsTransactionallySync(backupDir, targetDir, rbObs, `rb-${stamp}`, rollbackRenameFileFn, rmdirDirFn, rbState);
-                    if (existsSync(join(backupDir, 'plugin.json'))) {
-                        validateExtractedPluginBundle(targetDir);
-                    }
+                    verifyRestored();
                     try { rmSyncWithRetry(rbObs, { recursive: true, force: true }, 4, rmPathFn); } catch { /* ignore */ }
                     try { rmSyncWithRetry(backupDir, { recursive: true, force: true }, 4, rmPathFn); } catch { /* ignore */ }
                 }
@@ -1489,9 +1612,16 @@ export function installPluginAtomic(
                 throw new Error(`Plugin swap failed and rollback failed. Target ${targetDir} is ${existsSync(targetDir) ? 'present' : 'missing'}. Backup ${backupDir} is ${existsSync(backupDir) ? 'present' : 'missing'}. ${String(rollbackErr)}`, { cause: err });
             }
         } else if (copiedExistingToBackup && existsSync(backupDir)) {
+            if (targetGeneration() !== originalGeneration) {
+                throw new Error(`Plugin destination changed. Replacement untouched. Backup preserved at ${backupDir}.`, { cause: err });
+            }
+            if (!inPlaceSwapStarted) {
+                throw new Error(`Plugin swap aborted before mutation. Backup preserved at ${backupDir}. ${String(err)}`, { cause: err });
+            }
             const rb = rollbackTransactionalSwapSync(
                 targetDir,
                 backupDir,
+                verifyRestored,
                 stamp,
                 swapState,
                 rollbackRenameFileFn,
@@ -1591,6 +1721,7 @@ function installViaAgyCli(
     platform: NodeJS.Platform = process.platform,
     agyBinOverride?: string | null,
 ): { agyBin: string; output: string } {
+    assertSeparatePluginPaths(stagedDir, getDefaultTargetDir(env, platform));
     const agyBin = agyBinOverride || findAgyBinary(env, platform);
     if (!agyBin) {
         throw new Error('`--use-cli` requested, but `agy` CLI was not found on PATH or ~/.gemini/bin.');
@@ -1794,6 +1925,7 @@ export async function installFromGitHub(options: Record<string, any> = {}): Prom
             }
         } else {
             const swap = installPluginAtomic(extracted.pluginRoot, targetDir, {
+                version,
                 onBeforeSwap: options.onBeforeSwap,
                 lockTimeoutMs: options.lockTimeoutMs,
                 lockStaleMs: options.lockStaleMs,
@@ -1961,6 +2093,7 @@ export function runInstaller(options: Record<string, any> = {}): Record<string, 
 
     if (action === 'uninstall') {
         const existed = existsSync(targetDir);
+        if (dryRun && existed) { assertPluginTarget(targetDir); }
         if (!dryRun && existed) {
             const lock = acquireExclusiveLockSync(getPluginUpdateLockPath(targetDir), {
                 owner: 'cli-uninstall', timeoutMs: options.lockTimeoutMs, staleMs: options.lockStaleMs,
@@ -1976,19 +2109,7 @@ export function runInstaller(options: Record<string, any> = {}): Record<string, 
                         windowsHide: true,
                     });
                 } else {
-                    try {
-                        rmSyncWithRetry(targetDir, { recursive: true, force: true });
-                    } catch (rmErr) {
-                        if (isRetryableFsLockError(rmErr)) {
-                            const lockedErr = new Error(
-                                `Failed to remove ${targetDir} because a running Antigravity sidecar still holds an open handle (${(rmErr as NodeJS.ErrnoException).code}). Toggle the plugin Off in Antigravity Customizations (or close Antigravity App) and re-run --uninstall.`,
-                                { cause: rmErr },
-                            ) as NodeJS.ErrnoException;
-                            lockedErr.code = (rmErr as NodeJS.ErrnoException).code;
-                            throw lockedErr;
-                        }
-                        throw rmErr;
-                    }
+                    removePluginDirectory(targetDir);
                 }
             } finally {
                 lock.release();
@@ -2013,6 +2134,7 @@ export function runInstaller(options: Record<string, any> = {}): Record<string, 
     }
 
     const { dir: sourceDir, needsRuntimeCopy, repoRoot } = detected;
+    if (dryRun || options.useCli) { assertSeparatePluginPaths(sourceDir, targetDir); }
     const distStageAppDir = repoRoot ? join(repoRoot, 'dist-stage', 'app') : undefined;
     const outSrc = repoRoot ? join(repoRoot, 'out') : undefined;
     const imagesSrc = repoRoot ? join(repoRoot, 'src', 'images') : undefined;
@@ -2503,777 +2625,49 @@ export async function runInstallerAsync(options: Record<string, any> = {}): Prom
     return installFromGitHub({ ...options, action: 'install', fallbackFromLocal: true });
 }
 
-// ─── Zero-Patch Persistent CDP Launcher (Consumes src/core/cdp-launcher-core) ─
-
-const windowsDesktopDirCache = new Map<string, { dir: string; expiresAt: number }>();
-const windowsDesktopDirInFlight = new Map<string, Promise<string>>();
-
-export function clearWindowsDesktopDirCache(): void {
-    windowsDesktopDirCache.clear();
-    windowsDesktopDirInFlight.clear();
+// Keep the standalone CLI response stable while sharing all filesystem operations with the App.
+function launcherStatusForCli({ noteEn, noteZh, ...status }: CdpLauncherStatus) {
+    return status;
 }
 
-function createLauncherRunner(execFileSyncFn?: (file: string, args: readonly string[], opts?: any) => unknown) {
-    return execFileSyncFn || ((file: string, args: readonly string[], opts?: any) => execFileSync(file, [...args], {
-        env: opts?.env,
-        windowsHide: opts?.windowsHide ?? true,
-        stdio: opts?.stdio ?? 'pipe',
-        ...(typeof opts?.timeout === 'number' ? { timeout: opts.timeout } : {}),
-        ...(opts?.encoding ? { encoding: opts.encoding } : {}),
-    }));
+export function inspectCdpLauncher(options: CdpLauncherOptions = {}) {
+    return launcherStatusForCli(inspectLauncher(options));
 }
 
-function createLauncherAsyncRunner(execFileAsyncFn?: (file: string, args: readonly string[], opts?: any) => Promise<string | Buffer>) {
-    if (typeof execFileAsyncFn === 'function') { return execFileAsyncFn; }
-    return (file: string, args: readonly string[], opts?: any) => new Promise<string>((resolvePromise, rejectPromise) => {
-        execFile(file, [...args], {
-            env: opts?.env,
-            windowsHide: opts?.windowsHide ?? true,
-            timeout: opts?.timeout ?? 3_000,
-            encoding: opts?.encoding ?? 'utf8',
-        }, (err, stdout) => {
-            if (err) { rejectPromise(err); return; }
-            resolvePromise(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
-        });
-    });
-}
+type LauncherCliOptions = CdpLauncherOptions & { dryRun?: boolean };
 
-export async function resolveWindowsDesktopDirAsync(options: Record<string, any> = {}): Promise<string> {
-    if (options.desktopDir && String(options.desktopDir).trim()) {
-        return String(options.desktopDir).trim();
+export function setupCdpLauncher(options: LauncherCliOptions = {}) {
+    const action = 'setup-cdp-launcher';
+    if (options.dryRun) {
+        const { effectiveOpts, resolved } = resolveEffectiveLauncherOpts(options);
+        const status = inspectCdpLauncher(effectiveOpts);
+        return {
+            action, ok: resolved.supported, dryRun: true,
+            launcherPath: resolved.macPreferredAppDir || resolved.launcherPath,
+            platform: resolved.platform, status,
+            ...(!resolved.supported ? { error: `Unsupported platform: ${resolved.platform}` } : {}),
+        };
     }
-    const env: NodeJS.ProcessEnv = options.env || process.env;
-    const homeDir = (options.homeDir && String(options.homeDir).trim()) || resolveUserHome(env, 'win32');
-    const key = homeDir.trim().toLowerCase();
-    const nowFn = typeof options.now === 'function' ? options.now : (() => Date.now());
-    const ttlMs = typeof options.desktopCacheTtlMs === 'number' ? options.desktopCacheTtlMs : WINDOWS_DESKTOP_CACHE_TTL_MS;
-
-    const cached = windowsDesktopDirCache.get(key);
-    if (cached && nowFn() < cached.expiresAt) {
-        return cached.dir;
-    }
-    const inFlight = windowsDesktopDirInFlight.get(key);
-    if (inFlight) { return inFlight; }
-
-    const fallback = getFastWindowsDesktopFallback(homeDir, env);
-    const promise = (async () => {
-        let resolved = fallback;
-        if (process.platform === 'win32' || typeof options.execFileAsyncFn === 'function') {
-            try {
-                const asyncRunner = createLauncherAsyncRunner(options.execFileAsyncFn);
-                const raw = await asyncRunner(
-                    'powershell.exe',
-                    ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_DESKTOP_PS_SCRIPT],
-                    { env, windowsHide: true, stdio: 'pipe', timeout: 3_000, encoding: 'utf8' },
-                );
-                const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : (typeof raw === 'string' ? raw : '');
-                const cleaned = text.replace(/^\uFEFF/, '').trim();
-                if (cleaned && !/[\r\n]/.test(cleaned)) {
-                    resolved = cleaned;
-                }
-            } catch { /* fallback */ }
-        }
-        windowsDesktopDirCache.set(key, { dir: resolved, expiresAt: nowFn() + ttlMs });
-        return resolved;
-    })().finally(() => {
-        windowsDesktopDirInFlight.delete(key);
-    });
-    windowsDesktopDirInFlight.set(key, promise);
-    return promise;
-}
-
-export function getCachedWindowsDesktopDir(
-    options: Record<string, any> = {},
-    homeDirArg?: string,
-    envArg?: NodeJS.ProcessEnv,
-): string {
-    if (options.desktopDir && String(options.desktopDir).trim()) {
-        return String(options.desktopDir).trim();
-    }
-    const env = envArg || options.env || process.env;
-    const homeDir = homeDirArg || (options.homeDir && String(options.homeDir).trim()) || resolveUserHome(env, 'win32');
-    const key = homeDir.trim().toLowerCase();
-    const nowFn = typeof options.now === 'function' ? options.now : (() => Date.now());
-    const cached = windowsDesktopDirCache.get(key);
-    if (cached && nowFn() < cached.expiresAt) {
-        return cached.dir;
-    }
-    if (process.platform === 'win32' || typeof options.execFileAsyncFn === 'function') {
-        void resolveWindowsDesktopDirAsync({ ...options, homeDir, env }).catch(() => {});
-    }
-    return cached?.dir || getFastWindowsDesktopFallback(homeDir, env);
-}
-
-function resolveWindowsDesktopDir(
-    options: Record<string, any> = {},
-    homeDir: string,
-    env: NodeJS.ProcessEnv = process.env,
-    allowSyncProbe = false,
-): string {
-    if (options.desktopDir && String(options.desktopDir).trim()) {
-        return String(options.desktopDir).trim();
-    }
-    if (!allowSyncProbe) {
-        return getCachedWindowsDesktopDir(options, homeDir, env);
-    }
-    const key = homeDir.trim().toLowerCase();
-    const nowFn = typeof options.now === 'function' ? options.now : (() => Date.now());
-    const ttlMs = typeof options.desktopCacheTtlMs === 'number' ? options.desktopCacheTtlMs : WINDOWS_DESKTOP_CACHE_TTL_MS;
-    const cached = windowsDesktopDirCache.get(key);
-    if (cached && nowFn() < cached.expiresAt) {
-        return cached.dir;
-    }
-    let resolved = getFastWindowsDesktopFallback(homeDir, env);
-    if (process.platform === 'win32' || typeof options.execFileSyncFn === 'function') {
-        try {
-            const runner = createLauncherRunner(options.execFileSyncFn);
-            const raw = runner(
-                'powershell.exe',
-                ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_DESKTOP_PS_SCRIPT],
-                { env, windowsHide: true, stdio: 'pipe', timeout: 3_000, encoding: 'utf8' },
-            );
-            const text = Buffer.isBuffer(raw)
-                ? raw.toString('utf8')
-                : (typeof raw === 'string' ? raw : '');
-            const cleaned = text.replace(/^\uFEFF/, '').trim();
-            if (cleaned && !/[\r\n]/.test(cleaned)) {
-                resolved = cleaned;
-            }
-        } catch {
-            // Fallback cleanly to %USERPROFILE%\Desktop
-        }
-    }
-    windowsDesktopDirCache.set(key, { dir: resolved, expiresAt: nowFn() + ttlMs });
-    return resolved;
-}
-
-export function resolveCdpLauncherPaths(options: Record<string, any> = {}): CoreResolvedLauncherPaths {
-    const platform: NodeJS.Platform = options.platform || process.platform;
-    const env: NodeJS.ProcessEnv = options.env || process.env;
-    const homeDir = (options.homeDir && String(options.homeDir).trim()) || resolveUserHome(env, platform);
-    const desktopDir = platform === 'win32'
-        ? (options.desktopDir && String(options.desktopDir).trim()
-            ? String(options.desktopDir).trim()
-            : resolveWindowsDesktopDir(options, homeDir, env, false))
-        : undefined;
-
-    return resolveCoreCdpLauncherPaths({
-        platform,
-        homeDir: options.homeDir,
-        env,
-        appPath: options.appPath,
-        systemAppsDir: options.systemAppsDir,
-        preferredMacAppDir: options.preferredMacAppDir,
-        desktopDir,
-        commandExistsFn: options.commandExistsFn,
-    });
-}
-
-export const MACOS_ICON_BADGE_JXA = [
-    'ObjC.import("AppKit");',
-    'ObjC.import("Foundation");',
-    'const env = $.NSProcessInfo.processInfo.environment;',
-    'const srcPath = ObjC.unwrap(env.objectForKey("ACM_SRC_PNG"));',
-    'const dstPath = ObjC.unwrap(env.objectForKey("ACM_DST_PNG"));',
-    'const img = $.NSImage.alloc.initWithContentsOfFile(srcPath);',
-    'if (!img || img.isNil()) { throw new Error("Failed to load base icon PNG"); }',
-    'const size = 1024;',
-    'const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, size, size, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0);',
-    'const ctx = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);',
-    '$.NSGraphicsContext.saveGraphicsState;',
-    '$.NSGraphicsContext.setCurrentContext(ctx);',
-    'img.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, size, size), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1.0);',
-    'const badgeW = 468; const badgeH = 228; const badgeX = size - badgeW - 36; const badgeY = 44;',
-    'const rect = $.NSMakeRect(badgeX, badgeY, badgeW, badgeH);',
-    'const bp = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius(rect, 60, 60);',
-    'const shadow = $.NSShadow.alloc.init;',
-    'shadow.setShadowColor($.NSColor.colorWithCalibratedRedGreenBlueAlpha(0, 0, 0, 0.58));',
-    'shadow.setShadowOffset($.NSMakeSize(0, -10));',
-    'shadow.setShadowBlurRadius(24);',
-    'shadow.set;',
-    '$.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.055, 0.082, 0.133, 0.96).setFill;',
-    'bp.fill;',
-    'const noShadow = $.NSShadow.alloc.init; noShadow.set;',
-    '$.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.357, 0.612, 0.965, 1.0).setStroke;',
-    'bp.setLineWidth(14);',
-    'bp.stroke;',
-    'const font = $.NSFont.systemFontOfSizeWeight(152, $.NSFontWeightHeavy);',
-    'const attrs = $.NSMutableDictionary.dictionary;',
-    'attrs.setObjectForKey(font, $.NSFontAttributeName);',
-    'attrs.setObjectForKey($.NSColor.whiteColor, $.NSForegroundColorAttributeName);',
-    'const text = $.NSString.stringWithString("CDP");',
-    'const textSize = text.sizeWithAttributes(attrs);',
-    'const textX = badgeX + (badgeW - textSize.width) / 2;',
-    'const textY = badgeY + (badgeH - textSize.height) / 2 - 4;',
-    'text.drawAtPointWithAttributes($.NSMakePoint(textX, textY), attrs);',
-    '$.NSGraphicsContext.restoreGraphicsState;',
-    'const pngData = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);',
-    'if (!pngData.writeToFileAtomically(dstPath, true)) { throw new Error("Failed to write badged PNG"); }',
-].join(' ');
-
-export const WINDOWS_SHORTCUT_PS_SCRIPT = [
-    '$ErrorActionPreference = "Stop"',
-    '$iconLoc = ""',
-    'if ($env:ACM_BADGE_ICON_PATH -and $env:ACM_TARGET_EXE -and (Test-Path -LiteralPath $env:ACM_TARGET_EXE)) {',
-    '  try {',
-    '    Add-Type -AssemblyName System.Drawing',
-    '    $iconDir = Split-Path -Parent $env:ACM_BADGE_ICON_PATH',
-    '    if ($iconDir -and -not (Test-Path -LiteralPath $iconDir)) { New-Item -ItemType Directory -Path $iconDir -Force | Out-Null }',
-    '    $srcIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($env:ACM_TARGET_EXE)',
-    '    if ($srcIcon) {',
-    '      $srcBmp = $srcIcon.ToBitmap()',
-    '      $size = 256',
-    '      $bmp = New-Object System.Drawing.Bitmap($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)',
-    '      $g = [System.Drawing.Graphics]::FromImage($bmp)',
-    '      try {',
-    '        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias',
-    '        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic',
-    '        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality',
-    '        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit',
-    '        $g.Clear([System.Drawing.Color]::Transparent)',
-    '        $g.DrawImage($srcBmp, 0, 0, $size, $size)',
-    '        $bw = 124; $bh = 62; $bx = $size - $bw - 8; $by = $size - $bh - 8; $r = 16; $d = $r * 2',
-    '        $gp = New-Object System.Drawing.Drawing2D.GraphicsPath',
-    '        $gp.AddArc($bx, $by, $d, $d, 180, 90)',
-    '        $gp.AddArc($bx + $bw - $d, $by, $d, $d, 270, 90)',
-    '        $gp.AddArc($bx + $bw - $d, $by + $bh - $d, $d, $d, 0, 90)',
-    '        $gp.AddArc($bx, $by + $bh - $d, $d, $d, 90, 90)',
-    '        $gp.CloseFigure()',
-    '        $fillBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(245, 14, 21, 34))',
-    '        $borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 91, 156, 246), 4)',
-    '        $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)',
-    '        $font = New-Object System.Drawing.Font("Segoe UI", 30, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)',
-    '        $sf = New-Object System.Drawing.StringFormat',
-    '        $sf.Alignment = [System.Drawing.StringAlignment]::Center',
-    '        $sf.LineAlignment = [System.Drawing.StringAlignment]::Center',
-    '        $g.FillPath($fillBrush, $gp)',
-    '        $g.DrawPath($borderPen, $gp)',
-    '        $rectF = New-Object System.Drawing.RectangleF($bx, $by + 1, $bw, $bh)',
-    '        $g.DrawString("CDP", $font, $textBrush, $rectF, $sf)',
-    '        $sf.Dispose(); $font.Dispose(); $textBrush.Dispose(); $borderPen.Dispose(); $fillBrush.Dispose(); $gp.Dispose()',
-    '      } finally { $g.Dispose() }',
-    '      $pngMs = New-Object System.IO.MemoryStream',
-    '      try { $bmp.Save($pngMs, [System.Drawing.Imaging.ImageFormat]::Png); $pngBytes = $pngMs.ToArray() } finally { $pngMs.Dispose(); $bmp.Dispose(); $srcBmp.Dispose(); $srcIcon.Dispose() }',
-    '      $icoMs = New-Object System.IO.MemoryStream',
-    '      $bwStream = New-Object System.IO.BinaryWriter($icoMs)',
-    '      try {',
-    '        $bwStream.Write([UInt16]0); $bwStream.Write([UInt16]1); $bwStream.Write([UInt16]1)',
-    '        $bwStream.Write([Byte]0); $bwStream.Write([Byte]0); $bwStream.Write([Byte]0); $bwStream.Write([Byte]0)',
-    '        $bwStream.Write([UInt16]1); $bwStream.Write([UInt16]32)',
-    '        $bwStream.Write([UInt32]$pngBytes.Length); $bwStream.Write([UInt32]22)',
-    '        $bwStream.Write($pngBytes); $bwStream.Flush()',
-    '        [System.IO.File]::WriteAllBytes($env:ACM_BADGE_ICON_PATH, $icoMs.ToArray())',
-    '        $iconLoc = "$env:ACM_BADGE_ICON_PATH,0"',
-    '      } finally { $bwStream.Dispose(); $icoMs.Dispose() }',
-    '    }',
-    '  } catch {',
-    '    if (Test-Path -LiteralPath $env:ACM_BADGE_ICON_PATH) { Remove-Item -LiteralPath $env:ACM_BADGE_ICON_PATH -Force -ErrorAction SilentlyContinue }',
-    '    $iconLoc = ""',
-    '  }',
-    '}',
-    'if (-not $iconLoc -and $env:ACM_TARGET_EXE -and (Test-Path -LiteralPath $env:ACM_TARGET_EXE)) { $iconLoc = "$env:ACM_TARGET_EXE,0" }',
-    '$ws = New-Object -ComObject WScript.Shell',
-    '$targets = @($env:ACM_LNK_DESKTOP, $env:ACM_LNK_STARTMENU) | Where-Object { $_ -and $_.Trim().Length -gt 0 }',
-    'foreach ($lnkPath in $targets) {',
-    '  $dir = Split-Path -Parent $lnkPath',
-    '  if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }',
-    '  $sc = $ws.CreateShortcut($lnkPath)',
-    '  $sc.TargetPath = $env:ACM_TARGET_EXE',
-    '  $sc.Arguments = "--remote-debugging-port=0"',
-    '  $sc.WorkingDirectory = $env:ACM_WORKDIR',
-    '  $sc.WindowStyle = 1',
-    '  $sc.Description = "Launch Antigravity with CDP remote debugging enabled (zero-patch)"',
-    '  if ($iconLoc) { $sc.IconLocation = $iconLoc }',
-    '  $sc.Save()',
-    '}',
-].join('\n');
-
-function generateMacOsBadgedIcon(srcIcnsPath: string, destIcnsPath: string, options: Record<string, any> = {}): boolean {
-    if (process.platform !== 'darwin' && typeof options.execFileSyncFn !== 'function') {
-        return false;
-    }
-    const runner = createLauncherRunner(options.execFileSyncFn);
-    const env = options.env || process.env;
-    let tmpDir: string | null = null;
-    try {
-        tmpDir = mkdtempSync(join(tmpdir(), 'acm-mac-icon-'));
-        const basePng = join(tmpDir, 'base.png');
-        const badgedPng = join(tmpDir, 'badged.png');
-        const iconsetDir = join(tmpDir, 'icon.iconset');
-
-        runner('sips', ['-s', 'format', 'png', '-z', '1024', '1024', srcIcnsPath, '--out', basePng], {
-            env,
-            stdio: 'pipe',
-            timeout: 5_000,
-        });
-        runner('osascript', ['-l', 'JavaScript', '-e', MACOS_ICON_BADGE_JXA], {
-            env: { ...env, ACM_SRC_PNG: basePng, ACM_DST_PNG: badgedPng },
-            stdio: 'pipe',
-            timeout: 8_000,
-        });
-
-        mkdirSync(iconsetDir, { recursive: true });
-        const iconsetSizes: Array<[string, number]> = [
-            ['icon_16x16.png', 16],
-            ['icon_16x16@2x.png', 32],
-            ['icon_32x32.png', 32],
-            ['icon_32x32@2x.png', 64],
-            ['icon_128x128.png', 128],
-            ['icon_128x128@2x.png', 256],
-            ['icon_256x256.png', 256],
-            ['icon_256x256@2x.png', 512],
-            ['icon_512x512.png', 512],
-            ['icon_512x512@2x.png', 1024],
-        ];
-        for (const [filename, px] of iconsetSizes) {
-            const outPng = join(iconsetDir, filename);
-            if (px === 1024 && existsSync(badgedPng)) {
-                copyFileSync(badgedPng, outPng);
-            } else {
-                runner('sips', ['-z', String(px), String(px), badgedPng, '--out', outPng], {
-                    env,
-                    stdio: 'pipe',
-                    timeout: 5_000,
-                });
-            }
-        }
-        runner('iconutil', ['-c', 'icns', iconsetDir, '-o', destIcnsPath], {
-            env,
-            stdio: 'pipe',
-            timeout: 5_000,
-        });
-        return existsSync(destIcnsPath) && statSync(destIcnsPath).size > 0;
-    } catch {
-        return false;
-    } finally {
-        if (tmpDir) {
-            try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        }
-    }
-}
-
-function writeMacOsBundleAt(appDir: string, targetAppPath: string, options: Record<string, any> = {}): void {
-    assertSafeMacOsBundleWriteTarget(appDir);
-    const contentsDir = join(appDir, 'Contents');
-    const macOsDir = join(contentsDir, 'MacOS');
-    const resourcesDir = join(contentsDir, 'Resources');
-    mkdirSync(macOsDir, { recursive: true });
-    mkdirSync(resourcesDir, { recursive: true });
-    writeFileSync(join(contentsDir, 'Info.plist'), buildMacOsInfoPlist(), 'utf8');
-    const launchScriptPath = join(macOsDir, 'launch');
-    writeFileSync(launchScriptPath, buildMacOsLauncherScript(targetAppPath), 'utf8');
-    chmodSync(launchScriptPath, 0o755);
-
-    if (targetAppPath) {
-        const iconCandidates = [
-            join(targetAppPath, 'Contents', 'Resources', 'icon.icns'),
-            join(targetAppPath, 'Contents', 'Resources', 'Antigravity.icns'),
-            join(targetAppPath, 'Contents', 'Resources', 'electron.icns'),
-        ];
-        const destIcns = join(resourcesDir, 'icon.icns');
-        for (const iconSrc of iconCandidates) {
-            if (!existsSync(iconSrc)) { continue; }
-            if (generateMacOsBadgedIcon(iconSrc, destIcns, options)) {
-                break;
-            }
-            try {
-                copyFileSync(iconSrc, destIcns);
-                break;
-            } catch {
-                // Best-effort icon copy fallback
-            }
-        }
-    }
-
-    try {
-        const now = new Date();
-        utimesSync(appDir, now, now);
-    } catch {
-        // Best-effort Finder icon cache refresh
-    }
-}
-
-function findLinuxOriginalIcon(
-    homeDir: string,
-    targetAppPath: string | undefined,
-    xdgDataHome: string | undefined,
-): { mimeType: 'image/png' | 'image/svg+xml'; base64: string } | undefined {
-    const candidates: string[] = [];
-    if (targetAppPath && targetAppPath.includes('/')) {
-        const binDir = dirname(targetAppPath);
-        candidates.push(
-            join(binDir, 'antigravity.png'),
-            join(binDir, 'antigravity.svg'),
-            join(binDir, 'icon.png'),
-            join(binDir, 'resources', 'app', 'resources', 'linux', 'code.png'),
-        );
-    }
-    if (xdgDataHome) {
-        candidates.push(
-            joinTargetPath('linux', xdgDataHome, 'icons', 'hicolor', 'scalable', 'apps', 'antigravity.svg'),
-            joinTargetPath('linux', xdgDataHome, 'icons', 'hicolor', '256x256', 'apps', 'antigravity.png'),
-        );
-    }
-    candidates.push(
-        '/usr/share/pixmaps/antigravity.png',
-        '/usr/share/pixmaps/antigravity.svg',
-        '/usr/share/icons/hicolor/512x512/apps/antigravity.png',
-        '/usr/share/icons/hicolor/256x256/apps/antigravity.png',
-        '/usr/share/icons/hicolor/128x128/apps/antigravity.png',
-        '/usr/share/icons/hicolor/scalable/apps/antigravity.svg',
-        '/opt/Antigravity/antigravity.png',
-        '/snap/antigravity/current/meta/gui/icon.png',
-        '/snap/antigravity/current/meta/gui/icon.svg',
-        joinTargetPath('linux', homeDir, '.local', 'share', 'icons', 'hicolor', 'scalable', 'apps', 'antigravity.svg'),
-        joinTargetPath('linux', homeDir, '.local', 'share', 'icons', 'hicolor', '256x256', 'apps', 'antigravity.png'),
-    );
-
-    for (const candidate of candidates) {
-        try {
-            if (!existsSync(candidate)) { continue; }
-            const st = statSync(candidate);
-            if (!st.isFile() || st.size === 0 || st.size > MAX_EMBEDDED_ICON_BYTES) { continue; }
-            const raw = readFileSync(candidate);
-            const mimeType: 'image/png' | 'image/svg+xml' = candidate.toLowerCase().endsWith('.svg')
-                ? 'image/svg+xml'
-                : 'image/png';
-            return { mimeType, base64: raw.toString('base64') };
-        } catch {
-            // Try next candidate
-        }
-    }
-    return undefined;
-}
-
-function writeLinuxBadgedIcon(
-    iconPath: string,
-    homeDir: string,
-    targetAppPath: string | undefined,
-    xdgDataHome: string | undefined,
-): boolean {
-    try {
-        mkdirSync(dirname(iconPath), { recursive: true });
-        const embedded = findLinuxOriginalIcon(homeDir, targetAppPath, xdgDataHome);
-        writeFileSync(iconPath, buildLinuxBadgedSvg(embedded), 'utf8');
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-function runLinuxUpdateDesktopDatabase(applicationsDir: string, options: Record<string, any> = {}): void {
-    if (process.platform !== 'linux' && typeof options.execFileSyncFn !== 'function') {
-        return;
-    }
-    try {
-        const runner = createLauncherRunner(options.execFileSyncFn);
-        runner('update-desktop-database', [applicationsDir], {
-            env: options.env || process.env,
-            stdio: 'ignore',
-            timeout: 5_000,
-        });
-    } catch {
-        // Best-effort — update-desktop-database may not be installed on minimal systems
-    }
-}
-
-export function inspectCdpLauncher(options: Record<string, any> = {}): {
-    supported: boolean;
-    platform: NodeJS.Platform;
-    installed: boolean;
-    launcherPath: string;
-    displayName: string;
-    targetAppFound: boolean;
-    targetAppPath?: string;
-    safeTerminalCommand: string;
-} {
-    const resolved = resolveCdpLauncherPaths(options);
-    const safeTerminalCommand = getSafeCdpLaunchCommand(resolved.platform);
-    let installed = false;
-    let targetAppFound = false;
-
-    if (resolved.platform === 'darwin') {
-        const candidates = resolved.macCandidateAppDirs || (resolved.macAppDir ? [resolved.macAppDir] : []);
-        installed = candidates.some((d) => isMacAppBundleInstalled(d));
-        targetAppFound = Boolean(resolved.targetAppPath && existsSync(resolved.targetAppPath));
-    } else if (resolved.platform === 'win32' && resolved.winDesktopLnkPath && resolved.winStartMenuLnkPath) {
-        const hasDesktopLnk = existsSync(resolved.winDesktopLnkPath)
-            || Boolean(
-                resolved.winFallbackDesktopLnkPath
-                && resolved.winFallbackDesktopLnkPath.toLowerCase() !== resolved.winDesktopLnkPath.toLowerCase()
-                && existsSync(resolved.winFallbackDesktopLnkPath),
-            );
-        installed = hasDesktopLnk || existsSync(resolved.winStartMenuLnkPath);
-        targetAppFound = Boolean(resolved.targetAppPath && existsSync(resolved.targetAppPath));
-    } else if (resolved.platform === 'linux' && resolved.linuxDesktopEntryPath && resolved.linuxWrapperPath) {
-        installed = existsSync(resolved.linuxDesktopEntryPath) && existsSync(resolved.linuxWrapperPath);
-        const existsFn: (cmd: string) => boolean = options.commandExistsFn
-            || ((cmd: string) => defaultCommandExists(cmd, options.env || process.env));
-        if (resolved.targetAppPath && resolved.targetAppPath.startsWith('flatpak:')) {
-            targetAppFound = existsFn('flatpak');
-        } else if (resolved.targetAppPath && resolved.targetAppPath !== 'antigravity') {
-            targetAppFound = existsSync(resolved.targetAppPath);
-        } else {
-            targetAppFound = existsFn('antigravity');
-        }
-    }
-
+    const { ok, status, error } = createCdpLauncher(options);
     return {
-        supported: resolved.supported,
-        platform: resolved.platform,
-        installed,
-        launcherPath: resolved.launcherPath,
-        displayName: CDP_LAUNCHER_DISPLAY_NAME,
-        targetAppFound,
-        ...(resolved.targetAppPath ? { targetAppPath: resolved.targetAppPath } : {}),
-        safeTerminalCommand,
+        action, ok, dryRun: false, launcherPath: status.launcherPath, platform: status.platform,
+        status: launcherStatusForCli(status), ...(error ? { error } : {}),
     };
 }
 
-export function setupCdpLauncher(options: Record<string, any> = {}): Record<string, any> {
-    const platform: NodeJS.Platform = options.platform || process.platform;
-    const env: NodeJS.ProcessEnv = options.env || process.env;
-    const homeDir = (options.homeDir && String(options.homeDir).trim()) || resolveUserHome(env, platform);
-    const effectiveOptions = platform === 'win32'
-        ? { ...options, desktopDir: resolveWindowsDesktopDir(options, homeDir, env, true) }
-        : options;
-
-    const resolved = resolveCdpLauncherPaths(effectiveOptions);
-    const dryRun = Boolean(effectiveOptions.dryRun);
-
-    if (!resolved.supported) {
-        const status = inspectCdpLauncher(effectiveOptions);
-        return {
-            action: 'setup-cdp-launcher',
-            ok: false,
-            dryRun,
-            launcherPath: resolved.launcherPath,
-            platform: resolved.platform,
-            status,
-            error: `Unsupported platform: ${resolved.platform}`,
-        };
-    }
-
-    if (dryRun) {
-        const previewPath = resolved.platform === 'darwin' && resolved.macPreferredAppDir
-            ? resolved.macPreferredAppDir
-            : resolved.launcherPath;
-        return {
-            action: 'setup-cdp-launcher',
-            ok: true,
-            dryRun: true,
-            launcherPath: previewPath,
-            platform: resolved.platform,
-            status: inspectCdpLauncher(
-                resolved.winDesktopDir ? { ...effectiveOptions, desktopDir: resolved.winDesktopDir } : effectiveOptions,
-            ),
-        };
-    }
-
-    let createdMacDir: string | undefined;
-    if (resolved.platform === 'darwin' && resolved.macPreferredAppDir) {
-        const primaryDir = resolved.macPreferredAppDir;
-        const fallbackDir = resolved.macUserAppDir || primaryDir;
-        let createdDir = primaryDir;
-
-        try {
-            writeMacOsBundleAt(primaryDir, resolved.targetAppPath, effectiveOptions);
-        } catch (err) {
-            const code = err && typeof err === 'object' ? (err as NodeJS.ErrnoException).code : '';
-            const isPermError = code === 'EACCES' || code === 'EPERM' || code === 'EROFS';
-            if (isPermError && normalizePosixComparable(primaryDir) !== normalizePosixComparable(fallbackDir)) {
-                createdDir = fallbackDir;
-                writeMacOsBundleAt(fallbackDir, resolved.targetAppPath, effectiveOptions);
-            } else {
-                throw err;
-            }
-        }
-        createdMacDir = createdDir;
-
-        const createdNorm = normalizePosixComparable(createdDir);
-        for (const candidate of resolved.macCandidateAppDirs || []) {
-            if (
-                normalizePosixComparable(candidate) !== createdNorm
-                && isOwnedMacCdpBundle(candidate)
-            ) {
-                try {
-                    rmSync(candidate, { recursive: true, force: true });
-                } catch {
-                    // Best-effort stale copy cleanup
-                }
-            }
-        }
-    } else if (resolved.platform === 'win32' && resolved.winDesktopLnkPath && resolved.winStartMenuLnkPath) {
-        if (resolved.winCmdPath && existsSync(resolved.winCmdPath)) {
-            try {
-                rmSync(resolved.winCmdPath, { force: true });
-            } catch {
-                // Best-effort legacy .cmd cleanup
-            }
-        }
-
-        const runner = createLauncherRunner(effectiveOptions.execFileSyncFn);
-        const targetExe = resolved.targetAppPath;
-        runner(
-            'powershell.exe',
-            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_SHORTCUT_PS_SCRIPT],
-            {
-                env: {
-                    ...(effectiveOptions.env || process.env),
-                    ACM_LNK_DESKTOP: resolved.winDesktopLnkPath,
-                    ACM_LNK_STARTMENU: resolved.winStartMenuLnkPath,
-                    ACM_TARGET_EXE: targetExe,
-                    ACM_WORKDIR: dirnameTargetPath('win32', targetExe),
-                    ACM_BADGE_ICON_PATH: resolved.winIconPath || '',
-                },
-                windowsHide: true,
-                stdio: 'pipe',
-                timeout: 15_000,
-            },
-        );
-
-        if (
-            resolved.winFallbackDesktopLnkPath
-            && resolved.winFallbackDesktopLnkPath.toLowerCase() !== resolved.winDesktopLnkPath.toLowerCase()
-            && existsSync(resolved.winDesktopLnkPath)
-            && existsSync(resolved.winFallbackDesktopLnkPath)
-        ) {
-            try {
-                rmSync(resolved.winFallbackDesktopLnkPath, { force: true });
-            } catch {
-                // Best-effort stale Desktop shortcut cleanup
-            }
-        }
-
-        if (resolved.winCmdPath) {
-            const dataDir = dirnameTargetPath('win32', resolved.winCmdPath);
-            try {
-                if (existsSync(dataDir) && readdirSync(dataDir).length === 0) {
-                    rmdirSync(dataDir);
-                }
-            } catch { /* ignore */ }
-        }
-    } else if (resolved.platform === 'linux' && resolved.linuxWrapperPath && resolved.linuxDesktopEntryPath) {
-        mkdirSync(dirname(resolved.linuxWrapperPath), { recursive: true });
-        const applicationsDir = dirname(resolved.linuxDesktopEntryPath);
-        mkdirSync(applicationsDir, { recursive: true });
-        writeFileSync(resolved.linuxWrapperPath, buildLinuxLauncherScript(resolved.targetAppPath), 'utf8');
-        if (process.platform !== 'win32') {
-            chmodSync(resolved.linuxWrapperPath, 0o755);
-        }
-        const iconWritten = resolved.linuxIconPath
-            ? writeLinuxBadgedIcon(
-                resolved.linuxIconPath,
-                resolved.homeDir,
-                resolved.targetAppPath,
-                resolved.linuxXdgDataHome,
-            )
-            : false;
-        const iconValue = iconWritten && resolved.linuxIconPath ? resolved.linuxIconPath : 'antigravity';
-        writeFileSync(resolved.linuxDesktopEntryPath, buildLinuxDesktopEntry(resolved.linuxWrapperPath, iconValue), 'utf8');
-        runLinuxUpdateDesktopDatabase(applicationsDir, effectiveOptions);
-    }
-
-    const inspectOpts = createdMacDir
-        ? { ...effectiveOptions, preferredMacAppDir: createdMacDir }
-        : (resolved.winDesktopDir ? { ...effectiveOptions, desktopDir: resolved.winDesktopDir } : effectiveOptions);
-    const status = inspectCdpLauncher(inspectOpts);
+export function removeCdpLauncher(options: LauncherCliOptions = {}) {
+    const { effectiveOpts, resolved } = resolveEffectiveLauncherOpts(options);
+    const dryRun = Boolean(options.dryRun);
+    const before = inspectCdpLauncher(effectiveOpts);
+    const result = dryRun ? undefined : removeLauncher(effectiveOpts);
+    const status = result ? launcherStatusForCli(result.status) : before;
+    const error = result?.error ?? (!resolved.supported ? `Unsupported platform: ${resolved.platform}` : undefined);
     return {
-        action: 'setup-cdp-launcher',
-        ok: true,
-        dryRun: false,
-        launcherPath: status.launcherPath,
-        platform: status.platform,
-        status,
+        action: 'remove-cdp-launcher', ok: result?.ok ?? resolved.supported, dryRun,
+        existed: before.installed || Boolean(result?.removed), removed: Boolean(result?.removed) && !status.installed,
+        launcherPath: resolved.launcherPath, platform: resolved.platform, status, ...(error ? { error } : {}),
     };
 }
-
-export function removeCdpLauncher(options: Record<string, any> = {}): Record<string, any> {
-    const platform: NodeJS.Platform = options.platform || process.platform;
-    const env: NodeJS.ProcessEnv = options.env || process.env;
-    const homeDir = (options.homeDir && String(options.homeDir).trim()) || resolveUserHome(env, platform);
-    const effectiveOptions = platform === 'win32'
-        ? { ...options, desktopDir: resolveWindowsDesktopDir(options, homeDir, env, true) }
-        : options;
-
-    const resolved = resolveCdpLauncherPaths(effectiveOptions);
-    const dryRun = Boolean(effectiveOptions.dryRun);
-    const inspectOpts = resolved.winDesktopDir ? { ...effectiveOptions, desktopDir: resolved.winDesktopDir } : effectiveOptions;
-    const before = inspectCdpLauncher(inspectOpts);
-
-    if (!resolved.supported) {
-        return {
-            action: 'remove-cdp-launcher',
-            ok: false,
-            dryRun,
-            existed: false,
-            removed: false,
-            launcherPath: resolved.launcherPath,
-            platform: resolved.platform,
-            status: before,
-            error: `Unsupported platform: ${resolved.platform}`,
-        };
-    }
-
-    let existed = before.installed;
-    if (!dryRun) {
-        if (resolved.platform === 'darwin') {
-            const candidates = resolved.macCandidateAppDirs || (resolved.macAppDir ? [resolved.macAppDir] : []);
-            for (const candidate of candidates) {
-                if (isOwnedMacCdpBundle(candidate)) {
-                    existed = true;
-                    rmSync(candidate, { recursive: true, force: true });
-                }
-            }
-        } else if (resolved.platform === 'win32') {
-            const winTargets = [
-                resolved.winDesktopLnkPath,
-                resolved.winFallbackDesktopLnkPath,
-                resolved.winStartMenuLnkPath,
-                resolved.winIconPath,
-                resolved.winCmdPath,
-            ];
-            for (const p of winTargets) {
-                if (p && existsSync(p)) {
-                    existed = true;
-                    rmSync(p, { force: true });
-                }
-            }
-            if (resolved.winCmdPath) {
-                const dir = dirnameTargetPath('win32', resolved.winCmdPath);
-                try {
-                    if (existsSync(dir) && readdirSync(dir).length === 0) {
-                        rmdirSync(dir);
-                    }
-                } catch { /* ignore */ }
-            }
-        } else if (resolved.platform === 'linux') {
-            for (const p of [resolved.linuxDesktopEntryPath, resolved.linuxWrapperPath, resolved.linuxIconPath]) {
-                if (p && existsSync(p)) {
-                    existed = true;
-                    rmSync(p, { force: true });
-                }
-            }
-            if (resolved.linuxDesktopEntryPath) {
-                runLinuxUpdateDesktopDatabase(dirname(resolved.linuxDesktopEntryPath), effectiveOptions);
-            }
-        }
-    }
-
-    const status = inspectCdpLauncher(inspectOpts);
-    return {
-        action: 'remove-cdp-launcher',
-        ok: true,
-        dryRun,
-        existed,
-        removed: existed && !dryRun && !status.installed,
-        launcherPath: resolved.launcherPath,
-        platform: resolved.platform,
-        status,
-    };
-}
-
-// ─── CDP Guide & Bilingual CLI Output ────────────────────────────────────────
 
 export function formatCdpGuide(): string {
     const macSafeCmd = getSafeCdpLaunchCommand('darwin');

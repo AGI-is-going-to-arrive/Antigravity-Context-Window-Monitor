@@ -25,7 +25,7 @@ import * as vscode from 'vscode';
 import { setLanguageToState } from '../src/i18n';
 import { normalizeModelDisplayName, resolveModelId, updateModelSpec } from '../src/models';
 import { buildSettingsContent } from '../src/webview-settings-tab';
-import { collectPricingInputOverrides, getScript } from '../src/webview-script';
+import { collectPricingInputOverrides } from '../src/webview-script';
 import { showMonitorPanel, syncMonitorPanelSettings, updateMonitorPanel } from '../src/webview-panel';
 import {
     applySectionBudget,
@@ -290,17 +290,11 @@ describe('[webview-script]', () => {
             await setLanguageToState(initialLanguage, state);
         });
 
-        it('renders #toggleSpeed and #toggleCacheHit unchecked by default with example chips and zero 令牌', async () => {
-            for (const lang of ['en', 'zh', 'both'] as const) {
-                await setLanguageToState(lang, state);
-                const html = buildSettingsContent([]);
-                expect(html).not.toContain('令牌');
-                expect(html).toContain('id="toggleSpeed"');
-                expect(html).toContain('<code>64 tok/s</code>');
-                expect(html).toContain('id="toggleCacheHit"');
-                expect(html).toContain('<code>Cache 84%</code>');
-                expect(html).not.toMatch(/id="toggleSpeed"[^>]*checked/);
-                expect(html).not.toMatch(/id="toggleCacheHit"[^>]*checked/);
+        it('defaults optional speed, cache and cost indicators to unchecked', () => {
+            const html = buildSettingsContent([]);
+            for (const id of ['toggleSpeed', 'toggleCacheHit', 'toggleSessionCost']) {
+                expect(html).toContain('id="' + id + '"');
+                expect(html).not.toMatch(new RegExp('id="' + id + '"[^>]*checked'));
             }
         });
 
@@ -317,29 +311,6 @@ describe('[webview-script]', () => {
             const html = buildSettingsContent([]);
             expect(html).toMatch(/id="toggleSpeed"[^>]*checked/);
             expect(html).toMatch(/id="toggleCacheHit"[^>]*checked/);
-        });
-
-        it('wires #toggleSpeed, #toggleCacheHit, and USD #toggleSessionCost without any currency/FX controls', async () => {
-            for (const lang of ['en', 'zh', 'both'] as const) {
-                await setLanguageToState(lang, state);
-                const html = buildSettingsContent([]);
-                expect(html).not.toContain('令牌');
-                expect(html).toContain('id="toggleSessionCost"');
-                expect(html).toContain('<code>$0.27</code>');
-                expect(html).not.toContain('currency-toggle-group');
-                expect(html).not.toContain('data-currency');
-                expect(html).not.toMatch(/[\u00a5\uffe5]/);
-            }
-            const script = getScript();
-            expect(script).toMatch(/['"]toggleSpeed['"]/);
-            expect(script).toMatch(/['"]toggleCacheHit['"]/);
-            expect(script).toMatch(/['"]toggleSessionCost['"]/);
-            expect(script).toMatch(/['"]statusBar\.showSpeed['"]/);
-            expect(script).toMatch(/['"]statusBar\.showCacheHit['"]/);
-            expect(script).toMatch(/['"]statusBar\.showSessionCost['"]/);
-            expect(script).toMatch(/[A-Za-z_$][\w$]*\.command\s*===\s*['"]syncSettingsControls['"]/);
-            expect(script).not.toContain('data-currency');
-            expect(script).not.toMatch(/key:\s*['"]pricing\./);
         });
 
         it('clears stale session/today costs, passes manifest version to About, and syncs live status bar settings', async () => {

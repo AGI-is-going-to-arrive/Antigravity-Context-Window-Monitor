@@ -73,7 +73,7 @@ vi.mock('fs', async importOriginal => {
         existsSync: () => true,
         readdirSync: (...args: Parameters<typeof fs.readdirSync>) => {
             if (isDaemonDir(args[0])) {
-                return Object.keys(commands.daemonFiles) as ReturnType<typeof fs.readdirSync>;
+                return Object.keys(commands.daemonFiles);
             }
             return fs.readdirSync(...args);
         },

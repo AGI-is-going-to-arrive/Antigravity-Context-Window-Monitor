@@ -20,9 +20,9 @@ import {
     object,
     packOverlay,
     parseLegacyBytes,
+    prepareShardLocks,
     privateDirectory,
     publish,
-    rankedShardLocks,
     readInstallationKey,
     readOptional,
     repairGeneration,
@@ -69,7 +69,7 @@ import {
     type WorkspaceBinding,
 } from './monitor-store';
 import type { NormalizeWorkspaceUriOptions } from './conversation-selector';
-import { QuotaRunwayTracker } from './quota-runway';
+import { QuotaRunwayTracker, rollingPoolName } from './quota-runway';
 import { sanitizeLinuxXdgDir } from './core/cdp-launcher-core';
 import {
     addWorkspaceStats,
@@ -2240,8 +2240,7 @@ function mergeQuotaPoolHistory3Way(
 
     const latestSampleTs = chosenSamples.length > 0 ? chosenSamples[chosenSamples.length - 1].timestampMs : null;
     return {
-        poolKey: typeof localPool.poolKey === 'string' && localPool.poolKey ? localPool.poolKey
-            : (typeof diskPool.poolKey === 'string' && diskPool.poolKey ? diskPool.poolKey : poolKey),
+        poolKey: rollingPoolName(poolKey),
         samples: chosenSamples,
         lastObservedAtMs: maxOptNum(maxOptNum(diskLastObs, localLastObs), latestSampleTs),
         lastResetTimeMs: maxOptNum(diskReset, localReset),
@@ -2797,7 +2796,7 @@ function envelopeWithFence(control: JsonMap, generation: number): DurableStateFi
 
 function migrationProjection(input: unknown, key: Buffer): Projection & { totals: CanonicalTelemetryTotals } {
     try {
-        return projectWorkspaceState(rawEnvelope(structuredClone(input)) as unknown as JsonMap, key);
+        return projectWorkspaceState(rawEnvelope(input) as unknown as JsonMap, key);
     } catch {
         throw storageError('EUNSAFEPROJECTION');
     }
@@ -3169,25 +3168,24 @@ export async function acquireFencedLockFile(
                 throw err;
             }
 
-            const inspection = await inspectLockStaleness(lockPath, checkPidAlive, localHostId);
-            if (inspection.stale && await reclaimStaleLockFile(lockPath, inspection.expectedRaw, inspection.expectedIno, {
-                checkPidAlive,
-                effectiveNowMs: getEffectiveNowMs(),
-                localHostId,
-            })) {
-                continue;
-            }
-
-            if (getObservedClockMs() >= deadlineMono) {
-                if (inspection.holderPid === null) { throw storageError('ELOCKDEFERRED'); }
-                // Active writer still holds a non-stale lock — NEVER delete it or proceed unlocked.
-                throw new DurableStateLockTimeoutError(lockPath, inspection.holderPid);
-            }
-
-            attempt++;
-            const jitter = Math.floor(Math.random() * 8);
-            const remaining = Math.max(1, deadlineMono - getObservedClockMs());
-            await sleep(Math.min(LOCK_BACKOFF_MS[Math.min(attempt - 1, LOCK_BACKOFF_MS.length - 1)] + jitter, remaining));
+            // Wait read-only while a peer owns the lock. Staging and syncing
+            // a fresh .init file on every probe adds contention on slow disks.
+            let inspection = await inspectLockStaleness(lockPath, checkPidAlive, localHostId);
+            do {
+                if (inspection.stale && await reclaimStaleLockFile(lockPath, inspection.expectedRaw, inspection.expectedIno, {
+                    checkPidAlive,
+                    effectiveNowMs: getEffectiveNowMs(),
+                    localHostId,
+                })) { break; }
+                const remaining = deadlineMono - getObservedClockMs();
+                if (remaining <= 0) {
+                    if (inspection.holderPid === null) { throw storageError('ELOCKDEFERRED'); }
+                    throw new DurableStateLockTimeoutError(lockPath, inspection.holderPid);
+                }
+                const jitter = Math.floor(Math.random() * 8);
+                await sleep(Math.min(LOCK_BACKOFF_MS[Math.min(attempt++, LOCK_BACKOFF_MS.length - 1)] + jitter, remaining));
+                inspection = await inspectLockStaleness(lockPath, checkPidAlive, localHostId);
+            } while (inspection.exists);
         }
     }
 }
@@ -3548,17 +3546,44 @@ function inspectDiskState(
     return { synced: false, bytes, data: restored, disk, generation, overlay: currentOverlay, legacyUntil };
 }
 
+// A prune is a set of conditional removals and missing-since updates. A peer
+// may have reopened a workspace or added another one since the scan.
+function mergeWorkspacePrune(global: JsonMap, base: JsonMap, local: JsonMap): void {
+    if (!object(global.v2StorageMeta)) { return; }
+    const current = workspaceMap(global.v2StorageMeta);
+    const prior = workspaceMap(base.v2StorageMeta);
+    const next = workspaceMap(local.v2StorageMeta);
+    const tombstones = { ...current.prunedWorkspaceTombstones };
+    for (const [id, entry] of Object.entries(prior.workspaceIndex)) {
+        const staged = next.workspaceIndex[id];
+        if (deepEqual(staged, entry) || !deepEqual(current.workspaceIndex[id], entry)
+            || !deepEqual(current.v2Workspaces[id], prior.v2Workspaces[id])) { continue; }
+        if (staged) { current.workspaceIndex[id] = staged; }
+        else {
+            delete current.workspaceIndex[id];
+            delete current.v2Workspaces[id];
+            const tombstone = next.prunedWorkspaceTombstones?.[id];
+            if (tombstone) { tombstones[id] = tombstone; }
+        }
+    }
+    for (const [id, tombstone] of Object.entries(prior.prunedWorkspaceTombstones ?? {})) {
+        if (!next.prunedWorkspaceTombstones?.[id] && deepEqual(tombstones[id], tombstone)) { delete tombstones[id]; }
+    }
+    Object.assign(global.v2StorageMeta, current);
+    if (Object.keys(tombstones).length) { global.v2StorageMeta.prunedWorkspaceTombstones = tombstones; }
+    else { delete global.v2StorageMeta.prunedWorkspaceTombstones; }
+}
+
 function mergeStateWithDisk(
     diskData: DurableStateFile,
     localSnapshot: DurableStateFile,
     baseData: DurableStateFile,
     targetVersion: number,
     maps: DirtyMapsView,
-    dirtyAppOverride?: Map<string, number>,
 ): DurableStateFile {
     const merged: DurableStateFile = deepClone(diskData);
-    if (maps.dg.has('__workspacePrune__') && object(localSnapshot.global.v2StorageMeta)) {
-        merged.global.v2StorageMeta = deepClone(localSnapshot.global.v2StorageMeta);
+    if (maps.dg.has('__workspacePrune__')) {
+        mergeWorkspacePrune(merged.global, baseData.global, localSnapshot.global);
     }
     if (maps.db.size) {
         const staged = workspaceMap(localSnapshot.global.v2StorageMeta), prior = workspaceMap(baseData.global.v2StorageMeta);
@@ -3588,7 +3613,7 @@ function mergeStateWithDisk(
         }
     }
 
-    const appFields = dirtyAppOverride ?? maps.da;
+    const appFields = maps.da;
     const handledAppViaFields = appFields.size > 0
         && isPlainObject(localSnapshot.global.appSettings)
         && [...appFields.values()].some(v => v <= targetVersion);
@@ -3668,6 +3693,9 @@ function reconcileInMemoryAfterMerge(
 ): boolean {
     let extChanged = false;
     const pending = { ...merged, global: { ...merged.global, v2StorageMeta: deepClone(merged.global.v2StorageMeta) } };
+    if ((maps.dg.get('__workspacePrune__') ?? 0) > targetVersion) {
+        mergeWorkspacePrune(pending.global, prevBaseGlobal, data.global);
+    }
     const staged = workspaceMap(data.global.v2StorageMeta);
     for (const [key, fields] of maps.db) {
         for (const [field, revision] of fields) {
@@ -3847,7 +3875,7 @@ function scheduleCoreSave(s: DurableCore, telemetry = false): Promise<DurableSta
 }
 
 function scheduleCoreRetry(s: DurableCore): boolean {
-    if (s.pv <= s.wv || s.cu > monotonicNowMs() || FATAL_STORAGE_CODES.has(s.lc ?? '')) { return false; }
+    if (s.disposed || s.pv <= s.wv || s.cu > monotonicNowMs() || FATAL_STORAGE_CODES.has(s.lc ?? '')) { return false; }
     if (s.rtm) { return true; }
     if (s.mr <= 0 || s.cf > s.mr) { return false; }
     if (s.tm) { return true; }
@@ -3962,9 +3990,10 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
     const priorReceipt = transaction && getCoreCommitStatus(s);
     const targetVersion = s.pv;
     const localSnapshot = deepClone(s.dt);
-    const dirtyAppSnap = new Map(s.m.da);
-    const deferredSnap = new Set(s.df);
-    const snapshotBaseData = deepClone(s.bd);
+    // Freeze the revision map with its values before awaiting any locks. A
+    // later update to the same field must not erase this commit's write set.
+    const dirty = structuredClone(resume ? s.m : withDeferredDirty(s.m, s.df, localSnapshot.global, targetVersion));
+    const snapshotBaseData = s.bd;
     const imports = new Map(s.li);
     const touches = new Map(s.st);
     s.sf = s.sd = s.tf = s.td = Infinity;
@@ -4021,7 +4050,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             const keyDigest = digest(key);
             if (view.generation && view.generation.manifest.installationKeyDigest !== keyDigest) { throw storageError('EINSTALLATIONKEY'); }
             for (const name of versionedAccountingKeys) {
-                if (s.m.dg.has(name) && !supportedAccounting(name, localSnapshot.global[name])) { throw storageError('EUNSAFEPROJECTION'); }
+                if (dirty.dg.has(name) && !supportedAccounting(name, localSnapshot.global[name])) { throw storageError('EUNSAFEPROJECTION'); }
             }
             const rollbackFile = path.join(s.rt, 'v1-rollback.json.gz');
             let originalRollback: JsonMap | undefined;
@@ -4032,8 +4061,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                 verifyRollbackEnvelope(original.rollback);
                 originalRollback = original.rollback;
             }
-            const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion,
-                resume ? s.m : withDeferredDirty(s.m, deferredSnap, localSnapshot.global, targetVersion), dirtyAppSnap);
+            const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion, dirty);
             if (palette) { (merged.global.appSettings ??= {}).paletteProfile = palette.candidate; }
             if (view.legacyUntil > Date.now() && view.bytes) {
                 const settings = mergePendingSettings(view.data.global, snapshotBaseData.global, localSnapshot.global, touches, fs.statSync(s.fp).mtimeMs);
@@ -4050,13 +4078,13 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                 Object.assign(merged.global.appSettings ??= {}, { customFxRate, customFxCurrency });
             }
             for (const k of ['gmTrackerState', 'gmDetailedSummary', 'activityTrackerState']) {
-                if (s.m.dg.has(k) && !deepEqual(view.data.global[k], snapshotBaseData.global[k]) && !deepEqual(view.data.global[k], localSnapshot.global[k])) {
+                if (dirty.dg.has(k) && !deepEqual(view.data.global[k], snapshotBaseData.global[k]) && !deepEqual(view.data.global[k], localSnapshot.global[k])) {
                     merged.global[k] = mergeLegacyGlobalKey(k, view.data.global[k], snapshotBaseData.global[k], localSnapshot.global[k]);
                 }
             }
             const nextGen = (view.generation?.receipt.generation ?? 0) + (resume ? 0 : 1);
             const nowMsForPrune = Date.now();
-            if (!resume && !s.m.dg.has('__workspacePrune__') && nowMsForPrune - s.pa >= 60_000) {
+            if (!resume && !dirty.dg.has('__workspacePrune__') && nowMsForPrune - s.pa >= 60_000) {
                 s.pa = nowMsForPrune;
                 pruneWorkspaceMapOnEnvelope(merged, s.bw.values(), nextGen, nowMsForPrune);
             }
@@ -4096,7 +4124,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                 };
             }
             const projection = migrationProjection(merged, key);
-            for (const lock of rankedShardLocks([...Object.keys(projection.shards), ...Object.keys(view.generation?.shards ?? {})])) {
+            for (const lock of prepareShardLocks(projection.shards, view.generation)) {
                 locks.push(await acquireFencedLockFile(path.join(s.rt, lock), s.lo));
             }
             locks.push(await acquireFencedLockFile(`${s.fp}.lock`, s.lo));
@@ -4138,7 +4166,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             for (const [slot, time] of touches) { overlay.fieldUpdatedAtMs[slot] = time; }
             const stagedRollback = path.join(s.rt, 'rollback.pending.gz');
             const validate = (currentControl: JsonMap, shards: JsonMap): void => {
-                if (canonical(restoreWorkspaceState(currentControl, shards, key)) !== canonical(restored)) { throw storageError('EV1PARITY'); }
+                if (!deepEqual(restoreWorkspaceState(currentControl, shards, key), restored)) { throw storageError('EV1PARITY'); }
             };
             const backup = originalRollback ? gzipSync(JSON.stringify(originalRollback)) : undefined;
             let rollbackBytes = readOptional(rollbackFile);
@@ -4252,7 +4280,12 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             s.fi = null;
             const retryScheduled = scheduleCoreRetry(s);
             receipt = makeCommitReceipt(false, s.wv, s.pv, retryScheduled ? 'pending' : 'failed', retryScheduled, s.le, s.lc);
-            if (!retryScheduled) { resolveWaitersUpTo(s.wt, targetVersion, receipt); }
+            if (!retryScheduled) {
+                resolveWaitersUpTo(s.wt, targetVersion, receipt);
+                // A newer write may fix the rejected value. Its timer may
+                // already have fired or been consumed by a concurrent flush.
+                if (!s.disposed && !s.tm && s.pv > targetVersion) { void flushCore(s); }
+            }
         }
         return receipt;
     })();
@@ -4303,7 +4336,7 @@ export class DurableState {
         this._s = s;
     }
 
-    restoredAccountId(email: string): string | null {
+    restoredAccountId(email: string, runway?: QuotaRunwayTracker): string | null {
         const generation = this._s.cg;
         if (!generation || this._s.disposed || this._s.ic) { return null; }
         registerLiveAccountEmail(email);
@@ -4312,6 +4345,13 @@ export class DurableState {
             const key = readInstallationKey(this._s.rt);
             if (digest(key) !== generation.manifest.installationKeyDigest) { return null; }
             const ownerId = computeAccountHmacId(email, key);
+            // Quota series normalize case, whereas the GM and ledger keys
+            // preserve the address returned by the host.
+            if (runway) {
+                const account = email.trim().toLowerCase();
+                registerLiveAccountEmail(account);
+                runway.rebindRestoredAccount(computeAccountHmacId(account, key), account);
+            }
             const state = this._s;
             const previous = state.bd.global.dailyLedgerState;
             const baseline = rebindLedgerOwner(previous, ownerId, email);
@@ -4660,6 +4700,7 @@ export class DurableState {
 
     async flush(): Promise<DurableStateCommitReceipt> {
         const s = this._s;
+        const requested = s.pv;
         clearCoreTimers(s);
         let lastReceipt = getCoreCommitStatus(s);
         // A reopened writer may finish an interrupted publication without an
@@ -4674,7 +4715,7 @@ export class DurableState {
         }
         while (s.fi || s.pv > s.wv) {
             lastReceipt = await (s.fi ?? flushCore(s));
-            if (!lastReceipt.committed) { break; }
+            if (!lastReceipt.committed && !(s.fi && s.wt.has(requested))) { break; }
         }
         return lastReceipt;
     }

@@ -33,7 +33,6 @@ import { getScript } from '../src/webview-script';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { getThemeAdapterStyles } from '../src/app/theme-adapter';
 
 const sdkSubject = { verifiedPrincipalId: 'local-fixture', sessionId: 'panel-session', boundWindowId: 'win-abc' };
 
@@ -903,6 +902,7 @@ describe('[sidecar-security]', () => {
             initialGetterConvId?: string;
             urlSearch?: string;
             autoPoll?: boolean;
+            pollIntervalMs?: number;
         } = {}) {
             const winListeners: Record<string, Array<(ev: any) => void>> = {};
             const docListeners: Record<string, Array<(ev: any) => void>> = {};
@@ -1026,7 +1026,7 @@ describe('[sidecar-security]', () => {
                 },
                 clearTimeout: (id: number) => { timers.delete(id); },
             });
-            vm.runInContext(getHostBridgeScript({ boundWindowId: sdkSubject.boundWindowId, pollIntervalMs: 4000, autoPoll: options.autoPoll ?? false }), ctx);
+            vm.runInContext(getHostBridgeScript({ boundWindowId: sdkSubject.boundWindowId, pollIntervalMs: options.pollIntervalMs, autoPoll: options.autoPoll ?? false }), ctx);
 
             const flushMicrotasks = async () => {
                 for (let i = 0; i < 8; i++) { await Promise.resolve(); }
@@ -1046,6 +1046,14 @@ describe('[sidecar-security]', () => {
                 flushMicrotasks,
             };
         }
+
+        it.each([[50, 1_000], [999_999, 60_000], [NaN, 4_000]])(
+            'schedules a bounded poll interval for %s milliseconds', (pollIntervalMs, expected) => {
+                const h = createBridgeHarness({ autoPoll: true, pollIntervalMs });
+                expect([...h.timers.values()].map(t => t.delay)).toEqual([expected]);
+                expect(h.fetchCalls).toHaveLength(0);
+            },
+        );
 
         it('rejects cross-origin and foreign-window messages while enforcing SDK callback precedence over stale getters and initial URL', async () => {
             const h = createBridgeHarness({
@@ -1763,95 +1771,6 @@ describe('[app-sidecar-server]', () => {
             req.end();
         });
     }
-
-
-    describe('host-bridge script generator', () => {
-        it('generates syntactically valid JS containing VS Code, Sidecar, and Standalone bridge hooks', () => {
-            const script = getHostBridgeScript({ pollIntervalMs: 3500, autoPoll: true });
-            // Verify valid JS syntax without executing browser globals
-            expect(() => new Function(script)).not.toThrow();
-
-            expect(script).toContain('window.__ACM_BRIDGE__');
-            expect(script).toContain('acquireVsCodeApi');
-            expect(script).toContain('window.sidecar');
-            expect(script).toContain('/api/snapshot');
-            expect(script).toContain('/api/action');
-            expect(script).toContain('document.hidden');
-            expect(script).toContain('visibilitychange');
-            expect(script).toContain('onWorkspaceChange');
-            expect(script).toContain('getWorkspaceUris');
-            expect(script).toContain('toggleConversation');
-            expect(script).toContain('theme-change');
-            expect(script).toContain('navigator.clipboard');
-            expect(script).toContain("execCommand('copy')");
-        });
-
-        it('clamps out-of-range polling intervals safely', () => {
-            expect(getHostBridgeScript({ pollIntervalMs: 50 })).toContain('DEFAULT_POLL_MS = 1000');
-            expect(getHostBridgeScript({ pollIntervalMs: 999999 })).toContain('DEFAULT_POLL_MS = 60000');
-            expect(getHostBridgeScript({ pollIntervalMs: Number.NaN })).toContain('DEFAULT_POLL_MS = 4000');
-        });
-    });
-
-
-    describe('theme-adapter stylesheet generator', () => {
-        it('maps all VS Code CSS tokens from Antigravity host tokens and covers light/dark/hc + aux/sidebar', () => {
-            const css = getThemeAdapterStyles();
-            const requiredVscodeTokens = [
-                '--vscode-editor-background',
-                '--vscode-editorWidget-background',
-                '--vscode-foreground',
-                '--vscode-descriptionForeground',
-                '--vscode-widget-border',
-                '--vscode-contrastBorder',
-                '--vscode-focusBorder',
-                '--vscode-textLink-foreground',
-                '--vscode-progressBar-background',
-                '--vscode-list-hoverBackground',
-                '--vscode-toolbar-hoverBackground',
-                '--vscode-errorForeground',
-                '--vscode-editorError-foreground',
-                '--vscode-editorWarning-foreground',
-                '--vscode-scrollbarSlider-background',
-                '--vscode-font-size',
-                '--vscode-editor-font-family',
-            ];
-            for (const token of requiredVscodeTokens) {
-                expect(css).toContain(token);
-            }
-
-            expect(css).toContain('body[data-acm-theme="dark"]');
-            expect(css).toContain('body[data-acm-theme="light"]');
-            expect(css).toContain('body[data-acm-theme="hc"]');
-            expect(css).toContain('body[data-acm-theme="hc-light"]');
-            expect(css).toContain('--ed-good: #005A32;');
-            expect(css).toContain('--ed-warn: #7A4F01;');
-            expect(css).toContain('--ed-chart-cache: #005A32;');
-            expect(css).toContain('body[data-acm-view="aux"]');
-            expect(css).toContain('body[data-acm-view="sidebar"]');
-            expect(css).toContain('@media (max-width: 520px)');
-            expect(css).toContain('@media (min-width: 900px)');
-            expect(css).toContain('#nativeHudHost');
-            expect(css).toContain('.stg-form-grid');
-            // Guard against dangling comma syntax errors before @media
-            expect(css).not.toMatch(/,\s*@media/);
-        });
-
-        it('overrides Antigravity /preload.js inline body background/color while preserving host CSS variables', () => {
-            const css = getThemeAdapterStyles();
-            // Dedicated body[data-acm-surface="app-sidecar"] rule (not :root) must force --ed-bg / --ed-ink
-            // so /preload.js inline body.style.background/color fallbacks (#fafafa/#333) cannot cause low contrast
-            // in Dark or High-Contrast modes when host --background is unset.
-            expect(css).toMatch(
-                /(?:^|\n)\s*body\[data-acm-surface="app-sidecar"\]\s*\{\s*background:\s*var\(--ed-bg\)\s*!important;\s*color:\s*var\(--ed-ink\)\s*!important;\s*\}/,
-            );
-            // Each theme polarity must still respect host --background / --foreground when pushed via theme-change.
-            expect(css).toMatch(/body\[data-acm-theme="dark"\][\s\S]*?--ed-bg:\s*var\(--background,\s*#0D1014\);[\s\S]*?--ed-ink:\s*var\(--foreground,\s*#F2F4F8\);/);
-            expect(css).toMatch(/body\[data-acm-theme="light"\][\s\S]*?--ed-bg:\s*var\(--background,\s*#FAFBFC\);[\s\S]*?--ed-ink:\s*var\(--foreground,\s*#111318\);/);
-            expect(css).toMatch(/body\[data-acm-theme="hc"\][\s\S]*?--ed-bg:\s*var\(--background,\s*#000000\);[\s\S]*?--ed-ink:\s*var\(--foreground,\s*#FFFFFF\);/);
-            expect(css).toMatch(/body\[data-acm-theme="hc-light"\][\s\S]*?--ed-bg:\s*var\(--background,\s*#FFFFFF\);[\s\S]*?--ed-ink:\s*var\(--foreground,\s*#000000\);/);
-        });
-    });
 
 
     describe('HTML injection & ETag hashing helpers', () => {

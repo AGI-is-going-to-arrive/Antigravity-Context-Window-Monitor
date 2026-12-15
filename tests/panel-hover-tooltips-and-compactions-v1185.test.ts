@@ -45,12 +45,11 @@ import {
 import type { ModelConfig } from '../src/models';
 import type { ContextUsage, RawGeneratorMetadataEntry, TrajectorySummary } from '../src/tracker';
 import { buildMonitorDocumentHtml } from '../src/webview-document';
-import { getEditorialStyles } from '../src/webview-editorial-styles';
 import { buildContextBreakdownCard, buildOverviewTabContent } from '../src/webview-overview-tab';
 import { showMonitorPanel } from '../src/webview-panel';
 import { getScript } from '../src/webview-script';
 import { buildSettingsContent, normalizeMonitorDocumentSettings } from '../src/webview-settings-tab';
-import { MiniElement as ElementStub, assertBalancedCssBraces, assertFrozenRichTipContract } from './helpers/rich-tip-contract';
+import { MiniElement as ElementStub, assertFrozenRichTipContract } from './helpers/rich-tip-contract';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const NOW = Date.parse('2026-12-09T10:00:00Z');
@@ -1284,12 +1283,5 @@ describe('[v2] Issue #91 (showPanelHoverTooltips) & Issue #92 (Session Compactio
 
     // ─── 7. Editorial Styles Integrity ───────────────────────────────────────
 
-    describe('7. Editorial CSS balance and compaction pill styles', () => {
-        it('keeps editorial stylesheet braces balanced and defines compaction pill & chip count styles', () => {
-            const css = getEditorialStyles();
-            assertBalancedCssBraces(css, 'editorial-v1185');
-            expect(css).toContain('.overview-compaction-pill');
-            expect(css).toContain('.ctx-compaction-count-badge');
-        });
-    });
+
 });

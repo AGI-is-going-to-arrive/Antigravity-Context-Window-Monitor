@@ -20,7 +20,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -33,8 +33,8 @@ function resolveChromiumPath() {
         process.env.ACM_GATE_CHROMIUM,
         '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
         '/Applications/Chromium.app/Contents/MacOS/Chromium',
-        '/usr/bin/chromium',
         '/usr/bin/google-chrome',
+        '/usr/bin/chromium',
         '/usr/bin/chromium-browser',
     ];
     if (process.platform === 'win32') {
@@ -133,8 +133,8 @@ export async function runV2DashboardE2e(temp, runId) {
     const env = {
         HOME: temp,
         USERPROFILE: temp,
-        APPDATA: temp,
-        LOCALAPPDATA: temp,
+        APPDATA: join(temp, 'AppData', 'Roaming'),
+        LOCALAPPDATA: join(temp, 'AppData', 'Local'),
         TMPDIR: temp,
         TMP: temp,
         TEMP: temp,
@@ -143,9 +143,13 @@ export async function runV2DashboardE2e(temp, runId) {
         XDG_STATE_HOME: temp,
         PATH: process.env.PATH,
         ACM_APP_VERSION: version,
-        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+        ...Object.fromEntries(['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)']
+            .filter(key => process.env[key]).map(key => [key, process.env[key]])),
         AGENT_BROWSER_NO_WEBMCP: '1',
+        AGENT_BROWSER_NO_VERSION_CHECK: '1',
     };
+    // On Windows the browser cannot start when both profile directories alias USERPROFILE.
+    for (const dir of [env.APPDATA, env.LOCALAPPDATA]) { mkdirSync(dir, { recursive: true }); }
 
     const client = await build({
         entryPoints: [join(root, 'src/client/browser/webview-main.ts')],
@@ -198,55 +202,60 @@ export async function runV2DashboardE2e(temp, runId) {
         }],
     });
 
-    const htmlUrls = new Map();
+    const evidence = [];
+    // Keep profile state, page errors and the browser process private to each locale.
     for (const lang of ['en', 'zh']) {
         const bytes = renderRestrictedFixture(renderer.outputFiles[0].contents, lang, temp, env);
         const outPath = join(temp, `v2-${lang}.html`);
         writeFileSync(outPath, bytes, { mode: 0o600, flag: 'wx' });
-        htmlUrls.set(lang, pathToFileURL(outPath).href);
-    }
+        const url = pathToFileURL(outPath).href;
+        const session = `v2-${runId.slice(0, 8)}-${lang}`;
+        const scratch = makeBrowserScratch(temp, session);
+        const browserEnv = {
+            ...env,
+            AGENT_BROWSER_SOCKET_DIR: scratch,
+            TMPDIR: scratch,
+            TMP: scratch,
+            TEMP: scratch,
+        };
+        const args = [
+            '--session', session,
+            '--executable-path', chrome,
+            '--profile', join(scratch, 'profile'),
+            '--allow-file-access',
+            '--args', '--disable-background-networking,--disable-component-update,--no-first-run,--host-resolver-rules=MAP * ~NOTFOUND',
+            '--json',
+        ];
+        const browser = (command, input) => {
+            let raw;
+            try {
+                raw = execFileSync('agent-browser', [...args, ...command], {
+                    cwd: temp,
+                    env: browserEnv,
+                    input,
+                    windowsHide: true,
+                    encoding: 'utf8',
+                    timeout: 30_000,
+                    maxBuffer: 2 * 1024 * 1024,
+                });
+            } catch (error) {
+                // Report the failed operation even if a Windows profile handle delays cleanup.
+                console.error(lang, command[0], error.code ?? error.status, error.stdout?.slice(0, 300));
+                throw error;
+            }
+            const reply = JSON.parse(raw);
+            assert.equal(reply.success, true, `Browser command failed: ${command.join(' ')}`);
+            return reply.data;
+        };
+        const evaluate = expression => browser(['eval', '--stdin'], expression).result;
+        const page = (fn, ...values) => evaluate('(' + fn.toString() + ')(...' + JSON.stringify(values) + ')');
+        let opened = false;
 
-    const session = `v2-${runId.slice(0, 8)}`;
-    const scratch = makeBrowserScratch(temp, session);
-    const browserEnv = {
-        ...env,
-        AGENT_BROWSER_SOCKET_DIR: scratch,
-        TMPDIR: scratch,
-        TMP: scratch,
-        TEMP: scratch,
-    };
-    const args = [
-        '--session', session,
-        '--executable-path', chrome,
-        '--profile', join(scratch, 'profile'),
-        '--allow-file-access',
-        '--args', '--disable-background-networking,--disable-component-update,--no-first-run,--host-resolver-rules=MAP * ~NOTFOUND',
-        '--json',
-    ];
-    const browser = (command, input) => {
-        const raw = execFileSync('agent-browser', [...args, ...command], {
-            cwd: temp,
-            env: browserEnv,
-            input,
-            encoding: 'utf8',
-            timeout: 30_000,
-            maxBuffer: 2 * 1024 * 1024,
-        });
-        const reply = JSON.parse(raw);
-        assert.equal(reply.success, true, `Browser command failed: ${command.join(' ')}`);
-        return reply.data;
-    };
-    const evaluate = expression => browser(['eval', '--stdin'], expression).result;
-    const page = (fn, ...values) => evaluate('(' + fn.toString() + ')(...' + JSON.stringify(values) + ')');
-    const evidence = [];
-    let opened = false;
+        try {
+            browser(['open', 'about:blank']);
+            opened = true;
+            browser(['set', 'offline', 'on']);
 
-    try {
-        browser(['open', 'about:blank']);
-        opened = true;
-        browser(['set', 'offline', 'on']);
-
-        for (const [lang, url] of htmlUrls) {
             const flow = (name, fn) => {
                 let executedMatchers = 0;
                 fn((actual, wanted, detail = '') => {
@@ -576,12 +585,12 @@ export async function runV2DashboardE2e(temp, runId) {
                 );
                 check(browser(['errors']).errors, [], 'zero runtime browser errors');
             });
-        }
-    } finally {
-        try {
-            if (opened) { browser(['close']); }
         } finally {
-            rmSync(scratch, { recursive: true, force: true });
+            try {
+                if (opened) { browser(['close']); }
+            } finally {
+                rmSync(scratch, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+            }
         }
     }
 

@@ -20,92 +20,26 @@ import {
 } from '../src/discovery';
 
 describe('discovery.ts', () => {
-    describe('buildExpectedWorkspaceId', () => {
-        it('should handle standard Posix workspace URIs', () => {
-            const uri = 'file:///Users/foo/bar';
-            expect(buildExpectedWorkspaceId(uri)).toBe('file_Users_foo_bar');
-        });
-
-        it('should replace hyphens with underscores on all platforms', () => {
-            const uri = 'file:///Users/foo/my-project';
-            expect(buildExpectedWorkspaceId(uri)).toBe('file_Users_foo_my_project');
-        });
-
-        it('should handle percent-encoded spaces (%20) → _20', () => {
-            // The LS keeps raw %20, replacing % → _, producing _20
-            const uri = 'file:///Users/yangjunjie/Desktop/linux%20do/final/test';
-            expect(buildExpectedWorkspaceId(uri)).toBe(
-                'file_Users_yangjunjie_Desktop_linux_20do_final_test'
-            );
-        });
-
-        it('should handle multiple percent-encoded characters', () => {
-            const uri = 'file:///Users/foo/my%20project%20v2';
-            expect(buildExpectedWorkspaceId(uri)).toBe('file_Users_foo_my_20project_20v2');
-        });
-
-        it('should handle parentheses, @, # and other special chars', () => {
-            // Catch-all regex replaces ALL non-alphanumeric chars
-            const uri = 'file:///Users/foo/project(v2)';
-            expect(buildExpectedWorkspaceId(uri)).toBe('file_Users_foo_project_v2_');
-        });
-
-        it('should handle percent-encoded CJK characters (Chinese folder names)', () => {
-            // 简历投递 encoded as %E7%AE%80%E5%8E%86%E6%8A%95%E9%80%92
-            // The /% boundary produces adjacent _'s which must be collapsed
-            const uri = 'file:///Users/yangjunjie/Desktop/%E7%AE%80%E5%8E%86%E6%8A%95%E9%80%92';
-            expect(buildExpectedWorkspaceId(uri)).toBe(
-                'file_Users_yangjunjie_Desktop_E7_AE_80_E5_8E_86_E6_8A_95_E9_80_92'
-            );
-        });
-
-        it('should handle mixed space and CJK percent-encoded paths', () => {
-            // /linux do/简历 → /linux%20do/%E7%AE%80%E5%8E%86
-            const uri = 'file:///Users/yangjunjie/Desktop/linux%20do/%E7%AE%80%E5%8E%86';
-            expect(buildExpectedWorkspaceId(uri)).toBe(
-                'file_Users_yangjunjie_Desktop_linux_20do_E7_AE_80_E5_8E_86'
-            );
-        });
-
-        it('should handle Japanese percent-encoded characters', () => {
-            // テスト encoded as %E3%83%86%E3%82%B9%E3%83%88
-            const uri = 'file:///Users/foo/%E3%83%86%E3%82%B9%E3%83%88';
-            expect(buildExpectedWorkspaceId(uri)).toBe(
-                'file_Users_foo_E3_83_86_E3_82_B9_E3_83_88'
-            );
-        });
-
-        it('should handle vscode-remote URIs without decoding authority', () => {
-            const uri = 'vscode-remote://wsl%2BUbuntu/home/user/project';
-            expect(buildExpectedWorkspaceId(uri)).toBe('file_home_user_project');
-        });
-
-        if (process.platform === 'win32') {
-            it('should handle Windows workspace URIs with colon encoding', () => {
-                const uri = 'file:///c:/Users/8bit/project';
-                // Step 1: file_c:/Users/8bit/project
-                // Step 2: file_c_3A_/Users/8bit/project
-                // Step 3: file_c_3A__Users_8bit_project
-                // Step 4 (regex /__+/): file_c_3A_Users_8bit_project
-                const result = buildExpectedWorkspaceId(uri);
-                expect(result).toBe('file_c_3A_Users_8bit_project');
-            });
-
-            it('should handle hyphens on Windows', () => {
-                const uri = 'file:///c:/my-project';
-                const result = buildExpectedWorkspaceId(uri);
-                expect(result).toBe('file_c_3A_my_project');
-            });
-
-            it('should handle percent-encoded Windows drive letters without decoding', () => {
-                // %3A stays raw: % → _ produces _3A, then : replacement also applies
-                const uri = 'file:///c%3A/Users/foo/my-project';
-                const result = buildExpectedWorkspaceId(uri);
-                // %3A → _3A (percent replaced), then : encoding also runs
-                expect(result).toBe('file_c_3A_Users_foo_my_project');
-            });
-        }
+    it.each([
+        ['file:///Users/foo/bar', 'file_Users_foo_bar'],
+        ['file://localhost/Users/foo/bar', 'file_Users_foo_bar'],
+        ['file:///Users/foo/my-project', 'file_Users_foo_my_project'],
+        ['file:///Users/foo/my%20project%20v2', 'file_Users_foo_my_20project_20v2'],
+        ['file:///Users/foo/project(v2)', 'file_Users_foo_project_v2_'],
+        ['file:///Users/foo/%E7%AE%80%E5%8E%86', 'file_Users_foo_E7_AE_80_E5_8E_86'],
+        ['file:///Users/foo/linux%20do/%E7%AE%80', 'file_Users_foo_linux_20do_E7_AE_80'],
+        ['file:///Users/foo/%E3%83%86%E3%82%B9%E3%83%88', 'file_Users_foo_E3_83_86_E3_82_B9_E3_83_88'],
+        ['vscode-remote://wsl%2BUbuntu/home/user/project', 'file_home_user_project'],
+        ['file:///c%3A/Users/foo/my-project', 'file_c_3A_Users_foo_my_project'],
+    ])('preserves the server workspace ID for %s', (uri, id) => {
+        expect(buildExpectedWorkspaceId(uri)).toBe(id);
     });
+
+    if (process.platform === 'win32') {
+        it('encodes the Windows drive separator exactly once', () => {
+            expect(buildExpectedWorkspaceId('file:///c:/Users/8bit/my-project')).toBe('file_c_3A_Users_8bit_my_project');
+        });
+    }
 
     describe('extractPid', () => {
         it('should extract PID from a ps-style line', () => {
@@ -159,160 +93,33 @@ describe('discovery.ts', () => {
             return `language_server_windows --csrf_token token${suffix}`;
         }
 
-        // ─── Basic behavior ─────────────────────────────────────────────
-        it('falls back to the first line when workspaceUri is missing', () => {
-            const lines = [makeLine('ws_a'), makeLine('ws_b')];
-            expect(selectMatchingProcessLine(lines)).toBe(lines[0]);
+        it('returns no candidate when the process list is empty', () => {
+            expect(selectMatchingProcessLine([])).toBeNull();
+            expect(selectMatchingProcessLine([], workspaceUriForCurrentPlatform('project'))).toBeNull();
         });
 
-        it('returns the exact workspace match when one exists', () => {
-            const workspaceUri = workspaceUriForCurrentPlatform('project-b');
-            const expected = buildExpectedWorkspaceId(workspaceUri);
-            const lines = [makeLine('other_workspace'), makeLine(expected)];
-            expect(selectMatchingProcessLine(lines, workspaceUri)).toBe(lines[1]);
+        it('prefers the shared server even when a legacy server has an exact workspace match', () => {
+            const uri = workspaceUriForCurrentPlatform('project');
+            const lines = [makeLine(buildExpectedWorkspaceId(uri)), makeLine('unrelated'), makeLine()];
+            expect(selectMatchingProcessLine(lines, uri)).toBe(lines[2]);
         });
 
-        it('returns null for empty input', () => {
-            expect(selectMatchingProcessLine([], workspaceUriForCurrentPlatform('project-e'))).toBe(null);
+        it.each([
+            workspaceUriForCurrentPlatform('my-project'),
+            workspaceUriForCurrentPlatform('%E6%95%B0%E6%8D%AE'),
+            'vscode-remote://wsl%2BUbuntu/home/user/project',
+        ])('selects an exact server for %s and falls back when it is absent', uri => {
+            const others = [makeLine('workspace_a'), makeLine('workspace_b')];
+            const match = makeLine(buildExpectedWorkspaceId(uri));
+            expect(selectMatchingProcessLine([...others, match], uri)).toBe(match);
+            expect(selectMatchingProcessLine(others, uri)).toBe(others[0]);
+            expect(selectMatchingProcessLine([others[0]], uri)).toBe(others[0]);
+            expect(selectMatchingProcessLine([makeLine()], uri)).toBe(makeLine());
         });
 
-        it('returns null for empty input without workspaceUri', () => {
-            expect(selectMatchingProcessLine([])).toBe(null);
-        });
-
-        it('prefers new-style LS (no workspace_id) over exact workspace_id match', () => {
-            // Antigravity 1.22.2+: new shared LS (no workspace_id) is preferred
-            // over old per-workspace LS (with matching workspace_id)
-            const workspaceUri = workspaceUriForCurrentPlatform('project-f');
-            const expected = buildExpectedWorkspaceId(workspaceUri);
-            const lines = [makeLine(), makeLine('unrelated_workspace'), makeLine(expected)];
-            // Priority 1: new-style (no workspace_id) → lines[0]
-            expect(selectMatchingProcessLine(lines, workspaceUri)).toBe(lines[0]);
-        });
-
-        // ─── Fallback behavior (shared LS / multi-window) ──────────────
-        it('falls back to first line when workspaceUri exists but no line matches', () => {
-            const workspaceUri = workspaceUriForCurrentPlatform('project-c');
-            const lines = [makeLine('different_workspace')];
-            expect(selectMatchingProcessLine(lines, workspaceUri)).toBe(lines[0]);
-        });
-
-        it('falls back to first line when lines do not include a workspace_id flag', () => {
-            const workspaceUri = workspaceUriForCurrentPlatform('project-d');
-            const lines = [makeLine()];
-            expect(selectMatchingProcessLine(lines, workspaceUri)).toBe(lines[0]);
-        });
-
-        it('falls back to first line among multiple non-matching LS processes', () => {
-            const workspaceUri = workspaceUriForCurrentPlatform('my-project');
-            const lines = [
-                makeLine('workspace_a'),
-                makeLine('workspace_b'),
-                makeLine('workspace_c'),
-            ];
-            expect(selectMatchingProcessLine(lines, workspaceUri)).toBe(lines[0]);
-        });
-
-        it('falls back to first line when only one LS has no workspace_id and no match exists', () => {
-            const workspaceUri = workspaceUriForCurrentPlatform('unrelated');
-            const lines = [makeLine(), makeLine('some_other_ws')];
-            // First line has no workspace_id so extractWorkspaceId returns null,
-            // no match → fallback to lines[0]
-            expect(selectMatchingProcessLine(lines, workspaceUri)).toBe(lines[0]);
-        });
-
-        // ─── Multi-window scenario simulation ──────────────────────────
-        // Simulates: Window A opens workspace X, LS started with workspace X.
-        // Window B opens workspace Y → no match → should fallback to shared LS.
-        it('second window with different workspace falls back to shared LS', () => {
-            // LS was started for workspace "data-analysis"
-            const lsWorkspaceId = buildExpectedWorkspaceId(
-                workspaceUriForCurrentPlatform('data-analysis')
-            );
-            const lines = [makeLine(lsWorkspaceId)];
-
-            // Window B has workspace "my-extension" — doesn't match LS
-            const windowBUri = workspaceUriForCurrentPlatform('my-extension');
-            const result = selectMatchingProcessLine(lines, windowBUri);
-            expect(result).toBe(lines[0]);
-            // Should still be usable (has csrf_token)
-            expect(result).toContain('--csrf_token');
-        });
-
-        // Simulates: Two LS processes for two workspaces, third window opens a
-        // third workspace → should fallback to first LS.
-        it('third window falls back to first of multiple LS processes', () => {
-            const wsA = buildExpectedWorkspaceId(workspaceUriForCurrentPlatform('ws-a'));
-            const wsB = buildExpectedWorkspaceId(workspaceUriForCurrentPlatform('ws-b'));
-            const lines = [makeLine(wsA), makeLine(wsB)];
-
-            const windowCUri = workspaceUriForCurrentPlatform('ws-c');
-            expect(selectMatchingProcessLine(lines, windowCUri)).toBe(lines[0]);
-        });
-
-        // ─── Exact match still preferred ────────────────────────────────
-        it('exact match is preferred over fallback even when first line differs', () => {
-            const targetUri = workspaceUriForCurrentPlatform('target-project');
-            const targetId = buildExpectedWorkspaceId(targetUri);
-            const lines = [makeLine('wrong_ws'), makeLine('also_wrong'), makeLine(targetId)];
-            // Should find exact match at index 2, not fallback to index 0
-            expect(selectMatchingProcessLine(lines, targetUri)).toBe(lines[2]);
-        });
-
-        // ─── Edge cases ─────────────────────────────────────────────────
-        it('handles workspaceUri with empty string (no folder opened)', () => {
-            // Empty string is truthy, so it enters the matching branch
-            const lines = [makeLine('some_ws')];
-            // buildExpectedWorkspaceId('') produces '' after replacements
-            // which won't match 'some_ws', so falls back to lines[0]
-            expect(selectMatchingProcessLine(lines, '')).toBe(lines[0]);
-        });
-
-        it('handles undefined workspaceUri explicitly', () => {
-            const lines = [makeLine('ws_a')];
-            expect(selectMatchingProcessLine(lines, undefined)).toBe(lines[0]);
-        });
-
-        if (process.platform === 'win32') {
-            // Windows-specific: workspace URIs with drive letters and CJK paths
-            it('Windows: matches workspace with drive letter colon encoding', () => {
-                const uri = 'file:///c:/Users/8bit/Desktop/project';
-                const expectedId = buildExpectedWorkspaceId(uri);
-                const lines = [makeLine('wrong'), makeLine(expectedId)];
-                expect(selectMatchingProcessLine(lines, uri)).toBe(lines[1]);
-            });
-
-            it('Windows: falls back when CJK workspace URI does not match LS workspace', () => {
-                // LS started for Chinese path "数据", Window opens for "antigravity"
-                const lsUri = 'file:///c:/Users/8bit/Desktop/%E6%95%B0%E6%8D%AE';
-                const lsId = buildExpectedWorkspaceId(lsUri);
-                const lines = [makeLine(lsId)];
-
-                const windowUri = 'file:///c:/Users/8bit/Desktop/antigravity';
-                expect(selectMatchingProcessLine(lines, windowUri)).toBe(lines[0]);
-            });
-
-            it('Windows: exact match for CJK workspace URI', () => {
-                const uri = 'file:///c:/Users/8bit/Desktop/%E6%95%B0%E6%8D%AE';
-                const expectedId = buildExpectedWorkspaceId(uri);
-                const lines = [makeLine('other'), makeLine(expectedId)];
-                expect(selectMatchingProcessLine(lines, uri)).toBe(lines[1]);
-            });
-        }
-
-        // ─── WSL / vscode-remote URIs ───────────────────────────────────
-        it('handles vscode-remote workspace URI with fallback', () => {
-            const wslUri = 'vscode-remote://wsl%2BUbuntu/home/user/project';
-            const lines = [makeLine('completely_different_ws')];
-            // No match → falls back to first LS
-            expect(selectMatchingProcessLine(lines, wslUri)).toBe(lines[0]);
-        });
-
-        it('handles vscode-remote workspace URI with exact match', () => {
-            const wslUri = 'vscode-remote://wsl%2BUbuntu/home/user/project';
-            const expectedId = buildExpectedWorkspaceId(wslUri);
-            const lines = [makeLine('other'), makeLine(expectedId)];
-            expect(selectMatchingProcessLine(lines, wslUri)).toBe(lines[1]);
+        it.each(['', undefined])('uses the first server for an empty workspace (%s)', uri => {
+            const lines = [makeLine('workspace_a'), makeLine('workspace_b')];
+            expect(selectMatchingProcessLine(lines, uri)).toBe(lines[0]);
         });
     });
 
@@ -730,89 +537,8 @@ describe('extractWslDistro', () => {
     });
 });
 
-// ─── Backoff Constants & Behavior ────────────────────────────────────────────
-// Tests verify that the discovery backoff caps at a lower interval than
-// the RPC backoff, ensuring fast LS detection in multi-window scenarios.
-
-describe('backoff constants', () => {
-    // Import from constants to verify the actual values used at runtime
-    let MAX_BACKOFF_INTERVAL_MS: number;
-    let MAX_DISCOVERY_BACKOFF_MS: number;
-
-    // Dynamic import so the test doesn't fail if the module has side effects
-    it('loads constants', async () => {
-        const mod = await import('../src/constants');
-        MAX_BACKOFF_INTERVAL_MS = mod.MAX_BACKOFF_INTERVAL_MS;
-        MAX_DISCOVERY_BACKOFF_MS = mod.MAX_DISCOVERY_BACKOFF_MS;
-        expect(MAX_BACKOFF_INTERVAL_MS).toBeTypeOf('number');
-        expect(MAX_DISCOVERY_BACKOFF_MS).toBeTypeOf('number');
-    });
-
-    it('discovery backoff cap is strictly lower than RPC backoff cap', async () => {
-        const mod = await import('../src/constants');
-        expect(mod.MAX_DISCOVERY_BACKOFF_MS).toBeLessThan(mod.MAX_BACKOFF_INTERVAL_MS);
-    });
-
-    it('discovery backoff cap is at most 15 seconds', async () => {
-        const mod = await import('../src/constants');
-        expect(mod.MAX_DISCOVERY_BACKOFF_MS).toBeLessThanOrEqual(15_000);
-    });
-
-    it('RPC backoff cap is 60 seconds', async () => {
-        const mod = await import('../src/constants');
-        expect(mod.MAX_BACKOFF_INTERVAL_MS).toBe(60_000);
-    });
-
-    // Simulate the backoff calculation used in handleLsFailure
-    function computeBackoff(baseMs: number, failures: number, maxMs: number): number {
-        return Math.min(baseMs * Math.pow(2, failures - 1), maxMs);
-    }
-
-    it('discovery backoff sequence caps at 15s (base=5s)', async () => {
-        const mod = await import('../src/constants');
-        const base = 5000;
-        const max = mod.MAX_DISCOVERY_BACKOFF_MS;
-
-        expect(computeBackoff(base, 1, max)).toBe(5000);   // 5s
-        expect(computeBackoff(base, 2, max)).toBe(10000);  // 10s
-        expect(computeBackoff(base, 3, max)).toBe(15000);  // 15s (capped)
-        expect(computeBackoff(base, 4, max)).toBe(15000);  // still 15s
-        expect(computeBackoff(base, 5, max)).toBe(15000);  // still 15s
-        expect(computeBackoff(base, 10, max)).toBe(15000); // still 15s
-    });
-
-    it('RPC backoff sequence caps at 60s (base=5s)', async () => {
-        const mod = await import('../src/constants');
-        const base = 5000;
-        const max = mod.MAX_BACKOFF_INTERVAL_MS;
-
-        expect(computeBackoff(base, 1, max)).toBe(5000);   // 5s
-        expect(computeBackoff(base, 2, max)).toBe(10000);  // 10s
-        expect(computeBackoff(base, 3, max)).toBe(20000);  // 20s
-        expect(computeBackoff(base, 4, max)).toBe(40000);  // 40s
-        expect(computeBackoff(base, 5, max)).toBe(60000);  // 60s (capped)
-        expect(computeBackoff(base, 6, max)).toBe(60000);  // still 60s
-    });
-
-    it('custom base interval still respects discovery cap', async () => {
-        const mod = await import('../src/constants');
-        const base = 10000; // user set 10s polling interval
-        const max = mod.MAX_DISCOVERY_BACKOFF_MS;
-
-        expect(computeBackoff(base, 1, max)).toBe(10000);  // 10s
-        expect(computeBackoff(base, 2, max)).toBe(15000);  // 15s (capped, not 20s)
-        expect(computeBackoff(base, 3, max)).toBe(15000);  // still 15s
-    });
-
-    it('base interval of 1s reaches discovery cap quickly', async () => {
-        const mod = await import('../src/constants');
-        const base = 1000;
-        const max = mod.MAX_DISCOVERY_BACKOFF_MS;
-
-        expect(computeBackoff(base, 1, max)).toBe(1000);   // 1s
-        expect(computeBackoff(base, 2, max)).toBe(2000);   // 2s
-        expect(computeBackoff(base, 3, max)).toBe(4000);   // 4s
-        expect(computeBackoff(base, 4, max)).toBe(8000);   // 8s
-        expect(computeBackoff(base, 5, max)).toBe(15000);  // 15s (capped, not 16s)
-    });
+it('allows faster rediscovery than failed RPC retries', async () => {
+    const { MAX_DISCOVERY_BACKOFF_MS, MAX_BACKOFF_INTERVAL_MS } = await import('../src/constants');
+    expect(MAX_DISCOVERY_BACKOFF_MS).toBe(15_000);
+    expect(MAX_BACKOFF_INTERVAL_MS).toBe(60_000);
 });

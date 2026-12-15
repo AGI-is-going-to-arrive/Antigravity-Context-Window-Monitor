@@ -55,7 +55,7 @@ import type {
 import { buildPricingTabContent, getPricingTabStyles } from './pricing-panel';
 import { createBatchPricingLookup, getOrchestratorBaseMapping, PricingStore, selectPricingModel, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
 import type { GMCallEntry, GMConversationData, GMSummary } from './gm-tracker';
-import { buildGMMatchKey, isValidCallTimestamp } from './gm/parser';
+import { isValidCallTimestamp } from './gm/parser';
 import { extractValidStepAnchor } from './gm/tracker';
 import type { RequestHistoryCall } from './core/request-history';
 import { ICON } from './webview-icons';
@@ -752,7 +752,7 @@ function requestModelLookup(custom: Record<string, ModelPricing>, mode?: Orchest
             tariff = {
                 inUsd: price.input, outUsd: price.output, cacheReadUsd: price.cacheRead,
                 cacheWrite5mUsd: price.cacheWrite5m ?? price.cacheWrite,
-                cacheWrite1hUsd: price.cacheWrite1h ?? price.cacheWrite5m ?? price.cacheWrite,
+                cacheWrite1hUsd: price.cacheWrite1h,
                 thinkingUsd: price.thinking ?? price.output,
             };
             tariffs.set(price, tariff);
@@ -768,6 +768,28 @@ function measuredCacheTokens(call: RequestHistoryCall) {
     const read = measure(nullable ? call.cacheReadTokensNullable : call.cacheReadTokens);
     const created = measure(nullable ? call.cacheCreationTokensNullable : call.cacheCreationTokens);
     return { cacheReadTokens: read, cacheCreationTokens: created, cacheTelemetryAvailable: read !== null || created !== null };
+}
+
+// Only an execution and its first step prove a duplicate within a trajectory.
+// Preserve the multiplicity of weaker observations without making their IDs
+// depend on token counters or tool steps that can grow during streaming.
+function requestEntries<T extends RequestHistoryCall>(calls: readonly T[], trajectory?: string): Map<string, T> {
+    const entries = new Map<string, T>();
+    const occurrences = new Map<string, number>();
+    for (const call of calls) {
+        const step = extractValidStepAnchor(call.stepIndices);
+        if (call.executionId && step !== null) {
+            const key = JSON.stringify([trajectory, call.executionId, step]);
+            const previous = entries.get(key);
+            if (!previous || previous.stepIndices.length <= call.stepIndices.length) { entries.set(key, call); }
+        } else {
+            const key = JSON.stringify([trajectory, call.executionId, step, call.model || call.responseModel || call.modelDisplay, call.createdAt]);
+            const ordinal = occurrences.get(key) ?? 0;
+            occurrences.set(key, ordinal + 1);
+            entries.set(JSON.stringify([key, ordinal]), call);
+        }
+    }
+    return entries;
 }
 
 /** Live calls replace the entire stored cascade, even when the new trajectory is shorter.
@@ -788,14 +810,8 @@ function encodeRequestHistory(display: DisplayMetadata, live: RequestLedgerRow[]
         const identity = display.displayIdentities.get(conv.cascadeId);
         if (!identity || taken.has(identity.sessionHandle)) { continue; }
         taken.add(identity.sessionHandle);
-        const seen = new Set<string>();
         const calls: RequestHistoryTable['sessions'][number][1] = [];
-        for (const c of conv.calls) {
-            const step = extractValidStepAnchor(c.stepIndices);
-            const fingerprint = JSON.stringify(c.executionId && step !== null ? [c.executionId, step]
-                : [c.executionId, c.createdAt, c.inputTokens, c.outputTokens, c.thinkingTokens, c.cacheReadTokens]);
-            if (seen.has(fingerprint)) { continue; }
-            seen.add(fingerprint);
+        for (const [fingerprint, c] of requestEntries(conv.calls, conv.trajectoryId)) {
             const at = isValidCallTimestamp(c.createdAt) ? Date.parse(c.createdAt) : NaN;
             const timestamp = at >= Date.UTC(2000, 0, 1) && at <= now ? at : null;
             const exact = c.modelAccuracy === 'exact' && c.responseModel;
@@ -854,12 +870,10 @@ function buildRequestLedgerRowsFromTelemetry(options: {
         const identity = display.displayIdentities.get(cascadeId);
         if (!identity) { continue; }
         const { sessionHandle, workspaceHandle } = identity;
-        const calls = conv.calls ?? [];
         const seenSteps = new Set<number>();
-        const occurrences = new Map<string, number>();
         let prevCtxUsed: number | null = null;
-        for (let idx = 0; idx < calls.length; idx++) {
-            const call = calls[idx];
+        let turnIndex = 0;
+        for (const [fingerprint, call] of requestEntries(conv.calls ?? [], conv.trajectoryId)) {
             const { modelLabel, resolvedId, isOrchestrator, tariff } = modelFor(call);
             const tsMs = call.createdAt ? Date.parse(call.createdAt) : NaN;
             const validTsMs = Number.isFinite(tsMs) ? tsMs : null;
@@ -871,12 +885,7 @@ function buildRequestLedgerRowsFromTelemetry(options: {
                 prevCtxUsed = ctxUsed;
             }
             const steps = call.stepIndices ?? [];
-            const fingerprint = call.executionId
-                ? buildGMMatchKey({ executionId: call.executionId, stepIndices: steps, model: call.model, responseModel: call.responseModel })
-                : JSON.stringify([steps, call.startStepIndex, call.model, call.createdAt]);
-            const ordinal = occurrences.get(fingerprint) ?? 0;
-            occurrences.set(fingerprint, ordinal + 1);
-            const callId = display.displayRequestHandle(sessionHandle, JSON.stringify([fingerprint, ordinal]));
+            const callId = display.displayRequestHandle(sessionHandle, fingerprint);
             // GM metadata can broadcast the entire conversation's tool dictionary to
             // multiple requests. Count only invocations on this request's own steps.
             const tools: string[] = [];
@@ -918,7 +927,7 @@ function buildRequestLedgerRowsFromTelemetry(options: {
                 errorCode: call.hasError ? 'RPC_ERROR' : undefined,
                 ...(tools.length ? { toolCategory: classifyRequestToolCategory(undefined, tools) } : {}),
                 ...(!privacyMasked && display.displayPolicy === 'local' && tools.length ? { toolNames: tools } : {}),
-                turnIndex: idx + 1,
+                turnIndex: ++turnIndex,
                 tariff,
                 isPriceableUnpriced: !tariff && ((call.inputTokens ?? 0) > 0 || (call.outputTokens ?? 0) > 0
                     || (cache.cacheReadTokens ?? 0) > 0 || (cache.cacheCreationTokens ?? 0) > 0),

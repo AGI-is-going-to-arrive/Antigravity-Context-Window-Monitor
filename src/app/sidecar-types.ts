@@ -671,6 +671,8 @@ export interface SidecarProvider {
     validateOverlayBridgeAuth?(token: string, origin?: string): boolean;
     /** Optional accessor for the latest frozen D9 observation backing all projected surfaces. */
     getLatestObservation?(): PublishedMonitorObservation | null;
+    /** Drop transient data for a retired, server-projected panel window. */
+    releasePanel?(windowId: string): void;
     /** Optional graceful cleanup on SIGINT/SIGTERM or server shutdown. */
     dispose?(): Promise<void> | void;
 }

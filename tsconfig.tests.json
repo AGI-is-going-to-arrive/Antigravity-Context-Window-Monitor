@@ -1,0 +1,11 @@
+{
+    "extends": "./tsconfig.client.json",
+    "compilerOptions": {
+        "lib": ["ES2024", "DOM", "DOM.Iterable"],
+        "types": ["node", "vscode"],
+        "allowJs": true,
+        "resolveJsonModule": true
+    },
+    "include": ["tests/**/*.ts", "src/types/*.d.ts", "__mocks__/*.ts"],
+    "exclude": ["node_modules"]
+}

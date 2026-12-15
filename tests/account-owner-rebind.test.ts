@@ -10,11 +10,12 @@ import { clearLiveAccountEmailsForTesting, DurableState } from '../src/durable-s
 import { activate, deactivate, flushDurableState, getBillingDaysMap, getWindowSelectionState } from '../src/extension';
 import { GMTracker, type GMTrackerState } from '../src/gm-tracker';
 import { getIdePanelHostBridge, registerIdePanelHostBridge } from '../src/ide-panel-types';
+import { QuotaRunwayTracker, type SerializedQuotaRunwayState } from '../src/quota-runway';
 import * as rpc from '../src/rpc-client';
 import { StatusBarManager } from '../src/statusbar';
 import * as tracker from '../src/tracker';
 import * as panel from '../src/webview-panel';
-import { createTempDirTracker, InMemoryStateBucket } from './helpers/factories';
+import { createTempDirTracker, InMemoryStateBucket, makeModelConfig, makeUserStatusInfo } from './helpers/factories';
 
 const temporary = createTempDirTracker();
 const first = 'first@fixture.invalid';
@@ -142,6 +143,109 @@ function app() {
 }
 
 describe('live account binding after cold startup', () => {
+    it('never treats a switch to a lower quota balance as consumption', async () => {
+        let remainingFraction = 1;
+        const resetTime = new Date(start + 5 * 3_600_000).toISOString();
+        const provider = createSidecarRuntimeProvider({
+            statePath: file, autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false, enableAgyUsageAutoFallback: false,
+            deps: {
+                homedir: () => directory, discoverLS: async () => server, getAllTrajectories: async () => [],
+                fetchFullUserStatus: async () => ({
+                    configs: [makeModelConfig(model, { quotaInfo: { remainingFraction, resetTime } })],
+                    userInfo: email ? makeUserStatusInfo({ email }) : null,
+                }),
+                fetchOrchestratorSettings: async () => null, fetchUserQuotaSummary: async () => null,
+                fetchAvailableModels: async () => null, processActivity: async () => false,
+            },
+        });
+        const poll = async (owner: string, minute: number, fraction: number) => {
+            vi.setSystemTime(start + minute * 60_000);
+            email = owner;
+            remainingFraction = fraction;
+            await provider.pollNow(true);
+            const state = provider.getState();
+            expect(state.userInfo?.email).toBe(owner);
+            expect(Object.keys(state.quotaRunways)).toEqual(['gemini']);
+            return state.quotaRunways.gemini;
+        };
+        try {
+            expect((await poll(first, 0, 1)).burnRatePctPerHour).toBeNull();
+            expect((await poll(first, 5, 0.95)).burnRatePctPerHour).toBe(60);
+            email = '';
+            vi.setSystemTime(start + 7 * 60_000);
+            await provider.pollNow(true);
+            expect(provider.getState().quotaRunways).toEqual({});
+            expect(await poll(second, 10, 0.2)).toMatchObject({ status: 'insufficient_data', estExhaustMs: null });
+            expect((await poll(second, 15, 0.2)).burnRatePctPerHour).toBe(0);
+            expect((await poll(first, 20, 0.9)).burnRatePctPerHour).toBe(30);
+        } finally { await provider.dispose(); }
+    });
+
+    it('keeps a stale peer from restoring the old burn rate after recovery or rollover', () => {
+        const before = new QuotaRunwayTracker();
+        const reset = start + 5 * 3_600_000;
+        before.record('gemini', 1, start, reset, first);
+        before.record('gemini', 0.5, start + 300_000, reset, first);
+        const now = start + 600_000;
+        for (const [fraction, next] of [[0.8, reset], [0.4, reset + 3_600_000]]) {
+            const fresh = QuotaRunwayTracker.deserialize(before.serialize());
+            fresh.record('gemini', fraction, now, next, first);
+            for (const [a, b] of [[before, fresh], [fresh, before]]) {
+                const result = QuotaRunwayTracker.deserialize(a.serialize());
+                result.mergeFrom(b);
+                expect(result.estimate('gemini', now, { account: first }).burnRatePctPerHour).toBeNull();
+                expect(result.getPoolHistory('gemini', first)?.samples.map(sample => sample.remainingFraction)).toEqual([fraction]);
+            }
+        }
+    });
+
+    it('merges scoped App and IDE samples across restarts without assigning legacy data to an account', async () => {
+        const key = 'quotaRunwayState';
+        const open = () => new DurableState(file, { debounceMs: 0 });
+        const read = (store: DurableState) => store.globalBucket().get<SerializedQuotaRunwayState | null>(key, null)!;
+        const write = (store: DurableState, tracker: QuotaRunwayTracker) => store.updateGlobalWithReceipt(key, tracker.serialize());
+        const reset = start + 5 * 3_600_000;
+        const initial = new QuotaRunwayTracker();
+        initial.record('gemini', 0.5, start, reset);
+        initial.record('gemini', 1, start, reset, first);
+        initial.record('gemini', 0.25, start, reset, second);
+        const seed = open();
+        expect((await write(seed, initial)).committed).toBe(true);
+        seed.dispose();
+        clearLiveAccountEmailsForTesting();
+
+        const app = open(), ide = open();
+        const cold = read(app);
+        expect(JSON.stringify(cold)).not.toContain('@fixture.invalid');
+        const capture = (store: DurableState, account: string, remaining: number) => {
+            const tracker = QuotaRunwayTracker.deserialize(read(store));
+            expect(tracker.estimateAll(start, { account })).toEqual({});
+            expect(store.restoredAccountId(account, tracker)).toBeTruthy();
+            tracker.record('gemini', remaining, start + 600_000, reset, account);
+            tracker.mergeFrom(cold);
+            return tracker;
+        };
+        const left = capture(app, first.toUpperCase(), 0.9), right = capture(ide, second, 0.24);
+        const receipts = await Promise.all([write(app, left), write(ide, right)]);
+        expect(receipts.every(receipt => receipt.committed)).toBe(true);
+        app.dispose();
+        ide.dispose();
+        clearLiveAccountEmailsForTesting();
+
+        const reader = open();
+        const saved = read(reader);
+        expect(Object.keys(saved.pools)).toHaveLength(3);
+        expect(JSON.stringify(saved)).not.toContain('@fixture.invalid');
+        const tracker = QuotaRunwayTracker.deserialize(saved);
+        for (const account of [first, second.toUpperCase()]) { reader.restoredAccountId(account, tracker); }
+        const fractions = (account?: string) => tracker.getPoolHistory('gemini', account)?.samples.map(s => s.remainingFraction);
+        expect(fractions(first)).toEqual([1, 0.9]);
+        expect(fractions(second)).toEqual([0.25, 0.24]);
+        expect(fractions()).toEqual([0.5]);
+        expect(tracker.estimateAll(start, { account: '' })).toEqual({});
+        reader.dispose();
+    });
+
     it('does not resurrect acknowledged late calls on the first real App write after identity binding', async () => {
         const cost = await seed(true);
         calls.push(rawCall(2));

@@ -44,6 +44,7 @@ import { getHostBridgeScript, type HostBridgeOptions } from './host-bridge';
 import { getThemeAdapterStyles } from './theme-adapter';
 import type {
     CdpOverlayTargetTab,
+    PanelScope,
     SidecarActionRequest,
     SidecarActionResponse,
     SidecarHealthResponse,
@@ -1065,6 +1066,26 @@ export function createSidecarHandler(
     let standaloneFailedAttempts = 0;
     const activeSessions = new Map<string, StandaloneSessionRecord>();
     const sdkSessions = new Map<string, SdkPanelSessionRecord>();
+
+    // Reloading another panel must not evict an older one that is still polling.
+    function touchSession<T extends { subject: SidecarSubject }>(sessions: Map<string, T>, record: T, scope: PanelScope): void {
+        sessions.delete(record.subject.sessionId);
+        sessions.set(record.subject.sessionId, record);
+        if (sessions.size <= (scope === 'sdk' ? MAX_SDK_SESSIONS : MAX_STANDALONE_SESSIONS)) { return; }
+        const oldest = sessions.values().next().value;
+        if (oldest) {
+            sessions.delete(oldest.subject.sessionId);
+            provider.releasePanel?.(projectionWindowId(inPanelScope(oldest.subject, scope)));
+        }
+    }
+
+    // Boot and compatibility subjects never become the paired identity.
+    function releaseTransientPanel(subject: SidecarSubject): void {
+        if (subject.verifiedPrincipalId === sdkPrincipal && !sdkSessions.has(subject.sessionId)) {
+            provider.releasePanel?.(projectionWindowId(subject));
+        }
+    }
+
     const defaultSdkAuxSubject = inPanelScope({
         verifiedPrincipalId: sdkPrincipal,
         sessionId: `sdk-default-aux-${instanceId.slice(0, 8)}`,
@@ -1211,23 +1232,17 @@ export function createSidecarHandler(
         }
         const sessionToken = crypto.randomBytes(32).toString('hex');
         const sessionId = `sdk-sess-${crypto.randomBytes(8).toString('hex')}`;
-        if (sdkSessions.size >= MAX_SDK_SESSIONS) {
-            const oldestKey = sdkSessions.keys().next().value;
-            if (oldestKey !== undefined) {
-                sdkSessions.delete(oldestKey);
-            }
-        }
         const subject = inPanelScope({
             verifiedPrincipalId: sdkPrincipal,
             sessionId,
             boundWindowId: consumed.entry.windowHint,
         }, 'sdk');
-        sdkSessions.set(sessionId, {
+        touchSession(sdkSessions, {
             subject,
             viewMode: consumed.entry.viewMode,
             tokenHash: sha256Buf(sessionToken),
             createdAtMs: consumed.nowMs,
-        });
+        }, 'sdk');
         return {
             status: 200,
             body: {
@@ -1267,6 +1282,7 @@ export function createSidecarHandler(
             if (payload.windowId !== undefined && payload.windowId !== matched.subject.boundWindowId) {
                 return { ok: false, status: 403, error: 'SDK panel window scope mismatch' };
             }
+            touchSession(sdkSessions, matched, 'sdk');
             return { ok: true, subject: matched.subject };
         }
         if (payload.windowId !== undefined) {
@@ -1404,6 +1420,7 @@ export function createSidecarHandler(
                     continue;
                 }
                 if (rec.tokenHash.length === candHash.length && crypto.timingSafeEqual(rec.tokenHash, candHash)) {
+                    touchSession(activeSessions, rec, 'standalone');
                     return { authenticated: true, subject: rec.subject, authMethod: cand.method };
                 }
             }
@@ -1466,7 +1483,12 @@ export function createSidecarHandler(
             isSidecarEnv,
             version,
         };
-        const rawHtml = await provider.renderHtml(ctx);
+        let rawHtml: string;
+        try {
+            rawHtml = await provider.renderHtml(ctx);
+        } finally {
+            releaseTransientPanel(subject);
+        }
         const body = injectSidecarHeadAndScripts(rawHtml, {
             isSidecarEnv,
             viewMode,
@@ -1534,7 +1556,12 @@ export function createSidecarHandler(
             authScope,
         };
 
-        const providerSnapshot = await provider.getSnapshot(snapshotQuery);
+        let providerSnapshot: SidecarSnapshotPayload;
+        try {
+            providerSnapshot = await provider.getSnapshot(snapshotQuery);
+        } finally {
+            releaseTransientPanel(subject);
+        }
         const { html: snapshotHtml, tabs, ...rest } = providerSnapshot;
         const snapshot = includeTabs && tabs !== undefined ? { ...rest, tabs } : rest;
         const effectiveLanguage = lang || (typeof snapshot.language === 'string' ? snapshot.language : '');
@@ -1598,6 +1625,12 @@ export function createSidecarHandler(
             return { status: 403, body: { ok: false, error: 'Verified panel session required' } };
         }
         const subject = inPanelScope(requestCtx.subject, authScope);
+        // Session-less SDK subjects can read masked snapshots for compatibility.
+        // A window hint alone must never grant access to panel actions.
+        if (authScope === 'sdk' && subject.verifiedPrincipalId === sdkPrincipal
+            && sdkSessions.get(subject.sessionId)?.subject !== requestCtx.subject) {
+            return { status: 403, body: { ok: false, error: 'Verified panel session required' } };
+        }
         if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
             return { status: 400, body: { ok: false, error: 'Action payload must be a JSON object' } };
         }
@@ -1915,23 +1948,17 @@ export function createSidecarHandler(
 
         const sessionToken = crypto.randomBytes(32).toString('hex');
         const sessionId = `sess-${crypto.randomBytes(8).toString('hex')}`;
-        if (activeSessions.size >= MAX_STANDALONE_SESSIONS) {
-            const oldestKey = activeSessions.keys().next().value;
-            if (oldestKey !== undefined) {
-                activeSessions.delete(oldestKey);
-            }
-        }
         const requestedHint = sanitizeOptionalId(rec.windowHint, 128);
         const boundWindowId = requestedHint || consumed.entry.windowHint || `win-${crypto.randomUUID()}`;
         const subject = { sessionId, verifiedPrincipalId: pairedPrincipal, boundWindowId };
         const issueCookie = mode === 'session-exchange';
-        activeSessions.set(sessionId, {
+        touchSession(activeSessions, {
             subject,
             tokenHash: sha256Buf(sessionToken),
             createdAtMs: consumed.nowMs,
             scope: 'standalone',
             cookieEnabled: issueCookie,
-        });
+        }, 'standalone');
 
         sendJson(res, 200, {
             ok: true,

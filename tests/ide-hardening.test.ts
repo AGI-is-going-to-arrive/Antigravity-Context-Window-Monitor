@@ -1,4 +1,4 @@
-import { createFastDurableState, makeGMCall } from './helpers/factories';
+import { createFastDurableState, makeGMCall, makeUserStatusInfo } from './helpers/factories';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -13,7 +13,7 @@ import { ledgerDedupKey } from '../src/gm/tracker';
 import { ActivityTracker } from '../src/activity-tracker';
 import { PricingStore } from '../src/pricing-store';
 import type { LSInfo } from '../src/discovery';
-import type { FullUserStatus, ModelConfig, UserStatusInfo } from '../src/models';
+import type { ModelConfig, UserStatusInfo } from '../src/models';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
 import * as backendConnection from '../src/backend-connection';
 import * as trackerModule from '../src/tracker';
@@ -47,7 +47,6 @@ import {
     inspectSwarmMember,
     getWindowSelectionState,
     markDisplayLanguageModified,
-    setAccountBillingDay,
     syncFromDurableStateIfChanged,
     updateSharedAppSetting,
 } from '../src/extension';
@@ -626,25 +625,15 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
                     isRecommended: true,
                     supportedMimeTypes: [],
                 }],
-                userInfo: {
+                userInfo: makeUserStatusInfo({
                     name: 'MultiRoot User',
                     email: 'multiroot@example.test',
                     planName: 'Pro',
                     userTierId: 'pro',
                     userTierName: 'Pro',
-                    tierDescription: '',
-                    upgradeText: '',
-                    upgradeUri: '',
-                    promptCredits: 0,
-                    flowCredits: 0,
                     availableCredits: [],
-                    browserEnabled: true,
-                    knowledgeBaseEnabled: true,
                     canBuyMoreCredits: false,
-                    monthlyPromptCredits: 0,
-                    monthlyFlowCredits: 0,
-                    modelSortOrder: [],
-                },
+                }),
             };
         });
         vi.spyOn(trackerModule, 'fetchOrchestratorSettings').mockResolvedValue(null);
@@ -1144,7 +1133,7 @@ describe('Wave 1B Positive IDE File Reveal Auth (APFS / WSL / Symlink / Multi-ro
     });
 
     it('webview historyAction workspace reveal enforces active workspaceFolders positively and blocks historical/unauthorized paths', async () => {
-        const tmp = makeTmpDir('acm-hist-reveal-');
+        const tmp = fs.realpathSync.native(makeTmpDir('acm-hist-reveal-'));
         const activeWs = path.join(tmp, 'active-ws');
         const historicalWs = path.join(tmp, 'historical-swarm-ws');
         fs.mkdirSync(activeWs, { recursive: true });
@@ -1215,6 +1204,8 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
         const SENTINEL_BACKUP_EMAIL = 'backup.7731@sentinel-beta-4420.example';
         const SENTINEL_BACKUP_DOMAIN = 'sentinel-beta-4420.example';
         const SENTINEL_WS_PATH = '/Users/sentinel_os_user_88/secret-workspace-7741';
+        const SENTINEL_WIN_PATH = 'C:\\Users\\WinName\\ws with spaces';
+        const SENTINEL_WIN_URI = 'file:///C%3A/Users/WinName/ws%20with%20spaces';
         const SENTINEL_WS_URI = `file://${SENTINEL_WS_PATH}`;
         const SENTINEL_REPO = 'sentinel-org-99/secret-repo-7741';
         const SENTINEL_GIT_ORIGIN = 'https://github.com/sentinel-org-99/secret-repo-7741.git';
@@ -1229,6 +1220,9 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
             SENTINEL_BACKUP_DOMAIN,
             SENTINEL_WS_PATH,
             SENTINEL_WS_URI,
+            SENTINEL_WIN_PATH,
+            SENTINEL_WIN_URI,
+            JSON.stringify(SENTINEL_WIN_PATH).slice(1, -1),
             SENTINEL_REPO,
             SENTINEL_GIT_ORIGIN,
             SENTINEL_STATE_DIR,
@@ -1249,29 +1243,15 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
         activate(context);
         await vi.waitFor(() => expect(discoverSpy).toHaveBeenCalledTimes(1), { timeout: 10_000 });
 
-        const sentinelUser: UserStatusInfo = {
-            name: SENTINEL_NAME,
-            email: SENTINEL_EMAIL_1CHAR,
-            planName: 'Google AI Pro',
-            userTierId: 'pro',
-            userTierName: 'Pro',
-            tierDescription: 'Pro Plan',
-            upgradeText: '',
-            upgradeUri: '',
-            promptCredits: 0,
-            flowCredits: 0,
+        const sentinelUser = makeUserStatusInfo({
+            name: SENTINEL_NAME, email: SENTINEL_EMAIL_1CHAR, planName: 'Google AI Pro',
+            userTierId: 'pro', userTierName: 'Pro', userTierDescription: 'Pro Plan', canBuyMoreCredits: false,
             availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 500, minimumCreditAmountForUsage: 1 }],
-            browserEnabled: true,
-            knowledgeBaseEnabled: true,
-            canBuyMoreCredits: false,
-            monthlyPromptCredits: 0,
-            monthlyFlowCredits: 0,
-            modelSortOrder: [],
-        };
+        });
 
         const sentinelTraj = makeTrajectory('conv-sentinel-01', {
             summary: `Debug ${SENTINEL_EMAIL_1CHAR} in ${SENTINEL_WS_PATH}`,
-            workspaceUris: [SENTINEL_WS_URI],
+            workspaceUris: [SENTINEL_WS_URI, SENTINEL_WIN_URI],
             repositoryName: SENTINEL_REPO,
             gitOriginUrl: SENTINEL_GIT_ORIGIN,
             gitRootUri: SENTINEL_WS_URI,
@@ -1546,7 +1526,7 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
             await onMessage({ command: 'copyContextReport' });
             await onMessage({ command: 'copyHandoffPrompt' });
             await onMessage({ command: 'copyStatePath' });
-            await onMessage({ command: 'copyText', text: `Leak check ${SENTINEL_EMAIL_1CHAR} ${SENTINEL_WS_PATH}` });
+            await onMessage({ command: 'copyText', text: `Leak check ${SENTINEL_EMAIL_1CHAR} ${SENTINEL_WS_PATH} ${SENTINEL_WIN_PATH}` });
             expect(copiedTexts).toHaveLength(4);
             // Also verify unknown quota fraction renders 'N/A' rather than fabricated '0%'
             expect(copiedTexts[0]).toContain('N/A');
@@ -1767,6 +1747,8 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
         const port = (server.address() as { port: number }).port;
         const ls = makeMockLS({ pid: process.pid, port, hostname: 'localhost', csrfToken: 'secret-csrf-w2a-token' });
 
+        const streamLs = makeMockLS({ pid: process.pid, port, csrfToken: 'expired-stream-csrf' });
+
         // Static zero-subprocess invariant on poll-coordinator.ts (never imports child_process / execFile / spawn!)
         const pollCoordinatorSrc = fs.readFileSync(path.resolve(__dirname, '../src/core/poll-coordinator.ts'), 'utf8');
         expect(pollCoordinatorSrc).not.toMatch(/child_process|execFileSync|execFile|spawn/);
@@ -1775,8 +1757,7 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
             registerPollBackend(ls, tmp);
             expect(hasPollBackend(ls)).toBe(true);
 
-            // First round hits wire once per endpoint; second round reuses shared-rpc-lease.json receipt in <1ms!
-            const leaseStartMs = performance.now();
+            // Count wire requests, independent of filesystem contention and runner speed.
             const s1 = await rpc.rpcCall(ls, 'GetUserStatus', {});
             const s2 = await rpc.rpcCall(ls, 'GetUserStatus', {});
             expect(hitCounts.GetUserStatus).toBe(1);
@@ -1798,7 +1779,7 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
             await rpc.rpcCall(ls, 'GetAvailableModels', {});
             await rpc.rpcCall(ls, 'GetAvailableModels', {});
             expect(hitCounts.GetAvailableModels).toBe(1);
-            expect(performance.now() - leaseStartMs).toBeLessThan(250);
+            expect(Object.keys(hitCounts)).toHaveLength(5);
 
             // Verify agy usage 5m cross-process lease reuses receipt across separate runner instances
             let agyInvocations = 0;
@@ -1842,7 +1823,6 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
             }
 
             // Verify rpcStreamFirstFrame routes 401/403 through backendPollBreaker (authPaused halts retries!)
-            const streamLs = makeMockLS({ pid: process.pid, port, csrfToken: 'expired-stream-csrf' });
             registerPollBackend(streamLs, tmp);
             streamStatus = 401;
             const before401Hits = hitCounts.JetboxSubscribeToState || 0;
@@ -1856,6 +1836,7 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
             expect(hitCounts.CustomStreamEndpoint).toBe(1);
         } finally {
             forgetPollBackend(ls);
+            forgetPollBackend(streamLs);
             await new Promise<void>((resolve) => server.close(() => resolve()));
         }
     });
@@ -1867,10 +1848,7 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
         const traj = makeTrajectory('conv-ide-reg');
 
         vi.spyOn(legacyMigrationModule, 'extractLegacyDataAsync').mockResolvedValue({
-            found: false,
-            sourcePaths: [],
-            globalEntries: {},
-            workspaceEntries: {},
+            status: 'not_found',
         });
         (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(ls);
@@ -1878,11 +1856,11 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
             ok: true,
             configs: [],
             userInfo: null,
-        } as unknown as trackerModule.FullUserStatusFetchResult);
+        });
         vi.spyOn(trackerModule, 'getAllTrajectories').mockResolvedValue([traj]);
         vi.spyOn(trackerModule, 'getContextUsage').mockResolvedValue(makeUsage(traj));
-        vi.spyOn(trackerModule, 'fetchTrajectorySteps').mockResolvedValue({ ok: true, steps: [] });
-        vi.spyOn(trackerModule, 'fetchTrajectoryGeneratorMetadataResult').mockResolvedValue({ ok: true, entries: [] });
+        vi.spyOn(trackerModule, 'fetchTrajectorySteps').mockResolvedValue({ ok: true, steps: [], hasGaps: false });
+        vi.spyOn(trackerModule, 'fetchTrajectoryGeneratorMetadataResult').mockResolvedValue({ ok: true, metadata: [] });
         vi.spyOn(rpc, 'rpcCall').mockResolvedValue({ models: [] });
 
         let themeChangeCb: (() => void) | undefined;

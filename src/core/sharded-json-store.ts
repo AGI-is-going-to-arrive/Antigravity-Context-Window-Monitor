@@ -415,6 +415,22 @@ export function rankedShardLocks(keys: string[]): string[] {
 
 function shardBytes(key: string, value: unknown): string { return JSON.stringify({ rawId: key, value }); }
 
+/** Called under manifest.lock with the verified head. Reuse the same object
+ * commitGeneration recognizes as immutable. Deleted keys still need locks. */
+export function prepareShardLocks(shards: JsonMap, previous: Generation | null): string[] {
+    const changed = new Set(Object.keys(previous?.shards ?? {}));
+    for (const [key, value] of Object.entries(shards)) {
+        const prior = previous?.manifest.shardDigests[key];
+        if (previous && prior && prior === digest(shardBytes(key, value))) {
+            changed.delete(key);
+            shards[key] = previous.shards[key];
+        } else {
+            changed.add(key);
+        }
+    }
+    return rankedShardLocks([...changed]);
+}
+
 function receipt(generation: number, predecessor: string, primary: string, image: string): Receipt {
     return { generation, predecessor, primary, image, checksum: digest(JSON.stringify([generation, predecessor, primary, image])) };
 }
@@ -702,9 +718,13 @@ export async function commitGeneration(
     const BATCH_SIZE = 8;
     for (let offset = 0; offset < dirtyWrites.length; offset += BATCH_SIZE) {
         const batch = dirtyWrites.slice(offset, offset + BATCH_SIZE);
-        await Promise.all(batch.map(item =>
+        // A failed publish must not release the writer lock while a sibling
+        // can still rename a file for the generation a retry will reuse.
+        const results = await Promise.allSettled(batch.map(item =>
             publish(path.join(root, item.filename), [item.frame], fence, { syncParentDir: false }),
         ));
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed) { throw failed.reason; }
     }
 
     await publish(path.join(root, rootName(generation)), [manifestBytes], fence, { syncParentDir: false });
@@ -742,6 +762,7 @@ export async function retireGenerations(root: string, current: Generation, fence
         throw storageError();
     }
     const times: Record<string, number> = { ...(stored?.times ?? {}) };
+    const retired = new Set<number>(stored?.collected ?? []);
     const pinned = new Set<string>();
     const expired: Array<{ record: Receipt; manifest: Manifest }> = [];
     let timesChanged = false;
@@ -750,7 +771,8 @@ export async function retireGenerations(root: string, current: Generation, fence
         const gen = record.generation;
         const data = readOptional(path.join(root, rootName(gen)));
         if (!data) {
-            if (stored?.collected?.includes(gen) !== true) { return; }
+            if (!retired.has(gen)) { return; }
+            if (Object.hasOwn(times, gen)) { delete times[gen]; timesChanged = true; }
             continue;
         }
         const manifest = manifestFrom(data.toString('utf8'), record);
@@ -768,8 +790,11 @@ export async function retireGenerations(root: string, current: Generation, fence
         }
     }
 
-    const collected: number[] = [...(stored?.collected ?? [])];
-    if (timesChanged) {
+    // Record the retirement decision before unlinking anything. If the host
+    // exits mid-batch, intact roots are retried and missing roots are known.
+    for (const { record } of expired) { retired.add(record.generation); }
+    if (timesChanged || expired.length) {
+        const collected = [...retired];
         const journalBytes = JSON.stringify({ times, collected, checksum: digest(canonical({ times, collected })) });
         if (raw?.toString('utf8') !== journalBytes) { await publish(journal, [journalBytes], fence); }
     }
@@ -788,8 +813,6 @@ export async function retireGenerations(root: string, current: Generation, fence
             await fs.promises.rm(fullPath, { force: true });
             touchedDirs.add(path.dirname(fullPath));
         }
-        collected.push(record.generation);
     }
     for (const dir of touchedDirs) { syncDirectory(dir); }
-    await publish(journal, [JSON.stringify({ times, collected, checksum: digest(canonical({ times, collected })) })], fence);
 }

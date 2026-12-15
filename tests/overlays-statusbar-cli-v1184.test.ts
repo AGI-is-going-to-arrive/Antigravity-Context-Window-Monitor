@@ -54,8 +54,9 @@ import {
 } from '../src/cli/agy-statusline-entry';
 import { CURRENCY_CODES } from '../src/core/currency';
 import { QuotaCapEstimator } from '../src/core/quota-cap-estimator';
+import { makeGMCall as makeCall } from './helpers/factories';
 import type { GMCallEntry, GMConversationData, GMSummary } from '../src/gm/types';
-import { setLanguage, setLanguageInMemory } from '../src/i18n';
+import { setLanguage } from '../src/i18n';
 import {
     buildLatestCallSnapshot,
     budgetTooltipSections,
@@ -481,57 +482,34 @@ function mockVscodeConfig(opts: {
 }
 
 function makeGMCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
-    return {
-        stepIndices: overrides.stepIndices ?? [1],
-        executionId: overrides.executionId ?? 'exec-1',
-        model: overrides.model ?? 'MODEL_PLACEHOLDER_M535',
-        modelDisplay: overrides.modelDisplay ?? 'Gemini 4 Neon (XHigh)',
-        responseModel: overrides.responseModel ?? 'gemini-4-neon',
-        modelAccuracy: 'exact',
-        inputTokens: overrides.inputTokens ?? 8_000,
-        outputTokens: overrides.outputTokens ?? 600,
-        thinkingTokens: overrides.thinkingTokens ?? 200,
-        responseTokens: overrides.responseTokens ?? 400,
-        cacheReadTokens: overrides.cacheReadTokens ?? 92_000,
-        cacheCreationTokens: overrides.cacheCreationTokens ?? 0,
+    return makeCall({
+        stepIndices: [1],
+        executionId: 'exec-1',
+        model: 'MODEL_PLACEHOLDER_M535',
+        modelDisplay: 'Gemini 4 Neon (XHigh)',
+        responseModel: 'gemini-4-neon',
         apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-        ttftSeconds: overrides.ttftSeconds ?? 1.2,
-        streamingSeconds: overrides.streamingSeconds ?? 3.0,
+        inputTokens: 8_000,
+        outputTokens: 600,
+        thinkingTokens: 200,
+        responseTokens: 400,
+        cacheReadTokens: 92_000,
+        cacheCreationTokens: 0,
+        ttftSeconds: 1.2,
+        streamingSeconds: 3.0,
         credits: 0,
         creditType: '',
-        hasError: overrides.hasError ?? false,
-        errorMessage: '',
         contextTokensUsed: 100_000,
+        contextWindowCapacity: 512_000,
         completionConfig: null,
         systemPromptSnippet: '',
         toolCount: 0,
-        toolNames: [],
         promptSectionTitles: [],
-        promptSnippet: '',
-        promptSource: 'none',
-        messagePromptCount: 0,
-        messageMetadataKeys: [],
-        responseHeaderKeys: [],
-        userMessageAnchors: [],
-        aiSnippetsByStep: {},
-        retries: overrides.retries ?? 0,
         stopReason: 'STOP_REASON_END_TURN',
-        retryTokensIn: overrides.retryTokensIn ?? 0,
-        retryTokensOut: overrides.retryTokensOut ?? 0,
-        retryCredits: 0,
-        retryErrors: [],
-        timeSinceLastInvocation: 0,
         tokenBreakdownGroups: [],
-        createdAt: overrides.createdAt ?? '2026-12-04T01:00:00Z',
-        latestStableMessageIndex: 0,
-        startStepIndex: 0,
-        checkpointIndex: 0,
-        checkpointSummaries: [],
-        systemContextItems: [],
-        accountEmail: 'alice@example.com',
-        toolCallsByStep: {},
-        toolCallCounts: {},
-    } as GMCallEntry;
+        createdAt: '2026-12-04T01:00:00Z',
+        ...overrides,
+    });
 }
 
 function makeGMSummary(calls: GMCallEntry[], cascadeId = 'conv-v1184'): GMSummary {
@@ -542,7 +520,9 @@ function makeGMSummary(calls: GMCallEntry[], cascadeId = 'conv-v1184'): GMSummar
         totalSteps: calls.length * 2,
         coveredSteps: calls.length,
         lifetimeCalls: calls.length,
-    } as GMConversationData;
+        coverageRate: calls.length ? 0.5 : 0,
+        checkpointSummaries: [],
+    };
     return {
         conversations: [conv],
         totalCalls: calls.length,
@@ -564,6 +544,7 @@ function makeGMSummary(calls: GMCallEntry[], cascadeId = 'conv-v1184'): GMSummar
         retryErrorCodes: {},
         recentErrors: [],
         uniqueErrors: [],
+        toolCallCounts: {},
     };
 }
 
@@ -587,8 +568,11 @@ function makeContextUsage(overrides: Partial<ContextUsage> = {}): ContextUsage {
         hasGaps: false,
         imageGenStepCount: 0,
         imageGenerationIncomplete: false,
+        lastModelUsage: null, estimatedDeltaSinceCheckpoint: 0, checkpointModel: '',
+        createdTime: '2026-12-04T01:00:00Z', lastUserInputTime: '2026-12-04T01:00:00Z', lastUserInputStepIndex: 0,
+        repositoryName: '', gitRootUri: '', gitOriginUrl: '', branchName: '',
         ...overrides,
-    } as ContextUsage;
+    };
 }
 
 function countRenderedMarkdownContentLines(md: string): number {
@@ -889,7 +873,7 @@ describe('[v1.18.4] 1. App CDP Overlays (cdp-overlay-types & cdp-overlay-main)',
                 weeklyRemainingPct: 25,
                 isCurrentSessionModel: true,
                 fiveHourValueText: '~$39.15 left / ~$45.00 est.',
-                fiveHourCompactValueText: '~$39',
+                primaryCompactValueText: '~$39',
             }],
         }), { appTopBarEnabled: true, appComposerRingEnabled: true });
 

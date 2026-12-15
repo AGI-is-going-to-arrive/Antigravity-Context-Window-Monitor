@@ -20,6 +20,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { makeGMCall as makeCall, makeModelConfig, makeUserStatusInfo } from './helpers/factories';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
 
@@ -46,9 +47,9 @@ import {
     syncFromDurableStateIfChanged,
 } from '../src/extension';
 import type { GMCallEntry, GMSummary } from '../src/gm-tracker';
-import type { FullUserStatus, ModelConfig, UserQuotaSummary } from '../src/models';
+import type { ModelConfig, UserQuotaSummary } from '../src/models';
 import * as trackerModule from '../src/tracker';
-import type { ContextUsage, TrajectorySummary } from '../src/tracker';
+import type { ContextUsage, FullUserStatusFetchResult, TrajectorySummary } from '../src/tracker';
 import { showMonitorPanel } from '../src/webview-panel';
 
 const FORBIDDEN_GLOSSARY_RE = /账户|令牌|额度/;
@@ -58,26 +59,21 @@ function makeTempDir(): string {
 }
 
 function makeModelConfigs(geminiRemaining = 1.0, premiumRemaining = 1.0): ModelConfig[] {
+    const resetTime = '2026-12-04T06:00:00Z';
     return [
-        {
-            label: 'Gemini 4 Neon (XHigh)',
-            model: 'MODEL_PLACEHOLDER_M535',
-            supportsImages: true,
-            quotaInfo: {
-                remainingFraction: geminiRemaining,
-                resetTime: '2026-12-04T06:00:00Z',
-            },
-        },
-        {
-            label: 'Claude Opus 5.5 (High)',
-            model: 'MODEL_PLACEHOLDER_M35',
-            supportsImages: true,
-            quotaInfo: {
-                remainingFraction: premiumRemaining,
-                resetTime: '2026-12-04T06:00:00Z',
-            },
-        },
+        makeModelConfig('MODEL_PLACEHOLDER_M535', {
+            label: 'Gemini 4 Neon (XHigh)', quotaInfo: { remainingFraction: geminiRemaining, resetTime },
+        }),
+        makeModelConfig('MODEL_PLACEHOLDER_M35', {
+            label: 'Claude Opus 5.5 (High)', quotaInfo: { remainingFraction: premiumRemaining, resetTime },
+        }),
     ];
+}
+
+function makeProUser() {
+    return makeUserStatusInfo({
+        email: 'alice@example.com', planName: 'Pro', userTierName: 'Pro', userTierId: 'pro', availableCredits: [],
+    });
 }
 
 function makeQuotaSummary(opts: {
@@ -87,7 +83,7 @@ function makeQuotaSummary(opts: {
     gemini7dReset?: string | null;
     premium5h?: number;
     premium7d?: number;
-}): UserQuotaSummary {
+}) {
     const g5Reset = opts.gemini5hReset !== undefined
         ? opts.gemini5hReset
         : (opts.gemini5h === 1 ? null : '2026-12-04T06:00:00Z');
@@ -98,50 +94,24 @@ function makeQuotaSummary(opts: {
     const p7 = opts.premium7d ?? 1.0;
     const p5Reset = p5 === 1 ? null : '2026-12-04T06:00:00Z';
     const p7Reset = p7 === 1 ? null : '2026-12-10T00:00:00Z';
+    const group = (pool: 'gemini' | 'premium', prefix: string, displayName: string,
+        short: number, weeklyRemaining: number, shortReset: string | null, weeklyReset: string | null) => {
+        const fiveHour = {
+            bucketId: prefix + '-5h', displayName: 'Five Hour Limit Remaining', window: '5h',
+            remainingFraction: short, resetTime: shortReset, resetAt: shortReset ? Date.parse(shortReset) : null,
+        };
+        const weekly = {
+            bucketId: prefix + '-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly',
+            remainingFraction: weeklyRemaining, resetTime: weeklyReset, resetAt: weeklyReset ? Date.parse(weeklyReset) : null,
+        };
+        return { pool, displayName, fiveHour, weekly, buckets: [fiveHour, weekly] };
+    };
     return {
         groups: [
-            {
-                pool: 'gemini',
-                displayName: 'Gemini Models',
-                fiveHour: {
-                    bucketId: 'gemini-5h',
-                    displayName: 'Five Hour Limit Remaining',
-                    window: '5h',
-                    remainingFraction: opts.gemini5h,
-                    resetTime: g5Reset,
-                    resetAt: g5Reset ? Date.parse(g5Reset) : null,
-                },
-                weekly: {
-                    bucketId: 'gemini-weekly',
-                    displayName: 'Weekly Limit Remaining',
-                    window: 'weekly',
-                    remainingFraction: opts.gemini7d,
-                    resetTime: g7Reset,
-                    resetAt: g7Reset ? Date.parse(g7Reset) : null,
-                },
-            },
-            {
-                pool: 'premium',
-                displayName: 'Claude and GPT models',
-                fiveHour: {
-                    bucketId: '3p-5h',
-                    displayName: 'Five Hour Limit Remaining',
-                    window: '5h',
-                    remainingFraction: p5,
-                    resetTime: p5Reset,
-                    resetAt: p5Reset ? Date.parse(p5Reset) : null,
-                },
-                weekly: {
-                    bucketId: '3p-weekly',
-                    displayName: 'Weekly Limit Remaining',
-                    window: 'weekly',
-                    remainingFraction: p7,
-                    resetTime: p7Reset,
-                    resetAt: p7Reset ? Date.parse(p7Reset) : null,
-                },
-            },
+            group('gemini', 'gemini', 'Gemini Models', opts.gemini5h, opts.gemini7d, g5Reset, g7Reset),
+            group('premium', '3p', 'Claude and GPT models', p5, p7, p5Reset, p7Reset),
         ],
-    };
+    } satisfies UserQuotaSummary;
 }
 
 function makeAgyUsageCliStdout(gemini5h: number, gemini7d: number, email?: string): string {
@@ -177,68 +147,48 @@ function makeAgyUsageCliStdout(gemini5h: number, gemini7d: number, email?: strin
     });
 }
 
-function makeGMCall(overrides: Partial<GMCallEntry>): GMCallEntry {
-    return {
-        stepIndices: overrides.stepIndices ?? [1],
-        executionId: overrides.executionId ?? 'exec-turn-1',
-        model: overrides.model ?? 'MODEL_PLACEHOLDER_M535',
-        modelDisplay: overrides.modelDisplay ?? 'Gemini 4 Neon (XHigh)',
-        responseModel: overrides.responseModel ?? 'gemini-4-neon',
-        modelAccuracy: 'exact',
-        inputTokens: overrides.inputTokens ?? 200_000,
-        outputTokens: overrides.outputTokens ?? 20_000,
-        thinkingTokens: overrides.thinkingTokens ?? 0,
-        responseTokens: overrides.responseTokens ?? 20_000,
-        cacheReadTokens: overrides.cacheReadTokens ?? 0,
-        cacheCreationTokens: overrides.cacheCreationTokens ?? 0,
+function makeGMCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
+    return makeCall({
+        stepIndices: [1],
+        executionId: 'exec-turn-1',
+        model: 'MODEL_PLACEHOLDER_M535',
+        modelDisplay: 'Gemini 4 Neon (XHigh)',
+        responseModel: 'gemini-4-neon',
         apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+        inputTokens: 200_000,
+        outputTokens: 20_000,
+        thinkingTokens: 0,
+        responseTokens: 20_000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
         ttftSeconds: 0.9,
         streamingSeconds: 2.5,
         credits: 0,
         creditType: '',
-        hasError: false,
-        errorMessage: '',
         contextTokensUsed: 220_000,
+        contextWindowCapacity: 512_000,
         completionConfig: null,
         systemPromptSnippet: '',
         toolCount: 0,
-        toolNames: [],
         promptSectionTitles: [],
-        promptSnippet: '',
-        promptSource: 'none',
         messagePromptCount: 1,
-        messageMetadataKeys: [],
-        responseHeaderKeys: [],
-        userMessageAnchors: [],
-        aiSnippetsByStep: {},
-        retries: 0,
         stopReason: 'STOP_REASON_END_TURN',
-        retryTokensIn: 0,
-        retryTokensOut: 0,
-        retryCredits: 0,
-        retryErrors: [],
-        timeSinceLastInvocation: 0,
         tokenBreakdownGroups: [],
-        createdAt: overrides.createdAt ?? '2026-12-04T01:02:00Z',
-        latestStableMessageIndex: 0,
-        startStepIndex: 0,
-        checkpointIndex: 0,
-        checkpointSummaries: [],
-        systemContextItems: [],
-        accountEmail: overrides.accountEmail ?? 'alice@example.com',
-        toolCallsByStep: {},
-        toolCallCounts: {},
-    } as GMCallEntry;
+        createdAt: '2026-12-04T01:02:00Z',
+        ...overrides,
+    });
 }
 
 function makeGMSummary(calls: GMCallEntry[], cascadeId = 'conv-rt-1184'): GMSummary {
+    const totalSteps = Math.max(2, calls.length * 2);
     return {
         conversations: [
             {
                 cascadeId,
                 title: 'Runtime Quota Cap Verification',
                 calls,
-                totalSteps: Math.max(2, calls.length * 2),
+                totalSteps,
+                coverageRate: calls.length / totalSteps,
                 coveredSteps: calls.length,
                 lifetimeCalls: calls.length,
                 checkpointSummaries: [],
@@ -263,6 +213,7 @@ function makeGMSummary(calls: GMCallEntry[], cascadeId = 'conv-rt-1184'): GMSumm
         retryErrorCodes: {},
         recentErrors: [],
         uniqueErrors: [],
+        toolCallCounts: {},
     };
 }
 
@@ -278,22 +229,24 @@ function makeTrajectory(cascadeId = 'conv-rt-1184', stepCount = 4): TrajectorySu
         requestedModel: 'MODEL_PLACEHOLDER_M535',
         generatorModel: 'MODEL_PLACEHOLDER_M535',
         workspaceUris: ['file:///workspace/demo'],
+        lastUserInputTime: '2026-12-04T01:00:00Z', lastUserInputStepIndex: 0,
+        repositoryName: 'demo', gitRootUri: 'file:///workspace/demo', gitOriginUrl: '', branchName: 'main',
     };
 }
 
 function makeContextUsage(cascadeId = 'conv-rt-1184', stepCount = 4): ContextUsage {
     return {
-        cascadeId,
+        ...makeTrajectory(cascadeId, stepCount),
         title: 'Runtime Quota Cap Verification',
         model: 'MODEL_PLACEHOLDER_M535',
         modelDisplayName: 'Gemini 4 Neon (XHigh)',
         contextUsed: 220_000,
         contextLimit: 512_000,
         usagePercent: (220_000 / 512_000) * 100,
-        stepCount,
-        lastModifiedTime: '2026-12-04T01:03:00Z',
-        status: CascadeStatus.IDLE,
         isEstimated: false,
+        lastModelUsage: null,
+        estimatedDeltaSinceCheckpoint: 0,
+        checkpointModel: '',
         totalOutputTokens: 20_000,
         totalToolCallOutputTokens: 4_000,
         checkpointCompressionDrop: 0,
@@ -301,7 +254,7 @@ function makeContextUsage(cascadeId = 'conv-rt-1184', stepCount = 4): ContextUsa
         hasGaps: false,
         imageGenStepCount: 0,
         imageGenerationIncomplete: false,
-    } as ContextUsage;
+    };
 }
 
 const FAKE_LS: LSInfo = {
@@ -311,7 +264,7 @@ const FAKE_LS: LSInfo = {
     useTls: false,
     hostname: '127.0.0.1',
     surface: 'app',
-    source: 'ps',
+    source: 'process',
 };
 
 describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
@@ -410,16 +363,10 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
                 homedir: () => tmp,
                 agyUsageRunner: agyRunner,
                 discoverLS: async () => FAKE_LS,
-                fetchFullUserStatus: async (): Promise<FullUserStatus> => ({
+                fetchFullUserStatus: async (): Promise<FullUserStatusFetchResult> => ({
                     ok: true,
                     configs: liveConfigs,
-                    userInfo: {
-                        name: 'Alice Dev',
-                        email: 'alice@example.com',
-                        planName: 'Google AI Pro',
-                        userTierName: 'Pro',
-                        availableCredits: [],
-                    },
+                    userInfo: { ...makeProUser(), name: 'Alice Dev', planName: 'Google AI Pro' },
                 }),
                 fetchUserQuotaSummary: async () => liveQuota,
                 fetchOrchestratorSettings: async () => null,
@@ -580,16 +527,10 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
                 homedir: () => tmp,
                 agyUsageRunner: agyRunner,
                 discoverLS: async () => FAKE_LS,
-                fetchFullUserStatus: async (): Promise<FullUserStatus> => ({
+                fetchFullUserStatus: async (): Promise<FullUserStatusFetchResult> => ({
                     ok: true,
                     configs: makeModelConfigs(0.84, 1.0),
-                    userInfo: {
-                        name: 'Alice',
-                        email: 'alice@example.com',
-                        planName: 'Pro',
-                        userTierName: 'Pro',
-                        availableCredits: [],
-                    },
+                    userInfo: makeProUser(),
                 }),
                 fetchUserQuotaSummary: async () => lsQuotaSummary,
                 fetchOrchestratorSettings: async () => null,
@@ -736,16 +677,10 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
                 now: () => clockMs,
                 homedir: () => tmp,
                 discoverLS: async () => FAKE_LS,
-                fetchFullUserStatus: async (): Promise<FullUserStatus> => ({
+                fetchFullUserStatus: async (): Promise<FullUserStatusFetchResult> => ({
                     ok: true,
-                    configs: makeModelConfigs(appQuota.groups[0].fiveHour!.remainingFraction, 1.0),
-                    userInfo: {
-                        name: 'Alice',
-                        email: 'alice@example.com',
-                        planName: 'Pro',
-                        userTierName: 'Pro',
-                        availableCredits: [],
-                    },
+                    configs: makeModelConfigs(appQuota.groups[0].fiveHour.remainingFraction, 1.0),
+                    userInfo: makeProUser(),
                 }),
                 fetchUserQuotaSummary: async () => appQuota,
                 fetchOrchestratorSettings: async () => null,
@@ -835,13 +770,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue({
             ok: true,
             configs: makeModelConfigs(0.90, 1.0),
-            userInfo: {
-                name: 'Alice',
-                email: 'alice@example.com',
-                planName: 'Pro',
-                userTierName: 'Pro',
-                availableCredits: [],
-            },
+            userInfo: makeProUser(),
         });
         vi.spyOn(trackerModule, 'fetchUserQuotaSummary').mockResolvedValue(appQuota);
         vi.spyOn(trackerModule, 'fetchOrchestratorSettings').mockResolvedValue(null);
@@ -893,13 +822,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             currentUsage: makeContextUsage(),
             allTrajectoryUsages: [makeContextUsage()],
             modelConfigs: makeModelConfigs(0.90, 1.0),
-            userInfo: {
-                name: 'Alice',
-                email: 'alice@example.com',
-                planName: 'Pro',
-                userTierName: 'Pro',
-                availableCredits: [],
-            },
+            userInfo: makeProUser(),
             context: fakeCtx,
         });
         expect(messageReceiver).not.toBeNull();

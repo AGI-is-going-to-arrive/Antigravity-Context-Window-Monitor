@@ -369,7 +369,8 @@ describe('[pricing-panel]', () => {
 
     function makeModelStats(responseModel: string): GMModelStats {
         return {
-            calls: 1,
+            callCount: 1,
+            stepsCovered: 1,
             totalInputTokens: 1000,
             totalOutputTokens: 500,
             totalThinkingTokens: 0,

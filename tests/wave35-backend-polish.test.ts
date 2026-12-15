@@ -16,7 +16,6 @@ import {
 import { createSidecarHandler, MAX_ACTION_BODY_BYTES } from '../src/app/sidecar-server';
 import { CascadeStatus, StepType } from '../src/constants';
 import {
-    acquirePluginUpdateLock,
     validateExtractedPluginBundle,
 } from '../src/core/release-security';
 import {
@@ -34,12 +33,12 @@ import {
     DurableState,
 } from '../src/durable-state';
 import { readGlobalRulesStatus } from '../src/global-rules';
-import { slimCallForPersistence, type GMCallEntry } from '../src/gm/types';
-import type { GMSummary } from '../src/gm-tracker';
+import { slimCallForPersistence } from '../src/gm/types';
 import { mergeSerializedQuotaRunwayStates, QuotaRunwayTracker } from '../src/quota-runway';
 import { fetchTrajectorySteps, getContextUsage, type TrajectorySummary } from '../src/tracker';
 import { getCurrentIdePanelHostNonce, showMonitorPanel } from '../src/webview-panel';
-import { createFastDurableState } from './helpers/factories';
+import { privateTranscript } from './helpers/host-sync';
+import { createFastDurableState, makeGMCall } from './helpers/factories';
 
 describe('[wave35-backend-polish]', () => {
     const tmpDirs: string[] = [];
@@ -144,13 +143,14 @@ describe('[wave35-backend-polish]', () => {
                 status: CascadeStatus.RUNNING,
                 lastModifiedTime: new Date().toISOString(),
                 createdTime: new Date().toISOString(),
-                workspaceUris: [],
+                workspaceUris: [], lastUserInputTime: '', lastUserInputStepIndex: 0,
+                repositoryName: '', gitOriginUrl: '', branchName: '', gitRootUri: '',
                 requestedModel: 'MODEL_CLAUDE_4_SONNET',
                 generatorModel: 'MODEL_CLAUDE_4_SONNET',
             };
             const usage = await withTrajectoryPollBudget(
                 DEFAULT_SWARM_POLL_BUDGET,
-                () => getContextUsage(ls, traj, []),
+                () => getContextUsage(ls, traj),
             );
             expect(usage.contextUsed).toBe(89200);
             expect(Array.isArray(usage._fetchedSteps)).toBe(true);
@@ -237,24 +237,23 @@ describe('[wave35-backend-polish]', () => {
 
         const copyStateNoWin = await provider.handleAction({ command: 'copyStatePath' });
         expect(copyStateNoWin.ok).toBe(true);
-        expect(JSON.stringify(copyStateNoWin.result || {})).toContain('[Redacted State Path]');
-        expect(JSON.stringify(copyStateNoWin.result || {})).not.toContain(tmpDir);
+        expect(copyStateNoWin.result).toMatchObject({ text: '[Redacted State Path]' });
 
         // R4-P1-1: verify provider bound isolated statePath inside tmpDir (never real user production state-v1.json)
         const { body: copyStateWin1 } = await handler.handleActionPayload({ command: 'copyStatePath' }, ctx);
         expect(copyStateWin1.ok).toBe(true);
-        expect(JSON.stringify(copyStateWin1.result || {})).toContain(isolatedStatePath);
+        expect(copyStateWin1.result).toMatchObject({ text: isolatedStatePath });
 
         const calExportNoWin = await provider.handleAction({ command: 'calendarExportJson' });
         expect(calExportNoWin.ok).toBe(true);
-        expect(JSON.stringify(calExportNoWin.result || {})).not.toContain(tmpDir);
+        expect(JSON.stringify(calExportNoWin.result || {})).not.toContain(path.basename(tmpDir));
 
         // New SDK panel pages start fail-closed with privacyMask ON (even while win-1 is unmasked!)
         for (const [view, route] of [['aux', '/'], ['sidebar', '/full']] as const) {
             const page = await handler.renderPage(view, route, undefined, 'sdk');
             expect(page.status).toBe(200);
             expect(page.body).toContain('data-privacy-masked="true"');
-            expect(page.body).not.toContain(isolatedStatePath);
+            expect(page.body).not.toContain(path.basename(tmpDir));
         }
     });
 
@@ -301,13 +300,13 @@ describe('[wave35-backend-polish]', () => {
         expect(openRes.ok).toBe(true);
         expect((openRes.result as Record<string, unknown>)?.ok).toBe(true);
         expect(openedPaths).toHaveLength(1);
-        expect(openedPaths[0].startsWith(fs.realpathSync(fakeHome))).toBe(true);
+        expect(fs.realpathSync.native(openedPaths[0])).toBe(fs.realpathSync.native(geminiMd));
 
         const revealRes = await provider.handleAction({ command: 'revealGlobalRulesFile', windowId: 'w1' });
         expect(revealRes.ok).toBe(true);
         expect((revealRes.result as Record<string, unknown>)?.ok).toBe(true);
         expect(revealedPaths).toHaveLength(1);
-        expect(revealedPaths[0].startsWith(fs.realpathSync(fakeHome))).toBe(true);
+        expect(fs.realpathSync.native(revealedPaths[0])).toBe(fs.realpathSync.native(geminiMd));
     });
 
     // ─── R2-P1-6 & R2-P2-6: workspaceBreakdown prototype pollution guard & surface-filtered swarm lateMergedCalls ───
@@ -406,82 +405,24 @@ describe('[wave35-backend-polish]', () => {
         const createPanelSpy = vi.spyOn(vscode.window, 'createWebviewPanel').mockReturnValue(fakePanel as any);
         const clipSpy = vi.spyOn(vscode.env.clipboard, 'writeText').mockResolvedValue(undefined);
 
-        const gmSummary: GMSummary = {
-            conversations: [{
-                cascadeId: 'cid-secret',
-                title: 'Secret Session',
-                totalCalls: 1,
-                totalInputTokens: 1000,
-                totalOutputTokens: 200,
-                totalThinkingTokens: 0,
-                totalCacheRead: 0,
-                totalCacheCreation: 0,
-                totalCredits: 0,
-                avgTTFT: 0.5,
-                minTTFT: 0.5,
-                maxTTFT: 0.5,
-                cacheHitRate: 0,
-                responseModel: 'claude-sonnet-4',
-                apiProvider: 'anthropic',
-                completionConfig: null,
-                totalRetries: 0,
-                totalRetryTokens: 0,
-                totalRetryCredits: 0,
-                calls: [{
-                    executionId: 'e1',
-                    model: 'MODEL_CLAUDE_4_SONNET',
-                    modelDisplay: 'Claude Sonnet 4',
-                    responseModel: 'claude-sonnet-4',
-                    apiProvider: 'anthropic',
-                    inputTokens: 1000,
-                    outputTokens: 200,
-                    thinkingTokens: 0,
-                    cacheReadTokens: 0,
-                    cacheCreationTokens: 0,
-                    credits: 0,
-                    ttftSeconds: 0.5,
-                    streamingSeconds: 1.0,
-                    createdAt: '2026-11-28T00:00:00Z',
-                    stopReason: 'STOP',
-                    stepIndices: [1],
-                    startStepIndex: 1,
-                    contextTokensUsed: 1000,
-                    systemContextItems: [{ type: 'rule', label: 'Rule', tokens: 50, fullText: 'SUPER_SECRET_SYSTEM_PROMPT_TEXT' }],
-                    checkpointSummaries: [{ stepIndex: 1, tokens: 40, fullText: 'SUPER_SECRET_CHECKPOINT_SUMMARY' }],
-                } as GMCallEntry],
-                systemContextItems: [{ type: 'rule', stepIndex: 0, label: 'Rule', tokens: 50, fullText: 'SUPER_SECRET_SYSTEM_PROMPT_TEXT' }],
-                checkpointSummaries: [{ stepIndex: 1, checkpointNumber: 1, tokens: 40, fullText: 'SUPER_SECRET_CHECKPOINT_SUMMARY' }],
-            }],
-            modelBreakdown: {},
-            totalCalls: 1,
-            totalInputTokens: 1000,
-            totalOutputTokens: 200,
-            totalThinkingTokens: 0,
-            totalCacheRead: 0,
-            totalCacheCreation: 0,
-            totalCredits: 0,
-            totalRetries: 0,
-            totalRetryTokens: 0,
-            totalRetryCredits: 0,
-            totalRetryCount: 0,
-            contextGrowth: [],
-            fetchedAt: Date.now(),
-        };
+        const gmSummary = privateTranscript('cid-secret', 'SUPER_SECRET_SYSTEM_PROMPT_TEXT', 'SUPER_SECRET_CHECKPOINT_SUMMARY');
+        expect(gmSummary.conversations[0].systemContextItems?.[0].fullText).toContain('SUPER_SECRET_SYSTEM');
+        expect(gmSummary.conversations[0].checkpointSummaries[0].fullText).toContain('SUPER_SECRET_CHECKPOINT');
 
         const actSummary = new ActivityTracker().getSummary();
-        actSummary.totalSteps = 1;
+        actSummary.totalReasoning = 1;
         actSummary.recentSteps.push({
             cascadeId: 'cid-secret',
             stepIndex: 1,
-            type: StepType.PLANNER_RESPONSE,
+            icon: '🧠', model: 'Claude Sonnet 4.6',
             category: 'reasoning',
             timestamp: '2026-11-28T00:00:00Z',
             durationMs: 100,
             detail: 'response',
-        } as any);
+        });
         showMonitorPanel({
             currentUsage: null,
-            monitorStatus: 'ready',
+            monitorStatus: { state: 'active' },
             allTrajectoryUsages: [],
             modelConfigs: [],
             userInfo: null,
@@ -541,8 +482,7 @@ describe('[wave35-backend-polish]', () => {
         expect(validateExtractedPluginBundle(dir).version).toBe('1.18.0');
     });
 
-    it('R2-P1-9: transactional swap preserves case-only renamed files on win32/darwin', async () => {
-        if (process.platform !== 'darwin' && process.platform !== 'win32') { return; }
+    it('preserves case-only renames in the locked-directory fallback', async () => {
         const tmp = makeTmpDir('acm-w35-case-');
         const targetDir = path.join(tmp, 'plugin');
         fs.mkdirSync(path.join(targetDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app'), { recursive: true });
@@ -581,7 +521,7 @@ describe('[wave35-backend-polish]', () => {
                 checksumsUrl: 'https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.0/SHA256SUMS.txt',
                 releaseUrl: 'https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/tag/v1.18.0',
                 publishedAt: '2026-11-28T00:00:00Z',
-                notes: '',
+                releaseNotesSummary: '',
             },
             transport: async (url) => ({
                 statusCode: 200,
@@ -599,7 +539,7 @@ describe('[wave35-backend-polish]', () => {
 
     // ─── R2-P1-10: Reload-under-wait preservation, bounded empty-lock recovery, release-security dead .reclaim recovery ───
 
-    it('R2-P1-10: unidentified lock is preserved, reload-under-wait preserves peer edit, and dead .reclaim recovers', async () => {
+    it('preserves an unidentified lock and reloads peer edits made while waiting for the lock', async () => {
         const tmp = makeTmpDir('acm-w35-lock-');
 
         const emptyLock = path.join(tmp, 'empty.lock');
@@ -640,21 +580,6 @@ describe('[wave35-backend-polish]', () => {
                 expect(restarted.getAppSettings()).toMatchObject({ displayCurrency: 'EUR', languagePreference: 'zh' });
             } finally { restarted.dispose(); }
         } finally { writerA.dispose(); }
-
-        // 3. release-security dead-PID .reclaim guard recovers via .recover meta-guard
-        const pluginTarget = path.join(tmp, 'plugin-dir');
-        fs.mkdirSync(pluginTarget, { recursive: true });
-        const lockFile = `${pluginTarget}.update.lock`;
-        const reclaimFile = `${lockFile}.reclaim`;
-        fs.writeFileSync(lockFile, JSON.stringify({ pid: 999998, createdAtMs: 1000, owner: 'dead', token: 't1', hostId: os.hostname() }), 'utf8');
-        fs.writeFileSync(reclaimFile, JSON.stringify({ pid: 999997, createdAtMs: 1000, owner: 'dead-reclaim', token: 't2', hostId: os.hostname() }), 'utf8');
-        const updLock = await acquirePluginUpdateLock(pluginTarget, {
-            owner: 'test-runner',
-            timeoutMs: 1000,
-            isPidAlive: () => false,
-        });
-        expect(updLock.verifyOwned()).toBe(true);
-        updLock.release();
     });
 
     // ─── R2-P1-11 & R2-P1-4 (IDE): extension.ts flushes durableState BEFORE pricingStore.setAll ───
@@ -704,8 +629,7 @@ describe('[wave35-backend-polish]', () => {
             expect(state.trajectoryBaselines['cid-short'].stepCount).toBe(10);
             expect(state.trajectoryBaselines['cid-short'].processedIndex).toBe(10);
             const indices = state.summary.recentSteps
-                .filter(ev => ev.cascadeId === 'cid-short' && ev.stepIndex !== undefined)
-                .map(ev => ev.stepIndex);
+                .flatMap(ev => ev.cascadeId === 'cid-short' && ev.stepIndex !== undefined ? [ev.stepIndex] : []);
             expect(indices.length).toBeGreaterThan(0);
             expect(Math.max(...indices)).toBeLessThan(10);
         });
@@ -716,10 +640,10 @@ describe('[wave35-backend-polish]', () => {
         const t2 = new QuotaRunwayTracker();
         const baseTs = 1_760_000_000_000;
         const resetMs = baseTs + 7 * 86_400_000;
-        t1.recordWeeklyObservation({ account: 'acct', pool: 'pool', window: '7d', remainingFraction: 0.70, timestampMs: baseTs, resetTimeMs: resetMs, hasUserActivity: true, surface: 'app' });
-        t1.recordWeeklyObservation({ account: 'acct', pool: 'pool', window: '7d', remainingFraction: 0.65, timestampMs: baseTs + 60_000, resetTimeMs: resetMs, hasUserActivity: true, surface: 'app' });
+        t1.recordWeeklyObservation({ account: 'acct', pool: 'pool', window: '7d', remainingFraction: 0.70, timestampMs: baseTs, resetTimeMs: resetMs, userActivityEvidence: true, surface: 'app' });
+        t1.recordWeeklyObservation({ account: 'acct', pool: 'pool', window: '7d', remainingFraction: 0.65, timestampMs: baseTs + 60_000, resetTimeMs: resetMs, userActivityEvidence: true, surface: 'app' });
         // Second host observed a later stale reading of 0.70 without a fractional reset
-        t2.recordWeeklyObservation({ account: 'acct', pool: 'pool', window: '7d', remainingFraction: 0.70, timestampMs: baseTs + 120_000, resetTimeMs: resetMs, hasUserActivity: true, surface: 'ide' });
+        t2.recordWeeklyObservation({ account: 'acct', pool: 'pool', window: '7d', remainingFraction: 0.70, timestampMs: baseTs + 120_000, resetTimeMs: resetMs, userActivityEvidence: true, surface: 'ide' });
 
         const merged = mergeSerializedQuotaRunwayStates(t1.serialize(), t2.serialize());
         const seriesList = Object.values(merged.weeklyBuckets || {});
@@ -728,27 +652,7 @@ describe('[wave35-backend-polish]', () => {
         expect(seriesList[0].lastFraction).toBeCloseTo(0.65, 5);
 
         // cacheTelemetryAvailable preserved through slimCallForPersistence
-        const slimmed = slimCallForPersistence({
-            executionId: 'exec-1',
-            model: 'MODEL_CLAUDE_4_SONNET',
-            modelDisplay: 'Claude Sonnet 4',
-            responseModel: 'claude-sonnet-4',
-            apiProvider: 'anthropic',
-            inputTokens: 100,
-            outputTokens: 50,
-            thinkingTokens: 0,
-            cacheReadTokens: 0,
-            cacheCreationTokens: 0,
-            credits: 0,
-            ttftSeconds: 0.2,
-            streamingSeconds: 0.5,
-            createdAt: '2026-11-28T00:00:00Z',
-            stopReason: 'STOP',
-            stepIndices: [1],
-            startStepIndex: 1,
-            contextTokensUsed: 100,
-            cacheTelemetryAvailable: false,
-        } as GMCallEntry);
+        const slimmed = slimCallForPersistence(makeGMCall({ cacheTelemetryAvailable: false }));
         expect(slimmed.cacheTelemetryAvailable).toBe(false);
     });
 

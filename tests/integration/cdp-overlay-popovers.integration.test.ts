@@ -1,8 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { chrome, renderOffline } from '../helpers/offline-chromium';
 import { describe, expect, it, vi } from 'vitest';
 import { serializeBoundedOverlayEnvelope, type CdpOverlayBoundedEnvelope } from '../../src/app/cdp-injector';
 import {
@@ -22,14 +18,6 @@ vi.mock('../../src/client/generated/client-bundles.generated', async () => {
     return { CDP_OVERLAY_CLIENT_BUNDLE: client.outputFiles[0].text, CDP_OVERLAY_CLIENT_BUILD_ID: 'offline-popovers' };
 });
 
-const chrome = [
-    process.env.ACM_GATE_CHROMIUM,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
-    ...[process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean)
-        .map(root => join(root!, 'Google/Chrome/Application/chrome.exe')),
-].find((path): path is string => !!path && existsSync(path));
 
 function update(payload: CdpOverlayBoundedEnvelope) {
     const wire = serializeBoundedOverlayEnvelope(payload);
@@ -101,6 +89,13 @@ function fixture(language: 'en' | 'zh') {
                 node.className + ' bounds ' + node.scrollWidth + '/' + node.clientWidth);
             for (const text of expected) check(node.innerText.includes(text), 'missing ' + text + ' in ' + node.className);
         };
+        const checkMarker = node => {
+            const tick = node.querySelector('.is-tier200k[data-tooltip]');
+            check(tick && tick.offsetWidth > 0 && getComputedStyle(tick).pointerEvents === 'auto', 'inactive tier marker');
+            check(tick.tabIndex === 0 && tick.getAttribute('aria-label') === tick.dataset.tooltip, 'marker label');
+            tick.focus();
+            check(node.getRootNode().activeElement === tick, 'marker keyboard focus');
+        };
         const absent = (node, ...items) => {
             for (const text of items) check(!node.innerText.includes(text), 'unexpected ' + text);
         };
@@ -108,6 +103,15 @@ function fixture(language: 'en' | 'zh') {
             show(live);
             const bar = document.getElementById('${CDP_TOPBAR_HOST_ID}').shadowRoot;
             const ring = document.getElementById('${CDP_COMPOSER_HOST_ID}').shadowRoot;
+            const previousSize = ring.host.dataset.fontSize;
+            const trigger = ring.querySelector('.acm-ring-trigger');
+            const label = ring.querySelector('.acm-ring-pct');
+            for (const [preset, size] of [['compact', 26], ['normal', 28], ['large', 30], ['xlarge', 32]]) {
+                ring.host.dataset.fontSize = preset;
+                check(trigger.offsetWidth === size && trigger.offsetHeight === size, 'ring dimensions: ' + preset);
+                check(parseFloat(getComputedStyle(label).fontSize) >= 9, 'ring type size: ' + preset);
+            }
+            ring.host.dataset.fontSize = previousSize;
             const panel = bar.querySelector('.acm-quota-popover');
             const composer = ring.querySelector('.acm-popover');
             const costPill = bar.querySelector('[data-view=total]');
@@ -162,6 +166,7 @@ function fixture(language: 'en' | 'zh') {
             show(live);
             click(panel, '[data-tab-view=context]');
             visible(panel, ...context, '$13.52');
+            checkMarker(panel);
             click(panel, '[data-canonical-tab=cost]');
             visible(panel, '$13.52', 'A$20.17', '801k');
             click(panel, '[data-tab-view=team]');
@@ -180,6 +185,7 @@ function fixture(language: 'en' | 'zh') {
             show(live);
             click(ring, '.acm-ring-trigger');
             visible(composer, ...speed, ...context, '$13.52', 'A$20.17', '36%');
+            checkMarker(composer);
             click(composer, refreshSelector);
             check(refreshes.join(',') === 'topbar,composer', 'refresh actions');
             show(refresh);
@@ -208,19 +214,7 @@ function fixture(language: 'en' | 'zh') {
 
 describe.skipIf(!chrome)('Offline Chromium overlay updates', () => {
     it.each([[1366, 'zh'], [360, 'en']] as const)('shows bounded swarm telemetry at %i px (%s)', (width, language) => {
-        const dir = mkdtempSync(join(tmpdir(), 'acm-popovers-'));
-        try {
-            const path = join(dir, 'hub.html');
-            const srcdoc = fixture(language).replaceAll('&', '&amp;').replaceAll('"', '&quot;');
-            writeFileSync(path, `<!doctype html><body><iframe width="${width}" height="800" srcdoc="${srcdoc}"></iframe>`);
-            const result = execFileSync(chrome!, [
-                '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-                '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic',
-                '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(path).href,
-            ], { encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-            expect(result.slice(-250)).toContain('<body>popovers-ok</body>');
-        } finally {
-            rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-        }
+        const result = renderOffline(fixture(language), width);
+        expect(result.slice(-250)).toContain('<body>popovers-ok</body>');
     });
 });

@@ -4,10 +4,11 @@ import { parseGMEntry } from '../src/gm/parser';
 import type { GMCallEntry, GMConversationData } from '../src/gm/types';
 import { getLanguage, setLanguageInMemory } from '../src/i18n-core';
 import { getAvailableImageModelSpecs, setAvailableImageModelIds } from '../src/models';
-import { findPricingForDate } from '../src/pricing-store';
+import { costFromTokens, findPricingForDate } from '../src/pricing-store';
 import { buildMonitorTabsPayload, type MonitorDocumentBuildParams } from '../src/webview-document';
 import {
-    computeRequestCacheSharePct, normalizeRequestTokens, resolveRequestRowCost, type RequestLedgerRow,
+    buildRequestsExportCsv, computeRequestCacheSharePct, normalizeRequestTokens, resolveRequestRowCost,
+    summarizeFilteredRequests, type RequestLedgerRow,
 } from '../src/webview-requests-tab';
 
 function readRows(html: string): RequestLedgerRow[] {
@@ -86,6 +87,37 @@ describe('request data projected by the real document renderer', () => {
         expect(after.html).not.toMatch(/alpha|beta|检查缓存统计|private-exec/);
         const mixed = buildMonitorTabsPayload({ ...before.input, displayPolicy: 'strict' });
         expect(mixed.requests).not.toMatch(/alpha|beta|检查缓存统计/);
+    });
+
+    it('coalesces overlapping pages by the first step while preserving a streaming request handle', () => {
+        const original = call('shared-execution', 1);
+        const extended = { ...original, stepIndices: [3, 1], outputTokens: 147 };
+        const initial = render([conversation('session', [original])]).rows[0];
+        const { rows } = render([conversation('session', [original, extended, call('shared-execution', 2)])]);
+        expect(rows).toHaveLength(2);
+        expect(rows[0]).toMatchObject({ id: initial.id, outputTokens: 147, turnIndex: 1 });
+        expect(rows[1].id).not.toBe(initial.id);
+    });
+
+    it('counts all cache creation tokens but prices only classified writes', () => {
+        const model = 'claude-sonnet-4-6';
+        const entry = parseGMEntry({ executionId: 'one', stepIndices: [1], chatModel: {
+            model, responseModel: model, chatStartMetadata: { createdAt: '2026-12-08T03:00:00Z' },
+            usage: { inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, cacheCreationTokens: 100_000 },
+        } });
+        const row = render([conversation('session', [entry])]).rows[0];
+        const expected = costFromTokens(entry, findPricingForDate(model, {}, entry.createdAt)!);
+        expect(normalizeRequestTokens(row).totalPrompt).toBe(200_000);
+        expect(resolveRequestRowCost(row)).toMatchObject({ costWithCacheUsd: expected, costWithoutCacheUsd: expected });
+        expect(summarizeFilteredRequests([row])).toMatchObject({ pricedSpendUsd: expected, netSavePct: null });
+        expect(buildRequestsExportCsv([row]).csv).toContain(expected.toFixed(6));
+        expect(resolveRequestRowCost({ ...row, uncachedInput: 0, outputTokens: 0 })).toMatchObject({
+            costWithCacheUsd: null, reason: 'no_evidence',
+        });
+        const split = { ...row, cacheCreation5mTokens: 40_000, cacheCreation1hTokens: 50_000 };
+        expect(resolveRequestRowCost(split).costWithCacheUsd).toBeNull();
+        expect(resolveRequestRowCost({ ...split, tariff: { ...row.tariff!, cacheWrite1hUsd: 6 } }))
+            .toMatchObject({ costWithCacheUsd: 0.9, costWithoutCacheUsd: 0.72 });
     });
 
     it('looks up the rate at the call instant and isolates custom prices to the current render', () => {

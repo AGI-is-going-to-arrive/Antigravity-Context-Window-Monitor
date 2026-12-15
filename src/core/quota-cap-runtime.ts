@@ -666,8 +666,8 @@ export class QuotaCapStateCoordinator {
 
     /** Persist `estimator.serialize()` to `durableState` when materially dirty or 30m liveness heartbeat is due (non-blocking). */
     persistIfDirty(durableState?: DurableState | null): boolean {
-        const current = this.estimator.serialize();
-        const currentJson = JSON.stringify(current);
+        let current = this.estimator.serialize();
+        let currentJson = JSON.stringify(current);
         if (currentJson === this.lastSyncedJson) {
             return false;
         }
@@ -678,6 +678,12 @@ export class QuotaCapStateCoordinator {
         });
         if (currentMaterial === this.lastMaterialSignature && !heartbeatAdvanced) {
             return false;
+        }
+        // Staggered 5h / 7d windows should share one checkpoint. Include only
+        // timestamps actually observed, never advance an absent pool's clock.
+        if (heartbeatAdvanced && this.estimator.flushRuntimeLiveness()) {
+            current = this.estimator.serialize();
+            currentJson = JSON.stringify(current);
         }
         this.lastSyncedState = current;
         this.lastSyncedJson = currentJson;

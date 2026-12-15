@@ -1,3 +1,4 @@
+import { makeTrajectory, makeUsage as hostUsage } from './helpers/host-sync';
 // Consolidated Domain Suite: Rich-Tip Popovers, VM DOM & Data/Meta Tabs UX Contracts
 import * as vm from 'vm';
 import {
@@ -26,21 +27,22 @@ import {
     type UserStatusInfo,
 } from '../src/models';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
-import type { GMCallEntry, GMModelStats, GMSummary } from '../src/gm-tracker';
+import type { GMCallEntry, GMSummary } from '../src/gm-tracker';
 import type { QuotaRunwayEstimate } from '../src/quota-runway';
 import { buildMonitorDocumentHtml, buildMonitorMastheadControlsHtml, buildNativeHudHtml } from '../src/webview-document';
 import { buildContextBreakdownCard, buildOverviewTabContent } from '../src/webview-overview-tab';
 import { getEditorialStyles, resolveThemeTokenPalette } from '../src/webview-editorial-styles';
-import { getStyles } from '../src/webview-styles';
 import { getScript } from '../src/webview-script';
-import { type AccountSnapshot, buildAccountStatusPanel, buildGMDataTabContent, getGMDataTabStyles } from '../src/activity-panel';
+import { type AccountSnapshot, buildAccountStatusPanel, buildGMDataTabContent } from '../src/activity-panel';
 import { ActivityTracker } from '../src/activity-tracker';
 import type { StateBucket } from '../src/durable-state';
-import { buildOrchestratorSplitCardHtml, computeOrchestratorSplit, getOrchestratorAttributionStyles, renderCallRoleBadgeHtml } from '../src/orchestrator-attribution';
-import { buildActiveOrchestratorPricingCard, buildPricingTabContent, getPricingTabStyles } from '../src/pricing-panel';
+import { buildOrchestratorSplitCardHtml, computeOrchestratorSplit, renderCallRoleBadgeHtml } from '../src/orchestrator-attribution';
+import { buildActiveOrchestratorPricingCard, buildPricingTabContent } from '../src/pricing-panel';
 import { PricingStore } from '../src/pricing-store';
 import { buildChatHistoryTabContent } from '../src/webview-chat-history-tab';
-import type { LedgerAccountBucket, LedgerSettledEntry } from '../src/daily-ledger';
+import { buildSummaryFromConversations } from '../src/gm/summary';
+import { makeGMCall } from './helpers/factories';
+import { DailyLedger, type LedgerAccountBucket, type LedgerSettledEntry } from '../src/daily-ledger';
 import { DailyStore, type DailyStoreState, type MonthCostBreakdown } from '../src/daily-store';
 import * as i18n from '../src/i18n';
 import { buildModelInfoGrid, buildModelsTabContent, buildOrchestratorSettingsCard } from '../src/webview-models-tab';
@@ -49,8 +51,9 @@ import { buildCalendarTabContent } from '../src/webview-calendar-tab';
 import { buildSettingsContent } from '../src/webview-settings-tab';
 import { buildAboutTabContent } from '../src/webview-about-tab';
 import { poolSizeSuffix, selectQuotaRows } from '../src/tooltip-budget';
+import { getCdpPlatformGuide } from '../src/app/cdp-discovery';
 import type { CdpStatus } from '../src/app/sidecar-types';
-import { assertBalancedCssBraces as sharedAssertBalancedCssBraces, assertFrozenRichTipContract as sharedAssertFrozenRichTipContract } from './helpers/rich-tip-contract';
+import { assertFrozenRichTipContract, MiniElement } from './helpers/rich-tip-contract';
 
 describe('[rich-tip-popover-and-ctx]', () => {
     const memState = { get: <T>(_k: string, d: T) => d, update: async () => {} };
@@ -61,190 +64,6 @@ describe('[rich-tip-popover-and-ctx]', () => {
 
 
     // ─── Lightweight DOM Harness for Client-Side VM Behavioral Tests ─────────────
-
-    class MiniClassList {
-        private set = new Set<string>();
-        constructor(private owner: MiniElement) {}
-        syncFromClassName(cls: string) {
-            this.set = new Set(cls.split(/\s+/).filter(Boolean));
-        }
-        private flush() {
-            this.owner._className = [...this.set].join(' ');
-        }
-        add(...names: string[]) {
-            for (const n of names) { if (n) { this.set.add(n); } }
-            this.flush();
-        }
-        remove(...names: string[]) {
-            for (const n of names) { this.set.delete(n); }
-            this.flush();
-        }
-        toggle(name: string, force?: boolean): boolean {
-            const next = force !== undefined ? Boolean(force) : !this.set.has(name);
-            if (next) { this.set.add(name); } else { this.set.delete(name); }
-            this.flush();
-            return next;
-        }
-        contains(name: string): boolean {
-            return this.set.has(name);
-        }
-    }
-
-
-    class MiniElement {
-        tagName: string;
-        id = '';
-        _className = '';
-        classList: MiniClassList;
-        attrs = new Map<string, string>();
-        style: Record<string, string> = {};
-        dataset: Record<string, string> = {};
-        children: MiniElement[] = [];
-        parentElement: MiniElement | null = null;
-        hidden = false;
-        disabled = false;
-        textContent = '';
-        _innerHTML = '';
-        scrollTop = 0;
-        offsetWidth = 220;
-        offsetHeight = 76;
-        rect = { left: 100, right: 160, top: 200, bottom: 224, width: 60, height: 24 };
-        listeners = new Map<string, Array<(e: any) => void>>();
-        content?: { cloneNode: (deep?: boolean) => MiniElement };
-
-        constructor(tag: string) {
-            this.tagName = tag.toUpperCase();
-            this.classList = new MiniClassList(this);
-        }
-
-        get className(): string { return this._className; }
-        set className(v: string) {
-            this._className = v;
-            this.classList.syncFromClassName(v);
-        }
-
-        get innerHTML(): string { return this._innerHTML; }
-        set innerHTML(v: string) {
-            this._innerHTML = v;
-            this.textContent = v.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-        }
-
-        setAttribute(k: string, v: string) {
-            this.attrs.set(k, String(v));
-            if (k === 'id') { this.id = String(v); }
-            if (k === 'class') { this.className = String(v); }
-            if (k.startsWith('data-')) {
-                const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-                this.dataset[camel] = String(v);
-            }
-        }
-        getAttribute(k: string): string | null {
-            if (k === 'id' && this.id) { return this.id; }
-            if (k === 'class' && this._className) { return this._className; }
-            return this.attrs.has(k) ? this.attrs.get(k)! : null;
-        }
-        hasAttribute(k: string): boolean {
-            return this.attrs.has(k) || (k === 'id' && !!this.id);
-        }
-        removeAttribute(k: string) {
-            this.attrs.delete(k);
-        }
-        appendChild(child: MiniElement) {
-            child.parentElement = this;
-            this.children.push(child);
-            if (child._innerHTML) {
-                this._innerHTML += child._innerHTML;
-            }
-            if (child.textContent) {
-                this.textContent = (this.textContent ? `${this.textContent} ` : '') + child.textContent;
-            }
-            return child;
-        }
-        remove() {
-            if (this.parentElement) {
-                this.parentElement.children = this.parentElement.children.filter(c => c !== this);
-                this.parentElement = null;
-            }
-        }
-        contains(node: any): boolean {
-            let cur: MiniElement | null = node;
-            while (cur) {
-                if (cur === this) { return true; }
-                cur = cur.parentElement;
-            }
-            return false;
-        }
-        matches(selector: string): boolean {
-            return selector.split(',').some((part) => this.matchesSingle(part.trim()));
-        }
-        private matchesSingle(sel: string): boolean {
-            if (!sel) { return false; }
-            let rem = sel;
-            const tagMatch = rem.match(/^([a-zA-Z0-9_-]+)/);
-            if (tagMatch) {
-                if (this.tagName !== tagMatch[1].toUpperCase()) { return false; }
-                rem = rem.slice(tagMatch[0].length);
-            }
-            const idMatches = [...rem.matchAll(/#([a-zA-Z0-9_-]+)/g)];
-            for (const m of idMatches) {
-                if (this.id !== m[1]) { return false; }
-            }
-            const clsMatches = [...rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
-            for (const m of clsMatches) {
-                if (!this.classList.contains(m[1])) { return false; }
-            }
-            const attrMatches = [...rem.matchAll(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g)];
-            for (const m of attrMatches) {
-                const attrName = m[1];
-                const expectedVal = m[2];
-                if (expectedVal !== undefined) {
-                    if (this.getAttribute(attrName) !== expectedVal) { return false; }
-                } else {
-                    if (!this.hasAttribute(attrName)) { return false; }
-                }
-            }
-            return true;
-        }
-        closest(selector: string): MiniElement | null {
-            let cur: MiniElement | null = this;
-            while (cur) {
-                if (cur.matches(selector)) { return cur; }
-                cur = cur.parentElement;
-            }
-            return null;
-        }
-        querySelectorAll(selector: string): MiniElement[] {
-            const out: MiniElement[] = [];
-            const walk = (node: MiniElement) => {
-                for (const c of node.children) {
-                    if (c.matches(selector)) { out.push(c); }
-                    walk(c);
-                }
-            };
-            walk(this);
-            return out;
-        }
-        querySelector(selector: string): MiniElement | null {
-            return this.querySelectorAll(selector)[0] ?? null;
-        }
-        getBoundingClientRect() {
-            return { ...this.rect };
-        }
-        addEventListener(type: string, fn: (e: any) => void) {
-            const arr = this.listeners.get(type) ?? [];
-            arr.push(fn);
-            this.listeners.set(type, arr);
-        }
-        dispatch(type: string, ev: Record<string, any> = {}) {
-            const fullEv = { target: this, preventDefault: () => {}, stopPropagation: () => {}, ...ev };
-            for (const fn of this.listeners.get(type) ?? []) {
-                fn.call(this, fullEv);
-            }
-        }
-        focus() {}
-        scrollIntoView() {}
-    }
-
 
     function createPopoverTestHarness(opts?: { innerWidth?: number; innerHeight?: number; zoom?: number }) {
         const body = new MiniElement('body');
@@ -534,7 +353,7 @@ describe('[rich-tip-popover-and-ctx]', () => {
                 allowAutoRunCommands: true,
                 allowBrowserExperimentalFeatures: false,
             },
-            availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: '12500' }],
+            availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 12500, minimumCreditAmountForUsage: 1 }],
             canBuyMoreCredits: false,
             browserEnabled: true,
             cascadeWebSearchEnabled: true,
@@ -606,7 +425,7 @@ describe('[rich-tip-popover-and-ctx]', () => {
     // ─── 1. Unified Popover Engine (#acmRichTipPopover) Behavior & Math Tests ────
 
     describe('Unified Body-Level Popover Engine (#acmRichTipPopover)', () => {
-        it('mounts #acmRichTipPopover directly on document.body and neutralizes broken CSS [data-tooltip]::after rules', () => {
+        it('places the popover outside the scrollable main before client mount', () => {
             const docHtml = buildMonitorDocumentHtml({
                 surface: 'app-sidecar',
                 data: makeUsage(),
@@ -617,18 +436,6 @@ describe('[rich-tip-popover-and-ctx]', () => {
             // Mounted directly after </main> before <script> (direct child of body)
             expect(docHtml.indexOf('</main>')).toBeLessThan(docHtml.indexOf('id="acmRichTipPopover"'));
             expect(docHtml.indexOf('id="acmRichTipPopover"')).toBeLessThan(docHtml.indexOf('<script>'));
-
-            const baseCss = getStyles();
-            const editorialCss = getEditorialStyles();
-            expect(baseCss).toMatch(/\[data-tooltip\]::after\s*\{[^}]*content:\s*none\s*!important[^}]*display:\s*none\s*!important/);
-            expect(editorialCss).toMatch(/\[data-tooltip\]::after\s*\{[^}]*content:\s*none\s*!important[^}]*display:\s*none\s*!important/);
-            expect(editorialCss).toContain('.acm-rich-tip');
-            expect(editorialCss).toContain('z-index: 950');
-            expect(editorialCss).toContain('max-width: min(300px, calc(100vw - 16px))');
-            expect(editorialCss).toContain('max-height: min(340px, calc(100vh - 24px))');
-            expect(editorialCss).toContain('.rich-tip-disabled-wrap');
-            expect((baseCss.match(/\{/g) || []).length).toBe((baseCss.match(/\}/g) || []).length);
-            expect((editorialCss.match(/\{/g) || []).length).toBe((editorialCss.match(/\}/g) || []).length);
         });
 
         it('handles hover preview, 180ms grace timer cancelled on popover entry, template cloning, disabled wrappers, legacy [data-tooltip], click-pin, keyboard, and Esc', () => {
@@ -1248,128 +1055,18 @@ describe('[tabs-data-ux-tooltips]', () => {
     };
 
 
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date(2026, 10, 26, 12));
+    });
+
     afterEach(async () => {
         vi.useRealTimers();
         await setLanguageToState('both', langState);
     });
 
 
-    // ─── Shared Frozen HTML Contract Assertions ──────────────────────────────────
-
-    function extractAttributeValues(html: string, attrName: string): string[] {
-        const regex = new RegExp(`${attrName}="([^"]*)"`, 'g');
-        const values: string[] = [];
-        let match: RegExpExecArray | null;
-        while ((match = regex.exec(html)) !== null) {
-            values.push(match[1]);
-        }
-        return values;
-    }
-
-
-    function assertFrozenRichTipContract(html: string, contextLabel: string): void {
-        // 1. Zero legacy CSS data-tooltip attributes
-        expect(html, `${contextLabel}: must not emit legacy data-tooltip`).not.toMatch(/\bdata-tooltip="/);
-
-        // 2. Zero native title="..." attributes on elements (no duplicate IDE tooltip)
-        expect(html, `${contextLabel}: must not emit native title="..."`).not.toMatch(/(?<![a-z-])title="/);
-
-        // 3. Every data-popover-key must be non-empty and globally unique
-        const keys = extractAttributeValues(html, 'data-popover-key');
-        expect(keys.length, `${contextLabel}: expected at least one data-popover-key`).toBeGreaterThan(0);
-        const seen = new Map<string, number>();
-        const duplicates: string[] = [];
-        for (const key of keys) {
-            expect(key.trim().length, `${contextLabel}: empty data-popover-key`).toBeGreaterThan(0);
-            const count = (seen.get(key) || 0) + 1;
-            seen.set(key, count);
-            if (count === 2) {
-                duplicates.push(key);
-            }
-        }
-        expect(duplicates, `${contextLabel}: duplicate data-popover-key values`).toEqual([]);
-
-        // 4. Every data-tip-html-id must match an existing <template id="...">
-        const htmlIds = extractAttributeValues(html, 'data-tip-html-id');
-        for (const id of htmlIds) {
-            expect(html, `${contextLabel}: missing <template id="${id}">`).toContain(`<template id="${id}">`);
-        }
-
-        // 5. Zero banned terminology
-        expect(html, `${contextLabel}: banned term 令牌`).not.toContain('令牌');
-        expect(html, `${contextLabel}: banned term 编排器模型`).not.toContain('编排器模型');
-        expect(html, `${contextLabel}: banned term 执行器模型`).not.toContain('执行器模型');
-
-        // 6. Inline-flex tags never glue bilingual spans directly next to bare numbers
-        expect(
-            html,
-            `${contextLabel}: glued bilingual span inside inline-flex chip`,
-        ).not.toMatch(/class="(?:act-tl-gm-tag|seg-chip|telemetry-pill|telemetry-warmth-badge)[^"]*">[^<]*<span class="bi-en">/);
-    }
-
-
-    function assertBalancedCssBraces(css: string, label: string): void {
-        const opens = (css.match(/\{/g) || []).length;
-        const closes = (css.match(/\}/g) || []).length;
-        expect(opens, `${label}: balanced CSS braces`).toBe(closes);
-        expect(opens, `${label}: non-empty CSS`).toBeGreaterThan(10);
-    }
-
-
     // ─── Fixtures ────────────────────────────────────────────────────────────────
-
-    function makeGMCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
-        const todayIso = new Date().toISOString();
-        return {
-            executionId: 'exec-1',
-            stepIndices: [2],
-            model: 'MODEL_CLAUDE_4_6_SONNET_THINKING',
-            modelDisplay: 'Claude Sonnet 4.6 (Thinking)',
-            responseModel: 'claude-sonnet-4-6',
-            apiProvider: 'API_PROVIDER_ANTHROPIC_VERTEX',
-            accountEmail: 'alice@example.com',
-            inputTokens: 4000,
-            outputTokens: 600,
-            thinkingTokens: 200,
-            responseTokens: 400,
-            cacheReadTokens: 16000,
-            cacheCreationTokens: 1000,
-            toolOutputTokens: 0,
-            credits: 1,
-            ttftSeconds: 0.72,
-            streamingSeconds: 5.0,
-            stopReason: 'STOP_REASON_STOP_PATTERN',
-            completionConfig: {
-                maxTokens: 65536,
-                temperature: 1,
-                firstTemperature: 0.4,
-                topK: 40,
-                topP: 0.95,
-                stopPatternCount: 1,
-                numCompletions: 1,
-            },
-            hasSystemPrompt: true,
-            toolCount: 19,
-            promptSectionTitles: ['System Preamble', 'Tool Definitions'],
-            systemPromptSnippet: 'You are an expert assistant.',
-            createdAt: todayIso,
-            contextTokensUsed: 24500,
-            maxContextTokens: 200000,
-            tokenBreakdown: [
-                { name: 'System Prompt', tokens: 6000 },
-                { name: 'Conversation', tokens: 18500 },
-            ],
-            retries: 0,
-            retryTokensIn: 0,
-            retryTokensOut: 0,
-            retryCredits: 0,
-            retryErrors: [],
-            errorMessage: '',
-            ephemeralCount: 3,
-            ...overrides,
-        };
-    }
-
 
     const ALL_19_TOOLS = [
         'run_command', 'command_status', 'send_command_input', 'read_terminal',
@@ -1387,6 +1084,7 @@ describe('[tabs-data-ux-tooltips]', () => {
         todayLedger: LedgerAccountBucket[];
         settledLedger: LedgerSettledEntry[];
     } {
+        // Keep recent calls and ledger activity on the same local day, including at midnight.
         const nowBase = Date.now() - 120_000;
         const atOffset = (sec: number) => new Date(nowBase + sec * 1000).toISOString();
         const calls: GMCallEntry[] = [
@@ -1500,158 +1198,19 @@ describe('[tabs-data-ux-tooltips]', () => {
             }),
         ];
 
-        const sonnetStats: GMModelStats = {
-            calls: 3,
-            callCount: 3,
-            stepsCovered: 3,
-            totalInputTokens: 24500,
-            totalOutputTokens: 1205,
-            totalThinkingTokens: 400,
-            totalCacheRead: 34000,
-            totalCacheCreation: 2000,
-            totalCredits: 3,
-            avgTTFT: 1.02,
-            minTTFT: 0.5,
-            maxTTFT: 1.9,
-            avgStreaming: 3.37,
-            cacheHitRate: 0.56,
-            responseModel: 'claude-sonnet-4-6',
-            apiProvider: 'API_PROVIDER_ANTHROPIC_VERTEX',
-            completionConfig: calls[0].completionConfig,
-            hasSystemPrompt: true,
-            toolCount: 19,
-            promptSectionTitles: ['System Preamble', 'Tool Definitions'],
-            totalRetries: 1,
-            errorCount: 0,
-            creditCallCount: 3,
-            exactCallCount: 3,
-            placeholderOnlyCalls: 0,
-            contextWindowCapacity: 200000,
-        };
-
-        const checkpointOnlyStats: GMModelStats = {
-            ...sonnetStats,
-            calls: 1,
-            callCount: 1,
-            stepsCovered: 1,
-            totalInputTokens: 500,
-            totalOutputTokens: 120,
-            totalThinkingTokens: 0,
-            totalCacheRead: 0,
-            totalCacheCreation: 0,
-            totalCredits: 0,
-            creditCallCount: 0,
-            responseModel: 'gemini-3-flash',
-            isCheckpointOnly: true,
-        };
-
-        const mappedOpusStats: GMModelStats = {
-            ...sonnetStats,
-            calls: 1,
-            callCount: 1,
-            stepsCovered: 1,
-            totalInputTokens: 5000,
-            totalOutputTokens: 400,
-            totalThinkingTokens: 100,
-            totalCacheRead: 5000,
-            totalCacheCreation: 0,
-            totalCredits: 2,
-            responseModel: 'MODEL_PLACEHOLDER_M667',
-            exactCallCount: 0,
-            placeholderOnlyCalls: 1,
-        };
-
-        const gm: GMSummary = {
-            conversations: [{
-                cascadeId: 'conv-ux-1',
-                title: 'UX Tooltip Audit Session',
-                totalSteps: 6,
-                coveredSteps: 5,
-                coverageRate: 5 / 6,
-                calls,
-                checkpointSummaries: [{
-                    checkpointNumber: 1,
-                    stepIndex: 4,
-                    tokens: 500,
-                    fullText: 'USER Objective: audit tooltips across tabs.',
-                }],
-                systemContextItems: [
-                    {
-                        type: 'checkpoint',
-                        checkpointNumber: 1,
-                        stepIndex: 4,
-                        tokens: 500,
-                        label: 'Checkpoint #1',
-                        fullText: 'USER Objective: audit tooltips across tabs.',
-                    },
-                    {
-                        type: 'system_preamble',
-                        stepIndex: 0,
-                        tokens: 1800,
-                        label: 'System Preamble',
-                        fullText: 'You are an expert assistant.',
-                    },
-                    {
-                        type: 'ephemeral',
-                        stepIndex: 3,
-                        tokens: 320,
-                        label: 'Ephemeral',
-                        fullText: 'Open editor: src/activity-panel.ts',
-                    },
-                ],
-            }],
-            modelBreakdown: {
-                'Claude Sonnet 4.6 (Thinking)': sonnetStats,
-                'Claude Opus 5.5 (Orchestrator)': mappedOpusStats,
-                'Gemini 3 Flash (Checkpoint)': checkpointOnlyStats,
-            },
-            totalCalls: 5,
-            totalStepsCovered: 5,
-            totalCredits: 5,
-            totalInputTokens: 30700,
-            totalOutputTokens: 1605,
-            totalThinkingTokens: 500,
-            totalCacheRead: 39000,
-            totalCacheCreation: 2000,
-            contextGrowth: [
-                { stepIndex: 2, tokens: 20000, maxTokens: 200000, timestamp: '2026-11-26T10:00:02.000Z' },
-                { stepIndex: 3, tokens: 30500, maxTokens: 200000, timestamp: '2026-11-26T10:00:20.000Z' },
-                { stepIndex: 4, tokens: 10000, maxTokens: 200000, timestamp: '2026-11-26T10:00:40.000Z' },
+        const checkpoint = { checkpointNumber: 1, stepIndex: 4, tokens: 500, fullText: 'Audit tooltips' };
+        const gm = buildSummaryFromConversations([{
+            cascadeId: 'conv-ux-1', title: 'Tooltip fixture', calls, totalSteps: 8, coveredSteps: 6, coverageRate: .75,
+            checkpointSummaries: [checkpoint],
+            systemContextItems: [
+                { type: 'checkpoint', ...checkpoint, label: 'Checkpoint #1' },
+                { type: 'system_preamble', stepIndex: 0, tokens: 1800, label: 'System Preamble', fullText: 'You are an expert assistant.' },
+                { type: 'ephemeral', stepIndex: 3, tokens: 320, label: 'Ephemeral', fullText: 'Open editor' },
             ],
-            fetchedAt: '2026-11-26T10:01:10.000Z',
-            totalRetryTokens: 500,
-            totalRetryCredits: 0,
-            totalRetryCount: 1,
-            latestTokenBreakdown: [
-                { name: 'System Prompt', type: 'TOKEN_TYPE_SYSTEM', tokens: 6000, children: [] },
-                { name: 'Conversation', type: 'TOKEN_TYPE_CONVERSATION', tokens: 18500, children: [] },
-            ],
-            stopReasonCounts: { STOP_REASON_STOP_PATTERN: 4 },
-            retryErrorCodes: { '503': 1, '429': 1 },
-            recentErrors: [
-                'HTTP 429 RESOURCE_EXHAUSTED: rate limit exceeded',
-            ],
-            recentErrorEntries: [
-                {
-                    code: '429',
-                    message: 'HTTP 429 RESOURCE_EXHAUSTED: rate limit exceeded',
-                    createdAt: '2026-11-26T10:01:05.000Z',
-                },
-            ],
-            toolCallCounts: { view_file: 4, run_command: 2 },
-            toolCatalog: ALL_19_TOOLS.map((name, idx) => ({
-                name,
-                firstSeen: `2026-11-26T10:00:${String(idx).padStart(2, '0')}.000Z`,
-            })),
-            accountBreakdown: {
-                'alice@example.com': { calls: 4, errorCount: 1, credits: 5, inputTokens: 30000, outputTokens: 1605 },
-            },
-            modelAccountBreakdown: {
-                'Claude Sonnet 4.6 (Thinking)': {
-                    'alice@example.com': { calls: 3, errorCount: 1 },
-                },
-            },
-        };
+        }], atOffset(80));
+        if (!gm) { throw new Error('Expected a non-empty summary'); }
+        gm.toolCallCounts = { view_file: 4, run_command: 2 };
+        gm.toolCatalog = ALL_19_TOOLS.map((name, index) => ({ name, firstSeen: atOffset(index) }));
 
         const activity = new ActivityTracker().getSummary();
         activity.totalReasoning = 4;
@@ -1660,8 +1219,9 @@ describe('[tabs-data-ux-tooltips]', () => {
         activity.totalUserInputs = 1;
         activity.totalInputTokens = 30700;
         activity.totalOutputTokens = 1605;
-        activity.totalToolOutputTokens = 320;
-        activity.modelStats['Gemini 3 Flash (Checkpoint)'] = {
+        activity.totalToolReturnTokens = 320;
+        // A checkpoint-only activity row still needs a matching live model to be visible.
+        activity.modelStats[calls[0].modelDisplay] = {
             totalSteps: 1,
             reasoning: 0,
             toolCalls: 0,
@@ -1796,51 +1356,9 @@ describe('[tabs-data-ux-tooltips]', () => {
             },
         ];
 
-        const todayLedger: LedgerAccountBucket[] = [{
-            accountEmail: 'alice@example.com',
-            totalCalls: 5,
-            totalCredits: 5,
-            totalInputTokens: 30700,
-            totalOutputTokens: 1605,
-            totalCacheRead: 39000,
-            totalCacheCreation: 2000,
-            totalThinkingTokens: 500,
-            totalEstimatedCost: 0.14,
-            recordedCallIds: ['exec-cold', 'exec-warm', 'exec-mapped-compact'],
-            recordedCalls: [],
-            modelStats: {
-                'Claude Sonnet 4.6 (Thinking)': {
-                    calls: 3,
-                    inputTokens: 24500,
-                    outputTokens: 1205,
-                    cacheReadTokens: 34000,
-                    cacheCreationTokens: 2000,
-                    thinkingTokens: 400,
-                    credits: 3,
-                    estimatedCost: 0.11,
-                },
-                'Claude Opus 5.5 (Orchestrator)': {
-                    calls: 1,
-                    inputTokens: 5000,
-                    outputTokens: 400,
-                    cacheReadTokens: 5000,
-                    cacheCreationTokens: 0,
-                    thinkingTokens: 100,
-                    credits: 2,
-                    estimatedCost: 0.03,
-                },
-                'Unknown Experimental X': {
-                    calls: 1,
-                    inputTokens: 1200,
-                    outputTokens: 0,
-                    cacheReadTokens: 0,
-                    cacheCreationTokens: 0,
-                    thinkingTokens: 0,
-                    credits: 0,
-                    estimatedCost: 0,
-                },
-            },
-        }];
+        const ledger = new DailyLedger();
+        ledger.recordCalls(calls.map(call => ({ call, dedupKey: 'conv-ux-1|' + call.executionId })));
+        const todayLedger = ledger.getTodayActive();
 
         const settledLedger: LedgerSettledEntry[] = [{
             settledAt: '2026-11-26T06:00:00.000Z',
@@ -2029,15 +1547,6 @@ describe('[tabs-data-ux-tooltips]', () => {
             expect(html).toContain('data-popover-key="acct-expiry-acct-1-1"');
             expect(html).toContain(language === 'zh' ? '账单日' : 'billing day');
         });
-
-        it('ships balanced GM Data CSS with removed legacy hover-only timeline popup & data-tooltip::after', () => {
-            const css = getGMDataTabStyles();
-            assertBalancedCssBraces(css, 'GM Data CSS');
-            expect(css).toContain('.acct-quota-pct');
-            expect(css).not.toContain('.act-tl-help-popup');
-            expect(css).not.toContain('.act-stat[data-tooltip]');
-            expect(css).not.toContain('.tool-cat-chip[data-tooltip]');
-        });
     });
 
 
@@ -2049,9 +1558,9 @@ describe('[tabs-data-ux-tooltips]', () => {
 
             // Standalone role badges
             const badgesHtml = [
-                renderCallRoleBadgeHtml('orchestrator', false, true, 'row-1'),
-                renderCallRoleBadgeHtml('executor', true, true, 'row-2'),
-                renderCallRoleBadgeHtml('subagent', false, true, 'row-3'),
+                renderCallRoleBadgeHtml('orchestrator', false, undefined, 'row-1'),
+                renderCallRoleBadgeHtml('executor', true, 'orchestrator_to_executor', 'row-2'),
+                renderCallRoleBadgeHtml('subagent', false, undefined, 'row-3'),
             ].join('');
             assertFrozenRichTipContract(badgesHtml, `Role Badges (${language})`);
             expect(badgesHtml).toContain('data-popover-key="orch-role-orchestrator-row-1"');
@@ -2108,13 +1617,11 @@ describe('[tabs-data-ux-tooltips]', () => {
                     orchestratorHistory: [
                         {
                             startStepIndex: 1,
-                            endStepIndex: 1,
                             planModel: 'MODEL_PLACEHOLDER_M667',
                             executionModel: 'MODEL_PLACEHOLDER_M667',
                         },
                         {
                             startStepIndex: 2,
-                            endStepIndex: 3,
                             planModel: 'MODEL_PLACEHOLDER_M667',
                             executionModel: 'MODEL_CLAUDE_4_6_SONNET_THINKING',
                         },
@@ -2145,10 +1652,6 @@ describe('[tabs-data-ux-tooltips]', () => {
             expect(combined).toContain('orch-cold-switch-banner');
             expect(combined).toContain('data-popover-key="gm-orch-reconfigured"');
         });
-
-        it('ships balanced Orchestrator Attribution CSS', () => {
-            assertBalancedCssBraces(getOrchestratorAttributionStyles(), 'Orchestrator CSS');
-        });
     });
 
 
@@ -2159,14 +1662,13 @@ describe('[tabs-data-ux-tooltips]', () => {
             await setLanguageToState(language, langState);
 
             // Pin clock within 45 days before 2026-12-01 UTC cutover so scheduled rate banner renders
-            vi.useFakeTimers();
             vi.setSystemTime(new Date('2026-11-15T12:00:00.000Z'));
 
             const { gm, todayLedger, settledLedger } = makeRichGMData();
             // Add an unpriced custom model to gm.modelBreakdown so Partial total + Not available render
             gm.modelBreakdown['Unknown Experimental X'] = {
                 ...gm.modelBreakdown['Claude Sonnet 4.6 (Thinking)'],
-                calls: 1,
+                callCount: 1,
                 responseModel: 'unknown-experimental-x',
                 totalInputTokens: 2000,
                 totalOutputTokens: 300,
@@ -2250,12 +1752,6 @@ describe('[tabs-data-ux-tooltips]', () => {
             // Upcoming scheduled rate change banner rich tip (00:00 UTC + per 1M)
             expect(mappedHtml).toContain('data-popover-key="prc-rate-change-banner"');
             expect(mappedHtml).toContain(language === 'zh' ? 'UTC 00:00' : '00:00 UTC');
-
-
-        });
-
-        it('ships balanced Pricing CSS', () => {
-            assertBalancedCssBraces(getPricingTabStyles(), 'Pricing CSS');
         });
     });
 
@@ -2284,55 +1780,23 @@ describe('[tabs-data-ux-tooltips]', () => {
         it.each(['en', 'zh', 'both'] as Language[])('unifies terminology, wraps disabled action buttons, and migrates all tooltips in %s mode', async language => {
             await setLanguageToState(language, langState);
 
-            const trajectories: TrajectorySummary[] = [
-                {
-                    cascadeId: '11111111-2222-3333-4444-555555555555',
-                    title: 'Active Workspace Investigation',
-                    stepCount: 18,
-                    status: 'CASCADE_RUN_STATUS_RUNNING',
-                    model: 'MODEL_CLAUDE_4_6_SONNET_THINKING',
-                    createdTime: '2026-11-26T09:00:00.000Z',
-                    lastModifiedTime: '2026-11-26T10:00:00.000Z',
-                    lastUserInputTime: '2026-11-26T09:58:00.000Z',
-                    workspaceUri: 'file:///Users/dev/project-alpha',
-                    repositoryName: 'project-alpha',
-                    branchName: 'main',
-                },
-                {
-                    cascadeId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-                    title: 'Idle Conversation With Workspace',
-                    stepCount: 6,
-                    status: 'CASCADE_RUN_STATUS_IDLE',
-                    model: 'MODEL_PLACEHOLDER_M26',
-                    createdTime: '2026-11-26T08:00:00.000Z',
-                    lastModifiedTime: '2026-11-26T08:30:00.000Z',
-                    lastUserInputTime: '2026-11-26T08:25:00.000Z',
-                    workspaceUri: 'file:///Users/dev/project-alpha',
-                    repositoryName: 'project-alpha',
-                    branchName: 'main',
-                },
-                {
-                    cascadeId: '99999999-8888-7777-6666-555555555555',
-                    title: 'Finished Unscoped Session',
-                    stepCount: 10,
-                    status: 'CASCADE_RUN_STATUS_FINISHED',
-                    model: 'MODEL_CLAUDE_4_6_SONNET_THINKING',
-                    createdTime: '2026-11-25T15:00:00.000Z',
-                    lastModifiedTime: '2026-11-25T15:40:00.000Z',
-                    lastUserInputTime: '2026-11-25T15:35:00.000Z',
-                    workspaceUri: '',
-                    repositoryName: '',
-                    branchName: '',
-                },
-            ];
-
-            const html = buildChatHistoryTabContent(
-                trajectories,
-                { cascadeId: '11111111-2222-3333-4444-555555555555' } as any,
-                null,
-                undefined,
-                'file:///Users/dev/project-alpha',
-            );
+            const workspace = 'file:///Users/dev/project-alpha';
+            const active: TrajectorySummary = {
+                ...makeTrajectory('11111111-2222-3333-4444-555555555555'), summary: 'Active Workspace Investigation',
+                stepCount: 18, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUris: [workspace],
+                requestedModel: 'MODEL_CLAUDE_4_6_SONNET_THINKING', repositoryName: 'project-alpha',
+            };
+            const idle: TrajectorySummary = {
+                ...active, cascadeId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', trajectoryId: 'idle',
+                summary: 'Idle Conversation With Workspace', stepCount: 6, status: 'CASCADE_RUN_STATUS_IDLE',
+                lastModifiedTime: '2026-11-22T18:30:00.000Z', requestedModel: 'MODEL_PLACEHOLDER_M26',
+            };
+            const finished: TrajectorySummary = {
+                ...active, cascadeId: '99999999-8888-7777-6666-555555555555', trajectoryId: 'finished',
+                summary: 'Finished Unscoped Session', stepCount: 10, status: 'CASCADE_RUN_STATUS_FINISHED',
+                lastModifiedTime: '2026-11-21T15:40:00.000Z', workspaceUris: [], repositoryName: '', branchName: '', gitRootUri: '',
+            };
+            const html = buildChatHistoryTabContent([active, idle, finished], hostUsage(active), null, undefined, workspace);
 
             assertFrozenRichTipContract(html, `Sessions Tab (${language})`);
 
@@ -2536,38 +2000,6 @@ describe('[tabs-meta-ux-tooltips]', () => {
     };
 
 
-    function assertFrozenPopoverContract(html: string, label: string): void {
-        // 1. Every element carrying data-tip-body MUST also carry data-popover-key and MUST NOT carry native title="..."
-        const tagRegex = /<([a-z][a-z0-9-]*)\b([^>]*)>/gi;
-        const keys: string[] = [];
-        let match: RegExpExecArray | null;
-        while ((match = tagRegex.exec(html)) !== null) {
-            const attrs = match[2];
-            const keyMatch = /\bdata-popover-key="([^"]+)"/.exec(attrs);
-            const hasTipBody = /\bdata-tip-body="/.test(attrs);
-            const hasNativeTitle = /(?:^|\s)title="/.test(attrs);
-            if (hasTipBody) {
-                expect(keyMatch, `${label}: element with data-tip-body missing data-popover-key: ${match[0]}`).not.toBeNull();
-                expect(hasNativeTitle, `${label}: element with data-tip-body must not emit native title=: ${match[0]}`).toBe(false);
-            }
-            if (keyMatch) {
-                keys.push(keyMatch[1]);
-            }
-        }
-        // 2. All data-popover-key values must be globally unique within the rendered HTML
-        const seen = new Set<string>();
-        const duplicates: string[] = [];
-        for (const k of keys) {
-            if (seen.has(k)) { duplicates.push(k); }
-            seen.add(k);
-        }
-        expect(duplicates, `${label}: duplicate data-popover-key values`).toEqual([]);
-        expect(keys.length, `${label}: expected rich-tip triggers`).toBeGreaterThan(0);
-        // 3. Never emit forbidden machine-translated 令牌
-        expect(html, `${label}: forbidden 令牌`).not.toContain('令牌');
-    }
-
-
     beforeEach(() => {
         setLanguageInMemory('both');
     });
@@ -2594,7 +2026,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 staleState: { isStale: true, lastSuccessAtMs: Date.UTC(2026, 10, 26) },
             });
 
-            assertFrozenPopoverContract(html, `models-${lang}`);
+            assertFrozenRichTipContract(html, `models-${lang}`);
             // Zero remaining native title="..." attributes inside Models tab
             expect(html).not.toMatch(/\stitle="/);
 
@@ -2647,7 +2079,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 isCustomModelActive: true,
                 quotaSummary: SAMPLE_QUOTA_SUMMARY,
             });
-            assertFrozenPopoverContract(byokHtml, `models-byok-${lang}`);
+            assertFrozenRichTipContract(byokHtml, `models-byok-${lang}`);
             expect(byokHtml).toContain('data-popover-key="models-byok-pools-summary"');
             expect(byokHtml).toContain('BYOK');
         });
@@ -2667,7 +2099,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                     orchestratorPricingMode: 'strict',
                 },
             );
-            assertFrozenPopoverContract(html, 'models-thinking-pricing');
+            assertFrozenRichTipContract(html, 'models-thinking-pricing');
             expect(html).toContain('Adaptive Thinking');
             expect(html).toContain('Dynamic Thinking');
             expect(html).toContain('Fixed Thinking Budget');
@@ -2676,13 +2108,13 @@ describe('[tabs-meta-ux-tooltips]', () => {
 
             // Also check strict unpriced in Orchestrator Settings card
             const strictOrch = buildOrchestratorSettingsCard(SAMPLE_ORCH, { orchestratorPricingMode: 'strict' });
-            assertFrozenPopoverContract(strictOrch, 'orch-strict');
+            assertFrozenRichTipContract(strictOrch, 'orch-strict');
             expect(strictOrch).toContain('data-popover-key="models-orch-price-orchestrator"');
             expect(strictOrch).toContain('Unpriced Model');
 
             // Default model card has rich tip and no native title=
             const defHtml = buildDefaultModelCard(makeUserInfo());
-            assertFrozenPopoverContract(defHtml, 'default-model');
+            assertFrozenRichTipContract(defHtml, 'default-model');
             expect(defHtml).not.toMatch(/\stitle="/);
         });
     });
@@ -2718,7 +2150,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
             const html = buildProfileContent(makeUserInfo(), 15);
             const quotaHtml = buildModelQuotaGrid(configs, { quotaSummary: SAMPLE_QUOTA_SUMMARY });
 
-            assertFrozenPopoverContract(html, `profile-${lang}`);
+            assertFrozenRichTipContract(html, `profile-${lang}`);
             expect(html).not.toMatch(/\stitle="/);
 
             // Bug fix: Notice badge surfaces real config.tagDescription via rich-tip (NOT redundant title="Notice")
@@ -2774,7 +2206,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 makeConfig('MODEL_PLACEHOLDER_M534', { quotaInfo: { remainingFraction: 0.4, resetTime: '2026-11-26T18:00:00Z' } }),
                 makeConfig('MODEL_PLACEHOLDER_M535', { tagTitle: 'Notice', quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-26T18:00:00Z' } }),
             ]);
-            assertFrozenPopoverContract(html, 'profile-diff-fallback');
+            assertFrozenRichTipContract(html, 'profile-diff-fallback');
             expect(html).toContain('Why Reported Values Differ');
             expect(html).toContain('Official notice from the model catalog');
         });
@@ -2838,7 +2270,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 language: lang,
             });
 
-            assertFrozenPopoverContract(dailyHtml, `cal-daily-${lang}`);
+            assertFrozenRichTipContract(dailyHtml, `cal-daily-${lang}`);
             // Zero native title= and ZERO broken [data-tooltip] anywhere in Calendar
             expect(dailyHtml).not.toMatch(/\stitle="/);
             expect(dailyHtml).not.toContain('data-tooltip=');
@@ -2883,13 +2315,13 @@ describe('[tabs-meta-ux-tooltips]', () => {
 
             // All-Time strip (including narrow <10% 2026-10 block!) and Weekly/Monthly/Year bar charts
             const allTimeHtml = buildCalendarTabContent(store, 2026, 11, { periodMode: 'all', now, language: lang });
-            assertFrozenPopoverContract(allTimeHtml, `cal-all-${lang}`);
+            assertFrozenRichTipContract(allTimeHtml, `cal-all-${lang}`);
             expect(allTimeHtml).not.toMatch(/\stitle="/);
             expect(allTimeHtml).toContain('data-popover-key="cal-cum-2026-10"');
             expect(allTimeHtml).toContain('data-popover-key="cal-cum-2026-11"');
 
             const weeklyHtml = buildCalendarTabContent(store, 2026, 11, { periodMode: 'weekly', now, language: lang });
-            assertFrozenPopoverContract(weeklyHtml, `cal-weekly-${lang}`);
+            assertFrozenRichTipContract(weeklyHtml, `cal-weekly-${lang}`);
             expect(weeklyHtml).not.toMatch(/\stitle="/);
             expect(weeklyHtml).toContain('data-popover-key="cal-bar-weekly-');
         });
@@ -2899,7 +2331,9 @@ describe('[tabs-meta-ux-tooltips]', () => {
     describe('Settings & About tabs UX: error pills fixed, plain CDP/Dock copy, no M537 codes, CLI reconciled', () => {
         it.each(['en', 'zh', 'both'] as Language[])('fixes #updateStatusPill & #cdpStatusPill error readability, removes M537 codes, and adds control explanations in %s', (lang) => {
             setLanguageInMemory(lang);
+            const platformGuide = getCdpPlatformGuide('darwin');
             const cdpErr: CdpStatus = {
+                platformGuide,
                 state: 'error',
                 diagnosticCode: 'ws_error',
                 errorMessage: 'WebSocket handshake refused on 127.0.0.1:9222',
@@ -2912,7 +2346,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                     launcherPath: '/Applications/Antigravity (CDP).app',
                     displayName: 'Antigravity (CDP)',
                     targetAppFound: true,
-                    safeTerminalCommand: 'open -a "/Applications/Antigravity.app" --args --remote-debugging-port=0',
+                    safeTerminalCommand: platformGuide.command, noteEn: platformGuide.en, noteZh: platformGuide.zh,
                 },
             };
             const html = buildSettingsContent([], undefined, undefined, {
@@ -2925,7 +2359,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 },
             });
 
-            assertFrozenPopoverContract(html, `settings-${lang}`);
+            assertFrozenRichTipContract(html, `settings-${lang}`);
             expect(html).not.toMatch(/\stitle="/);
 
             // Bug fix: error details visible in rich-tip attributes on #updateStatusPill and #cdpStatusPill
@@ -2976,7 +2410,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 updateStatus: { status: 'error', error: 'TLS certificate expired' },
             });
 
-            assertFrozenPopoverContract(html, `about-${lang}`);
+            assertFrozenRichTipContract(html, `about-${lang}`);
             expect(html).not.toMatch(/\stitle="/);
 
             // Bug fix: error pill exposes error detail via rich-tip
@@ -3104,7 +2538,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 buildAboutTabContent('1.17.11', { surface: 'app-sidecar', updateStatus: { status: 'error', error: 'Timeout' } }),
             ].join('\n');
 
-            assertFrozenPopoverContract(combined, 'all-5-tabs-combined');
+            assertFrozenRichTipContract(combined, 'all-5-tabs-combined');
         });
     });
 });

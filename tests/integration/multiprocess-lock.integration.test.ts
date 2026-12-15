@@ -58,7 +58,10 @@ const storageWorker = `
                 registerLiveAccountEmail('writer-' + i + '@example.invalid');
             }
         }
-        const state = new DurableState(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH, { maxRetryAttempts: 0 });
+        const state = new DurableState(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH);
+        // Retry timers are unref'ed in the long-lived hosts. Keep this short
+        // worker alive through contention, bounded by the parent deadline.
+        const deadline = setTimeout(() => { throw Error('Concurrent commit did not settle'); }, 20_000);
         try {
             const bucket = state.globalBucket();
             const ledger = DailyLedger.restore(bucket.get('dailyLedgerState', null));
@@ -72,14 +75,22 @@ const storageWorker = `
             assert.equal(ledger.recordCalls([deliveries[index]]), 1);
             writeFileSync('ready-' + index, '', { flag: 'wx' });
             while (!deliveries.every((_, peer) => existsSync('ready-' + peer))) await delay(10);
-            const receipts = await Promise.all([
+            const writes = [
                 state.updateGlobalWithReceipt('dailyLedgerState', ledger.serialize()),
                 state.updateGlobalWithReceipt('accountBillingDays', { ...billingDays, ['writer-' + index + '@example.invalid']: index + 1 }),
-                state.flush(),
-            ]);
-            for (const receipt of receipts) assert.equal(receipt.committed, true, JSON.stringify(receipt));
+            ];
+            const first = await state.flush();
+            if (!first.committed) {
+                assert.equal(first.retryScheduled, true, JSON.stringify(first));
+                assert.ok(['ELOCKTIMEOUT', 'ELOCKDEFERRED'].includes(first.errorCode), JSON.stringify(first));
+            }
+            for (const receipt of await Promise.all(writes)) {
+                assert.equal(receipt.committed, true, JSON.stringify(receipt));
+                assert.equal(receipt.revision, 2);
+            }
+            assert.equal(state.hasPendingWrites(), false);
             return { pid: process.pid, index };
-        } finally { state.dispose(); }
+        } finally { clearTimeout(deadline); state.dispose(); }
     }
     main().then(result => console.log(JSON.stringify(result))).catch(error => { console.error(error); process.exitCode = 1; });
 `;

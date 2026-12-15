@@ -2203,8 +2203,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         (trigger?.isConnected ? trigger : byId('slot-calendar')?.querySelector('.cal-export-actions'))?.after(error);
         error.textContent = pickLocalizedText('Export unavailable. Refresh and try again.', '暂时无法导出，请刷新后重试。');
     }
-    function syncCalendarDay(date: string | undefined): void {
-        if (date === undefined || (date && !/^\d{4}-\d{2}-\d{2}$/.test(date))) { return; }
+    function syncCalendarDay(date: string | undefined): boolean {
+        if (date === undefined || (date && !/^\d{4}-\d{2}-\d{2}$/.test(date))) { return false; }
         const panel = date ? byId('cal-detail-' + date) : null;
         for (const el of Array.from(document.querySelectorAll<HTMLElement>('.cal-detail-open'))) {
             if (el !== panel) {
@@ -2217,7 +2217,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             cell.classList.toggle('selected', selected);
             cell.setAttribute('aria-pressed', String(selected));
         }
-        if (!panel) { return; }
+        if (!panel) { return !date; }
         panel.style.display = 'block';
         panel.classList.add('cal-detail-open');
         if (pendingCalendarReveal === date) {
@@ -2230,6 +2230,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 }
             });
         }
+        return true;
     }
     syncCalendarDay(savedState.calendarSelectedDate);
     for (let ti = 0; ti < tabBtns.length; ti++) {
@@ -4854,7 +4855,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             vscode.setState(state);
             cancelInitialScrollRestore();
             pendingCalendarReveal = next;
-            syncCalendarDay(next);
+            const detailRendered = syncCalendarDay(next);
             if (!next && dayCell.closest('.cal-detail')) {
                 const origin = calendarOrigin;
                 calendarOrigin = undefined;
@@ -4870,7 +4871,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
             vscode.postMessage(jump
                 ? { command: 'calendarJumpDate', date, year: Number(date.slice(0, 4)), month: Number(date.slice(5, 7)) }
-                : { command: 'calendarSelectDate', date: next || null });
+                : { command: 'calendarSelectDate', date: next || null, detailRendered });
             return;
         }
 

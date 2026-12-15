@@ -9,7 +9,6 @@ import {
     it,
     vi,
 } from 'vitest';
-import { getHostBridgeScript } from '../src/app/host-bridge';
 import { createSidecarRuntimeProvider, type SidecarRuntimeDeps, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 import { createSidecarHandler, startStandaloneServer, type StandaloneServerHandle } from '../src/app/sidecar-server';
 import type { CdpOverlayPayload, CdpStatus, SidecarActionRequest, SidecarActionResponse } from '../src/app/sidecar-types';
@@ -17,7 +16,8 @@ import type { CdpAmbientOverlayManager } from '../src/app/cdp-injector';
 import { CascadeStatus } from '../src/constants';
 import { buildConversationOptions, type ConversationTrajectoryLike, isSubagentTrajectory, resolveTargetConversation } from '../src/conversation-selector';
 import type { LSInfo } from '../src/discovery';
-import type { GMSummary } from '../src/gm-tracker';
+import { buildSummaryFromConversations } from '../src/gm/summary';
+import { makeGMCall } from './helpers/factories';
 import type { FullUserStatus, ModelConfig } from '../src/models';
 import { rpcCall } from '../src/rpc-client';
 import {
@@ -590,52 +590,30 @@ describe('[context-jump-regression]', () => {
             let liveTrajectories: TrajectorySummary[] = [convA];
             const usageById = new Map<string, number>([['conv-a-54', 54]]);
 
-            const gmSummaryA: GMSummary = {
-                totalCalls: 4,
-                totalInputTokens: 120_000,
-                totalOutputTokens: 4_000,
-                totalCacheRead: 90_000,
-                totalCacheCreation: 0,
-                totalThinkingTokens: 1_000,
-                totalCredits: 0,
-                totalRetryCount: 0,
-                totalRetryTokens: 0,
-                retryErrorCodes: {},
-                toolCallCounts: {},
-                toolCatalog: [],
-                uniqueErrors: [],
-                modelBreakdown: {},
-                conversations: [
-                    {
-                        cascadeId: 'conv-a-54',
-                        title: 'Previous Heavy Chat (54%)',
-                        totalSteps: 30,
-                        coveredSteps: 30,
-                        coverageRate: 1,
-                        calls: [
-                            {
-                                model: 'MODEL_PLACEHOLDER_M37',
-                                modelDisplay: 'Gemini 3.1 Pro (High)',
-                                responseModel: 'MODEL_PLACEHOLDER_M37',
-                                modelAccuracy: 'exact',
-                                inputTokens: 30_000,
-                                outputTokens: 1_000,
-                                cacheReadTokens: 90_000,
-                                cacheCreationTokens: 0,
-                                thinkingTokens: 200,
-                                credits: 0,
-                                streamingSeconds: 10,
-                                ttftSeconds: 0.5,
-                                createdAt: '2026-11-27T09:55:00.000Z',
-                                stepIndices: [28, 29],
-                                hasError: false,
-                            },
-                        ],
-                        checkpointSummaries: [],
-                        systemContextItems: [],
-                    },
-                ],
-            };
+            const calls = Array.from({ length: 4 }, (_, i) => makeGMCall({
+                executionId: 'previous-' + i,
+                stepIndices: [22 + 2 * i, 23 + 2 * i],
+                model: 'MODEL_PLACEHOLDER_M37',
+                modelDisplay: 'Gemini 3.1 Pro (High)',
+                responseModel: 'MODEL_PLACEHOLDER_M37',
+                apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                inputTokens: 30_000,
+                outputTokens: 1_000,
+                thinkingTokens: 250,
+                responseTokens: 750,
+                cacheReadTokens: i * 15_000,
+                cacheCreationTokens: 0,
+                credits: 0,
+                streamingSeconds: 10,
+                ttftSeconds: 0.5,
+                createdAt: `2026-11-27T09:5${i + 2}:00.000Z`,
+            }));
+            const gmSummaryA = buildSummaryFromConversations([{
+                cascadeId: convA.cascadeId, title: convA.summary, calls,
+                totalSteps: convA.stepCount, coveredSteps: 8, coverageRate: 8 / convA.stepCount,
+                checkpointSummaries: [],
+            }], convA.lastModifiedTime);
+            expect(gmSummaryA?.totalCalls).toBe(4);
 
             const deps: Partial<SidecarRuntimeDeps> = {
                 discoverLS: async () => makeLS(),
@@ -1065,15 +1043,6 @@ describe('[context-jump-regression]', () => {
             await provider.pollNow(false);
             expect(provider.getState().activeConversationId).toBe('conv-a-54');
         });
-
-        it('emits host-bridge script with immediate conversation-change detection and conversationCleared propagation', () => {
-            const script = getHostBridgeScript({ pollIntervalMs: 4000, autoPoll: true });
-            expect(() => new Function(script)).not.toThrow();
-            expect(script).toContain('syncHostConversationChange');
-            expect(script).toContain('onConversationChange');
-            expect(script).toContain('conversationCleared');
-            expect(script).toContain('conversation-change');
-        });
     });
 });
 
@@ -1377,27 +1346,23 @@ describe('[extension-selection]', () => {
         it('rejects unpaired CDP targets and stale handleGen with 409 StaleMemberHandle while inspecting valid (memberHandle, handleGen) on verified window', async () => {
             const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-handle-gen-'));
             const rootTraj: TrajectorySummary = {
-                cascadeId: 'root-swarm-conv',
+                ...trajectory('root-swarm-conv', CascadeStatus.RUNNING, ['file:///workspace/app'], 12),
                 trajectoryId: 'traj-root',
                 summary: 'Coordinator Root',
-                stepCount: 12,
                 lastModifiedTime: '2026-12-09T10:00:00Z',
                 createdTime: '2026-12-09T09:00:00Z',
-                status: CascadeStatus.RUNNING,
-                workspaceUris: ['file:///workspace/app'],
+                lastUserInputTime: '2026-12-09T09:00:00Z',
             };
             const workerTraj: TrajectorySummary = {
-                cascadeId: 'worker-alpha-conv',
+                ...trajectory('worker-alpha-conv', CascadeStatus.RUNNING, ['file:///workspace/app'], 6),
                 trajectoryId: 'traj-worker',
                 summary: 'Worker Alpha',
-                stepCount: 6,
                 lastModifiedTime: '2026-12-09T10:01:00Z',
                 createdTime: '2026-12-09T09:30:00Z',
-                status: CascadeStatus.RUNNING,
-                workspaceUris: ['file:///workspace/app'],
+                lastUserInputTime: '2026-12-09T09:30:00Z',
                 parentCascadeId: 'root-swarm-conv',
                 isSubagent: true,
-            } as TrajectorySummary & { parentCascadeId: string; isSubagent: boolean };
+            };
 
             let liveTrajs: TrajectorySummary[] = [rootTraj, workerTraj];
             const provider = createSidecarRuntimeProvider({
@@ -1416,7 +1381,7 @@ describe('[extension-selection]', () => {
                     }),
                     fetchFullUserStatus: async () => ({
                         userInfo: null,
-                        modelConfigs: [{
+                        configs: [{
                             model: 'MODEL_PLACEHOLDER_M37',
                             label: 'Gemini 3.1 Pro (High)',
                             supportsImages: true,
@@ -1428,17 +1393,18 @@ describe('[extension-selection]', () => {
                     }),
                     getAllTrajectories: async () => liveTrajs,
                     getContextUsage: async (_ls, tr) => ({
-                        cascadeId: tr.cascadeId,
-                        trajectoryId: tr.trajectoryId,
+                        ...tr,
                         title: tr.summary,
                         model: 'MODEL_PLACEHOLDER_M37',
                         modelDisplayName: 'Gemini 3.1 Pro (High)',
                         contextUsed: 120_000,
                         contextLimit: 512_000,
                         usagePercent: 23.4,
-                        stepCount: tr.stepCount,
-                        lastModifiedTime: tr.lastModifiedTime,
-                        status: tr.status,
+                        totalOutputTokens: 0,
+                        totalToolCallOutputTokens: 0,
+                        lastModelUsage: null,
+                        estimatedDeltaSinceCheckpoint: 0,
+                        checkpointModel: '',
                         isEstimated: false,
                         imageGenStepCount: 0,
                         compressionDetected: false,

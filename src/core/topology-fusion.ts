@@ -1,4 +1,4 @@
-import { readSqliteRows, type ReadSqliteOptions, type SqliteReader } from './sqlite-readonly';
+import { readSqliteRows, sqliteSourceSignature, type ReadSqliteOptions, type SqliteReader } from './sqlite-readonly';
 
 type SqlTable = 'conversation_parents' | 'conversation_summaries';
 type JsonSource = 'swarm_json' | 'subagent_json' | 'sidecar_event_json' | 'historical_ledger';
@@ -58,19 +58,34 @@ export function readTopologyEdges(source: string, options?: ReadSqliteOptions) {
     return readSqliteRows(source, projectSqliteEdges, options);
 }
 
+/** One metadata projection per registry and backend epoch. Never retain a database or raw rows. */
+export interface TopologySqliteCache {
+    entry?: { signature: string; projection: ReturnType<typeof readTopologyEdges> };
+}
+
 /** Inputs are metadata projections from already authorized sources, never file paths to discover or RPCs to request. */
 export function fuseTopology(
     source: string | null,
     independent: readonly IndependentEdge[],
     options?: ReadSqliteOptions,
+    cache?: TopologySqliteCache,
 ) {
+    const signature = cache && source && options?.sqliteOpen === undefined
+        && options?.maxBytes === undefined && options?.maxSnapshotBytes === undefined
+        ? sqliteSourceSignature(source) : null;
+    const cached = signature && cache?.entry?.signature === signature ? cache.entry.projection : undefined;
     const sqlite = source === null
         ? { sqliteLineageStatus: 'degraded_fallback' as const, rows: [] as ParentEdge[] }
-        : readTopologyEdges(source, options);
+        : cached ?? readTopologyEdges(source, options);
+    if (cache && !cached) {
+        // Only a sealed database would require another private copy. Query a live WAL afresh.
+        cache.entry = signature && sqlite.sqliteLineageStatus === 'tier2_sealed_backup'
+            ? { signature, projection: sqlite } : undefined;
+    }
     const edges = new Map<string, ParentEdge>();
     const provenance = new Map<string, Set<ParentEdge['source']>>();
     const allowed = new Set<IndependentSource>(['rpc', 'swarm_json', 'subagent_json', 'sidecar_event_json', 'historical_ledger']);
-    const projected = independent.filter(edge => allowed.has(edge.source)).map(({ childId, parentId, source: evidence, status }) =>
+    const projected: ParentEdge[] = independent.filter(edge => allowed.has(edge.source)).map(({ childId, parentId, source: evidence, status }) =>
         ({ childId, parentId, source: evidence, status: text(status) }));
     for (const edge of [...projected, ...sqlite.rows]) {
         if (!text(edge.childId) || !text(edge.parentId)) { continue; }
@@ -79,7 +94,9 @@ export function fuseTopology(
         sources.add(edge.source);
         provenance.set(key, sources);
         const prior = edges.get(key);
-        edges.set(key, prior?.status?.toLowerCase() === 'killed' ? { ...edge, status: 'killed' } : edge);
+        const next = { ...edge, ...(edge.workspaceUris ? { workspaceUris: [...edge.workspaceUris] } : {}) };
+        if (prior?.status?.toLowerCase() === 'killed') { next.status = 'killed'; }
+        edges.set(key, next);
     }
     return { sqliteLineageStatus: sqlite.sqliteLineageStatus, sqliteRows: sqlite.rows.length, edges, provenance };
 }

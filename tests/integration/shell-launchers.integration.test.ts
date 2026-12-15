@@ -8,6 +8,8 @@ import {
     buildMacOsLauncherScript,
     clearWindowsLauncherCaches,
     createCdpLauncher,
+    removeCdpLauncher,
+    resolveCdpLauncherPaths,
 } from '../../src/app/cdp-launcher';
 import { createTempDirTracker } from '../helpers/factories';
 
@@ -43,9 +45,41 @@ describe('Real-System Integration: Live OS Shell Launchers & Installer Wrapper S
         expect(JSON.parse(output)).toEqual(installerArgs);
     });
 
-    it('detects Linux standard/Snap/AppImage processes (excluding antigravity-cdp) and executes non-killing dialog fallback chain (zenity -> kdialog -> notify-send -> stderr)', () => {
-        if (process.platform === 'win32') { return; }
+    it.runIf(process.platform === 'win32')('creates and reads native Windows shortcuts inside a disposable profile', () => {
+        const home = fs.realpathSync.native(tempRoot);
+        const desktopDir = path.join(home, 'OneDrive', 'Test Desktop');
+        const appPath = path.join(home, 'Example App', 'Antigravity.exe');
+        fs.mkdirSync(desktopDir, { recursive: true });
+        fs.mkdirSync(path.dirname(appPath));
+        fs.writeFileSync(appPath, 'non-executable fixture');
+        const env = {
+            ...process.env, USERPROFILE: home, HOME: home,
+            APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+        };
+        const options = { homeDir: home, desktopDir, appPath, env, runningProcesses: [] };
+        const paths = resolveCdpLauncherPaths(options);
+        const links = [paths.winDesktopLnkPath!, paths.winStartMenuLnkPath!];
+        for (const target of [...links, ...paths.auxiliaryPaths]) {
+            expect(target.startsWith(home + path.sep)).toBe(true);
+        }
+        const setup = createCdpLauncher(options);
+        expect(setup.ok, setup.error).toBe(true);
+        for (const link of links) {
+            expect(fs.existsSync(link)).toBe(true);
+            // Open the shortcut with COM for inspection only. The target must never run.
+            const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+                "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:ACM_TEST_LINK); " +
+                "if ($s.TargetPath -ne $env:ACM_TEST_TARGET -or $s.Arguments -ne '--remote-debugging-port=0') { exit 1 }; 'ok'",
+            ], { encoding: 'utf8', timeout: 8_000, windowsHide: true,
+                env: { ...env, ACM_TEST_LINK: link, ACM_TEST_TARGET: appPath } });
+            expect(output.trim()).toBe('ok');
+        }
+        expect(removeCdpLauncher(options).ok).toBe(true);
+        expect(links.some(link => fs.existsSync(link))).toBe(false);
+        expect(fs.readFileSync(appPath, 'utf8')).toBe('non-executable fixture');
+    });
 
+    it.skipIf(process.platform === 'win32')('detects Linux standard/Snap/AppImage processes (excluding antigravity-cdp) and executes non-killing dialog fallback chain (zenity -> kdialog -> notify-send -> stderr)', () => {
         const fakeHome = path.join(tempRoot, 'linux-adv-home');
         const fakeBinDir = path.join(fakeHome, 'opt-antigravity');
         const fakeBin = path.join(fakeBinDir, 'antigravity');
@@ -165,9 +199,7 @@ describe('Real-System Integration: Live OS Shell Launchers & Installer Wrapper S
         expect(cdpAlreadyRunning.stdout).toContain('LAUNCHED:--remote-debugging-port=0 --extra-arg');
     }, 15_000);
 
-    it('checks ONLY the first preferred AppleLanguages entry and keeps Cancel / 取消 as default button (live bash)', () => {
-        if (process.platform === 'win32') { return; }
-
+    it.skipIf(process.platform === 'win32')('checks ONLY the first preferred AppleLanguages entry and keeps Cancel / 取消 as default button (live bash)', () => {
         const mockBin = fs.mkdtempSync(path.join(tempRoot, 'mac-locale-bin-'));
         const fakeApp = path.join(tempRoot, 'Antigravity.app');
         fs.mkdirSync(path.join(fakeApp, 'Contents', 'MacOS'), { recursive: true });
@@ -215,9 +247,7 @@ describe('Real-System Integration: Live OS Shell Launchers & Installer Wrapper S
         expect(zhLog).not.toContain('default button "Cancel"');
     });
 
-    it('executes Flatpak Linux wrapper script cleanly and reports non-CDP Flatpak conflict without killing', () => {
-        if (process.platform === 'win32') { return; }
-
+    it.skipIf(process.platform === 'win32')('executes Flatpak Linux wrapper script cleanly and reports non-CDP Flatpak conflict without killing', () => {
         const fpScript = path.join(tempRoot, 'flatpak-wrapper.sh');
         fs.writeFileSync(fpScript, buildLinuxLauncherScript(`flatpak:${LINUX_FLATPAK_APP_ID}`), 'utf8');
         fs.chmodSync(fpScript, 0o755);
@@ -256,9 +286,7 @@ describe('Real-System Integration: Live OS Shell Launchers & Installer Wrapper S
         expect(conflictErr).toContain('without CDP remote debugging');
     });
 
-    it('runs install-app-plugin.sh live under bash and selects bundled agy-node v22 over obsolete system node v18 on PATH', () => {
-        if (process.platform === 'win32') { return; }
-
+    it.skipIf(process.platform === 'win32')('runs install-app-plugin.sh live under bash and selects bundled agy-node v22 over obsolete system node v18 on PATH', () => {
         execFileSync('bash', ['-n', INSTALLER_SH_PATH], { stdio: 'pipe' });
 
         const shTestDir = fs.mkdtempSync(path.join(tempRoot, 'sh-node-ver-'));
@@ -317,9 +345,7 @@ describe('Real-System Integration: Live OS Shell Launchers & Installer Wrapper S
         expect(stdout).not.toContain('WRONG_OLD_NODE');
     });
 
-    it('executes Linux AppImage truncated mount (/tmp/.mount_Antigr*) conflict notice in ZH locale under /bin/sh', () => {
-        if (process.platform === 'win32') { return; }
-
+    it.skipIf(process.platform === 'win32')('executes Linux AppImage truncated mount (/tmp/.mount_Antigr*) conflict notice in ZH locale under /bin/sh', () => {
         const fakeHome = path.join(tempRoot, 'linux-xdg-home');
         const xdgDataHome = path.join(tempRoot, 'custom-xdg-data');
         const created = createCdpLauncher({

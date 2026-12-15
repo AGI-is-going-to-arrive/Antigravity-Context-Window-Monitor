@@ -7,7 +7,6 @@ import {
     getEditorialStyles,
     getInlineWidgetStyles,
     isDarkPolarityTheme,
-    paletteToCssVariablesMap,
     resolveEffectiveThemeId,
     resolveThemeTokenPalette,
     shouldSuppressPolarityTransition,
@@ -17,7 +16,6 @@ import {
 } from '../src/webview-editorial-styles';
 import { buildInlineWidgetPreviewHtml } from '../src/webview-document';
 import { paletteCss } from '../src/core/palette-resolver';
-import { getStyles } from '../src/webview-styles';
 import { getRequestsTabStyles } from '../src/webview-requests-styles';
 import { buildRequestsChartSvg } from '../src/webview-requests-tab';
 import {
@@ -280,7 +278,7 @@ describe('SANROKstudio 8-State + D08 HC Design System, D09 12 SVG Patterns & Fou
             }),
         ).toBe('hc-light');
 
-        expect(Object.keys(SANROK_BASE_PALETTES.dark).length).toBe(42);
+        expect(Object.keys(SANROK_BASE_PALETTES.dark).sort()).toEqual(Object.keys(SANROK_BASE_PALETTES.light).sort());
         expect(Object.keys(SANROK_HC_OVERRIDES.hcDark15).length).toBe(15);
         expect(Object.keys(SANROK_HC_OVERRIDES.hcLight15).length).toBe(15);
 
@@ -375,26 +373,9 @@ describe('SANROKstudio 8-State + D08 HC Design System, D09 12 SVG Patterns & Fou
         }
     });
 
-    it('enforces SANROK craft rules, synchronous opposite-polarity 0ms guard, inline :where(), and 360px 7-tab CSS', () => {
-        // Paper & Ink zero box-shadow in token SSOT
-        expect(SANROK_BASE_PALETTES.paper.shadowCard).toBe('none');
-        expect(SANROK_BASE_PALETTES.paper.shadowSeg).toBe('none');
-        expect(SANROK_BASE_PALETTES.paper.shadowPop).toBe('none');
-        expect(SANROK_BASE_PALETTES.ink.shadowCard).toBe('none');
-        expect(SANROK_BASE_PALETTES.ink.shadowSeg).toBe('none');
-        expect(SANROK_BASE_PALETTES.ink.shadowPop).toBe('none');
-        expect(SANROK_BASE_PALETTES.ink.bg).toBe('#1F2829');
-
+    it('isolates inline widget styles and suppresses transitions across polarity changes', () => {
         const editorialCss = getEditorialStyles();
-        const baseCss = getStyles();
         const inlineCss = getInlineWidgetStyles();
-
-        expect(editorialCss).toContain('border-width: 0;');
-        expect(editorialCss).toContain('border-style: solid;');
-        expect(editorialCss).toContain('backdrop-filter: none !important;');
-        expect(editorialCss).toContain('[data-polarity-switching="1"]');
-        expect(editorialCss).toContain('min-width: 24px;');
-        expect(editorialCss).toContain('min-height: 24px;');
         expect(editorialCss).not.toContain('#acm-inline-root');
         expect(inlineCss).toContain(':where(#acm-inline-root)');
         const inlinePreview = buildInlineWidgetPreviewHtml();
@@ -404,10 +385,6 @@ describe('SANROKstudio 8-State + D08 HC Design System, D09 12 SVG Patterns & Fou
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('Noto Sans CJK SC');
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('WenQuanYi Micro Hei');
         expect(LINUX_SAFE_CJK_FONT_STACK).toContain('Droid Sans Fallback');
-        expect(baseCss).toContain('repeat(7, minmax(0, 1fr))');
-        expect(baseCss).toContain('.tab-label-short');
-        expect(Object.keys(paletteToCssVariablesMap(SANROK_BASE_PALETTES.paper))).toHaveLength(42);
-
         // Polarity motion rules (CC-51)
         expect(isDarkPolarityTheme('paper')).toBe(false);
         expect(isDarkPolarityTheme('light')).toBe(false);

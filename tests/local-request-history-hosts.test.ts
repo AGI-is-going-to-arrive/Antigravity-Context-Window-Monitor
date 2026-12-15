@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
 import { createSidecarRuntimeProvider, type SidecarRuntimeDeps } from '../src/app/sidecar-runtime';
@@ -8,11 +9,13 @@ import type { RequestHistory } from '../src/core/request-history';
 import { DurableState } from '../src/durable-state';
 import { GMTracker } from '../src/gm/tracker';
 import { getIdePanelHostBridge, registerIdePanelHostBridge } from '../src/ide-panel-types';
+import { MONITOR_COMMAND } from '../src/monitor-overview';
+import { MonitorStore } from '../src/monitor-store';
 import { showMonitorPanel, updateMonitorPanel } from '../src/webview-panel';
 import { decodeRequestRows } from '../src/webview-requests-tab';
 import * as tracker from '../src/tracker';
 import * as rpc from '../src/rpc-client';
-import { createTempDirTracker, makeGMCall, makeUserStatusInfo } from './helpers/factories';
+import { createTempDirTracker, InMemoryStateBucket, makeGMCall, makeUserStatusInfo } from './helpers/factories';
 
 const tmp = createTempDirTracker();
 const subject = inPanelScope({ verifiedPrincipalId: 'fixture', sessionId: 'bound', boundWindowId: 'pane' }, 'sdk');
@@ -20,7 +23,9 @@ const sdk = { subject, authScope: 'sdk' };
 const windowId = projectionWindowId(subject);
 const history = (tokens: number): RequestHistory => [{
     cascadeId: 'private-cascade', trajectoryId: 'private-trajectory',
-    calls: [makeGMCall({ executionId: 'private-execution', inputTokens: tokens, hasError: false, accountEmail: 'private@fixture.invalid' })],
+    // A placeholder without a verified tier must never receive a tariff.
+    calls: [makeGMCall({ executionId: 'private-execution', inputTokens: tokens, modelAccuracy: 'placeholder',
+        hasError: false, accountEmail: 'private@fixture.invalid' })],
 }];
 const empty = { currentUsage: null, allTrajectoryUsages: [], allTrajectories: [], modelConfigs: [], userInfo: null };
 
@@ -45,6 +50,25 @@ function runtime(deps: Partial<SidecarRuntimeDeps> = {}, dir = tmp.make()) {
 }
 
 afterEach(() => { vi.restoreAllMocks(); tmp.cleanup(); });
+
+async function restoredWorkspace() {
+    const dir = tmp.make();
+    const statePath = join(dir, 'state-v1.json');
+    const workspaceUris = [pathToFileURL(dir).href];
+    const state = new DurableState(statePath, { debounceMs: 0 });
+    const monitor = new MonitorStore();
+    try {
+        monitor.bindWorkspace(state, workspaceUris);
+        monitor.recordGMConversations([{
+            cascadeId: 'live-0', trajectoryId: 'rev-0', title: 'private-title', totalSteps: 2,
+            coveredSteps: 1, coverageRate: 0.5, checkpointSummaries: [],
+            calls: [makeGMCall({ executionId: 'live-exec-1', stepIndices: [1], inputTokens: 210 })],
+        }]);
+        void state.updateGlobalWithReceipt('legacyMigrationDone', true);
+        expect((await state.flush()).committed).toBe(true);
+        return { dir, statePath, workspaceUris };
+    } finally { state.dispose(); }
+}
 
 describe('host-only request history', () => {
     it('renders one verified call from duplicate legacy buckets without writing during the read', async () => {
@@ -151,7 +175,12 @@ describe('host-only request history', () => {
 });
 
 describe('App live GM inventory', () => {
-    it.each([false, true])('hydrates real calls from 49 listed sessions without workspace (pending focus: %s)', async pending => {
+    it.each([
+        { pending: false, restored: false },
+        { pending: true, restored: false },
+        { pending: false, restored: true },
+    ])('hydrates a new call after the startup baseline (pending $pending, restored $restored)', async ({ pending, restored }) => {
+        const saved = restored ? await restoredWorkspace() : undefined;
         vi.spyOn(rpc, 'rpcCall').mockResolvedValue({});
         const full = vi.spyOn(GMTracker.prototype, 'getUiFullSummary');
         const fetch = vi.spyOn(GMTracker.prototype, 'fetchAll');
@@ -168,17 +197,27 @@ describe('App live GM inventory', () => {
         const trajectories: tracker.TrajectorySummary[] = Array.from({ length: 49 }, (_, i) => ({
             cascadeId: 'live-' + i, trajectoryId: 'rev-' + i, summary: 'Example', stepCount: i ? 0 : 2,
             status: i ? 'CASCADE_RUN_STATUS_IDLE' : 'CASCADE_RUN_STATUS_RUNNING', lastModifiedTime: '', createdTime: '',
-            requestedModel: '', generatorModel: '', workspaceUris: [], repositoryName: '', gitOriginUrl: '', gitRootUri: '',
+            requestedModel: '', generatorModel: '', workspaceUris: saved?.workspaceUris ?? [], repositoryName: '', gitOriginUrl: '', gitRootUri: '',
             branchName: '', lastUserInputTime: '', lastUserInputStepIndex: 0,
         }));
         const provider = runtime({
             discoverLS: async () => ({ pid: 1, port: 1, csrfToken: 'fixture', useTls: false }),
             getAllTrajectories: async () => trajectories,
             getContextUsage: async () => { throw new Error('steps unavailable'); },
-        });
+        }, saved?.dir);
         try {
-            if (pending) {
-                const focus = await provider.handleAction({ command: 'syncHostFocus', conversationId: 'not-yet-listed',
+            if (saved) {
+                const bind = await provider.handleAction({ command: 'registerWorkspaces', windowId,
+                    workspaceUris: saved.workspaceUris, [actionSubject]: sdk });
+                expect(bind.ok).toBe(true);
+                expect(rows((await provider.getSnapshot(sdk)).tabs?.requests)).toMatchObject([{ source: 'history', uncachedInput: 210 }]);
+                expect(rows((await provider.getSnapshot({ ...sdk, privacyMasked: true })).tabs?.requests)).toEqual([]);
+                const clear = await provider.handleAction({ command: 'clearCalendarHistory', windowId, [actionSubject]: sdk });
+                expect(clear.ok).toBe(true);
+                expect(rows((await provider.getSnapshot(sdk)).tabs?.requests)).toEqual([]);
+            }
+            if (pending || saved) {
+                const focus = await provider.handleAction({ command: 'syncHostFocus', conversationId: pending ? 'not-yet-listed' : 'live-0',
                     focusRevision: 1, windowId, [actionSubject]: sdk });
                 expect(focus.result).toMatchObject({ accepted: true });
             }
@@ -200,4 +239,47 @@ describe('App live GM inventory', () => {
             if (pending) { expect(snap.activeConversationId).toBe('not-yet-listed'); }
         } finally { await provider.dispose(); }
     });
+});
+
+it('only shows restored IDE workspace calls through the current history grant', async () => {
+    const { dir, statePath, workspaceUris } = await restoredWorkspace();
+    const { activate, deactivate } = await import('../src/extension');
+    const backend = await import('../src/backend-connection');
+    const previous = getIdePanelHostBridge();
+    const folders = vscode.workspace.workspaceFolders;
+    const listener = vscode.workspace.onDidChangeWorkspaceFolders;
+    vi.stubEnv('ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH', statePath);
+    vi.stubEnv('HOME', dir);
+    vi.stubEnv('USERPROFILE', dir);
+    vi.spyOn(backend, 'discoverPreferredBackend').mockResolvedValue(null);
+    Object.assign(vscode.workspace, {
+        workspaceFolders: [{ uri: { toString: () => workspaceUris[0] } }],
+        onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
+    });
+    const commands = vi.spyOn(vscode.commands, 'registerCommand');
+    let close: (() => void) | undefined;
+    let send!: (message: object) => Promise<void>;
+    const postMessage = vi.fn().mockResolvedValue(true);
+    const panel = {
+        visible: true, webview: { html: '', postMessage, onDidReceiveMessage: (callback: typeof send) => { send = callback; } },
+        onDidChangeViewState: vi.fn(), onDidDispose: (cb: () => void) => { close = cb; },
+    };
+    vi.spyOn(vscode.window, 'createWebviewPanel').mockReturnValue(panel as unknown as vscode.WebviewPanel);
+    try {
+        activate({ subscriptions: [], globalState: new InMemoryStateBucket(), workspaceState: new InMemoryStateBucket(),
+            extension: { packageJSON: { version: '2.0.0' } } } as unknown as vscode.ExtensionContext);
+        const show = commands.mock.calls.find(([name]) => name === MONITOR_COMMAND)![1];
+        show();
+        expect(rows(panel.webview.html)).toMatchObject([{ source: 'history', uncachedInput: 210 }]);
+        await send({ command: 'clearCalendarHistory' });
+        const frame = postMessage.mock.calls.map(([msg]) => msg).filter(m => m.command === 'updateTabs').at(-1);
+        expect(rows(frame.tabs.requests)).toEqual([]);
+        expect(rows(panel.webview.html)).toEqual([]);
+    } finally {
+        close?.();
+        await deactivate();
+        registerIdePanelHostBridge(previous);
+        Object.assign(vscode.workspace, { workspaceFolders: folders, onDidChangeWorkspaceFolders: listener });
+        vi.unstubAllEnvs();
+    }
 });

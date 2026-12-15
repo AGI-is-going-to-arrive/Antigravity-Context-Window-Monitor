@@ -136,22 +136,20 @@ export interface LinuxFlatpakDetectionResult {
 
 // ─── Cross-Platform Path & Escaping Helpers ──────────────────────────────────
 
-export function joinTargetPath(platform: NodeJS.Platform, ...segments: string[]): string {
-    if (
-        platform === 'win32'
-        && segments.length > 0
-        && (/^[A-Za-z]:/.test(segments[0]) || segments[0].includes('\\'))
-    ) {
-        return path.win32.join(...segments);
+function targetPaths(platform: NodeJS.Platform, root = '') {
+    if (platform === 'win32' && (/^[A-Za-z]:/.test(root) || root.includes('\\') || root.startsWith('//'))) {
+        return path.win32;
     }
-    return path.join(...segments);
+    if (platform !== 'win32' && root.startsWith('/')) { return path.posix; }
+    return path;
+}
+
+export function joinTargetPath(platform: NodeJS.Platform, ...segments: string[]): string {
+    return targetPaths(platform, segments[0]).join(...segments);
 }
 
 export function dirnameTargetPath(platform: NodeJS.Platform, target: string): string {
-    if (platform === 'win32' && (/^[A-Za-z]:/.test(target) || target.includes('\\'))) {
-        return path.win32.dirname(target);
-    }
-    return path.dirname(target);
+    return targetPaths(platform, target).dirname(target);
 }
 
 export function normalizePosixComparable(p: string): string {
@@ -1027,6 +1025,7 @@ export function verifyWindowsShortcutFile(
     lnkPath: string | undefined,
     expectedTargetExe?: string,
     fsOps?: CoreLauncherFsOps,
+    ownership?: { legacyCmd?: string; icon?: string },
 ): boolean {
     if (!lnkPath) { return false; }
     const lstatFn = fsOps?.lstatSync ?? fs.lstatSync;
@@ -1037,37 +1036,20 @@ export function verifyWindowsShortcutFile(
             return false;
         }
         const buf = readFileFn(lnkPath);
-        if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        // Shell Link header + CLSID. UTF-16 StringData can start at an odd byte offset.
+        if (!Buffer.isBuffer(buf) || buf.length < 76
+            || !buf.subarray(0, 20).equals(Buffer.from('4c0000000114020000000000c000000000000046', 'hex'))) {
             return false;
         }
-        // Real MS Shell Link binary header starts with HeaderSize 0x0000004C (`4C 00 00 00`)
-        const isBinaryShellLink = buf.length >= 20
-            && buf[0] === 0x4c
-            && buf[1] === 0x00
-            && buf[2] === 0x00
-            && buf[3] === 0x00;
-        if (isBinaryShellLink) {
-            const extractedExe = extractAntigravityExeFromLnkBuffer(buf);
-            if (!extractedExe) {
-                return false;
-            }
-            if (expectedTargetExe && expectedTargetExe.trim()) {
-                const normExtracted = extractedExe.replace(/\//g, '\\').toLowerCase();
-                const normExpected = expectedTargetExe.trim().replace(/\//g, '\\').toLowerCase();
-                if (normExtracted !== normExpected && !normExtracted.endsWith('\\antigravity.exe')) {
-                    return false;
-                }
-            }
-            const decodedUtf16 = buf.toString('utf16le');
-            const decodedLatin1 = buf.toString('latin1');
-            if (
-                !decodedUtf16.includes('--remote-debugging-port')
-                && !decodedLatin1.includes('--remote-debugging-port')
-            ) {
-                return false;
-            }
+        const contains = (text: string) => buf.includes(Buffer.from(text, 'utf16le')) || buf.includes(text, 0, 'latin1');
+        if (ownership?.icon && !contains(ownership.icon)) { return false; }
+        // v1.17.7–10 linked to a private wrapper. Require all three signals together.
+        if (ownership?.legacyCmd && contains(ownership.legacyCmd)
+            && contains('Launch Antigravity with CDP remote debugging enabled (zero-patch)')) {
+            return isOwnedWindowsLegacyLauncherCmd(ownership.legacyCmd, fsOps);
         }
-        return true;
+        // The PowerShell creator also checks the resolved TargetPath and Arguments via COM.
+        return contains(path.win32.basename(expectedTargetExe || 'Antigravity.exe')) && contains('--remote-debugging-port=0');
     } catch {
         return false;
     }

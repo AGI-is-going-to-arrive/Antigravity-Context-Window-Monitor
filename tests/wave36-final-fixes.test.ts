@@ -23,7 +23,8 @@ import { DailyStore } from '../src/daily-store';
 import { buildCalendarTabContent } from '../src/webview-calendar-tab';
 import { installPluginAtomic } from '../src/cli/install-app-plugin-entry';
 import { showMonitorPanel } from '../src/webview-panel';
-import type { GMCallEntry, GMSummary } from '../src/gm/types';
+import { makeUserStatusInfo } from './helpers/factories';
+import { makeTrajectory, makeUsage, privateTranscript } from './helpers/host-sync';
 import { startStandaloneServer, type StandaloneServerHandle } from '../src/app/sidecar-server';
 import type { CdpAmbientOverlayManagerOptions } from '../src/app/cdp-injector';
 import type { CdpLauncherStatus, CdpOverlayPayload, CdpStatus, SidecarActionRequest } from '../src/app/sidecar-types';
@@ -189,67 +190,14 @@ describe('[wave36-final-fixes]', () => {
 
     it('R3-P1-3: masked App Model Calls emits [Redacted] for checkpointSummaries & systemContextItems fullText', async () => {
         const tmp = makeTmpDir('acm-w36-app-gm-');
-        const gmSummary: GMSummary = {
-            conversations: [{
-                cascadeId: 'cid-app-secret',
-                title: 'Private Planning Session',
-                totalCalls: 1,
-                totalInputTokens: 1200,
-                totalOutputTokens: 300,
-                totalThinkingTokens: 0,
-                totalCacheRead: 0,
-                totalCacheCreation: 0,
-                totalCredits: 0,
-                avgTTFT: 0.4,
-                minTTFT: 0.4,
-                maxTTFT: 0.4,
-                cacheHitRate: 0,
-                responseModel: 'claude-sonnet-4',
-                apiProvider: 'anthropic',
-                completionConfig: null,
-                totalRetries: 0,
-                totalRetryTokens: 0,
-                totalRetryCredits: 0,
-                calls: [{
-                    executionId: 'e1',
-                    model: 'MODEL_CLAUDE_4_SONNET',
-                    modelDisplay: 'Claude Sonnet 4',
-                    responseModel: 'claude-sonnet-4',
-                    apiProvider: 'anthropic',
-                    inputTokens: 1200,
-                    outputTokens: 300,
-                    thinkingTokens: 0,
-                    cacheReadTokens: 0,
-                    cacheCreationTokens: 0,
-                    credits: 0,
-                    ttftSeconds: 0.4,
-                    streamingSeconds: 0.8,
-                    createdAt: '2026-11-28T00:00:00Z',
-                    stopReason: 'STOP',
-                    stepIndices: [1],
-                    startStepIndex: 1,
-                    contextTokensUsed: 1200,
-                    systemContextItems: [{ type: 'rule', stepIndex: 0, label: 'Rule', tokens: 60, fullText: 'APP_PRIVATE_SYSTEM_PROSE_991' }],
-                    checkpointSummaries: [{ stepIndex: 1, checkpointNumber: 1, tokens: 50, fullText: 'APP_PRIVATE_CHECKPOINT_PROSE_992' }],
-                } as GMCallEntry],
-                systemContextItems: [{ type: 'rule', stepIndex: 0, label: 'Rule', tokens: 60, fullText: 'APP_PRIVATE_SYSTEM_PROSE_991' }],
-                checkpointSummaries: [{ stepIndex: 1, checkpointNumber: 1, tokens: 50, fullText: 'APP_PRIVATE_CHECKPOINT_PROSE_992' }],
-            }],
-            modelBreakdown: {},
-            totalCalls: 1,
-            totalInputTokens: 1200,
-            totalOutputTokens: 300,
-            totalThinkingTokens: 0,
-            totalCacheRead: 0,
-            totalCacheCreation: 0,
-            totalCredits: 0,
-            totalRetries: 0,
-            totalRetryTokens: 0,
-            totalRetryCredits: 0,
-            totalRetryCount: 0,
-            contextGrowth: [],
-            fetchedAt: Date.now(),
+        const gmSummary = privateTranscript('cid-app-secret', 'APP_PRIVATE_SYSTEM_PROSE_991', 'APP_PRIVATE_CHECKPOINT_PROSE_992');
+        const trajectory = {
+            ...makeTrajectory('cid-app-secret'), summary: 'Private Planning Session', status: CascadeStatus.IDLE,
+            requestedModel: 'MODEL_CLAUDE_4_SONNET', generatorModel: 'MODEL_CLAUDE_4_SONNET',
+            lastModifiedTime: '2026-11-28T00:00:00Z', stepCount: 1, workspaceUris: ['file:///Users/secret/project'],
         };
+        expect(gmSummary.conversations[0].systemContextItems?.[0].fullText).toContain('APP_PRIVATE_SYSTEM');
+        expect(gmSummary.conversations[0].checkpointSummaries[0].fullText).toContain('APP_PRIVATE_CHECKPOINT');
 
         await withHttpServer((_req, res) => {
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -270,30 +218,10 @@ describe('[wave36-final-fixes]', () => {
                     homedir: () => tmp,
                     discoverLS: async () => ls,
                     fetchFullUserStatus: async () => ({ configs: [], userInfo: null, quotaSummary: null }),
-                    getAllTrajectories: async () => [{
-                        cascadeId: 'cid-app-secret',
-                        summary: 'Private Planning Session',
-                        stepCount: 1,
-                        status: CascadeStatus.IDLE,
-                        lastModifiedTime: '2026-11-28T00:00:00Z',
-                        workspaceUris: ['file:///Users/secret/project'],
-                    }],
+                    getAllTrajectories: async () => [trajectory],
                     getContextUsage: async () => ({
-                        cascadeId: 'cid-app-secret',
-                        title: 'Private Planning Session',
-                        model: 'MODEL_CLAUDE_4_SONNET',
-                        modelDisplayName: 'Claude Sonnet 4',
-                        contextUsed: 1200,
-                        totalOutputTokens: 300,
-                        totalToolCallOutputTokens: 0,
-                        contextLimit: 200000,
-                        usagePercent: 0.6,
-                        stepCount: 1,
-                        lastModifiedTime: '2026-11-28T00:00:00Z',
-                        status: CascadeStatus.IDLE,
-                        isEstimated: false,
-                        imageGenStepCount: 0,
-                        imageGenerationModels: [],
+                        ...makeUsage(trajectory), modelDisplayName: 'Claude Sonnet 4',
+                        contextUsed: 1200, totalOutputTokens: 300, totalToolCallOutputTokens: 0, contextLimit: 200000, usagePercent: 0.6,
                     }),
                     fetchGM: async () => gmSummary,
                     fetchTrajectoryGeneratorMetadata: async () => [],
@@ -427,28 +355,21 @@ describe('[wave36-final-fixes]', () => {
             deps: {
                 homedir: () => tmp,
                 discoverLS: async () => ({ pid: 2001, csrfToken: 't', port: 40001, useTls: false }),
-                fetchFullUserStatus: async () => ({ configs: [], userInfo: { name: 'Alice', email: 'alice@secret.test', planName: 'Pro' }, quotaSummary: null }),
+                fetchFullUserStatus: async () => ({ configs: [], userInfo: makeUserStatusInfo({ name: 'Alice', email: 'alice@secret.test', planName: 'Pro' }) }),
                 getAllTrajectories: async () => [
-                    { cascadeId: 'cid-win1', summary: 'Win1 Secret Title', stepCount: 5, status: CascadeStatus.IDLE, lastModifiedTime: '2026-11-28T00:00:01Z', workspaceUris: ['file:///secret/win1-repo'] },
-                    { cascadeId: 'cid-win2', summary: 'Win2 Safe Title', stepCount: 3, status: CascadeStatus.IDLE, lastModifiedTime: '2026-11-28T00:00:00Z', workspaceUris: ['file:///safe/win2-repo'] },
+                    { ...makeTrajectory('cid-win1'), trajectoryId: 't1', summary: 'Win1 Secret Title', stepCount: 5,
+                        status: CascadeStatus.IDLE, lastModifiedTime: '2026-11-28T00:00:01Z', workspaceUris: ['file:///secret/win1-repo'] },
+                    { ...makeTrajectory('cid-win2'), trajectoryId: 't2', summary: 'Win2 Safe Title', stepCount: 3,
+                        status: CascadeStatus.IDLE, lastModifiedTime: '2026-11-28T00:00:00Z', workspaceUris: ['file:///safe/win2-repo'] },
                 ],
-                getContextUsage: async (_ls, tr) => ({
-                    cascadeId: tr.cascadeId,
-                    title: tr.summary,
-                    model: 'MODEL_CLAUDE_4_SONNET',
-                    modelDisplayName: 'Claude Sonnet 4',
-                    contextUsed: tr.cascadeId === 'cid-win1' ? 50_000 : 12_000,
-                    totalOutputTokens: 500,
-                    totalToolCallOutputTokens: 0,
-                    contextLimit: 200_000,
-                    usagePercent: 10,
-                    stepCount: tr.stepCount,
-                    lastModifiedTime: tr.lastModifiedTime,
-                    status: tr.status,
-                    isEstimated: false,
-                    imageGenStepCount: 0,
-                    imageGenerationModels: [],
-                }),
+                getContextUsage: async (_ls, tr) => {
+                    const contextUsed = tr.cascadeId === 'cid-win1' ? 50_000 : 12_000;
+                    return {
+                        ...makeUsage(tr), model: 'MODEL_CLAUDE_4_SONNET', modelDisplayName: 'Claude Sonnet 4',
+                        contextUsed, totalOutputTokens: 500, totalToolCallOutputTokens: 0,
+                        contextLimit: 200_000, usagePercent: contextUsed / 2_000,
+                    };
+                },
                 fetchTrajectoryGeneratorMetadata: async () => [],
                 fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
                 fetchOrchestratorSettings: async () => null,
@@ -885,6 +806,10 @@ describe('[wave36-final-fixes]', () => {
 
         const now = new Date();
         const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        const callMetadata = {
+            createdAtMs: now.getTime(), createdAt: now.toISOString(), credits: 0,
+            modelId: 'MODEL_CLAUDE_4_SONNET', modelKey: 'Claude Sonnet 4',
+        };
         const store = new DailyStore();
         store.mergeRecords({
             version: 1,
@@ -904,7 +829,7 @@ describe('[wave36-final-fixes]', () => {
                         surface: 'ide',
                         lateMergedCalls: {
                             'cid-swarm-root|c1': {
-                                callId: 'cid-swarm-root|c1',
+                                ...callMetadata, callId: 'cid-swarm-root|c1',
                                 cascadeId: 'cid-swarm-root',
                                 surface: 'ide',
                                 inputTokens: 100,
@@ -915,7 +840,7 @@ describe('[wave36-final-fixes]', () => {
                                 estimatedCost: 1.25,
                             },
                             'cid-swarm-worker|c2': {
-                                callId: 'cid-swarm-worker|c2',
+                                ...callMetadata, callId: 'cid-swarm-worker|c2',
                                 cascadeId: 'cid-swarm-worker',
                                 surface: 'ide',
                                 inputTokens: 200,
@@ -934,7 +859,7 @@ describe('[wave36-final-fixes]', () => {
         try {
             showMonitorPanel({
                 currentUsage: null,
-                monitorStatus: 'ready',
+                monitorStatus: { state: 'active' },
                 allTrajectoryUsages: [],
                 modelConfigs: [],
                 userInfo: null,

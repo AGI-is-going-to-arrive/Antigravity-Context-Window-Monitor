@@ -2,71 +2,40 @@
 
 <!-- impeccable:product-schema 1 -->
 
-**v2.0 candidate · Unreleased.** The [usage redesign and acceptance guide](docs/magpie-upgrade-v2/USAGE-REDESIGN.md) links user tasks to the current implementation. The earlier 0.1.5853 Magpie comparison and mockups are historical. The current guide uses the 0.1.6250 observations and [1.18.5 compatibility notes](docs/releases/1.18.5.md).
+[简体中文](docs/zh/product.md) · [Home](README.md) · [Design](DESIGN.md) · [Architecture](docs/architecture.md)
 
 ## Platform
 
 web
 
-*(Multi-surface local telemetry instrument running inside **Antigravity App (Desktop 2.0+)** as a native Sidecar plugin (`AUX_PANE` + `SIDEBAR` + companion `SKILL.md` + zero-CDP `#nativeHudHost` + opt-in CDP TopBar & Composer Ring), inside **Antigravity IDE** as a VS Code Chromium Webview Panel + Status Bar item + 8-state Base64 SVG MarkdownString hover tooltip, and as an opt-in pure-stdin **`agy` CLI `statusLine`** binary across macOS, Windows, Linux, and WSL.)*
-
-## Supported Hosts Matrix
-
-| Host Product Line | Support Status | Packaging / Integration |
-| --- | --- | --- |
-| **Antigravity IDE** | **Project supported** | VS Code VSIX extension (`antigravity-context-monitor-<version>.vsix`, `vscode` engine `^1.85.0`, crisp `256×256` `assets/icon.png`, zero runtime npm deps via `esbuild`, compressed `<= 680 KiB` / unpacked `<= 1.80 MiB`) — Status Bar + 8-state Base64 SVG Hover Tooltip (`<= 2,400 / 3,200 / 5,200` atomic caps) + 7-tab + 3-drawer Webview Panel + topbar `ⓘ About` + conflict-free hotkeys (`Cmd+Alt+M` / `Ctrl+Alt+M`) + generation-sharded `telemetry-v2/` (`state-v1.json <= 1.5 MB`) hot sync + cross-process `shared-rpc-lease.json` + Open VSX updates |
-| **Antigravity App (Desktop 2.0+)** | **Project supported** | Native Sidecar plugin (`antigravity-context-monitor-app-<version>.zip` / `.tar.gz` + `SHA256SUMS.txt` + `AGENTS.md`, zero runtime npm deps via `esbuild`, ZIP `<= 696.3 KiB`) — `AUX_PANE` (`/`, `360px`) + `SIDEBAR` (`/full`) + `SKILL.md` + per-panel single-use `pendingLaunchNonces` session binding + A4 6-chip Native Ambient HUD + unified `PublishedMonitorObservation` + 3-field per-window root lock + depth-16 fork-deduplicated Swarm tracking + strictly opt-in zero-patch CDP Shadow DOM Overlays (A1 `< 1,843 B` 5-tab TopBar & A2 `26/28/30/32px` 7-arc Composer Ring, target-bound action and focus receipts, 3-platform `CDP`-badged launchers across macOS `Cancel`-default `.app`, Windows OneDrive `.lnk`, Linux Flatpak/Snap/AppImage `.desktop`) + authenticated Standalone `HttpOnly; SameSite=Strict` pairing + fail-closed self-updater |
-| **Antigravity CLI (`agy`)** | **Opt-In Pure-Stdin `statusLine` + `agy usage` Calibration + Read-Only Local Logs** | Bundled zero-dependency `app-plugin/bin/agy-statusline.mjs` (`64 KB` / `1500 ms` bounded stdin, zero `DurableState`/DB reads, ANSI CSI & OSC-8 stripped, 2-stage `Intl.Segmenter` 2-col grapheme width, 10 currencies incl. `CAD`, `--show-quota-value`, `--show-cache`, `--quota-mode <left\|used>`, `--lang <en\|zh>`, `--privacy-mask`, `NO_COLOR`/`EPIPE` safe), leased `agy usage --json` (`>= 5m` fallback & `10s` manual calibration), + 3-tier read-only `~/.gemini/antigravity-cli` SQLite/JSONL aggregation in **Usage & Cost** |
-| **Antigravity SDK** | Not supported | Separate programmatic interface product line (no UI host) |
+The same dashboard runs in Antigravity App Sidecar panels and the IDE Webview. The App bundles an optional `agy` terminal status line. The standalone programming SDK has no monitor panel.
 
 ## Users
 
-- **Primary users:** Software engineers and technical power users running multi-turn, multi-model, and multi-agent (Swarm / subagent) sessions inside **Antigravity App**, **Antigravity IDE**, and/or **`agy` CLI** (including concurrently across multiple windows).
-- **Operating situation.** Developers glance at a status surface while coding, or keep a `360×800` `AUX_PANE`, a split pane or a wider `SIDEBAR` or editor open. In layout B, place the primary figure beside its unit, scope and comparison basis. Use thin rules between sections. Keep the first results in reach and offer one-step access to common details.
-- **Locale & copy register profile:** Developers working in **English (`en`)**, **Simplified Chinese (`zh`)**, or **Bilingual (`both`)** mode, choosing between **Plain-first (`词元/秒`)** and **Technical (`tok/s`)** terminology across a 56-key (`224`-string) canonical glossary.
-- **Core job.** Identify the session and project, check the remaining window, trace a change back to a request and understand which calls contributed to usage or estimated cost. Users need to distinguish missing evidence, elapsed time, API estimates and provider quota.
+Developers working in one chat or coordinating several agents need to see the current conversation, remaining headroom and quota while they code. They sometimes need to explain an unexpected change in usage. The dashboard must support quick checks in a narrow pane and longer investigations in a wide view.
 
-## Product Purpose
+## Product purpose
 
-**Antigravity Context Window Monitor** is a local MIT-licensed monitor for App and IDE with an optional `agy` status line. It reads host telemetry passively. User actions such as edits to global rules, backup, export, upgrades and CDP setup have separate effects and controls.
+Help a user trace a reading back to its session, period, source and measurement. Keep the selected conversation stable while other workers run. Make missing measurements, estimates and partial totals visible.
 
-A developer should be able to do the following.
+| Tab | Primary task | Details |
+| --- | --- | --- |
+| Overview | Check the current window and recorded usage | Pin the main chat, inspect a worker, return with **Back to Main**, or open matching sessions and requests for the period. |
+| Requests | Find expensive or slow calls | Combine source, date, outcome, model, project and session filters. Inspect input, output, cache, timing and pricing. Export matching CSV rows. |
+| Sessions | Find a conversation | Search by title, project or model. Compare the current selection with the whole session. Open an individual request and return to the list. |
+| Context | Check remaining capacity | Compare the selected limit and the model window. Open historical request estimates separately from the current ring, map or grid. |
+| Usage & Cost | Review the daily ledger | Compare App, IDE and CLI activity, workspace totals and API estimates. Set currency or custom rates, then export a selected range. |
+| Quotas | Plan around reset windows | Check reported model pools, used or remaining percentages and reset times. Inspect estimate coverage or calibrate with `agy usage` where available. |
+| Settings | Manage display, updates and local data | Choose language, themes, palettes and hover help. Configure optional surfaces. Verify the selected Global Rules path before editing. |
 
-1. Compare the same conversation, observation and denominator across Overview, Context, native HUD and the applicable IDE or App surfaces. On switching conversations, never fill missing speed, cache or cost readings from the previous one. Distinguish estimates, measured zeros and unavailable readings.
-2. Keep the coordinator selected while inspecting a Swarm member using `observedHostFocus`, `lockedRootId` and `inspectedMemberId`. Use **Back to Main** to restore the coordinator. Keep single-window pressure separate from fork-deduplicated group spending.
-3. Use seven primary tabs and three detail drawers in a narrow or wide panel, keep focus and filters across refreshes, and open About from the topbar. Pausing automatic updates in one App panel leaves the other panel live.
-4. Reconcile the same set of calls by source, date, project, model and session. Count cache reads and writes once within input, and thinking once within output. Show the priced subset and mark unknowns, especially for image models. Keep quota estimates separate from API cost.
-5. Read cleaned titles and project names in a bound local panel while the account stays masked. Before sharing, switch to strict aliases. Keep account masking enabled when restoring local labels.
+Topbar **ⓘ About** shows version and project information. The IDE adds a native status item and hover details. The App’s narrow and wide panels can pause automatic updates independently. Optional CDP overlays only apply to the App.
 
-## Product & Architecture Decisions (v1.18 D1–D9 + v2.0 Contracts)
+## Scope and privacy
 
-- **7-Tab + 3-Drawer Information Architecture:** Promotes **Context** to Tab 4 (`Overview · Requests · Sessions · Context · Usage & Cost · Quotas · Settings` + `ⓘ About`), pairs Tabs 2/3/4 with non-modal `<aside id="acmPersistentDrawerRoot">` drawers (Waterfall, Turn-`k` Trajectory, `ctxtext` Inspector), and maps `62 × 3 = 186` route spellings (`src/core/tab-routes.ts`) for backwards compatibility.
-- **Appearance.** Start both panels on [02 Pop (白底彩色)](DESIGN.md#colors) and Light (`#FFFFFF`), even on dark hosts. Preserve saved preferences. Selecting a palette previews it until **Apply**. Keep **Theme** independent: Follow Antigravity (Light / Dark or Paper / Ink), or fix any of the four. Host high contrast takes priority. Keep alerts and missing readings distinct through labels and symbols. Offer optional patterns and plain or technical wording. Keep explicit help available by keyboard or touch when hover cards are off.
-- **Context and transcript safety.** Retain resumable scanning (16 MiB per tick), branch-aware telemetry and 18-category secret scrubbing before pagination. Restrict `mcp_config.json` to a summary and keep media previews transient. The current screen maps reported categories and offers an item inspector subject to host access. Simulation helpers in the source do not imply a visible or writable tuning control.
-- **Cache and quota accounting.** Keep the 5m and 1h Claude cache write tiers distinct. Usage & Cost uses 1× API estimates across ten currencies. Pool weights (Carbon and Argon 3×, Neon and Hydrogen 1×) and OLS runway are model assumptions, subject to available readings. Keep Nano Banana 3 (`MODEL_PLACEHOLDER_M470`) independent from M21. Do not infer image prices or thinking capabilities from absent counters.
-- **5 Ambient Surfaces (A1–A5):** A1 `< 1,843 B` App TopBar (`<= 640 B` `'bridge'|'inert'` fallback + 5-tab Popover incl. `'cost'` + `409 StaleMemberHandle`), A2 `26/28/30/32px` 7-arc Composer Ring (`>= 9px`), A3 IDE Status Bar + 8-state Base64 SVG Hover (`2,400 / 3,200 / 5,200` atomic caps), A4 zero-CDP 6-chip `#nativeHudHost`, and A5 pure-stdin `agy-statusline.mjs`.
-- **Sharded Account-Masked Storage, Read-Only SQLite & ToS Clause 6 Safety:** `state-v1.json` (`"version": 1`, `<= 1.5 MB`) + dirty-only `<shard>.g<gen>.json` `telemetry-v2/` generations with dual receipts, `manifest.prev.json`, `v1-rollback.json.gz`, `acct-<hmac>` disk hashing, `_rawResponse` elimination, 3-tier cross-platform read-only SQLite, zero-subprocess `shared-rpc-lease.json` (`>= 60s` active / `>= 180s` idle, `0 RPC/min` demand sleep), and a 10-rule static AST/bundle ToS audit gate.
+App and IDE discover their own backends. Sharing a local state file and its shards lets them reuse settings and recorded data. History can span accounts. The latest request, current session, Swarm total and daily ledger can cover different calls. [Reading the numbers](docs/telemetry-and-pricing.md) explains the distinctions.
 
-## Capabilities & Technical Boundaries
+Bound local panels can display cleaned titles and project names by default. Users can switch to aliases with the shield while keeping account and path masking on. Standalone views remain strict. A user decides when to edit rules, share exports or enable optional overlays.
 
-### 7 Shared Monitor Tabs + 3 Persistent Drawers + Topbar `ⓘ About` (IDE Webview + App Sidecar)
-1. **Overview (`overview`).** Check the remaining window and the dated request count over the last seven local days. A single active day gets a time-of-day view. **View requests** opens that period. Choose a bar, outcome or model to narrow the list. Expand **Models, sessions and cost** for session links and API estimates. Keep quota, diagnostics, Swarm, `/context`, Handoff v2 and Recovery Brief within reach.
-2. **Requests (`requests`, alias `gm`).** Filter, rank and sort the virtualized ledger. **More filters → Source** includes verified local history when available. Check outcomes independently of waits over four seconds. Inspect tokens, priced calls, cache, speed, first output and estimated context change. The waterfall separates measured times from estimated stream splits. Copy or export matching rows with CSV formula protection once history is ready.
-3. **Sessions (`sessions`).** Search and combine time, project, model and status filters. Use the list, project groups or the tree where available. Compare **Matching** and **Whole session**. From a request, **Open session** offers **Back to original request**. **Locate in Requests** also offers **Back to original filters** on this path. **All requests** starts a fresh query for the session. Expand charts and activity analysis independently. Only eligible records have management actions.
-4. **Context (`context`).** Compare used and remaining tokens against **Auto-summary** or **Model capacity** where available. Review cache data, select a past point, open its request and return. Current **Ring** angles and **Map** areas are proportional to reported category totals, excluding free space. **400 cells** rounds those shares to whole cells. Use the category list even for tiny shares, search items and inspect scrubbed details where permitted. Never infer past composition from current categories.
-5. **Usage & Cost (`usage`, alias `calendar`).** The daily ledger has its own source and local date selection. Compare tokens or known API estimates, coverage, projects and cache effects. The monthly estimate and current ledger keep their own scopes. Review range and single-day Markdown, CSV and JSON exports locally. Keep unpriced calls, known zero and partial estimates distinct.
-6. **Quotas (`quotas`, alias `models`).** Compare five-hour and weekly limits separately. Read used or remaining quota, the corresponding time tick and each reset. Expand model readings, specs and cycle history. **Check latest quota** uses `agy usage` where available. It refreshes readings without resetting limits. Distinguish provider quota from pool estimates, forecasts, credits and the API estimate.
-7. **Settings (`settings`).** Version & Updates, Appearance & Language, opt-in Overlays & CDP, pricing, telemetry, path-checked Global Rules and local backups. Keep blank-save and concurrent edit guards. **ⓘ About (`about`)** remains a separate directory and version view.
+## Accessibility and language
 
-### Non-Negotiable Technical & Terminology Boundaries
-- **Display identity.** The host supplies scoped handles and labels. Match records by handle. Bound IDE and SDK panels default to `local`. Standalone, CDP, unbound and missing-policy views use `strict`. The shield sends `setPrivacyMask` with `masked: true` in both directions. Discard stale labels, clear identifying filters and wait for confirmation before showing local names again. No display permission extends to raw payloads, exported data or stored identifiers.
-- **1.18.5 compatibility.** #90 allows only `Page.enable`, `Page.getFrameTree`, `Runtime.enable`, `Runtime.addBinding` and `Runtime.evaluate` for opt-in App overlays. Verify the target, origin, grant and main execution context. Use authenticated loopback only if the binding is absent. #91 keeps on-demand help when automatic cards are off. #92 counts checkpoints only for the matched session. A lone compression flag establishes a lower bound of one.
-- **Host safety and ToS boundaries.** Never modify `app.asar`, `Info.plist`, `language_server`, `agy`, `~/.gemini/config/config.json` (`agy plugin enable` only), or host `state.vscdb`. Never extract OAuth tokens, send model probes, upload telemetry or terminate the running App or IDE.
-- **Zero LLM tool-schema overhead & zero runtime npm deps:** Contributes Sidecar UI + lightweight `SKILL.md` only; pure Node built-ins + `esbuild` dev-time bundles within hard byte budgets.
-- **Plain and Technical wording.** Match the same meaning across English, Simplified Chinese and bilingual views. In Context, **Auto-summary** (自动整理前) corresponds to **Compaction limit** (压缩上限), and **Model capacity** (模型总容量) to **Native window** (原生窗口). In Requests, **Typical wait** (通常等待) is median TTFT. Keep 词元/秒 and `tok/s`, cache reuse, account masking and the privacy shield consistent with their actual units and scope.
-- **Excluded from VSIX:** `PRODUCT.md`, `DESIGN.md`, `readme_CN.md`, `AGENTS.md`, and `docs/**` remain excluded from the IDE VSIX via `.vscodeignore`.
-
-## Accessibility & Inclusion
-
-- **Accessibility acceptance targets.** Check WCAG 2.1 AA across `Paper`, `Ink`, `Light`, `Dark` × 12 opaque `acm-pat-*` Colorblind-Safe SVG `<pattern>`s (`>= 3.00:1` mark contrast, `>= 3.41:1` active series) plus `hc-dark` and `hc-light` (`>= 7.45:1` borders, `>= 7.50:1` text), with `0` horizontal overflow from `360px` (`320px–1440px`) across `zh`, `en`, and `both`.
-- **Keyboard, Focus & Motion:** Full 7-tab & 371-day heatmap keyboard navigation, non-modal `<aside id="acmPersistentDrawerRoot">` surviving 4s polling ticks (`Escape` focus return via `lastDrawerTriggerSelector`), `<= 1` open popover invariant, synchronous `0ms` opposite-polarity theme cuts, and `@media (prefers-reduced-motion: reduce)` compliance.
+Support English, Simplified Chinese and bilingual display. New panels open with **02 Pop** on **Light**, unless a saved choice or system high contrast applies. Provide visible focus and keyboard access to tabs, details and on-demand help. Honor reduced motion. [Palette guide](docs/magpie-upgrade-v2/PALETTES.md#english)

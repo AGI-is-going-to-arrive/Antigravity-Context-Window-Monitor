@@ -1,9 +1,9 @@
 // Consolidated Domain Suite: App <-> IDE Bidirectional Hot Sync, IDE Panel Parity & Shared AppSettings Wiring
+import { makeMockLS, makeMockUserStatus, makeTmpDir, makeTrajectory, makeUsage } from './helpers/host-sync';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import * as vm from 'vm';
 import {
     afterEach,
     describe,
@@ -12,32 +12,23 @@ import {
     vi,
 } from 'vitest';
 import * as vscode from 'vscode';
-import { getHostBridgeScript } from '../src/app/host-bridge';
-import {
-    buildOpenExternalUrlCommand,
-    buildRevealInOsCommand,
-    createSidecarRuntimeProvider,
-    type SidecarRuntimeDeps,
-    type SidecarRuntimeProvider,
-    validateExternalUrl,
-} from '../src/app/sidecar-runtime';
-import { computeSnapshotHash, createSidecarHandler, type StandaloneServerHandle, startStandaloneServer } from '../src/app/sidecar-server';
-import { type CdpAmbientOverlayManager, type CdpClientLike, createCdpAmbientOverlayManager } from '../src/app/cdp-injector';
-import type { CdpOverlayPayload, CdpOverlayToggles, CdpStatus, PluginReleaseInfo } from '../src/app/sidecar-types';
+import { createSidecarRuntimeProvider } from '../src/app/sidecar-runtime';
+import type { CdpStatus } from '../src/app/sidecar-types';
 import { CascadeStatus } from '../src/constants';
-import type { LSInfo } from '../src/discovery';
-import { DEFAULT_APP_SETTINGS, DurableState, normalizeAppSettings, SUPPORTED_DISPLAY_CURRENCIES } from '../src/durable-state';
+import {
+    DEFAULT_APP_SETTINGS,
+    normalizeAppSettings,
+    SUPPORTED_DISPLAY_CURRENCIES,
+} from '../src/durable-state';
 import { getLanguage, setLanguageToState } from '../src/i18n-core';
 import {
     applyModelCatalogSync,
     clearLiveModelSyncProvenance,
-    type FullUserStatus,
-    type ModelConfig,
     resolveModelContextLimits,
 } from '../src/models';
 import * as trackerModule from '../src/tracker';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
-import { type CliUsageScanner, CURRENCY_CODES, escapeCsvCell, escapeMarkdownCell } from '../src/cli-usage-scanner';
+import { CURRENCY_CODES, escapeCsvCell, escapeMarkdownCell } from '../src/cli-usage-scanner';
 import {
     activate,
     buildIdePublishedObservation,
@@ -82,20 +73,17 @@ import {
 import { ideCdpLauncherActions, showMonitorPanel, syncMonitorPanelSettings } from '../src/webview-panel';
 import { DailyStore } from '../src/daily-store';
 import { PricingStore } from '../src/pricing-store';
-import { extractOverviewTelemetry } from '../src/monitor-overview';
-import { toLocalDateKey } from '../src/daily-archival';
-import { type GMSummary, GMTracker } from '../src/gm-tracker';
+import { GMTracker } from '../src/gm-tracker';
+import { buildSummaryFromConversations } from '../src/gm/summary';
 import { ActivityTracker } from '../src/activity-tracker';
 import * as backendConnection from '../src/backend-connection';
-import * as cdpLauncherModule from '../src/app/cdp-launcher';
-import { getScript } from '../src/webview-script';
 import { StatusBarManager } from '../src/statusbar';
 import { buildPricingTabContent } from '../src/pricing-panel';
 import { buildCalendarExportData, buildCalendarTabContent } from '../src/webview-calendar-tab';
 import { projectForIdeStatusBar, projectForOverview, verifySurfaceProjectionParity } from '../src/core/context-display';
 import { resolveScopedBrainRoot } from '../src/core/swarm-registry';
 import { getLatestGMContextUsedForCascade } from '../src/core/gm-context-fallback';
-import { createFastDurableState, InMemoryStateBucket } from './helpers/factories';
+import { createFastDurableState, InMemoryStateBucket, makeGMCall } from './helpers/factories';
 import { resetIdePanelHostBridge } from '../src/ide-panel-types';
 import * as rpc from '../src/rpc-client';
 
@@ -108,201 +96,6 @@ function activatePanelFixture(stateFile: string) {
 }
 
 describe('[ide-bidirectional-hot-sync]', () => {
-    interface HttpResponse {
-        status: number;
-        headers: http.IncomingHttpHeaders;
-        text: string;
-        json(): any;
-    }
-
-
-    function httpRequest(
-        baseUrl: string,
-        method: string,
-        reqPath: string,
-        options: { headers?: Record<string, string>; body?: string } = {},
-    ): Promise<HttpResponse> {
-        return new Promise((resolve, reject) => {
-            const url = new URL(reqPath, baseUrl);
-            const body = options.body;
-            const headers: Record<string, string> = { ...(options.headers || {}) };
-            if (body !== undefined && !headers['Content-Length']) {
-                headers['Content-Length'] = String(Buffer.byteLength(body, 'utf8'));
-            }
-            const req = http.request({
-                hostname: url.hostname,
-                port: url.port,
-                path: url.pathname + url.search,
-                method,
-                headers,
-            }, (res) => {
-                const chunks: Buffer[] = [];
-                res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-                res.on('end', () => {
-                    const text = Buffer.concat(chunks).toString('utf8');
-                    resolve({
-                        status: res.statusCode || 0,
-                        headers: res.headers,
-                        text,
-                        json: () => JSON.parse(text),
-                    });
-                });
-            });
-            req.on('error', reject);
-            if (body !== undefined) {
-                req.write(body);
-            }
-            req.end();
-        });
-    }
-
-
-    async function pairStandaloneSession(handle: StandaloneServerHandle): Promise<{
-        sessionToken: string;
-        authHeaders: Record<string, string>;
-    }> {
-        const pairRes = await httpRequest(handle.url, 'POST', '/api/auth/pair', {
-            headers: { 'Content-Type': 'application/json', Origin: handle.url },
-            body: JSON.stringify({ pairingCode: handle.bootstrapPairing!.code }),
-        });
-        expect(pairRes.status).toBe(200);
-        const sessionToken = pairRes.json().sessionToken as string;
-        return { sessionToken, authHeaders: { 'X-Monitor-Session': sessionToken, Origin: handle.url } };
-    }
-
-
-    function makeTmpDir(): string {
-        return fs.mkdtempSync(path.join(os.tmpdir(), 'acm-v1176-sync-'));
-    }
-
-
-    function makeMockLS(): LSInfo {
-        return {
-            pid: 9191,
-            port: 62919,
-            csrfToken: 'mock-token',
-            useTls: false,
-            hostname: '127.0.0.1',
-            surface: 'app',
-            source: 'hub-file',
-        };
-    }
-
-
-    function makeMockConfigs(): ModelConfig[] {
-        return [
-            {
-                model: 'MODEL_PLACEHOLDER_M535',
-                label: 'Gemini 4 Neon (Extra High)',
-                supportsImages: true,
-                quotaInfo: {
-                    remainingFraction: 0.55,
-                    resetTime: new Date(Date.now() + 2 * 3_600_000).toISOString(),
-                },
-                allowedTiers: ['pro'],
-                mimeTypeCount: 2,
-                isRecommended: true,
-                supportedMimeTypes: ['image/png'],
-            },
-            {
-                model: 'MODEL_PLACEHOLDER_M401',
-                label: 'Claude Opus 5.5 (Medium)',
-                supportsImages: true,
-                quotaInfo: {
-                    remainingFraction: 0.30,
-                    resetTime: new Date(Date.now() + 3 * 3_600_000).toISOString(),
-                },
-                allowedTiers: ['pro'],
-                mimeTypeCount: 2,
-                isRecommended: false,
-                supportedMimeTypes: ['image/png'],
-            },
-        ];
-    }
-
-
-    function makeMockUserStatus(): FullUserStatus {
-        return {
-            configs: makeMockConfigs(),
-            userInfo: {
-                name: 'Alice Dev',
-                email: 'alice@example.com',
-                planName: 'Google AI Pro',
-                userTierId: 'tier-pro',
-                userTierName: 'Pro',
-                tierDescription: 'Pro',
-                upgradeText: '',
-                upgradeUri: '',
-                promptCredits: 0,
-                flowCredits: 0,
-                availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 1200, minimumCreditAmountForUsage: 1 }],
-                browserEnabled: true,
-                knowledgeBaseEnabled: true,
-                canBuyMoreCredits: true,
-                monthlyPromptCredits: 0,
-                monthlyFlowCredits: 0,
-            },
-        };
-    }
-
-
-    function makeTrajectory(): TrajectorySummary {
-        return {
-            cascadeId: 'conv-v1176-001',
-            trajectoryId: 'traj-v1176-001',
-            summary: 'Verify v1.17.6 Dual-Surface Runtime Bridge',
-            stepCount: 8,
-            status: CascadeStatus.RUNNING,
-            lastModifiedTime: '2026-11-22T20:00:00.000Z',
-            createdTime: '2026-11-22T19:00:00.000Z',
-            requestedModel: 'MODEL_PLACEHOLDER_M535',
-            generatorModel: 'MODEL_PLACEHOLDER_M535',
-            workspaceUris: ['file:///tmp/workspace-v1176'],
-            lastUserInputTime: '2026-11-22T19:59:00.000Z',
-            lastUserInputStepIndex: 7,
-            repositoryName: 'antigravity',
-            gitOriginUrl: '',
-            branchName: 'main',
-            gitRootUri: 'file:///tmp/workspace-v1176',
-        };
-    }
-
-
-    function makeUsage(traj: TrajectorySummary): ContextUsage {
-        return {
-            tokenUsageSource: 'planner',
-            cascadeId: traj.cascadeId,
-            title: traj.summary,
-            model: traj.requestedModel || 'MODEL_PLACEHOLDER_M535',
-            modelDisplayName: 'Gemini 4 Neon (Extra High)',
-            contextUsed: 180_000,
-            totalOutputTokens: 3_200,
-            totalToolCallOutputTokens: 8_000,
-            contextLimit: 256_000,
-            usagePercent: 70.3,
-            stepCount: traj.stepCount,
-            lastModifiedTime: traj.lastModifiedTime,
-            status: traj.status,
-            isEstimated: false,
-            estimatedDeltaSinceCheckpoint: 0,
-            imageGenStepCount: 0,
-            imageGenerationModels: [],
-            imageGenerationIncomplete: false,
-            imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            createdTime: traj.createdTime,
-            lastUserInputTime: traj.lastUserInputTime,
-            lastUserInputStepIndex: traj.lastUserInputStepIndex,
-            repositoryName: traj.repositoryName,
-            gitOriginUrl: traj.gitOriginUrl,
-            branchName: traj.branchName,
-            gitRootUri: traj.gitRootUri,
-        };
-    }
-
-
     describe('v1.17.6 App <-> IDE bidirectional DurableState hot sync & IDE panel parity', () => {
         const tmpDirs: string[] = [];
         const origStateEnv = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
@@ -363,6 +156,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
             } as unknown as vscode.ExtensionContext;
 
             activate(fakeContext);
+            expect(getBillingDaysMap()['alice@example.com']).toBeUndefined();
 
             // Simulate App Sidecar writing shared state changes externally to the same stateFile
             const appState = createFastDurableState(stateFile);
@@ -378,9 +172,10 @@ describe('[ide-bidirectional-hot-sync]', () => {
             });
             await appState.flush();
 
-            // Trigger IDE hot-reload (called on poll cycles, panel reveal, and settings reads)
-            const reloaded = syncFromDurableStateIfChanged(false);
-            expect(reloaded).toBe(true);
+            // An automatic poll can already have consumed this generation. Verify
+            // the visible state and that a second read is a no-op in either case.
+            syncFromDurableStateIfChanged(false);
+            expect(syncFromDurableStateIfChanged(false)).toBe(false);
             expect(getLanguage()).toBe('zh');
             expect(getLockToMainAgent()).toBe(true);
             expect(getBillingDaysMap()['alice@example.com']).toBe(18);
@@ -580,7 +375,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
                         cacheCreationTokens: 0,
                         totalTokens: 7_500,
                         estimatedCost: 0.04,
-                        modelBreakdown: {},
+                        surface: 'cli', sessions: 1, credits: 0, models: {},
                     }],
                 });
 
@@ -594,6 +389,10 @@ describe('[ide-bidirectional-hot-sync]', () => {
                 await onMessage!({ command: 'calendarSetView', view: 'heatmap' });
                 await onMessage!({ command: 'calendarSelectDate', date: '2026-11-22' });
                 expect(posted.filter(m => m.command === 'updateTabs').length).toBe(5);
+                posted.length = 0;
+                await onMessage!({ command: 'calendarSelectDate', date: '2026-11-22', detailRendered: true });
+                await onMessage!({ command: 'calendarSelectDate', date: null, detailRendered: true });
+                expect(posted.filter(m => m.command === 'updateTabs')).toHaveLength(0);
 
                 // Calendar CSV export invokes showSaveDialog and writes UTF-8 CSV file
                 await onMessage!({ command: 'calendarExportCsv' });
@@ -801,6 +600,13 @@ describe('[ide-bidirectional-hot-sync]', () => {
             const stateFile = path.join(tmp, 'ide-initial-cdp-probe-state.json');
             activatePanelFixture(stateFile);
 
+            // Linux may only have the command name on PATH. It must not be
+            // confused with a private folder in the public Hub title.
+            const launcher = ideCdpLauncherActions.inspect({
+                platform: 'linux', homeDir: tmp, env: {}, commandExistsFn: () => false,
+            });
+            vi.spyOn(ideCdpLauncherActions, 'inspect').mockReturnValue({ ...launcher, targetAppPath: 'antigravity' });
+
             // Pre-seed shared state with Composer Ring enabled BEFORE opening the IDE panel
             expect(await updateSharedAppSetting('appComposerRingEnabled', true)).toMatchObject({ ok: true, committed: true });
 
@@ -905,7 +711,7 @@ describe('[ide-bidirectional-hot-sync]', () => {
                 // Return null on initial activate() auto-poll so manual refresh runs deterministically without overlapping isPolling
                 return discoverCount === 1 ? null : makeMockLS();
             });
-            vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue(makeMockUserStatus());
+            vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue({ ...makeMockUserStatus(), ok: true });
             vi.spyOn(trackerModule, 'fetchOrchestratorSettings').mockResolvedValue(null);
             vi.spyOn(trackerModule, 'fetchUserQuotaSummary').mockResolvedValue(null);
             vi.spyOn(trackerModule, 'getAllTrajectories').mockResolvedValue([traj]);
@@ -918,23 +724,9 @@ describe('[ide-bidirectional-hot-sync]', () => {
             });
             const fetchSpy = vi.spyOn(GMTracker.prototype, 'fetchAll').mockImplementation(async () => {
                 callOrder.push('fetchAll');
-                return {
-                    conversations: [],
-                    modelBreakdown: {},
-                    totalCalls: 0,
-                    totalInputTokens: 0,
-                    totalOutputTokens: 0,
-                    totalThinkingTokens: 0,
-                    totalCacheReadTokens: 0,
-                    totalCacheCreationTokens: 0,
-                    totalCredits: 0,
-                    totalEstimatedCost: 0,
-                    latestTimestamp: '',
-                    totalRetryCount: 0,
-                    totalErrorCount: 0,
-                    contextGrowthRate: 0,
-                    toolsCatalog: [],
-                } as unknown as GMSummary;
+                const summary = new GMTracker().getFullSummary();
+                if (!summary) { throw new Error('Expected a fresh tracker summary'); }
+                return summary;
             });
 
             const memGlobal = new Map<string, unknown>();
@@ -1136,7 +928,7 @@ describe('[p2b-ide-shared-wiring]', () => {
                 showSessionCost: true,
             });
             const usage: ContextUsage = {
-                cascadeId: 'c-cad-1',
+                ...makeUsage(makeTrajectory('c-cad-1')),
                 title: 'CAD Session',
                 model: 'MODEL_PLACEHOLDER_M532',
                 modelDisplayName: 'Gemini 4 Neon (High)',
@@ -1197,106 +989,18 @@ describe('[p2b-ide-shared-wiring]', () => {
 
         it('renders CAD in buildPricingTabContent and removes redundant Calendar Usage Summary card (D5)', () => {
             const pricingStore = new PricingStore();
-            const summary: GMSummary = {
-                conversations: [{
-                    cascadeId: 'conv-cad',
-                    title: 'CAD Test',
-                    totalSteps: 2,
-                    coveredSteps: 2,
-                    coverageRate: 1,
-                    calls: [{
-                        executionId: 'e1',
-                        model: 'MODEL_PLACEHOLDER_M532',
-                        modelDisplay: 'Gemini 4 Neon (High)',
-                        responseModel: 'gemini-4-neon-high',
-                        modelAccuracy: 'exact',
-                        inputTokens: 1_000_000,
-                        outputTokens: 0,
-                        thinkingTokens: 0,
-                        responseTokens: 0,
-                        cacheReadTokens: 0,
-                        cacheCreationTokens: 0,
-                        apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-                        ttftSeconds: 0.5,
-                        streamingSeconds: 1.0,
-                        credits: 0,
-                        creditType: '',
-                        hasError: false,
-                        errorMessage: '',
-                        contextTokensUsed: 100000,
-                        completionConfig: null,
-                        systemPromptSnippet: '',
-                        toolCount: 0,
-                        toolNames: [],
-                        promptSectionTitles: [],
-                        promptSnippet: '',
-                        promptSource: 'none',
-                        messagePromptCount: 0,
-                        messageMetadataKeys: [],
-                        responseHeaderKeys: [],
-                        userMessageAnchors: [],
-                        aiSnippetsByStep: {},
-                        retries: 0,
-                        stopReason: '',
-                        retryTokensIn: 0,
-                        retryTokensOut: 0,
-                        retryCredits: 0,
-                        retryErrors: [],
-                        timeSinceLastInvocation: 0,
-                        tokenBreakdownGroups: [],
-                        createdAt: '2026-11-27T08:00:00Z',
-                        latestStableMessageIndex: 1,
-                        stepIndices: [0, 1],
-                        startStepIndex: 0,
-                    }],
-                }],
-                modelBreakdown: {
-                    'Gemini 4 Neon (High)': {
-                        callCount: 1,
-                        stepsCovered: 2,
-                        totalInputTokens: 1_000_000,
-                        totalOutputTokens: 0,
-                        totalThinkingTokens: 0,
-                        totalResponseTokens: 0,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        avgTTFT: 0.5,
-                        minTTFT: 0.5,
-                        maxTTFT: 0.5,
-                        avgStreaming: 1.0,
-                        cacheHitRate: 0,
-                        responseModel: 'gemini-4-neon-high',
-                        apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-                        completionConfig: null,
-                        hasSystemPrompt: false,
-                        toolCount: 0,
-                        promptSectionTitles: [],
-                        totalRetries: 0,
-                        errorCount: 0,
-                        creditCallCount: 0,
-                        exactCallCount: 1,
-                        placeholderOnlyCalls: 0,
-                        contextWindowCapacity: 1_048_576,
-                    },
-                },
-                totalCalls: 1,
-                totalStepsCovered: 2,
-                totalCredits: 0,
-                totalInputTokens: 1_000_000,
-                totalOutputTokens: 0,
-                totalCacheRead: 0,
-                totalCacheCreation: 0,
-                totalThinkingTokens: 0,
-                totalRetryCount: 0,
-                totalRetryTokens: 0,
-                totalRetryCredits: 0,
-                stopReasonCounts: {},
-                retryErrorCodes: {},
-                toolCallCounts: {},
-                recentErrors: [],
-                contextGrowth: [],
-            };
+            const call = makeGMCall({
+                executionId: 'e1', createdAt: '2026-11-27T08:00:00Z', stepIndices: [0, 1],
+                model: 'MODEL_PLACEHOLDER_M532', modelDisplay: 'Gemini 4 Neon (High)',
+                responseModel: 'gemini-4-neon-high', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                inputTokens: 1_000_000, outputTokens: 0, thinkingTokens: 0, responseTokens: 0,
+                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0,
+            });
+            const summary = buildSummaryFromConversations([{
+                cascadeId: 'conv-cad', title: 'CAD Test', totalSteps: 2, coveredSteps: 2,
+                coverageRate: 1, calls: [call], checkpointSummaries: [],
+            }], call.createdAt);
+            if (!summary) { throw new Error('Expected a priceable GM call'); }
 
             const pricingHtml = buildPricingTabContent(summary, pricingStore, undefined, undefined, undefined, false, {
                 currency: 'CAD',
@@ -1313,17 +1017,10 @@ describe('[p2b-ide-shared-wiring]', () => {
                         cycles: [{
                             startTime: '2026-11-27T08:00:00Z',
                             endTime: '2026-11-27T09:00:00Z',
-                            totalToolCalls: 0,
-                            totalSteps: 4,
-                            gmTotalCalls: 2,
-                            gmTotalCredits: 0,
-                            gmTotalInputTokens: 1_000_000,
-                            gmTotalOutputTokens: 0,
-                            gmTotalCacheRead: 0,
-                            gmTotalCacheCreation: 0,
-                            gmTotalThinkingTokens: 0,
-                            estimatedCost: 10,
-                            surfaces: ['ide'],
+                            totalToolCalls: 0, totalErrors: 0, totalReasoning: 0, estSteps: 4,
+                            totalInputTokens: 1_000_000, totalOutputTokens: 0,
+                            gmTotalCalls: 2, gmTotalCredits: 0, gmTotalAllTokens: 1_000_000,
+                            modelNames: ['Gemini 4 Neon (High)'], estimatedCost: 10, surface: 'ide',
                         }],
                     },
                 },
@@ -1347,17 +1044,10 @@ describe('[p2b-ide-shared-wiring]', () => {
                         cycles: [{
                             startTime: '2024-01-10T08:00:00Z',
                             endTime: '2024-01-10T09:00:00Z',
-                            totalToolCalls: 0,
-                            totalSteps: 2,
-                            gmTotalCalls: 1,
-                            gmTotalCredits: 0,
-                            gmTotalInputTokens: 5000,
-                            gmTotalOutputTokens: 500,
-                            gmTotalCacheRead: 0,
-                            gmTotalCacheCreation: 0,
-                            gmTotalThinkingTokens: 0,
-                            estimatedCost: 1.5,
-                            surfaces: ['ide'],
+                            totalToolCalls: 0, totalErrors: 0, totalReasoning: 0, estSteps: 2,
+                            totalInputTokens: 5000, totalOutputTokens: 500,
+                            gmTotalCalls: 1, gmTotalCredits: 0, gmTotalAllTokens: 5_500,
+                            modelNames: ['Gemini 4 Neon (High)'], estimatedCost: 1.5, surface: 'ide',
                         }],
                     },
                 },
@@ -1411,35 +1101,8 @@ describe('[p2b-ide-shared-wiring]', () => {
     });
 
 
-    describe('Phase 2 Wave 2B: Decoupling, Dead-Code Removal & ActivityTracker Config Injection', () => {
-        it('severs extension<->webview-panel cycle, removes cdp-launcher/overlay-assets from webview-panel, removes vscode from ActivityTracker, and deletes portFromAddressToken', () => {
-            const root = path.resolve(__dirname, '..');
-            const webviewPanelSrc = fs.readFileSync(path.join(root, 'src', 'webview-panel.ts'), 'utf8');
-            const idePanelTypesSrc = fs.readFileSync(path.join(root, 'src', 'ide-panel-types.ts'), 'utf8');
-            const activityTrackerSrc = fs.readFileSync(path.join(root, 'src', 'activity', 'tracker.ts'), 'utf8');
-            const activityBarrelSrc = fs.readFileSync(path.join(root, 'src', 'activity-tracker.ts'), 'utf8');
-            const discoverySrc = fs.readFileSync(path.join(root, 'src', 'discovery.ts'), 'utf8');
-
-            // Circular import broken
-            expect(webviewPanelSrc).not.toMatch(/from\s+['"]\.\/extension['"]/);
-            expect(idePanelTypesSrc).not.toMatch(/from\s+['"]\.\/extension['"]/);
-            expect(idePanelTypesSrc).not.toMatch(/from\s+['"]\.\/webview-panel['"]/);
-
-            // Lightweight CDP discovery only (zero bloated cdp-launcher / cdp-injector / cdp-overlay-assets / sidecar-runtime)
-            expect(webviewPanelSrc).toMatch(/from\s+['"]\.\/app\/cdp-discovery['"]/);
-            expect(webviewPanelSrc).not.toMatch(/cdp-launcher['"]/);
-            expect(webviewPanelSrc).not.toMatch(/cdp-injector/);
-            expect(webviewPanelSrc).not.toMatch(/cdp-overlay-assets/);
-            expect(webviewPanelSrc).not.toMatch(/sidecar-runtime/);
-
-            // ActivityTracker completely decoupled from vscode runtime imports/requires
-            expect(activityTrackerSrc).not.toMatch(/require\s*\(\s*['"]vscode['"]\s*\)|from\s+['"]vscode['"]/);
-            expect(activityBarrelSrc).not.toMatch(/require\s*\(\s*['"]vscode['"]\s*\)|from\s+['"]vscode['"]/);
-
-            // Dead code removed
-            expect(discoverySrc).not.toContain('portFromAddressToken');
-
-            // ActivityTracker accepts constructor config & runtime updateConfig without vscode
+    describe('ActivityTracker configuration', () => {
+        it('uses current settings after a configuration change and after restoring saved activity', () => {
             const tracker = new ActivityTracker({ maxRecentSteps: 25, maxArchives: 5 });
             expect(tracker.getConfig()).toEqual({ maxRecentSteps: 25, maxArchives: 5 });
             tracker.updateConfig({ maxRecentSteps: 40, maxArchives: 8 });
@@ -1466,7 +1129,7 @@ describe('[p2b-ide-shared-wiring]', () => {
 
             // 1. Overflow scenario (573,440 / 512,000 = 112%)
             const overflowUsage: ContextUsage = {
-                cascadeId: 'c-overflow',
+                ...makeUsage(makeTrajectory('c-overflow')),
                 title: 'Overflow Chat',
                 model: 'MODEL_PLACEHOLDER_M532',
                 modelDisplayName: 'Gemini 4 Neon (High)',
@@ -1684,7 +1347,7 @@ describe('[p2b-ide-shared-wiring]', () => {
             };
             await setLanguageToState('zh', memBucket);
             const tr: TrajectorySummary = {
-                cascadeId: 'cascade-v2-shell',
+                ...makeTrajectory('cascade-v2-shell'),
                 trajectoryId: 'traj-v2-shell',
                 summary: 'V2 Shell Session',
                 stepCount: 8,
@@ -1694,9 +1357,8 @@ describe('[p2b-ide-shared-wiring]', () => {
                 workspaceUris: ['file:///workspace/v2'],
             };
             const usage: ContextUsage = {
-                cascadeId: tr.cascadeId,
+                ...makeUsage(tr),
                 trajectoryId: tr.trajectoryId,
-                title: tr.summary,
                 model: 'MODEL_PLACEHOLDER_M535',
                 modelDisplayName: 'Gemini 4 Neon',
                 contextUsed: 180_000,
@@ -1934,8 +1596,9 @@ describe('[p2b-ide-shared-wiring]', () => {
                 const bundle = buildStatusBarHoverSvgs(
                     {
                         usedTokens: 215_000,
-                        compactionLimitTokens: 512_000,
-                        nativeLimitTokens: 1_000_000,
+                        limitTokens: 512_000,
+                        compactionLimit: 512_000,
+                        nativeLimit: 1_000_000,
                         basis: 'compaction',
                         partitions: {
                             chat: 41_000,
@@ -1967,14 +1630,12 @@ describe('[p2b-ide-shared-wiring]', () => {
                 {
                     id: 'ctx',
                     priority: 0,
-                    required: true,
                     lines: [`![Context](data:image/svg+xml;base64,${hugeB64})`],
                     compactLines: ['Context: ▰▰▰▰▱▱▱▱ 42%'],
                 },
                 {
                     id: 'footer',
                     priority: 0,
-                    required: true,
                     pinBottom: true,
                     lines: [footerLink],
                 },

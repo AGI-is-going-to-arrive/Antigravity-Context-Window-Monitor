@@ -28,6 +28,7 @@ import {
 } from '../gm/types';
 import { parseErrorCode } from '../gm/summary';
 import { canonicalWorkspaceRoots, workspaceKeyForRoots, workspaceMap, type WorkspaceIndexEntry } from '../monitor-store';
+import { mapRollingPoolOwner, rollingPoolName } from '../quota-runway';
 import { canonical, object, storageError, type JsonMap } from './sharded-json-store';
 import {
     CONVERSATIONS_INDEX_PAGE_SIZE,
@@ -221,10 +222,6 @@ export function registerLiveAccountEmail(email: string | null | undefined): void
 function registerCandidateEmailToken(raw: string): void {
     if (!raw.includes('@')) { return; }
     const trimmed = raw.trim();
-    if (PLAUSIBLE_EMAIL_RE.test(trimmed)) {
-        registerLiveAccountEmail(trimmed);
-        return;
-    }
     const pipe = trimmed.indexOf('|');
     if (pipe > 0) {
         const prefix = trimmed.slice(0, pipe).trim();
@@ -232,6 +229,10 @@ function registerCandidateEmailToken(raw: string): void {
             registerLiveAccountEmail(prefix);
             return;
         }
+    }
+    if (PLAUSIBLE_EMAIL_RE.test(trimmed)) {
+        registerLiveAccountEmail(trimmed);
+        return;
     }
     const colon = trimmed.indexOf(':');
     if (colon > 0) {
@@ -647,6 +648,10 @@ function transformQuotaField(field: string, value: unknown, mapOwner: (owner: st
         if (rw.version !== 1) { return projectionFailure(); }
         return {
             ...rw,
+            ...(rw.pools ? { pools: Object.fromEntries(Object.entries(record(rw.pools)).map(([key, item]) => {
+                const mapped = mapRollingPoolOwner(key, mapOwner);
+                return [mapped, mapped === key ? item : { ...record(item), poolKey: rollingPoolName(mapped) }];
+            })) } : {}),
             ...(rw.weeklyBuckets ? { weeklyBuckets: transformWeeklyBuckets(rw.weeklyBuckets, mapOwner) } : {}),
         };
     }
@@ -1146,6 +1151,88 @@ function extractTopologyFromSnapshots(workspaces: ProjectionRecord, v2Workspaces
 
 type ConversationShardBuilder = { rawCascadeId: string; variants: ProjectionRecord[]; calls: ProjectionRecord[] };
 
+const CONTROL_BYTE_LIMIT = 1_500_000;
+const workspaceSnapshotsKey = (id: string) => logical(`workspace-snapshots/${id}`);
+
+// The per-workspace snapshot cap does not bound the sum across workspaces.
+// Keep small controls unchanged. Large controls can include both a legacy
+// workspace and its bound copy, so store identical maps only once.
+function partitionSnapshots(buckets: ProjectionRecord, shards: ProjectionRecord): ProjectionRecord {
+    const refs: ProjectionRecord = {};
+    for (const [workspace, bucket] of Object.entries(buckets)) {
+        const monitor = record(bucket).monitorSnapshotState;
+        if (!object(monitor) || !object(monitor.snapshots) || !Object.keys(monitor.snapshots).length) { continue; }
+        const id = sha256Hex(JSON.stringify(monitor.snapshots));
+        shards[workspaceSnapshotsKey(id)] = monitor.snapshots;
+        refs[workspace] = id;
+        monitor.snapshots = {};
+    }
+    return refs;
+}
+
+function restoreSnapshots(
+    meta: ProjectionRecord,
+    workspaces: ProjectionRecord,
+    loadShard: (key: string) => unknown,
+): void {
+    if (meta.snapshotRefs === undefined) { return; }
+    const refs = record(meta.snapshotRefs);
+    const loaded = new Map<string, ProjectionRecord>();
+    for (const [buckets, bindings] of [[workspaces, record(refs.legacy)], [record(meta.v2Workspaces), record(refs.bound)]]) {
+        for (const [workspace, id] of Object.entries(bindings)) {
+            if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) || !Object.hasOwn(buckets, workspace)) {
+                return projectionFailure();
+            }
+            const monitor = record(record(buckets[workspace]).monitorSnapshotState);
+            if (Object.keys(record(monitor.snapshots)).length) { return projectionFailure(); }
+            let snapshots = loaded.get(id);
+            if (!snapshots) {
+                snapshots = record(loadShard(workspaceSnapshotsKey(id)));
+                if (sha256Hex(JSON.stringify(snapshots)) !== id) { return projectionFailure(); }
+                loaded.set(id, snapshots);
+            }
+            monitor.snapshots = snapshots;
+        }
+    }
+}
+
+// Keep quota observations small even when a single series has thousands of
+// retained calls. Split only the already anonymized projection. The rollback
+// and runtime continue to contain complete cycles.
+const quotaDetailFields = ['ledgerEntries', 'seenCallIds', 'compactedCallIds', 'compactedCallMeta'];
+function quotaDetails(cap: unknown, shards: ProjectionRecord, load?: (key: string) => unknown): void {
+    if (!object(cap)) { return; }
+    for (const field of ['activeCycles', 'settledCycles']) {
+        const entries = record(cap[field] ?? {});
+        const active = field === 'activeCycles';
+        for (const [series, value] of Object.entries(entries)) {
+            const split = object(value) && Object.hasOwn(value, 'quotaDetailsShard');
+            if (load ? !split : Buffer.byteLength(JSON.stringify(value)) < 64 * 1024) { continue; }
+            const key = logical('quota-details/' + sha256Hex(JSON.stringify([field, series])));
+            if (!load) {
+                if (split) { return projectionFailure(); }
+                const head = active ? record(value) : {};
+                shards[key] = active ? selected(head, quotaDetailFields) : list(value);
+                head.quotaDetailsShard = true;
+                entries[series] = head;
+            } else {
+                const head = record(value);
+                if (take(head, 'quotaDetailsShard') !== true) { return projectionFailure(); }
+                const details = load(key);
+                if (active) {
+                    for (const name of Object.keys(record(details))) {
+                        if (!quotaDetailFields.includes(name) || Object.hasOwn(head, name)) { return projectionFailure(); }
+                    }
+                    Object.assign(head, details);
+                } else {
+                    if (Object.keys(head).length) { return projectionFailure(); }
+                    entries[series] = list(details);
+                }
+            }
+        }
+    }
+}
+
 export interface CanonicalTelemetryTotals {
     totalConversations: number;
     totalCalls: number;
@@ -1226,10 +1313,10 @@ export function projectV1State(
     // Build sanitized v1-readable rollback (ZERO raw text, ZERO plaintext emails!)
     const rollbackMeta: ProjectionRecord = {};
     if (hasExplicitWorkspaceBindings) {
-        rollbackMeta.workspaceIndex = structuredClone(boundWorkspaceIndex);
-        rollbackMeta.v2Workspaces = structuredClone(scrubbedBoundV2Workspaces);
+        rollbackMeta.workspaceIndex = boundWorkspaceIndex;
+        rollbackMeta.v2Workspaces = scrubbedBoundV2Workspaces;
         if (existingMeta.prunedWorkspaceTombstones !== undefined) {
-            rollbackMeta.prunedWorkspaceTombstones = structuredClone(existingMeta.prunedWorkspaceTombstones);
+            rollbackMeta.prunedWorkspaceTombstones = existingMeta.prunedWorkspaceTombstones;
         }
     }
     const rollback: ProjectionRecord = wire({
@@ -1242,9 +1329,11 @@ export function projectV1State(
     });
 
     // Partition rollback into <= 1.5 MB control plane + telemetry-v2 shards
-    const control = wire(rollback);
+    // wire() above has already validated and detached the full rollback
+    // payload. Partition one private copy, including the bound workspaces.
+    const control = structuredClone(rollback);
     const global = record(control.global);
-    delete global.v2StorageMeta;
+    const bound = workspaceMap(take(global, 'v2StorageMeta')).v2Workspaces;
     const shards: ProjectionRecord = {};
     const conversations = new Map<string, ConversationShardBuilder>();
 
@@ -1286,7 +1375,7 @@ export function projectV1State(
 
     // 1. Project explicit bound v2Workspaces first (higher precedence than legacy workspaces)
     for (const [wsKey, entry] of Object.entries(boundWorkspaceIndex)) {
-        const boundBucket = wire(scrubbedBoundV2Workspaces[wsKey]);
+        const boundBucket = bound[wsKey];
         const mon = boundBucket.monitorSnapshotState;
         if (mon && typeof mon === 'object') {
             const dto = record(mon);
@@ -1381,7 +1470,9 @@ export function projectV1State(
         ...selected(global, ['dailyLedgerState', 'dailyLedger']),
         ...daily,
     };
-    shards[logical('quota-history')] = selected(global, QUOTA_SHARD_FIELDS);
+    const quota = selected(global, QUOTA_SHARD_FIELDS);
+    quotaDetails(quota.quotaCapState, shards);
+    shards[logical('quota-history')] = quota;
     shards[logical('topology-edges')] = extractTopologyFromSnapshots(
         record(control.workspaces),
         v2WorkspacesControl,
@@ -1400,8 +1491,14 @@ export function projectV1State(
         projectionDigest: sha256Hex(canonical(rollback)),
     };
 
-    if (Buffer.byteLength(JSON.stringify(control)) > 1_500_000) {
-        return projectionFailure();
+    // Leave room for the generation and writer fence added at publication.
+    if (Buffer.byteLength(JSON.stringify(control)) > CONTROL_BYTE_LIMIT - 128) {
+        const legacy = partitionSnapshots(record(control.workspaces), shards);
+        const bound = partitionSnapshots(v2WorkspacesControl, shards);
+        if (Object.keys(legacy).length || Object.keys(bound).length) {
+            record(global.v2StorageMeta).snapshotRefs = { legacy, bound };
+        }
+        if (Buffer.byteLength(JSON.stringify(control)) > CONTROL_BYTE_LIMIT) { return projectionFailure(); }
     }
 
     const totals = computeCanonicalTotalsFromShards(shards);
@@ -1423,6 +1520,7 @@ export function restoreV1Projection(
         if (!remaining.delete(key)) { return projectionFailure(); }
         return structuredClone(shards[key]);
     };
+    restoreSnapshots(meta, record(result.workspaces), loadShard);
 
     const pages = count(meta.pages);
     const months = list(meta.months ?? []);
@@ -1541,6 +1639,7 @@ export function restoreV1Projection(
     }
 
     const quotaRaw = record(loadShard(logical('quota-history')));
+    quotaDetails(quotaRaw.quotaCapState, shards, loadShard);
     const quotaRestored: ProjectionRecord = {};
     for (const [qField, qVal] of Object.entries(quotaRaw)) {
         quotaRestored[qField] = transformQuotaField(qField, qVal, resolveOwner);

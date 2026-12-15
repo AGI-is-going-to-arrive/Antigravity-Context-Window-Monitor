@@ -1,4 +1,5 @@
 // Consolidated Domain Suite: DurableState Unit Logic & Legacy Migration Idempotency (real multi-process & SQLite in tests/integration/)
+import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -129,6 +130,72 @@ describe('[durable-state-unit]', () => {
             }
         });
 
+        it('locks the manifest and control around just the changed or removed shards in rank order', async () => {
+            const writer = createFastDurableState(statePath());
+            const snapshot = {
+                version: 1, snapshots: {},
+                gmConversations: Object.fromEntries(['a', 'b'].map(cascadeId => [
+                    cascadeId, { cascadeId, calls: [], checkpointSummaries: [], totalSteps: 1 },
+                ])),
+            };
+            const save = () => writer.updateWorkspaceWithReceipt('file:///project', 'monitorSnapshotState', snapshot);
+            expect((await save()).committed).toBe(true);
+            const opens = vi.spyOn(fs.promises, 'open');
+            const locks = () => {
+                const names = opens.mock.calls.map(([file]) => path.basename(String(file)))
+                    .filter(name => name.includes('.lock.init.')).map(name => name.split('.init.')[0]);
+                opens.mockClear();
+                return names;
+            };
+            const control = ['manifest.lock', 'state-v1.json.lock'];
+            const a = encodeShardId('a') + '.lock';
+            expect((await writer.updateGlobalWithReceipt('languagePreference', 'zh')).committed).toBe(true);
+            expect(locks()).toEqual(control);
+            snapshot.gmConversations.a.totalSteps++;
+            expect((await save()).committed).toBe(true);
+            expect(locks()).toEqual([control[0], a, control[1]]);
+            delete snapshot.gmConversations.a;
+            expect((await save()).committed).toBe(true);
+            expect(locks()).toEqual([control[0], 'conversations-index.lock', a, 'gm-accounting.lock', control[1]]);
+            expect(loadGeneration(statePath('telemetry-v2'))?.manifest.totals.totalConversations).toBe(1);
+            writer.dispose();
+        });
+
+        it.each(['source before lock', 'source after lock', 'lost manifest', 'damaged shard'])(
+            'does not publish a reused shard after %s', async fault => {
+                const file = statePath(), root = statePath('telemetry-v2');
+                const writer = createFastDurableState(file, { maxRetryAttempts: 0 });
+                expect((await writer.updateGlobalWithReceipt('languagePreference', 'en')).committed).toBe(true);
+                const shard = path.join(root, loadGeneration(root)!.manifest.shardPaths['telemetry-v2/quota-history.json']);
+                const lock = path.join(root, 'manifest.lock');
+                const original = fs.readFileSync(file, 'utf8');
+                const peer = JSON.stringify({ version: 1, global: { languagePreference: 'both' }, workspaces: {} });
+                const swap = () => {
+                    fs.writeFileSync(file + '.replacement', peer);
+                    fs.renameSync(file + '.replacement', file);
+                };
+                const open = fs.promises.open;
+                vi.spyOn(console, 'warn').mockImplementation(() => {});
+                vi.spyOn(fs.promises, 'open').mockImplementation(async (name, flags, mode) => {
+                    if (String(name).startsWith(file + '.lock.init.')) {
+                        if (fault === 'source before lock') { swap(); }
+                        if (fault === 'lost manifest') { fs.writeFileSync(lock, 'replacement'); }
+                        if (fault === 'damaged shard') { fs.writeFileSync(shard, 'corrupt'); }
+                    }
+                    if (fault === 'source after lock' && String(name).startsWith(path.join(root, 'manifest.g2.json.tmp.'))) {
+                        swap();
+                    }
+                    return open(name, flags, mode);
+                });
+                const result = await writer.updateGlobalWithReceipt('languagePreference', 'zh');
+                expect(result).toMatchObject({ committed: false, errorCode: fault === 'damaged shard' ? 'ESTORAGEUNAVAILABLE' : 'ELOCKLOST' });
+                expect(fs.readFileSync(file, 'utf8')).toBe(fault.startsWith('source') ? peer : original);
+                expect(fs.existsSync(path.join(root, 'receipts-a/2.json'))).toBe(false);
+                if (fault === 'lost manifest') { expect(fs.readFileSync(lock, 'utf8')).toBe('replacement'); }
+                writer.dispose();
+            },
+        );
+
         it.each(['', '{truncated', '{"version":2}', '{"version":1,"global":[]}', '{"version":1,"workspaces":{"project":null}}'])(
             'preserves unreadable historical state bytes and retries local edits after repair (%j)', async original => {
                 const file = statePath();
@@ -240,6 +307,46 @@ describe('[durable-state-unit]', () => {
             expect(fs.readdirSync(tempDir, {recursive: true}).map(String).filter(name => name.includes('.tmp.'))).toEqual([]);
             state.dispose();
             await expect(pendingPermanent).resolves.toMatchObject({ committed: false, status: 'failed' });
+        });
+
+        it('publishes the acknowledged revision even when the same fields change during flush', async () => {
+            const state = createFastDurableState(statePath());
+            const bind = (store: DurableState) => store.bindWorkspace([tempDir], { windowId: 'test', workspaceGeneration: 1 });
+            const workspace = bind(state);
+            const save = (value: string) => Promise.all([
+                state.updateGlobalWithReceipt('cachedPlanName', value),
+                workspace.updateWithReceipt('lastKnownModel', value),
+            ]);
+            const read = () => {
+                const reader = createFastDurableState(statePath());
+                try { return [reader.globalBucket().get('cachedPlanName', ''), bind(reader).get('lastKnownModel', '')]; }
+                finally { reader.dispose(); }
+            };
+            const first = save('first');
+            const flush = state.flush();
+            const next = save('next');
+            const acknowledged = await first;
+            const observed = read();
+            await Promise.all([flush, next]);
+            state.dispose();
+            expect(acknowledged.every(receipt => receipt.committed)).toBe(true);
+            expect(observed).toEqual(['first', 'first']);
+            expect(read()).toEqual(['next', 'next']);
+        });
+
+        it('settles a queued correction after the in-flight revision fails permanently', async () => {
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+            const writer = createFastDurableState(statePath(), { maxRetryAttempts: 0 });
+            const save = (version: number) => writer.updateGlobalWithReceipt('dailyStoreState', { version, records: {} });
+            const rejected = save(2);
+            const first = writer.flush();
+            const corrected = save(1);
+            const second = writer.flush();
+            expect(await rejected).toMatchObject({ committed: false, errorCode: 'EUNSAFEPROJECTION' });
+            expect((await first).committed).toBe(false);
+            expect((await second).committed).toBe(true);
+            expect(await corrected).toMatchObject({ committed: true, revision: 2 });
+            writer.dispose();
         });
 
         it('preserves non-dirty keys when two instances (App + IDE) update distinct keys concurrently', async () => {
@@ -637,19 +744,10 @@ describe('[legacy-migration-unit]', () => {
         });
 
         it('extracts legacy state.vscdb ItemTable data read-only via ephemeral scratch copy without mutating source', async () => {
-            let DatabaseSyncCtor: (new (p: string) => { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): unknown }; close(): void }) | null = null;
-            try {
-                // eslint-disable-next-line @typescript-eslint/no-require-imports
-                DatabaseSyncCtor = (require('node:sqlite') as { DatabaseSync: typeof DatabaseSyncCtor }).DatabaseSync;
-            } catch {
-                DatabaseSyncCtor = null;
-            }
-            if (!DatabaseSyncCtor) { return; }
-
             const dir = makeTempDir();
             const scratchHost = makeTempDir();
             const dbPath = path.join(dir, 'state.vscdb');
-            const db = new DatabaseSyncCtor(dbPath);
+            const db = new DatabaseSync(dbPath);
             db.exec('PRAGMA journal_mode = DELETE; CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);');
             db.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
                 'AGI-is-going-to-arrive.antigravity-context-monitor',

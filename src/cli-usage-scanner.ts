@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { StringDecoder } from 'string_decoder';
-import { readSqliteRows, type ReadSqliteOptions, type SqliteReader } from './core/sqlite-readonly';
+import { readSqliteRows, sqliteSourceSignature, type ReadSqliteOptions, type SqliteReader } from './core/sqlite-readonly';
 import { normalizeModelDisplayName } from './models';
 import {
     costFromTokens,
@@ -264,7 +264,8 @@ export interface CliScanOptions {
     maxFiles?: number;
     /** Ignore files older than N days by effective mtime (WAL-aware for .db) when > 0 (default: 400). */
     maxAgeDays?: number;
-    /** Maximum bytes to read from a single DB (including WAL) or JSON/JSONL file (default: 16 MiB). */
+    /** Explicit limit per file, including SQLite sidecars. Defaults to 16 MiB for copies and JSON,
+     *  or the scan's remaining byte budget (up to 64 MiB) for directly queried live WAL databases. */
     maxFileBytes?: number;
     /** Maximum total bytes read across all files in a single scan (default: 64 MiB). */
     maxTotalBytes?: number;
@@ -810,6 +811,7 @@ const JSONL_CHUNK_BYTES = 64 * 1024;
 interface ScanBudgetState {
     readonly maxFiles: number;
     readonly maxFileBytes: number;
+    readonly maxSqliteBytes: number;
     readonly maxTotalBytes: number;
     readonly maxRowsPerFile: number;
     readonly maxRowsTotal: number;
@@ -822,6 +824,7 @@ interface ScanBudgetState {
     sqliteCalls: number;
     sqliteRead: boolean;
     sqliteDegraded: boolean;
+    skippedDbReason?: string;
     jsonCalls: number;
     budgetExceeded: boolean;
     budgetReason?: string;
@@ -834,6 +837,7 @@ function createScanBudgetState(options: CliScanOptions, maxFiles: number): ScanB
     return {
         maxFiles,
         maxFileBytes: posInt(options.maxFileBytes, DEFAULT_MAX_FILE_BYTES),
+        maxSqliteBytes: posInt(options.maxFileBytes, DEFAULT_MAX_TOTAL_BYTES),
         maxTotalBytes: posInt(options.maxTotalBytes, DEFAULT_MAX_TOTAL_BYTES),
         maxRowsPerFile: posInt(options.maxRowsPerFile, DEFAULT_MAX_ROWS_PER_FILE),
         maxRowsTotal: posInt(options.maxRowsTotal, DEFAULT_MAX_ROWS_TOTAL),
@@ -870,6 +874,8 @@ interface FileParseOutcome {
     calls: CliParsedCall[];
     /** True ONLY when the file was read completely without error or budget truncation. */
     cacheable: boolean;
+    /** Remember only deterministic rejections, never partial rows or a transient failure. */
+    rejection?: 'invalid_data' | 'row_limit';
     status: 'ok' | 'busy' | 'unavailable' | 'unsupported' | 'budget_exceeded' | 'error' | 'degraded_fallback';
     reason?: string;
 }
@@ -1144,7 +1150,7 @@ async function parseJsonlFileBoundedAsync(
 function readStepTimestampsBounded(
     db: SqliteReader,
     budget: ScanBudgetState,
-): Map<number, number> {
+): Map<number, number> | null {
     const stepTimestamps = new Map<number, number>();
     try {
         const pageSize = budget.sqlitePageSize;
@@ -1158,12 +1164,11 @@ function readStepTimestampsBounded(
             const sRows = stmt.all(lastIdx, pageSize);
             if (!sRows || sRows.length === 0) { break; }
             let maxIdx = lastIdx;
-            let hitRowBudget = false;
             for (const sr of sRows) {
-                if (stepRowsRead >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
+                if (stepRowsRead >= budget.maxRowsPerFile) { return null; }
+                if (budget.rowsProcessed >= budget.maxRowsTotal) {
                     markBudgetExceeded(budget, 'SQLite steps row budget exceeded');
-                    hitRowBudget = true;
-                    break;
+                    return stepTimestamps;
                 }
                 stepRowsRead++;
                 budget.rowsProcessed++;
@@ -1177,7 +1182,7 @@ function readStepTimestampsBounded(
                     }
                 }
             }
-            if (hitRowBudget || sRows.length < pageSize || maxIdx <= lastIdx) { break; }
+            if (sRows.length < pageSize || maxIdx <= lastIdx) { break; }
             lastIdx = maxIdx;
         }
     } catch (error) {
@@ -1186,14 +1191,25 @@ function readStepTimestampsBounded(
     return stepTimestamps;
 }
 
+function rejectSqliteFile(budget: ScanBudgetState, reason: 'invalid_data' | 'row_limit', sealed = true): FileParseOutcome {
+    budget.sqliteDegraded = true;
+    const over = reason === 'row_limit';
+    const detail = over ? 'SQLite row budget exceeded' : 'Invalid SQLite data or unsupported schema';
+    if (over) { budget.skippedDbReason ??= detail; }
+    return { status: over ? 'budget_exceeded' : 'degraded_fallback', reason: detail,
+        calls: [], cacheable: false, ...(sealed ? { rejection: reason } : {}) };
+}
+
 function parseSqliteCalls(
     dbPath: string,
     sessionId: string,
     budget: ScanBudgetState,
     sqliteOpts?: Pick<ReadSqliteOptions, 'appSupportDir' | 'sqliteOpen'>,
 ): FileParseOutcome {
+    let snapshotCharged = false;
+    let rejected: FileParseOutcome['rejection'];
     const result = readSqliteRows(dbPath, (db, bytes) => {
-        budget.bytesRead += bytes;
+        if (!snapshotCharged) { budget.bytesRead += bytes; }
         const stmt = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC LIMIT ?');
         const calls: CliParsedCall[] = [];
         let lastIdx = -1;
@@ -1202,12 +1218,14 @@ function parseSqliteCalls(
         while (!checkElapsedBudget(budget)) {
             const rows = stmt.all(lastIdx, budget.sqlitePageSize);
             for (const row of rows) {
-                if (fileRows >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
+                if (fileRows >= budget.maxRowsPerFile) { rejected = 'row_limit'; return []; }
+                if (budget.rowsProcessed >= budget.maxRowsTotal) {
                     markBudgetExceeded(budget, 'SQLite row budget exceeded');
                     return [];
                 }
                 if (typeof row.idx !== 'number' || !Number.isSafeInteger(row.idx) || row.idx <= lastIdx) {
-                    throw new Error('Invalid metadata cursor');
+                    rejected = 'invalid_data';
+                    return [];
                 }
                 fileRows++;
                 budget.rowsProcessed++;
@@ -1215,7 +1233,9 @@ function parseSqliteCalls(
                 if (!(row.data instanceof Uint8Array) || !row.data.length) { continue; }
                 let parsed = decodeCliGenMetadataBlob(row.data, sessionId, lastIdx, 0);
                 if (!parsed) {
-                    stepTimestamps ??= readStepTimestampsBounded(db, budget);
+                    const timestamps = stepTimestamps ?? readStepTimestampsBounded(db, budget);
+                    if (!timestamps) { rejected = 'row_limit'; return []; }
+                    stepTimestamps = timestamps;
                     if (budget.budgetExceeded) { return []; }
                     parsed = decodeCliGenMetadataBlob(row.data, sessionId, lastIdx, 0, stepTimestamps);
                 }
@@ -1227,14 +1247,18 @@ function parseSqliteCalls(
     }, {
         appSupportDir: sqliteOpts?.appSupportDir,
         sqliteOpen: sqliteOpts?.sqliteOpen,
-        maxBytes: Math.min(budget.maxFileBytes, budget.maxTotalBytes - budget.bytesRead),
+        maxBytes: Math.min(budget.maxSqliteBytes, budget.maxTotalBytes - budget.bytesRead),
+        maxSnapshotBytes: budget.maxFileBytes,
+        onSnapshotBytes(bytes) { snapshotCharged = true; budget.bytesRead += bytes; },
     });
     if (result.sqliteLineageStatus === 'degraded_fallback') {
         if (result.reason === 'byte_budget') {
             budget.sqliteDegraded = true;
-            markBudgetExceeded(budget, 'SQLite byte budget exceeded');
-            return { status: 'budget_exceeded', reason: budget.budgetReason, calls: [], cacheable: false };
+            // An excluded DB consumes no read budget. Continue to smaller files and JSON evidence.
+            budget.skippedDbReason ??= 'SQLite byte budget exceeded';
+            return { status: 'budget_exceeded', reason: 'SQLite byte budget exceeded', calls: [], cacheable: false };
         }
+        if (result.reason === 'invalid_data') { return rejectSqliteFile(budget, result.reason); }
         if (result.reason === 'unsupported') {
             return { status: 'unsupported', reason: 'node:sqlite unavailable in current Node runtime', calls: [], cacheable: false };
         }
@@ -1244,6 +1268,7 @@ function parseSqliteCalls(
         budget.sqliteDegraded = true;
         return { status: 'degraded_fallback', reason: result.reason, calls: [], cacheable: false };
     }
+    if (rejected) { return rejectSqliteFile(budget, rejected, result.sqliteLineageStatus === 'tier2_sealed_backup'); }
     if (budget.budgetExceeded) {
         budget.sqliteDegraded = true;
         return { status: 'budget_exceeded', reason: budget.budgetReason, calls: [], cacheable: false };
@@ -1279,6 +1304,7 @@ export function resolveDefaultCliDataDir(
 interface FileCacheEntry {
     signature: string;
     calls: CliParsedCall[];
+    rejection?: FileParseOutcome['rejection'];
 }
 
 const DEFAULT_CACHE_LIMIT = 1500;
@@ -1302,12 +1328,12 @@ async function safeStatAsync(filePath: string): Promise<fs.Stats | null> {
     }
 }
 
-function buildFileSignatureFromStats(stat: fs.Stats, walStat: fs.Stats | null): string {
-    let sig = `${Math.floor(stat.mtimeMs)}:${stat.size}`;
-    if (walStat && walStat.isFile() && walStat.size > 0) {
-        sig += `|wal:${Math.floor(walStat.mtimeMs)}:${walStat.size}`;
-    }
-    return sig;
+function fileSignature(filePath: string, stat: fs.Stats, kind: 'db' | 'jsonl', options: CliScanOptions): string | null {
+    if (kind === 'db' && options.sqliteOpen !== undefined) { return null; }
+    const source = kind === 'db' ? sqliteSourceSignature(filePath)
+        : [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+    // A previous parse must not bypass newly requested byte or row limits.
+    return source && [source, options.maxFileBytes, options.maxTotalBytes, options.maxRowsPerFile, options.maxRowsTotal].join('|');
 }
 
 function getEffectiveFileMtimeMs(stat: fs.Stats, walStat: fs.Stats | null): number {
@@ -1527,7 +1553,7 @@ export class CliUsageScanner {
 
         const hasMatch = this.#lastScanResult !== null && this.#lastScanKey === key;
         const isFresh = hasMatch && (nowMs - this.#lastScanAtMs) <= maxAgeMs;
-        if (!isFresh && triggerRefresh && !this.#scanInFlight.has(key)) {
+        if (!isFresh && triggerRefresh) {
             void this.scanAsync(options).catch(() => {});
         }
         return hasMatch ? this.#lastScanResult : null;
@@ -1539,17 +1565,20 @@ export class CliUsageScanner {
      */
     async scanAsync(options: CliScanOptions = {}): Promise<CliScanResult> {
         const cacheKey = this.#buildScanCacheKey(options);
-        const inFlight = this.#scanInFlight.get(cacheKey);
+        // Distinct scan limits share the last complete result for fallback, never an active run.
+        const runKey = JSON.stringify([cacheKey, options.maxFiles, options.maxFileBytes, options.maxTotalBytes,
+            options.maxRowsPerFile, options.maxRowsTotal, options.maxElapsedMs, options.sqlitePageSize]);
+        const inFlight = this.#scanInFlight.get(runKey);
         if (inFlight) {
             return await inFlight;
         }
 
         const runPromise = this.#scanAsyncImpl(options, cacheKey).finally(() => {
-            if (this.#scanInFlight.get(cacheKey) === runPromise) {
-                this.#scanInFlight.delete(cacheKey);
+            if (this.#scanInFlight.get(runKey) === runPromise) {
+                this.#scanInFlight.delete(runKey);
             }
         });
-        this.#scanInFlight.set(cacheKey, runPromise);
+        this.#scanInFlight.set(runKey, runPromise);
         return await runPromise;
     }
 
@@ -1575,6 +1604,7 @@ export class CliUsageScanner {
     ): CliScanResult {
         const elapsedMs = Math.max(0, budget.monoNow() - budget.startMonoMs);
         const freshDays = aggregateCliCallsByDay(allCalls, customPricing);
+        if (budget.skippedDbReason) { markBudgetExceeded(budget, budget.skippedDbReason); }
 
         const isDegraded = budget.sqliteDegraded || budget.budgetExceeded
             || counters.busyCount > 0
@@ -1615,7 +1645,10 @@ export class CliUsageScanner {
         let days = freshDays;
         let preservedLastComplete = false;
         if (!isDegraded) {
-            this.#lastCompleteDaysByKey.set(cacheKey, cloneDailyUsageRecords(freshDays));
+            // A confirmed empty directory invalidates older totals, but must
+            // not hide later JSON evidence while a large DB is over budget.
+            if (freshDays.length) { this.#lastCompleteDaysByKey.set(cacheKey, cloneDailyUsageRecords(freshDays)); }
+            else { this.#lastCompleteDaysByKey.delete(cacheKey); }
         } else {
             const prevComplete = this.#lastCompleteDaysByKey.get(cacheKey);
             if (prevComplete) {
@@ -1634,7 +1667,7 @@ export class CliUsageScanner {
             sqliteCalls: budget.sqliteCalls,
             evidenceSources: [
                 ...(budget.sqliteCalls ? ['sqlite' as const] : []),
-                ...(budget.jsonCalls || (preservedLastComplete && days.length && !budget.sqliteCalls) ? ['json' as const] : []),
+                ...(budget.jsonCalls ? ['json' as const] : []),
             ],
             status,
             preservedLastComplete,
@@ -1661,7 +1694,7 @@ export class CliUsageScanner {
         const previous = this.#lastCompleteDaysByKey.get(cacheKey);
         const unavailableRes: CliScanResult = {
             available: false,
-            sqliteLineageStatus: 'not_read', sqliteCalls: 0, evidenceSources: previous?.length ? ['json'] : [],
+            sqliteLineageStatus: 'not_read', sqliteCalls: 0, evidenceSources: [],
             status: 'unavailable',
             preservedLastComplete: previous !== undefined,
             budgetExceeded: false,
@@ -1717,7 +1750,9 @@ export class CliUsageScanner {
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
             if (outcome.status === 'ok') { return; }
             if (!counters.firstReason && outcome.reason) { counters.firstReason = outcome.reason; }
-            if (outcome.status === 'busy') {
+            if (outcome.rejection || outcome.status === 'degraded_fallback') {
+                counters.errorsSkipped++;
+            } else if (outcome.status === 'busy') {
                 counters.busyCount++;
                 counters.errorsSkipped++;
             } else if (outcome.status === 'unsupported') {
@@ -1754,14 +1789,16 @@ export class CliUsageScanner {
             if (minMtimeMs > 0 && effectiveMtimeMs < minMtimeMs) { return []; }
 
             counters.filesScanned++;
-            const signature = buildFileSignatureFromStats(stat, walStat);
-            if (!(kind === 'db' && options.sqliteOpen !== undefined)) {
+            const signature = fileSignature(filePath, stat, kind, options);
+            if (signature !== null) {
                 const cached = this._cache.get(filePath);
                 if (cached && cached.signature === signature) {
                     this._cache.delete(filePath);
                     this._cache.set(filePath, cached);
                     counters.cacheHits++;
-                    if (kind === 'db') {
+                    if (cached.rejection) {
+                        recordOutcomeStatus(rejectSqliteFile(budget, cached.rejection));
+                    } else if (kind === 'db') {
                         budget.sqliteRead = true;
                         budget.sqliteCalls += cached.calls.length;
                     }
@@ -1777,14 +1814,15 @@ export class CliUsageScanner {
                     sqliteOpen: options.sqliteOpen,
                 });
                 recordOutcomeStatus(outcome);
-                if (outcome.cacheable && options.sqliteOpen === undefined) {
-                    this.#setCache(filePath, { signature, calls: outcome.calls });
+                if ((outcome.cacheable || outcome.rejection) && signature !== null
+                    && signature === fileSignature(filePath, stat, kind, options)) {
+                    this.#setCache(filePath, { signature, calls: outcome.calls, rejection: outcome.rejection });
                 }
                 return outcome.calls;
             }
             const outcome = await parseJsonlFileBoundedAsync(filePath, stat, sessionId, 0, budget);
             recordOutcomeStatus(outcome);
-            if (outcome.cacheable) {
+            if (outcome.cacheable && signature !== null) {
                 this.#setCache(filePath, { signature, calls: outcome.calls });
             }
             return outcome.calls;
@@ -1930,7 +1968,9 @@ export class CliUsageScanner {
         const recordOutcomeStatus = (outcome: FileParseOutcome): void => {
             if (outcome.status === 'ok') { return; }
             if (!counters.firstReason && outcome.reason) { counters.firstReason = outcome.reason; }
-            if (outcome.status === 'busy') {
+            if (outcome.rejection || outcome.status === 'degraded_fallback') {
+                counters.errorsSkipped++;
+            } else if (outcome.status === 'busy') {
                 counters.busyCount++;
                 counters.errorsSkipped++;
             } else if (outcome.status === 'unsupported') {
@@ -1966,14 +2006,16 @@ export class CliUsageScanner {
             if (minMtimeMs > 0 && effectiveMtimeMs < minMtimeMs) { return []; }
 
             counters.filesScanned++;
-            const signature = buildFileSignatureFromStats(stat, walStat);
-            if (!(kind === 'db' && options.sqliteOpen !== undefined)) {
+            const signature = fileSignature(filePath, stat, kind, options);
+            if (signature !== null) {
                 const cached = this._cache.get(filePath);
                 if (cached && cached.signature === signature) {
                     this._cache.delete(filePath);
                     this._cache.set(filePath, cached);
                     counters.cacheHits++;
-                    if (kind === 'db') {
+                    if (cached.rejection) {
+                        recordOutcomeStatus(rejectSqliteFile(budget, cached.rejection));
+                    } else if (kind === 'db') {
                         budget.sqliteRead = true;
                         budget.sqliteCalls += cached.calls.length;
                     }
@@ -1988,14 +2030,15 @@ export class CliUsageScanner {
                     sqliteOpen: options.sqliteOpen,
                 });
                 recordOutcomeStatus(outcome);
-                if (outcome.cacheable && options.sqliteOpen === undefined) {
-                    this.#setCache(filePath, { signature, calls: outcome.calls });
+                if ((outcome.cacheable || outcome.rejection) && signature !== null
+                    && signature === fileSignature(filePath, stat, kind, options)) {
+                    this.#setCache(filePath, { signature, calls: outcome.calls, rejection: outcome.rejection });
                 }
                 return outcome.calls;
             }
             const outcome = parseJsonlFileBoundedSync(filePath, stat, sessionId, 0, budget);
             recordOutcomeStatus(outcome);
-            if (outcome.cacheable) {
+            if (outcome.cacheable && signature !== null) {
                 this.#setCache(filePath, { signature, calls: outcome.calls });
             }
             return outcome.calls;

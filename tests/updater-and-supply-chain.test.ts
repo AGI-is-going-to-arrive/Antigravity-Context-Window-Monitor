@@ -2,9 +2,9 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import * as zlib from 'zlib';
 import {
     buildTestZip,
+    type TestZipEntry,
     makeApprovedReleaseInfo as makeSharedApprovedReleaseInfo,
     makeTestPluginZip,
     seedTestInstalledPlugin,
@@ -23,33 +23,26 @@ import {
     checkForUpdates,
     compareSemver,
     computeSha256Hex,
-    crc32,
     DEFAULT_UPDATE_CHECK_THROTTLE_MS,
-    defaultHttpsTransport,
-    establishHttpConnectTunnel,
     EXPECTED_PLUGIN_NAME,
     extractZipSafe,
     fetchAllowedHttps,
     GITHUB_RELEASES_ATOM_URL,
     type HttpsRequestTransport,
     isGitHubRateLimitResponse,
-    isHostBypassedByNoProxy,
     isNewerVersion,
     parseReleasesAtomLatest,
     parseSemver,
     parseSha256Sums,
     resolveApprovedRelease,
     resolveExtractedPluginRoot,
-    resolveHttpsProxyUrl,
     summarizeReleaseNotes,
     validateExtractedPluginBundle,
     validateReleaseUrl,
     verifyBufferSha256,
 } from '../src/app/plugin-updater';
 import type { PluginReleaseInfo } from '../src/app/sidecar-types';
-import { execFileSync, spawn } from 'child_process';
-import * as http from 'http';
-import * as net from 'net';
+import { execFileSync } from 'child_process';
 import { ALLOWED_EXTERNAL_URL_HOSTS, validateExternalUrl } from '../src/core/external-url';
 import {
     acquirePluginUpdateLock,
@@ -61,123 +54,14 @@ import {
     validateApprovedReleaseAssetUrl,
     validateReleaseIdentity,
 } from '../src/core/release-security';
-import {
-    buildLinuxDesktopEntry,
-    buildLinuxLauncherScript,
-    buildMacOsInfoPlist,
-    buildMacOsLauncherScript,
-    buildWindowsExplorerRevealCommand,
-    clearWindowsLauncherCaches,
-    createCdpLauncher,
-    escapeFreedesktopExecArg,
-    extractAntigravityExeFromLnkFile,
-    getCachedWindowsDesktopDir,
-    inspectCdpLauncher,
-    isOwnedMacCdpBundle,
-    LINUX_APPIMAGE_PROCESS_RE,
-    LINUX_FLATPAK_APP_ID,
-    LINUX_FLATPAK_BOUNDARY_NOTE_EN,
-    LINUX_FLATPAK_BOUNDARY_NOTE_ZH,
-    MACOS_CDP_LAUNCHER_BUNDLE_ID,
-    readMacBundleIdentifier,
-    refreshWindowsDesktopDirCache,
-    removeCdpLauncher,
-    resolveCdpLauncherPaths,
-    resolveLinuxXdgDataHome,
-    resolveWindowsAntigravityExeAsync,
-    resolveWindowsDesktopDirAsync,
-    revealCdpLauncher,
-    revealCdpLauncherAsync,
-    sanitizeLinuxXdgDir,
-    type SpawnedLauncherProcessLike,
-    WINDOWS_DESKTOP_CACHE_TTL_MS,
-} from '../src/app/cdp-launcher';
+import { clearWindowsLauncherCaches } from '../src/app/cdp-launcher';
 import { buildPricingTabContent } from '../src/pricing-panel';
 import { PricingStore } from '../src/pricing-store';
 import { buildAboutTabContent } from '../src/webview-about-tab';
 import { buildProfileContent } from '../src/webview-profile-tab';
 import type { UserStatusInfo } from '../src/models';
-import { EventEmitter } from 'events';
-import * as https from 'https';
 
 describe('[app-plugin-updater]', () => {
-    interface TestZipEntry {
-        name: string;
-        data: Buffer | string;
-        method?: 0 | 8;
-        unixMode?: number;
-        flags?: number;
-        corruptCrc?: boolean;
-    }
-
-
-    /**
-     * Pure-Node test PKZIP builder supporting Stored (0), Deflate (8), custom Unix modes
-     * (e.g. symlink 0o120777), flags, and optional CRC corruption for adversarial tests.
-     */
-    function buildTestZip(entries: readonly TestZipEntry[]): Buffer {
-        const localParts: Buffer[] = [];
-        const centralParts: Buffer[] = [];
-        let offset = 0;
-
-        for (const entry of entries) {
-            const nameBuf = Buffer.from(entry.name, 'utf8');
-            const rawData = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
-            const method = entry.method ?? 8;
-            const payload = method === 8 ? zlib.deflateRawSync(rawData) : rawData;
-            const checksum = entry.corruptCrc ? ((crc32(rawData) ^ 0xdeadbeef) >>> 0) : crc32(rawData);
-            const flags = entry.flags ?? 0x0800;
-            const unixMode = (entry.unixMode ?? 0o100644) & 0xffff;
-            const externalAttrs = (unixMode << 16) >>> 0;
-
-            const local = Buffer.alloc(30);
-            local.writeUInt32LE(0x04034b50, 0);
-            local.writeUInt16LE(20, 4);
-            local.writeUInt16LE(flags, 6);
-            local.writeUInt16LE(method, 8);
-            local.writeUInt32LE(checksum, 14);
-            local.writeUInt32LE(payload.length, 18);
-            local.writeUInt32LE(rawData.length, 22);
-            local.writeUInt16LE(nameBuf.length, 26);
-            local.writeUInt16LE(0, 28);
-            localParts.push(local, nameBuf, payload);
-
-            const central = Buffer.alloc(46);
-            central.writeUInt32LE(0x02014b50, 0);
-            central.writeUInt16LE((3 << 8) | 20, 4); // Unix + 2.0
-            central.writeUInt16LE(20, 6);
-            central.writeUInt16LE(flags, 8);
-            central.writeUInt16LE(method, 10);
-            central.writeUInt32LE(checksum, 16);
-            central.writeUInt32LE(payload.length, 20);
-            central.writeUInt32LE(rawData.length, 24);
-            central.writeUInt16LE(nameBuf.length, 28);
-            central.writeUInt16LE(0, 30);
-            central.writeUInt16LE(0, 32);
-            central.writeUInt16LE(0, 34);
-            central.writeUInt16LE(0, 36);
-            central.writeUInt32LE(externalAttrs, 38);
-            central.writeUInt32LE(offset, 42);
-            centralParts.push(central, nameBuf);
-
-            offset += local.length + nameBuf.length + payload.length;
-        }
-
-        const centralBuf = Buffer.concat(centralParts);
-        const eocd = Buffer.alloc(22);
-        eocd.writeUInt32LE(0x06054b50, 0);
-        eocd.writeUInt16LE(0, 4);
-        eocd.writeUInt16LE(0, 6);
-        eocd.writeUInt16LE(entries.length, 8);
-        eocd.writeUInt16LE(entries.length, 10);
-        eocd.writeUInt32LE(centralBuf.length, 12);
-        eocd.writeUInt32LE(offset, 16);
-        eocd.writeUInt16LE(0, 20);
-
-        return Buffer.concat([...localParts, centralBuf, eocd]);
-    }
-
-
     function makeValidPluginZip(version: string, pluginName = EXPECTED_PLUGIN_NAME, includeMainMjs = true): Buffer {
         const entries: TestZipEntry[] = [
             {
@@ -698,7 +582,6 @@ describe('[supply-chain-unit]', () => {
 
     const PACKAGER_PATH = path.join(REPO_ROOT, 'scripts', 'package-app-plugin.mjs');
 
-    const MAIN_MJS_PATH = path.join(REPO_ROOT, 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs');
     const buildZip = buildTestZip;
     const makePluginBundleZip = makeTestPluginZip;
     const seedInstalledPlugin = seedTestInstalledPlugin;
@@ -1232,9 +1115,6 @@ describe('[w1a-release-identity-and-rollback]', () => {
 
     const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
 
-    const INSTALLER_SH_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.sh');
-
-    const INSTALLER_PS1_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.ps1');
     const makePluginZip = makeTestPluginZip;
     const seedInstalledPlugin = seedTestInstalledPlugin;
     const makeApprovedReleaseInfo = makeSharedApprovedReleaseInfo;

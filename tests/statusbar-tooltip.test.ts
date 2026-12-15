@@ -726,6 +726,7 @@ function makeConv(cascadeId: string, calls: GMCallEntry[]): GMConversationData {
         coveredSteps: calls.length,
         coverageRate: 1,
         calls,
+        checkpointSummaries: [],
     };
 }
 

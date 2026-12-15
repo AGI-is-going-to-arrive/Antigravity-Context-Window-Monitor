@@ -21,7 +21,7 @@ import { SwarmMemberInventory } from '../core/swarm-member-inventory';
 import { backendPollBreaker, forgetPollBackend, registerPollBackend } from '../core/poll-coordinator';
 import type { RequestHistory } from '../core/request-history';
 import { paletteView, type PaletteView } from '../core/palette-profile';
-import { maskQuotaCapOutput, maskQuotaChipOutput } from '../core/privacy-mask';
+import { addSensitivePathVariants, maskQuotaCapOutput, maskQuotaChipOutput } from '../core/privacy-mask';
 import {
     buildDisplayMetadata, resolveDisplayPolicy, withDisplayMetadata,
     type DisplayMetadata, type DisplayScope,
@@ -1126,10 +1126,7 @@ function uriOrPathToFsPath(raw: string, platform: NodeJS.Platform = process.plat
             return null;
         }
     }
-    if (platform === 'win32' && /^[a-zA-Z]:[\\/]/.test(trimmed)) {
-        return path.win32.resolve(trimmed);
-    }
-    return path.resolve(trimmed);
+    return (platform === 'win32' ? path.win32 : path.posix).resolve(trimmed);
 }
 
 function isRelativeContained(rel: string, sep: '/' | '\\', isAbsFn: (p: string) => boolean): boolean {
@@ -1363,7 +1360,8 @@ function runwaySubstantiveSig(s: SerializedQuotaRunwayState): string {
     const weekly = Object.entries(s.weeklyBuckets ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, w]) => {
         const b = w.buckets.at(-1);
         return [k, w.key, w.lastFraction ?? null, w.lastResetTimeMs ?? null, w.offlineGapCount, w.fractionalResetCount, w.buckets.length,
-            b ? [b.hourEpoch, b.localDateKey, b.utcOffsetMin, b.startFraction, b.endFraction, b.burnFraction, b.hasUserActivity, b.activeMs, b.surfaces] : null];
+            // Elapsed active time alone can use the heartbeat or shutdown checkpoint.
+            b ? [b.hourEpoch, b.localDateKey, b.utcOffsetMin, b.startFraction, b.endFraction, b.burnFraction, b.hasUserActivity, b.surfaces] : null];
     });
     return JSON.stringify([pools, weekly]);
 }
@@ -1448,6 +1446,7 @@ export function createSidecarRuntimeProvider(
         workspacesByWindow.set('default', [...new Set(initialWorkspaces)]);
     }
     let activeWindowId = 'default';
+    let retiredActiveWindow: string | undefined;
     const windowRoots = (windowId = activeWindowId) => workspacesByWindow.get(windowId) ?? [];
     const workspaceOptions = { platform: process.platform, wslDistro: process.env.WSL_DISTRO_NAME?.trim() || undefined };
     const monitors = new Map<string, { store: MonitorStore; scope: WorkspaceBinding }>();
@@ -1563,12 +1562,16 @@ export function createSidecarRuntimeProvider(
             if (sd.length > 4) { rep(sd, '[Redacted State Dir]'); }
         }
         const wsSet = new Set<string>();
-        const addWs = (u?: string) => { if (!u) { return; } wsSet.add(u); const f = uriOrPathToFsPath(u); if (f) { wsSet.add(f); } };
+        const addWs = (u?: string) => addSensitivePathVariants(wsSet, u);
         for (const roots of workspacesByWindow.values()) { roots.forEach(addWs); }
         for (const tr of allTrajectories) { (tr.workspaceUris || []).forEach(addWs); addWs(tr.gitRootUri); }
         for (const ws of [...wsSet].sort((a, b) => b.length - a.length)) {
-            if (ws.length >= 4) { rep(ws, '[Redacted Workspace]'); }
-            const base = path.basename(ws.replace(/[\\/]+$/, ''));
+            if (ws.length >= 4) { rep(ws, '[Redacted Workspace]', 'gi'); }
+        }
+        // Mask full paths first. Replacing a folder name too early would
+        // leave its parent path visible in other spellings of the same URI.
+        for (const ws of wsSet) {
+            const base = path.win32.basename(ws.replace(/[\\/]+$/, ''));
             if (base.length >= 4 && !ws.startsWith('[')) { rep(base, '[Redacted Workspace]'); }
         }
         const home = deps.homedir();
@@ -1945,11 +1948,7 @@ export function createSidecarRuntimeProvider(
         }
         if (wasSleeping) {
             if (wakeImmediate) {
-                void runPollCycle(false).finally(() => {
-                    if (!disposed && !isPaused) {
-                        scheduleNextPoll();
-                    }
-                });
+                void pollInBackground(pollGeneration);
             } else {
                 scheduleNextPoll();
             }
@@ -3452,6 +3451,8 @@ export function createSidecarRuntimeProvider(
     function invalidateLiveModelMetadata(): void {
         modelMetadataGeneration++;
         userInfoVerifiedGeneration = -1;
+        quotaRunways = {};
+        weeklyQuotaRunways = {};
         cachedQuotaSummaryFromVerifiedCli = false;
         lastLsQuotaAtMs = 0;
         lastUnverifiedCliAtMs = 0;
@@ -3796,7 +3797,7 @@ export function createSidecarRuntimeProvider(
 
     function handleAccountSwitchIfNeeded(newEmail: string): void {
         if (!newEmail) { return; }
-        const ownerId = currentAccountEmail !== newEmail ? durableState.restoredAccountId(newEmail) : null;
+        const ownerId = currentAccountEmail !== newEmail ? durableState.restoredAccountId(newEmail, quotaRunwayTracker) : null;
         if (ownerId) {
             gmTracker.rebindRestoredAccount(ownerId, newEmail);
             dailyLedger.rebindRestoredAccount(ownerId, newEmail);
@@ -3929,8 +3930,13 @@ export function createSidecarRuntimeProvider(
         return out;
     }
 
+    function verifiedRunwayAccount(): string {
+        return userInfoVerifiedGeneration === modelMetadataGeneration ? cachedUserInfo?.email?.trim() || '' : '';
+    }
+
     function recordQuotaRunways(configs: readonly ModelConfig[], nowMs: number, forcePersist = false): void {
         const account = cachedUserInfo?.email || currentAccountEmail || 'default';
+        const owner = verifiedRunwayAccount();
         const userActivityEvidence = (lastGmCallActivityMs > 0 && nowMs - lastGmCallActivityMs < 300_000)
             || allTrajectories.some(t => t.status === CascadeStatus.RUNNING);
         let recordedAny = false;
@@ -3944,7 +3950,7 @@ export function createSidecarRuntimeProvider(
         };
         for (const p of groupModelConfigsByQuotaPool(configs)) {
             if (p.minFraction === null) { continue; }
-            quotaRunwayTracker.record(p.key, p.minFraction, nowMs, parsePositivePoolResetMs(p.resetTime));
+            quotaRunwayTracker.record(p.key, p.minFraction, nowMs, parsePositivePoolResetMs(p.resetTime), owner);
             recWk(p.key, '5h', p.minFraction, p.resetTime);
         }
         if (cachedQuotaSummary) {
@@ -3971,6 +3977,8 @@ export function createSidecarRuntimeProvider(
             hasUnverifiedBackendConfigs = true;
             cachedModelConfigs = [];
             cachedQuotaSummary = null;
+            quotaRunways = {};
+            weeklyQuotaRunways = {};
             userStatusGuard.recordFailure('Account not verified');
             return false;
         }
@@ -4162,6 +4170,24 @@ export function createSidecarRuntimeProvider(
                 trajectories: { isStale: Boolean(tr.isStale), lastSuccessAtMs: tr.lastSuccessAtMs ?? null, lastError: tr.lastError ?? null },
             },
         };
+    }
+
+    function releasePanel(windowId: string): void {
+        privacyMaskedByWindow.delete(windowId);
+        strictDisplayByWindow.delete(windowId);
+        if (windowId === activeWindowId) {
+            // An overlay may still be consuming this workspace's last reading.
+            // Defer detaching its monitor until focus has switched successfully.
+            retiredActiveWindow = windowId;
+            return;
+        }
+        windowSelectionStates.delete(windowId);
+        workspacesByWindow.delete(windowId);
+        monitors.delete(windowId);
+        pinsByWindow.delete(windowId);
+        focusReceiptByWindow.delete(windowId);
+        observationsByWindow.delete(windowId);
+        activeOverlayHandleStateByWindow.delete(windowId);
     }
 
     function getOrCreateWindowSelectionState(windowId = activeWindowId): WindowSelectionState {
@@ -4383,7 +4409,7 @@ export function createSidecarRuntimeProvider(
         cachedRawGmEntries = [];
         cachedRawSteps = [];
         isCustomModelActive = false;
-        quotaRunways = quotaRunwayTracker.estimateAll(nowMs);
+        quotaRunways = quotaRunwayTracker.estimateAll(nowMs, { account: verifiedRunwayAccount() });
         weeklyQuotaRunways = computeWeeklyQuotaRunways(nowMs);
         latestPromptCacheTtl = null;
         latestSpeedMetric = null;
@@ -4402,7 +4428,9 @@ export function createSidecarRuntimeProvider(
         selectionGeneration++;
         swarmMemberInventory.reset();
         if (fetchingTrackers.has(gmTracker)) { gmTracker = GMTracker.restore(gmTracker.serialize()); }
-        if (fetchingActivity === activityTracker) { activityTracker = ActivityTracker.restore(activityTracker.serialize()); }
+        if (fetchingActivity === activityTracker) {
+            activityTracker = ActivityTracker.restore(activityTracker.serialize(), activityTracker.getConfig());
+        }
         clearActiveConversationTelemetry(null, deps.now());
         currentUsage = liveReading(monitors.get(activeWindowId)?.store.restore().currentUsage);
     }
@@ -4811,6 +4839,7 @@ export function createSidecarRuntimeProvider(
         // 5. Custom-model isolation, Quota Runway & Compaction Recovery Brief
         const nextIsCustomModel = isCustomModel(effectiveModel, modelDisplayName);
         const nextQuotaRunways = quotaRunwayTracker.estimateAll(nowMs, {
+            account: verifiedRunwayAccount(),
             modelId: effectiveModel,
             modelLabel: modelDisplayName,
             isCustomModel: nextIsCustomModel,
@@ -5408,6 +5437,28 @@ export function createSidecarRuntimeProvider(
         return Math.max(minimum, baseMs);
     }
 
+    async function pollInBackground(generation: number): Promise<void> {
+        const signal = workspaceController.signal;
+        try {
+            await runPollCycle(false);
+        } catch {
+            // No request owns a timer or wake-up poll. Keep the sidecar alive
+            // and retry with backoff without exposing a raw transport error.
+            if (!disposed && !signal.aborted) {
+                consecutiveFailures++;
+                trajectoriesGuard.recordFailure('Context poll failed');
+                if (!trajectoriesGuard.hasData()) {
+                    monitorStatus = { state: 'disconnected', backendIssue: 'lost' };
+                }
+                bumpStateRevision();
+            }
+        } finally {
+            if (!disposed && !isPaused && generation === pollGeneration) {
+                scheduleNextPoll();
+            }
+        }
+    }
+
     function scheduleNextPoll(): void {
         if (pollTimer) {
             clearTimeout(pollTimer);
@@ -5427,11 +5478,7 @@ export function createSidecarRuntimeProvider(
                 scheduledPollDelayMs = 0;
                 return;
             }
-            void runPollCycle(false).finally(() => {
-                if (!disposed && !isPaused && myGen === pollGeneration) {
-                    scheduleNextPoll();
-                }
-            });
+            void pollInBackground(myGen);
         }, delayMs);
         if (typeof pollTimer.unref === 'function') {
             pollTimer.unref();
@@ -5760,7 +5807,7 @@ export function createSidecarRuntimeProvider(
         const outContextBreakdown = effectivePrivacyMasked ? redactContextBreakdownForPrivacy(displayBreakdown) : displayBreakdown;
         const outGmSummary = effectivePrivacyMasked ? redactGMSummaryForPrivacy(uiGmSummary) : uiGmSummary;
         const outGmFullSummary = effectivePrivacyMasked ? redactGMSummaryForPrivacy(uiGmFullSummary) : uiGmFullSummary;
-        const gmConversations = store?.getGMConversations() ?? {};
+        const gmConversations = store?.getLiveGMConversations(uiGmFullSummary?.conversations) ?? {};
         const outGmConversations = effectivePrivacyMasked ? redactGMConversationsForPrivacy(gmConversations) : gmConversations;
         const rawActivitySummary = activityTracker.getSummary();
         const outActivitySummary = effectivePrivacyMasked && rawActivitySummary
@@ -6389,6 +6436,7 @@ export function createSidecarRuntimeProvider(
     }
 
     function syncSettingsMirrorFromAppSettings(): void {
+        const previousInterval = settings.pollingInterval;
         settings = {
             ...appSettings,
             maxRecentSteps: appSettings.activityMaxRecentSteps,
@@ -6408,6 +6456,13 @@ export function createSidecarRuntimeProvider(
             cdpOverlayFontSize: normalizeCdpOverlayFontSize(appSettings.cdpOverlayFontSize),
             cdpOverlayHighContrast: Boolean(appSettings.cdpOverlayHighContrast),
         };
+        // Apply retention only after a successful commit or a disk reload:
+        // trimming archives during validation would make rollback lossy.
+        activityTracker.updateConfig({
+            maxRecentSteps: settings.maxRecentSteps,
+            maxArchives: settings.maxArchives,
+        });
+        if (pollTimer && settings.pollingInterval !== previousInterval) { scheduleNextPoll(); }
     }
 
     async function persistAppSettingsPatch(
@@ -6848,11 +6903,23 @@ export function createSidecarRuntimeProvider(
             ({ ok: false, statusCode, error, ...extra });
         const batchErr = (b: { statusCode: number; error: string; commitFailureResponse?: SidecarActionHttpBody }): SidecarActionHttpBody =>
             b.commitFailureResponse ?? fail(b.statusCode, b.error);
-        const actionSnapshot = () => buildSnapshotPayload(viewMode, undefined, false, {
-            ...action[actionSubject],
-            ...(reqWindowId ? { windowId: reqWindowId } : {}),
-            privacyMasked: getLiveReqMasked(),
-        });
+        // A POST response and the next unchanged GET must describe the same
+        // revision. Invalidate before rendering so the panel can reuse its ETag.
+        let invalidationPending = !isPassiveReadAction;
+        const invalidateAction = () => {
+            if (invalidationPending) {
+                invalidationPending = false;
+                bumpStateRevision();
+            }
+        };
+        const actionSnapshot = (windowId = reqWindowId) => {
+            invalidateAction();
+            return buildSnapshotPayload(viewMode, undefined, true, {
+                ...panel,
+                ...(windowId ? { windowId } : {}),
+                privacyMasked: getLiveReqMasked(),
+            });
+        };
         // ZERO pre-dispatch side effects: never mutate host focus or workspace roots before command validation!
 
         try {
@@ -6919,6 +6986,10 @@ export function createSidecarRuntimeProvider(
                 }
                 if (switching) {
                     resetActiveWorkspace();
+                    if (retiredActiveWindow === priorWindow) {
+                        releasePanel(priorWindow);
+                        retiredActiveWindow = undefined;
+                    }
                     if (firstAlias && pinnedConversationId) { pinsByWindow.set(winId, pinnedConversationId); }
                     pinnedConversationId = pinsByWindow.get(winId) ?? null;
                 }
@@ -6944,7 +7015,7 @@ export function createSidecarRuntimeProvider(
                         activeConversationId: winId === activeWindowId ? lastResolution.cascadeId : (winResolved.inspectedMemberId ?? winResolved.lockedRootId ?? winResolved.observedHostFocus?.cascadeId ?? null),
                         hostPending: winId === activeWindowId ? Boolean(lastResolution.hostPending) : false,
                     },
-                    snapshot: buildSnapshotPayload(viewMode, undefined, false, { ...action[actionSubject], windowId: winId, privacyMasked: getLiveReqMasked() }),
+                    snapshot: actionSnapshot(winId),
                 };
             }
 
@@ -7039,9 +7110,8 @@ export function createSidecarRuntimeProvider(
                 }
                 const displayPolicy = resolveDisplayPolicy(displayScopeForWindow(viewMode, winId, panel?.authScope, panel?.subject));
                 // Evict ALL cached HTML/snapshots immediately (especially on mask-on so unmasked cache never survives)
-                snapshotCache.clear();
                 dataRevision++;
-                bumpStateRevision();
+                invalidateAction();
                 pushOverlayPayloadAsync();
                 return {
                     ok: true,
@@ -7058,11 +7128,7 @@ export function createSidecarRuntimeProvider(
                         masked: nextMasked,
                         privacyMasked: nextMasked,
                     }],
-                    snapshot: buildSnapshotPayload(viewMode, undefined, false, {
-                        ...action[actionSubject],
-                        ...(winId ? { windowId: winId } : {}),
-                        privacyMasked: nextMasked,
-                    }),
+                    snapshot: actionSnapshot(),
                 };
             }
 
@@ -8240,7 +8306,10 @@ export function createSidecarRuntimeProvider(
                 if (v === null || v === undefined || v === '') { calendarSelectedDate = ''; }
                 else if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.trim())) { calendarSelectedDate = v.trim(); }
                 else { return fail(400, 'Invalid calendar date (expected YYYY-MM-DD)'); }
-                return { ok: true, result: { selectedDate: calendarSelectedDate || null }, snapshot: actionSnapshot() };
+                const result = { selectedDate: calendarSelectedDate || null };
+                return action.detailRendered === true
+                    ? { ok: true, result }
+                    : { ok: true, result, snapshot: actionSnapshot() };
             }
             case 'calendarJumpDate': {
                 const rawDate = typeof action.date === 'string' ? action.date.trim() : '';
@@ -8413,9 +8482,8 @@ export function createSidecarRuntimeProvider(
                 return { ok: false, statusCode: 400, error: `Unknown action: ${action.command}` };
         }
         } finally {
-            if (!isPassiveReadAction) {
-                bumpStateRevision();
-            }
+            // Also retire stale views for commands that return no snapshot.
+            invalidateAction();
         }
     }
 
@@ -8562,6 +8630,7 @@ export function createSidecarRuntimeProvider(
         },
         getDurableState: () => durableState,
         getStorageDiagnostics,
+        releasePanel,
         dispose,
     };
 }

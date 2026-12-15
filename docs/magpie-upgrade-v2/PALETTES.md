@@ -38,7 +38,7 @@ Choose **Advanced → Edit light** or **Edit dark**. This selects the side to ed
 
 App and IDE share confirmed changes only when they use the same local state file and shards. Allow time for the other panel to refresh. The App HUD, optional CDP overlays and IDE hover charts can color their own graphics. The native IDE status item supports one foreground when the background is known and contrast is sufficient. The host controls its background. The CLI status line is independent.
 
-If another panel saved first, choose **Refresh**, then save the draft under a new name. If confirmation is missing, keep the draft and check **Applied** and **My palettes** before retrying. An older writer or unreadable state can block saving. Preserve [backups and rollback files](USAGE-REDESIGN.md#rollback). Never overwrite state or clear history to fix a palette.
+If another panel saved first, choose **Refresh**, then save the draft under a new name. If confirmation is missing, keep the draft and check **Applied** and **My palettes** before retrying. An older writer or unreadable state can block saving. Preserve [backups and rollback files](../architecture.md#backup). Never overwrite state or clear history to fix a palette.
 
 ## 中文
 
@@ -76,7 +76,7 @@ App 从侧栏 **+** 或 **Plugins → Context Monitor** 打开面板。IDE 按 `
 
 App 和 IDE 共用同一本机状态文件及配套分片时，另一端刷新后会读到已确认的更改，可能略有延迟。App 状态条、可选 CDP 悬浮层和 IDE 悬停图表可为各自绘制的图形配色。IDE 原生状态栏仅在底色已知且对比度足够时设置整项前景色，不能分段着色或任意改底色。CLI 状态行独立。
 
-若提示其他面板已更新，点**刷新**，再用新名称另存草稿。未收到确认时先保留草稿，核对“已应用”和“我的方案”再重试。旧版仍在写入或状态无法读取时可能无法保存。请保留[备份和回退文件](USAGE-REDESIGN.md#rollback)，不要为修复配色覆盖状态或清空历史。
+若提示其他面板已更新，点**刷新**，再用新名称另存草稿。未收到确认时先保留草稿，核对“已应用”和“我的方案”再重试。旧版仍在写入或状态无法读取时可能无法保存。请保留[备份和回退文件](../zh/architecture.md#backup)，不要为修复配色覆盖状态或清空历史。
 
 ## JSON
 

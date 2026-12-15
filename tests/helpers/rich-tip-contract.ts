@@ -43,17 +43,11 @@ export function assertFrozenRichTipContract(
     if (requirePopoverKeys) {
         expect(keys.length, `${contextLabel}: expected at least one data-popover-key`).toBeGreaterThan(0);
     }
-    const seen = new Map<string, number>();
-    const duplicates: string[] = [];
-    for (const key of keys) {
-        expect(key.trim().length, `${contextLabel}: empty data-popover-key`).toBeGreaterThan(0);
-        const count = (seen.get(key) || 0) + 1;
-        seen.set(key, count);
-        if (count === 2) {
-            duplicates.push(key);
-        }
+    expect(keys.every(key => key.trim()), `Empty popover key in ${contextLabel}`).toBe(true);
+    expect(new Set(keys).size, `Duplicate popover key in ${contextLabel}`).toBe(keys.length);
+    for (const [tag] of html.matchAll(/<[a-z][^>]*\bdata-tip-body="[^>]*>/gi)) {
+        expect(tag, `Missing key in ${contextLabel}`).toMatch(/\bdata-popover-key="[^"]+"/);
     }
-    expect(duplicates, `${contextLabel}: duplicate data-popover-key values`).toEqual([]);
 
     // 4. Every data-tip-html-id must match an existing <template id="...">
     const htmlIds = extractAttributeValues(html, 'data-tip-html-id');
@@ -75,13 +69,6 @@ export function assertFrozenRichTipContract(
             `${contextLabel}: glued bilingual span inside inline-flex chip`,
         ).not.toMatch(/class="(?:act-tl-gm-tag|seg-chip|telemetry-pill|telemetry-warmth-badge)[^"]*">[^<]*<span class="bi-en">/);
     }
-}
-
-export function assertBalancedCssBraces(css: string, label: string, minBlocks = 10): void {
-    const opens = (css.match(/\{/g) || []).length;
-    const closes = (css.match(/\}/g) || []).length;
-    expect(opens, `${label}: balanced CSS braces`).toBe(closes);
-    expect(opens, `${label}: non-empty CSS`).toBeGreaterThan(minBlocks);
 }
 
 // ─── Lightweight DOM Harness for Client-Side VM Behavioral Tests ─────────────
@@ -220,23 +207,27 @@ export class MiniElement {
         return { ...this.rect };
     }
 
+    // These fixtures need simple compound selectors, not descendant matching.
     matches(selector: string): boolean {
-        const parts = selector.split(',').map(s => s.trim()).filter(Boolean);
-        for (const p of parts) {
-            if (p.startsWith('#') && this.id === p.slice(1)) { return true; }
-            if (p.startsWith('.') && this.classList.contains(p.slice(1))) { return true; }
-            const attrMatch = /^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i.exec(p);
-            if (attrMatch) {
-                const [, attr, expected] = attrMatch;
-                if (expected !== undefined) {
-                    if (this.getAttribute(attr) === expected) { return true; }
-                } else if (this.hasAttribute(attr)) {
-                    return true;
+        return selector.split(',').some(part => {
+            let rest = part.trim();
+            if (!rest) { return false; }
+            const tag = rest.match(/^[\w-]+/);
+            if (tag && this.tagName !== tag[0].toUpperCase()) { return false; }
+            if (tag) { rest = rest.slice(tag[0].length); }
+            while (rest) {
+                const token = /^([#.])([\w-]+)|^\[([\w-]+)(?:="([^"]*)")?\]/.exec(rest);
+                if (!token) { return false; }
+                const [raw, prefix, name, attr, value] = token;
+                if (prefix === '#' && this.id !== name) { return false; }
+                if (prefix === '.' && !this.classList.contains(name)) { return false; }
+                if (attr && (value === undefined ? !this.hasAttribute(attr) : this.getAttribute(attr) !== value)) {
+                    return false;
                 }
+                rest = rest.slice(raw.length);
             }
-            if (this.tagName === p.toUpperCase()) { return true; }
-        }
-        return false;
+            return true;
+        });
     }
 
     closest(selector: string): MiniElement | null {
@@ -268,9 +259,10 @@ export class MiniElement {
 
     focus(): void { /* noop in headless VM harness */ }
     blur(): void { /* noop in headless VM harness */ }
-    click(): void {
-        for (const fn of this.listeners.get('click') || []) {
-            fn({ target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} });
-        }
+    scrollIntoView(): void {}
+    dispatch(type: string, options: Record<string, unknown> = {}): void {
+        const event = { target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...options };
+        for (const fn of this.listeners.get(type) ?? []) { fn.call(this, event); }
     }
+    click(): void { this.dispatch('click'); }
 }

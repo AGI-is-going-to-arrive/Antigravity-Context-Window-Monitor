@@ -2,7 +2,7 @@
 
 [English](../cdp-overlays.md) · [中文首页](../../readme_CN.md)
 
-在 **v2 候选版**中，点侧栏 **+** 打开窄面板（`AUX_PANE`），或从 **Plugins → Context Monitor** 打开宽面板（`SIDEBAR`）。两个面板和面板内的原生状态条（HUD）都不依赖 CDP。两处可选悬浮层位于 **App 工作区**，不在面板内。
+在 Antigravity App 中，点侧栏 **+** 打开窄面板（`AUX_PANE`），或从 **Plugins → Context Monitor** 打开宽面板（`SIDEBAR`）。两个面板和面板内的原生状态条（HUD）都不依赖 CDP。两处可选悬浮层位于 **App 工作区**，不在面板内。
 
 在**设置 → 悬浮层与 CDP** 按需勾选**显示输入框旁的圆环**和**显示窗口右上角浮条与配额看板**。两项默认关闭，均需要本机调试端口，其他本机程序也可能访问该端口。无需修改宿主程序。
 
@@ -14,13 +14,13 @@
 
 ## 创建、定位和移除启动器
 
-打开「设置 → 悬浮层与 CDP」，选择创建持久化启动器，可在同一卡片中定位或移除。源码仓库也提供以下命令。
+打开**设置 → 悬浮层与 CDP**创建、定位或移除启动器。也可在可信源码目录中只运行所需操作对应的命令。
 
-```bash
-node scripts/install-app-plugin.mjs --setup-cdp-launcher
-node scripts/install-app-plugin.mjs --remove-cdp-launcher
-node scripts/install-app-plugin.mjs --print-cdp-guide
-```
+| 操作 | 命令 |
+| --- | --- |
+| 查看说明 | `node scripts/install-app-plugin.mjs --print-cdp-guide` |
+| 创建启动器 | `node scripts/install-app-plugin.mjs --setup-cdp-launcher` |
+| 移除启动器 | `node scripts/install-app-plugin.mjs --remove-cdp-launcher` |
 
 | 平台 | 生成的位置与行为 |
 | --- | --- |
@@ -28,7 +28,7 @@ node scripts/install-app-plugin.mjs --print-cdp-guide
 | Windows | 在桌面和开始菜单创建带角标的 `.lnk` 快捷方式，兼容 OneDrive 桌面路径。目标直接指向带参数的 `Antigravity.exe`，可固定到任务栏。 |
 | Linux | 安装 `~/.local/share/applications/antigravity-cdp.desktop`、`~/.local/bin/antigravity-cdp` 与 SVG 图标。支持常规安装、Snap 和 AppImage；已有实例占用时显示提示。 |
 
-这些启动器独立于宿主程序，保留原 App 的文件和签名。
+移除启动器不会退出正在运行的 App。要关闭本机调试端口，请保存工作，自行退出 App 后从普通图标重新打开。仅关闭悬浮层不能关闭宿主的调试端口。
 
 ## 手动启动与重新检测
 

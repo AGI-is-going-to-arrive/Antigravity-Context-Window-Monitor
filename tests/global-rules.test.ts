@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
     DEFAULT_GLOBAL_RULES_TEMPLATE,
     GLOBAL_RULES_CANDIDATE_PATHS,
@@ -179,7 +179,7 @@ describe('global-rules manager', () => {
         expect(st.sizeBytes).toBe(GLOBAL_RULES_MAX_BYTES + 128);
     });
 
-    it('rejects escaping symlinks, dangling symlinks, and non-file targets on read/write/reveal', ({ skip }) => {
+    it('rejects escaping symlinks, dangling symlinks, and non-file targets on read/write/reveal', () => {
         const home = makeTmpHome();
         const outsideDir = makeTmpHome('acm-outside-');
         const secretFile = path.join(outsideDir, 'secret.txt');
@@ -189,14 +189,18 @@ describe('global-rules manager', () => {
         fs.mkdirSync(geminiDir, { recursive: true });
         const rulesPath = getGlobalRulesPath(home);
 
-        // 1. Escaping symlink
-        try {
-            fs.symlinkSync(secretFile, rulesPath);
-        } catch (error) {
-            const code = (error as NodeJS.ErrnoException)?.code;
-            if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) { skip('Native file symlink creation is not permitted'); return; }
-            throw error;
+        // Windows may disallow file symlinks. Directory junctions still exercise the
+        // reparse-point guard on that host without requesting elevated privileges.
+        function link(file: string, directory: string) {
+            try {
+                fs.symlinkSync(file, rulesPath);
+            } catch (error) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EACCES')) { throw error; }
+                fs.symlinkSync(directory, rulesPath, 'junction');
+            }
         }
+        link(secretFile, outsideDir);
         const readEsc = readGlobalRulesStatus({ homedir: home, includeContent: true });
         expect(readEsc.exists).toBe(false);
         expect(readEsc.content).toBe('');
@@ -211,7 +215,7 @@ describe('global-rules manager', () => {
 
         // 2. Broken / dangling symlink
         fs.unlinkSync(rulesPath);
-        fs.symlinkSync(path.join(outsideDir, 'nonexistent.md'), rulesPath);
+        link(path.join(outsideDir, 'nonexistent.md'), path.join(outsideDir, 'missing'));
         expect(readGlobalRulesStatus({ homedir: home }).error).toBe('SYMLINK_ESCAPE');
         expect(() => writeGlobalRulesFile('dangling write', home)).toThrow(/symlink/i);
         expect(validateGlobalRulesRevealTarget({ homedir: home }).statusCode).toBe(403);
@@ -220,7 +224,9 @@ describe('global-rules manager', () => {
         fs.unlinkSync(rulesPath);
         const inDirTarget = path.join(geminiDir, 'config.json');
         fs.writeFileSync(inDirTarget, '{"secret":"token"}', 'utf8');
-        fs.symlinkSync(inDirTarget, rulesPath);
+        const siblingDir = path.join(geminiDir, 'sibling');
+        fs.mkdirSync(siblingDir);
+        link(inDirTarget, siblingDir);
         const inDirStatus = readGlobalRulesStatus({ homedir: home, includeContent: true });
         expect(inDirStatus.exists).toBe(false);
         expect(inDirStatus.content).toBe('');

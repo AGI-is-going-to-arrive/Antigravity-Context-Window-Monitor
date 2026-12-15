@@ -1,4 +1,5 @@
 // Consolidated Gate Suite #4: Daily Ledger Concurrency, Rewind & Late-Day Idempotency Gates
+import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -12,7 +13,6 @@ import {
 } from 'vitest';
 import {
     acquireFencedLockFile,
-    DurableState,
     DurableStateLockTimeoutError,
     isUpdateAvailableForVersion,
     mergeDailyLedgerState3Way,
@@ -29,7 +29,6 @@ import {
     type DailyLedgerState,
     type LedgerCallEntry,
     type LedgerSettledEntry,
-    toLocalDateKey,
 } from '../src/daily-ledger';
 import {
     buildGMSummaryFromLedger,
@@ -57,7 +56,7 @@ import type { TrajectorySummary } from '../src/tracker';
 import { GMTracker, ledgerDedupKey } from '../src/gm/tracker';
 import type { GMConversationData } from '../src/gm/types';
 import type { ActivitySummary } from '../src/activity-tracker';
-import { createFastDurableState } from './helpers/factories';
+import { createFastDurableState, pbBytes, pbVarint } from './helpers/factories';
 
 describe('[ledger-concurrency-and-rewind]', () => {
     // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -138,29 +137,6 @@ describe('[ledger-concurrency-and-rewind]', () => {
     }
 
 
-    function encodeVarint(value: number): number[] {
-        const out: number[] = [];
-        let v = Math.floor(value);
-        while (v >= 0x80) {
-            out.push((v & 0x7f) | 0x80);
-            v = Math.floor(v / 128);
-        }
-        out.push(v & 0x7f);
-        return out;
-    }
-
-
-    function pbVarint(fn: number, value: number): Buffer {
-        return Buffer.from([...encodeVarint((fn << 3) | 0), ...encodeVarint(value)]);
-    }
-
-
-    function pbBytes(fn: number, payload: Buffer | string): Buffer {
-        const buf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
-        return Buffer.concat([Buffer.from([...encodeVarint((fn << 3) | 2), ...encodeVarint(buf.length)]), buf]);
-    }
-
-
     function buildProtoGenMetadataBlob(opts: {
         executionId?: string;
         inputTokens: number;
@@ -199,8 +175,7 @@ describe('[ledger-concurrency-and-rewind]', () => {
         return dir;
     }
 
-    function backupReader(source: string, populate: (db: import('node:sqlite').DatabaseSync) => void, available = () => true) {
-        const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    function backupReader(source: string, populate: (db: DatabaseSync) => void, available = () => true) {
         fs.mkdirSync(path.dirname(source), { recursive: true });
         if (fs.existsSync(source)) {
             fs.rmSync(source, { force: true });
@@ -211,7 +186,7 @@ describe('[ledger-concurrency-and-rewind]', () => {
             if (!available()) {
                 throw Object.assign(new Error('SQLITE_BUSY'), { code: 'SQLITE_BUSY' });
             }
-            return new DatabaseSync(target, opts) as unknown as import('../src/core/sqlite-readonly').SqliteDatabaseLike;
+            return new DatabaseSync(target, opts);
         };
     }
 
@@ -1126,6 +1101,7 @@ describe('[w1a-ledger-gates]', () => {
             checkpointSummaries: [],
             systemContextItems: [],
             toolCallsByStep: {},
+            contextWindowCapacity: 200_000,
             ...overrides,
         };
     }
@@ -1137,12 +1113,15 @@ describe('[w1a-ledger-gates]', () => {
             totalReasoning: 42,
             totalToolCalls: 19,
             totalErrors: 2,
+            totalCheckpoints: 0,
             totalInputTokens: 12_000,
             totalOutputTokens: 3_400,
             totalToolReturnTokens: 1_100,
             estSteps: 88,
             modelStats: {
                 'Claude Opus 4.6 (Thinking)': {
+                    modelName: 'Claude Opus 4.6 (Thinking)', userInputs: 15, errors: 2, checkpoints: 0,
+                    totalSteps: 88, thinkingTimeMs: 0, toolTimeMs: 0, toolBreakdown: { read_file: 19 },
                     reasoning: 42,
                     toolCalls: 19,
                     inputTokens: 12_000,
@@ -1644,6 +1623,7 @@ describe('[w1a-ledger-gates]', () => {
                 settledAt: sharedSettledAt,
                 accountEmail: 'user@example.com',
                 poolModelIds: ['MODEL_A', 'MODEL_B'],
+                poolModelLabels: ['Model A', 'Model B'],
                 totalCalls: 2,
                 totalInputTokens: 3_000,
                 totalOutputTokens: 600,
@@ -1693,6 +1673,7 @@ describe('[w1a-ledger-gates]', () => {
                 settledAt: sharedSettledAt,
                 accountEmail: 'user@example.com',
                 poolModelIds: ['MODEL_A', 'MODEL_B'],
+                poolModelLabels: ['Model A', 'Model B'],
                 totalCalls: 2,
                 totalInputTokens: 6_000,
                 totalOutputTokens: 1_200,
@@ -1761,6 +1742,7 @@ describe('[w1a-ledger-gates]', () => {
                 settledAt: sharedSettledAt,
                 accountEmail: 'user@example.com',
                 poolModelIds: ['MODEL_A', 'MODEL_B'],
+                poolModelLabels: ['Model A', 'Model B'],
                 totalCalls: 3,
                 totalInputTokens: 3_000,
                 totalOutputTokens: 300,
@@ -1782,6 +1764,7 @@ describe('[w1a-ledger-gates]', () => {
                 settledAt: sharedSettledAt,
                 accountEmail: 'user@example.com',
                 poolModelIds: ['MODEL_A', 'MODEL_B'],
+                poolModelLabels: ['Model A', 'Model B'],
                 totalCalls: 2,
                 totalInputTokens: 2_000,
                 totalOutputTokens: 200,
@@ -1814,6 +1797,7 @@ describe('[w1a-ledger-gates]', () => {
                 settledAt: sharedSettledAt,
                 accountEmail: 'user@example.com',
                 poolModelIds: ['MODEL_A', 'MODEL_B'],
+                poolModelLabels: ['Model A', 'Model B'],
                 totalCalls: 10,
                 totalInputTokens: 10_000,
                 totalOutputTokens: 1_000,
@@ -1841,6 +1825,7 @@ describe('[w1a-ledger-gates]', () => {
                 settledAt: sharedSettledAt,
                 accountEmail: 'user@example.com',
                 poolModelIds: ['MODEL_A', 'MODEL_B'],
+                poolModelLabels: ['Model A', 'Model B'],
                 totalCalls: 11,
                 totalInputTokens: 11_000,
                 totalOutputTokens: 1_100,

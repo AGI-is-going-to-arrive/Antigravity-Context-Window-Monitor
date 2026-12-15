@@ -692,6 +692,12 @@ type LastRender =
     | { kind: 'disconnected'; message: string }
     | { kind: 'initializing' };
 
+/** The quota value is the only folder-scoped monitor preference. */
+export function quotaStatusBarConfiguration(): vscode.WorkspaceConfiguration {
+    const resource = vscode.window.activeTextEditor?.document?.uri ?? vscode.workspace.workspaceFolders?.[0]?.uri ?? null;
+    return vscode.workspace.getConfiguration('antigravityContextMonitor', resource);
+}
+
 export class StatusBarManager {
     private static readonly RESET_JITTER_HYSTERESIS_MS = 45_000;
     private statusBarItem: vscode.StatusBarItem;
@@ -1175,12 +1181,11 @@ export class StatusBarManager {
         if (this.explicitShowQuotaValue !== undefined) {
             return this.explicitShowQuotaValue;
         }
-        const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
-        const barSetting = cfg.get<boolean | undefined>('statusBar.showQuotaValue', undefined);
+        const barSetting = quotaStatusBarConfiguration().get<boolean | undefined>('statusBar.showQuotaValue', undefined);
         if (typeof barSetting === 'boolean') {
             return barSetting;
         }
-        const rootSetting = cfg.get<boolean | undefined>('showQuotaValue', undefined);
+        const rootSetting = vscode.workspace.getConfiguration('antigravityContextMonitor').get<boolean | undefined>('showQuotaValue', undefined);
         if (typeof rootSetting === 'boolean') {
             return rootSetting;
         }

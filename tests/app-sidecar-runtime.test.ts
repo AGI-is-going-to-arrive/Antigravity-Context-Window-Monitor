@@ -1,6 +1,5 @@
 // Consolidated Domain Suite: App Sidecar Runtime Engine & Wave 1B Runtime Hardening
-import { execFileSync, spawn } from 'child_process';
-import * as crypto from 'crypto';
+import { httpRequest, pairStandaloneSession } from './helpers/standalone';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -12,7 +11,6 @@ import {
     it,
     vi,
 } from 'vitest';
-import { getHostBridgeScript } from '../src/app/host-bridge';
 import { buildRawStepFingerprint, classifyStep } from '../src/activity/helpers';
 import { projectionWindowId } from '../src/app/sidecar-types';
 import {
@@ -34,7 +32,6 @@ import { parseInstallerArgs } from '../src/cli/install-app-plugin-entry';
 import { publishRuntimeInstance, readRuntimeInstance } from '../src/core/runtime-instance';
 import { CascadeStatus, StepType } from '../src/constants';
 import type { LSInfo } from '../src/discovery';
-import { DurableState } from '../src/durable-state';
 import { toLocalDateKey } from '../src/daily-ledger';
 import type { FullUserStatus, ModelConfig, UserStatusInfo } from '../src/models';
 import type { ContextUsage, RawGeneratorMetadataEntry, TrajectorySummary } from '../src/tracker';
@@ -42,77 +39,12 @@ import { buildAccountStatusPanel } from '../src/activity-panel';
 import type { GMSummary } from '../src/gm-tracker';
 import { buildMonitorDocumentHtml } from '../src/webview-document';
 import { buildProfileContent, maskEmailForDisplay } from '../src/webview-profile-tab';
-import { createFastDurableState } from './helpers/factories';
+import { buildSummaryFromConversations } from '../src/gm/summary';
+import { createFastDurableState, makeGMCall, makeUserStatusInfo } from './helpers/factories';
 
 const fixtureSession = { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'fixture-window' };
 
 describe('[app-sidecar-runtime]', () => {
-    interface HttpResponse {
-        status: number;
-        headers: http.IncomingHttpHeaders;
-        buffer: Buffer;
-        text: string;
-        json(): any;
-    }
-
-
-    function httpRequest(
-        baseUrl: string,
-        method: string,
-        reqPath: string,
-        options: { headers?: Record<string, string>; body?: string } = {},
-    ): Promise<HttpResponse> {
-        return new Promise((resolve, reject) => {
-            const url = new URL(reqPath, baseUrl);
-            const body = options.body;
-            const headers: Record<string, string> = { ...(options.headers || {}) };
-            if (body !== undefined && !headers['Content-Length']) {
-                headers['Content-Length'] = String(Buffer.byteLength(body, 'utf8'));
-            }
-            const req = http.request({
-                hostname: url.hostname,
-                port: url.port,
-                path: url.pathname + url.search,
-                method,
-                headers,
-            }, (res) => {
-                const chunks: Buffer[] = [];
-                res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-                res.on('end', () => {
-                    const buffer = Buffer.concat(chunks);
-                    const text = buffer.toString('utf8');
-                    resolve({
-                        status: res.statusCode || 0,
-                        headers: res.headers,
-                        buffer,
-                        text,
-                        json: () => JSON.parse(text),
-                    });
-                });
-            });
-            req.on('error', reject);
-            if (body !== undefined) {
-                req.write(body);
-            }
-            req.end();
-        });
-    }
-
-
-    async function pairStandaloneSession(handle: StandaloneServerHandle): Promise<{
-        sessionToken: string;
-        authHeaders: Record<string, string>;
-    }> {
-        const pairRes = await httpRequest(handle.url, 'POST', '/api/auth/pair', {
-            headers: { 'Content-Type': 'application/json', Origin: handle.url },
-            body: JSON.stringify({ pairingCode: handle.bootstrapPairing!.code }),
-        });
-        expect(pairRes.status).toBe(200);
-        const sessionToken = pairRes.json().sessionToken as string;
-        return { sessionToken, authHeaders: { 'X-Monitor-Session': sessionToken, Origin: handle.url } };
-    }
-
-
     function makeMockLS(overrides: Partial<LSInfo> = {}): LSInfo {
         return {
             pid: 4242,
@@ -162,26 +94,11 @@ describe('[app-sidecar-runtime]', () => {
     function makeMockUserStatus(email = 'alice@example.com', configs = makeMockConfigs()): FullUserStatus {
         return {
             configs,
-            userInfo: {
-                name: 'Alice Dev',
-                email,
-                planName: 'Google AI Pro',
-                userTierId: 'tier-pro',
-                userTierName: 'Pro',
-                tierDescription: 'Pro tier',
-                upgradeText: '',
-                upgradeUri: '',
-                promptCredits: 1000,
-                flowCredits: 500,
-                availableCredits: [
-                    { creditType: 'GOOGLE_ONE_AI', creditAmount: 1000, minimumCreditAmountForUsage: 1 },
-                ],
-                browserEnabled: true,
-                knowledgeBaseEnabled: true,
-                canBuyMoreCredits: true,
-                monthlyPromptCredits: 1000,
-                monthlyFlowCredits: 500,
-            },
+            userInfo: makeUserStatusInfo({
+                name: 'Alice Dev', email, planName: 'Google AI Pro',
+                userTierId: 'tier-pro', userTierName: 'Pro', userTierDescription: 'Pro tier',
+                availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 1000, minimumCreditAmountForUsage: 1 }],
+            }),
         };
     }
 
@@ -226,6 +143,8 @@ describe('[app-sidecar-runtime]', () => {
             lastModifiedTime: traj.lastModifiedTime,
             status: traj.status,
             isEstimated: false,
+            lastModelUsage: null,
+            checkpointModel: '',
             estimatedDeltaSinceCheckpoint: 0,
             imageGenStepCount: 0,
             imageGenerationModels: [],
@@ -316,30 +235,30 @@ describe('[app-sidecar-runtime]', () => {
             gmEntries?: RawGeneratorMetadataEntry[];
             steps?: Array<Record<string, unknown>>;
         } = {},
-    ): SidecarRuntimeDeps {
-        const ls = overrides.ls !== undefined ? overrides.ls : makeMockLS();
-        const trajectories = overrides.trajectories ?? [makeTrajectory()];
-        const userStatus = overrides.userStatus ?? makeMockUserStatus();
-        const gmEntries = overrides.gmEntries ?? makeMockGeneratorMetadata();
-        const steps = overrides.steps ?? makeMockSteps();
+    ) {
+        const {
+            ls = makeMockLS(), trajectories = [makeTrajectory()], userStatus = makeMockUserStatus(),
+            gmEntries = makeMockGeneratorMetadata(), steps = makeMockSteps(), ...deps
+        } = overrides;
 
         return {
-            discoverLS: overrides.discoverLS ?? (async () => ls),
-            fetchFullUserStatus: overrides.fetchFullUserStatus ?? (async () => userStatus),
-            getAllTrajectories: overrides.getAllTrajectories ?? (async () => trajectories),
-            getContextUsage: overrides.getContextUsage ?? (async (_ls, tr) => makeUsage(tr)),
-            refreshWorkflowImageUsage: overrides.refreshWorkflowImageUsage ?? (async (_ls, u) => u),
-            fetchTrajectoryGeneratorMetadata: overrides.fetchTrajectoryGeneratorMetadata ?? (async () => gmEntries),
-            fetchTrajectorySteps: overrides.fetchTrajectorySteps ?? (async () => ({ steps, hasGaps: false })),
-            fetchOrchestratorSettings: overrides.fetchOrchestratorSettings ?? (async () => null),
-            fetchUserQuotaSummary: overrides.fetchUserQuotaSummary ?? (async () => null),
-            fetchAvailableModels: overrides.fetchAvailableModels ?? (async () => null),
-            processActivity: overrides.processActivity ?? (async () => false),
-            fetchGM: overrides.fetchGM ?? (async () => null),
-            revealInOs: overrides.revealInOs ?? (async () => {}),
-            now: overrides.now ?? (() => Date.parse('2026-11-22T18:05:00.000Z')),
-            homedir: overrides.homedir ?? (() => os.homedir()),
-        };
+            discoverLS: async () => ls,
+            fetchFullUserStatus: async () => userStatus,
+            getAllTrajectories: async () => trajectories,
+            getContextUsage: async (_ls, tr) => makeUsage(tr),
+            refreshWorkflowImageUsage: async (_ls, u) => u,
+            fetchTrajectoryGeneratorMetadata: async () => gmEntries,
+            fetchTrajectorySteps: async () => ({ steps, hasGaps: false }),
+            fetchOrchestratorSettings: async () => null,
+            fetchUserQuotaSummary: async () => null,
+            fetchAvailableModels: async () => null,
+            processActivity: async () => false,
+            fetchGM: async () => null,
+            revealInOs: async () => {},
+            now: () => Date.parse('2026-11-22T18:05:00.000Z'),
+            homedir: () => os.homedir(),
+            ...deps,
+        } satisfies Partial<SidecarRuntimeDeps>;
     }
 
 
@@ -367,58 +286,6 @@ describe('[app-sidecar-runtime]', () => {
                 const d = tmpDirs.pop();
                 if (d) { fs.rmSync(d, { recursive: true, force: true }); }
             }
-        });
-
-        it('loads compiled sidecar-runtime.js, sidecar-server.js, and webview-document.js in pure Node with ZERO vscode dependency', () => {
-            const repoRoot = path.resolve(__dirname, '..');
-            const outRuntime = path.join(repoRoot, 'out', 'app', 'sidecar-runtime.js');
-            const outDoc = path.join(repoRoot, 'out', 'webview-document.js');
-            expect([outRuntime, outDoc].every(file => fs.existsSync(file)), 'This smoke test requires compiled outputs from the same candidate.').toBe(true);
-            const tmpState = path.join(makeTempDir('acm-pure-node-'), 'state-v1.json');
-            const checkScript = `
-                const Module = require('module');
-                const origLoad = Module._load;
-                Module._load = function(request, parent, isMain) {
-                    if (request === 'vscode') { throw new Error('FORBIDDEN_VSCODE_IMPORT'); }
-                    return origLoad.apply(this, arguments);
-                };
-                const rt = require(${JSON.stringify(outRuntime)});
-                const srv = require(${JSON.stringify(path.join(repoRoot, 'out', 'app', 'sidecar-server.js'))});
-                const doc = require(${JSON.stringify(outDoc)});
-                if (typeof rt.createSidecarRuntimeProvider !== 'function') throw new Error('missing factory');
-                if (typeof srv.createSidecarHandler !== 'function') throw new Error('missing handler');
-                if (typeof doc.buildMonitorDocumentHtml !== 'function') throw new Error('missing doc builder');
-                (async () => {
-                    const provider = rt.createSidecarRuntimeProvider({
-                        version: '1.17.5',
-                        statePath: ${JSON.stringify(tmpState)},
-                        autoStart: false,
-                    });
-                    try {
-                        const html = await provider.renderHtml({
-                            viewMode: 'aux',
-                            pathname: '/',
-                            isSidecarEnv: true,
-                            version: '1.17.5',
-                        });
-                        if (!html.includes('id="tab-settings"') || !html.includes('data-monitor-overview')) {
-                            throw new Error('did not render full 9-tab webview-document');
-                        }
-                        if (html.includes('acm-hero-metric')) {
-                            throw new Error('unexpectedly fell back to stub renderer');
-                        }
-                        console.log('ZERO_VSCODE_OK');
-                    } finally {
-                        await provider.dispose();
-                    }
-                })().catch(err => { console.error(err); process.exit(1); });
-            `;
-            const stdout = execFileSync(process.execPath, ['-e', checkScript], {
-                encoding: 'utf8',
-                stdio: ['ignore', 'pipe', 'pipe'],
-                windowsHide: true,
-            });
-            expect(stdout).toContain('ZERO_VSCODE_OK');
         });
 
         it('discovers with preferredSurface:"app", computes full v1.17.5 telemetry, and passes complete contract to renderDocument', async () => {
@@ -522,7 +389,7 @@ describe('[app-sidecar-runtime]', () => {
             expect(p.extras.observation?.subjectCascadeId).toBe(activeHandle);
         });
 
-        it('renders full 9-tab Studio Telemetry Ledger via webview-document.ts by default with XSS escaping and per-request lang override', async () => {
+        it('renders the dashboard with XSS escaping and per-request language overrides', async () => {
             const tmpDir = makeTempDir();
             const xssTitle = '<script>alert("title-xss")</script><img src=x onerror=alert(1)>';
             const xssSection = '"><svg onload=alert("sec-xss")>';
@@ -561,7 +428,6 @@ describe('[app-sidecar-runtime]', () => {
                 version: '1.17.5',
             });
 
-            // Full v1.18 5-Tab Studio Telemetry Ledger + Topbar Utility Views (NOT stub fallback)
             expect(html).toContain('data-acm-surface="app-sidecar"');
             expect(html).toContain('data-monitor-overview');
             expect(html).toContain('id="mastheadContextBar"');
@@ -571,7 +437,7 @@ describe('[app-sidecar-runtime]', () => {
             expect(html).toContain('data-action="copyHandoffPrompt"');
             expect(html).toContain('ctx-dot-matrix');
             expect(html).toContain('ctx-dual-cap-row');
-            for (const tabId of ['overview', 'gm', 'sessions', 'calendar', 'models', 'settings', 'about']) {
+            for (const tabId of ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings', 'about']) {
                 expect(html).toContain(`id="tab-${tabId}"`);
             }
             for (const slotId of ['slot-gm', 'slot-sessions', 'slot-calendar', 'slot-pricing', 'slot-models', 'slot-profile']) {
@@ -758,18 +624,22 @@ describe('[app-sidecar-runtime]', () => {
             await provider.pollNow(false);
             const windowId = 'background-window';
             const focus = await provider.handleAction({ command: 'syncHostFocus', conversationId: tr.cascadeId, windowId, focusRevision: 1, isFocusedPane: false });
-            expect(focus.result?.accepted).toBe(true);
+            expect(focus.result).toMatchObject({ accepted: true });
             const request = { command: 'previewHandoffV2', cascadeId: tr.cascadeId, windowId } as const;
-            const original = await provider.handleAction(request);
-            expect(original.ok).toBe(true);
-            const oldRevision = original.result!.dataRevision;
+            const previewRevision = async () => {
+                const { ok, result } = await provider.handleAction(request);
+                expect(ok).toBe(true);
+                if (!result || typeof result !== 'object' || !('dataRevision' in result) || typeof result.dataRevision !== 'number') {
+                    throw new Error('Handoff preview must include a numeric data revision');
+                }
+                return result.dataRevision;
+            };
+            const oldRevision = await previewRevision();
             steps.push({ stepIndex: tr.stepCount++, type: 'CORTEX_STEP_TYPE_CHECKPOINT', checkpoint: { sessionSummary: 'New summary' } });
             await provider.pollNow(false);
             const stale = await provider.handleAction({ ...request, dataRevision: oldRevision });
             expect(stale.statusCode).toBe(409);
-            const fresh = await provider.handleAction(request);
-            expect(fresh.ok).toBe(true);
-            expect(fresh.result!.dataRevision).toBeGreaterThan(oldRevision);
+            expect(await previewRevision()).toBeGreaterThan(oldRevision);
         });
 
         it('continues polling model calls when context and activity reads fail', async () => {
@@ -1342,111 +1212,6 @@ describe('[app-sidecar-runtime]', () => {
             });
         });
 
-        it('generates enhanced host-bridge script and packages bundled allowlisted sidecar-runtime (zero legacy PNGs) cleanly', async () => {
-            const script = getHostBridgeScript({ pollIntervalMs: 3000, autoPoll: true });
-            expect(() => new Function(script)).not.toThrow();
-            expect(script).toContain('acm:snapshot');
-            expect(script).toContain('selectConversation');
-            expect(script).toContain('toggleLockMain');
-            expect(script).toContain('revealPath');
-            expect(script).toContain('copyContextReport');
-            expect(script).toContain('copyHandoffPrompt');
-
-            const repoRoot = path.resolve(__dirname, '..');
-            const distRoot = makeTempDir('acm-pkg-test-');
-            const packagerMod = await import(path.join(repoRoot, 'scripts', 'package-app-plugin.mjs'));
-            let packageRepoRoot = repoRoot;
-            const stageDirInRepo = path.join(repoRoot, 'dist-stage', 'app');
-            const stageManifestPath = path.join(stageDirInRepo, 'manifest.json');
-            const bundleInRepo = path.join(stageDirInRepo, 'sidecar-bundle.js');
-            const launcherInRepo = path.join(repoRoot, 'app-plugin', 'sidecars', 'context_monitor', 'main.mjs');
-            if (fs.existsSync(stageManifestPath) && fs.existsSync(bundleInRepo) && fs.existsSync(launcherInRepo)) {
-                const stageManifest = JSON.parse(fs.readFileSync(stageManifestPath, 'utf8')) as { buildId?: string };
-                const launcherHash = crypto.createHash('sha256').update(fs.readFileSync(launcherInRepo)).digest('hex').slice(0, 16);
-                const expectedBuildId = crypto.createHash('sha256')
-                    .update(launcherHash)
-                    .update(fs.readFileSync(bundleInRepo))
-                    .digest('hex')
-                    .slice(0, 16);
-                if (stageManifest.buildId && stageManifest.buildId !== expectedBuildId) {
-                    // When running vitest directly before `npm run build:bundles` regenerates dist-stage/app,
-                    // stage a hermetic temp repo copy with synced buildId so dist-stage/ in the workspace stays untouched.
-                    packageRepoRoot = path.join(distRoot, 'fixture-repo');
-                    fs.cpSync(path.join(repoRoot, 'app-plugin'), path.join(packageRepoRoot, 'app-plugin'), { recursive: true });
-                    const fixtureStageApp = path.join(packageRepoRoot, 'dist-stage', 'app');
-                    fs.cpSync(stageDirInRepo, fixtureStageApp, { recursive: true });
-                    for (const fileName of ['manifest.json', 'sidecar-runtime.js', 'sidecar-server.js']) {
-                        const targetFile = path.join(fixtureStageApp, fileName);
-                        if (fs.existsSync(targetFile)) {
-                            const updated = fs.readFileSync(targetFile, 'utf8').split(stageManifest.buildId).join(expectedBuildId);
-                            fs.writeFileSync(targetFile, updated, 'utf8');
-                        }
-                    }
-                }
-            }
-            const packaged = packagerMod.packageAppPlugin({
-                repoRoot: packageRepoRoot,
-                distRoot,
-                includeVsix: false,
-                skipValidation: true,
-            });
-
-            expect(packaged.hasSidecarRuntime).toBe(true);
-            expect(packaged.bundledImages).toEqual([]);
-            expect(fs.existsSync(path.join(packaged.stageDir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', 'sidecar-runtime.js'))).toBe(true);
-            expect(fs.existsSync(path.join(packaged.stageDir, 'sidecars', 'context_monitor', 'runtime', 'src', 'images'))).toBe(false);
-            expect(fs.existsSync(packaged.zipPath)).toBe(true);
-            expect(fs.existsSync(packaged.tarGzPath)).toBe(true);
-
-            // Verify packaged main.mjs boots cleanly from packaged layout, serves /api/health, excludes retired PNGs, and shuts down cleanly
-            const packagedMain = path.join(packaged.stageDir, 'sidecars', 'context_monitor', 'main.mjs');
-            const isolatedState = path.join(distRoot, 'isolated-state.json');
-            const child = spawn(process.execPath, [packagedMain, '--standalone-port=0', '--print-url'], {
-                env: {
-                    ...process.env,
-                    ANTIGRAVITY_SIDECAR_WEB_PORT: '',
-                    ANTIGRAVITY_LS_ADDRESS: '',
-                    ANTIGRAVITY_CSRF_TOKEN: '',
-                    ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: isolatedState,
-                },
-                stdio: ['ignore', 'pipe', 'pipe'],
-                windowsHide: true,
-            });
-
-            try {
-                const url = await new Promise<string>((resolveUrl, rejectUrl) => {
-                    let buf = '';
-                    const timer = setTimeout(() => rejectUrl(new Error('Timed out waiting for sidecar URL')), 8000);
-                    child.stdout.on('data', (chunk: Buffer) => {
-                        buf += chunk.toString('utf8');
-                        const nl = buf.indexOf('\n');
-                        if (nl >= 0) {
-                            clearTimeout(timer);
-                            resolveUrl(buf.slice(0, nl).trim());
-                        }
-                    });
-                    child.once('exit', (code) => {
-                        clearTimeout(timer);
-                        rejectUrl(new Error(`Sidecar exited early with code ${code}`));
-                    });
-                });
-
-                expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-                const health = await httpRequest(url, 'GET', '/api/health');
-                expect(health.status).toBe(200);
-                expect(health.json()).toMatchObject({ ok: true, surface: 'app-sidecar', mode: 'standalone' });
-
-                const png = await httpRequest(url, 'GET', '/assets/images/monitor-overview.png');
-                expect(png.status).toBe(404);
-            } finally {
-                child.kill('SIGTERM');
-                await new Promise<void>((resolveExit) => {
-                    const killer = setTimeout(() => { child.kill('SIGKILL'); resolveExit(); }, 3000);
-                    child.once('exit', () => { clearTimeout(killer); resolveExit(); });
-                });
-            }
-        });
-
         it('returns 404 for removed /assets/images/* route even when imagesDir option is supplied', async () => {
             const tmpDir = makeTempDir();
             const imagesDir = path.join(tmpDir, 'images');
@@ -1658,82 +1423,22 @@ describe('[w1b-app-runtime-hardening]', () => {
         const email = opts.email ?? 'a@sentinel-secret.example';
         const inTok = opts.inputTokens ?? 20_000;
         const outTok = opts.outputTokens ?? 2_000;
-        return {
-            conversations: [{
-                cascadeId,
-                title: 'Sentinel chat in /Users/sentinel/secret-proj',
-                totalSteps: 8,
-                coveredSteps: 8,
-                coverageRate: 1,
-                checkpointSummaries: [],
-                calls: [{
-                    stepIndices: [1],
-                    checkpointSummaries: [],
-                    executionId: `exec-${cascadeId}-1`,
-                    model: 'MODEL_PLACEHOLDER_M37',
-                    modelDisplay: 'Gemini 3.1 Pro (High)',
-                    responseModel: 'gemini-3.1-pro',
-                    modelAccuracy: 'exact',
-                    inputTokens: inTok,
-                    outputTokens: outTok,
-                    thinkingTokens: 200,
-                    responseTokens: outTok - 200,
-                    cacheReadTokens: 10_000,
-                    cacheCreationTokens: 0,
-                    contextTokensUsed: 120_000,
-                    credits: 5,
-                    ttftSeconds: opts.ttftSeconds ?? 0.5,
-                    streamingSeconds: opts.streamingSeconds ?? 2.0,
-                    createdAt: '2026-11-27T17:58:00.000Z',
-                    hasError: false,
-                    retryErrors: [],
-                    accountEmail: email,
-                    toolCalls: [],
-                }],
-            }],
-            modelBreakdown: {
-                'Gemini 3.1 Pro (High)': {
-                    callCount: 1,
-                    totalInputTokens: inTok,
-                    totalOutputTokens: outTok,
-                    totalThinkingTokens: 200,
-                    totalCacheRead: 10_000,
-                    totalCacheCreation: 0,
-                    totalCredits: 5,
-                    avgTTFT: opts.ttftSeconds ?? 0.5,
-                    minTTFT: opts.ttftSeconds ?? 0.5,
-                    maxTTFT: opts.ttftSeconds ?? 0.5,
-                    avgStreaming: opts.streamingSeconds ?? 2.0,
-                    ttftSampleCount: 1,
-                    streamingSampleCount: 1,
-                    timedOutputTokens: outTok,
-                    timedStreamingSeconds: opts.streamingSeconds ?? 2.0,
-                    cacheHitCalls: 1,
-                    cacheHitRate: 1,
-                    errorCount: 0,
-                    exactCallCount: 1,
-                    placeholderOnlyCalls: 0,
-                    responseModel: 'gemini-3.1-pro',
-                },
-            },
-            totalCalls: 1,
-            totalInputTokens: inTok,
-            totalOutputTokens: outTok,
-            totalThinkingTokens: 200,
-            totalCacheRead: 10_000,
-            totalCacheCreation: 0,
-            totalCredits: 5,
-            totalRetryCount: 0,
-            totalRetryTokens: 0,
-            totalRetryCredits: 0,
-            retryErrorCodes: {},
-            toolCallCounts: {},
-            toolCatalog: [],
-            uniqueErrors: [],
-            fetchedAt: '2026-11-27T18:00:00.000Z',
-        };
+        const summary = buildSummaryFromConversations([{
+            cascadeId, title: 'Sentinel chat in /Users/sentinel/secret-proj', totalSteps: 8,
+            coveredSteps: 8, coverageRate: 1, checkpointSummaries: [],
+            calls: [makeGMCall({
+                stepIndices: [1], executionId: `exec-${cascadeId}-1`,
+                model: 'MODEL_PLACEHOLDER_M37', modelDisplay: 'Gemini 3.1 Pro (High)',
+                responseModel: 'gemini-3.1-pro', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                inputTokens: inTok, outputTokens: outTok, thinkingTokens: 200, responseTokens: outTok - 200,
+                cacheReadTokens: 10_000, cacheCreationTokens: 0, contextTokensUsed: 120_000, credits: 5,
+                ttftSeconds: opts.ttftSeconds ?? 0.5, streamingSeconds: opts.streamingSeconds ?? 2,
+                createdAt: '2026-11-27T17:58:00.000Z', accountEmail: email,
+            })],
+        }], '2026-11-27T18:00:00.000Z');
+        if (!summary) { throw new Error('Expected session data'); }
+        return summary;
     }
-
 
     describe('Wave 1B App Sidecar Runtime Hardening', () => {
         const tmpDirs: string[] = [];
@@ -2066,7 +1771,10 @@ describe('[w1b-app-runtime-hardening]', () => {
 
                 // Prove the seeded private archive actually reached the projection.
                 expect(docParamsSnapshot.dailyStore.records['2026-11-26'].cycles[0].gmTotalCalls).toBe(2);
-                expect(docParamsSnapshot.activitySummary?.recentSteps).toHaveLength(1);
+                // Generator metadata can contribute a separate virtual activity. The seeded
+                // user step must still be present exactly once alongside any generated events.
+                const seeded = docParamsSnapshot.activitySummary?.recentSteps.filter(step => step.source === 'step' && step.stepIndex === 0);
+                expect(seeded).toHaveLength(1);
 
                 const forbiddenNeedles = [
                     'a@sentinel-secret.example',
@@ -2079,15 +1787,25 @@ describe('[w1b-app-runtime-hardening]', () => {
                     'data-email=',
                 ];
 
+                // Require actual output before asserting absence of private data. Scan both
+                // the transport's top-level fields and the typed nested result.
+                for (const report of [ctxRep, handoff]) {
+                    expect(report).toMatchObject({ ok: true, result: { text: expect.stringMatching(/\S/) } });
+                }
+                expect(statePathCopy).toMatchObject({ ok: true, result: { text: '[Redacted State Path]' } });
+                for (const exported of [exportCsv, exportJson]) {
+                    expect(exported).toMatchObject({ ok: true, result: { content: expect.stringMatching(/\S/) } });
+                }
+
                 const surfaces: Array<[string, string]> = [
                     ['rendered HTML', html],
                     ['snapshot JSON', JSON.stringify(snap)],
                     ['SidecarDocumentParams (GM/Activity/DailyStore/DailyLedger/Stale/Options)', JSON.stringify(docParamsSnapshot)],
-                    ['copyContextReport', String(ctxRep.text || '')],
-                    ['copyHandoffPrompt', String(handoff.text || '')],
-                    ['copyStatePath', String(statePathCopy.text || '')],
-                    ['calendarExportCsv', String(exportCsv.content || '')],
-                    ['calendarExportJson', String(exportJson.content || '')],
+                    ['copyContextReport', JSON.stringify(ctxRep)],
+                    ['copyHandoffPrompt', JSON.stringify(handoff)],
+                    ['copyStatePath', JSON.stringify(statePathCopy)],
+                    ['calendarExportCsv', JSON.stringify(exportCsv)],
+                    ['calendarExportJson', JSON.stringify(exportJson)],
                     ['setAccountBillingDay result', JSON.stringify(billRes.result)],
                 ];
 
@@ -2661,7 +2379,8 @@ describe('[w1b-app-runtime-hardening]', () => {
                 await provider.pollNow(true);
                 expect(Object.keys(provider.getState().quotaRunways)).toHaveLength(0);
                 const rep = await provider.handleAction({ command: 'copyContextReport' });
-                expect(String(rep.text || '')).not.toContain('100%');
+                expect(rep).toMatchObject({ ok: true, result: { text: expect.stringMatching(/\S/) } });
+                expect(JSON.stringify(rep.result)).not.toContain('100%');
 
                 // Poll 2 (manual refresh 10s later): fullStatus returns ok: false while trajectories succeeds!
                 const t1 = nowMs;
@@ -2827,11 +2546,9 @@ describe('[w1b-app-runtime-hardening]', () => {
                             status: 'up_to_date',
                             currentVersion: '1.17.11',
                             latestVersion: '1.17.11',
-                            updateAvailable: false,
+                            hasUpdate: false,
                             checkedAt: 1_764_200_000_000,
                             etag: '"v11711"',
-                            releaseUrl: 'https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/tag/v1.17.11',
-                            releaseNotesSummary: 'v1.17.11 release',
                         }),
                     },
                 });

@@ -19,7 +19,7 @@ import {
 import { ROUTE_MAP } from './core/tab-routes';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { forgetPollBackend, registerPollBackend } from './core/poll-coordinator';
+import { backendPollBreaker, forgetPollBackend, pollDigest, registerPollBackend } from './core/poll-coordinator';
 import { LSInfo } from './discovery';
 import {
     discoverPreferredBackend,
@@ -63,7 +63,7 @@ import {
     type UserQuotaSummary,
 } from './models';
 import { rpcCall } from './rpc-client';
-import { StatusBarManager, formatContextLimit, setTooltipDiagLogger } from './statusbar';
+import { StatusBarManager, formatContextLimit, quotaStatusBarConfiguration, setTooltipDiagLogger } from './statusbar';
 import {
     getIdeLocaleSources,
     getLanguage,
@@ -1033,7 +1033,8 @@ function mirrorVscodeKeysFromAppSettings(
     prevPlan: SubscriptionPlanPresetId,
     initialDiskKeys?: ReadonlySet<string>,
 ): void {
-    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+    // null reads shared defaults without binding the mirror to an editor's folder.
+    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor', null);
     if (typeof cfg.update !== 'function') { return; }
 
     const updates: Array<[string, unknown]> = [];
@@ -1088,7 +1089,7 @@ function hydrateSharedAppSettingsFromDisk(initialLoad: boolean): {
     const rawDisk = durableFileGlobalState.get<Record<string, unknown> | null>('appSettings', null);
     const hasRawDiskObj = Boolean(rawDisk && typeof rawDisk === 'object' && !Array.isArray(rawDisk));
     const diskNormalized = durableState.getAppSettings();
-    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor', null);
     const configuredAppearance = panelAppearanceSettings(
         Object.fromEntries(PANEL_APPEARANCE_KEYS.map(key => [key, cfg.get(key)])),
     );
@@ -2160,11 +2161,6 @@ function discoverLanguageServer(
         log: logger,
         preferredSurface: 'ide',
         supportDir: getIdePollSupportDir(),
-    }).then((ls) => {
-        if (ls) {
-            registerIdePollBackend(ls, signal);
-        }
-        return ls;
     });
 }
 
@@ -2683,7 +2679,8 @@ function runwaySubstantiveSig(s: SerializedQuotaRunwayState): string {
     const weekly = Object.entries(s.weeklyBuckets ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, w]) => {
         const b = w.buckets.at(-1);
         return [k, w.key, w.lastFraction ?? null, w.lastResetTimeMs ?? null, w.offlineGapCount, w.fractionalResetCount, w.buckets.length,
-            b ? [b.hourEpoch, b.localDateKey, b.utcOffsetMin, b.startFraction, b.endFraction, b.burnFraction, b.hasUserActivity, b.activeMs, b.surfaces] : null];
+            // Elapsed active time alone can use the heartbeat or shutdown checkpoint.
+            b ? [b.hourEpoch, b.localDateKey, b.utcOffsetMin, b.startFraction, b.endFraction, b.burnFraction, b.hasUserActivity, b.surfaces] : null];
     });
     return JSON.stringify([pools, weekly]);
 }
@@ -2728,12 +2725,17 @@ function getCurrentWeeklyQuotaRunways(nowMs = Date.now()): Record<string, Weekly
     return out;
 }
 
+function verifiedRunwayAccount(): string {
+    return userInfoVerifiedGeneration === modelMetadataGeneration ? cachedUserInfo?.email?.trim() || '' : '';
+}
+
 function recordQuotaRunwaysFromState(
     configs: ModelConfig[],
     quotaSummary?: UserQuotaSummary | null,
     nowMs = Date.now(),
 ): void {
     const acct = cachedUserInfo?.email || currentAccountEmail || 'default';
+    const owner = verifiedRunwayAccount();
     const hasActivityEvidence = (lastGmCallActivityMs > 0 && (nowMs - lastGmCallActivityMs) < 300_000)
         || lastTrajectories.some(t => t.status === CascadeStatus.RUNNING);
     const recordedPools = new Set<string>();
@@ -2747,7 +2749,7 @@ function recordQuotaRunwaysFromState(
                 if (!recordedPools.has(poolKey)) {
                     recordedPools.add(poolKey);
                     const resetMs = win.resetTime ? parsePositivePoolResetMs(win.resetTime) : null;
-                    quotaRunwayTracker.record(poolKey, win.remainingFraction, nowMs, resetMs);
+                    quotaRunwayTracker.record(poolKey, win.remainingFraction, nowMs, resetMs, owner);
                     quotaRunwayTracker.recordWeeklyObservation({
                         account: acct,
                         pool: poolKey,
@@ -2784,7 +2786,7 @@ function recordQuotaRunwaysFromState(
         if (!recordedPools.has(poolKey) && group.minimum !== null) {
             recordedPools.add(poolKey);
             const resetMs = group.resetTime ? parsePositivePoolResetMs(group.resetTime) : null;
-            quotaRunwayTracker.record(poolKey, group.minimum, nowMs, resetMs);
+            quotaRunwayTracker.record(poolKey, group.minimum, nowMs, resetMs, owner);
             quotaRunwayTracker.recordWeeklyObservation({
                 account: acct,
                 pool: poolKey,
@@ -2825,6 +2827,7 @@ function recordQuotaRunwaysFromState(
 function getCurrentQuotaRunways(nowMs = Date.now()): Record<string, QuotaRunwayEstimate> {
     const isCustomActive = isCustomModel(currentUsage?.model, currentUsage?.modelDisplayName);
     return quotaRunwayTracker.estimateAll(nowMs, {
+        account: verifiedRunwayAccount(),
         modelId: currentUsage?.model,
         modelLabel: currentUsage?.modelDisplayName,
         isCustomModel: isCustomActive,
@@ -3364,12 +3367,11 @@ export function resolveIdeEffectiveShowQuotaValue(): {
     panelShowQuotaValue: boolean;
     statusBarShowQuotaValue: boolean;
 } {
-    const activeEditorUri = (vscode.window as unknown as { activeTextEditor?: { document?: { uri?: vscode.Uri } } }).activeTextEditor?.document?.uri;
-    const resourceUri = activeEditorUri ?? vscode.workspace.workspaceFolders?.[0]?.uri;
-    const cfg = vscode.workspace.getConfiguration('antigravityContextMonitor', resourceUri);
-    const panelVal = Boolean(sharedAppSettings.showQuotaValue || cfg.get<boolean>('showQuotaValue', false));
-    const barInspect = typeof cfg.inspect === 'function'
-        ? cfg.inspect<boolean>('statusBar.showQuotaValue')
+    const panelCfg = vscode.workspace.getConfiguration('antigravityContextMonitor');
+    const panelVal = Boolean(sharedAppSettings.showQuotaValue || panelCfg.get<boolean>('showQuotaValue', false));
+    const barCfg = quotaStatusBarConfiguration();
+    const barInspect = typeof barCfg.inspect === 'function'
+        ? barCfg.inspect<boolean>('statusBar.showQuotaValue')
         : undefined;
     const explicitBarSetting = barInspect
         ? (barInspect.workspaceFolderValue
@@ -3382,7 +3384,7 @@ export function resolveIdeEffectiveShowQuotaValue(): {
             panelVal
             || sharedAppSettings.statusBarShowQuotaValue
             || sharedAppSettings.statusbarShowQuotaValue
-            || cfg.get<boolean>('statusBar.showQuotaValue', false),
+            || barCfg.get<boolean>('statusBar.showQuotaValue', false),
         );
     return { panelShowQuotaValue: panelVal, statusBarShowQuotaValue: barVal };
 }
@@ -3929,6 +3931,7 @@ function panelCascadeId(): string | undefined {
 
 function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
     const gmSummary = gmTracker.getUiSummary();
+    const gmFullSummary = gmTracker.getUiFullSummary();
     const activeId = panelCascadeId();
     const costs = computeLiveCostSnapshot(gmSummary, activeId);
     const workspaceUris = getWorkspaceUris();
@@ -3968,8 +3971,8 @@ function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
         archives: activityTracker?.getArchives(),
         activityTracker,
         gmSummary,
-        gmFullSummary: gmTracker.getUiFullSummary(),
-        gmConversations: monitorStore.getGMConversations(),
+        gmFullSummary,
+        gmConversations: monitorStore.getLiveGMConversations(gmFullSummary?.conversations),
         pricingStore,
         dailyStore,
         storageDiagnostics: getStorageDiagnostics(),
@@ -4135,6 +4138,9 @@ export function applyLiveModelStatus(
         cachedQuotaSummary = null;
         handlers.replaceConfigs([]);
         statusBar?.setQuotaSummary(null);
+        statusBar?.setQuotaRunways(null);
+        lastWeeklyQuotaRunways = {};
+        statusBar?.setWeeklyQuotaRunways({});
         return false;
     }
     if (fullStatus.configs.length === 0 && !fullStatus.userInfo) {
@@ -4484,7 +4490,7 @@ export function setAccountBillingDay(email: string, day: number): boolean {
  */
 function handleAccountSwitchIfNeeded(newEmail: string): boolean {
     if (!newEmail) { return false; }
-    const ownerId = currentAccountEmail !== newEmail ? durableState.restoredAccountId(newEmail) : null;
+    const ownerId = currentAccountEmail !== newEmail ? durableState.restoredAccountId(newEmail, quotaRunwayTracker) : null;
     if (ownerId) {
         gmTracker.rebindRestoredAccount(ownerId, newEmail);
         dailyLedger.rebindRestoredAccount(ownerId, newEmail);
@@ -5223,7 +5229,7 @@ export function activate(context: vscode.ExtensionContext): void {
             const affectsShared = (key: string) => (!mirroring || key === 'showPanelHoverTooltips' || isPanelAppearanceKey(key))
                 && e.affectsConfiguration(`antigravityContextMonitor.${key}`);
             if (e.affectsConfiguration('antigravityContextMonitor')) {
-                const cfgNow = vscode.workspace.getConfiguration('antigravityContextMonitor');
+                const cfgNow = vscode.workspace.getConfiguration('antigravityContextMonitor', null);
                 const patch: Partial<AppSettings> = {};
                 let anyChanged = false;
                 let orchModeChanged = false;
@@ -5763,7 +5769,9 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         || (selectedRevision !== undefined && windowSelectionState.selectionRevision !== selectedRevision);
     const invalidateBackend = () => { invalidateLiveModelMetadata(); pollEpoch = backendEpoch; };
     const refreshStatus = async (ls: LSInfo, label: string) => {
-        if (!pollCadence.claimStatus(getLsAuthority(ls), vscode.window.state?.focused !== false, performance.now())) { return; }
+        // A restarted backend may rotate credentials without changing its port or PID.
+        const identity = pollDigest(JSON.stringify([getLsAuthority(ls), ls.csrfToken]));
+        if (!pollCadence.claimStatus(identity, vscode.window.state?.focused !== false, performance.now())) { return; }
         try {
             const fullStatus = await fetchFullStatusViaPollCache(pollCache, ls, signal);
             if (stale()) { return; }
@@ -5776,9 +5784,6 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         }
     };
     let lsInfo = cachedLsInfo;
-    if (lsInfo) {
-        registerIdePollBackend(lsInfo, signal);
-    }
     const fetchMemberMetadata = (ls: LSInfo, id: string) => pollCache.getOrFetch(
         { backendEpoch, authority: getLsAuthority(ls), method: 'GetCascadeTrajectoryGeneratorMetadata', cascadeId: id, range: 'all', branchRevision: 'manifest-member' },
         signal => fetchTrajectoryGeneratorMetadataResult(ls, id, signal),
@@ -5808,8 +5813,10 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         // 2. Discover LS (with caching + fast hint-change reconnect + periodic revalidation)
         if (lsInfo) {
             const activeHint = getActiveBackendHint();
-            if (!doesConnectionMatchActiveHint(lsInfo, activeHint)) {
-                log('Active IDE backend connection changed — forcing LS re-discovery');
+            // Registering a backend clears its authentication breaker. Only
+            // rediscovery may resume a backend paused after an auth failure.
+            if (backendPollBreaker(lsInfo).needsRediscovery || !doesConnectionMatchActiveHint(lsInfo, activeHint)) {
+                log('Active IDE backend expired or changed — forcing LS re-discovery');
                 forgetPollBackend(lsInfo);
                 cachedLsInfo = null;
                 lsInfo = null;
@@ -5817,6 +5824,8 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                 lsRevalidationCounter = 0;
                 consecutiveIdlePolls = 0;
                 stalenessConfirmedIdle = false;
+            } else {
+                registerIdePollBackend(lsInfo, signal);
             }
         }
         if (!lsInfo) {
