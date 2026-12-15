@@ -5798,4 +5798,3 @@ function buildLedgerSettledPanel(entries: LedgerSettledEntry[]): string {
         <div class="pending-archive-note">${actBiHtml(291)}</div>
     </div>`;
 }
-
