@@ -198,7 +198,7 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
         expect(r2.cacheMisses).toBe(0);
     });
 
-    it('W1A-FIX-8 #5: reads active uncheckpointed WAL in an unwritable (0o555) directory even when main .db mtime is stale', async () => {
+    it.each([false, true])('W1A-FIX-8 #5: reads active uncheckpointed WAL in an unwritable directory with stale main mtime (large: %s)', async large => {
         const DatabaseSync = requireNodeSqlite();
         const writerDir = tracker.make('acm-wal-writer-');
         const readonlyRoot = tracker.make('acm-wal-ro-');
@@ -238,10 +238,16 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
             `);
             writerDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(0, committedBlob, committedBlob.length);
+            if (large) { writerDb.exec('CREATE TABLE padding (bytes BLOB); INSERT INTO padding VALUES (zeroblob(600000));'); }
             writerDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+            if (large) { writerDb.exec('INSERT INTO padding VALUES (zeroblob(600000));'); }
             writerDb.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(1, uncheckpointedBlob, uncheckpointedBlob.length);
 
             const writerWalPath = `${writerDbPath}-wal`;
+            if (large) {
+                expect(fs.statSync(writerDbPath).size).toBeGreaterThan(512 * 1024);
+                expect(fs.statSync(writerWalPath).size).toBeGreaterThan(512 * 1024);
+            }
             expect(fs.existsSync(writerWalPath)).toBe(true);
             expect(fs.statSync(writerWalPath).size).toBeGreaterThan(0);
 
@@ -278,8 +284,11 @@ describe('Real-System Integration: Disposable SQLite Migration & Unwritable Acti
             expect(syncRes.days[1].inputTokens).toBe(25_000);
             expect(fs.readdirSync(convDir).sort()).toEqual(['sess-active-wal.db', 'sess-active-wal.db-wal']);
 
+            const original = [roDbPath, roWalPath].map(p => fs.readFileSync(p));
             const asyncScanner = new CliUsageScanner();
             const asyncRes = await asyncScanner.scanAsync({ cliRootDir: readonlyRoot, now, maxAgeDays: 30 });
+            expect(fs.readFileSync(roDbPath).equals(original[0])).toBe(true);
+            expect(fs.readFileSync(roWalPath).equals(original[1])).toBe(true);
             expect(asyncRes.status).toBe('ok');
             expect(asyncRes.days.map(d => d.date)).toEqual(['2026-11-19', '2026-11-20']);
             expect(asyncRes.days[0].inputTokens).toBe(40_000);

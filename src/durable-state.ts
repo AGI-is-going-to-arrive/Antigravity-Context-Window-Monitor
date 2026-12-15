@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { stageStateFile } from './core/clone-stage';
 import { QuotaRunwayTracker } from './quota-runway';
 import { sanitizeLinuxXdgDir } from './core/cdp-launcher-core';
 import {
@@ -3095,8 +3096,12 @@ export class DurableState {
     private readonly _retryDelayMs: number;
     private readonly _maxRetryAttempts: number;
     private _data: DurableStateFile;
-    private _baseData: DurableStateFile;
+    // The immutable serialized snapshot doubles as the 3-way merge base.
+    // Materialize it only for a concurrent edit or quota rollback.
     private _lastSerialized: string;
+    // A legacy file may have different key order or whitespace. Retain its
+    // bytes only until the first real write, never migrate on a no-op save.
+    private _originalBytes?: string;
     private _lastKnownMtimeMs: number | null = null;
     private _lastKnownSize: number | null = null;
     private _lastKnownIno: number | null = null;
@@ -3137,8 +3142,8 @@ export class DurableState {
             ? Math.floor(options.maxRetryAttempts)
             : DurableState.DEFAULT_MAX_RETRY_ATTEMPTS;
         this._data = this._load();
-        this._baseData = deepClone(this._data);
         this._lastSerialized = this._serialize(this._data);
+        if (this._originalBytes === this._lastSerialized) { this._originalBytes = undefined; }
     }
 
     globalBucket(fallback?: StateBucket): StateBucket {
@@ -3175,17 +3180,18 @@ export class DurableState {
     ): Promise<{ state: QuotaCapPersistedState; receipt: DurableStateCommitReceipt }> {
         const normalized = normalizeQuotaCapPersistedState(state);
         if (!this._unseenExternalGlobal.has('quotaCapState') && this._dirtyGlobalKeys.has('quotaCapState')) {
+            const base = (JSON.parse(this._lastSerialized) as DurableStateFile).global;
             const baseNorm = normalizeQuotaCapPersistedState(
-                isPlainObject(this._baseData.global.quotaCapState)
-                    ? this._baseData.global.quotaCapState
+                isPlainObject(base.quotaCapState)
+                    ? base.quotaCapState
                     : null,
             );
             if (deepEqual(normalized, baseNorm)) {
                 // Fast non-writing dirty-clear rollback is ONLY safe when no in-flight flush has
                 // already snapshotted the dirty revision (#R3.11a).
                 if (!this._flushInFlight) {
-                    if (hasOwn(this._baseData.global, 'quotaCapState')) {
-                        this._data.global.quotaCapState = deepClone(this._baseData.global.quotaCapState);
+                    if (hasOwn(base, 'quotaCapState')) {
+                        this._data.global.quotaCapState = base.quotaCapState;
                     } else {
                         delete this._data.global.quotaCapState;
                     }
@@ -3631,7 +3637,7 @@ export class DurableState {
             }
             const raw = fs.readFileSync(this._filePath, 'utf8');
             const clean = stripUtf8Bom(raw);
-            if (clean === this._lastSerialized) {
+            if (clean === (this._originalBytes ?? this._lastSerialized)) {
                 this._lastKnownMtimeMs = stat.mtimeMs;
                 this._lastKnownSize = stat.size;
                 this._lastKnownIno = stat.ino > 0 ? stat.ino : null;
@@ -3641,11 +3647,13 @@ export class DurableState {
             if (!diskData) {
                 return hadBufferedExternal;
             }
-            const prevBaseGlobal = this._baseData.global;
+            const base = JSON.parse(this._lastSerialized) as DurableStateFile;
+            const prevBaseGlobal = base.global;
             const merged = this._mergeWithDisk(
                 diskData,
                 this._data,
                 this._pendingVersion,
+                base,
             );
             for (const [k, v] of Object.entries(merged.global)) {
                 if (!this._dirtyGlobalKeys.has(k) && DEEP_MERGE_OBJECT_KEYS.has(k) && !deepEqual(prevBaseGlobal[k], v)) {
@@ -3657,8 +3665,8 @@ export class DurableState {
                 }
             }
             this._data = merged;
-            this._baseData = deepClone(diskData);
             this._lastSerialized = this._serialize(diskData);
+            this._originalBytes = clean === this._lastSerialized ? undefined : clean;
             this._lastKnownMtimeMs = stat.mtimeMs;
             this._lastKnownSize = stat.size;
             this._lastKnownIno = stat.ino > 0 ? stat.ino : null;
@@ -3774,6 +3782,7 @@ export class DurableState {
             this._lastKnownMtimeMs = stat.mtimeMs;
             this._lastKnownSize = stat.size;
             this._lastKnownIno = stat.ino > 0 ? stat.ino : null;
+            this._originalBytes = stripUtf8Bom(raw);
             return parsed;
         } catch {
             this._lastKnownMtimeMs = null;
@@ -3784,7 +3793,15 @@ export class DurableState {
     }
 
     private _serialize(data: DurableStateFile): string {
-        return JSON.stringify(data);
+        // Keep the v1 schema. Put volatile, variable-width observations after
+        // history so an extra digit in a counter cannot shift every session.
+        const { quotaRunwayState, quotaRunwayWeeklyBuckets, quotaCapState, quotaActiveTracking,
+            accountSnapshots, ...history } = data.global;
+        return JSON.stringify({
+            version: data.version,
+            workspaces: data.workspaces,
+            global: { ...history, quotaRunwayState, quotaRunwayWeeklyBuckets, quotaCapState, quotaActiveTracking, accountSnapshots },
+        });
     }
 
     private _scheduleSave(): Promise<DurableStateCommitReceipt> {
@@ -3853,10 +3870,9 @@ export class DurableState {
         diskData: DurableStateFile,
         localSnapshot: DurableStateFile,
         targetVersion: number,
+        baseData: DurableStateFile,
         dirtyAppFieldsSnapshot?: Map<string, number>,
-        baseDataSnapshot?: DurableStateFile,
     ): DurableStateFile {
-        const baseData = baseDataSnapshot ?? this._baseData;
         const merged: DurableStateFile = deepClone(diskData);
 
         // Apply passive seeds only if disk does not already define that key.
@@ -4032,10 +4048,9 @@ export class DurableState {
         }
 
         const targetVersion = this._pendingVersion;
-        const localSnapshot = deepClone(this._data);
         const dirtyAppFieldsSnapshot = new Map(this._dirtyAppSettingsFields);
         const snapshotBaseSerialized = this._lastSerialized;
-        const snapshotBaseData = deepClone(this._baseData);
+        const snapshotDiskBytes = this._originalBytes ?? snapshotBaseSerialized;
         const snapshotBaseKnownMtime = this._lastKnownMtimeMs;
 
         this._flushInFlight = (async (): Promise<DurableStateCommitReceipt> => {
@@ -4044,11 +4059,13 @@ export class DurableState {
             let failureMessage: string | undefined;
             let failureCode: string | undefined;
             try {
+                // Freeze the staged revision before yielding. The common single-writer
+                // path needs no JSON.parse and does not copy the entire history.
+                let serialized = this._serialize(this._data);
                 lockHandle = await acquireFencedLockFile(`${this._filePath}.lock`, this._lockOptions);
 
-                let dataToWrite = localSnapshot;
+                let merged: DurableStateFile | undefined;
                 let diskExists = false;
-                let diskChanged = false;
                 let preWriteStat: { mtimeMs: number; size: number; ino: number } | null = null;
 
                 let stat: fs.Stats | undefined;
@@ -4071,35 +4088,31 @@ export class DurableState {
                         || Math.abs(Date.now() - stat.mtimeMs) < 1500;
                     if (statDiffers) {
                         const cleanDisk = stripUtf8Bom(await readFileWithRetry(this._filePath));
-                        if (cleanDisk !== snapshotBaseSerialized || reloadedWhileWaiting || snapshotBaseKnownMtime === null) {
+                        if (cleanDisk !== snapshotDiskBytes || reloadedWhileWaiting || snapshotBaseKnownMtime === null) {
                             const parsedDisk = parseStateFile(cleanDisk);
                             if (!parsedDisk) {
                                 throw Object.assign(new Error('Existing durable state is invalid; original bytes preserved'), { code: 'EINVALIDSTATE' });
                             }
-                            diskChanged = true;
-                            dataToWrite = this._mergeWithDisk(
+                            merged = this._mergeWithDisk(
                                 parsedDisk,
-                                localSnapshot,
+                                JSON.parse(serialized) as DurableStateFile,
                                 targetVersion,
+                                JSON.parse(snapshotBaseSerialized) as DurableStateFile,
                                 dirtyAppFieldsSnapshot,
-                                snapshotBaseData,
                             );
+                            serialized = this._serialize(merged);
                         }
                     }
                 }
 
-                const serialized = this._serialize(dataToWrite);
-                if (diskExists && !diskChanged && serialized === this._lastSerialized) {
+                if (diskExists && !merged && serialized === this._lastSerialized) {
                     this._clearDirtyUpTo(targetVersion);
                     writeSucceeded = true;
                 } else {
                     await fs.promises.mkdir(path.dirname(this._filePath), { recursive: true });
                     const tmpPath = buildTempFilePath(this._filePath);
                     try {
-                        const writeOpts: fs.WriteFileOptions = process.platform === 'win32'
-                            ? { encoding: 'utf8' }
-                            : { encoding: 'utf8', mode: 0o600 };
-                        await fs.promises.writeFile(tmpPath, serialized, writeOpts);
+                        await stageStateFile(this._filePath, tmpPath, stat, serialized);
 
                         const owned = lockHandle;
                         await renameWithRetry(tmpPath, this._filePath, async () => {
@@ -4124,11 +4137,11 @@ export class DurableState {
                         throw writeErr;
                     }
 
-                    const prevBaseGlobal = this._baseData.global;
+                    const prevBaseSerialized = this._lastSerialized;
                     this._lastSerialized = serialized;
-                    this._baseData = deepClone(dataToWrite);
-                    if (diskChanged) {
-                        this._reconcileInMemoryAfterMerge(dataToWrite, targetVersion, prevBaseGlobal);
+                    this._originalBytes = undefined;
+                    if (merged) {
+                        this._reconcileInMemoryAfterMerge(merged, targetVersion, JSON.parse(prevBaseSerialized).global);
                     }
                     this._clearDirtyUpTo(targetVersion);
 
@@ -4146,6 +4159,9 @@ export class DurableState {
                     writeSucceeded = true;
                 }
             } catch (err) {
+                // Serialization itself can fail before lock acquisition yields.
+                // Publish the in-flight promise before any failure clears it.
+                if (!lockHandle) { await Promise.resolve(); }
                 failureMessage = err instanceof Error ? err.message : String(err);
                 failureCode = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
                     ? (err as { code: string }).code

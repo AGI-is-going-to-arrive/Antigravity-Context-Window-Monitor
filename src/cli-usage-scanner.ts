@@ -9,6 +9,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { StringDecoder } from 'string_decoder';
 import { pathToFileURL } from 'url';
+import { tryCloneFile } from './core/clone-stage';
 import { normalizeModelDisplayName } from './models';
 import {
     costFromTokens,
@@ -1230,9 +1231,7 @@ function openSqliteReadOnlySnapshotSync(
         // Verify source did not mutate mid-copy (guards against torn WAL snapshot)
         const postDb = safeStat(dbPath);
         const postWal = safeStat(`${dbPath}-wal`);
-        if (!postDb || !postWal
-            || postDb.size !== dbStat.size || Math.floor(postDb.mtimeMs) !== Math.floor(dbStat.mtimeMs)
-            || postWal.size !== walStat!.size || Math.floor(postWal.mtimeMs) !== Math.floor(walStat!.mtimeMs)) {
+        if (!sameSnapshotSource(dbStat, postDb) || !sameSnapshotSource(walStat!, postWal)) {
             fs.rmSync(tmpDir, { recursive: true, force: true });
             return { failed: { calls: [], cacheable: false, status: 'busy', reason: 'SQLite WAL updated concurrently during read-only snapshot' } };
         }
@@ -1252,6 +1251,11 @@ function openSqliteReadOnlySnapshotSync(
         const cls = classifyFsOrSqliteError(err);
         return { failed: { calls: [], cacheable: false, status: cls.status, reason: cls.reason } };
     }
+}
+
+function sameSnapshotSource(before: fs.Stats, after: fs.Stats | null): boolean {
+    return !!after && before.dev === after.dev && before.ino === after.ino
+        && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 }
 
 async function openSqliteReadOnlySnapshotAsync(
@@ -1281,14 +1285,19 @@ async function openSqliteReadOnlySnapshotAsync(
         const baseName = path.basename(dbPath);
         const snapDbPath = path.join(tmpDir, baseName);
         const snapWalPath = `${snapDbPath}-wal`;
-        await fs.promises.copyFile(dbPath, snapDbPath);
-        await fs.promises.copyFile(`${dbPath}-wal`, snapWalPath);
+        // Keep SQLite (including any -shm creation) off the original directory.
+        // Prefer APFS clones for large active snapshots; still validate both
+        // source files after the copy and honor the existing scan budget.
+        if (!await tryCloneFile(dbPath, snapDbPath, dbStat)) {
+            await fs.promises.copyFile(dbPath, snapDbPath, fs.constants.COPYFILE_EXCL);
+        }
+        if (!await tryCloneFile(`${dbPath}-wal`, snapWalPath, walStat!)) {
+            await fs.promises.copyFile(`${dbPath}-wal`, snapWalPath, fs.constants.COPYFILE_EXCL);
+        }
 
         const postDb = await safeStatAsync(dbPath);
         const postWal = await safeStatAsync(`${dbPath}-wal`);
-        if (!postDb || !postWal
-            || postDb.size !== dbStat.size || Math.floor(postDb.mtimeMs) !== Math.floor(dbStat.mtimeMs)
-            || postWal.size !== walStat!.size || Math.floor(postWal.mtimeMs) !== Math.floor(walStat!.mtimeMs)) {
+        if (!sameSnapshotSource(dbStat, postDb) || !sameSnapshotSource(walStat!, postWal)) {
             await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
             return { failed: { calls: [], cacheable: false, status: 'busy', reason: 'SQLite WAL updated concurrently during read-only snapshot' } };
         }
