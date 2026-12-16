@@ -1005,6 +1005,7 @@ describe('[sidecar-security]', () => {
                 URL,
                 URLSearchParams,
                 Promise,
+                AbortController,
                 WeakSet,
                 Math,
                 Number,
@@ -1054,6 +1055,57 @@ describe('[sidecar-security]', () => {
                 expect(h.fetchCalls).toHaveLength(0);
             },
         );
+
+        it.each([true, false])('aborts a stalled snapshot request and ignores late headers (SDK: %s)', async (withSidecarApi) => {
+            const h = createBridgeHarness({ withSidecarApi });
+            const poll = h.bridge.pollNow(false);
+            const stalled = h.fetchCalls.find(c => c.url.startsWith('/api/snapshot'))!;
+            const deadline = [...h.timers.values()].find(t => t.delay === 15_000)!;
+            h.timers.delete(deadline.id);
+            deadline.fn();
+            expect(await poll).toBeNull();
+            expect(stalled.opts.signal?.aborted).toBe(true);
+
+            // A transport that ignores cancellation must not pause the next poll.
+            stalled.resolve({ status: 401, ok: false });
+            await h.flushMicrotasks();
+            const retry = h.bridge.pollNow(false);
+            const next = h.fetchCalls.filter(c => c.url.startsWith('/api/snapshot'))[1];
+            expect(next.opts.signal.aborted).toBe(false);
+            next.resolve({ status: 304 });
+            expect(await retry).toMatchObject({ unchanged: true });
+            expect([...h.timers.values()].some(t => t.delay === 15_000)).toBe(false);
+        });
+
+        it('bounds a stalled snapshot body and releases a queued full poll exactly once', async () => {
+            const h = createBridgeHarness();
+            const delivered = vi.fn();
+            h.bridge.onSnapshot(delivered);
+            const poll = h.bridge.pollNow(false);
+            const stalled = h.fetchCalls[0];
+            let finishBody!: (data: unknown) => void;
+            const json = vi.fn(() => new Promise(resolve => { finishBody = resolve; }));
+            stalled.resolve({ status: 200, ok: true, json });
+            await h.flushMicrotasks();
+            expect(json).toHaveBeenCalledOnce();
+            await h.bridge.pollNow(true);
+            await h.bridge.pollNow(true);
+            expect(h.fetchCalls).toHaveLength(1);
+
+            const deadline = [...h.timers.values()].find(t => t.delay === 15_000);
+            expect(deadline).toBeDefined();
+            h.timers.delete(deadline!.id);
+            deadline!.fn();
+            expect(await poll).toBeNull();
+            expect(stalled.opts.signal.aborted).toBe(true);
+            expect(h.fetchCalls).toHaveLength(2);
+            h.fetchCalls[1].resolve({ status: 304 });
+            finishBody({ unchanged: false, snapshot: { tabs: { overview: 'late' } } });
+            await h.flushMicrotasks();
+            expect(delivered).not.toHaveBeenCalled();
+            expect(h.fetchCalls).toHaveLength(2);
+            expect(h.timers.size).toBe(0);
+        });
 
         it('rejects cross-origin and foreign-window messages while enforcing SDK callback precedence over stale getters and initial URL', async () => {
             const h = createBridgeHarness({

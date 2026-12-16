@@ -1451,44 +1451,41 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
     var pollTimedOut = false;
     var pollTimeoutId = null;
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var fetchOptions = { method: 'GET', headers: fetchHeaders };
+    if (controller) { fetchOptions.signal = controller.signal; }
     var fetchPromise;
     try {
-      fetchPromise = Promise.resolve(bridgeFetch(buildSnapshotUrl(!!forceFull), { method: 'GET', headers: fetchHeaders }, sendActive));
+      fetchPromise = Promise.resolve(bridgeFetch(buildSnapshotUrl(!!forceFull), fetchOptions, sendActive));
     } catch (syncErr) {
       fetchPromise = Promise.reject(syncErr);
     }
-    var racePromise = new Promise(function(resolve, reject) {
+    // Keep the deadline through body consumption. Some transports ignore abort.
+    var timeout = new Promise(function(_resolve, reject) {
       pollTimeoutId = setTimeout(function() {
         pollTimedOut = true;
         reject(new Error('Snapshot poll timeout'));
+        if (controller) { controller.abort(); }
       }, POLL_FETCH_TIMEOUT_MS);
-      fetchPromise.then(function(res) {
-        if (pollTimeoutId) { clearTimeout(pollTimeoutId); pollTimeoutId = null; }
-        if (pollTimedOut) { return; }
-        resolve(res);
-      }, function(err) {
-        if (pollTimeoutId) { clearTimeout(pollTimeoutId); pollTimeoutId = null; }
-        if (pollTimedOut) { return; }
-        reject(err);
-      });
     });
-    return racePromise
-      .then(function(res) {
-        // Handle bodyless HTTP 304 Not Modified cleanly without calling res.json()!
-        if (res && (res.status === 401 || res.status === 403)) {
-          clearClientCaches();
-          privacyGeneration = ++responseGeneration;
-          pollPaused = true;
-          if (document.body) { document.body.textContent = 'Verified panel session required / 需要已验证的面板会话'; }
-          throw new Error('Panel session unavailable');
-        }
-        if (res && res.status === 304) {
-          var headerEtag = extractHeaderEtag(res);
-          return { unchanged: true, hash: headerEtag || lastEtag, _http304: true };
-        }
-        if (!res || !res.ok) { throw new Error('HTTP ' + (res ? res.status : 0)); }
-        return res.json();
-      })
+    var response = fetchPromise.then(function(res) {
+      if (pollTimedOut) { return null; }
+      // Handle bodyless HTTP 304 Not Modified cleanly without calling res.json()!
+      if (res && (res.status === 401 || res.status === 403)) {
+        clearClientCaches();
+        privacyGeneration = ++responseGeneration;
+        pollPaused = true;
+        if (document.body) { document.body.textContent = 'Verified panel session required / 需要已验证的面板会话'; }
+        throw new Error('Panel session unavailable');
+      }
+      if (res && res.status === 304) {
+        var headerEtag = extractHeaderEtag(res);
+        return { unchanged: true, hash: headerEtag || lastEtag, _http304: true };
+      }
+      if (!res || !res.ok) { throw new Error('HTTP ' + (res ? res.status : 0)); }
+      return res.json();
+    });
+    return Promise.race([response, timeout])
       .then(function(data) {
         consecutivePollErrors = 0;
         // Monotonic generation check: drop out-of-order stale GET responses!
@@ -1517,7 +1514,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
         return null;
       })
       .finally(function() {
-        if (pollTimeoutId) { clearTimeout(pollTimeoutId); pollTimeoutId = null; }
+        if (pollTimeoutId !== null) { clearTimeout(pollTimeoutId); }
         pollInFlight = false;
         if (pendingForceFullPoll && !pollPaused) {
           pendingForceFullPoll = false;
