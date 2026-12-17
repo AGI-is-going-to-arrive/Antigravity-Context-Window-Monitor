@@ -9,6 +9,7 @@
  */
 
 import * as crypto from 'crypto';
+import { isPublishedSnapshot, snapshotContentHash } from './snapshot-publication';
 import * as http from 'http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -459,7 +460,7 @@ export function computeSnapshotValidatorEtag(
         language: context.effectiveLanguage || snapshot.language || '', privacyMasked: extractPrivacyMasked(snapshot) ?? true,
         includeHtml: context.includeHtml, includeTabs: context.includeTabs ?? true, copyRegister: context.copyRegister ?? 'plain',
     });
-    return crypto.createHash('sha256').update(`${repKey}|${computeSnapshotHash(snapshot)}`).digest('hex').slice(0, 24);
+    return crypto.createHash('sha256').update(`${repKey}|${snapshotContentHash(snapshot, computeSnapshotHash)}`).digest('hex').slice(0, 24);
 }
 
 function normalizeEtag(raw: string | undefined): string {
@@ -1571,7 +1572,10 @@ export function createSidecarHandler(
                 ? injectSidecarHeadAndScripts(snapshotHtml, { isSidecarEnv, viewMode, themeAdapterCss: cachedThemeCss, hostBridgeScript: bridgeFor(subject) })
                 : (await renderPage(viewMode, `${viewMode === 'sidebar' ? '/full' : '/'}${lang ? `?lang=${lang}` : ''}`, subject, authScope, forceMask || undefined)).body;
         }
-        const hash = computeSnapshotValidatorEtag(html !== undefined ? { ...snapshot, html } : snapshot, {
+        // Reuse the publication only when no part of its representation was transformed.
+        const unchanged = isPublishedSnapshot(providerSnapshot) && snapshotHtml === undefined && (includeTabs || tabs === undefined);
+        const hashInput = html !== undefined ? { ...snapshot, html } : unchanged ? providerSnapshot : snapshot;
+        const hash = computeSnapshotValidatorEtag(hashInput, {
             authScope, subject, viewMode, effectiveLanguage, includeHtml, includeTabs, copyRegister,
         });
         const headers: Record<string, string> = {

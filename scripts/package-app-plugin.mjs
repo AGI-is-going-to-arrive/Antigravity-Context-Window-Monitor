@@ -285,7 +285,12 @@ function findMatches(data, start, end) {
 
 function symbolCosts(counts) {
     const total = Math.max(1, counts.reduce((sum, n) => sum + n, 0));
-    return counts.map(n => Math.log2(total / Math.max(0.25, n)));
+    // Codes have integral lengths. Keep some of the frequency estimate to
+    // distinguish nearby symbol probabilities when choosing a match.
+    return counts.map(n => {
+        const ideal = Math.log2(total / Math.max(0.25, n));
+        return (ideal + Math.round(ideal)) / 2;
+    });
 }
 
 // Dynamic programming over one block. best[i] is the minimum estimated cost
@@ -385,7 +390,9 @@ function deflateZipEntry(data) {
         start = tableEnd;
     }
     while (start < data.length && written < normal.length) {
-        const end = Math.min(start + blockSize, data.length);
+        // Align after the optional table so changing its length does not
+        // shift every subsequent block boundary.
+        const end = Math.min((Math.floor(start / blockSize) + 1) * blockSize, data.length);
         writeBlock(put, data, start, end);
         start = end;
     }

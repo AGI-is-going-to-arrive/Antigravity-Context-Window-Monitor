@@ -587,10 +587,32 @@ export function getModelShortId(modelId: string): string {
     return m ? m[1] : '';
 }
 
+// A history can contain thousands of rows but only a handful of model identities.
+// Cache successful and missing lookups for one catalog revision. Unknown telemetry
+// must not make a long-lived sidecar retain arbitrarily many (or large) strings.
+let catalogRevision = 0;
+
+export function memoizeCatalogLookup<T>(lookup: (name: string) => T): (name: string) => T {
+    const results = new Map<string, T>();
+    let revision = catalogRevision;
+    return name => {
+        if (name.length > 256) { return lookup(name); }
+        if (revision !== catalogRevision) {
+            results.clear();
+            revision = catalogRevision;
+        }
+        if (results.has(name)) { return results.get(name)!; }
+        const result = lookup(name);
+        if (results.size >= 256) { results.clear(); }
+        results.set(name, result);
+        return result;
+    };
+}
+
 /**
  * Resolve a model ID or display label back to the canonical model ID.
  */
-export function resolveModelId(modelOrDisplay: string): string | undefined {
+export const resolveModelId = memoizeCatalogLookup((modelOrDisplay: string): string | undefined => {
     const clean = modelOrDisplay.trim();
     if (!clean) { return undefined; }
     // Direct model ID match (API-registered or retired)
@@ -679,7 +701,7 @@ export function resolveModelId(modelOrDisplay: string): string | undefined {
         return resolveModelId(suffixStripped);
     }
     return undefined;
-}
+});
 
 /**
  * Exact allowlist of official historical/API Nano Banana & Gemini Image catalog slugs
@@ -949,6 +971,7 @@ export function updateModelDisplayNames(
     configs: ModelConfig[],
     opts: { authoritative?: boolean } = {},
 ): void {
+    catalogRevision++;
     // An authoritative update comes from a live language-server fetch and REPLACES the table, because
     // the reverse label lookup below iterates in insertion order and returns the first non-retired
     // match. Merging instead would let an identifier read off disk — persisted before a platform
@@ -992,7 +1015,10 @@ export function registerResponseModelAlias(responseModel: string, placeholderId:
         // conflicting sample remap all future response-only records.
         return;
     }
-    responseModelAliases[responseKey] = target;
+    if (ownValue(responseModelAliases, responseKey) !== target) {
+        responseModelAliases[responseKey] = target;
+        catalogRevision++;
+    }
 }
 
 /**
@@ -1130,6 +1156,7 @@ export function getCatalogModelSpec(modelOrId: string): ModelSpec | undefined {
 
 export function updateModelSpec(placeholderId: string, spec: Partial<ModelSpec>): void {
     if (!isConcreteAliasTarget(placeholderId) && placeholderId !== 'MODEL_UNSPECIFIED') { return; }
+    catalogRevision++;
     if (!ownValue(activeModelSpecs, placeholderId)) {
         const seed = ownValue(CATALOG_ONLY_MODEL_SPECS, placeholderId);
         activeModelSpecs[placeholderId] = {
@@ -1160,8 +1187,9 @@ export function getModelSpecs(): ModelSpec[] {
             // key (MODEL_UNSPECIFIED is in neither the API map nor the static fallbacks) would
             // permanently overwrite the spec's own displayName with the placeholder string.
             const resolvedName = getModelDisplayName(key);
-            if (resolvedName && resolvedName !== key) {
+            if (resolvedName && resolvedName !== key && spec.displayName !== resolvedName) {
                 spec.displayName = resolvedName;
+                catalogRevision++;
             }
             ordered.push(spec);
         }
@@ -1173,8 +1201,9 @@ export function getModelSpecs(): ModelSpec[] {
             // key (MODEL_UNSPECIFIED is in neither the API map nor the static fallbacks) would
             // permanently overwrite the spec's own displayName with the placeholder string.
             const resolvedName = getModelDisplayName(key);
-            if (resolvedName && resolvedName !== key) {
+            if (resolvedName && resolvedName !== key && spec.displayName !== resolvedName) {
                 spec.displayName = resolvedName;
+                catalogRevision++;
             }
             ordered.push(spec);
         }

@@ -634,49 +634,64 @@ function normalizeAuthorityTag(authority?: string | null): string | undefined {
     return clean || undefined;
 }
 
-/** A timestamp enrichment changes an archive/nostep key, or upgrades a legacy bare exec key, without changing the underlying call. */
-function recordedCallIdentityMatches(recordedId: string, entry: LedgerCallEntry): boolean {
-    const nextId = entry.dedupKey || fallbackCallId(entry.call);
-    if (recordedId === nextId || canonicalLogicalCallId(recordedId) === canonicalLogicalCallId(nextId)) {
-        return true;
-    }
-    const recordedExec = parseExecDedupIdentity(recordedId);
-    if (recordedExec?.isLegacyExecOnly && entry.call.executionId && recordedExec.execId === entry.call.executionId) {
-        const nextExec = parseExecDedupIdentity(nextId);
-        if (!nextExec || recordedExec.scope === '' || nextExec.scope === '' || recordedExec.scope === nextExec.scope) {
-            return true;
+// Reconciliation accepts an undated archive or nostep row only when the
+// incoming identity supplies a valid timestamp. The scope is part of the key.
+function undatedKey(canon: string, incoming: boolean): string | null {
+    let scope = '';
+    let identity = canon;
+    if (!canon.startsWith('exec:') && !canon.startsWith('archive|')) {
+        const split = canon.indexOf('|');
+        if (split < 0) { return null; }
+        scope = canon.slice(0, split);
+        try {
+            identity = decodeURIComponent(canon.slice(split + 1));
+        } catch {
+            return null;
         }
     }
-    const datelessIdentity = (id: string): { scope: string; key: string; date: string } | null => {
-        const canon = canonicalLogicalCallId(id);
-        let scope = '';
-        let identity = canon;
-        if (!canon.startsWith('exec:') && !canon.startsWith('archive|')) {
-            const split = canon.indexOf('|');
-            if (split < 0) { return null; }
-            scope = canon.slice(0, split);
-            try {
-                identity = decodeURIComponent(canon.slice(split + 1));
-            } catch {
-                return null;
-            }
+    const isArchive = identity.startsWith('archive|');
+    const isNoStepExec = !isArchive && identity.startsWith('exec:') && identity.includes('|nostep|');
+    if (!isArchive && !isNoStepExec) { return null; }
+    const start = identity.lastIndexOf('|created:');
+    const end = identity.indexOf('|in:', start);
+    if (start < 0 || end < 0) { return null; }
+    if (isValidCallTimestamp(identity.slice(start + '|created:'.length, end)) !== incoming) { return null; }
+    return scope + '|' + identity.slice(0, start) + identity.slice(end);
+}
+
+function indexCalls(calls: readonly LedgerRecordedCall[], keyOf: (id: string) => string | null) {
+    const index = new Map<string, LedgerRecordedCall[]>();
+    for (const row of calls) {
+        const key = keyOf(row.callId);
+        if (key === null) { continue; }
+        const rows = index.get(key);
+        if (rows) { rows.push(row); } else { index.set(key, [row]); }
+    }
+    return index;
+}
+
+/** Built lazily on the first non-exact match, scoped to one account and one batch. */
+function indexAliases(calls: readonly LedgerRecordedCall[]) {
+    const logical = indexCalls(calls, canonicalLogicalCallId);
+    const undated = indexCalls(calls, id => undatedKey(canonicalLogicalCallId(id), false));
+    const legacy = indexCalls(calls, id => {
+        const parsed = parseExecDedupIdentity(id);
+        return parsed?.isLegacyExecOnly ? parsed.execId : null;
+    });
+    return (canon: string, execId?: string, scope?: string) => {
+        const matches = logical.get(canon) || [];
+        const dated = undated.size && undated.get(undatedKey(canon, true) ?? '');
+        const older = execId && legacy.get(execId);
+        if (!dated && !older) { return matches; }
+        const result = matches.concat(dated || []);
+        for (const row of older || []) {
+            // A bare legacy ID may already be present in the logical matches.
+            if (canonicalLogicalCallId(row.callId) === canon) { continue; }
+            const previous = parseExecDedupIdentity(row.callId)!.scope;
+            if (!scope || !previous || scope === previous) { result.push(row); }
         }
-        const isArchive = identity.startsWith('archive|');
-        const isNoStepExec = !isArchive && identity.startsWith('exec:') && identity.includes('|nostep|');
-        if (!isArchive && !isNoStepExec) { return null; }
-        const start = identity.lastIndexOf('|created:');
-        const end = identity.indexOf('|in:', start);
-        if (start < 0 || end < 0) { return null; }
-        return {
-            scope,
-            key: identity.slice(0, start) + identity.slice(end),
-            date: identity.slice(start + '|created:'.length, end),
-        };
+        return result;
     };
-    const before = datelessIdentity(recordedId);
-    const after = datelessIdentity(nextId);
-    return !!before && !!after && before.scope === after.scope && before.key === after.key
-        && !isValidCallTimestamp(before.date) && isValidCallTimestamp(after.date);
 }
 
 function sameAmount(left: number, right: number): boolean {
@@ -1637,7 +1652,13 @@ export class DailyLedger {
         let changed = 0;
         const start = dateKeyToStartOfDayMs(this.#dateKey);
         const end = dateKeyToNextDayStartMs(this.#dateKey);
-        const indexes = new Map<LedgerAccountBucket, Map<string, LedgerRecordedCall[]>>();
+        // Preserve raw-ID precedence, including the original ID of a row upgraded
+        // in this batch. Only its alternate identities change on promotion.
+        const indexes = new Map<LedgerAccountBucket, {
+            exact: ReturnType<typeof indexCalls>;
+            aliases?: ReturnType<typeof indexAliases>;
+        }>();
+        const settled = new Map<LedgerSettledEntry, ReturnType<typeof indexCalls>>();
         const tokenFields = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens'] as const;
         for (const entry of entries) {
             const call = entry.call;
@@ -1660,15 +1681,14 @@ export class DailyLedger {
             if (bucket) {
                 let index = indexes.get(bucket);
                 if (!index) {
-                    index = new Map();
-                    for (const recorded of bucket.recordedCalls || []) {
-                        const matches = index.get(recorded.callId) || [];
-                        matches.push(recorded); index.set(recorded.callId, matches);
-                    }
+                    index = { exact: indexCalls(bucket.recordedCalls || [], id => id) };
                     indexes.set(bucket, index);
                 }
-                const matches = index.get(id)
-                    || bucket.recordedCalls.filter(recorded => recordedCallIdentityMatches(recorded.callId, entry));
+                let matches = index.exact.get(id);
+                if (!matches) {
+                    index.aliases ??= indexAliases(bucket.recordedCalls);
+                    matches = index.aliases(canonicalIncomingId, call.executionId, parsedIncomingExec?.scope);
+                }
                 if (matches.length === 1) {
                     matchedActive = true;
                     const recorded = matches[0];
@@ -1723,6 +1743,7 @@ export class DailyLedger {
                     ) {
                         const oldCanon = canonicalLogicalCallId(recorded.callId);
                         recorded.callId = id;
+                        index.aliases = undefined;
                         const pos = bucket.recordedCallIds.findIndex(x => canonicalLogicalCallId(x) === oldCanon);
                         if (pos >= 0) { bucket.recordedCallIds[pos] = id; }
                         else if (!bucket.recordedCallIds.includes(id)) { bucket.recordedCallIds.push(id); }
@@ -1931,7 +1952,12 @@ export class DailyLedger {
             if (!matchedActive && parsedIncomingExec && !parsedIncomingExec.isLegacyExecOnly && decodedCanonId.includes('|step:')) {
                 for (const s of this.#settled) {
                     if ((s.accountEmail || '') !== emailKey || !Array.isArray(s.settledCalls)) { continue; }
-                    const sMatches = s.settledCalls.filter(rc => canonicalLogicalCallId(rc.callId) === canonicalIncomingId);
+                    let index = settled.get(s);
+                    if (!index) {
+                        index = indexCalls(s.settledCalls, canonicalLogicalCallId);
+                        settled.set(s, index);
+                    }
+                    const sMatches = index.get(canonicalIncomingId) || [];
                     if (sMatches.length !== 1) { continue; }
                     const recorded = sMatches[0];
                     if ((resolveModelId(recorded.modelId) || recorded.modelId) !== modelId) { continue; }

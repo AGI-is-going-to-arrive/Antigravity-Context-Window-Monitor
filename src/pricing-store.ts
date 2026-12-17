@@ -6,7 +6,7 @@
 
 import type { GMSummary } from './gm-tracker';
 import type { LedgerAccountBucket, LedgerModelStats } from './daily-ledger';
-import { normalizeModelDisplayName, getModelBaseName, resolveModelId, getModelDisplayName, getModelSpecs, isImageGenerationModel } from './models';
+import { normalizeModelDisplayName, getModelBaseName, resolveModelId, getModelDisplayName, getModelSpecs, isImageGenerationModel, memoizeCatalogLookup } from './models';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -134,6 +134,7 @@ function pricingTimestamp(at: PricingDate): number | null {
     const day = at.slice(0, 10);
     const dayTime = Date.parse(`${day}T00:00:00Z`);
     if (!Number.isFinite(dayTime) || new Date(dayTime).toISOString().slice(0, 10) !== day) { return null; }
+    if (at.length === 10) { return dayTime; }
     const timestamp = Date.parse(at);
     return Number.isFinite(timestamp) ? timestamp : null;
 }
@@ -267,6 +268,11 @@ function isScheduledPricingRate(pricing: ModelPricing | null, base: Record<strin
 
 // ─── Pricing Lookup ──────────────────────────────────────────────────────────
 
+// Cache the matched key only. Reading the rate on each call preserves scheduled
+// price changes. Custom tables may change in place, so always search them live.
+const defaultKeys = Object.keys(DEFAULT_PRICING);
+const builtInKey = memoizeCatalogLookup(name => findStrictPricingKey(name, DEFAULT_PRICING));
+
 /** Find pricing for a model by exact identity or a complete family-name prefix.
  *  Partial/substring matching is unsafe: 'claude-opus-5-6' must never inherit a
  *  5.5 price, and a custom Low-tier rate must never price the High tier. */
@@ -275,8 +281,24 @@ export function findPricing(
     table: Record<string, ModelPricing> = DEFAULT_PRICING,
     orchestratorPricingMode: OrchestratorPricingMode = getOrchestratorPricingMode(),
 ): ModelPricing | null {
+    // DEFAULT_PRICING is exported. A caller can add, delete or reorder rows.
+    const keys = table === DEFAULT_PRICING ? Object.keys(table) : undefined;
+    const standard = keys && keys.length === defaultKeys.length && keys.every((key, i) => key === defaultKeys[i]);
+    const key = standard ? builtInKey(responseModel) : findStrictPricingKey(responseModel, table);
+    if (key !== null) { return table[key]; }
+
+    // The exported Orchestrator mappings can change independently of the catalog.
+    if (orchestratorPricingMode !== 'mapped') { return null; }
+    const mapping = getOrchestratorBaseMapping(responseModel);
+    return mapping && Object.hasOwn(table, mapping.baseKey) ? table[mapping.baseKey] || null : null;
+}
+
+function findStrictPricingKey(
+    responseModel: string,
+    table: Record<string, ModelPricing>,
+): string | null {
     if (!responseModel.trim()) { return null; }
-    if (Object.prototype.hasOwnProperty.call(table, responseModel) && table[responseModel]) { return table[responseModel]; }
+    if (Object.prototype.hasOwnProperty.call(table, responseModel) && table[responseModel]) { return responseModel; }
     const modelId = resolveModelId(responseModel);
     // Gemini 4 has verified concrete efforts and a shared bare response family.
     // Do not erase malformed parentheses or unknown effort suffixes into that
@@ -303,8 +325,8 @@ export function findPricing(
     candidates.push(...kebabCandidates(responseModel));
     for (const candidate of new Set(candidates)) {
         if (Object.prototype.hasOwnProperty.call(table, candidate) && table[candidate]
-            && (!imageModel || isImageGenerationModel(candidate))) { return table[candidate]; }
-        for (const [key, pricing] of Object.entries(table)) {
+            && (!imageModel || isImageGenerationModel(candidate))) { return candidate; }
+        for (const key of Object.keys(table)) {
             if (imageModel && !isImageGenerationModel(key)) { continue; }
             // Normalize decimals on both sides, but keep the table row's tier.
             // Removing a custom row's tier would turn its rate into a family rate.
@@ -316,7 +338,7 @@ export function findPricing(
             const isVariant = /^(?:(?:low|medium|high|thinking|tiered|preview|latest)(?:-|$)|\d{8}(?:-|$))/.test(suffix)
                 || /^(?:xhigh|extra(?:-high)?)$/.test(suffix);
             if (normalizedKey && (candidate === normalizedKey || isVariant)) {
-                return pricing;
+                return key;
             }
         }
     }
@@ -327,16 +349,7 @@ export function findPricing(
     if (typeof modelId === 'string') {
         const catalogId = getModelSpecs().find(spec => spec.placeholderId === modelId)?.modelId;
         if (catalogId && catalogId !== responseModel && resolveModelId(catalogId) === modelId) {
-            const directCatalog = findPricing(catalogId, table, 'strict');
-            if (directCatalog) { return directCatalog; }
-        }
-    }
-    // Mapped-base mode: map the 4 verified Orchestrator placeholders (M537/M667/M681/M669)
-    // to their verified base Gemini 4 family rate in `table`.
-    if (orchestratorPricingMode === 'mapped') {
-        const mapping = getOrchestratorBaseMapping(responseModel);
-        if (mapping && Object.prototype.hasOwnProperty.call(table, mapping.baseKey) && table[mapping.baseKey]) {
-            return table[mapping.baseKey];
+            return findStrictPricingKey(catalogId, table);
         }
     }
     return null;
@@ -395,7 +408,7 @@ function kebabCandidates(displayName: string): string[] {
 export function findPricingWithCustom(
     responseModel: string,
     custom: Record<string, ModelPricing>,
-    base: Record<string, ModelPricing> = DEFAULT_PRICING,
+    base: Record<string, ModelPricing> | null = DEFAULT_PRICING,
     orchestratorPricingMode: OrchestratorPricingMode = getOrchestratorPricingMode(),
 ): ModelPricing | null {
     if (responseModel && Object.keys(custom).length > 0) {
@@ -415,7 +428,8 @@ export function findPricingWithCustom(
         const viaCustom = findPricing(responseModel, custom, 'strict');
         if (viaCustom) { return viaCustom; }
     }
-    return findPricing(responseModel, base, orchestratorPricingMode);
+    // A null base requests only custom prices. Never search an empty fallback table.
+    return base && findPricing(responseModel, base, orchestratorPricingMode);
 }
 
 /** Resolve the standard rate at usage time, while every explicit custom rate wins. */
@@ -454,9 +468,12 @@ function resolvePricingRule(
     base: Record<string, ModelPricing>,
     mode: OrchestratorPricingMode,
 ): PricingRule {
-    const override = Object.keys(custom).length ? findPricingWithCustom(model, custom, {}, 'strict') : null;
+    const override = findPricingWithCustom(model, custom, null, 'strict');
     if (override) { return () => override; }
-    const pricing = findPricing(model, base, mode);
+    return ruleForRate(findPricing(model, base, mode), base);
+}
+
+function ruleForRate(pricing: ModelPricing | null, base: Record<string, ModelPricing>): PricingRule {
     if (!pricing) { return () => null; }
     // Check both immutable rate eras before reading dynamic default getters;
     // crossing midnight between two reads must not lose the family identity.
@@ -515,7 +532,7 @@ export function resolvePricingDetail(
     const mapping = getOrchestratorBaseMapping(model);
 
     // 1. User custom override always wins.
-    const customMatch = findPricingWithCustom(model, custom, {}, 'strict');
+    const customMatch = findPricingWithCustom(model, custom, null, 'strict');
     if (customMatch) {
         return {
             pricing: customMatch,
@@ -661,7 +678,7 @@ export function getUpcomingRateChangeForModel(
     orchestratorPricingMode: OrchestratorPricingMode = getOrchestratorPricingMode(),
 ): UpcomingRateChange | null {
     if (!model || !model.trim()) { return null; }
-    if (findPricingWithCustom(model, custom, {}, 'strict')) { return null; }
+    if (findPricingWithCustom(model, custom, null, 'strict')) { return null; }
     const upcoming = getUpcomingRateChanges(nowMs, withinDays);
     if (upcoming.length === 0) { return null; }
     // Match against a single-entry probe table so exact variant & alias rules apply identically.
@@ -766,15 +783,17 @@ export function calculateUsageCosts(
     const fields = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens'] as const;
     // A retrieval/snapshot time is never a usage date. Only a caller supplying
     // an actual archived calendar day may price the otherwise undated remainder.
-    const lookup = createBatchPricingLookup(custom, mode);
-    const pricing = lookup(model, options.at ?? '');
     const detail = resolvePricingDetail(model, custom, { orchestratorPricingMode: mode });
-    const usableCalls = (options.callCount === undefined || calls.length <= options.callCount)
+    const lookup = calls.length ? createBatchPricingLookup(custom, mode) : undefined;
+    const pricing = lookup ? lookup(model, options.at ?? '')
+        : detail.provenance === 'custom' ? detail.pricing
+        : ruleForRate(detail.pricing, DEFAULT_PRICING)(options.at ?? '');
+    const usableCalls = calls.length > 0 && (options.callCount === undefined || calls.length <= options.callCount)
         && fields.every(field => calls.every(call => Number.isFinite(call[field]) && call[field] >= 0)
             && calls.reduce((sum, call) => sum + call[field], 0) <= tokens[field]);
     const remainder = { ...tokens };
     const parts: CostBreakdown[] = [];
-    if (usableCalls) {
+    if (lookup && usableCalls) {
         for (const call of calls) {
             const callPricing = lookup(call.model || model, call.createdAt);
             if (!callPricing) { continue; }
@@ -783,9 +802,9 @@ export function calculateUsageCosts(
         }
     }
     const hasRemainder = fields.some(field => remainder[field] > 0);
-    const override = findPricingWithCustom(model, custom, {}, 'strict');
-    const builtIn = findPricing(model, DEFAULT_PRICING, mode);
-    const scheduled = isScheduledPricingRate(builtIn, DEFAULT_PRICING);
+    const override = detail.provenance === 'custom';
+    const builtIn = detail.pricing;
+    const scheduled = detail.isScheduled;
     const strictUnpricedRoute = mode === 'strict' && detail.provenance === 'unpriced' && !!detail.mappedBaseKey;
     if (hasRemainder && !strictUnpricedRoute && !override && (scheduled || !pricing)
         && Number.isFinite(options.frozenCost) && (options.frozenCost || 0) > 0) {
@@ -802,7 +821,7 @@ export function calculateUsageCosts(
     }
     if (hasRemainder && pricing) { parts.push(tokenCostBreakdown(remainder, pricing)); }
     const incomplete = hasRemainder && !pricing;
-    const displayedPricing = incomplete ? null : pricing || parts[0]?.pricing || findPricingWithCustom(model, custom, DEFAULT_PRICING, mode);
+    const displayedPricing = incomplete ? null : pricing || parts[0]?.pricing || detail.pricing;
     const displayedProvenance: PricingProvenance = displayedPricing ? detail.provenance : 'unpriced';
     const usesHistoricalRates = parts.some(part => part.pricing !== displayedPricing);
     return parts.reduce<CostBreakdown>((total, part) => ({

@@ -10,6 +10,7 @@
  * all interactive Sidecar UI actions.
  */
 
+import { publishSnapshot, withPollCount } from './snapshot-publication';
 import { execFile } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -3474,7 +3475,7 @@ export function createSidecarRuntimeProvider(
             billingDaysMap,
             durableGlobalBucket: globalState,
             dailyLedger,
-            estimatorState: quotaCapEstimator.serialize(),
+            estimatorSeriesKeys: quotaCapEstimator.getKnownSeriesKeys(),
         });
     }
 
@@ -4965,23 +4966,10 @@ export function createSidecarRuntimeProvider(
             appSettings.contextPctBasis, appSettings.speedMetricMode, appSettings.quotaWindowMode, appSettings.quotaDirectionMode,
             Boolean(appSettings.showQuotaValue), Boolean(appSettings.statusBarShowQuotaValue),
             (() => {
-                const qc = quotaCapEstimator.serialize();
                 const agySt = agyUsageRunner.getStatus(deps.now());
                 const manualCooldownActive = agySt.manualCooldownRemainingMs > 0;
                 return [
-                    Object.entries(qc.activeCycles).sort(([a], [b]) => a.localeCompare(b)).map(([k, c]) => (
-                        `${k}:${c.resetEpoch ?? ''}:${c.anchorFraction.toFixed(6)}:${c.monotonicFraction.toFixed(6)}:`
-                        + `${c.anchoredFromFreshReset ? 1 : 0}:${c.postPlateauAnchored ? 1 : 0}:${c.frozenAtZero ? 1 : 0}:`
-                        + `${c.pairedCostUsd.toFixed(6)}:${c.pairedBurnFraction.toFixed(6)}:${c.unattributedBurnFraction.toFixed(6)}:`
-                        + `${c.offlineGapCount}:${c.overageIgnoredCostUsd.toFixed(6)}:${c.pricedCallCount}:${c.unpricedCallCount}:`
-                        + `${c.inputTokens}:${c.outputTokens}:${c.cacheReadTokens}:${c.cacheCreationTokens}:`
-                        + `${c.dominantModelHint ?? ''}:${c.contaminated ?? ''}:${Object.keys(c.ledgerEntries).length}`
-                    )),
-                    Object.entries(qc.settledCycles).sort(([a], [b]) => a.localeCompare(b)).map(([k, arr]) => (
-                        `${k}:${arr.map(s => `${s.resetEpoch}:${s.settledAtMs}:${s.impliedCapUsd.toFixed(6)}:${s.confidence}:${s.contaminated ?? ''}`).join(',')}`
-                    )),
-                    Object.entries(qc.pinnedBaselines).sort(([a], [b]) => a.localeCompare(b)).map(([k, p]) => `${k}:${p.impliedCapUsd.toFixed(6)}:${p.pinnedAtMs}`),
-                    Object.entries(qc.unpinnedTombstones || {}).sort(([a], [b]) => a.localeCompare(b)),
+                    ...quotaCapEstimator.getSignatureParts(),
                     agySt.inFlight, manualCooldownActive, agySt.lastSuccessAtMs, agySt.lastAutoAttemptAtMs, agySt.lastManualAttemptAtMs,
                     agySt.lastStatus, agySt.lastErrorMessage ?? '', lastAgyCliAccountVerified, lastAgyCliSource, unverifiedCliQuotaSummary,
                 ];
@@ -6196,13 +6184,7 @@ export function createSidecarRuntimeProvider(
         if (cachedPayload && cacheKey) {
             const cachedMeta = cachedPayload.meta;
             if (cachedMeta && typeof cachedMeta === 'object' && cachedMeta.pollCount !== pollCount) {
-                const updatedPayload: SidecarSnapshotPayload = {
-                    ...cachedPayload,
-                    meta: {
-                        ...cachedMeta,
-                        pollCount,
-                    },
-                };
+                const updatedPayload = withPollCount(cachedPayload, pollCount);
                 snapshotCache.set(cacheKey, updatedPayload);
                 return updatedPayload;
             }
@@ -6323,7 +6305,9 @@ export function createSidecarRuntimeProvider(
                         snapshotCache.delete(oldestKey);
                     }
                 }
-                snapshotCache.set(cacheKey, payload);
+                const published = publishSnapshot(payload);
+                snapshotCache.set(cacheKey, published);
+                return published;
             }
             return payload;
         } finally {
