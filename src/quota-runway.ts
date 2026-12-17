@@ -393,15 +393,43 @@ function normalizeWeeklyAccount(account?: string | null): string {
 // The short rolling window used to have one entry per pool across all
 // accounts. Keep those entries readable without assigning them to a user.
 const poolSeparator = '|5h|';
+// Only the new pipe-bearing addresses need escaping. The leading pipe is
+// reserved because an ordinary rolling owner can never contain one.
+function isPipeEmail(owner: string): boolean {
+    if (!owner.includes('|') || owner.length > 254) { return false; }
+    const [local, domain, extra] = owner.split('@');
+    return extra === undefined && !!domain && local.length <= 64
+        && /^[a-z0-9!#$%&*+=?^_`{|}~.-]+$/.test(local)
+        && !local.startsWith('.') && !local.endsWith('.') && !local.includes('..')
+        && domain.includes('.') && domain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+
+function rollingToken(owner: string): string {
+    return isPipeEmail(owner) ? '|' + encodeURIComponent(owner) : owner;
+}
+
+export function rollingPipeEmail(key: string): string | undefined {
+    if (!key.startsWith('|')) { return undefined; }
+    const split = key.indexOf(poolSeparator);
+    if (split <= 1 || split > 1 + 3 * 254) { return undefined; }
+    const token = key.slice(0, split);
+    try {
+        const owner = decodeURIComponent(token.slice(1));
+        if (isPipeEmail(owner) && '|' + encodeURIComponent(owner) === token) { return owner; }
+    } catch { /* Ignore malformed legacy pool keys. */ }
+    return undefined;
+}
+
 function rollingOwner(account: string): string {
     const owner = normalizeWeeklyAccount(account);
-    return owner !== 'default' && owner !== 'unverified_cli' && !owner.includes('|') ? owner : '';
+    if (owner === 'default' || owner === 'unverified_cli') { return ''; }
+    return !owner.includes('|') || isPipeEmail(owner) ? owner : '';
 }
 
 function rollingKey(pool: string, account?: string): string {
     if (account === undefined) { return pool; }
     const owner = rollingOwner(account);
-    return pool && owner ? owner + poolSeparator + pool : '';
+    return pool && owner ? rollingToken(owner) + poolSeparator + pool : '';
 }
 
 export function rollingPoolName(key: string): string {
@@ -411,7 +439,8 @@ export function rollingPoolName(key: string): string {
 
 export function mapRollingPoolOwner(key: string, map: (owner: string) => string): string {
     const split = key.indexOf(poolSeparator);
-    return split > 0 ? map(key.slice(0, split)) + key.slice(split) : key;
+    if (split <= 0) { return key; }
+    return rollingToken(map(rollingPipeEmail(key) ?? key.slice(0, split))) + key.slice(split);
 }
 
 function normalizeWeeklyPool(pool?: string | null): string {

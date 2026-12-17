@@ -28,7 +28,7 @@ import {
 } from '../gm/types';
 import { parseErrorCode } from '../gm/summary';
 import { canonicalWorkspaceRoots, workspaceKeyForRoots, workspaceMap, type WorkspaceIndexEntry } from '../monitor-store';
-import { mapRollingPoolOwner, rollingPoolName } from '../quota-runway';
+import { mapRollingPoolOwner, rollingPipeEmail, rollingPoolName } from '../quota-runway';
 import { canonical, object, storageError, type JsonMap } from './sharded-json-store';
 import {
     CONVERSATIONS_INDEX_PAGE_SIZE,
@@ -241,7 +241,9 @@ export function registerLiveAccountEmailsFromValue(value: unknown, depth = 0): v
     }
     if (typeof value === 'object') {
         for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-            registerCandidateEmailToken(k);
+            const owner = k.startsWith('|') && object(v) && Array.isArray(v.samples) && v.poolKey === rollingPoolName(k)
+                ? rollingPipeEmail(k) : undefined;
+            if (owner) { registerLiveAccountEmail(owner); } else { registerCandidateEmailToken(k); }
             registerLiveAccountEmailsFromValue(v, depth + 1);
         }
     }
