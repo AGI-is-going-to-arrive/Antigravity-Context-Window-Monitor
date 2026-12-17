@@ -38,9 +38,7 @@ export function renderOffline(html: string, width: number, height = 800, virtual
         const srcdoc = html.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
         writeFileSync(path, `<!doctype html><body><iframe width="${width}" height="${height}" srcdoc="${srcdoc}"></iframe>`);
         return execFileSync(chrome, [
-            // These assertions read layout and DOM state. Use the same software
-            // rendering path on desktop and hosted runners without a display.
-            '--headless', '--disable-gpu',
+            '--headless', ...(process.platform === 'darwin' ? ['--disable-gpu'] : []),
             '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
             '--disable-component-update', '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain',
             '--password-store=basic', '--user-data-dir=' + join(dir, 'profile'),
