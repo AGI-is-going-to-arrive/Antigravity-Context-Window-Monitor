@@ -595,6 +595,11 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         let releaseFirstDiscover!: () => void;
         const firstDiscoverGate = new Promise<void>(r => { releaseFirstDiscover = r; });
 
+        // A same-backend refresh must see the current IDE's matching built-in hint.
+        const { port, csrfToken } = makeMockLS();
+        vi.spyOn(vscode.extensions, 'getExtension').mockImplementation(id => id === 'google.google-antigravity'
+            ? { isActive: true, exports: { port, csrfToken } } as vscode.Extension<unknown>
+            : undefined);
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockImplementation(async () => {
             discoverCount++;
             if (discoverCount === 1) {

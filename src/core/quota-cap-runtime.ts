@@ -50,6 +50,7 @@ import {
     LIVENESS_HEARTBEAT_INTERVAL_MS,
     mergeQuotaCapState3Way,
     normalizeQuotaCapAccount,
+    parseQuotaCapSeriesKey,
     QuotaCapEstimator,
     RESET_EPOCH_JITTER_TOLERANCE_MS,
     type PinnedQuotaCapBaseline,
@@ -595,6 +596,9 @@ function buildMaterialStateSignature(state: QuotaCapPersistedState): string {
     return JSON.stringify({ ...state, activeCycles: activeWithoutVolatileObs });
 }
 
+type QuotaCheckpointWriter = Pick<DurableState, 'updateQuotaCapState'>
+    & Partial<Pick<DurableState, 'updateQuotaCapStateWithReceipt'>>;
+
 /**
  * Stateful coordinator keeping an in-memory `QuotaCapEstimator` lossless-synced
  * with `DurableState` (`getQuotaCapState` / `updateQuotaCapState` / `reloadIfChanged`).
@@ -603,6 +607,11 @@ export class QuotaCapStateCoordinator {
     readonly estimator: QuotaCapEstimator;
     private lastSyncedState: QuotaCapPersistedState;
     private lastCheckedRevision: number;
+    // Deduplicate while a write is queued, but never use an uncommitted
+    // snapshot as the base for reconciling a peer's changes.
+    private pendingState?: QuotaCapPersistedState;
+    private retryRequired = false;
+    private checkpointFailure?: unknown;
     private mutationQueue: Promise<unknown> = Promise.resolve();
     private lastPinSnapshot: {
         seriesKey: string;
@@ -617,67 +626,156 @@ export class QuotaCapStateCoordinator {
         this.lastCheckedRevision = this.estimator.revision;
     }
 
-    private restoreSyncedState(merged: QuotaCapPersistedState): void {
-        this.estimator.restore(merged);
+    private beginWrite(current: QuotaCapPersistedState): number {
+        this.pendingState = current;
+        this.retryRequired = false;
+        this.checkpointFailure = undefined;
+        this.lastCheckedRevision = this.estimator.revision;
+        return this.lastCheckedRevision;
+    }
+
+    private finishWrite(current: QuotaCapPersistedState, revision: number, committed?: QuotaCapPersistedState): void {
+        // Snapshot identity also rejects stale A -> B -> A completions.
+        if (this.pendingState !== current) { return; }
+        this.pendingState = undefined;
+        if (!committed) {
+            this.retryRequired = true;
+            return;
+        }
+        if (this.estimator.revision !== revision) {
+            // A poll/reset raced the write. Keep local changes dirty while
+            // incorporating unrelated peer changes from the committed state.
+            this.estimator.restore(mergeQuotaCapState3Way(current, this.estimator.serialize(), committed));
+            this.lastSyncedState = committed;
+            this.lastCheckedRevision = -1;
+            return;
+        }
+        this.estimator.restore(committed);
         this.lastSyncedState = this.estimator.serialize();
         this.lastCheckedRevision = this.estimator.revision;
     }
 
+    private async checkpoint(current: QuotaCapPersistedState, writer?: QuotaCheckpointWriter | null): Promise<void> {
+        const revision = this.beginWrite(current);
+        if (!writer) {
+            this.pendingState = undefined;
+            this.lastSyncedState = current;
+            return;
+        }
+        let committed: QuotaCapPersistedState | undefined;
+        try {
+            if (writer.updateQuotaCapStateWithReceipt) {
+                const result = await writer.updateQuotaCapStateWithReceipt(current);
+                if (result.receipt.committed) { committed = result.state; }
+                else if (this.pendingState === current) { this.checkpointFailure = result.receipt; }
+            } else {
+                committed = await writer.updateQuotaCapState(current);
+            }
+        } catch (error) {
+            if (this.pendingState === current) { this.checkpointFailure = error; }
+        }
+        this.finishWrite(current, revision, committed);
+    }
+
     /** Reconcile in-memory estimator after `durableState.reloadIfChanged()` returns `true`. */
-    reconcileFromDurableState(durableState: DurableState): boolean {
+    reconcileFromDurableState(durableState: Pick<DurableState, 'getQuotaCapState'>): boolean {
         const diskState = durableState.getQuotaCapState();
         const localState = this.estimator.serialize();
         const merged = mergeQuotaCapState3Way(this.lastSyncedState, localState, diskState);
         const mergedJson = JSON.stringify(merged);
         const prevLocalJson = JSON.stringify(localState);
-        this.restoreSyncedState(merged);
+        this.estimator.restore(merged);
+        // A reload can include staged changes. It is not a commit receipt.
+        this.retryRequired ||= this.pendingState !== undefined;
+        this.pendingState = undefined;
+        this.lastSyncedState = diskState;
+        this.lastCheckedRevision = -1;
         return mergedJson !== prevLocalJson;
     }
 
     /** Persist `estimator.serialize()` to `durableState` when materially dirty or 30m liveness heartbeat is due (non-blocking). */
-    persistIfDirty(durableState?: Pick<DurableState, 'updateQuotaCapState'> | null): boolean {
-        if (this.lastCheckedRevision === this.estimator.revision) { return false; }
+    persistIfDirty(durableState?: QuotaCheckpointWriter | null): boolean {
+        if (!this.retryRequired && this.lastCheckedRevision === this.estimator.revision) { return false; }
+        const previous = this.pendingState ?? this.lastSyncedState;
         let current = this.estimator.serialize();
-        const heartbeatAdvanced = Object.entries(current.activeCycles || {}).some(([k, cyc]) => {
-            const prevSyncedObs = this.lastSyncedState.activeCycles?.[k]?.lastObservedAtMs ?? 0;
-            return (cyc.lastObservedAtMs - prevSyncedObs) >= LIVENESS_HEARTBEAT_INTERVAL_MS;
-        });
-        // A revision can include changes that cancel out. Retain the exact
-        // material comparison, without holding two full JSON strings between polls.
-        const changed = heartbeatAdvanced
-            || buildMaterialStateSignature(current) !== buildMaterialStateSignature(this.lastSyncedState);
+        // A changed scalar proves a material difference even for a large ledger.
+        // The converse is false (e.g. pending re-pricing). Keep the exact fallback.
+        let heartbeatAdvanced = false;
+        let materialChange = false;
+        for (const [k, cycle] of Object.entries(current.activeCycles)) {
+            const prev = previous.activeCycles[k];
+            if (cycle.lastObservedAtMs - (prev?.lastObservedAtMs ?? 0) >= LIVENESS_HEARTBEAT_INTERVAL_MS) {
+                heartbeatAdvanced = true;
+                break;
+            }
+            if (!prev || cycle.monotonicFraction !== prev.monotonicFraction
+                || cycle.pairedCostUsd !== prev.pairedCostUsd || cycle.seenCallIds.length !== prev.seenCallIds.length) {
+                materialChange = true;
+            }
+        }
+        const changed = this.retryRequired || heartbeatAdvanced || materialChange
+            || buildMaterialStateSignature(current) !== buildMaterialStateSignature(previous);
         // Staggered 5h / 7d windows should share one checkpoint. Include only
         // timestamps actually observed, never advance an absent pool's clock.
         if (heartbeatAdvanced && this.estimator.flushRuntimeLiveness()) {
             current = this.estimator.serialize();
         }
-        const revision = this.estimator.revision;
-        this.lastCheckedRevision = revision;
-        if (!changed) { return false; }
-        this.lastSyncedState = current;
-        if (durableState) {
-            void durableState.updateQuotaCapState(current).then((merged) => {
-                if (this.estimator.revision === revision || JSON.stringify(this.estimator.serialize()) === JSON.stringify(current)) {
-                    this.restoreSyncedState(merged);
-                }
-            }).catch(() => {});
+        if (!changed) {
+            this.lastCheckedRevision = this.estimator.revision;
+            return false;
         }
+        void this.checkpoint(current, durableState);
         return true;
     }
 
     /** Flush in-memory poll liveness timestamps and persist before clean shutdown (#39.21). */
-    checkpointForShutdown(durableState?: DurableState | null): boolean {
+    checkpointForShutdown(durableState?: QuotaCheckpointWriter | null): boolean {
         this.estimator.flushRuntimeLiveness();
         const current = this.estimator.serialize();
-        if (JSON.stringify(current) === JSON.stringify(this.lastSyncedState)) {
+        if (!this.retryRequired && JSON.stringify(current) === JSON.stringify(this.pendingState ?? this.lastSyncedState)) {
             return false;
         }
-        this.lastSyncedState = current;
-        this.lastCheckedRevision = this.estimator.revision;
-        if (durableState) {
-            void durableState.updateQuotaCapState(current).catch(() => {});
-        }
+        void this.checkpoint(current, durableState);
         return true;
+    }
+
+    /** A pending flush relies on an unref'ed timer which may never run after host shutdown. */
+    async flushForShutdown(store: Pick<DurableState, 'updateQuotaCapState' | 'updateQuotaCapStateWithReceipt' | 'flush'>): Promise<void> {
+        let failure: unknown;
+        for (const delay of [0, 25, 75]) {
+            if (delay) { await new Promise(resolve => setTimeout(resolve, delay)); }
+            // A pending update may wait for flush itself. Never wait for that promise first.
+            const staged = this.checkpointForShutdown(store);
+            let receipt: DurableStateCommitReceipt;
+            try {
+                receipt = await store.flush();
+            } catch (error) {
+                failure = error;
+                continue;
+            }
+            if (!receipt.committed || receipt.revision < receipt.pendingRevision) {
+                if (receipt.errorCode === 'EINVALIDSTATE' && receipt.revision === receipt.pendingRevision
+                    && !staged && !this.pendingState && !this.retryRequired) {
+                    // A failed initial read is not a lost final write. Leave the unreadable baseline alone.
+                    console.warn('[quota] Stored state unavailable at shutdown. No updates were pending.');
+                    return;
+                }
+                failure = receipt;
+                if (receipt.errorCode === 'EROFS' || receipt.errorCode === 'EINVALIDSTATE'
+                    || receipt.errorCode === 'EWRITECIRCUIT') { break; }
+                continue;
+            }
+            // A flush of another revision is not an acknowledgement of this checkpoint.
+            if (this.pendingState || this.retryRequired) {
+                failure = this.checkpointFailure ?? new Error('Quota checkpoint is awaiting its receipt');
+                continue;
+            }
+            // A delayed receipt may have merged peer data with a new local observation.
+            this.estimator.flushRuntimeLiveness();
+            if (JSON.stringify(this.estimator.serialize()) === JSON.stringify(this.lastSyncedState)) { return; }
+            failure = new Error('Quota observations changed during shutdown');
+        }
+        throw new Error('Quota checkpoint not confirmed on shutdown', { cause: failure });
     }
 
     /** Serialize async pin/unpin operations so concurrent actions never interleave or clobber each other (#R3.11). */
@@ -689,7 +787,7 @@ export class QuotaCapStateCoordinator {
 
     /** Persist & flush immediately with commit receipt, rolling back ONLY the target series on failure (#R3.11). */
     async persistAndFlush(
-        durableState: DurableState,
+        durableState: Pick<DurableState, 'updateQuotaCapStateWithReceipt' | 'getQuotaCapState' | 'updateQuotaCapState' | 'flush'>,
         rollbackTarget?: {
             seriesKey: string;
             prevPin: PinnedQuotaCapBaseline | null;
@@ -700,12 +798,17 @@ export class QuotaCapStateCoordinator {
         this.lastPinSnapshot = null;
         return this.enqueueMutation(async () => {
             const current = this.estimator.serialize();
+            const revision = this.beginWrite(current);
             let settledUpdate: { state: QuotaCapPersistedState; receipt: DurableStateCommitReceipt } | null = null;
             const pUpdate = durableState.updateQuotaCapStateWithReceipt(current).then((res) => {
                 settledUpdate = res;
                 return res;
+            }, () => null);
+            const flushReceipt = await durableState.flush().catch((error: unknown) => {
+                this.finishWrite(current, revision);
+                if (effectiveRollback) { this.estimator.restorePinSnapshot(effectiveRollback); }
+                throw error;
             });
-            const flushReceipt = await durableState.flush();
             if (flushReceipt.committed) {
                 settledUpdate = await pUpdate;
             } else {
@@ -714,11 +817,16 @@ export class QuotaCapStateCoordinator {
                 // on uncommitted debounce/retry timers!
                 await Promise.resolve();
             }
-            const effectiveReceipt = settledUpdate?.receipt.committed ? settledUpdate.receipt : flushReceipt;
+            // A flush may report a different revision. Prefer this write's own
+            // receipt for both success and failure.
+            const effectiveReceipt: DurableStateCommitReceipt = settledUpdate?.receipt ?? (flushReceipt.committed
+                ? { ...flushReceipt, committed: false, status: 'failed', retryScheduled: false }
+                : flushReceipt);
             if (effectiveReceipt.committed) {
                 const merged = settledUpdate ? settledUpdate.state : durableState.getQuotaCapState();
-                this.restoreSyncedState(merged);
+                this.finishWrite(current, revision, merged);
             } else {
+                this.finishWrite(current, revision);
                 const liveMergedBase = durableState.getQuotaCapState();
                 if (effectiveRollback) {
                     // Roll back ONLY the target `seriesKey` against the live merged base so concurrent
@@ -745,9 +853,12 @@ export class QuotaCapStateCoordinator {
                             delete rollbackDurableState.unpinnedTombstones;
                         }
                     }
+                    // The retry must retain peers introduced by the live store,
+                    // plus any observations that arrived during the failed write.
+                    this.estimator.restore(mergeQuotaCapState3Way(current, this.estimator.serialize(), rollbackDurableState));
                     await durableState.updateQuotaCapState(rollbackDurableState);
                 } else {
-                    this.estimator.restore(liveMergedBase);
+                    this.estimator.restore(mergeQuotaCapState3Way(current, this.estimator.serialize(), liveMergedBase));
                     await durableState.updateQuotaCapState(liveMergedBase);
                 }
             }
@@ -1012,8 +1123,7 @@ export function countDistinctKnownAccounts(params: {
     }
     const addSeries = (keys: Iterable<string>) => {
         for (const seriesKey of keys) {
-            const pipe = seriesKey.indexOf('|');
-            if (pipe > 0) { add(seriesKey.slice(0, pipe)); }
+            add(parseQuotaCapSeriesKey(seriesKey)?.account);
         }
     };
     if (params.estimatorSeriesKeys) { addSeries(params.estimatorSeriesKeys); }

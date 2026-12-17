@@ -2,6 +2,28 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.1]
+
+[English](docs/releases/2.0.1.md#english) · [中文](docs/releases/2.0.1.md#中文) · [Upgrade and rollback](docs/architecture.md#backup) · [升级与回退](docs/zh/architecture.md#backup)
+
+- **App panels** keep the 15-second snapshot timeout active through the response body read. The panel requests cancellation when supported and ignores late results. A queued refresh can proceed if polling is active.
+- **Polling and usage** reuse the content hash for unchanged, immutable snapshots. The monitor skips redundant quota history copies, indexes daily ledger matches by batch and reuses model lookups while checking applicable rates.
+- **Account boundaries.** Two known accounts can no longer claim one another’s older execution records during a step-ID upgrade. The App and IDE wait for their own local connection if the backend is unavailable.
+- **Before upgrading**, keep the previous packages and a consistent copy of the state file and all history shards. Upgrade both hosts together if they share data.
+
+Thanks to [@Slandes-Z](https://github.com/Slandes-Z) for [#97](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/97) and [#98](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/98).
+
+<a id="201-中文"></a>
+
+### 中文
+
+- **App 面板**的 15 秒快照超时覆盖响应正文读取。超时时，面板会在支持取消的环境中请求中止，并忽略迟到的结果。正文卡住时，排队的刷新可以继续。
+- **轮询与用量核对**可复用未变快照的内容摘要，减少配额历史的重复复制，并按批次为每日账本建立索引。复用模型查询结果时仍会核对适用费率。
+- **账号隔离。** 给旧执行记录补充步骤 ID 时，不再把已明确归属其他账号的记录当作重复调用。App 和 IDE 的本地连接不可用时会等待各自的后端恢复。
+- **升级前**保留旧包，按同一时点备份状态文件和全部历史分片。两端共用数据时请一起升级。
+
+感谢 [@Slandes-Z](https://github.com/Slandes-Z) 贡献 [#97](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/97) 和 [#98](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/98)。
+
 ## [2.0.0]
 
 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) lists published versions and dates. 正式发布版本与日期以 GitHub Releases 为准。

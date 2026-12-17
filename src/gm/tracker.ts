@@ -224,6 +224,22 @@ export function computeSuffixMinValidTimestamps(calls: readonly Pick<GMCallEntry
     return suffixMin;
 }
 
+/** Ledger cursors move forward. Only an undated call needs a bound from the
+ * remaining conversation, including any deferred in-flight tail. */
+function ledgerTimeLookup(calls: readonly GMCallEntry[]) {
+    let suffix: Float64Array | undefined;
+    let offset = 0;
+    return (index: number): number => {
+        const raw = calls[index].createdAt;
+        if (raw && isValidCallTimestamp(raw)) { return Date.parse(raw); }
+        if (!suffix || index < offset) {
+            offset = index;
+            suffix = computeSuffixMinValidTimestamps(index ? calls.slice(index) : calls);
+        }
+        return suffix[index - offset];
+    };
+}
+
 /**
  * Durable logical call ID independent of mutable array indices.
  * Scoped by `cascadeId` + stable call fingerprint (`exec:<executionId>` or `archive|...`).
@@ -1785,16 +1801,14 @@ export class GMTracker {
                 }
             }
 
-            const suffixMinValidMs = computeSuffixMinValidTimestamps(conv.calls);
+            const effectiveTime = ledgerTimeLookup(conv.calls);
             for (let i = start; i < effectiveEnd; i++) {
                 const call = conv.calls[i];
                 // Bounded cross-midnight window: allow late calls within the last 48h to reach
                 // DailyLedger's true local date bucket while excluding ancient multi-day history
                 // (including undated calls bounded by later dated calls in the same conversation).
                 if (minEligibleMs > 0) {
-                    const effectiveCallMs = call.createdAt && isValidCallTimestamp(call.createdAt)
-                        ? Date.parse(call.createdAt)
-                        : suffixMinValidMs[i];
+                    const effectiveCallMs = effectiveTime(i);
                     if (Number.isFinite(effectiveCallMs) && effectiveCallMs < minEligibleMs) {
                         continue;
                     }
@@ -1923,7 +1937,7 @@ export class GMTracker {
             const existingPos = this._ledgerPositions.get(conversationId) || 0;
             const ackedIndices = ackedIndicesByConversation.get(conversationId) || new Set<number>();
             const cachedConv = this._cache.get(conversationId);
-            const suffixMinValidMs = cachedConv ? computeSuffixMinValidTimestamps(cachedConv.calls) : null;
+            const effectiveTime = cachedConv ? ledgerTimeLookup(cachedConv.calls) : null;
             const maxAckedIndex = ackedIndices.size > 0 ? Math.max(...ackedIndices) : -1;
 
             let cursor = Math.max(baseline, existingPos);
@@ -1949,10 +1963,8 @@ export class GMTracker {
                     }
                     // Only step past an unacknowledged slot if it is permanently outside the 48h window
                     // AND a later call in the same conversation was already acknowledged.
-                    if (cursor < maxAckedIndex && minEligibleMs > 0 && suffixMinValidMs) {
-                        const effectiveCallMs = call.createdAt && isValidCallTimestamp(call.createdAt)
-                            ? Date.parse(call.createdAt)
-                            : suffixMinValidMs[cursor];
+                    if (cursor < maxAckedIndex && minEligibleMs > 0 && effectiveTime) {
+                        const effectiveCallMs = effectiveTime(cursor);
                         if (Number.isFinite(effectiveCallMs) && effectiveCallMs < minEligibleMs) {
                             cursor++;
                             continue;

@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createSidecarHandler, createFallbackSidecarProvider, computeSnapshotHash, computeSnapshotValidatorEtag, type SnapshotValidatorContext } from '../src/app/sidecar-server';
-import { publishSnapshot, snapshotContentHash, withPollCount } from '../src/app/snapshot-publication';
-import { snapshotDimensions } from '../src/app/sidecar-types';
+import { isPublishedSnapshot, publishSnapshot, snapshotContentHash, withPollCount } from '../src/app/snapshot-publication';
+import { inPanelScope, projectionWindowId, snapshotDimensions } from '../src/app/sidecar-types';
+import { createSidecarRuntimeProvider } from '../src/app/sidecar-runtime';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 
 const subject = { verifiedPrincipalId: 'reader', sessionId: 'session', boundWindowId: 'window' };
 const context: SnapshotValidatorContext = {
@@ -9,6 +14,12 @@ const context: SnapshotValidatorContext = {
 };
 
 describe('Published snapshot content', () => {
+    it('keeps the canonical key order and exact JSON escaping on changed views', () => {
+        const payload = { z: [undefined, { b: 'a"b', a: '雪' }], hidden: undefined, meta: { pollCount: 7, dataRevision: 4 }, 2: true, 10: false };
+        const canonical = String.raw`{"10":false,"2":true,"meta":{"dataRevision":4},"z":[null,{"a":"雪","b":"a\"b"}]}`;
+        expect(computeSnapshotHash(publishSnapshot(payload))).toBe(createHash('sha256').update(canonical).digest('hex').slice(0, 32));
+    });
+
     it('detaches live values and reuses only the content digest across polling ticks', () => {
         const data = [{ tokens: 1 }];
         const source = { data, meta: { pollCount: 1, dataRevision: 1 } };
@@ -84,5 +95,194 @@ describe('Published snapshot content', () => {
         dimensions.selectedAccountKey = 'second';
         expect(computeSnapshotValidatorEtag(withPollCount(snapshot, 2), context)).toBe(original);
         expect(computeSnapshotValidatorEtag(publishSnapshot(payload), context)).not.toBe(original);
+    });
+});
+
+describe('Provider response isolation', () => {
+    const request = { ...context, transport: 'http' as const };
+    const query = { viewMode: context.viewMode, lang: context.effectiveLanguage };
+    it('separates projected windows even when all public IDs and strict display settings agree', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'acm-views-'));
+        const runtime = createSidecarRuntimeProvider({
+            statePath: join(dir, 'state-v1.json'), autoStart: false, disableCliScan: true,
+            enableAutoUpdateCheck: false, enableAgyUsageAutoFallback: false,
+            deps: { homedir: () => dir, discoverLS: async () => null },
+        });
+        try {
+            const read = (scope: 'sdk' | 'standalone') => runtime.getSnapshot({
+                subject: inPanelScope(subject, scope), authScope: 'sdk', privacyMasked: true, includeTabs: false,
+            });
+            const first = await read('sdk');
+            const second = await read('standalone');
+            expect(first.meta?.windowId).toBe(projectionWindowId(inPanelScope(subject, 'sdk')));
+            expect(second.meta?.windowId).toBe(projectionWindowId(inPanelScope(subject, 'standalone')));
+            expect(isPublishedSnapshot(first)).toBe(true);
+            expect(await read('sdk')).toBe(first);
+        } finally {
+            await runtime.dispose();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps a reopened page and its first full snapshot in sync after an external rules change', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'acm-reopen-'));
+        const runtime = createSidecarRuntimeProvider({
+            statePath: join(dir, 'state.json'), standaloneProcess: true, autoStart: false, disableCliScan: true,
+            enableAutoUpdateCheck: false, enableAgyUsageAutoFallback: false, deps: { homedir: () => dir },
+        });
+        try {
+            const handler = createSidecarHandler(runtime, { isSidecarEnv: false });
+            const scope = { subject, authScope: 'standalone' as const, transport: 'http' as const };
+            const page = () => handler.renderPage('standalone', '/?lang=en', subject, 'standalone', true);
+            const read = (etag?: string) => handler.handleSnapshotQuery({ viewMode: 'standalone', lang: 'en' }, etag, scope);
+            expect((await page()).body).toContain('data-gr-exists="false"');
+            const before = await read();
+            expect(before.body).toMatchObject({ snapshot: { data: { globalRules: { exists: false } } } });
+            // A second panel keeps its own representation. Unchanged metadata
+            // must leave that publication and its cached digest intact.
+            const peer = () => runtime.getSnapshot({
+                subject: inPanelScope({ ...subject, sessionId: 'peer' }, 'sdk'), authScope: 'sdk', includeTabs: false,
+            });
+            const warm = await peer();
+            await page();
+            expect(await peer()).toBe(warm);
+            mkdirSync(join(dir, '.gemini'), { recursive: true });
+            writeFileSync(join(dir, '.gemini', 'GEMINI.md'), 'synthetic');
+            expect((await page()).body).toContain('data-gr-exists="true"');
+            const full = await read();
+            expect(full.body).toMatchObject({ snapshot: { data: { globalRules: { exists: true, sizeBytes: 9, content: '' } } } });
+            expect(await peer()).toMatchObject({ data: { globalRules: { exists: true, sizeBytes: 9 } } });
+            expect((await read(before.headers.ETag)).status).toBe(200);
+            expect((await read(full.headers.ETag)).status).toBe(304);
+        } finally {
+            await runtime.dispose();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('captures reused sync provider data before the next session can reveal it', async () => {
+        const data = { label: '' };
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }),
+            getSnapshot(q) {
+                data.label = q.privacyMasked ? 'masked' : 'other-session';
+                return { privacyMasked: !!q.privacyMasked, data };
+            },
+        }, { isSidecarEnv: true });
+        const [first, second] = await Promise.all([
+            handler.handleSnapshotQuery({ ...query, privacyMasked: '1' }, undefined, request),
+            handler.handleSnapshotQuery(query, undefined, { ...request, subject: { ...subject, sessionId: 'second' } }),
+        ]);
+        expect(first.body).toMatchObject({ snapshot: { privacyMasked: true, data: { label: 'masked' } } });
+        expect(second.body).toMatchObject({ snapshot: { privacyMasked: false, data: { label: 'other-session' } } });
+    });
+
+    it('binds POST validators to the single captured snapshot', async () => {
+        let reads = 0;
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }),
+            handleAction: () => ({ ok: true, get snapshot() { return { language: 'en' as const, data: { reads: ++reads } }; } }),
+        }, { isSidecarEnv: true });
+        const { body } = await handler.handleActionPayload({ command: 'getSnapshot', viewMode: context.viewMode }, request);
+        expect(body.ok).toBe(true);
+        expect(body.hash).toBe(computeSnapshotValidatorEtag(body.snapshot!, context));
+        expect(reads).toBe(1);
+    });
+
+    it('keeps nested reads stable through serialization and conditional reads', async () => {
+        let reads = 0;
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }),
+            getSnapshot: () => ({ data: { get tokens() { return ++reads; } } }),
+        }, { isSidecarEnv: true });
+        const { body } = await handler.handleSnapshotQuery(query, undefined, request);
+        if (!body || body.unchanged) { throw Error('Missing snapshot'); }
+        const wire = JSON.parse(JSON.stringify(body.snapshot));
+        expect(body.hash).toBe(computeSnapshotValidatorEtag(wire, context));
+        expect(reads).toBe(1);
+    });
+
+    it('never serves an explicitly bound publication to a different session or scope', async () => {
+        const snapshot = publishSnapshot({
+            data: { label: 'session-only' },
+            [snapshotDimensions]: {
+                ...context, stateRevision: 1, dataRevision: 2, selectionRevision: 3, selectedAccountKey: 'account',
+                effectivePollIntervalMs: 1000, includeTabs: true, privacyMasked: true, language: 'en', copyRegister: 'plain',
+            },
+        });
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }),
+            getSnapshot: () => snapshot,
+            handleAction: () => ({ ok: true, snapshot }),
+        }, { isSidecarEnv: true });
+        const valid = await handler.handleSnapshotQuery(query, undefined, request);
+        expect(valid.status).toBe(200);
+        const hit = await handler.handleSnapshotQuery(query, valid.headers.ETag, request);
+        expect(hit).toMatchObject({ status: 304, body: null });
+        const sdk = await handler.handleSnapshotQuery(query, valid.headers.ETag, { ...request, transport: 'sdk' });
+        expect(sdk).toMatchObject({ status: 200, body: { unchanged: true, hash: valid.body?.hash } });
+        const post = await handler.handleActionPayload({ command: 'getSnapshot', viewMode: query.viewMode }, request);
+        expect(post.body.hash).toBe(valid.body?.hash);
+        for (const other of [
+            { ...request, subject: { ...subject, sessionId: 'different' } },
+            { ...request, authScope: 'standalone' as const },
+        ]) {
+            const get = await handler.handleSnapshotQuery(query, valid.headers.ETag, other);
+            expect(get).toMatchObject({ status: 403, body: null });
+            const post = await handler.handleActionPayload({ command: 'getSnapshot', viewMode: query.viewMode }, other);
+            expect(post.status).toBe(403);
+            expect(post.body.snapshot).toBeUndefined();
+        }
+    });
+
+    it('rejects a failed forced mask before rendering or returning any body', async () => {
+        const renderHtml = vi.fn(() => 'unexpected');
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }), renderHtml,
+            getSnapshot: () => publishSnapshot({ privacyMasked: false, data: { label: 'revealed' } }),
+        }, { isSidecarEnv: true });
+        const result = await handler.handleSnapshotQuery({ ...query, privacyMasked: '1', includeHtml: '1' }, undefined, request);
+        expect(result).toMatchObject({ status: 403, body: null });
+        expect(renderHtml).not.toHaveBeenCalled();
+    });
+
+    it('preserves the 2.0.0 wire order on changed reads without reordering the publication', async () => {
+        const tabs = { overview: '<p>data</p>' };
+        const snapshot = publishSnapshot({ tabs, time: 'now', data: { tokens: 42 } });
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }), getSnapshot: () => snapshot,
+        }, { isSidecarEnv: true });
+        const { body, headers } = await handler.handleSnapshotQuery(query, undefined, request);
+        if (!body || body.unchanged) { throw Error('Missing snapshot'); }
+        expect(JSON.stringify(body.snapshot)).toBe(JSON.stringify({ time: 'now', data: { tokens: 42 }, tabs }));
+        expect(Object.keys(snapshot)).toEqual(['tabs', 'time', 'data']);
+        expect((await handler.handleSnapshotQuery(query, headers.ETag, request)).status).toBe(304);
+    });
+
+    it('hashes only the delivered tabs and injected HTML, even after priming the full digest', async () => {
+        const snapshot = publishSnapshot({ html: '<html><head></head><body>panel</body></html>', tabs: { overview: 'tab' }, time: 'now' });
+        const full = computeSnapshotValidatorEtag(snapshot, context);
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }), getSnapshot: () => snapshot,
+        }, { isSidecarEnv: true });
+        const get = (html: string) => handler.handleSnapshotQuery({ ...query, includeTabs: '0', includeHtml: html }, full, request);
+        for (const includeHtml of [false, true]) {
+            const { body } = await get(includeHtml ? '1' : '0');
+            if (!body || body.unchanged) { throw Error('Missing snapshot'); }
+            expect(body.snapshot).toEqual({ time: 'now' });
+            if (includeHtml) { expect(body.html).toContain('panel'); }
+            const expected = includeHtml ? { time: 'now', html: body.html } : { time: 'now' };
+            expect(body.hash).toBe(computeSnapshotValidatorEtag(expected, { ...context, includeTabs: false, includeHtml }));
+        }
+        expect(computeSnapshotValidatorEtag(snapshot, context)).toBe(full);
+    });
+
+    it('never caches a dynamic JSON projection', () => {
+        let tokens = 1;
+        const payload = { data: { toJSON: () => ({ tokens }) } };
+        const result = publishSnapshot(payload);
+        expect(isPublishedSnapshot(result)).toBe(false);
+        tokens++;
+        expect(JSON.parse(JSON.stringify(result))).toEqual({ data: { tokens: 2 } });
     });
 });

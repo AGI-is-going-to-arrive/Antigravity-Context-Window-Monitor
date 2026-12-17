@@ -2,24 +2,91 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Extension } from 'vscode';
 import {
     getActiveBackendHint,
+    discoverPreferredBackend,
     discoverCurrentLanguageServer,
     isSameBackendConnection,
     doesConnectionMatchActiveHint,
 } from '../src/backend-connection';
-import { discoverLanguageServer, type LSInfo } from '../src/discovery';
+import { discoverHostLanguageServer, discoverLanguageServer, type LSInfo } from '../src/discovery';
 
 // The built-in API can be incomplete while the IDE is starting.
 type Backend = Pick<Extension<unknown>, 'isActive'> & Partial<Pick<Extension<unknown>, 'exports' | 'activate'>>;
 const getExtension = vi.hoisted(() => vi.fn<(id: string) => Backend | undefined>());
-vi.mock('vscode', () => ({ extensions: { getExtension }, workspace: {} }));
-vi.mock('../src/discovery', () => ({ discoverLanguageServer: vi.fn().mockResolvedValue(null) }));
+const config = vi.hoisted(() => ({ inspect: vi.fn(), get: vi.fn() }));
+vi.mock('vscode', () => ({ extensions: { getExtension }, workspace: { getConfiguration: () => config } }));
+vi.mock('../src/discovery', () => ({
+    discoverLanguageServer: vi.fn().mockResolvedValue(null),
+    discoverHostLanguageServer: vi.fn().mockResolvedValue(null),
+}));
 
 afterEach(() => {
     vi.clearAllMocks();
+    config.inspect.mockReset();
     delete process.env.ANTIGRAVITY_SERVER_URL;
 });
 
 describe('current IDE backend affinity', () => {
+    it('only trusts host, global and default URLs for token-only IDE exports', async () => {
+        getExtension.mockReturnValue({ isActive: true, exports: { csrfToken: 'current-ide' } });
+        const workspace = { workspaceValue: 'localhost:61004', workspaceFolderValue: 'localhost:61005' };
+        config.inspect.mockReturnValue(workspace);
+        expect(await discoverPreferredBackend()).toBeNull();
+        expect(discoverHostLanguageServer).not.toHaveBeenCalled();
+        const defaultValue = 'http://127.0.0.1:61003';
+        const globalValue = 'https://[::1]:61002';
+        config.inspect.mockReturnValue({ ...workspace, defaultValue });
+        expect(getActiveBackendHint()?.port).toBe(61003);
+        config.inspect.mockReturnValue({ ...workspace, defaultValue, globalValue });
+        await discoverPreferredBackend();
+        expect(discoverHostLanguageServer).toHaveBeenCalledWith('ide', {
+            hint: { port: 61002, csrfToken: 'current-ide', serverUrl: globalValue },
+        });
+        expect(config.inspect).toHaveBeenCalledWith('serverUrl');
+        expect(config.get).not.toHaveBeenCalled();
+        process.env.ANTIGRAVITY_SERVER_URL = 'localhost:61001';
+        expect(getActiveBackendHint()?.port).toBe(61001);
+        process.env.ANTIGRAVITY_SERVER_URL = 'https://remote.invalid:61001';
+        expect(getActiveBackendHint()).toBeNull();
+        config.inspect.mockReturnValue({ globalValue: 'http://127.0.0.1:61002/path', defaultValue });
+        delete process.env.ANTIGRAVITY_SERVER_URL;
+        expect(getActiveBackendHint()).toBeNull();
+    });
+
+    it('never selects a legacy process or an App endpoint for production IDE polls without an active hint', async () => {
+        for (const extension of [undefined, { isActive: false }, { isActive: true, exports: {} }]) {
+            getExtension.mockReturnValue(extension);
+            expect(await discoverPreferredBackend({
+                preferredSurface: 'ide', workspaceUri: 'vscode-remote://wsl+Ubuntu/work',
+                env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:61000', ANTIGRAVITY_CSRF_TOKEN: 'app-fixture' },
+            })).toBeNull();
+        }
+        expect(discoverHostLanguageServer).not.toHaveBeenCalled();
+        expect(discoverLanguageServer).not.toHaveBeenCalled();
+    });
+
+    it('keeps production App discovery independent of IDE exports', async () => {
+        await discoverPreferredBackend({ preferredSurface: 'app' });
+        expect(discoverHostLanguageServer).toHaveBeenCalledWith('app', { preferredSurface: 'app' });
+        expect(getExtension).not.toHaveBeenCalled();
+        expect(discoverLanguageServer).not.toHaveBeenCalled();
+    });
+
+    it('discards a paired TLS result when the IDE changes port during discovery', async () => {
+        const hint = { port: 61001, csrfToken: 'ide-fixture' };
+        getExtension.mockReturnValue({ isActive: true, exports: hint });
+        const tls: LSInfo = { ...hint, pid: 0, useTls: true, surface: 'ide', source: 'hint', hintPort: hint.port, port: 61002 };
+        vi.mocked(discoverHostLanguageServer).mockImplementationOnce(async () => {
+            getExtension.mockReturnValue({ isActive: true, exports: { ...hint, port: 61003 } });
+            return tls;
+        });
+        expect(await discoverPreferredBackend({ preferredSurface: 'ide' })).toBeNull();
+        expect(discoverHostLanguageServer).toHaveBeenCalledWith('ide', { preferredSurface: 'ide', hint });
+        expect(doesConnectionMatchActiveHint(tls, hint)).toBe(true);
+        expect(doesConnectionMatchActiveHint(tls, undefined)).toBe(false);
+        expect(doesConnectionMatchActiveHint(tls, { ...hint, port: 61003 })).toBe(false);
+        expect(doesConnectionMatchActiveHint(tls, { ...hint, csrfToken: 'other' })).toBe(false);
+    });
+
     it('uses the active built-in extension connection and reads fresh getters on each discovery', async () => {
         let port = 61001;
         const activate = vi.fn();

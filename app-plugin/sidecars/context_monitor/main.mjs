@@ -86,7 +86,7 @@ export function readPluginVersion(baseDir = __dirname) {
             return parsed.version.trim();
         }
     }
-    return '2.0.0';
+    return '2.0.1';
 }
 
 /**
@@ -174,7 +174,7 @@ export function assertVerifiedRealProvider(provider, sourceLabel) {
     return provider;
 }
 
-export async function loadRealProvider(runtimePaths, version, baseDir = __dirname) {
+export async function loadRealProvider(runtimePaths, version, baseDir = __dirname, mode = 'standalone') {
     if (!runtimePaths || !runtimePaths.runtimePath) {
         throw new Error(
             'Missing real sidecar runtime provider (sidecar-runtime.js). ' +
@@ -230,6 +230,7 @@ export async function loadRealProvider(runtimePaths, version, baseDir = __dirnam
     try {
         provider = await factory({
             version,
+            standaloneProcess: mode !== 'sdk',
             statePath: process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH || undefined,
             // The executable data directory belongs to this plugin. Swarm manifests
             // live in the host profile, alongside its conversations.
@@ -594,9 +595,11 @@ async function main() {
     const version = readPluginVersion();
     const runtimePaths = resolveRuntimeModulePaths();
     const serverMod = loadServerModule(runtimePaths);
-    const provider = await loadRealProvider(runtimePaths, version);
+    // An explicit standalone launch stays isolated even if it inherited SDK variables.
+    const hosted = standalonePort === null && hasSidecarEnv;
+    const provider = await loadRealProvider(runtimePaths, version, __dirname, hosted ? 'sdk' : 'standalone');
 
-    if (standalonePort === null && hasSidecarEnv) {
+    if (hosted) {
         await startSidecarMode(serverMod, provider, version, runtimePaths.buildId);
     } else {
         await startStandaloneMode(serverMod, provider, version, standalonePort, printUrl, pairingFile, runtimePaths.buildId);

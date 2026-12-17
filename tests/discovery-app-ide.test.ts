@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
-import type { AddressInfo } from 'net';
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'http';
+import { request as httpsRequest } from 'https';
+import { Socket, type AddressInfo } from 'net';
 
 const commands = vi.hoisted(() => ({
     run: vi.fn<(file: string, args: string[], options?: Record<string, unknown>) => Promise<{ stdout: string; stderr: string }>>(),
@@ -15,7 +16,13 @@ vi.mock('child_process', async () => {
     return { execFile: Object.assign(vi.fn(), { [promisify.custom]: commands.run }) };
 });
 
+vi.mock('https', async importOriginal => {
+    const https = await importOriginal<typeof import('https')>();
+    return { ...https, request: vi.fn(https.request) };
+});
+
 import {
+    discoverHostLanguageServer,
     discoverLanguageServer,
     discoverFromEnv,
     parseLsAddressEnv,
@@ -91,6 +98,7 @@ describe('Antigravity App + IDE unified discovery & cross-platform hardening', (
     });
 
     afterEach(async () => {
+        vi.mocked(httpsRequest).mockReset();
         Object.defineProperty(process, 'platform', originalPlatform);
         resetWslCache();
         await Promise.all(servers.splice(0).map(s => new Promise<void>((resolve, reject) => {
@@ -215,6 +223,138 @@ describe('Antigravity App + IDE unified discovery & cross-platform hardening', (
             );
             expect(res).toBeNull();
             expect(logs.join('\n')).not.toContain(secret);
+        });
+    });
+
+    describe('production host isolation', () => {
+        const workspaceUri = 'vscode-remote://wsl+Ubuntu/home/work';
+        const writeHub = (httpPort: number, httpsPort: number, csrfToken: string) => {
+            fs.writeFileSync(path.join(tempDir, `hub_${httpPort}.json`), JSON.stringify({
+                pid: 101, httpPort, httpsPort, csrfToken,
+            }));
+        };
+
+        it.each(['app', 'ide'] as const)('returns null on synchronous %s socket denial without retry or error disclosure', async surface => {
+            const log = vi.fn();
+            const hint = { port: 19998, csrfToken: 'synthetic-only' };
+            const env = { ANTIGRAVITY_LS_ADDRESS: 'localhost:19998', ANTIGRAVITY_CSRF_TOKEN: hint.csrfToken };
+            const connect = vi.spyOn(Socket.prototype, 'connect').mockImplementation(() => {
+                throw Object.assign(new Error('restricted socket: synthetic-only'), { code: 'EACCES' });
+            });
+            try {
+                await expect(discoverHostLanguageServer(surface, { daemonDir: tempDir, env, hint, log })).resolves.toBeNull();
+                expect(connect).toHaveBeenCalledTimes(1);
+                expect(httpsRequest).not.toHaveBeenCalled();
+                expect(commands.run).not.toHaveBeenCalled();
+                expect(JSON.stringify(log.mock.calls)).not.toMatch(/synthetic-only|restricted socket/);
+            } finally {
+                connect.mockRestore();
+            }
+        });
+
+        it.each(['abort', 'timeout'])('stops after %s without a second transport or port', async mode => {
+            const controller = new AbortController();
+            const seen = vi.fn();
+            const port = await startHttpServer(() => {
+                seen();
+                if (mode === 'abort') { controller.abort(); }
+            });
+            const env = { ANTIGRAVITY_LS_ADDRESS: `localhost:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'current' };
+            const opts = { daemonDir: tempDir, env, signal: controller.signal };
+            expect(await discoverHostLanguageServer('app', opts)).toBeNull();
+            controller.abort();
+            expect(await discoverHostLanguageServer('app', opts)).toBeNull();
+            expect(seen).toHaveBeenCalledTimes(1);
+            expect(httpsRequest).not.toHaveBeenCalled();
+            expect(commands.run).not.toHaveBeenCalled();
+        });
+
+        it('never searches processes, WSL or another hub after App auth rejection or missing injection', async () => {
+            setPlatform('win32');
+            const other = vi.fn();
+            const decoy = await startHttpServer((_req, res) => { other(); res.end('{}'); });
+            const seen: string[] = [];
+            const port = await startHttpServer((req, res) => {
+                seen.push(String(req.headers['x-codeium-csrf-token']));
+                res.writeHead(401).end('{}');
+            });
+            writeHub(decoy, decoy, 'other-account');
+            writeHub(port, decoy, 'root-token');
+            const options = { daemonDir: tempDir, workspaceUri, hint: { port: decoy, csrfToken: 'other-account' } };
+            const env = { ANTIGRAVITY_LS_ADDRESS: `localhost:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'injected' };
+            for (const injected of [{}, { ...env, ANTIGRAVITY_LS_ADDRESS: 'remote.invalid:61000' },
+                { ...env, ANTIGRAVITY_AGENTAPI_EXE: '/Antigravity IDE/agy-ide' }, env]) {
+                expect(await discoverHostLanguageServer('app', { ...options, env: injected })).toBeNull();
+            }
+            expect(seen).toEqual(['injected']);
+            expect(other).not.toHaveBeenCalled();
+            expect(httpsRequest).not.toHaveBeenCalled();
+            expect(commands.run).not.toHaveBeenCalled();
+        });
+
+        it('keeps the subclient token on the injected App endpoint even if hub metadata differs', async () => {
+            const port = await startHttpServer((req, res) => {
+                res.writeHead(req.headers['x-codeium-csrf-token'] === 'subclient' ? 200 : 403).end('{}');
+            });
+            writeHub(port, port, 'root-token');
+            const env = { ANTIGRAVITY_LS_ADDRESS: `http://127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'subclient' };
+            expect(await discoverHostLanguageServer('app', { daemonDir: tempDir, env }))
+                .toMatchObject({ port, csrfToken: 'subclient', surface: 'app', source: 'env', useTls: false });
+            expect(commands.run).not.toHaveBeenCalled();
+        });
+
+        it('rejects an IDE port with conflicting ownership before any probe, including on Remote-WSL', async () => {
+            setPlatform('win32');
+            const seen = vi.fn();
+            const port = await startHttpServer((_req, res) => { seen(); res.end('{}'); });
+            writeHub(port, port, 'different-ide');
+            const env = { ANTIGRAVITY_LS_ADDRESS: `localhost:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'different-ide' };
+            const options = { workspaceUri, daemonDir: tempDir, env };
+            expect(await discoverHostLanguageServer('ide', options)).toBeNull();
+            expect(await discoverHostLanguageServer('ide', { ...options, hint: { port, csrfToken: 'this-ide' } })).toBeNull();
+            expect(seen).not.toHaveBeenCalled();
+            expect(httpsRequest).not.toHaveBeenCalled();
+            expect(commands.run).not.toHaveBeenCalled();
+        });
+
+        it('allows only matching paired TLS after a transport failure and stops on HTTP refusal', async () => {
+            const seen: string[] = [];
+            const tlsPort = await startHttpServer((req, res) => {
+                seen.push(String(req.headers['x-codeium-csrf-token']));
+                res.end('{}');
+            });
+            let deny = true;
+            const port = await startHttpServer((req, res) => {
+                if (deny) { res.writeHead(403).end('{}'); } else { req.socket.destroy(); }
+            });
+            const hint = { port, csrfToken: 'current' };
+            writeHub(port, tlsPort, hint.csrfToken);
+            const options = { workspaceUri, daemonDir: tempDir, hint: { ...hint, serverUrl: `http://127.0.0.1:${port}` } };
+            expect(await discoverHostLanguageServer('ide', options)).toBeNull();
+            expect(httpsRequest).not.toHaveBeenCalled();
+            deny = false;
+            // Assert HTTPS transport selection using a disposable local listener.
+            vi.mocked(httpsRequest).mockImplementationOnce(httpRequest);
+            expect(await discoverHostLanguageServer('ide', options))
+                .toMatchObject({ hintPort: port, port: tlsPort, useTls: true, surface: 'ide', csrfToken: 'current' });
+            expect(httpsRequest).toHaveBeenCalledTimes(1);
+            expect(seen).toEqual(['current']);
+            writeHub(tlsPort, tlsPort, 'different-account');
+            expect(await discoverHostLanguageServer('ide', options)).toBeNull();
+            expect(httpsRequest).toHaveBeenCalledTimes(1);
+            expect(seen).toEqual(['current']);
+            expect(commands.run).not.toHaveBeenCalled();
+        });
+
+        it('does not downgrade injected HTTPS or switch a literal loopback address', async () => {
+            const seen = vi.fn();
+            const port = await startHttpServer((_req, res) => { seen(); res.end('{}'); });
+            const env = { ANTIGRAVITY_LS_ADDRESS: `https://127.0.0.1:${port}`, ANTIGRAVITY_CSRF_TOKEN: 'current' };
+            expect(await discoverHostLanguageServer('app', { env, daemonDir: tempDir })).toBeNull();
+            expect(httpsRequest).toHaveBeenCalledTimes(1);
+            expect(httpsRequest).toHaveBeenCalledWith(expect.objectContaining({ hostname: '127.0.0.1', port }), expect.any(Function));
+            expect(seen).not.toHaveBeenCalled();
+            expect(commands.run).not.toHaveBeenCalled();
         });
     });
 

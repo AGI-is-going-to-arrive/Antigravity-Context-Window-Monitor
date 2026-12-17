@@ -9,7 +9,7 @@
  */
 
 import * as crypto from 'crypto';
-import { isPublishedSnapshot, snapshotContentHash } from './snapshot-publication';
+import { captureProviderSnapshot, snapshotContentHash } from './snapshot-publication';
 import * as http from 'http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -398,10 +398,17 @@ function stableStringify(value: unknown): string {
     if (Array.isArray(value)) {
         return '[' + value.map(item => (item === undefined ? 'null' : stableStringify(item))).join(',') + ']';
     }
-    const entries = Object.entries(value as Record<string, unknown>)
-        .filter(([, v]) => v !== undefined)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + stableStringify(v)).join(',') + '}';
+    // Default sort is the same UTF-16 ordering as comparing keys with < and >.
+    // Avoid allocating entry pairs and several intermediate arrays per record.
+    const record = value as Record<string, unknown>;
+    let result = '{';
+    for (const key of Object.keys(record).sort()) {
+        const item = record[key];
+        if (item === undefined) { continue; }
+        if (result.length > 1) { result += ','; }
+        result += JSON.stringify(key) + ':' + stableStringify(item);
+    }
+    return result + '}';
 }
 
 /** Compute a strong deterministic content hash for snapshot ETag comparison. */
@@ -416,6 +423,19 @@ export function computeSnapshotHash(snapshot: unknown): string {
         }
     }
     return crypto.createHash('sha256').update(stableStringify(hashInput)).digest('hex').slice(0, 32);
+}
+
+function isProviderPromise<T>(value: T | Promise<T>): value is Promise<T> {
+    return typeof (value as Promise<T>)?.then === 'function';
+}
+
+// Binding a validator to the caller cannot make another panel's body safe to send.
+function matchesSnapshotBinding(snapshot: SidecarSnapshotPayload, subject: SidecarSubject, authScope: SidecarAuthScope): boolean {
+    const binding = snapshot[snapshotDimensions];
+    return !binding || (binding.authScope === authScope
+        && binding.subject.verifiedPrincipalId === subject.verifiedPrincipalId
+        && binding.subject.sessionId === subject.sessionId
+        && binding.subject.boundWindowId === subject.boundWindowId);
 }
 
 function extractPrivacyMasked(snapshot: SidecarSnapshotPayload): boolean | null {
@@ -457,7 +477,8 @@ export function computeSnapshotValidatorEtag(
     const repKey = computeSnapshotRepresentationKey({
         stateRevision: 0, dataRevision: extractDataRevision(snapshot), selectionRevision: 0, selectedAccountKey: '', effectivePollIntervalMs: 0,
         ...snapshot[snapshotDimensions], subject: context.subject, authScope: context.authScope, viewMode: context.viewMode,
-        language: context.effectiveLanguage || snapshot.language || '', privacyMasked: extractPrivacyMasked(snapshot) ?? true,
+        language: context.effectiveLanguage || snapshot.language || snapshot[snapshotDimensions]?.language || '',
+        privacyMasked: extractPrivacyMasked(snapshot) ?? snapshot[snapshotDimensions]?.privacyMasked ?? true,
         includeHtml: context.includeHtml, includeTabs: context.includeTabs ?? true, copyRegister: context.copyRegister ?? 'plain',
     });
     return crypto.createHash('sha256').update(`${repKey}|${snapshotContentHash(snapshot, computeSnapshotHash)}`).digest('hex').slice(0, 24);
@@ -1559,12 +1580,23 @@ export function createSidecarHandler(
 
         let providerSnapshot: SidecarSnapshotPayload;
         try {
-            providerSnapshot = await provider.getSnapshot(snapshotQuery);
+            // Even awaiting a synchronous value yields to concurrent panel requests.
+            const result = provider.getSnapshot(snapshotQuery);
+            providerSnapshot = captureProviderSnapshot(isProviderPromise(result) ? await result : result);
         } finally {
             releaseTransientPanel(subject);
         }
-        const { html: snapshotHtml, tabs, ...rest } = providerSnapshot;
-        const snapshot = includeTabs && tabs !== undefined ? { ...rest, tabs } : rest;
+        if (!matchesSnapshotBinding(providerSnapshot, subject, authScope)
+            || (forceMask && (extractPrivacyMasked(providerSnapshot) !== true || providerSnapshot.displayPolicy === 'local'))) {
+            return { status: 403, headers: { 'Cache-Control': 'no-store' }, body: null };
+        }
+        const snapshotHtml = providerSnapshot.html;
+        let snapshot = providerSnapshot;
+        if (Object.hasOwn(snapshot, 'html') || (!includeTabs && Object.hasOwn(snapshot, 'tabs'))) {
+            snapshot = { ...providerSnapshot };
+            delete snapshot.html;
+            if (!includeTabs) { delete snapshot.tabs; }
+        }
         const effectiveLanguage = lang || (typeof snapshot.language === 'string' ? snapshot.language : '');
         let html: string | undefined;
         if (includeHtml) {
@@ -1572,10 +1604,7 @@ export function createSidecarHandler(
                 ? injectSidecarHeadAndScripts(snapshotHtml, { isSidecarEnv, viewMode, themeAdapterCss: cachedThemeCss, hostBridgeScript: bridgeFor(subject) })
                 : (await renderPage(viewMode, `${viewMode === 'sidebar' ? '/full' : '/'}${lang ? `?lang=${lang}` : ''}`, subject, authScope, forceMask || undefined)).body;
         }
-        // Reuse the publication only when no part of its representation was transformed.
-        const unchanged = isPublishedSnapshot(providerSnapshot) && snapshotHtml === undefined && (includeTabs || tabs === undefined);
-        const hashInput = html !== undefined ? { ...snapshot, html } : unchanged ? providerSnapshot : snapshot;
-        const hash = computeSnapshotValidatorEtag(hashInput, {
+        const hash = computeSnapshotValidatorEtag(html !== undefined ? { ...snapshot, html } : snapshot, {
             authScope, subject, viewMode, effectiveLanguage, includeHtml, includeTabs, copyRegister,
         });
         const headers: Record<string, string> = {
@@ -1599,13 +1628,15 @@ export function createSidecarHandler(
             };
         }
 
+        // Keep tabs last on the wire as in 2.0.0. Unchanged reads need no response copy.
+        const { tabs, ...fields } = snapshot;
         return {
             status: 200,
             headers,
             body: {
                 unchanged: false,
                 hash,
-                snapshot,
+                snapshot: tabs === undefined ? fields : { ...fields, tabs },
                 ...(html !== undefined ? { html } : {}),
             },
         };
@@ -1699,15 +1730,21 @@ export function createSidecarHandler(
             Object.defineProperty(validated.action, actionSubject, {
                 value: { subject, authScope, ...(command === 'palette' ? { paletteEditor: true } : {}) },
             });
-            const response = await provider.handleAction(validated.action) as SidecarActionHttpBody | undefined;
+            const pending = provider.handleAction(validated.action);
+            const response: SidecarActionHttpBody | undefined = isProviderPromise(pending) ? await pending : pending;
+            const provided = response?.snapshot;
+            const snapshot = provided === undefined ? undefined : captureProviderSnapshot(provided);
+            if (snapshot && !matchesSnapshotBinding(snapshot, subject, authScope)) {
+                return { status: 403, body: { ok: false, error: 'Snapshot binding mismatch' } };
+            }
             // Always derive the subject/view/language/privacy-bound validator ETag so POST and GET
             // produce identical ETag validators (never let an unwrapped provider hash break binding).
-            const computedHash = response?.snapshot !== undefined
-                ? computeSnapshotValidatorEtag(response.snapshot, {
+            const computedHash = snapshot !== undefined
+                ? computeSnapshotValidatorEtag(snapshot, {
                     authScope,
                     subject,
                     viewMode,
-                    effectiveLanguage: typeof response.snapshot.language === 'string' ? response.snapshot.language : '',
+                    effectiveLanguage: typeof snapshot.language === 'string' ? snapshot.language : '',
                     includeHtml: false,
                 })
                 : undefined;
@@ -1723,12 +1760,7 @@ export function createSidecarHandler(
                 ...(typeof response?.mimeType === 'string' ? { mimeType: response.mimeType } : {}),
                 ...(Array.isArray(response?.messages) ? { messages: response.messages } : {}),
                 ...(response?.reload ? { reload: true } : {}),
-                ...(response?.snapshot !== undefined
-                    ? {
-                        snapshot: response.snapshot,
-                        hash: computedHash,
-                    }
-                    : {}),
+                ...(snapshot !== undefined ? { snapshot, hash: computedHash } : {}),
                 ...(typeof response?.error === 'string' && response.error
                     ? { error: response.error }
                     : {}),

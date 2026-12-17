@@ -3057,10 +3057,11 @@ export class QuotaCapEstimator {
         nowMs: number,
         options?: { enforcePendingMaxAge?: boolean },
     ): ExtractedIntervalActivity {
-        // Empty telemetry has no call IDs to deduplicate. A single interval
-        // delta below can check its ID directly without indexing the history.
-        const seenLookup = input.calls?.length ? new Set(active.seenCallIds) : undefined;
-        const compactedLookup = input.calls?.length ? new Set(active.compactedCallIds) : undefined;
+        // Replayed calls and streaming updates usually hit the live ledger.
+        // Only index history on the first lookup that actually needs it.
+        let seenLookup: Set<string> | undefined;
+        let compactedLookup: Set<string> | undefined;
+        const seen = () => seenLookup ??= new Set(active.seenCallIds);
         let stateMutated = false;
         let updatedExistingPaired = false;
 
@@ -3068,7 +3069,7 @@ export class QuotaCapEstimator {
         if (input.isCustomModel || isCustomModelForQuotaCap(input.dominantModelHint)) {
             if (Array.isArray(input.calls)) {
                 for (const c of input.calls) {
-                    if (c?.callId && appendSeenCallId(active, c.callId, seenLookup)) {
+                    if (c?.callId && appendSeenCallId(active, c.callId, seen())) {
                         stateMutated = true;
                     }
                 }
@@ -3087,7 +3088,7 @@ export class QuotaCapEstimator {
                 const call = input.calls[i];
                 if (!call) { continue; }
                 if (call.isCustomModel || isCustomModelForQuotaCap(call.model, call.label)) {
-                    if (call.callId && appendSeenCallId(active, call.callId, seenLookup)) {
+                    if (call.callId && appendSeenCallId(active, call.callId, seen())) {
                         stateMutated = true;
                     }
                     continue;
@@ -3168,7 +3169,7 @@ export class QuotaCapEstimator {
                         }
                         continue;
                     }
-                    if (compactedLookup?.has(cleanCallId)) {
+                    if (active.compactedCallIds?.length && (compactedLookup ??= new Set(active.compactedCallIds)).has(cleanCallId)) {
                         if (applyMonotonicDeltaToCompactedCall(
                             active.ledgerEntries.__rollup__,
                             active.compactedCallMeta,
@@ -3190,7 +3191,7 @@ export class QuotaCapEstimator {
                         }
                         continue;
                     }
-                    if (seenLookup?.has(cleanCallId)) {
+                    if (seen().has(cleanCallId)) {
                         continue;
                     }
                 }
@@ -3199,14 +3200,14 @@ export class QuotaCapEstimator {
                 // must be marked seen without pairing against unrelated later quota drops (#39.22 / CC-32)!
                 const maxPendingAgeMs = resolveCacheLagGraceMs(input.window);
                 if (options?.enforcePendingMaxAge && hasValidCallTs && (nowMs - call.timestampMs!) > maxPendingAgeMs) {
-                    if (cleanCallId && appendSeenCallId(active, cleanCallId, seenLookup)) {
+                    if (cleanCallId && appendSeenCallId(active, cleanCallId, seen())) {
                         stateMutated = true;
                     }
                     continue;
                 }
 
                 if (cleanCallId) {
-                    if (appendSeenCallId(active, cleanCallId, seenLookup)) {
+                    if (appendSeenCallId(active, cleanCallId, seen())) {
                         stateMutated = true;
                     }
                 }
@@ -3732,6 +3733,7 @@ function phaseRank(phase: 'paired' | 'pending' | 'plateau'): number {
 }
 
 function mergeSameEpochActiveCycles(
+    window: QuotaCapWindow,
     base: QuotaCapActiveCycle | undefined,
     ours: QuotaCapActiveCycle,
     theirs: QuotaCapActiveCycle,
@@ -3912,6 +3914,15 @@ function mergeSameEpochActiveCycles(
         }
     }
 
+    const graceMs = resolveCacheLagGraceMs(window);
+    // A peer can retain an old pending row while adding a new one. Respect
+    // expiry on the clearing side without discarding a peer's paired row.
+    function clearedOnPeer(entry: QuotaCapLedgerEntry, prior: QuotaCapLedgerEntry | undefined, peer: QuotaCapActiveCycle): boolean {
+        if (!prior || entry.phase === 'paired' || prior.phase !== entry.phase) { return false; }
+        return peer.frozenAtZero || peer.offlineGapCount > (base?.offlineGapCount ?? 0)
+            || (entry.phase === 'pending' && peer.lastObservedAtMs - entry.timestampMs > graceMs);
+    }
+
     const allEntryIds = new Set([
         ...Object.keys(ours.ledgerEntries),
         ...Object.keys(theirs.ledgerEntries),
@@ -3999,15 +4010,10 @@ function mergeSameEpochActiveCycles(
                 delete mergedLedger[id].strictUnpriced;
             }
         } else if (oEntry && !tEntry) {
-            // If entry existed in base as pending/plateau and theirs cleared it (e.g. freeze/gap) without pairing, respect deletion
-            if (bEntry && bEntry.phase !== 'paired' && oEntry.phase === bEntry.phase && (theirs.frozenAtZero || theirs.offlineGapCount > (base?.offlineGapCount ?? 0))) {
-                continue;
-            }
+            if (clearedOnPeer(oEntry, bEntry, theirs)) { continue; }
             mergedLedger[id] = { ...oEntry, ...(oEntry.modelCosts ? { modelCosts: { ...oEntry.modelCosts } } : {}) };
         } else if (!oEntry && tEntry) {
-            if (bEntry && bEntry.phase !== 'paired' && tEntry.phase === bEntry.phase && (ours.frozenAtZero || ours.offlineGapCount > (base?.offlineGapCount ?? 0))) {
-                continue;
-            }
+            if (clearedOnPeer(tEntry, bEntry, ours)) { continue; }
             mergedLedger[id] = { ...tEntry, ...(tEntry.modelCosts ? { modelCosts: { ...tEntry.modelCosts } } : {}) };
         }
         // If `winAct` kept `id` uncompacted at `$1` while the other peer folded `normFoldKey` at `$5`
@@ -4246,6 +4252,18 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
     return JSON.stringify(a) === JSON.stringify(b);
 }
 
+// A reset to an untouched window has no deadline yet. A late receipt can
+// include new calls in the base window, so compare its epoch, not its ledger.
+function restartedWithoutDeadline(
+    base: QuotaCapActiveCycle | undefined, next: QuotaCapActiveCycle, peer: QuotaCapActiveCycle,
+): boolean {
+    if (!base || next.resetEpoch !== null || next.startedAtMs <= Math.max(base.startedAtMs, peer.startedAtMs)) {
+        return false;
+    }
+    if (base.resetEpoch === null) { return peer.resetEpoch === null && peer.startedAtMs === base.startedAtMs; }
+    return peer.resetEpoch !== null && sameEpochCycle(base, peer);
+}
+
 /**
  * Lossless, associative, idempotent 3-way merge for `QuotaCapPersistedState` across
  * concurrent Antigravity App Sidecar + Antigravity IDE processes sharing `state-v1.json`.
@@ -4282,17 +4300,29 @@ export function mergeQuotaCapState3Way(
         const tAct = tState.activeCycles[k];
 
         if (oAct && tAct) {
-            if (sameEpochCycle(oAct, tAct)) {
-                mergedActive[k] = mergeSameEpochActiveCycles(bAct, oAct, tAct);
+            // Check the common ancestor first, even when the restart was
+            // inside the clock jitter tolerance of the previous window.
+            const oursRestarted = restartedWithoutDeadline(bAct, oAct, tAct);
+            const theirsRestarted = restartedWithoutDeadline(bAct, tAct, oAct);
+            if (!oursRestarted && !theirsRestarted && sameEpochCycle(oAct, tAct)) {
+                mergedActive[k] = mergeSameEpochActiveCycles(parsed.window, bAct, oAct, tAct);
             } else {
                 const oEpoch = oAct.resetEpoch ?? oAct.startedAtMs;
                 const tEpoch = tAct.resetEpoch ?? tAct.startedAtMs;
-                const [older, newer] = oEpoch <= tEpoch ? [oAct, tAct] : [tAct, oAct];
+                const preferOurs = oursRestarted || (!theirsRestarted && oEpoch > tEpoch);
+                const [older, newer] = preferOurs ? [tAct, oAct] : [oAct, tAct];
                 const autoSettled = buildSettledCycleFromActive(older, newer.startedAtMs || older.lastObservedAtMs);
                 if (autoSettled) {
                     extraSettledFromRollover[k] = [...(extraSettledFromRollover[k] ?? []), autoSettled];
                 }
-                mergedActive[k] = cloneActiveCycle(newer);
+                const active = cloneActiveCycle(newer);
+                if (oursRestarted || theirsRestarted) {
+                    // Carry only replay protection, never pending spend, across the reset.
+                    const carry = new Set([...(older.compactedCallIds ?? []), ...older.seenCallIds]);
+                    for (const id of active.seenCallIds) { carry.delete(id); }
+                    active.seenCallIds = [...carry, ...active.seenCallIds].slice(-MAX_ACTIVE_SEEN_CALL_IDS);
+                }
+                mergedActive[k] = active;
             }
         } else if (oAct && !tAct) {
             if (bAct && deepEqualJson(bAct, oAct)) {

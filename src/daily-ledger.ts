@@ -613,6 +613,31 @@ function estimateCallCostDetail(call: GMCallEntry, dateKey: string): { cost: num
     return pr ? { cost: costFromTokens(call, pr), priced: true } : { cost: 0, priced: false };
 }
 
+function ledgerAccount(entry: LedgerCallEntry): string {
+    return (entry.account ?? entry.accountEmail ?? entry.call.accountEmail ?? '').trim();
+}
+
+/** Compare only reliable owners for legacy matching. Leave stored bucket keys untouched. */
+function legacyOwner(account: string | undefined, inferred = false): string {
+    if (!account || inferred) { return ''; }
+    const owner = account.trim();
+    return owner.includes('@') ? owner.toLowerCase() : owner;
+}
+
+// Same shape as isHashedAccountId in v2-state-projection. Importing the
+// projection here would pull the GM tracker back into the ledger.
+const projectedOwner = /^acct-[0-9a-f]{24,64}$/;
+
+type LegacyMatch = 'duplicate' | 'retryable' | undefined;
+
+function legacyOwnerMatch(owner: string, incoming: string): LegacyMatch {
+    if (!owner || owner === incoming) { return 'duplicate'; }
+    // Unverified observations must not advance the cursor past a possible
+    // match or consume a confirmed claim before owner rebinding.
+    if (!incoming || projectedOwner.test(owner) !== projectedOwner.test(incoming)) { return 'retryable'; }
+    return undefined;
+}
+
 function resolveCallCascadeId(entry: LedgerCallEntry): string | undefined {
     if (typeof entry.cascadeId === 'string' && entry.cascadeId.trim()) {
         return entry.cascadeId.trim();
@@ -659,26 +684,48 @@ function undatedKey(canon: string, incoming: boolean): string | null {
     return scope + '|' + identity.slice(0, start) + identity.slice(end);
 }
 
-function indexCalls(calls: readonly LedgerRecordedCall[], keyOf: (id: string) => string | null) {
-    const index = new Map<string, LedgerRecordedCall[]>();
-    for (const row of calls) {
-        const key = keyOf(row.callId);
-        if (key === null) { continue; }
-        const rows = index.get(key);
-        if (rows) { rows.push(row); } else { index.set(key, [row]); }
-    }
+type CallIndex = Map<string, LedgerRecordedCall[]>;
+
+function addIndexedCall(index: CallIndex, key: string, row: LedgerRecordedCall): void {
+    const rows = index.get(key);
+    if (rows) { rows.push(row); } else { index.set(key, [row]); }
+}
+
+function removeIndexedCall(index: CallIndex, key: string, row: LedgerRecordedCall): void {
+    const rows = index.get(key);
+    if (!rows) { return; }
+    const pos = rows.indexOf(row);
+    if (pos >= 0) { rows.splice(pos, 1); }
+    if (!rows.length) { index.delete(key); }
+}
+
+function indexCalls(calls: readonly LedgerRecordedCall[], keyOf: (id: string) => string): CallIndex {
+    const index: CallIndex = new Map();
+    for (const row of calls) { addIndexedCall(index, keyOf(row.callId), row); }
     return index;
 }
 
 /** Built lazily on the first non-exact match, scoped to one account and one batch. */
 function indexAliases(calls: readonly LedgerRecordedCall[]) {
-    const logical = indexCalls(calls, canonicalLogicalCallId);
-    const undated = indexCalls(calls, id => undatedKey(canonicalLogicalCallId(id), false));
-    const legacy = indexCalls(calls, id => {
-        const parsed = parseExecDedupIdentity(id);
-        return parsed?.isLegacyExecOnly ? parsed.execId : null;
-    });
-    return (canon: string, execId?: string, scope?: string) => {
+    const logical: CallIndex = new Map();
+    const undated: CallIndex = new Map();
+    const legacy: CallIndex = new Map();
+    function add(row: LedgerRecordedCall) {
+        const canon = canonicalLogicalCallId(row.callId);
+        addIndexedCall(logical, canon, row);
+        const key = undatedKey(canon, false);
+        if (key !== null) { addIndexedCall(undated, key, row); }
+        const parsed = parseExecDedupIdentity(row.callId);
+        if (parsed?.isLegacyExecOnly) { addIndexedCall(legacy, parsed.execId, row); }
+    }
+    for (const row of calls) { add(row); }
+    function promote(row: LedgerRecordedCall, oldCanon: string, oldExec: string) {
+        // A bare execution has no undated key. Its replacement may be a nostep call.
+        removeIndexedCall(logical, oldCanon, row);
+        removeIndexedCall(legacy, oldExec, row);
+        add(row);
+    }
+    function lookup(canon: string, execId?: string, scope?: string) {
         const matches = logical.get(canon) || [];
         const dated = undated.size && undated.get(undatedKey(canon, true) ?? '');
         const older = execId && legacy.get(execId);
@@ -691,7 +738,8 @@ function indexAliases(calls: readonly LedgerRecordedCall[]) {
             if (!scope || !previous || scope === previous) { result.push(row); }
         }
         return result;
-    };
+    }
+    return { lookup, promote };
 }
 
 function sameAmount(left: number, right: number): boolean {
@@ -1142,8 +1190,8 @@ export class DailyLedger {
     #lateRecordedIds = new Set<string>();
     /** Unclaimed pre-v1.18.4 bare `exec`-only recorded calls (keyed by `groupKey`) for 1-to-1 upgrade claim */
     #unclaimedLegacyExecCalls = new Map<string, LedgerRecordedCall[]>();
-    /** Unclaimed pre-v1.18.4 bare `exec`-only ID counts from settled entries lacking `settledCalls` */
-    #unclaimedLegacyExecCounts = new Map<string, number>();
+    /** Retain owners of ID-only claims, including after a restored account is rebound. */
+    #unclaimedLegacySettlements = new Map<string, LedgerSettledEntry[]>();
     /** Staged near-midnight NTP clock-rollback retry queue (`0 < callTsMs - nowMs <= 15m`) */
     #pendingClockSkewCalls = new Map<string, { entry: LedgerCallEntry; defaultSurface: UsageSurface }>();
 
@@ -1433,7 +1481,7 @@ export class DailyLedger {
         targetDateKey: string,
         entry: LedgerCallEntry,
         fallbackSurface: UsageSurface,
-    ): 'added' | 'duplicate' {
+    ): 'added' | 'duplicate' | 'retryable' {
         let dayMap = this.#lateDays.get(targetDateKey);
         if (!dayMap) {
             dayMap = new Map<string, LedgerAccountBucket>();
@@ -1448,7 +1496,7 @@ export class DailyLedger {
         entry: LedgerCallEntry,
         fallbackSurface: UsageSurface,
         isLateDay: boolean,
-    ): 'added' | 'duplicate' {
+    ): 'added' | 'duplicate' | 'retryable' {
         const call = entry.call;
         const id = entry.dedupKey || fallbackCallId(call);
         const canonicalId = canonicalLogicalCallId(id);
@@ -1464,18 +1512,20 @@ export class DailyLedger {
             entry.surface ?? (call as { surface?: string }).surface ?? fallbackSurface,
         );
 
+        const email = ledgerAccount(entry);
         const parsedExec = parseExecDedupIdentity(canonicalId);
         if (parsedExec && !parsedExec.isLegacyExecOnly) {
-            if (this.#tryClaimLegacyExecCall(parsedExec, call, id, canonicalId, isLateDay, entry.execStepOrdinal, callSurface)) {
-                return 'duplicate';
+            if (this.#unclaimedLegacyExecCalls.size || this.#unclaimedLegacySettlements.size) {
+                const owner = legacyOwner(email, entry.accountInferred || call.accountInferred);
+                const result = this.#tryClaimLegacyExecCall(parsedExec, call, owner, id, canonicalId, isLateDay, entry.execStepOrdinal, callSurface);
+                if (result) { return result; }
             }
         } else if (parsedExec?.isLegacyExecOnly) {
-            if (this.#hasMatchingStepQualifiedCall(parsedExec, call)) {
-                return 'duplicate';
-            }
+            const owner = legacyOwner(email, entry.accountInferred || call.accountInferred);
+            const result = this.#matchStepQualifiedCall(parsedExec, call, owner);
+            if (result) { return result; }
         }
 
-        const email = (entry.account ?? entry.accountEmail ?? call.accountEmail ?? '').trim();
         let bucket = accountMap.get(email);
         if (!bucket) {
             bucket = emptyBucket(email);
@@ -1611,7 +1661,7 @@ export class DailyLedger {
         if (email) {
             recordedCall.account = email;
         }
-        if (call.accountInferred === true) {
+        if (call.accountInferred === true || entry.accountInferred === true) {
             recordedCall.accountInferred = true;
         }
         if (callAuthority) {
@@ -1655,10 +1705,10 @@ export class DailyLedger {
         // Preserve raw-ID precedence, including the original ID of a row upgraded
         // in this batch. Only its alternate identities change on promotion.
         const indexes = new Map<LedgerAccountBucket, {
-            exact: ReturnType<typeof indexCalls>;
+            exact: CallIndex;
             aliases?: ReturnType<typeof indexAliases>;
         }>();
-        const settled = new Map<LedgerSettledEntry, ReturnType<typeof indexCalls>>();
+        const settled = new Map<LedgerSettledEntry, CallIndex>();
         const tokenFields = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens'] as const;
         for (const entry of entries) {
             const call = entry.call;
@@ -1674,7 +1724,7 @@ export class DailyLedger {
             })();
             const parsedIncomingExec = parseExecDedupIdentity(id);
             const modelId = resolveCallModelId(call, resolveModelKeyForLedger(call));
-            const emailKey = call.accountEmail || '';
+            const emailKey = ledgerAccount(entry);
 
             const bucket = this.#accounts.get(emailKey);
             let matchedActive = false;
@@ -1687,7 +1737,7 @@ export class DailyLedger {
                 let matches = index.exact.get(id);
                 if (!matches) {
                     index.aliases ??= indexAliases(bucket.recordedCalls);
-                    matches = index.aliases(canonicalIncomingId, call.executionId, parsedIncomingExec?.scope);
+                    matches = index.aliases.lookup(canonicalIncomingId, call.executionId, parsedIncomingExec?.scope);
                 }
                 if (matches.length === 1) {
                     matchedActive = true;
@@ -1696,6 +1746,9 @@ export class DailyLedger {
                     if (hasValidIncomingTs && isValidCallTimestamp(recorded.createdAt) && Date.parse(recorded.createdAt) !== callTime) { continue; }
 
                     const parsedRecordedExec = parseExecDedupIdentity(recorded.callId);
+                    // A pending owner check must also survive the independent reconciliation pass.
+                    if (parsedRecordedExec?.isLegacyExecOnly && emailKey && !recorded.accountInferred
+                        && (entry.accountInferred || call.accountInferred)) { continue; }
                     if (
                         parsedRecordedExec?.isLegacyExecOnly
                         && parsedIncomingExec
@@ -1743,7 +1796,7 @@ export class DailyLedger {
                     ) {
                         const oldCanon = canonicalLogicalCallId(recorded.callId);
                         recorded.callId = id;
-                        index.aliases = undefined;
+                        index.aliases?.promote(recorded, oldCanon, parsedRecordedExec.execId);
                         const pos = bucket.recordedCallIds.findIndex(x => canonicalLogicalCallId(x) === oldCanon);
                         if (pos >= 0) { bucket.recordedCallIds[pos] = id; }
                         else if (!bucket.recordedCallIds.includes(id)) { bucket.recordedCallIds.push(id); }
@@ -2314,6 +2367,11 @@ export class DailyLedger {
         };
 
         this.#settled.push(entry);
+        // Settlement clones the rows. The old objects no longer carry the
+        // bucket's owner when a v1 row has no per-call account field.
+        if (this.#unclaimedLegacyExecCalls.size && settledCalls.some(c => isLegacyExecOnlyDedupId(c.callId))) {
+            this.#indexLegacyExecState();
+        }
         return entry;
     }
 
@@ -2726,16 +2784,20 @@ export class DailyLedger {
 
     #indexLegacyExecState(): void {
         this.#unclaimedLegacyExecCalls.clear();
-        this.#unclaimedLegacyExecCounts.clear();
-        const stepGroups = new Set<string>();
-        for (const { calls } of this.#allCallContainers()) {
+        this.#unclaimedLegacySettlements.clear();
+        const stepGroupsByOwner = new Map<string, Set<string>>();
+        for (const { calls, holder } of this.#allCallContainers()) {
+            const owner = legacyOwner(holder.accountEmail);
             for (const c of calls || []) {
                 const p = parseExecDedupIdentity(c?.callId || '');
                 if (!p) { continue; }
                 if (p.isLegacyExecOnly) {
                     this.#registerUnclaimedLegacyCall(p.groupKey, c);
                 } else if (!(typeof c.execStepOrdinal === 'number' && c.execStepOrdinal > 0)) {
-                    stepGroups.add(p.groupKey);
+                    const key = c.accountInferred ? '' : owner;
+                    const groups = stepGroupsByOwner.get(key) ?? new Set<string>();
+                    groups.add(p.groupKey);
+                    stepGroupsByOwner.set(key, groups);
                 }
             }
         }
@@ -2749,15 +2811,27 @@ export class DailyLedger {
                 if (sp.isLegacyExecOnly) { detailedLegacyGroups.add(sp.groupKey); }
                 else { localStep.add(sp.groupKey); }
             }
+            const bare = new Set<string>();
+            const idOnlySteps = new Map<string, string>();
             for (const id of s.recordedCallIds) {
                 const p = parseExecDedupIdentity(id);
-                if (p && !p.isLegacyExecOnly) { localStep.add(p.groupKey); }
+                if (!p) { continue; }
+                if (p.isLegacyExecOnly) { bare.add(p.groupKey); }
+                else if (!localStep.has(p.groupKey)) { idOnlySteps.set(p.groupKey, p.execId); }
             }
-            for (const id of s.recordedCallIds) {
-                const p = parseExecDedupIdentity(id);
-                if (p?.isLegacyExecOnly && !detailedLegacyGroups.has(p.groupKey) && !localStep.has(p.groupKey) && !stepGroups.has(p.groupKey)) {
-                    this.#unclaimedLegacyExecCounts.set(p.groupKey, (this.#unclaimedLegacyExecCounts.get(p.groupKey) || 0) + 1);
-                }
+            // An ID-only claim appends its qualified ID, retaining the original.
+            // Prefer a scoped slot, otherwise the step consumed the bare slot.
+            for (const [group, exec] of idOnlySteps) {
+                localStep.add(bare.has(group) ? group : `exec:${exec}`);
+            }
+            for (const group of bare) {
+                if (detailedLegacyGroups.has(group) || localStep.has(group)) { continue; }
+                const owner = legacyOwner(s.accountEmail);
+                // A possible owner match is insufficient to retire a historical claim.
+                if (stepGroupsByOwner.get(owner)?.has(group)) { continue; }
+                const claims = this.#unclaimedLegacySettlements.get(group) ?? [];
+                claims.push(s);
+                this.#unclaimedLegacySettlements.set(group, claims);
             }
         }
     }
@@ -2997,28 +3071,45 @@ export class DailyLedger {
     #tryClaimLegacyExecCall(
         parsedExec: ParsedExecDedupIdentity,
         incomingCall: GMCallEntry,
+        incomingOwner: string,
         newId: string,
         canonicalId: string,
         isLateDay: boolean,
         execStepOrdinal?: number,
         incomingSurface?: UsageSurface,
-    ): boolean {
+    ): LegacyMatch {
         // Pre-v1.18.4 bare `exec:<id>` keys could ONLY ever record the first occurrence (`execStepOrdinal === 0`)
         // of an `executionId` in a conversation; subsequent steps (`execStepOrdinal > 0`) were dropped by v1.18.3
         // and must NEVER steal skipped Step #1's legacy slot!
-        if (typeof execStepOrdinal === 'number' && execStepOrdinal > 0) {
-            return false;
-        }
+        const laterStep = typeof execStepOrdinal === 'number' && execStepOrdinal > 0;
         const keys = parsedExec.scope ? [parsedExec.groupKey, `exec:${parsedExec.execId}`] : [parsedExec.groupKey];
-        const markSeen = (): true => {
+        let possibleReplay = false;
+        const canClaim = (owner: string): boolean => {
+            if (laterStep) {
+                // An unbound hash and its live account cannot both be buckets:
+                // rebindRestoredAccount deliberately refuses to merge them.
+                if (owner && projectedOwner.test(owner) !== projectedOwner.test(incomingOwner)) {
+                    possibleReplay = true;
+                }
+                return false;
+            }
+            const match = legacyOwnerMatch(owner, incomingOwner);
+            if (match === 'retryable') { possibleReplay = true; }
+            return match === 'duplicate';
+        };
+        const markSeen = (): 'duplicate' => {
             this.#allRecordedIds.add(newId);
             this.#allRecordedIds.add(canonicalId);
             if (isLateDay) { this.#lateRecordedIds.add(newId); this.#lateRecordedIds.add(canonicalId); }
-            return true;
+            return 'duplicate';
         };
         for (const gKey of keys) {
             const list = this.#unclaimedLegacyExecCalls.get(gKey);
-            const idx = list ? list.findIndex(rc => legacyRecordedCallMatchesIncoming(rc, incomingCall)) : -1;
+            const idx = list ? list.findIndex(rc => {
+                if (!laterStep && !legacyRecordedCallMatchesIncoming(rc, incomingCall)) { return false; }
+                const owner = rc.account || this.#allCallContainers().find(c => c.calls?.includes(rc))?.holder.accountEmail;
+                return canClaim(legacyOwner(owner, rc.accountInferred));
+            }) : -1;
             if (list && idx >= 0) {
                 const [matchedRc] = list.splice(idx, 1);
                 if (list.length === 0) { this.#unclaimedLegacyExecCalls.delete(gKey); }
@@ -3117,31 +3208,34 @@ export class DailyLedger {
             }
         }
         for (const gKey of keys) {
-            const count = this.#unclaimedLegacyExecCounts.get(gKey) || 0;
-            if (count > 0) {
-                if (count <= 1) { this.#unclaimedLegacyExecCounts.delete(gKey); } else { this.#unclaimedLegacyExecCounts.set(gKey, count - 1); }
-                for (const s of this.#settled) {
-                    if (s.recordedCallIds?.some(rid => parseExecDedupIdentity(rid)?.groupKey === gKey)) {
-                        if (!s.recordedCallIds.includes(newId)) { s.recordedCallIds.push(newId); }
-                        break;
-                    }
-                }
-                return markSeen();
-            }
+            const claims = this.#unclaimedLegacySettlements.get(gKey);
+            if (!claims) { continue; }
+            const idx = claims.findIndex(s => canClaim(legacyOwner(s.accountEmail)));
+            if (idx < 0) { continue; }
+            const [settlement] = claims.splice(idx, 1);
+            if (!claims.length) { this.#unclaimedLegacySettlements.delete(gKey); }
+            const ids = settlement.recordedCallIds;
+            if (ids && !ids.includes(newId)) { ids.push(newId); }
+            return markSeen();
         }
-        return false;
+        return possibleReplay ? 'retryable' : undefined;
     }
 
-    #hasMatchingStepQualifiedCall(parsedLegacy: ParsedExecDedupIdentity, incomingCall: GMCallEntry): boolean {
-        return this.#allCallContainers().some(({ calls }) =>
-            (calls || []).some(rc => {
-                if (typeof rc.execStepOrdinal === 'number' && rc.execStepOrdinal > 0) { return false; }
+    #matchStepQualifiedCall(parsedLegacy: ParsedExecDedupIdentity, incomingCall: GMCallEntry, incomingOwner: string): LegacyMatch {
+        let result: LegacyMatch;
+        for (const { calls, holder } of this.#allCallContainers()) {
+            for (const rc of calls || []) {
+                if (typeof rc.execStepOrdinal === 'number' && rc.execStepOrdinal > 0) { continue; }
                 const p = parseExecDedupIdentity(rc.callId);
-                return Boolean(p && !p.isLegacyExecOnly && p.execId === parsedLegacy.execId
-                    && (parsedLegacy.scope === '' || p.scope === '' || parsedLegacy.scope === p.scope)
-                    && legacyRecordedCallMatchesIncoming(rc, incomingCall));
-            }),
-        );
+                if (!p || p.isLegacyExecOnly || p.execId !== parsedLegacy.execId) { continue; }
+                if (parsedLegacy.scope && p.scope && parsedLegacy.scope !== p.scope) { continue; }
+                if (!legacyRecordedCallMatchesIncoming(rc, incomingCall)) { continue; }
+                const match = legacyOwnerMatch(legacyOwner(holder.accountEmail, rc.accountInferred), incomingOwner);
+                if (match === 'duplicate') { return match; }
+                if (match === 'retryable') { result = match; }
+            }
+        }
+        return result;
     }
 
     #cloneBucket(bucket: LedgerAccountBucket): LedgerAccountBucket {
@@ -3165,7 +3259,7 @@ export class DailyLedger {
         this.#accounts.clear();
         this.#settled = [];
         this.#unclaimedLegacyExecCalls.clear();
-        this.#unclaimedLegacyExecCounts.clear();
+        this.#unclaimedLegacySettlements.clear();
         this.#allRecordedIds.clear();
         for (const id of this.#lateRecordedIds) {
             this.#allRecordedIds.add(id);

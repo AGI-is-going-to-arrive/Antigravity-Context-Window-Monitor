@@ -1,6 +1,6 @@
 # Antigravity 上下文窗口监控
 
-[English](README.md) · [安装与升级](#安装与升级) · [2.0.0 版本说明](docs/releases/2.0.0.md#中文) · [变更日志](CHANGELOG.md#200-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
+[English](README.md) · [安装与升级](#安装与升级) · [2.0.1 版本说明](docs/releases/2.0.1.md#中文) · [变更日志](CHANGELOG.md#201-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
 
 查看当前会话还剩多少空间，找出用量突增时的请求，核对配额何时重置。这个社区插件面向 macOS、Windows 和 Linux（含 Ubuntu）上的 Antigravity App 与 IDE，也为 `agy` 提供可选状态行。
 
@@ -27,11 +27,11 @@
 
 ## 安装与升级
 
-**从 1.x 或早期构建升级前**，请先[备份监控器状态](docs/zh/architecture.md#backup)并保留旧安装包。App 和 IDE 可能共用同一份状态，同时使用两端时请一起升级。
+**升级前请保存工作并保留旧安装包，从 2.0.0 升级也一样。** 在两端都停止写入后[一起备份状态文件和全部历史分片](docs/zh/architecture.md#backup)，或使用同一时点的文件系统快照。App 和 IDE 共用数据时请一起升级。回退需要旧包和配套备份。
 
 ### App
 
-- **使用已发布的 2.0.0**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的标签和资产齐备后，可[一行安装，无需克隆](AGENTS.md#bootstrap)。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
+- **App 2.0.1**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.1` 标签和资产齐备后，方可[一行安装，无需克隆](AGENTS.md#bootstrap)。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
 - **使用本地源码**　按[本地构建步骤](AGENTS.md#local)安装。未指定版本的 `--upgrade` 会选取已发布版本，可能与本地代码不同。
 - **请智能体安装**　可直接发送“请阅读 `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` 中的 `AGENTS.md`，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。”
 
@@ -43,7 +43,11 @@
 
 App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs/zh/cdp-overlays.md)需要本机调试端口，默认关闭。
 
-## 使用 2.0.0
+## 2.0.1 有哪些变化
+
+App 面板收到响应头后，如果快照正文迟迟没有读完，原有的 15 秒超时仍会生效，让后续刷新可以继续。面板会忽略迟到的结果。监控器还减少了校验未变快照、跟踪配额和核对每日账本时的重复计算。详见[版本说明](docs/releases/2.0.1.md#中文)。
+
+## 使用面板
 
 1. **查看当前窗口。** 在**概览**选择会话，或锁定主会话后检查 Swarm 成员，再点**返回主会话**。在**上下文**选中历史点，点**查看请求**。地图和方格显示当前构成。
 2. **追查用量。** 展开**模型、会话与费用**，点时间柱或模型缩小范围。点会话数进入匹配的**会话**列表。点费用可查看同一时段的全部**请求**，含未计价项。
@@ -69,6 +73,8 @@ App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs
 [早期截图](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/zh) · [1.18.1 演示视频](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-zh.mp4) · [视频致谢](docs/video-credits.md#中文)
 
 ## 致谢
+
+感谢 [@Slandes-Z](https://github.com/Slandes-Z) 修复快照轮询超时问题（[#97](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/97)），并减少轮询和用量核对中的重复计算（[#98](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/98)）。
 
 感谢 @uzengo91 提供可复现的状态文件写入测量（[#94](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/94)），@bill-rocket 追查 SQLite 反复复制现象（[#95](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/95)），以及 @zgat 提供 macOS 实测、写时复制方案和会话历史筛选案例（[PR #96](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/96)）。
 

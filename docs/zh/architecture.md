@@ -12,15 +12,31 @@
 
 [后端发现](../../src/discovery.ts)定位本机语言服务。[RPC 客户端](../../src/rpc-client.ts)和[轮询协调器](../../src/core/poll-coordinator.ts)减少多个进程对同一后端的重复请求。暂停一个面板后，其他面板、后台协调和健康检查仍可继续运行。
 
+App 使用宿主为 Sidecar 注入的回环连接，IDE 通过当前窗口内置扩展提供的信息连接。连接不可用时，监控器等待恢复，不会切换账号或探测其他运行实例。实时数据暂不可用时，仍可能看到已保存的历史。无法提供连接信息的旧版 IDE，以及无法经回环地址连接后端的 WSL 环境，可能无法显示实时读数。可选的 `agy usage` 子进程使用 CLI 自身的环境，监控器会移除宿主控制凭据。
+
+[App 面板桥接模块](../../src/app/host-bridge.ts)为每次快照轮询设置一次 15 秒超时，等待响应头和读取正文共用这段时间。超时后会忽略迟到的结果，在支持取消的环境中发出中止信号。只要轮询仍在进行，这期间排队的多次完整刷新就会合并为一次。IDE Webview 使用独立的更新流程。
+
+对于不可变快照，仅轮询计数变化时，[Sidecar](../../src/app/sidecar-server.ts) 可以复用内容摘要。HTTP 校验标识（`ETag`）仍按请求所属的会话、窗口和视图生成。经过筛选的响应，如移除了标签内容的快照，须按实际返回的内容校验。
+
 监控器区分宿主当前焦点、固定的主会话和正在查看的成员。[上下文读数](../../src/core/context-display.ts)属于选定对象与窗口。切换对象时应使旧读数失效。[请求历史](../../src/core/request-history.ts)和[每日账本](../../src/daily-ledger.ts)按各自的数据来源汇总。
 
 两端共用[面板渲染](../../src/webview-document.ts)、[浏览器端源码](../../src/client/browser)和[标签路由](../../src/core/tab-routes.ts)。旧链接 `gm`、`calendar` 和 `models` 分别进入请求、用量与费用、配额。修改浏览器端源码后运行 `npm run build:bundles` 更新生成文件。发布包运行时无需额外 npm 包。
 
+## Antigravity 服务条款
+
+请阅读 [Google 服务条款](https://policies.google.com/terms)和 [Antigravity 附加服务条款第 6 条](https://antigravity.google/terms)。第 6 条允许通过受支持的接口使用未经修改的运行时。App 端按官方文档通过[插件](https://antigravity.google/docs/plugins)加载 [Sidecar](https://antigravity.google/docs/sidecars)。官方支持这些接口不代表 Google 为本社区项目背书。仅凭静态检查无法判定合规。
+
+不得在官方运行时之外的第三方软件或服务中直接使用 Antigravity 提供的凭据（如 OAuth 令牌）或权益，不得修改或绕过运行时，不得将 Antigravity 用作外部智能体循环或推理后端的底层模型代理，也不得在多个用户之间共享、合并或转售个人权益。
+
 ## 数据与权限
+
+**独立调试。** 显式指定 `--standalone-port` 启动的进程会跳过宿主语言服务发现，不使用该服务的凭据，不自动运行 `agy usage`，也不继承 App 的顶部栏和输入框圆环两项 CDP 开关。该进程仍可读取本机监控数据。这些限制仅适用于独立调试进程，App 托管的 Sidecar 保留原有设置。
 
 - [显示策略](../../src/core/display-identity.ts)取决于面板绑定和授权。已绑定的本机面板默认隐藏账号与完整路径，可以显示清理后的标题和项目短名。盾牌可将名称替换为别名，独立网页始终使用严格模式。显示设置不会改变已导出的文件。
 - 监控器从本机读取遥测。[更新模块](../../src/app/plugin-updater.ts)可向 GitHub 查询版本和下载安装包。[可选 CDP 悬浮层](cdp-overlays.md)连接本机调试端口，其他本机程序也可能访问该端口。两个 App 面板均无需 CDP。
 - [全局规则编辑器](../../src/global-rules.ts)可以修改选定的用户规则文件。先核对路径并备份，遇到并发修改请重新加载。仓库中的 `AGENTS.md` 在此编辑器中只读。不得覆写宿主的 `config.json` 启用插件。
+
+新写入的配额和用量记录会对完整账号标识脱敏，包括邮箱本地部分含有 `|` 的情况。较早的副本可能包含部分地址。升级不会为清除早期片段而单独重写历史归档或私有备份。
 
 <a id="backup"></a>
 
@@ -34,7 +50,7 @@
 | Windows | `%APPDATA%\Antigravity Context Monitor\` |
 | Ubuntu / Linux | `$XDG_STATE_HOME/antigravity-context-monitor/`，未指定有效目录时用 `~/.local/state/antigravity-context-monitor/` |
 
-1. **升级前保存工作，保留旧包。** 备份期间避免 App 和 IDE 同时写入监控器状态。必要时停用两端插件，或使用同一时点的文件系统快照。仅暂停一个面板无法阻止其他写入。切勿强制退出宿主。
+1. **升级前保存工作，保留已校验的旧包。** 补丁版本也要备份。复制期间确保 App 和 IDE 都不写入监控器状态。必要时停用两端插件，或使用同一时点的文件系统快照。仅暂停一个面板无法阻止其他写入。切勿强制退出宿主。
 2. **成套备份。** 同时保留 `state-v1.json` 和已有的完整 `telemetry-v2/` 目录，包括 `installation.key`、清单、提交记录及各代分片。副本应私下保存在插件目录之外。标识符经过哈希处理，文件内容仍可能含有敏感信息。请勿将密钥或状态文件发到 issue。
 3. **升级后再恢复使用。** 按[安装指引](../../AGENTS.md#中文)为两端安装兼容版本，核对运行构建、设置、近期请求和历史合计。校验失败时保留备份和现场。
 4. **需要降级时**，先另存新版状态。在两端均停止写入时，配套恢复旧包和升级前的完整状态。早期构建可能无法读取新增分片。恢复后将看不到备份时点之后的变更。不要手工拼接不同代次的分片，也不要让旧版直接打开新数据。切勿为修复监控器历史而删除宿主数据库。
@@ -44,6 +60,8 @@
 [v2 存储转换](../../src/core/v2-state-projection.ts)将控制文件和历史分开。大型工作区快照和配额账本各自保存为分片，更新时间戳或预测时可以复用原有内容。[存储模块](../../src/core/sharded-json-store.ts)写入变化的分片并提交配套元数据。`manifest.prev.json` 和 `v1-rollback.json.gz` 可辅助故障恢复，不能替代完整备份。首次迁移可能产生较多写入。
 
 重复的相同读数无需重新保存。账号快照仅时间戳变化且在 30 分钟窗口内时，可并入后续保存。新调用、配额或账号变化仍可能触发提交。这减少了 [#94](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/94) 报告的空闲重写。
+
+[配额协调器](../../src/core/quota-cap-runtime.ts)在复制历史数据准备保存前，会先检查估算器的状态是否变化。空闲轮询时可以跳过重复复制。定期心跳或正常退出时仍可能保存最近的观测时间。
 
 针对 [#95](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/95)，[SQLite 读取模块](../../src/core/sqlite-readonly.ts)对满足条件的活动数据库及已有的预写日志（`-wal`）、共享内存（`-shm`）直接只读查询，避免反复复制活动数据库和预写日志。没有 WAL 的稳定数据库仍可能使用短期私有快照。数据库较多时，启动后可能需要多轮扫描，后续可复用未变文件的读取结果。macOS 上，同一磁盘卷内符合条件的大型独立数据库会优先尝试写时复制克隆。无法使用克隆时，私有快照仍可能需要完整复制。来源不安全、正忙、运行时不支持或超出预算时，可能只能看到部分数据或上次的读数。请保留 SQLite 配套文件，稍后重试。
 

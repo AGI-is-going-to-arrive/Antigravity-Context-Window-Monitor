@@ -12,6 +12,10 @@ Use a disposable full Git checkout with a supported [Node version](../../package
 
 使用完整的独立 Git 克隆和[项目指定的 Node 版本](../../package.json)，前一步成功后再执行下一步。打包会重新生成构建产物。`--require-all` 为 App ZIP、App tar.gz 和 IDE VSIX 生成同一份校验清单。
 
+The 2.0.1 release limits the App ZIP to 704 KiB (720,896 bytes). The IDE VSIX limits remain 680 KiB compressed and 1.80 MiB unpacked. Both packaging and distribution checks enforce these limits.
+
+2.0.1 的 App ZIP 上限为 704 KiB（720,896 字节）。IDE VSIX 仍限制为压缩后 680 KiB、解压后 1.80 MiB。打包和分发检查都会核对这些上限。
+
 The distribution check reads the v1.18.5 installer from Git history for backward compatibility. In a shallow clone, fetch the v1.18.5 tag and its objects first. A source ZIP alone lacks that history.
 
 发行包兼容性检查会从 Git 历史读取 v1.18.5 安装器。浅克隆需先取回 v1.18.5 标签及相应 Git 对象。源码 ZIP 不包含这段历史。
@@ -81,9 +85,9 @@ Vitest 要求通过的用例至少执行一次断言。报告记录实测 `asser
 
 ## Optional native IDE test · 可选原生 IDE 测试
 
-After packaging and generating `dist/SHA256SUMS.txt`, run `npm run test:ide` on a desktop with Antigravity IDE installed. This separate [smoke test](../../tests/installed-ide-ui.cjs) opens a dedicated IDE test window. It checks the VSIX checksum and compares the installed extension with `dist-stage/ide/extension.js`. It uses a temporary home, user data directory and extensions directory. The test host verifies activation and command registration, opens Overview, refreshes and opens Requests, checking that the panel is reused.
+After packaging and generating `dist/SHA256SUMS.txt`, run `npm run test:ide` on a desktop with Antigravity IDE installed. This separate [smoke test](../../tests/installed-ide-ui.cjs) opens a dedicated IDE test window. It checks the VSIX checksum and compares the installed extension with `dist-stage/ide/extension.js`. It uses a temporary home, user data directory and extensions directory. The test host checks activation and registration of the four commands. It requests each of the seven tab destinations, refreshes and runs the activity shortcut, checking that the same panel stays open. Verify the selected tab and rendered content separately in the running IDE.
 
-完成打包并生成 `dist/SHA256SUMS.txt` 后，可在装有 Antigravity IDE 的桌面运行 `npm run test:ide`。[这项实机检查](../../tests/installed-ide-ui.cjs)单独执行，打开专用 IDE 测试窗口。脚本核验 VSIX 摘要，将安装后的扩展与 `dist-stage/ide/extension.js` 对照，使用临时主目录、用户数据目录与扩展目录。测试宿主检查扩展激活和命令注册，依次打开概览、刷新、打开请求，并确认面板复用。
+完成打包并生成 `dist/SHA256SUMS.txt` 后，可在装有 Antigravity IDE 的桌面运行 `npm run test:ide`。[这项实机检查](../../tests/installed-ide-ui.cjs)单独执行，打开专用 IDE 测试窗口。脚本核验 VSIX 摘要，将安装后的扩展与 `dist-stage/ide/extension.js` 对照，使用临时主目录、用户数据目录与扩展目录。测试宿主检查扩展激活和四个命令的注册情况，依次请求七个标签页，执行刷新和活动面板快捷命令，并核对面板复用。另在运行中的 IDE 检查标签选中状态与显示内容。
 
 | OS | Executable / 启动路径 |
 | --- | --- |

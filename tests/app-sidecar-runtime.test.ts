@@ -13,6 +13,7 @@ import {
 } from 'vitest';
 import { buildRawStepFingerprint, classifyStep } from '../src/activity/helpers';
 import { projectionWindowId } from '../src/app/sidecar-types';
+import { createCdpAmbientOverlayManager } from '../src/app/cdp-injector';
 import {
     createSidecarRuntimeProvider,
     PollRpcCache,
@@ -286,6 +287,36 @@ describe('[app-sidecar-runtime]', () => {
                 const d = tmpDirs.pop();
                 if (d) { fs.rmSync(d, { recursive: true, force: true }); }
             }
+        });
+
+        it('keeps standalone refreshes off host credentials and preserves App-only overlay choices', async () => {
+            const statePath = path.join(makeTempDir(), 'state-v1.json');
+            const seed = createFastDurableState(statePath);
+            const overlays = { appComposerRingEnabled: true, appTopBarEnabled: true };
+            try {
+                await seed.patchAppSettings(overlays);
+                await seed.flush();
+            } finally {
+                seed.dispose();
+            }
+            const discoverLS = vi.fn(async () => makeMockLS());
+            const manager = createCdpAmbientOverlayManager({});
+            const toggles = vi.spyOn(manager, 'setToggles').mockResolvedValue(manager.getStatus());
+            const provider = createSidecarRuntimeProvider({
+                statePath, standaloneProcess: true, autoStart: false, disableCliScan: true,
+                deps: createMockDeps({ discoverLS, createCdpOverlayManager: () => manager }),
+            });
+            providers.push(provider);
+            await provider.pollNow(true);
+            await provider.handleAction({ command: 'refresh', viewMode: 'standalone' });
+            expect(discoverLS).not.toHaveBeenCalled();
+            expect(toggles).not.toHaveBeenCalled();
+            expect(provider.getState().appSettings).toMatchObject({ appComposerRingEnabled: false, appTopBarEnabled: false });
+            for (const key of Object.keys(overlays)) {
+                const result = await provider.handleAction({ command: 'setAppSetting', key, value: false });
+                expect(result.ok).toBe(false);
+            }
+            expect(provider.getDurableState().getAppSettings()).toMatchObject(overlays);
         });
 
         it('discovers with preferredSurface:"app", computes full v1.17.5 telemetry, and passes complete contract to renderDocument', async () => {

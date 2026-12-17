@@ -1,6 +1,6 @@
 # Antigravity Context Window Monitor
 
-[简体中文](readme_CN.md) · [Install](#install) · [2.0.0 notes](docs/releases/2.0.0.md) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
+[简体中文](readme_CN.md) · [Install](#install) · [2.0.1 notes](docs/releases/2.0.1.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
 
 See how much room is left in a conversation, find the requests behind a spike in usage and check when quota resets. This community plugin runs in Antigravity App and IDE on macOS, Windows and Linux, including Ubuntu. The optional `agy` status line reads the current CLI session.
 
@@ -27,11 +27,11 @@ The breakdown includes the latest reply. The top meter counts the prompt, so the
 
 ## Install
 
-**Upgrading from 1.x or an earlier build?** [Back up the monitor state](docs/architecture.md#backup) and keep the previous packages first. App and IDE can share the same state. Upgrade both together if you use both.
+**Before upgrading, even from 2.0.0**, save your work and keep the previous packages. [Back up the state file and all history shards together](docs/architecture.md#backup) while neither host is writing, or take a point-in-time snapshot. If App and IDE share data, upgrade both. A rollback needs the matching packages and backup.
 
 ### App
 
-- **Published 2.0.0** — [one command, no clone](AGENTS.md#bootstrap) after the tag and assets appear in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
+- **App 2.0.1** — use the [one-command installer](AGENTS.md#bootstrap) only after the `v2.0.1` tag and assets appear in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
 - **Local source** — use the [local build steps](AGENTS.md#local). Unpinned `--upgrade` selects a published release, which may differ from your checkout.
 - **With an agent**, ask “Read `AGENTS.md` in `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` and install or upgrade Antigravity Context Monitor for my Antigravity App.”
 
@@ -43,7 +43,11 @@ Use [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity
 
 Both App panels and the native status strip work without CDP. The [optional App overlays](docs/cdp-overlays.md) require a local debugging port and are off by default.
 
-## What to try in 2.0.0
+## What changed in 2.0.1
+
+If an App panel receives headers but the snapshot body stalls, the 15-second timeout now lets the next refresh proceed. The panel ignores late results. The monitor also avoids repeated work when checking unchanged snapshots, tracking quota and matching requests to daily ledger entries. See the [release notes](docs/releases/2.0.1.md#english) for details.
+
+## Explore the dashboard
 
 1. **Check the current window.** In **Overview**, choose a conversation or pin the main one while inspecting a Swarm member. **Back to Main** restores the main view. In **Context**, select a history point and open **View request**. The map and grid describe the current composition.
 2. **Trace usage.** Expand **Models, sessions and cost**. Select a bar or model to narrow the period or model. Select the session count to open matching **Sessions**. Select the cost to see **Requests** for that period, including unpriced calls.
@@ -69,6 +73,8 @@ Both App panels and the native status strip work without CDP. The [optional App 
 [Earlier screenshots](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/en) · [1.18.1 walkthrough](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-en.mp4) · [Video credits](docs/video-credits.md)
 
 ## Acknowledgments
+
+Thanks to [@Slandes-Z](https://github.com/Slandes-Z) for the snapshot timeout fix ([#97](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/97)) and for reducing repeated work in polling and usage reconciliation ([#98](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/98)).
 
 Thank you to @uzengo91 for the reproducible state-write measurements ([#94](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/94)), @bill-rocket for tracing repeated SQLite copies ([#95](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/95)) and @zgat for the macOS measurements, copy-on-write proposal and history filtering cases ([PR #96](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/96)).
 

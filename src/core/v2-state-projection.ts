@@ -203,7 +203,8 @@ function scrubModelBreakdownMap(map: ProjectionRecord): ProjectionRecord {
 // NEVER persisted to disk (`v2StorageMeta.owners` is permanently abolished).
 
 const ACCOUNT_HASH_RE = /^acct-[0-9a-f]{24,64}$/;
-const PLAUSIBLE_EMAIL_RE = /^[^\s@/<>"'\\|]{1,128}@[^\s@/<>"'\\|]{1,255}$/;
+// A pipe is valid in the local part. It cannot be a domain character.
+const PLAUSIBLE_EMAIL_RE = /^[^\s@/<>"'\\:]{1,128}@[^\s@/<>"'\\|:]{1,255}$/;
 const liveAccountEmails = new Set<string>();
 
 export function isHashedAccountId(value: string): boolean {
@@ -220,27 +221,10 @@ export function registerLiveAccountEmail(email: string | null | undefined): void
 }
 
 function registerCandidateEmailToken(raw: string): void {
-    if (!raw.includes('@')) { return; }
-    const trimmed = raw.trim();
-    const pipe = trimmed.indexOf('|');
-    if (pipe > 0) {
-        const prefix = trimmed.slice(0, pipe).trim();
-        if (PLAUSIBLE_EMAIL_RE.test(prefix)) {
-            registerLiveAccountEmail(prefix);
-            return;
-        }
-    }
-    if (PLAUSIBLE_EMAIL_RE.test(trimmed)) {
-        registerLiveAccountEmail(trimmed);
-        return;
-    }
-    const colon = trimmed.indexOf(':');
-    if (colon > 0) {
-        const prefix = trimmed.slice(0, colon).trim();
-        if (PLAUSIBLE_EMAIL_RE.test(prefix)) {
-            registerLiveAccountEmail(prefix);
-        }
-    }
+    const at = raw.indexOf('@');
+    if (at <= 0) { return; }
+    const end = raw.slice(at + 1).search(/[|:]/);
+    registerLiveAccountEmail(end < 0 ? raw : raw.slice(0, at + 1 + end));
 }
 
 export function registerLiveAccountEmailsFromValue(value: unknown, depth = 0): void {
@@ -290,6 +274,12 @@ export function formatAccountDisplayLabel(accountOrId: string | null | undefined
     return trimmed;
 }
 
+// Keep aliases for old, partially masked keys separate from the hash of a
+// real address that happens to start with the same acct-... prefix.
+function legacyCompositeId(partial: string, key: Buffer): string {
+    return 'acct-' + createHmac('sha256', key).update('legacy-composite-v2\0').update(partial, 'utf16le').digest('hex');
+}
+
 function buildRuntimeReverseMap(installationKey?: Buffer): ReadonlyMap<string, string> {
     const map = new Map<string, string>();
     if (!installationKey || !Buffer.isBuffer(installationKey) || installationKey.length !== 32) {
@@ -297,6 +287,14 @@ function buildRuntimeReverseMap(installationKey?: Buffer): ReadonlyMap<string, s
     }
     for (const email of liveAccountEmails) {
         map.set(computeAccountHmacId(email, installationKey), email);
+        // Older writers hashed only the prefix up to the first pipe. Match
+        // that exact representation using a live email and this installation's
+        // key, even after an offline rewrite has masked the remaining suffix.
+        const pipe = email.indexOf('|');
+        if (pipe >= 0) {
+            const legacy = computeAccountHmacId(email.slice(0, pipe), installationKey) + email.slice(pipe);
+            map.set(legacyCompositeId(legacy, installationKey), email);
+        }
     }
     return map;
 }
@@ -478,11 +476,26 @@ function scrubSummaryDto(rawSummary: unknown, mapOwner: (owner: string) => strin
     return wire(slimmed);
 }
 
+/** Cap keys end in pool|window, weekly series add a reset epoch, and GM
+ * cutoffs end in a model. Keep the original suffix bytes on both paths. */
+function mapCompositeOwner(raw: string, mapOwner: (owner: string) => string, fields: 1 | 2 | 3, hint?: string): string {
+    const first = raw.indexOf('|');
+    if (first < 0) { return raw; }
+    let split = raw.length;
+    for (let i = 0; i < fields; i++) {
+        split = raw.lastIndexOf('|', split - 1);
+        if (split <= 0) { split = first; break; }
+    }
+    // A model or weekly pool may contain a pipe. An email's domain or an
+    // already projected owner supplies a stronger boundary in that case.
+    const at = raw.indexOf('@');
+    if (at > 0 && at < split) { split = raw.indexOf('|', at); }
+    else if (hint && raw.startsWith(hint + '|')) { split = hint.length; }
+    else if (fields === 1 || isHashedAccountId(raw.slice(0, first))) { split = first; }
+    return split > 0 ? mapOwner(raw.slice(0, split)) + raw.slice(split) : raw;
+}
+
 function transformGmAccountFields(gm: ProjectionRecord, mapOwner: (owner: string) => string): void {
-    const mapComposite = (raw: string): string => {
-        const pipe = raw.indexOf('|');
-        return pipe <= 0 ? raw : `${mapOwner(raw.slice(0, pipe))}${raw.slice(pipe)}`;
-    };
     if (typeof gm.currentAccountEmail === 'string') {
         gm.currentAccountEmail = mapOwner(gm.currentAccountEmail);
     }
@@ -503,7 +516,7 @@ function transformGmAccountFields(gm: ProjectionRecord, mapOwner: (owner: string
             const next: ProjectionRecord = {};
             for (const [k, v] of entries) {
                 if (k === '__shared__') { continue; }
-                const mappedKey = field === 'archivedAccountModelCutoffs' ? mapComposite(k) : (k === '__global__' ? k : mapOwner(k));
+                const mappedKey = field === 'archivedAccountModelCutoffs' ? mapCompositeOwner(k, mapOwner, 1) : (k === '__global__' ? k : mapOwner(k));
                 if (field === 'persistedToolCatalogByAccount' && v && typeof v === 'object' && !Array.isArray(v)) {
                     next[mappedKey] = Object.fromEntries(
                         Object.entries(record(v)).map(([toolName, meta]) => [toolName, { firstSeen: record(meta).firstSeen ?? '' }]),
@@ -516,7 +529,7 @@ function transformGmAccountFields(gm: ProjectionRecord, mapOwner: (owner: string
         }
     }
     if (Array.isArray(gm.exactArchivedAccountModels)) {
-        gm.exactArchivedAccountModels = gm.exactArchivedAccountModels.map(id => mapComposite(String(id)));
+        gm.exactArchivedAccountModels = gm.exactArchivedAccountModels.map(id => mapCompositeOwner(String(id), mapOwner, 1));
     }
 }
 
@@ -602,11 +615,16 @@ const QUOTA_SHARD_FIELDS = [
     'quotaActiveTracking',
 ] as const;
 
-function mapSeriesDictionary(dict: ProjectionRecord, mapOwner: (owner: string) => string, mapEntry?: (entry: unknown, newKey: string) => unknown): ProjectionRecord {
+function mapSeriesDictionary(
+    dict: ProjectionRecord,
+    mapOwner: (owner: string) => string,
+    mapEntry?: (entry: unknown, newKey: string) => unknown,
+    fields: 2 | 3 = 2,
+): ProjectionRecord {
     const out: ProjectionRecord = {};
     for (const [seriesKey, val] of Object.entries(dict)) {
-        const pipe = seriesKey.indexOf('|');
-        const nextKey = pipe > 0 ? `${mapOwner(seriesKey.slice(0, pipe))}${seriesKey.slice(pipe)}` : seriesKey;
+        const hint = fields === 3 && object(val) && object(val.key) ? val.key.account : undefined;
+        const nextKey = mapCompositeOwner(seriesKey, mapOwner, fields, typeof hint === 'string' ? hint : undefined);
         out[nextKey] = mapEntry ? mapEntry(val, nextKey) : val;
     }
     return out;
@@ -621,7 +639,7 @@ function transformWeeklyBuckets(rawWeekly: unknown, mapOwner: (owner: string) =>
             e.key = k;
         }
         return e;
-    });
+    }, 3);
 }
 
 function transformQuotaField(field: string, value: unknown, mapOwner: (owner: string) => string): unknown {
@@ -1527,7 +1545,12 @@ export function restoreV1Projection(
     if (pages > remaining.size) { return projectionFailure(); }
 
     const reverseMap = buildRuntimeReverseMap(installationKey);
-    const resolveOwner = (idOrEmail: string): string => reverseMap.get(idOrEmail) ?? idOrEmail;
+    const resolveOwner = (idOrEmail: string): string => {
+        const key = idOrEmail.includes('|') && idOrEmail.includes('@') && installationKey?.length === 32
+            ? legacyCompositeId(idOrEmail, installationKey)
+            : idOrEmail;
+        return reverseMap.get(key) ?? key;
+    };
 
     const convVariantsById = new Map<string, ProjectionRecord[]>();
     for (let page = 0; page < pages; page++) {

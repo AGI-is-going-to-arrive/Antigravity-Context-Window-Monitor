@@ -44,14 +44,20 @@ exports.run = async function run() {
 
         const panels = () => vscode.window.tabGroups.all.flatMap(g => g.tabs)
             .filter(t => t.input?.viewType?.includes('antigravityMonitor'));
-        await vscode.commands.executeCommand('antigravity-context-monitor.showDetails', 'overview');
+        const destinations = ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings'];
+        await vscode.commands.executeCommand('antigravity-context-monitor.showDetails', destinations[0]);
         await waitUntil(() => panels().length === 1, 'Monitor did not open', 15000);
         await vscode.commands.executeCommand('antigravity-context-monitor.refresh');
-        await vscode.commands.executeCommand('antigravity-context-monitor.showDetails', 'requests');
-        assert.equal(panels().length, 1, 'The second command should reuse the panel');
+        for (const destination of destinations.slice(1)) {
+            await vscode.commands.executeCommand('antigravity-context-monitor.showDetails', destination);
+            assert.equal(panels().length, 1, 'Duplicate monitor for ' + destination);
+        }
+        await vscode.commands.executeCommand('antigravity-context-monitor.showActivityPanel');
+        assert.equal(panels().length, 1, 'The activity shortcut should reuse the monitor');
         fs.writeFileSync(report, JSON.stringify({
             passed: true, host: vscode.env.appName, version: vscode.version,
             extension: ext.packageJSON.version, commands: expected.commands.length,
+            destinations, panels: panels().length,
         }), { flag: 'wx' });
     } catch (error) {
         fs.writeFileSync(report, JSON.stringify({ passed: false, message: error.message }));

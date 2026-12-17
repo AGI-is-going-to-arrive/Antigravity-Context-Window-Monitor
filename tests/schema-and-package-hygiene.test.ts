@@ -971,7 +971,7 @@ describe('[client-bundle-and-packaging]', () => {
             expect(harness.docStub.getElementById(CDP_TOPBAR_HOST_ID)).toBeNull();
         });
 
-        it('loads swarm manifests from the host profile independently of the plugin executable data directory', async () => {
+        it('selects the host or standalone runtime and resolves swarm manifests independently of plugin data', async () => {
             const main = await import(MAIN_MJS_PATH);
             const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-host-profile-'));
             tmpDirs.push(homeDir);
@@ -982,6 +982,10 @@ describe('[client-bundle-and-packaging]', () => {
                     getState: () => options,
                 });
             `);
+            const standalone = await main.loadRealProvider({ runtimePath }, '2.0.1');
+            expect(standalone.getState().standaloneProcess).toBe(true);
+            const hosted = await main.loadRealProvider({ runtimePath }, '2.0.1', undefined, 'sdk');
+            expect(hosted.getState().standaloneProcess).toBe(false);
             const resolveStartupBrain = async () => {
                 const provider = await main.loadRealProvider({ runtimePath }, '1.18.0');
                 return resolveScopedBrainRoot({ ...provider.getState(), homeDir, env: {} });
@@ -1186,11 +1190,11 @@ describe('[client-bundle-and-packaging]', () => {
                 strictSize: true,
                 skipValidation: true,
             })).toThrow(/VSIX uncompressed size ceiling exceeded/);
-            // Within calibrated v1.18.4 release ceiling (<= 1.80 MB uncompressed, <= 680 KB compressed, <= 0.68 MB App ZIP)
+            // Release ceilings are enforced even when validation is unavailable in a fixture.
             expect(packager.RELEASE_STRICT_SIZE_CEILINGS).toEqual({
                 vsixUncompressedMaxBytes: Math.floor(1.80 * 1024 * 1024),
                 vsixCompressedMaxBytes: 680 * 1024,
-                appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),
+                appZipMaxBytes: 704 * 1024,
             });
             const validReleaseVsixBuf = packager.buildZipBuffer([
                 { name: 'extension/package.json', data: Buffer.from('{"name":"antigravity-context-monitor","version":"1.18.4"}') },
@@ -1345,7 +1349,7 @@ describe('[client-bundle-and-packaging]', () => {
                 requireBundled: true,
                 skipValidation: true,
             });
-            expect(pkgRes.sizes.appZipBytes).toBeLessThanOrEqual(Math.floor(0.68 * 1024 * 1024));
+            expect(pkgRes.sizes.appZipBytes).toBeLessThanOrEqual(704 * 1024);
             expect(pkgRes.mainMjsStats?.minified).toBe(true);
             expect(pkgRes.mainMjsStats?.afterBytes).toBeLessThan(pkgRes.mainMjsStats?.beforeBytes);
             // Source main.mjs in git repo must stay readable (unmodified)

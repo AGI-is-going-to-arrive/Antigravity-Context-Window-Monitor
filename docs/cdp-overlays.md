@@ -4,7 +4,9 @@
 
 In Antigravity App, open **+** for the narrow panel (`AUX_PANE`) or **Plugins → Context Monitor** for the wide panel (`SIDEBAR`). Both panels and their native status strip (HUD) work without CDP. The two optional overlays appear in the **App workspace**, not inside the panel.
 
-In **Settings → Overlays & CDP**, choose **Show a ring beside the input** or **Show the window bar and quota panel**, or both. Both are off by default. They require a local debugging port that other local programs may also access. No host binaries are modified.
+**Both overlays are off by default.** Enable an overlay or create a launcher only at the user’s explicit request. In **Settings → Overlays & CDP**, select **Show a ring beside the input**, **Show the window bar and quota panel**, or both.
+
+The overlays require a local debugging port. Other local programs may use it to inspect or control the App. Follow [clause 6 of the Antigravity terms](https://antigravity.google/terms) and never use CDP to bypass runtime or service restrictions. The official [plugin](https://antigravity.google/docs/plugins) and [Sidecar](https://antigravity.google/docs/sidecars) guides do not specifically confirm support for this project’s CDP implementation.
 
 ## The panel works but the overlays are missing
 

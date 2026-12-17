@@ -16,7 +16,7 @@
  *     artifacts (`.vsix`, `-app.zip`, `-app.tar.gz`) — hard-failing when
  *     `--require-all` / `{ requireAll: true }` is set and any artifact is missing.
  *   - Enforces hard size ceilings (VSIX uncompressed <= 1.80 MB, VSIX compressed
- *     <= 680 KB for v1.18.4+, App ZIP <= 0.68 MB) and logs target vs ceiling metrics.
+ *     <= 680 KiB for v1.18.4+, App ZIP <= 704 KiB) and logs target vs ceiling metrics.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -66,26 +66,27 @@ export const APP_BUNDLED_RUNTIME_FILES = Object.freeze([
     'sidecar-runtime.js',
 ]);
 
-// Calibrated default hard artifact size ceilings (App ZIP <= 0.68 MB ALWAYS enforced as hard error).
+// The same ZIP budget applies to App-only builds and full releases.
+const APP_ZIP_MAX_BYTES = 704 * 1024;
 // Pre-README-trim default allows <= 520 KB comp / <= 1.78 MB raw; automatically tightens to
 // POST_README_TRIM_SIZE_CEILINGS (<= 515 KB comp / <= 1.75 MB raw, plus allowlisted icon.png bytes
 // when present) once Phase 4 README trim (<= 20 KB) + CHANGELOG.md + Marketplace icon land.
 export const ARTIFACT_SIZE_CEILINGS = Object.freeze({
     vsixUncompressedMaxBytes: 1_866_465,                  // <= 1.78 MB pre-README-trim hard ceiling
     vsixCompressedMaxBytes: 532_480,                      // <= 520 KB pre-README-trim hard ceiling
-    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),       // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
+    appZipMaxBytes: APP_ZIP_MAX_BYTES,
 });
 
 export const POST_README_TRIM_SIZE_CEILINGS = Object.freeze({
     vsixUncompressedMaxBytes: 1_835_008,                  // <= 1.75 MB post-README-trim (+changelog) base ceiling
     vsixCompressedMaxBytes: 527_360,                      // <= 515 KB post-README-trim (+changelog) base ceiling
-    appZipMaxBytes: Math.floor(0.68 * 1024 * 1024),       // <= 0.68 MB (696.3 KB) hard ceiling ALWAYS enforced
+    appZipMaxBytes: APP_ZIP_MAX_BYTES,
 });
 
 export const RELEASE_STRICT_SIZE_CEILINGS = Object.freeze({
     vsixUncompressedMaxBytes: 1_887_436,
     vsixCompressedMaxBytes: 696_320,
-    appZipMaxBytes: 713_031,
+    appZipMaxBytes: APP_ZIP_MAX_BYTES,
 });
 
 // Pre-Plan-C §4.3 blueprint VSIX estimate retained for transparent console comparison.

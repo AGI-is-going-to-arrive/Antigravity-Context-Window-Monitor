@@ -899,6 +899,8 @@ describe('[sidecar-security]', () => {
     describe('host-bridge.ts: window.message validation, SDK precedence, syncHostFocus/registerWorkspaces, HTTP 304 & ordering', () => {
         function createBridgeHarness(options: {
             withSidecarApi?: boolean;
+            launchNonce?: string;
+            withAbortController?: boolean;
             initialGetterConvId?: string;
             urlSearch?: string;
             autoPoll?: boolean;
@@ -1005,7 +1007,7 @@ describe('[sidecar-security]', () => {
                 URL,
                 URLSearchParams,
                 Promise,
-                AbortController,
+                AbortController: options.withAbortController === false ? undefined : AbortController,
                 WeakSet,
                 Math,
                 Number,
@@ -1027,7 +1029,12 @@ describe('[sidecar-security]', () => {
                 },
                 clearTimeout: (id: number) => { timers.delete(id); },
             });
-            vm.runInContext(getHostBridgeScript({ boundWindowId: sdkSubject.boundWindowId, pollIntervalMs: options.pollIntervalMs, autoPoll: options.autoPoll ?? false }), ctx);
+            vm.runInContext(getHostBridgeScript({
+                boundWindowId: sdkSubject.boundWindowId,
+                launchNonce: options.launchNonce,
+                pollIntervalMs: options.pollIntervalMs,
+                autoPoll: options.autoPoll ?? false,
+            }), ctx);
 
             const flushMicrotasks = async () => {
                 for (let i = 0; i < 8; i++) { await Promise.resolve(); }
@@ -1040,6 +1047,12 @@ describe('[sidecar-security]', () => {
                 fetchCalls,
                 dispatchedMessages,
                 timers,
+                expirePoll() {
+                    const deadline = [...timers.values()].find(t => t.delay === 15_000);
+                    expect(deadline).toBeDefined();
+                    timers.delete(deadline!.id);
+                    deadline!.fn();
+                },
                 winListeners,
                 setGetterConvId: (id: string) => { getterConvId = id; },
                 fireConvChange: (next: any) => { convChangeCb?.(next); },
@@ -1060,9 +1073,7 @@ describe('[sidecar-security]', () => {
             const h = createBridgeHarness({ withSidecarApi });
             const poll = h.bridge.pollNow(false);
             const stalled = h.fetchCalls.find(c => c.url.startsWith('/api/snapshot'))!;
-            const deadline = [...h.timers.values()].find(t => t.delay === 15_000)!;
-            h.timers.delete(deadline.id);
-            deadline.fn();
+            h.expirePoll();
             expect(await poll).toBeNull();
             expect(stalled.opts.signal?.aborted).toBe(true);
 
@@ -1075,6 +1086,26 @@ describe('[sidecar-security]', () => {
             next.resolve({ status: 304 });
             expect(await retry).toMatchObject({ unchanged: true });
             expect([...h.timers.values()].some(t => t.delay === 15_000)).toBe(false);
+        });
+
+        it.each([true, false])('skips expired polls after SDK pairing without cancelling the shared exchange (AbortController: %s)', async (withAbortController) => {
+            const h = createBridgeHarness({ withSidecarApi: true, launchNonce: 'a'.repeat(64), withAbortController });
+            const poll = h.bridge.pollNow(false);
+            const exchange = h.fetchCalls[0];
+            expect(JSON.parse(exchange.opts.body).command).toBe('exchangeLaunchNonce');
+            expect(exchange.opts.signal).toBeUndefined();
+            h.expirePoll();
+            expect(await poll).toBeNull();
+
+            const retry = h.bridge.pollNow(false);
+            exchange.resolve({ ok: true, json: async () => ({ ok: true, result: { sessionToken: 'paired' } }) });
+            await h.flushMicrotasks();
+            const snapshots = h.fetchCalls.filter(c => c.url.startsWith('/api/snapshot'));
+            expect(snapshots).toHaveLength(1);
+            expect(snapshots[0].opts.headers['X-Monitor-Session']).toBe('paired');
+            snapshots[0].resolve({ status: 304 });
+            expect(await retry).toMatchObject({ unchanged: true });
+            expect(h.timers.size).toBe(0);
         });
 
         it('bounds a stalled snapshot body and releases a queued full poll exactly once', async () => {
@@ -1092,10 +1123,7 @@ describe('[sidecar-security]', () => {
             await h.bridge.pollNow(true);
             expect(h.fetchCalls).toHaveLength(1);
 
-            const deadline = [...h.timers.values()].find(t => t.delay === 15_000);
-            expect(deadline).toBeDefined();
-            h.timers.delete(deadline!.id);
-            deadline!.fn();
+            h.expirePoll();
             expect(await poll).toBeNull();
             expect(stalled.opts.signal.aborted).toBe(true);
             expect(h.fetchCalls).toHaveLength(2);

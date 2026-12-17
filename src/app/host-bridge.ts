@@ -953,21 +953,21 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     return { url: url, opts: nextOpts };
   }
 
-  function bridgeFetch(url, opts, clientActive) {
+  function bridgeFetch(url, opts, clientActive, pollState) {
     if (restoringShield) {
       return restoringShield.then(function() {
         if (privacyChangePending) { throw new Error('Privacy confirmation pending'); }
-        return bridgeFetch(url, opts, clientActive);
+        return bridgeFetch(url, opts, clientActive, pollState);
       });
     }
-    if (!LAUNCH_NONCE && !launchNonceExchangePromise) {
-      var direct = attachSdkSessionToCall(url, opts);
-      return rawTransportFetch(direct.url, direct.opts, clientActive);
-    }
-    return ensurePanelSessionReady().then(function() {
+    function send() {
+      // Shared pairing or shield restoration can outlive a poll, even without abort support.
+      if (pollState && pollState.timedOut) { return null; }
       var prepared = attachSdkSessionToCall(url, opts);
       return rawTransportFetch(prepared.url, prepared.opts, clientActive);
-    });
+    }
+    if (!LAUNCH_NONCE && !launchNonceExchangePromise) { return send(); }
+    return ensurePanelSessionReady().then(send);
   }
 
   function dispatchWebviewMessage(msg, generation) {
@@ -1449,27 +1449,27 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     if (!forceFull && lastEtag) {
       fetchHeaders['If-None-Match'] = '"' + lastEtag + '"';
     }
-    var pollTimedOut = false;
+    var pollState = { timedOut: false };
     var pollTimeoutId = null;
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     var fetchOptions = { method: 'GET', headers: fetchHeaders };
     if (controller) { fetchOptions.signal = controller.signal; }
     var fetchPromise;
     try {
-      fetchPromise = Promise.resolve(bridgeFetch(buildSnapshotUrl(!!forceFull), fetchOptions, sendActive));
+      fetchPromise = Promise.resolve(bridgeFetch(buildSnapshotUrl(!!forceFull), fetchOptions, sendActive, pollState));
     } catch (syncErr) {
       fetchPromise = Promise.reject(syncErr);
     }
     // Keep the deadline through body consumption. Some transports ignore abort.
     var timeout = new Promise(function(_resolve, reject) {
       pollTimeoutId = setTimeout(function() {
-        pollTimedOut = true;
+        pollState.timedOut = true;
         reject(new Error('Snapshot poll timeout'));
         if (controller) { controller.abort(); }
       }, POLL_FETCH_TIMEOUT_MS);
     });
     var response = fetchPromise.then(function(res) {
-      if (pollTimedOut) { return null; }
+      if (pollState.timedOut) { return null; }
       // Handle bodyless HTTP 304 Not Modified cleanly without calling res.json()!
       if (res && (res.status === 401 || res.status === 403)) {
         clearClientCaches();

@@ -4,7 +4,9 @@
 
 在 Antigravity App 中，点侧栏 **+** 打开窄面板（`AUX_PANE`），或从 **Plugins → Context Monitor** 打开宽面板（`SIDEBAR`）。两个面板和面板内的原生状态条（HUD）都不依赖 CDP。两处可选悬浮层位于 **App 工作区**，不在面板内。
 
-在**设置 → 悬浮层与 CDP** 按需勾选**显示输入框旁的圆环**和**显示窗口右上角浮条与配额看板**。两项默认关闭，均需要本机调试端口，其他本机程序也可能访问该端口。无需修改宿主程序。
+**两项悬浮层默认关闭。** 仅在用户明确选择后启用悬浮层或创建启动器。在**设置 → 悬浮层与 CDP** 中，可勾选**显示输入框旁的圆环**、**显示窗口右上角浮条与配额看板**，或同时勾选两项。
+
+悬浮层需要本机调试端口。其他本机程序可能通过该端口查看或控制 App。请遵守 [Antigravity 服务条款第 6 条](https://antigravity.google/terms)，不得使用 CDP 绕过运行时或服务限制。官方[插件](https://antigravity.google/docs/plugins)和 [Sidecar](https://antigravity.google/docs/sidecars) 指南未单独确认支持本项目的 CDP 实现。
 
 ## 侧栏正常，但看不到悬浮层
 

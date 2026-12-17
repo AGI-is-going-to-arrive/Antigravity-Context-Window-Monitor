@@ -5431,21 +5431,17 @@ export async function deactivate(): Promise<void> {
         pendingUpdates.push(durableGlobalState.update('gmTrackerState', gmTracker.serialize()));
     }
     persistIdeQuotaRunwaysIfDue(Date.now(), true);
-    if (durableState) {
-        const coordWithShutdown = quotaCapCoordinator as QuotaCapStateCoordinator & {
-            checkpointForShutdown?: (ds: DurableState) => void;
-        };
-        if (typeof coordWithShutdown.checkpointForShutdown === 'function') {
-            coordWithShutdown.checkpointForShutdown(durableState);
-        } else {
-            durableState.updateQuotaCapState(quotaCapCoordinator.estimator.serialize());
+    // Attach rejection handlers before flushing. A failed flush can leave these
+    // promises waiting on a retry timer beyond the host's lifetime.
+    const updates = Promise.allSettled(pendingUpdates);
+    try {
+        if (durableState) { await quotaCapCoordinator.flushForShutdown(durableState); }
+        if ((await updates).some(result => result.status === 'rejected')) {
+            console.error('[IDE] A shutdown telemetry update failed.');
         }
-        await durableState.flush();
-    } else {
-        quotaCapCoordinator.persistIfDirty(durableState);
-    }
-    if (pendingUpdates.length > 0) {
-        await Promise.allSettled(pendingUpdates);
+    } catch {
+        // Never print a storage error containing account data or skip the cleanup below.
+        console.error('[IDE] Shutdown writes not confirmed. Local state may be incomplete.');
     }
     cachedUserInfo = null;
     cachedModelConfigs = [];

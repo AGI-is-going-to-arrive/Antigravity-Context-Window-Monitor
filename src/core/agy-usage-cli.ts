@@ -536,6 +536,26 @@ function cloneUserQuotaSummary(summary: UserQuotaSummary | null): UserQuotaSumma
 
 // ─── One-Shot Safe Subprocess Execution ──────────────────────────────────────
 
+// The CLI authenticates independently. Keep user config, proxies and CLI
+// credentials, but never relay the host's live control channels to it.
+function agyUsageChildEnv(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const child: NodeJS.ProcessEnv = Object.create(null);
+    for (const key of Object.keys(parent)) {
+        // Windows folds case. Also remove differently cased duplicates on POSIX.
+        const name = key.toUpperCase().replace(/-/g, '_');
+        if (
+            /^(?:ANTIGRAVITY|AGY|CODEIUM)_(?:LS|LANGUAGE_SERVER|CSRF|SIDECAR)(?:_|$)/.test(name)
+            || /^(?:X_)?(?:CODEIUM_)?CSRF_TOKEN$/.test(name)
+            || /^(?:LS|LANGUAGE_SERVER|SIDECAR)_(?:\w+_)?(?:ADDRESS|PORT|URL|TOKEN)$/.test(name)
+            || /^ANTIGRAVITY_(?:SERVER_URL|SERVER_PORT|SERVER_TOKEN|SESSION_TOKEN|HOST_TOKEN|CONVERSATION_ID)$/.test(name)
+            || name === 'ANTIGRAVITY_STANDALONE_PAIRING_FILE'
+            || name === 'AGY_BROWSER_ACTIVE_PORT_FILE'
+        ) { continue; }
+        child[key] = parent[key];
+    }
+    return child;
+}
+
 function runAgySubprocessOnce(params: {
     resolvedBinary: ResolvedAgyCliBinary;
     platform: NodeJS.Platform;
@@ -549,7 +569,7 @@ function runAgySubprocessOnce(params: {
     stderr: string;
     errorMessage?: string;
 }> {
-    const { resolvedBinary, platform, env, timeoutMs, signal, execFileImpl } = params;
+    const { resolvedBinary, platform, timeoutMs, signal, execFileImpl } = params;
 
     if (signal?.aborted) {
         return Promise.resolve({
@@ -608,6 +628,7 @@ function runAgySubprocessOnce(params: {
             });
         };
 
+        const env = agyUsageChildEnv(params.env);
         if (platform === 'win32' && resolvedBinary.isWindowsCmdShim) {
             if (!isSafeAgyBinaryPath(resolvedBinary.binaryPath, 'win32')) {
                 resolve({

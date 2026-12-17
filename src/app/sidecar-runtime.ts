@@ -10,7 +10,7 @@
  * all interactive Sidecar UI actions.
  */
 
-import { publishSnapshot, withPollCount } from './snapshot-publication';
+import { isPublishedSnapshot, publishSnapshot, withPollCount } from './snapshot-publication';
 import { execFile } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -194,7 +194,7 @@ import {
     type DailyStoreState,
 } from '../daily-store';
 import {
-    discoverLanguageServer,
+    discoverHostLanguageServer,
     type DiscoverLanguageServerOptions,
     type LSInfo,
 } from '../discovery';
@@ -690,6 +690,8 @@ export interface SidecarRuntimeOptions {
     cliDataDir?: string;
     /** Disable CLI usage scanning (useful for isolated unit tests). */
     disableCliScan?: boolean;
+    /** Local debug process outside the host. Independent of the requested panel view. */
+    standaloneProcess?: boolean;
     /** Explicit opt-in/out for background GitHub release auto-checks at startup. */
     enableAutoUpdateCheck?: boolean;
     /** Explicit opt-in/out for low-frequency `agy usage --json` fallback when LS quota RPC is unavailable. */
@@ -1385,7 +1387,7 @@ export function createSidecarRuntimeProvider(
     const idlePollIntervalMs = options.idlePollIntervalMs ?? DEFAULT_IDLE_POLL_INTERVAL_MS;
 
     const deps: SidecarRuntimeDeps = {
-        discoverLS: options.deps?.discoverLS ?? ((opts) => discoverLanguageServer(opts)),
+        discoverLS: options.deps?.discoverLS ?? (opts => discoverHostLanguageServer('app', opts)),
         fetchFullUserStatus: options.deps?.fetchFullUserStatus ?? fetchFullUserStatus,
         getAllTrajectories: options.deps?.getAllTrajectories ?? getAllTrajectories,
         readUnlistedMemberStepCount: options.deps?.readUnlistedMemberStepCount ?? readUnlistedMemberStepCount,
@@ -1911,6 +1913,7 @@ export function createSidecarRuntimeProvider(
     const MAX_SNAPSHOT_CACHE_ENTRIES = 8;
     const snapshotCache = new Map<string, SidecarSnapshotPayload>();
     let cachedHistory: RequestHistory | undefined;
+    let lastRulesMetadata: string | undefined;
     let consecutiveFailures = 0;
     let statusPollCount = 0;
     let lsRevalidationCounter = 0;
@@ -2168,6 +2171,11 @@ export function createSidecarRuntimeProvider(
             appOnboardingDismissed: typeof d.appOnboardingDismissed === 'boolean' ? d.appOnboardingDismissed : Boolean(normalizedBase.appOnboardingDismissed),
             legacyLockMigrated: alreadyMigrated || migratedLegacyLock,
         };
+        // A debug panel may read the same settings file as the App. Keep these
+        // switches local to the App without changing the saved preferences.
+        if (options.standaloneProcess) {
+            hydrated.appComposerRingEnabled = hydrated.appTopBarEnabled = false;
+        }
         return { hydrated, migratedLegacyLock, plan };
     }
 
@@ -3716,7 +3724,7 @@ export function createSidecarRuntimeProvider(
     }
 
     function maybeTriggerAutoAgyUsageFallback(nowMs = deps.now()): void {
-        if (disposed || lsQuotaSummaryAvailable || options.enableAgyUsageAutoFallback === false) {
+        if (disposed || options.standaloneProcess || lsQuotaSummaryAvailable || options.enableAgyUsageAutoFallback === false) {
             return;
         }
         if (
@@ -5007,6 +5015,8 @@ export function createSidecarRuntimeProvider(
         let pollEpoch = backendEpoch;
         const current = () => workspace.current(pollEpoch);
         const discoverAppLs = async () => {
+            // Never discover or consume Antigravity credentials outside its runtime.
+            if (options.standaloneProcess) { return null; }
             const ls = await deps.discoverLS({ preferredSurface: 'app', workspaceUri: windowRoots()[0], signal: discoverSignal, log });
             if (!current()) { return null; }
             if (!ls) { forgetPollBackend(cachedLsInfo); return null; }
@@ -5886,9 +5896,15 @@ export function createSidecarRuntimeProvider(
                 lang,
             })
             : null;
-        const outGlobalRules = withGlobalRulesDisplayPath(
-            readGlobalRulesStatus({ homedir: deps.homedir(), includeContent: false }), effectivePrivacyMasked,
-        );
+        const rules = readGlobalRulesStatus({ homedir: deps.homedir(), includeContent: false });
+        // A fresh document can observe an external edit before the next poll.
+        // Compare before masking so switching panels alone never evicts a view.
+        const rulesMetadata = JSON.stringify(rules);
+        if (lastRulesMetadata !== undefined && lastRulesMetadata !== rulesMetadata) {
+            snapshotCache.clear();
+        }
+        lastRulesMetadata = rulesMetadata;
+        const outGlobalRules = withGlobalRulesDisplayPath(rules, effectivePrivacyMasked);
         const quotaCapSummary = buildRuntimeQuotaCapSummary({
             account: activeEmail,
             lang: langOverride ?? (appSettings.languagePreference === 'both' ? 'both' : lang),
@@ -6178,7 +6194,9 @@ export function createSidecarRuntimeProvider(
             includeHtml: effectiveIncludeHtml, privacyMasked: effectivePrivacyMasked, displayPolicy, language: effectiveLang,
             copyRegister: snapshotOpts.copyRegister === 'technical' ? 'technical' : appSettings.copyRegister, effectivePollIntervalMs,
         } : undefined;
-        let cacheKey = dimensions && cachePrefix + computeSnapshotRepresentationKey(dimensions);
+        // The projected window includes a symbol-keyed panel scope not present in the public IDs.
+        const viewPrefix = cachePrefix + ':' + effectiveWindowId + ':';
+        let cacheKey = dimensions && viewPrefix + computeSnapshotRepresentationKey(dimensions);
 
         const cachedPayload = useCache && cacheKey ? snapshotCache.get(cacheKey) : undefined;
         if (cachedPayload && cacheKey) {
@@ -6198,7 +6216,7 @@ export function createSidecarRuntimeProvider(
             const { params: docParams, resolution } = buildDocumentParams(viewMode, langOverride, effectivePrivacyMasked, effectiveWindowId, displayScope, history);
             if (dimensions && dimensions.dataRevision !== dataRevision) {
                 dimensions.dataRevision = dataRevision;
-                cacheKey = cachePrefix + computeSnapshotRepresentationKey(dimensions);
+                cacheKey = viewPrefix + computeSnapshotRepresentationKey(dimensions);
             }
             docParams.copyRegister = dimensions?.copyRegister ?? appSettings.copyRegister;
             const outConvOpts = docParams.conversationOptions || [];
@@ -6299,13 +6317,14 @@ export function createSidecarRuntimeProvider(
             };
 
             if (useCache && cacheKey) {
+                const published = publishSnapshot(payload);
+                if (!isPublishedSnapshot(published)) { return published; }
                 if (!snapshotCache.has(cacheKey) && snapshotCache.size >= MAX_SNAPSHOT_CACHE_ENTRIES) {
                     const oldestKey = snapshotCache.keys().next().value;
                     if (oldestKey !== undefined) {
                         snapshotCache.delete(oldestKey);
                     }
                 }
-                const published = publishSnapshot(payload);
                 snapshotCache.set(cacheKey, published);
                 return published;
             }
@@ -6540,6 +6559,7 @@ export function createSidecarRuntimeProvider(
             return { ok: true, normalizedKey: 'statusBar.showQuotaValue', patch: { statusBarShowQuotaValue: b, statusbarShowQuotaValue: b } };
         }
         if (key === 'appComposerRingEnabled' || key === 'appTopBarEnabled') {
+            if (options.standaloneProcess) { return { ok: false, normalizedKey: key, error: 'App required' }; }
             const next = Boolean(value);
             const changed = aRec[key] !== next;
             sRec[key] = aRec[key] = next;
@@ -8509,18 +8529,15 @@ export function createSidecarRuntimeProvider(
             pendingActivityGmPersist = false;
         }
         persistQuotaRunwaysIfDue(deps.now(), true);
-        const coordWithShutdown = quotaCapCoordinator as QuotaCapStateCoordinator & {
-            checkpointForShutdown?: (ds: DurableState) => void;
-        };
-        if (typeof coordWithShutdown.checkpointForShutdown === 'function') {
-            coordWithShutdown.checkpointForShutdown(durableState);
-        } else {
-            durableState.updateQuotaCapState(quotaCapEstimator.serialize());
-        }
         try {
             await overlayManager.dispose();
         } catch { /* ignore */ }
-        await durableState.flush();
+        try {
+            await quotaCapCoordinator.flushForShutdown(durableState);
+        } catch {
+            // Leave the store's outstanding writes intact and finish disposing the host.
+            console.error('[sidecar-runtime] Shutdown writes not confirmed. Local state may be incomplete.');
+        }
         lastPersistedRunwaySig = null;
         hasPersistedInitialGm = false;
         pendingActivityGmPersist = false;

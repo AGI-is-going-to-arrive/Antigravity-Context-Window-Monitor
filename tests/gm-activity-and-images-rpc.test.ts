@@ -128,6 +128,68 @@ describe('[gm-timestamps]', () => {
             expect(tracker.getNewCallsSinceLastRecord().revertedCascadeIds).toEqual([row.cascadeId]);
         });
 
+        it('bounds an undated gap through a deferred tail and preserves ordinals across the cursor', () => {
+            vi.useFakeTimers();
+            vi.setSystemTime(new Date(2026, 10, 18, 12));
+            const tracker = new GMTracker();
+            const current = new Date().toISOString();
+            const old = new Date(Date.now() - 48 * 3_600_000 - 1).toISOString();
+            const row = conversation(parseGMEntry(rawCall(current, 'turn')));
+            cacheOf(tracker).set(row.cascadeId, row);
+            tracker.markLedgerEntriesRecorded(tracker.getNewCallsSinceLastRecord().entries);
+            row.deferTrailingInFlight = true;
+            row.calls.push(parseGMEntry(rawCall('', 'bounded')),
+                parseGMEntry({ ...rawCall(old, 'old'), stepIndices: [] }));
+            expect(tracker.getNewCallsSinceLastRecord().entries).toEqual([]);
+            const edge = new Date(Date.now() - 48 * 3_600_000).toISOString();
+            row.calls.push(parseGMEntry(rawCall(edge, 'late')),
+                parseGMEntry({ ...rawCall(current, 'turn'), stepIndices: [4] }));
+            const { entries } = tracker.getNewCallsSinceLastRecord();
+            expect(entries.map(e => [e.callIndex, e.execStepOrdinal])).toEqual([[3, 0], [4, 1]]);
+            tracker.markLedgerEntriesRecorded(entries, ['retryable', 'added']);
+            expect(tracker.serialize().ledgerPositions?.[row.cascadeId]).toBe(3);
+            const retry = tracker.getNewCallsSinceLastRecord().entries;
+            expect(retry).toEqual([entries[0]]);
+            tracker.markLedgerEntriesRecorded(retry);
+            expect(tracker.serialize().ledgerPositions?.[row.cascadeId]).toBe(5);
+            expect(tracker.getNewCallsSinceLastRecord().entries).toEqual([]);
+        });
+
+        it('detects a same-length branch after an idle poll and emits the new tail once', () => {
+            vi.useFakeTimers();
+            vi.setSystemTime(new Date(2026, 10, 18, 12));
+            const tracker = new GMTracker();
+            const now = new Date().toISOString();
+            const row = conversation(parseGMEntry(rawCall(now, 'head')));
+            row.calls.push(parseGMEntry(rawCall(now, 'tail')));
+            cacheOf(tracker).set(row.cascadeId, row);
+            tracker.markLedgerEntriesRecorded(tracker.getNewCallsSinceLastRecord().entries);
+            expect(tracker.getNewCallsSinceLastRecord().entries).toEqual([]);
+            row.calls[1] = parseGMEntry(rawCall(now, 'replacement'));
+            const branch = tracker.getNewCallsSinceLastRecord();
+            expect(branch.revertedCascadeIds).toEqual([row.cascadeId]);
+            expect(branch.entries.map(e => e.call.executionId)).toEqual(['replacement']);
+            tracker.markLedgerEntriesRecorded(branch.entries);
+            expect(tracker.getNewCallsSinceLastRecord()).toMatchObject({ entries: [], revertedCascadeIds: [] });
+        });
+
+        it('keeps daily tool counts across account resets without counting archived usage twice', () => {
+            vi.useFakeTimers();
+            vi.setSystemTime(new Date(2026, 10, 18, 12));
+            const tracker = new GMTracker();
+            const tool = (step: number, accountEmail: string, day: number) => ({
+                ...parseGMEntry({ ...rawCall(new Date(2026, 10, day, 10).toISOString(), 'id-' + step), stepIndices: [step] }),
+                accountEmail, toolCallsByStep: { [step]: ['read'] },
+            });
+            const row = conversation(tool(1, 'peer', 17));
+            row.calls.push(tool(2, 'primary', 18), tool(3, 'peer', 18));
+            cacheOf(tracker).set(row.cascadeId, row);
+            (tracker as unknown as { _hasFetchedCalls: boolean })._hasFetchedCalls = true;
+            expect(tracker.baselineForQuotaReset('primary')).toBe(1);
+            expect(tracker.getFullSummary()).toMatchObject({ totalCalls: 1, toolCallCounts: { read: 2 } });
+            expect(tracker.getArchivalSummary()).toMatchObject({ totalCalls: 2, toolCallCounts: { read: 2 } });
+        });
+
         it('keeps a valid original GM timestamp and accepts a valid planner creation time', () => {
             const call = parseGMEntry(rawCall('2026-10-31T01:00:00.000Z'));
             expect(applyTrajectoryModelHints([call], [planner()])[0]).toBe(call);

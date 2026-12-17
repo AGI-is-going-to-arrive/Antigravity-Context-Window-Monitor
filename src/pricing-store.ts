@@ -272,6 +272,8 @@ function isScheduledPricingRate(pricing: ModelPricing | null, base: Record<strin
 // price changes. Custom tables may change in place, so always search them live.
 const defaultKeys = Object.keys(DEFAULT_PRICING);
 const builtInKey = memoizeCatalogLookup(name => findStrictPricingKey(name, DEFAULT_PRICING));
+// Custom misses can otherwise walk and refresh the entire catalog on every row.
+const catalogPricingId = memoizeCatalogLookup(id => getModelSpecs().find(spec => spec.placeholderId === id)?.modelId);
 
 /** Find pricing for a model by exact identity or a complete family-name prefix.
  *  Partial/substring matching is unsafe: 'claude-opus-5-6' must never inherit a
@@ -347,7 +349,7 @@ function findStrictPricingKey(
     // not match; retain exact/custom display-name prices above. The identity
     // check also prevents stale catalog metadata from pricing a renumbered ID.
     if (typeof modelId === 'string') {
-        const catalogId = getModelSpecs().find(spec => spec.placeholderId === modelId)?.modelId;
+        const catalogId = catalogPricingId(modelId);
         if (catalogId && catalogId !== responseModel && resolveModelId(catalogId) === modelId) {
             return findStrictPricingKey(catalogId, table);
         }
@@ -369,7 +371,7 @@ function findStrictPricingKey(
  *    every user running a non-English UI. Dropping the trailing parenthetical
  *    recovers the base name, which is locale-independent.
  */
-function kebabCandidates(displayName: string): string[] {
+const kebabCandidates = memoizeCatalogLookup((displayName: string): readonly string[] => {
     const kebab = (s: string, dashDecimals: boolean): string => {
         // Family-only response identifiers can use constant-style underscores,
         // even though they intentionally cannot resolve to a concrete effort.
@@ -389,7 +391,7 @@ function kebabCandidates(displayName: string): string[] {
         out.push(kebab(withoutTier, false), kebab(withoutTier, true));
     }
     return out.filter((v, i) => v && out.indexOf(v) === i);
-}
+});
 
 /**
  * Resolve pricing for a model, letting the user's custom prices win.
@@ -445,21 +447,28 @@ export function findPricingForDate(
 
 type PricingRule = (at: PricingDate) => ModelPricing | null;
 
-/** Keep only model resolution in the batch. The exact usage instant (including
- * its zone offset and invalid-date handling) is still evaluated on every call. */
+/** One batch per custom price set and mode. Recheck catalog revisions and
+ * mutable route targets, and always evaluate the exact usage instant. */
 export function createBatchPricingLookup(
     custom: Record<string, ModelPricing> = {},
     mode: OrchestratorPricingMode = getOrchestratorPricingMode(),
 ): (model: string, at: PricingDate) => ModelPricing | null {
-    const rules = new Map<string, PricingRule>();
-    return (model, at) => {
-        let rule = rules.get(model);
-        if (!rule) {
-            rule = resolvePricingRule(model, custom, DEFAULT_PRICING, mode);
-            rules.set(model, rule);
-        }
-        return rule(at);
-    };
+    const rules = memoizeCatalogLookup(model => {
+        const resolve = () => resolvePricingRule(model, custom, DEFAULT_PRICING, mode);
+        let rule = resolve();
+        const mapping = mode === 'mapped' && getOrchestratorBaseMapping(model);
+        if (!mapping) { return rule; }
+        let baseKey: string | undefined = mapping.baseKey;
+        return (at: PricingDate) => {
+            const current = getOrchestratorBaseMapping(model)?.baseKey;
+            if (current !== baseKey) {
+                rule = resolve();
+                baseKey = current;
+            }
+            return rule(at);
+        };
+    }, 'batch');
+    return (model, at) => rules(model)(at);
 }
 
 function resolvePricingRule(

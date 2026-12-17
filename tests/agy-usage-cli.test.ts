@@ -173,6 +173,62 @@ describe('[agy-usage-cli] Cross-platform agy usage --json adapter & parseUserQuo
             expect(isSafeAgyBinaryPath('C:\\Program Files (x86)\\agy.exe', 'win32')).toBe(true);
         });
 
+        it.each([
+            ['darwin', '/mock/agy'],
+            ['linux', '/mock/agy'],
+            ['win32', 'C:\\Mock\\agy.exe'],
+            ['win32', 'C:\\Mock\\agy.cmd'],
+            ['win32', 'C:\\Mock\\agy.bat'],
+        ] as const)('isolates host credentials for %s %s without changing the parent environment', async (platform, binary) => {
+            const keep = {
+                Path: 'C:\\Mock', PATH: '/mock', ComSpec: 'C:\\Mock\\cmd.exe', SystemRoot: 'C:\\Mock',
+                HOME: '/mock/home', USERPROFILE: 'C:\\Mock\\User', XDG_CONFIG_HOME: '/mock/config',
+                AGY_ACCOUNT: 'work', AGY_HOME: '/mock/agy', AGY_CONFIG_DIR: '/mock/agy/config',
+                ANTIGRAVITY_CONFIG_DIR: '/mock/app', ANTIGRAVITY_HOME: '/mock/app-home',
+                GEMINI_CONFIG_DIR: '/mock/gemini', GEMINI_API_KEY: 'mock-cli-key',
+                HTTPS_PROXY: 'http://proxy.invalid:8080', http_proxy: 'http://proxy.invalid:8080',
+                ALL_PROXY: 'socks5://proxy.invalid:1080', NO_PROXY: 'localhost',
+                NODE_EXTRA_CA_CERTS: '/mock/ca.pem', LS_COLORS: 'di=01', LANG: 'en_US.UTF-8',
+            };
+            const parent = Object.freeze({
+                ...keep,
+                ANTIGRAVITY_LS_ADDRESS: 'localhost:12345', Antigravity_Ls_Address: 'localhost:12346',
+                ANTIGRAVITY_CSRF_TOKEN: 'mock-csrf', antigravity_csrf_token: 'mock-duplicate',
+                ANTIGRAVITY_SIDECAR_WEB_PORT: '12347', antigravity_Sidecar_Port: '12348',
+                ANTIGRAVITY_SIDECAR_SESSION_TOKEN: 'mock-sidecar', ANTIGRAVITY_LS_TOKEN: 'mock-ls',
+                AgY_Language_Server_Port: '12350', 'X-Codeium-CSRF-Token': 'mock-header',
+                SIDECAR_WEB_PORT: '12351', csrf_token: 'mock-alias', ANTIGRAVITY_SESSION_TOKEN: 'mock-session',
+                ANTIGRAVITY_SERVER_URL: 'http://localhost:12349', ANTIGRAVITY_CONVERSATION_ID: 'mock-chat',
+                ANTIGRAVITY_STANDALONE_PAIRING_FILE: '/mock/pairing', AGY_BROWSER_ACTIVE_PORT_FILE: '/mock/cdp',
+            });
+            const calls: Array<{ file: string; env?: NodeJS.ProcessEnv }> = [];
+            const result = await runAgyUsageOnce({
+                platform, explicitBinaryPath: binary, env: parent, existsSync: () => true,
+                execFileImpl: (file, _args, opts, cb) => {
+                    calls.push({ file, env: opts.env });
+                    cb(null, JSON.stringify(SAMPLE_AGY_USAGE_JSON), '');
+                },
+            });
+            expect(result.status).toBe('ok');
+            expect(calls).toEqual([{ file: /\.(cmd|bat)$/.test(binary) ? keep.ComSpec : binary, env: keep }]);
+            expect(calls[0].env).not.toBe(parent);
+        });
+
+        it('supplies an explicit empty environment when only host credentials are provided', async () => {
+            let childEnv: NodeJS.ProcessEnv | undefined;
+            const runner = createAgyUsageCliRunner({
+                platform: 'linux', explicitBinaryPath: '/mock/agy', existsSync: () => true,
+                env: { ANTIGRAVITY_CSRF_TOKEN: 'mock-csrf', ANTIGRAVITY_LS_ADDRESS: 'localhost:12345' },
+                execFileImpl: (_file, _args, opts, cb) => {
+                    childEnv = opts.env;
+                    cb(null, JSON.stringify(SAMPLE_AGY_USAGE_JSON), '');
+                },
+            });
+            expect((await runner.run({ trigger: 'manual' })).status).toBe('ok');
+            // An undefined env would cause execFile to inherit process.env again.
+            expect(childEnv).toEqual({});
+        });
+
         it('invokes POSIX/.exe directly via execFile and wraps validated Windows .cmd via ComSpec /d /s /c', async () => {
             const calls: Array<{ file: string; args: readonly string[]; verbatim?: boolean }> = [];
             const mockExec: AgyExecFileLike = (file, args, opts, cb) => {

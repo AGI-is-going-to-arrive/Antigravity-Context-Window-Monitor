@@ -312,8 +312,15 @@ cp.execFileSync = function(file, args, ...rest) {
     return deny();
 };
 for (const method of ['execFile','exec','execSync','spawn','spawnSync','fork']) cp[method] = deny;
-require('node:net').Socket.prototype.connect = deny;
-require('node:tls').connect = deny;
+const denyConnection = (...args) => {
+    const options = args.flat()[0];
+    if (process.env.ACM_DIST_LS_MARKER && Number(options?.port ?? options) === 19998) {
+        require('node:fs').writeFileSync(process.env.ACM_DIST_LS_MARKER, 'attempted');
+    }
+    return deny();
+};
+require('node:net').Socket.prototype.connect = denyConnection;
+require('node:tls').connect = denyConnection;
 globalThis.fetch = async () => deny();
 require('node:module').syncBuiltinESMExports();\n`, { flag: 'wx', mode: 0o600 });
     return preload;
@@ -437,7 +444,7 @@ export async function verifyPositiveSdkRoutes(pages, apis) {
             sdkSessionToken: exchanged.result.sessionToken,
             windowId: exchanged.result.boundWindowId,
         });
-        assert.equal(snapRes.status, 200);
+        assert.equal(snapRes.status, 200, `SDK snapshot failed on ${route} (HTTP ${snapRes.status})`);
         assert.equal(snapRes.headers['Cache-Control'], 'no-store');
         const snapBody = JSON.parse(snapRes.body);
         assert.equal(snapBody.unchanged, false);
@@ -449,7 +456,7 @@ export async function verifyPositiveSdkRoutes(pages, apis) {
             windowId: exchanged.result.boundWindowId,
             ifNoneMatch: snapBody.hash,
         });
-        assert.equal(cachedSnap.status, 200);
+        assert.equal(cachedSnap.status, 200, `SDK conditional snapshot failed on ${route} (HTTP ${cachedSnap.status})`);
         assert.deepEqual(JSON.parse(cachedSnap.body), { unchanged: true, hash: snapBody.hash });
 
         // Authenticated per-panel POST /api/action -> 200
@@ -458,7 +465,7 @@ export async function verifyPositiveSdkRoutes(pages, apis) {
             windowId: exchanged.result.boundWindowId,
             command: 'refresh',
         });
-        assert.equal(actionRes.status, 200);
+        assert.equal(actionRes.status, 200, `SDK refresh failed on ${route} (HTTP ${actionRes.status})`);
         assert.equal(JSON.parse(actionRes.body).ok, true);
     }
 
@@ -1025,6 +1032,7 @@ export class SidecarApp {
                 const standHome = join(tempRoot, `home-standalone-${label.replace('.', '')}`);
                 mkdirSync(standHome, { recursive: true });
                 const pairingFile = join(standHome, 'pairing.json');
+                const lsMarker = join(standHome, 'unexpected-ls');
                 const child = spawn(
                     lane.binary,
                     [...lane.args, mainMjs, '--standalone-port=0', '--print-url', `--pairing-file=${pairingFile}`],
@@ -1034,6 +1042,11 @@ export class SidecarApp {
                             ...lane.env,
                             HOME: standHome,
                             USERPROFILE: standHome,
+                            // Explicit standalone mode must win even with a complete, synthetic SDK environment.
+                            ANTIGRAVITY_SIDECAR_WEB_PORT: '19999',
+                            ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:19998',
+                            ANTIGRAVITY_CSRF_TOKEN: 'dist-test-csrf-token',
+                            ACM_DIST_LS_MARKER: lsMarker,
                             ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: join(standHome, 'state-v1.json'),
                             ANTIGRAVITY_CLI_DATA_DIR: join(standHome, 'empty-cli'),
                         }),
@@ -1159,6 +1172,7 @@ export class SidecarApp {
                     try { child.kill('SIGTERM'); } catch { /* ignore */ }
                     await waitForChildExit(child, 5_000);
                 }
+                assert.equal(existsSync(lsMarker), false, `${label} standalone attempted to contact the host language server`);
             }
         });
 

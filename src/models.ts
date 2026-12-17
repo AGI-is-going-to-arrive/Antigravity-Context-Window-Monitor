@@ -591,19 +591,34 @@ export function getModelShortId(modelId: string): string {
 // Cache successful and missing lookups for one catalog revision. Unknown telemetry
 // must not make a long-lived sidecar retain arbitrarily many (or large) strings.
 let catalogRevision = 0;
+const MAX_LOOKUP_ENTRIES = 256;
+const MAX_LOOKUP_NAME_LENGTH = 256;
 
-export function memoizeCatalogLookup<T>(lookup: (name: string) => T): (name: string) => T {
+export function memoizeCatalogLookup<T>(
+    lookup: (name: string) => T,
+    scope: 'catalog' | 'batch' = 'catalog',
+): (name: string) => T {
     const results = new Map<string, T>();
     let revision = catalogRevision;
+    let batchChars = 0;
     return name => {
-        if (name.length > 256) { return lookup(name); }
         if (revision !== catalogRevision) {
             results.clear();
+            batchChars = 0;
             revision = catalogRevision;
         }
+        if (scope === 'catalog' && name.length > MAX_LOOKUP_NAME_LENGTH) { return lookup(name); }
         if (results.has(name)) { return results.get(name)!; }
         const result = lookup(name);
-        if (results.size >= 256) { results.clear(); }
+        if (scope === 'batch') {
+            // A short-lived projection can reuse long labels within the same total
+            // key budget. Keep its early hits when a long tail of unique names arrives.
+            if (results.size >= MAX_LOOKUP_ENTRIES
+                || batchChars + name.length > MAX_LOOKUP_ENTRIES * MAX_LOOKUP_NAME_LENGTH) { return result; }
+            batchChars += name.length;
+        } else if (results.size >= MAX_LOOKUP_ENTRIES) {
+            results.clear();
+        }
         results.set(name, result);
         return result;
     };
@@ -1223,10 +1238,10 @@ function getImageGenerationSpec(identity: string): ModelSpec | undefined {
         && (item.modelId === clean || item.displayName === clean));
 }
 
-export function isImageGenerationModel(identity: string): boolean {
+export const isImageGenerationModel = memoizeCatalogLookup((identity: string): boolean => {
     if (getImageGenerationSpec(identity)) { return true; }
     return resolveKnownExternalImageSlug(identity) !== null;
-}
+});
 
 /** Call with [] when the authenticated account/backend changes. */
 export function setAvailableImageModelIds(ids: readonly string[]): void {

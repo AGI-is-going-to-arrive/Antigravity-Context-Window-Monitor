@@ -393,6 +393,8 @@ export interface LSInfo {
     surface?: LSSurface;
     /** How this LS endpoint was discovered (populated by options-based discovery & discoverFromEnv). */
     source?: LSDiscoverySource;
+    /** Original IDE hint port, including when the selected transport is paired HTTPS. */
+    hintPort?: number;
 }
 
 /** Alias preserving camelCase naming for consumers expecting `LsInfo`. */
@@ -402,6 +404,8 @@ export type LsInfo = LSInfo;
 export interface LSConnectionHint {
     port: number;
     csrfToken: string;
+    /** Host-selected address when the IDE exports only a token. */
+    serverUrl?: string;
 }
 
 /** Options object for unified Antigravity App + IDE discovery. */
@@ -1254,6 +1258,75 @@ function inferEnvSurface(env: NodeJS.ProcessEnv): LSSurface {
         return 'ide';
     }
     return 'app';
+}
+
+/**
+ * Production discovery never searches process arguments, socket lists, WSL
+ * profiles or daemon directories for an identity. A forwarded WSL loopback
+ * works like any other host-provided address.
+ */
+export async function discoverHostLanguageServer(
+    surface: 'app' | 'ide',
+    options: DiscoverLanguageServerOptions,
+): Promise<LSInfo | null> {
+    const { signal, log, env = process.env } = options;
+    if (signal?.aborted) { return null; }
+    const app = surface === 'app';
+    if (app && inferEnvSurface(env) !== 'app') { return null; }
+    const address = parseLsAddressEnv(app ? env.ANTIGRAVITY_LS_ADDRESS : options.hint?.serverUrl);
+    if (!app && options.hint?.serverUrl && address?.port !== options.hint.port) { return null; }
+    const port = app ? address?.port : options.hint?.port;
+    const token = app ? env.ANTIGRAVITY_CSRF_TOKEN?.trim() : options.hint?.csrfToken;
+    if (!port || !validPortNumber(port) || !token || !/^[!-~]+$/.test(token)) { return null; }
+
+    // A Sidecar can have its own subclient token. A different daemon token
+    // never replaces it and cannot authorize a second port.
+    const dir = options.daemonDir ?? join(env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+        || join(homedir(), '.gemini', 'antigravity'), 'daemon');
+    const record = readHubDiscoveryFile(port, dir);
+    const paired = record && record.csrfToken === token
+        && (record.httpPort === port || record.httpsPort === port) ? record : null;
+    if (!app && record && !paired) { return null; }
+
+    const hosts = address?.ipv6Only ? ['::1'] : address && !address.allowIpv6Fallback
+        ? ['127.0.0.1'] : ['127.0.0.1', '::1'];
+    const tls = address?.useTls ?? (paired?.httpsPort === port ? true : undefined);
+    const targets = [{ port, useTls: tls ?? false }];
+    if (tls === undefined) { targets.push({ port, useTls: true }); }
+    if (paired?.httpPort === port && paired.httpsPort && paired.httpsPort !== port) {
+        targets.push({ port: paired.httpsPort, useTls: true });
+    }
+
+    for (const target of targets) {
+        if (target.port !== port) {
+            // A recycled TLS port may now belong to another hub.
+            const owner = readHubDiscoveryFile(target.port, dir);
+            if (owner && (owner.csrfToken !== token || owner.httpsPort !== target.port
+                || (owner.pid && paired?.pid && owner.pid !== paired.pid))) { return null; }
+        }
+        for (const hostname of hosts) {
+            if (signal?.aborted) { return null; }
+            // A restricted runtime can throw synchronously from request()/connect()
+            // before the socket error handler exists. Never forward that error or retry.
+            const probe = await probePortWithDetail(target.port, token, target.useTls, signal, hostname)
+                .catch(() => null);
+            if (!probe || signal?.aborted) { return null; }
+            if (probe.ok) {
+                return {
+                    ...target, pid: paired?.pid ?? 0, csrfToken: token, surface,
+                    ...(hostname === '::1' ? { hostname } : {}),
+                    ...(app ? { source: 'env' } : { source: 'hint', hintPort: port }),
+                };
+            }
+            // Only try the other loopback family on refusal. An HTTP response
+            // (especially 401/403) is final, even with a paired TLS listener.
+            if (probe.connectionRefused) { continue; }
+            if (probe.protocolMismatch) { break; }
+            log?.('Host-provided backend probe failed; no alternate identity will be used');
+            return null;
+        }
+    }
+    return null;
 }
 
 /**
@@ -2122,6 +2195,7 @@ type SingleProbeResult =
 interface PortProbeDetail {
     ok: boolean;
     connectionRefused: boolean;
+    protocolMismatch?: boolean;
     summary: string;
 }
 
@@ -2251,10 +2325,10 @@ async function probeEndpoint(
                 connectionRefused: code === 'ECONNREFUSED',
             });
         });
-        req.on('timeout', () => { req.destroy(); settle({ kind: 'fail', reason: 'timeout' }); });
+        req.on('timeout', () => { settle({ kind: 'fail', reason: 'timeout' }); req.destroy(); });
 
         if (signal) {
-            onAbort = () => { req.destroy(); settle({ kind: 'fail', reason: 'aborted' }); };
+            onAbort = () => { settle({ kind: 'fail', reason: 'aborted' }); req.destroy(); };
             signal.addEventListener('abort', onAbort, { once: true });
             if (signal.aborted) { onAbort(); return; }
         }
@@ -2290,7 +2364,11 @@ async function probePortWithDetail(
             continue;
         }
         attempts.push(`${endpoint}:${res.reason}`);
-        return { ok: false, connectionRefused: !!res.connectionRefused, summary: attempts.join(' → ') };
+        return {
+            ok: false, connectionRefused: !!res.connectionRefused,
+            protocolMismatch: res.reason === 'ECONNRESET' || res.reason === 'HPE_INVALID_CONSTANT',
+            summary: attempts.join(' → '),
+        };
     }
     return { ok: false, connectionRefused: false, summary: attempts.join(' → ') };
 }
