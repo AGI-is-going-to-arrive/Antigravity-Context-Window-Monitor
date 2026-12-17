@@ -545,14 +545,22 @@ export interface MicroCostThresholdInfo {
     greaterThanNegativeLabel: string;
 }
 
+// Only preset precision affects grouping. Keep amounts, FX rates and symbols live.
+const groupedFormatters = new Map<number, Intl.NumberFormat>();
+
 function formatNumberWithGrouping(absValue: number, decimals: number): string {
     if (decimals <= 0) {
         return Math.round(absValue).toLocaleString('en-US');
     }
-    return absValue.toLocaleString('en-US', {
-        minimumFractionDigits: decimals,
-        maximumFractionDigits: decimals,
-    });
+    let formatter = groupedFormatters.get(decimals);
+    if (!formatter) {
+        formatter = new Intl.NumberFormat('en-US', {
+            minimumFractionDigits: decimals,
+            maximumFractionDigits: decimals,
+        });
+        groupedFormatters.set(decimals, formatter);
+    }
+    return formatter.format(absValue);
 }
 
 function trimTrailingDecimalZeros(fixed: string, minDecimals = 0): string {

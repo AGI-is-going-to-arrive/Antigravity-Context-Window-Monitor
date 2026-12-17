@@ -1041,10 +1041,14 @@ export class GMTracker {
         const dayStartMs = dateKeyToStartOfDayMs(todayKey);
 
         for (const [, conv] of this._cache) {
-            const convSuffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
+            // Only aggregate calls from the current cycle (after baseline)
+            const baseline = this._callBaselines.get(conv.cascadeId) || 0;
+            const sliced = baseline > 0 ? conv.calls.slice(baseline) : conv.calls;
+            // Earlier calls cannot affect the suffix minimum for any retained call.
+            const convSuffixMinMs = computeSuffixMinValidTimestamps(sliced);
             const suffixMinByCall = new Map<GMCallEntry, number>();
-            for (let ci = 0; ci < conv.calls.length; ci++) {
-                suffixMinByCall.set(conv.calls[ci], convSuffixMinMs[ci]);
+            for (let ci = 0; ci < sliced.length; ci++) {
+                suffixMinByCall.set(sliced[ci], convSuffixMinMs[ci]);
             }
             const isCallEligibleForToday = (c: GMCallEntry): boolean => {
                 if (dayStartMs <= 0) { return true; }
@@ -1058,10 +1062,6 @@ export class GMTracker {
                 }
                 return true;
             };
-
-            // Only aggregate calls from the current cycle (after baseline)
-            const baseline = this._callBaselines.get(conv.cascadeId) || 0;
-            const sliced = baseline > 0 ? conv.calls.slice(baseline) : conv.calls;
 
             // Filter out calls already archived by per-pool resets
             // skipArchivalFilter: used by getArchivalSummary() for midnight archival
@@ -1136,9 +1136,9 @@ export class GMTracker {
             // Uses `todayFilteredSliced` (post-baseline, pre-archival, today-only) so tool counts represent today's rank.
             const countedToolSteps = new Set<number>();
             const convToolCounts: Record<string, number> = {};
-            const todayFilteredSliced = dayStartMs > 0
-                ? sliced.filter(isCallEligibleForToday)
-                : sliced;
+            const todayFilteredSliced = activeCalls === sliced
+                ? todayFilteredCalls
+                : (dayStartMs > 0 ? sliced.filter(isCallEligibleForToday) : sliced);
             for (const c of todayFilteredSliced) {
                 const callTime = c.createdAt || '';
                 for (const stepIdx of c.stepIndices) {
@@ -1767,9 +1767,8 @@ export class GMTracker {
             }
 
             const delta = effectiveEnd - start;
-            if (delta > 0) {
-                debug.push(`${id.substring(0, 8)}: bl=${baseline} pos=${lastRecorded} len=${conv.calls.length} → +${delta}`);
-            }
+            if (delta <= 0) { continue; }
+            debug.push(`${id.substring(0, 8)}: bl=${baseline} pos=${lastRecorded} len=${conv.calls.length} → +${delta}`);
 
             const execOrdinalByIdx = new Int32Array(effectiveEnd);
             if (effectiveEnd > 0) {

@@ -3345,7 +3345,7 @@ function getIdeKnownAccountCount(): number {
         billingDaysMap,
         durableGlobalBucket: durableState?.globalBucket() ?? null,
         dailyLedger: typeof dailyLedger !== 'undefined' ? dailyLedger : null,
-        estimatorState: quotaCapCoordinator.estimator.serialize(),
+        estimatorSeriesKeys: quotaCapCoordinator.estimator.getKnownSeriesKeys(),
     });
 }
 

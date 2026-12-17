@@ -562,49 +562,24 @@ export function observeQuotaCapFromTelemetry(params: {
         if (!pool) { continue; }
         const poolCalls = collectGroupPoolCalls(group, pool, callsByPool);
 
-        const fiveHourFrac = group.fiveHourQuota
-            ? group.fiveHourQuota.remainingFraction
-            : group.minimum;
-        const fiveHourResetTime = group.fiveHourQuota
-            ? group.fiveHourQuota.resetTime
-            : group.resetTime;
-        const fiveHourResetEpoch = group.fiveHourQuota
-            ? group.fiveHourQuota.resetAt
-            : (group.resetTime ? (Date.parse(group.resetTime) || null) : null);
-
-        if (typeof fiveHourFrac === 'number' && Number.isFinite(fiveHourFrac) && fiveHourFrac >= 0 && fiveHourFrac <= 1) {
-            const existing5h = params.estimator.getActiveCycle({ account, pool, window: '5h' });
-            const calls5h = filterProvenCallsForCycle(poolCalls, existing5h?.startedAtMs);
-            params.estimator.observe({
-                account,
-                pool,
-                window: '5h',
-                remainingFraction: fiveHourFrac,
-                resetTime: fiveHourResetTime,
-                resetEpoch: fiveHourResetEpoch,
+        const fiveHour = group.fiveHourQuota ?? {
+            remainingFraction: group.minimum,
+            resetTime: group.resetTime,
+            resetAt: group.resetTime ? Date.parse(group.resetTime) || null : null,
+        };
+        for (const window of ['5h', '7d'] as const) {
+            const reading = window === '5h' ? fiveHour : group.weeklyQuota;
+            if (!reading) { continue; }
+            const { remainingFraction, resetTime, resetAt } = reading;
+            if (typeof remainingFraction !== 'number' || !Number.isFinite(remainingFraction)
+                || remainingFraction < 0 || remainingFraction > 1) { continue; }
+            const start = params.estimator.getActiveCycleStart({ account, pool, window });
+            params.estimator.recordObservation({
+                account, pool, window, remainingFraction, resetTime, resetEpoch: resetAt,
                 observedAtMs: nowMs,
-                calls: calls5h,
+                calls: filterProvenCallsForCycle(poolCalls, start),
             });
             observedAny = true;
-        }
-
-        if (group.weeklyQuota) {
-            const weeklyFrac = group.weeklyQuota.remainingFraction;
-            if (typeof weeklyFrac === 'number' && Number.isFinite(weeklyFrac) && weeklyFrac >= 0 && weeklyFrac <= 1) {
-                const existing7d = params.estimator.getActiveCycle({ account, pool, window: '7d' });
-                const calls7d = filterProvenCallsForCycle(poolCalls, existing7d?.startedAtMs);
-                params.estimator.observe({
-                    account,
-                    pool,
-                    window: '7d',
-                    remainingFraction: weeklyFrac,
-                    resetTime: group.weeklyQuota.resetTime,
-                    resetEpoch: group.weeklyQuota.resetAt,
-                    observedAtMs: nowMs,
-                    calls: calls7d,
-                });
-                observedAny = true;
-            }
         }
     }
     return observedAny;
@@ -617,13 +592,7 @@ function buildMaterialStateSignature(state: QuotaCapPersistedState): string {
         void _ignoredObs;
         activeWithoutVolatileObs[k] = materialFields;
     }
-    return JSON.stringify({
-        version: state.version,
-        activeCycles: activeWithoutVolatileObs,
-        settledCycles: state.settledCycles,
-        pinnedBaselines: state.pinnedBaselines,
-        ...(state.unpinnedTombstones ? { unpinnedTombstones: state.unpinnedTombstones } : {}),
-    });
+    return JSON.stringify({ ...state, activeCycles: activeWithoutVolatileObs });
 }
 
 /**
@@ -633,8 +602,7 @@ function buildMaterialStateSignature(state: QuotaCapPersistedState): string {
 export class QuotaCapStateCoordinator {
     readonly estimator: QuotaCapEstimator;
     private lastSyncedState: QuotaCapPersistedState;
-    private lastSyncedJson: string;
-    private lastMaterialSignature: string;
+    private lastCheckedRevision: number;
     private mutationQueue: Promise<unknown> = Promise.resolve();
     private lastPinSnapshot: {
         seriesKey: string;
@@ -646,8 +614,13 @@ export class QuotaCapStateCoordinator {
         const initial = durableState ? durableState.getQuotaCapState() : undefined;
         this.estimator = QuotaCapEstimator.deserialize(initial);
         this.lastSyncedState = this.estimator.serialize();
-        this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
-        this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
+        this.lastCheckedRevision = this.estimator.revision;
+    }
+
+    private restoreSyncedState(merged: QuotaCapPersistedState): void {
+        this.estimator.restore(merged);
+        this.lastSyncedState = this.estimator.serialize();
+        this.lastCheckedRevision = this.estimator.revision;
     }
 
     /** Reconcile in-memory estimator after `durableState.reloadIfChanged()` returns `true`. */
@@ -657,45 +630,35 @@ export class QuotaCapStateCoordinator {
         const merged = mergeQuotaCapState3Way(this.lastSyncedState, localState, diskState);
         const mergedJson = JSON.stringify(merged);
         const prevLocalJson = JSON.stringify(localState);
-        this.estimator.restore(merged);
-        this.lastSyncedState = this.estimator.serialize();
-        this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
-        this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
+        this.restoreSyncedState(merged);
         return mergedJson !== prevLocalJson;
     }
 
     /** Persist `estimator.serialize()` to `durableState` when materially dirty or 30m liveness heartbeat is due (non-blocking). */
-    persistIfDirty(durableState?: DurableState | null): boolean {
+    persistIfDirty(durableState?: Pick<DurableState, 'updateQuotaCapState'> | null): boolean {
+        if (this.lastCheckedRevision === this.estimator.revision) { return false; }
         let current = this.estimator.serialize();
-        let currentJson = JSON.stringify(current);
-        if (currentJson === this.lastSyncedJson) {
-            return false;
-        }
-        const currentMaterial = buildMaterialStateSignature(current);
         const heartbeatAdvanced = Object.entries(current.activeCycles || {}).some(([k, cyc]) => {
             const prevSyncedObs = this.lastSyncedState.activeCycles?.[k]?.lastObservedAtMs ?? 0;
             return (cyc.lastObservedAtMs - prevSyncedObs) >= LIVENESS_HEARTBEAT_INTERVAL_MS;
         });
-        if (currentMaterial === this.lastMaterialSignature && !heartbeatAdvanced) {
-            return false;
-        }
+        // A revision can include changes that cancel out. Retain the exact
+        // material comparison, without holding two full JSON strings between polls.
+        const changed = heartbeatAdvanced
+            || buildMaterialStateSignature(current) !== buildMaterialStateSignature(this.lastSyncedState);
         // Staggered 5h / 7d windows should share one checkpoint. Include only
         // timestamps actually observed, never advance an absent pool's clock.
         if (heartbeatAdvanced && this.estimator.flushRuntimeLiveness()) {
             current = this.estimator.serialize();
-            currentJson = JSON.stringify(current);
         }
+        const revision = this.estimator.revision;
+        this.lastCheckedRevision = revision;
+        if (!changed) { return false; }
         this.lastSyncedState = current;
-        this.lastSyncedJson = currentJson;
-        this.lastMaterialSignature = currentMaterial;
         if (durableState) {
             void durableState.updateQuotaCapState(current).then((merged) => {
-                const afterWriteLocal = this.estimator.serialize();
-                if (JSON.stringify(afterWriteLocal) === currentJson) {
-                    this.estimator.restore(merged);
-                    this.lastSyncedState = this.estimator.serialize();
-                    this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
-                    this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
+                if (this.estimator.revision === revision || JSON.stringify(this.estimator.serialize()) === JSON.stringify(current)) {
+                    this.restoreSyncedState(merged);
                 }
             }).catch(() => {});
         }
@@ -706,13 +669,11 @@ export class QuotaCapStateCoordinator {
     checkpointForShutdown(durableState?: DurableState | null): boolean {
         this.estimator.flushRuntimeLiveness();
         const current = this.estimator.serialize();
-        const currentJson = JSON.stringify(current);
-        if (currentJson === this.lastSyncedJson) {
+        if (JSON.stringify(current) === JSON.stringify(this.lastSyncedState)) {
             return false;
         }
         this.lastSyncedState = current;
-        this.lastSyncedJson = currentJson;
-        this.lastMaterialSignature = buildMaterialStateSignature(current);
+        this.lastCheckedRevision = this.estimator.revision;
         if (durableState) {
             void durableState.updateQuotaCapState(current).catch(() => {});
         }
@@ -756,10 +717,7 @@ export class QuotaCapStateCoordinator {
             const effectiveReceipt = settledUpdate?.receipt.committed ? settledUpdate.receipt : flushReceipt;
             if (effectiveReceipt.committed) {
                 const merged = settledUpdate ? settledUpdate.state : durableState.getQuotaCapState();
-                this.estimator.restore(merged);
-                this.lastSyncedState = this.estimator.serialize();
-                this.lastSyncedJson = JSON.stringify(this.lastSyncedState);
-                this.lastMaterialSignature = buildMaterialStateSignature(this.lastSyncedState);
+                this.restoreSyncedState(merged);
             } else {
                 const liveMergedBase = durableState.getQuotaCapState();
                 if (effectiveRollback) {
@@ -1020,6 +978,7 @@ export function countDistinctKnownAccounts(params: {
     durableGlobalBucket?: { get<T>(key: string, defaultValue: T): T } | null;
     dailyLedger?: DailyLedger | null;
     estimatorState?: QuotaCapPersistedState | null;
+    estimatorSeriesKeys?: Iterable<string>;
 }): number {
     const known = new Set<string>();
     const add = (raw?: string | null) => {
@@ -1051,17 +1010,20 @@ export function countDistinctKnownAccounts(params: {
         for (const b of params.dailyLedger.getTodayActive()) { add(b.accountEmail); }
         for (const s of params.dailyLedger.getSettledEntries()) { add(s.accountEmail); }
     }
+    const addSeries = (keys: Iterable<string>) => {
+        for (const seriesKey of keys) {
+            const pipe = seriesKey.indexOf('|');
+            if (pipe > 0) { add(seriesKey.slice(0, pipe)); }
+        }
+    };
+    if (params.estimatorSeriesKeys) { addSeries(params.estimatorSeriesKeys); }
     if (params.estimatorState) {
         for (const record of [
             params.estimatorState.activeCycles,
             params.estimatorState.settledCycles,
             params.estimatorState.pinnedBaselines,
         ]) {
-            if (!record) { continue; }
-            for (const seriesKey of Object.keys(record)) {
-                const pipe = seriesKey.indexOf('|');
-                if (pipe > 0) { add(seriesKey.slice(0, pipe)); }
-            }
+            if (record) { addSeries(Object.keys(record)); }
         }
     }
     return known.size;

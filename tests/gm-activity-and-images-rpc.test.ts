@@ -104,6 +104,30 @@ describe('[gm-timestamps]', () => {
             expect(findPricingForDate(enriched.model, {}, enriched.createdAt)?.input).toBe(2);
         });
 
+        it('bounds undated calls after the cycle baseline and preserves rewind detection on idle polls', () => {
+            vi.useFakeTimers();
+            vi.setSystemTime(new Date(2026, 10, 10, 12));
+            const tracker = new GMTracker();
+            const old = new Date(2026, 10, 1, 12).toISOString();
+            const current = new Date().toISOString();
+            const row = conversation(parseGMEntry(rawCall(old, 'baseline')));
+            row.calls.push(parseGMEntry(rawCall('', 'bounded')), parseGMEntry(rawCall(old, 'prior')),
+                parseGMEntry(rawCall(current, 'recent')));
+            row.hydrated = true;
+            cacheOf(tracker).set(row.cascadeId, row);
+            const internal = tracker as unknown as { _callBaselines: Map<string, number> };
+            internal._callBaselines.set(row.cascadeId, 1);
+            const summary = tracker.getArchivalSummary()!;
+            expect(summary.totalCalls).toBe(1);
+            expect(summary.conversations[0].calls.map(c => c.executionId)).toEqual(['bounded', 'prior', 'recent']);
+            const entries = tracker.getNewCallsSinceLastRecord().entries;
+            expect(entries.map(e => e.call.executionId)).toEqual(['recent']);
+            tracker.markLedgerEntriesRecorded(entries);
+            expect(tracker.getNewCallsSinceLastRecord().entries).toEqual([]);
+            row.calls.pop();
+            expect(tracker.getNewCallsSinceLastRecord().revertedCascadeIds).toEqual([row.cascadeId]);
+        });
+
         it('keeps a valid original GM timestamp and accepts a valid planner creation time', () => {
             const call = parseGMEntry(rawCall('2026-10-31T01:00:00.000Z'));
             expect(applyTrajectoryModelHints([call], [planner()])[0]).toBe(call);

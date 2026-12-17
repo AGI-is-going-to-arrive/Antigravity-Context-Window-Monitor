@@ -205,6 +205,22 @@ describe('ZIP compression shared by App and VSIX', () => {
         expect(recompressZipBufferLevel9(zip)).toBeNull();
     });
 
+    it('round-trips a static table and script on either side of a block boundary', async () => {
+        const { buildZipBuffer } = await packager;
+        const fixture = makeBundleFixture();
+        const marker = Buffer.from('","base64");');
+        for (const offset of [-2, -1, 0, 1, 2]) {
+            const data = Buffer.concat([
+                fixture.subarray(0, 65536 + offset), marker, fixture.subarray(41000),
+            ]);
+            // Keep one table marker at the desired position.
+            data[fixture.indexOf(marker)] = 65;
+            const zip = buildZipBuffer([{ name: 'sidecar-bundle.js', data }]);
+            expect(firstEntry(zip).equals(data)).toBe(true);
+            expect(zip.readUInt32LE(18)).toBeLessThanOrEqual(deflateRawSync(data, { level: 9 }).length);
+        }
+    });
+
     it('round-trips tiny, repetitive and partial final blocks without growing entries', async () => {
         const { buildZipBuffer } = await packager;
         const body = makeBundleFixture().subarray(41000);
