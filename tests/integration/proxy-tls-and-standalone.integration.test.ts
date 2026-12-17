@@ -369,7 +369,7 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
     it('SEC-02: never prints long-lived bearer/API credentials to stdout or stderr and enforces live HTTP one-time pairing from private 0600 --pairing-file', async () => {
         const launchOnce = async (
             extraArgs: string[],
-            onRunning?: (ctx: { url: string; pairingPath: string | null; pairingPayload?: Record<string, unknown> }) => Promise<void>,
+            onRunning?: (ctx: { url: string; statePath: string; pairingPath: string | null; pairingPayload?: Record<string, unknown> }) => Promise<void>,
         ): Promise<{ url: string; stdout: string; stderr: string; pairingPayload?: Record<string, unknown>; pairingMode?: number }> => {
             const statePath = path.join(tempRoot, `state-${Math.random().toString(16).slice(2)}.json`);
             const pairingArg = extraArgs.find((a) => a.startsWith('--pairing-file='));
@@ -423,7 +423,7 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
                     pairingMode = fs.statSync(pairingPath).mode & 0o777;
                 }
                 if (onRunning) {
-                    await onRunning({ url, pairingPath, pairingPayload });
+                    await onRunning({ url, statePath, pairingPath, pairingPayload });
                 }
                 return { url, stdout, stderr, pairingPayload, pairingMode };
             } finally {
@@ -470,7 +470,7 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
         // 3. Private one-time --pairing-file contract + LIVE HTTP pairing & burn enforcement
         const pairing1Path = path.join(tempRoot, 'pair-1.json');
         const pairing2Path = path.join(tempRoot, 'pair-2.json');
-        const paired1 = await launchOnce(['--print-url', `--pairing-file=${pairing1Path}`], async ({ url, pairingPath, pairingPayload }) => {
+        const paired1 = await launchOnce(['--print-url', `--pairing-file=${pairing1Path}`], async ({ url, statePath, pairingPath, pairingPayload }) => {
             const code = String(pairingPayload?.pairingCode || '');
             expect(code).toMatch(/^[a-f0-9]{64}$/);
 
@@ -505,9 +505,10 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
             });
             expect(replayRes.status).toBe(401);
 
-            // The first authenticated snapshot wakes the poller. Wait for its
-            // first result before capturing the ETag for the unchanged snapshot.
-            // Allow two 5s poll intervals under load and request only the metadata while waiting.
+            // The first authenticated read wakes the poller. Its first result can
+            // precede startup publication, which independently advances stateRevision.
+            // Wait for the fresh fixture's state file and writer lock release before
+            // taking the validator. Never retry the conditional request itself.
             await vi.waitFor(async () => {
                 const warm = await fetch(`${url}/api/snapshot?includeTabs=0`, {
                     headers: { Authorization: `Bearer ${pairJson.sessionToken}` },
@@ -515,6 +516,8 @@ describe('Real-System Integration: Local HTTP CONNECT Proxy TLS & Standalone Liv
                 expect(warm.status).toBe(200);
                 const { snapshot } = await warm.json() as { snapshot: { meta: { pollCount: number } } };
                 expect(snapshot.meta.pollCount).toBeGreaterThan(0);
+                expect(fs.existsSync(statePath)).toBe(true);
+                expect(fs.existsSync(`${statePath}.lock`)).toBe(false);
             }, { timeout: 10_000, interval: 100 });
 
             const authSnap1 = await fetch(`${url}/api/snapshot`, {
