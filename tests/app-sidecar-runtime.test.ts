@@ -933,6 +933,11 @@ describe('[app-sidecar-runtime]', () => {
             });
             expect(refresh.status).toBe(200);
 
+            // Publish the poll and refresh writes before capturing the ETag. A delayed
+            // commit can advance stateRevision between reads even with a fixed clock.
+            const receipt = await provider.getDurableState().flush();
+            expect(receipt.committed, receipt.errorCode).toBe(true);
+
             // 2. GET /api/snapshot with view, lang, includeHtml & HTTP 304 ETag unchanged short-circuit (zero dual snapshot/data duplication)
             const snap1 = await httpRequest(handle.url, 'GET', '/api/snapshot?view=aux&lang=en&includeHtml=true', {
                 headers: { 'X-Monitor-Session': sessionToken },

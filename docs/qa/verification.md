@@ -105,7 +105,7 @@ Run the [replay tests](../../tests/gm-replay.test.ts) and [benchmark](../../scri
 ```sh
 npm test -- tests/gm-replay.test.ts tests/gm-replay-tables.test.ts tests/gm-replay-integrity.test.ts
 npm test -- tests/activity-v1185-preservation.test.ts tests/legacy-error-step-projection.test.ts tests/activity-storage-conflicts.test.ts
-npm test -- tests/pricing-recognition.test.ts tests/gm-cache-write-ttl.test.ts
+npm test -- tests/pricing-recognition.test.ts tests/gm-cache-write-ttl.test.ts tests/request-cache-write-splits.test.ts
 node --expose-gc scripts/benchmark-gm-replay.mjs
 ```
 
@@ -144,6 +144,10 @@ Check activation, four registered commands and panel reuse across seven tab dest
 | --- | --- |
 | macOS, Ubuntu / Linux | Use `antigravity-ide` on `PATH` or set `ACM_IDE_CLI` to the CLI executable path. / 使用 `PATH` 中的 `antigravity-ide`，也可用 `ACM_IDE_CLI` 指定 CLI 可执行文件路径。 |
 | Windows | Set `ACM_IDE_CLI` to the absolute path of the IDE’s `.exe`. / 必须将 `ACM_IDE_CLI` 设为 IDE 的 `.exe` 绝对路径。 |
+
+On Ubuntu 24.04, a fresh extraction of the official IDE may exit before the extension host starts. Check the editor's own sandbox diagnostics and preserve the vendor's file permissions. If user namespaces are restricted, follow [Ubuntu's per-application guidance](https://documentation.ubuntu.com/release-notes/24.04/) for the verified IDE executable. Keep Chromium sandboxing and system-wide restrictions enabled. A headless runner also needs a display such as Xvfb.
+
+在 Ubuntu 24.04 上，新解压的官方 IDE 可能在扩展宿主启动前退出。请检查编辑器自身的沙箱诊断信息，保留官方文件权限。若系统限制用户命名空间，请按 [Ubuntu 的单应用指引](https://documentation.ubuntu.com/release-notes/24.04/) 处理已核验的 IDE 可执行文件，保留 Chromium 沙箱和系统级限制。无桌面的测试机还需要 Xvfb 等显示环境。
 
 ### Legacy error migration · 旧版错误标记迁移
 
