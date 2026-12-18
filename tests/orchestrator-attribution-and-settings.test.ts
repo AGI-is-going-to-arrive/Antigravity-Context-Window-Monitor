@@ -1934,7 +1934,8 @@ describe('[webview-orchestrator-ui]', () => {
             );
             expect(html).toContain('class="orch-route-pill"');
             expect(html).toContain('data-cross-pool="true"');
-            expect(html).toContain('Claude Opus 5.5 (Medium)');
+            const medium = lang === 'zh' ? '中' : lang === 'both' ? 'Medium / 中' : 'Medium';
+            expect(html).toContain(`Claude Opus 5.5 (${medium})`);
             expect(html).toContain(lang === 'zh' ? 'Gemini 4 Hydrogen (超高)' : 'Gemini 4 Hydrogen (Extra High');
             expect(html).toContain('$0.45');
             expect(html).toContain('$1.25');
@@ -2100,20 +2101,22 @@ describe('[webview-orchestrator-ui]', () => {
             expect(extremeHtml).not.toContain('NaN');
         });
 
-        it.each(['en', 'zh', 'both'] as Language[])('renders the current About tab version, Extra High, and full Gemini 4 512K disclaimer in %s', async lang => {
+        it.each(['en', 'zh', 'both'] as Language[])('links the current About disclosure to session and catalog limits in %s', async lang => {
             await setLanguageToState(lang, memState);
             const html = buildAboutTabContent();
             expect(html).toContain(`<span class="about-version-pill">v${packageManifest.version}</span>`);
             expect(html).toContain('USD');
             expect(html).not.toMatch(/USD\s*\/\s*[A-Z]{3}|[\u00a5\uffe5]/);
             expect(html).toContain(`v${packageManifest.version}`);
-            expect(html).toContain('Extra High');
-            expect(html).toContain('512K');
-            expect(html).toContain('Gemini 4 Neon');
-            expect(html).toContain('Carbon');
-            expect(html).toContain('Argon');
-            expect(html).toContain('Hydrogen');
-            expect(html).toContain('Orchestrator Neon/Carbon/Argon');
+            expect(html).not.toMatch(/Gemini 4 Neon|512K|Orchestrator Neon\/Carbon\/Argon/);
+            if (lang !== 'zh') {
+                expect(html).toContain('Quotas → Model Info');
+                expect(html).toContain('The app decides when to summarize');
+            }
+            if (lang !== 'en') {
+                expect(html).toContain('「配额」中的「模型信息」');
+                expect(html).toContain('实际整理时机由应用决定');
+            }
             expect(html).not.toContain('v1.17.2');
             expect(html).not.toContain('令牌');
             if (lang === 'both') {

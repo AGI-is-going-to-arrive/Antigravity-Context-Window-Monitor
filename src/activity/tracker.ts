@@ -53,6 +53,12 @@ export interface ActivityTrackerConfig {
 const DEFAULT_MAX_RECENT_STEPS = 100;
 const DEFAULT_MAX_ARCHIVES = 20;
 
+function isErrorMarker(event: StepEvent): boolean {
+    const error = classifyStep('CORTEX_STEP_TYPE_ERROR_MESSAGE');
+    return event.source === 'step' && event.category === error.category
+        && event.icon === error.icon && event.detail === error.label && event.stepFingerprint === undefined;
+}
+
 function normalizeClampedInt(value: unknown, min: number, max: number, fallback: number): number {
     return typeof value === 'number' && Number.isFinite(value) && value > 0
         ? Math.min(Math.max(Math.round(value), min), max)
@@ -183,6 +189,12 @@ export class ActivityTracker {
     private _subAgentTokens = new Map<string, SubAgentTokenEntry>();
     private _checkpointHistory: CheckpointSnapshot[] = [];
     private _conversationBreakdown = new Map<string, ConversationBreakdown>();
+    // Legacy detail repair has its own read cursors. It must never rewind the accounting cursors.
+    private _checkpointRepair?: {
+        next: Map<string, number>;
+        replay: ActivityTracker;
+        missingSubAgents: boolean;
+    };
     private _globalToolStats = new Map<string, number>();
     // GM-sourced sub-agent supplements (runtime-only, rebuilt each injectGMData() call)
     // Covers GM calls OUTSIDE the Steps API ~500 step window → no double-count with CP-based data
@@ -350,9 +362,17 @@ export class ActivityTracker {
                 if (pending.size === 0) { this._pendingPlannerSteps.delete(id); }
             }
 
+            const repairStart = this._checkpointRepair?.next.get(id);
             if (currSteps <= entry.processedIndex && !statusChanged
                 && !pending?.size && !this._tailRefreshQueue.has(id)) {
                 entry.lastStatus = info.status;
+                // Live reads retain priority. Idle polls can recover older pages without
+                // altering the live retry window or reinserting archived timeline events.
+                if (repairStart !== undefined) {
+                    const page = await fetchActivitySteps(ls, id, currSteps, repairStart, { ...entry }, signal);
+                    signal?.throwIfAborted();
+                    if (page && this._repairCheckpointDetails(id, page, entry, entry.processedIndex)) { hasChanges = true; }
+                }
                 continue;
             }
 
@@ -386,6 +406,10 @@ export class ActivityTracker {
                 hasChanges = true;
             }
 
+            if (this._checkpointRepair && (repairStart === undefined || offset <= repairStart)
+                && this._repairCheckpointDetails(id, page, entry, previousProcessedIndex)) {
+                hasChanges = true;
+            }
             if (!warmingUp && this._refreshTimelineTail(steps, offset, id)) { hasChanges = true; }
             if (covered >= currSteps) {
                 entry.retryWindow = undefined;
@@ -398,6 +422,67 @@ export class ActivityTracker {
     }
 
     // ─── Step Processing ─────────────────────────────────────────────────
+
+    /** Reconstruct missing legacy details in isolation, never adding replay to live counters. */
+    private _repairCheckpointDetails(id: string, page: StepPage, entry: TrajectoryProgress, previous: number): boolean {
+        const repair = this._checkpointRepair;
+        if (!repair || !repair.next.size) { return false; }
+        const { next, replay } = repair;
+        const start = next.get(id) ?? previous;
+        const end = page.offset + page.steps.length;
+        if (end <= start) { return false; }
+
+        const checkpoints = page.steps.filter((step, index) => {
+            const absolute = page.offset + index;
+            if (absolute < start || !hasObservedStep(entry, absolute) || step.type !== 'CORTEX_STEP_TYPE_CHECKPOINT') {
+                return false;
+            }
+            // A baseline can span multiple archived periods in the same conversation.
+            const created = (step.metadata as { createdAt?: string } | undefined)?.createdAt;
+            return !this._archives.length || !created || Date.parse(created) >= Date.parse(this._sessionStartTime);
+        });
+        for (const step of checkpoints) {
+            replay._processStep(step, true, undefined, entry.dominantModel, id);
+        }
+        if (checkpoints.length) { replay._updateConversationBreakdown(id, checkpoints, entry.processedIndex); }
+        if (end < entry.processedIndex) {
+            next.set(id, end);
+            return false;
+        }
+        next.delete(id);
+
+        // A truncated, shifted or unavailable page is not proof of the saved observations.
+        if (replay._checkpointHistory.length !== this._totalCheckpoints) { return false; }
+        for (const [name, stats] of this._modelStats) {
+            if (!stats.checkpoints) { continue; }
+            const seen = replay._modelStats.get(name);
+            if (seen?.checkpoints !== stats.checkpoints || seen.inputTokens !== stats.inputTokens
+                || seen.outputTokens !== stats.outputTokens) { return false; }
+        }
+        if (this._checkpointHistory.length < this._totalCheckpoints) {
+            // Keep existing snapshots intact, including a live suffix received during repair.
+            let matched = 0;
+            const history = replay._checkpointHistory.map(point => {
+                const saved = this._checkpointHistory[matched];
+                if (!saved || saved.inputTokens !== point.inputTokens || saved.outputTokens !== point.outputTokens
+                    || (saved.timestamp && saved.timestamp !== point.timestamp)) { return point; }
+                matched++;
+                return saved;
+            });
+            if (matched === this._checkpointHistory.length) { this._checkpointHistory = history; }
+        }
+        for (const [cascade, recovered] of replay._conversationBreakdown) {
+            const current = this._conversationBreakdown.get(cascade);
+            if (!current) { this._conversationBreakdown.set(cascade, recovered); }
+            else {
+                current.inputTokens = Math.max(current.inputTokens, recovered.inputTokens);
+                current.outputTokens = Math.max(current.outputTokens, recovered.outputTokens);
+            }
+        }
+        if (repair.missingSubAgents) { this._subAgentTokens = replay._subAgentTokens; }
+        this._checkpointRepair = undefined;
+        return true;
+    }
 
     private _processStep(step: Record<string, unknown>, emitEvent = true, stepIndex?: number, contextModel?: string, cascadeId?: string): void {
         const type = (step.type as string) || '';
@@ -476,9 +561,12 @@ export class ActivityTracker {
                 const s = this._getOrCreateStats(model);
                 s.totalSteps++; s.errors++; touchFirstSeen(s);
             }
-            if (emitEvent) {
-                this._pushEvent({ timestamp, icon: cls.icon, category: 'system', model: model || 'unknown', detail: 'error', durationMs: 0, stepIndex, cascadeId, source: 'step', modelBasis: 'step' });
-            }
+            // Keep the historical replay identity on both warm-up and live delivery.
+            // The generic timeline builder skips system steps and would add a fingerprint.
+            this._pushEvent({
+                timestamp: observedAt, icon: cls.icon, category: cls.category, model: model || 'unknown',
+                detail: cls.label, durationMs: 0, stepIndex, cascadeId, source: 'step', modelBasis: 'step',
+            });
             return;
         }
 
@@ -669,7 +757,9 @@ export class ActivityTracker {
                 dedupeKey = `${event.cascadeId || ''}|${event.source || ''}|${buildLegacyStepEventIdentity(event)}`;
             }
             const existing = deduped.get(dedupeKey);
-            if (!existing) {
+            // Legacy replay matches a marker across window shifts, but its stored
+            // proof binds the index. Use the new observation intact when it moves.
+            if (!existing || (existing.stepIndex !== event.stepIndex && isErrorMarker(event))) {
                 deduped.set(dedupeKey, event);
                 continue;
             }
@@ -1083,7 +1173,7 @@ export class ActivityTracker {
         }
 
         // ── GM-only timeline replacement ──
-        // Remove ALL step-source and estimated-source events for conversations that have GM data.
+        // GM calls replace covered reasoning/tool events. They do not reproduce system error markers.
         // Keep step-source user events ONLY if no gm_user duplicate exists.
         // Build max GM step per conversation — step events BEYOND this are kept
         // because GM hasn't captured those calls yet (Steps API is faster than GM API).
@@ -1120,6 +1210,7 @@ export class ActivityTracker {
             if (ev.source === 'gm_virtual' || ev.source === 'gm_user') { return false; }
             // Remove ALL estimated events
             if (ev.source === 'estimated') { return false; }
+            if (isErrorMarker(ev)) { return true; }
             // Step-source user events: keep only if no GM duplicate
             // Use BOTH text matching AND stepIndex matching for robustness
             if (ev.source === 'step' && ev.category === 'user') {
@@ -1396,6 +1487,7 @@ export class ActivityTracker {
             this._gmModelBreakdown = null;
         }
         this._checkpointHistory = [];
+        this._checkpointRepair = undefined;
         this._conversationBreakdown.clear();
         this._globalToolStats.clear();
         if (opts.clearSampleDist) {
@@ -1422,7 +1514,8 @@ export class ActivityTracker {
         const fullSummary = this.getSummary();
         const archivedSteps = [...this._recentSteps];
 
-        const hasActivity = fullSummary.totalReasoning > 0 || fullSummary.totalToolCalls > 0;
+        const hasActivity = fullSummary.totalReasoning > 0 || fullSummary.totalToolCalls > 0 || fullSummary.totalCheckpoints > 0
+            || archivedSteps.some(isErrorMarker);
         let archivedEntry: ActivityArchive | null = null;
         if (hasActivity) {
             archivedEntry = {
@@ -1483,7 +1576,9 @@ export class ActivityTracker {
         }));
         const state = {
             version: 1,
-            summary,
+            // Preserve an absent pre-subagent field through offline saves until it can be rebuilt.
+            summary: this._checkpointRepair?.missingSubAgents && !summary.subAgentTokens.length
+                ? { ...summary, subAgentTokens: undefined } : summary,
             trajectoryBaselines: baselines,
             warmedUp: this._warmedUp,
             archives: slimArchives,
@@ -1601,30 +1696,19 @@ export class ActivityTracker {
             }
         }
 
-        // ── Migration: sub-agent token tracking ──
-        // Only trigger when sub-agent data is entirely absent (old format).
-        // Removed aggressive ratio-based check that falsely triggered nuclear reset
-        // when sub-agent activity was legitimately low relative to checkpoints.
-        const needsSubAgentMigration = s.totalCheckpoints > 0
-            && (!Array.isArray(s.subAgentTokens) || s.subAgentTokens.length === 0);
-
-        // ── Migration: checkpoint history & conversation breakdown ──
-        // Also triggers when conversationBreakdown was populated with bad data (all zeros)
-        const cbEntries = [...tracker._conversationBreakdown.values()];
-        const cbAllZero = cbEntries.length > 0 && cbEntries.every(e => e.inputTokens === 0 && e.outputTokens === 0);
-        const needsHistoryMigration = s.totalCheckpoints > 0
-            && (tracker._checkpointHistory.length === 0 || cbAllZero);
-
-        // ── Migration: GM data persistence (new field added) ──
-        const needsGMMigration = !data.gmTotals && s.totalCheckpoints > 0;
-
-        if (needsSubAgentMigration || needsHistoryMigration || needsGMMigration) {
-            tracker._clearActiveState({ clearSampleDist: true });
-            for (const [id, t] of tracker._trajectories) {
-                tracker._trajectories.set(id, { ...t, processedIndex: 0, stepGaps: undefined });
+        // A single-model session has no subagents. GM is an optional cache populated by
+        // injectGMData. Only absent legacy fields or contradictory totals require a replay.
+        const missingSubAgents = !Array.isArray(s.subAgentTokens);
+        const missingTokens = (s.totalInputTokens > 0 || s.totalOutputTokens > 0)
+            && [...tracker._conversationBreakdown.values()].every(row => !row.inputTokens && !row.outputTokens);
+        if (s.totalCheckpoints > 0 && (missingSubAgents || missingTokens || tracker._checkpointHistory.length < s.totalCheckpoints)) {
+            const next = new Map<string, number>();
+            for (const [id, entry] of tracker._trajectories) {
+                if (entry.processedIndex > 0) { next.set(id, 0); }
             }
-            tracker._warmedUp = false; // force full re-warm-up
-        } else if (Object.keys(data.trajectoryBaselines || {}).length > 0) {
+            tracker._checkpointRepair = { next, replay: new ActivityTracker(), missingSubAgents };
+        }
+        if (tracker._trajectories.size > 0) {
             tracker._warmedUp = true;  // use incremental path — only new steps
             for (const [id, baseline] of Object.entries(data.trajectoryBaselines || {})) {
                 if (baseline.processedIndex > 0 && baseline.stepCount > 0 && baseline.stepCount <= STEP_TAIL_RESTORE_WINDOW) {

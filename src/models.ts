@@ -8,6 +8,7 @@
 // Static limits cover startup before GetAvailableModels metadata arrives; known
 // quota pools supplement the catalog's provider metadata.
 
+import { familyStem, isSafeModelKey, ModelAliasIndex, parseModelEffort, THINKING_LEVELS, type ModelEffortFamily } from './core/model-effort';
 import type { Language } from './i18n';
 import { invalidateIdePollIdentity } from './core/poll-coordinator';
 import {
@@ -18,6 +19,7 @@ import {
     resolveModelLimitsWithProvenance,
     type ModelCatalogSyncOptions,
     type ModelCatalogSyncResult,
+    type NormalizedCatalogModelEntry,
     type ResolvedModelLimitsWithProvenance,
 } from './core/model-catalog-sync';
 
@@ -34,12 +36,21 @@ function ownValue<T>(table: Record<string, T>, key: string): T | undefined {
     return Object.hasOwn(table, key) ? table[key] : undefined;
 }
 
-// Optional effort must be separated or enclosed in a complete pair of parentheses
-// (including bilingual localized picker forms like "Gemini 4 Neon (Extra High / 超高)").
-const FOUR_EFFORT_GEMINI_4_NAME_PATTERN = /^gemini[\s_-]+4[\s_-]+(hydrogen|neon)(?:[\s_-]+(low|medium|high|xhigh|extra(?:[\s_-]+high)?|低|中|高|超高|极高)|[\s_-]*\(\s*(low|medium|high|xhigh|extra(?:[\s_-]+high)?|低|中|高|超高|极高)(?:\s*\/\s*(low|medium|high|xhigh|extra(?:[\s_-]+high)?|低|中|高|超高|极高))?\s*\))?$/i;
-const GEMINI_4_NAME_PATTERN = /^gemini[\s_-]+4[\s_-]+(carbon|argon)(?:[\s_-]+(low|medium|high|低|中|高)|[\s_-]*\(\s*(low|medium|high|低|中|高)(?:\s*\/\s*(low|medium|high|低|中|高))?\s*\))?$/i;
-const GEMINI_4_FAMILY_PATTERN = /^gemini[\s_-]+4[\s_-]+(?:neon|hydrogen|carbon|argon)$/i;
-const ORCHESTRATOR_WORKER_NAME_PATTERN = /^(?:gemini[-_ ]flash[-_ ]worker[-_ ]agy|gemini flash \(orchestrator worker\)|gemini 4 hydrogen \(orchestrator\))$/i;
+// The current picker omits "4" for three existing families. Their catalog IDs
+// retain it. Helium has no version number in either surface.
+const GEMINI_FAMILY_PATTERN = /^gemini-(?:4-(?:neon|carbon|argon)|(?:4-hydrogen|helium)(?:-tiered)?)$/;
+const ORCHESTRATOR_WORKER_NAME_PATTERN = /^(?:gemini[-_ ]flash[-_ ]worker[-_ ]agy|gemini flash \(orchestrator worker\)|gemini (?:4 hydrogen|helium) \(orchestrator\))$/i;
+
+function geminiFamily(name: string): string | undefined {
+    const stem = familyStem(name).replace(/^gemini-(neon|hydrogen|carbon)$/, 'gemini-4-$1');
+    return GEMINI_FAMILY_PATTERN.test(stem) ? stem : undefined;
+}
+
+function geminiEffortId(name: string): string | undefined {
+    const tier = parseModelEffort(name);
+    const family = tier && geminiFamily(tier.stem);
+    return family ? ownValue(responseModelAliases, `${family}-${tier.effort}`) : undefined;
+}
 
 /** Named coordinators have their own identities, separate from Gemini effort tiers. */
 function resolveOrchestratorAlias(value: string): string | undefined {
@@ -68,6 +79,12 @@ MODEL_PLACEHOLDER_M537\t511000
 MODEL_PLACEHOLDER_M667\t511000
 MODEL_PLACEHOLDER_M681\t511000
 MODEL_PLACEHOLDER_M669\t511000
+MODEL_PLACEHOLDER_M556\t511000
+MODEL_PLACEHOLDER_M557\t511000
+MODEL_PLACEHOLDER_M558\t511000
+MODEL_PLACEHOLDER_M559\t511000
+MODEL_PLACEHOLDER_M561\t511000
+MODEL_PLACEHOLDER_M562\t511000
 MODEL_PLACEHOLDER_M525\t511000
 MODEL_PLACEHOLDER_M526\t511000
 MODEL_PLACEHOLDER_M527\t511000
@@ -141,6 +158,12 @@ gemini-4-neon-high\tMODEL_PLACEHOLDER_M532
 gemini-4-neon-medium\tMODEL_PLACEHOLDER_M533
 gemini-4-neon-low\tMODEL_PLACEHOLDER_M534
 gemini-4-neon-xhigh\tMODEL_PLACEHOLDER_M535
+gemini-helium-high\tMODEL_PLACEHOLDER_M556
+gemini-helium-medium\tMODEL_PLACEHOLDER_M557
+gemini-helium-low\tMODEL_PLACEHOLDER_M558
+gemini-helium-xhigh\tMODEL_PLACEHOLDER_M559
+gemini-helium-tiered-high\tMODEL_PLACEHOLDER_M561
+gemini-helium-tiered-xhigh\tMODEL_PLACEHOLDER_M562
 gemini-4-hydrogen-high\tMODEL_PLACEHOLDER_M525
 gemini-4-hydrogen-medium\tMODEL_PLACEHOLDER_M526
 gemini-4-hydrogen-low\tMODEL_PLACEHOLDER_M527
@@ -193,9 +216,23 @@ claude-sonnet-4-6\tMODEL_PLACEHOLDER_M35
 gpt-oss-120b-medium\tMODEL_OPENAI_GPT_OSS_120B_MEDIUM
 gpt-oss-120b\tMODEL_OPENAI_GPT_OSS_120B_MEDIUM`;
 
-let responseModelAliases: Record<string, string> = Object.fromEntries(
+const responseModelAliases: Record<string, string> = Object.fromEntries(
     RESPONSE_MODEL_ALIASES_CATALOG.split('\n').map(line => line.split('\t') as [string, string]),
 );
+const learnedAliases = new Map<string, string | null>();
+const pickerIds = new Map<string, string>();
+const renumberedIds = new Map<string, string>();
+let pickerAliases = new ModelAliasIndex();
+let catalogAliases = new ModelAliasIndex();
+const historicalLabels = new Map<string, string>();
+const liveCatalog = new Map<string, NormalizedCatalogModelEntry>();
+let liveWorkerFamily: 'gemini-helium' | 'gemini-4-hydrogen' | undefined;
+
+/** M669 is reused across deployments. Only a matching host row identifies its current base. */
+export function getLiveOrchestratorWorkerFamily(): typeof liveWorkerFamily {
+    return liveWorkerFamily;
+}
+
 let showModelShortId = false;
 
 // Format per row: id \t pool \t fallbackDisplayName
@@ -209,6 +246,12 @@ MODEL_PLACEHOLDER_M532\tgemini\tGemini 4 Neon (High)
 MODEL_PLACEHOLDER_M533\tgemini\tGemini 4 Neon (Medium)
 MODEL_PLACEHOLDER_M534\tgemini\tGemini 4 Neon (Low)
 MODEL_PLACEHOLDER_M535\tgemini\tGemini 4 Neon (XHigh)
+MODEL_PLACEHOLDER_M556\tgemini\tGemini Helium (High)
+MODEL_PLACEHOLDER_M557\tgemini\tGemini Helium (Medium)
+MODEL_PLACEHOLDER_M558\tgemini\tGemini Helium (Low)
+MODEL_PLACEHOLDER_M559\tgemini\tGemini Helium (XHigh)
+MODEL_PLACEHOLDER_M561\tgemini\tGemini Helium (Tiered High)
+MODEL_PLACEHOLDER_M562\tgemini\tGemini Helium (Tiered XHigh)
 MODEL_PLACEHOLDER_M525\tgemini\tGemini 4 Hydrogen (High)
 MODEL_PLACEHOLDER_M526\tgemini\tGemini 4 Hydrogen (Medium)
 MODEL_PLACEHOLDER_M527\tgemini\tGemini 4 Hydrogen (Low)
@@ -314,7 +357,7 @@ const mkLimitSpec = (cpLimit: number, cpThreshold: number, maxTokens: number, su
     supportsThinking,
 });
 
-const PLACEHOLDER_GUESS_GROUPS = `512000\t50000\t1048576\t1\tm532,m533,m534,m535,m537,m667,m681,m669,m525,m526,m527,m528,m530,m531,m427,m437,m438,m417,m418,m419
+const PLACEHOLDER_GUESS_GROUPS = `512000\t50000\t1048576\t1\tm532,m533,m534,m535,m556,m557,m558,m559,m561,m562,m537,m667,m681,m669,m525,m526,m527,m528,m530,m531,m427,m437,m438,m417,m418,m419
 0\t0\t1048576\t1\tm578
 256000\t50000\t1048576\t1\tm318,m319,m320
 256000\t50000\t1000000\t1\tm400,m401,m402,m403,m404,m405
@@ -334,7 +377,7 @@ const PLACEHOLDER_GUESS_MAP: ReadonlyMap<string, ReturnType<typeof mkLimitSpec>>
 })();
 
 export function guessContextLimitSpec(modelId: string): { cpLimit: number; cpThreshold: number; maxTokens: number; supportsThinking: boolean } {
-    if (Object.hasOwn(Object.prototype, modelId.trim())) {
+    if (!isSafeModelKey(modelId.trim())) {
         return mkLimitSpec(0, 0, 0, false);
     }
     const imageSpec = getImageGenerationSpec(modelId);
@@ -356,11 +399,10 @@ export function guessContextLimitSpec(modelId: string): { cpLimit: number; cpThr
 
     const normalizedGeminiName = idLower.trim().replace(/（/g, '(').replace(/）/g, ')');
     const coordinator = resolveOrchestratorAlias(normalizedGeminiName);
-    const fourEffortGemini = normalizedGeminiName.match(FOUR_EFFORT_GEMINI_4_NAME_PATTERN);
     if (coordinator
         || ORCHESTRATOR_WORKER_NAME_PATTERN.test(normalizedGeminiName)
         || /^gemini[-_ ]4[-_ ]hydrogen[-_ ]tiered[-_ ](?:high|xhigh)$/.test(normalizedGeminiName)
-        || fourEffortGemini || GEMINI_4_NAME_PATTERN.test(normalizedGeminiName)) {
+        || geminiFamily(normalizedGeminiName) || geminiEffortId(normalizedGeminiName)) {
         return mkLimitSpec(512000, 50000, 1048576);
     }
     if (/^gemini[-_ ]4[-_ ]hydrogen[-_ ]sonar$/.test(normalizedGeminiName)) {
@@ -376,15 +418,15 @@ export function guessContextLimitSpec(modelId: string): { cpLimit: number; cpThr
         return mkLimitSpec(0, 0, 16384, false);
     }
 
-    if (idLower.includes('claude') || idLower.includes('opus') || idLower.includes('sonnet')) {
+    if (/(?:^|[-_\s])(?:claude|opus|sonnet)(?:$|[-_\s(])/.test(idLower)) {
         return /(?:^|[-_\s])5[._-]5(?:$|[-_\s(])/.test(idLower)
             ? mkLimitSpec(256000, 50000, 1000000)
             : mkLimitSpec(160000, 50000, 250000);
     }
-    if (idLower.includes('pro')) {
+    if (/(?:^|[-_\s])pro(?:$|[-_\s(])/.test(idLower)) {
         return mkLimitSpec(128000, 50000, 1048576);
     }
-    if (idLower.includes('flash') || idLower.includes('lite') || idLower.includes('unspecified')) {
+    if (/(?:^|[-_\s])(?:flash|lite|unspecified)(?:$|[-_\s(])/.test(idLower)) {
         const versionMatch = idLower.match(/(\d+\.\d+)/) || idLower.match(/_(\d+)_(\d+)_/);
         const version = versionMatch
             ? parseFloat(versionMatch.length > 2 ? `${versionMatch[1]}.${versionMatch[2]}` : versionMatch[1])
@@ -394,7 +436,7 @@ export function guessContextLimitSpec(modelId: string): { cpLimit: number; cpThr
         }
         return mkLimitSpec(256000, 140000, 1048576);
     }
-    if (idLower.includes('gpt') || idLower.includes('oss')) {
+    if (/(?:^|[-_\s])(?:gpt|oss)(?:$|[-_\s(])/.test(idLower)) {
         return mkLimitSpec(80000, 50000, 131072);
     }
     return mkLimitSpec(0, 0, 0, false);
@@ -413,13 +455,14 @@ export function getContextLimit(
     if (imageSpec) { return imageSpec.cpLimit > 0 ? imageSpec.cpLimit : imageSpec.maxTokens; }
     const extImageSlug = resolveKnownExternalImageSlug(model);
     if (extImageSlug) { return extImageSlug === 'gemini-nano-banana-2.1' ? 131072 : 65536; }
-    const directLimit = ownValue(DEFAULT_CONTEXT_LIMITS, model);
-    if (directLimit !== undefined) { return directLimit; }
     // Resolve raw catalog/responseModel names (e.g. 'gemini-3-flash') to their
     // registered placeholder so both name forms of one logical model return the
     // same limit. resolveModelId never calls back into getContextLimit — no cycle.
-    const resolvedId = resolveModelId(model);
-    const resolvedLimit = resolvedId ? ownValue(DEFAULT_CONTEXT_LIMITS, resolvedId) : undefined;
+    const resolvedId = resolveModelId(model) || model.trim();
+    if (pendingPickerSpec(resolvedId)) { return DEFAULT_CONTEXT_LIMIT; }
+    const spec = ownValue(activeModelSpecs, resolvedId) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolvedId);
+    if (spec && spec.maxTokens > 0 && spec.cpLimit === 0 && !liveCheckpointerOverrideIds.has(resolvedId)) { return spec.maxTokens; }
+    const resolvedLimit = ownValue(DEFAULT_CONTEXT_LIMITS, resolvedId);
     if (resolvedLimit !== undefined) { return resolvedLimit; }
     const guessed = guessContextLimitSpec(model);
     return guessed.cpLimit > 0 ? (guessed.cpLimit - 1000) : DEFAULT_CONTEXT_LIMIT;
@@ -427,12 +470,29 @@ export function getContextLimit(
 
 const liveCheckpointerOverrideIds = new Set<string>();
 const liveCatalogSyncedIds = new Set<string>();
+const staticContextLimits = { ...DEFAULT_CONTEXT_LIMITS };
+
+function restoreContextLimit(id: string): void {
+    const fallback = ownValue(staticContextLimits, id);
+    if (fallback === undefined) { delete DEFAULT_CONTEXT_LIMITS[id]; }
+    else { DEFAULT_CONTEXT_LIMITS[id] = fallback; }
+    liveCheckpointerOverrideIds.delete(id);
+}
 
 /** Clear live checkpointer/catalog sync provenance on backend reconnect or account switch. */
 export function clearLiveModelSyncProvenance(): void {
     invalidateIdePollIdentity();
-    liveCheckpointerOverrideIds.clear();
+    for (const id of liveCheckpointerOverrideIds) { restoreContextLimit(id); }
     liveCatalogSyncedIds.clear();
+    activeModelSpecs = parseSpecCatalog(ACTIVE_SPECS_CATALOG);
+    liveCatalog.clear();
+    renumberedIds.clear();
+    liveWorkerFamily = undefined;
+    historicalLabels.clear();
+    catalogAliases = new ModelAliasIndex();
+    learnedAliases.clear();
+    availableImageModelIds.clear();
+    updateModelDisplayNames([], { authoritative: true });
 }
 
 /**
@@ -440,14 +500,11 @@ export function clearLiveModelSyncProvenance(): void {
  */
 export function overrideContextLimits(overrides: Record<string, number>): void {
     for (const [model, limit] of Object.entries(overrides)) {
-        if (limit > 0) {
-            DEFAULT_CONTEXT_LIMITS[model] = limit;
-            liveCheckpointerOverrideIds.add(model);
-            const resolved = resolveModelId(model);
-            if (resolved) {
-                liveCheckpointerOverrideIds.add(resolved);
-            }
-        }
+        if (!isSafeModelKey(model.trim()) || !Number.isSafeInteger(limit) || limit <= 0) { continue; }
+        const id = resolveModelId(model) || model;
+        DEFAULT_CONTEXT_LIMITS[id] = limit;
+        liveCheckpointerOverrideIds.add(id);
+        catalogRevision++;
     }
 }
 
@@ -459,25 +516,87 @@ export function applyModelCatalogSync(
     resp: unknown,
     options?: { isInLivePicker?: (resolvedId: string) => boolean },
 ): ModelCatalogSyncResult {
+    const defaults = parseSpecCatalog(ACTIVE_SPECS_CATALOG);
     const syncOptions: ModelCatalogSyncOptions = {
         resolveKnownModelId: resolveModelId,
         getExistingSpec: (resolvedId) => ownValue(activeModelSpecs, resolvedId) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolvedId),
-        isInLivePicker: options?.isInLivePicker,
+        isInLivePicker: options?.isInLivePicker ?? (id => pickerIds.has(id)),
+        getPickerSku: id => pickerIds.get(id),
+        getBuiltinSpec: sku => {
+            const original = ownValue(responseModelAliases, sku);
+            return original ? defaults[original] ?? ownValue(CATALOG_ONLY_MODEL_SPECS, original) : undefined;
+        },
     };
     const result = parseAvailableModelsSyncPayload(resp, syncOptions);
+    if (!result.hasEffectiveUpdates) {
+        if (result.hasImageModelList) { setAvailableImageModelIds(result.imageModelIds); }
+        return result;
+    }
 
-    for (const entry of result.entries) {
-        registerResponseModelAlias(entry.responseModelAlias, entry.resolvedId);
-        updateModelSpec(entry.resolvedId, entry.specPatch);
-        if (entry.specPatch.maxTokens && entry.specPatch.maxTokens > 0) {
-            liveCatalogSyncedIds.add(entry.resolvedId);
+    // A malformed row is not a removal. Keep its verified metadata unless
+    // the picker reassigned the ID or a valid row claimed the old SKU.
+    const current = new Map(result.entries.map(entry => [entry.resolvedId, entry.specPatch.modelId]));
+    const claimed = new Set(current.values());
+    const entries = [...result.entries];
+    for (const id of result.rejectedIds ?? []) {
+        const previous = liveCatalog.get(id);
+        if (previous && !pendingPickerSpec(id) && !claimed.has(previous.specPatch.modelId)) {
+            current.set(id, previous.specPatch.modelId);
+            entries.push(previous);
+        }
+    }
+    for (const [alias, id] of learnedAliases) {
+        if (id && liveCatalog.has(id) && current.get(id) !== activeModelSpecs[id]?.modelId) {
+            learnedAliases.delete(alias);
+        }
+    }
+    for (const id of liveCatalog.keys()) {
+        if (current.has(id)) { continue; }
+        if (!ownValue(STATIC_MODEL_NAME_FALLBACKS, id)) { historicalLabels.set(id, getModelDisplayName(id)); }
+        if (defaults[id]) { activeModelSpecs[id] = defaults[id]; }
+        else { delete activeModelSpecs[id]; }
+        restoreContextLimit(id);
+        liveCatalogSyncedIds.delete(id);
+        liveCatalog.delete(id);
+    }
+    catalogAliases = new ModelAliasIndex();
+    renumberedIds.clear();
+    liveWorkerFamily = undefined;
+    for (const entry of entries) {
+        const { resolvedId: id, catalogId, responseModelAlias, specPatch, completeMetadata } = entry;
+        const original = ownValue(responseModelAliases, catalogId);
+        if (completeMetadata && original && original !== id && catalogId === specPatch.modelId
+            && !specPatch.isImageGeneration && pickerIds.get(original) !== catalogId
+            && (!pickerIds.has(id) || pickerAliases.lookup(catalogId) === id)) {
+            renumberedIds.set(original, id);
+        }
+        if (id === 'MODEL_PLACEHOLDER_M669' && catalogId === 'gemini-flash-worker-agy'
+            && specPatch.modelId === catalogId && specPatch.apiProvider === 'GOOGLE_GEMINI') {
+            if (specPatch.displayName === 'Gemini Helium (Orchestrator)') { liveWorkerFamily = 'gemini-helium'; }
+            if (specPatch.displayName === 'Gemini 4 Hydrogen (Orchestrator)') { liveWorkerFamily = 'gemini-4-hydrogen'; }
+        }
+        // Helium's tiered routes report exactly the same labels as the picker
+        // tiers. Never let a route replace the picker ID in persisted names.
+        const fallback = ownValue(STATIC_MODEL_NAME_FALLBACKS, id);
+        if (fallback?.includes('(Tiered ') && specPatch.modelId.includes('-tiered-')) {
+            specPatch.displayName = fallback;
+        }
+        updateModelSpec(id, specPatch);
+        const label = specPatch.displayName || liveCatalog.get(id)?.specPatch.displayName || fallback || activeModelSpecs[id].displayName;
+        liveCatalog.set(id, { ...entry, specPatch: { ...specPatch, displayName: label } });
+        catalogAliases.add(catalogId, id);
+        catalogAliases.add(responseModelAlias, id);
+        catalogAliases.add(label, id);
+        if (specPatch.maxTokens) { liveCatalogSyncedIds.add(id); }
+        if (specPatch.cpLimit === 0) {
+            restoreContextLimit(id);
+        } else if (specPatch.cpLimit) {
+            DEFAULT_CONTEXT_LIMITS[id] = specPatch.cpLimit;
+            liveCheckpointerOverrideIds.add(id);
         }
     }
     if (result.hasImageModelList) {
         setAvailableImageModelIds(result.imageModelIds);
-    }
-    if (Object.keys(result.contextLimitOverrides).length > 0) {
-        overrideContextLimits(result.contextLimitOverrides);
     }
     return result;
 }
@@ -493,6 +612,9 @@ export function resolveModelContextLimits(
 ): ResolvedModelLimitsWithProvenance {
     const clean = (model || '').trim();
     const resolvedId = resolveModelId(clean) || clean;
+    if (pendingPickerSpec(resolvedId)) {
+        return resolveModelLimitsWithProvenance({ customCompactionOverride: options?.explicitOverride });
+    }
     const imageSpec = getImageGenerationSpec(clean);
     const spec = imageSpec || (resolvedId ? (ownValue(activeModelSpecs, resolvedId) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolvedId)) : undefined);
     const guessed = guessContextLimitSpec(resolvedId || clean);
@@ -545,8 +667,9 @@ export function resolveModelContextLimits(
  * Returns the API-provided label, or the raw model ID if not yet loaded.
  */
 export function getModelDisplayName(model: string): string {
-    return ownValue(modelDisplayNames, model) || ownValue(STATIC_MODEL_NAME_FALLBACKS, model)
-        || (isConcreteAliasTarget(model) ? ownValue(activeModelSpecs, model)?.displayName : '') || model || 'Unknown Model';
+    return ownValue(modelDisplayNames, model) || liveCatalog.get(model)?.specPatch.displayName || ownValue(STATIC_MODEL_NAME_FALLBACKS, model)
+        || (isConcreteAliasTarget(model) ? ownValue(activeModelSpecs, model)?.displayName : '') || historicalLabels.get(model)
+        || model || 'Unknown Model';
 }
 
 const FOUR_EFFORT_PICKER_LABELS: Record<string, readonly [string, string]> = {
@@ -563,9 +686,8 @@ const FOUR_EFFORT_PICKER_LABELS: Record<string, readonly [string, string]> = {
 
 /** Localize explicit picker effort suffixes for known model IDs without changing stored API labels. */
 export function localizePickerEffortLabel(modelId: string, label: string, language: Language): string {
-    if (!Object.hasOwn(activeModelSpecs, modelId) && !Object.hasOwn(CATALOG_ONLY_MODEL_SPECS, modelId)) { return label; }
-    const match = label.match(/^(Gemini 4 (?:Neon|Hydrogen|Carbon|Argon)) \((Low|Medium|High|XHigh|Extra(?: High)?|Tiered (?:High|XHigh|Extra High))\)(\s+\(M\d+\))?$/);
-    if (!match) { return label; }
+    const match = label.match(/^(.+?) \((Low|Medium|High|XHigh|Extra(?: High)?|Tiered (?:High|XHigh|Extra High))\)(\s+\(M\d+\))?$/);
+    if (!match || resolveModelId(label) !== modelId || !getModelEffortFamily(modelId)) { return label; }
     const [en, zh] = FOUR_EFFORT_PICKER_LABELS[match[2]];
     const effort = language === 'en' ? en : language === 'zh' ? zh : `${en} / ${zh}`;
     return `${match[1]} (${effort})${match[3] || ''}`;
@@ -581,16 +703,14 @@ export function localizeNeonPickerLabel(modelId: string, label: string, language
  * e.g. MODEL_PLACEHOLDER_M16 → "M16", MODEL_OPENAI_GPT_OSS_120B_MEDIUM → "OSS-120B"
  */
 export function getModelShortId(modelId: string): string {
-    const direct = extractModelShortId(modelId);
-    if (direct) { return direct; }
-    const m = modelId.match(/MODEL_PLACEHOLDER_(M\d+)/);
-    return m ? m[1] : '';
+    return extractModelShortId(modelId);
 }
 
 // A history can contain thousands of rows but only a handful of model identities.
 // Cache successful and missing lookups for one catalog revision. Unknown telemetry
 // must not make a long-lived sidecar retain arbitrarily many (or large) strings.
 let catalogRevision = 0;
+export function getModelCatalogRevision(): number { return catalogRevision; }
 const MAX_LOOKUP_ENTRIES = 256;
 const MAX_LOOKUP_NAME_LENGTH = 256;
 
@@ -629,19 +749,37 @@ export function memoizeCatalogLookup<T>(
  */
 export const resolveModelId = memoizeCatalogLookup((modelOrDisplay: string): string | undefined => {
     const clean = modelOrDisplay.trim();
-    if (!clean) { return undefined; }
+    if (!isSafeModelKey(clean)) { return undefined; }
     // Direct model ID match (API-registered or retired)
     if (ownValue(modelDisplayNames, clean) !== undefined || ownValue(STATIC_MODEL_NAME_FALLBACKS, clean) !== undefined
+        || historicalLabels.has(clean)
         || (isConcreteAliasTarget(clean) && ownValue(activeModelSpecs, clean) !== undefined)) { return clean; }
-    // Reverse lookup: display label → model ID (prefer active over retired IDs so
-    // chained cpLimit/spec lookups don't land on a stale spec — see RETIRED_PLACEHOLDER_IDS).
-    let retiredMatch: string | undefined;
-    for (const [modelId, label] of Object.entries(modelDisplayNames)) {
-        if (label === clean) {
-            if (!RETIRED_PLACEHOLDER_IDS.has(modelId)) { return modelId; }
-            retiredMatch = retiredMatch ?? modelId;
-        }
+    if (/^MODEL_/i.test(clean) || geminiFamily(clean) || /^claude-(?:opus|sonnet)-5[.-]5(?:@default)?$/i.test(clean)) {
+        return undefined;
     }
+    // Explicit historical suffixes retain their own verified ID. Only a
+    // complete SKU match can move an unsuffixed built-in alias to a new ID.
+    const suffix = /\s*\((M\d+|OSS-120B)\)$/.exec(clean.replace(/（/g, '(').replace(/）/g, ')'));
+    if (suffix) {
+        const bare = clean.slice(0, suffix.index);
+        const original = staticAliasId(bare);
+        if (original && getModelShortId(original) === suffix[1]) { return original; }
+        const resolved = resolveModelId(bare);
+        return resolved && getModelShortId(resolved) === suffix[1] ? resolved : undefined;
+    }
+    const fixedId = staticAliasId(clean);
+    if (fixedId) { return renumberedIds.get(fixedId) ?? fixedId; }
+    const pickerId = pickerAliases.lookup(clean);
+    if (pickerId) { return pickerId; }
+    const catalogId = catalogAliases.lookup(clean);
+    if (catalogId && pickerId !== null) { return catalogId; }
+    return pickerId === null || catalogId === null ? undefined : learnedAliases.get(clean) ?? undefined;
+});
+
+function staticAliasId(clean: string): string | undefined {
+    const exact = ownValue(responseModelAliases, clean) ?? geminiEffortId(clean);
+    if (exact) { return exact; }
+    let retiredMatch: string | undefined;
     // Reverse lookup: legacy display label → model ID (persisted data migration)
     for (const [modelId, label] of Object.entries(STATIC_MODEL_NAME_FALLBACKS)) {
         if (label === clean) {
@@ -650,9 +788,6 @@ export const resolveModelId = memoizeCatalogLookup((modelOrDisplay: string): str
         }
     }
     if (retiredMatch) { return retiredMatch; }
-    // responseModel alias lookup (e.g. "gemini-pro-default" → "MODEL_PLACEHOLDER_M16")
-    const fromResponseModel = ownValue(responseModelAliases, clean);
-    if (fromResponseModel) { return fromResponseModel; }
     // These are single identities, not effort tiers; do not accept suffix variants.
     const orchestratorId = resolveOrchestratorAlias(clean);
     if (orchestratorId) { return orchestratorId; }
@@ -672,51 +807,8 @@ export const resolveModelId = memoizeCatalogLookup((modelOrDisplay: string): str
         const offset = tier === 'low' || tier === '低' ? 0 : tier === 'high' || tier === '高' ? 2 : 1;
         return `MODEL_PLACEHOLDER_M${(claude55[1].toLowerCase() === 'opus' ? 400 : 403) + offset}`;
     }
-    // Gemini 4 effort is part of its identity. A shared family responseModel must
-    // remain unassigned: guessing a tier would merge distinct effort telemetry.
-    const geminiName = clean.replace(/（/g, '(').replace(/）/g, ')');
-    const gemini4 = geminiName.match(FOUR_EFFORT_GEMINI_4_NAME_PATTERN) || geminiName.match(GEMINI_4_NAME_PATTERN);
-    if (gemini4 && (gemini4[2] || gemini4[3])) {
-        const canonicalTier = (raw: string): 'low' | 'medium' | 'high' | 'xhigh' => {
-            const t = raw.toLowerCase();
-            if (t === 'low' || t === '低') { return 'low'; }
-            if (t === 'medium' || t === '中') { return 'medium'; }
-            if (t === 'high' || t === '高') { return 'high'; }
-            return 'xhigh';
-        };
-        const tier = canonicalTier(gemini4[2] || gemini4[3]);
-        // Reject contradictory bilingual labels such as "(High / 低)".
-        if (!gemini4[4] || canonicalTier(gemini4[4]) === tier) {
-            if (gemini4[1].toLowerCase() === 'neon') {
-                if (tier === 'low') { return 'MODEL_PLACEHOLDER_M534'; }
-                if (tier === 'medium') { return 'MODEL_PLACEHOLDER_M533'; }
-                if (tier === 'high') { return 'MODEL_PLACEHOLDER_M532'; }
-                return 'MODEL_PLACEHOLDER_M535';
-            }
-            if (gemini4[1].toLowerCase() === 'hydrogen') {
-                if (tier === 'low') { return 'MODEL_PLACEHOLDER_M527'; }
-                if (tier === 'medium') { return 'MODEL_PLACEHOLDER_M526'; }
-                if (tier === 'high') { return 'MODEL_PLACEHOLDER_M525'; }
-                return 'MODEL_PLACEHOLDER_M528';
-            }
-            if (gemini4[1].toLowerCase() === 'carbon') {
-                return tier === 'high' ? 'MODEL_PLACEHOLDER_M427'
-                    : tier === 'medium' ? 'MODEL_PLACEHOLDER_M437'
-                    : 'MODEL_PLACEHOLDER_M438';
-            }
-            return tier === 'high' ? 'MODEL_PLACEHOLDER_M417'
-                : tier === 'medium' ? 'MODEL_PLACEHOLDER_M418'
-                : 'MODEL_PLACEHOLDER_M419';
-        }
-    }
-    // Strip trailing diagnostic suffix "(Mxx)" and retry — handles persisted keys
-    // that include the short ID appended by normalizeModelDisplayName()
-    const suffixStripped = clean.replace(/（/g, '(').replace(/）/g, ')').replace(/\s*\(M\d+\)$/, '').replace(/\s*\(OSS-120B\)$/, '');
-    if (suffixStripped !== clean && suffixStripped) {
-        return resolveModelId(suffixStripped);
-    }
     return undefined;
-});
+}
 
 /**
  * Exact allowlist of official historical/API Nano Banana & Gemini Image catalog slugs
@@ -744,6 +836,9 @@ function formatKnownBareFamilySlug(clean: string): string | null {
     const externalImageSlug = resolveKnownExternalImageSlug(clean);
     if (externalImageSlug) {
         return KNOWN_EXTERNAL_IMAGE_MODEL_SLUGS[externalImageSlug];
+    }
+    if (geminiFamily(clean) && /^gemini-(?:helium|neon|hydrogen|carbon)(?:-tiered)?$/i.test(clean)) {
+        return normalizeZeroDayModelDisplayName(clean);
     }
     const g4 = clean.match(/^gemini-4-(neon|hydrogen|carbon|argon)$/i);
     if (g4) {
@@ -774,7 +869,7 @@ export function normalizeModelDisplayName(modelOrDisplay: string): string {
     if (!clean) { return ''; }
     const modelId = resolveModelId(clean);
     if (!modelId) { return formatKnownBareFamilySlug(clean) || clean; }
-    const displayName = getModelDisplayName(modelId);
+    const displayName = displayNameForIdentity(modelId, clean);
     const shortId = getModelShortId(modelId);
     // Append diagnostic short ID when enabled and display name is resolved
     if (showModelShortId && shortId && displayName !== modelId && !displayName.includes(`(${shortId})`)) {
@@ -794,7 +889,17 @@ export function getModelBaseName(modelOrDisplay: string): string {
     if (!clean) { return ''; }
     const modelId = resolveModelId(clean);
     if (!modelId) { return formatKnownBareFamilySlug(clean) || clean; }
-    return getModelDisplayName(modelId);
+    return displayNameForIdentity(modelId, clean);
+}
+
+function displayNameForIdentity(id: string, raw: string): string {
+    // The same worker ID appears in both deployments. A saved, explicit
+    // worker label is stronger evidence for that call than the current host.
+    if (id === 'MODEL_PLACEHOLDER_M669') {
+        const label = raw.replace(/（/g, '(').replace(/）/g, ')').replace(/\s*\(M669\)$/, '');
+        if (/^Gemini (?:4 Hydrogen|Helium) \(Orchestrator\)$/i.test(label)) { return label; }
+    }
+    return getModelDisplayName(id);
 }
 
 /**
@@ -806,6 +911,8 @@ export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     if (imageSpec) { return `image:${imageSpec.placeholderId}`; }
     const externalImageSlug = resolveKnownExternalImageSlug(modelId);
     if (externalImageSlug) { return `image:${externalImageSlug}`; }
+    const resolvedId = resolveModelId(modelId);
+    if (resolvedId && pendingPickerSpec(resolvedId)) { return resetTime || modelId; }
     const fixedPool = ownValue(KNOWN_QUOTA_POOLS, modelId);
     if (fixedPool) {
         return fixedPool;
@@ -814,9 +921,9 @@ export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     // not identify an effort tier (see resolveModelId). Explicit Orchestrator UI
     // labels referencing Claude 5.5 also consume the Claude/GPT premium pool.
     const trimmed = modelId.trim().replace(/（/g, '(').replace(/）/g, ')');
-    if (/^claude-(?:opus|sonnet)-5[.-]5$/i.test(trimmed)) { return 'premium'; }
+    if (/^claude-(?:opus|sonnet)-5[.-]5(?:@default)?$/i.test(trimmed)) { return 'premium'; }
     if (/^(?:orchestrator|编排模型|编排器|协调器)[\s_-]*\(?\s*claude[\s_-]+(?:opus|sonnet)[\s_-]+5[._-]5/i.test(trimmed)) { return 'premium'; }
-    if (GEMINI_4_FAMILY_PATTERN.test(trimmed)) { return 'gemini'; }
+    if (geminiFamily(trimmed)) { return 'gemini'; }
     if (/^gemini-(?:3[._-](?:8|7|6|5)-flash|3[._-]1-pro|2[._-]5-flash)$/i.test(trimmed)) { return 'gemini'; }
     // KNOWN_QUOTA_POOLS is keyed by placeholder ID, but callers also hold catalog model_ids
     // ('gemini-3.7-flash-high') and display labels ('Gemini 3.7 Flash (High)'). Without this
@@ -825,7 +932,6 @@ export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     // GetUserStatus and 23:31:25 via GetAvailableModels minutes apart, so two members of one pool
     // recorded from different samples land in different buckets and one shared Gemini quota renders
     // as several phantom pools.
-    const resolvedId = resolveModelId(modelId);
     if (resolvedId) {
         const resolvedPool = ownValue(KNOWN_QUOTA_POOLS, resolvedId);
         if (resolvedPool) {
@@ -841,7 +947,7 @@ export function getQuotaPoolKey(modelId: string, resetTime?: string): string {
     const spec = specKey.includes('UNSPECIFIED') ? undefined : (ownValue(activeModelSpecs, specKey) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, specKey));
     const provider = (spec?.apiProvider || '').replace(/^API_PROVIDER_/i, '').toUpperCase();
     const catalog = spec?.modelId.trim() || '';
-    const hasChatEffort = /[-_\s](?:low|medium|high|xhigh|extra(?:[-_\s]high)?)$/i.test(catalog);
+    const hasChatEffort = getModelEffortFamily(specKey);
     if (hasChatEffort && /^gemini[-_\s]/i.test(catalog) && /^(?:GOOGLE(?:_GEMINI)?|GEMINI)$/.test(provider)) { return 'gemini'; }
     if (hasChatEffort && /^claude[-_\s]/i.test(catalog) && /^ANTHROPIC(?:_VERTEX)?$/.test(provider)) { return 'premium'; }
     if (hasChatEffort && /^gpt[-_\s]oss[-_\s]/i.test(catalog) && /^OPENAI(?:_VERTEX)?$/.test(provider)) { return 'premium'; }
@@ -867,15 +973,18 @@ export function expandKnownQuotaPoolModelIds(
         const resolved = resolveModelId(clean) || clean;
         modelIds.add(resolved);
         const pool = getQuotaPoolKey(clean);
-        if (pool === 'gemini' || pool === 'premium') {
+        if (pool !== clean && (pool === 'gemini' || pool === 'premium')) {
             sharedPools.add(pool);
         }
     }
     if (sharedPools.size > 0) {
         for (const [id, pool] of Object.entries(KNOWN_QUOTA_POOLS)) {
-            if (sharedPools.has(pool)) {
+            if (!pendingPickerSpec(id) && sharedPools.has(pool)) {
                 modelIds.add(id);
             }
+        }
+        for (const id of Object.keys(activeModelSpecs)) {
+            if (!ownValue(KNOWN_QUOTA_POOLS, id) && sharedPools.has(getQuotaPoolKey(id))) { modelIds.add(id); }
         }
     }
     return { modelIds, sharedPools };
@@ -978,6 +1087,13 @@ export interface FullUserStatus {
     rawResponse?: Record<string, unknown>;
 }
 
+/** Older pickers send a shared family in modelId alongside a concrete model
+ * enum. Only the enum's verified catalog row can supply the missing effort. */
+function pickerCatalogSku(reported: string, spec: ModelSpec | undefined): string {
+    return reported && spec && !spec.isImageGeneration && parseModelEffort(spec.modelId)?.stem === reported
+        ? spec.modelId : reported;
+}
+
 /**
  * Populate model display names from LS API model configs.
  * Always overwrites — the API `label` field is the single source of truth.
@@ -987,18 +1103,29 @@ export function updateModelDisplayNames(
     opts: { authoritative?: boolean } = {},
 ): void {
     catalogRevision++;
-    // An authoritative update comes from a live language-server fetch and REPLACES the table, because
-    // the reverse label lookup below iterates in insertion order and returns the first non-retired
-    // match. Merging instead would let an identifier read off disk — persisted before a platform
-    // renumber, and not yet known to be retired — outrank the live one for a whole session, and that
-    // wrong ID then chains into getContextLimit() and getQuotaPoolKey(). Retired IDs stay resolvable
-    // regardless: they live in STATIC_MODEL_NAME_FALLBACKS, which this never touches.
+    // A live picker replaces the disk seed, including reverse aliases. A
+    // renumbered ID must not keep the old account's limits or quota mapping.
     if (opts.authoritative) {
         modelDisplayNames = {};
+        pickerIds.clear();
+        pickerAliases = new ModelAliasIndex();
     }
     for (const c of configs) {
-        if (c.model && c.label) {
-            modelDisplayNames[c.model] = c.label;
+        const id = typeof c.model === 'string' ? c.model.trim() : '';
+        const label = typeof c.label === 'string' ? c.label.trim() : '';
+        if (!isSafeModelKey(id) || !isSafeModelKey(label)) { continue; }
+        const reportedSku = typeof c.modelId === 'string' ? c.modelId.trim() : '';
+        const slug = pickerCatalogSku(reportedSku, ownValue(activeModelSpecs, id) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, id));
+        const slugTier = parseModelEffort(slug);
+        const expected = slugTier ?? catalogEffortForId(id);
+        const reported = parseModelEffort(label);
+        modelDisplayNames[id] = label;
+        if (!RETIRED_PLACEHOLDER_IDS.has(id) && (!expected || !reported || expected.effort === reported.effort)) {
+            pickerAliases.add(label, id);
+        }
+        if (opts.authoritative && isConcreteAliasTarget(id) && isSafeModelKey(slug) && !/^MODEL_/i.test(slug)) {
+            pickerIds.set(id, slug);
+            pickerAliases.add(slug, id);
         }
     }
 }
@@ -1016,22 +1143,31 @@ function isConcreteAliasTarget(modelId: string): boolean {
 export function registerResponseModelAlias(responseModel: string, placeholderId: string): void {
     const responseKey = responseModel.trim();
     const target = placeholderId.trim();
-    if (!responseKey || !target || responseKey === target || !isConcreteAliasTarget(target)) {
+    if (!isSafeModelKey(responseKey) || /^MODEL_/i.test(responseKey) || !isConcreteAliasTarget(target)) {
         return;
     }
-    if (/^claude-(?:opus|sonnet)-5[.-]5$/i.test(responseKey)
-        || GEMINI_4_FAMILY_PATTERN.test(responseKey)) { return; }
+    if (/^claude-(?:opus|sonnet)-5[.-]5(?:@default)?$/i.test(responseKey)
+        || geminiFamily(responseKey) || catalogAliases.lookup(responseKey) !== undefined
+        || pickerAliases.lookup(responseKey) === null) { return; }
     // Resolve all known spellings before learning a telemetry alias. Checking
     // only the raw key lets case/localization variants override a known effort.
     // Live labels retain the resolver's precedence during a platform renumber.
     const existing = resolveModelId(responseKey);
+    // Unknown branded names, misspelled tiers and bare future families need
+    // catalog evidence. A single delegated response cannot establish them.
+    if (!existing && /^(?:gemini|claude|gpt)(?:$|[-_ ])/i.test(responseKey)
+        && ownValue(activeModelSpecs, target)?.modelId !== responseKey) { return; }
+    const learned = learnedAliases.get(responseKey);
+    if (learned === null) { return; }
     if (existing && existing !== target) {
-        // responseModel can be less stable than chatModel.model; do not let one
-        // conflicting sample remap all future response-only records.
+        if (existing === learned && !pickerAliases.lookup(responseKey)) {
+            learnedAliases.set(responseKey, null);
+            catalogRevision++;
+        }
         return;
     }
-    if (ownValue(responseModelAliases, responseKey) !== target) {
-        responseModelAliases[responseKey] = target;
+    if (learned !== target && (!existing || pickerAliases.lookup(responseKey) === target)) {
+        learnedAliases.set(responseKey, target);
         catalogRevision++;
     }
 }
@@ -1083,6 +1219,10 @@ MODEL_PLACEHOLDER_M532\tgemini-4-neon-high\tGemini 4 Neon (High)\tG\t1048576\t26
 MODEL_PLACEHOLDER_M533\tgemini-4-neon-medium\tGemini 4 Neon (Medium)\tG\t1048576\t262144\t0\t1\t512000\t50000\t2\t
 MODEL_PLACEHOLDER_M534\tgemini-4-neon-low\tGemini 4 Neon (Low)\tG\t1048576\t262144\t0\t1\t512000\t50000\t1\t
 MODEL_PLACEHOLDER_M535\tgemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
+MODEL_PLACEHOLDER_M556\tgemini-helium-high\tGemini Helium (High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M557\tgemini-helium-medium\tGemini Helium (Medium)\tG\t1048576\t262144\t0\t1\t512000\t50000\t2\t
+MODEL_PLACEHOLDER_M558\tgemini-helium-low\tGemini Helium (Low)\tG\t1048576\t262144\t0\t1\t512000\t50000\t1\t
+MODEL_PLACEHOLDER_M559\tgemini-helium-xhigh\tGemini Helium (XHigh)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
 MODEL_PLACEHOLDER_M525\tgemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
 MODEL_PLACEHOLDER_M526\tgemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\tG\t1048576\t262144\t0\t1\t512000\t50000\t2\t
 MODEL_PLACEHOLDER_M527\tgemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\tG\t1048576\t262144\t0\t1\t512000\t50000\t1\t
@@ -1120,6 +1260,8 @@ MODEL_PLACEHOLDER_M26\tclaude-opus-4-6-thinking\tClaude Opus 4.6 (Thinking)\tA\t
 MODEL_OPENAI_GPT_OSS_120B_MEDIUM\tgpt-oss-120b-medium\tGPT-OSS 120B (Medium)\tO\t131072\t32768\t8192\t1\t80000\t50000\t\t`;
 
 const CATALOG_ONLY_SPECS_RAW = `MODEL_PLACEHOLDER_M530\tgemini-4-hydrogen-tiered-high\tGemini 4 Hydrogen (Tiered High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M561\tgemini-helium-tiered-high\tGemini Helium (Tiered High)\tG\t1048576\t262144\t0\t1\t512000\t50000\t3\t
+MODEL_PLACEHOLDER_M562\tgemini-helium-tiered-xhigh\tGemini Helium (Tiered XHigh)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
 MODEL_PLACEHOLDER_M531\tgemini-4-hydrogen-tiered-xhigh\tGemini 4 Hydrogen (Tiered XHigh)\tG\t1048576\t262144\t0\t1\t512000\t50000\t100\t
 MODEL_PLACEHOLDER_M578\tgemini-4-hydrogen-sonar\tGemini 4 Hydrogen (Sonar)\tG\t1048576\t65536\t0\t1\t0\t0\t1\t
 MODEL_PLACEHOLDER_M322\tgemini-3.8-flash-tiered\tGemini 3.8 Flash (Tiered)\tG\t1048576\t65536\t0\t1\t256000\t50000\t3\t
@@ -1161,12 +1303,46 @@ function parseSpecCatalog(raw: string): Record<string, ModelSpec> {
 let activeModelSpecs: Record<string, ModelSpec> = parseSpecCatalog(ACTIVE_SPECS_CATALOG);
 export const CATALOG_ONLY_MODEL_SPECS: Readonly<Record<string, ModelSpec>> = parseSpecCatalog(CATALOG_ONLY_SPECS_RAW);
 
+/** While discovery is pending an explicit picker SKU supersedes stale
+ * placeholder metadata. Never combine its label with the old SKU's limits. */
+function pendingPickerSpec(id: string): ModelSpec | undefined {
+    const sku = pickerIds.get(id);
+    if (!sku) { return undefined; }
+    const spec = ownValue(activeModelSpecs, id) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, id);
+    if (spec?.modelId === sku) { return undefined; }
+    return {
+        modelId: sku, placeholderId: id, displayName: ownValue(modelDisplayNames, id) || sku,
+        apiProvider: '', maxTokens: 0, maxOutputTokens: 0, thinkingBudget: 0,
+        supportsThinking: false, cpLimit: 0, cpThreshold: 0,
+    };
+}
+
 export function getCatalogModelSpec(modelOrId: string): ModelSpec | undefined {
     const clean = (modelOrId || '').trim();
     if (!clean) { return undefined; }
     const resolved = resolveModelId(clean) || clean;
-    const found = ownValue(activeModelSpecs, resolved) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolved);
+    const found = pendingPickerSpec(resolved) ?? ownValue(activeModelSpecs, resolved) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, resolved);
     return found ? { ...found } : undefined;
+}
+
+/** A concrete catalog/picker tier. A response family alone cannot select an effort. */
+export function getModelEffortFamily(identity: string): ModelEffortFamily | undefined {
+    return catalogEffortForId(resolveModelId(identity) || identity.trim());
+}
+
+function catalogEffortForId(id: string): ModelEffortFamily | undefined {
+    const pending = pendingPickerSpec(id);
+    if (pending) { return parseModelEffort(pending.modelId); }
+    const spec = ownValue(activeModelSpecs, id) ?? ownValue(CATALOG_ONLY_MODEL_SPECS, id);
+    if (spec?.isImageGeneration) { return undefined; }
+    // Some historical Flash SKUs predate the effort naming contract. In
+    // particular M20's catalog suffix is "low" but its picker tier is Medium.
+    if (/^MODEL_PLACEHOLDER_M(?:84|133|132|20|187|264|265|266|16|37)$/.test(id)) {
+        return parseModelEffort(STATIC_MODEL_NAME_FALLBACKS[id]);
+    }
+    const tier = parseModelEffort(spec?.modelId || pickerIds.get(id) || '');
+    if (tier && spec?.thinkingLevel && spec.thinkingLevel !== THINKING_LEVELS[tier.effort]) { return undefined; }
+    return tier;
 }
 
 export function updateModelSpec(placeholderId: string, spec: Partial<ModelSpec>): void {
@@ -1189,39 +1365,21 @@ export function updateModelSpec(placeholderId: string, spec: Partial<ModelSpec>)
     }
 }
 
-const MODEL_SPECS_ORDER_RAW = `MODEL_PLACEHOLDER_M537\nMODEL_PLACEHOLDER_M667\nMODEL_PLACEHOLDER_M681\nMODEL_PLACEHOLDER_M669\nMODEL_PLACEHOLDER_M535\nMODEL_PLACEHOLDER_M532\nMODEL_PLACEHOLDER_M533\nMODEL_PLACEHOLDER_M534\nMODEL_PLACEHOLDER_M528\nMODEL_PLACEHOLDER_M525\nMODEL_PLACEHOLDER_M526\nMODEL_PLACEHOLDER_M527\nMODEL_PLACEHOLDER_M531\nMODEL_PLACEHOLDER_M530\nMODEL_PLACEHOLDER_M578\nMODEL_PLACEHOLDER_M427\nMODEL_PLACEHOLDER_M437\nMODEL_PLACEHOLDER_M438\nMODEL_PLACEHOLDER_M417\nMODEL_PLACEHOLDER_M418\nMODEL_PLACEHOLDER_M419\nMODEL_PLACEHOLDER_M318\nMODEL_PLACEHOLDER_M319\nMODEL_PLACEHOLDER_M320\nMODEL_PLACEHOLDER_M322\nMODEL_PLACEHOLDER_M298\nMODEL_PLACEHOLDER_M299\nMODEL_PLACEHOLDER_M300\nMODEL_PLACEHOLDER_M71\nMODEL_PLACEHOLDER_M72\nMODEL_PLACEHOLDER_M73\nMODEL_PLACEHOLDER_M84\nMODEL_PLACEHOLDER_M20\nMODEL_PLACEHOLDER_M187\nMODEL_PLACEHOLDER_M198\nMODEL_PLACEHOLDER_M50\nMODEL_PLACEHOLDER_M18\nMODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\nMODEL_GOOGLE_GEMINI_2_5_FLASH\nMODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\nMODEL_PLACEHOLDER_M19\nMODEL_PLACEHOLDER_M28\nMODEL_UNSPECIFIED\nMODEL_PLACEHOLDER_M16\nMODEL_PLACEHOLDER_M36\nMODEL_PLACEHOLDER_M400\nMODEL_PLACEHOLDER_M401\nMODEL_PLACEHOLDER_M402\nMODEL_PLACEHOLDER_M403\nMODEL_PLACEHOLDER_M404\nMODEL_PLACEHOLDER_M405\nMODEL_PLACEHOLDER_M35\nMODEL_PLACEHOLDER_M26\nMODEL_OPENAI_GPT_OSS_120B_MEDIUM\nMODEL_PLACEHOLDER_M470\nMODEL_PLACEHOLDER_M21`;
+const MODEL_SPECS_ORDER_RAW = `MODEL_PLACEHOLDER_M537\nMODEL_PLACEHOLDER_M667\nMODEL_PLACEHOLDER_M681\nMODEL_PLACEHOLDER_M669\nMODEL_PLACEHOLDER_M535\nMODEL_PLACEHOLDER_M532\nMODEL_PLACEHOLDER_M533\nMODEL_PLACEHOLDER_M534\nMODEL_PLACEHOLDER_M559\nMODEL_PLACEHOLDER_M556\nMODEL_PLACEHOLDER_M557\nMODEL_PLACEHOLDER_M558\nMODEL_PLACEHOLDER_M562\nMODEL_PLACEHOLDER_M561\nMODEL_PLACEHOLDER_M528\nMODEL_PLACEHOLDER_M525\nMODEL_PLACEHOLDER_M526\nMODEL_PLACEHOLDER_M527\nMODEL_PLACEHOLDER_M531\nMODEL_PLACEHOLDER_M530\nMODEL_PLACEHOLDER_M578\nMODEL_PLACEHOLDER_M427\nMODEL_PLACEHOLDER_M437\nMODEL_PLACEHOLDER_M438\nMODEL_PLACEHOLDER_M417\nMODEL_PLACEHOLDER_M418\nMODEL_PLACEHOLDER_M419\nMODEL_PLACEHOLDER_M318\nMODEL_PLACEHOLDER_M319\nMODEL_PLACEHOLDER_M320\nMODEL_PLACEHOLDER_M322\nMODEL_PLACEHOLDER_M298\nMODEL_PLACEHOLDER_M299\nMODEL_PLACEHOLDER_M300\nMODEL_PLACEHOLDER_M71\nMODEL_PLACEHOLDER_M72\nMODEL_PLACEHOLDER_M73\nMODEL_PLACEHOLDER_M84\nMODEL_PLACEHOLDER_M20\nMODEL_PLACEHOLDER_M187\nMODEL_PLACEHOLDER_M198\nMODEL_PLACEHOLDER_M50\nMODEL_PLACEHOLDER_M18\nMODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING\nMODEL_GOOGLE_GEMINI_2_5_FLASH\nMODEL_GOOGLE_GEMINI_2_5_FLASH_LITE\nMODEL_PLACEHOLDER_M19\nMODEL_PLACEHOLDER_M28\nMODEL_UNSPECIFIED\nMODEL_PLACEHOLDER_M16\nMODEL_PLACEHOLDER_M36\nMODEL_PLACEHOLDER_M400\nMODEL_PLACEHOLDER_M401\nMODEL_PLACEHOLDER_M402\nMODEL_PLACEHOLDER_M403\nMODEL_PLACEHOLDER_M404\nMODEL_PLACEHOLDER_M405\nMODEL_PLACEHOLDER_M35\nMODEL_PLACEHOLDER_M26\nMODEL_OPENAI_GPT_OSS_120B_MEDIUM\nMODEL_PLACEHOLDER_M470\nMODEL_PLACEHOLDER_M21`;
 
 export function getModelSpecs(): ModelSpec[] {
     const order = MODEL_SPECS_ORDER_RAW.split('\n');
     const ordered: ModelSpec[] = [];
-    for (const key of order) {
-        if (activeModelSpecs[key]) {
-            const spec = activeModelSpecs[key];
-            // Only adopt a resolved name. getModelDisplayName() falls back to the raw key when it
-            // knows nothing, and this assignment mutates the shared spec object — so an unresolvable
-            // key (MODEL_UNSPECIFIED is in neither the API map nor the static fallbacks) would
-            // permanently overwrite the spec's own displayName with the placeholder string.
-            const resolvedName = getModelDisplayName(key);
-            if (resolvedName && resolvedName !== key && spec.displayName !== resolvedName) {
-                spec.displayName = resolvedName;
-                catalogRevision++;
-            }
-            ordered.push(spec);
+    for (const key of new Set([...order, ...Object.keys(activeModelSpecs), ...pickerIds.keys()])) {
+        const spec = pendingPickerSpec(key) ?? ownValue(activeModelSpecs, key);
+        if (!spec) { continue; }
+        // Never replace a spec's own label with an unresolved placeholder.
+        const resolvedName = getModelDisplayName(key);
+        if (resolvedName && resolvedName !== key && spec.displayName !== resolvedName) {
+            spec.displayName = resolvedName;
+            catalogRevision++;
         }
-    }
-    for (const [key, spec] of Object.entries(activeModelSpecs)) {
-        if (!order.includes(key)) {
-            // Only adopt a resolved name. getModelDisplayName() falls back to the raw key when it
-            // knows nothing, and this assignment mutates the shared spec object — so an unresolvable
-            // key (MODEL_UNSPECIFIED is in neither the API map nor the static fallbacks) would
-            // permanently overwrite the spec's own displayName with the placeholder string.
-            const resolvedName = getModelDisplayName(key);
-            if (resolvedName && resolvedName !== key && spec.displayName !== resolvedName) {
-                spec.displayName = resolvedName;
-                catalogRevision++;
-            }
-            ordered.push(spec);
-        }
+        ordered.push(spec);
     }
     return ordered;
 }
@@ -1232,6 +1390,7 @@ let availableImageModelIds = new Set<string>();
 function getImageGenerationSpec(identity: string): ModelSpec | undefined {
     const clean = identity.trim();
     const id = resolveModelId(clean) || clean;
+    if (pendingPickerSpec(id)) { return undefined; }
     const spec = ownValue(activeModelSpecs, id);
     if (spec?.isImageGeneration) { return spec; }
     return Object.values(activeModelSpecs).find(item => item.isImageGeneration
@@ -1337,15 +1496,14 @@ function isUnspecifiedModelValue(value: string | undefined): boolean {
 }
 
 function catalogIdForConfig(config: ModelConfig, specMap: Map<string, ModelSpec>): string {
-    if (config.modelId && config.modelId.trim()) {
-        return config.modelId.trim().toLowerCase();
-    }
     const resolved = resolveModelId(config.model) || config.model.trim();
     const spec = specMap.get(resolved);
-    return spec?.modelId ? spec.modelId.trim().toLowerCase() : '';
+    return (pickerCatalogSku(config.modelId?.trim() || '', spec) || spec?.modelId || '').toLowerCase();
 }
 
 function effortRankForCatalogId(catalogId: string): number {
+    const tier = parseModelEffort(catalogId);
+    if (tier) { return ORCHESTRATOR_EFFORT_ORDER.indexOf(tier.effort); }
     const match = ORCHESTRATOR_EFFORT_SUFFIX.exec(catalogId);
     if (!match) { return -1; }
     return ORCHESTRATOR_EFFORT_ORDER.indexOf(match[1].toLowerCase() as typeof ORCHESTRATOR_EFFORT_ORDER[number]);
@@ -1365,7 +1523,7 @@ function resolveRoleCandidates(
         if (!model || isUnspecifiedModelValue(model) || seen.has(model)) { continue; }
         const catalogId = catalogIdForConfig(config, specMap);
         if (!catalogId || isFixedCoordinatorCatalogId(catalogId)) { continue; }
-        const stem = catalogId.replace(ORCHESTRATOR_EFFORT_SUFFIX, '');
+        const stem = parseModelEffort(catalogId)?.stem ?? catalogId.replace(ORCHESTRATOR_EFFORT_SUFFIX, '');
         if (!familySet.has(stem)) { continue; }
         seen.add(model);
         out.push({ model, label: config.label.trim() || getModelDisplayName(model), catalogId, stem });
@@ -1475,9 +1633,8 @@ export function resolveOrchestratorSettings(
 export function getModelThinkingEffortLabel(model: string, language: Language = 'en'): string {
     const resolved = resolveModelId(model) || model.trim();
     if (!resolved) { return ''; }
-    const spec = getModelSpecs().find(s => s.placeholderId === resolved || s.modelId === resolved) ?? getCatalogModelSpec(resolved);
-    const catalogId = (spec?.modelId || resolved).toLowerCase();
-    const match = ORCHESTRATOR_EFFORT_SUFFIX.exec(catalogId);
+    const spec = getCatalogModelSpec(resolved);
+    const effort = getModelEffortFamily(resolved)?.effort ?? (spec?.modelId.endsWith('-max') ? 'max' : undefined);
     const labels: Record<string, readonly [string, string]> = {
         low: ['Low', '低'],
         medium: ['Medium', '中'],
@@ -1486,8 +1643,8 @@ export function getModelThinkingEffortLabel(model: string, language: Language = 
         max: ['Max', '最高'],
     };
     const pick = (en: string, zh: string): string => (language === 'zh' ? zh : language === 'both' ? `${en} / ${zh}` : en);
-    if (match) {
-        const pair = labels[match[1].toLowerCase()];
+    if (effort) {
+        const pair = labels[effort];
         if (pair) { return pick(pair[0], pair[1]); }
     }
     if (spec?.thinkingLevel === 100) { return pick('Extra High', '超高'); }

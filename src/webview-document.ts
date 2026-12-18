@@ -53,8 +53,9 @@ import type {
     SwarmGroupAttributionSpec,
 } from './daily-ledger';
 import { buildPricingTabContent, getPricingTabStyles } from './pricing-panel';
-import { createBatchPricingLookup, getOrchestratorBaseMapping, PricingStore, selectPricingModel, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
+import { cacheWriteRates, createBatchPricingLookup, getOrchestratorBaseMapping, PricingStore, selectPricingModel, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
 import type { GMCallEntry, GMConversationData, GMSummary } from './gm-tracker';
+import { cacheWriteSplit } from './gm/types';
 import { isValidCallTimestamp } from './gm/parser';
 import { extractValidStepAnchor } from './gm/tracker';
 import type { RequestHistoryCall } from './core/request-history';
@@ -117,7 +118,6 @@ import {
 import { DailyStore, type DailyStoreState } from './daily-store';
 import {
     maskAccountText,
-    maskedOutputKeys,
     maskModelConfigOutput,
     maskQuotaCapOutput,
 } from './core/privacy-mask';
@@ -749,10 +749,10 @@ function requestModelLookup(custom: Record<string, ModelPricing>, mode?: Orchest
         if (!price) { return { ...meta, tariff: null }; }
         let tariff = tariffs.get(price);
         if (!tariff) {
+            const { cacheWrite5m, cacheWrite1h } = cacheWriteRates(price);
             tariff = {
                 inUsd: price.input, outUsd: price.output, cacheReadUsd: price.cacheRead,
-                cacheWrite5mUsd: price.cacheWrite5m ?? price.cacheWrite,
-                cacheWrite1hUsd: price.cacheWrite1h,
+                cacheWrite5mUsd: cacheWrite5m, cacheWrite1hUsd: cacheWrite1h,
                 thinkingUsd: price.thinking ?? price.output,
             };
             tariffs.set(price, tariff);
@@ -767,7 +767,12 @@ function measuredCacheTokens(call: RequestHistoryCall) {
         && typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
     const read = measure(nullable ? call.cacheReadTokensNullable : call.cacheReadTokens);
     const created = measure(nullable ? call.cacheCreationTokensNullable : call.cacheCreationTokens);
-    return { cacheReadTokens: read, cacheCreationTokens: created, cacheTelemetryAvailable: read !== null || created !== null };
+    const split = cacheWriteSplit(measure(call.cacheCreation5mTokens), measure(call.cacheCreation1hTokens));
+    return {
+        cacheReadTokens: read, cacheCreationTokens: created, ...split,
+        cacheTelemetryAvailable: read !== null || created !== null
+            || split.cacheCreation5mTokens !== undefined || split.cacheCreation1hTokens !== undefined,
+    };
 }
 
 // Only an execution and its first step prove a duplicate within a trajectory.
@@ -820,14 +825,19 @@ function encodeRequestHistory(display: DisplayMetadata, live: RequestLedgerRow[]
                 model: exact, modelDisplay: '', responseModel: exact, createdAt: c.createdAt,
             }).tariff;
             const cache = measuredCacheTokens(c);
-            calls.push([
+            const row: typeof calls[number] = [
                 display.displayRequestHandle(identity.sessionHandle, fingerprint),
                 index(models, c.modelDisplay || resolveModelId(c.model) || c.model || tBi('Unknown', '未知模型')),
                 exact ? index(models, exact) : null, timestamp,
                 c.inputTokens, c.outputTokens, c.thinkingTokens, cache.cacheReadTokens, cache.cacheCreationTokens,
                 c.ttftSeconds > 0 ? c.ttftSeconds : null, c.streamingSeconds > 0 ? c.streamingSeconds : null,
                 c.hasError ?? null, c.retries ?? null, rate ? index(tariffs, rate) : null,
-            ]);
+            ];
+            // Keep the legacy tuple intact when the provider reported no lifetimes.
+            const { cacheCreation5mTokens: five, cacheCreation1hTokens: hour } = cache;
+            if (five !== undefined || hour !== undefined) { row.push(five ?? null); }
+            if (hour !== undefined) { row.push(hour); }
+            calls.push(row);
         }
         if (calls.length) {
             // Put the distinguishing code before the text that narrow tables truncate.
@@ -930,7 +940,8 @@ function buildRequestLedgerRowsFromTelemetry(options: {
                 turnIndex: ++turnIndex,
                 tariff,
                 isPriceableUnpriced: !tariff && ((call.inputTokens ?? 0) > 0 || (call.outputTokens ?? 0) > 0
-                    || (cache.cacheReadTokens ?? 0) > 0 || (cache.cacheCreationTokens ?? 0) > 0),
+                    || (cache.cacheReadTokens ?? 0) > 0 || (cache.cacheCreationTokens ?? 0) > 0
+                    || (cache.cacheCreation5mTokens ?? 0) > 0 || (cache.cacheCreation1hTokens ?? 0) > 0),
             });
         }
     }
@@ -1784,18 +1795,18 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
     );
 
     const monthCosts = pricingStore && dailyStore?.getMonthCostBreakdown(nowDate.getFullYear(), nowDate.getMonth() + 1);
-    const modelKey = monthCosts && privacyMasked ? maskedOutputKeys(monthCosts.models.map(model => model.name)) : undefined;
     const pricingHtml = pricingStore
         ? buildPricingTabContent(
             gmFullSummary,
             pricingStore,
-            monthCosts && modelKey ? { ...monthCosts, models: monthCosts.models.map(model => ({ ...model, name: modelKey(model.name) })) } : monthCosts,
+            monthCosts,
             ledgerSettled,
             todayLedgerActive,
             [usage, ...allUsages].some(item => (item?.imageGenStepCount || 0) > 0),
             {
                 orchestratorSettings: params.orchestratorSettings,
                 ledgerDateKey: params.ledgerDateKey,
+                privacyMasked,
                 now,
                 copyRegister,
                 orchestratorPricingMode,

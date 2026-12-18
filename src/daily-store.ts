@@ -5,6 +5,7 @@
 
 import type { ActivityArchive, ActivitySummary } from './activity-tracker';
 import type { GMSummary, GMModelStats } from './gm-tracker';
+import { addCacheWriteSplit, cacheWriteSplit, type CacheWriteSplit } from './gm/types';
 import {
     UNATTRIBUTED_WORKSPACE_KEY,
     addCallToWorkspaceBreakdown,
@@ -23,7 +24,7 @@ import {
 } from './daily-ledger';
 import { normalizeModelDisplayName } from './models';
 import type { ModelPricing } from './pricing-store';
-import { DEFAULT_PRICING, findPricingForDate, costFromTokens } from './pricing-store';
+import { DEFAULT_PRICING, calculateUsageCosts, findPricingForDate, costFromTokens, hasUnavailableCacheWrites } from './pricing-store';
 import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from './telemetry-metrics';
 
 export type { SurfaceUsageStats, UsageSurface, WorkspaceUsageStats };
@@ -41,7 +42,7 @@ export interface ModelCycleStats {
 }
 
 /** Per-model GM breakdown within a cycle */
-export interface GMModelCycleStats {
+export interface GMModelCycleStats extends CacheWriteSplit {
     calls: number;
     credits: number;
     inputTokens: number;
@@ -67,7 +68,7 @@ export interface GMModelCycleStats {
 }
 
 /** Per-call record persisted for idempotent late-day merging & cross-host 3-way reconciliation. */
-export interface DailyMergedLateCall {
+export interface DailyMergedLateCall extends CacheWriteSplit {
     /** Original rollover projection retained only for the two most recent archived dates. */
     fromDaySnapshot?: true;
     callId: string;
@@ -317,6 +318,7 @@ export function buildGMPerModelStats(
             estimatedCost: costPerModel?.[name],
             cacheReadTokens: ms.totalCacheRead,
             cacheCreationTokens: ms.totalCacheCreation,
+            ...cacheWriteSplit(ms.totalCacheCreation5m, ms.totalCacheCreation1h),
         };
         if (ms.avgStreaming > 0) {
             entry.avgStreaming = ms.avgStreaming;
@@ -800,6 +802,8 @@ export function mergeLateCallsIntoCycle(
         const cacheCreate = safeNonNeg(call.cacheCreationTokens);
         const credits = safeNonNeg(call.credits);
         const cost = safeNonNeg(call.estimatedCost);
+        const writes = cacheWriteSplit(call.cacheCreation5mTokens, call.cacheCreation1hTokens);
+        const pricedWrite = !call.unpriced && (writes.cacheCreation5mTokens || writes.cacheCreation1hTokens);
         const callSurface = normalizeUsageSurface(call.surface ?? fallbackSurface);
 
         runningGmCalls += 1;
@@ -826,7 +830,8 @@ export function mergeLateCallsIntoCycle(
                 cacheHitRate: cacheRead > 0 ? 1 : 0,
                 cacheReadTokens: cacheRead,
                 cacheCreationTokens: cacheCreate,
-                ...(cost > 0 ? { estimatedCost: cost } : {}),
+                ...writes,
+                ...(cost > 0 || pricedWrite ? { estimatedCost: cost } : {}),
             };
             if (typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0) {
                 entry.avgStreaming = call.streamingSeconds;
@@ -848,7 +853,8 @@ export function mergeLateCallsIntoCycle(
             prevMs.thinkingTokens = safeNonNeg(prevMs.thinkingTokens) + thinkTok;
             prevMs.cacheReadTokens = safeNonNeg(prevMs.cacheReadTokens) + cacheRead;
             prevMs.cacheCreationTokens = safeNonNeg(prevMs.cacheCreationTokens) + cacheCreate;
-            if (cost > 0) {
+            addCacheWriteSplit(prevMs, writes);
+            if (cost > 0 || pricedWrite) {
                 prevMs.estimatedCost = safeNonNeg(prevMs.estimatedCost) + cost;
             }
             if (typeof call.ttftSeconds === 'number' && Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0) {
@@ -890,6 +896,7 @@ export function mergeLateCallsIntoCycle(
             addSurfaceStats(sb, {
                 calls: 1, inputTokens: inTok, outputTokens: outTok, thinkingTokens: thinkTok,
                 cacheReadTokens: cacheRead, cacheCreationTokens: cacheCreate, credits, estimatedCost: cost,
+                ...writes,
             });
             next.surfaceBreakdown[callSurface] = sb;
         }
@@ -903,6 +910,7 @@ export function mergeLateCallsIntoCycle(
                 {
                     inputTokens: inTok, outputTokens: outTok, thinkingTokens: thinkTok,
                     cacheReadTokens: cacheRead, cacheCreationTokens: cacheCreate,
+                    ...writes,
                     credits, estimatedCost: cost, unpriced: call.unpriced, authority: call.authority, surface: callSurface,
                 },
                 callSurface,
@@ -1004,6 +1012,7 @@ function sanitizeSurfaceBucket(raw: unknown): SurfaceUsageStats | null {
         thinkingTokens: safeNonNegUnknown(s.thinkingTokens),
         cacheReadTokens: safeNonNegUnknown(s.cacheReadTokens),
         cacheCreationTokens: safeNonNegUnknown(s.cacheCreationTokens),
+        ...cacheWriteSplit(s.cacheCreation5mTokens, s.cacheCreation1hTokens),
         credits: safeNonNegUnknown(s.credits),
         estimatedCost: safeNonNegUnknown(s.estimatedCost),
     };
@@ -1068,6 +1077,7 @@ function sanitizeImportedCycleEntry(raw: unknown, dateKey: string): DailyCycleEn
             const r = mv as Record<string, unknown>;
             const entry: GMModelCycleStats = {
                 calls: safeNonNegUnknown(r.calls),
+                ...cacheWriteSplit(r.cacheCreation5mTokens, r.cacheCreation1hTokens),
                 credits: safeNonNegUnknown(r.credits),
                 inputTokens: safeNonNegUnknown(r.inputTokens),
                 outputTokens: safeNonNegUnknown(r.outputTokens),
@@ -1121,7 +1131,9 @@ function sanitizeImportedCycleEntry(raw: unknown, dateKey: string): DailyCycleEn
             if (!cid || cid === '__proto__' || cid === 'constructor' || cid === 'prototype') { continue; }
             if (!cv || typeof cv !== 'object' || Array.isArray(cv)) { continue; }
             const r = cv as Record<string, unknown>;
-            const createdAt = typeof r.createdAt === 'string' && r.createdAt.trim() ? r.createdAt : `${dateKey}T00:00:00Z`;
+            const writes = cacheWriteSplit(r.cacheCreation5mTokens, r.cacheCreation1hTokens);
+            const createdAt = typeof r.createdAt === 'string' && r.createdAt.trim() ? r.createdAt
+                : (writes.cacheCreation5mTokens || writes.cacheCreation1hTokens ? '' : `${dateKey}T00:00:00Z`);
             const parsedMs = Date.parse(createdAt);
             const createdAtMs = typeof r.createdAtMs === 'number' && Number.isFinite(r.createdAtMs) && r.createdAtMs >= 0
                 ? r.createdAtMs
@@ -1138,6 +1150,7 @@ function sanitizeImportedCycleEntry(raw: unknown, dateKey: string): DailyCycleEn
                 thinkingTokens: safeNonNegUnknown(r.thinkingTokens),
                 cacheReadTokens: safeNonNegUnknown(r.cacheReadTokens),
                 cacheCreationTokens: safeNonNegUnknown(r.cacheCreationTokens),
+                ...writes,
                 credits: safeNonNegUnknown(r.credits),
                 estimatedCost: safeNonNegUnknown(r.estimatedCost),
                 ...(sanitizeOptionalNonNeg(r.ttftSeconds) !== undefined ? { ttftSeconds: sanitizeOptionalNonNeg(r.ttftSeconds) } : {}),
@@ -1289,9 +1302,8 @@ export class DailyStore {
      * idempotent, so a row whose model is still unknown today gets filled by whichever
      * future release adds that price.
      *
-     * What it writes is an UNDERESTIMATE, and is flagged `costBackfilled` to say so:
-     * GMModelCycleStats never kept cache tokens, so only input + output + thinking survive
-     * to be re-priced. A model that resolves to no pricing at all is left alone with its
+     * Legacy rows may lack cache counts. Only explicitly classified writes
+     * have a known lifetime. A model with missing rates is left alone with its
      * cost still absent — writing 0 there would be indistinguishable from a real $0 day.
      *
      * Returns the number of per-model rows filled.
@@ -1311,14 +1323,20 @@ export class DailyStore {
 
                 for (const [modelKey, gms] of Object.entries(cycle.gmModelStats)) {
                     if (gms.estimatedCost !== undefined) { continue; }
-                    const pricing = findPricingForDate(modelKey, customPricing, date, base);
-                    if (!pricing) { continue; }
-                    const cost = costFromTokens({
-                        inputTokens: gms.inputTokens,
-                        outputTokens: gms.outputTokens,
-                        thinkingTokens: gms.thinkingTokens,
-                        cacheReadTokens: gms.cacheReadTokens || 0,
-                    }, pricing);
+                    const usage = { ...gms, cacheReadTokens: gms.cacheReadTokens ?? 0 };
+                    let cost: number;
+                    if ((gms.cacheCreation5mTokens || gms.cacheCreation1hTokens) && cycle.lateMergedCalls && !opts?.basePricing) {
+                        // A local archive day can span two different UTC write tariffs.
+                        const calls = Object.values(cycle.lateMergedCalls).filter(c => c.modelKey === modelKey)
+                            .map(c => ({ ...c, model: c.modelId || modelKey }));
+                        const result = calculateUsageCosts(modelKey, usage, customPricing, { calls, callCount: gms.calls, at: date });
+                        if (!result.pricing) { continue; }
+                        cost = result.totalCost;
+                    } else {
+                        const pricing = findPricingForDate(modelKey, customPricing, date, base);
+                        if (!pricing || hasUnavailableCacheWrites(gms, pricing)) { continue; }
+                        cost = costFromTokens(usage, pricing);
+                    }
                     if (cost <= 0) { continue; }
 
                     gms.estimatedCost = cost;

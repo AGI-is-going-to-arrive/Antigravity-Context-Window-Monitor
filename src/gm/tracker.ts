@@ -20,12 +20,16 @@ import type {
     RecentErrorEntry,
     ToolCatalogEntry,
 } from './types';
-import { cloneConversationData, cloneTokenBreakdownGroups, slimSummaryForPersistence } from './types';
+import {
+    addCacheWriteTotals, cacheWriteTotals, type CacheWriteTotals, cloneConversationData,
+    cloneReadOnlyConversationData, cloneTokenBreakdownGroups, slimSummaryForPersistence,
+} from './types';
 import { isHashedAccountId, scrubErrorState } from '../core/v2-state-projection';
 import {
     parseGMEntry,
     maybeEnrichCallsFromTrajectory,
-    mergeGMCallEntries,
+    matchGMCalls,
+    mergeMatchedGMCalls,
     applyTrajectoryModelHints,
     isValidCallTimestamp,
     shouldEnrichConversation,
@@ -34,7 +38,7 @@ import {
     deduplicateApiErrorText,
     extractCheckpointsFromTrajectorySteps,
 } from './parser';
-import { buildSummaryFromConversations, normalizeGMSummary, parseErrorCode, normalizeErrorMessage, MAX_RECENT_ERRORS } from './summary';
+import { buildSummaryFromConversations, normalizeGMSummary, sameGMSummaryContent, parseErrorCode, normalizeErrorMessage, MAX_RECENT_ERRORS } from './summary';
 import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from '../telemetry-metrics';
 import {
     LATE_CROSS_MIDNIGHT_WINDOW_MS,
@@ -127,23 +131,70 @@ function isLegacyExecOnlyIdentity(identity: string): boolean {
     return Boolean(identity) && identity.startsWith('exec:') && !identity.includes('|');
 }
 
+/** Only archival and step-less identities can acquire a timestamp. Keep
+ * the exact fingerprint format, including the last created: delimiter. */
+function datedIdentity(identity: string): { key: string; time: number } | null {
+    if (!identity.startsWith('archive|') && !(identity.startsWith('exec:') && identity.includes('|nostep|'))) {
+        return null;
+    }
+    const start = identity.lastIndexOf('|created:');
+    const end = identity.indexOf('|in:', start);
+    if (start < 0 || end < 0) { return null; }
+    const date = identity.slice(start + '|created:'.length, end);
+    return {
+        key: identity.slice(0, start) + identity.slice(end),
+        time: isValidCallTimestamp(date) ? Date.parse(date) : NaN,
+    };
+}
+
 /** Enriching a missing timestamp must not turn an already recorded call into a new one. */
 function sameLedgerCallIdentity(previous: string, current: string): boolean {
     if (previous === current) { return true; }
-    const withoutDate = (identity: string): { key: string; date: string } | null => {
-        const isArchive = identity.startsWith('archive|');
-        const isNoStepExec = !isArchive && identity.startsWith('exec:') && identity.includes('|nostep|');
-        if (!isArchive && !isNoStepExec) { return null; }
-        const start = identity.lastIndexOf('|created:');
-        const end = identity.indexOf('|in:', start);
-        if (start < 0 || end < 0) { return null; }
-        return { key: identity.slice(0, start) + identity.slice(end), date: identity.slice(start + '|created:'.length, end) };
-    };
-    const old = withoutDate(previous);
-    const next = withoutDate(current);
-    if (!old || !next || old.key !== next.key) { return false; }
-    return !isValidCallTimestamp(old.date) || !isValidCallTimestamp(next.date)
-        || Date.parse(old.date) === Date.parse(next.date);
+    const old = datedIdentity(previous);
+    const next = old && datedIdentity(current);
+    return !!old && !!next && old.key === next.key
+        && (Number.isNaN(old.time) || Number.isNaN(next.time) || old.time === next.time);
+}
+
+/** Rebuilt with the surviving prefix on rewind, never persisted. An unknown
+ * time matches every instant for that key, but two known times must agree. */
+class AcknowledgedCalls {
+    private readonly exact = new Set<string>();
+    private readonly dates = new Map<string, Set<number>>();
+    // Multiple acknowledged slots may have the same incomplete fingerprint.
+    private readonly undated = new Map<string, number>();
+
+    get empty(): boolean { return !this.exact.size && !this.dates.size && !this.undated.size; }
+    get hasUndated(): boolean { return this.undated.size > 0; }
+
+    add(identity: string, previous?: string): void {
+        if (previous === identity) { return; }
+        if (previous && this.undated.size) {
+            const old = datedIdentity(previous);
+            if (old && Number.isNaN(old.time)) {
+                const count = this.undated.get(old.key) ?? 0;
+                if (count > 1) { this.undated.set(old.key, count - 1); }
+                else { this.undated.delete(old.key); }
+            }
+        }
+        const dated = datedIdentity(identity);
+        if (!dated) { this.exact.add(identity); return; }
+        if (Number.isNaN(dated.time)) {
+            this.undated.set(dated.key, (this.undated.get(dated.key) ?? 0) + 1);
+            return;
+        }
+        const times = this.dates.get(dated.key);
+        if (times) { times.add(dated.time); }
+        else { this.dates.set(dated.key, new Set([dated.time])); }
+    }
+
+    has(identity: string): boolean {
+        const dated = datedIdentity(identity);
+        if (!dated) { return this.exact.has(identity); }
+        if (this.undated.has(dated.key)) { return true; }
+        const times = this.dates.get(dated.key);
+        return !!times && (Number.isNaN(dated.time) || times.has(dated.time));
+    }
 }
 
 /**
@@ -202,6 +253,21 @@ export function shouldDeferInFlightTrailingCall(call: GMCallEntry): boolean {
     return false;
 }
 
+// Only the parsed instant is stable. Validate the raw string on every
+// lookup; enrichment may edit a call in place and local midnight can move.
+type DatedCall = Pick<GMCallEntry, 'createdAt'>;
+const parsedTimes = new WeakMap<DatedCall, { raw: string; ms: number }>();
+
+function callTimestamp(call: DatedCall): number {
+    const raw = call.createdAt;
+    if (!raw) { return NaN; }
+    const known = parsedTimes.get(call);
+    if (known?.raw === raw) { return known.ms; }
+    const ms = isValidCallTimestamp(raw) ? Date.parse(raw) : NaN;
+    parsedTimes.set(call, { raw, ms });
+    return ms;
+}
+
 /**
  * Compute right-to-left minimum valid `createdAt` timestamp (ms) across `calls`.
  * Undated calls (`createdAt === ''`) cannot have occurred after a later dated call in the
@@ -212,13 +278,8 @@ export function computeSuffixMinValidTimestamps(calls: readonly Pick<GMCallEntry
     const suffixMin = new Float64Array(n);
     let currentMin = Infinity;
     for (let i = n - 1; i >= 0; i--) {
-        const raw = calls[i].createdAt;
-        if (raw && isValidCallTimestamp(raw)) {
-            const parsed = Date.parse(raw);
-            if (!Number.isNaN(parsed) && parsed < currentMin) {
-                currentMin = parsed;
-            }
-        }
+        const ms = callTimestamp(calls[i]);
+        if (ms < currentMin) { currentMin = ms; }
         suffixMin[i] = currentMin;
     }
     return suffixMin;
@@ -230,8 +291,8 @@ function ledgerTimeLookup(calls: readonly GMCallEntry[]) {
     let suffix: Float64Array | undefined;
     let offset = 0;
     return (index: number): number => {
-        const raw = calls[index].createdAt;
-        if (raw && isValidCallTimestamp(raw)) { return Date.parse(raw); }
+        const ms = callTimestamp(calls[index]);
+        if (Number.isFinite(ms)) { return ms; }
         if (!suffix || index < offset) {
             offset = index;
             suffix = computeSuffixMinValidTimestamps(index ? calls.slice(index) : calls);
@@ -280,7 +341,10 @@ function parseLedgerDedupPosition(dedupKey: string): { conversationId: string; i
 /** Deduplicate checkpoint summaries from multiple GM calls, keyed by stepIndex */
 function deduplicateCheckpoints(calls: GMCallEntry[]): GMCheckpointSummary[] {
     const byStep = new Map<number, GMCheckpointSummary>();
+    const seen = new Set<GMCallEntry['checkpointSummaries']>();
     for (const call of calls) {
+        if (!call.checkpointSummaries.length || seen.has(call.checkpointSummaries)) { continue; }
+        seen.add(call.checkpointSummaries);
         for (const cp of call.checkpointSummaries) {
             const existing = byStep.get(cp.stepIndex);
             if (!existing || cp.fullText.length > existing.fullText.length) {
@@ -294,7 +358,10 @@ function deduplicateCheckpoints(calls: GMCallEntry[]): GMCheckpointSummary[] {
 /** Deduplicate system context items from multiple GM calls, keyed by type+stepIndex */
 function deduplicateSystemContextItems(calls: GMCallEntry[]): GMSystemContextItem[] {
     const byKey = new Map<string, GMSystemContextItem>();
+    const seen = new Set<GMCallEntry['systemContextItems']>();
     for (const call of calls) {
+        if (!call.systemContextItems.length || seen.has(call.systemContextItems)) { continue; }
+        seen.add(call.systemContextItems);
         for (const item of call.systemContextItems) {
             const key = `${item.type}:${item.stepIndex}`;
             const existing = byKey.get(key);
@@ -311,17 +378,6 @@ const IDLE_ERROR_BACKOFF_BASE_MS = 60 * 1000;
 const IDLE_ERROR_BACKOFF_MAX_MS = 10 * 60 * 1000;
 /** Bounded concurrency for GMTracker.fetchAll() per-conversation RPC fetches. */
 export const GM_FETCH_CONCURRENCY = 3;
-
-function sameStepIndices(a: number[], b: number[]): boolean {
-    return a.length === b.length && a.every((v, idx) => v === b[idx]);
-}
-
-function hasConflictingExecutionId(
-    a: Pick<GMCallEntry, 'executionId'>,
-    b: Pick<GMCallEntry, 'executionId'>,
-): boolean {
-    return Boolean(a.executionId && b.executionId && a.executionId !== b.executionId);
-}
 
 // Worker GM records can omit timestamps. Read the indexed planner steps for the
 // recent calls shown by the ledger, bounded independently of the worker's history.
@@ -359,74 +415,33 @@ async function dateRecentMemberCalls(
     }
 }
 
-function inheritEnrichedCallFields(calls: GMCallEntry[], cachedCalls: GMCallEntry[] | undefined): GMCallEntry[] {
-    if (!cachedCalls || cachedCalls.length === 0 || calls.length === 0) { return calls; }
-
-    const cachedByMatchKey = new Map<string, GMCallEntry[]>();
-    const cachedByExecId = new Map<string, GMCallEntry[]>();
-    for (const prev of cachedCalls) {
-        const matchKey = buildGMMatchKey(prev);
-        const byKey = cachedByMatchKey.get(matchKey);
-        if (byKey) { byKey.push(prev); } else { cachedByMatchKey.set(matchKey, [prev]); }
-        if (prev.executionId) {
-            const byExec = cachedByExecId.get(prev.executionId);
-            if (byExec) { byExec.push(prev); } else { cachedByExecId.set(prev.executionId, [prev]); }
-        }
+/** Internal readers can opt into frozen broadcast fields. All other data,
+ * including the model configs and error/tool catalogs, stays detached. */
+function copySummary(summary: GMSummary, mode?: 'readonly'): GMSummary {
+    const view: GMSummary = {
+        ...summary,
+        conversations: summary.conversations.map(mode === 'readonly' ? cloneReadOnlyConversationData : cloneConversationData),
+        contextGrowth: summary.contextGrowth.map(point => ({ ...point })),
+        latestTokenBreakdown: cloneTokenBreakdownGroups(summary.latestTokenBreakdown),
+        modelBreakdown: Object.fromEntries(Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, {
+            ...stats,
+            promptSectionTitles: [...stats.promptSectionTitles],
+            completionConfig: stats.completionConfig ? { ...stats.completionConfig } : null,
+        }])),
+        stopReasonCounts: { ...summary.stopReasonCounts },
+        retryErrorCodes: { ...summary.retryErrorCodes },
+        toolCallCounts: { ...summary.toolCallCounts },
+        recentErrors: [...summary.recentErrors],
+    };
+    for (const field of ['toolCallCountsByConv', 'retryErrorCodesByConv'] as const) {
+        const counts = summary[field];
+        if (counts) { view[field] = Object.fromEntries(Object.entries(counts).map(([id, row]) => [id, { ...row }])); }
     }
-
-    const callsExecIdCount = new Map<string, number>();
-    for (const call of calls) {
-        if (call.executionId) {
-            callsExecIdCount.set(call.executionId, (callsExecIdCount.get(call.executionId) ?? 0) + 1);
-        }
-    }
-
-    return calls.map((call, i) => {
-        let prev: GMCallEntry | undefined;
-
-        const exactMatches = cachedByMatchKey.get(buildGMMatchKey(call));
-        if (exactMatches && exactMatches.length === 1 && !hasConflictingExecutionId(call, exactMatches[0])) {
-            prev = exactMatches[0];
-        }
-
-        if (!prev && call.executionId) {
-            const execCandidates = cachedByExecId.get(call.executionId) || [];
-            if (execCandidates.length === 1 && callsExecIdCount.get(call.executionId) === 1) {
-                prev = execCandidates[0];
-            } else if (execCandidates.length > 0 && call.stepIndices.length > 0) {
-                const overlapping = execCandidates.filter(c =>
-                    c.stepIndices.some(idx => call.stepIndices.includes(idx)),
-                );
-                if (overlapping.length === 1) {
-                    prev = overlapping[0];
-                }
-            }
-        }
-
-        if (!prev && i < cachedCalls.length) {
-            const candidate = cachedCalls[i];
-            if (!hasConflictingExecutionId(call, candidate)) {
-                const stepsMatch = call.stepIndices.length > 0 && candidate.stepIndices.length > 0
-                    && sameStepIndices(call.stepIndices, candidate.stepIndices);
-                const fallbackMatch = candidate.startStepIndex === call.startStepIndex
-                    && candidate.inputTokens === call.inputTokens
-                    && candidate.outputTokens === call.outputTokens;
-                if (stepsMatch || fallbackMatch) {
-                    prev = candidate;
-                }
-            }
-        }
-
-        if (!prev) { return call; }
-        const merged = mergeGMCallEntries(call, prev);
-        if (merged.modelAccuracy !== 'exact' && prev.modelAccuracy === 'exact') {
-            return { ...merged, modelAccuracy: 'exact' };
-        }
-        return merged;
-    });
+    if (summary.recentErrorEntries) { view.recentErrorEntries = summary.recentErrorEntries.map(row => ({ ...row })); }
+    if (summary.uniqueErrors) { view.uniqueErrors = summary.uniqueErrors.map(row => ({ ...row })); }
+    if (summary.toolCatalog) { view.toolCatalog = summary.toolCatalog.map(row => ({ ...row })); }
+    return view;
 }
-
-// PendingArchiveEntry is now defined in ./types and re-exported from this module.
 
 export class GMTracker {
     private _cache = new Map<string, GMConversationData>();
@@ -499,7 +514,7 @@ export class GMTracker {
      *  and detects equal-length or longer branch rewinds via prefix comparison. */
     #ledgerCallIdentities = new Map<string, string[]>();
     /** Per-conversation set of durably acknowledged logical call identities (handles out-of-order persistence without cursor skipping). */
-    #ledgerAcknowledgedIds = new Map<string, Set<string>>();
+    #ledgerAcknowledgedIds = new Map<string, AcknowledgedCalls>();
     /** Conversations reverted all the way to stepCount === 0 since the last getNewCallsSinceLastRecord() call. */
     #pendingRevertedCascadeIds = new Set<string>();
     /** Whether fetchAll() has successfully repopulated calls[] since restore.
@@ -712,9 +727,6 @@ export class GMTracker {
                 }
             }
 
-            const alreadyHydrated = !!cached
-                && cached.calls.length > 0
-                && cached.calls.every(call => isValidCallTimestamp(call.createdAt));
             // A selected, idle conversation can receive delayed GM records even when the
             // summary revision stays unchanged. Bound that probe to one per minute.
             const watchForLateCalls = t.cascadeId === activeCascadeId || (t.manifestMember === true && !t.killed);
@@ -728,7 +740,8 @@ export class GMTracker {
                 && !needsActiveProbe
                 && !retryingAfterBackoff
                 && cached.totalSteps === t.stepCount
-                && (alreadySettledAtSteps || (alreadyHydrated && !t.trajectoryId && !t.lastModifiedTime));
+                && (alreadySettledAtSteps || (!t.trajectoryId && !t.lastModifiedTime
+                    && cached.calls.length > 0 && cached.calls.every(call => isValidCallTimestamp(call.createdAt))));
 
             if (canSkipIdle) {
                 cached.isRunning = isRunning;
@@ -746,7 +759,13 @@ export class GMTracker {
                 }
 
                 const previous = trajectoryReplaced ? undefined : cached;
-                let calls = inheritEnrichedCallFields(rawGM.map(parseGMEntry), previous?.calls);
+                const lightweight = rawGM.map(parseGMEntry);
+                const matches = previous?.calls.length && lightweight.length
+                    ? matchGMCalls(lightweight, previous.calls) : undefined;
+                // A checkpoint already requires the full trajectory. Otherwise
+                // cached fields (e.g. user anchors) can avoid a redundant RPC.
+                let needsFallback = !t.manifestMember && lightweight.some(call => call.checkpointIndex > 0);
+                let calls = matches && !needsFallback ? mergeMatchedGMCalls(lightweight, matches) : lightweight;
                 const recentWorkerCalls = t.manifestMember ? calls.slice(-20) : [];
                 const enrichKey = [t.stepCount, calls.length, recentWorkerCalls.filter(c => isValidCallTimestamp(c.createdAt)).length,
                     recentWorkerCalls.length ? buildGMMatchKey(recentWorkerCalls[recentWorkerCalls.length - 1]) : ''].join(':');
@@ -764,7 +783,7 @@ export class GMTracker {
                         enrichmentFailed = true;
                     }
                 }
-                if (!t.manifestMember && !skipCachedEnrichment && shouldEnrichConversation(t.stepCount, calls)) {
+                if (!t.manifestMember && !skipCachedEnrichment && (needsFallback || shouldEnrichConversation(t.stepCount, calls))) {
                     try {
                         const fullResp = await rpcCall(ls, 'GetCascadeTrajectory',
                             { cascadeId: t.cascadeId, ...meta }, 60000, signal) as Record<string, unknown>;
@@ -773,13 +792,9 @@ export class GMTracker {
                             trajectorySteps = trajectory.steps;
                         }
                         const embeddedRawGM = (trajectory.generatorMetadata || []) as Record<string, unknown>[];
-                        if (embeddedRawGM.length > 0) {
-                            calls = maybeEnrichCallsFromTrajectory(
-                                calls,
-                                embeddedRawGM.map(parseGMEntry),
-                            );
-                        }
-                        calls = applyTrajectoryModelHints(calls, trajectorySteps);
+                        const enriched = maybeEnrichCallsFromTrajectory(lightweight, embeddedRawGM.map(parseGMEntry));
+                        calls = applyTrajectoryModelHints(enriched, trajectorySteps);
+                        needsFallback = true;
                         if (!isRunning) {
                             this.#enrichedSnapshots.set(t.cascadeId, enrichKey);
                         }
@@ -791,6 +806,9 @@ export class GMTracker {
                         // Enrichment is best-effort only; keep lightweight GM payload.
                     }
                 }
+                // Only fill gaps after combining both fresh sources. An inherited
+                // measurement would otherwise mask a later explicit zero.
+                if (matches && needsFallback) { calls = mergeMatchedGMCalls(calls, matches); }
 
                 // Restore/tag accountEmail using persistent call-key map.
                 // The map survives cache overwrites — each call's account is
@@ -988,9 +1006,7 @@ export class GMTracker {
         const prevFetchedAt = this.#lastFetchedAt;
         const prevSummary = this._lastSummary;
         const candidateFull = this._buildSummary(true, true);
-        const same = !!prevSummary
-            && JSON.stringify({ ...normalizeGMSummary(prevSummary), fetchedAt: '' })
-                === JSON.stringify({ ...normalizeGMSummary(candidateFull), fetchedAt: '' });
+        const same = !!prevSummary && sameGMSummaryContent(prevSummary, candidateFull);
         if (!prevFetchedAt || !same) {
             this.#lastFetchedAt = new Date(this.#now()).toISOString();
             candidateFull.fetchedAt = this.#lastFetchedAt;
@@ -1012,7 +1028,7 @@ export class GMTracker {
         }
 
         const conversations: GMConversationData[] = [];
-        const modelAgg = new Map<string, {
+        const modelAgg = new Map<string, CacheWriteTotals & {
             callCount: number; stepsCovered: number;
             totalInput: number; totalOutput: number; totalThinking: number;
             totalCache: number; totalCacheCreation: number; totalCredits: number;
@@ -1040,6 +1056,7 @@ export class GMTracker {
         let totalOutput = 0;
         let totalCache = 0;
         let totalCacheCreation = 0;
+        const writes: CacheWriteTotals = {};
         let totalThinking = 0;
         let totalRetryTokens = 0;
         let totalRetryCredits = 0;
@@ -1068,10 +1085,8 @@ export class GMTracker {
             }
             const isCallEligibleForToday = (c: GMCallEntry): boolean => {
                 if (dayStartMs <= 0) { return true; }
-                if (c.createdAt && isValidCallTimestamp(c.createdAt)) {
-                    const callMs = Date.parse(c.createdAt);
-                    return Number.isNaN(callMs) || callMs >= dayStartMs;
-                }
+                const callMs = callTimestamp(c);
+                if (Number.isFinite(callMs)) { return callMs >= dayStartMs; }
                 const boundMs = suffixMinByCall.get(c);
                 if (boundMs !== undefined && Number.isFinite(boundMs) && boundMs < dayStartMs) {
                     return false;
@@ -1206,19 +1221,20 @@ export class GMTracker {
                 totalOutput += c.outputTokens;
                 totalCache += c.cacheReadTokens;
                 totalCacheCreation += c.cacheCreationTokens;
+                addCacheWriteTotals(writes, c.cacheCreation5mTokens, c.cacheCreation1hTokens);
                 totalThinking += c.thinkingTokens;
 
+                const key = normalizeModelDisplayName(c.modelDisplay || c.model) || c.modelDisplay || c.model;
                 // Context growth
                 if (c.contextTokensUsed > 0 && c.stepIndices.length > 0) {
                     contextGrowth.push({
                         step: c.stepIndices[0],
                         tokens: c.contextTokensUsed,
-                        model: normalizeModelDisplayName(c.modelDisplay || c.model) || c.modelDisplay || c.model,
+                        model: key,
                     });
                 }
 
                 // Per-model aggregation
-                const key = normalizeModelDisplayName(c.modelDisplay || c.model) || c.modelDisplay || c.model;
                 if (!key) { continue; }
 
                 let agg = modelAgg.get(key);
@@ -1252,6 +1268,7 @@ export class GMTracker {
                 agg.totalThinking += c.thinkingTokens;
                 agg.totalCache += c.cacheReadTokens;
                 agg.totalCacheCreation += c.cacheCreationTokens;
+                addCacheWriteTotals(agg, c.cacheCreation5mTokens, c.cacheCreation1hTokens);
                 agg.totalCredits += c.credits;
                 if (c.credits > 0) { agg.creditCallCount++; }
                 if (c.ttftSeconds > 0) { agg.ttfts.push(c.ttftSeconds); }
@@ -1327,6 +1344,7 @@ export class GMTracker {
                 totalThinkingTokens: agg.totalThinking,
                 totalCacheRead: agg.totalCache,
                 totalCacheCreation: agg.totalCacheCreation,
+                ...cacheWriteTotals(agg.totalCacheCreation5m, agg.totalCacheCreation1h),
                 totalCredits: agg.totalCredits,
                 avgTTFT: avg(agg.ttfts),
                 minTTFT: min(agg.ttfts),
@@ -1363,6 +1381,7 @@ export class GMTracker {
             totalOutputTokens: totalOutput,
             totalCacheRead: totalCache,
             totalCacheCreation: totalCacheCreation,
+            ...writes,
             totalThinkingTokens: totalThinking,
             contextGrowth,
             fetchedAt: this.#lastFetchedAt,
@@ -1606,25 +1625,44 @@ export class GMTracker {
     }
 
     #isCallAcknowledged(conversationId: string, identity: string): boolean {
-        const acked = this.#ledgerAcknowledgedIds.get(conversationId);
-        if (!acked || acked.size === 0) { return false; }
-        if (acked.has(identity)) { return true; }
-        for (const prev of acked) {
-            if (sameLedgerCallIdentity(prev, identity)) {
-                return true;
-            }
-        }
-        return false;
+        return this.#ledgerAcknowledgedIds.get(conversationId)?.has(identity) ?? false;
     }
 
-    #recordAcknowledgedIdentity(conversationId: string, identity: string): void {
+    #recordAcknowledgedIdentity(conversationId: string, identity: string, index?: number): void {
         if (!identity) { return; }
         let acked = this.#ledgerAcknowledgedIds.get(conversationId);
         if (!acked) {
-            acked = new Set<string>();
+            acked = new AcknowledgedCalls();
             this.#ledgerAcknowledgedIds.set(conversationId, acked);
         }
-        acked.add(identity);
+        if (index === undefined) {
+            acked.add(identity);
+            return;
+        }
+        let identities = this.#ledgerCallIdentities.get(conversationId);
+        if (!identities) {
+            identities = [];
+            this.#ledgerCallIdentities.set(conversationId, identities);
+        }
+        acked.add(identity, identities[index]);
+        identities[index] = identity;
+    }
+
+    // A later, out-of-order acknowledgement can otherwise mask an earlier
+    // retryable call with the same counters before we reach the repaired slot.
+    #repairUndatedSlots(id: string, calls: GMCallEntry[], start: number): void {
+        const acked = this.#ledgerAcknowledgedIds.get(id);
+        if (!acked?.hasUndated) { return; }
+        const identities = this.#ledgerCallIdentities.get(id) || [];
+        const end = Math.min(identities.length, calls.length);
+        for (let i = start; i < end && acked.hasUndated; i++) {
+            const previous = identities[i] && datedIdentity(identities[i]);
+            if (!previous || !Number.isNaN(previous.time) || !Number.isFinite(callTimestamp(calls[i]))) { continue; }
+            const current = ledgerCallIdentity(calls[i]);
+            if (datedIdentity(current)?.key === previous.key) {
+                this.#recordAcknowledgedIdentity(id, current, i);
+            }
+        }
     }
 
     /**
@@ -1657,7 +1695,6 @@ export class GMTracker {
             // so equal-length or longer branch rewinds are detected and never skipped.
             const prefixEnd = Math.min(Math.max(baseline, lastRecorded), conv.calls.length, knownIdentities.length);
             let divergedAt = -1;
-            let upgradedLegacyPrefix = false;
             for (let i = 0; i < prefixEnd; i++) {
                 const expectedIdentity = knownIdentities[i];
                 if (!expectedIdentity) { continue; }
@@ -1667,13 +1704,8 @@ export class GMTracker {
                     break;
                 }
                 if (expectedIdentity !== actualIdentity) {
-                    knownIdentities[i] = actualIdentity;
-                    this.#recordAcknowledgedIdentity(id, actualIdentity);
-                    upgradedLegacyPrefix = true;
+                    this.#recordAcknowledgedIdentity(id, actualIdentity, i);
                 }
-            }
-            if (upgradedLegacyPrefix && divergedAt < 0) {
-                this.#ledgerCallIdentities.set(id, knownIdentities);
             }
 
             if (divergedAt >= 0) {
@@ -1688,11 +1720,11 @@ export class GMTracker {
                 knownIdentities = knownIdentities.slice(0, divergedAt);
                 this.#ledgerCallIdentities.set(id, knownIdentities);
                 // Rebuild acknowledged set strictly from the surviving prefix (excluding bare legacy exec:<id>)
-                const surviving = new Set<string>();
+                const surviving = new AcknowledgedCalls();
                 for (const ident of knownIdentities) {
                     if (ident && !isLegacyExecOnlyIdentity(ident)) { surviving.add(ident); }
                 }
-                if (surviving.size > 0) {
+                if (!surviving.empty) {
                     this.#ledgerAcknowledgedIds.set(id, surviving);
                 } else {
                     this.#ledgerAcknowledgedIds.delete(id);
@@ -1733,11 +1765,11 @@ export class GMTracker {
                 if (knownIdentities.length > conv.calls.length) {
                     knownIdentities = knownIdentities.slice(0, conv.calls.length);
                     this.#ledgerCallIdentities.set(id, knownIdentities);
-                    const surviving = new Set<string>();
+                    const surviving = new AcknowledgedCalls();
                     for (const ident of knownIdentities) {
                         if (ident && !isLegacyExecOnlyIdentity(ident)) { surviving.add(ident); }
                     }
-                    if (surviving.size > 0) {
+                    if (!surviving.empty) {
                         this.#ledgerAcknowledgedIds.set(id, surviving);
                     } else {
                         this.#ledgerAcknowledgedIds.delete(id);
@@ -1750,20 +1782,12 @@ export class GMTracker {
             // Start from whichever is higher: baseline or last recorded position
             let start = Math.max(baseline, lastRecorded);
             const originalStart = start;
-            let upgradedAtStart = false;
             while (start < conv.calls.length
                 && knownIdentities[start]
                 && samePrefixCallIdentity(knownIdentities[start], ledgerCallIdentity(conv.calls[start]))) {
                 const actualAtStart = ledgerCallIdentity(conv.calls[start]);
-                if (knownIdentities[start] !== actualAtStart) {
-                    knownIdentities[start] = actualAtStart;
-                    upgradedAtStart = true;
-                }
-                this.#recordAcknowledgedIdentity(id, actualAtStart);
+                this.#recordAcknowledgedIdentity(id, actualAtStart, start);
                 start++;
-            }
-            if (upgradedAtStart) {
-                this.#ledgerCallIdentities.set(id, knownIdentities);
             }
             if (start > originalStart) {
                 debug.push(`${id.substring(0, 8)}: skipped ${start - originalStart} unchanged returned calls`);
@@ -1801,6 +1825,7 @@ export class GMTracker {
                 }
             }
 
+            this.#repairUndatedSlots(id, conv.calls, start);
             const effectiveTime = ledgerTimeLookup(conv.calls);
             for (let i = start; i < effectiveEnd; i++) {
                 const call = conv.calls[i];
@@ -1816,11 +1841,7 @@ export class GMTracker {
                 const identity = ledgerCallIdentity(call);
                 const expectedAtSlot = knownIdentities[i];
                 if (expectedAtSlot && samePrefixCallIdentity(expectedAtSlot, identity)) {
-                    if (expectedAtSlot !== identity) {
-                        knownIdentities[i] = identity;
-                        this.#ledgerCallIdentities.set(id, knownIdentities);
-                    }
-                    this.#recordAcknowledgedIdentity(id, identity);
+                    this.#recordAcknowledgedIdentity(id, identity, i);
                     continue;
                 }
                 if (this.#isCallAcknowledged(id, identity)) {
@@ -1843,16 +1864,9 @@ export class GMTracker {
         const limit = Math.min(submittedCount, calls.length);
         if (limit <= 0) { return; }
         const identities = this.#ledgerCallIdentities.get(conversationId) || [];
-        let changed = false;
         for (let i = 0; i < limit; i++) {
             if (identities[i]) { continue; }
-            const ident = ledgerCallIdentity(calls[i]);
-            identities[i] = ident;
-            this.#recordAcknowledgedIdentity(conversationId, ident);
-            changed = true;
-        }
-        if (changed) {
-            this.#ledgerCallIdentities.set(conversationId, identities);
+            this.#recordAcknowledgedIdentity(conversationId, ledgerCallIdentity(calls[i]), i);
         }
     }
 
@@ -1867,12 +1881,10 @@ export class GMTracker {
         statuses?: readonly RecordCallStatus[],
     ): void {
         const ackedIndicesByConversation = new Map<string, Set<number>>();
+        const firstRetryable = new Map<string, number>();
         const touchedConversations = new Set<string>();
 
         for (let i = 0; i < entries.length; i++) {
-            if (statuses && i < statuses.length && statuses[i] === 'retryable') {
-                continue;
-            }
             const entry = entries[i];
             const parsedLegacy = parseLedgerDedupPosition(entry.dedupKey);
             const conversationId = entry.cascadeId
@@ -1880,14 +1892,19 @@ export class GMTracker {
                 || parseLedgerDedupConversation(entry.dedupKey);
             if (!conversationId) { continue; }
 
-            const identity = ledgerCallIdentity(entry.call);
-            this.#recordAcknowledgedIdentity(conversationId, identity);
-            touchedConversations.add(conversationId);
-
             let resolvedIndex: number | undefined = typeof entry.callIndex === 'number' && Number.isInteger(entry.callIndex) && entry.callIndex >= 0
                 ? entry.callIndex
                 : parsedLegacy?.index;
 
+            // A wildcard from another slot cannot overrule an explicit retry.
+            if (statuses?.[i] === 'retryable') {
+                if (resolvedIndex !== undefined && resolvedIndex < (firstRetryable.get(conversationId) ?? Infinity)) {
+                    firstRetryable.set(conversationId, resolvedIndex);
+                }
+                continue;
+            }
+            const identity = ledgerCallIdentity(entry.call);
+            touchedConversations.add(conversationId);
             if (resolvedIndex === undefined) {
                 const cachedConv = this._cache.get(conversationId);
                 if (cachedConv) {
@@ -1912,10 +1929,8 @@ export class GMTracker {
                 }
             }
 
+            this.#recordAcknowledgedIdentity(conversationId, identity, resolvedIndex);
             if (resolvedIndex !== undefined) {
-                const identities = this.#ledgerCallIdentities.get(conversationId) || [];
-                identities[resolvedIndex] = identity;
-                this.#ledgerCallIdentities.set(conversationId, identities);
                 let set = ackedIndicesByConversation.get(conversationId);
                 if (!set) {
                     set = new Set<number>();
@@ -1941,7 +1956,9 @@ export class GMTracker {
             const maxAckedIndex = ackedIndices.size > 0 ? Math.max(...ackedIndices) : -1;
 
             let cursor = Math.max(baseline, existingPos);
-            while (true) {
+            if (cachedConv) { this.#repairUndatedSlots(conversationId, cachedConv.calls, cursor); }
+            const retryAt = firstRetryable.get(conversationId) ?? Infinity;
+            while (cursor < retryAt) {
                 if (ackedIndices.has(cursor)) {
                     cursor++;
                     continue;
@@ -1953,11 +1970,7 @@ export class GMTracker {
                     const slotIdent = identities[cursor];
                     if (this.#isCallAcknowledged(conversationId, ident)
                         || (slotIdent && samePrefixCallIdentity(slotIdent, ident))) {
-                        if (identities[cursor] !== ident) {
-                            identities[cursor] = ident;
-                            this.#ledgerCallIdentities.set(conversationId, identities);
-                        }
-                        this.#recordAcknowledgedIdentity(conversationId, ident);
+                        this.#recordAcknowledgedIdentity(conversationId, ident, cursor);
                         cursor++;
                         continue;
                     }
@@ -2108,9 +2121,8 @@ export class GMTracker {
                 
                 // Prevent history data pollution
                 if (dayStartMs > 0) {
-                    const effectiveCallMs = call.createdAt && isValidCallTimestamp(call.createdAt)
-                        ? Date.parse(call.createdAt)
-                        : convSuffixMinMs[idx];
+                    const callMs = callTimestamp(call);
+                    const effectiveCallMs = Number.isFinite(callMs) ? callMs : convSuffixMinMs[idx];
                     if (Number.isFinite(effectiveCallMs) && effectiveCallMs < dayStartMs) {
                         continue;
                     }
@@ -2433,27 +2445,16 @@ export class GMTracker {
     getCachedSummary(): GMSummary | null {
         if (!this._lastSummary) { return null; }
         this._lastSummary = normalizeGMSummary(this._lastSummary);
-        return this._lastSummary;
+        return copySummary(this._lastSummary);
     }
 
     /** Full current-cycle summary for UI persistence (retains per-call data). */
-    getDetailedSummary(): GMSummary | null {
+    getDetailedSummary(mode?: 'readonly'): GMSummary | null {
         // _lastSummary holds the full cross-account snapshot; rebuild if null.
         const summary = normalizeGMSummary(this._lastSummary || this._buildSummary(true, true));
         if (!summary) { return null; }
         this._lastSummary = summary;
-        return {
-            ...summary,
-            conversations: summary.conversations.map(cloneConversationData),
-            contextGrowth: summary.contextGrowth.map(point => ({ ...point })),
-            latestTokenBreakdown: cloneTokenBreakdownGroups(summary.latestTokenBreakdown),
-            modelBreakdown: Object.fromEntries(
-                Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, { ...stats }]),
-            ),
-            stopReasonCounts: { ...summary.stopReasonCounts },
-            retryErrorCodes: { ...(summary.retryErrorCodes || {}) },
-            recentErrors: [...(summary.recentErrors || [])],
-        };
+        return copySummary(summary, mode);
     }
 
     /**
@@ -2461,31 +2462,16 @@ export class GMTracker {
      * Used by DailyStore archival to ensure cross-account data is preserved in calendar.
      * Unlike getDetailedSummary(), this always rebuilds from cache (not cached).
      */
-    getFullSummary(): GMSummary | null {
+    getFullSummary(mode?: 'readonly'): GMSummary | null {
         // After restore (before first fetchAll), calls[] is empty — use persisted snapshot
-        if (!this._hasFetchedCalls && this._lastSummary) {
-            return normalizeGMSummary(this._lastSummary);
-        }
-        const summary = normalizeGMSummary(this._buildSummary(true));
-        if (!summary) { return null; }
-        return {
-            ...summary,
-            conversations: summary.conversations.map(cloneConversationData),
-            contextGrowth: summary.contextGrowth.map(point => ({ ...point })),
-            latestTokenBreakdown: cloneTokenBreakdownGroups(summary.latestTokenBreakdown),
-            modelBreakdown: Object.fromEntries(
-                Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, { ...stats }]),
-            ),
-            stopReasonCounts: { ...summary.stopReasonCounts },
-            retryErrorCodes: { ...(summary.retryErrorCodes || {}) },
-            recentErrors: [...(summary.recentErrors || [])],
-        };
+        const summary = !this._hasFetchedCalls && this._lastSummary ? this._lastSummary : this._buildSummary(true);
+        return copySummary(normalizeGMSummary(summary), mode);
     }
 
     /** Full cross-account summary for UI tabs only. Never replays persisted snapshots as live data. */
-    getUiFullSummary(): GMSummary | null {
+    getUiFullSummary(mode?: 'readonly'): GMSummary | null {
         if (!this._hasFetchedCalls) { return null; }
-        return this.getFullSummary();
+        return this.getFullSummary(mode);
     }
 
     /**
@@ -2494,26 +2480,11 @@ export class GMTracker {
      * Skips both account filtering and archival filtering so DailyStore receives
      * the true complete picture of the day's usage.
      */
-    getArchivalSummary(): GMSummary | null {
+    getArchivalSummary(mode?: 'readonly'): GMSummary | null {
         // After restore (before first fetchAll), calls[] is empty — use persisted snapshot
         // to avoid archiving totalCalls=0 which would lose the day's data.
-        if (!this._hasFetchedCalls && this._lastSummary) {
-            return normalizeGMSummary(this._lastSummary);
-        }
-        const summary = normalizeGMSummary(this._buildSummary(true, true));
-        if (!summary) { return null; }
-        return {
-            ...summary,
-            conversations: summary.conversations.map(cloneConversationData),
-            contextGrowth: summary.contextGrowth.map(point => ({ ...point })),
-            latestTokenBreakdown: cloneTokenBreakdownGroups(summary.latestTokenBreakdown),
-            modelBreakdown: Object.fromEntries(
-                Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, { ...stats }]),
-            ),
-            stopReasonCounts: { ...summary.stopReasonCounts },
-            retryErrorCodes: { ...(summary.retryErrorCodes || {}) },
-            recentErrors: [...(summary.recentErrors || [])],
-        };
+        const summary = !this._hasFetchedCalls && this._lastSummary ? this._lastSummary : this._buildSummary(true, true);
+        return copySummary(normalizeGMSummary(summary), mode);
     }
 
     /** Read member histories for session costs, including calls before a quota reset. */
@@ -2535,9 +2506,10 @@ export class GMTracker {
     }
 
     /** Raw conversation cache for monitor persistence (ignores quota-cycle filtering). */
-    getAllConversationData(): GMConversationData[] {
-        return [...this._cache.values()]
-            .map(cloneConversationData)
+    getAllConversationData(mode?: 'readonly', ids?: ReadonlySet<string>): GMConversationData[] {
+        const conversations = [...this._cache.values()];
+        return (ids ? conversations.filter(item => ids.has(item.cascadeId)) : conversations)
+            .map(mode === 'readonly' ? cloneReadOnlyConversationData : cloneConversationData)
             .sort((a, b) => b.totalSteps - a.totalSteps);
     }
 
@@ -2775,7 +2747,7 @@ export class GMTracker {
                     const seenLegacyAny = new Set<string>();
                     let hasPostBaselineLegacy = false;
                     let firstClearedPostBaselineIdx = -1;
-                    const ackSet = new Set<string>();
+                    const ackSet = new AcknowledgedCalls();
                     for (let idx = 0; idx < aligned.length; idx++) {
                         const ident = aligned[idx];
                         if (!ident) { continue; }
@@ -2800,7 +2772,7 @@ export class GMTracker {
                         }
                     }
                     tracker.#ledgerCallIdentities.set(id, aligned);
-                    if (ackSet.size > 0) {
+                    if (!ackSet.empty) {
                         tracker.#ledgerAcknowledgedIds.set(id, ackSet);
                     }
                     const existingPos = tracker._ledgerPositions.get(id);
@@ -2896,22 +2868,11 @@ export class GMTracker {
     }
 
     /** Account-filtered and archive-filtered summary for active UI display. */
-    getUiSummary(): GMSummary | null {
+    getUiSummary(mode?: 'readonly'): GMSummary | null {
         // UI must wait for live GM hydration instead of replaying persisted snapshots.
         if (!this._hasFetchedCalls) { return null; }
         const summary = normalizeGMSummary(this._buildSummary(false, false));
         if (!summary) { return null; }
-        return {
-            ...summary,
-            conversations: summary.conversations.map(cloneConversationData),
-            contextGrowth: summary.contextGrowth.map(point => ({ ...point })),
-            latestTokenBreakdown: cloneTokenBreakdownGroups(summary.latestTokenBreakdown),
-            modelBreakdown: Object.fromEntries(
-                Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, { ...stats }]),
-            ),
-            stopReasonCounts: { ...summary.stopReasonCounts },
-            retryErrorCodes: { ...(summary.retryErrorCodes || {}) },
-            recentErrors: [...(summary.recentErrors || [])],
-        };
+        return copySummary(summary, mode);
     }
 }

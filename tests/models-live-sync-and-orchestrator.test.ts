@@ -85,6 +85,21 @@ describe('[model-live-sync]', () => {
 
 
     describe('live checkpointer/model metadata sync', () => {
+        it('accepts a complete native catalog without a compaction experiment in the IDE', async () => {
+            const model = 'MODEL_PLACEHOLDER_M9234';
+            vi.mocked(rpcCall).mockResolvedValueOnce({ models: {
+                'gemini-example-high': {
+                    model, displayName: 'Gemini Example (High)', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+                    maxTokens: 320_000, maxOutputTokens: 40_000, supportsThinking: true, thinkingLevel: 3,
+                },
+            } });
+            try {
+                expect(await fetchAndOverrideCheckpointerLimits(ls, () => {})).toBe(true);
+                expect(getModelSpecs().find(s => s.placeholderId === model))
+                    .toMatchObject({ maxTokens: 320_000, maxOutputTokens: 40_000 });
+            } finally { invalidateLiveModelMetadata(); }
+        });
+
         // Copied from the sanitized 2026-10-31 read-only agent-hub capture. Keep
         // this fixture self-contained: ignored local cache files are not test inputs.
         const googleTiers = [

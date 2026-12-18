@@ -6,7 +6,13 @@
 
 import type { GMSummary } from './gm-tracker';
 import type { LedgerAccountBucket, LedgerModelStats } from './daily-ledger';
-import { normalizeModelDisplayName, getModelBaseName, resolveModelId, getModelDisplayName, getModelSpecs, isImageGenerationModel, memoizeCatalogLookup } from './models';
+import {
+    normalizeModelDisplayName, getModelBaseName, resolveModelId, getModelDisplayName, getCatalogModelSpec,
+    getLiveOrchestratorWorkerFamily, getModelSpecs, isImageGenerationModel, memoizeCatalogLookup,
+} from './models';
+import { catalogPricingFamily, HELIUM_STANDARD_API, isNamedPricingKey, namedPricingFamily } from './pricing-families';
+import { canonicalizeModelKey } from './core/model-catalog-sync';
+import { familyStem } from './core/model-effort';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -36,12 +42,40 @@ export interface ModelPricing {
     input: number;       // $ per 1M input tokens
     output: number;      // $ per 1M output tokens
     cacheRead: number;   // $ per 1M cache read tokens
-    cacheWrite: number;  // Reference $ per 1M 5-minute cache writes; excluded from current list-price estimates
+    cacheWrite: number;  // Legacy 5-minute tariff in USD per 1M written tokens.
+    /** The usage date does not establish even the legacy write tariff. */
+    cacheWriteUnavailable?: true;
     /** Optional 5-minute ephemeral cache-write tariff ($ per 1M tokens, e.g. Claude 5.5 1.25x input effective 2026-10-07). */
     cacheWrite5m?: number;
     /** Optional 1-hour ephemeral cache-write tariff ($ per 1M tokens, e.g. Claude 5.5 2.0x input effective 2026-10-07). */
     cacheWrite1h?: number;
     thinking: number;    // $ per 1M thinking tokens
+}
+
+export interface CacheWriteUsage {
+    cacheCreation5mTokens?: number | null;
+    cacheCreation1hTokens?: number | null;
+}
+
+/** Only the 5-minute tier has a legacy rate. Zero is an evidenced rate. */
+export function cacheWriteRates(pricing: ModelPricing): Pick<ModelPricing, 'cacheWrite5m' | 'cacheWrite1h'> {
+    if (pricing.cacheWriteUnavailable) { return {}; }
+    const rate = (value?: number) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+    return {
+        cacheWrite5m: rate(pricing.cacheWrite5m ?? pricing.cacheWrite),
+        cacheWrite1h: rate(pricing.cacheWrite1h),
+    };
+}
+
+/** A total creation count alone cannot identify a lifetime. Check only the
+ * explicitly measured splits, without extrapolating to residual tokens. */
+export function hasUnavailableCacheWrites(usage: CacheWriteUsage, pricing: ModelPricing | null): boolean {
+    const five = usage.cacheCreation5mTokens ?? 0;
+    const hour = usage.cacheCreation1hTokens ?? 0;
+    if (five === 0 && hour === 0) { return false; }
+    if (!pricing || !Number.isSafeInteger(five) || !Number.isSafeInteger(hour) || five < 0 || hour < 0) { return true; }
+    const rates = cacheWriteRates(pricing);
+    return (five > 0 && rates.cacheWrite5m === undefined) || (hour > 0 && rates.cacheWrite1h === undefined);
 }
 
 export interface ModelCostRow {
@@ -55,6 +89,10 @@ export interface ModelCostRow {
     inputTokens: number;
     outputTokens: number;    // responseOutputTokens (= totalOutputTokens - totalThinkingTokens)
     cacheTokens: number;
+    cacheWriteTokens?: number;
+    cacheWriteCost?: number;
+    /** Same measured prompt tokens at each call's full input rate. */
+    uncachedPromptCost?: number;
     thinkingTokens: number;
     pricing: ModelPricing | null;
     /** Rate provenance for transparent UI badging ('official' | 'mapped_base' | 'custom' | 'unpriced'). */
@@ -86,7 +124,14 @@ export interface ModelCostRow {
 //     generate_image steps do not split image-output tokens from text/thinking output tokens.
 // Thinking: = output price (Claude extended thinking / Gemini reasoning output)
 
-export const PRICING_LAST_UPDATED = '2026-12-08';
+export const PRICING_LAST_UPDATED = '2026-12-18';
+const HELIUM_LAUNCH_DAY = Date.parse(HELIUM_STANDARD_API.launchDate);
+export const GEMINI_4_WRITE_CHANGE = {
+    effectiveDate: '2027-01-12',
+    inputMultiplier: 1.25,
+    source: 'https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes',
+};
+const GEMINI_4_WRITE_START = Date.parse(GEMINI_4_WRITE_CHANGE.effectiveDate);
 
 export const CLAUDE_55_CACHE_WRITE_EFFECTIVE_DATE = '2026-10-07';
 export const CLAUDE_55_CACHE_WRITE_EFFECTIVE_MS = Date.parse('2026-10-07T00:00:00Z');
@@ -112,13 +157,37 @@ export interface UpcomingRateChange {
     multiplier: number;
 }
 
-const NEON_PRICING: ModelPricing = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0, thinking: 15 };
+// Keep rate objects stable for batch lookups and across UTC boundaries. The
+// write rate is a tariff for measured writes, never a markup on all input.
+const gemini4Rules = new Map<ModelPricing, PricingRule>();
+function gemini4Schedule(standard: ModelPricing, intro?: { until: number; rate: ModelPricing }): () => ModelPricing {
+    const write = standard.input * GEMINI_4_WRITE_CHANGE.inputMultiplier;
+    const withWrites = { ...standard, cacheWrite: write, cacheWrite5m: write };
+    const undated: ModelPricing = { ...standard, cacheWriteUnavailable: true };
+    const rateAt = (time: number) => time >= GEMINI_4_WRITE_START ? withWrites
+        : intro && time < intro.until ? intro.rate : standard;
+    const rule: PricingRule = at => {
+        const time = pricingTimestamp(at);
+        // Undated usage can still use invariant input/output/read rates.
+        // Never assign the new write tariff or choose an introductory era.
+        return time === null ? (intro ? null : undated) : rateAt(time);
+    };
+    gemini4Rules.set(standard, rule);
+    gemini4Rules.set(withWrites, rule);
+    if (intro) { gemini4Rules.set(intro.rate, rule); }
+    return () => rateAt(Date.now());
+}
+
+const currentNeon = gemini4Schedule({ input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0, thinking: 15 });
+const currentHydrogen = gemini4Schedule({ input: 1.50, output: 7.50, cacheRead: 0.075, cacheWrite: 0, thinking: 7.50 });
 const CARBON_RATE_CHANGE = Date.parse('2026-12-01T00:00:00Z');
 const CARBON_INTRO_PRICING: ModelPricing = { input: 2, output: 10, cacheRead: 0.10, cacheWrite: 0, thinking: 10 };
 const CARBON_STANDARD_PRICING: ModelPricing = { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 0, thinking: 20 };
 const ARGON_RATE_CHANGE = Date.parse('2026-12-01T00:00:00Z');
 const ARGON_INTRO_PRICING: ModelPricing = { input: 2, output: 10, cacheRead: 0.10, cacheWrite: 0, thinking: 10 };
 const ARGON_STANDARD_PRICING: ModelPricing = { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 0, thinking: 20 };
+const currentCarbon = gemini4Schedule(CARBON_STANDARD_PRICING, { until: CARBON_RATE_CHANGE, rate: CARBON_INTRO_PRICING });
+const currentArgon = gemini4Schedule(ARGON_STANDARD_PRICING, { until: ARGON_RATE_CHANGE, rate: ARGON_INTRO_PRICING });
 const FLASH_RATE_CHANGE = Date.parse('2027-01-01T00:00:00Z');
 const FLASH_INTRO_PRICING: ModelPricing = { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0.9375, thinking: 3.75 };
 const FLASH_STANDARD_PRICING: ModelPricing = { input: 1.50, output: 7.50, cacheRead: 0.15, cacheWrite: 1.875, thinking: 7.50 };
@@ -140,22 +209,22 @@ function pricingTimestamp(at: PricingDate): number | null {
 }
 
 export const DEFAULT_PRICING: Record<string, ModelPricing> = {
+    // Standard API, not subscription credits. Keep a distinct rate object
+    // even though Hydrogen and Helium currently have identical unit prices.
+    'gemini-helium': HELIUM_STANDARD_API.usdPerMillion,
     // https://aistudio.google.com/docs/whats-new-gemini-4-neon & https://cloud.google.com/vertex-ai/generative-ai/pricing (2026-11-22).
-    // Standard API reference, flat across full 1M context, all four efforts. No scheduled cutover;
-    // implicit cache reads only (95% off, $0.15); explicit cache-control write ($3.75 on Vertex AI) not effective until 2027-01-12.
-    'gemini-4-neon': NEON_PRICING,
+    // Standard API reference, flat across full 1M context, all four efforts.
+    get 'gemini-4-neon'() { return currentNeon(); },
     // https://aistudio.google.com/docs/pricing#gemini-4-hydrogen (2026-11-13, re-verified 2026-11-22).
-    // Standard API reference, all four efforts. No published scheduled cutover;
-    // implicit cache reads only, no explicit caching or cache-write charge.
-    'gemini-4-hydrogen': { input: 1.50, output: 7.50, cacheRead: 0.075, cacheWrite: 0, thinking: 7.50 },
+    // Standard API reference, all four efforts, implicit caching.
+    get 'gemini-4-hydrogen'() { return currentHydrogen(); },
     // Carbon has its own verified schedule, independent of Argon's equal rates.
     // https://aistudio.google.com/docs/pricing#gemini-4-carbon (2026-11-11, re-verified 2026-11-22).
     // Standard API reference; implicit cache reads only, no explicit cache writes.
-    get 'gemini-4-carbon'() { return Date.now() < CARBON_RATE_CHANGE ? CARBON_INTRO_PRICING : CARBON_STANDARD_PRICING; },
+    get 'gemini-4-carbon'() { return currentCarbon(); },
     // Google standard API reference, not Batch/Flex/Priority or subscription credits.
     // https://ai.google.dev/gemini-api/docs/pricing#gemini-4-argon (2026-10-31, re-verified 2026-11-22).
-    // Implicit cache reads only; explicit caching/cache-write fees are unsupported.
-    get 'gemini-4-argon'() { return Date.now() < ARGON_RATE_CHANGE ? ARGON_INTRO_PRICING : ARGON_STANDARD_PRICING; },
+    get 'gemini-4-argon'() { return currentArgon(); },
     // ── Claude (platform.claude.com/docs/en/about-claude/pricing) ─────
     'claude-opus-4-6': { input: 5, output: 25, cacheRead: 0.50, cacheWrite: 6.25, thinking: 25 },
     'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.30, cacheWrite: 3.75, thinking: 15 },
@@ -196,8 +265,8 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
 
 // ─── Orchestrator Base-Model Mapping & Mode ──────────────────────────────────
 // Legacy fixed-route Orchestrator placeholder IDs have no standalone published
-// API rate card, but execute on verified Gemini 4 base families (live LS 2.34.0
-// confirms M669 shares base MODEL_PLACEHOLDER_M432 with Gemini 4 Hydrogen).
+// API rate card. M669 historically shared base MODEL_PLACEHOLDER_M432 with
+// Gemini 4 Hydrogen. A confirmed Helium worker is handled separately below.
 // In default 'mapped' mode, these 4 verified IDs resolve to their base family's
 // rates (honoring UTC dated cutovers and letting user custom overrides win).
 // In 'strict' mode, they stay unpriced unless explicitly custom-overridden.
@@ -247,20 +316,54 @@ export function setOrchestratorPricingMode(mode: OrchestratorPricingMode): void 
     activeOrchestratorPricingMode = normalizeOrchestratorPricingMode(mode);
 }
 
-/** Return the verified base-model mapping for one of the 4 Orchestrator placeholder IDs, or null. */
-export function getOrchestratorBaseMapping(model: string): OrchestratorBaseMapping | null {
+const HELIUM_WORKER: OrchestratorBaseMapping = {
+    placeholderId: 'MODEL_PLACEHOLDER_M669',
+    catalogId: 'gemini-flash-worker-agy',
+    baseKey: 'gemini-helium',
+    baseLabel: 'Gemini Helium',
+    note: 'The host identifies its Orchestrator worker as Gemini Helium.',
+};
+
+function namedWorkerMapping(model: string): OrchestratorBaseMapping | undefined {
+    const label = canonicalizeModelKey(model, { stripDiagnosticSuffix: true });
+    if (/^Gemini Helium \(Orchestrator\)$/i.test(label)) { return HELIUM_WORKER; }
+    if (/^Gemini 4 Hydrogen \(Orchestrator\)$/i.test(label)) {
+        return ORCHESTRATOR_BASE_PRICE_MAP[HELIUM_WORKER.placeholderId];
+    }
+    return undefined;
+}
+
+/** M669 spans two backends. The launch day can rule out Helium, but cannot
+ * prove that an account migrated. Explicit saved labels take precedence. */
+export function getOrchestratorBaseMapping(model: string, at?: PricingDate): OrchestratorBaseMapping | null {
     if (!model || !model.trim()) { return null; }
     const modelId = resolveModelId(model);
     if (typeof modelId !== 'string') { return null; }
-    return Object.prototype.hasOwnProperty.call(ORCHESTRATOR_BASE_PRICE_MAP, modelId)
-        ? ORCHESTRATOR_BASE_PRICE_MAP[modelId]
-        : null;
+    if (!Object.hasOwn(ORCHESTRATOR_BASE_PRICE_MAP, modelId)) { return null; }
+    const original = ORCHESTRATOR_BASE_PRICE_MAP[modelId];
+    const spec = getCatalogModelSpec(modelId);
+    if (modelId !== HELIUM_WORKER.placeholderId) {
+        return spec?.modelId === original.catalogId && !spec.isImageGeneration && spec.apiProvider === 'GOOGLE_GEMINI'
+            ? original : null;
+    }
+    const explicit = namedWorkerMapping(model);
+    if (explicit) { return explicit; }
+    const time = at === undefined ? null : pricingTimestamp(at);
+    if (time !== null && time < HELIUM_LAUNCH_DAY) { return original; }
+    if (spec?.modelId !== original.catalogId || spec.apiProvider !== 'GOOGLE_GEMINI' || spec.isImageGeneration) {
+        return null;
+    }
+    const live = getLiveOrchestratorWorkerFamily();
+    if (live === HELIUM_WORKER.baseKey) { return HELIUM_WORKER; }
+    if (live === original.baseKey) { return original; }
+    const fallback = getModelDisplayName(modelId);
+    return fallback === 'Gemini 4 Hydrogen (Orchestrator)' || fallback === 'Gemini Flash (Orchestrator Worker)'
+        ? original : null;
 }
 
 function isScheduledPricingRate(pricing: ModelPricing | null, base: Record<string, ModelPricing>): boolean {
     if (!pricing) { return false; }
-    return pricing === CARBON_INTRO_PRICING || pricing === CARBON_STANDARD_PRICING || pricing === base['gemini-4-carbon']
-        || pricing === ARGON_INTRO_PRICING || pricing === ARGON_STANDARD_PRICING || pricing === base['gemini-4-argon']
+    return gemini4Rules.has(pricing)
         || pricing === FLASH36_INTRO_PRICING || pricing === FLASH36_STANDARD_PRICING || pricing === base['gemini-3.6-flash']
         || pricing === FLASH_INTRO_PRICING || pricing === FLASH_STANDARD_PRICING
         || pricing === base['gemini-3.7-flash'] || pricing === base['gemini-3.8-flash'];
@@ -271,9 +374,10 @@ function isScheduledPricingRate(pricing: ModelPricing | null, base: Record<strin
 // Cache the matched key only. Reading the rate on each call preserves scheduled
 // price changes. Custom tables may change in place, so always search them live.
 const defaultKeys = Object.keys(DEFAULT_PRICING);
+const legacyFamilies = new Set(defaultKeys.filter(key => !isNamedPricingKey(key))
+    .map(key => key.replace(/(\d+)\.(\d+)/g, '$1-$2')));
 const builtInKey = memoizeCatalogLookup(name => findStrictPricingKey(name, DEFAULT_PRICING));
-// Custom misses can otherwise walk and refresh the entire catalog on every row.
-const catalogPricingId = memoizeCatalogLookup(id => getModelSpecs().find(spec => spec.placeholderId === id)?.modelId);
+const catalogPricingId = memoizeCatalogLookup(id => getCatalogModelSpec(id)?.modelId);
 
 /** Find pricing for a model by exact identity or a complete family-name prefix.
  *  Partial/substring matching is unsafe: 'claude-opus-5-6' must never inherit a
@@ -300,36 +404,47 @@ function findStrictPricingKey(
     table: Record<string, ModelPricing>,
 ): string | null {
     if (!responseModel.trim()) { return null; }
-    if (Object.prototype.hasOwnProperty.call(table, responseModel) && table[responseModel]) { return responseModel; }
+    if (Object.hasOwn(table, responseModel) && table[responseModel]) {
+        return table === DEFAULT_PRICING && isImageGenerationModel(responseModel) ? null : responseModel;
+    }
     const modelId = resolveModelId(responseModel);
-    // Gemini 4 has verified concrete efforts and a shared bare response family.
-    // Do not erase malformed parentheses or unknown effort suffixes into that
-    // family's price. Exact-key prices above remain intentional user overrides;
-    // older families retain their existing preview/latest/dated alias support.
+    const imageModel = isImageGenerationModel(responseModel);
+    // A coordinator remains a separate identity even if a live alias changes.
+    if (modelId && Object.hasOwn(ORCHESTRATOR_BASE_PRICE_MAP, modelId)) { return null; }
+    const catalogId = modelId && catalogPricingId(modelId);
+    const family = !imageModel && catalogPricingFamily(responseModel);
+    if (family) {
+        if (catalogId && Object.hasOwn(table, catalogId)) { return catalogId; }
+        if (Object.hasOwn(table, family)) { return family; }
+        return Object.keys(table).find(key => namedPricingFamily(key) === family) ?? null;
+    }
     const clean = responseModel.trim();
     if (/^(?:orchestrator|编排模型|编排器|协调器|gemini[-_ ]pro[-_ ]orchestrator)/i.test(clean) && !modelId) {
         return null;
     }
-    if (/^gemini[\s_-]+4[\s_-]+(?:neon|hydrogen|carbon|argon)/i.test(clean)
-        && !/^gemini[\s_-]+4[\s_-]+(?:neon|hydrogen|carbon|argon)$/i.test(clean)
-        && !/^gemini[\s_-]+4[\s_-]+hydrogen[\s_-]+tiered[\s_-]+(?:high|xhigh)$/i.test(clean)
-        && !modelId) { return null; }
-    const imageModel = isImageGenerationModel(responseModel);
     const candidates: string[] = [];
-    // A catalog alias can differ completely from its current display identity
-    // (e.g. gemini-3-flash-agent). Resolve it before trying its literal spelling.
-    if (typeof modelId === 'string') {
+    // A live model with a new SKU must not borrow an unrelated price through
+    // its display label. Retain the legacy agent aliases whose labels carry
+    // the actual API family, and archived records without a catalog entry.
+    if (catalogId && !imageModel && modelId !== 'MODEL_UNSPECIFIED'
+        && catalogId !== 'gemini-3-flash-agent' && catalogId !== 'gemini-pro-agent'
+        && catalogId !== 'gemini-3.5-flash-extra-low') {
+        candidates.push(...kebabCandidates(catalogId));
+    } else if (typeof modelId === 'string') {
         const displayName = getModelDisplayName(modelId);
         if (typeof displayName === 'string' && displayName && displayName !== modelId) {
             candidates.push(...kebabCandidates(displayName));
         }
     }
-    candidates.push(...kebabCandidates(responseModel));
+    if (!catalogId || imageModel) { candidates.push(...kebabCandidates(responseModel)); }
     for (const candidate of new Set(candidates)) {
+        // Legacy aliases may strip localized parentheses. They must never
+        // bypass the exact family lookup or turn an unknown effort into one.
+        if (isNamedPricingKey(candidate)) { continue; }
         if (Object.prototype.hasOwnProperty.call(table, candidate) && table[candidate]
             && (!imageModel || isImageGenerationModel(candidate))) { return candidate; }
         for (const key of Object.keys(table)) {
-            if (imageModel && !isImageGenerationModel(key)) { continue; }
+            if (isNamedPricingKey(key) || (imageModel && !isImageGenerationModel(key))) { continue; }
             // Normalize decimals on both sides, but keep the table row's tier.
             // Removing a custom row's tier would turn its rate into a family rate.
             const normalizedKey = kebabCandidates(key)[0];
@@ -337,21 +452,10 @@ function findStrictPricingKey(
                 ? candidate.slice(normalizedKey.length + 1) : '';
             // Only model variants may extend a price key. A numeric continuation
             // is another version: Sonnet 5.5 cannot use a Sonnet 5 row.
-            const isVariant = /^(?:(?:low|medium|high|thinking|tiered|preview|latest)(?:-|$)|\d{8}(?:-|$))/.test(suffix)
-                || /^(?:xhigh|extra(?:-high)?)$/.test(suffix);
-            if (normalizedKey && (candidate === normalizedKey || isVariant)) {
+            const isVariant = /^(?:low|medium|high|thinking|tiered|preview|latest|\d{8}|xhigh|extra(?:-high)?)$/.test(suffix);
+            if (normalizedKey && (candidate === normalizedKey || (isVariant && legacyFamilies.has(normalizedKey)))) {
                 return key;
             }
-        }
-    }
-    // Account labels are authoritative for display, but they are not pricing
-    // identities. Recover the catalog key when a renamed known placeholder did
-    // not match; retain exact/custom display-name prices above. The identity
-    // check also prevents stale catalog metadata from pricing a renumbered ID.
-    if (typeof modelId === 'string') {
-        const catalogId = catalogPricingId(modelId);
-        if (catalogId && catalogId !== responseModel && resolveModelId(catalogId) === modelId) {
-            return findStrictPricingKey(catalogId, table);
         }
     }
     return null;
@@ -378,14 +482,9 @@ const kebabCandidates = memoizeCatalogLookup((displayName: string): readonly str
         const base = s.replace(/[()]/g, '').trim().toLowerCase().replace(/[\s_]+/g, '-');
         return dashDecimals ? base.replace(/(\d+)\.(\d+)/g, '$1-$2') : base;
     };
-    // Coordinator, worker, and specialized non-effort variants (e.g. M669 Orchestrator, M578 Sonar)
-    // are separate identities. Stripping their parenthetical would apply a legacy custom "Orchestrator"
-    // rate to Argon/Neon or silently fall through onto the base Hydrogen row.
-    const trimmed = displayName.trim();
-    const isCoordinatorOrSpecialized = /^(?:orchestrator|编排模型|编排器|协调器)\s*[（(]/i.test(trimmed)
-        || /[（(][^()（）]*(?:orchestrator|worker|sonar|编排模型|编排器|协调器|执行模型|执行器)[^()（）]*[）)]/i.test(trimmed);
-    const withoutTier = isCoordinatorOrSpecialized
-        ? displayName : displayName.replace(/\s*\([^)]*\)\s*$/, '').trim();
+    // Strip only complete legacy effort labels. Batch or contradictory
+    // bilingual labels must not turn into a Standard API tariff.
+    const withoutTier = displayName.replace(/\s*[（(](?:low|medium|high|thinking|tiered|低|中|高|强|弱|思考|分级)[)）]\s*$/i, '').trim();
     const out = [kebab(displayName, true), kebab(displayName, false)];
     if (withoutTier && withoutTier !== displayName) {
         out.push(kebab(withoutTier, false), kebab(withoutTier, true));
@@ -479,36 +578,43 @@ function resolvePricingRule(
 ): PricingRule {
     const override = findPricingWithCustom(model, custom, null, 'strict');
     if (override) { return () => override; }
+    if (mode === 'mapped' && resolveModelId(model) === HELIUM_WORKER.placeholderId) {
+        return at => {
+            const route = getOrchestratorBaseMapping(model, at);
+            return route && Object.hasOwn(base, route.baseKey) ? ruleForRate(base[route.baseKey], base)(at) : null;
+        };
+    }
     return ruleForRate(findPricing(model, base, mode), base);
 }
 
 function ruleForRate(pricing: ModelPricing | null, base: Record<string, ModelPricing>): PricingRule {
     if (!pricing) { return () => null; }
-    // Check both immutable rate eras before reading dynamic default getters;
-    // crossing midnight between two reads must not lose the family identity.
-    const isCarbon = pricing === CARBON_INTRO_PRICING || pricing === CARBON_STANDARD_PRICING
-        || pricing === base['gemini-4-carbon'];
-    const isArgon = pricing === ARGON_INTRO_PRICING || pricing === ARGON_STANDARD_PRICING
-        || pricing === base['gemini-4-argon'];
+    if (pricing === base['gemini-helium']) {
+        return at => {
+            const time = pricingTimestamp(at);
+            return time !== null && time >= HELIUM_LAUNCH_DAY ? pricing : null;
+        };
+    }
+    const gemini4Rule = gemini4Rules.get(pricing);
+    if (gemini4Rule) { return gemini4Rule; }
     const isFlash36 = pricing === FLASH36_INTRO_PRICING || pricing === FLASH36_STANDARD_PRICING
         || pricing === base['gemini-3.6-flash'];
     const isFlash = pricing === FLASH_INTRO_PRICING || pricing === FLASH_STANDARD_PRICING
         || pricing === base['gemini-3.7-flash'] || pricing === base['gemini-3.8-flash'];
     const isClaude55 = pricing === base['claude-opus-5-5'] || pricing === base['claude-sonnet-5-5'];
     if (isClaude55) {
-        const { cacheWrite5m: _w5, cacheWrite1h: _w1, ...withoutSplitWrites } = pricing;
+        const { cacheWrite5m: _w5, cacheWrite1h: _w1, ...legacy } = pricing;
+        const withoutSplitWrites: ModelPricing = { ...legacy, cacheWriteUnavailable: true };
         return at => {
             const time = pricingTimestamp(at);
-            return time !== null && time < CLAUDE_55_CACHE_WRITE_EFFECTIVE_MS ? withoutSplitWrites : pricing;
+            return time === null || time < CLAUDE_55_CACHE_WRITE_EFFECTIVE_MS ? withoutSplitWrites : pricing;
         };
     }
-    if (!isCarbon && !isArgon && !isFlash36 && !isFlash) { return () => pricing; }
+    if (!isFlash36 && !isFlash) { return () => pricing; }
     return at => {
         const time = pricingTimestamp(at);
         // An invalid historic timestamp is not evidence that today's rate applied.
         if (time === null) { return null; }
-        if (isCarbon) { return time < CARBON_RATE_CHANGE ? CARBON_INTRO_PRICING : CARBON_STANDARD_PRICING; }
-        if (isArgon) { return time < ARGON_RATE_CHANGE ? ARGON_INTRO_PRICING : ARGON_STANDARD_PRICING; }
         if (isFlash36) {
             return time >= FLASH36_PROMO_START && time < FLASH_RATE_CHANGE
                 ? FLASH36_INTRO_PRICING : FLASH36_STANDARD_PRICING;
@@ -521,7 +627,7 @@ function ruleForRate(pricing: ModelPricing | null, base: Record<string, ModelPri
  * Resolve pricing along with transparent rate provenance:
  * - `'custom'`: explicit user custom override (always wins in both mapped and strict modes)
  * - `'official'`: built-in verified standard API rate
- * - `'mapped_base'`: mapped via verified base Gemini 4 family rate (in `'mapped'` mode)
+ * - `'mapped_base'`: mapped via verified base family rate (in `'mapped'` mode)
  * - `'unpriced'`: no rate available (or strict mode without custom override, or missing date on scheduled cutover)
  */
 export function resolvePricingDetail(
@@ -538,7 +644,7 @@ export function resolvePricingDetail(
     if (!model || !model.trim()) {
         return { pricing: null, provenance: 'unpriced' };
     }
-    const mapping = getOrchestratorBaseMapping(model);
+    const mapping = getOrchestratorBaseMapping(model, options.at);
 
     // 1. User custom override always wins.
     const customMatch = findPricingWithCustom(model, custom, null, 'strict');
@@ -706,21 +812,29 @@ function pricingLookupAliases(responseModel: string): string[] {
     if (typeof modelId === 'string') {
         out.push(modelId);
         const displayName = getModelDisplayName(modelId);
-        if (typeof displayName === 'string' && displayName) { out.push(displayName); }
+        if (typeof displayName === 'string' && displayName && resolveModelId(displayName) === modelId) {
+            out.push(displayName);
+        }
     }
     return out.filter((v, i) => v && out.indexOf(v) === i);
 }
 
-/**
- * The one cost formula. Thinking tokens are billed at the thinking rate and are a
- * subset of the reported output count, so they are subtracted before applying the
- * output rate. Cache *creation* is deliberately not billed here — the platform's
- * reported cacheCreationTokens are not consistently populated, and every existing
- * cost path in this extension has always excluded them; including them in one path
- * only would make two screens disagree about the same day.
- */
+function writeCount(value: number | null | undefined): number {
+    return value && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function cacheWriteCharge(usage: CacheWriteUsage, pricing: ModelPricing): number {
+    if (!usage.cacheCreation5mTokens && !usage.cacheCreation1hTokens) { return 0; }
+    const { cacheWrite5m, cacheWrite1h } = cacheWriteRates(pricing);
+    return writeCount(usage.cacheCreation5mTokens) * (cacheWrite5m ?? 0)
+        + writeCount(usage.cacheCreation1hTokens) * (cacheWrite1h ?? 0);
+}
+
+/** Numeric subtotal of measured, priced components. GM input is fresh input.
+ * Reads and explicit writes are additive, thinking is a subset of output.
+ * Coverage-aware callers must check hasUnavailableCacheWrites first. */
 export function costFromTokens(
-    t: { inputTokens: number; outputTokens: number; thinkingTokens: number; cacheReadTokens: number },
+    t: PricingTokenUsage,
     pricing: ModelPricing,
 ): number {
     const responseOutput = Math.max(0, (t.outputTokens || 0) - (t.thinkingTokens || 0));
@@ -728,50 +842,93 @@ export function costFromTokens(
         (t.inputTokens || 0) * pricing.input +
         responseOutput * pricing.output +
         (t.cacheReadTokens || 0) * pricing.cacheRead +
+        cacheWriteCharge(t, pricing) +
         (t.thinkingTokens || 0) * pricing.thinking
     ) / 1_000_000;
 }
 
-interface PricingTokenUsage {
+interface PricingTokenUsage extends CacheWriteUsage {
     inputTokens: number;
     outputTokens: number;
     thinkingTokens: number;
     cacheReadTokens: number;
+    cacheCreationTokens?: number;
 }
 
 interface DatedPricingUsage extends PricingTokenUsage {
     model: string;
+    modelDisplay?: string;
+    modelDisplayName?: string;
+    modelKey?: string;
     createdAt: PricingDate;
 }
 
 type CostBreakdown = Pick<ModelCostRow,
-    'inputCost' | 'outputCost' | 'cacheCost' | 'thinkingCost' | 'totalCost' | 'pricing' | 'provenance' | 'mappedBaseLabel' | 'costBreakdownUnavailable' | 'usesHistoricalRates'>;
+    'inputCost' | 'outputCost' | 'cacheCost' | 'cacheWriteTokens' | 'cacheWriteCost' | 'uncachedPromptCost' | 'thinkingCost'
+    | 'totalCost' | 'pricing' | 'provenance' | 'mappedBaseLabel' | 'costBreakdownUnavailable' | 'usesHistoricalRates'>;
 
 /** Match concrete tiers without letting a shared response family merge them. */
 export function samePricingModel(left: string, right: string): boolean {
     if (left === right) { return true; }
     const leftId = resolveModelId(left);
     const rightId = resolveModelId(right);
-    if (typeof leftId === 'string' && typeof rightId === 'string') { return leftId === rightId; }
+    if (typeof leftId === 'string' && typeof rightId === 'string') {
+        if (leftId !== rightId) { return false; }
+        if (leftId !== HELIUM_WORKER.placeholderId) { return true; }
+        const a = namedWorkerMapping(left), b = namedWorkerMapping(right);
+        return !a || !b || a.baseKey === b.baseKey;
+    }
     const leftName = getModelBaseName(left);
     const rightName = getModelBaseName(right);
     return typeof leftName === 'string' && typeof rightName === 'string'
         && leftName.toLowerCase() === rightName.toLowerCase();
 }
 
-/** A response label can recover a missing identity, but cannot replace a known model. */
-export function selectPricingModel(model: string, responseModel: string, custom: Record<string, ModelPricing> = {}): string {
-    return resolveModelId(model) || findPricingWithCustom(model, custom) ? model : responseModel || model;
+/** Match the entire custom SKU or display spelling for an unregistered host
+ * ID. A known route or model must never inherit a different model's rate. */
+function customKeyForUnknownId(model: string, response: string, custom: Record<string, ModelPricing>): string | undefined {
+    if (!/^MODEL_/i.test(model.trim()) || !response || resolveModelId(model)
+        || !Object.keys(custom).length || resolveModelId(response) || findPricing(response)) { return undefined; }
+    if (Object.hasOwn(custom, response)) { return response; }
+    const stem = familyStem(response);
+    return Object.keys(custom).find(name => familyStem(name) === stem && !resolveModelId(name));
 }
 
-function tokenCostBreakdown(tokens: PricingTokenUsage, pricing: ModelPricing | null): CostBreakdown {
+/** A response label can recover a missing identity, but cannot replace a known model. */
+export function selectPricingModel(model: string, responseModel: string, custom: Record<string, ModelPricing> = {}): string {
+    if (resolveModelId(model) || findPricingWithCustom(model, custom)) { return model; }
+    const key = customKeyForUnknownId(model, responseModel, custom);
+    if (key) { return key; }
+    // An unresolved request SKU is evidence of a distinct identity. Only
+    // missing identities and historical prose labels may use a response SKU.
+    return /^(?:MODEL_(?!UNSPECIFIED$)|(?:gemini|claude|gpt)[-_ ])/i.test(model.trim()) ? model : responseModel || model;
+}
+
+function tokenCostBreakdown(tokens: PricingTokenUsage, pricing: ModelPricing): CostBreakdown {
     const responseOutput = Math.max(0, tokens.outputTokens - tokens.thinkingTokens);
-    const inputCost = pricing ? tokens.inputTokens * pricing.input / 1_000_000 : 0;
-    const outputCost = pricing ? responseOutput * pricing.output / 1_000_000 : 0;
-    const cacheCost = pricing ? tokens.cacheReadTokens * pricing.cacheRead / 1_000_000 : 0;
-    const thinkingCost = pricing ? tokens.thinkingTokens * pricing.thinking / 1_000_000 : 0;
-    return { inputCost, outputCost, cacheCost, thinkingCost,
-        totalCost: inputCost + outputCost + cacheCost + thinkingCost, pricing };
+    const inputCost = tokens.inputTokens * pricing.input / 1_000_000;
+    const outputCost = responseOutput * pricing.output / 1_000_000;
+    const cacheCost = tokens.cacheReadTokens * pricing.cacheRead / 1_000_000;
+    const cacheWriteTokens = writeCount(tokens.cacheCreation5mTokens) + writeCount(tokens.cacheCreation1hTokens);
+    const cacheWriteCost = cacheWriteCharge(tokens, pricing) / 1_000_000;
+    const uncachedPromptCost = (tokens.inputTokens + tokens.cacheReadTokens + cacheWriteTokens) * pricing.input / 1_000_000;
+    const thinkingCost = tokens.thinkingTokens * pricing.thinking / 1_000_000;
+    return { inputCost, outputCost, cacheCost, cacheWriteCost, cacheWriteTokens, uncachedPromptCost, thinkingCost,
+        totalCost: inputCost + outputCost + cacheCost + cacheWriteCost + thinkingCost, pricing };
+}
+
+/** A derived display label can be refreshed by today's catalog. For a
+ * pre-launch M669 request the raw ID still establishes the older route. */
+function workerUsageIdentity(model: string, call: DatedPricingUsage): string {
+    const raw = call.model || model;
+    if (resolveModelId(raw) !== HELIUM_WORKER.placeholderId || namedWorkerMapping(raw)) { return raw; }
+    if (call.modelDisplayName && namedWorkerMapping(call.modelDisplayName)) { return call.modelDisplayName; }
+    const time = pricingTimestamp(call.createdAt);
+    if (time !== null && time < HELIUM_LAUNCH_DAY) { return raw; }
+    for (const name of [call.modelKey, call.modelDisplay, model]) {
+        if (name && namedWorkerMapping(name)) { return name; }
+    }
+    return raw;
 }
 
 /** Price complete per-call evidence, otherwise use the archived day or a frozen total. */
@@ -792,7 +949,13 @@ export function calculateUsageCosts(
     const fields = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens'] as const;
     // A retrieval/snapshot time is never a usage date. Only a caller supplying
     // an actual archived calendar day may price the otherwise undated remainder.
-    const detail = resolvePricingDetail(model, custom, { orchestratorPricingMode: mode });
+    // A current worker mapping may differ from an archived day's worker.
+    const worker = resolveModelId(model) === HELIUM_WORKER.placeholderId;
+    const detailModel = worker && calls.length ? workerUsageIdentity(model, calls[0]) : model;
+    const detail = resolvePricingDetail(detailModel, custom, {
+        orchestratorPricingMode: mode,
+        at: worker ? calls[0]?.createdAt ?? options.at : undefined,
+    });
     const lookup = calls.length ? createBatchPricingLookup(custom, mode) : undefined;
     const pricing = lookup ? lookup(model, options.at ?? '')
         : detail.provenance === 'custom' ? detail.pricing
@@ -800,26 +963,50 @@ export function calculateUsageCosts(
     const usableCalls = calls.length > 0 && (options.callCount === undefined || calls.length <= options.callCount)
         && fields.every(field => calls.every(call => Number.isFinite(call[field]) && call[field] >= 0)
             && calls.reduce((sum, call) => sum + call[field], 0) <= tokens[field]);
-    const remainder = { ...tokens };
+    // Older archives may retain split counters only on the calls. Use them
+    // once, subtracting from any split totals that the summary also retained.
+    const remainder = {
+        ...tokens,
+        cacheCreation5mTokens: writeCount(tokens.cacheCreation5mTokens),
+        cacheCreation1hTokens: writeCount(tokens.cacheCreation1hTokens),
+    };
     const parts: CostBreakdown[] = [];
+    let unavailableDatedCall = false;
     if (lookup && usableCalls) {
         for (const call of calls) {
-            const callPricing = lookup(call.model || model, call.createdAt);
-            if (!callPricing) { continue; }
-            parts.push(tokenCostBreakdown(call, callPricing));
+            const identity = worker ? workerUsageIdentity(model, call) : call.model || model;
+            const callPricing = lookup(identity, call.createdAt)
+                ?? (detail.provenance === 'custom' && customKeyForUnknownId(identity, model, custom) ? detail.pricing : null);
+            if (callPricing && !hasUnavailableCacheWrites(call, callPricing)) {
+                parts.push(tokenCostBreakdown(call, callPricing));
+            } else if (pricingTimestamp(call.createdAt) === null && !call.cacheCreation5mTokens && !call.cacheCreation1hTokens
+                && samePricingModel(identity, model)) {
+                continue;
+            } else {
+                // Never apply a later archive day's rate to an unpriced call.
+                unavailableDatedCall ||= fields.some(field => call[field] > 0)
+                    || !!call.cacheCreation5mTokens || !!call.cacheCreation1hTokens;
+            }
             for (const field of fields) { remainder[field] -= call[field]; }
+            remainder.cacheCreation5mTokens = Math.max(0, remainder.cacheCreation5mTokens - writeCount(call.cacheCreation5mTokens));
+            remainder.cacheCreation1hTokens = Math.max(0, remainder.cacheCreation1hTokens - writeCount(call.cacheCreation1hTokens));
         }
     }
-    const hasRemainder = fields.some(field => remainder[field] > 0);
+    const hasRemainder = fields.some(field => remainder[field] > 0)
+        || remainder.cacheCreation5mTokens > 0 || remainder.cacheCreation1hTokens > 0;
+    const unsupportedWrites = hasUnavailableCacheWrites(remainder, pricing);
+    const onlyUnclassified = !!tokens.cacheCreationTokens && !hasRemainder && !fields.some(field => tokens[field] > 0)
+        && !parts.some(part => part.cacheWriteTokens);
+    const unavailable = unavailableDatedCall || unsupportedWrites || onlyUnclassified;
     const override = detail.provenance === 'custom';
     const builtIn = detail.pricing;
     const scheduled = detail.isScheduled;
-    const strictUnpricedRoute = mode === 'strict' && detail.provenance === 'unpriced' && !!detail.mappedBaseKey;
-    if (hasRemainder && !strictUnpricedRoute && !override && (scheduled || !pricing)
+    const strictUnpricedRoute = mode === 'strict' && detail.provenance === 'unpriced' && (!!detail.mappedBaseKey || worker);
+    if (!strictUnpricedRoute && !override && (unavailable || (hasRemainder && (scheduled || !pricing)))
         && Number.isFinite(options.frozenCost) && (options.frozenCost || 0) > 0) {
         // A pool/day aggregate may cross a UTC price boundary. Preserve its
         // already-recorded total instead of inventing a split between rate eras.
-        const effPricing = pricing || builtIn;
+        const effPricing = unavailable ? null : pricing || (scheduled ? builtIn : null);
         const prov: PricingProvenance = effPricing ? detail.provenance : 'unpriced';
         return {
             inputCost: 0, outputCost: 0, cacheCost: 0, thinkingCost: 0,
@@ -828,14 +1015,19 @@ export function calculateUsageCosts(
             costBreakdownUnavailable: true,
         };
     }
-    if (hasRemainder && pricing) { parts.push(tokenCostBreakdown(remainder, pricing)); }
-    const incomplete = hasRemainder && !pricing;
-    const displayedPricing = incomplete ? null : pricing || parts[0]?.pricing || detail.pricing;
+    if (hasRemainder && pricing && !unsupportedWrites) { parts.push(tokenCostBreakdown(remainder, pricing)); }
+    const incomplete = unavailable || (hasRemainder && !pricing);
+    // Show a rate actually used by this row. A fallback for an undated
+    // remainder must not replace a complete call's dated write tariff.
+    const displayedPricing = incomplete ? null : parts[0]?.pricing || pricing || detail.pricing;
     const displayedProvenance: PricingProvenance = displayedPricing ? detail.provenance : 'unpriced';
     const usesHistoricalRates = parts.some(part => part.pricing !== displayedPricing);
     return parts.reduce<CostBreakdown>((total, part) => ({
         inputCost: total.inputCost + part.inputCost, outputCost: total.outputCost + part.outputCost,
         cacheCost: total.cacheCost + part.cacheCost, thinkingCost: total.thinkingCost + part.thinkingCost,
+        cacheWriteCost: (total.cacheWriteCost ?? 0) + (part.cacheWriteCost ?? 0),
+        cacheWriteTokens: (total.cacheWriteTokens ?? 0) + (part.cacheWriteTokens ?? 0),
+        uncachedPromptCost: (total.uncachedPromptCost ?? 0) + (part.uncachedPromptCost ?? 0),
         totalCost: total.totalCost + part.totalCost, pricing: displayedPricing,
         provenance: displayedProvenance,
         ...(detail.mappedBaseLabel ? { mappedBaseLabel: detail.mappedBaseLabel } : {}),
@@ -865,7 +1057,7 @@ export function calculateLedgerModelCosts(
         orchestratorPricingMode,
         // createdAtMs can be the ledger's ingestion-time fallback, so it is not
         // evidence of when a historical provider call was actually made.
-        calls: calls.map(call => ({ ...call, model: call.modelId || modelKey, createdAt: call.createdAt || '' })),
+        calls: calls.map(call => ({ ...call, model: call.modelId || call.modelKey || modelKey, createdAt: call.createdAt || '' })),
     });
 }
 
@@ -890,6 +1082,8 @@ export function calculateCosts(
         const costs = calculateUsageCosts(model, {
             inputTokens: ms.totalInputTokens, outputTokens: ms.totalOutputTokens,
             thinkingTokens: ms.totalThinkingTokens, cacheReadTokens: ms.totalCacheRead,
+            cacheCreationTokens: ms.totalCacheCreation,
+            cacheCreation5mTokens: ms.totalCacheCreation5m, cacheCreation1hTokens: ms.totalCacheCreation1h,
         }, customPricing, { calls, callCount: ms.callCount, orchestratorPricingMode });
         const { pricing, provenance, mappedBaseLabel, inputCost, outputCost, cacheCost, thinkingCost, totalCost } = costs;
         const responseOutputTokens = Math.max(0, ms.totalOutputTokens - ms.totalThinkingTokens);
@@ -900,6 +1094,9 @@ export function calculateCosts(
             existing.inputCost += inputCost;
             existing.outputCost += outputCost;
             existing.cacheCost += cacheCost;
+            existing.cacheWriteTokens = (existing.cacheWriteTokens ?? 0) + (costs.cacheWriteTokens ?? 0);
+            existing.cacheWriteCost = (existing.cacheWriteCost ?? 0) + (costs.cacheWriteCost ?? 0);
+            existing.uncachedPromptCost = (existing.uncachedPromptCost ?? 0) + (costs.uncachedPromptCost ?? 0);
             existing.thinkingCost += thinkingCost;
             existing.totalCost += totalCost;
             existing.inputTokens += ms.totalInputTokens;
@@ -915,6 +1112,8 @@ export function calculateCosts(
             mergedRows.set(baseName, {
                 name: displayName, responseModel: ms.responseModel,
                 inputCost, outputCost, cacheCost, thinkingCost, totalCost,
+                cacheWriteTokens: costs.cacheWriteTokens, cacheWriteCost: costs.cacheWriteCost,
+                uncachedPromptCost: costs.uncachedPromptCost,
                 inputTokens: ms.totalInputTokens, outputTokens: responseOutputTokens,
                 cacheTokens: ms.totalCacheRead,
                 thinkingTokens: ms.totalThinkingTokens, pricing: pricing || null,

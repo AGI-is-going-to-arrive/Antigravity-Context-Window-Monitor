@@ -87,8 +87,50 @@ export interface GMSystemContextItem {
     checkpointNumber?: number;
 }
 
+/** Explicit subsets of cacheCreationTokens. An omitted lifetime is unknown. */
+export interface CacheWriteSplit {
+    cacheCreation5mTokens?: number;
+    cacheCreation1hTokens?: number;
+}
+
+export interface CacheWriteTotals {
+    totalCacheCreation5m?: number;
+    totalCacheCreation1h?: number;
+}
+
+function isWriteCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function cacheWriteSplit(five: unknown, hour: unknown): CacheWriteSplit {
+    const split: CacheWriteSplit = {};
+    if (isWriteCount(five)) { split.cacheCreation5mTokens = five; }
+    if (isWriteCount(hour)) { split.cacheCreation1hTokens = hour; }
+    return split;
+}
+
+export function addCacheWriteSplit(target: CacheWriteSplit, source: CacheWriteSplit): void {
+    if (isWriteCount(source.cacheCreation5mTokens)) {
+        target.cacheCreation5mTokens = (target.cacheCreation5mTokens ?? 0) + source.cacheCreation5mTokens;
+    }
+    if (isWriteCount(source.cacheCreation1hTokens)) {
+        target.cacheCreation1hTokens = (target.cacheCreation1hTokens ?? 0) + source.cacheCreation1hTokens;
+    }
+}
+
+export function addCacheWriteTotals(target: CacheWriteTotals, five?: number, hour?: number): void {
+    if (isWriteCount(five)) { target.totalCacheCreation5m = (target.totalCacheCreation5m ?? 0) + five; }
+    if (isWriteCount(hour)) { target.totalCacheCreation1h = (target.totalCacheCreation1h ?? 0) + hour; }
+}
+
+export function cacheWriteTotals(five?: number, hour?: number): CacheWriteTotals {
+    const totals: CacheWriteTotals = {};
+    addCacheWriteTotals(totals, five, hour);
+    return totals;
+}
+
 /** A single LLM invocation entry from generatorMetadata */
-export interface GMCallEntry {
+export interface GMCallEntry extends CacheWriteSplit {
     stepIndices: number[];
     executionId: string;
     model: string;           // e.g. MODEL_PLACEHOLDER_M26
@@ -183,7 +225,7 @@ export interface GMCallEntry {
 }
 
 /** Aggregated per-model statistics */
-export interface GMModelStats {
+export interface GMModelStats extends CacheWriteTotals {
     callCount: number;
     stepsCovered: number;
     totalInputTokens: number;
@@ -258,7 +300,7 @@ export interface GMConversationData {
 }
 
 /** Full GM summary for UI rendering */
-export interface GMSummary {
+export interface GMSummary extends CacheWriteTotals {
     conversations: GMConversationData[];
     modelBreakdown: Record<string, GMModelStats>;
     totalCalls: number;
@@ -399,33 +441,103 @@ export function cloneTokenBreakdownGroups(groups: TokenBreakdownGroup[]): TokenB
     }));
 }
 
-export function cloneGMCallEntry(call: GMCallEntry): GMCallEntry {
-    return {
+// Enrichment broadcasts these tables by identity. A view may share copies
+// within one conversation, but must never freeze live data or retain a copy
+// across reads. Ordinary callers still get independent, mutable rows.
+function snapshotTable<T extends object>(copy: (source: T) => T, share: boolean, empty: T) {
+    if (!share) { return copy; }
+    Object.freeze(empty);
+    const copies = new Map<T, T>();
+    return (source: T): T => {
+        const known = copies.get(source);
+        if (known) { return known; }
+        if (Array.isArray(source)) {
+            if (!source.length && Array.isArray(empty)) { return empty; }
+        } else if (Object.keys(source).length === 0) {
+            return empty;
+        }
+        const view = copy(source);
+        copies.set(source, view);
+        return Object.freeze(view);
+    };
+}
+
+function freezeDetached(value: object): void {
+    if (Object.isFrozen(value)) { return; }
+    Object.freeze(value);
+    for (const child of Object.values(value)) {
+        if (child && typeof child === 'object') { freezeDetached(child); }
+    }
+}
+
+// Current snippets, record properties and tool names are scalars. Keep their
+// string storage and detach only unexpected nested data from older snapshots.
+function detachLegacyValues<T extends object>(copy: T, share: boolean): T {
+    for (const key in copy) {
+        const value = copy[key];
+        if (value && typeof value === 'object' && Object.hasOwn(copy, key)) {
+            const detached = structuredClone(value);
+            if (share) { freezeDetached(detached); }
+            copy[key] = detached;
+        }
+    }
+    return copy;
+}
+
+function callCloner(share: boolean) {
+    const records = <T extends object>() => snapshotTable<T[]>(rows => rows.map(row => {
+        const copy = detachLegacyValues({ ...row }, share);
+        return share ? Object.freeze(copy) : copy;
+    }), share, []);
+    const anchors = records<GMUserMessageAnchor>();
+    const checkpoints = records<GMCheckpointSummary>();
+    const context = records<GMSystemContextItem>();
+    // slice preserves holes in legacy sparse arrays.
+    const snippets = snapshotTable<GMCallEntry['aiSnippetsByStep']>(table =>
+        detachLegacyValues(Array.isArray(table) ? table.slice() : { ...table }, share), share, {});
+    const tools = snapshotTable<GMCallEntry['toolCallsByStep']>(table =>
+        Object.fromEntries(Object.entries(table).map(([key, names]) => {
+            const copy = detachLegacyValues([...names], share);
+            if (share) { Object.freeze(copy); }
+            return [key, copy];
+        })), share, {});
+
+    return (call: GMCallEntry): GMCallEntry => ({
         ...call,
         stepIndices: [...call.stepIndices],
         toolNames: [...call.toolNames],
         promptSectionTitles: [...call.promptSectionTitles],
         messageMetadataKeys: [...call.messageMetadataKeys],
         responseHeaderKeys: [...call.responseHeaderKeys],
-        userMessageAnchors: call.userMessageAnchors.map(anchor => ({ ...anchor })),
+        userMessageAnchors: anchors(call.userMessageAnchors),
+        ...(call.aiSnippetsByStep && { aiSnippetsByStep: snippets(call.aiSnippetsByStep) }),
         retryErrors: [...call.retryErrors],
         tokenBreakdownGroups: cloneTokenBreakdownGroups(call.tokenBreakdownGroups),
         completionConfig: call.completionConfig ? { ...call.completionConfig } : null,
-        checkpointSummaries: call.checkpointSummaries.map(cs => ({ ...cs })),
-        systemContextItems: call.systemContextItems.map(ci => ({ ...ci })),
-        toolCallsByStep: Object.fromEntries(
-            Object.entries(call.toolCallsByStep).map(([k, v]) => [k, [...v]]),
-        ),
+        checkpointSummaries: checkpoints(call.checkpointSummaries),
+        systemContextItems: context(call.systemContextItems),
+        toolCallsByStep: tools(call.toolCallsByStep),
+    });
+}
+
+export const cloneGMCallEntry = callCloner(false);
+
+function copyConversation(conversation: GMConversationData, cloneCall: typeof cloneGMCallEntry): GMConversationData {
+    return {
+        ...conversation,
+        calls: conversation.calls.map(cloneCall),
+        checkpointSummaries: conversation.checkpointSummaries.map(cs => ({ ...cs })),
+        systemContextItems: conversation.systemContextItems?.map(ci => ({ ...ci })),
     };
 }
 
 export function cloneConversationData(conversation: GMConversationData): GMConversationData {
-    return {
-        ...conversation,
-        calls: conversation.calls.map(cloneGMCallEntry),
-        checkpointSummaries: conversation.checkpointSummaries.map(cs => ({ ...cs })),
-        systemContextItems: conversation.systemContextItems?.map(ci => ({ ...ci })),
-    };
+    return copyConversation(conversation, cloneGMCallEntry);
+}
+
+/** @internal Only the detached, broadcast tables are shared and frozen. */
+export function cloneReadOnlyConversationData(conversation: GMConversationData): GMConversationData {
+    return copyConversation(conversation, callCloner(true));
 }
 
 export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
@@ -443,6 +555,7 @@ export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
         responseTokens: call.responseTokens,
         cacheReadTokens: call.cacheReadTokens,
         cacheCreationTokens: call.cacheCreationTokens,
+        ...cacheWriteSplit(call.cacheCreation5mTokens, call.cacheCreation1hTokens),
         ...(call.cacheReadTokensNullable !== undefined ? { cacheReadTokensNullable: call.cacheReadTokensNullable } : {}),
         ...(call.cacheCreationTokensNullable !== undefined ? { cacheCreationTokensNullable: call.cacheCreationTokensNullable } : {}),
         ...(call.cacheTelemetryAvailable !== undefined ? { cacheTelemetryAvailable: call.cacheTelemetryAvailable } : {}),
@@ -519,6 +632,7 @@ export function slimModelStats(stats: GMModelStats): GMModelStats {
         cacheHitCalls, responseModel, apiProvider, hasSystemPrompt, toolCount, totalRetries, errorCount, creditCallCount, exactCallCount,
         placeholderOnlyCalls, contextWindowCapacity } = stats;
     return { callCount, stepsCovered, totalInputTokens, totalOutputTokens, totalThinkingTokens, totalCacheRead, totalCacheCreation, totalCredits,
+        ...cacheWriteTotals(stats.totalCacheCreation5m, stats.totalCacheCreation1h),
         avgTTFT, minTTFT, maxTTFT, avgStreaming, cacheHitRate, ttftSampleCount, streamingSampleCount, timedOutputTokens, timedStreamingSeconds,
         cacheHitCalls, responseModel, apiProvider, hasSystemPrompt, toolCount, totalRetries, errorCount, creditCallCount, exactCallCount,
         placeholderOnlyCalls, contextWindowCapacity, promptSectionTitles: [], completionConfig: slimCompletion(stats.completionConfig) };
@@ -538,6 +652,7 @@ export function slimSummaryForPersistence(summary: GMSummary): GMSummary {
         totalCalls: summary.totalCalls, totalStepsCovered: summary.totalStepsCovered, totalCredits: summary.totalCredits,
         totalInputTokens: summary.totalInputTokens, totalOutputTokens: summary.totalOutputTokens, totalCacheRead: summary.totalCacheRead,
         totalCacheCreation: summary.totalCacheCreation, totalThinkingTokens: summary.totalThinkingTokens, fetchedAt: summary.fetchedAt,
+        ...cacheWriteTotals(summary.totalCacheCreation5m, summary.totalCacheCreation1h),
         totalRetryTokens: summary.totalRetryTokens, totalRetryCredits: summary.totalRetryCredits, totalRetryCount: summary.totalRetryCount,
         conversations: summary.conversations.map(slimConversationForPersistence),
         latestTokenBreakdown: slimGroups(summary.latestTokenBreakdown),

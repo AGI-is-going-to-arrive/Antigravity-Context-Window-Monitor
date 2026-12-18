@@ -159,8 +159,8 @@ export function buildAboutTabContent(version = resolveRuntimeVersion(), options?
         '费用按可计价记录和美元（USD）API 单价估算，实际账单以服务商为准。',
     )}</p>
             <p><strong>${tBiHtml('Context Window Limitation:', '上下文窗口限制：')}</strong> ${tBiHtml(
-        'Gemini 4 Neon, Carbon, Argon and Hydrogen (including Extra High) and Orchestrator Neon/Carbon/Argon may have a 512K summary guide below model capacity. The app decides when to summarize.',
-        'Gemini 4 Neon、Carbon、Argon、Hydrogen（含 Extra High）及 Orchestrator Neon/Carbon/Argon 的自动整理参考线可能为 512K，低于模型总容量。实际整理时机由应用决定。',
+        'The auto-summary guide can be lower than model capacity. Check Context for the current limits and Quotas → Model Info for catalog values. The app decides when to summarize.',
+        '自动整理参考线可能低于模型总容量。「上下文」显示当前会话的上限，「配额」中的「模型信息」列出目录参数。实际整理时机由应用决定。',
     )}</p>
         </div>
     </section>`;

@@ -4,6 +4,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { LSInfo } from '../discovery';
 import { sanitizeLinuxXdgDir } from './cdp-launcher-core';
+import { currentCatalogLoad, modelPickerFingerprint } from './model-catalog-refresh';
+import { isPlatformModelId, parseAvailableModelsSyncPayload, parsePositiveTokenLimit } from './model-catalog-sync';
+import { isSafeModelKey } from './model-effort';
 
 function scrubEmailText(text: string): string {
     return text.includes('@')
@@ -421,6 +424,7 @@ export class PollLeaseFallbackNeeded extends Error {
 export async function withPollLease<T>(options: {
     method: PollLeaseMethod;
     identity: PollIdentity | null;
+    variant?: string;
     supportDir: string;
     signal: AbortSignal;
     work: () => Promise<T>;
@@ -436,7 +440,10 @@ export async function withPollLease<T>(options: {
         return options.work();
     }
 
-    const key = `${method}.${fingerprint}`;
+    const scopeKey = options.variant === undefined
+        ? fingerprint
+        : pollDigest(`${fingerprint}|${options.variant}`).slice(0, 24);
+    const key = `${method}.${scopeKey}`;
     const claimsDir = path.join(supportDir, 'poll-claims');
     ensurePrivateDir(claimsDir);
     const v2Root = path.join(supportDir, 'telemetry-v2');
@@ -610,6 +617,7 @@ const isObj = (raw: unknown): raw is JsonRecord => !!raw && typeof raw === 'obje
 
 interface BackendProof {
     identity: PollIdentity;
+    picker: { fingerprint: string; generation: number };
     baselineEmail?: string;
     baselineName?: string;
     epoch?: number;
@@ -721,6 +729,21 @@ function accountHash(email: unknown): string | undefined {
     const trimmed = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+$/.test(trimmed)) { return undefined; }
     return pollDigest(trimmed);
+}
+
+/** Match fetchFullUserStatus's accepted rows for both wire and projected status. */
+function statusPicker(user: JsonRecord): string {
+    const data = isObj(user.cascadeModelConfigData) ? user.cascadeModelConfigData : undefined;
+    const rows = Array.isArray(data?.clientModelConfigs) ? data.clientModelConfigs : [];
+    return modelPickerFingerprint(rows.flatMap(row => {
+        if (!isObj(row)) { return []; }
+        const raw = isObj(row.modelOrAlias) ? row.modelOrAlias.model : row.model;
+        const model = typeof raw === 'string' ? raw.trim() : '';
+        const label = typeof row.label === 'string' ? row.label.trim() : '';
+        const modelId = typeof row.modelId === 'string' ? row.modelId.trim() : '';
+        if (!isSafeModelKey(model) || !isSafeModelKey(label)) { return []; }
+        return [{ model, label, modelId: isSafeModelKey(modelId) ? modelId : undefined }];
+    }));
 }
 
 function canShareBackendAcrossProcesses(ls: LSInfo, ctx: BackendContext | undefined): ctx is BackendContext {
@@ -1112,6 +1135,26 @@ function reuseMendelFlagsReceipt(data: unknown): JsonRecord {
     };
 }
 
+function usefulCatalogReceipt(data: JsonRecord): boolean {
+    if (!isObj(data.models)) { return false; }
+    // Raw RPC readers can share native capacities alone. A refresh needs
+    // a checkpointer or complete metadata, or the next retry must hit the wire.
+    const load = currentCatalogLoad();
+    if (!load && Object.entries(data.models).some(([id, row]) =>
+        isSafeModelKey(id) && id === id.trim() && isObj(row)
+        && isPlatformModelId(row.model) && parsePositiveTokenLimit(row.maxTokens) > 0,
+    )) { return true; }
+    if (!parseAvailableModelsSyncPayload(data, { isInLivePicker: () => true }).hasEffectiveUpdates) { return false; }
+    // Only the host can check its live aliases and SKU bindings. A second
+    // attempt in this round means it declined the previous projection.
+    if (load) {
+        const digest = pollDigest(JSON.stringify(data));
+        if (digest === load.lastReceipt) { return false; }
+        load.lastReceipt = digest;
+    }
+    return true;
+}
+
 function projectAvailableModelsReceipt(resp: JsonRecord): JsonRecord | null {
     const nested = isObj(resp.response) ? resp.response : undefined;
     const rawModels = (nested && isObj(nested.models) ? nested.models : undefined)
@@ -1128,7 +1171,7 @@ function projectAvailableModelsReceipt(resp: JsonRecord): JsonRecord | null {
         if (entries.length > 512) { return null; }
         modelsOut = {};
         for (const [catalogId, rawEntry] of entries) {
-            if (!catalogId || catalogId.length > 128 || catalogId.includes('@') || !isObj(rawEntry)) { continue; }
+            if (!isSafeModelKey(catalogId) || catalogId.length > 128 || catalogId.includes('@') || !isObj(rawEntry)) { continue; }
             const expsIn = isObj(rawEntry.modelExperiments) && isObj(rawEntry.modelExperiments.experiments)
                 ? rawEntry.modelExperiments.experiments
                 : undefined;
@@ -1158,16 +1201,17 @@ function projectAvailableModelsReceipt(resp: JsonRecord): JsonRecord | null {
         }
     }
 
-    if (!modelsOut && !imageIds) { return null; }
-    return {
+    if (!modelsOut) { return null; }
+    const receipt = {
         v: 2,
         ...(imageIds !== undefined ? { imageGenerationModelIds: imageIds } : {}),
-        ...(modelsOut !== undefined ? { models: modelsOut } : {}),
+        models: modelsOut,
     };
+    return usefulCatalogReceipt(receipt) ? receipt : null;
 }
 
 function reuseAvailableModelsReceipt(data: unknown): JsonRecord {
-    if (!isObj(data) || data.v !== 2) {
+    if (!isObj(data) || data.v !== 2 || !usefulCatalogReceipt(data)) {
         throw new PollLeaseFallbackNeeded();
     }
     return {
@@ -1207,11 +1251,7 @@ export function pollUserStatus(
     ]);
 
     return statusFlights.run(flightKey, signal, async upstream => {
-        let receivedFromWire = false;
-        const work = async () => {
-            receivedFromWire = true;
-            return fetch(upstream);
-        };
+        const work = () => fetch(upstream);
         const result = scope && canonical && scope.identity.verifiedAccountHash
             ? await withPollLease({
                 identity: scope.identity,
@@ -1247,11 +1287,18 @@ export function pollUserStatus(
         if (ctx && (contexts.get(ls) !== ctx || (ctx.ide && epoch !== idePollGeneration()))) {
             throw new Error('Backend changed during status poll');
         }
-        if (ctx && canonical && receivedFromWire && !upstream.aborted && canShareBackendAcrossProcesses(ls, ctx)) {
+        if (ctx && canonical && !upstream.aborted && canShareBackendAcrossProcesses(ls, ctx)) {
             const rawUser = isObj(result.userStatus) ? result.userStatus : undefined;
             const hash = accountHash(rawUser?.email);
-            ctx.proof = hash
-                ? {
+            if (hash && rawUser) {
+                const fingerprint = statusPicker(rawUser);
+                // Keep the local generation across quota-only updates, but
+                // never join an outstanding A request after A -> B -> A.
+                const picker = ctx.proof?.identity.verifiedAccountHash === hash && ctx.proof.picker.fingerprint === fingerprint
+                    ? ctx.proof.picker
+                    : { fingerprint, generation: ++nextScope };
+                ctx.proof = {
+                    picker,
                     identity: {
                         verifiedAccountHash: hash,
                         lsPid: ls.pid,
@@ -1260,8 +1307,10 @@ export function pollUserStatus(
                     baselineEmail: typeof rawUser?.email === 'string' ? rawUser.email.trim() : undefined,
                     baselineName: typeof rawUser?.name === 'string' ? rawUser.name : undefined,
                     epoch,
-                }
-                : undefined;
+                };
+            } else {
+                ctx.proof = undefined;
+            }
 
             // Publish initial zero-PII receipt into shared-rpc-lease.json on first cold verification
             // so the 2nd GetUserStatus call within 45s reuses the receipt without a 2nd wire hit!
@@ -1306,7 +1355,12 @@ export function pollAuxiliaryRpc(
     const canonical =
         maxResponseBytes === undefined
         && (bodyJson === '{}' || bodyJson === '{"metadata":{"ideName":"antigravity","extensionName":"antigravity"}}');
-    const scope = canonical ? backendLevelPollScope(ls) : null;
+    const catalog = endpoint === 'GetAvailableModels';
+    // A backend alone cannot vouch for the account that owns a model picker.
+    const scope = canonical ? (catalog ? verifiedPollScope(ls) : backendLevelPollScope(ls)) : null;
+    const picker = catalog ? ctx?.proof?.picker : undefined;
+    const variant = catalog ? picker?.fingerprint ?? currentCatalogLoad()?.picker : undefined;
+    const samePicker = () => !catalog || ctx?.proof?.picker === picker;
     const flightKey = JSON.stringify([
         endpoint,
         lsAuthorityKey(ls),
@@ -1314,6 +1368,8 @@ export function pollAuxiliaryRpc(
         ctx?.generation,
         epoch,
         sharedBackendFingerprint(scope?.identity ?? null),
+        picker?.generation,
+        variant,
         pollDigest(bodyJson),
         timeoutMs,
         maxResponseBytes,
@@ -1321,8 +1377,10 @@ export function pollAuxiliaryRpc(
 
     return auxRpcFlights.run(flightKey, signal, async upstream => {
         const work = () => fetch(upstream);
-        if (!scope || !canonical) {
-            return work();
+        if (!scope) {
+            const value = await work();
+            if (!samePicker()) { throw new PollLeaseDeferred(); }
+            return value;
         }
         const handlers: {
             project: (v: JsonRecord) => unknown;
@@ -1338,14 +1396,15 @@ export function pollAuxiliaryRpc(
         const result = await withPollLease({
             method: endpoint,
             identity: scope.identity,
+            variant,
             supportDir: scope.supportDir,
-            current: scope.current,
+            current: () => scope.current() && samePicker(),
             signal: upstream,
             work,
             project: handlers.project,
             reuse: handlers.reuse,
         });
-        if (ctx && (contexts.get(ls) !== ctx || (ctx.ide && epoch !== idePollGeneration()))) {
+        if (ctx && (contexts.get(ls) !== ctx || (ctx.ide && epoch !== idePollGeneration()) || !samePicker())) {
             throw new Error(`Backend changed during ${endpoint} poll`);
         }
         return result;

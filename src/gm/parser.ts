@@ -2,7 +2,7 @@
 // Parsing helpers, prompt extraction, and entry builder for GM data.
 
 import { normalizeModelDisplayName, registerResponseModelAlias, resolveModelId } from '../models';
-import { parseGeneratorStepIndices } from './types';
+import { cacheWriteSplit, parseGeneratorStepIndices } from './types';
 import type {
     GMCallEntry,
     GMCheckpointSummary,
@@ -31,7 +31,7 @@ declare module './types' {
         cacheCreationTokensNullable?: number | null;
         /**
          * True when the raw provider payload explicitly supplied at least one finite
-         * non-negative numeric cache counter (`cacheReadTokens` or `cacheCreationTokens`);
+         * non-negative numeric cache counter (read, creation or explicit write lifetime);
          * false when cache counts were absent/omitted from `usage`.
          */
         cacheTelemetryAvailable?: boolean;
@@ -100,6 +100,13 @@ function parseContextCapacity(value: unknown): number {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) { return 0; }
     const parsed = Number(value);
     return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+// Defensive flat token-count spellings only. A duration, rate, model or
+// unsplit creation count cannot establish which lifetime was written.
+function explicitWriteCount(value: unknown): number | undefined {
+    const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 }
 
 export function uniqueStrings(values: string[]): string[] {
@@ -805,6 +812,10 @@ export function buildGMArchiveKey(call: Pick<GMCallEntry, 'stepIndices' | 'model
 }
 
 export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry): GMCallEntry {
+    return mergeCall(primary, fallback, table => Object.keys(table).length);
+}
+
+function mergeCall(primary: GMCallEntry, fallback: GMCallEntry, tableSize: (table: object) => number): GMCallEntry {
     const useFallbackPrompt = !primary.promptSnippet && !!fallback.promptSnippet;
     const useFallbackModel = shouldUseFallbackModel(primary, fallback);
     const mergedResponseModel = primary.responseModel || fallback.responseModel;
@@ -828,6 +839,15 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
             ? false
             : (primary.cacheTelemetryAvailable ?? fallback.cacheTelemetryAvailable));
     const useFallbackCacheCounts = primary.cacheTelemetryAvailable === false && fallback.cacheTelemetryAvailable === true;
+    let five = primary.cacheCreation5mTokens ?? fallback.cacheCreation5mTokens;
+    let hour = primary.cacheCreation1hTokens ?? fallback.cacheCreation1hTokens;
+    // A known total (including zero) can rule out combining two observations
+    // of the same writes under different lifetimes. Prefer the fresh evidence.
+    if (mergedCreateNull != null && (five ?? 0) + (hour ?? 0) > mergedCreateNull) {
+        five = primary.cacheCreation5mTokens;
+        hour = primary.cacheCreation1hTokens;
+    }
+    const creation = useFallbackCacheCounts ? fallback.cacheCreationTokens : mergedCreateNull ?? primary.cacheCreationTokens;
 
     return {
         ...primary,
@@ -839,15 +859,15 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
         cacheReadTokens: useFallbackCacheCounts
             ? fallback.cacheReadTokens
             : (mergedReadNull !== undefined && mergedReadNull !== null ? mergedReadNull : primary.cacheReadTokens),
-        cacheCreationTokens: useFallbackCacheCounts
-            ? fallback.cacheCreationTokens
-            : (mergedCreateNull !== undefined && mergedCreateNull !== null ? mergedCreateNull : primary.cacheCreationTokens),
+        cacheCreationTokens: Math.max(creation, (five ?? 0) + (hour ?? 0)),
+        ...((five !== undefined || hour !== undefined) && cacheWriteSplit(five, hour)),
         ...(mergedReadNull !== undefined ? { cacheReadTokensNullable: mergedReadNull } : {}),
         ...(mergedCreateNull !== undefined ? { cacheCreationTokensNullable: mergedCreateNull } : {}),
         ...(mergedCacheTelemetryAvailable !== undefined ? { cacheTelemetryAvailable: mergedCacheTelemetryAvailable } : {}),
         systemPromptSnippet: primary.systemPromptSnippet || fallback.systemPromptSnippet,
-        toolCount: Math.max(primary.toolCount, fallback.toolCount),
-        toolNames: uniqueStrings([...primary.toolNames, ...fallback.toolNames]),
+        // A reported tool list is a snapshot. A union would retain retired tools on refresh.
+        toolCount: primary.toolNames.length ? primary.toolCount : Math.max(primary.toolCount, fallback.toolCount),
+        toolNames: uniqueStrings(primary.toolNames.length ? primary.toolNames : fallback.toolNames),
         promptSectionTitles: primary.promptSectionTitles.length >= fallback.promptSectionTitles.length
             ? primary.promptSectionTitles
             : fallback.promptSectionTitles,
@@ -863,7 +883,7 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
         userMessageAnchors: primary.userMessageAnchors.length > 0
             ? primary.userMessageAnchors
             : fallback.userMessageAnchors,
-        aiSnippetsByStep: Object.keys(primary.aiSnippetsByStep).length > 0
+        aiSnippetsByStep: tableSize(primary.aiSnippetsByStep) > 0
             ? primary.aiSnippetsByStep
             : fallback.aiSnippetsByStep,
         checkpointSummaries: primary.checkpointSummaries.length > 0
@@ -872,7 +892,7 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
         systemContextItems: primary.systemContextItems.length > 0
             ? primary.systemContextItems
             : fallback.systemContextItems,
-        toolCallsByStep: Object.keys(primary.toolCallsByStep).length > 0
+        toolCallsByStep: tableSize(primary.toolCallsByStep) > 0
             ? primary.toolCallsByStep
             : fallback.toolCallsByStep,
         stopReason: primary.stopReason || fallback.stopReason,
@@ -889,110 +909,112 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
     };
 }
 
-export function maybeEnrichCallsFromTrajectory(calls: GMCallEntry[], embeddedCalls: GMCallEntry[]): GMCallEntry[] {
-    if (calls.length === 0 || embeddedCalls.length === 0) { return calls; }
-    const embeddedByKey = new Map<string, GMCallEntry[]>();
-    for (const call of embeddedCalls) {
-        const key = buildGMMatchKey(call);
-        embeddedByKey.set(key, [...(embeddedByKey.get(key) || []), call]);
-    }
-    const merged = calls.map(call => {
-        const exact = embeddedByKey.get(buildGMMatchKey(call)) || [];
-        const hasCallIdentity = call.stepIndices.length > 0 || (call.executionId
-            && calls.filter(candidate => candidate.executionId === call.executionId).length === 1);
-        let embedded = exact.length === 1 && hasCallIdentity ? exact[0] : undefined;
-        if (!embedded && exact.length === 0 && call.executionId) {
-            const candidates = embeddedCalls.filter(candidate => candidate.executionId === call.executionId);
-            const overlapping = candidates.filter(candidate => candidate.stepIndices.some(index => call.stepIndices.includes(index)));
-            if (overlapping.length === 1) { embedded = overlapping[0]; }
-            // Older payloads may omit steps. An execution ID is sufficient only
-            // when it identifies one call on both sides, never an entire workflow.
-            else if (candidates.length === 1 && calls.filter(candidate => candidate.executionId === call.executionId).length === 1
-                && (call.stepIndices.length === 0 || candidates[0].stepIndices.length === 0)) { embedded = candidates[0]; }
-        }
-        return embedded ? mergeGMCallEntries(call, embedded) : call;
+type BroadcastField = 'aiSnippetsByStep' | 'toolCallsByStep' | 'userMessageAnchors'
+    | 'checkpointSummaries' | 'systemContextItems';
+
+// Index row positions, not object identities. Repeated steps within one row
+// are harmless, but two rows claiming a key make it ambiguous (null).
+function preferredMatches(calls: GMCallEntry[], candidates: GMCallEntry[]) {
+    const exact = new Map<string, number | null>();
+    const byExecution = new Map<string, number | null>();
+    const byStep = new Map<string, number | null>();
+    const add = (index: Map<string, number | null>, key: string, i: number) => {
+        const previous = index.get(key);
+        index.set(key, previous === undefined || previous === i ? i : null);
+    };
+    candidates.forEach((candidate, i) => {
+        const { executionId, stepIndices } = candidate;
+        if (stepIndices.length) { add(exact, buildGMMatchKey(candidate), i); }
+        if (!executionId) { return; }
+        add(byExecution, executionId, i);
+        for (const step of stepIndices) { add(byStep, `${executionId}:${step}`, i); }
     });
 
-    // Broadcast: only ONE embedded call typically has messagePrompts (→ aiSnippetsByStep).
-    // Share the richest map across ALL calls so each can look up its own AI snippet.
-    let richestSnippets: Record<number, string> = {};
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (Object.keys(call.aiSnippetsByStep).length > Object.keys(richestSnippets).length) {
-            richestSnippets = call.aiSnippetsByStep;
+    return calls.map(call => {
+        const { executionId, stepIndices } = call;
+        if (stepIndices.length) {
+            const match = exact.get(buildGMMatchKey(call));
+            if (match !== undefined) { return match; }
         }
-    }
-    if (Object.keys(richestSnippets).length > 0) {
-        for (const call of merged) {
-            if (Object.keys(call.aiSnippetsByStep).length < Object.keys(richestSnippets).length) {
-                call.aiSnippetsByStep = richestSnippets;
+        if (!executionId) { return; }
+        const only = byExecution.get(executionId);
+        if (!stepIndices.length || (only != null && !candidates[only].stepIndices.length)) { return only; }
+
+        let overlap: number | undefined;
+        for (const step of stepIndices) {
+            const index = byStep.get(`${executionId}:${step}`);
+            if (index === undefined) { continue; }
+            if (index === null || (overlap !== undefined && overlap !== index)) { return; }
+            overlap = index;
+        }
+        return overlap;
+    });
+}
+
+/** Only transfer call-specific fields when both rows uniquely select each other.
+ * Exact steps outrank overlaps. A stepless row requires a singleton execution on both sides. */
+export function matchGMCalls(calls: GMCallEntry[], candidates: GMCallEntry[]): (GMCallEntry | undefined)[] {
+    const forward = preferredMatches(calls, candidates);
+    const reverse = preferredMatches(candidates, calls);
+    return forward.map((j, i) => j != null && reverse[j] === i ? candidates[j] : undefined);
+}
+
+// Shared tables may change between polls. Count them once per synchronous merge.
+function createTableSizer() {
+    const sizes = new Map<object, number>();
+    return (table: object): number => {
+        const known = sizes.get(table);
+        if (known !== undefined) { return known; }
+        const size = Object.keys(table).length;
+        sizes.set(table, size);
+        return size;
+    };
+}
+
+/** Apply previous data to the same row positions matched before fresh enrichment. */
+export function mergeMatchedGMCalls(calls: GMCallEntry[], matches: (GMCallEntry | undefined)[]): GMCallEntry[] {
+    const tableSize = createTableSizer();
+    return calls.map((call, i) => {
+        const previous = matches[i];
+        if (!previous) { return call; }
+        const merged = mergeCall(call, previous, tableSize);
+        if (previous.modelAccuracy === 'exact') { merged.modelAccuracy = 'exact'; }
+        return merged;
+    });
+}
+
+export function maybeEnrichCallsFromTrajectory(calls: GMCallEntry[], embeddedCalls: GMCallEntry[]): GMCallEntry[] {
+    if (calls.length === 0 || embeddedCalls.length === 0) { return calls; }
+
+    const tableSize = createTableSizer();
+    const matches = matchGMCalls(calls, embeddedCalls);
+    const merged = calls.map((call, i) => {
+        const embedded = matches[i];
+        // Broadcast only into owned rows, including unmatched ones.
+        return embedded ? mergeCall(call, embedded, tableSize) : { ...call };
+    });
+
+    // First richest wins. Equal-length rows keep their own contents.
+    function broadcast<K extends BroadcastField>(field: K, size: (table: GMCallEntry[K]) => number): void {
+        let best = merged[0][field];
+        let largest = size(best);
+        for (const batch of [merged, embeddedCalls]) {
+            for (const row of batch) {
+                const n = size(row[field]);
+                if (n > largest) { best = row[field]; largest = n; }
+            }
+        }
+        if (largest) {
+            for (const row of merged) {
+                if (size(row[field]) < largest) { row[field] = best; }
             }
         }
     }
-
-    // Broadcast: checkpoint summaries are conversation-level data.
-    // Only ONE embedded call has messagePrompts → only that call has checkpointSummaries.
-    // Share the richest set across ALL calls so deduplication at conversation level works.
-    let richestCheckpoints: GMCheckpointSummary[] = [];
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (call.checkpointSummaries.length > richestCheckpoints.length) {
-            richestCheckpoints = call.checkpointSummaries;
-        }
-    }
-    if (richestCheckpoints.length > 0) {
-        for (const call of merged) {
-            if (call.checkpointSummaries.length < richestCheckpoints.length) {
-                call.checkpointSummaries = richestCheckpoints;
-            }
-        }
-    }
-
-    // Broadcast: toolCallsByStep for tool invocation statistics.
-    let richestToolCalls: Record<number, string[]> = {};
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (Object.keys(call.toolCallsByStep).length > Object.keys(richestToolCalls).length) {
-            richestToolCalls = call.toolCallsByStep;
-        }
-    }
-    if (Object.keys(richestToolCalls).length > 0) {
-        for (const call of merged) {
-            if (Object.keys(call.toolCallsByStep).length < Object.keys(richestToolCalls).length) {
-                call.toolCallsByStep = richestToolCalls;
-            }
-        }
-    }
-
-    // Broadcast: userMessageAnchors for user message timeline events.
-    // Only ONE embedded call has messagePrompts → only that call has real anchors.
-    // Share the richest set across ALL calls so injectGMData() can find them.
-    let richestUserAnchors: GMUserMessageAnchor[] = [];
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (call.userMessageAnchors.length > richestUserAnchors.length) {
-            richestUserAnchors = call.userMessageAnchors;
-        }
-    }
-    if (richestUserAnchors.length > 0) {
-        for (const call of merged) {
-            if (call.userMessageAnchors.length < richestUserAnchors.length) {
-                call.userMessageAnchors = richestUserAnchors;
-            }
-        }
-    }
-
-    // Broadcast: systemContextItems for Context Intelligence viewer.
-    let richestContextItems: GMSystemContextItem[] = [];
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (call.systemContextItems.length > richestContextItems.length) {
-            richestContextItems = call.systemContextItems;
-        }
-    }
-    if (richestContextItems.length > 0) {
-        for (const call of merged) {
-            if (call.systemContextItems.length < richestContextItems.length) {
-                call.systemContextItems = richestContextItems;
-            }
-        }
-    }
-
+    broadcast('aiSnippetsByStep', tableSize);
+    broadcast('checkpointSummaries', rows => rows.length);
+    broadcast('toolCallsByStep', tableSize);
+    broadcast('userMessageAnchors', rows => rows.length);
+    broadcast('systemContextItems', rows => rows.length);
     return merged;
 }
 
@@ -1137,7 +1159,11 @@ export function parseGMEntry(gm: Record<string, unknown>): GMCallEntry {
     const reportedStart = parseOptionalNonNegInt(csm.startStepIndex);
     const parsedCacheRead = parseOptionalNonNegInt(usage.cacheReadTokens);
     const parsedCacheCreation = parseOptionalNonNegInt(usage.cacheCreationTokens);
-    const cacheTelemetryAvailable = parsedCacheRead !== null || parsedCacheCreation !== null;
+    const five = explicitWriteCount(usage.cacheCreation5mTokens ?? usage.cache_creation_5m_tokens
+        ?? usage.cacheCreationTokens5m ?? usage.cache_creation_tokens_5m ?? usage.cacheWrite5mTokens ?? usage.cache_write_5m_tokens);
+    const hour = explicitWriteCount(usage.cacheCreation1hTokens ?? usage.cache_creation_1h_tokens
+        ?? usage.cacheCreationTokens1h ?? usage.cache_creation_tokens_1h ?? usage.cacheWrite1hTokens ?? usage.cache_write_1h_tokens);
+    const cacheTelemetryAvailable = parsedCacheRead !== null || parsedCacheCreation !== null || five !== undefined || hour !== undefined;
 
     return {
         stepIndices: parseGeneratorStepIndices(gm.stepIndices),
@@ -1152,7 +1178,7 @@ export function parseGMEntry(gm: Record<string, unknown>): GMCallEntry {
         thinkingTokens: parseInt0(usage.thinkingOutputTokens as string),
         responseTokens: parseInt0(usage.responseOutputTokens as string),
         cacheReadTokens: parsedCacheRead ?? 0,
-        cacheCreationTokens: parsedCacheCreation ?? 0,
+        cacheCreationTokens: Math.max(parsedCacheCreation ?? 0, (five ?? 0) + (hour ?? 0)),
         cacheReadTokensNullable: parsedCacheRead,
         cacheCreationTokensNullable: parsedCacheCreation,
         cacheTelemetryAvailable,
@@ -1195,6 +1221,7 @@ export function parseGMEntry(gm: Record<string, unknown>): GMCallEntry {
         contextWindowCapacity,
         ...(executionModel ? { executionModel } : {}),
         ...(modelDisplayName ? { modelDisplayName } : {}),
+        ...((five !== undefined || hour !== undefined) && cacheWriteSplit(five, hour)),
     };
 }
 

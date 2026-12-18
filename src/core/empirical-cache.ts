@@ -7,15 +7,16 @@
 //   -> `0%` `'cold_miss'`; else `'unreported'` `tokenReusePct: null`)
 // - `D15` thinking-token independent spend (`(totalPrompt > 0 || outTotal > 0 || thinking > 0)`,
 //   `responseOut = Math.max(0, outTotal - thinking)`, `T_think * r_think / 1_000_000` once)
-// - `'unknown_assumed_5m'` residual `cacheCreation` preservation (`unclassifiedWrite = max(0, writeTotal - splitSum)`)
+// - `'unclassified'` residual `cacheCreation` preservation (`unclassifiedWrite = max(0, writeTotal - splitSum)`)
 // - `costNoCache > 1e-12` guard against `1e-310` underflow/NaN + negative net savings on high write surcharges
 // - Decoupled Token Reuse % vs Prefix Retention % vs Net Cost Savings % + short-idle `prefix_invalidated`
 // - Contiguous `modelFamilyEpochId` (`Claude[1] -> Gemini[2] -> Claude[3]`) & Gemini 4 4-band implicit warmth
 //   (`<1h` [`<15m` high / `15–60m` moderate], `1–2h` aging, `2–6h` low_residual, `>=6h` likely_cold)
 //   vs Anthropic Claude ephemeral `~5m` (`180s/300s`) and `1h` (`2700s/3600s`) TTL countdowns.
 
-import { resolveModelId } from '../models';
+import { getModelBaseName, getModelEffortFamily, getQuotaPoolKey, resolveModelId } from '../models';
 import {
+    cacheWriteRates,
     DEFAULT_PRICING,
     findPricingForDate,
     type ModelPricing,
@@ -38,7 +39,7 @@ export const CLAUDE_1H_COOLING_SECONDS = 2700;            // 45m cooling boundar
 export const CLAUDE_1H_EXPIRE_SECONDS = 3600;             // 60m cold
 
 export type CacheReadoutState = 'warm_hit' | 'warming_write' | 'cold_miss' | 'unreported';
-export type CacheWriteTtlAttribution = 'none' | 'exact_split' | 'unknown_assumed_5m';
+export type CacheWriteTtlAttribution = 'none' | 'exact_split' | 'unclassified';
 export type CacheInvalidationReason =
     | 'none'
     | 'model_family_switch'
@@ -199,6 +200,22 @@ export function resolveCacheModelFamily(model: string): {
         return { familyKind: 'other_provider', canonicalFamilyKey: 'unknown' };
     }
     const resolved = (resolveModelId(clean) || clean).toLowerCase();
+    if (resolved === 'model_placeholder_m669') {
+        const label = getModelBaseName(clean);
+        const family = /^gemini helium \(orchestrator\)$/i.test(label) ? 'gemini-helium'
+            : /^gemini 4 hydrogen \(orchestrator\)$/i.test(label) ? 'gemini-4-hydrogen' : resolved;
+        return { familyKind: 'gemini_implicit', canonicalFamilyKey: family };
+    }
+    const tier = getModelEffortFamily(clean);
+    if (tier && getQuotaPoolKey(clean) === 'gemini' && !/^gemini-[23][.-]/.test(tier.stem)) {
+        return { familyKind: 'gemini_implicit', canonicalFamilyKey: tier.stem.replace(/-tiered$/, '') };
+    }
+    if (/^gemini[-_ ]helium(?:[-_ ]tiered)?$/i.test(clean)) {
+        return { familyKind: 'gemini_implicit', canonicalFamilyKey: 'gemini-helium' };
+    }
+    if (tier?.stem.startsWith('claude-') && getQuotaPoolKey(clean) === 'premium') {
+        return { familyKind: 'claude_ephemeral', canonicalFamilyKey: tier.stem.replace(/-(\d+)-(\d+)$/, '-$1.$2') };
+    }
 
     if (
         resolved.includes('claude')
@@ -217,14 +234,14 @@ export function resolveCacheModelFamily(model: string): {
     }
 
     if (
-        resolved.includes('gemini')
-        || /^model_placeholder_m(?:53[0-7]|52[5-8]|578|667|669|681|427|437|438|417|418|419|31[89]|32[02]|29[89]|300|7[123]|84|133|20|187|198|50|18|16|36)$/i.test(resolved)
+        /^gemini[-_ ](?:4[-_ ])?(?:neon|carbon|hydrogen|argon)$|^gemini[-_ ][23](?:[. _-]|$)/i.test(resolved)
+        || /^model_placeholder_m(?:53[0-57]|52[5-8]|578|667|681|427|437|438|417|418|419|31[89]|32[02]|29[89]|300|7[123]|84|133|20|187|198|50|18|16|36)$/i.test(resolved)
         || resolved.startsWith('model_google_gemini_')
     ) {
         if (/neon|m53[23457]/i.test(resolved)) {
             return { familyKind: 'gemini_implicit', canonicalFamilyKey: 'gemini-4-neon' };
         }
-        if (/hydrogen|m52[5-8]|m53[01]|m578|m669/i.test(resolved)) {
+        if (/hydrogen|m52[5-8]|m53[01]|m578/i.test(resolved)) {
             return { familyKind: 'gemini_implicit', canonicalFamilyKey: 'gemini-4-hydrogen' };
         }
         if (/carbon|m427|m43[78]|m667/i.test(resolved)) {
@@ -446,18 +463,16 @@ export function computePromptCacheMetrics(input: PromptCacheMetricsInput): Promp
     const uncachedInputTokens = safeEmpiricalTok(input.inputTokens);
     const cacheReadTokens = safeEmpiricalTok(input.cacheReadTokens);
     const rawWriteTotal = safeEmpiricalTok(input.cacheCreationTokens);
-    const write5mExplicit = safeEmpiricalTok(input.cacheCreation5mTokens);
-    const write1hExplicit = safeEmpiricalTok(input.cacheCreation1hTokens);
+    const effectiveWrite5mTokens = safeEmpiricalTok(input.cacheCreation5mTokens);
+    const effectiveWrite1hTokens = safeEmpiricalTok(input.cacheCreation1hTokens);
 
-    const explicitSplitSum = Math.min(SAFE_EMPIRICAL_TOK_CAP, write5mExplicit + write1hExplicit);
+    const explicitSplitSum = Math.min(SAFE_EMPIRICAL_TOK_CAP, effectiveWrite5mTokens + effectiveWrite1hTokens);
     const totalCacheWriteTokens = Math.max(rawWriteTotal, explicitSplitSum);
-    const unclassifiedWriteTokens = Math.max(0, totalCacheWriteTokens - explicitSplitSum);
-    const effectiveWrite5mTokens = Math.min(SAFE_EMPIRICAL_TOK_CAP, write5mExplicit + unclassifiedWriteTokens);
-    const effectiveWrite1hTokens = write1hExplicit;
+    const unclassifiedWriteTokens = totalCacheWriteTokens - explicitSplitSum;
 
     const writeTtlAttribution: CacheWriteTtlAttribution = totalCacheWriteTokens === 0
         ? 'none'
-        : (unclassifiedWriteTokens === 0 && explicitSplitSum > 0 ? 'exact_split' : 'unknown_assumed_5m');
+        : (unclassifiedWriteTokens === 0 && explicitSplitSum > 0 ? 'exact_split' : 'unclassified');
 
     const totalPromptTokens = Math.min(
         SAFE_EMPIRICAL_TOK_CAP,
@@ -543,8 +558,15 @@ export function computePromptCacheMetrics(input: PromptCacheMetricsInput): Promp
             )
             : null);
 
-    const hasBillableTokens = totalPromptTokens > 0 || effectiveOutputTokens > 0 || thinkingTokens > 0;
-    if (!resolvedPricing || !hasBillableTokens) {
+    // Match request history: a write without a TTL counts toward occupancy
+    // and reuse only. Include the same classified tokens on both cost sides.
+    const pricedPromptTokens = Math.min(SAFE_EMPIRICAL_TOK_CAP, uncachedInputTokens + cacheReadTokens + explicitSplitSum);
+    const hasBillableTokens = pricedPromptTokens > 0 || effectiveOutputTokens > 0 || thinkingTokens > 0;
+    // A dated rate can establish the input price while leaving writes unknown.
+    const rates = resolvedPricing && explicitSplitSum ? cacheWriteRates(resolvedPricing) : {};
+    const missingWriteRate = (effectiveWrite5mTokens > 0 && rates.cacheWrite5m === undefined)
+        || (effectiveWrite1hTokens > 0 && rates.cacheWrite1h === undefined);
+    if (!resolvedPricing || !hasBillableTokens || missingWriteRate) {
         const uncachedVsCachedInputPriceRatio = resolvedPricing
             && resolvedPricing.cacheRead > 0
             && resolvedPricing.input > resolvedPricing.cacheRead
@@ -571,7 +593,7 @@ export function computePromptCacheMetrics(input: PromptCacheMetricsInput): Promp
             tokenReuseDisplayText,
             prefixRetentionPct,
             invalidationReason,
-            isPriced: Boolean(resolvedPricing),
+            isPriced: Boolean(resolvedPricing) && totalCacheWriteTokens === 0,
             inputActualCostUsd: null,
             inputBaselineNoCacheCostUsd: null,
             outputResponseCostUsd: null,
@@ -589,25 +611,20 @@ export function computePromptCacheMetrics(input: PromptCacheMetricsInput): Promp
     const rRead = resolvedPricing.cacheRead;
     const rOut = resolvedPricing.output;
     const rThink = resolvedPricing.thinking;
-    // Use explicit dated `cacheWrite5m` / `cacheWrite1h` when present (e.g. Claude 5.5 >= 2026-10-07);
-    // otherwise fall back to 1x `rIn` (Gemini implicit caching / pre-cutover list price).
-    const rWrite5m = typeof resolvedPricing.cacheWrite5m === 'number' ? resolvedPricing.cacheWrite5m : rIn;
-    const rWrite1h = typeof resolvedPricing.cacheWrite1h === 'number' ? resolvedPricing.cacheWrite1h : rWrite5m;
-
     // Divide by 1_000_000 ONCE per component (D15 invariant!)
     const inputActualCostUsd = (
         uncachedInputTokens * rIn
         + cacheReadTokens * rRead
-        + effectiveWrite5mTokens * rWrite5m
-        + effectiveWrite1hTokens * rWrite1h
+        + effectiveWrite5mTokens * (rates.cacheWrite5m ?? 0)
+        + effectiveWrite1hTokens * (rates.cacheWrite1h ?? 0)
     ) / 1_000_000;
-    const inputBaselineNoCacheCostUsd = (totalPromptTokens * rIn) / 1_000_000;
+    const inputBaselineNoCacheCostUsd = (pricedPromptTokens * rIn) / 1_000_000;
     const outputResponseCostUsd = (responseOutputTokens * rOut) / 1_000_000;
     const thinkingCostUsd = (thinkingTokens * rThink) / 1_000_000;
 
     const actualTotalCostUsd = inputActualCostUsd + outputResponseCostUsd + thinkingCostUsd;
     const baselineNoCacheTotalCostUsd = inputBaselineNoCacheCostUsd + outputResponseCostUsd + thinkingCostUsd;
-    const netCacheSavingsUsd = totalPromptTokens > 0
+    const netCacheSavingsUsd = pricedPromptTokens > 0
         ? (inputBaselineNoCacheCostUsd - inputActualCostUsd)
         : 0;
 

@@ -22,6 +22,39 @@ The monitor distinguishes host focus, a pinned main conversation and the member 
 
 The hosts share the [dashboard renderer](../src/webview-document.ts), [browser code](../src/client/browser) and [tab routes](../src/core/tab-routes.ts). Older links to `gm`, `calendar` and `models` resolve to Requests, Usage & Cost and Quotas. Edit browser source and run `npm run build:bundles` to refresh generated bundles. Published artifacts need no external npm packages at runtime.
 
+<a id="catalog"></a>
+
+## Model discovery and pricing
+
+The host’s accepted status supplies the model picker. The [refresh logic](../src/core/model-catalog-refresh.ts) compares platform IDs, model IDs and labels. Adding, removing or renaming an entry starts a new round of optional `GetAvailableModels` requests on subsequent polls. Reordering the list, changing quota or selecting another existing entry alone does not. The monitor allows up to five attempts per round, stops after a useful response and ignores replies from a previous round.
+
+The [catalog reader](../src/core/model-catalog-sync.ts) can learn names, aliases, provider, thinking levels, native and output limits, compaction settings and execution routes when the host supplies them. A family shared by several efforts cannot identify a single level. Missing metadata can leave a fallback limit or an unknown value. The refresh uses the existing local host connection. It downloads no code or credentials, requests no new sign-in and fetches no price list. GitHub plugin updates are separate. [API-equivalent estimates](telemetry-and-pricing.md#helium) use bundled or custom rates.
+
+**Routing.** In the App and IDE catalog examples, `plan-execute-config` for Orchestrator (Carbon) `M667` and Orchestrator (Neon) `M537` points to `executionModel` `MODEL_PLACEHOLDER_M669`. The worker entry identifies Helium. Earlier catalogs used the same ID for [Gemini 4 Hydrogen](telemetry-and-pricing.md#helium). A route describes configuration. Only call data can confirm a worker ran.
+
+<a id="activity"></a>
+
+## Activity history at startup
+
+- **Offline restore.** The [tracker](../src/activity/tracker.ts) keeps valid v1.18.5 single-model checkpoints, token totals and the last processed step even when request history is unavailable. It can reconstruct missing details separately when steps return. A replay that disagrees with saved checkpoint counts or model totals cannot replace them.
+- **Error replay.** The [validator](../src/activity/helpers.ts) accepts the exact legacy `ERROR_MESSAGE` system marker with the fixed label `error` and no step fingerprint. Saving and reloading preserve its identity in the active timeline and both copies in each archive. Replaying the step does not add another error. Extra message text and unexpected fingerprints fail validation.
+- **Concurrent edits.** The [writer](../src/activity/persistence.ts) skips unchanged timelines. The [store](../src/durable-state.ts) keeps the original basis for comparing edits across reloads. Separate App and IDE events survive a settings refresh and subsequent saves. Identical events count once.
+
+If saved activity fails verification, the IDE warns you and can still register **Show Context Window Details**. The App Sidecar logs the failure. The affected session keeps new activity in memory only. Reloading can lose those events.
+
+**Invalid v1 activity stays intact.** Without a verified v2 generation, the store can block **all monitor writes**, including settings, to preserve the original bytes. With a verified generation, independent writes such as a language preference can proceed while the rejected file and verified activity remain unchanged. Keep the originals and [recover only from a known compatible backup](#backup).
+
+<a id="replay"></a>
+
+## Request replay and ledger retries
+
+The App and IDE use selected TypeScript changes from [#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99). These changes add no Rust or WebAssembly.
+
+- **Workspace snapshots.** The [tracker](../src/gm/tracker.ts) selects the conversations that belong to the workspace before copying them. The [parser](../src/gm/parser.ts) can share the same tool calls by step across requests in a conversation. A [read-only snapshot](../src/gm/types.ts) copies that table once, freezes the copy and reuses it only within that conversation and read. The live table stays mutable. Ordinary reads still get independent copies.
+- **Call matching.** Tool and cache details transfer only when each row uniquely identifies the other. Exact steps take priority over overlaps. Without steps, the same execution ID must identify just one call on each side. A row spanning two competing calls supplies neither with call-specific details. Fresh tool names and measured cache zeros take precedence over older data.
+- **Change detection.** The [summary comparison](../src/gm/summary.ts) checks normalized content, ignoring the fetch time. It compares each shared pair of tables once per comparison. Replacing a tool name without changing the table size still counts as a change.
+- **Ledger retries.** An in-memory index tracks confirmed call identities per conversation. Separate steps in one execution stay distinct. If a later step is confirmed first, an earlier retryable gap stays pending. On restore, the tracker rebuilds the index from saved identities. When a branch changes, it keeps confirmations only for the unchanged prefix. [Synthetic replay checks](qa/verification.md#replay) cover these cases.
+
 ## Antigravity terms
 
 Read the [Google Terms of Service](https://policies.google.com/terms) and [Antigravity Additional Terms, clause 6](https://antigravity.google/terms). Clause 6 permits using the unmodified runtime through supported interfaces. The App uses the documented [plugin](https://antigravity.google/docs/plugins) mechanism for [Sidecars](https://antigravity.google/docs/sidecars). Support for those interfaces does not imply Google endorses this community project. Static checks alone cannot establish compliance.
@@ -53,7 +86,7 @@ Newly written quota and usage records mask the full account identity even if its
 1. **Before upgrading**, save work and keep the previous verified packages, even for a patch update. Prevent both App and IDE from writing monitor state while you make a consistent copy. Disable the plugin and extension if needed, or use a point-in-time filesystem snapshot. Pausing a single panel cannot stop every writer. Never force-quit the hosts.
 2. **Back up the set together.** Keep `state-v1.json` and the entire `telemetry-v2/` directory if present. Include `installation.key`, manifests, receipts and all shard generations. Store the copy privately outside the plugin directory. Hashed identifiers do not encrypt the data. Never post the key or a state dump in an issue.
 3. **Install compatible versions** on both hosts before resuming normal use. Follow [the installer guide](../AGENTS.md#english). Verify running builds, settings, recent requests and historical totals. If verification fails, preserve both the backup and the current files.
-4. **To downgrade**, first save a separate copy of the newer state. With writers inactive, use the previous verified packages and their matching pre-upgrade state together. Some earlier builds cannot read newer shards. Restoring a backup loses changes made since that snapshot in the restored view. Avoid manually merging generations or opening newer files in an older build. Never remove a host database to repair monitor history.
+4. **To recover or downgrade**, stop both writers and preserve the current files separately. Reopen older data only from a known compatible backup with its matching verified packages. Some earlier builds cannot read newer shards. Restoring a backup loses changes made since that snapshot in the restored view. Avoid manually merging generations or opening newer files in an older build. Never remove a host database to repair monitor history.
 
 ### What can write to disk
 

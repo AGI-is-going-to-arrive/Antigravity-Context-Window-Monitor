@@ -86,7 +86,7 @@ export function readPluginVersion(baseDir = __dirname) {
             return parsed.version.trim();
         }
     }
-    return '2.0.1';
+    return '2.0.2';
 }
 
 /**

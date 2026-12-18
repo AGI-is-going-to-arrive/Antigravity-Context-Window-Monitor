@@ -1,5 +1,6 @@
 import {
-    getModelSpecs,
+    getCatalogModelSpec,
+    getModelEffortFamily,
     getQuotaPoolKey,
     resolveModelId,
     type ModelConfig,
@@ -7,8 +8,9 @@ import {
     type QuotaWindowSummary,
     type UserQuotaSummary,
 } from './models';
+import { THINKING_LEVELS, type ModelEffort } from './core/model-effort';
 
-export type QuotaEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export type QuotaEffort = ModelEffort;
 
 export interface ModelQuotaReading {
     model: string;
@@ -71,20 +73,6 @@ export function summarizeQuotaReadings(readings: readonly ModelQuotaReading[]): 
 }
 
 const EFFORTS: QuotaEffort[] = ['low', 'medium', 'high', 'xhigh'];
-const CATALOG_EFFORT_SUFFIX = /[-_](low|medium|high|xhigh|extra(?:[-_]high)?)$/i;
-const THINKING_LEVELS: Record<QuotaEffort, number> = { low: 1, medium: 2, high: 3, xhigh: 100 };
-const LEGACY_QUOTA_FAMILIES: Record<string, { name: string; effort: QuotaEffort }> = {
-    MODEL_PLACEHOLDER_M84: { name: 'Gemini 3.5 Flash', effort: 'high' },
-    MODEL_PLACEHOLDER_M133: { name: 'Gemini 3.5 Flash', effort: 'high' },
-    MODEL_PLACEHOLDER_M132: { name: 'Gemini 3.5 Flash', effort: 'high' },
-    MODEL_PLACEHOLDER_M20: { name: 'Gemini 3.5 Flash', effort: 'medium' },
-    MODEL_PLACEHOLDER_M187: { name: 'Gemini 3.5 Flash', effort: 'low' },
-    MODEL_PLACEHOLDER_M264: { name: 'Gemini 3.6 Flash', effort: 'high' },
-    MODEL_PLACEHOLDER_M265: { name: 'Gemini 3.6 Flash', effort: 'medium' },
-    MODEL_PLACEHOLDER_M266: { name: 'Gemini 3.6 Flash', effort: 'low' },
-    MODEL_PLACEHOLDER_M16: { name: 'Gemini 3.1 Pro', effort: 'high' },
-    MODEL_PLACEHOLDER_M37: { name: 'Gemini 3.1 Pro', effort: 'high' },
-};
 
 interface QuotaFamily {
     key: string;
@@ -92,27 +80,19 @@ interface QuotaFamily {
 }
 
 /** Resolve effort families from the catalog. Account labels are only used for presentation. */
-function quotaFamily(model: string, spec?: ModelSpec): QuotaFamily | undefined {
+function quotaFamily(model: string, pool: string, spec?: ModelSpec): QuotaFamily | undefined {
     if (spec?.isImageGeneration) { return undefined; }
-    const legacy = Object.hasOwn(LEGACY_QUOTA_FAMILIES, model)
-        ? LEGACY_QUOTA_FAMILIES[model] : undefined;
-    if (legacy) {
-        return { key: legacy.name.toLowerCase().replace(/ /g, '-'), effort: legacy.effort };
-    }
-    if (!spec) { return undefined; }
-    const modelId = spec.modelId.toLowerCase();
-    const suffix = CATALOG_EFFORT_SUFFIX.exec(modelId);
-    if (!suffix || suffix.index === 0) { return undefined; }
-    const effort = suffix[1].startsWith('extra') ? 'xhigh' : suffix[1] as QuotaEffort;
-    const stem = modelId.slice(0, suffix.index).replace(/_/g, '-');
-    if (/^(?:gemini-\d+(?:\.\d+)?-(?:neon|hydrogen|carbon|argon|flash|pro)|claude-(?:opus|sonnet|haiku)-\d+(?:[.-]\d+)?|gpt-oss-\d+b)$/.test(stem)) {
+    const tier = getModelEffortFamily(model);
+    if (!tier) { return undefined; }
+    const { stem, effort } = tier;
+    if (pool === 'gemini' || pool === 'premium') {
         return { key: stem, effort };
     }
     // For other catalog families, the provider, explicit effort suffix and
     // backend thinking metadata must agree. Similar display names alone do
     // not establish a shared identity or a shared quota pool.
-    const provider = spec.apiProvider.trim().toLowerCase();
-    if (provider && spec.supportsThinking && spec.thinkingLevel === THINKING_LEVELS[effort]) {
+    const provider = spec?.apiProvider.trim().toLowerCase();
+    if (provider && spec?.supportsThinking && spec.thinkingLevel === THINKING_LEVELS[effort]) {
         return { key: `${provider}:${stem}`, effort };
     }
     return undefined;
@@ -152,17 +132,16 @@ export function groupModelQuotas(
     configs: readonly ModelConfig[],
     quotaSummary?: UserQuotaSummary | null,
 ): ModelQuotaGroup[] {
-    const specs = new Map(getModelSpecs().map(spec => [spec.placeholderId, spec]));
     const groups = new Map<string, ModelQuotaGroup>();
     const seenReadings = new Set<string>();
     for (const [index, config] of configs.entries()) {
         const resolved = resolveModelId(config.model);
         const model = resolved || config.model.trim();
-        const spec = specs.get(model);
-        const family = quotaFamily(model, spec);
+        const spec = getCatalogModelSpec(model);
         // Never supply resetTime: the registry's fallback is not evidence of a
         // shared pool. Only its explicit Gemini/premium contracts are merged.
         const canonicalPool = resolved ? getQuotaPoolKey(resolved) : '';
+        const family = quotaFamily(model, canonicalPool, spec);
         // A live label registration alone can resolve an arbitrary raw ID. If
         // the pool lookup merely echoes that ID, it is still the unknown fallback.
         const pool = canonicalPool !== resolved && (canonicalPool === 'gemini' || canonicalPool === 'premium')

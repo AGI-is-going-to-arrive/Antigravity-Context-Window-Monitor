@@ -3121,20 +3121,23 @@ describe('[monitor-overview]', () => {
             expect(thinkOnly.outputResponseCostUsd).toBe(0);
             expect(thinkOnly.actualTotalCostUsd).toBeCloseTo(0.0005, 10);
 
-            // Residual write preservation ('unknown_assumed_5m'), negative net savings on 1h write surcharge, and 1e-310 guard
+            // Unclassified writes affect occupancy only. Compare the same priced tokens on both sides.
             const claudeWrite = computePromptCacheMetrics({
                 model: 'claude-opus-5-5-high',
                 createdAt: '2026-11-10T00:00:00Z',
                 inputTokens: 10_000,
                 cacheReadTokens: 0,
                 cacheCreationTokens: 100_000,
-                cacheCreation1hTokens: 60_000, // 40_000 residual -> assumed 5m ($5/M) + 60_000 @ 1h ($8/M)
+                cacheCreation1hTokens: 60_000, // Only these 60,000 have a known write tariff ($8/M).
             });
-            expect(claudeWrite.writeTtlAttribution).toBe('unknown_assumed_5m');
+            expect(claudeWrite.writeTtlAttribution).toBe('unclassified');
             expect(claudeWrite.unclassifiedWriteTokens).toBe(40_000);
-            expect(claudeWrite.effectiveWrite5mTokens).toBe(40_000);
+            expect(claudeWrite.effectiveWrite5mTokens).toBe(0);
             expect(claudeWrite.effectiveWrite1hTokens).toBe(60_000);
-            expect(claudeWrite.netCacheSavingsUsd!).toBeLessThan(0);
+            expect(claudeWrite.totalPromptTokens).toBe(110_000);
+            expect(claudeWrite.actualTotalCostUsd).toBeCloseTo(0.52, 10);
+            expect(claudeWrite.baselineNoCacheTotalCostUsd).toBeCloseTo(0.28, 10);
+            expect(claudeWrite.netCacheSavingsUsd).toBeCloseTo(-0.24, 10);
 
             const tinyRate = computePromptCacheMetrics({
                 inputTokens: 100,

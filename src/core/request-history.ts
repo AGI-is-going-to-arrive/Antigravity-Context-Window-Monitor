@@ -1,7 +1,7 @@
 import type { DailyMergedLateCall, DailyStoreState } from '../daily-store';
 import { isValidCallTimestamp } from '../gm/parser';
 import { ledgerDedupKey } from '../gm/tracker';
-import type { GMCallEntry } from '../gm/types';
+import { cacheWriteSplit, type GMCallEntry } from '../gm/types';
 import type { Generation } from './sharded-json-store';
 import { count, identifier, list, record } from './v2-schemas';
 
@@ -9,6 +9,7 @@ import { count, identifier, list, record } from './v2-schemas';
 export type RequestHistoryCall = Readonly<Pick<GMCallEntry,
     'executionId' | 'model' | 'modelDisplay' | 'responseModel' | 'modelAccuracy' | 'createdAt' |
     'inputTokens' | 'outputTokens' | 'thinkingTokens' | 'cacheReadTokens' | 'cacheCreationTokens' |
+    'cacheCreation5mTokens' | 'cacheCreation1hTokens' |
     'cacheReadTokensNullable' | 'cacheCreationTokensNullable' | 'cacheTelemetryAvailable' |
     'ttftSeconds' | 'streamingSeconds'
 >> & Readonly<Partial<Pick<GMCallEntry, 'hasError' | 'retries'>>> & { readonly stepIndices: readonly number[] };
@@ -39,7 +40,8 @@ export function historicalProjects(view: RequestHistory, archive: DailyStoreStat
     const projects = new Map<string, string>();
     if (!shards || !currentHistory(view)) { return projects; }
     const matched = new Map<string, DailyMergedLateCall | undefined>();
-    const tokens = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens'] as const;
+    const tokens = ['inputTokens', 'outputTokens', 'thinkingTokens', 'cacheReadTokens', 'cacheCreationTokens',
+        'cacheCreation5mTokens', 'cacheCreation1hTokens'] as const;
     for (const [date, { cycles }] of Object.entries(archive.records)) {
         const month = shards['telemetry-v2/daily-archive/' + date.slice(0, 7) + '.json'] as DailyStoreState['records'];
         cycles.forEach((cycle, i) => {
@@ -104,6 +106,7 @@ function historyCall(value: unknown): RequestHistoryCall {
         createdAt: isValidCallTimestamp(c.createdAt) ? c.createdAt : '',
         inputTokens: count(c.inputTokens), outputTokens: count(c.outputTokens), thinkingTokens: count(c.thinkingTokens),
         cacheReadTokens: count(c.cacheReadTokens), cacheCreationTokens: count(c.cacheCreationTokens),
+        ...cacheWriteSplit(c.cacheCreation5mTokens, c.cacheCreation1hTokens),
         cacheReadTokensNullable: cache(c.cacheReadTokensNullable), cacheCreationTokensNullable: cache(c.cacheCreationTokensNullable),
         cacheTelemetryAvailable: typeof c.cacheTelemetryAvailable === 'boolean' ? c.cacheTelemetryAvailable : undefined,
         ttftSeconds: timing(c.ttftSeconds), streamingSeconds: timing(c.streamingSeconds),

@@ -1,6 +1,6 @@
 # Antigravity 上下文窗口监控
 
-[English](README.md) · [安装与升级](#安装与升级) · [2.0.1 版本说明](docs/releases/2.0.1.md#中文) · [变更日志](CHANGELOG.md#201-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
+[English](README.md) · [安装与升级](#安装与升级) · [2.0.2 版本说明](docs/releases/2.0.2.md#中文) · [变更日志](CHANGELOG.md#202-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
 
 查看当前会话还剩多少空间，找出用量突增时的请求，核对配额何时重置。这个社区插件面向 macOS、Windows 和 Linux（含 Ubuntu）上的 Antigravity App 与 IDE，也为 `agy` 提供可选状态行。
 
@@ -27,15 +27,15 @@
 
 ## 安装与升级
 
-**升级前请保存工作并保留旧安装包，从 2.0.0 升级也一样。** 在两端都停止写入后[一起备份状态文件和全部历史分片](docs/zh/architecture.md#backup)，或使用同一时点的文件系统快照。App 和 IDE 共用数据时请一起升级。回退需要旧包和配套备份。
+**升级前请保存工作并保留已校验的旧安装包，补丁版本也一样。** 在两端都停止写入后[一起备份状态文件和全部历史分片](docs/zh/architecture.md#backup)，或使用同一时点的文件系统快照。App 和 IDE 共用数据时请一起升级。回退需要旧包和配套备份。
 
 ### App
 
-- **App 2.0.1**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.1` 标签和资产齐备后，方可[一行安装，无需克隆](AGENTS.md#bootstrap)。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
+- **App 2.0.2**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.2` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.2` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
 - **使用本地源码**　按[本地构建步骤](AGENTS.md#local)安装。未指定版本的 `--upgrade` 会选取已发布版本，可能与本地代码不同。
 - **请智能体安装**　可直接发送“请阅读 `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` 中的 `AGENTS.md`，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。”
 
-在 **Customizations → Installed → Antigravity Context Monitor** 核对插件和 Sidecar 均已启用。需要重载时将插件**关闭再开启**。在可信代码目录执行 `node scripts/install-app-plugin.mjs --status --json`，核对运行版本、构建标识和健康状态。不要强制退出宿主。
+安装前后均在可信源码目录执行 `node scripts/install-app-plugin.mjs --status --json`。核对插件已启用、Sidecar 进程活跃且健康检查通过，运行版本和构建标识与安装包一致。如需重载，在 **Customizations → Installed → Antigravity Context Monitor** 将插件**关闭再开启**，然后复查。请保持宿主运行。
 
 ### IDE
 
@@ -43,9 +43,13 @@
 
 App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs/zh/cdp-overlays.md)需要本机调试端口，默认关闭。
 
-## 2.0.1 有哪些变化
+## 2.0.2 有哪些变化
 
-App 面板收到响应头后，如果快照正文迟迟没有读完，原有的 15 秒超时仍会生效，让后续刷新可以继续。面板会忽略迟到的结果。监控器还减少了校验未变快照、跟踪配额和核对每日账本时的重复计算。详见[版本说明](docs/releases/2.0.1.md#中文)。
+- **活动历史。** App 和 IDE 离线恢复时保留 v1.18.5 的单模型检查点，已保存的系统错误标记只回放一次。两端各自新增的记录在重载后仍保留。即使活动历史未通过核验，IDE 仍可注册**显示上下文窗口详情**命令。
+- **请求历史。** 同一只读视图内按会话复用工具数据。匹配有歧义时不补填工具或缓存明细。实测零值会保留，账本中漏记的调用仍可重试。
+- **模型与价格。** 可选列表变化时刷新本地元数据，支持 Gemini Helium 四档思考强度。[API 等效费用](docs/zh/telemetry-and-pricing.md#helium)采用按日期生效的内置费率或自定义单价，不远程查价。缓存写入需有宿主按有效期上报的数量和对应单价才计费。
+
+**若活动历史未通过核验**，重载可能丢失新事件。v1 历史无效且没有已核验的 v2 数据时，监控器可能暂停全部写入。已有通过核验的 v2 数据时，其他独立更改仍可能保存。[请保留原文件，只用确认兼容的备份恢复](docs/zh/architecture.md#backup)。
 
 ## 使用面板
 
@@ -55,7 +59,7 @@ App 面板收到响应头后，如果快照正文迟迟没有读完，原有的 
 4. **核对费用与配额。** **用量与费用**使用独立的每日账本，**配额**显示可用的重置周期。费用末尾有 `+` 表示仅部分请求可估价。[查看各项读数的含义](docs/zh/telemetry-and-pricing.md)。
 5. **自选配色。** 在**设置 → 外观与语言**预览 [36 套配色](docs/magpie-upgrade-v2/PALETTES.md#中文)或自行调色。主题单独设置。未保存过偏好时默认使用**浅色**和 **02 白底彩色**，已保存的选择继续生效。
 
-**共享屏幕前**请点盾牌，将项目和会话标题换成别名。已绑定的本机面板默认显示清理后的名称。导出内容须另行检查，请妥善保管监控数据和备份。
+**共享屏幕前**请点盾牌，隐藏会话标题、项目名和计价面板中含隐私信息的模型别名。请另行检查导出文件，妥善保管监控数据和备份。
 
 ## 常见问题
 
@@ -73,6 +77,8 @@ App 面板收到响应头后，如果快照正文迟迟没有读完，原有的 
 [早期截图](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/zh) · [1.18.1 演示视频](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-zh.mp4) · [视频致谢](docs/video-credits.md#中文)
 
 ## 致谢
+
+感谢 [@gitstq](https://github.com/gitstq) 报告 IDE 命令缺失问题（[#100](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/100)）并提出启动修复方案（[#101](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/101)）。感谢 [@Slandes-Z](https://github.com/Slandes-Z) 提供性能优化建议和旧版错误标记修复方案（[#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99)）。
 
 感谢 [@Slandes-Z](https://github.com/Slandes-Z) 修复快照轮询超时问题（[#97](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/97)），并减少轮询和用量核对中的重复计算（[#98](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/98)）。
 

@@ -1007,21 +1007,21 @@ describe('[rich-tip-popover-and-ctx]', () => {
             expect(html).toContain('70%');
             const glossarySlice = html.slice(html.indexOf('id="overview-glossary"'));
             if (lang === 'en' || lang === 'both') {
-                expect(html).toContain('flat-priced across the entire 1M window');
+                expect(html).toContain('does not imply a rate change');
                 expect(html).toContain('Auto-Compact');
                 expect(html).toContain('server-side Prompt Cache reuse');
                 expect(html).toContain('past 5m');
                 expect(glossarySlice).toContain('200K Long-Context Reference');
-                expect(glossarySlice).toContain('flat-priced across the entire 1M window');
+                expect(glossarySlice).toContain('does not imply a rate change');
                 expect(glossarySlice).toContain('Prompt Cache Reuse');
             }
             if (lang === 'zh' || lang === 'both') {
-                expect(html).toContain('统一平价');
+                expect(html).toContain('不代表单价变化');
                 expect(html).toContain('自动精简线');
                 expect(html).toContain('真实服务端提示词缓存复用');
                 expect(html).toContain('5 分钟');
                 expect(glossarySlice).toContain('200K 长上下文参考线');
-                expect(glossarySlice).toContain('统一平价');
+                expect(glossarySlice).toContain('不代表单价变化');
                 expect(glossarySlice).toContain('上文复用（对话缓存）');
             }
             // Unified ZH terminology & no forbidden terms or internal codes

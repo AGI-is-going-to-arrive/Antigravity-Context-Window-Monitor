@@ -335,7 +335,7 @@ describe('[carbon-pricing]', () => {
             expect(findPricingForDate('gemini-4-argon', {}, '2026-11-30')).toEqual(intro);
             expect(findPricingForDate('gemini-3.8-flash', {}, '2026-12-31')?.input).toBe(0.75);
             expect(findPricingForDate('gemini-3.8-flash', {}, '2027-01-01')?.input).toBe(1.5);
-            expect(PRICING_LAST_UPDATED).toBe('2026-12-08');
+            expect(PRICING_LAST_UPDATED).toBe('2026-12-18');
         });
 
         it.each(['gemini-4-carbon', 'Gemini 4 Carbon', 'GEMINI_4_CARBON'])(
@@ -614,7 +614,7 @@ describe('[hydrogen-pricing]', () => {
         it('counts thinking once and does not charge unsupported explicit caching', () => {
             expect(costFromTokens(tokens, rate)).toBeCloseTo(2.2875, 10);
             expect(findPricing('gemini-4-hydrogen')?.cacheWrite).toBe(0);
-            expect(PRICING_LAST_UPDATED).toBe('2026-12-08');
+            expect(PRICING_LAST_UPDATED).toBe('2026-12-18');
         });
 
         it('maps M669 worker to Hydrogen in mapped mode, stays unpriced in strict mode, and keeps sonar/unmapped labels unpriced', () => {
@@ -696,7 +696,7 @@ describe('[hydrogen-pricing]', () => {
                 expect(html).toMatch(/data-model="gemini-4-hydrogen" data-field="input" data-original-value="1.5"/);
                 expect(html).toContain('https://aistudio.google.com/docs/pricing#gemini-4-hydrogen');
                 expect(html).toContain(language === 'zh' ? 'Gemini 4 Hydrogen 标准 API 参考价' : 'Gemini 4 Hydrogen standard API reference');
-                expect(html).toContain(language === 'zh' ? '官网未公布定时调价计划' : 'No scheduled price change is published');
+                expect(html).toContain(language === 'zh' ? '自 2027-01-12' : 'From 2027-01-12');
                 expect(html).toContain(language === 'zh' ? 'Extra High（XHigh）' : 'Extra High (XHigh)');
             }
         });
@@ -762,7 +762,7 @@ describe('[neon-pricing]', () => {
 
     describe('Gemini 4 Neon verified official standard API pricing', () => {
         it('exposes exact verified rates ($3/$15/$0.15/$0) across all four efforts and shared family', () => {
-            expect(PRICING_LAST_UPDATED).toBe('2026-12-08');
+            expect(PRICING_LAST_UPDATED).toBe('2026-12-18');
             expect(DEFAULT_PRICING['gemini-4-neon']).toEqual(NEON_RATE);
 
             for (const family of ['gemini-4-neon', 'Gemini 4 Neon', 'GEMINI_4_NEON']) {
@@ -787,7 +787,7 @@ describe('[neon-pricing]', () => {
             }
         });
 
-        it('has no scheduled cutover across December 2026 and January 2027', () => {
+        it('keeps the same rate through 2027-01-01 before paid cache writes start', () => {
             for (const date of ['2026-11-22', '2026-12-01', '2027-01-01']) {
                 vi.useFakeTimers();
                 vi.setSystemTime(new Date(`${date}T00:00:00Z`));

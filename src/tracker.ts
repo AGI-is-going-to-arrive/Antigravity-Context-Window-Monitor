@@ -4,6 +4,7 @@ import { isFullCompactionCheckpoint, parseContextBreakdown } from './context-bre
 import { LSInfo } from './discovery';
 import { rpcCall, rpcStreamFirstFrame } from './rpc-client';
 import { getTrajectoryPollBudgetSnapshot } from './core/swarm-registry';
+import { isSafeModelKey } from './core/model-effort';
 import { normalizeWorkspaceUri, type NormalizeWorkspaceUriOptions } from './conversation-selector';
 import {
     getAntigravityUserConfigPath,
@@ -2374,7 +2375,8 @@ export async function fetchFullUserStatus(ls: LSInfo, signal?: AbortSignal): Pro
         // ─── Model Configs ───
         const configData = userStatus.cascadeModelConfigData as Record<string, unknown> | undefined;
         const rawConfigs = configData?.clientModelConfigs as Array<Record<string, unknown>> | undefined;
-        const configs: ModelConfig[] = (rawConfigs || []).map(c => {
+        const configs: ModelConfig[] = (Array.isArray(rawConfigs) ? rawConfigs : []).filter(c => c && typeof c === 'object').map(c => {
+            const model = (c.modelOrAlias as Record<string, unknown>)?.model;
             const qi = c.quotaInfo as Record<string, unknown> | undefined;
             const mimeTypes = c.supportedMimeTypes as Record<string, boolean> | undefined;
             // Proto3 omits float fields when value is 0.0 (the default).
@@ -2397,8 +2399,8 @@ export async function fetchFullUserStatus(ls: LSInfo, signal?: AbortSignal): Pro
                 return parsed === 0 ? 1 : 0;
             };
             return {
-                model: ((c.modelOrAlias as Record<string, unknown>)?.model as string) || '',
-                label: (c.label as string) || '',
+                model: typeof model === 'string' ? model.trim() : '',
+                label: typeof c.label === 'string' ? c.label.trim() : '',
                 supportsImages: (c.supportsImages as boolean) || false,
                 quotaInfo: qi ? {
                     remainingFraction: resolveRemainingFraction(qi),
@@ -2408,19 +2410,20 @@ export async function fetchFullUserStatus(ls: LSInfo, signal?: AbortSignal): Pro
                 tagTitle: (c.tagTitle as string) || undefined,
                 ...(typeof c.tagDescription === 'string' && c.tagDescription.trim()
                     ? { tagDescription: c.tagDescription.trim() } : {}),
-                ...(typeof c.modelId === 'string' && c.modelId.trim()
+                ...(typeof c.modelId === 'string' && isSafeModelKey(c.modelId.trim())
                     ? { modelId: c.modelId.trim() } : {}),
                 mimeTypeCount: mimeTypes ? Object.keys(mimeTypes).length : 0,
                 isRecommended: (c.isRecommended as boolean) || false,
                 supportedMimeTypes: mimeTypes ? Object.keys(mimeTypes) : [],
             };
-        }).filter(c => c.model && c.label);
+        }).filter(c => isSafeModelKey(c.model) && isSafeModelKey(c.label));
 
         const rawGroupedModels = configData?.groupedModels as Record<string, unknown> | undefined;
         let groupedModels: Record<string, GroupedModelInfo> | undefined;
         if (rawGroupedModels && typeof rawGroupedModels === 'object' && !Array.isArray(rawGroupedModels)) {
             const parsedGroups: Record<string, GroupedModelInfo> = {};
             for (const [familyKey, rawEntry] of Object.entries(rawGroupedModels)) {
+                if (!isSafeModelKey(familyKey.trim())) { continue; }
                 if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) { continue; }
                 const entry = rawEntry as Record<string, unknown>;
                 const displayName = typeof entry.displayName === 'string' ? entry.displayName.trim() : '';
@@ -2430,9 +2433,9 @@ export async function fetchFullUserStatus(ls: LSInfo, signal?: AbortSignal): Pro
                     const rec = lvl as Record<string, unknown>;
                     const thinkingSuffix = typeof rec.thinkingSuffix === 'string' ? rec.thinkingSuffix.trim() : '';
                     const thinkingDisplayName = typeof rec.thinkingDisplayName === 'string' ? rec.thinkingDisplayName.trim() : '';
-                    return thinkingSuffix && thinkingDisplayName ? [{ thinkingSuffix, thinkingDisplayName }] : [];
+                    return isSafeModelKey(thinkingSuffix) && thinkingDisplayName ? [{ thinkingSuffix, thinkingDisplayName }] : [];
                 });
-                const defaultThinkingSuffix = typeof entry.defaultThinkingSuffix === 'string' && entry.defaultThinkingSuffix.trim()
+                const defaultThinkingSuffix = typeof entry.defaultThinkingSuffix === 'string' && isSafeModelKey(entry.defaultThinkingSuffix.trim())
                     ? entry.defaultThinkingSuffix.trim() : undefined;
                 if (displayName || supportedThinkingLevels.length > 0) {
                     parsedGroups[familyKey] = {
@@ -2763,14 +2766,9 @@ function parseQuotaWindowRemaining(bucket: Record<string, unknown>, parsedResetM
 
 function inferQuotaSummaryPool(displayName: string, buckets: readonly QuotaWindowSummary[]): 'gemini' | 'premium' | undefined {
     const ids = buckets.map(b => b.bucketId.toLowerCase());
-    if (ids.some(id => id.startsWith('gemini')) || /\bgemini\b/i.test(displayName)) {
-        return 'gemini';
-    }
-    if (ids.some(id => id.startsWith('3p') || id.startsWith('claude') || id.startsWith('gpt'))
-        || /\b(?:claude|gpt)\b/i.test(displayName)) {
-        return 'premium';
-    }
-    return undefined;
+    const gemini = ids.some(id => /^gemini(?:[-_]|$)/.test(id)) || /\bgemini\b/i.test(displayName);
+    const premium = ids.some(id => /^(?:3p|claude|gpt)(?:[-_]|$)/.test(id)) || /\b(?:claude|gpt)\b/i.test(displayName);
+    return gemini === premium ? undefined : gemini ? 'gemini' : 'premium';
 }
 
 /**

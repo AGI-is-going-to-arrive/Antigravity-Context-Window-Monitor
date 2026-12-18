@@ -160,7 +160,9 @@ import {
     setPanelDurableState,
     LARGE_STATE_FILE_WARN_BYTES,
 } from './webview-panel';
-import { ActivityTracker, ActivityTrackerState } from './activity-tracker';
+import { ActivityTracker } from './activity-tracker';
+import { loadActivityHistory, type ActivityHistoryWriter } from './activity/persistence';
+import { ModelCatalogRefresh } from './core/model-catalog-refresh';
 import { SwarmMemberInventory } from './core/swarm-member-inventory';
 import { CascadeStatus, MAX_BACKOFF_INTERVAL_MS, MAX_DISCOVERY_BACKOFF_MS, COMPRESSION_PERSIST_POLLS } from './constants';
 import { QuotaTracker } from './quota-tracker';
@@ -293,6 +295,8 @@ let loggedPlan: string | undefined;
 let outputChannel: vscode.OutputChannel;
 let quotaTracker: QuotaTracker;
 let activityTracker: ActivityTracker;
+// A session rebuilt from GM calls cannot replace a rejected timeline or its archives.
+let activityWriter: ActivityHistoryWriter | undefined;
 let gmTracker: GMTracker;
 let lastGMSummary: GMSummary | null = null;
 let pricingStore: PricingStore;
@@ -853,7 +857,7 @@ export function buildIdePublishedObservation(
 
     const summary = options?.summary !== undefined
         ? options.summary
-        : (typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary() : lastGMSummary);
+        : (typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary('readonly') : lastGMSummary);
     const speedMode = sharedAppSettings.speedMetricMode;
     const obsNowMs = options?.nowMs ?? Date.now();
     const speedInfo = isZeroStepFresh
@@ -2877,12 +2881,7 @@ let firstPollDone = false;
 let activePoll: symbol | undefined;
 let accountingPoll: symbol | undefined;
 let archivalInFlight: Promise<DailyArchivalResult> | undefined;
-let hasSyncedCheckpointer = false;
-let isSyncingCheckpointer = false;
-/** Consecutive checkpointer sync attempts since the last successful sync or reconnect. */
-let checkpointerSyncAttempts = 0;
-/** Upper bound on those attempts, so an account with no checkpointer experiments stops re-asking. */
-const MAX_CHECKPOINTER_SYNC_ATTEMPTS = 5;
+const catalogRefresh = new ModelCatalogRefresh();
 let isRefreshingAuxiliaryMetadata = false;
 let auxMetadataConsecutiveFailures = 0;
 const MAX_AUX_METADATA_FAILURES = 3;
@@ -2915,9 +2914,7 @@ export function invalidateLiveModelMetadata(): void {
     lastPublishedObservation = null;
     resetImageWorkflowCache();
     setAvailableImageModelIds([]);
-    hasSyncedCheckpointer = false;
-    isSyncingCheckpointer = false;
-    checkpointerSyncAttempts = 0;
+    catalogRefresh.reset();
     isRefreshingAuxiliaryMetadata = false;
     auxMetadataConsecutiveFailures = 0;
     cachedOrchestratorSettings = null;
@@ -3478,7 +3475,7 @@ function observeIdeQuotaCaps(
     const quotaSummary = overrideOpts?.quotaSummary !== undefined
         ? overrideOpts.quotaSummary
         : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? unverifiedIdeCliQuotaSummary : (canUseBackendConfigs ? cachedQuotaSummary : null));
-    const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary() : lastGMSummary;
+    const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary('readonly') : lastGMSummary;
     const observed = observeQuotaCapFromTelemetry({
         estimator: quotaCapCoordinator.estimator,
         account,
@@ -3930,8 +3927,8 @@ function panelCascadeId(): string | undefined {
 }
 
 function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
-    const gmSummary = gmTracker.getUiSummary();
-    const gmFullSummary = gmTracker.getUiFullSummary();
+    const gmSummary = gmTracker.getUiSummary('readonly');
+    const gmFullSummary = gmTracker.getUiFullSummary('readonly');
     const activeId = panelCascadeId();
     const costs = computeLiveCostSnapshot(gmSummary, activeId);
     const workspaceUris = getWorkspaceUris();
@@ -4147,7 +4144,6 @@ export function applyLiveModelStatus(
         userInfoVerifiedGeneration = -1;
         return false;
     }
-    updateModelDisplayNames(fullStatus.configs, { authoritative: true });
     // Update `cachedUserInfo` and complete `switchAccount` + `replaceConfigs` BEFORE any
     // `observeIdeQuotaCaps` runs so `baselineExpiredPoolsForAccount -> syncStatusBarTelemetry`
     // never writes Account B's configs into Account A's estimator series!
@@ -4158,6 +4154,8 @@ export function applyLiveModelStatus(
     isIdeAccountSwitchInProgress = true;
     try {
         if (verifiedEmail) { handlers.switchAccount(verifiedEmail); }
+        catalogRefresh.observe(fullStatus.configs);
+        updateModelDisplayNames(fullStatus.configs, { authoritative: true });
         handlers.replaceConfigs(fullStatus.configs);
         if (verifiedEmail) {
             userInfoVerifiedGeneration = modelMetadataGeneration;
@@ -4247,6 +4245,7 @@ export async function fetchAndOverrideCheckpointerLimits(
             return true;
         }
 
+        if (syncRes.hasEffectiveUpdates) { return true; }
         logMessage(`[Checkpointer Sync] Parsed the response but found no checkpointer overrides — will retry. Envelope keys: ${Object.keys(resp ?? {}).join(', ') || '(none)'}`);
         return false;
     } catch {
@@ -4310,7 +4309,7 @@ function updateAccountSnapshot(
             const settled = dailyLedger.settleForQuotaReset(newPool.modelIds, email, cutoffTime);
             if (baselinedCount > 0 || settled) {
                 log(`[DailyLedger] cycle-change settlement: ${baselinedCount} GM calls baselined, ${settled ? settled.totalCalls : 0} ledger calls settled for [${newPool.labels.slice(0, 3).join(', ')}] (${diagnosticAliasMap.aliasLabel(email)}) — resetTime changed ${oldResetTime} → ${newPool.resetTime}`);
-                lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+                lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
                 durableGlobalState.update('gmTrackerState', gmTracker.serialize());
                 durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
                 persistGMSummaryToFile(lastGMSummary);
@@ -4608,7 +4607,7 @@ function baselineExpiredPoolsForAccount(email: string): void {
             if (settled) {
                 log(`  DailyLedger settled: ${settled.totalCalls} calls`);
             }
-            lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+            lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
             durableGlobalState.update('gmTrackerState', gmTracker.serialize());
             durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
             persistGMSummaryToFile(lastGMSummary);
@@ -4736,7 +4735,7 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
                             signal,
                         );
                         if (!isCurrent()) { return; }
-                        lastGMSummary = gmTracker.getDetailedSummary() || gmSummary;
+                        lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmSummary;
                     }
                 } catch {
                     // Non-fatal: still flush already-cached GM calls below
@@ -4753,7 +4752,7 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
                 durableGlobalState.update('modelDNAState', serializeModelDNAState(persistedModelDNA));
             }
             durableGlobalState.update('lastArchivalDateKey', lastArchivalDateKey);
-            durableGlobalState.update('activityTrackerState', activityTracker.serialize());
+            void persistActivityTracker();
             durableGlobalState.update('gmTrackerState', gmTracker.serialize());
             durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
             persistGMSummaryToFile(lastGMSummary);
@@ -4768,6 +4767,10 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
 }
 
 // ─── Activation ───────────────────────────────────────────────────────────────
+
+async function persistActivityTracker(): Promise<void> {
+    await activityWriter?.save(durableState, activityTracker, log);
+}
 
 export function activate(context: vscode.ExtensionContext): void {
     extensionContext = context;
@@ -4869,7 +4872,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         // Update cached summary and persist
-        lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+        lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
         durableGlobalState.update('gmTrackerState', gmTracker.serialize());
         persistGMSummaryToFile(lastGMSummary);
         syncStatusBarTelemetry(true);
@@ -4905,18 +4908,26 @@ export function activate(context: vscode.ExtensionContext): void {
         maxRecentSteps: sharedAppSettings.activityMaxRecentSteps,
         maxArchives: sharedAppSettings.activityMaxArchives,
     };
-    const savedActivity = durableGlobalState.get<ActivityTrackerState | undefined>('activityTrackerState', undefined);
-    activityTracker = savedActivity ? ActivityTracker.restore(savedActivity, activityCfg) : new ActivityTracker(activityCfg);
-    if (savedActivity) {
-        const normalizedActivityState = activityTracker.serialize();
-        if (JSON.stringify(savedActivity) !== JSON.stringify(normalizedActivityState)) {
-            durableGlobalState.update('activityTrackerState', normalizedActivityState);
-            log('Activity tracker state normalized during startup repair');
-        }
+    lastActivityPersistTime = 0;
+    const activity = loadActivityHistory(durableGlobalState, activityCfg);
+    activityTracker = activity.tracker;
+    activityWriter = activity.writer;
+    if (!activityWriter) {
+        log('Activity history failed startup verification. Activity writes are paused for this session.');
+        void vscode.window.showWarningMessage(tBi(
+            'Context Monitor could not verify activity history. New activity stays in memory. Other changes may also be unsaved. Back up the monitor data before recovery.',
+            'Context Monitor 无法核验活动历史。新活动只保留在内存中，其他更改也可能无法保存。恢复前请先备份监控器数据。',
+        ));
     }
     const savedGM = durableGlobalState.get<GMTrackerState | undefined>('gmTrackerState', undefined);
     gmTracker = savedGM ? GMTracker.restore(savedGM) : new GMTracker();
-    lastGMSummary = durableFileGlobalState.get<GMSummary | null>('gmDetailedSummary', gmTracker.getCachedSummary());
+    try {
+        lastGMSummary = durableFileGlobalState.get<GMSummary | null>('gmDetailedSummary', gmTracker.getCachedSummary());
+        if (lastGMSummary) { gmTracker.setDetailedSummary(lastGMSummary); }
+    } catch {
+        lastGMSummary = null;
+        log('Cached GM summary unavailable. Skipping timeline bootstrap.');
+    }
     persistedModelDNA = restoreModelDNAState(
         durableGlobalState.get<ModelDNAStoreState | null>('modelDNAState', null),
     );
@@ -5107,19 +5118,20 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     }
 
-    if (lastGMSummary) {
-        gmTracker.setDetailedSummary(lastGMSummary);
-    }
-
     // Bootstrap timeline from file-backed GM summary after reinstall.
     // When globalState is wiped (uninstall/reinstall), activityTracker starts fresh
     // but gmDetailedSummary survives in file storage. Use it to pre-populate the
     // timeline so users see historical data immediately, not an empty panel.
-    if (!savedActivity && lastGMSummary && lastGMSummary.conversations.length > 0) {
-        const bootstrapped = activityTracker.injectGMData(lastGMSummary);
-        if (bootstrapped) {
-            durableGlobalState.update('activityTrackerState', activityTracker.serialize());
-            log(`Timeline bootstrapped from file-backed GM summary (${lastGMSummary.conversations.length} convs, ${lastGMSummary.totalCalls} calls)`);
+    if (!activity.restored && lastGMSummary?.conversations?.length) {
+        try {
+            if (activityTracker.injectGMData(lastGMSummary)) {
+                void persistActivityTracker();
+                log('Timeline bootstrapped from file-backed GM summary');
+            }
+        } catch {
+            // Discard any partially injected events and allow live polling to recover.
+            activityTracker = new ActivityTracker(activityCfg);
+            log('Timeline bootstrap failed. Waiting for live activity.');
         }
     }
 
@@ -5134,8 +5146,7 @@ export function activate(context: vscode.ExtensionContext): void {
             statusBar.refreshFromConfig();
             // Revalidate the live connection. An unchanged backend retains its inspected member.
             lsRevalidationCounter = LS_REVALIDATION_INTERVAL;
-            hasSyncedCheckpointer = false;
-            checkpointerSyncAttempts = 0;
+            catalogRefresh.reset();
             consecutiveFailures = 0;
             currentIntervalMs = baseIntervalMs;
             restartPolling();
@@ -5424,8 +5435,8 @@ export async function deactivate(): Promise<void> {
     abortController.abort();
     // Persist activity & GM data on deactivate
     const pendingUpdates: Array<PromiseLike<unknown>> = [];
-    if (activityTracker && durableGlobalState) {
-        pendingUpdates.push(durableGlobalState.update('activityTrackerState', activityTracker.serialize()));
+    if (activityTracker && durableState) {
+        pendingUpdates.push(persistActivityTracker());
     }
     if (gmTracker && durableGlobalState) {
         pendingUpdates.push(durableGlobalState.update('gmTrackerState', gmTracker.serialize()));
@@ -5538,7 +5549,7 @@ function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string 
         speedMetricMode: sharedAppSettings.speedMetricMode,
         showQuotaValue: statusBarShowQuotaValue,
     });
-    const summary = gmTracker.getUiSummary();
+    const summary = gmTracker.getUiSummary('readonly');
     const activeCascadeId = activeCascadeOverride === null
         ? undefined
         : (activeCascadeOverride ?? currentUsage?.cascadeId ?? trackedCascadeId ?? undefined);
@@ -5877,25 +5888,14 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         }
         if (stale() || (hasUnverifiedIdeBackendConfigs && currentAccountEmail)) { return; }
 
-        // Dynamically override context limits once per LS connection, with BOUNDED retry on failure.
-        if (lsInfo && !hasSyncedCheckpointer && !isSyncingCheckpointer
-            && checkpointerSyncAttempts < MAX_CHECKPOINTER_SYNC_ATTEMPTS) {
-            isSyncingCheckpointer = true;
-            checkpointerSyncAttempts++;
-            const attemptNo = checkpointerSyncAttempts;
-            const generation = modelMetadataGeneration;
-            fetchAndOverrideCheckpointerLimits(lsInfo, log, () => generation === modelMetadataGeneration && !disposed).then((success) => {
-                if (generation !== modelMetadataGeneration) { return; }
-                isSyncingCheckpointer = false;
-                if (success) {
-                    hasSyncedCheckpointer = true;
-                } else if (attemptNo >= MAX_CHECKPOINTER_SYNC_ATTEMPTS) {
-                    log(`[Checkpointer Sync] Giving up after ${attemptNo} attempts — staying on the built-in static limits. A reconnect will retry.`);
-                }
-            }).catch(() => {
-                if (generation === modelMetadataGeneration) { isSyncingCheckpointer = false; }
-            });
-        }
+        // A live picker change can introduce models without reconnecting the backend.
+        const catalogBackend = lsInfo;
+        const catalogGeneration = modelMetadataGeneration;
+        void catalogRefresh.sync(
+            current => fetchAndOverrideCheckpointerLimits(catalogBackend, log,
+                () => current() && catalogGeneration === modelMetadataGeneration && !disposed),
+            () => log('[Checkpointer Sync] Retry limit reached. Waiting for a picker change, refresh or reconnect.'),
+        );
 
         // 3. Get all trajectories (deduplicated per poll via PollRpcCache)
         let trajectories: TrajectorySummary[];
@@ -6501,7 +6501,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
 
                 // Fetch GM data (piggyback on same poll cycle)
                 let gmChanged = false;
-                const hadUiSummary = gmTracker.getUiSummary() !== null;
+                const hadUiSummary = gmTracker.getUiSummary('readonly') !== null;
                 try {
                     const prevSummary = lastGMSummary;
                     if (isManualRefresh) {
@@ -6517,10 +6517,10 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         async id => requireGeneratorMetadata(await fetchMemberMetadata(lsInfo!, id)),
                     );
                     if (stale()) { return; }
-                    const detailedSummary = gmTracker.getDetailedSummary() || gmSummary;
+                    const detailedSummary = gmTracker.getDetailedSummary('readonly') || gmSummary;
                     gmChanged = hasGMSummaryChanged(prevSummary, detailedSummary);
                     lastGMSummary = detailedSummary;
-                    monitorStore.recordGMConversations(gmTracker.getAllConversationData().filter(item => workspaceIds.has(item.cascadeId)), scope);
+                    monitorStore.recordGMConversations(gmTracker.getAllConversationData('readonly', workspaceIds), scope);
                     if (gmChanged || !prevSummary) {
                         persistGMSummaryToFile(detailedSummary);
                         const mergedDNA = mergeModelDNAState(persistedModelDNA, detailedSummary);
@@ -6578,7 +6578,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                                 try {
                                     const blCount = gmTracker.baselineForQuotaReset(snap.email, pool.modelIds, pool.resetTime);
                                     log(`[GMTracker] proactive baseline: ${blCount} calls for [${pool.modelIds.join(', ')}] (${diagnosticAliasMap.aliasLabel(snap.email)})`);
-                                    lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+                                    lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
                                     durableGlobalState.update('gmTrackerState', gmTracker.serialize());
                                     persistGMSummaryToFile(lastGMSummary);
                                 } catch (e) {
@@ -6611,7 +6611,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         bumpRevision: true,
                     });
                     statusBar.update(currentUsage, updatedObs);
-                } else if (gmChanged || timelineChanged || (!hadUiSummary && gmTracker.getUiSummary() !== null)) {
+                } else if (gmChanged || timelineChanged || (!hadUiSummary && gmTracker.getUiSummary('readonly') !== null)) {
                     if (currentUsage) {
                         const refreshedObs = buildIdePublishedObservation(currentUsage, {
                             bumpRevision: true,
@@ -6625,7 +6625,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                 // Throttled activity persistence (max once per 30s)
                 const now = Date.now();
                 if ((activityChanged || gmChanged || timelineChanged) && now - lastActivityPersistTime > 30_000) {
-                    durableGlobalState.update('activityTrackerState', activityTracker.serialize());
+                    void persistActivityTracker();
                     if (gmTracker) {
                         durableGlobalState.update('gmTrackerState', gmTracker.serialize());
                         if (lastGMSummary) {
@@ -6882,7 +6882,7 @@ function checkCachedAccountResets(): void {
                 if (settled) {
                     log(`[ResetCheck]   DailyLedger settled: ${settled.totalCalls} calls for [${settled.poolModelLabels.join(', ')}]`);
                 }
-                lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+                lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
                 durableGlobalState.update('gmTrackerState', gmTracker.serialize());
                 durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
                 persistGMSummaryToFile(lastGMSummary);

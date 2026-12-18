@@ -2,6 +2,7 @@
 // Centralizes model-related information: default model, personal model quota,
 // and official model configurations and limit parameters without GM data contamination.
 
+import { maskAccountText } from './core/privacy-mask';
 import type { CurrencyCode, CurrencyInput } from './core/currency';
 import type { QuotaCapEstimator, QuotaCapPersistedState } from './core/quota-cap-estimator';
 import { formatNumber, getLanguage, tBi, tHtml } from './i18n-core';
@@ -11,6 +12,10 @@ import {
     ModelConfig,
     UserStatusInfo,
     getCatalogModelSpec,
+    getModelBaseName,
+    getModelDisplayName,
+    getModelEffortFamily,
+    getModelThinkingEffortLabel,
     getModelSpecs,
     ModelSpec,
     getAvailableImageModelSpecs,
@@ -24,6 +29,7 @@ import {
     resolvePricingDetail,
     formatUsdPerMillion,
     type ModelPricing,
+    type ResolvedPricingInfo,
     type OrchestratorPricingMode,
 } from './pricing-store';
 import {
@@ -185,14 +191,15 @@ function thinkingRichTipAttrs(key: string, spec: ModelSpec): string {
             '模式：固定预算 · 思考 token 计入最大输出上限内。',
         );
     }
+    const effort = spec.thinkingLevel ? getModelThinkingEffortLabel(spec.placeholderId, getLanguage()) : '';
     return richTipAttrs(
         key,
         'Thinking Supported',
         '支持思考能力',
-        'Extended reasoning is supported, though the host catalog did not publish a fixed token cap.',
-        '该模型支持扩展思考，但宿主目录未公布固定的 token 预算上限。',
-        'Mode: Supported · Budget managed by server or effort tier.',
-        '模式：支持 · 预算由服务端或所选档位管理。',
+        'The catalog reports reasoning support without a fixed token budget.',
+        '模型目录标明支持思考，未提供固定词元预算。',
+        effort ? `Reasoning effort: ${effort} (thinkingLevel = ${spec.thinkingLevel}).` : undefined,
+        effort ? `推理档位：${effort}（thinkingLevel = ${spec.thinkingLevel}）。` : undefined,
     );
 }
 
@@ -205,40 +212,12 @@ function providerLabelHtml(provider: string): string {
         OPENAI_VERTEX: 'OpenAI · Vertex',
         OPENAI: 'OpenAI',
     };
-    const resolved = labels[key] || key.replace(/_/g, ' ');
+    const resolved = Object.hasOwn(labels, key) ? labels[key] : key.replace(/_/g, ' ');
     return resolved ? esc(resolved) : tBiHtml('Provider not available', '暂无提供商信息');
 }
 
-function providerRichTipAttrs(key: string, provider: string, isImageGeneration = false): string {
-    const normalized = provider.replace(/^API_PROVIDER_/, '');
-    const descMap: Record<string, readonly [string, string]> = {
-        GOOGLE_GEMINI: isImageGeneration
-            ? [
-                'Served directly by Google Gemini infrastructure; image-generation allowance is separate from chat quota pools.',
-                '由 Google Gemini 平台直接提供服务；图片生成配额独立于对话共享配额池。',
-            ]
-            : [
-                'Served directly by Google Gemini infrastructure and billed against the Gemini shared quota pool.',
-                '由 Google Gemini 平台直接提供服务，消耗 Gemini 共享配额池。',
-            ],
-        ANTHROPIC_VERTEX: [
-            'Anthropic Claude model hosted through Google Cloud Vertex AI, drawing from the Claude / GPT quota pool.',
-            '通过 Google Cloud Vertex AI 托管的 Anthropic Claude 模型，消耗 Claude / GPT 共享配额池。',
-        ],
-        ANTHROPIC: [
-            'Anthropic Claude model served via Anthropic API routing.',
-            '通过 Anthropic 接口路由提供的 Claude 模型。',
-        ],
-        OPENAI_VERTEX: [
-            'OpenAI model hosted via Vertex AI integration, drawing from the Claude / GPT quota pool.',
-            '通过 Vertex AI 接入的 OpenAI 模型，消耗 Claude / GPT 共享配额池。',
-        ],
-        OPENAI: [
-            'OpenAI model served via OpenAI API routing.',
-            '通过 OpenAI 接口路由提供的模型。',
-        ],
-    };
-    const desc = Object.hasOwn(descMap, normalized) ? descMap[normalized] : undefined;
+function providerRichTipAttrs(key: string, provider: string, image: boolean): string {
+    const name = provider.replace(/^API_PROVIDER_/, '').replace(/_/g, ' ');
     if (!provider.trim()) {
         return richTipAttrs(
             key,
@@ -252,48 +231,51 @@ function providerRichTipAttrs(key: string, provider: string, isImageGeneration =
         key,
         'Model Provider',
         '模型提供商',
-        desc ? desc[0] : `Model backend provider reported by the host (${normalized.replace(/_/g, ' ')}).`,
-        desc ? desc[1] : `宿主上报的模型后端提供商（${normalized.replace(/_/g, ' ')}）。`,
+        image ? 'The image-generation allowance is separate from chat quota pools.' : `The catalog lists ${name} as the provider. See the quota group for sharing details.`,
+        image ? '图片生成配额独立于对话共享配额池。' : `目录将 ${name} 列为提供商，配额共享情况请查看配额组。`,
         `Catalog enum: ${provider}`,
         `目录枚举：${provider}`,
     );
 }
 
 /** A configured route is a capability, not proof of per-request delegation. */
-function orchestrationDescription(spec: ModelSpec, cardKey: string): string {
+function orchestrationDescription(spec: ModelSpec, cardKey: string, options?: ModelCardOptions): string {
     const target = spec.executionModelId;
     if (!target || !/^MODEL_[A-Z0-9_]+$/.test(target) || target.includes('UNSPECIFIED')
         || target === spec.placeholderId) { return ''; }
-    const worker = getModelSpecs().find(candidate => candidate.placeholderId === target);
+    const worker = getCatalogModelSpec(target);
+    const label = getModelDisplayName(target);
+    const price = worker && resolvePricingDetail(target, options?.customPricing, {
+        orchestratorPricingMode: options?.orchestratorPricingMode,
+    });
+    const safe = (value: string) => esc(options?.privacyMasked ? maskAccountText(value) : value);
     const routeTip = richTipAttrs(
         `models-spec-execroute-${cardKey}`,
         'Configured Execution Model',
         '配置的执行模型',
-        'Fixed worker model paired with this coordinator on the server to handle concrete tool and coding steps.',
-        '服务端为该编排模型预设的固定执行模型，负责具体代码编辑与工具执行步骤。',
+        'This is the configured worker. The same routing ID may refer to different models across accounts or over time.',
+        '这是配置的执行模型。同一路由标识在不同账号或不同时期可能对应不同模型。',
         'Capability only — actual usage & cost follow whichever model is reported per call.',
         '仅为路由能力说明；实际用量与费用按每次调用真实上报的模型统计。',
     );
-    return `<div class="spec-orchestration"${routeTip}>
-        <p><strong>${tBiHtml('Configured execution model', '配置的执行模型')}:</strong> ${esc(worker?.displayName || target)}</p>
-        <p><code>${esc(worker?.modelId || target)}</code></p>
+    return `<div class="spec-orchestration">
+        <p${routeTip}><strong>${tBiHtml('Configured execution model', '配置的执行模型')}:</strong> ${safe(label)}</p>
+        <p><code>${safe(worker?.modelId || target)}</code></p>
         ${worker ? `<p>${tBiHtml('Execution context & max output', '执行上下文与最大输出')}: ${formatTokensHtml(worker.maxTokens)} / ${formatTokensHtml(worker.maxOutputTokens)}</p>` : ''}
-        <p>${tBiHtml('Server-managed fixed coordinator route. Usage and costs follow the actual model reported per call; Custom Orchestrator Mode pairs eligible models dynamically via Orchestrator Settings.', '服务端管理的固定协调器路由。用量和费用按每次调用实际报告的模型计算；自定义编排模式则通过编排设置动态组合可选模型。')}</p>
+        ${price ? `<p>${tBiHtml('Worker rates', '执行单价')} · ${price.pricing ? rateValues(price.pricing) : ''}
+            ${priceBadge(`models-spec-worker-price-${cardKey}`, price)}</p>` : ''}
+        <p>${tBiHtml('Usage and costs follow the model reported for each call.', '用量和费用按每次调用实际上报的模型计算。')}</p>
     </div>`;
 }
 
-function formatRoleFamilyName(stem: string): string {
-    const known: Record<string, string> = {
-        'gemini-4-neon': 'Gemini 4 Neon',
-        'gemini-4-carbon': 'Gemini 4 Carbon',
-        'gemini-4-argon': 'Gemini 4 Argon',
-        'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
-        'gemini-3.8-flash': 'Gemini 3.8 Flash',
-        'claude-opus-5-5': 'Claude Opus 5.5',
-        'claude-sonnet-5-5': 'Claude Sonnet 5.5',
-    };
+function formatRoleFamilyName(stem: string, specs: ModelSpec[]): string {
     const key = stem.trim().toLowerCase();
-    if (Object.hasOwn(known, key)) { return known[key]; }
+    const spec = specs.find(s => getModelEffortFamily(s.placeholderId)?.stem === key);
+    if (spec) {
+        return spec.displayName.replace(/\s*\(M\d+\)$/, '').replace(/\s*\([^()]+\)$/, '');
+    }
+    const name = getModelBaseName(key);
+    if (name && name !== key) { return name; }
     return key
         .replace(/-(\d+)-(\d+)$/, ' $1.$2')
         .split(/[-_]+/)
@@ -309,8 +291,8 @@ function poolChipHtml(modelId: string, keyPrefix: string): string {
             `${keyPrefix}-pool-gemini`,
             'Gemini Shared Quota Pool',
             'Gemini 共享配额池',
-            'All Gemini chat models and effort tiers draw from this shared 5-hour and weekly quota pool.',
-            '所有 Gemini 对话模型与不同推理档位共用此 5 小时与每周共享配额池。',
+            'This role uses the Gemini pool. Check the quota group for the other models sharing it.',
+            '该角色使用 Gemini 配额池。可在配额组中查看共用此池的其他模型。',
             'Separate from the Claude / GPT pool.',
             '与 Claude / GPT 配额池相互独立。',
         );
@@ -333,8 +315,7 @@ function poolChipHtml(modelId: string, keyPrefix: string): string {
 
 function buildPricingProvenanceTipAttrs(
     key: string,
-    provenance: 'official' | 'mapped_base' | 'custom' | 'unpriced',
-    mappedBaseLabel?: string,
+    { provenance, mappedBaseLabel, mappedBaseKey }: ResolvedPricingInfo,
 ): string {
     if (provenance === 'mapped_base') {
         const baseTextEn = mappedBaseLabel ? ` (${mappedBaseLabel})` : '';
@@ -343,8 +324,8 @@ function buildPricingProvenanceTipAttrs(
             key,
             'Est. via Base Model',
             '按底座估算',
-            `Fixed Orchestrator model has no standalone public API list price; estimated using its underlying base model rate${baseTextEn}.`,
-            `固定编排模型无独立公开 API 标价，当前按对应底座模型${baseTextZh}的官方单价估算。`,
+            `The current route uses the base model rate${baseTextEn} for estimates. Actual usage follows each reported call.`,
+            `当前路由按底座模型${baseTextZh}的单价估算，用量按每次调用的实际记录统计。`,
             'Switch to Strict mode in Settings to mark mapped models Unpriced until custom rates are set.',
             '可在「设置」切换为「严格模式」，在填写自定义单价前将其标记为未定价。',
         );
@@ -364,11 +345,46 @@ function buildPricingProvenanceTipAttrs(
         key,
         'Unpriced Model',
         '未定价模型',
-        'No public per-1M token rate is available (or Strict mode hides mapped-base estimates), so USD cost is omitted.',
-        '暂无公开 API 参考单价（或已开启严格模式隐藏按底座估算），暂不计入参考费用。',
+        mappedBaseKey ? 'Strict mode excludes base model estimates for this route.' : 'No matching rate is available. This cost is excluded from the estimate.',
+        mappedBaseKey ? '严格模式下，此路由不按底座单价估算。' : '暂无匹配单价，该项费用不计入估算。',
         'You can enter a custom rate in the Usage & Cost tab at any time.',
         '你可随时在「用量与费用」页为此模型设置自定义单价。',
     );
+}
+
+function rateValues(pricing: ModelPricing): string {
+    const values = [
+        `${tBiHtml('In', '输入')} ${esc(formatUsdPerMillion(pricing.input))}`,
+        `${tBiHtml('Out', '输出')} ${esc(formatUsdPerMillion(pricing.output))}`,
+    ];
+    if (pricing.cacheRead > 0) {
+        values.push(`${tBiHtml('Cache', '缓存')} ${esc(formatUsdPerMillion(pricing.cacheRead))}`);
+    }
+    if (pricing.thinking > 0 && pricing.thinking !== pricing.output) {
+        values.push(`${tBiHtml('Think', '思考')} ${esc(formatUsdPerMillion(pricing.thinking))}`);
+    }
+    return values.join(' · ');
+}
+
+function rateTip(key: string, detail: ResolvedPricingInfo): string {
+    const outputIncludesThinking = detail.pricing && detail.pricing.thinking > 0
+        && detail.pricing.thinking === detail.pricing.output;
+    const official = detail.provenance === 'official';
+    return richTipAttrs(key, 'API Reference Price', 'API 参考价',
+        official ? 'Public API rates estimate equivalent usage costs.' : 'Rates are used only for estimates. Your provider determines actual charges.',
+        official ? '按公开 API 单价估算等效用量费用。' : '单价仅用于费用估算，实际收费以服务商为准。',
+        'USD per 1M tokens · In = fresh input · Cache = cache read.' + (outputIncludesThinking ? ' Thinking uses the output rate.' : ''),
+        '美元 / 每百万词元 · 输入指新输入，缓存指缓存读取。' + (outputIncludesThinking ? '思考词元按输出单价计。' : ''));
+}
+
+function priceBadge(key: string, detail: ResolvedPricingInfo, role = false): string {
+    const source = detail.provenance;
+    if (source === 'official') { return ''; }
+    const mapped = source === 'mapped_base';
+    const cls = role && detail.pricing ? 'orch-role-status' : 'spec-price-badge';
+    const label = mapped ? tBiHtml('Est. via Base Model', '按底座估算')
+        : source === 'custom' ? tBiHtml('Custom', '自定义') : tBiHtml('Unpriced', '未定价');
+    return `<span class="${cls} is-${mapped ? 'mapped' : source}" data-pricing-provenance="${source}"${buildPricingProvenanceTipAttrs(key, detail)}>${label}</span>`;
 }
 
 function buildRoleEffectiveRatesHtml(
@@ -379,42 +395,19 @@ function buildRoleEffectiveRatesHtml(
 ): string {
     if (!modelId) { return ''; }
     const detail = resolvePricingDetail(modelId, customPricing || {}, { orchestratorPricingMode });
-    if (!detail.pricing) {
-        const tip = buildPricingProvenanceTipAttrs(`models-orch-price-${roleKey}`, 'unpriced');
-        return `<div class="orch-role-rates" data-price-state="unpriced"><span class="spec-price-badge is-unpriced"${tip}>${tBiHtml('Unpriced', '未定价')}</span></div>`;
-    }
-    const items: string[] = [
-        `${tBiHtml('In', '输入')} ${esc(formatUsdPerMillion(detail.pricing.input))}`,
-        `${tBiHtml('Out', '输出')} ${esc(formatUsdPerMillion(detail.pricing.output))}`,
-    ];
-    if (detail.pricing.cacheRead > 0) {
-        items.push(`${tBiHtml('Cache', '缓存')} ${esc(formatUsdPerMillion(detail.pricing.cacheRead))}`);
-    }
-    if (detail.pricing.thinking > 0 && detail.pricing.thinking !== detail.pricing.output) {
-        items.push(`${tBiHtml('Think', '思考')} ${esc(formatUsdPerMillion(detail.pricing.thinking))}`);
-    }
-    const ratesTip = richTipAttrs(
-        `models-orch-rates-${roleKey}`,
-        'API Reference Rates',
-        'API 参考单价',
-        'Public per-1M token list rates used to estimate equivalent API cost — not your actual subscription charge.',
-        '按公开每百万 Token 标价计算的参考单价，用于衡量用量价值，并非实际订阅扣费。',
-        'In = fresh input · Out = output · Cache = prompt cache read (USD per 1M tokens).',
-        '输入 = 新输入 · 输出 = 生成输出 · 缓存 = 提示词缓存读取（USD / 1M tokens）。',
-    );
-    const provTag = detail.provenance === 'mapped_base'
-        ? ` <span class="orch-role-status" data-pricing-provenance="mapped_base"${buildPricingProvenanceTipAttrs(`models-orch-prov-${roleKey}`, 'mapped_base', detail.mappedBaseLabel)}>${tBiHtml('Est. via Base Model', '按底座估算')}</span>`
-        : detail.provenance === 'custom'
-            ? ` <span class="orch-role-status is-custom" data-pricing-provenance="custom"${buildPricingProvenanceTipAttrs(`models-orch-prov-${roleKey}`, 'custom')}>${tBiHtml('Custom', '自定义')}</span>`
-            : '';
-    return `<div class="orch-role-rates" data-price-state="${detail.provenance === 'mapped_base' ? 'mapped' : 'priced'}"><span class="spec-price-values"${ratesTip}>${items.join(' · ')}</span>${provTag}</div>`;
+    const state = detail.provenance === 'mapped_base' ? 'mapped' : detail.pricing ? 'priced' : 'unpriced';
+    const rates = detail.pricing
+        ? `<span class="spec-price-values"${rateTip(`models-orch-rates-${roleKey}`, detail)}>${rateValues(detail.pricing)}</span> ` : '';
+    const badge = priceBadge(`models-orch-${detail.pricing ? 'prov' : 'price'}-${roleKey}`, detail, true);
+    return `<div class="orch-role-rates" data-price-state="${state}" data-pricing-provenance="${detail.provenance}">${rates}${badge}</div>`;
 }
 
 export function buildOrchestratorSettingsCard(
     settings: OrchestratorSettings | null | undefined,
-    options?: Pick<ModelsTabOptions, 'customPricing' | 'orchestratorPricingMode'>,
+    options?: Pick<ModelsTabOptions, 'customPricing' | 'orchestratorPricingMode' | 'privacyMasked'>,
 ): string {
     if (!settings) { return ''; }
+    const safe = (value: string) => options?.privacyMasked ? maskAccountText(value) : value;
     const language = getLanguage();
     const orchLabel = localizePickerEffortLabel(
         settings.effectiveOrchestratorModel,
@@ -464,8 +457,11 @@ export function buildOrchestratorSettingsCard(
             'Rule: active when no custom model is pinned for this role.',
             '触发条件：该角色未手动指定自定义模型。',
         )}>${tBiHtml('Auto default', '默认最高档')}</span>`;
-    const orchFamilies = settings.roles.orchestrators.map(formatRoleFamilyName);
-    const execFamilies = settings.roles.executors.map(formatRoleFamilyName);
+    const candidates = new Set([...settings.orchestratorCandidates, ...settings.executorCandidates]);
+    const specs = getModelSpecs().sort((a, b) => Number(candidates.has(b.placeholderId)) - Number(candidates.has(a.placeholderId)));
+    const families = (stems: string[]) => stems.map(stem => safe(formatRoleFamilyName(stem, specs)));
+    const orchFamilies = families(settings.roles.orchestrators);
+    const execFamilies = families(settings.roles.executors);
     const shortId = (roleKey: string, id: string) => id
         ? `<code class="spec-short-id"${richTipAttrs(
             `models-orch-shortid-${roleKey}`,
@@ -535,8 +531,8 @@ export function buildOrchestratorSettingsCard(
                         ${roleStatus('orchestrator', settings.isCustomOrchestrator)}
                     </div>
                     <div class="orch-role-value">
-                        <strong>${esc(orchLabel || '—')}</strong>
-                        ${shortId('orchestrator', settings.effectiveOrchestratorModel)}
+                        <strong>${esc(safe(orchLabel) || '—')}</strong>
+                        ${shortId('orchestrator', safe(settings.effectiveOrchestratorModel))}
                         ${poolChipHtml(settings.effectiveOrchestratorModel, 'models-orch-planner')}
                     </div>
                     ${buildRoleEffectiveRatesHtml(settings.effectiveOrchestratorModel, 'orchestrator', options?.customPricing, options?.orchestratorPricingMode)}
@@ -547,8 +543,8 @@ export function buildOrchestratorSettingsCard(
                         ${roleStatus('executor', settings.isCustomExecutor)}
                     </div>
                     <div class="orch-role-value">
-                        <strong>${esc(execLabel || '—')}</strong>
-                        ${shortId('executor', settings.effectiveExecutorModel)}
+                        <strong>${esc(safe(execLabel) || '—')}</strong>
+                        ${shortId('executor', safe(settings.effectiveExecutorModel))}
                         ${poolChipHtml(settings.effectiveExecutorModel, 'models-orch-worker')}
                     </div>
                     ${buildRoleEffectiveRatesHtml(settings.effectiveExecutorModel, 'executor', options?.customPricing, options?.orchestratorPricingMode)}
@@ -574,47 +570,20 @@ function buildSpecPriceRowHtml(
 ): string {
     const custom = options?.customPricing || {};
     const mode = options?.orchestratorPricingMode;
-    const detail = spec.isImageGeneration
-        ? { pricing: null, provenance: 'unpriced' as const }
-        : (() => {
-            const byPlaceholder = resolvePricingDetail(spec.placeholderId, custom, { orchestratorPricingMode: mode });
-            return byPlaceholder.pricing
-                ? byPlaceholder
-                : resolvePricingDetail(spec.modelId, custom, { orchestratorPricingMode: mode });
-        })();
-    const pricing = detail.pricing;
-    const labelTip = richTipAttrs(
-        `models-spec-pricelabel-${cardKey}`,
-        'API Reference Price',
-        'API 参考价',
-        'Public per-1M token list rates used only to estimate equivalent API value — not your actual subscription billing.',
-        '基于公开每百万 Token 标价的参考单价，仅用于估算等效 API 费用，并非实际订阅扣费。',
-        'Unit: USD per 1M tokens (In = fresh input, Out = output, Cache = cache read).',
-        '单位：USD / 每百万 Token（输入 = 新输入，输出 = 生成，缓存 = 缓存读取）。',
-    );
-    if (!pricing) {
-        const unpricedTip = buildPricingProvenanceTipAttrs(`models-spec-unpriced-${cardKey}`, 'unpriced');
-        return `<div class="spec-price-row is-unpriced" data-price-state="unpriced">
-            <span class="spec-price-label"${labelTip}>${tBiHtml('API reference', 'API 参考价')}</span>
-            <span class="spec-price-badge is-unpriced"${unpricedTip}>${tBiHtml('Unpriced', '未定价')}</span>
-        </div>`;
+    const resolve = (id: string) => resolvePricingDetail(id, custom, { orchestratorPricingMode: mode });
+    let detail: ResolvedPricingInfo = spec.isImageGeneration
+        ? { pricing: null, provenance: 'unpriced' } : resolve(spec.placeholderId);
+    // A known ID can be deliberately unpriced. Never bypass that decision through its slug.
+    if (!spec.isImageGeneration && !detail.pricing && !detail.mappedBaseKey
+        && spec.modelId !== spec.placeholderId && !getCatalogModelSpec(spec.placeholderId)) {
+        detail = resolve(spec.modelId);
     }
-    const items: string[] = [
-        `${tBiHtml('In', '输入')} ${esc(formatUsdPerMillion(pricing.input))}`,
-        `${tBiHtml('Out', '输出')} ${esc(formatUsdPerMillion(pricing.output))}`,
-    ];
-    if (pricing.cacheRead > 0) {
-        items.push(`${tBiHtml('Cache', '缓存')} ${esc(formatUsdPerMillion(pricing.cacheRead))}`);
-    }
-    const isMapped = detail.provenance === 'mapped_base';
-    const badgeHtml = isMapped
-        ? ` <span class="spec-price-badge is-mapped" data-pricing-provenance="mapped_base"${buildPricingProvenanceTipAttrs(`models-spec-prov-${cardKey}`, 'mapped_base', detail.mappedBaseLabel)}>${tBiHtml('Est. via Base Model', '按底座估算')}</span>`
-        : detail.provenance === 'custom'
-            ? ` <span class="spec-price-badge is-custom" data-pricing-provenance="custom"${buildPricingProvenanceTipAttrs(`models-spec-prov-${cardKey}`, 'custom')}>${tBiHtml('Custom', '自定义')}</span>`
-            : '';
-    return `<div class="spec-price-row${isMapped ? ' is-mapped' : ''}" data-price-state="${isMapped ? 'mapped' : 'priced'}">
-        <span class="spec-price-label"${labelTip}>${tBiHtml('API reference', 'API 参考价')}</span>
-        <span class="spec-price-values">${items.join(' · ')}${badgeHtml}</span>
+    const mapped = detail.provenance === 'mapped_base';
+    const state = mapped ? 'mapped' : detail.pricing ? 'priced' : 'unpriced';
+    const badge = priceBadge(`models-spec-${detail.pricing ? 'prov' : 'unpriced'}-${cardKey}`, detail);
+    return `<div class="spec-price-row${state === 'priced' ? '' : ' is-' + state}" data-price-state="${state}" data-pricing-provenance="${detail.provenance}">
+        <span class="spec-price-label"${rateTip(`models-spec-pricelabel-${cardKey}`, detail)}>${tBiHtml('API reference', 'API 参考价')}</span>
+        ${detail.pricing ? `<span class="spec-price-values">${rateValues(detail.pricing)} ${badge}</span>` : badge}
     </div>`;
 }
 
@@ -639,14 +608,22 @@ export function isZeroDayUnknownModel(
     return !Object.prototype.hasOwnProperty.call(DEFAULT_CONTEXT_LIMITS, clean);
 }
 
+type ModelCardOptions = Pick<ModelsTabOptions, 'customPricing' | 'orchestratorPricingMode' | 'zeroDayModelIds' | 'privacyMasked'>;
+type PickerSpec = ModelSpec & Pick<ModelConfig, 'tagDescription'>;
+
 export function buildModelInfoGrid(
-    specs: ModelSpec[],
+    specs: PickerSpec[],
     kind: 'chat' | 'image' = 'chat',
-    options?: Pick<ModelsTabOptions, 'customPricing' | 'orchestratorPricingMode' | 'zeroDayModelIds'>,
+    options?: ModelCardOptions,
 ): string {
     const language = getLanguage();
-    const cards = specs.map((s, idx) => {
+    const cards = specs.map((raw, idx) => {
+        const s = options?.privacyMasked ? {
+            ...raw, displayName: maskAccountText(raw.displayName), apiProvider: maskAccountText(raw.apiProvider),
+            modelId: maskAccountText(raw.modelId), placeholderId: maskAccountText(raw.placeholderId),
+        } : raw;
         const name = localizePickerEffortLabel(s.placeholderId, s.displayName, language);
+        const note = s.tagDescription?.trim();
         const cardKey = `${kind}-${idx}-${slugKey(s.placeholderId || s.modelId)}`;
         const shortId = s.placeholderId.replace(/^MODEL_PLACEHOLDER_/, '');
         const isZeroDay = kind === 'chat' && isZeroDayUnknownModel(s.placeholderId, options?.zeroDayModelIds);
@@ -673,28 +650,24 @@ export function buildModelInfoGrid(
             `models-spec-compaction-${cardKey}`,
             'Effective Budget (Compaction Limit)',
             '自动压缩上限（有效预算）',
-            'Token threshold where Antigravity automatically summarizes older turns so context stays fast and within budget.',
-            '对话上下文达到该 Token 上限时，Antigravity 会自动压缩较早历史以保持速度与稳定。',
-            'Usually lower than Native Ceiling; Overview usage % uses this budget as its denominator.',
-            '通常低于原生窗口上限；总览页上下文占用百分比即以此预算为分母。',
+            'The app may summarize older messages near this guide. The current session may have a different setting.',
+            '接近参考线时，应用可能整理较早的消息。当前会话的设置可能不同。',
+            'Check Context to see which limit is used for the percentage.',
+            '在「上下文」中查看当前占比采用的上限。',
         );
         const checkpointTip = richTipAttrs(
             `models-spec-checkpoint-${cardKey}`,
             'Checkpoint Threshold',
             '检查点阈值',
-            'Token size threshold that triggers Antigravity to write an internal checkpoint snapshot for recovery and summarization.',
-            '触发 Antigravity 记录内部检查点快照的 Token 阈值，用于状态恢复与摘要。',
-            'Separate platform setting from Effective Budget — does not hard-cap your prompt directly.',
-            '独立于自动压缩上限的平台参数，不直接等同于对话截断上限。',
+            'The checkpointer uses this setting when processing history. It does not specify the context window or the next summary time.',
+            '检查点机制在处理历史消息时使用此参数。无法据此推断上下文容量或下次整理时间。',
         );
         const nativeTip = richTipAttrs(
             `models-spec-native-${cardKey}`,
             'Native Ceiling (Model Context)',
             '原生窗口上限',
-            'Physical maximum context window reported for the underlying model before any platform compaction rule.',
-            '底层模型标称的物理最大上下文窗口上限。',
-            'Antigravity normally auto-compacts earlier at the Effective Budget rather than filling to this ceiling.',
-            '实际对话通常在更早的「自动压缩上限」就会触发压缩，而非填满整个原生窗口。',
+            'The model catalog lists this context capacity. The app can summarize earlier.',
+            '这是模型目录列出的上下文总容量。应用可能提前整理历史消息。',
         );
         const maxOutTip = richTipAttrs(
             `models-spec-maxout-${cardKey}`,
@@ -702,8 +675,8 @@ export function buildModelInfoGrid(
             '最大输出',
             'Maximum tokens the model can generate in a single response turn.',
             '单次模型回复最多可生成的 Token 上限。',
-            'Includes internal thinking tokens when extended reasoning is active.',
-            '开启思考能力时，内部思考 Token 也计入此上限内。',
+            'A response can be shorter if the remaining context or request settings constrain it.',
+            '剩余上下文或请求设置可能会进一步限制实际回复长度。',
         );
         const modelIdTip = richTipAttrs(
             `models-spec-modelid-${cardKey}`,
@@ -711,14 +684,15 @@ export function buildModelInfoGrid(
             '目录模型 ID',
             `Full backend model identifier: ${s.modelId}`,
             `完整后端模型标识：${s.modelId}`,
-            'Matches the model key reported in Model Calls and Usage & Cost pricing tables.',
-            '与「模型调用」和「用量与费用」定价表中的模型标识一致。',
+            name === s.displayName ? 'Display names can change while the routing ID stays the same.' : `Picker label: ${s.displayName}`,
+            name === s.displayName ? '显示名称可以变更，路由标识仍可能保持不变。' : `选择器原名：${s.displayName}`,
         );
         return `
             <details class="spec-card" id="spec-${cardKey}" data-state-key="model-spec-${kind}-${esc(s.placeholderId || s.modelId)}" data-model-id="${esc(s.placeholderId)}"${isZeroDay ? ' data-zero-day="true"' : ''}>
                 <summary class="spec-header"><h3 class="spec-name">${esc(name)}</h3></summary>
                 <div class="spec-body">
                     ${zeroDayBadgeHtml}
+                    ${note ? `<p class="spec-picker-note">${tBiHtml('Picker note', '选择器说明')} · ${esc(options?.privacyMasked ? maskAccountText(note) : note)}</p>` : ''}
                     <p class="spec-provider"${providerRichTipAttrs(`models-spec-provider-${cardKey}`, s.apiProvider, Boolean(s.isImageGeneration))}>${providerLabelHtml(s.apiProvider)}</p>
                     <dl class="spec-metrics">
                         <div class="spec-metric spec-limit" data-metric="compression-limit"${compactionTip}>
@@ -743,7 +717,7 @@ export function buildModelInfoGrid(
                         </div>
                     </dl>
                     ${buildSpecPriceRowHtml(s, cardKey, options)}
-                    ${orchestrationDescription(s, cardKey)}
+                    ${orchestrationDescription(s, cardKey, options)}
                     <div class="spec-identity">
                         <code class="spec-model-id"${modelIdTip}>${esc(s.modelId)}</code>${extraId}
                     </div>
@@ -925,34 +899,29 @@ export function buildModelsTabContent(
             buildWeeklyQuotaPaceCard(options.weeklyRunways, options.quotaSummary));
     }
 
-    const roles = buildOrchestratorSettingsCard(options.orchestratorSettings, {
-        customPricing: options.customPricing,
-        orchestratorPricingMode: options.orchestratorPricingMode,
-    });
-    parts.push(buildDefaultModelCard(userInfo));
+    const roles = buildOrchestratorSettingsCard(options.orchestratorSettings, options);
+    parts.push(buildDefaultModelCard(userInfo, options.privacyMasked));
     if (roles) {
         parts.push(`<details id="modelRoles" class="usage-fold"><summary>${tBiHtml('Orchestrator, executor & rates', '编排、执行模型与费率')}</summary>${roles}</details>`);
     }
 
     // 3. Official Model Info Grid
     // 范围严格限定为 sortedConfigs 中展示在前台的界面模型
-    const specs: ModelSpec[] = [];
-    const allSpecs = getModelSpecs();
-    const specMap = new Map<string, ModelSpec>();
-    for (const spec of allSpecs) {
-        specMap.set(spec.placeholderId, spec);
-    }
-
+    const specs: PickerSpec[] = [];
     const shown = new Set<string>();
     for (const config of sortedConfigs) {
-        if (!config.model || shown.has(config.model)) { continue; }
-        shown.add(config.model);
-        const spec = specMap.get(config.model);
-        if (spec?.isImageGeneration) { continue; }
-        // A picker label establishes availability. It supplies no context or reasoning limits.
-        specs.push(spec ? { ...spec, displayName: config.label } : {
-            modelId: config.modelId || config.model, placeholderId: config.model,
-            displayName: config.label, apiProvider: '', maxTokens: 0, maxOutputTokens: 0,
+        const raw = config.model?.trim();
+        if (!raw) { continue; }
+        const spec = getCatalogModelSpec(raw);
+        const id = spec?.placeholderId || raw;
+        if (shown.has(id) || spec?.isImageGeneration || isImageGenerationModel(raw)) { continue; }
+        shown.add(id);
+        // Only picker entries establish availability. A label alone supplies no limits.
+        const displayName = config.label?.trim() || spec?.displayName || id;
+        const modelId = spec?.modelId || config.modelId || id;
+        const picker = { displayName, modelId, tagDescription: config.tagDescription };
+        specs.push(spec ? { ...spec, ...picker } : {
+            ...picker, placeholderId: id, apiProvider: '', maxTokens: 0, maxOutputTokens: 0,
             cpLimit: 0, cpThreshold: 0, thinkingBudget: 0, supportsThinking: false,
             thinkingCapabilityReported: false,
         });
@@ -1076,6 +1045,12 @@ export function getModelsTabStyles(): string {
         body[data-lang="both"] #slot-models .quota-dual-head { display:grid; justify-content:stretch; }
         #slot-models .quota-dual-pct { margin-left:auto; }
         #slot-models .model-quota-details li { grid-template-columns:1fr; }
+    }
+    #slot-models :is(.default-model-card,.orch-settings-card) { overflow-wrap:anywhere; }
+    #slot-models .spec-picker-note { margin-bottom:6px; font-size:13px; }
+    #slot-models .spec-price-label { max-width:100%; }
+    @media(max-width:620px) {
+        #slot-models .orch-role-list { grid-template-columns:minmax(0,1fr); }
     }
     #slot-models .spec-catalog-summary { min-height: var(--ed-control-height); padding-block: 0; }
     #slot-profile .profile-body-grid { gap: var(--ed-gap); }

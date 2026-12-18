@@ -8,9 +8,11 @@ import {
 } from './core/svg-print-patterns';
 import type { CurrencyInput } from './core/currency';
 import type { DisplayIdentity, DisplayPolicy } from './core/display-identity';
-import type { PublishedMonitorObservation } from './core/context-display';
-import { formatNumber, getCopyRegister, tBi, tRegHtml, type CopyRegister } from './i18n-core';
-import { esc, tBiHtml } from './webview-helpers';
+import { getCatalogModelSpec, getModelDisplayName, localizePickerEffortLabel } from './models';
+import { resolvePricingDetail, type ModelPricing, type OrchestratorPricingMode } from './pricing-store';
+import type { ContextLimitProvenance, PublishedMonitorObservation } from './core/context-display';
+import { formatNumber, getCopyRegister, getLanguage, tBi, tRegHtml, type CopyRegister } from './i18n-core';
+import { esc, richTipAttrs, tBiHtml } from './webview-helpers';
 import { contextPoints, displayCount, recentCache, renderHistory } from './webview-context-history';
 import type { RequestLedgerRow } from './webview-requests-tab';
 import { stableSession } from './webview-sessions-data';
@@ -417,9 +419,9 @@ export interface SimulatorCandidatePoint {
     readonly ratioOfCompaction: number;
     readonly thresholdTokens: number;
     readonly thresholdLabel: string;
-    readonly projectedCostUsd: number;
+    readonly projectedCostUsd: number | null;
     readonly projectedWaitSeconds: number;
-    readonly savingsPct: number;
+    readonly savingsPct: number | null;
     readonly isRecommended: boolean;
 }
 
@@ -437,7 +439,7 @@ export interface SpaceSavingSimulationResult {
     readonly maxThresholdTokens: number;
     readonly selectedTrimLevel: ToolOutputTrimLevel;
     readonly points: readonly SimulatorCandidatePoint[];
-    readonly recommendedPoint: SimulatorCandidatePoint;
+    readonly recommendedPoint: SimulatorCandidatePoint | null;
     readonly claudeTtlComparison: ClaudeCacheTtlComparison | null;
 }
 
@@ -448,9 +450,10 @@ export interface SpaceSavingSimulationInput {
     readonly sessionCallCount: number;
     readonly modelId?: string | null;
     readonly selectedTrimLevel?: ToolOutputTrimLevel;
-    /** Base input USD per 1M tokens (defaults to `2.0` for Gemini 4 Neon / `3.0` for Claude Sonnet). */
+    readonly customPricing?: Record<string, ModelPricing>;
+    readonly orchestratorPricingMode?: OrchestratorPricingMode;
+    /** Explicit simulation inputs otherwise come from the same rate as the model card. */
     readonly inputPricePer1MUsd?: number;
-    /** Cache read discount multiplier (defaults to `0.05` on Gemini 4 / `0.10` on Claude). */
     readonly cacheReadMultiplier?: number;
 }
 
@@ -460,25 +463,25 @@ export function isClaudeFamilyModel(modelId: string | null | undefined): boolean
     if (!modelId) {
         return false;
     }
-    const lower = modelId.toLowerCase();
+    const lower = (getCatalogModelSpec(modelId)?.modelId || modelId).toLowerCase();
     return lower.includes('claude') || lower.includes('sonnet') || lower.includes('opus') || lower.includes('haiku');
 }
 
 /**
  * Dynamically scales compaction candidate thresholds to `0.45..0.92 × compactionLimit`
- * (`230K..471K` on `512K` Gemini 4; `90K..184K` on `200K` Claude — `CC-44`) and evaluates
- * tool-output pruning (`Off / 32K / 16K / 8K / 4K`), exposing Claude `5m vs 1h` comparison
- * strictly when `isClaudeFamilyModel && sessionCallCount >= 50`.
+ * and evaluates tool-output pruning. Compare Claude cache writes only when both tariffs are known.
  */
 export function computeSpaceSavingSimulation(
     input: SpaceSavingSimulationInput,
 ): SpaceSavingSimulationResult {
-    const cap = Math.max(32_000, safeClampTokens(input.compactionLimitTokens) || 512_000);
-    const isClaude = isClaudeFamilyModel(input.modelId);
+    const cap = safeClampTokens(input.compactionLimitTokens);
     const trimLevel: ToolOutputTrimLevel = input.selectedTrimLevel ?? 8000;
-    const baseRatePer1M = input.inputPricePer1MUsd ?? (isClaude ? 3.0 : 2.0);
-    const cacheMult = input.cacheReadMultiplier ?? (isClaude ? 0.10 : 0.05);
-    const calls = Math.max(8, input.sessionCallCount || 24);
+    const { pricing } = resolvePricingDetail(input.modelId ?? '', input.customPricing,
+        { orchestratorPricingMode: input.orchestratorPricingMode });
+    const rate = input.inputPricePer1MUsd ?? pricing?.input;
+    const cacheRate = input.cacheReadMultiplier === undefined ? pricing?.cacheRead
+        : rate !== undefined ? rate * input.cacheReadMultiplier : undefined;
+    const calls = safeClampTokens(input.sessionCallCount);
     const toolTok = safeClampTokens(input.toolResultsTokens);
 
     const trimFactor =
@@ -493,15 +496,17 @@ export function computeSpaceSavingSimulation(
                   : 0.42;
     const trimmedToolSavings = Math.max(0, toolTok * (1 - trimFactor));
 
-    const rawPoints = SIMULATOR_RATIOS.map((ratio) => {
+    const rawPoints = (cap ? SIMULATOR_RATIOS : []).map((ratio) => {
         const thresholdTokens = Math.round(cap * ratio);
-        const effectiveAvgCtx = Math.max(16_000, thresholdTokens * 0.62 - trimmedToolSavings * 0.45);
+        const effectiveAvgCtx = Math.max(0, thresholdTokens * 0.62 - trimmedToolSavings * 0.45);
         // Compaction rebuilds prefix more often when ratio is too low (0.45), while very high ratios (0.92) carry heavy tail tokens
         const compactionRebuildCount = Math.max(1, (1.05 - ratio) * (calls / 9));
-        const warmTurnTokens = effectiveAvgCtx * calls * cacheMult;
+        const warmTurnTokens = effectiveAvgCtx * calls;
         const rebuildFreshTokens = compactionRebuildCount * thresholdTokens * 0.85;
-        const effectiveBilledTokens = warmTurnTokens + rebuildFreshTokens;
-        const projectedCostUsd = Number(((effectiveBilledTokens / 1_000_000) * baseRatePer1M).toFixed(4));
+        const projectedCostUsd = calls > 0 && rate !== undefined && Number.isFinite(rate) && rate >= 0
+            && cacheRate !== undefined && Number.isFinite(cacheRate) && cacheRate >= 0
+            ? Math.round((warmTurnTokens * cacheRate + rebuildFreshTokens * rate) * 10_000 / 1_000_000) / 10_000
+            : null;
         const projectedWaitSeconds = Number(
             (0.85 + (effectiveAvgCtx / 200_000) * 0.55 + compactionRebuildCount * 0.42).toFixed(2),
         );
@@ -514,26 +519,24 @@ export function computeSpaceSavingSimulation(
         };
     });
 
-    const baselineCost = Math.max(0.0001, rawPoints[rawPoints.length - 1].projectedCostUsd);
-    let minCostIdx = 0;
-    for (let i = 1; i < rawPoints.length; i += 1) {
-        if (rawPoints[i].projectedCostUsd < rawPoints[minCostIdx].projectedCostUsd) {
-            minCostIdx = i;
-        }
-    }
-
+    const baselineCost = rawPoints.at(-1)?.projectedCostUsd;
+    const minCost = Math.min(...rawPoints.map(point => point.projectedCostUsd ?? Infinity));
+    const minCostIdx = baselineCost ? rawPoints.findIndex(point => point.projectedCostUsd === minCost) : -1;
     const points: SimulatorCandidatePoint[] = rawPoints.map((pt, idx) => ({
         ...pt,
-        savingsPct: Math.round(((baselineCost - pt.projectedCostUsd) / baselineCost) * 100),
+        savingsPct: baselineCost && pt.projectedCostUsd !== null
+            ? Math.round(((baselineCost - pt.projectedCostUsd) / baselineCost) * 100) : null,
         isRecommended: idx === minCostIdx,
     }));
 
     let claudeTtlComparison: ClaudeCacheTtlComparison | null = null;
-    if (isClaude && input.sessionCallCount >= 50) {
-        const recCost = points[minCostIdx].projectedCostUsd;
-        const fiveMinCostUsd = Number((recCost * 1.18).toFixed(4));
-        const oneHourCostUsd = Number((recCost * 0.94).toFixed(4));
-        const deltaPct = Math.round(((fiveMinCostUsd - oneHourCostUsd) / Math.max(0.0001, fiveMinCostUsd)) * 100);
+    // Compare the same prefix write at both published tariffs. No assumed reuse after a pause.
+    if (isClaudeFamilyModel(input.modelId) && input.sessionCallCount >= 50 && minCostIdx >= 0
+        && pricing?.cacheWrite5m && pricing.cacheWrite1h) {
+        const prefix = Math.min(safeClampTokens(input.usedTokens), points[minCostIdx].thresholdTokens);
+        const fiveMinCostUsd = prefix * pricing.cacheWrite5m / 1_000_000;
+        const oneHourCostUsd = prefix * pricing.cacheWrite1h / 1_000_000;
+        const deltaPct = fiveMinCostUsd ? Math.round((fiveMinCostUsd - oneHourCostUsd) / fiveMinCostUsd * 100) : 0;
         claudeTtlComparison = {
             visible: true,
             fiveMinCostUsd,
@@ -545,11 +548,11 @@ export function computeSpaceSavingSimulation(
 
     return {
         activeCompactionLimit: cap,
-        minThresholdTokens: points[0].thresholdTokens,
-        maxThresholdTokens: points[points.length - 1].thresholdTokens,
+        minThresholdTokens: points[0]?.thresholdTokens ?? 0,
+        maxThresholdTokens: points.at(-1)?.thresholdTokens ?? 0,
         selectedTrimLevel: trimLevel,
         points,
-        recommendedPoint: points[minCostIdx],
+        recommendedPoint: points[minCostIdx] ?? null,
         claudeTtlComparison,
     };
 }
@@ -1003,6 +1006,17 @@ function readingLabel(input: ContextTabBuildInput): string {
     return tBi('Session reading', '会话读数');
 }
 
+function limitSource(source?: ContextLimitProvenance): string {
+    switch (source) {
+        case 'model_guess': return tBi('Model estimate', '模型估算');
+        case 'model_catalog': return tBi('Model catalog', '模型目录');
+        case 'ls_metadata': return tBi('Host metadata', '宿主元数据');
+        case 'planner_config': return tBi('Planner settings', '规划设置');
+        case 'explicit_override': return tBi('Manual override', '手动设置');
+        default: return '';
+    }
+}
+
 export function buildContextTabContent(input: ContextTabBuildInput): string {
     const reg = input.copyRegister ?? getCopyRegister();
     const obs = input.observation;
@@ -1027,8 +1041,21 @@ export function buildContextTabContent(input: ContextTabBuildInput): string {
     const provenance = basis === 'native' ? obs?.nativeLimitProvenance : obs?.compactionLimitProvenance;
     const estimate = provenance === 'model_guess' ? '≈ ' : '';
     const technical = reg === 'technical';
+    // A selected or assigned model can differ from the one supplying this measurement.
+    const measured = obs ? obs.measuredModel : input.modelId;
+    const spec = measured && !obs?.isZeroStepFresh ? getCatalogModelSpec(measured) : undefined;
+    const label = spec && getModelDisplayName(spec.placeholderId);
+    const name = spec && label && label !== spec.placeholderId && !label.includes('@')
+        ? localizePickerEffortLabel(spec.placeholderId, label, getLanguage()) : '';
+    const source = limitSource(provenance);
     const model = basis === 'native';
     const scale = model ? tBi('Capacity', '总容量') : dual ? tBi('Guide', '参考线') : tBi('Auto-summary guide', '自动整理参考线');
+    const limitTip = limit ? richTipAttrs({
+        key: 'context:limit', title: name || scale,
+        body: model ? tBi('Model capacity is the full context window. The app may summarize earlier.', '模型总容量是完整上下文窗口，应用可能提前整理。')
+            : tBi('This guide estimates when the app may summarize older messages.', '参考线用于估算应用何时可能整理较早的消息。'),
+        meta: [scale, estimate + formatNumber(limit), source].filter(Boolean).join(' · '), focusable: true,
+    }) : '';
     const capButton = (key: 'compaction' | 'native', label: string) =>
         `<button type="button" data-action="setOverviewSetting" data-setting-key="contextPctBasis" data-setting-value="${key}" aria-pressed="${basis === key}">${esc(label)}</button>`;
     const switcher = dual ? `<div class="cx-group" role="group" aria-label="${tBi('Compare against', '查看依据')}" data-setting-switch="contextPctBasis">
@@ -1053,10 +1080,11 @@ export function buildContextTabContent(input: ContextTabBuildInput): string {
             ${used !== null && limit ? `<div class="cx-track" aria-hidden="true"><i style="width:${Math.min(100, used / limit * 100)}%"></i></div>` : ''}
             <div class="cx-line"><span>${tBiHtml('Used', '已用')} <b>${displayCount(used)}${used !== null && limit ? ' · ' + esc(percent(used, limit)) : ''}</b>
             ${used !== null ? `<small>${esc(readingLabel(input))}</small>` : ''}</span>
-            <span>${limit ? `${esc(scale)} <b>${estimate}${formatNumber(limit)}</b>` : tBiHtml('Limit unknown', '上限未知')}</span></div></div>
+            <span${limitTip}>${limit ? `${esc(scale)} <b>${estimate}${formatNumber(limit)}</b>` : tBiHtml('Limit unknown', '上限未知')}</span></div></div>
         </div>
         <div class="cx-note">${message}${esc(note)}</div>
         <details id="ctxBasisHelp"><summary id="ctxBasisInfo">${tBiHtml('How it works', '计算说明')}</summary>
+        ${name || source ? `<div>${esc([name, scale, source].filter(Boolean).join(' · '))}</div>` : ''}
         ${tBiHtml('Tokens are units of content. Space left = limit − usage, down to zero. Switching limits only changes the comparison. Shares use the sum of categories.',
             '词元与字数不一一对应。余量为上限减已用量，最低为零。切换只改变余量和占用比例。构成按分类合计计算。')}
         ${dual ? `<div>${tBiHtml('Auto-summary guide', '自动整理参考线')} ${obs?.compactionLimitProvenance === 'model_guess' ? '≈ ' : ''}${formatNumber(compact)}

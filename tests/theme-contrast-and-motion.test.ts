@@ -586,7 +586,7 @@ describe('SANROKstudio 8-State + D08 HC Design System, D09 12 SVG Patterns & Fou
             usedTokens: 120_000,
             toolResultsTokens: 50_000,
             sessionCallCount: 55,
-            modelId: 'claude-4-5-sonnet',
+            modelId: 'claude-sonnet-5-5', // Both cache-write tariffs are available.
         });
         expect(simClaudeLong.minThresholdTokens).toBe(90_000);
         expect(simClaudeLong.maxThresholdTokens).toBe(184_000);

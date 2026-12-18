@@ -302,11 +302,13 @@ export function normalizeStepsByModelRecord(stepsByModel: Record<string, number>
     return normalized;
 }
 
+const STEP_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/;
+
 export function validatedNativeFingerprint(event: StepEvent): string | undefined {
     if (!event.stepFingerprint) { return undefined; }
     if (event.source !== 'step') { return undefined; }
     const id = identifier(event.cascadeId);
-    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(event.timestamp) || !Number.isFinite(Date.parse(event.timestamp))) { return projectionFailure(); }
+    if (!STEP_TIMESTAMP.test(event.timestamp) || !Number.isFinite(Date.parse(event.timestamp))) { return projectionFailure(); }
     const matches = Object.entries(STEP_CATEGORIES).some(([type, classification]) =>
         (classification.category !== 'system' || type === 'CORTEX_STEP_TYPE_NOTIFY_USER') && classification.icon === event.icon
         && (type === 'CORTEX_STEP_TYPE_NOTIFY_USER' ? 'reasoning' : classification.category) === event.category
@@ -318,6 +320,39 @@ export function validatedNativeFingerprint(event: StepEvent): string | undefined
 
 const stepNumbers = 'durationMs estimatedCount stepIndex gmInputTokens gmOutputTokens gmThinkingTokens thinkingTokens gmResponseTokens gmCacheReadTokens gmCacheCreationTokens gmCredits gmTTFT gmStreamingDuration gmRetries gmLatestStableMessageIndex gmStartStepIndex gmContextTokensUsed'.split(' ');
 const stepStrings = 'timestamp icon category model cascadeId source modelBasis toolName gmModel gmModelAccuracy gmPromptSource gmExecutionId errorCode'.split(' ');
+const errorMarkerFields = new Set([
+    'timestamp', 'icon', 'category', 'model', 'detail', 'durationMs', 'stepIndex', 'cascadeId', 'source', 'modelBasis',
+    'activityPreDigest', 'activityId', 'activityProof',
+]);
+
+// The v1 tracker emitted a constant marker with no native fingerprint. Its literal
+// label participates in replay, so only this exact shape may retain a detail.
+function projectErrorMarker(event: StepEvent, raw: ProjectionRecord, safe: ProjectionRecord, key?: Buffer): ProjectionRecord {
+    const error = STEP_CATEGORIES.CORTEX_STEP_TYPE_ERROR_MESSAGE;
+    if (event.stepFingerprint !== undefined || event.category !== error.category || event.icon !== error.icon
+        || event.detail !== error.label || event.durationMs !== 0 || event.modelBasis !== 'step'
+        || !event.model || !event.cascadeId || !STEP_TIMESTAMP.test(event.timestamp)
+        || event.stepIndex === undefined || !Number.isSafeInteger(event.stepIndex) || event.stepIndex < 0
+        || Object.keys(raw).some(name => !errorMarkerFields.has(name) && raw[name] !== undefined)) {
+        return projectionFailure();
+    }
+    safe.detail = error.label;
+    // This marker has no scrubbed text. We can recompute its complete identity
+    // instead of signing an arbitrary supplied digest or trusting a native alias.
+    if (raw.activityId !== undefined || raw.activityProof !== undefined) {
+        if (typeof raw.activityId !== 'string' || !/^v2:[a-f0-9]{64}$/.test(raw.activityId)
+            || typeof raw.activityProof !== 'string' || !/^[a-f0-9]{64}$/.test(raw.activityProof)
+            || raw.activityPreDigest !== undefined) { return projectionFailure(); }
+        if (!key) { return { activityId: raw.activityId, activityProof: raw.activityProof }; }
+        const expected = activityIdentity(safe, safe, key);
+        if (expected.activityId !== raw.activityId || expected.activityProof !== raw.activityProof) { return projectionFailure(); }
+        return expected;
+    }
+    if (raw.activityPreDigest !== undefined && raw.activityPreDigest !== activityIdentity(safe, safe).activityPreDigest) {
+        return projectionFailure();
+    }
+    return activityIdentity(safe, safe, key);
+}
 
 export function projectStepEvent(event: StepEvent, key?: Buffer): StepEvent {
     const raw = event as unknown as ProjectionRecord;
@@ -352,11 +387,12 @@ export function projectStepEvent(event: StepEvent, key?: Buffer): StepEvent {
         }
     }
     const native = validatedNativeFingerprint(event);
-    if (event.source === 'step' && !native) { return projectionFailure(); }
     if (native) { safe.stepFingerprint = native; }
-    if ((!event.source || event.source === 'estimated' || event.stepIndex === undefined && !native)
+    const errorMarker = event.source === 'step' && !native;
+    const identity = errorMarker ? projectErrorMarker(event, raw, safe, key) : activityIdentity(raw, safe, key);
+    if ((errorMarker || !event.source || event.source === 'estimated' || event.stepIndex === undefined && !native)
         && buildLegacyStepEventIdentity(event) !== buildLegacyStepEventIdentity(safe as unknown as StepEvent)) { return projectionFailure(); }
-    const result = Object.assign(safe, activityIdentity(raw, safe, key));
+    const result = Object.assign(safe, identity);
     for (const [name, value] of Object.entries(raw)) {
         if ((typeof value === 'number' || typeof value === 'boolean') && result[name] !== value) { return projectionFailure(); }
     }

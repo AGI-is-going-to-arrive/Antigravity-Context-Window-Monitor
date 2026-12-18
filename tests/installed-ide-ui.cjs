@@ -13,6 +13,50 @@ const { setTimeout: delay } = require('node:timers/promises');
 const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const real = fs.realpathSync.native;
 
+// Exercise #100 with the original, unsigned v1 marker in a disposable profile.
+// Only the outer test process imports these readers. The IDE loads the VSIX.
+async function seedLegacyHistory(root, dir, statePath) {
+    const readers = path.join(dir, 'readers');
+    await require('esbuild').build({
+        entryPoints: {
+            state: path.join(root, 'src/durable-state.ts'),
+            activity: path.join(root, 'tests/fixtures/released-activity.ts'),
+        },
+        platform: 'node', bundle: true, format: 'cjs', outdir: readers, external: ['vscode'],
+    });
+    const { releasedState } = require(path.join(readers, 'activity.js'));
+    const { DurableState } = require(path.join(readers, 'state.js'));
+    const saved = releasedState('1.18.5');
+    const [marker] = saved.summary.recentSteps;
+    saved.archives = [{
+        startTime: saved.summary.sessionStartTime, endTime: marker.timestamp,
+        summary: saved.summary, recentSteps: [marker],
+    }];
+    const today = new Date();
+    const lastArchivalDateKey = [today.getFullYear(), today.getMonth() + 1, today.getDate()]
+        .map(value => String(value).padStart(2, '0')).join('-');
+    fs.writeFileSync(statePath, JSON.stringify({
+        version: 1, workspaces: {},
+        global: { legacyMigrationDone: true, lastArchivalDateKey, activityTrackerState: saved },
+    }), { flag: 'wx', mode: 0o600 });
+    return () => {
+        assert.ok(fs.existsSync(path.join(path.dirname(statePath), 'telemetry-v2/manifest.json')),
+            'The installed extension did not migrate the fixture');
+        const state = new DurableState(statePath);
+        try {
+            const history = state.globalBucket().get('activityTrackerState', null);
+            const matches = event => event.detail === 'error' && event.timestamp === marker.timestamp
+                && event.source === 'step' && event.icon === marker.icon && event.stepFingerprint === undefined;
+            assert.ok(history?.summary.recentSteps.some(matches), 'Current error marker lost');
+            assert.equal(history.summary.totalCheckpoints, 1, 'Checkpoint lost or duplicated');
+            assert.equal(history.summary.totalInputTokens, 75, 'Input tokens changed during migration');
+            assert.equal(history.summary.totalOutputTokens, 5, 'Output tokens changed during migration');
+            assert.ok(history.archives.some(a => a.recentSteps.some(matches) && a.summary.recentSteps.some(matches)),
+                'Archived error marker lost');
+        } finally { state.dispose(); }
+    };
+}
+
 async function waitUntil(check, message, timeout) {
     const deadline = Date.now() + timeout;
     while (!check()) {
@@ -28,6 +72,7 @@ exports.run = async function run() {
     const report = path.join(profile, 'result.json');
     const expected = JSON.parse(fs.readFileSync(path.join(profile, 'expected.json'), 'utf8'));
     try {
+        assert.match(vscode.env.appName, /^Antigravity IDE\b/i, 'Unexpected editor in native test');
         assert.equal(real(os.homedir()), real(path.join(profile, 'home')), 'Unexpected monitor data directory');
         assert.equal(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH, path.join(profile, 'home/state-v1.json'));
         assert.equal(process.env.ANTIGRAVITY_CLI_DATA_DIR, path.join(profile, 'home/cli'));
@@ -68,10 +113,12 @@ exports.run = async function run() {
 async function main() {
     if (process.argv.includes('--help')) {
         console.log('npm run test:ide opens a temporary Antigravity IDE test window for the verified local VSIX.');
+        console.log('Add -- --legacy-error to verify migration of current and archived v1 error markers.');
         console.log('Set ACM_IDE_CLI to the IDE executable on Windows or to a custom CLI path on macOS/Linux.');
         return;
     }
-    assert.equal(process.argv.length, 2, 'Unexpected option. Use --help for the current native smoke test.');
+    const legacy = process.argv[2] === '--legacy-error';
+    assert.equal(process.argv.length, legacy ? 3 : 2, 'Unexpected option. Use --help for the current native smoke test.');
     const cli = process.env.ACM_IDE_CLI || 'antigravity-ide';
     if (process.platform === 'win32') {
         assert.ok(path.isAbsolute(cli) && /\.exe$/i.test(cli), 'Set ACM_IDE_CLI to the Antigravity IDE executable');
@@ -89,7 +136,6 @@ async function main() {
     const home = path.join(dir, 'home');
     const data = path.join(dir, 'profile');
     const extensions = path.join(dir, 'extensions');
-    const location = path.join(extensions, id.toLowerCase() + '-' + pkg.version);
     const runner = path.join(dir, 'runner.cjs');
     const report = path.join(dir, 'result.json');
     // Do not inherit a real state path, CLI database, IPC hook or client credentials.
@@ -102,6 +148,8 @@ async function main() {
         XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, XDG_STATE_HOME: home, XDG_DATA_HOME: home,
         ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: path.join(home, 'state-v1.json'),
         ANTIGRAVITY_CLI_DATA_DIR: path.join(home, 'cli'),
+        // Suppress only the monitor's automatic GitHub and agy usage requests in this test host.
+        VITEST: '1',
     };
     const base = ['--user-data-dir', data, '--extensions-dir', extensions];
     // Avoid cmd.exe quoting and shell expansion when invoking the Windows CLI.
@@ -109,7 +157,14 @@ async function main() {
         base.unshift(path.join(path.dirname(cli), 'resources/app/out/cli.js'));
         env.ELECTRON_RUN_AS_NODE = '1';
     }
-    const invoke = (...args) => execFileSync(cli, [...base, ...args], { cwd: dir, env, encoding: 'utf8' });
+    const invoke = (...args) => {
+        try {
+            execFileSync(cli, [...base, ...args], { cwd: dir, env, stdio: 'pipe', encoding: 'utf8' });
+        } catch (error) {
+            const stage = started ? 'test host' : 'VSIX installation';
+            throw new Error(`IDE ${stage} failed (${error.status ?? error.code ?? 'unknown exit'})`);
+        }
+    };
     let started = false;
     try {
         for (const folder of [env.APPDATA, env.LOCALAPPDATA, extensions, path.join(data, 'User')]) {
@@ -118,29 +173,45 @@ async function main() {
         fs.writeFileSync(path.join(data, 'User/settings.json'), JSON.stringify({
             'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'workbench.startupEditor': 'none',
             'extensions.autoCheckUpdates': false, 'extensions.autoUpdate': false, 'window.restoreWindows': 'none',
+            'antigravityContextMonitor.autoCheckUpdates': false,
         }));
         fs.copyFileSync(__filename, runner);
+        invoke('--install-extension', archive);
+        // Some hosts append "-universal" even for a platform-independent VSIX.
+        const prefix = id.toLowerCase() + '-' + pkg.version;
+        const installs = fs.readdirSync(extensions, { withFileTypes: true }).filter(entry =>
+            entry.isDirectory() && [prefix, prefix + '-universal'].includes(entry.name.toLowerCase()));
+        assert.equal(installs.length, 1, 'Expected one verified installation in the temporary profile');
+        const location = path.join(extensions, installs[0].name);
+        assert.equal(path.dirname(real(location)), real(extensions), 'Installation is outside the temporary profile');
+        assert.equal(digest(path.join(location, 'dist-stage/ide/extension.js')), hash, 'Installed bundle mismatch');
         fs.writeFileSync(path.join(dir, 'expected.json'), JSON.stringify({
             id, location, version: pkg.version, hash, commands: pkg.contributes.commands.map(c => c.command),
         }));
-        invoke('--install-extension', archive);
-        assert.equal(digest(path.join(location, 'dist-stage/ide/extension.js')), hash, 'Installed bundle mismatch');
+        const verifyHistory = legacy
+            ? await seedLegacyHistory(root, dir, env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH)
+            : null;
         started = true;
         invoke('--extensionDevelopmentPath=' + location, '--extensionTestsPath=' + runner,
             '--new-window', '--skip-welcome', '--skip-release-notes', '--disable-updates', '--wait');
         await waitUntil(() => fs.existsSync(report), 'No result from the extension test host', 60000);
         const result = JSON.parse(fs.readFileSync(report, 'utf8'));
         assert.equal(result.passed, true, result.message);
-        console.log(JSON.stringify(result));
+        if (verifyHistory) { verifyHistory(); }
+        console.log(JSON.stringify({ ...result, ...(legacy ? { legacyHistoryPreserved: true } : {}) }));
     } finally {
         if (!started || fs.existsSync(report)) {
             fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
         } else {
-            console.error('Test profile retained because the host may still be running:', dir);
+            console.error('Test profile retained because the host may still be running.', process.env.CI ? '' : dir);
         }
     }
 }
 
 if (require.main === module) {
-    main().catch(error => { console.error(error.message); process.exitCode = 1; });
+    main().catch(error => {
+        const safe = /^IDE (?:test host|VSIX installation) failed \([\w -]+\)$/.test(error.message);
+        console.error(!process.env.CI || safe ? error.message : 'Isolated IDE verification failed.');
+        process.exitCode = 1;
+    });
 }

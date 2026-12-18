@@ -36,7 +36,8 @@ import {
     type SidecarSubject,
     type SnapshotDimensions,
 } from './sidecar-types';
-import { ActivityTracker, type ActivitySummary, type ActivityTrackerState, type StepEvent } from '../activity-tracker';
+import { ActivityTracker, type ActivitySummary, type StepEvent } from '../activity-tracker';
+import { loadActivityHistory } from '../activity/persistence';
 import type { AccountSnapshot, ResetPool } from '../webview-account-popover';
 import { quotaGroupAt } from '../webview-profile-tab';
 import { quotaHealth } from '../client/browser/cdp-overlay-types';
@@ -252,8 +253,10 @@ import {
     type ModelDNAStoreState,
     type PersistedModelDNA,
 } from '../model-dna-store';
+import { ModelCatalogRefresh } from '../core/model-catalog-refresh';
 import {
     applyModelCatalogSync,
+    clearLiveModelSyncProvenance,
     getModelSpecs,
     guessContextLimitSpec,
     resolveModelId,
@@ -797,7 +800,6 @@ const IDLE_STATUS_REFRESH_MIN_MS = 180_000;
 const MANUAL_UI_STATUS_DEBOUNCE_MS = 10_000;
 const CONSUMER_PRESENCE_LEASE_MS = 60_000;
 const LS_REVALIDATION_INTERVAL = 6;
-const MAX_CHECKPOINTER_SYNC_ATTEMPTS = 5;
 const MAX_AUX_METADATA_FAILURES = 3;
 const RESET_TIME_TURNOVER_MIN_JUMP_MS = 10 * 60 * 1000;
 const HOST_CONVERSATION_STALE_MS = 20_000;
@@ -1589,8 +1591,14 @@ export function createSidecarRuntimeProvider(
     const quotaTracker = new QuotaTracker(globalState, globalState);
     quotaTracker.setEnabled(true);
 
-    const savedActivity = globalState.get<ActivityTrackerState | undefined>('activityTrackerState', undefined);
-    let activityTracker = savedActivity ? ActivityTracker.restore(savedActivity) : new ActivityTracker();
+    const { tracker: initialActivity, writer: activityWriter } = loadActivityHistory(globalState);
+    let activityTracker = initialActivity;
+    if (!activityWriter) {
+        log('[sidecar-runtime] Activity history failed verification. Activity writes are paused for this session. Back up the monitor data before recovery.');
+    }
+    function persistActivityTracker(): void {
+        void activityWriter?.save(durableState, activityTracker, log);
+    }
     let fetchingActivity: ActivityTracker | undefined;
     async function processTrackedActivity(...args: Parameters<ActivityTracker['processTrajectories']>) {
         const tracker = fetchingActivity = activityTracker;
@@ -1918,8 +1926,7 @@ export function createSidecarRuntimeProvider(
     let statusPollCount = 0;
     let lsRevalidationCounter = 0;
     let lastActivityPersistTime = 0;
-    let hasSyncedCheckpointer = false;
-    let checkpointerSyncAttempts = 0;
+    const catalogRefresh = new ModelCatalogRefresh();
     let auxMetadataConsecutiveFailures = 0;
     let modelMetadataGeneration = 0;
     let userInfoVerifiedGeneration = -1;
@@ -2391,7 +2398,7 @@ export function createSidecarRuntimeProvider(
                                 ), workspace.signal);
                             if (!workspace.current(preEpoch)) { return; }
                             if (gmSummary) {
-                                lastGMSummary = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary() || gmSummary);
+                                lastGMSummary = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary('readonly') || gmSummary);
                             }
                             const { entries: preEntries, revertedCascadeIds } = gmTracker.getNewCallsSinceLastRecord();
                             for (const cid of revertedCascadeIds) {
@@ -2424,7 +2431,7 @@ export function createSidecarRuntimeProvider(
                     void globalState.update('modelDNAState', serializeModelDNAState(persistedModelDNA));
                 }
                 void globalState.update('lastArchivalDateKey', lastArchivalDateKey);
-                void globalState.update('activityTrackerState', activityTracker.serialize());
+                persistActivityTracker();
                 void globalState.update('gmTrackerState', gmTracker.serialize());
                 void globalState.update('dailyLedgerState', dailyLedger.serialize());
                 void globalState.update('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary) : null);
@@ -2629,7 +2636,7 @@ export function createSidecarRuntimeProvider(
     }
 
     function getActiveUiGmSummary(): GMSummary | null {
-        return deps.fetchGM ? lastGMSummary : gmTracker.getUiSummary();
+        return deps.fetchGM ? lastGMSummary : gmTracker.getUiSummary('readonly');
     }
 
     function evaluateActivePromptCacheTtl(
@@ -3467,8 +3474,8 @@ export function createSidecarRuntimeProvider(
         lastUnverifiedCliAtMs = 0;
         resetImageWorkflowCache();
         setAvailableImageModelIds([]);
-        hasSyncedCheckpointer = false;
-        checkpointerSyncAttempts = 0;
+        catalogRefresh.reset();
+        clearLiveModelSyncProvenance();
         auxMetadataConsecutiveFailures = 0;
         cachedOrchestratorSettings = null;
         cachedQuotaSummary = null;
@@ -3777,7 +3784,7 @@ export function createSidecarRuntimeProvider(
     }
 
     function persistQuotaSettlement(withLedger = true): void {
-        lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+        lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
         void globalState.update('gmTrackerState', gmTracker.serialize());
         if (withLedger) { void globalState.update('dailyLedgerState', dailyLedger.serialize()); }
         void globalState.update('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary) : null);
@@ -3996,15 +4003,18 @@ export function createSidecarRuntimeProvider(
             userInfoVerifiedGeneration = -1;
             return false;
         }
-        updateModelDisplayNames(fullStatus.configs, { authoritative: true });
         cachedModelConfigs = fullStatus.configs;
-        if (fullStatus.userInfo) {
-            const cleanUserInfo: UserStatusInfo = { ...fullStatus.userInfo };
+        const cleanUserInfo = fullStatus.userInfo ? { ...fullStatus.userInfo } : null;
+        if (cleanUserInfo) {
             delete cleanUserInfo._rawResponse;
             cachedUserInfo = cleanUserInfo;
-            if (verifiedEmail) {
-                handleAccountSwitchIfNeeded(verifiedEmail);
-            }
+        }
+        if (verifiedEmail) {
+            handleAccountSwitchIfNeeded(verifiedEmail);
+        }
+        catalogRefresh.observe(fullStatus.configs);
+        updateModelDisplayNames(fullStatus.configs, { authoritative: true });
+        if (cleanUserInfo) {
             void globalState.update('cachedModelConfigs', cachedQuotaConfigs(cachedModelConfigs));
             void globalState.update('cachedPlanName', cleanUserInfo.planName);
             void globalState.update('cachedTierName', cleanUserInfo.userTierName);
@@ -4071,22 +4081,14 @@ export function createSidecarRuntimeProvider(
 
     async function syncCheckpointerLimitsOnce(ls: LSInfo, generation: number): Promise<void> {
         const workspace = captureWorkspace(), epoch = backendEpoch;
-        if (hasSyncedCheckpointer || checkpointerSyncAttempts >= MAX_CHECKPOINTER_SYNC_ATTEMPTS) {
-            return;
-        }
-        checkpointerSyncAttempts++;
-        try {
+        await catalogRefresh.sync(async current => {
             const resp = await deps.fetchAvailableModels(ls, workspace.signal);
-            if (!resp || generation !== modelMetadataGeneration || !workspace.current(epoch)) { return; }
+            if (!resp || !current() || generation !== modelMetadataGeneration || !workspace.current(epoch)) { return false; }
             const parsed = applyModelCatalogSync(resp, {
                 isInLivePicker: (resolvedId) => cachedModelConfigs.some(cfg => cfg.model === resolvedId),
             });
-            if (parsed.hasEffectiveUpdates) {
-                hasSyncedCheckpointer = true;
-            }
-        } catch {
-            // Optional checkpointer sync degrades cleanly to built-in limits
-        }
+            return parsed.hasEffectiveUpdates;
+        });
     }
 
     async function refreshAuxiliaryMetadata(ls: LSInfo, generation: number): Promise<void> {
@@ -5274,11 +5276,13 @@ export function createSidecarRuntimeProvider(
                             );
                         if (!current()) { return; }
                         if (gmSummary) {
-                            const detailed = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary() || gmSummary);
+                            const detailed = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary('readonly') || gmSummary);
                             lastGMSummary = detailed;
                             if (binding) {
-                                const histories = deps.fetchGM ? gmSummary.conversations : gmTracker.getAllConversationData();
-                                binding.store.recordGMConversations(histories.filter(item => workspaceIds.has(item.cascadeId)), binding.scope);
+                                const histories = deps.fetchGM
+                                    ? gmSummary.conversations.filter(item => workspaceIds.has(item.cascadeId))
+                                    : gmTracker.getAllConversationData('readonly', workspaceIds);
+                                binding.store.recordGMConversations(histories, binding.scope);
                             }
                             const mergedDNA = mergeModelDNAState(persistedModelDNA, detailed);
                             if (mergedDNA.changed) {
@@ -5385,7 +5389,7 @@ export function createSidecarRuntimeProvider(
                     }
 
                     if (activityChanged || (!hasPersistedInitialGm && pendingActivityGmPersist) || (pendingActivityGmPersist && (lastActivityPersistTime === 0 || nowMs - lastActivityPersistTime > 30_000))) {
-                        void globalState.update('activityTrackerState', activityTracker.serialize());
+                        persistActivityTracker();
                         void globalState.update('gmTrackerState', gmTracker.serialize());
                         lastActivityPersistTime = nowMs;
                         pendingActivityGmPersist = false;
@@ -5756,7 +5760,7 @@ export function createSidecarRuntimeProvider(
             workspaceUris: windowRoots(winId), knownSubagentIds: getEffectiveKnownSubagentIds(), lang,
         });
         const uiGmSummary = getActiveUiGmSummary();
-        const uiGmFullSummary = deps.fetchGM ? uiGmSummary : (gmTracker.getUiFullSummary() || uiGmSummary);
+        const uiGmFullSummary = deps.fetchGM ? uiGmSummary : (gmTracker.getUiFullSummary('readonly') || uiGmSummary);
         const isPendingOrEmptyNewChat = Boolean(
             resolution.hostPending || (usage && usage.stepCount === 0 && !usage.lastModelUsage),
         );
@@ -8519,9 +8523,10 @@ export function createSidecarRuntimeProvider(
         scheduledPollDelayMs = 0;
         abortController.abort();
         workspaceController.abort();
+        // A prior activity serialization can fail independently of the GM save.
+        persistActivityTracker();
         if (pendingActivityGmPersist) {
             try {
-                void globalState.update('activityTrackerState', activityTracker.serialize());
                 void globalState.update('gmTrackerState', gmTracker.serialize());
                 if (lastGMSummary) { void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary)); }
             } catch { /* ignore partial fixtures */ }

@@ -8,6 +8,8 @@
  * compaction/native context-limit provenance identically.
  */
 
+import { isSafeModelKey, parseModelEffort, THINKING_LEVELS } from './model-effort';
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export type ModelFamilyKind = 'gemini' | 'claude' | 'openai' | 'image' | 'unknown';
@@ -80,6 +82,8 @@ export interface NormalizedCatalogModelEntry {
 
 export interface ExistingModelSpecLike {
     placeholderId?: string;
+    modelId?: string;
+    apiProvider?: string;
     isImageGeneration?: boolean;
     cpLimit?: number;
     cpThreshold?: number;
@@ -94,15 +98,21 @@ export interface ModelCatalogSyncOptions {
     getExistingSpec?: (resolvedId: string) => ExistingModelSpecLike | undefined;
     /** Return true if `resolvedId` is present in the live user model picker configs. */
     isInLivePicker?: (resolvedId: string) => boolean;
+    /** Exact SKU from the accepted picker, independent of its display label. */
+    getPickerSku?: (resolvedId: string) => string | undefined;
+    /** Immutable reference for a known SKU, independent of live overrides. */
+    getBuiltinSpec?: (sku: string) => ExistingModelSpecLike | undefined;
 }
 
 export interface ModelCatalogSyncResult {
     entries: NormalizedCatalogModelEntry[];
+    /** Reported platform IDs whose rows could not be verified this round. */
+    rejectedIds?: string[];
     contextLimitOverrides: Record<string, number>;
     imageModelIds: string[];
     hasImageModelList: boolean;
     imageMetadataSynced: boolean;
-    /** True when at least one context limit override or complete image metadata sync succeeded. */
+    /** A checkpointer override or a complete native catalog entry was accepted. */
     hasEffectiveUpdates: boolean;
     diagnostics: string[];
 }
@@ -149,7 +159,8 @@ export interface ResolvedModelLimitsWithProvenance {
 export function isPlatformModelId(value: unknown): value is string {
     if (typeof value !== 'string') { return false; }
     const clean = value.trim();
-    return /^MODEL_[A-Z0-9_]+$/.test(clean) && !clean.includes('UNSPECIFIED');
+    return /^MODEL_[A-Z0-9_]+$/.test(clean) && !clean.includes('UNSPECIFIED')
+        && (!clean.startsWith('MODEL_PLACEHOLDER_') || /^MODEL_PLACEHOLDER_M\d+$/.test(clean));
 }
 
 export function isUnspecifiedModelId(value: unknown): boolean {
@@ -232,6 +243,7 @@ const BRAND_TOKEN_MAP: Readonly<Record<string, string>> = Object.freeze({
     banana: 'Banana',
     neon: 'Neon',
     hydrogen: 'Hydrogen',
+    helium: 'Helium',
     carbon: 'Carbon',
     argon: 'Argon',
     imagen: 'Imagen',
@@ -275,26 +287,13 @@ export function inferZeroDayModelFamily(
     const idLower = (modelId || '').trim().toLowerCase();
     const providerUpper = normalizeApiProvider(apiProvider).toUpperCase();
 
-    if (
-        idLower.includes('imagen')
-        || idLower.includes('image-gen')
-        || idLower.includes('nano-banana')
-        || /(?:^|[-_])image(?:$|[-_])/.test(idLower)
-    ) {
-        return 'image';
-    }
-    if (idLower.includes('claude') || idLower.includes('opus') || idLower.includes('sonnet') || idLower.includes('haiku')) {
-        return 'claude';
-    }
-    if (idLower.includes('gemini')) {
-        return 'gemini';
-    }
-    if (idLower.includes('gpt') || idLower.includes('openai')) {
-        return 'openai';
-    }
-    if (providerUpper.includes('ANTHROPIC')) { return 'claude'; }
-    if (providerUpper.includes('GEMINI') || providerUpper.includes('GOOGLE')) { return 'gemini'; }
-    if (providerUpper.includes('OPENAI')) { return 'openai'; }
+    if (/(?:^|[-_])(?:imagen|image|nano[-_]banana)(?:$|[-_])/.test(idLower)) { return 'image'; }
+    if (/^ANTHROPIC(?:_VERTEX)?$/.test(providerUpper)) { return 'claude'; }
+    if (/^(?:GOOGLE(?:_GEMINI)?|GEMINI)$/.test(providerUpper)) { return 'gemini'; }
+    if (/^OPENAI(?:_VERTEX)?$/.test(providerUpper)) { return 'openai'; }
+    if (/^(?:claude|opus|sonnet|haiku)(?:$|[-_ ])/.test(idLower)) { return 'claude'; }
+    if (/^gemini(?:$|[-_ ])/.test(idLower)) { return 'gemini'; }
+    if (/^(?:gpt|openai)(?:$|[-_ ])/.test(idLower)) { return 'openai'; }
     return 'unknown';
 }
 
@@ -378,7 +377,9 @@ export function normalizeZeroDayModelDisplayName(
 // ─── Live `GetAvailableModels` Catalog Sync Parser ───────────────────────────
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) { return false; }
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
 }
 
 /**
@@ -422,25 +423,30 @@ export function parseAvailableModelsSyncPayload(
         };
     }
 
-    const entries: NormalizedCatalogModelEntry[] = [];
+    const byId = new Map<string, NormalizedCatalogModelEntry | null>();
+    const rejected = new Set<string>();
     const contextLimitOverrides: Record<string, number> = {};
     const diagnostics: string[] = [];
     let imageMetadataSynced = false;
 
     for (const [catalogId, rawEntry] of Object.entries(rawModels)) {
-        if (!isPlainRecord(rawEntry)) { continue; }
+        if (!isPlainRecord(rawEntry) || !isSafeModelKey(catalogId.trim()) || catalogId !== catalogId.trim()) { continue; }
         const c = rawEntry as RawAvailableModelMetadata;
 
         const modelVal = typeof c.model === 'string' ? c.model.trim() : '';
-        const modelIdVal = (typeof c.modelId === 'string' && c.modelId.trim())
-            || (typeof c.model_id === 'string' && c.model_id.trim())
-            || catalogId.trim();
+        if (isPlatformModelId(modelVal)) { rejected.add(modelVal); }
+        const camelId = typeof c.modelId === 'string' ? c.modelId.trim() : '';
+        const snakeId = typeof c.model_id === 'string' ? c.model_id.trim() : '';
+        if (camelId && snakeId && camelId !== snakeId) { continue; }
+        const modelIdVal = camelId || snakeId || catalogId;
 
-        if (!modelVal && !modelIdVal) { continue; }
+        if (!isSafeModelKey(modelIdVal) || (modelVal && !isSafeModelKey(modelVal))) { continue; }
 
         const resolved = (isPlatformModelId(modelVal) ? modelVal : undefined)
             || (modelVal && options.resolveKnownModelId ? options.resolveKnownModelId(modelVal) : undefined)
-            || (modelIdVal && options.resolveKnownModelId ? options.resolveKnownModelId(modelIdVal) : undefined);
+            || (!modelVal && options.resolveKnownModelId?.(modelIdVal));
+        if (!resolved || !isPlatformModelId(resolved)
+            || [catalogId, modelIdVal].some(key => /^MODEL_/i.test(key) && key !== resolved)) { continue; }
 
         const exps = isPlainRecord(c.modelExperiments?.experiments)
             ? (c.modelExperiments!.experiments as Record<string, { stringValue?: unknown } | undefined>)
@@ -450,20 +456,16 @@ export function parseAvailableModelsSyncPayload(
         const checkpointerStr = typeof checkpointerRaw === 'string' ? checkpointerRaw : '';
         let compactionLimit = 0;
         let compactionThreshold = 0;
+        let nativeOnly = checkpointerRaw === undefined;
 
         if (checkpointerStr) {
             diagnostics.push(`[${modelIdVal || modelVal}] Exp JSON: ${checkpointerStr}`);
             try {
                 const cp = JSON.parse(checkpointerStr) as Record<string, unknown>;
-                if (isPlainRecord(cp)) {
+                nativeOnly = isPlainRecord(cp) && cp.enabled === false;
+                if (isPlainRecord(cp) && cp.enabled !== false) {
                     compactionLimit = parsePositiveTokenLimit(cp.max_token_limit ?? cp.max_limit);
                     compactionThreshold = parsePositiveTokenLimit(cp.token_threshold ?? cp.threshold);
-                    if (compactionLimit > 0) {
-                        const resolvedKey = resolved || modelVal || modelIdVal;
-                        if (resolvedKey) { contextLimitOverrides[resolvedKey] = compactionLimit; }
-                        if (modelVal) { contextLimitOverrides[modelVal] = compactionLimit; }
-                        if (modelIdVal) { contextLimitOverrides[modelIdVal] = compactionLimit; }
-                    }
                 }
             } catch {
                 diagnostics.push(`[${modelIdVal || modelVal}] Exp JSON parse error`);
@@ -472,27 +474,52 @@ export function parseAvailableModelsSyncPayload(
             diagnostics.push(`[${modelIdVal || modelVal}] Exp JSON: undefined (No active checkpointer experiment)`);
         }
 
-        const previousSpec = resolved && options.getExistingSpec
-            ? options.getExistingSpec(resolved)
-            : undefined;
-        const alreadyRegistered = !!previousSpec;
+        // Keep an effort-specific key when the server also supplies a shared
+        // response alias. A common effort alone does not identify a family.
+        const catalogTier = parseModelEffort(catalogId);
+        const responseTier = parseModelEffort(modelIdVal);
+        if (catalogTier && responseTier && (catalogTier.stem !== responseTier.stem
+            || catalogTier.effort !== responseTier.effort)) { continue; }
+        const branded = /^(?:gemini|claude|gpt)[-_]/i;
+        if (catalogId !== modelIdVal && branded.test(catalogId) && branded.test(modelIdVal)
+            && catalogTier?.stem !== modelIdVal) { continue; }
+        const specId = catalogTier && !responseTier ? catalogId : modelIdVal;
+        const pickerSku = options.getPickerSku?.(resolved);
+        if (pickerSku && pickerSku !== specId) { continue; }
+        const previousSpec = options.getExistingSpec?.(resolved);
+        const changedSku = !!previousSpec?.modelId && previousSpec.modelId !== specId;
+        const alreadyRegistered = !!previousSpec && !(changedSku && previousSpec.isImageGeneration);
         const isImageGeneration = imageIdSet.has(catalogId)
             || imageIdSet.has(modelIdVal)
-            || !!previousSpec?.isImageGeneration;
-        const inLivePicker = !!resolved && !!options.isInLivePicker?.(resolved);
+            || imageIdSet.has(resolved)
+            || (!changedSku && !!previousSpec?.isImageGeneration);
+        const inLivePicker = !!options.isInLivePicker?.(resolved);
         const maxTokens = parsePositiveTokenLimit(c.maxTokens);
         const maxOutputTokens = parsePositiveTokenLimit(c.maxOutputTokens);
         const describesARealModel = (compactionLimit > 0 || isImageGeneration) && maxTokens > 0;
-
-        if (!resolved || (!alreadyRegistered && !inLivePicker && !describesARealModel)) {
-            continue;
-        }
 
         const provider = normalizeApiProvider(c.apiProvider);
         const completeMetadata = isPlatformModelId(modelVal)
             && !!provider
             && maxTokens > 0
             && maxOutputTokens > 0;
+        // A checkpointer alone may refresh an existing SKU. It cannot rename
+        // one or attach its provider, price family or route to a new identity.
+        if (!completeMetadata && (!compactionLimit || changedSku)) { continue; }
+        const builtin = options.getBuiltinSpec?.(specId);
+        if (builtin && provider && builtin.apiProvider !== provider) { continue; }
+        if (builtin && builtin.placeholderId !== resolved
+            && (!completeMetadata || (catalogId !== specId && catalogId !== resolved)
+                || (changedSku && pickerSku !== specId))) { continue; }
+        // Vision-input support and numeric capacities also appear on internal
+        // tools. Outside the picker, require independent chat or image evidence.
+        const tier = catalogTier ?? responseTier;
+        const nativeChat = completeMetadata && (c.supportsThinking === true || c.supportsAdaptiveThinking === true
+            || (tier && c.thinkingLevel === THINKING_LEVELS[tier.effort]));
+        if (!alreadyRegistered && !inLivePicker && !describesARealModel && !nativeChat) { continue; }
+
+        if (tier && typeof c.thinkingLevel === 'number' && c.thinkingLevel > 0
+            && c.thinkingLevel !== THINKING_LEVELS[tier.effort]) { continue; }
 
         const planExecute = exps['plan-execute-config'];
         let executionModelId: string | undefined;
@@ -519,22 +546,22 @@ export function parseAvailableModelsSyncPayload(
             clearExecutionModelId = true;
         }
 
-        const explicitDisplayName = typeof c.displayName === 'string' && c.displayName.trim()
+        const explicitDisplayName = typeof c.displayName === 'string' && isSafeModelKey(c.displayName.trim())
             ? c.displayName.trim()
             : undefined;
         const isZeroDay = !alreadyRegistered;
         const resolvedDisplayName = explicitDisplayName
-            ?? (isZeroDay ? normalizeZeroDayModelDisplayName(modelIdVal || resolved) : undefined);
+            ?? (isZeroDay || changedSku ? normalizeZeroDayModelDisplayName(specId) : undefined);
 
         const specPatch: NormalizedModelSpecPatch = {
-            modelId: modelIdVal || modelVal,
+            modelId: specId,
             ...(resolvedDisplayName ? { displayName: resolvedDisplayName } : {}),
             ...(isImageGeneration
                 ? {
                     isImageGeneration: true,
                     thinkingCapabilityReported: typeof c.supportsThinking === 'boolean',
                 }
-                : {}),
+                : (previousSpec?.isImageGeneration ? { isImageGeneration: false, thinkingCapabilityReported: undefined } : {})),
             ...(provider ? { apiProvider: provider } : {}),
             ...(maxTokens > 0 ? { maxTokens } : {}),
             ...(maxOutputTokens > 0 ? { maxOutputTokens } : {}),
@@ -554,14 +581,11 @@ export function parseAvailableModelsSyncPayload(
             ...(clearExecutionModelId ? { executionModelId: undefined } : {}),
             ...(compactionLimit > 0 ? { cpLimit: compactionLimit } : {}),
             ...(compactionThreshold > 0 ? { cpThreshold: compactionThreshold } : {}),
-            ...(isImageGeneration && completeMetadata && !checkpointerStr ? { cpLimit: 0, cpThreshold: 0 } : {}),
+            ...(completeMetadata && nativeOnly ? { cpLimit: 0, cpThreshold: 0 } : {}),
         };
 
-        if (isImageGeneration && completeMetadata) {
-            imageMetadataSynced = true;
-        }
-
-        entries.push({
+        // Never choose between competing rows by their order in the payload.
+        byId.set(resolved, byId.has(resolved) ? null : {
             resolvedId: resolved,
             catalogId,
             responseModelAlias: modelIdVal || modelVal,
@@ -575,10 +599,22 @@ export function parseAvailableModelsSyncPayload(
         });
     }
 
-    const hasEffectiveUpdates = Object.keys(contextLimitOverrides).length > 0 || imageMetadataSynced;
+    const entries: NormalizedCatalogModelEntry[] = [];
+    for (const entry of byId.values()) {
+        if (!entry) { continue; }
+        rejected.delete(entry.resolvedId);
+        entries.push(entry);
+        if (entry.isImageGeneration && entry.completeMetadata) { imageMetadataSynced = true; }
+        if (entry.compactionLimit > 0) {
+            contextLimitOverrides[entry.resolvedId] = entry.compactionLimit;
+            contextLimitOverrides[entry.specPatch.modelId] = entry.compactionLimit;
+        }
+    }
+    const hasEffectiveUpdates = entries.length > 0;
 
     return {
         entries,
+        ...(rejected.size ? { rejectedIds: [...rejected] } : {}),
         contextLimitOverrides,
         imageModelIds: [...imageIdSet],
         hasImageModelList,

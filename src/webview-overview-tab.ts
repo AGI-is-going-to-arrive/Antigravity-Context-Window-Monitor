@@ -57,6 +57,7 @@ import {
 import type { ModelQuotaGroup } from './model-quota';
 import {
     getModelDisplayName,
+    getQuotaPoolKey,
     isShowModelShortId,
     localizePickerEffortLabel,
     normalizeModelDisplayName,
@@ -411,9 +412,9 @@ export function buildDistinctOverviewBriefMarkdown(
     input: OverviewBriefGeneratorInput,
 ): string {
     const title = input.sessionTitle?.trim() || 'Active Session';
-    const model = input.modelLabel?.trim() || 'Gemini 4';
+    const model = input.modelLabel?.trim() || '—';
     const used = typeof input.usedTokens === 'number' ? formatCompactTokens(input.usedTokens) : '—';
-    const limit = typeof input.limitTokens === 'number' ? formatCompactTokens(input.limitTokens) : '512k';
+    const limit = usableCount(input.limitTokens) && input.limitTokens > 0 ? formatCompactTokens(input.limitTokens) : '—';
     const pct =
         typeof input.usedTokens === 'number' &&
         typeof input.limitTokens === 'number' &&
@@ -694,14 +695,14 @@ function jargonTipHtml(key: JargonKey): string {
     return `<button type="button" class="jargon-tip q-help-btn" data-jargon="${key}"${attrs} aria-label="${esc(`${title}: ${body}`)}">?</button>`;
 }
 
-const TIER_200K_NOTICE_EN = 'Gemini 4 is flat-priced across the entire 1M window with zero >200K tier surcharge — this tick marks a 200K long-context reference only.';
-const TIER_200K_NOTICE_ZH = 'Gemini 4 在整个 1M 窗口内统一平价，无 >200K 阶梯涨价——该刻度仅作 200K 长上下文参考线。';
+const TIER_200K_NOTICE_EN = 'This marker shows prompt length. Crossing it alone does not imply a rate change or automatic summary.';
+const TIER_200K_NOTICE_ZH = '该刻度表示上下文长度。超过刻度不代表单价变化或立即触发自动整理。';
 const CACHE_REUSE_PREFIX_EN = 'Real server-side Prompt Cache reuse: ';
 const CACHE_REUSE_PREFIX_ZH = '真实服务端提示词缓存复用：';
 
 const OVERVIEW_GLOSSARY_CATALOG = `Auto-summary guide (Auto-Compact)\t自动整理参考线（自动精简线）\tA guide to space left before the app summarizes older messages. Model capacity is a separate limit.\t估算整理较早消息前还能用多少空间。模型总容量是另一个上限。
 200K Long-Context Reference\t200K 长上下文参考线\tMarks 200K prompt depth for long-context awareness. {t200e}\t标记 200K 上下文深度参考位置。{t200z}
-Prompt Cache Reuse\t上文复用（对话缓存）\t{cpe}Gemini 4 can reuse input past 5m. The server reports actual reuse.\t{cpz}Gemini 4 停顿超过 5 分钟仍可能复用输入，以服务端记录为准。
+Prompt Cache Reuse\t上文复用（对话缓存）\t{cpe}check the reported cache reads to see whether input was reused past 5m.\t{cpz}停顿超过 5 分钟后是否仍复用输入，请查看服务端上报的缓存读取量。
 First-Token Wait & Output Speed\t首字响应与生成速度\tFirst-token wait measures initial delay. Very short outputs may not yield a reliable speed.\t首字响应为首次输出等待耗时；输出过短记为短样本。
 Quota Burn Pace & Forecast\t配额消耗节奏与预测\tCompares used % against elapsed cycle time (2-tone vertical tick).\t将已用比例与当前周期走过的时间刻度（双色竖线）对比。
 API Reference Cost\tAPI 参考费用\tPublic API rate estimate for value reference (not your subscription bill).\t按公开 API 单价折算的参考费用，并非实际订阅账单。`;
@@ -937,7 +938,10 @@ export function renderSwarmMemberItemHtml(
     const pctNum = typeof m.contextPct === 'number' && Number.isFinite(m.contextPct) ? m.contextPct : null;
     const pctStr = pctNum !== null ? `${Math.round(pctNum)}%` : '—';
     const pctTone = pctNum !== null ? (pctNum >= 80 ? ' is-danger' : pctNum >= 65 ? ' is-warn' : ' is-good') : '';
-    const displayModel = (raw: string) => localizePickerEffortLabel(resolveModelId(raw) ?? raw, getModelDisplayName(raw), lang);
+    const displayModel = (raw: string) => {
+        const id = resolveModelId(raw) ?? raw;
+        return localizePickerEffortLabel(id, getModelDisplayName(id), lang);
+    };
     const modelHtml = [
         m.assignedModel ? `<span class="swarm-model-assigned">${tHtml('swarm.assignedModel')}: ${esc(displayModel(m.assignedModel))}</span>` : '',
         m.measuredModel ? `<span class="swarm-model-measured">${tHtml('swarm.measuredModel')}: ${esc(displayModel(m.measuredModel))}</span>` : '',
@@ -1067,7 +1071,7 @@ function buildCacheTtlBadgeHtml(
     if (cacheTtl.shouldResetHeuristic || cacheTtl.clockAnomaly !== 'none') {
         return `<span class="cache-ttl-badge is-unknown" data-cache-ttl-state="unknown" data-cache-ttl-source="local_ttl_heuristic">${tBiHtml('Clock jump paused idle timer', '系统休眠后暂停计时')}</span>`;
     }
-    // Provider-aware Empirical Cache (`CC-38`): Gemini 4 uses automatic implicit LRU with zero false 5m cliff alarm!
+    // Only show measured reuse outside the Claude idle-time heuristic.
     if (!isClaude) {
         const pct = cacheTtl.hasMeasuredCacheTelemetry && cacheTtl.measuredReusePct !== null
             ? Math.round(cacheTtl.measuredReusePct)
@@ -1075,11 +1079,12 @@ function buildCacheTtlBadgeHtml(
         if (pct === null) {
             return '';
         }
-        const remSec = typeof cacheTtl.remainingTtlSeconds === 'number' && Number.isFinite(cacheTtl.remainingTtlSeconds)
-            ? Math.max(0, 300 - Math.round(cacheTtl.remainingTtlSeconds))
-            : 60;
-        const ageLabel = remSec >= 60 ? `${Math.max(1, Math.round(remSec / 60))}m` : `${Math.max(1, remSec)}s`;
-        return `<span class="cache-ttl-badge is-warm" data-cache-ttl-state="warm" data-cache-provider="gemini">${tRegHtml('cache.gemini', { p: pct, age: ageLabel }, reg)}</span>`;
+        const idle = cacheTtl.idleSeconds;
+        const ageLabel = idle === null || !Number.isFinite(idle) ? '—'
+            : idle >= 60 ? `${Math.round(idle / 60)}m` : `${Math.round(idle)}s`;
+        const provider = getQuotaPoolKey(modelId || cacheTtl.key.model) === 'gemini' ? 'gemini' : 'other';
+        const state = cacheTtl.measuredCacheState;
+        return `<span class="cache-ttl-badge is-${state}" data-cache-ttl-state="${state}" data-cache-provider="${provider}">${tRegHtml('cache.gemini', { p: pct, age: ageLabel }, reg)}</span>`;
     }
     let cls = 'is-unknown';
     let labelHtml = reg === 'technical' ? tHtml('cache.ttl5mHeuristic') : tBiHtml('Short-term (~5m est.)', '临时记忆（约 5 分钟）');

@@ -2,6 +2,30 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.2]
+
+[English](docs/releases/2.0.2.md#english) · [中文](docs/releases/2.0.2.md#中文) · [Upgrade and rollback](docs/architecture.md#backup) · [升级与回退](docs/zh/architecture.md#backup)
+
+- **Activity** retains v1.18.5 single-model checkpoints offline, replays saved system error markers once and merges independent App and IDE changes across reloads. The IDE can still register commands if verification fails.
+- **Recovery** preserves rejected v1 data. Without a verified v2 generation, all monitor writes may stop. With one, unrelated saves may continue. Reopen older history only from a compatible backup.
+- **Request replay** reuses per-conversation tool data, rejects ambiguous matches for tool and cache details, preserves measured zeros and retries gaps in the ledger.
+- **Models** refresh locally when picker entries change. Gemini Helium has four picker levels. Historical Hydrogen worker labels remain distinct.
+- **[API estimates](docs/telemetry-and-pricing.md#helium)** use dated rates or custom prices without remote lookups. Cache write fees require explicit 5-minute or 1-hour counts and matching rates. The shield masks private model aliases in pricing.
+
+Thanks to [@gitstq](https://github.com/gitstq) for the startup report [#100](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/100) and proposed fix [#101](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/101), and to [@Slandes-Z](https://github.com/Slandes-Z) for the performance and error marker work in [#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99).
+
+<a id="202-中文"></a>
+
+### 中文
+
+- **活动历史**离线恢复时保留 v1.18.5 单模型检查点，已保存的系统错误标记只回放一次。重载后保留 App 与 IDE 各自的更改。核验失败时 IDE 仍可注册命令。
+- **数据恢复**以保留原文件为先。v1 活动历史无效且没有已核验的 v2 数据时，监控器可能暂停全部写入。若已有通过核验的 v2 数据，其他独立更改仍可能保存。旧版历史仅从确认兼容的备份恢复。
+- **请求回放**按会话复用工具数据，匹配有歧义时不补填工具或缓存明细。保留实测零值，漏记的调用仍可重试。
+- **模型目录**随可选列表变化在本机刷新。Gemini Helium 支持四档思考强度。保留历史执行模型的 Hydrogen 标签。
+- **[API 等效费用](docs/zh/telemetry-and-pricing.md#helium)** 按日期或自定义价格估算，不远程查价。缓存写入按明确上报的 5 分钟或 1 小时数量和对应费率计价。盾牌可隐藏计价面板中的私密模型别名。
+
+感谢 [@gitstq](https://github.com/gitstq) 报告启动问题 [#100](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/100) 并提出修复方案 [#101](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/101)，感谢 [@Slandes-Z](https://github.com/Slandes-Z) 在 [#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99) 中提出性能优化和错误标记修复方案。
+
 ## [2.0.1]
 
 [English](docs/releases/2.0.1.md#english) · [中文](docs/releases/2.0.1.md#中文) · [Upgrade and rollback](docs/architecture.md#backup) · [升级与回退](docs/zh/architecture.md#backup)

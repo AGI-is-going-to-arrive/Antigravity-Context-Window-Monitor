@@ -19,6 +19,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { projectStepEvent } from '../activity/helpers';
 import type { StepEvent } from '../activity/types';
 import {
+    cacheWriteSplit,
     safeErrorMessage,
     slimConversationForPersistence,
     slimSummaryForPersistence,
@@ -191,6 +192,25 @@ export const activityShape = (eventRule: Rule): Rule => value => {
     }
     return out;
 };
+
+export function projectActivityState(value: unknown, key: Buffer): ProjectionRecord {
+    return wire(activityShape(item => projectStepEvent(item as StepEvent, key))(value));
+}
+
+// In-memory serialization may carry a keyed identity through without a key.
+// A disk read must authenticate it before the tracker can use or compact it.
+function verifyStoredStep(event: ProjectionRecord, key?: Buffer): void {
+    const projected = projectStepEvent(event as unknown as StepEvent, key) as unknown as ProjectionRecord;
+    if (event.activityId !== undefined || event.activityProof !== undefined || event.activityAlias !== undefined) {
+        if (!key || event.activityId !== projected.activityId || event.activityProof !== projected.activityProof
+            || event.activityAlias !== projected.activityAlias || event.activityPreDigest !== undefined
+            || event.activityPreAlias !== undefined) { return projectionFailure(); }
+    }
+}
+
+export function verifyLegacyActivityState(value: unknown, key?: Buffer): void {
+    activityShape(item => verifyStoredStep(record(item), key))(wire(value));
+}
 
 function scrubModelBreakdownMap(map: ProjectionRecord): ProjectionRecord {
     return Object.fromEntries(Object.entries(map).map(([modelKey, rawStats]) => {
@@ -825,8 +845,7 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
         }
         switch (name) {
             case 'activityTrackerState': {
-                const projected = wire(activityShape(item => projectStepEvent(item as StepEvent, key))(value));
-                global[name] = projected;
+                global[name] = projectActivityState(value, key);
                 break;
             }
             case 'gmTrackerState': {
@@ -957,6 +976,16 @@ function callRichnessScore(call: ProjectionRecord): number {
         + Math.min(tokSum, 9_999_999);
 }
 
+// Lifetimes describe subsets of the winning total. Never add two observations
+// of one call, or borrow a split contradicted by the selected token counts.
+export function mergeCacheWriteSplit(winner: ProjectionRecord, peer: ProjectionRecord) {
+    const primary = cacheWriteSplit(winner.cacheCreation5mTokens, winner.cacheCreation1hTokens);
+    const combined = cacheWriteSplit(primary.cacheCreation5mTokens ?? peer.cacheCreation5mTokens,
+        primary.cacheCreation1hTokens ?? peer.cacheCreation1hTokens);
+    const total = typeof winner.cacheCreationTokens === 'number' ? winner.cacheCreationTokens : 0;
+    return (combined.cacheCreation5mTokens ?? 0) + (combined.cacheCreation1hTokens ?? 0) <= total ? combined : primary;
+}
+
 function mergeTwoCallRecords(preferred: ProjectionRecord, secondary: ProjectionRecord): ProjectionRecord {
     const stepsA = normalizeStepIndices(preferred.stepIndices);
     const stepsB = normalizeStepIndices(secondary.stepIndices);
@@ -965,6 +994,7 @@ function mergeTwoCallRecords(preferred: ProjectionRecord, secondary: ProjectionR
     const loser = winner === preferred ? secondary : preferred;
     return {
         ...winner,
+        ...mergeCacheWriteSplit(winner, loser),
         stepIndices: mergedSteps,
         createdAt: (typeof winner.createdAt === 'string' && winner.createdAt) ? winner.createdAt : (loser.createdAt ?? ''),
         accountEmail: (typeof winner.accountEmail === 'string' && winner.accountEmail) ? winner.accountEmail : (loser.accountEmail ?? undefined),
@@ -1102,7 +1132,7 @@ const take = (obj: ProjectionRecord, name: string) => {
 const selected = (obj: ProjectionRecord, names: readonly string[]) =>
     Object.fromEntries(names.filter(name => Object.hasOwn(obj, name)).map(name => [name, take(obj, name)]));
 
-function convertTimelineEventsForShard(state: ProjectionRecord, toShard: boolean): void {
+function convertTimelineEventsForShard(state: ProjectionRecord, toShard: boolean, key?: Buffer): void {
     const groups: unknown[][] = [];
     const sum = state.summary && typeof state.summary === 'object' ? record(state.summary) : null;
     if (sum && Array.isArray(sum.recentSteps)) { groups.push(sum.recentSteps); }
@@ -1119,12 +1149,13 @@ function convertTimelineEventsForShard(state: ProjectionRecord, toShard: boolean
                 if (ev.stepFingerprint !== undefined) { ev.nativeStepFingerprint = ev.stepFingerprint; }
                 if (ev.activityId !== undefined) { ev.stepFingerprint = take(ev, 'activityId'); }
             } else {
-                if (typeof ev.stepFingerprint === 'string' && ev.stepFingerprint.startsWith('v2:')) {
-                    ev.activityId = take(ev, 'stepFingerprint');
-                }
+                if (ev.activityId !== undefined || typeof ev.stepFingerprint !== 'string'
+                    || !ev.stepFingerprint.startsWith('v2:')) { return projectionFailure(); }
+                ev.activityId = take(ev, 'stepFingerprint');
                 if (ev.nativeStepFingerprint !== undefined) {
                     ev.stepFingerprint = take(ev, 'nativeStepFingerprint');
                 }
+                verifyStoredStep(ev, key);
             }
         }
     }
@@ -1640,8 +1671,12 @@ export function restoreV1Projection(
     }
 
     const activity = record(loadShard(logical('activity-recent')));
-    if (activity.activityTrackerState && typeof activity.activityTrackerState === 'object') {
-        convertTimelineEventsForShard(record(activity.activityTrackerState), false);
+    if (activity.activityTrackerState != null) {
+        try {
+            convertTimelineEventsForShard(record(activity.activityTrackerState), false, installationKey);
+        } catch {
+            throw storageError('EUNSAFEPROJECTION');
+        }
     }
 
     const daily = record(loadShard(logical('daily-ledger-active')));

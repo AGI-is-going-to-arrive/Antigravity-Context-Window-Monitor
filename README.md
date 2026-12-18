@@ -1,6 +1,6 @@
 # Antigravity Context Window Monitor
 
-[简体中文](readme_CN.md) · [Install](#install) · [2.0.1 notes](docs/releases/2.0.1.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
+[简体中文](readme_CN.md) · [Install](#install) · [2.0.2 notes](docs/releases/2.0.2.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
 
 See how much room is left in a conversation, find the requests behind a spike in usage and check when quota resets. This community plugin runs in Antigravity App and IDE on macOS, Windows and Linux, including Ubuntu. The optional `agy` status line reads the current CLI session.
 
@@ -27,15 +27,15 @@ The breakdown includes the latest reply. The top meter counts the prompt, so the
 
 ## Install
 
-**Before upgrading, even from 2.0.0**, save your work and keep the previous packages. [Back up the state file and all history shards together](docs/architecture.md#backup) while neither host is writing, or take a point-in-time snapshot. If App and IDE share data, upgrade both. A rollback needs the matching packages and backup.
+**Before upgrading, even for a patch**, save your work and keep the previous verified packages. [Back up the state file and all history shards together](docs/architecture.md#backup) while neither host is writing, or take a point-in-time snapshot. If App and IDE share data, upgrade both. A rollback needs the matching packages and backup.
 
 ### App
 
-- **App 2.0.1** — use the [one-command installer](AGENTS.md#bootstrap) only after the `v2.0.1` tag and assets appear in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
-- **Local source** — use the [local build steps](AGENTS.md#local). Unpinned `--upgrade` selects a published release, which may differ from your checkout.
+- **App 2.0.2** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.2` and the `v2.0.2` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
+- **Local source** — use the [local build steps](AGENTS.md#local). Unpinned `--upgrade` selects a published release, which may differ from your local source.
 - **With an agent**, ask “Read `AGENTS.md` in `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` and install or upgrade Antigravity Context Monitor for my Antigravity App.”
 
-Open **Customizations → Installed → Antigravity Context Monitor** and check that both the plugin and its Sidecar are enabled. If a reload is needed, toggle **Off → On**. From a trusted checkout, run `node scripts/install-app-plugin.mjs --status --json` to check the running version, build ID and health. Leave the host running.
+From a trusted source directory, run `node scripts/install-app-plugin.mjs --status --json` before and after installation. Check that the plugin is enabled, the Sidecar is active and healthy, and the running version and build ID match the installed package. If a reload is needed, toggle **Off → On** in **Customizations → Installed → Antigravity Context Monitor** and recheck. Leave the host running.
 
 ### IDE
 
@@ -43,9 +43,13 @@ Use [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity
 
 Both App panels and the native status strip work without CDP. The [optional App overlays](docs/cdp-overlays.md) require a local debugging port and are off by default.
 
-## What changed in 2.0.1
+## What changed in 2.0.2
 
-If an App panel receives headers but the snapshot body stalls, the 15-second timeout now lets the next refresh proceed. The panel ignores late results. The monitor also avoids repeated work when checking unchanged snapshots, tracking quota and matching requests to daily ledger entries. See the [release notes](docs/releases/2.0.1.md#english) for details.
+- **Activity history.** App and IDE retain v1.18.5 single-model checkpoints offline, replay saved system error markers once and keep independent edits across reloads. The IDE can register **Show Context Window Details** even if activity fails verification.
+- **Request history.** Each read-only view reuses tool data within a conversation. Ambiguous matches leave tool and cache details unset. Fresh zero counts stand, and skipped ledger entries remain eligible for retry.
+- **Models and prices.** Picker changes refresh local metadata, including Gemini Helium’s four levels. [API estimates](docs/telemetry-and-pricing.md#helium) use dated built-in rates or your edits. Cache write fees require reported counts by lifetime and a matching rate. The monitor never fetches prices remotely.
+
+**If activity fails verification**, new events can be lost on reload. Invalid v1 history can block all monitor writes without a verified v2 generation. With one, unrelated saves may continue. [Keep the original files and recover from a compatible backup](docs/architecture.md#backup).
 
 ## Explore the dashboard
 
@@ -55,7 +59,7 @@ If an App panel receives headers but the snapshot body stalls, the 15-second tim
 4. **Compare cost and quota.** **Usage & Cost** has a separate daily ledger. **Quotas** shows the available reset windows. A trailing `+` marks a partial API estimate. [Learn how to compare the numbers](docs/telemetry-and-pricing.md).
 5. **Set your colors.** In **Settings → Appearance & Language**, preview one of [36 palettes](docs/magpie-upgrade-v2/PALETTES.md#english) or edit your own. Theme is separate. New panels start on **Light** with **02 Pop**. Saved choices persist.
 
-**Before sharing** use the shield to replace project names and session titles with aliases. Bound local panels show cleaned names by default. Check exports separately. Monitor data and backups can be sensitive.
+**Before sharing**, use the shield to mask session titles, project names and private model aliases in pricing. Check exports separately. Keep monitor data and backups private.
 
 ## Troubleshooting
 
@@ -73,6 +77,8 @@ If an App panel receives headers but the snapshot body stalls, the 15-second tim
 [Earlier screenshots](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/en) · [1.18.1 walkthrough](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-en.mp4) · [Video credits](docs/video-credits.md)
 
 ## Acknowledgments
+
+Thanks to [@gitstq](https://github.com/gitstq) for reporting the missing IDE command ([#100](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/100)) and proposing a startup fix ([#101](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/101)). Thanks to [@Slandes-Z](https://github.com/Slandes-Z) for the performance proposals and the legacy error marker fix ([#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99)).
 
 Thanks to [@Slandes-Z](https://github.com/Slandes-Z) for the snapshot timeout fix ([#97](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/97)) and for reducing repeated work in polling and usage reconciliation ([#98](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/98)).
 

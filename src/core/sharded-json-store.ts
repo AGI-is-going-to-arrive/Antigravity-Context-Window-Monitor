@@ -298,7 +298,15 @@ export function applySettings(global: JsonMap, disk: JsonMap, overlay: Overlay, 
     return result;
 }
 
-const KEYED_ARRAY_FIELDS = ['id', 'email', 'model', 'cascadeId', 'activityId', 'stepFingerprint', 'name'] as const;
+// Two single-event timelines can each have a unique model or cascade while
+// describing different steps. Prefer their projected event identities.
+const ARRAY_IDENTITIES: ((row: JsonMap) => unknown)[] = [
+    ...['id', 'email', 'activityId', 'model', 'cascadeId', 'stepFingerprint', 'name'].map(field => (row: JsonMap) => row[field]),
+    // An archive has two nested timelines and no id of its own.
+    row => object(row.summary) && Array.isArray(row.summary.recentSteps)
+        && typeof row.startTime === 'string' && row.startTime && typeof row.endTime === 'string' && row.endTime
+        ? canonical([row.startTime, row.endTime]) : undefined,
+];
 
 export function mergeLegacyDelta(committed: unknown, base: unknown, incoming: unknown): unknown {
     if (canonical(base) === canonical(incoming) || canonical(committed) === canonical(incoming)) { return committed; }
@@ -326,14 +334,19 @@ export function mergeLegacyDelta(committed: unknown, base: unknown, incoming: un
         if ((!base || prefix(base, shorter)) && prefix(shorter, longer)) { return longer; }
 
         const present = [base, committed, incoming].filter((a): a is JsonMap[] => Array.isArray(a) && a.length > 0);
-        const idField = present.length && present.every(a => a.every(object))
-            ? KEYED_ARRAY_FIELDS.find(f => present.every(a => {
+        const identity = present.length && present.every(a => a.every(object))
+            ? ARRAY_IDENTITIES.find(getId => present.every(a => {
                 const seen = new Set<string>();
-                return a.every(x => typeof x[f] === 'string' && (x[f] as string).trim() && !seen.has(x[f] as string) && Boolean(seen.add(x[f] as string)));
+                return a.every(row => {
+                    const id = getId(row);
+                    if (typeof id !== 'string' || !id.trim() || seen.has(id)) { return false; }
+                    seen.add(id);
+                    return true;
+                });
             }))
             : undefined;
-        if (idField) {
-            const toMap = (a?: unknown[]) => new Map(((a as JsonMap[] | undefined) ?? []).map(x => [String(x[idField]), x]));
+        if (identity) {
+            const toMap = (a?: unknown[]) => new Map(((a as JsonMap[] | undefined) ?? []).map(x => [String(identity(x)), x]));
             const bMap = base ? toMap(base) : undefined, cMap = toMap(committed), iMap = toMap(incoming);
             const out: unknown[] = [];
             for (const id of new Set([...cMap.keys(), ...iMap.keys()])) {

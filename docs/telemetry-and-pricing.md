@@ -23,13 +23,67 @@ A request may appear in live data instead of local history to prevent double cou
 
 ## Costs, rates and exports
 
-The [pricing catalog](../src/pricing-store.ts) estimates equivalent API spend in USD. Historical request pricing requires a valid call time, exact response model and applicable rate. An unpriced call can still contribute tokens. A dash indicates missing data, a trailing `+` means a partial total and an explicit zero means a measured or computed zero. Selecting the estimated cost in Overview opens all matching calls, including unpriced ones.
+The [pricing catalog](../src/pricing-store.ts) estimates equivalent API spend in USD. The current price uses today’s rate. For dated rates, the monitor matches the model and uses the call’s UTC time. Day-only archives keep their recorded calendar date. A matching custom price takes precedence. An unpriced call can still contribute tokens. A dash indicates missing data, a trailing `+` means a partial total and an explicit zero means a measured or computed zero. Selecting the estimated cost in Overview opens all matching calls, including unpriced ones.
 
 The [daily ledger](../src/daily-ledger.ts) can preserve historical totals where individual rates cannot be reconstructed. When reconciling a batch of calls, it indexes records by account and checks for an exact call ID before considering older identifiers. When a step ID replaces an older execution ID, two distinct known owners cannot claim each other’s calls. Missing or inferred owners still use legacy matching. The upgrade does not reassign past calls. An ambiguous match alone cannot fill in a missing timestamp.
 
-The monitor can reuse a model lookup while applying different rates to calls on either side of a price change. Check custom prices and any mapped orchestrator model. Strict pricing leaves calls without an applicable rate unpriced. The [display currency](../src/core/currency.ts) can be USD, CNY, EUR, JPY, GBP, KRW, HKD, TWD, CAD or AUD. A custom exchange rate applies to its selected currency. Confirm the currency again after switching panels.
+The [display currency](../src/core/currency.ts) can be USD, CNY, EUR, JPY, GBP, KRW, HKD, TWD, CAD or AUD. A custom exchange rate applies to its selected currency. Confirm the currency again after switching panels.
 
 A Swarm total deduplicates calls across members. Its scope can differ from today’s ledger. Review the selected date range, source and project before exporting Markdown, CSV or JSON from **Usage & Cost**. **Requests** exports filtered rows in CSV. Inspect the file locally before sharing.
+
+<a id="helium"></a>
+
+## Gemini Helium and renamed models
+
+The [model catalog](../src/models.ts) distinguishes the four verified **Gemini Helium** picker levels from two tiered routes. Both routes are inactive in the verified picker. They can share a display name with a selectable model, so the monitor keeps their IDs separate. The short IDs below omit `MODEL_PLACEHOLDER_`. Only the host determines what you can select.
+
+| Picker level or route | Short ID | Catalog ID |
+| --- | --- | --- |
+| Low | M558 | `gemini-helium-low` |
+| Medium | M557 | `gemini-helium-medium` |
+| High | M556 | `gemini-helium-high` |
+| Extra High (XHigh) | M559 | `gemini-helium-xhigh` |
+| Tiered High route | M561 | `gemini-helium-tiered-high` |
+| Tiered Extra High route | M562 | `gemini-helium-tiered-xhigh` |
+
+The bundled Helium specifications list a 1,048,576-token native window and a 262,144-token output limit. Check **Context** for the measured model and the active auto-summary guide. The host can report different limits. Missing quota weights can leave a pool estimate unavailable even when a call has a price.
+
+Google [announced Helium on 2026-12-18](https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-helium/). The monitor uses [Google’s standard API prices](https://aistudio.google.com/docs/pricing#gemini-helium) for these IDs from that date (UTC). Rates are in **USD per million tokens**.
+
+| Fresh input | Output including thinking | Implicit cache read | Explicit cache write |
+| --- | --- | --- | --- |
+| $1.50 | $7.50 | $0.075 | No separate rate |
+
+For example, 100,000 fresh input tokens, 20,000 implicit cache reads and 10,000 output tokens cost an estimated **$0.2265** at these rates. Count thinking once. The built-in rate requires a valid time on or after launch. The estimate cannot establish subscription charges or quota consumption.
+
+- **Renamed labels.** Gemini Carbon, Gemini Neon and Gemini Hydrogen can appear without the former “4”. The monitor recognizes both forms and retains the dated rates for the matching IDs. A family name alone cannot identify the effort level.
+- **Orchestrator worker.** [Carbon and Neon routing](architecture.md#catalog) can point to `M669` (`gemini-flash-worker-agy`). Mapped mode respects saved Hydrogen or Helium labels. For the bare ID, a pre-launch date rules out Helium. From launch onward the monitor needs matching catalog evidence to identify Helium. The date alone cannot establish a switch. Strict mode requires a worker-specific custom price.
+
+### Editing prices
+
+The monitor refreshes model metadata locally. It uses [bundled prices](../src/pricing-families.ts) or your overrides without a remote price lookup. A similar name alone cannot establish a rate.
+
+In **Usage & Cost → Custom Pricing**, expand **Other models** if needed. A newly discovered model can appear before its first call. **Price unavailable** leaves the fields blank. Enter all four rates (input, output, cache read and thinking) in USD per million tokens and select **Save Prices**. Clear the whole row and save to remove its override. A blank row falls back to the applicable default, if any.
+
+The shield hides private live model aliases in pricing, including tooltips. You can still edit a model with a safe, unique identifier. If a saved key cannot be represented safely, the editor disables saving to protect existing overrides. Review it privately after you stop sharing.
+
+<a id="gemini-4-writes"></a>
+
+## Cache write rates by lifetime
+
+Hosts may omit the lifetime breakdown. The [parser](../src/gm/parser.ts) keeps explicit 5-minute and 1-hour token counts separately, including zero. A total alone cannot establish either count. The [estimator](../src/pricing-store.ts) charges each reported count once at its matching rate. It never divides an unclassified remainder between lifetimes or applies a 5-minute rate to 1-hour writes.
+
+Selected built-in rates in **USD per million tokens written** take effect at 00:00 UTC. A dash means no built-in rate for that lifetime.
+
+| Model | From (UTC) | 5 minutes | 1 hour |
+| --- | --- | ---: | ---: |
+| [Claude Opus 5.5](https://platform.claude.com/docs/en/about-claude/pricing) | 2026-10-07 | $5.00 | $8.00 |
+| Claude Sonnet 5.5 | 2026-10-07 | $2.50 | $4.00 |
+| Gemini 4 Neon | 2027-01-12 | $3.75 | — |
+| Gemini 4 Hydrogen | 2027-01-12 | $1.875 | — |
+| Gemini 4 Carbon and Argon | 2027-01-12 | $5.00 | — |
+
+The [Gemini 4 schedule](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes) changes the 5-minute rate from $0 to **1.25× standard input** on 2027-01-12. It excludes Helium and Batch. An undated call cannot pick up this increase. Ordinary input, output and cache read prices stay unchanged.
 
 ## Quota estimates
 

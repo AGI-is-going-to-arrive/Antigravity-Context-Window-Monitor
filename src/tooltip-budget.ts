@@ -4,7 +4,7 @@
  */
 
 import { getLanguage, type Language } from './i18n';
-import { getQuotaPoolKey } from './models';
+import { getModelEffortFamily, getQuotaPoolKey, resolveModelId } from './models';
 import {
     STATUSBAR_SVG_MAX_DATA_URI,
     STATUSBAR_SVG_MAX_RAW_B64,
@@ -126,20 +126,24 @@ export function selectQuotaRows<T extends QuotaSelectable>(
     lang: Language = getLanguage(),
 ): SelectQuotaRowsResult<T> {
     const withQ = models.filter(m => !!m.quotaInfo);
+    const current = resolveModelId(currentId) || currentId;
 
     const seenModel = new Set<string>();
     const unique: T[] = [];
     for (const m of withQ) {
-        if (seenModel.has(m.model)) {
+        const id = resolveModelId(m.model) || m.model;
+        if (seenModel.has(id)) {
             continue;
         }
-        seenModel.add(m.model);
+        seenModel.add(id);
         unique.push(m);
     }
 
     const groups = new Map<string, T[]>();
     for (const m of unique) {
-        const key = getQuotaPoolKey(m.model, m.quotaInfo?.resetTime);
+        // Coincident reset timestamps do not establish a shared allowance.
+        const pool = getQuotaPoolKey(m.model);
+        const key = pool === m.model ? `model:${m.model}` : pool;
         const list = groups.get(key);
         if (list) {
             list.push(m);
@@ -150,13 +154,13 @@ export function selectQuotaRows<T extends QuotaSelectable>(
 
     const ordered: T[] = [];
     for (const members of groups.values()) {
-        const rep = pickPoolRepresentative(members, currentId);
+        const rep = pickPoolRepresentative(members, current);
         ordered.push(annotatePoolLabel(rep, members.length, lang));
     }
 
     ordered.sort((a, b) => {
-        const aCur = !!currentId && a.model === currentId;
-        const bCur = !!currentId && b.model === currentId;
+        const aCur = !!current && (resolveModelId(a.model) || a.model) === current;
+        const bCur = !!current && (resolveModelId(b.model) || b.model) === current;
         if (aCur !== bCur) {
             return aCur ? -1 : 1;
         }
@@ -182,7 +186,7 @@ export function selectQuotaRows<T extends QuotaSelectable>(
 
 function pickPoolRepresentative<T extends QuotaSelectable>(members: T[], currentId: string): T {
     if (currentId) {
-        const current = members.find(m => m.model === currentId);
+        const current = members.find(m => (resolveModelId(m.model) || m.model) === currentId);
         if (current) {
             return current;
         }
@@ -198,21 +202,17 @@ function pickPoolRepresentative<T extends QuotaSelectable>(members: T[], current
     })[0];
 }
 
-/** Numeric generation first; Hydrogen succeeds Carbon then Argon within Gemini 4. */
+/** Current selection and recommendation always outrank this presentation tie-break. */
 function generationScore(label: string): number {
+    const stem = getModelEffortFamily(label)?.stem;
+    // The current host omits version numbers on these labels. Keep their
+    // relative order between the existing 4 and 4.1 sort positions.
+    if (stem === 'gemini-helium') { return 4000.95; }
+    if (stem === 'gemini-4-neon') { return 4000.85; }
+    if (stem === 'gemini-4-hydrogen') { return 4000.75; }
+    if (stem === 'gemini-4-carbon') { return 4000.5; }
     const m = /(?:^|\s)(\d+)(?:\.(\d+))?(?=\s|$|\()/.exec(label);
-    if (!m) {
-        return 0;
-    }
-    // Fractional tie-breaks keep a future 4.1 ahead of Hydrogen. Match complete
-    // names and known effort labels so Carbonated/Highest cannot inherit it.
-    const clean = label.trim().replace(/（/g, '(').replace(/）/g, ')');
-    const fourEffort = '(?:low|medium|high|xhigh|extra(?:[\\s_-]+high)?|低|中|高|超高|极高)';
-    const threeEffort = '(?:low|medium|high|低|中|高)';
-    const neon = new RegExp(`^gemini\\s+4\\s+neon(?:\\s+${fourEffort}|\\s*\\(\\s*${fourEffort}(?:\\s*\\/\\s*${fourEffort})?\\s*\\))?(?:\\s+\\(M\\d+\\))?$`, 'i').test(clean);
-    const carbon = new RegExp(`^gemini\\s+4\\s+carbon(?:\\s+${threeEffort}|\\s*\\(\\s*${threeEffort}(?:\\s*\\/\\s*${threeEffort})?\\s*\\))?(?:\\s+\\(M\\d+\\))?$`, 'i').test(clean);
-    const hydrogen = new RegExp(`^gemini\\s+4\\s+hydrogen(?:\\s+${fourEffort}|\\s*\\(\\s*${fourEffort}(?:\\s*\\/\\s*${fourEffort})?\\s*\\))?(?:\\s+\\(M\\d+\\))?$`, 'i').test(clean);
-    return Number(m[1]) * 1000 + Number(m[2] || 0) + (neon ? 0.85 : hydrogen ? 0.75 : carbon ? 0.5 : 0);
+    return m ? Number(m[1]) * 1000 + Number(m[2] || 0) : 0;
 }
 
 /** Suffix marking how many models a collapsed pool row stands for, e.g. " · 11 models" / " · 11 个模型". */

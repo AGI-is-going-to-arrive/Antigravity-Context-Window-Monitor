@@ -5,6 +5,9 @@
 import type { ActivityTracker } from './activity-tracker';
 import type { GMTracker, GMSummary, GMModelStats } from './gm-tracker';
 import {
+    addCacheWriteSplit, addCacheWriteTotals, cacheWriteSplit, type CacheWriteSplit, type CacheWriteTotals,
+} from './gm/types';
+import {
     buildGMPerModelStats,
     collectCycleRecordedCallIds,
     computeAdditiveTokens,
@@ -220,7 +223,9 @@ function executeDailyArchivalBody(
         snapshotCalls = buildLateMergedCallsFromDayData(dayData, ctx.pricingStore?.getCustom(), ctx.surface, ctx.dailyLedger.surface).calls;
         const result = buildGMSummaryFromLedger(dayData, ctx.pricingStore?.getCustom());
         gmSummary = result.summary;
-        costTotal = result.totalCost > 0 ? result.totalCost : undefined;
+        // Keep the priced result even at zero. The local day may cross a UTC write-rate boundary.
+        costTotal = result.totalCost > 0 || gmSummary.totalCacheCreation5m || gmSummary.totalCacheCreation1h
+            ? result.totalCost : undefined;
         costPerModel = result.costPerModel;
         resolvedSurface = result.surface ?? resolvedSurface ?? (ctx.dailyLedger.surface !== 'unknown' ? ctx.dailyLedger.surface : undefined);
         resolvedSurfaceBreakdown = result.surfaceBreakdown;
@@ -257,8 +262,13 @@ function executeDailyArchivalBody(
                 outputTokens: ms.totalOutputTokens,
                 thinkingTokens: ms.totalThinkingTokens,
                 cacheReadTokens: ms.totalCacheRead,
-            }, custom, { at: archiveDateKey, calls, callCount: ms.callCount }).totalCost;
-            if (cost > 0) { perModel[key] = cost; total += cost; }
+                cacheCreationTokens: ms.totalCacheCreation,
+                ...cacheWriteSplit(ms.totalCacheCreation5m, ms.totalCacheCreation1h),
+            }, custom, { at: archiveDateKey, calls, callCount: ms.callCount });
+            if (cost.totalCost > 0 || (cost.pricing && cost.cacheWriteTokens)) {
+                perModel[key] = cost.totalCost;
+                total += cost.totalCost;
+            }
         }
         if (total > 0) { costTotal = total; }
         costPerModel = perModel;
@@ -308,7 +318,7 @@ function executeDailyArchivalBody(
     // 6. Global reset
     ctx.activityTracker.archiveAndReset();
     ctx.gmTracker.reset();
-    const newGMSummary = ctx.gmTracker.getDetailedSummary() || ctx.gmTracker.getCachedSummary();
+    const newGMSummary = ctx.gmTracker.getDetailedSummary('readonly') || ctx.gmTracker.getCachedSummary();
 
     return {
         archived: hasActivity || !!hasGM,
@@ -505,21 +515,16 @@ function buildLateMergedCallsFromDayData(
             const at = rc.createdAt || dayData.dateKey;
             const detail = resolvePricingDetail(modelKey, custom, { at, orchestratorPricingMode: mode });
             const suppressFrozenFallback = Boolean(detail.mappedBaseKey && mode === 'strict' && detail.provenance === 'unpriced');
-            const repriced = calculateUsageCosts(modelKey, {
-                inputTokens: rc.inputTokens,
-                outputTokens: rc.outputTokens,
-                thinkingTokens: rc.thinkingTokens,
-                cacheReadTokens: rc.cacheReadTokens,
-            }, custom, {
+            const repriced = calculateUsageCosts(modelKey, rc, custom, {
                 at,
                 calls: [{ ...rc, model: modelKey }],
                 callCount: 1,
                 frozenCost: suppressFrozenFallback ? undefined : rc.estimatedCost,
                 orchestratorPricingMode: mode,
-            }).totalCost;
+            });
 
             const callSurf = normalizeUsageSurface(rc.surface ?? bucketSurface);
-            const isUnpriced = detail.pricing === null || (suppressFrozenFallback && repriced === 0);
+            const isUnpriced = repriced.pricing === null || (suppressFrozenFallback && repriced.totalCost === 0);
             calls.push({
                 callId: canonicalLogicalCallId(rc.callId),
                 createdAt: rc.createdAt,
@@ -531,8 +536,9 @@ function buildLateMergedCallsFromDayData(
                 thinkingTokens: rc.thinkingTokens,
                 cacheReadTokens: rc.cacheReadTokens,
                 cacheCreationTokens: rc.cacheCreationTokens,
+                ...cacheWriteSplit(rc.cacheCreation5mTokens, rc.cacheCreation1hTokens),
                 credits: rc.credits,
-                estimatedCost: isUnpriced ? 0 : repriced,
+                estimatedCost: isUnpriced ? 0 : repriced.totalCost,
                 ...(rc.ttftSeconds !== undefined ? { ttftSeconds: rc.ttftSeconds } : {}),
                 ...(rc.streamingSeconds !== undefined ? { streamingSeconds: rc.streamingSeconds } : {}),
                 ...(callSurf !== 'unknown' ? { surface: callSurf } : {}),
@@ -696,10 +702,10 @@ export function calculateSettledEntryCosts(
                 callCount: ms.calls,
                 frozenCost: suppressFrozenFallback ? undefined : ms.estimatedCost,
                 orchestratorPricingMode: mode,
-            }).totalCost;
-            if (cost > 0) {
-                costPerModel[modelKey] = (costPerModel[modelKey] || 0) + cost;
-                totalCost += cost;
+            });
+            if (cost.totalCost > 0 || (cost.pricing && cost.cacheWriteTokens)) {
+                costPerModel[modelKey] = (costPerModel[modelKey] || 0) + cost.totalCost;
+                totalCost += cost.totalCost;
             }
         }
         return { totalCost, costPerModel };
@@ -769,6 +775,7 @@ export function buildGMSummaryFromLedger(
         cur.thinkingTokens += stats.thinkingTokens;
         cur.cacheReadTokens += stats.cacheReadTokens;
         cur.cacheCreationTokens += stats.cacheCreationTokens;
+        addCacheWriteSplit(cur, stats);
         cur.credits += stats.credits;
         cur.knownCostUsd += stats.knownCostUsd;
         cur.unpricedCalls += stats.unpricedCalls;
@@ -790,6 +797,7 @@ export function buildGMSummaryFromLedger(
                 prev.thinkingTokens += sv.thinkingTokens;
                 prev.cacheReadTokens += sv.cacheReadTokens;
                 prev.cacheCreationTokens += sv.cacheCreationTokens;
+                addCacheWriteSplit(prev, sv);
                 prev.credits += sv.credits;
                 prev.estimatedCost += sv.estimatedCost;
                 cur.bySurface[surf] = prev;
@@ -798,9 +806,10 @@ export function buildGMSummaryFromLedger(
         workspaceBreakdown[key] = cur;
     };
 
-    const addRepricedCallsToWorkspaceBreakdown = (
-        calls: readonly import('./daily-ledger').LedgerRecordedCall[],
+    const addRepricedCalls = (
+        calls: readonly LedgerRecordedCall[],
         fallbackSurface: UsageSurface,
+        includeSurfaces = false,
     ): void => {
         for (const rc of calls) {
             const wsKey = normalizeWorkspaceKey(rc.workspace, rc.authority);
@@ -808,41 +817,32 @@ export function buildGMSummaryFromLedger(
             const modelKey = rc.modelKey || rc.modelId || 'Unknown';
             const detail = resolvePricingDetail(modelKey, custom, { at: rc.createdAt || dayData.dateKey, orchestratorPricingMode: pricingMode });
             const suppressFrozen = Boolean(detail.mappedBaseKey && pricingMode === 'strict' && detail.provenance === 'unpriced');
-            const isUnpriced = detail.pricing === null || suppressFrozen;
-            const repriced = isUnpriced ? 0 : calculateUsageCosts(modelKey, {
-                inputTokens: rc.inputTokens,
-                outputTokens: rc.outputTokens,
-                thinkingTokens: rc.thinkingTokens,
-                cacheReadTokens: rc.cacheReadTokens,
-            }, custom, {
+            const costs = calculateUsageCosts(modelKey, rc, custom, {
                 at: rc.createdAt || dayData.dateKey,
+                calls: includeSurfaces ? [{ ...rc, model: rc.modelId || modelKey }] : undefined,
                 callCount: 1,
                 frozenCost: suppressFrozen ? undefined : rc.estimatedCost,
                 orchestratorPricingMode: pricingMode,
-            }).totalCost;
-            addWorkspaceEntry(wsKey, {
+            });
+            const isUnpriced = (includeSurfaces ? costs.pricing : detail.pricing) === null || suppressFrozen;
+            const usage = {
                 calls: 1,
                 inputTokens: rc.inputTokens,
                 outputTokens: rc.outputTokens,
                 thinkingTokens: rc.thinkingTokens,
                 cacheReadTokens: rc.cacheReadTokens,
                 cacheCreationTokens: rc.cacheCreationTokens,
+                ...cacheWriteSplit(rc.cacheCreation5mTokens, rc.cacheCreation1hTokens),
                 credits: rc.credits,
-                knownCostUsd: isUnpriced ? 0 : repriced,
+            };
+            const priced = { ...usage, estimatedCost: isUnpriced ? 0 : costs.totalCost };
+            if (includeSurfaces) { addSurfaceEntry(surf, priced); }
+            addWorkspaceEntry(wsKey, {
+                ...usage,
+                knownCostUsd: priced.estimatedCost,
                 unpricedCalls: isUnpriced ? 1 : 0,
                 ...(rc.authority ? { authority: rc.authority } : {}),
-                bySurface: {
-                    [surf]: {
-                        calls: 1,
-                        inputTokens: rc.inputTokens,
-                        outputTokens: rc.outputTokens,
-                        thinkingTokens: rc.thinkingTokens,
-                        cacheReadTokens: rc.cacheReadTokens,
-                        cacheCreationTokens: rc.cacheCreationTokens,
-                        credits: rc.credits,
-                        estimatedCost: isUnpriced ? 0 : repriced,
-                    },
-                },
+                bySurface: { [surf]: priced },
             });
         }
     };
@@ -859,9 +859,20 @@ export function buildGMSummaryFromLedger(
         cur.thinkingTokens += stats.thinkingTokens;
         cur.cacheReadTokens += stats.cacheReadTokens;
         cur.cacheCreationTokens += stats.cacheCreationTokens;
+        addCacheWriteSplit(cur, stats);
         cur.credits += stats.credits;
         cur.estimatedCost += stats.estimatedCost;
         surfaceBreakdown[surf] = cur;
+    };
+
+    // Scaling historical costs cannot reprice a surface whose old tariff
+    // was zero or missing. Attribute directly when every call is retained.
+    const attributeWriteCalls = (holder: LedgerAccountBucket | LedgerSettledEntry, calls?: LedgerRecordedCall[]) => {
+        if (!calls || calls.length !== holder.totalCalls
+            || !calls.some(c => c.cacheCreation5mTokens !== undefined || c.cacheCreation1hTokens !== undefined)) { return false; }
+        hasWorkspaceAttribution ||= !!holder.workspaceBreakdown || calls.some(c => !!(c.workspace || c.authority));
+        addRepricedCalls(calls, normalizeUsageSurface(holder.surface), true);
+        return true;
     };
 
     // Merge active buckets
@@ -889,7 +900,7 @@ export function buildGMSummaryFromLedger(
                     timedOutputTokens: ms.timedOutputTokens || 0,
                     timedStreamingSeconds: ms.timedStreamingSeconds || 0,
                     cacheHitCalls: ms.cacheHitCalls || 0,
-                });
+                }, ms);
             // The ledger files per-model rows under a display name, which is also the key
             // the Pricing tab writes custom prices under, so look pricing up by that key.
             const cost = calculateLedgerModelCosts(
@@ -899,15 +910,15 @@ export function buildGMSummaryFromLedger(
                 customPricing || {},
                 dayData.dateKey,
                 orchestratorPricingMode,
-            ).totalCost;
-            if (cost > 0) {
-                costPerModel[modelKey] = (costPerModel[modelKey] || 0) + cost;
+            );
+            if (cost.totalCost > 0 || (cost.pricing && cost.cacheWriteTokens)) {
+                costPerModel[modelKey] = (costPerModel[modelKey] || 0) + cost.totalCost;
             }
-            bucketRepricedCost += cost;
-            totalCost += cost;
+            bucketRepricedCost += cost.totalCost;
+            totalCost += cost.totalCost;
         }
 
-        if (bucket.totalCalls > 0) {
+        if (bucket.totalCalls > 0 && !attributeWriteCalls(bucket, bucket.recordedCalls)) {
             if (bucket.surfaceBreakdown) {
                 const rawCostSum = Object.values(bucket.surfaceBreakdown).reduce((s, v) => s + (v?.estimatedCost || 0), 0);
                 const costScale = rawCostSum > 0 ? bucketRepricedCost / rawCostSum : 1;
@@ -939,7 +950,7 @@ export function buildGMSummaryFromLedger(
                 hasWorkspaceAttribution = true;
             }
             if (Array.isArray(bucket.recordedCalls) && bucket.recordedCalls.length === bucket.totalCalls && bucketHasWorkspace) {
-                addRepricedCallsToWorkspaceBreakdown(bucket.recordedCalls, normalizeUsageSurface(bucket.surface));
+                addRepricedCalls(bucket.recordedCalls, normalizeUsageSurface(bucket.surface));
             } else if (bucket.workspaceBreakdown) {
                 for (const [wk, wv] of Object.entries(bucket.workspaceBreakdown)) {
                     if (wv && wv.calls > 0) { addWorkspaceEntry(wk, wv); }
@@ -986,12 +997,12 @@ export function buildGMSummaryFromLedger(
         const settledCosts = calculateSettledEntryCosts(entry, dayData.dateKey, customPricing, orchestratorPricingMode);
         totalCost += settledCosts.totalCost;
         for (const [mk, mc] of Object.entries(settledCosts.costPerModel)) {
-            if (mc > 0) {
+            if (mc >= 0) {
                 costPerModel[mk] = (costPerModel[mk] || 0) + mc;
             }
         }
 
-        if (entry.totalCalls > 0) {
+        if (entry.totalCalls > 0 && !attributeWriteCalls(entry, entry.settledCalls)) {
             if (entry.surfaceBreakdown) {
                 const rawCostSum = Object.values(entry.surfaceBreakdown).reduce((s, v) => s + (v?.estimatedCost || 0), 0);
                 const costScale = rawCostSum > 0 ? settledCosts.totalCost / rawCostSum : 1;
@@ -1023,7 +1034,7 @@ export function buildGMSummaryFromLedger(
                 hasWorkspaceAttribution = true;
             }
             if (Array.isArray(entry.settledCalls) && entry.settledCalls.length === entry.totalCalls && entryHasWorkspace) {
-                addRepricedCallsToWorkspaceBreakdown(entry.settledCalls, normalizeUsageSurface(entry.surface));
+                addRepricedCalls(entry.settledCalls, normalizeUsageSurface(entry.surface));
             } else if (entry.workspaceBreakdown) {
                 for (const [wk, wv] of Object.entries(entry.workspaceBreakdown)) {
                     if (wv && wv.calls > 0) { addWorkspaceEntry(wk, wv); }
@@ -1072,7 +1083,7 @@ export function buildGMSummaryFromLedger(
                 mergeModelIntoBreakdown(modelBreakdown, telemetryByModel, modelKey, ms.calls,
                     ms.inputTokens, ms.outputTokens, ms.thinkingTokens,
                     ms.cacheReadTokens, ms.cacheCreationTokens, ms.credits,
-                    telemetry);
+                    telemetry, ms);
             }
         } else {
             const allocated = allocateSettledEntryByModel(entry);
@@ -1094,7 +1105,9 @@ export function buildGMSummaryFromLedger(
     }
 
     // Finalize weighted averages & telemetry sample counts on each model row
+    const writes: CacheWriteTotals = {};
     for (const [modelKey, ms] of Object.entries(modelBreakdown)) {
+        addCacheWriteTotals(writes, ms.totalCacheCreation5m, ms.totalCacheCreation1h);
         const acc = telemetryByModel[modelKey];
         if (!acc) { continue; }
         ms.avgTTFT = acc.ttftCount > 0 ? acc.ttftSum / acc.ttftCount : 0;
@@ -1119,6 +1132,7 @@ export function buildGMSummaryFromLedger(
         totalOutputTokens: totalOut,
         totalCacheRead: totalCacheRead,
         totalCacheCreation: totalCacheCreation,
+        ...writes,
         totalThinkingTokens: totalThinking,
         contextGrowth: [],
         fetchedAt: new Date().toISOString(),
@@ -1215,6 +1229,7 @@ function mergeModelIntoBreakdown(
     cacheCreation: number,
     credits: number,
     telemetry?: LedgerModelTelemetry,
+    writes?: CacheWriteSplit,
 ): void {
     let ms = breakdown[modelKey];
     if (!ms) {
@@ -1243,6 +1258,7 @@ function mergeModelIntoBreakdown(
     ms.totalThinkingTokens += thinkingTokens;
     ms.totalCacheRead += cacheRead;
     ms.totalCacheCreation += cacheCreation;
+    if (writes) { addCacheWriteTotals(ms, writes.cacheCreation5mTokens, writes.cacheCreation1hTokens); }
     ms.totalCredits += credits;
 
     let acc = telemetryByModel[modelKey];
@@ -1278,7 +1294,7 @@ function mergeModelIntoBreakdown(
  * Kept for backward compatibility when DailyLedger is empty.
  */
 function buildGMSummaryLegacy(ctx: DailyArchivalContext): GMSummary | null {
-    const liveSummary = ctx.gmTracker.getArchivalSummary();
+    const liveSummary = ctx.gmTracker.getArchivalSummary('readonly');
     const liveCalls = liveSummary?.totalCalls || 0;
     const lastCalls = ctx.lastGMSummary?.totalCalls || 0;
     return (ctx.lastGMSummary && lastCalls > liveCalls)
@@ -1626,6 +1642,7 @@ export function mergeArchivedAndLiveRecords(options: MergeArchivedAndLiveOptions
                                 rebuilt.totalThinkingTokens += rc.thinkingTokens;
                                 rebuilt.totalCacheRead += rc.cacheReadTokens;
                                 rebuilt.totalCacheCreation += rc.cacheCreationTokens;
+                                addCacheWriteTotals(rebuilt, rc.cacheCreation5mTokens, rc.cacheCreation1hTokens);
                                 rebuilt.totalCredits += rc.credits;
                                 rebuilt.totalEstimatedCost += rc.estimatedCost;
                                 rebuilt.recordedCallIds.push(rc.callId);
@@ -1639,6 +1656,7 @@ export function mergeArchivedAndLiveRecords(options: MergeArchivedAndLiveOptions
                                 ms.thinkingTokens += rc.thinkingTokens;
                                 ms.cacheReadTokens += rc.cacheReadTokens;
                                 ms.cacheCreationTokens += rc.cacheCreationTokens;
+                                addCacheWriteSplit(ms, rc);
                                 ms.credits += rc.credits;
                                 ms.estimatedCost += rc.estimatedCost;
                                 rebuilt.modelStats[rc.modelKey] = ms;
@@ -1659,6 +1677,7 @@ export function mergeArchivedAndLiveRecords(options: MergeArchivedAndLiveOptions
                                     wb.thinkingTokens += rc.thinkingTokens;
                                     wb.cacheReadTokens += rc.cacheReadTokens;
                                     wb.cacheCreationTokens += rc.cacheCreationTokens;
+                                    addCacheWriteSplit(wb, rc);
                                     wb.credits += rc.credits;
                                     wb.knownCostUsd += knownCost;
                                     if (rc.unpriced) { wb.unpricedCalls++; }
@@ -1673,6 +1692,7 @@ export function mergeArchivedAndLiveRecords(options: MergeArchivedAndLiveOptions
                                     sb.thinkingTokens += rc.thinkingTokens;
                                     sb.cacheReadTokens += rc.cacheReadTokens;
                                     sb.cacheCreationTokens += rc.cacheCreationTokens;
+                                    addCacheWriteSplit(sb, rc);
                                     sb.credits += rc.credits;
                                     sb.estimatedCost += knownCost;
                                     wb.bySurface[surf] = sb;

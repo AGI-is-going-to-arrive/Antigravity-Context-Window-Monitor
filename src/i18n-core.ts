@@ -1119,9 +1119,9 @@ export const V2_GLOSSARY: Readonly<Record<GlossaryKey, GlossaryEntry>> = {
     },
     'cache.gemini': {
         zhPlain: '上次输入复用 {p}% · 已间隔 {age}',
-        zhTechnical: '实证隐式 LRU 复用 {p}% · 停顿 {age}',
+        zhTechnical: '实测缓存复用 {p}% · 停顿 {age}',
         enPlain: 'Last input reuse {p}% · {age} idle',
-        enTechnical: 'Implicit LRU reuse {p}% · {age} idle',
+        enTechnical: 'Measured cache reuse {p}% · {age} idle',
         isProse: true,
     },
     'cache.claude5m': {
@@ -1487,8 +1487,8 @@ const QUOTA_WEIGHTS_TIP: DualLayerTipCopy = {
     plainSummaryEn: 'Models in a group share quota. The 5-hour and weekly limits reset separately. Check which has less left.',
     whenToCareZh: '模型组合和输入复用会影响折算金额。估值下降不代表服务商降低了配额。',
     whenToCareEn: 'Model mix and input reuse affect the estimate. A lower value does not establish a quota cut.',
-    techProvenanceZh: '经验折算 C_pool = Σ(w_m·Δcost_m)/ΣΔq。Neon、Hydrogen 权重 1，Carbon、Argon 先验 3，编排模型取对应底座。周池约为短时池 4 倍属经验值。未定价时可能仅能部分估算。',
-    techProvenanceEn: 'Empirical C_pool = Σ(w_m·Δcost_m)/ΣΔq. Neon and Hydrogen use 1, Carbon and Argon a prior of 3. Orchestrator follows the base. The 4× weekly ratio is empirical. Unpriced routes can limit coverage.',
+    techProvenanceZh: '经验折算 C_pool = Σ(w_m·Δcost_m)/ΣΔq。按模型权重折算每次费用，再除以配额消耗比例。缺少单价或权重时，估算可能不完整。',
+    techProvenanceEn: 'Empirical C_pool = Σ(w_m·Δcost_m)/ΣΔq. Each cost is weighted by model before dividing the sum by the fraction of quota used. Missing rates or weights can limit coverage.',
 };
 
 export const DUAL_LAYER_TIPS: Readonly<Record<DualLayerTipTopic, DualLayerTipCopy>> = {

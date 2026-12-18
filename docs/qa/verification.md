@@ -8,13 +8,13 @@ This is a checklist. Record results per commit, build ID, platform, runtime and 
 
 ## Local checks · 本地检查
 
-Use a disposable full Git checkout with a supported [Node version](../../package.json). Run each step only after the previous step succeeds. Packaging rebuilds bundles. `--require-all` produces a manifest for the App ZIP, App tarball and IDE VSIX together.
+Use a disposable full Git clone with a supported [Node version](../../package.json). Run each step only after the previous step succeeds. Packaging rebuilds bundles. `--require-all` produces a manifest for the App ZIP, App tarball and IDE VSIX together.
 
 使用完整的独立 Git 克隆和[项目指定的 Node 版本](../../package.json)，前一步成功后再执行下一步。打包会重新生成构建产物。`--require-all` 为 App ZIP、App tar.gz 和 IDE VSIX 生成同一份校验清单。
 
-The 2.0.1 release limits the App ZIP to 704 KiB (720,896 bytes). The IDE VSIX limits remain 680 KiB compressed and 1.80 MiB unpacked. Both packaging and distribution checks enforce these limits.
+For 2.0.2, check the [packager](../../scripts/package-app-plugin.mjs) and [distribution limits](../../scripts/test-dist.mjs). The App ZIP allows 720,896 bytes. The IDE VSIX allows 696,320 bytes compressed and 1,887,436 bytes unpacked. Measure README and changelog after link rewriting. The packaged README threshold is 20,480 bytes.
 
-2.0.1 的 App ZIP 上限为 704 KiB（720,896 字节）。IDE VSIX 仍限制为压缩后 680 KiB、解压后 1.80 MiB。打包和分发检查都会核对这些上限。
+核对 2.0.2 的[打包](../../scripts/package-app-plugin.mjs)和[分发限制](../../scripts/test-dist.mjs)。App ZIP 上限为 720,896 字节。IDE VSIX 压缩后上限为 696,320 字节，解压后为 1,887,436 字节。按包内链接改写后的 README 和变更日志核算大小，包内 README 的阈值为 20,480 字节。
 
 The distribution check reads the v1.18.5 installer from Git history for backward compatibility. In a shallow clone, fetch the v1.18.5 tag and its objects first. A source ZIP alone lacks that history.
 
@@ -37,6 +37,10 @@ npm run test:dist
 Where the official CLI is installed, run `agy plugin validate --strict --json dist/antigravity-context-monitor-app`. Compare the ZIP, tarball and VSIX SHA-256 values to `dist/SHA256SUMS.txt`. A local App-only build does not validate the VSIX. [Browser fixtures](../../tests/e2e) use synthetic data. Static checks only establish the rules they inspect.
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
+
+Only after release approval, use the four assets named in the [2.0.2 notes](../releases/2.0.2.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+
+仅在发布获批后，才可向 GitHub 发布 [2.0.2 说明](../releases/2.0.2.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
 ## Runtime evidence · 运行证据
 
@@ -76,6 +80,43 @@ Vitest requires at least one assertion in each passing test. The report records 
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
 
+## 2.0.2 regression checks · 2.0.2 回归检查
+
+Use temporary profiles, synthetic history and mocked host replies. Record App and IDE results separately. / 使用临时配置、合成历史和模拟宿主响应，分开记录 App 与 IDE 结果。
+
+- **Picker / 可选模型** — Add, rename and remove entries. Delay the old catalog reply and verify that it cannot replace the new metadata. Vary only order, selection or quota and check that this does not restart discovery. Simulate an unavailable catalog and check the [retry limit](../architecture.md#catalog). Inspect requests for any code, credential or price downloads. / 增删选项并更名，延迟返回旧目录，确认它不会覆盖新元数据。只改变顺序、选中项或配额，确认不会重新发起发现流程。模拟目录不可用，核对[重试上限](../zh/architecture.md#catalog)。检查刷新过程中是否下载代码、凭据或价目表。
+- **Identity / 模型身份** — Check the [four Helium levels and two inactive tiered routes](../telemetry-and-pricing.md#helium). A duplicate route label must not add a picker option or replace a picker ID. Compare old and new Carbon, Neon and Hydrogen names. Keep a bare family ambiguous. Compare a saved Hydrogen worker with a verified live Helium worker sharing M669. / 核对 [Helium 四档和两条未启用的分级路由](../zh/telemetry-and-pricing.md#helium)。同名路由不得增加可选项或替换原选项的 ID。对照 Carbon、Neon、Hydrogen 的新旧名称。只有系列名时不得推断档位。对照共用 M669 的历史 Hydrogen 与实时目录已核实的 Helium 执行模型。
+- **Routing / 路由** — For M667 and M537 in both host fixtures, use `{"executionModel":"MODEL_PLACEHOLDER_M669"}` as the `plan-execute-config` string. Supply the Helium worker catalog entry separately. Check that changing descriptive text alone cannot reroute a planner or add a worker call to the ledger. / 在两端测试数据中，将 M667 和 M537 的 `plan-execute-config` 字符串设为 `{"executionModel":"MODEL_PLACEHOLDER_M669"}`，另提供 Helium 执行模型的目录条目。检查仅修改描述文字不会改变规划模型的路由或在账本中增加执行调用。
+- **Pricing / 计价** — With no overrides, test Helium just before and at 2026-12-18 00:00 UTC, then with a missing timestamp. Reproduce the $0.2265 example before display rounding. Check strict and mapped worker pricing. For a newly discovered model with no matching rate, verify that the price fields are blank and editable. Enter an exact custom price, reset it and check that the fields return to blank without a remote lookup. / 清空临时配置中的自定义价格，测试 2026-12-18 00:00 UTC 前后及时间缺失的 Helium 调用。核对显示舍入前的 0.2265 美元算例。检查执行模型的严格与映射计价。对缺少匹配单价的新模型，核对价格栏留空且可编辑。填写精确匹配的自定义价格再重置，确认价格栏恢复为空，且未远程查价。
+- **Cache writes / 缓存写入** — Check the [four rates](../telemetry-and-pricing.md#gemini-4-writes) just before and at 2027-01-12 00:00 UTC. Verify that 400,000 measured five-minute Neon writes contribute $1.50 after the change. Repeat with a missing lifetime, one-hour writes and an undated call. None should inherit the five-minute fee. Switch M669 between Hydrogen and Helium and verify that Helium remains outside this schedule. / 在 2027-01-12 00:00 UTC 前一刻和生效时刻核对[四项费率](../zh/telemetry-and-pricing.md#gemini-4-writes)。生效后，Neon 明确上报的 400,000 个 5 分钟缓存写入词元应计 1.50 美元。分别测试有效期缺失、1 小时写入和无日期调用，均不应套用 5 分钟费率。将 M669 在 Hydrogen 和 Helium 间切换，确认 Helium 不受此次调价影响。
+- **Custom prices / 自定义价格** — With the shield on, check [live aliases, tooltips and input attributes](../../tests/pricing-recognition.test.ts). Edit a safe model ID. An unresolved private key must prevent saving over existing prices. / 开启盾牌，核对[实时别名、提示和输入框属性](../../tests/pricing-recognition.test.ts)。使用安全的模型标识编辑价格。若私密键无法解析，应阻止保存，避免覆盖已有价格。
+- **Write lifetimes / 写入有效期** — Test [separate counts](../../tests/gm-cache-write-ttl.test.ts) across settlement, reload and repricing. With no overrides, check that the Claude 5.5 write rates are unavailable just before 2026-10-07 00:00 UTC. At that time, charge each lifetime once and leave any unsplit remainder unclassified. / [分别记录两档写入量](../../tests/gm-cache-write-ttl.test.ts)，核对结算、重载和重新计价结果。无自定义价格时，核对 Claude 5.5 在 2026-10-07 UTC 零时前一刻无适用写入费率，生效时两档写入各计一次，未分类的余量不分摊。
+- **Offline restore / 离线恢复** — Restore the [v1.18.5 single-model fixture](../../tests/activity-v1185-preservation.test.ts) without request history. Save and reopen twice. Replay overlapping steps and check checkpoint counts, token totals, cursor and the [serialized error marker](../../tests/legacy-error-step-projection.test.ts) in current and archived timelines. / 在没有请求历史时恢复 [v1.18.5 单模型样例](../../tests/activity-v1185-preservation.test.ts)，保存并重开两次。回放重叠步骤，检查检查点数、词元合计、进度和当前及归档时间线中的[已保存错误标记](../../tests/legacy-error-step-projection.test.ts)。
+- **Concurrent edits / 并发修改** — Use [two writers](../../tests/activity-storage-conflicts.test.ts). Save separate events, reload settings with a pending edit, save again and reopen. Require each event once, including in both copies of a shared archive. / 用[两个写入端](../../tests/activity-storage-conflicts.test.ts)分别新增事件，有待保存更改时重载设置，再次保存并重开。每个事件应各出现一次，共用归档的两处记录也要分别核对。
+- **Invalid activity / 无效活动历史** — Inject extra text or an unexpected fingerprint. Check the IDE warning and commands and the [Sidecar log](../../tests/sidecar-idle-backoff-and-gm-cache.test.ts). Compare the original v1 bytes after a settings save and shutdown. Without a verified v2 generation the save must fail. With one, an independent language preference can persist without replacing the verified timeline. / 分别加入多余正文或意外指纹。检查 IDE 警告和命令以及 [Sidecar 日志](../../tests/sidecar-idle-backoff-and-gm-cache.test.ts)。保存设置并关闭后逐字节核对 v1 原文件。若没有已核验的 v2 数据，此次保存应失败。若已有，独立的语言偏好可保存，已核验的时间线应保持不变。
+- **Recovery / 恢复** — Rehearse a [rollback](../architecture.md#backup) with both writers inactive. Save the newer fixture separately, restore the old packages and matching state plus shards, then check the running builds, recent calls and historical totals. / 两端停止写入后，用临时数据演练[回退](../zh/architecture.md#backup)。另存新版数据，配套恢复旧包、状态文件及全部分片，再核对运行构建、近期请求与历史合计。
+
+<a id="replay"></a>
+
+### Synthetic replay · 合成数据回放
+
+Run the [replay tests](../../tests/gm-replay.test.ts) and [benchmark](../../scripts/benchmark-gm-replay.mjs) in a disposable source copy with development dependencies installed. The benchmark uses mock replies. / 在已安装开发依赖的临时源码副本中执行[回放测试](../../tests/gm-replay.test.ts)和[基准测试](../../scripts/benchmark-gm-replay.mjs)。基准测试使用模拟响应。
+
+```sh
+npm test -- tests/gm-replay.test.ts tests/gm-replay-tables.test.ts tests/gm-replay-integrity.test.ts
+npm test -- tests/activity-v1185-preservation.test.ts tests/legacy-error-step-projection.test.ts tests/activity-storage-conflicts.test.ts
+npm test -- tests/pricing-recognition.test.ts tests/gm-cache-write-ttl.test.ts
+node --expose-gc scripts/benchmark-gm-replay.mjs
+```
+
+Check that a read-only table stays within one conversation and one read. Detect same-size edits. Match one tool and cache record against two competing calls and verify neither inherits it. A fresh zero must replace an older positive count. Confirm calls 1 and 3, restore and retry call 2. After a branch change, discard confirmations after the split.
+
+核对只读表仅在同一次读取的同一会话内复用，能识别大小不变的修改。一条工具和缓存记录同时匹配两条调用且有歧义时，两条调用都不应继承该明细。新的实测零值应替换旧的正数。确认第 1、3 条调用后，恢复并重试第 2 条。替换分支后，分叉点之后的旧确认记录应失效。
+
+For comparisons, use the same script, Node version, machine and fixture date. Check the summary digests and tool table counts before comparing medians for idle and active polls, snapshots and retries with and without step IDs. Synthetic timings cannot establish a speedup in either host.
+
+对比时使用相同脚本、Node 版本、机器和样本日期。先核对摘要哈希和工具调用表数量，再比较空闲与活动轮询、快照读取，以及有无步骤 ID 时重试耗时的中位数。合成数据耗时无法证明任一宿主的实际提速幅度。
+
 ## Regression checks · 回归检查
 
 - **Storage / 存储** — Seed a disposable v1 state with large workspace snapshots, migrate and warm up. Repeat identical and timestamp-only account updates, advancing `lastSeen` by 15 seconds over two minutes. Count state and shard writes separately from process-wide I/O. Change quota, restart and verify data. Race a timestamp update with a second writer’s quota change, switch or removal. / 使用含大型工作区快照的临时 v1 状态。迁移并预热后，重复提交相同读数，再每 15 秒推进一次 `lastSeen`，持续两分钟。分别统计状态与分片写入和进程总 I/O。更新配额并重启核验，再复测双端并发更新、切号和移除。
@@ -83,20 +124,32 @@ Vitest 要求通过的用例至少执行一次断言。报告记录实测 `asser
 - **History / 历史** — Seed a session with model A on one day and model B on another. Check combined filters, undated legacy calls, repeated step identifiers, local midnight and return navigation. Verify partial pricing, pending history and unavailable exports. / 构造跨日更换模型的会话，核对组合筛选、无日期旧记录、重复步骤标识、本地午夜和返回定位。检查部分计价、历史核验中和暂不可导出状态。
 - **Privacy and settings / 隐私与设置** — Use synthetic names. Toggle the shield before a delayed refresh, then check visible labels, accessible names, tooltips and details. Use disposable rules files for conflicts, blank saves and changed paths. / 用虚构名称测试迟到刷新，切换盾牌后核对可见文本、无障碍名称、提示和详情。用临时规则文件验证编辑冲突、空保存和路径变化。
 
+## Optional installed App smoke test · 可选 App 安装包冒烟测试
+
+After `node scripts/package-app-plugin.mjs --require-all`, run `npm run test:app` with the official `agy` CLI available. The runner verifies the App ZIP against `dist/SHA256SUMS.txt`, installs it in an isolated temporary home and enables the local plugin with `agy`. A synthetic host exercises the installed runtime’s narrow (`/`) and full (`/full`) panels. Verify a signed-in account separately in the running App.
+
+执行 `node scripts/package-app-plugin.mjs --require-all` 后，在已安装官方 `agy` CLI 的环境中运行 `npm run test:app`。脚本按 `dist/SHA256SUMS.txt` 校验 App ZIP，在隔离的临时主目录中安装插件，并通过 `agy` 在本机启用。模拟宿主通过安装后的运行时检查窄面板（`/`）和宽面板（`/full`）。实际账号仍需在运行中的 App 内登录后另行验证。
+
 ## Optional native IDE test · 可选原生 IDE 测试
 
-After packaging and generating `dist/SHA256SUMS.txt`, run `npm run test:ide` on a desktop with Antigravity IDE installed. This separate [smoke test](../../tests/installed-ide-ui.cjs) opens a dedicated IDE test window. It checks the VSIX checksum and compares the installed extension with `dist-stage/ide/extension.js`. It uses a temporary home, user data directory and extensions directory. The test host checks activation and registration of the four commands. It requests each of the seven tab destinations, refreshes and runs the activity shortcut, checking that the same panel stays open. Verify the selected tab and rendered content separately in the running IDE.
+After `--require-all`, run `npm run test:ide` on a desktop with Antigravity IDE installed. The [runner](../../tests/installed-ide-ui.cjs) verifies the VSIX checksum and compares the installed extension with `dist-stage/ide/extension.js`. It opens a dedicated test window with temporary home, profile and extension directories. For privacy, this profile disables the monitor’s automatic GitHub update checks and `agy usage` queries.
 
-完成打包并生成 `dist/SHA256SUMS.txt` 后，可在装有 Antigravity IDE 的桌面运行 `npm run test:ide`。[这项实机检查](../../tests/installed-ide-ui.cjs)单独执行，打开专用 IDE 测试窗口。脚本核验 VSIX 摘要，将安装后的扩展与 `dist-stage/ide/extension.js` 对照，使用临时主目录、用户数据目录与扩展目录。测试宿主检查扩展激活和四个命令的注册情况，依次请求七个标签页，执行刷新和活动面板快捷命令，并核对面板复用。另在运行中的 IDE 检查标签选中状态与显示内容。
+执行 `--require-all` 后，在装有 Antigravity IDE 的桌面运行 `npm run test:ide`。[脚本](../../tests/installed-ide-ui.cjs)校验 VSIX 摘要，将安装后的扩展与 `dist-stage/ide/extension.js` 对照。专用测试窗口使用临时主目录、用户配置和扩展目录。为保护隐私，该配置会关闭监控器的 GitHub 自动更新检查和 `agy usage` 自动查询。
+
+Check activation, four registered commands and panel reuse across seven tab destinations, refresh and the activity shortcut. Verify tab selection and rendered content separately in the running IDE.
+
+核对扩展激活、四个命令的注册情况，以及切换七个标签页、刷新和执行活动快捷命令时是否复用面板。在运行中的 IDE 另行核对标签选中状态和显示内容。
 
 | OS | Executable / 启动路径 |
 | --- | --- |
 | macOS, Ubuntu / Linux | Use `antigravity-ide` on `PATH` or set `ACM_IDE_CLI` to the CLI executable path. / 使用 `PATH` 中的 `antigravity-ide`，也可用 `ACM_IDE_CLI` 指定 CLI 可执行文件路径。 |
 | Windows | Set `ACM_IDE_CLI` to the absolute path of the IDE’s `.exe`. / 必须将 `ACM_IDE_CLI` 设为 IDE 的 `.exe` 绝对路径。 |
 
-This flow passed on macOS during 2.0 development. It checks native commands and panel reuse. Verify rendered data, live conversations, other platforms and the App separately.
+### Legacy error migration · 旧版错误标记迁移
 
-2.0 开发期间，此流程已在 macOS 实测通过。结论限于原生命令和面板复用。面板数据、实时会话、其他平台及 App 仍须分别验证。
+Run `npm run test:ide -- --legacy-error` separately with the same VSIX and checksum manifest. The runner seeds a fresh temporary profile with the [v1.18.5 single-model fixture](../../tests/fixtures/released-activity.ts) before activation. After the standard checks, it requires `telemetry-v2/manifest.json` and verifies that the active timeline, archived steps and archive summary retain the `ERROR_MESSAGE` marker without a step fingerprint. The active totals must remain **1 checkpoint, 75 input tokens and 5 output tokens**. Require exit code 0 and `"legacyHistoryPreserved": true` in the final JSON.
+
+使用同一份 VSIX 和校验清单，单独运行 `npm run test:ide -- --legacy-error`。脚本在激活前向全新的临时配置写入 [v1.18.5 单模型样例](../../tests/fixtures/released-activity.ts)。完成常规检查后，脚本会确认 `telemetry-v2/manifest.json` 存在，并核对当前时间线、归档步骤和归档摘要均保留不含步骤指纹的 `ERROR_MESSAGE` 标记。当前合计须保持为 **1 个检查点、75 个输入词元和 5 个输出词元**。要求退出码为 0，且最终 JSON 含 `"legacyHistoryPreserved": true`。
 
 ## Native hosts · 原生宿主
 

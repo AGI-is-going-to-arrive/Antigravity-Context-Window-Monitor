@@ -5,8 +5,10 @@ import { getCopyRegister, getLanguage, tBi } from './i18n';
 import type { GMSummary } from './gm-tracker';
 import {
     PricingStore,
+    GEMINI_4_WRITE_CHANGE,
     PRICING_LAST_UPDATED,
     calculateCosts,
+    findPricing,
     resolvePricingDetail,
     calculateLedgerModelCosts,
     selectPricingModel,
@@ -21,6 +23,7 @@ import {
     type OrchestratorPricingMode,
     type PricingProvenance,
 } from './pricing-store';
+import { HELIUM_STANDARD_API } from './pricing-families';
 import { esc, richTipAttrs, tBiHtml, toSafeTipKey } from './webview-helpers';
 import { ICON } from './webview-icons';
 import {
@@ -36,10 +39,14 @@ import {
     getModelBaseName,
     resolveModelId,
     getModelDisplayName,
+    getModelSpecs,
     getModelThinkingEffortLabel,
     localizePickerEffortLabel,
     type OrchestratorSettings,
 } from './models';
+import { isPlatformModelId } from './core/model-catalog-sync';
+import { isSafeModelKey } from './core/model-effort';
+import { maskedOutputKeys } from './core/privacy-mask';
 import type { LedgerSettledEntry, LedgerAccountBucket } from './daily-ledger';
 
 export type PricingCostBasis = 'with_cache' | 'uncached_list';
@@ -89,8 +96,15 @@ export interface CacheVsUncachedSummary {
     deltaDisplay: string;
 }
 
+function uncachedCost(row: ModelCostRow): number {
+    if (!row.pricing || row.costBreakdownUnavailable) { return row.totalCost; }
+    const tokens = row.inputTokens + row.cacheTokens + (row.cacheWriteTokens ?? 0);
+    const prompt = row.uncachedPromptCost ?? (tokens * row.pricing.input / 1_000_000);
+    return prompt + row.outputCost + row.thinkingCost;
+}
+
 export function computeCacheVsUncachedSummary(
-    rows: readonly (ModelCostRow & { cacheWriteTokens?: number; cacheWriteCost?: number })[],
+    rows: readonly ModelCostRow[],
     options: {
         currency?: CurrencyInput;
         costBasis?: PricingCostBasis;
@@ -126,13 +140,7 @@ export function computeCacheVsUncachedSummary(
         hasPriced = true;
         const rowEff = Math.max(0, Number(r.totalCost) || 0);
         effSum += rowEff;
-        if (r.costBreakdownUnavailable) {
-            listSum += rowEff;
-        } else {
-            const promptTokens = (r.inputTokens || 0) + (r.cacheTokens || 0) + (r.cacheWriteTokens || 0);
-            const uncachedPromptCost = (promptTokens * r.pricing.input) / 1_000_000;
-            listSum += uncachedPromptCost + (r.outputCost || 0) + (r.thinkingCost || 0);
-        }
+        listSum += uncachedCost(r);
     }
 
     const allNoEvidence = !anyEvidence && !hasPriced && !hasUnpriced;
@@ -306,6 +314,8 @@ export function buildCustomTariffModalHtml(
 }
 
 export interface PricingTabOptions {
+    /** Project model names and editor keys only after resolving prices. */
+    privacyMasked?: boolean;
     /** Same clock as the host's monthly archive query. */
     now?: number;
     /** Recorded ledger day for settled usage without individual call times. */
@@ -359,6 +369,20 @@ function resolvePricingTabCurrency(options?: PricingTabOptions): CurrencyInput {
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
+// An account label, SKU or stored display key may itself carry an email or
+// local path. Never use a redacted label as a persistence key. A platform ID
+// is safe when it round-trips to that same model.
+function publicPricingKey(value: string): string {
+    if (/^claude-(?:opus|sonnet)-5-5@default$/.test(value)) { return value; }
+    if (!/[@\\]|%40|(?:^|\s)(?:[A-Za-z]:)?\/\S|:\/\//i.test(value)) { return value; }
+    const id = resolveModelId(value);
+    return isPlatformModelId(id) ? id : '';
+}
+
+function publicPricingLabel(value: string): string {
+    return publicPricingKey(value) || tBi('Private model', '已隐藏的模型');
+}
+
 export function buildPricingTabContent(
     summary: GMSummary | null | undefined,
     store: PricingStore,
@@ -374,6 +398,7 @@ export function buildPricingTabContent(
     const now = new Date(options?.now ?? Date.now());
     const technical = (options?.copyRegister ?? getCopyRegister()) === 'technical';
     const custom = store.getCustom();
+    const masked = options?.privacyMasked === true;
     let pendingArchiveCost = 0;
     const hasActive = !!((todayLedgerActive && todayLedgerActive.some(b => b.totalCalls > 0)) || (summary && summary.totalCalls > 0));
     const hasSettled = !!(ledgerSettled && ledgerSettled.length > 0);
@@ -397,7 +422,8 @@ export function buildPricingTabContent(
             const baseName = getModelBaseName(modelKey) || displayName;
             // Retained call timestamps keep rate changes from re-pricing old
             // usage; custom prices still apply consistently to every call.
-            const { pricing, provenance, mappedBaseLabel, inputCost, outputCost, cacheCost, thinkingCost, totalCost, costBreakdownUnavailable, usesHistoricalRates } =
+            const { pricing, provenance, mappedBaseLabel, inputCost, outputCost, cacheCost, cacheWriteTokens, cacheWriteCost,
+                uncachedPromptCost, thinkingCost, totalCost, costBreakdownUnavailable, usesHistoricalRates } =
                 calculateLedgerModelCosts(modelKey, ms, { recordedCalls }, custom, ledgerDateKey, mode);
             subtotal += totalCost;
 
@@ -406,6 +432,9 @@ export function buildPricingTabContent(
                 existing.inputCost += inputCost;
                 existing.outputCost += outputCost;
                 existing.cacheCost += cacheCost;
+                existing.cacheWriteTokens = (existing.cacheWriteTokens ?? 0) + (cacheWriteTokens ?? 0);
+                existing.cacheWriteCost = (existing.cacheWriteCost ?? 0) + (cacheWriteCost ?? 0);
+                existing.uncachedPromptCost = (existing.uncachedPromptCost ?? 0) + (uncachedPromptCost ?? 0);
                 existing.thinkingCost += thinkingCost;
                 existing.totalCost += totalCost;
                 existing.inputTokens += ms.inputTokens;
@@ -420,7 +449,7 @@ export function buildPricingTabContent(
                 }
             } else {
                 mergedRowsMap.set(baseName, {
-                    name: displayName, responseModel: modelKey,
+                    name: displayName, responseModel: modelKey, cacheWriteTokens, cacheWriteCost, uncachedPromptCost,
                     inputCost, outputCost, cacheCost, thinkingCost, totalCost,
                     inputTokens: ms.inputTokens,
                     outputTokens: Math.max(0, ms.outputTokens - ms.thinkingTokens),
@@ -534,22 +563,25 @@ export function buildPricingTabContent(
         '按 API 单价估算，与订阅扣费分开。以下金额不随日历筛选变化。',
     )} · ${esc(resolveCurrencyConfig(currency).preset.code)}</div><div class="prc-overview">`);
     if (monthBreakdown) {
-        parts.push(buildMonthlyCostSummary(monthBreakdown, activeGrandTotal, rows, pendingArchiveCost, hasUnmeteredImageUsage, currency, now, scope));
+        parts.push(buildMonthlyCostSummary(monthBreakdown, activeGrandTotal, rows, pendingArchiveCost, hasUnmeteredImageUsage, currency, now, scope, masked));
     }
 
     // Highlight the actual called model's editor even if the response uses a
     // shared family or names a different model.
     const calledModelKeys = new Set<string>();
     for (const r of rows) {
-        if (r.totalCost > 0 || r.inputTokens > 0 || r.outputTokens > 0 || r.thinkingTokens > 0 || r.cacheTokens > 0) {
+        if (r.totalCost > 0 || r.inputTokens > 0 || r.outputTokens > 0 || r.thinkingTokens > 0 || r.cacheTokens > 0 || r.cacheWriteTokens) {
             const model = selectPricingModel(r.name, r.responseModel, custom);
             calledModelKeys.add(samePricingModel(model, r.responseModel) ? r.responseModel : model);
         }
     }
 
     const hasCosts = hasGM && rows.length > 0;
+    const displayRows = masked ? rows.map(row => ({
+        ...row, name: publicPricingLabel(row.name), responseModel: publicPricingKey(row.responseModel),
+    })) : rows;
     parts.push(hasCosts
-        ? buildCostPanel(rows, activeGrandTotal + pendingArchiveCost, summary, ledgerSettled, todayLedgerActive, hasUnmeteredImageUsage, currency, options?.costBasis ?? 'with_cache', scope, technical)
+        ? buildCostPanel(displayRows, activeGrandTotal + pendingArchiveCost, summary, ledgerSettled, todayLedgerActive, hasUnmeteredImageUsage, currency, options?.costBasis ?? 'with_cache', scope, technical)
         : `<p class="prc-scope">${esc(scope)} ${tBiHtml('No model details in the current ledger.', '当前账本暂无可展示的模型明细。')}</p>`);
 
     parts.push('</div>', buildUpcomingRateChangeBanner(now.getTime()));
@@ -560,8 +592,8 @@ export function buildPricingTabContent(
         <summary>${tBiHtml('Adjust model prices & orchestrator estimates', '校准模型单价与编排估算')}
             <small>${tBiHtml(`${count} custom · ${mode === 'strict' ? 'Strict' : 'Mapped'}`, `自定义 ${count} 项 · ${mode === 'strict' ? '严格模式' : '按底座估算'}`)}</small>
         </summary>
-        ${buildActiveOrchestratorPricingCard(options?.orchestratorSettings, custom, mode)}
-        ${hasCosts ? buildEditablePricingTable(calledModelKeys, merged, custom, mode) : buildDefaultPricingTable(merged, custom, mode)}
+        ${buildActiveOrchestratorPricingCard(options?.orchestratorSettings, custom, mode, masked)}
+        ${buildEditablePricingTable(hasCosts ? calledModelKeys : null, merged, custom, mode, masked)}
     </details>`);
 
     return parts.join('');
@@ -795,6 +827,7 @@ export function buildActiveOrchestratorPricingCard(
     orchestratorSettings: OrchestratorSettings | null | undefined,
     customPricing: Record<string, ModelPricing> = {},
     mode: OrchestratorPricingMode = getOrchestratorPricingMode(),
+    masked = false,
 ): string {
     const lang = getLanguage();
     const orchSvg = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15.5"/><path d="M15.5 7.5 13 15.5"/></svg>`;
@@ -836,7 +869,7 @@ export function buildActiveOrchestratorPricingCard(
                 ${badge}
             </div>
             <div class="prc-orch-role-model">
-                <span>${esc(label || '—')}</span>
+                <span>${esc((masked ? publicPricingLabel(label) : label) || '—')}</span>
                 ${effortHtml}
             </div>
             ${ratesHtml}
@@ -980,14 +1013,11 @@ function buildCostPanel(
     const isPartial = unpriced.length > 0 || hasUnmeteredImageUsage;
     const allUnavailable = !Number.isFinite(grandTotal) || (unpriced.length > 0 && priced.length === 0 && grandTotal <= 0) || (basisSummary.allNoEvidence && grandTotal <= 0);
 
-    let totalCacheSavedUsd = 0;
+    const totalCacheSavedUsd = basisSummary.savedUsd ?? 0;
     let totalThinkingCostUsd = 0;
     for (const r of priced) {
         if (!r.costBreakdownUnavailable && r.pricing) {
             totalThinkingCostUsd += r.thinkingCost;
-            if (r.cacheTokens > 0 && r.pricing.input > r.pricing.cacheRead) {
-                totalCacheSavedUsd += (r.cacheTokens * (r.pricing.input - r.pricing.cacheRead)) / 1_000_000;
-            }
         }
     }
 
@@ -1070,8 +1100,8 @@ function buildCostPanel(
             'prc-cost-chip-surcharge',
             tBi('Net Cache Write Investment', '缓存写入净投入'),
             tBi(
-                'Cache-write fees (5m 1.25× / 1h 2.0×) exceeded cache-read discounts in this window, resulting in a net cache write investment above uncached list price.',
-                '当前窗口内缓存写入费用（5m 1.25× / 1h 2.0×）高于缓存读取折扣，导致含缓存实际花费略高于无缓存列表原价。',
+                'Cache write fees exceeded cache read discounts in this window. Write rates depend on the model, date and cache lifetime.',
+                '当前统计窗口内，缓存写入费用高于读取折扣。写入单价取决于模型、日期和缓存有效期。',
             ),
             tBi('Signed delta: shown honestly as Net cache write +X%, never negative savings', '有符号差额：诚实显示为「缓存写入净投入 +X%」，绝不渲染负号节省'),
         );
@@ -1081,10 +1111,10 @@ function buildCostPanel(
             'prc-cost-chip-saved',
             tBi('Prompt Cache Savings', '提示词缓存节省'),
             tBi(
-                'Estimated USD saved because cached prompt tokens are billed at the discounted Cache Read rate instead of the full Input rate.',
-                '因命中提示词缓存并按低价缓存读取费率计费，相比全价输入所节省的参考费用。',
+                'Estimated savings from cache reads after accounting for measured cache writes.',
+                '按缓存读取折扣和已确认的缓存写入费用计算的预计节省金额。',
             ),
-            tBi('Formula: cacheRead × (inputRate − cacheReadRate) ÷ 1M', '计算公式：缓存读取 Token × (输入单价 − 缓存读取单价) ÷ 1M'),
+            tBi('Uncached list cost minus the estimated cost with caching', '按全价输入估算的费用减去含缓存的估算费用'),
         );
         html += `<span class="cost-chip cost-chip-saved" ${savedTip} tabindex="0"><span>${tBiHtml('Estimated cache difference', '缓存估算差额')} ${esc(totalSavedLabel)}</span></span>`;
     }
@@ -1152,7 +1182,7 @@ function buildCostPanel(
             const total = r.totalCost || 1;
             const inputPct = (r.inputCost / total) * pct;
             const outputPct = (r.outputCost / total) * pct;
-            const cachePct = (r.cacheCost / total) * pct;
+            const cachePct = ((r.cacheCost + (r.cacheWriteCost ?? 0)) / total) * pct;
             const thinkPct = (r.thinkingCost / total) * pct;
 
             const barLabelTip = richTipAttrs(
@@ -1197,12 +1227,13 @@ function buildCostPanel(
             );
             const segCacheTip = richTipAttrs(
                 `prc-bar-seg-${rowSlug}-cache`,
-                tBi('Cache Read Cost', '缓存读取费用'),
+                tBi('Cache Cost', '缓存费用'),
                 tBi(
-                    `Prompt tokens served from cache at discounted Cache Read pricing: ${fmtCost(r.cacheCost, currency)}.`,
-                    `从提示词缓存中读取并按折扣费率计费的费用：${fmtCost(r.cacheCost, currency)}。`,
+                    `Cache reads ${fmtCost(r.cacheCost, currency)} · Classified writes ${fmtCost(r.cacheWriteCost ?? 0, currency)}`,
+                    `缓存读取 ${fmtCost(r.cacheCost, currency)} · 已知有效期的写入 ${fmtCost(r.cacheWriteCost ?? 0, currency)}`,
                 ),
-                r.usesHistoricalRates
+                r.cacheWriteTokens ? tBi(`${fmtTok(r.cacheTokens)} read · ${fmtTok(r.cacheWriteTokens)} written`,
+                    `读取 ${fmtTok(r.cacheTokens)} · 写入 ${fmtTok(r.cacheWriteTokens)}`) : r.usesHistoricalRates
                     ? `${tBi('Priced at each call date', '按每次调用日期计价')} · ${fmtTok(r.cacheTokens)} tokens`
                     : fmtTokPrice(r.cacheTokens, r.pricing!.cacheRead),
             );
@@ -1248,10 +1279,10 @@ function buildCostPanel(
         );
         const legCacheTip = richTipAttrs(
             'prc-legend-cache',
-            tBi('Cache (Read)', '缓存（读取）'),
+            tBi('Cache', '缓存'),
             tBi(
-                'Prompt tokens read from cache at discounted rates. Cache Write (5-minute TTL) is excluded from estimates because telemetry cannot reliably separate creation tokens or 1-hour TTL.',
-                '按折扣价从缓存读取的提示词 Token。因遥测无法可靠区分缓存创建与 1 小时有效期，内置 5 分钟 TTL 的缓存写入暂不计入费用估算。',
+                'Includes cache reads and writes with a reported lifetime and an applicable rate.',
+                '包括缓存读取，以及已上报有效期且有适用费率的缓存写入。',
             ),
         );
         const legThinkTip = richTipAttrs(
@@ -1282,9 +1313,7 @@ function buildCostPanel(
             const rateMeta = (tokens: number, rate: number): string => r.usesHistoricalRates
                 ? `${tBi('Priced at each call date', '按每次调用日期计价')} · ${fmtTok(tokens)} tokens`
                 : fmtTokPrice(tokens, rate);
-            const rowSavedUsd = !r.costBreakdownUnavailable && r.pricing && r.cacheTokens > 0 && r.pricing.input > r.pricing.cacheRead
-                ? (r.cacheTokens * (r.pricing.input - r.pricing.cacheRead)) / 1_000_000
-                : 0;
+            const rowSavedUsd = uncachedCost(r) - r.totalCost;
             const rowSavedLabel = fmtSavedMagnitude(rowSavedUsd, currency);
             const rowThinkShare = !r.costBreakdownUnavailable && r.thinkingCost > 0 && r.totalCost > 0
                 ? Math.round((r.thinkingCost / r.totalCost) * 100)
@@ -1315,7 +1344,7 @@ function buildCostPanel(
             const detCacheTip = richTipAttrs(
                 `prc-detail-cache-${rowSlug}`,
                 tBi('Cache Read Cost', '缓存读取费用'),
-                tBi('Cached prompt tokens billed at the discounted Cache Read rate (cache creation excluded).', '命中提示词缓存的读取费用（缓存创建暂不计入）。'),
+                tBi('Cached prompt tokens billed at the discounted read rate.', '按折扣费率计算的缓存读取费用。'),
                 rateMeta(r.cacheTokens, r.pricing!.cacheRead),
             );
             const detThinkTip = richTipAttrs(
@@ -1327,11 +1356,7 @@ function buildCostPanel(
             const detSavedTip = richTipAttrs(
                 `prc-detail-saved-${rowSlug}`,
                 tBi('Saved by Prompt Cache', '缓存预计节省'),
-                tBi('Discount earned by serving cached prompt tokens instead of paying full input rates.', '提示词缓存命中相比按全价输入计费节省的参考金额。'),
-                tBi(
-                    `${fmtTok(r.cacheTokens)} cached × ($${r.pricing!.input} − $${r.pricing!.cacheRead}) / 1M`,
-                    `${fmtTok(r.cacheTokens)} 缓存 × ($${r.pricing!.input} − $${r.pricing!.cacheRead}) / 1M`,
-                ),
+                tBi('Uncached list cost minus estimated cost with measured reads and writes.', '按全价输入估算的费用减去已计入缓存读写的估算费用。'),
             );
             html += `<div class="cost-detail-row">
                 <span class="cost-detail-name" ${nameTip} tabindex="0">${esc(r.name)}${provBadge}</span>
@@ -1344,8 +1369,9 @@ function buildCostPanel(
                         <span class="cost-legend-dot cost-seg-output"></span>${tBiHtml('Output', '输出')} ${esc(fmtCost(r.outputCost, currency))}
                     </span>
                     <span class="cost-detail-item" ${detCacheTip} tabindex="0">
-                        <span class="cost-legend-dot cost-seg-cache"></span>${tBiHtml('Cache', '缓存')} ${esc(fmtCost(r.cacheCost, currency))}
+                        <span class="cost-legend-dot cost-seg-cache"></span>${tBiHtml('Cache read', '缓存读取')} ${esc(fmtCost(r.cacheCost, currency))}
                     </span>
+                    ${r.cacheWriteTokens ? `<span class="cost-detail-item"><span class="cost-legend-dot cost-seg-cache"></span>${tBiHtml('Cache write', '缓存写入')} ${esc(fmtCost(r.cacheWriteCost ?? 0, currency))}</span>` : ''}
                     ${r.thinkingTokens > 0 ? `<span class="cost-detail-item" ${detThinkTip} tabindex="0">
                         <span class="cost-legend-dot cost-seg-think"></span>${tBiHtml('Thinking', '思考')} ${esc(fmtCost(r.thinkingCost, currency))}${rowThinkShare > 0 ? ` <span class="cost-share-sub">(${rowThinkShare}%)</span>` : ''}
                     </span>` : ''}
@@ -1396,29 +1422,48 @@ function pricingDisplayName(model: string): string {
     return model.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
 
-const UNVERIFIED_PRICE_KEYS = [
-    'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon',
-    'gemini-flash-worker-agy',
-];
-
 function editablePriceKeys(merged: Record<string, ModelPricing>): string[] {
     const keys = Object.keys(merged);
     const configuredIds = new Set(keys.map(resolveModelId));
-    // Respect existing custom keys, including saved localized labels, instead of
-    // adding a second blank or conflicting editor for the same identity.
-    return [...keys, ...UNVERIFIED_PRICE_KEYS.filter(key => !configuredIds.has(resolveModelId(key)))];
+    // A newly discovered chat model can be priced before the first call.
+    // Keep existing localized overrides and the four mapped routes editable.
+    // Shared response aliases must never become a tier-specific editor key.
+    for (const { placeholderId, modelId, isImageGeneration } of getModelSpecs()) {
+        if (!isPlatformModelId(placeholderId) || isImageGeneration || configuredIds.has(placeholderId)
+            || findPricing(placeholderId, undefined, 'strict')) { continue; }
+        const key = isSafeModelKey(modelId) && resolveModelId(modelId) === placeholderId ? modelId : placeholderId;
+        keys.push(key);
+        configuredIds.add(placeholderId);
+    }
+    return keys;
 }
 
 function orchestratorPricingNote(mode: OrchestratorPricingMode = getOrchestratorPricingMode()): string {
     const leadEn = 'Custom Orchestrator Mode executes on concrete Orchestrator and Executor models (e.g. Gemini 4 Neon/Carbon/Argon, Claude Opus 5.5, Gemini 4 Hydrogen, Claude Sonnet 5.5) and bills each call automatically at its base model rate with no orchestration surcharge. ';
     const leadZh = '自定义编排模式会直接调用具体的编排模型与执行模型（如 Gemini 4 Neon/Carbon/Argon、Claude Opus 5.5、Gemini 4 Hydrogen、Claude Sonnet 5.5），按每次调用实际记录的底座模型自动计费，无额外编排加价。';
     const tailEn = mode === 'mapped'
-        ? 'In Mapped Base Pricing mode, legacy server-managed Orchestrator (Neon/Carbon/Argon) and Orchestrator Worker models estimate via their verified Gemini 4 base family rates (enter custom values above to override, or switch to Strict Mode).'
+        ? 'Mapped Base Pricing uses the verified base model. The worker may use Gemini Helium or Gemini 4 Hydrogen depending on the recorded label and host catalog.'
         : 'In Strict Mode, legacy server-managed Orchestrator (Neon/Carbon/Argon) and Orchestrator Worker entries remain unpriced unless custom-overridden.';
     const tailZh = mode === 'mapped'
-        ? '在“按底座估算”模式下，旧版服务端托管编排模型（Neon/Carbon/Argon）与执行工作模型会按对应 Gemini 4 底座费率估算（可在上方填写自定义单价覆盖，或切换为严格模式）。'
+        ? '“按底座估算”使用已核实的底座单价。执行工作模型可以是 Gemini Helium 或 Gemini 4 Hydrogen，具体取决于记录的名称和宿主模型目录。'
         : '在严格模式下，旧版服务端托管编排模型（Neon/Carbon/Argon）与执行工作模型仅在自定义单价后计费。';
     return `<li>${tBiHtml(leadEn + tailEn, leadZh + tailZh)}</li>`;
+}
+
+function heliumPricingNote(): string {
+    const { source, launchDate, usdPerMillion: rates } = HELIUM_STANDARD_API;
+    return `<li>${tBiHtml(
+        `Gemini Helium standard API reference from ${launchDate} (USD per 1M tokens). Input $${rates.input.toFixed(2)}, output including thinking $${rates.output.toFixed(2)}, implicit cache reads $${rates.cacheRead}. No cache write fee.`,
+        `Gemini Helium 标准 API 参考价（自 ${launchDate} 起，每百万 tokens，USD）。输入 $${rates.input.toFixed(2)}，输出（含思考）$${rates.output.toFixed(2)}，隐式缓存读取 $${rates.cacheRead}。缓存写入不收费。`,
+    )} <a data-action="openExternalUrl" data-url="${source}" href="${source}" target="_blank" rel="noopener noreferrer">${tBiHtml('Official pricing', '官方价格')}</a></li>`;
+}
+
+function gemini4CacheWriteNote(): string {
+    const { effectiveDate, inputMultiplier, source } = GEMINI_4_WRITE_CHANGE;
+    return `<li>${tBiHtml(
+        `From ${effectiveDate} UTC, Gemini 4 Neon, Hydrogen, Carbon and Argon charge ${inputMultiplier}× the Standard input rate for tokens written to cache with a minimum 5-minute TTL. This change excludes Helium and Batch. The estimate here omits write fees when write counts or lifetimes are unknown.`,
+        `自 ${effectiveDate}（UTC）起，Gemini 4 Neon、Hydrogen、Carbon 和 Argon 按标准输入单价的 ${inputMultiplier} 倍收取缓存写入费，默认有效期至少 5 分钟。此调整不含 Helium 和 Batch。写入量或有效期未知时，此处估算不计写入费。`,
+    )} <a data-action="openExternalUrl" data-url="${source}" href="${source}" target="_blank" rel="noopener noreferrer">${tBiHtml('Cache pricing', '缓存价格')}</a></li>`;
 }
 
 function cutoverGemini4PricingNote(modelName: string, url: string): string {
@@ -1430,15 +1475,15 @@ function cutoverGemini4PricingNote(modelName: string, url: string): string {
 
 function neonPricingNote(): string {
     return `<li>${tBiHtml(
-        'Gemini 4 Neon standard API reference (USD per 1M tokens), verified 2026-11-22: input $3.00, output including thinking $15.00, implicit cache reads $0.15 (95% off), flat across the full 1M context window. The same rates apply to Low, Medium, High, and Extra High (XHigh). No scheduled price cutover is published. Explicit caching is currently unsupported.',
-        'Gemini 4 Neon 标准 API 参考价（每百万 tokens，USD），2026-11-22 核实：输入 $3.00、输出（含思考）$15.00、隐式缓存读取 $0.15（95% 折扣），1M 上下文全窗口统一费率。Low、Medium、High 和 Extra High（XHigh）四档使用相同费率。官网未公布定时调价计划，当前不支持显式缓存。',
+        'Gemini 4 Neon standard API reference (USD per 1M tokens), verified 2026-11-22: input $3.00, output including thinking $15.00, implicit cache reads $0.15 (95% off), flat across the full 1M context window. The same rates apply to Low, Medium, High, and Extra High (XHigh). Explicit caching is currently unsupported.',
+        'Gemini 4 Neon 标准 API 参考价（每百万 tokens，USD），2026-11-22 核实：输入 $3.00、输出（含思考）$15.00、隐式缓存读取 $0.15（95% 折扣），1M 上下文全窗口统一费率。Low、Medium、High 和 Extra High（XHigh）四档使用相同费率。当前不支持显式缓存。',
     )} <a data-action="openExternalUrl" data-url="https://aistudio.google.com/docs/whats-new-gemini-4-neon" href="https://aistudio.google.com/docs/whats-new-gemini-4-neon" target="_blank" rel="noopener noreferrer">${tBiHtml('Official pricing', '官方价格')}</a></li>`;
 }
 
 function hydrogenPricingNote(): string {
     return `<li>${tBiHtml(
-        'Gemini 4 Hydrogen standard API reference (USD per 1M tokens), verified 2026-11-13: input $1.50, output including thinking $7.50, implicit cache reads $0.075. The same rates apply to Low, Medium, High and Extra High (XHigh). No scheduled price change is published. Explicit caching is not supported. These are not Batch/Flex rates or Antigravity subscription charges.',
-        'Gemini 4 Hydrogen 标准 API 参考价（每百万 tokens，USD），2026-11-13 核实：输入 $1.50、输出（含思考）$7.50、隐式缓存读取 $0.075。Low、Medium、High 和 Extra High（XHigh）四档使用相同费率。官网未公布定时调价计划，不支持显式缓存。这不是 Batch/Flex 费率，也不是 Antigravity 订阅收费。',
+        'Gemini 4 Hydrogen standard API reference (USD per 1M tokens), verified 2026-11-13: input $1.50, output including thinking $7.50, implicit cache reads $0.075. The same rates apply to Low, Medium, High and Extra High (XHigh). Explicit caching is not supported. These are not Batch/Flex rates or Antigravity subscription charges.',
+        'Gemini 4 Hydrogen 标准 API 参考价（每百万 tokens，USD），2026-11-13 核实：输入 $1.50、输出（含思考）$7.50、隐式缓存读取 $0.075。Low、Medium、High 和 Extra High（XHigh）四档使用相同费率。不支持显式缓存。这不是 Batch/Flex 费率，也不是 Antigravity 订阅收费。',
     )} <a data-action="openExternalUrl" data-url="https://aistudio.google.com/docs/pricing#gemini-4-hydrogen" href="https://aistudio.google.com/docs/pricing#gemini-4-hydrogen" target="_blank" rel="noopener noreferrer">${tBiHtml('Official pricing', '官方价格')}</a></li>`;
 }
 
@@ -1454,6 +1499,7 @@ interface PricingEditorRowSpec {
     name: string;
     responseModel: string;
     isCalled: boolean | null;
+    originalKey?: string;
 }
 
 function renderPricingEditorSection(
@@ -1478,17 +1524,19 @@ function renderPricingEditorSection(
             '每个模型请填全四项单价。整行留空则使用默认设置。修改只影响费用估算。')}</p><div class="prc-edit-list">`;
 
     // Keep active and overridden models visible, even when the rest of the catalog is closed.
-    const primary = entries.filter(e => e.isCalled || custom[e.responseModel]);
-    const ordered = primary.length ? [...primary, ...entries.filter(e => !e.isCalled && !custom[e.responseModel])] : entries;
+    const isPrimary = (e: PricingEditorRowSpec) => e.isCalled || Object.hasOwn(custom, e.originalKey ?? e.responseModel);
+    const primary = entries.filter(isPrimary);
+    const ordered = primary.length ? [...primary, ...entries.filter(e => !isPrimary(e))] : entries;
     for (let i = 0; i < ordered.length; i++) {
         if (i && i === primary.length) {
             html += `<details class="usage-fold" id="usagePriceCatalog"><summary>${tBiHtml('Other models', '其他模型')} · ${ordered.length - i}</summary>`;
         }
         const entry = ordered[i];
         const slug = `${toSafeTipKey(entry.responseModel)}-${i}`;
-        const detail = resolvePricingDetail(entry.responseModel, custom, { orchestratorPricingMode: mode });
+        const key = entry.originalKey ?? entry.responseModel;
+        const detail = resolvePricingDetail(key, custom, { orchestratorPricingMode: mode });
         const pricing = detail.pricing;
-        const isCustom = !!custom[entry.responseModel];
+        const isCustom = Object.hasOwn(custom, key);
         const isMapped = detail.provenance === 'mapped_base';
         const rowStateClass = entry.isCalled === null ? '' : (entry.isCalled ? ' prc-edit-called' : ' prc-edit-uncalled');
         const provBadge = isCustom
@@ -1535,19 +1583,20 @@ function renderPricingEditorSection(
         '清空整行再保存可移除该模型的自定义单价。缺少价格不代表免费。');
     html += `</div><div class="prc-edit-actions"><button type="button" class="prc-btn prc-btn-primary" id="pricingSaveBtn"><span>${tBiHtml('Save Prices', '保存价格')}</span></button><details class="usage-fold"><summary>${tBiHtml('Restore defaults', '恢复默认')}</summary>
         <button type="button" class="prc-btn" id="pricingResetBtn"><span>${tBiHtml('Remove all custom prices', '移除所有自定义价格')}</span></button></details><span class="prc-feedback" id="pricingFeedback" role="status"></span></div>`;
-    html += `<div class="prc-info-bar">${PRC_INFO_SVG}<div class="prc-info-bar-body"><ul><li>${tBiHtml('Edit prices above and click Save. Changes persist across sessions.', '编辑上方价格后点击“保存”，修改跨会话持久化。')}</li><li>${resetLine}</li>${orchestratorPricingNote(mode)}${neonPricingNote()}${hydrogenPricingNote()}${carbonPricingNote()}${argonPricingNote()}<li>${tBiHtml('Built-in cache-write rates use the 5-minute TTL. Cache creation is excluded from cost estimates because the available telemetry cannot reliably identify creation tokens or the 1-hour TTL.', '内置缓存写入价格采用 5 分钟有效期。遥测无法可靠区分缓存创建 tokens 及 1 小时有效期，因此费用估算暂不计入缓存创建。')}</li><li>${tBiHtml('Default prices last updated:', '默认价格最后更新：')} <span class="prc-info-date">${PRICING_LAST_UPDATED}</span></li></ul></div></div></div>`;
+    html += `<div class="prc-info-bar">${PRC_INFO_SVG}<div class="prc-info-bar-body"><ul><li>${tBiHtml('Edit prices above and click Save. Changes persist across sessions.', '编辑上方价格后点击“保存”，修改跨会话持久化。')}</li><li>${resetLine}</li>${orchestratorPricingNote(mode)}${heliumPricingNote()}${neonPricingNote()}${hydrogenPricingNote()}${carbonPricingNote()}${argonPricingNote()}${gemini4CacheWriteNote()}<li>${tBiHtml('Only reported 5-minute TTL or 1-hour writes with a verified or custom rate are priced. Unclassified writes are excluded from both estimates.', '仅对已上报 5 分钟或 1 小时有效期且有已核实或自定义费率的写入计价。有效期未知的写入不计入两种估算。')}</li><li>${tBiHtml('Default prices last updated:', '默认价格最后更新：')} <span class="prc-info-date">${PRICING_LAST_UPDATED}</span></li></ul></div></div></div>`;
     return html;
 }
 
 function buildEditablePricingTable(
-    calledModelKeys: Set<string>,
+    calledModelKeys: Set<string> | null,
     merged: Record<string, ModelPricing>,
     custom: Record<string, ModelPricing>,
-    mode: OrchestratorPricingMode = getOrchestratorPricingMode(),
+    mode: OrchestratorPricingMode,
+    masked: boolean,
 ): string {
     const editableKeys = editablePriceKeys(merged);
     const editorKeyById = new Map(editableKeys.map(key => [resolveModelId(key), key]));
-    const calledEditorKeys = new Set(Array.from(calledModelKeys, key => {
+    const calledEditorKeys = new Set(Array.from(calledModelKeys ?? [], key => {
         const id = resolveModelId(key);
         return id && !editableKeys.includes(key) ? editorKeyById.get(id) || key : key;
     }));
@@ -1558,23 +1607,28 @@ function buildEditablePricingTable(
     for (const model of editableKeys) {
         if (!calledEditorKeys.has(model)) {
             const resolved = resolveModelId(model);
-            allEntries.push({ name: resolved ? getModelDisplayName(resolved) : pricingDisplayName(model), responseModel: model, isCalled: false });
+            allEntries.push({ name: resolved ? getModelDisplayName(resolved) : pricingDisplayName(model), responseModel: model, isCalled: calledModelKeys ? false : null });
         }
     }
-    return renderPricingEditorSection(allEntries, custom, mode, false);
-}
-
-/** Pricing table using default keys — shown when no GM data is available. */
-function buildDefaultPricingTable(
-    merged: Record<string, ModelPricing>,
-    custom: Record<string, ModelPricing>,
-    mode: OrchestratorPricingMode = getOrchestratorPricingMode(),
-): string {
-    const allEntries: PricingEditorRowSpec[] = editablePriceKeys(merged).map(model => {
-        const resolved = resolveModelId(model);
-        return { name: resolved ? getModelDisplayName(resolved) : pricingDisplayName(model), responseModel: model, isCalled: null };
-    });
-    return renderPricingEditorSection(allEntries, custom, mode, true);
+    if (!masked) { return renderPricingEditorSection(allEntries, custom, mode, !calledModelKeys); }
+    const safeEntries = new Map<string, PricingEditorRowSpec>();
+    for (const entry of allEntries) {
+        const originalKey = entry.responseModel;
+        const responseModel = publicPricingKey(originalKey);
+        const previous = safeEntries.get(responseModel);
+        const saved = Object.hasOwn(custom, originalKey);
+        const previousSaved = previous && Object.hasOwn(custom, previous.originalKey ?? previous.responseModel);
+        // Save replaces the complete override table. Do not let an unresolved
+        // private key or alias collision silently drop a saved override.
+        if (saved && (!responseModel || previousSaved)) {
+            return `<p class="prc-scope">${tBiHtml('A saved model key is private. Turn off the shield to edit prices.', '已保存的模型键含隐私信息。请关闭隐私保护后再编辑价格。')}</p>`;
+        }
+        if (!responseModel || previousSaved) { continue; }
+        safeEntries.set(responseModel, {
+            ...entry, originalKey, responseModel, name: publicPricingLabel(entry.name),
+        });
+    }
+    return renderPricingEditorSection([...safeEntries.values()], custom, mode, !calledModelKeys);
 }
 
 // ─── Monthly Cost Summary Builder ────────────────────────────────────────────
@@ -1595,6 +1649,7 @@ function buildMonthlyCostSummary(
     currency: CurrencyInput,
     now: Date,
     scope: string,
+    masked: boolean,
 ): string {
     const monthEn = MONTH_NAMES_EN[breakdown.month - 1];
     const monthZh = MONTH_NAMES_ZH[breakdown.month - 1];
@@ -1722,9 +1777,11 @@ function buildMonthlyCostSummary(
 
     // Per-model rows with proportional bar
     html += `<div class="prc-monthly-models">`;
+    const label = masked ? maskedOutputKeys(mergedModels.keys(), publicPricingLabel) : (name: string) => name;
     for (let mi = 0; mi < models.length; mi++) {
         const m = models[mi];
-        const mSlug = `${toSafeTipKey(m.name)}-${mi}`;
+        const name = label(m.name);
+        const mSlug = `${toSafeTipKey(name)}-${mi}`;
         const isUnpriced = !Number.isFinite(m.totalCost) || unpricedNames.has(m.name);
         const pct = maxCost > 0 && m.totalCost > 0 ? m.totalCost / maxCost * 100 : 0;
         const partialTagTip = richTipAttrs(
@@ -1750,7 +1807,7 @@ function buildMonthlyCostSummary(
             : esc(fmtCost(m.totalCost, currency));
         const modelNameTip = richTipAttrs(
             `prc-monthly-model-${mSlug}`,
-            m.name,
+            name,
             tBi(
                 `Monthly API reference cost: ${isUnpriced && m.totalCost <= 0 ? 'unavailable' : fmtCost(m.totalCost, currency)}.`,
                 `本月 API 参考估算费用：${isUnpriced && m.totalCost <= 0 ? '暂不可用' : fmtCost(m.totalCost, currency)}。`,
@@ -1761,7 +1818,7 @@ function buildMonthlyCostSummary(
             ),
         );
         html += `<details class="prc-monthly-card" id="prc-month-${mSlug}">
-            <summary><span class="prc-monthly-model-name" ${modelNameTip}>${esc(m.name)}</span>
+            <summary><span class="prc-monthly-model-name" ${modelNameTip}>${esc(name)}</span>
                 <span class="prc-monthly-bar-wrap" aria-hidden="true">${pct > 0 ? `<span class="prc-monthly-bar-fill" style="width:${pct}%"></span>` : ''}</span>
                 <span class="prc-monthly-model-cost">${costHtml}</span>
             </summary>

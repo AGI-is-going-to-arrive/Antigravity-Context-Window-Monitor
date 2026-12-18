@@ -95,6 +95,7 @@ export interface RequestLedgerRow {
     readonly cacheCreationTokens?: number | null;
     readonly cacheCreation5mTokens?: number | null;
     readonly cacheCreation1hTokens?: number | null;
+    /** Legacy hint only. A lifetime hint cannot classify the unreported remainder. */
     readonly inferredWriteTtl?: '5m' | '1h';
     readonly cacheTelemetryAvailable?: boolean | null;
     readonly outputTokens?: number | null;
@@ -137,6 +138,7 @@ export interface RequestHistoryTable {
         id: string, model: number, response: number | null, at: number | null,
         input: number, output: number, thinking: number, read: number | null, write: number | null,
         ttft: number | null, stream: number | null, error: boolean | null, retries: number | null, rate?: number | null,
+        write5m?: number | null, write1h?: number | null,
     ][]][];
 }
 
@@ -161,12 +163,14 @@ export function decodeRequestRows({ rows, history, historyState }: RequestRowsIs
     for (const [display, calls] of history.sessions) {
         const { sessionHandle, workspaceHandle } = display;
         for (const [id, model, response, timestampMs, uncachedInput, outputTokens, thinkingTokens, cacheReadTokens,
-            cacheCreationTokens, ttftSeconds, streamingSeconds, error, retries, rate] of calls) {
+            cacheCreationTokens, ttftSeconds, streamingSeconds, error, retries, rate, five, hour] of calls) {
             result.push({
                 id, callKey: id, source: 'history', display, sessionHandle, sessionId: sessionHandle, workspaceHandle,
                 model: history.models[model], responseModel: response == null ? undefined : history.models[response],
                 timestampMs, uncachedInput, outputTokens, thinkingTokens, cacheReadTokens, cacheCreationTokens,
-                cacheTelemetryAvailable: cacheReadTokens !== null || cacheCreationTokens !== null,
+                ...(five != null && { cacheCreation5mTokens: five }),
+                ...(hour != null && { cacheCreation1hTokens: hour }),
+                cacheTelemetryAvailable: cacheReadTokens != null || cacheCreationTokens != null || five != null || hour != null,
                 ttftSeconds, streamingSeconds, retries: retries ?? undefined,
                 status: error === true ? 'failed' : error === false ? (retries ? 'retried' : 'ok') : undefined,
                 tariff: rate == null || !timestampMs || response == null ? null : history.tariffs?.[rate] ?? null,
@@ -430,18 +434,18 @@ export function classifyRequestToolCategory(
     return 'other';
 }
 
+function hasWriteMeasurement(row: RequestLedgerRow): boolean {
+    return row.cacheCreationTokens != null || row.cacheCreation5mTokens != null || row.cacheCreation1hTokens != null;
+}
+
 export function normalizeRequestTokens(row: RequestLedgerRow): NormalizedRequestTokens {
     const inNew = safeTok(row.uncachedInput);
     const cacheRead = safeTok(row.cacheReadTokens);
-    const aggCreate = safeTok(row.cacheCreationTokens);
-    const split5m = safeTok(row.cacheCreation5mTokens);
-    const split1h = safeTok(row.cacheCreation1hTokens);
-    const residualCreate = Math.max(0, aggCreate - split5m - split1h);
+    const w5m = safeTok(row.cacheCreation5mTokens);
+    const w1h = safeTok(row.cacheCreation1hTokens);
     // Unclassified cache creation contributes to volume and reuse. It cannot
     // establish a write tariff or a corresponding uncached list price.
-    const w5m = split5m + (row.inferredWriteTtl === '5m' ? residualCreate : 0);
-    const w1h = split1h + (row.inferredWriteTtl === '1h' ? residualCreate : 0);
-    const totalWrite = split5m + split1h + residualCreate;
+    const totalWrite = Math.max(safeTok(row.cacheCreationTokens), w5m + w1h);
     const outTotal = safeTok(row.outputTokens);
     const thinking = safeTok(row.thinkingTokens);
     const responseOut = Math.max(0, outTotal - thinking);
@@ -1593,8 +1597,8 @@ export function buildRequestsExportCsv(
             escapeCsvCell(convText),
             escapeCsvCell(r.model),
             escapeCsvCell(nt.inNew),
-            escapeCsvCell(r.source === 'history' && r.cacheReadTokens == null ? '' : nt.cacheRead),
-            escapeCsvCell(r.source === 'history' && r.cacheCreationTokens == null ? '' : nt.totalWrite),
+            escapeCsvCell(r.cacheReadTokens == null ? '' : nt.cacheRead),
+            escapeCsvCell(hasWriteMeasurement(r) ? nt.totalWrite : ''),
             escapeCsvCell(nt.effectiveOut),
             escapeCsvCell(ttft !== null ? (ttft / 1000).toFixed(3) : ''),
             escapeCsvCell(stream !== null ? (stream / 1000).toFixed(3) : ''),
@@ -1688,8 +1692,8 @@ export function buildRequestWaterfallDrawerHtml(
         + metric('Output incl. thinking', '输出（含思考）', nt.effectiveOut.toLocaleString())
         + metric('New input', '新输入', nt.inNew.toLocaleString())
         + metric('Thinking', '思考', nt.thinking.toLocaleString())
-        + metric('Cache read', '缓存读取', cacheEligible ? nt.cacheRead.toLocaleString() : '—')
-        + metric('Cache write', '缓存写入', cacheEligible ? nt.totalWrite.toLocaleString() : '—')
+        + metric('Cache read', '缓存读取', row.cacheReadTokens != null ? nt.cacheRead.toLocaleString() : '—')
+        + metric('Cache write', '缓存写入', hasWriteMeasurement(row) ? nt.totalWrite.toLocaleString() : '—')
         + (typeof row.contextTokensUsed === 'number' && Number.isFinite(row.contextTokensUsed) && row.contextTokensUsed >= 0
             ? metric('Context at request (estimated)', '请求时上下文（估算）', `≈${row.contextTokensUsed.toLocaleString()}`) : '')
         + metric('Context change (estimated)', '上下文变化（估算）', metricDisplay(deltaValue(row), 'ctxDelta', undefined, true))

@@ -982,9 +982,9 @@ describe('[client-bundle-and-packaging]', () => {
                     getState: () => options,
                 });
             `);
-            const standalone = await main.loadRealProvider({ runtimePath }, '2.0.1');
+            const standalone = await main.loadRealProvider({ runtimePath }, packageManifest.version);
             expect(standalone.getState().standaloneProcess).toBe(true);
-            const hosted = await main.loadRealProvider({ runtimePath }, '2.0.1', undefined, 'sdk');
+            const hosted = await main.loadRealProvider({ runtimePath }, packageManifest.version, undefined, 'sdk');
             expect(hosted.getState().standaloneProcess).toBe(false);
             const resolveStartupBrain = async () => {
                 const provider = await main.loadRealProvider({ runtimePath }, '1.18.0');

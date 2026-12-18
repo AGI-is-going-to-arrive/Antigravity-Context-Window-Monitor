@@ -10,6 +10,7 @@ import {
     type QuotaCapPersistedState,
 } from './core/quota-cap-estimator';
 import {
+    DUAL_LAYER_TIPS,
     formatNumber,
     formatQuotaCapProvenanceLabel,
     formatQuotaCapValueText,
@@ -28,7 +29,11 @@ import {
     type QuotaCapUiSummary,
     type QuotaCapWindowUiSummary,
 } from './monitor-overview';
-import { ModelConfig, UserStatusInfo, getQuotaPoolKey, resolveModelId, type QuotaWindowSummary, type UserQuotaSummary } from './models';
+import { GEMINI_7D_TO_5H_RATIO } from './pricing-store';
+import {
+    getQuotaPoolKey, localizePickerEffortLabel, resolveModelId,
+    type ModelConfig, type UserStatusInfo, type QuotaWindowSummary, type UserQuotaSummary,
+} from './models';
 import {
     projectQuotaDisplay,
     type QuotaDirectionMode,
@@ -781,19 +786,17 @@ export function buildEmpiricalQuotaPoolDisclaimerHtml(copyRegister: 'plain' | 't
     const heading = isTech
         ? tBi('Gemini quota weights and valuation', 'Gemini 共享配额权重与估值')
         : tBi('How Gemini estimates work', 'Gemini 配额如何估算');
+    const tip = DUAL_LAYER_TIPS.quotaWeights;
     const body = isTech
-        ? tBi(
-            'Shared Gemini pool (calibrated 7d ≈ 4.000× 5h from 3.99996× paired sample): Carbon w=3.0 (4× Neon per token; Argon = 3.0× prior; Orchestrator inherits mapped base weight w=3/w=1), Neon/Hydrogen w=1.0, prompt-input-only cold-cache penalty = 20×. C_pool is a non-official empirical estimator; <=0% AI-credit overage multipliers remain explicitly unverified.',
-            'Gemini 4 Carbon ($4/$0.20/$20) 与 Neon ($3/$0.15/$15)、Hydrogen ($1.50/$0.075/$7.50) 共享配额池（实测校准 7d ≈ 4.000× 5h，样本比 3.99996×）；Carbon 池内权重 w=3.0，提示词输入缓存未命中惩罚为 20×。池容量折算属社区实测经验模型而非官方计费承诺；<=0% 后 AI 积分抵扣倍率保持未证实标记。',
-        )
+        ? tBi(tip.techProvenanceEn, tip.techProvenanceZh)
         : tBi(
-            'We measure changes in shared Gemini 4 quota. Amounts are estimates based on API rates. Carbon uses about 3× its own rate or 4× Neon per token. Uncached input uses 20× the quota of cached input (95% discount). This excludes output. The AI credit rate after quota runs out is unverified.',
-            'Gemini 4 各模型共享配额。实测的是配额变动，金额按接口单价估算，不代表余额或账单。Carbon 按自身单价约 3 倍折算，每个词元约消耗 Neon 的 4 倍。输入命中缓存可节省 95%，未命中时约消耗 20 倍，此比例不适用于输出。配额用完后的 AI 积分抵扣比例尚未核实。',
+            'We measure changes in shared quota and use model rates to estimate value. The mix of models and cached input affects this estimate. Your provider determines actual charges.',
+            '我们根据共享配额的变动和模型单价估算用量价值。使用的模型组合和输入缓存命中情况会影响估算。实际收费以服务商为准。',
         );
     return `<div class="card-2 px-3.5 py-2.5 text-xs space-y-1" data-quota-empirical-disclaimer="true" style="border-color:var(--ed-control-border);">
         <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-semibold">${esc(heading)}</span>
-            <span class="px-1.5 py-0.5 rounded tnum font-medium" style="background:var(--ed-soft);color:var(--ed-ink);">7d ≈ 4× 5h · Carbon ~3× · Neon 1×</span>
+            <span class="px-1.5 py-0.5 rounded tnum font-medium" style="background:var(--ed-soft);color:var(--ed-ink);">${tBiHtml(`Estimated 7d ≈ ${GEMINI_7D_TO_5H_RATIO}× 5h`, `经验值：每周约为 5 小时的 ${GEMINI_7D_TO_5H_RATIO} 倍`)}</span>
         </div>
         <p style="color:var(--ed-ink-secondary);">${esc(body)}</p>
     </div>`;
@@ -821,12 +824,12 @@ export function buildAlignedQuotaCycleTableHtml(
 
     const resolveCap5h = (r: QuotaAlignedTableRow): number | null =>
         basis === 'pool_baseline_weighted'
-            ? (r.capUsdPoolBaseline ?? r.capUsd1x ?? null)
+            ? (r.capUsdPoolBaseline ?? null)
             : (r.capUsd1x ?? null);
 
     const resolveCap7d = (r: QuotaAlignedTableRow): number | null =>
         basis === 'pool_baseline_weighted'
-            ? (r.cap7dUsdPoolBaseline ?? r.cap7dUsd1x ?? null)
+            ? (r.cap7dUsdPoolBaseline ?? null)
             : (r.cap7dUsd1x ?? null);
 
     const ordered = [...rows];
@@ -1236,15 +1239,18 @@ function buildCreditSection(
         </section>`;
 }
 
-function quotaEffortLabel(effort: QuotaEffort): string {
-    return { low: tBi('Low', '低'), medium: tBi('Medium', '中'), high: tBi('High', '高'), xhigh: tBi('Extra High', '超高') }[effort];
-}
+const QUOTA_EFFORTS: Record<QuotaEffort, [string, string]> = {
+    low: ['Low', '低'], medium: ['Medium', '中'], high: ['High', '高'], xhigh: ['Extra High', '超高'],
+};
 
-function quotaEffortsHtml(efforts: QuotaEffort[]): string {
-    return tBiHtml(
-        efforts.map(e => ({ low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High' })[e]).join(' · '),
-        efforts.map(e => ({ low: '低', medium: '中', high: '高', xhigh: '超高' })[e]).join(' · '),
-    );
+function quotaEffortsHtml(key: string, label: string, efforts: QuotaEffort[]): string {
+    const en = efforts.map(e => QUOTA_EFFORTS[e][0]).join(' · ');
+    const zh = efforts.map(e => QUOTA_EFFORTS[e][1]).join(' · ');
+    const tip = richTipAttrs(key, `${label} · Reasoning effort`, `${label} · 推理档位`,
+        `Available tiers in the model picker: ${en}.`, `模型选择器中可用的档位：${zh}。`,
+        'Effort controls reasoning depth. It does not specify a token budget.',
+        '档位用于调节思考深度，不能据此推断思考词元预算。');
+    return `<span class="model-card-efforts"${tip}>${tBiHtml(en, zh)}</span>`;
 }
 
 function quotaResetLabel(resetTime: string, precise = false, now = Date.now()): string {
@@ -1516,19 +1522,6 @@ export function buildModelQuotaGrid(
             : group.resetDiffers ? tBiHtml('Reset times differ', '重置时间不同')
             : group.resetTime ? esc(quotaResetLabel(group.resetTime, false, refNowMs))
                 : tBiHtml('Reset time unavailable', '暂无重置时间');
-        const buildEffortsTip = (key: string, label: string, efforts: QuotaEffort[]) => {
-            const listEn = efforts.map(e => ({ low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High' })[e]).join(' · ');
-            const listZh = efforts.map(e => ({ low: '低', medium: '中', high: '高', xhigh: '超高' })[e]).join(' · ');
-            return richTipAttrs(
-                key,
-                `${label} · Reasoning Effort Tiers`,
-                `${label} · 推理档位`,
-                'Available reasoning effort tiers for this model family (Low / Medium / High / Extra High). Higher tiers think deeper and typically use quota faster.',
-                '该模型系列当前可用的推理档位（低 / 中 / 高 / 超高）。档位越高推理越深入，通常也会更快消耗配额。',
-                `Available tiers: ${listEn} · All tiers share this pool's quota.`,
-                `当前可用档位：${listZh} · 各档位共用该配额池配额。`,
-            );
-        };
         const members = group.pool && group.members.length ? `<ul class="model-quota-members">${group.members.map((member, mIdx) => {
             const memberSlug = `${groupSlug}-m${mIdx}-${slugKey(member.key)}`;
             const memberTag = member.tagTitle ? formatModelTagTitle(member.tagTitle) : null;
@@ -1538,9 +1531,9 @@ export function buildModelQuotaGrid(
                 ? ` <span class="${memberTagCls}"${buildModelTagRichTipAttrs(`${scopePrefix}-tag-${memberSlug}`, member.tagTitle!, member.label, memberTagDesc)}>${memberTag.html}</span>` : '';
             return `
             <li><span>${esc(member.label)}${memberTagHtml}</span>${member.efforts.length
-                ? `<span class="model-card-efforts"${buildEffortsTip(`${scopePrefix}-efforts-${memberSlug}`, member.label, member.efforts)}>${quotaEffortsHtml(member.efforts)}</span>` : ''}</li>`;
+                ? quotaEffortsHtml(`${scopePrefix}-efforts-${memberSlug}`, member.label, member.efforts) : ''}</li>`;
         }).join('')}</ul>`
-            : group.efforts.length ? `<div class="model-card-efforts"${buildEffortsTip(`${scopePrefix}-efforts-${groupSlug}`, group.label, group.efforts)}>${quotaEffortsHtml(group.efforts)}</div>` : '';
+            : group.efforts.length ? quotaEffortsHtml(`${scopePrefix}-efforts-${groupSlug}`, group.label, group.efforts) : '';
         const notices: string[] = [];
         if (group.quotaDiffers || group.resetDiffers) { notices.push(tBiHtml('Reported values differ', '上报数值不一致')); }
         if (group.missingQuota || group.missingReset) {
@@ -1560,7 +1553,7 @@ export function buildModelQuotaGrid(
                 <details class="model-quota-details" id="quota-readings-${scopePrefix}-${groupSlug}">
                     <summary id="q-effort-${groupSlug}"><span>${tBiHtml('Readings by effort', '各档位读数')}</span></summary>
                     <ul>${group.readings.map(reading => `
-                        <li><span>${esc(reading.effort ? `${reading.familyLabel} (${quotaEffortLabel(reading.effort)})` : reading.label)}</span>
+                        <li><span>${esc(reading.effort ? `${reading.familyLabel} (${tBi(...QUOTA_EFFORTS[reading.effort])})` : reading.label)}</span>
                             <span>${reading.remaining === null || (reading.resetAt !== null && reading.resetAt > 0 && reading.resetAt <= refNowMs) ? tBiHtml('Unknown', '未知') : `${esc(quotaPercentage(displayFrac(reading.remaining)))}% (${tBiHtml(primaryProj.directionLabelEn, primaryProj.directionLabelZh)})`}</span>
                             <span class="model-quota-reading-reset">${reading.resetTime
             ? esc(quotaResetLabel(reading.resetTime, true, refNowMs))
@@ -1572,17 +1565,18 @@ export function buildModelQuotaGrid(
         const groupTagDesc = group.tagTitle ? lookupTagDescription(group.readings) : undefined;
         const tagBadge = tag
             ? `<span class="${tagCls}"${buildModelTagRichTipAttrs(`${scopePrefix}-tag-${groupSlug}`, group.tagTitle!, group.label, groupTagDesc)}>${tag.html}</span>` : '';
+        // Display aliases may disagree with the catalog family. Retain the exact host spellings.
         const names = [...new Set(group.readings.map(reading => reading.label))].join(' · ');
         const groupNameTip = richTipAttrs(
             `${scopePrefix}-name-${groupSlug}`,
             group.pool ? `${group.label} · Shared Quota Pool` : group.label,
             group.pool ? `${group.label} · 共享配额池` : group.label,
             group.pool
-                ? 'Models in the group share both limits.'
-                : 'This model has its own quota.',
+                ? 'The listed models draw from the same pool. The picker shows which efforts are available.'
+                : 'No shared pool is confirmed for this model.',
             group.pool
-                ? '同组模型共用短时与每周配额。'
-                : '该模型单独计算配额。',
+                ? '同组模型共用配额，可用档位以模型选择器为准。'
+                : '暂未确认该模型所属的共享配额池。',
             names ? `Included models: ${names}` : undefined,
             names ? `包含模型：${names}` : undefined,
         );
@@ -1685,7 +1679,7 @@ export function buildModelQuotaGrid(
             </div>
             <div class="btn-seg" role="group" aria-label="${esc(tBi('Quota valuation basis', '容量折算口径'))}">
                 <button type="button" data-qpb="actual_api_1x" aria-pressed="${valuationBasis === 'actual_api_1x'}">${esc(tBi('API rates (1×)', '按接口单价 (1×)'))}</button>
-                <button type="button" data-qpb="pool_baseline_weighted" aria-pressed="${valuationBasis === 'pool_baseline_weighted'}">${esc(tBi('Weighted (Neon 1×)', '按共享权重 (Neon 1×)'))}</button>
+                <button type="button" data-qpb="pool_baseline_weighted" aria-pressed="${valuationBasis === 'pool_baseline_weighted'}">${esc(tBi('Weighted by model', '按模型权重折算'))}</button>
             </div>
         </div>`
         : '';
@@ -1695,9 +1689,8 @@ export function buildModelQuotaGrid(
     const alignedRows: QuotaAlignedTableRow[] = quotaView !== 'table' ? [] : currentGroups.map((g, gi) => {
         const pKey = (g.pool || g.key).toLowerCase();
         const pCap = resolvedCapSummary?.pools[pKey];
-        const cap5h1x = pCap?.fiveHour.projection.impliedCapUsd ?? null;
-        const cap7d1x = pCap?.weekly.projection.impliedCapUsd ?? null;
-        const weightMult = pKey === 'gemini' ? 2.1 : 1.0;
+        const short = pCap?.fiveHour.projection;
+        const week = pCap?.weekly.projection;
         const rem5 = g.fiveHourQuota || g.weeklyQuota ? windowPercent(g.fiveHourQuota)
             : g.minimum === null ? null : g.minimum * 100;
         const rem7 = windowPercent(g.weeklyQuota);
@@ -1717,10 +1710,10 @@ export function buildModelQuotaGrid(
                 remainingPct: rem7,
                 elapsedPct: computeQuotaWindowElapsedPct(g.weeklyQuota?.resetTime, 'weekly', refNowMs),
             },
-            capUsd1x: cap5h1x,
-            capUsdPoolBaseline: cap5h1x !== null ? Number((cap5h1x * weightMult).toFixed(4)) : null,
-            cap7dUsd1x: cap7d1x,
-            cap7dUsdPoolBaseline: cap7d1x !== null ? Number((cap7d1x * weightMult).toFixed(4)) : null,
+            capUsd1x: short?.valuationBasis === 'pool_baseline_weighted' ? null : short?.impliedCapUsd,
+            capUsdPoolBaseline: short?.impliedPoolBaselineCapUsd,
+            cap7dUsd1x: week?.valuationBasis === 'pool_baseline_weighted' ? null : week?.impliedCapUsd,
+            cap7dUsdPoolBaseline: week?.impliedPoolBaselineCapUsd,
         };
     });
     const bodyHtml = quotaView === 'table' && alignedRows.length > 0
@@ -1757,23 +1750,25 @@ export function buildModelQuotaGrid(
         </section>`;
 }
 
-export function buildDefaultModelCard(userInfo: UserStatusInfo | null): string {
+export function buildDefaultModelCard(userInfo: UserStatusInfo | null, privacyMasked = false): string {
     if (!userInfo?.defaultModelLabel) { return ''; }
+    const raw = privacyMasked ? maskAccountText(userInfo.defaultModelLabel) : userInfo.defaultModelLabel;
+    const label = localizePickerEffortLabel(resolveModelId(raw) ?? raw, raw, getLanguage());
     const defaultTip = richTipAttrs(
         'models-default-model-label',
         'Default Model',
         '默认模型',
-        `${userInfo.defaultModelLabel} is selected automatically when you start a new conversation unless you choose another model.`,
-        `新建对话时默认选用 ${userInfo.defaultModelLabel}，除非你在界面中手动切换其他模型。`,
+        `${label} is selected automatically when you start a new conversation unless you choose another model.`,
+        `新建对话时默认选用 ${label}，除非你在界面中手动切换其他模型。`,
         'Reported by your signed-in account profile.',
         '数据来源：当前登录账号的默认模型配置。',
     );
     return `
         <section class="card default-model-card">
             <h2>${ICON.bolt} <span>${tBiHtml('Default Model', '默认模型')}</span></h2>
-            <div class="default-model"><span>${tBiHtml('Current default', '当前默认')}:</span> <strong${defaultTip}>${esc(userInfo.defaultModelLabel)}</strong></div>
+            <div class="default-model"><span>${tBiHtml('Current default', '当前默认')}:</span> <strong${defaultTip}>${esc(label)}</strong></div>
             ${userInfo.userTierDescription
-            ? `<p class="raw-desc">${esc(userInfo.userTierDescription)}</p>`
+            ? `<p class="raw-desc">${esc(privacyMasked ? maskAccountText(userInfo.userTierDescription) : userInfo.userTierDescription)}</p>`
             : ''}
         </section>`;
 }
