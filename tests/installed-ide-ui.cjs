@@ -12,6 +12,15 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const real = fs.realpathSync.native;
+let stage = 'initialize';
+
+// Windows file URIs can lower-case a drive letter in the extension host.
+// The files themselves may not exist yet, so canonicalize the existing parent.
+function assertProfileTarget(value, home, leaf) {
+    assert.ok(value && path.isAbsolute(value), 'Missing absolute profile path');
+    assert.equal(path.basename(value), leaf);
+    assert.equal(real(path.dirname(value)), real(home));
+}
 
 // Exercise #100 with the original, unsigned v1 marker in a disposable profile.
 // Only the outer test process imports these readers. The IDE loads the VSIX.
@@ -72,21 +81,27 @@ exports.run = async function run() {
     const report = path.join(profile, 'result.json');
     const expected = JSON.parse(fs.readFileSync(path.join(profile, 'expected.json'), 'utf8'));
     try {
+        stage = 'editor';
         assert.match(vscode.env.appName, /^Antigravity IDE\b/i, 'Unexpected editor in native test');
-        assert.equal(real(os.homedir()), real(path.join(profile, 'home')), 'Unexpected monitor data directory');
-        assert.equal(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH, path.join(profile, 'home/state-v1.json'));
-        assert.equal(process.env.ANTIGRAVITY_CLI_DATA_DIR, path.join(profile, 'home/cli'));
+        stage = 'profile';
+        const home = path.join(profile, 'home');
+        assert.equal(real(os.homedir()), real(home), 'Unexpected monitor data directory');
+        assertProfileTarget(process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH, home, 'state-v1.json');
+        assertProfileTarget(process.env.ANTIGRAVITY_CLI_DATA_DIR, home, 'cli');
+        stage = 'installed-bundle';
         const ext = vscode.extensions.getExtension(expected.id);
         assert.ok(ext, 'Extension missing from test host');
         assert.equal(real(ext.extensionPath), real(expected.location), 'The test resolved another installation');
         assert.equal(ext.packageJSON.version, expected.version);
         assert.equal(digest(path.join(ext.extensionPath, 'dist-stage/ide/extension.js')), expected.hash);
 
+        stage = 'activation';
         await ext.activate();
         assert.ok(ext.isActive, 'Activation failed');
         const commands = await vscode.commands.getCommands(true);
         for (const id of expected.commands) { assert.ok(commands.includes(id), 'Missing command ' + id); }
 
+        stage = 'panels';
         const panels = () => vscode.window.tabGroups.all.flatMap(g => g.tabs)
             .filter(t => t.input?.viewType?.includes('antigravityMonitor'));
         const destinations = ['overview', 'requests', 'sessions', 'context', 'usage', 'quotas', 'settings'];
@@ -105,7 +120,7 @@ exports.run = async function run() {
             destinations, panels: panels().length,
         }), { flag: 'wx' });
     } catch (error) {
-        fs.writeFileSync(report, JSON.stringify({ passed: false, message: error.message }));
+        fs.writeFileSync(report, JSON.stringify({ passed: false, stage, message: error.message }));
         throw error;
     }
 };
@@ -124,6 +139,7 @@ async function main() {
         assert.ok(path.isAbsolute(cli) && /\.exe$/i.test(cli), 'Set ACM_IDE_CLI to the Antigravity IDE executable');
     }
     const root = path.resolve(__dirname, '..');
+    stage = 'checksum';
     const pkg = require('../package.json');
     const file = pkg.name + '-' + pkg.version + '.vsix';
     const archive = path.join(root, 'dist', file);
@@ -144,6 +160,7 @@ async function main() {
     const env = {
         ...Object.fromEntries(system.filter(key => process.env[key]).map(key => [key, process.env[key]])),
         HOME: home, USERPROFILE: home,
+        TMP: path.join(home, 'tmp'), TEMP: path.join(home, 'tmp'), TMPDIR: path.join(home, 'tmp'),
         APPDATA: path.join(home, 'AppData/Roaming'), LOCALAPPDATA: path.join(home, 'AppData/Local'),
         XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, XDG_STATE_HOME: home, XDG_DATA_HOME: home,
         ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH: path.join(home, 'state-v1.json'),
@@ -154,6 +171,8 @@ async function main() {
     const base = ['--user-data-dir', data, '--extensions-dir', extensions];
     // Avoid cmd.exe quoting and shell expansion when invoking the Windows CLI.
     if (process.platform === 'win32') {
+        env.HOMEDRIVE = path.parse(home).root.slice(0, -1);
+        env.HOMEPATH = home.slice(env.HOMEDRIVE.length);
         base.unshift(path.join(path.dirname(cli), 'resources/app/out/cli.js'));
         env.ELECTRON_RUN_AS_NODE = '1';
     }
@@ -167,7 +186,7 @@ async function main() {
     };
     let started = false;
     try {
-        for (const folder of [env.APPDATA, env.LOCALAPPDATA, extensions, path.join(data, 'User')]) {
+        for (const folder of [env.APPDATA, env.LOCALAPPDATA, env.TMP, extensions, path.join(data, 'User')]) {
             fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
         }
         fs.writeFileSync(path.join(data, 'User/settings.json'), JSON.stringify({
@@ -176,6 +195,7 @@ async function main() {
             'antigravityContextMonitor.autoCheckUpdates': false,
         }));
         fs.copyFileSync(__filename, runner);
+        stage = 'installation';
         invoke('--install-extension', archive);
         // Some hosts append "-universal" even for a platform-independent VSIX.
         const prefix = id.toLowerCase() + '-' + pkg.version;
@@ -191,12 +211,17 @@ async function main() {
         const verifyHistory = legacy
             ? await seedLegacyHistory(root, dir, env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH)
             : null;
+        stage = 'editor-launch';
         started = true;
         invoke('--extensionDevelopmentPath=' + location, '--extensionTestsPath=' + runner,
             '--new-window', '--skip-welcome', '--skip-release-notes', '--disable-updates', '--wait');
         await waitUntil(() => fs.existsSync(report), 'No result from the extension test host', 60000);
         const result = JSON.parse(fs.readFileSync(report, 'utf8'));
+        if (!result.passed && ['editor', 'profile', 'installed-bundle', 'activation', 'panels'].includes(result.stage)) {
+            stage = result.stage;
+        }
         assert.equal(result.passed, true, result.message);
+        stage = 'history-readback';
         if (verifyHistory) { verifyHistory(); }
         console.log(JSON.stringify({ ...result, ...(legacy ? { legacyHistoryPreserved: true } : {}) }));
     } finally {
@@ -211,7 +236,7 @@ async function main() {
 if (require.main === module) {
     main().catch(error => {
         const safe = /^IDE (?:test host|VSIX installation) failed \([\w -]+\)$/.test(error.message);
-        console.error(!process.env.CI || safe ? error.message : 'Isolated IDE verification failed.');
+        console.error(!process.env.CI || safe ? error.message : `Isolated IDE verification failed at ${stage}.`);
         process.exitCode = 1;
     });
 }
