@@ -12,7 +12,7 @@ import { readSqliteRows, sqliteSourceSignature, type ReadSqliteOptions, type Sql
 import { normalizeModelDisplayName } from './models';
 import {
     costFromTokens,
-    findPricingForDate,
+    createBatchPricingLookup,
     type ModelPricing,
 } from './pricing-store';
 import {
@@ -330,7 +330,7 @@ interface ProtoField {
     bytes?: Uint8Array;
 }
 
-function readVarint(buf: Uint8Array, pos: number): [number, number] | null {
+function readVarint(buf: Uint8Array, pos: number, out: [number, number] = [0, 0]): [number, number] | null {
     let result = 0;
     let shift = 0;
     while (pos < buf.length) {
@@ -340,7 +340,9 @@ function readVarint(buf: Uint8Array, pos: number): [number, number] | null {
             result += (b & 0x7f) * Math.pow(2, shift);
         }
         if ((b & 0x80) === 0) {
-            return [result, pos];
+            out[0] = result;
+            out[1] = pos;
+            return out;
         }
         shift += 7;
         if (shift > 70) { return null; }
@@ -413,18 +415,6 @@ function decodeProtoTimestampMs(buf: Uint8Array | undefined): number {
     return seconds * 1000 + Math.floor(nanos / 1e6);
 }
 
-function decodePackedVarints(buf: Uint8Array): number[] {
-    const out: number[] = [];
-    let pos = 0;
-    while (pos < buf.length) {
-        const pair = readVarint(buf, pos);
-        if (!pair) { break; }
-        out.push(pair[0]);
-        pos = pair[1];
-    }
-    return out;
-}
-
 function decodeUtf8Safe(buf: Uint8Array | undefined): string {
     if (!buf || buf.length === 0) { return ''; }
     try {
@@ -453,16 +443,6 @@ export function decodeCliGenMetadataBlob(
 
         const execIdField = top.find(f => f.fn === 4 && f.wt === 2 && f.bytes);
         const executionId = decodeUtf8Safe(execIdField?.bytes);
-
-        const stepIndices: number[] = [];
-        for (const f of top) {
-            if (f.fn !== 2) { continue; }
-            if (f.wt === 0 && f.varint !== undefined) {
-                stepIndices.push(f.varint);
-            } else if (f.wt === 2 && f.bytes) {
-                stepIndices.push(...decodePackedVarints(f.bytes));
-            }
-        }
 
         const cmFields = parseProtoFields(chatModelField.bytes);
         const usageField = cmFields.find(f => f.fn === 4 && f.wt === 2 && f.bytes);
@@ -517,12 +497,28 @@ export function decodeCliGenMetadataBlob(
             const tsField = parseProtoFields(csmField.bytes).find(f => f.fn === 4 && f.wt === 2 && f.bytes);
             createdAtMs = decodeProtoTimestampMs(tsField?.bytes);
         }
-        if (createdAtMs <= 0 && stepTimestamps && stepIndices.length > 0) {
-            for (const si of stepIndices) {
-                const st = stepTimestamps.get(si);
-                if (st && st > 0) {
-                    createdAtMs = st;
-                    break;
+        // Keep the first timestamp in wire order, but deduplicate by the minimum step.
+        // Consume packed fields directly, even when they exceed the JS argument limit.
+        let stepAnchor: number | undefined;
+        const visitStep = (step: number) => {
+            if (Number.isSafeInteger(step) && step >= 0) { stepAnchor = Math.min(stepAnchor ?? Infinity, step); }
+            if (createdAtMs <= 0 && stepTimestamps) {
+                const timestamp = stepTimestamps.get(step);
+                if (timestamp && timestamp > 0) { createdAtMs = timestamp; }
+            }
+        };
+        for (const f of top) {
+            if (f.fn !== 2) { continue; }
+            if (f.wt === 0 && f.varint !== undefined) {
+                visitStep(f.varint);
+            } else if (f.wt === 2 && f.bytes) {
+                const scratch: [number, number] = [0, 0];
+                let pos = 0;
+                while (pos < f.bytes.length) {
+                    const pair = readVarint(f.bytes, pos, scratch);
+                    if (!pair) { break; }
+                    visitStep(pair[0]);
+                    pos = pair[1];
                 }
             }
         }
@@ -531,8 +527,6 @@ export function decodeCliGenMetadataBlob(
         }
         if (!Number.isFinite(createdAtMs) || createdAtMs <= 0) { return null; }
 
-        const validSteps = stepIndices.filter(n => Number.isSafeInteger(n) && n >= 0);
-        const stepAnchor = validSteps.length > 0 ? Math.min(...validSteps) : undefined;
         const baseCallId = executionId || `cli-db:${sessionId}:${rowIdx}`;
         const dedupKey = executionId
             ? (stepAnchor !== undefined
@@ -755,13 +749,9 @@ function parseJsonRecordToCliCall(
         ? obj.stepIndices
         : (Array.isArray(obj.step_indices) ? obj.step_indices : null);
     if (rawStepList && rawStepList.length > 0) {
-        const valid: number[] = [];
         for (const v of rawStepList) {
             const parsed = parseValidStepIndex(v);
-            if (parsed !== null) { valid.push(parsed); }
-        }
-        if (valid.length > 0) {
-            stepAnchor = Math.min(...valid);
+            if (parsed !== null) { stepAnchor = Math.min(stepAnchor ?? Infinity, parsed); }
         }
     } else {
         const singleParsed = parseValidStepIndex(obj.stepIndex ?? obj.step_index);
@@ -1881,7 +1871,7 @@ export class CliUsageScanner {
                             : ((await safeStatAsync(cand2))?.isFile() ? cand2 : null);
                         if (target) {
                             const parsed = await ingestFileAsync(target, dirName, 'jsonl');
-                            if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
+                            for (const call of parsed) { allJsonlCalls.push(call); }
                         }
                     }
                 }
@@ -1909,7 +1899,7 @@ export class CliUsageScanner {
                         }
                         const sessionId = fileName.replace(/\.(?:jsonl|json)$/i, '');
                         const parsed = await ingestFileAsync(path.join(subDir, fileName), sessionId, 'jsonl');
-                        if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
+                        for (const call of parsed) { allJsonlCalls.push(call); }
                     }
                 } catch (err) {
                     const cls = classifyFsOrSqliteError(err);
@@ -2094,7 +2084,7 @@ export class CliUsageScanner {
                         const target = safeStat(cand1)?.isFile() ? cand1 : (safeStat(cand2)?.isFile() ? cand2 : null);
                         if (target) {
                             const parsed = ingestFile(target, dirName, 'jsonl');
-                            if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
+                            for (const call of parsed) { allJsonlCalls.push(call); }
                         }
                     }
                 }
@@ -2122,7 +2112,7 @@ export class CliUsageScanner {
                         }
                         const sessionId = fileName.replace(/\.(?:jsonl|json)$/i, '');
                         const parsed = ingestFile(path.join(subDir, fileName), sessionId, 'jsonl');
-                        if (parsed.length > 0) { allJsonlCalls.push(...parsed); }
+                        for (const call of parsed) { allJsonlCalls.push(call); }
                     }
                 } catch (err) {
                     const cls = classifyFsOrSqliteError(err);
@@ -2210,6 +2200,7 @@ export function aggregateCliCallsByDay(
     }
 
     const byDay = new Map<string, DayAcc>();
+    const lookup = createBatchPricingLookup(customPricing);
 
     for (const c of calls) {
         if (!c.dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(c.dateKey)) { continue; }
@@ -2230,8 +2221,8 @@ export function aggregateCliCallsByDay(
             byDay.set(c.dateKey, day);
         }
 
-        const pricing = findPricingForDate(c.responseModel || c.modelKey, customPricing, new Date(c.createdAtMs))
-            || findPricingForDate(c.modelKey, customPricing, new Date(c.createdAtMs));
+        const at = new Date(c.createdAtMs);
+        const pricing = lookup(c.responseModel || c.modelKey, at) || lookup(c.modelKey, at);
         const callCost = pricing ? costFromTokens(c, pricing) : 0;
 
         day.sessions.add(c.sessionId);

@@ -714,17 +714,21 @@ export function mergeLateCallsIntoCycle(
 
     const applyUpgradedPairs = (target: DailyCycleEntry): DailyCycleEntry => {
         if (upgradedLegacyPairs.length === 0) { return target; }
-        if (!target.recordedCallIds) { target.recordedCallIds = []; }
+        // knownIds already excludes any repeated step IDs. Only bare IDs
+        // can be removed, so a single stable filter preserves append order.
+        const groups = new Set<string>();
+        const execs = new Set<string>();
+        for (const { newCanonicalId } of upgradedLegacyPairs) {
+            const parsed = parseExecDedupIdentity(newCanonicalId)!;
+            groups.add(parsed.groupKey);
+            execs.add(parsed.execId);
+        }
+        target.recordedCallIds = (target.recordedCallIds || []).filter(id => {
+            const p = parseExecDedupIdentity(id);
+            return !p?.isLegacyExecOnly || !(groups.has(p.groupKey) || (!p.scope && execs.has(p.execId)));
+        });
         for (const { oldKey, newCanonicalId } of upgradedLegacyPairs) {
-            if (!target.recordedCallIds.includes(newCanonicalId)) { target.recordedCallIds.push(newCanonicalId); }
-            const parsedNew = parseExecDedupIdentity(newCanonicalId);
-            if (parsedNew && !parsedNew.isLegacyExecOnly) {
-                target.recordedCallIds = target.recordedCallIds.filter(rid => {
-                    const p = parseExecDedupIdentity(rid);
-                    if (!p?.isLegacyExecOnly) { return true; }
-                    return !(p.groupKey === parsedNew.groupKey || (p.scope === '' && p.execId === parsedNew.execId));
-                });
-            }
+            target.recordedCallIds.push(newCanonicalId);
             if (oldKey && target.lateMergedCalls?.[oldKey]) {
                 const prev = target.lateMergedCalls[oldKey];
                 delete target.lateMergedCalls[oldKey];

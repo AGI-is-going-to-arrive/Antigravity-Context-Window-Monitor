@@ -21,7 +21,10 @@ import { isValidCallTimestamp } from '../gm/parser';
 import { computeSuffixMinValidTimestamps, ledgerDedupKey, shouldDeferInFlightTrailingCall } from '../gm/tracker';
 import type { GMCallEntry, GMSummary } from '../gm/types';
 import { groupModelQuotas, type ModelQuotaGroup } from '../model-quota';
-import { getQuotaPoolKey, resolveModelId, type ModelConfig, type UserQuotaSummary } from '../models';
+import {
+    getQuotaPoolKey, isShowModelShortId, memoizeCatalogLookup, normalizeModelDisplayName,
+    resolveModelId, type ModelConfig, type UserQuotaSummary,
+} from '../models';
 import {
     selectMonitorQuotaGroups,
     type AgyUsageCliUiStatus,
@@ -31,7 +34,10 @@ import {
 } from '../monitor-overview';
 import {
     costFromTokens,
-    findPricingForDate,
+    createBatchPricingLookup,
+    DEFAULT_PRICING,
+    getOrchestratorPricingMode,
+    ORCHESTRATOR_BASE_PRICE_MAP,
     selectPricingModel,
     type ModelPricing,
     type OrchestratorPricingMode,
@@ -50,11 +56,13 @@ import {
     LIVENESS_HEARTBEAT_INTERVAL_MS,
     mergeQuotaCapState3Way,
     normalizeQuotaCapAccount,
+    OFFLINE_GAP_MS,
     parseQuotaCapSeriesKey,
     QuotaCapEstimator,
     RESET_EPOCH_JITTER_TOLERANCE_MS,
     type PinnedQuotaCapBaseline,
     type QuotaCapCallInput,
+    type QuotaCapObservationInput,
     type QuotaCapPersistedState,
     type QuotaCapProjection,
     type QuotaCapWindow,
@@ -194,26 +202,31 @@ function extractProvenTimestampMs(createdAt?: string | null, createdAtMs?: numbe
     return null;
 }
 
-function computePrefixMaxValidTimestamps(calls: readonly Pick<GMCallEntry, 'createdAt'>[]): Float64Array {
-    const n = calls.length;
-    const prefixMax = new Float64Array(n);
-    let currentMax = 0;
-    for (let i = 0; i < n; i++) {
-        const raw = calls[i].createdAt;
-        if (raw && isValidCallTimestamp(raw)) {
-            const parsed = Date.parse(raw);
-            if (!Number.isNaN(parsed) && parsed > currentMax) {
-                currentMax = parsed;
-            }
-        }
-        prefixMax[i] = currentMax;
-    }
-    return prefixMax;
+// A model's pool, BYOK status and price identity recur across a batch, but
+// dated prices still apply to each call at its own usage instant.
+function batchRules(custom: Readonly<Record<string, ModelPricing>>, mode?: OrchestratorPricingMode) {
+    const price = createBatchPricingLookup(custom, mode);
+    const resolve = memoizeCatalogLookup(model => {
+        const lookup = (response: string | undefined, label: string) => {
+            const pool = resolveQuotaCapPoolForCall(model, response, label);
+            return {
+                response, label, pool,
+                isCustomModel: isCustomModel(model, label) || isCustomModelForQuotaCap(model || response, label),
+                pricingModel: pool ? selectPricingModel(model || label, response || '', custom) : '',
+            };
+        };
+        let last: ReturnType<typeof lookup> | undefined;
+        return (response: string | undefined, label: string) => {
+            if (!last || last.response !== response || last.label !== label) { last = lookup(response, label); }
+            return last;
+        };
+    }, 'batch');
+    return { price, resolve };
 }
 
 function recordedCallToQuotaCapInput(
     rc: LedgerRecordedCall,
-    customPricing: Readonly<Record<string, ModelPricing>>,
+    rules: ReturnType<typeof batchRules>,
     orchestratorPricingMode: OrchestratorPricingMode | undefined,
     minTimestampMs?: number,
 ): { pool: string; item: QuotaCapCallInput } | null {
@@ -227,11 +240,9 @@ function recordedCallToQuotaCapInput(
     if (typeof minTimestampMs === 'number' && Number.isFinite(minTimestampMs) && provenTs < minTimestampMs) {
         return null;
     }
-    const pool = resolveQuotaCapPoolForCall(rc.modelId, undefined, rc.modelKey);
+    const { pool, isCustomModel: custom, pricingModel } = rules.resolve(rc.modelId || '')(undefined, rc.modelKey);
     if (!pool) { return null; }
-    const custom = isCustomModel(rc.modelId, rc.modelKey) || isCustomModelForQuotaCap(rc.modelId, rc.modelKey);
-    const pricingModel = selectPricingModel(rc.modelId || rc.modelKey, '', customPricing);
-    const pricing = findPricingForDate(pricingModel, customPricing, rc.createdAt || '', undefined, orchestratorPricingMode);
+    const pricing = rules.price(pricingModel, rc.createdAt || '');
     let costUsd: number | null = null;
     let isPriced = false;
     if (pricing) {
@@ -265,6 +276,20 @@ function recordedCallToQuotaCapInput(
     };
 }
 
+type QuotaLedger = { active: readonly LedgerAccountBucket[]; settled: readonly LedgerSettledEntry[] };
+type QuotaCalls = GMSummary | (Pick<GMSummary, 'conversations'> & { normalizeQuotaModels: true });
+
+function needsModelLabels(summary?: QuotaCalls | null): boolean {
+    return !!summary && 'normalizeQuotaModels' in summary && summary.normalizeQuotaModels === true;
+}
+
+function quotaLedger(ledger?: DailyLedger | QuotaLedger | null): QuotaLedger {
+    if (ledger && 'getTodayActive' in ledger) {
+        return { active: ledger.getTodayActive(), settled: ledger.getSettledEntries() };
+    }
+    return { active: ledger?.active ?? [], settled: ledger?.settled ?? [] };
+}
+
 /**
  * Collect deduplicated, step-qualified `QuotaCapCallInput[]` grouped by canonical quota pool
  * for the active account from `DailyLedger` (`recordedCalls` + `settledCalls`) and `GMSummary`.
@@ -273,8 +298,8 @@ function recordedCallToQuotaCapInput(
  */
 export function collectPoolCallsForQuotaCap(params: {
     accountEmail?: string | null;
-    dailyLedger?: DailyLedger | { active: readonly LedgerAccountBucket[]; settled: readonly LedgerSettledEntry[] } | null;
-    gmSummary?: GMSummary | null;
+    dailyLedger?: DailyLedger | QuotaLedger | null;
+    gmSummary?: QuotaCalls | null;
     customPricing?: Readonly<Record<string, ModelPricing>>;
     orchestratorPricingMode?: OrchestratorPricingMode;
     nowMs?: number;
@@ -294,8 +319,8 @@ export function collectPoolCallsForQuotaCap(params: {
     const runningSet = params.runningCascadeIds
         ? (params.runningCascadeIds instanceof Set ? params.runningCascadeIds : new Set(params.runningCascadeIds))
         : null;
-    const customPricing = params.customPricing ?? {};
     const orchMode = params.orchestratorPricingMode;
+    const rules = batchRules(params.customPricing ?? {}, orchMode);
     const minTs = typeof params.minTimestampMs === 'number' && Number.isFinite(params.minTimestampMs)
         ? params.minTimestampMs
         : undefined;
@@ -325,21 +350,16 @@ export function collectPoolCallsForQuotaCap(params: {
     };
 
     if (params.dailyLedger) {
-        const activeBuckets = 'getTodayActive' in params.dailyLedger
-            ? params.dailyLedger.getTodayActive()
-            : params.dailyLedger.active;
-        const settledEntries = 'getSettledEntries' in params.dailyLedger
-            ? params.dailyLedger.getSettledEntries()
-            : params.dailyLedger.settled;
+        const { active: activeBuckets, settled: settledEntries } = quotaLedger(params.dailyLedger);
 
-        for (const bucket of activeBuckets || []) {
+        for (const bucket of activeBuckets) {
             if (!accountMatchesTarget(bucket.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
             for (const rc of bucket.recordedCalls || []) {
                 const isSingleAcctCliCall = allowSingleAccountCli
                     && (rc.surface === 'cli' || (rc.account || bucket.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY);
                 if (isNamedTarget && rc.accountInferred === true && !isSingleAcctCliCall) { continue; }
                 if (!accountMatchesTarget(rc.account || bucket.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
-                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
+                const built = recordedCallToQuotaCapInput(rc, rules, orchMode, minTs);
                 if (built) {
                     const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
                     if (poolStart !== undefined && (built.item.timestampMs ?? 0) < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
@@ -349,14 +369,14 @@ export function collectPoolCallsForQuotaCap(params: {
                 }
             }
         }
-        for (const settled of settledEntries || []) {
+        for (const settled of settledEntries) {
             if (!accountMatchesTarget(settled.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
             for (const rc of settled.settledCalls || []) {
                 const isSingleAcctCliCall = allowSingleAccountCli
                     && (rc.surface === 'cli' || (rc.account || settled.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY);
                 if (isNamedTarget && rc.accountInferred === true && !isSingleAcctCliCall) { continue; }
                 if (!accountMatchesTarget(rc.account || settled.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
-                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
+                const built = recordedCallToQuotaCapInput(rc, rules, orchMode, minTs);
                 if (built) {
                     const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
                     if (poolStart !== undefined && (built.item.timestampMs ?? 0) < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
@@ -369,10 +389,14 @@ export function collectPoolCallsForQuotaCap(params: {
     }
 
     if (params.gmSummary?.conversations) {
+        // A tracker view omits the full UI projection. Resolve exactly the
+        // label that normalizeGMSummary would have supplied, once per model.
+        const display = needsModelLabels(params.gmSummary)
+            ? memoizeCatalogLookup(normalizeModelDisplayName, 'batch') : undefined;
         for (const conv of params.gmSummary.conversations) {
             if (!conv?.cascadeId || !Array.isArray(conv.calls) || conv.calls.length === 0) { continue; }
-            const suffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
-            const prefixMaxMs = computePrefixMaxValidTimestamps(conv.calls);
+            let suffixMinMs: Float64Array | undefined;
+            let lowerBoundMs = 0;
             const isConvRunning = conv.isRunning === true || Boolean(runningSet?.has(conv.cascadeId));
             const shouldDeferTrailing =
                 conv.deferTrailingInFlight === true
@@ -387,6 +411,11 @@ export function collectPoolCallsForQuotaCap(params: {
 
             for (let i = 0; i < effectiveEnd; i++) {
                 const call = conv.calls[i];
+                // Every valid timestamp is evidence, including zero-usage or
+                // other-account rows. Only undated rows need a suffix proof.
+                const raw = call?.createdAt;
+                const stamp = raw && isValidCallTimestamp(raw) ? Date.parse(raw) : 0;
+                if (stamp > lowerBoundMs) { lowerBoundMs = stamp; }
                 if (!call || isZeroUsageInFlightCall(call)) { continue; }
                 const isSingleAcctCliGm = allowSingleAccountCli
                     && (call.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY;
@@ -395,14 +424,13 @@ export function collectPoolCallsForQuotaCap(params: {
                 }
                 if (!accountMatchesTarget(call.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
 
-                let provenTs = extractProvenTimestampMs(call.createdAt, null);
+                let provenTs = stamp > 0 ? stamp : extractProvenTimestampMs(raw, null);
                 if (provenTs === null) {
-                    const upperBoundMs = suffixMinMs[i];
-                    const lowerBoundMs = prefixMaxMs[i];
+                    const upperBoundMs = (suffixMinMs ??= computeSuffixMinValidTimestamps(conv.calls))[i];
                     if (minTs !== undefined && Number.isFinite(upperBoundMs) && upperBoundMs < minTs) {
                         continue;
                     }
-                    // Require a proven lower-bound timestamp in the same conversation (`prefixMaxMs[i] > 0`)
+                    // Require a proven lower-bound timestamp in the same conversation
                     // consistent with `suffixMinMs[i]` so undated calls from prior cycles/days never leak.
                     if (lowerBoundMs > 0 && (!Number.isFinite(upperBoundMs) || lowerBoundMs <= upperBoundMs)) {
                         provenTs = Math.round(lowerBoundMs);
@@ -414,7 +442,10 @@ export function collectPoolCallsForQuotaCap(params: {
                     continue;
                 }
 
-                const pool = resolveQuotaCapPoolForCall(call.model, call.responseModel, call.modelDisplay);
+                const label = display
+                    ? display(call.modelDisplay || call.model) || call.modelDisplay || call.model
+                    : call.modelDisplay;
+                const { pool, isCustomModel: custom, pricingModel } = rules.resolve(call.model || '')(call.responseModel, label);
                 if (!pool) { continue; }
                 const poolStart = params.activeCycleStartedAtByPool?.[pool];
                 if (poolStart !== undefined && provenTs < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
@@ -424,17 +455,14 @@ export function collectPoolCallsForQuotaCap(params: {
                     ? call
                     : { ...call, stepIndices: [] };
                 const callId = canonicalLogicalCallId(ledgerDedupKey(conv.cascadeId, safeCall));
-                const custom = isCustomModel(call.model, call.modelDisplay)
-                    || isCustomModelForQuotaCap(call.model || call.responseModel, call.modelDisplay);
-                const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, customPricing);
-                const pricing = findPricingForDate(pricingModel, customPricing, call.createdAt || '', undefined, orchMode);
+                const pricing = rules.price(pricingModel, call.createdAt || '');
                 const costUsd = pricing ? costFromTokens(call, pricing) : null;
                 const isPriced = Boolean(pricing);
                 putItem(pool, {
                     callId,
                     timestampMs: provenTs,
-                    model: call.model || call.responseModel || call.modelDisplay,
-                    label: call.modelDisplay || call.model,
+                    model: call.model || call.responseModel || label,
+                    label: label || call.model,
                     costUsd,
                     isPriced,
                     isCustomModel: custom,
@@ -515,6 +543,153 @@ function filterProvenCallsForCycle(
     });
 }
 
+// Polls supply the whole day, even when not a single call has changed.
+// Replaying that input can be skipped only after a full pass proved it had
+// no effect on this exact estimator revision. Time still advances below.
+type ReplayField = string | number | boolean | null | undefined;
+interface ReplayInputs {
+    fields: ReplayField[];
+    rates: ModelPricing[];
+}
+interface Replay {
+    revision: number;
+    nowMs: number;
+    inputs: ReplayInputs;
+    readings: QuotaCapObservationInput[];
+}
+const replayForCatalog = memoizeCatalogLookup(() => new WeakMap<QuotaCapEstimator, Replay>());
+
+// Capture or compare just the inputs to collection and grouping. No prompt,
+// response, conversation object or hash is retained. Lengths delimit all
+// variable-length lists. Oversized or unusual inputs use the full path.
+function replayFields(
+    account: string, ledger: QuotaLedger,
+    params: Parameters<typeof observeQuotaCapFromTelemetry>[0], previous?: ReplayInputs,
+): ReplayInputs | undefined {
+    const prior = previous?.fields;
+    const conversations = params.includeAccountCalls === false ? [] : params.gmSummary?.conversations ?? [];
+    const limit = 160_000;
+    if (!prior) {
+        // Decline large histories before allocating an incomplete snapshot.
+        let size = 0;
+        for (const b of ledger.active) { size += (b.recordedCalls?.length ?? 0) * 15; }
+        for (const b of ledger.settled) { size += (b.settledCalls?.length ?? 0) * 15; }
+        for (const c of conversations) { size += (c?.calls?.length ?? 0) * 20; }
+        if (size > limit) { return; }
+    }
+    const fields = prior ?? [];
+    let position = 0;
+    let chars = 0;
+    function check(...values: ReplayField[]): boolean {
+        if (prior) {
+            for (const value of values) { if (value !== fields[position++]) { return false; } }
+        } else {
+            if (fields.length + values.length > limit) { return false; }
+            for (const value of values) {
+                if (typeof value === 'string') {
+                    chars += value.length;
+                    if (chars > 1_500_000) { return false; }
+                } else if (typeof value === 'number') {
+                    if (!Number.isFinite(value)) { return false; }
+                } else if (value != null && typeof value !== 'boolean') { return false; }
+                fields.push(value);
+            }
+        }
+        return true;
+    }
+    const configs = params.configs ?? [];
+    const groups = params.quotaSummary?.groups ?? [];
+    if (!check(account, params.orchestratorPricingMode, getOrchestratorPricingMode(), params.activeModelId,
+        needsModelLabels(params.gmSummary), isShowModelShortId(), configs.length, groups.length)) { return; }
+    for (const c of configs) {
+        if (!check(c.model, c.label, c.tagTitle, c.quotaInfo?.remainingFraction, c.quotaInfo?.resetTime)) { return; }
+    }
+    for (const g of groups) {
+        if (!check(g.pool)) { return; }
+        for (const window of [g.fiveHour, g.weekly]) {
+            if (!check(!!window, window?.remainingFraction, window?.resetAt, window?.resetTime)) { return; }
+        }
+    }
+    if (!check(ledger.active.length, ledger.settled.length, conversations.length)) { return; }
+    // Empty observation windows have no calls to price. Keep checking the
+    // model list and reset boundaries, without traversing the tariff tables.
+    if (!ledger.active.length && !ledger.settled.length && !conversations.length) {
+        return prior ? (position === prior.length ? previous : undefined) : { fields, rates: [] };
+    }
+    // Some scheduled tariffs are selected by identity, even when two
+    // current rates happen to be equal. Also compare mutable prices in place.
+    const rates = previous?.rates ?? [];
+    for (const table of [DEFAULT_PRICING, params.customPricing ?? {}]) {
+        const keys = Object.keys(table);
+        if (keys.length > 256 || Object.getOwnPropertyNames(table).length !== keys.length || !check(keys.length)) { return; }
+        for (let i = 0; i < keys.length; ++i) {
+            const key = keys[i];
+            const rate = table[key];
+            if (!rate || !check(key, rate.input, rate.output, rate.thinking, rate.cacheRead)) { return; }
+            if (table === DEFAULT_PRICING) {
+                if (prior && rates[i] !== rate) { return; }
+                if (!prior) { rates[i] = rate; }
+            }
+        }
+    }
+    const routes = Object.keys(ORCHESTRATOR_BASE_PRICE_MAP);
+    if (!check(routes.length)) { return; }
+    for (const key of routes) { if (!check(key, ORCHESTRATOR_BASE_PRICE_MAP[key]?.baseKey)) { return; } }
+
+    function recorded(accountEmail: string, calls: readonly LedgerRecordedCall[] = []): boolean {
+        if (!Array.isArray(calls) || !check(accountEmail, calls.length)) { return false; }
+        for (let i = 0; i < calls.length; i++) {
+            const c = calls[i];
+            if (!c) { return false; }
+            // Compare in place on the usual replay path. Allocating one
+            // temporary array per call defeats the memory savings on large days.
+            if (prior) {
+                if (c.callId !== prior[position++] || c.account !== prior[position++] || c.accountInferred !== prior[position++]
+                    || c.modelId !== prior[position++] || c.modelKey !== prior[position++] || c.createdAtMs !== prior[position++]
+                    || c.createdAt !== prior[position++] || c.inputTokens !== prior[position++] || c.outputTokens !== prior[position++]
+                    || c.thinkingTokens !== prior[position++] || c.cacheReadTokens !== prior[position++]
+                    || c.cacheCreationTokens !== prior[position++] || c.unpriced !== prior[position++]
+                    || c.estimatedCost !== prior[position++] || c.surface !== prior[position++]) { return false; }
+            } else if (!check(c.callId, c.account, c.accountInferred, c.modelId, c.modelKey,
+                c.createdAtMs, c.createdAt, c.inputTokens, c.outputTokens, c.thinkingTokens,
+                c.cacheReadTokens, c.cacheCreationTokens, c.unpriced, c.estimatedCost, c.surface)) { return false; }
+        }
+        return true;
+    }
+    for (const b of ledger.active) { if (!recorded(b.accountEmail, b.recordedCalls)) { return; } }
+    for (const b of ledger.settled) { if (!recorded(b.accountEmail, b.settledCalls)) { return; } }
+    for (const conv of conversations) {
+        if (!conv || !Array.isArray(conv.calls)
+            || !check(conv.cascadeId, conv.isRunning, conv.deferTrailingInFlight, conv.calls.length)) { return; }
+        for (let i = 0; i < conv.calls.length; i++) {
+            const c = conv.calls[i];
+            if (!c || !Array.isArray(c.stepIndices)) { return; }
+            if (prior) {
+                if (c.createdAt !== prior[position++] || c.accountEmail !== prior[position++] || c.accountInferred !== prior[position++]
+                    || c.model !== prior[position++] || c.modelDisplay !== prior[position++] || c.responseModel !== prior[position++]
+                    || c.executionId !== prior[position++] || c.startStepIndex !== prior[position++] || c.inputTokens !== prior[position++]
+                    || c.outputTokens !== prior[position++] || c.thinkingTokens !== prior[position++] || c.cacheReadTokens !== prior[position++]
+                    || c.cacheCreationTokens !== prior[position++] || c.responseTokens !== prior[position++] || c.credits !== prior[position++]
+                    || c.ttftSeconds !== prior[position++] || c.streamingSeconds !== prior[position++] || c.stopReason !== prior[position++]
+                    || c.hasError !== prior[position++] || c.stepIndices.length !== prior[position++]) { return; }
+                for (let k = 0; k < c.stepIndices.length; k++) {
+                    if (c.stepIndices[k] !== prior[position++]) { return; }
+                }
+                continue;
+            }
+            if (!check(c.createdAt, c.accountEmail, c.accountInferred,
+                c.model, c.modelDisplay, c.responseModel, c.executionId, c.startStepIndex,
+                c.inputTokens, c.outputTokens, c.thinkingTokens, c.cacheReadTokens, c.cacheCreationTokens,
+                c.responseTokens, c.credits, c.ttftSeconds, c.streamingSeconds, c.stopReason, c.hasError,
+                c.stepIndices.length)) { return; }
+            if (c.stepIndices.length > limit - fields.length) { return; }
+            for (const step of c.stepIndices) { if (!check(step)) { return; } }
+        }
+    }
+    if (prior) { return position === prior.length ? previous : undefined; }
+    return { fields: fields.slice(), rates };
+}
+
 /**
  * Observe live `5h` and `7d` (`weekly`) pool quota readings alongside deduplicated
  * active-account calls into `QuotaCapEstimator`. Returns `true` if any observation was recorded.
@@ -526,7 +701,7 @@ export function observeQuotaCapFromTelemetry(params: {
     quotaSummary?: UserQuotaSummary | null;
     activeModelId?: string | null;
     dailyLedger?: DailyLedger | null;
-    gmSummary?: GMSummary | null;
+    gmSummary?: QuotaCalls | null;
     customPricing?: Readonly<Record<string, ModelPricing>>;
     orchestratorPricingMode?: OrchestratorPricingMode;
     includeAccountCalls?: boolean;
@@ -535,29 +710,50 @@ export function observeQuotaCapFromTelemetry(params: {
     const nowMs = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
     const rawAccount = (params.account || 'default').trim() || 'default';
     const account = normalizeQuotaCapAccount(rawAccount);
+    const { estimator } = params;
     const configs = params.configs ?? [];
     const quotaSummary = params.quotaSummary ?? null;
-    if (configs.length === 0 && !quotaSummary) {
+    const cache = replayForCatalog('');
+    if (!configs.length && !quotaSummary) {
+        cache.delete(estimator);
         return false;
     }
 
+    const source = quotaLedger(params.includeAccountCalls === false ? null : params.dailyLedger);
+    const revision = estimator.revision;
+    const previous = cache.get(estimator);
+    const hasCalls = params.includeAccountCalls !== false
+        && (source.active.length || source.settled.length || params.gmSummary?.conversations?.length);
+    const canReplay = Number.isSafeInteger(nowMs)
+        && nowMs > 0 && nowMs <= 8_640_000_000_000_000
+        && Number.isSafeInteger(revision);
+    if (canReplay && previous?.revision === revision
+        && nowMs >= previous.nowMs && nowMs - previous.nowMs <= OFFLINE_GAP_MS
+        && replayFields(account, source, params, previous.inputs)) {
+        // Time still advances: pending rows expire independently in each
+        // window, and a heartbeat or expiry invalidates this proof.
+        for (const reading of previous.readings) {
+            estimator.recordObservation({ ...reading, observedAtMs: nowMs, calls: [] });
+        }
+        if (revision === estimator.revision) { previous.nowMs = nowMs; }
+        else { cache.delete(estimator); }
+        return true;
+    }
+    cache.delete(estimator);
     const groups = selectMonitorQuotaGroups(configs, params.activeModelId || '', quotaSummary);
-    if (groups.length === 0) {
-        return false;
-    }
-
-    const callsByPool = params.includeAccountCalls === false
+    if (groups.length === 0) { return false; }
+    const callsByPool = !hasCalls
         ? new Map<string, QuotaCapCallInput[]>()
         : collectPoolCallsForQuotaCap({
             accountEmail: rawAccount,
-            dailyLedger: params.dailyLedger,
+            dailyLedger: source,
             gmSummary: params.gmSummary,
             customPricing: params.customPricing,
             orchestratorPricingMode: params.orchestratorPricingMode,
             nowMs,
         });
 
-    let observedAny = false;
+    const readings: QuotaCapObservationInput[] = [];
     for (const group of groups) {
         const pool = (group.pool || group.key || '').trim().toLowerCase();
         if (!pool) { continue; }
@@ -574,16 +770,22 @@ export function observeQuotaCapFromTelemetry(params: {
             const { remainingFraction, resetTime, resetAt } = reading;
             if (typeof remainingFraction !== 'number' || !Number.isFinite(remainingFraction)
                 || remainingFraction < 0 || remainingFraction > 1) { continue; }
-            const start = params.estimator.getActiveCycleStart({ account, pool, window });
-            params.estimator.recordObservation({
-                account, pool, window, remainingFraction, resetTime, resetEpoch: resetAt,
+            const start = estimator.getActiveCycleStart({ account, pool, window });
+            const observation = { account, pool, window, remainingFraction, resetTime, resetEpoch: resetAt };
+            estimator.recordObservation({
+                ...observation,
                 observedAtMs: nowMs,
                 calls: filterProvenCallsForCycle(poolCalls, start),
             });
-            observedAny = true;
+            readings.push(observation);
         }
     }
-    return observedAny;
+    if (canReplay && readings.length && revision === estimator.revision && cache === replayForCatalog('')) {
+        const pools = new Set(groups.map(g => (g.pool || g.key || '').trim().toLowerCase()));
+        const inputs = pools.size === groups.length && replayFields(account, source, params);
+        if (inputs) { cache.set(estimator, { inputs, revision, nowMs, readings }); }
+    }
+    return readings.length > 0;
 }
 
 function buildMaterialStateSignature(state: QuotaCapPersistedState): string {

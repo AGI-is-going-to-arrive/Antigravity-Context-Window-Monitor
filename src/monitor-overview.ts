@@ -60,6 +60,7 @@ import type { QuotaDirectionMode, QuotaWindowMode } from './quota-runway';
 import { formatResetAbsolute } from './reset-time';
 import {
     computeTelemetrySummary,
+    computeLiveTelemetry,
     type SessionTelemetrySummary,
     type TelemetryAggregate,
 } from './telemetry-metrics';
@@ -304,7 +305,24 @@ export function extractOverviewTelemetry(
 ): OverviewTelemetrySnapshot | null {
     if (!gmSummary) { return null; }
     const summary = computeTelemetrySummary(gmSummary, { activeCascadeId, customPricing, orchestratorPricingMode });
-    const { primary, primaryScope } = summary;
+    const readings = overviewReadings(summary);
+    return readings && { summary, ...readings };
+}
+
+export function extractPrimaryOverviewTelemetry(
+    gmSummary?: GMSummary | null,
+    activeCascadeId?: string,
+    customPricing?: Record<string, ModelPricing>,
+    orchestratorPricingMode?: OrchestratorPricingMode,
+) {
+    return gmSummary ? overviewReadings(computeLiveTelemetry(gmSummary, {
+        activeCascadeId, customPricing, orchestratorPricingMode,
+    })) : null;
+}
+
+function overviewReadings<T extends ReturnType<typeof computeLiveTelemetry>['primary']>(
+    { primary, primaryScope }: { primary: T; primaryScope: SessionTelemetrySummary['primaryScope'] },
+) {
     const speedPrimary = primary.latestGenTokPerSec ?? primary.weightedGenTokPerSec;
     const ttftPrimary = primary.latestTtftSeconds ?? primary.avgTtftSeconds;
     const hasReading = speedPrimary !== null
@@ -314,7 +332,6 @@ export function extractOverviewTelemetry(
         return null;
     }
     return {
-        summary,
         primary,
         primaryScope,
         speedPrimary,

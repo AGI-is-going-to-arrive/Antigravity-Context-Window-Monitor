@@ -1,6 +1,7 @@
 // ─── GM Types ────────────────────────────────────────────────────────────────
 // All type definitions for GM (Generator Metadata) tracking.
 
+import { mapOnce } from './conversation-tables';
 import { MAX_TRAJECTORY_STEPS } from '../constants';
 import { count, projectionFailure } from '../core/v2-schemas';
 
@@ -399,36 +400,126 @@ export function cloneTokenBreakdownGroups(groups: TokenBreakdownGroup[]): TokenB
     }));
 }
 
-export function cloneGMCallEntry(call: GMCallEntry): GMCallEntry {
-    return {
-        ...call,
-        stepIndices: [...call.stepIndices],
-        toolNames: [...call.toolNames],
-        promptSectionTitles: [...call.promptSectionTitles],
-        messageMetadataKeys: [...call.messageMetadataKeys],
-        responseHeaderKeys: [...call.responseHeaderKeys],
-        userMessageAnchors: call.userMessageAnchors.map(anchor => ({ ...anchor })),
-        retryErrors: [...call.retryErrors],
-        tokenBreakdownGroups: cloneTokenBreakdownGroups(call.tokenBreakdownGroups),
-        completionConfig: call.completionConfig ? { ...call.completionConfig } : null,
-        checkpointSummaries: call.checkpointSummaries.map(cs => ({ ...cs })),
-        systemContextItems: call.systemContextItems.map(ci => ({ ...ci })),
-        toolCallsByStep: Object.fromEntries(
-            Object.entries(call.toolCallsByStep).map(([k, v]) => [k, [...v]]),
-        ),
-    };
+class BroadcastCopies {
+    readonly seen = new Map<object, Map<object, object>>();
+    readonly emptyRows: never[] = [];
+    readonly emptyTable = Object.freeze({});
+    constructor() { Object.freeze(this.emptyRows); }
 }
 
-export function cloneConversationData(conversation: GMConversationData): GMConversationData {
+function copyRecords<T extends object>(rows: T[]): T[] {
+    return rows.map(row => ({ ...row }));
+}
+
+function copyTools(table: GMCallEntry['toolCallsByStep']): GMCallEntry['toolCallsByStep'] {
+    return Object.fromEntries(Object.entries(table).map(([k, v]) => [k, [...v]]));
+}
+
+function copySnippets(table: GMCallEntry['aiSnippetsByStep']): GMCallEntry['aiSnippetsByStep'] {
+    return Array.isArray(table) ? table.slice() : { ...table };
+}
+
+/** Enrichment broadcasts the same conversation-level tables to many calls.
+ * Only internal readers opt into sharing. Detach and freeze both levels of
+ * each table within one snapshot, without freezing any live tracker data. */
+function cloneBroadcast<T extends object>(
+    source: T, clone: (input: T) => T, copies?: BroadcastCopies,
+    shape: 'rows' | 'table' = Array.isArray(source) ? 'rows' : 'table',
+): T {
+    if (!copies || source === null || typeof source !== 'object') { return clone(source); }
+    if (shape === 'rows' && Array.isArray(source) && source.length === 0) { return copies.emptyRows as T; }
+    let views = copies.seen.get(clone);
+    const previous = views?.get(source);
+    if (previous) { return previous as T; }
+    if (!views) { copies.seen.set(clone, views = new Map()); }
+    if (shape === 'table' && Object.keys(source).length === 0) {
+        views.set(source, copies.emptyTable);
+        return copies.emptyTable as T;
+    }
+    const copy = clone(source);
+    for (const item of Object.values(copy)) {
+        if (item && typeof item === 'object') {
+            // Old malformed snippet tables can contain objects in place of
+            // strings. The shallow clone still references the caller's object.
+            if (Object.is(clone, copySnippets)) { return structuredClone(copy); }
+            Object.freeze(item);
+        }
+    }
+    Object.freeze(copy);
+    views.set(source, copy);
+    return copy;
+}
+
+function copyList<T>(items: T[], copies?: BroadcastCopies): T[] {
+    return copies && items.length === 0 ? copies.emptyRows : [...items];
+}
+
+function cloneCall(call: GMCallEntry, copies?: BroadcastCopies): GMCallEntry {
+    const detached = {
+        ...call,
+        stepIndices: copyList(call.stepIndices, copies),
+        toolNames: copyList(call.toolNames, copies),
+        promptSectionTitles: copyList(call.promptSectionTitles, copies),
+        messageMetadataKeys: copyList(call.messageMetadataKeys, copies),
+        responseHeaderKeys: copyList(call.responseHeaderKeys, copies),
+        userMessageAnchors: cloneBroadcast(call.userMessageAnchors, copyRecords, copies),
+        retryErrors: copyList(call.retryErrors, copies),
+        tokenBreakdownGroups: copies && !call.tokenBreakdownGroups.length
+            ? copies.emptyRows : cloneTokenBreakdownGroups(call.tokenBreakdownGroups),
+        completionConfig: call.completionConfig ? { ...call.completionConfig } : null,
+        checkpointSummaries: cloneBroadcast(call.checkpointSummaries, copyRecords, copies),
+        systemContextItems: cloneBroadcast(call.systemContextItems, copyRecords, copies),
+        toolCallsByStep: cloneBroadcast(call.toolCallsByStep, copyTools, copies, 'table'),
+    };
+    if (call.aiSnippetsByStep) {
+        detached.aiSnippetsByStep = cloneBroadcast(call.aiSnippetsByStep, copySnippets, copies);
+    }
+    return detached;
+}
+
+export function cloneGMCallEntry(call: GMCallEntry): GMCallEntry {
+    return cloneCall(call);
+}
+
+function cloneConversation(conversation: GMConversationData, copies?: BroadcastCopies): GMConversationData {
     return {
         ...conversation,
-        calls: conversation.calls.map(cloneGMCallEntry),
+        calls: conversation.calls.map(call => cloneCall(call, copies)),
         checkpointSummaries: conversation.checkpointSummaries.map(cs => ({ ...cs })),
         systemContextItems: conversation.systemContextItems?.map(ci => ({ ...ci })),
     };
 }
 
+export function cloneConversationData(conversation: GMConversationData): GMConversationData {
+    return cloneConversation(conversation);
+}
+
+/** @internal Read-only consumers can retain the original fan-out without
+ * sharing mutable references between snapshots or between conversations. */
+export function cloneReadOnlyConversationData(conversation: GMConversationData): GMConversationData {
+    return cloneConversation(conversation, new BroadcastCopies());
+}
+
+// Broadcast metadata has one logical value per conversation. Keep it
+// shared while staging the write. JSON and the v2 shard schema stay identical.
+function persistenceTables(share: boolean) {
+    return {
+        anchors: mapOnce<GMCallEntry['userMessageAnchors']>(rows =>
+            rows.map(anchor => ({ stepIndex: anchor.stepIndex, text: '' })), share),
+        checkpoints: mapOnce<GMCallEntry['checkpointSummaries']>(rows => rows.map(slimCheckpoint), share),
+        context: mapOnce<GMCallEntry['systemContextItems']>(rows => rows.map(slimItem), share),
+        tools: mapOnce<GMCallEntry['toolCallsByStep']>(entries =>
+            Object.fromEntries(Object.entries(entries).map(([index, names]) => [count(Number(index)), [...names]])), share),
+    };
+}
+
+const independentTables = persistenceTables(false);
+
 export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
+    return persistedCall(call, independentTables);
+}
+
+function persistedCall(call: GMCallEntry, tables: ReturnType<typeof persistenceTables>): GMCallEntry {
     return {
         stepIndices: [...call.stepIndices],
         executionId: call.executionId,
@@ -464,7 +555,7 @@ export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
         messagePromptCount: call.messagePromptCount,
         messageMetadataKeys: (call.messageMetadataKeys ?? []).map(() => ''),
         responseHeaderKeys: (call.responseHeaderKeys ?? []).map(() => ''),
-        userMessageAnchors: (call.userMessageAnchors ?? []).map(anchor => ({ stepIndex: anchor.stepIndex, text: '' })),
+        userMessageAnchors: tables.anchors(call.userMessageAnchors ?? []),
         aiSnippetsByStep: {},
         retries: call.retries,
         stopReason: call.stopReason,
@@ -479,11 +570,11 @@ export function slimCallForPersistence(call: GMCallEntry): GMCallEntry {
         startStepIndex: call.startStepIndex,
         startStepIndexReported: call.startStepIndexReported,
         checkpointIndex: call.checkpointIndex,
-        checkpointSummaries: (call.checkpointSummaries ?? []).map(slimCheckpoint),
-        systemContextItems: (call.systemContextItems ?? []).map(slimItem),
+        checkpointSummaries: tables.checkpoints(call.checkpointSummaries ?? []),
+        systemContextItems: tables.context(call.systemContextItems ?? []),
         accountEmail: call.accountEmail,
         ...(call.accountInferred !== undefined ? { accountInferred: call.accountInferred } : {}),
-        toolCallsByStep: Object.fromEntries(Object.entries(call.toolCallsByStep ?? {}).map(([index, names]) => [count(Number(index)), [...names]])),
+        toolCallsByStep: tables.tools(call.toolCallsByStep ?? {}),
         contextWindowCapacity: call.contextWindowCapacity,
         ...(call.executionModel ? { executionModel: call.executionModel } : {}),
         ...(call.modelDisplayName !== undefined ? { modelDisplayName: call.modelDisplayName } : {}),
@@ -533,13 +624,13 @@ export function safeErrorMessage(message: string): string {
     return /stream.*error|unexpected.*EOF/i.test(message) ? 'stream_error' : /timeout/i.test(message) ? 'timeout' : 'unknown';
 }
 
-export function slimSummaryForPersistence(summary: GMSummary): GMSummary {
+export function slimSummaryForPersistence(summary: GMSummary, mode?: 'readonly'): GMSummary {
     return {
         totalCalls: summary.totalCalls, totalStepsCovered: summary.totalStepsCovered, totalCredits: summary.totalCredits,
         totalInputTokens: summary.totalInputTokens, totalOutputTokens: summary.totalOutputTokens, totalCacheRead: summary.totalCacheRead,
         totalCacheCreation: summary.totalCacheCreation, totalThinkingTokens: summary.totalThinkingTokens, fetchedAt: summary.fetchedAt,
         totalRetryTokens: summary.totalRetryTokens, totalRetryCredits: summary.totalRetryCredits, totalRetryCount: summary.totalRetryCount,
-        conversations: summary.conversations.map(slimConversationForPersistence),
+        conversations: summary.conversations.map(c => slimConversationForPersistence(c, mode)),
         latestTokenBreakdown: slimGroups(summary.latestTokenBreakdown),
         contextGrowth: summary.contextGrowth.map(({step, tokens, model}) => ({ step, tokens, model })),
         modelBreakdown: Object.fromEntries(
@@ -556,13 +647,14 @@ export function slimSummaryForPersistence(summary: GMSummary): GMSummary {
 }
 
 /** Slim a GMConversationData for persistence (same logic as summary slimming). */
-export function slimConversationForPersistence(conversation: GMConversationData): GMConversationData {
+export function slimConversationForPersistence(conversation: GMConversationData, mode?: 'readonly'): GMConversationData {
+    const tables = mode === 'readonly' ? persistenceTables(true) : independentTables;
     return {
         cascadeId: conversation.cascadeId, title: '', totalSteps: conversation.totalSteps, coveredSteps: conversation.coveredSteps,
         coverageRate: conversation.coverageRate, lifetimeCalls: conversation.lifetimeCalls, accountCredits: conversation.accountCredits,
         trajectoryId: conversation.trajectoryId, hydrated: conversation.hydrated, isRunning: conversation.isRunning,
         deferTrailingInFlight: conversation.deferTrailingInFlight,
-        calls: conversation.calls.map(slimCallForPersistence),
+        calls: conversation.calls.map(call => persistedCall(call, tables)),
         checkpointSummaries: conversation.checkpointSummaries.map(slimCheckpoint),
         ...(conversation.systemContextItems !== undefined ? { systemContextItems: conversation.systemContextItems.map(slimItem) } : {}),
     };

@@ -3,6 +3,7 @@
 
 import { normalizeModelDisplayName, registerResponseModelAlias, resolveModelId } from '../models';
 import { parseGeneratorStepIndices } from './types';
+import { embeddedMatches, firstGreater, trajectoryTimes } from '../core/native-monitor';
 import type {
     GMCallEntry,
     GMCheckpointSummary,
@@ -719,15 +720,20 @@ export function extractTrajectoryOrchestratorRoutes(steps: unknown): TrajectoryO
     return routes;
 }
 
+function routeStep(call: Pick<GMCallEntry, 'stepIndices' | 'startStepIndex'>): number {
+    if (!call.stepIndices.length) { return call.startStepIndex >= 0 ? call.startStepIndex : -1; }
+    let first = Infinity;
+    for (const step of call.stepIndices) { first = Math.min(step, first); }
+    return first;
+}
+
 function findActiveRouteForCall(
-    call: Pick<GMCallEntry, 'stepIndices' | 'startStepIndex'>,
+    step: number,
     routes: readonly TrajectoryOrchestratorRoute[],
+    next: number | undefined,
 ): TrajectoryOrchestratorRoute | null {
-    if (routes.length === 0) { return null; }
-    const step = call.stepIndices.length > 0
-        ? Math.min(...call.stepIndices)
-        : (call.startStepIndex >= 0 ? call.startStepIndex : -1);
     if (step < 0) { return null; }
+    if (next !== undefined) { return routes[(next < 0 ? routes.length : next) - 1] ?? null; }
     let active: TrajectoryOrchestratorRoute | null = null;
     for (const r of routes) {
         if (r.startStepIndex <= step) {
@@ -745,12 +751,15 @@ export function applyTrajectoryModelHints(calls: GMCallEntry[], steps: unknown):
     const times = calls.some(call => !isValidCallTimestamp(call.createdAt)) ? extractTrajectoryCallTimes(steps) : [];
     const routes = calls.some(call => !call.executionModel) ? extractTrajectoryOrchestratorRoutes(steps) : [];
     const hasDelegatedRoute = routes.some(r => Boolean(r.executionModel));
+    const timestamps = trajectoryTimes(calls, times);
+    const routeSteps = hasDelegatedRoute ? calls.map(routeStep) : [];
+    const boundaries = hasDelegatedRoute ? firstGreater(routes.map(r => r.startStepIndex), routeSteps) : undefined;
 
     let changed = false;
-    const updated = calls.map(call => {
+    const updated = calls.map((call, index) => {
         let enriched = call;
         if (!isValidCallTimestamp(call.createdAt)) {
-            const timestamp = pickTrajectoryTimeForCall(call, times);
+            const timestamp = timestamps?.[index] ?? pickTrajectoryTimeForCall(call, times);
             if (timestamp) {
                 enriched = { ...enriched, createdAt: timestamp };
                 changed = true;
@@ -777,7 +786,7 @@ export function applyTrajectoryModelHints(calls: GMCallEntry[], steps: unknown):
         // Propagate per-turn plannerConfig.planExecuteConfig.executionModel onto
         // planner calls when lightweight GM metadata omitted plannerConfig.
         if (hasDelegatedRoute && !enriched.executionModel) {
-            const route = findActiveRouteForCall(enriched, routes);
+            const route = findActiveRouteForCall(routeSteps[index], routes, boundaries?.[index]);
             if (route && route.executionModel) {
                 const callModelId = resolveConcreteModelId(enriched.model);
                 const matchesPlanner = !route.planModel || (callModelId && callModelId === route.planModel);
@@ -804,7 +813,20 @@ export function buildGMArchiveKey(call: Pick<GMCallEntry, 'stepIndices' | 'model
     return `steps:${call.stepIndices.join(',')}|model:${call.responseModel || call.model}|created:${call.createdAt || ''}`;
 }
 
-export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry): GMCallEntry {
+// Broadcast tables are shared by all rows. Cache only within a single
+// enrichment, where no table's contents change, never across incoming RPCs.
+export function tableLengths() {
+    const lengths = new WeakMap<object, number>();
+    return (table: object) => {
+        let n = lengths.get(table);
+        if (n === undefined) { lengths.set(table, n = Object.keys(table).length); }
+        return n;
+    };
+}
+
+export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry,
+    size = (value: object) => Object.keys(value).length,
+): GMCallEntry {
     const useFallbackPrompt = !primary.promptSnippet && !!fallback.promptSnippet;
     const useFallbackModel = shouldUseFallbackModel(primary, fallback);
     const mergedResponseModel = primary.responseModel || fallback.responseModel;
@@ -863,7 +885,7 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
         userMessageAnchors: primary.userMessageAnchors.length > 0
             ? primary.userMessageAnchors
             : fallback.userMessageAnchors,
-        aiSnippetsByStep: Object.keys(primary.aiSnippetsByStep).length > 0
+        aiSnippetsByStep: size(primary.aiSnippetsByStep) > 0
             ? primary.aiSnippetsByStep
             : fallback.aiSnippetsByStep,
         checkpointSummaries: primary.checkpointSummaries.length > 0
@@ -872,7 +894,7 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
         systemContextItems: primary.systemContextItems.length > 0
             ? primary.systemContextItems
             : fallback.systemContextItems,
-        toolCallsByStep: Object.keys(primary.toolCallsByStep).length > 0
+        toolCallsByStep: size(primary.toolCallsByStep) > 0
             ? primary.toolCallsByStep
             : fallback.toolCallsByStep,
         stopReason: primary.stopReason || fallback.stopReason,
@@ -889,14 +911,16 @@ export function mergeGMCallEntries(primary: GMCallEntry, fallback: GMCallEntry):
     };
 }
 
-export function maybeEnrichCallsFromTrajectory(calls: GMCallEntry[], embeddedCalls: GMCallEntry[]): GMCallEntry[] {
-    if (calls.length === 0 || embeddedCalls.length === 0) { return calls; }
+// Exact small-batch and non-Wasm path. Match precedence and ambiguity are
+// differential-tested against the Rust index, including repeated executions.
+function matchEmbedded(calls: GMCallEntry[], embeddedCalls: GMCallEntry[], size: (value: object) => number): GMCallEntry[] {
     const embeddedByKey = new Map<string, GMCallEntry[]>();
     for (const call of embeddedCalls) {
         const key = buildGMMatchKey(call);
-        embeddedByKey.set(key, [...(embeddedByKey.get(key) || []), call]);
+        const entries = embeddedByKey.get(key);
+        if (entries) { entries.push(call); } else { embeddedByKey.set(key, [call]); }
     }
-    const merged = calls.map(call => {
+    return calls.map(call => {
         const exact = embeddedByKey.get(buildGMMatchKey(call)) || [];
         const hasCallIdentity = call.stepIndices.length > 0 || (call.executionId
             && calls.filter(candidate => candidate.executionId === call.executionId).length === 1);
@@ -910,89 +934,46 @@ export function maybeEnrichCallsFromTrajectory(calls: GMCallEntry[], embeddedCal
             else if (candidates.length === 1 && calls.filter(candidate => candidate.executionId === call.executionId).length === 1
                 && (call.stepIndices.length === 0 || candidates[0].stepIndices.length === 0)) { embedded = candidates[0]; }
         }
-        return embedded ? mergeGMCallEntries(call, embedded) : call;
+        return embedded ? mergeGMCallEntries(call, embedded, size) : call;
     });
+}
 
-    // Broadcast: only ONE embedded call typically has messagePrompts (→ aiSnippetsByStep).
-    // Share the richest map across ALL calls so each can look up its own AI snippet.
-    let richestSnippets: Record<number, string> = {};
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (Object.keys(call.aiSnippetsByStep).length > Object.keys(richestSnippets).length) {
-            richestSnippets = call.aiSnippetsByStep;
-        }
-    }
-    if (Object.keys(richestSnippets).length > 0) {
-        for (const call of merged) {
-            if (Object.keys(call.aiSnippetsByStep).length < Object.keys(richestSnippets).length) {
-                call.aiSnippetsByStep = richestSnippets;
-            }
-        }
-    }
+type SharedField = 'aiSnippetsByStep' | 'checkpointSummaries' | 'toolCallsByStep'
+    | 'userMessageAnchors' | 'systemContextItems';
 
-    // Broadcast: checkpoint summaries are conversation-level data.
-    // Only ONE embedded call has messagePrompts → only that call has checkpointSummaries.
-    // Share the richest set across ALL calls so deduplication at conversation level works.
-    let richestCheckpoints: GMCheckpointSummary[] = [];
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (call.checkpointSummaries.length > richestCheckpoints.length) {
-            richestCheckpoints = call.checkpointSummaries;
+// These are conversation-level fields. Keep the first richest source and
+// preserve every tie. Each map's size is computed just once per enrichment.
+function broadcast<K extends SharedField>(
+    field: K, rows: GMCallEntry[], sources: readonly GMCallEntry[], tableSize: (value: object) => number,
+): void {
+    const size = (value: GMCallEntry[K]) => Array.isArray(value) ? value.length : tableSize(value);
+    let best = rows[0][field];
+    let length = size(best);
+    for (const batch of [rows, sources]) {
+        for (const row of batch) {
+            const n = size(row[field]);
+            if (n > length) { best = row[field]; length = n; }
         }
     }
-    if (richestCheckpoints.length > 0) {
-        for (const call of merged) {
-            if (call.checkpointSummaries.length < richestCheckpoints.length) {
-                call.checkpointSummaries = richestCheckpoints;
-            }
+    if (length) {
+        for (const row of rows) {
+            if (size(row[field]) < length) { row[field] = best; }
         }
     }
+}
 
-    // Broadcast: toolCallsByStep for tool invocation statistics.
-    let richestToolCalls: Record<number, string[]> = {};
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (Object.keys(call.toolCallsByStep).length > Object.keys(richestToolCalls).length) {
-            richestToolCalls = call.toolCallsByStep;
-        }
-    }
-    if (Object.keys(richestToolCalls).length > 0) {
-        for (const call of merged) {
-            if (Object.keys(call.toolCallsByStep).length < Object.keys(richestToolCalls).length) {
-                call.toolCallsByStep = richestToolCalls;
-            }
-        }
-    }
-
-    // Broadcast: userMessageAnchors for user message timeline events.
-    // Only ONE embedded call has messagePrompts → only that call has real anchors.
-    // Share the richest set across ALL calls so injectGMData() can find them.
-    let richestUserAnchors: GMUserMessageAnchor[] = [];
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (call.userMessageAnchors.length > richestUserAnchors.length) {
-            richestUserAnchors = call.userMessageAnchors;
-        }
-    }
-    if (richestUserAnchors.length > 0) {
-        for (const call of merged) {
-            if (call.userMessageAnchors.length < richestUserAnchors.length) {
-                call.userMessageAnchors = richestUserAnchors;
-            }
-        }
-    }
-
-    // Broadcast: systemContextItems for Context Intelligence viewer.
-    let richestContextItems: GMSystemContextItem[] = [];
-    for (const call of [...merged, ...embeddedCalls]) {
-        if (call.systemContextItems.length > richestContextItems.length) {
-            richestContextItems = call.systemContextItems;
-        }
-    }
-    if (richestContextItems.length > 0) {
-        for (const call of merged) {
-            if (call.systemContextItems.length < richestContextItems.length) {
-                call.systemContextItems = richestContextItems;
-            }
-        }
-    }
-
+export function maybeEnrichCallsFromTrajectory(calls: GMCallEntry[], embeddedCalls: GMCallEntry[]): GMCallEntry[] {
+    if (calls.length === 0 || embeddedCalls.length === 0) { return calls; }
+    const size = tableLengths();
+    const matches = embeddedMatches(calls, embeddedCalls, buildGMMatchKey);
+    const merged = matches
+        ? calls.map((call, i) => matches[i] ? mergeGMCallEntries(call, embeddedCalls[matches[i] - 1], size) : call)
+        : matchEmbedded(calls, embeddedCalls, size);
+    broadcast('aiSnippetsByStep', merged, embeddedCalls, size);
+    broadcast('checkpointSummaries', merged, embeddedCalls, size);
+    broadcast('toolCallsByStep', merged, embeddedCalls, size);
+    broadcast('userMessageAnchors', merged, embeddedCalls, size);
+    broadcast('systemContextItems', merged, embeddedCalls, size);
     return merged;
 }
 

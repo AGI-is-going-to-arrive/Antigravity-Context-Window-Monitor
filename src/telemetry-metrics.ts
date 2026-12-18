@@ -14,6 +14,7 @@
 //     visibleResponseTokens.
 
 import type { GMCallEntry, GMModelStats, GMSummary } from './gm/types';
+import { liveTotals } from './core/native-monitor';
 import { getContextLimit, getModelSpecs, normalizeModelDisplayName, resolveModelId } from './models';
 import {
     costFromTokens,
@@ -1166,12 +1167,18 @@ function projectCall(
     const cascadeId = cascadeIdOverride ?? call.cascadeId ?? '';
     const model = resolveModelLabel(call);
     const createdAt = call.createdAt || '';
-    const validSteps = Array.isArray(call.stepIndices)
-        ? call.stepIndices.filter(n => Number.isSafeInteger(n) && n >= 0)
-        : [];
-    const stepAnchor = validSteps.length > 0 ? Math.min(...validSteps) : null;
+    let stepAnchor: number | null = null;
+    const validSteps = call.executionId ? undefined : [] as number[];
+    if (Array.isArray(call.stepIndices)) {
+        for (const n of call.stepIndices) {
+            if (Number.isSafeInteger(n) && n >= 0) {
+                stepAnchor = stepAnchor === null ? n : Math.min(stepAnchor, n);
+                validSteps?.push(n);
+            }
+        }
+    }
     const callId = call.executionId
-        || (validSteps.length > 0
+        || (validSteps?.length
             ? `${cascadeId || 'call'}:${validSteps.join(',')}`
             : `${cascadeId || 'call'}:${createdAt || model || 'unknown'}`);
     const uniqueCallKey = call.executionId
@@ -1670,6 +1677,77 @@ function aggregatePoints(orderedPoints: readonly OrderedPoint[]): TelemetryAggre
         latestTimedCall,
         latestSpeedSample: latestCall?.speedSample ?? latestTimedCall?.speedSample ?? null,
     };
+}
+
+type LiveAggregate = Pick<TelemetryAggregate,
+    'latestCall' | 'totalCalls' | 'latestSpeedSample' | 'latestGenTokPerSec' | 'weightedGenTokPerSec'
+    | 'weightedEndToEndTokPerSec' | 'latestTtftSeconds' | 'avgTtftSeconds' | 'decodeSpeedCoverage'
+    | 'e2eSpeedCoverage' | 'tokenCacheHitRate'>;
+
+/** The App needs a single latest call and live counters. Keep the complete
+ * projection for small lists, duplicate IDs, missing scopes and hosts without
+ * WebAssembly. Displaying a panel still computes every model and percentile. */
+export function computeLiveTelemetry(
+    gmSummary: GMSummary, opts: TelemetrySummaryOptions,
+): { primary: LiveAggregate; primaryScope: SessionTelemetrySummary['primaryScope'] } {
+    const { activeCascadeId: id, customPricing, orchestratorPricingMode } = opts;
+    const matches = typeof id === 'string' && id.trim() && Array.isArray(gmSummary.conversations)
+        ? gmSummary.conversations.filter(c => c.cascadeId === id) : [];
+    const calls = matches.length === 1 ? matches[0].calls : undefined;
+    const result = Array.isArray(calls) && liveTotals(calls.length, rows => {
+        for (let i = 0; i < calls.length; ++i) {
+            const call = calls[i], p = 7 * i;
+            if (isInternalCompactionCall(call)) { rows[p] = NaN; continue; }
+            const stream = positiveOrNull(call.streamingSeconds);
+            const out = safeNonNeg(call.outputTokens);
+            const cache = extractCallCacheCounts(call);
+            rows[p] = parseValidTimestamp(call.createdAt) ?? -Infinity;
+            rows[p + 1] = out;
+            rows[p + 2] = isHardValidSpeedSample(out, stream) ? stream! : 0;
+            rows[p + 3] = positiveOrNull(call.ttftSeconds) ?? 0;
+            rows[p + 4] = cache.available ? safeNonNeg(call.inputTokens) : 0;
+            rows[p + 5] = cache.readNum;
+            rows[p + 6] = cache.createNum;
+        }
+    });
+    if (!result || !calls) { return computePrimaryTelemetry(gmSummary, opts); }
+
+    const [last, totalCalls, speed, decoded, tokens, duration, measured, e2eTokens, e2eDuration,
+        wait, totalWait, timed, prompt, read] = result;
+    const latestCall = last < 0 ? null : projectCall(calls[last], createCallPriceLookup(customPricing, orchestratorPricingMode), id);
+    return { primaryScope: 'active', primary: {
+        latestCall, totalCalls, latestSpeedSample: latestCall?.speedSample ?? null,
+        latestGenTokPerSec: decoded ? speed : null,
+        weightedGenTokPerSec: duration > 0 ? tokens / duration : null,
+        weightedEndToEndTokPerSec: e2eDuration > 0 ? e2eTokens / e2eDuration : null,
+        latestTtftSeconds: timed ? wait : null, avgTtftSeconds: timed ? totalWait / timed : null,
+        decodeSpeedCoverage: makeCoverage(decoded, totalCalls), e2eSpeedCoverage: makeCoverage(measured, totalCalls),
+        tokenCacheHitRate: prompt > 0 ? clamp01(read / prompt) : null,
+    } };
+}
+
+/** Compact surfaces only need the primary scope. Preserve call order across
+ * duplicate conversation ids and never import session defaults for an empty
+ * active target. The public full-summary API still returns every scope. */
+export function computePrimaryTelemetry(
+    gmSummary: GMSummary, opts: TelemetrySummaryOptions,
+): Pick<SessionTelemetrySummary, 'primary' | 'primaryScope'> {
+    const { activeCascadeId, customPricing, orchestratorPricingMode } = opts;
+    const active = typeof activeCascadeId === 'string' && activeCascadeId.trim().length > 0;
+    const lookup = createCallPriceLookup(customPricing, orchestratorPricingMode);
+    const points: OrderedPoint[] = [];
+    const conversations = Array.isArray(gmSummary.conversations) ? gmSummary.conversations : [];
+    for (const conv of conversations) {
+        if ((active && conv.cascadeId !== activeCascadeId) || !Array.isArray(conv.calls)) { continue; }
+        for (const call of conv.calls) {
+            if (isInternalCompactionCall(call)) { continue; }
+            const point = projectCall(call, lookup, conv.cascadeId);
+            points.push({ point, ts: parseValidTimestamp(point.createdAt), order: points.length });
+        }
+    }
+    const primary = active || points.length ? aggregatePoints(points)
+        : computeTelemetryAggregateFromModelStats(gmSummary.modelBreakdown || {}, customPricing, orchestratorPricingMode);
+    return { primary, primaryScope: active ? 'active' : 'session' };
 }
 
 /**

@@ -986,6 +986,16 @@ export function updateModelDisplayNames(
     configs: ModelConfig[],
     opts: { authoritative?: boolean } = {},
 ): void {
+    // Polls often repeat an entire live catalog. Keep derived lookups only
+    // for a complete, nonempty match in reverse-lookup order. Even an empty
+    // replacement of an empty table is an explicit reset.
+    if (opts.authoritative && configs.length) {
+        const keys = Object.keys(modelDisplayNames);
+        if (keys.length === configs.length && keys.every((key, i) => {
+            const { model, label } = configs[i];
+            return !!model && key === model && typeof label === 'string' && !!label && modelDisplayNames[key] === label;
+        })) { return; }
+    }
     catalogRevision++;
     // An authoritative update comes from a live language-server fetch and REPLACES the table, because
     // the reverse label lookup below iterates in insertion order and returns the first non-retired

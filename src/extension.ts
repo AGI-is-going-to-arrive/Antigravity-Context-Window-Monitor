@@ -165,7 +165,7 @@ import { SwarmMemberInventory } from './core/swarm-member-inventory';
 import { CascadeStatus, MAX_BACKOFF_INTERVAL_MS, MAX_DISCOVERY_BACKOFF_MS, COMPRESSION_PERSIST_POLLS } from './constants';
 import { QuotaTracker } from './quota-tracker';
 import { GMTracker, GMSummary, GMTrackerState, slimSummaryForPersistence } from './gm-tracker';
-import { PricingStore, calculateLedgerModelCosts, costFromTokens, findPricingForDate, normalizeOrchestratorPricingMode, selectPricingModel, type OrchestratorPricingMode } from './pricing-store';
+import { PricingStore, calculateLedgerModelCosts, calculateSessionCost, costFromTokens, findPricingForDate, normalizeOrchestratorPricingMode, selectPricingModel, type OrchestratorPricingMode } from './pricing-store';
 import { DailyStore, type DailyStoreState } from './daily-store';
 import { MonitorStore } from './monitor-store';
 import {
@@ -853,7 +853,7 @@ export function buildIdePublishedObservation(
 
     const summary = options?.summary !== undefined
         ? options.summary
-        : (typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary() : lastGMSummary);
+        : (typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary('readonly') : lastGMSummary);
     const speedMode = sharedAppSettings.speedMetricMode;
     const obsNowMs = options?.nowMs ?? Date.now();
     const speedInfo = isZeroStepFresh
@@ -908,7 +908,7 @@ export function buildIdePublishedObservation(
     const scopedCost = isZeroStepFresh || !subjectCascadeId
         ? null
         : (() => {
-            const c = computeLiveCostSnapshot(summary, subjectCascadeId);
+            const c = calculateSessionCost(summary, subjectCascadeId, pricingStore?.getCustom() ?? {}, sharedAppSettings.orchestratorPricingMode);
             return c.sessionCostUsd > 0 ? c.sessionCostUsd : null;
         })();
 
@@ -3196,7 +3196,7 @@ export function hasGMSummaryChanged(prev: GMSummary | null | undefined, next: GM
 
 /** Write GM summary to external file, stripping heavy text/metadata fields. */
 function persistGMSummaryToFile(summary: GMSummary | null | undefined): void {
-    durableFileGlobalState.update('gmDetailedSummary', summary ? slimSummaryForPersistence(summary) : null);
+    durableFileGlobalState.update('gmDetailedSummary', summary ? slimSummaryForPersistence(summary, 'readonly') : null);
 }
 
 interface StateWriter {
@@ -3211,7 +3211,7 @@ export function persistClearedToolCatalog(
     tracker.clearToolCatalog();
     const summary = tracker.getCachedSummary();
     globalState.update('gmTrackerState', tracker.serialize());
-    fileState.update('gmDetailedSummary', summary ? slimSummaryForPersistence(summary) : null);
+    fileState.update('gmDetailedSummary', summary ? slimSummaryForPersistence(summary, 'readonly') : null);
     return summary;
 }
 
@@ -3318,24 +3318,7 @@ function computeLiveCostSnapshot(
         }
     }
 
-    // Active conversation cost strictly scoped to activeCascadeId (NEVER fall back to
-    // other conversations' calls when a specific conversation has 0 calls!).
-    let sessionCostUsd = 0;
-    let sessionHasUnpriced = false;
-    if (summary && activeCascadeId) {
-        const calls = summary.conversations.find(c => c.cascadeId === activeCascadeId)?.calls ?? [];
-        for (const call of calls) {
-            const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, custom);
-            const pricing = findPricingForDate(pricingModel, custom, call.createdAt || '', undefined, orchMode);
-            if (pricing) {
-                sessionCostUsd += costFromTokens(call, pricing);
-            } else {
-                sessionHasUnpriced = true;
-            }
-        }
-    }
-
-    return { todayCostUsd, todayHasUnpriced, sessionCostUsd, sessionHasUnpriced };
+    return { todayCostUsd, todayHasUnpriced, ...calculateSessionCost(summary, activeCascadeId, custom, orchMode) };
 }
 
 function getIdeKnownAccountCount(): number {
@@ -3478,7 +3461,7 @@ function observeIdeQuotaCaps(
     const quotaSummary = overrideOpts?.quotaSummary !== undefined
         ? overrideOpts.quotaSummary
         : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? unverifiedIdeCliQuotaSummary : (canUseBackendConfigs ? cachedQuotaSummary : null));
-    const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary() : lastGMSummary;
+    const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getQuotaConversations() : lastGMSummary;
     const observed = observeQuotaCapFromTelemetry({
         estimator: quotaCapCoordinator.estimator,
         account,
@@ -3930,8 +3913,8 @@ function panelCascadeId(): string | undefined {
 }
 
 function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
-    const gmSummary = gmTracker.getUiSummary();
-    const gmFullSummary = gmTracker.getUiFullSummary();
+    const gmSummary = gmTracker.getUiSummary('readonly');
+    const gmFullSummary = gmTracker.getUiFullSummary('readonly');
     const activeId = panelCascadeId();
     const costs = computeLiveCostSnapshot(gmSummary, activeId);
     const workspaceUris = getWorkspaceUris();
@@ -4310,7 +4293,7 @@ function updateAccountSnapshot(
             const settled = dailyLedger.settleForQuotaReset(newPool.modelIds, email, cutoffTime);
             if (baselinedCount > 0 || settled) {
                 log(`[DailyLedger] cycle-change settlement: ${baselinedCount} GM calls baselined, ${settled ? settled.totalCalls : 0} ledger calls settled for [${newPool.labels.slice(0, 3).join(', ')}] (${diagnosticAliasMap.aliasLabel(email)}) — resetTime changed ${oldResetTime} → ${newPool.resetTime}`);
-                lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+                lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
                 durableGlobalState.update('gmTrackerState', gmTracker.serialize());
                 durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
                 persistGMSummaryToFile(lastGMSummary);
@@ -4608,7 +4591,7 @@ function baselineExpiredPoolsForAccount(email: string): void {
             if (settled) {
                 log(`  DailyLedger settled: ${settled.totalCalls} calls`);
             }
-            lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+            lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
             durableGlobalState.update('gmTrackerState', gmTracker.serialize());
             durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
             persistGMSummaryToFile(lastGMSummary);
@@ -4736,7 +4719,7 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
                             signal,
                         );
                         if (!isCurrent()) { return; }
-                        lastGMSummary = gmTracker.getDetailedSummary() || gmSummary;
+                        lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmSummary;
                     }
                 } catch {
                     // Non-fatal: still flush already-cached GM calls below
@@ -4869,7 +4852,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         // Update cached summary and persist
-        lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+        lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
         durableGlobalState.update('gmTrackerState', gmTracker.serialize());
         persistGMSummaryToFile(lastGMSummary);
         syncStatusBarTelemetry(true);
@@ -5538,7 +5521,7 @@ function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string 
         speedMetricMode: sharedAppSettings.speedMetricMode,
         showQuotaValue: statusBarShowQuotaValue,
     });
-    const summary = gmTracker.getUiSummary();
+    const summary = gmTracker.getUiSummary('readonly');
     const activeCascadeId = activeCascadeOverride === null
         ? undefined
         : (activeCascadeOverride ?? currentUsage?.cascadeId ?? trackedCascadeId ?? undefined);
@@ -6501,7 +6484,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
 
                 // Fetch GM data (piggyback on same poll cycle)
                 let gmChanged = false;
-                const hadUiSummary = gmTracker.getUiSummary() !== null;
+                const hadUiSummary = gmTracker.getUiSummary('readonly') !== null;
                 try {
                     const prevSummary = lastGMSummary;
                     if (isManualRefresh) {
@@ -6517,10 +6500,10 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         async id => requireGeneratorMetadata(await fetchMemberMetadata(lsInfo!, id)),
                     );
                     if (stale()) { return; }
-                    const detailedSummary = gmTracker.getDetailedSummary() || gmSummary;
+                    const detailedSummary = gmTracker.getDetailedSummary('readonly') || gmSummary;
                     gmChanged = hasGMSummaryChanged(prevSummary, detailedSummary);
                     lastGMSummary = detailedSummary;
-                    monitorStore.recordGMConversations(gmTracker.getAllConversationData().filter(item => workspaceIds.has(item.cascadeId)), scope);
+                    monitorStore.recordGMConversations(gmTracker.getAllConversationData('readonly').filter(item => workspaceIds.has(item.cascadeId)), scope);
                     if (gmChanged || !prevSummary) {
                         persistGMSummaryToFile(detailedSummary);
                         const mergedDNA = mergeModelDNAState(persistedModelDNA, detailedSummary);
@@ -6578,7 +6561,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                                 try {
                                     const blCount = gmTracker.baselineForQuotaReset(snap.email, pool.modelIds, pool.resetTime);
                                     log(`[GMTracker] proactive baseline: ${blCount} calls for [${pool.modelIds.join(', ')}] (${diagnosticAliasMap.aliasLabel(snap.email)})`);
-                                    lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+                                    lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
                                     durableGlobalState.update('gmTrackerState', gmTracker.serialize());
                                     persistGMSummaryToFile(lastGMSummary);
                                 } catch (e) {
@@ -6611,7 +6594,7 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         bumpRevision: true,
                     });
                     statusBar.update(currentUsage, updatedObs);
-                } else if (gmChanged || timelineChanged || (!hadUiSummary && gmTracker.getUiSummary() !== null)) {
+                } else if (gmChanged || timelineChanged || (!hadUiSummary && gmTracker.getUiSummary('readonly') !== null)) {
                     if (currentUsage) {
                         const refreshedObs = buildIdePublishedObservation(currentUsage, {
                             bumpRevision: true,
@@ -6882,7 +6865,7 @@ function checkCachedAccountResets(): void {
                 if (settled) {
                     log(`[ResetCheck]   DailyLedger settled: ${settled.totalCalls} calls for [${settled.poolModelLabels.join(', ')}]`);
                 }
-                lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+                lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
                 durableGlobalState.update('gmTrackerState', gmTracker.serialize());
                 durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
                 persistGMSummaryToFile(lastGMSummary);

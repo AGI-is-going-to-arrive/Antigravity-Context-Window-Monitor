@@ -8,6 +8,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { GM_TABLES } from './v2-schemas';
 
 export type Fence = () => Promise<void>;
 export type JsonMap = Record<string, unknown>;
@@ -382,6 +383,8 @@ export interface Manifest {
     retainedManifestRoots: number[];
 }
 export interface Receipt { generation: number; predecessor: string; primary: string; image: string; checksum: string }
+/** Internal verified checkpoint. Treat shards as immutable: generations
+ * reuse matching shards, and adjacent calls may share broadcast tables. */
 export interface Generation { manifest: Manifest; shards: JsonMap; receipt: Receipt; primaryOK: boolean; imageOK: boolean }
 
 const hashPattern = /^[0-9a-f]{64}$/;
@@ -520,10 +523,53 @@ function manifestFrom(raw: string, record: Receipt): Manifest {
     return manifest;
 }
 
+// Only used on JSON.parse output. Preserve key order, -0, and array shape.
+// Refuse to fold unusual nesting instead of traversing an unbounded tree.
+function sameTable(a: unknown, b: unknown, depth = 0): boolean {
+    if (Object.is(a, b)) { return true; }
+    if (depth > 80) { return false; }
+    if (Array.isArray(a)) {
+        if (!Array.isArray(b) || a.length !== b.length) { return false; }
+        for (let i = 0; i < a.length; i++) {
+            if (!sameTable(a[i], b[i], depth + 1)) { return false; }
+        }
+        return true;
+    }
+    if (!object(a) || !object(b)) { return false; }
+    const left = Object.keys(a), right = Object.keys(b);
+    if (left.length !== right.length) { return false; }
+    for (let i = 0; i < left.length; i++) {
+        const key = left[i];
+        if (key !== right[i] || !sameTable(a[key], b[key], depth + 1)) { return false; }
+    }
+    return true;
+}
+
 function decodeShard(key: string, bytes: string, manifest: Manifest): unknown {
     if (digest(bytes) !== manifest.shardDigests[key]) { throw storageError(); }
     const frame = JSON.parse(bytes);
     if (!object(frame) || frame.rawId !== key || !Object.hasOwn(frame, 'value')) { throw storageError(); }
+    // JSON parsing expands a conversation's broadcast metadata into one
+    // table per call. The verified generation is immutable. Fold only exact
+    // neighbours, preserving field order and numeric distinctions (e.g. -0).
+    // Never retain a lookup table or share data across shards.
+    if (key.startsWith('telemetry-v2/conversations/') && object(frame.value)) {
+        for (const rows of [frame.value.calls, frame.value.historicalCalls]) {
+            if (!Array.isArray(rows)) { continue; }
+            let prev: JsonMap | undefined;
+            for (const row of rows) {
+                if (!object(row)) { prev = undefined; continue; }
+                if (prev) {
+                    for (const name of GM_TABLES) {
+                        const value = row[name];
+                        const last = prev[name];
+                        if (value && typeof value === 'object' && sameTable(value, last)) { row[name] = last; }
+                    }
+                }
+                prev = row;
+            }
+        }
+    }
     return frame.value;
 }
 

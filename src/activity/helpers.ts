@@ -216,19 +216,18 @@ export function buildGMVirtualPreview(call: GMCallEntry): { detail: string; aiRe
         : '';
 
     // Priority 1: AI response snippet matched by stepIndex
-    if (Object.keys(call.aiSnippetsByStep).length > 0) {
-        for (const idx of call.stepIndices) {
-            if (call.aiSnippetsByStep[idx]) {
-                // Strip 🔧 markers from snippet (those are context tool results, not current call's)
-                const cleanSnippet = call.aiSnippetsByStep[idx]
-                    .replace(/\s*🔧\s*[^\s,]+(?:\s*,\s*[^\s,]+)*/g, '')
-                    .trim();
-                if (cleanSnippet) {
-                    return { detail: cleanSnippet + toolSuffix };
-                }
-                if (toolSuffix) {
-                    return { detail: toolSuffix };
-                }
+    // Snippets can cover the whole conversation. Probe just this call's steps.
+    for (const idx of call.stepIndices) {
+        if (Object.hasOwn(call.aiSnippetsByStep, idx) && call.aiSnippetsByStep[idx]) {
+            // Strip 🔧 markers from snippet (those are context tool results, not current call's)
+            const cleanSnippet = call.aiSnippetsByStep[idx]
+                .replace(/\s*🔧\s*[^\s,]+(?:\s*,\s*[^\s,]+)*/g, '')
+                .trim();
+            if (cleanSnippet) {
+                return { detail: cleanSnippet + toolSuffix };
+            }
+            if (toolSuffix) {
+                return { detail: toolSuffix };
             }
         }
     }

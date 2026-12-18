@@ -281,8 +281,11 @@ function canonicalCallModel(call: Pick<GMCallEntry, 'model' | 'modelDisplay' | '
 
 function getCallPrimaryStep(call: Pick<GMCallEntry, 'stepIndices' | 'startStepIndex'>): number | null {
     if (Array.isArray(call.stepIndices) && call.stepIndices.length > 0) {
-        const valid = call.stepIndices.filter(s => typeof s === 'number' && Number.isFinite(s) && s >= 0);
-        if (valid.length > 0) { return Math.min(...valid); }
+        let first = Infinity;
+        for (const step of call.stepIndices) {
+            if (typeof step === 'number' && Number.isFinite(step) && step >= 0) { first = Math.min(first, step); }
+        }
+        if (first < Infinity) { return first; }
     }
     if (typeof call.startStepIndex === 'number' && Number.isFinite(call.startStepIndex) && call.startStepIndex >= 0) {
         return call.startStepIndex;

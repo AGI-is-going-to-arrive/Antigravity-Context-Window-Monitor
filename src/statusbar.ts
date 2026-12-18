@@ -83,7 +83,7 @@ import { formatResetCountdownFromMs } from './reset-time';
 import { getDaysUntilBillingDay } from './billing-day';
 import {
     computeCallTelemetry,
-    computeTelemetrySummary,
+    computePrimaryTelemetry,
     formatCachePercent,
     formatLatency,
     formatSpeed,
@@ -722,7 +722,7 @@ export class StatusBarManager {
     private cachedQuotaCapProjections: Record<string, StatusBarPoolQuotaCapInput> = {};
     private cachedCreditsTotal: number | null = null;
     private cachedBillingDay: number = 0;
-    private cachedTelemetry: SessionTelemetrySummary | null = null;
+    private cachedTelemetry: Pick<SessionTelemetrySummary, 'primary'> | null = null;
     private cachedCustomPricing: Record<string, ModelPricing> = {};
     private cachedExtras: ComputedHoverExtras | null = null;
     private cachedCostSnapshot: HoverCostSnapshot = {};
@@ -1141,7 +1141,7 @@ export class StatusBarManager {
             this.cachedExtras = null;
             return;
         }
-        const summary = computeTelemetrySummary(gmSummary, { activeCascadeId, customPricing });
+        const summary = computePrimaryTelemetry(gmSummary, { activeCascadeId, customPricing });
         const hasReading = hasTelemetryReading(summary.primary);
         this.cachedTelemetry = hasReading ? summary : null;
         const hasActivity = hasReading || gmSummary.totalCalls > 0 || (gmSummary.totalRetryCount || 0) > 0;

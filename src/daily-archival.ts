@@ -308,7 +308,7 @@ function executeDailyArchivalBody(
     // 6. Global reset
     ctx.activityTracker.archiveAndReset();
     ctx.gmTracker.reset();
-    const newGMSummary = ctx.gmTracker.getDetailedSummary() || ctx.gmTracker.getCachedSummary();
+    const newGMSummary = ctx.gmTracker.getDetailedSummary('readonly') || ctx.gmTracker.getCachedSummary();
 
     return {
         archived: hasActivity || !!hasGM,
@@ -1278,7 +1278,7 @@ function mergeModelIntoBreakdown(
  * Kept for backward compatibility when DailyLedger is empty.
  */
 function buildGMSummaryLegacy(ctx: DailyArchivalContext): GMSummary | null {
-    const liveSummary = ctx.gmTracker.getArchivalSummary();
+    const liveSummary = ctx.gmTracker.getArchivalSummary('readonly');
     const liveCalls = liveSummary?.totalCalls || 0;
     const lastCalls = ctx.lastGMSummary?.totalCalls || 0;
     return (ctx.lastGMSummary && lastCalls > liveCalls)

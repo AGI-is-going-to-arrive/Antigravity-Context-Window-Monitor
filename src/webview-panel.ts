@@ -27,6 +27,7 @@ import { parsePaletteFile, type PaletteView } from './core/palette-profile';
 import type { LedgerAccountBucket, LedgerRecordedCall, LedgerSettledEntry, WorkspaceUsageStats } from './daily-ledger';
 import { PricingStore, ModelPricing, normalizeOrchestratorPricingMode, type OrchestratorPricingMode } from './pricing-store';
 import { GMSummary, GMConversationData } from './gm-tracker';
+import { conversationMask } from './gm/conversation-tables';
 import { formatFileSize } from './webview-helpers';
 import {
     registerSettingsProvider,
@@ -726,11 +727,12 @@ function redactStateFilePath(rawPath: string): string {
 function redactGMCallForPrivacy(
     call: GMConversationData['calls'][number],
     ctx: SensitiveRedactionContext,
+    mask: ReturnType<typeof conversationMask>,
 ): GMConversationData['calls'][number] {
     const scrub = (s?: string) => (typeof s === 'string' ? scrubSensitiveText(s, ctx) : s);
     const scrubArr = (arr?: readonly unknown[]) => arr?.map(v => scrubSensitiveText(String(v ?? ''), ctx));
     const aiSnips = call.aiSnippetsByStep && typeof call.aiSnippetsByStep === 'object'
-        ? Object.fromEntries(Object.entries(call.aiSnippetsByStep).map(([k, v]) => [k, scrubSensitiveText(String(v ?? ''), ctx)]))
+        ? mask.snippets(call.aiSnippetsByStep)
         : call.aiSnippetsByStep;
     const rawAny = call as unknown as Record<string, unknown>;
     const redactedContextItems = Array.isArray(rawAny.contextItems)
@@ -757,21 +759,13 @@ function redactGMCallForPrivacy(
         ...(call.promptSnippet ? { promptSnippet: scrub(call.promptSnippet) } : {}),
         ...(Array.isArray(call.promptSectionTitles) ? { promptSectionTitles: scrubArr(call.promptSectionTitles) } : {}),
         ...(Array.isArray(call.userMessageAnchors)
-            ? { userMessageAnchors: call.userMessageAnchors.map(a => ({ ...a, text: scrubSensitiveText(a.text || '', ctx) })) }
+            ? { userMessageAnchors: mask.anchors(call.userMessageAnchors) }
             : {}),
         ...(aiSnips !== undefined ? { aiSnippetsByStep: aiSnips } : {}),
         ...(Array.isArray(call.checkpointSummaries)
-            ? { checkpointSummaries: call.checkpointSummaries.map(cp => ({ ...cp, fullText: cp.fullText ? '[Redacted]' : '' })) }
+            ? { checkpointSummaries: mask.checkpoints(call.checkpointSummaries) }
             : {}),
-        ...(Array.isArray(call.systemContextItems)
-            ? {
-                systemContextItems: call.systemContextItems.map(it => ({
-                    ...it,
-                    label: scrubSensitiveText(it.label || '', ctx),
-                    fullText: it.fullText ? '[Redacted]' : '',
-                })),
-            }
-            : {}),
+        ...(Array.isArray(call.systemContextItems) ? { systemContextItems: mask.context(call.systemContextItems) } : {}),
         ...(Array.isArray(call.tokenBreakdownGroups)
             ? {
                 tokenBreakdownGroups: call.tokenBreakdownGroups.map(g => ({
@@ -789,22 +783,13 @@ function redactGMConversationDataForPrivacy(
     conv: GMConversationData,
     ctx: SensitiveRedactionContext,
 ): GMConversationData {
+    const mask = conversationMask(text => scrubSensitiveText(text, ctx));
     return {
         ...conv,
         title: '', // Replaced once by the panel-scoped display projection.
-        calls: (conv.calls || []).map(call => redactGMCallForPrivacy(call, ctx)),
-        ...(Array.isArray(conv.checkpointSummaries)
-            ? { checkpointSummaries: conv.checkpointSummaries.map(cp => ({ ...cp, fullText: cp.fullText ? '[Redacted]' : '' })) }
-            : {}),
-        ...(Array.isArray(conv.systemContextItems)
-            ? {
-                systemContextItems: conv.systemContextItems.map(it => ({
-                    ...it,
-                    label: scrubSensitiveText(it.label || '', ctx),
-                    fullText: it.fullText ? '[Redacted]' : '',
-                })),
-            }
-            : {}),
+        calls: (conv.calls || []).map(call => redactGMCallForPrivacy(call, ctx, mask)),
+        ...(Array.isArray(conv.checkpointSummaries) ? { checkpointSummaries: mask.checkpoints(conv.checkpointSummaries) } : {}),
+        ...(Array.isArray(conv.systemContextItems) ? { systemContextItems: mask.context(conv.systemContextItems) } : {}),
     };
 }
 

@@ -24,7 +24,7 @@ export function list(value: unknown): unknown[] {
 }
 
 export function safeKey(key: string): string {
-    if (!key || ['__proto__', 'prototype', 'constructor'].includes(key) || /[\u0000-\u001f\u007f]/u.test(key)) { return projectionFailure(); }
+    if (!key || key === '__proto__' || key === 'prototype' || key === 'constructor' || /[\u0000-\u001f\u007f]/u.test(key)) { return projectionFailure(); }
     return key;
 }
 
@@ -44,22 +44,76 @@ export function requireFields(value: unknown, fields: string): ProjectionRecord 
     return obj;
 }
 
-export function jsonCopy(value: unknown, depth = 0): unknown {
+// The v2 wire format repeats these read-only tables on each GM call. Preserve
+// an existing alias *only* after a complete traversal at the same depth.
+// Ordinary jsonCopy still gives mutable callers independent trees.
+export const GM_TABLES: ReadonlySet<string> = new Set(['toolCallsByStep', 'userMessageAnchors', 'checkpointSummaries', 'systemContextItems']);
+type TableCopies = WeakMap<object, { depth: number; copy: unknown }>;
+
+export function jsonCopy(value: unknown, depth = 0, tables?: TableCopies): unknown {
+    return copyJson(value, depth, tables, false);
+}
+
+/** @internal For fresh data built from JSON, validated projections or
+ * structuredClone. These objects cannot contain accessors. Keep all value,
+ * prototype, depth, key and sparse-array checks even on this path. */
+export function copyOwnedJson(value: unknown): unknown {
+    return copyJson(value, 0, new WeakMap(), true);
+}
+
+function copyJson(value: unknown, depth: number, tables: TableCopies | undefined, owned: boolean): unknown {
     if (depth > 80) { return projectionFailure(); }
     if (value === null || typeof value === 'string' || typeof value === 'boolean'
         || (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && (!Number.isInteger(value) || Number.isSafeInteger(value)))) { return value; }
+    // Validate own data descriptors before copying. Materializing a parallel
+    // descriptor tree (and one temporary tuple per field) dwarfs the payload.
     if (Array.isArray(value)) {
-        return Array.from({ length: value.length }, (_, index) => {
-            const entry = Object.getOwnPropertyDescriptor(value, index);
-            if (!entry || !('value' in entry)) { return projectionFailure(); }
-            return jsonCopy(entry.value, depth + 1);
-        });
+        const result = new Array<unknown>(value.length);
+        for (let index = 0; index < result.length; index++) {
+            if (owned) {
+                if (!Object.hasOwn(value, index)) { return projectionFailure(); }
+                result[index] = copyJson(value[index], depth + 1, tables, true);
+            } else {
+                const entry = Object.getOwnPropertyDescriptor(value, index);
+                if (!entry || !('value' in entry)) { return projectionFailure(); }
+                result[index] = copyJson(entry.value, depth + 1, tables, false);
+            }
+        }
+        return result;
     }
-    return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(record(value))).flatMap(([key, entry]) => {
-        if (!entry.enumerable) { return []; }
-        if (!('value' in entry)) { return projectionFailure(); }
-        return entry.value === undefined ? [] : [[key === '' ? key : safeKey(key), jsonCopy(entry.value, depth + 1)]];
-    }));
+    const source = record(value);
+    const result: ProjectionRecord = {};
+    if (owned) {
+        for (const key in source) {
+            if (Object.hasOwn(source, key)) { copyField(result, key, source[key], depth, tables, true); }
+        }
+    } else {
+        for (const key of Object.getOwnPropertyNames(source)) {
+            const entry = Object.getOwnPropertyDescriptor(source, key);
+            if (!entry?.enumerable) { continue; }
+            if (!('value' in entry)) { return projectionFailure(); }
+            copyField(result, key, entry.value, depth, tables, false);
+        }
+    }
+    return result;
+}
+
+function copyField(
+    result: ProjectionRecord, key: string, child: unknown,
+    depth: number, tables: TableCopies | undefined, owned: boolean,
+): void {
+    if (child === undefined) { return; }
+    if (tables && child && typeof child === 'object' && GM_TABLES.has(key)) {
+        const cached = tables.get(child);
+        if (cached?.depth === depth) {
+            result[key] = cached.copy;
+            return;
+        }
+        result[key] = copyJson(child, depth + 1, tables, owned);
+        tables.set(child, { depth, copy: result[key] });
+    } else {
+        result[key === '' ? key : safeKey(key)] = copyJson(child, depth + 1, tables, owned);
+    }
 }
 
 export function sanitizeGitRemoteUrl(value: unknown): string {

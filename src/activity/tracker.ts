@@ -5,11 +5,12 @@
 import { LSInfo } from '../discovery';
 import { rpcCall } from '../rpc-client';
 import { MAX_TRAJECTORY_STEPS } from '../constants';
+import { firstGreater, orderTimeline } from '../core/native-monitor';
 import { getTrajectoryPollBudgetSnapshot } from '../core/swarm-registry';
 import { parseGeneratorStepIndex } from '../gm/types';
 import { normalizeModelDisplayName } from '../models';
 import { tBi } from '../i18n-core';
-import type { GMSummary, GMModelStats } from '../gm-tracker';
+import type { GMSummary, GMModelStats, GMUserMessageAnchor } from '../gm-tracker';
 import type {
     ModelActivityStats,
     StepEvent,
@@ -94,6 +95,32 @@ type TrajectoryProgress = {
     shortPage?: boolean;
 };
 type StepPage = { offset: number; steps: Record<string, unknown>[] };
+
+function anchorCalls(steps: number[], anchors: number[]): Int32Array | number[] {
+    const matches = firstGreater(steps, anchors);
+    if (matches) { return matches; }
+    if (anchors.length === 1) { return [steps.findIndex(s => s > anchors[0])]; }
+    // An out-of-order step can be first only if it beats every prior
+    // value. Search just those positions if the native batch is unavailable.
+    const peaks: number[] = [];
+    let highest = -Infinity;
+    for (let i = 0; i < steps.length; i++) {
+        if (steps[i] > highest) { highest = steps[i]; peaks.push(i); }
+    }
+    return anchors.map(anchor => {
+        let lo = 0, hi = peaks.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (steps[peaks[mid]] > anchor) { hi = mid; } else { lo = mid + 1; }
+        }
+        return peaks[lo] ?? -1;
+    });
+}
+
+function hasStableOrder(event: StepEvent): boolean {
+    return (!event.timestamp || typeof event.timestamp === 'string' && Number.isFinite(Date.parse(event.timestamp)))
+        && Number.isFinite(event.stepIndex ?? -1);
+}
 
 function hasObservedStep(progress: TrajectoryProgress | undefined, index: number): boolean {
     return !!progress && index < progress.processedIndex
@@ -368,9 +395,16 @@ export class ActivityTracker {
                 const detectedModel = this._detectDominantModel(steps);
                 const model = entry.dominantModel || detectedModel;
                 const firstNew = Math.max(0, previousProcessedIndex - offset);
-                for (let index = firstNew; index < steps.length; index++) {
-                    this._processStep(steps[index], !warmingUp, offset + index, model, id);
-                    if (warmingUp) { this._injectTimelineEvent(steps[index], offset + index, id); }
+                // A page is synchronous. Publish its prefix even if decoding a later
+                // step fails, and never carry a pending batch across an RPC.
+                const events: StepEvent[] = [];
+                try {
+                    for (let index = firstNew; index < steps.length; index++) {
+                        this._processStep(steps[index], warmingUp ? undefined : events, offset + index, model, id);
+                        if (warmingUp) { this._injectTimelineEvent(steps[index], offset + index, id, events); }
+                    }
+                } finally {
+                    this._appendStepPage(events);
                 }
                 if (offset > previousProcessedIndex) {
                     entry.stepGaps = [...(entry.stepGaps ?? []), { start: previousProcessedIndex, end: offset }];
@@ -399,21 +433,21 @@ export class ActivityTracker {
 
     // ─── Step Processing ─────────────────────────────────────────────────
 
-    private _processStep(step: Record<string, unknown>, emitEvent = true, stepIndex?: number, contextModel?: string, cascadeId?: string): void {
+    private _processStep(step: Record<string, unknown>, events: StepEvent[] | undefined, stepIndex?: number, contextModel?: string, cascadeId?: string): void {
         const type = (step.type as string) || '';
         const meta = (step.metadata || {}) as Record<string, unknown>;
         const model = normalizeModelDisplayName((meta.generatorModel as string) || '');
         const cls = classifyStep(type);
         const dur = cls.category === 'tool' ? stepDurationTool(meta) : stepDurationReasoning(meta);
         const observedAt = (meta.createdAt as string) || new Date().toISOString();
-        const timestamp = emitEvent ? observedAt : '';
+        const timestamp = events ? observedAt : '';
         const touchFirstSeen = (s: { firstSeenAt?: string }) => {
             if (!s.firstSeenAt || new Date(observedAt).getTime() < new Date(s.firstSeenAt).getTime()) { s.firstSeenAt = observedAt; }
         };
         const emitBuilt = (): StepEvent | null => {
-            if (!emitEvent) { return null; }
+            if (!events) { return null; }
             const ev = this._buildStepTimelineEvent(step, stepIndex, cascadeId, observedAt);
-            if (ev) { this._upsertStepTimelineEvent(ev); }
+            if (ev) { events.push(ev); }
             return ev;
         };
 
@@ -476,8 +510,8 @@ export class ActivityTracker {
                 const s = this._getOrCreateStats(model);
                 s.totalSteps++; s.errors++; touchFirstSeen(s);
             }
-            if (emitEvent) {
-                this._pushEvent({ timestamp, icon: cls.icon, category: 'system', model: model || 'unknown', detail: 'error', durationMs: 0, stepIndex, cascadeId, source: 'step', modelBasis: 'step' });
+            if (events) {
+                events.push({ timestamp, icon: cls.icon, category: 'system', model: model || 'unknown', detail: 'error', durationMs: 0, stepIndex, cascadeId, source: 'step', modelBasis: 'step' });
             }
             return;
         }
@@ -498,7 +532,7 @@ export class ActivityTracker {
             const tdStr = pr?.thinkingDuration as string | undefined;
             const secs = tdStr && typeof tdStr === 'string' ? parseFloat(tdStr.replace('s', '')) : NaN;
             s.thinkingTimeMs += (!isNaN(secs) && secs > 0) ? Math.round(secs * 1000) : dur;
-            if (emitEvent) {
+            if (events) {
                 if (emitBuilt()) { this._clearPendingPlannerStep(cascadeId, stepIndex); }
                 else { this._markPendingPlannerStep(cascadeId, stepIndex); }
             }
@@ -514,10 +548,11 @@ export class ActivityTracker {
         }
     }
 
-    private _injectTimelineEvent(step: Record<string, unknown>, stepIndex: number, cascadeId?: string): void {
+    private _injectTimelineEvent(step: Record<string, unknown>, stepIndex: number, cascadeId?: string, events?: StepEvent[]): void {
         const event = this._buildStepTimelineEvent(step, stepIndex, cascadeId);
         if (event) {
-            this._upsertStepTimelineEvent(event);
+            if (events) { events.push(event); }
+            else { this._upsertStepTimelineEvent(event); }
             this._clearPendingPlannerStep(cascadeId, stepIndex);
             return;
         }
@@ -677,6 +712,28 @@ export class ActivityTracker {
         }
         this._recentSteps = [...deduped.values()];
         this._sortRecentSteps();
+    }
+
+    private _appendStepPage(events: StepEvent[]): void {
+        // Unique fresh fingerprints are pure inserts. A single stable sort of
+        // those inserts preserves arrival order for ties. Flush before a merge
+        // (which can move a row) or an event with a legacy identity. Invalid
+        // dates make the original comparator non-transitive, so replay them.
+        const known = events.length > 1 && events.every(hasStableOrder) && this._recentSteps.every(hasStableOrder)
+            ? new Set(this._recentSteps.map(e => e.stepFingerprint)) : undefined;
+        let pending = false;
+        for (const event of events) {
+            if (known && event.stepFingerprint && !known.has(event.stepFingerprint)) {
+                known.add(event.stepFingerprint);
+                this._recentSteps.push(event);
+                pending = true;
+                continue;
+            }
+            if (pending) { this._compactRecentSteps(); pending = false; }
+            if (event.category === 'system') { this._pushEvent(event); }
+            else { this._upsertStepTimelineEvent(event); }
+        }
+        if (pending) { this._compactRecentSteps(); }
     }
 
     private _upsertStepTimelineEvent(event: StepEvent): boolean {
@@ -920,23 +977,29 @@ export class ActivityTracker {
             const trajEntry = this._trajectories.get(conv.cascadeId);
 
             // All GM calls with valid step indices → virtual events
-            const allCallsForVirtual = conv.calls.filter(call =>
-                call.stepIndices.length > 0
-            );
-            // Outside-window calls only (for category counting & attribution)
-            const outsideCalls = allCallsForVirtual.filter(call =>
-                call.stepIndices.every(idx => !hasObservedStep(trajEntry, idx))
-            );
-
-            const sortedOutsideCalls = [...outsideCalls].sort((a, b) => {
-                const aIdx = a.stepIndices.length > 0 ? Math.min(...a.stepIndices) : -1;
-                const bIdx = b.stepIndices.length > 0 ? Math.min(...b.stepIndices) : -1;
-                return aIdx - bIdx;
+            const allCallsForVirtual = conv.calls.filter(call => call.stepIndices.length > 0);
+            const firstSteps = allCallsForVirtual.map(call => {
+                // A valid call can exceed the engine's function-argument limit.
+                let first = Infinity;
+                for (const index of call.stepIndices) { first = Math.min(first, index); }
+                return first;
             });
+            // Attribution uses step order. Keep the original call order for anchors.
+            const outside: number[] = [];
+            for (let i = 0; i < allCallsForVirtual.length; i++) {
+                if (allCallsForVirtual[i].stepIndices.every(idx => !hasObservedStep(trajEntry, idx))) {
+                    outside.push(i);
+                }
+            }
+            outside.sort((a, b) => firstSteps[a] - firstSteps[b]);
             const recoveredStepsByModel: Record<string, number> = {};
             const categoriesByModel: Record<string, { reasoning: number; toolCalls: number; errors: number; userInputs: number }> = {};
             const seenOutsideUsers = new Set<string>();
-            for (const call of sortedOutsideCalls) {
+            // The parser can broadcast the same anchor list to every call.
+            // Visit each list once per pass, after the call qualifies.
+            const seenLists = new Set<GMUserMessageAnchor[]>();
+            for (const i of outside) {
+                const call = allCallsForVirtual[i];
                 const mn = normalizeModelDisplayName(call.modelDisplay || call.model) || call.responseModel || call.modelDisplay || call.model;
                 if (!mn) { continue; }
                 recoveredStepsByModel[mn] = (recoveredStepsByModel[mn] || 0) + call.stepIndices.length;
@@ -947,6 +1010,8 @@ export class ActivityTracker {
                 categoriesByModel[mn].reasoning++;
                 categoriesByModel[mn].toolCalls += Math.max(0, call.stepIndices.length - 1);
                 if (call.hasError) { categoriesByModel[mn].errors++; }
+                if (!call.userMessageAnchors.length || seenLists.has(call.userMessageAnchors)) { continue; }
+                seenLists.add(call.userMessageAnchors);
                 for (const anchor of call.userMessageAnchors) {
                     if (hasObservedStep(trajEntry, anchor.stepIndex)) { continue; }
                     const uKey = `${conv.cascadeId}:${anchor.stepIndex}`;
@@ -961,8 +1026,12 @@ export class ActivityTracker {
                 this._clearWindowOutsideAttribution(conv.cascadeId);
             }
 
-            // Collect ALL user anchors from ALL GM calls (not just outside-window)
+            // Timeline membership and attribution use different call orders.
+            seenLists.clear();
+            const firstAnchor = userAnchorEvents.length;
             for (const call of allCallsForVirtual) {
+                if (!call.userMessageAnchors.length || seenLists.has(call.userMessageAnchors)) { continue; }
+                seenLists.add(call.userMessageAnchors);
                 for (const anchor of call.userMessageAnchors) {
                     const anchorText = (anchor.text || '').trim();
                     // EPHEMERAL messages are system noise — always skip
@@ -975,11 +1044,7 @@ export class ActivityTracker {
                     if (seenUserAnchors.has(anchorTextKey)) { continue; }
                     seenUserAnchors.add(anchorTextKey);
 
-                    const nextCall = allCallsForVirtual.find(candidate =>
-                        candidate.stepIndices.length > 0
-                        && Math.min(...candidate.stepIndices) > anchor.stepIndex
-                    );
-                    const anchorTimestamp = nextCall?.createdAt || call.createdAt || '';
+                    const anchorTimestamp = call.createdAt || '';
 
                     // Classify system-injected messages vs real user input
                     const isCheckpoint = anchorText.startsWith('Step Id:') && /CHECKPOINT/.test(anchorText);
@@ -1039,8 +1104,18 @@ export class ActivityTracker {
                 }
             }
 
-            for (const call of allCallsForVirtual) {
-                const firstIdx = Math.min(...call.stepIndices);
+            // Keep source order: the first qualifying call can have a higher
+            // step index than a later call. Its timestamp may also be empty.
+            if (firstAnchor < userAnchorEvents.length) {
+                const thresholds = userAnchorEvents.slice(firstAnchor).map(event => event.stepIndex!);
+                const matches = anchorCalls(firstSteps, thresholds);
+                for (let i = 0; i < thresholds.length; i++) {
+                    const timestamp = allCallsForVirtual[matches[i]]?.createdAt;
+                    if (timestamp) { userAnchorEvents[firstAnchor + i].timestamp = timestamp; }
+                }
+            }
+            for (const [i, call] of allCallsForVirtual.entries()) {
+                const firstIdx = firstSteps[i];
                 const virtualKey = `${conv.cascadeId}:${call.stepIndices.join(',')}:${call.responseModel || call.model}`;
                 if (seenVirtualKeys.has(virtualKey)) { continue; }
                 seenVirtualKeys.add(virtualKey);
@@ -1250,7 +1325,9 @@ export class ActivityTracker {
                 this._checkpointHistory = [...this._checkpointHistory, ...virtualHistory];
             }
         }
-        this._compactRecentSteps();
+        // A replacement was already compacted above. Preserve the legacy
+        // second sort when an invalid date makes comparison non-transitive.
+        if (!timelineChanged || !this._recentSteps.every(hasStableOrder)) { this._compactRecentSteps(); }
         return timelineChanged;
     }
 
@@ -1864,6 +1941,13 @@ export class ActivityTracker {
     }
 
     private _sortRecentSteps(): void {
+        const order = orderTimeline(this._recentSteps);
+        if (order) {
+            const sorted = new Array<StepEvent>(order.length);
+            for (let i = 0; i < order.length; i++) { sorted[i] = this._recentSteps[order[i]]; }
+            this._recentSteps = sorted;
+            return;
+        }
         const sourceRank = (source?: StepEvent['source']): number => {
             if (source === 'step') { return 0; }
             if (source === 'gm_user') { return 1; }

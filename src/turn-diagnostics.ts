@@ -268,51 +268,13 @@ interface NormalizedTurnFields {
 function normalizeTurnItem(
     rawItem: TurnDiagnosticsInputItem,
     treatUndefinedCacheAsMissing: boolean,
+    show: boolean,
 ): NormalizedTurnFields | null {
     const rec = asRecord(rawItem);
     if (!rec) { return null; }
 
     const cm = asRecord(rec.chatModel);
     const usage = asRecord(cm?.usage);
-    const csm = asRecord(cm?.chatStartMetadata);
-
-    // Step index
-    let stepIndex: number | undefined;
-    if (typeof rec.stepIndex === 'number' && Number.isFinite(rec.stepIndex) && rec.stepIndex >= 0) {
-        stepIndex = Math.round(rec.stepIndex);
-    } else if (Array.isArray(rec.stepIndices)) {
-        const validSteps = rec.stepIndices.filter(
-            (n): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0,
-        );
-        if (validSteps.length > 0) {
-            stepIndex = Math.min(...validSteps);
-        }
-    } else if (csm && csm.startStepIndex !== undefined) {
-        const parsedStart = parseNonNegNumber(csm.startStepIndex);
-        if (parsedStart !== null) {
-            stepIndex = Math.round(parsedStart);
-        }
-    }
-
-    // Timestamp
-    const timestamp = (typeof rec.timestamp === 'string' && rec.timestamp.trim())
-        || (typeof rec.createdAt === 'string' && rec.createdAt.trim())
-        || (typeof csm?.createdAt === 'string' && csm.createdAt.trim())
-        || undefined;
-
-    // Model label
-    const rawModelDisplay = (typeof rec.modelDisplayName === 'string' && rec.modelDisplayName.trim())
-        || (typeof rec.modelDisplay === 'string' && rec.modelDisplay.trim())
-        || (typeof cm?.modelDisplayName === 'string' && cm.modelDisplayName.trim())
-        || '';
-    const rawModelId = (typeof rec.model === 'string' && rec.model.trim())
-        || (typeof cm?.model === 'string' && cm.model.trim())
-        || (typeof usage?.model === 'string' && usage.model.trim())
-        || (typeof rec.responseModel === 'string' && rec.responseModel.trim())
-        || (typeof cm?.responseModel === 'string' && cm.responseModel.trim())
-        || '';
-    const model = rawModelDisplay || (rawModelId ? (normalizeModelDisplayName(rawModelId) || rawModelId) : undefined);
-
     // Token fields (support both flat GMCallEntry and nested chatModel.usage)
     const sourceObj = usage ?? rec;
     const rawFreshInput = sourceObj.inputTokens;
@@ -361,6 +323,52 @@ function normalizeTurnItem(
     const thinkingTokens = explicitThinking > 0
         ? Math.min(explicitThinking, outputTokens > 0 ? outputTokens : explicitThinking)
         : (explicitResponse > 0 && outputTokens > explicitResponse ? outputTokens - explicitResponse : 0);
+
+    // Only the displayed suffix needs labels, step scans and timing data.
+    if (!show) {
+        return {
+            freshInputTokens, cacheReadTokens, cacheCreationTokens, hasCacheTelemetry,
+            outputTokens, thinkingTokens, ttftSeconds: null, streamingSeconds: null,
+        };
+    }
+
+    const csm = asRecord(cm?.chatStartMetadata);
+
+    // Step index
+    let stepIndex: number | undefined;
+    if (typeof rec.stepIndex === 'number' && Number.isFinite(rec.stepIndex) && rec.stepIndex >= 0) {
+        stepIndex = Math.round(rec.stepIndex);
+    } else if (Array.isArray(rec.stepIndices)) {
+        for (const n of rec.stepIndices) {
+            if (typeof n === 'number' && Number.isFinite(n) && n >= 0) {
+                stepIndex = Math.min(stepIndex ?? Infinity, n);
+            }
+        }
+    } else if (csm && csm.startStepIndex !== undefined) {
+        const parsedStart = parseNonNegNumber(csm.startStepIndex);
+        if (parsedStart !== null) {
+            stepIndex = Math.round(parsedStart);
+        }
+    }
+
+    // Timestamp
+    const timestamp = (typeof rec.timestamp === 'string' && rec.timestamp.trim())
+        || (typeof rec.createdAt === 'string' && rec.createdAt.trim())
+        || (typeof csm?.createdAt === 'string' && csm.createdAt.trim())
+        || undefined;
+
+    // Model label
+    const rawModelDisplay = (typeof rec.modelDisplayName === 'string' && rec.modelDisplayName.trim())
+        || (typeof rec.modelDisplay === 'string' && rec.modelDisplay.trim())
+        || (typeof cm?.modelDisplayName === 'string' && cm.modelDisplayName.trim())
+        || '';
+    const rawModelId = (typeof rec.model === 'string' && rec.model.trim())
+        || (typeof cm?.model === 'string' && cm.model.trim())
+        || (typeof usage?.model === 'string' && usage.model.trim())
+        || (typeof rec.responseModel === 'string' && rec.responseModel.trim())
+        || (typeof cm?.responseModel === 'string' && cm.responseModel.trim())
+        || '';
+    const model = rawModelDisplay || (rawModelId ? (normalizeModelDisplayName(rawModelId) || rawModelId) : undefined);
 
     // Timings: TTFT and Streaming duration
     let ttftSeconds: number | null = null;
@@ -416,7 +424,10 @@ export function analyzeTurnDiagnostics(
     const cacheSemantics: CacheTokenSemantics = options.cacheSemantics ?? 'additive';
     const treatUndefinedCacheAsMissing = options.treatUndefinedCacheAsMissing === true;
 
-    const allTurns: TurnDiagnosticEntry[] = [];
+    const recentTurns: TurnDiagnosticEntry[] = [];
+    let totalTurns = 0;
+    let lastTurnCacheHitPct: number | null = null;
+    let lastTurnStartKind: TurnStartKind = 'unknown';
     let prevValidInputTokens: number | null = null;
 
     let coldCount = 0;
@@ -434,8 +445,19 @@ export function analyzeTurnDiagnostics(
     let weightedInputSum = 0;
 
     if (Array.isArray(items)) {
-        for (const rawItem of items) {
-            const norm = normalizeTurnItem(rawItem, treatUndefinedCacheAsMissing);
+        // Locate the last maxTurns valid records without allocating intermediate
+        // rows. Invalid entries do not consume a display slot. All records still
+        // contribute to aggregate statistics and the first visible delta.
+        let first = items.length;
+        if (maxTurns >= first) { first = 0; }
+        else {
+            let remaining = maxTurns;
+            while (first > 0 && remaining > 0) {
+                if (asRecord(items[--first])) { remaining--; }
+            }
+        }
+        for (let i = 0; i < items.length; ++i) {
+            const norm = normalizeTurnItem(items[i], treatUndefinedCacheAsMissing, i >= first);
             if (!norm) { continue; }
 
             const totalPromptTokens = cacheSemantics === 'additive'
@@ -471,6 +493,21 @@ export function analyzeTurnDiagnostics(
             }
             const isCompactionDrop = deltaTokens !== null && deltaTokens <= -COMPRESSION_MIN_DROP;
 
+            totalInputTokens += totalPromptTokens;
+            totalCacheReadTokens += effectiveCacheRead;
+            totalOutputTokens += norm.outputTokens;
+            totalThinkingTokens += norm.thinkingTokens;
+
+            if (cacheHitPct !== null && totalPromptTokens > 0) {
+                weightedCacheReadSum += effectiveCacheRead;
+                weightedInputSum += totalPromptTokens;
+            }
+
+            totalTurns++;
+            lastTurnCacheHitPct = cacheHitPct;
+            lastTurnStartKind = startKind;
+            if (i < first) { continue; }
+
             // Sub-1ms TTFT is treated as invalid/noise (avoids bogus 0ms readings)
             const rawTtftMs = norm.ttftSeconds !== null ? norm.ttftSeconds * 1000 : null;
             const ttftMs = rawTtftMs !== null && Number.isFinite(rawTtftMs) && rawTtftMs >= MIN_VALID_TTFT_MS
@@ -491,18 +528,8 @@ export function analyzeTurnDiagnostics(
                 }
             }
 
-            totalInputTokens += totalPromptTokens;
-            totalCacheReadTokens += effectiveCacheRead;
-            totalOutputTokens += norm.outputTokens;
-            totalThinkingTokens += norm.thinkingTokens;
-
-            if (cacheHitPct !== null && totalPromptTokens > 0) {
-                weightedCacheReadSum += effectiveCacheRead;
-                weightedInputSum += totalPromptTokens;
-            }
-
-            allTurns.push({
-                turnIndex: allTurns.length + 1,
+            recentTurns.push({
+                turnIndex: totalTurns,
                 ...(norm.stepIndex !== undefined ? { stepIndex: norm.stepIndex } : {}),
                 ...(norm.timestamp !== undefined ? { timestamp: norm.timestamp } : {}),
                 ...(norm.model !== undefined ? { model: norm.model } : {}),
@@ -524,18 +551,9 @@ export function analyzeTurnDiagnostics(
         }
     }
 
-    const totalTurns = allTurns.length;
-    const latestTurn = totalTurns > 0 ? allTurns[totalTurns - 1] : null;
-    const lastTurnCacheHitPct = latestTurn ? latestTurn.cacheHitPct : null;
-    const lastTurnStartKind: TurnStartKind = latestTurn ? latestTurn.startKind : 'unknown';
-
     const sessionCacheHitPct = weightedInputSum > 0
         ? round1(Math.max(0, Math.min(100, (weightedCacheReadSum / weightedInputSum) * 100)))
         : null;
-
-    const recentTurns = maxTurns === 0
-        ? []
-        : (allTurns.length > maxTurns ? allTurns.slice(allTurns.length - maxTurns) : allTurns);
 
     return {
         lastTurnCacheHitPct,

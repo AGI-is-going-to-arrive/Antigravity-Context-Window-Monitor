@@ -764,6 +764,27 @@ export function selectPricingModel(model: string, responseModel: string, custom:
     return resolveModelId(model) || findPricingWithCustom(model, custom) ? model : responseModel || model;
 }
 
+/** Both hosts quote one active conversation independently of the daily
+ * ledger. Scope rate resolution to this snapshot and keep exact usage dates. */
+export function calculateSessionCost(
+    summary: GMSummary | null, activeCascadeId: string | undefined,
+    custom: Record<string, ModelPricing>, mode: OrchestratorPricingMode,
+): { sessionCostUsd: number; sessionHasUnpriced: boolean } {
+    let sessionCostUsd = 0;
+    let sessionHasUnpriced = false;
+    const calls = activeCascadeId ? summary?.conversations.find(c => c.cascadeId === activeCascadeId)?.calls : undefined;
+    if (calls?.length) {
+        const lookup = createBatchPricingLookup(custom, mode);
+        for (const call of calls) {
+            const model = selectPricingModel(call.model || call.modelDisplay, call.responseModel, custom);
+            const rate = lookup(model, call.createdAt || '');
+            if (rate) { sessionCostUsd += costFromTokens(call, rate); }
+            else { sessionHasUnpriced = true; }
+        }
+    }
+    return { sessionCostUsd, sessionHasUnpriced };
+}
+
 function tokenCostBreakdown(tokens: PricingTokenUsage, pricing: ModelPricing | null): CostBreakdown {
     const responseOutput = Math.max(0, tokens.outputTokens - tokens.thinkingTokens);
     const inputCost = pricing ? tokens.inputTokens * pricing.input / 1_000_000 : 0;

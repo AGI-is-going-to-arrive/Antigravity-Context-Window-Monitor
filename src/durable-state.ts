@@ -50,6 +50,7 @@ import {
     transformDailyLedgerAccounts,
     type CanonicalTelemetryTotals,
 } from './core/v2-state-projection';
+import { GM_TABLES, copyOwnedJson } from './core/v2-schemas';
 import { buildSummaryFromConversations } from './gm/summary';
 import { canonicalRequestHistory, EMPTY_HISTORY, type RequestHistory } from './core/request-history';
 import {
@@ -538,31 +539,111 @@ function mirrorable(key: string, value: unknown): boolean {
     return MEMENTO_FALLBACK_ALLOWLIST.has(key) && ['string', 'boolean', 'number'].includes(typeof value)
         && Buffer.byteLength(JSON.stringify(value)) <= MEMENTO_MAX_VALUE_BYTES;
 }
-function frozenCopy<T>(value: T): T {
-    function freeze(input: unknown): void {
-        if (input && typeof input === 'object' && !Object.isFrozen(input)) {
-            Object.freeze(input);
-            for (const child of Object.values(input)) { freeze(child); }
+// Only internally owned, deeply frozen data can be handed to multiple readers.
+// Object.freeze alone does not prevent mutations to e.g. a Date or Map.
+const immutableViews = new WeakSet<object>();
+// Mark the roots and repeated nodes of snapshots with shared subtrees.
+const sharedViews = new WeakSet<object>();
+
+function frozenCopy<T>(value: T, validate = false): T {
+    let dataOnly = true, invalid = false;
+    let repeats: WeakMap<object, number> | undefined;
+    function freeze(input: unknown, depth?: number): void {
+        // Complete the freeze first, preserving native clone/freeze errors.
+        if (depth !== undefined && depth > 100) { invalid = true; }
+        if (invalid) { depth = undefined; }
+        if (input === null || typeof input !== 'object') {
+            if (depth !== undefined && input != null && typeof input !== 'string' && typeof input !== 'boolean'
+                && !(typeof input === 'number' && Number.isFinite(input) && (!Number.isInteger(input) || Number.isSafeInteger(input)))) {
+                invalid = true;
+            }
+            return;
         }
+        if (Object.isFrozen(input)) {
+            sharedViews.add(input);
+            if (depth === undefined) { return; }
+            // structuredClone preserves aliases. Only a deeper occurrence can
+            // violate the depth limit. Cycles must still reach that limit.
+            repeats ??= new WeakMap();
+            if ((repeats.get(input) ?? -1) >= depth) { return; }
+            repeats.set(input, depth);
+        } else { Object.freeze(input); }
+        const array = Array.isArray(input);
+        if (!array) {
+            const proto = Object.getPrototypeOf(input);
+            if (proto !== Object.prototype && proto !== null) {
+                if (depth !== undefined) { invalid = true; }
+                dataOnly = false;
+            }
+        }
+        // The input is a structured clone. Walk own data directly instead
+        // of allocating the values of every call and every empty array.
+        const record = input as Record<string, unknown>;
+        let indices = 0;
+        for (const key in record) {
+            if (!hasOwn(record, key)) { continue; }
+            const v = record[key];
+            if (array && depth !== undefined) {
+                // Named array metadata is frozen, but only indexed values are
+                // serialized. Metadata must never stand in for a missing index.
+                if (key !== String(indices)) { freeze(v); continue; }
+                indices++;
+                if (v === undefined) { invalid = true; }
+            }
+            freeze(v, depth === undefined ? undefined : depth + 1);
+        }
+        if (array && depth !== undefined && indices !== input.length) { invalid = true; }
     }
     const copy = structuredClone(value);
-    freeze(copy);
+    freeze(copy, validate ? 0 : undefined);
+    if (invalid) { throw storageError('EINVALIDSTATE'); }
+    if (dataOnly && copy && typeof copy === 'object') {
+        immutableViews.add(copy);
+        if (repeats) { sharedViews.add(copy); }
+    }
     return copy;
 }
 
-function validWrite(value: unknown, depth = 0): void {
-    if (depth > 100) { throw storageError('EINVALIDSTATE'); }
-    if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'string') { return; }
-    if (typeof value === 'number' && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))) { return; }
-    if (Array.isArray(value)) {
-        for (const entry of value) { if (entry === undefined) { throw storageError('EINVALIDSTATE'); } validWrite(entry, depth + 1); }
-        return;
+// A bucket replaces these values as a unit. Keep the bucket and workspace
+// bindings mutable, sharing only the detached snapshot of each telemetry field.
+function snapshotBase(data: DurableStateFile): DurableStateFile {
+    const base = frozenCopy(data);
+    if (!immutableViews.has(base)) { return base; }
+    const share = (bucket: JsonMap, saved: JsonMap, key: string) => {
+        const value = saved[key];
+        if (hasOwn(saved, key) && value && typeof value === 'object') {
+            immutableViews.add(value);
+            if (key === 'gmDetailedSummary' || key === 'gmTrackerState' || key === 'monitorSnapshotState') {
+                sharedViews.add(value);
+            }
+            bucket[key] = value;
+        }
+    };
+    const shareWorkspaces = (buckets: unknown, saved: unknown) => {
+        if (!object(buckets) || !object(saved)) { return; }
+        for (const [id, bucket] of Object.entries(buckets)) {
+            const snapshot = saved[id];
+            if (object(bucket) && object(snapshot)) { share(bucket, snapshot, 'monitorSnapshotState'); }
+        }
+    };
+    for (const key of globalTelemetry) { share(data.global, base.global, key); }
+    shareWorkspaces(data.workspaces, base.workspaces);
+    const live = data.global.v2StorageMeta, frozen = base.global.v2StorageMeta;
+    if (object(live) && object(frozen)) { shareWorkspaces(live.v2Workspaces, frozen.v2Workspaces); }
+    return base;
+}
+
+function readField(bucket: JsonMap, key: string): unknown {
+    const value = bucket[key];
+    if ((key === 'monitorSnapshotState' || globalTelemetry.includes(key)) && value && typeof value === 'object') {
+        if (immutableViews.has(value)) { return value; }
+        // Values restored by a concurrent merge can still be private mutable
+        // copies. Replace just this slot once, without caching a mutable source.
+        const copy = frozenCopy(value);
+        if (immutableViews.has(copy)) { bucket[key] = copy; }
+        return copy;
     }
-    if (object(value) && [null, Object.prototype].includes(Object.getPrototypeOf(value))) {
-        for (const entry of Object.values(value)) { validWrite(entry, depth + 1); }
-        return;
-    }
-    throw storageError('EINVALIDSTATE');
+    return frozenCopy(value);
 }
 
 function rawEnvelope(value: unknown): DurableStateFile {
@@ -604,6 +685,13 @@ function stripUtf8Bom(raw: string): string {
     return raw.replace(/^\uFEFF/, '');
 }
 
+// Keep shared GM tables during the private write transaction. Values that
+// require legacy JSON normalization (e.g. -0) follow the original path.
+function copyForCommit<T>(value: T): T {
+    try { return copyOwnedJson(value) as T; }
+    catch { return deepClone(value); }
+}
+
 function deepClone<T>(value: T): T {
     if (value === undefined || value === null || typeof value !== 'object') {
         return value;
@@ -615,16 +703,52 @@ function deepClone<T>(value: T): T {
     }
 }
 
-function deepEqual(a: unknown, b: unknown, ignoreUndef = false): boolean {
+function deepEqual(
+    a: unknown, b: unknown, ignoreUndef = false, peers?: Map<object, unknown>, table = false,
+): boolean {
     if (Object.is(a, b)) { return true; }
     if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') { return false; }
+    const shared = peers && (table || sharedViews.has(a));
+    if (shared && peers.get(a) === b) { return true; }
     if (Array.isArray(a) || Array.isArray(b)) {
-        return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => deepEqual(v, b[i], ignoreUndef));
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) { return false; }
+        // Preserve the original failure when named array metadata shadows
+        // every, and skip sparse entries on the ordinary allocation-free path.
+        if (Object.hasOwn(a, 'every')) { return a.every((v, i) => deepEqual(v, b[i], ignoreUndef, peers)); }
+        for (let i = 0; i < a.length; i++) {
+            if (i in a && !deepEqual(a[i], b[i], ignoreUndef, peers)) { return false; }
+        }
+    } else {
+        const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+        let count = 0;
+        for (const key in left) {
+            if (!hasOwn(left, key) || (ignoreUndef && left[key] === undefined)) { continue; }
+            const child = left[key];
+            if (!hasOwn(right, key) || !deepEqual(child, right[key], ignoreUndef, peers,
+                !!peers && typeof child === 'object' && GM_TABLES.has(key))) { return false; }
+            count++;
+        }
+        for (const key in right) {
+            if (hasOwn(right, key) && (!ignoreUndef || right[key] !== undefined)) { count--; }
+        }
+        if (count !== 0) { return false; }
     }
-    const objA = a as Record<string, unknown>, objB = b as Record<string, unknown>;
-    const keysA = ignoreUndef ? Object.keys(objA).filter(k => objA[k] !== undefined) : Object.keys(objA);
-    const keysB = ignoreUndef ? Object.keys(objB).filter(k => objB[k] !== undefined) : Object.keys(objB);
-    return keysA.length === keysB.length && keysA.every(k => hasOwn(objB, k) && deepEqual(objA[k], objB[k], ignoreUndef));
+    if (shared && peers) { peers.set(a, b); }
+    return true;
+}
+
+// Broadcast step tables can occur in every call. Reuse only fully checked
+// pairs within one comparison of two owned snapshots.
+function sameWrite(a: unknown, b: unknown): boolean {
+    const aliases = a && b && typeof a === 'object' && typeof b === 'object'
+        && sharedViews.has(a) && sharedViews.has(b);
+    return deepEqual(a, b, true, aliases ? new Map() : undefined);
+}
+
+// A transaction also compares detached, not-yet-frozen projections. Discard
+// the proof immediately; either side may be replaced on the next update.
+function sameSnapshot(a: unknown, b: unknown): boolean {
+    return deepEqual(a, b, false, new Map());
 }
 
 function parseStateFile(raw: string): DurableStateFile | null {
@@ -757,7 +881,7 @@ function normalizeForNoOp(key: string, value: unknown): unknown {
 }
 
 function samePersisted(key: string, current: unknown, incoming: unknown): boolean {
-    return deepEqual(normalizeForNoOp(key, current), normalizeForNoOp(key, incoming), true);
+    return sameWrite(normalizeForNoOp(key, current), normalizeForNoOp(key, incoming));
 }
 
 function mergeAccountSnapshotArrays3Way(
@@ -996,6 +1120,22 @@ function toLegacyMatchableRecord(
     };
 }
 
+/** Candidate lists retain file order. Scope, ordinal, token and timestamp
+ * checks still decide whether an entry matches and can be claimed once. */
+function addCandidate<K, T>(groups: Map<K, T[]>, id: K, row: T): void {
+    const group = groups.get(id);
+    if (group) { group.push(row); } else { groups.set(id, [row]); }
+}
+
+function byExecution<T>(rows: Iterable<T>, key: (row: T) => string | undefined): Map<string, T[]> {
+    const groups = new Map<string, T[]>();
+    for (const row of rows) {
+        const id = key(row);
+        if (id) { addCandidate(groups, id, row); }
+    }
+    return groups;
+}
+
 /**
  * Collapse pre-v1.18.4 bare `exec:<id>` Call #1 records 1-to-1 into matching v1.18.4
  * step-qualified `exec:<id>|step:<s>` records (enriching metadata via `chooseRicherRecordedCall`
@@ -1003,11 +1143,12 @@ function toLegacyMatchableRecord(
  */
 function collapseCrossVersionLedgerCalls(calls: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
     if (calls.length <= 1) { return calls; }
-    const normalized = calls.map(toLegacyMatchableRecord);
-    const parsed = normalized.map(c => parseExecDedupIdentity(c.callId));
+    const parsed = calls.map(c => parseExecDedupIdentity(String(c.callId || '')));
     if (!parsed.some(p => p?.isLegacyExecOnly) || !parsed.some(p => p && !p.isLegacyExecOnly)) {
         return calls;
     }
+    const normalized = calls.map(toLegacyMatchableRecord);
+    const steps = byExecution(parsed.keys(), i => parsed[i]?.isLegacyExecOnly ? undefined : parsed[i]?.execId);
     const stepAnchors = normalized.map(c => extractStepAnchorFromCallId(c.callId));
     const claimedTargets = new Set<number>();
     for (let i = 0; i < normalized.length; i++) {
@@ -1017,10 +1158,9 @@ function collapseCrossVersionLedgerCalls(calls: Array<Record<string, unknown>>):
         let bestScopeRank = Infinity;
         let bestOrdRank = Infinity;
         let bestAnchorRank = Infinity;
-        for (let j = 0; j < normalized.length; j++) {
-            if (i === j || claimedTargets.has(j)) { continue; }
-            const sp = parsed[j];
-            if (!sp || sp.isLegacyExecOnly || lp.execId !== sp.execId) { continue; }
+        for (const j of steps.get(lp.execId) ?? []) {
+            if (claimedTargets.has(j)) { continue; }
+            const sp = parsed[j]!;
             if (lp.scope !== sp.scope && lp.scope !== '' && sp.scope !== '') { continue; }
             const candOrd = normalized[j].execStepOrdinal;
             if (typeof candOrd === 'number' && candOrd > 0) { continue; }
@@ -1058,11 +1198,11 @@ function hasCrossVersionExecIdOverlap(setA: ReadonlySet<string>, setB: ReadonlyS
     }
     const parsedB = [...setB].map(id => parseExecDedupIdentity(id)).filter((p): p is NonNullable<typeof p> => p !== null);
     if (parsedB.length === 0) { return false; }
+    const candidates = byExecution(parsedB, p => p.execId);
     for (const idA of setA) {
         const pA = parseExecDedupIdentity(idA);
         if (!pA) { continue; }
-        for (const pB of parsedB) {
-            if (pA.execId !== pB.execId) { continue; }
+        for (const pB of candidates.get(pA.execId) ?? []) {
             if (pA.isLegacyExecOnly === pB.isLegacyExecOnly) { continue; }
             if (pA.scope === '' || pB.scope === '' || pA.scope === pB.scope) {
                 return true;
@@ -1597,6 +1737,7 @@ function mergeLedgerAccountBucket3Way(
     // Helper: check whether a bare legacy `exec:` call from an un-reloaded v1.18.3 peer
     // corresponds to a v1.18.4 step-qualified call that was already in `baseCallMap` and
     // explicitly settled/removed by `peerCallMap`, preventing false resurrection.
+    let baseSteps: Map<string, string[]> | undefined;
     const isSettledInBaseViaStepKey = (
         candidateCall: Record<string, unknown>,
         peerCallMap: ReadonlyMap<string, Record<string, unknown>>,
@@ -1604,8 +1745,13 @@ function mergeLedgerAccountBucket3Way(
         const lp = parseExecDedupIdentity(String(candidateCall.callId || ''));
         if (!lp?.isLegacyExecOnly || baseCallMap.size === 0) { return false; }
         const candMatch = toLegacyMatchableRecord(candidateCall);
-        for (const [bId, bCall] of baseCallMap.entries()) {
+        baseSteps ??= byExecution(baseCallMap.keys(), id => {
+            const parsed = parseExecDedupIdentity(id);
+            return parsed?.isLegacyExecOnly ? undefined : parsed?.execId;
+        });
+        for (const bId of baseSteps.get(lp.execId) ?? []) {
             if (peerCallMap.has(bId)) { continue; }
+            const bCall = baseCallMap.get(bId)!;
             const bp = parseExecDedupIdentity(bId);
             if (!bp || bp.isLegacyExecOnly || bp.execId !== lp.execId) { continue; }
             if (lp.scope !== bp.scope && lp.scope !== '' && bp.scope !== '') { continue; }
@@ -1617,6 +1763,8 @@ function mergeLedgerAccountBucket3Way(
         return false;
     };
 
+    // toCallMap detached every row from its input. Move unmatched rows
+    // straight into the result instead of cloning the same JSON again.
     const rawMergedCalls: Array<Record<string, unknown>> = [];
     const seenMergedCallIds = new Set<string>();
 
@@ -1626,14 +1774,14 @@ function mergeLedgerAccountBucket3Way(
             rawMergedCalls.push(chooseRicherRecordedCall(dCall, lCall));
             seenMergedCallIds.add(id);
         } else if (!baseCallMap.has(id) && !isSettledInBaseViaStepKey(dCall, localCallMap)) {
-            rawMergedCalls.push(deepClone(dCall));
+            rawMergedCalls.push(dCall);
             seenMergedCallIds.add(id);
         }
     }
     for (const [id, lCall] of localCallMap.entries()) {
         if (seenMergedCallIds.has(id)) { continue; }
         if (!baseCallMap.has(id) && !isSettledInBaseViaStepKey(lCall, diskCallMap)) {
-            rawMergedCalls.push(deepClone(lCall));
+            rawMergedCalls.push(lCall);
             seenMergedCallIds.add(id);
         }
     }
@@ -1721,7 +1869,7 @@ function preserveRolloverCalls(
     const date = older.dateKey;
     if (typeof date !== 'string') { return; }
     const baseIds = new Set<string>();
-    const unclaimedBaseLegacyCalls: Array<LegacyMatchableCall & { callId: string }> = [];
+    const baseByExec = new Map<string, Array<LegacyMatchableCall & { callId: string }>>();
     if (base?.dateKey === date) {
         const rows = [
             ...Object.values(isPlainObject(base.accounts) ? base.accounts : {}),
@@ -1736,23 +1884,25 @@ function preserveRolloverCalls(
                 baseIds.add(canonicalLedgerCallId(c.callId as string));
                 const p = parseExecDedupIdentity(c.callId as string);
                 if (p?.isLegacyExecOnly) {
-                    unclaimedBaseLegacyCalls.push(toLegacyMatchableRecord(c));
+                    addCandidate(baseByExec, p.execId, toLegacyMatchableRecord(c));
                 }
             }
         }
     }
     const matchesBaseLegacyOnce = (call: Record<string, unknown>): boolean => {
         const p = parseExecDedupIdentity(String(call.callId || ''));
-        if (!p || p.isLegacyExecOnly || unclaimedBaseLegacyCalls.length === 0) { return false; }
+        if (!p || p.isLegacyExecOnly) { return false; }
+        const candidates = baseByExec.get(p.execId);
+        if (!candidates?.length) { return false; }
         if (typeof call.execStepOrdinal === 'number' && call.execStepOrdinal > 0) { return false; }
         const cand = toLegacyMatchableRecord(call);
-        const idx = unclaimedBaseLegacyCalls.findIndex(b => {
+        const idx = candidates.findIndex(b => {
             const bp = parseExecDedupIdentity(b.callId);
             return Boolean(bp && bp.execId === p.execId && (bp.scope === '' || p.scope === '' || bp.scope === p.scope)
                 && legacyRecordedCallMatchesIncoming(b, cand));
         });
         if (idx >= 0) {
-            unclaimedBaseLegacyCalls.splice(idx, 1);
+            candidates.splice(idx, 1);
             return true;
         }
         return false;
@@ -1808,7 +1958,13 @@ export function mergeDailyLedgerState3Way(
         return winner;
     }
 
-    const merged = mergePlainObjects3Way(base, disk, local, 0);
+    // Keep key positions but avoid the generic recursive merge for fields
+    // rebuilt in full below. One-sided and legacy shapes keep their old path.
+    const rowFields = {
+        ...(isPlainObject(disk.accounts) && isPlainObject(local.accounts) ? { accounts: null } : {}),
+        ...(Array.isArray(disk.settled) && Array.isArray(local.settled) ? { settled: null } : {}),
+    };
+    const merged = mergePlainObjects3Way(base, { ...disk, ...rowFields }, { ...local, ...rowFields });
 
     if (isPlainObject(disk.accounts) && isPlainObject(local.accounts)) {
         merged.accounts = mergeLedgerAccountsMap3Way(
@@ -1926,7 +2082,8 @@ export function mergeDailyLedgerState3Way(
             settledEntryStateByIdx.set(entryIdx, {
                 entry,
                 origCalls: extractedCalls,
-                workingCalls: extractedCalls.map(sc => deepClone(sc)),
+                // Upgrades replace a whole row with a detached richer record.
+                workingCalls: extractedCalls.slice(),
                 dirty: false,
             });
             const sRefs = settledCallRefsByAccount.get(account) ?? [];
@@ -2020,6 +2177,18 @@ export function mergeDailyLedgerState3Way(
             }
             return m;
         };
+        // Re-index between passes. A legacy row promoted by the first
+        // pass becomes a step candidate only on the second pass.
+        const indexRefs = (refs: SettledCallUpgradeRef[]) => {
+            const legacy = new Map<string, SettledCallUpgradeRef[]>();
+            const steps = new Map<string, SettledCallUpgradeRef[]>();
+            for (const ref of refs) {
+                const id = parseExecDedupIdentity(ref.matchable.callId);
+                if (!id || (id.isLegacyExecOnly && ref.claimedLegacy)) { continue; }
+                addCandidate(id.isLegacyExecOnly ? legacy : steps, id.execId, ref);
+            }
+            return { legacy, steps };
+        };
         const findStepRef = (stepRefs: SettledCallUpgradeRef[], p: { execId: string; scope: string }, cand: LegacyMatchableCall) =>
             stepRefs.find(ref => {
                 const sc = ref.matchable, sp = parseExecDedupIdentity(sc.callId);
@@ -2038,23 +2207,27 @@ export function mergeDailyLedgerState3Way(
             if (!peerRawCalls.length) { continue; }
             const canonRefMap = settledCallRefsByAccountAndCanon.get(email);
             const settledRefs = settledCallRefsByAccount.get(email) ?? [];
-            const settledStepRefs = settledRefs.filter(ref => { const p = parseExecDedupIdentity(ref.matchable.callId); return Boolean(p && !p.isLegacyExecOnly); });
-            const peerMinStepAnchorByExec = minAnchorsOf(peerRawCalls);
+            const { legacy, steps } = indexRefs(settledRefs);
+            const peerMinStepAnchorByExec = legacy.size ? minAnchorsOf(peerRawCalls) : undefined;
             for (const rc of peerRawCalls) {
                 const canon = canonicalLedgerCallId(rc.callId as string), exactRef = canonRefMap?.get(canon);
                 if (exactRef) { upgradeSettledRef(exactRef, rc); continue; }
                 const p = parseExecDedupIdentity(canon);
                 if (!p) { continue; }
-                const cand = toLegacyMatchableRecord(rc);
                 if (p.isLegacyExecOnly) {
-                    const matchedStepRef = findStepRef(settledStepRefs, p, cand);
+                    const candidates = steps.get(p.execId);
+                    if (!candidates) { continue; }
+                    const matchedStepRef = findStepRef(candidates, p, toLegacyMatchableRecord(rc));
                     if (matchedStepRef) { upgradeSettledRef(matchedStepRef, rc, matchedStepRef.matchable.callId); }
                 } else {
+                    const candidates = legacy.get(p.execId);
+                    if (!candidates) { continue; }
                     const ord = typeof rc.execStepOrdinal === 'number' ? rc.execStepOrdinal : undefined;
-                    const stepAnc = extractStepAnchor(canon), minAnc = peerMinStepAnchorByExec.get(p.execId);
+                    const stepAnc = extractStepAnchor(canon), minAnc = peerMinStepAnchorByExec?.get(p.execId);
                     if ((ord === undefined || ord === 0) && (stepAnc === null || minAnc === undefined || stepAnc <= minAnc)) {
-                        const legacyRef = settledRefs.find(ref => {
-                            if (ref.claimedLegacy || !isLegacyExecOnlyDedupId(ref.matchable.callId)) { return false; }
+                        const cand = toLegacyMatchableRecord(rc);
+                        const legacyRef = candidates.find(ref => {
+                            if (ref.claimedLegacy) { return false; }
                             const sp = parseExecDedupIdentity(ref.matchable.callId);
                             return Boolean(sp && sp.execId === p.execId && scopesMatch(p.scope, sp.scope) && legacyRecordedCallMatchesIncoming(ref.matchable, cand));
                         });
@@ -2068,15 +2241,33 @@ export function mergeDailyLedgerState3Way(
                 }
             }
         }
+        const promotedIds = new Map<Record<string, unknown>, string[]>();
         for (const [email, bucket] of Object.entries(merged.accounts)) {
             const ids = settledByAccount.get(email);
             if (!ids?.size || !isPlainObject(bucket) || !Array.isArray(bucket.recordedCalls)) { continue; }
             const toRemove = new Set<string>(ids);
             const settledRefs = settledCallRefsByAccount.get(email) ?? [], canonRefMap = settledCallRefsByAccountAndCanon.get(email);
-            const unclaimedSettledLegacy = settledRefs.filter(ref => !ref.claimedLegacy && isLegacyExecOnlyDedupId(ref.matchable.callId));
-            const unclaimedIdOnlySettled = idOnlySettledLegacyByAccount.get(email) ?? [];
-            const settledStepRefs = settledRefs.filter(ref => { const p = parseExecDedupIdentity(ref.matchable.callId); return Boolean(p && !p.isLegacyExecOnly); });
-            const minStepAnchorByExec = minAnchorsOf(bucket.recordedCalls);
+            const { legacy, steps } = indexRefs(settledRefs);
+            const idOnlyByExec = byExecution(idOnlySettledLegacyByAccount.get(email) ?? [], item => item.execId);
+            // Older hosts may supply IDs without detail. Build that index only
+            // on demand and include IDs promoted later in this same pass.
+            let stepScopes: Map<string, string[]> | undefined;
+            const hasAggregateStep = (id: { execId: string; scope: string }) => {
+                if (!stepScopes) {
+                    stepScopes = new Map();
+                    for (const key of ids) {
+                        const parsed = parseExecDedupIdentity(key);
+                        if (parsed && !parsed.isLegacyExecOnly) { addCandidate(stepScopes, parsed.execId, parsed.scope); }
+                    }
+                }
+                return stepScopes.get(id.execId)?.some(scope => scopesMatch(id.scope, scope));
+            };
+            const claimStep = (canon: string, id: { execId: string; scope: string }) => {
+                ids.add(canon);
+                toRemove.add(canon);
+                if (stepScopes) { addCandidate(stepScopes, id.execId, id.scope); }
+            };
+            const minStepAnchorByExec = legacy.size || idOnlyByExec.size ? minAnchorsOf(bucket.recordedCalls) : undefined;
             for (const c of bucket.recordedCalls) {
                 if (!isLedgerRecordedCallObject(c)) { continue; }
                 const canon = canonicalLedgerCallId(c.callId as string), exactRef = canonRefMap?.get(canon);
@@ -2084,17 +2275,21 @@ export function mergeDailyLedgerState3Way(
                 if (toRemove.has(canon)) { continue; }
                 const p = parseExecDedupIdentity(canon);
                 if (!p) { continue; }
-                const cand = toLegacyMatchableRecord(c);
                 if (p.isLegacyExecOnly) {
-                    const matchedStepRef = findStepRef(settledStepRefs, p, cand);
+                    const settledStepRefs = steps.get(p.execId) ?? [];
+                    const matchedStepRef = findStepRef(settledStepRefs, p, toLegacyMatchableRecord(c));
                     if (matchedStepRef) { upgradeSettledRef(matchedStepRef, c, matchedStepRef.matchable.callId); }
                     const hasDetailedStepForExec = settledStepRefs.some(ref => { const sp = parseExecDedupIdentity(ref.matchable.callId); return Boolean(sp && sp.execId === p.execId && scopesMatch(p.scope, sp.scope)); });
-                    const matchedAggregateStepId = !hasDetailedStepForExec && [...ids].some(sid => { const sp = parseExecDedupIdentity(sid); return Boolean(sp && !sp.isLegacyExecOnly && sp.execId === p.execId && scopesMatch(p.scope, sp.scope)); });
+                    const matchedAggregateStepId = !hasDetailedStepForExec && hasAggregateStep(p);
                     if (matchedStepRef || matchedAggregateStepId) { toRemove.add(canon); }
                 } else {
+                    const unclaimedSettledLegacy = legacy.get(p.execId) ?? [];
+                    const unclaimedIdOnlySettled = idOnlyByExec.get(p.execId) ?? [];
+                    if (!unclaimedSettledLegacy.length && !unclaimedIdOnlySettled.length) { continue; }
                     const ord = typeof c.execStepOrdinal === 'number' ? c.execStepOrdinal : undefined;
-                    const stepAnc = extractStepAnchor(canon), minAnc = minStepAnchorByExec.get(p.execId);
+                    const stepAnc = extractStepAnchor(canon), minAnc = minStepAnchorByExec?.get(p.execId);
                     if ((ord !== undefined && ord !== 0) || (stepAnc !== null && minAnc !== undefined && stepAnc > minAnc)) { continue; }
+                    const cand = toLegacyMatchableRecord(c);
                     const idx = unclaimedSettledLegacy.findIndex(ref => {
                         const sc = ref.matchable, sp = parseExecDedupIdentity(sc.callId);
                         return Boolean(sp && sp.execId === p.execId && scopesMatch(p.scope, sp.scope) && legacyRecordedCallMatchesIncoming(sc, cand));
@@ -2104,16 +2299,14 @@ export function mergeDailyLedgerState3Way(
                         claimedRef.claimedLegacy = true;
                         upgradeSettledRef(claimedRef, c, String(c.callId));
                         canonRefMap?.set(canon, claimedRef);
-                        ids.add(canon);
-                        toRemove.add(canon);
+                        claimStep(canon, p);
                     } else if (unclaimedIdOnlySettled.length > 0) {
                         const rawCreatedMs = typeof c.createdAtMs === 'number' && Number.isFinite(c.createdAtMs) && c.createdAtMs > 0 ? c.createdAtMs : (typeof c.createdAt === 'string' && c.createdAt.trim() ? Date.parse(c.createdAt) : NaN);
                         const idIdx = unclaimedIdOnlySettled.findIndex(item => item.execId === p.execId && scopesMatch(p.scope, item.scope) && (item.cutoffMs === undefined || !Number.isFinite(rawCreatedMs) || rawCreatedMs <= item.cutoffMs));
                         if (idIdx >= 0) {
                             const [claimed] = unclaimedIdOnlySettled.splice(idIdx, 1);
-                            if (Array.isArray(claimed.entry.recordedCallIds)) { claimed.entry.recordedCallIds = pruneSupersededBareExecIds([...(claimed.entry.recordedCallIds as string[]), canon]); }
-                            ids.add(canon);
-                            toRemove.add(canon);
+                            addCandidate(promotedIds, claimed.entry, canon);
+                            claimStep(canon, p);
                         }
                     }
                 }
@@ -2121,6 +2314,11 @@ export function mergeDailyLedgerState3Way(
             if (bucket.recordedCalls.some(c => isLedgerRecordedCallObject(c) && toRemove.has(canonicalLedgerCallId(c.callId as string)))) {
                 merged.accounts[email] = mergeLedgerAccountBucket3Way(undefined, bucket, bucket, toRemove);
             }
+        }
+        // Promotions only add step IDs and never remove one. Pruning bare
+        // predecessors once per entry keeps both append order and survivors.
+        for (const [entry, additions] of promotedIds) {
+            entry.recordedCallIds = pruneSupersededBareExecIds([...(entry.recordedCallIds as string[]), ...additions]);
         }
         for (const [entryIdx, st] of settledEntryStateByIdx.entries()) {
             if (st.dirty) {
@@ -2664,7 +2862,7 @@ function mergeConcurrentValue(key: string, baseVal: unknown, diskVal: unknown, l
     if ((key === 'monitorSnapshotState' || DEEP_MERGE_OBJECT_KEYS.has(key)) && isPlainObject(diskVal) && isPlainObject(localVal)) {
         return mergePlainObjects3Way(bObj, diskVal, localVal, 0);
     }
-    return deepClone(localVal);
+    return copyForCommit(localVal);
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -2796,7 +2994,7 @@ function envelopeWithFence(control: JsonMap, generation: number): DurableStateFi
 
 function migrationProjection(input: unknown, key: Buffer): Projection & { totals: CanonicalTelemetryTotals } {
     try {
-        return projectWorkspaceState(rawEnvelope(input) as unknown as JsonMap, key);
+        return projectWorkspaceState(rawEnvelope(input) as unknown as JsonMap, key, 'readonly');
     } catch {
         throw storageError('EUNSAFEPROJECTION');
     }
@@ -3240,7 +3438,6 @@ interface DurableCore {
     mr: number;
     dt: DurableStateFile;
     bd: DurableStateFile;
-    ls: string;
     bw: Map<string, WorkspaceBinding>;
     m: DirtyMapsView;
     df: Set<string>;
@@ -3489,7 +3686,7 @@ function inspectDiskState(
     if (overlay?.generation === curGen && canonical(overlay) !== canonical(currentOverlay)) { throw storageError(); }
     let maybeKey: Buffer | undefined;
     try { maybeKey = readInstallationKey(root); } catch { maybeKey = undefined; }
-    const restored = rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, maybeKey));
+    const restored = rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, maybeKey, 'readonly'));
     const diskDigest = digest(bytes ?? '');
     const published = readOptional(path.join(root, 'control-published.json'))?.toString('utf8') === JSON.stringify(generation.receipt.checksum);
     if (!bytes && generation.manifest.sourceDigest !== digest('')) { throw storageError('EMISSINGCONTROL'); }
@@ -3510,20 +3707,20 @@ function inspectDiskState(
             baseControl = generation.manifest.control;
             baseFull = maybeKey
                 ? structuredClone(restored)
-                : rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, instKey));
+                : rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, instKey, 'readonly'));
         } else {
             const loadedBase = loadLegacyMergeBaseGeneration(root, floor, generation);
             if (loadedBase.manifest) {
                 baseControl = loadedBase.manifest.control;
                 if (loadedBase.shards) {
-                    baseFull = rawEnvelope(restoreWorkspaceState(loadedBase.manifest.control, loadedBase.shards, instKey));
+                    baseFull = rawEnvelope(restoreWorkspaceState(loadedBase.manifest.control, loadedBase.shards, instKey, 'readonly'));
                 }
             }
         }
     }
     if (baseControl && !deepEqual(meta, envelopeWithFence(baseControl, floor).global.v2StorageMeta)) { throw storageError('ELEGACYCONFLICT'); }
     const sanitizedProjected = migrationProjection(input, instKey);
-    const sanitized = rawEnvelope(restoreWorkspaceState(sanitizedProjected.control, sanitizedProjected.shards, instKey));
+    const sanitized = rawEnvelope(restoreWorkspaceState(sanitizedProjected.control, sanitizedProjected.shards, instKey, 'readonly'));
     verifyRollbackEnvelope(sanitizedProjected.rollback);
     const control = baseControl && rawEnvelope(baseControl);
     const mtimeMs = fs.statSync(filePath).mtimeMs;
@@ -3580,8 +3777,19 @@ function mergeStateWithDisk(
     baseData: DurableStateFile,
     targetVersion: number,
     maps: DirtyMapsView,
+    fromVerifiedGeneration = false,
 ): DurableStateFile {
-    const merged: DurableStateFile = deepClone(diskData);
+    // Restored generation data already passed JSON normalization. Within a
+    // flush, unchanged telemetry is read only until projection detaches it.
+    // Placeholders keep object key order. Legacy and refresh merges still
+    // detach the full tree before any changes.
+    const global: DurableGlobalState = { ...diskData.global };
+    const borrow = fromVerifiedGeneration
+        ? globalTelemetry.filter(k => hasOwn(global, k) && !maps.dg.has(k) && !maps.sg.has(k))
+        : [];
+    for (const k of borrow) { global[k] = null; }
+    const merged = copyForCommit({ ...diskData, global });
+    for (const k of borrow) { merged.global[k] = diskData.global[k]; }
     if (maps.dg.has('__workspacePrune__')) {
         mergeWorkspacePrune(merged.global, baseData.global, localSnapshot.global);
     }
@@ -3609,7 +3817,7 @@ function mergeStateWithDisk(
 
     for (const [k, ver] of maps.sg) {
         if (ver <= targetVersion && !hasOwn(merged.global, k) && hasOwn(localSnapshot.global, k)) {
-            merged.global[k] = deepClone(localSnapshot.global[k]);
+            merged.global[k] = copyForCommit(localSnapshot.global[k]);
         }
     }
 
@@ -3644,7 +3852,7 @@ function mergeStateWithDisk(
         if (!hasOwn(localSnapshot.global, k)) { delete merged.global[k]; continue; }
         merged.global[k] = hasOwn(merged.global, k)
             ? mergeConcurrentValue(k, baseData.global[k], merged.global[k], localSnapshot.global[k])
-            : deepClone(localSnapshot.global[k]);
+            : copyForCommit(localSnapshot.global[k]);
     }
     // Whole-object migrations, restores and stale snapshots cannot replace
     // the reserved slot, even when the current value is from a newer schema.
@@ -3659,7 +3867,7 @@ function mergeStateWithDisk(
             if (ver > targetVersion || !hasOwn(localWs, k)) { continue; }
             ensureWorkspace(merged.workspaces, wsKey);
             if (!hasOwn(merged.workspaces[wsKey], k)) {
-                merged.workspaces[wsKey][k] = deepClone(localWs[k]);
+                merged.workspaces[wsKey][k] = copyForCommit(localWs[k]);
             }
         }
     }
@@ -3674,7 +3882,7 @@ function mergeStateWithDisk(
             if (!hasOwn(localWs, k)) { delete merged.workspaces[wsKey][k]; continue; }
             merged.workspaces[wsKey][k] = hasOwn(merged.workspaces[wsKey], k)
                 ? mergeConcurrentValue(k, baseWs[k], merged.workspaces[wsKey][k], localWs[k])
-                : deepClone(localWs[k]);
+                : copyForCommit(localWs[k]);
         }
     }
 
@@ -3746,8 +3954,8 @@ function reconcileInMemoryAfterMerge(
                 const existing = unseenExt.get(k);
                 unseenExt.set(k, { base: existing ? existing.base : deepClone(prevBaseGlobal[k]), disk: deepClone(v) });
             }
-            if (!hasOwn(data.global, k) || !deepEqual(data.global[k], v)) { extChanged = true; }
-            data.global[k] = deepClone(v);
+            if (!hasOwn(data.global, k) || !sameSnapshot(data.global[k], v)) { extChanged = true; }
+            data.global[k] = v && typeof v === 'object' && immutableViews.has(v) ? v : deepClone(v);
         }
     }
     for (const [wsKey, wsObj] of Object.entries(merged.workspaces)) {
@@ -3756,8 +3964,8 @@ function reconcileInMemoryAfterMerge(
         for (const [k, v] of Object.entries(wsObj)) {
             const dirtyVer = dirtyWs?.get(k);
             if (dirtyVer === undefined || dirtyVer <= targetVersion) {
-                if (!hasOwn(data.workspaces[wsKey], k) || !deepEqual(data.workspaces[wsKey][k], v)) { extChanged = true; }
-                data.workspaces[wsKey][k] = deepClone(v);
+                if (!hasOwn(data.workspaces[wsKey], k) || !sameSnapshot(data.workspaces[wsKey][k], v)) { extChanged = true; }
+                data.workspaces[wsKey][k] = v && typeof v === 'object' && immutableViews.has(v) ? v : deepClone(v);
             }
         }
     }
@@ -3896,8 +4104,7 @@ function setCoreValue(
     const nextVersion = s.pv + 1;
     if (key === 'appSettings') { value = publicSettings(value); }
     if (isExplicitWrite) { registerLiveAccountEmailsFromValue(value); }
-    value = frozenCopy(value);
-    validWrite(value);
+    value = frozenCopy(value, true);
     if (['__proto__', 'constructor', 'prototype', 'v2StorageMeta', 'paletteProfile'].includes(key)) { throw storageError('ERESERVEDKEY'); }
     const canShortCircuit = isExplicitWrite && s.sy && !s.ic && s.cf === 0 && s.rs !== undefined;
     if (kind === 'global') {
@@ -3939,7 +4146,7 @@ function setCoreValue(
         const bucketKey = workspaceKey || '__default__';
         if (canShortCircuit && !s.m.sw.get(bucketKey)?.has(key)) {
             const ws = hasOwn(s.dt.workspaces, bucketKey) ? s.dt.workspaces[bucketKey] : undefined;
-            if (ws && hasOwn(ws, key) ? deepEqual(ws[key], value, true) : value === undefined) {
+            if (ws && hasOwn(ws, key) ? sameWrite(ws[key], value) : value === undefined) {
                 return settledOrPendingReceipt(s);
             }
         }
@@ -3964,7 +4171,9 @@ function createCoreBucket(s: DurableCore, kind: 'global' | 'workspace', workspac
             if (kind === 'global') { s.ue.delete(key); }
             const bucket = workspaceKey || '__default__';
             const source = kind === 'global' ? s.dt.global : hasOwn(s.dt.workspaces, bucket) ? s.dt.workspaces[bucket] : {};
-            if (hasOwn(source, key)) { return frozenCopy(key === 'appSettings' ? publicSettings(source[key]) : source[key]) as T; }
+            if (hasOwn(source, key)) {
+                return (key === 'appSettings' ? frozenCopy(publicSettings(source[key])) : readField(source, key)) as T;
+            }
             if (s.ic || !fallback || !MEMENTO_FALLBACK_ALLOWLIST.has(key)) { return defaultValue; }
             const fallbackValue = fallback.get<T>(key, defaultValue);
             if (!mirrorable(key, fallbackValue)) { return defaultValue; }
@@ -3989,7 +4198,13 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
     const fx = transaction && 'expectedCurrency' in transaction ? transaction : undefined;
     const priorReceipt = transaction && getCoreCommitStatus(s);
     const targetVersion = s.pv;
-    const localSnapshot = deepClone(s.dt);
+    // Only the telemetry fields in the pending write set can contribute to
+    // this commit. Clean histories will come from the locked disk image.
+    const global: DurableGlobalState = { ...s.dt.global };
+    for (const name of globalTelemetry) {
+        if (!s.m.dg.has(name) && !s.m.sg.has(name) && !s.df.has(name)) { delete global[name]; }
+    }
+    const localSnapshot = copyForCommit({ ...s.dt, global });
     // Freeze the revision map with its values before awaiting any locks. A
     // later update to the same field must not erase this commit's write set.
     const dirty = structuredClone(resume ? s.m : withDeferredDirty(s.m, s.df, localSnapshot.global, targetVersion));
@@ -4061,7 +4276,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                 verifyRollbackEnvelope(original.rollback);
                 originalRollback = original.rollback;
             }
-            const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion, dirty);
+            const merged = mergeStateWithDisk(view.data, localSnapshot, snapshotBaseData, targetVersion, dirty, !!view.historyReceipt);
             if (palette) { (merged.global.appSettings ??= {}).paletteProfile = palette.candidate; }
             if (view.legacyUntil > Date.now() && view.bytes) {
                 const settings = mergePendingSettings(view.data.global, snapshotBaseData.global, localSnapshot.global, touches, fs.statSync(s.fp).mtimeMs);
@@ -4078,7 +4293,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                 Object.assign(merged.global.appSettings ??= {}, { customFxRate, customFxCurrency });
             }
             for (const k of ['gmTrackerState', 'gmDetailedSummary', 'activityTrackerState']) {
-                if (dirty.dg.has(k) && !deepEqual(view.data.global[k], snapshotBaseData.global[k]) && !deepEqual(view.data.global[k], localSnapshot.global[k])) {
+                if (dirty.dg.has(k) && !sameSnapshot(view.data.global[k], snapshotBaseData.global[k]) && !sameSnapshot(view.data.global[k], localSnapshot.global[k])) {
                     merged.global[k] = mergeLegacyGlobalKey(k, view.data.global[k], snapshotBaseData.global[k], localSnapshot.global[k]);
                 }
             }
@@ -4104,7 +4319,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                         : { version: 1, global: {}, workspaces: { [source.workspace!]: { [property]: value } } };
                     const mProjected = migrationProjection(input, key);
                     verifyRollbackEnvelope(mProjected.rollback);
-                    const state = rawEnvelope(restoreWorkspaceState(mProjected.control, mProjected.shards, key));
+                    const state = rawEnvelope(restoreWorkspaceState(mProjected.control, mProjected.shards, key, 'readonly'));
                     const projected = source.kind === 'global' ? state.global[property] : state.workspaces[source.workspace!]?.[property];
                     if (projected === undefined) { throw storageError('EMEMENTOIMPORT'); }
                     bucket[property] = source.kind === 'global'
@@ -4124,7 +4339,8 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                 };
             }
             const projection = migrationProjection(merged, key);
-            for (const lock of prepareShardLocks(projection.shards, view.generation)) {
+            const shardLocks = prepareShardLocks(projection.shards, view.generation);
+            for (const lock of shardLocks) {
                 locks.push(await acquireFencedLockFile(path.join(s.rt, lock), s.lo));
             }
             locks.push(await acquireFencedLockFile(`${s.fp}.lock`, s.lo));
@@ -4139,15 +4355,17 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             if (Object.keys(swept).length) {
                 control.global.v2StorageMeta = { ...(object(control.global.v2StorageMeta) ? control.global.v2StorageMeta : {}), sweptMementoScopes: swept };
             }
-            const restored = rawEnvelope(restoreWorkspaceState(projection.control, projection.shards, key));
+            const restored = rawEnvelope(restoreWorkspaceState(projection.control, projection.shards, key, 'readonly'));
             if (palette && !deepEqual(restored.global.appSettings?.paletteProfile, palette.candidate)) { throw storageError('EV1PARITY'); }
             const slimBytes = JSON.stringify(envelopeWithFence(projection.control, nextGen));
             if (!parseStateFile(slimBytes) || Buffer.byteLength(slimBytes) > 1_500_000) { throw storageError('ECONTROLBUDGET'); }
             const now = Date.now();
             const live = view.legacyUntil > now;
-            const noOp = view.generation && deepEqual(restored, view.data)
+            const noOp = view.generation && sameSnapshot(restored, view.data)
                 && canonical(view.generation.manifest.control) === canonical(projection.control)
-                && canonical(view.generation.shards) === canonical(projection.shards)
+                // An empty lock set means prepareShardLocks has already verified
+                // all keys and their serialized digests against this generation.
+                && (!shardLocks.length || canonical(view.generation.shards) === canonical(projection.shards))
                 && view.overlay?.legacyWriterActiveUntilMs === (live ? view.legacyUntil : 0)
                 && (!view.bytes || digest(view.bytes) === view.overlay.lastObservedEnvelopeSha256 || digest(view.bytes) === view.generation.manifest.sourceDigest);
             if (resume && !noOp) { throw storageError('ELOCKLOST'); }
@@ -4166,7 +4384,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             for (const [slot, time] of touches) { overlay.fieldUpdatedAtMs[slot] = time; }
             const stagedRollback = path.join(s.rt, 'rollback.pending.gz');
             const validate = (currentControl: JsonMap, shards: JsonMap): void => {
-                if (!deepEqual(restoreWorkspaceState(currentControl, shards, key), restored)) { throw storageError('EV1PARITY'); }
+                if (!sameSnapshot(restoreWorkspaceState(currentControl, shards, key, 'readonly'), restored)) { throw storageError('EV1PARITY'); }
             };
             const backup = originalRollback ? gzipSync(JSON.stringify(originalRollback)) : undefined;
             let rollbackBytes = readOptional(rollbackFile);
@@ -4224,8 +4442,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             await fence();
             if (publicationStamp(s.fp, s.rt) !== stamp) { throw storageError('ELOCKLOST'); }
             const prevBaseGlobal = s.bd.global;
-            s.bd = frozenCopy(restored);
-            s.ls = JSON.stringify(restored);
+            s.bd = snapshotBase(restored);
             if (reconcileInMemoryAfterMerge(s.dt, restored, targetVersion, prevBaseGlobal, s.m, s.ue, s.df, view.data.global)) { s.ec = true; }
             pruneDeferred(s);
             for (const [scope, source] of imports) { if (s.li.get(scope) === source) { s.li.delete(scope); } }
@@ -4318,7 +4535,6 @@ export class DurableState {
             mr: typeof options?.maxRetryAttempts === 'number' && Number.isFinite(options.maxRetryAttempts) && options.maxRetryAttempts >= 0 ? Math.floor(options.maxRetryAttempts) : DEFAULT_MAX_RETRY_ATTEMPTS,
             dt: { version: 1, global: {}, workspaces: {} },
             bd: { version: 1, global: {}, workspaces: {} },
-            ls: '',
             bw: new Map(),
             m: { dg: new Map(), da: new Map(), dw: new Map(), sg: new Map(), sw: new Map(), db: new Map() },
             df: new Set(),
@@ -4331,8 +4547,7 @@ export class DurableState {
             wt: new Map(),
         };
         s.dt = readCoreForHost(s);
-        s.bd = frozenCopy(s.dt);
-        s.ls = JSON.stringify(s.dt);
+        s.bd = snapshotBase(s.dt);
         this._s = s;
     }
 
@@ -4366,7 +4581,6 @@ export class DurableState {
             if (baseline !== previous) {
                 const global = Object.freeze({ ...state.bd.global, dailyLedgerState: frozenCopy(baseline) });
                 state.bd = Object.freeze({ ...state.bd, global });
-                state.ls = JSON.stringify(state.bd);
             }
             if (local !== current) { state.dt.global.dailyLedgerState = local; }
             return ownerId;
@@ -4410,11 +4624,10 @@ export class DurableState {
             if (!current()) { throw storageError('ESTALEWORKSPACE'); }
             if (!workspaceKey) { throw storageError('EUNBOUNDWORKSPACE'); }
             if (!['monitorSnapshotState', 'lastKnownModel', 'pinnedConversationId', 'lockToMainAgent'].includes(key)) { throw storageError('ERESERVEDKEY'); }
-            const owned = frozenCopy(value);
-            validWrite(owned);
+            const owned = frozenCopy(value, true);
             const existing = read();
             if (s.sy && !s.ic && s.cf === 0 && s.rs !== undefined && existing
-                && (hasOwn(existing, key) ? deepEqual(existing[key], owned, true) : owned === undefined)) {
+                && (hasOwn(existing, key) ? sameWrite(existing[key], owned) : owned === undefined)) {
                 return settledOrPendingReceipt(s);
             }
             const bucket = mutableWorkspaceBucket(s.dt.global, roots);
@@ -4429,7 +4642,7 @@ export class DurableState {
             updateWithReceipt,
             get: <T>(key: string, fallback: T): T => {
                 const source = read();
-                return source && hasOwn(source, key) ? frozenCopy(source[key]) as T : fallback;
+                return source && hasOwn(source, key) ? readField(source, key) as T : fallback;
             },
             update: async (key, value) => { await updateWithReceipt(key, value); },
         };
@@ -4727,8 +4940,10 @@ export class DurableState {
         const stamp = publicationStamp(s.fp, s.rt);
         if (stamp === s.rs) { return hadBufferedExternal; }
         const diskData = readCoreForHost(s, stamp);
-        const serialized = JSON.stringify(diskData);
-        if (serialized === s.ls) { return hadBufferedExternal; }
+        // The frozen base is the exact last accepted disk view, including
+        // account rebinding. Preserve wire order without retaining a second
+        // serialized history for the lifetime of the store.
+        if (JSON.stringify(diskData) === JSON.stringify(s.bd)) { return hadBufferedExternal; }
         const prevBaseGlobal = s.bd.global;
         const merged = mergeStateWithDisk(diskData, s.dt, s.bd, s.pv, withDeferredDirty(s.m, s.df, s.dt.global, s.pv));
         for (const [key, value] of Object.entries(merged.global)) {
@@ -4739,7 +4954,6 @@ export class DurableState {
         }
         s.dt = merged;
         s.bd = frozenCopy(diskData);
-        s.ls = serialized;
         pruneDeferred(s);
         return true;
     }

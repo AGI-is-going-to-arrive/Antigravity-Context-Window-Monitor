@@ -10,6 +10,7 @@
  * all interactive Sidecar UI actions.
  */
 
+import { conversationMask } from '../gm/conversation-tables';
 import { isPublishedSnapshot, publishSnapshot, withPollCount } from './snapshot-publication';
 import { execFile } from 'child_process';
 import * as crypto from 'crypto';
@@ -268,7 +269,7 @@ import {
 } from '../models';
 import {
     buildQuotaCapUiSummary,
-    extractOverviewTelemetry,
+    extractPrimaryOverviewTelemetry,
     formatIsolatedAgyQuotaSummaryText,
     resetCountdown,
     sanitizeQuotaSummaryForPrivacy,
@@ -291,6 +292,7 @@ import {
 } from '../pool-utils';
 import {
     calculateLedgerModelCosts,
+    calculateSessionCost,
     costFromTokens,
     findPricingForDate,
     PricingStore,
@@ -1839,7 +1841,7 @@ export function createSidecarRuntimeProvider(
     let quotaRunways: Record<string, QuotaRunwayEstimate> = {};
     let weeklyQuotaRunways: Record<string, WeeklyQuotaRunwayEstimate> = {};
     let latestPromptCacheTtl: PromptCacheTtlEvaluation | null = null;
-    let latestSpeedMetric: WeightedSpeedMetricSummary | null = null;
+    let latestSpeedMetric: Pick<WeightedSpeedMetricSummary, 'coverage'> | null = null;
     let activeRecoveryBrief: CompactionRecoveryBrief | null = null;
     let isCustomModelActive = false;
 
@@ -2391,7 +2393,7 @@ export function createSidecarRuntimeProvider(
                                 ), workspace.signal);
                             if (!workspace.current(preEpoch)) { return; }
                             if (gmSummary) {
-                                lastGMSummary = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary() || gmSummary);
+                                lastGMSummary = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary('readonly') || gmSummary);
                             }
                             const { entries: preEntries, revertedCascadeIds } = gmTracker.getNewCallsSinceLastRecord();
                             for (const cid of revertedCascadeIds) {
@@ -2427,7 +2429,7 @@ export function createSidecarRuntimeProvider(
                 void globalState.update('activityTrackerState', activityTracker.serialize());
                 void globalState.update('gmTrackerState', gmTracker.serialize());
                 void globalState.update('dailyLedgerState', dailyLedger.serialize());
-                void globalState.update('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary) : null);
+                void globalState.update('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary, 'readonly') : null);
                 if (isActualRollover || lastGMSummary !== null) {
                     if (lastGMSummary !== null) { hasPersistedInitialGm = true; }
                     lastActivityPersistTime = deps.now();
@@ -2629,7 +2631,7 @@ export function createSidecarRuntimeProvider(
     }
 
     function getActiveUiGmSummary(): GMSummary | null {
-        return deps.fetchGM ? lastGMSummary : gmTracker.getUiSummary();
+        return deps.fetchGM ? lastGMSummary : gmTracker.getUiSummary('readonly');
     }
 
     function evaluateActivePromptCacheTtl(
@@ -2771,8 +2773,9 @@ export function createSidecarRuntimeProvider(
 
     function publishCurrentObservation(
         nowMs = deps.now(), windowId = activeWindowId, resolution = lastResolution, usage = currentUsage,
+        uiGm = getActiveUiGmSummary(),
     ): PublishedMonitorObservation {
-        const winState = getOrCreateWindowSelectionState(windowId), uiGm = getActiveUiGmSummary();
+        const winState = getOrCreateWindowSelectionState(windowId);
         const customPricing = pricingStore.getCustom(), orchMode = appSettings.orchestratorPricingMode;
         const active = windowId === activeWindowId;
         const newChat = active ? hostNewConversationPending : winState.observedHostFocus?.isNewConversation === true;
@@ -2820,10 +2823,17 @@ export function createSidecarRuntimeProvider(
         let displaySpeedTps: number | null = null, speedSampleScope: SpeedSampleScope = 'none', speedCallId: string | null = null, sessionCostUsd: number | null = null;
         if (active) { latestSpeedMetric = null; }
         if (!isZeroStepFresh && !isIncomplete && subjectCascadeId) {
-            const activeCalls = uiGm?.conversations.find(c => c.cascadeId === subjectCascadeId)?.calls ?? [];
-            const ss = computeWeightedSpeedMetric(activeCalls, requestedSpeedMode, { isStreaming: subjTraj?.status === CascadeStatus.RUNNING });
+            const matching = uiGm?.conversations.filter(c => c.cascadeId === subjectCascadeId) ?? [];
+            const activeCalls = matching[0]?.calls ?? [];
+            const primary = extractPrimaryOverviewTelemetry(uiGm, subjectCascadeId, customPricing, orchMode)?.primary ?? null;
+            // Duplicate IDs have distinct legacy scopes: speed uses the first
+            // conversation while the overview combines all matching records.
+            const ss = primary && matching.length === 1 && subjectCascadeId.trim()
+                ? (requestedSpeedMode === 'e2e'
+                    ? { weightedTokPerSec: primary.weightedEndToEndTokPerSec, coverage: primary.e2eSpeedCoverage }
+                    : { weightedTokPerSec: primary.weightedGenTokPerSec, coverage: primary.decodeSpeedCoverage })
+                : computeWeightedSpeedMetric(activeCalls, requestedSpeedMode, { isStreaming: subjTraj?.status === CascadeStatus.RUNNING });
             if (active) { latestSpeedMetric = ss; }
-            const primary = extractOverviewTelemetry(uiGm, subjectCascadeId, customPricing, orchMode)?.primary ?? null;
             const latestCall = primary?.latestCall ?? null;
             const speedEval = primary?.latestSpeedSample ?? (latestCall ? evaluateSpeedSample(latestCall) : null);
             const pos = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0;
@@ -2833,7 +2843,7 @@ export function createSidecarRuntimeProvider(
                 if (pos(latestVal)) { displaySpeedTps = Math.round((latestVal as number) * 10) / 10; speedSampleScope = 'latest_call'; speedCallId = latestCall?.createdAt || null; }
                 else if (pos(weightedVal)) { displaySpeedTps = Math.round((weightedVal as number) * 10) / 10; speedSampleScope = 'conversation_weighted'; }
             }
-            const sc = computeLiveCostSnapshot(uiGm, subjectCascadeId, true).sessionCostUsd;
+            const sc = calculateSessionCost(uiGm, subjectCascadeId, customPricing, orchMode).sessionCostUsd;
             sessionCostUsd = sc > 0 ? sc : null;
             const cps = matchedBd?.compactionCheckpoints;
             if (active) { evaluateActivePromptCacheTtl(nowMs, subjectCascadeId, activeCalls, measuredModel, matchedUsage?.branchName || subjTraj?.branchName || 'main', cps?.length ? cps[cps.length - 1].stepIndex : null); }
@@ -2910,14 +2920,17 @@ export function createSidecarRuntimeProvider(
         return true;
     }
 
-    function buildOverlayBusinessPayload(nowMs = deps.now(), windowId = activeWindowId, privacyMaskedOverride?: boolean): CdpOverlayPayload {
+    function buildOverlayBusinessPayload(
+        nowMs = deps.now(), windowId = activeWindowId, privacyMaskedOverride?: boolean, shared?: GMSummary | null,
+    ): CdpOverlayPayload {
         const lang = getLanguage(), customPricing = pricingStore.getCustom(), orchMode = appSettings.orchestratorPricingMode;
         const overlayMasked = typeof privacyMaskedOverride === 'boolean' ? privacyMaskedOverride : isPrivacyMaskedForWindow(windowId);
         const active = windowId === activeWindowId;
         const resolution = active ? lastResolution : resolveWindowState(getOrCreateWindowSelectionState(windowId)).resolution;
         const subjectId = resolution.cascadeId;
         const usage = resolution.hostPending ? null : getResolvedUsage(subjectId, windowId);
-        const uiGmSummary = getActiveUiGmSummary(), obs = publishCurrentObservation(nowMs, windowId, resolution, usage);
+        const uiGmSummary = shared === undefined ? getActiveUiGmSummary() : shared;
+        const obs = publishCurrentObservation(nowMs, windowId, resolution, usage, uiGmSummary);
         const top = projectForCdpTopbar(obs), ring = projectForCdpComposerRing(obs);
         const activeId = obs.subjectCascadeId ?? undefined, fresh = obs.isZeroStepFresh;
         const matchedUsage = !fresh && usage && activeId && usage.cascadeId === activeId ? usage : null;
@@ -2927,7 +2940,7 @@ export function createSidecarRuntimeProvider(
             ? contextBreakdown
             : null;
         const compactionCount = matchedBd?.compactionCheckpoints.length || (matchedUsage?.compressionDetected ? 1 : 0);
-        const costs = computeLiveCostSnapshot(uiGmSummary, activeId), currencyCfg = buildCurrencyConfig();
+        const currencyCfg = buildCurrencyConfig();
         const estCostUsd = obs.sessionCostUsd;
         const estCostFormatted = estCostUsd !== null ? formatCurrencyAmount(estCostUsd, { code: 'USD' }) : '—';
         const localCostFormatted = estCostUsd !== null && currencyCfg.code !== 'USD' ? formatCurrencyAmount(estCostUsd, currencyCfg) : null;
@@ -2937,7 +2950,7 @@ export function createSidecarRuntimeProvider(
         const compactionThresholdPct = top.markers.find(m => m.id === 'compaction' || m.id === 'compaction_limit')?.positionPct ?? null;
         const tier200kMarkerPct = top.markers.find(m => m.id === 'tier_200k' || m.id === '200k' || m.tokens === 200_000)?.positionPct ?? null;
         const ready = !fresh && !obs.isIncomplete;
-        const telemetry = ready ? extractOverviewTelemetry(uiGmSummary, activeId, customPricing, orchMode) : null;
+        const telemetry = ready ? extractPrimaryOverviewTelemetry(uiGmSummary, activeId, customPricing, orchMode) : null;
         const primary = telemetry?.primary ?? null, latestCall = primary?.latestCall ?? null;
         const speedEval = primary?.latestSpeedSample ?? (latestCall ? evaluateSpeedSample(latestCall) : null);
         const activeConvCalls = ready && activeId ? (uiGmSummary?.conversations.find(c => c.cascadeId === activeId)?.calls ?? []) : [];
@@ -2967,7 +2980,8 @@ export function createSidecarRuntimeProvider(
             orchestratorSettings: cachedOrchestratorSettings, orchestratorPricingMode: orchMode,
         }) : null;
         const history = computeRecordedHistoryTelemetry(nowMs);
-        const effToday = history.todayCostUsd > 0 ? history.todayCostUsd : (costs.todayCostUsd > 0 ? costs.todayCostUsd : 0);
+        const today = history.todayCostUsd > 0 ? history.todayCostUsd : computeTodayCost();
+        const effToday = today > 0 ? today : 0;
         const effCum = history.cumulativeCostUsd > 0 ? history.cumulativeCostUsd : effToday;
         let subscriptionRoiSummary: string | null = null;
         const subCfg = buildSubscriptionConfig();
@@ -3254,15 +3268,15 @@ export function createSidecarRuntimeProvider(
 
     // Only the Node injector needs the applied view. Direct SDK consumers
     // receive the business payload without even a non-enumerable identity.
-    function buildCdpOverlayPayload(nowMs: number, windowId: string, masked: boolean): CdpOverlayPayload {
-        const payload = buildOverlayBusinessPayload(nowMs, windowId, masked);
+    function buildCdpOverlayPayload(nowMs: number, windowId: string, masked: boolean, shared?: GMSummary | null): CdpOverlayPayload {
+        const payload = buildOverlayBusinessPayload(nowMs, windowId, masked, shared);
         return Object.defineProperty(payload, 'paletteView', { value: appliedPalette });
     }
 
-    function pushOverlayPayloadAsync(nowMs = deps.now()): void {
+    function pushOverlayPayloadAsync(nowMs = deps.now(), shared?: GMSummary | null): void {
         try {
             const prevCdp = overlayManager.getStatus();
-            const payload = buildCdpOverlayPayload(nowMs, activeWindowId, true);
+            const payload = buildCdpOverlayPayload(nowMs, activeWindowId, true, shared);
             void overlayManager.updatePayload(payload).then((status) => {
                 if (status.targetUrl) {
                     try { overlayAllowedOrigin = new URL(status.targetUrl).origin; } catch { /* ignore */ }
@@ -3568,7 +3582,7 @@ export function createSidecarRuntimeProvider(
             quotaSummary,
             activeModelId: currentUsage?.model,
             dailyLedger,
-            gmSummary: getActiveUiGmSummary(),
+            gmSummary: deps.fetchGM ? lastGMSummary : gmTracker.getQuotaConversations(),
             customPricing: pricingStore.getCustom(),
             orchestratorPricingMode: appSettings.orchestratorPricingMode,
             includeAccountCalls: overrideOpts?.includeAccountCalls ?? (!isUnverifiedCli && !isInactive),
@@ -3777,10 +3791,10 @@ export function createSidecarRuntimeProvider(
     }
 
     function persistQuotaSettlement(withLedger = true): void {
-        lastGMSummary = gmTracker.getDetailedSummary() || gmTracker.getCachedSummary();
+        lastGMSummary = gmTracker.getDetailedSummary('readonly') || gmTracker.getCachedSummary();
         void globalState.update('gmTrackerState', gmTracker.serialize());
         if (withLedger) { void globalState.update('dailyLedgerState', dailyLedger.serialize()); }
-        void globalState.update('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary) : null);
+        void globalState.update('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary, 'readonly') : null);
         bumpStateRevision();
     }
 
@@ -4129,14 +4143,7 @@ export function createSidecarRuntimeProvider(
         }
     }
 
-    function computeLiveCostSnapshot(
-        summary: GMSummary | null,
-        activeCascadeId?: string,
-        strictActiveOnly = false,
-    ): {
-        todayCostUsd: number;
-        sessionCostUsd: number;
-    } {
+    function computeTodayCost(): number {
         const custom = pricingStore.getCustom();
         const orchMode = appSettings.orchestratorPricingMode;
         let todayCostUsd = 0;
@@ -4150,20 +4157,7 @@ export function createSidecarRuntimeProvider(
             todayCostUsd += calculateSettledEntryCosts(entry, dailyLedger.dateKey, custom, orchMode).totalCost;
         }
 
-        let sessionCostUsd = 0;
-        if (summary && summary.conversations.length > 0 && activeCascadeId) {
-            const activeConv = summary.conversations.find(c => c.cascadeId === activeCascadeId);
-            // Strictly scope session cost to the active conversation (zero cross-conversation fallback)
-            const calls = activeConv && activeConv.calls.length > 0 ? activeConv.calls : [];
-            for (const call of calls) {
-                const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, custom);
-                const pricing = findPricingForDate(pricingModel, custom, call.createdAt || '', undefined, orchMode);
-                if (pricing) {
-                    sessionCostUsd += costFromTokens(call, pricing);
-                }
-            }
-        }
-        return { todayCostUsd, sessionCostUsd };
+        return todayCostUsd;
     }
 
     function getCombinedStaleState(nowMs = deps.now()): SidecarStaleState {
@@ -4924,10 +4918,9 @@ export function createSidecarRuntimeProvider(
         publishCurrentObservation(nowMs);
     }
 
-    function computeDataSignature(): string {
+    function computeDataSignature(uiGm = getActiveUiGmSummary()): string {
         const stale = getCombinedStaleState();
         const cdp = getPublishedCdpStatus();
-        const uiGm = getActiveUiGmSummary();
         const act = activityTracker.getSummary();
         const curWin = getOrCreateWindowSelectionState(activeWindowId);
         const rootId = lastResolution.rootCascadeId ?? curWin.lockedRootId ?? lastResolution.cascadeId;
@@ -5274,10 +5267,10 @@ export function createSidecarRuntimeProvider(
                             );
                         if (!current()) { return; }
                         if (gmSummary) {
-                            const detailed = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary() || gmSummary);
+                            const detailed = deps.fetchGM ? gmSummary : (gmTracker.getDetailedSummary('readonly') || gmSummary);
                             lastGMSummary = detailed;
                             if (binding) {
-                                const histories = deps.fetchGM ? gmSummary.conversations : gmTracker.getAllConversationData();
+                                const histories = deps.fetchGM ? gmSummary.conversations : gmTracker.getAllConversationData('readonly');
                                 binding.store.recordGMConversations(histories.filter(item => workspaceIds.has(item.cascadeId)), binding.scope);
                             }
                             const mergedDNA = mergeModelDNAState(persistedModelDNA, detailed);
@@ -5391,7 +5384,7 @@ export function createSidecarRuntimeProvider(
                         pendingActivityGmPersist = false;
                         if (lastGMSummary) {
                             hasPersistedInitialGm = true;
-                            try { void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary)); } catch { /* ignore partial fixtures */ }
+                            try { void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary, 'readonly')); } catch { /* ignore partial fixtures */ }
                         }
                     }
                 } catch {
@@ -5407,7 +5400,10 @@ export function createSidecarRuntimeProvider(
                 if (!workspace.signal.aborted) { activePollPromise = null; }
                 if (current()) {
                     pollCount++;
-                    const nextSig = computeDataSignature();
+                    // These synchronous consumers see the same account, pricing
+                    // and selection. Release the view before the next poll.
+                    const shared = getActiveUiGmSummary();
+                    const nextSig = computeDataSignature(shared);
                     if (isManualRefresh || pollCount === 1 || nextSig !== lastDataSignature) {
                         if (nextSig !== lastDataSignature) { dataRevision++; }
                         lastDataSignature = nextSig;
@@ -5415,8 +5411,8 @@ export function createSidecarRuntimeProvider(
                         lastUpdatedTime = formatClockTime(new Date(nowMs), getLanguage());
                         bumpStateRevision();
                     }
-                    publishCurrentObservation(nowMs);
-                    pushOverlayPayloadAsync(nowMs);
+                    publishCurrentObservation(nowMs, activeWindowId, lastResolution, currentUsage, shared);
+                    pushOverlayPayloadAsync(nowMs, shared);
                 }
             }
         });
@@ -5502,13 +5498,11 @@ export function createSidecarRuntimeProvider(
     }
 
     function redactStrs(arr?: readonly unknown[]) { return arr?.map(v => redactTextForPrivacy(String(v ?? ''))); }
-    function redactCheckpoints<T extends { fullText?: string }>(arr?: readonly T[]) { return arr?.map(cp => ({ ...cp, fullText: cp.fullText ? '[Redacted]' : '' })); }
-    function redactSysItems<T extends { label?: string; fullText?: string }>(arr?: readonly T[]) { return arr?.map(it => ({ ...it, label: redactTextForPrivacy(it.label || ''), fullText: it.fullText ? '[Redacted]' : '' })); }
     function redactGroups<T extends { name?: string; children?: Array<{ name?: string }> }>(arr?: readonly T[]) { return arr?.map(g => ({ ...g, name: redactTextForPrivacy(g.name || ''), children: (g.children || []).map(ch => ({ ...ch, name: redactTextForPrivacy(ch.name || '') })) })); }
 
-    function redactGMCallForPrivacy(call: GMCallEntry): GMCallEntry {
+    function redactGMCallForPrivacy(call: GMCallEntry, mask: ReturnType<typeof conversationMask>): GMCallEntry {
         const aiSnips = call.aiSnippetsByStep && typeof call.aiSnippetsByStep === 'object'
-            ? Object.fromEntries(Object.entries(call.aiSnippetsByStep).map(([k, v]) => [k, redactTextForPrivacy(String(v ?? ''))]))
+            ? mask.snippets(call.aiSnippetsByStep)
             : call.aiSnippetsByStep;
         return {
             ...call,
@@ -5518,21 +5512,22 @@ export function createSidecarRuntimeProvider(
             ...(call.systemPromptSnippet ? { systemPromptSnippet: redactTextForPrivacy(call.systemPromptSnippet) } : {}),
             ...(call.promptSnippet ? { promptSnippet: redactTextForPrivacy(call.promptSnippet) } : {}),
             ...(Array.isArray(call.promptSectionTitles) ? { promptSectionTitles: redactStrs(call.promptSectionTitles) } : {}),
-            ...(Array.isArray(call.userMessageAnchors) ? { userMessageAnchors: call.userMessageAnchors.map(a => ({ ...a, text: redactTextForPrivacy(a.text || '') })) } : {}),
+            ...(Array.isArray(call.userMessageAnchors) ? { userMessageAnchors: mask.anchors(call.userMessageAnchors) } : {}),
             ...(aiSnips !== undefined ? { aiSnippetsByStep: aiSnips } : {}),
-            ...(Array.isArray(call.checkpointSummaries) ? { checkpointSummaries: redactCheckpoints(call.checkpointSummaries) } : {}),
-            ...(Array.isArray(call.systemContextItems) ? { systemContextItems: redactSysItems(call.systemContextItems) } : {}),
+            ...(Array.isArray(call.checkpointSummaries) ? { checkpointSummaries: mask.checkpoints(call.checkpointSummaries) } : {}),
+            ...(Array.isArray(call.systemContextItems) ? { systemContextItems: mask.context(call.systemContextItems) } : {}),
             ...(Array.isArray(call.tokenBreakdownGroups) ? { tokenBreakdownGroups: redactGroups(call.tokenBreakdownGroups) } : {}),
         };
     }
 
     function redactGMConversationDataForPrivacy(conv: GMConversationData): GMConversationData {
+        const mask = conversationMask(redactTextForPrivacy);
         return {
             ...conv,
             title: '', // Replaced once by the panel-scoped display projection.
-            calls: (conv.calls || []).map(redactGMCallForPrivacy),
-            checkpointSummaries: redactCheckpoints(conv.checkpointSummaries || [])!,
-            ...(Array.isArray(conv.systemContextItems) ? { systemContextItems: redactSysItems(conv.systemContextItems) } : {}),
+            calls: (conv.calls || []).map(call => redactGMCallForPrivacy(call, mask)),
+            checkpointSummaries: mask.checkpoints(conv.checkpointSummaries || [])!,
+            ...(Array.isArray(conv.systemContextItems) ? { systemContextItems: mask.context(conv.systemContextItems) } : {}),
         };
     }
 
@@ -5756,19 +5751,15 @@ export function createSidecarRuntimeProvider(
             workspaceUris: windowRoots(winId), knownSubagentIds: getEffectiveKnownSubagentIds(), lang,
         });
         const uiGmSummary = getActiveUiGmSummary();
-        const uiGmFullSummary = deps.fetchGM ? uiGmSummary : (gmTracker.getUiFullSummary() || uiGmSummary);
-        const isPendingOrEmptyNewChat = Boolean(
-            resolution.hostPending || (usage && usage.stepCount === 0 && !usage.lastModelUsage),
-        );
-        const costs = computeLiveCostSnapshot(
-            uiGmSummary,
-            subjectId ?? undefined,
-            isPendingOrEmptyNewChat,
-        );
+        const uiGmFullSummary = deps.fetchGM ? uiGmSummary : (gmTracker.getUiFullSummary('readonly') || uiGmSummary);
+        const customPricing = pricingStore.getCustom();
+        const costs = {
+            todayCostUsd: computeTodayCost(),
+            ...calculateSessionCost(uiGmSummary, subjectId ?? undefined, customPricing, appSettings.orchestratorPricingMode),
+        };
         const staleState = getCombinedStaleState(nowMs);
         const activeEmail = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '';
         const activeAccountHandle = activeEmail ? getAccountHandle(activeEmail) : '';
-        const customPricing = pricingStore.getCustom();
 
         const snapArray = formatAccountSnaps(effectivePrivacyMasked);
 
@@ -5862,7 +5853,7 @@ export function createSidecarRuntimeProvider(
         calendarOptions.archiveState = archiveState;
         calendarOptions.canExport = !archiveState || (publication.status === 'pending' && !!independentCliDays());
         const fullAppSettings = getFullAppSettings(effectivePrivacyMasked);
-        const obs = publishCurrentObservation(nowMs, winId, resolution, usage);
+        const obs = publishCurrentObservation(nowMs, winId, resolution, usage, uiGmSummary);
         const sessionLabel = (id?: string | null) => id ? display.displayIdentities.get(id)?.sessionLabel ?? null : null;
         const inspectedMemberLabel = sessionLabel(curWin.inspectedMemberId);
         const retargetOfferTitle = sessionLabel(curWin.retargetOfferId);
@@ -8433,7 +8424,7 @@ export function createSidecarRuntimeProvider(
                 gmTracker.clearToolCatalog();
                 lastGMSummary = gmTracker.getCachedSummary();
                 const pGm = durableState.updateGlobalWithReceipt('gmTrackerState', gmTracker.serialize());
-                const pSum = durableState.updateGlobalWithReceipt('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary) : null);
+                const pSum = durableState.updateGlobalWithReceipt('gmDetailedSummary', lastGMSummary ? slimSummaryForPersistence(lastGMSummary, 'readonly') : null);
                 const r = await durableState.flush();
                 if (!r.committed) { return makeCommitFailureResponse('toolCatalog', r, reqMasked); }
                 await Promise.all([pGm, pSum]);
@@ -8523,7 +8514,7 @@ export function createSidecarRuntimeProvider(
             try {
                 void globalState.update('activityTrackerState', activityTracker.serialize());
                 void globalState.update('gmTrackerState', gmTracker.serialize());
-                if (lastGMSummary) { void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary)); }
+                if (lastGMSummary) { void globalState.update('gmDetailedSummary', slimSummaryForPersistence(lastGMSummary, 'readonly')); }
             } catch { /* ignore partial fixtures */ }
             lastActivityPersistTime = deps.now();
             pendingActivityGmPersist = false;

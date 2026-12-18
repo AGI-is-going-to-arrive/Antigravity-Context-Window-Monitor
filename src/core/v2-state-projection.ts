@@ -16,6 +16,7 @@
 
 import { createHash, createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { settledSlots } from './native-monitor';
 import { projectStepEvent } from '../activity/helpers';
 import type { StepEvent } from '../activity/types';
 import {
@@ -32,6 +33,8 @@ import { mapRollingPoolOwner, rollingPipeEmail, rollingPoolName } from '../quota
 import { canonical, object, storageError, type JsonMap } from './sharded-json-store';
 import {
     CONVERSATIONS_INDEX_PAGE_SIZE,
+    GM_TABLES,
+    copyOwnedJson,
     count,
     identifier,
     jsonCopy,
@@ -47,6 +50,7 @@ import {
 export type Rule = (value: unknown) => unknown;
 
 export const wire = (value: unknown): ProjectionRecord => record(jsonCopy(value));
+const stage = (value: unknown): ProjectionRecord => record(jsonCopy(value, 0, new WeakMap()));
 
 export function numericParity(raw: unknown, output: unknown): void {
     if (typeof raw === 'number' || typeof raw === 'boolean' || raw === null) {
@@ -70,26 +74,27 @@ const activityDigestFields = [
 
 function frameActivityTuple(domain: string, values: unknown[]): Buffer {
     const hash = createHash('sha256').update(domain).update('\0');
+    // hash.update consumes each argument synchronously. Reuse the fixed
+    // header, and feed strings in their original UTF-16 code units directly.
+    const header = Buffer.alloc(5);
     for (const value of values) {
-        let tag: number;
-        let bytes: Buffer;
-        if (value === undefined || value === null) {
-            tag = value === null ? 1 : 0;
-            bytes = Buffer.alloc(0);
+        if (value == null) {
+            header[0] = value === null ? 1 : 0;
+            header.writeUInt32LE(0, 1);
+            hash.update(header);
         } else if (typeof value === 'string') {
-            tag = 2;
-            bytes = Buffer.from(value, 'utf16le');
+            header[0] = 2;
+            header.writeUInt32LE(2 * value.length, 1);
+            hash.update(header).update(value, 'utf16le');
         } else if (typeof value === 'number' && Number.isFinite(value)) {
-            tag = 3;
-            bytes = Buffer.alloc(8);
-            bytes.writeDoubleLE(value);
+            header[0] = 3;
+            header.writeUInt32LE(8, 1);
+            const number = Buffer.alloc(8);
+            number.writeDoubleLE(value);
+            hash.update(header).update(number);
         } else {
             return projectionFailure();
         }
-        const header = Buffer.alloc(5);
-        header[0] = tag;
-        header.writeUInt32LE(bytes.length, 1);
-        hash.update(header).update(bytes);
     }
     return hash.digest();
 }
@@ -228,25 +233,30 @@ function registerCandidateEmailToken(raw: string): void {
 }
 
 export function registerLiveAccountEmailsFromValue(value: unknown, depth = 0): void {
-    if (depth > 8 || value === null || value === undefined) { return; }
-    if (typeof value === 'string') {
-        registerCandidateEmailToken(value);
-        return;
-    }
-    if (Array.isArray(value)) {
-        for (let i = 0; i < Math.min(value.length, 200); i++) {
-            registerLiveAccountEmailsFromValue(value[i], depth + 1);
+    // A single broadcast table can appear on hundreds of calls. Only skip
+    // revisits at the same or a deeper level (the depth budget matters).
+    const tables = new Map<string, { value: object; depth: number }>();
+    function visit(item: unknown, at: number): void {
+        if (at > 8 || item == null) { return; }
+        if (typeof item === 'string') { registerCandidateEmailToken(item); return; }
+        if (Array.isArray(item)) {
+            for (let i = 0; i < Math.min(item.length, 200); i++) { visit(item[i], at + 1); }
+        } else if (object(item)) {
+            for (const k of Object.keys(item)) {
+                const v = item[k];
+                const owner = k.startsWith('|') && object(v) && Array.isArray(v.samples) && v.poolKey === rollingPoolName(k)
+                    ? rollingPipeEmail(k) : undefined;
+                if (owner) { registerLiveAccountEmail(owner); } else { registerCandidateEmailToken(k); }
+                if (v && typeof v === 'object' && GM_TABLES.has(k)) {
+                    const last = tables.get(k);
+                    if (last?.value === v && last.depth <= at) { continue; }
+                    tables.set(k, { value: v, depth: at });
+                }
+                visit(v, at + 1);
+            }
         }
-        return;
     }
-    if (typeof value === 'object') {
-        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-            const owner = k.startsWith('|') && object(v) && Array.isArray(v.samples) && v.poolKey === rollingPoolName(k)
-                ? rollingPipeEmail(k) : undefined;
-            if (owner) { registerLiveAccountEmail(owner); } else { registerCandidateEmailToken(k); }
-            registerLiveAccountEmailsFromValue(v, depth + 1);
-        }
-    }
+    visit(value, depth);
 }
 
 export function getLiveAccountEmails(): readonly string[] {
@@ -447,7 +457,7 @@ export function isValidSupportedMimeType(value: unknown): value is string {
     return true;
 }
 
-function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+function sanitizedConversation(rawConv: unknown, mapOwner: (owner: string) => string): GMConversationData {
     const obj = record(rawConv);
     identifier(obj.cascadeId);
     const sanitizedCalls = list(obj.calls ?? []).map(rawCall => {
@@ -461,21 +471,24 @@ function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => str
             accountEmail: typeof c.accountEmail === 'string' ? mapOwner(c.accountEmail) : c.accountEmail,
         };
     });
-    const slimmed = slimConversationForPersistence({
+    return {
         ...(obj as unknown as GMConversationData),
         calls: sanitizedCalls as unknown as GMConversationData['calls'],
         checkpointSummaries: list(obj.checkpointSummaries ?? []) as GMConversationData['checkpointSummaries'],
-    });
-    return wire(slimmed);
+    };
+}
+
+function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+    return record(slimConversationForPersistence(sanitizedConversation(rawConv, mapOwner), 'readonly'));
 }
 
 function scrubSummaryDto(rawSummary: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
     const obj = record(rawSummary);
     const slimmed = slimSummaryForPersistence({
         ...(obj as unknown as GMSummary),
-        conversations: list(obj.conversations ?? []).map(c => scrubConversationDto(c, mapOwner)) as unknown as GMSummary['conversations'],
-    });
-    return wire(slimmed);
+        conversations: list(obj.conversations ?? []).map(c => sanitizedConversation(c, mapOwner)),
+    }, 'readonly');
+    return record(slimmed);
 }
 
 /** Cap keys end in pool|window, weekly series add a reset epoch, and GM
@@ -825,7 +838,7 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
         }
         switch (name) {
             case 'activityTrackerState': {
-                const projected = wire(activityShape(item => projectStepEvent(item as StepEvent, key))(value));
+                const projected = record(activityShape(item => projectStepEvent(item as StepEvent, key))(value));
                 global[name] = projected;
                 break;
             }
@@ -839,7 +852,7 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
                     ...scrubErrorState(gmObj as unknown as GMTrackerState),
                 } as ProjectionRecord;
                 transformGmAccountFields(stateWithCleanErrors, mapOwner);
-                global[name] = wire(stateWithCleanErrors);
+                global[name] = stateWithCleanErrors;
                 break;
             }
             case 'gmDetailedSummary': {
@@ -847,12 +860,12 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
                 break;
             }
             case 'dailyStoreState': {
-                global[name] = wire(transformDailyStoreAccounts(record(value), mapOwner));
+                global[name] = transformDailyStoreAccounts(record(value), mapOwner);
                 break;
             }
             case 'dailyLedgerState':
             case 'dailyLedger': {
-                global[name] = wire(transformDailyLedgerAccounts(record(value), mapOwner));
+                global[name] = transformDailyLedgerAccounts(record(value), mapOwner);
                 break;
             }
             case 'cachedModelConfigs': {
@@ -929,7 +942,12 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
 // ─── Conflict-Tolerant Call Deduplication (Fixes EV1AMBIGUOUS / EV1INCOMPLETE) ─
 
 function normalizeStepIndices(raw: unknown): number[] {
-    if (!Array.isArray(raw)) { return []; }
+    if (!Array.isArray(raw) || !raw.length) { return []; }
+    if (raw.length === 1) {
+        const step = raw[0];
+        // Set canonicalizes -0 to +0.
+        return Number.isSafeInteger(step) && step >= 0 ? [step || 0] : [];
+    }
     const valid = new Set<number>();
     for (const s of raw) {
         if (typeof s === 'number' && Number.isSafeInteger(s) && s >= 0) {
@@ -939,8 +957,7 @@ function normalizeStepIndices(raw: unknown): number[] {
     return [...valid].sort((a, b) => a - b);
 }
 
-function callRichnessScore(call: ProjectionRecord): number {
-    const steps = normalizeStepIndices(call.stepIndices);
+function callRichnessScore(call: ProjectionRecord, steps: number[]): number {
     const tokSum = Number(call.inputTokens ?? 0)
         + Number(call.outputTokens ?? 0)
         + Number(call.thinkingTokens ?? 0)
@@ -961,7 +978,7 @@ function mergeTwoCallRecords(preferred: ProjectionRecord, secondary: ProjectionR
     const stepsA = normalizeStepIndices(preferred.stepIndices);
     const stepsB = normalizeStepIndices(secondary.stepIndices);
     const mergedSteps = [...new Set([...stepsA, ...stepsB])].sort((a, b) => a - b);
-    const winner = callRichnessScore(secondary) > callRichnessScore(preferred) ? secondary : preferred;
+    const winner = callRichnessScore(secondary, stepsB) > callRichnessScore(preferred, stepsA) ? secondary : preferred;
     const loser = winner === preferred ? secondary : preferred;
     return {
         ...winner,
@@ -979,16 +996,43 @@ export function mergeConversationCallsLossless(variants: ProjectionRecord[]): Pr
     const archiveByKey = new Map<string, ProjectionRecord>();
     const orderedResultKeys: Array<{ kind: 'settled'; exec: string; index: number } | { kind: 'provisional'; exec: string; index: number } | { kind: 'archive'; key: string }> = [];
 
-    for (const variant of variants) {
-        const calls = list(variant.calls ?? []).map(record);
+    const settled: { executionId: string; stepIndices: number[] }[] = [];
+    const batches = variants.map(variant => list(variant.calls ?? []).map(raw => {
+        const call = record(raw);
+        const executionId = typeof call.executionId === 'string' ? call.executionId : '';
+        const row = { call, executionId, stepIndices: normalizeStepIndices(call.stepIndices) };
+        if (executionId && row.stepIndices.length) { settled.push(row); }
+        return row;
+    }));
+    const slots = settledSlots(settled);
+    let cursor = 0;
+
+    // An oversized batch, a disabled engine or a 53-bit step id must not
+    // turn a long execution back into a quadratic scan. Index executions
+    // lazily, only when they receive a second row.
+    const fallback = new Map<string, Map<number, number>>();
+    function nextSlot(id: string, list: ProjectionRecord[], steps: number[]): number {
+        if (slots) { return slots[cursor++] - 1; }
+        if (!list.length) { return 0; }
+        let index = fallback.get(id);
+        if (!index) {
+            index = new Map();
+            for (const step of list[0].stepIndices as number[]) { index.set(step, 0); }
+            fallback.set(id, index);
+        }
+        let target = list.length;
+        for (const step of steps) { target = Math.min(target, index.get(step) ?? target); }
+        for (const step of steps) { index.set(step, target); }
+        return target;
+    }
+
+    for (const calls of batches) {
         const execCountsInThisVariant = new Map<string, number>();
         const execHasSettledInThisVariant = new Set<string>();
         const provisionalOrdByExec = new Map<string, number>();
         let noExecOrd = 0;
 
-        for (const call of calls) {
-            const exec = typeof call.executionId === 'string' ? call.executionId : '';
-            const steps = normalizeStepIndices(call.stepIndices);
+        for (const { call, executionId: exec, stepIndices: steps } of calls) {
             if (exec) {
                 execCountsInThisVariant.set(exec, (execCountsInThisVariant.get(exec) ?? 0) + 1);
                 if (steps.length > 0) { execHasSettledInThisVariant.add(exec); }
@@ -996,12 +1040,10 @@ export function mergeConversationCallsLossless(variants: ProjectionRecord[]): Pr
 
             if (exec && steps.length > 0) {
                 const listForExec = settledByExec.get(exec) ?? [];
-                const minStep = steps[0];
-                const matchIdx = listForExec.findIndex(existing => {
-                    const exSteps = normalizeStepIndices(existing.stepIndices);
-                    return exSteps[0] === minStep || exSteps.some(s => steps.includes(s));
-                });
-                if (matchIdx >= 0) {
+                // The native slot can point to the next free row. It never
+                // merges two historical rows when a new record bridges them.
+                const matchIdx = nextSlot(exec, listForExec, steps);
+                if (matchIdx < listForExec.length) {
                     listForExec[matchIdx] = mergeTwoCallRecords(listForExec[matchIdx], { ...call, stepIndices: steps });
                 } else {
                     const idx = listForExec.length;
@@ -1287,14 +1329,62 @@ export function computeCanonicalTotalsFromShards(shards: ProjectionRecord): Cano
     return totals;
 }
 
+// Same UTF-8 byte stream as canonical(rollback). Flush between complete
+// JSON tokens so even surrogate pairs spanning a buffer boundary are safe.
+function projectionDigest(rollback: ProjectionRecord): string {
+    const hash = createHash('sha256');
+    const tables = new Map<string, { value: object; bytes: string }>();
+    let chunk = '';
+    // Repeated schema fields dominate large ledgers. Keep only a bounded
+    // set of short JSON labels, local to this digest.
+    const labels = new Map<string, string>();
+    function write(value: unknown, field = ''): void {
+        if (!value || typeof value !== 'object') { chunk += JSON.stringify(value); }
+        else if (GM_TABLES.has(field)) {
+            let memo = tables.get(field);
+            if (memo?.value !== value) {
+                memo = { value, bytes: canonical(value) };
+                tables.set(field, memo);
+            }
+            chunk += memo.bytes;
+        } else if (Array.isArray(value)) {
+            chunk += '[';
+            for (let i = 0; i < value.length; ++i) {
+                if (i) { chunk += ','; }
+                write(value[i]);
+            }
+            chunk += ']';
+        } else {
+            chunk += '{';
+            let comma = '';
+            for (const key of Object.keys(value).sort()) {
+                let label = labels.get(key);
+                if (!label) {
+                    label = JSON.stringify(key) + ':';
+                    if (labels.size < 512 && key.length < 128) { labels.set(key, label); }
+                }
+                chunk += comma + label;
+                write((value as ProjectionRecord)[key], key);
+                comma = ',';
+            }
+            chunk += '}';
+        }
+        if (chunk.length >= 32768) { hash.update(chunk); chunk = ''; }
+    }
+    write(rollback);
+    return hash.update(chunk).digest('hex');
+}
+
 export function projectV1State(
     state: unknown,
     installationKey: Buffer,
+    mode?: 'readonly',
 ): V1Projection & { totals: CanonicalTelemetryTotals } {
     if (!Buffer.isBuffer(installationKey) || installationKey.length !== 32) {
         return projectionFailure();
     }
-    const raw = wire(state);
+    // A public mutable projection must expand repeated input references.
+    const raw = mode === 'readonly' ? stage(state) : wire(state);
     if (raw.version !== 1 || !object(raw.global) || !object(raw.workspaces)) {
         return projectionFailure();
     }
@@ -1307,6 +1397,9 @@ export function projectV1State(
         ? wire(raw.global.v2StorageMeta.sweptMementoScopes)
         : undefined;
 
+    // The input is detached and checked above. Keep the intermediate DTOs
+    // private until copyOwnedJson() validates the entire scrubbed tree, including
+    // depth and generated keys, once at its final rollback positions.
     const scrubbedGlobal = scrubGlobalState(raw.global, installationKey, mapOwner);
     const scrubbedWorkspaces: ProjectionRecord = {};
     for (const [rootKey, rawBucket] of Object.entries(raw.workspaces)) {
@@ -1339,17 +1432,17 @@ export function projectV1State(
             rollbackMeta.prunedWorkspaceTombstones = existingMeta.prunedWorkspaceTombstones;
         }
     }
-    const rollback: ProjectionRecord = wire({
+    const rollback = record(copyOwnedJson({
         version: 1,
         global: {
             ...scrubbedGlobal,
             ...(hasExplicitWorkspaceBindings ? { v2StorageMeta: rollbackMeta } : {}),
         },
         workspaces: scrubbedWorkspaces,
-    });
+    }));
 
     // Partition rollback into <= 1.5 MB control plane + telemetry-v2 shards
-    // wire() above has already validated and detached the full rollback
+    // copyOwnedJson() above has already validated and detached the full rollback
     // payload. Partition one private copy, including the bound workspaces.
     const control = structuredClone(rollback);
     const global = record(control.global);
@@ -1435,16 +1528,34 @@ export function projectV1State(
         const shard = conversations.get(id)!;
         shard.calls = mergeConversationCallsLossless(shard.variants);
         const payloads: ProjectionRecord[] = [...shard.calls];
-        const positions = new Map(payloads.map((item, idx) => [canonical(item), idx]));
+        // The short key is only a hint. Confirm every field for a unique
+        // candidate, and promote collisions to the original canonical map.
+        // This also bounds work for many provisional or undated calls.
+        const positions = new Map<string, number | Map<string, number>>();
+        const indexOf = (row: ProjectionRecord, initial?: number): number => {
+            const key = canonical([row.executionId, row.stepIndices, row.createdAt, row.inputTokens, row.outputTokens]);
+            let slot = positions.get(key);
+            if (slot === undefined) {
+                const idx = initial ?? payloads.push(row) - 1;
+                positions.set(key, idx);
+                return idx;
+            }
+            if (typeof slot === 'number') {
+                if (isDeepStrictEqual(payloads[slot], row)) {
+                    if (initial !== undefined) { positions.set(key, initial); }
+                    return initial ?? slot;
+                }
+                slot = new Map([[canonical(payloads[slot]), slot]]);
+                positions.set(key, slot);
+            }
+            const identity = canonical(row);
+            const idx = initial ?? slot.get(identity) ?? payloads.push(row) - 1;
+            slot.set(identity, idx);
+            return idx;
+        };
+        payloads.forEach(indexOf);
         for (const variant of shard.variants) {
-            variant.calls = list(variant.calls).map(item => {
-                const identity = canonical(item);
-                const idx = positions.get(identity);
-                if (idx !== undefined) { return idx; }
-                positions.set(identity, payloads.length);
-                payloads.push(record(item));
-                return payloads.length - 1;
-            });
+            variant.calls = list(variant.calls).map(value => indexOf(record(value)));
         }
         shards[conversationKey(id)] = {
             ...shard,
@@ -1508,7 +1619,7 @@ export function projectV1State(
         ...(hasExplicitWorkspaceBindings ? { workspaceBindingVersion: 1 } : {}),
         ...(tombstones !== undefined ? { prunedWorkspaceTombstones: tombstones } : {}),
         ...(existingSwept !== undefined ? { sweptMementoScopes: existingSwept } : {}),
-        projectionDigest: sha256Hex(canonical(rollback)),
+        projectionDigest: projectionDigest(rollback),
     };
 
     // Leave room for the generation and writer fence added at publication.
@@ -1529,6 +1640,7 @@ export function restoreV1Projection(
     control: ProjectionRecord,
     shards: ProjectionRecord,
     installationKey?: Buffer,
+    mode?: 'readonly',
 ): ProjectionRecord {
     const result = wire(control);
     const global = record(result.global);
@@ -1576,7 +1688,7 @@ export function restoreV1Projection(
                 if (v.cascadeId !== id) { return projectionFailure(); }
                 v.calls = list(v.calls).map(idx => {
                     const resolved = allPayloads[count(idx)];
-                    return resolved ? structuredClone(resolved) : projectionFailure();
+                    return resolved ?? projectionFailure();
                 });
                 return v;
             });
@@ -1588,7 +1700,7 @@ export function restoreV1Projection(
         list(refs).map(entry => {
             const [id, index] = list(entry);
             const variant = convVariantsById.get(identifier(id))?.[count(index)];
-            return variant ? structuredClone(variant) : projectionFailure();
+            return variant ?? projectionFailure();
         });
 
     const accounting = record(loadShard(logical('gm-accounting')));
@@ -1678,20 +1790,24 @@ export function restoreV1Projection(
 
     Object.assign(global, accounting, activity, daily, quotaRestored);
     transformControlAccountFields(global, resolveOwner);
-    return wire(result);
+    // loadShard already detached the input. Expand references once, here,
+    // after all indexing, ownership restoration and validation has finished.
+    return mode === 'readonly' ? record(copyOwnedJson(result)) : wire(result);
 }
 
 export function projectWorkspaceState(
     input: JsonMap,
     installationKey: Buffer,
+    mode?: 'readonly',
 ): V1Projection & { totals: CanonicalTelemetryTotals } {
-    return projectV1State(input, installationKey);
+    return projectV1State(input, installationKey, mode);
 }
 
 export function restoreWorkspaceState(
     control: JsonMap,
     shards: JsonMap,
     installationKey?: Buffer,
+    mode?: 'readonly',
 ): JsonMap {
-    return restoreV1Projection(control, shards, installationKey);
+    return restoreV1Projection(control, shards, installationKey, mode);
 }
