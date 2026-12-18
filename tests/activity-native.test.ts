@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as native from '../src/core/native-monitor';
-import { ActivityTracker } from '../src/activity-tracker';
+import { projectStepEvent } from '../src/activity/helpers';
+import { projectV1State, restoreV1Projection } from '../src/core/v2-state-projection';
+import { ActivityTracker, type ActivityTrackerState, type StepEvent } from '../src/activity-tracker';
 import { CascadeStatus, MAX_TRAJECTORY_STEPS, StepType } from '../src/constants';
 import { buildSummaryFromConversations, parseGMEntry } from '../src/gm-tracker';
 import { rpcCall } from '../src/rpc-client';
@@ -55,6 +57,45 @@ describe('Activity timeline replay', () => {
         const state = batch.serialize(key);
         expect(state).toEqual(scalar.serialize(key));
         expect(ActivityTracker.restore(state).getSummary().recentSteps).toHaveLength(30);
+    });
+
+    it('round-trips tracker errors in live and archived v1 timelines without inventing a fingerprint', async () => {
+        const tracker = new ActivityTracker();
+        await tracker.processTrajectories(ls, [trajectory(0)]);
+        rpc.mockResolvedValueOnce({ steps: [
+            step(1), { type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', metadata: { createdAt: time(2) } },
+        ] });
+        await tracker.processTrajectories(ls, [trajectory(2)]);
+        const summary = tracker.getSummary();
+        const error = summary.recentSteps.find(event => event.category === 'system')!;
+        expect(error).toMatchObject({ source: 'step', detail: 'error', stepIndex: 1 });
+        expect(error.stepFingerprint).toBeUndefined();
+        const key = Buffer.alloc(32, 7);
+        const live = tracker.serialize(key);
+        expect(live.summary.recentSteps).toContainEqual(expect.objectContaining(error));
+        const archived = tracker.archiveAndReset()!;
+        const legacy = { ...tracker.serialize(), summary, archives: [archived] };
+        const projection = projectV1State({ version: 1, global: { activityTrackerState: legacy }, workspaces: {} }, key);
+        const restored = restoreV1Projection(projection.control, projection.shards, key);
+        const state = (restored.global as { activityTrackerState: ActivityTrackerState }).activityTrackerState;
+        const matches = expect.objectContaining({ ...error, activityId: expect.stringMatching(/^v2:[a-f0-9]{64}$/) });
+        expect(state.archives?.[0].summary.recentSteps).toContainEqual(matches);
+        expect(state.archives?.[0].recentSteps).toContainEqual(matches);
+        expect(state.summary.recentSteps).toEqual(live.summary.recentSteps);
+        ActivityTracker.verifyV1TimelineReplay(summary.recentSteps, state.summary.recentSteps);
+        expect(ActivityTracker.restore(state).serialize(key).summary.recentSteps).toEqual(live.summary.recentSteps);
+    });
+
+    it('rejects unrecognized or malformed errors and missing ordinary step fingerprints', () => {
+        const error: StepEvent = { source: 'step', modelBasis: 'step', cascadeId: 'fixture', stepIndex: 1,
+            timestamp: time(2), category: 'system', icon: '❌', model: 'unknown', durationMs: 0, detail: 'error' };
+        for (const patch of [
+            { detail: 'arbitrary' }, { category: 'tool', icon: '📄' }, { icon: '📢' }, { stepFingerprint: 'invalid' },
+            { stepFingerprint: '' }, { stepIndex: undefined }, { stepIndex: -1 }, { cascadeId: undefined },
+            { timestamp: '' }, { userInput: 'unexpected' }, { toolName: 'unexpected' }, { durationMs: 1 }, { modelBasis: 'generator' },
+        ] satisfies Partial<StepEvent>[]) {
+            expect(() => projectStepEvent({ ...error, ...patch })).toThrow('Unverifiable v1 projection');
+        }
     });
 
     it('preserves the scalar ordering of invalid dates and rows without a fingerprint', async () => {

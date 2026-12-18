@@ -351,10 +351,22 @@ export function projectStepEvent(event: StepEvent, key?: Buffer): StepEvent {
         }
     }
     const native = validatedNativeFingerprint(event);
-    if (event.source === 'step' && !native) { return projectionFailure(); }
+    if (event.source === 'step' && !native) {
+        // The tracker emits a fixed error marker without a native fingerprint,
+        // including in v1 archives. Restore only its constant replay identity.
+        const error = STEP_CATEGORIES.CORTEX_STEP_TYPE_ERROR_MESSAGE;
+        if (event.stepFingerprint !== undefined || event.category !== error.category || event.icon !== error.icon
+            || event.detail !== error.label || event.toolName !== undefined || event.durationMs !== 0 || event.modelBasis !== 'step'
+            || !event.timestamp || !event.cascadeId || event.stepIndex === undefined
+            || !Number.isSafeInteger(event.stepIndex) || event.stepIndex < 0) { return projectionFailure(); }
+        safe.detail = error.label;
+    }
     if (native) { safe.stepFingerprint = native; }
-    if ((!event.source || event.source === 'estimated' || event.stepIndex === undefined && !native)
-        && buildLegacyStepEventIdentity(event) !== buildLegacyStepEventIdentity(safe as unknown as StepEvent)) { return projectionFailure(); }
+    const legacy = !event.source || event.source === 'estimated'
+        || (!native && (event.source === 'step' || event.stepIndex === undefined));
+    if (legacy && buildLegacyStepEventIdentity(event) !== buildLegacyStepEventIdentity(safe as unknown as StepEvent)) {
+        return projectionFailure();
+    }
     const result = Object.assign(safe, activityIdentity(raw, safe, key));
     for (const [name, value] of Object.entries(raw)) {
         if ((typeof value === 'number' || typeof value === 'boolean') && result[name] !== value) { return projectionFailure(); }
