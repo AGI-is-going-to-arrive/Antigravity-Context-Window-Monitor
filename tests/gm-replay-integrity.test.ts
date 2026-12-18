@@ -21,11 +21,14 @@ function hydrate(tracker: GMTracker, calls: GMCallEntry[]) {
     });
 }
 
-describe.each(['', 'turn'])('step-less ledger replay (executionId "%s")', executionId => {
-    const row = (createdAt: string) => makeGMCall({ executionId, stepIndices: [], createdAt });
+describe('step-less ledger replay', () => {
+    const rowFor = (executionId: string) => (createdAt: string) => makeGMCall({ executionId, stepIndices: [], createdAt });
     const other = () => makeGMCall({ executionId: 'other', createdAt: iso(3) });
 
-    it.each([false, true])('repairs the prefix without swallowing a retryable call (restore %s)', restore => {
+    it.each([
+        ['', false], ['', true], ['turn', false], ['turn', true],
+    ] as const)('repairs the prefix without swallowing a retryable call (execution "%s", restore %s)', (executionId, restore) => {
+        const row = rowFor(executionId);
         let tracker = new GMTracker();
         const ledger = new DailyLedger();
         const record = (entries: LedgerCallEntry[]) => {
@@ -59,7 +62,8 @@ describe.each(['', 'turn'])('step-less ledger replay (executionId "%s")', execut
         expect(tracker.getNewCallsSinceLastRecord().entries).toEqual([]);
     });
 
-    it('repairs an out-of-order slot during cursor advancement', () => {
+    it.each(['', 'turn'])('repairs an out-of-order slot during cursor advancement (execution "%s")', executionId => {
+        const row = rowFor(executionId);
         const tracker = new GMTracker();
         hydrate(tracker, [other(), row('invalid')]);
         const entries = tracker.getNewCallsSinceLastRecord().entries;
@@ -70,7 +74,8 @@ describe.each(['', 'turn'])('step-less ledger replay (executionId "%s")', execut
         expect(tracker.getNewCallsSinceLastRecord().entries.map(e => e.callIndex)).toEqual([2]);
     });
 
-    it('repairs a returned slot after a rewind to zero', () => {
+    it.each(['', 'turn'])('repairs a returned slot after a rewind to zero (execution "%s")', executionId => {
+        const row = rowFor(executionId);
         const tracker = new GMTracker();
         hydrate(tracker, [row('')]);
         tracker.markLedgerEntriesRecorded(tracker.getNewCallsSinceLastRecord().entries);
@@ -80,7 +85,8 @@ describe.each(['', 'turn'])('step-less ledger replay (executionId "%s")', execut
         expect(tracker.getNewCallsSinceLastRecord().entries.map(e => e.callIndex)).toEqual([1]);
     });
 
-    it('repairs sparse acknowledgements before checking earlier retryable slots', () => {
+    it.each(['', 'turn'])('repairs sparse acknowledgements before checking earlier retryable slots (execution "%s")', executionId => {
+        const row = rowFor(executionId);
         const tracker = new GMTracker();
         hydrate(tracker, [row(iso(1)), row('')]);
         tracker.markLedgerEntriesRecorded(tracker.getNewCallsSinceLastRecord().entries, ['retryable', 'added']);
@@ -91,7 +97,8 @@ describe.each(['', 'turn'])('step-less ledger replay (executionId "%s")', execut
         expect(restored.getNewCallsSinceLastRecord().entries.map(e => e.callIndex)).toEqual([0, 2]);
     });
 
-    it('keeps a second undated slot until that slot is repaired too', () => {
+    it.each(['', 'turn'])('keeps a second undated slot until that slot is repaired too (execution "%s")', executionId => {
+        const row = rowFor(executionId);
         const tracker = new GMTracker();
         hydrate(tracker, [row(''), row('')]);
         tracker.markLedgerEntriesRecorded(tracker.getNewCallsSinceLastRecord().entries);
