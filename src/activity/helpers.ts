@@ -302,13 +302,20 @@ export function normalizeStepsByModelRecord(stepsByModel: Record<string, number>
     return normalized;
 }
 
+/** Host step timestamps are full ISO-8601 instants (nanosecond precision allowed). */
+const NATIVE_STEP_TIMESTAMP_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/;
+
+/** System-category steps that the tracker legitimately pushes onto the timeline. */
+const NATIVE_SYSTEM_STEP_TYPES = new Set(['CORTEX_STEP_TYPE_NOTIFY_USER', 'CORTEX_STEP_TYPE_ERROR_MESSAGE']);
+
+/** Validate an event against the deterministic native step identity. */
 export function validatedNativeFingerprint(event: StepEvent): string | undefined {
     if (!event.stepFingerprint) { return undefined; }
     if (event.source !== 'step') { return undefined; }
     const id = identifier(event.cascadeId);
-    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(event.timestamp) || !Number.isFinite(Date.parse(event.timestamp))) { return projectionFailure(); }
+    if (!NATIVE_STEP_TIMESTAMP_RE.test(event.timestamp) || !Number.isFinite(Date.parse(event.timestamp))) { return projectionFailure(); }
     const matches = Object.entries(STEP_CATEGORIES).some(([type, classification]) =>
-        (classification.category !== 'system' || type === 'CORTEX_STEP_TYPE_NOTIFY_USER') && classification.icon === event.icon
+        (classification.category !== 'system' || NATIVE_SYSTEM_STEP_TYPES.has(type)) && classification.icon === event.icon
         && (type === 'CORTEX_STEP_TYPE_NOTIFY_USER' ? 'reasoning' : classification.category) === event.category
         && buildRawStepFingerprint({ type, metadata: { createdAt: event.timestamp } }, id) === event.stepFingerprint
     );
@@ -316,10 +323,38 @@ export function validatedNativeFingerprint(event: StepEvent): string | undefined
     return event.stepFingerprint;
 }
 
+/**
+ * ERROR_MESSAGE timeline events written by <=1.18.x and 2.0.0/2.0.1 carry
+ * source:'step' but no stepFingerprint (the producer never attached one).
+ * Their icon/category/detail shape is unique to CORTEX_STEP_TYPE_ERROR_MESSAGE,
+ * so the deterministic native fingerprint can be rebuilt from the persisted
+ * fields instead of rejecting the whole saved state ("Unverifiable v1
+ * projection", issue #100). Events that already carry a fingerprint, or do not
+ * match this exact legacy shape, are returned unchanged and stay subject to
+ * the strict native-identity validation below.
+ */
+function rebuildLegacyErrorFingerprint(event: StepEvent): StepEvent {
+    const errorCls = STEP_CATEGORIES['CORTEX_STEP_TYPE_ERROR_MESSAGE'];
+    if (event.source !== 'step' || event.stepFingerprint
+        || event.category !== errorCls.category || event.icon !== errorCls.icon || event.detail !== 'error'
+        || !identifier(event.cascadeId)
+        || !NATIVE_STEP_TIMESTAMP_RE.test(event.timestamp) || !Number.isFinite(Date.parse(event.timestamp))) {
+        return event;
+    }
+    return {
+        ...event,
+        stepFingerprint: buildRawStepFingerprint(
+            { type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', metadata: { createdAt: event.timestamp } },
+            event.cascadeId,
+        ),
+    };
+}
+
 const stepNumbers = 'durationMs estimatedCount stepIndex gmInputTokens gmOutputTokens gmThinkingTokens thinkingTokens gmResponseTokens gmCacheReadTokens gmCacheCreationTokens gmCredits gmTTFT gmStreamingDuration gmRetries gmLatestStableMessageIndex gmStartStepIndex gmContextTokensUsed'.split(' ');
 const stepStrings = 'timestamp icon category model cascadeId source modelBasis toolName gmModel gmModelAccuracy gmPromptSource gmExecutionId errorCode'.split(' ');
 
 export function projectStepEvent(event: StepEvent, key?: Buffer): StepEvent {
+    event = rebuildLegacyErrorFingerprint(event);
     const raw = event as unknown as ProjectionRecord;
     const safe: ProjectionRecord = { detail: '' };
     for (const name of stepNumbers) {

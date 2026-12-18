@@ -4905,13 +4905,23 @@ export function activate(context: vscode.ExtensionContext): void {
         maxRecentSteps: sharedAppSettings.activityMaxRecentSteps,
         maxArchives: sharedAppSettings.activityMaxArchives,
     };
-    const savedActivity = durableGlobalState.get<ActivityTrackerState | undefined>('activityTrackerState', undefined);
-    activityTracker = savedActivity ? ActivityTracker.restore(savedActivity, activityCfg) : new ActivityTracker(activityCfg);
+    let savedActivity = durableGlobalState.get<ActivityTrackerState | undefined>('activityTrackerState', undefined);
+    activityTracker = new ActivityTracker(activityCfg);
     if (savedActivity) {
-        const normalizedActivityState = activityTracker.serialize();
-        if (JSON.stringify(savedActivity) !== JSON.stringify(normalizedActivityState)) {
-            durableGlobalState.update('activityTrackerState', normalizedActivityState);
-            log('Activity tracker state normalized during startup repair');
+        try {
+            const restoredActivity = ActivityTracker.restore(savedActivity, activityCfg);
+            const normalizedActivityState = restoredActivity.serialize();
+            activityTracker = restoredActivity;
+            if (JSON.stringify(savedActivity) !== JSON.stringify(normalizedActivityState)) {
+                durableGlobalState.update('activityTrackerState', normalizedActivityState);
+                log('Activity tracker state normalized during startup repair');
+            }
+        } catch (activityErr) {
+            // A rejected timeline must never abort activation: the commands below
+            // would stay unregistered ("command ... not found", issue #100). Keep
+            // the fresh tracker and let the GM-summary bootstrap rebuild history.
+            savedActivity = undefined;
+            log(`Activity tracker state rejected during startup verification (${activityErr instanceof Error ? activityErr.name : 'Error'}); timeline will be rebuilt from GM summary`);
         }
     }
     const savedGM = durableGlobalState.get<GMTrackerState | undefined>('gmTrackerState', undefined);
@@ -5118,8 +5128,14 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!savedActivity && lastGMSummary && lastGMSummary.conversations.length > 0) {
         const bootstrapped = activityTracker.injectGMData(lastGMSummary);
         if (bootstrapped) {
-            durableGlobalState.update('activityTrackerState', activityTracker.serialize());
-            log(`Timeline bootstrapped from file-backed GM summary (${lastGMSummary.conversations.length} convs, ${lastGMSummary.totalCalls} calls)`);
+            try {
+                durableGlobalState.update('activityTrackerState', activityTracker.serialize());
+                log(`Timeline bootstrapped from file-backed GM summary (${lastGMSummary.conversations.length} convs, ${lastGMSummary.totalCalls} calls)`);
+            } catch (bootstrapErr) {
+                // Keep the in-memory timeline usable; persistence retries on the
+                // next poll. Activation must still reach command registration.
+                log(`Timeline bootstrap persistence deferred (${bootstrapErr instanceof Error ? bootstrapErr.name : 'Error'})`);
+            }
         }
     }
 

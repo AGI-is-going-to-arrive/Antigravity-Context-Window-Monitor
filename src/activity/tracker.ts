@@ -477,7 +477,10 @@ export class ActivityTracker {
                 s.totalSteps++; s.errors++; touchFirstSeen(s);
             }
             if (emitEvent) {
-                this._pushEvent({ timestamp, icon: cls.icon, category: 'system', model: model || 'unknown', detail: 'error', durationMs: 0, stepIndex, cascadeId, source: 'step', modelBasis: 'step' });
+                // Carry the deterministic native fingerprint like every other
+                // source:'step' event; without it serialize() rejects the whole
+                // timeline as an unverifiable projection (issue #100).
+                this._pushEvent({ timestamp, icon: cls.icon, category: 'system', model: model || 'unknown', detail: 'error', durationMs: 0, stepIndex, cascadeId, source: 'step', modelBasis: 'step', stepFingerprint: buildRawStepFingerprint(step, cascadeId) });
             }
             return;
         }
@@ -723,6 +726,11 @@ export class ActivityTracker {
                 this._clearPendingPlannerStep(cascadeId, stepIndex);
                 continue;
             }
+
+            // ERROR_MESSAGE events are owned by the dedicated _processStep emitter
+            // (they carry a native fingerprint). _buildStepTimelineEvent skips
+            // system steps, so the tail refresh must not retract them here.
+            if ((step.type as string) === 'CORTEX_STEP_TYPE_ERROR_MESSAGE') { continue; }
 
             if (this._removeStepTimelineEvent(cascadeId, stepIndex, step)) {
                 changed = true;
