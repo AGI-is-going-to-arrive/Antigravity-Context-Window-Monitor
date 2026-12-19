@@ -13,10 +13,10 @@
 //     outputTokens > responseTokens > 0) is handled via effectiveThinkingTokens and
 //     visibleResponseTokens.
 
-import type { GMCallEntry, GMModelStats, GMSummary } from './gm/types';
+import { extractValidStepAnchor, type GMCallEntry, type GMModelStats, type GMSummary } from './gm/types';
 import { getContextLimit, getModelSpecs, normalizeModelDisplayName, resolveModelId } from './models';
 import {
-    costFromTokens,
+    measuredCallCost,
     createBatchPricingLookup,
     findPricingWithCustom,
     getOrchestratorPricingMode,
@@ -1166,12 +1166,12 @@ function projectCall(
     const cascadeId = cascadeIdOverride ?? call.cascadeId ?? '';
     const model = resolveModelLabel(call);
     const createdAt = call.createdAt || '';
-    const validSteps = Array.isArray(call.stepIndices)
+    const validSteps = !call.executionId && Array.isArray(call.stepIndices)
         ? call.stepIndices.filter(n => Number.isSafeInteger(n) && n >= 0)
-        : [];
-    const stepAnchor = validSteps.length > 0 ? Math.min(...validSteps) : null;
+        : undefined;
+    const stepAnchor = call.executionId ? extractValidStepAnchor(call.stepIndices) : null;
     const callId = call.executionId
-        || (validSteps.length > 0
+        || (validSteps?.length
             ? `${cascadeId || 'call'}:${validSteps.join(',')}`
             : `${cascadeId || 'call'}:${createdAt || model || 'unknown'}`);
     const uniqueCallKey = call.executionId
@@ -2550,11 +2550,14 @@ function classifyCall<T extends TelemetryCallInput>(
     } else {
         const pricing = lookup(call);
         if (pricing) {
-            estimatedCostUsd = costFromTokens({
+            estimatedCostUsd = measuredCallCost({
                 inputTokens: point.inputTokens,
                 outputTokens: point.outputTokens,
                 thinkingTokens: point.thinkingTokens,
                 cacheReadTokens: point.cacheReadTokens,
+                cacheCreationTokens: point.cacheCreationTokens,
+                cacheCreation5mTokens: call.cacheCreation5mTokens,
+                cacheCreation1hTokens: call.cacheCreation1hTokens,
             }, pricing);
         }
     }

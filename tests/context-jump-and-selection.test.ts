@@ -1,4 +1,5 @@
 // Consolidated Domain Suite: Context Jump Regressions & Extension Selection
+import { makeGeminiProUsage } from './helpers/host-sync';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -17,7 +18,7 @@ import { CascadeStatus } from '../src/constants';
 import { buildConversationOptions, type ConversationTrajectoryLike, isSubagentTrajectory, resolveTargetConversation } from '../src/conversation-selector';
 import type { LSInfo } from '../src/discovery';
 import { buildSummaryFromConversations } from '../src/gm/summary';
-import { makeGMCall } from './helpers/factories';
+import { makeGMCall, makePanelUser } from './helpers/factories';
 import type { FullUserStatus, ModelConfig } from '../src/models';
 import { rpcCall } from '../src/rpc-client';
 import {
@@ -79,44 +80,15 @@ describe('[context-jump-regression]', () => {
     function makeUserStatus(): FullUserStatus {
         return {
             configs: makeConfigs(),
-            userInfo: {
-                name: 'Dev User',
-                email: 'dev@example.com',
-                planName: 'Google AI Pro',
-                teamsTier: '',
-                userTierId: 'tier-pro',
-                userTierName: 'Pro',
-                defaultModelLabel: 'Gemini 3.1 Pro (High)',
+            userInfo: makePanelUser({
+                name: 'Dev User', email: 'dev@example.com', planName: 'Google AI Pro',
+                userTierId: 'tier-pro', userTierName: 'Pro', defaultModelLabel: 'Gemini 3.1 Pro (High)',
                 planLimits: {
-                    maxNumChatInputTokens: 0,
-                    maxNumPremiumChatMessages: 0,
-                    maxCustomChatInstructionCharacters: 0,
-                    maxNumPinnedContextItems: 0,
-                    maxLocalIndexSize: 0,
-                    monthlyFlexCreditPurchaseAmount: 0,
+                    maxNumChatInputTokens: 0, maxNumPremiumChatMessages: 0, maxCustomChatInstructionCharacters: 0,
+                    maxNumPinnedContextItems: 0, maxLocalIndexSize: 0, monthlyFlexCreditPurchaseAmount: 0,
                 },
-                teamConfig: {
-                    allowMcpServers: true,
-                    allowAutoRunCommands: true,
-                    allowBrowserExperimentalFeatures: false,
-                },
-                availableCredits: [],
                 canBuyMoreCredits: true,
-                browserEnabled: true,
-                cascadeWebSearchEnabled: true,
-                knowledgeBaseEnabled: true,
-                canGenerateCommitMessages: true,
-                cascadeCanAutoRunCommands: true,
-                canAllowCascadeInBackground: true,
-                hasAutocompleteFastMode: true,
-                allowStickyPremiumModels: true,
-                allowPremiumCommandModels: true,
-                hasTabToJump: true,
-                canCustomizeAppIcon: true,
-                userTierDescription: '',
-                upgradeSubscriptionText: '',
-                modelSortOrder: [],
-            },
+            }),
         };
     }
 
@@ -154,47 +126,20 @@ describe('[context-jump-regression]', () => {
     ): ContextUsage {
         const contextUsed = Math.round((pct / 100) * contextLimit);
         const hasMeasured = pct > 0 && traj.stepCount > 0;
-        return {
+        return makeGeminiProUsage(traj, {
             tokenUsageSource: hasMeasured ? 'planner' : 'estimated',
-            cascadeId: traj.cascadeId,
-            title: traj.summary,
-            model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
-            modelDisplayName: 'Gemini 3.1 Pro (High)',
             contextUsed,
             totalOutputTokens: hasMeasured ? 1_200 : 0,
             totalToolCallOutputTokens: 0,
             contextLimit,
             usagePercent: pct,
-            stepCount: traj.stepCount,
-            lastModifiedTime: traj.lastModifiedTime,
-            status: traj.status,
             isEstimated: !hasMeasured,
-            lastModelUsage: hasMeasured
-                ? {
-                    model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
-                    inputTokens: Math.max(0, contextUsed - 1_200),
-                    outputTokens: 1_200,
-                    responseOutputTokens: 800,
-                    cacheReadTokens: 0,
-                }
-                : null,
-            estimatedDeltaSinceCheckpoint: 0,
-            imageGenStepCount: 0,
-            imageGenerationModels: [],
-            imageGenerationIncomplete: false,
-            imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            checkpointModel: '',
-            createdTime: traj.createdTime,
-            lastUserInputTime: traj.lastUserInputTime,
-            lastUserInputStepIndex: traj.lastUserInputStepIndex,
-            repositoryName: traj.repositoryName,
-            gitOriginUrl: traj.gitOriginUrl,
-            branchName: traj.branchName,
-            gitRootUri: traj.gitRootUri,
-        };
+            lastModelUsage: hasMeasured ? {
+                model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
+                inputTokens: Math.max(0, contextUsed - 1_200),
+                outputTokens: 1_200, responseOutputTokens: 800, cacheReadTokens: 0,
+            } : null,
+        });
     }
 
 

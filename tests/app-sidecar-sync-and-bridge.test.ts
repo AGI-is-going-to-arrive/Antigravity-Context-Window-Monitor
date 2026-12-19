@@ -30,7 +30,7 @@ import { extractOverviewTelemetry } from '../src/monitor-overview';
 import { toLocalDateKey } from '../src/daily-archival';
 import { type GMSummary } from '../src/gm-tracker';
 import { getScript } from '../src/webview-script';
-import { createFastDurableState } from './helpers/factories';
+import { createFastDurableState, makePanelUser } from './helpers/factories';
 
 describe('[app-sidecar-sync-and-bridge]', () => {
     const fixtureSession = { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'fixture-window' };
@@ -1959,44 +1959,15 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                     fetchFullUserStatus: async () => ({
                         ok: true,
                         configs: [m470Config],
-                        userInfo: {
-                            name: 'Test User',
-                            email: 'nb3@example.com',
-                            planName: 'Google AI Pro',
-                            teamsTier: '',
-                            userTierName: 'Pro',
-                            userTierId: 'pro',
-                            defaultModelLabel: 'Nano Banana 3',
+                        userInfo: makePanelUser({
+                            name: 'Test User', email: 'nb3@example.com', planName: 'Google AI Pro',
+                            userTierName: 'Pro', userTierId: 'pro', defaultModelLabel: 'Nano Banana 3',
                             planLimits: {
-                                maxNumChatInputTokens: null,
-                                maxNumPremiumChatMessages: null,
-                                maxCustomChatInstructionCharacters: null,
-                                maxNumPinnedContextItems: null,
-                                maxLocalIndexSize: null,
-                                monthlyFlexCreditPurchaseAmount: null,
+                                maxNumChatInputTokens: null, maxNumPremiumChatMessages: null, maxCustomChatInstructionCharacters: null,
+                                maxNumPinnedContextItems: null, maxLocalIndexSize: null, monthlyFlexCreditPurchaseAmount: null,
                             },
-                            teamConfig: {
-                                allowMcpServers: true,
-                                allowAutoRunCommands: true,
-                                allowBrowserExperimentalFeatures: true,
-                            },
-                            availableCredits: [],
-                            canBuyMoreCredits: false,
-                            browserEnabled: true,
-                            cascadeWebSearchEnabled: true,
-                            knowledgeBaseEnabled: true,
-                            canGenerateCommitMessages: true,
-                            cascadeCanAutoRunCommands: true,
-                            canAllowCascadeInBackground: true,
-                            hasAutocompleteFastMode: true,
-                            allowStickyPremiumModels: true,
-                            allowPremiumCommandModels: true,
-                            hasTabToJump: true,
-                            canCustomizeAppIcon: true,
-                            userTierDescription: '',
-                            upgradeSubscriptionText: '',
-                            modelSortOrder: [],
-                        },
+                            teamConfig: { allowMcpServers: true, allowAutoRunCommands: true, allowBrowserExperimentalFeatures: true },
+                        }),
                     }),
                     // Real Antigravity LS 1.22.9 GetAvailableModels payload uses a map `models` and omits supportsThinking on Nano Banana 3
                     fetchAvailableModels: async () => ({

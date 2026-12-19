@@ -41,6 +41,7 @@ import {
     activate,
     deactivate,
     getIdeQuotaCapEstimator,
+    getLegacyMigrationPromise,
     getIdeQuotaCapSummary,
     getSharedAppSettings,
     setIdeAgyUsageRunnerForTesting,
@@ -271,7 +272,6 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
     const tmpDirs: string[] = [];
     const activeRuntimes: SidecarRuntimeProvider[] = [];
     const servers: StandaloneServerHandle[] = [];
-    const origStateEnv = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
     const originalWorkspaceFolders = vscode.workspace.workspaceFolders;
 
     async function pairPanel(runtime: SidecarRuntimeProvider) {
@@ -310,11 +310,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         }
         delete (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders;
         (vscode.workspace as unknown as Record<string, unknown>).workspaceFolders = originalWorkspaceFolders;
-        if (origStateEnv === undefined) {
-            delete process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
-        } else {
-            process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = origStateEnv;
-        }
+        vi.unstubAllEnvs();
         vi.restoreAllMocks();
         while (tmpDirs.length > 0) {
             fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
@@ -519,6 +515,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
             }) as AgyExecFileLike,
         });
 
+        const launches = vi.spyOn(agyRunner, 'run');
         const runtime = createSidecarRuntimeProvider({
             statePath,
             autoStart: false,
@@ -553,7 +550,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         // 1. LS quota summary missing -> triggers 1 async auto_fallback CLI call (real email-less JSON)
         //    Surfaces read-only display fallback quotaSummary while keeping accountVerified === false!
         await runtime.pollNow(true);
-        await new Promise(r => setTimeout(r, 20));
+        expect(launches).toHaveBeenCalledOnce();
+        await launches.mock.results[0].value;
         expect(cliCalls).toBe(1);
         expect(runtime.getState().agyUsageCliStatus?.accountVerified).toBe(false);
         expect(runtime.getState().quotaSummary?.groups[0]?.weekly?.remainingFraction).toBeCloseTo(0.92, 5);
@@ -572,7 +570,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         // 2. Subsequent poll 60s later (still < 5m auto cooldown) -> zero extra CLI spawns
         clockMs += 60_000;
         await runtime.pollNow(true);
-        await new Promise(r => setTimeout(r, 20));
+        expect(launches).toHaveBeenCalledOnce();
         expect(cliCalls).toBe(1);
 
         // 3. Manual calibrateAgyUsage action (real email-less JSON) -> updates display fallback & enforces 10s cooldown
@@ -665,7 +663,12 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         const tmp = makeTempDir();
         tmpDirs.push(tmp);
         const statePath = path.join(tmp, 'shared-state-v1184.json');
-        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = statePath;
+        // Activation must exercise migration and discovery only inside this synthetic profile.
+        for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME',
+            'ANTIGRAVITY_BRAIN_DIR', 'ANTIGRAVITY_CLI_DATA_DIR']) {
+            vi.stubEnv(key, tmp);
+        }
+        vi.stubEnv('ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH', statePath);
 
         // 1. Seed calibrated mid-cycle attach in shared state-v1.json via App Sidecar first
         let clockMs = Date.parse('2026-12-04T03:00:00Z');
@@ -712,7 +715,7 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         ];
         appQuota = makeQuotaSummary({ gemini5h: 0.86, gemini7d: 0.92 });
         await appRuntime.pollNow(true);
-        await appRuntime.getDurableState().flush();
+        expect((await appRuntime.getDurableState().flush()).committed).toBe(true);
 
         const expectedSeedCapUsd = appRuntime.getState().quotaCapSummary!.pools.gemini.fiveHour.projection.impliedCapUsd!;
         expect(expectedSeedCapUsd).toBeGreaterThan(0);
@@ -814,6 +817,8 @@ describe('[v1.18.4] Stage-2B Runtime Quota-Cap & agy usage Integration', () => {
         // IDE observations must follow the same cycle and clock advances as the App.
         vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
         activate(fakeCtx);
+        // Finish the asynchronous first-run write before exercising user-initiated writes.
+        await getLegacyMigrationPromise();
         await vi.waitFor(() => expect(trackerModule.getContextUsage).toHaveBeenCalled(), { timeout: 5000 });
 
         // Verify IDE restored App Sidecar's calibrated cycle from shared state-v1.json!

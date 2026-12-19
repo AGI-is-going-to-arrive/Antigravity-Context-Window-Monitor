@@ -22,7 +22,7 @@ import type {
 } from './types';
 import {
     addCacheWriteTotals, cacheWriteTotals, type CacheWriteTotals, cloneConversationData,
-    cloneReadOnlyConversationData, cloneTokenBreakdownGroups, slimSummaryForPersistence,
+    cloneReadOnlyConversationData, extractValidStepAnchor, slimSummaryForPersistence,
 } from './types';
 import { isHashedAccountId, scrubErrorState } from '../core/v2-state-projection';
 import {
@@ -38,7 +38,10 @@ import {
     deduplicateApiErrorText,
     extractCheckpointsFromTrajectorySteps,
 } from './parser';
-import { buildSummaryFromConversations, normalizeGMSummary, sameGMSummaryContent, parseErrorCode, normalizeErrorMessage, MAX_RECENT_ERRORS } from './summary';
+import {
+    buildSummaryFromConversations, copySummary, normalizeGMSummary, sameGMSummaryContent,
+    summaryDisplayNames, parseErrorCode, normalizeErrorMessage, MAX_RECENT_ERRORS,
+} from './summary';
 import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from '../telemetry-metrics';
 import {
     LATE_CROSS_MIDNIGHT_WINDOW_MS,
@@ -75,16 +78,10 @@ function isUsableArchiveCutoff(cutoff: string, nowMs = Date.now()): boolean {
         && cutoffMs <= nowMs + ARCHIVE_CUTOFF_FUTURE_TOLERANCE_MS;
 }
 
-/** Extract the minimum valid non-negative integer step index as a streaming-stable call anchor. */
-export function extractValidStepAnchor(stepIndices: readonly number[] | undefined | null): number | null {
-    if (!Array.isArray(stepIndices) || stepIndices.length === 0) { return null; }
-    let anchor = Infinity;
-    for (const s of stepIndices) {
-        if (Number.isSafeInteger(s) && s >= 0 && s < anchor) {
-            anchor = s;
-        }
-    }
-    return Number.isFinite(anchor) ? anchor : null;
+export { extractValidStepAnchor } from './types';
+
+function stepFingerprintPrefix(executionId: string): string {
+    return `exec:${executionId}|step:`;
 }
 
 /**
@@ -99,7 +96,7 @@ export function computeGMCallFingerprint(call: GMCallEntry): string {
     if (call.executionId) {
         const anchorStep = extractValidStepAnchor(call.stepIndices);
         if (anchorStep !== null) {
-            return `exec:${call.executionId}|step:${anchorStep}`;
+            return stepFingerprintPrefix(call.executionId) + anchorStep;
         }
         return [
             `exec:${call.executionId}`,
@@ -285,6 +282,20 @@ export function computeSuffixMinValidTimestamps(calls: readonly Pick<GMCallEntry
     return suffixMin;
 }
 
+// For a single day boundary, the last earlier timestamp is enough to
+// exclude undated rows that precede it. Check before archive filtering:
+// even an archived call bounds the date of an earlier undated call.
+function callsSinceMidnight(calls: GMCallEntry[], midnight: number): GMCallEntry[] {
+    if (midnight > 0) {
+        for (let i = calls.length - 1; i >= 0; i--) {
+            if (callTimestamp(calls[i]) < midnight) {
+                return calls.filter((call, index) => index > i || callTimestamp(call) >= midnight);
+            }
+        }
+    }
+    return calls;
+}
+
 /** Ledger cursors move forward. Only an undated call needs a bound from the
  * remaining conversation, including any deferred in-flight tail. */
 function ledgerTimeLookup(calls: readonly GMCallEntry[]) {
@@ -413,34 +424,6 @@ async function dateRecentMemberCalls(
         if (retryFrom === undefined || retryFrom <= first) { throw err; }
         return read(retryFrom);
     }
-}
-
-/** Internal readers can opt into frozen broadcast fields. All other data,
- * including the model configs and error/tool catalogs, stays detached. */
-function copySummary(summary: GMSummary, mode?: 'readonly'): GMSummary {
-    const view: GMSummary = {
-        ...summary,
-        conversations: summary.conversations.map(mode === 'readonly' ? cloneReadOnlyConversationData : cloneConversationData),
-        contextGrowth: summary.contextGrowth.map(point => ({ ...point })),
-        latestTokenBreakdown: cloneTokenBreakdownGroups(summary.latestTokenBreakdown),
-        modelBreakdown: Object.fromEntries(Object.entries(summary.modelBreakdown).map(([name, stats]) => [name, {
-            ...stats,
-            promptSectionTitles: [...stats.promptSectionTitles],
-            completionConfig: stats.completionConfig ? { ...stats.completionConfig } : null,
-        }])),
-        stopReasonCounts: { ...summary.stopReasonCounts },
-        retryErrorCodes: { ...summary.retryErrorCodes },
-        toolCallCounts: { ...summary.toolCallCounts },
-        recentErrors: [...summary.recentErrors],
-    };
-    for (const field of ['toolCallCountsByConv', 'retryErrorCodesByConv'] as const) {
-        const counts = summary[field];
-        if (counts) { view[field] = Object.fromEntries(Object.entries(counts).map(([id, row]) => [id, { ...row }])); }
-    }
-    if (summary.recentErrorEntries) { view.recentErrorEntries = summary.recentErrorEntries.map(row => ({ ...row })); }
-    if (summary.uniqueErrors) { view.uniqueErrors = summary.uniqueErrors.map(row => ({ ...row })); }
-    if (summary.toolCatalog) { view.toolCatalog = summary.toolCatalog.map(row => ({ ...row })); }
-    return view;
 }
 
 export class GMTracker {
@@ -1032,7 +1015,8 @@ export class GMTracker {
             callCount: number; stepsCovered: number;
             totalInput: number; totalOutput: number; totalThinking: number;
             totalCache: number; totalCacheCreation: number; totalCredits: number;
-            ttfts: number[]; streams: number[];
+            ttftCount: number; ttftSum: number; minTTFT: number; maxTTFT: number;
+            streamCount: number; streamSum: number;
             timedOutputTokens: number; timedStreamingSeconds: number;
             cacheHits: number;
             responseModel: string; apiProvider: string;
@@ -1072,27 +1056,13 @@ export class GMTracker {
         const contextGrowth: { step: number; tokens: number; model: string }[] = [];
         const todayKey = toLocalDateKey();
         const dayStartMs = dateKeyToStartOfDayMs(todayKey);
+        const display = summaryDisplayNames();
 
         for (const [, conv] of this._cache) {
             // Only aggregate calls from the current cycle (after baseline)
             const baseline = this._callBaselines.get(conv.cascadeId) || 0;
             const sliced = baseline > 0 ? conv.calls.slice(baseline) : conv.calls;
-            // Earlier calls cannot affect the suffix minimum for any retained call.
-            const convSuffixMinMs = computeSuffixMinValidTimestamps(sliced);
-            const suffixMinByCall = new Map<GMCallEntry, number>();
-            for (let ci = 0; ci < sliced.length; ci++) {
-                suffixMinByCall.set(sliced[ci], convSuffixMinMs[ci]);
-            }
-            const isCallEligibleForToday = (c: GMCallEntry): boolean => {
-                if (dayStartMs <= 0) { return true; }
-                const callMs = callTimestamp(c);
-                if (Number.isFinite(callMs)) { return callMs >= dayStartMs; }
-                const boundMs = suffixMinByCall.get(c);
-                if (boundMs !== undefined && Number.isFinite(boundMs) && boundMs < dayStartMs) {
-                    return false;
-                }
-                return true;
-            };
+            const todayFilteredSliced = callsSinceMidnight(sliced, dayStartMs);
 
             // Filter out calls already archived by per-pool resets
             // skipArchivalFilter: used by getArchivalSummary() for midnight archival
@@ -1134,9 +1104,15 @@ export class GMTracker {
                 : sliced;
 
             // Prevent history data pollution: only count calls from today in active metrics (global totals & breakdown)
-            const todayFilteredCalls = dayStartMs > 0
-                ? activeCalls.filter(isCallEligibleForToday)
-                : activeCalls;
+            let todayFilteredCalls = todayFilteredSliced;
+            if (activeCalls !== sliced) {
+                if (todayFilteredSliced === sliced) {
+                    todayFilteredCalls = activeCalls;
+                } else {
+                    const active = new Set(activeCalls);
+                    todayFilteredCalls = todayFilteredSliced.filter(call => active.has(call));
+                }
+            }
 
             // ── Account-level filtering for model statistics ──
             // The conversations[] array keeps ALL calls (all accounts) so the UI
@@ -1167,9 +1143,6 @@ export class GMTracker {
             // Uses `todayFilteredSliced` (post-baseline, pre-archival, today-only) so tool counts represent today's rank.
             const countedToolSteps = new Set<number>();
             const convToolCounts: Record<string, number> = {};
-            const todayFilteredSliced = activeCalls === sliced
-                ? todayFilteredCalls
-                : (dayStartMs > 0 ? sliced.filter(isCallEligibleForToday) : sliced);
             for (const c of todayFilteredSliced) {
                 const callTime = c.createdAt || '';
                 for (const stepIdx of c.stepIndices) {
@@ -1224,7 +1197,7 @@ export class GMTracker {
                 addCacheWriteTotals(writes, c.cacheCreation5mTokens, c.cacheCreation1hTokens);
                 totalThinking += c.thinkingTokens;
 
-                const key = normalizeModelDisplayName(c.modelDisplay || c.model) || c.modelDisplay || c.model;
+                const key = display(c.modelDisplay || c.model);
                 // Context growth
                 if (c.contextTokensUsed > 0 && c.stepIndices.length > 0) {
                     contextGrowth.push({
@@ -1243,7 +1216,8 @@ export class GMTracker {
                         callCount: 0, stepsCovered: 0,
                         totalInput: 0, totalOutput: 0, totalThinking: 0,
                         totalCache: 0, totalCacheCreation: 0, totalCredits: 0,
-                        ttfts: [], streams: [],
+                        ttftCount: 0, ttftSum: 0, minTTFT: Infinity, maxTTFT: 0,
+                        streamCount: 0, streamSum: 0,
                         timedOutputTokens: 0, timedStreamingSeconds: 0,
                         cacheHits: 0,
                         responseModel: c.responseModel,
@@ -1271,8 +1245,16 @@ export class GMTracker {
                 addCacheWriteTotals(agg, c.cacheCreation5mTokens, c.cacheCreation1hTokens);
                 agg.totalCredits += c.credits;
                 if (c.credits > 0) { agg.creditCallCount++; }
-                if (c.ttftSeconds > 0) { agg.ttfts.push(c.ttftSeconds); }
-                if (c.streamingSeconds > 0) { agg.streams.push(c.streamingSeconds); }
+                if (c.ttftSeconds > 0) {
+                    agg.ttftCount++;
+                    agg.ttftSum += c.ttftSeconds;
+                    agg.minTTFT = Math.min(agg.minTTFT, c.ttftSeconds);
+                    agg.maxTTFT = Math.max(agg.maxTTFT, c.ttftSeconds);
+                }
+                if (c.streamingSeconds > 0) {
+                    agg.streamCount++;
+                    agg.streamSum += c.streamingSeconds;
+                }
                 if (c.streamingSeconds >= MIN_STREAM_SECONDS && c.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
                     agg.timedOutputTokens += c.outputTokens;
                     agg.timedStreamingSeconds += c.streamingSeconds;
@@ -1333,9 +1315,6 @@ export class GMTracker {
         // Build model breakdown
         const modelBreakdown: Record<string, GMModelStats> = {};
         for (const [name, agg] of modelAgg) {
-            const avg = (arr: number[]) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
-            const min = (arr: number[]) => arr.length ? Math.min(...arr) : 0;
-            const max = (arr: number[]) => arr.length ? Math.max(...arr) : 0;
             modelBreakdown[name] = {
                 callCount: agg.callCount,
                 stepsCovered: agg.stepsCovered,
@@ -1346,13 +1325,13 @@ export class GMTracker {
                 totalCacheCreation: agg.totalCacheCreation,
                 ...cacheWriteTotals(agg.totalCacheCreation5m, agg.totalCacheCreation1h),
                 totalCredits: agg.totalCredits,
-                avgTTFT: avg(agg.ttfts),
-                minTTFT: min(agg.ttfts),
-                maxTTFT: max(agg.ttfts),
-                avgStreaming: avg(agg.streams),
+                avgTTFT: agg.ttftCount ? agg.ttftSum / agg.ttftCount : 0,
+                minTTFT: agg.ttftCount ? agg.minTTFT : 0,
+                maxTTFT: agg.maxTTFT,
+                avgStreaming: agg.streamCount ? agg.streamSum / agg.streamCount : 0,
                 cacheHitRate: agg.callCount > 0 ? agg.cacheHits / agg.callCount : 0,
-                ttftSampleCount: agg.ttfts.length,
-                streamingSampleCount: agg.streams.length,
+                ttftSampleCount: agg.ttftCount,
+                streamingSampleCount: agg.streamCount,
                 timedOutputTokens: agg.timedOutputTokens,
                 timedStreamingSeconds: agg.timedStreamingSeconds,
                 cacheHitCalls: agg.cacheHits,
@@ -1606,15 +1585,29 @@ export class GMTracker {
         const entries: LedgerCallEntry[] = [];
         for (const [id, conversation] of this._cache) {
             const execCounts = new Map<string, number>();
+            let lastExecution = '';
+            let prefix = '';
             conversation.calls.forEach((call, index) => {
                 let execStepOrdinal: number | undefined;
+                let dedupKey: string | undefined;
                 if (call.executionId) {
                     execStepOrdinal = execCounts.get(call.executionId) ?? 0;
                     execCounts.set(call.executionId, execStepOrdinal + 1);
+                    // A turn often has many steps. Encode its prefix once, but
+                    // recheck the anchor and order on every read. Safe integer
+                    // digits pass through encodeURIComponent unchanged.
+                    const anchor = extractValidStepAnchor(call.stepIndices);
+                    if (anchor !== null) {
+                        if (call.executionId !== lastExecution) {
+                            lastExecution = call.executionId;
+                            prefix = id + '|' + encodeURIComponent(stepFingerprintPrefix(lastExecution));
+                        }
+                        dedupKey = prefix + anchor;
+                    }
                 }
                 entries.push({
                     call,
-                    dedupKey: ledgerDedupKey(id, call),
+                    dedupKey: dedupKey ?? ledgerDedupKey(id, call),
                     cascadeId: id,
                     callIndex: index,
                     ...(execStepOrdinal !== undefined ? { execStepOrdinal } : {}),
@@ -1953,7 +1946,8 @@ export class GMTracker {
             const ackedIndices = ackedIndicesByConversation.get(conversationId) || new Set<number>();
             const cachedConv = this._cache.get(conversationId);
             const effectiveTime = cachedConv ? ledgerTimeLookup(cachedConv.calls) : null;
-            const maxAckedIndex = ackedIndices.size > 0 ? Math.max(...ackedIndices) : -1;
+            let maxAckedIndex = -1;
+            for (const index of ackedIndices) { maxAckedIndex = Math.max(maxAckedIndex, index); }
 
             let cursor = Math.max(baseline, existingPos);
             if (cachedConv) { this.#repairUndatedSlots(conversationId, cachedConv.calls, cursor); }
@@ -2445,7 +2439,7 @@ export class GMTracker {
     getCachedSummary(): GMSummary | null {
         if (!this._lastSummary) { return null; }
         this._lastSummary = normalizeGMSummary(this._lastSummary);
-        return copySummary(this._lastSummary);
+        return copySummary(this._lastSummary, undefined, true);
     }
 
     /** Full current-cycle summary for UI persistence (retains per-call data). */
@@ -2454,7 +2448,7 @@ export class GMTracker {
         const summary = normalizeGMSummary(this._lastSummary || this._buildSummary(true, true));
         if (!summary) { return null; }
         this._lastSummary = summary;
-        return copySummary(summary, mode);
+        return copySummary(summary, mode, true);
     }
 
     /**
@@ -2465,7 +2459,7 @@ export class GMTracker {
     getFullSummary(mode?: 'readonly'): GMSummary | null {
         // After restore (before first fetchAll), calls[] is empty — use persisted snapshot
         const summary = !this._hasFetchedCalls && this._lastSummary ? this._lastSummary : this._buildSummary(true);
-        return copySummary(normalizeGMSummary(summary), mode);
+        return copySummary(summary, mode);
     }
 
     /** Full cross-account summary for UI tabs only. Never replays persisted snapshots as live data. */
@@ -2484,7 +2478,7 @@ export class GMTracker {
         // After restore (before first fetchAll), calls[] is empty — use persisted snapshot
         // to avoid archiving totalCalls=0 which would lose the day's data.
         const summary = !this._hasFetchedCalls && this._lastSummary ? this._lastSummary : this._buildSummary(true, true);
-        return copySummary(normalizeGMSummary(summary), mode);
+        return copySummary(summary, mode);
     }
 
     /** Read member histories for session costs, including calls before a quota reset. */
@@ -2871,8 +2865,6 @@ export class GMTracker {
     getUiSummary(mode?: 'readonly'): GMSummary | null {
         // UI must wait for live GM hydration instead of replaying persisted snapshots.
         if (!this._hasFetchedCalls) { return null; }
-        const summary = normalizeGMSummary(this._buildSummary(false, false));
-        if (!summary) { return null; }
-        return copySummary(summary, mode);
+        return copySummary(this._buildSummary(false, false), mode);
     }
 }

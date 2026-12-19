@@ -1,6 +1,6 @@
 # Antigravity 上下文窗口监控
 
-[English](README.md) · [安装与升级](#安装与升级) · [2.0.2 版本说明](docs/releases/2.0.2.md#中文) · [变更日志](CHANGELOG.md#202-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
+[English](README.md) · [安装与升级](#安装与升级) · [2.0.3 版本说明](docs/releases/2.0.3.md#中文) · [变更日志](CHANGELOG.md#203-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
 
 查看当前会话还剩多少空间，找出用量突增时的请求，核对配额何时重置。这个社区插件面向 macOS、Windows 和 Linux（含 Ubuntu）上的 Antigravity App 与 IDE，也为 `agy` 提供可选状态行。
 
@@ -31,7 +31,7 @@
 
 ### App
 
-- **App 2.0.2**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.2` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.2` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
+- **App 2.0.3**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.3` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.3` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
 - **使用本地源码**　按[本地构建步骤](AGENTS.md#local)安装。未指定版本的 `--upgrade` 会选取已发布版本，可能与本地代码不同。
 - **请智能体安装**　可直接发送“请阅读 `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` 中的 `AGENTS.md`，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。”
 
@@ -43,11 +43,13 @@
 
 App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs/zh/cdp-overlays.md)需要本机调试端口，默认关闭。
 
-## 2.0.2 有哪些变化
+## 2.0.3 有哪些变化
 
-- **活动历史。** App 和 IDE 离线恢复时保留 v1.18.5 的单模型检查点，已保存的系统错误标记只回放一次。两端各自新增的记录在重载后仍保留。即使活动历史未通过核验，IDE 仍可注册**显示上下文窗口详情**命令。
-- **请求历史。** 同一只读视图内按会话复用工具数据。匹配有歧义时不补填工具或缓存明细。实测零值会保留，账本中漏记的调用仍可重试。
-- **模型与价格。** 可选列表变化时刷新本地元数据，支持 Gemini Helium 四档思考强度。[API 等效费用](docs/zh/telemetry-and-pricing.md#helium)采用按日期生效的内置费率或自定义单价，不远程查价。缓存写入需有宿主按有效期上报的数量和对应单价才计费。
+- **共享历史。** 配额重置后，App 和 IDE 会同步对方的账本更新。即使会话随后空闲，IDE 也会安排保存最后一次活动。
+- **IDE 面板。** 隐藏期间会推迟常规更新。回到正在检查的 Swarm 成员时，面板会先核对读数是否属于该成员，再显示详情或复制报告。
+- **费用与配额。** 仅有每周配额时，不再推算五小时配额。估算缓存写入费用时，会区分缺少单价和单价为零。
+
+App 模拟回放消耗的 CPU 时间减少，部分测试的内存峰值有所上升。详见[性能数据与限制](docs/releases/2.0.3.md#性能与限制)。
 
 **若活动历史未通过核验**，重载可能丢失新事件。v1 历史无效且没有已核验的 v2 数据时，监控器可能暂停全部写入。已有通过核验的 v2 数据时，其他独立更改仍可能保存。[请保留原文件，只用确认兼容的备份恢复](docs/zh/architecture.md#backup)。
 
@@ -66,6 +68,7 @@ App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs
 | 情况 | 核对步骤 |
 | --- | --- |
 | 升级后找不到 App 面板 | 对照安装与运行中的 `buildId`。即使 `reloadRequired` 为假，也要核对 `processActive` 和 `healthResponsive`。按[重载步骤](AGENTS.md#中文)复查。 |
+| App 提示已安装该版本 | 更新器会保留磁盘上的同版或更高版本。将插件关闭再开启，然后在 **ⓘ 关于**核对版本。 |
 | IDE 快捷键无响应 | 将焦点移出终端，在命令面板运行**显示上下文窗口详情**。 |
 | 列表为空或缺少费用 | 清除筛选，刷新并核对历史状态。缺少调用时间或当时单价会[影响汇总](docs/zh/telemetry-and-pricing.md)。 |
 | 发现大量磁盘写入 | 先核对运行版本。迁移、新请求和配额变化仍会写盘。操作文件前先看[存储说明](docs/zh/architecture.md#backup)。 |

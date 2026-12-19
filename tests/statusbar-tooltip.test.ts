@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
+import { InMemoryStateBucket, makeModelConfig } from './helpers/factories';
 import type { Language } from '../src/i18n';
 import { getLanguage, setLanguage, tBi } from '../src/i18n';
 import type { GMCallEntry, GMConversationData, GMSummary } from '../src/gm/types';
@@ -34,16 +35,7 @@ import {
 
 // Minimal ExtensionContext stub for setLanguage
 function makeCtx() {
-    const store = new Map<string, unknown>();
-    return {
-        globalState: {
-            get: <T>(key: string, defaultValue?: T) =>
-                (store.has(key) ? store.get(key) : defaultValue) as T,
-            update: async (key: string, value: unknown) => {
-                store.set(key, value);
-            },
-        },
-    } as unknown as import('vscode').ExtensionContext;
+    return { globalState: new InMemoryStateBucket() } as unknown as vscode.ExtensionContext;
 }
 
 function makeModel(
@@ -70,10 +62,10 @@ describe('selectQuotaRows', () => {
         makeModel('m-cur', 'CurrentModel', 0.80),
     ];
 
-    it('pins current model first', () => {
-        const { rows } = selectQuotaRows(models, 'm-cur', 3);
-        expect(rows[0].model).toBe('m-cur');
-        expect(rows).toHaveLength(3);
+    it('pins the current model, fills the remaining slots by quota and counts hidden rows', () => {
+        const { rows, hiddenCount, total } = selectQuotaRows(models, 'm-cur', 3);
+        expect(rows.map(row => row.model)).toEqual(['m-cur', 'm-d', 'm-e']);
+        expect({ hiddenCount, total }).toEqual({ hiddenCount: 3, total: 6 });
     });
 
     it('orders remaining by remainingFraction ascending (most strained first)', () => {
@@ -86,16 +78,7 @@ describe('selectQuotaRows', () => {
 
     it('stable label localeCompare on equal fractions', () => {
         const { rows } = selectQuotaRows(models, '', 10);
-        const idxD = rows.findIndex(r => r.model === 'm-d');
-        const idxE = rows.findIndex(r => r.model === 'm-e');
-        expect(idxD).toBeLessThan(idxE); // Delta before Echo
-    });
-
-    it('computes hiddenCount correctly', () => {
-        const { rows, hiddenCount, total } = selectQuotaRows(models, 'm-cur', 3);
-        expect(total).toBe(6);
-        expect(rows).toHaveLength(3);
-        expect(hiddenCount).toBe(3);
+        expect(rows.slice(0, 2).map(row => row.model)).toEqual(['m-d', 'm-e']);
     });
 
     it('deduplicates by model id', () => {
@@ -225,37 +208,16 @@ describe('quota more interpolation (tBi)', () => {
         await setLanguage(prevLang, makeCtx());
     });
 
-    it('en: interpolates N correctly', async () => {
-        await setLanguage('en', makeCtx());
-        const n = 7;
-        const msg = tBi(
+    it.each([
+        ['en', 7, '… and 7 more models — click to view all'],
+        ['zh', 4, '… 还有 4 个模型，点击查看全部'],
+        ['both', 3, '… and 3 more models — click to view all / … 还有 3 个模型，点击查看全部'],
+    ] as const)('interpolates the hidden count in %s', async (lang, n, expected) => {
+        await setLanguage(lang, makeCtx());
+        expect(tBi(
             `… and ${n} more models — click to view all`,
             `… 还有 ${n} 个模型，点击查看全部`,
-        );
-        expect(msg).toBe('… and 7 more models — click to view all');
-        expect(msg).toContain('7');
-    });
-
-    it('zh: interpolates N correctly', async () => {
-        await setLanguage('zh', makeCtx());
-        const n = 4;
-        const msg = tBi(
-            `… and ${n} more models — click to view all`,
-            `… 还有 ${n} 个模型，点击查看全部`,
-        );
-        expect(msg).toBe('… 还有 4 个模型，点击查看全部');
-    });
-
-    it('both: contains both languages and N', async () => {
-        await setLanguage('both', makeCtx());
-        const n = 3;
-        const msg = tBi(
-            `… and ${n} more models — click to view all`,
-            `… 还有 ${n} 个模型，点击查看全部`,
-        );
-        expect(msg).toContain('3');
-        expect(msg).toContain('more models');
-        expect(msg).toContain('还有');
+        )).toBe(expected);
     });
 });
 
@@ -730,6 +692,74 @@ function makeConv(cascadeId: string, calls: GMCallEntry[]): GMConversationData {
     };
 }
 
+function makeStatusBar() {
+    const create = vi.spyOn(vscode.window, 'createStatusBarItem');
+    const manager = new StatusBarManager();
+    return { manager, item: create.mock.results[0].value as vscode.StatusBarItem };
+}
+
+function trackStatusWrites() {
+    const fields = ['text', 'tooltip', 'backgroundColor', 'color', 'name', 'accessibilityInformation', 'command'] as const;
+    const writes = {
+        text: 0, tooltip: 0, backgroundColor: 0, color: 0, name: 0,
+        accessibilityInformation: 0, command: 0, show: 0, hide: 0,
+    };
+    const values: Record<string, unknown> = { text: '', name: '', command: '' };
+    const trackedItem = {
+        show: () => { writes.show++; },
+        hide: () => { writes.hide++; },
+        dispose() {},
+    } as unknown as vscode.StatusBarItem;
+    for (const key of fields) {
+        Object.defineProperty(trackedItem, key, {
+            enumerable: true, configurable: true,
+            get: () => values[key],
+            set: (value: unknown) => { writes[key]++; values[key] = value; },
+        });
+    }
+    vi.spyOn(vscode.window, 'createStatusBarItem').mockReturnValue(trackedItem);
+    return {
+        trackedItem, writes,
+        resetCounts: () => {
+            for (const key of [...fields, 'show', 'hide'] as const) { writes[key] = 0; }
+        },
+        totalSetterWrites: () => fields.reduce((sum, key) => sum + writes[key], 0),
+    };
+}
+
+function quotaWindow(bucketId: string, window: '5h' | 'weekly', remainingFraction: number, resetTime: string) {
+    return { bucketId, window, displayName: window === '5h' ? '5h' : 'Weekly', remainingFraction, resetTime, resetAt: Date.parse(resetTime) };
+}
+
+function orchestratorModels() {
+    return [
+        makeModelConfig('MODEL_PLACEHOLDER_M401', {
+            label: 'Claude Opus 5.5 (Medium)', quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-22T03:00:00Z' },
+        }),
+        makeModelConfig('MODEL_PLACEHOLDER_M528', {
+            label: 'Gemini 4 Hydrogen (XHigh)', isRecommended: true,
+            quotaInfo: { remainingFraction: 0.65, resetTime: '2026-11-22T02:00:00Z' },
+        }),
+    ];
+}
+
+function orchestratorSummary(id: string, retry: Partial<GMCallEntry> = {}) {
+    return makeGMSummary([makeConv(id, [
+        makeGMCall({
+            executionId: 'p1', model: 'MODEL_PLACEHOLDER_M401', modelDisplay: 'Claude Opus 5.5 (Medium)',
+            responseModel: 'claude-opus-5-5', inputTokens: 10_000, outputTokens: 500, responseTokens: 300,
+            thinkingTokens: 200, cacheReadTokens: 80_000, ttftSeconds: 1.5, streamingSeconds: 3.0,
+            createdAt: '2026-11-22T00:00:00Z',
+        }),
+        makeGMCall({
+            executionId: 'e1', model: 'MODEL_PLACEHOLDER_M528', modelDisplay: 'Gemini 4 Hydrogen (XHigh)',
+            responseModel: 'gemini-4-hydrogen', inputTokens: 4_543, outputTokens: 388, responseTokens: 268,
+            thinkingTokens: 120, cacheReadTokens: 218_153, ttftSeconds: 6, streamingSeconds: 2.5,
+            createdAt: '2026-11-22T00:01:00Z', ...retry,
+        }),
+    ])]);
+}
+
 function mockDensity(density: TooltipDensity, zoomLevel = 0) {
     return vi.spyOn(vscode.workspace, 'getConfiguration').mockImplementation((section?: string) => ({
         get: <T>(key: string, fallback?: T) => {
@@ -754,9 +784,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('keeps speed and cache hit opt-in (hidden by default) and hides cleanly on cold start when opted in', () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
 
         const summary = makeGMSummary([makeConv('conv-1', [
             makeGMCall({ outputTokens: 642, streamingSeconds: 10.0, inputTokens: 15_800, cacheReadTokens: 84_200 }),
@@ -805,9 +833,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('keeps an empty or missing active conversation isolated without losing today or idle telemetry', () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
         const summary = makeGMSummary([
             makeConv('previous', [makeGMCall({ retries: 1, retryTokensIn: 500 })]),
             makeConv('empty', []),
@@ -846,9 +872,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('uses the selected speed mode for the latest call and preserves missing timing and cache readings', () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
         const call = makeGMCall({ outputTokens: 2000, ttftSeconds: 10, streamingSeconds: 10 });
         manager.setDisplayPrefs({ showSpeed: true, showCacheHit: true });
         manager.setTelemetry(makeGMSummary([makeConv('conv-1', [call])]), 'conv-1');
@@ -878,9 +902,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('renders compact vs auto vs full hover telemetry densities and omits null pieces', () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
 
         const summary = makeGMSummary([makeConv('conv-1', [
             makeGMCall({
@@ -960,9 +982,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('shows visible resp tok/s for thinking models and omits it when no thinking tokens exist', () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
         mockDensity('auto', 0);
 
         // With thinking: outputTokens=600 (thinking=400, response=200) over 10s -> 60.0 tok/s total, 20.0 tok/s visible
@@ -995,9 +1015,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('only renders Cached vs Uncached TTFT comparison when both buckets have at least 1 sample', () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
         mockDensity('auto', 0);
 
         // All calls cached (0 uncached) -> no fabricated vs comparison
@@ -1023,9 +1041,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('omits USD savings for unpriced or zero-diff models (never $0.00) and displays priced savings accurately', () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
         mockDensity('auto', 0);
 
         // Unpriced unknown model -> shows honest Unpriced label and no fabricated $ sign
@@ -1082,9 +1098,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
     });
 
     it('renders cleanly across en, zh, and both with zero 令牌 anywhere', async () => {
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
         mockDensity('auto', 0);
         manager.setDisplayPrefs({ showSpeed: true, showCacheHit: true });
 
@@ -1152,9 +1166,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
 
     it('shows authoritative shared quota for the active model across picker refreshes', async () => {
         await setLanguage('en', makeCtx());
-        const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-        const manager = new StatusBarManager();
-        const item = create.mock.results[0].value as vscode.StatusBarItem;
+        const { manager, item } = makeStatusBar();
         const model = 'MODEL_PLACEHOLDER_M535';
         try {
             manager.setDisplayPrefs({ showQuota: true });
@@ -1189,33 +1201,12 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-11-22T00:00:00Z'));
         try {
-            const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-            const manager = new StatusBarManager();
-            const item = create.mock.results[0].value as vscode.StatusBarItem;
+            const { manager, item } = makeStatusBar();
             mockDensity('full', 0);
             manager.setDisplayPrefs({ showSessionCost: true });
             manager.setPlanName('Pro', 'Google AI Pro');
             manager.setModelConfigs([
-                {
-                    model: 'MODEL_PLACEHOLDER_M401',
-                    label: 'Claude Opus 5.5 (Medium)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: false,
-                    quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-22T03:00:00Z' },
-                },
-                {
-                    model: 'MODEL_PLACEHOLDER_M528',
-                    label: 'Gemini 4 Hydrogen (XHigh)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: true,
-                    quotaInfo: { remainingFraction: 0.65, resetTime: '2026-11-22T02:00:00Z' },
-                },
+                ...orchestratorModels(),
                 {
                     model: 'MODEL_OPENAI_GPT_OSS_120B_MEDIUM',
                     label: 'GPT-OSS 120B (Medium)',
@@ -1234,81 +1225,21 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
                     {
                         pool: 'gemini',
                         displayName: 'Gemini Models',
-                        fiveHour: {
-                            bucketId: 'gemini-5h',
-                            window: '5h',
-                            displayName: '5h',
-                            remainingFraction: 0.65,
-                            resetTime: '2026-11-22T02:00:00Z',
-                            resetAt: Date.parse('2026-11-22T02:00:00Z'),
-                        },
-                        weekly: {
-                            bucketId: 'gemini-weekly',
-                            window: 'weekly',
-                            displayName: 'Weekly',
-                            remainingFraction: 0.82,
-                            resetTime: '2026-11-26T00:00:00Z',
-                            resetAt: Date.parse('2026-11-26T00:00:00Z'),
-                        },
+                        fiveHour: quotaWindow('gemini-5h', '5h', 0.65, '2026-11-22T02:00:00Z'),
+                        weekly: quotaWindow('gemini-weekly', 'weekly', 0.82, '2026-11-26T00:00:00Z'),
                         buckets: [],
                     },
                     {
                         pool: 'premium',
                         displayName: 'Claude and GPT models',
-                        fiveHour: {
-                            bucketId: '3p-5h',
-                            window: '5h',
-                            displayName: '5h',
-                            remainingFraction: 0.8,
-                            resetTime: '2026-11-22T03:00:00Z',
-                            resetAt: Date.parse('2026-11-22T03:00:00Z'),
-                        },
-                        weekly: {
-                            bucketId: '3p-weekly',
-                            window: 'weekly',
-                            displayName: 'Weekly',
-                            remainingFraction: 0.94,
-                            resetTime: '2026-11-26T00:00:00Z',
-                            resetAt: Date.parse('2026-11-26T00:00:00Z'),
-                        },
+                        fiveHour: quotaWindow('3p-5h', '5h', 0.8, '2026-11-22T03:00:00Z'),
+                        weekly: quotaWindow('3p-weekly', 'weekly', 0.94, '2026-11-26T00:00:00Z'),
                         buckets: [],
                     },
                 ],
             });
 
-            const summary = makeGMSummary([makeConv('conv-orch', [
-                makeGMCall({
-                    executionId: 'p1',
-                    model: 'MODEL_PLACEHOLDER_M401',
-                    modelDisplay: 'Claude Opus 5.5 (Medium)',
-                    responseModel: 'claude-opus-5-5',
-                    inputTokens: 10_000,
-                    outputTokens: 500,
-                    responseTokens: 300,
-                    thinkingTokens: 200,
-                    cacheReadTokens: 80_000,
-                    ttftSeconds: 1.5,
-                    streamingSeconds: 3.0,
-                    createdAt: '2026-11-22T00:00:00Z',
-                }),
-                makeGMCall({
-                    executionId: 'e1',
-                    model: 'MODEL_PLACEHOLDER_M528',
-                    modelDisplay: 'Gemini 4 Hydrogen (XHigh)',
-                    responseModel: 'gemini-4-hydrogen',
-                    inputTokens: 4_543,
-                    outputTokens: 388,
-                    responseTokens: 268,
-                    thinkingTokens: 120,
-                    cacheReadTokens: 218_153,
-                    ttftSeconds: 6.0,
-                    streamingSeconds: 2.5,
-                    retries: 1,
-                    retryTokensIn: 5_000,
-                    retryTokensOut: 0,
-                    createdAt: '2026-11-22T00:01:00Z',
-                }),
-            ])]);
+            const summary = orchestratorSummary('conv-orch', { retries: 1, retryTokensIn: 5_000 });
             summary.totalRetryCount = 1;
             summary.totalRetryTokens = 5_000;
             summary.retryErrorCodes = { '429': 1 };
@@ -1387,73 +1318,16 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-11-22T00:00:00Z'));
         try {
-            const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-            const manager = new StatusBarManager();
-            const item = create.mock.results[0].value as vscode.StatusBarItem;
+            const { manager, item } = makeStatusBar();
             manager.setPlanName('Pro');
             manager.setCredits(14_701);
             manager.setModelConfigs([
-                {
-                    model: 'MODEL_PLACEHOLDER_M401',
-                    label: 'Claude Opus 5.5 (Medium)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: false,
-                    quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-22T03:00:00Z' },
-                },
-                {
-                    model: 'MODEL_PLACEHOLDER_M528',
-                    label: 'Gemini 4 Hydrogen (XHigh)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: true,
-                    quotaInfo: { remainingFraction: 0.65, resetTime: '2026-11-22T02:00:00Z' },
-                },
-                {
-                    model: 'MODEL_PLACEHOLDER_M21',
-                    label: 'Gemini 3.1 Flash Image',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: false,
-                    quotaInfo: { remainingFraction: 0.5, resetTime: '2026-11-22T04:00:00Z' },
-                },
+                ...orchestratorModels(),
+                makeModelConfig('MODEL_PLACEHOLDER_M21', {
+                    label: 'Gemini 3.1 Flash Image', isRecommended: false, quotaInfo: { remainingFraction: 0.5, resetTime: '2026-11-22T04:00:00Z' },
+                }),
             ]);
-            const summary = makeGMSummary([makeConv('conv-1', [
-                makeGMCall({
-                    executionId: 'p1',
-                    model: 'MODEL_PLACEHOLDER_M401',
-                    modelDisplay: 'Claude Opus 5.5 (Medium)',
-                    responseModel: 'claude-opus-5-5',
-                    inputTokens: 10_000,
-                    outputTokens: 500,
-                    responseTokens: 300,
-                    thinkingTokens: 200,
-                    cacheReadTokens: 80_000,
-                    ttftSeconds: 1.5,
-                    streamingSeconds: 3.0,
-                    createdAt: '2026-11-22T00:00:00Z',
-                }),
-                makeGMCall({
-                    executionId: 'e1',
-                    model: 'MODEL_PLACEHOLDER_M528',
-                    modelDisplay: 'Gemini 4 Hydrogen (XHigh)',
-                    responseModel: 'gemini-4-hydrogen',
-                    inputTokens: 4_543,
-                    outputTokens: 388,
-                    responseTokens: 268,
-                    thinkingTokens: 120,
-                    cacheReadTokens: 218_153,
-                    ttftSeconds: 6.0,
-                    streamingSeconds: 2.5,
-                    createdAt: '2026-11-22T00:01:00Z',
-                }),
-            ])]);
+            const summary = orchestratorSummary('conv-1');
             manager.setTelemetry(summary, 'conv-1');
             manager.setCostSnapshot({ todayCostUsd: 1.5, todayHasUnpriced: false });
 
@@ -1486,28 +1360,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             }
 
             // 3. Default auto + zoom 0 (2 pools + Orchestrator + Split + Latest Call + Alerts) -> Latest Call AND Alerts survive
-            manager.setModelConfigs([
-                {
-                    model: 'MODEL_PLACEHOLDER_M401',
-                    label: 'Claude Opus 5.5 (Medium)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: false,
-                    quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-22T03:00:00Z' },
-                },
-                {
-                    model: 'MODEL_PLACEHOLDER_M528',
-                    label: 'Gemini 4 Hydrogen (XHigh)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: true,
-                    quotaInfo: { remainingFraction: 0.65, resetTime: '2026-11-22T02:00:00Z' },
-                },
-            ]);
+            manager.setModelConfigs(orchestratorModels());
             mockDensity('auto', 0);
             manager.refreshFromConfig();
             const autoHover = (item.tooltip as vscode.MarkdownString).value;
@@ -1526,9 +1379,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-11-22T00:00:00Z'));
         try {
-            const create = vi.spyOn(vscode.window, 'createStatusBarItem');
-            const manager = new StatusBarManager();
-            const item = create.mock.results[0].value as vscode.StatusBarItem;
+            const { manager, item } = makeStatusBar();
             mockDensity('full', 0);
 
             // #31 #2: Undated call on scheduled-cutover model (Gemini 4 Carbon) must remain Unpriced (never priced with new Date())
@@ -1632,16 +1483,9 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
 
             // #31 #7: Out-of-range quota fractions (>1 / <0) and invalid resetTime never emit 150%, -20%, or false Ready
             manager.setModelConfigs([
-                {
-                    model: 'MODEL_PLACEHOLDER_M528',
-                    label: 'Gemini 4 Hydrogen (XHigh)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: true,
-                    quotaInfo: { remainingFraction: 0.65, resetTime: '2026-11-22T02:00:00Z' },
-                },
+                makeModelConfig('MODEL_PLACEHOLDER_M528', {
+                    label: 'Gemini 4 Hydrogen (XHigh)', isRecommended: true, quotaInfo: { remainingFraction: 0.65, resetTime: '2026-11-22T02:00:00Z' },
+                }),
             ]);
             manager.setQuotaSummary({
                 groups: [{
@@ -1683,58 +1527,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-11-22T00:00:00Z'));
         try {
-            const writes = {
-                text: 0,
-                tooltip: 0,
-                backgroundColor: 0,
-                color: 0,
-                name: 0,
-                accessibilityInformation: 0,
-                command: 0,
-                show: 0,
-                hide: 0,
-            };
-            const state: Record<string, unknown> = {
-                text: '',
-                tooltip: undefined,
-                backgroundColor: undefined,
-                color: undefined,
-                name: '',
-                accessibilityInformation: undefined,
-                command: '',
-            };
-            const trackedItem = {
-                show: () => { writes.show++; },
-                hide: () => { writes.hide++; },
-                dispose: () => {},
-            } as unknown as vscode.StatusBarItem;
-            for (const key of ['text', 'tooltip', 'backgroundColor', 'color', 'name', 'accessibilityInformation', 'command'] as const) {
-                Object.defineProperty(trackedItem, key, {
-                    enumerable: true,
-                    configurable: true,
-                    get: () => state[key],
-                    set: (v: unknown) => {
-                        writes[key]++;
-                        state[key] = v;
-                    },
-                });
-            }
-            const resetCounts = () => {
-                writes.text = 0;
-                writes.tooltip = 0;
-                writes.backgroundColor = 0;
-                writes.color = 0;
-                writes.name = 0;
-                writes.accessibilityInformation = 0;
-                writes.command = 0;
-                writes.show = 0;
-                writes.hide = 0;
-            };
-            const totalSetterWrites = () =>
-                writes.text + writes.tooltip + writes.backgroundColor + writes.color
-                + writes.name + writes.accessibilityInformation + writes.command;
-
-            vi.spyOn(vscode.window, 'createStatusBarItem').mockReturnValue(trackedItem);
+            const { writes, trackedItem, resetCounts, totalSetterWrites } = trackStatusWrites();
             mockDensity('auto', 0);
 
             const manager = new StatusBarManager();
@@ -1767,37 +1560,16 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             // Transition to noConversation with configs + quotaSummary commits once; repeated polls commit 0
             manager.setPlanName('Pro', 'Google AI Ultra');
             manager.setModelConfigs([
-                {
-                    model: 'MODEL_PLACEHOLDER_M535',
-                    label: 'Gemini 4 Neon (XHigh)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: true,
-                    quotaInfo: { remainingFraction: 0.87, resetTime: '2026-11-22T01:00:00Z' },
-                },
+                makeModelConfig('MODEL_PLACEHOLDER_M535', {
+                    label: 'Gemini 4 Neon (XHigh)', isRecommended: true, quotaInfo: { remainingFraction: 0.87, resetTime: '2026-11-22T01:00:00Z' },
+                }),
             ]);
             manager.setQuotaSummary({
                 groups: [{
                     pool: 'gemini',
                     displayName: 'Gemini Models',
-                    fiveHour: {
-                        bucketId: 'g-5h',
-                        window: '5h',
-                        displayName: '5h',
-                        remainingFraction: 0.87,
-                        resetTime: '2026-11-22T01:00:00Z',
-                        resetAt: Date.parse('2026-11-22T01:00:00Z'),
-                    },
-                    weekly: {
-                        bucketId: 'g-wk',
-                        window: 'weekly',
-                        displayName: 'Weekly',
-                        remainingFraction: 0.97,
-                        resetTime: '2026-11-27T00:00:00Z',
-                        resetAt: Date.parse('2026-11-27T00:00:00Z'),
-                    },
+                    fiveHour: quotaWindow('g-5h', '5h', 0.87, '2026-11-22T01:00:00Z'),
+                    weekly: quotaWindow('g-wk', 'weekly', 0.97, '2026-11-27T00:00:00Z'),
                     buckets: [],
                 }],
             });
@@ -1879,86 +1651,31 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-11-22T00:00:05Z'));
         try {
-            let textWrites = 0;
-            let tooltipWrites = 0;
-            const state: Record<string, unknown> = {
-                text: '',
-                tooltip: undefined,
-                backgroundColor: undefined,
-                name: '',
-                accessibilityInformation: undefined,
-                command: '',
-            };
-            const trackedItem = {
-                show: () => {},
-                hide: () => {},
-                dispose: () => {},
-            } as unknown as vscode.StatusBarItem;
-            for (const key of ['text', 'tooltip', 'backgroundColor', 'name', 'accessibilityInformation', 'command'] as const) {
-                Object.defineProperty(trackedItem, key, {
-                    enumerable: true,
-                    configurable: true,
-                    get: () => state[key],
-                    set: (v: unknown) => {
-                        if (key === 'text') { textWrites++; }
-                        if (key === 'tooltip') { tooltipWrites++; }
-                        state[key] = v;
-                    },
-                });
-            }
-            vi.spyOn(vscode.window, 'createStatusBarItem').mockReturnValue(trackedItem);
+            const { writes, trackedItem, resetCounts } = trackStatusWrites();
             mockDensity('full', 0);
 
             const manager = new StatusBarManager();
             const setPools = (geminiReset: string, claudeReset: string) => {
                 manager.setModelConfigs([
-                    {
-                        model: 'MODEL_PLACEHOLDER_M535',
-                        label: 'Gemini 4 Neon (XHigh)',
-                        supportsImages: true,
-                        allowedTiers: [],
-                        mimeTypeCount: 0,
-                        supportedMimeTypes: [],
-                        isRecommended: true,
-                        quotaInfo: { remainingFraction: 0.85, resetTime: geminiReset },
-                    },
-                    {
-                        model: 'MODEL_PLACEHOLDER_M401',
-                        label: 'Claude Opus 5.5 (Medium)',
-                        supportsImages: true,
-                        allowedTiers: [],
-                        mimeTypeCount: 0,
-                        supportedMimeTypes: [],
-                        isRecommended: false,
-                        quotaInfo: { remainingFraction: 0.9, resetTime: claudeReset },
-                    },
+                    makeModelConfig('MODEL_PLACEHOLDER_M535', {
+                        label: 'Gemini 4 Neon (XHigh)', isRecommended: true, quotaInfo: { remainingFraction: 0.85, resetTime: geminiReset },
+                    }),
+                    makeModelConfig('MODEL_PLACEHOLDER_M401', {
+                        label: 'Claude Opus 5.5 (Medium)', isRecommended: false, quotaInfo: { remainingFraction: 0.9, resetTime: claudeReset },
+                    }),
                 ]);
                 manager.setQuotaSummary({
                     groups: [
                         {
                             pool: 'gemini',
                             displayName: 'Gemini Models',
-                            fiveHour: {
-                                bucketId: 'g-5h',
-                                window: '5h',
-                                displayName: '5h',
-                                remainingFraction: 0.85,
-                                resetTime: geminiReset,
-                                resetAt: Date.parse(geminiReset),
-                            },
+                            fiveHour: quotaWindow('g-5h', '5h', 0.85, geminiReset),
                             buckets: [],
                         },
                         {
                             pool: 'premium',
                             displayName: 'Claude and GPT models',
-                            fiveHour: {
-                                bucketId: 'c-5h',
-                                window: '5h',
-                                displayName: '5h',
-                                remainingFraction: 0.9,
-                                resetTime: claudeReset,
-                                resetAt: Date.parse(claudeReset),
-                            },
+                            fiveHour: quotaWindow('c-5h', '5h', 0.9, claudeReset),
                             buckets: [],
                         },
                     ],
@@ -1972,8 +1689,7 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('2h');
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('3h 1m');
 
-            textWrites = 0;
-            tooltipWrites = 0;
+            resetCounts();
 
             // Advance across the same minute past both staggered second marks (:15, :35, :55)
             // AND introduce ±15s server resetTime jitter -> 0 writes!
@@ -1987,25 +1703,24 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
 
             vi.setSystemTime(new Date('2026-11-22T00:00:55Z'));
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
-            expect(textWrites).toBe(0);
-            expect(tooltipWrites).toBe(0);
+            expect(writes.text).toBe(0);
+            expect(writes.tooltip).toBe(0);
 
             // Crossing the wall-clock minute boundary rolls both pools + status bar together once
             vi.setSystemTime(new Date('2026-11-22T00:01:00Z'));
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
-            expect(textWrites).toBe(1);
-            expect(tooltipWrites).toBe(1);
+            expect(writes.text).toBe(1);
+            expect(writes.tooltip).toBe(1);
             expect(trackedItem.text).toContain('$(clock) 1h59m');
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('1h 59m');
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('3h');
 
             // Explicit >=60s resetTime jump updates immediately
-            textWrites = 0;
-            tooltipWrites = 0;
+            resetCounts();
             setPools('2026-11-22T02:05:00Z', '2026-11-22T03:00:47Z');
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
-            expect(textWrites).toBe(1);
-            expect(tooltipWrites).toBe(1);
+            expect(writes.text).toBe(1);
+            expect(writes.tooltip).toBe(1);
             expect(trackedItem.text).toContain('$(clock) 2h4m');
 
             // Final minute (<60s remaining) stays at 1m (never 0m), then immediately flips to Ready on expiry
@@ -2014,17 +1729,16 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             expect(trackedItem.text).toContain('$(clock) 1m');
             expect(trackedItem.text).not.toContain('$(clock) 0m');
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('| 1m |');
-            textWrites = 0;
-            tooltipWrites = 0;
+            resetCounts();
             vi.setSystemTime(new Date('2026-11-22T02:04:55Z')); // 5s remaining
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
-            expect(textWrites).toBe(0);
-            expect(tooltipWrites).toBe(0);
+            expect(writes.text).toBe(0);
+            expect(writes.tooltip).toBe(0);
 
             vi.setSystemTime(new Date('2026-11-22T02:05:01Z')); // expired
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
-            expect(textWrites).toBe(1);
-            expect(tooltipWrites).toBe(1);
+            expect(writes.text).toBe(1);
+            expect(writes.tooltip).toBe(1);
             expect(trackedItem.text).not.toContain('$(clock)');
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('Ready');
 
@@ -2036,23 +1750,22 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
             expect(trackedItem.text).toContain('$(clock) 2m');
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('| 2m |');
 
-            textWrites = 0;
-            tooltipWrites = 0;
+            resetCounts();
             // Cross 60s remaining (03:59:46Z, 59s left) AND jitter +10s (04:00:55Z, 69s left) within same minute:
             // ZERO writes, ZERO jump to 0m or back to 2m!
             vi.setSystemTime(new Date('2026-11-22T03:59:46Z'));
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
             setPools('2026-11-22T04:00:55Z', '2026-11-22T05:00:00Z');
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
-            expect(textWrites).toBe(0);
-            expect(tooltipWrites).toBe(0);
+            expect(writes.text).toBe(0);
+            expect(writes.tooltip).toBe(0);
             expect(trackedItem.text).toContain('$(clock) 2m');
 
             // Wall-clock minute tick 04:00:00Z steps cleanly 2m -> 1m
             vi.setSystemTime(new Date('2026-11-22T04:00:00Z'));
             manager.showNoConversation('512k', 'MODEL_PLACEHOLDER_M535');
-            expect(textWrites).toBe(1);
-            expect(tooltipWrites).toBe(1);
+            expect(writes.text).toBe(1);
+            expect(writes.tooltip).toBe(1);
             expect(trackedItem.text).toContain('$(clock) 1m');
             expect((trackedItem.tooltip as vscode.MarkdownString).value).toContain('| 1m |');
 
@@ -2075,16 +1788,9 @@ describe('StatusBarManager telemetry segments and hover tooltip', () => {
 
             // Strict ISO validation rejects loose V8 Date.parse inputs like '0' or '2026-02-30T00:00:00Z'
             manager.setModelConfigs([
-                {
-                    model: 'MODEL_PLACEHOLDER_M535',
-                    label: 'Gemini 4 Neon (XHigh)',
-                    supportsImages: true,
-                    allowedTiers: [],
-                    mimeTypeCount: 0,
-                    supportedMimeTypes: [],
-                    isRecommended: true,
-                    quotaInfo: { remainingFraction: 0.85, resetTime: '2026-02-30T00:00:00Z' },
-                },
+                makeModelConfig('MODEL_PLACEHOLDER_M535', {
+                    label: 'Gemini 4 Neon (XHigh)', isRecommended: true, quotaInfo: { remainingFraction: 0.85, resetTime: '2026-02-30T00:00:00Z' },
+                }),
             ]);
             expect(manager.getEarliestResetTime()).toBeNull();
 

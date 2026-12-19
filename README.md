@@ -1,6 +1,6 @@
 # Antigravity Context Window Monitor
 
-[简体中文](readme_CN.md) · [Install](#install) · [2.0.2 notes](docs/releases/2.0.2.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
+[简体中文](readme_CN.md) · [Install](#install) · [2.0.3 notes](docs/releases/2.0.3.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
 
 See how much room is left in a conversation, find the requests behind a spike in usage and check when quota resets. This community plugin runs in Antigravity App and IDE on macOS, Windows and Linux, including Ubuntu. The optional `agy` status line reads the current CLI session.
 
@@ -31,7 +31,7 @@ The breakdown includes the latest reply. The top meter counts the prompt, so the
 
 ### App
 
-- **App 2.0.2** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.2` and the `v2.0.2` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
+- **App 2.0.3** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.3` and the `v2.0.3` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
 - **Local source** — use the [local build steps](AGENTS.md#local). Unpinned `--upgrade` selects a published release, which may differ from your local source.
 - **With an agent**, ask “Read `AGENTS.md` in `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` and install or upgrade Antigravity Context Monitor for my Antigravity App.”
 
@@ -43,11 +43,13 @@ Use [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity
 
 Both App panels and the native status strip work without CDP. The [optional App overlays](docs/cdp-overlays.md) require a local debugging port and are off by default.
 
-## What changed in 2.0.2
+## What changed in 2.0.3
 
-- **Activity history.** App and IDE retain v1.18.5 single-model checkpoints offline, replay saved system error markers once and keep independent edits across reloads. The IDE can register **Show Context Window Details** even if activity fails verification.
-- **Request history.** Each read-only view reuses tool data within a conversation. Ambiguous matches leave tool and cache details unset. Fresh zero counts stand, and skipped ledger entries remain eligible for retry.
-- **Models and prices.** Picker changes refresh local metadata, including Gemini Helium’s four levels. [API estimates](docs/telemetry-and-pricing.md#helium) use dated built-in rates or your edits. Cache write fees require reported counts by lifetime and a matching rate. The monitor never fetches prices remotely.
+- **Shared history.** App and IDE pick up each other’s changes after quota resets. The IDE schedules a save for the last activity even if the conversation goes quiet.
+- **IDE panels.** Hidden panels defer routine updates. When you return to a Swarm member, the panel checks that the reading belongs to that member before displaying it or copying a report.
+- **Costs and quotas.** A weekly quota alone no longer produces a five-hour estimate. Cache write estimates distinguish a missing rate from an explicit zero.
+
+Synthetic App replays used less CPU time but showed higher peak memory in some runs. See the [measurements and limits](docs/releases/2.0.3.md#performance-and-limits).
 
 **If activity fails verification**, new events can be lost on reload. Invalid v1 history can block all monitor writes without a verified v2 generation. With one, unrelated saves may continue. [Keep the original files and recover from a compatible backup](docs/architecture.md#backup).
 
@@ -66,6 +68,7 @@ Both App panels and the native status strip work without CDP. The [optional App 
 | Symptom | What to check |
 | --- | --- |
 | App panel missing after an upgrade | Compare installed and running `buildId`. Verify `processActive` and `healthResponsive` even if `reloadRequired` is false. Follow the [reload steps](AGENTS.md#english). |
+| App says the version is already installed | The updater keeps an equal or newer version on disk. Toggle the plugin off and on, then check **ⓘ About**. |
 | IDE shortcut does nothing | Move focus out of the terminal and run **Show Context Window Details** from the command palette. |
 | Empty table or missing cost | Clear filters, refresh and check history status. Missing timestamps or rates can [limit what appears](docs/telemetry-and-pricing.md). |
 | Unexpected disk writes | Check which build is running. A migration, new requests and quota changes can still write data. See [storage behavior](docs/architecture.md#backup) before changing files. |

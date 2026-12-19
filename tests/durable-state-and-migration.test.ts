@@ -837,7 +837,7 @@ describe('[legacy-migration-unit]', () => {
 
             // Background runLegacyMigrationOnce with explicit modification guard skips displayLanguage
             const bgImported: LegacyMigrationData[] = [];
-            let bgDone = false;
+            const completed = Promise.withResolvers<void>();
             const ret = runLegacyMigrationOnce({
                 migrationDone: false,
                 extractLegacyData: () => Promise.resolve({
@@ -848,13 +848,12 @@ describe('[legacy-migration-unit]', () => {
                     },
                 }),
                 importLegacyData: (d) => { bgImported.push(d); },
-                markDone: () => { bgDone = true; },
+                markDone: completed.resolve,
                 log: () => {},
                 settingsGuard: { isDisplayLanguageModified: () => true },
             });
             expect(ret).toBeNull();
-            await new Promise<void>((r) => setTimeout(r, 20));
-            expect(bgDone).toBe(true);
+            await completed.promise;
             expect(bgImported).toHaveLength(1);
             expect(bgImported[0].displayLanguage).toBeUndefined();
             expect(bgImported[0].dailyStoreState?.records['2026-06-02']).toBeDefined();

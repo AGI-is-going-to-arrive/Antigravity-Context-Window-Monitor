@@ -1,18 +1,19 @@
 /**
  * Run from the repository root with node tests/e2e/palette-editor-e2e.mjs
- * (Node with --permission, local Chrome/Chromium or ACM_GATE_CHROMIUM).
+ * (Node with --permission, agent-browser and local Chrome/Chromium or ACM_GATE_CHROMIUM).
  * No host, downloads, build output, real profiles or saved palette files.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { computeBuildId, sanitizeInlineScriptBundle } from '../../scripts/build-bundles.mjs';
 import { root } from '../../scripts/gate-evidence.mjs';
-import { renderRestrictedFixture } from './v2-dashboard-e2e.mjs';
+import { makeBrowserScratch, renderRestrictedFixture } from './v2-dashboard-e2e.mjs';
 
 // Build both sides in memory, including ungenerated changes to the production entry point.
 async function bundleFixture() {
@@ -95,10 +96,11 @@ function offlineHost(app) {
 }
 
 async function exerciseEditor(buildId) {
-    const { app, out, downloads, errors, states, send } = window.fixture;
-    const result = { passed: [], checks: 0 };
+    const { app, out, downloads, errors = [], states, send } = window.fixture ?? {};
+    const result = { scenario: location.hash.slice(1), passed: [], checks: 0 };
     let section;
     function begin(label) {
+        document.documentElement.dataset.paletteStep = label;
         if (errors.length) { throw Error(errors.join(', ')); }
         if (section) { result.passed.push(section); }
         section = label;
@@ -136,7 +138,7 @@ async function exerciseEditor(buildId) {
     const focused = name => document.activeElement === pe(name);
     const checked = () => get('#paletteEditor [role=radio][aria-checked=true]').dataset.paletteId;
     const choices = () => Array.from(document.querySelectorAll('#paletteEditor [role=radio]'), el => el.dataset.paletteId);
-    const style = get('#acm-palette');
+    let style;
     const confirmed = () => JSON.parse(style.dataset.view);
     const meter = () => getComputedStyle(document.body).getPropertyValue('--ed-meter').trim();
     const alert = () => get('#paletteEditor [role=alert]').textContent;
@@ -175,6 +177,8 @@ async function exerciseEditor(buildId) {
     }
     try {
         begin('initial rendering and lazy read');
+        if (!window.fixture) { throw Error('Missing offline host'); }
+        style = get('#acm-palette');
         check(window.__ACM_WEBVIEW_CLIENT__?.buildId === buildId, 'Stale client');
         check(document.body.dataset.acmSurface === (app ? 'app-sidecar' : 'ide'), 'Wrong surface');
         check(confirmed().activeId === profile.activeId && confirmed().rev === 7, 'Missing initial view');
@@ -553,8 +557,7 @@ async function exerciseEditor(buildId) {
             const file = pe('file');
             file.files = files.files;
             file.dispatchEvent(new Event('change', { bubbles: true }));
-            // Chromium's virtual timers can outrun File.arrayBuffer(). Observe the
-            // actual completion, including success replacing the entire fieldset.
+            // Observe file completion even when success replaces the whole fieldset.
             if (!usable(pe('import'))) {
                 await new Promise(resolve => {
                     const observer = new MutationObserver(() => {
@@ -671,6 +674,7 @@ async function exerciseEditor(buildId) {
     } finally {
         const summary = document.createElement('pre');
         summary.id = 'palette-result';
+        result.complete = section === 'complete' && !result.failure;
         summary.textContent = encodeURIComponent(JSON.stringify(result));
         document.body.replaceChildren(summary);
     }
@@ -678,37 +682,74 @@ async function exerciseEditor(buildId) {
 
 const chrome = [
     process.env.ACM_GATE_CHROMIUM, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome', ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
-        .filter(Boolean).map(base => join(base, 'Google/Chrome/Application/chrome.exe')),
+    '/Applications/Chromium.app/Contents/MacOS/Chromium', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean)
+        .flatMap(base => [join(base, 'Google/Chrome/Application/chrome.exe'), join(base, 'Microsoft/Edge/Application/msedge.exe')]),
 ].find(path => path && existsSync(path));
 assert.ok(chrome, 'Set ACM_GATE_CHROMIUM to an existing Chrome or Chromium binary');
+// A truncated run or the wrong page must never pass on a success marker alone.
+const scenarios = [
+    ['main', 360, 9], ['read-race', 23, 2], ['invalid-receipt', 32, 2],
+    ['wrong-apply', 32, 2], ['language', 93, 3], ['contrast-preview', 36, 2],
+];
 const fixture = await bundleFixture();
 for (const lang of ['zh', 'en']) {
     const dir = mkdtempSync(join(tmpdir(), 'acm-palette-editor-'));
+    const session = 'palette-' + randomUUID().slice(0, 8) + '-' + lang;
+    let scratch;
     try {
+        scratch = makeBrowserScratch(dir, session);
         const env = {
-            HOME: dir, USERPROFILE: dir, APPDATA: dir, LOCALAPPDATA: dir, TMP: dir, TEMP: dir, TMPDIR: dir,
+            HOME: dir, USERPROFILE: dir, APPDATA: join(dir, 'AppData', 'Roaming'), LOCALAPPDATA: join(dir, 'AppData', 'Local'),
+            TMP: scratch, TEMP: scratch, TMPDIR: scratch, AGENT_BROWSER_SOCKET_DIR: scratch,
+            AGENT_BROWSER_NO_WEBMCP: '1', AGENT_BROWSER_NO_VERSION_CHECK: '1', AGENT_BROWSER_DEFAULT_TIMEOUT: '25000',
             XDG_CONFIG_HOME: dir, XDG_CACHE_HOME: dir, XDG_STATE_HOME: dir, PATH: process.env.PATH,
-            ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+            ...Object.fromEntries(['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)']
+                .filter(key => process.env[key]).map(key => [key, process.env[key]])),
         };
+        for (const folder of [env.APPDATA, env.LOCALAPPDATA]) { mkdirSync(folder, { recursive: true }); }
         const path = join(dir, 'panel.html');
         writeFileSync(path, renderRestrictedFixture(fixture, lang, dir, env), { flag: 'wx', mode: 0o600 });
-        // Chromium's virtual clock exercises the production deadline without patching timers.
-        for (const scenario of ['main', 'read-race', 'invalid-receipt', 'wrong-apply', 'language', 'contrast-preview']) {
-            const html = execFileSync(chrome, [
-                '--headless', '--no-first-run', '--disable-background-networking', '--disable-component-update',
-                '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic',
-                '--user-data-dir=' + join(dir, scenario), '--virtual-time-budget=20000',
-                '--dump-dom', pathToFileURL(path).href + '#' + scenario,
-            ], { env, cwd: dir, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-            const encoded = html.match(/<pre id="palette-result">([^<]+)<\/pre>/)?.[1];
-            assert.ok(encoded, 'No completed browser result for ' + lang + '/' + scenario);
-            const result = JSON.parse(decodeURIComponent(encoded));
-            console.log(lang, scenario, JSON.stringify(result));
-            if (result.failure) { process.exitCode = 1; }
+        const flags = ['--no-first-run', '--disable-background-networking', '--disable-component-update',
+            '--host-resolver-rules=MAP * ~NOTFOUND', '--use-mock-keychain', '--password-store=basic'];
+        if (process.platform === 'darwin') { flags.push('--disable-gpu'); }
+        function browser(...command) {
+            const reply = JSON.parse(execFileSync('agent-browser', [
+                '--session', session, '--executable-path', chrome, '--profile', join(scratch, 'profile'),
+                '--allow-file-access', '--args', flags.join(','), '--json', ...command,
+            ], { env, cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 30_000, maxBuffer: 1024 * 1024 }));
+            assert.equal(reply.success, true, lang + ': ' + command[0]);
+            return reply.data;
+        }
+        browser('open', 'about:blank');
+        try {
+            browser('set', 'offline', 'on');
+            for (const [scenario, checks, sections] of scenarios) {
+                // A fragment alone would reuse the previous document. The
+                // marker waits for native file reads and the real 12-second deadline.
+                browser('open', pathToFileURL(path).href + '?case=' + scenario + '#' + scenario);
+                try {
+                    browser('wait', '#palette-result', '--state', 'attached');
+                } catch (error) {
+                    const stage = browser('eval', '({ready:document.readyState,fixture:!!window.fixture,step:document.documentElement.dataset.paletteStep})');
+                    throw Error('No completed browser result for ' + lang + '/' + scenario + ': ' + JSON.stringify(stage.result), { cause: error });
+                }
+                const encoded = browser('get', 'text', '#palette-result').text;
+                const result = JSON.parse(decodeURIComponent(encoded));
+                assert.equal(result.scenario, scenario, 'Stale palette document');
+                console.log(lang, scenario, JSON.stringify(result));
+                if (result.failure) { process.exitCode = 1; continue; }
+                assert.equal(result.complete, true, lang + '/' + scenario + ' did not finish');
+                assert.equal(result.checks, checks, lang + '/' + scenario + ' checks');
+                assert.equal(result.passed.length, sections, lang + '/' + scenario + ' sections');
+            }
+        } finally {
+            browser('close');
         }
     } finally {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+        const cleanup = { recursive: true, force: true, maxRetries: 6, retryDelay: 200 };
+        try { if (scratch) { rmSync(scratch, cleanup); } }
+        finally { rmSync(dir, cleanup); }
     }
 }

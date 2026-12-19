@@ -25,11 +25,11 @@
  *       `Safe Storage`, `Keychains`, `keytar`, `http-proxy`, upstream Google cloud APIs).
  *   (8) Explicit `'127.0.0.1'` loopback host enforcement on `.listen(...)` in `src/app/` & `app-plugin/`.
  *   (9) Zero runtime npm dependencies (`package.json` `dependencies` / `optionalDependencies`).
- *  (10) Compiled-bundle parity scan (auditing up-to-date on-disk bundles or zero-write in-memory
- *       `esbuild` compilations when pre-build artifacts are older than their `src/` entrypoints).
+ *  (10) Check required entry points, shipped bundles and in-memory builds of their current sources.
+ *       A timestamp alone cannot show whether a transitive dependency has changed.
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -1024,7 +1024,7 @@ export function auditSourceText(filePath, sourceText) {
         file === 'src/client/browser/cdp-overlay-main.ts'
         || file === 'dist-stage/client/cdp-overlay-client.js'
     ) {
-        const strippedComments = stripJsCommentsPreserveStrings(source);
+        const strippedComments = ts.createPrinter({ removeComments: true }).printFile(tree);
         for (const check of FORBIDDEN_CDP_OVERLAY_TOKEN_CHECKS) {
             if (check.re.test(strippedComments)) {
                 violations.push(`TOS-05 ${file}:1 (forbidden CDP overlay construct: ${check.label})`);
@@ -1038,12 +1038,6 @@ export function auditSourceText(filePath, sourceText) {
 /** Backward-compatible parameter order `(source, file)` used by legacy Phase 0 callers. */
 export function auditTos(sourceText, filePath) {
     return auditSourceText(filePath, sourceText);
-}
-
-function stripJsCommentsPreserveStrings(code) {
-    const sf = ts.createSourceFile('overlay.js', code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
-    const printer = ts.createPrinter({ removeComments: true });
-    return printer.printFile(sf);
 }
 
 function walkFiles(baseDir, relDir) {
@@ -1074,38 +1068,35 @@ function compileFreshBundleInMemory(repoRoot, entryRel, platform, format) {
     return res.outputFiles[0]?.text ?? '';
 }
 
-function loadGeneratedOrFreshBundle(repoRoot, artifactRel, entryRel, platform, format) {
-    const artifactAbs = join(repoRoot, artifactRel);
-    const entryAbs = join(repoRoot, entryRel);
-    if (existsSync(artifactAbs) && existsSync(entryAbs)) {
-        const artMtime = statSync(artifactAbs).mtimeMs;
-        const entryMtime = statSync(entryAbs).mtimeMs;
-        // Also check src/core mtime in case an imported src/core module changed more recently than the artifact
-        let newestCoreMtime = entryMtime;
-        const coreDir = join(repoRoot, 'src', 'core');
-        if (existsSync(coreDir)) {
-            for (const name of readdirSync(coreDir)) {
-                if (name.endsWith('.ts')) {
-                    newestCoreMtime = Math.max(newestCoreMtime, statSync(join(coreDir, name)).mtimeMs);
-                }
-            }
-        }
-        if (artMtime >= newestCoreMtime) {
-            return readFileSync(artifactAbs, 'utf8');
-        }
-    }
-    if (existsSync(entryAbs)) {
-        return compileFreshBundleInMemory(repoRoot, entryRel, platform, format);
-    }
-    return existsSync(artifactAbs) ? readFileSync(artifactAbs, 'utf8') : '';
-}
+const overlayBundle = 'dist-stage/client/cdp-overlay-client.js';
+const generatedBundles = new Map([
+    ['scripts/install-app-plugin.mjs', { entry: 'src/cli/install-app-plugin-entry.ts', platform: 'node', format: 'esm' }],
+    ['app-plugin/bin/agy-statusline.mjs', { entry: 'src/cli/agy-statusline-entry.ts', platform: 'node', format: 'esm' }],
+    [overlayBundle, { entry: 'src/client/browser/cdp-overlay-main.ts', platform: 'browser', format: 'iife' }],
+]);
+
+const requiredSources = [
+    'src/extension.ts', 'src/webview-panel.ts', 'src/client/browser/webview-main.ts',
+    'src/app/cdp-injector.ts', 'src/app/sidecar-runtime.ts', 'src/app/sidecar-server.ts',
+    'app-plugin/sidecars/context_monitor/main.mjs',
+    ...[...generatedBundles.values()].map(spec => spec.entry),
+];
 
 /**
  * Run the full repository 10-rule ToS static AST & compiled-bundle audit.
  */
 export function runRepositoryTosAudit(repoRoot = REPO_ROOT) {
     const violations = [];
-    const scannedFiles = [];
+    const scanned = new Set();
+    const missing = file => violations.push(`TOS-COVERAGE ${file}:1 (missing or empty audit target)`);
+    function audit(file, text) {
+        if (!text.trim() || (file === overlayBundle && text.length <= 200)) {
+            missing(file);
+            return;
+        }
+        scanned.add(file);
+        violations.push(...auditSourceText(file, text));
+    }
 
     // Rule (9): Zero runtime npm dependencies in package.json
     const pkgPath = join(repoRoot, 'package.json');
@@ -1114,12 +1105,7 @@ export function runRepositoryTosAudit(repoRoot = REPO_ROOT) {
         if (Object.keys(pkg.dependencies ?? {}).length > 0 || Object.keys(pkg.optionalDependencies ?? {}).length > 0) {
             violations.push('TOS-11 package.json:1 (runtime npm dependencies are forbidden)');
         }
-    }
-
-    const generatedBundles = new Map([
-        ['scripts/install-app-plugin.mjs', { entry: 'src/cli/install-app-plugin-entry.ts', platform: 'node', format: 'esm' }],
-        ['app-plugin/bin/agy-statusline.mjs', { entry: 'src/cli/agy-statusline-entry.ts', platform: 'node', format: 'esm' }],
-    ]);
+    } else { missing('package.json'); }
 
     const candidateFiles = ['src', 'app-plugin', 'scripts']
         .flatMap(dir => walkFiles(repoRoot, dir))
@@ -1131,25 +1117,31 @@ export function runRepositoryTosAudit(repoRoot = REPO_ROOT) {
         );
 
     for (const rel of candidateFiles) {
-        scannedFiles.push(rel);
-        const genSpec = generatedBundles.get(rel);
-        const text = genSpec
-            ? loadGeneratedOrFreshBundle(repoRoot, rel, genSpec.entry, genSpec.platform, genSpec.format)
-            : readFileSync(join(repoRoot, rel), 'utf8');
-        violations.push(...auditSourceText(rel, text));
+        if (!generatedBundles.has(rel)) { audit(rel, readFileSync(join(repoRoot, rel), 'utf8')); }
+    }
+    for (const rel of requiredSources) {
+        if (!scanned.has(rel)) { missing(rel); }
     }
 
-    // Rule (6) & (10): Always audit the compiled CDP overlay client bundle too
-    const cdpBundleText = loadGeneratedOrFreshBundle(
-        repoRoot,
-        'dist-stage/client/cdp-overlay-client.js',
-        'src/client/browser/cdp-overlay-main.ts',
-        'browser',
-        'iife',
-    );
-    if (cdpBundleText) {
-        scannedFiles.push('dist-stage/client/cdp-overlay-client.js');
-        violations.push(...auditSourceText('dist-stage/client/cdp-overlay-client.js', cdpBundleText));
+    // The installer and status line are tracked. The overlay is optional only before staging.
+    // Audit on-disk delivery and the current build, sharing the result when they are identical.
+    for (const [rel, { entry, platform, format }] of generatedBundles) {
+        const file = join(repoRoot, rel);
+        let shipped;
+        if (existsSync(file) && lstatSync(file).isFile()) {
+            shipped = readFileSync(file, 'utf8');
+            audit(rel, shipped);
+        } else if (rel !== overlayBundle || existsSync(join(repoRoot, 'dist-stage/client'))) {
+            missing(rel);
+        }
+        if (scanned.has(entry)) {
+            const fresh = compileFreshBundleInMemory(repoRoot, entry, platform, format);
+            if (fresh !== shipped) { audit(rel, fresh); }
+        }
+    }
+    const scannedFiles = [...scanned];
+    if (scannedFiles.length < 80) {
+        violations.push(`TOS-COVERAGE repository:1 (only ${scannedFiles.length} source and bundle targets)`);
     }
 
     return {

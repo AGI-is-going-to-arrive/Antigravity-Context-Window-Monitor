@@ -10,7 +10,7 @@
 | IDE extension | [activation](../src/extension.ts), [panel](../src/webview-panel.ts), [status bar](../src/statusbar.ts) | Tracks focus for that IDE window, renders a Webview and updates the native status item. |
 | CLI | [status line](../src/cli/agy-statusline-entry.ts), [usage scanner](../src/cli-usage-scanner.ts) | The optional status line reads one stdin payload. Separately, the monitor can scan local CLI records for the daily ledger. |
 
-[Discovery](../src/discovery.ts) identifies a local backend. The [RPC client](../src/rpc-client.ts) and [poll coordinator](../src/core/poll-coordinator.ts) limit repeated work across processes sharing that backend. Pausing one panel leaves other consumers independent. Host, lease and health activity can continue.
+[Discovery](../src/discovery.ts) identifies a local backend. The [RPC client](../src/rpc-client.ts) and [poll coordinator](../src/core/poll-coordinator.ts) limit repeated work across processes sharing that backend. The monitor discards late replies after an account or backend change, even if you switch back to the original account. Pausing one panel still allows other consumers and health checks to run.
 
 The App uses its Sidecar’s injected loopback connection. The IDE uses the current window’s built-in extension connection. If the host cannot provide a usable connection, the monitor waits. It does not switch accounts or probe another running instance. Saved history can remain visible while live data is unavailable. Older IDE builds that do not supply a connection, and WSL environments without loopback access to the backend, may lack live readings. An optional `agy usage` child process receives its own CLI environment with host control credentials removed.
 
@@ -18,13 +18,17 @@ The [App panel bridge](../src/app/host-bridge.ts) gives each snapshot poll a sin
 
 The [Sidecar](../src/app/sidecar-server.ts) can reuse a content hash when only the poll count changes on an immutable snapshot. It still builds the HTTP validator (`ETag`) for the requesting session, window and view. A filtered response, such as a snapshot with its tabs removed, must be checked against its own content.
 
-The monitor distinguishes host focus, a pinned main conversation and the member under inspection. A [context observation](../src/core/context-display.ts) describes the selected subject, window and available measurements. Changing subjects must invalidate stale readings. [Request history](../src/core/request-history.ts) and the [daily ledger](../src/daily-ledger.ts) aggregate different evidence.
+The monitor distinguishes host focus, a pinned main conversation and the member under inspection. A [context observation](../src/core/context-display.ts) describes the selected subject, window and available measurements. While a member is selected, the IDE rejects another member’s reading before caching it. A manual refresh, a privacy change or a delayed history update cannot display that rejected reading.
+
+The [IDE panel](../src/webview-panel.ts) defers routine updates while hidden or paused. On return it reads the latest host state once, unless still paused. Explicit clears supersede pending updates. A panel that supports the current tab names can receive each HTML fragment once. Older panels still receive the aliases they expect.
 
 The hosts share the [dashboard renderer](../src/webview-document.ts), [browser code](../src/client/browser) and [tab routes](../src/core/tab-routes.ts). Older links to `gm`, `calendar` and `models` resolve to Requests, Usage & Cost and Quotas. Edit browser source and run `npm run build:bundles` to refresh generated bundles. Published artifacts need no external npm packages at runtime.
 
 <a id="catalog"></a>
 
 ## Model discovery and pricing
+
+App and IDE share the [cost calculation](../src/core/live-cost.ts). A session estimate uses only the selected conversation’s calls. Today’s estimate includes active and settled ledger entries. The monitor checks the rate in effect when each call occurred. A missing cache write rate leaves the price unknown, while an explicit zero rate is valid.
 
 The host’s accepted status supplies the model picker. The [refresh logic](../src/core/model-catalog-refresh.ts) compares platform IDs, model IDs and labels. Adding, removing or renaming an entry starts a new round of optional `GetAvailableModels` requests on subsequent polls. Reordering the list, changing quota or selecting another existing entry alone does not. The monitor allows up to five attempts per round, stops after a useful response and ignores replies from a previous round.
 
@@ -39,6 +43,7 @@ The [catalog reader](../src/core/model-catalog-sync.ts) can learn names, aliases
 - **Offline restore.** The [tracker](../src/activity/tracker.ts) keeps valid v1.18.5 single-model checkpoints, token totals and the last processed step even when request history is unavailable. It can reconstruct missing details separately when steps return. A replay that disagrees with saved checkpoint counts or model totals cannot replace them.
 - **Error replay.** The [validator](../src/activity/helpers.ts) accepts the exact legacy `ERROR_MESSAGE` system marker with the fixed label `error` and no step fingerprint. Saving and reloading preserve its identity in the active timeline and both copies in each archive. Replaying the step does not add another error. Extra message text and unexpected fingerprints fail validation.
 - **Concurrent edits.** The [writer](../src/activity/persistence.ts) skips unchanged timelines. The [store](../src/durable-state.ts) keeps the original basis for comparing edits across reloads. Separate App and IDE events survive a settings refresh and subsequent saves. Identical events count once.
+- **Idle saves.** When activity changes during the IDE’s 30-second save interval, the IDE schedules a save even if no further activity arrives. It waits for any accounting poll in progress and can retry a failed save once while idle.
 
 If saved activity fails verification, the IDE warns you and can still register **Show Context Window Details**. The App Sidecar logs the failure. The affected session keeps new activity in memory only. Reloading can lose those events.
 
@@ -48,12 +53,15 @@ If saved activity fails verification, the IDE warns you and can still register *
 
 ## Request replay and ledger retries
 
-The App and IDE use selected TypeScript changes from [#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99). These changes add no Rust or WebAssembly.
+The [daily ledger](../src/daily-ledger.ts) can retain totals even when [request history](../src/core/request-history.ts) is incomplete. If the App host supplies initial paths without registering the workspace, older requests can be unavailable offline once the backend stops listing their conversations. [The 2.0.3 notes](releases/2.0.3.md#performance-and-limits) describe the observed limits.
+
+App and IDE use selected TypeScript changes from [#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99). These changes add no Rust or WebAssembly.
 
 - **Workspace snapshots.** The [tracker](../src/gm/tracker.ts) selects the conversations that belong to the workspace before copying them. The [parser](../src/gm/parser.ts) can share the same tool calls by step across requests in a conversation. A [read-only snapshot](../src/gm/types.ts) copies that table once, freezes the copy and reuses it only within that conversation and read. The live table stays mutable. Ordinary reads still get independent copies.
 - **Call matching.** Tool and cache details transfer only when each row uniquely identifies the other. Exact steps take priority over overlaps. Without steps, the same execution ID must identify just one call on each side. A row spanning two competing calls supplies neither with call-specific details. Fresh tool names and measured cache zeros take precedence over older data.
 - **Change detection.** The [summary comparison](../src/gm/summary.ts) checks normalized content, ignoring the fetch time. It compares each shared pair of tables once per comparison. Replacing a tool name without changing the table size still counts as a change.
 - **Ledger retries.** An in-memory index tracks confirmed call identities per conversation. Separate steps in one execution stay distinct. If a later step is confirmed first, an earlier retryable gap stays pending. On restore, the tracker rebuilds the index from saved identities. When a branch changes, it keeps confirmations only for the unchanged prefix. [Synthetic replay checks](qa/verification.md#replay) cover these cases.
+- **Shared totals.** Both hosts reload the merged ledger even when a quota reset moves the last active calls into settled usage. Pending calls survive the refresh. A call queued across midnight can be saved on retry without counting it twice.
 
 ## Antigravity terms
 
@@ -66,7 +74,8 @@ Do not use Antigravity credentials (such as OAuth tokens) or entitlements direct
 **Standalone debugging.** A process started explicitly with `--standalone-port` skips host language server discovery and does not use its credentials. It does not run `agy usage` automatically or inherit the App’s CDP switches for TopBar and Composer Ring. It can still read local monitor data. These limits apply to the debug process only. The App-managed Sidecar keeps its saved settings.
 
 - [Display identities](../src/core/display-identity.ts) depend on the panel and its authorization. Bound local panels can show cleaned titles and short project names while masking accounts and full paths. The shield replaces labels with aliases. Standalone views stay strict. A display setting cannot sanitize a file you already exported.
-- The monitor reads local telemetry. GitHub update checks and downloads use the [updater](../src/app/plugin-updater.ts). [Optional CDP overlays](cdp-overlays.md) connect to a local debugging port. Other local programs may also reach it. Neither App panel requires this option.
+- The monitor reads local telemetry. The [App updater](../src/app/plugin-updater.ts) uses GitHub Releases. It checks the installed version after acquiring the installation lock and again before replacing files. If the same or a newer version is already on disk, it leaves that package in place. Reload the plugin before checking again.
+- [Optional CDP overlays](cdp-overlays.md) connect to a local debugging port. Other local programs may also reach it. Neither App panel requires this option.
 - The [Global Rules editor](../src/global-rules.ts) can modify the selected user rules file. Confirm the displayed path, back it up and reload on a concurrent change. A repository’s `AGENTS.md` is read-only in this editor. Never overwrite the host’s `config.json` to enable the plugin.
 
 Newly written quota and usage records mask the full account identity even if its local part contains `|`. Earlier copies may contain part of an address. The upgrade does not rewrite archives or private backups just to remove older fragments.
@@ -98,4 +107,6 @@ The [quota coordinator](../src/core/quota-cap-runtime.ts) checks whether the est
 
 For [#95](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/95), the [SQLite reader](../src/core/sqlite-readonly.ts) opens eligible live databases read-only with their existing write-ahead log (`-wal`) and shared memory (`-shm`). It avoids repeated copies of the active database and log. For a database without a WAL, the reader may use a private, short-lived snapshot. A large collection can take several scans to warm up. Later scans reuse results for unchanged files. On macOS the reader first tries a copy-on-write clone for eligible large standalone databases on the same volume. Without clone support a private snapshot may still require a full copy. Unsafe, busy, unsupported or over-budget sources can yield incomplete or older readings. Leave SQLite side files intact and retry later.
 
-For CLI usage scans, the default aggregate budget is 64 MiB per scan. A live database, WAL and shared memory count together against the remaining budget. Standalone snapshots and JSON also have a 16 MiB default per-file limit. These are scanner limits. SQLite itself can update read marks in an existing shared-memory file even on a read-only connection. The reader skips incomplete WAL pairs and rollback journals. The scanner can retain the last complete result or show only the sources it could verify.
+For CLI usage scans, the default aggregate budget is 64 MiB per scan. A live database, WAL and shared memory count together against the remaining budget. Standalone snapshots and JSON also have a 16 MiB default per-file limit. The default row limits are 50,000 per file and 200,000 per scan. SQLite call rows and timestamp lookups share those limits. The scanner can retain the last complete result or show only the sources it could verify.
+
+SQLite can update read marks in an existing shared-memory file even on a read-only connection. The reader skips incomplete WAL pairs and rollback journals.

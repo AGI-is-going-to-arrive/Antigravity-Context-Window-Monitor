@@ -739,7 +739,7 @@ async function executeAgyUsageCore(options: AgyUsageRunOptions = {}): Promise<In
     const platform = options.platform ?? process.platform;
     const env = options.env ?? process.env;
     const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? Math.round(options.timeoutMs)
+        ? Math.max(1, Math.round(options.timeoutMs))
         : DEFAULT_AGY_USAGE_TIMEOUT_MS;
     const startedAtMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
         ? Math.round(options.nowMs)
@@ -774,7 +774,10 @@ async function executeAgyUsageCore(options: AgyUsageRunOptions = {}): Promise<In
         timeoutMs,
         signal: options.signal,
         execFileImpl: execImpl,
-    });
+    }).catch(() => ({
+        // execFile can reject before its callback runs. Its exception may include the environment.
+        status: 'spawn_error' as const, stdout: '', stderr: '', errorMessage: 'Failed to execute agy usage.',
+    }));
     const elapsedMs = Math.max(0, Date.now() - realStart);
     const completedAtMs = startedAtMs + elapsedMs;
 
@@ -930,19 +933,43 @@ interface ActiveAgyFlightEntry {
     launchAccountVerified: boolean;
 }
 
+// Preserve wall timestamps for display. A wall clock correction cannot add
+// time to an existing cooldown or revive it once monotonic time has elapsed.
+interface CooldownStamp { at: number; tick: number }
 interface ContextCooldownRecord {
-    lastAutoAttemptAtMs: number | null;
-    lastManualAttemptAtMs: number | null;
-    lastSuccessAtMs: number | null;
+    auto?: CooldownStamp;
+    manual?: CooldownStamp;
+    success?: CooldownStamp;
+}
+
+function remainingMs(duration: number, now: number, stamp?: CooldownStamp): number {
+    if (!stamp) { return 0; }
+    const elapsed = Math.max(now - stamp.at, Math.floor(performance.now() - stamp.tick), 0);
+    return Math.max(0, duration - elapsed);
+}
+
+function autoRemainingMs(duration: number, now: number, record: ContextCooldownRecord): number {
+    return Math.max(remainingMs(duration, now, record.auto), remainingMs(duration, now, record.success));
+}
+
+/** A second caller can abandon its wait without touching the owner's process. */
+async function waitForUsage(pending: Promise<InternalAgyRunOutcome>, signal: AbortSignal) {
+    if (signal.aborted) { return null; }
+    let cancel!: () => void;
+    const aborted = new Promise<null>(resolve => { cancel = () => resolve(null); });
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+        return await Promise.race([pending, aborted]);
+    } finally {
+        signal.removeEventListener('abort', cancel);
+    }
 }
 
 export class AgyUsageCliRunner {
     private readonly baseConfig: AgyUsageRunnerConfig;
     private readonly inFlightByContext = new Map<string, ActiveAgyFlightEntry>();
     private readonly cooldownByContext = new Map<string, ContextCooldownRecord>();
-    private lastAutoAttemptAtMs: number | null = null;
-    private lastManualAttemptAtMs: number | null = null;
-    private lastSuccessAtMs: number | null = null;
+    private readonly latest: ContextCooldownRecord = {};
     private lastSuccessSummary: UserQuotaSummary | null = null;
     private lastSuccessCliEmail: string | null = null;
     private lastSuccessContextKey: string | null = null;
@@ -965,22 +992,13 @@ export class AgyUsageCliRunner {
         const now = typeof nowMs === 'number' && Number.isFinite(nowMs)
             ? Math.round(nowMs)
             : (this.baseConfig.now ? this.baseConfig.now() : Date.now());
-        const autoCooldownMs = this.resolveAutoCooldownMs();
-        const manualCooldownMs = this.resolveManualCooldownMs();
-
-        const autoRef = maxTimestamp(this.lastAutoAttemptAtMs, this.lastSuccessAtMs);
-        const autoRemaining = autoRef !== null ? Math.max(0, autoCooldownMs - (now - autoRef)) : 0;
-        const manualRemaining = this.lastManualAttemptAtMs !== null
-            ? Math.max(0, manualCooldownMs - (now - this.lastManualAttemptAtMs))
-            : 0;
-
         return {
             inFlight: this.inFlightByContext.size > 0,
-            lastSuccessAtMs: this.lastSuccessAtMs,
-            lastAutoAttemptAtMs: this.lastAutoAttemptAtMs,
-            lastManualAttemptAtMs: this.lastManualAttemptAtMs,
-            autoCooldownRemainingMs: autoRemaining,
-            manualCooldownRemainingMs: manualRemaining,
+            lastSuccessAtMs: this.latest.success?.at ?? null,
+            lastAutoAttemptAtMs: this.latest.auto?.at ?? null,
+            lastManualAttemptAtMs: this.latest.manual?.at ?? null,
+            autoCooldownRemainingMs: autoRemainingMs(this.resolveAutoCooldownMs(), now, this.latest),
+            manualCooldownRemainingMs: remainingMs(this.resolveManualCooldownMs(), now, this.latest.manual),
             lastStatus: this.lastStatus,
             ...(this.lastErrorMessage ? { lastErrorMessage: this.lastErrorMessage } : {}),
             lastBinaryPath: this.lastBinaryPath,
@@ -992,6 +1010,13 @@ export class AgyUsageCliRunner {
         const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
             ? Math.round(options.nowMs)
             : (this.baseConfig.now ? this.baseConfig.now() : Date.now());
+
+        const cancelled = () => buildCallerScopedRunResult({
+            ok: false, status: 'aborted', summary: null, binaryPath: null, durationMs: 0,
+            completedAtMs: nowMs, cachedFromAtMs: null, cliAccountEmail: null,
+            errorMessage: 'Aborted agy usage request.',
+        }, trigger, options);
+        if (options.signal?.aborted) { return cancelled(); }
 
         const mergedOptions: AgyUsageRunOptions = {
             ...this.baseConfig,
@@ -1010,7 +1035,10 @@ export class AgyUsageCliRunner {
         // never re-attest caller-supplied `accountVerified: true` across distinct account contexts when CLI omits email.
         const existingFlight = this.inFlightByContext.get(contextKey);
         if (existingFlight) {
-            const sharedOutcome = await existingFlight.promise;
+            const sharedOutcome = options.signal
+                ? await waitForUsage(existingFlight.promise, options.signal)
+                : await existingFlight.promise;
+            if (!sharedOutcome || options.signal?.aborted) { return cancelled(); }
             const conflictingLaunchAccount = Boolean(
                 existingFlight.launchEmail && callerEmail && callerEmail !== existingFlight.launchEmail,
             );
@@ -1022,8 +1050,8 @@ export class AgyUsageCliRunner {
                     ? true
                     : undefined);
             const postJoinCooldown = this.cooldownByContext.get(contextKey);
-            const joinedCooldownMs = trigger === 'manual' && postJoinCooldown?.lastManualAttemptAtMs != null
-                ? Math.max(0, this.resolveManualCooldownMs() - Math.max(0, sharedOutcome.completedAtMs - postJoinCooldown.lastManualAttemptAtMs))
+            const joinedCooldownMs = trigger === 'manual'
+                ? remainingMs(this.resolveManualCooldownMs(), sharedOutcome.completedAtMs, postJoinCooldown?.manual)
                 : 0;
             return buildCallerScopedRunResult(
                 sharedOutcome,
@@ -1037,17 +1065,11 @@ export class AgyUsageCliRunner {
         }
 
         // Cooldown enforcement before spawning `agy` (scoped per contextKey so distinct auth/binary contexts never block each other)
-        const ctxCooldown = this.cooldownByContext.get(contextKey);
-        const autoCooldownMs = this.resolveAutoCooldownMs();
+        const ctxCooldown = this.cooldownByContext.get(contextKey) ?? {};
         const manualCooldownMs = this.resolveManualCooldownMs();
-        const ctxAutoRef = maxTimestamp(ctxCooldown?.lastAutoAttemptAtMs ?? null, ctxCooldown?.lastSuccessAtMs ?? null);
-        const ctxAutoRemaining = ctxAutoRef !== null ? Math.max(0, autoCooldownMs - (nowMs - ctxAutoRef)) : 0;
-        const ctxManualRemaining = ctxCooldown?.lastManualAttemptAtMs !== null && ctxCooldown?.lastManualAttemptAtMs !== undefined
-            ? Math.max(0, manualCooldownMs - (nowMs - ctxCooldown.lastManualAttemptAtMs))
-            : 0;
         const activeCooldownRemaining = trigger === 'manual'
-            ? ctxManualRemaining
-            : ctxAutoRemaining;
+            ? remainingMs(manualCooldownMs, nowMs, ctxCooldown.manual)
+            : autoRemainingMs(this.resolveAutoCooldownMs(), nowMs, ctxCooldown);
 
         if (activeCooldownRemaining > 0) {
             this.lastStatus = 'cooldown';
@@ -1079,24 +1101,15 @@ export class AgyUsageCliRunner {
                 durationMs: 0,
                 completedAtMs: nowMs,
                 cooldownRemainingMs: activeCooldownRemaining,
-                cachedFromAtMs: canReuseCachedSummary ? this.lastSuccessAtMs : null,
+                cachedFromAtMs: canReuseCachedSummary ? this.latest.success?.at ?? null : null,
                 ...scope,
             };
         }
 
-        const nextCtxCooldown: ContextCooldownRecord = {
-            lastAutoAttemptAtMs: ctxCooldown?.lastAutoAttemptAtMs ?? null,
-            lastManualAttemptAtMs: ctxCooldown?.lastManualAttemptAtMs ?? null,
-            lastSuccessAtMs: ctxCooldown?.lastSuccessAtMs ?? null,
-        };
-        if (trigger === 'manual') {
-            this.lastManualAttemptAtMs = nowMs;
-            nextCtxCooldown.lastManualAttemptAtMs = nowMs;
-        } else {
-            this.lastAutoAttemptAtMs = nowMs;
-            nextCtxCooldown.lastAutoAttemptAtMs = nowMs;
-        }
-        this.cooldownByContext.set(contextKey, nextCtxCooldown);
+        const kind = trigger === 'manual' ? 'manual' : 'auto';
+        const attempt = { at: nowMs, tick: performance.now() };
+        this.latest[kind] = ctxCooldown[kind] = attempt;
+        this.cooldownByContext.set(contextKey, ctxCooldown);
 
         const runPromise = processAgyFlights.run(JSON.stringify([contextKey, callerEmail]), options.signal, async signal => {
             const work = () => executeAgyUsageCore({ ...mergedOptions, signal });
@@ -1127,7 +1140,7 @@ export class AgyUsageCliRunner {
             this.lastBinaryPath = outcome.binaryPath;
         }
         if (outcome.ok && outcome.summary) {
-            this.lastSuccessAtMs = outcome.completedAtMs;
+            this.latest.success = { at: outcome.completedAtMs, tick: performance.now() };
             this.lastSuccessSummary = cloneUserQuotaSummary(outcome.summary);
             this.lastSuccessCliEmail = outcome.cliAccountEmail;
             this.lastSuccessContextKey = contextKey;
@@ -1136,18 +1149,18 @@ export class AgyUsageCliRunner {
             this.lastSuccessUnattributed = outcome.sharedUnattributed === true;
             const latestCtx = this.cooldownByContext.get(contextKey);
             if (latestCtx) {
-                latestCtx.lastSuccessAtMs = outcome.completedAtMs;
+                latestCtx.success = this.latest.success;
             }
         }
         const freshCooldownRemainingMs = trigger === 'manual'
-            ? Math.max(0, manualCooldownMs - Math.max(0, outcome.completedAtMs - nowMs))
+            ? remainingMs(manualCooldownMs, outcome.completedAtMs, attempt)
             : 0;
         return buildCallerScopedRunResult(outcome, trigger, options, freshCooldownRemainingMs);
     }
 
     resetCooldowns(): void {
-        this.lastAutoAttemptAtMs = null;
-        this.lastManualAttemptAtMs = null;
+        delete this.latest.auto;
+        delete this.latest.manual;
         this.cooldownByContext.clear();
     }
 
@@ -1168,10 +1181,4 @@ export class AgyUsageCliRunner {
 
 export function createAgyUsageCliRunner(config: AgyUsageRunnerConfig = {}): AgyUsageCliRunner {
     return new AgyUsageCliRunner(config);
-}
-
-function maxTimestamp(a: number | null, b: number | null): number | null {
-    if (a === null) { return b; }
-    if (b === null) { return a; }
-    return Math.max(a, b);
 }

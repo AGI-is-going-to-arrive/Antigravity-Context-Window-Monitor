@@ -1430,37 +1430,13 @@ describe('[cli-usage-scanner-unit]', () => {
 
 
     describe('Multi-Currency Engine & Subscription ROI Estimator', () => {
-        it('supports all 10 required currency presets (incl. CAD) and custom FX rate overrides', () => {
-            expect(CURRENCY_CODES).toEqual(['USD', 'CNY', 'EUR', 'JPY', 'GBP', 'KRW', 'HKD', 'TWD', 'CAD', 'AUD']);
-            for (const code of CURRENCY_CODES) {
-                const preset = CURRENCY_PRESETS[code];
-                expect(preset.defaultRatePerUsd).toBeGreaterThan(0);
-                expect(formatCurrencyAmount(10, code)).toContain(preset.symbol);
-            }
-
-            // Default USD formatting matches standard USD style & disambiguates CAD / AUD / JPY
-            expect(formatCurrencyAmount(12.34, 'USD')).toBe('$12.34');
-            expect(formatDualCurrencyAmount(12.34, 'USD')).toBe('$12.34');
-            expect(formatCurrencyAmount(10, 'CAD')).toBe('CA$13.80');
-            expect(formatCurrencyAmount(10, 'AUD')).toBe('A$15.40');
-            expect(formatCurrencyAmount(Number.NaN, 'CNY')).toBe('—');
-            expect(formatCurrencyAmount(Number.POSITIVE_INFINITY, 'USD')).toBe('—');
-            expect(formatCurrencyAmount(0, 'CNY', { zeroAsDash: true })).toBe('—');
-
-            // Custom FX rate override
+        it('round-trips custom rates through the CLI currency exports', () => {
             const cnyCustom = { code: 'CNY' as const, customRatePerUsd: 7.5 };
             expect(resolveCurrencyConfig(cnyCustom).isCustomRate).toBe(true);
             expect(convertUsdToCurrency(10, cnyCustom)).toBeCloseTo(75, 6);
             expect(convertCurrencyToUsd(75, cnyCustom)).toBeCloseTo(10, 6);
             expect(formatCurrencyAmount(10, cnyCustom)).toBe('¥75.00');
             expect(formatDualCurrencyAmount(10, cnyCustom)).toBe('¥75.00 ($10.00)');
-
-            // Zero-decimal currencies (JPY, KRW) & TWD standard 2dp vs compact 0dp
-            expect(formatCurrencyAmount(10, 'JPY')).toBe('JP¥1,540');
-            expect(formatCurrencyAmount(10, 'JPY', { mode: 'compact' })).toBe('JP¥1,540');
-            expect(formatCurrencyAmount(10, 'KRW')).toBe('₩13,900');
-            expect(formatCurrencyAmount(10, 'TWD')).toBe('NT$324.00');
-            expect(formatCurrencyAmount(10, 'TWD', { mode: 'compact' })).toBe('NT$324');
 
             // Invalid custom FX rate falls back cleanly to preset default
             expect(resolveCurrencyConfig({ code: 'EUR', customRatePerUsd: -2 }).ratePerUsd).toBe(CURRENCY_PRESETS.EUR.defaultRatePerUsd);
@@ -1474,25 +1450,18 @@ describe('[cli-usage-scanner-unit]', () => {
                 'google-ai-ultra-20x',
                 'custom',
             ]);
-            expect(SUBSCRIPTION_PLAN_PRESETS['google-ai-pro'].monthlyUsd).toBe(19.99);
-            expect(SUBSCRIPTION_PLAN_PRESETS['google-ai-ultra-5x'].monthlyUsd).toBe(99.99);
-            expect(SUBSCRIPTION_PLAN_PRESETS['google-ai-ultra-20x'].monthlyUsd).toBe(199.99);
-
-            expect(isSubscriptionPlanPresetId('google-ai-pro')).toBe(true);
-            expect(isSubscriptionPlanPresetId('google-ai-ultra-5x')).toBe(true);
-            expect(isSubscriptionPlanPresetId('google-ai-ultra-20x')).toBe(true);
+            for (const [plan, fee] of [
+                ['google-ai-pro', 19.99], ['google-ai-ultra-5x', 99.99], ['google-ai-ultra-20x', 199.99],
+            ] as const) {
+                expect(SUBSCRIPTION_PLAN_PRESETS[plan].monthlyUsd, plan).toBe(fee);
+                expect(isSubscriptionPlanPresetId(plan), plan).toBe(true);
+                expect(normalizeSubscriptionPlanId(plan), plan).toBe(plan);
+                expect(normalizeSubscriptionPlanId('', fee), plan).toBe(plan);
+            }
             expect(isSubscriptionPlanPresetId('google-ai-ultra')).toBe(false);
-
-            // Centralized normalization & backward-compatible legacy 'google-ai-ultra' migration
-            expect(normalizeSubscriptionPlanId('google-ai-pro')).toBe('google-ai-pro');
-            expect(normalizeSubscriptionPlanId('google-ai-ultra-5x')).toBe('google-ai-ultra-5x');
-            expect(normalizeSubscriptionPlanId('google-ai-ultra-20x')).toBe('google-ai-ultra-20x');
             expect(normalizeSubscriptionPlanId('google-ai-ultra')).toBe('google-ai-ultra-20x');
             expect(normalizeSubscriptionPlanId('google-ai-ultra', 249.99)).toBe('google-ai-ultra-20x');
             expect(normalizeSubscriptionPlanId('google-ai-ultra', 99.99)).toBe('google-ai-ultra-5x');
-            expect(normalizeSubscriptionPlanId('', 19.99)).toBe('google-ai-pro');
-            expect(normalizeSubscriptionPlanId('', 99.99)).toBe('google-ai-ultra-5x');
-            expect(normalizeSubscriptionPlanId('', 199.99)).toBe('google-ai-ultra-20x');
             expect(normalizeSubscriptionPlanId('', 49.0)).toBe('custom');
             expect(normalizeSubscriptionPlanId('', null)).toBe('none');
 
@@ -1955,8 +1924,7 @@ describe('[agy-statusline]', () => {
         });
 
         it('formats all 10 currencies via src/core/currency.ts with symbol disambiguation & decimal rules', () => {
-            expect(CURRENCY_CODES).toHaveLength(10);
-            const expectedSymbols: Record<string, string> = {
+            const expectedSymbols: Record<(typeof CURRENCY_CODES)[number], string> = {
                 USD: '$0.42',
                 CNY: '¥3.05',
                 EUR: '€0.39',

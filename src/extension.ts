@@ -167,11 +167,11 @@ import { SwarmMemberInventory } from './core/swarm-member-inventory';
 import { CascadeStatus, MAX_BACKOFF_INTERVAL_MS, MAX_DISCOVERY_BACKOFF_MS, COMPRESSION_PERSIST_POLLS } from './constants';
 import { QuotaTracker } from './quota-tracker';
 import { GMTracker, GMSummary, GMTrackerState, slimSummaryForPersistence } from './gm-tracker';
-import { PricingStore, calculateLedgerModelCosts, costFromTokens, findPricingForDate, normalizeOrchestratorPricingMode, selectPricingModel, type OrchestratorPricingMode } from './pricing-store';
+import { liveCosts, sessionCosts } from './core/live-cost';
+import { PricingStore, costFromTokens, findPricingForDate, normalizeOrchestratorPricingMode, selectPricingModel, type OrchestratorPricingMode } from './pricing-store';
 import { DailyStore, type DailyStoreState } from './daily-store';
 import { MonitorStore } from './monitor-store';
 import {
-    calculateSettledEntryCosts,
     flushLateDaysToDailyStoreAsync,
     performDailyArchivalAsync,
     type DailyArchivalContext,
@@ -322,8 +322,10 @@ let billingDaysMap: Record<string, number> = {};
 /** Last archived local date key ('YYYY-MM-DD'), used to detect date rollover. */
 let lastArchivalDateKey: string = '';
 
-/** Throttle activity persistence: max once per 30s */
-let lastActivityPersistTime = 0;
+const ACTIVITY_SAVE_INTERVAL_MS = 30_000;
+let nextActivitySaveMs = 0;
+let activitySavePending: 'changed' | 'retry' | undefined;
+let activitySaveTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** Extension context reference — needed for workspaceState persistence. */
 let extensionContext: vscode.ExtensionContext;
@@ -713,8 +715,7 @@ function mapCatalogProvenanceToObservation(
 }
 
 function computeScopedConversationSpeed(
-    summary: GMSummary | null,
-    cascadeId: string | null,
+    conv: GMSummary['conversations'][number] | undefined,
     speedMode: 'decode' | 'e2e',
     isStreaming = false,
 ): {
@@ -723,10 +724,6 @@ function computeScopedConversationSpeed(
     callId: string | null;
     metric: WeightedSpeedMetricSummary | null;
 } {
-    if (!summary || !cascadeId) {
-        return { tps: null, scope: 'none', callId: null, metric: null };
-    }
-    const conv = summary.conversations.find(c => c.cascadeId === cascadeId);
     if (!conv || conv.calls.length === 0) {
         return { tps: null, scope: 'none', callId: null, metric: null };
     }
@@ -742,7 +739,7 @@ function computeScopedConversationSpeed(
         return {
             tps: metric.latestTokPerSec,
             scope: 'latest_call',
-            callId: latestCall?.executionId || `${cascadeId}:${conv.calls.length - 1}`,
+            callId: latestCall?.executionId || `${conv.cascadeId}:${conv.calls.length - 1}`,
             metric,
         };
     }
@@ -855,17 +852,18 @@ export function buildIdePublishedObservation(
         tokenSource = 'tracker_usage';
     }
 
-    const summary = options?.summary !== undefined
-        ? options.summary
-        : (typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary('readonly') : lastGMSummary);
+    const summary = !subjectCascadeId || isZeroStepFresh ? null
+        : options?.summary !== undefined ? options.summary
+        : typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary('readonly') : lastGMSummary;
+    const conversation = summary?.conversations.find(c => c.cascadeId === subjectCascadeId);
     const speedMode = sharedAppSettings.speedMetricMode;
     const obsNowMs = options?.nowMs ?? Date.now();
     const speedInfo = isZeroStepFresh
         ? { tps: null, scope: 'none' as const, callId: null, metric: null }
-        : computeScopedConversationSpeed(summary, subjectCascadeId, speedMode, usage.status === CascadeStatus.RUNNING);
+        : computeScopedConversationSpeed(conversation, speedMode, usage.status === CascadeStatus.RUNNING);
     latestSpeedMetric = speedInfo.metric;
     if (!isZeroStepFresh && subjectCascadeId) {
-        const convCalls = summary?.conversations.find(c => c.cascadeId === subjectCascadeId)?.calls ?? [];
+        const convCalls = conversation?.calls ?? [];
         const ttlKey = {
             account: cachedUserInfo?.email || currentAccountEmail || 'default',
             backend: cachedLsInfo ? getLsAuthority(cachedLsInfo) : 'default',
@@ -909,12 +907,10 @@ export function buildIdePublishedObservation(
     if (typeof statusBar !== 'undefined') {
         statusBar.setPromptCacheTtl(latestPromptCacheTtl);
     }
-    const scopedCost = isZeroStepFresh || !subjectCascadeId
-        ? null
-        : (() => {
-            const c = computeLiveCostSnapshot(summary, subjectCascadeId);
-            return c.sessionCostUsd > 0 ? c.sessionCostUsd : null;
-        })();
+    const cost = conversation?.calls.length
+        ? sessionCosts(conversation.calls, pricingStore?.getCustom() ?? {}, sharedAppSettings.orchestratorPricingMode).sessionCostUsd
+        : 0;
+    const scopedCost = cost > 0 ? cost : null;
 
     const extraThresholds = limits?.compactionThreshold && limits.compactionThreshold > 0
         ? [{ id: 'checkpointer_trigger', label: 'Compaction trigger', tokens: limits.compactionThreshold }]
@@ -1320,20 +1316,8 @@ export function syncFromDurableStateIfChanged(refreshUi = true): boolean {
     restoreAccountSnapshots();
     restoreBillingDays();
 
-    // Re-hydrate DailyLedger if disk has newer date or additional records
-    const diskLedger = durableFileGlobalState.get<DailyLedgerState | undefined>('dailyLedgerState', undefined);
-    if (diskLedger && dailyLedger) {
-        if (diskLedger.dateKey === dailyLedger.dateKey) {
-            const restored = DailyLedger.restore(diskLedger);
-            restored.setSurface('ide');
-            if (restored.getTodayActive().length >= dailyLedger.getTodayActive().length
-                && restored.getSettledEntries().length >= dailyLedger.getSettledEntries().length) {
-                dailyLedger = restored;
-            }
-        } else if (diskLedger.dateKey && diskLedger.dateKey > dailyLedger.dateKey) {
-            dailyLedger = DailyLedger.restore(diskLedger);
-            dailyLedger.setSurface('ide');
-        }
+    if (dailyLedger) {
+        dailyLedger = dailyLedger.withMergedState(durableFileGlobalState.get<DailyLedgerState | undefined>('dailyLedgerState', undefined));
     }
 
     // Apply live runtime side effects
@@ -3283,58 +3267,6 @@ export function buildUsageScopeTrajectories(
     return [activeTrajectory, ...scope];
 }
 
-function computeLiveCostSnapshot(
-    summary: GMSummary | null,
-    activeCascadeId?: string,
-): { todayCostUsd: number; todayHasUnpriced: boolean; sessionCostUsd: number; sessionHasUnpriced: boolean } {
-    const custom = pricingStore?.getCustom() ?? {};
-    const orchMode = sharedAppSettings.orchestratorPricingMode;
-
-    // Today's total from DailyLedger (active + settled)
-    let todayCostUsd = 0;
-    let todayHasUnpriced = false;
-    if (typeof dailyLedger !== 'undefined') {
-        for (const bucket of dailyLedger.getTodayActive()) {
-            for (const [modelKey, ms] of Object.entries(bucket.modelStats)) {
-                if (ms.calls <= 0) { continue; }
-                const res = calculateLedgerModelCosts(modelKey, ms, bucket, custom, undefined, orchMode);
-                todayCostUsd += res.totalCost;
-                if (!res.pricing) { todayHasUnpriced = true; }
-            }
-        }
-        for (const entry of dailyLedger.getSettledEntries()) {
-            todayCostUsd += calculateSettledEntryCosts(entry, dailyLedger.dateKey, custom, orchMode).totalCost;
-            if (!todayHasUnpriced && entry.totalCalls > 0 && entry.modelCalls) {
-                for (const [modelKey, calls] of Object.entries(entry.modelCalls)) {
-                    if (calls > 0 && !findPricingForDate(modelKey, custom, entry.settledAt, undefined, orchMode)) {
-                        todayHasUnpriced = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Active conversation cost strictly scoped to activeCascadeId (NEVER fall back to
-    // other conversations' calls when a specific conversation has 0 calls!).
-    let sessionCostUsd = 0;
-    let sessionHasUnpriced = false;
-    if (summary && activeCascadeId) {
-        const calls = summary.conversations.find(c => c.cascadeId === activeCascadeId)?.calls ?? [];
-        for (const call of calls) {
-            const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, custom);
-            const pricing = findPricingForDate(pricingModel, custom, call.createdAt || '', undefined, orchMode);
-            if (pricing) {
-                sessionCostUsd += costFromTokens(call, pricing);
-            } else {
-                sessionHasUnpriced = true;
-            }
-        }
-    }
-
-    return { todayCostUsd, todayHasUnpriced, sessionCostUsd, sessionHasUnpriced };
-}
-
 function getIdeKnownAccountCount(): number {
     return countDistinctKnownAccounts({
         emails: [cachedUserInfo?.email, currentAccountEmail],
@@ -3457,6 +3389,7 @@ function observeIdeQuotaCaps(
         configs?: readonly ModelConfig[];
         quotaSummary?: UserQuotaSummary | null;
         includeAccountCalls?: boolean;
+        gmSummary?: GMSummary | null;
     },
 ): boolean {
     const account = overrideOpts?.account !== undefined && overrideOpts.account !== null && overrideOpts.account.trim()
@@ -3475,7 +3408,8 @@ function observeIdeQuotaCaps(
     const quotaSummary = overrideOpts?.quotaSummary !== undefined
         ? overrideOpts.quotaSummary
         : (account === UNVERIFIED_CLI_ACCOUNT_KEY ? unverifiedIdeCliQuotaSummary : (canUseBackendConfigs ? cachedQuotaSummary : null));
-    const gmSummary = typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary('readonly') : lastGMSummary;
+    const gmSummary = overrideOpts?.gmSummary !== undefined ? overrideOpts.gmSummary
+        : typeof gmTracker !== 'undefined' ? gmTracker.getUiSummary('readonly') : lastGMSummary;
     const observed = observeQuotaCapFromTelemetry({
         estimator: quotaCapCoordinator.estimator,
         account,
@@ -3930,7 +3864,6 @@ function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
     const gmSummary = gmTracker.getUiSummary('readonly');
     const gmFullSummary = gmTracker.getUiFullSummary('readonly');
     const activeId = panelCascadeId();
-    const costs = computeLiveCostSnapshot(gmSummary, activeId);
     const workspaceUris = getWorkspaceUris();
     const workspaceUri = workspaceUris[0];
     const isCustomActive = isCustomModel(currentUsage?.model, currentUsage?.modelDisplayName);
@@ -3949,6 +3882,7 @@ function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
     );
     const root = lastPublishedObservation?.rootCascadeId;
     const custom = pricingStore.getCustom();
+    const costs = liveCosts(dailyLedger, gmSummary, activeId, custom, sharedAppSettings.orchestratorPricingMode);
     const group = root ? lastSwarmTopology?.groupsByRootId.get(root) : undefined;
     const swarmConversations = group ? gmTracker.getGroupCostConversations([group.rootId, ...group.memberIds]) : [];
     const swarmGroupCost = priceSwarmGroup(group, swarmConversations, call => {
@@ -3977,7 +3911,7 @@ function makePanelPayload(extra: Partial<PanelPayload> = {}): PanelPayload {
         accountSnapshots: getAccountSnapshotArray(),
         ledgerDateKey: dailyLedger.dateKey,
         todayLedgerActive: dailyLedger.getTodayActive(),
-        customPricing: pricingStore.getCustom(),
+        customPricing: custom,
         ledgerSettled: dailyLedger.getSettledEntries(),
         orchestratorSettings: cachedOrchestratorSettings,
         quotaSummary: resolveIdeDisplayQuotaSummary(),
@@ -4653,7 +4587,7 @@ function recordGMCallsIntoDailyLedgerDetailed(): { added: number; extracted: num
         log(`[DailyLedger] cleared dedup IDs for reverted conversation ${diagnosticAliasMap.aliasConversation(cid)}`);
     }
     let added = 0;
-    if (newEntries.length > 0) {
+    if (newEntries.length > 0 || dailyLedger.hasPendingClockSkewCalls) {
         const ledgerDateBeforeRecord = dailyLedger.dateKey;
         const ledgerNormalizedBeforeRecord = dailyLedger.normalizeIfStaleEmpty();
         if (ledgerNormalizedBeforeRecord) {
@@ -4671,13 +4605,13 @@ function recordGMCallsIntoDailyLedgerDetailed(): { added: number; extracted: num
         added = detailed.added;
         const nonAdded = detailed.statuses.filter(s => s !== 'added').length;
         log(`[DailyLedger] extracted=${newEntries.length} added=${detailed.added} non_added=${nonAdded} advance=${detailed.contiguousAdvanceCount}`);
-        if (detailed.added > 0) {
+        if (detailed.added > 0 || detailed.stagedAdded) {
             lastGmCallActivityMs = Date.now();
             durableGlobalState.update('dailyLedgerState', dailyLedger.serialize());
         }
         if (detailed.contiguousAdvanceCount > 0 || detailed.statuses.some(s => s !== 'retryable')) {
             gmTracker.markLedgerEntriesRecorded(newEntries, detailed.statuses);
-        } else {
+        } else if (newEntries.length > 0) {
             log('[DailyLedger] ledger positions retained for retry because all entries were retryable');
         }
     }
@@ -4768,8 +4702,55 @@ async function performDailyArchival(force = false, activeLs?: LSInfo | null): Pr
 
 // ─── Activation ───────────────────────────────────────────────────────────────
 
-async function persistActivityTracker(): Promise<void> {
-    await activityWriter?.save(durableState, activityTracker, log);
+async function persistActivityTracker(): Promise<boolean> {
+    // Startup verification can deliberately disable writes for this whole session.
+    return activityWriter ? activityWriter.save(durableState, activityTracker, log) : true;
+}
+
+function resetActivitySave(): void {
+    if (activitySaveTimer) { clearTimeout(activitySaveTimer); }
+    activitySaveTimer = undefined;
+    nextActivitySaveMs = 0;
+    activitySavePending = undefined;
+}
+
+// Save the last change even when the backend becomes idle or disconnected.
+// A timer firing inside an accounting poll defers to that poll's finally block.
+function saveActivityWhenDue(): void {
+    if (!activitySavePending || accountingPoll || disposed) { return; }
+    const now = Date.now();
+    const remaining = nextActivitySaveMs - now;
+    if (remaining > 0 && remaining <= ACTIVITY_SAVE_INTERVAL_MS) {
+        if (!activitySaveTimer) {
+            activitySaveTimer = setTimeout(() => {
+                activitySaveTimer = undefined;
+                saveActivityWhenDue();
+            }, remaining);
+            activitySaveTimer.unref?.();
+        }
+        return;
+    }
+    const changed = activitySavePending === 'changed';
+    const writer = activityWriter;
+    resetActivitySave();
+    const deadline = now + ACTIVITY_SAVE_INTERVAL_MS;
+    nextActivitySaveMs = deadline;
+    void persistActivityTracker().then(saved => {
+        // One idle retry. New events and shutdown can still retry afterward.
+        if (!saved && changed && writer === activityWriter && !disposed
+            && nextActivitySaveMs === deadline && !activitySavePending) {
+            activitySavePending = 'retry';
+            saveActivityWhenDue();
+        }
+    });
+    if (!changed) { return; }
+    try {
+        // A changed GM summary is already queued at ingestion.
+        void Promise.resolve(durableGlobalState.update('gmTrackerState', gmTracker.serialize()))
+            .catch(() => log('GM tracker write failed.'));
+    } catch {
+        log('GM tracker could not be serialized.');
+    }
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -4908,7 +4889,7 @@ export function activate(context: vscode.ExtensionContext): void {
         maxRecentSteps: sharedAppSettings.activityMaxRecentSteps,
         maxArchives: sharedAppSettings.activityMaxArchives,
     };
-    lastActivityPersistTime = 0;
+    resetActivitySave();
     const activity = loadActivityHistory(durableGlobalState, activityCfg);
     activityTracker = activity.tracker;
     activityWriter = activity.writer;
@@ -5412,9 +5393,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export async function deactivate(): Promise<void> {
     disposed = true;
+    resetActivitySave();
     cancelLanguageCheck();
     confirmedPalette = undefined;
     activePoll = undefined;
+    accountingPoll = undefined;
     repollNeeded = false;
     repollForceManual = false;
     hasHydratedSharedSettings = false;
@@ -5535,8 +5518,9 @@ function applyDisplayPrefs(): void {
  * Push live account-filtered GM telemetry into StatusBarManager.
  * Pass `activeCascadeOverride = null` when idle/no-conversation to fall back to session scope.
  */
-function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string | null): void {
-    if (typeof statusBar === 'undefined' || typeof gmTracker === 'undefined') { return; }
+/** Share one account-filtered read with the synchronous observation published alongside this status. */
+function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string | null): GMSummary | null {
+    if (typeof statusBar === 'undefined' || typeof gmTracker === 'undefined') { return null; }
     const { statusBarShowQuotaValue } = resolveIdeEffectiveShowQuotaValue();
     statusBar.setCurrencyConfig({
         code: sharedAppSettings.displayCurrency,
@@ -5556,10 +5540,10 @@ function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string 
     const customPricing = pricingStore?.getCustom();
     statusBar.setTelemetry(summary, activeCascadeId, customPricing);
     if (!isIdeAccountSwitchInProgress) {
-        observeIdeQuotaCaps();
+        observeIdeQuotaCaps(Date.now(), { gmSummary: summary });
     }
     statusBar.setQuotaCapProjections(buildStatusBarQuotaCapProjections(getIdeQuotaCapSummary({ privacyMasked: true })));
-    const costs = computeLiveCostSnapshot(summary, activeCascadeId);
+    const costs = liveCosts(dailyLedger, summary, activeCascadeId, customPricing ?? {}, sharedAppSettings.orchestratorPricingMode);
     statusBar.setCostSnapshot({
         todayCostUsd: costs.todayCostUsd > 0 ? costs.todayCostUsd : null,
         todayHasUnpriced: costs.todayHasUnpriced,
@@ -5569,6 +5553,7 @@ function syncStatusBarTelemetry(refresh = false, activeCascadeOverride?: string 
     if (refresh) {
         statusBar.refreshFromConfig();
     }
+    return summary;
 }
 
 /** Recompute and re-render status bar telemetry (e.g. after custom pricing edits). */
@@ -6394,8 +6379,9 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
         }
 
         if (stale()) { return; }
-        syncStatusBarTelemetry(false, currentUsage.cascadeId);
+        const initialSummary = syncStatusBarTelemetry(false, currentUsage.cascadeId);
         const initialObservation = buildIdePublishedObservation(currentUsage, {
+            summary: initialSummary,
             gmEnhanced: gmEnhancedPre,
             bumpRevision: true,
         });
@@ -6604,16 +6590,18 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                         }
                     }
                 }
-                syncStatusBarTelemetry(false, currentUsage?.cascadeId || trackedCascadeId || undefined);
+                const summary = syncStatusBarTelemetry(false, currentUsage?.cascadeId || trackedCascadeId || undefined);
                 if (gmEnhancedStatusBar && currentUsage) {
                     const updatedObs = buildIdePublishedObservation(currentUsage, {
+                        summary,
                         gmEnhanced: true,
                         bumpRevision: true,
                     });
                     statusBar.update(currentUsage, updatedObs);
-                } else if (gmChanged || timelineChanged || (!hadUiSummary && gmTracker.getUiSummary('readonly') !== null)) {
+                } else if (gmChanged || timelineChanged || (!hadUiSummary && summary !== null)) {
                     if (currentUsage) {
                         const refreshedObs = buildIdePublishedObservation(currentUsage, {
+                            summary,
                             bumpRevision: true,
                         });
                         statusBar.update(currentUsage, refreshedObs);
@@ -6622,29 +6610,23 @@ async function runContextPoll(isManualRefresh: boolean): Promise<void> {
                     }
                 }
 
-                // Throttled activity persistence (max once per 30s)
-                const now = Date.now();
-                if ((activityChanged || gmChanged || timelineChanged) && now - lastActivityPersistTime > 30_000) {
-                    void persistActivityTracker();
-                    if (gmTracker) {
-                        durableGlobalState.update('gmTrackerState', gmTracker.serialize());
-                        if (lastGMSummary) {
-                            persistGMSummaryToFile(lastGMSummary);
-                        }
-                    }
-                    lastActivityPersistTime = now;
-                }
+                if (!stale() && (activityChanged || gmChanged || timelineChanged)) { activitySavePending = 'changed'; }
             } catch (err) {
                 log(`Activity processing error: ${err instanceof Error ? err.name : 'Error'}`);
             } finally {
-                accountingPoll = undefined;
+                if (accountingPoll === owner) {
+                    accountingPoll = undefined;
+                    // This poll may be stale, but a previous valid poll can still
+                    // have a trailing global history write whose timer already fired.
+                    saveActivityWhenDue();
+                }
             }
         }
 
-        // 6e. Update WebView panel if visible (single unified refresh point)
+        // A hidden webview can materialize the latest payload on reveal.
         if (stale()) { return; }
         if (isMonitorPanelVisible()) {
-            updateMonitorPanel(makePanelPayload());
+            updateMonitorPanel(makePanelPayload);
         }
 
         // 7. Update baselines for next poll

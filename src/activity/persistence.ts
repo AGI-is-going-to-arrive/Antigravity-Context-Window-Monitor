@@ -17,11 +17,12 @@ export class ActivityHistoryWriter {
         this.committed = digest(tracker.serialize());
     }
 
-    async save(state: DurableState, tracker: ActivityTracker, log: (message: string) => void): Promise<void> {
+    /** True only for an unchanged or committed snapshot. Failures remain retryable. */
+    async save(state: DurableState, tracker: ActivityTracker, log: (message: string) => void): Promise<boolean> {
         try {
             const snapshot = tracker.serialize();
             const next = digest(snapshot);
-            if (next === this.committed) { return; }
+            if (next === this.committed) { return true; }
             // A pending write can still fail. Never suppress its shutdown retry.
             this.committed = undefined;
             const revision = ++this.revision;
@@ -29,12 +30,14 @@ export class ActivityHistoryWriter {
             const receipt = await state.updateGlobalWithReceipt('activityTrackerState', snapshot);
             if (receipt.committed) {
                 if (revision === this.revision) { this.committed = next; }
+                return true;
             } else {
                 log('Activity history write was not committed.');
             }
         } catch {
             log('Activity history could not be saved. Keeping the in-memory timeline.');
         }
+        return false;
     }
 }
 

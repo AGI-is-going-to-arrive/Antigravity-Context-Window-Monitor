@@ -1,6 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { buildSync } from 'esbuild';
+import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
     compareGMContextCandidates,
@@ -297,7 +300,6 @@ describe('src/core/pricing-validation — custom pricing, orchestrator mode, and
         expect(validateSubscriptionPlan('google-ai-ultra', 99.99)).toEqual({ ok: true, value: 'google-ai-ultra-5x' });
         expect(validateSubscriptionPlan('google-ai-ultra')).toEqual({ ok: true, value: 'google-ai-ultra-20x' });
         expect(validateSubscriptionPlan('bogus').ok).toBe(false);
-        expect(normalizeSubscriptionPlanId('', 19.99)).toBe('google-ai-pro');
         expect(normalizeSubscriptionPlanId('', 42)).toBe('custom');
 
         expect(validateSubscriptionMonthlyFee(null)).toEqual({ ok: true, value: null });
@@ -619,15 +621,19 @@ describe('src/core/version — single-source runtime version resolver', () => {
         expect(resolveRuntimeBuildId({ explicitBuildId: 'sha256:abc123' })).toBe('sha256:abc123');
         expect(resolveRuntimeBuildId({ explicitVersion: '1.18.0', bundledBuildId: null, env: {} })).toBe('v1.18.0');
 
-        // ESM / no-__dirname safety: explicit empty searchStartDir skips upward walk cleanly,
-        // and source guards `__dirname` via `typeof __dirname === 'string'` so ESM entrypoints never throw ReferenceError.
-        expect(resolveRuntimeVersion({
-            bundledVersion: null,
-            env: {},
-            searchStartDir: '',
+        // Run the actual fallback in ESM, where __dirname is absent.
+        expect(resolveRuntimeVersion({ bundledVersion: null, env: {}, searchStartDir: '' })).toBe(FALLBACK_APP_VERSION);
+        const bundle = buildSync({
+            stdin: {
+                resolveDir: __dirname,
+                contents: `import { resolveRuntimeVersion } from '../src/core/version';
+                    process.stdout.write(resolveRuntimeVersion({ bundledVersion: null, env: {} }));`,
+            },
+            bundle: true, write: false, platform: 'node', format: 'esm',
+        });
+        expect(execFileSync(process.execPath, ['--input-type=module'], {
+            input: bundle.outputFiles[0].text, encoding: 'utf8', timeout: 5_000, windowsHide: true,
         })).toBe(FALLBACK_APP_VERSION);
-        const versionSrc = fs.readFileSync(path.resolve(__dirname, '../src/core/version.ts'), 'utf8');
-        expect(versionSrc).toMatch(/typeof\s+__dirname\s*===\s*['"]string['"]/);
     });
 });
 
@@ -783,26 +789,47 @@ describe('src/app/cdp-discovery — lightweight IDE CDP probe (zero overlay asse
         expect(mismatched.diagnosticCode).toBe('no_hub_target');
     });
 
-    it('enforces architecture boundaries: ZERO vscode imports in src/core/* & cdp-discovery.ts, and ZERO overlay/injector imports in cdp-discovery.ts', () => {
-        const importOrRequireVscode = /(?:^|\n)\s*(?:import\b[^\n]*\bfrom\s+['"]vscode['"]|import\s+['"]vscode['"])|require\s*\(\s*['"]vscode['"]\s*\)/;
-        const importOrRequireOverlay = /(?:^|\n)\s*(?:import\b[^\n]*\bfrom\s+['"][^'"]*(?:cdp-overlay-assets|cdp-injector)['"]|import\s+['"][^'"]*(?:cdp-overlay-assets|cdp-injector)['"])|require\s*\(\s*['"][^'"]*(?:cdp-overlay-assets|cdp-injector)['"]\s*\)/;
-
-        const coreDir = path.resolve(__dirname, '../src/core');
-        for (const file of fs.readdirSync(coreDir).filter((f) => f.endsWith('.ts'))) {
-            const content = fs.readFileSync(path.join(coreDir, file), 'utf8');
-            expect(content, `src/core/${file} must not import vscode`).not.toMatch(importOrRequireVscode);
+    it('checks direct imports and host boundaries for the core, CLI, discovery and IDE', () => {
+        // Module specifiers survive layout changes and ignore mentions in comments.
+        function dependencies(file: string, forbidden: string[] = []) {
+            const tree = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
+            const modules = new Set<string>();
+            function visit(node: ts.Node) {
+                if (forbidden.length && (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && forbidden.includes(node.text)) {
+                    throw new Error(`${file} unexpectedly references ${node.text}`);
+                }
+                if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+                    && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+                    modules.add(node.moduleSpecifier.text);
+                }
+                if (ts.isCallExpression(node) && node.arguments.length && ts.isStringLiteralLike(node.arguments[0])
+                    && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+                        || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+                    modules.add(node.arguments[0].text);
+                }
+                ts.forEachChild(node, visit);
+            }
+            visit(tree);
+            return [...modules];
         }
-
-        const discoverySrc = fs.readFileSync(path.resolve(__dirname, '../src/app/cdp-discovery.ts'), 'utf8');
-        expect(discoverySrc).not.toMatch(importOrRequireVscode);
-        expect(discoverySrc).not.toMatch(importOrRequireOverlay);
-
-        // Also check compiled JS output when present to verify runtime module graph
-        const compiledDiscovery = path.resolve(__dirname, '../out/app/cdp-discovery.js');
-        if (fs.existsSync(compiledDiscovery)) {
-            const js = fs.readFileSync(compiledDiscovery, 'utf8');
-            expect(js).not.toMatch(/require\s*\(\s*['"]vscode['"]\s*\)/);
-            expect(js).not.toMatch(/require\s*\(\s*['"][^'"]*(?:cdp-overlay-assets|cdp-injector)['"]\s*\)/);
+        const src = path.resolve(__dirname, '../src');
+        const core = path.join(src, 'core');
+        for (const file of fs.readdirSync(core).filter(f => f.endsWith('.ts'))) {
+            const banned = file === 'poll-coordinator.ts'
+                ? ['child_process', 'node:child_process', 'spawn', 'spawnSync', 'execFile', 'execFileSync'] : [];
+            expect(dependencies(path.join(core, file), banned), file).not.toContain('vscode');
+        }
+        const statusline = dependencies(path.join(src, 'cli/agy-statusline-entry.ts'),
+            ['state-v1.json', 'fetch', 'readFileSync', 'readFile', 'writeFileSync']);
+        expect(statusline).not.toContainEqual(expect.stringMatching(/^(?:node:)?(?:https?|child_process)$/));
+        const compiled = path.resolve(__dirname, '../out/app/cdp-discovery.js');
+        for (const file of [path.join(src, 'app/cdp-discovery.ts'), ...(fs.existsSync(compiled) ? [compiled] : [])]) {
+            expect(dependencies(file), file).not.toContainEqual(expect.stringMatching(/^(?:vscode|.*\/(?:cdp-overlay-assets|cdp-injector)(?:\.[jt]s)?)$/));
+        }
+        for (const file of ['extension.ts', 'webview-panel.ts']) {
+            const imports = dependencies(path.join(src, file));
+            expect(imports, file).not.toContainEqual(expect.stringMatching(/\/sidecar-runtime(?:\.[jt]s)?$/));
+            if (file === 'webview-panel.ts') { expect(imports).toContain('./core/external-url'); }
         }
     });
 

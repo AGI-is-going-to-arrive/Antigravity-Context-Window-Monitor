@@ -23,6 +23,7 @@ import type { GMCallEntry, GMSummary } from '../gm/types';
 import { groupModelQuotas, type ModelQuotaGroup } from '../model-quota';
 import { getQuotaPoolKey, resolveModelId, type ModelConfig, type UserQuotaSummary } from '../models';
 import {
+    resolveShortQuotaWindow,
     selectMonitorQuotaGroups,
     type AgyUsageCliUiStatus,
     type QuotaCapPoolUiSummary,
@@ -30,8 +31,9 @@ import {
     type QuotaCapWindowUiSummary,
 } from '../monitor-overview';
 import {
-    costFromTokens,
-    findPricingForDate,
+    createBatchPricingLookup,
+    getOrchestratorPricingMode,
+    measuredCallCost,
     selectPricingModel,
     type ModelPricing,
     type OrchestratorPricingMode,
@@ -211,10 +213,30 @@ function computePrefixMaxValidTimestamps(calls: readonly Pick<GMCallEntry, 'crea
     return prefixMax;
 }
 
+// Model runs can span thousands of calls. Keep just the last classification
+// per collection. Prices still need the exact timestamp of every call.
+function quotaModelLookup(customPricing: Readonly<Record<string, ModelPricing>>) {
+    let last: {
+        model: string; label: string; response: string;
+        pool: string | null; custom: boolean; pricingModel: string;
+    } | undefined;
+    return (model: string, label: string, response = '') => {
+        if (last && last.model === model && last.label === label && last.response === response) { return last; }
+        last = {
+            model, label, response,
+            pool: resolveQuotaCapPoolForCall(model, response, label),
+            custom: isCustomModel(model, label) || isCustomModelForQuotaCap(model || response, label),
+            pricingModel: selectPricingModel(model || label || '', response, customPricing),
+        };
+        return last;
+    };
+}
+
 function recordedCallToQuotaCapInput(
     rc: LedgerRecordedCall,
-    customPricing: Readonly<Record<string, ModelPricing>>,
-    orchestratorPricingMode: OrchestratorPricingMode | undefined,
+    resolveModel: ReturnType<typeof quotaModelLookup>,
+    orchestratorPricingMode: OrchestratorPricingMode,
+    lookup: ReturnType<typeof createBatchPricingLookup>,
     minTimestampMs?: number,
 ): { pool: string; item: QuotaCapCallInput } | null {
     if (!rc || !rc.callId) { return null; }
@@ -227,25 +249,18 @@ function recordedCallToQuotaCapInput(
     if (typeof minTimestampMs === 'number' && Number.isFinite(minTimestampMs) && provenTs < minTimestampMs) {
         return null;
     }
-    const pool = resolveQuotaCapPoolForCall(rc.modelId, undefined, rc.modelKey);
+    const { pool, custom, pricingModel } = resolveModel(rc.modelId, rc.modelKey);
     if (!pool) { return null; }
-    const custom = isCustomModel(rc.modelId, rc.modelKey) || isCustomModelForQuotaCap(rc.modelId, rc.modelKey);
-    const pricingModel = selectPricingModel(rc.modelId || rc.modelKey, '', customPricing);
-    const pricing = findPricingForDate(pricingModel, customPricing, rc.createdAt || '', undefined, orchestratorPricingMode);
-    let costUsd: number | null = null;
-    let isPriced = false;
-    if (pricing) {
-        costUsd = costFromTokens(rc, pricing);
-        isPriced = true;
-    } else if (
-        orchestratorPricingMode !== 'strict'
+    const pricing = lookup(pricingModel, rc.createdAt || '');
+    let costUsd = measuredCallCost(rc, pricing);
+    if (
+        !pricing && orchestratorPricingMode !== 'strict'
         && !rc.unpriced
         && typeof rc.estimatedCost === 'number'
         && Number.isFinite(rc.estimatedCost)
         && rc.estimatedCost > 0
     ) {
         costUsd = rc.estimatedCost;
-        isPriced = true;
     }
     return {
         pool,
@@ -255,7 +270,7 @@ function recordedCallToQuotaCapInput(
             model: rc.modelId || rc.modelKey,
             label: rc.modelKey,
             costUsd,
-            isPriced,
+            isPriced: costUsd !== null,
             isCustomModel: custom,
             inputTokens: rc.inputTokens || 0,
             outputTokens: rc.outputTokens || 0,
@@ -295,7 +310,9 @@ export function collectPoolCallsForQuotaCap(params: {
         ? (params.runningCascadeIds instanceof Set ? params.runningCascadeIds : new Set(params.runningCascadeIds))
         : null;
     const customPricing = params.customPricing ?? {};
-    const orchMode = params.orchestratorPricingMode;
+    const orchMode = params.orchestratorPricingMode ?? getOrchestratorPricingMode();
+    const lookup = createBatchPricingLookup(customPricing, orchMode);
+    const resolveModel = quotaModelLookup(customPricing);
     const minTs = typeof params.minTimestampMs === 'number' && Number.isFinite(params.minTimestampMs)
         ? params.minTimestampMs
         : undefined;
@@ -332,14 +349,14 @@ export function collectPoolCallsForQuotaCap(params: {
             ? params.dailyLedger.getSettledEntries()
             : params.dailyLedger.settled;
 
-        for (const bucket of activeBuckets || []) {
-            if (!accountMatchesTarget(bucket.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
-            for (const rc of bucket.recordedCalls || []) {
+        const collectRecorded = (owner: string, calls: readonly LedgerRecordedCall[] | undefined) => {
+            if (!accountMatchesTarget(owner, targetEmail, allowSingleAccountCli)) { return; }
+            for (const rc of calls || []) {
                 const isSingleAcctCliCall = allowSingleAccountCli
-                    && (rc.surface === 'cli' || (rc.account || bucket.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY);
+                    && (rc.surface === 'cli' || (rc.account || owner || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY);
                 if (isNamedTarget && rc.accountInferred === true && !isSingleAcctCliCall) { continue; }
-                if (!accountMatchesTarget(rc.account || bucket.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
-                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
+                if (!accountMatchesTarget(rc.account || owner, targetEmail, allowSingleAccountCli)) { continue; }
+                const built = recordedCallToQuotaCapInput(rc, resolveModel, orchMode, lookup, minTs);
                 if (built) {
                     const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
                     if (poolStart !== undefined && (built.item.timestampMs ?? 0) < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
@@ -348,31 +365,20 @@ export function collectPoolCallsForQuotaCap(params: {
                     putItem(built.pool, built.item);
                 }
             }
+        };
+        for (const bucket of activeBuckets || []) {
+            collectRecorded(bucket.accountEmail, bucket.recordedCalls);
         }
         for (const settled of settledEntries || []) {
-            if (!accountMatchesTarget(settled.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
-            for (const rc of settled.settledCalls || []) {
-                const isSingleAcctCliCall = allowSingleAccountCli
-                    && (rc.surface === 'cli' || (rc.account || settled.accountEmail || '').trim().toLowerCase() === UNVERIFIED_CLI_ACCOUNT_KEY);
-                if (isNamedTarget && rc.accountInferred === true && !isSingleAcctCliCall) { continue; }
-                if (!accountMatchesTarget(rc.account || settled.accountEmail, targetEmail, allowSingleAccountCli)) { continue; }
-                const built = recordedCallToQuotaCapInput(rc, customPricing, orchMode, minTs);
-                if (built) {
-                    const poolStart = params.activeCycleStartedAtByPool?.[built.pool];
-                    if (poolStart !== undefined && (built.item.timestampMs ?? 0) < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
-                        continue;
-                    }
-                    putItem(built.pool, built.item);
-                }
-            }
+            collectRecorded(settled.accountEmail, settled.settledCalls);
         }
     }
 
     if (params.gmSummary?.conversations) {
         for (const conv of params.gmSummary.conversations) {
             if (!conv?.cascadeId || !Array.isArray(conv.calls) || conv.calls.length === 0) { continue; }
-            const suffixMinMs = computeSuffixMinValidTimestamps(conv.calls);
-            const prefixMaxMs = computePrefixMaxValidTimestamps(conv.calls);
+            let suffixMinMs: Float64Array | undefined;
+            let prefixMaxMs: Float64Array | undefined;
             const isConvRunning = conv.isRunning === true || Boolean(runningSet?.has(conv.cascadeId));
             const shouldDeferTrailing =
                 conv.deferTrailingInFlight === true
@@ -397,6 +403,10 @@ export function collectPoolCallsForQuotaCap(params: {
 
                 let provenTs = extractProvenTimestampMs(call.createdAt, null);
                 if (provenTs === null) {
+                    // Only undated rows need bounds. Include the entire timeline,
+                    // even a deferred tail or rows filtered out for this account.
+                    suffixMinMs ??= computeSuffixMinValidTimestamps(conv.calls);
+                    prefixMaxMs ??= computePrefixMaxValidTimestamps(conv.calls);
                     const upperBoundMs = suffixMinMs[i];
                     const lowerBoundMs = prefixMaxMs[i];
                     if (minTs !== undefined && Number.isFinite(upperBoundMs) && upperBoundMs < minTs) {
@@ -414,7 +424,7 @@ export function collectPoolCallsForQuotaCap(params: {
                     continue;
                 }
 
-                const pool = resolveQuotaCapPoolForCall(call.model, call.responseModel, call.modelDisplay);
+                const { pool, custom, pricingModel } = resolveModel(call.model, call.modelDisplay, call.responseModel);
                 if (!pool) { continue; }
                 const poolStart = params.activeCycleStartedAtByPool?.[pool];
                 if (poolStart !== undefined && provenTs < poolStart - RESET_EPOCH_JITTER_TOLERANCE_MS) {
@@ -424,19 +434,14 @@ export function collectPoolCallsForQuotaCap(params: {
                     ? call
                     : { ...call, stepIndices: [] };
                 const callId = canonicalLogicalCallId(ledgerDedupKey(conv.cascadeId, safeCall));
-                const custom = isCustomModel(call.model, call.modelDisplay)
-                    || isCustomModelForQuotaCap(call.model || call.responseModel, call.modelDisplay);
-                const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, customPricing);
-                const pricing = findPricingForDate(pricingModel, customPricing, call.createdAt || '', undefined, orchMode);
-                const costUsd = pricing ? costFromTokens(call, pricing) : null;
-                const isPriced = Boolean(pricing);
+                const costUsd = measuredCallCost(call, lookup(pricingModel, call.createdAt || ''));
                 putItem(pool, {
                     callId,
                     timestampMs: provenTs,
                     model: call.model || call.responseModel || call.modelDisplay,
                     label: call.modelDisplay || call.model,
                     costUsd,
-                    isPriced,
+                    isPriced: costUsd !== null,
                     isCustomModel: custom,
                     inputTokens: call.inputTokens || 0,
                     outputTokens: call.outputTokens || 0,
@@ -546,8 +551,10 @@ export function observeQuotaCapFromTelemetry(params: {
         return false;
     }
 
-    const callsByPool = params.includeAccountCalls === false
-        ? new Map<string, QuotaCapCallInput[]>()
+    // Empty polls still carry reset and heartbeat evidence. Skip only the
+    // call-pricing and pool-join work, never the estimator observation.
+    const callsByPool = params.includeAccountCalls === false || (!params.dailyLedger && !params.gmSummary?.conversations?.length)
+        ? undefined
         : collectPoolCallsForQuotaCap({
             accountEmail: rawAccount,
             dailyLedger: params.dailyLedger,
@@ -561,24 +568,24 @@ export function observeQuotaCapFromTelemetry(params: {
     for (const group of groups) {
         const pool = (group.pool || group.key || '').trim().toLowerCase();
         if (!pool) { continue; }
-        const poolCalls = collectGroupPoolCalls(group, pool, callsByPool);
+        const poolCalls = callsByPool?.size ? collectGroupPoolCalls(group, pool, callsByPool) : [];
 
-        const fiveHour = group.fiveHourQuota ?? {
-            remainingFraction: group.minimum,
-            resetTime: group.resetTime,
-            resetAt: group.resetTime ? Date.parse(group.resetTime) || null : null,
-        };
+        const fiveHour = resolveShortQuotaWindow(group);
         for (const window of ['5h', '7d'] as const) {
             const reading = window === '5h' ? fiveHour : group.weeklyQuota;
             if (!reading) { continue; }
-            const { remainingFraction, resetTime, resetAt } = reading;
+            const { remainingFraction, resetTime } = reading;
             if (typeof remainingFraction !== 'number' || !Number.isFinite(remainingFraction)
                 || remainingFraction < 0 || remainingFraction > 1) { continue; }
-            const start = params.estimator.getActiveCycleStart({ account, pool, window });
+            // Picker fallback dates have already been parsed and checked by groupModelQuotas.
+            const resetAt = 'resetAt' in reading ? (typeof reading.resetAt === 'number' ? reading.resetAt : null)
+                : resetTime ? group.readings.find(row => row.resetTime === resetTime)?.resetAt : null;
             params.estimator.recordObservation({
                 account, pool, window, remainingFraction, resetTime, resetEpoch: resetAt,
                 observedAtMs: nowMs,
-                calls: filterProvenCallsForCycle(poolCalls, start),
+                calls: poolCalls.length
+                    ? filterProvenCallsForCycle(poolCalls, params.estimator.getActiveCycleStart({ account, pool, window }))
+                    : [],
             });
             observedAny = true;
         }

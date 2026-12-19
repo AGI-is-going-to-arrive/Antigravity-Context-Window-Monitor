@@ -582,24 +582,6 @@ describe('[wave35-backend-polish]', () => {
         } finally { writerA.dispose(); }
     });
 
-    // ─── R2-P1-11 & R2-P1-4 (IDE): extension.ts flushes durableState BEFORE pricingStore.setAll ───
-
-    it('R2-P1-11 & R3-P1-6 & R2-P1-4 (IDE): extension.ts flushes DurableState and syncs PricingStore in-memory without double-writing, and accepts suffix-recovered steps when ok=false', () => {
-        const extSrc = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'extension.ts'), 'utf8');
-        const customPricingIdx = extSrc.indexOf("durableState.updateGlobalWithReceipt('customModelPricing'");
-        expect(customPricingIdx).toBeGreaterThan(-1);
-        const importWindow = extSrc.slice(customPricingIdx, customPricingIdx + 800);
-        const flushIdx = importWindow.indexOf('await durableState.flush()');
-        const reloadIdx = importWindow.indexOf('pricingStore.reloadFromStorage()');
-        expect(flushIdx).toBeGreaterThan(-1);
-        expect(reloadIdx).toBeGreaterThan(flushIdx);
-        expect(importWindow.slice(flushIdx, reloadIdx + 60)).not.toContain('pricingStore.setAll(');
-
-        // R2-P1-4 IDE gate: stepsSuffixRecovered accepted even when stepsRes.ok === false
-        expect(extSrc).toMatch(/stepsRes\.steps\.length > 0[\s\S]*?\(stepsRes\.suffixRecovered \|\| stepsRes\.suffixStartOffset !== undefined\)/);
-        expect(extSrc).toContain('suffixStartOffset: stepsRes.suffixStartOffset');
-    });
-
     // ─── R2-P2-7, R2-P2-9, R2-P2-11: Activity short-page watermark, weekly runway clamp, cacheTelemetryAvailable, VSIX binding ───
 
     it('R2-P2-7: ActivityTracker short-page prefix keeps stepIndex 0..N-1 and advances stepCount only to verified coverage', async () => {

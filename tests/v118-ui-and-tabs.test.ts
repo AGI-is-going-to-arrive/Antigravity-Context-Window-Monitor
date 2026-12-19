@@ -1,4 +1,5 @@
-import { makeUserStatusInfo, makeModelConfig as catalogConfig } from './helpers/factories';
+import { MiniDoc, MiniEl } from './helpers/ui-refresh-dom';
+import { makeGMCall, makeUserStatusInfo, makeModelConfig as catalogConfig } from './helpers/factories';
 import { assertFrozenRichTipContract, extractAttributeValues } from './helpers/rich-tip-contract';
 import {
     afterEach,
@@ -89,59 +90,17 @@ describe('[v118-tabs-plan-c]', () => {
 
 
     function makeGmCall(overrides: Partial<GMCallEntry> = {}): GMCallEntry {
-        return {
-            stepIndices: [1],
-            executionId: 'exec-1',
-            model: 'MODEL_PLACEHOLDER_M535',
-            modelDisplay: 'Gemini 4 Neon',
-            responseModel: 'gemini-4-neon',
-            modelAccuracy: 'exact',
-            inputTokens: 10_000,
-            outputTokens: 600,
-            thinkingTokens: 200,
-            responseTokens: 400,
-            cacheReadTokens: 80_000,
-            cacheCreationTokens: 0,
-            apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-            ttftSeconds: 1.5,
-            streamingSeconds: 6.0,
-            credits: 0,
-            creditType: '',
-            hasError: false,
-            errorMessage: '',
-            contextTokensUsed: 90_000,
-            completionConfig: null,
-            systemPromptSnippet: '',
-            toolCount: 2,
-            toolNames: ['run_command', 'read_file'],
-            promptSectionTitles: [],
-            promptSnippet: '',
-            promptSource: 'none',
-            messagePromptCount: 0,
-            messageMetadataKeys: [],
-            responseHeaderKeys: [],
-            userMessageAnchors: [],
-            aiSnippetsByStep: {},
-            retries: 0,
-            stopReason: 'STOP_REASON_STOP_PATTERN',
-            retryTokensIn: 0,
-            retryTokensOut: 0,
-            retryCredits: 0,
-            retryErrors: [],
-            timeSinceLastInvocation: 0,
-            tokenBreakdownGroups: [],
-            createdAt: '2026-11-27T10:00:00.000Z',
-            latestStableMessageIndex: 0,
-            startStepIndex: 0,
-            checkpointIndex: 0,
-            checkpointSummaries: [],
-            systemContextItems: [],
-            toolCallsByStep: {},
-            contextWindowCapacity: 512_000,
+        return makeGMCall({
+            stepIndices: [1], model: 'MODEL_PLACEHOLDER_M535', modelDisplay: 'Gemini 4 Neon',
+            responseModel: 'gemini-4-neon', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', accountEmail: undefined,
+            inputTokens: 10_000, cacheReadTokens: 80_000, cacheCreationTokens: 0,
+            ttftSeconds: 1.5, streamingSeconds: 6, credits: 0, creditType: '',
+            contextTokensUsed: 90_000, contextWindowCapacity: 512_000, completionConfig: null,
+            systemPromptSnippet: '', toolCount: 2, toolNames: ['run_command', 'read_file'],
+            promptSectionTitles: [], tokenBreakdownGroups: [], createdAt: '2026-11-27T10:00:00.000Z',
             ...overrides,
-        };
+        });
     }
-
 
     function makeModelConfig(overrides: Partial<ModelConfig> = {}): ModelConfig {
         return catalogConfig('MODEL_PLACEHOLDER_M535', {
@@ -992,56 +951,15 @@ describe('[v118-ui-shell-and-swarm]', () => {
 
 
     function makeGMSummary(cascadeId = 'root-coord-1'): GMSummary {
-        const call: GMCallEntry = {
-            stepIndices: [24],
-            executionId: 'exec-v118',
-            model: 'claude-sonnet-4-6',
-            modelDisplay: 'Claude Sonnet 4.6',
-            responseModel: 'claude-sonnet-4-6',
-            modelAccuracy: 'exact',
-            inputTokens: 15_000,
-            outputTokens: 900,
-            thinkingTokens: 0,
-            responseTokens: 900,
-            cacheReadTokens: 170_000,
-            cacheCreationTokens: 0,
-            apiProvider: 'API_PROVIDER_ANTHROPIC_VERTEX',
-            ttftSeconds: 0.65,
-            streamingSeconds: 9,
-            credits: 0,
-            creditType: '',
-            hasError: false,
-            errorMessage: '',
-            contextTokensUsed: 185_000,
-            completionConfig: null,
-            systemPromptSnippet: '',
-            toolCount: 0,
-            toolNames: [],
-            promptSectionTitles: [],
-            promptSnippet: '',
-            promptSource: 'none',
-            messagePromptCount: 0,
-            messageMetadataKeys: [],
-            responseHeaderKeys: [],
-            userMessageAnchors: [],
-            aiSnippetsByStep: {},
-            retries: 0,
-            stopReason: '',
-            retryTokensIn: 0,
-            retryTokensOut: 0,
-            retryCredits: 0,
-            retryErrors: [],
-            timeSinceLastInvocation: 0,
-            tokenBreakdownGroups: [],
-            createdAt: '2026-11-27T09:59:00Z',
-            latestStableMessageIndex: 0,
-            startStepIndex: 0,
-            checkpointIndex: 0,
-            checkpointSummaries: [],
-            systemContextItems: [],
-            toolCallsByStep: {},
-            contextWindowCapacity: 200_000,
-        };
+        const call = makeGMCall({
+            stepIndices: [24], executionId: 'exec-v118', model: 'claude-sonnet-4-6',
+            modelDisplay: 'Claude Sonnet 4.6', accountEmail: undefined,
+            inputTokens: 15_000, outputTokens: 900, thinkingTokens: 0, responseTokens: 900,
+            cacheReadTokens: 170_000, cacheCreationTokens: 0, ttftSeconds: 0.65, streamingSeconds: 9,
+            credits: 0, creditType: '', contextTokensUsed: 185_000, completionConfig: null,
+            systemPromptSnippet: '', toolCount: 0, promptSectionTitles: [], stopReason: '',
+            tokenBreakdownGroups: [], createdAt: '2026-11-27T09:59:00Z',
+        });
         return {
             conversations: [{
                 cascadeId,
@@ -1072,254 +990,6 @@ describe('[v118-ui-shell-and-swarm]', () => {
             recentErrors: [],
             toolCallCounts: {},
         };
-    }
-
-
-    // ─── Minimal DOM Harness for VM Client Testing ───────────────────────────────
-
-    class MiniClassList {
-        private set = new Set<string>();
-        constructor(private owner: MiniEl) {}
-        sync(cls: string) { this.set = new Set(cls.split(/\s+/).filter(Boolean)); }
-        private flush() { this.owner._className = [...this.set].join(' '); }
-        add(...names: string[]) { for (const n of names) { if (n) { this.set.add(n); } } this.flush(); }
-        remove(...names: string[]) { for (const n of names) { this.set.delete(n); } this.flush(); }
-        toggle(name: string, force?: boolean): boolean {
-            const next = force !== undefined ? Boolean(force) : !this.set.has(name);
-            if (next) { this.set.add(name); } else { this.set.delete(name); }
-            this.flush();
-            return next;
-        }
-        contains(name: string) { return this.set.has(name); }
-    }
-
-
-    class MiniEl {
-        tagName: string;
-        lang = '';
-        id = '';
-        _className = '';
-        classList: MiniClassList;
-        attrs = new Map<string, string>();
-        style: Record<string, string> = {};
-        dataset: Record<string, string> = {};
-        children: MiniEl[] = [];
-        parentElement: MiniEl | null = null;
-        hidden = false;
-        disabled = false;
-        type = '';
-        value = '';
-        defaultValue = '';
-        checked = false;
-        open = false;
-        get isConnected(): boolean { return this.doc.documentElement.contains(this); }
-        textContent = '';
-        _innerHTML = '';
-        scrollTop = 0;
-        offsetLeft = 0;
-        offsetWidth = 80;
-        offsetHeight = 32;
-        scrolledIntoView = 0;
-        files: Array<{ size: number; text: () => Promise<string> }> | null = null;
-        listeners = new Map<string, Array<(e: any) => void>>();
-        doc!: MiniDoc;
-
-        constructor(tag: string, doc: MiniDoc) {
-            this.tagName = tag.toUpperCase();
-            this.doc = doc;
-            this.classList = new MiniClassList(this);
-        }
-
-        get className() { return this._className; }
-        set className(v: string) { this._className = v; this.classList.sync(v); }
-        get innerHTML() { return this._innerHTML; }
-        set innerHTML(v: string) {
-            this._innerHTML = v;
-            this.textContent = v.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-        }
-        setAttribute(k: string, v: string) {
-            const s = String(v);
-            this.attrs.set(k, s);
-            if (k === 'id') { this.id = s; }
-            if (k === 'class') { this.className = s; }
-            if (k === 'type') { this.type = s; }
-            if (k === 'hidden') { this.hidden = true; }
-            if (k.startsWith('data-')) {
-                const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-                this.dataset[camel] = s;
-            }
-        }
-        getAttribute(k: string): string | null {
-            if (k === 'id' && this.id) { return this.id; }
-            if (k === 'class' && this._className) { return this._className; }
-            return this.attrs.has(k) ? this.attrs.get(k)! : null;
-        }
-        hasAttribute(k: string) { return this.attrs.has(k) || (k === 'id' && !!this.id); }
-        removeAttribute(k: string) { this.attrs.delete(k); if (k === 'hidden') { this.hidden = false; } }
-        appendChild(child: MiniEl) {
-            child.parentElement = this;
-            this.children.push(child);
-            return child;
-        }
-        remove() {
-            if (!this.parentElement) { return; }
-            const idx = this.parentElement.children.indexOf(this);
-            if (idx >= 0) { this.parentElement.children.splice(idx, 1); }
-            this.parentElement = null;
-        }
-        contains(node: MiniEl | null): boolean {
-            let cur: MiniEl | null = node;
-            while (cur) { if (cur === this) { return true; } cur = cur.parentElement; }
-            return false;
-        }
-        focus() {
-            if (this.doc.activeElement === this) { return; }
-            this.doc.activeElement = this;
-            this.dispatch('focusin');
-        }
-        scrollIntoView() { this.scrolledIntoView += 1; }
-        getBoundingClientRect() { return { left: 20, right: 120, top: 80, bottom: 112, width: 100, height: 32 }; }
-        addEventListener(type: string, fn: (e: any) => void) {
-            const arr = this.listeners.get(type) || [];
-            arr.push(fn);
-            this.listeners.set(type, arr);
-        }
-        removeEventListener(type: string, fn: (e: any) => void) {
-            const arr = this.listeners.get(type);
-            if (!arr) { return; }
-            const i = arr.indexOf(fn);
-            if (i >= 0) { arr.splice(i, 1); }
-        }
-        matches(selector: string): boolean {
-            const parts = selector.split(',').map(s => s.trim()).filter(Boolean);
-            return parts.some(part => this.matchSimple(part));
-        }
-        private matchSimple(sel: string): boolean {
-            // Basic compound selector matching: tag, #id, .cls, [attr], [attr="val"]
-            let rest = sel.trim();
-            if (rest.includes(' ')) {
-                const tokens = rest.split(/\s+/);
-                const last = tokens[tokens.length - 1];
-                if (!this.matchSimple(last)) { return false; }
-                let anc = this.parentElement;
-                const ancestorSel = tokens.slice(0, -1).join(' ');
-                while (anc) {
-                    if (anc.matchSimple(ancestorSel)) { return true; }
-                    anc = anc.parentElement;
-                }
-                return false;
-            }
-            const tagMatch = /^([a-z0-9]+)/i.exec(rest);
-            if (tagMatch) {
-                if (this.tagName !== tagMatch[1].toUpperCase()) { return false; }
-                rest = rest.slice(tagMatch[0].length);
-            }
-            while (rest.length > 0) {
-                if (rest.startsWith('#')) {
-                    const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
-                    if (!m || this.id !== m[1]) { return false; }
-                    rest = rest.slice(m[0].length);
-                } else if (rest.startsWith('.')) {
-                    const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
-                    if (!m || !this.classList.contains(m[1])) { return false; }
-                    rest = rest.slice(m[0].length);
-                } else if (rest.startsWith('[')) {
-                    const m = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/.exec(rest);
-                    if (!m) { return false; }
-                    const attrVal = this.getAttribute(m[1]);
-                    if (m[2] !== undefined) {
-                        if (attrVal !== m[2]) { return false; }
-                    } else if (attrVal === null) {
-                        return false;
-                    }
-                    rest = rest.slice(m[0].length);
-                } else {
-                    return false;
-                }
-            }
-            return true;
-        }
-        closest(selector: string): MiniEl | null {
-            let cur: MiniEl | null = this;
-            while (cur) {
-                if (cur.matches(selector)) { return cur; }
-                cur = cur.parentElement;
-            }
-            return null;
-        }
-        querySelectorAll(selector: string): MiniEl[] {
-            const res: MiniEl[] = [];
-            const walk = (el: MiniEl) => {
-                for (const c of el.children) {
-                    if (c.matches(selector)) { res.push(c); }
-                    walk(c);
-                }
-            };
-            walk(this);
-            return res;
-        }
-        querySelector(selector: string): MiniEl | null {
-            return this.querySelectorAll(selector)[0] || null;
-        }
-        dispatch(type: string, extra: Record<string, unknown> = {}) {
-            const ev = {
-                type,
-                target: this,
-                currentTarget: this,
-                preventDefault: () => {},
-                stopPropagation: () => {},
-                ...extra,
-            };
-            let cur: MiniEl | null = this;
-            while (cur) {
-                for (const fn of cur.listeners.get(type) || []) { fn.call(cur, ev); }
-                cur = cur.parentElement;
-            }
-            for (const fn of this.doc.listeners.get(type) || []) { fn(ev); }
-        }
-    }
-
-
-    class MiniDoc {
-        documentElement: MiniEl;
-        head: MiniEl;
-        body: MiniEl;
-        activeElement: MiniEl | null = null;
-        listeners = new Map<string, Array<(e: any) => void>>();
-        constructor() {
-            this.documentElement = new MiniEl('html', this);
-            this.head = new MiniEl('head', this);
-            this.body = new MiniEl('body', this);
-            this.documentElement.appendChild(this.head);
-            this.documentElement.appendChild(this.body);
-        }
-        createElement(tag: string) { return new MiniEl(tag, this); }
-        createTextNode(text: string) { const e = new MiniEl('#text', this); e.textContent = text; return e; }
-        getElementById(id: string): MiniEl | null {
-            const walk = (el: MiniEl): MiniEl | null => {
-                if (el.id === id) { return el; }
-                for (const c of el.children) { const f = walk(c); if (f) { return f; } }
-                return null;
-            };
-            return walk(this.documentElement);
-        }
-        querySelectorAll(sel: string) { return this.documentElement.querySelectorAll(sel); }
-        querySelector(sel: string) { return this.documentElement.querySelector(sel); }
-        addEventListener(type: string, fn: (e: any) => void) {
-            const arr = this.listeners.get(type) || [];
-            arr.push(fn);
-            this.listeners.set(type, arr);
-        }
-        removeEventListener(type: string, fn: (e: any) => void) {
-            const arr = this.listeners.get(type);
-            if (!arr) { return; }
-            const i = arr.indexOf(fn);
-            if (i >= 0) { arr.splice(i, 1); }
-        }
-        dispatch(type: string, extra: Record<string, unknown> = {}) {
-            const ev = { type, target: this.activeElement || this.body, preventDefault: () => {}, stopPropagation: () => {}, ...extra };
-            for (const fn of this.listeners.get(type) || []) { fn(ev); }
-        }
     }
 
 
@@ -1912,22 +1582,30 @@ describe('[v118-ui-shell-and-swarm]', () => {
                         option.setAttribute('data-session-handle', handle);
                         doc.body.appendChild(option);
                     }
-                    const detail = doc.createElement('details');
-                    detail.setAttribute('id', 'overview-session-diagnostics');
-                    detail.setAttribute('data-state-key', prefix + a);
-                    doc.getElementById('tab-overview')!.appendChild(detail);
+                    const pane = doc.getElementById('tab-overview')!;
+                    const render = () => {
+                        const detail = doc.createElement('details');
+                        detail.id = 'overview-session-diagnostics';
+                        detail.setAttribute('data-state-key', prefix + a);
+                        pane.appendChild(detail);
+                    };
+                    pane.onInnerHtmlAssigned = render;
+                    render();
                 },
             });
-            const detail = env.doc.getElementById('overview-session-diagnostics')!;
-            expect(detail.open).toBe(true);
+            const original = env.doc.getElementById('overview-session-diagnostics')!;
+            expect(original.open).toBe(true);
             expect(env.getState()).toMatchObject({ zoomLevel: 110, detailsOpen: {
                 [prefix + a]: true, [prefix + b]: false, 'overview-glossary': true,
             } });
-            detail.open = false;
+            original.open = false;
             // A poll can replace this pane before the browser delivers the toggle.
             env.win.dispatchWin('message', { origin: 'http://127.0.0.1:43210', source: env.win,
                 data: { command: 'updateTabs', tabs: { overview: '<section>refresh</section>' } } });
             expect(env.getState().detailsOpen).toHaveProperty(prefix + a, false);
+            const detail = env.doc.getElementById('overview-session-diagnostics')!;
+            expect(detail).not.toBe(original);
+            expect(detail.open).toBe(false);
             detail.open = true;
             detail.dispatch('toggle');
             expect(env.getState().detailsOpen).toHaveProperty(prefix + a, true);
@@ -2006,7 +1684,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             back.setAttribute('data-action', 'clearInspect');
             banner.appendChild(back);
             back.dispatch('click');
-            ovPane.children = ovPane.children.filter(child => child !== banner);
+            banner.remove();
             update();
             expect(env.handle.getStatus().activeTab).toBe('sessions');
             expect(env.doc.activeElement).toBe(summary);
@@ -2029,75 +1707,38 @@ describe('[v118-ui-shell-and-swarm]', () => {
             const env = createV118ShellVm();
             const ovPane = env.doc.getElementById('tab-overview')!;
 
-            const inspectBtn = env.doc.createElement('button');
-            inspectBtn.setAttribute('data-action', 'inspectMember');
-            inspectBtn.setAttribute('data-cascade-id', 'worker-7');
-            ovPane.appendChild(inspectBtn);
+            function button(action: string, attrs: Record<string, string> = {}, parent = ovPane) {
+                const el = env.doc.createElement('button');
+                el.setAttribute('data-action', action);
+                for (const [key, value] of Object.entries(attrs)) { el.setAttribute(key, value); }
+                return parent.appendChild(el);
+            }
 
-            const clearBtn = env.doc.createElement('button');
-            clearBtn.setAttribute('data-action', 'clearInspect');
-            ovPane.appendChild(clearBtn);
-
-            const retargetBtn = env.doc.createElement('button');
-            retargetBtn.setAttribute('data-action', 'retargetLockedRoot');
-            retargetBtn.setAttribute('data-cascade-id', 'root-new');
-            ovPane.appendChild(retargetBtn);
-
-            const previewBtn = env.doc.createElement('button');
-            previewBtn.setAttribute('id', 'previewHandoffV2Btn');
-            previewBtn.setAttribute('data-action', 'previewHandoffV2');
-            previewBtn.setAttribute('data-cascade-id', 'worker-7');
-            previewBtn.setAttribute('data-data-revision', '12');
-            ovPane.appendChild(previewBtn);
-
-            const previewBox = env.doc.createElement('section');
-            previewBox.setAttribute('id', 'handoffV2PreviewBox');
+            const previewBox = ovPane.appendChild(env.doc.createElement('section'));
+            previewBox.id = 'handoffV2PreviewBox';
             previewBox.hidden = true;
-            const previewTa = env.doc.createElement('textarea');
-            previewTa.setAttribute('id', 'handoffV2PreviewText');
-            previewBox.appendChild(previewTa);
-            ovPane.appendChild(previewBox);
-
-            const recoveryCard = env.doc.createElement('section');
-            recoveryCard.setAttribute('id', 'compactionRecoveryBrief');
-            const dismissBtn = env.doc.createElement('button');
-            dismissBtn.setAttribute('data-action', 'dismissRecoveryBrief');
-            dismissBtn.setAttribute('data-event-key', 'ev-9');
-            recoveryCard.appendChild(dismissBtn);
-            ovPane.appendChild(recoveryCard);
-
-            const exportBackupBtn = env.doc.createElement('button');
-            exportBackupBtn.setAttribute('data-action', 'exportSettingsBackup');
-            ovPane.appendChild(exportBackupBtn);
-
-            const exportDiagBtn = env.doc.createElement('button');
-            exportDiagBtn.setAttribute('data-action', 'exportRedactedDiagnostics');
-            ovPane.appendChild(exportDiagBtn);
-
-            const importInput = env.doc.createElement('textarea');
-            importInput.setAttribute('id', 'settingsBackupImportInput');
+            const previewTa = previewBox.appendChild(env.doc.createElement('textarea'));
+            previewTa.id = 'handoffV2PreviewText';
+            const recoveryCard = ovPane.appendChild(env.doc.createElement('section'));
+            recoveryCard.id = 'compactionRecoveryBrief';
+            const importInput = ovPane.appendChild(env.doc.createElement('textarea'));
+            importInput.id = 'settingsBackupImportInput';
             importInput.value = '{"schemaVersion":1}';
-            ovPane.appendChild(importInput);
 
-            const importBtn = env.doc.createElement('button');
-            importBtn.setAttribute('data-action', 'importSettingsBackup');
-            ovPane.appendChild(importBtn);
-
-            const calMdBtn = env.doc.createElement('button');
-            calMdBtn.setAttribute('data-action', 'calendarExportMarkdown');
-            calMdBtn.setAttribute('data-start-date', '2026-11-01');
-            calMdBtn.setAttribute('data-end-date', '2026-11-27');
-            ovPane.appendChild(calMdBtn);
-
-            inspectBtn.dispatch('click');
-            clearBtn.dispatch('click');
-            retargetBtn.dispatch('click');
-            previewBtn.dispatch('click');
-            dismissBtn.dispatch('click');
-            exportBackupBtn.dispatch('click');
-            exportDiagBtn.dispatch('click');
-            importBtn.dispatch('click');
-            calMdBtn.dispatch('click');
+            const actions = [
+                button('inspectMember', { 'data-cascade-id': 'worker-7' }),
+                button('clearInspect'),
+                button('retargetLockedRoot', { 'data-cascade-id': 'root-new' }),
+                button('previewHandoffV2', {
+                    id: 'previewHandoffV2Btn', 'data-cascade-id': 'worker-7', 'data-data-revision': '12',
+                }),
+                button('dismissRecoveryBrief', { 'data-event-key': 'ev-9' }, recoveryCard),
+                button('exportSettingsBackup'),
+                button('exportRedactedDiagnostics'),
+                button('importSettingsBackup'),
+                button('calendarExportMarkdown', { 'data-start-date': '2026-11-01', 'data-end-date': '2026-11-27' }),
+            ];
+            for (const action of actions) { action.dispatch('click'); }
 
             expect(env.posted).toContainEqual({ command: 'inspectMember', cascadeId: 'worker-7' });
             expect(env.posted).toContainEqual({ command: 'clearInspect' });
@@ -2442,14 +2083,13 @@ describe('[v118-ui-shell-and-swarm]', () => {
             sidecarEnv.doc.body.appendChild(importBtn);
 
             importBtn.dispatch('click');
-            await new Promise((r) => setTimeout(r, 0));
+            await vi.waitFor(() => expect(feedbackEl.textContent.length).toBeGreaterThan(0), { interval: 1 });
             expect(bridgeCalls).toHaveLength(1);
             expect(bridgeCalls[0]).toEqual({
                 command: 'importSettingsBackup',
                 json: '{"schemaVersion":1,"settings":{"languagePreference":"zh"}}',
             });
             expect(sidecarEnv.posted.filter((m) => m.command === 'importSettingsBackup')).toHaveLength(0);
-            expect(feedbackEl.textContent.length).toBeGreaterThan(0);
             expect(sidecarEnv.liveRegion.textContent).toBe(feedbackEl.textContent);
 
             // Bridge error result surfaces custom error text
@@ -2462,10 +2102,9 @@ describe('[v118-ui-shell-and-swarm]', () => {
             sidecarEnv.doc.body.appendChild(fileInput);
 
             fileInput.dispatch('change');
-            await new Promise((r) => setTimeout(r, 0));
+            await vi.waitFor(() => expect(feedbackEl.textContent).toBe('Unsupported backup schema'), { interval: 1 });
             expect(fileInput.value).toBe('');
             expect(bridgeCalls).toHaveLength(2);
-            expect(feedbackEl.textContent).toBe('Unsupported backup schema');
             expect(sidecarEnv.liveRegion.textContent).toBe('Unsupported backup schema');
 
             // Oversized (>64KB) file resets fileInput.value and fails without calling bridge
@@ -2479,8 +2118,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             fileInput.value = 'C:\\fakepath\\broken.json';
             fileInput.files = [{ size: 12, text: async () => { throw new Error('read failed'); } }];
             fileInput.dispatch('change');
-            await new Promise((r) => setTimeout(r, 0));
-            expect(fileInput.value).toBe('');
+            await vi.waitFor(() => expect(fileInput.value).toBe(''), { interval: 1 });
             expect(bridgeCalls).toHaveLength(2);
 
             // 2. IDE mode (no non-vscode bridge) posts via vscode.postMessage and resets file input
@@ -2492,8 +2130,7 @@ describe('[v118-ui-shell-and-swarm]', () => {
             ideFile.files = [{ size: 24, text: async () => '{"schemaVersion":1}' }];
             ideEnv.doc.body.appendChild(ideFile);
             ideFile.dispatch('change');
-            await new Promise((r) => setTimeout(r, 0));
-            expect(ideFile.value).toBe('');
+            await vi.waitFor(() => expect(ideFile.value).toBe(''), { interval: 1 });
             expect(ideEnv.posted).toContainEqual({ command: 'importSettingsBackup', json: '{"schemaVersion":1}' });
         });
 

@@ -4,6 +4,18 @@
 import { MAX_TRAJECTORY_STEPS } from '../constants';
 import { count, projectionFailure } from '../core/v2-schemas';
 
+/** Extract the minimum valid non-negative integer step index as a streaming-stable call anchor. */
+export function extractValidStepAnchor(stepIndices: readonly number[] | undefined | null): number | null {
+    if (!Array.isArray(stepIndices) || stepIndices.length === 0) { return null; }
+    let anchor = Infinity;
+    for (const s of stepIndices) {
+        if (Number.isSafeInteger(s) && s >= 0 && s < anchor) {
+            anchor = s;
+        }
+    }
+    return Number.isFinite(anchor) ? anchor : null;
+}
+
 export function parseGeneratorStepIndex(value: unknown): number | null {
     const index = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
     return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index <= MAX_TRAJECTORY_STEPS ? index : null;

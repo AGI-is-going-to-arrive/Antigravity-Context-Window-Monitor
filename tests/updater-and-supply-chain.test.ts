@@ -5,9 +5,10 @@ import * as path from 'path';
 import {
     buildTestZip,
     type TestZipEntry,
-    makeApprovedReleaseInfo as makeSharedApprovedReleaseInfo,
+    makeApprovedReleaseInfo,
+    makeMinimalPluginEntries,
     makeTestPluginZip,
-    seedTestInstalledPlugin,
+    seedTestInstalledPlugin as seedInstalledPlugin,
 } from './helpers/factories';
 import {
     afterEach,
@@ -42,7 +43,6 @@ import {
     verifyBufferSha256,
 } from '../src/app/plugin-updater';
 import type { PluginReleaseInfo } from '../src/app/sidecar-types';
-import { execFileSync } from 'child_process';
 import { ALLOWED_EXTERNAL_URL_HOSTS, validateExternalUrl } from '../src/core/external-url';
 import {
     acquirePluginUpdateLock,
@@ -60,6 +60,31 @@ import { PricingStore } from '../src/pricing-store';
 import { buildAboutTabContent } from '../src/webview-about-tab';
 import { buildProfileContent } from '../src/webview-profile-tab';
 import type { UserStatusInfo } from '../src/models';
+
+const tempDirs: string[] = [];
+function makeTempDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-updater-'));
+    tempDirs.push(dir);
+    return dir;
+}
+
+beforeEach(() => { clearWindowsLauncherCaches(); });
+afterEach(() => {
+    clearWindowsLauncherCaches();
+    vi.restoreAllMocks();
+    for (const dir of tempDirs.splice(0)) { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+function makeVerifiedTransport(zipBuf: Buffer, assetName: string): HttpsRequestTransport {
+    const shaHex = computeSha256Hex(zipBuf);
+    const sumsText = `${shaHex}  ${assetName}\n`;
+    return async (url) => {
+        if (url.pathname.endsWith('SHA256SUMS.txt')) {
+            return { statusCode: 200, headers: {}, body: Buffer.from(sumsText, 'utf8') };
+        }
+        return { statusCode: 200, headers: {}, body: zipBuf };
+    };
+}
 
 describe('[app-plugin-updater]', () => {
     function makeValidPluginZip(version: string, pluginName = EXPECTED_PLUGIN_NAME, includeMainMjs = true): Buffer {
@@ -100,17 +125,6 @@ describe('[app-plugin-updater]', () => {
 
 
     describe('App Plugin Self-Updater Engine', () => {
-        let tempDir: string;
-
-        beforeEach(() => {
-            tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-updater-test-'));
-        });
-
-        afterEach(() => {
-            vi.restoreAllMocks();
-            fs.rmSync(tempDir, { recursive: true, force: true });
-        });
-
         describe('Semver parsing & comparison', () => {
             it('parses and compares standard and prerelease versions accurately', () => {
                 expect(parseSemver('v1.17.6')?.normalized).toBe('1.17.6');
@@ -143,6 +157,7 @@ describe('[app-plugin-updater]', () => {
                 expect(() => validateReleaseUrl('https://evil.example.com/a.zip')).toThrow(/non-allowlisted/i);
                 expect(() => validateReleaseUrl('https://github.com.evil.com/a.zip')).toThrow(/non-allowlisted/i);
                 expect(() => validateReleaseUrl('https://user:pass@github.com/a.zip')).toThrow(/credentials/i);
+                expect(() => validateReleaseUrl('https://tok@github.com/a/b')).toThrow(/credentials/i);
                 expect(() => validateReleaseUrl('https://github.com:8443/a.zip')).toThrow(/port/i);
             });
 
@@ -282,6 +297,7 @@ describe('[app-plugin-updater]', () => {
             });
 
             it('requires portable unique release file names and respects the active installer lock', async () => {
+                const tempDir = makeTempDir();
                 for (const [a, b] of [
                     ['Lib/a.js', 'lib/b.js'], ['config.json', 'config.json'],
                     ['café.md', 'cafe\u0301.md'],
@@ -305,6 +321,7 @@ describe('[app-plugin-updater]', () => {
             });
 
             it('extracts Stored and Deflate entries and rejects zip-slip, absolute paths, symlinks, encrypted entries, and bad CRC', () => {
+                const tempDir = makeTempDir();
                 const goodZip = makeValidPluginZip('1.17.6');
                 const outDir = path.join(tempDir, 'good');
                 const res = extractZipSafe(goodZip, outDir);
@@ -346,50 +363,17 @@ describe('[app-plugin-updater]', () => {
         });
 
         describe('applyAppPluginUpdate (SHA-256 verification, atomic install, rollback, Windows EBUSY fallback)', () => {
-            function seedInstalledPlugin(dir: string, version: string): void {
-                fs.mkdirSync(path.join(dir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app'), { recursive: true });
-                fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ name: EXPECTED_PLUGIN_NAME, version }), 'utf8');
-                fs.writeFileSync(path.join(dir, 'sidecars', 'context_monitor', 'sidecar.json'), JSON.stringify({ command: 'node', args: ['main.mjs'] }), 'utf8');
-                fs.writeFileSync(path.join(dir, 'sidecars', 'context_monitor', 'main.mjs'), `// old ${version}\n`, 'utf8');
-                for (const f of ['sidecar-bundle.js', 'sidecar-server.js', 'sidecar-runtime.js']) {
-                    fs.writeFileSync(path.join(dir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', f), `module.exports = { version: ${JSON.stringify(version)} };\n`, 'utf8');
-                }
-            }
-
-            function makeReleaseInfo(version = '1.17.6', withChecksums = true): PluginReleaseInfo {
-                return {
-                    version,
-                    tagName: `v${version}`,
-                    releaseUrl: `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/tag/v${version}`,
-                    releaseNotesSummary: 'New features',
-                    assetName: `antigravity-context-monitor-app-${version}.zip`,
-                    assetUrl: `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v${version}/antigravity-context-monitor-app-${version}.zip`,
-                    checksumsUrl: withChecksums
-                        ? `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v${version}/SHA256SUMS.txt`
-                        : null,
-                };
-            }
-
             it('verifies SHA-256, swaps atomically, cleans up backup, and returns requiresReload=true', async () => {
+                const tempDir = makeTempDir();
                 const targetDir = path.join(tempDir, 'plugins', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.5');
 
                 const zipBuf = makeValidPluginZip('1.17.6');
-                const shaHex = computeSha256Hex(zipBuf);
-                const sumsText = `${shaHex}  antigravity-context-monitor-app-1.17.6.zip\n`;
-
-                const transport: HttpsRequestTransport = async (url) => {
-                    if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                        return { statusCode: 200, headers: {}, body: Buffer.from(sumsText, 'utf8') };
-                    }
-                    return { statusCode: 200, headers: {}, body: zipBuf };
-                };
-
+                const releaseInfo = makeApprovedReleaseInfo('1.17.6');
                 const res = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
-                    releaseInfo: makeReleaseInfo('1.17.6', true),
-                    currentVersion: '1.17.5',
-                    transport,
+                    releaseInfo, currentVersion: '1.17.4', // Disk has a newer build awaiting reload.
+                    transport: makeVerifiedTransport(zipBuf, releaseInfo.assetName),
                 });
 
                 expect(res.ok).toBe(true);
@@ -405,88 +389,101 @@ describe('[app-plugin-updater]', () => {
                 expect(siblings).toEqual([EXPECTED_PLUGIN_NAME]);
             });
 
-            it('aborts on SHA-256 mismatch without touching the existing installed plugin', async () => {
-                const targetDir = path.join(tempDir, 'plugins-badsha', EXPECTED_PLUGIN_NAME);
-                seedInstalledPlugin(targetDir, '1.17.5');
-                const zipBuf = makeValidPluginZip('1.17.6');
+            it.each(['2.0.1', '2.0.1+local', '2.0.2', '2.0.2-rc.1'])(
+                'keeps pending disk build %s when an older window requests 2.0.1', async disk => {
+                    const targetPluginDir = path.join(makeTempDir(), EXPECTED_PLUGIN_NAME);
+                    seedInstalledPlugin(targetPluginDir, disk);
+                    const releaseInfo = makeApprovedReleaseInfo('2.0.1');
+                    const transport = vi.fn<HttpsRequestTransport>();
+                    const result = await applyAppPluginUpdate({
+                        targetPluginDir, releaseInfo, currentVersion: '2.0.0', transport,
+                    });
+                    expect(result).toMatchObject({
+                        ok: false, installedVersion: disk, requiresReload: true, rolledBack: false,
+                        observedDiskState: { integrity: 'intact' },
+                    });
+                    expect(transport).not.toHaveBeenCalled();
+                    expect(fs.readdirSync(path.dirname(targetPluginDir))).toEqual([EXPECTED_PLUGIN_NAME]);
+                },
+            );
 
-                const transport: HttpsRequestTransport = async (url) => {
-                    if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                        return { statusCode: 200, headers: {}, body: Buffer.from(`${'0'.repeat(64)}  antigravity-context-monitor-app-1.17.6.zip\n`, 'utf8') };
-                    }
-                    return { statusCode: 200, headers: {}, body: zipBuf };
-                };
-
-                const res = await applyAppPluginUpdate({
-                    targetPluginDir: targetDir,
-                    releaseInfo: makeReleaseInfo('1.17.6', true),
-                    currentVersion: '1.17.5',
-                    transport,
-                });
-
-                expect(res.ok).toBe(false);
-                expect(res.error).toMatch(/SHA-256 checksum mismatch/i);
-                const manifest = JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8'));
-                expect(manifest.version).toBe('1.17.5');
-            });
-
-            it('fails closed when SHA256SUMS.txt is published but returns non-2xx or omits assetName', async () => {
-                const targetDir = path.join(tempDir, 'plugins-failclosed-sha', EXPECTED_PLUGIN_NAME);
-                seedInstalledPlugin(targetDir, '1.17.5');
-                const zipBuf = makeValidPluginZip('1.17.6');
-
-                // Case A: SHA256SUMS.txt returns 500
-                const resHttpErr = await applyAppPluginUpdate({
-                    targetPluginDir: targetDir,
-                    releaseInfo: makeReleaseInfo('1.17.6', true),
-                    currentVersion: '1.17.5',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 500, headers: {}, body: Buffer.from('upstream error', 'utf8') };
-                        }
-                        return { statusCode: 200, headers: {}, body: zipBuf };
+            it('checks the actual installation again after downloading and keeps the newly installed files', async () => {
+                const targetPluginDir = path.join(makeTempDir(), EXPECTED_PLUGIN_NAME);
+                seedInstalledPlugin(targetPluginDir, '2.0.0');
+                const releaseInfo = makeApprovedReleaseInfo('2.0.1');
+                const result = await applyAppPluginUpdate({
+                    targetPluginDir, releaseInfo, currentVersion: '2.0.0',
+                    transport: makeVerifiedTransport(makeTestPluginZip('2.0.1'), releaseInfo.assetName),
+                    onBeforeSwap: async () => {
+                        expect(fs.existsSync(getPluginUpdateLockPath(targetPluginDir))).toBe(true);
+                        seedInstalledPlugin(targetPluginDir, '2.0.2', '// waiting for reload');
                     },
                 });
-                expect(resHttpErr.ok).toBe(false);
-                expect(resHttpErr.error).toMatch(/SHA256SUMS\.txt.*HTTP 500/i);
-                expect(JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')).version).toBe('1.17.5');
-
-                // Case B: SHA256SUMS.txt returns 200 OK but omits our asset entry
-                const resMissingEntry = await applyAppPluginUpdate({
-                    targetPluginDir: targetDir,
-                    releaseInfo: makeReleaseInfo('1.17.6', true),
-                    currentVersion: '1.17.5',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return {
-                                statusCode: 200,
-                                headers: {},
-                                body: Buffer.from(`${'a'.repeat(64)}  unrelated-asset.vsix\n`, 'utf8'),
-                            };
-                        }
-                        return { statusCode: 200, headers: {}, body: zipBuf };
-                    },
+                expect(result).toMatchObject({
+                    ok: false, installedVersion: '2.0.2', checksumVerified: true, requiresReload: true, rolledBack: false,
                 });
-                expect(resMissingEntry.ok).toBe(false);
-                expect(resMissingEntry.error).toMatch(/did not contain an entry/i);
-                expect(JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')).version).toBe('1.17.5');
+                expect(fs.readFileSync(path.join(targetPluginDir, 'sidecars/context_monitor/main.mjs'), 'utf8'))
+                    .toBe('// waiting for reload');
+                expect(fs.readdirSync(path.dirname(targetPluginDir))).toEqual([EXPECTED_PLUGIN_NAME]);
             });
 
-            function makeVerifiedTransport(zipBuf: Buffer, assetName: string): HttpsRequestTransport {
-                const shaHex = computeSha256Hex(zipBuf);
-                const sumsText = `${shaHex}  ${assetName}\n`;
-                return async (url) => {
-                    if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                        return { statusCode: 200, headers: {}, body: Buffer.from(sumsText, 'utf8') };
-                    }
-                    return { statusCode: 200, headers: {}, body: zipBuf };
-                };
-            }
+            it('does not recreate an installation removed while the candidate was staged', async () => {
+                const root = makeTempDir();
+                const targetPluginDir = path.join(root, EXPECTED_PLUGIN_NAME);
+                seedInstalledPlugin(targetPluginDir, '2.0.0');
+                const releaseInfo = makeApprovedReleaseInfo('2.0.1');
+                const result = await applyAppPluginUpdate({
+                    targetPluginDir, releaseInfo, currentVersion: '2.0.0',
+                    transport: makeVerifiedTransport(makeTestPluginZip('2.0.1'), releaseInfo.assetName),
+                    onBeforeSwap: () => fs.renameSync(targetPluginDir, path.join(root, 'detached')),
+                });
+                expect(result).toMatchObject({ ok: false, checksumVerified: true, observedDiskState: { integrity: 'missing' } });
+                expect(fs.readdirSync(root)).toEqual(['detached']);
+            });
+
+            it('leaves an unreadable installation intact instead of treating the running version as the disk version', async () => {
+                const targetPluginDir = path.join(makeTempDir(), EXPECTED_PLUGIN_NAME);
+                seedInstalledPlugin(targetPluginDir, '2.0.0');
+                const manifest = path.join(targetPluginDir, 'plugin.json');
+                fs.writeFileSync(manifest, '{broken');
+                const releaseInfo = makeApprovedReleaseInfo('2.0.1');
+                const transport = vi.fn<HttpsRequestTransport>();
+                const result = await applyAppPluginUpdate({ targetPluginDir, releaseInfo, currentVersion: '2.0.0', transport });
+                expect(result).toMatchObject({ ok: false, installedVersion: 'unknown', requiresReload: false });
+                expect(transport).not.toHaveBeenCalled();
+                expect(fs.readFileSync(manifest, 'utf8')).toBe('{broken');
+            });
+
+            it('preserves the installed plugin on invalid, incomplete or unavailable checksums', async () => {
+                const tempDir = makeTempDir();
+                const targetDir = path.join(tempDir, 'plugins-checksums', EXPECTED_PLUGIN_NAME);
+                seedInstalledPlugin(targetDir, '1.17.5');
+                const manifest = path.join(targetDir, 'plugin.json');
+                const before = fs.readFileSync(manifest);
+                const zip = makeValidPluginZip('1.17.6');
+                const releaseInfo = makeApprovedReleaseInfo('1.17.6');
+                for (const [statusCode, text, error] of [
+                    [200, `${'0'.repeat(64)}  ${releaseInfo.assetName}\n`, /SHA-256 checksum mismatch/i],
+                    [500, 'upstream error', /SHA256SUMS\.txt.*HTTP 500/i],
+                    [200, `${'a'.repeat(64)}  unrelated-asset.vsix\n`, /did not contain an entry/i],
+                ] as const) {
+                    const result = await applyAppPluginUpdate({
+                        targetPluginDir: targetDir, releaseInfo, currentVersion: '1.17.5',
+                        transport: async url => url.pathname.endsWith('SHA256SUMS.txt')
+                            ? { statusCode, headers: {}, body: Buffer.from(text) }
+                            : { statusCode: 200, headers: {}, body: zip },
+                    });
+                    expect(result.ok, error.source).toBe(false);
+                    expect(result.error).toMatch(error);
+                    expect(fs.readFileSync(manifest), error.source).toEqual(before);
+                }
+            });
 
             it('rejects invalid bundles (wrong name or missing main.mjs) before touching existing install', async () => {
+                const tempDir = makeTempDir();
                 const targetDir = path.join(tempDir, 'plugins-invalid', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.5');
-                const releaseInfo = makeReleaseInfo('1.17.6', true);
+                const releaseInfo = makeApprovedReleaseInfo('1.17.6');
 
                 const wrongNameZip = makeValidPluginZip('1.17.6', 'evil-plugin', true);
                 const res1 = await applyAppPluginUpdate({
@@ -510,10 +507,11 @@ describe('[app-plugin-updater]', () => {
             });
 
             it('automatically rolls back backup when staging-to-target swap fails mid-flight', async () => {
+                const tempDir = makeTempDir();
                 const targetDir = path.join(tempDir, 'plugins-rollback', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.5');
                 const zipBuf = makeValidPluginZip('1.17.6');
-                const releaseInfo = makeReleaseInfo('1.17.6', true);
+                const releaseInfo = makeApprovedReleaseInfo('1.17.6');
 
                 let renameCalls = 0;
                 const failingSwapRename = async (src: string, dest: string) => {
@@ -545,11 +543,12 @@ describe('[app-plugin-updater]', () => {
             });
 
             it('falls back cleanly to copy-replace when Windows EBUSY/EPERM blocks renaming targetPluginDir', async () => {
+                const tempDir = makeTempDir();
                 const targetDir = path.join(tempDir, 'plugins-winlock', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.5');
                 fs.writeFileSync(path.join(targetDir, 'stale-file.txt'), 'old', 'utf8');
                 const zipBuf = makeValidPluginZip('1.17.6');
-                const releaseInfo = makeReleaseInfo('1.17.6', true);
+                const releaseInfo = makeApprovedReleaseInfo('1.17.6');
 
                 const alwaysEbusyRename = async () => {
                     throw Object.assign(new Error('resource busy'), { code: 'EBUSY' });
@@ -578,28 +577,9 @@ describe('[supply-chain-unit]', () => {
 
     const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
 
-    const INSTALLER_SH_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.sh');
-
     const PACKAGER_PATH = path.join(REPO_ROOT, 'scripts', 'package-app-plugin.mjs');
 
-    const buildZip = buildTestZip;
-    const makePluginBundleZip = makeTestPluginZip;
-    const seedInstalledPlugin = seedTestInstalledPlugin;
-
     describe('Phase 1 Wave 1A: Supply-Chain Security, Standalone Auth, External URLs, Cross-Platform Launchers & Privacy', () => {
-        let tempRoot: string;
-
-        beforeEach(() => {
-            clearWindowsLauncherCaches();
-            tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-p1-sec-'));
-        });
-
-        afterEach(() => {
-            clearWindowsLauncherCaches();
-            vi.restoreAllMocks();
-            fs.rmSync(tempRoot, { recursive: true, force: true });
-        });
-
         // ─── Core Release Security Module (src/core/release-security.ts) ─────────
 
         describe('src/core/release-security.ts (pure Node, zero vscode)', () => {
@@ -627,21 +607,14 @@ describe('[supply-chain-unit]', () => {
                 expect(verifyBufferSha256(payload, lowerHex)).toBe(true);
             });
 
-            it('enforces strict HTTPS port-443 GitHub allowlist and rejects unsafe ZIP entries', () => {
-                for (const host of ALLOWED_RELEASE_HOSTS) {
-                    expect(validateReleaseUrl(`https://${host}/a/b`).hostname).toBe(host);
-                }
-                expect(() => validateReleaseUrl('http://github.com/a/b')).toThrow(/non-HTTPS/i);
-                expect(() => validateReleaseUrl('https://github.com:8443/a/b')).toThrow(/port/i);
-                expect(() => validateReleaseUrl('https://tok@github.com/a/b')).toThrow(/credentials/i);
-                expect(() => validateReleaseUrl('https://evil.example/a.zip')).toThrow(/non-allowlisted/i);
-
+            it('rejects invalid ZIP paths, spoofed links and version mismatches', () => {
+                const tempRoot = makeTempDir();
                 expect(() => assertSafeArchiveEntryPath('../escape.txt', tempRoot)).toThrow(/traversal/i);
                 expect(() => assertSafeArchiveEntryPath('C:\\Windows\\evil.dll', tempRoot)).toThrow(/absolute/i);
                 expect(() => assertSafeArchiveEntryPath('good/\0bad.txt', tempRoot)).toThrow(/NUL/i);
 
                 // Symlink rejected even when ZIP hostOs is spoofed as DOS (0)
-                const spoofedSymlinkZip = buildZip([{
+                const spoofedSymlinkZip = buildTestZip([{
                     name: 'antigravity-context-monitor/link',
                     data: '/etc/passwd',
                     method: 0,
@@ -704,26 +677,15 @@ describe('[supply-chain-unit]', () => {
         // ─── SEC-03: plugin-updater.ts (fail-closed, tag parity, proxy, Atom, Windows swap) ─
 
         describe('SEC-03: src/app/plugin-updater.ts hardening', () => {
-            function makeReleaseInfo(version: string, checksumsUrl: string | null): PluginReleaseInfo {
-                return {
-                    version,
-                    tagName: `v${version}`,
-                    releaseUrl: `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/tag/v${version}`,
-                    releaseNotesSummary: 'Release notes',
-                    assetName: `antigravity-context-monitor-app-${version}.zip`,
-                    assetUrl: `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v${version}/antigravity-context-monitor-app-${version}.zip`,
-                    checksumsUrl,
-                };
-            }
-
             it('fails closed in App self-update when SHA256SUMS.txt is absent (never skips checksum)', async () => {
+                const tempRoot = makeTempDir();
                 const targetDir = path.join(tempRoot, 'fail-closed-missing-sum', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.11');
                 const transportSpy = vi.fn<HttpsRequestTransport>();
 
                 const res = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
-                    releaseInfo: makeReleaseInfo('1.18.0', null),
+                    releaseInfo: makeApprovedReleaseInfo('1.18.0', { checksumsUrl: null }),
                     currentVersion: '1.17.11',
                     transport: transportSpy,
                 });
@@ -735,16 +697,14 @@ describe('[supply-chain-unit]', () => {
             });
 
             it('accepts uppercase SHA256SUMS.txt hex & mixed-case filename, and rejects plugin.json version mismatch against release tag', async () => {
+                const tempRoot = makeTempDir();
                 const targetDir = path.join(tempRoot, 'tag-parity', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.11');
 
                 // Case A: ZIP claims v1.17.11 inside plugin.json while release tag expects v1.18.0
-                const mismatchedZip = makePluginBundleZip('1.17.11');
+                const mismatchedZip = makeTestPluginZip('1.17.11');
                 const mismatchSha = computeSha256Hex(mismatchedZip).toUpperCase();
-                const rel = makeReleaseInfo(
-                    '1.18.0',
-                    'https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.0/SHA256SUMS.txt',
-                );
+                const rel = makeApprovedReleaseInfo('1.18.0');
                 const mismatchRes = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
                     releaseInfo: rel,
@@ -761,7 +721,7 @@ describe('[supply-chain-unit]', () => {
                 expect(JSON.parse(fs.readFileSync(path.join(targetDir, 'plugin.json'), 'utf8')).version).toBe('1.17.11');
 
                 // Case B: Matching v1.18.0 with uppercase SHA256SUMS succeeds cleanly
-                const validZip = makePluginBundleZip('1.18.0');
+                const validZip = makeTestPluginZip('1.18.0');
                 const validSha = computeSha256Hex(validZip).toUpperCase();
                 const okRes = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
@@ -780,18 +740,16 @@ describe('[supply-chain-unit]', () => {
             });
 
             it('rolls back cleanly without half-overwritten files when Windows file swap hits mid-flight EBUSY lock', async () => {
+                const tempRoot = makeTempDir();
                 const targetDir = path.join(tempRoot, 'win-midswap-lock', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.11');
                 fs.writeFileSync(path.join(targetDir, 'obsolete.txt'), 'keep-on-rollback', 'utf8');
 
-                const newZip = makePluginBundleZip('1.18.0', [
+                const newZip = makeTestPluginZip('1.18.0', [
                     { name: `${EXPECTED_PLUGIN_NAME}/extra-new.txt`, data: 'brand-new-file' },
                 ]);
                 const sha = computeSha256Hex(newZip);
-                const rel = makeReleaseInfo(
-                    '1.18.0',
-                    'https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.0/SHA256SUMS.txt',
-                );
+                const rel = makeApprovedReleaseInfo('1.18.0');
 
                 // Allow plugin.json swap to succeed, then persistently lock main.mjs mid-swap!
                 const res = await applyAppPluginUpdate({
@@ -908,46 +866,12 @@ describe('[supply-chain-unit]', () => {
 
         describe('SEC-04 & PERF-01: Cross-platform CDP launcher & installer hardening', () => {
 
-            it('requires SHA256SUMS.txt even with the retired opt-out, binds the extracted version to the tag, and preserves Linux wrapper paths', async () => {
+            it('requires SHA256SUMS.txt even with the retired opt-out, and binds the extracted version to the tag', async () => {
+                const tempRoot = makeTempDir();
                 const installer = await import(INSTALLER_PATH);
                 const packager = await import(PACKAGER_PATH);
 
-                expect(installer.parseInstallerArgs([]).requireChecksum).toBe(true);
-                expect(installer.parseInstallerArgs(['--from-github']).requireChecksum).toBe(true);
-                expect(() => installer.parseInstallerArgs(['--from-github', '--allow-missing-checksum'])).toThrow(/SHA256SUMS\.txt is mandatory/i);
-
-                const zip180 = packager.buildZipBuffer([
-                    {
-                        name: 'antigravity-context-monitor/plugin.json',
-                        data: Buffer.from(JSON.stringify({ name: 'antigravity-context-monitor', version: '1.18.0' }), 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/sidecar.json',
-                        data: Buffer.from(JSON.stringify({ command: 'node', args: ['main.mjs'], has_web_ui: true }), 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/main.mjs',
-                        data: Buffer.from('console.log("ok");\n', 'utf8'),
-                        mode: 0o100755,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-bundle.js',
-                        data: Buffer.from('module.exports = {};\n', 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-server.js',
-                        data: Buffer.from('module.exports = {};\n', 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-runtime.js',
-                        data: Buffer.from('module.exports = {};\n', 'utf8'),
-                        mode: 0o100644,
-                    },
-                ]);
+                const zipWrongVer = packager.buildZipBuffer(makeMinimalPluginEntries('1.17.11'));
                 const zipName = 'antigravity-context-monitor-app-1.18.0.zip';
                 const releaseNoSum = {
                     tag_name: 'v1.18.0',
@@ -955,7 +879,7 @@ describe('[supply-chain-unit]', () => {
                     assets: [
                         {
                             name: zipName,
-                            size: zip180.length,
+                            size: zipWrongVer.length,
                             browser_download_url: `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.0/${zipName}`,
                         },
                     ],
@@ -964,7 +888,7 @@ describe('[supply-chain-unit]', () => {
                     if (urlObj.hostname === 'api.github.com') {
                         return { statusCode: 200, headers: {}, buffer: Buffer.from(JSON.stringify(releaseNoSum)) };
                     }
-                    return { statusCode: 200, headers: {}, buffer: zip180 };
+                    throw new Error('No archive should be requested without a checksum manifest');
                 });
 
                 const targetFailClosed = path.join(tempRoot, 'inst-fail-closed');
@@ -978,38 +902,6 @@ describe('[supply-chain-unit]', () => {
                 }
 
                 // Extracted plugin.json version mismatch against release tag MUST fail closed
-                const zipWrongVer = packager.buildZipBuffer([
-                    {
-                        name: 'antigravity-context-monitor/plugin.json',
-                        data: Buffer.from(JSON.stringify({ name: 'antigravity-context-monitor', version: '1.17.11' }), 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/sidecar.json',
-                        data: Buffer.from(JSON.stringify({ command: 'node', args: ['main.mjs'], has_web_ui: true }), 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/main.mjs',
-                        data: Buffer.from('console.log("ok");\n', 'utf8'),
-                        mode: 0o100755,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-bundle.js',
-                        data: Buffer.from('module.exports = {};\n', 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-server.js',
-                        data: Buffer.from('module.exports = {};\n', 'utf8'),
-                        mode: 0o100644,
-                    },
-                    {
-                        name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-runtime.js',
-                        data: Buffer.from('module.exports = {};\n', 'utf8'),
-                        mode: 0o100644,
-                    },
-                ]);
                 const wrongShaUpper = installer.computeSha256Hex(zipWrongVer).toUpperCase();
                 const releaseWithSum = {
                     ...releaseNoSum,
@@ -1036,16 +928,6 @@ describe('[supply-chain-unit]', () => {
                 })).rejects.toThrow(/version mismatch/i);
                 expect(fs.existsSync(mismatchTarget)).toBe(false);
 
-                // install-app-plugin.sh includes Linux bundled Node & Electron runtime paths
-                const shText = fs.readFileSync(INSTALLER_SH_PATH, 'utf8');
-                expect(shText).toContain('/usr/share/antigravity/resources/bin/agy-node');
-                expect(shText).toContain('/snap/antigravity/current/resources/bin/agy-node');
-                expect(shText).toContain('/usr/lib/antigravity/antigravity');
-                expect(shText).toContain('/opt/Antigravity/antigravity');
-                expect(shText).toContain('/snap/antigravity/current/usr/share/antigravity/antigravity');
-                if (process.platform !== 'win32') {
-                    execFileSync('bash', ['-n', INSTALLER_SH_PATH], { stdio: 'pipe' });
-                }
             });
         });
 
@@ -1115,24 +997,7 @@ describe('[w1a-release-identity-and-rollback]', () => {
 
     const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
 
-    const makePluginZip = makeTestPluginZip;
-    const seedInstalledPlugin = seedTestInstalledPlugin;
-    const makeApprovedReleaseInfo = makeSharedApprovedReleaseInfo;
-
     describe('Phase 1 Wave 1A Hardening: Release Identity & Rollback Honesty', () => {
-        let tempRoot: string;
-
-        beforeEach(() => {
-            clearWindowsLauncherCaches();
-            tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-w1a-sec-hard-'));
-        });
-
-        afterEach(() => {
-            clearWindowsLauncherCaches();
-            vi.restoreAllMocks();
-            fs.rmSync(tempRoot, { recursive: true, force: true });
-        });
-
         // ─── 2. Release Identity, Conflicting Checksums, Re-Resolve & Locking ────
 
         describe('W1A-FIX-6: Release identity binding, conflicting SHA256SUMS rejection, pre-Apply re-resolve & update lock', () => {
@@ -1221,9 +1086,10 @@ describe('[w1a-release-identity-and-rollback]', () => {
             });
 
             it('re-resolves exact approved release assets before Apply instead of trusting stale or Atom-omitted cached metadata', async () => {
+                const tempRoot = makeTempDir();
                 const targetDir = path.join(tempRoot, 'reresolve', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.11');
-                const zip180 = makePluginZip('1.18.0');
+                const zip180 = makeTestPluginZip('1.18.0');
                 const sha180 = computeSha256Hex(zip180);
                 const assetName = `${EXPECTED_PLUGIN_NAME}-app-1.18.0.zip`;
 
@@ -1305,23 +1171,19 @@ describe('[w1a-release-identity-and-rollback]', () => {
 
         describe('W1A-FIX-6: Honest post-failure on-disk state when Windows rollback fails', () => {
             it('never claims previous version is cleanly installed when Windows transactional rollback hits locked destination (EBUSY/EPERM)', async () => {
+                const tempRoot = makeTempDir();
                 const targetDir = path.join(tempRoot, 'win-rollback-fail', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.11');
 
-                const zip180 = makePluginZip('1.18.0');
-                const sha180 = computeSha256Hex(zip180);
+                const zip180 = makeTestPluginZip('1.18.0');
                 const rel180 = makeApprovedReleaseInfo('1.18.0');
+                const transport = makeVerifiedTransport(zip180, rel180.assetName);
 
                 const res = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: zip180 };
-                    },
+                    transport,
                     renameDir: async () => {
                         throw Object.assign(new Error('dir handle locked'), { code: 'EBUSY' });
                     },
@@ -1360,23 +1222,19 @@ describe('[w1a-release-identity-and-rollback]', () => {
             });
 
             it('reports missing target directory honestly when directory-move rollback fails', async () => {
+                const tempRoot = makeTempDir();
                 const targetDir = path.join(tempRoot, 'dir-rollback-fail', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.11');
-                const zip180 = makePluginZip('1.18.0');
-                const sha180 = computeSha256Hex(zip180);
+                const zip180 = makeTestPluginZip('1.18.0');
                 const rel180 = makeApprovedReleaseInfo('1.18.0');
+                const transport = makeVerifiedTransport(zip180, rel180.assetName);
 
                 let dirCalls = 0;
                 const res = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: zip180 };
-                    },
+                    transport,
                     renameDir: async (src, dest) => {
                         dirCalls++;
                         if (dirCalls === 1) {
@@ -1404,6 +1262,7 @@ describe('[w1a-release-identity-and-rollback]', () => {
             });
 
             it('Issue #79: survives Windows EBUSY rmdir locks on sidecars/context_monitor during transactional update, file/dir collision, and post-swap rollback', async () => {
+                const tempRoot = makeTempDir();
                 // Case 1: Transactional in-place swap when target dir & sidecars/context_monitor CWD throw EBUSY on rename & rmdir,
                 // PLUS an obsolete nested subdir & obsolete file sitting at a path that becomes a directory!
                 const targetDir = path.join(tempRoot, 'win-cwd-ebusy', EXPECTED_PLUGIN_NAME);
@@ -1415,23 +1274,18 @@ describe('[w1a-release-identity-and-rollback]', () => {
                 // Stale leftover temp file from a prior crash
                 fs.writeFileSync(path.join(targetDir, 'plugin.json.acm-stage-deadbeef'), 'stale-stage', 'utf8');
 
-                const zip180 = makePluginZip('1.18.0', [
+                const zip180 = makeTestPluginZip('1.18.0', [
                     { name: `${EXPECTED_PLUGIN_NAME}/assets/logo.svg`, data: '<svg>v1.18</svg>' },
                 ]);
-                const sha180 = computeSha256Hex(zip180);
                 const rel180 = makeApprovedReleaseInfo('1.18.0');
+                const transport = makeVerifiedTransport(zip180, rel180.assetName);
                 const rmdirAttempts: string[] = [];
 
                 const okRes = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: zip180 };
-                    },
+                    transport,
                     renameDir: async () => {
                         throw Object.assign(new Error('EBUSY: target dir locked by sidecar CWD'), { code: 'EBUSY' });
                     },
@@ -1463,12 +1317,7 @@ describe('[w1a-release-identity-and-rollback]', () => {
                     targetPluginDir: targetDir2,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: zip180 };
-                    },
+                    transport,
                     renameDir: async () => {
                         throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
                     },
@@ -1496,20 +1345,14 @@ describe('[w1a-release-identity-and-rollback]', () => {
                 // -> falls back to in-place transactional restore from backupDir and restores v1.17.11!
                 const targetDir3 = path.join(tempRoot, 'win-postswap-ebusy-rb', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir3, '1.17.11');
-                const badPostSwapZip = makePluginZip('1.18.0');
-                const badPostSwapSha = computeSha256Hex(badPostSwapZip);
+                const badPostSwapZip = makeTestPluginZip('1.18.0');
                 let renameCount = 0;
 
                 const postSwapRb = await applyAppPluginUpdate({
                     targetPluginDir: targetDir3,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${badPostSwapSha}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: badPostSwapZip };
-                    },
+                    transport: makeVerifiedTransport(badPostSwapZip, rel180.assetName),
                     renameDir: async (src, dest) => {
                         renameCount++;
                         await fs.promises.rename(src, dest);
@@ -1533,24 +1376,20 @@ describe('[w1a-release-identity-and-rollback]', () => {
             });
 
             it('P1-4: validates rollback against actual pre-update on-disk version and preserves backup when post-rollback validation fails', async () => {
+                const tempRoot = makeTempDir();
                 // Case 1: Running sidecar reports currentVersion 1.17.11, but disk already holds 1.17.12 (pending reload).
                 // On swap failure, rollback MUST validate against 1.17.12 (not stale 1.17.11)!
                 const targetDir = path.join(tempRoot, 'p1-4-disk-ver', EXPECTED_PLUGIN_NAME);
                 seedInstalledPlugin(targetDir, '1.17.12');
-                const zip180 = makePluginZip('1.18.0');
-                const sha180 = computeSha256Hex(zip180);
+                const zip180 = makeTestPluginZip('1.18.0');
                 const rel180 = makeApprovedReleaseInfo('1.18.0');
+                const transport = makeVerifiedTransport(zip180, rel180.assetName);
 
                 const rbRes = await applyAppPluginUpdate({
                     targetPluginDir: targetDir,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: zip180 };
-                    },
+                    transport,
                     renameDir: async () => {
                         throw Object.assign(new Error('EBUSY dir locked'), { code: 'EBUSY' });
                     },
@@ -1576,12 +1415,7 @@ describe('[w1a-release-identity-and-rollback]', () => {
                     targetPluginDir: targetDir2,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: zip180 };
-                    },
+                    transport,
                     renameDir: async (src, dest) => {
                         renameCount++;
                         await fs.promises.rename(src, dest);
@@ -1608,12 +1442,7 @@ describe('[w1a-release-identity-and-rollback]', () => {
                     targetPluginDir: targetDir3,
                     releaseInfo: rel180,
                     currentVersion: '1.17.11',
-                    transport: async (url) => {
-                        if (url.pathname.endsWith('SHA256SUMS.txt')) {
-                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${rel180.assetName}\n`) };
-                        }
-                        return { statusCode: 200, headers: {}, body: zip180 };
-                    },
+                    transport,
                     renameDir: async () => {
                         throw Object.assign(new Error('EBUSY dir locked'), { code: 'EBUSY' });
                     },
@@ -1638,6 +1467,7 @@ describe('[w1a-release-identity-and-rollback]', () => {
             });
 
             it('P1-5: serializes stale update lock reclamation via crash-recoverable guard, never unlinks fresh active lock, and exposes verifyOwned()', async () => {
+                const tempRoot = makeTempDir();
                 const targetDir = path.join(tempRoot, 'p1-5-lock', EXPECTED_PLUGIN_NAME);
                 fs.mkdirSync(targetDir, { recursive: true });
                 const lockPath = getPluginUpdateLockPath(targetDir);

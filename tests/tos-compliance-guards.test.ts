@@ -20,8 +20,8 @@
  *   6. `TOS-10`: 3-instance (`1 App Sidecar + 2 IDE`) cross-process poll lease proof over `120s` across all
  *      5 account/quota/config RPCs, extra-field `quotaInfo` poison-pill immunity, `401` `authPaused` circuit
  *      breaking across `rpcCall` & `rpcStreamFirstFrame`, and zero `powershell.exe` / `lsof` subprocesses.
- *   7. `HARDEN-06` 10-Rule AST/Bundle Gate & Negative Bypass Self-Tests: Repository-wide `runRepositoryTosAudit`
- *      plus all 6+ synthetic bypass vectors failing closed in `auditSourceText`.
+ *   7. `HARDEN-06` checks incomplete audit fixtures and synthetic policy controls.
+ *      `npm run gate:tos` audits the full repository and current bundles once.
  */
 
 import * as http from 'node:http';
@@ -42,10 +42,8 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import * as esbuild from 'esbuild';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerSdkRoutes } from '../app-plugin/sidecars/context_monitor/main.mjs';
-import { root } from '../scripts/gate-evidence.mjs';
 import { auditSourceText, runRepositoryTosAudit } from '../scripts/gate-tos-audit.mjs';
 import * as injector from '../src/app/cdp-injector';
 import {
@@ -233,29 +231,6 @@ describe('Antigravity ToS Clause 6, Account Safety & Privacy Compliance Guards (
                 expect(audit(incomplete)).toContainEqual(expect.stringContaining('TOS-05'));
                 expect(audit([...incomplete, 'Runtime.callFunctionOn'])).toContainEqual(expect.stringContaining('TOS-05'));
             }
-        });
-
-        it('verifies cdp-overlay-main.ts and compiled CDP overlay bundle contain zero storage/cookie/.value/innerHTML/eval leaks', () => {
-            const cdpMainPath = join(root, 'src', 'client', 'browser', 'cdp-overlay-main.ts');
-            const cdpSource = readFileSync(cdpMainPath, 'utf8');
-            expect(auditSourceText('src/client/browser/cdp-overlay-main.ts', cdpSource)).toEqual([]);
-
-            const helperCount = (cdpSource.match(/function\s+isInsideUnfocusedPane\b/g) ?? []).length;
-            expect(helperCount).toBe(1);
-
-            const compiled = esbuild.buildSync({
-                entryPoints: [cdpMainPath],
-                bundle: true,
-                write: false,
-                platform: 'browser',
-                format: 'iife',
-                target: ['es2022', 'chrome120'],
-                minify: true,
-                legalComments: 'none',
-            }).outputFiles[0].text;
-
-            expect(compiled.length).toBeGreaterThan(200);
-            expect(auditSourceText('dist-stage/client/cdp-overlay-client.js', compiled)).toEqual([]);
         });
 
         it('keeps CDP overlays default-OFF and strips all local CDP/auto-update consent keys on backup import (TOS-09d)', () => {
@@ -1372,15 +1347,21 @@ describe('Antigravity ToS Clause 6, Account Safety & Privacy Compliance Guards (
 
     // ── 7. HARDEN-06: Repository 10-Rule AST/Bundle Audit + Negative Bypass Self-Tests ──
     describe('7. HARDEN-06: Repository 10-rule AST/bundle audit & fail-closed negative bypass self-tests', () => {
-        it('passes the 10-rule static AST & compiled-bundle audit across the entire repository with zero violations', () => {
-            const report = runRepositoryTosAudit(root);
-            expect(report.scannedCount).toBeGreaterThanOrEqual(80);
-            expect(report.scannedFiles).toContain('src/app/cdp-injector.ts');
-            expect(report.scannedFiles).toContain('src/cli/install-app-plugin-entry.ts');
-            expect(report.scannedFiles).toContain('scripts/install-app-plugin.mjs');
+        it('rejects an incomplete source tree and a missing staged bundle even when an in-memory build succeeds', () => {
+            const dir = makeTempDir('acm-incomplete-build-');
+            const browser = join(dir, 'src/client/browser');
+            mkdirSync(browser, { recursive: true });
+            mkdirSync(join(dir, 'dist-stage/client'), { recursive: true });
+            writeFileSync(join(dir, 'package.json'), '{}');
+            writeFileSync(join(browser, 'cdp-overlay-main.ts'), `console.log('${'x'.repeat(256)}')`);
+            const report = runRepositoryTosAudit(dir);
+            expect(report.ok).toBe(false);
             expect(report.scannedFiles).toContain('dist-stage/client/cdp-overlay-client.js');
-            expect(report.violations).toEqual([]);
-            expect(report.ok).toBe(true);
+            for (const file of ['src/app/cdp-injector.ts', 'src/cli/install-app-plugin-entry.ts',
+                'scripts/install-app-plugin.mjs', 'app-plugin/bin/agy-statusline.mjs',
+                'dist-stage/client/cdp-overlay-client.js', 'repository']) {
+                expect(report.violations).toContainEqual(expect.stringContaining(`TOS-COVERAGE ${file}:`));
+            }
         });
 
         it('fails closed on all 6 mandatory bypass vectors plus ConnectRPC, CDP, 0.0.0.0 listen & TLS downgrade mutations', () => {

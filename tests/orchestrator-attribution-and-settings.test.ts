@@ -1,4 +1,5 @@
 // Consolidated Domain Suite: Orchestrator Attribution, Settings & Webview UI
+import { makeModelConfig, makePanelUser } from './helpers/factories';
 import packageManifest from '../package.json';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -1604,17 +1605,7 @@ describe('[webview-orchestrator-ui]', () => {
         model: string,
         overrides: Partial<ModelConfig> = {},
     ): ModelConfig {
-        return {
-            model,
-            label: overrides.label || getModelDisplayName(model),
-            supportsImages: true,
-            allowedTiers: [],
-            mimeTypeCount: 0,
-            isRecommended: false,
-            supportedMimeTypes: [],
-            quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-21T19:33:03Z' },
-            ...overrides,
-        };
+        return makeModelConfig(model, { quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-21T19:33:03Z' }, ...overrides });
     }
 
 
@@ -1739,44 +1730,7 @@ describe('[webview-orchestrator-ui]', () => {
 
 
     function makeUserInfo(): UserStatusInfo {
-        return {
-            name: 'Alice',
-            email: 'alice@example.test',
-            planName: 'Google AI Ultra',
-            teamsTier: '',
-            userTierName: 'Google AI Ultra',
-            userTierId: 'ultra',
-            defaultModelLabel: 'Gemini 4 Neon (XHigh)',
-            planLimits: {
-                maxNumChatInputTokens: 1_000_000,
-                maxNumPremiumChatMessages: -1,
-                maxCustomChatInstructionCharacters: 12_000,
-                maxNumPinnedContextItems: 20,
-                maxLocalIndexSize: 100_000,
-                monthlyFlexCreditPurchaseAmount: 0,
-            },
-            teamConfig: {
-                allowMcpServers: true,
-                allowAutoRunCommands: true,
-                allowBrowserExperimentalFeatures: false,
-            },
-            availableCredits: [],
-            canBuyMoreCredits: false,
-            browserEnabled: true,
-            cascadeWebSearchEnabled: true,
-            knowledgeBaseEnabled: true,
-            canGenerateCommitMessages: true,
-            cascadeCanAutoRunCommands: true,
-            canAllowCascadeInBackground: true,
-            hasAutocompleteFastMode: true,
-            allowStickyPremiumModels: true,
-            allowPremiumCommandModels: true,
-            hasTabToJump: true,
-            canCustomizeAppIcon: true,
-            userTierDescription: '',
-            upgradeSubscriptionText: '',
-            modelSortOrder: [],
-        };
+        return makePanelUser({ defaultModelLabel: 'Gemini 4 Neon (XHigh)' });
     }
 
 

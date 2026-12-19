@@ -452,12 +452,21 @@ function shardMapDigest(shardDigests: Record<string, string>): string {
     return digest(canonical(shardDigests));
 }
 
-function readHistory(root: string): Receipt[] {
-    const records = new Map<number, Receipt>();
+function parseReceipt(raw: string | undefined, generation: number): Receipt | undefined {
+    if (!raw) { return undefined; }
+    let record: Receipt;
+    try { record = JSON.parse(raw); } catch { return undefined; }
+    if (!record || record.generation !== generation || !hashPattern.test(record.primary) || !hashPattern.test(record.image)
+        || record.checksum !== receipt(generation, record.predecessor, record.primary, record.image).checksum) { return undefined; }
+    return record;
+}
+
+function readHistory(root: string, repairs?: Receipt[]): Receipt[] {
+    const directories = streamNames.map(stream => path.join(root, stream));
     let highest = 0;
-    for (const stream of streamNames) {
+    for (const directory of directories) {
         let names: string[];
-        try { names = fs.readdirSync(path.join(root, stream)); } catch (error) {
+        try { names = fs.readdirSync(directory); } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') { continue; }
             throw error;
         }
@@ -465,21 +474,24 @@ function readHistory(root: string): Receipt[] {
             if (/\.tmp\.\d+\.[\da-f-]+$/.test(name)) { continue; }
             if (!/^[1-9]\d*\.json$/.test(name)) { throw storageError(); }
             const generation = Number(name.slice(0, -5));
+            if (!Number.isSafeInteger(generation)) { throw storageError(); }
             highest = Math.max(highest, generation);
-            const raw = readOptional(path.join(root, stream, name));
-            if (!raw) { continue; }
-            let record: Receipt;
-            try { record = JSON.parse(raw.toString('utf8')); } catch { continue; }
-            if (!record || record.generation !== generation || !hashPattern.test(record.primary) || !hashPattern.test(record.image)
-                || record.checksum !== receipt(generation, record.predecessor, record.primary, record.image).checksum) { continue; }
-            if (records.has(generation) && records.get(generation)!.checksum !== record.checksum) { throw storageError(); }
-            records.set(generation, record);
         }
     }
-    if (highest !== records.size) { throw storageError(); }
-    const history = [...records.values()].sort((left, right) => left.generation - right.generation);
-    for (const [index, record] of history.entries()) {
-        if (record.generation !== index + 1 || record.predecessor !== (history[index - 1]?.checksum ?? '')) { throw storageError(); }
+    // Read both copies at every verification boundary. Only identical copies
+    // can share parsing and checksum work, and only within this one scan.
+    const history: Receipt[] = [];
+    for (let generation = 1; generation <= highest; generation++) {
+        const name = `${generation}.json`;
+        const a = readOptional(path.join(directories[0], name))?.toString('utf8');
+        const b = readOptional(path.join(directories[1], name))?.toString('utf8');
+        const first = parseReceipt(a, generation);
+        const second = a === b ? first : parseReceipt(b, generation);
+        if (first && second && first.checksum !== second.checksum) { throw storageError(); }
+        const record = second ?? first;
+        if (!record || record.predecessor !== (history.at(-1)?.checksum ?? '')) { throw storageError(); }
+        if (repairs && (a !== b || a !== JSON.stringify(record))) { repairs.push(record); }
+        history.push(record);
     }
     return history;
 }
@@ -646,12 +658,10 @@ export async function repairGeneration(root: string, generation: Generation, fen
     }
     if (rootTouched) { syncDirectory(root); }
     readAllShards(root, manifest, generation);
-    for (const entry of readHistory(root)) {
-        const bytes = JSON.stringify(entry);
-        if (streamNames.some(name => readOptional(path.join(root, name, `${entry.generation}.json`))?.toString('utf8') !== bytes)) {
-            await publishReceipts(root, entry, fence);
-        }
-    }
+    // Validate the entire chain before publishing any repair.
+    const repairs: Receipt[] = [];
+    readHistory(root, repairs);
+    for (const entry of repairs) { await publishReceipts(root, entry, fence); }
 }
 
 export async function commitGeneration(

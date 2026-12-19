@@ -2,6 +2,7 @@
  * Issue #90 (Bidirectional CDP Runtime.addBinding transport for Remote-SSH windows)
  * and Issue #92 (Composer Context Ring popover compactionCount readout) test suite.
  */
+import { composerShell } from './helpers/overlay-dom';
 import * as crypto from 'crypto';
 import * as http from 'http';
 import type { AddressInfo } from 'net';
@@ -113,246 +114,18 @@ function makeSamplePayload(overrides: Partial<ExtendedOverlayPayload> = {}): Ext
     };
 }
 
-class FakeDomElement {
-    readonly nodeType = 1;
-    readonly tagName: string;
-    id = '';
-    className = '';
-    textContent = '';
-    parentNode: FakeDomElement | null = null;
-    childNodes: FakeDomElement[] = [];
-    shadowRoot: FakeDomElement | null = null;
-    attributes = new Map<string, string>();
-    style: Record<string, string> = {};
-    listeners = new Map<string, Array<(ev: unknown) => void>>();
-    type = '';
-    hidden = false;
-    offsetWidth = 340;
-    offsetHeight = 260;
-    _rect: { top: number; left: number; right: number; bottom: number; width: number; height: number } | null = null;
-    clickCount = 0;
-
-    constructor(tag: string) {
-        this.tagName = tag.toUpperCase();
-    }
-
-    get parentElement(): FakeDomElement | null { return this.parentNode; }
-    get firstChild(): FakeDomElement | null { return this.childNodes[0] ?? null; }
-    get firstElementChild(): FakeDomElement | null { return this.childNodes.find(n => n.nodeType === 1) ?? null; }
-    get lastElementChild(): FakeDomElement | null {
-        for (let i = this.childNodes.length - 1; i >= 0; i--) {
-            if (this.childNodes[i].nodeType === 1) { return this.childNodes[i]; }
-        }
-        return null;
-    }
-    get nextSibling(): FakeDomElement | null {
-        if (!this.parentNode) { return null; }
-        const idx = this.parentNode.childNodes.indexOf(this);
-        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-    }
-    get isConnected(): boolean {
-        let cur: FakeDomElement | null = this;
-        while (cur) {
-            if (cur.tagName === 'BODY' || cur.tagName === 'HTML') { return true; }
-            cur = cur.parentNode;
-        }
-        return false;
-    }
-
-    get classList() {
-        const self = this;
-        const list = () => self.className.split(/\s+/).filter(Boolean);
-        return {
-            add(...names: string[]) {
-                const cur = new Set(list());
-                for (const n of names) { if (n) { cur.add(n); } }
-                self.className = [...cur].join(' ');
-            },
-            remove(...names: string[]) {
-                const cur = new Set(list());
-                for (const n of names) { cur.delete(n); }
-                self.className = [...cur].join(' ');
-            },
-            toggle(name: string, force?: boolean) {
-                const cur = new Set(list());
-                const next = force !== undefined ? force : !cur.has(name);
-                if (next) { cur.add(name); } else { cur.delete(name); }
-                self.className = [...cur].join(' ');
-                return next;
-            },
-            contains(name: string) {
-                return list().includes(name);
-            },
-        };
-    }
-
-    appendChild(child: FakeDomElement): FakeDomElement {
-        if (child.parentNode) { child.parentNode.removeChild(child); }
-        child.parentNode = this;
-        this.childNodes.push(child);
-        return child;
-    }
-
-    insertBefore(child: FakeDomElement, ref: FakeDomElement | null): FakeDomElement {
-        if (child.parentNode) { child.parentNode.removeChild(child); }
-        child.parentNode = this;
-        if (!ref) {
-            this.childNodes.push(child);
-            return child;
-        }
-        const idx = this.childNodes.indexOf(ref);
-        if (idx < 0) { this.childNodes.push(child); } else { this.childNodes.splice(idx, 0, child); }
-        return child;
-    }
-
-    removeChild(child: FakeDomElement): FakeDomElement {
-        const idx = this.childNodes.indexOf(child);
-        if (idx >= 0) { this.childNodes.splice(idx, 1); }
-        child.parentNode = null;
-        return child;
-    }
-
-    setAttribute(name: string, value: string): void {
-        if (name === 'id') { this.id = value; }
-        if (name === 'class') { this.className = value; }
-        this.attributes.set(name, value);
-    }
-
-    getAttribute(name: string): string | null {
-        if (name === 'id') { return this.id || null; }
-        if (name === 'class') { return this.className || null; }
-        return this.attributes.get(name) ?? null;
-    }
-
-    removeAttribute(name: string): void {
-        if (name === 'id') { this.id = ''; }
-        if (name === 'class') { this.className = ''; }
-        this.attributes.delete(name);
-    }
-
-    attachShadow(_opts: { mode: string }): FakeDomElement {
-        this.shadowRoot = new FakeDomElement('#shadow-root');
-        return this.shadowRoot;
-    }
-
-    addEventListener(type: string, fn: (ev: unknown) => void): void {
-        const list = this.listeners.get(type) ?? [];
-        list.push(fn);
-        this.listeners.set(type, list);
-    }
-
-    removeEventListener(type: string, fn: (ev: unknown) => void): void {
-        const list = this.listeners.get(type);
-        if (!list) { return; }
-        const idx = list.indexOf(fn);
-        if (idx >= 0) { list.splice(idx, 1); }
-    }
-
-    click(): void {
-        this.clickCount += 1;
-        const handlers = this.listeners.get('click') ?? [];
-        for (const fn of handlers) {
-            fn({ stopPropagation: () => {}, target: this });
-        }
-    }
-
-    getBoundingClientRect() {
-        return this._rect ?? { top: 400, left: 600, right: 626, bottom: 426, width: 26, height: 26 };
-    }
-
-    private _matchesSimple(sel: string): boolean {
-        const s = sel.trim();
-        if (!s) { return false; }
-        if (s.startsWith('.')) {
-            return this.classList.contains(s.slice(1));
-        }
-        if (s.startsWith('#')) {
-            return this.id === s.slice(1);
-        }
-        const attrMatch = s.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?)=["']([^"']+)["'])?\]$/);
-        if (attrMatch) {
-            const val = this.getAttribute(attrMatch[1]);
-            if (val === null) { return false; }
-            if (!attrMatch[3]) { return true; }
-            return attrMatch[2] === '*' ? val.includes(attrMatch[3]) : val === attrMatch[3];
-        }
-        return this.tagName === s.toUpperCase();
-    }
-
-    matches(selector: string): boolean {
-        return selector.split(',').some(part => this._matchesSimple(part));
-    }
-
-    querySelectorAll(selector: string): FakeDomElement[] {
-        const out: FakeDomElement[] = [];
-        const walk = (node: FakeDomElement) => {
-            for (const c of node.childNodes) {
-                if (c.matches(selector)) { out.push(c); }
-                walk(c);
-            }
-        };
-        walk(this);
-        return out;
-    }
-
-    querySelector(selector: string): FakeDomElement | null {
-        return this.querySelectorAll(selector)[0] ?? null;
-    }
-
-    collectText(): string {
-        const parts: string[] = [];
-        if (this.textContent) { parts.push(this.textContent); }
-        for (const c of this.childNodes) {
-            parts.push(c.collectText());
-        }
-        return parts.filter(Boolean).join(' ');
-    }
-}
-
-interface FakeDomHarness {
-    ctx: vm.Context;
-    win: Record<string, unknown>;
-    doc: {
-        documentElement: FakeDomElement;
-        body: FakeDomElement;
-        getElementById: (id: string) => FakeDomElement | null;
-        querySelector: (sel: string) => FakeDomElement | null;
-        querySelectorAll: (sel: string) => FakeDomElement[];
-    };
-    loc: { origin: string; href: string; pathname: string; search: string; hash: string };
-    fetchSpy: ReturnType<typeof vi.fn>;
-    dispatchWinEvent: (type: string) => void;
-}
-
 function createBrowserDomHarness(options: {
     origin?: string;
     pathname?: string;
     fetchImpl?: (...args: unknown[]) => Promise<unknown>;
     userAgent?: string;
-} = {}): FakeDomHarness {
+} = {}) {
     const origin = options.origin ?? 'https://127.0.0.1:62501';
     const pathname = options.pathname ?? '/';
-    const html = new FakeDomElement('html');
-    const body = new FakeDomElement('body');
-    html.appendChild(body);
-
-    const footer = new FakeDomElement('div');
-    footer.className = 'agy-composer-footer';
-    const footerGroup = new FakeDomElement('div');
-    const turboBtn = new FakeDomElement('button');
+    const { doc, turboBtn, auxBtn } = composerShell(340, 260);
     turboBtn.setAttribute('data-testid', 'permissions-selector-trigger');
     turboBtn.textContent = 'Auto';
-    footerGroup.appendChild(turboBtn);
-    footer.appendChild(footerGroup);
-    body.appendChild(footer);
-
-    const titlebar = new FakeDomElement('div');
-    titlebar.setAttribute('data-testid', 'pane-titlebar-toolbar');
-    const auxBtn = new FakeDomElement('button');
-    auxBtn.setAttribute('data-testid', 'toggle-aux-sidebar');
     auxBtn.setAttribute('aria-expanded', 'true');
-    titlebar.appendChild(auxBtn);
-    body.appendChild(titlebar);
 
     const winListeners = new Map<string, Array<() => void>>();
     const loc = {
@@ -361,33 +134,6 @@ function createBrowserDomHarness(options: {
         pathname,
         search: '',
         hash: '',
-    };
-
-    const doc = {
-        documentElement: html,
-        body,
-        createElement: (tag: string) => new FakeDomElement(tag),
-        createElementNS: (_ns: string, tag: string) => new FakeDomElement(tag),
-        createTextNode: (text: string) => {
-            const t = new FakeDomElement('#text');
-            t.textContent = text;
-            return t;
-        },
-        getElementById: (id: string) => {
-            const walk = (node: FakeDomElement): FakeDomElement | null => {
-                if (node.id === id) { return node; }
-                for (const c of node.childNodes) {
-                    const hit = walk(c);
-                    if (hit) { return hit; }
-                }
-                return null;
-            };
-            return walk(html);
-        },
-        querySelector: (sel: string) => html.querySelector(sel),
-        querySelectorAll: (sel: string) => html.querySelectorAll(sel),
-        addEventListener: () => {},
-        removeEventListener: () => {},
     };
 
     const fetchSpy = vi.fn(

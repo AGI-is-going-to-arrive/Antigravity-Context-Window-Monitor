@@ -171,7 +171,6 @@ import {
     resolveQuotaCapPoolForCall,
 } from '../core/quota-cap-runtime';
 import {
-    calculateSettledEntryCosts,
     flushLateDaysToDailyStoreAsync,
     mergeArchivedAndLiveRecords,
     performDailyArchival as performDailyArchivalCore,
@@ -253,6 +252,7 @@ import {
     type ModelDNAStoreState,
     type PersistedModelDNA,
 } from '../model-dna-store';
+import { liveCosts, sessionCosts, todayCosts } from '../core/live-cost';
 import { ModelCatalogRefresh } from '../core/model-catalog-refresh';
 import {
     applyModelCatalogSync,
@@ -293,7 +293,6 @@ import {
     parsePositivePoolResetMs,
 } from '../pool-utils';
 import {
-    calculateLedgerModelCosts,
     costFromTokens,
     findPricingForDate,
     PricingStore,
@@ -2303,18 +2302,7 @@ export function createSidecarRuntimeProvider(
         recoveryBriefTracker.restoreDismissedKeys(globalState.get<string[]>('dismissedRecoveryBriefKeys', []));
         mergeDiskRunwayIntoTracker();
         quotaCapCoordinator.reconcileFromDurableState(durableState);
-        const diskLedger = globalState.get<DailyLedgerState | undefined>('dailyLedgerState', undefined);
-        if (diskLedger && diskLedger.dateKey === dailyLedger.dateKey) {
-            const restored = DailyLedger.restore(diskLedger);
-            restored.setSurface('app');
-            if (restored.getTodayActive().length >= dailyLedger.getTodayActive().length
-                && restored.getSettledEntries().length >= dailyLedger.getSettledEntries().length) {
-                dailyLedger = restored;
-            }
-        } else if (diskLedger && diskLedger.dateKey && diskLedger.dateKey > dailyLedger.dateKey) {
-            dailyLedger = DailyLedger.restore(diskLedger);
-            dailyLedger.setSurface('app');
-        }
+        dailyLedger = dailyLedger.withMergedState(globalState.get<DailyLedgerState | undefined>('dailyLedgerState', undefined));
         if (!syncAppliedPalette()) { bumpStateRevision(); }
         return true;
     }
@@ -2461,10 +2449,14 @@ export function createSidecarRuntimeProvider(
 
     // ── CLI Scanner, Update Checker & CDP Overlay Helpers ────────────────────
 
+    function cliScanFresh(nowMs: number): boolean {
+        return lastCliScanAtMs > 0 && nowMs >= lastCliScanAtMs && nowMs - lastCliScanAtMs < CLI_SCAN_TTL_MS;
+    }
+
     async function refreshCliUsageCacheAsync(force = false): Promise<CliDailyUsageRecord[]> {
         if (options.disableCliScan || disposed) { return []; }
         const nowMs = deps.now();
-        if (!force && lastCliScanAtMs > 0 && nowMs - lastCliScanAtMs < CLI_SCAN_TTL_MS) {
+        if (!force && cliScanFresh(nowMs)) {
             return cachedCliDays;
         }
         if (cliScanInFlight) {
@@ -2513,7 +2505,7 @@ export function createSidecarRuntimeProvider(
     function getCachedCliDays(force = false): CliDailyUsageRecord[] {
         if (options.disableCliScan) { return []; }
         const nowMs = deps.now();
-        if (force || lastCliScanAtMs === 0 || nowMs - lastCliScanAtMs >= CLI_SCAN_TTL_MS) {
+        if (force || !cliScanFresh(nowMs)) {
             // Non-blocking background refresh on render/read paths (awaited explicitly in poll & export paths)
             void refreshCliUsageCacheAsync(force).catch(() => {});
         }
@@ -2778,8 +2770,9 @@ export function createSidecarRuntimeProvider(
 
     function publishCurrentObservation(
         nowMs = deps.now(), windowId = activeWindowId, resolution = lastResolution, usage = currentUsage,
+        uiGm = getActiveUiGmSummary(), scopedCost?: number,
     ): PublishedMonitorObservation {
-        const winState = getOrCreateWindowSelectionState(windowId), uiGm = getActiveUiGmSummary();
+        const winState = getOrCreateWindowSelectionState(windowId);
         const customPricing = pricingStore.getCustom(), orchMode = appSettings.orchestratorPricingMode;
         const active = windowId === activeWindowId;
         const newChat = active ? hostNewConversationPending : winState.observedHostFocus?.isNewConversation === true;
@@ -2840,7 +2833,7 @@ export function createSidecarRuntimeProvider(
                 if (pos(latestVal)) { displaySpeedTps = Math.round((latestVal as number) * 10) / 10; speedSampleScope = 'latest_call'; speedCallId = latestCall?.createdAt || null; }
                 else if (pos(weightedVal)) { displaySpeedTps = Math.round((weightedVal as number) * 10) / 10; speedSampleScope = 'conversation_weighted'; }
             }
-            const sc = computeLiveCostSnapshot(uiGm, subjectCascadeId, true).sessionCostUsd;
+            const sc = scopedCost ?? sessionCosts(activeCalls, customPricing, orchMode).sessionCostUsd;
             sessionCostUsd = sc > 0 ? sc : null;
             const cps = matchedBd?.compactionCheckpoints;
             if (active) { evaluateActivePromptCacheTtl(nowMs, subjectCascadeId, activeCalls, measuredModel, matchedUsage?.branchName || subjTraj?.branchName || 'main', cps?.length ? cps[cps.length - 1].stepIndex : null); }
@@ -2924,7 +2917,7 @@ export function createSidecarRuntimeProvider(
         const resolution = active ? lastResolution : resolveWindowState(getOrCreateWindowSelectionState(windowId)).resolution;
         const subjectId = resolution.cascadeId;
         const usage = resolution.hostPending ? null : getResolvedUsage(subjectId, windowId);
-        const uiGmSummary = getActiveUiGmSummary(), obs = publishCurrentObservation(nowMs, windowId, resolution, usage);
+        const uiGmSummary = getActiveUiGmSummary(), obs = publishCurrentObservation(nowMs, windowId, resolution, usage, uiGmSummary);
         const top = projectForCdpTopbar(obs), ring = projectForCdpComposerRing(obs);
         const activeId = obs.subjectCascadeId ?? undefined, fresh = obs.isZeroStepFresh;
         const matchedUsage = !fresh && usage && activeId && usage.cascadeId === activeId ? usage : null;
@@ -2934,7 +2927,7 @@ export function createSidecarRuntimeProvider(
             ? contextBreakdown
             : null;
         const compactionCount = matchedBd?.compactionCheckpoints.length || (matchedUsage?.compressionDetected ? 1 : 0);
-        const costs = computeLiveCostSnapshot(uiGmSummary, activeId), currencyCfg = buildCurrencyConfig();
+        const currencyCfg = buildCurrencyConfig();
         const estCostUsd = obs.sessionCostUsd;
         const estCostFormatted = estCostUsd !== null ? formatCurrencyAmount(estCostUsd, { code: 'USD' }) : '—';
         const localCostFormatted = estCostUsd !== null && currencyCfg.code !== 'USD' ? formatCurrencyAmount(estCostUsd, currencyCfg) : null;
@@ -2974,7 +2967,8 @@ export function createSidecarRuntimeProvider(
             orchestratorSettings: cachedOrchestratorSettings, orchestratorPricingMode: orchMode,
         }) : null;
         const history = computeRecordedHistoryTelemetry(nowMs);
-        const effToday = history.todayCostUsd > 0 ? history.todayCostUsd : (costs.todayCostUsd > 0 ? costs.todayCostUsd : 0);
+        const today = history.todayCostUsd > 0 ? history.todayCostUsd : todayCosts(dailyLedger, customPricing, orchMode).todayCostUsd;
+        const effToday = today > 0 ? today : 0;
         const effCum = history.cumulativeCostUsd > 0 ? history.cumulativeCostUsd : effToday;
         let subscriptionRoiSummary: string | null = null;
         const subCfg = buildSubscriptionConfig();
@@ -4131,43 +4125,6 @@ export function createSidecarRuntimeProvider(
         }
     }
 
-    function computeLiveCostSnapshot(
-        summary: GMSummary | null,
-        activeCascadeId?: string,
-        strictActiveOnly = false,
-    ): {
-        todayCostUsd: number;
-        sessionCostUsd: number;
-    } {
-        const custom = pricingStore.getCustom();
-        const orchMode = appSettings.orchestratorPricingMode;
-        let todayCostUsd = 0;
-        for (const bucket of dailyLedger.getTodayActive()) {
-            for (const [modelKey, ms] of Object.entries(bucket.modelStats)) {
-                if (ms.calls <= 0) { continue; }
-                todayCostUsd += calculateLedgerModelCosts(modelKey, ms, bucket, custom, undefined, orchMode).totalCost;
-            }
-        }
-        for (const entry of dailyLedger.getSettledEntries()) {
-            todayCostUsd += calculateSettledEntryCosts(entry, dailyLedger.dateKey, custom, orchMode).totalCost;
-        }
-
-        let sessionCostUsd = 0;
-        if (summary && summary.conversations.length > 0 && activeCascadeId) {
-            const activeConv = summary.conversations.find(c => c.cascadeId === activeCascadeId);
-            // Strictly scope session cost to the active conversation (zero cross-conversation fallback)
-            const calls = activeConv && activeConv.calls.length > 0 ? activeConv.calls : [];
-            for (const call of calls) {
-                const pricingModel = selectPricingModel(call.model || call.modelDisplay, call.responseModel, custom);
-                const pricing = findPricingForDate(pricingModel, custom, call.createdAt || '', undefined, orchMode);
-                if (pricing) {
-                    sessionCostUsd += costFromTokens(call, pricing);
-                }
-            }
-        }
-        return { todayCostUsd, sessionCostUsd };
-    }
-
     function getCombinedStaleState(nowMs = deps.now()): SidecarStaleState {
         const u = userStatusGuard.getSnapshot(nowMs), tr = trajectoriesGuard.getSnapshot(nowMs);
         const staleSources: Array<'userStatus' | 'trajectories'> = [...(u.isStale ? ['userStatus' as const] : []), ...(tr.isStale ? ['trajectories' as const] : [])];
@@ -4926,10 +4883,9 @@ export function createSidecarRuntimeProvider(
         publishCurrentObservation(nowMs);
     }
 
-    function computeDataSignature(): string {
+    function computeDataSignature(uiGm = getActiveUiGmSummary()): string {
         const stale = getCombinedStaleState();
         const cdp = getPublishedCdpStatus();
-        const uiGm = getActiveUiGmSummary();
         const act = activityTracker.getSummary();
         const curWin = getOrCreateWindowSelectionState(activeWindowId);
         const rootId = lastResolution.rootCascadeId ?? curWin.lockedRootId ?? lastResolution.cascadeId;
@@ -5300,7 +5256,7 @@ export function createSidecarRuntimeProvider(
                         for (const cid of revertedCascadeIds) {
                             dailyLedger.clearRecordedIdsForConversation(cid);
                         }
-                        if (newEntries.length > 0) {
+                        if (newEntries.length > 0 || dailyLedger.hasPendingClockSkewCalls) {
                             dailyLedger.normalizeIfStaleEmpty();
                             const enrichedNew = enrichLedgerEntriesForIngestion(newEntries, {
                                 trajectories,
@@ -5310,7 +5266,7 @@ export function createSidecarRuntimeProvider(
                             });
                             const detailedRec = dailyLedger.recordCallsDetailed(enrichedNew, 'app');
                             gmTracker.markLedgerEntriesRecorded(newEntries, detailedRec.statuses);
-                            if (detailedRec.added > 0) {
+                            if (detailedRec.added > 0 || detailedRec.stagedAdded) {
                                 gmChanged = true;
                                 lastGmCallActivityMs = deps.now();
                                 void globalState.update('dailyLedgerState', dailyLedger.serialize());
@@ -5411,7 +5367,8 @@ export function createSidecarRuntimeProvider(
                 if (!workspace.signal.aborted) { activePollPromise = null; }
                 if (current()) {
                     pollCount++;
-                    const nextSig = computeDataSignature();
+                    const uiGm = getActiveUiGmSummary();
+                    const nextSig = computeDataSignature(uiGm);
                     if (isManualRefresh || pollCount === 1 || nextSig !== lastDataSignature) {
                         if (nextSig !== lastDataSignature) { dataRevision++; }
                         lastDataSignature = nextSig;
@@ -5419,7 +5376,7 @@ export function createSidecarRuntimeProvider(
                         lastUpdatedTime = formatClockTime(new Date(nowMs), getLanguage());
                         bumpStateRevision();
                     }
-                    publishCurrentObservation(nowMs);
+                    publishCurrentObservation(nowMs, activeWindowId, lastResolution, currentUsage, uiGm);
                     pushOverlayPayloadAsync(nowMs);
                 }
             }
@@ -5761,18 +5718,11 @@ export function createSidecarRuntimeProvider(
         });
         const uiGmSummary = getActiveUiGmSummary();
         const uiGmFullSummary = deps.fetchGM ? uiGmSummary : (gmTracker.getUiFullSummary('readonly') || uiGmSummary);
-        const isPendingOrEmptyNewChat = Boolean(
-            resolution.hostPending || (usage && usage.stepCount === 0 && !usage.lastModelUsage),
-        );
-        const costs = computeLiveCostSnapshot(
-            uiGmSummary,
-            subjectId ?? undefined,
-            isPendingOrEmptyNewChat,
-        );
         const staleState = getCombinedStaleState(nowMs);
         const activeEmail = selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '';
         const activeAccountHandle = activeEmail ? getAccountHandle(activeEmail) : '';
         const customPricing = pricingStore.getCustom();
+        const costs = liveCosts(dailyLedger, uiGmSummary, subjectId ?? undefined, customPricing, appSettings.orchestratorPricingMode);
 
         const snapArray = formatAccountSnaps(effectivePrivacyMasked);
 
@@ -5866,7 +5816,7 @@ export function createSidecarRuntimeProvider(
         calendarOptions.archiveState = archiveState;
         calendarOptions.canExport = !archiveState || (publication.status === 'pending' && !!independentCliDays());
         const fullAppSettings = getFullAppSettings(effectivePrivacyMasked);
-        const obs = publishCurrentObservation(nowMs, winId, resolution, usage);
+        const obs = publishCurrentObservation(nowMs, winId, resolution, usage, uiGmSummary, costs.sessionCostUsd);
         const sessionLabel = (id?: string | null) => id ? display.displayIdentities.get(id)?.sessionLabel ?? null : null;
         const inspectedMemberLabel = sessionLabel(curWin.inspectedMemberId);
         const retargetOfferTitle = sessionLabel(curWin.retargetOfferId);

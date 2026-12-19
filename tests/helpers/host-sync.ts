@@ -127,6 +127,15 @@ export function makeUsage(traj: TrajectorySummary): ContextUsage {
     };
 }
 
+export function makeGeminiProUsage(traj: TrajectorySummary, overrides: Partial<ContextUsage>): ContextUsage {
+    return {
+        ...makeUsage(traj),
+        model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
+        modelDisplayName: 'Gemini 3.1 Pro (High)',
+        ...overrides,
+    };
+}
+
 export function privateTranscript(cascadeId: string, rulesText: string, summaryText: string) {
     const checkpointSummaries = [{ stepIndex: 1, checkpointNumber: 1, tokens: 40, fullText: summaryText }];
     const systemContextItems = [{ type: 'user_rules' as const, stepIndex: 0, label: 'Rule', tokens: 50, fullText: rulesText }];

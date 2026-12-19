@@ -88,6 +88,8 @@ import {
 import { buildSummaryFromConversations } from '../src/gm/summary';
 import { makeGMCall, makeModelConfig } from './helpers/factories';
 import { makeTrajectory, makeUsage } from './helpers/host-sync';
+import { overlayDocument, overlayElementClass } from './helpers/overlay-dom';
+import { MiniDoc, MiniEl } from './helpers/ui-refresh-dom';
 import { setLanguage, setLanguageInMemory } from '../src/i18n';
 import type { FullUserStatus, ModelConfig, UserQuotaSummary, UserStatusInfo } from '../src/models';
 import { buildQuotaCapUiSummary, formatIsolatedAgyQuotaSummaryText, sanitizeQuotaSummaryForPrivacy } from '../src/monitor-overview';
@@ -364,154 +366,32 @@ function makeQuotaSummary(gemini5h = 0.85, gemini7d = 0.92, premium5h = 0.90, pr
     };
 }
 
-function seedCalibratedAccount(est: QuotaCapEstimator, account: string, pool: string, capUsd: number): void {
-    const ep = Date.parse(RESET_5H);
+function seedCalibratedAccount(
+    est: QuotaCapEstimator, account: string, pool: string, capUsd: number, window: '5h' | '7d' = '5h',
+): void {
+    const key = { account, pool, window, resetEpoch: Date.parse(window === '5h' ? RESET_5H : RESET_7D) };
+    const burn = window === '5h' ? 0.10 : 0.05;
+    est.observe({ ...key, remainingFraction: 1, isFreshReset: true, observedAtMs: REF_NOW - 1_800_000 });
     est.observe({
-        account,
-        pool,
-        window: '5h',
-        remainingFraction: 1.0,
-        resetEpoch: ep,
-        isFreshReset: true,
-        observedAtMs: REF_NOW - 1_800_000,
-    });
-    est.observe({
-        account,
-        pool,
-        window: '5h',
-        remainingFraction: 0.90,
-        resetEpoch: ep,
-        observedAtMs: REF_NOW - 600_000,
-        costUsdDelta: capUsd * 0.10,
-        localCallCount: 5,
-        inputTokensDelta: 20_000,
-        cacheReadTokensDelta: 80_000,
-        outputTokensDelta: 4_000,
+        ...key, remainingFraction: 1 - burn, observedAtMs: REF_NOW - 600_000,
+        costUsdDelta: capUsd * burn, localCallCount: 5,
+        inputTokensDelta: 20_000, cacheReadTokensDelta: 80_000, outputTokensDelta: 4_000,
         dominantModelHint: 'gemini-4-neon',
     });
 }
 
+function seedBothWindows(runtime: SidecarRuntimeProvider): void {
+    for (const window of ['5h', '7d'] as const) {
+        seedCalibratedAccount(runtime.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100, window);
+    }
+}
+
 // ─── Minimal Trusted-Types DOM Harness for CDP Overlay ───────────────────────
 
-type RectLike = { top: number; left: number; right: number; bottom: number; width: number; height: number };
-
-class SafeOverlayEl {
-    readonly nodeType = 1;
-    readonly tagName: string;
-    id = '';
-    className = '';
-    private _text = '';
-    parentNode: SafeOverlayEl | null = null;
-    childNodes: Array<SafeOverlayEl | SafeOverlayText> = [];
-    shadowRoot: SafeOverlayEl | null = null;
-    attributes = new Map<string, string>();
-    style: Record<string, string> = {};
-    listeners = new Map<string, Array<(ev: unknown) => void>>();
-    type = '';
-    hidden = false;
-    offsetWidth = 420;
-    offsetHeight = 320;
-    _rect: RectLike | null = null;
-    _popoverOpen = false;
-
-    constructor(tag: string) { this.tagName = tag.toUpperCase(); }
-    get textContent(): string {
-        return this.childNodes.length === 0 ? this._text : this.childNodes.map(n => n.textContent).join('');
-    }
-    set textContent(v: string) { this.childNodes = []; this._text = v == null ? '' : String(v); }
-    get parentElement() { return this.parentNode; }
-    get firstChild() { return this.childNodes[0] ?? null; }
-    get firstElementChild(): SafeOverlayEl | null {
-        for (const n of this.childNodes) { if (n.nodeType === 1) { return n as SafeOverlayEl; } }
-        return null;
-    }
-    get nextSibling() {
-        if (!this.parentNode) { return null; }
-        const idx = this.parentNode.childNodes.indexOf(this);
-        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-    }
-    get isConnected(): boolean {
-        let cur: SafeOverlayEl | null = this;
-        while (cur) { if (cur.tagName === 'BODY' || cur.tagName === 'HTML') { return true; } cur = cur.parentNode; }
-        return false;
-    }
-    get classList() {
-        const self = this;
-        const list = () => self.className.split(/\s+/).filter(Boolean);
-        return {
-            add: (...ns: string[]) => { const s = new Set(list()); for (const n of ns) { if (n) { s.add(n); } } self.className = [...s].join(' '); },
-            remove: (...ns: string[]) => { const s = new Set(list()); for (const n of ns) { s.delete(n); } self.className = [...s].join(' '); },
-            toggle: (n: string, f?: boolean) => { const s = new Set(list()); const nx = f !== undefined ? f : !s.has(n); if (nx) { s.add(n); } else { s.delete(n); } self.className = [...s].join(' '); return nx; },
-            contains: (n: string) => list().includes(n),
-        };
-    }
-    appendChild<T extends SafeOverlayEl | SafeOverlayText>(c: T): T {
-        if (c.parentNode) { c.parentNode.removeChild(c); }
-        this._text = ''; c.parentNode = this; this.childNodes.push(c); return c;
-    }
-    insertBefore<T extends SafeOverlayEl | SafeOverlayText>(c: T, ref: SafeOverlayEl | SafeOverlayText | null): T {
-        if (c.parentNode) { c.parentNode.removeChild(c); }
-        this._text = ''; c.parentNode = this;
-        const idx = ref ? this.childNodes.indexOf(ref) : -1;
-        if (idx < 0) { this.childNodes.push(c); } else { this.childNodes.splice(idx, 0, c); }
-        return c;
-    }
-    removeChild<T extends SafeOverlayEl | SafeOverlayText>(c: T): T {
-        const idx = this.childNodes.indexOf(c);
-        if (idx >= 0) { this.childNodes.splice(idx, 1); }
-        c.parentNode = null; return c;
-    }
-    setAttribute(n: string, v: string) {
-        if (n === 'id') { this.id = v; }
-        if (n === 'class') { this.className = v; }
-        this.attributes.set(n, String(v));
-    }
-    getAttribute(n: string) {
-        if (n === 'id') { return this.id || null; }
-        if (n === 'class') { return this.className || null; }
-        return this.attributes.get(n) ?? null;
-    }
-    removeAttribute(n: string) {
-        if (n === 'id') { this.id = ''; }
-        if (n === 'class') { this.className = ''; }
-        this.attributes.delete(n);
-    }
-    attachShadow() { this.shadowRoot = new SafeOverlayEl('#shadow-root'); return this.shadowRoot; }
-    showPopover() { this._popoverOpen = true; }
-    hidePopover() { this._popoverOpen = false; }
-    matches(sel: string) { return sel === ':popover-open' ? this._popoverOpen : false; }
-    addEventListener(t: string, fn: (ev: unknown) => void) { const a = this.listeners.get(t) ?? []; a.push(fn); this.listeners.set(t, a); }
-    removeEventListener(t: string, fn: (ev: unknown) => void) {
-        const a = this.listeners.get(t);
-        if (a) { const i = a.indexOf(fn); if (i >= 0) { a.splice(i, 1); } }
-    }
-    getBoundingClientRect(): RectLike { return this._rect ?? { top: 8, left: 900, right: 1180, bottom: 32, width: 280, height: 24 }; }
-    contains(other: SafeOverlayEl | SafeOverlayText | null): boolean {
-        let cur: SafeOverlayEl | SafeOverlayText | null = other;
-        while (cur) { if (cur === this) { return true; } cur = cur.parentNode; }
-        return false;
-    }
-}
-
-class SafeOverlayText {
-    readonly nodeType = 3;
-    parentNode: SafeOverlayEl | null = null;
-    textContent: string;
-    constructor(t: string) { this.textContent = String(t); }
-}
-
-function findOverlayEls(root: SafeOverlayEl | null, pred: (el: SafeOverlayEl) => boolean): SafeOverlayEl[] {
-    const out: SafeOverlayEl[] = [];
-    const walk = (n: SafeOverlayEl | null) => {
-        if (!n) { return; }
-        if (pred(n)) { out.push(n); }
-        for (const c of n.childNodes) { if (c.nodeType === 1) { walk(c as SafeOverlayEl); } }
-    };
-    walk(root);
-    return out;
-}
-
 function createOverlayHarness() {
+    const SafeOverlayEl = overlayElementClass(420, 320,
+        { top: 8, left: 900, right: 1180, bottom: 32, width: 280, height: 24 },
+        { nativePopover: true });
     const html = new SafeOverlayEl('html');
     const body = new SafeOverlayEl('body');
     html.appendChild(body);
@@ -520,31 +400,7 @@ function createOverlayHarness() {
     topToolbar._rect = { top: 6, left: 180, right: 1400, bottom: 34, width: 1220, height: 28 };
     body.appendChild(topToolbar);
 
-    const matchSingle = (el: SafeOverlayEl, sel: string): boolean => {
-        const s = sel.trim();
-        const attrM = s.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
-        if (attrM) { const v = el.getAttribute(attrM[1]); return attrM[2] !== undefined ? v === attrM[2] : v !== null; }
-        if (s.startsWith('.')) { return el.classList.contains(s.slice(1)); }
-        if (s.startsWith('#')) { return el.id === s.slice(1); }
-        return el.tagName === s.toUpperCase();
-    };
-    const queryAll = (root: SafeOverlayEl, sel: string) => {
-        const parts = sel.split(',').map(p => p.trim()).filter(Boolean);
-        return findOverlayEls(root, el => el !== root && parts.some(p => matchSingle(el, p)));
-    };
-    const doc = {
-        documentElement: html,
-        body,
-        activeElement: body,
-        createElement: (t: string) => new SafeOverlayEl(t),
-        createElementNS: (_ns: string, t: string) => new SafeOverlayEl(t),
-        createTextNode: (t: string) => new SafeOverlayText(t),
-        getElementById: (id: string) => findOverlayEls(html, el => el.id === id)[0] ?? null,
-        querySelector: (s: string) => queryAll(html, s)[0] ?? null,
-        querySelectorAll: (s: string) => queryAll(html, s),
-        addEventListener: () => {},
-        removeEventListener: () => {},
-    };
+    const doc = { ...overlayDocument(SafeOverlayEl, html, body, undefined, 3), activeElement: body };
     const win: Record<string, unknown> = {
         innerWidth: 1440,
         innerHeight: 900,
@@ -567,174 +423,81 @@ function createOverlayHarness() {
         composerCss: getComposerOverlayCss(),
         topBarCss: getTopBarOverlayCss(),
     });
+    const top = () => doc.getElementById(CDP_TOPBAR_HOST_ID)!.shadowRoot!;
+    const click = (selector: string) => top().querySelector(selector)!.dispatch('click', { type: 'click' });
     return {
-        doc,
         handle: win[CDP_RUNTIME_GLOBAL_KEY] as CdpOverlayGlobalHandle,
-        getQuotaPill: () => {
-            const topHost = doc.getElementById(CDP_TOPBAR_HOST_ID)!;
-            return findOverlayEls(topHost.shadowRoot, el => el.getAttribute('data-view') === 'quota')[0];
+        getQuotaPill: () => top().querySelector('[data-view="quota"]')!,
+        openTotal() {
+            click('[data-view="total"]');
+            return top().querySelector('.acm-qp-body')!;
         },
+        showQuota: () => click('[data-tab-view="quota"]'),
     };
 }
 
 // ─── Minimal Webview Client DOM Harness ──────────────────────────────────────
 
-class MiniWebviewEl {
-    tagName: string;
-    attrs = new Map<string, string>();
-    dataset: Record<string, string> = {};
-    children: MiniWebviewEl[] = [];
-    parentElement: MiniWebviewEl | null = null;
-    listeners = new Map<string, Array<(e: any) => void>>();
-    style: Record<string, any> = { setProperty: () => {} };
-    hidden = false;
-    disabled = false;
-    checked = false;
-    open = false;
-    value = '';
-    defaultValue = '';
-    type = '';
-    scrollTop = 0;
-    scrollWidth = 100;
-    clientWidth = 100;
-    offsetHeight = 48;
-    private _text = '';
-    private _html = '';
-
-    constructor(tag: string, public doc: MiniWebviewDoc) { this.tagName = tag.toUpperCase(); }
-    get id() { return this.attrs.get('id') || ''; }
-    set id(v: string) { this.setAttribute('id', v); }
-    get className() { return this.attrs.get('class') || ''; }
-    set className(v: string) { this.setAttribute('class', v); }
-    get textContent(): string {
-        return this.children.length > 0 ? this.children.map(c => c.textContent).join('') : this._text;
-    }
-    set textContent(v: string) { this._text = String(v ?? ''); this.children = []; }
-    get innerHTML() { return this._html; }
-    set innerHTML(v: string) { this._html = String(v ?? ''); this.children = []; }
-    get classList() {
-        const self = this;
-        const set = () => new Set((self.getAttribute('class') || '').split(/\s+/).filter(Boolean));
-        const write = (s: Set<string>) => self.setAttribute('class', [...s].join(' '));
-        return {
-            add: (...ts: string[]) => { const s = set(); for (const t of ts) { if (t) { s.add(t); } } write(s); },
-            remove: (...ts: string[]) => { const s = set(); for (const t of ts) { s.delete(t); } write(s); },
-            contains: (t: string) => set().has(t),
-            toggle: (t: string, f?: boolean) => { const s = set(); const nx = f !== undefined ? f : !s.has(t); if (nx) { s.add(t); } else { s.delete(t); } write(s); return nx; },
-        };
-    }
-    setAttribute(k: string, v: string) {
-        const s = String(v);
-        this.attrs.set(k, s);
-        if (k === 'hidden') { this.hidden = true; }
-        if (k === 'disabled') { this.disabled = true; }
-        if (k.startsWith('data-')) {
-            this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = s;
+function quotaPanel(surface: 'ide' | 'app-sidecar') {
+    const doc = new MiniDoc();
+    doc.body.setAttribute('data-acm-surface', surface);
+    for (const attr of ['lang', 'primary-lang', 'view-lang']) { doc.body.setAttribute('data-' + attr, 'en'); }
+    doc.body.setAttribute('data-active-tab', 'models');
+    doc.body.setAttribute('data-privacy-default', 'true');
+    doc.body.setAttribute('data-privacy-masked', 'true');
+    if (surface === 'ide') {
+        const topbar = doc.body.appendChild(doc.createElement('div'));
+        topbar.className = 'panel-topbar';
+        const tabs = topbar.appendChild(doc.createElement('nav'));
+        tabs.id = 'tabBar';
+        for (const id of CANONICAL_MAIN_TABS) {
+            const button = tabs.appendChild(doc.createElement('button'));
+            button.id = 'tabBtn-' + id;
+            button.setAttribute('data-tab', id);
         }
     }
-    getAttribute(k: string) { return this.attrs.has(k) ? this.attrs.get(k)! : null; }
-    hasAttribute(k: string) { return this.attrs.has(k); }
-    removeAttribute(k: string) {
-        this.attrs.delete(k);
-        if (k === 'hidden') { this.hidden = false; }
-        if (k === 'disabled') { this.disabled = false; }
-    }
-    appendChild(c: MiniWebviewEl) { c.parentElement = this; this.children.push(c); return c; }
-    removeChild(c: MiniWebviewEl) {
-        const i = this.children.indexOf(c);
-        if (i >= 0) { this.children.splice(i, 1); c.parentElement = null; }
-        return c;
-    }
-    remove() { this.parentElement?.removeChild(this); }
-    contains(o: MiniWebviewEl | null): boolean {
-        let cur = o;
-        while (cur) { if (cur === this) { return true; } cur = cur.parentElement; }
-        return false;
-    }
-    focus() { this.doc.activeElement = this; }
-    scrollIntoView() {}
-    addEventListener(t: string, fn: (e: any) => void) { const a = this.listeners.get(t) || []; a.push(fn); this.listeners.set(t, a); }
-    removeEventListener(t: string, fn: (e: any) => void) {
-        const a = this.listeners.get(t);
-        if (a) { const i = a.indexOf(fn); if (i >= 0) { a.splice(i, 1); } }
-    }
-    matches(selector: string): boolean {
-        return selector.split(',').map(s => s.trim()).filter(Boolean).some(part => this.matchSimple(part));
-    }
-    private matchSimple(sel: string): boolean {
-        let rest = sel.trim();
-        const tagM = /^([a-z0-9]+)/i.exec(rest);
-        if (tagM) { if (this.tagName !== tagM[1].toUpperCase()) { return false; } rest = rest.slice(tagM[0].length); }
-        while (rest.length > 0) {
-            if (rest.startsWith('#')) {
-                const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
-                if (!m || this.id !== m[1]) { return false; }
-                rest = rest.slice(m[0].length);
-            } else if (rest.startsWith('.')) {
-                const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
-                if (!m || !this.classList.contains(m[1])) { return false; }
-                rest = rest.slice(m[0].length);
-            } else if (rest.startsWith('[')) {
-                const m = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/.exec(rest);
-                if (!m) { return false; }
-                const v = this.getAttribute(m[1]);
-                if (m[2] !== undefined ? v !== m[2] : v === null) { return false; }
-                rest = rest.slice(m[0].length);
-            } else { return false; }
-        }
-        return true;
-    }
-    closest(s: string): MiniWebviewEl | null {
-        let cur: MiniWebviewEl | null = this;
-        while (cur) { if (cur.matches(s)) { return cur; } cur = cur.parentElement; }
-        return null;
-    }
-    querySelectorAll(s: string): MiniWebviewEl[] {
-        const out: MiniWebviewEl[] = [];
-        const walk = (n: MiniWebviewEl) => {
-            for (const c of n.children) { if (c.matches(s)) { out.push(c); } walk(c); }
-        };
-        walk(this);
-        return out;
-    }
-    querySelector(s: string): MiniWebviewEl | null { return this.querySelectorAll(s)[0] || null; }
-    dispatch(type: string): void {
-        const ev = { type, target: this, preventDefault: () => {}, stopPropagation: () => {} };
-        let cur: MiniWebviewEl | null = this;
-        while (cur) {
-            for (const fn of cur.listeners.get(type) || []) { fn(ev); }
-            cur = cur.parentElement;
-        }
-        for (const fn of this.doc.listeners.get(type) || []) { fn(ev); }
-    }
+    const main = doc.body.appendChild(doc.createElement('main'));
+    main.id = 'monitor-content';
+    const modelsPane = main.appendChild(doc.createElement('div'));
+    modelsPane.id = 'tab-models';
+    return { doc, modelsPane };
 }
 
-class MiniWebviewDoc {
-    documentElement: MiniWebviewEl;
-    body: MiniWebviewEl;
-    activeElement: MiniWebviewEl | null = null;
-    listeners = new Map<string, Array<(e: any) => void>>();
-    constructor() {
-        this.documentElement = new MiniWebviewEl('html', this);
-        this.body = new MiniWebviewEl('body', this);
-        this.documentElement.appendChild(this.body);
-    }
-    createElement(tag: string) { return new MiniWebviewEl(tag, this); }
-    getElementById(id: string) { return this.documentElement.querySelector(`#${id}`); }
-    querySelector(s: string) { return this.documentElement.querySelector(s); }
-    querySelectorAll(s: string) { return this.documentElement.querySelectorAll(s); }
-    addEventListener(t: string, fn: (e: any) => void) { const a = this.listeners.get(t) || []; a.push(fn); this.listeners.set(t, a); }
-    removeEventListener(t: string, fn: (e: any) => void) {
-        const a = this.listeners.get(t);
-        if (a) { const i = a.indexOf(fn); if (i >= 0) { a.splice(i, 1); } }
-    }
+function mountQuotaPanel(doc: MiniDoc, buildId: string, host: {
+    origin: string;
+    path: string;
+    setTimeout: (cb: () => void, ms: number) => number;
+    acquireVsCodeApi: () => unknown;
+    addEventListener: (type: string, fn: (event: unknown) => void) => void;
+}) {
+    const win = {
+        document: doc, Element: MiniEl, Node: MiniEl,
+        innerWidth: 960, innerHeight: 720, scrollY: 0, scrollTo: () => {},
+        location: { origin: host.origin, href: host.origin + host.path, search: '', hash: '' },
+        navigator: { clipboard: { writeText: async () => {} } },
+        requestAnimationFrame: (cb: () => void) => cb(),
+        setTimeout: host.setTimeout, clearTimeout: () => {},
+        acquireVsCodeApi: host.acquireVsCodeApi,
+        addEventListener: host.addEventListener, removeEventListener: () => {},
+    };
+    vi.stubGlobal('window', Object.assign(win, { window: win }));
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('Element', MiniEl);
+    vi.stubGlobal('Node', MiniEl);
+    vi.stubGlobal('setTimeout', win.setTimeout);
+    vi.stubGlobal('clearTimeout', win.clearTimeout);
+
+    const script = getScript({ buildId });
+    const marker = 'mountWebviewClient(';
+    const cfgJson = script.slice(script.lastIndexOf(marker) + marker.length, script.lastIndexOf(');})();'));
+    return mountWebviewClient(JSON.parse(cfgJson));
 }
 
 // ─── Regression Tests ────────────────────────────────────────────────────────
 
 describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #14, #18, #19, #20, #21, #22, #23)', () => {
     const tmpDirs: string[] = [];
-    const closeoutProviders: SidecarRuntimeProvider[] = [];
+    const closeoutProviders = new Set<SidecarRuntimeProvider>();
     const panelDisposers: Array<() => void> = [];
     const origStateEnv = process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
     let ideActive = false;
@@ -746,7 +509,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
     }
 
     afterEach(async () => {
-        for (const runtime of closeoutProviders.splice(0)) { await runtime.dispose(); }
+        for (const runtime of closeoutProviders) { await runtime.dispose(); }
+        closeoutProviders.clear();
         vi.unstubAllGlobals();
         for (const disposePanel of panelDisposers.splice(0, panelDisposers.length)) {
             try { disposePanel(); } catch { /* ignore */ }
@@ -1443,16 +1207,16 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
         overlay.handle.applyState(basePayload, { appTopBarEnabled: true, appComposerRingEnabled: false });
         const pill = overlay.getQuotaPill();
-        expect(pill.textContent).toContain('20%');
-        expect(pill.textContent).not.toContain('~$26');
+        expect(pill.collectText()).toContain('20%');
+        expect(pill.collectText()).not.toContain('~$26');
 
         // Same pool (`premium`) with `5h` estimated (`~$26`) and `7d` UNESTIMATED -> `quotaWindowMode: '7d'` shows `90%` ONLY (never 5h's `~$26`!)
         overlay.handle.applyState({
             ...basePayload,
             quotaWindowMode: '7d',
         }, { appTopBarEnabled: true, appComposerRingEnabled: false });
-        expect(pill.textContent).toContain('90%');
-        expect(pill.textContent).not.toContain('~$26');
+        expect(pill.collectText()).toContain('90%');
+        expect(pill.collectText()).not.toContain('~$26');
 
         // Also verify `sidecar-runtime` `buildOverlayPayload()` when tightest pool is unestimated while another pool is estimated
         const tmp = makeTempDir();
@@ -1692,32 +1456,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         await runtime.dispose();
 
         // Part B: IDE Webview client rolls back optimistic pin flip when `pinQuotaCapBaselineResult` reports `ok: false`
-        const doc = new MiniWebviewDoc();
-        doc.body.setAttribute('data-acm-surface', 'ide');
-        doc.body.setAttribute('data-lang', 'en');
-        doc.body.setAttribute('data-primary-lang', 'en');
-        doc.body.setAttribute('data-view-lang', 'en');
-        doc.body.setAttribute('data-active-tab', 'models');
-        doc.body.setAttribute('data-privacy-default', 'true');
-        doc.body.setAttribute('data-privacy-masked', 'true');
-
-        const topbar = doc.createElement('div');
-        topbar.className = 'panel-topbar';
-        const tabBar = doc.createElement('nav');
-        tabBar.setAttribute('id', 'tabBar');
-        for (const id of CANONICAL_MAIN_TABS) {
-            const b = doc.createElement('button');
-            b.setAttribute('id', `tabBtn-${id}`);
-            b.setAttribute('data-tab', id);
-            tabBar.appendChild(b);
-        }
-        topbar.appendChild(tabBar);
-        doc.body.appendChild(topbar);
-
-        const main = doc.createElement('main');
-        main.setAttribute('id', 'monitor-content');
-        const modelsPane = doc.createElement('div');
-        modelsPane.setAttribute('id', 'tab-models');
+        const { doc, modelsPane } = quotaPanel('ide');
         const pinBtn = doc.createElement('button');
         pinBtn.setAttribute('id', 'pinGemini5hBtn');
         pinBtn.setAttribute('data-action', 'pinQuotaCapBaseline');
@@ -1728,58 +1467,23 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         pinSpan.textContent = 'Pin Baseline';
         pinBtn.appendChild(pinSpan);
         modelsPane.appendChild(pinBtn);
-        main.appendChild(modelsPane);
-        doc.body.appendChild(main);
         const liveRegion = doc.createElement('div');
         liveRegion.setAttribute('id', 'acmLiveRegion');
         doc.body.appendChild(liveRegion);
 
         const postedToHost: Array<Record<string, unknown>> = [];
-        const winListeners = new Map<string, Array<(e: any) => void>>();
+        const onMessage: Array<(event: unknown) => void> = [];
         let stateObj: Record<string, unknown> = {};
-        const win: Record<string, any> = {
-            document: doc,
-            Element: MiniWebviewEl,
-            Node: MiniWebviewEl,
-            innerWidth: 960,
-            innerHeight: 720,
-            scrollY: 0,
-            scrollTo: () => {},
-            location: { origin: 'vscode-webview://test', href: 'vscode-webview://test/index.html', search: '', hash: '' },
-            navigator: { clipboard: { writeText: async () => {} } },
-            requestAnimationFrame: (cb: () => void) => cb(),
+        const handle = mountQuotaPanel(doc, 'test-pin-rollback', {
+            origin: 'vscode-webview://test', path: '/index.html',
             setTimeout: () => 1,
-            clearTimeout: () => {},
             acquireVsCodeApi: () => ({
                 getState: () => stateObj,
                 setState: (n: Record<string, unknown>) => { stateObj = n; },
                 postMessage: (m: Record<string, unknown>) => { postedToHost.push(m); },
             }),
-            addEventListener: (t: string, fn: (e: any) => void) => {
-                const a = winListeners.get(t) || [];
-                a.push(fn);
-                winListeners.set(t, a);
-            },
-            removeEventListener: () => {},
-            dispatchHostMessage: (data: Record<string, unknown>) => {
-                for (const fn of winListeners.get('message') || []) {
-                    fn({ type: 'message', data });
-                }
-            },
-        };
-        win.window = win;
-
-        vi.stubGlobal('window', win);
-        vi.stubGlobal('document', doc);
-        vi.stubGlobal('Element', MiniWebviewEl);
-        vi.stubGlobal('Node', MiniWebviewEl);
-        vi.stubGlobal('setTimeout', win.setTimeout);
-        vi.stubGlobal('clearTimeout', win.clearTimeout);
-
-        const script = getScript({ buildId: 'test-pin-rollback' });
-        const marker = 'mountWebviewClient(';
-        const cfgJson = script.slice(script.lastIndexOf(marker) + marker.length, script.lastIndexOf(');})();'));
-        const handle = mountWebviewClient(JSON.parse(cfgJson));
+            addEventListener: (type, fn) => { if (type === 'message') { onMessage.push(fn); } },
+        });
 
         pinBtn.dispatch('click');
         expect(postedToHost).toContainEqual({
@@ -1790,7 +1494,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         });
 
         // Host rejects persistence -> dispatches `pinQuotaCapBaselineResult` with `ok: false, pinned: false`
-        win.dispatchHostMessage({
+        const reply = {
             command: 'pinQuotaCapBaselineResult',
             type: 'pinQuotaCapBaselineResult',
             action: 'pinQuotaCapBaseline',
@@ -1799,7 +1503,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             ok: false,
             pinned: false,
             error: 'No estimated quota cap available to pin yet',
-        });
+        };
+        for (const fn of onMessage) { fn({ type: 'message', data: reply }); }
 
         expect(pinBtn.getAttribute('data-action')).toBe('pinQuotaCapBaseline');
         expect(pinBtn.getAttribute('aria-pressed')).toBe('false');
@@ -2284,19 +1989,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(gridHtml).toContain(`data-agy-cooldown-until="${nowSnap + 4_000}"`);
 
         // Mount Webview client against SSR-disabled `#calibrateAgyUsageBtn` from a cached snapshot and verify scheduled timer re-enables it!
-        const doc = new MiniWebviewDoc();
-        doc.body.setAttribute('data-acm-surface', 'app-sidecar');
-        doc.body.setAttribute('data-lang', 'en');
-        doc.body.setAttribute('data-primary-lang', 'en');
-        doc.body.setAttribute('data-view-lang', 'en');
-        doc.body.setAttribute('data-active-tab', 'models');
-        doc.body.setAttribute('data-privacy-default', 'true');
-        doc.body.setAttribute('data-privacy-masked', 'true');
-
-        const main = doc.createElement('main');
-        main.setAttribute('id', 'monitor-content');
-        const modelsPane = doc.createElement('div');
-        modelsPane.setAttribute('id', 'tab-models');
+        const { doc, modelsPane } = quotaPanel('app-sidecar');
         const calBtn = doc.createElement('button');
         calBtn.setAttribute('id', 'calibrateAgyUsageBtn');
         calBtn.setAttribute('data-action', 'calibrateAgyUsage');
@@ -2304,42 +1997,14 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         calBtn.setAttribute('data-agy-cooldown-ms', '3000');
         calBtn.setAttribute('data-agy-cooldown-until', String(Date.now() + 3000));
         modelsPane.appendChild(calBtn);
-        main.appendChild(modelsPane);
-        doc.body.appendChild(main);
 
         const scheduledTimers: Array<{ cb: () => void; ms: number }> = [];
-        const win: Record<string, any> = {
-            document: doc,
-            Element: MiniWebviewEl,
-            Node: MiniWebviewEl,
-            innerWidth: 960,
-            innerHeight: 720,
-            scrollY: 0,
-            scrollTo: () => {},
-            location: { origin: 'http://127.0.0.1:5000', href: 'http://127.0.0.1:5000/', search: '', hash: '' },
-            navigator: { clipboard: { writeText: async () => {} } },
-            requestAnimationFrame: (cb: () => void) => cb(),
-            setTimeout: (cb: () => void, ms: number) => {
-                scheduledTimers.push({ cb, ms });
-                return scheduledTimers.length;
-            },
-            clearTimeout: () => {},
+        const handle = mountQuotaPanel(doc, 'test-cooldown-mount', {
+            origin: 'http://127.0.0.1:5000', path: '/',
+            setTimeout: (cb, ms) => scheduledTimers.push({ cb, ms }),
             acquireVsCodeApi: () => ({ getState: () => ({}), setState: () => {}, postMessage: () => {} }),
             addEventListener: () => {},
-            removeEventListener: () => {},
-        };
-        win.window = win;
-        vi.stubGlobal('window', win);
-        vi.stubGlobal('document', doc);
-        vi.stubGlobal('Element', MiniWebviewEl);
-        vi.stubGlobal('Node', MiniWebviewEl);
-        vi.stubGlobal('setTimeout', win.setTimeout);
-        vi.stubGlobal('clearTimeout', win.clearTimeout);
-
-        const script = getScript({ buildId: 'test-cooldown-mount' });
-        const marker = 'mountWebviewClient(';
-        const cfgJson = script.slice(script.lastIndexOf(marker) + marker.length, script.lastIndexOf(');})();'));
-        const handle = mountWebviewClient(JSON.parse(cfgJson));
+        });
 
         expect(calBtn.disabled).toBe(true);
         const cooldownTimer = scheduledTimers.find(t => t.ms >= 2500 && t.ms <= 3500);
@@ -2937,125 +2602,22 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
     });
 
     it('#R3.5, #R3.11b & #R3.13a-b (P1/P2): keeps unidentified backend configs display-only, isolates named $ cap from unverified CLI %, prefers newer CLI fallback on LS outage, clears on binary_not_found, and rolls back only failed series on concurrent pins', async () => {
-        const tmp = makeTempDir();
-        tmpDirs.push(tmp);
-
-        // 1. #R3.5 + #R3.13a-b in App Sidecar
-        let clockMs = REF_NOW;
-        let currentUserInfo: UserStatusInfo | null = {
-            email: 'alice@corp.example',
-            name: 'Alice',
-            planName: 'Pro',
-            userTierName: 'Pro',
-            availableCredits: [],
-        } as unknown as UserStatusInfo;
-        let currentConfigs = makeModelConfigs(0.90, 0.90);
-        let lsQuota: UserQuotaSummary | null = makeQuotaSummary(0.90, 0.95);
-        let cliMode: 'ok_20pct' | 'binary_not_found' = 'ok_20pct';
-        const ls: LSInfo = { pid: 101, port: 50101, csrfToken: 'tok', useTls: false, hostname: '127.0.0.1', surface: 'app', source: 'process' };
-
-        const sidecar = createSidecarRuntimeProvider({
-            statePath: path.join(tmp, 'r3-sidecar-5-13.json'),
-            autoStart: false,
-            disableCliScan: true,
-            deps: {
-                now: () => clockMs,
-                discoverLS: async () => ls,
-                fetchFullUserStatus: async () => ({
-                    ok: true,
-                    configs: currentConfigs,
-                    userInfo: currentUserInfo,
-                } as FullUserStatus),
-                fetchUserQuotaSummary: async () => lsQuota,
-                fetchOrchestratorSettings: async () => null,
-                getAllTrajectories: async () => [],
-                agyUsageRunner: fixtureRunner({
-                    isRunning: () => false,
-                    getStatus: () => ({
-                        inFlight: false,
-                        lastSuccessAtMs: null,
-                        lastAutoAttemptAtMs: null,
-                        lastManualAttemptAtMs: null,
-                        autoCooldownRemainingMs: 0,
-                        manualCooldownRemainingMs: 0,
-                        lastStatus: cliMode === 'binary_not_found' ? 'binary_not_found' : 'ok',
-                        lastBinaryPath: cliMode === 'binary_not_found' ? null : '/usr/local/bin/agy',
-                    }),
-                    run: async (): Promise<AgyUsageRunResult> => {
-                        if (cliMode === 'binary_not_found') {
-                            return {
-                                ok: false,
-                                status: 'binary_not_found',
-                                trigger: 'manual',
-                                summary: null,
-                                binaryPath: null,
-                                durationMs: 5,
-                                completedAtMs: clockMs,
-                                cooldownRemainingMs: 0,
-                                cachedFromAtMs: null,
-                                accountVerified: false,
-                                accountScope: 'unverified_cli',
-                                estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
-                                errorMessage: 'agy binary not found',
-                            };
-                        }
-                        return {
-                            ok: true,
-                            status: 'ok',
-                            trigger: 'manual',
-                            summary: makeQuotaSummary(0.20, 0.25),
-                            binaryPath: '/usr/local/bin/agy',
-                            durationMs: 12,
-                            completedAtMs: clockMs,
-                            cooldownRemainingMs: 10_000,
-                            cachedFromAtMs: clockMs,
-                            accountVerified: false,
-                            accountScope: 'unverified_cli',
-                            estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
-                        };
-                    },
-                }),
-            },
-        });
-
-        seedCalibratedAccount(sidecar.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
-        // Also seed a calibrated 7d $100 cap on Alice (where `configs` has NO 7d fraction, so ONLY `quotaSummary` supplies 7d!)
-        sidecar.getQuotaCapEstimator().observe({
-            account: 'alice@corp.example',
-            pool: 'gemini',
-            window: '7d',
-            remainingFraction: 1.0,
-            resetEpoch: Date.parse(RESET_7D),
-            isFreshReset: true,
-            observedAtMs: REF_NOW - 1_800_000,
-        });
-        sidecar.getQuotaCapEstimator().observe({
-            account: 'alice@corp.example',
-            pool: 'gemini',
-            window: '7d',
-            remainingFraction: 0.95,
-            resetEpoch: Date.parse(RESET_7D),
-            observedAtMs: REF_NOW - 600_000,
-            costUsdDelta: 5,
-            localCallCount: 5,
-            inputTokensDelta: 20_000,
-            cacheReadTokensDelta: 80_000,
-            outputTokensDelta: 4_000,
-            dominantModelHint: 'gemini-4-neon',
-        });
+        const { sidecar, fixture, tmp } = await createCloseoutFixture({ autoFallback: true });
+        const verified = fixture.currentFullStatus;
+        seedBothWindows(sidecar);
         await requestFixtureRefresh(sidecar);
         await sidecar.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true } });
 
         // Simulate LS quota outage (`lsQuota = null` while `cachedQuotaSummary` still holds pre-outage `0.90` / `0.95`!)
         // and run unverified CLI returning `0.20` (5h) / `0.25` (7d) on a different unverified account!
-        lsQuota = null;
-        clockMs += 30_000;
+        fixture.lsQuota = null;
+        fixture.clockMs += 30_000;
         await requestFixtureRefresh(sidecar);
         await sidecar.handleAction({ command: 'calibrateAgyUsage' });
 
         // #R3.13b: Display `quotaSummary` prefers newer `unverifiedCliQuotaSummary` (`0.20` / `0.25`) over stale pre-outage `cachedQuotaSummary` (`0.90` / `0.95`)!
         expect(sidecar.getState().quotaSummary?.groups[0]?.fiveHour?.remainingFraction).toBeCloseTo(0.20, 5);
-        const geminiOverlayPool = sidecar.buildOverlayPayload(clockMs).quotaPools.find(p => p.poolKey.includes('gemini'));
+        const geminiOverlayPool = sidecar.buildOverlayPayload(fixture.clockMs).quotaPools.find(p => p.poolKey.includes('gemini'));
         expect(geminiOverlayPool?.weeklyRemainingPct).toBeCloseTo(25, 5);
         // #R3.13a: Alice's `$100` cap is NEVER multiplied by unverified CLI's `20%` (`~$20.00`) or `25%` (`~$25.00`)!
         // It uses Alice's verified `0.90` (`~$90.00`) on 5h and `0.95` (`~$95.00`) on 7d!
@@ -3063,15 +2625,14 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(sidecar.getState().quotaCapSummary?.pools.gemini?.weekly.projection.impliedRemainingUsd).toBeCloseTo(95, 2);
 
         // #R3.13b: `binary_not_found` clears stale `unverifiedCliQuotaSummary`!
-        cliMode = 'binary_not_found';
-        clockMs += 15_000;
+        fixture.cliMissing = true;
+        fixture.clockMs += 15_000;
         await sidecar.handleAction({ command: 'calibrateAgyUsage' });
         expect(sidecar.getState().quotaSummary?.groups[0]?.fiveHour?.remainingFraction).toBeCloseTo(0.90, 5);
 
         // #R3.5 (App Sidecar): Unidentified backend (`userInfo: null`, `configs` at `0.15`) stays display-only and NEVER writes `0.15` into Alice's estimator!
-        currentUserInfo = null;
-        currentConfigs = makeModelConfigs(0.15, 0.15);
-        clockMs += 30_000;
+        fixture.currentFullStatus = { ...verified, userInfo: null, configs: makeModelConfigs(0.15, 0.15) };
+        fixture.clockMs += 30_000;
         await requestFixtureRefresh(sidecar);
         expect(sidecar.getQuotaCapEstimator().getActiveCycle({
             account: 'alice@corp.example',
@@ -3080,9 +2641,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         })?.monotonicFraction).not.toBeCloseTo(0.15, 5);
 
         // #R3.11b (App Sidecar): Concurrent `pin` on `gemini` (succeeds) + `pin` on `premium` (fails flush) preserves `gemini` pin!
-        currentUserInfo = { email: 'alice@corp.example', name: 'Alice', planName: 'Pro', userTierName: 'Pro', availableCredits: [] } as unknown as UserStatusInfo;
-        currentConfigs = makeModelConfigs(0.85, 0.85);
-        clockMs += 10_000;
+        fixture.currentFullStatus = { ...verified, configs: makeModelConfigs(0.85, 0.85) };
+        fixture.clockMs += 10_000;
         await requestFixtureRefresh(sidecar);
 
         const realSidecarFlush = sidecar.getDurableState().flush.bind(sidecar.getDurableState());
@@ -3112,6 +2672,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             window: '5h',
         })).toBeNull();
         await sidecar.dispose();
+        closeoutProviders.delete(sidecar);
 
         // 2. #R3.5 & #R3.11b in IDE (`extension.ts`)
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = path.join(tmp, 'r3-ide-5-11.json');
@@ -3362,7 +2923,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         expect(exactZeroBucketLine).toContain('$0');
     });
 
-    async function createCloseoutFixture(seedInactive = false) {
+    async function createCloseoutFixture({ seedInactive = false, autoFallback = false } = {}) {
         const tmp = makeTempDir();
         tmpDirs.push(tmp);
         const statePath = path.join(tmp, 'r4-sidecar-closeout.json');
@@ -3377,8 +2938,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             } finally { await seed.dispose(); }
         }
 
-        const fixture: { clockMs: number; lsQuota: UserQuotaSummary | null; cliQuota: UserQuotaSummary; currentFullStatus: FullUserStatus } = {
-            clockMs: REF_NOW,
+        const fixture: { clockMs: number; lsQuota: UserQuotaSummary | null; cliQuota: UserQuotaSummary; currentFullStatus: FullUserStatus; cliMissing: boolean } = {
+            clockMs: REF_NOW, cliMissing: false,
             lsQuota: makeQuotaSummary(0.90, 0.95),
             cliQuota: makeQuotaSummary(0.20, 0.25),
             currentFullStatus: {
@@ -3397,7 +2958,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             statePath,
             autoStart: false,
             disableCliScan: true,
-            enableAgyUsageAutoFallback: false,
+            enableAgyUsageAutoFallback: autoFallback,
             enableAutoUpdateCheck: false,
             deps: {
                 homedir: () => tmp,
@@ -3412,24 +2973,25 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                     isRunning: () => false,
                     getStatus: () => ({
                         inFlight: false,
-                        lastSuccessAtMs: fixture.clockMs,
+                        lastSuccessAtMs: autoFallback ? null : fixture.clockMs,
                         lastAutoAttemptAtMs: null,
-                        lastManualAttemptAtMs: fixture.clockMs,
+                        lastManualAttemptAtMs: autoFallback ? null : fixture.clockMs,
                         autoCooldownRemainingMs: 0,
                         manualCooldownRemainingMs: 0,
-                        lastStatus: 'ok',
-                        lastBinaryPath: '/usr/local/bin/agy',
+                        lastStatus: fixture.cliMissing ? 'binary_not_found' : 'ok',
+                        lastBinaryPath: fixture.cliMissing ? null : '/usr/local/bin/agy',
                     }),
                     run: async (): Promise<AgyUsageRunResult> => ({
-                        ok: true,
-                        status: 'ok',
+                        ok: !fixture.cliMissing,
+                        status: fixture.cliMissing ? 'binary_not_found' : 'ok',
                         trigger: 'manual',
-                        summary: fixture.cliQuota,
-                        binaryPath: '/usr/local/bin/agy',
+                        summary: fixture.cliMissing ? null : fixture.cliQuota,
+                        binaryPath: fixture.cliMissing ? null : '/usr/local/bin/agy',
                         durationMs: 10,
                         completedAtMs: fixture.clockMs,
-                        cooldownRemainingMs: 10_000,
-                        cachedFromAtMs: fixture.clockMs,
+                        cooldownRemainingMs: fixture.cliMissing ? 0 : 10_000,
+                        cachedFromAtMs: fixture.cliMissing ? null : fixture.clockMs,
+                        ...(fixture.cliMissing ? { errorMessage: 'agy binary not found' } : {}),
                         accountVerified: false,
                         accountScope: 'unverified_cli',
                         estimatorAccountKey: UNVERIFIED_CLI_ACCOUNT_KEY,
@@ -3438,12 +3000,12 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
         });
 
-        closeoutProviders.push(sidecar);
-        return { sidecar, fixture, status, quota };
+        closeoutProviders.add(sidecar);
+        return { sidecar, fixture, status, quota, tmp };
     }
 
     it('#53.16: selecting an inactive account immediately invalidates the cached live account snapshot', async () => {
-        const { sidecar } = await createCloseoutFixture(true);
+        const { sidecar } = await createCloseoutFixture({ seedInactive: true });
         await requestFixtureRefresh(sidecar);
         expect((await sidecar.handleAction({ command: 'setPrivacyMask', windowId: projectionWindowId(fixturePanel), masked: false })).ok).toBe(true);
         const preSelectSnap = await sidecar.getSnapshot({ viewMode: 'sidebar', subject: fixturePanel });
@@ -3456,30 +3018,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
 
     it('#53.14, #62.4 and #69.2: unverified CLI percentages never borrow named estimates from another window', async () => {
         const { sidecar, fixture } = await createCloseoutFixture();
-        seedCalibratedAccount(sidecar.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
-        sidecar.getQuotaCapEstimator().observe({
-            account: 'alice@corp.example',
-            pool: 'gemini',
-            window: '7d',
-            remainingFraction: 1.0,
-            resetEpoch: Date.parse(RESET_7D),
-            isFreshReset: true,
-            observedAtMs: REF_NOW - 1_800_000,
-        });
-        sidecar.getQuotaCapEstimator().observe({
-            account: 'alice@corp.example',
-            pool: 'gemini',
-            window: '7d',
-            remainingFraction: 0.95,
-            resetEpoch: Date.parse(RESET_7D),
-            observedAtMs: REF_NOW - 600_000,
-            costUsdDelta: 5,
-            localCallCount: 5,
-            inputTokensDelta: 20_000,
-            cacheReadTokensDelta: 80_000,
-            outputTokensDelta: 4_000,
-            dominantModelHint: 'gemini-4-neon',
-        });
+        seedBothWindows(sidecar);
         await requestFixtureRefresh(sidecar);
         expect((await sidecar.handleAction({ command: 'updateAppSettings', patch: { showQuotaValue: true, quotaWindowMode: '7d' } })).ok).toBe(true);
 
@@ -3527,14 +3066,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
         // MUST NOT fall back to unlabelled `5h` `~$90` inside TopBar `'total'` Est. Quota Cap!
         const mixedHarness = createOverlayHarness();
         mixedHarness.handle.applyState(overlayForClient(mixedOverlay), { appTopBarEnabled: true, appComposerRingEnabled: false });
-        const mixedTopHost = mixedHarness.doc.getElementById(CDP_TOPBAR_HOST_ID)!;
-        const mixedTotalPill = findOverlayEls(mixedTopHost.shadowRoot, el => el.getAttribute('data-view') === 'total')[0];
-        for (const fn of mixedTotalPill.listeners.get('click') ?? []) {
-            fn({ type: 'click', target: mixedTotalPill, preventDefault: () => {}, stopPropagation: () => {} });
-        }
-        const mixedQpBody = findOverlayEls(mixedTopHost.shadowRoot, el => el.classList.contains('acm-qp-body'))[0];
-        expect(findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
-        expect(mixedQpBody.textContent).not.toContain('$90');
+        const mixedQpBody = mixedHarness.openTotal();
+        expect(mixedQpBody.querySelectorAll('[data-kv="est-quota-cap"]')).toHaveLength(0);
+        expect(mixedQpBody.collectText()).not.toContain('$90');
 
         // #69.2: In `tightest` mode with verified `5h = 90%`, last verified `7d = 95%`, and unverified CLI `7d = 25%`,
         // `tightestQuotaWindowTag` is `'7d'` while `effectiveSessionCapPool.primaryWindow` (verified) is `'5h'` ->
@@ -3547,8 +3081,8 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             { ...overlayForClient(tightestMixedOverlay), estQuotaCapSummary: 'Gemini: ~$90.00 / ~$100.00 left' },
             { appTopBarEnabled: true, appComposerRingEnabled: false },
         );
-        expect(findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')).toHaveLength(0);
-        expect(mixedQpBody.textContent).not.toContain('$90');
+        expect(mixedQpBody.querySelectorAll('[data-kv="est-quota-cap"]')).toHaveLength(0);
+        expect(mixedQpBody.collectText()).not.toContain('$90');
     });
 
     it('#53.12: empty status cannot attribute newly fetched quota to the previously verified account', async () => {
@@ -3570,7 +3104,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
     });
 
     it('#53.13: both queued Sidecar pins commit for the account selected before the first flush', async () => {
-        const { sidecar } = await createCloseoutFixture(true);
+        const { sidecar } = await createCloseoutFixture({ seedInactive: true });
         await requestFixtureRefresh(sidecar);
         // #53.13 (App Sidecar): Switching `selectedAccountKey` to Bob while Alice's first pin flushes still pins Alice (not Bob) on queued pin #2!
         let releaseSidecarPin1!: () => void;
@@ -3662,7 +3196,7 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
                 fetchGM: async () => null,
             },
         });
-        closeoutProviders.push(sidecar71);
+        closeoutProviders.add(sidecar71);
         seedCalibratedAccount(sidecar71.getQuotaCapEstimator(), 'alice@corp.example', 'gemini', 100);
         await requestFixtureRefresh(sidecar71);
         expect((await sidecar71.handleAction({ command: 'pinQuotaCapBaseline', pool: 'gemini', window: '7d', impliedCapUsd: 250 })).ok).toBe(true);
@@ -3690,28 +3224,20 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
             { appTopBarEnabled: true, appComposerRingEnabled: false },
         );
-        const mixedTopHost = mixedHarness.doc.getElementById(CDP_TOPBAR_HOST_ID)!;
-        const mixedTotalPill = findOverlayEls(mixedTopHost.shadowRoot, el => el.getAttribute('data-view') === 'total')[0];
-        for (const listener of mixedTotalPill.listeners.get('click') ?? []) {
-            listener({ type: 'click', target: mixedTotalPill, preventDefault: () => {}, stopPropagation: () => {} });
-        }
-        const mixedQpBody = findOverlayEls(mixedTopHost.shadowRoot, el => el.classList.contains('acm-qp-body'))[0];
-        const crossPoolCapRow = findOverlayEls(mixedQpBody, el => el.getAttribute('data-kv') === 'est-quota-cap')[0];
+        const mixedQpBody = mixedHarness.openTotal();
+        const crossPoolCapRow = mixedQpBody.querySelectorAll('[data-kv="est-quota-cap"]')[0];
         expect(crossPoolCapRow).toBeDefined();
-        expect(crossPoolCapRow.textContent).toContain('~$200.00 left / ~$250.00 est.');
-        expect(crossPoolCapRow.textContent).not.toContain('Current Cycle');
-        expect(crossPoolCapRow.textContent).not.toContain('Lower vs Baseline');
+        expect(crossPoolCapRow.collectText()).toContain('~$200.00 left / ~$250.00 est.');
+        expect(crossPoolCapRow.collectText()).not.toContain('Current Cycle');
+        expect(crossPoolCapRow.collectText()).not.toContain('Lower vs Baseline');
 
         // #74: Quota -> Current Session Model card (`.acm-qp-session-card`) also gates `currentPool.*` metadata on window match
         // AND never mixes host-supplied `sessionQuotaProvenanceText` (`Pinned Baseline`) with `currentPool.baselineBadgeText` (`5h`'s `-20%`)!
-        const mixedQuotaTab = findOverlayEls(mixedTopHost.shadowRoot, el => el.getAttribute('data-tab-view') === 'quota')[0];
-        for (const fn of mixedQuotaTab.listeners.get('click') ?? []) {
-            fn({ type: 'click', target: mixedQuotaTab, preventDefault: () => {}, stopPropagation: () => {} });
-        }
-        const sessCardUnmatched = findOverlayEls(mixedQpBody, el => el.classList.contains('acm-qp-session-card'))[0];
+        mixedHarness.showQuota();
+        const sessCardUnmatched = mixedQpBody.querySelectorAll('.acm-qp-session-card')[0];
         expect(sessCardUnmatched).toBeDefined();
-        expect(sessCardUnmatched.textContent).not.toContain('Current Cycle');
-        expect(sessCardUnmatched.textContent).not.toContain('Lower vs Baseline');
+        expect(sessCardUnmatched.collectText()).not.toContain('Current Cycle');
+        expect(sessCardUnmatched.collectText()).not.toContain('Lower vs Baseline');
 
         mixedHarness.handle.applyState(
             {
@@ -3723,9 +3249,9 @@ describe('Codex Adversarial Review Remediation — Surfaces (#4, #5, #11, #12, #
             },
             { appTopBarEnabled: true, appComposerRingEnabled: false },
         );
-        const sessCardPinned7d = findOverlayEls(mixedQpBody, el => el.classList.contains('acm-qp-session-card'))[0];
-        expect(sessCardPinned7d.textContent).toContain('Pinned Baseline');
-        expect(sessCardPinned7d.textContent).not.toContain('Lower vs Baseline');
+        const sessCardPinned7d = mixedQpBody.querySelectorAll('.acm-qp-session-card')[0];
+        expect(sessCardPinned7d.collectText()).toContain('Pinned Baseline');
+        expect(sessCardPinned7d.collectText()).not.toContain('Lower vs Baseline');
     });
 
     function activateCloseoutIde() {

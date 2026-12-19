@@ -855,6 +855,17 @@ interface PricingTokenUsage extends CacheWriteUsage {
     cacheCreationTokens?: number;
 }
 
+/** Alerts and quota calibration need a usable call price, not an incomplete
+ * subtotal. A measured, explicitly free tier still has a numeric price. */
+export function measuredCallCost(usage: PricingTokenUsage, pricing: ModelPricing | null): number | null {
+    if (!pricing || hasUnavailableCacheWrites(usage, pricing)) { return null; }
+    if (usage.cacheCreationTokens && !usage.cacheCreation5mTokens && !usage.cacheCreation1hTokens
+        && !usage.inputTokens && !usage.outputTokens && !usage.thinkingTokens && !usage.cacheReadTokens) {
+        return null;
+    }
+    return costFromTokens(usage, pricing);
+}
+
 interface DatedPricingUsage extends PricingTokenUsage {
     model: string;
     modelDisplay?: string;

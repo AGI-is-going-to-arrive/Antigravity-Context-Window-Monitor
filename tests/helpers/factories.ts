@@ -162,6 +162,36 @@ export function buildTestZip(entries: readonly TestZipEntry[]): Buffer {
     return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
+// Passed to the real package writer. buildTestZip above is the independent archive fixture.
+export function makeMinimalPluginEntries(version: string) {
+    const manifest = JSON.stringify({
+        $schema: 'https://antigravity.google/schemas/v1/plugin.json',
+        name: 'antigravity-context-monitor',
+        displayName: 'Antigravity Context Monitor',
+        version,
+        description: 'Real-time context window telemetry and quota runway monitor for Antigravity.',
+    }, null, 2) + '\n';
+
+    const sidecarJson = JSON.stringify({
+        command: 'node',
+        args: ['main.mjs'],
+        has_web_ui: true,
+        restart_policy: 'always',
+    }, null, 2) + '\n';
+
+    // Include a larger repeatable payload so PKZIP exercises Deflate (method 8) alongside Stored (method 0)
+    const serverJs = `// compiled server runtime ${version}\n` + 'module.exports = { ok: true };\n'.repeat(40);
+
+    return [
+        { name: 'antigravity-context-monitor/plugin.json', data: Buffer.from(manifest, 'utf8'), mode: 0o100644 },
+        { name: 'antigravity-context-monitor/sidecars/context_monitor/sidecar.json', data: Buffer.from(sidecarJson, 'utf8'), mode: 0o100644 },
+        { name: 'antigravity-context-monitor/sidecars/context_monitor/main.mjs', data: Buffer.from('console.log("sidecar");\n', 'utf8'), mode: 0o100755 },
+        { name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-bundle.js', data: Buffer.from(serverJs, 'utf8'), mode: 0o100644 },
+        { name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-server.js', data: Buffer.from(serverJs, 'utf8'), mode: 0o100644 },
+        { name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-runtime.js', data: Buffer.from(serverJs, 'utf8'), mode: 0o100644 },
+    ];
+}
+
 export function makeTestPluginZip(
     manifestVersion: string,
     extraEntries: readonly TestZipEntry[] = [],
@@ -196,10 +226,10 @@ export function makeTestPluginZip(
     ]);
 }
 
-export function seedTestInstalledPlugin(dir: string, version: string): void {
+export function seedTestInstalledPlugin(dir: string, version: string, main = `// ${version}\n`): void {
     fs.mkdirSync(path.join(dir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ name: EXPECTED_PLUGIN_NAME, version }), 'utf8');
-    fs.writeFileSync(path.join(dir, 'sidecars', 'context_monitor', 'main.mjs'), `// ${version}\n`, 'utf8');
+    fs.writeFileSync(path.join(dir, 'sidecars', 'context_monitor', 'main.mjs'), main, 'utf8');
     fs.writeFileSync(
         path.join(dir, 'sidecars', 'context_monitor', 'sidecar.json'),
         JSON.stringify({ command: 'node', args: ['main.mjs'], has_web_ui: true }),
@@ -288,6 +318,22 @@ export function makeUserStatusInfo(overrides: Partial<UserStatusInfo> = {}): Use
         userTierDescription: '',
         upgradeSubscriptionText: '',
         modelSortOrder: [],
+        ...overrides,
+    };
+}
+
+// Panel fixtures use the same entitlements, with account, credits and plan varied per scenario.
+export function makePanelUser(overrides: Partial<UserStatusInfo> = {}): UserStatusInfo {
+    const user = makeUserStatusInfo();
+    return {
+        ...user,
+        planLimits: { ...user.planLimits, monthlyFlexCreditPurchaseAmount: 0 },
+        teamConfig: { allowMcpServers: true, allowAutoRunCommands: true, allowBrowserExperimentalFeatures: false },
+        availableCredits: [],
+        canBuyMoreCredits: false,
+        canAllowCascadeInBackground: true,
+        allowPremiumCommandModels: true,
+        canCustomizeAppIcon: true,
         ...overrides,
     };
 }

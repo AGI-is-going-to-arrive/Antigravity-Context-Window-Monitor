@@ -2219,10 +2219,13 @@ async function probeEndpoint(
             return;
         }
 
+        const timeoutMs = 3000;
+        let deadline: ReturnType<typeof setTimeout> | undefined;
         let settled = false;
         const settle = (value: SingleProbeResult) => {
             if (settled) { return; }
             settled = true;
+            clearTimeout(deadline);
             cleanupAbortListener();
             resolve(value);
         };
@@ -2247,7 +2250,7 @@ async function probeEndpoint(
                 'x-codeium-csrf-token': csrfToken,
                 'Content-Length': Buffer.byteLength(postData)
             },
-            timeout: 3000,
+            timeout: timeoutMs,
             rejectUnauthorized: false // Self-signed cert
         };
 
@@ -2267,6 +2270,7 @@ async function probeEndpoint(
             let body = '';
             let bodySize = 0;
             res.on('data', (chunk: Buffer | string) => {
+                if (settled) { return; }
                 bodySize += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
                 if (bodySize > PROBE_MAX_BODY) {
                     req.destroy();
@@ -2283,6 +2287,7 @@ async function probeEndpoint(
                 reason: (err as NodeJS.ErrnoException).code || err.message || 'response error',
             }));
             res.on('end', () => {
+                if (settled) { return; }
                 const status = res.statusCode;
                 if (status === 404 || status === 501) {
                     settle({ kind: 'unimplemented', statusCode: status });
@@ -2325,7 +2330,15 @@ async function probeEndpoint(
                 connectionRefused: code === 'ECONNREFUSED',
             });
         });
-        req.on('timeout', () => { settle({ kind: 'fail', reason: 'timeout' }); req.destroy(); });
+        // Socket timeouts reset on every chunk. Bound the entire response as well.
+        const timeout = () => {
+            if (settled) { return; }
+            settle({ kind: 'fail', reason: 'timeout' });
+            req.destroy();
+        };
+        deadline = setTimeout(timeout, timeoutMs);
+        deadline.unref?.();
+        req.on('timeout', timeout);
 
         if (signal) {
             onAbort = () => { settle({ kind: 'fail', reason: 'aborted' }); req.destroy(); };

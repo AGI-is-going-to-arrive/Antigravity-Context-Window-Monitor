@@ -2260,8 +2260,10 @@ async function readChildImageWorkflow(ls: LSInfo, cascadeId: string, signal?: Ab
     const key = `${generation}:${ls.pid}:${ls.port}:${ls.useTls}:${ls.csrfToken}:${cascadeId}`;
     const cached = imageWorkflowCache.get(key);
     // Running/unknown children are re-read every poll even when their parent is idle.
-    if (cached && !cached.incomplete && cached.status === CascadeStatus.IDLE
-        && Date.now() - cached.fetchedAt < IMAGE_IDLE_CACHE_MS) { return cached; }
+    if (cached && !cached.incomplete && cached.status === CascadeStatus.IDLE) {
+        const age = Date.now() - cached.fetchedAt;
+        if (age >= 0 && age < IMAGE_IDLE_CACHE_MS) { return cached; }
+    }
     const pending = imageWorkflowPending.get(key);
     if (pending) { return pending; }
     const request = (async (): Promise<CachedImageWorkflow> => {

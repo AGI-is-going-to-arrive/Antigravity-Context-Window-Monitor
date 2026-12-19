@@ -1,4 +1,5 @@
 // Consolidated Domain Suite: App Sidecar Runtime Engine & Wave 1B Runtime Hardening
+import { makeGeminiProUsage } from './helpers/host-sync';
 import { httpRequest, pairStandaloneSession } from './helpers/standalone';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -128,41 +129,14 @@ describe('[app-sidecar-runtime]', () => {
 
 
     function makeUsage(traj: TrajectorySummary, overrides: Partial<ContextUsage> = {}): ContextUsage {
-        return {
-            tokenUsageSource: 'planner',
-            cascadeId: traj.cascadeId,
+        return makeGeminiProUsage(traj, {
             trajectoryId: traj.trajectoryId,
-            title: traj.summary,
-            model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
-            modelDisplayName: 'Gemini 3.1 Pro (High)',
             contextUsed: 128_000,
             totalOutputTokens: 4_500,
             totalToolCallOutputTokens: 12_000,
-            contextLimit: 256_000,
             usagePercent: 50,
-            stepCount: traj.stepCount,
-            lastModifiedTime: traj.lastModifiedTime,
-            status: traj.status,
-            isEstimated: false,
-            lastModelUsage: null,
-            checkpointModel: '',
-            estimatedDeltaSinceCheckpoint: 0,
-            imageGenStepCount: 0,
-            imageGenerationModels: [],
-            imageGenerationIncomplete: false,
-            imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            createdTime: traj.createdTime,
-            lastUserInputTime: traj.lastUserInputTime,
-            lastUserInputStepIndex: traj.lastUserInputStepIndex,
-            repositoryName: traj.repositoryName,
-            gitOriginUrl: traj.gitOriginUrl,
-            branchName: traj.branchName,
-            gitRootUri: traj.gitRootUri,
             ...overrides,
-        };
+        });
     }
 
 
@@ -1415,40 +1389,13 @@ describe('[w1b-app-runtime-hardening]', () => {
 
 
     function makeUsage(traj: TrajectorySummary, overrides: Partial<ContextUsage> = {}): ContextUsage {
-        return {
-            tokenUsageSource: 'planner',
-            cascadeId: traj.cascadeId,
-            title: traj.summary,
-            model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
-            modelDisplayName: 'Gemini 3.1 Pro (High)',
+        return makeGeminiProUsage(traj, {
             contextUsed: 120_000,
             totalOutputTokens: 3_000,
             totalToolCallOutputTokens: 6_000,
-            contextLimit: 256_000,
             usagePercent: 46.8,
-            stepCount: traj.stepCount,
-            lastModifiedTime: traj.lastModifiedTime,
-            status: traj.status,
-            isEstimated: false,
-            lastModelUsage: null,
-            estimatedDeltaSinceCheckpoint: 0,
-            imageGenStepCount: 0,
-            imageGenerationModels: [],
-            imageGenerationIncomplete: false,
-            imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-            compressionDetected: false,
-            checkpointCompressionDrop: 0,
-            hasGaps: false,
-            checkpointModel: '',
-            createdTime: traj.createdTime,
-            lastUserInputTime: traj.lastUserInputTime,
-            lastUserInputStepIndex: traj.lastUserInputStepIndex,
-            repositoryName: traj.repositoryName,
-            gitOriginUrl: traj.gitOriginUrl,
-            branchName: traj.branchName,
-            gitRootUri: traj.gitRootUri,
             ...overrides,
-        };
+        });
     }
 
 

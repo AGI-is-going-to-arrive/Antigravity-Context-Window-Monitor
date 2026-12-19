@@ -1,4 +1,4 @@
-# Verifying a v2 build · v2 构建验证
+# Verifying 2.0.3 · 2.0.3 构建验证
 
 [Installation](../../AGENTS.md#english) · [安装](../../AGENTS.md#中文) · [Backup](../architecture.md#backup) · [备份](../zh/architecture.md#backup)
 
@@ -12,9 +12,9 @@ Use a disposable full Git clone with a supported [Node version](../../package.js
 
 使用完整的独立 Git 克隆和[项目指定的 Node 版本](../../package.json)，前一步成功后再执行下一步。打包会重新生成构建产物。`--require-all` 为 App ZIP、App tar.gz 和 IDE VSIX 生成同一份校验清单。
 
-For 2.0.2, check the [packager](../../scripts/package-app-plugin.mjs) and [distribution limits](../../scripts/test-dist.mjs). The App ZIP allows 720,896 bytes. The IDE VSIX allows 696,320 bytes compressed and 1,887,436 bytes unpacked. Measure README and changelog after link rewriting. The packaged README threshold is 20,480 bytes.
+For 2.0.3, check the [packager](../../scripts/package-app-plugin.mjs) and [distribution limits](../../scripts/test-dist.mjs). The App ZIP allows 720,896 bytes. The IDE VSIX allows 696,320 bytes compressed and 1,887,436 bytes unpacked. Measure README and changelog after link rewriting. The packager uses 20,480 bytes as its README size threshold.
 
-核对 2.0.2 的[打包](../../scripts/package-app-plugin.mjs)和[分发限制](../../scripts/test-dist.mjs)。App ZIP 上限为 720,896 字节。IDE VSIX 压缩后上限为 696,320 字节，解压后为 1,887,436 字节。按包内链接改写后的 README 和变更日志核算大小，包内 README 的阈值为 20,480 字节。
+核对 2.0.3 的[打包](../../scripts/package-app-plugin.mjs)和[分发限制](../../scripts/test-dist.mjs)。App ZIP 上限为 720,896 字节。IDE VSIX 压缩后上限为 696,320 字节，解压后为 1,887,436 字节。按包内链接改写后的 README 和变更日志核算大小，包内 README 的阈值为 20,480 字节。
 
 The distribution check reads the v1.18.5 installer from Git history for backward compatibility. In a shallow clone, fetch the v1.18.5 tag and its objects first. A source ZIP alone lacks that history.
 
@@ -38,17 +38,25 @@ Where the official CLI is installed, run `agy plugin validate --strict --json di
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
 
-Only after release approval, use the four assets named in the [2.0.2 notes](../releases/2.0.2.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+Only after release approval, use the four assets named in the [2.0.3 notes](../releases/2.0.3.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
 
-仅在发布获批后，才可向 GitHub 发布 [2.0.2 说明](../releases/2.0.2.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
+仅在发布获批后，才可向 GitHub 发布 [2.0.3 说明](../releases/2.0.3.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
-## Runtime evidence · 运行证据
+## Browser checks and runtime evidence · 浏览器检查与运行证据
 
-The optional [manifest verifier](../../scripts/verify-v2-gate-manifest.mjs) checks one full native run (`lane`) or the three native systems together (`matrix`). This replaces the old phase reports. To collect evidence, run the commands below in place of `npm run test:all` after a clean build. Use an empty output directory outside the repository. Install or locate a compatible browser and `agent-browser` before the dashboard run. Use `ACM_GATE_CHROMIUM` to select a local browser.
+For a release run, replace `npm run test:all` above with the commands below, then resume at `npm run package`. The [report checker](../../scripts/verify-v2-gate-manifest.mjs) reads unit, integration and dashboard reports for one native system (`lane`) or all three (`matrix`). Use an empty report directory outside the repository. Record the separate palette result alongside the run, outside that directory.
 
-[清单验证工具](../../scripts/verify-v2-gate-manifest.mjs)可核对单平台完整运行（`lane`）或三个原生系统的组合结果（`matrix`），旧阶段报告已停用。需要留存证据时，完成干净构建后用以下命令代替 `npm run test:all`。输出目录须在仓库外且为空。浏览器检查需要本机浏览器和 `agent-browser`，可用 `ACM_GATE_CHROMIUM` 指定浏览器。
+发布验证时，用下方命令替换上文的 `npm run test:all`，完成后从 `npm run package` 继续。[清单验证工具](../../scripts/verify-v2-gate-manifest.mjs)核对一个原生系统（`lane`）或全部三个系统（`matrix`）的单测、集成测试和仪表盘报告。使用仓库外的空目录保存报告，配色编辑器结果另存于该目录之外。
 
-On macOS or Ubuntu, start a fresh run in a shell. / macOS 或 Ubuntu 在终端初始化新一轮运行。
+Both browser runners use a local Chrome or Chromium executable, Node with `--permission` support and the native `agent-browser` executable on `PATH` (`agent-browser.exe` on Windows). Set `ACM_GATE_CHROMIUM` to the browser executable’s absolute path if needed. On Ubuntu, check that the selected browser can launch with its sandbox enabled. Check the integration report for browser skips even when Vitest exits successfully.
+
+两套浏览器脚本均需本地 Chrome 或 Chromium、支持 `--permission` 的 Node，以及 `PATH` 中的原生 `agent-browser` 可执行文件（Windows 为 `agent-browser.exe`）。必要时将 `ACM_GATE_CHROMIUM` 设为浏览器可执行文件的绝对路径。在 Ubuntu 上确认所选浏览器能在启用沙箱时启动。即使 Vitest 正常退出，也要核对集成测试中跳过的浏览器用例。
+
+For a single system, use the setup for your shell below. For a matrix, generate the UUID once and supply that same value to each job. Each job needs its own report directory.
+
+单平台使用下方对应的终端命令。三平台联合验证时只生成一次 UUID，在各任务中使用同一值，每个任务单独创建报告目录。
+
+**macOS / Ubuntu**
 
 ```sh
 export ACM_GATE_RUN_ID="$(node -p 'require("node:crypto").randomUUID()')"
@@ -63,26 +71,44 @@ $REPORTS = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP $env:ACM_GAT
 $ACM_GATE_RUN_ID = $env:ACM_GATE_RUN_ID
 ```
 
-Run in the same shell. / 在同一终端依次运行。
+Run at the repository root in the same shell. / 在同一终端的仓库根目录依次运行。
 
 ```sh
+agent-browser --version
 npm test -- --reporter=default --reporter=./scripts/vitest-assertion-reporter.mjs --outputFile="$REPORTS/vitest-unit.json"
 npm run test:integration -- --reporter=default --reporter=./scripts/vitest-assertion-reporter.mjs --outputFile="$REPORTS/vitest-integration.json"
 node scripts/run-browser-e2e-gate.mjs --run-id "$ACM_GATE_RUN_ID" --output "$REPORTS/browser-e2e.json"
+node tests/e2e/palette-editor-e2e.mjs
 node scripts/verify-v2-gate-manifest.mjs --scope lane --run-id "$ACM_GATE_RUN_ID" --reports-dir "$REPORTS"
 ```
 
-For `--scope matrix`, share one fresh run ID and byte-identical source inputs across all jobs. Put their respective reports in `darwin/`, `linux/` and `win32/` under a common reports directory and pass that parent to the verifier. Each job may set a distinct `ACM_GATE_JOB_ID`. Never copy one platform’s reports into another. A passing manifest covers the automated checks only.
+The [palette runner](../../tests/e2e/palette-editor-e2e.mjs) uses temporary offline profiles. Require exit code 0 and six completed scenarios each for the Chinese App and English IDE fixtures (12 results, 1,152 checks). It waits for each page’s completion marker, including the real 12-second timeout case. A successful dashboard report alone leaves these scenarios unverified.
+
+[配色编辑器脚本](../../tests/e2e/palette-editor-e2e.mjs)使用临时离线配置。要求退出码为 0，中文 App 和英文 IDE 模拟界面各完成 6 个场景，共 12 项结果、1,152 次检查。脚本会等待每页的完成标记，包括实际等待 12 秒超时的场景。仅有仪表盘报告无法核验这些场景。
+
+For `--scope matrix`, share one fresh run ID and byte-identical source inputs across all jobs. Put their respective reports in `darwin/`, `linux/` and `win32/` under a common reports directory and pass that parent to the report checker. Each job may set a distinct `ACM_GATE_JOB_ID`. Never copy one platform’s reports into another. A passing manifest covers the automated checks only.
 
 运行 `--scope matrix` 时，三个原生系统共用同一新运行标识和逐字节一致的源码输入。在汇总目录的 `darwin/`、`linux/`、`win32/` 下分别放入对应平台的报告，将汇总目录传给验证工具。每个任务可设置独立的 `ACM_GATE_JOB_ID`。不得跨平台复用结果。通过清单只表示自动化检查通过。
 
-Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The verifier rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
+Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The report checker rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
 
-## 2.0.2 regression checks · 2.0.2 回归检查
+## 2.0.3 regression checks · 2.0.3 回归检查
 
 Use temporary profiles, synthetic history and mocked host replies. Record App and IDE results separately. / 使用临时配置、合成历史和模拟宿主响应，分开记录 App 与 IDE 结果。
+
+| Area / 范围 | What to verify / 核对项目 |
+| --- | --- |
+| [IDE activity](../../tests/host-activity-checkpoint.test.ts) / IDE 活动 | Record events at 0 and 5 seconds. Let the 30-second save fall during a workspace change, disconnect or failed write. Check the last event with a separate reader before shutdown. / 第 0 秒和第 5 秒各记录一项活动。在 30 秒保存到期时切换工作区、断开连接或模拟写入失败，停用前用独立读取器核对末次活动。 |
+| [Shared ledger](../../tests/host-ledger-refresh.test.ts) / 共享账本 | Settle the last account while the other host has a pending call. Retry a call across local midnight, change a setting in the other host and reopen. Each call must count once. / 一端结算最后一个活跃账号，另一端仍有待保存的调用。跨本地午夜重试调用，在另一端更改偏好并重开，每笔只计一次。 |
+| [IDE panel](../../tests/ui-refresh-panel.test.ts) / IDE 面板 | Pause, inspect another member, hide and reveal, then unmask before the matching reply. Check the title, selection, history and clipboard. Verify old and new panel clients. / 暂停后查看另一成员，隐藏再恢复面板，在对应回复到达前解除遮罩。核对标题、选中项、历史和剪贴板，兼测旧版与新版面板。 |
+| [Polling](../../tests/poll-recovery-leases.test.ts) / 轮询 | Cancel a shared read, change accounts A → B → A and deliver the old response late. Check that the next reader can proceed and that stale quota stays out. Split a [stream frame](../../tests/poll-recovery-stream.test.ts) across chunks and stall discovery after the headers. / 取消共享读取，切换账号 A → B → A 后再送达旧响应。确认后续读取能继续且旧配额未显示。分块传送[流式首帧](../../tests/poll-recovery-stream.test.ts)，模拟后端发现收到响应头后停滞。 |
+| [Pricing and quota](../../tests/gm-read-usage-cost.test.ts) / 计价与配额 | Distinguish a measured zero from missing write rates. Verify weekly-only quota, strict pricing and per-call dates before and after settlement. / 区分实测零值与缺失费率。核对仅有周配额的情况、严格计价及结算前后每笔调用的日期。 |
+| [CLI](../../tests/cli-observation-runner.test.ts) / 命令行 | Cancel one waiter while another still needs the result. Roll the clock back and check [scan limits](../../tests/cli-observation-budgets.test.ts), retry timing and cache refresh. / 一名调用方取消等待时，另一方仍应收到结果。回拨时钟，核对[扫描限额](../../tests/cli-observation-budgets.test.ts)、重试时间与缓存刷新。 |
+| [Recovery](../../tests/storage-history-work.test.ts) / 数据恢复 | Damage one copy of a receipt in a fixture. Repair it only after verifying the whole chain. Simulate a [stale update](../../tests/updater-and-supply-chain.test.ts) and keep a newer installed package intact. / 在测试数据中损坏一份回执，确认完整链条核验通过后才修复。模拟[过期更新](../../tests/updater-and-supply-chain.test.ts)，确认已安装的较新版本保持不变。 |
+
+### Model and migration checks · 模型与迁移检查
 
 - **Picker / 可选模型** — Add, rename and remove entries. Delay the old catalog reply and verify that it cannot replace the new metadata. Vary only order, selection or quota and check that this does not restart discovery. Simulate an unavailable catalog and check the [retry limit](../architecture.md#catalog). Inspect requests for any code, credential or price downloads. / 增删选项并更名，延迟返回旧目录，确认它不会覆盖新元数据。只改变顺序、选中项或配额，确认不会重新发起发现流程。模拟目录不可用，核对[重试上限](../zh/architecture.md#catalog)。检查刷新过程中是否下载代码、凭据或价目表。
 - **Identity / 模型身份** — Check the [four Helium levels and two inactive tiered routes](../telemetry-and-pricing.md#helium). A duplicate route label must not add a picker option or replace a picker ID. Compare old and new Carbon, Neon and Hydrogen names. Keep a bare family ambiguous. Compare a saved Hydrogen worker with a verified live Helium worker sharing M669. / 核对 [Helium 四档和两条未启用的分级路由](../zh/telemetry-and-pricing.md#helium)。同名路由不得增加可选项或替换原选项的 ID。对照 Carbon、Neon、Hydrogen 的新旧名称。只有系列名时不得推断档位。对照共用 M669 的历史 Hydrogen 与实时目录已核实的 Helium 执行模型。
@@ -113,9 +139,9 @@ Check that a read-only table stays within one conversation and one read. Detect 
 
 核对只读表仅在同一次读取的同一会话内复用，能识别大小不变的修改。一条工具和缓存记录同时匹配两条调用且有歧义时，两条调用都不应继承该明细。新的实测零值应替换旧的正数。确认第 1、3 条调用后，恢复并重试第 2 条。替换分支后，分叉点之后的旧确认记录应失效。
 
-For comparisons, use the same script, Node version, machine and fixture date. Check the summary digests and tool table counts before comparing medians for idle and active polls, snapshots and retries with and without step IDs. Synthetic timings cannot establish a speedup in either host.
+For comparisons against v2.0.2, use the same script, Node version, machine and fixture date. Alternate run order and report paired results. For memory checks, separate post-GC JavaScript heap, sampled RSS and process peak RSS. Check the summary digests and tool table counts before comparing medians for idle and active polls, snapshots and retries with and without step IDs. Synthetic timings cannot establish a speedup in either host.
 
-对比时使用相同脚本、Node 版本、机器和样本日期。先核对摘要哈希和工具调用表数量，再比较空闲与活动轮询、快照读取，以及有无步骤 ID 时重试耗时的中位数。合成数据耗时无法证明任一宿主的实际提速幅度。
+与 v2.0.2 对比时使用相同脚本、Node 版本、机器和样本日期。交替调换顺序，报告配对结果。内存检查应区分回收后的 JavaScript 堆、采样 RSS 与进程峰值 RSS。先核对摘要哈希和工具调用表数量，再比较空闲与活动轮询、快照读取，以及有无步骤 ID 时重试耗时的中位数。合成数据耗时无法证明任一宿主的实际提速幅度。
 
 ## Regression checks · 回归检查
 
@@ -157,9 +183,9 @@ Run `npm run test:ide -- --legacy-error` separately with the same VSIX and check
 
 ## Native hosts · 原生宿主
 
-Repeat with the same verified artifacts on Windows, macOS and Ubuntu. Record each App and IDE result independently. Only exercise optional integrations with permission.
+Use the same verified 2.0.3 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
 
-在 Windows、macOS 和 Ubuntu 上使用同一批已校验产物，分别记录 App 与 IDE 结果。仅在授权后检查可选集成。
+在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.3 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
 
 | Surface / 入口 | What to verify / 核对项目 |
 | --- | --- |

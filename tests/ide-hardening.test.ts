@@ -3,9 +3,10 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
-import { CascadeStatus } from '../src/constants';
+import { CascadeStatus, StepType } from '../src/constants';
+import * as breakdown from '../src/context-breakdown';
 import { DailyStore, type DailyStoreState } from '../src/daily-store';
 import { DurableState, type DurableStateCommitReceipt } from '../src/durable-state';
 import { GMTracker, type GMSummary } from '../src/gm-tracker';
@@ -36,6 +37,8 @@ import {
     getBillingDaysMap,
     getLastUpdateStatusView,
     getLegacyMigrationPromise,
+    importIdeSettingsBackup,
+    exportIdeSettingsBackup,
     getLsAuthority,
     getPublishedMonitorObservation,
     getWorkspaceUris,
@@ -207,6 +210,10 @@ function makeFakeWebviewPanel() {
 const origWorkspaceFolders = Object.getOwnPropertyDescriptor(vscode.workspace, 'workspaceFolders');
 const origOnDidChangeWorkspaceFolders = (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders;
 
+beforeEach(() => {
+    Object.assign(vscode.workspace, { onDidChangeWorkspaceFolders: () => ({ dispose() {} }) });
+});
+
 afterEach(async () => {
     if (process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH) {
         await getLegacyMigrationPromise();
@@ -225,19 +232,6 @@ afterEach(async () => {
     while (tmpDirs.length > 0) {
         fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
     }
-});
-
-// ─── 1. Decoupling: Zero sidecar-runtime.ts imports in IDE modules ───────────
-
-describe('Wave 1B IDE Decoupling: zero sidecar-runtime.ts dependency', () => {
-    it('imports validateExternalUrl from ./core/external-url and has ZERO sidecar-runtime imports in extension.ts & webview-panel.ts', () => {
-        const panelSrc = fs.readFileSync(path.resolve(__dirname, '../src/webview-panel.ts'), 'utf8');
-        const extSrc = fs.readFileSync(path.resolve(__dirname, '../src/extension.ts'), 'utf8');
-
-        expect(panelSrc).toContain("from './core/external-url'");
-        expect(panelSrc).not.toMatch(/sidecar-runtime/);
-        expect(extSrc).not.toMatch(/sidecar-runtime/);
-    });
 });
 
 // ─── 2. Single-Poll PollRpcCache ─────────────────────────────────────────────
@@ -468,7 +462,6 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         appState.dispose();
 
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
-        (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
 
         // IDE is already on v1.17.11 -> MUST report updateAvailable: false despite App's stored hasUpdate: true!
         const { context } = makeFakeContext('1.17.11');
@@ -503,7 +496,6 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             () => new Promise((resolve) => { resolveExtract = resolve; }),
         );
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
-        (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
 
         const { context } = makeFakeContext('1.18.0');
         // activate() returns immediately without blocking on async extraction
@@ -674,29 +666,16 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             contextGrowth: [],
         } as unknown as GMSummary);
 
-        // Step/meta cache gating: first call fails metaRes.ok = false -> must NOT latch;
-        // second call returns metaRes.ok = true but stepsRes.hasGaps = true -> STILL must NOT latch;
-        // third call returns both ok && !hasGaps -> latches cleanly!
-        let metaCalls = 0;
-        let stepCalls = 0;
-        const metaCascadeIds: string[] = [];
-        const stepCascadeIds: string[] = [];
-        vi.spyOn(trackerModule, 'fetchTrajectoryGeneratorMetadataResult').mockImplementation(async (_ls, cascadeId) => {
-            metaCalls++;
-            metaCascadeIds.push(cascadeId);
-            if (metaCalls === 1) {
-                return { ok: false, metadata: [], error: 'meta failed' };
-            }
-            return { ok: true, metadata: [] };
-        });
-        vi.spyOn(trackerModule, 'fetchTrajectorySteps').mockImplementation(async (_ls, cascadeId) => {
-            stepCalls++;
-            stepCascadeIds.push(cascadeId);
-            if (stepCalls === 1) {
-                return { ok: true, steps: [], hasGaps: true, error: 'short page gap' };
-            }
-            return { ok: true, steps: [], hasGaps: false };
-        });
+        // A failed metadata read and an incomplete prefix must not populate the cache.
+        const parse = vi.spyOn(breakdown, 'parseContextBreakdown');
+        const meta = vi.spyOn(trackerModule, 'fetchTrajectoryGeneratorMetadataResult')
+            .mockResolvedValueOnce({ ok: false, metadata: [], error: 'meta failed' })
+            .mockResolvedValue({ ok: true, metadata: [] });
+        const tail = [{ type: StepType.CHECKPOINT, checkpoint: { sessionSummary: 'recovered tail', intentOnly: false } }];
+        const steps = vi.spyOn(trackerModule, 'fetchTrajectorySteps')
+            .mockResolvedValueOnce({ ok: true, steps: [], hasGaps: true, error: 'short page gap' })
+            .mockResolvedValueOnce({ ok: false, steps: tail, hasGaps: true, suffixRecovered: true, suffixStartOffset: 3 })
+            .mockResolvedValue({ ok: true, steps: [], hasGaps: false });
 
         const registeredCommands = new Map<string, (...args: unknown[]) => unknown>();
         vi.spyOn(vscode.commands, 'registerCommand').mockImplementation((cmd: string, cb: (...args: unknown[]) => unknown) => {
@@ -726,30 +705,31 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
             onWsFoldersChanged!();
             expect(getWorkspaceUris()).toEqual([`file://${rootA}`, `file://${rootB}`]);
             await vi.waitFor(() => expect(discoverCount).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
-            await vi.waitFor(() => expect(metaCalls).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+            await vi.waitFor(() => expect(meta).toHaveBeenCalled(), { timeout: 5_000 });
             releaseFirstDiscover();
             await new Promise<void>(resolve => setImmediate(resolve));
             expect(list.mock.calls.map(([backend]) => backend.pid)).not.toContain(4001);
-            // Because metaRes.ok was false on call #1, stepCalls MUST still be 0 (short-circuited & not latched)!
-            expect(stepCalls).toBe(0);
+            expect(steps).not.toHaveBeenCalled();
+            const refresh = registeredCommands.get('antigravity-context-monitor.refresh')!;
+            refresh();
+            await vi.waitFor(() => expect(steps).toHaveBeenCalled(), { timeout: 5_000 });
+            expect(meta.mock.calls.length).toBeGreaterThanOrEqual(2);
+            expect(parse).not.toHaveBeenCalled();
 
-            // Trigger poll #3 via refresh -> metaCalls=2 (ok=true), stepCalls=1 (hasGaps=true -> NOT latched!)
-            registeredCommands.get('antigravity-context-monitor.refresh')!();
-            await vi.waitFor(() => expect(stepCalls).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
-            expect(metaCalls).toBeGreaterThanOrEqual(2);
+            // A recovered suffix is usable even with ok=false. Pass its absolute offset to the
+            // real parser and retry the next refresh instead of latching partial history.
+            refresh();
+            await vi.waitFor(() => expect(parse).toHaveBeenCalledWith(expect.objectContaining({
+                currentStepCount: mainInRootB.stepCount, steps: tail, suffixStartOffset: 3,
+            })), { timeout: 5_000 });
+            refresh();
+            await vi.waitFor(() => expect(steps.mock.calls.length).toBeGreaterThanOrEqual(3), { timeout: 5_000 });
 
-            // Trigger poll #4 via refresh -> because stepCalls=1 had gaps and was NOT latched, retries and succeeds!
-            registeredCommands.get('antigravity-context-monitor.refresh')!();
-            await vi.waitFor(() => expect(stepCalls).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
-
-            // Multi-root + worker isolation: activeTrajectory MUST be mainInRootB (2nd root), NEVER workerBurst!
-            // (Step 6 also fetches background usages for all recent trajectories, while step 5's first call and
-            // step 6d's breakdown meta/step fetches run strictly for the selected activeTrajectory.)
-            expect(selectedIds[0]).toBe('conv-main-root-b');
-            expect(metaCascadeIds.length).toBeGreaterThanOrEqual(2);
-            expect(metaCascadeIds.every(id => id === 'conv-main-root-b')).toBe(true);
-            expect(stepCascadeIds.length).toBeGreaterThanOrEqual(2);
-            expect(stepCascadeIds.every(id => id === 'conv-main-root-b')).toBe(true);
+            // All breakdown reads follow the main trajectory in the second workspace.
+            expect(selectedIds[0]).toBe(mainInRootB.cascadeId);
+            for (const [, id] of [...meta.mock.calls, ...steps.mock.calls]) {
+                expect(id).toBe(mainInRootB.cascadeId);
+            }
             // All-NaN quota pool NEVER emitted a false low-quota warning!
             expect(warnSpy).not.toHaveBeenCalled();
 
@@ -772,13 +752,52 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
         }
     });
 
+    it('imports pricing only after the IDE commit and keeps the last price on write failure', async () => {
+        const file = path.join(makeTmpDir('acm-price-import-'), 'state.json');
+        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = file;
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
+        activate(makeFakeContext().context);
+        const pricing = (input: number) => ({ 'gemini-3.1-pro': { input, output: 10, cacheRead: 0.25 } });
+        const expected = { 'gemini-3.1-pro': { input: 2.5, output: 10, cacheRead: 0.25, cacheWrite: 0, thinking: 10 } };
+        const load = (input: number) => importIdeSettingsBackup(JSON.stringify({
+            schemaVersion: 1, settings: {}, customPricing: pricing(input),
+        }));
+        const exported = () => JSON.parse(exportIdeSettingsBackup().content).customPricing;
+        const flush = DurableState.prototype.flush;
+        const release = Promise.withResolvers<void>();
+        const commit = vi.spyOn(DurableState.prototype, 'flush').mockImplementationOnce(async function (this: DurableState) {
+            await release.promise;
+            return flush.call(this);
+        });
+        const rewrite = vi.spyOn(PricingStore.prototype, 'setAll');
+        const pending = load(2.5);
+        expect(commit).toHaveBeenCalledOnce();
+        expect(exported()).toBeUndefined();
+        release.resolve();
+        await expect(pending).resolves.toMatchObject({ ok: true, customPricingImported: true });
+        expect(exported()).toEqual(expected);
+        expect(rewrite).not.toHaveBeenCalled();
+
+        commit.mockResolvedValueOnce({
+            committed: false, status: 'failed', revision: 1, pendingRevision: 2,
+            errorCode: 'EROFS', error: 'read-only fixture', retryScheduled: false,
+        });
+        await expect(load(7)).resolves.toMatchObject({ ok: false, error: 'read-only fixture' });
+        expect(exported()).toEqual(expected);
+        commit.mockRestore();
+        await deactivate();
+        const disk = createFastDurableState(file);
+        try {
+            expect(disk.globalBucket().get('customModelPricing', {})).toEqual(expected);
+        } finally { disk.dispose(); }
+    });
+
     it('consumes real DurableState commit receipts (W1A-FIX-3) and NEVER emits configSaved/pricingSaved when disk flush fails', async () => {
         const tmp = makeTmpDir('acm-receipt-');
         const stateFile = path.join(tmp, 'state.json');
         process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = stateFile;
 
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
-        (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         const { context } = makeFakeContext('1.18.0');
         activate(context);
         expect(await updateSharedAppSetting('displayCurrency', 'CAD')).toMatchObject({ok:true,committed:true});
@@ -900,7 +919,6 @@ describe('Wave 1B IDE Wiring: minFraction null, fullStatus.ok, cache gating, mul
 
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(makeMockLS());
         vi.spyOn(rpc, 'rpcCall').mockResolvedValue({});
-        (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue({
             ok: true,
             configs: [],
@@ -1243,7 +1261,6 @@ describe('Wave 1B Sentinel Identity Privacy Redaction: ZERO plaintext leak acros
         };
 
         const discoverSpy = vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
-        (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         const { context } = makeFakeContext('1.18.0');
         activate(context);
         await vi.waitFor(() => expect(discoverSpy).toHaveBeenCalledTimes(1), { timeout: 10_000 });
@@ -1754,10 +1771,6 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
 
         const streamLs = makeMockLS({ pid: process.pid, port, csrfToken: 'expired-stream-csrf' });
 
-        // Static zero-subprocess invariant on poll-coordinator.ts (never imports child_process / execFile / spawn!)
-        const pollCoordinatorSrc = fs.readFileSync(path.resolve(__dirname, '../src/core/poll-coordinator.ts'), 'utf8');
-        expect(pollCoordinatorSrc).not.toMatch(/child_process|execFileSync|execFile|spawn/);
-
         try {
             registerPollBackend(ls, tmp);
             expect(hasPollBackend(ls)).toBe(true);
@@ -1855,7 +1868,6 @@ describe('Wave 2A ToS Poll Coordinator & IDE Backend Registration (TOS-F01, TOS-
         vi.spyOn(legacyMigrationModule, 'extractLegacyDataAsync').mockResolvedValue({
             status: 'not_found',
         });
-        (vscode.workspace as unknown as Record<string, unknown>).onDidChangeWorkspaceFolders = () => ({ dispose: () => {} });
         vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(ls);
         vi.spyOn(trackerModule, 'fetchFullUserStatus').mockResolvedValue({
             ok: true,

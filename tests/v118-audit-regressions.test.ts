@@ -223,8 +223,7 @@ describe('v1.18.0 Wave 1 Core Bridge, Theme, IDE IPC, Onboarding & Audit Regress
                 snapshot: { tabs: { overview: '<p>hello</p>' }, time: '12:00' },
             }),
         });
-        await p1;
-        await new Promise(r => setTimeout(r, 10));
+        await p1; // The queued poll starts in the first request's finally handler.
         expect(receivedUpdates.length).toBeGreaterThanOrEqual(1);
         expect(fetchCalls).toHaveLength(1); // Queued forceFull poll fired on settle!
         fetchCalls.shift()!.resolve({ ok: true, status: 304, headers: { get: () => '"h1"' } });

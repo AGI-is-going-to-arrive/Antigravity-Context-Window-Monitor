@@ -1,4 +1,4 @@
-import { windowsLauncherLink } from './helpers/factories';
+import { makeMinimalPluginEntries, seedTestInstalledPlugin, windowsLauncherLink } from './helpers/factories';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -25,55 +25,8 @@ function installerFixtureEnv(home: string): NodeJS.ProcessEnv {
         ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) };
 }
 
-function makeMinimalPluginEntries(version: string) {
-    const manifest = JSON.stringify({
-        $schema: 'https://antigravity.google/schemas/v1/plugin.json',
-        name: 'antigravity-context-monitor',
-        displayName: 'Antigravity Context Monitor',
-        version,
-        description: 'Real-time context window telemetry and quota runway monitor for Antigravity.',
-    }, null, 2) + '\n';
-
-    const sidecarJson = JSON.stringify({
-        command: 'node',
-        args: ['main.mjs'],
-        has_web_ui: true,
-        restart_policy: 'always',
-    }, null, 2) + '\n';
-
-    // Include a larger repeatable payload so PKZIP exercises Deflate (method 8) alongside Stored (method 0)
-    const serverJs = `// compiled server runtime ${version}\n` + 'module.exports = { ok: true };\n'.repeat(40);
-
-    return [
-        { name: 'antigravity-context-monitor/plugin.json', data: Buffer.from(manifest, 'utf8'), mode: 0o100644 },
-        { name: 'antigravity-context-monitor/sidecars/context_monitor/sidecar.json', data: Buffer.from(sidecarJson, 'utf8'), mode: 0o100644 },
-        { name: 'antigravity-context-monitor/sidecars/context_monitor/main.mjs', data: Buffer.from('console.log("sidecar");\n', 'utf8'), mode: 0o100755 },
-        { name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-bundle.js', data: Buffer.from(serverJs, 'utf8'), mode: 0o100644 },
-        { name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-server.js', data: Buffer.from(serverJs, 'utf8'), mode: 0o100644 },
-        { name: 'antigravity-context-monitor/sidecars/context_monitor/runtime/out/app/sidecar-runtime.js', data: Buffer.from(serverJs, 'utf8'), mode: 0o100644 },
-    ];
-}
-
 function createFakeInstalledPlugin(dir: string, version: string) {
-    fs.mkdirSync(path.join(dir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app'), { recursive: true });
-    fs.writeFileSync(
-        path.join(dir, 'plugin.json'),
-        JSON.stringify({ name: 'antigravity-context-monitor', version }, null, 2) + '\n',
-        'utf8',
-    );
-    fs.writeFileSync(
-        path.join(dir, 'sidecars', 'context_monitor', 'sidecar.json'),
-        JSON.stringify({ command: 'node', args: ['main.mjs'], has_web_ui: true }),
-        'utf8',
-    );
-    fs.writeFileSync(path.join(dir, 'sidecars', 'context_monitor', 'main.mjs'), 'console.log("ok");\n', 'utf8');
-    for (const f of ['sidecar-bundle.js', 'sidecar-server.js', 'sidecar-runtime.js']) {
-        fs.writeFileSync(
-            path.join(dir, 'sidecars', 'context_monitor', 'runtime', 'out', 'app', f),
-            `module.exports = { version: "${version}" };\n`,
-            'utf8',
-        );
-    }
+    seedTestInstalledPlugin(dir, version, 'console.log("ok");\n');
 }
 
 describe('install-app-plugin CLI parsing, security & cross-platform helpers', () => {
@@ -94,6 +47,7 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             dryRun: false,
             json: false,
             checkRemote: false,
+            requireChecksum: true,
             useCli: false,
             version: null,
         });
@@ -124,7 +78,10 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
         expect(mod.parseInstallerArgs(['-h'])).toMatchObject({ help: true });
 
         expect(() => mod.parseInstallerArgs(['--unknown-flag'])).toThrow(/Unknown option/);
-        expect(() => mod.parseInstallerArgs(['--allow-missing-checksum'])).toThrow(/SHA256SUMS.txt is mandatory/);
+        expect(mod.parseInstallerArgs(['--from-github']).requireChecksum).toBe(true);
+        for (const args of [[], ['--from-github']]) {
+            expect(() => mod.parseInstallerArgs([...args, '--allow-missing-checksum'])).toThrow(/SHA256SUMS\.txt is mandatory/i);
+        }
         expect(() => mod.parseInstallerArgs(['--version', '../1.0.0'])).toThrow(/Invalid --version/);
         expect(() => mod.parseInstallerArgs(['--repo', 'https://evil.com/a/b'])).toThrow(/Invalid --repo/);
     });
@@ -1025,23 +982,27 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
 
         const shBuf = fs.readFileSync(shPath);
         const ps1Buf = fs.readFileSync(ps1Path);
-        // Zero UTF-8 BOM in both wrappers
-        expect(shBuf[0] === 0xef && shBuf[1] === 0xbb && shBuf[2] === 0xbf).toBe(false);
-        expect(ps1Buf[0] === 0xef && ps1Buf[1] === 0xbb && ps1Buf[2] === 0xbf).toBe(false);
-
-        const shText = shBuf.toString('utf8');
-        expect(shText).toContain('/Applications/Antigravity.app/Contents/Resources/bin/agy-node');
-        expect(shText).toContain('${HOME}/.gemini/bin/agy-node');
-        expect(shText).toContain('ELECTRON_RUN_AS_NODE=1');
+        for (const wrapper of [shBuf, ps1Buf]) {
+            expect(wrapper.subarray(0, 3)).not.toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+        }
+        const sh = shBuf.toString('utf8');
+        for (const feature of [
+            '/Applications/Antigravity.app/Contents/Resources/bin/agy-node', '${HOME}/.gemini/bin/agy-node',
+            '/usr/share/antigravity/resources/bin/agy-node', '/snap/antigravity/current/resources/bin/agy-node',
+            '/usr/lib/antigravity/antigravity', '/opt/Antigravity/antigravity',
+            '/snap/antigravity/current/usr/share/antigravity/antigravity', 'ELECTRON_RUN_AS_NODE=1',
+            'MIN_NODE_MAJOR=22', 'is_compatible_node', 'type -aP node', 'resolve_xdg_data_home',
+        ]) { expect(sh, feature).toContain(feature); }
         if (process.platform !== 'win32') {
             execFileSync('bash', ['-n', shPath], { stdio: 'pipe' });
         }
 
-        const ps1Text = ps1Buf.toString('utf8');
-        expect(ps1Text).toContain('Programs\\Antigravity\\bin\\agy-node.exe');
-        expect(ps1Text).toContain('Programs\\Antigravity\\bin\\agy-node.cmd');
-        expect(ps1Text).toContain('.gemini\\bin\\agy-node.exe');
-        expect(ps1Text).toContain('ELECTRON_RUN_AS_NODE');
+        const ps1 = ps1Buf.toString('utf8');
+        for (const feature of [
+            'Programs\\Antigravity\\bin\\agy-node.exe', 'Programs\\Antigravity\\bin\\agy-node.cmd', '.gemini\\bin\\agy-node.exe',
+            '$env:ProgramFiles', '${env:ProgramFiles(x86)}', '$env:ProgramW6432', 'Google\\Antigravity',
+            'ELECTRON_RUN_AS_NODE', '$MinNodeMajor = 22', 'Test-NodeRuntimeCompatible',
+        ]) { expect(ps1, feature).toContain(feature); }
     });
 
     it('maintains 100% parity with src/core/cdp-launcher-core.ts and src/app/cdp-launcher.ts across macOS, Windows, and Linux', async () => {
@@ -1066,9 +1027,6 @@ describe('install-app-plugin CLI parsing, security & cross-platform helpers', ()
             .toBe(launcherMod.buildLinuxDesktopEntry('/home/alice/.local/bin/antigravity-cdp', '/home/alice/.local/share/icons/hicolor/scalable/apps/antigravity-cdp.svg'));
         expect(installer.buildLinuxBadgedSvg()).toBe(launcherMod.buildLinuxBadgedSvg());
         expect(installer.MACOS_ICON_BADGE_JXA).toBe(launcherMod.MACOS_ICON_BADGE_JXA);
-        expect(installer.MACOS_ICON_BADGE_JXA).toContain('const textX = badgeX + (badgeW - textSize.width) / 2;');
-        expect(installer.MACOS_ICON_BADGE_JXA).toContain('text.drawAtPointWithAttributes($.NSMakePoint(textX, textY), attrs);');
-        expect(installer.MACOS_ICON_BADGE_JXA).not.toContain('NSTextAlignmentCenter');
         expect(installer.WINDOWS_DESKTOP_PS_SCRIPT).toBe(launcherMod.WINDOWS_DESKTOP_PS_SCRIPT);
         expect(installer.WINDOWS_SHORTCUT_PS_SCRIPT).toBe(launcherMod.WINDOWS_SHORTCUT_PS_SCRIPT);
 

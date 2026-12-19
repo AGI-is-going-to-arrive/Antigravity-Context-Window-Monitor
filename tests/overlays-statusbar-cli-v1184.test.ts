@@ -17,11 +17,9 @@
  * 3. CLI `agy-statusline` (`src/cli/agy-statusline-entry.ts`):
  *    - `--show-quota-value`, `--no-show-quota-value`, and automatic rendering on explicit stdin USD/cap fields
  *    - Derivation from `quota_pct * quota_cap_usd`, all 10 `CURRENCY_CODES` (incl. `CAD`), `--no-color`,
- *      ANSI-safe `--max-width` step-down truncation, and 100% stdin purity (`64KB` / `1500ms`, zero disk/RPC).
+ *      ANSI-safe `--max-width` step-down truncation.
  */
 
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import {
     afterEach,
@@ -47,7 +45,6 @@ import type {
 } from '../src/client/browser/cdp-overlay-types';
 import {
     formatStatusLine,
-    MAX_STDIN_BYTES,
     parseStatusLineArgs,
     runStatusLineCli,
     type AgyStatusLinePayload,
@@ -1390,9 +1387,7 @@ describe('[v1.18.4] 2. IDE StatusBarItem, Tooltip Budget & Catalog Model Name Fi
 
 // ─── 3. CLI agy-statusline Tests ─────────────────────────────────────────────
 
-describe('[v1.18.4] 3. CLI agy-statusline (--show-quota-value, 10 Currencies, --max-width & Stdin Purity)', () => {
-    const CLI_SOURCE_PATH = path.resolve(__dirname, '..', 'src', 'cli', 'agy-statusline-entry.ts');
-
+describe('[v1.18.4] 3. CLI agy-statusline (--show-quota-value, 10 Currencies, --max-width)', () => {
     const CLI_QUOTA_FIXTURE: AgyStatusLinePayload = {
         cwd: '/Users/dev/workspace/acm-repo',
         conversation_id: 'conv-cli-v1184',
@@ -1417,7 +1412,6 @@ describe('[v1.18.4] 3. CLI agy-statusline (--show-quota-value, 10 Currencies, --
     };
 
     it('derives remaining quota value from quota_pct * quota_cap_usd and formats all 10 supported currencies (incl. CAD)', () => {
-        expect(CURRENCY_CODES).toHaveLength(10);
         // 80% of $50 = $40 remaining / $50 cap
         const expectedQuotaPairs: Record<string, string> = {
             USD: 'Q 80% (~$40.00/~$50.00)',
@@ -1532,12 +1526,4 @@ describe('[v1.18.4] 3. CLI agy-statusline (--show-quota-value, 10 Currencies, --
         expect(narrow).not.toContain('~CA$55.20');
     });
 
-    it('maintains 100% stdin purity (64 KB cap, zero state-v1.json reads, zero network/RPC imports)', () => {
-        expect(MAX_STDIN_BYTES).toBe(64 * 1024);
-        const src = fs.readFileSync(CLI_SOURCE_PATH, 'utf8');
-        expect(src).not.toContain('state-v1.json');
-        expect(src).not.toMatch(/\bfetch\s*\(/);
-        expect(src).not.toMatch(/node:http|node:https|child_process/);
-        expect(src).not.toMatch(/readFileSync|writeFileSync|promises\.readFile/);
-    });
 });

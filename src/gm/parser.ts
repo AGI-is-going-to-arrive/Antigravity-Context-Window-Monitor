@@ -732,7 +732,7 @@ function findActiveRouteForCall(
 ): TrajectoryOrchestratorRoute | null {
     if (routes.length === 0) { return null; }
     const step = call.stepIndices.length > 0
-        ? Math.min(...call.stepIndices)
+        ? call.stepIndices.reduce((first, index) => Math.min(first, index), Infinity)
         : (call.startStepIndex >= 0 ? call.startStepIndex : -1);
     if (step < 0) { return null; }
     let active: TrajectoryOrchestratorRoute | null = null;

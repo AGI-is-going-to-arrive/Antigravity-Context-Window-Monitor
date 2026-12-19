@@ -82,7 +82,11 @@ function fixture(lang: 'en' | 'zh', store: DailyStore) {
                 button.click();
             }
             $('[data-action=calendarFilterSource][data-cal-source=all]').click();
+            update({ accountPopoverHasReady: true });
             update(frames.noDays);
+            check($('.acct-popover-dot'), 'calendar delta cleared account readiness');
+            update({ accountPopoverHasReady: false });
+            check(!$('.acct-popover-dot'), 'stale account readiness');
             $('[data-cal-export=json]').click();
             update(frames.year);
             $('[data-cal-export=csv]').click();
@@ -188,6 +192,17 @@ function fixture(lang: 'en' | 'zh', store: DailyStore) {
             await settle();
             check(!$('#reqDrawerFeedback textarea'), 'stale single row');
             check(document.documentElement.scrollWidth <= innerWidth, 'overflow');
+            $('#tabBtn-settings').click();
+            const section = $('#settingsGroupTelemetry');
+            const toggle = () => new Promise(resolve => {
+                section.addEventListener('toggle', resolve, { once: true });
+                section.querySelector('summary').click();
+            });
+            await toggle();
+            check(state.detailsOpen[section.id] === section.open, 'missing native toggle');
+            window.__ACM_WEBVIEW_CLIENT__.unmount();
+            await toggle();
+            check(state.detailsOpen[section.id] !== section.open, 'disposed client still saved toggles');
             parent.document.body.textContent = JSON.stringify({ errors, commands: sent.filter(m => m.command.startsWith('calendarExport')) });
         })().catch(e => parent.document.body.textContent = 'failed-' + e.message);
         </script>`,

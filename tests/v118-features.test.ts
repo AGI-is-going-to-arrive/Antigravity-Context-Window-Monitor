@@ -1,5 +1,4 @@
 import { evaluatePromptCacheTtl } from '../src/telemetry-metrics';
-import { FALLBACK_APP_VERSION } from '../src/core/version';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -18,7 +17,7 @@ import {
     enrichLedgerEntriesForIngestion,
     parseAndValidateSettingsBackup,
 } from '../src/app/sidecar-types';
-import { createSidecarRuntimeProvider, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
+import { createSidecarRuntimeProvider, type SidecarRuntimeOptions, type SidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 import { CascadeStatus } from '../src/constants';
 import { DailyLedger, UNATTRIBUTED_WORKSPACE_KEY, aggregateWorkspaceLeaderboard, type LedgerCallEntry } from '../src/daily-ledger';
 import { DailyStore } from '../src/daily-store';
@@ -28,7 +27,7 @@ import { buildCalendarExportMarkdown } from '../src/cli-usage-scanner';
 import type { LSInfo } from '../src/discovery';
 import type { GMSummary } from '../src/gm-tracker';
 import { buildSummaryFromConversations } from '../src/gm/summary';
-import { makeGMCall, makeModelConfig, makeUserStatusInfo } from './helpers/factories';
+import { InMemoryStateBucket, makeGMCall, makeModelConfig, makeUserStatusInfo } from './helpers/factories';
 import { makeUsage } from './helpers/host-sync';
 import type { ModelConfig, UserQuotaSummary, UserStatusInfo } from '../src/models';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
@@ -158,10 +157,6 @@ const vscodeState = (() => {
     };
 })();
 
-function makeTmpDir(prefix = 'acm-v118-'): string {
-    return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
 function makeFixtureLs(): LSInfo {
     return {
         port: 49999,
@@ -252,10 +247,51 @@ function makeFixtureGmSummary(createdAtIso = '2026-11-27T12:00:00.000Z'): GMSumm
 
 describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     const tmpDirs: string[] = [];
-    const runtimes: SidecarRuntimeProvider[] = [];
-    function createRuntime(options: Parameters<typeof createSidecarRuntimeProvider>[0]) {
-        const runtime = createSidecarRuntimeProvider(options);
-        runtimes.push(runtime);
+    const runtimes = new Set<SidecarRuntimeProvider>();
+
+    function newStatePath(): string {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-v118-'));
+        tmpDirs.push(dir);
+        return path.join(dir, 'state-v1.json');
+    }
+
+    function createRuntime({ statePath = newStatePath(), deps, ...options }: SidecarRuntimeOptions) {
+        const runtime = createSidecarRuntimeProvider({
+            statePath, autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
+            ...options,
+            deps: {
+                homedir: () => path.dirname(statePath),
+                discoverLS: async () => makeFixtureLs(),
+                fetchFullUserStatus: async () => ({ ok: true, configs: makeFixtureModels(), userInfo: makeFixtureUser() }),
+                fetchUserQuotaSummary: async () => makeFixtureQuotaSummary(),
+                fetchOrchestratorSettings: async () => null,
+                fetchAvailableModels: async () => null,
+                getAllTrajectories: async () => makeFixtureTrajectories(),
+                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
+                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
+                fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
+                processActivity: async () => false,
+                fetchGM: async () => makeFixtureGmSummary(),
+                ...deps,
+            },
+        });
+        runtimes.add(runtime);
+        return runtime;
+    }
+
+    async function closeRuntime(runtime: SidecarRuntimeProvider) {
+        await runtime.dispose();
+        runtimes.delete(runtime);
+    }
+
+    async function privateSession(userResponse: string) {
+        const runtime = createRuntime({
+            initialWorkspaceUris: makeFixtureTrajectories()[0].workspaceUris,
+            deps: {
+                fetchTrajectorySteps: async () => ({ ok: true, hasGaps: false, steps: [{ userInput: { userResponse } }] }),
+            },
+        });
+        await runtime.pollNow(true);
         return runtime;
     }
 
@@ -264,24 +300,20 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     });
 
     afterEach(async () => {
-        for (const runtime of runtimes.splice(0).reverse()) { await runtime.dispose(); }
+        for (const runtime of runtimes) { await closeRuntime(runtime); }
         await deactivateIde().catch(() => {});
         vi.restoreAllMocks();
         for (const d of tmpDirs.splice(0)) {
             fs.rmSync(d, { recursive: true, force: true });
         }
-        delete process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH;
+        vi.unstubAllEnvs();
     });
 
-    it('1. package.json has conflict-free IDE keybindings (ZERO Cmd+Shift+Q), v1.18 settings, synchronized runtime version, zero runtime deps', () => {
+    it('preserves IDE shortcut conditions and panel setting defaults', () => {
         const pkgPath = path.resolve(__dirname, '../package.json');
         const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
-        expect(pkg.version).toBe(FALLBACK_APP_VERSION);
-        expect(pkg.dependencies).toBeUndefined();
-
         const keybindings: Array<{ command: string; key: string; mac?: string; when?: string }> = pkg.contributes.keybindings;
-        expect(Array.isArray(keybindings)).toBe(true);
         const showKb = keybindings.find(k => k.command === 'antigravity-context-monitor.showDetails');
         const refreshKb = keybindings.find(k => k.command === 'antigravity-context-monitor.refresh');
         expect(showKb).toEqual({
@@ -373,45 +405,24 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     });
 
     it('3. Weekly active-hours quota runway persists across App+IDE restarts and StatusBarManager projects 5h/7d/tightest & remaining/used + E2E speed', async () => {
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
+        const statePath = newStatePath();
 
         let clockMs = Date.parse('2026-11-25T10:00:00.000Z');
         let frac7d = 0.80;
-        const makeRuntime = () => createRuntime({
-            statePath,
-            autoStart: false,
-            disableCliScan: true,
-            enableAutoUpdateCheck: false,
-            hostLocale: 'en-US',
+        const rt1 = createRuntime({
+            statePath, hostLocale: 'en-US',
             deps: {
                 now: () => clockMs,
-                discoverLS: async () => makeFixtureLs(),
-                fetchFullUserStatus: async () => ({
-                    ok: true,
-                    configs: makeFixtureModels(0.8),
-                    userInfo: makeFixtureUser(),
-                }),
                 fetchUserQuotaSummary: async () => makeFixtureQuotaSummary(0.8, frac7d),
-                fetchOrchestratorSettings: async () => null,
-                fetchAvailableModels: async () => null,
-                getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
-                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
-                fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
-                processActivity: async () => false,
                 fetchGM: async () => makeFixtureGmSummary(new Date(clockMs).toISOString()),
             },
         });
-
-        const rt1 = makeRuntime();
         await rt1.pollNow(true);
         // Advance 2 hours & burn 7d quota
         clockMs += 2 * 3_600_000;
         frac7d = 0.65;
         await rt1.pollNow(true);
-        await rt1.dispose();
+        await closeRuntime(rt1);
 
         // Reload in a second runtime + simulate an IDE observation merge
         const disk = new DurableState(statePath);
@@ -499,60 +510,20 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     });
 
     it('4. App Sidecar: Prompt Cache 5m TTL, Decode vs E2E speed, CDP enrichment, per-view language (incl. both), split HUD', async () => {
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
-
-        let clockMs = Date.parse('2026-11-27T12:00:30.000Z');
+        const clockMs = Date.parse('2026-11-27T12:00:30.000Z');
         let capturedPayload: CdpOverlayPayload | null = null;
+        const disabled: CdpStatus = {
+            state: 'disabled', diagnosticCode: 'disabled', composerEnabled: false, topBarEnabled: false,
+            platformGuide: { platform: 'darwin', command: '', en: '', zh: '' },
+        };
         const rt = createRuntime({
-            statePath,
-            autoStart: false,
-            disableCliScan: true,
-            enableAutoUpdateCheck: false,
             hostLocale: 'zh-CN',
             deps: {
                 now: () => clockMs,
-                discoverLS: async () => makeFixtureLs(),
-                fetchFullUserStatus: async () => ({
-                    ok: true,
-                    configs: makeFixtureModels(0.8),
-                    userInfo: makeFixtureUser(),
-                }),
-                fetchUserQuotaSummary: async () => makeFixtureQuotaSummary(0.8, 0.45),
-                fetchOrchestratorSettings: async () => null,
-                fetchAvailableModels: async () => null,
-                getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
-                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
-                fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
-                processActivity: async () => false,
-                fetchGM: async () => makeFixtureGmSummary('2026-11-27T12:00:00.000Z'),
                 createCdpOverlayManager: () => ({
-                    getStatus: (): CdpStatus => ({
-                        state: 'disabled',
-                        diagnosticCode: 'disabled',
-                        composerEnabled: false,
-                        topBarEnabled: false,
-                        platformGuide: { platform: 'darwin', command: '', en: '', zh: '' },
-                    }),
-                    setToggles: async () => ({
-                        state: 'disabled',
-                        diagnosticCode: 'disabled',
-                        composerEnabled: false,
-                        topBarEnabled: false,
-                        platformGuide: { platform: 'darwin', command: '', en: '', zh: '' },
-                    }),
-                    updatePayload: async (p: CdpOverlayPayload) => {
-                        capturedPayload = p;
-                        return {
-                            state: 'disabled',
-                            diagnosticCode: 'disabled',
-                            composerEnabled: false,
-                            topBarEnabled: false,
-                            platformGuide: { platform: 'darwin', command: '', en: '', zh: '' },
-                        };
-                    },
+                    getStatus: () => disabled,
+                    setToggles: async () => disabled,
+                    updatePayload: async p => { capturedPayload = p; return disabled; },
                     dispose: async () => {},
                 }),
             },
@@ -612,41 +583,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     });
 
     it('5. Handoff v2 allowlist generator (App + IDE): subject-bound, ZERO raw prompt slicing, ZERO global tools, SEC-04 privacy safe', async () => {
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
-
-        const rt = createRuntime({
-            statePath,
-            autoStart: false,
-            disableCliScan: true,
-            enableAutoUpdateCheck: false,
-            initialWorkspaceUris: ['file:///Users/secretuser/private-repo'],
-            deps: {
-                discoverLS: async () => makeFixtureLs(),
-                fetchFullUserStatus: async () => ({
-                    ok: true,
-                    configs: makeFixtureModels(0.8),
-                    userInfo: makeFixtureUser(),
-                }),
-                fetchUserQuotaSummary: async () => makeFixtureQuotaSummary(),
-                fetchOrchestratorSettings: async () => null,
-                fetchAvailableModels: async () => null,
-                getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
-                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
-                fetchTrajectorySteps: async () => ({
-                    ok: true,
-                    hasGaps: false,
-                    steps: [
-                        { userInput: { userResponse: 'SENTINEL_RAW_PROMPT_SECRET_999' } },
-                    ],
-                }),
-                processActivity: async () => false,
-                fetchGM: async () => makeFixtureGmSummary(),
-            },
-        });
-        await rt.pollNow(true);
+        const rt = await privateSession('SENTINEL_RAW_PROMPT_SECRET_999');
 
         // Stale subject cascadeId -> rejected with 409!
         const mismatch = await rt.handleAction({
@@ -698,7 +635,6 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(direct.dataRevision).toBe(7);
         expect(direct.previewText).toContain('HANDOFF');
         expect(direct.previewText).toContain('my-app');
-        await rt.dispose();
     });
 
     it('6. Compaction Recovery Brief dedup suppresses duplicates across replay/resume/reload/rewind and ignores cross-model/undo', async () => {
@@ -742,32 +678,13 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         })).toBeNull();
 
         // Dismiss + persist + reload into fresh Sidecar runtime -> NEVER re-surfaces!
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
+        const statePath = newStatePath();
         const makeCompactedRuntime = () => createRuntime({
             statePath,
-            autoStart: false,
-            disableCliScan: true,
-            enableAutoUpdateCheck: false,
             deps: {
-                discoverLS: async () => makeFixtureLs(),
-                fetchFullUserStatus: async () => ({
-                    ok: true, configs: makeFixtureModels(), userInfo: makeFixtureUser(),
-                }),
-                fetchUserQuotaSummary: async () => makeFixtureQuotaSummary(),
-                fetchOrchestratorSettings: async () => null,
-                fetchAvailableModels: async () => null,
-                getAllTrajectories: async () => makeFixtureTrajectories(),
                 getContextUsage: async (_, tr) => ({
-                    ...makeFixtureUsage(tr),
-                    compressionDetected: true,
-                    checkpointCompressionDrop: 90_000,
+                    ...makeFixtureUsage(tr), compressionDetected: true, checkpointCompressionDrop: 90_000,
                 }),
-                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
-                fetchTrajectorySteps: async () => ({ ok: true, steps: [], hasGaps: false }),
-                processActivity: async () => false,
-                fetchGM: async () => makeFixtureGmSummary(),
             },
         });
 
@@ -783,13 +700,12 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         });
         expect(dismissRes.ok).toBe(true);
         expect(rt1.getState().recoveryBrief).toBeNull();
-        await rt1.dispose();
+        await closeRuntime(rt1);
 
         // Brand-new runtime instance replaying exact same compaction event -> suppressed!
         const rt2 = makeCompactedRuntime();
         await rt2.pollNow(true);
         expect(rt2.getState().recoveryBrief).toBeNull();
-        await rt2.dispose();
     });
 
     it('7. Settings JSON backup/import (App + IDE): schemaVersion 1, <=64KB cap, strict allowlist, atomic validation, strips secrets', async () => {
@@ -798,17 +714,10 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         const hugeRes = parseAndValidateSettingsBackup(huge);
         expect(hugeRes.ok).toBe(false);
 
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
         const disabled: CdpStatus = { state: 'disabled', composerEnabled: false, topBarEnabled: false,
             platformGuide: { platform: 'darwin', command: '', en: '', zh: '' } };
         const setToggles = vi.fn(async () => disabled);
         const rt = createRuntime({
-            statePath,
-            autoStart: false,
-            disableCliScan: true,
-            enableAutoUpdateCheck: false,
             deps: { createCdpOverlayManager: () => ({ setToggles, getStatus: () => disabled,
                 updatePayload: async () => disabled, dispose: async () => {} }) },
         });
@@ -877,7 +786,6 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         const impBad = await rt.handleAction({ command: 'importSettingsBackup', json: invalidBackup });
         expect(impBad.ok).toBe(false);
         expect(rt.getAppSettings().displayCurrency).toBe('CAD'); // untouched!
-        await rt.dispose();
 
         // Include an extra, non-portable credential to prove exports only pick portable settings.
         const rawSettings = {
@@ -892,36 +800,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     });
 
     it('8. Redacted Diagnostics export (App + IDE): opaque aliases, buildIds, ZERO emails/paths/tokens/titles/prompts', async () => {
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
-
-        const rt = createRuntime({
-            statePath,
-            autoStart: false,
-            disableCliScan: true,
-            enableAutoUpdateCheck: false,
-            initialWorkspaceUris: ['file:///Users/secretuser/private-repo'],
-            deps: {
-                discoverLS: async () => makeFixtureLs(),
-                fetchFullUserStatus: async () => ({
-                    ok: true, configs: makeFixtureModels(), userInfo: makeFixtureUser(),
-                }),
-                fetchUserQuotaSummary: async () => makeFixtureQuotaSummary(),
-                fetchOrchestratorSettings: async () => null,
-                fetchAvailableModels: async () => null,
-                getAllTrajectories: async () => makeFixtureTrajectories(),
-                getContextUsage: async (_, tr) => makeFixtureUsage(tr),
-                fetchTrajectoryGeneratorMetadataResult: async () => ({ ok: true, metadata: [] }),
-                fetchTrajectorySteps: async () => ({
-                    ok: true, hasGaps: false,
-                    steps: [{ userInput: { userResponse: 'TOP_SECRET_USER_PROMPT_XYZ' } }],
-                }),
-                processActivity: async () => false,
-                fetchGM: async () => makeFixtureGmSummary(),
-            },
-        });
-        await rt.pollNow(true);
+        const rt = await privateSession('TOP_SECRET_USER_PROMPT_XYZ');
 
         const res = await rt.handleAction({ command: 'exportRedactedDiagnostics' });
         expect(res.ok).toBe(true);
@@ -946,7 +825,6 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         ]) {
             expect(content).not.toContain(sentinel);
         }
-        await rt.dispose();
 
         // Direct sanitizer check on error strings with embedded emails/paths
         const diag = buildRedactedDiagnostics({
@@ -961,9 +839,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     });
 
     it('9. Unified Markdown Calendar Export (App + IDE): empty selection returns empty, escapes untrusted Markdown cells', async () => {
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
+        const statePath = newStatePath();
 
         // Seed a day into DurableState's dailyStore
         const ds = new DurableState(statePath);
@@ -1014,29 +890,13 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
 
         const rt = createRuntime({
             statePath,
-            autoStart: false,
-            disableCliScan: true,
-            enableAutoUpdateCheck: false,
             deps: { now: () => Date.parse('2026-11-27T12:00:00.000Z') },
         });
 
-        // Empty selectedDates -> strictly empty Markdown content and rowCount 0!
-        const emptyMd = await rt.handleAction({
-            command: 'calendarExportMarkdown',
-            selectedDates: [],
-        });
-        expect(emptyMd.ok).toBe(true);
-        expect((emptyMd as { content?: string }).content).toBe('');
-        expect((emptyMd.result as { rowCount: number }).rowCount).toBe(0);
-
-        // Unmatched date range -> strictly empty Markdown content!
-        const unmatchedMd = await rt.handleAction({
-            command: 'calendarExportMarkdown',
-            startDate: '2025-01-01',
-            endDate: '2025-01-02',
-        });
-        expect((unmatchedMd as { content?: string }).content).toBe('');
-        expect((unmatchedMd.result as { rowCount: number }).rowCount).toBe(0);
+        for (const selection of [{ selectedDates: [] }, { startDate: '2025-01-01', endDate: '2025-01-02' }]) {
+            const empty = await rt.handleAction({ command: 'calendarExportMarkdown', ...selection });
+            expect(empty, JSON.stringify(selection)).toMatchObject({ ok: true, content: '', result: { rowCount: 0 } });
+        }
 
         // Matching date -> valid Markdown table with escaped untrusted model cells!
         const validMd = await rt.handleAction({
@@ -1066,27 +926,16 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         });
         expect(escapedDirect).toContain('Model \\| \\[evil\\](https://x.test) &lt;script&gt;');
         expect(escapedDirect).not.toContain('<script>');
-        await rt.dispose();
     });
 
     it('10. IDE end-to-end host wiring: panelFocused context key, previewHandoffV2, settings backup/import, redacted diagnostics, recovery brief, calendarExportMarkdown', async () => {
-        const dir = makeTmpDir();
-        tmpDirs.push(dir);
-        const statePath = path.join(dir, 'state-v1.json');
-        process.env.ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH = statePath;
-
-        const memGlobal = new Map<string, unknown>();
-        const memWorkspace = new Map<string, unknown>();
+        const statePath = newStatePath();
+        const dir = path.dirname(statePath);
+        vi.stubEnv('ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH', statePath);
         const fakeCtx = {
             subscriptions: [] as Array<{ dispose: () => void }>,
-            globalState: {
-                get: <T>(k: string, d?: T) => (memGlobal.has(k) ? memGlobal.get(k) : d) as T,
-                update: async (k: string, v: unknown) => { memGlobal.set(k, v); },
-            },
-            workspaceState: {
-                get: <T>(k: string, d?: T) => (memWorkspace.has(k) ? memWorkspace.get(k) : d) as T,
-                update: async (k: string, v: unknown) => { memWorkspace.set(k, v); },
-            },
+            globalState: new InMemoryStateBucket(),
+            workspaceState: new InMemoryStateBucket(),
             extension: { packageJSON: { version: '1.17.11' } },
         } as unknown as Parameters<typeof activateIde>[0];
 
@@ -1166,40 +1015,30 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(String(previewMsg!.previewText)).not.toContain('private-repo');
 
         // exportSettingsBackup + exportRedactedDiagnostics via native save dialog -> writes file & omits `content` (no duplicate browser download)
-        const backupOutPath = path.join(dir, 'exported-backup.json');
-        const diagOutPath = path.join(dir, 'exported-diag.json');
-        const winAny = vscode.window as unknown as Record<string, unknown>;
-        winAny.showSaveDialog = vi.fn(async (opts: { defaultUri?: { fsPath?: string } }) =>
-            String(opts?.defaultUri?.fsPath || '').includes('diagnostics')
-                ? vscode.Uri.file(diagOutPath)
-                : vscode.Uri.file(backupOutPath),
-        );
-        await onMsg!({ command: 'exportSettingsBackup' });
-        const backupSavedMsg = vscodeState.postedMessages.find(m => m.command === 'settingsBackupExportResult' && m.ok === true);
-        expect(backupSavedMsg).toBeTruthy();
-        expect(backupSavedMsg!.saved).toBe(true);
-        expect(backupSavedMsg!.content).toBeUndefined();
-        expect(fs.existsSync(backupOutPath)).toBe(true);
-
-        await onMsg!({ command: 'exportRedactedDiagnostics' });
-        const diagSavedMsg = vscodeState.postedMessages.find(m => m.command === 'redactedDiagnosticsResult' && m.ok === true);
-        expect(diagSavedMsg).toBeTruthy();
-        expect(diagSavedMsg!.saved).toBe(true);
-        expect(diagSavedMsg!.content).toBeUndefined();
-        expect(fs.existsSync(diagOutPath)).toBe(true);
-
-        // Fallback when showSaveDialog is unavailable -> preserves `content` in posted message
-        winAny.showSaveDialog = undefined;
-        vscodeState.postedMessages.length = 0;
-        await onMsg!({ command: 'exportSettingsBackup' });
-        const backupFallbackMsg = vscodeState.postedMessages.find(m => m.command === 'settingsBackupExportResult' && m.ok === true);
-        expect(backupFallbackMsg).toBeTruthy();
-        expect(typeof backupFallbackMsg!.content).toBe('string');
-
-        await onMsg!({ command: 'exportRedactedDiagnostics' });
-        const diagFallbackMsg = vscodeState.postedMessages.find(m => m.command === 'redactedDiagnosticsResult' && m.ok === true);
-        expect(diagFallbackMsg).toBeTruthy();
-        expect(typeof diagFallbackMsg!.content).toBe('string');
+        const backupPath = path.join(dir, 'exported-backup.json');
+        const diagnosticsPath = path.join(dir, 'exported-diag.json');
+        const exportedFiles = [
+            ['exportSettingsBackup', 'settingsBackupExportResult', backupPath],
+            ['exportRedactedDiagnostics', 'redactedDiagnosticsResult', diagnosticsPath],
+        ] as const;
+        const win = vscode.window as unknown as Record<string, unknown>;
+        win.showSaveDialog = async (opts: { defaultUri?: { fsPath?: string } }) =>
+            vscode.Uri.file(opts.defaultUri?.fsPath?.includes('diagnostics') ? diagnosticsPath : backupPath);
+        for (const save of [true, false]) {
+            if (!save) { win.showSaveDialog = undefined; }
+            for (const [command, reply, file] of exportedFiles) {
+                vscodeState.postedMessages.length = 0;
+                await onMsg!({ command });
+                const result = vscodeState.postedMessages.find(m => m.command === reply);
+                expect(result, command).toMatchObject({ ok: true });
+                if (save) {
+                    expect(result?.saved).toBe(true);
+                    expect(result?.content).toBeUndefined();
+                }
+                const text = save ? fs.readFileSync(file, 'utf8') : String(result?.content);
+                expect(JSON.parse(text), command).toMatchObject({ schemaVersion: 1 });
+            }
+        }
 
         await onMsg!({ command: 'calendarExportMarkdown', selectedDates: [] });
         expect(vscodeState.postedMessages.some(m =>

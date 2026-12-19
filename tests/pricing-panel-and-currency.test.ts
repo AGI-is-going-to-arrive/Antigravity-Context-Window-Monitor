@@ -1,6 +1,4 @@
 // Consolidated Domain Suite: Pricing Panel, 10-Currency Engine, Cost Backfill & Credits
-import * as fs from 'fs';
-import * as path from 'path';
 import {
     afterEach,
     beforeEach,
@@ -68,40 +66,24 @@ import type { CreditInfo } from '../src/models';
 describe('[core-currency]', () => {
     describe('src/core/currency — 10-currency data contract (D5)', () => {
         it('supports all 10 required currencies including CAD with disambiguated symbols and reference rates', () => {
-            const expected: CurrencyCode[] = [
-                'USD', 'CNY', 'EUR', 'JPY', 'GBP', 'KRW', 'HKD', 'TWD', 'CAD', 'AUD',
-            ];
-            expect(CURRENCY_CODES).toHaveLength(10);
-            expect([...CURRENCY_CODES]).toEqual(expected);
-            expect([...SUPPORTED_DISPLAY_CURRENCIES]).toEqual(expected);
-
-            for (const code of expected) {
+            const symbols: Record<CurrencyCode, string> = {
+                USD: '$', CNY: '¥', EUR: '€', JPY: 'JP¥', GBP: '£', KRW: '₩', HKD: 'HK$', TWD: 'NT$', CAD: 'CA$', AUD: 'A$',
+            };
+            expect([...CURRENCY_CODES]).toEqual(Object.keys(symbols));
+            expect([...SUPPORTED_DISPLAY_CURRENCIES]).toEqual(Object.keys(symbols));
+            for (const code of CURRENCY_CODES) {
+                const preset = CURRENCY_PRESETS[code];
                 expect(isCurrencyCode(code)).toBe(true);
                 expect(isCurrencyCode(code.toLowerCase())).toBe(true);
-                const preset = CURRENCY_PRESETS[code];
                 expect(preset.code).toBe(code);
+                expect(preset.symbol, code).toBe(symbols[code]);
+                expect(formatCurrencyAmount(10, code), code).toContain(symbols[code]);
                 expect(Number.isFinite(preset.defaultRatePerUsd)).toBe(true);
                 expect(preset.defaultRatePerUsd).toBeGreaterThan(0);
                 expect(preset.nameEn.length).toBeGreaterThan(0);
                 expect(preset.nameZh.length).toBeGreaterThan(0);
             }
-
-            // Symbol disambiguation contract
-            expect(CURRENCY_PRESETS.USD.symbol).toBe('$');
-            expect(CURRENCY_PRESETS.CAD.symbol).toBe('CA$');
-            expect(CURRENCY_PRESETS.AUD.symbol).toBe('A$');
-            expect(CURRENCY_PRESETS.HKD.symbol).toBe('HK$');
-            expect(CURRENCY_PRESETS.TWD.symbol).toBe('NT$');
-            expect(CURRENCY_PRESETS.CNY.symbol).toBe('¥');
-            expect(CURRENCY_PRESETS.JPY.symbol).toBe('JP¥');
             expect(CURRENCY_PRESETS.JPY.compactSymbol).toBe('¥');
-            expect(CURRENCY_PRESETS.EUR.symbol).toBe('€');
-            expect(CURRENCY_PRESETS.GBP.symbol).toBe('£');
-            expect(CURRENCY_PRESETS.KRW.symbol).toBe('₩');
-
-            // Distinct dollar & yen symbols in standard display
-            const standardSymbols = CURRENCY_CODES.map((c) => CURRENCY_PRESETS[c].symbol);
-            expect(new Set(standardSymbols).size).toBe(10);
         });
 
         it('enforces TWD standard (2 decimals) vs compact (0 decimals) and JPY/KRW zero-decimal rules', () => {
@@ -125,10 +107,15 @@ describe('[core-currency]', () => {
             expect(formatCurrencyAmount(10, 'KRW', { mode: 'standard' })).toBe('₩13,900');
             expect(formatCurrencyAmount(10, 'KRW', { mode: 'compact' })).toBe('₩13,900');
 
+            expect(formatCurrencyAmount(10, 'TWD')).toBe('NT$324.00');
+            expect(formatCurrencyAmount(10, 'TWD', { mode: 'compact' })).toBe('NT$324');
+            expect(formatCurrencyAmount(Number.NaN, 'CNY')).toBe('—');
+            expect(formatDualCurrencyAmount(12.34, 'USD')).toBe('$12.34');
+
             // CAD & AUD disambiguation
             expect(formatCurrencyAmount(10, 'CAD')).toBe('CA$13.80');
             expect(formatCurrencyAmount(10, 'AUD')).toBe('A$15.40');
-            expect(formatCurrencyAmount(10, 'USD')).toBe('$10.00');
+            expect(formatCurrencyAmount(12.34, 'USD')).toBe('$12.34');
             expect(getCurrencySymbol(CURRENCY_PRESETS.JPY, 'standard')).toBe('JP¥');
             expect(getCurrencySymbol(CURRENCY_PRESETS.JPY, 'compact')).toBe('¥');
         });
@@ -354,10 +341,6 @@ describe('[core-currency]', () => {
             expect(formatCurrencyAmount(1e-8, 'USD', { mode: 'call' })).toBe('<$0.0001');
         });
 
-        it('has zero vscode imports inside src/core/currency.ts', () => {
-            const src = fs.readFileSync(path.resolve(__dirname, '../src/core/currency.ts'), 'utf8');
-            expect(src).not.toMatch(/from\s+['"]vscode['"]|require\s*\(\s*['"]vscode['"]\s*\)/);
-        });
     });
 });
 

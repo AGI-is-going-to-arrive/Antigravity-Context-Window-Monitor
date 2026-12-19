@@ -1,6 +1,6 @@
 // Consolidated Domain Suite: Webview Tabs & Features (v1.17.5–v1.17.6)
 import { buildSummaryFromConversations } from '../src/gm/summary';
-import { makeGMCall } from './helpers/factories';
+import { makeGMCall, makeModelConfig, makePanelUser } from './helpers/factories';
 import { execFileSync } from 'child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,7 +22,6 @@ import { analyzeTurnDiagnostics } from '../src/turn-diagnostics';
 import type { QuotaRunwayEstimate } from '../src/quota-runway';
 import type { ConversationOption } from '../src/conversation-selector';
 import {
-    getModelDisplayName,
     type ModelConfig,
     type OrchestratorSettings,
     type UserQuotaSummary,
@@ -137,17 +136,7 @@ describe('[webview-v1175-features]', () => {
 
 
     function makeConfig(model: string, overrides: Partial<ModelConfig> = {}): ModelConfig {
-        return {
-            model,
-            label: overrides.label || getModelDisplayName(model),
-            supportsImages: true,
-            allowedTiers: [],
-            mimeTypeCount: 0,
-            isRecommended: false,
-            supportedMimeTypes: [],
-            quotaInfo: { remainingFraction: 0.72, resetTime: '2026-11-23T14:00:00Z' },
-            ...overrides,
-        };
+        return makeModelConfig(model, { quotaInfo: { remainingFraction: 0.72, resetTime: '2026-11-23T14:00:00Z' }, ...overrides });
     }
 
 
@@ -186,44 +175,7 @@ describe('[webview-v1175-features]', () => {
 
 
     function makeUserInfo(): UserStatusInfo {
-        return {
-            name: 'Grace',
-            email: 'grace@example.test',
-            planName: 'Google AI Ultra',
-            teamsTier: '',
-            userTierName: 'Google AI Ultra',
-            userTierId: 'ultra',
-            defaultModelLabel: 'Gemini 4 Neon (Extra High)',
-            planLimits: {
-                maxNumChatInputTokens: 1_000_000,
-                maxNumPremiumChatMessages: -1,
-                maxCustomChatInstructionCharacters: 12_000,
-                maxNumPinnedContextItems: 20,
-                maxLocalIndexSize: 100_000,
-                monthlyFlexCreditPurchaseAmount: 0,
-            },
-            teamConfig: {
-                allowMcpServers: true,
-                allowAutoRunCommands: true,
-                allowBrowserExperimentalFeatures: false,
-            },
-            availableCredits: [],
-            canBuyMoreCredits: false,
-            browserEnabled: true,
-            cascadeWebSearchEnabled: true,
-            knowledgeBaseEnabled: true,
-            canGenerateCommitMessages: true,
-            cascadeCanAutoRunCommands: true,
-            canAllowCascadeInBackground: true,
-            hasAutocompleteFastMode: true,
-            allowStickyPremiumModels: true,
-            allowPremiumCommandModels: true,
-            hasTabToJump: true,
-            canCustomizeAppIcon: true,
-            userTierDescription: '',
-            upgradeSubscriptionText: '',
-            modelSortOrder: [],
-        };
+        return makePanelUser({ name: 'Grace', email: 'grace@example.test' });
     }
 
 
@@ -828,17 +780,7 @@ describe('[webview-v1176-ui]', () => {
 
 
     function makeConfig(model: string, remainingFraction = 0.72, overrides: Partial<ModelConfig> = {}): ModelConfig {
-        return {
-            model,
-            label: overrides.label || getModelDisplayName(model),
-            supportsImages: true,
-            allowedTiers: [],
-            mimeTypeCount: 0,
-            isRecommended: false,
-            supportedMimeTypes: [],
-            quotaInfo: { remainingFraction, resetTime: '2026-11-23T14:30:00Z' },
-            ...overrides,
-        };
+        return makeModelConfig(model, { quotaInfo: { remainingFraction, resetTime: '2026-11-23T14:30:00Z' }, ...overrides });
     }
 
 
@@ -877,44 +819,7 @@ describe('[webview-v1176-ui]', () => {
 
 
     function makeUserInfo(): UserStatusInfo {
-        return {
-            name: 'Lin',
-            email: 'lin@example.test',
-            planName: 'Google AI Ultra',
-            teamsTier: '',
-            userTierName: 'Google AI Ultra',
-            userTierId: 'ultra',
-            defaultModelLabel: 'Gemini 4 Neon (Extra High)',
-            planLimits: {
-                maxNumChatInputTokens: 1_000_000,
-                maxNumPremiumChatMessages: -1,
-                maxCustomChatInstructionCharacters: 12_000,
-                maxNumPinnedContextItems: 20,
-                maxLocalIndexSize: 100_000,
-                monthlyFlexCreditPurchaseAmount: 0,
-            },
-            teamConfig: {
-                allowMcpServers: true,
-                allowAutoRunCommands: true,
-                allowBrowserExperimentalFeatures: false,
-            },
-            availableCredits: [],
-            canBuyMoreCredits: false,
-            browserEnabled: true,
-            cascadeWebSearchEnabled: true,
-            knowledgeBaseEnabled: true,
-            canGenerateCommitMessages: true,
-            cascadeCanAutoRunCommands: true,
-            canAllowCascadeInBackground: true,
-            hasAutocompleteFastMode: true,
-            allowStickyPremiumModels: true,
-            allowPremiumCommandModels: true,
-            hasTabToJump: true,
-            canCustomizeAppIcon: true,
-            userTierDescription: '',
-            upgradeSubscriptionText: '',
-            modelSortOrder: [],
-        };
+        return makePanelUser({ name: 'Lin', email: 'lin@example.test' });
     }
 
 

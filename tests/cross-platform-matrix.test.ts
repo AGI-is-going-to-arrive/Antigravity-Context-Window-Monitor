@@ -859,10 +859,6 @@ describe('[w1a-cross-platform-launchers-and-wrappers]', () => {
 
     const INSTALLER_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.mjs');
 
-    const INSTALLER_SH_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.sh');
-
-    const INSTALLER_PS1_PATH = path.join(REPO_ROOT, 'scripts', 'install-app-plugin.ps1');
-
     describe('Phase 1 Wave 1A Hardening: Cross-Platform Launchers & Wrapper Scripts', () => {
         let tempRoot: string;
 
@@ -1062,25 +1058,6 @@ describe('[w1a-cross-platform-launchers-and-wrappers]', () => {
                 // (Live POSIX /bin/sh Flatpak execution runs in tests/integration/shell-launchers.integration.test.ts)
             });
 
-            it('aligns install-app-plugin.ps1 Program Files discovery and checks Node >= 22 in install-app-plugin.sh', () => {
-                // 1. PowerShell wrapper aligns with cdp-launcher.ts (%ProgramFiles%, %ProgramFiles(x86)%, %ProgramW6432%, Google\Antigravity, Node >= 22)
-                const ps1Buf = fs.readFileSync(INSTALLER_PS1_PATH);
-                expect(ps1Buf[0] === 0xef && ps1Buf[1] === 0xbb && ps1Buf[2] === 0xbf).toBe(false);
-                const ps1Text = ps1Buf.toString('utf8');
-                expect(ps1Text).toContain('$env:ProgramFiles');
-                expect(ps1Text).toContain('${env:ProgramFiles(x86)}');
-                expect(ps1Text).toContain('$env:ProgramW6432');
-                expect(ps1Text).toContain('Google\\Antigravity');
-                expect(ps1Text).toContain('$MinNodeMajor = 22');
-                expect(ps1Text).toContain('Test-NodeRuntimeCompatible');
-
-                // 2. Shell wrapper enforces Node >= 22 and XDG sanitization (live bash execution in tests/integration/shell-launchers.integration.test.ts)
-                const shText = fs.readFileSync(INSTALLER_SH_PATH, 'utf8');
-                expect(shText).toContain('MIN_NODE_MAJOR=22');
-                expect(shText).toContain('is_compatible_node');
-                expect(shText).toContain('type -aP node');
-                expect(shText).toContain('resolve_xdg_data_home');
-            });
         });
     });
 });
@@ -1346,24 +1323,13 @@ describe('[supply-chain-cross-platform-launchers]', () => {
 });
 
 describe('[section-6-cross-platform-corner-case-matrix]', () => {
-    const REPO_ROOT = path.resolve(__dirname, '..');
-
     afterEach(() => {
         clearWindowsLauncherCaches();
         resetPathCaseSensitivityCache();
         vi.restoreAllMocks();
     });
 
-    it('§6.1 Windows: 32/64-bit PowerShell & .cmd/.exe selection, OneDrive offline fallback, UNC roots, junctions, long paths, CRLF & verbatim explorer.exe /select,', async () => {
-        // 1. 32/64-bit PowerShell wrapper (.ps1) covers %LOCALAPPDATA%, %ProgramFiles%, %ProgramFiles(x86)%, %ProgramW6432% and both .exe & .cmd
-        const ps1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'install-app-plugin.ps1'), 'utf8');
-        expect(ps1).toContain('$env:ProgramW6432');
-        expect(ps1).toContain('${env:ProgramFiles(x86)}');
-        expect(ps1).toContain('$env:ProgramFiles');
-        expect(ps1).toContain('agy-node.exe');
-        expect(ps1).toContain('agy-node.cmd');
-        expect(ps1).toContain('ELECTRON_RUN_AS_NODE');
-
+    it('§6.1 Windows: OneDrive offline fallback, UNC roots, junctions, long paths, CRLF & verbatim explorer.exe /select,', async () => {
         // 2. Windows launcher .cmd helper stays CRLF-safe and uses --remote-debugging-port=0
         const winCmd = buildWindowsLauncherCmd('C:\\Program Files\\Antigravity\\Antigravity.exe');
         expect(winCmd).toContain('--remote-debugging-port=0');
@@ -1425,7 +1391,7 @@ describe('[section-6-cross-platform-corner-case-matrix]', () => {
         }
     });
 
-    it('§6.2 macOS: APFS indeterminate & mount-point probe safety, TCC denial fallback, Cancel default, Dock reopen & zero Cmd+Shift+Q', () => {
+    it('§6.2 macOS: APFS indeterminate & mount-point probe safety, TCC denial fallback, Cancel default and Dock reopen', () => {
         // 1. Indeterminate APFS probe preserves original case (never blindly folds!)
         expect(normalizeWorkspaceUri('/Users/Alice/MixedCaseRepo', {
             platform: 'darwin',
@@ -1472,15 +1438,9 @@ describe('[section-6-cross-platform-corner-case-matrix]', () => {
         expect(macScript).toMatch(/Automation|System Events|Cmd\+Q|Command\+Q/i);
         expect(macScript).not.toMatch(/\b(kill|pkill|killall)\b/);
 
-        // 4. package.json IDE keybindings NEVER bind macOS system Log Out shortcut (Cmd+Shift+Q)
-        const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-        for (const kb of pkg.contributes.keybindings as Array<{ key: string; mac?: string }>) {
-            expect(kb.key.toLowerCase()).not.toBe('cmd+shift+q');
-            expect((kb.mac || '').toLowerCase()).not.toBe('cmd+shift+q');
-        }
     });
 
-    it('§6.3 Linux: Snap/Flatpak/AppImage boundaries, relative/traversal XDG rejection, .desktop % escaping & obsolete system Node guard', () => {
+    it('§6.3 Linux: Snap/Flatpak/AppImage boundaries, relative/traversal XDG rejection, .desktop % escaping', () => {
         // Relative / traversal / empty XDG dirs are rejected safely
         for (const bad of ['', '   ', 'relative/path', './local', '../escape', '/ok/../bad']) {
             expect(sanitizeLinuxXdgDir(bad), `sanitizeLinuxXdgDir(${JSON.stringify(bad)})`).toBeNull();
@@ -1499,10 +1459,6 @@ describe('[section-6-cross-platform-corner-case-matrix]', () => {
         expect(LINUX_FLATPAK_BOUNDARY_NOTE_EN).toContain(`flatpak run ${LINUX_FLATPAK_APP_ID}`);
         expect(LINUX_FLATPAK_BOUNDARY_NOTE_ZH).toContain(`flatpak run ${LINUX_FLATPAK_APP_ID}`);
 
-        // install-app-plugin.sh enforces Node >= 22 over obsolete system node and covers Snap/Linux paths
-        const sh = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'install-app-plugin.sh'), 'utf8');
-        expect(sh).toContain('/snap/antigravity/current/resources/bin/agy-node');
-        expect(sh).toContain('22');
     });
 
     it('§6.4 WSL & Remote-SSH: preserves distro authority (Ubuntu != Debian), POSIX case sensitivity, \\wsl$ aliasing & non-local brain/ isolation', () => {

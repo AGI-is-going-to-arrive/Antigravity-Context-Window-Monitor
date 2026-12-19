@@ -410,6 +410,12 @@ let panel: vscode.WebviewPanel | undefined;
 let extensionCtx: vscode.ExtensionContext | undefined;
 let nextTabRequest = 0;
 let pendingTab: { tab: string; requestId: number } | undefined;
+// A regular poll can read current host state on demand. Keep at most one
+// projection, never a queue of snapshots or a reference to another panel.
+let pendingPoll: (() => PanelPayload) | undefined;
+// A rejected reading cannot become current just because inspection ends.
+let selectionReadingRejected = false;
+let canonicalTabs = false;
 
 /** Cached data for re-rendering after language switch. */
 let lastUsage: ContextUsage | null = null;
@@ -1194,12 +1200,15 @@ function clearDisposedPanel(): void {
     invalidatePanelDocument();
     historyEpoch++;
     queuedRender = undefined;
+    pendingDocument = undefined;
     // A new panel may initially supply only a partial payload. Never let the
     // previous panel's live calls shadow its freshly verified history.
     lastGMSummary = lastGMFullSummary = null;
     lastGMConversations = {};
     lastTrajectories = [];
     lastConversationOptions = [];
+    lastWindowSelectionState = null;
+    lastPublishedObservation = null;
     lastDailyStore = undefined;
     lastCliDays = undefined;
     lastTodayLedgerActive = [];
@@ -1208,6 +1217,8 @@ function clearDisposedPanel(): void {
     panel = undefined;
     panelHostNonce = '';
     pendingTab = undefined;
+    pendingPoll = undefined;
+    selectionReadingRejected = false;
     isPaused = false;
     lastCdpStatus = null;
     ideCdpProbeSeq += 1;
@@ -1757,7 +1768,11 @@ export function syncMonitorPanelPalette(paletteView: PaletteView, appearance: Pa
 }
 
 function refreshRevealedPanel(): void {
-    if (!isPaused) { postCurrentTabs(); return; }
+    if (panel?.visible === false) { return; }
+    if (!isPaused || (awaitingSelectionUpdate && pendingPoll)) {
+        if (readPendingPoll() && panelSelectionReady()) { postCurrentTabs(); }
+        return;
+    }
     const bridge = getIdePanelHostBridge();
     bridge.syncDurableStateFromDisk(false);
     const view = bridge.getPaletteView?.();
@@ -1805,6 +1820,7 @@ export function cancelLanguageCheck(): void {
 }
 
 function invalidatePanelDocument(): void {
+    canonicalTabs = false;
     paletteDocument++;
     cancelLanguageCheck();
 }
@@ -2134,7 +2150,31 @@ function buildIdeQuotaSummaryLines(): ContextQuotaSummaryLine[] {
     });
 }
 
+function readPendingPoll(): boolean {
+    if (!pendingPoll) { return true; }
+    try {
+        cachePayload(pendingPoll());
+        return true;
+    } catch {
+        // Outside the polling loop: never fall back to the last subject or
+        // let a waiting history publication paint it. A later poll can retry.
+        queuedRender = undefined;
+        return false;
+    }
+}
+
 function cachePayload(p: PanelPayload): void {
+    pendingPoll = undefined;
+    const selection = 'windowSelectionState' in p ? p.windowSelectionState : lastWindowSelectionState;
+    const member = selection?.inspectedMemberId;
+    // A clear is authoritative even while an inspection is in flight. Never
+    // cache a different member's telemetry for a later manual repaint.
+    selectionReadingRejected = !!member && !!p.currentUsage && p.currentUsage.cascadeId !== member;
+    if (selectionReadingRejected) {
+        lastWindowSelectionState = selection ?? null;
+        queuedRender = undefined;
+        return;
+    }
     lastUsage = p.currentUsage;
     lastMonitorStatus = p.monitorStatus;
     lastAllUsages = p.allTrajectoryUsages;
@@ -2278,6 +2318,7 @@ export function showMonitorPanel(p: PanelPayload): void {
 
     panel.webview.onDidReceiveMessage(async (msg: {
         command: string;
+        canonicalTabs?: boolean;
         lang?: string;
         text?: string;
         value?: unknown;
@@ -2353,6 +2394,7 @@ export function showMonitorPanel(p: PanelPayload): void {
             msg = { ...msg, command: msg.type };
         }
         if (msg.command === 'panelReady') {
+            canonicalTabs = msg.canonicalTabs === true;
             cancelLanguageCheck();
             refreshRevealedPanel();
             sendPendingTab();
@@ -2397,6 +2439,16 @@ export function showMonitorPanel(p: PanelPayload): void {
             // Explicit host re-render on unmask (reveals real identity) and re-mask (evicts revealed DOM)
             postCurrentTabs();
             postSettingsControlSync();
+        } else if (msg.command === 'refresh') {
+            vscode.commands.executeCommand('antigravity-context-monitor.refresh');
+        } else if (msg.command === 'togglePause') {
+            isPaused = !isPaused;
+            safePostMessage({ command: 'setPaused', paused: isPaused });
+            if (!isPaused) { refreshRevealedPanel(); }
+        } else if (!readPendingPoll()) {
+            // Reports and edits require a current subject. Privacy, refresh
+            // and pause controls above must still work on a failed reading.
+            return;
         } else if (msg.command === 'switchLanguage' && extensionCtx) {
             if (!isLanguage(msg.lang)) {
                 console.warn('[Antigravity Context Monitor] Ignoring invalid language switch request:', msg.lang);
@@ -2410,12 +2462,6 @@ export function showMonitorPanel(p: PanelPayload): void {
             await bridge.flushDurableState();
             refreshMonitorPanelLanguage();
             vscode.commands.executeCommand('antigravity-context-monitor.refresh');
-        } else if (msg.command === 'refresh') {
-            vscode.commands.executeCommand('antigravity-context-monitor.refresh');
-        } else if (msg.command === 'togglePause') {
-            isPaused = !isPaused;
-            safePostMessage({ command: 'setPaused', paused: isPaused });
-            if (!isPaused) { postCurrentTabs(); }
         } else if (msg.command === 'toggleNativeHud') {
             // Expanded state is persisted in webview state; no host-side mutation required
             return;
@@ -2458,6 +2504,12 @@ export function showMonitorPanel(p: PanelPayload): void {
             if (latestSel !== undefined) { lastWindowSelectionState = latestSel; }
             safePostMessage({ command: 'syncSettingsControls', lockToMainAgent: nextLocked });
             refreshPanelSelection();
+        } else if (!panelSelectionMatches() && (msg.command === 'copyContextReport'
+            || msg.command === 'copyHandoffPrompt' || msg.command === 'previewHandoffV2')) {
+            safePostMessage({
+                command: msg.command === 'previewHandoffV2' ? 'handoffV2PreviewResult' : 'copyActionResult',
+                action: msg.command, ok: false, staleSubject: true,
+            });
         } else if (msg.command === 'copyContextReport') {
             const rawSnapshot = buildFallbackSnapshotForReport();
             const privacyCtx = panelPrivacyMasked ? collectSensitiveContext() : null;
@@ -3811,22 +3863,35 @@ export function refreshMonitorPanelLanguage(initialTab?: PanelPayload['initialTa
     renderDocument(initialTab);
 }
 
-/**
- * Silently update the panel if it is already visible.
- * Does NOT steal focus or create a new panel.
- * When paused, data is cached but the panel is NOT re-rendered.
- */
 function refreshPanelSelection(): void {
     awaitingSelectionUpdate = true;
+    queuedRender = undefined;
     getIdePanelHostBridge().refreshSelection?.();
 }
 
-export function updateMonitorPanel(p: PanelPayload): void {
-    cachePayload(p);
-    if (panel?.visible && (!isPaused || awaitingSelectionUpdate)) {
-        const id = lastWindowSelectionState?.inspectedMemberId;
-        if (id && lastUsage && lastUsage.cascadeId !== id) { return; }
-        awaitingSelectionUpdate = false;
+function panelSelectionMatches(): boolean {
+    const id = lastWindowSelectionState?.inspectedMemberId;
+    return !selectionReadingRejected && (!id || !lastUsage || lastUsage.cascadeId === id);
+}
+
+function panelSelectionReady(): boolean {
+    if (!panelSelectionMatches()) { return false; }
+    awaitingSelectionUpdate = false;
+    return true;
+}
+
+/** Defer only ordinary polls. Explicit payloads, including clears, always supersede pending work. */
+export function updateMonitorPanel(source: PanelPayload | (() => PanelPayload)): void {
+    if (typeof source === 'function') {
+        if (!panel) { return; }
+        if (!panel.visible || (isPaused && !awaitingSelectionUpdate)) {
+            pendingPoll = source;
+            return;
+        }
+        source = source();
+    }
+    cachePayload(source);
+    if (panel?.visible && (!isPaused || awaitingSelectionUpdate) && panelSelectionReady()) {
         postCurrentTabs();
         if (pendingTab) { sendPendingTab(); }
     }
@@ -4527,6 +4592,7 @@ function waitForHistory(read: HistoryRead): Promise<boolean> | undefined {
 }
 
 type DocumentRequest = { initialTab?: PanelPayload['initialTab'] };
+let pendingDocument: DocumentRequest | undefined;
 let queuedRender: { read: HistoryRead; done: Promise<boolean> } | undefined;
 
 function renderDocument(initialTab?: PanelPayload['initialTab']): void {
@@ -4535,6 +4601,12 @@ function renderDocument(initialTab?: PanelPayload['initialTab']): void {
 
 function postCurrentTabs(document?: DocumentRequest, calendarChange = false): void {
     if (!panel) { return; }
+    // Remember only the request to build a document, never the previous
+    // view's values. A later matching poll can then complete a language switch.
+    if (document) { pendingDocument = document; }
+    if (!readPendingPoll() || !panelSelectionMatches()) { return; }
+    document = pendingDocument;
+    pendingDocument = undefined;
     const read = syncHistoryRead();
     const done = waitForHistory(read);
     if (done) {
@@ -4562,8 +4634,17 @@ function postCurrentTabs(document?: DocumentRequest, calendarChange = false): vo
     renderCurrentPanel(read.status === 'ready', document, read.status === 'blocked' ? 'unavailable' : undefined);
 }
 
+// Legacy documents expect duplicate slot names. Negotiate once per document
+// and leave both the shared renderer and the App snapshot protocol untouched.
+function panelWireTabs(tabs: ReturnType<typeof buildMonitorTabsPayload>) {
+    if (!canonicalTabs) { return tabs; }
+    const { gm, gmdata, chats, usage, quotas, ...slots } = tabs;
+    return slots;
+}
+
 function renderCurrentPanel(allowHistory: boolean, document?: DocumentRequest, historyState?: MonitorDocumentBuildParams['historyState']): void {
-    if (!panel) { return; }
+    // A queued history confirmation can finish after the selection changed.
+    if (!panel || !panelSelectionMatches()) { return; }
     const params = makeDocumentParams(allowHistory, document?.initialTab);
     params.historyState = historyState;
     if (params.calendarOptions && !allowHistory) {
@@ -4587,7 +4668,7 @@ function renderCurrentPanel(allowHistory: boolean, document?: DocumentRequest, h
         displayCurrency: params.appSettings?.displayCurrency,
         customFxRate: params.appSettings?.customFxRate,
         customFxCurrency: params.appSettings?.customFxCurrency,
-        tabs,
+        tabs: panelWireTabs(tabs),
         privacyMasked: panelPrivacyMasked,
         displayPolicy: params.displayPolicy,
         displayLocalAvailable: params.displayLocalAvailable,

@@ -337,13 +337,13 @@ function replaceJsonRecord(file: string, value: unknown): void {
 
 async function acquireZeroSubprocessLock(
     lockPath: string,
-    signal: AbortSignal,
+    signal: AbortSignal | undefined,
     now: () => number,
 ): Promise<{ verifyOwned: () => boolean; release: () => void }> {
     const token = randomUUID();
     const deadline = performance.now() + 5_000;
     for (;;) {
-        signal.throwIfAborted();
+        signal?.throwIfAborted();
         const payload: LedgerLockPayload = {
             pid: process.pid,
             instanceUuid: PROCESS_INSTANCE_UUID,
@@ -489,8 +489,8 @@ export async function withPollLease<T>(options: {
     const claimFile = path.join(claimsDir, `${key}.claim`);
     const lockFile = path.join(claimsDir, 'ledger.lock');
     const claimToken = randomUUID();
-    const guarded = async <R>(action: () => R): Promise<R> => {
-        const lock = await acquireZeroSubprocessLock(lockFile, signal, now);
+    const guarded = async <R>(action: () => R, lockSignal?: AbortSignal): Promise<R> => {
+        const lock = await acquireZeroSubprocessLock(lockFile, lockSignal, now);
         try {
             if (!lock.verifyOwned()) { throw new PollLeaseDeferred(); }
             return action();
@@ -537,7 +537,7 @@ export async function withPollLease<T>(options: {
             };
             replaceJsonRecord(claimFile, nextClaim);
             return { owner: true as const };
-        });
+        }, signal);
 
         if (state?.receipt) {
             if (!options.current()) {
@@ -579,6 +579,8 @@ export async function withPollLease<T>(options: {
         completed = true;
         return value;
     } finally {
+        // Cancellation must not cancel release of our own claim. Keep the lock
+        // deadline and token check, and never publish the cancelled result.
         await guarded(() => {
             let currentClaim: Claim | null = null;
             try {
@@ -617,6 +619,7 @@ const isObj = (raw: unknown): raw is JsonRecord => !!raw && typeof raw === 'obje
 
 interface BackendProof {
     identity: PollIdentity;
+    accountGeneration: number;
     picker: { fingerprint: string; generation: number };
     baselineEmail?: string;
     baselineName?: string;
@@ -789,7 +792,7 @@ export function verifiedPollScope(ls: LSInfo | null | undefined, email?: string 
     }
     const current = () =>
         contexts.get(ls) === ctx
-        && ctx.proof?.identity.verifiedAccountHash === proof.identity.verifiedAccountHash
+        && ctx.proof?.accountGeneration === proof.accountGeneration
         && (!ctx.ide || proof.epoch === idePollGeneration())
         && isPidAliveFast(ls.pid);
     if (current()) {
@@ -1294,10 +1297,12 @@ export function pollUserStatus(
                 const fingerprint = statusPicker(rawUser);
                 // Keep the local generation across quota-only updates, but
                 // never join an outstanding A request after A -> B -> A.
-                const picker = ctx.proof?.identity.verifiedAccountHash === hash && ctx.proof.picker.fingerprint === fingerprint
-                    ? ctx.proof.picker
+                const sameAccount = ctx.proof?.identity.verifiedAccountHash === hash ? ctx.proof : undefined;
+                const picker = sameAccount?.picker.fingerprint === fingerprint
+                    ? sameAccount.picker
                     : { fingerprint, generation: ++nextScope };
                 ctx.proof = {
+                    accountGeneration: sameAccount?.accountGeneration ?? ++nextScope,
                     picker,
                     identity: {
                         verifiedAccountHash: hash,
@@ -1327,6 +1332,7 @@ export function pollUserStatus(
                         project: value => projectUserStatusReceipt(value),
                         reuse: () => result,
                     }).catch(() => {});
+                    if (!freshScope.current()) { throw new PollLeaseDeferred(); }
                 }
             }
         }
@@ -1360,7 +1366,10 @@ export function pollAuxiliaryRpc(
     const scope = canonical ? (catalog ? verifiedPollScope(ls) : backendLevelPollScope(ls)) : null;
     const picker = catalog ? ctx?.proof?.picker : undefined;
     const variant = catalog ? picker?.fingerprint ?? currentCatalogLoad()?.picker : undefined;
-    const samePicker = () => !catalog || ctx?.proof?.picker === picker;
+    const accountGeneration = ctx?.proof?.accountGeneration;
+    const current = () => (!ctx || (contexts.get(ls) === ctx && (!ctx.ide || epoch === idePollGeneration())))
+        && (accountGeneration === undefined || ctx?.proof?.accountGeneration === accountGeneration)
+        && (!catalog || ctx?.proof?.picker === picker);
     const flightKey = JSON.stringify([
         endpoint,
         lsAuthorityKey(ls),
@@ -1368,6 +1377,7 @@ export function pollAuxiliaryRpc(
         ctx?.generation,
         epoch,
         sharedBackendFingerprint(scope?.identity ?? null),
+        accountGeneration,
         picker?.generation,
         variant,
         pollDigest(bodyJson),
@@ -1379,7 +1389,7 @@ export function pollAuxiliaryRpc(
         const work = () => fetch(upstream);
         if (!scope) {
             const value = await work();
-            if (!samePicker()) { throw new PollLeaseDeferred(); }
+            if (!current()) { throw new PollLeaseDeferred(); }
             return value;
         }
         const handlers: {
@@ -1398,13 +1408,13 @@ export function pollAuxiliaryRpc(
             identity: scope.identity,
             variant,
             supportDir: scope.supportDir,
-            current: () => scope.current() && samePicker(),
+            current: () => scope.current() && current(),
             signal: upstream,
             work,
             project: handlers.project,
             reuse: handlers.reuse,
         });
-        if (ctx && (contexts.get(ls) !== ctx || (ctx.ide && epoch !== idePollGeneration()) || !samePicker())) {
+        if (!current()) {
             throw new Error(`Backend changed during ${endpoint} poll`);
         }
         return result;

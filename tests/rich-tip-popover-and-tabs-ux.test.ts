@@ -19,7 +19,6 @@ import {
     translations,
 } from '../src/i18n-core';
 import {
-    getModelDisplayName,
     getModelSpecs,
     type ModelConfig,
     type OrchestratorSettings,
@@ -41,7 +40,7 @@ import { buildActiveOrchestratorPricingCard, buildPricingTabContent } from '../s
 import { PricingStore } from '../src/pricing-store';
 import { buildChatHistoryTabContent } from '../src/webview-chat-history-tab';
 import { buildSummaryFromConversations } from '../src/gm/summary';
-import { makeGMCall } from './helpers/factories';
+import { makeGMCall, makeModelConfig, makePanelUser, makeUserStatusInfo } from './helpers/factories';
 import { DailyLedger, type LedgerAccountBucket, type LedgerSettledEntry } from '../src/daily-ledger';
 import { DailyStore, type DailyStoreState, type MonthCostBreakdown } from '../src/daily-store';
 import * as i18n from '../src/i18n';
@@ -187,16 +186,7 @@ describe('[rich-tip-popover-and-ctx]', () => {
     // ─── Fixtures ────────────────────────────────────────────────────────────────
 
     function makeConfig(model: string, remainingFraction = 0.72): ModelConfig {
-        return {
-            model,
-            label: getModelDisplayName(model),
-            supportsImages: true,
-            allowedTiers: [],
-            mimeTypeCount: 0,
-            isRecommended: false,
-            supportedMimeTypes: [],
-            quotaInfo: { remainingFraction, resetTime: '2026-11-23T14:30:00Z' },
-        };
+        return makeModelConfig(model, { quotaInfo: { remainingFraction, resetTime: '2026-11-23T14:30:00Z' } });
     }
 
 
@@ -332,44 +322,10 @@ describe('[rich-tip-popover-and-ctx]', () => {
 
 
     function makeUserInfo(): UserStatusInfo {
-        return {
-            name: 'Lin',
-            email: 'lin@example.test',
-            planName: 'Google AI Ultra',
-            teamsTier: '',
-            userTierName: 'Google AI Ultra',
-            userTierId: 'ultra',
-            defaultModelLabel: 'Gemini 4 Neon (Extra High)',
-            planLimits: {
-                maxNumChatInputTokens: 1_000_000,
-                maxNumPremiumChatMessages: -1,
-                maxCustomChatInstructionCharacters: 12_000,
-                maxNumPinnedContextItems: 20,
-                maxLocalIndexSize: 100_000,
-                monthlyFlexCreditPurchaseAmount: 0,
-            },
-            teamConfig: {
-                allowMcpServers: true,
-                allowAutoRunCommands: true,
-                allowBrowserExperimentalFeatures: false,
-            },
+        return makePanelUser({
+            name: 'Lin', email: 'lin@example.test',
             availableCredits: [{ creditType: 'GOOGLE_ONE_AI', creditAmount: 12500, minimumCreditAmountForUsage: 1 }],
-            canBuyMoreCredits: false,
-            browserEnabled: true,
-            cascadeWebSearchEnabled: true,
-            knowledgeBaseEnabled: true,
-            canGenerateCommitMessages: true,
-            cascadeCanAutoRunCommands: true,
-            canAllowCascadeInBackground: true,
-            hasAutocompleteFastMode: true,
-            allowStickyPremiumModels: true,
-            allowPremiumCommandModels: true,
-            hasTabToJump: true,
-            canCustomizeAppIcon: true,
-            userTierDescription: '',
-            upgradeSubscriptionText: '',
-            modelSortOrder: [],
-        };
+        });
     }
 
 
@@ -1850,66 +1806,6 @@ describe('[tabs-meta-ux-tooltips]', () => {
     const initialLang = getLanguage();
 
 
-    function makeConfig(model: string, overrides: Partial<ModelConfig> = {}): ModelConfig {
-        return {
-            model,
-            label: overrides.label || getModelDisplayName(model),
-            supportsImages: true,
-            allowedTiers: [],
-            mimeTypeCount: 0,
-            isRecommended: false,
-            supportedMimeTypes: [],
-            quotaInfo: { remainingFraction: 0.72, resetTime: '2026-11-26T18:00:00Z' },
-            ...overrides,
-        };
-    }
-
-
-    function makeUserInfo(overrides: Partial<UserStatusInfo> = {}): UserStatusInfo {
-        return {
-            name: 'Alice',
-            email: 'alice@example.test',
-            planName: 'Google AI Ultra',
-            teamsTier: '',
-            userTierName: 'Google AI Ultra',
-            userTierId: 'ultra',
-            defaultModelLabel: 'Gemini 4 Neon (Extra High)',
-            planLimits: {
-                maxNumChatInputTokens: 1_000_000,
-                maxNumPremiumChatMessages: -1,
-                maxCustomChatInstructionCharacters: 12_000,
-                maxNumPinnedContextItems: 20,
-                maxLocalIndexSize: 100_000,
-                monthlyFlexCreditPurchaseAmount: 500,
-            },
-            teamConfig: {
-                allowMcpServers: true,
-                allowAutoRunCommands: false,
-                allowBrowserExperimentalFeatures: true,
-            },
-            availableCredits: [
-                { creditType: 'CREDIT_TYPE_GOOGLE_ONE_AI', creditAmount: 2_500, minimumCreditAmountForUsage: 1 },
-            ],
-            canBuyMoreCredits: true,
-            browserEnabled: true,
-            cascadeWebSearchEnabled: true,
-            knowledgeBaseEnabled: true,
-            canGenerateCommitMessages: true,
-            cascadeCanAutoRunCommands: true,
-            canAllowCascadeInBackground: false,
-            hasAutocompleteFastMode: true,
-            allowStickyPremiumModels: true,
-            allowPremiumCommandModels: false,
-            hasTabToJump: true,
-            canCustomizeAppIcon: false,
-            userTierDescription: '',
-            upgradeSubscriptionText: '',
-            modelSortOrder: [],
-            ...overrides,
-        };
-    }
-
-
     const SAMPLE_ORCH: OrchestratorSettings = {
         configuredOrchestratorModel: '',
         configuredExecutorModel: 'MODEL_PLACEHOLDER_M528',
@@ -2014,12 +1910,12 @@ describe('[tabs-meta-ux-tooltips]', () => {
         it.each(['en', 'zh', 'both'] as Language[])('renders unified limits, rich tips, and zero native title= in %s', (lang) => {
             setLanguageInMemory(lang);
             const configs = [
-                makeConfig('MODEL_PLACEHOLDER_M537'),
-                makeConfig('MODEL_PLACEHOLDER_M528'),
-                makeConfig('MODEL_PLACEHOLDER_M401'),
-                makeConfig('MODEL_PLACEHOLDER_M669'),
+                makeModelConfig('MODEL_PLACEHOLDER_M537'),
+                makeModelConfig('MODEL_PLACEHOLDER_M528'),
+                makeModelConfig('MODEL_PLACEHOLDER_M401'),
+                makeModelConfig('MODEL_PLACEHOLDER_M669'),
             ];
-            const html = buildModelsTabContent(makeUserInfo(), configs, {
+            const html = buildModelsTabContent(makeUserStatusInfo(), configs, {
                 orchestratorSettings: SAMPLE_ORCH,
                 quotaSummary: SAMPLE_QUOTA_SUMMARY,
                 quotaRunways: SAMPLE_RUNWAYS,
@@ -2075,7 +1971,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
             expect(html).toContain('data-popover-key="models-spec-pricelabel-chat-0-model_placeholder_m537"');
 
             // Custom / BYOK isolated summary rich-tip
-            const byokHtml = buildModelsTabContent(makeUserInfo(), configs, {
+            const byokHtml = buildModelsTabContent(makeUserStatusInfo(), configs, {
                 isCustomModelActive: true,
                 quotaSummary: SAMPLE_QUOTA_SUMMARY,
             });
@@ -2113,7 +2009,7 @@ describe('[tabs-meta-ux-tooltips]', () => {
             expect(strictOrch).toContain('Unpriced Model');
 
             // Default model card has rich tip and no native title=
-            const defHtml = buildDefaultModelCard(makeUserInfo());
+            const defHtml = buildDefaultModelCard(makeUserStatusInfo());
             assertFrozenRichTipContract(defHtml, 'default-model');
             expect(defHtml).not.toMatch(/\stitle="/);
         });
@@ -2124,9 +2020,9 @@ describe('[tabs-meta-ux-tooltips]', () => {
         it('omits unreported plan limits and preserves the host sentinel separately from explicit zero', () => {
             const unknown = { maxNumChatInputTokens: null, maxNumPremiumChatMessages: null, maxCustomChatInstructionCharacters: null,
                 maxNumPinnedContextItems: null, maxLocalIndexSize: null, monthlyFlexCreditPurchaseAmount: null };
-            const empty = buildProfileContent(makeUserInfo({ planLimits: unknown }));
+            const empty = buildProfileContent(makeUserStatusInfo({ planLimits: unknown }));
             expect(empty).not.toContain('data-plan-limit=');
-            const partial = buildProfileContent(makeUserInfo({ planLimits: { ...unknown,
+            const partial = buildProfileContent(makeUserStatusInfo({ planLimits: { ...unknown,
                 maxNumPremiumChatMessages: -1, monthlyFlexCreditPurchaseAmount: 0 } }));
             expect(partial.match(/data-plan-limit=/g)).toHaveLength(2);
             expect(partial).toContain('−1');
@@ -2136,18 +2032,18 @@ describe('[tabs-meta-ux-tooltips]', () => {
         it.each(['en', 'zh', 'both'] as Language[])('surfaces config.tagDescription on Notice badges and eliminates raw LS / 个人 in %s', (lang) => {
             setLanguageInMemory(lang);
             const configs: ModelConfig[] = [
-                makeConfig('MODEL_PLACEHOLDER_M535', { tagTitle: 'New', tagDescription: 'Latest flagship reasoning tier' }),
-                makeConfig('MODEL_OPENAI_GPT_OSS_120B_MEDIUM', {
+                makeModelConfig('MODEL_PLACEHOLDER_M535', { tagTitle: 'New', tagDescription: 'Latest flagship reasoning tier' }),
+                makeModelConfig('MODEL_OPENAI_GPT_OSS_120B_MEDIUM', {
                     tagTitle: 'Notice',
                     tagDescription: 'Scheduled for sunset on 2026-12-31; migrate to Gemini 4.',
                 }),
-                makeConfig('MODEL_CUSTOM_STANDALONE', {
+                makeModelConfig('MODEL_CUSTOM_STANDALONE', {
                     label: 'Standalone Experimental',
                     tagTitle: 'Notice',
                     tagDescription: 'Standalone notice text from catalog',
                 }),
             ];
-            const html = buildProfileContent(makeUserInfo(), 15);
+            const html = buildProfileContent(makeUserStatusInfo(), 15);
             const quotaHtml = buildModelQuotaGrid(configs, { quotaSummary: SAMPLE_QUOTA_SUMMARY });
 
             assertFrozenRichTipContract(html, `profile-${lang}`);
@@ -2203,8 +2099,8 @@ describe('[tabs-meta-ux-tooltips]', () => {
         it('adds rich-tip for Reported values differ and falls back gracefully when tagDescription is missing', () => {
             setLanguageInMemory('en');
             const html = buildModelQuotaGrid([
-                makeConfig('MODEL_PLACEHOLDER_M534', { quotaInfo: { remainingFraction: 0.4, resetTime: '2026-11-26T18:00:00Z' } }),
-                makeConfig('MODEL_PLACEHOLDER_M535', { tagTitle: 'Notice', quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-26T18:00:00Z' } }),
+                makeModelConfig('MODEL_PLACEHOLDER_M534', { quotaInfo: { remainingFraction: 0.4, resetTime: '2026-11-26T18:00:00Z' } }),
+                makeModelConfig('MODEL_PLACEHOLDER_M535', { tagTitle: 'Notice', quotaInfo: { remainingFraction: 0.8, resetTime: '2026-11-26T18:00:00Z' } }),
             ]);
             assertFrozenRichTipContract(html, 'profile-diff-fallback');
             expect(html).toContain('Why Reported Values Differ');
@@ -2500,8 +2396,8 @@ describe('[tabs-meta-ux-tooltips]', () => {
         it('keeps all data-popover-key values globally unique when rendering all 5 owned tabs together', () => {
             setLanguageInMemory('both');
             const configs = [
-                makeConfig('MODEL_PLACEHOLDER_M535', { tagTitle: 'New', tagDescription: 'Flagship' }),
-                makeConfig('MODEL_PLACEHOLDER_M401'),
+                makeModelConfig('MODEL_PLACEHOLDER_M535', { tagTitle: 'New', tagDescription: 'Flagship' }),
+                makeModelConfig('MODEL_PLACEHOLDER_M401'),
             ];
             const store = new DailyStore();
             store.restoreSnapshot({
@@ -2527,12 +2423,12 @@ describe('[tabs-meta-ux-tooltips]', () => {
                 },
             });
             const combined = [
-                buildModelsTabContent(makeUserInfo(), configs, {
+                buildModelsTabContent(makeUserStatusInfo(), configs, {
                     orchestratorSettings: SAMPLE_ORCH,
                     quotaSummary: SAMPLE_QUOTA_SUMMARY,
                     quotaRunways: SAMPLE_RUNWAYS,
                 }),
-                buildProfileContent(makeUserInfo(), 15),
+                buildProfileContent(makeUserStatusInfo(), 15),
                 buildCalendarTabContent(store, 2026, 11, { selectedDate: '2026-11-20', now: new Date(2026, 10, 20, 12, 0), language: 'both' }),
                 buildSettingsContent(configs, undefined, undefined, { surface: 'app-sidecar', updateStatus: { status: 'error', error: 'Timeout' } }),
                 buildAboutTabContent('1.17.11', { surface: 'app-sidecar', updateStatus: { status: 'error', error: 'Timeout' } }),

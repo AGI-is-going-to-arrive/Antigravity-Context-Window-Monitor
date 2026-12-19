@@ -1,7 +1,7 @@
 // ─── GM Summary ──────────────────────────────────────────────────────────────
 // Summary aggregation, filtering, normalization, and merge utilities.
 
-import { normalizeModelDisplayName } from '../models';
+import { memoizeCatalogLookup, normalizeModelDisplayName } from '../models';
 import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from '../telemetry-metrics';
 import type {
     GMCallEntry,
@@ -10,7 +10,10 @@ import type {
     GMSummary,
     TokenBreakdownGroup,
 } from './types';
-import { addCacheWriteTotals, cacheWriteTotals, cloneTokenBreakdownGroups, type CacheWriteTotals } from './types';
+import {
+    addCacheWriteTotals, cacheWriteTotals, cloneConversationData, cloneReadOnlyConversationData,
+    cloneTokenBreakdownGroups, type CacheWriteTotals,
+} from './types';
 
 /** Maximum number of recent error messages to keep */
 export const MAX_RECENT_ERRORS = 20;
@@ -457,9 +460,15 @@ export function mergeGMModelStats(target: GMModelStats, source: GMModelStats): v
     if (source.contextWindowCapacity > 0) { target.contextWindowCapacity = source.contextWindowCapacity; }
 }
 
-function normalizedCall(call: GMCallEntry) {
+// The live model catalog and the short-ID preference can change between
+// reads. Reuse lookups only for the duration of this synchronous projection.
+export function summaryDisplayNames() {
+    return memoizeCatalogLookup(raw => normalizeModelDisplayName(raw) || raw, 'batch');
+}
+
+function normalizedCall(call: GMCallEntry, display: (value: string) => string) {
     const model = call.modelDisplay || call.model;
-    return { ...call, modelDisplay: normalizeModelDisplayName(model) || model };
+    return { ...call, modelDisplay: display(model) };
 }
 
 const broadcastFields = [
@@ -479,6 +488,7 @@ export function sameGMSummaryContent(previous: GMSummary, current: GMSummary): b
     }));
     if (metadata(previous) !== metadata(current)) { return false; }
 
+    const display = summaryDisplayNames();
     for (let i = 0; i < current.conversations.length; i++) {
         const before = previous.conversations[i].calls;
         const after = current.conversations[i].calls;
@@ -487,8 +497,8 @@ export function sameGMSummaryContent(previous: GMSummary, current: GMSummary): b
         const compared = new Map<object, Set<object>>();
         for (let j = 0; j < before.length; j++) {
             if (before[j] === after[j]) { continue; }
-            const left: Record<string, unknown> = normalizedCall(before[j]);
-            const right: Record<string, unknown> = normalizedCall(after[j]);
+            const left: Record<string, unknown> = normalizedCall(before[j], display);
+            const right: Record<string, unknown> = normalizedCall(after[j], display);
             for (const field of broadcastFields) {
                 const a = left[field], b = right[field];
                 if (!a || !b || typeof a !== 'object' || typeof b !== 'object') { continue; }
@@ -508,14 +518,43 @@ export function sameGMSummaryContent(previous: GMSummary, current: GMSummary): b
 }
 
 export function normalizeGMSummary(summary: GMSummary): GMSummary {
-    const normalizedConversations = summary.conversations.map(conversation => ({
+    const display = summaryDisplayNames();
+    const view = normalizeSummaryFields(summary, display);
+    view.conversations = summary.conversations.map(conversation => ({
         ...conversation,
-        calls: conversation.calls.map(normalizedCall),
+        calls: conversation.calls.map(call => normalizedCall(call, display)),
     }));
+    return view;
+}
 
+/** Each reader gets fresh calls. Normalize the detached calls directly so a
+ * transient panel read never materializes a second full set of call objects.
+ * Cached summaries already contain normalized labels, including live aliases. */
+export function copySummary(summary: GMSummary, mode?: 'readonly', normalized = false): GMSummary {
+    const display = normalized ? (name: string) => name : summaryDisplayNames();
+    const view = normalizeSummaryFields(summary, display);
+    view.conversations = summary.conversations.map(mode === 'readonly' ? cloneReadOnlyConversationData : cloneConversationData);
+    if (!normalized) {
+        for (const conversation of view.conversations) {
+            for (const call of conversation.calls) {
+                call.modelDisplay = display(call.modelDisplay || call.model);
+            }
+        }
+    }
+    for (const field of ['toolCallCountsByConv', 'retryErrorCodesByConv'] as const) {
+        const counts = summary[field];
+        if (counts) { view[field] = Object.fromEntries(Object.entries(counts).map(([id, row]) => [id, { ...row }])); }
+    }
+    if (summary.recentErrorEntries) { view.recentErrorEntries = summary.recentErrorEntries.map(row => ({ ...row })); }
+    if (summary.uniqueErrors) { view.uniqueErrors = summary.uniqueErrors.map(row => ({ ...row })); }
+    if (summary.toolCatalog) { view.toolCatalog = summary.toolCatalog.map(row => ({ ...row })); }
+    return view;
+}
+
+function normalizeSummaryFields(summary: GMSummary, display: (name: string) => string): GMSummary {
     const modelBreakdown: Record<string, GMModelStats> = {};
     for (const [name, stats] of Object.entries(summary.modelBreakdown)) {
-        const key = normalizeModelDisplayName(name) || name;
+        const key = display(name);
         const existing = modelBreakdown[key];
         if (existing) {
             mergeGMModelStats(existing, stats);
@@ -530,11 +569,10 @@ export function normalizeGMSummary(summary: GMSummary): GMSummary {
 
     return {
         ...summary,
-        conversations: normalizedConversations,
         modelBreakdown,
         contextGrowth: summary.contextGrowth.map(point => ({
             ...point,
-            model: normalizeModelDisplayName(point.model) || point.model,
+            model: display(point.model),
         })),
         latestTokenBreakdown: cloneTokenBreakdownGroups(summary.latestTokenBreakdown),
         stopReasonCounts: { ...summary.stopReasonCounts },

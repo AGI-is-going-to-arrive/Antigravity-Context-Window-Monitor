@@ -3914,6 +3914,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
     function closeTopBarPopover(): void {
         clearTopBarHoverTimers();
         state.topBarActiveView = null;
+        stopCountdown();
         state.topBarPinned = false;
         if (state.topBarRefs) {
             state.topBarRefs.quotaPopover.classList.remove('is-open');
@@ -4571,7 +4572,24 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         return card;
     }
 
+    function stopCountdown(): void {
+        if (state.countdownTimer !== null) {
+            clearInterval(state.countdownTimer);
+            state.countdownTimer = null;
+        }
+    }
+
     function updateQuotaMetaClock(): void {
+        // The clock is inside the popover. The composer and collapsed pills
+        // do not need a one-second wakeup, even when both overlays are enabled.
+        if (!state.topBarActiveView || !state.countdownSec || !state.topBarRefs || !state.payload) {
+            stopCountdown();
+        } else if (state.countdownTimer === null) {
+            state.countdownTimer = setInterval(() => {
+                if (state.countdownSec) { state.countdownSec--; }
+                updateQuotaMetaClock();
+            }, 1000);
+        }
         if (!state.topBarRefs || !state.payload) { return; }
         const lang = state.payload.language || 'both';
         const parts: string[] = [];
@@ -5880,14 +5898,6 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 state.themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style', 'data-theme', 'data-agy-theme', 'data-vscode-theme-kind', 'data-contrast'] });
             }
         }
-        if (!state.countdownTimer) {
-            state.countdownTimer = setInterval(() => {
-                if (state.topBarActiveView && typeof state.countdownSec === 'number' && state.countdownSec > 0) {
-                    state.countdownSec -= 1;
-                    updateQuotaMetaClock();
-                }
-            }, 1000);
-        }
     }
 
     function stopObserversIfIdle(): void {
@@ -5899,7 +5909,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         if (state.reanchorTimer) { clearTimeout(state.reanchorTimer); state.reanchorTimer = null; }
         if (state.sidebarTransitionTimer) { clearTimeout(state.sidebarTransitionTimer); state.sidebarTransitionTimer = null; }
         cancelScheduledLayoutSync();
-        if (state.countdownTimer) { clearInterval(state.countdownTimer); state.countdownTimer = null; }
+        stopCountdown();
         clearComposerHoverTimers();
         clearTopBarHoverTimers();
         if (state.focusSyncTimer) { clearTimeout(state.focusSyncTimer); state.focusSyncTimer = null; }

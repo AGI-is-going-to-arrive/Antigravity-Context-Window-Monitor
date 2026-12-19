@@ -1,5 +1,6 @@
+import { MiniDoc, MiniEl } from './helpers/ui-refresh-dom';
 import { makeModelConfig, makeUserStatusInfo } from './helpers/factories';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CURRENCY_CODES } from '../src/core/currency';
 import { QUOTA_CAP_DISCLAIMER_EN, QuotaCapEstimator } from '../src/core/quota-cap-estimator';
 import {
@@ -71,162 +72,48 @@ function makeConfigs(): ModelConfig[] {
 }
 
 function makeQuotaSummary(overrides?: { gemini5h?: number; gemini7d?: number; premium5h?: number; premium7d?: number }): UserQuotaSummary {
-    const g5 = overrides?.gemini5h ?? 0.90;
-    const g7 = overrides?.gemini7d ?? 0.92;
-    const p5 = overrides?.premium5h ?? 1.0;
-    const p7 = overrides?.premium7d ?? 0.80;
-    return {
-        groups: [
-            {
-                pool: 'gemini',
-                displayName: 'Gemini Models',
-                fiveHour: {
-                    bucketId: 'gemini-5h',
-                    window: '5h',
-                    displayName: '5-Hour',
-                    remainingFraction: g5,
-                    resetTime: RESET_5H,
-                    resetAt: Date.parse(RESET_5H),
-                },
-                weekly: {
-                    bucketId: 'gemini-weekly',
-                    window: 'weekly',
-                    displayName: 'Weekly',
-                    remainingFraction: g7,
-                    resetTime: RESET_7D,
-                    resetAt: Date.parse(RESET_7D),
-                },
-                buckets: [],
-            },
-            {
-                pool: 'premium',
-                displayName: 'Claude and GPT models',
-                fiveHour: {
-                    bucketId: '3p-5h',
-                    window: '5h',
-                    displayName: '5-Hour',
-                    remainingFraction: p5,
-                    resetTime: null,
-                    resetAt: null,
-                },
-                weekly: {
-                    bucketId: '3p-weekly',
-                    window: 'weekly',
-                    displayName: 'Weekly',
-                    remainingFraction: p7,
-                    resetTime: RESET_7D,
-                    resetAt: Date.parse(RESET_7D),
-                },
-                buckets: [],
-            },
-        ],
-    };
+    function bucket(id: string, window: '5h' | 'weekly', remainingFraction: number, resetTime: string | null) {
+        return {
+            bucketId: id + '-' + window, window, displayName: window === '5h' ? '5-Hour' : 'Weekly',
+            remainingFraction, resetTime, resetAt: resetTime === null ? null : Date.parse(resetTime),
+        };
+    }
+    return { groups: [
+        {
+            pool: 'gemini', displayName: 'Gemini Models', buckets: [],
+            fiveHour: bucket('gemini', '5h', overrides?.gemini5h ?? .90, RESET_5H),
+            weekly: bucket('gemini', 'weekly', overrides?.gemini7d ?? .92, RESET_7D),
+        },
+        {
+            pool: 'premium', displayName: 'Claude and GPT models', buckets: [],
+            fiveHour: bucket('3p', '5h', overrides?.premium5h ?? 1, null),
+            weekly: bucket('3p', 'weekly', overrides?.premium7d ?? .80, RESET_7D),
+        },
+    ] };
 }
 
 function makeSeededEstimator(account = 'alice.secret@example.com'): QuotaCapEstimator {
     const est = new QuotaCapEstimator();
-
-    // Seed 2 historical settled 5h cycles for Gemini (~$50 & ~$52 cap, 80% cache hit, Gemini 4 Neon)
-    // Keep intra-cycle observation intervals <= 30m (< 2h OFFLINE_GAP_MS)!
-    const ep1 = Date.parse('2026-12-03T18:00:00.000Z');
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '5h',
-        remainingFraction: 1.0,
-        resetEpoch: ep1,
-        isFreshReset: true,
-        observedAtMs: ep1 - 3_600_000,
-    });
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '5h',
-        remainingFraction: 0.80,
-        resetEpoch: ep1,
-        observedAtMs: ep1 - 1_800_000,
-        costUsdDelta: 10.0,
-        localCallCount: 8,
-        inputTokensDelta: 20_000,
-        cacheReadTokensDelta: 80_000,
-        outputTokensDelta: 5_000,
-        dominantModelHint: 'gemini-4-neon',
-    });
-    const ep2 = Date.parse('2026-12-04T02:00:00.000Z');
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '5h',
-        remainingFraction: 1.0,
-        resetEpoch: ep2,
-        isFreshReset: true,
-        observedAtMs: ep2 - 3_600_000,
-    });
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '5h',
-        remainingFraction: 0.80,
-        resetEpoch: ep2,
-        observedAtMs: ep2 - 1_800_000,
-        costUsdDelta: 10.4,
-        localCallCount: 9,
-        inputTokensDelta: 18_000,
-        cacheReadTokensDelta: 82_000,
-        outputTokensDelta: 6_000,
-        dominantModelHint: 'gemini-4-neon',
-    });
-
-    // Current live 5h cycle for Gemini: 10% burn for $3.90 => ~$39.00 cap (-23.5% shrunk vs ~$51 median!)
-    const ep3 = Date.parse(RESET_5H);
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '5h',
-        remainingFraction: 1.0,
-        resetEpoch: ep3,
-        isFreshReset: true,
-        observedAtMs: REF_NOW - 1_800_000,
-    });
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '5h',
-        remainingFraction: 0.90,
-        resetEpoch: ep3,
-        observedAtMs: REF_NOW,
-        costUsdDelta: 3.9,
-        localCallCount: 6,
-        inputTokensDelta: 15_000,
-        cacheReadTokensDelta: 65_000,
-        outputTokensDelta: 4_000,
-        dominantModelHint: 'gemini-4-neon',
-    });
-
-    // Gemini 7d live cycle: 8% burn for $12.80 => ~$160.00 cap
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '7d',
-        remainingFraction: 1.0,
-        resetTime: RESET_7D,
-        isFreshReset: true,
-        observedAtMs: REF_NOW - 1_800_000,
-    });
-    est.observe({
-        account,
-        pool: 'gemini',
-        window: '7d',
-        remainingFraction: 0.92,
-        resetTime: RESET_7D,
-        observedAtMs: REF_NOW,
-        costUsdDelta: 12.8,
-        localCallCount: 20,
-        inputTokensDelta: 40_000,
-        cacheReadTokensDelta: 160_000,
-        outputTokensDelta: 12_000,
-        dominantModelHint: 'gemini-4-neon',
-    });
+    // Two settled 5h cycles (~$50, ~$52), a smaller active 5h cycle (~$39) and
+    // an independent weekly cycle (~$160). Each pair spans 30 minutes.
+    const first = Date.parse('2026-12-03T18:00:00.000Z');
+    const second = Date.parse('2026-12-04T02:00:00.000Z');
+    const short = (resetEpoch: number) => ({ window: '5h' as const, resetEpoch });
+    const weekly = { window: '7d' as const, resetTime: RESET_7D };
+    for (const { cycle, at, left, cost, calls, input, cache, output } of [
+        { cycle: short(first), at: first - 1_800_000, left: .80, cost: 10, calls: 8, input: 20_000, cache: 80_000, output: 5_000 },
+        { cycle: short(second), at: second - 1_800_000, left: .80, cost: 10.4, calls: 9, input: 18_000, cache: 82_000, output: 6_000 },
+        { cycle: short(Date.parse(RESET_5H)), at: REF_NOW, left: .90, cost: 3.9, calls: 6, input: 15_000, cache: 65_000, output: 4_000 },
+        { cycle: weekly, at: REF_NOW, left: .92, cost: 12.8, calls: 20, input: 40_000, cache: 160_000, output: 12_000 },
+    ]) {
+        const key = { account, pool: 'gemini', ...cycle };
+        est.observe({ ...key, remainingFraction: 1, isFreshReset: true, observedAtMs: at - 1_800_000 });
+        est.observe({
+            ...key, remainingFraction: left, observedAtMs: at, costUsdDelta: cost, localCallCount: calls,
+            inputTokensDelta: input, cacheReadTokensDelta: cache, outputTokensDelta: output,
+            dominantModelHint: 'gemini-4-neon',
+        });
+    }
 
     // Premium 5h: untouched 1.0, with pinned baseline $18.00
     est.pinBaseline({ account, pool: 'premium', window: '5h' }, { impliedCapUsd: 18.0 }, REF_NOW - 10_000);
@@ -276,290 +163,33 @@ function makeUserInfo(email = 'alice.secret@example.com'): UserStatusInfo {
     });
 }
 
-// ─── Minimal DOM Harness for Direct TypeScript `mountWebviewClient` Verification ─
-
-class MiniClassList {
-    constructor(private el: MiniEl) {}
-    private set(): Set<string> {
-        return new Set((this.el.getAttribute('class') || '').split(/\s+/).filter(Boolean));
-    }
-    private write(s: Set<string>): void {
-        this.el.setAttribute('class', [...s].join(' '));
-    }
-    add(...tokens: string[]): void { const s = this.set(); for (const t of tokens) { if (t) { s.add(t); } } this.write(s); }
-    remove(...tokens: string[]): void { const s = this.set(); for (const t of tokens) { s.delete(t); } this.write(s); }
-    contains(token: string): boolean { return this.set().has(token); }
-    toggle(token: string, force?: boolean): boolean {
-        const s = this.set();
-        const next = force !== undefined ? force : !s.has(token);
-        if (next) { s.add(token); } else { s.delete(token); }
-        this.write(s);
-        return next;
-    }
-}
-
-class MiniEl {
-    tagName: string;
-    attrs = new Map<string, string>();
-    dataset: Record<string, string> = {};
-    children: MiniEl[] = [];
-    parentElement: MiniEl | null = null;
-    listeners = new Map<string, Array<(e: any) => void>>();
-    classList: MiniClassList;
-    style: Record<string, any> = { setProperty: () => {} };
-    hidden = false;
-    disabled = false;
-    checked = false;
-    open = false;
-    value = '';
-    defaultValue = '';
-    type = '';
-    scrollTop = 0;
-    scrollWidth = 100;
-    clientWidth = 100;
-    offsetHeight = 48;
-    private _text = '';
-    private _innerHTML = '';
-
-    constructor(tag: string, public doc: MiniDoc) {
-        this.tagName = tag.toUpperCase();
-        this.classList = new MiniClassList(this);
-    }
-    get id(): string { return this.attrs.get('id') || ''; }
-    set id(v: string) { this.setAttribute('id', v); }
-    get className(): string { return this.attrs.get('class') || ''; }
-    set className(v: string) { this.setAttribute('class', v); }
-    get textContent(): string {
-        if (this.children.length > 0) {
-            return this.children.map(c => c.textContent).join('');
-        }
-        return this._text;
-    }
-    set textContent(v: string) {
-        this._text = String(v ?? '');
-        this.children = [];
-    }
-    get innerHTML(): string { return this._innerHTML; }
-    set innerHTML(v: string) {
-        this._innerHTML = String(v ?? '');
-        this.children = [];
-        if (this.onInnerHtmlAssigned) {
-            this.onInnerHtmlAssigned(this._innerHTML, this);
-        }
-    }
-    onInnerHtmlAssigned?: (html: string, el: MiniEl) => void;
-
-    setAttribute(k: string, v: string): void {
-        const str = String(v);
-        this.attrs.set(k, str);
-        if (k === 'hidden') { this.hidden = true; }
-        if (k === 'disabled') { this.disabled = true; }
-        if (k === 'checked') { this.checked = true; }
-        if (k.startsWith('data-')) {
-            const camel = k.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
-            this.dataset[camel] = str;
-        }
-    }
-    getAttribute(k: string): string | null { return this.attrs.has(k) ? this.attrs.get(k)! : null; }
-    hasAttribute(k: string): boolean { return this.attrs.has(k); }
-    removeAttribute(k: string): void {
-        this.attrs.delete(k);
-        if (k === 'hidden') { this.hidden = false; }
-        if (k === 'disabled') { this.disabled = false; }
-        if (k.startsWith('data-')) {
-            const camel = k.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
-            delete this.dataset[camel];
-        }
-    }
-    appendChild(child: MiniEl): MiniEl {
-        child.parentElement = this;
-        this.children.push(child);
-        return child;
-    }
-    removeChild(child: MiniEl): MiniEl {
-        const idx = this.children.indexOf(child);
-        if (idx >= 0) { this.children.splice(idx, 1); child.parentElement = null; }
-        return child;
-    }
-    remove(): void { this.parentElement?.removeChild(this); }
-    contains(other: MiniEl | null): boolean {
-        let cur: MiniEl | null = other;
-        while (cur) { if (cur === this) { return true; } cur = cur.parentElement; }
-        return false;
-    }
-    focus(): void { this.doc.activeElement = this; }
-    scrollIntoView(): void {}
-    addEventListener(type: string, fn: (e: any) => void): void {
-        const arr = this.listeners.get(type) || [];
-        arr.push(fn);
-        this.listeners.set(type, arr);
-    }
-    removeEventListener(type: string, fn: (e: any) => void): void {
-        const arr = this.listeners.get(type);
-        if (!arr) { return; }
-        const idx = arr.indexOf(fn);
-        if (idx >= 0) { arr.splice(idx, 1); }
-    }
-    matches(selector: string): boolean {
-        return selector.split(',').map(s => s.trim()).filter(Boolean).some(part => this.matchSimple(part));
-    }
-    private matchSimple(sel: string): boolean {
-        let rest = sel.trim();
-        if (rest.includes(' ')) {
-            const tokens = rest.split(/\s+/);
-            const last = tokens[tokens.length - 1];
-            if (!this.matchSimple(last)) { return false; }
-            let anc = this.parentElement;
-            const ancSel = tokens.slice(0, -1).join(' ');
-            while (anc) { if (anc.matchSimple(ancSel)) { return true; } anc = anc.parentElement; }
-            return false;
-        }
-        const tagM = /^([a-z0-9]+)/i.exec(rest);
-        if (tagM) {
-            if (this.tagName !== tagM[1].toUpperCase()) { return false; }
-            rest = rest.slice(tagM[0].length);
-        }
-        while (rest.length > 0) {
-            if (rest.startsWith('#')) {
-                const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
-                if (!m || this.id !== m[1]) { return false; }
-                rest = rest.slice(m[0].length);
-            } else if (rest.startsWith('.')) {
-                const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
-                if (!m || !this.classList.contains(m[1])) { return false; }
-                rest = rest.slice(m[0].length);
-            } else if (rest.startsWith('[')) {
-                const m = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/.exec(rest);
-                if (!m) { return false; }
-                const v = this.getAttribute(m[1]);
-                if (m[2] !== undefined ? v !== m[2] : v === null) { return false; }
-                rest = rest.slice(m[0].length);
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-    closest(selector: string): MiniEl | null {
-        let cur: MiniEl | null = this;
-        while (cur) { if (cur.matches(selector)) { return cur; } cur = cur.parentElement; }
-        return null;
-    }
-    querySelectorAll(selector: string): MiniEl[] {
-        const out: MiniEl[] = [];
-        const walk = (node: MiniEl) => {
-            for (const c of node.children) {
-                if (c.matches(selector)) { out.push(c); }
-                walk(c);
-            }
-        };
-        walk(this);
-        return out;
-    }
-    querySelector(selector: string): MiniEl | null { return this.querySelectorAll(selector)[0] || null; }
-    dispatch(type: string, extra: Record<string, unknown> = {}): void {
-        const ev = {
-            type,
-            target: this,
-            currentTarget: this,
-            preventDefault: () => {},
-            stopPropagation: () => {},
-            ...extra,
-        };
-        let cur: MiniEl | null = this;
-        while (cur) {
-            for (const fn of cur.listeners.get(type) || []) { fn.call(cur, ev); }
-            cur = cur.parentElement;
-        }
-        for (const fn of this.doc.listeners.get(type) || []) { fn(ev); }
-    }
-}
-
-class MiniDoc {
-    documentElement: MiniEl;
-    head: MiniEl;
-    body: MiniEl;
-    activeElement: MiniEl | null = null;
-    listeners = new Map<string, Array<(e: any) => void>>();
-    constructor() {
-        this.documentElement = new MiniEl('html', this);
-        this.head = new MiniEl('head', this);
-        this.body = new MiniEl('body', this);
-        this.documentElement.appendChild(this.head);
-        this.documentElement.appendChild(this.body);
-    }
-    createElement(tag: string): MiniEl { return new MiniEl(tag, this); }
-    createTextNode(text: string): MiniEl { const t = new MiniEl('#text', this); t.textContent = text; return t; }
-    getElementById(id: string): MiniEl | null {
-        const walk = (n: MiniEl): MiniEl | null => {
-            if (n.id === id) { return n; }
-            for (const c of n.children) { const r = walk(c); if (r) { return r; } }
-            return null;
-        };
-        return walk(this.documentElement);
-    }
-    querySelectorAll(sel: string): MiniEl[] { return this.documentElement.querySelectorAll(sel); }
-    querySelector(sel: string): MiniEl | null { return this.documentElement.querySelector(sel); }
-    addEventListener(type: string, fn: (e: any) => void): void {
-        const arr = this.listeners.get(type) || [];
-        arr.push(fn);
-        this.listeners.set(type, arr);
-    }
-    removeEventListener(type: string, fn: (e: any) => void): void {
-        const arr = this.listeners.get(type);
-        if (!arr) { return; }
-        const idx = arr.indexOf(fn);
-        if (idx >= 0) { arr.splice(idx, 1); }
-    }
-}
-
 function buildRecentCallsDomSubtree(doc: MiniDoc, parent: MiniEl): void {
     const card = doc.createElement('div');
     card.className = 'recent-calls-card';
     card.setAttribute('id', 'recentCallsLedger');
     card.setAttribute('data-rc-scope', 'today');
 
-    const rToday = doc.createElement('input');
-    rToday.type = 'radio';
-    rToday.setAttribute('id', 'rcScopeTodayRadio');
-    rToday.checked = true;
-    card.appendChild(rToday);
-
-    const rAll = doc.createElement('input');
-    rAll.type = 'radio';
-    rAll.setAttribute('id', 'rcScopeAllRadio');
-    rAll.checked = false;
-    card.appendChild(rAll);
-
     const bar = doc.createElement('div');
     bar.className = 'rc-scope-bar';
-    const bToday = doc.createElement('label');
-    bToday.setAttribute('id', 'rcScopeBtnToday');
-    bToday.setAttribute('for', 'rcScopeTodayRadio');
-    bToday.setAttribute('data-action', 'toggleRecentCallsScope');
-    bToday.setAttribute('data-rc-scope-value', 'today');
-    bToday.classList.add('is-active');
-    bar.appendChild(bToday);
-
-    const bAll = doc.createElement('label');
-    bAll.setAttribute('id', 'rcScopeBtnAll');
-    bAll.setAttribute('for', 'rcScopeAllRadio');
-    bAll.setAttribute('data-action', 'toggleRecentCallsScope');
-    bAll.setAttribute('data-rc-scope-value', 'all');
-    bar.appendChild(bAll);
+    for (const [scope, suffix] of [['today', 'Today'], ['all', 'All']]) {
+        const radio = card.appendChild(doc.createElement('input'));
+        radio.type = 'radio';
+        radio.id = 'rcScope' + suffix + 'Radio';
+        radio.checked = scope === 'today';
+        const option = bar.appendChild(doc.createElement('label'));
+        option.id = 'rcScopeBtn' + suffix;
+        option.setAttribute('for', radio.id);
+        option.setAttribute('data-action', 'toggleRecentCallsScope');
+        option.setAttribute('data-rc-scope-value', scope);
+        option.classList.toggle('is-active', radio.checked);
+    }
     card.appendChild(bar);
-
-    const trToday = doc.createElement('tr');
-    trToday.setAttribute('id', 'rcRowToday');
-    trToday.setAttribute('data-rc-scope-row', 'today');
-    trToday.setAttribute('data-gm-anomalies', '');
-    card.appendChild(trToday);
-
-    const trOld = doc.createElement('tr');
-    trOld.setAttribute('id', 'rcRowCrossDay');
-    trOld.setAttribute('data-rc-scope-row', 'cross-day');
-    trOld.setAttribute('data-gm-anomalies', '');
-    card.appendChild(trOld);
+    for (const [id, scope] of [['rcRowToday', 'today'], ['rcRowCrossDay', 'cross-day']]) {
+        const row = card.appendChild(doc.createElement('tr'));
+        row.id = id;
+        row.setAttribute('data-rc-scope-row', scope);
+        row.setAttribute('data-gm-anomalies', '');
+    }
 
     const emptyBanner = doc.createElement('div');
     emptyBanner.className = 'rc-empty-today-banner';
@@ -1051,21 +681,7 @@ describe('[webview-quota-cap-v1184] Panels, HUD, Settings, Exports & Client Inte
     });
 
     describe('6. Webview Client Interactivity (IDE postMessage + App Sidecar Bridge + Morph Persistence)', () => {
-        const prevWin = (globalThis as Record<string, unknown>).window;
-        const prevDoc = (globalThis as Record<string, unknown>).document;
-        const prevEl = (globalThis as Record<string, unknown>).Element;
-        const prevNode = (globalThis as Record<string, unknown>).Node;
-
-        afterEach(() => {
-            if (prevWin === undefined) { delete (globalThis as Record<string, unknown>).window; }
-            else { (globalThis as Record<string, unknown>).window = prevWin; }
-            if (prevDoc === undefined) { delete (globalThis as Record<string, unknown>).document; }
-            else { (globalThis as Record<string, unknown>).document = prevDoc; }
-            if (prevEl === undefined) { delete (globalThis as Record<string, unknown>).Element; }
-            else { (globalThis as Record<string, unknown>).Element = prevEl; }
-            if (prevNode === undefined) { delete (globalThis as Record<string, unknown>).Node; }
-            else { (globalThis as Record<string, unknown>).Node = prevNode; }
-        });
+        afterEach(() => { vi.unstubAllGlobals(); });
 
         function extractBootstrapConfig(buildId: string) {
             const script = getScript({ buildId });
@@ -1227,10 +843,10 @@ describe('[webview-quota-cap-v1184] Panels, HUD, Settings, Exports & Client Inte
                 };
             }
 
-            (globalThis as Record<string, unknown>).window = win;
-            (globalThis as Record<string, unknown>).document = doc;
-            (globalThis as Record<string, unknown>).Element = MiniEl;
-            (globalThis as Record<string, unknown>).Node = MiniEl;
+            vi.stubGlobal('window', win);
+            vi.stubGlobal('document', doc);
+            vi.stubGlobal('Element', MiniEl);
+            vi.stubGlobal('Node', MiniEl);
 
             const cfg = extractBootstrapConfig(buildId);
             const handle = mountWebviewClient(cfg);

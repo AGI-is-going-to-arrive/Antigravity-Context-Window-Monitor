@@ -519,10 +519,12 @@ function requestRpcStreamFirstFrame(
             return;
         }
 
+        let fragments: Buffer[] | undefined;
         let settled = false;
         let onAbort: (() => void) | undefined;
         let timer: NodeJS.Timeout | undefined;
         const cleanup = () => {
+            fragments = undefined;
             if (timer) {
                 clearTimeout(timer);
                 timer = undefined;
@@ -596,19 +598,35 @@ function requestRpcStreamFirstFrame(
                 return;
             }
 
-            let acc: Buffer = Buffer.alloc(0);
+            // Do not recopy the entire partial frame on every network event.
+            // Decode once the header arrives and once more when its payload is complete.
+            let received = 0;
+            let required = 5;
             res.on('data', (chunk: Buffer | string) => {
-                if (settled) { return; }
+                if (settled || !chunk.length) { return; }
                 const chunkBuf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-                if (acc.length + chunkBuf.length > MAX_RESPONSE_BODY_SIZE) {
+                received += chunkBuf.length;
+                if (received > MAX_RESPONSE_BODY_SIZE) {
                     safeReject(new Error(`RPC stream response exceeded ${MAX_RESPONSE_BODY_SIZE} bytes`));
                     req.destroy();
                     return;
                 }
-                acc = acc.length === 0 ? chunkBuf : Buffer.concat([acc, chunkBuf]);
+                if (received < required) {
+                    (fragments ??= []).push(chunkBuf);
+                    return;
+                }
                 try {
+                    let acc = chunkBuf;
+                    if (fragments) {
+                        fragments.push(chunkBuf);
+                        acc = Buffer.concat(fragments, required === 5 ? received : required);
+                    }
                     const decoded = decodeConnectFirstFrame(acc, knownSecrets);
-                    if (!decoded.done) { return; }
+                    if (!decoded.done) {
+                        required = 5 + acc.readUInt32BE(1);
+                        fragments = [acc];
+                        return;
+                    }
                     if (decoded.endStream) {
                         const errObj = decoded.payload.error as Record<string, unknown> | undefined;
                         const errCode = typeof errObj?.code === 'string' ? errObj.code.toUpperCase() : '';

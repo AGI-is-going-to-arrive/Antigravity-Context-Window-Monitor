@@ -1,3 +1,4 @@
+import { makeGeminiProUsage } from './helpers/host-sync';
 import { makeUserStatusInfo } from './helpers/factories';
 import { httpRequest, pairStandaloneSession } from './helpers/standalone';
 import * as fs from 'fs';
@@ -101,39 +102,12 @@ function makeTrajectory(overrides: Partial<TrajectorySummary> = {}): TrajectoryS
 }
 
 function makeUsage(traj: TrajectorySummary): ContextUsage {
-    return {
-        tokenUsageSource: 'planner',
-        cascadeId: traj.cascadeId,
-        title: traj.summary,
-        model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
-        modelDisplayName: 'Gemini 3.1 Pro (High)',
+    return makeGeminiProUsage(traj, {
         contextUsed: 64_000,
         totalOutputTokens: 2_000,
         totalToolCallOutputTokens: 4_000,
-        contextLimit: 256_000,
         usagePercent: 25,
-        stepCount: traj.stepCount,
-        lastModifiedTime: traj.lastModifiedTime,
-        status: traj.status,
-        isEstimated: false,
-        lastModelUsage: null,
-        checkpointModel: '',
-        estimatedDeltaSinceCheckpoint: 0,
-        imageGenStepCount: 0,
-        imageGenerationModels: [],
-        imageGenerationIncomplete: false,
-        imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-        compressionDetected: false,
-        checkpointCompressionDrop: 0,
-        hasGaps: false,
-        createdTime: traj.createdTime,
-        lastUserInputTime: traj.lastUserInputTime,
-        lastUserInputStepIndex: traj.lastUserInputStepIndex,
-        repositoryName: traj.repositoryName,
-        gitOriginUrl: traj.gitOriginUrl,
-        branchName: traj.branchName,
-        gitRootUri: traj.gitRootUri,
-    };
+    });
 }
 
 let fixtureHome: string;

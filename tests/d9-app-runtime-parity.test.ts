@@ -1,3 +1,5 @@
+import { makeGeminiProUsage } from './helpers/host-sync';
+import { createFakeDomContext } from './helpers/overlay-dom';
 import { createFastDurableState, makeModelConfig, makeUserStatusInfo } from './helpers/factories';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -27,268 +29,6 @@ import type { LSInfo } from '../src/discovery';
 import type { GMCallEntry, GMSummary } from '../src/gm/types';
 import { getContextUsage, readUnlistedMemberStepCount, type ContextUsage, type FullUserStatus,
     type RawGeneratorMetadataEntry, type TrajectorySummary } from '../src/tracker';
-
-// ─── Minimal Synthetic DOM + Shadow DOM Harness (Parity with CDP Browser) ───
-
-class FakeElement {
-    readonly nodeType = 1;
-    readonly tagName: string;
-    id = '';
-    className = '';
-    textContent = '';
-    parentNode: FakeElement | null = null;
-    childNodes: FakeElement[] = [];
-    shadowRoot: FakeElement | null = null;
-    attributes = new Map<string, string>();
-    style: Record<string, string> = {};
-    listeners = new Map<string, Array<(ev: unknown) => void>>();
-    type = '';
-    hidden = false;
-
-    constructor(tag: string) {
-        this.tagName = tag.toUpperCase();
-    }
-
-    get parentElement(): FakeElement | null { return this.parentNode; }
-    get firstChild(): FakeElement | null { return this.childNodes[0] ?? null; }
-    get firstElementChild(): FakeElement | null { return this.childNodes.find(n => n.nodeType === 1) ?? null; }
-    get lastElementChild(): FakeElement | null {
-        for (let i = this.childNodes.length - 1; i >= 0; i--) {
-            if (this.childNodes[i].nodeType === 1) { return this.childNodes[i]; }
-        }
-        return null;
-    }
-    get nextSibling(): FakeElement | null {
-        if (!this.parentNode) { return null; }
-        const idx = this.parentNode.childNodes.indexOf(this);
-        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
-    }
-    get isConnected(): boolean {
-        let cur: FakeElement | null = this;
-        while (cur) {
-            if (cur.tagName === 'BODY' || cur.tagName === 'HTML') { return true; }
-            cur = cur.parentNode;
-        }
-        return false;
-    }
-
-    get classList() {
-        const self = this;
-        const list = () => self.className.split(/\s+/).filter(Boolean);
-        return {
-            add(...names: string[]) {
-                const cur = new Set(list());
-                for (const n of names) { if (n) { cur.add(n); } }
-                self.className = [...cur].join(' ');
-            },
-            remove(...names: string[]) {
-                const cur = new Set(list());
-                for (const n of names) { cur.delete(n); }
-                self.className = [...cur].join(' ');
-            },
-            toggle(name: string, force?: boolean) {
-                const cur = new Set(list());
-                const next = force !== undefined ? force : !cur.has(name);
-                if (next) { cur.add(name); } else { cur.delete(name); }
-                self.className = [...cur].join(' ');
-                return next;
-            },
-            contains(name: string) {
-                return list().includes(name);
-            },
-        };
-    }
-
-    appendChild(child: FakeElement): FakeElement {
-        if (child.parentNode) { child.parentNode.removeChild(child); }
-        child.parentNode = this;
-        this.childNodes.push(child);
-        return child;
-    }
-
-    insertBefore(child: FakeElement, ref: FakeElement | null): FakeElement {
-        if (child.parentNode) { child.parentNode.removeChild(child); }
-        child.parentNode = this;
-        if (!ref) {
-            this.childNodes.push(child);
-            return child;
-        }
-        const idx = this.childNodes.indexOf(ref);
-        if (idx < 0) { this.childNodes.push(child); }
-        else { this.childNodes.splice(idx, 0, child); }
-        return child;
-    }
-
-    removeChild(child: FakeElement): FakeElement {
-        const idx = this.childNodes.indexOf(child);
-        if (idx >= 0) { this.childNodes.splice(idx, 1); }
-        child.parentNode = null;
-        return child;
-    }
-
-    setAttribute(name: string, value: string): void {
-        if (name === 'id') { this.id = value; }
-        if (name === 'class') { this.className = value; }
-        this.attributes.set(name, value);
-    }
-
-    getAttribute(name: string): string | null {
-        if (name === 'id') { return this.id || null; }
-        if (name === 'class') { return this.className || null; }
-        return this.attributes.get(name) ?? null;
-    }
-
-    removeAttribute(name: string): void {
-        if (name === 'id') { this.id = ''; }
-        if (name === 'class') { this.className = ''; }
-        this.attributes.delete(name);
-    }
-
-    attachShadow(_opts: { mode: string }): FakeElement {
-        this.shadowRoot = new FakeElement('#shadow-root');
-        return this.shadowRoot;
-    }
-
-    addEventListener(type: string, fn: (ev: unknown) => void): void {
-        const list = this.listeners.get(type) ?? [];
-        list.push(fn);
-        this.listeners.set(type, list);
-    }
-
-    removeEventListener(type: string, fn: (ev: unknown) => void): void {
-        const list = this.listeners.get(type);
-        if (!list) { return; }
-        const idx = list.indexOf(fn);
-        if (idx >= 0) { list.splice(idx, 1); }
-    }
-
-    click(): void {
-        const handlers = this.listeners.get('click') ?? [];
-        for (const fn of handlers) {
-            fn({ stopPropagation: () => {}, target: this });
-        }
-    }
-
-    getBoundingClientRect() {
-        return { top: 400, left: 600, right: 626, bottom: 426, width: 26, height: 26 };
-    }
-
-    private _matchesSimple(sel: string): boolean {
-        const s = sel.trim();
-        if (!s) { return false; }
-        if (s.startsWith('.')) { return this.classList.contains(s.slice(1)); }
-        if (s.startsWith('#')) { return this.id === s.slice(1); }
-        const attrMatch = s.match(/^\[([a-zA-Z0-9_-]+)(?:(\*?)=["']([^"']+)["'])?\]$/);
-        if (attrMatch) {
-            const val = this.getAttribute(attrMatch[1]);
-            if (val === null) { return false; }
-            if (!attrMatch[3]) { return true; }
-            return attrMatch[2] === '*' ? val.includes(attrMatch[3]) : val === attrMatch[3];
-        }
-        return this.tagName === s.toUpperCase();
-    }
-
-    matches(selector: string): boolean {
-        return selector.split(',').some(part => this._matchesSimple(part));
-    }
-
-    querySelectorAll(selector: string): FakeElement[] {
-        const out: FakeElement[] = [];
-        const walk = (node: FakeElement) => {
-            for (const c of node.childNodes) {
-                if (c.matches(selector)) { out.push(c); }
-                walk(c);
-            }
-        };
-        walk(this);
-        return out;
-    }
-
-    querySelector(selector: string): FakeElement | null {
-        return this.querySelectorAll(selector)[0] ?? null;
-    }
-
-    collectText(): string {
-        const parts: string[] = [];
-        if (this.textContent) { parts.push(this.textContent); }
-        for (const c of this.childNodes) {
-            parts.push(c.collectText());
-        }
-        return parts.filter(Boolean).join(' ');
-    }
-}
-
-function createFakeDomContext() {
-    const html = new FakeElement('html');
-    const body = new FakeElement('body');
-    html.appendChild(body);
-
-    const footer = new FakeElement('div');
-    footer.className = 'agy-composer-footer';
-    const footerGroup = new FakeElement('div');
-    const turboBtn = new FakeElement('button');
-    turboBtn.textContent = 'Turbo';
-    footerGroup.appendChild(turboBtn);
-    footer.appendChild(footerGroup);
-    body.appendChild(footer);
-
-    const titlebar = new FakeElement('div');
-    titlebar.setAttribute('data-testid', 'pane-titlebar-toolbar');
-    const auxBtn = new FakeElement('button');
-    auxBtn.setAttribute('data-testid', 'toggle-aux-sidebar');
-    titlebar.appendChild(auxBtn);
-    body.appendChild(titlebar);
-
-    const doc = {
-        documentElement: html,
-        body,
-        createElement: (tag: string) => new FakeElement(tag),
-        createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
-        createTextNode: (text: string) => {
-            const t = new FakeElement('#text');
-            t.textContent = text;
-            return t;
-        },
-        getElementById: (id: string) => {
-            const walk = (node: FakeElement): FakeElement | null => {
-                if (node.id === id) { return node; }
-                for (const c of node.childNodes) {
-                    const hit = walk(c);
-                    if (hit) { return hit; }
-                }
-                return null;
-            };
-            return walk(html);
-        },
-        querySelector: (sel: string) => html.querySelector(sel),
-        querySelectorAll: (sel: string) => html.querySelectorAll(sel),
-        addEventListener: () => {},
-        removeEventListener: () => {},
-    };
-
-    const win: Record<string, unknown> = {
-        innerWidth: 1440,
-        innerHeight: 900,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-        getComputedStyle: () => ({ backgroundColor: 'rgb(13, 16, 20)' }),
-        matchMedia: () => ({ matches: false }),
-    };
-
-    const sandbox: Record<string, unknown> = {
-        window: win,
-        document: doc,
-        navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)', platform: 'MacIntel' },
-        setTimeout,
-        clearTimeout,
-        setInterval: () => 1,
-        clearInterval: () => {},
-        fetch: vi.fn().mockResolvedValue({ ok: true }),
-    };
-    win.window = win;
-    const ctx = vm.createContext(sandbox);
-    return { ctx, doc };
-}
 
 // ─── Shared Test Fixtures ────────────────────────────────────────────────────
 
@@ -334,40 +74,15 @@ function makeTraj(cascadeId: string, overrides: Partial<TrajectorySummary> = {})
 }
 
 function makeUsage(traj: TrajectorySummary, contextUsed: number, contextLimit = 256_000, overrides: Partial<ContextUsage> = {}): ContextUsage {
-    return {
+    return makeGeminiProUsage(traj, {
         tokenUsageSource: contextUsed > 0 ? 'planner' : undefined,
-        cascadeId: traj.cascadeId,
-        title: traj.summary,
-        model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
-        modelDisplayName: 'Gemini 3.1 Pro (High)',
         contextUsed,
         totalOutputTokens: contextUsed > 0 ? 1_200 : 0,
         totalToolCallOutputTokens: 0,
         contextLimit,
         usagePercent: contextLimit > 0 ? (contextUsed / contextLimit) * 100 : 0,
-        stepCount: traj.stepCount,
-        lastModifiedTime: traj.lastModifiedTime,
-        status: traj.status,
-        isEstimated: false,
-        lastModelUsage: null,
-        checkpointModel: '',
-        estimatedDeltaSinceCheckpoint: 0,
-        imageGenStepCount: 0,
-        imageGenerationModels: [],
-        imageGenerationIncomplete: false,
-        imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-        compressionDetected: false,
-        checkpointCompressionDrop: 0,
-        hasGaps: false,
-        createdTime: traj.createdTime,
-        lastUserInputTime: traj.lastUserInputTime,
-        lastUserInputStepIndex: traj.lastUserInputStepIndex,
-        repositoryName: traj.repositoryName,
-        gitOriginUrl: traj.gitOriginUrl,
-        branchName: traj.branchName,
-        gitRootUri: traj.gitRootUri,
         ...overrides,
-    };
+    });
 }
 
 function makeGmEntry(inputTokens: number, outputTokens = 0, model = 'MODEL_PLACEHOLDER_M37'): RawGeneratorMetadataEntry {
@@ -1188,7 +903,7 @@ describe('D9 App Runtime Wiring, 4-Surface Observation Parity, Swarm Registry & 
                         }
                         currentTickList.push(cid);
                         polledMemberIds.add(cid);
-                        await new Promise(resolve => setTimeout(resolve, 2));
+                        await new Promise<void>(resolve => setImmediate(resolve));
                         currentInFlight--;
                         return { ok: true, metadata: [makeGmEntry(50_000)] };
                     },

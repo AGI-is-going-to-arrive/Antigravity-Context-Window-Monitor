@@ -1025,7 +1025,7 @@ describe('§3.3 SwarmPollScheduler (20+ members fair round-robin) & aggregateSwa
                 inspectedMemberId: 'w-15',
                 members,
                 pollMember: async (cid) => {
-                    await new Promise(r => setTimeout(r, 2));
+                    await Promise.resolve();
                     pollCounts.set(cid, (pollCounts.get(cid) ?? 0) + 1);
                     if (cid.startsWith('w-')) { observedWorkers.add(cid); }
                     return { ok: true, requestsUsed: 1, bytesUsed: 1024, pagesUsed: 1 };
@@ -1132,19 +1132,25 @@ describe('§3.3 SwarmPollScheduler (20+ members fair round-robin) & aggregateSwa
         // 1 coord + 2 round-robin workers per tick -> 2 ticks MUST cover all 4 mixed-case workers!
         for (let tick = 0; tick < 2; tick++) {
             nowMs += 1_000;
+            const started: string[] = [];
+            const finished: string[] = [];
             const res = await scheduler.runTick({
                 rootCascadeId: 'coord-root',
                 members,
                 pollMember: async (cid) => {
-                    // Intentionally finish 'Alpha' slower than 'Gamma' to exercise out-of-order completion!
-                    const delay = cid === 'Alpha' || cid === 'beta' ? 8 : 1;
-                    await new Promise(r => setTimeout(r, delay));
-                    if (cid !== 'coord-root') { seenWorkers.add(cid); }
+                    if (cid !== 'coord-root') {
+                        started.push(cid);
+                        // Complete the second worker first, irrespective of timer granularity.
+                        if (started.length === 1) { await new Promise<void>(resolve => setImmediate(resolve)); }
+                        finished.push(cid);
+                        seenWorkers.add(cid);
+                    }
                     return { ok: true, requestsUsed: 1, bytesUsed: 100, pagesUsed: 1 };
                 },
                 nowMs,
             });
             expect(res.executedMemberIds).toContain('coord-root');
+            expect(finished).toEqual([started[1], started[0]]);
         }
         expect([...seenWorkers].sort()).toEqual(['Alpha', 'Gamma', 'beta', 'delta']);
     });

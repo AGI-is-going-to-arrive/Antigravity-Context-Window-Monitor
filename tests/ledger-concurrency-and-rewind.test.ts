@@ -970,19 +970,20 @@ describe('[ledger-concurrency-and-rewind]', () => {
 
             // runLegacyMigrationOnce with async extractor returns immediately (non-blocking) and completes in background
             let bgImported = false;
-            let bgDone = false;
+            const completed = Promise.withResolvers<void>();
+            const markDone = vi.fn(() => completed.resolve());
             const syncReturn = runLegacyMigrationOnce({
                 migrationDone: false,
                 extractLegacyData: async () => result,
                 importLegacyData: () => { bgImported = true; },
-                markDone: () => { bgDone = true; },
+                markDone,
                 log: () => {},
             });
             expect(syncReturn).toBeNull();
-            expect(bgDone).toBe(false); // did NOT block synchronously!
-            await new Promise<void>((resolve) => setTimeout(resolve, 20));
+            expect(markDone).not.toHaveBeenCalled();
+            await completed.promise;
             expect(bgImported).toBe(true);
-            expect(bgDone).toBe(true);
+            expect(markDone).toHaveBeenCalledOnce();
         });
 
         it('renders Chat History with ZERO fs.accessSync calls using pre-warmed async TTL cache and safely decodes malformed URIs', async () => {
@@ -2041,6 +2042,7 @@ describe('[w1a-ledger-gates]', () => {
             const ledger = new DailyLedger('2026-06-10', 'app');
             const store = new DailyStore();
             const events: string[] = [];
+            const flush = Promise.withResolvers<void>();
 
             const ctx: DailyArchivalContext = {
                 activityTracker: {
@@ -2064,7 +2066,7 @@ describe('[w1a-ledger-gates]', () => {
                 surface: 'app',
                 preArchivalFlush: async () => {
                     events.push('preFlush:start');
-                    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+                    await flush.promise;
                     ledger.recordCalls([{
                         dedupKey: 'conv-async|exec%3Aasync-last-second',
                         call: makeCall({
@@ -2081,7 +2083,10 @@ describe('[w1a-ledger-gates]', () => {
                 log: () => {},
             };
 
-            const res = await performDailyArchivalAsync(ctx, false, localDate(2026, 6, 11, 0, 0, 5));
+            const archival = performDailyArchivalAsync(ctx, false, localDate(2026, 6, 11, 0, 0, 5));
+            expect(events).toEqual(['preFlush:start']);
+            flush.resolve();
+            const res = await archival;
             expect(res.archived).toBe(true);
             expect(events).toEqual(['preFlush:start', 'preFlush:done', 'reset', 'persist']);
             expect(store.getRecord('2026-06-10')?.cycles[0].gmTotalCalls).toBe(1);
@@ -2300,14 +2305,17 @@ describe('[w1a-ledger-gates]', () => {
             seed.dispose();
 
             const lockPath = `${filePath}.lock`;
-            fs.writeFileSync(lockPath, `777777:${Date.now()}:active-writer:${os.hostname()}\n`, 'utf8');
+            fs.writeFileSync(lockPath, `777777:${Date.now()}:active-writer:fixture-host\n`, 'utf8');
             vi.spyOn(console, 'warn').mockImplementation(() => {});
-
+            const contended = Promise.withResolvers<void>();
             const writer = createFastDurableState(filePath, {
                 debounceMs: 35,
                 retryDelayMs: 25,
                 maxRetryAttempts: 4,
-                lockOptions: { timeoutMs: 45, isPidAlive: () => true },
+                lockOptions: { timeoutMs: 45, hostId: 'fixture-host', isPidAlive: () => {
+                    contended.resolve();
+                    return true;
+                } },
             });
 
             // Stage v1 and kick off its flush (which will spend ~45ms waiting on the active lock before timing out)
@@ -2317,7 +2325,7 @@ describe('[w1a-ledger-gates]', () => {
             const flushPromise = writer.flush();
 
             // While v1's flush is in flight, stage v2 so _saveTimer is armed!
-            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+            await contended.promise;
             const v2Promise = writer.updateGlobalWithReceipt('panelZoomLevel', 125);
 
             // v1's flush fails transiently, but because _saveTimer is armed and retries are NOT exhausted,

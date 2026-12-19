@@ -408,7 +408,10 @@ describe('live account binding after cold startup', () => {
         vi.spyOn(tracker, 'getContextUsage').mockImplementation(usage);
         vi.spyOn(tracker, 'fetchTrajectorySteps').mockResolvedValue({ ok: true, steps: [], hasGaps: false });
         vi.spyOn(panel, 'isMonitorPanelVisible').mockReturnValue(true);
-        const publish = vi.spyOn(panel, 'updateMonitorPanel').mockImplementation(() => {});
+        const publish = vi.fn<(payload: panel.PanelPayload) => void>();
+        vi.spyOn(panel, 'updateMonitorPanel').mockImplementation(source => {
+            publish(typeof source === 'function' ? source() : source);
+        });
         return {
             publish,
             start: () => {

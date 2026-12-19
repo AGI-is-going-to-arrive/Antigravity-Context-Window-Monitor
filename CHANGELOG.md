@@ -2,6 +2,24 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.3]
+
+[English](docs/releases/2.0.3.md#english) · [中文](docs/releases/2.0.3.md#中文) · [Upgrade and rollback](docs/architecture.md#backup) · [升级与回退](docs/zh/architecture.md#backup)
+
+- **The IDE** saves pending activity after a workspace switch. App and IDE pick up each other’s quota settlements and save calls retried across midnight.
+- **Panels** discard late status and quota replies after an account or backend change. Hidden IDE panels defer routine updates and check the selected conversation again before showing details.
+- **Estimates** distinguish a missing cache-write rate from a zero price. A weekly quota alone no longer produces a five-hour estimate.
+- **Performance.** Synthetic App replays used less CPU time. Peak resident memory rose in some runs, particularly without workspace registration. See the release notes for measurements and limits.
+
+<a id="203-中文"></a>
+
+### 中文
+
+- **IDE** 在切换工作区后仍会补存最后一次活动变更。App 与 IDE 会同步对方的配额结算，并保存跨午夜重试的调用。
+- **面板**在切换账号或后端后丢弃迟到的状态和配额回复。IDE 面板隐藏时推迟常规更新，显示详情前重新核对所选会话。
+- **费用估算**区分缺少缓存写入费率与明确零价。仅有周额度时，不再推算五小时额度。
+- **App 合成回放**的 CPU 用时下降，部分轮次的常驻内存峰值上升，未登记工作区时尤为明显。测量条件与限制见发布说明。
+
 ## [2.0.2]
 
 [English](docs/releases/2.0.2.md#english) · [中文](docs/releases/2.0.2.md#中文) · [Upgrade and rollback](docs/architecture.md#backup) · [升级与回退](docs/zh/architecture.md#backup)

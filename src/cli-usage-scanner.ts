@@ -842,7 +842,8 @@ function createScanBudgetState(options: CliScanOptions, maxFiles: number): ScanB
         maxRowsPerFile: posInt(options.maxRowsPerFile, DEFAULT_MAX_ROWS_PER_FILE),
         maxRowsTotal: posInt(options.maxRowsTotal, DEFAULT_MAX_ROWS_TOTAL),
         maxElapsedMs: posInt(options.maxElapsedMs, DEFAULT_MAX_ELAPSED_MS),
-        sqlitePageSize: posInt(options.sqlitePageSize, DEFAULT_SQLITE_PAGE_SIZE),
+        // LIMIT 0 would keep the cursor fixed until the elapsed-time budget runs out.
+        sqlitePageSize: Math.max(1, posInt(options.sqlitePageSize, DEFAULT_SQLITE_PAGE_SIZE)),
         startMonoMs: monoNow(),
         monoNow,
         bytesRead: 0,
@@ -953,6 +954,84 @@ function parseJsonlLineIntoCalls(
     }
 }
 
+function jsonBudgetFailure(budget: ScanBudgetState): FileParseOutcome {
+    return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
+}
+
+function exceedsJsonBudget(stat: fs.Stats, budget: ScanBudgetState): boolean {
+    if (checkElapsedBudget(budget)) { return true; }
+    if (stat.size > budget.maxFileBytes) {
+        markBudgetExceeded(budget, 'file size ' + stat.size + ' exceeds maxFileBytes ' + budget.maxFileBytes);
+    } else if (budget.bytesRead + stat.size > budget.maxTotalBytes) {
+        markBudgetExceeded(budget, 'total byte budget ' + budget.maxTotalBytes + ' exceeded');
+    }
+    return budget.budgetExceeded;
+}
+
+/** Share byte charging, UTF-8 boundaries and line numbering across both readers. */
+function createJsonUsageReader(sessionId: string, fallbackMs: number, budget: ScanBudgetState) {
+    const decoder = new StringDecoder('utf8');
+    const calls: CliParsedCall[] = [];
+    let fileBytes = 0;
+    let fileLines = 0;
+    let carry = '';
+
+    function allowLine(): boolean {
+        if (fileLines >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
+            markBudgetExceeded(budget, 'JSONL row budget exceeded');
+            return false;
+        }
+        return (fileLines & 63) !== 0 || !checkElapsedBudget(budget);
+    }
+
+    function charge(chunk: Buffer): FileParseOutcome | undefined {
+        fileBytes += chunk.length;
+        budget.bytesRead += chunk.length;
+        if (fileBytes > budget.maxFileBytes || budget.bytesRead > budget.maxTotalBytes) {
+            markBudgetExceeded(budget, 'JSONL byte budget exceeded');
+            return jsonBudgetFailure(budget);
+        }
+    }
+
+    function document(chunk: Buffer): FileParseOutcome | string {
+        const failure = charge(chunk);
+        if (failure) { return failure; }
+        const text = chunk.toString('utf8');
+        const result = parseJsonDocumentWithBudget(text, sessionId, fallbackMs, budget);
+        // Some .json files are line-delimited. Reuse the same text for that fallback.
+        return result.status === 'error' ? text : result;
+    }
+
+    function lines(text: string): FileParseOutcome | undefined {
+        // Search each new chunk once. A long line may span hundreds of chunks.
+        let start = 0;
+        for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', start)) {
+            if (!allowLine()) { return jsonBudgetFailure(budget); }
+            parseJsonlLineIntoCalls(carry + text.slice(start, end), sessionId, fileLines, fallbackMs, calls);
+            fileLines++;
+            budget.rowsProcessed++;
+            carry = '';
+            start = end + 1;
+        }
+        carry += text.slice(start);
+    }
+
+    function finish(): FileParseOutcome {
+        const tail = (carry + decoder.end()).trim();
+        if (tail) {
+            if (!allowLine()) { return jsonBudgetFailure(budget); }
+            if (fileLines === 0 && tail.startsWith('[') && tail.endsWith(']')) {
+                return parseJsonDocumentWithBudget(tail, sessionId, fallbackMs, budget);
+            }
+            parseJsonlLineIntoCalls(tail, sessionId, fileLines, fallbackMs, calls);
+            budget.rowsProcessed++;
+        }
+        return { calls, cacheable: true, status: 'ok' };
+    }
+    const push = (chunk: Buffer) => charge(chunk) ?? lines(decoder.write(chunk));
+    return { document, lines, push, finish };
+}
+
 function parseJsonlFileBoundedSync(
     filePath: string,
     stat: fs.Stats,
@@ -960,89 +1039,25 @@ function parseJsonlFileBoundedSync(
     fallbackMs: number,
     budget: ScanBudgetState,
 ): FileParseOutcome {
-    if (checkElapsedBudget(budget)) {
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-    if (stat.size > budget.maxFileBytes) {
-        markBudgetExceeded(budget, `file size ${stat.size} exceeds maxFileBytes ${budget.maxFileBytes}`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-    if (budget.bytesRead + stat.size > budget.maxTotalBytes) {
-        markBudgetExceeded(budget, `total byte budget ${budget.maxTotalBytes} exceeded`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-
-    if (filePath.endsWith('.json')) {
-        try {
-            const buf = fs.readFileSync(filePath);
-            budget.bytesRead += buf.byteLength;
-            if (buf.byteLength > budget.maxFileBytes || budget.bytesRead > budget.maxTotalBytes) {
-                markBudgetExceeded(budget, 'byte budget exceeded');
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const raw = buf.toString('utf8');
-            const docRes = parseJsonDocumentWithBudget(raw, sessionId, fallbackMs, budget);
-            if (docRes.status !== 'error') { return docRes; }
-            // Fall through to JSONL parsing if a .json file is line-delimited
-        } catch (err) {
-            const cls = classifyFsOrSqliteError(err);
-            return { calls: [], cacheable: false, status: cls.status, reason: cls.reason };
-        }
-    }
-
+    if (exceedsJsonBudget(stat, budget)) { return jsonBudgetFailure(budget); }
+    const reader = createJsonUsageReader(sessionId, fallbackMs, budget);
     let fd: number | null = null;
     try {
+        if (filePath.endsWith('.json')) {
+            const result = reader.document(fs.readFileSync(filePath));
+            return typeof result === 'string' ? reader.lines(result) ?? reader.finish() : result;
+        }
         fd = fs.openSync(filePath, 'r');
-        const chunkBuf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
-        const decoder = new StringDecoder('utf8');
-        let fileBytes = 0;
-        let fileLines = 0;
-        let carry = '';
-        const calls: CliParsedCall[] = [];
-
-        while (true) {
-            if (checkElapsedBudget(budget)) {
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const n = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null);
-            if (n <= 0) { break; }
-            fileBytes += n;
-            budget.bytesRead += n;
-            if (fileBytes > budget.maxFileBytes || budget.bytesRead > budget.maxTotalBytes) {
-                markBudgetExceeded(budget, 'JSONL byte budget exceeded');
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const text = carry + decoder.write(chunkBuf.subarray(0, n));
-            const parts = text.split(/\r?\n/);
-            carry = parts.pop() || '';
-            for (const line of parts) {
-                if (fileLines >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
-                    markBudgetExceeded(budget, 'JSONL row budget exceeded');
-                    return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-                }
-                parseJsonlLineIntoCalls(line, sessionId, fileLines, fallbackMs, calls);
-                fileLines++;
-                budget.rowsProcessed++;
-            }
+        const chunk = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
+        while (!checkElapsedBudget(budget)) {
+            const count = fs.readSync(fd, chunk, 0, chunk.length, null);
+            if (!count) { return reader.finish(); }
+            const failure = reader.push(chunk.subarray(0, count));
+            if (failure) { return failure; }
         }
-        const trailing = decoder.end();
-        if (trailing) { carry += trailing; }
-        if (carry.trim().length > 0) {
-            if (fileLines >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
-                markBudgetExceeded(budget, 'JSONL row budget exceeded');
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const trimmedCarry = carry.trim();
-            if (fileLines === 0 && trimmedCarry.startsWith('[') && trimmedCarry.endsWith(']')) {
-                return parseJsonDocumentWithBudget(trimmedCarry, sessionId, fallbackMs, budget);
-            }
-            parseJsonlLineIntoCalls(carry, sessionId, fileLines, fallbackMs, calls);
-            budget.rowsProcessed++;
-        }
-        return { calls, cacheable: true, status: 'ok' };
+        return jsonBudgetFailure(budget);
     } catch (err) {
-        const cls = classifyFsOrSqliteError(err);
-        return { calls: [], cacheable: false, status: cls.status, reason: cls.reason };
+        return { calls: [], cacheable: false, ...classifyFsOrSqliteError(err) };
     } finally {
         if (fd !== null) {
             try { fs.closeSync(fd); } catch { /* ignore */ }
@@ -1057,105 +1072,47 @@ async function parseJsonlFileBoundedAsync(
     fallbackMs: number,
     budget: ScanBudgetState,
 ): Promise<FileParseOutcome> {
-    if (checkElapsedBudget(budget)) {
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-    if (stat.size > budget.maxFileBytes) {
-        markBudgetExceeded(budget, `file size ${stat.size} exceeds maxFileBytes ${budget.maxFileBytes}`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-    if (budget.bytesRead + stat.size > budget.maxTotalBytes) {
-        markBudgetExceeded(budget, `total byte budget ${budget.maxTotalBytes} exceeded`);
-        return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-    }
-
-    if (filePath.endsWith('.json')) {
-        try {
-            const buf = await fs.promises.readFile(filePath);
-            budget.bytesRead += buf.byteLength;
-            if (buf.byteLength > budget.maxFileBytes || budget.bytesRead > budget.maxTotalBytes) {
-                markBudgetExceeded(budget, 'byte budget exceeded');
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const docRes = parseJsonDocumentWithBudget(buf.toString('utf8'), sessionId, fallbackMs, budget);
-            if (docRes.status !== 'error') { return docRes; }
-        } catch (err) {
-            const cls = classifyFsOrSqliteError(err);
-            return { calls: [], cacheable: false, status: cls.status, reason: cls.reason };
-        }
-    }
-
+    if (exceedsJsonBudget(stat, budget)) { return jsonBudgetFailure(budget); }
+    const reader = createJsonUsageReader(sessionId, fallbackMs, budget);
     let handle: fs.promises.FileHandle | null = null;
     try {
+        if (filePath.endsWith('.json')) {
+            const result = reader.document(await fs.promises.readFile(filePath));
+            if (typeof result !== 'string') { return result; }
+            for (let offset = 0; offset < result.length; offset += JSONL_CHUNK_BYTES) {
+                if (checkElapsedBudget(budget)) { return jsonBudgetFailure(budget); }
+                const failure = reader.lines(result.slice(offset, offset + JSONL_CHUNK_BYTES));
+                if (failure) { return failure; }
+                await yieldEventLoop();
+            }
+            return reader.finish();
+        }
         handle = await fs.promises.open(filePath, 'r');
-        const chunkBuf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
-        const decoder = new StringDecoder('utf8');
-        let fileBytes = 0;
-        let fileLines = 0;
-        let carry = '';
-        const calls: CliParsedCall[] = [];
-
-        while (true) {
-            if (checkElapsedBudget(budget)) {
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, null);
-            if (bytesRead <= 0) { break; }
-            fileBytes += bytesRead;
-            budget.bytesRead += bytesRead;
-            if (fileBytes > budget.maxFileBytes || budget.bytesRead > budget.maxTotalBytes) {
-                markBudgetExceeded(budget, 'JSONL byte budget exceeded');
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const text = carry + decoder.write(chunkBuf.subarray(0, bytesRead));
-            const parts = text.split(/\r?\n/);
-            carry = parts.pop() || '';
-            for (const line of parts) {
-                if (fileLines >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
-                    markBudgetExceeded(budget, 'JSONL row budget exceeded');
-                    return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-                }
-                parseJsonlLineIntoCalls(line, sessionId, fileLines, fallbackMs, calls);
-                fileLines++;
-                budget.rowsProcessed++;
-            }
+        const chunk = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
+        while (!checkElapsedBudget(budget)) {
+            const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+            if (!bytesRead) { return reader.finish(); }
+            const failure = reader.push(chunk.subarray(0, bytesRead));
+            if (failure) { return failure; }
             await yieldEventLoop();
         }
-        const trailing = decoder.end();
-        if (trailing) { carry += trailing; }
-        if (carry.trim().length > 0) {
-            if (fileLines >= budget.maxRowsPerFile || budget.rowsProcessed >= budget.maxRowsTotal) {
-                markBudgetExceeded(budget, 'JSONL row budget exceeded');
-                return { calls: [], cacheable: false, status: 'budget_exceeded', reason: budget.budgetReason };
-            }
-            const trimmedCarry = carry.trim();
-            if (fileLines === 0 && trimmedCarry.startsWith('[') && trimmedCarry.endsWith(']')) {
-                return parseJsonDocumentWithBudget(trimmedCarry, sessionId, fallbackMs, budget);
-            }
-            parseJsonlLineIntoCalls(carry, sessionId, fileLines, fallbackMs, calls);
-            budget.rowsProcessed++;
-        }
-        return { calls, cacheable: true, status: 'ok' };
+        return jsonBudgetFailure(budget);
     } catch (err) {
-        const cls = classifyFsOrSqliteError(err);
-        return { calls: [], cacheable: false, status: cls.status, reason: cls.reason };
+        return { calls: [], cacheable: false, ...classifyFsOrSqliteError(err) };
     } finally {
-        if (handle) {
-            await handle.close().catch(() => {});
-        }
+        if (handle) { await handle.close().catch(() => {}); }
     }
 }
-
 
 function readStepTimestampsBounded(
     db: SqliteReader,
     budget: ScanBudgetState,
+    rowsBeforeFile: number,
 ): Map<number, number> | null {
     const stepTimestamps = new Map<number, number>();
     try {
         const pageSize = budget.sqlitePageSize;
         let lastIdx = -1;
-        let stepRowsRead = 0;
         const stmt = db.prepare('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL AND idx > ? ORDER BY idx ASC LIMIT ?');
         while (true) {
             if (checkElapsedBudget(budget)) {
@@ -1165,12 +1122,11 @@ function readStepTimestampsBounded(
             if (!sRows || sRows.length === 0) { break; }
             let maxIdx = lastIdx;
             for (const sr of sRows) {
-                if (stepRowsRead >= budget.maxRowsPerFile) { return null; }
+                if (budget.rowsProcessed - rowsBeforeFile >= budget.maxRowsPerFile) { return null; }
                 if (budget.rowsProcessed >= budget.maxRowsTotal) {
                     markBudgetExceeded(budget, 'SQLite steps row budget exceeded');
                     return stepTimestamps;
                 }
-                stepRowsRead++;
                 budget.rowsProcessed++;
                 const sIdx = typeof sr.idx === 'number' ? sr.idx : Number(sr.idx);
                 const meta = sr.metadata;
@@ -1213,12 +1169,13 @@ function parseSqliteCalls(
         const stmt = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC LIMIT ?');
         const calls: CliParsedCall[] = [];
         let lastIdx = -1;
-        let fileRows = 0;
+        // The primary query and its optional timestamp lookup share one file budget.
+        const rowsBeforeFile = budget.rowsProcessed;
         let stepTimestamps: Map<number, number> | undefined;
         while (!checkElapsedBudget(budget)) {
             const rows = stmt.all(lastIdx, budget.sqlitePageSize);
             for (const row of rows) {
-                if (fileRows >= budget.maxRowsPerFile) { rejected = 'row_limit'; return []; }
+                if (budget.rowsProcessed - rowsBeforeFile >= budget.maxRowsPerFile) { rejected = 'row_limit'; return []; }
                 if (budget.rowsProcessed >= budget.maxRowsTotal) {
                     markBudgetExceeded(budget, 'SQLite row budget exceeded');
                     return [];
@@ -1227,13 +1184,12 @@ function parseSqliteCalls(
                     rejected = 'invalid_data';
                     return [];
                 }
-                fileRows++;
                 budget.rowsProcessed++;
                 lastIdx = row.idx;
                 if (!(row.data instanceof Uint8Array) || !row.data.length) { continue; }
                 let parsed = decodeCliGenMetadataBlob(row.data, sessionId, lastIdx, 0);
                 if (!parsed) {
-                    const timestamps = stepTimestamps ?? readStepTimestampsBounded(db, budget);
+                    const timestamps = stepTimestamps ?? readStepTimestampsBounded(db, budget, rowsBeforeFile);
                     if (!timestamps) { rejected = 'row_limit'; return []; }
                     stepTimestamps = timestamps;
                     if (budget.budgetExceeded) { return []; }
@@ -1552,7 +1508,8 @@ export class CliUsageScanner {
         const triggerRefresh = options.triggerRefresh !== false;
 
         const hasMatch = this.#lastScanResult !== null && this.#lastScanKey === key;
-        const isFresh = hasMatch && (nowMs - this.#lastScanAtMs) <= maxAgeMs;
+        const ageMs = nowMs - this.#lastScanAtMs;
+        const isFresh = hasMatch && ageMs >= 0 && ageMs <= maxAgeMs;
         if (!isFresh && triggerRefresh) {
             void this.scanAsync(options).catch(() => {});
         }

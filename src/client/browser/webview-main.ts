@@ -768,7 +768,6 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         || ((defaultTab && defaultTab.dataset && defaultTab.dataset.tab) ? defaultTab.dataset.tab : 'overview');
     let activeAnchor = (document.body && document.body.getAttribute('data-initial-anchor')) || '';
     const lastTabHtmls: Record<string, string> = {};
-    const eocVisibleTabs: Record<string, boolean> = {};
     let currentViewLang = (document.body && (document.body.getAttribute('data-view-lang') || document.body.getAttribute('data-lang'))) || 'both';
     let composingTarget: EventTarget | null = null;
     let pendingSessions: string | undefined;
@@ -1226,23 +1225,6 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
     function getTabNameFromPaneId(paneId: string): string {
         return paneId && paneId.indexOf('tab-') === 0 ? paneId.substring(4) : '';
-    }
-    function getTabNameFromNode(node: Element | null): string {
-        const pane = node && typeof node.closest === 'function' ? node.closest('.tab-pane') : null;
-        return pane ? getTabNameFromPaneId(pane.id || '') : '';
-    }
-    function captureVisibleEocTabs(): Record<string, boolean> {
-        const visibleTabs: Record<string, boolean> = {};
-        for (let pi = 0; pi < tabPanes.length; pi++) {
-            const paneName = getTabNameFromPaneId(tabPanes[pi].id || '');
-            if (!paneName) { continue; }
-            const sentinel = tabPanes[pi].querySelector('.eoc-sentinel');
-            if (sentinel && sentinel.classList.contains('eoc-visible')) {
-                visibleTabs[paneName] = true;
-                eocVisibleTabs[paneName] = true;
-            }
-        }
-        return visibleTabs;
     }
     function restoreVisibleEoc(tabName: string): void {
         const pane = byId('tab-' + tabName);
@@ -2322,21 +2304,25 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         vscode.setState(state);
     }
 
+    // Native toggle does not bubble. Capture it once per client so unmount
+    // releases the handler even when a new build reuses the same document.
+    const restoredDetails = new WeakSet<HTMLDetailsElement>();
+    addTrackedListener(document, 'toggle', event => {
+        const det = event.target as HTMLDetailsElement | null;
+        if (det && restoredDetails.has(det) && document.body.contains(det)) { saveDetails([det]); }
+    }, true);
+
     function restoreDetailsState(rootState: WebviewSavedState): void {
         const ds = (rootState && rootState.detailsOpen) || {};
         const dd = document.querySelectorAll<HTMLDetailsElement>('details[id]');
         for (let di = 0; di < dd.length; di++) {
             const det = dd[di];
-            if (det.getAttribute('data-details-bound') === 'true') { continue; }
+            if (restoredDetails.has(det)) { continue; }
+            restoredDetails.add(det);
             const stateKey = detailKey(det);
             if (stateKey && Object.prototype.hasOwnProperty.call(ds, stateKey)) {
                 det.open = !!ds[stateKey];
             }
-            det.addEventListener('toggle', function(this: HTMLDetailsElement) {
-                if (this.isConnected === false) { return; }
-                saveDetails([this]);
-            });
-            det.setAttribute('data-details-bound', 'true');
         }
     }
 
@@ -3222,6 +3208,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         byId('cdpStatusPill')?.removeAttribute('data-tip-body');
         const popBody = byId('acctPopoverBody');
         if (popBody && typeof emptyAccountPopoverHtml === 'string') { popBody.innerHTML = emptyAccountPopoverHtml; }
+        document.querySelector('.acct-popover-dot')?.remove();
         renderPrivacyRemaskPlaceholder(false);
     }
 
@@ -5133,6 +5120,9 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         hudHostEl.setAttribute('data-hud-enabled', 'true');
     }
 
+    const scrollableSelectors = ['.prc-edit-list', '.raw-json', '.act-timeline', '.details-body', '.cp-viewer', '.cp-card-body'];
+    const scrollableSelector = scrollableSelectors.join(',');
+
     function applyIncrementalUpdate(msg: IncrementalUpdatePayload): void {
         if (!msg) { return; }
         const snap = msg.snapshot;
@@ -5169,21 +5159,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         }
         const priorSubject = contextHandle();
-        const visibleEocTabs = captureVisibleEocTabs();
         const changedTabKeys: string[] = [];
-
-        const heatmapLeft = document.querySelector('.cal-heatmap-scroll')?.scrollLeft;
-        const scrollableSelectors = ['.prc-edit-list', '.raw-json', '.act-timeline', '.details-body', '.cp-viewer', '.cp-card-body'];
-        const savedScrolls: Record<string, number> = {};
-        for (let ss = 0; ss < scrollableSelectors.length; ss++) {
-            const sel = scrollableSelectors[ss];
-            const els = document.querySelectorAll(sel);
-            for (let se = 0; se < els.length; se++) {
-                if (els[se].scrollTop > 0) {
-                    savedScrolls[sel + ':' + se] = els[se].scrollTop;
-                }
-            }
-        }
+        let heatmapLeft: number | undefined;
+        let eocChanged = false;
+        const savedScrolls: { pane: HTMLElement; selector: string; index: number; top: number }[] = [];
 
         const patchedSlots = new Set<string>();
         const hasCanonicalRequests = typeof tabs.requests === 'string';
@@ -5316,6 +5295,19 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             // its node, even when polling wins the race with that event.
             const boundDetails = pane.querySelectorAll<HTMLDetailsElement>('details[id]');
             if (boundDetails.length) { saveDetails(boundDetails); }
+            // Preserve only the subtree being replaced. A scroller in another
+            // slot must not inherit this slot's offset when rows appear or vanish.
+            if (resolved.slotKey === 'calendar') { heatmapLeft = pane.querySelector('.cal-heatmap-scroll')?.scrollLeft; }
+            if (pane.querySelector(scrollableSelector)) {
+                for (const selector of scrollableSelectors) {
+                    pane.querySelectorAll<HTMLElement>(selector).forEach((el, index) => {
+                        const top = el.scrollTop;
+                        if (top > 0) { savedScrolls.push({ pane, selector, index, top }); }
+                    });
+                }
+            }
+            const oldEoc = pane.querySelector('.eoc-sentinel');
+            const visibleEoc = oldEoc?.classList.contains('eoc-visible');
             if (resolved.slotKey === 'settings') {
                 if (fxDraft && focusedId === 'customFxRateInput') { continue; }
                 // Keep the live draft on malformed updates. Never reparse or cache a rejected fragment.
@@ -5323,6 +5315,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             } else {
                 pane.innerHTML = tabHtml;
             }
+            if (oldEoc || tabHtml.includes('eoc-sentinel')) { eocChanged = true; }
+            if (visibleEoc) { restoreVisibleEoc(resolved.paneName); }
             if (isPricingSlot || focusedId) { restoreDetailsState(vscode.getState() || {}); }
             if (resolved.unhideWhenNonEmpty) {
                 pane.hidden = !tabHtml.trim();
@@ -5493,26 +5487,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             }
         }
 
-        for (let cti = 0; cti < changedTabKeys.length; cti++) {
-            if (visibleEocTabs[changedTabKeys[cti]]) {
-                restoreVisibleEoc(changedTabKeys[cti]);
-            }
+        if (changedTabKeys.length) { restoreDetailsState(vscode.getState() || {}); }
+        if (patchedSlots.has('overview') || patchedSlots.has('context')) {
+            applyContextVizMode(getContextVizMode());
+            renderLockedCtxDrawer();
         }
-
-        // CRITICAL: restore details, context viz mode & locked category drawer immediately after innerHTML swap
-        restoreDetailsState(vscode.getState() || {});
-        applyContextVizMode(getContextVizMode());
-        renderLockedCtxDrawer();
-
-        for (let rs = 0; rs < scrollableSelectors.length; rs++) {
-            const rsel = scrollableSelectors[rs];
-            const rels = document.querySelectorAll(rsel);
-            for (let re = 0; re < rels.length; re++) {
-                const rkey = rsel + ':' + re;
-                if (savedScrolls[rkey]) {
-                    rels[re].scrollTop = savedScrolls[rkey];
-                }
-            }
+        for (const { pane, selector, index, top } of savedScrolls) {
+            const el = pane.querySelectorAll<HTMLElement>(selector)[index];
+            if (el) { el.scrollTop = top; }
         }
 
         if (msg.time) {
@@ -5541,18 +5523,16 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 lastAccountPopoverHtml = nextPopHtml;
             }
         }
-        const dotEl = document.querySelector('.acct-popover-dot');
-        if (tabs.accountPopoverHasReady) {
-            if (!dotEl) {
+        if (typeof tabs.accountPopoverHasReady === 'boolean' || typeof tabs.accountPopover === 'string') {
+            const dotEl = document.querySelector('.acct-popover-dot');
+            if (tabs.accountPopoverHasReady && !dotEl) {
                 const trigEl = byId('acctPopoverTrigger');
                 if (trigEl) {
                     const d = document.createElement('span');
                     d.className = 'acct-popover-dot';
                     trigEl.appendChild(d);
                 }
-            }
-        } else {
-            if (dotEl) { dotEl.remove(); }
+            } else if (!tabs.accountPopoverHasReady) { dotEl?.remove(); }
         }
 
         if (msg.snapshot && typeof msg.snapshot.lockToMainAgent === 'boolean') {
@@ -5601,8 +5581,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         reanchorRichTipPopover();
         updateTabSlider();
         if (refreshBtn) { refreshBtn.classList.remove('spinning'); }
-        bindEocObserver();
-        raf(() => { initErrorOverflow(); });
+        if (eocChanged) { bindEocObserver(); }
+        if (changedTabKeys.length) { raf(() => { initErrorOverflow(); }); }
 
         const errToggle2 = byId('modelStatsErrToggle');
         const cardsGrid2 = document.querySelector('.act-cards-grid');
@@ -5723,16 +5703,12 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     function bindEocObserver(): void {
         if (typeof IntersectionObserver === 'undefined') { return; }
         if (_eocObserver) { _eocObserver.disconnect(); }
-        _eocObserver = new IntersectionObserver((entries) => {
+        _eocObserver ??= new IntersectionObserver((entries) => {
             for (let ei = 0; ei < entries.length; ei++) {
                 const isVisible = entries[ei].isIntersecting;
                 entries[ei].target.classList.toggle('eoc-visible', isVisible);
                 if (!isVisible) {
                     entries[ei].target.classList.remove('eoc-no-transition');
-                }
-                const tabName = getTabNameFromNode(entries[ei].target);
-                if (tabName) {
-                    eocVisibleTabs[tabName] = isVisible;
                 }
             }
         }, { rootMargin: '0px', threshold: 0.1 });
@@ -5793,6 +5769,6 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     };
     win.__ACM_WEBVIEW_CLIENT__ = handle;
 
-    vscode.postMessage({ command: 'panelReady' });
+    vscode.postMessage({ command: 'panelReady', ...(bridge?.surface === 'vscode' ? { canonicalTabs: true } : {}) });
     return handle;
 }

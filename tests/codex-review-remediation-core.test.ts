@@ -60,6 +60,8 @@ import {
     DailyLedger,
     toLocalDateKey,
     type DailyLedgerState,
+    type LedgerAccountBucket,
+    type LedgerSettledEntry,
     type LedgerRecordedCall,
 } from '../src/daily-ledger';
 import {
@@ -135,6 +137,55 @@ function ledgerWithCall(call: LedgerRecordedCall): DailyLedger {
             },
         },
     });
+}
+
+const ledgerAccount = 'alice@corp.com';
+
+// These fixtures represent imported data, including aliases a live ledger would deduplicate.
+function activeBucket(recordedCalls: LedgerRecordedCall[], overrides: Partial<LedgerAccountBucket> = {}): LedgerAccountBucket {
+    return {
+        accountEmail: ledgerAccount, totalCalls: recordedCalls.length,
+        totalInputTokens: recordedCalls.reduce((sum, row) => sum + row.inputTokens, 0),
+        totalOutputTokens: recordedCalls.reduce((sum, row) => sum + row.outputTokens, 0),
+        totalThinkingTokens: recordedCalls.reduce((sum, row) => sum + row.thinkingTokens, 0),
+        totalEstimatedCost: recordedCalls.reduce((sum, row) => sum + row.estimatedCost, 0),
+        totalCacheRead: 0, totalCacheCreation: 0, totalCredits: 0, modelStats: {},
+        recordedCallIds: recordedCalls.map(row => row.callId), recordedCalls, ...overrides,
+    };
+}
+
+function settledNeon(recordedCallIds: string[], cutoff: number, settledAt = cutoff): LedgerSettledEntry {
+    const n = recordedCallIds.length;
+    return {
+        settledAt: new Date(settledAt).toISOString(), settledCutoffTime: cutoff, accountEmail: ledgerAccount,
+        poolModelIds: ['MODEL_PLACEHOLDER_M532'], poolModelLabels: ['Gemini 4 Neon (High)'],
+        totalCalls: n, totalInputTokens: n * 2_000, totalOutputTokens: n * 400, totalThinkingTokens: n * 100,
+        totalCacheRead: 0, totalCacheCreation: 0, totalCredits: 0, totalEstimatedCost: n * 0.10,
+        modelCalls: { 'Gemini 4 Neon (High)': n }, recordedCallIds,
+    };
+}
+
+// Reopening the store observes only the last serialized update.
+function archivedCall(date: string, id: string, overrides: Partial<DailyCycleEntry> = {}) {
+    const cycle: DailyCycleEntry = {
+        startTime: '2026-12-03T10:00:00.000Z', endTime: '2026-12-03T15:00:00.000Z',
+        totalReasoning: 1, totalToolCalls: 0, totalErrors: 0, estSteps: 1,
+        totalInputTokens: 2_000, totalOutputTokens: 400, modelNames: ['Gemini 4 Neon (High)'],
+        gmTotalCalls: 1, gmTotalTokens: 2_400, gmTotalAllTokens: 2_400, estimatedCost: 0.05,
+        accountEmail: ledgerAccount, recordedCallIds: [id], ...overrides,
+    };
+    let saved: DailyStoreState = { version: 1, records: { [date]: { date, cycles: [cycle] } } };
+    function reopen() {
+        const store = new DailyStore();
+        store.init({
+            get: <T>(key: string, fallback: T): T => key === 'dailyStoreState' ? saved as unknown as T : fallback,
+            update: async (key, value) => {
+                if (key === 'dailyStoreState') { saved = JSON.parse(JSON.stringify(value)) as DailyStoreState; }
+            },
+        });
+        return store;
+    }
+    return { store: reopen(), reopen };
 }
 
 function makeConversationData(id: string, calls: GMCallEntry[], lifetimeCalls?: number): GMConversationData {
@@ -635,62 +686,28 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
 
     describe('#8a, #8b, #8c, #8d (P1): Issue #89 upgrade & concurrent v1.18.3 edge cases', () => {
         it('#8a: DailyLedger.restore collapses v1.18.3 bare exec:<E> written alongside exec:<E>|step:* and recomputes totals', () => {
-            const c1Legacy = makeLedgerRecordedCall({
-                callId: 'c1|exec%3Ashared-e',
-                inputTokens: 3_000,
-                outputTokens: 500,
-                estimatedCost: 0.05,
-                surface: 'ide',
-                workspace: '/repo/one',
-            });
-            const c1Step = makeLedgerRecordedCall({
-                callId: 'c1|exec%3Ashared-e%7Cstep%3A1',
-                inputTokens: 3_000,
-                outputTokens: 500,
-                estimatedCost: 0.05,
-                surface: 'ide',
-                workspace: '/repo/one',
-            });
+            const legacyId = 'c1|exec%3Ashared-e';
+            const first = {
+                inputTokens: 3_000, outputTokens: 500, estimatedCost: 0.05,
+                surface: 'ide' as const, workspace: '/repo/one',
+            };
+            const c1Legacy = makeLedgerRecordedCall({ ...first, callId: legacyId });
+            const c1Step = makeLedgerRecordedCall({ ...first, callId: legacyId + '%7Cstep%3A1' });
             const c2Step = makeLedgerRecordedCall({
-                callId: 'c1|exec%3Ashared-e%7Cstep%3A2',
-                inputTokens: 6_000,
-                outputTokens: 700,
-                estimatedCost: 0.08,
-                surface: 'ide',
-                workspace: '/repo/one',
+                ...first, callId: legacyId + '%7Cstep%3A2', inputTokens: 6_000, outputTokens: 700, estimatedCost: 0.08,
             });
-
             const corruptedState: DailyLedgerState = {
-                version: 1,
-                dateKey: '2026-12-04',
+                version: 1, dateKey: '2026-12-04', settled: [],
                 accounts: {
-                    'alice@corp.com': {
-                        accountEmail: 'alice@corp.com',
-                        totalCalls: 3,
-                        totalInputTokens: 12_000,
-                        totalOutputTokens: 1_700,
-                        totalThinkingTokens: 300,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: 0.18,
+                    [ledgerAccount]: activeBucket([c1Step, c2Step, c1Legacy], {
                         modelStats: {
                             'Gemini 4 Neon (High)': {
-                                calls: 3,
-                                inputTokens: 12_000,
-                                outputTokens: 1_700,
-                                thinkingTokens: 300,
-                                cacheReadTokens: 0,
-                                cacheCreationTokens: 0,
-                                credits: 0,
-                                estimatedCost: 0.18,
+                                calls: 3, inputTokens: 12_000, outputTokens: 1_700, thinkingTokens: 300,
+                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0.18,
                             },
                         },
-                        recordedCallIds: [c1Step.callId, c2Step.callId, c1Legacy.callId],
-                        recordedCalls: [c1Step, c2Step, c1Legacy],
-                    },
+                    }),
                 },
-                settled: [],
             };
 
             const restored = DailyLedger.restore(corruptedState);
@@ -704,43 +721,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         });
 
         it('#8b: DailyStore.mergeLateDayCalls persists alias-only Call #1 upgrade so Call #2 with identical tokens is not dropped', () => {
-            let persistedState: DailyStoreState | undefined;
-            const fakeMemento = {
-                get: <T>(_k: string, def: T): T => (persistedState as unknown as T) ?? def,
-                update: async (_k: string, val: unknown) => {
-                    persistedState = JSON.parse(JSON.stringify(val)) as DailyStoreState;
-                },
-            };
-
-            const baseCycle: DailyCycleEntry = {
-                startTime: '2026-12-03T10:00:00.000Z',
-                endTime: '2026-12-03T15:00:00.000Z',
-                totalReasoning: 1,
-                totalToolCalls: 0,
-                totalErrors: 0,
-                totalInputTokens: 2_000,
-                totalOutputTokens: 400,
-                estSteps: 1,
-                modelNames: ['Gemini 4 Neon (High)'],
-                gmTotalCalls: 1,
-                gmTotalTokens: 2_400,
-                gmTotalAllTokens: 2_400,
-                estimatedCost: 0.05,
-                accountEmail: 'alice@corp.com',
-                recordedCallIds: ['c1|exec%3Alate-turn'],
-            };
-            persistedState = {
-                version: 1,
-                records: {
-                    '2026-12-03': {
-                        date: '2026-12-03',
-                        cycles: [baseCycle],
-                    },
-                },
-            };
-
-            const store1 = new DailyStore();
-            store1.init(fakeMemento);
+            const { store: store1, reopen } = archivedCall('2026-12-03', 'c1|exec%3Alate-turn');
             const call1Qualified: DailyMergedLateCall = {
                 callId: 'c1|exec%3Alate-turn%7Cstep%3A1',
                 createdAt: '2026-12-03T12:00:00.000Z',
@@ -764,8 +745,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(res1.persisted).toBe(true);
 
             // Reload fresh DailyStore from persistedMemento and flush Call #2 (even with identical tokens!)
-            const store2 = new DailyStore();
-            store2.init(fakeMemento);
+            const store2 = reopen();
             const call2Qualified: DailyMergedLateCall = {
                 ...call1Qualified,
                 callId: 'c1|exec%3Alate-turn%7Cstep%3A2',
@@ -792,13 +772,11 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
 
             // 2. Step #2 with identical tokens & timestamp must NEVER claim Step #1's bare legacy slot when execStepOrdinal > 0
             const ledger = new DailyLedger(toLocalDateKey(), 'app');
-            const step1 = makeGMCall({
-                executionId: 'equal-tok-turn',
-                stepIndices: [1],
-                inputTokens: 5_000,
-                outputTokens: 300,
-                createdAt: new Date(t0).toISOString(),
+            const step = (index: number) => makeGMCall({
+                executionId: 'equal-tok-turn', stepIndices: [index], inputTokens: 5_000,
+                outputTokens: 300, createdAt: new Date(t0).toISOString(),
             });
+            const step1 = step(1);
             ledger.recordCallsDetailed([{
                 call: step1,
                 dedupKey: 'conv-eq|exec%3Aequal-tok-turn',
@@ -807,13 +785,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(ledger.getLiveDaySnapshot().accounts['alice@corp.com'].totalCalls).toBe(1);
 
             // Tracker cursor skipped Step #1 and submits Step #2 (execStepOrdinal = 1) with identical tokens
-            const step2SameTokens = makeGMCall({
-                executionId: 'equal-tok-turn',
-                stepIndices: [2],
-                inputTokens: 5_000,
-                outputTokens: 300,
-                createdAt: new Date(t0).toISOString(),
-            });
+            const step2SameTokens = step(2);
             const step2Res = ledger.recordCallsDetailed([{
                 call: step2SameTokens,
                 dedupKey: ledgerDedupKey('conv-eq', step2SameTokens),
@@ -828,71 +800,32 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
         it('#8d: DurableState mergeDailyLedgerState3Way reconciles active step-qualified Call #1 against ID-only settled bare exec:<E>', () => {
             const cutoffMs = Date.parse('2026-12-04T10:00:00.000Z');
             const diskWithIdOnlySettled = {
-                version: 1,
-                dateKey: '2026-12-04',
-                accounts: {},
-                settled: [{
-                    settledAt: '2026-12-04T10:00:05.000Z',
-                    settledCutoffTime: cutoffMs,
-                    accountEmail: 'alice@corp.com',
-                    poolModelIds: ['MODEL_PLACEHOLDER_M532'],
-                    poolModelLabels: ['Gemini 4 Neon (High)'],
-                    totalCalls: 1,
-                    totalInputTokens: 2_000,
-                    totalOutputTokens: 400,
-                    totalThinkingTokens: 100,
-                    totalCacheRead: 0,
-                    totalCacheCreation: 0,
-                    totalCredits: 0,
-                    totalEstimatedCost: 0.10,
-                    modelCalls: { 'Gemini 4 Neon (High)': 1 },
-                    recordedCallIds: ['c1|exec%3Aid-only-turn'],
-                }],
+                version: 1, dateKey: '2026-12-04', accounts: {},
+                settled: [settledNeon(['c1|exec%3Aid-only-turn'], cutoffMs, cutoffMs + 5_000)],
             };
 
             const c1Active = makeLedgerRecordedCall({
                 callId: 'c1|exec%3Aid-only-turn%7Cstep%3A1',
                 createdAt: '2026-12-04T09:55:00.000Z',
-                createdAtMs: Date.parse('2026-12-04T09:55:00.000Z'),
                 execStepOrdinal: 0,
             });
             const c2Active = makeLedgerRecordedCall({
                 callId: 'c1|exec%3Aid-only-turn%7Cstep%3A2',
                 createdAt: '2026-12-04T09:56:00.000Z',
-                createdAtMs: Date.parse('2026-12-04T09:56:00.000Z'),
                 execStepOrdinal: 1,
             });
             const localWithQualifiedActive = {
-                version: 1,
-                dateKey: '2026-12-04',
+                version: 1, dateKey: '2026-12-04', settled: [],
                 accounts: {
-                    'alice@corp.com': {
-                        accountEmail: 'alice@corp.com',
-                        totalCalls: 2,
-                        totalInputTokens: 4_000,
-                        totalOutputTokens: 800,
-                        totalThinkingTokens: 200,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: 0.20,
+                    [ledgerAccount]: activeBucket([c1Active, c2Active], {
                         modelStats: {
                             'Gemini 4 Neon (High)': {
-                                calls: 2,
-                                inputTokens: 4_000,
-                                outputTokens: 800,
-                                thinkingTokens: 200,
-                                cacheReadTokens: 0,
-                                cacheCreationTokens: 0,
-                                credits: 0,
-                                estimatedCost: 0.20,
+                                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
+                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0.20,
                             },
                         },
-                        recordedCallIds: [c1Active.callId, c2Active.callId],
-                        recordedCalls: [c1Active, c2Active],
-                    },
+                    }),
                 },
-                settled: [],
             };
 
             const merged = mergeDailyLedgerState3Way(
@@ -1633,103 +1566,43 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
 
         it('#39.5, #39.6, #39.7 & #39.18: execStepOrdinal > 0 never steals bare exec:E across restore, late archival, or mixed settled entries, and breakdowns rebuild cleanly', async () => {
             // 1. #39.5: bare exec:E (Call #1) + qualified exec:E|step:5 (Call #2, execStepOrdinal: 1) with equal tokens -> BOTH survive!
-            const bareCall1 = makeLedgerRecordedCall({
-                callId: 'c1|exec%3Aord-test',
-                inputTokens: 2_000,
-                outputTokens: 300,
-                estimatedCost: 0.10,
-            });
+            const bareCall1 = makeLedgerRecordedCall({ callId: 'c1|exec%3Aord-test', outputTokens: 300 });
             const stepCall2 = makeLedgerRecordedCall({
-                callId: 'c1|exec%3Aord-test%7Cstep%3A5',
-                inputTokens: 2_000,
-                outputTokens: 300,
-                estimatedCost: 0.10,
-                execStepOrdinal: 1,
+                callId: 'c1|exec%3Aord-test%7Cstep%3A5', outputTokens: 300, execStepOrdinal: 1,
             });
             const restored = DailyLedger.restore({
-                version: 1,
-                dateKey: '2026-12-04',
-                accounts: {
-                    'alice@corp.com': {
-                        accountEmail: 'alice@corp.com',
-                        totalCalls: 2,
-                        totalInputTokens: 4_000,
-                        totalOutputTokens: 600,
-                        totalThinkingTokens: 200,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: 0.20,
-                        modelStats: {},
-                        recordedCallIds: [bareCall1.callId, stepCall2.callId],
-                        recordedCalls: [bareCall1, stepCall2],
-                    },
-                },
-                settled: [],
+                version: 1, dateKey: '2026-12-04', settled: [],
+                accounts: { [ledgerAccount]: activeBucket([bareCall1, stepCall2]) },
             });
             expect(restored.getLiveDaySnapshot().accounts['alice@corp.com'].totalCalls).toBe(2);
 
             // 2. #39.18: collapsing $1 bare legacy into $0 unpriced step:1 survivor preserves $1 in surfaceBreakdown & workspaceBreakdown
-            const unpricedStep1: LedgerRecordedCall = {
-                ...makeLedgerRecordedCall({
-                    callId: 'c1|exec%3Aenrich-bd%7Cstep%3A1',
-                    estimatedCost: 0,
-                    surface: 'app',
-                    workspace: '/ws/proj',
-                }),
-                unpriced: true,
-            };
-            const pricedLegacy1 = makeLedgerRecordedCall({
-                callId: 'c1|exec%3Aenrich-bd',
-                estimatedCost: 1.0,
-                surface: 'app',
-                workspace: '/ws/proj',
+            const attribution = { surface: 'app' as const, workspace: '/ws/proj' };
+            const unpricedStep1 = makeLedgerRecordedCall({
+                ...attribution, callId: 'c1|exec%3Aenrich-bd%7Cstep%3A1', estimatedCost: 0, unpriced: true,
             });
+            const pricedLegacy1 = makeLedgerRecordedCall({
+                ...attribution, callId: 'c1|exec%3Aenrich-bd', estimatedCost: 1,
+            });
+            const usage = {
+                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
+                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0,
+            };
             const bdRestored = DailyLedger.restore({
-                version: 1,
-                dateKey: '2026-12-04',
+                version: 1, dateKey: '2026-12-04', settled: [],
                 accounts: {
-                    'alice@corp.com': {
-                        accountEmail: 'alice@corp.com',
+                    [ledgerAccount]: activeBucket([unpricedStep1, pricedLegacy1], {
                         surface: 'app',
-                        totalCalls: 2,
-                        totalInputTokens: 4_000,
-                        totalOutputTokens: 800,
-                        totalThinkingTokens: 200,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: 1.0,
-                        modelStats: {
-                            'Gemini 4 Neon (High)': {
-                                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
-                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 1.0,
-                            },
-                        },
-                        surfaceBreakdown: {
-                            app: {
-                                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
-                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 1.0,
-                            },
-                        },
+                        modelStats: { 'Gemini 4 Neon (High)': { ...usage, estimatedCost: 1 } },
+                        surfaceBreakdown: { app: { ...usage, estimatedCost: 1 } },
                         workspaceBreakdown: {
                             '/ws/proj': {
-                                calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
-                                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0,
-                                knownCostUsd: 1.0, unpricedCalls: 1,
-                                bySurface: {
-                                    app: {
-                                        calls: 2, inputTokens: 4_000, outputTokens: 800, thinkingTokens: 200,
-                                        cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 1.0,
-                                    },
-                                },
+                                ...usage, knownCostUsd: 1, unpricedCalls: 1,
+                                bySurface: { app: { ...usage, estimatedCost: 1 } },
                             },
                         },
-                        recordedCallIds: [unpricedStep1.callId, pricedLegacy1.callId],
-                        recordedCalls: [unpricedStep1, pricedLegacy1],
-                    },
+                    }),
                 },
-                settled: [],
             });
             const bdBucket = bdRestored.getLiveDaySnapshot().accounts['alice@corp.com'];
             expect(bdBucket.totalCalls).toBe(1);
@@ -1739,36 +1612,7 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
             expect(bdBucket.workspaceBreakdown?.['/ws/proj']?.unpricedCalls).toBe(0);
 
             // 3. #39.6: Late archival threads execStepOrdinal: 1 into DailyStore so late Call #2 appends to yesterday's bare exec:E
-            let storeData: DailyStoreState = {
-                version: 1,
-                records: {
-                    '2026-12-03': {
-                        date: '2026-12-03',
-                        cycles: [{
-                            startTime: '2026-12-03T10:00:00.000Z',
-                            endTime: '2026-12-03T15:00:00.000Z',
-                            totalReasoning: 1,
-                            totalToolCalls: 0,
-                            totalErrors: 0,
-                            totalInputTokens: 2_000,
-                            totalOutputTokens: 400,
-                            estSteps: 1,
-                            modelNames: ['Gemini 4 Neon (High)'],
-                            gmTotalCalls: 1,
-                            gmTotalTokens: 2_400,
-                            gmTotalAllTokens: 2_400,
-                            estimatedCost: 0.05,
-                            accountEmail: 'alice@corp.com',
-                            recordedCallIds: ['conv-y|exec%3Ayesterday-turn'],
-                        }],
-                    },
-                },
-            };
-            const store = new DailyStore();
-            store.init({
-                get: <T>(_k: string, def: T): T => (storeData as unknown as T) ?? def,
-                update: async (_k: string, v: unknown) => { storeData = JSON.parse(JSON.stringify(v)) as DailyStoreState; },
-            });
+            const { store } = archivedCall('2026-12-03', 'conv-y|exec%3Ayesterday-turn');
             const yesterdayLocalEndMs = new Date(2026, 11, 3, 23, 59, 30).getTime();
             const todayLocalAfterMidnightMs = new Date(2026, 11, 4, 0, 2, 0).getTime();
             vi.useFakeTimers();
@@ -1807,44 +1651,13 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     dateKey: '2026-12-04',
                     accounts: { 'alice@corp.com': { accountEmail: 'alice@corp.com', totalCalls: 0, modelStats: {}, recordedCallIds: [], recordedCalls: [] } },
                     settled: [{
-                        settledAt: '2026-12-04T09:30:00.000Z',
-                        settledCutoffTime: Date.parse('2026-12-04T09:30:00.000Z'),
-                        accountEmail: 'alice@corp.com',
-                        poolModelIds: ['MODEL_PLACEHOLDER_M532'],
-                        poolModelLabels: ['Gemini 4 Neon (High)'],
-                        totalCalls: 2,
-                        totalInputTokens: 4_000,
-                        totalOutputTokens: 800,
-                        totalThinkingTokens: 200,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: 0.20,
-                        modelCalls: { 'Gemini 4 Neon (High)': 2 },
+                        ...settledNeon([detailedX.callId, 'c-e|exec%3Amixed-e'], Date.parse('2026-12-04T09:30:00.000Z')),
                         settledCalls: [detailedX],
-                        recordedCallIds: [detailedX.callId, 'c-e|exec%3Amixed-e'],
                     }],
                 },
                 {
-                    version: 1,
-                    dateKey: '2026-12-04',
-                    accounts: {
-                        'alice@corp.com': {
-                            accountEmail: 'alice@corp.com',
-                            totalCalls: 2,
-                            totalInputTokens: 4_000,
-                            totalOutputTokens: 800,
-                            totalThinkingTokens: 200,
-                            totalCacheRead: 0,
-                            totalCacheCreation: 0,
-                            totalCredits: 0,
-                            totalEstimatedCost: 0.20,
-                            modelStats: {},
-                            recordedCallIds: [activeCall1.callId, activeCall2.callId],
-                            recordedCalls: [activeCall1, activeCall2],
-                        },
-                    },
-                    settled: [],
+                    version: 1, dateKey: '2026-12-04', settled: [],
+                    accounts: { [ledgerAccount]: activeBucket([activeCall1, activeCall2]) },
                 },
             ) as unknown as DailyLedgerState;
             expect(mixedMerged.accounts['alice@corp.com'].recordedCalls.map(c => c.callId)).toEqual([activeCall2.callId]);
@@ -2808,91 +2621,31 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                     }],
                 },
                 {
-                    version: 1,
-                    dateKey,
-                    accounts: {
-                        'alice@corp.com': {
-                            accountEmail: 'alice@corp.com',
-                            totalCalls: 1,
-                            totalInputTokens: 1_000,
-                            totalOutputTokens: 200,
-                            totalThinkingTokens: 0,
-                            totalCacheRead: 0,
-                            totalCacheCreation: 0,
-                            totalCredits: 0,
-                            totalEstimatedCost: 0.10,
-                            modelStats: {},
-                            recordedCallIds: [activeBare1.callId],
-                            recordedCalls: [activeBare1],
-                        },
-                    },
-                    settled: [],
+                    version: 1, dateKey, settled: [],
+                    // Preserve the older aggregate's missing thinking count.
+                    accounts: { [ledgerAccount]: activeBucket([activeBare1], { totalThinkingTokens: 0 }) },
                 },
             ) as unknown as DailyLedgerState;
             expect(mergedRev.accounts['alice@corp.com']?.totalCalls).toBe(1);
 
-            let storeData: DailyStoreState = {
-                version: 1,
-                records: {
-                    [dateKey]: {
-                        date: dateKey,
-                        cycles: [{
-                            startTime: new Date(t0).toISOString(),
-                            endTime: new Date(t0 + 10_000).toISOString(),
-                            totalReasoning: 1,
-                            totalToolCalls: 0,
-                            totalErrors: 0,
-                            totalInputTokens: 1_000,
-                            totalOutputTokens: 200,
-                            estSteps: 1,
-                            modelNames: ['Gemini 4 Neon'],
-                            gmTotalCalls: 1,
-                            gmTotalTokens: 1_200,
-                            gmTotalAllTokens: 1_200,
-                            estimatedCost: 0.10,
-                            accountEmail: 'alice@corp.com',
-                            recordedCallIds: [settledStep2.callId],
-                            lateMergedCalls: {
-                                [settledStep2.callId]: {
-                                    callId: settledStep2.callId,
-                                    createdAt: settledStep2.createdAt,
-                                    createdAtMs: t0 + 1_000,
-                                    modelId: 'MODEL_PLACEHOLDER_M37',
-                                    modelKey: 'Gemini 4 Neon',
-                                    inputTokens: 1_000,
-                                    outputTokens: 200,
-                                    thinkingTokens: 0,
-                                    cacheReadTokens: 0,
-                                    cacheCreationTokens: 0,
-                                    credits: 0,
-                                    estimatedCost: 0.10,
-                                    accountEmail: 'alice@corp.com',
-                                    execStepOrdinal: 1,
-                                },
-                            },
-                        }],
+            const archivedUsage = {
+                modelId: 'MODEL_PLACEHOLDER_M37', modelKey: 'Gemini 4 Neon', accountEmail: ledgerAccount,
+                inputTokens: 1_000, outputTokens: 200, thinkingTokens: 0,
+                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 0, estimatedCost: 0.10,
+            };
+            const { store } = archivedCall(dateKey, settledStep2.callId, {
+                startTime: new Date(t0).toISOString(), endTime: new Date(t0 + 10_000).toISOString(),
+                totalInputTokens: 1_000, totalOutputTokens: 200, estimatedCost: 0.10,
+                modelNames: ['Gemini 4 Neon'], gmTotalTokens: 1_200, gmTotalAllTokens: 1_200,
+                lateMergedCalls: {
+                    [settledStep2.callId]: {
+                        ...archivedUsage, callId: settledStep2.callId, execStepOrdinal: 1,
+                        createdAt: settledStep2.createdAt, createdAtMs: t0 + 1_000,
                     },
                 },
-            };
-            const store = new DailyStore();
-            store.init({
-                get: <T>(_k: string, def: T): T => (storeData as unknown as T) ?? def,
-                update: async (_k: string, v: unknown) => { storeData = JSON.parse(JSON.stringify(v)) as DailyStoreState; },
             });
             const lateRes = store.mergeLateDayCalls(dateKey, [{
-                callId: activeBare1.callId,
-                createdAt: activeBare1.createdAt,
-                createdAtMs: t0 + 500,
-                modelId: 'MODEL_PLACEHOLDER_M37',
-                modelKey: 'Gemini 4 Neon',
-                inputTokens: 1_000,
-                outputTokens: 200,
-                thinkingTokens: 0,
-                cacheReadTokens: 0,
-                cacheCreationTokens: 0,
-                credits: 0,
-                estimatedCost: 0.10,
-                accountEmail: 'alice@corp.com',
+                ...archivedUsage, callId: activeBare1.callId, createdAt: activeBare1.createdAt, createdAtMs: t0 + 500,
             }]);
             expect(lateRes.appliedCalls).toBe(1);
         });
@@ -3685,41 +3438,9 @@ describe('Codex Review Remediation — Core P1 & P2 Regression Suite', () => {
                 createdAt: new Date(t0 + 8_000).toISOString(),
             });
             const restored = DailyLedger.restore({
-                version: 1,
-                dateKey,
-                accounts: {
-                    'alice@corp.com': {
-                        accountEmail: 'alice@corp.com',
-                        totalCalls: 1,
-                        totalInputTokens: activeCall2.inputTokens,
-                        totalOutputTokens: activeCall2.outputTokens,
-                        totalThinkingTokens: activeCall2.thinkingTokens,
-                        totalCacheRead: 0,
-                        totalCacheCreation: 0,
-                        totalCredits: 0,
-                        totalEstimatedCost: activeCall2.estimatedCost,
-                        modelStats: {},
-                        recordedCallIds: [activeCall2.callId],
-                        recordedCalls: [activeCall2],
-                    },
-                },
-                settled: [{
-                    settledAt: new Date(t0 + 5_000).toISOString(),
-                    settledCutoffTime: t0 + 5_000,
-                    accountEmail: 'alice@corp.com',
-                    poolModelIds: ['MODEL_PLACEHOLDER_M532'],
-                    poolModelLabels: ['Gemini 4 Neon (High)'],
-                    totalCalls: 1,
-                    totalInputTokens: 2_000,
-                    totalOutputTokens: 400,
-                    totalThinkingTokens: 100,
-                    totalCacheRead: 0,
-                    totalCacheCreation: 0,
-                    totalCredits: 0,
-                    totalEstimatedCost: 0.10,
-                    modelCalls: { 'Gemini 4 Neon (High)': 1 },
-                    recordedCallIds: ['c1|exec%3Asplit'],
-                }],
+                version: 1, dateKey,
+                accounts: { [ledgerAccount]: activeBucket([activeCall2]) },
+                settled: [settledNeon(['c1|exec%3Asplit'], t0 + 5_000)],
             });
 
             // Replaying step-qualified Call #1 (`execStepOrdinal: 0`) claims settled bare `c1|exec%3Asplit` -> 0 added!

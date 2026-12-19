@@ -292,6 +292,8 @@ export type RecordCallStatus = 'added' | 'duplicate' | 'rejected_terminal' | 're
 /** Detailed batch recording result enabling non-deadlocking cursor advancement. */
 export interface RecordCallsDetailedResult {
     added: number;
+    /** Previously queued calls inserted before this batch. A retry can itself be a duplicate. */
+    stagedAdded?: number;
     statuses: RecordCallStatus[];
     /** Length of the leading prefix whose status is 'added' | 'duplicate' | 'rejected_terminal'. */
     contiguousAdvanceCount: number;
@@ -1437,6 +1439,7 @@ export class DailyLedger {
         };
 
         // Reconcile any previously staged NTP clock-rollback calls whose timestamp has now arrived
+        let stagedAdded = 0;
         if (!isStaleWaitingForRollover && this.#pendingClockSkewCalls.size > 0) {
             for (const [skewKey, queued] of [...this.#pendingClockSkewCalls.entries()]) {
                 const qMs = queued.entry.call.createdAt ? Date.parse(queued.entry.call.createdAt) : Number.NaN;
@@ -1446,12 +1449,13 @@ export class DailyLedger {
                 }
                 if (dayStartMs > 0 && qMs >= dayStartMs && (nextDayStartMs <= 0 || qMs < nextDayStartMs)) {
                     this.#pendingClockSkewCalls.delete(skewKey);
-                    this.#recordIntoAccountMap(this.#accounts, this.#dateKey, queued.entry, queued.defaultSurface, false);
+                    const status = this.#recordIntoAccountMap(this.#accounts, this.#dateKey, queued.entry, queued.defaultSurface, false);
+                    if (status === 'added') { stagedAdded++; }
                 } else if (dayStartMs > 0 && qMs < dayStartMs) {
                     const qDateKey = toLocalDateKey(new Date(qMs));
                     this.#pendingClockSkewCalls.delete(skewKey);
                     if (isWithinLateWindow(qMs, qDateKey)) {
-                        this.#recordIntoLateDay(qDateKey, queued.entry, queued.defaultSurface);
+                        if (this.#recordIntoLateDay(qDateKey, queued.entry, queued.defaultSurface) === 'added') { stagedAdded++; }
                     }
                 }
             }
@@ -1539,7 +1543,7 @@ export class DailyLedger {
             }
         }
 
-        return { added, statuses, contiguousAdvanceCount };
+        return { added, statuses, contiguousAdvanceCount, ...(stagedAdded ? { stagedAdded } : {}) };
     }
 
     /**
@@ -1556,17 +1560,11 @@ export class DailyLedger {
         return [...this.#pendingClockSkewCalls.values()].map(item => item.entry);
     }
 
-    /** Reconcile any staged NTP clock-rollback calls once system time catches up or dateKey rolls over. */
+    get hasPendingClockSkewCalls(): boolean { return this.#pendingClockSkewCalls.size > 0; }
+
+    /** Retain future entries and those still awaiting archival of the previous day. */
     reconcilePendingClockSkewCalls(): number {
-        if (this.#pendingClockSkewCalls.size === 0) { return 0; }
-        const staged = [...this.#pendingClockSkewCalls.values()];
-        this.#pendingClockSkewCalls.clear();
-        let settledCount = 0;
-        for (const { entry, defaultSurface } of staged) {
-            const res = this.recordCallsDetailed([entry], defaultSurface);
-            settledCount += res.added;
-        }
-        return settledCount;
+        return this.hasPendingClockSkewCalls ? this.recordCallsDetailed([]).stagedAdded ?? 0 : 0;
     }
 
     #recordIntoLateDay(
@@ -2818,6 +2816,24 @@ export class DailyLedger {
             ...(Array.isArray(s.settledCalls) && s.settledCalls.length > 0 ? { settledCalls: s.settledCalls.map(c => ({ ...c })) } : {}),
             ...(Array.isArray(s.recordedCallIds) && s.recordedCallIds.length > 0 ? { recordedCallIds: [...s.recordedCallIds] } : {}),
         };
+    }
+
+    /**
+     * Adopt DurableState's merged view, which already includes staged local writes.
+     * A reset can remove the last active bucket. Neither bucket counts nor entry
+     * counts indicate which view is newer. Keep process-only retry and dedup state
+     * without reintroducing active IDs that a peer explicitly rewound.
+     */
+    withMergedState(data: DailyLedgerState | undefined): DailyLedger {
+        if (data?.version !== 1 || !data.dateKey || data.dateKey < this.#dateKey) { return this; }
+        const next = DailyLedger.restore(data);
+        next.#defaultSurface = this.#defaultSurface;
+        next.#pendingClockSkewCalls = new Map(this.#pendingClockSkewCalls);
+        for (const id of this.#lateRecordedIds) {
+            next.#lateRecordedIds.add(id);
+            next.#allRecordedIds.add(id);
+        }
+        return next;
     }
 
     static restore(data: DailyLedgerState | undefined | null): DailyLedger {

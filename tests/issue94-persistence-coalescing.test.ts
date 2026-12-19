@@ -1,3 +1,4 @@
+import { makeGeminiProUsage } from './helpers/host-sync';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
@@ -137,41 +138,14 @@ function makeIdleTrajectory(overrides: Partial<TrajectorySummary> = {}): Traject
 }
 
 function makeContextUsage(traj: TrajectorySummary, overrides: Partial<ContextUsage> = {}): ContextUsage {
-    return {
-        tokenUsageSource: 'planner',
-        cascadeId: traj.cascadeId,
+    return makeGeminiProUsage(traj, {
         trajectoryId: traj.trajectoryId,
-        title: traj.summary,
-        model: traj.requestedModel || 'MODEL_PLACEHOLDER_M37',
-        modelDisplayName: 'Gemini 3.1 Pro (High)',
         contextUsed: 48_000,
         totalOutputTokens: 1_800,
         totalToolCallOutputTokens: 3_200,
-        contextLimit: 256_000,
         usagePercent: 18.75,
-        stepCount: traj.stepCount,
-        lastModifiedTime: traj.lastModifiedTime,
-        status: traj.status,
-        isEstimated: false,
-        lastModelUsage: null,
-        checkpointModel: '',
-        estimatedDeltaSinceCheckpoint: 0,
-        imageGenStepCount: 0,
-        imageGenerationModels: [],
-        imageGenerationIncomplete: false,
-        imageWorkflow: { directStepCount: 0, directModels: [], linkedCascadeIds: [] },
-        compressionDetected: false,
-        checkpointCompressionDrop: 0,
-        hasGaps: false,
-        createdTime: traj.createdTime,
-        lastUserInputTime: traj.lastUserInputTime,
-        lastUserInputStepIndex: traj.lastUserInputStepIndex,
-        repositoryName: traj.repositoryName,
-        gitOriginUrl: traj.gitOriginUrl,
-        branchName: traj.branchName,
-        gitRootUri: traj.gitRootUri,
         ...overrides,
-    };
+    });
 }
 
 function usageBatch(project: number): ContextUsage[] {
