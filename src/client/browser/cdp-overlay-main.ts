@@ -19,6 +19,7 @@ import {
     poolQuotaPct,
     quotaHealth,
     selectOverlayQuota,
+    selectTopBarQuota,
     validOverlayPaint,
     validQuotaPct,
     weeklyTag,
@@ -40,6 +41,8 @@ import {
     type CdpTopBarViewKey,
     type OverlayCopyRegister,
     type OverlayEffectiveThemeId,
+    type TopBarQuotaReading,
+    type TopBarQuotaSelection,
 } from './cdp-overlay-types';
 
 interface WindowControlsOverlayLike {
@@ -206,6 +209,7 @@ interface TopBarSlotRefs {
     qRing: MiniRingRefs;
     qPctText: HTMLSpanElement;
     qWinTag: HTMLSpanElement;
+    quotaDisplay?: { full: string; bare: string; primary: string; summary: string };
     ctxPill: HTMLButtonElement;
     cRing: MiniRingRefs;
     cPctText: HTMLSpanElement;
@@ -4412,6 +4416,12 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
                 }
             } catch { /* ignore */ }
             available = effectiveWidth;
+            if (r.quotaDisplay) {
+                const reserve = state.topBarAnchorMode === 'fixed'
+                    ? getLeftChromeRightPx() + wcoPx
+                    : measureNativeToolbarButtonsWidth(state.topBarHost?.parentElement, state.topBarHost);
+                available = Math.max(0, effectiveWidth - reserve - 24);
+            }
             const totalThreshold = auxOpen ? 1360 : 1120;
             const speedThreshold = auxOpen ? 1040 : 860;
             const ctxThreshold = auxOpen ? 760 : 620;
@@ -4428,7 +4438,38 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
         const both = !state.payload?.language || state.payload.language === 'both';
         r.cluster.classList.toggle('is-roomy', available >= (both ? 690 : 510));
-        r.cluster.classList.toggle('is-narrow', available < (both ? 610 : 440));
+        const narrow = available < (both ? 610 : 440);
+        r.cluster.classList.toggle('is-narrow', narrow);
+        const display = r.quotaDisplay;
+        let tight = false;
+        if (display) {
+            // Measure the natural widths together, including any previously folded controls.
+            // The quota text must never end in a clipped percentage or a dangling separator.
+            const text = narrow ? display.bare : display.full;
+            if (r.qPctText.textContent !== text) { r.qPctText.textContent = text; }
+            r.cluster.classList.add('is-sizing');
+            const measured = r.cluster.clientWidth > 0;
+            const scale = measured && (getSafeRect(r.cluster)?.width || 0) / r.cluster.offsetWidth || 1;
+            const width = (node: HTMLElement, fallback: number) =>
+                (measured ? node.offsetWidth + 1 : fallback) + 4;
+            const team = r.teamPill.classList.contains('is-hidden') ? 0 : width(r.teamPill, 54);
+            const quota = width(r.quotaPill, 34 + text.length * 8);
+            const more = width(r.overflowBtn, 32);
+            const context = width(r.ctxPill, 80);
+            const speed = width(r.speedPill, 100);
+            const total = width(r.totalPill, 65);
+            r.cluster.classList.remove('is-sizing');
+            // 10px cluster padding/borders, minus the last 4px gap.
+            const room = available / scale - 6 - team;
+            hideTotal ||= quota + context + speed + total > room;
+            hideSpeed ||= hideTotal && quota + context + speed + more > room;
+            hideCtx ||= hideSpeed && quota + context + more > room;
+            tight = hideCtx && quota + more > room;
+            if (tight) {
+                r.qPctText.textContent = narrow ? display.primary : display.bare;
+            }
+        }
+        r.cluster.classList.toggle('is-tight', tight);
         r.totalPill.classList.toggle('is-hidden', hideTotal);
         r.speedPill.classList.toggle('is-hidden', hideSpeed);
         r.ctxPill.classList.toggle('is-hidden', hideCtx);
@@ -4481,7 +4522,9 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             }
         }
 
-        applyTopBarResponsiveLayout();
+        // All callers immediately lay out the new payload or run a resize pass.
+        // Don't measure the previous readings a second time on an unchanged anchor.
+        if (!alreadyPlaced || !state.topBarRefs?.quotaDisplay) { applyTopBarResponsiveLayout(); }
 
         if (!alreadyPlaced && state.topBarRefs) {
             if (state.topBarActiveView) {
@@ -4502,6 +4545,28 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
 
     function quotaTickLabel(lang: string, used: boolean): string {
         return used ? bi(lang, 'The mark shows elapsed time', '短线表示已过时间') : bi(lang, 'The mark shows time left', '短线表示剩余时间');
+    }
+
+    /** Keep both readings and their origins available even when only the limiting one fits. */
+    function topBarQuotaDisplay(selection: TopBarQuotaSelection, lang: string, used: boolean, amount: string) {
+        const { dual, scope, fiveHour, weekly, primary } = selection;
+        const readings = (dual ? [fiveHour, weekly] : [primary]).filter((v): v is TopBarQuotaReading => !!v);
+        const source = (key?: string) => key === 'gemini' ? 'Gemini' : key === 'premium' ? 'Premium' : '';
+        const scopeLabel = source(scope) || (scope === 'current'
+            ? bi(lang, 'Current session', '当前会话') : bi(lang, 'All pools', '全部配额池'));
+        const value = (v: TopBarQuotaReading) => formatQuotaLevelPercent(used ? 100 - v.rem : v.rem, used);
+        const short = (v: TopBarQuotaReading) => value(v) + (v.win === '7d' ? ' wk' : ' 5h');
+        const estimate = (v: TopBarQuotaReading) => v === primary && amount ? ' · ' + amount : '';
+        const summary = readings.map(v => [
+            v.poolKey !== scope && source(v.poolKey), quotaLabel(lang, v.win || '', used, false),
+            value(v) + estimate(v), v === primary && readings.length > 1 && bi(lang, '(ring)', '（圆环）'),
+        ].filter(Boolean).join(' ')).join(' | ');
+        return {
+            full: readings.map(v => short(v) + estimate(v)).join(' | ') || '—',
+            bare: readings.map(short).join(' | ') || '—',
+            primary: primary ? short(primary) : '—',
+            summary: scopeLabel + ' · ' + (summary || quotaLabel(lang, '', used, true)),
+        };
     }
 
     function buildQuotaBarNode(
@@ -4608,11 +4673,19 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const masked = isOverlayPrivacyMasked(p);
         const currentPool = findCurrentSessionPool(p);
         const used = qCfg.directionMode === 'used';
+        const display = state.topBarRefs?.quotaDisplay;
+        if (display) {
+            const summary = el('div', 'acm-qp-meta', bi(lang, 'Top bar', '顶栏') + ' · ' + display.summary);
+            summary.setAttribute('data-topbar-quota-summary', '');
+            body.appendChild(summary);
+        }
         if (state.compactFallbackActive || p.quotaPoolsTrimmed) {
-            const selected = selectOverlayQuota(p, qCfg.windowMode);
-            const selectedLabel = quotaLabel(lang, selected.win ?? qCfg.windowMode, used, selected.rem === null);
             body.appendChild(el('div', 'acm-qp-meta', bi(lang, 'Summary only · details in Quotas', '精简显示，可到配额页查看详情')));
-            body.appendChild(buildQuotaBarNode(selected.win, selectedLabel, selected.rem, '', qCfg.directionMode));
+            if (!display) {
+                const selected = selectOverlayQuota(p, qCfg.windowMode);
+                const selectedLabel = quotaLabel(lang, selected.win ?? qCfg.windowMode, used, selected.rem === null);
+                body.appendChild(buildQuotaBarNode(selected.win, selectedLabel, selected.rem, '', qCfg.directionMode));
+            }
             if (state.compactFallbackActive) { return; }
         }
         if (state.topBarRefs?.qRing.elapsedGroup?.style.display === '') {
@@ -5353,12 +5426,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
         const speedInfo = resolveSpeed(p, lang);
         applyObservationAttrs(state.topBarHost, ctxView, compactInfo.state);
 
-        const { rem: selectedRemPct, win, pool: selectedPool } = selectOverlayQuota(p, qCfg.windowMode);
+        const selection = selectTopBarQuota(p, qCfg.windowMode);
+        const custom = selection.dual || selection.scope !== 'all';
+        const { rem: selectedRemPct, win, pool: selectedPool } = selection.primary ?? { rem: null, win: null, pool: null };
         const used = qCfg.directionMode === 'used';
         const displayQuotaPct = selectedRemPct === null ? null : (used ? 100 - selectedRemPct : selectedRemPct);
         const compactQuotaVal = p.showQuotaValue === true && selectedRemPct !== null
-            ? resolvePrimaryCompactQuotaValue(p, selectedPool, win)
+            ? (custom ? selection.primary?.valueText || '' : resolvePrimaryCompactQuotaValue(p, selectedPool, win))
             : '';
+        r.quotaDisplay = custom ? topBarQuotaDisplay(selection, lang, used, compactQuotaVal) : undefined;
         const quotaUsedForColor = selectedRemPct === null ? null : 100 - selectedRemPct;
         const pctStr = formatQuotaLevelPercent(displayQuotaPct, used);
         r.qRing.arc.setAttribute('data-quota-horizon', win || '');
@@ -5371,14 +5447,15 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             r.quotaPill.classList.toggle('is-danger', isQuotaDanger);
             r.qRing.arc.classList.toggle('is-warn', isQuotaWarn);
             r.qRing.arc.classList.toggle('is-danger', isQuotaDanger);
-            r.qPctText.textContent = compactQuotaVal ? (pctStr + ' · ' + compactQuotaVal) : pctStr;
+            if (!custom) { r.qPctText.textContent = compactQuotaVal ? (pctStr + ' · ' + compactQuotaVal) : pctStr; }
         } else {
             r.qRing.arc.setAttribute('stroke-dashoffset', MINI_CIRC.toFixed(2));
             r.quotaPill.classList.remove('is-warn', 'is-danger');
             r.qRing.arc.classList.remove('is-warn', 'is-danger');
-            r.qPctText.textContent = compactQuotaVal ? ('— · ' + compactQuotaVal) : '—';
+            r.qPctText.textContent = '—';
         }
-        const pace = p.v2?.quotaPace;
+        // The global pace does not identify its pool. Equal percentages cannot establish ownership.
+        const pace = custom ? null : p.v2?.quotaPace;
         const elapsed = pace && pace.win === win && validQuotaPct(pace.usedPct) && quotaUsedForColor !== null
             && Math.abs(pace.usedPct - quotaUsedForColor) < 0.01
             ? pace.elapsedPct : win === '7d' ? selectedPool?.weeklyElapsedPct : selectedPool?.elapsedPct;
@@ -5394,18 +5471,28 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             qElapsed,
         );
         const selectedLabel = quotaLabel(lang, win ?? qCfg.windowMode, used, selectedRemPct === null);
-        r.qWinTag.textContent = selectedLabel;
-        const briefWin = win || (qCfg.windowMode === 'tightest' ? '' : qCfg.windowMode);
-        r.quotaPill.setAttribute('data-brief', briefWin + ' ' + (used ? bi(lang, 'used', '已用') : bi(lang, 'left', '剩余')));
-        r.quotaPill.setAttribute('data-quota-window', qCfg.windowMode);
+        if (custom) {
+            // Sizing runs before the normal theme pass, including on live preference changes.
+            state.topBarHost?.setAttribute('data-font-size', resolveFontSizePreset(p));
+            state.topBarHost?.setAttribute('data-density', resolveTopBarDensity(p));
+            r.qWinTag.textContent = selectedRemPct === null ? '' : qCfg.directionLabel;
+            r.quotaPill.removeAttribute?.('data-brief');
+            r.quotaPill.setAttribute('data-quota-scope', selection.scope);
+        } else {
+            r.qWinTag.textContent = selectedLabel;
+            const briefWin = win || (qCfg.windowMode === 'tightest' ? '' : qCfg.windowMode);
+            r.quotaPill.setAttribute('data-brief', briefWin + ' ' + (used ? bi(lang, 'used', '已用') : bi(lang, 'left', '剩余')));
+            r.quotaPill.removeAttribute?.('data-quota-scope');
+        }
+        r.quotaPill.setAttribute('data-quota-window', selection.dual ? 'dual' : qCfg.windowMode);
         r.quotaPill.setAttribute('data-quota-direction', qCfg.directionMode);
         r.quotaPill.setAttribute('data-show-quota-value', p.showQuotaValue === true ? 'true' : 'false');
+        const quotaSummary = r.quotaDisplay?.summary ?? (selectedLabel
+            + (displayQuotaPct === null ? '' : ' ' + pctStr)
+            + (compactQuotaVal ? (' · ' + compactQuotaVal) : ''));
         r.quotaPill.setAttribute(
             'aria-label',
-            bi(lang, 'Model quota board', '模型配额面板')
-            + ' · ' + selectedLabel
-            + (displayQuotaPct === null ? '' : ' ' + pctStr)
-            + (compactQuotaVal ? (' · ' + compactQuotaVal) : '')
+            bi(lang, 'Model quota board', '模型配额面板') + ' · ' + quotaSummary
             + (qElapsed !== null ? ' · ' + quotaTickLabel(lang, used) : ''),
         );
 
@@ -6004,6 +6091,7 @@ export function mountCdpOverlayRuntime(config: CdpOverlayMountConfig): CdpOverla
             healthStatus,
             quotaDirectionMode: env.quotaDir,
             quotaWindowMode: env.quotaMode ?? 'tightest',
+            ...(env.tq !== undefined ? { tq: env.tq } : {}),
             fixedQuota: selected !== null && (env.quotaMode === '5h' || env.quotaMode === '7d')
                 ? { win: env.quotaMode, rem: selected } : undefined,
             tightestQuotaPct: remPct,

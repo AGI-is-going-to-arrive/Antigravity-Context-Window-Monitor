@@ -53,6 +53,7 @@ import {
     type CalibrateAgyUsageActionPayload,
 } from './core/quota-cap-runtime';
 import { isPanelAppearanceKey, isUpdateAvailableForVersion, panelAppearanceSettings, type AppSettings, type PanelAppearanceSettings, type StateBucket } from './durable-state';
+import { topBarQuotaSettings, type TopBarQuotaSettings } from './core/topbar-quota-settings';
 import {
     formatContextTextReport,
     parseContextBreakdown,
@@ -1091,6 +1092,7 @@ function readIdeDocumentSettings(sync = true): MonitorDocumentSettings {
             lockToMainAgent: bridge.getLockToMainAgent(),
             appComposerRingEnabled: shared.appComposerRingEnabled,
             appTopBarEnabled: shared.appTopBarEnabled,
+            ...topBarQuotaSettings(shared),
             showNativeHudBar: shared.showNativeHudBar,
             orchestratorPricingMode: shared.orchestratorPricingMode,
             displayCurrency: shared.displayCurrency,
@@ -1156,6 +1158,7 @@ function readIdeDocumentSettings(sync = true): MonitorDocumentSettings {
         lockToMainAgent: bridge.getLockToMainAgent(),
         appComposerRingEnabled: shared.appComposerRingEnabled,
         appTopBarEnabled: shared.appTopBarEnabled,
+        ...topBarQuotaSettings(shared),
         showNativeHudBar,
         orchestratorPricingMode,
         displayCurrency,
@@ -1190,6 +1193,7 @@ function refreshLocalStorageDiagnostics(): void {
 
 /** Per-panel cryptographic host->webview nonce (authenticates extension host postMessage under VS Code's window.parent rewrite). */
 let panelHostNonce = '';
+let documentTopBarQuota: TopBarQuotaSettings | undefined;
 
 /** Expose active panel host nonce for unit test verification (never rendered into DOM attributes). */
 export function getCurrentIdePanelHostNonce(): string {
@@ -1216,6 +1220,7 @@ function clearDisposedPanel(): void {
     awaitingSelectionUpdate = false;
     panel = undefined;
     panelHostNonce = '';
+    documentTopBarQuota = undefined;
     pendingTab = undefined;
     pendingPoll = undefined;
     selectionReadingRejected = false;
@@ -1765,6 +1770,15 @@ function safePostMessage(message: unknown): Thenable<boolean> | undefined {
 /** Appearance changes must not advance a paused panel's telemetry or history grant. */
 export function syncMonitorPanelPalette(paletteView: PaletteView, appearance: PanelAppearanceSettings): void {
     if (panel?.visible) { safePostMessage({ command: 'syncSettingsControls', paletteView, ...appearance }); }
+}
+
+/** Keep a paused panel's controls current without reading disk or probing CDP. */
+export function syncMonitorPanelTopBarQuota(rendered?: TopBarQuotaSettings): void {
+    if (!panel?.visible) { return; }
+    const next = topBarQuotaSettings(getIdePanelHostBridge().getSharedAppSettings());
+    if (rendered && rendered.cdpOverlayTopBarQuotaMode === next.cdpOverlayTopBarQuotaMode
+        && rendered.cdpOverlayTopBarQuotaScope === next.cdpOverlayTopBarQuotaScope) { return; }
+    safePostMessage({ command: 'syncSettingsControls', ...next });
 }
 
 function refreshRevealedPanel(): void {
@@ -2397,6 +2411,9 @@ export function showMonitorPanel(p: PanelPayload): void {
             canonicalTabs = msg.canonicalTabs === true;
             cancelLanguageCheck();
             refreshRevealedPanel();
+            // A re-created webview starts with the original HTML. Only correct
+            // controls if the peer changed them since this document was built.
+            if (documentTopBarQuota) { syncMonitorPanelTopBarQuota(documentTopBarQuota); }
             sendPendingTab();
             scheduleIdeCdpProbeIfEnabled();
         } else if (msg.command === 'tabShown') {
@@ -4059,6 +4076,7 @@ function postSettingsControlSync(): void {
         tooltipDensity: docSettings.tooltipDensity,
         appComposerRingEnabled: docSettings.appComposerRingEnabled,
         appTopBarEnabled: docSettings.appTopBarEnabled,
+        ...topBarQuotaSettings(shared),
         showNativeHudBar: docSettings.showNativeHudBar,
         appShowNativeHudBar: shared.appShowNativeHudBar,
         ideShowNativeHudBar: shared.ideShowNativeHudBar,
@@ -4655,6 +4673,7 @@ function renderCurrentPanel(allowHistory: boolean, document?: DocumentRequest, h
     }
     if (document) {
         invalidatePanelDocument();
+        documentTopBarQuota = topBarQuotaSettings(params.appSettings ?? {});
         panel.webview.html = buildHtml(params);
         return;
     }

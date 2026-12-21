@@ -3,6 +3,7 @@
  */
 
 import { CDP_ACTION_BINDING_NAME, type CdpOverlayActionReceipt, type CdpOverlayBridgeAuth } from './cdp-overlay-bridge';
+import { isTopBarQuotaValue, type TopBarQuotaSettings } from '../../core/topbar-quota-settings';
 export { CDP_ACTION_BINDING_NAME, type CdpOverlayActionReceipt } from './cdp-overlay-bridge';
 
 export type CdpOverlayFontSizePreset = 'compact' | 'normal' | 'large' | 'xlarge';
@@ -132,11 +133,33 @@ export interface CdpOverlayV2Extension {
 
 type QuotaWindow = '5h' | '7d';
 type QuotaMode = QuotaWindow | 'tightest';
+export type TopBarQuotaScope = TopBarQuotaSettings['cdpOverlayTopBarQuotaScope'];
+type NamedPool = 'gemini' | 'premium';
+
+/** Only used when dropping pool rows. Keep unrounded readings so warning thresholds
+ * and the limiting window stay stable. Never send model IDs or labels as owners. */
+export type TopBarQuotaWire = readonly [
+    scope: TopBarQuotaScope, dual: 0 | 1, short: number | null, week: number | null,
+    shortOwner?: NamedPool | null, weekOwner?: NamedPool | null,
+];
+
+export function validTopBarQuotaWire(q: unknown): q is TopBarQuotaWire {
+    if (!Array.isArray(q) || (q.length !== 4 && q.length !== 6)) { return false; }
+    const [scope, dual, short, week, a, b] = q;
+    return isTopBarQuotaValue('cdpOverlayTopBarQuotaScope', scope)
+        && (dual === 1 || (dual === 0 && scope !== 'all' && (short === null || week === null)))
+        && (short === null || validQuotaPct(short)) && (week === null || validQuotaPct(week))
+        && (q.length === 4 || ((scope === 'current' || scope === 'all')
+            && (a === null || (short !== null && (a === 'gemini' || a === 'premium')))
+            && (b === null || (week !== null && (b === 'gemini' || b === 'premium')))
+            && (scope === 'all' || !a || !b || a === b)));
+}
 
 export interface CompactOverlayOptions {
     /** Display preference and origin of quotaUsedPct. Never infer a window from the percentage. */
     readonly quotaMode?: QuotaMode;
     readonly tightestWin?: QuotaWindow;
+    readonly tq?: TopBarQuotaWire;
     readonly pair?: 'light-dark' | 'paper-ink';
     readonly noHover?: true;
     readonly size?: CdpOverlayFontSizePreset;
@@ -153,6 +176,7 @@ export function validOverlayOptions(rec: Record<string, unknown>): boolean {
         && (total === undefined || (typeof total === 'number' && Number.isSafeInteger(total) && total >= (typeof active === 'number' ? active : 0)))
         && (rec.quotaMode === undefined || rec.quotaMode === '5h' || rec.quotaMode === '7d' || rec.quotaMode === 'tightest')
         && (rec.tightestWin === undefined || rec.tightestWin === '5h' || rec.tightestWin === '7d')
+        && (rec.tq === undefined || validTopBarQuotaWire(rec.tq))
         && (rec.pair === undefined || rec.pair === 'light-dark' || rec.pair === 'paper-ink')
         && (rec.noHover === undefined || rec.noHover === true)
         && (rec.hc === undefined || rec.hc === true)
@@ -195,6 +219,8 @@ export interface CdpOverlayQuotaPoolItem {
     modelChips?: string[];
     fiveHourValueText?: string;
     weeklyValueText?: string;
+    fiveHourCompactValueText?: string;
+    weeklyCompactValueText?: string;
     primaryCompactValueText?: string;
     provenanceText?: string;
     baselineBadgeText?: string;
@@ -275,8 +301,78 @@ export function selectOverlayQuota(
     return { win, rem, pool };
 }
 
-export interface CdpOverlayRuntimePayload {
+export interface TopBarQuotaReading {
+    rem: number;
+    win: QuotaWindow | null;
+    pool: CdpOverlayQuotaPoolItem | null;
+    poolKey?: NamedPool;
+    valueText?: string;
+}
+
+export interface TopBarQuotaSelection {
+    dual: boolean;
+    scope: TopBarQuotaScope;
+    fiveHour: TopBarQuotaReading | null;
+    weekly: TopBarQuotaReading | null;
+    primary: TopBarQuotaReading | null;
+}
+
+type TopBarQuotaInput = Parameters<typeof selectOverlayQuota>[0] & Partial<TopBarQuotaSettings> & {
+    tq?: TopBarQuotaWire;
+    tqv?: string;
+};
+
+/** Top bar only. The composer and the quota board keep their unfiltered data.
+ * The legacy session and tightest fields can both contain untagged picker
+ * readings, so they cannot prove a time period or owner for a filtered pill. */
+export function selectTopBarQuota(p: TopBarQuotaInput, mode: QuotaMode): TopBarQuotaSelection {
+    const wire = p.tq;
+    const scope = p.cdpOverlayTopBarQuotaScope ?? wire?.[0] ?? 'all';
+    const dual = p.cdpOverlayTopBarQuotaMode === undefined ? wire?.[1] === 1 : p.cdpOverlayTopBarQuotaMode === 'dual';
+    const result: TopBarQuotaSelection = { scope, dual, fiveHour: null, weekly: null, primary: null };
+    if (!isTopBarQuotaValue('cdpOverlayTopBarQuotaScope', scope)
+        || (wire !== undefined && (!validTopBarQuotaWire(wire) || scope !== wire[0] || dual !== !!wire[1]))) {
+        return { ...result, scope: 'all' };
+    }
+    if (!dual && scope === 'all') {
+        const { rem, win, pool } = selectOverlayQuota(p, mode);
+        if (rem !== null) { result.primary = { rem, win, pool }; }
+        return result;
+    }
+    const pools = Array.isArray(p.quotaPools) ? p.quotaPools : [];
+    const current = scope === 'current' ? pools.filter(row => row?.isCurrentSessionModel === true) : null;
+    if (!wire && current && current.length !== 1) { return result; }
+    for (const win of ['5h', '7d'] as const) {
+        if (!dual && mode !== 'tightest' && mode !== win) { continue; }
+        const short = win === '5h';
+        let reading: TopBarQuotaReading | null = null;
+        if (wire) {
+            const rem = short ? wire[2] : wire[3];
+            const owner = scope === 'gemini' || scope === 'premium' ? scope : (short ? wire[4] : wire[5]);
+            if (rem !== null) { reading = { rem, win, pool: null, poolKey: owner ?? undefined }; }
+        } else {
+            for (const pool of current ?? pools) {
+                if (!pool || (short && pool.windowTag !== '5h')) { continue; }
+                const key = typeof pool.poolKey === 'string' ? pool.poolKey.trim().toLowerCase() : '';
+                if (scope !== 'all' && scope !== 'current' && key !== scope) { continue; }
+                const rem = poolQuotaPct(pool, win);
+                if (rem === null || (reading && rem >= reading.rem)) { continue; }
+                const poolKey = key === 'gemini' || key === 'premium' ? key : undefined;
+                const value = short ? pool.fiveHourCompactValueText : pool.weeklyCompactValueText;
+                reading = { rem, win, pool, poolKey, valueText: poolKey && typeof value === 'string' ? value.trim() : undefined };
+            }
+        }
+        if (dual) { result[short ? 'fiveHour' : 'weekly'] = reading; }
+        if (reading && (!result.primary || reading.rem < result.primary.rem)) { result.primary = reading; }
+    }
+    if (wire && result.primary?.poolKey && typeof p.tqv === 'string') { result.primary.valueText = p.tqv; }
+    return result;
+}
+
+export interface CdpOverlayRuntimePayload extends Partial<TopBarQuotaSettings> {
     compactFallback?: false;
+    tq?: TopBarQuotaWire;
+    tqv?: string;
     autoThemePair?: 'light-dark' | 'paper-ink';
     showPanelHoverTooltips?: boolean;
     tightestQuotaPoolKey?: string;

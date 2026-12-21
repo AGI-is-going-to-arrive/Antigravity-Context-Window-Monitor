@@ -16,7 +16,7 @@
  *     artifacts (`.vsix`, `-app.zip`, `-app.tar.gz`) — hard-failing when
  *     `--require-all` / `{ requireAll: true }` is set and any artifact is missing.
  *   - Enforces hard size ceilings (VSIX uncompressed <= 1.80 MB, VSIX compressed
- *     <= 680 KiB for v1.18.4+, App ZIP <= 704 KiB) and logs target vs ceiling metrics.
+ *     <= 680 KiB for v1.18.4+, App ZIP <= 708 KiB) and logs target vs ceiling metrics.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -67,7 +67,7 @@ export const APP_BUNDLED_RUNTIME_FILES = Object.freeze([
 ]);
 
 // The same ZIP budget applies to App-only builds and full releases.
-const APP_ZIP_MAX_BYTES = 704 * 1024;
+const APP_ZIP_MAX_BYTES = 708 * 1024;
 // Pre-README-trim default allows <= 520 KB comp / <= 1.78 MB raw; automatically tightens to
 // POST_README_TRIM_SIZE_CEILINGS (<= 515 KB comp / <= 1.75 MB raw, plus allowlisted icon.png bytes
 // when present) once Phase 4 README trim (<= 20 KB) + CHANGELOG.md + Marketplace icon land.

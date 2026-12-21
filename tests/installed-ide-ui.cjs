@@ -185,6 +185,7 @@ async function main() {
         }
     };
     let started = false;
+    let verified;
     try {
         for (const folder of [env.APPDATA, env.LOCALAPPDATA, env.TMP, extensions, path.join(data, 'User')]) {
             fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -223,14 +224,29 @@ async function main() {
         assert.equal(result.passed, true, result.message);
         stage = 'history-readback';
         if (verifyHistory) { verifyHistory(); }
-        console.log(JSON.stringify({ ...result, ...(legacy ? { legacyHistoryPreserved: true } : {}) }));
+        verified = { ...result, ...(legacy ? { legacyHistoryPreserved: true } : {}) };
     } finally {
         if (!started || fs.existsSync(report)) {
-            fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+            // Windows can retain handles briefly after the test CLI returns.
+            try {
+                fs.rmSync(dir, { recursive: true, force: true, maxRetries: process.platform === 'win32' ? 12 : 3 });
+            } catch (error) {
+                if (verified) {
+                    stage = 'profile-cleanup';
+                    throw error;
+                }
+                // Preserve the original failure and its stage when both fail.
+                console.error('Isolated IDE profile cleanup also failed.');
+            }
         } else {
             console.error('Test profile retained because the host may still be running.', process.env.CI ? '' : dir);
+            if (verified) {
+                stage = 'profile-cleanup';
+                throw new Error('Test report disappeared before cleanup');
+            }
         }
     }
+    console.log(JSON.stringify(verified));
 }
 
 if (require.main === module) {

@@ -24,6 +24,12 @@ The [IDE panel](../src/webview-panel.ts) defers routine updates while hidden or 
 
 The hosts share the [dashboard renderer](../src/webview-document.ts), [browser code](../src/client/browser) and [tab routes](../src/core/tab-routes.ts). Older links to `gm`, `calendar` and `models` resolve to Requests, Usage & Cost and Quotas. Edit browser source and run `npm run build:bundles` to refresh generated bundles. Published artifacts need no external npm packages at runtime.
 
+### App top bar quota
+
+App and IDE panels share two [local preferences](../src/core/topbar-quota-settings.ts) for the [optional App overlay](cdp-overlays.md). Changing the period or pool leaves CDP and the overlay switches alone. The defaults follow the global quota period and include all pools.
+
+In dual mode the [selector](../src/client/browser/cdp-overlay-types.ts) filters the existing readings by pool, then finds the lowest remaining percentage for each confirmed period. The two values can come from different pools. The ring follows the period with less remaining, even when showing **used**. Warnings always use the percentage consumed. The [CDP message](../src/app/cdp-injector.ts) can carry a summary when pool details do not fit. Missing data stays unknown. The input ring and quota board keep their unfiltered data.
+
 <a id="catalog"></a>
 
 ## Model discovery and pricing

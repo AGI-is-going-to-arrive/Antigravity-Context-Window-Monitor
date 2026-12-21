@@ -1109,6 +1109,18 @@ describe('[client-bundle-and-packaging]', () => {
             expect(() => requiresReleaseSize('')).toThrow();
         });
 
+        it('accepts exactly 708 KiB for the App ZIP and rejects one byte over', async () => {
+            const { resolveSizeCeilings } = await import(PACKAGER_PATH);
+            const { assertDistributionSizes } = await import(path.join(REPO_ROOT, 'scripts', 'test-dist.mjs'));
+            const limit = 708 * 1024;
+            const vsix = { compressedBytes: 696_320, uncompressedBytes: 1_887_436 };
+            expect(resolveSizeCeilings('2.0.3').ceilings.appZipMaxBytes).toBe(limit);
+            expect(() => resolveSizeCeilings('2.0.3', { sizeCeilings: { appZipMaxBytes: limit + 1 } }))
+                .toThrow(/may be tightened/);
+            expect(() => assertDistributionSizes(vsix, { compressedBytes: limit })).not.toThrow();
+            expect(() => assertDistributionSizes(vsix, { compressedBytes: limit + 1 })).toThrow(/App ZIP/);
+        });
+
         it('enforces allowlist packaging, --require-all 3-artifact SHA256SUMS.txt, buildId metadata, and size ceilings', async () => {
             const packager = await import(PACKAGER_PATH);
             const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-allowlist-pkg-'));
@@ -1194,7 +1206,7 @@ describe('[client-bundle-and-packaging]', () => {
             expect(packager.RELEASE_STRICT_SIZE_CEILINGS).toEqual({
                 vsixUncompressedMaxBytes: Math.floor(1.80 * 1024 * 1024),
                 vsixCompressedMaxBytes: 680 * 1024,
-                appZipMaxBytes: 704 * 1024,
+                appZipMaxBytes: 708 * 1024,
             });
             const validReleaseVsixBuf = packager.buildZipBuffer([
                 { name: 'extension/package.json', data: Buffer.from('{"name":"antigravity-context-monitor","version":"1.18.4"}') },
@@ -1349,7 +1361,7 @@ describe('[client-bundle-and-packaging]', () => {
                 requireBundled: true,
                 skipValidation: true,
             });
-            expect(pkgRes.sizes.appZipBytes).toBeLessThanOrEqual(704 * 1024);
+            expect(pkgRes.sizes.appZipBytes).toBeLessThanOrEqual(708 * 1024);
             expect(pkgRes.mainMjsStats?.minified).toBe(true);
             expect(pkgRes.mainMjsStats?.afterBytes).toBeLessThan(pkgRes.mainMjsStats?.beforeBytes);
             // Source main.mjs in git repo must stay readable (unmodified)

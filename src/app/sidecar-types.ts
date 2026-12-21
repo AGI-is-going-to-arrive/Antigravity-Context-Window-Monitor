@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import type { PaletteView } from '../core/palette-profile';
+import { TOP_BAR_QUOTA_OPTIONS, type TopBarQuotaSettings } from '../core/topbar-quota-settings';
 import {
     DiagnosticAliasMap,
     formatObservationDiagnostic,
@@ -261,7 +262,7 @@ export interface CdpOverlayQuotaPool {
     mixNoteText?: string;
 }
 
-export interface CdpOverlayPayload {
+export interface CdpOverlayPayload extends Partial<TopBarQuotaSettings> {
     /** Node only. The injector projects this to bounded RGB before transport. */
     paletteView?: PaletteView;
     updatedAt: string;
@@ -1078,6 +1079,7 @@ const CUSTOM_VALIDATORS: Record<string, (v: unknown) => { ok: true; value: unkno
     subscriptionMonthlyFee: validateSubscriptionMonthlyFee,
 };
 const LOCAL_BACKUP_KEYS = new Map([
+    ...Object.keys(TOP_BAR_QUOTA_OPTIONS),
     'appComposerRingEnabled', 'appTopBarEnabled', 'cdpTopBarDensity', 'cdpOverlayEnabled',
     'cdpOverlayFontSize', 'cdpOverlayHighContrast', 'cdpOverlayPort', 'cdpOverlayAutoLaunch',
     'cdpAutoAttach', 'remoteDebuggingPort', 'setupCdpLauncher', 'autoCheckUpdates',

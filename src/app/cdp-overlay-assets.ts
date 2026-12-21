@@ -1229,6 +1229,8 @@ export function getTopBarOverlayCss(): string {
 }
 
 :host([data-anchor="fixed"]) {
+  /* Keep the window-control spacer on the physical right under RTL ancestors. */
+  direction: ltr;
   position: fixed;
   top: 6px;
   right: 10px;
@@ -1307,6 +1309,17 @@ export function getTopBarOverlayCss(): string {
 
 .acm-bar-pill.is-hidden {
   display: none;
+}
+
+.acm-bar-cluster.is-sizing .acm-bar-pill:not([data-team-pill]) {
+  display: inline-flex;
+  flex: none;
+}
+
+[data-quota-scope] span:first-of-type { direction: ltr; }
+.acm-bar-cluster.is-tight:not(.is-sizing) .acm-bar-pill {
+  padding-inline: 2px;
+  gap: 2px;
 }
 
 .acm-bar-tag {

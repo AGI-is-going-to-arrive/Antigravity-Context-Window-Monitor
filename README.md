@@ -1,6 +1,6 @@
 # Antigravity Context Window Monitor
 
-[简体中文](readme_CN.md) · [Install](#install) · [2.0.3 notes](docs/releases/2.0.3.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
+[简体中文](readme_CN.md) · [Install](#install) · [2.0.4 notes](docs/releases/2.0.4.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
 
 See how much room is left in a conversation, find the requests behind a spike in usage and check when quota resets. This community plugin runs in Antigravity App and IDE on macOS, Windows and Linux, including Ubuntu. The optional `agy` status line reads the current CLI session.
 
@@ -29,9 +29,11 @@ The breakdown includes the latest reply. The top meter counts the prompt, so the
 
 **Before upgrading, even for a patch**, save your work and keep the previous verified packages. [Back up the state file and all history shards together](docs/architecture.md#backup) while neither host is writing, or take a point-in-time snapshot. If App and IDE share data, upgrade both. A rollback needs the matching packages and backup.
 
+**If activity fails verification**, new events can be lost on reload. Invalid v1 history can block all monitor writes without a verified v2 generation. With one, unrelated saves may continue. [Keep the original files and recover from a compatible backup](docs/architecture.md#backup).
+
 ### App
 
-- **App 2.0.3** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.3` and the `v2.0.3` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
+- **App 2.0.4** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.4` and the `v2.0.4` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
 - **Local source** — use the [local build steps](AGENTS.md#local). Unpinned `--upgrade` selects a published release, which may differ from your local source.
 - **With an agent**, ask “Read `AGENTS.md` in `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` and install or upgrade Antigravity Context Monitor for my Antigravity App.”
 
@@ -39,19 +41,18 @@ From a trusted source directory, run `node scripts/install-app-plugin.mjs --stat
 
 ### IDE
 
-Use [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) or [verify and install the VSIX](AGENTS.md#ide) for the exact version you want. Save your work, run **Developer: Reload Window**, then check **ⓘ About**. Refresh with `Cmd+Alt+Shift+R` or `Ctrl+Alt+Shift+R`.
+For 2.0.4, [verify and install the VSIX](AGENTS.md#ide) from the matching GitHub release. Check the version before installing from [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor). Save your work, run **Developer: Reload Window**, then check **ⓘ About**. Refresh with `Cmd+Alt+Shift+R` or `Ctrl+Alt+Shift+R`.
 
 Both App panels and the native status strip work without CDP. The [optional App overlays](docs/cdp-overlays.md) require a local debugging port and are off by default.
 
-## What changed in 2.0.3
+## What changed in 2.0.4
 
-- **Shared history.** App and IDE pick up each other’s changes after quota resets. The IDE schedules a save for the last activity even if the conversation goes quiet.
-- **IDE panels.** Hidden panels defer routine updates. When you return to a Swarm member, the panel checks that the reading belongs to that member before displaying it or copying a report.
-- **Costs and quotas.** A weekly quota alone no longer produces a five-hour estimate. Cache write estimates distinguish a missing rate from an explicit zero.
+The [optional App top bar](docs/cdp-overlays.md#show-both-quota-periods-in-the-app-top-bar) can now show both quotas side by side, for example `96% 5h | 83% wk` ([#102](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/102)).
 
-Synthetic App replays used less CPU time but showed higher peak memory in some runs. See the [measurements and limits](docs/releases/2.0.3.md#performance-and-limits).
+1. In **Settings → Overlays & CDP**, set **App top bar period** to **5h + week**.
+2. Set **App top bar pool** to **All pools**, **Current session**, **Gemini** or **Premium (Claude / GPT)**. With all pools selected, the two percentages can come from different pools. Click the quota to see the sources.
 
-**If activity fails verification**, new events can be lost on reload. Invalid v1 history can block all monitor writes without a verified v2 generation. With one, unrelated saves may continue. [Keep the original files and recover from a compatible backup](docs/architecture.md#backup).
+The defaults remain **Follow quota period** and **All pools**. You can edit these preferences in either host when they share local data. They affect only the App top bar and leave the IDE status bar unchanged.
 
 ## Explore the dashboard
 

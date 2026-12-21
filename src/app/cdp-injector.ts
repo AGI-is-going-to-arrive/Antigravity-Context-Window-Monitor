@@ -51,7 +51,10 @@ import {
     type CdpOverlayActionReceipt,
 } from './cdp-overlay-assets';
 import { ROUTE_MAP } from '../core/tab-routes';
-import { poolQuotaPct, selectOverlayQuota, validOverlayOptions, validQuotaPct, type CompactOverlayOptions } from '../client/browser/cdp-overlay-types';
+import {
+    poolQuotaPct, selectOverlayQuota, selectTopBarQuota, validOverlayOptions, validQuotaPct,
+    validTopBarQuotaWire, type CompactOverlayOptions, type TopBarQuotaWire,
+} from '../client/browser/cdp-overlay-types';
 import type { CdpOverlayBridgeAuth } from '../client/browser/cdp-overlay-bridge';
 import type {
     CacheProviderModel,
@@ -275,6 +278,8 @@ export interface CdpOverlayV2Extension {
 }
 
 export type CdpOverlayExtendedPayload = CdpOverlayPayload & {
+    tq?: TopBarQuotaWire;
+    tqv?: string;
     showPanelHoverTooltips?: boolean;
     v2?: CdpOverlayV2Extension;
     effectiveTheme?: EffectiveThemeId;
@@ -499,6 +504,21 @@ function overlayWorkerCounts(payload: CdpOverlayExtendedPayload) {
     };
 }
 
+/** Select from the complete pool list before any row is shed. The session,
+ * composer and existing quota board fields remain independent of this view. */
+function projectTopBarQuota(payload: CdpOverlayExtendedPayload) {
+    if (!payload.tq && payload.cdpOverlayTopBarQuotaMode !== 'dual'
+        && (payload.cdpOverlayTopBarQuotaScope ?? 'all') === 'all') { return undefined; }
+    const { dual, scope, fiveHour, weekly, primary } = selectTopBarQuota(payload, payload.quotaWindowMode ?? 'tightest');
+    const short = dual ? fiveHour : primary?.win === '5h' ? primary : null;
+    const week = dual ? weekly : primary?.win === '7d' ? primary : null;
+    const tq = [scope, dual ? 1 : 0, short?.rem ?? null, week?.rem ?? null] as const;
+    const a = short?.poolKey ?? null;
+    const b = week?.poolKey ?? null;
+    const withOwners: TopBarQuotaWire = (scope === 'current' || scope === 'all') && (a || b) ? [...tq, a, b] : tq;
+    return { tq: withOwners, value: payload.showQuotaValue ? primary?.valueText : undefined };
+}
+
 function buildCompactFallbackFromPayload(
     payload: CdpOverlayExtendedPayload,
     auth: CdpOverlayBridgeAuth,
@@ -515,8 +535,9 @@ function buildCompactFallbackFromPayload(
                     ? Math.round(payload.contextPct * 10) / 10
                     : null)));
 
+    const topBar = projectTopBarQuota(payload);
     const quotaDir: 'remaining' | 'used' =
-        payload.v2?.quotaPace?.dir === 'used' || payload.quotaDirectionMode === 'used'
+        (!topBar && payload.v2?.quotaPace?.dir === 'used') || payload.quotaDirectionMode === 'used'
             ? 'used'
             : 'remaining';
 
@@ -567,7 +588,22 @@ function buildCompactFallbackFromPayload(
         ...(copyRegister ? { copyRegister } : {}),
     };
 
-    return validateCompactFallbackEnvelope({ ...base, ...auth }, maxBytes);
+    const compact = { ...base, ...auth, ...(topBar && { tq: topBar.tq }) };
+    if (compact.tq) {
+        // Dual mode has its own explicit windows. The composer still uses
+        // tightestWin. Drop unused or optional detail before either reading.
+        const fits = () => Buffer.byteLength(JSON.stringify(compact)) <= maxBytes;
+        const [scope, dual, short, week] = compact.tq;
+        if (dual && !fits()) { delete compact.quotaMode; }
+        if (!fits()) { compact.tq = [scope, dual, short, week]; }
+        if (!fits()) { delete compact.copyRegister; }
+        if (!fits()) {
+            const useWeek = week !== null && (short === null || week < short);
+            compact.tq = [scope, dual, useWeek ? null : short, useWeek ? week : null];
+        }
+        if (!fits()) { compact.tq = [scope, dual, null, null]; }
+    }
+    return validateCompactFallbackEnvelope(compact, maxBytes);
 }
 
 function projectOverlayReadings(
@@ -578,6 +614,7 @@ function projectOverlayReadings(
     const mode = payload.quotaWindowMode ?? 'tightest';
     const outer = selectOverlayQuota(payload, 'tightest');
     const selected = mode === 'tightest' ? outer : selectOverlayQuota(payload, mode);
+    const topBar = projectTopBarQuota(payload);
     const current = payload.quotaPools?.find(pool => pool.isCurrentSessionModel);
     const short = payload.sessionQuota5hPct === undefined && current ? poolQuotaPct(current, '5h') : payload.sessionQuota5hPct;
     const weekly = payload.sessionQuotaWeeklyPct === undefined && current ? poolQuotaPct(current, '7d') : payload.sessionQuotaWeeklyPct;
@@ -607,6 +644,7 @@ function projectOverlayReadings(
         sessionQuota5hPct: short, sessionQuotaWeeklyPct: weekly,
         tightestQuotaPct: outer.rem, tightestQuotaWindowTag: outer.win ?? undefined,
         fixedQuota: fixed ? { win: mode, rem: selected.rem } : undefined,
+        ...(topBar && { tq: topBar.tq }),
         quotaPoolsTrimmed: payload.quotaPools?.length ? true : undefined,
     };
     for (const key of [
@@ -626,7 +664,7 @@ function projectOverlayReadings(
     let usedBytes = Buffer.byteLength(JSON.stringify(view));
     if (usedBytes >= hardLimitExclusive) { return null; }
     const offer = (key: keyof CdpOverlayExtendedPayload, limit: number) => {
-        const value = payload[key];
+        const value = key === 'tqv' ? topBar?.value : payload[key];
         if (value == null || (typeof value === 'string' && value.length > limit - usedBytes)) { return; }
         const addedBytes = Buffer.byteLength(JSON.stringify({ [key]: value })) - 1;
         if (usedBytes + addedBytes > limit) { return; }
@@ -637,6 +675,7 @@ function projectOverlayReadings(
     for (const key of ['todayCostFormatted', 'localCostFormatted', 'estCostFormatted', 'cumulativeCostFormatted'] as const) {
         offer(key, limit);
     }
+    if (topBar?.value) { offer('tqv', limit); }
     if (matchingValue) { offer('primaryCompactValueText', limit); }
     const weeklyFirst = selected.win === '7d';
     offer(weeklyFirst ? 'sessionQuotaWeeklyReset' : 'sessionQuota5hReset', limit);
@@ -678,6 +717,9 @@ export function serializeBoundedOverlayEnvelope(
 
     const rawRecord = finalTargetPayload as unknown as Record<string, unknown>;
     const auth = validatePayloadBridgeCredentials(rawRecord);
+    if (rawRecord.tq !== undefined && !validTopBarQuotaWire(rawRecord.tq)) {
+        throw invalidCompactFallbackError('Invalid top bar quota summary');
+    }
 
     const candidate: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(rawRecord)) {
@@ -908,6 +950,13 @@ export function serializeBoundedOverlayEnvelope(
         const poolsCopy = candidate.quotaPools.slice();
         candidate.quotaPools = poolsCopy;
         candidate.quotaPoolsTrimmed = true;
+        const topBar = projectTopBarQuota(payload);
+        if (topBar) {
+            delete candidate.cdpOverlayTopBarQuotaMode;
+            delete candidate.cdpOverlayTopBarQuotaScope;
+            candidate.tq = topBar.tq;
+            candidate.tqv = topBar.value;
+        }
         while (poolsCopy.length > 1 && byteLen() >= hardLimitExclusive) {
             poolsCopy.splice(poolsCopy.at(-1) === preferred.pool ? -2 : -1, 1);
         }
@@ -2941,6 +2990,11 @@ export function createCdpAmbientOverlayManager(
             bridgeToken: bridge || binding ? entry.grant.token : undefined,
             bridgeBinding: binding,
         };
+        // A saved pill preference must not consume the composer's byte budget.
+        if (!toggles.appTopBarEnabled) {
+            delete targetPayload.cdpOverlayTopBarQuotaMode;
+            delete targetPayload.cdpOverlayTopBarQuotaScope;
+        }
         return serializeBoundedOverlayEnvelope(targetPayload);
     }
 

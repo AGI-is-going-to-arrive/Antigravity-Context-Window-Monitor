@@ -21,7 +21,8 @@ import { createSidecarRuntimeProvider, type SidecarRuntimeOptions, type SidecarR
 import { CascadeStatus } from '../src/constants';
 import { DailyLedger, UNATTRIBUTED_WORKSPACE_KEY, aggregateWorkspaceLeaderboard, type LedgerCallEntry } from '../src/daily-ledger';
 import { DailyStore } from '../src/daily-store';
-import { DurableState } from '../src/durable-state';
+import { DurableState, normalizeAppSettings } from '../src/durable-state';
+import { buildSettingsContent } from '../src/webview-settings-tab';
 import { QuotaRunwayTracker } from '../src/quota-runway';
 import { buildCalendarExportMarkdown } from '../src/cli-usage-scanner';
 import type { LSInfo } from '../src/discovery';
@@ -38,7 +39,11 @@ import {
     dismissIdeRecoveryBrief,
     exportIdeRedactedDiagnostics,
     exportIdeSettingsBackup,
+    flushDurableState,
+    getSharedAppSettings,
     importIdeSettingsBackup,
+    syncFromDurableStateIfChanged,
+    updateSharedAppSetting,
 } from '../src/extension';
 import { buildPublishedMonitorObservation } from '../src/core/context-display';
 import { showMonitorPanel } from '../src/webview-panel';
@@ -248,6 +253,21 @@ function makeFixtureGmSummary(createdAtIso = '2026-11-27T12:00:00.000Z'): GMSumm
 describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     const tmpDirs: string[] = [];
     const runtimes = new Set<SidecarRuntimeProvider>();
+    let ideActive = false;
+
+    function openFixtureIde(statePath: string) {
+        vi.stubEnv('ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH', statePath);
+        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
+        const context = {
+            subscriptions: [] as Array<{ dispose: () => void }>,
+            globalState: new InMemoryStateBucket(),
+            workspaceState: new InMemoryStateBucket(),
+            extension: { packageJSON: { version: '1.17.11' } },
+        } as unknown as Parameters<typeof activateIde>[0];
+        ideActive = true;
+        activateIde(context);
+        return context;
+    }
 
     function newStatePath(): string {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-v118-'));
@@ -301,7 +321,11 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
 
     afterEach(async () => {
         for (const runtime of runtimes) { await closeRuntime(runtime); }
-        await deactivateIde().catch(() => {});
+        if (ideActive) {
+            ideActive = false;
+            vscodeState.getOnDispose()?.();
+            await deactivateIde();
+        }
         vi.restoreAllMocks();
         for (const d of tmpDirs.splice(0)) {
             fs.rmSync(d, { recursive: true, force: true });
@@ -345,6 +369,155 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
         expect(props['antigravityContextMonitor.cdpOverlayFontSize'].default).toBe('normal');
         expect(props['antigravityContextMonitor.cdpOverlayHighContrast'].default).toBe(false);
         expect(props['antigravityContextMonitor.customFxCurrency'].default).toBeNull();
+    });
+
+    it('keeps top bar controls local to the overlay section and accepts legacy settings on both surfaces', () => {
+        const defaults = { cdpOverlayTopBarQuotaMode: 'follow', cdpOverlayTopBarQuotaScope: 'all' };
+        expect(normalizeAppSettings({ quotaWindowMode: '7d' })).toMatchObject({ ...defaults, quotaWindowMode: '7d' });
+        expect(normalizeAppSettings({
+            cdpOverlayTopBarQuotaMode: true, cdpOverlayTopBarQuotaScope: 'unknown', quotaWindowMode: 'dual',
+        })).toMatchObject({ ...defaults, quotaWindowMode: '5h' });
+        for (const surface of ['ide', 'app-sidecar'] as const) {
+            const html = buildSettingsContent([], undefined, undefined, {
+                surface, appSettings: { cdpOverlayTopBarQuotaMode: 'dual', cdpOverlayTopBarQuotaScope: 'premium' },
+            });
+            const section = html.split('id="appOverlaysCard"')[1].split('id="settings-cdp-guide"')[0];
+            const options = (source: string, key: string) => source.split(`id="${key}Select"`)[1].split('</select>')[0];
+            expect(options(section, 'cdpOverlayTopBarQuotaMode')).toContain('value="dual" selected');
+            const scope = options(section, 'cdpOverlayTopBarQuotaScope');
+            expect(scope).toContain('value="premium" selected');
+            expect([...scope.matchAll(/<option value="([^"]+)"/g)].map(match => match[1])).toEqual(['all', 'current', 'gemini', 'premium']);
+            expect(options(html, 'quotaWindowMode')).not.toContain('value="dual"');
+        }
+    });
+
+    it('shares top bar preferences across App and IDE without enabling CDP or exporting them', async () => {
+        const statePath = newStatePath();
+        // Finish startup writes before exercising peer changes. This fixture
+        // tests live edits on an installed pair, not first-run migration.
+        const seed = new DurableState(statePath, { debounceMs: 0 });
+        try {
+            expect((await seed.updateGlobalWithReceipt('legacyMigrationDone', true)).committed).toBe(true);
+        } finally { seed.dispose(); }
+        const context = openFixtureIde(statePath);
+        expect((await flushDurableState()).committed).toBe(true);
+        showMonitorPanel({ context, currentUsage: null, allTrajectoryUsages: [], modelConfigs: [], userInfo: null });
+        const send = vscodeState.getOnMessage()!;
+        await send({ command: 'panelReady' });
+        expect(vscodeState.postedMessages.some(msg => msg.cdpOverlayTopBarQuotaMode !== undefined)).toBe(false);
+        await send({ command: 'togglePause' });
+        vscodeState.postedMessages.length = 0;
+        const disabled: CdpStatus = {
+            state: 'disabled', composerEnabled: false, topBarEnabled: false,
+            platformGuide: { platform: 'linux', command: '', en: '', zh: '' },
+        };
+        const setToggles = vi.fn(async () => disabled);
+        const updatePayload = vi.fn(async () => disabled);
+        const rt = createRuntime({ statePath, deps: {
+            createCdpOverlayManager: () => ({ getStatus: () => disabled, setToggles, updatePayload, dispose: async () => {} }),
+        } });
+        setToggles.mockClear();
+        const mode = 'cdpOverlayTopBarQuotaMode', scope = 'cdpOverlayTopBarQuotaScope';
+        expect(rt.buildOverlayPayload()).not.toHaveProperty(mode);
+        expect(rt.buildOverlayPayload()).not.toHaveProperty(scope);
+        expect((await rt.handleAction({ command: 'setAppSetting', key: mode, value: 'dual' })).ok).toBe(true);
+        syncFromDurableStateIfChanged(false);
+        expect(getSharedAppSettings()).toMatchObject({ [mode]: 'dual', [scope]: 'all' });
+        expect(vscodeState.postedMessages).toContainEqual(expect.objectContaining({
+            command: 'syncSettingsControls', [mode]: 'dual', [scope]: 'all',
+        }));
+        expect(vscodeState.postedMessages.some(msg => msg.command === 'updateTabs')).toBe(false);
+        // Reopening a hidden panel can bring back the original HTML while paused.
+        vscodeState.postedMessages.length = 0;
+        await send({ command: 'panelReady' });
+        expect(vscodeState.postedMessages).toContainEqual(expect.objectContaining({
+            command: 'syncSettingsControls', [mode]: 'dual', [scope]: 'all',
+        }));
+        expect(await updateSharedAppSetting(scope, 'premium')).toMatchObject({ ok: true, committed: true });
+        await rt.handleAction({ command: 'ping' });
+        const expected = { [mode]: 'dual', [scope]: 'premium', quotaWindowMode: '5h', appTopBarEnabled: false };
+        expect(rt.getAppSettings()).toMatchObject(expected);
+        expect((await updateSharedAppSetting(scope, 'claude')).ok).toBe(false);
+        expect((await rt.handleAction({ command: 'updateAppSettings', settings: { [mode]: 'follow', [scope]: ['gemini'] } })).ok).toBe(false);
+        expect(rt.getAppSettings()).toMatchObject(expected);
+        const backup = { schemaVersion: 1, settings: { [mode]: 'follow', [scope]: 'current', quotaDirectionMode: 'used' } };
+        expect(parseAndValidateSettingsBackup(backup)).toMatchObject({
+            ok: true, settingsPatch: { quotaDirectionMode: 'used' }, strippedKeys: [mode, scope],
+        });
+        expect(exportIdeSettingsBackup().content).not.toContain('cdpOverlayTopBar');
+        expect(buildSettingsBackupJson(rt.getAppSettings()).json).not.toContain('cdpOverlayTopBar');
+        expect(setToggles).not.toHaveBeenCalled();
+        expect(updatePayload).not.toHaveBeenCalled();
+        await closeRuntime(rt);
+        expect(createRuntime({ statePath }).getAppSettings()).toMatchObject(expected);
+    });
+
+    it('preserves a peer settings notification when a runway merge reads the same publication first', async () => {
+        const statePath = newStatePath();
+        const reader = new DurableState(statePath), peer = new DurableState(statePath);
+        try {
+            await peer.patchAppSettings({ cdpOverlayTopBarQuotaMode: 'dual' });
+            reader.reloadForMerge();
+            expect(reader.getAppSettings().cdpOverlayTopBarQuotaMode).toBe('dual');
+            expect(reader.reloadIfChanged()).toBe(true);
+            expect(reader.reloadIfChanged()).toBe(false);
+            reader.reloadForMerge();
+            expect(reader.reloadIfChanged()).toBe(false);
+        } finally { reader.dispose(); peer.dispose(); }
+    });
+
+    it('republishes only the top bar preference fields without refetching or replacing quota readings', async () => {
+        const now = Date.parse('2026-11-27T12:00:30.000Z');
+        const fetchUserQuotaSummary = vi.fn(async () => makeFixtureQuotaSummary());
+        const status: CdpStatus = {
+            state: 'connected', composerEnabled: true, topBarEnabled: true,
+            platformGuide: { platform: 'win32', command: '', en: '', zh: '' },
+        };
+        const updatePayload = vi.fn(async (_payload: CdpOverlayPayload) => status);
+        const statePath = newStatePath();
+        const rt = createRuntime({ statePath, deps: {
+            now: () => now, fetchUserQuotaSummary,
+            createCdpOverlayManager: () => ({
+                getStatus: () => status, setToggles: async () => status, updatePayload, dispose: async () => {},
+            }),
+        } });
+        await rt.pollNow(true);
+        const set = (key: string, value: unknown) => rt.handleAction({ command: 'setAppSetting', key, value });
+        await set('appComposerRingEnabled', true);
+        updatePayload.mockClear();
+        await set('cdpOverlayTopBarQuotaMode', 'dual');
+        expect(updatePayload).not.toHaveBeenCalled();
+        await set('appTopBarEnabled', true);
+        const old = rt.buildOverlayPayload(now);
+        expect(old.quotaPools).toContainEqual(expect.objectContaining({
+            windowTag: '5h', remainingPct: 80, weeklyRemainingPct: 45,
+        }));
+        fetchUserQuotaSummary.mockClear();
+        for (const scope of ['current', 'gemini', 'premium', 'all']) {
+            updatePayload.mockClear();
+            const result = await set('cdpOverlayTopBarQuotaScope', scope);
+            expect(result.messages).toContainEqual(expect.objectContaining({
+                command: 'syncSettingsControls', cdpOverlayTopBarQuotaScope: scope, cdpOverlayTopBarQuotaMode: 'dual',
+            }));
+            expect(updatePayload).toHaveBeenCalledTimes(1);
+            const next = updatePayload.mock.calls[0][0];
+            expect(next.cdpOverlayTopBarQuotaScope).toBe(scope === 'all' ? undefined : scope);
+            expect(next).toMatchObject({
+                cdpOverlayTopBarQuotaMode: 'dual', quotaWindowMode: '5h', quotaDirectionMode: 'remaining',
+                quotaPools: old.quotaPools, tightestQuotaPct: old.tightestQuotaPct,
+            });
+        }
+        await set('cdpOverlayTopBarQuotaMode', 'follow');
+        expect(rt.buildOverlayPayload()).not.toHaveProperty('cdpOverlayTopBarQuotaMode');
+        const writer = new DurableState(statePath);
+        try {
+            await writer.patchAppSettings({ cdpOverlayTopBarQuotaMode: 'dual', cdpOverlayTopBarQuotaScope: 'gemini' });
+            updatePayload.mockClear();
+            await rt.handleAction({ command: 'ping' });
+            expect(updatePayload).toHaveBeenCalledTimes(1);
+            expect(updatePayload.mock.calls[0][0]).toMatchObject({ cdpOverlayTopBarQuotaMode: 'dual', cdpOverlayTopBarQuotaScope: 'gemini' });
+        } finally { writer.dispose(); }
+        expect(fetchUserQuotaSummary).not.toHaveBeenCalled();
     });
 
     it('2. Ingestion-time workspace attribution attributes each chat once without smearing unrelated chats', () => {
@@ -931,16 +1104,7 @@ describe('v1.18 Wave 3B Dual-Host Features & Wiring', () => {
     it('10. IDE end-to-end host wiring: panelFocused context key, previewHandoffV2, settings backup/import, redacted diagnostics, recovery brief, calendarExportMarkdown', async () => {
         const statePath = newStatePath();
         const dir = path.dirname(statePath);
-        vi.stubEnv('ANTIGRAVITY_CONTEXT_MONITOR_STATE_PATH', statePath);
-        const fakeCtx = {
-            subscriptions: [] as Array<{ dispose: () => void }>,
-            globalState: new InMemoryStateBucket(),
-            workspaceState: new InMemoryStateBucket(),
-            extension: { packageJSON: { version: '1.17.11' } },
-        } as unknown as Parameters<typeof activateIde>[0];
-
-        vi.spyOn(backendConnection, 'discoverPreferredBackend').mockResolvedValue(null);
-        activateIde(fakeCtx);
+        const fakeCtx = openFixtureIde(statePath);
 
         // Verify IDE exported host helpers directly
         const ideExport = exportIdeSettingsBackup(Date.parse('2026-11-27T12:00:00.000Z'));

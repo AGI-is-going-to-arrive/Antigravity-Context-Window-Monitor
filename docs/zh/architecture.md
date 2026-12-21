@@ -24,6 +24,12 @@ App 使用宿主为 Sidecar 注入的回环连接，IDE 通过当前窗口内置
 
 两端共用[面板渲染](../../src/webview-document.ts)、[浏览器端源码](../../src/client/browser)和[标签路由](../../src/core/tab-routes.ts)。旧链接 `gm`、`calendar` 和 `models` 分别进入请求、用量与费用、配额。修改浏览器端源码后运行 `npm run build:bundles` 更新生成文件。发布包运行时无需额外 npm 包。
 
+### App 顶栏配额
+
+App 和 IDE 面板共享两项[本机偏好](../../src/core/topbar-quota-settings.ts)，仅用于 [App 可选悬浮层](cdp-overlays.md)。修改周期或配额池不会改变 CDP 状态或悬浮层开关。默认跟随全局配额周期，范围为全部配额池。
+
+同时显示两个周期时，[选择逻辑](../../src/client/browser/cdp-overlay-types.ts)先按池筛选现有读数，再分别取每个已确认周期的最低剩余比例。两项读数可能来自不同的池。即使切换为**已用**，圆环仍对应剩余比例较低的周期。告警始终按已用比例判断。若配额池明细超出[消息大小限制](../../src/app/cdp-injector.ts)，可传递摘要，缺失的读数仍为未知。输入框圆环和配额看板继续使用未经筛选的数据。
+
 <a id="catalog"></a>
 
 ## 模型发现与计价

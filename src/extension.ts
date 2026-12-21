@@ -155,6 +155,7 @@ import {
     refreshMonitorPanelLanguage,
     updateMonitorPanel,
     syncMonitorPanelPalette,
+    syncMonitorPanelTopBarQuota,
     syncMonitorPanelSettings,
     isMonitorPanelVisible,
     setPanelDurableState,
@@ -192,6 +193,7 @@ import {
     type LastUpdateCheckRecord,
 } from './durable-state';
 import { paletteView, type PaletteView } from './core/palette-profile';
+import { isTopBarQuotaValue } from './core/topbar-quota-settings';
 import { extractLegacyDataAsync, runLegacyMigrationOnceAsync } from './legacy-migration';
 import { mergeModelDNAState, PersistedModelDNA, restoreModelDNAState, serializeModelDNAState, type ModelDNAStoreState } from './model-dna-store';
 import type { StorageDiagnostics, UpdateStatusView } from './webview-settings-tab';
@@ -1307,6 +1309,11 @@ export function syncFromDurableStateIfChanged(refreshUi = true): boolean {
 
     const { prevSettings } = hydrateSharedAppSettingsFromDisk(false);
     syncIdeAppearance();
+    // Focus and polling refresh the durable state without refreshing tabs.
+    if (!refreshUi && prevSettings && (
+        prevSettings.cdpOverlayTopBarQuotaMode !== sharedAppSettings.cdpOverlayTopBarQuotaMode
+        || prevSettings.cdpOverlayTopBarQuotaScope !== sharedAppSettings.cdpOverlayTopBarQuotaScope
+    )) { syncMonitorPanelTopBarQuota(); }
 
     if (dailyStore) {
         dailyStore.init(durableGlobalState, { maxDays: sharedAppSettings.calendarRetentionDays });
@@ -1568,6 +1575,13 @@ export async function updateSharedAppSetting(
                 return { ok: false, normalizedKey: cleanKey, error: `Expected boolean for ${cleanKey}` };
             }
             patch[cleanKey] = value;
+            break;
+        case 'cdpOverlayTopBarQuotaMode':
+        case 'cdpOverlayTopBarQuotaScope':
+            if (!isTopBarQuotaValue(cleanKey, value)) {
+                return { ok: false, normalizedKey: cleanKey, error: `Invalid ${cleanKey}` };
+            }
+            Object.assign(patch, { [cleanKey]: value });
             break;
         case 'appShowNativeHudBar':
             patch.appShowNativeHudBar = Boolean(value);
@@ -2678,7 +2692,7 @@ function persistIdeQuotaRunwaysIfDue(nowMs = Date.now(), forcePersist = false): 
     const sig = runwaySubstantiveSig(quotaRunwayTracker.serialize());
     const minMs = lastPersistedRunwaySig === null || sig !== lastPersistedRunwaySig ? 30_000 : QUOTA_RUNWAY_IDLE_HEARTBEAT_MS;
     if (!forcePersist && lastRunwayPersistMs > 0 && (nowMs - lastRunwayPersistMs) < minMs) { return; }
-    durableState?.reloadIfChanged();
+    durableState?.reloadForMerge();
     mergeDiskQuotaRunwaysIntoIdeTracker();
     const serialized = quotaRunwayTracker.serialize();
     void durableFileGlobalState.update('quotaRunwayState', serialized);

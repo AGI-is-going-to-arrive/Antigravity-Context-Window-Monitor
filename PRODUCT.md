@@ -30,6 +30,8 @@ Help a user trace a reading back to its session, period, source and measurement.
 
 Topbar **ⓘ About** shows version and project information. The IDE adds a native status item and hover details. The App’s narrow and wide panels can pause automatic updates independently. Optional CDP overlays only apply to the App.
 
+Under **Settings → Overlays & CDP**, either host can configure the [App top bar](docs/cdp-overlays.md#show-both-quota-periods-in-the-app-top-bar) to show both quota periods or track one pool. These choices leave the panel HUD and IDE status bar unchanged.
+
 ## Scope and privacy
 
 App and IDE discover their own backends. Sharing a local state file and its shards lets them reuse settings and recorded data. History can span accounts. The latest request, current session, Swarm total and daily ledger can cover different calls. [Reading the numbers](docs/telemetry-and-pricing.md) explains the distinctions.

@@ -1,6 +1,6 @@
 import { chrome, renderOffline } from '../helpers/offline-chromium';
 import { describe, expect, it, vi } from 'vitest';
-import { serializeBoundedOverlayEnvelope, type CdpOverlayBoundedEnvelope } from '../../src/app/cdp-injector';
+import { serializeBoundedOverlayEnvelope, type CdpOverlayBoundedEnvelope, type CdpOverlayExtendedPayload } from '../../src/app/cdp-injector';
 import {
     buildOverlayBootstrapScript, buildOverlayUpdateScript, CDP_ACTION_BINDING_NAME, CDP_COMPOSER_HOST_ID,
     CDP_OVERLAY_BUILD_ID, CDP_RUNTIME_GLOBAL_KEY, CDP_TOPBAR_HOST_ID,
@@ -212,9 +212,153 @@ function fixture(language: 'en' | 'zh') {
         </script>`;
 }
 
+// Exercise layout with native controls on either side and a standalone pane toolbar.
+function quotaFixture(layout: 'left-controls' | 'right-controls' | 'pane-toolbar', language: 'en' | 'zh' | 'both') {
+    const gemini = { poolKey: 'gemini', label: 'Gemini', modelChips: [], remainingPct: 42, windowTag: '5h',
+        weeklyRemainingPct: 80, fiveHourCompactValueText: '~$19' };
+    const premium = { poolKey: 'premium', label: 'Premium', modelChips: [], remainingPct: 89, windowTag: '5h',
+        weeklyRemainingPct: 46, isCurrentSessionModel: true, weeklyCompactValueText: '~$31' };
+    const legacy: CdpOverlayExtendedPayload = {
+        language, updatedAt: '2026-01-02T03:04:05.000Z', modelName: 'Premium Pro',
+        contextUsedTokens: 12345, contextEffectiveLimit: 100000, contextPct: 12.3,
+        outputSpeedTps: 117, avgOutputSpeedTps: 90, ttftMs: 550, isShortSample: false,
+        recentCacheHitPct: 93, avgCacheHitPct: 90, turnCacheState: 'warm', inputTokens: 60, outputTokens: 40,
+        cacheReadTokens: 0, totalTokens: 100, estCostUsd: 2, cumulativeRecordedTokens: 500,
+        quotaWindowMode: '5h', quotaDirectionMode: 'remaining', sessionQuota5hPct: 89, sessionQuotaWeeklyPct: 46,
+        tightestQuotaPct: 42, tightestQuotaWindowTag: '5h', tightestQuotaPoolKey: 'gemini', quotaPools: [gemini, premium],
+        cdpOverlayFontSize: 'large', cdpOverlayHighContrast: true, showPanelHoverTooltips: false,
+        topBarDensity: layout === 'right-controls' ? 'minimal' : 'detailed',
+    };
+    const dual = { ...legacy, cdpOverlayTopBarQuotaMode: 'dual', showQuotaValue: true } as const;
+    const scoped = { ...dual, cdpOverlayTopBarQuotaScope: 'gemini' } as const;
+    const chromeControls = layout === 'right-controls'
+        ? '<div id="right" data-testid="window-controls-reserve" style="position:fixed;right:0;width:138px;height:32px"></div>'
+        : layout === 'pane-toolbar'
+            ? '<header data-testid="pane-titlebar-toolbar" style="zoom:1.25"><button id="right">Menu</button></header>'
+            : '<header><button id="right" data-testid="toggle-aux-sidebar">Panel</button></header>';
+    return `<!doctype html><meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+        <style>body{margin:0}header{display:flex;justify-content:end}footer{position:fixed;bottom:10px}</style>
+        <button id="left" data-testid="sidebar-toggle" style="position:fixed;left:0;width:${layout === 'left-controls' ? 88 : 32}px">≡</button>
+        ${chromeControls}
+        <footer><button data-testid="permissions-selector-trigger">Turbo</button></footer>
+        <script>${buildOverlayBootstrapScript().replace(/<\/script/gi, '<\\/script')}</script>
+        <script>
+        const legacy = () => ${update(legacy)}
+        const all = () => ${update(dual)}
+        const current = () => ${update({ ...dual, cdpOverlayTopBarQuotaScope: 'current' })}
+        const gemini = () => ${update(scoped)}
+        const used = () => ${update({ ...dual, cdpOverlayTopBarQuotaScope: 'premium', quotaDirectionMode: 'used' })}
+        const team = () => ${update({ ...dual, swarmSummary: { activeCount: 7, totalCount: 9, members: [] }, v2: {
+            handleGen: 1, topBarDensity: 'minimal', topBarCostScope: 'session', effectiveTheme: 'ink',
+            a11yPatternOverlay: false, copyRegister: 'plain', contextWarnPct: 65, contextCriticalPct: 85,
+            cacheState: { providerModel: 'gemini_implicit_lru', band: 'high', lastHitPct: 90, idleSec: 5, remSec: 70 },
+            contextMini: null, quotaPace: null, recentCallsSparkline: [], swarmWorkers: [], omittedWorkerCount: 9,
+        } })}
+        const weekly = () => ${update({ ...scoped, quotaPools: [{ ...gemini, remainingPct: null, weeklyRemainingPct: 0 }, premium],
+            tightestQuotaPct: 0, tightestQuotaWindowTag: '7d' })}
+        const exhausted = () => ${update({ ...scoped, quotaDirectionMode: 'used', tightestQuotaPct: 0,
+            quotaPools: [{ ...gemini, remainingPct: 0 }, premium] })}
+        const missing = () => ${update({ ...scoped, quotaPools: [premium], tightestQuotaPct: 46,
+            tightestQuotaWindowTag: '7d', tightestQuotaPoolKey: 'premium' })}
+        const check = (condition, label) => { if (!condition) throw Error(label); };
+        try {
+            check(legacy().topBarMounted, 'legacy mount');
+            const root = document.getElementById('${CDP_TOPBAR_HOST_ID}').shadowRoot;
+            const pill = root.querySelector('button[data-view=quota]');
+            const panel = root.querySelector('.acm-quota-popover');
+            const cluster = root.querySelector('.acm-bar-cluster');
+            const rect = selector => document.querySelector(selector).getBoundingClientRect();
+            const values = text => (text.match(/\\d+%/g) || []).join(',');
+            const show = (push, expected, primary) => {
+                check(push().ok && root.querySelectorAll('button[data-view=quota]').length === 1, 'single quota button');
+                const visible = values(pill.innerText);
+                const label = pill.getAttribute('aria-label');
+                const tag = push.name + ': ' + pill.innerText;
+                check(visible === expected || (innerWidth < 400 && visible === primary), 'wrong visible values ' + tag);
+                check(values(label) === expected, 'incorrect accessible values ' + label);
+                const box = cluster.getBoundingClientRect();
+                check(box.left >= rect('#left').right - 1 && box.right <= rect('#right').left + 1, 'native controls ' + tag);
+                const bounds = pill.getBoundingClientRect();
+                check(bounds.width > 0 && bounds.left >= box.left && bounds.right <= box.right, 'hidden pill ' + tag);
+                for (const part of [cluster, pill, ...pill.querySelectorAll('span')]) {
+                    if (part.clientWidth) check(part.scrollWidth <= part.clientWidth + 1, 'clipped ' + tag);
+                }
+                if (expected.includes(',')) {
+                    const short = expected.startsWith(primary);
+                    check(pill.querySelector('[data-quota-horizon]').dataset.quotaHorizon === (short ? '5h' : '7d'), 'ring ' + tag);
+                    check(/5h|5[ -]?hour|5 ?小时/i.test(label) && /wk|week|7d|周/i.test(label), 'unlabelled periods ' + label);
+                    check(pill.innerText.includes(short ? '5h' : 'wk'), 'missing limiting period ' + tag);
+                    if (visible === expected) check(/5h.*\\|.*wk/.test(pill.innerText), 'periods ' + tag);
+                }
+            };
+            show(legacy, '89%');
+            show(all, '42%,46%', '42%');
+            const initial = pill.innerText;
+            show(all, '42%,46%', '42%');
+            check(initial === pill.innerText, 'layout shifted on refresh');
+            // Scale the toolbar independently, then exercise the popover at normal viewport coordinates.
+            const toolbar = document.querySelector('[data-testid=pane-titlebar-toolbar]');
+            if (toolbar) {
+                toolbar.style.zoom = '';
+                show(all, '42%,46%', '42%');
+            }
+            check(root.host.dataset.fontSize === 'large' && root.host.dataset.contrast === 'high', 'theme');
+            pill.focus();
+            check(root.activeElement === pill, 'quota keyboard focus');
+            pill.click();
+            const board = (expected, amount) => {
+                check(panel.matches(':popover-open') && pill.getAttribute('aria-expanded') === 'true', 'quota board closed');
+                const summary = panel.querySelector('[data-topbar-quota-summary]');
+                check(summary && values(summary.innerText) === expected, 'quota summary ' + summary?.innerText);
+                check((summary.innerText.match(/~\\$\\d+/g) || []).join() === amount, 'estimate ' + summary.innerText);
+                const box = panel.getBoundingClientRect();
+                check(box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight
+                    && panel.scrollWidth <= panel.clientWidth + 1 && summary.scrollWidth <= summary.clientWidth + 1, 'board overflow');
+                check([...panel.querySelectorAll('.acm-pool-name')].map(n => n.innerText).join() === 'Gemini,Premium',
+                    'filtered the detail board');
+            };
+            board('42%,46%', '~$19');
+            check(/Gemini.*42%.*Premium.*46%/.test(pill.getAttribute('aria-label')), 'quota owners');
+            show(current, '89%,46%', '46%');
+            board('89%,46%', '~$31');
+            show(gemini, '42%,80%', '42%');
+            board('42%,80%', '~$19');
+            show(used, '11%,54%', '54%');
+            board('11%,54%', '~$31');
+            pill.click();
+            check(!panel.matches(':popover-open'), 'pinned board did not close');
+            show(weekly, '0%');
+            check(/wk|周/i.test(pill.innerText), 'unlabelled weekly zero');
+            root.host.dir = 'rtl';
+            show(exhausted, '100%,20%', '100%');
+            check(getComputedStyle(pill.querySelector('span')).direction === 'ltr', 'reversed quota order in RTL');
+            root.host.removeAttribute('dir');
+            if (root.host.dataset.anchor === 'fixed') {
+                document.body.dir = 'rtl';
+                show(exhausted, '100%,20%', '100%');
+                document.body.removeAttribute('dir');
+            }
+            show(missing, '');
+            check(pill.innerText.includes('—'), 'absent pool');
+            show(team, '42%,46%', '42%');
+            const badge = root.querySelector('[data-team-pill]');
+            check(badge.offsetWidth && badge.innerText === '7/9', 'missing team count');
+            show(legacy, '89%');
+            check(pill.dataset.quotaWindow === '5h' && !pill.hasAttribute('data-quota-scope'), 'stale dual state');
+            parent.document.body.textContent = 'quota-ok';
+        } catch (error) { parent.document.body.textContent = 'failed: ' + error.message; }
+        </script>`;
+}
+
 describe.skipIf(!chrome)('Offline Chromium overlay updates', () => {
     it.each([[1366, 'zh'], [360, 'en']] as const)('shows bounded swarm telemetry at %i px (%s)', (width, language) => {
         const result = renderOffline(fixture(language), width);
         expect(result.slice(-250)).toContain('<body>popovers-ok</body>');
     });
+
+    it.each([[1366, 'left-controls', 'en'], [360, 'right-controls', 'zh'], [720, 'pane-toolbar', 'both']] as const)(
+        'keeps both quota periods accessible at %i px with %s (%s)', (width, layout, language) => {
+            expect(renderOffline(quotaFixture(layout, language), width).slice(-350)).toContain('<body>quota-ok</body>');
+        });
 });

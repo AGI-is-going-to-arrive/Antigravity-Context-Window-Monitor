@@ -5,6 +5,7 @@ import * as path from 'path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { defaultPaletteProfile, mutatePalette, parsePaletteProfile, type PaletteProfile } from './core/palette-profile';
+import { DEFAULT_TOP_BAR_QUOTA_SETTINGS, topBarQuotaSettings, type TopBarQuotaSettings } from './core/topbar-quota-settings';
 import {
     applySettings,
     buildOverlay,
@@ -211,7 +212,7 @@ export function isUpdateAvailableForVersion(
     return typeof lastUpdateCheck.hasUpdate === 'boolean' ? lastUpdateCheck.hasUpdate : false;
 }
 
-export interface AppSettings extends PanelAppearanceSettings {
+export interface AppSettings extends PanelAppearanceSettings, Partial<TopBarQuotaSettings> {
     // Existing shared settings (v1.17.5 and earlier)
     pollingInterval: number;
     quotaNotificationThreshold: number;
@@ -288,6 +289,7 @@ export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = Object.freeze({
 
     appComposerRingEnabled: false,
     appTopBarEnabled: false,
+    ...DEFAULT_TOP_BAR_QUOTA_SETTINGS,
     orchestratorPricingMode: 'mapped',
     displayCurrency: 'USD',
     customFxRate: null,
@@ -453,6 +455,7 @@ export function normalizeAppSettings(raw: unknown): AppSettings {
         ...DEFAULT_APP_SETTINGS,
         ...boolOverrides,
         ...panelAppearanceSettings(src),
+        ...topBarQuotaSettings(src),
         pollingInterval: clampInt(src.pollingInterval, DEFAULT_APP_SETTINGS.pollingInterval, 1, 60),
         quotaNotificationThreshold: clampInt(src.quotaNotificationThreshold, DEFAULT_APP_SETTINGS.quotaNotificationThreshold, 0, 99),
         tooltipDensity,
@@ -4841,6 +4844,12 @@ export class DurableState {
             if (!lastReceipt.committed && !(s.fi && s.wt.has(requested))) { break; }
         }
         return lastReceipt;
+    }
+
+    /** A partial reader (e.g. the runway writer) must not consume the host's
+     * notification that another window changed settings during a poll. */
+    reloadForMerge(): void {
+        if (this.reloadIfChanged()) { this._s.ec = true; }
     }
 
     reloadIfChanged(): boolean {

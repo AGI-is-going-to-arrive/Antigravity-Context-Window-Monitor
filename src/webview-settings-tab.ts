@@ -27,6 +27,7 @@ import {
 import { resolveRuntimeVersion } from './core/version';
 import type { ContextDisplayBasis, SpeedDisplayMode } from './core/context-display';
 import type { QuotaDirectionMode, QuotaWindowMode } from './quota-runway';
+import { DEFAULT_TOP_BAR_QUOTA_SETTINGS, topBarQuotaSettings, type TopBarQuotaSettings } from './core/topbar-quota-settings';
 import {
     type DisplayCurrencyCode as BaseDisplayCurrencyCode,
     type OrchestratorPricingMode,
@@ -72,7 +73,7 @@ export interface UpdateStatusView {
     requiresReload?: boolean;
 }
 
-export interface MonitorDocumentSettings {
+export interface MonitorDocumentSettings extends Partial<TopBarQuotaSettings> {
     pollingInterval: number;
     quotaNotificationThreshold: number;
     showContext: boolean;
@@ -203,6 +204,7 @@ export const DEFAULT_MONITOR_DOCUMENT_SETTINGS: MonitorDocumentSettings = {
     lockToMainAgent: false,
     appComposerRingEnabled: false,
     appTopBarEnabled: false,
+    ...DEFAULT_TOP_BAR_QUOTA_SETTINGS,
     showNativeHudBar: true,
     orchestratorPricingMode: 'mapped',
     displayCurrency: 'USD',
@@ -290,6 +292,7 @@ export function normalizeMonitorDocumentSettings(
         appTopBarEnabled: typeof src.appTopBarEnabled === 'boolean'
             ? src.appTopBarEnabled
             : DEFAULT_MONITOR_DOCUMENT_SETTINGS.appTopBarEnabled,
+        ...topBarQuotaSettings(src),
         showNativeHudBar: typeof src.showNativeHudBar === 'boolean'
             ? src.showNativeHudBar
             : undefined,
@@ -1349,6 +1352,19 @@ modelInternalId\tsettings-tip-model-internal-id\tShow Model Internal ID\t显示�
                     ['xlarge', tBi('Extra Large (32px)', '特大 (32px)')],
                 ], composerRingSize)}
             </div>
+            <div class="stg-form-grid" style="margin-top:8px">
+                ${renderSelectField('cdpOverlayTopBarQuotaModeSelect', 'cdpOverlayTopBarQuotaMode', 'appOverlaysFeedback', tBiHtml('App top bar period', 'App 顶栏配额周期'), [
+                    ['follow', tBi('Follow quota period', '跟随配额周期')],
+                    ['dual', tBi('5h + week', '5 小时 + 每周')],
+                ], resolved.cdpOverlayTopBarQuotaMode ?? 'follow')}
+                ${renderSelectField('cdpOverlayTopBarQuotaScopeSelect', 'cdpOverlayTopBarQuotaScope', 'appOverlaysFeedback', tBiHtml('App top bar pool', 'App 顶栏配额池'), [
+                    ['all', tBi('All pools', '全部配额池')],
+                    ['current', tBi('Current session', '当前会话')],
+                    ['gemini', 'Gemini'],
+                    ['premium', 'Premium (Claude / GPT)'],
+                ], resolved.cdpOverlayTopBarQuotaScope ?? 'all')}
+            </div>
+            <p class="stg-hint-note">${tBiHtml('These two options affect only the App top bar. The quota panel still shows all pools.', '这两项只影响 App 顶栏，配额看板仍显示全部配额池。')}</p>
             ${cdpDiagnosticHintHtml}
             <div class="storage-actions stg-cdp-actions">
                 <button type="button" class="action-btn" id="cdpRecheckBtn" data-action="recheckCdp">${ICON.refresh} <span>${tBiHtml('Recheck CDP', '重新检测')}</span></button>

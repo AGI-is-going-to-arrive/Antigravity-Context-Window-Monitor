@@ -2054,6 +2054,53 @@ describe('[v118-ui-shell-and-swarm]', () => {
             expect(refreshed.rows.rowZero.hidden).toBe(false);
         });
 
+        it.each(['ide', 'app-sidecar'] as const)('keeps the latest top bar edit visible during peer refresh and rolls back rejected writes in %s', async surface => {
+            const key = 'cdpOverlayTopBarQuotaScope';
+            const id = key + 'Select';
+            const bridgeWrites: string[] = [];
+            const replies: Array<(reply: { ok: boolean }) => void> = [];
+            const env = createV118ShellVm({
+                surface, initialTabAttr: 'settings',
+                beforeRun: doc => {
+                    const select = doc.createElement('select');
+                    select.setAttribute('id', id);
+                    select.setAttribute('data-app-setting', key);
+                    select.value = 'all';
+                    doc.body.appendChild(select);
+                },
+                bridge: surface === 'ide' ? undefined : {
+                    surface, isTrustedHostEvent: () => true,
+                    sendAction: (action: Record<string, unknown>) => {
+                        if (action.key !== key) { return Promise.resolve({ ok: true }); }
+                        bridgeWrites.push(String(action.value));
+                        return new Promise<{ ok: boolean }>(resolve => replies.push(resolve));
+                    },
+                },
+            });
+            const select = env.doc.getElementById(id)!;
+            const change = (value: string) => { select.value = value; select.dispatch('change'); };
+            const host = (data: Record<string, unknown>) => env.win.dispatchWin('message', {
+                origin: env.win.location.origin, source: env.win, data,
+            });
+            const acknowledge = (ok: boolean) => {
+                if (surface === 'ide') { host({ command: ok ? 'configSaved' : 'configSaveFailed', key }); }
+                else { replies.shift()!({ ok }); }
+            };
+            const writes = () => surface === 'ide' ? env.posted.filter(m => m.key === key).map(m => m.value) : bridgeWrites;
+            host({ command: 'syncSettingsControls', [key]: 'current' });
+            expect(select.value).toBe('current');
+            change('gemini');
+            change('premium');
+            host({ command: 'syncSettingsControls', [key]: 'all' });
+            expect(writes()).toEqual(['gemini']);
+            expect(select.value).toBe('premium');
+            acknowledge(true);
+            await vi.waitFor(() => expect(writes()).toEqual(['gemini', 'premium']), { interval: 1 });
+            expect(select.value).toBe('premium');
+            acknowledge(false);
+            await vi.waitFor(() => expect(select.value).toBe('gemini'), { interval: 1 });
+        });
+
         it('routes importSettingsBackup through bridge.sendAction in App Sidecar, falls back to postMessage in IDE, and always resets file input', async () => {
             // 1. App Sidecar bridge mode
             const bridgeCalls: Array<Record<string, unknown>> = [];

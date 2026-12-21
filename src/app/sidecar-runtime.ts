@@ -210,6 +210,7 @@ import {
     type LastUpdateCheckRecord,
     type StateBucket,
 } from '../durable-state';
+import { isTopBarQuotaKey, isTopBarQuotaValue, type TopBarQuotaSettings } from '../core/topbar-quota-settings';
 import {
     GMTracker,
     slimSummaryForPersistence,
@@ -433,7 +434,7 @@ import {
 
 // ─── Public Contracts ────────────────────────────────────────────────────────
 
-export interface MonitorDocumentSettings extends Partial<PanelAppearanceSettings> {
+export interface MonitorDocumentSettings extends Partial<PanelAppearanceSettings>, Partial<TopBarQuotaSettings> {
     pollingInterval: number;
     quotaNotificationThreshold: number;
     showContext: boolean;
@@ -2298,12 +2299,21 @@ export function createSidecarRuntimeProvider(
         dailyStore.init(globalState, { maxDays: reloadedAppSettings.calendarRetentionDays });
         restoreAccountSnapshotsFromDisk();
         restoreBillingDaysFromDisk();
+        const previous = appSettings;
         restoreSharedSettingsFromDisk();
         recoveryBriefTracker.restoreDismissedKeys(globalState.get<string[]>('dismissedRecoveryBriefKeys', []));
         mergeDiskRunwayIntoTracker();
         quotaCapCoordinator.reconcileFromDurableState(durableState);
         dailyLedger = dailyLedger.withMergedState(globalState.get<DailyLedgerState | undefined>('dailyLedgerState', undefined));
-        if (!syncAppliedPalette()) { bumpStateRevision(); }
+        if (!syncAppliedPalette()) {
+            bumpStateRevision();
+            // An IDE edit can change the pill while polling is paused. Republish
+            // existing readings only; the palette path already does this if needed.
+            if (!disposed && appSettings.appTopBarEnabled && (
+                previous.cdpOverlayTopBarQuotaMode !== appSettings.cdpOverlayTopBarQuotaMode
+                || previous.cdpOverlayTopBarQuotaScope !== appSettings.cdpOverlayTopBarQuotaScope
+            )) { pushOverlayPayloadAsync(); }
+        }
         return true;
     }
 
@@ -3210,6 +3220,9 @@ export function createSidecarRuntimeProvider(
             compactionDetected: compactionCount > 0, compactionCount, checkpointCompressionDrop: matchedUsage?.checkpointCompressionDrop ?? null,
             promptCacheTtlState: active ? latestPromptCacheTtl?.ttlEstimateState ?? 'unknown' : 'unknown', swarmSummary: buildCdpSwarmSummary(obs, overlayMasked),
             quotaWindowMode: appSettings.quotaWindowMode ?? '5h', quotaDirectionMode: appSettings.quotaDirectionMode ?? 'remaining',
+            ...(appSettings.cdpOverlayTopBarQuotaMode === 'dual' ? { cdpOverlayTopBarQuotaMode: 'dual' } : {}),
+            ...(appSettings.cdpOverlayTopBarQuotaScope && appSettings.cdpOverlayTopBarQuotaScope !== 'all'
+                ? { cdpOverlayTopBarQuotaScope: appSettings.cdpOverlayTopBarQuotaScope } : {}),
             showQuotaValue: Boolean(appSettings.showQuotaValue),
             ...(primaryCompactValueText ? { primaryCompactValueText } : {}),
             ...(primaryCompactPoolKey ? { primaryCompactPoolKey } : {}),
@@ -3913,7 +3926,7 @@ export function createSidecarRuntimeProvider(
         const sig = runwaySubstantiveSig(quotaRunwayTracker.serialize());
         const minMs = lastPersistedRunwaySig === null || sig !== lastPersistedRunwaySig ? QUOTA_RUNWAY_PERSIST_INTERVAL_MS : QUOTA_RUNWAY_IDLE_HEARTBEAT_MS;
         if (!forcePersist && lastRunwayPersistMs > 0 && nowMs - lastRunwayPersistMs < minMs) { return; }
-        durableState.reloadIfChanged();
+        durableState.reloadForMerge();
         if (!disposed) { syncAppliedPalette(); }
         mergeDiskRunwayIntoTracker();
         const snap = quotaRunwayTracker.serialize();
@@ -6479,6 +6492,10 @@ export function createSidecarRuntimeProvider(
             sRec[key] = aRec[key] = value;
             return { ok: true, normalizedKey: key, patch: { [key]: value } };
         }
+        if (isTopBarQuotaKey(key)) {
+            if (!isTopBarQuotaValue(key, value)) { return { ok: false, normalizedKey: key, error: `Invalid ${key}` }; }
+            return { ok: true, normalizedKey: key, patch: { [key]: value } };
+        }
         if ((key === 'pollingInterval' || key === 'quotaNotificationThreshold' || key === 'calendarRetentionDays') && SETTINGS_INT_BOUNDS[key]) {
             const n = Number(value);
             if (!Number.isFinite(n)) { return { ok: false, normalizedKey: key, error: `Invalid ${key}` }; }
@@ -6722,10 +6739,11 @@ export function createSidecarRuntimeProvider(
         if (pOrch) { await pOrch; }
         if (pPrice) { await pPrice; }
         // Display preferences do not change the measured observation, but do change rendered tabs and ETags.
-        if (appliedKeys.some(key => isPanelAppearanceKey(key) || key === 'showPanelHoverTooltips')) {
+        if (appliedKeys.some(key => isPanelAppearanceKey(key) || isTopBarQuotaKey(key) || key === 'showPanelHoverTooltips')) {
             bumpStateRevision();
         }
         publishCurrentObservation(deps.now());
+        const topBarOnly = appliedKeys.length > 0 && appliedKeys.every(isTopBarQuotaKey) && extra?.customPricing === undefined;
         if (anyOverlayChanged) {
             const p = syncOverlayTogglesIfChanged();
             if (p) { await p; }
@@ -6735,7 +6753,7 @@ export function createSidecarRuntimeProvider(
             } else {
                 scheduleNextPoll();
             }
-        } else if (appSettings.appComposerRingEnabled || appSettings.appTopBarEnabled) {
+        } else if (appSettings.appTopBarEnabled || (appSettings.appComposerRingEnabled && !topBarOnly)) {
             pushOverlayPayloadAsync();
         }
         return { ok: true, appliedKeys, anyOverlayChanged };

@@ -63,11 +63,21 @@ Compare the same chat or Swarm member after the same refresh. Check the model an
 | --- | --- |
 | Speed | **Latest call** is one sample. **Chat weighted** and **Avg** use total output divided by total time across valid samples. Decode uses streaming time; end-to-end also includes time to first token (TTFT). **Waiting for first token** and **Short sample** are not zero speed. |
 | Cache | **Recent Cache Hit** normally describes the first model call of the latest turn. Below 10% counts as **Cold**. The average and HUD use the share of prompt tokens read from cache across measured calls in this chat. A cold start can coexist with a high average. If cache reads were not reported, the first call can still show `0%`; that alone does not prove a miss. |
-| Quota | The bar follows your chosen window and direction. The outer ring shows **used** for the window with the least remaining across pools. **5-hour remaining** and **weekly used** need not add up to 100%. Optional dollar figures are estimates, not bills. |
+| Quota | The bar follows your chosen **remaining** or **used** direction. The outer ring beside the input always shows **used** for the window with the least remaining across all pools. Optional amounts are estimates. |
 
 For large Swarms, the overlays prioritize the current model, context, speed, TTFT, cache, usage, cost and active/total counts over member names and pool details. **Summary only** means details were omitted, not that activity stopped. Check **Quotas** for pool details and **Requests** for individual calls.
 
 Use **Settings → Appearance & Language → [Palette](magpie-upgrade-v2/PALETTES.md#english) → Apply** to change colors. The default is **02 Pop** on **Light** unless you saved a preference. Theme is separate. **Overlays & CDP** controls size and high contrast.
+
+### Show both quota periods in the App top bar
+
+In **Settings → Overlays & CDP**, choose **App top bar period → 5h + week**. The default **Follow quota period** uses the existing global period. Under **App top bar pool**, keep **All pools** or select **Current session**, **Gemini** or **Premium (Claude / GPT)**. **Current session** follows the pool used by the selected conversation’s model.
+
+The App and IDE share these choices when they use the same local data. If the IDE was in the background, bring it forward to see changes made in the App. The top bar reuses existing quota readings. Changing these preferences leaves CDP, the panel HUD and the IDE status bar unchanged.
+
+With both periods and all pools selected, each period shows its own lowest remaining percentage. For example, `96% 5h | 83% wk` may come from Gemini and Premium respectively. Switching to **used** shows `4% 5h | 17% wk`. The top bar ring, alerts and any matching estimate follow the weekly reading in this example. Click the quota to check the sources and all available pools.
+
+If only one period is available, the bar shows just that period. If the selected pool has no reading, it shows `—`. In a narrow window the bar may show only the period with less quota remaining. Click to see both available readings and any matching estimate.
 
 ## Multiple windows and connection limits
 

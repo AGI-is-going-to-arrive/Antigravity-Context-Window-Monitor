@@ -1660,7 +1660,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     // The overview switches and settings selects edit the same host preference.
-    const metricKeys = ['contextPctBasis', 'speedMetricMode', 'quotaWindowMode', 'quotaDirectionMode'];
+    const topBarKeys = ['cdpOverlayTopBarQuotaMode', 'cdpOverlayTopBarQuotaScope'];
+    const metricKeys = ['contextPctBasis', 'speedMetricMode', 'quotaWindowMode', 'quotaDirectionMode', ...topBarKeys];
     const metricSelect = (key: string) => byId(key + 'Select') as HTMLSelectElement | null;
     const confirmedMetrics = Object.fromEntries(metricKeys.map(key => [key, metricSelect(key)?.value]));
     type MetricEdit = { value: string; tab: string; next?: MetricEdit };
@@ -1727,12 +1728,16 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const setting = settings[key];
             if (typeof setting === 'string') { confirmedMetrics[key] = setting; }
             const ctx = key === 'contextPctBasis' && byId('slot-context')?.querySelector<HTMLElement>('.ctx-v2-tab');
-            const value = ctx && ctx.querySelector('[data-setting-key="contextPctBasis"]')
+            // These selects are local preferences, not captions on live readings.
+            // Keep a pending choice visible while remembering the latest rollback value.
+            const edit = topBarKeys.includes(key) && metricPending.get(key);
+            const value = edit && edit.tab ? (edit.next ?? edit).value
+                : ctx && ctx.querySelector('[data-setting-key="contextPctBasis"]')
                 ? ctx.dataset.ctxBasis : confirmedMetrics[key];
             if (typeof value !== 'string') { continue; }
             const select = metricSelect(key);
             if (select && select.value !== value) { select.value = value; }
-            if (key === 'contextPctBasis') { continue; }
+            if (key === 'contextPctBasis' || topBarKeys.includes(key)) { continue; }
             for (const button of document.querySelectorAll('[data-setting-key="' + key + '"]')) {
                 const chosen = button.getAttribute('data-setting-value') === value;
                 button.classList.toggle('is-active', chosen);
@@ -1742,6 +1747,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     }
 
     function metricFeedback(key: string, tab: string, message: string): void {
+        if (topBarKeys.includes(key)) {
+            flashFeedback('appOverlaysFeedback', message, 3200);
+            return;
+        }
         const id = 'metric-' + key;
         byId(id)?.remove();
         flashFeedback('telemetryMetricsFeedback', message, 3200);
@@ -1773,13 +1782,14 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     // keep only the user's latest change while a receipt is outstanding.
     function saveMetric(key: string, edit: MetricEdit): void {
         if (!metricKeys.includes(key)) { return; }
-        syncMetricControls({});
         const current = metricPending.get(key);
         if (current) {
             current.next = current.value === edit.value && current.tab ? undefined : edit;
+            syncMetricControls({});
             return;
         }
         metricPending.set(key, edit);
+        syncMetricControls({});
         metricFeedback(key, edit.tab, pickLocalizedText('Saving…', '正在保存…'));
         sendBridgeOrPost({ command: 'setAppSetting', key, value: edit.value },
             reply => finishMetric(key, edit, !!reply && reply.ok !== false && reply.committed !== false),

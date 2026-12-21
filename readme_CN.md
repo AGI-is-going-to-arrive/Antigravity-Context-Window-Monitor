@@ -1,6 +1,6 @@
 # Antigravity 上下文窗口监控
 
-[English](README.md) · [安装与升级](#安装与升级) · [2.0.3 版本说明](docs/releases/2.0.3.md#中文) · [变更日志](CHANGELOG.md#203-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
+[English](README.md) · [安装与升级](#安装与升级) · [2.0.4 版本说明](docs/releases/2.0.4.md#中文) · [变更日志](CHANGELOG.md#204-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
 
 查看当前会话还剩多少空间，找出用量突增时的请求，核对配额何时重置。这个社区插件面向 macOS、Windows 和 Linux（含 Ubuntu）上的 Antigravity App 与 IDE，也为 `agy` 提供可选状态行。
 
@@ -29,9 +29,11 @@
 
 **升级前请保存工作并保留已校验的旧安装包，补丁版本也一样。** 在两端都停止写入后[一起备份状态文件和全部历史分片](docs/zh/architecture.md#backup)，或使用同一时点的文件系统快照。App 和 IDE 共用数据时请一起升级。回退需要旧包和配套备份。
 
+**若活动历史未通过核验**，重载可能丢失新事件。v1 历史无效且没有已核验的 v2 数据时，监控器可能暂停全部写入。已有通过核验的 v2 数据时，其他独立更改仍可能保存。[请保留原文件，只用确认兼容的备份恢复](docs/zh/architecture.md#backup)。
+
 ### App
 
-- **App 2.0.3**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.3` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.3` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
+- **App 2.0.4**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.4` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.4` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
 - **使用本地源码**　按[本地构建步骤](AGENTS.md#local)安装。未指定版本的 `--upgrade` 会选取已发布版本，可能与本地代码不同。
 - **请智能体安装**　可直接发送“请阅读 `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` 中的 `AGENTS.md`，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。”
 
@@ -39,19 +41,18 @@
 
 ### IDE
 
-从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，或按需[校验并安装指定版本的 VSIX](AGENTS.md#ide)。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
+安装 2.0.4 时，请从同版 GitHub Release 获取 VSIX，并按指引[校验后安装](AGENTS.md#ide)。若从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，请先核对商店版本。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
 
 App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs/zh/cdp-overlays.md)需要本机调试端口，默认关闭。
 
-## 2.0.3 有哪些变化
+## 2.0.4 有哪些变化
 
-- **共享历史。** 配额重置后，App 和 IDE 会同步对方的账本更新。即使会话随后空闲，IDE 也会安排保存最后一次活动。
-- **IDE 面板。** 隐藏期间会推迟常规更新。回到正在检查的 Swarm 成员时，面板会先核对读数是否属于该成员，再显示详情或复制报告。
-- **费用与配额。** 仅有每周配额时，不再推算五小时配额。估算缓存写入费用时，会区分缺少单价和单价为零。
+[App 顶栏悬浮层](docs/zh/cdp-overlays.md#在-app-顶栏同时查看两个配额周期)现在可以并排显示两个周期的配额，例如 `96% 5h | 83% wk`（[#102](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/102)）。
 
-App 模拟回放消耗的 CPU 时间减少，部分测试的内存峰值有所上升。详见[性能数据与限制](docs/releases/2.0.3.md#性能与限制)。
+1. 在**设置 → 悬浮层与 CDP** 中，将 **App 顶栏配额周期**改为 **5 小时 + 每周**。
+2. **App 顶栏配额池**可选**全部配额池**、**当前会话**、**Gemini** 或 **Premium (Claude / GPT)**。选择全部配额池时，两个百分比可能来自不同的池。点击配额可查看来源。
 
-**若活动历史未通过核验**，重载可能丢失新事件。v1 历史无效且没有已核验的 v2 数据时，监控器可能暂停全部写入。已有通过核验的 v2 数据时，其他独立更改仍可能保存。[请保留原文件，只用确认兼容的备份恢复](docs/zh/architecture.md#backup)。
+默认仍为**跟随配额周期**和**全部配额池**。App 与 IDE 共用本机数据时，两端都能修改这两项偏好。它们只影响 App 顶栏，IDE 状态栏保持原样。
 
 ## 使用面板
 

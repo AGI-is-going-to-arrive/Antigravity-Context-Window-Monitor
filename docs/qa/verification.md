@@ -1,4 +1,4 @@
-# Verifying 2.0.3 · 2.0.3 构建验证
+# Verifying 2.0.4 · 2.0.4 构建验证
 
 [Installation](../../AGENTS.md#english) · [安装](../../AGENTS.md#中文) · [Backup](../architecture.md#backup) · [备份](../zh/architecture.md#backup)
 
@@ -12,9 +12,9 @@ Use a disposable full Git clone with a supported [Node version](../../package.js
 
 使用完整的独立 Git 克隆和[项目指定的 Node 版本](../../package.json)，前一步成功后再执行下一步。打包会重新生成构建产物。`--require-all` 为 App ZIP、App tar.gz 和 IDE VSIX 生成同一份校验清单。
 
-For 2.0.3, check the [packager](../../scripts/package-app-plugin.mjs) and [distribution limits](../../scripts/test-dist.mjs). The App ZIP allows 720,896 bytes. The IDE VSIX allows 696,320 bytes compressed and 1,887,436 bytes unpacked. Measure README and changelog after link rewriting. The packager uses 20,480 bytes as its README size threshold.
+Check the [packager](../../scripts/package-app-plugin.mjs) and [distribution limits](../../scripts/test-dist.mjs). The App ZIP limit is 708 KiB (724,992 bytes) for both App-only builds and full releases. Verify that 724,992 bytes passes and 724,993 bytes fails. The IDE VSIX allows 696,320 bytes compressed and 1,887,436 bytes unpacked. Measure README and changelog after link rewriting. The packager uses 20,480 bytes as its README size threshold.
 
-核对 2.0.3 的[打包](../../scripts/package-app-plugin.mjs)和[分发限制](../../scripts/test-dist.mjs)。App ZIP 上限为 720,896 字节。IDE VSIX 压缩后上限为 696,320 字节，解压后为 1,887,436 字节。按包内链接改写后的 README 和变更日志核算大小，包内 README 的阈值为 20,480 字节。
+核对[打包](../../scripts/package-app-plugin.mjs)和[分发限制](../../scripts/test-dist.mjs)。单独构建 App 和完整发布时，App ZIP 上限均为 708 KiB（724,992 字节）。确认 724,992 字节可通过，724,993 字节会被拒绝。IDE VSIX 压缩后上限为 696,320 字节，解压后为 1,887,436 字节。按包内链接改写后的 README 和变更日志核算大小，包内 README 的阈值为 20,480 字节。
 
 The distribution check reads the v1.18.5 installer from Git history for backward compatibility. In a shallow clone, fetch the v1.18.5 tag and its objects first. A source ZIP alone lacks that history.
 
@@ -38,9 +38,9 @@ Where the official CLI is installed, run `agy plugin validate --strict --json di
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
 
-Only after release approval, use the four assets named in the [2.0.3 notes](../releases/2.0.3.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+Only after release approval, use the four assets named in the [2.0.4 notes](../releases/2.0.4.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
 
-仅在发布获批后，才可向 GitHub 发布 [2.0.3 说明](../releases/2.0.3.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
+仅在发布获批后，才可向 GitHub 发布 [2.0.4 说明](../releases/2.0.4.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
 ## Browser checks and runtime evidence · 浏览器检查与运行证据
 
@@ -76,7 +76,7 @@ Run at the repository root in the same shell. / 在同一终端的仓库根目�
 ```sh
 agent-browser --version
 npm test -- --reporter=default --reporter=./scripts/vitest-assertion-reporter.mjs --outputFile="$REPORTS/vitest-unit.json"
-npm run test:integration -- --reporter=default --reporter=./scripts/vitest-assertion-reporter.mjs --outputFile="$REPORTS/vitest-integration.json"
+npm run test:integration -- --maxWorkers=1 --reporter=default --reporter=./scripts/vitest-assertion-reporter.mjs --outputFile="$REPORTS/vitest-integration.json"
 node scripts/run-browser-e2e-gate.mjs --run-id "$ACM_GATE_RUN_ID" --output "$REPORTS/browser-e2e.json"
 node tests/e2e/palette-editor-e2e.mjs
 node scripts/verify-v2-gate-manifest.mjs --scope lane --run-id "$ACM_GATE_RUN_ID" --reports-dir "$REPORTS"
@@ -93,6 +93,16 @@ For `--scope matrix`, share one fresh run ID and byte-identical source inputs ac
 Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The report checker rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
+
+## 2.0.4 App top bar checks · 2.0.4 App 顶栏验证
+
+Use synthetic data first. Run the browser suites serially so simultaneous Chrome launches do not compete for resources. Keep the original deadlines. / 先用合成数据验证。串行运行浏览器集成测试，减少同时启动 Chrome 时的资源竞争。保留原有超时限制。
+
+| Area / 范围 | What to verify / 核对项目 |
+| --- | --- |
+| [Preferences](../../tests/v118-features.test.ts) / 偏好 | Change the pool from one panel and the period from the other. Check pause, hide, reopen and restart. Neither control should start CDP or enable the overlay. / 两端分别更改配额池和周期，检查暂停、隐藏、重开及重启后的同步。两项偏好均不得开启 CDP 或悬浮层。 |
+| [Selection](../../tests/topbar-quota-selection.test.ts) / 读数 | Put the lowest remaining values in different pools. Check both directions, a weekly-only pool, missing and zero readings, and [compact messages](../../tests/cdp-overlay-payload.test.ts). A filtered value must belong to the selected pool. / 让两个周期的最低剩余值分属不同的池。核对已用与剩余、仅周额度、缺失、零值及精简消息。筛选后不得借用其他池的值。 |
+| [Layout](../../tests/integration/cdp-overlay-popovers.integration.test.ts) / 布局 | Check 1366, 720 and 360 px, right-to-left layout, zoom, high contrast and the Team badge. Check [keyboard labels, estimates and time marks](../../tests/topbar-quota-render.test.ts). Keep both readings accessible when the bar collapses. / 核对三种宽度、从右到左布局、缩放、高对比度、团队徽标、无障碍标签、估值与时间刻度。顶栏收窄后仍可从详情查看已有的两项读数。 |
 
 ## 2.0.3 regression checks · 2.0.3 回归检查
 
@@ -177,15 +187,17 @@ On Ubuntu 24.04, a fresh extraction of the official IDE may exit before the exte
 
 ### Legacy error migration · 旧版错误标记迁移
 
+Check the exit code after the test profile is removed. Windows retries transient removal failures. A `profile-cleanup` failure still fails the run even if history verification passed. / 测试配置清理后再核对退出码。Windows 会重试暂时无法删除的文件。即使历史核验通过，若 `profile-cleanup` 失败，整轮测试仍未通过。
+
 Run `npm run test:ide -- --legacy-error` separately with the same VSIX and checksum manifest. The runner seeds a fresh temporary profile with the [v1.18.5 single-model fixture](../../tests/fixtures/released-activity.ts) before activation. After the standard checks, it requires `telemetry-v2/manifest.json` and verifies that the active timeline, archived steps and archive summary retain the `ERROR_MESSAGE` marker without a step fingerprint. The active totals must remain **1 checkpoint, 75 input tokens and 5 output tokens**. Require exit code 0 and `"legacyHistoryPreserved": true` in the final JSON.
 
 使用同一份 VSIX 和校验清单，单独运行 `npm run test:ide -- --legacy-error`。脚本在激活前向全新的临时配置写入 [v1.18.5 单模型样例](../../tests/fixtures/released-activity.ts)。完成常规检查后，脚本会确认 `telemetry-v2/manifest.json` 存在，并核对当前时间线、归档步骤和归档摘要均保留不含步骤指纹的 `ERROR_MESSAGE` 标记。当前合计须保持为 **1 个检查点、75 个输入词元和 5 个输出词元**。要求退出码为 0，且最终 JSON 含 `"legacyHistoryPreserved": true`。
 
 ## Native hosts · 原生宿主
 
-Use the same verified 2.0.3 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
+Use the same verified 2.0.4 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
 
-在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.3 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
+在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.4 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
 
 | Surface / 入口 | What to verify / 核对项目 |
 | --- | --- |

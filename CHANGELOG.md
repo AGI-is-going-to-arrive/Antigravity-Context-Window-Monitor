@@ -2,6 +2,22 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.4]
+
+2026-12-22 · [English](docs/releases/2.0.4.md#english) · [中文](docs/releases/2.0.4.md#中文) · [#102](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/102)
+
+- The [optional App top bar](docs/cdp-overlays.md#show-both-quota-periods-in-the-app-top-bar) can show five-hour and weekly quota together. Choose all pools, the current session’s pool, Gemini or the Premium pool shared by Claude and GPT.
+- With both periods shown, the ring and warnings follow the one with less quota remaining. Click the quota to see the sources, including when only one reading fits.
+- The App and IDE share these settings locally. The defaults remain **Follow quota period** and **All pools**. The IDE status bar and the ring beside the input keep their existing behavior.
+
+<a id="204-中文"></a>
+
+### 中文
+
+- [App 顶栏悬浮层](docs/zh/cdp-overlays.md#在-app-顶栏同时查看两个配额周期)可并排显示 5 小时和每周配额。可查看全部配额池、当前会话所在的池、Gemini 或 Claude 与 GPT 共用的 Premium 池。
+- 同时显示两个周期时，圆环和告警跟随剩余比例较低的一项。窄窗口只放得下一项时，仍可点击配额查看各项读数和来源。
+- App 和 IDE 共享这两项本机设置，默认仍为**跟随配额周期**和**全部配额池**。IDE 状态栏和输入框旁的圆环保持原有行为。
+
 ## [2.0.3]
 
 [English](docs/releases/2.0.3.md#english) · [中文](docs/releases/2.0.3.md#中文) · [Upgrade and rollback](docs/architecture.md#backup) · [升级与回退](docs/zh/architecture.md#backup)
