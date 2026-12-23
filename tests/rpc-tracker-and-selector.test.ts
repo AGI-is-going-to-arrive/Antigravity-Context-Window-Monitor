@@ -41,6 +41,7 @@ import {
     getTrajectoryTokenUsage,
     normalizeUri,
     processSteps,
+    type TrajectorySummary,
 } from '../src/tracker';
 import { comparePoolResetTimes, groupModelConfigsByQuotaPool, parsePositivePoolResetMs } from '../src/pool-utils';
 import { computeGMCallFingerprint, GM_FETCH_CONCURRENCY, GMTracker } from '../src/gm/tracker';
@@ -1848,6 +1849,124 @@ describe('[w1a-tracker-rpc-selector]', () => {
                         expect(gm.ok).toBe(true);
                     },
                 );
+            });
+        });
+
+        it('skips cached oversize page-0 probes and clears same-tick BYTE_BUDGET cooldown after live tail recovery, while preserving cooldown when tail also fails', async () => {
+            const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+            const totalSteps = 300;
+            let page0Hits = 0;
+            let failTailToo = false;
+
+            await withHttpServer((req, res) => {
+                const chunks: Buffer[] = [];
+                req.on('data', c => chunks.push(c));
+                req.on('end', () => {
+                    if (req.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({
+                            generatorMetadata: [{
+                                stepIndices: [totalSteps - 1],
+                                chatModel: {
+                                    model: 'MODEL_PLACEHOLDER_M532',
+                                    usage: { inputTokens: 88_000, outputTokens: 600 },
+                                },
+                            }],
+                        }));
+                        return;
+                    }
+                    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { stepOffset?: number };
+                    const offset = body.stepOffset ?? 0;
+                    if (offset === 0) { page0Hits++; }
+                    const steps = Array.from({ length: Math.max(0, totalSteps - offset) }, (_, i) => {
+                        const idx = offset + i;
+                        if (failTailToo) {
+                            return { stepIndex: idx, type: StepType.USER_INPUT, userInput: { userResponse: 'Z'.repeat(60_000) } };
+                        }
+                        if (idx === totalSteps - 1) {
+                            return {
+                                stepIndex: idx,
+                                type: StepType.PLANNER_RESPONSE,
+                                plannerResponse: { response: 'done' },
+                                metadata: {
+                                    generatorModel: 'MODEL_PLACEHOLDER_M532',
+                                    modelUsage: {
+                                        model: 'MODEL_PLACEHOLDER_M532',
+                                        inputTokens: 88_000,
+                                        cacheReadTokens: 12_000,
+                                        outputTokens: 600,
+                                    },
+                                },
+                            };
+                        }
+                        return {
+                            stepIndex: idx,
+                            type: StepType.USER_INPUT,
+                            userInput: { userResponse: idx < 250 ? 'A'.repeat(1_000) : 'tail' },
+                        };
+                    });
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ steps }));
+                });
+            }, async (ls) => {
+                registerPollBackend(ls);
+                const traj: TrajectorySummary = {
+                    cascadeId: 'c-oversize-repeat',
+                    trajectoryId: 't-oversize-repeat',
+                    summary: 'Repeated Oversize Session',
+                    stepCount: totalSteps,
+                    status: CascadeStatus.RUNNING,
+                    lastModifiedTime: '2026-12-23T02:00:00Z',
+                    createdTime: '2026-12-23T01:00:00Z',
+                    requestedModel: '',
+                    generatorModel: '',
+                    workspaceUris: [],
+                    lastUserInputTime: '',
+                    lastUserInputStepIndex: 0,
+                    repositoryName: '',
+                    gitOriginUrl: '',
+                    branchName: '',
+                    gitRootUri: '',
+                };
+                const tightBudget = { maxRequests: 16, maxPages: 24, maxBytes: 48 * 1024, maxConcurrency: 3, maxElapsedMs: 5_000 };
+
+                // Tick 1: probes page 0 once -> hits 60% headroom cap -> recovers live tail & clears BYTE_BUDGET penalty
+                await withTrajectoryPollBudget(tightBudget, async () => {
+                    const u1 = await getContextUsage(ls, traj);
+                    expect(u1.suffixRecovered).toBe(true);
+                    expect(u1.contextUsed).toBe(100_600);
+                });
+                expect(page0Hits).toBe(1);
+
+                // Tick 2 & Tick 3 (immediately after Tick 1, well inside 30s breaker window):
+                // MUST NOT hit Cascade cooldown: BYTE_BUDGET, MUST skip page 0 (page0Hits stays 1!),
+                // and MUST preserve budget for downstream GM metadata!
+                for (let tickIdx = 2; tickIdx <= 3; tickIdx++) {
+                    await withTrajectoryPollBudget(tightBudget, async () => {
+                        const u = await getContextUsage(ls, traj);
+                        expect(u.suffixRecovered).toBe(true);
+                        expect(u.contextUsed).toBe(100_600);
+                        const gm = await fetchTrajectoryGeneratorMetadataResult(ls, traj.cascadeId);
+                        expect(gm.ok).toBe(true);
+                        expect(gm.metadata).toHaveLength(1);
+                    });
+                }
+                expect(page0Hits).toBe(1);
+                expect(warnSpy).toHaveBeenCalledTimes(1);
+
+                // Negative case: when even tail recovery fails with BYTE_BUDGET, cooldown MUST stay enforced on next tick
+                failTailToo = true;
+                const doomedId = 'c-oversize-unrecoverable';
+                await withTrajectoryPollBudget(tightBudget, async () => {
+                    const r1 = await fetchTrajectorySteps(ls, doomedId, totalSteps);
+                    expect(r1.ok).toBe(false);
+                    expect(r1.suffixRecovered).not.toBe(true);
+                });
+                await withTrajectoryPollBudget(tightBudget, async () => {
+                    const r2 = await fetchTrajectorySteps(ls, doomedId, totalSteps);
+                    expect(r2.ok).toBe(false);
+                    expect(r2.error).toContain('Cascade cooldown: BYTE_BUDGET');
+                });
             });
         });
     });

@@ -76,6 +76,17 @@ export class CascadePollBreaker {
         this.authPaused = false;
     }
 
+    /**
+     * Clear a same-tick BYTE_BUDGET penalty once suffix recovery proves the
+     * cascade's live tail is readable within budget, preventing false 30s..10m lockouts.
+     */
+    clearByteBudgetPenalty(cascade: string, tick?: object): void {
+        const current = this.penalties.get(cascade);
+        if (!current || current.failure.kind !== 'BYTE_BUDGET') { return; }
+        if (tick && current.tick !== tick) { return; }
+        this.penalties.delete(cascade);
+    }
+
     async run<T>(
         cascade: string | null,
         tick: object | undefined,
