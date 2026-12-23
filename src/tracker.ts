@@ -1092,6 +1092,14 @@ const MIN_POLL_BUDGET_FOR_HEADROOM_CAP_BYTES = 4 * 1024;
 const MAX_OVERSIZE_PREFIX_ENTRIES = 512;
 const OVERSIZE_PREFIX_TTL_MS = 30 * 60_000;
 
+/**
+ * Page 0 of `cascadeId` exceeded `capBytes` at `minTotalSteps`. v2.34+ hubs ignore
+ * `endIndex`, so page 0 returns `[0..totalSteps)` and grows as steps are appended.
+ * With at least as many steps and a cap no larger, the same request is expected to fail
+ * again, so polls go straight to suffix recovery. Entries are recorded only after a real
+ * oversize error plus a recovered tail, and drop when page 0 later succeeds, recovery
+ * fails, the TTL expires (bounding rewind-then-regrow cases) or the backend changes.
+ */
 interface OversizePrefixEntry {
     minTotalSteps: number;
     capBytes: number;
