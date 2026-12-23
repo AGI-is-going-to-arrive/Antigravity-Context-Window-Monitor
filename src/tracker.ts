@@ -3,7 +3,8 @@ import { parseCreditBalance } from './account-credits';
 import { isFullCompactionCheckpoint, parseContextBreakdown } from './context-breakdown';
 import { LSInfo } from './discovery';
 import { rpcCall, rpcStreamFirstFrame } from './rpc-client';
-import { getTrajectoryPollBudgetSnapshot } from './core/swarm-registry';
+import { backendPollBreaker } from './core/poll-coordinator';
+import { getTrajectoryPollBudgetSnapshot, trajectoryPollTick } from './core/swarm-registry';
 import { isSafeModelKey } from './core/model-effort';
 import { normalizeWorkspaceUri, type NormalizeWorkspaceUriOptions } from './conversation-selector';
 import {
@@ -1088,6 +1089,65 @@ const MAX_STEP_FETCH_PAGES = 10_000;
 const MAX_GENERATOR_METADATA_ENTRIES = 100_000;
 const MAX_SUFFIX_RECOVERY_PROBES = 8;
 const MIN_POLL_BUDGET_FOR_HEADROOM_CAP_BYTES = 4 * 1024;
+const MAX_OVERSIZE_PREFIX_ENTRIES = 512;
+const OVERSIZE_PREFIX_TTL_MS = 30 * 60_000;
+
+interface OversizePrefixEntry {
+    minTotalSteps: number;
+    capBytes: number;
+    observedAtMs: number;
+}
+
+const oversizePrefixByBackend = new WeakMap<object, Map<string, OversizePrefixEntry>>();
+
+function getOversizePrefixCache(ls: object): Map<string, OversizePrefixEntry> {
+    let cache = oversizePrefixByBackend.get(ls);
+    if (!cache) {
+        cache = new Map();
+        oversizePrefixByBackend.set(ls, cache);
+    }
+    return cache;
+}
+
+function getCachedOversizePrefix(
+    ls: object,
+    cascadeId: string,
+    totalSteps: number,
+    capBytes: number,
+    nowMs = Date.now(),
+): OversizePrefixEntry | null {
+    const cache = oversizePrefixByBackend.get(ls);
+    const entry = cache?.get(cascadeId);
+    if (!entry) { return null; }
+    if (nowMs - entry.observedAtMs < 0 || nowMs - entry.observedAtMs >= OVERSIZE_PREFIX_TTL_MS) {
+        cache!.delete(cascadeId);
+        return null;
+    }
+    if (totalSteps < entry.minTotalSteps || capBytes > entry.capBytes) {
+        return null;
+    }
+    return entry;
+}
+
+function recordOversizePrefix(
+    ls: object,
+    cascadeId: string,
+    totalSteps: number,
+    capBytes: number,
+    nowMs = Date.now(),
+): void {
+    const cache = getOversizePrefixCache(ls);
+    cache.delete(cascadeId);
+    if (cache.size >= MAX_OVERSIZE_PREFIX_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) { cache.delete(oldest); }
+    }
+    cache.set(cascadeId, {
+        minTotalSteps: totalSteps,
+        capBytes,
+        observedAtMs: nowMs,
+    });
+}
 
 function isOversizeRpcError(err: unknown): boolean {
     const message = err instanceof Error ? err.message : String(err ?? '');
@@ -1777,6 +1837,7 @@ export async function fetchTrajectorySteps(
         }
 
         if (bestSteps.length > 0 && bestOffset + bestSteps.length >= totalSteps) {
+            backendPollBreaker(ls).clearByteBudgetPenalty(cascadeId, trajectoryPollTick());
             return {
                 ok: false,
                 steps: normalizeSuffixSteps(bestSteps, bestOffset),
@@ -1795,7 +1856,8 @@ export async function fetchTrajectorySteps(
         return rec.suffixRecovered && rec.steps.length > 0 ? rec : null;
     };
 
-    // Always probe page 0 first:
+    // Always probe page 0 first unless this cascade's [0..STEP_BATCH_SIZE) prefix
+    // already exceeded an equal or larger byte cap on the current backend:
     const firstRange = { start: 0, end: Math.min(STEP_BATCH_SIZE, totalSteps) };
     const initialBudget = getTrajectoryPollBudgetSnapshot();
     let page0MaxBytes = baseMaxResponseBytes;
@@ -1810,15 +1872,38 @@ export async function fetchTrajectorySteps(
         }
     }
 
+    if (totalSteps > STEP_BATCH_SIZE) {
+        const cachedOversize = getCachedOversizePrefix(ls, cascadeId, totalSteps, page0MaxBytes);
+        if (cachedOversize) {
+            const recovered = await recoverOversizeSuffix(
+                `Skipped cached oversize page 0 [0-${firstRange.end}] (> ${cachedOversize.capBytes} bytes)`,
+            );
+            if (!recovered.suffixRecovered || recovered.steps.length === 0) {
+                oversizePrefixByBackend.get(ls)?.delete(cascadeId);
+            }
+            return recovered;
+        }
+    }
+
     pagesFetched++;
     let firstResp: Record<string, unknown>;
     try {
         firstResp = await fetchBatch(firstRange, page0MaxBytes);
+        oversizePrefixByBackend.get(ls)?.delete(cascadeId);
     } catch (err) {
         if (signal?.aborted) { throw err; }
         const message = logBatchError(firstRange.start, firstRange.end, err);
         if (totalSteps > 1 && isSizeErr(err)) {
-            return recoverOversizeSuffix(message);
+            const recovered = await recoverOversizeSuffix(message);
+            if (
+                recovered.suffixRecovered
+                && recovered.steps.length > 0
+                && totalSteps > STEP_BATCH_SIZE
+                && isOversizeRpcError(err)
+            ) {
+                recordOversizePrefix(ls, cascadeId, totalSteps, page0MaxBytes);
+            }
+            return recovered;
         }
         return { ok: false, steps: [], hasGaps: true, error: message };
     }
