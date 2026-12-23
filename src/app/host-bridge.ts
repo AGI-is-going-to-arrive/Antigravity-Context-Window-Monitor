@@ -966,8 +966,10 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     function send() {
       // Shared pairing or shield restoration can outlive a poll, even without abort support.
       if (pollState && pollState.timedOut) { return null; }
-      var prepared = attachSdkSessionToCall(url, opts, clientActive);
-      return rawTransportFetch(prepared.url, prepared.opts, clientActive);
+      // The panel may have been hidden while pairing or restoring the shield.
+      var activeNow = clientActive === true && !document.hidden && document.visibilityState === 'visible';
+      var prepared = attachSdkSessionToCall(url, opts, activeNow);
+      return rawTransportFetch(prepared.url, prepared.opts, activeNow);
     }
     if (!LAUNCH_NONCE && !launchNonceExchangePromise) { return send(); }
     return ensurePanelSessionReady().then(send);
@@ -1446,8 +1448,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
     pollInFlight = true;
     var reqGen = ++responseGeneration;
-    // Hidden panels never claim activity. The App sidecar carries it through its verified SDK session.
-    var sendActive = hasPendingUserActivity && (surface === 'standalone' || surface === 'sidecar') && document.visibilityState === 'visible';
+    var sendActive = hasPendingUserActivity && !document.hidden && document.visibilityState === 'visible';
     hasPendingUserActivity = false;
     var fetchHeaders = {};
     if (!forceFull && lastEtag) {

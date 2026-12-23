@@ -403,7 +403,7 @@ async function dateRecentMemberCalls(
     const read = async (start: number) => {
         const response = await rpcCall(ls, 'GetCascadeTrajectorySteps', {
             cascadeId, stepOffset: start, startIndex: start, endIndex: last + 1,
-        }, 4_000, signal, { maxResponseBytes: 2 * 1024 * 1024 });
+        }, 4_000, signal, { maxResponseBytes: 2 * 1024 * 1024, stepRead: { purpose: 'member' } });
         const page = validateStepsPageResponse(response, start);
         if (!page.ok || page.steps.length < last - start + 1 || page.steps.length > stepCount - start) {
             throw new Error('Incomplete member planner step range');

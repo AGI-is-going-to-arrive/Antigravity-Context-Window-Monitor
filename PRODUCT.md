@@ -30,6 +30,8 @@ Help a user trace a reading back to its session, period, source and measurement.
 
 Topbar **ⓘ About** shows version and project information. The IDE adds a native status item and hover details. The App’s narrow and wide panels can pause automatic updates independently. Optional CDP overlays only apply to the App.
 
+An idle App panel can refresh less often. Clicking, scrolling, pressing a key or refocusing a visible, verified panel restores its normal cadence unless polling is paused or backing off after an error. Both hosts can show the latest steps of a long conversation even when earlier steps are unavailable.
+
 Under **Settings → Overlays & CDP**, either host can configure the [App top bar](docs/cdp-overlays.md#show-both-quota-periods-in-the-app-top-bar) to show both quota periods or track one pool. These choices leave the panel HUD and IDE status bar unchanged.
 
 ## Scope and privacy

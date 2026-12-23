@@ -11,6 +11,7 @@ import {
     PollRpcFailure,
     pollUserStatus,
     type LeasedAuxiliaryEndpoint,
+    type TrajectoryRead,
 } from './core/poll-coordinator';
 import * as https from 'https';
 import * as http from 'http';
@@ -216,6 +217,8 @@ export function destroyRpcAgents(): void {
 export interface RpcCallOptions {
     /** Optional per-request response byte cap (clamped to `<= MAX_RESPONSE_BODY_SIZE`). */
     maxResponseBytes?: number;
+    /** Local identity for step probes sharing a retry window. */
+    stepRead?: TrajectoryRead;
 }
 
 /**
@@ -259,6 +262,9 @@ export function rpcCall(
             }
             return wire(signal);
         },
+        endpoint === 'GetCascadeTrajectoryGeneratorMetadata' ? { purpose: 'metadata' }
+            : endpoint === 'GetCascadeTrajectory' ? { purpose: 'full' }
+                : options?.stepRead,
     ).catch(error => {
         if (breaker.needsRediscovery) { forgetPollBackend(ls); }
         throw error;

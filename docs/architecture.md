@@ -24,6 +24,16 @@ The [IDE panel](../src/webview-panel.ts) defers routine updates while hidden or 
 
 The hosts share the [dashboard renderer](../src/webview-document.ts), [browser code](../src/client/browser) and [tab routes](../src/core/tab-routes.ts). Older links to `gm`, `calendar` and `models` resolve to Requests, Usage & Cost and Quotas. Edit browser source and run `npm run build:bundles` to refresh generated bundles. Published artifacts need no external npm packages at runtime.
 
+### Polling long conversations and idle panels
+
+Both hosts use the [trajectory reader](../src/tracker.ts). Some backends return the whole conversation for a first-page request. If the response exceeds its byte limit and a smaller request reaches the last step, the reader keeps the recent steps and marks earlier gaps. This clears only the delay caused by the same read’s oversized responses in that poll. Other failures, including concurrent ones in the same conversation, retain their retry delays.
+
+Byte limits apply separately to the main step reader, activity history, and metadata requests. An oversized optional response can delay its own retries while the latest context continues to update. The readers still share the overall poll budget. Timeouts and rate limits apply to the conversation, and an authentication failure pauses the backend.
+
+A bounded, temporary cache records the oversize result for that backend and conversation. Later polls can start with recent steps if the step count has not fallen and the byte limit has not increased. This leaves more of the shared budget for other conversations. Exhausting the poll budget alone never creates an entry.
+
+In the App, a visible panel reports an interaction on its next snapshot request. The SDK passes GET parameters in the query, so the [SDK route](../app-plugin/sidecars/context_monitor/main.mjs) extracts `sdkActive=1` and the [Sidecar handler](../src/app/sidecar-server.ts) checks that the session belongs to the requesting panel before marking it active. A standalone HTTP request still needs a paired session and the `X-Monitor-Client-Active` header. Passive polls indicate that a panel is open without resetting its idle timer. Interaction leaves manual pause and retry delays in place.
+
 ### App top bar quota
 
 App and IDE panels share two [local preferences](../src/core/topbar-quota-settings.ts) for the [optional App overlay](cdp-overlays.md). Changing the period or pool leaves CDP and the overlay switches alone. The defaults follow the global quota period and include all pools.

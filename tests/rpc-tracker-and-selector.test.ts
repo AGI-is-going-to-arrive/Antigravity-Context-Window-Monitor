@@ -18,11 +18,12 @@ import {
     withTrajectoryRequestShare,
 } from '../src/core/swarm-registry';
 import { CascadeStatus, StepType } from '../src/constants';
-import { pollDigest, registerPollBackend, withPollLease } from '../src/core/poll-coordinator';
+import { CascadePollBreaker, forgetPollBackend, pollDigest, registerPollBackend, withPollLease } from '../src/core/poll-coordinator';
 import * as instanceEvidence from '../src/core/runtime-instance';
 import type { LSInfo } from '../src/discovery';
 import type { ModelConfig } from '../src/models';
 import { MonitorStore } from '../src/monitor-store';
+import * as rpcClient from '../src/rpc-client';
 import {
     decodeConnectFirstFrame,
     destroyRpcAgents,
@@ -1726,14 +1727,14 @@ describe('[w1a-tracker-rpc-selector]', () => {
             });
         });
 
-        it('Issue #79: poll byte budget preserves headroom for suffix recovery and GM metadata without starving background polls', async () => {
+        it('Issues #79 and #103: skips cached oversize page-0 probes while preserving GM and sibling headroom', async () => {
             const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
             expect(DEFAULT_SWARM_POLL_BUDGET.maxBytes).toBeGreaterThanOrEqual(32 * 1024 * 1024);
             expect(DEFAULT_SWARM_POLL_BUDGET.maxConcurrency).toBeLessThanOrEqual(3);
 
-            // Simulate a large active conversation (e.g. c0f223c6) exceeding the poll budget at offset=0,
-            // while its live tail [250..299] is compact and GM metadata is lightweight.
-            const totalSteps = 300;
+            // The hub ignores endIndex. Only the final 50 steps fit in the poll budget.
+            let totalSteps = 300;
+            let page0Hits = 0;
             await withHttpServer((req, res) => {
                 const chunks: Buffer[] = [];
                 req.on('data', c => chunks.push(c));
@@ -1751,8 +1752,18 @@ describe('[w1a-tracker-rpc-selector]', () => {
                         }));
                         return;
                     }
-                    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { stepOffset?: number };
-                    const offset = body.stepOffset ?? 0;
+                    const { cascadeId, stepOffset: offset } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+                        cascadeId: string; stepOffset: number;
+                    };
+                    if (cascadeId === 'c-sibling') {
+                        res.end(JSON.stringify({ steps: [{ stepIndex: 0, type: StepType.USER_INPUT }] }));
+                        return;
+                    }
+                    if (cascadeId === 'c-oversize-unrecoverable') {
+                        res.end(JSON.stringify({ steps: [{ stepIndex: offset, pad: 'Z'.repeat(60_000) }] }));
+                        return;
+                    }
+                    if (offset === 0) { page0Hits++; }
                     const steps = Array.from({ length: Math.max(0, totalSteps - offset) }, (_, i) => {
                         const idx = offset + i;
                         if (idx === totalSteps - 1) {
@@ -1766,7 +1777,7 @@ describe('[w1a-tracker-rpc-selector]', () => {
                                         model: 'MODEL_PLACEHOLDER_M532',
                                         inputTokens: 88_000,
                                         cacheReadTokens: 12_000,
-                                        outputTokens: 600,
+                                        outputTokens: 300 + totalSteps,
                                     },
                                 },
                             };
@@ -1781,49 +1792,241 @@ describe('[w1a-tracker-rpc-selector]', () => {
                     res.end(JSON.stringify({ steps }));
                 });
             }, async (ls) => {
-                // Tight 48 KB poll budget: page 0 (~255 KB) aborts at 60% headroom cap (~28.8 KB),
-                // leaving ~19 KB for suffix recovery ([250..299] ~4 KB) AND downstream GM metadata!
-                await withTrajectoryPollBudget(
-                    { maxRequests: 16, maxPages: 24, maxBytes: 48 * 1024, maxConcurrency: 3, maxElapsedMs: 5_000 },
-                    async () => {
-                        const usage = await getContextUsage(ls, {
-                            cascadeId: 'c0f223c6-large-conv',
-                            trajectoryId: 't-large',
-                            summary: 'Large Session',
-                            stepCount: totalSteps,
-                            status: CascadeStatus.IDLE,
-                            lastModifiedTime: '2026-11-27T10:00:00Z',
-                            createdTime: '2026-11-27T09:00:00Z',
-                            requestedModel: '',
-                            generatorModel: '',
-                            workspaceUris: [],
-                            lastUserInputTime: '',
-                            lastUserInputStepIndex: 0,
-                            repositoryName: '',
-                            gitOriginUrl: '',
-                            branchName: '',
-                            gitRootUri: '',
-                        });
+                registerPollBackend(ls, tmpdir());
+                const traj: TrajectorySummary = {
+                    cascadeId: 'c-oversize-repeat',
+                    trajectoryId: 't-oversize-repeat',
+                    summary: 'Repeated Oversize Session',
+                    stepCount: totalSteps,
+                    status: CascadeStatus.RUNNING,
+                    lastModifiedTime: '2026-12-23T02:00:00Z',
+                    createdTime: '2026-12-23T01:00:00Z',
+                    requestedModel: '',
+                    generatorModel: '',
+                    workspaceUris: [],
+                    lastUserInputTime: '',
+                    lastUserInputStepIndex: 0,
+                    repositoryName: '',
+                    gitOriginUrl: '',
+                    branchName: '',
+                    gitRootUri: '',
+                };
+                const tightBudget = { maxRequests: 16, maxPages: 24, maxBytes: 48 * 1024, maxConcurrency: 3, maxElapsedMs: 5_000 };
+
+                // Three consecutive ticks, including a growing conversation. Check
+                // fresh data, not just reuse of the first successful response.
+                for (const count of [300, 300, 301]) {
+                    totalSteps = count;
+                    await withTrajectoryPollBudget(tightBudget, async () => {
+                        const usage = await getContextUsage(ls, { ...traj, stepCount: count });
                         expect(usage.hasGaps).toBe(true);
                         expect(usage.suffixRecovered).toBe(true);
                         expect(usage.suffixStartOffset).toBeGreaterThanOrEqual(50);
                         expect(usage.model).toBe('MODEL_PLACEHOLDER_M532');
-                        expect(usage.contextUsed).toBe(88_000 + 12_000 + 600);
+                        expect(usage.contextUsed).toBe(88_000 + 12_000 + 300 + count);
                         expect(usage.lastModelUsage?.inputTokens).toBe(88_000);
-
-                        // Downstream GM metadata in the exact same poll cycle MUST NOT be starved!
-                        const snapBeforeGm = getTrajectoryPollBudgetSnapshot();
-                        expect(snapBeforeGm).not.toBeNull();
-                        expect(snapBeforeGm!.bytesLeft).toBeGreaterThan(0);
-
-                        const gm = await fetchTrajectoryGeneratorMetadataResult(ls, 'c0f223c6-large-conv');
+                        expect(page0Hits).toBe(1);
+                        expect(getTrajectoryPollBudgetSnapshot()?.bytesLeft).toBeGreaterThan(0);
+                        const gm = await fetchTrajectoryGeneratorMetadataResult(ls, traj.cascadeId);
                         expect(gm.ok).toBe(true);
                         expect(gm.metadata).toHaveLength(1);
-                    },
-                );
-            });
-            expect(warnSpy).toHaveBeenCalled();
+                        expect((await fetchTrajectorySteps(ls, 'c-sibling', 1)).ok).toBe(true);
+                    });
+                }
+                expect(warnSpy).toHaveBeenCalledTimes(1);
 
+                // When even the tail is too large the normal cooldown must stay in force.
+                const doomedId = 'c-oversize-unrecoverable';
+                await withTrajectoryPollBudget(tightBudget, async () => {
+                    const r1 = await fetchTrajectorySteps(ls, doomedId, totalSteps);
+                    expect(r1.ok).toBe(false);
+                    expect(r1.suffixRecovered).not.toBe(true);
+                });
+                await withTrajectoryPollBudget(tightBudget, async () => {
+                    const r2 = await fetchTrajectorySteps(ls, doomedId, totalSteps);
+                    expect(r2.ok).toBe(false);
+                    expect(r2.error).toContain('Cascade cooldown: BYTE_BUDGET');
+                });
+            });
+        });
+
+        it('keeps a concurrent GM cooldown when a step read recovers the same cascade in that tick', async () => {
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+            let releaseTail!: () => void;
+            let tailPending!: () => void;
+            const ready = new Promise<void>(resolve => { tailPending = resolve; });
+            const release = new Promise<void>(resolve => { releaseTail = resolve; });
+            await withHttpServer((req, res) => {
+                const chunks: Buffer[] = [];
+                req.on('data', c => chunks.push(c));
+                req.on('end', async () => {
+                    const { stepOffset } = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { stepOffset?: number };
+                    if (stepOffset === 50) {
+                        tailPending();
+                        await release;
+                        res.end(JSON.stringify({ steps: [{ stepIndex: 50 }] }));
+                    } else {
+                        res.end(JSON.stringify({ pad: 'x'.repeat(2_048) }));
+                    }
+                });
+            }, async ls => {
+                const cascadeId = 'shared';
+                const limits = { maxResponseBytes: 1_024 };
+                const read = () => fetchTrajectorySteps(ls, cascadeId, 51, undefined, limits);
+                await withTrajectoryPollBudget(DEFAULT_SWARM_POLL_BUDGET, async () => {
+                    const recovered = read();
+                    await ready;
+                    try {
+                        await expect(rpcCall(ls, 'GetCascadeTrajectoryGeneratorMetadata', { cascadeId }, 5_000, undefined, limits))
+                            .rejects.toThrow('RPC response exceeded 1024 bytes');
+                    } finally {
+                        releaseTail();
+                    }
+                    expect((await recovered).suffixRecovered).toBe(true);
+                });
+                await withTrajectoryPollBudget(DEFAULT_SWARM_POLL_BUDGET, async () => {
+                    expect((await read()).suffixRecovered).toBe(true);
+                    await expect(rpcCall(ls, 'GetCascadeTrajectoryGeneratorMetadata', { cascadeId }, 5_000, undefined, limits))
+                        .rejects.toThrow('Cascade cooldown: BYTE_BUDGET');
+                });
+            });
+        });
+
+        it('only forgives the owning step read in the same poll, never exhaustion, timeout or rate limits', async () => {
+            const breaker = new CascadePollBreaker(() => 1);
+            const tick = {};
+            const owner = { purpose: 'steps' } as const;
+            const fail = (id: string, reason: string) =>
+                breaker.run(id, tick, undefined, async () => { throw new Error(reason); }, owner);
+            const next = (id: string) => breaker.run(id, {}, undefined, async () => 'ok');
+            await expect(fail('own', 'RPC response exceeded 32 bytes')).rejects.toThrow('response exceeded');
+            breaker.clearByteBudgetPenalty('own', undefined, owner);
+            breaker.clearByteBudgetPenalty('own', {}, owner);
+            breaker.clearByteBudgetPenalty('own', tick, { ...owner });
+            await expect(next('own')).rejects.toThrow('Cascade cooldown: BYTE_BUDGET');
+            breaker.clearByteBudgetPenalty('own', tick, owner);
+            await expect(next('own')).resolves.toBe('ok');
+
+            for (const [kind, reason] of [
+                ['BYTE_BUDGET', 'Trajectory poll byte budget exhausted'],
+                ['RATE_LIMITED', 'RPC HTTP 429: retry later'],
+                ['RPC_TIMEOUT', 'RPC timeout'],
+            ]) {
+                await expect(fail(kind, 'RPC response exceeded 32 bytes')).rejects.toThrow('response exceeded');
+                await expect(fail(kind, reason)).rejects.toThrow(reason);
+                breaker.clearByteBudgetPenalty(kind, tick, owner);
+                await expect(next(kind)).rejects.toThrow(`Cascade cooldown: ${kind}`);
+            }
+        });
+
+        it('backs off failed auxiliary reads independently and shares transport failures across readers', async () => {
+            let now = 0;
+            const breaker = new CascadePollBreaker(() => now);
+            const read = (purpose: 'steps' | 'activity' | 'full', message?: string) =>
+                breaker.run('large', {}, undefined, async () => {
+                    if (message) { throw new Error(message); }
+                    return 'ok';
+                }, { purpose });
+            const oversize = 'RPC response exceeded 32 bytes';
+            await expect(read('activity', oversize)).rejects.toThrow(oversize);
+            await expect(read('steps')).resolves.toBe('ok');
+            await expect(read('full')).resolves.toBe('ok');
+            await expect(read('activity')).rejects.toThrow('Cascade cooldown: BYTE_BUDGET');
+            now = 30_000;
+            await expect(read('activity', oversize)).rejects.toThrow(oversize);
+            now += 119_999;
+            await expect(read('activity')).rejects.toThrow('Cascade cooldown: BYTE_BUDGET');
+            await expect(read('steps')).resolves.toBe('ok');
+            now++;
+            await expect(read('activity')).resolves.toBe('ok');
+            await expect(read('full', 'RPC HTTP 429: retry later')).rejects.toThrow('HTTP 429');
+            await expect(read('steps')).rejects.toThrow('Cascade cooldown: RATE_LIMITED');
+            await expect(read('activity')).rejects.toThrow('Cascade cooldown: RATE_LIMITED');
+            now += 30_000;
+            await expect(read('steps')).resolves.toBe('ok');
+            await expect(read('activity', 'RPC timeout')).rejects.toThrow('RPC timeout');
+            await expect(read('steps')).rejects.toThrow('Cascade cooldown: RPC_TIMEOUT');
+            now += 30_000;
+            await expect(read('activity', 'RPC HTTP 401: expired')).rejects.toThrow('HTTP 401');
+            await expect(breaker.run('another', {}, undefined, async () => 'ok')).rejects.toThrow('RPC paused');
+        });
+
+        it('invalidates oversize hints on rewind, larger cap, stale clock, backend change or a malformed tail', async () => {
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+            const now = vi.spyOn(Date, 'now').mockReturnValue(0);
+            const ls: LSInfo = { pid: 1, port: 1, csrfToken: 'test', useTls: false };
+            registerPollBackend(ls, tmpdir());
+            let total = 51;
+            let broken = false;
+            const offsets: number[] = [];
+            vi.spyOn(rpcClient, 'rpcCall').mockImplementation(async (_ls, _endpoint, body, _timeout, _signal, options) => {
+                const offset = Number(body.stepOffset);
+                offsets.push(offset);
+                if (!offset && options?.maxResponseBytes === 1024) { throw new Error('RPC response exceeded 1024 bytes'); }
+                if (broken) { return { steps: [{ stepIndex: 0 }] }; }
+                return { steps: Array.from({ length: total - offset }, (_, i) => ({ stepIndex: offset + i })) };
+            });
+            const poll = async (count = 51, cap = 1_024, backend = ls) => {
+                total = count;
+                offsets.length = 0;
+                return withTrajectoryPollBudget(DEFAULT_SWARM_POLL_BUDGET, () =>
+                    fetchTrajectorySteps(backend, 'change', total, undefined, { maxResponseBytes: cap }));
+            };
+            expect((await poll()).suffixRecovered).toBe(true);
+            expect(offsets).toEqual([0, 50]);
+            await poll(52, 512);
+            expect(offsets).toEqual([50]);
+            await poll(51); // Rewind to the original length after growth.
+            expect(offsets).toEqual([0, 50]);
+            expect((await poll(51, 2048)).ok).toBe(true);
+            expect(offsets).toEqual([0]);
+            await poll();
+            expect(offsets).toEqual([0, 50]);
+            now.mockReturnValue(30 * 60_000);
+            await poll();
+            expect(offsets).toEqual([0, 50]);
+            now.mockReturnValue(1);
+            await poll();
+            expect(offsets).toEqual([0, 50]);
+            await poll(51, 1024, { ...ls });
+            expect(offsets).toEqual([0, 50]);
+            forgetPollBackend(ls);
+            registerPollBackend(ls, tmpdir());
+            await poll();
+            expect(offsets).toEqual([0, 50]);
+            broken = true;
+            expect((await poll()).suffixRecovered).not.toBe(true);
+            expect(offsets).toEqual([50]);
+            broken = false;
+            await poll();
+            expect(offsets).toEqual([0, 50]);
+        });
+
+        it('bounds oversize hints per backend and never learns from shared budget failures or HTTP error text', async () => {
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+            const ls: LSInfo = { pid: 1, port: 1, csrfToken: 'test', useTls: false };
+            let page0 = 0;
+            let error = 'Trajectory poll byte budget exhausted';
+            vi.spyOn(rpcClient, 'rpcCall').mockImplementation(async (_ls, _endpoint, body) => {
+                if (body.stepOffset === 0) { page0++; throw new Error(error); }
+                return { steps: [{ stepIndex: 50 }] };
+            });
+            const poll = (id: string) => withTrajectoryPollBudget(DEFAULT_SWARM_POLL_BUDGET, () =>
+                fetchTrajectorySteps(ls, id, 51, undefined, { maxResponseBytes: 1024 }));
+            await poll('0');
+            error = 'RPC HTTP 500: RPC response exceeded 1024 bytes';
+            expect((await poll('0')).suffixRecovered).not.toBe(true);
+            expect(page0).toBe(2);
+            error = 'RPC response exceeded 1024 bytes';
+            for (let i = 0; i <= 512; i++) { await poll(String(i)); }
+            expect(page0).toBe(2 + 513);
+            await poll('512');
+            expect(page0).toBe(2 + 513);
+            await poll('0');
+            expect(page0).toBe(2 + 514);
+        });
+
+        it('reserves byte headroom for the next background phase after an oversized response', async () => {
             // Background phase under withTrajectoryRequestShare hitting an oversize response
             // MUST abort at its phase byte share without starving the subsequent phase!
             await withHttpServer((req, res) => {
@@ -1852,123 +2055,6 @@ describe('[w1a-tracker-rpc-selector]', () => {
             });
         });
 
-        it('skips cached oversize page-0 probes and clears same-tick BYTE_BUDGET cooldown after live tail recovery, while preserving cooldown when tail also fails', async () => {
-            const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-            const totalSteps = 300;
-            let page0Hits = 0;
-            let failTailToo = false;
-
-            await withHttpServer((req, res) => {
-                const chunks: Buffer[] = [];
-                req.on('data', c => chunks.push(c));
-                req.on('end', () => {
-                    if (req.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata')) {
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({
-                            generatorMetadata: [{
-                                stepIndices: [totalSteps - 1],
-                                chatModel: {
-                                    model: 'MODEL_PLACEHOLDER_M532',
-                                    usage: { inputTokens: 88_000, outputTokens: 600 },
-                                },
-                            }],
-                        }));
-                        return;
-                    }
-                    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { stepOffset?: number };
-                    const offset = body.stepOffset ?? 0;
-                    if (offset === 0) { page0Hits++; }
-                    const steps = Array.from({ length: Math.max(0, totalSteps - offset) }, (_, i) => {
-                        const idx = offset + i;
-                        if (failTailToo) {
-                            return { stepIndex: idx, type: StepType.USER_INPUT, userInput: { userResponse: 'Z'.repeat(60_000) } };
-                        }
-                        if (idx === totalSteps - 1) {
-                            return {
-                                stepIndex: idx,
-                                type: StepType.PLANNER_RESPONSE,
-                                plannerResponse: { response: 'done' },
-                                metadata: {
-                                    generatorModel: 'MODEL_PLACEHOLDER_M532',
-                                    modelUsage: {
-                                        model: 'MODEL_PLACEHOLDER_M532',
-                                        inputTokens: 88_000,
-                                        cacheReadTokens: 12_000,
-                                        outputTokens: 600,
-                                    },
-                                },
-                            };
-                        }
-                        return {
-                            stepIndex: idx,
-                            type: StepType.USER_INPUT,
-                            userInput: { userResponse: idx < 250 ? 'A'.repeat(1_000) : 'tail' },
-                        };
-                    });
-                    res.writeHead(200, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ steps }));
-                });
-            }, async (ls) => {
-                registerPollBackend(ls);
-                const traj: TrajectorySummary = {
-                    cascadeId: 'c-oversize-repeat',
-                    trajectoryId: 't-oversize-repeat',
-                    summary: 'Repeated Oversize Session',
-                    stepCount: totalSteps,
-                    status: CascadeStatus.RUNNING,
-                    lastModifiedTime: '2026-12-23T02:00:00Z',
-                    createdTime: '2026-12-23T01:00:00Z',
-                    requestedModel: '',
-                    generatorModel: '',
-                    workspaceUris: [],
-                    lastUserInputTime: '',
-                    lastUserInputStepIndex: 0,
-                    repositoryName: '',
-                    gitOriginUrl: '',
-                    branchName: '',
-                    gitRootUri: '',
-                };
-                const tightBudget = { maxRequests: 16, maxPages: 24, maxBytes: 48 * 1024, maxConcurrency: 3, maxElapsedMs: 5_000 };
-
-                // Tick 1: probes page 0 once -> hits 60% headroom cap -> recovers live tail & clears BYTE_BUDGET penalty
-                await withTrajectoryPollBudget(tightBudget, async () => {
-                    const u1 = await getContextUsage(ls, traj);
-                    expect(u1.suffixRecovered).toBe(true);
-                    expect(u1.contextUsed).toBe(100_600);
-                });
-                expect(page0Hits).toBe(1);
-
-                // Tick 2 & Tick 3 (immediately after Tick 1, well inside 30s breaker window):
-                // MUST NOT hit Cascade cooldown: BYTE_BUDGET, MUST skip page 0 (page0Hits stays 1!),
-                // and MUST preserve budget for downstream GM metadata!
-                for (let tickIdx = 2; tickIdx <= 3; tickIdx++) {
-                    await withTrajectoryPollBudget(tightBudget, async () => {
-                        const u = await getContextUsage(ls, traj);
-                        expect(u.suffixRecovered).toBe(true);
-                        expect(u.contextUsed).toBe(100_600);
-                        const gm = await fetchTrajectoryGeneratorMetadataResult(ls, traj.cascadeId);
-                        expect(gm.ok).toBe(true);
-                        expect(gm.metadata).toHaveLength(1);
-                    });
-                }
-                expect(page0Hits).toBe(1);
-                expect(warnSpy).toHaveBeenCalledTimes(1);
-
-                // Negative case: when even tail recovery fails with BYTE_BUDGET, cooldown MUST stay enforced on next tick
-                failTailToo = true;
-                const doomedId = 'c-oversize-unrecoverable';
-                await withTrajectoryPollBudget(tightBudget, async () => {
-                    const r1 = await fetchTrajectorySteps(ls, doomedId, totalSteps);
-                    expect(r1.ok).toBe(false);
-                    expect(r1.suffixRecovered).not.toBe(true);
-                });
-                await withTrajectoryPollBudget(tightBudget, async () => {
-                    const r2 = await fetchTrajectorySteps(ls, doomedId, totalSteps);
-                    expect(r2.ok).toBe(false);
-                    expect(r2.error).toContain('Cascade cooldown: BYTE_BUDGET');
-                });
-            });
-        });
     });
 
 

@@ -5,7 +5,8 @@
 import { LSInfo } from '../discovery';
 import { rpcCall } from '../rpc-client';
 import { MAX_TRAJECTORY_STEPS } from '../constants';
-import { getTrajectoryPollBudgetSnapshot } from '../core/swarm-registry';
+import { backendPollBreaker } from '../core/poll-coordinator';
+import { getTrajectoryPollBudgetSnapshot, trajectoryPollTick } from '../core/swarm-registry';
 import { parseGeneratorStepIndex } from '../gm/types';
 import { normalizeModelDisplayName } from '../models';
 import { tBi } from '../i18n-core';
@@ -114,6 +115,7 @@ async function fetchActivitySteps(
     progress: TrajectoryProgress,
     signal?: AbortSignal,
 ): Promise<StepPage | null> {
+    const stepRead = { purpose: 'activity' } as const;
     const readPage = async (startIndex: number, hasFallback: boolean): Promise<StepPage | null> => {
         signal?.throwIfAborted();
         const budget = getTrajectoryPollBudgetSnapshot();
@@ -127,12 +129,15 @@ async function fetchActivitySteps(
         const timeoutMs = budget ? Math.min(15000, budget.remainingMs / reserve) : 15000;
         const response = await rpcCall(ls, 'GetCascadeTrajectorySteps', {
             cascadeId, startIndex, endIndex: stepCount, stepOffset: startIndex,
-        }, timeoutMs, signal, { maxResponseBytes });
+        }, timeoutMs, signal, { maxResponseBytes, stepRead });
         signal?.throwIfAborted();
         const steps: unknown = response?.steps;
         if (!Array.isArray(steps) || steps.length === 0 || steps.length > stepCount - startIndex) { return null; }
         const valid = steps.every((step, index) => !!step && typeof step === 'object' && !Array.isArray(step)
             && (step.stepIndex === undefined || parseGeneratorStepIndex(step.stepIndex) === startIndex + index));
+        if (valid && startIndex + steps.length === stepCount) {
+            backendPollBreaker(ls).clearByteBudgetPenalty(cascadeId, trajectoryPollTick(), stepRead);
+        }
         return valid ? { offset: startIndex, steps } : null;
     };
 

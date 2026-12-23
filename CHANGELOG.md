@@ -2,6 +2,24 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.5]
+
+[English](docs/releases/2.0.5.md#english) · [中文](docs/releases/2.0.5.md#中文) · [#103](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/103) · [#104](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/104)
+
+- **App and IDE** can skip repeated requests for an oversized first page. Reading the latest steps successfully clears the delay caused by that response and leaves more room for other conversations on later polls.
+- **App** resumes the configured polling interval when you interact with a visible, verified panel. Hidden panels and passive refreshes do not signal activity.
+
+Thanks to [@DepravityDemo](https://github.com/DepravityDemo) for both fixes and their regression tests.
+
+<a id="205-中文"></a>
+
+### 中文
+
+- **App 和 IDE** 读到长会话的最新步骤后，会取消本轮因首页响应过大导致的等待。后续轮询可跳过重复的超大请求，为其他会话留出读取额度。
+- **App** 在已验证的可见面板收到交互后，恢复设定的轮询间隔。隐藏面板和被动刷新不会上报活动。
+
+感谢 [@DepravityDemo](https://github.com/DepravityDemo) 提交这两项修复和相应的回归测试。
+
 ## [2.0.4]
 
 2026-12-22 · [English](docs/releases/2.0.4.md#english) · [中文](docs/releases/2.0.4.md#中文) · [#102](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/102)

@@ -2,7 +2,7 @@
   "name": "antigravity-context-monitor",
   "displayName": "Antigravity Context Window Monitor",
   "description": "Real-time context window usage monitor for Antigravity (实时显示 Antigravity 当前会话的上下文窗口使用量和剩余量)",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "publisher": "AGI-is-going-to-arrive",
   "license": "MIT",
   "icon": "assets/icon.png",
@@ -396,7 +396,7 @@
     "test:ide": "node tests/installed-ide-ui.cjs",
     "gate:tos": "node scripts/gate-tos-audit.mjs",
     "gate:ast": "node scripts/gate-ast.mjs",
-    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v2.0.4 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v2.0.4"
+    "package": "node scripts/package-app-plugin.mjs --package-vsix --baseImagesUrl https://raw.githubusercontent.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/v2.0.5 --baseContentUrl https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/blob/v2.0.5"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

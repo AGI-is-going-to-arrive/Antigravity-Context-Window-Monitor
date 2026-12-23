@@ -1,6 +1,6 @@
 # Antigravity Context Window Monitor
 
-[简体中文](readme_CN.md) · [Install](#install) · [2.0.4 notes](docs/releases/2.0.4.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
+[简体中文](readme_CN.md) · [Install](#install) · [2.0.5 notes](docs/releases/2.0.5.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
 
 See how much room is left in a conversation, find the requests behind a spike in usage and check when quota resets. This community plugin runs in Antigravity App and IDE on macOS, Windows and Linux, including Ubuntu. The optional `agy` status line reads the current CLI session.
 
@@ -33,7 +33,7 @@ The breakdown includes the latest reply. The top meter counts the prompt, so the
 
 ### App
 
-- **App 2.0.4** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.4` and the `v2.0.4` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
+- **App 2.0.5** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.5` and the `v2.0.5` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
 - **Local source** — use the [local build steps](AGENTS.md#local). Unpinned `--upgrade` selects a published release, which may differ from your local source.
 - **With an agent**, ask “Read `AGENTS.md` in `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` and install or upgrade Antigravity Context Monitor for my Antigravity App.”
 
@@ -41,18 +41,14 @@ From a trusted source directory, run `node scripts/install-app-plugin.mjs --stat
 
 ### IDE
 
-For 2.0.4, [verify and install the VSIX](AGENTS.md#ide) from the matching GitHub release. Check the version before installing from [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor). Save your work, run **Developer: Reload Window**, then check **ⓘ About**. Refresh with `Cmd+Alt+Shift+R` or `Ctrl+Alt+Shift+R`.
+For 2.0.5, [verify and install the VSIX](AGENTS.md#ide) from the matching GitHub release. Check the version before installing from [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor). Save your work, run **Developer: Reload Window**, then check **ⓘ About**. Refresh with `Cmd+Alt+Shift+R` or `Ctrl+Alt+Shift+R`.
 
 Both App panels and the native status strip work without CDP. The [optional App overlays](docs/cdp-overlays.md) require a local debugging port and are off by default.
 
-## What changed in 2.0.4
+## What changed in 2.0.5
 
-The [optional App top bar](docs/cdp-overlays.md#show-both-quota-periods-in-the-app-top-bar) can now show both quotas side by side, for example `96% 5h | 83% wk` ([#102](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/102)).
-
-1. In **Settings → Overlays & CDP**, set **App top bar period** to **5h + week**.
-2. Set **App top bar pool** to **All pools**, **Current session**, **Gemini** or **Premium (Claude / GPT)**. With all pools selected, the two percentages can come from different pools. Click the quota to see the sources.
-
-The defaults remain **Follow quota period** and **All pools**. You can edit these preferences in either host when they share local data. They affect only the App top bar and leave the IDE status bar unchanged.
+- **Long conversations in App and IDE.** When the first page is too large, the monitor can read the newest steps directly on later refreshes. A successful recovery no longer leaves that conversation waiting minutes for its next update.
+- **Idle App panels.** Click, scroll, press a key or return focus to a visible panel to resume the configured refresh interval. A panel you paused stays paused.
 
 ## Explore the dashboard
 
@@ -81,6 +77,8 @@ The defaults remain **Follow quota period** and **All pools**. You can edit thes
 [Earlier screenshots](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/en) · [1.18.1 walkthrough](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-en.mp4) · [Video credits](docs/video-credits.md)
 
 ## Acknowledgments
+
+Thanks to [@DepravityDemo](https://github.com/DepravityDemo) for contributing the long conversation fix ([#103](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/103)) and the App panel refresh fix ([#104](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/104)), along with regression tests for both.
 
 Thanks to [@gitstq](https://github.com/gitstq) for reporting the missing IDE command ([#100](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/100)) and proposing a startup fix ([#101](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/101)). Thanks to [@Slandes-Z](https://github.com/Slandes-Z) for the performance proposals and the legacy error marker fix ([#99](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/99)).
 

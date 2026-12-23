@@ -16,7 +16,7 @@ The overlays require a local debugging port. Other local programs may use it to 
 
 ## Create, locate or remove a launcher
 
-Open **Settings → Overlays & CDP** to create, locate or remove the launcher. From a trusted checkout, run only the command for the action you want.
+Open **Settings → Overlays & CDP** to create, locate or remove the launcher. From a trusted source directory, run only the command for the action you want.
 
 | Action | Command |
 | --- | --- |

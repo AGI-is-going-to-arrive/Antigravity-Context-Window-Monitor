@@ -60,7 +60,15 @@ interface Penalty {
     until: number;
     failure: PollRpcFailure;
     tick?: object;
+    read?: TrajectoryRead;
 }
+
+/** Reuse one object for all probes of a single logical read. Never sent over RPC. */
+export interface TrajectoryRead {
+    readonly purpose: 'steps' | 'activity' | 'metadata' | 'full' | 'member';
+}
+
+const byteKey = (cascade: string, read?: TrajectoryRead) => `${read?.purpose ?? 'steps'}:${cascade}`;
 
 export class CascadePollBreaker {
     private penalties = new Map<string, Penalty>();
@@ -76,15 +84,11 @@ export class CascadePollBreaker {
         this.authPaused = false;
     }
 
-    /**
-     * Clear a same-tick BYTE_BUDGET penalty once suffix recovery proves the
-     * cascade's live tail is readable within budget, preventing false 30s..10m lockouts.
-     */
-    clearByteBudgetPenalty(cascade: string, tick?: object): void {
-        const current = this.penalties.get(cascade);
-        if (!current || current.failure.kind !== 'BYTE_BUDGET') { return; }
-        if (tick && current.tick !== tick) { return; }
-        this.penalties.delete(cascade);
+    /** A complete live tail makes the failed size probes harmless for the next poll. */
+    clearByteBudgetPenalty(cascade: string, tick: object | undefined, read: TrajectoryRead): void {
+        const key = byteKey(cascade, read);
+        const current = this.penalties.get(key);
+        if (tick && current?.tick === tick && current.read === read) { this.penalties.delete(key); }
     }
 
     async run<T>(
@@ -92,23 +96,25 @@ export class CascadePollBreaker {
         tick: object | undefined,
         signal: AbortSignal | undefined,
         work: () => Promise<T>,
+        read?: TrajectoryRead,
     ): Promise<T> {
         if (this.authPaused) {
             throw new PollRpcFailure('UNAUTHENTICATED', 'RPC paused pending backend discovery');
         }
-        const previous = cascade ? this.penalties.get(cascade) : undefined;
-        if (
-            previous
-            && this.now() < previous.until
-            && !(tick && previous.tick === tick && previous.failure.kind === 'BYTE_BUDGET')
-        ) {
+        // Optional enrichment may be far larger than the live tail. Back off each
+        // byte-limited reader independently, but keep timeouts and 429s shared.
+        const sharedKey = `rpc:${cascade}`;
+        const sizeKey = byteKey(cascade ?? '', read);
+        const shared = cascade ? this.penalties.get(sharedKey) : undefined;
+        const previous = cascade ? this.penalties.get(sizeKey) : undefined;
+        if (shared && this.now() < shared.until) { throw shared.failure; }
+        if (previous && this.now() < previous.until && !(tick && previous.tick === tick)) {
             throw previous.failure;
         }
         try {
             const value = await work();
-            if (cascade && previous && this.now() >= previous.until && this.penalties.get(cascade) === previous) {
-                this.penalties.delete(cascade);
-            }
+            if (shared && this.penalties.get(sharedKey) === shared) { this.penalties.delete(sharedKey); }
+            if (previous && this.now() >= previous.until && this.penalties.get(sizeKey) === previous) { this.penalties.delete(sizeKey); }
             return value;
         } catch (error) {
             const failure = rpcFailure(error);
@@ -121,22 +127,30 @@ export class CascadePollBreaker {
                     && ['BYTE_BUDGET', 'RPC_TIMEOUT', 'RATE_LIMITED'].includes(failure.kind)
                     && failure.message !== 'Trajectory poll budget exhausted'
                 ) {
-                    const prior = this.penalties.get(cascade);
+                    const key = failure.kind === 'BYTE_BUDGET' ? sizeKey : sharedKey;
+                    const prior = this.penalties.get(key);
+                    const owner = tick && /^RPC response exceeded \d+ bytes$/.test(failure.message)
+                        ? read
+                        : undefined;
                     if (!prior || this.now() >= prior.until) {
                         const count = Math.min((prior?.count ?? 0) + 1, 3);
                         if (this.penalties.size >= 4096) {
                             for (const [id, entry] of this.penalties) {
-                                if (this.now() >= entry.until && id !== cascade) {
+                                if (this.now() >= entry.until && id !== key) {
                                     this.penalties.delete(id);
                                 }
                             }
                         }
-                        this.penalties.set(cascade, {
+                        this.penalties.set(key, {
                             count,
                             until: this.now() + [30_000, 120_000, 600_000][count - 1],
                             tick,
+                            read: owner,
                             failure: new PollRpcFailure(failure.kind, `Cascade cooldown: ${failure.kind}`),
                         });
+                    } else if (prior.read !== owner) {
+                        // One successful read cannot forgive another's failure.
+                        prior.read = undefined;
                     }
                 }
             }
@@ -737,6 +751,12 @@ export function forgetPollBackend(ls?: LSInfo | null): void {
 }
 
 export const hasPollBackend = (ls: LSInfo): boolean => contexts.has(ls);
+
+/** A reused LS object can be registered again or switch verified accounts. */
+export function trajectoryPollGeneration(ls: LSInfo): number {
+    const ctx = contexts.get(ls);
+    return ctx?.proof?.accountGeneration ?? ctx?.generation ?? 0;
+}
 
 function accountHash(email: unknown): string | undefined {
     if (typeof email !== 'string') { return undefined; }

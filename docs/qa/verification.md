@@ -1,4 +1,4 @@
-# Verifying 2.0.4 · 2.0.4 构建验证
+# Verifying 2.0.5 · 2.0.5 构建验证
 
 [Installation](../../AGENTS.md#english) · [安装](../../AGENTS.md#中文) · [Backup](../architecture.md#backup) · [备份](../zh/architecture.md#backup)
 
@@ -38,9 +38,9 @@ Where the official CLI is installed, run `agy plugin validate --strict --json di
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
 
-Only after release approval, use the four assets named in the [2.0.4 notes](../releases/2.0.4.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+Only after release approval, use the four assets named in the [2.0.5 notes](../releases/2.0.5.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
 
-仅在发布获批后，才可向 GitHub 发布 [2.0.4 说明](../releases/2.0.4.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
+仅在发布获批后，才可向 GitHub 发布 [2.0.5 说明](../releases/2.0.5.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
 ## Browser checks and runtime evidence · 浏览器检查与运行证据
 
@@ -93,6 +93,18 @@ For `--scope matrix`, share one fresh run ID and byte-identical source inputs ac
 Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The report checker rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
+
+## 2.0.5 refresh checks · 2.0.5 刷新验证
+
+Start with synthetic replies. In each running host, record whether a first-page response actually exceeded the limit. A normally sized conversation cannot verify recovery. / 先用合成响应验证。在两端实测时，分别记录是否真的出现首页响应超限。普通大小的会话无法验证恢复路径。
+
+| Area / 范围 | What to verify / 核对项目 |
+| --- | --- |
+| [Long conversations](../../tests/rpc-tracker-and-selector.test.ts) / 长会话 | Return an oversized first page and a readable tail. Advance the conversation across three polls. Check the newest step, earlier gaps, the number of first-page requests and the budget left for a second conversation. Keep retry delays when even the last step cannot fit or when a concurrent read fails. / 模拟第一页过大但能读到结尾的情况。让会话连续三轮增长，核对最新步骤、前面的缺口、首页请求次数和留给另一会话的额度。若连最后一步也无法读取，或并发读取出现错误，核对重试延迟仍然有效。 |
+| [Activity and metadata](../../tests/trajectory-poll-recovery.test.ts) / 活动和元数据 | Trigger oversized activity and full metadata responses separately and together. Verify that later polls still update the live context and lightweight metadata while failed requests back off. / 分别及同时模拟活动和完整元数据响应过大，确认失败的请求延后重试，后续轮询仍会更新上下文和轻量元数据。 |
+| Cache / 缓存 | Reduce the step count, raise the byte limit, change the backend or let the entry expire. Each case should allow a new first-page request. Check that a depleted budget alone does not suppress the next request. / 分别减少步骤数、提高字节上限、更换后端或等待缓存到期，确认均可重新请求第一页。仅耗尽本轮额度不应阻止下一轮请求。 |
+| [App panels](../../tests/sidecar-idle-backoff-and-gm-cache.test.ts) / App 面板 | In each panel, use a five-second interval and wait 45 seconds without interacting. Check that idle polling slows, then returns to five seconds on a click, keypress, wheel event or focus. Repeat with a hidden or paused panel. Distinguish the runtime interval from the panel’s own snapshot timer. / 两种面板分别设为每 5 秒轮询，静置 45 秒后确认轮询放慢。点击、按键、滚动或切回焦点后，应恢复为 5 秒。另测隐藏与暂停状态，区分运行时轮询间隔与面板请求快照的间隔。 |
+| Session / 会话校验 | Try passive snapshots, an absent, invalid or mismatched SDK session and a standalone HTTP query with only the activity flag. None should wake idle polling. Check a valid session as the positive case. / 分别测试被动快照、SDK 会话缺失、无效或不匹配，以及只在查询参数中声明活动的独立 HTTP 请求。均不应唤醒轮询，再用有效会话核对正常唤醒。 |
 
 ## 2.0.4 App top bar checks · 2.0.4 App 顶栏验证
 
@@ -195,9 +207,9 @@ Run `npm run test:ide -- --legacy-error` separately with the same VSIX and check
 
 ## Native hosts · 原生宿主
 
-Use the same verified 2.0.4 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
+Use the same verified 2.0.5 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
 
-在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.4 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
+在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.5 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
 
 | Surface / 入口 | What to verify / 核对项目 |
 | --- | --- |

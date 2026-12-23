@@ -86,7 +86,7 @@ export function readPluginVersion(baseDir = __dirname) {
             return parsed.version.trim();
         }
     }
-    return '2.0.4';
+    return '2.0.5';
 }
 
 /**
@@ -376,10 +376,6 @@ export function registerSdkRoutes(app, Response, handler) {
         if (!resolved.ok) {
             return json({ ok: false, error: resolved.error }, resolved.status);
         }
-        // The App SDK forwards only query parameters on GET, so panel activity arrives as `sdkActive=1`.
-        // resolveSdkRequestSubject above already rejected empty, invalid or expired tokens, so any token here is verified.
-        const hasVerifiedSdkSession = typeof payload.sdkSession === 'string' || typeof payload.sdkSessionToken === 'string';
-        const clientActive = hasVerifiedSdkSession && payload.sdkActive === '1';
         const query = {};
         for (const [key, value] of Object.entries(payload)) {
             if (key === 'sdkSession' || key === 'sdkSessionToken' || key === 'sdkActive') { continue; }
@@ -398,7 +394,8 @@ export function registerSdkRoutes(app, Response, handler) {
             transport: 'sdk',
             authScope: 'sdk',
             subject: resolved.subject,
-            clientActive,
+            // SDK GETs omit headers. The handler checks the resolved subject against live panel sessions.
+            clientActive: payload.sdkActive === '1',
         });
         if (res.body === null) {
             return json({ ok: false, error: 'Verified panel session required' }, res.status);
