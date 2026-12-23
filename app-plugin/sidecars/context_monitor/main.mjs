@@ -376,6 +376,8 @@ export function registerSdkRoutes(app, Response, handler) {
         if (!resolved.ok) {
             return json({ ok: false, error: resolved.error }, resolved.status);
         }
+        // The App SDK forwards only query parameters on GET, so panel activity arrives as `sdkActive=1`.
+        // resolveSdkRequestSubject above already rejected empty, invalid or expired tokens, so any token here is verified.
         const hasVerifiedSdkSession = typeof payload.sdkSession === 'string' || typeof payload.sdkSessionToken === 'string';
         const clientActive = hasVerifiedSdkSession && payload.sdkActive === '1';
         const query = {};

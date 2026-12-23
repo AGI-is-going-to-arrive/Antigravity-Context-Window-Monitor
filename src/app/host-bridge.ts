@@ -937,6 +937,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     nextOpts.headers = nextHeaders;
     if (method === 'GET' || method === 'HEAD') {
       var sep = url.indexOf('?') >= 0 ? '&' : '?';
+      // SDK GETs drop headers, so mirror the activity flag in the query. The route honours it only with a verified session.
       var activeParam = clientActive === true ? '&sdkActive=1' : '';
       return { url: url + sep + 'sdkSession=' + encodeURIComponent(sdkSessionToken) + activeParam, opts: nextOpts };
     }
@@ -1445,6 +1446,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
     pollInFlight = true;
     var reqGen = ++responseGeneration;
+    // Hidden panels never claim activity. The App sidecar carries it through its verified SDK session.
     var sendActive = hasPendingUserActivity && (surface === 'standalone' || surface === 'sidecar') && document.visibilityState === 'visible';
     hasPendingUserActivity = false;
     var fetchHeaders = {};
