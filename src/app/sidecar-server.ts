@@ -1574,7 +1574,7 @@ export function createSidecarHandler(
             ...(lang ? { lang } : {}),
             ...(includeHtml ? { includeHtml: true } : {}),
             ...(windowId ? { windowId } : {}),
-            ...(transport === 'http' && requestCtx.clientActive === true ? { userActive: true } : {}),
+            ...((transport === 'http' || transport === 'sdk') && requestCtx.clientActive === true ? { userActive: true } : {}),
             authScope,
         };
 

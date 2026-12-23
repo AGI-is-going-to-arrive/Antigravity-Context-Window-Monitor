@@ -376,9 +376,11 @@ export function registerSdkRoutes(app, Response, handler) {
         if (!resolved.ok) {
             return json({ ok: false, error: resolved.error }, resolved.status);
         }
+        const hasVerifiedSdkSession = typeof payload.sdkSession === 'string' || typeof payload.sdkSessionToken === 'string';
+        const clientActive = hasVerifiedSdkSession && payload.sdkActive === '1';
         const query = {};
         for (const [key, value] of Object.entries(payload)) {
-            if (key === 'sdkSession' || key === 'sdkSessionToken') { continue; }
+            if (key === 'sdkSession' || key === 'sdkSessionToken' || key === 'sdkActive') { continue; }
             if (typeof value === 'string') {
                 query[key] = value;
             } else if (typeof value === 'number' || typeof value === 'boolean') {
@@ -394,6 +396,7 @@ export function registerSdkRoutes(app, Response, handler) {
             transport: 'sdk',
             authScope: 'sdk',
             subject: resolved.subject,
+            clientActive,
         });
         if (res.body === null) {
             return json({ ok: false, error: 'Verified panel session required' }, res.status);

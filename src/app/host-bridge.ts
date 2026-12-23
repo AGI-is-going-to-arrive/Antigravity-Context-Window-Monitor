@@ -927,16 +927,18 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     return launchNonceExchangePromise;
   }
 
-  function attachSdkSessionToCall(url, opts) {
+  function attachSdkSessionToCall(url, opts, clientActive) {
     if (!sdkSessionToken) { return { url: url, opts: opts || {} }; }
     var nextOpts = Object.assign({}, opts || {});
     var method = nextOpts.method ? String(nextOpts.method).toUpperCase() : 'GET';
     var nextHeaders = Object.assign({}, nextOpts.headers || {});
     nextHeaders['X-Monitor-Session'] = sdkSessionToken;
+    if (clientActive === true) { nextHeaders['X-Monitor-Client-Active'] = '1'; }
     nextOpts.headers = nextHeaders;
     if (method === 'GET' || method === 'HEAD') {
       var sep = url.indexOf('?') >= 0 ? '&' : '?';
-      return { url: url + sep + 'sdkSession=' + encodeURIComponent(sdkSessionToken), opts: nextOpts };
+      var activeParam = clientActive === true ? '&sdkActive=1' : '';
+      return { url: url + sep + 'sdkSession=' + encodeURIComponent(sdkSessionToken) + activeParam, opts: nextOpts };
     }
     if (typeof nextOpts.body === 'string' && nextOpts.body) {
       try {
@@ -963,7 +965,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     function send() {
       // Shared pairing or shield restoration can outlive a poll, even without abort support.
       if (pollState && pollState.timedOut) { return null; }
-      var prepared = attachSdkSessionToCall(url, opts);
+      var prepared = attachSdkSessionToCall(url, opts, clientActive);
       return rawTransportFetch(prepared.url, prepared.opts, clientActive);
     }
     if (!LAUNCH_NONCE && !launchNonceExchangePromise) { return send(); }
@@ -1443,7 +1445,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
     pollInFlight = true;
     var reqGen = ++responseGeneration;
-    var sendActive = hasPendingUserActivity && surface === 'standalone' && document.visibilityState === 'visible';
+    var sendActive = hasPendingUserActivity && (surface === 'standalone' || surface === 'sidecar') && document.visibilityState === 'visible';
     hasPendingUserActivity = false;
     var fetchHeaders = {};
     if (!forceFull && lastEtag) {
