@@ -195,6 +195,51 @@ it('skips idle writes on a large store, carries lastSeen on real changes and com
     expect(monitor.restore().currentUsage?.cascadeId).toBe(batch[9][0].cascadeId);
 });
 
+it('keeps the weekly mirror on the telemetry timer until a settings update or flush', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const writer = new DurableState(file);
+    writers.push(writer);
+    const runway = writer.updateGlobalWithReceipt('quotaRunwayState', { version: 1, pools: {} });
+    const weekly = writer.updateGlobalWithReceipt('quotaRunwayWeeklyBuckets', {});
+    vi.advanceTimersByTime(500);
+    // A 150 ms settings timer would already have started the first commit.
+    expect(vi.getTimerCount()).toBe(1);
+    vi.useRealTimers();
+    const setting = writer.updateGlobalWithReceipt('cachedPlanName', 'Updated');
+    await writer.flush();
+    for (const result of await Promise.all([runway, weekly, setting])) { expect(result.committed).toBe(true); }
+    expect(loadGeneration(root)?.receipt.generation).toBe(1);
+});
+
+it('reuses medium workspace snapshots across quota commits below the control size limit', async () => {
+    const writer = open();
+    const batches = Array.from({ length: 4 }, (_, i) => usageBatch(i).slice(0, 44));
+    const maps = () => Object.entries(loadGeneration(root)!.manifest.shardPaths)
+        .filter(([name]) => name.startsWith('telemetry-v2/workspace-snapshots/'));
+    const inline = Buffer.byteLength(JSON.stringify(batches));
+    expect(inline).toBeGreaterThan(128 * 1024);
+    expect(inline).toBeLessThan(750_000);
+    for (const [i, batch] of batches.entries()) {
+        const monitor = new MonitorStore();
+        monitor.bindWorkspace(writer, [batch[0].gitRootUri!]);
+        monitor.record(batch, batch[0].cascadeId);
+        expect((await writer.flush()).committed).toBe(true);
+        if (i === 0) { expect(maps()).toHaveLength(0); }
+    }
+    const before = maps();
+    expect(before).toHaveLength(batches.length);
+    expect(fs.statSync(file).size).toBeLessThan(128 * 1024);
+    await writer.globalBucket().update('quotaHistory', []);
+    expect(maps()).toEqual(before);
+    const reader = open();
+    for (const batch of batches) {
+        const monitor = new MonitorStore();
+        monitor.bindWorkspace(reader, [batch[0].gitRootUri!]);
+        expect(monitor.restore().allUsages).toHaveLength(batch.length);
+        expect(monitor.restore().currentUsage?.cascadeId).toBe(batch[0].cascadeId);
+    }
+});
+
 it('migrates oversized v1 snapshots intact after an interrupted publish and refuses a damaged shard', async () => {
     const workspaces = Object.fromEntries(Array.from({ length: 10 }, (_, index) => {
         const usages = usageBatch(index);

@@ -86,6 +86,32 @@ describe('v2 composite account projection', () => {
         });
     });
 
+    it('only folds an identical auxiliary weekly map and restores independent copies', () => {
+        const series = { account: accounts[0], pool: 'gemini', window: '7d' as const, resetEpoch };
+        const id = buildWeeklyQuotaSeriesKey(series);
+        const weekly = { [id]: { key: series, seriesKey: id, buckets: [] } };
+        const runway = { version: 1, pools: {}, weeklyBuckets: weekly };
+        const project = (extra: object) => projectV1State({
+            version: 1, workspaces: {}, global: { quotaRunwayState: runway, ...extra },
+        }, key);
+        const shard = 'telemetry-v2/quota-history.json';
+        registerLiveAccountEmail(accounts[0]);
+        const image = project({ quotaRunwayWeeklyBuckets: structuredClone(weekly) });
+        expect(image.shards[shard]).not.toHaveProperty('quotaRunwayWeeklyBuckets');
+        expect(image.shards[shard]).toHaveProperty('quotaRunwayState.weeklyBuckets');
+        expect(image.rollback.global).toHaveProperty('quotaRunwayWeeklyBuckets');
+        const read = (p: typeof image) => restoreV1Projection(p.control, p.shards, key).global;
+        const restored = read(image) as { quotaRunwayState: typeof runway; quotaRunwayWeeklyBuckets: typeof weekly };
+        expect(restored.quotaRunwayWeeklyBuckets).toEqual(weekly);
+        expect(restored.quotaRunwayWeeklyBuckets[id]).not.toBe(restored.quotaRunwayState.weeklyBuckets[id]);
+        expect(read(project({}))).not.toHaveProperty('quotaRunwayWeeklyBuckets');
+        const other = { [id]: { ...weekly[id], observationCount: 2 } };
+        const distinct = project({ quotaRunwayWeeklyBuckets: other });
+        expect(read(distinct)).toMatchObject({ quotaRunwayWeeklyBuckets: other, quotaRunwayState: runway });
+        expect(() => restoreV1Projection(image.control, distinct.shards, key)).toThrow();
+        expect(() => restoreV1Projection(image.control, { ...image.shards, [shard]: {} }, key)).toThrow();
+    });
+
     it('recovers legacy partially masked series only for a matching live account and installation', () => {
         const old = projectV1State({ version: 1, global: {}, workspaces: {} }, key);
         // Emulate a pre-fix shard where only the shared local prefix was hashed.

@@ -4048,7 +4048,9 @@ function setCoreValue(
             wsSeeded.set(key, nextVersion);
         }
     }
-    return scheduleCoreSave(s, globalTelemetry.includes(key) || key === 'monitorSnapshotState');
+    // The weekly mirror is queued alongside quotaRunwayState. A settings timer
+    // here would flush the whole batch before the rest of the poll arrives.
+    return scheduleCoreSave(s, globalTelemetry.includes(key) || key === 'quotaRunwayWeeklyBuckets' || key === 'monitorSnapshotState');
 }
 
 function createCoreBucket(s: DurableCore, kind: 'global' | 'workspace', workspaceKey?: string, fallback?: StateBucket): StateBucket {

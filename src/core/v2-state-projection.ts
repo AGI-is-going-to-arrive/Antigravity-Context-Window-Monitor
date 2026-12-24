@@ -1523,6 +1523,11 @@ export function projectV1State(
     };
     const quota = selected(global, QUOTA_SHARD_FIELDS);
     quotaDetails(quota.quotaCapState, shards);
+    // Both hosts save the weekly series twice. Keep the nested copy readable
+    // by older v2 hosts. A divergent or absent auxiliary map must round-trip as-is.
+    const weekly = (quota.quotaRunwayState as ProjectionRecord | undefined)?.weeklyBuckets;
+    const sharedWeeklyBuckets = object(weekly) && isDeepStrictEqual(weekly, quota.quotaRunwayWeeklyBuckets);
+    if (sharedWeeklyBuckets) { delete quota.quotaRunwayWeeklyBuckets; }
     shards[logical('quota-history')] = quota;
     shards[logical('topology-edges')] = extractTopologyFromSnapshots(
         record(control.workspaces),
@@ -1539,11 +1544,13 @@ export function projectV1State(
         ...(hasExplicitWorkspaceBindings ? { workspaceBindingVersion: 1 } : {}),
         ...(tombstones !== undefined ? { prunedWorkspaceTombstones: tombstones } : {}),
         ...(existingSwept !== undefined ? { sweptMementoScopes: existingSwept } : {}),
+        ...(sharedWeeklyBuckets ? { sharedWeeklyBuckets: true } : {}),
         projectionDigest: sha256Hex(canonical(rollback)),
     };
 
-    // Leave room for the generation and writer fence added at publication.
-    if (Buffer.byteLength(JSON.stringify(control)) > CONTROL_BYTE_LIMIT - 128) {
+    // Inline snapshots are copied into state-v1 and three manifests on
+    // every save. Reuse the existing shards before hitting the hard limit.
+    if (Buffer.byteLength(JSON.stringify(control)) > 128 * 1024) {
         const legacy = partitionSnapshots(record(control.workspaces), shards);
         const bound = partitionSnapshots(v2WorkspacesControl, shards);
         if (Object.keys(legacy).length || Object.keys(bound).length) {
@@ -1703,6 +1710,14 @@ export function restoreV1Projection(
     const quotaRestored: ProjectionRecord = {};
     for (const [qField, qVal] of Object.entries(quotaRaw)) {
         quotaRestored[qField] = transformQuotaField(qField, qVal, resolveOwner);
+    }
+
+    if (meta.sharedWeeklyBuckets !== undefined) {
+        if (meta.sharedWeeklyBuckets !== true || Object.hasOwn(quotaRestored, 'quotaRunwayWeeklyBuckets')) {
+            return projectionFailure();
+        }
+        // wire(result) below detaches the two runtime maps.
+        quotaRestored.quotaRunwayWeeklyBuckets = record(record(quotaRestored.quotaRunwayState).weeklyBuckets);
     }
 
     // Consume topology-edges shard (tolerating enriched historical lineage edges)
