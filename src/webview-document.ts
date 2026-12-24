@@ -859,10 +859,9 @@ function buildRequestLedgerRowsFromTelemetry(options: {
     display: DisplayMetadata;
     surface: MonitorSurface;
     privacyMasked: boolean;
-    nowMs: number;
     modelFor: ReturnType<typeof requestModelLookup>;
 }): RequestLedgerRow[] {
-    const { gmSummary, gmConversations, surface, privacyMasked, nowMs, display, modelFor } = options;
+    const { gmSummary, gmConversations, surface, privacyMasked, display, modelFor } = options;
     const convMap = new Map<string, GMConversationData>();
     if (gmSummary?.conversations) {
         for (const c of gmSummary.conversations) {
@@ -913,7 +912,6 @@ function buildRequestLedgerRowsFromTelemetry(options: {
                 callKey: callId,
                 timestampIso: validTsMs !== null ? new Date(validTsMs).toISOString() : undefined,
                 timestampMs: validTsMs,
-                ageMin: validTsMs !== null ? Math.max(0, (nowMs - validTsMs) / 60_000) : undefined,
                 source: reqSource,
                 display: identity, workspaceHandle, sessionHandle, sessionId: sessionHandle,
                 isOrchestrator,
@@ -1644,7 +1642,6 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         display, modelFor,
         surface: extras.surface ?? 'ide',
         privacyMasked,
-        nowMs: now,
     });
     const historyNotice = requestHistoryNotice(params.historyState, liveRows.length);
     const island = { rows: liveRows, history: historyNotice ? undefined : encodeRequestHistory(display, liveRows, now, modelFor),

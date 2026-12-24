@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getLanguage, setLanguageInMemory } from '../src/i18n-core';
 import { mountRequestsVirtualizer } from '../src/client/browser/requests-virtualizer';
 import {
@@ -237,8 +237,22 @@ describe('Request controller', () => {
         expect(body.innerHTML).toContain('Work &lt;');
         expect(ctrl.exportFullCsv().csv.split('\n')).toHaveLength(3004);
         expect(ctrl.getMountedRowCount()).toBeLessThanOrEqual(38);
+        let bodyWrites = 0;
+        let currentHtml = body.innerHTML;
+        Object.defineProperty(body, 'innerHTML', {
+            get: () => currentHtml,
+            set: (v: string) => { bodyWrites++; currentHtml = v; },
+        });
         field.scrollTop = requestRowHeight(340) * 1000 + 8;
         events.get('scroll')!();
+        const writesAfterJump = bodyWrites;
+        expect(writesAfterJump).toBe(1);
+        field.scrollTop = requestRowHeight(340) * 1002 + 8;
+        events.get('scroll')!();
+        expect(bodyWrites).toBe(writesAfterJump);
+        field.scrollTop = requestRowHeight(340) * 1000 + 8;
+        events.get('scroll')!();
+        expect(bodyWrites).toBe(writesAfterJump);
         field.value = 'Project 1';
         events.get('compositionstart')!();
         events.get('input')!();
@@ -266,5 +280,24 @@ describe('Request controller', () => {
         expect(body.innerHTML).toContain('Work &lt;');
         ctrl.dispose();
         expect(events.size).toBe(0);
+    });
+
+    it('slides a relative time range on the clock when no poll delivers new rows', () => {
+        vi.useFakeTimers({ now });
+        try {
+            const container = Object.assign(new EventTarget(), {
+                clientWidth: 360,
+                ownerDocument: { defaultView: { matchMedia: () => new EventTarget() }, getElementById: () => null },
+                querySelector: () => null, querySelectorAll: () => [],
+            }) as unknown as HTMLElement;
+            const ctrl = mountRequestsVirtualizer({ container, initialRows: [item(0, { timestampMs: now - 59 * 60_000 })] });
+            ctrl.setFilter({ timeRange: '1h' });
+            expect(ctrl.getFilteredRows()).toHaveLength(1);
+            vi.advanceTimersByTime(2 * 60_000);
+            expect(ctrl.getFilteredRows()).toHaveLength(0);
+            ctrl.dispose();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

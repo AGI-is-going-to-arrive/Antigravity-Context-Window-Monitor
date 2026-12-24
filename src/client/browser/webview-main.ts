@@ -821,6 +821,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     } catch { /* synthetic mock DOM without full body support */ }
 
     let currentRequestIsland: ReturnType<typeof parseRequestsIslandFromRoot> = null;
+    let lastRequestIslandState: { raw: string; masked: boolean; copyRegister: string; usePatterns: boolean } | null = null;
     const appearance = mountPanelAppearance({
         doc: document,
         send: (key, value, done) => sendBridgeOrPost({ command: 'setAppSetting', key, value },
@@ -829,6 +830,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         onChartChange: (copyRegister, usePatterns) => {
             syncQuotaLabels();
             if (currentRequestIsland && requestsTabCtrl) {
+                lastRequestIslandState = null;
                 requestsTabCtrl.updateRows(currentRequestIsland.rows, {
                     historyState: currentRequestIsland.historyState,
                     copyRegister, usePatterns, tariffs: currentRequestIsland.tariffs, currency: currentRequestIsland.currency,
@@ -849,6 +851,42 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         vscode.setState(savedState);
     }
 
+    function extractRawRequestsIsland(html: string): string | null {
+        const startTag = html.indexOf('<template id="acmRequestsRowsJson"');
+        if (startTag < 0) { return null; }
+        const openEnd = html.indexOf('>', startTag);
+        if (openEnd < 0) { return null; }
+        const closeTag = html.indexOf('</template>', openEnd + 1);
+        if (closeTag < 0) { return null; }
+        return html.slice(openEnd + 1, closeTag);
+    }
+
+    function parseRequestsIslandJson(
+        raw: string,
+        fallbackState?: string | null,
+    ): {
+        rows: RequestLedgerRow[];
+        historyState?: RequestRowsIsland['historyState'];
+        tariffs?: Record<string, RequestModelTariff | null>;
+        currency?: CurrencyInput;
+    } | null {
+        const trimmed = raw.trim();
+        if (!trimmed) { return null; }
+        try {
+            const parsed = JSON.parse(trimmed) as RequestRowsIsland & {
+                tariffs?: Record<string, RequestModelTariff | null>;
+                currency?: CurrencyInput;
+            };
+            if (Array.isArray(parsed?.rows)) {
+                const rows = decodeRequestRows(parsed);
+                if (rows.some(r => typeof r?.id !== 'string' || typeof r.model !== 'string')) { return null; }
+                const currency = parsed.currency ?? (fallbackState ? (JSON.parse(fallbackState) as { currency?: CurrencyInput }).currency : undefined);
+                return { rows, tariffs: parsed.tariffs, currency, historyState: parsed.historyState };
+            }
+        } catch { /* ignore malformed island */ }
+        return null;
+    }
+
     function parseRequestsIslandFromRoot(container: ParentNode | null): {
         rows: RequestLedgerRow[];
         historyState?: RequestRowsIsland['historyState'];
@@ -857,22 +895,9 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     } | null {
         if (!container || typeof container.querySelector !== 'function') { return null; }
         const tpl = container.querySelector('#acmRequestsRowsJson') as HTMLTemplateElement | null;
-        const raw = (tpl?.content?.textContent || tpl?.textContent || '').trim();
-        if (!raw) { return null; }
-        try {
-            const parsed = JSON.parse(raw) as RequestRowsIsland & {
-                tariffs?: Record<string, RequestModelTariff | null>;
-                currency?: CurrencyInput;
-            };
-            if (Array.isArray(parsed?.rows)) {
-                const rows = decodeRequestRows(parsed);
-                if (rows.some(r => typeof r?.id !== 'string' || typeof r.model !== 'string')) { return null; }
-                const state = container.querySelector('[data-req-state]')?.getAttribute('data-req-state');
-                const currency = parsed.currency ?? (state ? (JSON.parse(state) as { currency?: CurrencyInput }).currency : undefined);
-                return { rows, tariffs: parsed.tariffs, currency, historyState: parsed.historyState };
-            }
-        } catch { /* ignore malformed island */ }
-        return null;
+        const raw = tpl?.content?.textContent || tpl?.textContent || '';
+        const state = container.querySelector('[data-req-state]')?.getAttribute('data-req-state');
+        return parseRequestsIslandJson(raw, state);
     }
 
     function requestCtxtextPreviewFromHost(
@@ -1095,6 +1120,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const reqContainer = byId('slot-requests') || byId('slot-gm') || byId('tab-requests');
             if (reqContainer && !requestsTabCtrl && reqContainer.querySelector('.req-tab-root[data-requests-tab="v2"]')) {
                 const island = currentRequestIsland = parseRequestsIslandFromRoot(reqContainer);
+                const initialTpl = reqContainer.querySelector('#acmRequestsRowsJson') as HTMLTemplateElement | null;
+                const initialRaw = initialTpl?.content?.textContent || initialTpl?.textContent || '';
+                lastRequestIslandState = island && initialRaw && island.currency !== undefined
+                    ? { raw: initialRaw, masked: isAccountMasked(), copyRegister: appearance.settings.copyRegister, usePatterns: appearance.settings.a11yPatternOverlay }
+                    : null;
                 requestsTabCtrl = mountRequestsVirtualizer({
                     container: reqContainer,
                     reviewScope: reviewRequestScope,
@@ -3213,6 +3243,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         contextTabCtrl = null;
         requestsTabCtrl?.dispose();
         requestsTabCtrl = null;
+        currentRequestIsland = null;
+        lastRequestIslandState = null;
         const launcher = byId('cdpLauncherStatus');
         if (launcher) { launcher.removeAttribute('data-launcher-path'); launcher.innerHTML = ''; }
         byId('cdpStatusPill')?.removeAttribute('data-tip-body');
@@ -5233,18 +5265,50 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
             // Keyed v2 Requests Virtualizer in-place row updater (`requests-virtualizer.ts`)
             if (isRequestPane && requestsTabCtrl && pane.querySelector?.('.req-tab-root[data-requests-tab="v2"]')) {
-                const staging = stageTab(tabHtml);
-                // Even during IME composition, a missing or invalid island revokes the old rows.
-                const island = currentRequestIsland = parseRequestsIslandFromRoot(staging);
+                const maskedNow = isAccountMasked();
+                const copyRegisterNow = appearance.settings.copyRegister;
+                const usePatternsNow = appearance.settings.a11yPatternOverlay;
+                const rawIsland = extractRawRequestsIsland(tabHtml);
+                if (
+                    rawIsland !== null
+                    && currentRequestIsland
+                    && currentRequestIsland.currency !== undefined
+                    && lastRequestIslandState
+                    && lastRequestIslandState.raw === rawIsland
+                    && lastRequestIslandState.masked === maskedNow
+                    && lastRequestIslandState.copyRegister === copyRegisterNow
+                    && lastRequestIslandState.usePatterns === usePatternsNow
+                ) {
+                    lastTabHtmls[resolved.slotKey] = tabHtml;
+                    continue;
+                }
                 const live = pane.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
-                const incoming = staging.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
-                if (live?.content) { live.content.textContent = island ? incoming?.content.textContent ?? '' : ''; }
+                let island: ReturnType<typeof parseRequestsIslandFromRoot> = null;
+                let incomingText = '';
+                const fastParsed = rawIsland !== null ? parseRequestsIslandJson(rawIsland) : null;
+                if (fastParsed && fastParsed.currency !== undefined) {
+                    island = fastParsed;
+                    incomingText = rawIsland!;
+                } else {
+                    const staging = stageTab(tabHtml);
+                    // Even during IME composition, a missing or invalid island revokes the old rows.
+                    island = parseRequestsIslandFromRoot(staging);
+                    const incoming = staging.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
+                    incomingText = island ? incoming?.content.textContent ?? '' : '';
+                }
+                currentRequestIsland = island;
+                if (live?.content && live.content.textContent !== incomingText) {
+                    live.content.textContent = incomingText;
+                }
+                lastRequestIslandState = island && incomingText && island.currency !== undefined
+                    ? { raw: incomingText, masked: maskedNow, copyRegister: copyRegisterNow, usePatterns: usePatternsNow }
+                    : null;
                 requestsTabCtrl.updateRows(island?.rows ?? [], {
                     historyState: island ? island.historyState : 'unavailable',
                     currency: island?.currency,
-                    privacyMasked: isAccountMasked(),
-                    copyRegister: appearance.settings.copyRegister,
-                    usePatterns: appearance.settings.a11yPatternOverlay,
+                    privacyMasked: maskedNow,
+                    copyRegister: copyRegisterNow,
+                    usePatterns: usePatternsNow,
                     tariffs: island?.tariffs,
                 });
                 lastTabHtmls[resolved.slotKey] = tabHtml;
@@ -5257,6 +5321,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 requestsTabCtrl?.dispose();
                 requestsTabCtrl = null;
                 currentRequestIsland = null;
+                lastRequestIslandState = null;
             }
             const isPricingSlot = resolved.slotKey === 'pricing';
             const isProfileSlot = resolved.slotKey === 'profile';
