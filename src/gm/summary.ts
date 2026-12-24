@@ -2,7 +2,7 @@
 // Summary aggregation, filtering, normalization, and merge utilities.
 
 import { memoizeCatalogLookup, normalizeModelDisplayName } from '../models';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from '../telemetry-metrics';
+import { isValidDecodeSpeedSample } from '../telemetry-metrics';
 import type {
     GMCallEntry,
     GMConversationData,
@@ -208,8 +208,7 @@ function buildSingleCallModelStats(call: GMCallEntry): GMModelStats {
     const hasTtft = Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0;
     const hasStream = Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0;
     const isSpeedValid = hasStream
-        && call.streamingSeconds >= MIN_STREAM_SECONDS
-        && call.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+        && isValidDecodeSpeedSample(call.outputTokens, call.streamingSeconds, call.ttftSeconds);
     const hasCacheHit = call.cacheReadTokens > 0;
 
     return {

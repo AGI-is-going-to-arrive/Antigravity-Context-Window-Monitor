@@ -389,6 +389,44 @@ export function sanitizeDurationMs(rawSeconds: unknown): number | null {
     return ms === 0 ? 0 : ms;
 }
 
+/**
+ * Thresholds for detecting server-buffered pre-TTFT generation where `streamingSeconds`
+ * only captures the trailing burst/EOF flush while actual decoding occurred inside `ttftSeconds`
+ * (e.g. non-streamed tool-call JSON or hidden thinking emitted in a single chunk).
+ * Purely numerical so live calls and compact local-history tuples classify identically.
+ */
+export const BUFFERED_DECODE_MIN_OUTPUT_TOKENS = 16;
+export const BUFFERED_DECODE_HIGH_TPS = 1000;
+export const BUFFERED_DECODE_HIGH_TTFT_RATIO = 3;
+export const BUFFERED_DECODE_MODERATE_TPS = 600;
+export const BUFFERED_DECODE_MODERATE_TTFT_RATIO = 5;
+
+/**
+ * Return true when decode-only throughput (`outputTokens / streamingSeconds`) is physically
+ * contaminated by pre-TTFT buffering, leaving pure decode speed unmeasurable while model-call
+ * E2E speed (`outputTokens / (ttftSeconds + streamingSeconds)`) remains valid.
+ */
+export function isBufferedTtftDecodeSample(
+    outputTokens: number | null | undefined,
+    streamingSeconds: number | null | undefined,
+    ttftSeconds: number | null | undefined,
+): boolean {
+    if (
+        typeof outputTokens !== 'number' || !Number.isFinite(outputTokens) || outputTokens < BUFFERED_DECODE_MIN_OUTPUT_TOKENS
+        || typeof streamingSeconds !== 'number' || !Number.isFinite(streamingSeconds) || streamingSeconds <= 0
+        || typeof ttftSeconds !== 'number' || !Number.isFinite(ttftSeconds) || ttftSeconds <= 0
+    ) {
+        return false;
+    }
+    const rawDecodeTps = outputTokens / streamingSeconds;
+    if (!Number.isFinite(rawDecodeTps) || rawDecodeTps <= 0) {
+        return false;
+    }
+    const ttftToStreamRatio = ttftSeconds / streamingSeconds;
+    return (rawDecodeTps >= BUFFERED_DECODE_HIGH_TPS && ttftToStreamRatio >= BUFFERED_DECODE_HIGH_TTFT_RATIO)
+        || (rawDecodeTps >= BUFFERED_DECODE_MODERATE_TPS && ttftToStreamRatio >= BUFFERED_DECODE_MODERATE_TTFT_RATIO);
+}
+
 /** Compute exact median of finite numeric samples (`null` when empty). */
 export function computeMedianNumber(values: readonly number[]): number | null {
     const finite = values.filter((v) => typeof v === 'number' && Number.isFinite(v)).sort((a, b) => a - b);

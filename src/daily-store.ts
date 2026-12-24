@@ -25,7 +25,7 @@ import {
 import { normalizeModelDisplayName } from './models';
 import type { ModelPricing } from './pricing-store';
 import { DEFAULT_PRICING, calculateUsageCosts, findPricingForDate, costFromTokens, hasUnavailableCacheWrites } from './pricing-store';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from './telemetry-metrics';
+import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS, isValidDecodeSpeedSample } from './telemetry-metrics';
 
 export type { SurfaceUsageStats, UsageSurface, WorkspaceUsageStats };
 
@@ -835,7 +835,7 @@ export function mergeLateCallsIntoCycle(
             };
             if (typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0) {
                 entry.avgStreaming = call.streamingSeconds;
-                if (call.streamingSeconds >= MIN_STREAM_SECONDS && outTok >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+                if (isValidDecodeSpeedSample(outTok, call.streamingSeconds, call.ttftSeconds)) {
                     entry.avgGenTokPerSec = outTok / call.streamingSeconds;
                 }
             }
@@ -867,7 +867,7 @@ export function mergeLateCallsIntoCycle(
                 prevMs.avgStreaming = prevStream > 0
                     ? ((prevStream * prevCalls) + call.streamingSeconds) / nextCalls
                     : call.streamingSeconds;
-                if (call.streamingSeconds >= MIN_STREAM_SECONDS && outTok >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+                if (isValidDecodeSpeedSample(outTok, call.streamingSeconds, call.ttftSeconds)) {
                     const prevSpeed = safeNonNeg(prevMs.avgGenTokPerSec);
                     if (prevSpeed > 0 && prevStream > 0 && prevCalls > 0) {
                         const prevTotalStream = prevStream * prevCalls;

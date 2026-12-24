@@ -27,11 +27,13 @@ import {
     evaluateEmpiricalCacheWarmth,
     evaluateModelCallSpeed,
     evaluatePromptCacheTtl,
+    evaluateSpeedSample,
     filterGmAnomalies,
     formatBoundedCachePct,
     formatCachePercent,
     formatLatency,
     formatSpeed,
+    isBufferedTtftDecodeSample,
     isInternalCompactionCall,
     MIN_OUTPUT_TOKENS_FOR_SPEED,
     MIN_STREAM_SECONDS,
@@ -1355,6 +1357,93 @@ describe('[v118-telemetry-and-runway]', () => {
                 phaseSource: 'measured_only',
                 scope: 'model_call',
             });
+        });
+
+        it('suppresses pre-TTFT server-buffered bursts from decode speed while keeping model-call E2E speed valid', () => {
+            // Real-world buffered tool-call captures (entire tool call generated during TTFT, tiny EOF stream flush)
+            expect(isBufferedTtftDecodeSample(12_956, 0.339, 72.015)).toBe(true);
+            expect(isBufferedTtftDecodeSample(11_097, 0.091, 67.388)).toBe(true);
+            expect(isBufferedTtftDecodeSample(1_011, 1.074, 6.929)).toBe(true);
+            // Tiny micro-replies (<16 tokens), genuine fast streaming & slow-prefill replies remain non-buffered
+            expect(isBufferedTtftDecodeSample(5, 0.004, 2.0)).toBe(false);
+            expect(isBufferedTtftDecodeSample(1_375, 2.0, 6.52)).toBe(false);
+            expect(isBufferedTtftDecodeSample(6_000, 3.0, 0.6)).toBe(false);
+            expect(isBufferedTtftDecodeSample(100, 0.5, 10.0)).toBe(false);
+
+            // Tiny micro-reply must classify as short_sample, never buffered
+            const microEval = evaluateSpeedSample({ outputTokens: 5, streamingSeconds: 0.004, ttftSeconds: 2.0 });
+            expect(microEval.isShortSample).toBe(true);
+            expect(microEval.isBufferedInTtft).toBeUndefined();
+
+            // Non-buffered short-stream call with sufficient output & total duration stays valid in E2E (monotonic)
+            const shortStreamE2e = evaluateModelCallSpeed({
+                outputTokens: 80,
+                streamingSeconds: 0.15,
+                ttftSeconds: 5.0,
+                mode: 'e2e',
+            });
+            expect(shortStreamE2e.decodeState).toBe('short_sample');
+            expect(shortStreamE2e.e2eState).toBe('measured');
+            expect(shortStreamE2e.e2eDisplaySpeed).toBeCloseTo(80 / 5.15, 4);
+
+            const bufferedEval = evaluateSpeedSample({
+                outputTokens: 12_956,
+                streamingSeconds: 0.339,
+                ttftSeconds: 72.015,
+            });
+            expect(bufferedEval.displaySpeed).toBeNull();
+            expect(bufferedEval.isShortSample).toBe(false);
+            expect(bufferedEval.isBufferedInTtft).toBe(true);
+            expect(bufferedEval.rawSpeed).toBeCloseTo(12_956 / 0.339, 4);
+
+            const bufferedModel = evaluateModelCallSpeed({
+                outputTokens: 11_097,
+                streamingSeconds: 0.091,
+                ttftSeconds: 67.388,
+                mode: 'e2e',
+            });
+            expect(bufferedModel.decodeState).toBe('missing');
+            expect(bufferedModel.decodeDisplaySpeed).toBeNull();
+            expect(bufferedModel.isBufferedInTtft).toBe(true);
+            expect(bufferedModel.e2eState).toBe('measured');
+            expect(bufferedModel.e2eDisplaySpeed).toBeCloseTo(11_097 / (67.388 + 0.091), 4);
+
+            const normalCall = makeCall({
+                executionId: 'norm-1',
+                outputTokens: 800,
+                streamingSeconds: 4.0,
+                ttftSeconds: 1.0,
+                createdAt: '2026-10-15T10:00:00.000Z',
+            });
+            const bufferedCall = makeCall({
+                executionId: 'buf-1',
+                outputTokens: 12_956,
+                streamingSeconds: 0.339,
+                ttftSeconds: 72.015,
+                createdAt: '2026-10-15T10:01:00.000Z',
+            });
+            const agg = computeTelemetryAggregate([normalCall, bufferedCall]);
+            // Buffered call must NOT poison decode aggregates
+            expect(agg.weightedGenTokPerSec).toBeCloseTo(200, 6);
+            expect(agg.maxGenTokPerSec).toBeCloseTo(200, 6);
+            expect(agg.latestGenTokPerSec).toBeCloseTo(200, 6);
+            expect(agg.speedSampleCount).toBe(1);
+            // Yet E2E aggregates include both calls
+            expect(agg.e2eSampleCount).toBe(2);
+            expect(agg.latestEndToEndTokPerSec).toBeCloseTo(12_956 / (72.015 + 0.339), 4);
+            expect(agg.weightedEndToEndTokPerSec).toBeCloseTo((800 + 12_956) / (5.0 + 72.354), 4);
+
+            const wDecode = computeWeightedSpeedMetric([normalCall, bufferedCall], 'decode');
+            const wE2e = computeWeightedSpeedMetric([normalCall, bufferedCall], 'e2e');
+            expect(wDecode.weightedTokPerSec).toBeCloseTo(200, 6);
+            expect(wDecode.coverage).toEqual({ measuredCount: 1, totalCount: 2, coverageRatio: 0.5 });
+            expect(wE2e.weightedTokPerSec).toBeCloseTo((800 + 12_956) / (5.0 + 72.354), 4);
+            expect(wE2e.coverage).toEqual({ measuredCount: 2, totalCount: 2, coverageRatio: 1 });
+
+            // Turn diagnostics also suppresses buffered burst from decode tok/s
+            const diag = analyzeTurnDiagnostics([normalCall, bufferedCall]);
+            expect(diag.turns[0].tokPerSec).toBeCloseTo(200, 1);
+            expect(diag.turns[1].tokPerSec).toBeNull();
         });
 
         it('never synthesizes fake disjoint thinking/tool phase durations from tool names or thinking tokens', () => {

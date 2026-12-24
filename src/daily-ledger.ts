@@ -16,7 +16,7 @@ import {
 import { expandKnownQuotaPoolModelIds, getQuotaPoolKey, normalizeModelDisplayName, resolveModelId } from './models';
 import { buildGMArchiveKey, isValidCallTimestamp } from './gm/parser';
 import { findPricingForDate, costFromTokens, hasUnavailableCacheWrites, selectPricingModel } from './pricing-store';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from './telemetry-metrics';
+import { isValidDecodeSpeedSample } from './telemetry-metrics';
 import {
     aggregateSwarmGroupCost,
     type SwarmCostCallLike,
@@ -871,7 +871,7 @@ function addCallTelemetryToModelStats(
     if (typeof streamingSeconds === 'number' && Number.isFinite(streamingSeconds) && streamingSeconds > 0) {
         target.streamingSum = (target.streamingSum || 0) + streamingSeconds;
         target.streamingCount = (target.streamingCount || 0) + 1;
-        if (streamingSeconds >= MIN_STREAM_SECONDS && outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+        if (isValidDecodeSpeedSample(outputTokens, streamingSeconds, ttftSeconds)) {
             target.timedOutputTokens = (target.timedOutputTokens || 0) + outputTokens;
             target.timedStreamingSeconds = (target.timedStreamingSeconds || 0) + streamingSeconds;
         }
@@ -1918,9 +1918,10 @@ export class DailyLedger {
                         const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
                         const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
 
+                        const prevOut = recorded.outputTokens;
                         const prevTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
                         const prevStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
-                        const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                        const prevSpeedValid = isValidDecodeSpeedSample(prevOut, prevStream, prevTtft);
                         const prevCacheHit = recorded.cacheReadTokens > 0;
                         const wasUnpriced = Boolean(recorded.unpriced);
 
@@ -1980,10 +1981,13 @@ export class DailyLedger {
                             } else if (prevStream > 0 && nextStream > prevStream) {
                                 stats.streamingSum = (stats.streamingSum || 0) + (nextStream - prevStream);
                             }
-                            const nextSpeedValid = nextStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                            const nextSpeedValid = isValidDecodeSpeedSample(recorded.outputTokens, nextStream, nextTtft);
                             if (!prevSpeedValid && nextSpeedValid) {
                                 stats.timedOutputTokens = (stats.timedOutputTokens || 0) + recorded.outputTokens;
                                 stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + nextStream;
+                            } else if (prevSpeedValid && !nextSpeedValid) {
+                                stats.timedOutputTokens = Math.max(0, (stats.timedOutputTokens || 0) - prevOut);
+                                stats.timedStreamingSeconds = Math.max(0, (stats.timedStreamingSeconds || 0) - prevStream);
                             } else if (prevSpeedValid && nextSpeedValid) {
                                 stats.timedOutputTokens = (stats.timedOutputTokens || 0) + dOut;
                                 stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + Math.max(0, nextStream - prevStream);
@@ -2138,7 +2142,8 @@ export class DailyLedger {
                     const dCr = call.cacheReadTokens - recorded.cacheReadTokens;
                     const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
                     const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
-                    const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                    const prevOut = recorded.outputTokens;
+                    const prevSpeedValid = isValidDecodeSpeedSample(prevOut, prevStream, prevTtft);
                     const prevCacheHit = recorded.cacheReadTokens > 0;
                     const wasUnpriced = Boolean(recorded.unpriced);
                     const nextCostDetail = reconcileWriteCost(s, recorded, call, writeDelta, this.#dateKey);
@@ -2196,10 +2201,13 @@ export class DailyLedger {
                         } else if (prevStream > 0 && nextStream > prevStream) {
                             stats.streamingSum = (stats.streamingSum || 0) + (nextStream - prevStream);
                         }
-                        const nextSpeedValid = nextStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                        const nextSpeedValid = isValidDecodeSpeedSample(recorded.outputTokens, nextStream, nextTtft);
                         if (!prevSpeedValid && nextSpeedValid) {
                             stats.timedOutputTokens = (stats.timedOutputTokens || 0) + recorded.outputTokens;
                             stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + nextStream;
+                        } else if (prevSpeedValid && !nextSpeedValid) {
+                            stats.timedOutputTokens = Math.max(0, (stats.timedOutputTokens || 0) - prevOut);
+                            stats.timedStreamingSeconds = Math.max(0, (stats.timedStreamingSeconds || 0) - prevStream);
                         } else if (prevSpeedValid && nextSpeedValid) {
                             stats.timedOutputTokens = (stats.timedOutputTokens || 0) + dOut;
                             stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + Math.max(0, nextStream - prevStream);

@@ -6,6 +6,7 @@
 // `privacyMasked` transitions (`TOS-12` / `ISS-024`).
 
 import { getLanguage, isLanguage, setLanguageInMemory, tBi } from '../../i18n-core';
+import type { SpeedDisplayMode } from '../../core/context-display';
 import type { CurrencyInput as CurrencyInputLike } from '../../core/currency';
 import {
     buildRequestPanels,
@@ -47,6 +48,7 @@ export interface RequestsVirtualizerControllerOptions {
     readonly privacyMasked?: boolean;
     readonly reviewScope?: boolean;
     readonly copyRegister?: CopyRegisterMode;
+    readonly speedMetricMode?: SpeedDisplayMode;
     readonly usePatterns?: boolean;
     readonly onOpenWaterfallDrawer?: (row: RequestLedgerRow, triggerSelector: string, drawerHtml: string, fromPollTick?: boolean) => void;
     readonly onExportCsv?: (csvData: { rowCount: number; csv: string; previewCsv: string }) => void | boolean | Promise<boolean | void>;
@@ -58,6 +60,7 @@ export interface RequestsVirtualizerHandle {
         historyState?: RequestRowsIsland['historyState'];
         privacyMasked?: boolean;
         copyRegister?: CopyRegisterMode;
+        speedMetricMode?: SpeedDisplayMode;
         usePatterns?: boolean;
         currency?: CurrencyInputLike;
         tariffs?: Readonly<Record<string, RequestModelTariff | null>>;
@@ -120,6 +123,7 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
     let currency = options.currency ?? initial.currency;
     let privacyMasked = Boolean(options.privacyMasked);
     let copyRegister = options.copyRegister ?? initial.copyRegister ?? 'plain';
+    let speedMetricMode: SpeedDisplayMode = (options.speedMetricMode ?? initial.speedMetricMode) === 'e2e' ? 'e2e' : 'decode';
     let usePatterns = Boolean(options.usePatterns);
     let metric: RequestMetricMode = initial.metric ?? 'requests';
     let chartStyle: RequestChartStyle = initial.chartStyle ?? 'bar';
@@ -131,7 +135,7 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
     let projectionTime = Date.now();
     function recompute(): void {
         projectionTime = filter.nowMs ?? Date.now();
-        filtered = filterAndSortRequests(allRows, { ...filter, nowMs: projectionTime }, tariffs);
+        filtered = filterAndSortRequests(allRows, { ...filter, nowMs: projectionTime }, tariffs, speedMetricMode);
     }
     let activeId: string | null = null;
     let activeSession: string | undefined;
@@ -159,7 +163,7 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
     }
 
     const view = (): RequestsTabRenderOptions => ({
-        filter: { ...filter, nowMs: projectionTime }, historyNotice: requestHistoryNotice(historyState, allRows.length), currency, tariffs, metric, chartStyle, copyRegister, leaderDim, privacyMasked, usePatterns,
+        filter: { ...filter, nowMs: projectionTime }, historyNotice: requestHistoryNotice(historyState, allRows.length), currency, tariffs, metric, chartStyle, copyRegister, speedMetricMode, leaderDim, privacyMasked, usePatterns,
         emptySessionState: allRows.length === 0, activeWaterfallRowId: activeId, scrollTopPx: scrollTop,
         viewportWidthPx: width, hostChartWidthPx: chartWidth, parentBucket,
     });
@@ -403,7 +407,7 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
     }
 
     function exportFullCsv() {
-        return buildRequestsExportCsv(canExport() ? filtered : [], { privacyMasked, copyRegister, tariffs });
+        return buildRequestsExportCsv(canExport() ? filtered : [], { privacyMasked, copyRegister, speedMetricMode, tariffs });
     }
 
     async function copy(row?: RequestLedgerRow, idOnly = false): Promise<void> {
@@ -411,7 +415,7 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
         const seq = ++feedbackSeq;
         const count = filtered.length;
         const csv = row ? null : exportFullCsv();
-        const rowText = (r: RequestLedgerRow) => idOnly ? r.id : buildRequestsExportCsv([r], { privacyMasked, tariffs }).csv;
+        const rowText = (r: RequestLedgerRow) => idOnly ? r.id : buildRequestsExportCsv([r], { privacyMasked, speedMetricMode, tariffs }).csv;
         const text = row ? rowText(row) : csv!.csv;
         let ok: boolean | void = false;
         try {
@@ -642,7 +646,7 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
         return (requiredId?: string) => {
             if (disposed || generation !== scope) { return false; }
             const now = original.nowMs ?? Date.now();
-            const rows = filterAndSortRequests(allRows, { ...original, nowMs: now }, tariffs);
+            const rows = filterAndSortRequests(allRows, { ...original, nowMs: now }, tariffs, speedMetricMode);
             if (requiredId && !rows.some(r => r.id === requiredId)) { return false; }
             filter = original;
             reviewScope = review;
@@ -665,6 +669,9 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
         const saved = anchor();
         privacyMasked = opts?.privacyMasked ?? privacyMasked;
         copyRegister = opts?.copyRegister ?? copyRegister;
+        if (opts?.speedMetricMode !== undefined) {
+            speedMetricMode = opts.speedMetricMode === 'e2e' ? 'e2e' : 'decode';
+        }
         usePatterns = opts?.usePatterns ?? usePatterns;
         if (opts?.currency !== undefined) { currency = opts.currency; }
         if (opts && 'tariffs' in opts) { tariffs = opts.tariffs; }

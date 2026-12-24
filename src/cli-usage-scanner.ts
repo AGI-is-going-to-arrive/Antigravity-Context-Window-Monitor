@@ -58,7 +58,7 @@ import {
     type GMModelCycleStats,
 } from './daily-store';
 import { toLocalDateKey, type UsageSurface } from './daily-ledger';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from './telemetry-metrics';
+import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS, isValidDecodeSpeedSample } from './telemetry-metrics';
 
 // ─── Multi-Currency & Subscription Presets (Re-exported from Shared Core) ───
 
@@ -2237,7 +2237,7 @@ export function aggregateCliCallsByDay(
         if (c.streamingSeconds > 0) {
             m.streamingSum += c.streamingSeconds;
             m.streamingCount++;
-            if (c.streamingSeconds >= MIN_STREAM_SECONDS && c.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+            if (isValidDecodeSpeedSample(c.outputTokens, c.streamingSeconds, c.ttftSeconds)) {
                 m.timedOutput += c.outputTokens;
                 m.timedStream += c.streamingSeconds;
             }

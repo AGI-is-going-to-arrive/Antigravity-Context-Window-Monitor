@@ -821,6 +821,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
     } catch { /* synthetic mock DOM without full body support */ }
 
     let currentRequestIsland: ReturnType<typeof parseRequestsIslandFromRoot> = null;
+    let lastAppliedRequestSpeedMode: 'decode' | 'e2e' | null = null;
     const appearance = mountPanelAppearance({
         doc: document,
         send: (key, value, done) => sendBridgeOrPost({ command: 'setAppSetting', key, value },
@@ -831,7 +832,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             if (currentRequestIsland && requestsTabCtrl) {
                 requestsTabCtrl.updateRows(currentRequestIsland.rows, {
                     historyState: currentRequestIsland.historyState,
-                    copyRegister, usePatterns, tariffs: currentRequestIsland.tariffs, currency: currentRequestIsland.currency,
+                    copyRegister, usePatterns, speedMetricMode: lastAppliedRequestSpeedMode ?? 'decode',
+                    tariffs: currentRequestIsland.tariffs, currency: currentRequestIsland.currency,
                     privacyMasked: isAccountMasked(),
                 });
             }
@@ -854,6 +856,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         historyState?: RequestRowsIsland['historyState'];
         tariffs?: Record<string, RequestModelTariff | null>;
         currency?: CurrencyInput;
+        speedMetricMode?: 'decode' | 'e2e';
     } | null {
         if (!container || typeof container.querySelector !== 'function') { return null; }
         const tpl = container.querySelector('#acmRequestsRowsJson') as HTMLTemplateElement | null;
@@ -863,13 +866,17 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const parsed = JSON.parse(raw) as RequestRowsIsland & {
                 tariffs?: Record<string, RequestModelTariff | null>;
                 currency?: CurrencyInput;
+                speedMetricMode?: 'decode' | 'e2e';
             };
             if (Array.isArray(parsed?.rows)) {
                 const rows = decodeRequestRows(parsed);
                 if (rows.some(r => typeof r?.id !== 'string' || typeof r.model !== 'string')) { return null; }
                 const state = container.querySelector('[data-req-state]')?.getAttribute('data-req-state');
-                const currency = parsed.currency ?? (state ? (JSON.parse(state) as { currency?: CurrencyInput }).currency : undefined);
-                return { rows, tariffs: parsed.tariffs, currency, historyState: parsed.historyState };
+                const fallbackObj = state ? (JSON.parse(state) as { currency?: CurrencyInput; speedMetricMode?: 'decode' | 'e2e' }) : undefined;
+                const currency = parsed.currency ?? fallbackObj?.currency;
+                const rawMode = parsed.speedMetricMode ?? fallbackObj?.speedMetricMode;
+                const speedMetricMode: 'decode' | 'e2e' | undefined = rawMode === 'e2e' ? 'e2e' : rawMode === 'decode' ? 'decode' : undefined;
+                return { rows, tariffs: parsed.tariffs, currency, speedMetricMode, historyState: parsed.historyState };
             }
         } catch { /* ignore malformed island */ }
         return null;
@@ -1095,6 +1102,10 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const reqContainer = byId('slot-requests') || byId('slot-gm') || byId('tab-requests');
             if (reqContainer && !requestsTabCtrl && reqContainer.querySelector('.req-tab-root[data-requests-tab="v2"]')) {
                 const island = currentRequestIsland = parseRequestsIslandFromRoot(reqContainer);
+                const initialSpeedMode: 'decode' | 'e2e' = lastAppliedRequestSpeedMode
+                    ?? island?.speedMetricMode
+                    ?? ((byId('speedMetricModeSelect') as HTMLSelectElement | null)?.value === 'e2e' ? 'e2e' : 'decode');
+                lastAppliedRequestSpeedMode = initialSpeedMode;
                 requestsTabCtrl = mountRequestsVirtualizer({
                     container: reqContainer,
                     reviewScope: reviewRequestScope,
@@ -1104,6 +1115,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                     currency: island?.currency,
                     privacyMasked: isAccountMasked(),
                     copyRegister: appearance.settings.copyRegister,
+                    speedMetricMode: initialSpeedMode,
                     usePatterns: appearance.settings.a11yPatternOverlay,
                     onOpenWaterfallDrawer: (row, triggerSelector, drawerHtml, fromPollTick) => {
                         if (!fromPollTick) { hideRichTip(true); }
@@ -1742,6 +1754,20 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 const chosen = button.getAttribute('data-setting-value') === value;
                 button.classList.toggle('is-active', chosen);
                 button.setAttribute('aria-pressed', String(chosen));
+            }
+            if (key === 'speedMetricMode' && (value === 'decode' || value === 'e2e') && value !== lastAppliedRequestSpeedMode) {
+                lastAppliedRequestSpeedMode = value;
+                if (currentRequestIsland && requestsTabCtrl) {
+                    requestsTabCtrl.updateRows(currentRequestIsland.rows, {
+                        historyState: currentRequestIsland.historyState,
+                        copyRegister: appearance.settings.copyRegister,
+                        speedMetricMode: value,
+                        usePatterns: appearance.settings.a11yPatternOverlay,
+                        tariffs: currentRequestIsland.tariffs,
+                        currency: currentRequestIsland.currency,
+                        privacyMasked: isAccountMasked(),
+                    });
+                }
             }
         }
     }
@@ -5239,11 +5265,17 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 const live = pane.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
                 const incoming = staging.querySelector<HTMLTemplateElement>('#acmRequestsRowsJson');
                 if (live?.content) { live.content.textContent = island ? incoming?.content.textContent ?? '' : ''; }
+                const liveSpeedRaw = (liveSettings as Record<string, unknown> | undefined)?.speedMetricMode ?? confirmedMetrics.speedMetricMode;
+                const confirmedSpeedMode: 'decode' | 'e2e' | undefined = liveSpeedRaw === 'e2e'
+                    ? 'e2e' : liveSpeedRaw === 'decode' ? 'decode' : undefined;
+                const speedModeNow: 'decode' | 'e2e' = confirmedSpeedMode ?? island?.speedMetricMode ?? lastAppliedRequestSpeedMode ?? 'decode';
+                lastAppliedRequestSpeedMode = speedModeNow;
                 requestsTabCtrl.updateRows(island?.rows ?? [], {
                     historyState: island ? island.historyState : 'unavailable',
                     currency: island?.currency,
                     privacyMasked: isAccountMasked(),
                     copyRegister: appearance.settings.copyRegister,
+                    speedMetricMode: speedModeNow,
                     usePatterns: appearance.settings.a11yPatternOverlay,
                     tariffs: island?.tariffs,
                 });

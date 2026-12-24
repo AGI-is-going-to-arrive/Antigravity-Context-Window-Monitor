@@ -42,7 +42,7 @@ import {
     buildSummaryFromConversations, copySummary, normalizeGMSummary, sameGMSummaryContent,
     summaryDisplayNames, parseErrorCode, normalizeErrorMessage, MAX_RECENT_ERRORS,
 } from './summary';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from '../telemetry-metrics';
+import { isValidDecodeSpeedSample } from '../telemetry-metrics';
 import {
     LATE_CROSS_MIDNIGHT_WINDOW_MS,
     toLocalDateKey,
@@ -1255,7 +1255,7 @@ export class GMTracker {
                     agg.streamCount++;
                     agg.streamSum += c.streamingSeconds;
                 }
-                if (c.streamingSeconds >= MIN_STREAM_SECONDS && c.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+                if (isValidDecodeSpeedSample(c.outputTokens, c.streamingSeconds, c.ttftSeconds)) {
                     agg.timedOutputTokens += c.outputTokens;
                     agg.timedStreamingSeconds += c.streamingSeconds;
                 }

@@ -13,7 +13,24 @@
 //     outputTokens > responseTokens > 0) is handled via effectiveThinkingTokens and
 //     visibleResponseTokens.
 
+import {
+    BUFFERED_DECODE_MIN_OUTPUT_TOKENS,
+    BUFFERED_DECODE_HIGH_TPS,
+    BUFFERED_DECODE_HIGH_TTFT_RATIO,
+    BUFFERED_DECODE_MODERATE_TPS,
+    BUFFERED_DECODE_MODERATE_TTFT_RATIO,
+    isBufferedTtftDecodeSample,
+} from './webview-helpers';
 import { extractValidStepAnchor, type GMCallEntry, type GMModelStats, type GMSummary } from './gm/types';
+
+export {
+    BUFFERED_DECODE_MIN_OUTPUT_TOKENS,
+    BUFFERED_DECODE_HIGH_TPS,
+    BUFFERED_DECODE_HIGH_TTFT_RATIO,
+    BUFFERED_DECODE_MODERATE_TPS,
+    BUFFERED_DECODE_MODERATE_TTFT_RATIO,
+    isBufferedTtftDecodeSample,
+};
 import { getContextLimit, getModelSpecs, normalizeModelDisplayName, resolveModelId } from './models';
 import {
     measuredCallCost,
@@ -122,6 +139,8 @@ export interface SpeedSampleInput {
 export interface SpeedSampleEvaluation {
     /** True when output or duration is too short for a reliable steady TPS reading. */
     isShortSample: boolean;
+    /** True when decode timing is contaminated by server-side pre-TTFT buffering (decode unmeasurable). */
+    isBufferedInTtft?: boolean;
     /** Display-safe reliable tok/s, or null when waiting TTFT, unmeasured, or suppressed as short sample. */
     displaySpeed: number | null;
     /** Raw unfiltered tok/s (outputTokens / streamingSeconds) when both > 0; useful for tooltips/drawers. */
@@ -244,6 +263,8 @@ export interface ModelCallSpeedEvaluation {
     e2eDisplaySpeed: number | null;
     e2eRawSpeed: number | null;
     isShortSample: boolean;
+    /** True when decode timing is contaminated by server-side pre-TTFT buffering (decode unmeasurable; E2E still valid). */
+    isBufferedInTtft?: boolean;
     isWaitingTtft: boolean;
     waitingSeconds: number | null;
     measuredPhases: MeasuredModelCallPhases;
@@ -684,6 +705,19 @@ function isHardValidSpeedSample(outputTokens: number, streamingSeconds: number |
         && outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
 }
 
+/** Hard validity gate for decode speed samples (excludes micro-durations, <2 tokens, and pre-TTFT buffered bursts). */
+export function isValidDecodeSpeedSample(
+    outputTokens: number,
+    streamingSeconds: number | null | undefined,
+    ttftSeconds?: number | null | undefined,
+): boolean {
+    return typeof streamingSeconds === 'number'
+        && Number.isFinite(streamingSeconds)
+        && streamingSeconds >= MIN_STREAM_SECONDS
+        && outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED
+        && !isBufferedTtftDecodeSample(outputTokens, streamingSeconds, ttftSeconds);
+}
+
 function isRepresentativeSpeedSample(outputTokens: number, streamingSeconds: number | null): boolean {
     return streamingSeconds !== null
         && streamingSeconds >= REP_MIN_STREAM_SECONDS
@@ -797,7 +831,26 @@ export function evaluateSpeedSample(input: SpeedSampleInput): SpeedSampleEvaluat
         };
     }
 
-    if (out < minOut || stream < minStream) {
+    if (out < minOut) {
+        return {
+            isShortSample: true,
+            displaySpeed: null,
+            rawSpeed,
+            isWaitingTtft: false,
+        };
+    }
+
+    if (isBufferedTtftDecodeSample(out, stream, ttft)) {
+        return {
+            isShortSample: false,
+            isBufferedInTtft: true,
+            displaySpeed: null,
+            rawSpeed,
+            isWaitingTtft: false,
+        };
+    }
+
+    if (stream < minStream) {
         return {
             isShortSample: true,
             displaySpeed: null,
@@ -873,6 +926,8 @@ export function evaluateModelCallSpeed(input: ModelCallSpeedInput): ModelCallSpe
         || (input.isStreaming === true && out === 0);
     const waitingSeconds = waitingCondition ? (elapsedWait ?? ttft ?? null) : null;
 
+    const bufferedInTtft = out >= minOut && isBufferedTtftDecodeSample(out, stream, ttft);
+
     // Decode evaluation
     let decodeState: SpeedSampleState;
     let decodeRawSpeed: number | null = null;
@@ -889,7 +944,13 @@ export function evaluateModelCallSpeed(input: ModelCallSpeedInput): ModelCallSpe
         const speed = out / stream;
         if (!Number.isFinite(speed) || speed <= 0) {
             decodeState = 'missing';
-        } else if (out < minOut || stream < minStream) {
+        } else if (out < minOut) {
+            decodeState = 'short_sample';
+            decodeRawSpeed = speed;
+        } else if (bufferedInTtft) {
+            decodeState = 'missing';
+            decodeRawSpeed = speed;
+        } else if (stream < minStream) {
             decodeState = 'short_sample';
             decodeRawSpeed = speed;
         } else {
@@ -916,7 +977,7 @@ export function evaluateModelCallSpeed(input: ModelCallSpeedInput): ModelCallSpe
         const speed = totalDuration > 0 ? out / totalDuration : NaN;
         if (!Number.isFinite(speed) || speed <= 0) {
             e2eState = 'missing';
-        } else if (out < minOut || stream < minStream) {
+        } else if (out < minOut || totalDuration < minStream) {
             e2eState = 'short_sample';
             e2eRawSpeed = speed;
         } else {
@@ -943,6 +1004,7 @@ export function evaluateModelCallSpeed(input: ModelCallSpeedInput): ModelCallSpe
         e2eDisplaySpeed,
         e2eRawSpeed,
         isShortSample: state === 'short_sample',
+        ...(bufferedInTtft ? { isBufferedInTtft: true } : {}),
         isWaitingTtft: state === 'waiting',
         waitingSeconds,
         measuredPhases,
@@ -1210,16 +1272,21 @@ function projectCall(
         ? classifyCacheState(cacheReadTokens, cacheCreationTokens, totalPromptTokens)
         : 'unknown';
 
-    // Speed metrics (decode strictly excludes TTFT; model-call E2E = output / (ttft + streaming))
-    const speedValid = isHardValidSpeedSample(outputTokens, streamingSeconds);
+    // Speed metrics (decode strictly excludes TTFT & pre-TTFT buffered bursts;
+    // model-call E2E = output / (ttft + streaming) stays valid whenever total duration meets gate)
+    const decodeBuffered = isBufferedTtftDecodeSample(outputTokens, streamingSeconds, ttftSeconds);
+    const speedValid = isHardValidSpeedSample(outputTokens, streamingSeconds) && !decodeBuffered;
     const totalGenTokPerSec = speedValid
         ? outputTokens / streamingSeconds!
         : null;
     const visibleTokPerSec = (speedValid && visibleResponseTokens > 0)
         ? visibleResponseTokens / streamingSeconds!
         : null;
-    const endToEndTokPerSec = (speedValid && ttftSeconds !== null)
-        ? outputTokens / (ttftSeconds + streamingSeconds!)
+    const e2eValid = ttftSeconds !== null && streamingSeconds !== null
+        && outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED
+        && (ttftSeconds + streamingSeconds) >= MIN_STREAM_SECONDS;
+    const endToEndTokPerSec = e2eValid
+        ? outputTokens / (ttftSeconds! + streamingSeconds!)
         : null;
 
     const speedSample = evaluateSpeedSample({
@@ -1566,15 +1633,15 @@ function aggregatePoints(orderedPoints: readonly OrderedPoint[]): TelemetryAggre
             validVisibleSum += point.visibleResponseTokens;
             validStreamSum += point.streamingSeconds;
 
-            if (point.ttftSeconds !== null && point.endToEndTokPerSec !== null) {
-                e2eValidSpeedPoints.push(ordered);
-                e2eOutputSum += point.outputTokens;
-                e2eDurationSum += point.ttftSeconds + point.streamingSeconds;
-            }
-
             if (isRepresentativeSpeedSample(point.outputTokens, point.streamingSeconds)) {
                 repSpeedPoints.push(point);
             }
+        }
+
+        if (point.ttftSeconds !== null && point.streamingSeconds !== null && point.endToEndTokPerSec !== null) {
+            e2eValidSpeedPoints.push(ordered);
+            e2eOutputSum += point.outputTokens;
+            e2eDurationSum += point.ttftSeconds + point.streamingSeconds;
         }
     }
 
@@ -1756,14 +1823,16 @@ export function computeTelemetrySummary(
 
 // ─── Timeline Step Helpers ───────────────────────────────────────────────────
 
-/** Compute per-step generation speed (tok/s), returning null if below hard validity gates. */
+/** Compute per-step generation speed (tok/s), returning null if below hard validity gates or buffered in TTFT. */
 export function computeStepSpeed(
     outputTokens: number | undefined,
     streamingSeconds: number | undefined,
+    ttftSeconds?: number | undefined,
 ): number | null {
     const out = safeNonNeg(outputTokens);
     const stream = positiveOrNull(streamingSeconds);
-    if (!isHardValidSpeedSample(out, stream)) {
+    const ttft = positiveOrNull(ttftSeconds);
+    if (!isHardValidSpeedSample(out, stream) || isBufferedTtftDecodeSample(out, stream, ttft)) {
         return null;
     }
     return out / stream!;
@@ -1824,27 +1893,29 @@ export function computeWeightedSpeedMetric(
         const ttft = positiveOrNull(call.ttftSeconds);
         const ts = parseValidTimestamp(call.createdAt);
 
+        const buffered = isBufferedTtftDecodeSample(out, stream, ttft);
+
         if (mode === 'e2e') {
-            if (isHardValidSpeedSample(out, stream) && ttft !== null) {
-                const dur = ttft + stream!;
+            const e2eDur = stream !== null && ttft !== null ? ttft + stream : null;
+            if (e2eDur !== null && out >= MIN_OUTPUT_TOKENS_FOR_SPEED && e2eDur >= MIN_STREAM_SECONDS) {
                 measuredCount++;
                 sumOutputTokens += out;
-                sumDurationSeconds += dur;
-                validOrdered.push({ speed: out / dur, ts, order: i });
+                sumDurationSeconds += e2eDur;
+                validOrdered.push({ speed: out / e2eDur, ts, order: i });
             } else if (rawOut === 0 && stream !== null && ttft !== null) {
                 zeroCount++;
             } else if (out > 0 && stream !== null && ttft !== null) {
                 shortSampleCount++;
             }
         } else {
-            if (isHardValidSpeedSample(out, stream)) {
+            if (isHardValidSpeedSample(out, stream) && !buffered) {
                 measuredCount++;
                 sumOutputTokens += out;
                 sumDurationSeconds += stream!;
                 validOrdered.push({ speed: out / stream!, ts, order: i });
             } else if (rawOut === 0 && stream !== null) {
                 zeroCount++;
-            } else if (out > 0 && stream !== null) {
+            } else if (out > 0 && stream !== null && !buffered) {
                 shortSampleCount++;
             }
         }

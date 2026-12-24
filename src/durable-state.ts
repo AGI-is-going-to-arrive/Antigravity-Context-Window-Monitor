@@ -5,6 +5,7 @@ import * as path from 'path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { defaultPaletteProfile, mutatePalette, parsePaletteProfile, type PaletteProfile } from './core/palette-profile';
+import { isBufferedTtftDecodeSample } from './webview-helpers';
 import { DEFAULT_TOP_BAR_QUOTA_SETTINGS, topBarQuotaSettings, type TopBarQuotaSettings } from './core/topbar-quota-settings';
 import {
     applySettings,
@@ -1588,7 +1589,11 @@ function addCallToMergedModelStats(target: Record<string, number>, call: Record<
         target.streamingSum += streamingSeconds;
         target.streamingCount += 1;
         const outputTokens = toFiniteNumber(call.outputTokens, 0);
-        if (streamingSeconds >= LEDGER_SPEED_MIN_STREAM_SECONDS && outputTokens >= LEDGER_SPEED_MIN_OUTPUT_TOKENS) {
+        if (
+            streamingSeconds >= LEDGER_SPEED_MIN_STREAM_SECONDS
+            && outputTokens >= LEDGER_SPEED_MIN_OUTPUT_TOKENS
+            && !isBufferedTtftDecodeSample(outputTokens, streamingSeconds, ttftSeconds)
+        ) {
             target.timedOutputTokens += outputTokens;
             target.timedStreamingSeconds += streamingSeconds;
         }

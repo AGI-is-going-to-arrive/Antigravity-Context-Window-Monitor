@@ -1647,8 +1647,9 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         nowMs: now,
     });
     const historyNotice = requestHistoryNotice(params.historyState, liveRows.length);
+    const requestSpeedMode: SpeedMetricMode = (extras.observation?.speedMode ?? extras.speedMetricMode) === 'e2e' ? 'e2e' : 'decode';
     const island = { rows: liveRows, history: historyNotice ? undefined : encodeRequestHistory(display, liveRows, now, modelFor),
-        historyState: params.historyState, currency: displayCurrency };
+        historyState: params.historyState, currency: displayCurrency, speedMetricMode: requestSpeedMode };
     const requestRows = decodeRequestRows(island);
     const isEmptySessionState = !usage && allTrajectories.length === 0 && requestRows.length === 0;
     const requestsDataIsland = `<template id="acmRequestsRowsJson" data-requests-island="true" hidden>${safeJsonForDataScript(island)}</template>`;
@@ -1671,6 +1672,7 @@ export function buildMonitorTabsPayload(params: MonitorDocumentBuildParams): Mon
         currency: displayCurrency,
         privacyMasked,
         copyRegister,
+        speedMetricMode: requestSpeedMode,
         usePatterns: a11yPatternOverlay,
         emptySessionState: isEmptySessionState,
         filter: { nowMs: now },

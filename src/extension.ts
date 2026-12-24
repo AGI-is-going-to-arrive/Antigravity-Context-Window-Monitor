@@ -88,6 +88,7 @@ import {
 import {
     PromptCacheTtlTracker,
     computeWeightedSpeedMetric,
+    isBufferedTtftDecodeSample,
     type PromptCacheTtlEvaluation,
     type WeightedSpeedMetricSummary,
 } from './telemetry-metrics';
@@ -731,11 +732,18 @@ function computeScopedConversationSpeed(
     }
     const metric = computeWeightedSpeedMetric(conv.calls, speedMode, { isStreaming });
     const latestCall = conv.calls[conv.calls.length - 1];
+    const latestOut = typeof latestCall?.outputTokens === 'number' ? latestCall.outputTokens : 0;
+    const latestStream = typeof latestCall?.streamingSeconds === 'number' && Number.isFinite(latestCall.streamingSeconds) && latestCall.streamingSeconds > 0
+        ? latestCall.streamingSeconds : null;
+    const latestTtft = typeof latestCall?.ttftSeconds === 'number' && Number.isFinite(latestCall.ttftSeconds) && latestCall.ttftSeconds > 0
+        ? latestCall.ttftSeconds : null;
     const isLatestCallValidForMode = Boolean(
         latestCall
-        && typeof latestCall.outputTokens === 'number' && latestCall.outputTokens >= 8
-        && typeof latestCall.streamingSeconds === 'number' && latestCall.streamingSeconds >= 0.3
-        && (speedMode === 'decode' || (typeof latestCall.ttftSeconds === 'number' && Number.isFinite(latestCall.ttftSeconds) && latestCall.ttftSeconds > 0)),
+        && latestOut >= 8
+        && latestStream !== null
+        && (speedMode === 'e2e'
+            ? latestTtft !== null && (latestTtft + latestStream) >= 0.3
+            : latestStream >= 0.3 && !isBufferedTtftDecodeSample(latestOut, latestStream, latestTtft)),
     );
     if (isLatestCallValidForMode && metric.latestTokPerSec !== null && Number.isFinite(metric.latestTokPerSec) && metric.latestTokPerSec > 0) {
         return {

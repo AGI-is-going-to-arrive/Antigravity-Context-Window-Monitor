@@ -19,6 +19,7 @@ import {
     PROMPT_CACHE_COLD_THRESHOLD_PCT,
     PROMPT_CACHE_WARM_THRESHOLD_PCT,
     classifyPromptCacheState,
+    isBufferedTtftDecodeSample,
     type PromptCacheState,
 } from './telemetry-metrics';
 
@@ -477,13 +478,14 @@ export function analyzeTurnDiagnostics(
                 ? Math.round(rawTtftMs)
                 : null;
 
-            // Sub-50ms (including sub-1ms) streaming or <2 output tokens -> null tok/s (prevents Infinity/spikes)
+            // Sub-50ms (including sub-1ms) streaming, <2 output tokens, or pre-TTFT buffered burst -> null tok/s
             let tokPerSec: number | null = null;
             if (
                 norm.streamingSeconds !== null
                 && Number.isFinite(norm.streamingSeconds)
                 && norm.streamingSeconds >= MIN_VALID_STREAMING_SECONDS
                 && norm.outputTokens >= MIN_VALID_OUTPUT_TOKENS
+                && !isBufferedTtftDecodeSample(norm.outputTokens, norm.streamingSeconds, norm.ttftSeconds)
             ) {
                 const speed = norm.outputTokens / norm.streamingSeconds;
                 if (Number.isFinite(speed) && speed > 0) {
