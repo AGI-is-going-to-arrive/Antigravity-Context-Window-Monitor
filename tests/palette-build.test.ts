@@ -212,7 +212,7 @@ function rendererFixture(repoRoot: string, text: string) {
     writeFileSync(join(repoRoot, 'package.json'), '{"version":"2.0.0"}');
     writeFileSync(join(entry, 'main.mjs'), '// fixture launcher\n');
     for (const name of ['webview-requests-tab', 'webview-sessions-data', 'webview-sessions-view',
-        'webview-context-history', 'webview-helpers', 'core/currency', 'i18n-core',
+        'webview-context-history', 'webview-helpers', 'core/currency', 'core/speed-sample', 'i18n-core',
         'core/palette-profile', 'core/palette-resolver']) {
         copyFileSync(join(__dirname, '../src', name + '.ts'), join(src, name + '.ts'));
     }

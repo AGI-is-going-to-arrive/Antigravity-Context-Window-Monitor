@@ -27,7 +27,7 @@ describe('Production static text packing', () => {
             mkdirSync(join(src, 'core'));
             writeFileSync(join(repoRoot, 'package.json'), '{"version":"2.0.0"}');
             for (const file of ['webview-requests-tab', 'webview-sessions-data', 'webview-sessions-view',
-                'webview-context-history', 'webview-helpers', 'core/currency', 'i18n-core']) {
+                'webview-context-history', 'webview-helpers', 'core/currency', 'core/speed-sample', 'i18n-core']) {
                 copyFileSync(join(__dirname, '../src', file + '.ts'), join(src, file + '.ts'));
             }
             const ui = [
