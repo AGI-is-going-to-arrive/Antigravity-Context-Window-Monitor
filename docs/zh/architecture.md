@@ -123,11 +123,17 @@ App 和 IDE 采用了 [#99](https://github.com/AGI-is-going-to-arrive/Antigravit
 
 ### 哪些情况仍会写盘
 
-[v2 存储转换](../../src/core/v2-state-projection.ts)将控制文件和历史分开。大型工作区快照和配额账本各自保存为分片，更新时间戳或预测时可以复用原有内容。[存储模块](../../src/core/sharded-json-store.ts)写入变化的分片并提交配套元数据。`manifest.prev.json` 和 `v1-rollback.json.gz` 可辅助故障恢复，不能替代完整备份。首次迁移可能产生较多写入。
+[v2 存储转换](../../src/core/v2-state-projection.ts)将控制文件和历史分开。所有工作区合计的控制数据序列化后超过 128 KiB 时，监控器会逐个检查工作区，将较大的快照集合移到按内容哈希命名的分片中。若新增引用的开销抵消了节省的空间，小快照仍留在原处。接近 1,500,000 字节的硬上限时，优先缩小控制文件。首次保存可能生成更多文件，后续更新配额时可复用未变的分片，避免重复将快照写入状态文件和多份清单。
+
+[存储模块](../../src/core/sharded-json-store.ts)写入变化的分片并提交配套元数据。`manifest.prev.json` 和 `v1-rollback.json.gz` 可辅助故障恢复，不能替代完整备份。首次迁移可能产生较多写入。
+
+每周配额历史及其辅助副本共用[监控数据的保存定时器](../../src/durable-state.ts)。默认情况下，单次监控数据更新等待 3 秒，单次设置变更等待 150 毫秒。任一定时器到期都可以触发整批保存。若 `quotaRunwayState.weeklyBuckets` 和 `quotaRunwayWeeklyBuckets` 同时存在，仍会将两份都写入磁盘，便于并发写入时合并各自的观测记录。
 
 重复的相同读数无需重新保存。账号快照仅时间戳变化且在 30 分钟窗口内时，可并入后续保存。新调用、配额或账号变化仍可能触发提交。这减少了 [#94](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/94) 报告的空闲重写。
 
 [配额协调器](../../src/core/quota-cap-runtime.ts)在复制历史数据准备保存前，会先检查估算器的状态是否变化。空闲轮询时可以跳过重复复制。定期心跳或正常退出时仍可能保存最近的观测时间。
+
+另外，[App Sidecar](../../src/core/runtime-instance.ts) 启动时立即写入 `runtime-instance.json`，随后每 60 秒更新一次。[安装器](../../src/cli/install-app-plugin-entry.ts)通过本机回环地址检查健康状态，并核对实例标识、进程号、版本和构建标识。单凭心跳时间无法确认 Sidecar 工作正常。
 
 针对 [#95](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/95)，[SQLite 读取模块](../../src/core/sqlite-readonly.ts)对满足条件的活动数据库及已有的预写日志（`-wal`）、共享内存（`-shm`）直接只读查询，避免反复复制活动数据库和预写日志。没有 WAL 的稳定数据库仍可能使用短期私有快照。数据库较多时，启动后可能需要多轮扫描，后续可复用未变文件的读取结果。macOS 上，同一磁盘卷内符合条件的大型独立数据库会优先尝试写时复制克隆。无法使用克隆时，私有快照仍可能需要完整复制。来源不安全、正忙、运行时不支持或超出预算时，可能只能看到部分数据或上次的读数。请保留 SQLite 配套文件，稍后重试。
 

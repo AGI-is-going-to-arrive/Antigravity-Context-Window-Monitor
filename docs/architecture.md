@@ -123,11 +123,17 @@ Newly written quota and usage records mask the full account identity even if its
 
 ### What can write to disk
 
-The [v2 projection](../src/core/v2-state-projection.ts) stores history separately from the control file. Large workspace snapshots and quota ledgers use their own shards, so updating a timestamp or forecast can reuse their contents. The [store](../src/core/sharded-json-store.ts) writes changed shards and publishes metadata for a consistent generation. `manifest.prev.json` and `v1-rollback.json.gz`, when present, aid recovery but cannot replace a full backup. The initial migration may write substantial data.
+The [v2 projection](../src/core/v2-state-projection.ts) stores history separately from the control file. When the serialized control data across all workspaces exceeds 128 KiB, the monitor checks each workspace’s snapshots. It moves larger sets into shards named by their content hash and keeps small sets inline when the added references would outweigh the savings. Near the 1,500,000-byte control limit it gives priority to keeping the control file small. The first save can create more files, but a later quota update can reuse unchanged shards without copying the snapshots into the state file and manifests.
+
+The [store](../src/core/sharded-json-store.ts) writes changed shards and publishes metadata for a consistent generation. `manifest.prev.json` and `v1-rollback.json.gz`, when present, aid recovery but cannot replace a full backup. The initial migration may write substantial data.
+
+The weekly quota history and its auxiliary copy use the same [telemetry timer](../src/durable-state.ts). By default, an isolated telemetry update waits three seconds and a settings change waits 150 ms. Either timer can flush the whole batch. Both `quotaRunwayState.weeklyBuckets` and `quotaRunwayWeeklyBuckets` stay on disk when present so concurrent writers can reconcile their observations.
 
 Repeated identical readings do not require a new save. When only an account snapshot timestamp changes within the 30-minute window, the update can wait for a later save. New calls, changed quota and account changes can still trigger commits. This addresses the repeated idle rewrites reported in [#94](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/94).
 
 The [quota coordinator](../src/core/quota-cap-runtime.ts) checks whether the estimator has changed before copying its history for a save. It can skip that work on idle polls. A periodic heartbeat or a clean shutdown can still save the latest observation times.
+
+Separately, the [App Sidecar](../src/core/runtime-instance.ts) writes `runtime-instance.json` at startup and refreshes it every 60 seconds. The [installer](../src/cli/install-app-plugin-entry.ts) checks health over loopback and matches the instance identity, PID, version and build ID. The heartbeat timestamp alone cannot confirm that the Sidecar is healthy.
 
 For [#95](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/issues/95), the [SQLite reader](../src/core/sqlite-readonly.ts) opens eligible live databases read-only with their existing write-ahead log (`-wal`) and shared memory (`-shm`). It avoids repeated copies of the active database and log. For a database without a WAL, the reader may use a private, short-lived snapshot. A large collection can take several scans to warm up. Later scans reuse results for unchanged files. On macOS the reader first tries a copy-on-write clone for eligible large standalone databases on the same volume. Without clone support a private snapshot may still require a full copy. Unsafe, busy, unsupported or over-budget sources can yield incomplete or older readings. Leave SQLite side files intact and retry later.
 

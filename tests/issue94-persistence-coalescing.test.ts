@@ -11,7 +11,7 @@ import { DurableState } from '../src/durable-state';
 import { GMTracker } from '../src/gm-tracker';
 import type { FullUserStatus, ModelConfig } from '../src/models';
 import { MonitorStore } from '../src/monitor-store';
-import type { SerializedQuotaRunwayState } from '../src/quota-runway';
+import { QuotaRunwayTracker, type SerializedQuotaRunwayState } from '../src/quota-runway';
 import { cachedQuotaConfigs, QuotaTracker } from '../src/quota-tracker';
 import type { ContextUsage, TrajectorySummary } from '../src/tracker';
 import type { AccountSnapshot } from '../src/webview-account-popover';
@@ -242,6 +242,38 @@ it('migrates oversized v1 snapshots intact after an interrupted publish and refu
     fs.writeFileSync(first, backup);
     expect((await writer.flush()).committed).toBe(true);
     expect(open().globalBucket().get('languagePreference', '')).toBe('en');
+});
+
+it.each(['telemetry', 'setting', 'flush'])('keeps the weekly mirror on the telemetry timer until %s', async trigger => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime'] });
+    const writer = new DurableState(file);
+    writers.push(writer);
+    const tracker = new QuotaRunwayTracker();
+    tracker.recordWeeklyObservation({ pool: 'premium', window: '7d', remainingFraction: 0.8, timestampMs: BASE_TIME_MS });
+    const snap = tracker.serialize();
+    expect(Object.keys(snap.weeklyBuckets!)).toHaveLength(1);
+    const pending = [
+        writer.updateGlobalWithReceipt('quotaRunwayState', snap),
+        writer.updateGlobalWithReceipt('quotaRunwayWeeklyBuckets', snap.weeklyBuckets),
+    ];
+    vi.advanceTimersByTime(500);
+    // Neither part of the weekly update should trigger the 150 ms settings timer.
+    expect(vi.getTimerCount()).toBe(1);
+    if (trigger === 'flush') {
+        pending.push(writer.flush());
+    } else {
+        if (trigger === 'setting') { pending.push(writer.updateGlobalWithReceipt('cachedPlanName', 'Updated')); }
+        vi.advanceTimersByTime(trigger === 'setting' ? 149 : 2_499);
+        expect(vi.getTimerCount()).toBe(1);
+        vi.advanceTimersByTime(1);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+    for (const result of await Promise.all(pending)) { expect(result.committed).toBe(true); }
+    expect(loadGeneration(root)?.receipt.generation).toBe(1);
+    const saved = open().globalBucket();
+    expect(saved.get('quotaRunwayWeeklyBuckets', null)).toEqual(snap.weeklyBuckets);
+    if (trigger === 'setting') { expect(saved.get('cachedPlanName', null)).toBe('Updated'); }
 });
 
 it('commits quota, credit, plan, activity and membership changes inside the idle window', async () => {

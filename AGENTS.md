@@ -20,7 +20,7 @@
 
 If App and IDE share data, coordinate compatible upgrades before resuming use. To roll back, stop monitor writes and save the newer data separately. Restore the previous packages and their matching backup together. The restored view excludes later changes.
 
-- **App 2.0.6** — once the `v2.0.6` tag and release assets are available, use the [pinned bootstrap](#bootstrap) or run `node scripts/install-app-plugin.mjs --from-github --version 2.0.6` from trusted matching source. Unpinned `--upgrade` and `--from-github` select a published GitHub Release. Never substitute these for a requested local build.
+- **App 2.0.7** — once the `v2.0.7` tag and release assets are available, use the [pinned bootstrap](#bootstrap) or run `node scripts/install-app-plugin.mjs --from-github --version 2.0.7` from trusted matching source. Unpinned `--upgrade` and `--from-github` select a published GitHub Release. Never substitute these for a requested local build.
 - **Local v2 build** — use the [build and install commands](#local). If the local artifact is absent or invalid, stop. The App installs into `~/.gemini/config/plugins/antigravity-context-monitor`.
 - **IDE only when requested** — use the [VSIX steps](#ide). Keep optional overlays, launchers and CLI settings unchanged unless requested.
 
@@ -50,7 +50,7 @@ Run `node scripts/install-app-plugin.mjs --status --json` before and after from 
 
 App 和 IDE 共用数据时，先协调两端升级到兼容版本，再恢复使用。若需回退，先停止监控器写入，另存新版数据，再一起恢复旧安装包和配套备份。恢复后将看不到备份时点之后的变更。
 
-- **App 2.0.6** 待 `v2.0.6` 标签和发布资产齐备后，可用[一行安装](#bootstrap)，或在同版可信源码目录运行 `node scripts/install-app-plugin.mjs --from-github --version 2.0.6`。未锁定版本的 `--upgrade` 和 `--from-github` 跟随 GitHub Release，不能代替指定的本地构建。
+- **App 2.0.7** 待 `v2.0.7` 标签和发布资产齐备后，可用[一行安装](#bootstrap)，或在同版可信源码目录运行 `node scripts/install-app-plugin.mjs --from-github --version 2.0.7`。未锁定版本的 `--upgrade` 和 `--from-github` 跟随 GitHub Release，不能代替指定的本地构建。
 - **本地 v2 构建** 按[本地安装](#local)执行，缺失或无效即停止。App 安装目录为 `~/.gemini/config/plugins/antigravity-context-monitor`。
 - **IDE** 按用户要求执行 [VSIX 安装](#ide)。未经要求不要启用悬浮层、创建启动器或配置 CLI。
 
@@ -64,14 +64,14 @@ App 和 IDE 共用数据时，先协调两端升级到兼容版本，再恢复�
 
 <a id="bootstrap"></a>
 
-## One command for App 2.0.6 · App 一行安装 2.0.6
+## One command for App 2.0.7 · App 一行安装 2.0.7
 
-**Use only after the v2.0.6 tag and release assets are published.** This [GitHub API](https://docs.github.com/en/rest/repos/contents#get-repository-content) bootstrap checks the installer digest, executes it from a temporary directory, then prints status. Run with Node in a trusted directory after [backing up](docs/architecture.md#backup). Never fall back to a different branch on failure.
+**Use only after the v2.0.7 tag and release assets are published.** This [GitHub API](https://docs.github.com/en/rest/repos/contents#get-repository-content) bootstrap checks the installer digest, executes it from a temporary directory, then prints status. Run with Node in a trusted directory after [backing up](docs/architecture.md#backup). Never fall back to a different branch on failure.
 
-**仅在 v2.0.6 标签和发布资产齐备后使用。** 先[备份](docs/zh/architecture.md#backup)，再在可信目录运行。下方命令适用于 Windows、macOS 和 Ubuntu，通过 GitHub API 获取固定标签的安装器，核对摘要后在临时目录执行并输出状态。失败时不要改用其他分支。
+**仅在 v2.0.7 标签和发布资产齐备后使用。** 先[备份](docs/zh/architecture.md#backup)，再在可信目录运行。下方命令适用于 Windows、macOS 和 Ubuntu，通过 GitHub API 获取固定标签的安装器，核对摘要后在临时目录执行并输出状态。失败时不要改用其他分支。
 
 ```sh
-node -e "const fs=require('node:fs'),p=require('node:path'),run=require('node:child_process').execFileSync;fetch('https://api.github.com/repos/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/contents/scripts/install-app-plugin.mjs?ref=v2.0.6',{headers:{Accept:'application/vnd.github.raw+json'},redirect:'error',signal:AbortSignal.timeout(30000)}).then(async r=>{if(r.ok===false)throw Error('GitHub HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());if(require('node:crypto').createHash('sha256').update(b).digest('hex')==='5495180cee34f744e787a075955ebb43e51f6429958ad89a54d5cab20c5bd179'){const d=fs.mkdtempSync(p.join(require('node:os').tmpdir(),'acm-')),f=p.join(d,'install.mjs');try{fs.writeFileSync(f,b,{flag:'wx',mode:0o600});for(const args of [['--status','--json'],['--from-github','--version','2.0.6'],['--status','--json']])run(process.execPath,[f,...args],{stdio:'inherit'})}finally{fs.rmSync(d,{recursive:true,force:true})}}else throw Error('Installer checksum mismatch')}).catch(e=>{console.error(e.message);process.exitCode=1})"
+node -e "const fs=require('node:fs'),p=require('node:path'),run=require('node:child_process').execFileSync;fetch('https://api.github.com/repos/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/contents/scripts/install-app-plugin.mjs?ref=v2.0.7',{headers:{Accept:'application/vnd.github.raw+json'},redirect:'error',signal:AbortSignal.timeout(30000)}).then(async r=>{if(r.ok===false)throw Error('GitHub HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());if(require('node:crypto').createHash('sha256').update(b).digest('hex')==='e4ede52dcb9a1771cc4f1c40552a8c7779d640c6a20058b55c17ebd8ca1a2c34'){const d=fs.mkdtempSync(p.join(require('node:os').tmpdir(),'acm-')),f=p.join(d,'install.mjs');try{fs.writeFileSync(f,b,{flag:'wx',mode:0o600});for(const args of [['--status','--json'],['--from-github','--version','2.0.7'],['--status','--json']])run(process.execPath,[f,...args],{stdio:'inherit'})}finally{fs.rmSync(d,{recursive:true,force:true})}}else throw Error('Installer checksum mismatch')}).catch(e=>{console.error(e.message);process.exitCode=1})"
 ```
 
 <a id="local"></a>
@@ -100,7 +100,7 @@ For a local build, use `npm ci`, `npm run package` and `node scripts/package-app
 本地构建在同一代码目录依次执行 `npm ci`、`npm run package`、`node scripts/package-app-plugin.mjs --require-all` 并核对 `dist/SHA256SUMS.txt`。已发布的 VSIX 从同版 Release 获取清单，按文件名逐一核对 SHA-256。校验不符即停止。切换到已校验的包所在目录执行下方命令。
 
 ```sh
-antigravity-ide --install-extension antigravity-context-monitor-2.0.6.vsix --force
+antigravity-ide --install-extension antigravity-context-monitor-2.0.7.vsix --force
 ```
 
 Save work and ask the user to run **Developer: Reload Window**. Open **Show Context Window Details** with `Cmd+Alt+M` on macOS or `Ctrl+Alt+M` on Windows/Linux. Verify the version under **ⓘ About**.

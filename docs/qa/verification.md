@@ -1,4 +1,4 @@
-# Verifying 2.0.6 · 2.0.6 构建验证
+# Verifying 2.0.7 · 2.0.7 构建验证
 
 [Installation](../../AGENTS.md#english) · [安装](../../AGENTS.md#中文) · [Backup](../architecture.md#backup) · [备份](../zh/architecture.md#backup)
 
@@ -42,9 +42,9 @@ Where the official CLI is installed, run `agy plugin validate --strict --json di
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
 
-Only after release approval, use the four assets named in the [2.0.6 notes](../releases/2.0.6.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+Only after release approval, use the four assets named in the [2.0.7 notes](../releases/2.0.7.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
 
-仅在发布获批后，才可向 GitHub 发布 [2.0.6 说明](../releases/2.0.6.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
+仅在发布获批后，才可向 GitHub 发布 [2.0.7 说明](../releases/2.0.7.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
 ## Browser checks and runtime evidence · 浏览器检查与运行证据
 
@@ -97,6 +97,17 @@ For `--scope matrix`, share one fresh run ID and byte-identical source inputs ac
 Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The report checker rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
+
+## 2.0.7 storage and Sidecar checks · 2.0.7 存储和 Sidecar 验证
+
+Use disposable profiles and the same synthetic history in both versions. Measure the first save separately from subsequent quota updates. Record file counts and bytes written, including the measurement method. / 两个版本使用独立临时配置和相同的模拟历史。分开测量首次保存和后续配额更新，记录文件数量、写入字节数和测量方法。
+
+| Area / 范围 | What to verify / 核对项目 |
+| --- | --- |
+| [Workspace snapshots](../../tests/issue108-workspace-snapshots.test.ts) / 工作区快照 | Try both sides of 128 KiB, the hard limit, many small workspaces and identical copies. Update quota alone, then change one workspace. Check shard reuse, the control file size and every workspace after reopening. Verify that a missing or damaged shard fails verification. / 测试 128 KiB 阈值两侧、硬上限、大量小工作区和相同副本。先只更新配额，再更改一个工作区。检查分片复用、控制文件大小和重开后各工作区的数据。确认分片缺失或损坏时核验失败。 |
+| [Save timers](../../tests/issue94-persistence-coalescing.test.ts) / 保存定时器 | With default timers, queue both weekly fields. Check that a lone batch waits three seconds. Repeat with a settings change and with an explicit flush. Check the 150 ms settings delay, receipts, generation count and saved values. / 默认计时下同时更新两个每周字段，确认单独一批等待 3 秒。再分别尝试更改设置和主动保存，核对设置的 150 毫秒延迟、提交回执、代次数和保存值。 |
+| Concurrent saves / 并发保存 | Let two writers add observations for different hours to the same weekly series. Reopen and compare the hourly samples, including the auxiliary history. Keep real profiles out of mixed-version tests. / 两个写入端向同一每周序列分别增加不同时段的观测记录。重新打开后对照各小时样本和辅助历史。混合版本测试仅用模拟数据。 |
+| [Sidecar](../../tests/app-sidecar-runtime.test.ts) | Check immediate publication, no heartbeat rewrite at 59,999 ms and a refresh at 60,000 ms under a fake clock. Replace the instance and verify that the old timer cannot overwrite it. Check a live Sidecar with `--status --json` before and after one interval. / 用模拟时钟确认启动即写入，59,999 毫秒时未重写，60,000 毫秒时刷新。切换实例后旧定时器不得覆盖新记录。对运行中的 Sidecar 在一个周期前后分别执行 `--status --json`。 |
 
 ## 2.0.6 panel and speed checks · 2.0.6 面板与速度验证
 
@@ -223,9 +234,9 @@ Run `npm run test:ide -- --legacy-error` separately with the same VSIX and check
 
 ## Native hosts · 原生宿主
 
-Use the same verified 2.0.6 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
+Use the same verified 2.0.7 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
 
-在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.6 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
+在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.7 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
 
 | Surface / 入口 | What to verify / 核对项目 |
 | --- | --- |

@@ -4048,7 +4048,9 @@ function setCoreValue(
             wsSeeded.set(key, nextVersion);
         }
     }
-    return scheduleCoreSave(s, globalTelemetry.includes(key) || key === 'monitorSnapshotState');
+    // Queue the weekly mirror with quotaRunwayState, without adding it to
+    // globalTelemetry, which also controls legacy Memento imports.
+    return scheduleCoreSave(s, globalTelemetry.includes(key) || key === 'quotaRunwayWeeklyBuckets' || key === 'monitorSnapshotState');
 }
 
 function createCoreBucket(s: DurableCore, kind: 'global' | 'workspace', workspaceKey?: string, fallback?: StateBucket): StateBucket {

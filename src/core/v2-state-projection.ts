@@ -1208,12 +1208,14 @@ const workspaceSnapshotsKey = (id: string) => logical(`workspace-snapshots/${id}
 // The per-workspace snapshot cap does not bound the sum across workspaces.
 // Keep small controls unchanged. Large controls can include both a legacy
 // workspace and its bound copy, so store identical maps only once.
-function partitionSnapshots(buckets: ProjectionRecord, shards: ProjectionRecord): ProjectionRecord {
+function partitionSnapshots(buckets: ProjectionRecord, shards: ProjectionRecord, overhead: number): ProjectionRecord {
     const refs: ProjectionRecord = {};
     for (const [workspace, bucket] of Object.entries(buckets)) {
         const monitor = record(bucket).monitorSnapshotState;
-        if (!object(monitor) || !object(monitor.snapshots) || !Object.keys(monitor.snapshots).length) { continue; }
-        const id = sha256Hex(JSON.stringify(monitor.snapshots));
+        if (!object(monitor) || !object(monitor.snapshots)) { continue; }
+        const snapshots = JSON.stringify(monitor.snapshots);
+        if (Buffer.byteLength(snapshots) <= Buffer.byteLength(JSON.stringify(workspace)) + overhead) { continue; }
+        const id = sha256Hex(snapshots);
         shards[workspaceSnapshotsKey(id)] = monitor.snapshots;
         refs[workspace] = id;
         monitor.snapshots = {};
@@ -1542,10 +1544,15 @@ export function projectV1State(
         projectionDigest: sha256Hex(canonical(rollback)),
     };
 
-    // Leave room for the generation and writer fence added at publication.
-    if (Buffer.byteLength(JSON.stringify(control)) > CONTROL_BYTE_LIMIT - 128) {
-        const legacy = partitionSnapshots(record(control.workspaces), shards);
-        const bound = partitionSnapshots(v2WorkspacesControl, shards);
+    // Quota-only saves copy inline maps into the control and three manifests.
+    const controlBytes = Buffer.byteLength(JSON.stringify(control));
+    if (controlBytes > 128 * 1024) {
+        // Allow for manifest paths and digests on routine saves. Near the hard
+        // limit (including the writer fence), count only the control reference:
+        // a quoted 64-byte hash, colon, comma and the empty snapshot object.
+        const overhead = controlBytes > CONTROL_BYTE_LIMIT - 128 ? 70 : 512;
+        const legacy = partitionSnapshots(record(control.workspaces), shards, overhead);
+        const bound = partitionSnapshots(v2WorkspacesControl, shards, overhead);
         if (Object.keys(legacy).length || Object.keys(bound).length) {
             record(global.v2StorageMeta).snapshotRefs = { legacy, bound };
         }

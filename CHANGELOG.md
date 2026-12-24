@@ -2,6 +2,26 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.7]
+
+[English](docs/releases/2.0.7.md#english) · [中文](docs/releases/2.0.7.md#中文) · [#108](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/108)
+
+- **App and IDE** start reusing unchanged workspace snapshots at a smaller control file size. The first save can create more files, reducing repeated writes on later quota updates.
+- **Weekly quota** saves alongside other telemetry. Both copies of the weekly history remain available. Settings keep their short save delay.
+- **App** publishes the Sidecar instance record immediately and refreshes it every 60 seconds. Status checks still probe the running instance.
+
+Thanks to [@zgat](https://github.com/zgat) for the measurements, changes and regression tests.
+
+<a id="207-中文"></a>
+
+### 中文
+
+- **App 和 IDE** 在控制文件较小时就开始复用未变的工作区快照。首次保存可能创建更多文件，后续更新配额时可减少重复写入。
+- **每周配额**随其他监控数据一起保存。两份每周历史记录均保留。设置仍按原来的短延迟保存。
+- **App** 启动 Sidecar 时立即写入实例记录，随后每 60 秒更新一次。状态检查仍会直接探测运行中的实例。
+
+感谢 [@zgat](https://github.com/zgat) 提供测量数据、改进方案和回归测试。
+
 ## [2.0.6]
 
 [English](docs/releases/2.0.6.md#english) · [中文](docs/releases/2.0.6.md#中文) · [#105](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/105) · [#106](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/106) · [#107](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/107)

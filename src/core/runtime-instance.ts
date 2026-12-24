@@ -287,7 +287,7 @@ function writeInstanceAtomically(target: string, payload: RuntimeInstance): void
 }
 
 /**
- * Atomically publish `runtime-instance.json` and refresh `heartbeatAtMs` every 10s
+ * Atomically publish `runtime-instance.json` and refresh `heartbeatAtMs` once a minute
  * via atomic tmp+rename (eliminating fixed-width timestamp corruption and open-fd locks).
  * Never overwrites `runtime-instance.json` if a newer `instanceId` has superseded this instance.
  */
@@ -298,6 +298,7 @@ export function publishRuntimeInstance(dir: string, record: RuntimeInstance): ()
     writeInstanceAtomically(target, { ...identity, heartbeatAtMs });
 
     let stopped = false;
+    // Status probes validate the live instance over loopback, not the age of this timestamp.
     const timer = setInterval(() => {
         if (stopped) { return; }
         try {
@@ -309,7 +310,7 @@ export function publishRuntimeInstance(dir: string, record: RuntimeInstance): ()
         } catch {
             // CLI --status independently verifies PID & socket ownership
         }
-    }, 10_000);
+    }, 60_000);
     timer.unref?.();
 
     return () => {
