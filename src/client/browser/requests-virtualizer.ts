@@ -78,6 +78,8 @@ export interface RequestsVirtualizerHandle {
     dispose(): void;
 }
 
+const RELATIVE_RANGE_REFRESH_MS = 60_000;
+
 const picker = {
     reqTimeRange: 'timeRange', reqWorkspaceFilter: 'workspaceFilter', reqSessionFilter: 'sessionFilter',
     reqModelFilter: 'modelFilter', reqSourceFilter: 'sourceFilter', reqSortSelect: 'sortCol',
@@ -142,6 +144,8 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
     let chartWidth = chart?.clientWidth || width;
     let mounted = 0;
     let start = -1;
+    let end = -1;
+    let lastRovedIdx = -1;
     let feedbackSeq = 0;
     let parentBucket: RequestFilterState['bucket'];
     let generation = 0;
@@ -182,14 +186,27 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
 
     function renderRows(force = true): void {
         if (!body) { return; }
-        const slice = computeVirtualRowsSlice(filtered.length, scrollTop, requestRowHeight(width));
-        if (!force && start === slice.startIdx) { return; }
+        const h = requestRowHeight(width);
+        const slice = computeVirtualRowsSlice(filtered.length, scrollTop, h);
+        if (!force && start >= 0 && end >= start) {
+            if (start === slice.startIdx && end === slice.endIdx) { return; }
+            // Keep the mounted 36-row window intact while the viewport stays buffered inside it,
+            // avoiding tbody.innerHTML rebuilds on every single 50px scroll step.
+            const visibleFirst = Math.floor(Math.max(0, scrollTop) / h);
+            const visibleRows = Math.max(1, Math.ceil((scroller?.clientHeight || 600) / h));
+            const visibleLast = visibleFirst + visibleRows;
+            const topCovered = start === 0 || visibleFirst >= start + 2;
+            const bottomCovered = end >= filtered.length || visibleLast <= end - 4;
+            if (topCovered && bottomCovered) { return; }
+        }
         start = slice.startIdx;
+        end = slice.endIdx;
+        lastRovedIdx = -1;
         const virtual = renderRequestsVirtualRowsHtml(filtered, view());
         // An unchanged poll must not destroy an active keyboard or text selection.
         if (!doc) { body.innerHTML = virtual.tbodyHtml; }
         else { patch('reqListBody', virtual.tbodyHtml); }
-        mounted = body.querySelectorAll?.('tr').length ?? virtual.totalDomRows;
+        mounted = body.children?.length ?? virtual.totalDomRows;
         const readout = $('#reqCountReadout');
         if (readout) {
             readout.setAttribute('data-mounted-rows', String(virtual.mountedDataRows));
@@ -703,7 +720,11 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
         scrollTop = scroller?.scrollTop || 0;
         renderRows(false);
         if (doc && body && !body.contains(doc.activeElement)) {
-            rove(rowButton(Math.ceil(scrollTop / requestRowHeight(width))));
+            const nextIdx = Math.ceil(scrollTop / requestRowHeight(width));
+            if (nextIdx !== lastRovedIdx) {
+                lastRovedIdx = nextIdx;
+                rove(rowButton(nextIdx));
+            }
         }
     };
     const onStart = () => { composing = true; };
@@ -729,6 +750,18 @@ export function mountRequestsVirtualizer(options: RequestsVirtualizerControllerO
     listen(root, 'click', onClick);
     listen(root, 'keydown', onKey);
     listen(root, 'focusin', onFocus);
+    // Relative ranges end at "now". Unchanged polls are skipped upstream, so slide the window on a clock.
+    if (doc) {
+        const clock = setInterval(() => {
+            const range = filter.timeRange ?? 'all';
+            if (disposed || composing || range === 'all' || range === 'custom' || filter.nowMs !== undefined) { return; }
+            const saved = anchor();
+            recompute();
+            restore(saved);
+            render(true);
+        }, RELATIVE_RANGE_REFRESH_MS);
+        cleanups.push(() => clearInterval(clock));
+    }
     listen(root, 'change', onChange);
     listen(scroller, 'scroll', onScroll);
     listen(search, 'input', onInput);

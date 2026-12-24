@@ -1541,47 +1541,102 @@ export function createSidecarRuntimeProvider(
         return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
-    function redactTextForPrivacy(raw: string): string {
-        if (!raw) { return raw; }
-        let out = raw;
-        const rep = (needle: string, r: string, flags = 'g') => { if (needle) { out = out.replace(new RegExp(escapeRegExp(needle), flags), () => r); } };
+    const GENERIC_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+    let activeTextRedactor: ((raw: string) => string) | null = null;
+    let activeGmCallRedactionCache: WeakMap<GMCallEntry, GMCallEntry> | null = null;
+    let activeGmConvRedactionCache: WeakMap<GMConversationData, GMConversationData> | null = null;
+
+    function buildCombinedRegex(needles: readonly string[], flags: string): RegExp | null {
+        if (needles.length === 0) { return null; }
+        return new RegExp(needles.map(escapeRegExp).join('|'), flags);
+    }
+
+    function compileTextRedactor(): (raw: string) => string {
         const emails = new Set<string>(Object.keys(billingDaysMap).filter(Boolean));
         const names = new Map<string, string>();
         const addAcc = (e?: string, n?: string) => { if (e) { emails.add(e); if (n) { names.set(n, getRedactedAccountLabel(e)); } } };
         addAcc(cachedUserInfo?.email, cachedUserInfo?.name);
         if (currentAccountEmail) { emails.add(currentAccountEmail); }
         for (const s of accountSnapshots.values()) { addAcc(s.email, s.name); }
-        for (const e of [...emails].sort((a, b) => b.length - a.length)) {
-            rep(e, '****@redacted', 'gi');
-        }
-        out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '****@redacted');
+
+        const emailsRe = buildCombinedRegex([...emails].sort((a, b) => b.length - a.length), 'gi');
+        const domains = new Set<string>();
         for (const e of emails) {
             const at = e.indexOf('@');
-            if (at > 0 && e.slice(at + 1).trim().length >= 4) { rep(e.slice(at + 1).trim(), 'redacted', 'gi'); }
+            if (at > 0) {
+                const domain = e.slice(at + 1).trim();
+                if (domain.length >= 4) { domains.add(domain); }
+            }
         }
-        for (const [n, r] of names) { if (n.trim().length >= 2) { rep(n, r); } }
+        const domainsRe = buildCombinedRegex([...domains].sort((a, b) => b.length - a.length), 'gi');
+
+        const nameRules: Array<[RegExp, string]> = [];
+        for (const [n, r] of names) {
+            if (n.trim().length >= 2) { nameRules.push([new RegExp(escapeRegExp(n), 'g'), r]); }
+        }
+
         const sf = durableState.getFilePath();
-        if (sf) {
-            rep(sf, '[Redacted State Path]');
-            const sd = path.dirname(sf);
-            if (sd.length > 4) { rep(sd, '[Redacted State Dir]'); }
-        }
+        const stateFileRe = sf ? new RegExp(escapeRegExp(sf), 'g') : null;
+        const sd = sf ? path.dirname(sf) : '';
+        const stateDirRe = sf && sd.length > 4 ? new RegExp(escapeRegExp(sd), 'g') : null;
+
         const wsSet = new Set<string>();
         const addWs = (u?: string) => addSensitivePathVariants(wsSet, u);
         for (const roots of workspacesByWindow.values()) { roots.forEach(addWs); }
         for (const tr of allTrajectories) { (tr.workspaceUris || []).forEach(addWs); addWs(tr.gitRootUri); }
-        for (const ws of [...wsSet].sort((a, b) => b.length - a.length)) {
-            if (ws.length >= 4) { rep(ws, '[Redacted Workspace]', 'gi'); }
-        }
+
+        const fullWsRe = buildCombinedRegex([...wsSet].filter(ws => ws.length >= 4).sort((a, b) => b.length - a.length), 'gi');
         // Mask full paths first. Replacing a folder name too early would
         // leave its parent path visible in other spellings of the same URI.
+        const baseSet = new Set<string>();
         for (const ws of wsSet) {
+            if (ws.startsWith('[')) { continue; }
             const base = path.win32.basename(ws.replace(/[\\/]+$/, ''));
-            if (base.length >= 4 && !ws.startsWith('[')) { rep(base, '[Redacted Workspace]'); }
+            if (base.length >= 4) { baseSet.add(base); }
         }
+        const baseWsRe = buildCombinedRegex([...baseSet].sort((a, b) => b.length - a.length), 'g');
+
         const home = deps.homedir();
-        if (home && home.length >= 4) { rep(home, '[Redacted Home]'); }
-        return out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '****@redacted');
+        const homeRe = home && home.length >= 4 ? new RegExp(escapeRegExp(home), 'g') : null;
+
+        const memo = new Map<string, string>();
+        return (raw: string): string => {
+            if (!raw) { return raw; }
+            const cached = memo.get(raw);
+            if (cached !== undefined) { return cached; }
+            let out = raw;
+            if (emailsRe) { out = out.replace(emailsRe, '****@redacted'); }
+            if (out.includes('@')) { out = out.replace(GENERIC_EMAIL_RE, '****@redacted'); }
+            if (domainsRe) { out = out.replace(domainsRe, 'redacted'); }
+            for (const [re, replacement] of nameRules) { out = out.replace(re, () => replacement); }
+            if (stateFileRe) { out = out.replace(stateFileRe, '[Redacted State Path]'); }
+            if (stateDirRe) { out = out.replace(stateDirRe, '[Redacted State Dir]'); }
+            if (fullWsRe) { out = out.replace(fullWsRe, '[Redacted Workspace]'); }
+            if (baseWsRe) { out = out.replace(baseWsRe, '[Redacted Workspace]'); }
+            if (homeRe) { out = out.replace(homeRe, '[Redacted Home]'); }
+            if (out.includes('@')) { out = out.replace(GENERIC_EMAIL_RE, '****@redacted'); }
+            if (raw.length <= 2048 && memo.size < 4096) { memo.set(raw, out); }
+            return out;
+        };
+    }
+
+    function withCompiledTextRedactor<T>(fn: () => T): T {
+        if (activeTextRedactor) { return fn(); }
+        activeTextRedactor = compileTextRedactor();
+        activeGmCallRedactionCache = new WeakMap();
+        activeGmConvRedactionCache = new WeakMap();
+        try {
+            return fn();
+        } finally {
+            activeTextRedactor = null;
+            activeGmCallRedactionCache = null;
+            activeGmConvRedactionCache = null;
+        }
+    }
+
+    function redactTextForPrivacy(raw: string): string {
+        if (!raw) { return raw; }
+        return activeTextRedactor ? activeTextRedactor(raw) : compileTextRedactor()(raw);
     }
 
     const appLocaleSources = getRuntimeLocaleSources({ hostLocale: options.hostLocale });
@@ -3651,11 +3706,11 @@ export function createSidecarRuntimeProvider(
         if (!params.privacyMasked) {
             return built;
         }
-        return maskQuotaCapOutput(built, {
+        return withCompiledTextRedactor(() => maskQuotaCapOutput(built, {
             accountHandle: isRealAcct ? getAccountHandle(fallbackAcct) : fallbackAcct,
             displayAccount: isRealAcct ? getRedactedAccountLabel(fallbackAcct) : undefined,
             redactFn: redactTextForPrivacy,
-        });
+        }));
     }
 
     function isAgyLaunchStale(
@@ -5481,10 +5536,12 @@ export function createSidecarRuntimeProvider(
     function redactGroups<T extends { name?: string; children?: Array<{ name?: string }> }>(arr?: readonly T[]) { return arr?.map(g => ({ ...g, name: redactTextForPrivacy(g.name || ''), children: (g.children || []).map(ch => ({ ...ch, name: redactTextForPrivacy(ch.name || '') })) })); }
 
     function redactGMCallForPrivacy(call: GMCallEntry): GMCallEntry {
+        const cached = activeGmCallRedactionCache?.get(call);
+        if (cached) { return cached; }
         const aiSnips = call.aiSnippetsByStep && typeof call.aiSnippetsByStep === 'object'
             ? Object.fromEntries(Object.entries(call.aiSnippetsByStep).map(([k, v]) => [k, redactTextForPrivacy(String(v ?? ''))]))
             : call.aiSnippetsByStep;
-        return {
+        const redacted: GMCallEntry = {
             ...call,
             ...(call.accountEmail ? { accountEmail: getAccountHandle(call.accountEmail) } : {}),
             ...(call.errorMessage ? { errorMessage: redactTextForPrivacy(call.errorMessage) } : {}),
@@ -5498,16 +5555,22 @@ export function createSidecarRuntimeProvider(
             ...(Array.isArray(call.systemContextItems) ? { systemContextItems: redactSysItems(call.systemContextItems) } : {}),
             ...(Array.isArray(call.tokenBreakdownGroups) ? { tokenBreakdownGroups: redactGroups(call.tokenBreakdownGroups) } : {}),
         };
+        activeGmCallRedactionCache?.set(call, redacted);
+        return redacted;
     }
 
     function redactGMConversationDataForPrivacy(conv: GMConversationData): GMConversationData {
-        return {
+        const cached = activeGmConvRedactionCache?.get(conv);
+        if (cached) { return cached; }
+        const redacted: GMConversationData = {
             ...conv,
             title: '', // Replaced once by the panel-scoped display projection.
             calls: (conv.calls || []).map(redactGMCallForPrivacy),
             checkpointSummaries: redactCheckpoints(conv.checkpointSummaries || [])!,
             ...(Array.isArray(conv.systemContextItems) ? { systemContextItems: redactSysItems(conv.systemContextItems) } : {}),
         };
+        activeGmConvRedactionCache?.set(conv, redacted);
+        return redacted;
     }
 
     function redactModelBreakdown<T extends { promptSectionTitles?: unknown[] }>(mb?: Record<string, T>): Record<string, T> {
@@ -5709,13 +5772,25 @@ export function createSidecarRuntimeProvider(
         displayScope: DisplayScope = { host: 'standalone' },
         requestHistory?: RequestHistory,
     ) {
+        const masked = typeof privacyMaskedOverride === 'boolean'
+            ? privacyMaskedOverride
+            : isPrivacyMaskedForWindow(extractExplicitWindowId(requestedWindowId));
+        const build = () => buildDocumentParamsForMask(viewMode, langOverride, masked, requestedWindowId, displayScope, requestHistory);
+        return masked ? withCompiledTextRedactor(build) : build();
+    }
+
+    function buildDocumentParamsForMask(
+        viewMode: SidecarViewMode,
+        langOverride: Language | undefined,
+        effectivePrivacyMasked: boolean,
+        requestedWindowId: string | undefined,
+        displayScope: DisplayScope,
+        requestHistory: RequestHistory | undefined,
+    ) {
         const lang = langOverride ?? getLanguage();
         const nowMs = deps.now();
         const explicitWinId = extractExplicitWindowId(requestedWindowId);
         const winId = explicitWinId ?? activeWindowId;
-        const effectivePrivacyMasked = typeof privacyMaskedOverride === 'boolean'
-            ? privacyMaskedOverride
-            : isPrivacyMaskedForWindow(explicitWinId);
         const active = winId === activeWindowId;
         const curWin = getOrCreateWindowSelectionState(winId);
         const resolution = active ? lastResolution : resolveWindowState(curWin).resolution;
@@ -5771,7 +5846,9 @@ export function createSidecarRuntimeProvider(
             : pickerOptions;
         const outContextBreakdown = effectivePrivacyMasked ? redactContextBreakdownForPrivacy(displayBreakdown) : displayBreakdown;
         const outGmSummary = effectivePrivacyMasked ? redactGMSummaryForPrivacy(uiGmSummary) : uiGmSummary;
-        const outGmFullSummary = effectivePrivacyMasked ? redactGMSummaryForPrivacy(uiGmFullSummary) : uiGmFullSummary;
+        const outGmFullSummary = effectivePrivacyMasked
+            ? (uiGmFullSummary === uiGmSummary ? outGmSummary : redactGMSummaryForPrivacy(uiGmFullSummary))
+            : uiGmFullSummary;
         const gmConversations = store?.getLiveGMConversations(uiGmFullSummary?.conversations) ?? {};
         const outGmConversations = effectivePrivacyMasked ? redactGMConversationsForPrivacy(gmConversations) : gmConversations;
         const rawActivitySummary = activityTracker.getSummary();
@@ -6022,6 +6099,7 @@ export function createSidecarRuntimeProvider(
         const winId = winKnown ? explicitWinId! : activeWindowId;
         const active = winId === activeWindowId && (!explicitWinId || winKnown);
         const effectiveMasked = masked || (Boolean(explicitWinId) && !winKnown && windowSelectionStates.size > 0);
+        if (effectiveMasked && !activeTextRedactor) { return withCompiledTextRedactor(() => buildContextReportText(lang, effectiveMasked, requestedWindowId)); }
         const curWin = getOrCreateWindowSelectionState(winId);
         const resolution = active
             ? lastResolution
@@ -6076,6 +6154,7 @@ export function createSidecarRuntimeProvider(
         const explicitWinId = extractExplicitWindowId(windowId);
         const winId = explicitWinId ?? activeWindowId;
         const masked = typeof privacyOverride === 'boolean' ? privacyOverride : isPrivacyMaskedForWindow(explicitWinId);
+        if (masked && !activeTextRedactor) { return withCompiledTextRedactor(() => buildHandoffV2ForCurrentSubject(lang, windowId, masked)); }
         const active = winId === activeWindowId;
         const curWin = getOrCreateWindowSelectionState(winId);
         const resolution = active ? lastResolution : resolveWindowState(curWin).resolution;
@@ -8368,21 +8447,24 @@ export function createSidecarRuntimeProvider(
                 };
                 const bundle = buildCalendarExportData(exportStore, calendarYear, calendarMonth, mergedOpts);
                 const rows = bundle.rows;
-                let content: string;
-                if (fmt === 'markdown') {
-                    const rawMd = rows.length === 0 ? '' : bundle.markdown;
-                    content = liveMasked && rawMd ? redactTextForPrivacy(rawMd) : rawMd;
-                } else if (fmt === 'csv') {
-                    content = liveMasked && bundle.csv ? redactTextForPrivacy(bundle.csv) : bundle.csv;
-                } else if (liveMasked && bundle.json) {
-                    try {
-                        content = JSON.stringify(scrubJsonValuesOnly(JSON.parse(bundle.json)), null, 2);
-                    } catch {
-                        content = redactTextForPrivacy(bundle.json);
+                const formatExportContent = () => {
+                    if (fmt === 'markdown') {
+                        const rawMd = rows.length === 0 ? '' : bundle.markdown;
+                        return liveMasked && rawMd ? redactTextForPrivacy(rawMd) : rawMd;
                     }
-                } else {
-                    content = bundle.json;
-                }
+                    if (fmt === 'csv') {
+                        return liveMasked && bundle.csv ? redactTextForPrivacy(bundle.csv) : bundle.csv;
+                    }
+                    if (liveMasked && bundle.json) {
+                        try {
+                            return JSON.stringify(scrubJsonValuesOnly(JSON.parse(bundle.json)), null, 2);
+                        } catch {
+                            return redactTextForPrivacy(bundle.json);
+                        }
+                    }
+                    return bundle.json;
+                };
+                const content = liveMasked ? withCompiledTextRedactor(formatExportContent) : formatExportContent();
                 return { ok: true, filename, content, mimeType, result: { filename, content, mimeType, rowCount: rows.length } };
             }
 
