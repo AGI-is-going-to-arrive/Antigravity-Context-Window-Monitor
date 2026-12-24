@@ -3065,7 +3065,7 @@ describe('[w1b-app-runtime-hardening]', () => {
                 try {
                     const runtimeDir = makeTempDir('acm-w2a-inst-');
                     vi.setSystemTime(1_700_000_000_000);
-                    // Start with 3-digit heartbeatAtMs (999) and advance 10s so heartbeat grows to 13 digits!
+                    // Exercise both the quiet period and a change in timestamp width.
                     const stop = publishRuntimeInstance(runtimeDir, {
                         instanceId: 'inst-w2a-1',
                         pid: process.pid,
@@ -3077,10 +3077,12 @@ describe('[w1b-app-runtime-hardening]', () => {
                     });
                     try {
                         expect(readRuntimeInstance(runtimeDir)?.heartbeatAtMs).toBe(999);
-                        vi.advanceTimersByTime(10_000);
+                        vi.advanceTimersByTime(59_999);
+                        expect(readRuntimeInstance(runtimeDir)?.heartbeatAtMs).toBe(999);
+                        vi.advanceTimersByTime(1);
                         const refreshed = readRuntimeInstance(runtimeDir);
                         expect(refreshed).not.toBeNull();
-                        expect(refreshed?.heartbeatAtMs).toBe(1_700_000_010_000);
+                        expect(refreshed?.heartbeatAtMs).toBe(1_700_000_060_000);
                         expect(refreshed?.instanceId).toBe('inst-w2a-1');
                     } finally {
                         stop();
