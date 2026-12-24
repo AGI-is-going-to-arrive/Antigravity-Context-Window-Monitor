@@ -1827,6 +1827,9 @@ export function createSidecarRuntimeProvider(
     // ── Live Telemetry State ─────────────────────────────────────────────────
     let cachedLsInfo: LSInfo | null = null;
     let currentUsage: ContextUsage | null = null;
+    // True only when currentUsage came from a live LS read on the current account/workspace,
+    // never when seeded from another window's restored disk store.
+    let currentUsageIsLive = false;
     // A workspace snapshot has no account identity. After a switch only reuse
     // objects recorded in this account, never mutate the historical store.
     let accountReadings: WeakSet<ContextUsage> | undefined;
@@ -2876,6 +2879,9 @@ export function createSidecarRuntimeProvider(
             if (currentUsage?.cascadeId === subjectId) { return currentUsage; }
             if (subjectId === lastResolution.cascadeId) { return null; }
         } else {
+            // Live active-window readings belong to the current backend/account; share them with
+            // secondary windows resolving the same conversation even when they own a workspace store.
+            if (currentUsageIsLive && currentUsage?.cascadeId === subjectId) { return currentUsage; }
             const state = windowSelectionStates.get(windowId);
             const reading = state && pairedPinReadings.get(state);
             if (reading && !reading.signal.aborted && reading.backend === cachedLsInfo && reading.usage.cascadeId === subjectId && pinsByWindow.get(windowId) === subjectId) {
@@ -4375,6 +4381,7 @@ export function createSidecarRuntimeProvider(
     function clearActiveConversationTelemetry(pendingCascadeId: string | null, nowMs: number): void {
         telemetryRefreshSeq++;
         currentUsage = null;
+        currentUsageIsLive = false;
         contextBreakdown = (pendingCascadeId || hostNewConversationPending)
             ? parseContextBreakdown({
                 generatorMetadata: [],
@@ -4414,6 +4421,7 @@ export function createSidecarRuntimeProvider(
         }
         clearActiveConversationTelemetry(null, deps.now());
         currentUsage = liveReading(monitors.get(activeWindowId)?.store.restore().currentUsage);
+        currentUsageIsLive = false;
     }
 
     function resolveWindowState(winState: WindowSelectionState) {
@@ -4871,6 +4879,7 @@ export function createSidecarRuntimeProvider(
             };
         }
         currentUsage = nextUsage;
+        currentUsageIsLive = true;
         cachedRawGmEntries = rawGmEntries;
         cachedRawSteps = rawSteps;
         if (!canReuseRawCache) { rawTelemetryReadAt = canLatchRawCache ? nowMs : null; }
@@ -7022,18 +7031,75 @@ export function createSidecarRuntimeProvider(
                 } else {
                     workspacesByWindow.set(winId, cleanUris);
                 }
+                let workspaceReset = false;
                 if (verifiedWorkspaceWindow) {
+                    const priorWindow = activeWindowId;
+                    const priorActiveState = windowSelectionStates.get(priorWindow);
+                    const priorHasExplicitFocus = focusReceiptByWindow.has(priorWindow)
+                        || priorActiveState?.observedHostFocus?.authority === 'cdp_passive';
+                    // Verified SDK panels without a host focus callback (such as the SIDEBAR /full view)
+                    // still register workspace roots. Claim activeWindowId from a retired window, the
+                    // unfocused boot placeholder, or an earlier unfocused SDK window so this panel owns
+                    // live telemetry, breakdown, and workspace persistence without stealing focused panes.
+                    const canClaimActive = winId !== activeWindowId && (
+                        retiredActiveWindow === priorWindow
+                        || (
+                            priorWindow === 'default'
+                            && !priorHasExplicitFocus
+                            && !monitors.has('default')
+                            && !workspacesByWindow.has('default')
+                        )
+                        || (
+                            priorWindow !== 'default'
+                            && !priorHasExplicitFocus
+                        )
+                    );
                     const prior = monitors.get(winId);
+                    if (canClaimActive) {
+                        const priorState = getOrCreateWindowSelectionState(winId);
+                        const hasExplicitWinSelection = Boolean(
+                            prior
+                            || pinsByWindow.has(winId)
+                            || priorState.lockToMainAgent
+                            || priorState.lockedRootId
+                            || priorState.inspectedMemberId
+                            || priorState.observedHostFocus,
+                        );
+                        const firstAlias = priorWindow === 'default' && !hasExplicitWinSelection && priorActiveState;
+                        const destination = firstAlias ? { ...priorActiveState, windowId: winId } : priorState;
+                        activeWindowId = winId;
+                        setWindowSelectionState(destination);
+                        if (firstAlias && pinnedConversationId && !pinsByWindow.has(winId)) {
+                            pinsByWindow.set(winId, pinnedConversationId);
+                        }
+                        pinnedConversationId = pinsByWindow.get(winId) ?? null;
+                        if (retiredActiveWindow === priorWindow) {
+                            releasePanel(priorWindow);
+                            retiredActiveWindow = undefined;
+                        }
+                    }
                     const roots = canonicalWorkspaceRoots(action.workspaceUris, workspaceOptions);
-                    if (!prior || JSON.stringify(prior.scope.roots) !== JSON.stringify(roots)) {
+                    const rootsChanged = !prior || JSON.stringify(prior.scope.roots) !== JSON.stringify(roots);
+                    if (rootsChanged) {
                         const store = prior?.store ?? new MonitorStore(winId);
                         const { scope } = store.bindWorkspace(durableState, action.workspaceUris, workspaceOptions);
                         monitors.set(winId, { store, scope });
-                        if (winId === activeWindowId) { resetActiveWorkspace(); }
+                    }
+                    if (winId === activeWindowId && (canClaimActive || rootsChanged)) {
+                        resetActiveWorkspace();
+                        workspaceReset = true;
                     }
                 }
                 selectionRevision++;
-                recomputeConversationResolution(winId);
+                const resolved = recomputeConversationResolution(winId);
+                if (workspaceReset && winId === activeWindowId && cachedLsInfo && allTrajectories.length > 0) {
+                    const myEpoch = backendEpoch, mySelGen = selectionGeneration;
+                    await syncActiveTelemetryForResolved(resolved, myEpoch, mySelGen, { allowSkipSameId: false });
+                    if (myEpoch === backendEpoch && mySelGen === selectionGeneration && winId === activeWindowId) {
+                        publishCurrentObservation(deps.now(), winId);
+                        pushOverlayPayloadAsync();
+                    }
+                }
                 bumpStateRevision();
                 return {
                     ok: true,
@@ -7110,6 +7176,17 @@ export function createSidecarRuntimeProvider(
 
             case 'refresh': {
                 await runPollCycle(true, verifiedWorkspaceWindow && reqWindowId === activeWindowId, true);
+                if (
+                    reqWindowId
+                    && reqWindowId !== activeWindowId
+                    && (panel?.authScope === 'standalone' || panel?.authScope === 'sdk')
+                    && pinsByWindow.has(reqWindowId)
+                ) {
+                    const winResolved = recomputeConversationResolution(reqWindowId);
+                    if (winResolved.mode === 'pinned' && winResolved.cascadeId && winResolved.cascadeId !== currentUsage?.cascadeId) {
+                        await readPairedPin(reqWindowId, winResolved);
+                    }
+                }
                 await syncPanelState();
                 return {
                     ok: true,
@@ -7176,7 +7253,8 @@ export function createSidecarRuntimeProvider(
                 if (winId !== activeWindowId) {
                     const resolved = recomputeConversationResolution(winId);
                     bumpStateRevision();
-                    if (pin && panel?.authScope === 'standalone' && resolved.cascadeId === pin && !await readPairedPin(winId, resolved)) {
+                    const isPairedPanel = panel?.authScope === 'standalone' || panel?.authScope === 'sdk';
+                    if (pin && isPairedPanel && resolved.cascadeId === pin && !await readPairedPin(winId, resolved)) {
                         return { ok: true, result: { superseded: true }, snapshot: actionSnapshot() };
                     }
                     return { ok: true, result: { pinnedConversationId: pin, activeConversationId: resolved.cascadeId, mode: resolved.mode }, snapshot: actionSnapshot() };
