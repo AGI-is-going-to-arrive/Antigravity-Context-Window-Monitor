@@ -1549,8 +1549,9 @@ export function projectV1State(
     if (controlBytes > 128 * 1024) {
         // Allow for manifest paths and digests on routine saves. Near the hard
         // limit (including the writer fence), count only the control reference:
-        // a quoted 64-byte hash, colon, comma and the empty snapshot object.
-        const overhead = controlBytes > CONTROL_BYTE_LIMIT - 128 ? 70 : 512;
+        // a quoted 64-byte hash, colon and the empty snapshot object. The first
+        // reference needs no comma. Later ones can break even at 70 bytes.
+        const overhead = controlBytes > CONTROL_BYTE_LIMIT - 128 ? 69 : 512;
         const legacy = partitionSnapshots(record(control.workspaces), shards, overhead);
         const bound = partitionSnapshots(v2WorkspacesControl, shards, overhead);
         if (Object.keys(legacy).length || Object.keys(bound).length) {

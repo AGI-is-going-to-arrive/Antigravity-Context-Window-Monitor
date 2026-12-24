@@ -50,6 +50,32 @@ it('still moves smaller maps when required to fit the control and its writer fen
     expect(restoreV1Projection(image.control, image.shards, key).workspaces).toEqual(workspaces);
 });
 
+it('publishes and reopens a 2.0.6 control at the exact byte limit, including its first bound reference', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'acm-issue108-limit-'));
+    const file = join(dir, 'state-v1.json');
+    const writer = new DurableState(file, { debounceMs: 30_000, maxRetryAttempts: 0 });
+    let reader: DurableState | undefined;
+    try {
+        // The bound map saves just one byte when it is the first entry (no comma).
+        const snapshot = bucket(54).monitorSnapshotState;
+        const padding = 'x'.repeat(1_499_316);
+        const pending = [
+            writer.updateGlobalWithReceipt('padding', padding),
+            writer.workspaceBucket('file:///a').update('monitorSnapshotState', snapshot),
+        ];
+        expect((await writer.flush()).committed).toBe(true);
+        await Promise.all(pending);
+        expect(statSync(file).size).toBe(1_500_000);
+        reader = new DurableState(file);
+        expect(reader.globalBucket().get('padding', '')).toBe(padding);
+        expect(reader.workspaceBucket('file:///a').get('monitorSnapshotState', null)).toEqual(snapshot);
+    } finally {
+        reader?.dispose();
+        writer.dispose();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 it('reuses unchanged shards across quota commits and reopens both inline and sharded workspaces', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'acm-issue108-'));
     const file = join(dir, 'state-v1.json');
