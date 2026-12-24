@@ -1181,6 +1181,9 @@ async function buildSharedUi(repoRoot) {
     const modules = [...SHARED_UI_MODULES, ...['core/palette-profile', 'core/palette-resolver']
         .filter(name => existsSync(join(repoRoot, 'src', name + '.ts')))];
     const files = modules.map(name => join(repoRoot, 'src', name + '.ts'));
+    // The ledger imports only the pure timing predicate. Keep the host's
+    // aggregate helpers out of the renderer's public module facades.
+    const speedSample = join(repoRoot, 'src', 'core', 'speed-sample.ts');
     const locale = join(repoRoot, 'src', 'i18n-core.ts');
     const compactor = createTemplateCompactorPlugin(repoRoot, { useCssPool: false, useBrowserPool: false });
     // Get the actual JS export lists (excluding TS types) for the module facades.
@@ -1204,7 +1207,7 @@ async function buildSharedUi(repoRoot) {
                         if (path === locale) {
                             return { contents: `export const {${UI_LOCALE}} = __acmLocale;` };
                         }
-                        if (!files.includes(path)) { throw new Error('Unexpected shared UI input: ' + path); }
+                        if (path !== speedSample && !files.includes(path)) { throw new Error('Unexpected shared UI input: ' + path); }
                     });
                 },
             }, compactor.plugin, createZeroRuntimeDepsPlugin([], 'shared-ui')],

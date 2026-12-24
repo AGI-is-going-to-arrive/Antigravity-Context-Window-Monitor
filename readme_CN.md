@@ -1,6 +1,6 @@
 # Antigravity 上下文窗口监控
 
-[English](README.md) · [安装与升级](#安装与升级) · [2.0.5 版本说明](docs/releases/2.0.5.md#中文) · [变更日志](CHANGELOG.md#205-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
+[English](README.md) · [安装与升级](#安装与升级) · [2.0.6 版本说明](docs/releases/2.0.6.md#中文) · [变更日志](CHANGELOG.md#206-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
 
 查看当前会话还剩多少空间，找出用量突增时的请求，核对配额何时重置。这个社区插件面向 macOS、Windows 和 Linux（含 Ubuntu）上的 Antigravity App 与 IDE，也为 `agy` 提供可选状态行。
 
@@ -33,7 +33,7 @@
 
 ### App
 
-- **App 2.0.5**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.5` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.5` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
+- **App 2.0.6**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.6` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.6` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
 - **使用本地源码**　按[本地构建步骤](AGENTS.md#local)安装。未指定版本的 `--upgrade` 会选取已发布版本，可能与本地代码不同。
 - **请智能体安装**　可直接发送“请阅读 `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` 中的 `AGENTS.md`，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。”
 
@@ -41,14 +41,15 @@
 
 ### IDE
 
-安装 2.0.5 时，请从同版 GitHub Release 获取 VSIX，并按指引[校验后安装](AGENTS.md#ide)。若从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，请先核对商店版本。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
+安装 2.0.6 时，请从同版 GitHub Release 获取 VSIX，并按指引[校验后安装](AGENTS.md#ide)。若从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，请先核对商店版本。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
 
 App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs/zh/cdp-overlays.md)需要本机调试端口，默认关闭。
 
-## 2.0.5 有哪些变化
+## 2.0.6 有哪些变化
 
-- **App 和 IDE 的长会话。** 如果第一页返回的数据过大，后续刷新可直接读取最新步骤。成功读到末尾后，不再因这次超限而等待数分钟才更新。
-- **App 面板空闲后。** 在可见面板中点击、滚动、按键或切回焦点，即可恢复设定的刷新间隔。手动暂停的面板仍保持暂停。
+- **App 上下文。** 即使宿主只告知工作区，没有告知哪个会话获得焦点，已验证的面板也能继续显示所选会话的上下文用量。
+- **大量历史记录。** App 减少了隐私打码时的重复计算。两端的**请求**页在刷新和滚动时也减少了重复绘制。
+- **请求速度。** 在**设置 → 指标、刷新与提醒 → 速度按什么算**中选择是否计入首字等待。若大量内容在最后一瞬间集中返回，解码速度可能失真。[查看这类读数的处理方式](docs/zh/telemetry-and-pricing.md#speed)。
 
 ## 使用面板
 
@@ -77,6 +78,8 @@ App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs
 [早期截图](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/zh) · [1.18.1 演示视频](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-zh.mp4) · [视频致谢](docs/video-credits.md#中文)
 
 ## 致谢
+
+感谢 [@DepravityDemo](https://github.com/DepravityDemo) 定位 App 上下文读数消失（[#105](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/105)）、隐私打码与列表滚动卡顿（[#106](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/106)）和速度读数失真（[#107](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/107)）的问题，并提交修复方案和测试。
 
 感谢 [@DepravityDemo](https://github.com/DepravityDemo) 提交长会话刷新修复（[#103](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/103)）和 App 面板唤醒修复（[#104](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/104)），并为两项修复提供回归测试。
 

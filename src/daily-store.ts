@@ -25,7 +25,7 @@ import {
 import { normalizeModelDisplayName } from './models';
 import type { ModelPricing } from './pricing-store';
 import { DEFAULT_PRICING, calculateUsageCosts, findPricingForDate, costFromTokens, hasUnavailableCacheWrites } from './pricing-store';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from './telemetry-metrics';
+import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS, isValidDecodeSpeedSample, isBufferedTtftDecodeSample } from './core/speed-sample';
 
 export type { SurfaceUsageStats, UsageSurface, WorkspaceUsageStats };
 
@@ -63,6 +63,9 @@ export interface GMModelCycleStats extends CacheWriteSplit {
     avgStreaming?: number;
     /** Weighted output generation speed (tok/s) across speed-valid calls (optional for v1 compat) */
     avgGenTokPerSec?: number;
+    /** Keep decode-only weights separate from total output and raw streaming time. */
+    timedOutputTokens?: number;
+    timedStreamingSeconds?: number;
     /** Token-weighted prompt cache hit rate: cacheRead / (input + cacheRead + cacheCreation) */
     tokenCacheHitRate?: number;
 }
@@ -323,8 +326,11 @@ export function buildGMPerModelStats(
         if (ms.avgStreaming > 0) {
             entry.avgStreaming = ms.avgStreaming;
         }
-        if (avgGenTokPerSec !== undefined && Number.isFinite(avgGenTokPerSec) && avgGenTokPerSec > 0) {
+        if (avgGenTokPerSec !== undefined && Number.isFinite(avgGenTokPerSec) && avgGenTokPerSec > 0
+            && !(ms.callCount === 1 && isBufferedTtftDecodeSample(ms.totalOutputTokens, ms.avgStreaming, ms.avgTTFT))) {
             entry.avgGenTokPerSec = avgGenTokPerSec;
+            entry.timedOutputTokens = ms.timedOutputTokens ?? ms.totalOutputTokens;
+            entry.timedStreamingSeconds = ms.timedStreamingSeconds ?? ms.totalOutputTokens / avgGenTokPerSec;
         }
         if (tokenCacheHitRate !== undefined) {
             entry.tokenCacheHitRate = tokenCacheHitRate;
@@ -835,15 +841,17 @@ export function mergeLateCallsIntoCycle(
             };
             if (typeof call.streamingSeconds === 'number' && Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0) {
                 entry.avgStreaming = call.streamingSeconds;
-                if (call.streamingSeconds >= MIN_STREAM_SECONDS && outTok >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
-                    entry.avgGenTokPerSec = outTok / call.streamingSeconds;
-                }
             }
             if (promptTotal > 0) {
                 entry.tokenCacheHitRate = Math.min(1, Math.max(0, cacheRead / promptTotal));
             }
             next.gmModelStats[modelKey] = entry;
         } else {
+            // Freeze legacy weights before any new output (including excluded bursts) is added.
+            if (prevMs.avgGenTokPerSec && !prevMs.timedStreamingSeconds) {
+                prevMs.timedOutputTokens = prevMs.outputTokens;
+                prevMs.timedStreamingSeconds = prevMs.outputTokens / prevMs.avgGenTokPerSec;
+            }
             const prevCalls = safeNonNeg(prevMs.calls);
             const nextCalls = prevCalls + 1;
             prevMs.calls = nextCalls;
@@ -867,16 +875,6 @@ export function mergeLateCallsIntoCycle(
                 prevMs.avgStreaming = prevStream > 0
                     ? ((prevStream * prevCalls) + call.streamingSeconds) / nextCalls
                     : call.streamingSeconds;
-                if (call.streamingSeconds >= MIN_STREAM_SECONDS && outTok >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
-                    const prevSpeed = safeNonNeg(prevMs.avgGenTokPerSec);
-                    if (prevSpeed > 0 && prevStream > 0 && prevCalls > 0) {
-                        const prevTotalStream = prevStream * prevCalls;
-                        const prevTimedOut = prevSpeed * prevTotalStream;
-                        prevMs.avgGenTokPerSec = (prevTimedOut + outTok) / (prevTotalStream + call.streamingSeconds);
-                    } else {
-                        prevMs.avgGenTokPerSec = outTok / call.streamingSeconds;
-                    }
-                }
             }
             const prevCacheHits = Math.round(safeNonNeg(prevMs.cacheHitRate) * prevCalls);
             prevMs.cacheHitRate = Math.min(1, (prevCacheHits + (cacheRead > 0 ? 1 : 0)) / nextCalls);
@@ -884,6 +882,13 @@ export function mergeLateCallsIntoCycle(
             if (promptTotal > 0) {
                 prevMs.tokenCacheHitRate = Math.min(1, Math.max(0, (prevMs.cacheReadTokens || 0) / promptTotal));
             }
+        }
+
+        const model = next.gmModelStats[modelKey];
+        if (isValidDecodeSpeedSample(outTok, call.streamingSeconds, call.ttftSeconds)) {
+            model.timedOutputTokens = (model.timedOutputTokens || 0) + outTok;
+            model.timedStreamingSeconds = (model.timedStreamingSeconds || 0) + call.streamingSeconds;
+            model.avgGenTokPerSec = model.timedOutputTokens / model.timedStreamingSeconds;
         }
 
         // Per-surface stats update
@@ -1095,7 +1100,14 @@ function sanitizeImportedCycleEntry(raw: unknown, dateKey: string): DailyCycleEn
             const avgStr = sanitizeOptionalNonNeg(r.avgStreaming);
             if (avgStr !== undefined) { entry.avgStreaming = avgStr; }
             const avgSpd = sanitizeOptionalNonNeg(r.avgGenTokPerSec);
-            if (avgSpd !== undefined) { entry.avgGenTokPerSec = avgSpd; }
+            if (avgSpd !== undefined && !(entry.calls === 1 && isBufferedTtftDecodeSample(entry.outputTokens, avgStr, entry.avgTTFT))) {
+                entry.avgGenTokPerSec = avgSpd;
+                const out = sanitizeOptionalNonNeg(r.timedOutputTokens), sec = sanitizeOptionalNonNeg(r.timedStreamingSeconds);
+                if (out && sec && out <= entry.outputTokens) {
+                    entry.timedOutputTokens = out;
+                    entry.timedStreamingSeconds = sec;
+                }
+            }
             const tchr = sanitizeOptionalNonNeg(r.tokenCacheHitRate);
             if (tchr !== undefined) { entry.tokenCacheHitRate = Math.min(1, tchr); }
             gms[mk] = entry;

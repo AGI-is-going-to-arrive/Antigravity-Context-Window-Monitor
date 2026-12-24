@@ -320,6 +320,7 @@ import {
     isInternalCompactionCall,
     PromptCacheTtlTracker,
     type PromptCacheTtlEvaluation,
+    type TelemetryAggregate,
     type WeightedSpeedMetricSummary,
 } from '../telemetry-metrics';
 import {
@@ -1003,6 +1004,14 @@ function trajectoryRevision(tr: TrajectorySummary): string {
     return JSON.stringify([tr.trajectoryId, tr.branchName, tr.stepCount, tr.lastModifiedTime, tr.status]);
 }
 
+function latestSpeedForMode(primary: TelemetryAggregate | null, mode: SpeedDisplayMode) {
+    // The precomputed speed sample is decode-only. A short final stream can
+    // still have enough measured time for a valid model-call E2E rate.
+    if (mode === 'decode' && primary?.latestSpeedSample) { return primary.latestSpeedSample; }
+    const call = primary?.latestCall;
+    return call ? evaluateModelCallSpeed({ ...call, mode }) : null;
+}
+
 function hasSameUsageInputs(
     cached: ContextUsage | null | undefined,
     trajectory: Pick<TrajectorySummary, 'cascadeId' | 'trajectoryId' | 'branchName' | 'stepCount' | 'lastModifiedTime' | 'status'>,
@@ -1452,6 +1461,9 @@ export function createSidecarRuntimeProvider(
     }
     let activeWindowId = 'default';
     let retiredActiveWindow: string | undefined;
+    // Only a window activated by registration can yield to a newly opened SDK
+    // panel without a focus callback. An SDK/CDP focus receipt takes precedence.
+    let workspaceOnlyWindow: string | undefined;
     const windowRoots = (windowId = activeWindowId) => workspacesByWindow.get(windowId) ?? [];
     const workspaceOptions = { platform: process.platform, wslDistro: process.env.WSL_DISTRO_NAME?.trim() || undefined };
     const monitors = new Map<string, { store: MonitorStore; scope: WorkspaceBinding }>();
@@ -1541,102 +1553,115 @@ export function createSidecarRuntimeProvider(
         return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
-    const GENERIC_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-    let activeTextRedactor: ((raw: string) => string) | null = null;
-    let activeGmCallRedactionCache: WeakMap<GMCallEntry, GMCallEntry> | null = null;
-    let activeGmConvRedactionCache: WeakMap<GMConversationData, GMConversationData> | null = null;
+    type RedactText = (raw: string) => string;
+    const maxPrivacyLiteralLength = 4096;
 
-    function buildCombinedRegex(needles: readonly string[], flags: string): RegExp | null {
-        if (needles.length === 0) { return null; }
-        return new RegExp(needles.map(escapeRegExp).join('|'), flags);
+    // Bound each alternation independently. A large workspace history can exceed
+    // V8's regexp limits even when each individual URI is small.
+    function compilePrivacyLiterals(values: Set<string>, flags: string, oversized: Set<string>): RegExp[] {
+        const patterns: RegExp[] = [];
+        let batch = '';
+        for (const value of [...values].sort((a, b) => b.length - a.length)) {
+            if (!value) { continue; }
+            if (value.length > maxPrivacyLiteralLength) {
+                oversized.add(value.toUpperCase());
+                continue;
+            }
+            const literal = escapeRegExp(value);
+            if (batch && batch.length + literal.length > 8192) {
+                patterns.push(new RegExp(batch, flags));
+                batch = '';
+            }
+            batch += (batch ? '|' : '') + literal;
+        }
+        if (batch) { patterns.push(new RegExp(batch, flags)); }
+        return patterns;
     }
 
-    function compileTextRedactor(): (raw: string) => string {
+    // A synchronous output projection owns its redactor. Do not retain input
+    // text, workspace roots or account rules on the provider between requests.
+    function createTextRedactor(): RedactText {
+        let compiled: RedactText | undefined;
+        return raw => raw ? (compiled ??= compileTextRedactor())(raw) : raw;
+    }
+
+    function compileTextRedactor(): RedactText {
         const emails = new Set<string>(Object.keys(billingDaysMap).filter(Boolean));
         const names = new Map<string, string>();
         const addAcc = (e?: string, n?: string) => { if (e) { emails.add(e); if (n) { names.set(n, getRedactedAccountLabel(e)); } } };
         addAcc(cachedUserInfo?.email, cachedUserInfo?.name);
         if (currentAccountEmail) { emails.add(currentAccountEmail); }
         for (const s of accountSnapshots.values()) { addAcc(s.email, s.name); }
-
-        const emailsRe = buildCombinedRegex([...emails].sort((a, b) => b.length - a.length), 'gi');
         const domains = new Set<string>();
         for (const e of emails) {
             const at = e.indexOf('@');
-            if (at > 0) {
-                const domain = e.slice(at + 1).trim();
-                if (domain.length >= 4) { domains.add(domain); }
-            }
+            const domain = e.slice(at + 1).trim();
+            if (at > 0 && domain.length >= 4) { domains.add(domain); }
         }
-        const domainsRe = buildCombinedRegex([...domains].sort((a, b) => b.length - a.length), 'gi');
-
-        const nameRules: Array<[RegExp, string]> = [];
-        for (const [n, r] of names) {
-            if (n.trim().length >= 2) { nameRules.push([new RegExp(escapeRegExp(n), 'g'), r]); }
+        const roots = new Set<string>();
+        for (const uris of workspacesByWindow.values()) { for (const uri of uris) { roots.add(uri); } }
+        for (const tr of allTrajectories) {
+            for (const uri of tr.workspaceUris || []) { roots.add(uri); }
+            if (tr.gitRootUri) { roots.add(tr.gitRootUri); }
         }
+        const oversized = new Set<string>();
+        const knownEmails = compilePrivacyLiterals(emails, 'gi', oversized);
+        const email = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+        const maskEmails = (text: string) => {
+            for (const re of knownEmails) { text = text.replace(re, '****@redacted'); }
+            return text.includes('@') ? text.replace(email, '****@redacted') : text;
+        };
 
-        const sf = durableState.getFilePath();
-        const stateFileRe = sf ? new RegExp(escapeRegExp(sf), 'g') : null;
-        const sd = sf ? path.dirname(sf) : '';
-        const stateDirRe = sf && sd.length > 4 ? new RegExp(escapeRegExp(sd), 'g') : null;
-
-        const wsSet = new Set<string>();
-        const addWs = (u?: string) => addSensitivePathVariants(wsSet, u);
-        for (const roots of workspacesByWindow.values()) { roots.forEach(addWs); }
-        for (const tr of allTrajectories) { (tr.workspaceUris || []).forEach(addWs); addWs(tr.gitRootUri); }
-
-        const fullWsRe = buildCombinedRegex([...wsSet].filter(ws => ws.length >= 4).sort((a, b) => b.length - a.length), 'gi');
-        // Mask full paths first. Replacing a folder name too early would
-        // leave its parent path visible in other spellings of the same URI.
-        const baseSet = new Set<string>();
-        for (const ws of wsSet) {
-            if (ws.startsWith('[')) { continue; }
+        const paths = new Set<string>();
+        for (const uri of roots) { addSensitivePathVariants(paths, uri); }
+        const basenames = new Set<string>();
+        const fullPaths = new Set<string>();
+        for (const ws of paths) {
             const base = path.win32.basename(ws.replace(/[\\/]+$/, ''));
-            if (base.length >= 4) { baseSet.add(base); }
+            if (base.length >= 4 && !ws.startsWith('[')) { basenames.add(base); }
+            if (ws.length >= 4) { fullPaths.add(ws.includes('@') ? maskEmails(ws) : ws); }
         }
-        const baseWsRe = buildCombinedRegex([...baseSet].sort((a, b) => b.length - a.length), 'g');
 
+        const rules: Array<[RegExp, string]> = [];
+        const add = (values: Set<string>, replacement: string, flags = 'g') => {
+            for (const re of compilePrivacyLiterals(values, flags, oversized)) { rules.push([re, replacement]); }
+        };
+        const sf = durableState.getFilePath();
+        if (sf) {
+            add(new Set([maskEmails(sf)]), '[Redacted State Path]');
+            const sd = path.dirname(sf);
+            if (sd.length > 4) { add(new Set([maskEmails(sd)]), '[Redacted State Dir]'); }
+        }
+        // A name or domain may itself be a path component. Match whole paths
+        // before replacing their parts, so their parent directories stay hidden.
+        add(fullPaths, '[Redacted Workspace]', 'gi');
         const home = deps.homedir();
-        const homeRe = home && home.length >= 4 ? new RegExp(escapeRegExp(home), 'g') : null;
+        if (home && home.length >= 4) { add(new Set([maskEmails(home)]), '[Redacted Home]'); }
+        add(domains, 'redacted', 'gi');
+        for (const [name, label] of [...names].sort(([a], [b]) => b.length - a.length)) {
+            if (name.trim().length >= 2) { add(new Set([name]), label); }
+        }
+        add(basenames, '[Redacted Workspace]');
 
         const memo = new Map<string, string>();
-        return (raw: string): string => {
-            if (!raw) { return raw; }
+        return raw => {
             const cached = memo.get(raw);
             if (cached !== undefined) { return cached; }
-            let out = raw;
-            if (emailsRe) { out = out.replace(emailsRe, '****@redacted'); }
-            if (out.includes('@')) { out = out.replace(GENERIC_EMAIL_RE, '****@redacted'); }
-            if (domainsRe) { out = out.replace(domainsRe, 'redacted'); }
-            for (const [re, replacement] of nameRules) { out = out.replace(re, () => replacement); }
-            if (stateFileRe) { out = out.replace(stateFileRe, '[Redacted State Path]'); }
-            if (stateDirRe) { out = out.replace(stateDirRe, '[Redacted State Dir]'); }
-            if (fullWsRe) { out = out.replace(fullWsRe, '[Redacted Workspace]'); }
-            if (baseWsRe) { out = out.replace(baseWsRe, '[Redacted Workspace]'); }
-            if (homeRe) { out = out.replace(homeRe, '[Redacted Home]'); }
-            if (out.includes('@')) { out = out.replace(GENERIC_EMAIL_RE, '****@redacted'); }
-            if (raw.length <= 2048 && memo.size < 4096) { memo.set(raw, out); }
+            // Never compile an exceptionally long URI as a single regexp. Hide
+            // the affected field rather than aborting an entire masked response.
+            let out = maskEmails(raw);
+            if (oversized.size && Math.max(raw.length, out.length) > maxPrivacyLiteralLength) {
+                const before = raw.toUpperCase();
+                const after = out === raw ? before : out.toUpperCase();
+                for (const value of oversized) {
+                    if (before.includes(value) || after.includes(value)) { return '[Redacted]'; }
+                }
+            }
+            for (const [re, replacement] of rules) { out = out.replace(re, replacement); }
+            if (out.includes('@')) { out = out.replace(email, '****@redacted'); }
+            if (raw.length <= 2048 && out.length <= 2048 && memo.size < 4096) { memo.set(raw, out); }
             return out;
         };
-    }
-
-    function withCompiledTextRedactor<T>(fn: () => T): T {
-        if (activeTextRedactor) { return fn(); }
-        activeTextRedactor = compileTextRedactor();
-        activeGmCallRedactionCache = new WeakMap();
-        activeGmConvRedactionCache = new WeakMap();
-        try {
-            return fn();
-        } finally {
-            activeTextRedactor = null;
-            activeGmCallRedactionCache = null;
-            activeGmConvRedactionCache = null;
-        }
-    }
-
-    function redactTextForPrivacy(raw: string): string {
-        if (!raw) { return raw; }
-        return activeTextRedactor ? activeTextRedactor(raw) : compileTextRedactor()(raw);
     }
 
     const appLocaleSources = getRuntimeLocaleSources({ hostLocale: options.hostLocale });
@@ -1882,9 +1907,7 @@ export function createSidecarRuntimeProvider(
     // ── Live Telemetry State ─────────────────────────────────────────────────
     let cachedLsInfo: LSInfo | null = null;
     let currentUsage: ContextUsage | null = null;
-    // True only when currentUsage came from a live LS read on the current account/workspace,
-    // never when seeded from another window's restored disk store.
-    let currentUsageIsLive = false;
+    let currentLiveSource: { backend: LSInfo; epoch: number; revision: string } | undefined;
     // A workspace snapshot has no account identity. After a switch only reuse
     // objects recorded in this account, never mutate the historical store.
     let accountReadings: WeakSet<ContextUsage> | undefined;
@@ -1916,6 +1939,7 @@ export function createSidecarRuntimeProvider(
     let hostNewConversationAtMs = 0;
     const pinsByWindow = new Map<string, string>();
     const pairedPinReadings = new WeakMap<WindowSelectionState, { backend: LSInfo; signal: AbortSignal; revision: string; usage: ContextUsage }>();
+    const pairedPinRequests = new WeakMap<WindowSelectionState, symbol>();
     let pinnedConversationId: string | null = null;
     let lockToMainAgent = false;
     let lockedMainId: string | null = null;
@@ -2082,7 +2106,7 @@ export function createSidecarRuntimeProvider(
     }
 
     const updateCheckFailedMsg = () => tBi('Update check failed.', '更新检查失败。');
-    const formatAccountSnaps = (masked: boolean): AccountSnapshot[] => [...accountSnapshots.values()].map(s => {
+    const formatAccountSnaps = (masked: boolean, redactTextForPrivacy = createTextRedactor()): AccountSnapshot[] => [...accountSnapshots.values()].map(s => {
         const h = getAccountHandle(s.email);
         const scrubCapMap = (src: Record<string, string>): Record<string, string> | undefined => {
             const nonEmpty = Object.fromEntries(
@@ -2586,7 +2610,7 @@ export function createSidecarRuntimeProvider(
             ? cachedCliDays : undefined;
     }
 
-    function buildCalendarRenderOptions(nowMs = deps.now(), privacyMasked = true): CalendarRenderOptions {
+    function buildCalendarRenderOptions(nowMs = deps.now(), privacyMasked = true, redact = createTextRedactor()): CalendarRenderOptions {
         const customPricing = pricingStore.getCustom();
         const todayLedgerActive = dailyLedger.getTodayActive();
         const ledgerSettled = dailyLedger.getSettledEntries();
@@ -2595,7 +2619,7 @@ export function createSidecarRuntimeProvider(
             account: selectedAccountKey || cachedUserInfo?.email || currentAccountEmail || '',
             privacyMasked,
             nowMs,
-        });
+        }, redact);
         return {
             liveLedger: {
                 ledger: dailyLedger,
@@ -2893,10 +2917,10 @@ export function createSidecarRuntimeProvider(
             if (active) { latestSpeedMetric = ss; }
             const primary = extractOverviewTelemetry(uiGm, subjectCascadeId, customPricing, orchMode)?.primary ?? null;
             const latestCall = primary?.latestCall ?? null;
-            const speedEval = primary?.latestSpeedSample ?? (latestCall ? evaluateSpeedSample(latestCall) : null);
+            const speedEval = latestSpeedForMode(primary, requestedSpeedMode);
             const pos = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0;
             if (!speedEval?.isShortSample && !speedEval?.isWaitingTtft) {
-                const latestVal = requestedSpeedMode === 'e2e' ? latestCall?.endToEndTokPerSec : speedEval?.displaySpeed;
+                const latestVal = speedEval?.displaySpeed;
                 const weightedVal = pos(ss.weightedTokPerSec) ? ss.weightedTokPerSec : (requestedSpeedMode === 'decode' ? primary?.weightedGenTokPerSec : null);
                 if (pos(latestVal)) { displaySpeedTps = Math.round((latestVal as number) * 10) / 10; speedSampleScope = 'latest_call'; speedCallId = latestCall?.createdAt || null; }
                 else if (pos(weightedVal)) { displaySpeedTps = Math.round((weightedVal as number) * 10) / 10; speedSampleScope = 'conversation_weighted'; }
@@ -2928,50 +2952,64 @@ export function createSidecarRuntimeProvider(
         return value;
     }
 
+    function sharedLiveUsage(subjectId: string, windowId: string): ContextUsage | null {
+        // A restored workspace sample has no backend/account identity. Only fan
+        // out a live reading of the exact trajectory resolved by both windows.
+        if (!currentLiveSource || currentLiveSource.backend !== cachedLsInfo || currentLiveSource.epoch !== backendEpoch
+            || (hasUnverifiedBackendConfigs && currentAccountEmail) || currentUsage?.cascadeId !== subjectId
+            || lastResolution.cascadeId !== subjectId || lastResolution.hostPending) { return null; }
+        const trajectory = uniqueTrajectory(subjectId);
+        if (!trajectory || trajectoryRevision(trajectory) !== currentLiveSource.revision
+            || (currentUsage.trajectoryId && currentUsage.trajectoryId !== trajectory.trajectoryId)) { return null; }
+        const binding = monitors.get(windowId);
+        if (binding && !attributedWorkspaceIds(binding.scope.roots, [trajectory], workspaceOptions).has(subjectId)) { return null; }
+        return currentUsage;
+    }
+
     function getResolvedUsage(subjectId: string | null, windowId: string): ContextUsage | null {
         if (!subjectId) { return null; }
         if (windowId === activeWindowId) {
             if (currentUsage?.cascadeId === subjectId) { return currentUsage; }
             if (subjectId === lastResolution.cascadeId) { return null; }
         } else {
-            // Live active-window readings belong to the current backend/account; share them with
-            // secondary windows resolving the same conversation even when they own a workspace store.
-            if (currentUsageIsLive && currentUsage?.cascadeId === subjectId) { return currentUsage; }
+            if (hasUnverifiedBackendConfigs && currentAccountEmail) { return null; }
+            const shared = sharedLiveUsage(subjectId, windowId);
+            if (shared) { return shared; }
             const state = windowSelectionStates.get(windowId);
             const reading = state && pairedPinReadings.get(state);
             if (reading && !reading.signal.aborted && reading.backend === cachedLsInfo && reading.usage.cascadeId === subjectId && pinsByWindow.get(windowId) === subjectId) {
-                const trajectory = uniquePinTrajectory(subjectId);
+                const trajectory = uniqueTrajectory(subjectId);
                 if (trajectory && trajectoryRevision(trajectory) === reading.revision) { return reading.usage; }
             }
         }
-        const ownMonitor = monitors.get(windowId);
-        if (ownMonitor) {
-            return liveReading(ownMonitor.store.getSnapshot(subjectId));
-        }
-        return liveReading(monitors.get(activeWindowId)?.store.getSnapshot(subjectId))
-            ?? (currentUsage?.cascadeId === subjectId ? currentUsage : null);
+        return liveReading(monitors.get(windowId)?.store.getSnapshot(subjectId));
     }
 
-    function uniquePinTrajectory(subjectId: string): TrajectorySummary | undefined {
+    function uniqueTrajectory(subjectId: string): TrajectorySummary | undefined {
         const matches = allTrajectories.filter(item => item.cascadeId === subjectId);
         return matches.length === 1 ? matches[0] : undefined;
     }
 
     async function readPairedPin(windowId: string, resolved: ResolvedConversationTarget): Promise<boolean> {
         const state = getOrCreateWindowSelectionState(windowId), backend = cachedLsInfo;
-        if (!backend || !resolved.cascadeId || resolved.mode !== 'pinned' || resolved.pinnedFallback || resolved.hostPending) { return true; }
-        const trajectory = uniquePinTrajectory(resolved.cascadeId);
+        if (!backend || (hasUnverifiedBackendConfigs && currentAccountEmail) || !resolved.cascadeId || resolved.mode !== 'pinned'
+            || resolved.pinnedFallback || resolved.hostPending || sharedLiveUsage(resolved.cascadeId, windowId)) { return true; }
+        const trajectory = uniqueTrajectory(resolved.cascadeId);
         if (!trajectory) { return true; }
         const revision = trajectoryRevision(trajectory);
-        const workspace = captureWorkspace(), epoch = backendEpoch;
+        const workspace = captureWorkspace(), epoch = backendEpoch, binding = monitors.get(windowId);
+        // Independent manual refreshes can finish out of order even if the
+        // trajectory summary still reports the same step count and timestamp.
+        const request = Symbol();
+        pairedPinRequests.set(state, request);
         const current = () => workspace.current(epoch) && cachedLsInfo === backend && windowSelectionStates.get(windowId) === state
-            && pinsByWindow.get(windowId) === trajectory.cascadeId;
+            && monitors.get(windowId) === binding && pinsByWindow.get(windowId) === trajectory.cascadeId && pairedPinRequests.get(state) === request;
         try {
             const read = () => deps.getContextUsage(backend, trajectory, undefined, workspace.signal);
             const usage = await (getTrajectoryPollBudgetSnapshot() ? read()
                 : withTrajectoryPollBudget({ ...DEFAULT_SWARM_POLL_BUDGET, ...options.swarmPollBudget }, read));
             if (!current()) { return false; }
-            const latest = uniquePinTrajectory(trajectory.cascadeId);
+            const latest = uniqueTrajectory(trajectory.cascadeId);
             if (latest && trajectoryRevision(latest) === revision && usage?.cascadeId === trajectory.cascadeId
                 && (!usage.trajectoryId || usage.trajectoryId === latest.trajectoryId) && (!usage.hasGaps || usage.suffixRecovered)) {
                 const { _fetchedSteps, ...projection } = usage;
@@ -3009,16 +3047,15 @@ export function createSidecarRuntimeProvider(
         const tier200kMarkerPct = top.markers.find(m => m.id === 'tier_200k' || m.id === '200k' || m.tokens === 200_000)?.positionPct ?? null;
         const ready = !fresh && !obs.isIncomplete;
         const telemetry = ready ? extractOverviewTelemetry(uiGmSummary, activeId, customPricing, orchMode) : null;
-        const primary = telemetry?.primary ?? null, latestCall = primary?.latestCall ?? null;
-        const speedEval = primary?.latestSpeedSample ?? (latestCall ? evaluateSpeedSample(latestCall) : null);
+        const primary = telemetry?.primary ?? null;
+        const speedEval = latestSpeedForMode(primary, obs.speedMode);
         const activeConvCalls = ready && activeId ? (uiGmSummary?.conversations.find(c => c.cascadeId === activeId)?.calls ?? []) : [];
         const averageSpeed = obs.speedMode === 'e2e' ? primary?.weightedEndToEndTokPerSec : primary?.weightedGenTokPerSec;
         let peakOutputSpeedTps: number | null = null;
         let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheCreationTokens = 0;
         for (const c of activeConvCalls) {
-            const speed = obs.speedMode === 'e2e'
-                ? (isInternalCompactionCall(c) ? null : evaluateModelCallSpeed(c).e2eDisplaySpeed)
-                : evaluateSpeedSample(c).displaySpeed;
+            const speed = isInternalCompactionCall(c) ? null : obs.speedMode === 'e2e'
+                ? evaluateModelCallSpeed(c).e2eDisplaySpeed : evaluateSpeedSample(c).displaySpeed;
             if (speed !== null && speed > 0 && (peakOutputSpeedTps === null || speed > peakOutputSpeedTps)) {
                 peakOutputSpeedTps = speed;
             }
@@ -3653,7 +3690,7 @@ export function createSidecarRuntimeProvider(
         return observed;
     }
 
-    function buildAgyCliUiStatus(nowMs = deps.now(), masked = true): Partial<AgyUsageCliUiStatus> {
+    function buildAgyCliUiStatus(nowMs = deps.now(), masked = true, redactTextForPrivacy = createTextRedactor()): Partial<AgyUsageCliUiStatus> {
         const raw = buildAgyUsageCliUiStatusFromRunner(agyUsageRunner.getStatus(nowMs), {
             accountVerified: lastAgyCliAccountVerified,
             source: lastAgyCliSource,
@@ -3679,7 +3716,7 @@ export function createSidecarRuntimeProvider(
         privacyMasked: boolean;
         nowMs?: number;
         activeModelId?: string | null;
-    }): QuotaCapUiSummary {
+    }, redactTextForPrivacy = createTextRedactor()): QuotaCapUiSummary {
         const nowMs = params.nowMs ?? deps.now();
         const fallbackAcct = resolveRuntimeQuotaCapAccountKey(params.account);
         const isUnverifiedCli = fallbackAcct === UNVERIFIED_CLI_ACCOUNT_KEY;
@@ -3707,16 +3744,16 @@ export function createSidecarRuntimeProvider(
             isCustomModelActive,
             language: effectiveLangPref,
             primaryCompactLang: getLanguage() === 'zh' ? 'zh' : 'en',
-            agyUsageCliStatus: buildAgyCliUiStatus(nowMs, params.privacyMasked),
+            agyUsageCliStatus: buildAgyCliUiStatus(nowMs, params.privacyMasked, redactTextForPrivacy),
         });
         if (!params.privacyMasked) {
             return built;
         }
-        return withCompiledTextRedactor(() => maskQuotaCapOutput(built, {
+        return maskQuotaCapOutput(built, {
             accountHandle: isRealAcct ? getAccountHandle(fallbackAcct) : fallbackAcct,
             displayAccount: isRealAcct ? getRedactedAccountLabel(fallbackAcct) : undefined,
             redactFn: redactTextForPrivacy,
-        }));
+        });
     }
 
     function isAgyLaunchStale(
@@ -4355,6 +4392,7 @@ export function createSidecarRuntimeProvider(
             return { accepted: true, changed: true, reason: recorded.reason };
         }
 
+        workspaceOnlyWindow = undefined;
         const acceptedFocus = recorded.state.observedHostFocus;
         if (acceptedFocus?.isNewConversation === true && !acceptedFocus.cascadeId) {
             const changed = !hostNewConversationPending || hostConversationId !== null;
@@ -4436,7 +4474,7 @@ export function createSidecarRuntimeProvider(
     function clearActiveConversationTelemetry(pendingCascadeId: string | null, nowMs: number): void {
         telemetryRefreshSeq++;
         currentUsage = null;
-        currentUsageIsLive = false;
+        currentLiveSource = undefined;
         contextBreakdown = (pendingCascadeId || hostNewConversationPending)
             ? parseContextBreakdown({
                 generatorMetadata: [],
@@ -4476,7 +4514,35 @@ export function createSidecarRuntimeProvider(
         }
         clearActiveConversationTelemetry(null, deps.now());
         currentUsage = liveReading(monitors.get(activeWindowId)?.store.restore().currentUsage);
-        currentUsageIsLive = false;
+    }
+
+    function claimWorkspaceWindow(windowId: string, firstBinding: boolean, hasRoots: boolean): boolean {
+        if (activeWindowId === windowId) { return false; }
+        const previous = activeWindowId;
+        const boot = previous === 'default' && !focusReceiptByWindow.has(previous)
+            && hostConversationSource !== 'cdp' && !workspacesByWindow.has(previous);
+        // A retry, a root revocation or a known background split pane must
+        // never take over an existing panel. Reopens have a new SDK session.
+        const reopened = previous === workspaceOnlyWindow && firstBinding && (hasRoots || windowRoots(previous).length === 0);
+        if (!boot && retiredActiveWindow !== previous && !reopened) { return false; }
+        const destination = getOrCreateWindowSelectionState(windowId);
+        if (destination.observedHostFocus?.isFocusedPane === false) { return false; }
+        const alias = boot && firstBinding && !pinsByWindow.has(windowId) && !destination.observedHostFocus
+            && !destination.lockToMainAgent && !destination.inspectedMemberId && windowSelectionStates.get(previous);
+        activeWindowId = workspaceOnlyWindow = windowId;
+        setWindowSelectionState(alias ? { ...alias, windowId } : destination);
+        if (alias && pinnedConversationId) { pinsByWindow.set(windowId, pinnedConversationId); }
+        pinnedConversationId = pinsByWindow.get(windowId) ?? null;
+        if (!boot) {
+            trackedCascadeId = hostConversationId = hostConversationSource = null;
+            trackedCascadeSinceMs = hostConversationUpdatedAtMs = hostNewConversationAtMs = 0;
+            hostNewConversationPending = false;
+        }
+        if (retiredActiveWindow === previous) {
+            releasePanel(previous);
+            retiredActiveWindow = undefined;
+        }
+        return true;
     }
 
     function resolveWindowState(winState: WindowSelectionState) {
@@ -4488,6 +4554,8 @@ export function createSidecarRuntimeProvider(
             currentActiveId: active ? trackedCascadeId : winState.observedHostFocus?.cascadeId,
             currentActiveSinceMs: active ? trackedCascadeSinceMs : 0,
             workspaceUris: windowRoots(winState.windowId),
+            strictWorkspaceIsolation: monitors.has(winState.windowId) && !winState.observedHostFocus,
+            ...workspaceOptions,
             knownSubagentIds: getEffectiveKnownSubagentIds(),
             newlyCreatedIds: latestNewlyCreatedIds,
             isolateWorkers: allTrajectories.some(tr => tr.manifestMember),
@@ -4750,12 +4818,15 @@ export function createSidecarRuntimeProvider(
         const cacheAgeMs = rawTelemetryReadAt === null ? Infinity : nowMs - rawTelemetryReadAt;
         const reuseUsage = !force && cacheAgeMs >= 0 && cacheAgeMs < ACTIVE_TELEMETRY_RECHECK_MS;
         let nextUsage: ContextUsage;
+        let liveSource: typeof currentLiveSource;
         if (reuseUsage && hasSameUsageInputs(currentUsage, activeTrajectory)) {
+            liveSource = currentLiveSource;
             nextUsage = await deps.refreshWorkflowImageUsage(ls, currentUsage, workspace.signal);
         } else if (reuseUsage && hasSameUsageInputs(persistedUsage, activeTrajectory)) {
             nextUsage = await deps.refreshWorkflowImageUsage(ls, persistedUsage, workspace.signal);
         } else {
             nextUsage = await deps.getContextUsage(ls, activeTrajectory, undefined, workspace.signal);
+            liveSource = { backend: ls, epoch: expectedEpoch, revision: trajectoryRevision(activeTrajectory) };
         }
         if (isStale()) { return; }
 
@@ -4934,7 +5005,7 @@ export function createSidecarRuntimeProvider(
             };
         }
         currentUsage = nextUsage;
-        currentUsageIsLive = true;
+        currentLiveSource = liveSource;
         cachedRawGmEntries = rawGmEntries;
         cachedRawSteps = rawSteps;
         if (!canReuseRawCache) { rawTelemetryReadAt = canLatchRawCache ? nowMs : null; }
@@ -5539,87 +5610,96 @@ export function createSidecarRuntimeProvider(
         };
     }
 
-    function redactStrs(arr?: readonly unknown[]) { return arr?.map(v => redactTextForPrivacy(String(v ?? ''))); }
-    function redactCheckpoints<T extends { fullText?: string }>(arr?: readonly T[]) { return arr?.map(cp => ({ ...cp, fullText: cp.fullText ? '[Redacted]' : '' })); }
-    function redactSysItems<T extends { label?: string; fullText?: string }>(arr?: readonly T[]) { return arr?.map(it => ({ ...it, label: redactTextForPrivacy(it.label || ''), fullText: it.fullText ? '[Redacted]' : '' })); }
-    function redactGroups<T extends { name?: string; children?: Array<{ name?: string }> }>(arr?: readonly T[]) { return arr?.map(g => ({ ...g, name: redactTextForPrivacy(g.name || ''), children: (g.children || []).map(ch => ({ ...ch, name: redactTextForPrivacy(ch.name || '') })) })); }
+    // The UI summary, the full summary and live conversations can share
+    // instances. Never key by conversation ID: different revisions may coexist.
+    function createDocumentRedactor(redactTextForPrivacy: RedactText) {
+        const calls = new WeakMap<GMCallEntry, GMCallEntry>();
+        const conversations = new WeakMap<GMConversationData, GMConversationData>();
 
-    function redactGMCallForPrivacy(call: GMCallEntry): GMCallEntry {
-        const cached = activeGmCallRedactionCache?.get(call);
-        if (cached) { return cached; }
-        const aiSnips = call.aiSnippetsByStep && typeof call.aiSnippetsByStep === 'object'
-            ? Object.fromEntries(Object.entries(call.aiSnippetsByStep).map(([k, v]) => [k, redactTextForPrivacy(String(v ?? ''))]))
-            : call.aiSnippetsByStep;
-        const redacted: GMCallEntry = {
-            ...call,
-            ...(call.accountEmail ? { accountEmail: getAccountHandle(call.accountEmail) } : {}),
-            ...(call.errorMessage ? { errorMessage: redactTextForPrivacy(call.errorMessage) } : {}),
-            ...(Array.isArray(call.retryErrors) ? { retryErrors: redactStrs(call.retryErrors) } : {}),
-            ...(call.systemPromptSnippet ? { systemPromptSnippet: redactTextForPrivacy(call.systemPromptSnippet) } : {}),
-            ...(call.promptSnippet ? { promptSnippet: redactTextForPrivacy(call.promptSnippet) } : {}),
-            ...(Array.isArray(call.promptSectionTitles) ? { promptSectionTitles: redactStrs(call.promptSectionTitles) } : {}),
-            ...(Array.isArray(call.userMessageAnchors) ? { userMessageAnchors: call.userMessageAnchors.map(a => ({ ...a, text: redactTextForPrivacy(a.text || '') })) } : {}),
-            ...(aiSnips !== undefined ? { aiSnippetsByStep: aiSnips } : {}),
-            ...(Array.isArray(call.checkpointSummaries) ? { checkpointSummaries: redactCheckpoints(call.checkpointSummaries) } : {}),
-            ...(Array.isArray(call.systemContextItems) ? { systemContextItems: redactSysItems(call.systemContextItems) } : {}),
-            ...(Array.isArray(call.tokenBreakdownGroups) ? { tokenBreakdownGroups: redactGroups(call.tokenBreakdownGroups) } : {}),
-        };
-        activeGmCallRedactionCache?.set(call, redacted);
-        return redacted;
-    }
+        function redactStrs(arr?: readonly unknown[]) { return arr?.map(v => redactTextForPrivacy(String(v ?? ''))); }
+        function redactCheckpoints<T extends { fullText?: string }>(arr?: readonly T[]) { return arr?.map(cp => ({ ...cp, fullText: cp.fullText ? '[Redacted]' : '' })); }
+        function redactSysItems<T extends { label?: string; fullText?: string }>(arr?: readonly T[]) { return arr?.map(it => ({ ...it, label: redactTextForPrivacy(it.label || ''), fullText: it.fullText ? '[Redacted]' : '' })); }
+        function redactGroups<T extends { name?: string; children?: Array<{ name?: string }> }>(arr?: readonly T[]) { return arr?.map(g => ({ ...g, name: redactTextForPrivacy(g.name || ''), children: (g.children || []).map(ch => ({ ...ch, name: redactTextForPrivacy(ch.name || '') })) })); }
 
-    function redactGMConversationDataForPrivacy(conv: GMConversationData): GMConversationData {
-        const cached = activeGmConvRedactionCache?.get(conv);
-        if (cached) { return cached; }
-        const redacted: GMConversationData = {
-            ...conv,
-            title: '', // Replaced once by the panel-scoped display projection.
-            calls: (conv.calls || []).map(redactGMCallForPrivacy),
-            checkpointSummaries: redactCheckpoints(conv.checkpointSummaries || [])!,
-            ...(Array.isArray(conv.systemContextItems) ? { systemContextItems: redactSysItems(conv.systemContextItems) } : {}),
-        };
-        activeGmConvRedactionCache?.set(conv, redacted);
-        return redacted;
-    }
-
-    function redactModelBreakdown<T extends { promptSectionTitles?: unknown[] }>(mb?: Record<string, T>): Record<string, T> {
-        return Object.fromEntries(Object.entries(mb || {}).map(([k, st]) => [
-            k, { ...st, ...(Array.isArray(st.promptSectionTitles) ? { promptSectionTitles: redactStrs(st.promptSectionTitles) } : {}) },
-        ])) as Record<string, T>;
-    }
-
-    function redactGMSummaryForPrivacy(summary: GMSummary | null): GMSummary | null {
-        if (!summary) { return null; }
-        const redactErrEntries = <T extends { message?: string }>(arr?: readonly T[]) => arr?.map(e => ({ ...e, message: redactTextForPrivacy(e.message || '') }));
-        return {
-            ...summary,
-            conversations: (summary.conversations || []).map(redactGMConversationDataForPrivacy),
-            modelBreakdown: redactModelBreakdown(summary.modelBreakdown),
-            ...(Array.isArray(summary.latestTokenBreakdown) ? { latestTokenBreakdown: redactGroups(summary.latestTokenBreakdown) } : {}),
-            ...(Array.isArray(summary.recentErrors) ? { recentErrors: redactStrs(summary.recentErrors) } : {}),
-            ...(Array.isArray(summary.recentErrorEntries) ? { recentErrorEntries: redactErrEntries(summary.recentErrorEntries) } : {}),
-            ...(Array.isArray(summary.uniqueErrors) ? { uniqueErrors: redactErrEntries(summary.uniqueErrors) } : {}),
-        };
-    }
-
-    function redactGMConversationsForPrivacy(convs: Record<string, GMConversationData>): Record<string, GMConversationData> {
-        return Object.fromEntries(Object.entries(convs || {}).map(([cid, conv]) => [cid, redactGMConversationDataForPrivacy(conv)]));
-    }
-
-    function redactStepEventForPrivacy(step: StepEvent): StepEvent {
-        const out: StepEvent = { ...step };
-        for (const k of ['detail', 'userInput', 'fullUserInput', 'aiResponse', 'fullAiResponse', 'browserSub', 'gmPromptSnippet'] as const) {
-            if (typeof out[k] === 'string') { out[k] = redactTextForPrivacy(out[k] as string); }
+        function redactGMCallForPrivacy(call: GMCallEntry): GMCallEntry {
+            const cached = calls.get(call);
+            if (cached) { return cached; }
+            const aiSnips = call.aiSnippetsByStep && typeof call.aiSnippetsByStep === 'object'
+                ? Object.fromEntries(Object.entries(call.aiSnippetsByStep).map(([k, v]) => [k, redactTextForPrivacy(String(v ?? ''))]))
+                : call.aiSnippetsByStep;
+            const result: GMCallEntry = {
+                ...call,
+                ...(call.accountEmail ? { accountEmail: getAccountHandle(call.accountEmail) } : {}),
+                ...(call.errorMessage ? { errorMessage: redactTextForPrivacy(call.errorMessage) } : {}),
+                ...(Array.isArray(call.retryErrors) ? { retryErrors: redactStrs(call.retryErrors) } : {}),
+                ...(call.systemPromptSnippet ? { systemPromptSnippet: redactTextForPrivacy(call.systemPromptSnippet) } : {}),
+                ...(call.promptSnippet ? { promptSnippet: redactTextForPrivacy(call.promptSnippet) } : {}),
+                ...(Array.isArray(call.promptSectionTitles) ? { promptSectionTitles: redactStrs(call.promptSectionTitles) } : {}),
+                ...(Array.isArray(call.userMessageAnchors) ? { userMessageAnchors: call.userMessageAnchors.map(a => ({ ...a, text: redactTextForPrivacy(a.text || '') })) } : {}),
+                ...(aiSnips !== undefined ? { aiSnippetsByStep: aiSnips } : {}),
+                ...(Array.isArray(call.checkpointSummaries) ? { checkpointSummaries: redactCheckpoints(call.checkpointSummaries) } : {}),
+                ...(Array.isArray(call.systemContextItems) ? { systemContextItems: redactSysItems(call.systemContextItems) } : {}),
+                ...(Array.isArray(call.tokenBreakdownGroups) ? { tokenBreakdownGroups: redactGroups(call.tokenBreakdownGroups) } : {}),
+            };
+            calls.set(call, result);
+            return result;
         }
-        return out;
-    }
 
-    function redactStaleStateForPrivacy(stale: SidecarStaleState): SidecarStaleState {
-        const redErr = <T extends { lastError?: string | null }>(s: T): T => (typeof s.lastError === 'string' ? { ...s, lastError: redactTextForPrivacy(s.lastError) } : s);
-        return {
-            ...redErr(stale),
-            ...(stale.sources ? { sources: { userStatus: redErr(stale.sources.userStatus), trajectories: redErr(stale.sources.trajectories) } } : {}),
-        };
+        function redactGMConversationDataForPrivacy(conv: GMConversationData): GMConversationData {
+            const cached = conversations.get(conv);
+            if (cached) { return cached; }
+            const result: GMConversationData = {
+                ...conv,
+                title: '', // Replaced once by the panel-scoped display projection.
+                calls: (conv.calls || []).map(redactGMCallForPrivacy),
+                checkpointSummaries: redactCheckpoints(conv.checkpointSummaries || [])!,
+                ...(Array.isArray(conv.systemContextItems) ? { systemContextItems: redactSysItems(conv.systemContextItems) } : {}),
+            };
+            conversations.set(conv, result);
+            return result;
+        }
+
+        function redactModelBreakdown<T extends { promptSectionTitles?: unknown[] }>(mb?: Record<string, T>): Record<string, T> {
+            return Object.fromEntries(Object.entries(mb || {}).map(([k, st]) => [
+                k, { ...st, ...(Array.isArray(st.promptSectionTitles) ? { promptSectionTitles: redactStrs(st.promptSectionTitles) } : {}) },
+            ])) as Record<string, T>;
+        }
+
+        function redactGMSummaryForPrivacy(summary: GMSummary | null): GMSummary | null {
+            if (!summary) { return null; }
+            const redactErrEntries = <T extends { message?: string }>(arr?: readonly T[]) => arr?.map(e => ({ ...e, message: redactTextForPrivacy(e.message || '') }));
+            return {
+                ...summary,
+                conversations: (summary.conversations || []).map(redactGMConversationDataForPrivacy),
+                modelBreakdown: redactModelBreakdown(summary.modelBreakdown),
+                ...(Array.isArray(summary.latestTokenBreakdown) ? { latestTokenBreakdown: redactGroups(summary.latestTokenBreakdown) } : {}),
+                ...(Array.isArray(summary.recentErrors) ? { recentErrors: redactStrs(summary.recentErrors) } : {}),
+                ...(Array.isArray(summary.recentErrorEntries) ? { recentErrorEntries: redactErrEntries(summary.recentErrorEntries) } : {}),
+                ...(Array.isArray(summary.uniqueErrors) ? { uniqueErrors: redactErrEntries(summary.uniqueErrors) } : {}),
+            };
+        }
+
+        function redactGMConversationsForPrivacy(convs: Record<string, GMConversationData>): Record<string, GMConversationData> {
+            return Object.fromEntries(Object.entries(convs || {}).map(([cid, conv]) => [cid, redactGMConversationDataForPrivacy(conv)]));
+        }
+
+        function redactStepEventForPrivacy(step: StepEvent): StepEvent {
+            const out: StepEvent = { ...step };
+            for (const k of ['detail', 'userInput', 'fullUserInput', 'aiResponse', 'fullAiResponse', 'browserSub', 'gmPromptSnippet'] as const) {
+                if (typeof out[k] === 'string') { out[k] = redactTextForPrivacy(out[k] as string); }
+            }
+            return out;
+        }
+
+        function redactStaleStateForPrivacy(stale: SidecarStaleState): SidecarStaleState {
+            const redErr = <T extends { lastError?: string | null }>(s: T): T => (typeof s.lastError === 'string' ? { ...s, lastError: redactTextForPrivacy(s.lastError) } : s);
+            return {
+                ...redErr(stale),
+                ...(stale.sources ? { sources: { userStatus: redErr(stale.sources.userStatus), trajectories: redErr(stale.sources.trajectories) } } : {}),
+            };
+        }
+
+        return { redactGMSummaryForPrivacy, redactGMConversationsForPrivacy, redactModelBreakdown, redactStepEventForPrivacy, redactStaleStateForPrivacy };
     }
 
     function buildRedactedDailyStore(snap: DailyStoreState): DailyStore {
@@ -5642,7 +5722,7 @@ export function createSidecarRuntimeProvider(
             ? { ...status, launcherStatus: lastKnownLauncherStatus } : status;
     }
 
-    function redactCdpStatusForPrivacy(cdp: CdpStatus): CdpStatus {
+    function redactCdpStatusForPrivacy(cdp: CdpStatus, redactTextForPrivacy = createTextRedactor()): CdpStatus {
         return {
             ...cdp,
             ...(cdp.targetUrl ? { targetUrl: '[Redacted Target]' } : {}),
@@ -5716,7 +5796,7 @@ export function createSidecarRuntimeProvider(
         };
     }
 
-    function redactContextBreakdownForPrivacy(bd: ContextBreakdownSnapshot | null): ContextBreakdownSnapshot | null {
+    function redactContextBreakdownForPrivacy(bd: ContextBreakdownSnapshot | null, redactTextForPrivacy: RedactText): ContextBreakdownSnapshot | null {
         if (!bd) { return null; }
         const redItems = <T extends { title: string }>(arr?: readonly T[]) => (arr || []).map(it => ({ ...it, title: redactTextForPrivacy(it.title) }));
         return { ...bd, segments: (bd.segments || []).map(seg => ({ ...seg, topItems: redItems(seg.topItems) })), largestItems: redItems(bd.largestItems) };
@@ -5781,25 +5861,13 @@ export function createSidecarRuntimeProvider(
         displayScope: DisplayScope = { host: 'standalone' },
         requestHistory?: RequestHistory,
     ) {
-        const masked = typeof privacyMaskedOverride === 'boolean'
-            ? privacyMaskedOverride
-            : isPrivacyMaskedForWindow(extractExplicitWindowId(requestedWindowId));
-        const build = () => buildDocumentParamsForMask(viewMode, langOverride, masked, requestedWindowId, displayScope, requestHistory);
-        return masked ? withCompiledTextRedactor(build) : build();
-    }
-
-    function buildDocumentParamsForMask(
-        viewMode: SidecarViewMode,
-        langOverride: Language | undefined,
-        effectivePrivacyMasked: boolean,
-        requestedWindowId: string | undefined,
-        displayScope: DisplayScope,
-        requestHistory: RequestHistory | undefined,
-    ) {
         const lang = langOverride ?? getLanguage();
         const nowMs = deps.now();
         const explicitWinId = extractExplicitWindowId(requestedWindowId);
         const winId = explicitWinId ?? activeWindowId;
+        const effectivePrivacyMasked = typeof privacyMaskedOverride === 'boolean'
+            ? privacyMaskedOverride
+            : isPrivacyMaskedForWindow(explicitWinId);
         const active = winId === activeWindowId;
         const curWin = getOrCreateWindowSelectionState(winId);
         const resolution = active ? lastResolution : resolveWindowState(curWin).resolution;
@@ -5821,7 +5889,8 @@ export function createSidecarRuntimeProvider(
         const customPricing = pricingStore.getCustom();
         const costs = liveCosts(dailyLedger, uiGmSummary, subjectId ?? undefined, customPricing, appSettings.orchestratorPricingMode);
 
-        const snapArray = formatAccountSnaps(effectivePrivacyMasked);
+        const redactTextForPrivacy = createTextRedactor();
+        const snapArray = formatAccountSnaps(effectivePrivacyMasked, redactTextForPrivacy);
 
         const rawTodayLedgerActive = dailyLedger.getTodayActive();
         const rawLedgerSettled = dailyLedger.getSettledEntries();
@@ -5853,18 +5922,18 @@ export function createSidecarRuntimeProvider(
         const outConversationOptions: ConversationOption[] = effectivePrivacyMasked
             ? pickerOptions.map(opt => ({ ...opt, title: '', workspaceLabel: '', branchName: '' }))
             : pickerOptions;
-        const outContextBreakdown = effectivePrivacyMasked ? redactContextBreakdownForPrivacy(displayBreakdown) : displayBreakdown;
-        const outGmSummary = effectivePrivacyMasked ? redactGMSummaryForPrivacy(uiGmSummary) : uiGmSummary;
-        const outGmFullSummary = effectivePrivacyMasked
-            ? (uiGmFullSummary === uiGmSummary ? outGmSummary : redactGMSummaryForPrivacy(uiGmFullSummary))
-            : uiGmFullSummary;
+        const redactor = effectivePrivacyMasked ? createDocumentRedactor(redactTextForPrivacy) : null;
+        const outContextBreakdown = effectivePrivacyMasked ? redactContextBreakdownForPrivacy(displayBreakdown, redactTextForPrivacy) : displayBreakdown;
+        const outGmSummary = redactor ? redactor.redactGMSummaryForPrivacy(uiGmSummary) : uiGmSummary;
+        const outGmFullSummary = uiGmFullSummary === uiGmSummary
+            ? outGmSummary : redactor ? redactor.redactGMSummaryForPrivacy(uiGmFullSummary) : uiGmFullSummary;
         const gmConversations = store?.getLiveGMConversations(uiGmFullSummary?.conversations) ?? {};
-        const outGmConversations = effectivePrivacyMasked ? redactGMConversationsForPrivacy(gmConversations) : gmConversations;
+        const outGmConversations = redactor ? redactor.redactGMConversationsForPrivacy(gmConversations) : gmConversations;
         const rawActivitySummary = activityTracker.getSummary();
-        const outActivitySummary = effectivePrivacyMasked && rawActivitySummary
-            ? { ...rawActivitySummary, recentSteps: (rawActivitySummary.recentSteps || []).map(redactStepEventForPrivacy), ...(rawActivitySummary.gmModelBreakdown ? { gmModelBreakdown: redactModelBreakdown(rawActivitySummary.gmModelBreakdown) } : {}) }
+        const outActivitySummary = redactor && rawActivitySummary
+            ? { ...rawActivitySummary, recentSteps: (rawActivitySummary.recentSteps || []).map(redactor.redactStepEventForPrivacy), ...(rawActivitySummary.gmModelBreakdown ? { gmModelBreakdown: redactor.redactModelBreakdown(rawActivitySummary.gmModelBreakdown) } : {}) }
             : rawActivitySummary;
-        const outStaleState = effectivePrivacyMasked ? redactStaleStateForPrivacy(staleState) : staleState;
+        const outStaleState = redactor ? redactor.redactStaleStateForPrivacy(staleState) : staleState;
         const outBillingDays = effectivePrivacyMasked ? redactBillingDaysForPrivacy(billingDaysMap) : { ...billingDaysMap };
         const outActiveAccountKey = effectivePrivacyMasked ? activeAccountHandle : activeEmail;
         const workspaceUri = windowRoots(winId)[0] || '';
@@ -5872,7 +5941,7 @@ export function createSidecarRuntimeProvider(
         const rawStorageDiag = getStorageDiagnostics();
         const outStorageDiag: StorageDiagnostics = effectivePrivacyMasked ? { ...rawStorageDiag, stateFilePath: '[Redacted State Path]' } : rawStorageDiag;
         const rawCdpStatus = getPublishedCdpStatus();
-        const outCdpStatus = effectivePrivacyMasked ? redactCdpStatusForPrivacy(rawCdpStatus) : rawCdpStatus;
+        const outCdpStatus = effectivePrivacyMasked ? redactCdpStatusForPrivacy(rawCdpStatus, redactTextForPrivacy) : rawCdpStatus;
         const publication = durableState.historyPublication;
         const archiveState = publication.status === 'blocked' ? 'unavailable'
             : publication.status === 'pending' ? (publication.generation ? 'unavailable' : 'checking') : undefined;
@@ -5904,7 +5973,7 @@ export function createSidecarRuntimeProvider(
                 memberIds: g.memberIds.map(opaqueLedgerIdentity),
             }))
             : undefined;
-        const baseCalendarOptions = buildCalendarRenderOptions(nowMs, effectivePrivacyMasked);
+        const baseCalendarOptions = buildCalendarRenderOptions(nowMs, effectivePrivacyMasked, redactTextForPrivacy);
         const calendarOptions: CalendarRenderOptions = effectivePrivacyMasked
             ? {
                 ...baseCalendarOptions,
@@ -5964,7 +6033,7 @@ export function createSidecarRuntimeProvider(
             privacyMasked: effectivePrivacyMasked,
             nowMs,
             activeModelId: usage?.model ?? null,
-        });
+        }, redactTextForPrivacy);
         const agyUsageCliStatus = quotaCapSummary.agyUsageCliStatus;
         const showQuotaValue = Boolean(appSettings.showQuotaValue);
         const outQuotaRunways = isInactiveSelected ? {} : quotaRunways;
@@ -6108,7 +6177,6 @@ export function createSidecarRuntimeProvider(
         const winId = winKnown ? explicitWinId! : activeWindowId;
         const active = winId === activeWindowId && (!explicitWinId || winKnown);
         const effectiveMasked = masked || (Boolean(explicitWinId) && !winKnown && windowSelectionStates.size > 0);
-        if (effectiveMasked && !activeTextRedactor) { return withCompiledTextRedactor(() => buildContextReportText(lang, effectiveMasked, requestedWindowId)); }
         const curWin = getOrCreateWindowSelectionState(winId);
         const resolution = active
             ? lastResolution
@@ -6124,8 +6192,9 @@ export function createSidecarRuntimeProvider(
             effectiveBudgetTokens: scopedUsage?.contextLimit,
             currentStepCount: scopedUsage?.stepCount ?? 0,
         });
+        const redactTextForPrivacy = createTextRedactor();
         const snapshot = effectiveMasked
-            ? redactContextBreakdownForPrivacy(rawSnapshot)!
+            ? redactContextBreakdownForPrivacy(rawSnapshot, redactTextForPrivacy)!
             : rawSnapshot;
         const rawTitle = scopedUsage?.title || scopedTraj?.summary || resolution.target?.summary || undefined;
         const rawBranch = scopedUsage?.branchName || scopedTraj?.branchName || resolution.target?.branchName || undefined;
@@ -6150,7 +6219,7 @@ export function createSidecarRuntimeProvider(
                 privacyMasked: effectiveMasked,
                 nowMs: deps.now(),
                 activeModelId: scopedUsage?.model ?? null,
-            })),
+            }, redactTextForPrivacy)),
         }, lang);
         return effectiveMasked ? redactTextForPrivacy(report) : report;
     }
@@ -6163,7 +6232,6 @@ export function createSidecarRuntimeProvider(
         const explicitWinId = extractExplicitWindowId(windowId);
         const winId = explicitWinId ?? activeWindowId;
         const masked = typeof privacyOverride === 'boolean' ? privacyOverride : isPrivacyMaskedForWindow(explicitWinId);
-        if (masked && !activeTextRedactor) { return withCompiledTextRedactor(() => buildHandoffV2ForCurrentSubject(lang, windowId, masked)); }
         const active = winId === activeWindowId;
         const curWin = getOrCreateWindowSelectionState(winId);
         const resolution = active ? lastResolution : resolveWindowState(curWin).resolution;
@@ -6209,7 +6277,7 @@ export function createSidecarRuntimeProvider(
                 }
                 : null,
             privacyMasked: masked,
-            redactText: redactTextForPrivacy,
+            redactText: createTextRedactor(),
             lang,
         });
     }
@@ -7110,71 +7178,36 @@ export function createSidecarRuntimeProvider(
                 } else {
                     workspacesByWindow.set(winId, cleanUris);
                 }
-                let workspaceReset = false;
+                let resetWorkspace = false;
                 if (verifiedWorkspaceWindow) {
-                    const priorWindow = activeWindowId;
-                    const priorActiveState = windowSelectionStates.get(priorWindow);
-                    const priorHasExplicitFocus = focusReceiptByWindow.has(priorWindow)
-                        || priorActiveState?.observedHostFocus?.authority === 'cdp_passive';
-                    // Verified SDK panels without a host focus callback (such as the SIDEBAR /full view)
-                    // still register workspace roots. Claim activeWindowId from a retired window, the
-                    // unfocused boot placeholder, or an earlier unfocused SDK window so this panel owns
-                    // live telemetry, breakdown, and workspace persistence without stealing focused panes.
-                    const canClaimActive = winId !== activeWindowId && (
-                        retiredActiveWindow === priorWindow
-                        || (
-                            priorWindow === 'default'
-                            && !priorHasExplicitFocus
-                            && !monitors.has('default')
-                            && !workspacesByWindow.has('default')
-                        )
-                        || (
-                            priorWindow !== 'default'
-                            && !priorHasExplicitFocus
-                        )
-                    );
                     const prior = monitors.get(winId);
-                    if (canClaimActive) {
-                        const priorState = getOrCreateWindowSelectionState(winId);
-                        const hasExplicitWinSelection = Boolean(
-                            prior
-                            || pinsByWindow.has(winId)
-                            || priorState.lockToMainAgent
-                            || priorState.lockedRootId
-                            || priorState.inspectedMemberId
-                            || priorState.observedHostFocus,
-                        );
-                        const firstAlias = priorWindow === 'default' && !hasExplicitWinSelection && priorActiveState;
-                        const destination = firstAlias ? { ...priorActiveState, windowId: winId } : priorState;
-                        activeWindowId = winId;
-                        setWindowSelectionState(destination);
-                        if (firstAlias && pinnedConversationId && !pinsByWindow.has(winId)) {
-                            pinsByWindow.set(winId, pinnedConversationId);
-                        }
-                        pinnedConversationId = pinsByWindow.get(winId) ?? null;
-                        if (retiredActiveWindow === priorWindow) {
-                            releasePanel(priorWindow);
-                            retiredActiveWindow = undefined;
-                        }
-                    }
                     const roots = canonicalWorkspaceRoots(action.workspaceUris, workspaceOptions);
                     const rootsChanged = !prior || JSON.stringify(prior.scope.roots) !== JSON.stringify(roots);
                     if (rootsChanged) {
                         const store = prior?.store ?? new MonitorStore(winId);
                         const { scope } = store.bindWorkspace(durableState, action.workspaceUris, workspaceOptions);
                         monitors.set(winId, { store, scope });
+                        pairedPinReadings.delete(getOrCreateWindowSelectionState(winId));
+                        // A pin belongs to the registered workspace. A refresh after
+                        // rebinding must not silently read the previous workspace.
+                        const pin = pinsByWindow.get(winId);
+                        if (prior && pin && !attributedWorkspaceIds(roots, allTrajectories, workspaceOptions).has(pin)) {
+                            pinsByWindow.delete(winId);
+                            if (winId === activeWindowId) { pinnedConversationId = null; }
+                        }
                     }
-                    if (winId === activeWindowId && (canClaimActive || rootsChanged)) {
+                    const claimed = claimWorkspaceWindow(winId, !prior, roots.length > 0);
+                    if (winId === activeWindowId && (claimed || rootsChanged)) {
                         resetActiveWorkspace();
-                        workspaceReset = true;
+                        resetWorkspace = true;
                     }
                 }
                 selectionRevision++;
                 const resolved = recomputeConversationResolution(winId);
-                if (workspaceReset && winId === activeWindowId && cachedLsInfo && allTrajectories.length > 0) {
-                    const myEpoch = backendEpoch, mySelGen = selectionGeneration;
-                    await syncActiveTelemetryForResolved(resolved, myEpoch, mySelGen, { allowSkipSameId: false });
-                    if (myEpoch === backendEpoch && mySelGen === selectionGeneration && winId === activeWindowId) {
+                if (resetWorkspace && cachedLsInfo && allTrajectories.length && !(hasUnverifiedBackendConfigs && currentAccountEmail)) {
+                    const workspace = captureWorkspace(), epoch = backendEpoch, generation = selectionGeneration;
+                    await syncActiveTelemetryForResolved(resolved, epoch, generation, { allowSkipSameId: false });
+                    if (workspace.current(epoch) && generation === selectionGeneration) {
                         publishCurrentObservation(deps.now(), winId);
                         pushOverlayPayloadAsync();
                     }
@@ -7255,16 +7288,9 @@ export function createSidecarRuntimeProvider(
 
             case 'refresh': {
                 await runPollCycle(true, verifiedWorkspaceWindow && reqWindowId === activeWindowId, true);
-                if (
-                    reqWindowId
-                    && reqWindowId !== activeWindowId
-                    && (panel?.authScope === 'standalone' || panel?.authScope === 'sdk')
-                    && pinsByWindow.has(reqWindowId)
-                ) {
-                    const winResolved = recomputeConversationResolution(reqWindowId);
-                    if (winResolved.mode === 'pinned' && winResolved.cascadeId && winResolved.cascadeId !== currentUsage?.cascadeId) {
-                        await readPairedPin(reqWindowId, winResolved);
-                    }
+                if (reqWindowId && reqWindowId !== activeWindowId && pinsByWindow.has(reqWindowId)
+                    && (verifiedWorkspaceWindow || panel?.authScope === 'standalone')) {
+                    await readPairedPin(reqWindowId, recomputeConversationResolution(reqWindowId));
                 }
                 await syncPanelState();
                 return {
@@ -7332,8 +7358,8 @@ export function createSidecarRuntimeProvider(
                 if (winId !== activeWindowId) {
                     const resolved = recomputeConversationResolution(winId);
                     bumpStateRevision();
-                    const isPairedPanel = panel?.authScope === 'standalone' || panel?.authScope === 'sdk';
-                    if (pin && isPairedPanel && resolved.cascadeId === pin && !await readPairedPin(winId, resolved)) {
+                    if (pin && (verifiedWorkspaceWindow || panel?.authScope === 'standalone')
+                        && resolved.cascadeId === pin && !await readPairedPin(winId, resolved)) {
                         return { ok: true, result: { superseded: true }, snapshot: actionSnapshot() };
                     }
                     return { ok: true, result: { pinnedConversationId: pin, activeConversationId: resolved.cascadeId, mode: resolved.mode }, snapshot: actionSnapshot() };
@@ -7815,7 +7841,7 @@ export function createSidecarRuntimeProvider(
                     accountHandle: isRealEstAcct
                         ? getAccountHandle(effectiveRes.estimatorAccountKey)
                         : undefined,
-                    redactFn: redactTextForPrivacy,
+                    redactFn: createTextRedactor(),
                 });
                 return {
                     ok: effectiveRes.ok,
@@ -8470,7 +8496,8 @@ export function createSidecarRuntimeProvider(
                     return fail(409, tBi('History unavailable. Refresh to retry.', '历史暂不可用，请刷新重试。'));
                 }
                 const liveMasked = getLiveReqMasked();
-                const baseOpts = buildCalendarRenderOptions(nowMs, liveMasked);
+                const redactTextForPrivacy = createTextRedactor();
+                const baseOpts = buildCalendarRenderOptions(nowMs, liveMasked, redactTextForPrivacy);
                 const sourceFilter: CalendarSourceFilter = (reqSrc === 'all' || reqSrc === 'app' || reqSrc === 'ide' || reqSrc === 'cli') ? reqSrc : (baseOpts.sourceFilter ?? calendarSourceFilter);
                 const rawStart = String(action.startDate ?? action.rangeStart ?? '').trim();
                 const rawEnd = String(action.endDate ?? action.rangeEnd ?? '').trim();
@@ -8525,24 +8552,21 @@ export function createSidecarRuntimeProvider(
                 };
                 const bundle = buildCalendarExportData(exportStore, calendarYear, calendarMonth, mergedOpts);
                 const rows = bundle.rows;
-                const formatExportContent = () => {
-                    if (fmt === 'markdown') {
-                        const rawMd = rows.length === 0 ? '' : bundle.markdown;
-                        return liveMasked && rawMd ? redactTextForPrivacy(rawMd) : rawMd;
+                let content: string;
+                if (fmt === 'markdown') {
+                    const rawMd = rows.length === 0 ? '' : bundle.markdown;
+                    content = liveMasked && rawMd ? redactTextForPrivacy(rawMd) : rawMd;
+                } else if (fmt === 'csv') {
+                    content = liveMasked && bundle.csv ? redactTextForPrivacy(bundle.csv) : bundle.csv;
+                } else if (liveMasked && bundle.json) {
+                    try {
+                        content = JSON.stringify(scrubJsonValuesOnly(JSON.parse(bundle.json)), null, 2);
+                    } catch {
+                        content = redactTextForPrivacy(bundle.json);
                     }
-                    if (fmt === 'csv') {
-                        return liveMasked && bundle.csv ? redactTextForPrivacy(bundle.csv) : bundle.csv;
-                    }
-                    if (liveMasked && bundle.json) {
-                        try {
-                            return JSON.stringify(scrubJsonValuesOnly(JSON.parse(bundle.json)), null, 2);
-                        } catch {
-                            return redactTextForPrivacy(bundle.json);
-                        }
-                    }
-                    return bundle.json;
-                };
-                const content = liveMasked ? withCompiledTextRedactor(formatExportContent) : formatExportContent();
+                } else {
+                    content = bundle.json;
+                }
                 return { ok: true, filename, content, mimeType, result: { filename, content, mimeType, rowCount: rows.length } };
             }
 
@@ -8599,7 +8623,8 @@ export function createSidecarRuntimeProvider(
                 if (!isReveal && enabled && cdpStatus.state === 'connected') {
                     cdpStatus = await overlayManager.updatePayload(buildCdpOverlayPayload(deps.now(), activeWindowId, true)).catch(() => cdpStatus);
                 }
-                const outCdpStatus = reqMasked ? redactCdpStatusForPrivacy({ ...cdpStatus, launcherStatus: launcherRes.status }) : { ...cdpStatus, launcherStatus: launcherRes.status };
+                const redactTextForPrivacy = createTextRedactor();
+                const outCdpStatus = reqMasked ? redactCdpStatusForPrivacy({ ...cdpStatus, launcherStatus: launcherRes.status }, redactTextForPrivacy) : { ...cdpStatus, launcherStatus: launcherRes.status };
                 if (!isReveal) { bumpStateRevision(); }
                 const errOut = launcherRes.error ? (reqMasked ? redactTextForPrivacy(launcherRes.error) : launcherRes.error) : undefined;
                 const launcherMsg: Record<string, unknown> = {

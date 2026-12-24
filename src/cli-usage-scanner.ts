@@ -58,7 +58,7 @@ import {
     type GMModelCycleStats,
 } from './daily-store';
 import { toLocalDateKey, type UsageSurface } from './daily-ledger';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from './telemetry-metrics';
+import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS, isValidDecodeSpeedSample } from './core/speed-sample';
 
 // ─── Multi-Currency & Subscription Presets (Re-exported from Shared Core) ───
 
@@ -213,6 +213,8 @@ export interface CliModelDayStats {
     avgTTFT: number;
     avgStreaming?: number;
     avgGenTokPerSec?: number;
+    timedOutputTokens?: number;
+    timedStreamingSeconds?: number;
     cacheHitRate: number;
     tokenCacheHitRate?: number;
 }
@@ -2237,7 +2239,7 @@ export function aggregateCliCallsByDay(
         if (c.streamingSeconds > 0) {
             m.streamingSum += c.streamingSeconds;
             m.streamingCount++;
-            if (c.streamingSeconds >= MIN_STREAM_SECONDS && c.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+            if (isValidDecodeSpeedSample(c.outputTokens, c.streamingSeconds, c.ttftSeconds)) {
                 m.timedOutput += c.outputTokens;
                 m.timedStream += c.streamingSeconds;
             }
@@ -2269,6 +2271,8 @@ export function aggregateCliCallsByDay(
             }
             if (m.timedStream >= MIN_STREAM_SECONDS && m.timedOutput >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
                 entry.avgGenTokPerSec = m.timedOutput / m.timedStream;
+                entry.timedOutputTokens = m.timedOutput;
+                entry.timedStreamingSeconds = m.timedStream;
             }
             if (promptTotal > 0) {
                 entry.tokenCacheHitRate = Math.min(1, Math.max(0, m.cacheReadTokens / promptTotal));
@@ -2313,6 +2317,10 @@ export function cliDayRecordToDailyRecord(cliDay: CliDailyUsageRecord): DailyRec
         if (ms.estimatedCost > 0) { row.estimatedCost = ms.estimatedCost; }
         if (ms.avgStreaming !== undefined && ms.avgStreaming > 0) { row.avgStreaming = ms.avgStreaming; }
         if (ms.avgGenTokPerSec !== undefined && ms.avgGenTokPerSec > 0) { row.avgGenTokPerSec = ms.avgGenTokPerSec; }
+        if (ms.timedOutputTokens && ms.timedStreamingSeconds) {
+            row.timedOutputTokens = ms.timedOutputTokens;
+            row.timedStreamingSeconds = ms.timedStreamingSeconds;
+        }
         if (ms.tokenCacheHitRate !== undefined) { row.tokenCacheHitRate = ms.tokenCacheHitRate; }
         gmModelStats[name] = row;
     }

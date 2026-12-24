@@ -61,7 +61,7 @@ Compare the same chat or Swarm member after the same refresh. Check the model an
 
 | Reading | What to compare |
 | --- | --- |
-| Speed | **Latest call** is one sample. **Chat weighted** and **Avg** use total output divided by total time across valid samples. Decode uses streaming time; end-to-end also includes time to first token (TTFT). **Waiting for first token** and **Short sample** are not zero speed. |
+| Speed | **Latest call** is one sample. **Chat weighted** and **Avg** use total output divided by total time across valid samples. Decode uses streaming time. End-to-end also includes time to first token (TTFT). A [suspected burst of buffered output](telemetry-and-pricing.md#speed) can have a valid end-to-end speed even when decode speed is unavailable. **Waiting for first token** and **Short sample** indicate insufficient timing data. |
 | Cache | **Recent Cache Hit** normally describes the first model call of the latest turn. Below 10% counts as **Cold**. The average and HUD use the share of prompt tokens read from cache across measured calls in this chat. A cold start can coexist with a high average. If cache reads were not reported, the first call can still show `0%`; that alone does not prove a miss. |
 | Quota | The bar follows your chosen **remaining** or **used** direction. The outer ring beside the input always shows **used** for the window with the least remaining across all pools. Optional amounts are estimates. |
 

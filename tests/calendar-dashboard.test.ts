@@ -3,7 +3,7 @@ import { DailyLedger } from '../src/daily-ledger';
 import { DailyStore } from '../src/daily-store';
 import { PricingStore } from '../src/pricing-store';
 import { parseGMEntry } from '../src/gm/parser';
-import { buildCalendarDashboardContent, buildCalendarTabContent } from '../src/webview-calendar-tab';
+import { buildCalendarDashboardContent, buildCalendarExportData, buildCalendarTabContent } from '../src/webview-calendar-tab';
 import { buildMonitorTabsPayload } from '../src/webview-document';
 
 const now = new Date(2026, 10, 27, 12);
@@ -71,6 +71,23 @@ describe('daily publication and independent records', () => {
 });
 
 describe('calendar dashboard and preview', () => {
+    it('weights speed by measured decode output while keeping old cycles and full token totals', () => {
+        const store = new DailyStore();
+        const cycles = [
+            { calls: 2, outputTokens: 1100, avgGenTokPerSec: 100, timedOutputTokens: 100, timedStreamingSeconds: 1 },
+            { calls: 1, outputTokens: 100, avgGenTokPerSec: 50 },
+        ].map((row, i) => ({
+            startTime: new Date(+now - (2 - i) * 60_000).toISOString(), endTime: new Date(+now - (1 - i) * 60_000).toISOString(),
+            totalReasoning: 0, totalToolCalls: 0, totalErrors: 0, totalInputTokens: 0, totalOutputTokens: row.outputTokens,
+            estSteps: 1, modelNames: ['Model'], gmTotalCalls: row.calls, gmTotalTokens: row.outputTokens,
+            gmModelStats: { Model: { ...row, credits: 0, inputTokens: 0, thinkingTokens: 0, cacheHitRate: 0, avgTTFT: 1 } },
+        }));
+        store.restoreSnapshot({ version: 1, records: { [date]: { date, cycles } } });
+        const [row] = buildCalendarExportData(store, 2026, 11, { now }).rows;
+        expect(row.outputTokens).toBe(1200);
+        expect(row.avgGenTokPerSec).toBeCloseTo(200 / 3);
+    });
+
     it.each(['ide', 'app-sidecar'] as const)('keeps the standard heatmap and day selection on %s', surface => {
         const store = new DailyStore();
         const date = '2026-11-27';

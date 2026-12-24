@@ -522,7 +522,12 @@ function aggregateRecordForSource(
                     g.ttftSum += gm.avgTTFT * weight;
                     g.ttftWeight += weight;
                 }
-                if (typeof gm.avgGenTokPerSec === 'number' && Number.isFinite(gm.avgGenTokPerSec) && gm.avgGenTokPerSec > 0) {
+                // Legacy cycles only have a rate. New cycles carry the exact decode-eligible weights.
+                const timedOut = safeInt(gm.timedOutputTokens), timedStream = safeInt(gm.timedStreamingSeconds);
+                if (timedOut > 0 && timedOut <= mOut && timedStream > 0) {
+                    g.speedOutputSum += timedOut;
+                    g.speedTimeSum += timedStream;
+                } else if (typeof gm.avgGenTokPerSec === 'number' && Number.isFinite(gm.avgGenTokPerSec) && gm.avgGenTokPerSec > 0) {
                     if (mOut > 0) {
                         g.speedOutputSum += mOut;
                         g.speedTimeSum += mOut / gm.avgGenTokPerSec;

@@ -42,7 +42,7 @@ import {
     buildSummaryFromConversations, copySummary, normalizeGMSummary, sameGMSummaryContent,
     summaryDisplayNames, parseErrorCode, normalizeErrorMessage, MAX_RECENT_ERRORS,
 } from './summary';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from '../telemetry-metrics';
+import { isValidDecodeSpeedSample } from '../core/speed-sample';
 import {
     LATE_CROSS_MIDNIGHT_WINDOW_MS,
     toLocalDateKey,
@@ -1017,7 +1017,7 @@ export class GMTracker {
             totalCache: number; totalCacheCreation: number; totalCredits: number;
             ttftCount: number; ttftSum: number; minTTFT: number; maxTTFT: number;
             streamCount: number; streamSum: number;
-            timedOutputTokens: number; timedStreamingSeconds: number;
+            timedOutputTokens: number; timedStreamingSeconds: number; speedSampleCount: number;
             cacheHits: number;
             responseModel: string; apiProvider: string;
             completionConfig: GMCompletionConfig | null;
@@ -1218,7 +1218,7 @@ export class GMTracker {
                         totalCache: 0, totalCacheCreation: 0, totalCredits: 0,
                         ttftCount: 0, ttftSum: 0, minTTFT: Infinity, maxTTFT: 0,
                         streamCount: 0, streamSum: 0,
-                        timedOutputTokens: 0, timedStreamingSeconds: 0,
+                        timedOutputTokens: 0, timedStreamingSeconds: 0, speedSampleCount: 0,
                         cacheHits: 0,
                         responseModel: c.responseModel,
                         apiProvider: c.apiProvider,
@@ -1255,7 +1255,8 @@ export class GMTracker {
                     agg.streamCount++;
                     agg.streamSum += c.streamingSeconds;
                 }
-                if (c.streamingSeconds >= MIN_STREAM_SECONDS && c.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+                if (isValidDecodeSpeedSample(c.outputTokens, c.streamingSeconds, c.ttftSeconds)) {
+                    agg.speedSampleCount++;
                     agg.timedOutputTokens += c.outputTokens;
                     agg.timedStreamingSeconds += c.streamingSeconds;
                 }
@@ -1332,6 +1333,7 @@ export class GMTracker {
                 cacheHitRate: agg.callCount > 0 ? agg.cacheHits / agg.callCount : 0,
                 ttftSampleCount: agg.ttftCount,
                 streamingSampleCount: agg.streamCount,
+                speedSampleCount: agg.speedSampleCount,
                 timedOutputTokens: agg.timedOutputTokens,
                 timedStreamingSeconds: agg.timedStreamingSeconds,
                 cacheHitCalls: agg.cacheHits,

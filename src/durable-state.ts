@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { isValidDecodeSpeedSample } from './core/speed-sample';
 import { defaultPaletteProfile, mutatePalette, parsePaletteProfile, type PaletteProfile } from './core/palette-profile';
 import { DEFAULT_TOP_BAR_QUOTA_SETTINGS, topBarQuotaSettings, type TopBarQuotaSettings } from './core/topbar-quota-settings';
 import {
@@ -801,8 +802,6 @@ function mergeAccountSnapshotArrays3Way(
 const SETTLED_TIMESTAMP_DRIFT_TOLERANCE_MS = 60_000;
 const QUOTA_RUNWAY_RESET_SHIFT_TOLERANCE_MS = 60_000;
 const QUOTA_RUNWAY_MAX_SAMPLES = 200;
-const LEDGER_SPEED_MIN_STREAM_SECONDS = 0.05;
-const LEDGER_SPEED_MIN_OUTPUT_TOKENS = 2;
 
 function toFiniteNumber(value: unknown, fallback = 0): number {
     return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
@@ -1588,7 +1587,7 @@ function addCallToMergedModelStats(target: Record<string, number>, call: Record<
         target.streamingSum += streamingSeconds;
         target.streamingCount += 1;
         const outputTokens = toFiniteNumber(call.outputTokens, 0);
-        if (streamingSeconds >= LEDGER_SPEED_MIN_STREAM_SECONDS && outputTokens >= LEDGER_SPEED_MIN_OUTPUT_TOKENS) {
+        if (isValidDecodeSpeedSample(outputTokens, streamingSeconds, ttftSeconds)) {
             target.timedOutputTokens += outputTokens;
             target.timedStreamingSeconds += streamingSeconds;
         }

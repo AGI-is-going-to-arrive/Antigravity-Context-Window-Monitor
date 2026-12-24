@@ -255,7 +255,9 @@ export interface GMModelStats extends CacheWriteTotals {
     ttftSampleCount?: number;
     /** Number of calls with valid streamingSeconds > 0 (prevents 0-streaming dilution on merge) */
     streamingSampleCount?: number;
-    /** Sum of outputTokens across speed-valid calls (streamingSeconds >= 0.05 && outputTokens >= 2) */
+    /** Calls contributing to the timed sums. Legacy summaries may omit this count. */
+    speedSampleCount?: number;
+    /** Sum of outputTokens across valid decode measurements, excluding suspected buffered bursts */
     timedOutputTokens?: number;
     /** Sum of streamingSeconds across speed-valid calls */
     timedStreamingSeconds?: number;
@@ -640,12 +642,12 @@ export function slimCompletion(config?: GMCompletionConfig | null): GMCompletion
 
 export function slimModelStats(stats: GMModelStats): GMModelStats {
     const { callCount, stepsCovered, totalInputTokens, totalOutputTokens, totalThinkingTokens, totalCacheRead, totalCacheCreation, totalCredits,
-        avgTTFT, minTTFT, maxTTFT, avgStreaming, cacheHitRate, ttftSampleCount, streamingSampleCount, timedOutputTokens, timedStreamingSeconds,
+        avgTTFT, minTTFT, maxTTFT, avgStreaming, cacheHitRate, ttftSampleCount, streamingSampleCount, speedSampleCount, timedOutputTokens, timedStreamingSeconds,
         cacheHitCalls, responseModel, apiProvider, hasSystemPrompt, toolCount, totalRetries, errorCount, creditCallCount, exactCallCount,
         placeholderOnlyCalls, contextWindowCapacity } = stats;
     return { callCount, stepsCovered, totalInputTokens, totalOutputTokens, totalThinkingTokens, totalCacheRead, totalCacheCreation, totalCredits,
         ...cacheWriteTotals(stats.totalCacheCreation5m, stats.totalCacheCreation1h),
-        avgTTFT, minTTFT, maxTTFT, avgStreaming, cacheHitRate, ttftSampleCount, streamingSampleCount, timedOutputTokens, timedStreamingSeconds,
+        avgTTFT, minTTFT, maxTTFT, avgStreaming, cacheHitRate, ttftSampleCount, streamingSampleCount, speedSampleCount, timedOutputTokens, timedStreamingSeconds,
         cacheHitCalls, responseModel, apiProvider, hasSystemPrompt, toolCount, totalRetries, errorCount, creditCallCount, exactCallCount,
         placeholderOnlyCalls, contextWindowCapacity, promptSectionTitles: [], completionConfig: slimCompletion(stats.completionConfig) };
 }

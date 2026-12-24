@@ -88,6 +88,8 @@ import {
 import {
     PromptCacheTtlTracker,
     computeWeightedSpeedMetric,
+    evaluateModelCallSpeed,
+    isInternalCompactionCall,
     type PromptCacheTtlEvaluation,
     type WeightedSpeedMetricSummary,
 } from './telemetry-metrics';
@@ -731,15 +733,18 @@ function computeScopedConversationSpeed(
     }
     const metric = computeWeightedSpeedMetric(conv.calls, speedMode, { isStreaming });
     const latestCall = conv.calls[conv.calls.length - 1];
-    const isLatestCallValidForMode = Boolean(
-        latestCall
-        && typeof latestCall.outputTokens === 'number' && latestCall.outputTokens >= 8
-        && typeof latestCall.streamingSeconds === 'number' && latestCall.streamingSeconds >= 0.3
-        && (speedMode === 'decode' || (typeof latestCall.ttftSeconds === 'number' && Number.isFinite(latestCall.ttftSeconds) && latestCall.ttftSeconds > 0)),
-    );
-    if (isLatestCallValidForMode && metric.latestTokPerSec !== null && Number.isFinite(metric.latestTokPerSec) && metric.latestTokPerSec > 0) {
+    const latestSpeed = latestCall && !isInternalCompactionCall(latestCall)
+        ? evaluateModelCallSpeed({
+            outputTokens: latestCall.outputTokens,
+            streamingSeconds: latestCall.streamingSeconds,
+            ttftSeconds: latestCall.ttftSeconds,
+            mode: speedMode,
+            minOutputTokens: 8,
+        }).displaySpeed
+        : null;
+    if (latestSpeed !== null && latestSpeed > 0 && latestSpeed === metric.latestTokPerSec) {
         return {
-            tps: metric.latestTokPerSec,
+            tps: latestSpeed,
             scope: 'latest_call',
             callId: latestCall?.executionId || `${conv.cascadeId}:${conv.calls.length - 1}`,
             metric,

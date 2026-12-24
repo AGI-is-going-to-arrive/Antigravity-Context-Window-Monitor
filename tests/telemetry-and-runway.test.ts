@@ -27,11 +27,13 @@ import {
     evaluateEmpiricalCacheWarmth,
     evaluateModelCallSpeed,
     evaluatePromptCacheTtl,
+    evaluateSpeedSample,
     filterGmAnomalies,
     formatBoundedCachePct,
     formatCachePercent,
     formatLatency,
     formatSpeed,
+    isBufferedTtftDecodeSample,
     isInternalCompactionCall,
     MIN_OUTPUT_TOKENS_FOR_SPEED,
     MIN_STREAM_SECONDS,
@@ -65,9 +67,11 @@ import {
     normalizeWorkspaceKey,
     UNATTRIBUTED_WORKSPACE_KEY,
 } from '../src/daily-ledger';
-import { DailyStore, type DailyStoreState } from '../src/daily-store';
+import { aggregateCliCallsByDay, cliDayRecordToDailyRecord } from '../src/cli-usage-scanner';
+import { DailyStore, mergeLateCallsIntoCycle, type DailyStoreState } from '../src/daily-store';
 import { buildGMSummaryFromLedger, flushLateDaysToDailyStore, performDailyArchivalAsync } from '../src/daily-archival';
-import { ledgerDedupKey } from '../src/gm/tracker';
+import { GMTracker, ledgerDedupKey } from '../src/gm/tracker';
+import { buildSummaryFromConversations, mergeGMModelStats } from '../src/gm/summary';
 import type { ActivitySummary } from '../src/activity-tracker';
 import * as vscode from 'vscode';
 import { getLanguage, setLanguageToState, tBiHtml } from '../src/i18n';
@@ -87,7 +91,7 @@ import {
 import { StatusBarManager } from '../src/statusbar';
 import type { ModelConfig } from '../src/models';
 import type { ContextUsage } from '../src/tracker';
-import { buildCalendarTabContent } from '../src/webview-calendar-tab';
+import { buildCalendarExportData, buildCalendarTabContent } from '../src/webview-calendar-tab';
 import { buildOverviewTabContent } from '../src/webview-overview-tab';
 
 describe('[telemetry-metrics]', () => {
@@ -585,6 +589,39 @@ describe('[telemetry-metrics]', () => {
             ]);
             expect(agg.hasThinking).toBe(true);
             expect(agg.weightedVisibleTokPerSec).toBeCloseTo(67 / 2.0, 10);
+        });
+
+        it('suppresses old single-call burst summaries without guessing from mixed averages', () => {
+            const old = makeModelStats({ callCount: 1, totalOutputTokens: 12_956, avgStreaming: 0.339, avgTTFT: 72.015 });
+            expect(computeTelemetryAggregateFromModelStats({ old }).weightedGenTokPerSec).toBeNull();
+            const timed = { ...old, timedOutputTokens: 12_956, timedStreamingSeconds: 0.339 };
+            expect(computeTelemetryAggregateFromModelStats({ timed }).weightedGenTokPerSec).toBeNull();
+            const mixed = { ...old, callCount: 2, timedOutputTokens: 200, timedStreamingSeconds: 1 };
+            expect(computeTelemetryAggregateFromModelStats({ mixed }).weightedGenTokPerSec).toBe(200);
+        });
+
+        it('retains decode coverage through GM aggregation, serialization and restore', ({ onTestFinished }) => {
+            vi.useFakeTimers();
+            vi.setSystemTime(new Date('2026-10-15T10:05:00.000Z'));
+            onTestFinished(() => { vi.useRealTimers(); });
+            const conv: GMConversationData = {
+                cascadeId: 'mixed', title: '', totalSteps: 2, coveredSteps: 2, coverageRate: 1, checkpointSummaries: [],
+                calls: [makeCall(), makeCall({ executionId: 'burst', outputTokens: 1_600, streamingSeconds: 0.5, ttftSeconds: 10 })],
+            };
+            const tracker = new GMTracker();
+            tracker['_cache'].set(conv.cascadeId, conv);
+            const summary = buildSummaryFromConversations([conv], conv.calls[0].createdAt)!;
+            const expected = { streamingSampleCount: 2, speedSampleCount: 1, weightedGenTokPerSec: 100,
+                decodeSpeedCoverage: { measuredCount: 1, totalCount: 2, coverageRatio: 0.5 } };
+            expect(computeTelemetryAggregateFromModelStats(summary.modelBreakdown)).toMatchObject(expected);
+            const restored = GMTracker.restore(tracker.serialize()).getFullSummary()!;
+            expect(restored.conversations[0].calls).toHaveLength(0);
+            expect(computeTelemetrySummary(restored).overall).toMatchObject(expected);
+            const stats = Object.values(restored.modelBreakdown)[0];
+            mergeGMModelStats(stats, makeModelStats({ callCount: 3, timedOutputTokens: 200, timedStreamingSeconds: 2 }));
+            expect(computeTelemetryAggregateFromModelStats({ stats })).toMatchObject({
+                weightedGenTokPerSec: 100, decodeSpeedCoverage: { coverageRatio: null },
+            });
         });
 
         it('falls back cleanly to GMModelStats when calls[] is empty/archived', () => {
@@ -1355,6 +1392,179 @@ describe('[v118-telemetry-and-runway]', () => {
                 phaseSource: 'measured_only',
                 scope: 'model_call',
             });
+        });
+
+        it('suppresses pre-TTFT server-buffered bursts from decode speed while keeping model-call E2E speed valid', () => {
+            expect(computeTelemetryAggregate([makeCall({
+                outputTokens: 12_956, streamingSeconds: 0.339, ttftSeconds: 72.015,
+            })]).weightedGenTokPerSec).toBeNull();
+            // Real-world buffered tool-call captures (entire tool call generated during TTFT, tiny EOF stream flush)
+            expect(isBufferedTtftDecodeSample(12_956, 0.339, 72.015)).toBe(true);
+            expect(isBufferedTtftDecodeSample(11_097, 0.091, 67.388)).toBe(true);
+            expect(isBufferedTtftDecodeSample(1_011, 1.074, 6.929)).toBe(true);
+            // Tiny micro-replies (<16 tokens), genuine fast streaming & slow-prefill replies remain non-buffered
+            expect(isBufferedTtftDecodeSample(5, 0.004, 2.0)).toBe(false);
+            expect(isBufferedTtftDecodeSample(1_375, 2.0, 6.52)).toBe(false);
+            expect(isBufferedTtftDecodeSample(6_000, 3.0, 0.6)).toBe(false);
+            expect(isBufferedTtftDecodeSample(100, 0.5, 10.0)).toBe(false);
+
+            // Tiny micro-reply must classify as short_sample, never buffered
+            const microEval = evaluateSpeedSample({ outputTokens: 5, streamingSeconds: 0.004, ttftSeconds: 2.0 });
+            expect(microEval.isShortSample).toBe(true);
+            expect(microEval.isBufferedInTtft).toBeUndefined();
+
+            // Non-buffered short-stream call with sufficient output & total duration stays valid in E2E (monotonic)
+            const shortStreamE2e = evaluateModelCallSpeed({
+                outputTokens: 80,
+                streamingSeconds: 0.15,
+                ttftSeconds: 5.0,
+                mode: 'e2e',
+            });
+            expect(shortStreamE2e.decodeState).toBe('short_sample');
+            expect(shortStreamE2e.e2eState).toBe('measured');
+            expect(shortStreamE2e.e2eDisplaySpeed).toBeCloseTo(80 / 5.15, 4);
+
+            const bufferedEval = evaluateSpeedSample({
+                outputTokens: 12_956,
+                streamingSeconds: 0.339,
+                ttftSeconds: 72.015,
+            });
+            expect(bufferedEval.displaySpeed).toBeNull();
+            expect(bufferedEval.isShortSample).toBe(false);
+            expect(bufferedEval.isBufferedInTtft).toBe(true);
+            expect(bufferedEval.rawSpeed).toBeCloseTo(12_956 / 0.339, 4);
+
+            const bufferedModel = evaluateModelCallSpeed({
+                outputTokens: 11_097,
+                streamingSeconds: 0.091,
+                ttftSeconds: 67.388,
+                mode: 'e2e',
+            });
+            expect(bufferedModel.decodeState).toBe('missing');
+            expect(bufferedModel.decodeDisplaySpeed).toBeNull();
+            expect(bufferedModel.isBufferedInTtft).toBe(true);
+            expect(bufferedModel.e2eState).toBe('measured');
+            expect(bufferedModel.e2eDisplaySpeed).toBeCloseTo(11_097 / (67.388 + 0.091), 4);
+
+            const normalCall = makeCall({
+                executionId: 'norm-1',
+                outputTokens: 800,
+                streamingSeconds: 4.0,
+                ttftSeconds: 1.0,
+                createdAt: '2026-10-15T10:00:00.000Z',
+            });
+            const bufferedCall = makeCall({
+                executionId: 'buf-1',
+                outputTokens: 12_956,
+                streamingSeconds: 0.339,
+                ttftSeconds: 72.015,
+                createdAt: '2026-10-15T10:01:00.000Z',
+            });
+            const agg = computeTelemetryAggregate([normalCall, bufferedCall]);
+            // Buffered call must NOT poison decode aggregates
+            expect(agg.weightedGenTokPerSec).toBeCloseTo(200, 6);
+            expect(agg.maxGenTokPerSec).toBeCloseTo(200, 6);
+            expect(agg.latestGenTokPerSec).toBeCloseTo(200, 6);
+            expect(agg.speedSampleCount).toBe(1);
+            // Yet E2E aggregates include both calls
+            expect(agg.e2eSampleCount).toBe(2);
+            expect(agg.latestEndToEndTokPerSec).toBeCloseTo(12_956 / (72.015 + 0.339), 4);
+            expect(agg.weightedEndToEndTokPerSec).toBeCloseTo((800 + 12_956) / (5.0 + 72.354), 4);
+
+            const wDecode = computeWeightedSpeedMetric([normalCall, bufferedCall], 'decode');
+            const wE2e = computeWeightedSpeedMetric([normalCall, bufferedCall], 'e2e');
+            expect(wDecode.weightedTokPerSec).toBeCloseTo(200, 6);
+            expect(wDecode.coverage).toEqual({ measuredCount: 1, totalCount: 2, coverageRatio: 0.5 });
+            expect(wE2e.weightedTokPerSec).toBeCloseTo((800 + 12_956) / (5.0 + 72.354), 4);
+            expect(wE2e.coverage).toEqual({ measuredCount: 2, totalCount: 2, coverageRatio: 1 });
+
+            // Turn diagnostics also suppresses buffered burst from decode tok/s
+            const diag = analyzeTurnDiagnostics([normalCall, bufferedCall]);
+            expect(diag.turns[0].tokPerSec).toBeCloseTo(200, 1);
+            expect(diag.turns[1].tokPerSec).toBeNull();
+        });
+
+        it('requires two positive measured phases for E2E and respects buffering boundaries', () => {
+            expect(isBufferedTtftDecodeSample(1_000, 1, 3)).toBe(true);
+            expect(isBufferedTtftDecodeSample(999, 1, 3)).toBe(false);
+            expect(isBufferedTtftDecodeSample(600, 1, 5)).toBe(true);
+            expect(isBufferedTtftDecodeSample(600, 1, 4.999)).toBe(false);
+            expect(isBufferedTtftDecodeSample(15, 0.01, 2)).toBe(false);
+            expect(computeStepSpeed(12_956, 0.339, 72.015)).toBeNull();
+            expect(computeStepSpeed(6_000, 3, 0.6)).toBe(2_000);
+            const flush = makeCall({ outputTokens: 2_000, streamingSeconds: 0.01, ttftSeconds: 9.99 });
+            expect(computeWeightedSpeedMetric([flush], 'decode').state).toBe('missing');
+            expect(computeWeightedSpeedMetric([flush], 'e2e').weightedTokPerSec).toBe(200);
+            expect(computeTelemetryAggregate([flush]).weightedEndToEndTokPerSec).toBe(200);
+            for (const value of [0, -1, NaN, Infinity]) {
+                for (const call of [{ ...flush, ttftSeconds: value }, { ...flush, streamingSeconds: value }]) {
+                    expect(computeCallTelemetry(call).endToEndTokPerSec).toBeNull();
+                    expect(computeWeightedSpeedMetric([call], 'e2e').coverage.measuredCount).toBe(0);
+                    expect(evaluateModelCallSpeed({ ...call, mode: 'e2e' }).state).toBe('missing');
+                }
+            }
+        });
+
+        it.each([false, true])('reconciles a late TTFT and longer stream exactly once (settled=%s)', settled => {
+            vi.useFakeTimers();
+            vi.setSystemTime(localDate(2026, 6, 10, 14));
+            const ledger = new DailyLedger('2026-06-10', 'app');
+            const entry = (executionId: string, outputTokens: number, streamingSeconds: number, ttftSeconds: number) => {
+                const call = makeCall({ executionId, outputTokens, streamingSeconds, ttftSeconds,
+                    createdAt: localIso(2026, 6, 10, 10), accountEmail: 'user@example.com' });
+                return { call, dedupKey: ledgerDedupKey('conv', call) };
+            };
+            expect(ledger.recordCalls([entry('steady', 200, 2, 1), entry('burst', 1_600, 0.5, 0)])).toBe(2);
+            if (settled) {
+                expect(ledger.settleForQuotaReset(['MODEL_PLACEHOLDER_M26'], 'user@example.com')?.totalCalls).toBe(2);
+            }
+            const stats = (target: DailyLedger) => Object.values(buildGMSummaryFromLedger(target.getLiveDaySnapshot()).summary.modelBreakdown)[0];
+            expect(stats(ledger)).toMatchObject({ timedOutputTokens: 1_800, timedStreamingSeconds: 2.5 });
+            const late = entry('burst', 1_600, 0.5, 10);
+            expect(ledger.reconcileRecordedCalls([late])).toBe(1);
+            expect(ledger.reconcileRecordedCalls([late])).toBe(0);
+            expect(stats(ledger)).toMatchObject({ callCount: 2, timedOutputTokens: 200, timedStreamingSeconds: 2,
+                totalOutputTokens: 1_800, streamingSampleCount: 2, ttftSampleCount: 2 });
+
+            // A pre-upgrade ledger stored both calls as valid. Restore from exact call history,
+            // never editing the old input or changing billed usage.
+            const previous = ledger.serialize();
+            const bucket = settled ? previous.settled[0] : previous.accounts['user@example.com'];
+            const old = Object.values(bucket.modelStats!)[0];
+            old.timedOutputTokens = 1_800;
+            old.timedStreamingSeconds = 2.5;
+            if (settled) {
+                const timing = Object.values(previous.settled[0].modelTelemetry!)[0];
+                timing.timedOutputTokens = 1_800;
+                timing.timedStreamingSeconds = 2.5;
+            }
+            const pristine = structuredClone(previous);
+            const restored = DailyLedger.restore(previous);
+            expect(stats(restored)).toMatchObject({ timedOutputTokens: 200, timedStreamingSeconds: 2, totalOutputTokens: 1_800 });
+            expect(previous).toEqual(pristine);
+            expect(restored.reconcileRecordedCalls([entry('burst', 1_600, 8, 10)])).toBe(1);
+            expect(stats(restored)).toMatchObject({ callCount: 2, timedOutputTokens: 1_800, timedStreamingSeconds: 10 });
+        });
+
+        it('keeps late-day and CLI weights limited to valid streams without losing tokens', () => {
+            const cycle = { startTime: '2026-06-10T00:00:00Z', endTime: '2026-06-10T23:59:59Z',
+                totalReasoning: 0, totalToolCalls: 0, totalErrors: 0, totalInputTokens: 0, totalOutputTokens: 0,
+                estSteps: 0, modelNames: [] };
+            const late = (callId: string, outputTokens: number, streamingSeconds: number, ttftSeconds: number) => ({
+                callId, modelId: 'test', modelKey: 'test', inputTokens: 2, thinkingTokens: 0,
+                cacheReadTokens: 0, cacheCreationTokens: 0, credits: 1, estimatedCost: 0, outputTokens,
+                streamingSeconds, ttftSeconds, createdAt: '2026-06-10T12:00:00Z', createdAtMs: Date.parse('2026-06-10T12:00:00Z'),
+            });
+            const calls = [late('a', 100, 1, 1), late('b', 12_956, 0.339, 72), late('c', 800, 4, 1)];
+            const first = mergeLateCallsIntoCycle(cycle, calls.slice(0, 2)).cycle;
+            const store = new DailyStore();
+            store.mergeRecords({ version: 1, records: { '2026-06-10': { date: '2026-06-10', cycles: [first] } } });
+            const restored = store.getRecord('2026-06-10')!.cycles[0];
+            const merged = mergeLateCallsIntoCycle(restored, calls).cycle;
+            const expected = { calls: 3, outputTokens: 13_856, timedOutputTokens: 900, timedStreamingSeconds: 5, avgGenTokPerSec: 180 };
+            expect(merged.gmModelStats?.test).toMatchObject(expected);
+            const cli = aggregateCliCallsByDay(calls.map(c => ({ ...c, sessionId: 's', responseModel: 'test', dateKey: '2026-06-10' })));
+            expect(cliDayRecordToDailyRecord(cli[0]).cycles[0].gmModelStats?.test).toMatchObject(expected);
         });
 
         it('never synthesizes fake disjoint thinking/tool phase durations from tool names or thinking tokens', () => {
@@ -3023,6 +3233,29 @@ describe('[monitor-overview]', () => {
             expect(legacyRowSlice).not.toContain('cal-chip-speed');
             expect(legacyRowSlice).toContain('1.20s');
             expect(legacyRowSlice).toContain('75.0%');
+        });
+
+        it('weights mixed calendar cycles by measured decode totals, preserving all billed output', () => {
+            const cycle = { startTime: '2026-11-19T00:00:00Z', endTime: '2026-11-19T12:00:00Z',
+                totalReasoning: 0, totalToolCalls: 0, totalErrors: 0, totalInputTokens: 0, totalOutputTokens: 0,
+                estSteps: 0, modelNames: [] };
+            const base = { inputTokens: 100, thinkingTokens: 0, avgTTFT: 1, cacheHitRate: 0, credits: 1 };
+            const store = makeCalendarStore({
+                '2026-11-19': { date: '2026-11-19', cycles: [
+                    { ...cycle, gmTotalCalls: 2, gmModelStats: { Test: {
+                        ...base, calls: 2, outputTokens: 13_056, avgGenTokPerSec: 100,
+                        timedOutputTokens: 100, timedStreamingSeconds: 1,
+                    } } },
+                    { ...cycle, startTime: '2026-11-19T12:00:00Z', endTime: '2026-11-19T23:59:59Z',
+                        gmTotalCalls: 1, gmModelStats: { Test: {
+                            ...base, calls: 1, outputTokens: 800, avgGenTokPerSec: 200,
+                        } } },
+                ] },
+            });
+            // 12,956 tokens remain in total output but have no reliable decode duration.
+            const { rows } = buildCalendarExportData(store, 2026, 11, { now: new Date(2026, 10, 20) });
+            expect(rows[0]).toMatchObject({ outputTokens: 13_856, calls: 3, avgGenTokPerSec: 180 });
+            expect(buildCalendarTabContent(store, 2026, 11)).toContain('180.0 tok/s');
         });
 
         it('merges multi-cycle speed time-weighted and prompt cache token-weighted', () => {

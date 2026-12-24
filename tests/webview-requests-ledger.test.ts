@@ -3,7 +3,7 @@ import { getLanguage, setLanguageInMemory } from '../src/i18n-core';
 import { mountRequestsVirtualizer } from '../src/client/browser/requests-virtualizer';
 import {
     buildRequestPanels, buildRequestsChartSvg, buildRequestsExportCsv, buildRequestsTabContent,
-    buildRequestWaterfallDrawerHtml, filterAndSortRequests, prepareRequestLedgerRows, renderRequestsVirtualRowsHtml, requestRowHeight,
+    buildRequestWaterfallDrawerHtml, computeRequestWaterfall, filterAndSortRequests, prepareRequestLedgerRows, renderRequestsVirtualRowsHtml, requestRowHeight,
     summarizeFilteredRequests, type RequestLedgerRow,
 } from '../src/webview-requests-tab';
 
@@ -215,6 +215,74 @@ describe('Request ledger projections', () => {
         expect(empty).toMatch(/id="reqExportCsvBtn"[^>]* disabled/);
         expect(empty).toContain('data-req-reset');
     });
+
+    it('suppresses pre-TTFT buffered bursts in decode mode, discloses E2E speed in drawer, and follows global decode/e2e mode', () => {
+        setLanguageInMemory('zh');
+        const normal = item(1, { outputTokens: 400, thinkingTokens: 50, ttftSeconds: 1.0, streamingSeconds: 2.0 });
+        const buffered = item(2, { outputTokens: 12_956, thinkingTokens: 83, ttftSeconds: 72.015, streamingSeconds: 0.339 });
+        const rows = [buffered, normal];
+
+        // Decode mode: buffered row is unmeasured (—), excluded from median/CSV/sort-top
+        expect(summarizeFilteredRequests(rows, 2, undefined, 'decode')).toMatchObject({ speedSampleCount: 1, medSpeed: 200 });
+        expect(filterAndSortRequests(rows, { sortCol: 'speed', sortDir: 'desc' }, undefined, 'decode').map(r => r.id))
+            .toEqual([normal.id, buffered.id]);
+        const decodeHtml = renderRequestsVirtualRowsHtml(rows, { speedMetricMode: 'decode' }).tbodyHtml;
+        expect(decodeHtml).toContain('data-speed-buffered="1"><span>—</span>');
+        expect(decodeHtml).toContain('首字前缓冲');
+        expect(decodeHtml).not.toContain('38218');
+        const decodeCsv = buildRequestsExportCsv(rows, { speedMetricMode: 'decode' }).csv.split('\n');
+        expect(decodeCsv[0]).toContain(',Speed_tps,');
+        expect(decodeCsv[1]).toMatch(/,72\.015,0\.339,,/);
+        expect(decodeCsv[2]).toContain(',1.000,2.000,200.0,');
+
+        // Waterfall drawer reports decode unmeasured + buffered notice + E2E speed reference
+        const wf = computeRequestWaterfall(buffered);
+        expect(wf.decodeSpeedTokPerSec).toBeNull();
+        expect(wf.decodeBufferedInTtft).toBe(true);
+        expect(wf.e2eSpeedTokPerSec).toBe(179.1);
+        const drawerHtml = buildRequestWaterfallDrawerHtml(buffered);
+        expect(drawerHtml).toContain('首字前缓冲');
+        expect(drawerHtml).toContain('179.1');
+        expect(drawerHtml).not.toContain('38218');
+
+        // E2E mode: both rows have valid E2E speed (179.1 vs 133.3), buffered sorts first in desc
+        expect(summarizeFilteredRequests(rows, 2, undefined, 'e2e')).toMatchObject({ speedSampleCount: 2, medSpeed: 156.2 });
+        expect(filterAndSortRequests(rows, { sortCol: 'speed', sortDir: 'desc' }, undefined, 'e2e').map(r => r.id))
+            .toEqual([buffered.id, normal.id]);
+        const e2ePage = buildRequestsTabContent(rows, { speedMetricMode: 'e2e' });
+        expect(e2ePage).toContain('词元/秒 (E2E)');
+        expect(e2ePage).toContain('179.1');
+        expect(e2ePage).toContain('133.3');
+        const e2eCsv = buildRequestsExportCsv(rows, { speedMetricMode: 'e2e' }).csv.split('\n');
+        expect(e2eCsv[0]).toContain(',E2E_Speed_tps,');
+        const e2eDrawer = buildRequestWaterfallDrawerHtml(buffered, { speedMetricMode: 'e2e' });
+        expect(e2eDrawer).toContain('端到端速度');
+        expect(e2eDrawer).toContain('179.1');
+        // Non-buffered short-stream call still gets valid E2E speed when total duration >= 300ms
+        const shortStreamRow = item(3, { outputTokens: 80, ttftSeconds: 5.0, streamingSeconds: 0.15 });
+        expect(computeRequestWaterfall(shortStreamRow, { speedMetricMode: 'e2e' }).e2eSpeedTokPerSec).toBe(15.5);
+    });
+
+    it('uses measured phases and classifies before millisecond rounding in both live and historical rows', () => {
+        setLanguageInMemory('en');
+        const row = item(1, { outputTokens: 300, streamingSeconds: 0.3001, ttftSeconds: 0.901 });
+        expect(computeRequestWaterfall(row)).toMatchObject({ decodeBufferedInTtft: false, decodeSpeedTokPerSec: 999.7 });
+        for (const phase of [0, -1, null, undefined, NaN, Infinity, 1e19]) {
+            expect(computeRequestWaterfall({ ...row, ttftSeconds: phase }).e2eSpeedTokPerSec).toBeNull();
+            expect(computeRequestWaterfall({ ...row, streamingSeconds: phase }).e2eSpeedTokPerSec).toBeNull();
+        }
+        const small = { ...row, outputTokens: 19, streamingSeconds: 0.001 };
+        expect(computeRequestWaterfall(small)).toMatchObject({ decodeBufferedInTtft: false, e2eSpeedTokPerSec: null });
+        const calls = [{ ...row, source: 'history' as const, streamingSeconds: 0.3, ttftSeconds: 1.2 }];
+        const opts = { speedMetricMode: 'e2e', metric: 'speed' } as const;
+        const p = buildRequestPanels(calls, calls, opts);
+        expect(p.reqChartSvgHost).toContain('E2E speed 200.0');
+        expect(p.reqChartLabel).toContain('1 sample');
+        expect(p.reqRankSlot).toContain('E2E speed 200.0');
+        expect(p.reqThead).toContain('tok/s (E2E)');
+        expect(buildRequestPanels(calls, calls, { metric: 'speed' }).reqChartLabel).toContain('0 samples');
+        expect(buildRequestWaterfallDrawerHtml(row, opts)).not.toContain('999.7');
+    });
 });
 
 describe('Request controller', () => {
@@ -250,9 +318,14 @@ describe('Request controller', () => {
         field.scrollTop = requestRowHeight(340) * 1002 + 8;
         events.get('scroll')!();
         expect(bodyWrites).toBe(writesAfterJump);
+        field.scrollTop = requestRowHeight(340) * 1040 + 8;
+        events.get('scroll')!();
+        expect(bodyWrites).toBe(writesAfterJump + 1);
+        expect(body.innerHTML).toContain('data-row-idx="1040"');
         field.scrollTop = requestRowHeight(340) * 1000 + 8;
         events.get('scroll')!();
-        expect(bodyWrites).toBe(writesAfterJump);
+        expect(bodyWrites).toBe(writesAfterJump + 2);
+        expect(body.innerHTML).toContain('data-row-idx="1000"');
         field.value = 'Project 1';
         events.get('compositionstart')!();
         events.get('input')!();
@@ -295,9 +368,42 @@ describe('Request controller', () => {
             expect(ctrl.getFilteredRows()).toHaveLength(1);
             vi.advanceTimersByTime(2 * 60_000);
             expect(ctrl.getFilteredRows()).toHaveLength(0);
+            expect(ctrl.exportFullCsv().rowCount).toBe(0);
+            ctrl.setFilter({ nowMs: now });
+            vi.advanceTimersByTime(2 * 60_000);
+            expect(ctrl.getFilteredRows()).toHaveLength(1);
             ctrl.dispose();
+            expect(vi.getTimerCount()).toBe(0);
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it('re-sorts and re-renders speed column when speedMetricMode switches between decode and e2e', () => {
+        const body = { innerHTML: '' };
+        const container = Object.assign(new EventTarget(), {
+            clientWidth: 1024,
+            querySelector: (s: string) => s === '#reqListBody' ? body : null,
+            querySelectorAll: () => [],
+        }) as unknown as HTMLElement;
+        const normal = item(1, { outputTokens: 400, ttftSeconds: 1.0, streamingSeconds: 2.0 });
+        const buffered = item(2, { outputTokens: 12_956, ttftSeconds: 72.015, streamingSeconds: 0.339 });
+        const ctrl = mountRequestsVirtualizer({
+            container, initialRows: [buffered, normal], speedMetricMode: 'decode',
+        });
+        ctrl.setFilter({ sortCol: 'speed', sortDir: 'desc' });
+        expect(ctrl.getFilteredRows().map(r => r.id)).toEqual([normal.id, buffered.id]);
+        expect(body.innerHTML).toContain('data-speed-buffered="1"><span>—</span>');
+        ctrl.updateRows([buffered, normal], { speedMetricMode: 'e2e' });
+        expect(ctrl.getFilteredRows().map(r => r.id)).toEqual([buffered.id, normal.id]);
+        expect(body.innerHTML).toContain('<span>179.1</span>');
+        expect(ctrl.exportFullCsv().csv).toContain(',72.015,0.339,179.1,');
+        ctrl.setSpeedMetricMode('decode');
+        expect(ctrl.getFilteredRows().map(r => r.id)).toEqual([normal.id, buffered.id]);
+        expect(ctrl.exportFullCsv().csv).toContain(',Speed_tps,');
+        ctrl.setSpeedMetricMode('e2e');
+        ctrl.updateRows([buffered, normal], { copyRegister: 'technical' });
+        expect(ctrl.exportFullCsv().csv).toContain(',E2E_Speed_tps,');
+        ctrl.dispose();
     });
 });

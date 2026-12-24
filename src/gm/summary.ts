@@ -2,7 +2,7 @@
 // Summary aggregation, filtering, normalization, and merge utilities.
 
 import { memoizeCatalogLookup, normalizeModelDisplayName } from '../models';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from '../telemetry-metrics';
+import { isValidDecodeSpeedSample } from '../core/speed-sample';
 import type {
     GMCallEntry,
     GMConversationData,
@@ -207,9 +207,7 @@ function aggregateRetryErrors(
 function buildSingleCallModelStats(call: GMCallEntry): GMModelStats {
     const hasTtft = Number.isFinite(call.ttftSeconds) && call.ttftSeconds > 0;
     const hasStream = Number.isFinite(call.streamingSeconds) && call.streamingSeconds > 0;
-    const isSpeedValid = hasStream
-        && call.streamingSeconds >= MIN_STREAM_SECONDS
-        && call.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+    const isSpeedValid = isValidDecodeSpeedSample(call.outputTokens, call.streamingSeconds, call.ttftSeconds);
     const hasCacheHit = call.cacheReadTokens > 0;
 
     return {
@@ -229,6 +227,7 @@ function buildSingleCallModelStats(call: GMCallEntry): GMModelStats {
         cacheHitRate: hasCacheHit ? 1 : 0,
         ttftSampleCount: hasTtft ? 1 : 0,
         streamingSampleCount: hasStream ? 1 : 0,
+        speedSampleCount: isSpeedValid ? 1 : 0,
         timedOutputTokens: isSpeedValid ? call.outputTokens : 0,
         timedStreamingSeconds: isSpeedValid ? call.streamingSeconds : 0,
         cacheHitCalls: hasCacheHit ? 1 : 0,
@@ -426,6 +425,8 @@ export function mergeGMModelStats(target: GMModelStats, source: GMModelStats): v
         ? ((target.avgStreaming * targetStreamSamples) + (source.avgStreaming * sourceStreamSamples)) / totalStreamSamples
         : 0;
     target.streamingSampleCount = totalStreamSamples;
+    target.speedSampleCount = target.speedSampleCount === undefined || source.speedSampleCount === undefined
+        ? undefined : target.speedSampleCount + source.speedSampleCount;
 
     if (target.timedOutputTokens !== undefined || source.timedOutputTokens !== undefined) {
         target.timedOutputTokens = (target.timedOutputTokens || 0) + (source.timedOutputTokens || 0);

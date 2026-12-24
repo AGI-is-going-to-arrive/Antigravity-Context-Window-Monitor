@@ -2,6 +2,26 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.6]
+
+[English](docs/releases/2.0.6.md#english) · [中文](docs/releases/2.0.6.md#中文) · [#105](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/105) · [#106](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/106) · [#107](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/107)
+
+- **App** can resolve the selected conversation’s context in a verified workspace panel even when the host omits chat focus. It also reuses masking rules within each pass over large histories.
+- **Requests** reduces redraws on refresh and scroll. Speed readings and CSV exports follow the selected speed mode.
+- **Speed** excludes likely buffered bursts from decode samples while keeping usable end-to-end timings.
+
+Thanks to [@DepravityDemo](https://github.com/DepravityDemo) for all three contributions and regression tests.
+
+<a id="206-中文"></a>
+
+### 中文
+
+- **App** 在宿主未告知当前焦点会话时，仍可在已验证的工作区面板读取所选会话的上下文。处理大量历史时，每轮打码会复用本轮的规则。
+- **请求**页减少刷新和滚动时的重复绘制。速度读数和 CSV 导出跟随所选速度口径。
+- **速度统计**排除疑似集中返回造成的解码速度尖峰，保留计时有效的端到端速度。
+
+感谢 [@DepravityDemo](https://github.com/DepravityDemo) 提交以上三项改进及回归测试。
+
 ## [2.0.5]
 
 [English](docs/releases/2.0.5.md#english) · [中文](docs/releases/2.0.5.md#中文) · [#103](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/103) · [#104](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/104)

@@ -1,4 +1,4 @@
-# Verifying 2.0.5 · 2.0.5 构建验证
+# Verifying 2.0.6 · 2.0.6 构建验证
 
 [Installation](../../AGENTS.md#english) · [安装](../../AGENTS.md#中文) · [Backup](../architecture.md#backup) · [备份](../zh/architecture.md#backup)
 
@@ -34,13 +34,17 @@ node scripts/package-app-plugin.mjs --require-all
 npm run test:dist
 ```
 
+Compare the SHA-256 of the rebuilt `scripts/install-app-plugin.mjs` with the [pinned command](../../AGENTS.md#bootstrap). Check that its tag and installer arguments target the same version as both manifests.
+
+对照[一行安装命令](../../AGENTS.md#bootstrap)，核验重新构建的 `scripts/install-app-plugin.mjs` 的 SHA-256。确认固定标签和安装参数均与两端清单版本一致。
+
 Where the official CLI is installed, run `agy plugin validate --strict --json dist/antigravity-context-monitor-app`. Compare the ZIP, tarball and VSIX SHA-256 values to `dist/SHA256SUMS.txt`. A local App-only build does not validate the VSIX. [Browser fixtures](../../tests/e2e) use synthetic data. Static checks only establish the rules they inspect.
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
 
-Only after release approval, use the four assets named in the [2.0.5 notes](../releases/2.0.5.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+Only after release approval, use the four assets named in the [2.0.6 notes](../releases/2.0.6.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
 
-仅在发布获批后，才可向 GitHub 发布 [2.0.5 说明](../releases/2.0.5.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
+仅在发布获批后，才可向 GitHub 发布 [2.0.6 说明](../releases/2.0.6.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
 ## Browser checks and runtime evidence · 浏览器检查与运行证据
 
@@ -93,6 +97,18 @@ For `--scope matrix`, share one fresh run ID and byte-identical source inputs ac
 Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The report checker rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
+
+## 2.0.6 panel and speed checks · 2.0.6 面板与速度验证
+
+Use synthetic calls for exact timing and privacy checks. In each installed host, identify which cases occurred naturally and record unavailable conditions separately. / 精确计时和打码检查使用合成调用。安装后分别记录各宿主实际出现的场景，注明未能触发的条件。
+
+| Area / 范围 | What to verify / 核对项目 |
+| --- | --- |
+| [App focus](../../tests/context-jump-and-selection.test.ts) / App 焦点 | Open and reopen the wide panel with a verified workspace but no focus callback. Select a second chat, then pin and refresh it. Keep the narrow panel explicitly focused on the first chat. Switch accounts or workspaces while a read is pending and reject late results. / 在已验证工作区、没有焦点回调的条件下打开和重开宽面板。切换、固定并刷新另一会话，确认窄面板中宿主明确指定的焦点仍在原会话。请求未完成时切换账号或工作区，核对迟到的结果被丢弃。 |
+| [Masking](../../src/app/sidecar-runtime.ts) / 打码 | Use a large shared history with synthetic names, email addresses, encoded file URLs, drive letters, UNC paths and overlapping path prefixes. Check both `/full` and `/api/snapshot` for leaks and response times. Change the identity, roots and shield, then render the same records again. / 使用含模拟姓名、邮箱、编码文件网址、盘符、UNC 路径和重叠路径前缀的大量历史。检查两个接口的打码和响应耗时。切换身份、工作区根目录和盾牌后重新渲染同一批记录。 |
+| [Requests](../../tests/webview-requests-ledger.test.ts) / 请求 | Scroll through a long list, navigate by keyboard and resize during repeated identical polls. Check for blank sections, stale rows and lost focus. Change a single row, the privacy mode or the time filter. A request must age out of a rolling range even while the source stays unchanged. / 重复返回相同数据，滚动长列表，用键盘导航并调整窗口尺寸。核对列表无空白、过期行或焦点丢失。分别更改单行、隐私模式或时段。即使数据源不变，超出相对时段的请求也应移出结果。 |
+| [Speed](../../tests/telemetry-and-runway.test.ts) / 速度 | Combine a regular call with the [12,000-token example](../telemetry-and-pricing.md#speed). Expect one valid decode sample and two E2E samples. Check fast streaming with a short wait, short output, absent timings and late timing corrections. Token and cost totals should survive mode changes. / 将正常调用与[输出 12,000 词元的示例](../zh/telemetry-and-pricing.md#speed)合并。应有一个有效解码样本和两个端到端样本。另测短等待的真实高速输出、短回复、缺少计时和迟到的计时修正。切换口径不应改变词元和费用合计。 |
+| Export / 导出 | Switch modes with the same filters and an open request. Compare the table, sort order, median, trends, rankings and details against CSV. Verify `Speed_tps` versus `E2E_Speed_tps`, a blank for missing speed and no change to the original timing columns. / 保留筛选并打开一条请求，切换口径。对照列表、排序、中位数、趋势、排行、详情和 CSV。核对速度列名、缺测速率留空和原始计时列不变。 |
 
 ## 2.0.5 refresh checks · 2.0.5 刷新验证
 
@@ -207,9 +223,9 @@ Run `npm run test:ide -- --legacy-error` separately with the same VSIX and check
 
 ## Native hosts · 原生宿主
 
-Use the same verified 2.0.5 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
+Use the same verified 2.0.6 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
 
-在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.5 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
+在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.6 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
 
 | Surface / 入口 | What to verify / 核对项目 |
 | --- | --- |

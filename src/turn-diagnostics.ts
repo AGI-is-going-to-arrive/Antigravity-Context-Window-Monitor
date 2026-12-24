@@ -19,6 +19,9 @@ import {
     PROMPT_CACHE_COLD_THRESHOLD_PCT,
     PROMPT_CACHE_WARM_THRESHOLD_PCT,
     classifyPromptCacheState,
+    isValidDecodeSpeedSample,
+    MIN_STREAM_SECONDS,
+    MIN_OUTPUT_TOKENS_FOR_SPEED,
     type PromptCacheState,
 } from './telemetry-metrics';
 
@@ -36,10 +39,10 @@ export const WARM_START_THRESHOLD_PCT = PROMPT_CACHE_WARM_THRESHOLD_PCT;
 export const MIN_VALID_TTFT_MS = 1;
 
 /** Minimum streaming duration in seconds for valid decode throughput (matches telemetry-metrics). */
-export const MIN_VALID_STREAMING_SECONDS = 0.05;
+export const MIN_VALID_STREAMING_SECONDS = MIN_STREAM_SECONDS;
 
 /** Minimum output tokens for valid decode throughput (matches telemetry-metrics). */
-export const MIN_VALID_OUTPUT_TOKENS = 2;
+export const MIN_VALID_OUTPUT_TOKENS = MIN_OUTPUT_TOKENS_FOR_SPEED;
 
 export const DEFAULT_MAX_TURNS = 50;
 
@@ -477,19 +480,9 @@ export function analyzeTurnDiagnostics(
                 ? Math.round(rawTtftMs)
                 : null;
 
-            // Sub-50ms (including sub-1ms) streaming or <2 output tokens -> null tok/s (prevents Infinity/spikes)
-            let tokPerSec: number | null = null;
-            if (
-                norm.streamingSeconds !== null
-                && Number.isFinite(norm.streamingSeconds)
-                && norm.streamingSeconds >= MIN_VALID_STREAMING_SECONDS
-                && norm.outputTokens >= MIN_VALID_OUTPUT_TOKENS
-            ) {
-                const speed = norm.outputTokens / norm.streamingSeconds;
-                if (Number.isFinite(speed) && speed > 0) {
-                    tokPerSec = round1(speed);
-                }
-            }
+            const tokPerSec = isValidDecodeSpeedSample(norm.outputTokens, norm.streamingSeconds, norm.ttftSeconds)
+                ? round1(norm.outputTokens / norm.streamingSeconds)
+                : null;
 
             totalInputTokens += totalPromptTokens;
             totalCacheReadTokens += effectiveCacheRead;

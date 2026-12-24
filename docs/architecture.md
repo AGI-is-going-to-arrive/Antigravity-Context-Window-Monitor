@@ -24,6 +24,14 @@ The [IDE panel](../src/webview-panel.ts) defers routine updates while hidden or 
 
 The hosts share the [dashboard renderer](../src/webview-document.ts), [browser code](../src/client/browser) and [tab routes](../src/core/tab-routes.ts). Older links to `gm`, `calendar` and `models` resolve to Requests, Usage & Cost and Quotas. Edit browser source and run `npm run build:bundles` to refresh generated bundles. Published artifacts need no external npm packages at runtime.
 
+### Workspace panels and large request histories
+
+The [App runtime](../src/app/sidecar-runtime.ts) can activate a verified workspace panel when the host has not identified a focused chat. Explicit host focus takes precedence. Without a focus signal, automatic selection skips conversations assigned to a different workspace. You can still pin one explicitly. Changing the registered roots clears a pin that no longer belongs to them. When a second panel selects the same conversation, a live reading can be reused only while its backend, account, trajectory revision and workspace still match. A restored workspace snapshot alone cannot establish account ownership. A different pin uses a separate read that must still belong to that panel when it returns.
+
+The Sidecar builds masking rules on demand for a single pass over a document. Repeated references to the same call can share a masked copy within that pass. A subsequent render builds its own rules from the current identities and paths.
+
+The [Requests list](../src/client/browser/requests-virtualizer.ts) uses absolute timestamps for dated live calls. Each passing second used to change the payload even if no calls changed. The browser can now reuse unchanged request data and keep nearby rows mounted while scrolling. Relative time filters still advance without new calls. See [speed modes and CSV columns](telemetry-and-pricing.md#speed).
+
 ### Polling long conversations and idle panels
 
 Both hosts use the [trajectory reader](../src/tracker.ts). Some backends return the whole conversation for a first-page request. If the response exceeds its byte limit and a smaller request reaches the last step, the reader keeps the recent steps and marks earlier gaps. This clears only the delay caused by the same read’s oversized responses in that poll. Other failures, including concurrent ones in the same conversation, retain their retry delays.

@@ -16,7 +16,7 @@ import {
 import { expandKnownQuotaPoolModelIds, getQuotaPoolKey, normalizeModelDisplayName, resolveModelId } from './models';
 import { buildGMArchiveKey, isValidCallTimestamp } from './gm/parser';
 import { findPricingForDate, costFromTokens, hasUnavailableCacheWrites, selectPricingModel } from './pricing-store';
-import { MIN_OUTPUT_TOKENS_FOR_SPEED, MIN_STREAM_SECONDS } from './telemetry-metrics';
+import { isValidDecodeSpeedSample, isBufferedTtftDecodeSample } from './core/speed-sample';
 import {
     aggregateSwarmGroupCost,
     type SwarmCostCallLike,
@@ -871,13 +871,71 @@ function addCallTelemetryToModelStats(
     if (typeof streamingSeconds === 'number' && Number.isFinite(streamingSeconds) && streamingSeconds > 0) {
         target.streamingSum = (target.streamingSum || 0) + streamingSeconds;
         target.streamingCount = (target.streamingCount || 0) + 1;
-        if (streamingSeconds >= MIN_STREAM_SECONDS && outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED) {
+        if (isValidDecodeSpeedSample(outputTokens, streamingSeconds, ttftSeconds)) {
             target.timedOutputTokens = (target.timedOutputTokens || 0) + outputTokens;
             target.timedStreamingSeconds = (target.timedStreamingSeconds || 0) + streamingSeconds;
         }
     }
     if (cacheReadTokens > 0) {
         target.cacheHitCalls = (target.cacheHitCalls || 0) + 1;
+    }
+}
+
+// An in-flight stream may first qualify, lose its decode sample when TTFT
+// arrives, then qualify again as more streaming time is measured.
+function reconcileTiming(
+    stats: LedgerModelStats, call: LedgerRecordedCall, prevOut: number, prevStream: number, prevTtft: number,
+): void {
+    const ttft = call.ttftSeconds || 0;
+    const stream = call.streamingSeconds || 0;
+    if (!prevTtft && ttft > 0) {
+        stats.ttftSum = (stats.ttftSum || 0) + ttft;
+        stats.ttftCount = (stats.ttftCount || 0) + 1;
+        stats.minTTFT = stats.minTTFT && stats.minTTFT > 0 ? Math.min(stats.minTTFT, ttft) : ttft;
+        stats.maxTTFT = Math.max(stats.maxTTFT || 0, ttft);
+    }
+    if (stream > prevStream) {
+        stats.streamingSum = (stats.streamingSum || 0) + (stream - prevStream);
+        if (!prevStream) { stats.streamingCount = (stats.streamingCount || 0) + 1; }
+    }
+    const before = isValidDecodeSpeedSample(prevOut, prevStream, prevTtft);
+    const after = isValidDecodeSpeedSample(call.outputTokens, stream, ttft);
+    if (before || after) {
+        const deltaTokens = (after ? call.outputTokens : 0) - (before ? prevOut : 0);
+        const deltaStream = (after ? stream : 0) - (before ? prevStream : 0);
+        stats.timedOutputTokens = Math.max(0, (stats.timedOutputTokens || 0) + deltaTokens);
+        stats.timedStreamingSeconds = Math.max(0, (stats.timedStreamingSeconds || 0) + deltaStream);
+    }
+}
+
+// Reclassify old speed sums only where all calls are present. Never rewrite
+// token, cost or raw timing data, or guess at missing legacy history.
+function restoreDecodeSums(
+    calls: LedgerRecordedCall[], stats?: Record<string, LedgerModelStats>, telemetry?: Record<string, LedgerModelTelemetry>,
+): void {
+    if (!stats) { return; }
+    const sums = new Map<string, LedgerModelStats>();
+    for (const c of calls) {
+        if (isBufferedTtftDecodeSample(c.outputTokens, c.streamingSeconds, c.ttftSeconds)) {
+            sums.set(c.modelKey, emptyModelStats());
+        }
+    }
+    if (!sums.size) { return; }
+    for (const c of calls) {
+        const row = sums.get(c.modelKey);
+        if (!row) { continue; }
+        row.calls++;
+        row.outputTokens += c.outputTokens;
+        addCallTelemetryToModelStats(row, c.ttftSeconds, c.streamingSeconds, c.outputTokens, 0);
+    }
+    for (const [key, row] of sums) {
+        const old = stats[key];
+        if (!old || row.calls !== old.calls || row.outputTokens !== old.outputTokens
+            || !sameAmount(row.ttftSum || 0, old.ttftSum || 0)
+            || !sameAmount(row.streamingSum || 0, old.streamingSum || 0)) { continue; }
+        const pair = { timedOutputTokens: row.timedOutputTokens || 0, timedStreamingSeconds: row.timedStreamingSeconds || 0 };
+        Object.assign(old, pair);
+        if (telemetry?.[key]) { Object.assign(telemetry[key], pair); }
     }
 }
 
@@ -1918,9 +1976,9 @@ export class DailyLedger {
                         const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
                         const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
 
+                        const prevOut = recorded.outputTokens;
                         const prevTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
                         const prevStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
-                        const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
                         const prevCacheHit = recorded.cacheReadTokens > 0;
                         const wasUnpriced = Boolean(recorded.unpriced);
 
@@ -1966,28 +2024,7 @@ export class DailyLedger {
                             stats.credits += dCred;
                             stats.estimatedCost += dCost;
 
-                            const nextTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
-                            if (prevTtft <= 0 && nextTtft > 0) {
-                                stats.ttftSum = (stats.ttftSum || 0) + nextTtft;
-                                stats.ttftCount = (stats.ttftCount || 0) + 1;
-                                stats.minTTFT = stats.minTTFT && stats.minTTFT > 0 ? Math.min(stats.minTTFT, nextTtft) : nextTtft;
-                                stats.maxTTFT = Math.max(stats.maxTTFT || 0, nextTtft);
-                            }
-                            const nextStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
-                            if (prevStream <= 0 && nextStream > 0) {
-                                stats.streamingSum = (stats.streamingSum || 0) + nextStream;
-                                stats.streamingCount = (stats.streamingCount || 0) + 1;
-                            } else if (prevStream > 0 && nextStream > prevStream) {
-                                stats.streamingSum = (stats.streamingSum || 0) + (nextStream - prevStream);
-                            }
-                            const nextSpeedValid = nextStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
-                            if (!prevSpeedValid && nextSpeedValid) {
-                                stats.timedOutputTokens = (stats.timedOutputTokens || 0) + recorded.outputTokens;
-                                stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + nextStream;
-                            } else if (prevSpeedValid && nextSpeedValid) {
-                                stats.timedOutputTokens = (stats.timedOutputTokens || 0) + dOut;
-                                stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + Math.max(0, nextStream - prevStream);
-                            }
+                            reconcileTiming(stats, recorded, prevOut, prevStream, prevTtft);
                             if (!prevCacheHit && recorded.cacheReadTokens > 0) {
                                 stats.cacheHitCalls = (stats.cacheHitCalls || 0) + 1;
                             }
@@ -2138,7 +2175,7 @@ export class DailyLedger {
                     const dCr = call.cacheReadTokens - recorded.cacheReadTokens;
                     const dCc = call.cacheCreationTokens - recorded.cacheCreationTokens;
                     const dCred = Math.max(0, (call.credits || 0) - (recorded.credits || 0));
-                    const prevSpeedValid = prevStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
+                    const prevOut = recorded.outputTokens;
                     const prevCacheHit = recorded.cacheReadTokens > 0;
                     const wasUnpriced = Boolean(recorded.unpriced);
                     const nextCostDetail = reconcileWriteCost(s, recorded, call, writeDelta, this.#dateKey);
@@ -2182,28 +2219,7 @@ export class DailyLedger {
                         stats.cacheCreationTokens += dCc;
                         stats.credits += dCred;
                         stats.estimatedCost += dCost;
-                        const nextTtft = typeof recorded.ttftSeconds === 'number' && recorded.ttftSeconds > 0 ? recorded.ttftSeconds : 0;
-                        if (prevTtft <= 0 && nextTtft > 0) {
-                            stats.ttftSum = (stats.ttftSum || 0) + nextTtft;
-                            stats.ttftCount = (stats.ttftCount || 0) + 1;
-                            stats.minTTFT = stats.minTTFT && stats.minTTFT > 0 ? Math.min(stats.minTTFT, nextTtft) : nextTtft;
-                            stats.maxTTFT = Math.max(stats.maxTTFT || 0, nextTtft);
-                        }
-                        const nextStream = typeof recorded.streamingSeconds === 'number' && recorded.streamingSeconds > 0 ? recorded.streamingSeconds : 0;
-                        if (prevStream <= 0 && nextStream > 0) {
-                            stats.streamingSum = (stats.streamingSum || 0) + nextStream;
-                            stats.streamingCount = (stats.streamingCount || 0) + 1;
-                        } else if (prevStream > 0 && nextStream > prevStream) {
-                            stats.streamingSum = (stats.streamingSum || 0) + (nextStream - prevStream);
-                        }
-                        const nextSpeedValid = nextStream >= MIN_STREAM_SECONDS && recorded.outputTokens >= MIN_OUTPUT_TOKENS_FOR_SPEED;
-                        if (!prevSpeedValid && nextSpeedValid) {
-                            stats.timedOutputTokens = (stats.timedOutputTokens || 0) + recorded.outputTokens;
-                            stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + nextStream;
-                        } else if (prevSpeedValid && nextSpeedValid) {
-                            stats.timedOutputTokens = (stats.timedOutputTokens || 0) + dOut;
-                            stats.timedStreamingSeconds = (stats.timedStreamingSeconds || 0) + Math.max(0, nextStream - prevStream);
-                        }
+                        reconcileTiming(stats, recorded, prevOut, prevStream, prevTtft);
                         if (!prevCacheHit && recorded.cacheReadTokens > 0) {
                             stats.cacheHitCalls = (stats.cacheHitCalls || 0) + 1;
                         }
@@ -2810,7 +2826,7 @@ export class DailyLedger {
                 modelCalls: { ...(s.modelCalls || {}) },
             } : {}),
             ...(s.modelStats ? { modelStats: Object.fromEntries(Object.entries(s.modelStats).map(([k, v]) => [k, { ...v }])) } : {}),
-            ...(forSnapshot && s.modelTelemetry ? { modelTelemetry: Object.fromEntries(Object.entries(s.modelTelemetry).map(([k, v]) => [k, { ...v }])) } : {}),
+            ...(s.modelTelemetry ? { modelTelemetry: Object.fromEntries(Object.entries(s.modelTelemetry).map(([k, v]) => [k, { ...v }])) } : {}),
             ...(clonedBreakdown ? { surfaceBreakdown: clonedBreakdown } : {}),
             ...(clonedWorkspaceBreakdown ? { workspaceBreakdown: clonedWorkspaceBreakdown } : {}),
             ...(Array.isArray(s.settledCalls) && s.settledCalls.length > 0 ? { settledCalls: s.settledCalls.map(c => ({ ...c })) } : {}),
@@ -3040,6 +3056,7 @@ export class DailyLedger {
             return;
         }
         const beforeCalls = bucket.recordedCalls;
+        restoreDecodeSums(beforeCalls, bucket.modelStats);
         const collapsed = collapseLegacyExecRecordedCalls(beforeCalls);
         bucket.recordedCallIds = pruneCollapsedLegacyRecordedCallIds(bucket.recordedCallIds || [], collapsed);
         if (collapsed.length === beforeCalls.length) {
@@ -3123,6 +3140,7 @@ export class DailyLedger {
             return;
         }
         const beforeCalls = entry.settledCalls;
+        restoreDecodeSums(beforeCalls, entry.modelStats, entry.modelTelemetry);
         const collapsed = collapseLegacyExecRecordedCalls(beforeCalls);
         if (Array.isArray(entry.recordedCallIds)) {
             entry.recordedCallIds = pruneCollapsedLegacyRecordedCallIds(entry.recordedCallIds, collapsed);

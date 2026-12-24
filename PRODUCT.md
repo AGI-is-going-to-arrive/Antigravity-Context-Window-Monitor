@@ -21,7 +21,7 @@ Help a user trace a reading back to its session, period, source and measurement.
 | Tab | Primary task | Details |
 | --- | --- | --- |
 | Overview | Check the current window and recorded usage | Pin the main chat, inspect a worker, return with **Back to Main**, or open matching sessions and requests for the period. |
-| Requests | Find expensive or slow calls | Combine source, date, outcome, model, project and session filters. Inspect input, output, cache, timing and pricing. Export matching CSV rows. |
+| Requests | Find expensive or slow calls | Combine source, date, outcome, model, project and session filters. Inspect tokens, cache, timing and pricing. Compare and export speeds using the [selected timing mode](docs/telemetry-and-pricing.md#speed). |
 | Sessions | Find a conversation | Search by title, project or model. Compare the current selection with the whole session. Open an individual request and return to the list. |
 | Context | Check remaining capacity | Compare the selected limit and the model window. Open historical request estimates separately from the current ring, map or grid. |
 | Usage & Cost | Review the daily ledger | Compare App, IDE and CLI activity, workspace totals and API estimates. Set currency or custom rates, then export a selected range. |
@@ -29,6 +29,8 @@ Help a user trace a reading back to its session, period, source and measurement.
 | Settings | Manage display, updates and local data | Choose language, themes, palettes and hover help. Configure optional surfaces. Verify the selected Global Rules path before editing. |
 
 Topbar **ⓘ About** shows version and project information. The IDE adds a native status item and hover details. The App’s narrow and wide panels can pause automatic updates independently. Optional CDP overlays only apply to the App.
+
+A verified App workspace panel can follow a selected conversation without a host focus signal. Opening a second panel preserves explicit host focus. A missing or mismatched reading stays unavailable.
 
 An idle App panel can refresh less often. Clicking, scrolling, pressing a key or refocusing a visible, verified panel restores its normal cadence unless polling is paused or backing off after an error. Both hosts can show the latest steps of a long conversation even when earlier steps are unavailable.
 

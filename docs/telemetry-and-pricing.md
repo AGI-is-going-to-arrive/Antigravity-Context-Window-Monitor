@@ -19,7 +19,21 @@ A request may appear in live data instead of local history to prevent double cou
 - **Input** includes fresh input, cache reads and cache writes. **Output** includes thinking. For 600 fresh input, 300 read, 100 written and 200 output tokens including 50 thinking tokens, the total is 1,200. Reuse is 300 ÷ 1,000, or 30%.
 - **Cache creation** counts toward input. Without an explicit write lifetime (TTL), the monitor excludes those tokens from estimated write fees and the uncached comparison amount. If the only usage is an unpriced cache write, the amount is unknown.
 - **Cache reuse** uses input tokens from calls with cache evidence. A measured zero and an unavailable reading have different meanings. Retention compares reads against the previous context. A model switch, compaction or altered prefix can change reuse. A [cache warmth estimate](../src/core/empirical-cache.ts) cannot prove the next request will hit.
-- **First-token latency** measures the wait before streaming. **Decode speed** divides output tokens by streaming seconds. **End-to-end speed** also includes the first-token wait. Short samples can fluctuate. Compare the sample count, latest versus weighted average, and speed mode before comparing two surfaces. See [timing calculations](../src/telemetry-metrics.ts).
+
+<a id="speed"></a>
+
+### Why can a request have an end-to-end speed but no decode speed?
+
+Choose **Settings → Metrics, refresh & alerts → Speed calculation** or use the speed switch in **Overview**. The **Requests** table, sorting, median, trends, rankings and CSV use the selected mode. Both modes measure a single model call and exclude time spent running tools.
+
+| Mode | Calculation | Requests CSV column |
+| --- | --- | --- |
+| Output only (decode) | Output tokens ÷ streaming seconds | `Speed_tps` |
+| Include initial wait (E2E) | Output tokens ÷ (seconds to first token + streaming seconds) | `E2E_Speed_tps` |
+
+For example, a call might return 12,000 tokens in 0.4 seconds after a 59.6-second wait. The apparent 30,000 tokens/s may measure only delivery of buffered output. The [timing check](../src/core/speed-sample.ts) looks for both a high rate and a long wait relative to streaming. This is an estimate. In this example the decode cell shows **—**, the CSV speed cell stays blank and the decode median excludes that call. The call still contributes tokens. Its E2E speed is 12,000 ÷ 60 = **200 tokens/s**.
+
+**Requests** requires at least 20 output tokens and 300 ms in the selected duration. E2E needs positive timings for both phases. Other [speed summaries](../src/telemetry-metrics.ts) can use different minimums. Check sample counts before comparing a median, a latest reading and a weighted average. Older totals without individual timings cannot be checked for bursts.
 
 ## Costs, rates and exports
 

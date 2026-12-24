@@ -1443,6 +1443,87 @@ describe('[w1b-app-runtime-hardening]', () => {
             }
         });
 
+        it('reuses redaction only inside one masked render and refreshes existing GM objects when privacy inputs change', async () => {
+            const trajectory = makeTrajectory();
+            const gm = makeGmSummary(trajectory.cascadeId);
+            const conversation = gm.conversations[0];
+            let userInfo = makeSentinelUserInfo();
+            const longRoot = '/very-long/' + 'x'.repeat(65_000);
+            const sensitive = [
+                'A@SENTINEL-SECRET.EXAMPLE', 'Sentinel Secret User', 'unknown@example.org',
+                '/var/domain/sentinel-secret.example/special', '/repo/node-499',
+                '/srv/user@alternate.invalid/project', 'unknown@maskable.org',
+                'C:\\Work.Root\\[Private]+ Notes', 'file:///C:/Work.Root/[Private]+%20Notes',
+                '\\\\Storage-1\\share\\research', '/home/operator/project(v1)', '/home/operator/project(v1)-backup',
+            ].join(' ');
+            const homedir = vi.fn(() => '/home/first-person');
+            const roots = [
+                'file:///C:/Work.Root/[Private]+%20Notes', 'file://Storage-1/share/research',
+                'file:///home/operator/project(v1)', 'file:///home/operator/project(v1)-backup',
+                'file:///var/domain/sentinel-secret.example/special', 'file:///srv/user@alternate.invalid/project',
+                'maskable', longRoot,
+                ...Array.from({ length: 500 }, (_, i) => 'file:///repo/node-' + i),
+            ];
+            const calls = Array.from({ length: 48 }, (_, i) => ({
+                ...conversation.calls[0], executionId: 'id-' + i,
+                promptSnippet: 'Safe ' + i + ' ' + sensitive,
+                aiSnippetsByStep: { 1: sensitive },
+                retryErrors: [sensitive, 'Visible error'],
+                userMessageAnchors: [{ stepIndex: 1, text: '/home/second-person /other/new-workspace Next Owner' }],
+            }));
+            calls[0].retryErrors.push(longRoot);
+            conversation.calls = calls;
+            const provider = createSidecarRuntimeProvider({
+                statePath: path.join(makeTempDir(), 'state.json'),
+                autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
+                initialWorkspaceUris: roots,
+                renderDocument: p => JSON.stringify([p.gmSummary?.conversations, p.gmFullSummary?.conversations, p.gmConversations]),
+                deps: {
+                    discoverLS: async () => makeMockLS(),
+                    fetchFullUserStatus: async () => ({ configs: [], userInfo }),
+                    getAllTrajectories: async () => [trajectory],
+                    getContextUsage: async (_ls, tr) => makeUsage(tr),
+                    refreshWorkflowImageUsage: async (_ls, u) => u,
+                    fetchTrajectoryGeneratorMetadata: async () => [],
+                    fetchTrajectorySteps: async () => ({ steps: [], hasGaps: false }),
+                    fetchOrchestratorSettings: async () => null,
+                    fetchUserQuotaSummary: async () => null,
+                    fetchAvailableModels: async () => null,
+                    processActivity: async () => false,
+                    fetchGM: async () => gm,
+                    homedir,
+                },
+            });
+            providers.push(provider);
+            await provider.pollNow(true);
+            const render = (privacyMasked: boolean) => provider.renderHtml({
+                viewMode: 'sidebar', pathname: '/full', isSidecarEnv: true, version: 'test', privacyMasked,
+            });
+            homedir.mockClear();
+            const masked = await render(true);
+            expect(masked).toContain('Safe 47');
+            expect(masked).toContain('Visible error');
+            expect(masked).toContain('/home/second-person /other/new-workspace Next Owner');
+            expect(masked).not.toMatch(/sentinel|unknown@|domain|node-499|alternate|very-long|\/srv\/|work\.root|private|storage-1|operator|project\(v1\)|-backup/i);
+            // Each render reads the home directory for both rules metadata and
+            // redaction. Hundreds of nested snippets must not repeat that work.
+            expect(homedir.mock.calls.length).toBeLessThan(10);
+
+            homedir.mockReturnValue('/home/second-person');
+            const registered = await provider.handleAction({
+                command: 'registerWorkspaces', windowId: 'other', workspaceUris: ['file:///other/new-workspace'],
+            });
+            expect(registered.ok).toBe(true);
+            userInfo = makeSentinelUserInfo({ name: 'Next Owner', email: 'next@alternate.test' });
+            await provider.pollNow(true);
+            calls[0].promptSnippet = 'Changed ' + sensitive;
+            const remasked = await render(true);
+            expect(remasked).toContain('Changed');
+            expect(remasked).not.toMatch(/second-person|new-workspace|sentinel|storage-1|Next Owner/i);
+            expect(await render(false)).toContain('A@SENTINEL-SECRET.EXAMPLE');
+            expect(await render(true)).not.toMatch(/second-person|new-workspace|sentinel|storage-1|Next Owner/i);
+        });
+
         it('renders a late worker call first in the newest 20 account-wide rows while the root stays selected', async () => {
             const root = makeTrajectory({ cascadeId: 'root-monitor' });
             const worker = makeTrajectory({ cascadeId: 'worker-monitor', parentCascadeId: root.cascadeId });
