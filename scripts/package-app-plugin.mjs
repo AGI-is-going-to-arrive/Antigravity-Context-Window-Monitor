@@ -253,13 +253,13 @@ function writeTrees(put, literals, distances) {
     }
 }
 
-function findMatches(data, start, end) {
+function findMatches(data, start, end, maxTries = 256) {
     const prev = new Int32Array(32768);
     const hash = new Int32Array(65536).fill(-1);
     const lengths = [], distances = [];
     const offsets = new Uint32Array(end - start + 1);
     for (let i = Math.max(0, start - 32768); i < end - 2; i++) {
-        const key = (data[i] * 961 + data[i + 1] * 31 + data[i + 2]) & 65535;
+        const key = ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 65535;
         let j = hash[key];
         prev[i & 32767] = j;
         hash[key] = i;
@@ -267,7 +267,7 @@ function findMatches(data, start, end) {
         let max = 2;
         const limit = Math.min(258, end - i);
         // For each possible length, record just its closest match in the window.
-        for (let tries = 0; j >= 0 && i - j < 32768 && tries < 256; tries++, j = prev[j & 32767]) {
+        for (let tries = 0; j >= 0 && i - j < 32768 && tries < maxTries; tries++, j = prev[j & 32767]) {
             if (data[i + max] !== data[j + max]) { continue; }
             let len = 0;
             while (len < limit && data[i + len] === data[j + len]) { len++; }
@@ -294,29 +294,38 @@ function symbolCosts(counts) {
     });
 }
 
-// Dynamic programming over one block. best[i] is the minimum estimated cost
-// from i to the end. Refine symbol costs from each pass's actual frequencies.
-// Block boundaries reset the trees, but retain the 32 KiB match window.
-function writeBlock(put, data, start, end, literalsOnly = false) {
+function estimateBlockBits(literalCounts, distanceCounts) {
+    literalCounts[256]++;
+    const literals = huffman(literalCounts, 15);
+    const dists = huffman(distanceCounts, 15);
+    let bits = 3;
+    writeTrees((_, c) => { bits += c; }, literals, dists);
+    for (let s = 0; s < 286; s++) {
+        if (literalCounts[s]) { bits += literalCounts[s] * (literals.bits[s] + (s >= 257 ? LENGTH_EXTRA[s - 257] : 0)); }
+    }
+    for (let s = 0; s < 30; s++) {
+        if (distanceCounts[s]) { bits += distanceCounts[s] * (dists.bits[s] + DIST_EXTRA[s]); }
+    }
+    literalCounts[256]--;
+    return { bits, literals, dists };
+}
+
+function solveLz77Block(data, start, end, rounds, maxTries) {
     const size = end - start;
-    const matches = literalsOnly ? null : findMatches(data, start, end);
+    const matches = findMatches(data, start, end, maxTries);
     let literalCost = Array(286).fill(8);
     let distanceCost = Array(30).fill(5);
-    const best = new Float64Array(matches ? size + 1 : 0);
+    const best = new Float64Array(size + 1);
     const step = new Uint16Array(size);
-    const distance = new Uint16Array(matches ? size : 0);
+    const distance = new Uint16Array(size);
     const literalCounts = Array(286).fill(0);
     const distanceCounts = Array(30).fill(0);
-    if (!matches) {
-        for (let i = start; i < end; i++) { literalCounts[data[i]]++; }
-        step.fill(1);
-    }
-    for (let round = 0; matches && round < 6; round++) {
+    let bestBits = Infinity, bestStep = null, bestDist = null;
+    for (let round = 0; round < rounds; round++) {
         const { lengths, distances, offsets } = matches;
         const lengthCosts = LENGTH_EXTRA.map((extra, i) => extra + literalCost[257 + i]);
         for (let i = size - 1; i >= 0; i--) {
-            let cost = best[i + 1] + literalCost[data[i + start]], len = 1, d = 0;
-            let low = 3;
+            let cost = best[i + 1] + literalCost[data[i + start]], len = 1, d = 0, low = 3;
             for (let k = offsets[i]; k < offsets[i + 1]; k++) {
                 const dist = distances[k], code = DIST_CODE[dist];
                 const base = distanceCost[code] + DIST_EXTRA[code];
@@ -338,24 +347,132 @@ function writeBlock(put, data, start, end, literalsOnly = false) {
                 distanceCounts[DIST_CODE[distance[i]]]++;
             }
         }
+        if (rounds > 4) {
+            const est = estimateBlockBits(literalCounts, distanceCounts);
+            if (est.bits < bestBits) {
+                bestBits = est.bits;
+                bestStep = Uint16Array.from(step);
+                bestDist = Uint16Array.from(distance);
+            }
+            if (round >= 5) {
+                const mL = Math.max(...est.literals.bits) || 15, mD = Math.max(...est.dists.bits) || 15;
+                literalCost = est.literals.bits.map((b, i) => b || (literalCounts[i] ? mL : mL + 1));
+                distanceCost = est.dists.bits.map((b, i) => b || (distanceCounts[i] ? mD : mD + 1));
+                continue;
+            }
+        }
         literalCost = symbolCosts(literalCounts);
         distanceCost = symbolCosts(distanceCounts);
+    }
+    return { step: bestStep ?? step, distance: bestDist ?? distance };
+}
+
+function findAdaptiveSplits(data, start, end) {
+    const { step, distance } = solveLz77Block(data, start, end, 6, 512);
+    const syms = [], dsyms = [], pos = [];
+    for (let i = 0, size = end - start; i < size; i += step[i]) {
+        pos.push(start + i);
+        if (step[i] === 1) { syms.push(data[i + start]); dsyms.push(-1); }
+        else { syms.push(257 + LENGTH_CODE[step[i]]); dsyms.push(DIST_CODE[distance[i]]); }
+    }
+    pos.push(end);
+    const stride = 64, n = syms.length, pts = [0];
+    for (let i = stride; i < n; i += stride) { pts.push(i); }
+    if (pts[pts.length - 1] !== n) { pts.push(n); }
+    const m = pts.length - 1;
+    const pL = new Array(m + 1), pD = new Array(m + 1);
+    pL[0] = new Int32Array(286); pD[0] = new Int32Array(30);
+    for (let b = 0; b < m; b++) {
+        const l = new Int32Array(pL[b]), d = new Int32Array(pD[b]);
+        for (let i = pts[b]; i < pts[b + 1]; i++) { l[syms[i]]++; if (dsyms[i] >= 0) { d[dsyms[i]]++; } }
+        pL[b + 1] = l; pD[b + 1] = d;
+    }
+    const tmpL = new Array(286), tmpD = new Array(30);
+    const rangeBits = (a, b) => {
+        for (let s = 0; s < 286; s++) { tmpL[s] = pL[b][s] - pL[a][s]; }
+        for (let s = 0; s < 30; s++) { tmpD[s] = pD[b][s] - pD[a][s]; }
+        return estimateBlockBits(tmpL, tmpD).bits;
+    };
+    const pending = [[0, m]], cuts = [0, m];
+    while (pending.length) {
+        const [a, b] = pending.pop();
+        const whole = rangeBits(a, b);
+        let bestSplit = -1, bestCost = whole - 16;
+        const jump = Math.max(1, Math.floor((b - a) / 64));
+        for (let mid = a + 2; mid <= b - 2; mid += jump) {
+            const c = rangeBits(a, mid) + rangeBits(mid, b);
+            if (c < bestCost) { bestCost = c; bestSplit = mid; }
+        }
+        if (bestSplit >= 0 && jump > 1) {
+            const lo = Math.max(a + 2, bestSplit - jump), hi = Math.min(b - 2, bestSplit + jump);
+            for (let mid = lo; mid <= hi; mid++) {
+                const c = rangeBits(a, mid) + rangeBits(mid, b);
+                if (c < bestCost) { bestCost = c; bestSplit = mid; }
+            }
+        }
+        if (bestSplit >= 0) { cuts.push(bestSplit); pending.push([bestSplit, b], [a, bestSplit]); }
+    }
+    cuts.sort((a, b) => a - b);
+    // Slide each internal boundary to its local optimum between neighboring blocks.
+    for (let pass = 0; pass < 2; pass++) {
+        for (let i = 1; i < cuts.length - 1; i++) {
+            const lo = Math.max(cuts[i - 1] + 1, cuts[i] - 32);
+            const hi = Math.min(cuts[i + 1] - 1, cuts[i] + 32);
+            let best = cuts[i], bestCost = rangeBits(cuts[i - 1], best) + rangeBits(best, cuts[i + 1]);
+            for (let mid = lo; mid <= hi; mid++) {
+                const c = rangeBits(cuts[i - 1], mid) + rangeBits(mid, cuts[i + 1]);
+                if (c < bestCost) { bestCost = c; best = mid; }
+            }
+            cuts[i] = best;
+        }
+    }
+    const result = [];
+    for (let i = 0; i < cuts.length - 1; i++) { result.push([pos[pts[cuts[i]]], pos[pts[cuts[i + 1]]]]); }
+    return result;
+}
+
+// Dynamic programming over one block. best[i] is the minimum estimated cost
+// from i to the end. Refine symbol costs from each pass's actual frequencies.
+// Block boundaries reset the trees, but retain the 32 KiB match window.
+function writeBlock(put, data, start, end, literalsOnly = false) {
+    const size = end - start;
+    const literalCounts = Array(286).fill(0);
+    const distanceCounts = Array(30).fill(0);
+    let step = null, distance = null;
+    if (literalsOnly) {
+        for (let i = start; i < end; i++) { literalCounts[data[i]]++; }
+    } else {
+        ({ step, distance } = solveLz77Block(data, start, end, 18, 4096));
+        for (let i = 0; i < size; i += step[i]) {
+            if (step[i] === 1) { literalCounts[data[i + start]]++; }
+            else {
+                literalCounts[257 + LENGTH_CODE[step[i]]]++;
+                distanceCounts[DIST_CODE[distance[i]]]++;
+            }
+        }
     }
     literalCounts[256]++; // end-of-block
     const literals = huffman(literalCounts, 15);
     const dists = huffman(distanceCounts, 15);
     put(end === data.length ? 5 : 4, 3); // BFINAL and dynamic BTYPE
     writeTrees(put, literals, dists);
-    for (let i = 0; i < size; i += step[i]) {
-        if (step[i] === 1) {
-            const byte = data[i + start];
+    if (literalsOnly) {
+        for (let i = start; i < end; i++) {
+            const byte = data[i];
             put(literals.codes[byte], literals.bits[byte]);
-        } else {
-            const lc = LENGTH_CODE[step[i]], dc = DIST_CODE[distance[i]];
-            put(literals.codes[257 + lc], literals.bits[257 + lc]);
-            put(step[i] - LENGTH_BASE[lc], LENGTH_EXTRA[lc]);
-            put(dists.codes[dc], dists.bits[dc]);
-            put(distance[i] - DIST_BASE[dc], DIST_EXTRA[dc]);
+        }
+    } else {
+        for (let i = 0; i < size; i += step[i]) {
+            if (step[i] === 1) {
+                const byte = data[i + start];
+                put(literals.codes[byte], literals.bits[byte]);
+            } else {
+                const lc = LENGTH_CODE[step[i]], dc = DIST_CODE[distance[i]];
+                put(literals.codes[257 + lc], literals.bits[257 + lc]);
+                put(step[i] - LENGTH_BASE[lc], LENGTH_EXTRA[lc]);
+                put(dists.codes[dc], dists.bits[dc]);
+                put(distance[i] - DIST_BASE[dc], DIST_EXTRA[dc]);
+            }
         }
     }
     put(literals.codes[256], literals.bits[256]);
@@ -365,7 +482,7 @@ function deflateZipEntry(data) {
     const normal = deflateRawSync(data, { level: 9 });
     // Bound packaging work. Tiny entries, already-compressed assets and long
     // runs with extremely cheap LZ matches are better left to native zlib.
-    if (data.length < 8192 || data.length > 2 * 1024 * 1024
+    if (data.length < 512 || data.length > 2 * 1024 * 1024
         || normal.length * 8 < data.length || normal.length > data.length * 0.9) {
         return normal;
     }
@@ -381,21 +498,25 @@ function deflateZipEntry(data) {
             bits -= 8;
         }
     }
-    // The initial Brotli table has a nearly uniform Base64 alphabet. Keep it
-    // out of the JS Huffman models. This is only a block boundary hint.
-    const blockSize = 32768;
+    // Isolate the Base64 Brotli table into its own pure-64-symbol literal block
+    // (keeping any JS decoder prologue out of its Huffman tree).
     let start = 0;
+    const b64Marker = data.subarray(0, 512).indexOf('Buffer.from("');
     const tableEnd = data.indexOf('","base64")');
-    if (tableEnd > blockSize && data.subarray(0, 512).includes('Buffer.from("')) {
-        writeBlock(put, data, 0, tableEnd, true);
+    if (b64Marker >= 0 && tableEnd > b64Marker + 13 + 8192) {
+        const b64Start = b64Marker + 13;
+        if (b64Start > 0) { writeBlock(put, data, 0, b64Start, false); }
+        writeBlock(put, data, b64Start, tableEnd, true);
         start = tableEnd;
     }
-    while (start < data.length && written < normal.length) {
-        // Align after the optional table so changing its length does not
-        // shift every subsequent block boundary.
-        const end = Math.min((Math.floor(start / blockSize) + 1) * blockSize, data.length);
-        writeBlock(put, data, start, end);
-        start = end;
+    if (start < data.length && written < normal.length) {
+        const blocks = data.length - start > 24576
+            ? findAdaptiveSplits(data, start, data.length)
+            : [[start, data.length]];
+        for (const [bStart, bEnd] of blocks) {
+            if (written >= normal.length) { break; }
+            writeBlock(put, data, bStart, bEnd, false);
+        }
     }
     if (bits && written < out.length) { out[written++] = pending; }
     if (written >= normal.length) { return normal; }

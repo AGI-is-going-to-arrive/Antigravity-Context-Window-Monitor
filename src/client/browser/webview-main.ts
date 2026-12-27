@@ -727,19 +727,28 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (lockCb) { lockCb.checked = !!locked; }
     }
 
+    const feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
     function setFeedback(id: string, text: string): void {
+        cancelTrackedTimeout(feedbackTimers.get(id));
+        feedbackTimers.delete(id);
         const el = byId(id);
         if (!el) { return; }
         el.textContent = text || '';
         el.style.opacity = text ? '1' : '0';
     }
 
-    const feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
     function flashFeedback(id: string, text: string, delay: number): void {
-        cancelTrackedTimeout(feedbackTimers.get(id));
         setFeedback(id, text);
         if (!delay || delay <= 0) { return; }
         feedbackTimers.set(id, scheduleTimeout(() => { setFeedback(id, ''); }, delay));
+    }
+
+    let updateCheckTimer: ReturnType<typeof setTimeout> | undefined;
+    function setUpdateCheckBusy(busy: boolean): void {
+        cancelTrackedTimeout(updateCheckTimer);
+        updateCheckTimer = busy ? scheduleTimeout(() => { setUpdateCheckBusy(false); flashFeedback('updatesFeedback', strings.checkFailedText, 3500); }, 30000) : undefined;
+        const btn = byId('settingsCheckUpdatesBtn') as HTMLButtonElement | null;
+        if (btn) { btn.disabled = busy; }
     }
 
     function flashProfileBillingFeedback(text: string, isError: boolean): void {
@@ -3365,6 +3374,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             announcePolite(text);
         }
         if (msg.command === 'updateCheckResult') {
+            setUpdateCheckBusy(false);
             const label = syncUpdateStatusUi((msg.updateStatus || msg) as UpdateStatusLike);
             flashFeedback('updatesFeedback', String(msg.error || label || strings.checkFailedText), 3500);
         }
@@ -4725,6 +4735,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
         // ── Updates & Release Check Actions ──
         if (target.closest('[data-action="checkForUpdates"]')) {
+            if (updateCheckTimer) { return; }
+            setUpdateCheckBusy(true);
             setFeedback('updatesFeedback', strings.checkingUpdatesText);
             vscode.postMessage({ command: 'checkForUpdates', force: true });
             return;
@@ -5252,6 +5264,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const isOverviewSlot = resolved.slotKey === 'overview';
             const pricingDrafts = new Map<string, string>();
             const priceNotice = isPricingSlot && byId('pricingFeedback');
+            const updatesNotice = resolved.slotKey === 'settings' && byId('updatesFeedback');
             const focusedPrice = isPricingSlot && document.activeElement?.classList.contains('pricing-input')
                 ? priceKey(document.activeElement as HTMLInputElement) : '';
             if (isPricingSlot) {
@@ -5375,6 +5388,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
                 }
             }
             if (priceNotice && priceNotice.textContent) { byId('pricingFeedback')?.replaceWith(priceNotice); }
+            if (updatesNotice && updatesNotice.textContent) { byId('updatesFeedback')?.replaceWith(updatesNotice); }
+            if (resolved.slotKey === 'settings' && updateCheckTimer) {
+                const chkBtn = byId('settingsCheckUpdatesBtn') as HTMLButtonElement | null;
+                if (chkBtn) { chkBtn.disabled = true; }
+            }
             if (pricingDrafts.size || focusedPrice) {
                 pane.querySelectorAll<HTMLInputElement>('.pricing-input').forEach((input) => {
                     const identity = priceKey(input);

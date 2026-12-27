@@ -793,6 +793,39 @@ export async function resolveApprovedRelease(
         candidateUrls.push(buildApprovedReleaseApiUrl(undefined, APPROVED_GITHUB_REPO_SLUG));
     }
 
+    const buildRateLimitFallbackRelease = async (): Promise<PluginReleaseInfo | null> => {
+        const raw = options.tagOrVersion?.trim();
+        let tagName = '', version = '';
+        if (raw) {
+            const p = parseSemver(raw);
+            if (!p) { return null; }
+            version = p.normalized;
+            tagName = `v${version}`;
+        } else {
+            const atomRes = await fetchAllowedHttps(GITHUB_RELEASES_ATOM_URL, {
+                headers: { 'User-Agent': headers['User-Agent'], 'Accept': 'application/atom+xml, application/xml;q=0.9' },
+                timeoutMs, maxBytes: MAX_API_BODY_BYTES, transport: options.transport, env: options.env, ca: options.ca,
+            });
+            const p = atomRes.statusCode >= 200 && atomRes.statusCode < 300 ? parseReleasesAtomLatest(atomRes.body.toString('utf8')) : null;
+            if (!p) { return null; }
+            ({ tagName, version } = p);
+        }
+        const assetName = expectedAppZipAssetName(version), encTag = encodeURIComponent(tagName);
+        const gh = `https://github.com/${APPROVED_GITHUB_REPO_SLUG}/releases`;
+        const asset = (name: string, ci = false) => validateApprovedReleaseAssetUrl(
+            `${gh}/download/${encTag}/${encodeURIComponent(name)}`,
+            { repoSlug: APPROVED_GITHUB_REPO_SLUG, tagName, assetName: name, ...(ci ? { caseInsensitiveAssetName: true } : {}) },
+        ).toString();
+        const info: PluginReleaseInfo = {
+            version, tagName, releaseNotesSummary: '', assetName,
+            releaseUrl: validateApprovedReleaseHtmlUrl(`${gh}/tag/${encTag}`, { repoSlug: APPROVED_GITHUB_REPO_SLUG, tagName }).toString(),
+            assetUrl: asset(assetName),
+            checksumsUrl: asset(CHECKSUMS_ASSET_NAME, true),
+        };
+        validateReleaseIdentity(info);
+        return info;
+    };
+
     let lastStatus = 0;
     for (const apiUrl of candidateUrls) {
         const res = await fetchAllowedHttps(apiUrl, {
@@ -808,6 +841,10 @@ export async function resolveApprovedRelease(
             continue;
         }
         if (res.statusCode < 200 || res.statusCode >= 300) {
+            if (isGitHubRateLimitResponse(res)) {
+                const fallback = await buildRateLimitFallbackRelease();
+                if (fallback) { return fallback; }
+            }
             throw new Error(`Failed to resolve approved release metadata (HTTP ${res.statusCode})`);
         }
         const payload = JSON.parse(res.body.toString('utf8')) as GitHubReleasePayload;

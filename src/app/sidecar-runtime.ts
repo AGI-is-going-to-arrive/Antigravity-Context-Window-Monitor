@@ -1839,6 +1839,7 @@ export function createSidecarRuntimeProvider(
     let lastUpdateStatusView: UpdateStatusView | null = null;
     let lastCachedReleaseInfo: PluginReleaseInfo | null = null;
     let autoUpdateCheckInFlight = false;
+    let updateCheckInFlight: { force: boolean; promise: Promise<UpdateCheckResult> } | null = null;
 
     // ── Opt-In CDP Ambient Overlays & Authenticated Bridge State ─────────────
     const overlayBridgeToken = (options.overlayBridgeToken && options.overlayBridgeToken.length >= 32)
@@ -3424,7 +3425,7 @@ export function createSidecarRuntimeProvider(
         };
     }
 
-    async function persistUpdateCheckResult(res: UpdateCheckResult): Promise<void> {
+    function persistUpdateCheckResult(res: UpdateCheckResult): void {
         const prev = appSettings.lastUpdateCheck;
         const latest = res.latestVersion ?? (res.status === 'not_modified' || res.status === 'throttled' ? prev?.latestVersion ?? null : null);
         let releaseInfo: PluginReleaseInfo | undefined;
@@ -3444,19 +3445,36 @@ export function createSidecarRuntimeProvider(
             checksumsUrl: releaseInfo?.checksumsUrl ?? (keep ? prev?.checksumsUrl ?? null : null),
             error: res.status === 'error' ? (res.error ?? 'Update check failed') : null,
         };
-        const r = await persistAppSettingsPatch({ lastUpdateCheck: record });
-        if (!r.committed) { appSettings = { ...appSettings, lastUpdateCheck: record }; }
+        appSettings = { ...appSettings, lastUpdateCheck: record };
+        void durableState.patchAppSettingsWithReceipt({ lastUpdateCheck: record }).catch(() => {});
         const avail = isUpdateAvailableForVersion(record, version);
         lastUpdateStatusView = toUpdateStatusView(record, res.currentVersion, res.status === 'throttled' || res.status === 'not_modified' ? (avail ? 'update_available' : 'up_to_date') : res.status);
         bumpStateRevision();
     }
 
-    async function runUpdateCheck(force: boolean): Promise<UpdateCheckResult> {
-        const prev = appSettings.lastUpdateCheck;
-        const res = await deps.checkForUpdates({ currentVersion: version, force, etag: prev?.etag ?? null, lastCheckedAt: prev?.checkedAt ?? null, now: deps.now });
-        if (res.status !== 'throttled') { await persistUpdateCheckResult(res); }
-        else if (!lastUpdateStatusView && prev) { lastUpdateStatusView = toUpdateStatusView(prev, version, isUpdateAvailableForVersion(prev, version) ? 'update_available' : 'up_to_date'); bumpStateRevision(); }
-        return res;
+    async function runUpdateCheck(force: boolean, checkOpts?: { bypassEtag?: boolean }): Promise<UpdateCheckResult> {
+        if (updateCheckInFlight && !checkOpts?.bypassEtag && (!force || updateCheckInFlight.force)) {
+            return updateCheckInFlight.promise;
+        }
+        const promise = (async () => {
+            const prev = appSettings.lastUpdateCheck;
+            const res = await deps.checkForUpdates({
+                currentVersion: version,
+                force,
+                etag: checkOpts?.bypassEtag ? null : (prev?.etag ?? null),
+                lastCheckedAt: prev?.checkedAt ?? null,
+                now: deps.now,
+            });
+            if (res.status !== 'throttled') { persistUpdateCheckResult(res); }
+            else if (!lastUpdateStatusView && prev) { lastUpdateStatusView = toUpdateStatusView(prev, version, isUpdateAvailableForVersion(prev, version) ? 'update_available' : 'up_to_date'); bumpStateRevision(); }
+            return res;
+        })();
+        if (!checkOpts?.bypassEtag) {
+            const entry = { force, promise };
+            updateCheckInFlight = entry;
+            void promise.finally(() => { if (updateCheckInFlight === entry) { updateCheckInFlight = null; } });
+        }
+        return promise;
     }
 
     function triggerBackgroundUpdateCheck(): void {
@@ -7790,7 +7808,7 @@ export function createSidecarRuntimeProvider(
                     releaseInfo: res.releaseInfo ?? lastCachedReleaseInfo ?? null,
                     error: reqMasked && res.error ? updateCheckFailedMsg() : (res.error ?? null),
                 };
-                return { ok: res.status !== 'error', statusCode: 200, result: msgPayload, messages: [msgPayload], snapshot: actionSnapshot() };
+                return { ok: res.status !== 'error', statusCode: 200, result: msgPayload, messages: [msgPayload] };
             }
 
             case 'calibrateAgyUsage': {
@@ -8019,15 +8037,17 @@ export function createSidecarRuntimeProvider(
                     ok, statusCode: 200, ...(error ? { error } : {}), result: payload, messages: [payload], snapshot: actionSnapshot(),
                 });
                 if (!releaseInfo) {
-                    const checked = await runUpdateCheck(true);
-                    const checkedAvail = checked.latestVersion
-                        ? isUpdateAvailableForVersion({ checkedAt: checked.checkedAt, latestVersion: checked.latestVersion }, version)
+                    const checked = await runUpdateCheck(true, { bypassEtag: true });
+                    const resolvedLatest = checked.latestVersion
+                        ?? (checked.status === 'not_modified' ? (appSettings.lastUpdateCheck?.latestVersion ?? diskLatest) : null);
+                    const checkedAvail = resolvedLatest
+                        ? isUpdateAvailableForVersion({ checkedAt: checked.checkedAt, latestVersion: resolvedLatest }, version)
                         : Boolean(checked.hasUpdate);
                     if (checked.releaseInfo && checkedAvail) {
                         releaseInfo = checked.releaseInfo;
                         targetTagOrVersion = checked.releaseInfo.tagName || checked.releaseInfo.version;
-                    } else if (checkedAvail && checked.latestVersion) {
-                        targetTagOrVersion = `v${checked.latestVersion.replace(/^v/i, '')}`;
+                    } else if (checkedAvail && resolvedLatest) {
+                        targetTagOrVersion = `v${resolvedLatest.replace(/^v/i, '')}`;
                     } else if (!checkedAvail && checked.status !== 'error') {
                         return mkRes(true, { type: 'pluginUpdateResult', command: 'pluginUpdateResult', ok: true, previousVersion: version, installedVersion: version, requiresReload: false, message: tBi(`Already on the latest version (v${version}).`, `当前已是最新版本（v${version}）。`) });
                     } else {

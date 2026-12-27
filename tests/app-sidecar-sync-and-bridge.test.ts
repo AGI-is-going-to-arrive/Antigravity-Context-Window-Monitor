@@ -12,6 +12,7 @@ import {
     vi,
 } from 'vitest';
 import { getHostBridgeScript } from '../src/app/host-bridge';
+import { DurableState } from '../src/durable-state';
 import {
     buildOpenExternalUrlCommand,
     buildRevealInOsCommand,
@@ -397,6 +398,175 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             expect(applyPayload.installedVersion).toBe('1.17.6');
             expect(applyCalls).toEqual([{ targetPluginDir: path.resolve(pluginDir), version: '1.17.6' }]);
             expect(provider.getState().updateStatus?.status).toBe('applied');
+        });
+
+        it('bypasses stale ETag on applyPluginUpdate and dispatches pluginUpdateResult on HTTP 502 bridge failures', async () => {
+            const tmp = makeTmpDir();
+            tmpDirs.push(tmp);
+            const statePath = path.join(tmp, 'state-v1.json');
+            const pluginDir = path.join(tmp, 'plugins', 'antigravity-context-monitor');
+            fs.mkdirSync(pluginDir, { recursive: true });
+
+            // Seed persisted Atom-only update record with an old ETag and null release URLs (simulating sidecar restart after rate-limited check)
+            const seed = new DurableState(statePath, { debounceMs: 0 });
+            await seed.updateGlobalWithReceipt('appSettings', {
+                lastUpdateCheck: {
+                    checkedAt: 1_763_840_000_000,
+                    latestVersion: '2.0.7',
+                    etag: 'W/"stale-etag"',
+                    releaseUrl: null,
+                    releaseNotesSummary: null,
+                    assetName: null,
+                    assetUrl: null,
+                    checksumsUrl: null,
+                    error: null,
+                },
+            });
+            seed.dispose();
+
+            const seenEtags: Array<string | null | undefined> = [];
+            const applyTargets: Array<string | undefined> = [];
+            const provider = createSidecarRuntimeProvider({
+                version: '2.0.6',
+                statePath,
+                targetPluginDir: pluginDir,
+                autoStart: false,
+                disableCliScan: true,
+                enableAutoUpdateCheck: false,
+                deps: {
+                    checkForUpdates: async (opts) => {
+                        seenEtags.push(opts.etag);
+                        return {
+                            status: 'not_modified',
+                            currentVersion: opts.currentVersion,
+                            hasUpdate: false,
+                            checkedAt: 1_763_840_100_000,
+                            etag: 'W/"stale-etag"',
+                        };
+                    },
+                    applyAppPluginUpdate: async (opts) => {
+                        applyTargets.push(opts.targetTagOrVersion);
+                        return {
+                            ok: true,
+                            previousVersion: opts.currentVersion,
+                            installedVersion: '2.0.7',
+                            requiresReload: true,
+                            checksumVerified: true,
+                            message: 'Updated to v2.0.7',
+                        };
+                    },
+                },
+            });
+            providers.push(provider);
+
+            const applyRes = await provider.handleAction({ command: 'applyPluginUpdate' });
+            expect(applyRes.ok).toBe(true);
+            expect(seenEtags).toEqual([null]);
+            expect(applyTargets).toEqual(['v2.0.7']);
+
+            const mountBridge = (fetchImpl: (...args: any[]) => Promise<unknown>, captureTimers = false) => {
+                const dispatched: Array<Record<string, unknown>> = [];
+                const timers: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+                class CustomEvent { constructor(public type: string, public init?: { detail?: unknown }) { this.detail = init?.detail; } detail: unknown; }
+                class MessageEvent { constructor(public type: string, public init?: { data?: unknown }) { this.data = init?.data; } data: unknown; }
+                const winStub: any = {
+                    location: { search: '', pathname: '/full', origin: 'http://127.0.0.1:41999', href: 'http://127.0.0.1:41999/full', reload: () => {} },
+                    addEventListener: () => {},
+                    dispatchEvent: (ev: any) => { if (ev?.type === 'message' && ev.data) { dispatched.push(ev.data); } return true; },
+                    postMessage: (msg: Record<string, unknown>) => { dispatched.push(msg); },
+                    fetch: fetchImpl,
+                    CustomEvent,
+                    MessageEvent,
+                };
+                const sandbox: Record<string, unknown> = {
+                    console,
+                    URLSearchParams,
+                    CustomEvent,
+                    MessageEvent,
+                    setTimeout: captureTimers
+                        ? (fn: () => void, ms: number) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; }
+                        : setTimeout,
+                    clearTimeout: captureTimers ? (t: { cleared: boolean } | null) => { if (t) { t.cleared = true; } } : clearTimeout,
+                    document: {
+                        hidden: false, visibilityState: 'visible', readyState: 'complete',
+                        documentElement: { getAttribute: () => null, setAttribute: () => {} },
+                        body: { getAttribute: () => null, setAttribute: () => {} },
+                        getElementById: () => null, addEventListener: () => {},
+                    },
+                    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+                    window: winStub,
+                };
+                vm.runInNewContext(getHostBridgeScript({ pollIntervalMs: 4000, autoPoll: false }), sandbox);
+                return { winStub, dispatched, timers };
+            };
+
+            // Verify host-bridge.ts surfaces HTTP 502/500 failures as pluginUpdateResult instead of hanging UI
+            const { winStub, dispatched } = mountBridge(async () => ({
+                ok: false, status: 502,
+                json: async () => { throw new SyntaxError('Unexpected token B in JSON'); },
+            }));
+            await winStub.__ACM_BRIDGE__.sendAction({ command: 'applyPluginUpdate' });
+            expect(dispatched.some(m => m.command === 'pluginUpdateResult' && m.ok === false && String(m.error).includes('502'))).toBe(true);
+            dispatched.length = 0;
+            winStub.fetch = async () => ({
+                ok: false, status: 500,
+                json: async () => ({ ok: false, error: 'Internal action failure' }),
+            });
+            await winStub.__ACM_BRIDGE__.sendAction({ command: 'applyPluginUpdate' });
+            expect(dispatched.some(m => m.command === 'pluginUpdateResult' && m.ok === false && String(m.error).includes('Internal action failure'))).toBe(true);
+
+            // Coalesce concurrent checkForUpdates without blocking on flush/snapshot, and emit error on privacy interruption or timeout
+            let netCalls = 0;
+            let releaseNet!: () => void;
+            const netGate = new Promise<void>(r => { releaseNet = r; });
+            const chkProvider = createSidecarRuntimeProvider({
+                version: '2.0.7',
+                statePath: path.join(tmp, 'state-chk.json'),
+                autoStart: false,
+                disableCliScan: true,
+                enableAutoUpdateCheck: false,
+                deps: {
+                    checkForUpdates: async (opts) => {
+                        netCalls += 1;
+                        await netGate;
+                        return { status: 'up_to_date', hasUpdate: false, currentVersion: opts.currentVersion, latestVersion: '2.0.7', checkedAt: 1_798_374_000_000, etag: 'W/"etag-207"' };
+                    },
+                },
+            });
+            providers.push(chkProvider);
+
+            const flushSpy = vi.spyOn(chkProvider.getDurableState(), 'flush').mockImplementation(() => new Promise(() => {}));
+            const [p1, p2] = [chkProvider.handleAction({ command: 'checkForUpdates', force: true }), chkProvider.handleAction({ command: 'checkForUpdates', force: true })];
+            releaseNet();
+            const [r1, r2] = await Promise.all([p1, p2]);
+            expect(netCalls).toBe(1);
+            expect(flushSpy).not.toHaveBeenCalled();
+            expect(r1.ok && r2.ok).toBe(true);
+            expect(r1.snapshot).toBeUndefined();
+            expect(chkProvider.getDurableState().getAppSettings().lastUpdateCheck?.checkedAt).toBe(1_798_374_000_000);
+            flushSpy.mockRestore();
+            expect((await chkProvider.getDurableState().flush()).committed).toBe(true);
+
+            let resolveSlowCheck!: (v: unknown) => void;
+            const br2 = mountBridge((_url: string, opts?: { body?: string }) => {
+                const body = opts?.body ? JSON.parse(opts.body) : {};
+                if (body.command === 'checkForUpdates') { return new Promise(resolve => { resolveSlowCheck = resolve; }); }
+                return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, snapshot: { privacyMasked: true, displayPolicy: 'strict' } }) });
+            }, true);
+            const interruptedP = br2.winStub.__ACM_BRIDGE__.sendAction({ command: 'checkForUpdates', force: true });
+            await br2.winStub.__ACM_BRIDGE__.sendAction({ command: 'setPrivacyMask', masked: true });
+            resolveSlowCheck({ ok: true, status: 200, json: async () => ({ ok: true, messages: [{ command: 'updateCheckResult', status: 'up_to_date' }] }) });
+            await interruptedP;
+            expect(br2.dispatched.some(m => m.command === 'updateCheckResult' && m.status === 'error')).toBe(true);
+
+            br2.dispatched.length = 0;
+            br2.timers.length = 0;
+            const timedOutP = br2.winStub.__ACM_BRIDGE__.sendAction({ command: 'checkForUpdates', force: true });
+            const timeoutHandle = br2.timers.find(t => t.ms === 28000 && !t.cleared);
+            expect(timeoutHandle).toBeDefined();
+            timeoutHandle!.fn();
+            await timedOutP;
+            expect(br2.dispatched.some(m => m.command === 'updateCheckResult' && m.status === 'error' && String(m.error).includes('timed out'))).toBe(true);
         });
 
         it('handles all Calendar actions, live-today + CLI merge, CSV/JSON export, Orchestrator mode, settings & strict URL/reveal safety', async () => {

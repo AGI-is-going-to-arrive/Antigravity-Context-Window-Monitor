@@ -1165,6 +1165,67 @@ describe('[w1a-release-identity-and-rollback]', () => {
                     }),
                 })).rejects.toThrow(/SHA256SUMS\.txt is required/i);
             });
+
+            it('resolves deterministic github.com release assets on API 403 rate limit while keeping fail-closed SHA256SUMS.txt verification', async () => {
+                const tempRoot = makeTempDir();
+                const targetDir = path.join(tempRoot, 'ratelimit-apply', EXPECTED_PLUGIN_NAME);
+                seedInstalledPlugin(targetDir, '1.17.11');
+                const zip180 = makeTestPluginZip('1.18.0');
+                const sha180 = computeSha256Hex(zip180);
+                const assetName = `${EXPECTED_PLUGIN_NAME}-app-1.18.0.zip`;
+                const seenUrls: string[] = [];
+
+                const res = await applyAppPluginUpdate({
+                    targetPluginDir: targetDir,
+                    targetTagOrVersion: 'v1.18.0',
+                    reResolveRelease: true,
+                    currentVersion: '1.17.11',
+                    transport: async (url) => {
+                        seenUrls.push(url.toString());
+                        if (url.hostname === 'api.github.com') {
+                            return {
+                                statusCode: 403,
+                                headers: { 'x-ratelimit-remaining': '0' },
+                                body: Buffer.from('{"message":"API rate limit exceeded"}'),
+                            };
+                        }
+                        if (url.pathname.endsWith('/SHA256SUMS.txt')) {
+                            return { statusCode: 200, headers: {}, body: Buffer.from(`${sha180}  ${assetName}\n`) };
+                        }
+                        if (url.pathname.endsWith(`/${assetName}`)) {
+                            return { statusCode: 200, headers: {}, body: zip180 };
+                        }
+                        return { statusCode: 404, headers: {}, body: Buffer.alloc(0) };
+                    },
+                });
+
+                expect(res.ok).toBe(true);
+                expect(res.installedVersion).toBe('1.18.0');
+                expect(res.checksumVerified).toBe(true);
+                expect(seenUrls).toContain(`https://github.com/${APPROVED_GITHUB_REPO_SLUG}/releases/download/v1.18.0/${assetName}`);
+                expect(seenUrls).toContain(`https://github.com/${APPROVED_GITHUB_REPO_SLUG}/releases/download/v1.18.0/SHA256SUMS.txt`);
+
+                // Still fails closed if SHA256SUMS.txt is missing on github.com under API rate limit!
+                const targetDirFail = path.join(tempRoot, 'ratelimit-fail', EXPECTED_PLUGIN_NAME);
+                seedInstalledPlugin(targetDirFail, '1.17.11');
+                const failRes = await applyAppPluginUpdate({
+                    targetPluginDir: targetDirFail,
+                    targetTagOrVersion: 'v1.18.0',
+                    reResolveRelease: true,
+                    currentVersion: '1.17.11',
+                    transport: async (url) => {
+                        if (url.hostname === 'api.github.com') {
+                            return { statusCode: 403, headers: { 'x-ratelimit-remaining': '0' }, body: Buffer.from('rate limit') };
+                        }
+                        if (url.pathname.endsWith(`/${assetName}`)) {
+                            return { statusCode: 200, headers: {}, body: zip180 };
+                        }
+                        return { statusCode: 404, headers: {}, body: Buffer.alloc(0) };
+                    },
+                });
+                expect(failRes.ok).toBe(false);
+                expect(failRes.error).toMatch(/SHA256SUMS\.txt/i);
+            });
         });
 
         // ─── 3. Honest Windows Rollback Failure Reporting ────────────────────────

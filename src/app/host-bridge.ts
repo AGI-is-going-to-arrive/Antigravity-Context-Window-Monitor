@@ -1660,16 +1660,36 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
 
     var actionGen = ++responseGeneration;
     if (privacyAction) { privacyGeneration = actionGen; }
-    return bridgeFetch('/api/action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    })
-      .then(function(res) { return res.json(); })
+    var emitUpdateFail = function(errMsg, skipMap) {
+      var k = msg && (msg.command === 'applyPluginUpdate' ? 'pluginUpdateResult' : (msg.command === 'checkForUpdates' ? 'updateCheckResult' : ''));
+      if (!k || (skipMap && skipMap[k])) { return; }
+      var text = errMsg || 'Request interrupted';
+      dispatchWebviewMessage(k === 'pluginUpdateResult'
+        ? { command: k, type: k, ok: false, error: text, message: text }
+        : { command: k, type: k, status: 'error', error: text }, actionGen);
+    };
+    var updateTimeoutMs = msg.command === 'checkForUpdates' ? 28000 : (msg.command === 'applyPluginUpdate' ? 90000 : 0);
+    var actionCtrl = updateTimeoutMs && typeof AbortController === 'function' ? new AbortController() : null;
+    var actionTimer = null;
+    var fetchOpts = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
+    if (actionCtrl) { fetchOpts.signal = actionCtrl.signal; }
+    var reqJson = bridgeFetch('/api/action', fetchOpts).then(function(res) {
+      return res.json().catch(function() {
+        throw new Error(res && !res.ok && res.status ? ('HTTP ' + res.status) : 'Invalid JSON');
+      });
+    });
+    return (updateTimeoutMs ? Promise.race([reqJson, new Promise(function(_, reject) {
+      actionTimer = setTimeout(function() {
+        if (actionCtrl) { try { actionCtrl.abort(); } catch (_) { /* ignore */ } }
+        reject(new Error('Request timed out'));
+      }, updateTimeoutMs);
+    })]) : reqJson)
       .then(function(data) {
-        if (actionGen < privacyGeneration || (privacyChangePending && !privacyAction)) { return { ok: false }; }
+        if (actionTimer !== null) { clearTimeout(actionTimer); actionTimer = null; }
+        if (actionGen < privacyGeneration || (privacyChangePending && !privacyAction)) { emitUpdateFail(); return { ok: false }; }
         if (!data || typeof data !== 'object') {
           if (privacyAction) { handlePrivacyActionFailure(actionGen); }
+          emitUpdateFail();
           return { ok: false };
         }
         if (privacyAction && data.ok) {
@@ -1684,6 +1704,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
           handlePrivacyActionFailure(actionGen);
           return { ok: false };
         } else if (requestedDisplayPolicy === 'strict' && data.snapshot && !matchesPrivacyRequest(data.snapshot)) {
+          emitUpdateFail();
           return { ok: false };
         }
         if (msg.command === 'openFileInAuxPane' && data.ok && typeof msg.uri === 'string'
@@ -1713,7 +1734,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
           : Promise.resolve(true);
 
         return copyPromise.then(function() {
-          if (actionGen < privacyGeneration || (privacyChangePending && !privacyAction)) { return { ok: false }; }
+          if (actionGen < privacyGeneration || (privacyChangePending && !privacyAction)) { emitUpdateFail(); return { ok: false }; }
           var dispatchedTypes = {};
           if (Array.isArray(data.messages)) {
             for (var i = 0; i < data.messages.length; i++) {
@@ -1749,6 +1770,9 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
               dispatchedTypes[sKind] = true;
             }
           }
+          if (!data.ok) {
+            emitUpdateFail(typeof data.error === 'string' && data.error ? data.error : 'Action failed', dispatchedTypes);
+          }
           if (autoDownload && data.ok && (msg.command === 'calendarExportCsv' || msg.command === 'calendarExportJson')) {
             var dlPayload = (data.result && typeof data.result.content === 'string') ? data.result : data;
             if (dlPayload && typeof dlPayload.content === 'string') {
@@ -1777,8 +1801,11 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
         });
       })
       .catch(function(err) {
+        if (actionTimer !== null) { clearTimeout(actionTimer); actionTimer = null; }
         if (privacyAction) { handlePrivacyActionFailure(actionGen); }
-        return { ok: false, error: err && err.message ? err.message : 'Network error' };
+        var errMsg = err && err.message ? err.message : 'Network error';
+        emitUpdateFail(errMsg);
+        return { ok: false, error: errMsg };
       });
   }
 
