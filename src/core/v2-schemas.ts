@@ -44,10 +44,23 @@ export function requireFields(value: unknown, fields: string): ProjectionRecord 
     return obj;
 }
 
+const FROZEN = new WeakSet<object>();
+
+export function deepFreezeVerified<T>(v: T): T {
+    if (!v || typeof v !== 'object' || FROZEN.has(v)) { return v; }
+    if (!Object.isFrozen(v)) { Object.freeze(v); }
+    FROZEN.add(v);
+    for (const c of Array.isArray(v) ? v : Object.values(v)) { deepFreezeVerified(c); }
+    return v;
+}
+
+export const isDeepFrozenVerified = (v: unknown): v is object => !!v && typeof v === 'object' && FROZEN.has(v);
+
 export function jsonCopy(value: unknown, depth = 0): unknown {
     if (depth > 80) { return projectionFailure(); }
     if (value === null || typeof value === 'string' || typeof value === 'boolean'
         || (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && (!Number.isInteger(value) || Number.isSafeInteger(value)))) { return value; }
+    if (typeof value === 'object' && FROZEN.has(value)) { return value; }
     if (Array.isArray(value)) {
         return Array.from({ length: value.length }, (_, index) => {
             const entry = Object.getOwnPropertyDescriptor(value, index);
@@ -60,6 +73,20 @@ export function jsonCopy(value: unknown, depth = 0): unknown {
         if (!('value' in entry)) { return projectionFailure(); }
         return entry.value === undefined ? [] : [[key === '' ? key : safeKey(key), jsonCopy(entry.value, depth + 1)]];
     }));
+}
+
+export function clonePlainJson<T>(v: T): T {
+    if (typeof v === 'number') { return (Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : null) as unknown as T; }
+    if (!v || typeof v !== 'object') { return v; }
+    if (Array.isArray(v)) { return v.map(x => (x === undefined ? null : clonePlainJson(x))) as unknown as T; }
+    const out: ProjectionRecord = {};
+    for (const [k, val] of Object.entries(v)) {
+        if (val === undefined) { continue; }
+        const c = clonePlainJson(val);
+        if (k === '__proto__') { Object.defineProperty(out, k, { value: c, enumerable: true, configurable: true, writable: true }); }
+        else { out[k] = c; }
+    }
+    return out as T;
 }
 
 export function sanitizeGitRemoteUrl(value: unknown): string {

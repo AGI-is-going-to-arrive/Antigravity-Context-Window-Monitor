@@ -20,6 +20,8 @@ import {
     readInstallationKey,
     repairGeneration,
     retireGenerations,
+    sameShardMap,
+    sha256Canonical,
     type Generation,
 } from '../src/core/sharded-json-store';
 import {
@@ -1020,5 +1022,36 @@ describe('production DurableState read and write path', () => {
         tamperedMeta.global.v2StorageMeta.projectionDigest = '0'.repeat(64);
         fs.writeFileSync(file, JSON.stringify(tamperedMeta));
         expect(() => new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 })).toThrow('ELEGACYCONFLICT');
+    });
+
+    it('matches digest(canonical()) bit-for-bit in streaming sha256Canonical and preserves parity across repeated commits', async () => {
+        const sample = {
+            z: [1, true, null, 'hello\n"世界"\\', { b: 2, a: [3, 4] }],
+            a: { nested: { k2: 0, k1: 'v1' }, empty: {}, list: [] },
+        };
+        expect(sha256Canonical(sample)).toBe(digest(canonical(sample)));
+        const shared = { calls: [{ id: 1 }] };
+        expect(sameShardMap({ a: shared, b: { y: 2, x: 1 } }, { a: shared, b: { x: 1, y: 2 } })).toBe(true);
+        expect(sameShardMap({ a: shared }, { a: { calls: [{ id: 2 }] } })).toBe(false);
+
+        const { DurableState } = await import('../src/durable-state');
+        const { clonePlainJson } = await import('../src/core/v2-schemas');
+        const { projectV1State } = await import('../src/core/v2-state-projection');
+        expect(clonePlainJson({ a: [1, undefined, NaN, -0], b: undefined })).toEqual({ a: [1, null, null, 0] });
+        expect(() => projectV1State({ version: 1, global: { accountBillingDays: { bad: Number.NaN } }, workspaces: {} }, Buffer.alloc(32, 7))).toThrow();
+
+        const writer = new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 });
+        expect((await writer.updateGlobalWithReceipt('languagePreference', 'en')).committed).toBe(true);
+        const wsBucket = writer.bindWorkspace(['file:///repo/review-mutability'], { windowId: 'win-1', workspaceGeneration: 1 });
+        expect((await wsBucket.updateWithReceipt('lastKnownModel', 'MODEL_A')).committed).toBe(true);
+        const peer = new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 });
+        expect((await peer.updateGlobalWithReceipt('languagePreference', 'zh')).committed).toBe(true);
+        peer.dispose();
+        expect(writer.reloadIfChanged()).toBe(true);
+        expect((await wsBucket.updateWithReceipt('lastKnownModel', 'MODEL_B')).committed).toBe(true);
+        writer.dispose();
+        const head = loadGeneration(root);
+        expect(head?.receipt.generation).toBe(4);
+        expect(head?.manifest.control.global).toMatchObject({ languagePreference: 'zh' });
     });
 });

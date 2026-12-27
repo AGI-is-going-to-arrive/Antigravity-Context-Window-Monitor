@@ -30,11 +30,14 @@ import {
 import { parseErrorCode } from '../gm/summary';
 import { canonicalWorkspaceRoots, workspaceKeyForRoots, workspaceMap, type WorkspaceIndexEntry } from '../monitor-store';
 import { mapRollingPoolOwner, rollingPipeEmail, rollingPoolName } from '../quota-runway';
-import { canonical, object, storageError, type JsonMap } from './sharded-json-store';
+import { canonical, digest, object, sha256Canonical, storageError, type JsonMap } from './sharded-json-store';
 import {
     CONVERSATIONS_INDEX_PAGE_SIZE,
+    clonePlainJson,
     count,
+    deepFreezeVerified,
     identifier,
+    isDeepFrozenVerified,
     jsonCopy,
     list,
     projectionFailure,
@@ -467,8 +470,17 @@ export function isValidSupportedMimeType(value: unknown): value is string {
     return true;
 }
 
-function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+const frozenScrubbedConvCache = new WeakMap<object, { key: string; value: ProjectionRecord }>();
+const frozenConvShardCache = new WeakMap<object, Array<{ variants: readonly ProjectionRecord[]; shard: ProjectionRecord }>>();
+const restoredConvVariantsCache = new WeakMap<object, { key: string; variants: ProjectionRecord[] }>();
+
+function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => string, keyDigest?: string): ProjectionRecord {
     const obj = record(rawConv);
+    const cacheable = Boolean(keyDigest && isDeepFrozenVerified(obj));
+    if (cacheable) {
+        const hit = frozenScrubbedConvCache.get(obj);
+        if (hit && hit.key === keyDigest) { return hit.value; }
+    }
     identifier(obj.cascadeId);
     const sanitizedCalls = list(obj.calls ?? []).map(rawCall => {
         const c = record(rawCall);
@@ -481,21 +493,28 @@ function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => str
             accountEmail: typeof c.accountEmail === 'string' ? mapOwner(c.accountEmail) : c.accountEmail,
         };
     });
-    const slimmed = slimConversationForPersistence({
+    const out = wire(slimConversationForPersistence({
         ...(obj as unknown as GMConversationData),
         calls: sanitizedCalls as unknown as GMConversationData['calls'],
         checkpointSummaries: list(obj.checkpointSummaries ?? []) as GMConversationData['checkpointSummaries'],
-    });
-    return wire(slimmed);
+    }));
+    if (cacheable) { frozenScrubbedConvCache.set(obj, { key: keyDigest!, value: deepFreezeVerified(out) }); }
+    return out;
 }
 
-function scrubSummaryDto(rawSummary: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+function scrubSummaryDto(
+    rawSummary: unknown,
+    mapOwner: (owner: string) => string,
+    keyDigest?: string,
+): ProjectionRecord {
     const obj = record(rawSummary);
-    const slimmed = slimSummaryForPersistence({
+    const conversations = list(obj.conversations ?? []).map(c => scrubConversationDto(c, mapOwner, keyDigest));
+    const out = wire(slimSummaryForPersistence({
         ...(obj as unknown as GMSummary),
-        conversations: list(obj.conversations ?? []).map(c => scrubConversationDto(c, mapOwner)) as unknown as GMSummary['conversations'],
-    });
-    return wire(slimmed);
+        conversations: [] as unknown as GMSummary['conversations'],
+    }));
+    out.conversations = conversations;
+    return out;
 }
 
 /** Cap keys end in pool|window, weekly series add a reset epoch, and GM
@@ -734,7 +753,11 @@ function scrubSnapshotDto(rawSnap: unknown): ProjectionRecord {
     return s;
 }
 
-function scrubWorkspaceBucket(rawBucket: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+function scrubWorkspaceBucket(
+    rawBucket: unknown,
+    mapOwner: (owner: string) => string,
+    keyDigest?: string,
+): ProjectionRecord {
     const b = { ...record(rawBucket) };
     if (b.monitorSnapshotState !== undefined && b.monitorSnapshotState !== null) {
         const mon = { ...record(b.monitorSnapshotState) };
@@ -747,7 +770,7 @@ function scrubWorkspaceBucket(rawBucket: unknown, mapOwner: (owner: string) => s
         if (mon.gmConversations !== undefined && mon.gmConversations !== null) {
             const convs: ProjectionRecord = {};
             for (const [cid, conv] of Object.entries(record(mon.gmConversations))) {
-                const scrubbed = scrubConversationDto(conv, mapOwner);
+                const scrubbed = scrubConversationDto(conv, mapOwner, keyDigest);
                 if (scrubbed.cascadeId !== cid) { return projectionFailure(); }
                 convs[cid] = scrubbed;
             }
@@ -834,7 +857,12 @@ function transformControlAccountFields(global: ProjectionRecord, mapOwner: (owne
     }
 }
 
-function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwner: (owner: string) => string): ProjectionRecord {
+function scrubGlobalState(
+    originalGlobal: ProjectionRecord,
+    key: Buffer,
+    mapOwner: (owner: string) => string,
+    keyDigest?: string,
+): ProjectionRecord {
     const global: ProjectionRecord = {};
     for (const [name, value] of Object.entries(originalGlobal)) {
         safeKey(name);
@@ -851,18 +879,20 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
             case 'gmTrackerState': {
                 const gmObj = record(value);
                 if (gmObj.version !== 1) { return projectionFailure(); }
-                const scrubbedSummary = scrubSummaryDto(gmObj.summary, mapOwner);
+                const scrubbedSummary = scrubSummaryDto(gmObj.summary, mapOwner, keyDigest);
                 const stateWithCleanErrors = {
                     ...gmObj,
-                    summary: scrubbedSummary,
+                    summary: null,
                     ...scrubErrorState(gmObj as unknown as GMTrackerState),
                 } as ProjectionRecord;
                 transformGmAccountFields(stateWithCleanErrors, mapOwner);
-                global[name] = wire(stateWithCleanErrors);
+                const cleaned = wire(stateWithCleanErrors);
+                cleaned.summary = scrubbedSummary;
+                global[name] = cleaned;
                 break;
             }
             case 'gmDetailedSummary': {
-                global[name] = scrubSummaryDto(value, mapOwner);
+                global[name] = scrubSummaryDto(value, mapOwner, keyDigest);
                 break;
             }
             case 'dailyStoreState': {
@@ -986,19 +1016,26 @@ export function mergeCacheWriteSplit(winner: ProjectionRecord, peer: ProjectionR
     return (combined.cacheCreation5mTokens ?? 0) + (combined.cacheCreation1hTokens ?? 0) <= total ? combined : primary;
 }
 
+function applyMergedEmail(out: ProjectionRecord, primary: ProjectionRecord, fallback: ProjectionRecord): ProjectionRecord {
+    const email = (typeof primary.accountEmail === 'string' && primary.accountEmail)
+        ? primary.accountEmail
+        : (typeof fallback.accountEmail === 'string' ? fallback.accountEmail : undefined);
+    if (email !== undefined) { out.accountEmail = email; } else { delete out.accountEmail; }
+    return out;
+}
+
 function mergeTwoCallRecords(preferred: ProjectionRecord, secondary: ProjectionRecord): ProjectionRecord {
     const stepsA = normalizeStepIndices(preferred.stepIndices);
     const stepsB = normalizeStepIndices(secondary.stepIndices);
     const mergedSteps = [...new Set([...stepsA, ...stepsB])].sort((a, b) => a - b);
     const winner = callRichnessScore(secondary) > callRichnessScore(preferred) ? secondary : preferred;
     const loser = winner === preferred ? secondary : preferred;
-    return {
+    return applyMergedEmail({
         ...winner,
         ...mergeCacheWriteSplit(winner, loser),
         stepIndices: mergedSteps,
         createdAt: (typeof winner.createdAt === 'string' && winner.createdAt) ? winner.createdAt : (loser.createdAt ?? ''),
-        accountEmail: (typeof winner.accountEmail === 'string' && winner.accountEmail) ? winner.accountEmail : (loser.accountEmail ?? undefined),
-    };
+    }, winner, loser);
 }
 
 export function mergeConversationCallsLossless(variants: ProjectionRecord[]): ProjectionRecord[] {
@@ -1093,11 +1130,10 @@ export function mergeConversationCallsLossless(variants: ProjectionRecord[]): Pr
             // Backfill missing metadata onto the closest settled record
             const targetIdx = Math.min(i, settledList.length - 1);
             const target = settledList[targetIdx];
-            settledList[targetIdx] = {
+            settledList[targetIdx] = applyMergedEmail({
                 ...target,
                 createdAt: (typeof target.createdAt === 'string' && target.createdAt) ? target.createdAt : (prov.createdAt ?? ''),
-                accountEmail: (typeof target.accountEmail === 'string' && target.accountEmail) ? target.accountEmail : (prov.accountEmail ?? undefined),
-            };
+            }, target, prov);
             dropped.add(i);
         }
         promotedProvisional.set(exec, dropped);
@@ -1122,7 +1158,7 @@ export function mergeConversationCallsLossless(variants: ProjectionRecord[]): Pr
 const logical = (name: string) => `telemetry-v2/${name}.json`;
 const pageKey = (index: number) => logical(`conversations-index.p${index}`);
 const conversationKey = (id: string) => logical(`conversations/${id}`);
-const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+const sha256Hex = digest;
 
 const take = (obj: ProjectionRecord, name: string) => {
     const result = obj[name];
@@ -1332,6 +1368,7 @@ export function projectV1State(
         return projectionFailure();
     }
 
+    const keyDigest = digest(installationKey);
     const mapOwner = (owner: string) => computeAccountHmacId(owner, installationKey);
     const existingMeta = raw.global.v2StorageMeta !== undefined && raw.global.v2StorageMeta !== null
         ? workspaceMap(raw.global.v2StorageMeta)
@@ -1340,13 +1377,13 @@ export function projectV1State(
         ? wire(raw.global.v2StorageMeta.sweptMementoScopes)
         : undefined;
 
-    const scrubbedGlobal = scrubGlobalState(raw.global, installationKey, mapOwner);
+    const scrubbedGlobal = scrubGlobalState(raw.global, installationKey, mapOwner, keyDigest);
     const scrubbedWorkspaces: ProjectionRecord = {};
     for (const [rootKey, rawBucket] of Object.entries(raw.workspaces)) {
         if (!rootKey || rootKey.length > 2048 || /[\u0000-\u001f?#@<>]/.test(rootKey)) {
             return projectionFailure();
         }
-        scrubbedWorkspaces[rootKey] = scrubWorkspaceBucket(rawBucket, mapOwner);
+        scrubbedWorkspaces[rootKey] = scrubWorkspaceBucket(rawBucket, mapOwner, keyDigest);
     }
 
     const scrubbedBoundV2Workspaces: Record<string, ProjectionRecord> = {};
@@ -1357,7 +1394,7 @@ export function projectV1State(
             ...(entry.lastSeenAtMs !== undefined ? { lastSeenAtMs: entry.lastSeenAtMs } : {}),
             ...(entry.missingSinceMs !== undefined ? { missingSinceMs: entry.missingSinceMs } : {}),
         };
-        scrubbedBoundV2Workspaces[wsKey] = scrubWorkspaceBucket(existingMeta.v2Workspaces[wsKey], mapOwner);
+        scrubbedBoundV2Workspaces[wsKey] = scrubWorkspaceBucket(existingMeta.v2Workspaces[wsKey], mapOwner, keyDigest);
     }
 
     const hasExplicitWorkspaceBindings = Object.keys(boundWorkspaceIndex).length > 0
@@ -1369,26 +1406,33 @@ export function projectV1State(
         rollbackMeta.workspaceIndex = boundWorkspaceIndex;
         rollbackMeta.v2Workspaces = scrubbedBoundV2Workspaces;
         if (existingMeta.prunedWorkspaceTombstones !== undefined) {
-            rollbackMeta.prunedWorkspaceTombstones = existingMeta.prunedWorkspaceTombstones;
+            rollbackMeta.prunedWorkspaceTombstones = jsonCopy(existingMeta.prunedWorkspaceTombstones);
         }
     }
-    const rollback: ProjectionRecord = wire({
+    const rollback: ProjectionRecord = {
         version: 1,
         global: {
             ...scrubbedGlobal,
             ...(hasExplicitWorkspaceBindings ? { v2StorageMeta: rollbackMeta } : {}),
         },
         workspaces: scrubbedWorkspaces,
-    });
+    };
 
-    // Partition rollback into <= 1.5 MB control plane + telemetry-v2 shards
-    // wire() above has already validated and detached the full rollback
-    // payload. Partition one private copy, including the bound workspaces.
-    const control = structuredClone(rollback);
-    const global = record(control.global);
+    const mapObj = (src: unknown, fn: (k: string, v: unknown) => unknown): unknown => object(src)
+        ? Object.fromEntries(Object.entries(src).map(([k, v]) => [k, fn(k, v)])) : clonePlainJson(src);
+    const cloneBucket = (b: unknown) => mapObj(b, (k, v) => k === 'monitorSnapshotState'
+        ? mapObj(v, (mk, mv) => mk === 'gmConversations' ? mv : clonePlainJson(mv)) : clonePlainJson(v)) as ProjectionRecord;
+    const controlGlobal = mapObj(rollback.global, (k, v) =>
+        k === 'gmTrackerState' ? mapObj(v, (gk, gv) => gk === 'summary' ? mapObj(gv, (sk, sv) => sk === 'conversations' ? sv : clonePlainJson(sv)) : clonePlainJson(gv))
+        : k === 'gmDetailedSummary' ? mapObj(v, (sk, sv) => sk === 'conversations' ? sv : clonePlainJson(sv))
+        : k === 'dailyStoreState' ? mapObj(v, (dk, dv) => dk === 'records' ? dv : clonePlainJson(dv))
+        : k === 'v2StorageMeta' ? mapObj(v, (mk, mv) => mk === 'v2Workspaces' ? mapObj(mv, (_, wv) => cloneBucket(wv)) : clonePlainJson(mv))
+        : clonePlainJson(v)) as ProjectionRecord;
+    const control: ProjectionRecord = { version: 1, global: controlGlobal, workspaces: mapObj(rollback.workspaces, (_, wv) => cloneBucket(wv)) as ProjectionRecord };
+    const global = controlGlobal;
     const bound = workspaceMap(take(global, 'v2StorageMeta')).v2Workspaces;
     const shards: ProjectionRecord = {};
-    const conversations = new Map<string, ConversationShardBuilder>();
+    const conversations = new Map<string, ConversationShardBuilder & { sourceItems: ProjectionRecord[] }>();
 
     const collectConversationRefs = (values: unknown[]) => {
         const seenInList = new Set<string>();
@@ -1397,11 +1441,15 @@ export function projectV1State(
             const id = identifier(item.cascadeId);
             if (seenInList.has(id)) { return projectionFailure(); }
             seenInList.add(id);
-            const shard = conversations.get(id) ?? { rawCascadeId: id, calls: [], variants: [] };
-            let idx = shard.variants.findIndex(v => isDeepStrictEqual(v, item));
+            const shard = conversations.get(id) ?? { rawCascadeId: id, calls: [], variants: [], sourceItems: [] };
+            let idx = shard.sourceItems.indexOf(item);
+            if (idx < 0) {
+                idx = shard.variants.findIndex(v => isDeepStrictEqual(v, item));
+            }
             if (idx < 0) {
                 idx = shard.variants.length;
-                shard.variants.push(item);
+                shard.variants.push({ ...item });
+                shard.sourceItems.push(item);
             }
             conversations.set(id, shard);
             return [id, idx];
@@ -1458,7 +1506,7 @@ export function projectV1State(
             const wsKey = workspaceKeyForRoots(roots);
             if (!tombstones?.[wsKey] && !Object.hasOwn(v2WorkspacesControl, wsKey)) {
                 workspaceIndexControl[wsKey] = { roots };
-                v2WorkspacesControl[wsKey] = structuredClone(bucket);
+                v2WorkspacesControl[wsKey] = clonePlainJson(bucket);
             }
         }
     }
@@ -1466,23 +1514,32 @@ export function projectV1State(
     const cascadeIds = [...conversations.keys()].sort();
     for (const id of cascadeIds) {
         const shard = conversations.get(id)!;
+        const srcItems = shard.sourceItems;
+        const allFrozen = srcItems.length > 0 && srcItems.every(v => Object.isFrozen(v));
+        const hit = allFrozen && frozenConvShardCache.get(srcItems[0])?.find(
+            e => e.variants.length === srcItems.length && e.variants.every((v, idx) => v === srcItems[idx]),
+        );
+        if (hit) { shards[conversationKey(id)] = hit.shard; continue; }
         shard.calls = mergeConversationCallsLossless(shard.variants);
         const payloads: ProjectionRecord[] = [...shard.calls];
         const positions = new Map(payloads.map((item, idx) => [canonical(item), idx]));
         for (const variant of shard.variants) {
             variant.calls = list(variant.calls).map(item => {
                 const identity = canonical(item);
-                const idx = positions.get(identity);
-                if (idx !== undefined) { return idx; }
-                positions.set(identity, payloads.length);
-                payloads.push(record(item));
-                return payloads.length - 1;
+                let idx = positions.get(identity);
+                if (idx === undefined) { idx = payloads.length; positions.set(identity, idx); payloads.push(record(item)); }
+                return idx;
             });
         }
-        shards[conversationKey(id)] = {
-            ...shard,
-            historicalCalls: payloads.slice(shard.calls.length),
-        };
+        const built: ProjectionRecord = { rawCascadeId: shard.rawCascadeId, calls: shard.calls, variants: shard.variants, historicalCalls: payloads.slice(shard.calls.length) };
+        if (allFrozen) {
+            deepFreezeVerified(built);
+            const bucket = frozenConvShardCache.get(srcItems[0]) ?? [];
+            if (bucket.length >= 4) { bucket.shift(); }
+            bucket.push({ variants: [...srcItems], shard: built });
+            frozenConvShardCache.set(srcItems[0], bucket);
+        }
+        shards[conversationKey(id)] = built;
     }
 
     const pages = Math.ceil(cascadeIds.length / CONVERSATIONS_INDEX_PAGE_SIZE);
@@ -1541,7 +1598,7 @@ export function projectV1State(
         ...(hasExplicitWorkspaceBindings ? { workspaceBindingVersion: 1 } : {}),
         ...(tombstones !== undefined ? { prunedWorkspaceTombstones: tombstones } : {}),
         ...(existingSwept !== undefined ? { sweptMementoScopes: existingSwept } : {}),
-        projectionDigest: sha256Hex(canonical(rollback)),
+        projectionDigest: sha256Canonical(rollback),
     };
 
     // Quota-only saves copy inline maps into the control and three manifests.
@@ -1568,6 +1625,7 @@ export function restoreV1Projection(
     control: ProjectionRecord,
     shards: ProjectionRecord,
     installationKey?: Buffer,
+    reuseImmutableShards = false,
 ): ProjectionRecord {
     const result = wire(control);
     const global = record(result.global);
@@ -1575,9 +1633,9 @@ export function restoreV1Projection(
     if (result.version !== 1 || meta.epoch !== 2) { return projectionFailure(); }
 
     const remaining = new Set(Object.keys(shards));
-    const loadShard = (key: string) => {
+    const loadShard = (key: string, clone = true) => {
         if (!remaining.delete(key)) { return projectionFailure(); }
-        return structuredClone(shards[key]);
+        return clone ? clonePlainJson(shards[key]) : shards[key];
     };
     restoreSnapshots(meta, record(result.workspaces), loadShard);
 
@@ -1592,33 +1650,35 @@ export function restoreV1Projection(
             : idOrEmail;
         return reverseMap.get(key) ?? key;
     };
+    const restoreCacheKey = reuseImmutableShards
+        ? `${installationKey?.length === 32 ? digest(installationKey) : ''}|${getLiveAccountEmails().join('\0')}`
+        : '';
 
     const convVariantsById = new Map<string, ProjectionRecord[]>();
     for (let page = 0; page < pages; page++) {
-        const ids = list(loadShard(pageKey(page)));
+        const ids = list(loadShard(pageKey(page), false));
         if (!ids.length || ids.length > CONVERSATIONS_INDEX_PAGE_SIZE || (page + 1 < pages && ids.length !== CONVERSATIONS_INDEX_PAGE_SIZE)) {
             return projectionFailure();
         }
         for (const item of ids) {
             const id = identifier(item);
-            const shard = record(loadShard(conversationKey(id)));
+            const shard = record(loadShard(conversationKey(id), false));
             if (id !== shard.rawCascadeId || convVariantsById.has(id)) { return projectionFailure(); }
+            if (reuseImmutableShards) {
+                const cached = restoredConvVariantsCache.get(shard);
+                if (cached?.key === restoreCacheKey) { convVariantsById.set(id, cached.variants); continue; }
+            }
             const allPayloads = [...list(shard.calls), ...list(shard.historicalCalls ?? [])].map(rawCall => {
-                const c = { ...record(rawCall) };
-                if (typeof c.accountEmail === 'string' && c.accountEmail) {
-                    c.accountEmail = resolveOwner(c.accountEmail);
-                }
-                return c;
+                const c = record(rawCall);
+                return typeof c.accountEmail === 'string' && c.accountEmail ? { ...c, accountEmail: resolveOwner(c.accountEmail) } : c;
             });
             const variants = list(shard.variants).map(vItem => {
                 const v = { ...record(vItem) };
                 if (v.cascadeId !== id) { return projectionFailure(); }
-                v.calls = list(v.calls).map(idx => {
-                    const resolved = allPayloads[count(idx)];
-                    return resolved ? structuredClone(resolved) : projectionFailure();
-                });
-                return v;
+                v.calls = list(v.calls).map(idx => allPayloads[count(idx)] ?? projectionFailure());
+                return reuseImmutableShards ? deepFreezeVerified(clonePlainJson(v)) : v;
             });
+            if (reuseImmutableShards) { restoredConvVariantsCache.set(shard, { key: restoreCacheKey, variants }); }
             convVariantsById.set(id, variants);
         }
     }
@@ -1627,7 +1687,8 @@ export function restoreV1Projection(
         list(refs).map(entry => {
             const [id, index] = list(entry);
             const variant = convVariantsById.get(identifier(id))?.[count(index)];
-            return variant ? structuredClone(variant) : projectionFailure();
+            if (!variant) { return projectionFailure(); }
+            return reuseImmutableShards ? variant : clonePlainJson(variant);
         });
 
     const accounting = record(loadShard(logical('gm-accounting')));
@@ -1657,7 +1718,7 @@ export function restoreV1Projection(
     const explicitBinding = meta.workspaceBindingVersion === 1;
     if (explicitBinding) {
         const map = workspaceMap(meta);
-        const restoredV2Workspaces: ProjectionRecord = structuredClone(map.v2Workspaces);
+        const restoredV2Workspaces: ProjectionRecord = clonePlainJson(map.v2Workspaces);
         if (v2WsRefs && typeof v2WsRefs === 'object') {
             for (const [wsKey, refs] of Object.entries(record(v2WsRefs))) {
                 const bucket = restoredV2Workspaces[wsKey];
@@ -1670,10 +1731,10 @@ export function restoreV1Projection(
         }
         // Keep only explicitly bound or tombstoned workspace metadata on restored runtime envelope
         global.v2StorageMeta = {
-            workspaceIndex: structuredClone(map.workspaceIndex),
+            workspaceIndex: clonePlainJson(map.workspaceIndex),
             v2Workspaces: restoredV2Workspaces,
             ...(map.prunedWorkspaceTombstones !== undefined
-                ? { prunedWorkspaceTombstones: structuredClone(map.prunedWorkspaceTombstones) }
+                ? { prunedWorkspaceTombstones: clonePlainJson(map.prunedWorkspaceTombstones) }
                 : {}),
         };
     }
@@ -1714,14 +1775,14 @@ export function restoreV1Projection(
     }
 
     // Consume topology-edges shard (tolerating enriched historical lineage edges)
-    const topoShard = record(loadShard(logical('topology-edges')));
+    const topoShard = record(loadShard(logical('topology-edges'), false));
     if (topoShard.schemaVersion !== 2 || !Array.isArray(topoShard.edges)) { return projectionFailure(); }
 
     if (remaining.size > 0) { return projectionFailure(); }
 
     Object.assign(global, accounting, activity, daily, quotaRestored);
     transformControlAccountFields(global, resolveOwner);
-    return wire(result);
+    return result;
 }
 
 export function projectWorkspaceState(
@@ -1735,6 +1796,7 @@ export function restoreWorkspaceState(
     control: JsonMap,
     shards: JsonMap,
     installationKey?: Buffer,
+    reuseImmutableShards = false,
 ): JsonMap {
-    return restoreV1Projection(control, shards, installationKey);
+    return restoreV1Projection(control, shards, installationKey, reuseImmutableShards);
 }
