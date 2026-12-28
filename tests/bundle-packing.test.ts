@@ -129,6 +129,26 @@ describe('Production static text packing', () => {
         expect(runFixture(packed)).toEqual(runFixture(source));
     });
 
+    it('preserves host built-ins, constructor arguments and shadowed names', async () => {
+        const { packStaticText } = await bundler;
+        const source = [
+            'const state = { message: "sample value", nested: [1, 2, 3] };',
+            'const copy = structuredClone(state); copy.nested.push(4);',
+            'const epoch = Date.UTC(2024, 1, 29);',
+            'const b = Buffer.allocUnsafe(3).fill(65);',
+            'const values = [new Date(epoch).toISOString(), new Date(...[0]).getTime(),',
+            '  Object.getPrototypeOf(copy) === Object.prototype, Object.hasOwn(copy, "message"),',
+            '  Object.getOwnPropertyDescriptor(copy, "message").value, Object.is(-0, 0),',
+            '  Number.isNaN(NaN), isNaN("unknown"), isFinite(42), parseInt("ff", 16),',
+            '  Math.pow(Math.PI, 2), Buffer.alloc(3, 65).equals(b), state.nested, copy.nested,',
+            '  ((parseFloat) => parseFloat("text"))(s => s + "!")];',
+            'new Promise(resolve => resolve(values)).then(v => process.stdout.write(JSON.stringify(v)));',
+        ].join('\n');
+        const packed = packStaticText(source);
+        expect(packed).toContain('brotliDecompressSync');
+        expect(runFixture(packed)).toEqual(runFixture(source));
+    });
+
     it('keeps both tiers of repeated keys readable through their public names', async () => {
         const { packStaticText } = await bundler;
         const statements = Array.from({ length: 1800 }, (_, i) =>
@@ -225,10 +245,28 @@ describe('ZIP compression shared by App and VSIX', () => {
         const { buildZipBuffer } = await packager;
         const body = makeBundleFixture().subarray(41000);
         for (const data of [Buffer.alloc(0), Buffer.alloc(70000, 65),
-            ...[8192, 32767, 32768, 32769, 32770, 65539].map(n => body.subarray(0, n))]) {
+            ...[511, 512, 513, 8192, 24575, 24576, 24577, 32767, 32768, 32769, 32770, 65539]
+                .map(n => body.subarray(0, n))]) {
             const zip = buildZipBuffer([{ name: 'sidecar-bundle.js', data }]);
             expect(firstEntry(zip).equals(data)).toBe(true);
             expect(zip.readUInt32LE(18)).toBeLessThanOrEqual(deflateRawSync(data, { level: 9 }).length);
+        }
+    });
+
+    it('keeps a decoder prologue and misleading Base64 markers byte-exact across adaptive cuts', async () => {
+        const { buildZipBuffer } = await packager;
+        const fixture = makeBundleFixture();
+        const prologue = Buffer.from('const decoder = require("node:zlib");'.repeat(12));
+        for (const data of [
+            Buffer.concat([prologue, fixture]),
+            Buffer.concat([prologue, Buffer.from('Buffer.from("'), fixture.subarray(50000), Buffer.from('","base64")')]),
+            Buffer.concat([prologue, fixture.subarray(0, 35000)]),
+        ]) {
+            const entry = { name: 'sidecar-bundle.js', data, mtime: new Date(2026, 0, 1) };
+            const zip = buildZipBuffer([entry]);
+            expect(firstEntry(zip).equals(data)).toBe(true);
+            expect(zip.readUInt32LE(18)).toBeLessThanOrEqual(deflateRawSync(data, { level: 9 }).length);
+            expect(buildZipBuffer([entry]).equals(zip)).toBe(true);
         }
     });
 });

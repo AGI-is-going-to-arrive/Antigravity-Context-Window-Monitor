@@ -2086,18 +2086,22 @@ export function getLastUpdateStatusView(): UpdateStatusView | null {
 export async function checkIdeReleaseUpdates(force = true): Promise<UpdateCheckResult> {
     const prev = sharedAppSettings.lastUpdateCheck;
     const currentVersion = getIdeExtensionVersion();
-    const res = await checkForUpdates({
+    let res = await checkForUpdates({
         currentVersion,
         force,
-        etag: prev?.etag ?? null,
+        etag: !force && prev?.latestVersion ? prev.etag : null,
         lastCheckedAt: prev?.checkedAt ?? null,
     });
+    if (res.status === 'not_modified') {
+        res = prev?.latestVersion && prev.etag ? { ...res, latestVersion: prev.latestVersion }
+            : { ...res, status: 'error', error: tBi('Update check failed.', '更新检查失败。') };
+    }
     if (res.status !== 'throttled') {
         const record: LastUpdateCheckRecord = {
             checkedAt: res.checkedAt,
-            latestVersion: res.latestVersion ?? (res.status === 'not_modified' ? prev?.latestVersion ?? null : null),
-            hasUpdate: res.status === 'not_modified' ? Boolean(prev?.hasUpdate) : Boolean(res.hasUpdate),
-            etag: res.etag ?? prev?.etag ?? null,
+            latestVersion: res.latestVersion ?? null,
+            hasUpdate: Boolean(res.hasUpdate),
+            etag: res.status === 'error' ? null : res.etag ?? (res.status === 'not_modified' ? prev?.etag ?? null : null),
             releaseUrl: res.releaseInfo?.releaseUrl ?? (res.status === 'not_modified' ? prev?.releaseUrl ?? null : null),
             releaseNotesSummary: res.releaseInfo?.releaseNotesSummary ?? (res.status === 'not_modified' ? prev?.releaseNotesSummary ?? null : null),
             assetName: res.releaseInfo?.assetName ?? (res.status === 'not_modified' ? prev?.assetName ?? null : null),
@@ -2107,15 +2111,10 @@ export async function checkIdeReleaseUpdates(force = true): Promise<UpdateCheckR
         };
         const versionAwareHasUpdate = isUpdateAvailableForVersion(record, currentVersion);
         record.hasUpdate = versionAwareHasUpdate;
-        if (durableState) {
-            const writeRes = await durableState.patchAppSettingsWithReceipt({ lastUpdateCheck: record });
-            const flushReceipt = await durableState.flush();
-            if (writeRes.receipt.committed && flushReceipt.committed) {
-                acceptCommittedSettings();
-            }
-        } else {
-            sharedAppSettings = { ...sharedAppSettings, lastUpdateCheck: record };
-        }
+        // Queue the cache alongside ordinary writes. Don't make a user wait for
+        // the full shared history commit before displaying the release status.
+        sharedAppSettings = { ...sharedAppSettings, lastUpdateCheck: record };
+        void durableState?.patchAppSettingsWithReceipt({ lastUpdateCheck: record }).catch(() => {});
         lastUpdateStatusView = {
             currentVersion,
             latestVersion: record.latestVersion,

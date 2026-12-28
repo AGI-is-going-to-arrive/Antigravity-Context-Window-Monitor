@@ -1,4 +1,4 @@
-# Verifying 2.0.7 · 2.0.7 构建验证
+# Verifying 2.0.8 · 2.0.8 构建验证
 
 [Installation](../../AGENTS.md#english) · [安装](../../AGENTS.md#中文) · [Backup](../architecture.md#backup) · [备份](../zh/architecture.md#backup)
 
@@ -42,9 +42,9 @@ Where the official CLI is installed, run `agy plugin validate --strict --json di
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
 
-Only after release approval, use the four assets named in the [2.0.7 notes](../releases/2.0.7.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+Only after release approval, use the four assets named in the [2.0.8 notes](../releases/2.0.8.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
 
-仅在发布获批后，才可向 GitHub 发布 [2.0.7 说明](../releases/2.0.7.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
+仅在发布获批后，才可向 GitHub 发布 [2.0.8 说明](../releases/2.0.8.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
 ## Browser checks and runtime evidence · 浏览器检查与运行证据
 
@@ -97,6 +97,17 @@ For `--scope matrix`, share one fresh run ID and byte-identical source inputs ac
 Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The report checker rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
+
+## 2.0.8 update and save checks · 2.0.8 更新与保存验证
+
+Use a temporary installation and simulated GitHub responses for update and failure cases. In a live host, check the version and test **Check for Updates** without replacing a newer local build. / 更新和故障场景使用临时安装目录与模拟 GitHub 响应。实机上核对版本并使用**检查更新**，保留本地较新构建。
+
+| Area / 范围 | What to verify / 核对项目 |
+| --- | --- |
+| [App panel](../../tests/app-sidecar-sync-and-bridge.test.ts) / App 面板 | Hold a save open and check for updates. The result should arrive without a full dashboard snapshot. Refresh the panel and check that feedback stays readable. Try a network interruption, an unreadable HTTP 502 body, an error without messages and a late response after timeout. Confirm the controls recover. / 暂停一次测试保存并检查更新。结果应能单独返回，无需整页面板快照。刷新面板，核对反馈仍可读。模拟断网、无法解析的 502 响应、缺少消息的错误和超时后迟到的响应，确认控件恢复可用。 |
+| [Release checks](../../tests/updater-and-supply-chain.test.ts) / 版本核验 | Simulate a known newer release and a conditional HTTP 304. Confirm a recheck can still find the update. Distinguish a GitHub API rate limit from an ordinary 403. Try a preview-only feed, wrong repository or tag, missing checksum file and mismatched ZIP. Reject unverified packages and compare the previous installation byte for byte. / 模拟有可用更新时条件请求收到 304，确认复查仍能找到更新。区分 GitHub API 限流和普通 403。测试只有预发布版本的订阅源、错误仓库或标签、缺少校验清单及 ZIP 摘要不符。拒绝未核验的安装包，逐字节对照原安装目录。 |
+| [Large histories](../../tests/durable-state-v2-dedup.test.ts) / 大量历史 | Compare the same synthetic history across builds. Record conversation and generation counts, save time, longest event loop delay and peak memory. Confirm a timer can run between batches of receipt and shard reads. Test reuse of unchanged conversations, a single edit and two writers. Compare settings and history totals after reopening. / 在不同构建中使用同一份模拟历史，记录会话数、代次数、保存耗时、最长事件循环延迟和内存峰值。检查分批读取回执和分片时定时器能否在批次间运行。测试未变会话的复用、单项变更和双端写入，重开后核对设置和历史合计。 |
+| Recovery / 恢复 | Interrupt a save between the two receipt writes. Verify recovery from one intact copy. Keep the latest receipt intact. In separate fixtures, corrupt both copies of an earlier receipt or a previously read shard. The next integrity check must detect the damage. / 在写入两份回执之间中断保存，核对能从完好副本恢复。保持最新回执完好，另用独立样本分别损坏早期回执的两份副本或已读取的分片，确认下次完整性核验能发现损坏。 |
 
 ## 2.0.7 storage and Sidecar checks · 2.0.7 存储和 Sidecar 验证
 
@@ -234,9 +245,9 @@ Run `npm run test:ide -- --legacy-error` separately with the same VSIX and check
 
 ## Native hosts · 原生宿主
 
-Use the same verified 2.0.7 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
+Use the same verified 2.0.8 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
 
-在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.7 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
+在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.8 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
 
 | Surface / 入口 | What to verify / 核对项目 |
 | --- | --- |

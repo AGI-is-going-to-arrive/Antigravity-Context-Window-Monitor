@@ -2,6 +2,24 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.8]
+
+[English](docs/releases/2.0.8.md#english) · [中文](docs/releases/2.0.8.md#中文) · [#109](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/109) · [#110](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/110)
+
+- **App** returns update checks separately from dashboard snapshots and background saves. A timeout or unreadable response lets you retry. An upgrade recheck avoids a false “up to date” result from cached metadata.
+- **App and IDE** check receipts and shards in batches during saves, giving other tasks time to run. Each integrity check still covers the full receipt chain. Verified, unchanged conversation data can be reused. The v2 file format is unchanged.
+
+Thanks to [@DepravityDemo](https://github.com/DepravityDemo) for investigating both issues, improving App packaging and contributing fixes and tests.
+
+<a id="208-中文"></a>
+
+### 中文
+
+- **App** 单独返回更新检查结果，无需等待整个面板快照和后台保存。遇到超时或无法解析的响应时可以重试。升级前重新查询版本，避免缓存导致的“已是最新版”误报。
+- **App 和 IDE** 保存时分批检查回执与分片，让其他任务有机会运行。每次完整性核验仍覆盖整条回执链，可复用已核验且未变的会话数据。v2 文件格式保持不变。
+
+感谢 [@DepravityDemo](https://github.com/DepravityDemo) 定位这两类问题、改进 App 打包方式，并提供修复方案和测试。
+
 ## [2.0.7]
 
 [English](docs/releases/2.0.7.md#english) · [中文](docs/releases/2.0.7.md#中文) · [#108](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/108)

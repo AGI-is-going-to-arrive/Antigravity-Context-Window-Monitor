@@ -30,11 +30,13 @@ import {
 import { parseErrorCode } from '../gm/summary';
 import { canonicalWorkspaceRoots, workspaceKeyForRoots, workspaceMap, type WorkspaceIndexEntry } from '../monitor-store';
 import { mapRollingPoolOwner, rollingPipeEmail, rollingPoolName } from '../quota-runway';
-import { canonical, object, storageError, type JsonMap } from './sharded-json-store';
+import { canonical, digest, object, sha256Canonical, storageError, type JsonMap } from './sharded-json-store';
 import {
     CONVERSATIONS_INDEX_PAGE_SIZE,
     count,
     identifier,
+    immutableJson,
+    isImmutableJson,
     jsonCopy,
     list,
     projectionFailure,
@@ -467,8 +469,17 @@ export function isValidSupportedMimeType(value: unknown): value is string {
     return true;
 }
 
-function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+const frozenScrubbedConvCache = new WeakMap<object, { key: string; value: ProjectionRecord }>();
+const frozenConvShardCache = new WeakMap<object, { variants: ProjectionRecord[]; shard: ProjectionRecord }>();
+const restoredConvVariantsCache = new WeakMap<object, { key: string; variants: ProjectionRecord[] }>();
+
+function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => string, keyDigest: string): ProjectionRecord {
     const obj = record(rawConv);
+    const cacheable = isImmutableJson(obj);
+    if (cacheable) {
+        const hit = frozenScrubbedConvCache.get(obj);
+        if (hit && hit.key === keyDigest) { return hit.value; }
+    }
     identifier(obj.cascadeId);
     const sanitizedCalls = list(obj.calls ?? []).map(rawCall => {
         const c = record(rawCall);
@@ -481,21 +492,28 @@ function scrubConversationDto(rawConv: unknown, mapOwner: (owner: string) => str
             accountEmail: typeof c.accountEmail === 'string' ? mapOwner(c.accountEmail) : c.accountEmail,
         };
     });
-    const slimmed = slimConversationForPersistence({
+    const out = (cacheable ? immutableJson : wire)(slimConversationForPersistence({
         ...(obj as unknown as GMConversationData),
         calls: sanitizedCalls as unknown as GMConversationData['calls'],
         checkpointSummaries: list(obj.checkpointSummaries ?? []) as GMConversationData['checkpointSummaries'],
-    });
-    return wire(slimmed);
+    }));
+    if (cacheable) { frozenScrubbedConvCache.set(obj, { key: keyDigest, value: out }); }
+    return out;
 }
 
-function scrubSummaryDto(rawSummary: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+function scrubSummaryDto(
+    rawSummary: unknown,
+    mapOwner: (owner: string) => string,
+    keyDigest: string,
+): ProjectionRecord {
     const obj = record(rawSummary);
-    const slimmed = slimSummaryForPersistence({
+    const conversations = list(obj.conversations ?? []).map(c => scrubConversationDto(c, mapOwner, keyDigest));
+    const out = wire(slimSummaryForPersistence({
         ...(obj as unknown as GMSummary),
-        conversations: list(obj.conversations ?? []).map(c => scrubConversationDto(c, mapOwner)) as unknown as GMSummary['conversations'],
-    });
-    return wire(slimmed);
+        conversations: [],
+    }));
+    out.conversations = conversations;
+    return out;
 }
 
 /** Cap keys end in pool|window, weekly series add a reset epoch, and GM
@@ -734,7 +752,7 @@ function scrubSnapshotDto(rawSnap: unknown): ProjectionRecord {
     return s;
 }
 
-function scrubWorkspaceBucket(rawBucket: unknown, mapOwner: (owner: string) => string): ProjectionRecord {
+function scrubWorkspaceBucket(rawBucket: unknown, mapOwner: (owner: string) => string, keyDigest: string): ProjectionRecord {
     const b = { ...record(rawBucket) };
     if (b.monitorSnapshotState !== undefined && b.monitorSnapshotState !== null) {
         const mon = { ...record(b.monitorSnapshotState) };
@@ -747,7 +765,7 @@ function scrubWorkspaceBucket(rawBucket: unknown, mapOwner: (owner: string) => s
         if (mon.gmConversations !== undefined && mon.gmConversations !== null) {
             const convs: ProjectionRecord = {};
             for (const [cid, conv] of Object.entries(record(mon.gmConversations))) {
-                const scrubbed = scrubConversationDto(conv, mapOwner);
+                const scrubbed = scrubConversationDto(conv, mapOwner, keyDigest);
                 if (scrubbed.cascadeId !== cid) { return projectionFailure(); }
                 convs[cid] = scrubbed;
             }
@@ -834,7 +852,7 @@ function transformControlAccountFields(global: ProjectionRecord, mapOwner: (owne
     }
 }
 
-function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwner: (owner: string) => string): ProjectionRecord {
+function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwner: (owner: string) => string, keyDigest: string): ProjectionRecord {
     const global: ProjectionRecord = {};
     for (const [name, value] of Object.entries(originalGlobal)) {
         safeKey(name);
@@ -851,7 +869,7 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
             case 'gmTrackerState': {
                 const gmObj = record(value);
                 if (gmObj.version !== 1) { return projectionFailure(); }
-                const scrubbedSummary = scrubSummaryDto(gmObj.summary, mapOwner);
+                const scrubbedSummary = scrubSummaryDto(gmObj.summary, mapOwner, keyDigest);
                 const stateWithCleanErrors = {
                     ...gmObj,
                     summary: scrubbedSummary,
@@ -862,7 +880,7 @@ function scrubGlobalState(originalGlobal: ProjectionRecord, key: Buffer, mapOwne
                 break;
             }
             case 'gmDetailedSummary': {
-                global[name] = scrubSummaryDto(value, mapOwner);
+                global[name] = scrubSummaryDto(value, mapOwner, keyDigest);
                 break;
             }
             case 'dailyStoreState': {
@@ -1122,7 +1140,6 @@ export function mergeConversationCallsLossless(variants: ProjectionRecord[]): Pr
 const logical = (name: string) => `telemetry-v2/${name}.json`;
 const pageKey = (index: number) => logical(`conversations-index.p${index}`);
 const conversationKey = (id: string) => logical(`conversations/${id}`);
-const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
 
 const take = (obj: ProjectionRecord, name: string) => {
     const result = obj[name];
@@ -1215,7 +1232,7 @@ function partitionSnapshots(buckets: ProjectionRecord, shards: ProjectionRecord,
         if (!object(monitor) || !object(monitor.snapshots)) { continue; }
         const snapshots = JSON.stringify(monitor.snapshots);
         if (Buffer.byteLength(snapshots) <= Buffer.byteLength(JSON.stringify(workspace)) + overhead) { continue; }
-        const id = sha256Hex(snapshots);
+        const id = digest(snapshots);
         shards[workspaceSnapshotsKey(id)] = monitor.snapshots;
         refs[workspace] = id;
         monitor.snapshots = {};
@@ -1241,7 +1258,7 @@ function restoreSnapshots(
             let snapshots = loaded.get(id);
             if (!snapshots) {
                 snapshots = record(loadShard(workspaceSnapshotsKey(id)));
-                if (sha256Hex(JSON.stringify(snapshots)) !== id) { return projectionFailure(); }
+                if (digest(JSON.stringify(snapshots)) !== id) { return projectionFailure(); }
                 loaded.set(id, snapshots);
             }
             monitor.snapshots = snapshots;
@@ -1261,7 +1278,7 @@ function quotaDetails(cap: unknown, shards: ProjectionRecord, load?: (key: strin
         for (const [series, value] of Object.entries(entries)) {
             const split = object(value) && Object.hasOwn(value, 'quotaDetailsShard');
             if (load ? !split : Buffer.byteLength(JSON.stringify(value)) < 64 * 1024) { continue; }
-            const key = logical('quota-details/' + sha256Hex(JSON.stringify([field, series])));
+            const key = logical('quota-details/' + digest(JSON.stringify([field, series])));
             if (!load) {
                 if (split) { return projectionFailure(); }
                 const head = active ? record(value) : {};
@@ -1340,13 +1357,14 @@ export function projectV1State(
         ? wire(raw.global.v2StorageMeta.sweptMementoScopes)
         : undefined;
 
-    const scrubbedGlobal = scrubGlobalState(raw.global, installationKey, mapOwner);
+    const keyDigest = digest(installationKey);
+    const scrubbedGlobal = scrubGlobalState(raw.global, installationKey, mapOwner, keyDigest);
     const scrubbedWorkspaces: ProjectionRecord = {};
     for (const [rootKey, rawBucket] of Object.entries(raw.workspaces)) {
         if (!rootKey || rootKey.length > 2048 || /[\u0000-\u001f?#@<>]/.test(rootKey)) {
             return projectionFailure();
         }
-        scrubbedWorkspaces[rootKey] = scrubWorkspaceBucket(rawBucket, mapOwner);
+        scrubbedWorkspaces[rootKey] = scrubWorkspaceBucket(rawBucket, mapOwner, keyDigest);
     }
 
     const scrubbedBoundV2Workspaces: Record<string, ProjectionRecord> = {};
@@ -1357,7 +1375,7 @@ export function projectV1State(
             ...(entry.lastSeenAtMs !== undefined ? { lastSeenAtMs: entry.lastSeenAtMs } : {}),
             ...(entry.missingSinceMs !== undefined ? { missingSinceMs: entry.missingSinceMs } : {}),
         };
-        scrubbedBoundV2Workspaces[wsKey] = scrubWorkspaceBucket(existingMeta.v2Workspaces[wsKey], mapOwner);
+        scrubbedBoundV2Workspaces[wsKey] = scrubWorkspaceBucket(existingMeta.v2Workspaces[wsKey], mapOwner, keyDigest);
     }
 
     const hasExplicitWorkspaceBindings = Object.keys(boundWorkspaceIndex).length > 0
@@ -1384,7 +1402,7 @@ export function projectV1State(
     // Partition rollback into <= 1.5 MB control plane + telemetry-v2 shards
     // wire() above has already validated and detached the full rollback
     // payload. Partition one private copy, including the bound workspaces.
-    const control = structuredClone(rollback);
+    const control = wire(rollback);
     const global = record(control.global);
     const bound = workspaceMap(take(global, 'v2StorageMeta')).v2Workspaces;
     const shards: ProjectionRecord = {};
@@ -1466,7 +1484,14 @@ export function projectV1State(
     const cascadeIds = [...conversations.keys()].sort();
     for (const id of cascadeIds) {
         const shard = conversations.get(id)!;
-        shard.calls = mergeConversationCallsLossless(shard.variants);
+        const variants = shard.variants;
+        const cached = frozenConvShardCache.get(variants[0]);
+        if (cached && cached.variants.length === variants.length && variants.every((v, i) => v === cached.variants[i])) {
+            shards[conversationKey(id)] = cached.shard;
+            continue;
+        }
+        shard.calls = mergeConversationCallsLossless(variants);
+        shard.variants = variants.map(v => ({ ...v }));
         const payloads: ProjectionRecord[] = [...shard.calls];
         const positions = new Map(payloads.map((item, idx) => [canonical(item), idx]));
         for (const variant of shard.variants) {
@@ -1479,10 +1504,14 @@ export function projectV1State(
                 return payloads.length - 1;
             });
         }
-        shards[conversationKey(id)] = {
-            ...shard,
-            historicalCalls: payloads.slice(shard.calls.length),
-        };
+        const built = { ...shard, historicalCalls: payloads.slice(shard.calls.length) };
+        if (variants.every(isImmutableJson)) {
+            const cachedShard = immutableJson(built);
+            frozenConvShardCache.set(variants[0], { variants, shard: cachedShard });
+            shards[conversationKey(id)] = cachedShard;
+        } else {
+            shards[conversationKey(id)] = built;
+        }
     }
 
     const pages = Math.ceil(cascadeIds.length / CONVERSATIONS_INDEX_PAGE_SIZE);
@@ -1541,7 +1570,7 @@ export function projectV1State(
         ...(hasExplicitWorkspaceBindings ? { workspaceBindingVersion: 1 } : {}),
         ...(tombstones !== undefined ? { prunedWorkspaceTombstones: tombstones } : {}),
         ...(existingSwept !== undefined ? { sweptMementoScopes: existingSwept } : {}),
-        projectionDigest: sha256Hex(canonical(rollback)),
+        projectionDigest: sha256Canonical(rollback),
     };
 
     // Quota-only saves copy inline maps into the control and three manifests.
@@ -1568,6 +1597,7 @@ export function restoreV1Projection(
     control: ProjectionRecord,
     shards: ProjectionRecord,
     installationKey?: Buffer,
+    reuse = false,
 ): ProjectionRecord {
     const result = wire(control);
     const global = record(result.global);
@@ -1575,9 +1605,9 @@ export function restoreV1Projection(
     if (result.version !== 1 || meta.epoch !== 2) { return projectionFailure(); }
 
     const remaining = new Set(Object.keys(shards));
-    const loadShard = (key: string) => {
+    const loadShard = (key: string, clone = true) => {
         if (!remaining.delete(key)) { return projectionFailure(); }
-        return structuredClone(shards[key]);
+        return clone ? structuredClone(shards[key]) : shards[key];
     };
     restoreSnapshots(meta, record(result.workspaces), loadShard);
 
@@ -1593,6 +1623,7 @@ export function restoreV1Projection(
         return reverseMap.get(key) ?? key;
     };
 
+    const context = reuse ? JSON.stringify([installationKey && digest(installationKey), getLiveAccountEmails()]) : '';
     const convVariantsById = new Map<string, ProjectionRecord[]>();
     for (let page = 0; page < pages; page++) {
         const ids = list(loadShard(pageKey(page)));
@@ -1601,8 +1632,13 @@ export function restoreV1Projection(
         }
         for (const item of ids) {
             const id = identifier(item);
-            const shard = record(loadShard(conversationKey(id)));
+            const shard = record(loadShard(conversationKey(id), false));
             if (id !== shard.rawCascadeId || convVariantsById.has(id)) { return projectionFailure(); }
+            // The same decoded object can be shared across generations only
+            // after readAllShards has checked its bytes against the manifest.
+            const key = reuse ? context + digest(JSON.stringify(shard)) : '';
+            const cached = reuse && restoredConvVariantsCache.get(shard);
+            if (cached && cached.key === key) { convVariantsById.set(id, cached.variants); continue; }
             const allPayloads = [...list(shard.calls), ...list(shard.historicalCalls ?? [])].map(rawCall => {
                 const c = { ...record(rawCall) };
                 if (typeof c.accountEmail === 'string' && c.accountEmail) {
@@ -1615,10 +1651,11 @@ export function restoreV1Projection(
                 if (v.cascadeId !== id) { return projectionFailure(); }
                 v.calls = list(v.calls).map(idx => {
                     const resolved = allPayloads[count(idx)];
-                    return resolved ? structuredClone(resolved) : projectionFailure();
+                    return resolved ?? projectionFailure();
                 });
-                return v;
+                return reuse ? immutableJson(v) : v;
             });
+            if (reuse) { restoredConvVariantsCache.set(shard, { key, variants }); }
             convVariantsById.set(id, variants);
         }
     }
@@ -1627,7 +1664,7 @@ export function restoreV1Projection(
         list(refs).map(entry => {
             const [id, index] = list(entry);
             const variant = convVariantsById.get(identifier(id))?.[count(index)];
-            return variant ? structuredClone(variant) : projectionFailure();
+            return variant ?? projectionFailure();
         });
 
     const accounting = record(loadShard(logical('gm-accounting')));
@@ -1735,6 +1772,7 @@ export function restoreWorkspaceState(
     control: JsonMap,
     shards: JsonMap,
     installationKey?: Buffer,
+    reuse = false,
 ): JsonMap {
-    return restoreV1Projection(control, shards, installationKey);
+    return restoreV1Projection(control, shards, installationKey, reuse);
 }

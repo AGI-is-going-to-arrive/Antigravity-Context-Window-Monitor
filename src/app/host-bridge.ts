@@ -1660,12 +1660,33 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
 
     var actionGen = ++responseGeneration;
     if (privacyAction) { privacyGeneration = actionGen; }
-    return bridgeFetch('/api/action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    })
-      .then(function(res) { return res.json(); })
+    var updateResult = msg.command === 'checkForUpdates' ? 'updateCheckResult'
+      : msg.command === 'applyPluginUpdate' ? 'pluginUpdateResult' : '';
+    var dispatchedTypes = {};
+    var updateTimer = null;
+    var updateState = { timedOut: false };
+    var updateError = '';
+    var request = new Promise(function(resolve, reject) {
+      var opts = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
+      if (updateResult) {
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        if (ctrl) { opts.signal = ctrl.signal; }
+        // Include SDK pairing and JSON decoding. An expired request must not
+        // submit an install when a delayed pairing eventually completes.
+        updateTimer = setTimeout(function() {
+          updateState.timedOut = true;
+          updateError = 'Request timed out';
+          reject(new Error(updateError));
+          if (ctrl) { ctrl.abort(); }
+        }, updateResult === 'updateCheckResult' ? 28000 : 120000);
+      }
+      bridgeFetch('/api/action', opts, false, updateState).then(function(res) {
+        if (updateState.timedOut) { return; }
+        if (updateResult && res && res.status >= 400) { updateError = 'HTTP ' + res.status; }
+        return res.json();
+      }).then(resolve, reject);
+    });
+    return request
       .then(function(data) {
         if (actionGen < privacyGeneration || (privacyChangePending && !privacyAction)) { return { ok: false }; }
         if (!data || typeof data !== 'object') {
@@ -1714,7 +1735,6 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
 
         return copyPromise.then(function() {
           if (actionGen < privacyGeneration || (privacyChangePending && !privacyAction)) { return { ok: false }; }
-          var dispatchedTypes = {};
           if (Array.isArray(data.messages)) {
             for (var i = 0; i < data.messages.length; i++) {
               var m = data.messages[i];
@@ -1749,6 +1769,11 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
               dispatchedTypes[sKind] = true;
             }
           }
+          // A check or install publishes newer state without a full snapshot.
+          // Discard polls already in flight, including those started mid-check.
+          if (updateResult && dispatchedTypes[updateResult] && !data.snapshot) {
+            lastAppliedGeneration = ++responseGeneration;
+          }
           if (autoDownload && data.ok && (msg.command === 'calendarExportCsv' || msg.command === 'calendarExportJson')) {
             var dlPayload = (data.result && typeof data.result.content === 'string') ? data.result : data;
             if (dlPayload && typeof dlPayload.content === 'string') {
@@ -1779,6 +1804,14 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
       .catch(function(err) {
         if (privacyAction) { handlePrivacyActionFailure(actionGen); }
         return { ok: false, error: err && err.message ? err.message : 'Network error' };
+      })
+      .then(function(data) {
+        if (updateTimer !== null) { clearTimeout(updateTimer); }
+        if (!updateResult || dispatchedTypes[updateResult]) { return data; }
+        // Do not relay gateway bodies, exception strings or pre-mask details.
+        var failure = { command: updateResult, ok: false, status: 'error', error: updateError };
+        dispatchWebviewMessage(failure, actionGen);
+        return failure;
       });
   }
 

@@ -823,6 +823,7 @@ describe('[supply-chain-unit]', () => {
                 const res = await checkForUpdates({
                     currentVersion: '1.17.11',
                     force: true,
+                    etag: 'W/"old-api-version"',
                     transport: async (url) => {
                         seenUrls.push(url.toString());
                         if (url.hostname === 'api.github.com') {
@@ -844,6 +845,8 @@ describe('[supply-chain-unit]', () => {
                 expect(res.status).toBe('update_available');
                 expect(res.hasUpdate).toBe(true);
                 expect(res.latestVersion).toBe('1.18.0');
+                expect(res.etag).toBeNull();
+                expect(parseReleasesAtomLatest('<feed><entry><id>repo/v1.19.0-beta.1</id></entry></feed>')).toBeNull();
                 // Check-only: releaseInfo MUST NOT be fabricated without verified SHA256SUMS.txt
                 expect(res.releaseInfo).toBeUndefined();
 
@@ -1164,6 +1167,53 @@ describe('[w1a-release-identity-and-rollback]', () => {
                         })),
                     }),
                 })).rejects.toThrow(/SHA256SUMS\.txt is required/i);
+            });
+        });
+
+        describe('#109: rate-limited App update', () => {
+            it.each(['ok', 'missing', 'wrong digest', 'wrong version'])('binds the exact ZIP and manifest (%s)', async scenario => {
+                const targetPluginDir = path.join(makeTempDir(), EXPECTED_PLUGIN_NAME);
+                seedInstalledPlugin(targetPluginDir, '1.17.11');
+                const zip = makeTestPluginZip(scenario === 'wrong version' ? '1.18.1' : '1.18.0');
+                const assetName = `${EXPECTED_PLUGIN_NAME}-app-1.18.0.zip`;
+                const base = `https://github.com/${APPROVED_GITHUB_REPO_SLUG}/releases/download/v1.18.0/`;
+                const seen: string[] = [];
+                const result = await applyAppPluginUpdate({
+                    targetPluginDir, currentVersion: '1.17.11', targetTagOrVersion: 'v1.18.0', reResolveRelease: true,
+                    transport: async url => {
+                        seen.push(url.href);
+                        if (url.hostname === 'api.github.com') {
+                            return { statusCode: 403, headers: { 'x-ratelimit-remaining': '0' }, body: Buffer.alloc(0) };
+                        }
+                        if (url.href === base + assetName) { return { statusCode: 200, headers: {}, body: zip }; }
+                        const digest = scenario === 'wrong digest' ? '0'.repeat(64) : computeSha256Hex(zip);
+                        return {
+                            statusCode: scenario === 'missing' ? 404 : 200, headers: {},
+                            body: Buffer.from(`${digest}  ${assetName}\n`),
+                        };
+                    },
+                });
+                expect(seen).toEqual([
+                    `https://api.github.com/repos/${APPROVED_GITHUB_REPO_SLUG}/releases/tags/v1.18.0`,
+                    base + assetName, base + 'SHA256SUMS.txt',
+                ]);
+                expect(result.ok).toBe(scenario === 'ok');
+                if (result.ok) { expect(result.checksumVerified).toBe(true); }
+                else { expect(result.error).toMatch(/SHA256SUMS|checksum mismatch|version mismatch/i); }
+                expect(JSON.parse(fs.readFileSync(path.join(targetPluginDir, 'plugin.json'), 'utf8')).version)
+                    .toBe(scenario === 'ok' ? '1.18.0' : '1.17.11');
+            });
+
+            it('requires a pinned stable tag and a real API rate limit', async () => {
+                const resolve = (tagOrVersion: string | undefined, statusCode: number) => resolveApprovedRelease({
+                    currentVersion: '1.0.0', tagOrVersion,
+                    transport: async () => ({ statusCode, headers: {}, body: Buffer.from('Access denied') }),
+                });
+                await expect(resolve('v1.1.0', 403)).rejects.toThrow(/HTTP 403/);
+                await expect(resolve('v1.1.0', 404)).rejects.toThrow(/HTTP 404/);
+                await expect(resolve(undefined, 429)).rejects.toThrow(/HTTP 429/);
+                await expect(resolve('v1.1.0-rc.1', 429)).rejects.toThrow(/HTTP 429/);
+                await expect(resolve('v1.1.0', 429)).resolves.toMatchObject({ tagName: 'v1.1.0' });
             });
         });
 

@@ -12,6 +12,7 @@ import {
     vi,
 } from 'vitest';
 import { getHostBridgeScript } from '../src/app/host-bridge';
+import { DurableState } from '../src/durable-state';
 import {
     buildOpenExternalUrlCommand,
     buildRevealInOsCommand,
@@ -33,6 +34,98 @@ import { getScript } from '../src/webview-script';
 import { createFastDurableState, makePanelUser } from './helpers/factories';
 
 describe('[app-sidecar-sync-and-bridge]', () => {
+    describe('#109: update action delivery', () => {
+        function mount(fetch: (url: string, opts: { body: string; signal?: AbortSignal }) => Promise<unknown>, launchNonce?: string) {
+            const messages: Record<string, unknown>[] = [];
+            const timers = new Map<number, () => void>();
+            class MessageEvent {
+                data: Record<string, unknown>;
+                constructor(public type: string, init: { data: Record<string, unknown> }) { this.data = init.data; }
+            }
+            const win = {
+                location: { search: '', pathname: '/full', origin: 'http://127.0.0.1', href: 'http://127.0.0.1/full' },
+                addEventListener: () => {},
+                dispatchEvent: (ev: MessageEvent) => { if (ev.type === 'message') { messages.push(ev.data); } return true; },
+                fetch, sidecar: launchNonce ? { fetch } : undefined, MessageEvent, CustomEvent,
+            };
+            vm.runInNewContext(getHostBridgeScript({ autoPoll: false, launchNonce }), {
+                window: win, URLSearchParams, URL, AbortController, CustomEvent, MessageEvent,
+                setTimeout(fn: () => void, ms: number) { timers.set(ms, fn); return ms; },
+                clearTimeout(ms: number) { timers.delete(ms); },
+                document: {
+                    hidden: false, readyState: 'complete', getElementById: () => null, addEventListener: () => {},
+                    body: { getAttribute: () => null, setAttribute: () => {} },
+                    documentElement: { getAttribute: () => null, setAttribute: () => {} },
+                },
+            });
+            const bridge = (win as typeof win & { __ACM_BRIDGE__: {
+                sendAction: (msg: Record<string, unknown>) => Promise<unknown>;
+            } }).__ACM_BRIDGE__;
+            return { send: bridge.sendAction, messages, timers };
+        }
+
+        it.each(['checkForUpdates', 'applyPluginUpdate'])('completes %s once on missing or malformed replies', async command => {
+            const expected = command === 'checkForUpdates' ? 'updateCheckResult' : 'pluginUpdateResult';
+            const replies = [
+                async () => ({ status: 502, json: async () => { throw Error('private gateway body'); } }),
+                async () => ({ status: 500, json: async () => ({ ok: false, error: 'private gateway body' }) }),
+                async () => ({ status: 200, json: async () => ({ ok: true }) }),
+                async () => { throw Error('private connection error'); },
+                () => { throw Error('private synchronous error'); },
+            ];
+            for (const fetch of replies) {
+                const h = mount(fetch);
+                await h.send({ command });
+                expect(h.messages).toHaveLength(1);
+                expect(h.messages[0]).toMatchObject({ command: expected, ok: false, status: 'error' });
+                expect(JSON.stringify(h.messages)).not.toContain('private');
+                expect(h.timers.size).toBe(0);
+            }
+            const result = { type: expected, status: 'error', ok: false, error: 'Provider error' };
+            const h = mount(async () => ({ status: 200, json: async () => ({ ok: false, result, messages: [result] }) }));
+            await h.send({ command });
+            expect(h.messages).toEqual([{ command: expected, ...result }]);
+        });
+
+        it('bounds JSON decoding and drops late results after timeout or a privacy change', async () => {
+            for (const mask of [false, true]) {
+                let finish!: (value: unknown) => void;
+                const body = new Promise(resolve => { finish = resolve; });
+                const h = mount(async (_, opts) => ({
+                    status: 200,
+                    json: () => JSON.parse(opts.body).command === 'setPrivacyMask'
+                        ? Promise.resolve({ ok: true, snapshot: { privacyMasked: true, displayPolicy: 'strict' } }) : body,
+                }));
+                const pending = h.send({ command: 'checkForUpdates' });
+                await Promise.resolve();
+                if (mask) { await h.send({ command: 'setPrivacyMask', masked: true }); }
+                else { h.timers.get(28000)!(); await pending; }
+                finish({ ok: true, messages: [{ command: 'updateCheckResult', error: 'private' }] });
+                await pending;
+                const results = h.messages.filter(m => m.command === 'updateCheckResult');
+                expect(results).toHaveLength(1);
+                expect(results[0]).toMatchObject({ status: 'error' });
+                expect(JSON.stringify(results)).not.toContain('private');
+            }
+        });
+
+        it('never submits a timed-out installation after late SDK pairing', async () => {
+            let pair!: (value: unknown) => void;
+            const sent: string[] = [];
+            const h = mount((_, opts) => {
+                sent.push(JSON.parse(opts.body).command);
+                return new Promise(resolve => { pair = resolve; });
+            }, 'a'.repeat(64));
+            const pending = h.send({ command: 'applyPluginUpdate' });
+            h.timers.get(120000)!();
+            await pending;
+            expect(h.messages).toMatchObject([{ command: 'pluginUpdateResult', ok: false }]);
+            pair({ ok: true, json: async () => ({ ok: true, result: { sessionToken: 'fixture' } }) });
+            await new Promise(resolve => setImmediate(resolve));
+            expect(sent).toEqual(['exchangeLaunchNonce']);
+        });
+    });
+
     const fixtureSession = { verifiedPrincipalId: 'fixture', sessionId: 'panel', boundWindowId: 'fixture-window' };
     describe('v1.17.6 Sidecar runtime: overlay bridge auth, CDP toggle lifecycle, updates, calendar export & security', () => {
         const tmpDirs: string[] = [];
@@ -390,13 +483,84 @@ describe('[app-sidecar-sync-and-bridge]', () => {
             // applyPluginUpdate invokes applyAppPluginUpdate targeting pluginDir with requiresReload: true
             const applyRes = await provider.handleAction({ command: 'applyPluginUpdate' });
             expect(applyRes.ok).toBe(true);
+            expect(applyRes.snapshot).toBeUndefined();
             const applyPayload = applyRes.result as Record<string, unknown>;
+            expect(applyPayload.updateStatus).toMatchObject({ status: 'applied', requiresReload: true });
             expect(applyPayload.type).toBe('pluginUpdateResult');
             expect(applyPayload.command).toBe('pluginUpdateResult');
             expect(applyPayload.requiresReload).toBe(true);
             expect(applyPayload.installedVersion).toBe('1.17.6');
             expect(applyCalls).toEqual([{ targetPluginDir: path.resolve(pluginDir), version: '1.17.6' }]);
             expect(provider.getState().updateStatus?.status).toBe('applied');
+        });
+
+        it.each([true, false])('rechecks without ETag on apply, handles bodyless 304 (cached version %s)', async cached => {
+            const tmp = makeTmpDir();
+            tmpDirs.push(tmp);
+            const statePath = path.join(tmp, 'state.json');
+            const state = new DurableState(statePath, { debounceMs: 0 });
+            await state.patchAppSettingsWithReceipt({
+                lastUpdateCheck: { checkedAt: 1234, latestVersion: cached ? '2.0.7' : null, etag: 'W/"stale"' },
+            });
+            state.dispose();
+            const seenEtags: Array<string | null | undefined> = [];
+            const targets: Array<string | undefined> = [];
+            const provider = createSidecarRuntimeProvider({
+                statePath, version: '2.0.6', autoStart: false, disableCliScan: true, enableAutoUpdateCheck: false,
+                targetPluginDir: path.join(tmp, 'plugin'),
+                deps: {
+                    checkForUpdates: async opts => {
+                        seenEtags.push(opts.etag);
+                        return { status: 'not_modified', currentVersion: opts.currentVersion, hasUpdate: false, checkedAt: 1235 };
+                    },
+                    applyAppPluginUpdate: async opts => {
+                        targets.push(opts.targetTagOrVersion);
+                        return {
+                            ok: true, previousVersion: opts.currentVersion, installedVersion: '2.0.7',
+                            requiresReload: true, checksumVerified: true, message: 'Updated',
+                        };
+                    },
+                },
+            });
+            providers.push(provider);
+            const result = await provider.handleAction({ command: 'applyPluginUpdate' });
+            expect(seenEtags).toEqual([null]);
+            expect(targets).toEqual(cached ? ['v2.0.7'] : []);
+            expect(result.ok).toBe(cached);
+        });
+
+        it('coalesces manual checks, skips snapshot and forced flush, and ignores older background results', async () => {
+            const tmp = makeTmpDir();
+            tmpDirs.push(tmp);
+            const pending: Array<() => void> = [];
+            const provider = createSidecarRuntimeProvider({
+                statePath: path.join(tmp, 'state.json'), version: '2.0.7', autoStart: false,
+                disableCliScan: true, enableAutoUpdateCheck: false,
+                deps: {
+                    checkForUpdates: opts => new Promise(resolve => pending.push(() => resolve({
+                        status: 'update_available', hasUpdate: true, currentVersion: opts.currentVersion,
+                        latestVersion: opts.force ? '2.0.9' : '2.0.8', checkedAt: opts.force ? 1235 : 1234,
+                    }))),
+                },
+            });
+            providers.push(provider);
+            const store = provider.getDurableState();
+            const flush = vi.spyOn(store, 'flush');
+            const check = (force: boolean) => provider.handleAction({ command: 'checkForUpdates', force });
+            const background = check(false);
+            const first = check(true);
+            const second = check(true);
+            expect(pending).toHaveLength(2);
+            pending[1]();
+            for (const res of await Promise.all([first, second])) {
+                expect(res.snapshot).toBeUndefined();
+                expect(res.result).toMatchObject({ latestVersion: '2.0.9', hasUpdate: true });
+            }
+            pending[0]();
+            await background;
+            expect(flush).not.toHaveBeenCalled();
+            expect(store.getAppSettings().lastUpdateCheck?.latestVersion).toBe('2.0.9');
+            expect((await store.flush()).committed).toBe(true);
         });
 
         it('handles all Calendar actions, live-today + CLI merge, CSV/JSON export, Orchestrator mode, settings & strict URL/reveal safety', async () => {

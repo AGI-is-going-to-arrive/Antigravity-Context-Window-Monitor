@@ -1695,6 +1695,7 @@ const STATIC_BUILTIN_CHAINS = [
     ['Number', 'isFinite', '__acmNF'],
     ['Number', 'isInteger', '__acmNI'],
     ['Number', 'isSafeInteger', '__acmNSI'],
+    ['Number', 'isNaN', '__acmNN'],
     ['Number', 'parseInt', '__acmNPI'],
     ['Number', 'parseFloat', '__acmNPF'],
     ['Array', 'isArray', '__acmAA'],
@@ -1707,6 +1708,11 @@ const STATIC_BUILTIN_CHAINS = [
     ['Object', 'create', '__acmOC'],
     ['Object', 'fromEntries', '__acmOFE'],
     ['Object', 'defineProperty', '__acmODP'],
+    ['Object', 'hasOwn', '__acmOHO'],
+    ['Object', 'getPrototypeOf', '__acmOGP'],
+    ['Object', 'getOwnPropertyDescriptor', '__acmOGD'],
+    ['Object', 'is', '__acmOIS'],
+    ['Object', 'prototype', '__acmOP'],
     ['Math', 'round', '__acmMR'],
     ['Math', 'max', '__acmMX'],
     ['Math', 'min', '__acmMN'],
@@ -1714,14 +1720,19 @@ const STATIC_BUILTIN_CHAINS = [
     ['Math', 'abs', '__acmMA'],
     ['Math', 'ceil', '__acmMC'],
     ['Math', 'trunc', '__acmMT'],
+    ['Math', 'pow', '__acmMP'],
+    ['Math', 'PI', '__acmMPI'],
     ['JSON', 'stringify', '__acmJS'],
     ['JSON', 'parse', '__acmJPa'],
     ['Date', 'parse', '__acmDP'],
     ['Date', 'now', '__acmDN'],
+    ['Date', 'UTC', '__acmDU'],
     ['Buffer', 'byteLength', '__acmBBL'],
     ['Buffer', 'from', '__acmBF'],
     ['Buffer', 'isBuffer', '__acmBIB'],
     ['Buffer', 'concat', '__acmBC'],
+    ['Buffer', 'alloc', '__acmBA'],
+    ['Buffer', 'allocUnsafe', '__acmBAU'],
 ];
 
 const STATIC_CHAIN_MAP = new Map(STATIC_BUILTIN_CHAINS.map(([obj, method, alias]) => [`${obj}.${method}`, alias]));
@@ -1729,7 +1740,7 @@ const ALIASED_GLOBALS = new Set([
     'Object', 'Array', 'Number', 'Math', 'JSON', 'String', 'Boolean',
     'Date', 'Buffer', 'Map', 'Set', 'RegExp', 'Error', 'Promise', 'Symbol',
     'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder',
-    'encodeURIComponent', 'decodeURIComponent', 'process', 'globalThis',
+    'encodeURIComponent', 'decodeURIComponent', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'structuredClone', 'process', 'globalThis',
 ]);
 const TYPEOF_HELPER_MAP = Object.freeze({
     string: '__acmTS',
@@ -1981,7 +1992,7 @@ function packHostText(source, selectTable, { encodeMarkupAndStyles = false } = {
     // bindings make the destructuring prologue expensive in both ZIPs. Group
     // common prefixes within each tier for Brotli and use short base-36
     // property names for the remaining repeated keys.
-    const destrCount = Math.min(chosenDestrList.length, 1536);
+    const destrCount = Math.min(chosenDestrList.length, 1280);
     // Keep indices local to each kind of resource. Large stylesheets and
     // browser assets otherwise split runs of related text in the Brotli input.
     // Classification affects layout only. Never tokenize or rewrite the text.
@@ -2030,8 +2041,10 @@ function packHostText(source, selectTable, { encodeMarkupAndStyles = false } = {
     let usedNullHelper = false;
 
     const NEW_HELPER_MAP = Object.freeze({
+        Date: '__acmND',
         Error: '__acmNE',
         Map: '__acmNM',
+        Promise: '__acmNP',
         Set: '__acmNS',
         URL: '__acmNU',
         URLSearchParams: '__acmNUS',

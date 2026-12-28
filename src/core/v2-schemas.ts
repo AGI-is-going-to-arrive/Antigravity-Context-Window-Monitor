@@ -44,10 +44,33 @@ export function requireFields(value: unknown, fields: string): ProjectionRecord 
     return obj;
 }
 
+// Only detached trees validated here qualify for reuse. An arbitrary frozen
+// object may still have accessors, unsafe keys or mutable nested values.
+const immutableDepth = new WeakMap<object, number>();
+
+export function immutableJson(value: unknown): ProjectionRecord {
+    const result = record(jsonCopy(value));
+    const freeze = (item: unknown): number => {
+        if (!item || typeof item !== 'object') { return 0; }
+        let depth = 0;
+        for (const child of Object.values(item)) { depth = Math.max(depth, 1 + freeze(child)); }
+        Object.freeze(item);
+        return depth;
+    };
+    immutableDepth.set(result, freeze(result));
+    return result;
+}
+
+export const isImmutableJson = (value: object): boolean => immutableDepth.has(value);
+
 export function jsonCopy(value: unknown, depth = 0): unknown {
     if (depth > 80) { return projectionFailure(); }
     if (value === null || typeof value === 'string' || typeof value === 'boolean'
         || (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0) && (!Number.isInteger(value) || Number.isSafeInteger(value)))) { return value; }
+    if (value && typeof value === 'object') {
+        const height = immutableDepth.get(value);
+        if (height !== undefined) { return depth + height <= 80 ? value : projectionFailure(); }
+    }
     if (Array.isArray(value)) {
         return Array.from({ length: value.length }, (_, index) => {
             const entry = Object.getOwnPropertyDescriptor(value, index);
@@ -55,11 +78,13 @@ export function jsonCopy(value: unknown, depth = 0): unknown {
             return jsonCopy(entry.value, depth + 1);
         });
     }
-    return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(record(value))).flatMap(([key, entry]) => {
-        if (!entry.enumerable) { return []; }
-        if (!('value' in entry)) { return projectionFailure(); }
-        return entry.value === undefined ? [] : [[key === '' ? key : safeKey(key), jsonCopy(entry.value, depth + 1)]];
-    }));
+    const result: ProjectionRecord = {};
+    for (const key of Object.keys(record(value))) {
+        const entry = Object.getOwnPropertyDescriptor(value, key);
+        if (!entry || !('value' in entry)) { return projectionFailure(); }
+        if (entry.value !== undefined) { result[key && safeKey(key)] = jsonCopy(entry.value, depth + 1); }
+    }
+    return result;
 }
 
 export function sanitizeGitRemoteUrl(value: unknown): string {

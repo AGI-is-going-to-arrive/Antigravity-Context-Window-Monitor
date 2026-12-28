@@ -1838,7 +1838,7 @@ export function createSidecarRuntimeProvider(
     // ── Update Checker & Self-Updater State ──────────────────────────────────
     let lastUpdateStatusView: UpdateStatusView | null = null;
     let lastCachedReleaseInfo: PluginReleaseInfo | null = null;
-    let autoUpdateCheckInFlight = false;
+    let updateFlight: { force: boolean; promise: Promise<UpdateCheckResult> } | undefined;
 
     // ── Opt-In CDP Ambient Overlays & Authenticated Bridge State ─────────────
     const overlayBridgeToken = (options.overlayBridgeToken && options.overlayBridgeToken.length >= 32)
@@ -3424,7 +3424,7 @@ export function createSidecarRuntimeProvider(
         };
     }
 
-    async function persistUpdateCheckResult(res: UpdateCheckResult): Promise<void> {
+    function persistUpdateCheckResult(res: UpdateCheckResult): void {
         const prev = appSettings.lastUpdateCheck;
         const latest = res.latestVersion ?? (res.status === 'not_modified' || res.status === 'throttled' ? prev?.latestVersion ?? null : null);
         let releaseInfo: PluginReleaseInfo | undefined;
@@ -3436,7 +3436,7 @@ export function createSidecarRuntimeProvider(
         const keep = (res.status === 'not_modified' || res.status === 'throttled') && (!latest || !prev?.latestVersion || prev.latestVersion === latest);
         const record: LastUpdateCheckRecord = {
             checkedAt: res.checkedAt, latestVersion: latest,
-            etag: res.etag ?? (keep ? prev?.etag ?? null : null),
+            etag: res.status === 'error' ? null : res.etag ?? (keep ? prev?.etag ?? null : null),
             releaseUrl: releaseInfo?.releaseUrl ?? (keep ? prev?.releaseUrl ?? null : null),
             releaseNotesSummary: releaseInfo?.releaseNotesSummary ?? (keep ? prev?.releaseNotesSummary ?? null : null),
             assetName: releaseInfo?.assetName ?? (keep ? prev?.assetName ?? null : null),
@@ -3444,26 +3444,41 @@ export function createSidecarRuntimeProvider(
             checksumsUrl: releaseInfo?.checksumsUrl ?? (keep ? prev?.checksumsUrl ?? null : null),
             error: res.status === 'error' ? (res.error ?? 'Update check failed') : null,
         };
-        const r = await persistAppSettingsPatch({ lastUpdateCheck: record });
-        if (!r.committed) { appSettings = { ...appSettings, lastUpdateCheck: record }; }
+        // This is a cache. Queue only its field through the normal durable writer,
+        // without forcing a history flush before responding to the panel.
+        appSettings = { ...appSettings, lastUpdateCheck: record };
+        void durableState.patchAppSettingsWithReceipt({ lastUpdateCheck: record }).catch(() => {});
         const avail = isUpdateAvailableForVersion(record, version);
         lastUpdateStatusView = toUpdateStatusView(record, res.currentVersion, res.status === 'throttled' || res.status === 'not_modified' ? (avail ? 'update_available' : 'up_to_date') : res.status);
         bumpStateRevision();
     }
 
     async function runUpdateCheck(force: boolean): Promise<UpdateCheckResult> {
+        if (updateFlight && (updateFlight.force || !force)) { return updateFlight.promise; }
         const prev = appSettings.lastUpdateCheck;
-        const res = await deps.checkForUpdates({ currentVersion: version, force, etag: prev?.etag ?? null, lastCheckedAt: prev?.checkedAt ?? null, now: deps.now });
-        if (res.status !== 'throttled') { await persistUpdateCheckResult(res); }
-        else if (!lastUpdateStatusView && prev) { lastUpdateStatusView = toUpdateStatusView(prev, version, isUpdateAvailableForVersion(prev, version) ? 'update_available' : 'up_to_date'); bumpStateRevision(); }
-        return res;
+        const promise = deps.checkForUpdates({
+            currentVersion: version, force, etag: !force && prev?.latestVersion ? prev.etag : null,
+            lastCheckedAt: prev?.checkedAt ?? null, now: deps.now,
+        }).then(res => {
+            if (res.status === 'not_modified') {
+                res = prev?.latestVersion && prev.etag ? { ...res, latestVersion: prev.latestVersion }
+                    : { ...res, status: 'error', error: updateCheckFailedMsg() };
+            }
+            // A manual check may have superseded a slower conditional request.
+            if (updateFlight?.promise === promise && !disposed && res.status !== 'throttled') {
+                persistUpdateCheckResult(res);
+            }
+            return res;
+        });
+        updateFlight = { force, promise };
+        try { return await promise; }
+        finally { if (updateFlight?.promise === promise) { updateFlight = undefined; } }
     }
 
     function triggerBackgroundUpdateCheck(): void {
-        if (disposed || autoUpdateCheckInFlight || !appSettings.autoCheckUpdates || options.enableAutoUpdateCheck === false) { return; }
+        if (disposed || updateFlight || !appSettings.autoCheckUpdates || options.enableAutoUpdateCheck === false) { return; }
         if (process.env.VITEST && options.enableAutoUpdateCheck !== true && !options.deps?.checkForUpdates) { return; }
-        autoUpdateCheckInFlight = true;
-        void runUpdateCheck(false).catch(() => {}).finally(() => { autoUpdateCheckInFlight = false; });
+        void runUpdateCheck(false).catch(() => {});
     }
 
     async function handleOverlayAction(action: SidecarOverlayBridgeRequest): Promise<SidecarActionHttpBody> {
@@ -7788,9 +7803,9 @@ export function createSidecarRuntimeProvider(
                     releaseUrl: res.releaseInfo?.releaseUrl ?? lastUpdateStatusView?.releaseUrl ?? null,
                     releaseNotesSummary: res.releaseInfo?.releaseNotesSummary ?? lastUpdateStatusView?.releaseNotesSummary ?? null,
                     releaseInfo: res.releaseInfo ?? lastCachedReleaseInfo ?? null,
-                    error: reqMasked && res.error ? updateCheckFailedMsg() : (res.error ?? null),
+                    error: (reqMasked || getLiveReqMasked()) && res.error ? updateCheckFailedMsg() : (res.error ?? null),
                 };
-                return { ok: res.status !== 'error', statusCode: 200, result: msgPayload, messages: [msgPayload], snapshot: actionSnapshot() };
+                return { ok: res.status !== 'error', statusCode: 200, result: msgPayload, messages: [msgPayload] };
             }
 
             case 'calibrateAgyUsage': {
@@ -8016,7 +8031,7 @@ export function createSidecarRuntimeProvider(
                 }
                 let targetTagOrVersion: string | undefined = releaseInfo?.tagName || releaseInfo?.version;
                 const mkRes = (ok: boolean, payload: Record<string, unknown>, error?: string): SidecarActionHttpBody => ({
-                    ok, statusCode: 200, ...(error ? { error } : {}), result: payload, messages: [payload], snapshot: actionSnapshot(),
+                    ok, statusCode: 200, ...(error ? { error } : {}), result: payload, messages: [payload],
                 });
                 if (!releaseInfo) {
                     const checked = await runUpdateCheck(true);
@@ -8031,7 +8046,7 @@ export function createSidecarRuntimeProvider(
                     } else if (!checkedAvail && checked.status !== 'error') {
                         return mkRes(true, { type: 'pluginUpdateResult', command: 'pluginUpdateResult', ok: true, previousVersion: version, installedVersion: version, requiresReload: false, message: tBi(`Already on the latest version (v${version}).`, `当前已是最新版本（v${version}）。`) });
                     } else {
-                        const errMsg = (!reqMasked && checked.error) || tBi('No downloadable plugin release found. Run Check for Updates first.', '未找到可下载的插件版本，请先检查更新。');
+                        const errMsg = (!reqMasked && !getLiveReqMasked() && checked.error) || tBi('No downloadable plugin release found. Run Check for Updates first.', '未找到可下载的插件版本，请先检查更新。');
                         return mkRes(false, { type: 'pluginUpdateResult', command: 'pluginUpdateResult', ok: false, previousVersion: version, installedVersion: version, requiresReload: false, message: errMsg, error: errMsg }, errMsg);
                     }
                 }
@@ -8046,15 +8061,17 @@ export function createSidecarRuntimeProvider(
                     };
                     bumpStateRevision();
                 }
-                const error = !applied.ok && reqMasked
+                const masked = reqMasked || getLiveReqMasked();
+                const error = !applied.ok && masked
                     ? tBi('Plugin update failed.', '插件更新失败。') : (applied.error || applied.message);
                 const msgPayload: Record<string, unknown> = {
                     type: 'pluginUpdateResult', command: 'pluginUpdateResult', ok: applied.ok,
                     previousVersion: applied.previousVersion, installedVersion: applied.installedVersion,
                     requiresReload: applied.ok ? true : Boolean(applied.requiresReload),
                     checksumVerified: applied.checksumVerified, rolledBack: applied.rolledBack,
-                    targetPluginDir: reqMasked ? '[Redacted Plugin Dir]' : targetPluginDir,
-                    message: applied.ok ? ((!reqMasked && applied.message) || tBi(`Updated to v${applied.installedVersion}. Toggle the plugin Off -> On in Antigravity Customizations to reload (do not force-kill Antigravity).`, `已升级至 v${applied.installedVersion}。请在 Antigravity 插件管理中将插件关闭再重新开启以安全重载。`)) : error,
+                    targetPluginDir: masked ? '[Redacted Plugin Dir]' : targetPluginDir,
+                    ...(applied.ok ? { updateStatus: lastUpdateStatusView } : {}),
+                    message: applied.ok ? ((!masked && applied.message) || tBi(`Updated to v${applied.installedVersion}. Toggle the plugin Off -> On in Antigravity Customizations to reload (do not force-kill Antigravity).`, `已升级至 v${applied.installedVersion}。请在 Antigravity 插件管理中将插件关闭再重新开启以安全重载。`)) : error,
                     ...(!applied.ok && error ? { error } : {}),
                 };
                 return mkRes(applied.ok, msgPayload, applied.ok ? undefined : error);

@@ -619,9 +619,9 @@ export function parseReleasesAtomLatest(atomXml: string): ParsedAtomRelease | nu
 
     if (candidates.length === 0) { return null; }
 
-    // Prefer stable releases (matching `/releases/latest` semantics), choosing the highest semver.
-    const stable = candidates.filter((c) => !c.isPrerelease);
-    const pool = stable.length > 0 ? stable : candidates;
+    // /releases/latest never promotes a prerelease, even if the feed only lists previews.
+    const pool = candidates.filter((c) => !c.isPrerelease);
+    if (!pool.length) { return null; }
     let best = pool[0];
     for (let i = 1; i < pool.length; i++) {
         if (compareSemver(pool[i].version, best.version) > 0) {
@@ -808,6 +808,23 @@ export async function resolveApprovedRelease(
             continue;
         }
         if (res.statusCode < 200 || res.statusCode >= 300) {
+            // Only retry a rate-limited, pinned stable release. Use the exact tag
+            // we just queried, never URLs from the feed, settings, or caller.
+            if (options.tagOrVersion?.trim() && isGitHubRateLimitResponse(res)) {
+                const tagName = decodeURIComponent(apiUrl.split('/').pop()!);
+                const target = parseSemver(tagName);
+                if (target && !target.prerelease.length) {
+                    const assetName = expectedAppZipAssetName(target.normalized);
+                    const base = `https://github.com/${APPROVED_GITHUB_REPO_SLUG}/releases/download/${encodeURIComponent(tagName)}/`;
+                    return {
+                        ...validateReleaseIdentity({
+                            version: target.normalized, tagName, assetName,
+                            assetUrl: base + assetName, checksumsUrl: base + CHECKSUMS_ASSET_NAME,
+                        }),
+                        releaseNotesSummary: '',
+                    };
+                }
+            }
             throw new Error(`Failed to resolve approved release metadata (HTTP ${res.statusCode})`);
         }
         const payload = JSON.parse(res.body.toString('utf8')) as GitHubReleasePayload;
@@ -842,7 +859,6 @@ async function tryCheckViaReleasesAtom(
     options: CheckForUpdatesOptions,
     currentVersion: string,
     nowMs: number,
-    nextEtag: string | null,
 ): Promise<UpdateCheckResult | null> {
     try {
         const atomUrl = validateReleaseUrl(options.releasesAtomUrl || GITHUB_RELEASES_ATOM_URL);
@@ -880,7 +896,8 @@ async function tryCheckViaReleasesAtom(
             hasUpdate,
             currentVersion,
             latestVersion: parsedAtom.version,
-            etag: nextEtag,
+            // An API validator cannot describe a different Atom representation.
+            etag: null,
             checkedAt: nowMs,
             // Check-only discovery: intentionally omit `releaseInfo` so download/install
             // can never bypass fail-closed `SHA256SUMS.txt` verification.
@@ -934,21 +951,21 @@ export async function checkForUpdates(options: CheckForUpdatesOptions): Promise<
             ca: options.ca,
         });
 
-        const nextEtag = headerFirst(res.headers, 'etag') || etag;
+        const nextEtag = headerFirst(res.headers, 'etag') || null;
 
         if (res.statusCode === 304) {
             return {
                 status: 'not_modified',
                 hasUpdate: false,
                 currentVersion,
-                etag: nextEtag,
+                etag: nextEtag || etag,
                 checkedAt: nowMs,
             };
         }
 
         if (res.statusCode < 200 || res.statusCode >= 300) {
             if (isGitHubRateLimitResponse(res)) {
-                const atomFallback = await tryCheckViaReleasesAtom(options, currentVersion, nowMs, nextEtag);
+                const atomFallback = await tryCheckViaReleasesAtom(options, currentVersion, nowMs);
                 if (atomFallback) {
                     return atomFallback;
                 }

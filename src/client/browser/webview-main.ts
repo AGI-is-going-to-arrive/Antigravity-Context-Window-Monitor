@@ -727,19 +727,34 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         if (lockCb) { lockCb.checked = !!locked; }
     }
 
+    const feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
     function setFeedback(id: string, text: string): void {
+        cancelTrackedTimeout(feedbackTimers.get(id));
+        feedbackTimers.delete(id);
         const el = byId(id);
         if (!el) { return; }
         el.textContent = text || '';
         el.style.opacity = text ? '1' : '0';
     }
 
-    const feedbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
     function flashFeedback(id: string, text: string, delay: number): void {
-        cancelTrackedTimeout(feedbackTimers.get(id));
         setFeedback(id, text);
         if (!delay || delay <= 0) { return; }
         feedbackTimers.set(id, scheduleTimeout(() => { setFeedback(id, ''); }, delay));
+    }
+
+    let updateTimer: ReturnType<typeof setTimeout> | undefined;
+    function syncUpdateButtons(): void {
+        for (const id of ['settingsCheckUpdatesBtn', 'settingsUpgradeNowBtn']) {
+            const btn = byId(id) as HTMLButtonElement | null;
+            if (btn) { btn.disabled = updateTimer !== undefined; }
+        }
+    }
+    function finishUpdate(text: string, delay = 3500): void {
+        cancelTrackedTimeout(updateTimer);
+        updateTimer = undefined;
+        syncUpdateButtons();
+        flashFeedback('updatesFeedback', text, delay);
     }
 
     function flashProfileBillingFeedback(text: string, isError: boolean): void {
@@ -3107,6 +3122,8 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
 
     function purgeRevealedPrivacyData(): void {
         privacyOpSeq++;
+        setFeedback('updatesFeedback', '');
+        byId('updateStatusPill')?.removeAttribute('data-tip-body');
         reviewRequestScope ||= !!requestsTabCtrl?.hasScope() || !!(contextOrigin || sessionOrigin || locatedFrom);
         clearVisits();
         if (metricBridge) { metricPending.clear(); }
@@ -3366,7 +3383,7 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
         if (msg.command === 'updateCheckResult') {
             const label = syncUpdateStatusUi((msg.updateStatus || msg) as UpdateStatusLike);
-            flashFeedback('updatesFeedback', String(msg.error || label || strings.checkFailedText), 3500);
+            finishUpdate(String(msg.error || label || strings.checkFailedText));
         }
         if (msg.command === 'cdpStatusResult') {
             const cdpRecheckEl = byId('cdpRecheckBtn') as HTMLButtonElement | null;
@@ -3382,10 +3399,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             applyCdpLauncherReply(msg, typeof msg.action === 'string' ? msg.action : null, 'onboardingFeedback');
         }
         if (msg.command === 'pluginUpdateResult') {
+            if (msg.updateStatus) { syncUpdateStatusUi(msg.updateStatus as UpdateStatusLike); }
             const applyMsg = msg.ok
                 ? (String(msg.message || '') || strings.upgradeDoneText)
                 : (String(msg.error || msg.message || '') || strings.checkFailedText);
-            flashFeedback('updatesFeedback', applyMsg, 4500);
+            finishUpdate(applyMsg, 4500);
         }
         if (msg.command === 'syncSettingsControls') {
             appearance.sync(msg);
@@ -4724,14 +4742,13 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
         }
 
         // ── Updates & Release Check Actions ──
-        if (target.closest('[data-action="checkForUpdates"]')) {
-            setFeedback('updatesFeedback', strings.checkingUpdatesText);
-            vscode.postMessage({ command: 'checkForUpdates', force: true });
-            return;
-        }
-        if (target.closest('[data-action="applyPluginUpdate"]')) {
-            setFeedback('updatesFeedback', strings.upgradingText);
-            vscode.postMessage({ command: 'applyPluginUpdate' });
+        const check = target.closest('[data-action="checkForUpdates"]');
+        if (check || target.closest('[data-action="applyPluginUpdate"]')) {
+            if (updateTimer !== undefined) { return; }
+            updateTimer = scheduleTimeout(() => finishUpdate(strings.checkFailedText), check ? 30000 : 122000);
+            syncUpdateButtons();
+            setFeedback('updatesFeedback', check ? strings.checkingUpdatesText : strings.upgradingText);
+            vscode.postMessage(check ? { command: 'checkForUpdates', force: true } : { command: 'applyPluginUpdate' });
             return;
         }
 
@@ -5309,8 +5326,11 @@ export function mountWebviewClient(config: WebviewClientBootstrapConfigV118): We
             const visibleEoc = oldEoc?.classList.contains('eoc-visible');
             if (resolved.slotKey === 'settings') {
                 if (fxDraft && focusedId === 'customFxRateInput') { continue; }
+                const notice = byId('updatesFeedback');
                 // Keep the live draft on malformed updates. Never reparse or cache a rejected fragment.
                 if (key !== 'settings' || !patchPaletteSettings(pane, stageTab(tabHtml))) { continue; }
+                if (notice?.textContent) { byId('updatesFeedback')?.replaceWith(notice); }
+                syncUpdateButtons();
             } else {
                 pane.innerHTML = tabHtml;
             }

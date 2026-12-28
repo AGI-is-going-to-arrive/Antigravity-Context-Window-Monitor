@@ -20,6 +20,7 @@ import {
     readInstallationKey,
     repairGeneration,
     retireGenerations,
+    sha256Canonical,
     type Generation,
 } from '../src/core/sharded-json-store';
 import {
@@ -27,6 +28,9 @@ import {
     computeAccountHmacId,
     formatAccountDisplayLabel,
     getLiveAccountEmails,
+    projectV1State,
+    registerLiveAccountEmail,
+    restoreWorkspaceState,
 } from '../src/core/v2-state-projection';
 
 let directory: string;
@@ -200,6 +204,93 @@ describe('Phase 0 immutable generation storage on a disposable filesystem', () =
         }
         expect(() => parseLegacyBytes(Buffer.from([34, 192, 128, 34]))).toThrow('EINVALIDSTATE');
         expect(parseLegacyBytes(Buffer.from('{"nested":[{},[],"\\ud800",1.25]}'))).toEqual({nested: [{}, [], '\ud800', 1.25]});
+    });
+});
+
+describe('incremental v2 persistence', () => {
+    it('streams the same canonical UTF-8 digest across chunk boundaries and nested keys', () => {
+        const sample = {
+            z: [1, true, null, 'hello\n"世界"\\', { b: 2, a: [3, 4] }],
+            a: { nested: { k2: 0, k1: 'v1' }, empty: {}, list: [] },
+            repeated: Array.from({ length: 48 }, (_, i) => ({ i, value: 'x'.repeat(1023) + '𐐷\ud800' })),
+        };
+        expect(sha256Canonical(sample)).toBe(digest(canonical(sample)));
+        const state = projectV1State({ version: 1, global: { fixture: sample }, workspaces: {} }, Buffer.alloc(32, 7));
+        expect(state.control.global).toMatchObject({ v2StorageMeta: { projectionDigest: digest(canonical(state.rollback)) } });
+    });
+
+    it('does not trust externally frozen objects or lose validation depth by nesting an immutable copy', async () => {
+        const { immutableJson, jsonCopy } = await import('../src/core/v2-schemas');
+        const original = { nested: { n: 7 } };
+        const detached = immutableJson(original);
+        original.nested.n = 3;
+        expect(detached).toEqual({ nested: { n: 7 } });
+        expect(Object.isFrozen(detached.nested)).toBe(true);
+        expect(() => jsonCopy(detached, 79)).toThrow();
+        expect(() => jsonCopy(Object.freeze({ nested: { bad: NaN } }))).toThrow();
+        expect(() => jsonCopy(Object.freeze(JSON.parse('{"__proto__":1}')))).toThrow();
+        let reads = 0;
+        const accessor = Object.freeze({ get account() { reads++; return 1; } });
+        expect(() => jsonCopy(accessor)).toThrow();
+        expect(reads).toBe(0);
+    });
+
+    it('invalidates immutable conversation views when owners, installation or shard contents change', async () => {
+        const { parseGMEntry, buildSummaryFromConversations } = await import('../src/gm-tracker');
+        const email = 'live@fixture.invalid';
+        const key = Buffer.alloc(32, 7);
+        const at = '2026-01-01T01:02:03Z';
+        const call = { ...parseGMEntry({ executionId: 'one', stepIndices: [1],
+            chatModel: { model: 'MODEL_PLACEHOLDER_M132', usage: { inputTokens: '31', outputTokens: '7' } } }), accountEmail: email };
+        const summary = buildSummaryFromConversations([{ cascadeId: 'fixture-gm', title: 'private', calls: [call],
+            totalSteps: 1, coveredSteps: 1, coverageRate: 1, checkpointSummaries: [] }], at)!;
+        const state = projectV1State({ version: 1, global: { gmDetailedSummary: summary }, workspaces: {} }, key);
+        const restore = (secret = key) => restoreWorkspaceState(state.control, state.shards, secret, true);
+        const first = () => (restore().global as { gmDetailedSummary: typeof summary }).gmDetailedSummary.conversations[0];
+        clearLiveAccountEmailsForTesting();
+        try {
+            expect(JSON.stringify(restore())).not.toContain(email);
+            registerLiveAccountEmail(email);
+            const live = first();
+            expect(live.calls[0].accountEmail).toBe(email);
+            expect(first()).toBe(live);
+            expect(Object.isFrozen(live.calls[0])).toBe(true);
+            expect(JSON.stringify(projectV1State(restore(), key))).not.toContain(email);
+            expect(JSON.stringify(restore(Buffer.alloc(32, 9)))).not.toContain(email);
+            clearLiveAccountEmailsForTesting();
+            expect(JSON.stringify(restore())).not.toContain(email);
+            const shard = state.shards['telemetry-v2/conversations/fixture-gm.json'] as { variants: { calls: number[] }[] };
+            shard.variants[0].calls[0] = 999;
+            expect(() => restore()).toThrow();
+        } finally { clearLiveAccountEmailsForTesting(); }
+    });
+
+    it('revalidates a damaged historical receipt even when a later verified head is unchanged', async () => {
+        const first = await checkpoint(null, 1);
+        const second = await checkpoint(first, 2);
+        for (const stream of ['receipts-a', 'receipts-b']) {
+            fs.writeFileSync(path.join(root, stream, '1.json'), 'damaged');
+        }
+        await expect(checkpoint(second, 3)).rejects.toThrow('ESTORAGEUNAVAILABLE');
+        await expect(retireGenerations(root, second, fence)).rejects.toThrow('ESTORAGEUNAVAILABLE');
+        expect(fs.existsSync(path.join(root, 'receipts-a', '3.json'))).toBe(false);
+    });
+
+    it('keeps peer settings and workspace changes across repeated commits', async () => {
+        const { DurableState } = await import('../src/durable-state');
+        const writer = new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 });
+        expect((await writer.updateGlobalWithReceipt('languagePreference', 'en')).committed).toBe(true);
+        const wsBucket = writer.bindWorkspace(['file:///repo/review-mutability'], { windowId: 'win-1', workspaceGeneration: 1 });
+        expect((await wsBucket.updateWithReceipt('lastKnownModel', 'MODEL_A')).committed).toBe(true);
+        const peer = new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 });
+        expect((await peer.updateGlobalWithReceipt('languagePreference', 'zh')).committed).toBe(true);
+        peer.dispose();
+        expect(writer.reloadIfChanged()).toBe(true);
+        expect((await wsBucket.updateWithReceipt('lastKnownModel', 'MODEL_B')).committed).toBe(true);
+        writer.dispose();
+        const head = loadGeneration(root);
+        expect(head?.receipt.generation).toBe(4);
+        expect(head?.manifest.control.global).toMatchObject({ languagePreference: 'zh' });
     });
 });
 

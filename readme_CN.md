@@ -1,6 +1,6 @@
 # Antigravity 上下文窗口监控
 
-[English](README.md) · [安装与升级](#安装与升级) · [2.0.7 版本说明](docs/releases/2.0.7.md#中文) · [变更日志](CHANGELOG.md#207-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
+[English](README.md) · [安装与升级](#安装与升级) · [2.0.8 版本说明](docs/releases/2.0.8.md#中文) · [变更日志](CHANGELOG.md#208-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
 
 查看当前会话还剩多少空间，找出用量突增时的请求，核对配额何时重置。这个社区插件面向 macOS、Windows 和 Linux（含 Ubuntu）上的 Antigravity App 与 IDE，也为 `agy` 提供可选状态行。
 
@@ -33,7 +33,7 @@
 
 ### App
 
-- **App 2.0.7**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.7` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.7` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
+- **App 2.0.8**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.8` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.8` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
 - **使用本地源码**　按[本地构建步骤](AGENTS.md#local)安装。未指定版本的 `--upgrade` 会选取已发布版本，可能与本地代码不同。
 - **请智能体安装**　可直接发送“请阅读 `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` 中的 `AGENTS.md`，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。”
 
@@ -41,15 +41,15 @@
 
 ### IDE
 
-安装 2.0.7 时，请从同版 GitHub Release 获取 VSIX，并按指引[校验后安装](AGENTS.md#ide)。若从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，请先核对商店版本。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
+安装 2.0.8 时，请从同版 GitHub Release 获取 VSIX，并按指引[校验后安装](AGENTS.md#ide)。若从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，请先核对商店版本。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
 
 App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs/zh/cdp-overlays.md)需要本机调试端口，默认关闭。
 
-## 2.0.7 有哪些变化
+## 2.0.8 有哪些变化
 
-- **减少重复写盘。** 仅配额变化时，App 和 IDE 能在更多情况下复用未变的工作区快照。首次保存可能在 `telemetry-v2/` 下生成更多文件，[请一并备份](docs/zh/architecture.md#backup)。
-- **每周配额。** 两端将每周历史与其他配额更新合并保存。设置仍按原来的短延迟保存。
-- **App 状态。** Sidecar 启动时立即写入实例记录，随后每分钟更新一次。仍可随时用 `--status` 检查运行状态。
+- **App 检查更新。** 保存历史期间也能返回检查结果。请求超时或服务端返回无法解析的内容时，面板会提示失败，方便重试。
+- **App 升级。** 重新核对版本时，避免因缓存响应缺少版本号而误报已是最新版。
+- **大量历史记录。** App 和 IDE 保存时分批核验历史，批次之间可响应面板请求。两端仍核验完整的提交回执链，并可复用已核验且未变的会话数据。
 
 ## 使用面板
 
@@ -66,6 +66,7 @@ App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs
 | 情况 | 核对步骤 |
 | --- | --- |
 | 升级后找不到 App 面板 | 对照安装与运行中的 `buildId`。即使 `reloadRequired` 为假，也要核对 `processActive` 和 `healthResponsive`。按[重载步骤](AGENTS.md#中文)复查。 |
+| App 升级超时 | 面板停止等待后，安装仍有可能完成。重试前请先运行 `node scripts/install-app-plugin.mjs --status --json` 核对状态。如文件校验失败，请停止安装，核对发布版本和对应的校验清单。 |
 | App 提示已安装该版本 | 更新器会保留磁盘上的同版或更高版本。将插件关闭再开启，然后在 **ⓘ 关于**核对版本。 |
 | IDE 快捷键无响应 | 将焦点移出终端，在命令面板运行**显示上下文窗口详情**。 |
 | 列表为空或缺少费用 | 清除筛选，刷新并核对历史状态。缺少调用时间或当时单价会[影响汇总](docs/zh/telemetry-and-pricing.md)。 |
@@ -78,6 +79,8 @@ App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs
 [早期截图](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/zh) · [1.18.1 演示视频](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-zh.mp4) · [视频致谢](docs/video-credits.md#中文)
 
 ## 致谢
+
+感谢 [@DepravityDemo](https://github.com/DepravityDemo) 定位 App 更新失败的原因并改进打包方式（[#109](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/109)），以及测量并改进大量历史记录保存时的卡顿（[#110](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/110)）。
 
 感谢 [@zgat](https://github.com/zgat) 测量重复写盘的开销，并在 [#108](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/108) 中提交改进方案和回归测试。
 

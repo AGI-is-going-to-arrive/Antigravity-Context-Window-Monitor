@@ -8,6 +8,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 
 export type Fence = () => Promise<void>;
 export type JsonMap = Record<string, unknown>;
@@ -169,6 +170,30 @@ export function canonical(value: unknown): string {
     return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
 }
 
+/** Same bytes as canonical() for validated JSON. Flush on complete JSON
+ * tokens so a surrogate pair is never split between UTF-8 writes. */
+export function sha256Canonical(value: unknown): string {
+    const hash = crypto.createHash('sha256');
+    let chunk = '';
+    const emit = (s: string) => { chunk += s; if (chunk.length >= 32_768) { hash.update(chunk); chunk = ''; } };
+    const walk = (v: unknown): void => {
+        if (Array.isArray(v)) {
+            emit('[');
+            v.forEach((x, i) => { if (i) { emit(','); } walk(x); });
+            emit(']');
+        } else if (!object(v)) {
+            emit(JSON.stringify(v) ?? 'undefined');
+        } else {
+            emit('{');
+            Object.keys(v).sort().forEach((k, i) => { if (i) { emit(','); } emit(JSON.stringify(k) + ':'); walk(v[k]); });
+            emit('}');
+        }
+    };
+    walk(value);
+    if (chunk) { hash.update(chunk); }
+    return hash.digest('hex');
+}
+
 export function utf16CodeUnitBytes(rawId: string): Buffer { return Buffer.from(rawId, 'utf16le'); }
 export function encodeShardId(rawId: string): string {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(rawId)
@@ -177,7 +202,7 @@ export function encodeShardId(rawId: string): string {
 
 // ─── Tagged-Presence Per-Setting 3-Way Overlay (§2.1 Rule 3) ─────────────────
 
-const settingGroups = ['appSettings', 'customModelPricing', 'languagePreference'] as const;
+export const settingGroups = ['appSettings', 'customModelPricing', 'languagePreference'] as const;
 const owns = (map: JsonMap, key: string): boolean => Object.hasOwn(map, key) && map[key] !== undefined;
 export const canonicalSettingSlotDigest = (map: JsonMap, key: string): string =>
     owns(map, key) ? `PRESENT:${digest(canonical(map[key]))}` : 'ABSENT';
@@ -461,7 +486,21 @@ function parseReceipt(raw: string | undefined, generation: number): Receipt | un
     return record;
 }
 
-function readHistory(root: string, repairs?: Receipt[]): Receipt[] {
+// Single verifier for synchronous reads and cooperative locked writes. Never
+// reuse a prior scan across a disk integrity boundary, even with the same head.
+export function scanSync<T>(scan: Generator<void, T>): T {
+    let step = scan.next();
+    while (!step.done) { step = scan.next(); }
+    return step.value;
+}
+
+export async function scanAsync<T>(scan: Generator<void, T>): Promise<T> {
+    let step = scan.next();
+    while (!step.done) { await yieldTurn(); step = scan.next(); }
+    return step.value;
+}
+
+function* readHistory(root: string, repairs?: Receipt[]): Generator<void, Receipt[]> {
     const directories = streamNames.map(stream => path.join(root, stream));
     let highest = 0;
     for (const directory of directories) {
@@ -492,6 +531,7 @@ function readHistory(root: string, repairs?: Receipt[]): Receipt[] {
         if (!record || record.predecessor !== (history.at(-1)?.checksum ?? '')) { throw storageError(); }
         if (repairs && (a !== b || a !== JSON.stringify(record))) { repairs.push(record); }
         history.push(record);
+        if (generation % 64 === 0) { yield; }
     }
     return history;
 }
@@ -514,7 +554,7 @@ export function loadLegacyMergeBaseGeneration(
     generation: number,
     cached?: Generation | null,
 ): { manifest: Manifest | null; shards: JsonMap | null } {
-    const record = readHistory(root)[generation - 1];
+    const record = scanSync(readHistory(root))[generation - 1];
     if (!record || record.generation !== generation) { throw storageError('ELEGACYCONFLICT'); }
     const bytes = readOptional(path.join(root, rootName(generation)));
     if (!bytes) {
@@ -523,7 +563,7 @@ export function loadLegacyMergeBaseGeneration(
     }
     const manifest = manifestFrom(bytes.toString('utf8'), record);
     try {
-        return { manifest, shards: readAllShards(root, manifest, cached) };
+        return { manifest, shards: scanSync(readAllShards(root, manifest, cached)) };
     } catch (err) {
         if (isCollectedGeneration(root, generation)) { return { manifest, shards: null }; }
         throw err;
@@ -552,9 +592,11 @@ function decodeShard(key: string, bytes: string, manifest: Manifest): unknown {
     return frame.value;
 }
 
-function readAllShards(root: string, manifest: Manifest, cached?: Generation | null): JsonMap {
+function* readAllShards(root: string, manifest: Manifest, cached?: Generation | null): Generator<void, JsonMap> {
+    let count = 0;
     const shards: JsonMap = Object.create(null);
     for (const [key, filename] of Object.entries(manifest.shardPaths)) {
+        if (++count % 32 === 0) { yield; }
         const fullPath = path.join(root, filename);
         const raw = readOptional(fullPath);
         if (!raw) { throw storageError(); }
@@ -611,7 +653,11 @@ function readVerifiedManifestRoot(root: string, record: Receipt): { manifest: Ma
 }
 
 export function loadGeneration(root: string, minimum = 0, cached?: Generation | null): Generation | null {
-    const record = readHistory(root).at(-1);
+    return scanSync(scanGeneration(root, minimum, cached));
+}
+
+export function* scanGeneration(root: string, minimum = 0, cached?: Generation | null): Generator<void, Generation | null> {
+    const record = (yield* readHistory(root)).at(-1);
     if ((record?.generation ?? 0) < minimum) { throw storageError(); }
     if (!record) {
         if (readOptional(path.join(root, 'manifest.prev.json')) || readOptional(path.join(root, 'v1-rollback.json.gz'))) {
@@ -620,7 +666,7 @@ export function loadGeneration(root: string, minimum = 0, cached?: Generation | 
         return null;
     }
     const { manifest, primaryOK, imageOK } = readVerifiedManifestRoot(root, record);
-    const shards = readAllShards(root, manifest, cached);
+    const shards = yield* readAllShards(root, manifest, cached);
     return { manifest, shards, receipt: record, primaryOK, imageOK };
 }
 
@@ -641,27 +687,31 @@ async function publishReceipts(root: string, record: Receipt, fence: Fence): Pro
     }
 }
 
-export async function repairGeneration(root: string, generation: Generation, fence: Fence): Promise<void> {
+async function verifyAndRepair(root: string, generation: Generation, fence: Fence): Promise<Receipt[]> {
     const { manifest, receipt: record } = generation;
-    const manifestBytes = JSON.stringify(manifest);
-    const immutable = path.join(root, rootName(record.generation));
+    const repairs: Receipt[] = [];
+    await scanAsync(readAllShards(root, manifest, generation));
+    const history = await scanAsync(readHistory(root, repairs));
+    if (history.at(-1)?.checksum !== record.checksum) { throw storageError('ELOCKLOST'); }
+
+    // Under the writer fence, a clean verification also serves as the
+    // pre-commit scan. Recheck the chain if repair published any bytes.
     let rootTouched = false;
-    if (digest(readOptional(immutable) ?? '') !== record.primary) {
-        await publish(immutable, [manifestBytes], fence, { syncParentDir: false });
-        rootTouched = true;
-    }
-    const current = path.join(root, 'manifest.json');
-    if (digest(readOptional(current) ?? '') !== record.primary) {
-        if (readHistory(root).at(-1)?.checksum !== record.checksum) { throw storageError('ELOCKLOST'); }
-        await publish(current, [manifestBytes], fence, { syncParentDir: false });
+    for (const name of [rootName(record.generation), 'manifest.json']) {
+        const file = path.join(root, name);
+        if (digest(readOptional(file) ?? '') === record.primary) { continue; }
+        const bytes = JSON.stringify(manifest);
+        if (digest(bytes) !== record.primary) { throw storageError(); }
+        await publish(file, [bytes], fence, { syncParentDir: false });
         rootTouched = true;
     }
     if (rootTouched) { syncDirectory(root); }
-    readAllShards(root, manifest, generation);
-    // Validate the entire chain before publishing any repair.
-    const repairs: Receipt[] = [];
-    readHistory(root, repairs);
     for (const entry of repairs) { await publishReceipts(root, entry, fence); }
+    return rootTouched || repairs.length ? scanAsync(readHistory(root)) : history;
+}
+
+export async function repairGeneration(root: string, generation: Generation, fence: Fence): Promise<void> {
+    await verifyAndRepair(root, generation, fence);
 }
 
 export async function commitGeneration(
@@ -679,10 +729,11 @@ export async function commitGeneration(
     onPrepared?: (checksum: string) => void,
 ): Promise<Generation> {
     const generation = (previous?.receipt.generation ?? 0) + 1;
-    const history = readHistory(root);
+    const history = previous ? await verifyAndRepair(root, previous, fence) : await scanAsync(readHistory(root));
     if (history.at(-1)?.checksum !== previous?.receipt.checksum) { throw storageError('ELOCKLOST'); }
+    const roots = new Set(fs.readdirSync(root));
     const retainedManifestRoots = history
-        .filter(entry => fs.existsSync(path.join(root, rootName(entry.generation))))
+        .filter(entry => roots.has(rootName(entry.generation)))
         .map(entry => entry.generation);
 
     const manifest: Manifest = {
@@ -754,7 +805,7 @@ export async function commitGeneration(
     for (const dir of touchedDirs) { syncDirectory(dir); }
 
     const record = receipt(generation, previous?.receipt.checksum ?? '', digest(manifestBytes), shardMapDigest(manifest.shardDigests));
-    const stagedShards = readAllShards(root, manifest, previous);
+    const stagedShards = await scanAsync(readAllShards(root, manifest, previous));
     validate(manifest.control, stagedShards);
 
     if (previous) {
@@ -771,7 +822,7 @@ export async function commitGeneration(
 }
 
 export async function retireGenerations(root: string, current: Generation, fence: Fence, now = Date.now()): Promise<void> {
-    const history = readHistory(root);
+    const history = await scanAsync(readHistory(root));
     if (history.at(-1)?.checksum !== current.receipt.checksum) { throw storageError(); }
     const currentBytes = JSON.stringify(current.receipt);
     if (streamNames.some(name => readOptional(path.join(root, name, `${current.receipt.generation}.json`))?.toString('utf8') !== currentBytes)) {
@@ -790,9 +841,10 @@ export async function retireGenerations(root: string, current: Generation, fence
     const expired: Array<{ record: Receipt; manifest: Manifest }> = [];
     let timesChanged = false;
 
+    const roots = new Set(fs.readdirSync(root));
     for (const record of history) {
         const gen = record.generation;
-        const data = readOptional(path.join(root, rootName(gen)));
+        const data = roots.has(rootName(gen)) ? readOptional(path.join(root, rootName(gen))) : null;
         if (!data) {
             if (!retired.has(gen)) { return; }
             if (Object.hasOwn(times, gen)) { delete times[gen]; timesChanged = true; }

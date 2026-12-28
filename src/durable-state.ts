@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { isValidDecodeSpeedSample } from './core/speed-sample';
 import { defaultPaletteProfile, mutatePalette, parsePaletteProfile, type PaletteProfile } from './core/palette-profile';
 import { DEFAULT_TOP_BAR_QUOTA_SETTINGS, topBarQuotaSettings, type TopBarQuotaSettings } from './core/topbar-quota-settings';
@@ -15,7 +16,9 @@ import {
     digest,
     encodeShardId,
     installationKey,
-    loadGeneration,
+    scanAsync,
+    scanGeneration,
+    scanSync,
     loadLegacyMergeBaseGeneration,
     mergeLegacyDelta,
     mergePendingSettings,
@@ -29,6 +32,7 @@ import {
     readOptional,
     repairGeneration,
     retireGenerations,
+    settingGroups,
     settingTouches,
     storageError,
     syncDirectory,
@@ -53,6 +57,7 @@ import {
     restoreWorkspaceState,
     transformDailyLedgerAccounts,
     verifyLegacyActivityState,
+    wire,
     type CanonicalTelemetryTotals,
 } from './core/v2-state-projection';
 import { buildSummaryFromConversations } from './gm/summary';
@@ -550,16 +555,19 @@ function mirrorable(key: string, value: unknown): boolean {
     return MEMENTO_FALLBACK_ALLOWLIST.has(key) && ['string', 'boolean', 'number'].includes(typeof value)
         && Buffer.byteLength(JSON.stringify(value)) <= MEMENTO_MAX_VALUE_BYTES;
 }
-function frozenCopy<T>(value: T): T {
+function freezeDetached<T>(value: T): T {
     function freeze(input: unknown): void {
         if (input && typeof input === 'object' && !Object.isFrozen(input)) {
             Object.freeze(input);
             for (const child of Object.values(input)) { freeze(child); }
         }
     }
-    const copy = structuredClone(value);
-    freeze(copy);
-    return copy;
+    freeze(value);
+    return value;
+}
+
+function frozenCopy<T>(value: T): T {
+    return freezeDetached(structuredClone(value));
 }
 
 function validWrite(value: unknown, depth = 0): void {
@@ -3521,7 +3529,7 @@ function prepareAppSettingsFieldPatch(
     return { fieldUpdates, touchedKeys: [...touchedSet].filter(k => hasOwn(fieldUpdates, k)) };
 }
 
-function inspectDiskState(
+function* inspectDiskState(
     filePath: string,
     root: string,
     invalidControl: boolean,
@@ -3529,7 +3537,8 @@ function inspectDiskState(
     cachedGeneration: Generation | null,
     onGeneration: (gen: Generation) => void,
     bytes = readOptional(filePath),
-): DiskView {
+    reuse = false,
+): Generator<void, DiskView> {
     if (bytes === null && invalidControl) { throw storageError('EINVALIDSTATE'); }
     const disk: DurableStateFile = bytes ? readLegacyEnvelope(bytes) : { version: 1, global: {}, workspaces: {} };
     const meta = disk.global.v2StorageMeta;
@@ -3538,7 +3547,7 @@ function inspectDiskState(
     let overlay: Overlay | null = null;
     let damagedOverlay = false;
     try { overlay = unpackOverlay(readOptional(path.join(root, 'v2-settings-overlay.json'))); } catch { damagedOverlay = true; }
-    const generation = loadGeneration(root, Math.max(minGeneration, overlay?.generation ?? 0, floor ? 1 : 0), cachedGeneration);
+    const generation = yield* scanGeneration(root, Math.max(minGeneration, overlay?.generation ?? 0, floor ? 1 : 0), cachedGeneration);
     let maybeKey: Buffer | undefined;
     if (generation || disk.global.activityTrackerState != null) {
         try { maybeKey = readInstallationKey(root); } catch { maybeKey = undefined; }
@@ -3565,11 +3574,12 @@ function inspectDiskState(
     const curGen = generation.receipt.generation;
     const currentOverlay = generation.manifest.overlay;
     if (overlay?.generation === curGen && canonical(overlay) !== canonical(currentOverlay)) { throw storageError(); }
-    const restored = rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, maybeKey));
     const diskDigest = digest(bytes ?? '');
     const published = readOptional(path.join(root, 'control-published.json'))?.toString('utf8') === JSON.stringify(generation.receipt.checksum);
     if (!bytes && generation.manifest.sourceDigest !== digest('')) { throw storageError('EMISSINGCONTROL'); }
-    if (!bytes || (!published && diskDigest === generation.manifest.sourceDigest) || diskDigest === currentOverlay.lastObservedEnvelopeSha256) {
+    const syncedControl = !bytes || (!published && diskDigest === generation.manifest.sourceDigest) || diskDigest === currentOverlay.lastObservedEnvelopeSha256;
+    const restored = rawEnvelope(restoreWorkspaceState(generation.manifest.control, generation.shards, maybeKey, reuse && syncedControl));
+    if (syncedControl) {
         const historyReceipt = !activityRejected && published && floor === curGen && !damagedOverlay && generation.primaryOK && generation.imageOK
             && maybeKey && digest(maybeKey) === generation.manifest.installationKeyDigest ? generation.receipt.checksum : undefined;
         const synced = Boolean(published && !damagedOverlay && generation.primaryOK && generation.imageOK);
@@ -3651,6 +3661,18 @@ function mergeWorkspacePrune(global: JsonMap, base: JsonMap, local: JsonMap): vo
     else { delete global.v2StorageMeta.prunedWorkspaceTombstones; }
 }
 
+// The three-way merge reads only the frozen write set, plus settings
+// needed for coexistence. Keep unrelated conversations out of this clone.
+function snapshotEnvelopeForCommit(source: DurableStateFile, maps: DirtyMapsView): DurableStateFile {
+    const keys = new Set<string>([...settingGroups, ...maps.dg.keys(), ...maps.sg.keys()]);
+    if (maps.db.size || keys.has('__workspacePrune__')) { keys.add('v2StorageMeta'); }
+    const global = Object.fromEntries(Object.entries(source.global).filter(([k]) => keys.has(k)));
+    const workspaces = Object.fromEntries(Object.entries(source.workspaces).map(([id, bucket]) => [
+        id, Object.fromEntries(Object.entries(bucket).filter(([k]) => maps.dw.get(id)?.has(k) || maps.sw.get(id)?.has(k))),
+    ]));
+    return deepClone({ version: 1, global, workspaces });
+}
+
 function mergeStateWithDisk(
     diskData: DurableStateFile,
     localSnapshot: DurableStateFile,
@@ -3658,7 +3680,9 @@ function mergeStateWithDisk(
     targetVersion: number,
     maps: DirtyMapsView,
 ): DurableStateFile {
-    const merged: DurableStateFile = deepClone(diskData);
+    // Detach every mutable container. Only internally validated immutable
+    // conversation records can be shared with this private merge candidate.
+    const merged = rawEnvelope(wire(diskData));
     if (maps.dg.has('__workspacePrune__')) {
         mergeWorkspacePrune(merged.global, baseData.global, localSnapshot.global);
     }
@@ -3823,8 +3847,10 @@ function reconcileInMemoryAfterMerge(
                 const existing = unseenExt.get(k);
                 unseenExt.set(k, { base: existing ? existing.base : deepClone(prevBaseGlobal[k]), disk: deepClone(v) });
             }
-            if (!hasOwn(data.global, k) || !deepEqual(data.global[k], v)) { extChanged = true; }
-            data.global[k] = deepClone(v);
+            if (!hasOwn(data.global, k) || !deepEqual(data.global[k], v)) {
+                extChanged = true;
+                data.global[k] = deepClone(v);
+            }
         }
     }
     for (const [wsKey, wsObj] of Object.entries(merged.workspaces)) {
@@ -3833,8 +3859,10 @@ function reconcileInMemoryAfterMerge(
         for (const [k, v] of Object.entries(wsObj)) {
             const dirtyVer = dirtyWs?.get(k);
             if (dirtyVer === undefined || dirtyVer <= targetVersion) {
-                if (!hasOwn(data.workspaces[wsKey], k) || !deepEqual(data.workspaces[wsKey][k], v)) { extChanged = true; }
-                data.workspaces[wsKey][k] = deepClone(v);
+                if (!hasOwn(data.workspaces[wsKey], k) || !deepEqual(data.workspaces[wsKey][k], v)) {
+                    extChanged = true;
+                    data.workspaces[wsKey][k] = deepClone(v);
+                }
             }
         }
     }
@@ -3890,7 +3918,7 @@ function readCoreForHost(s: DurableCore, before = publicationStamp(s.fp, s.rt)):
     let data: DurableStateFile;
     s.historyReceipt = undefined;
     try {
-        const view = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; });
+        const view = scanSync(inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; }));
         data = view.data;
         s.historyReceipt = view.historyReceipt;
         s.sy = view.synced;
@@ -4087,10 +4115,10 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
     const fx = transaction && 'expectedCurrency' in transaction ? transaction : undefined;
     const priorReceipt = transaction && getCoreCommitStatus(s);
     const targetVersion = s.pv;
-    const localSnapshot = deepClone(s.dt);
     // Freeze the revision map with its values before awaiting any locks. A
     // later update to the same field must not erase this commit's write set.
-    const dirty = structuredClone(resume ? s.m : withDeferredDirty(s.m, s.df, localSnapshot.global, targetVersion));
+    const dirty = structuredClone(resume ? s.m : withDeferredDirty(s.m, s.df, s.dt.global, targetVersion));
+    const localSnapshot = snapshotEnvelopeForCommit(s.dt, dirty);
     const snapshotBaseData = s.bd;
     const unseenActivity = s.ue.get('activityTrackerState');
     const imports = new Map(s.li);
@@ -4117,7 +4145,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             const initialStamp = await controlStamp(s.fp);
             const expectedBytes = initialStamp === '-' ? null : await fs.promises.readFile(s.fp);
             if (await controlStamp(s.fp) !== initialStamp) { throw storageError('ELOCKLOST'); }
-            const view = inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; }, expectedBytes);
+            const view = await scanAsync(inspectDiskState(s.fp, s.rt, s.ic, s.gn, s.cg, gen => { s.cg = gen; s.gn = gen.receipt.generation; }, expectedBytes, true));
             if (view.activityRejected) {
                 s.activityRejected = true;
                 if (!view.generation || resume || palette || dirty.dg.has('activityTrackerState')
@@ -4238,7 +4266,9 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
                     cleanupStatus: 'deferred_coexistence', sizeGateStatus: 'deferred_coexistence',
                 };
             }
+            await yieldTurn();
             const projection = migrationProjection(merged, key);
+            await yieldTurn();
             for (const lock of prepareShardLocks(projection.shards, view.generation)) {
                 locks.push(await acquireFencedLockFile(path.join(s.rt, lock), s.lo));
             }
@@ -4246,15 +4276,14 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             await sourceFence();
             const lockedBytes = readOptional(s.fp);
             if (expectedBytes ? !lockedBytes?.equals(expectedBytes) : lockedBytes !== null) { throw storageError('ELOCKLOST'); }
-            if (resume && loadGeneration(s.rt, nextGen, view.generation)?.receipt.checksum !== resume) { throw storageError('ELOCKLOST'); }
-            if (view.generation) { await repairGeneration(s.rt, view.generation, sourceFence); }
+            if (resume && (await scanAsync(scanGeneration(s.rt, nextGen, view.generation)))?.receipt.checksum !== resume) { throw storageError('ELOCKLOST'); }
             const control = rawEnvelope(projection.control);
-            verifyRollbackEnvelope(projection.rollback);
+            rawEnvelope(projection.rollback);
             const totals = projection.totals as unknown as JsonMap;
             if (Object.keys(swept).length) {
                 control.global.v2StorageMeta = { ...(object(control.global.v2StorageMeta) ? control.global.v2StorageMeta : {}), sweptMementoScopes: swept };
             }
-            const restored = rawEnvelope(restoreWorkspaceState(projection.control, projection.shards, key));
+            const restored = rawEnvelope(restoreWorkspaceState(projection.control, projection.shards, key, true));
             if (palette && !deepEqual(restored.global.appSettings?.paletteProfile, palette.candidate)) { throw storageError('EV1PARITY'); }
             const slimBytes = JSON.stringify(envelopeWithFence(projection.control, nextGen));
             if (!parseStateFile(slimBytes) || Buffer.byteLength(slimBytes) > 1_500_000) { throw storageError('ECONTROLBUDGET'); }
@@ -4262,12 +4291,14 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             // Keep rejected legacy bytes in place even beyond the normal
             // coexistence window. Only the verified v2 activity may persist.
             const live = view.activityRejected || view.legacyUntil > now;
-            const noOp = view.generation && deepEqual(restored, view.data)
+            const noOp = view.generation
                 && canonical(view.generation.manifest.control) === canonical(projection.control)
-                && canonical(view.generation.shards) === canonical(projection.shards)
+                && deepEqual(view.generation.shards, projection.shards)
+                && deepEqual(restored, view.data)
                 && view.overlay?.legacyWriterActiveUntilMs === (live ? view.legacyUntil : 0)
                 && (!view.bytes || digest(view.bytes) === view.overlay.lastObservedEnvelopeSha256 || digest(view.bytes) === view.generation.manifest.sourceDigest);
             if (resume && !noOp) { throw storageError('ELOCKLOST'); }
+            if (noOp && view.generation) { await repairGeneration(s.rt, view.generation, sourceFence); }
             const sourceDigest = digest(expectedBytes ?? '');
             const sourceMeta = view.disk.global.v2StorageMeta;
             const diskFence = object(sourceMeta) ? Number(sourceMeta.lastWriterFence) : 0;
@@ -4283,7 +4314,7 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             for (const [slot, time] of touches) { overlay.fieldUpdatedAtMs[slot] = time; }
             const stagedRollback = path.join(s.rt, 'rollback.pending.gz');
             const validate = (currentControl: JsonMap, shards: JsonMap): void => {
-                if (!deepEqual(restoreWorkspaceState(currentControl, shards, key), restored)) { throw storageError('EV1PARITY'); }
+                if (!deepEqual(restoreWorkspaceState(currentControl, shards, key, true), restored)) { throw storageError('EV1PARITY'); }
             };
             const backup = originalRollback ? gzipSync(JSON.stringify(originalRollback)) : undefined;
             let rollbackBytes = readOptional(rollbackFile);
@@ -4335,14 +4366,14 @@ async function flushCore(s: DurableCore, transaction?: PaletteCommit | FxCommit,
             const observed = readOptional(s.fp);
             if (live ? !expectedBytes?.equals(observed ?? Buffer.alloc(0)) : observed?.toString('utf8') !== finalBytes) { throw storageError('ELOCKLOST'); }
             if (palette || resume) {
-                const checked = inspectDiskState(s.fp, s.rt, false, s.gn, generation, () => {}, observed);
+                const checked = await scanAsync(inspectDiskState(s.fp, s.rt, false, s.gn, generation, () => {}, observed, true));
                 if (checked.historyReceipt !== generation.receipt.checksum) { throw storageError('ELOCKLOST'); }
             }
             await fence();
             if (publicationStamp(s.fp, s.rt) !== stamp) { throw storageError('ELOCKLOST'); }
             const prevBaseGlobal = s.bd.global;
-            s.bd = frozenCopy(restored);
-            s.ls = JSON.stringify(restored);
+            s.bd = freezeDetached(restored);
+            s.ls = '';
             if (dirty.dg.has('activityTrackerState')) {
                 s.ue.delete('activityTrackerState');
                 if (localActivity !== undefined) { rememberUnseenActivity(s, localActivity, s.bd.global.activityTrackerState); }
@@ -4456,7 +4487,6 @@ export class DurableState {
         };
         s.dt = readCoreForHost(s);
         s.bd = frozenCopy(s.dt);
-        s.ls = JSON.stringify(s.dt);
         this._s = s;
     }
 
@@ -4490,7 +4520,7 @@ export class DurableState {
             if (baseline !== previous) {
                 const global = Object.freeze({ ...state.bd.global, dailyLedgerState: frozenCopy(baseline) });
                 state.bd = Object.freeze({ ...state.bd, global });
-                state.ls = JSON.stringify(state.bd);
+                state.ls = '';
             }
             if (local !== current) { state.dt.global.dailyLedgerState = local; }
             return ownerId;
@@ -4861,7 +4891,8 @@ export class DurableState {
         if (stamp === s.rs) { return hadBufferedExternal; }
         const previouslyRejected = s.activityRejected;
         const diskData = readCoreForHost(s, stamp);
-        const serialized = JSON.stringify(diskData);
+        const serialized = digest(JSON.stringify(diskData));
+        if (!s.ls) { s.ls = digest(JSON.stringify(s.bd)); }
         if (serialized === s.ls) { return hadBufferedExternal || previouslyRejected !== s.activityRejected; }
         const prevBaseGlobal = s.bd.global;
         const merged = mergeStateWithDisk(diskData, s.dt, s.bd, s.pv, withDeferredDirty(s.m, s.df, s.dt.global, s.pv));
