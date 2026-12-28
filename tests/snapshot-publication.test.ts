@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createSidecarHandler, createFallbackSidecarProvider, computeSnapshotHash, computeSnapshotValidatorEtag, type SnapshotValidatorContext } from '../src/app/sidecar-server';
-import { isPublishedSnapshot, publishSnapshot, snapshotContentHash, withPollCount } from '../src/app/snapshot-publication';
+import { isPublishedSnapshot, publishSnapshot, snapshotContentHash, withCanonicalTabs, withPollCount } from '../src/app/snapshot-publication';
 import { inPanelScope, projectionWindowId, snapshotDimensions } from '../src/app/sidecar-types';
 import { createSidecarRuntimeProvider } from '../src/app/sidecar-runtime';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -233,6 +233,34 @@ describe('Provider response isolation', () => {
             expect(post.status).toBe(403);
             expect(post.body.snapshot).toBeUndefined();
         }
+    });
+
+    it('reuses the canonical action snapshot and its digest on subsequent polls, including pollCount ticks', async () => {
+        let snapshot = publishSnapshot({ language: 'en', tabs: { requests: 'rows', gm: 'rows' }, meta: { pollCount: 1 } });
+        const handler = createSidecarHandler({
+            ...createFallbackSidecarProvider({ version: 'test' }),
+            getSnapshot: () => snapshot,
+            handleAction: () => ({ ok: true, snapshot }),
+        }, { isSidecarEnv: true });
+        const legacy = await handler.handleSnapshotQuery(query, undefined, request);
+        const canonical = { ...query, canonicalTabs: '1' };
+        const post = await handler.handleActionPayload({ command: 'switchTab', tab: 'requests', ...canonical }, request);
+        expect(post.body.snapshot?.tabs).toEqual({ requests: 'rows' });
+        expect(post.body.hash).not.toBe(legacy.body?.hash);
+        expect((await handler.handleSnapshotQuery(canonical, post.body.hash, request)).status).toBe(304);
+
+        snapshot = withPollCount(snapshot, 2);
+        // Before the next GET, the POST digest must still be available on the new tick.
+        const compute = vi.fn(computeSnapshotHash);
+        const digest = snapshotContentHash(withCanonicalTabs(snapshot), compute);
+        expect(compute).not.toHaveBeenCalled();
+        const tick = await handler.handleSnapshotQuery(canonical, legacy.headers.ETag, request);
+        if (!tick.body || tick.body.unchanged) { throw Error('Missing canonical snapshot'); }
+        expect(tick.body.snapshot.meta?.pollCount).toBe(2);
+        expect(tick.body.snapshot.tabs).toBe(post.body.snapshot?.tabs);
+        expect(tick.body.hash).toBe(post.body.hash);
+        expect(digest).toBe(computeSnapshotHash(tick.body.snapshot));
+        expect((await handler.handleSnapshotQuery(query, legacy.headers.ETag, request)).status).toBe(304);
     });
 
     it('rejects a failed forced mask before rendering or returning any body', async () => {

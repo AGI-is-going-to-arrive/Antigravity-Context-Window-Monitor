@@ -2263,11 +2263,54 @@ describe('[app-sidecar-sync-and-bridge]', () => {
                 launchNonce: 'a'.repeat(64),
             });
             expect(calls[1].url).toContain('sdkSession=tok-panel-isolated-1');
+            expect(calls[1].url).toContain('canonicalTabs=1');
             expect(JSON.parse(String(calls[2].opts.body))).toMatchObject({
                 command: 'ping',
+                canonicalTabs: '1',
                 sdkSessionToken: 'tok-panel-isolated-1',
                 windowId: 'sdk-aux-isolated-1',
             });
+        });
+
+        it('strips duplicate tab aliases on GET /api/snapshot when canonicalTabs=1 while keeping legacy callers unchanged', async () => {
+            const tmp = makeTmpDir();
+            const provider = await createSidecarRuntimeProvider({
+                version: '2.0.8',
+                statePath: path.join(tmp, 'state.json'),
+                autoStart: false,
+                disableCliScan: true,
+            });
+            providers.push(provider);
+            const handler = createSidecarHandler(provider, { version: '2.0.8', isSidecarEnv: true });
+            const resolved = handler.resolveSdkRequestSubject({}, 'aux');
+            expect(resolved.ok).toBe(true);
+            if (!resolved.ok) { return; }
+
+            const legacyRes = await handler.handleSnapshotQuery({ viewMode: 'aux' }, undefined, {
+                transport: 'sdk', authScope: 'sdk', subject: resolved.subject,
+            });
+            const canonicalRes = await handler.handleSnapshotQuery({ viewMode: 'aux', canonicalTabs: '1' }, undefined, {
+                transport: 'sdk', authScope: 'sdk', subject: resolved.subject,
+            });
+            expect(legacyRes.status).toBe(200);
+            expect(canonicalRes.status).toBe(200);
+            const legacyTabs = (legacyRes.body as { snapshot?: { tabs?: Record<string, unknown> } }).snapshot?.tabs ?? {};
+            const canonicalTabs = (canonicalRes.body as { snapshot?: { tabs?: Record<string, unknown> } }).snapshot?.tabs ?? {};
+            expect(typeof legacyTabs.requests).toBe('string');
+            expect(legacyTabs.gm).toBe(legacyTabs.requests);
+            expect(legacyTabs.gmdata).toBe(legacyTabs.requests);
+            expect(legacyTabs.chats).toBe(legacyTabs.sessions);
+            expect(legacyTabs.usage).toBe(legacyTabs.calendar);
+            expect(legacyTabs.quotas).toBe(legacyTabs.models);
+
+            expect(canonicalTabs.requests).toBe(legacyTabs.requests);
+            expect(canonicalTabs.sessions).toBe(legacyTabs.sessions);
+            expect(canonicalTabs.calendar).toBe(legacyTabs.calendar);
+            expect(canonicalTabs.models).toBe(legacyTabs.models);
+            for (const alias of ['gm', 'gmdata', 'chats', 'usage', 'quotas']) {
+                expect(Object.prototype.hasOwnProperty.call(canonicalTabs, alias)).toBe(false);
+            }
+            expect(canonicalRes.headers.ETag).not.toBe(legacyRes.headers.ETag);
         });
     });
 });

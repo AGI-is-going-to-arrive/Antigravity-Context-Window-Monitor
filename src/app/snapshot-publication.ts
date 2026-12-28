@@ -3,6 +3,7 @@ import { snapshotDimensions, type SidecarSnapshotPayload } from './sidecar-types
 // The runtime owns the bounded view cache. Never memoize arbitrary provider
 // results, which can be mutated in place, or a request's authorization context.
 const publications = new WeakMap<SidecarSnapshotPayload, { hash?: string }>();
+const canonicalViews = new WeakMap<SidecarSnapshotPayload, SidecarSnapshotPayload>();
 
 export function isPublishedSnapshot(payload: SidecarSnapshotPayload): boolean {
     return publications.has(payload);
@@ -48,6 +49,25 @@ export function publishSnapshot(payload: SidecarSnapshotPayload): SidecarSnapsho
     return snapshot;
 }
 
+/** Keep the two wire representations and their content digests separate. */
+export function withCanonicalTabs(snapshot: SidecarSnapshotPayload): SidecarSnapshotPayload {
+    if (!snapshot.tabs || typeof snapshot.tabs !== 'object') { return snapshot; }
+    const cached = canonicalViews.get(snapshot);
+    if (cached) { return cached; }
+    const tabs = { ...snapshot.tabs };
+    for (const [key, alias] of [['requests', 'gm'], ['requests', 'gmdata'], ['sessions', 'chats'], ['calendar', 'usage'], ['models', 'quotas']]) {
+        if (typeof tabs[key] === 'string') { delete tabs[alias]; }
+    }
+    const view = { ...snapshot, tabs };
+    if (isPublishedSnapshot(snapshot)) {
+        Object.freeze(tabs);
+        Object.freeze(view);
+        publications.set(view, {});
+        canonicalViews.set(snapshot, view);
+    }
+    return view;
+}
+
 /** pollCount is explicitly excluded from the content hash. */
 export function withPollCount(snapshot: SidecarSnapshotPayload, pollCount: number): SidecarSnapshotPayload {
     const updated = { ...snapshot, meta: { ...snapshot.meta, pollCount } };
@@ -56,6 +76,8 @@ export function withPollCount(snapshot: SidecarSnapshotPayload, pollCount: numbe
         Object.freeze(updated.meta);
         Object.freeze(updated);
         publications.set(updated, publication);
+        const view = canonicalViews.get(snapshot);
+        if (view) { canonicalViews.set(updated, withPollCount(view, pollCount)); }
     }
     return updated;
 }

@@ -20,6 +20,8 @@ import {
     readInstallationKey,
     repairGeneration,
     retireGenerations,
+    scanAsync,
+    scanSha256Canonical,
     sha256Canonical,
     type Generation,
 } from '../src/core/sharded-json-store';
@@ -291,6 +293,58 @@ describe('incremental v2 persistence', () => {
         const head = loadGeneration(root);
         expect(head?.receipt.generation).toBe(4);
         expect(head?.manifest.control.global).toMatchObject({ languagePreference: 'zh' });
+    });
+
+    it('yields cooperatively in scanSha256Canonical and preserves unchanged conversation shards across fresh-clone commits', async () => {
+        const deepSample = {
+            global: {
+                v2StorageMeta: {
+                    v2Workspaces: {
+                        'v2ws:000000000000000000000001': {
+                            monitorSnapshotState: {
+                                gmConversations: Object.fromEntries(Array.from({ length: 16 }, (_, i) => [
+                                    `conv-${i}`, { cascadeId: `conv-${i}`, payload: 'a'.repeat(12_000) },
+                                ])),
+                            },
+                        },
+                    },
+                },
+            },
+        };
+        let yields = 0;
+        const gen = scanSha256Canonical(deepSample);
+        let step = gen.next();
+        while (!step.done) { yields++; step = gen.next(); }
+        expect(yields).toBeGreaterThan(0);
+        expect(step.value).toBe(digest(canonical(deepSample)));
+        expect(await scanAsync(scanSha256Canonical(deepSample))).toBe(step.value);
+
+        const { DurableState } = await import('../src/durable-state');
+        const { parseGMEntry, buildSummaryFromConversations } = await import('../src/gm-tracker');
+        const at = '2026-04-10T01:00:00Z';
+        const makeConv = (id: string, tokens: number) => ({
+            cascadeId: id, title: '', totalSteps: 1, coveredSteps: 1, coverageRate: 1, checkpointSummaries: [],
+            calls: [parseGMEntry({ executionId: `exec-${id}`, stepIndices: [1],
+                chatModel: { model: 'MODEL_PLACEHOLDER_M132', usage: { inputTokens: String(tokens), outputTokens: '10' }, chatStartMetadata: { createdAt: at } } })],
+        });
+        const writer = new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 });
+        const summary1 = buildSummaryFromConversations([makeConv('conv-unchanged', 100), makeConv('conv-active', 200)], at)!;
+        expect((await writer.updateGlobalWithReceipt('gmDetailedSummary', summary1)).committed).toBe(true);
+        const gen1 = loadGeneration(root)!;
+        const unchangedPath1 = gen1.manifest.shardPaths['telemetry-v2/conversations/conv-unchanged.json'];
+
+        // Fresh JSON clone where only conv-active changed (simulating periodic poll serialization)
+        const summary2 = JSON.parse(JSON.stringify(summary1));
+        summary2.conversations[1].calls[0].outputTokens = 42;
+        summary2.totalOutputTokens = 52;
+        expect((await writer.updateGlobalWithReceipt('gmDetailedSummary', summary2)).committed).toBe(true);
+        writer.dispose();
+
+        const gen2 = loadGeneration(root)!;
+        expect(gen2.receipt.generation).toBe(2);
+        expect(gen2.manifest.shardPaths['telemetry-v2/conversations/conv-unchanged.json']).toBe(unchangedPath1);
+        expect(gen2.manifest.shardPaths['telemetry-v2/conversations/conv-active.json']).not.toBe(gen1.manifest.shardPaths['telemetry-v2/conversations/conv-active.json']);
+        expect(gen2.manifest.totals).toMatchObject({ totalConversations: 2, totalCalls: 2, totalOutputTokens: 52 });
     });
 });
 

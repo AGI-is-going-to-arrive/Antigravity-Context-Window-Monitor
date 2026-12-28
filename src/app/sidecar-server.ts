@@ -9,7 +9,7 @@
  */
 
 import * as crypto from 'crypto';
-import { captureProviderSnapshot, snapshotContentHash } from './snapshot-publication';
+import { captureProviderSnapshot, snapshotContentHash, withCanonicalTabs } from './snapshot-publication';
 import * as http from 'http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -262,6 +262,7 @@ export interface SnapshotValidatorContext {
     effectiveLanguage: string;
     includeHtml: boolean;
     includeTabs?: boolean;
+    canonicalTabs?: boolean;
     copyRegister?: 'plain' | 'technical';
 }
 
@@ -481,7 +482,7 @@ export function computeSnapshotValidatorEtag(
         privacyMasked: extractPrivacyMasked(snapshot) ?? snapshot[snapshotDimensions]?.privacyMasked ?? true,
         includeHtml: context.includeHtml, includeTabs: context.includeTabs ?? true, copyRegister: context.copyRegister ?? 'plain',
     });
-    return crypto.createHash('sha256').update(`${repKey}|${snapshotContentHash(snapshot, computeSnapshotHash)}`).digest('hex').slice(0, 24);
+    return crypto.createHash('sha256').update(`${repKey}${context.canonicalTabs ? '|c' : ''}|${snapshotContentHash(snapshot, computeSnapshotHash)}`).digest('hex').slice(0, 24);
 }
 
 function normalizeEtag(raw: string | undefined): string {
@@ -1036,6 +1037,7 @@ function sanitizeActionRequest(
 
     // Generic commands: strip unauthorized cross-command focus & workspace side-effect fields!
     const sanitized: Record<string, unknown> = { ...record, command, ...(windowId ? { windowId } : {}) };
+    delete sanitized.canonicalTabs;
     delete sanitized.workspaceUris;
     delete sanitized.focusRevision;
     delete sanitized.conversationCleared;
@@ -1554,6 +1556,7 @@ export function createSidecarHandler(
         const lang = (rawLang === 'en' || rawLang === 'zh' || rawLang === 'both') ? rawLang : undefined;
         const includeHtml = firstString(query.includeHtml) === 'true' || firstString(query.includeHtml) === '1';
         const includeTabs = !['false', '0'].includes(firstString(query.includeTabs) ?? '');
+        const canonicalTabs = ['1', 'true'].includes(firstString(query.canonicalTabs) ?? '');
         const copyRegister = firstString(query.copyRegister) === 'technical' ? 'technical' : 'plain';
         const forceMask = ['true', '1'].includes(firstString(query.privacyMasked) ?? '');
         const windowId = projectionWindowId(subject);
@@ -1596,9 +1599,9 @@ export function createSidecarHandler(
             return { status: 403, headers: { 'Cache-Control': 'no-store' }, body: null };
         }
         const snapshotHtml = providerSnapshot.html;
-        let snapshot = providerSnapshot;
+        let snapshot = canonicalTabs && includeTabs ? withCanonicalTabs(providerSnapshot) : providerSnapshot;
         if (Object.hasOwn(snapshot, 'html') || (!includeTabs && Object.hasOwn(snapshot, 'tabs'))) {
-            snapshot = { ...providerSnapshot };
+            snapshot = { ...snapshot };
             delete snapshot.html;
             if (!includeTabs) { delete snapshot.tabs; }
         }
@@ -1610,7 +1613,7 @@ export function createSidecarHandler(
                 : (await renderPage(viewMode, `${viewMode === 'sidebar' ? '/full' : '/'}${lang ? `?lang=${lang}` : ''}`, subject, authScope, forceMask || undefined)).body;
         }
         const hash = computeSnapshotValidatorEtag(html !== undefined ? { ...snapshot, html } : snapshot, {
-            authScope, subject, viewMode, effectiveLanguage, includeHtml, includeTabs, copyRegister,
+            authScope, subject, viewMode, effectiveLanguage, includeHtml, includeTabs, canonicalTabs, copyRegister,
         });
         const headers: Record<string, string> = {
             'ETag': `"${hash}"`,
@@ -1738,10 +1741,12 @@ export function createSidecarHandler(
             const pending = provider.handleAction(validated.action);
             const response: SidecarActionHttpBody | undefined = isProviderPromise(pending) ? await pending : pending;
             const provided = response?.snapshot;
-            const snapshot = provided === undefined ? undefined : captureProviderSnapshot(provided);
+            const canonicalTabs = record.canonicalTabs === '1';
+            let snapshot = provided === undefined ? undefined : captureProviderSnapshot(provided);
             if (snapshot && !matchesSnapshotBinding(snapshot, subject, authScope)) {
                 return { status: 403, body: { ok: false, error: 'Snapshot binding mismatch' } };
             }
+            if (snapshot && canonicalTabs) { snapshot = withCanonicalTabs(snapshot); }
             // Always derive the subject/view/language/privacy-bound validator ETag so POST and GET
             // produce identical ETag validators (never let an unwrapped provider hash break binding).
             const computedHash = snapshot !== undefined
@@ -1751,6 +1756,7 @@ export function createSidecarHandler(
                     viewMode,
                     effectiveLanguage: typeof snapshot.language === 'string' ? snapshot.language : '',
                     includeHtml: false,
+                    canonicalTabs,
                 })
                 : undefined;
 
