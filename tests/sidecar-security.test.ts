@@ -1190,8 +1190,12 @@ describe('[sidecar-security]', () => {
 
             // Startup emits syncHostFocus (rev 1) + registerWorkspaces(['file:///initial-ws'])
             const startupBodies = h.fetchCalls.map((c) => JSON.parse(c.opts.body));
-            expect(startupBodies.some((b) => b.command === 'syncHostFocus' && b.conversationId === 'conv-1' && b.focusRevision === 1)).toBe(true);
-            expect(startupBodies.some((b) => b.command === 'registerWorkspaces' && JSON.stringify(b.workspaceUris) === '["file:///initial-ws"]')).toBe(true);
+            expect(startupBodies.find(b => b.command === 'syncHostFocus')).toMatchObject({
+                conversationId: 'conv-1', focusRevision: 1, canonicalTabs: '1',
+            });
+            expect(startupBodies.find(b => b.command === 'registerWorkspaces')).toMatchObject({
+                workspaceUris: ['file:///initial-ws'], canonicalTabs: '1',
+            });
 
             // Acknowledge startup calls
             while (h.fetchCalls.length > 0) {

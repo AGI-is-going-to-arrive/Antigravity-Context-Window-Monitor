@@ -2,6 +2,24 @@
 
 [1.18.4 and earlier · 历史记录与早期 v2 草案](docs/CHANGELOG_ARCHIVE.md)
 
+## [2.0.9]
+
+[English](docs/releases/2.0.9.md#english) · [中文](docs/releases/2.0.9.md#中文) · [#111](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/111)
+
+- **App and IDE** prepare and verify large saves in smaller batches. Panel requests can run between batches. The v2 file format and full receipt checks stay in place.
+- **App** requests smaller snapshots on refresh and after panel actions. Each tab’s content travels once. Older clients keep the original response format.
+
+Thanks to [@DepravityDemo](https://github.com/DepravityDemo) for measuring the delays and duplicate data, and for contributing fixes and regression tests.
+
+<a id="209-中文"></a>
+
+### 中文
+
+- **App 和 IDE** 保存大量历史记录时，将更多步骤分批执行，批次之间可处理面板请求。v2 文件格式不变，仍核验整条回执链。
+- **App** 刷新面板或执行操作时，返回的快照中每个标签页的内容只传输一次。旧客户端仍可使用原有响应格式。
+
+感谢 [@DepravityDemo](https://github.com/DepravityDemo) 测量保存延迟和重复传输的数据量，并提供改进方案和回归测试。
+
 ## [2.0.8]
 
 [English](docs/releases/2.0.8.md#english) · [中文](docs/releases/2.0.8.md#中文) · [#109](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/109) · [#110](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/110)

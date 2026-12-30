@@ -1,6 +1,6 @@
 # Antigravity 上下文窗口监控
 
-[English](README.md) · [安装与升级](#安装与升级) · [2.0.8 版本说明](docs/releases/2.0.8.md#中文) · [变更日志](CHANGELOG.md#208-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
+[English](README.md) · [安装与升级](#安装与升级) · [2.0.9 版本说明](docs/releases/2.0.9.md#中文) · [变更日志](CHANGELOG.md#209-中文) · [智能体安装指引](AGENTS.md#中文) · [界面实景](#界面实景)
 
 查看当前会话还剩多少空间，找出用量突增时的请求，核对配额何时重置。这个社区插件面向 macOS、Windows 和 Linux（含 Ubuntu）上的 Antigravity App 与 IDE，也为 `agy` 提供可选状态行。
 
@@ -33,7 +33,7 @@
 
 ### App
 
-- **App 2.0.8**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.8` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.8` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
+- **App 2.0.9**　待 [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases) 的 `v2.0.9` 标签和资产齐备，且[一行安装命令](AGENTS.md#bootstrap)已指定 `2.0.9` 后再执行。安装器会按 `SHA256SUMS.txt` 校验 App 的 ZIP 包。
 - **使用本地源码**　按[本地构建步骤](AGENTS.md#local)安装。未指定版本的 `--upgrade` 会选取已发布版本，可能与本地代码不同。
 - **请智能体安装**　可直接发送“请阅读 `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` 中的 `AGENTS.md`，为我的 Antigravity App 安装或升级 Antigravity Context Monitor。”
 
@@ -41,15 +41,14 @@
 
 ### IDE
 
-安装 2.0.8 时，请从同版 GitHub Release 获取 VSIX，并按指引[校验后安装](AGENTS.md#ide)。若从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，请先核对商店版本。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
+安装 2.0.9 时，请从同版 GitHub Release 获取 VSIX，并按指引[校验后安装](AGENTS.md#ide)。若从 [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor) 安装，请先核对商店版本。保存工作后执行 **Developer: Reload Window**，在 **ⓘ 关于**核对版本。刷新快捷键为 `Cmd+Alt+Shift+R` 或 `Ctrl+Alt+Shift+R`。
 
 App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs/zh/cdp-overlays.md)需要本机调试端口，默认关闭。
 
-## 2.0.8 有哪些变化
+## 2.0.9 有哪些变化
 
-- **App 检查更新。** 保存历史期间也能返回检查结果。请求超时或服务端返回无法解析的内容时，面板会提示失败，方便重试。
-- **App 升级。** 重新核对版本时，避免因缓存响应缺少版本号而误报已是最新版。
-- **大量历史记录。** App 和 IDE 保存时分批核验历史，批次之间可响应面板请求。两端仍核验完整的提交回执链，并可复用已核验且未变的会话数据。
+- **大量历史记录。** App 和 IDE 分批准备和核验要保存的数据，批次之间可处理面板请求。两端仍核验完整的提交回执链，v2 文件格式不变。
+- **App 刷新。** 窄面板和宽面板现在只请求每个标签页的一份内容。旧客户端仍可按原来的方式获取包含标签别名的响应。
 
 ## 使用面板
 
@@ -79,6 +78,8 @@ App 的两个面板和原生状态条都无需 CDP。[可选 App 悬浮层](docs
 [早期截图](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/zh) · [1.18.1 演示视频](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-zh.mp4) · [视频致谢](docs/video-credits.md#中文)
 
 ## 致谢
+
+感谢 [@DepravityDemo](https://github.com/DepravityDemo) 测量保存大量历史记录时的卡顿和 App 快照重复传输的数据量，并在 [#111](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/111) 中提交改进方案和测试。
 
 感谢 [@DepravityDemo](https://github.com/DepravityDemo) 定位 App 更新失败的原因并改进打包方式（[#109](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/109)），以及测量并改进大量历史记录保存时的卡顿（[#110](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/110)）。
 

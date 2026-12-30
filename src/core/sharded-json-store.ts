@@ -9,6 +9,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { immutableJson, isImmutableJson } from './v2-schemas';
 
 export type Fence = () => Promise<void>;
 export type JsonMap = Record<string, unknown>;
@@ -170,28 +171,44 @@ export function canonical(value: unknown): string {
     return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
 }
 
-/** Same bytes as canonical() for validated JSON. Flush on complete JSON
- * tokens so a surrogate pair is never split between UTF-8 writes. */
-export function sha256Canonical(value: unknown): string {
+/** Cooperative streaming SHA-256 over canonical() UTF-8 bytes. Flushes on
+ * complete JSON tokens so surrogate pairs are never split across writes. */
+export function* scanSha256Canonical(value: unknown): Generator<void, string> {
     const hash = crypto.createHash('sha256');
-    let chunk = '';
-    const emit = (s: string) => { chunk += s; if (chunk.length >= 32_768) { hash.update(chunk); chunk = ''; } };
-    const walk = (v: unknown): void => {
+    let chunk = '', sinceYield = 0;
+    const emit = (s: string) => {
+        chunk += s; sinceYield += s.length;
+        if (chunk.length >= 32_768) { hash.update(chunk); chunk = ''; }
+    };
+    function* walk(v: unknown): Generator<void, void> {
         if (Array.isArray(v)) {
             emit('[');
-            v.forEach((x, i) => { if (i) { emit(','); } walk(x); });
+            for (let i = 0; i < v.length; i++) {
+                if (i) { emit(','); }
+                yield* walk(v[i]);
+            }
             emit(']');
-        } else if (!object(v)) {
-            emit(JSON.stringify(v) ?? 'undefined');
-        } else {
+        } else if (object(v)) {
             emit('{');
-            Object.keys(v).sort().forEach((k, i) => { if (i) { emit(','); } emit(JSON.stringify(k) + ':'); walk(v[k]); });
+            let i = 0;
+            for (const k of Object.keys(v).sort()) {
+                if (i++) { emit(','); }
+                emit(JSON.stringify(k) + ':');
+                yield* walk(v[k]);
+            }
             emit('}');
+        } else {
+            emit(JSON.stringify(v) ?? 'undefined');
         }
-    };
-    walk(value);
+        if (sinceYield >= 131_072) { sinceYield = 0; yield; }
+    }
+    yield* walk(value);
     if (chunk) { hash.update(chunk); }
     return hash.digest('hex');
+}
+
+export function sha256Canonical(value: unknown): string {
+    return scanSync(scanSha256Canonical(value));
 }
 
 export function utf16CodeUnitBytes(rawId: string): Buffer { return Buffer.from(rawId, 'utf16le'); }
@@ -453,20 +470,38 @@ export function rankedShardLocks(keys: string[]): string[] {
 
 function shardBytes(key: string, value: unknown): string { return JSON.stringify({ rawId: key, value }); }
 
+// Only validated, detached immutable trees may stand in for verified bytes.
+// Include the raw ID because it is part of the frame being hashed.
+const immutableShardDigestCache = new WeakMap<object, { key: string; digest: string }>();
+function cachedDigest(key: string, value: unknown): string | undefined {
+    const hit = object(value) && immutableShardDigestCache.get(value);
+    return hit && hit.key === key ? hit.digest : undefined;
+}
+
+/** Cooperative version of prepareShardLocks for locked async commits. */
+export function* scanPrepareShardLocks(shards: JsonMap, previous: Generation | null): Generator<void, string[]> {
+    const changed = new Set(Object.keys(previous?.shards ?? {}));
+    let n = 0;
+    for (const [key, value] of Object.entries(shards)) {
+        const prior = previous?.manifest.shardDigests[key];
+        let d = cachedDigest(key, value);
+        if (d === undefined) {
+            if (++n % 4 === 0) { yield; }
+            d = digest(shardBytes(key, value));
+            if (object(value) && isImmutableJson(value)) { immutableShardDigestCache.set(value, { key, digest: d }); }
+        }
+        if (previous && prior === d) {
+            changed.delete(key);
+            if (cachedDigest(key, previous.shards[key]) === prior) { shards[key] = previous.shards[key]; }
+        } else { changed.add(key); }
+    }
+    return rankedShardLocks([...changed]);
+}
+
 /** Called under manifest.lock with the verified head. Reuse the same object
  * commitGeneration recognizes as immutable. Deleted keys still need locks. */
 export function prepareShardLocks(shards: JsonMap, previous: Generation | null): string[] {
-    const changed = new Set(Object.keys(previous?.shards ?? {}));
-    for (const [key, value] of Object.entries(shards)) {
-        const prior = previous?.manifest.shardDigests[key];
-        if (previous && prior && prior === digest(shardBytes(key, value))) {
-            changed.delete(key);
-            shards[key] = previous.shards[key];
-        } else {
-            changed.add(key);
-        }
-    }
-    return rankedShardLocks([...changed]);
+    return scanSync(scanPrepareShardLocks(shards, previous));
 }
 
 function receipt(generation: number, predecessor: string, primary: string, image: string): Receipt {
@@ -585,10 +620,16 @@ function manifestFrom(raw: string, record: Receipt): Manifest {
     return manifest;
 }
 
-function decodeShard(key: string, bytes: string, manifest: Manifest): unknown {
-    if (digest(bytes) !== manifest.shardDigests[key]) { throw storageError(); }
-    const frame = JSON.parse(bytes);
+function decodeShard(key: string, raw: Buffer, expected: string, cached: unknown): unknown {
+    if (digest(raw) !== expected) { throw storageError(); }
+    if (cachedDigest(key, cached) === expected) { return cached; }
+    const frame = JSON.parse(raw.toString('utf8'));
     if (!object(frame) || frame.rawId !== key || !Object.hasOwn(frame, 'value')) { throw storageError(); }
+    if (key.startsWith('telemetry-v2/conversations/') && object(frame.value)) {
+        const shard = immutableJson(frame.value);
+        immutableShardDigestCache.set(shard, { key, digest: expected });
+        return shard;
+    }
     return frame.value;
 }
 
@@ -600,11 +641,7 @@ function* readAllShards(root: string, manifest: Manifest, cached?: Generation | 
         const fullPath = path.join(root, filename);
         const raw = readOptional(fullPath);
         if (!raw) { throw storageError(); }
-        if (cached && cached.manifest.shardDigests[key] === manifest.shardDigests[key] && digest(raw) === manifest.shardDigests[key]) {
-            shards[key] = cached.shards[key];
-            continue;
-        }
-        shards[key] = decodeShard(key, raw.toString('utf8'), manifest);
+        shards[key] = decodeShard(key, raw, manifest.shardDigests[key], cached?.shards[key]);
     }
     return shards;
 }
@@ -721,7 +758,7 @@ export async function commitGeneration(
     sourceDigest: string,
     totals: JsonMap,
     fence: Fence,
-    validate: (control: JsonMap, shards: JsonMap) => void,
+    validate: (control: JsonMap, shards: JsonMap) => void | Promise<void>,
     extraBytes = 0,
     overlay = buildOverlay((previous?.receipt.generation ?? 0) + 1, sourceDigest, 0, {}, {}, null, 0, Date.now()),
     rollbackDigest = '',
@@ -754,16 +791,19 @@ export async function commitGeneration(
     const dirtyWrites: Array<{ key: string; filename: string; frame: string }> = [];
     let dirtyWriteBytes = Buffer.byteLength(JSON.stringify(projection.control)) + extraBytes;
 
+    let shardCheckCount = 0;
     for (const [key, value] of Object.entries(projection.shards)) {
-        if (previous && previous.shards[key] === value && previous.manifest.shardDigests[key]) {
-            manifest.shardDigests[key] = previous.manifest.shardDigests[key];
+        const prior = previous?.manifest.shardDigests[key];
+        if (previous && prior && cachedDigest(key, value) === prior) {
+            manifest.shardDigests[key] = prior;
             manifest.shardPaths[key] = previous.manifest.shardPaths[key];
             continue;
         }
+        if (++shardCheckCount % 16 === 0) { await yieldTurn(); }
         const frame = shardBytes(key, value);
         const frameDigest = digest(frame);
         manifest.shardDigests[key] = frameDigest;
-        if (previous?.manifest.shardDigests[key] === frameDigest) {
+        if (prior === frameDigest && previous) {
             manifest.shardPaths[key] = previous.manifest.shardPaths[key];
         } else {
             const filename = `${stem(key)}.g${generation}.json`;
@@ -806,7 +846,7 @@ export async function commitGeneration(
 
     const record = receipt(generation, previous?.receipt.checksum ?? '', digest(manifestBytes), shardMapDigest(manifest.shardDigests));
     const stagedShards = await scanAsync(readAllShards(root, manifest, previous));
-    validate(manifest.control, stagedShards);
+    await validate(manifest.control, stagedShards);
 
     if (previous) {
         await publish(path.join(root, 'manifest.prev.json'), [JSON.stringify(previous.manifest)], fence, { syncParentDir: false });

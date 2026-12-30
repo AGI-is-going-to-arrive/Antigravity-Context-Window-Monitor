@@ -1,4 +1,4 @@
-# Verifying 2.0.8 · 2.0.8 构建验证
+# Verifying 2.0.9 · 2.0.9 构建验证
 
 [Installation](../../AGENTS.md#english) · [安装](../../AGENTS.md#中文) · [Backup](../architecture.md#backup) · [备份](../zh/architecture.md#backup)
 
@@ -42,9 +42,9 @@ Where the official CLI is installed, run `agy plugin validate --strict --json di
 
 已安装官方 CLI 的环境还可运行 `agy plugin validate --strict --json dist/antigravity-context-monitor-app`。核对三件产物与 `dist/SHA256SUMS.txt`。仅构建 App 无法验证 VSIX。[浏览器夹具](../../tests/e2e)使用合成数据。静态检查只能验证所检查的规则。
 
-Only after release approval, use the four assets named in the [2.0.8 notes](../releases/2.0.8.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
+Only after release approval, use the four assets named in the [2.0.9 notes](../releases/2.0.9.md#english) for GitHub. Verify the exact filenames and all three checksums. A local build gives no evidence of publication.
 
-仅在发布获批后，才可向 GitHub 发布 [2.0.8 说明](../releases/2.0.8.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
+仅在发布获批后，才可向 GitHub 发布 [2.0.9 说明](../releases/2.0.9.md#中文)列出的四项资产。逐一核对文件名和三项摘要。本地构建无法证明已经发布。
 
 ## Browser checks and runtime evidence · 浏览器检查与运行证据
 
@@ -97,6 +97,17 @@ For `--scope matrix`, share one fresh run ID and byte-identical source inputs ac
 Vitest requires at least one assertion in each passing test. The report records observed `assertionCalls`. The AST check finds incomplete `expect` chains and disabled tests. The browser runner counts its own checks. The report checker rejects missing suites, undeclared skips, duplicated cases, stale reports and input changes. A platform-specific skip leaves that behavior unverified on that system.
 
 Vitest 要求通过的用例至少执行一次断言。报告记录实测 `assertionCalls`，静态检查负责发现不完整的 `expect` 调用链和停用的用例，浏览器独立计数。缺失套件、未声明的跳过、重复用例、过期报告或输入变化都会被拒绝。按平台跳过的行为在该平台仍属未验证。
+
+## 2.0.9 large saves and App snapshots · 2.0.9 大量历史保存与 App 快照验证
+
+Use the same synthetic history with 2.0.8 and 2.0.9 in separate temporary directories. Compare the first save and repeated saves separately. Keep damage and interruption tests away from real data. / 将相同的模拟历史分别放入两个临时目录，用 2.0.8 和 2.0.9 对比首次保存和后续保存。损坏和中断测试只用模拟数据。
+
+| Area / 范围 | What to verify / 核对项目 |
+| --- | --- |
+| [Save and restore](../../tests/durable-state-v2-dedup.test.ts) / 保存与恢复 | Record the longest event loop delay, total save time and peak memory. Check that timers run during large saves. Reopen after saving equivalent copies, editing one conversation and merging concurrent updates. Compare all histories and totals. / 记录最长事件循环延迟、保存总时长和内存峰值。确认保存大量历史时定时器能运行。分别保存内容相同的副本、修改单个会话、合并并发更新。重新打开后核对各项历史和合计。 |
+| Integrity / 完整性 | Compare the digests of nested objects with reordered keys, arrays, Unicode strings and large inputs across versions. Corrupt a previously verified shard and repeat the receipt recovery checks below. / 跨版本比对嵌套对象键序变化、数组、Unicode 字符串和大输入的摘要。破坏已核验过的分片，重复下方的回执恢复检查。 |
+| [Snapshots](../../tests/snapshot-publication.test.ts) / 快照 | Request the same view with and without `canonicalTabs=1`. Compare response bytes and check Requests, Sessions, Usage & Cost and Quotas for missing content. Try absent tabs, aliases with different content or without a primary name, and a change to the poll counter alone. / 分别携带和省略 `canonicalTabs=1` 请求同一视图。比较响应字节数，核对请求、会话、用量与费用、配额的内容。测试无标签、别名内容不同、只有别名和仅轮询计数变化的情况。 |
+| [App bridge](../../tests/app-sidecar-sync-and-bridge.test.ts) / App 桥接 | In both App panels, refresh, change tabs and trigger an action that returns a snapshot. Compare the action validator with the next unchanged poll. Check for HTTP 304 only with a matching validator. Change the response format, window or privacy state and check again. / 在两个 App 面板中分别刷新、切换标签并执行会返回快照的操作。将操作响应的校验标识与下次内容未变的轮询对照。仅当标识匹配时才应收到 HTTP 304。切换响应格式、窗口或隐私状态后复查。 |
 
 ## 2.0.8 update and save checks · 2.0.8 更新与保存验证
 
@@ -245,9 +256,9 @@ Run `npm run test:ide -- --legacy-error` separately with the same VSIX and check
 
 ## Native hosts · 原生宿主
 
-Use the same verified 2.0.8 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
+Use the same verified 2.0.9 packages on Windows, macOS and Ubuntu. Record App and IDE independently. Match the running Sidecar build ID to the package and confirm the loaded IDE version under **ⓘ About** after a safe reload. Only exercise optional integrations with permission.
 
-在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.8 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
+在 Windows、macOS 和 Ubuntu 上使用同一批已校验的 2.0.9 安装包，分别记录 App 与 IDE 结果。确认运行中的 Sidecar 构建标识与安装包一致，安全重载后在 **ⓘ 关于** 核对 IDE 实际加载的版本。仅在授权后检查可选集成。
 
 | Surface / 入口 | What to verify / 核对项目 |
 | --- | --- |

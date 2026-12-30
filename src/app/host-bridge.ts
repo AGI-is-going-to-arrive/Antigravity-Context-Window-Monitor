@@ -1205,6 +1205,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     var reqGen = ++responseGeneration;
     var body = {
       command: 'syncHostFocus',
+      canonicalTabs: '1',
       conversationId: eventToSend.conversationId,
       focusRevision: eventToSend.focusRevision,
       windowId: windowId,
@@ -1344,6 +1345,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         command: 'registerWorkspaces',
+        canonicalTabs: '1',
         workspaceUris: toSend.workspaceUris,
         windowId: windowId
       })
@@ -1403,6 +1405,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
     }
     qs.set('viewMode', view);
     qs.set('view', view);
+    qs.set('canonicalTabs', '1');
     if (windowId) { qs.set('windowId', windowId); }
     return '/api/snapshot?' + qs.toString();
   }
@@ -1657,6 +1660,7 @@ export function getHostBridgeScript(options: HostBridgeOptions = {}): string {
 
     // NEVER piggyback conversationId or workspaceUris onto generic actions!
     var payload = Object.assign({ viewMode: detectViewMode() }, msg, { windowId: windowId });
+    if (msg.type !== 'palette') { payload.canonicalTabs = '1'; }
 
     var actionGen = ++responseGeneration;
     if (privacyAction) { privacyGeneration = actionGen; }

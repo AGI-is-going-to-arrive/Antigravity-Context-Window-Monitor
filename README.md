@@ -1,6 +1,6 @@
 # Antigravity Context Window Monitor
 
-[简体中文](readme_CN.md) · [Install](#install) · [2.0.8 notes](docs/releases/2.0.8.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
+[简体中文](readme_CN.md) · [Install](#install) · [2.0.9 notes](docs/releases/2.0.9.md#english) · [Changelog](CHANGELOG.md) · [Agent guide](AGENTS.md) · [Gallery](#gallery)
 
 See how much room is left in a conversation, find the requests behind a spike in usage and check when quota resets. This community plugin runs in Antigravity App and IDE on macOS, Windows and Linux, including Ubuntu. The optional `agy` status line reads the current CLI session.
 
@@ -33,7 +33,7 @@ The breakdown includes the latest reply. The top meter counts the prompt, so the
 
 ### App
 
-- **App 2.0.8** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.8` and the `v2.0.8` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
+- **App 2.0.9** — use the [one-command installer](AGENTS.md#bootstrap) only when it targets `2.0.9` and the `v2.0.9` tag and assets are available in [GitHub Releases](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases). The installer verifies the App ZIP against `SHA256SUMS.txt`.
 - **Local source** — use the [local build steps](AGENTS.md#local). Unpinned `--upgrade` selects a published release, which may differ from your local source.
 - **With an agent**, ask “Read `AGENTS.md` in `https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor` and install or upgrade Antigravity Context Monitor for my Antigravity App.”
 
@@ -41,15 +41,14 @@ From a trusted source directory, run `node scripts/install-app-plugin.mjs --stat
 
 ### IDE
 
-For 2.0.8, [verify and install the VSIX](AGENTS.md#ide) from the matching GitHub release. Check the version before installing from [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor). Save your work, run **Developer: Reload Window**, then check **ⓘ About**. Refresh with `Cmd+Alt+Shift+R` or `Ctrl+Alt+Shift+R`.
+For 2.0.9, [verify and install the VSIX](AGENTS.md#ide) from the matching GitHub release. Check the version before installing from [Open VSX](https://open-vsx.org/extension/AGI-is-going-to-arrive/antigravity-context-monitor). Save your work, run **Developer: Reload Window**, then check **ⓘ About**. Refresh with `Cmd+Alt+Shift+R` or `Ctrl+Alt+Shift+R`.
 
 Both App panels and the native status strip work without CDP. The [optional App overlays](docs/cdp-overlays.md) require a local debugging port and are off by default.
 
-## What changed in 2.0.8
+## What changed in 2.0.9
 
-- **App updates.** Checking for updates can return a result while history is still saving. If the request times out or the server returns an unreadable response, the panel lets you try again.
-- **Upgrades.** The App rechecks a release without relying on a cached response that could make a newer version look like the one already installed.
-- **Large histories.** During saves, App and IDE let panel requests run between batches of history checks. They can reuse verified, unchanged conversation data and still check the full chain of save receipts.
+- **Large histories.** App and IDE prepare and check large saves in smaller batches so panel requests can run in between. Both hosts still verify the full chain of save receipts. The v2 file format is unchanged.
+- **App refreshes.** The side pane and full dashboard now request one copy of each tab’s content. Older clients can still request the original response with its extra tab names.
 
 ## Explore the dashboard
 
@@ -79,6 +78,8 @@ Both App panels and the native status strip work without CDP. The [optional App 
 [Earlier screenshots](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/tree/cd6ddbd82917ef1e9215b3db72b0b6d508e65919/docs/images/en) · [1.18.1 walkthrough](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/releases/download/v1.18.1/acm-promo-07-sticker-en.mp4) · [Video credits](docs/video-credits.md)
 
 ## Acknowledgments
+
+Thanks to [@DepravityDemo](https://github.com/DepravityDemo) for measuring pauses during large saves and duplicate tab content in App snapshots, and for contributing fixes and tests in [#111](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/111).
 
 Thanks to [@DepravityDemo](https://github.com/DepravityDemo) for tracing App update failures and improving packaging ([#109](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/109)), and for measuring and reducing delays when saving large histories ([#110](https://github.com/AGI-is-going-to-arrive/Antigravity-Context-Window-Monitor/pull/110)).
 

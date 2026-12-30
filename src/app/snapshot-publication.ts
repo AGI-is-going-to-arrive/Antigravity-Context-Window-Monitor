@@ -2,7 +2,11 @@ import { snapshotDimensions, type SidecarSnapshotPayload } from './sidecar-types
 
 // The runtime owns the bounded view cache. Never memoize arbitrary provider
 // results, which can be mutated in place, or a request's authorization context.
-const publications = new WeakMap<SidecarSnapshotPayload, { hash?: string }>();
+interface Publication {
+    hash?: string;
+    compact?: { hash?: string; tabs: NonNullable<SidecarSnapshotPayload['tabs']> };
+}
+const publications = new WeakMap<SidecarSnapshotPayload, Publication>();
 
 export function isPublishedSnapshot(payload: SidecarSnapshotPayload): boolean {
     return publications.has(payload);
@@ -46,6 +50,24 @@ export function publishSnapshot(payload: SidecarSnapshotPayload): SidecarSnapsho
     if (!plain) { return payload; }
     publications.set(snapshot, {});
     return snapshot;
+}
+
+/** Share only invariant tab fields and a separate digest across pollCount ticks. */
+export function withCanonicalTabs(snapshot: SidecarSnapshotPayload): SidecarSnapshotPayload {
+    if (!snapshot.tabs || typeof snapshot.tabs !== 'object' || Array.isArray(snapshot.tabs)) { return snapshot; }
+    const publication = publications.get(snapshot);
+    let compact = publication?.compact;
+    if (!compact) {
+        const tabs = { ...snapshot.tabs };
+        for (const [key, alias] of [['requests', 'gm'], ['requests', 'gmdata'], ['sessions', 'chats'], ['calendar', 'usage'], ['models', 'quotas']]) {
+            if (typeof tabs[key] === 'string' && tabs[key] === tabs[alias]) { delete tabs[alias]; }
+        }
+        if (!publication) { return { ...snapshot, tabs }; }
+        compact = publication.compact = { tabs: Object.freeze(tabs) };
+    }
+    const view = Object.freeze({ ...snapshot, tabs: compact.tabs });
+    publications.set(view, compact);
+    return view;
 }
 
 /** pollCount is explicitly excluded from the content hash. */

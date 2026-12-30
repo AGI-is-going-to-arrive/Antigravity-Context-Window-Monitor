@@ -18,7 +18,9 @@ The [App panel bridge](../src/app/host-bridge.ts) gives each snapshot poll a sin
 
 A manual **Check for Updates** returns a result message without building a dashboard snapshot or waiting for the check record to reach disk. If a request times out, the panel can stop waiting before the Sidecar finishes. Check the installed version before repeating an upgrade.
 
-The [Sidecar](../src/app/sidecar-server.ts) can reuse a content hash when only the poll count changes on an immutable snapshot. It still builds the HTTP validator (`ETag`) for the requesting session, window and view. A filtered response, such as a snapshot with its tabs removed, must be checked against its own content.
+The App bridge requests `canonicalTabs=1` on snapshot polls and on actions that return tab content. The [Sidecar](../src/app/sidecar-server.ts) keeps `requests`, `sessions`, `calendar` and `models`. It drops the aliases `gm` and `gmdata`, `chats`, `usage` and `quotas` respectively only when the corresponding HTML strings are identical. Clients that omit the flag keep the original response format. The two formats have separate HTTP validators.
+
+The Sidecar can reuse a content hash when only the poll count changes on an immutable snapshot. It still builds the HTTP validator (`ETag`) for the requesting session, window and view. A filtered response, such as a snapshot with its tabs removed, must be checked against its own content.
 
 The monitor distinguishes host focus, a pinned main conversation and the member under inspection. A [context observation](../src/core/context-display.ts) describes the selected subject, window and available measurements. While a member is selected, the IDE rejects another member’s reading before caching it. A manual refresh, a privacy change or a delayed history update cannot display that rejected reading.
 
@@ -125,7 +127,7 @@ Newly written quota and usage records mask the full account identity even if its
 
 ### What can write to disk
 
-During a locked save, the [shard store](../src/core/sharded-json-store.ts) yields to the event loop between batches of receipt and shard reads. Each receipt check reads both copies across the entire chain, even when the latest receipt has not changed. Before reusing decoded shard data, the reader verifies the bytes on disk against the manifest. The [projection](../src/core/v2-state-projection.ts) can reuse unchanged, immutable conversation data. Keep both receipt directories when backing up.
+During a locked save, the [shard store](../src/core/sharded-json-store.ts) yields to the event loop between batches of receipt and shard reads. The [writer](../src/durable-state.ts) also yields during large conversions between in-memory and stored data, digest calculations and shard lock preparation. Each receipt check reads both copies across the entire chain, even when the latest receipt has not changed. Before reusing decoded shard data, the reader verifies the bytes on disk against the manifest. The [projection](../src/core/v2-state-projection.ts) can reuse unchanged, immutable conversation data. Keep both receipt directories when backing up.
 
 The [v2 projection](../src/core/v2-state-projection.ts) stores history separately from the control file. When the serialized control data across all workspaces exceeds 128 KiB, the monitor checks each workspace’s snapshots. It moves larger sets into shards named by their content hash and keeps small sets inline when the added references would outweigh the savings. Near the 1,500,000-byte control limit it gives priority to keeping the control file small. The first save can create more files, but a later quota update can reuse unchanged shards without copying the snapshots into the state file and manifests.
 

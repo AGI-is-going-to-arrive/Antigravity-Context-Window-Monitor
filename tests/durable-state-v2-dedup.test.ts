@@ -16,10 +16,13 @@ import {
     installationKey,
     loadGeneration,
     parseLegacyBytes,
+    prepareShardLocks,
     privateDirectory,
     readInstallationKey,
     repairGeneration,
     retireGenerations,
+    scanAsync,
+    scanSha256Canonical,
     sha256Canonical,
     type Generation,
 } from '../src/core/sharded-json-store';
@@ -31,6 +34,8 @@ import {
     projectV1State,
     registerLiveAccountEmail,
     restoreWorkspaceState,
+    scanWireEnvelope,
+    wire,
 } from '../src/core/v2-state-projection';
 
 let directory: string;
@@ -291,6 +296,103 @@ describe('incremental v2 persistence', () => {
         const head = loadGeneration(root);
         expect(head?.receipt.generation).toBe(4);
         expect(head?.manifest.control.global).toMatchObject({ languagePreference: 'zh' });
+    });
+
+    it('rejects an async parity failure before publishing either receipt and can retry the same generation', async () => {
+        const first = await checkpoint(null, 1);
+        const next = { control: first.manifest.control, shards: first.shards, rollback: {} };
+        await expect(commitGeneration(root, first, next, digest('fixture'), {}, fence, async () => {
+            await Promise.resolve();
+            throw Error('staged parity failure');
+        })).rejects.toThrow('staged parity failure');
+        for (const stream of ['receipts-a', 'receipts-b']) {
+            expect(fs.existsSync(path.join(root, stream, '2.json'))).toBe(false);
+        }
+        expect(loadGeneration(root)?.receipt).toEqual(first.receipt);
+        expect((await checkpoint(first, 2)).receipt.generation).toBe(2);
+    });
+
+    it('rechecks mutable shard references when reading a cached generation, locking and committing', async () => {
+        const first = await checkpoint(null, 1);
+        const key = 'gm-accounting';
+        (first.shards[key] as { baseline: number }).baseline = 5;
+        expect(loadGeneration(root, 1, first)?.shards[key]).toEqual({ baseline: 4 });
+        const candidate = { control: first.manifest.control, shards: { ...first.shards }, rollback: {} };
+        expect(prepareShardLocks(candidate.shards, first)).toHaveLength(1);
+        const next = await commitGeneration(root, first, candidate, digest('fixture'), {}, fence, () => {});
+        expect(next.manifest.shardPaths[key]).not.toBe(first.manifest.shardPaths[key]);
+        expect(loadGeneration(root)?.shards[key]).toEqual({ baseline: 5 });
+    });
+
+    it('uses the same key and descriptor checks during cooperative envelope copies', async () => {
+        const envelope = { version: 1, global: { '': { nested: [1] } }, workspaces: {} };
+        const copied = await scanAsync(scanWireEnvelope(envelope));
+        expect(copied).toEqual(wire(envelope));
+        expect(copied.global).not.toBe(envelope.global);
+        let reads = 0;
+        const accessor = { get secret() { reads++; return 2; } };
+        for (const global of [accessor, JSON.parse('{"__proto__":1}'), { a: NaN }]) {
+            await expect(scanAsync(scanWireEnvelope({ ...envelope, global }))).rejects.toThrow();
+        }
+        expect(reads).toBe(0);
+    });
+
+    it('streams deep canonical payloads without joining entire subtrees between yields', async () => {
+        const deepSample = {
+            global: {
+                v2StorageMeta: {
+                    v2Workspaces: {
+                        'v2ws:000000000000000000000001': {
+                            monitorSnapshotState: {
+                                gmConversations: {
+                                    deep: { calls: Array.from({ length: 48 }, () => ({ payload: 'a'.repeat(12_000) + '𐐷' })) },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        };
+        let yields = 0;
+        const gen = scanSha256Canonical(deepSample);
+        let step = gen.next();
+        while (!step.done) { yields++; step = gen.next(); }
+        expect(yields).toBeGreaterThan(2);
+        expect(step.value).toBe(digest(canonical(deepSample)));
+        expect(await scanAsync(scanSha256Canonical(deepSample))).toBe(step.value);
+    });
+
+    it('preserves unchanged conversation shards across fresh-clone commits', async () => {
+        const { DurableState } = await import('../src/durable-state');
+        const { parseGMEntry, buildSummaryFromConversations } = await import('../src/gm-tracker');
+        const at = '2026-04-10T01:00:00Z';
+        const makeConv = (id: string, tokens: number) => ({
+            cascadeId: id, title: '', totalSteps: 1, coveredSteps: 1, coverageRate: 1, checkpointSummaries: [],
+            calls: [parseGMEntry({ executionId: `exec-${id}`, stepIndices: [1],
+                chatModel: { model: 'MODEL_PLACEHOLDER_M132', usage: { inputTokens: String(tokens), outputTokens: '10' }, chatStartMetadata: { createdAt: at } } })],
+        });
+        const writer = new DurableState(file, { debounceMs: 0, maxRetryAttempts: 0 });
+        const summary1 = buildSummaryFromConversations([makeConv('conv-unchanged', 100), makeConv('conv-active', 200)], at)!;
+        expect((await writer.updateGlobalWithReceipt('gmDetailedSummary', summary1)).committed).toBe(true);
+        const gen1 = loadGeneration(root)!;
+        const unchanged = 'telemetry-v2/conversations/conv-unchanged.json';
+        const unchangedPath1 = gen1.manifest.shardPaths[unchanged];
+        expect(unchangedPath1).toBeTruthy();
+
+        // Fresh JSON clone where only conv-active changed (simulating periodic poll serialization)
+        const summary2 = structuredClone(summary1);
+        summary2.conversations[1].calls[0].outputTokens = 42;
+        summary2.totalOutputTokens = 52;
+        expect((await writer.updateGlobalWithReceipt('gmDetailedSummary', summary2)).committed).toBe(true);
+        writer.dispose();
+
+        const gen2 = loadGeneration(root, 1, gen1)!;
+        expect(gen2.shards[unchanged]).toBe(gen1.shards[unchanged]);
+        expect(Object.isFrozen(gen2.shards[unchanged])).toBe(true);
+        expect(gen2.receipt.generation).toBe(2);
+        expect(gen2.manifest.shardPaths[unchanged]).toBe(unchangedPath1);
+        expect(gen2.manifest.shardPaths['telemetry-v2/conversations/conv-active.json']).not.toBe(gen1.manifest.shardPaths['telemetry-v2/conversations/conv-active.json']);
+        expect(gen2.manifest.totals).toMatchObject({ totalConversations: 2, totalCalls: 2, totalOutputTokens: 52 });
     });
 });
 
